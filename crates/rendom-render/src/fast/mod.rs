@@ -40,6 +40,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const SHOWN_BYTES: u64 = 56;
+const SHAFT_COLUMN_BYTES: u64 = 32;
 const EDGE_STRIDE: u32 = 512;
 const KIND_MESH: u32 = 1;
 const DEFAULT_MAX_PIXEL_ERROR: f32 = 0.5;
@@ -139,7 +140,7 @@ struct FastShadeParams {
     foggy: u32,
     edge_mode: u32,
     max_edges: u32,
-    _pad0: u32,
+    shaft_grid: u32,
     _pad1: u32,
 }
 
@@ -232,6 +233,7 @@ pub(crate) struct Fast<'a> {
     resolve_hits: Kernel,
     surfaces: Vec<FastSurfacePass>,
     shade: [Kernel; 2],
+    shaft_grid: Option<[Kernel; 2]>,
     composite: Kernel,
     points: Option<FastPoints>,
     finish_u8: Kernel,
@@ -440,10 +442,12 @@ impl<'a> Fast<'a> {
             .define("LOD_MESHLETS", u32::from(has_lod_meshlets))
             .define("LOD_PARTS", u32::from(has_lod_parts));
         let surf_specs = look.fast_surface_sources(surf_template)?;
+        let key_shafts = look.fast_key_shafts();
         let shade_template = shaders
             .engine("fast/shade.slang")
             .define("MESHES", u32::from(has_meshes))
-            .define("SKINS", u32::from(has_skins));
+            .define("SKINS", u32::from(has_skins))
+            .define("KEY_SHAFT_GRID", u32::from(key_shafts));
         let shade_srcs = look.fast_shade_sources(shade_template)?;
         let comp_base = with_library(shaders.engine("fast/composite.slang"));
         let mut comp_src = comp_base
@@ -463,6 +467,12 @@ impl<'a> Fast<'a> {
         batch.push(shade_srcs[1].clone());
         batch.push(comp_src);
         batch.push(finish_u8_src);
+        if key_shafts {
+            let shaft_src = shaders.engine("fast/shafts.slang");
+            let march = look.fast_shade_sources(shaft_src.clone().define("SHAFT_FILTER", 0))?;
+            batch.push(march[0].clone());
+            batch.push(with_library(shaft_src.define("SHAFT_FILTER", 1)));
+        }
         for spec in &surf_specs {
             batch.push(spec.primary.clone());
             batch.push(spec.edge.clone());
@@ -475,6 +485,12 @@ impl<'a> Fast<'a> {
         ];
         let composite = compiled.next().expect("composite");
         let finish_u8 = compiled.next().expect("finish_u8");
+        let shaft_grid = key_shafts.then(|| {
+            [
+                compiled.next().expect("fast shaft march"),
+                compiled.next().expect("fast shaft filter"),
+            ]
+        });
         let mut surfaces = Vec::with_capacity(surf_specs.len());
         for spec in surf_specs {
             surfaces.push(FastSurfacePass {
@@ -523,6 +539,7 @@ impl<'a> Fast<'a> {
             resolve_hits,
             surfaces,
             shade,
+            shaft_grid,
             composite,
             points,
             finish_u8,
@@ -1315,6 +1332,9 @@ impl<'a> Fast<'a> {
         } else {
             stage.film_air
         };
+        let key_shafts = self.shaft_grid.as_ref().filter(|_| {
+            stage.key_shafts && (raster.has_landed || raster.has_flying || raster.plane_count > 0)
+        });
         let sparams_primary = FastShadeParams {
             has_landed: u32::from(raster.has_landed),
             has_flying: u32::from(raster.has_flying),
@@ -1322,8 +1342,34 @@ impl<'a> Fast<'a> {
             foggy: u32::from(stage.foggy),
             edge_mode: 0,
             max_edges,
-            _pad0: 0,
+            shaft_grid: u32::from(key_shafts.is_some()),
             _pad1: 0,
+        };
+        let shaft_columns = if let Some([march, filter]) = key_shafts {
+            let size = size.map(|n| n.div_ceil(4));
+            let bytes = u64::from(size[0]) * u64::from(size[1]) * SHAFT_COLUMN_BYTES;
+            let raw = passes.temp_buffer("shaft columns", bytes);
+            let filtered = passes.temp_buffer("filtered shaft columns", bytes);
+            Bind::new(&mut passes, "fast shaft march", march)
+                .constants("frame", &stage.frame)
+                .constants("sparams", &sparams_primary)
+                .read("hits", hits)
+                .read("rays", rays)
+                .read("stage", stage.stage)
+                .read("planes", raster.planes)
+                .read("landed", raster.landed)
+                .read("flying", raster.flying)
+                .read("film_values", stage.film_air)
+                .write("shaft_output", raw)
+                .threads(size);
+            Bind::new(&mut passes, "fast shaft filter", filter)
+                .constants("frame", &stage.frame)
+                .read("shaft_input", raw)
+                .write("shaft_output", filtered)
+                .threads(size);
+            filtered
+        } else {
+            hits // No reads of the shaft binding when the grid is inactive.
         };
         let shade_passes = [
             ("fast shade", hits, rays, shown, skins, primary_light, size),
@@ -1351,6 +1397,7 @@ impl<'a> Fast<'a> {
                 .read("rays", rays)
                 .read("shown", shown)
                 .read("stage", stage.stage)
+                .read("shaft_columns", shaft_columns)
                 .read("lamps", stage.lamps)
                 .read("briefs", stage.briefs)
                 .read("clusters", stage.clusters)

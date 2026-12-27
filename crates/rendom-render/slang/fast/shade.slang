@@ -16,30 +16,15 @@ StructuredBuffer<uint> face_normals;
 #include "film_air.slang"
 #endif
 
-static const uint SHADOW_MASK = 4u | (4u << 4u); // SHADOW bit for both boxes/shapes and meshes
+#include "fast_shadows.slang"
+#ifndef KEY_SHAFT_GRID
+#define KEY_SHAFT_GRID 0
+#endif
+#if KEY_SHAFT_GRID
+#include "shaft_columns.slang"
+StructuredBuffer<ShaftColumn> shaft_columns;
+#endif
 static const float HALO_SIZES = 4.0;
-
-struct PlaneRest
-{
-    float3 middle;
-    uint object;
-    float4 turn;
-    float3 size;
-    uint seen;
-};
-
-struct FastShadeParams
-{
-    uint has_landed;
-    uint has_flying;
-    uint planes;
-    uint foggy;
-    uint edge_mode;
-    uint max_edges;
-    uint _pad0;
-    uint _pad1;
-};
-ConstantBuffer<FastShadeParams> sparams;
 
 StructuredBuffer<Hit> hits;
 StructuredBuffer<Ray> rays;
@@ -49,9 +34,6 @@ StructuredBuffer<Lamp> lamps;
 StructuredBuffer<Brief> briefs;
 StructuredBuffer<Cluster> clusters;
 StructuredBuffer<Spot> spots;
-StructuredBuffer<PlaneRest> planes;
-RaytracingAccelerationStructure landed;
-RaytracingAccelerationStructure flying;
 #if EDGE_PASS
 StructuredBuffer<uint> edge_counter;
 StructuredBuffer<uint> edge_pixels;
@@ -60,44 +42,6 @@ RWStructuredBuffer<float3> out_light;
 #if !EDGE_PASS
 RWStructuredBuffer<float> out_share;
 #endif
-
-bool anyAccelHit(RaytracingAccelerationStructure accel, float3 origin, float3 dir, float tmax)
-{
-    RayDesc desc = { origin, 0.0, dir, tmax };
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
-    q.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, desc);
-    q.Proceed();
-    return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-}
-
-bool anyPlaneHit(float3 origin, float3 dir, float tmax)
-{
-    for (uint i = 0; i < sparams.planes; i++)
-    {
-        PlaneRest p = planes[i];
-        if ((p.seen & 4u) == 0u) continue;
-        float3 from = rotateBack(p.turn, origin - p.middle);
-        float3 way = rotateBack(p.turn, dir);
-        if (abs(way.z) < 1e-8) continue;
-        float t = (0.5 * p.size.z - from.z) / way.z;
-        if (t > 0.0 && t < tmax)
-        {
-            float2 place = from.xy + way.xy * t;
-            if (all(abs(place) <= 0.5 * p.size.xy)) return true;
-        }
-    }
-    return false;
-}
-
-// 1-ray hardware VK_KHR_ray_query visibility check (1.0 = lit, 0.0 = shadowed).
-float traceShadow(float3 origin, float3 dir, float tmax)
-{
-    if (tmax <= 0.0) return 1.0;
-    if (sparams.has_flying != 0u && anyAccelHit(flying, origin, dir, tmax)) return 0.0;
-    if (sparams.has_landed != 0u && anyAccelHit(landed, origin, dir, tmax)) return 0.0;
-    if (sparams.planes != 0u && anyPlaneHit(origin, dir, tmax)) return 0.0;
-    return 1.0;
-}
 
 #if MESHES
 // One for clear, zero for a cast shadow, or minus the distance to a local self-hit.
@@ -242,6 +186,30 @@ float fogHalo(Brief l, Fog f, float3 from, float3 way, float limit)
 }
 
 // Evaluates exact air.fog along the camera ray using stratified steps + 1-ray shaft shadow.
+#if KEY_SHAFT_GRID
+float shaft_hidden(uint2 pixel, float depth)
+{
+    uint2 size = shaft_size();
+    float2 at = (float2(pixel) + 0.5) * 0.25 - 0.5;
+    int2 base = int2(floor(at));
+    float2 share = frac(at);
+    float total = 0.0, weights = 0.0;
+    [unroll]
+    for (int dy = 0; dy <= 1; dy++)
+        [unroll]
+        for (int dx = 0; dx <= 1; dx++)
+        {
+            uint2 p = uint2(clamp(base + int2(dx, dy), int2(0), int2(size) - 1));
+            ShaftColumn column = shaft_columns[p.y * size.x + p.x];
+            float w = (dx == 0 ? 1.0 - share.x : share.x) * (dy == 0 ? 1.0 - share.y : share.y);
+            w *= max(shaft_depth_weight(depth, column.range.z), shaft_depth_weight(depth, column.range.w));
+            total += w * shaft_at(column, depth);
+            weights += w;
+        }
+    return total / max(weights, 1e-8);
+}
+#endif
+
 void applyFog(LookStage st, Ray ray, float hit_dist, uint2 pixel, inout float3 colour)
 {
     Fog f = st.fog;
@@ -259,6 +227,7 @@ void applyFog(LookStage st, Ray ray, float hit_dist, uint2 pixel, inout float3 c
     float jitter = (unit(hash(pixel.x, pixel.y)) - 0.5) * 0.25;
 
     bool do_shafts = SHAFTS != 0 && frame.place_shaft != NONE && f.shafts > 0.0;
+    bool key_grid = KEY_SHAFT_GRID != 0 && sparams.shaft_grid != 0u;
     uint steps = do_shafts ? 8u : 6u;
     bool stepped = high > low;
     uint cells = stepped ? steps + 2u : 1u;
@@ -295,7 +264,8 @@ void applyFog(LookStage st, Ray ray, float hit_dist, uint2 pixel, inout float3 c
         float body = saturate(1.0 - f.haze * wide / max(depth, 1e-9));
         float3 shows = fogShows(st, p, ray.way, body);
         float weight = exp(-taken) * (1.0 - exp(-depth));
-        if (do_shafts) shone += fogShines(st, p, ray.way, body) * weight;
+        if (do_shafts)
+            shone += (key_grid ? fog_far(f, st.key, p, ray.way, body) : fogShines(st, p, ray.way, body)) * weight;
         sum += shows * weight;
         taken += depth;
         before = end;
@@ -304,29 +274,38 @@ void applyFog(LookStage st, Ray ray, float hit_dist, uint2 pixel, inout float3 c
 
     if (do_shafts && any(shone > 1e-6))
     {
-        // Deterministic stratified shaft shadow probes: zero horizon speckle, smooth cast shafts.
-        float3 hidden_acc = float3(0.0);
-#if EDGE_PASS
-        const uint shaft_taps = 1u;
-        float us[2] = { 0.50, 0.50 };
-#else
-        const uint shaft_taps = 2u;
-        float us[2] = { 0.30, 0.70 };
-#endif
-        [unroll]
-        for (uint st_i = 0; st_i < shaft_taps; st_i++)
+#if KEY_SHAFT_GRID
+        if (key_grid)
         {
-            Shaft sh = shaft_of(st, ray.from, ray.way, limit, us[st_i], 0.5, float2(0.0, 0.0));
-            if (sh.t >= 0.0)
+            float3 key = st.key.strength * st.key.colour;
+            key *= 0.25 * f.key * fog_phase(f, dot(ray.way, way_of(st.key)));
+            sum = max(sum - min(shaft_hidden(pixel, limit) * key, shone) * min(f.shafts, 1.0), 0.0);
+        }
+        else
+#endif
+        {
+            // Legacy shafts for scenes without an active key-light column grid.
+            float3 hidden_acc = float3(0.0);
+#if EDGE_PASS
+            const uint shaft_taps = 1u;
+            float us[2] = { 0.50, 0.50 };
+#else
+            const uint shaft_taps = 2u;
+            float us[2] = { 0.30, 0.70 };
+#endif
+            [unroll]
+            for (uint st_i = 0; st_i < shaft_taps; st_i++)
             {
-                float shaft_lit = traceShadow(ray.from + ray.way * sh.t, sh.to_light, FARTHEST);
-                if (shaft_lit < 0.5)
+                Shaft sh = shaft_of(st, ray.from, ray.way, limit, us[st_i], 0.5, float2(0.0, 0.0));
+                if (sh.t >= 0.0)
                 {
-                    hidden_acc += min(sh.takes * (1.0 - exp(-taken)), shone * min(f.shafts, 1.0));
+                    float shaft_lit = traceShadow(ray.from + ray.way * sh.t, sh.to_light, FARTHEST);
+                    if (shaft_lit < 0.5)
+                        hidden_acc += min(sh.takes * (1.0 - exp(-taken)), shone * min(f.shafts, 1.0));
                 }
             }
+            sum = max(sum - hidden_acc / float(shaft_taps), 0.0);
         }
-        sum = max(sum - hidden_acc / float(shaft_taps), 0.0);
     }
 
     if (f.halo > 0.0)
