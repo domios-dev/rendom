@@ -240,6 +240,7 @@ fn read_rtab_bytes(bytes: &[u8]) -> TableFile {
         schema: hdr.schema,
         maker: hdr.maker,
         columns: table,
+        shapes: Vec::new(),
     }
 }
 
@@ -384,6 +385,7 @@ fn read_rtab_zstd_bytes(bytes: &[u8]) -> TableFile {
         schema: hdr.schema,
         maker: hdr.maker,
         columns: table,
+        shapes: Vec::new(),
     }
 }
 
@@ -528,6 +530,7 @@ mod fmt_npy {
             schema: meta.schema,
             maker: meta.maker,
             columns: table,
+            shapes: Vec::new(),
         }
     }
 }
@@ -648,6 +651,7 @@ mod fmt_arrow {
             schema,
             maker,
             columns: table,
+            shapes: Vec::new(),
         }
     }
 
@@ -898,6 +902,7 @@ mod fmt_gltf {
             schema: extras.schema,
             maker: extras.maker,
             columns: table,
+            shapes: Vec::new(),
         }
     }
 
@@ -1042,6 +1047,7 @@ mod fmt_fb {
             schema,
             maker,
             columns: table,
+            shapes: Vec::new(),
         }
     }
 
@@ -1182,6 +1188,7 @@ mod fmt_usd {
             schema,
             maker,
             columns: table,
+            shapes: Vec::new(),
         }
     }
 }
@@ -1771,4 +1778,20 @@ fn main() {
         serde_json::to_string_pretty(&summary).unwrap(),
     )
     .unwrap();
+}
+
+#[cfg(all(test, feature = "fmt-npy"))]
+mod tests {
+    use super::*;
+
+    /// What goes into the zip archive comes out again, packed or not.
+    #[test]
+    fn a_table_survives_its_archive() {
+        let table = include_bytes!("../../../tests/fixtures/tower/tables/tower_plinth.0020c866.json");
+        let table = read_json_bytes(table);
+        for packed in [false, true] {
+            let back = fmt_npy::read_npz_bytes(&fmt_npy::write_npz(&table, packed));
+            assert_eq!(back.columns, table.columns);
+        }
+    }
 }

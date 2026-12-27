@@ -3,6 +3,8 @@ import piece;
 #include "grain.slang"
 #if MIRROR
 #include "mirrored.slang"
+#elif RASTER_DEPTH
+import hit;
 #endif
 struct Splat
 {
@@ -22,6 +24,22 @@ StructuredBuffer<PointRest> rest;
 #if MIRROR
 StructuredBuffer<Mirrored> kept;
 float far_at(uint at) { return kept[at].far; }
+#elif RASTER_DEPTH
+StructuredBuffer<Hit> depth_hits;
+StructuredBuffer<Hit> depth_edges;
+StructuredBuffer<uint4> depth_meta;
+
+bool in_front(float far, float hit) { return hit < 0.0 || far <= hit; }
+
+float coverage(uint at, float far)
+{
+    uint4 meta = depth_meta[at];
+    uint count = meta.x >> 16u;
+    uint samples = in_front(far, depth_hits[at].distance) ? meta.x & 15u : 0u;
+    for (uint i = 1u; i < count; i++)
+        if (in_front(far, depth_edges[meta[i]].distance)) samples += (meta.x >> (4u * i)) & 15u;
+    return float(samples) * 0.25;
+}
 #else
 StructuredBuffer<float> depth;
 float far_at(uint at) { return depth[at]; }
@@ -70,6 +88,9 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 light = g.own * reaches.x + g.lamp * (reaches.y * float(free[row]));
     if (a.radius <= 0.0 || all(light <= 0.0)) return;
     if (b.radius <= 0.0) b = a;
+#if RASTER_DEPTH
+    if (v.streak == 0.0) b = a;
+#endif
     // its way, longer or shorter than it was
     float3 step = (b.place - a.place) * ((v.streak - 1.0) / (splat.ends - splat.begins));
     a.place += step * splat.begins;
@@ -122,7 +143,15 @@ void main(uint3 id : SV_DispatchThreadID)
             {
                 float share = disc(distance(float2(x, y) + 0.5, at), inner, outer);
                 uint pixel = uint(y) * splat.size.x + uint(x);
+#if RASTER_DEPTH
+                if (share > 0.0)
+                {
+                    float visible = coverage(pixel, far);
+                    if (visible > 0.0) add_light(pixel, part * (share * visible));
+                }
+#else
                 if (share > 0.0 && far <= far_at(pixel)) add_light(pixel, part * share);
+#endif
             }
     }
 }

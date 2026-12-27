@@ -3,7 +3,7 @@
 use rendom_core::FilmTime;
 use rendom_core::random::{of_element, unit};
 use rendom_gpu::{Device, DeviceOptions};
-use rendom_render::{Film, Quality, Renderer};
+use rendom_render::{FileFormat, Film, Quality, Renderer};
 use rendom_scene::Scene;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -49,13 +49,28 @@ fn solid(name: &str, look: &str, at: [f64; 3], size: [f64; 3]) -> Value {
 
 /// The linear pictures of these frames, `[r, g, b]` for each pixel.
 fn draw_in(folder: &Path, scene: &Value, frames: &[u32], samples: u32) -> Vec<Vec<[f32; 3]>> {
+    draw_quality(folder, scene, frames, samples, "draft")
+}
+
+fn draw_quality(
+    folder: &Path,
+    scene: &Value,
+    frames: &[u32],
+    samples: u32,
+    name: &str,
+) -> Vec<Vec<[f32; 3]>> {
     let scene = Scene::read("scene.json", &scene.to_string()).unwrap();
     let time = r#"{"rate": [24, 1], "end": 48000, "strikes": {}}"#;
     let time = FilmTime::read("time.json", time).unwrap();
     let quality = Quality {
         size: SIZE,
         samples,
-        ..Quality::named("draft").unwrap()
+        file: if name == Quality::FAST {
+            FileFormat::Png16Small
+        } else {
+            FileFormat::Png8Fast
+        },
+        ..Quality::named(name).unwrap()
     };
     let gpu = GPU.lock().unwrap_or_else(|broken| broken.into_inner());
     let film = Film {
@@ -156,7 +171,7 @@ fn a_sum_beyond_one_word_is_right() {
 
 #[test]
 fn stones_hide_grains_and_throw_shadows_on_them() {
-    let grain = |x: f64, y: f64| draw_grain([x, y, 0.0]);
+    let grain = |x: f64, y: f64| draw_grain([x, y, 0.0], "draft");
     let lit = grain(-1.5, FAR);
     assert!(lit > 0.0);
     // behind the wall for the eye, and in its shadow
@@ -166,13 +181,94 @@ fn stones_hide_grains_and_throw_shadows_on_them() {
 }
 
 /// What a grain adds to a picture with a wall.
-fn draw_grain(place: [f64; 3]) -> f64 {
+fn draw_grain(place: [f64; 3], quality: &str) -> f64 {
     let mut looks = glowing(json!({"glow": 0, "bright": 1}));
     looks["moon"] = json!({"kind": "light.key", "values": {"direction": [-1, 0, 0], "size": 0.1}});
     looks["black"] = json!({"kind": "material.plain", "values": {"colour": [0, 0, 0], "mirror": 0}});
     let wall = solid("wall", "black", [1.5, 15.0, 0.0], [1.0, 1.0, 3.0]);
-    let with = draw(&scene(json!([dust(&[place], 0.05), wall]), looks.clone()));
-    sum(&with) - sum(&draw(&scene(json!([wall]), looks)))
+    let draw = |objects, looks| {
+        draw_quality(Path::new("."), &scene(objects, looks), &[0], 8, quality).remove(0)
+    };
+    let with = draw(json!([dust(&[place], 0.05), wall]), looks.clone());
+    sum(&with) - sum(&draw(json!([wall]), looks))
+}
+
+#[test]
+fn fast_depth_and_shadow_hide_grain_light() {
+    let grain = |x, y| draw_grain([x, y, 0.0], Quality::FAST);
+    let lit = grain(-1.5, FAR);
+    assert!(lit > 0.1, "unobstructed grain adds {lit}");
+    assert_eq!(grain(1.5, FAR), 0.0);
+    assert_eq!(grain(2.45, 15.0), 0.0);
+}
+
+#[test]
+fn fast_grains_respect_partial_raster_coverage() {
+    let mut looks = glowing(json!({}));
+    looks["black"] = json!({"kind": "material.plain", "values": {"colour": [0, 0, 0], "mirror": 0}});
+    let grain = dust(&[[0.5 / PIXELS, FAR, -0.5 / PIXELS]], 0.02);
+    // The front face is at 14.5 m. Its left edge bisects the pixel through the grain.
+    let edge = (0.5 / PIXELS) * (14.5 / FAR);
+    let wall = solid("wall", "black", [0.5 + edge, 15.0, 0.0], [1.0, 1.0, 3.0]);
+    let draw = |objects| {
+        let film = scene(objects, looks.clone());
+        draw_quality(Path::new("."), &film, &[0], 4, Quality::FAST).remove(0)
+    };
+    let filled = draw(json!([grain]));
+    let half = draw(json!([grain, wall]));
+    assert!(at(&filled, 135, 240) > 0.1);
+    near(at(&half, 135, 240), 0.5 * at(&filled, 135, 240), 0.001);
+}
+
+#[test]
+fn fast_grains_are_independent_of_row_and_frame_order() {
+    let places = cloud(1024, [-2.0, 18.0, -4.0], [2.0, 22.0, 4.0]);
+    let mut looks = glowing(json!({"bright": 1.0, "forward": 0.35}));
+    looks["moon"] = json!({"kind": "light.key", "values": {"direction": [-0.6, 0.3, 0.5]}});
+    let mut film = scene(json!([dust(&places, 0.015)]), looks);
+    let mut moved = film["shots"][0]["camera"][0].clone();
+    (moved["at"], moved["pos"], moved["target"]) =
+        (json!(1), json!([0.5, 0, 0]), json!([0.5, FAR, 0]));
+    film["shots"][0]["camera"]
+        .as_array_mut()
+        .unwrap()
+        .push(moved);
+    let draw = |film: &Value, frames| draw_quality(Path::new("."), film, frames, 4, Quality::FAST);
+    let frames = draw(&film, &[0, 1, 2]);
+    assert!(sum(&frames[1]) > 1.0);
+    assert_ne!(frames[0], frames[1]);
+    near(sum(&frames[0]), sum(&frames[2]), 0.005);
+    assert_eq!(frames[1], draw(&film, &[1])[0]);
+
+    let mut reversed = film.clone();
+    let table = reversed["objects"][0]["build"]["table"]
+        .as_object_mut()
+        .unwrap();
+    for column in table.values_mut() {
+        for values in column.as_object_mut().unwrap().values_mut() {
+            values.as_array_mut().unwrap().reverse();
+        }
+    }
+    assert_eq!(frames[1], draw(&reversed, &[1])[0]);
+}
+
+#[test]
+fn an_empty_cloud_leaves_fast_pixels_alone() {
+    let looks = glowing(json!({}));
+    let wall = solid("wall", "black", [0.0, 15.0, 0.0], [1.0; 3]);
+    let mut looks = looks;
+    looks["black"] = json!({"kind": "material.plain", "values": {"colour": [0.02, 0.03, 0.04]}});
+    let draw = |objects| {
+        draw_quality(
+            Path::new("."),
+            &scene(objects, looks.clone()),
+            &[0],
+            4,
+            Quality::FAST,
+        )
+        .remove(0)
+    };
+    assert_eq!(draw(json!([wall])), draw(json!([wall, dust(&[], 0.02)])));
 }
 
 #[test]
@@ -218,25 +314,27 @@ fn a_fast_spark_leaves_a_stroke_without_gaps_and_loses_no_light() {
     std::fs::write(folder.path().join("fly.slang"),
         "FlyOut fly(FlyIn my) { return { my.place + my.speed * (float(my.tick) / 48000.0) }; }").unwrap();
     let place = json!([{"name": "place", "kind": "vec3"}]);
-    let film = |streak: f64| {
+    let film = |streak: f64, quality: &str| {
         let mut spark = dust(&[[-1.8, FAR, 0.0]], 0.02);
         // 48 m/s, one metre while the shutter is open: 48 pixels
         spark["build"]["operators"] = json!([{"name": "fly", "operator": "fly", "set": {"speed": [48, 0, 0]}}]);
         let mut film = scene(json!([spark]), glowing(json!({"streak": streak})));
         film["film"] = json!({"operators": [{"name": "fly", "about": "flies", "file": "fly.slang", "reads": place, "writes": place, "parameters": {"speed": "vector"}}]});
-        draw_in(folder.path(), &film, &[0], 8).remove(0)
+        draw_quality(folder.path(), &film, &[0], 8, quality).remove(0)
     };
     let disc = std::f64::consts::PI * (0.02 * PIXELS).powi(2);
     let begins = (135.0 - 1.8 * PIXELS) as u32;
-    for (streak, long) in [(1.0, 48), (2.0, 96), (0.0, 0)] {
-        let picture = film(streak);
-        near(sum(&picture), disc, 0.01);
-        let column = |x: u32| (0..SIZE[1]).map(|y| at(&picture, x, y)).sum::<f64>();
-        for x in 4..u32::max(long, 4) - 4 {
-            // the last stroke ends a tick before the shutter closes, and so is 0.8 % shorter and brighter
-            near(column(begins + x), disc / f64::from(long), 0.02);
+    for quality in [Quality::DEFAULT, Quality::FAST] {
+        for (streak, long) in [(1.0, 48), (2.0, 96), (0.0, 0)] {
+            let picture = film(streak, quality);
+            near(sum(&picture), disc, 0.01);
+            let column = |x: u32| (0..SIZE[1]).map(|y| at(&picture, x, y)).sum::<f64>();
+            for x in 4..u32::max(long, 4) - 4 {
+                // the last stroke ends a tick before the shutter closes, and so is 0.8 % shorter and brighter
+                near(column(begins + x), disc / f64::from(long), 0.02);
+            }
+            assert_eq!(column(begins + long + 4), 0.0, "streak {streak}");
         }
-        assert_eq!(column(begins + long + 4), 0.0, "streak {streak}");
     }
 }
 

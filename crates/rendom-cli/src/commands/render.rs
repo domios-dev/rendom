@@ -434,7 +434,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::FAST],
         topic: "rendering",
         summary: "Fast Vulkan 4x MSAA raster + 1-ray RT stylized render (full resolution).",
-        usage: "rendom render fast [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render fast [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--video FILE] [--job DIR] [--mode full|gentle] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render fast --scene scene.json --range 0f..2f --out out/fast",
@@ -450,7 +450,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::FAST_HALF],
         topic: "rendering",
         summary: "Fast Vulkan 4x MSAA raster + 1-ray RT stylized render (half resolution).",
-        usage: "rendom render fast_half [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render fast_half [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--video FILE] [--job DIR] [--mode full|gentle] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render fast_half --scene scene.json --range 0f..2f --out out/fast_half",
@@ -853,6 +853,85 @@ fn hand_to_writer(
     }
 }
 
+fn tell_fast_limits(data: &mut Value, scene: &rendom_scene::Scene, quality: &Quality) {
+    if quality.way != render::Way::Fast {
+        return;
+    }
+    let mut limits = vec![
+        "Fast samples the camera and solid geometry at shutter open. Moving grains can still streak.",
+        "Fast uses local highlights and a sky bounce. It omits mirror reflections, transmission, surface depth of field, and multi-bounce lighting.",
+    ];
+    if scene
+        .objects
+        .iter()
+        .any(|o| matches!(o.build, rendom_scene::Build::Points { .. }))
+    {
+        limits.push("Grains appear directly and are absent from water, mirrors, and glass.");
+    }
+    if scene.film.picture.is_some() {
+        limits.push("Fast skips the film.picture shader.");
+    }
+    let fields = scene
+        .objects
+        .iter()
+        .filter(|o| o.is_film_field())
+        .map(|o| o.name.as_str())
+        .collect::<Vec<_>>();
+    let boxed = scene
+        .objects
+        .iter()
+        .filter(|o| {
+            matches!(
+                o.build,
+                rendom_scene::Build::Field { shape: Some(_), .. }
+                    | rendom_scene::Build::Letters { .. }
+            ) || !o.shapes().1.is_empty()
+        })
+        .map(|o| o.name.as_str())
+        .collect::<Vec<_>>();
+    let copies = scene
+        .objects
+        .iter()
+        .filter(|o| matches!(o.build, rendom_scene::Build::Copies { .. }))
+        .map(|o| o.name.as_str())
+        .collect::<Vec<_>>();
+    let mirror_only = scene
+        .objects
+        .iter()
+        .filter(|o| o.seen == rendom_scene::Seen::Mirror)
+        .map(|o| o.name.as_str())
+        .collect::<Vec<_>>();
+    let mut limits: Vec<String> = limits.into_iter().map(str::to_owned).collect();
+    if !fields.is_empty() {
+        limits.push(format!(
+            "Fast omits the camera view of these distance fields. {}",
+            fields.join(", ")
+        ));
+    }
+    if !boxed.is_empty() {
+        limits.push(format!(
+            "Fast shows bounds where these shapes have no raster mesh. {}",
+            boxed.join(", ")
+        ));
+    }
+    if !copies.is_empty() {
+        limits.push(format!(
+            "Fast draws bounds for copied models. {}",
+            copies.join(", ")
+        ));
+    }
+    if !mirror_only.is_empty() {
+        limits.push(format!(
+            "Fast skips mirror-only objects. {}",
+            mirror_only.join(", ")
+        ));
+    }
+    for limit in &limits {
+        log("render", limit);
+    }
+    data["fast_limits"] = json!(limits);
+}
+
 fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec<String>), Error> {
     let wall_start = Instant::now();
     let read_time = || load_time(Some(&asked.scene), asked.time.as_deref(), usage);
@@ -1044,6 +1123,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
             "card": {"name": card_info.name, "driver": card_info.driver},
         });
         loaded.tell(&mut data);
+        tell_fast_limits(&mut data, scene, &quality);
         if !camera_warnings.is_empty() {
             data["warnings"] = json!(camera_warnings);
         }
@@ -1458,6 +1538,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         "card": {"name": card_info.name, "driver": card_info.driver},
     });
     loaded.tell(&mut data);
+    tell_fast_limits(&mut data, scene, &quality);
     if !camera_warnings.is_empty() {
         data["warnings"] = json!(camera_warnings);
     }
@@ -1516,6 +1597,7 @@ fn execute_video_pipe(
             "status_message": format!("Would stream {frame_count} frames directly to {}.", shown(video_path)),
         });
         loaded.tell(&mut data);
+        tell_fast_limits(&mut data, scene, quality);
         return Ok((data, vec![]));
     }
 
@@ -1768,6 +1850,7 @@ fn execute_video_pipe(
         "card": {"name": card_info.name, "driver": card_info.driver},
     });
     loaded.tell(&mut data);
+    tell_fast_limits(&mut data, scene, quality);
     if !camera_warnings.is_empty() {
         data["warnings"] = json!(camera_warnings);
     }
@@ -1974,6 +2057,7 @@ fn dry_run_answer(
         "format": format_extension(quality.file),
     });
     loaded.tell(&mut data);
+    tell_fast_limits(&mut data, &loaded.scene, quality);
     let next = match nothing {
         true => next_commands(asked, quality_name, start_frame, end_frame),
         false => vec![resume_cmd],
