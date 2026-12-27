@@ -368,6 +368,7 @@ fn range_probe_catches_mid_shot_out_of_frame_on_castle_draft() {
         frame: [540, 960],
         seed: 1,
         speed: None,
+        wind: None,
         film: Default::default(),
         objects: vec![
             Object {

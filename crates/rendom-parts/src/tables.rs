@@ -741,6 +741,7 @@ impl Plan {
             frame: [1, 1],
             seed: layout.seed,
             speed: layout.speed,
+            wind: layout.wind,
             film: layout.film,
             objects,
             models: layout.models,

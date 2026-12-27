@@ -24,6 +24,7 @@ pub mod shatter;
 pub mod simulate;
 pub mod sway;
 pub mod uses;
+pub mod wind;
 
 pub use copy::copy_to_points;
 pub use evaluate::{Motion, landed_rows, pieces_at, points_at, stored_pieces_at};

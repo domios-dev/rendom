@@ -1,5 +1,6 @@
 //! The geometry of `rendom-geometry` behind the border of a frame.
 
+use super::cloth::{self, AnimationClock, Histories, History, Rig, Sample};
 use crate::cache::{Cache, CachedMesh, canonical_key, file_stamp};
 use crate::error::of_card;
 use crate::parts::{self, Film, Moment, Pieces, World};
@@ -55,6 +56,119 @@ struct SkinnedActor {
     retarget: Option<RetargetSession>,
     /// Fallback world transform when CPU object space is unavailable.
     rest_box: WorldBox,
+    cloth: Option<Rig>,
+    cloth_history: RefCell<Option<(Name, Arc<History>)>>,
+    retarget_assets: Option<Digest>,
+}
+
+
+fn actor_sample(actor: &SkinnedActor, state: &FrameState, world_box: WorldBox) -> Sample {
+    let t_sec = state.tick.0 as f32 / 48_000.0;
+    let val_key = |key: &str| state.values.iter().find(|(k, _)| k.as_str() == key).map(|(_, v)| *v);
+    let val = |actor: &SkinnedActor, suffix: &str| val_key(&format!("{}.{suffix}", actor.name));
+    let skeleton = actor
+        .mesh
+        .skeleton
+        .as_ref()
+        .expect("SkinnedActor always carries a skeleton");
+    let resolve_scene_ik = || -> Vec<ResolvedIk> {
+        if actor.ik.is_empty() {
+            return Vec::new();
+        }
+        let mesh_middle = actor.mesh.middle();
+        let mesh_size = actor.mesh.size();
+        let mut resolved = Vec::with_capacity(actor.ik.len());
+        for entry in &actor.ik {
+            let prefix = format!("{}.ik.{}", actor.name, entry.name);
+            let mut target = [
+                val_key(&format!("{prefix}.x")).unwrap_or(entry.base.target[0]),
+                val_key(&format!("{prefix}.y")).unwrap_or(entry.base.target[1]),
+                val_key(&format!("{prefix}.z")).unwrap_or(entry.base.target[2]),
+            ];
+            let weight = val_key(&format!("{prefix}.weight")).unwrap_or(entry.base.weight);
+            let px = val_key(&format!("{prefix}.pole.x"));
+            let py = val_key(&format!("{prefix}.pole.y"));
+            let pz = val_key(&format!("{prefix}.pole.z"));
+            let mut pole = if px.is_some() || py.is_some() || pz.is_some() {
+                let base_p = entry.base.pole.unwrap_or([0.0; 3]);
+                Some([
+                    px.unwrap_or(base_p[0]),
+                    py.unwrap_or(base_p[1]),
+                    pz.unwrap_or(base_p[2]),
+                ])
+            } else {
+                entry.base.pole
+            };
+            if entry.space == IkSpace::World {
+                target = world_to_mesh_point(
+                    target,
+                    world_box.middle,
+                    world_box.turn,
+                    world_box.size,
+                    mesh_middle,
+                    mesh_size,
+                );
+                pole = pole.map(|p| {
+                    world_to_mesh_point(
+                        p,
+                        world_box.middle,
+                        world_box.turn,
+                        world_box.size,
+                        mesh_middle,
+                        mesh_size,
+                    )
+                });
+            }
+            resolved.push(ResolvedIk {
+                target,
+                pole,
+                weight,
+                ..entry.base.clone()
+            });
+        }
+        resolved
+    };
+    let (bones, clock) = if let Some(rt) = &actor.retarget {
+        let dur = rt.duration();
+        let anim_t = match val(actor, "time") {
+            Some(explicit) => explicit,
+            None => {
+                let pace = val(actor, "pace").unwrap_or(1.0);
+                let phase = val(actor, "phase").unwrap_or(0.0);
+                t_sec * pace + phase * dur
+            }
+        };
+        let resolved = resolve_scene_ik();
+        let clock = AnimationClock { clip: None, time: anim_t, duration: dur };
+        (rt.bones_at_with_ik(anim_t, true, &resolved), clock)
+    } else {
+        let (clip_opt, anim_t, duration) = if skeleton.clips.is_empty() {
+            (None, 0.0, 0.0)
+        } else {
+            let clip = val(actor, "clip").map_or(0, |v| v.max(0.0).round() as usize).min(skeleton.clips.len() - 1);
+            let dur = skeleton.clips[clip].duration;
+            let anim_t = match val(actor, "time") {
+                Some(explicit) => explicit,
+                None => {
+                    let pace = val(actor, "pace").unwrap_or(1.0);
+                    let phase = val(actor, "phase").unwrap_or(0.0);
+                    t_sec * pace + phase * dur
+                }
+            };
+            (Some(clip), anim_t, dur)
+        };
+        let bones = if actor.ik.is_empty() {
+            match clip_opt {
+                Some(clip) => skeleton.bones_at(clip, anim_t, true),
+                None => skeleton.rest_bones(),
+            }
+        } else {
+            let resolved = resolve_scene_ik();
+            skeleton.pose_with_ik_looping(clip_opt, anim_t, true, &resolved)
+        };
+        (bones, AnimationClock { clip: clip_opt, time: anim_t, duration })
+    };
+    Sample { bones, clock, space: world_box }
 }
 
 /// Loads a retarget source `.glb`/`.gltf` reusing `cache.meshes` so clip changes in `rendom serve`
@@ -65,7 +179,7 @@ fn load_retarget_source(
     cache: Option<&mut Cache>,
     cached_hits: &mut usize,
     loaded_count: &mut usize,
-) -> Result<Arc<Mesh>, Error> {
+) -> Result<(Arc<Mesh>, Digest), Error> {
     let disk_path = shaders.film_path(file);
     let stamp = file_stamp(&disk_path);
     let key = canonical_key(&disk_path);
@@ -74,7 +188,7 @@ fn load_retarget_source(
         && entry.stamp == now_stamp
     {
         *cached_hits += 1;
-        return Ok(entry.mesh.clone());
+        return Ok((entry.mesh.clone(), entry.digest));
     }
     let mut bytes = Bytes::read(&disk_path)?;
     bytes.name = file.to_owned();
@@ -92,7 +206,7 @@ fn load_retarget_source(
         );
     }
     *loaded_count += 1;
-    Ok(mesh)
+    Ok((mesh, digest))
 }
 
 fn build_actor_retarget(
@@ -103,8 +217,8 @@ fn build_actor_retarget(
     cache: Option<&mut Cache>,
     cached_hits: &mut usize,
     loaded_count: &mut usize,
-) -> Result<RetargetSession, Error> {
-    let src_mesh = load_retarget_source(shaders, &spec.from, cache, cached_hits, loaded_count)?;
+) -> Result<(RetargetSession, Digest), Error> {
+    let (src_mesh, source_digest) = load_retarget_source(shaders, &spec.from, cache, cached_hits, loaded_count)?;
     let Some(src_skel) = src_mesh.skeleton.as_ref() else {
         return Err(Error::new(
             Failure::Refused,
@@ -116,7 +230,7 @@ fn build_actor_retarget(
             "point retarget.from to a rigged .glb/.gltf with a skin and clips",
         ));
     };
-    let map = match &spec.map {
+    let (map, map_digest) = match &spec.map {
         Some(map_file) => {
             let map_path = shaders.film_file(map_file)?;
             let text = std::fs::read_to_string(&map_path).map_err(|e| {
@@ -127,9 +241,9 @@ fn build_actor_retarget(
                     "generate the map with `rendom retarget map SRC.glb TGT.glb --out map.json`",
                 )
             })?;
-            RetargetMap::from_json(&text)?
+            (RetargetMap::from_json(&text)?, Digest::of(text.as_bytes()))
         }
-        None => RetargetMap::build(src_skel, target_skel, None)?,
+        None => (RetargetMap::build(src_skel, target_skel, None)?, Digest::of(b"auto")),
     };
     let clip_idx = src_skel.clip_index(&spec.clip).ok_or_else(|| {
         let available: Vec<&str> = src_skel.clips.iter().map(|c| c.name.as_str()).collect();
@@ -149,7 +263,8 @@ fn build_actor_retarget(
             "choose one of the source clips listed above",
         )
     })?;
-    RetargetSession::new(src_skel.clone(), target_skel.clone(), &map, clip_idx)
+    let session = RetargetSession::new(src_skel.clone(), target_skel.clone(), &map, clip_idx)?;
+    Ok((session, Digest::of_parts([("source", source_digest.0.as_slice()), ("map", &map_digest.0)])))
 }
 
 fn scene_ik_to_mesh(target: &IkTarget) -> IkConstraint {
@@ -176,6 +291,7 @@ pub struct Geometry {
     groups: Vec<parts::Group>,
     /// Skinned mesh actors in the exact order of `rendom_geometry`'s skinning actors.
     skinned: Vec<SkinnedActor>,
+    cloth_history: Histories,
     /// The values behind the names of the film's field, if it has one.
     numbers: Option<Track>,
     /// The frame whose passes are being written.
@@ -796,9 +912,10 @@ impl Geometry {
                     _ => None,
                 }),
             ) {
-                let (ik_targets, retarget_spec) = match &object.build {
-                    Build::Mesh { ik, retarget, .. } => (ik.as_slice(), retarget.as_ref()),
-                    _ => (&[][..], None),
+                let (ik_targets, retarget_spec, cloth, setup) = match &object.build {
+                    Build::Mesh { ik, retarget, cloth, cloth_setup, .. } =>
+                        (ik.as_slice(), retarget.as_ref(), cloth.as_slice(), cloth_setup.as_ref()),
+                    _ => (&[][..], None, &[][..], None),
                 };
                 if let Some(skel) = m_arc.skeleton.as_ref() {
                     let mut actor_ik = Vec::with_capacity(ik_targets.len());
@@ -810,8 +927,8 @@ impl Geometry {
                             base,
                         });
                     }
-                    let retarget = match retarget_spec {
-                        Some(spec) => Some(build_actor_retarget(
+                    let (retarget, retarget_assets) = if let Some(spec) = retarget_spec {
+                        let (session, digest) = build_actor_retarget(
                             shaders,
                             object.name.as_str(),
                             skel,
@@ -819,21 +936,33 @@ impl Geometry {
                             cache.as_deref_mut(),
                             &mut meshes_cached,
                             &mut meshes_loaded,
-                        )?),
-                        None => None,
+                        )?;
+                        (Some(session), Some(digest))
+                    } else {
+                        (None, None)
                     };
+                    let cloth = (scene.wind.is_some() && !cloth.is_empty()).then(|| Rig::new(skel, cloth, setup)).transpose()?;
                     skinned.push(SkinnedActor {
                         name: object.name.as_str().to_owned(),
                         group_index: Some(group_index),
                         mesh: m_arc.clone(),
                         ik: actor_ik,
                         retarget,
+                        retarget_assets,
+                        cloth,
+                        cloth_history: RefCell::default(),
                         rest_box: WorldBox {
                             middle: object.at,
                             turn: object.turn(),
                             size: object.body(),
                         },
                     });
+                } else if !cloth.is_empty() {
+                    return Err(Error::new(
+                        Failure::Refused, "cloth.no_skeleton",
+                        format!("object {:?} defines cloth chains but its mesh has no skeleton", object.name),
+                        "use cloth chains on a skinned mesh",
+                    ));
                 } else if !ik_targets.is_empty() {
                     return Err(Error::new(
                         Failure::Refused,
@@ -962,6 +1091,7 @@ impl Geometry {
             own,
             groups: world.groups.clone(),
             skinned,
+            cloth_history: cache.as_ref().map(|c| Arc::clone(&c.cloth)).unwrap_or_default(),
             numbers,
             now: None,
             colours,
@@ -1099,121 +1229,28 @@ impl parts::Geometry for Geometry {
             now.form_values(upload(passes, "values of shapes", &forms));
         }
         if !self.skinned.is_empty() {
-            let t_sec = moment.tick as f32 / 48_000.0;
-            let val_key = |key: &str| -> Option<f32> {
-                moment.state.values.iter().find(|(k, _)| k.as_str() == key).map(|(_, v)| *v)
-            };
-            let val = |actor: &SkinnedActor, suffix: &str| -> Option<f32> {
-                let key = format!("{}.{suffix}", actor.name);
-                val_key(&key)
-            };
             let mut all_bones = Vec::new();
             for actor in &self.skinned {
-                let skeleton = actor
-                    .mesh
-                    .skeleton
-                    .as_ref()
-                    .expect("SkinnedActor always carries a skeleton");
-                let resolve_scene_ik = || -> Vec<ResolvedIk> {
-                    if actor.ik.is_empty() {
-                        return Vec::new();
-                    }
-                    let world_box = moment
-                        .state
-                        .object(&actor.name)
-                        .and_then(|o| o.space().ok())
-                        .unwrap_or(actor.rest_box);
-                    let mesh_middle = actor.mesh.middle();
-                    let mesh_size = actor.mesh.size();
-                    let mut resolved = Vec::with_capacity(actor.ik.len());
-                    for entry in &actor.ik {
-                        let prefix = format!("{}.ik.{}", actor.name, entry.name);
-                        let mut target = [
-                            val_key(&format!("{prefix}.x")).unwrap_or(entry.base.target[0]),
-                            val_key(&format!("{prefix}.y")).unwrap_or(entry.base.target[1]),
-                            val_key(&format!("{prefix}.z")).unwrap_or(entry.base.target[2]),
-                        ];
-                        let weight = val_key(&format!("{prefix}.weight")).unwrap_or(entry.base.weight);
-                        let px = val_key(&format!("{prefix}.pole.x"));
-                        let py = val_key(&format!("{prefix}.pole.y"));
-                        let pz = val_key(&format!("{prefix}.pole.z"));
-                        let mut pole = if px.is_some() || py.is_some() || pz.is_some() {
-                            let base_p = entry.base.pole.unwrap_or([0.0; 3]);
-                            Some([
-                                px.unwrap_or(base_p[0]),
-                                py.unwrap_or(base_p[1]),
-                                pz.unwrap_or(base_p[2]),
-                            ])
-                        } else {
-                            entry.base.pole
-                        };
-                        if entry.space == IkSpace::World {
-                            target = world_to_mesh_point(
-                                target,
-                                world_box.middle,
-                                world_box.turn,
-                                world_box.size,
-                                mesh_middle,
-                                mesh_size,
-                            );
-                            pole = pole.map(|p| {
-                                world_to_mesh_point(
-                                    p,
-                                    world_box.middle,
-                                    world_box.turn,
-                                    world_box.size,
-                                    mesh_middle,
-                                    mesh_size,
-                                )
-                            });
-                        }
-                        resolved.push(ResolvedIk {
-                            target,
-                            pole,
-                            weight,
-                            ..entry.base.clone()
-                        });
-                    }
-                    resolved
-                };
-                if let Some(rt) = &actor.retarget {
-                    let dur = rt.duration();
-                    let anim_t = match val(actor, "time") {
-                        Some(explicit) => explicit,
-                        None => {
-                            let pace = val(actor, "pace").unwrap_or(1.0);
-                            let phase = val(actor, "phase").unwrap_or(0.0);
-                            t_sec * pace + phase * dur
-                        }
-                    };
-                    let resolved = resolve_scene_ik();
-                    all_bones.extend(rt.bones_at_with_ik(anim_t, true, &resolved));
+                let space = if actor.ik.is_empty() && actor.cloth.is_none() {
+                    actor.rest_box
                 } else {
-                    let (clip_opt, anim_t) = if skeleton.clips.is_empty() {
-                        (None, 0.0)
-                    } else {
-                        let clip = val(actor, "clip").map_or(0, |v| v.max(0.0).round() as usize).min(skeleton.clips.len() - 1);
-                        let dur = skeleton.clips[clip].duration;
-                        let anim_t = match val(actor, "time") {
-                            Some(explicit) => explicit,
-                            None => {
-                                let pace = val(actor, "pace").unwrap_or(1.0);
-                                let phase = val(actor, "phase").unwrap_or(0.0);
-                                t_sec * pace + phase * dur
-                            }
-                        };
-                        (Some(clip), anim_t)
-                    };
-                    if actor.ik.is_empty() {
-                        match clip_opt {
-                            Some(clip) => all_bones.extend(skeleton.bones_at(clip, anim_t, true)),
-                            None => all_bones.extend(skeleton.rest_bones()),
-                        }
-                    } else {
-                        let resolved = resolve_scene_ik();
-                        all_bones.extend(skeleton.pose_with_ik_looping(clip_opt, anim_t, true, &resolved));
+                    moment.state.object(&actor.name).and_then(|o| o.space().ok()).unwrap_or(actor.rest_box)
+                };
+                let mut sample = actor_sample(actor, moment.state, space);
+                if let Some(rig) = &actor.cloth {
+                    let mut resident = actor.cloth_history.borrow_mut();
+                    if resident.as_ref().is_none_or(|(shot, _)| *shot != moment.state.shot) {
+                        let object = moment.film.scene.objects.iter().find(|o| o.name.as_str() == actor.name)
+                            .expect("cloth actor is an object");
+                        let history = cloth::history(
+                            &self.cloth_history, moment.film, object, moment.state, rig, &actor.mesh,
+                            actor.retarget_assets, |state, space| actor_sample(actor, state, space),
+                        )?;
+                        *resident = Some((moment.state.shot.clone(), history));
                     }
+                    resident.as_ref().expect("loaded shot").1.write_at(moment.state.tick, &mut sample.bones);
                 }
+                all_bones.extend(sample.bones);
             }
             now.skin_bones(passes, &all_bones).map_err(of_card)?;
         }

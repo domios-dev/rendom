@@ -352,3 +352,98 @@ fn the_wind_of_the_card_is_that_of_the_plain_version() {
     println!("{worst} apart, {changed} changed");
     assert!(worst < 2e-4 && changed > 49 * rows / 10, "{worst}, {changed}");
 }
+
+#[test]
+fn keyed_scene_wind_and_vortex_match_slang() {
+    use rendom_motion::wind::{Field, Key, PositionKey, Preset, Settings, Source};
+    use rendom_shader::ShaderSource;
+
+    let (_one, gpu) = gpu();
+    let wind = Field::new(Settings {
+        seed: 9732,
+        keys: vec![
+            Key { at: 2.0, speed: Some(11.0), direction: Some(135.0), gust_strength: None },
+            Key { at: 5.0, speed: Some(2.0), direction: None, gust_strength: Some(0.9) },
+        ],
+        sources: vec![Source::Vortex {
+            position: [1.0, 0.0, 0.8],
+            keys: vec![PositionKey { at: 4.0, position: [0.0, -0.5, 1.0] }],
+            axis: [0.0, 0.0, 1.0],
+            radius: 3.0, height: 4.0, spin: 3.2, pull: 0.2, lift: 0.8,
+        }],
+        ..Preset::WindyRidge.settings()
+    }).unwrap();
+    let times = [-2.0, -0.1, 0.0, 0.41, 1.9999, 2.0, 2.0001, 4.35, 5.0, 18.5];
+    let places = [[0.0, 0.0, 0.0], [1.0, -0.5, 0.8], [-7.0, 12.0, 4.4], [-0.5, 0.25, 1.5]];
+    let mut args = Vec::<f32>::new();
+    let mut sources = Vec::new();
+    let mut expected = Vec::new();
+    for time in times {
+        let span = wind.span_at(time);
+        let s = &wind.settings;
+        let vortex = wind.vortex_samples(time).next().unwrap();
+        for place in places {
+            args.extend(place);
+            args.extend([time, span.at, span.seconds]);
+            args.extend(span.travel);
+            args.extend(span.constant);
+            args.extend(span.linear);
+            args.extend(span.quadratic);
+            args.extend(span.scalar);
+            args.extend(span.gust);
+            args.extend([s.gust_size, s.irregularity, s.turbulence, s.ground, s.reference_height, s.height_exponent, f32::from_bits(s.seed)]);
+            sources.push(vortex);
+            expected.push(wind.velocity(place, time));
+        }
+    }
+    let source = ShaderSource::text("wind_check.slang", r#"
+import wind;
+StructuredBuffer<float> args;
+StructuredBuffer<WindVortex> sources;
+RWStructuredBuffer<float4> result;
+
+float3 triple(uint i) { return float3(args[i], args[i + 1], args[i + 2]); }
+
+[shader("compute")]
+[numthreads(8, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint i = 29 * id.x;
+    float3 place = triple(i);
+    WindSpan w;
+    w.at = args[i + 4];
+    w.seconds = args[i + 5];
+    w.travel = triple(i + 6);
+    w.constantVelocity = triple(i + 9);
+    w.linearVelocity = triple(i + 12);
+    w.quadraticVelocity = triple(i + 15);
+    w.scalar = float2(args[i + 18], args[i + 19]);
+    w.gust = float2(args[i + 20], args[i + 21]);
+    SceneWind s;
+    s.gustSize = args[i + 22];
+    s.irregularity = args[i + 23];
+    s.turbulence = args[i + 24];
+    s.ground = args[i + 25];
+    s.referenceHeight = args[i + 26];
+    s.heightExponent = args[i + 27];
+    s.seed = asuint(args[i + 28]);
+    result[id.x] = float4(wind(place, args[i + 3], s, w, sources, id.x, 1), 0);
+}
+"#).include_dir(rendom_motion::SLANG_FOLDER).include_dir(rendom_core::SLANG_FOLDER);
+    let kernel = gpu.kernel(&Compiler::new().compile(&source).unwrap()).unwrap();
+    let args = gpu.upload("wind arguments", &args).unwrap();
+    let sources = gpu.upload("wind sources", &sources).unwrap();
+    let mut graph = Frame::new("wind parity");
+    let read = graph.buffer(&args);
+    let vortex = graph.buffer(&sources);
+    let result = graph.temp_buffer("wind result", 16 * expected.len() as u64);
+    graph.pass("scene wind", &kernel).read("args", read).read("sources", vortex).write("result", result).threads([expected.len() as u32, 1, 1]);
+    let back = graph.read_back(result);
+    let output = Runner::new(gpu).run(graph).unwrap().values::<[f32; 4]>(back).unwrap();
+    assert_eq!(output.len(), expected.len());
+    for (got, want) in output.iter().zip(expected) {
+        for i in 0..3 {
+            assert!((got[i] - want[i]).abs() < 0.00015, "{got:?} != {want:?}");
+        }
+    }
+}

@@ -85,6 +85,7 @@ type Coming = BTreeMap<(String, u32), JoinHandle<Result<Arc<Dots>, Error>>>;
 /// The pictures of a film. No card is needed.
 #[derive(Default)]
 pub struct Pictures {
+    pub(crate) film_folder: Option<PathBuf>,
     sources: BTreeMap<String, Arc<Source>>,
     ready: Mutex<Ready>,
     /// Pictures that a thread is reading. They count for nothing until somebody asks for them.
@@ -359,6 +360,7 @@ impl Pictures {
         }
         Error::all(errors).map_or(
             Ok(Self {
+                film_folder: Some(folder.to_owned()),
                 sources,
                 coming: Mutex::default(),
                 ready: Mutex::default(),

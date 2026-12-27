@@ -1852,3 +1852,29 @@ fn retarget_map_clip_and_scene_retarget_show_set_rm() {
     assert_eq!(film.ok("scene retarget show actor")["data"]["retarget"], Value::Null);
     assert_eq!(film.ok("scene check")["data"]["failed"], json!(0));
 }
+
+#[test]
+fn scene_wind_and_cloth_round_trip() {
+    let film = Film::boxes();
+    std::fs::create_dir_all(film.path("meshes")).unwrap();
+    std::fs::write(film.path("meshes/rig.glb"), cli_rigged_glb()).unwrap();
+    film.ok("scene mesh add rig meshes/rig.glb height=2 on=floor at=[4,0] --by anna");
+    film.ok("scene cloth add rig panel kind=light_scarf bones='[\"upper\",\"lower\",\"hand\"]' --by anna");
+    film.ok("scene cloth set rig panel weight=0.25 --by anna");
+    let shown = film.ok("scene cloth show rig");
+    assert_eq!(shown["data"]["cloth"][0]["weight"], json!(0.25));
+    assert_eq!(shown["data"]["cloth"][0]["bones"], json!(["upper", "lower", "hand"]));
+    film.ok("scene wind set windy_ridge --by anna");
+    film.ok("scene wind key at=2 speed=9 --by anna");
+    film.ok("scene wind key at=1 gust_strength=0.75 --by anna");
+    film.ok("scene wind key at=2 direction=90 --by anna");
+    film.ok("scene check");
+    let shown = film.ok("scene wind show");
+    assert_eq!(shown["data"]["settings"]["keys"], json!([
+        {"at":1.0, "gust_strength":0.75}, {"at":2.0, "speed":9.0, "direction":90.0},
+    ]));
+    film.ok("scene wind rm --by anna");
+    assert_eq!(film.ok("scene wind show")["data"]["wind"], json!(null));
+    film.ok("scene cloth rm rig panel --by anna");
+    assert_eq!(film.ok("scene cloth show rig")["data"]["cloth"], json!([]));
+}

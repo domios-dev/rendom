@@ -364,6 +364,7 @@ pub fn solve(layout: &LayoutScene, strikes: &Strikes) -> Result<SolvedLayout, Er
         frame: layout.frame,
         seed: layout.seed,
         speed: layout.speed,
+        wind: layout.wind.clone(),
         film: layout.film.clone(),
         objects: plain_objects,
         models: layout.models.clone(),

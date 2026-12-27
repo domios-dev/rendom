@@ -3,6 +3,8 @@
 mod change;
 mod hook;
 mod ik;
+mod cloth;
+mod wind;
 mod letters;
 mod mesh;
 pub(crate) mod motion;
@@ -1659,6 +1661,40 @@ pub const COMMANDS: &[Command] = &[
         next: "Add it: rendom scene mesh add NAME FILE height=METRES on=ground.",
         needs_gpu: false,
         run: Action::Json(|rest| run_path(&["scene", "mesh", "show"], rest, mesh::show)),
+    },
+    Command {
+        path: &["scene", "cloth"],
+        topic: "wind",
+        summary: "Manage wind-driven chains on a skinned mesh.",
+        usage: "rendom scene cloth (show OBJ | add OBJ NAME bones=[...] kind=... | add OBJ --auto | set OBJ NAME KEY=VALUE... | rm OBJ NAME) [--by NAME] [--scene FILE]",
+        args: &[
+            Arg { name: "<args...>", value: "", required: true, unit: "", default: "none", about: "show OBJ | add OBJ NAME bones=[...] kind=... | add OBJ --auto | set OBJ NAME KEY=VALUE... | rm OBJ NAME" },
+            Arg { name: "--by", value: "NAME", required: false, unit: "", default: "none", about: "Required for changes." },
+            Arg { name: "--auto", value: "", required: false, unit: "", default: "off", about: "Discover coat and scarf chains by bone name." },
+            BASE_REV, EXPECT_REV, DRY_RUN, SCENE, TIME,
+        ],
+        example: Example { command: "rendom scene cloth show rig", needs_gpu: false, expect: "data.cloth, data.bones, and data.proposed." },
+        errors: &[CLI, NO_FILE, UNKNOWN_NAME, CONFLICT, REV_CONFLICT, HELD, LOCKED],
+        next: "rendom guide wind",
+        needs_gpu: false,
+        run: Action::Json(|rest| run("cloth", rest, cloth::run)),
+    },
+    Command {
+        path: &["scene", "wind"],
+        topic: "wind",
+        summary: "Set the scene air velocity and its keys.",
+        usage: "rendom scene wind (show | set PRESET [KEY=VALUE...] | key at=SECONDS KEY=VALUE... | rm) [--by NAME] [--scene FILE]",
+        args: &[
+            Arg { name: "<args...>", value: "", required: true, unit: "", default: "none", about: "show | set PRESET [KEY=VALUE...] | key at=SECONDS KEY=VALUE... | rm" },
+            Arg { name: "--by", value: "NAME", required: false, unit: "", default: "none", about: "Required for changes." },
+
+            BASE_REV, EXPECT_REV, DRY_RUN, SCENE, TIME,
+        ],
+        example: Example { command: "rendom scene wind show", needs_gpu: false, expect: "data.wind and data.settings." },
+        errors: &[CLI, NO_FILE, UNKNOWN_NAME, CONFLICT, REV_CONFLICT, HELD, LOCKED],
+        next: "rendom guide wind",
+        needs_gpu: false,
+        run: Action::Json(|rest| run("wind", rest, wind::run)),
     },
     Command {
         path: &["scene", "ik"],

@@ -130,6 +130,9 @@ pub struct Scene {
     /// How its light is calculated; without the word as the finish says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<Speed>,
+    /// The world air velocity field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wind: Option<crate::wind::Wind>,
     /// The film's own shader functions and operators.
     #[serde(default)]
     pub film: Film,
@@ -313,6 +316,10 @@ pub enum Build {
         /// Optional live skeletal animation retargeting from another rig's clip.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         retarget: Option<RetargetSpec>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cloth: Vec<crate::cloth::ClothChain>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cloth_setup: Option<crate::cloth::ClothSetup>,
         /// As for [`Build::Solid`].
         #[serde(default, skip_serializing_if = "no_columns")]
         extra: Table,

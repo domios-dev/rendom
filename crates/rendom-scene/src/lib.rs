@@ -4,6 +4,8 @@
 //! not depend on `rendom-render`, so nothing here can ask how well a frame is to be drawn.
 
 mod check;
+pub mod cloth;
+pub use rendom_motion::wind;
 mod read;
 pub mod scene;
 pub mod state;

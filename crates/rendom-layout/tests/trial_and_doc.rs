@@ -463,6 +463,7 @@ fn convert_trial_rel_to_final(raw_json: &str) -> LayoutScene {
         frame: [1080, 1920],
         seed: 11,
         speed: None,
+        wind: None,
         film: Default::default(),
         objects,
         models: Default::default(),

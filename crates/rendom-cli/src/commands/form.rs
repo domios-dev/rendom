@@ -815,6 +815,7 @@ fn sample_scene_views(
         frame: scene.frame,
         seed: scene.seed,
         speed: scene.speed,
+        wind: None,
         film: Default::default(),
         objects: if need_states { scene.objects.clone() } else { Vec::new() },
         models: BTreeMap::new(),

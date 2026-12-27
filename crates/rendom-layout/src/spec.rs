@@ -34,6 +34,8 @@ pub struct LayoutScene {
     /// How its light is calculated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<rendom_scene::Speed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wind: Option<rendom_scene::wind::Wind>,
     /// The film's own shader functions and operators.
     #[serde(default)]
     pub film: Film,

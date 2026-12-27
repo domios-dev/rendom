@@ -202,5 +202,11 @@
     "example_sha256": "8559feb2739cc19246d9986306c048565399e83280ca89147a358e5a40b225f0",
     "height": 235,
     "width": 332
+  },
+  "wind": {
+    "bytes": 54257,
+    "example_sha256": "9451d27ba02bc2a68dc9d70d282ce4181cd9ecce7a819aabff9a5b8c37049346",
+    "height": 408,
+    "width": 230
   }
 }
