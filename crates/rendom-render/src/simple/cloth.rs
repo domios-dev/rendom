@@ -123,6 +123,20 @@ struct Body {
     role: Region,
 }
 
+struct ContactBounds {
+    role: Region,
+    capsule: Capsule,
+    axis: Vec3,
+    axis_length_sq: f32,
+    flank: f32,
+    front_clearance: f32,
+    lo: Vec3,
+    hi: Vec3,
+    reach: f32,
+    sweep: [Vec3; 2],
+    max_sq: f32,
+}
+
 pub(super) struct Rig {
     chains: Vec<LinkList>,
     body: Vec<Body>,
@@ -525,26 +539,37 @@ impl Rig {
                     _ => 0.008,
                 };
                 let reach = capsule.radius + margin;
+                let axis = sub(capsule.b, capsule.a);
+                let axis_length_sq = dot(axis, axis).max(1e-12);
+                let flank = capsule.radius * 0.84;
+                // Give the opening room for a knee that reaches forward.
+                // Large standing clearance makes both front panels billow.
+                let opens = back.map_or(0.0, |back| {
+                    ((-dot(axis, back) - 0.13) / 0.025).clamp(0.0, 1.0)
+                });
+                let front_clearance = 0.015 + 0.040 * opens;
                 let sweep = pose.sweep.get(i).copied().unwrap_or_default();
                 let [a, b] = sweep;
-                let extra = if body.role == Region::Leg {
-                    dot(a, a).max(dot(b, b)).sqrt()
+                let bound = if body.role == Region::Leg {
+                    reach.max(flank + front_clearance) + dot(a, a).max(dot(b, b)).sqrt()
                 } else {
-                    0.
+                    reach
                 };
-                let lo: Vec3 =
-                    std::array::from_fn(|j| capsule.a[j].min(capsule.b[j]) - reach - extra);
-                let hi: Vec3 =
-                    std::array::from_fn(|j| capsule.a[j].max(capsule.b[j]) + reach + extra);
-                (
-                    body.role,
-                    capsule,
+                let lo: Vec3 = std::array::from_fn(|j| capsule.a[j].min(capsule.b[j]) - bound);
+                let hi: Vec3 = std::array::from_fn(|j| capsule.a[j].max(capsule.b[j]) + bound);
+                ContactBounds {
+                    role: body.role,
+                    capsule: *capsule,
+                    axis,
+                    axis_length_sq,
+                    flank,
+                    front_clearance,
                     lo,
                     hi,
                     reach,
                     sweep,
-                    (reach + extra).powi(2),
-                )
+                    max_sq: bound * bound,
+                }
             })
             .collect();
         for probe in &self.probes {
@@ -574,13 +599,34 @@ impl Rig {
                 _ => 0.,
             };
             let opening = ((front - 0.2) / 0.55).clamp(0., 1.).powi(2);
-            for &(role, capsule, lo, hi, reach, [a, b], max_sq) in &bounds {
+            for &ContactBounds {
+                role,
+                capsule,
+                axis,
+                axis_length_sq,
+                flank,
+                front_clearance,
+                lo,
+                hi,
+                reach,
+                sweep: [a, b],
+                max_sq,
+            } in &bounds
+            {
                 if (0..3).any(|axis| point[axis] < lo[axis] || point[axis] > hi[axis])
                     || (!scarf && role == Region::Head)
                 {
                     continue;
                 }
-                let nearest = capsule.nearest(point);
+                let axial = dot(sub(point, capsule.a), axis) / axis_length_sq;
+                // The fitted pelvis capsule follows the torso. Its rounded
+                // lower end artificially supports the skirt below the seat.
+                // The legs provide the contact surface there.
+                if !scarf && role == Region::Trunk && axial < 0.0 {
+                    continue;
+                }
+                let part = axial.clamp(0.0, 1.0);
+                let nearest = add(capsule.a, scale(axis, part));
                 let away = sub(point, nearest);
                 let distance_sq = dot(away, away);
                 if distance_sq > max_sq {
@@ -591,19 +637,14 @@ impl Rig {
                 // out at the waist. Only the approaching surface needs room
                 // for motion during the compliant contact response.
                 let reach = if role == Region::Leg && !scarf && distance > 1e-7 {
-                    let axis = sub(capsule.b, capsule.a);
-                    let part = dot(sub(nearest, capsule.a), axis) / dot(axis, axis).max(1e-9);
                     let shift = add(a, scale(sub(b, a), part));
                     let lead = (dot(away, shift) / distance).max(0.);
-                    // The front opening spans both thighs and has no probes
-                    // in the gap. Keep clearance there as the knee bends.
                     // The fitted envelope uses the 97th percentile over
                     // the full limb. Narrow the side to its typical girth.
-                    let flank = capsule.radius * 0.84;
                     // The joint bulges beyond the shaft when the limb bends.
                     // Taper that clearance to zero at the middle of the span.
                     let end = (part * 2. - 1.).powi(4);
-                    flank + (reach - flank) * opening + 0.006 * end * (1. - opening) + lead
+                    flank + front_clearance * opening + 0.006 * end * (1. - opening) + lead
                 } else {
                     reach
                 };

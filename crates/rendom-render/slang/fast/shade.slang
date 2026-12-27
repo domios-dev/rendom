@@ -2,6 +2,13 @@
 // deterministic active lamps + 1-ray bounce/spill probe + sky + drifting air.fog.
 #include "fog.slang"
 #include "edges.slang"
+#if MESHES
+#include "tiles.slang"
+StructuredBuffer<uint> face_normals;
+#if SKINS
+#include "mesh_skin.slang"
+#endif
+#endif
 #if FILM_LIGHT
 #include "film_light.slang"
 #endif
@@ -91,6 +98,58 @@ float traceShadow(float3 origin, float3 dir, float tmax)
     if (sparams.planes != 0u && anyPlaneHit(origin, dir, tmax)) return 0.0;
     return 1.0;
 }
+
+#if MESHES
+// One for clear, zero for a cast shadow, or minus the distance to a local self-hit.
+float sunBlocker(RaytracingAccelerationStructure accel, float3 origin, float3 way, uint row, uint at, float reach)
+{
+    RayDesc desc = {origin, 0.0, way, FARTHEST};
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+    q.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, desc);
+    q.Proceed();
+    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return 1.0;
+    float distance = q.CommittedRayT();
+    if (q.CommittedInstanceID() != row || distance >= reach) return 0.0;
+#if SKINS
+    // A front-face hit on another part is a caster. A back-face hit can be
+    // the ray exiting the receiving shell through its lining.
+    if (q.CommittedTriangleFrontFace() &&
+        meshPartOf(row, q.CommittedPrimitiveIndex()) != meshPartOf(row, skins[at].x))
+        return 0.0;
+#endif
+    return -distance;
+}
+
+float meshSunShadow(Hit h, float3 way, float size, uint at, uint packed_face)
+{
+    float3 from = off_surface(h, 0.0, way);
+    if (packed_face == 0u) return traceShadow(from, way, FARTHEST);
+
+    float3 face = unpack_normal(packed_face);
+    float above = dot(face, way);
+    float radius = radians(0.5 * size);
+    float disagreement = dot(h.normal, way) - above;
+    if (above >= 3.0 * radius || disagreement <= radius)
+        return traceShadow(from, way, FARTHEST);
+
+    // Narrow lights get a shorter reach. Even very wide lights leave distant
+    // parts of a concave mesh free to cast shadows on each other.
+    float reach = min(4.0 * radius, 0.28);
+    float fly = sparams.has_flying != 0u ? sunBlocker(flying, from, way, h.row, at, reach) : 1.0;
+    if (fly == 0.0) return 0.0;
+    float land = sparams.has_landed != 0u ? sunBlocker(landed, from, way, h.row, at, reach) : 1.0;
+    if (land == 0.0 || (sparams.planes != 0u && anyPlaneHit(from, way, FARTHEST))) return 0.0;
+    float distance = -min(fly, land);
+    if (distance < 0.0) return 1.0;
+
+    // Keep the center ray for cast shadows. For a self-hit at the terminator, aim above
+    // the face by at most the apparent light width, and fade in the recovered light.
+    float bend = 1.0 - smoothstep(radius, 3.0 * radius, above);
+    float3 raised = normalize(way + (2.0 * radius * bend) * face);
+    float local = 1.0 - smoothstep(0.7 * reach, reach, distance);
+    return traceShadow(from, raised, FARTHEST) * local * lerp(1.0, 0.9, bend);
+}
+#endif
 
 float3 leavesLight(Hit h, Shown s, Skin k, float3 view, float lit, float3 way, uint index, float3 colour)
 {
@@ -330,13 +389,16 @@ void main(uint3 id : SV_DispatchThreadID)
 
     bool has_albedo = any(k.colour > 1e-5) || any(k.mirror > 1e-5);
     Far far_lights[2] = { st.key, st.rim };
+#if MESHES
+    uint packed_face = face_normals[at];
+#endif
 
     // Edge light on box/stone edges.
     [unroll]
     for (uint i = 0; i < 2; i++)
         sum += edgeLight(far_lights[i], h, k, view, frame.pixel * h.distance);
 
-    // Key & Rim lights with 1 exact hardware RT shadow ray each when active and facing.
+    // Key and rim use a center shadow ray. The key can also probe a mesh terminator.
     [unroll]
     for (uint i = 0; i < 2; i++)
     {
@@ -347,7 +409,15 @@ void main(uint3 id : SV_DispatchThreadID)
         if (!facing && !FILM_LIGHT) continue;
         if (!has_albedo && l.draw <= 0.0 && !FILM_LIGHT) continue;
 
-        float lit = facing ? traceShadow(off_surface(h, 0.0, way), way, FARTHEST) : 0.0;
+        float lit = 0.0;
+        if (facing)
+        {
+#if MESHES
+            if (i == 0) lit = meshSunShadow(h, way, l.size, at, packed_face);
+            else
+#endif
+            lit = traceShadow(off_surface(h, 0.0, way), way, FARTHEST);
+        }
         float3 col = far_light(l, h.place);
         arrives += lit * saturate(dot(k.normal, way)) * brightness(col);
         float3 line = drawnLight(l, k, view, way, col, col);
@@ -360,6 +430,9 @@ void main(uint3 id : SV_DispatchThreadID)
             only.colour = float3(0.0);
             all = max(all - surface_light(only, way, view) * col * (1.0 - shows), 0.0);
         }
+#endif
+#if MESHES && !FILM_LIGHT
+        all *= lit;
 #endif
         sum += all + lit * line;
     }
