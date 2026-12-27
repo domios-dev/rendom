@@ -832,7 +832,15 @@ const CASES: &[Case] = &[
 ];
 
 /// Codes that have a test of their own, here or, for files of triangles, in `rendom-mesh`.
-const ELSEWHERE: [&str; 4] = ["table.stale", "mesh.file", "mesh.packed", "mesh.picture"];
+const ELSEWHERE: [&str; 7] = [
+    "table.stale",
+    "mesh.file",
+    "mesh.packed",
+    "mesh.picture",
+    "ik.no_skeleton",
+    "ik.short_chain",
+    "ik.unknown_bone",
+];
 
 #[test]
 fn every_error_of_these_commands_is_met_and_names_a_next_step() {
