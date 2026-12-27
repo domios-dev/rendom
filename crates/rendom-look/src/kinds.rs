@@ -163,6 +163,7 @@ param_block! {
         streak:  number "times", 0.0 to 4.0, [1.0], "length of the stroke a moving grain leaves while the shutter is open; 0 a dot, 1 as a real camera shows it";
         forward: number "share", -0.8 to 0.8, [0.5], "0 grains look alike from all sides, near 1 they shine up with the light behind them";
         near:    number "m", 0.0 to 100.0, [1.0], "grains nearer to the camera than this fade out";
+        screen_radius: number "px", 1.0 to 64.0, [64.0], "projected grain radius at which it has faded away, before lens blur";
         mirror:  number "share", 0.0 to 1.0, [1.0], "how much of them level water shows";
         thin:    number "share", 0.0 to 1.0, [0.0], "how a grain goes that vanishes: 0 it gets smaller, 1 it stays as wide and gets fainter, as dust of stone does";
     }

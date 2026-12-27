@@ -21,6 +21,10 @@ pub fn operator() -> Operator {
         &[("place", Kind::Vec3), ("radius", Kind::F32)],
         &[
             (
+                P::Number,
+                Knob::number("carry", "share", [0.0, 1.0], 1.0, "how freely a grain follows scene wind"),
+            ),
+            (
                 P::Vector,
                 Knob::three(
                     "wind",

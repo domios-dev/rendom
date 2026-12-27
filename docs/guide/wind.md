@@ -36,13 +36,13 @@ rendom frame --at 0f
 
 ## Five values
 
-- Wind presets are `calm`, `breeze`, `windy_ridge`, `storm`. Use `scene wind show`, `set`, `key at=SECONDS` and `rm`.
+- Wind presets include `calm`, `breeze`, `windy_ridge`, `storm`, `ridge_gust` and `dust_devil`. Use `scene wind show`, `set`, `key at=SECONDS` and `rm`.
 - Key `speed`, `direction` and `gust_strength`. Direction is degrees from +X toward +Y. Turns blend direction vectors while gusts travel continuously.
 - `gust_size` is metres. `irregularity` changes the drift of the pattern over time. `turbulence` sets the strength of the small swirls.
 - Cloth bones are ordered from root to tip. Use `scene cloth show OBJ` for names and `add OBJ --auto` for named coat and scarf chains.
 - Tune `weight` (kg/m²), `width` (m), `drag`, `damping` (1/s), `stiffness` (1/s²) and `friction` using `scene cloth set OBJ NAME`.
 
-A wind object also accepts `seed`, `ground`, `reference_height`, `height_exponent` and `sources`. A vortex source has `kind: vortex`, `position`, `axis`, `radius`, `height`, `spin`, `pull`, `lift` and optional position `keys` with `at` in film seconds. Obstacle eddies, wakes and gust fronts are reserved for later.
+A wind object also accepts `seed`, `ground`, `reference_height`, `height_exponent` and `sources`. A vortex source has `kind: vortex`, `position`, `axis`, `radius`, `height`, `spin`, `pull`, `lift` and optional position `keys` with `at` in film seconds. A `gust_front` rolls over the ground from `position` at film time zero. Give it `direction` in degrees, `width` in metres from the crest to either edge, and `speed` and `strength` in m/s.
 
 Use explicit `calm` to simulate cloth with still air. Each cut starts a fresh history at 120 Hz, with two seconds of run-up by default. Change it with `build.cloth_setup.preroll`. Override inferred body contact with `build.cloth_setup.capsules` entries containing `from`, `to` and `radius` in metres. Capsule and cloth contact use a strip approximation.
 
