@@ -48,6 +48,71 @@ struct LinkList {
     material: Material,
 }
 
+/// A surface sample retains the same four influences as the rendered corner.
+/// Multiple influences let a panel between chains push on both of its edges.
+struct Probe {
+    point: Vec3,
+    weights: rendom_mesh::SkinWeight,
+    links: [Option<(usize, usize)>; 4],
+    free: bool,
+}
+
+impl Probe {
+    fn sample(skeleton: &Skeleton, lists: &[LinkList]) -> Vec<Self> {
+        let mut link = vec![None; skeleton.joints.len()];
+        for (chain, list) in lists.iter().enumerate() {
+            for (segment, &joint) in list.ids.iter().enumerate() {
+                link[joint] = Some((chain, segment));
+            }
+        }
+        let mut cells = BTreeMap::new();
+        for (&point, &weights) in skeleton.rest_places.iter().zip(&skeleton.weights) {
+            let links = std::array::from_fn(|i| {
+                let id = weights.joints[i] as usize;
+                if weights.weights[i] > 0.0 {
+                    link.get(id).copied().flatten()
+                } else {
+                    None
+                }
+            });
+            let share: f32 = links
+                .iter()
+                .zip(weights.weights)
+                .filter(|(link, _)| link.is_some())
+                .map(|(_, w)| w)
+                .sum();
+            if share < 0.15 {
+                continue;
+            }
+            // Sample once per 48 mm bind-space cell. The remaining weight of
+            // each sample is evaluated against the ordinary animated bones.
+            let cell = point.map(|v| (v / 0.048).floor() as i32);
+            let free = links
+                .iter()
+                .flatten()
+                .any(|(c, _)| lists[*c].material.free_root);
+            cells.entry(cell).or_insert(Self {
+                point,
+                weights,
+                links,
+                free,
+            });
+        }
+        cells.into_values().collect()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Region {
+    Leg,
+    Trunk,
+    Arm,
+    Head,
+    Hand,
+    Prop,
+    Custom,
+}
+
 struct Body {
     joint_a: usize,
     joint_b: usize,
@@ -55,11 +120,13 @@ struct Body {
     point_b: Vec3,
     radius: f32,
     mesh_units: bool,
+    role: Region,
 }
 
 pub(super) struct Rig {
     chains: Vec<LinkList>,
     body: Vec<Body>,
+    probes: Vec<Probe>,
     pub preroll: f32,
 }
 
@@ -173,8 +240,8 @@ impl Rig {
                 scale(tangent, reach.clamp(segment * 0.35, segment * 2.0)),
             ));
             let (weight, width, drag, damping, stiffness, bend, cone) = match chain.kind {
-                ClothKind::HeavyWool => (1.05, 0.22, 0.73, 4.2, 48.0, 12.0, 0.32),
-                ClothKind::LightScarf => (0.14, 0.12, 0.96, 2.8, 2.0, 12.0, 0.15),
+                ClothKind::HeavyWool => (1.05, 0.22, 0.59, 4.2, 32.0, 12.0, 0.70),
+                ClothKind::LightScarf => (0.19, 0.12, 0.8, 5.2, 0.0, 18.0, 0.25),
             };
             let material = Material {
                 weight: chain.weight.unwrap_or(weight),
@@ -185,6 +252,7 @@ impl Rig {
                 friction: chain.friction.unwrap_or(0.25),
                 bend,
                 cone,
+                free_root: chain.kind == ClothKind::LightScarf,
             };
             lists.push(LinkList {
                 ids,
@@ -204,6 +272,7 @@ impl Rig {
                     point_b: origin(joint_b)?,
                     radius: item.radius,
                     mesh_units: false,
+                    role: Region::Custom,
                 });
             }
         } else {
@@ -220,6 +289,8 @@ impl Rig {
                 ("forearm_L", "hand_L"),
                 ("upper_arm_R", "forearm_R"),
                 ("forearm_R", "hand_R"),
+                ("hand_R", "middle_02_R"),
+                ("hand_L", "middle_02_L"),
             ] {
                 let (Some(joint_a), Some(joint_b)) = (find(a), find(b)) else {
                     continue;
@@ -227,6 +298,11 @@ impl Rig {
                 let (point_a, point_b) = (origin(joint_a)?, origin(joint_b)?);
                 let mut distances: Vec<_> = weighted[joint_a]
                     .iter()
+                    .filter(|&&p| {
+                        let axis = sub(point_b, point_a);
+                        let t = dot(sub(p, point_a), axis) / dot(axis, axis).max(1e-8);
+                        (0.05..0.95).contains(&t)
+                    })
                     .map(|&p| {
                         let nearest = Capsule {
                             a: point_a,
@@ -239,7 +315,12 @@ impl Rig {
                     })
                     .collect();
                 if !distances.is_empty() {
-                    let rank = (distances.len() - 1) * 90 / 100;
+                    let percentile = if a.starts_with("thigh") || a.starts_with("shin") {
+                        97
+                    } else {
+                        72
+                    };
+                    let rank = (distances.len() - 1) * percentile / 100;
                     let (_, radius, _) = distances.select_nth_unstable_by(rank, f32::total_cmp);
                     body.push(Body {
                         joint_a,
@@ -248,6 +329,17 @@ impl Rig {
                         point_b,
                         radius: *radius,
                         mesh_units: true,
+                        role: if a.starts_with("thigh") || a.starts_with("shin") {
+                            Region::Leg
+                        } else if a.starts_with("hand") {
+                            Region::Hand
+                        } else if a.contains("arm") {
+                            Region::Arm
+                        } else if a == "neck" {
+                            Region::Head
+                        } else {
+                            Region::Trunk
+                        },
                     });
                 }
             }
@@ -270,7 +362,7 @@ impl Rig {
             );
             let middle = scale(add(bounds.0, bounds.1), 0.5);
             let half = scale(sub(bounds.1, bounds.0), 0.5);
-            let radius = half[0].hypot(half[1]);
+            let radius = half[0].max(half[1]);
             let extent = (half[2] - radius).max(0.0);
             let point_a = sub(middle, [0.0, 0.0, extent]);
             let point_b = add(middle, [0.0, 0.0, extent]);
@@ -281,9 +373,11 @@ impl Rig {
                 point_b,
                 radius,
                 mesh_units: true,
+                role: Region::Prop,
             });
         }
         Ok(Self {
+            probes: Probe::sample(skeleton, &lists),
             chains: lists,
             body,
             preroll: setup.map_or_else(|| ClothSetup::default().preroll, |s| s.preroll),
@@ -348,6 +442,258 @@ impl Rig {
             across,
             capsules,
         }
+    }
+
+    fn panel_limits(
+        &self,
+        chains: &mut [Chain],
+        normals: &mut [Vec<Vec3>],
+        pose: &Pose,
+        center: Vec3,
+        back: Vec3,
+    ) {
+        for (((chain, list), normal), authored) in chains
+            .iter_mut()
+            .zip(&self.chains)
+            .zip(normals.iter_mut())
+            .zip(&pose.authored)
+        {
+            let anchor = chain.points[0];
+            if !list.material.free_root {
+                // Cloth around the waist can billow and fold, but
+                // the fabric running across the panels resists
+                // sliding around the hips as the wearer turns.
+                let radial = sub(anchor, center);
+                let outside = unit([radial[0], radial[1], 0.], [0.0; 3]);
+                let across = [-outside[1], outside[0], 0.0];
+                for (point, &target) in chain.points.iter_mut().zip(authored).skip(1) {
+                    let delta = sub(*point, target);
+                    let shear = dot(across, delta);
+                    let inward = dot(outside, delta).min(0.0);
+                    *point = sub(
+                        *point,
+                        add(scale(across, shear * 0.08), scale(outside, inward * 0.18)),
+                    );
+                }
+                continue;
+            }
+            if !self.body.iter().any(|b| {
+                b.role == Region::Trunk
+                    && list.bind[0][1] < b.point_b[1]
+                    && list.bind[0][2] >= b.point_b[2]
+            }) {
+                continue;
+            }
+            // Allow the collar to wrap around either shoulder,
+            // but prevent a gust from flipping it through the torso.
+            for (point, n) in chain.points.iter_mut().zip(normal).skip(1) {
+                let relative = sub(*point, anchor);
+                let behind = dot(relative, back);
+                let offset = sub(relative, scale(back, behind));
+                let side = offset[0].hypot(offset[1]);
+                let clearance = list.material.width * 0.62 - 0.12 * side;
+                if behind < clearance {
+                    *point = add(*point, scale(back, (clearance - behind) * 0.32));
+                    *n = back;
+                }
+            }
+        }
+    }
+
+    fn surface_contacts(
+        &self,
+        chains: &[Chain],
+        pose: &Pose,
+        bones: &[BoneMatrix],
+        to_world: impl Fn(Vec3) -> Vec3,
+        center: Option<Vec3>,
+        back: Option<Vec3>,
+        corrections: &mut [Vec<(Vec3, f32)>],
+    ) {
+        let margin = 0.008;
+        for probe in &self.probes {
+            let mut point = [0.0; 3];
+            for (j, w) in probe.weights.joints.iter().zip(probe.weights.weights) {
+                if w > 0.0 {
+                    point = add(point, scale(transform(&bones[*j as usize], probe.point), w));
+                }
+            }
+            let point = to_world(point);
+            let mut push = [0.0; 3];
+            let scarf = probe.free;
+            let side = center.map(|center| {
+                let mut normal = [0.; 3];
+                for (influence, weight) in probe.links.iter().zip(probe.weights.weights) {
+                    if let Some((c, _)) = influence {
+                        normal = add(normal, scale(sub(pose.authored[*c][0], center), weight));
+                    }
+                }
+                unit([normal[0], normal[1], 0.], [0.; 3])
+            });
+            for (body, capsule) in self.body.iter().zip(&pose.capsules) {
+                if !scarf && body.role == Region::Head {
+                    continue;
+                }
+                let reach = capsule.radius
+                    + match body.role {
+                        Region::Leg => 0.028,
+                        Region::Prop => 0.021,
+                        Region::Hand => 0.018,
+                        _ => margin,
+                    };
+                if (0..3).any(|axis| {
+                    point[axis] < capsule.a[axis].min(capsule.b[axis]) - reach
+                        || point[axis] > capsule.a[axis].max(capsule.b[axis]) + reach
+                }) {
+                    continue;
+                }
+                let away = sub(point, capsule.nearest(point));
+                let distance = dot(away, away).sqrt();
+                if distance < reach && distance > 1e-7 {
+                    let mut normal = scale(away, 1.0 / distance);
+                    let outward = match body.role {
+                        Region::Head | Region::Trunk if scarf => back,
+                        Region::Leg | Region::Trunk => side,
+                        _ => None,
+                    };
+                    if let Some(outward) = outward {
+                        let along = dot(normal, outward);
+                        if along < 0.4 {
+                            normal = unit(add(normal, scale(outward, 1.0 - along)), outward);
+                        }
+                    }
+                    if scarf && matches!(body.role, Region::Head | Region::Trunk | Region::Arm) {
+                        normal = unit([normal[0], normal[1], normal[2].min(0.0)], normal);
+                    }
+                    // Give priority to external rigid obstacles, where
+                    // the cloth has to slide between two bodies.
+                    let strength = match body.role {
+                        Region::Prop => 2.0,
+                        Region::Leg => 1.5,
+                        _ => 1.0,
+                    };
+                    push = add(push, scale(normal, (reach - distance) * strength));
+                }
+            }
+            if dot(push, push) < 1e-12 {
+                continue;
+            }
+            for (link, w) in probe.links.iter().zip(probe.weights.weights) {
+                let Some((c, i)) = *link else { continue };
+                if w < 0.01 {
+                    continue;
+                }
+                let chain = &chains[c];
+                let edge = sub(chain.points[i + 1], chain.points[i]);
+                let part = (dot(sub(point, chain.points[i]), edge) / dot(edge, edge).max(1e-8))
+                    .clamp(0.0, 1.0);
+                for (at, share) in [(i, 1.0 - part), (i + 1, part)] {
+                    if at == 0 || share < 0.01 {
+                        continue;
+                    }
+                    let (sum, weight) = &mut corrections[c][at];
+                    *sum = add(*sum, scale(push, w * share));
+                    *weight += w * share;
+                }
+            }
+        }
+    }
+
+    fn advance(
+        &self,
+        chains: &mut [Chain],
+        pose: &Pose,
+        sample: &Sample,
+        mesh: &Mesh,
+        offset: Vec3,
+        ground: f32,
+        wind: impl Fn(Vec3) -> Vec3,
+    ) {
+        let mut projected = Sample {
+            bones: sample.bones.clone(),
+            clock: sample.clock,
+            space: sample.space,
+        };
+        projected.space.middle = add(projected.space.middle, offset);
+        let space = projected.space;
+        let to_world = |p| {
+            mesh_to_world_point(
+                p,
+                space.middle,
+                space.turn,
+                space.size,
+                mesh.middle(),
+                mesh.size(),
+            )
+        };
+        let mut corrections: Vec<_> = chains
+            .iter()
+            .map(|chain| vec![([0.0; 3], 0.0f32); chain.points.len()])
+            .collect();
+        let mut pass = 0;
+        let center = self
+            .body
+            .iter()
+            .zip(&pose.capsules)
+            .find(|(b, _)| b.role == Region::Trunk)
+            .map(|(_, b)| b.a);
+        let back = self
+            .body
+            .iter()
+            .rposition(|b| b.role == Region::Trunk)
+            .map(|i| {
+                let b = &self.body[i];
+                let matrix = &sample.bones[b.joint_a];
+                let facing = rotate(
+                    space.turn,
+                    sub(transform(matrix, [0., -1., 0.]), transform(matrix, [0.; 3])),
+                );
+                unit([facing[0], facing[1], 0.], [0., -1., 0.])
+            });
+        cloth::step(
+            chains,
+            &pose.authored,
+            &pose.across,
+            |chains, normals| {
+                if let (Some(center), Some(back)) = (center, back) {
+                    self.panel_limits(chains, normals, pose, center, back);
+                }
+                pass += 1;
+                if pass != 1 && pass != 4 {
+                    return;
+                }
+                projected.bones.copy_from_slice(&sample.bones);
+                self.skin(chains, &mut projected, mesh);
+                self.surface_contacts(
+                    chains,
+                    pose,
+                    &projected.bones,
+                    to_world,
+                    center,
+                    back,
+                    &mut corrections,
+                );
+                for ((chain, changes), normal) in
+                    chains.iter_mut().zip(&mut corrections).zip(normals)
+                {
+                    for (i, (sum, weight)) in changes.iter_mut().enumerate().skip(1) {
+                        if *weight > 0.0 {
+                            let delta = scale(*sum, 1.0 / weight.max(0.5));
+                            // Compliant contact with a bounded impulse avoids
+                            // launching a light tail from a deep initial overlap.
+                            let correction =
+                                scale(delta, 0.22 / (1.0 + dot(delta, delta).sqrt() / 0.035));
+                            normal[i] = unit(correction, [0.0; 3]);
+                            chain.points[i] = add(chain.points[i], correction);
+                            *weight = 0.0;
+                            *sum = [0.0; 3];
+                        }
+                    }
+                }
+            },
+            ground,
+            wind,
+        );
     }
 
     fn skin(&self, chains: &[Chain], sample: &mut Sample, mesh: &Mesh) {
@@ -477,7 +823,6 @@ pub(super) fn history(
     film: Film<'_>,
     object: &Object,
     state: &FrameState,
-    rig: &Rig,
     mesh: &Mesh,
     retarget_assets: Option<Digest>,
     sample: impl Fn(&FrameState, WorldBox) -> Sample,
@@ -490,21 +835,20 @@ pub(super) fn history(
         .expect("known shot");
     let start = shot.from.resolve(&film.time.strikes)?;
     let end = state.shot_end;
-    let mut scene = film.scene.clone();
-    scene.objects.retain(|o| o.name == object.name);
-    scene
+    let tracks: Vec<_> = film
+        .scene
         .tracks
-        .retain(|name, _| is_pose_track(&object.name, name.as_str()));
-    scene.shots.retain(|s| s.name == state.shot);
-    keep_pose_inputs(&mut scene);
+        .iter()
+        .filter(|(name, _)| is_pose_track(&object.name, name.as_str()))
+        .collect();
     let key = Digest::of(&json(&(
         object.at,
         object.yaw,
         object.size,
         &object.build,
         retarget_assets,
-        &scene.wind,
-        &scene.tracks,
+        &film.scene.wind,
+        tracks,
         &film.time.strikes,
         start,
         end,
@@ -516,6 +860,24 @@ pub(super) fn history(
         cache.push_back(entry);
         return Ok(history);
     }
+    let Build::Mesh {
+        cloth, cloth_setup, ..
+    } = &object.build
+    else {
+        unreachable!()
+    };
+    let rig = Rig::new(
+        mesh.skeleton.as_ref().expect("skinned mesh"),
+        cloth,
+        cloth_setup.as_ref(),
+    )?;
+    let mut scene = film.scene.clone();
+    scene.objects.retain(|o| o.name == object.name);
+    scene
+        .tracks
+        .retain(|name, _| is_pose_track(&object.name, name.as_str()));
+    scene.shots.retain(|s| s.name == state.shot);
+    keep_pose_inputs(&mut scene);
     let field = scene
         .wind
         .as_ref()
@@ -590,11 +952,17 @@ pub(super) fn history(
                 ..*b
             })
             .collect();
-        cloth::step(
+        let shifted = Pose {
+            authored,
+            across: pose.across.clone(),
+            capsules,
+        };
+        rig.advance(
             &mut chains,
-            &authored,
-            &pose.across,
-            &capsules,
+            &shifted,
+            &first,
+            mesh,
+            scale(entry, t),
             ground,
             |p| wind_at(Tick(start.0 - (step - 1) * STEP), p),
         );
@@ -664,14 +1032,9 @@ pub(super) fn history(
             }
         }
         if i != 0 || pre == 0 {
-            cloth::step(
-                &mut chains,
-                &pose.authored,
-                &pose.across,
-                &pose.capsules,
-                ground,
-                |p| wind_at(tick, p),
-            );
+            rig.advance(&mut chains, &pose, &sample, mesh, [0.0; 3], ground, |p| {
+                wind_at(tick, p)
+            });
         }
         previous = Some((sample.clock, sample.space.turn, pose));
         rig.skin(&chains, &mut sample, mesh);
@@ -959,10 +1322,6 @@ mod tests {
         };
         let actor = &scene.objects[0];
         let mesh = sibling_rig();
-        let Build::Mesh { cloth, .. } = &actor.build else {
-            unreachable!()
-        };
-        let rig = Rig::new(mesh.skeleton.as_ref().unwrap(), cloth, None).unwrap();
         let build = |time: &FilmTime, ask| {
             let cache = Histories::default();
             let state = state_at(&scene, &time.strikes, ask).unwrap();
@@ -971,7 +1330,7 @@ mod tests {
                 time,
                 folder: Path::new("."),
             };
-            history(&cache, film, actor, &state, &rig, &mesh, None, |s, b| {
+            history(&cache, film, actor, &state, &mesh, None, |s, b| {
                 sample(&mesh, s, b)
             })
             .unwrap()
@@ -1021,7 +1380,6 @@ mod tests {
             film,
             actor,
             &state,
-            &rig,
             &mesh,
             None,
             |state, space| {
@@ -1148,25 +1506,54 @@ mod tests {
             let mesh = Mesh::of(&rendom_mesh::Bytes::read(&dir.join(file)).unwrap()).unwrap();
             let skeleton = mesh.skeleton.as_ref().unwrap();
             let rig = Rig::new(skeleton, cloth, cloth_setup.as_ref()).unwrap();
-            let cloth_joints: std::collections::BTreeSet<_> = rig
-                .chains
-                .iter()
-                .flat_map(|c| c.ids.iter().copied())
-                .collect();
-            let corners: Vec<_> = skeleton
-                .rest_places
-                .iter()
-                .zip(&skeleton.weights)
-                .filter(|(_, w)| {
-                    w.joints
-                        .iter()
-                        .zip(w.weights)
-                        .filter(|(j, _)| cloth_joints.contains(&usize::from(**j)))
-                        .map(|(_, w)| w)
-                        .sum::<f32>()
-                        > 0.1
-                })
-                .collect();
+            let mut matrices = Vec::new();
+            let mut samples = Vec::new();
+            if variant == "calm" {
+                let state = state_at(&scene, &clock.strikes, Tick(280_000)).unwrap();
+                let space = state.object(actor.name.as_str()).unwrap().space().unwrap();
+                let pose = rig.pose(&sample(&mesh, &state, space), &mesh);
+
+                let body = sample(&mesh, &state, space);
+                let mut chains: Vec<_> = rig
+                    .chains
+                    .iter()
+                    .zip(&pose.authored)
+                    .map(|(list, points)| Chain::new(points.clone(), list.material, [0.; 3]))
+                    .collect();
+                for _ in 0..360 {
+                    rig.advance(&mut chains, &pose, &body, &mesh, [0.; 3], 0., |_| [0.; 3]);
+                }
+                for (list, chain) in rig
+                    .chains
+                    .iter()
+                    .zip(&chains)
+                    .filter(|(list, _)| list.material.free_root)
+                {
+                    for (joint, link) in list.ids.iter().zip(chain.points.windows(2)) {
+                        let angle = (-unit(sub(link[1], link[0]), [0.; 3])[2])
+                            .clamp(-1., 1.)
+                            .acos()
+                            .to_degrees();
+                        let mut gap = f32::INFINITY;
+                        for b in &pose.capsules {
+                            for n in 1..=12 {
+                                let p = rendom_core::math::mix(link[0], link[1], n as f32 / 12.);
+                                gap = gap.min(distance(p, b.nearest(p)) - b.radius);
+                            }
+                        }
+                        eprintln!(
+                            "{} angle {:.1}, closest support {:.1} mm",
+                            skeleton.joints[*joint].name,
+                            angle,
+                            gap * 1000.
+                        );
+                        assert!(
+                            angle <= 15.0 || gap <= 0.01,
+                            "unsupported scarf link after three seconds in calm"
+                        );
+                    }
+                }
+            }
             let film = Film {
                 scene: &scene,
                 time: clock,
@@ -1178,7 +1565,7 @@ mod tests {
                 let at = shot.from.resolve(&clock.strikes).unwrap();
                 let state = state_at(&scene, &clock.strikes, at).unwrap();
                 let begin = Instant::now();
-                history(&cache, film, actor, &state, &rig, &mesh, None, |s, b| {
+                history(&cache, film, actor, &state, &mesh, None, |s, b| {
                     sample(&mesh, s, b)
                 })
                 .unwrap();
@@ -1190,9 +1577,6 @@ mod tests {
             let mut old_shot = None;
             let mut old_time = 0.0;
             let mut wraps = BTreeMap::new();
-            let mut leg = BTreeMap::new();
-            let mut body = BTreeMap::new();
-            let mut lamp = BTreeMap::new();
             let mut rest_lengths: Option<Vec<Vec<f32>>> = None;
             let mut tick = Tick(0);
             let mut frame = 0;
@@ -1213,12 +1597,13 @@ mod tests {
                             .collect(),
                     );
                 }
-                let h = history(&cache, film, actor, &state, &rig, &mesh, None, |s, b| {
+                let h = history(&cache, film, actor, &state, &mesh, None, |s, b| {
                     sample(&mesh, s, b)
                 })
                 .unwrap();
                 let mut bones = authored.bones.clone();
                 h.write_at(tick, &mut bones);
+                matrices.extend_from_slice(&bones);
                 let to_world = |p| {
                     mesh_to_world_point(
                         p,
@@ -1233,6 +1618,7 @@ mod tests {
                 for (i, c) in rig.chains.iter().enumerate() {
                     let last = *c.ids.last().unwrap();
                     let tip = to_world(transform(&bones[last], *c.bind.last().unwrap()));
+                    samples.push(tip);
                     if let Some(before) = old[i] {
                         let step = sub(tip, before);
                         let size = distance(step, [0.0; 3]);
@@ -1264,43 +1650,23 @@ mod tests {
                     wraps.insert(frame, steps);
                 }
                 old_time = authored.clock.time;
-                let capsules = rig.pose(&authored, &mesh).capsules;
-                let mut depth = [0.0_f32; 3];
-                for (p, w) in &corners {
-                    let skin = w
-                        .joints
-                        .iter()
-                        .zip(w.weights)
-                        .filter(|(_, weight)| *weight > 0.0)
-                        .fold([0.0; 3], |p0, (&j, weight)| {
-                            add(p0, scale(transform(&bones[usize::from(j)], **p), weight))
-                        });
-                    let point = to_world(skin);
-                    for (i, b) in capsules.iter().enumerate() {
-                        let name = &skeleton.joints[rig.body[i].joint_a].name;
-                        let group = if name.starts_with("thigh_") || name.starts_with("shin_") {
-                            0
-                        } else if name.ends_with("_lantern") || name.ends_with("_lamp") {
-                            2
-                        } else {
-                            1
-                        };
-                        depth[group] =
-                            depth[group].max(b.radius - distance(b.nearest(point), point));
-                    }
-                }
-                for (out, depth) in [&mut leg, &mut body, &mut lamp].into_iter().zip(depth) {
-                    if depth > 0.00001 {
-                        out.insert(frame, depth * 1000.0);
-                    }
-                }
                 frame += 1;
                 tick = rate.frame_to_tick(frame);
             }
+            std::fs::write(
+                dir.join(format!("{variant}.bones")),
+                bytemuck::cast_slice(&matrices),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join(format!("{variant}.tips")),
+                bytemuck::cast_slice(&samples),
+            )
+            .unwrap();
             result.insert(variant, json!({
-            "history_seconds_two_shots": built, "cloth_corners": corners.len(),
+            "history_seconds_two_shots": built,
             "chain_max_step_delta_stretch_mm": cloth.iter().zip(worst).map(|(c, w)| (c.name.as_str(), w.map(|v| v * 1000.0))).collect::<BTreeMap<_,_>>(),
-            "wraps":wraps, "leg_capsule_mm":leg, "body_capsule_mm":body, "lamp_capsule_mm":lamp,
+            "wraps":wraps,
         }));
         }
         let mut scene =
@@ -1313,17 +1679,10 @@ mod tests {
             .iter()
             .find(|o| o.name.as_str() == "actor")
             .unwrap();
-        let Build::Mesh {
-            file,
-            cloth,
-            cloth_setup,
-            ..
-        } = &actor.build
-        else {
+        let Build::Mesh { file, .. } = &actor.build else {
             unreachable!()
         };
         let mesh = Mesh::of(&rendom_mesh::Bytes::read(&dir.join(file)).unwrap()).unwrap();
-        let rig = Rig::new(mesh.skeleton.as_ref().unwrap(), cloth, cloth_setup.as_ref()).unwrap();
         let state = state_at(&scene, &time.strikes, Tick(0)).unwrap();
         let film = Film {
             scene: &scene,
@@ -1334,7 +1693,7 @@ mod tests {
         let start = Instant::now();
         for _ in 0..5 {
             let cache = Histories::default();
-            history(&cache, film, actor, &state, &rig, &mesh, None, |s, b| {
+            history(&cache, film, actor, &state, &mesh, None, |s, b| {
                 sample(&mesh, s, b)
             })
             .unwrap();

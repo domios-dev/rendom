@@ -15,6 +15,7 @@ pub struct Material {
     pub friction: f32,
     pub bend: f32,
     pub cone: f32,
+    pub free_root: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -136,8 +137,11 @@ impl Chain {
             };
             let memory = scale(sub(authored[i], at), m.stiffness);
             let force = add(add(add(drag, lift), add(memory, bend)), [0.0, 0.0, -9.81]);
-            let force = scale(force, 1.0_f32.min(350.0 / length(force).max(1e-6)));
-            let v = add(scale(self.velocities[i], damping), scale(force, DT));
+
+            // Integrate quadratic drag implicitly along the current relative flow.
+            let brake = pressure * (0.12 + 0.88 * incidence.abs());
+            let acceleration = scale(force, 1.0 / (1.0 + brake * DT));
+            let v = add(scale(self.velocities[i], damping), scale(acceleration, DT));
             self.points[i] = add(at, scale(v, DT));
         }
     }
@@ -152,16 +156,24 @@ impl Chain {
         };
         let previous = direction(sub(old[i], old[i - 1]), rest);
         let way = direction(sub(target, base), previous);
-        let way = inside_cone(way, axis, self.material.cone, previous);
-        // Keep contact corrections angular as well as inertial. Over a render
-        // frame even a small angular correction moves the end of a long scarf.
-        inside_cone(way, previous, 0.9996, axis)
+        if i == 1 && self.material.free_root {
+            way
+        } else {
+            inside_cone(way, axis, self.material.cone, previous)
+        }
     }
 
     fn lengths_and_limits(&mut self, authored: &[Vec3], old: &[Vec3]) {
         for i in 1..self.points.len() {
             let way = self.limited_way(i, self.points[i], authored, old);
-            self.points[i] = add(self.points[i - 1], scale(way, self.lengths[i - 1]));
+            let previous = direction(sub(old[i], old[i - 1]), way);
+            // Rotational drag damps short-wavelength bending and dissipates
+            // energy continuously, without clipping to a fixed angular step.
+            let change = sub(way, previous);
+            let rotational_speed = length(change) / DT;
+            let resistance = 0.03 + 0.012 * rotational_speed;
+            let damped = direction(add(way, scale(previous, resistance)), way);
+            self.points[i] = add(self.points[i - 1], scale(damped, self.lengths[i - 1]));
         }
     }
 
@@ -173,84 +185,10 @@ impl Chain {
         }
     }
 
-    fn contact(
-        &mut self,
-        capsules: &[Capsule],
-        ground: f32,
-        authored: &[Vec3],
-        old: &[Vec3],
-        across: Vec3,
-        normals: &mut [Vec3],
-    ) {
+    fn ground_contact(&mut self, ground: f32, normals: &mut [Vec3]) {
         let radius = self.half_thickness();
-        let width = self.material.width * 0.38;
         for i in 1..self.points.len() {
             let before = self.points[i - 1];
-            let after = self.points[i];
-            let max_push = self.lengths[i - 1] * 0.25;
-            for capsule in capsules
-                .iter()
-                .filter(|c| c.near_link(before, after, radius + width + max_push))
-            {
-                let axis = direction(sub(self.points[i], before), [0.0, 0.0, -1.0]);
-                let across = direction(sub(across, scale(axis, dot(across, axis))), [0.0; 3]);
-                let reach = capsule.radius + radius;
-                // Check the edges as well as the centre. Correct the deepest
-                // point first to avoid stacking several pushes from one limb.
-                let mut contact = None;
-                for part in [0.35, 0.70, 1.0] {
-                    let center = add(before, scale(sub(self.points[i], before), part));
-                    for edge in [-width, 0.0, width] {
-                        let shift = scale(across, edge);
-                        let point = add(center, shift);
-                        let near = capsule.nearest(point);
-                        let away = sub(point, near);
-                        let gap = dot(away, away);
-                        if gap >= reach * reach {
-                            continue;
-                        }
-                        let carried = add(
-                            add(
-                                authored[i - 1],
-                                scale(sub(authored[i], authored[i - 1]), part),
-                            ),
-                            shift,
-                        );
-                        let authored_side = sub(carried, capsule.nearest(carried));
-                        if i == 1
-                            && part < 0.5
-                            && dot(authored_side, authored_side) < capsule.radius.powi(2)
-                        {
-                            // The seam can begin inside the body envelope.
-                            continue;
-                        }
-                        let depth = reach - gap.sqrt();
-                        let last =
-                            add(add(old[i - 1], scale(sub(old[i], old[i - 1]), part)), shift);
-                        let previous_side = direction(
-                            sub(last, capsule.nearest(last)),
-                            direction(authored_side, [1.0, 0.0, 0.0]),
-                        );
-                        let normal = inside_cone(
-                            direction(away, previous_side),
-                            previous_side,
-                            0.35,
-                            authored_side,
-                        );
-                        let distance = (depth / part).min(max_push);
-                        if contact.is_none_or(|(previous, _)| distance > previous) {
-                            contact = Some((distance, normal));
-                        }
-                    }
-                }
-                if let Some((distance, normal)) = contact {
-                    let target = add(self.points[i], scale(normal, distance));
-                    let way = self.limited_way(i, target, authored, old);
-                    self.turn_link(i, way);
-                    normals[i] = normal;
-                }
-            }
-
             // Constrain the height on the link's sphere instead of shortening
             // it against the ground. Endpoints are visited from root to tip.
             let surface = ground + radius;
@@ -275,7 +213,7 @@ pub fn step(
     chains: &mut [Chain],
     authored: &[Vec<Vec3>],
     crosswise: &[Vec3],
-    capsules: &[Capsule],
+    mut contact: impl FnMut(&mut [Chain], &mut [Vec<Vec3>]),
     ground: f32,
     wind: impl Fn(Vec3) -> Vec3,
 ) {
@@ -291,15 +229,12 @@ pub fn step(
                 separate(other, &mut right[0], &authored[i], &authored[j]);
             }
         }
-        for ((((chain, pose), previous), across), normal) in chains
-            .iter_mut()
-            .zip(authored)
-            .zip(&old)
-            .zip(crosswise)
-            .zip(&mut normals)
+        contact(chains, &mut normals);
+        for (((chain, pose), previous), normal) in
+            chains.iter_mut().zip(authored).zip(&old).zip(&mut normals)
         {
             chain.lengths_and_limits(pose, previous);
-            chain.contact(capsules, ground, pose, previous, *across, normal);
+            chain.ground_contact(ground, normal);
         }
     }
     for ((chain, old), normals) in chains.iter_mut().zip(old).zip(normals) {
@@ -313,7 +248,10 @@ pub fn step(
             } else {
                 chain.material.friction
             };
-            let v = add(scale(tangent, 1.0 - friction), scale(n, normal.max(0.0)));
+            let emitted = normal
+                .max(0.0)
+                .min(dot(chain.velocities[i], n).max(0.0) + 0.04);
+            let v = add(scale(tangent, 1.0 - friction), scale(n, emitted));
             chain.velocities[i] = scale(v, 1.0_f32.min(7.5 / length(v).max(1e-6)));
         }
     }
@@ -375,7 +313,7 @@ fn separate(a: &mut Chain, b: &mut Chain, rest_a: &[Vec3], rest_b: &[Vec3]) {
             let left_a = if i > 1 { 1.0 - s } else { 0.0 };
             let left_b = if j > 1 { 1.0 - t } else { 0.0 };
             let mobility = left_a * left_a + s * s + left_b * left_b + t * t;
-            let push = scale(normal, (clearance - dist) / mobility.max(0.5));
+            let push = scale(normal, 0.12 * (clearance - dist) / mobility.max(0.5));
             a.points[i - 1] = sub(a.points[i - 1], scale(push, left_a));
             a.points[i] = sub(a.points[i], scale(push, s));
             b.points[j - 1] = add(b.points[j - 1], scale(push, left_b));
@@ -398,6 +336,7 @@ mod tests {
             friction: 0.2,
             bend: 0.0,
             cone: -0.5,
+            free_root: false,
         }
     }
 
@@ -410,7 +349,7 @@ mod tests {
                 &mut chains,
                 std::slice::from_ref(&rest),
                 &[[0.0, 1.0, 0.0]],
-                &[],
+                |_, _| {},
                 0.0,
                 |_| [0.0; 3],
             );
@@ -433,7 +372,7 @@ mod tests {
                 &mut chains,
                 std::slice::from_ref(&rest),
                 &[[0.0, 1.0, 0.0]],
-                &[],
+                |_, _| {},
                 0.0,
                 |_| [0.0; 3],
             );
@@ -454,7 +393,7 @@ mod tests {
                 &mut chains,
                 std::slice::from_ref(&rest),
                 &[[1.0, 0.0, 0.0]],
-                &[],
+                |_, _| {},
                 0.0,
                 |_| [speed, 0.0, 0.0],
             );

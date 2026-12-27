@@ -1,6 +1,6 @@
 //! The geometry of `rendom-geometry` behind the border of a frame.
 
-use super::cloth::{self, AnimationClock, Histories, History, Rig, Sample};
+use super::cloth::{self, AnimationClock, Histories, History, Sample};
 use crate::cache::{Cache, CachedMesh, canonical_key, file_stamp};
 use crate::error::of_card;
 use crate::parts::{self, Film, Moment, Pieces, World};
@@ -56,7 +56,7 @@ struct SkinnedActor {
     retarget: Option<RetargetSession>,
     /// Fallback world transform when CPU object space is unavailable.
     rest_box: WorldBox,
-    cloth: Option<Rig>,
+    cloth: bool,
     cloth_history: RefCell<Option<(Name, Arc<History>)>>,
     retarget_assets: Option<Digest>,
 }
@@ -912,10 +912,10 @@ impl Geometry {
                     _ => None,
                 }),
             ) {
-                let (ik_targets, retarget_spec, cloth, setup) = match &object.build {
-                    Build::Mesh { ik, retarget, cloth, cloth_setup, .. } =>
-                        (ik.as_slice(), retarget.as_ref(), cloth.as_slice(), cloth_setup.as_ref()),
-                    _ => (&[][..], None, &[][..], None),
+                let (ik_targets, retarget_spec, cloth) = match &object.build {
+                    Build::Mesh { ik, retarget, cloth, .. } =>
+                        (ik.as_slice(), retarget.as_ref(), cloth.as_slice()),
+                    _ => (&[][..], None, &[][..]),
                 };
                 if let Some(skel) = m_arc.skeleton.as_ref() {
                     let mut actor_ik = Vec::with_capacity(ik_targets.len());
@@ -941,7 +941,7 @@ impl Geometry {
                     } else {
                         (None, None)
                     };
-                    let cloth = (scene.wind.is_some() && !cloth.is_empty()).then(|| Rig::new(skel, cloth, setup)).transpose()?;
+                    let cloth = scene.wind.is_some() && !cloth.is_empty();
                     skinned.push(SkinnedActor {
                         name: object.name.as_str().to_owned(),
                         group_index: Some(group_index),
@@ -1231,19 +1231,19 @@ impl parts::Geometry for Geometry {
         if !self.skinned.is_empty() {
             let mut all_bones = Vec::new();
             for actor in &self.skinned {
-                let space = if actor.ik.is_empty() && actor.cloth.is_none() {
+                let space = if actor.ik.is_empty() && !actor.cloth {
                     actor.rest_box
                 } else {
                     moment.state.object(&actor.name).and_then(|o| o.space().ok()).unwrap_or(actor.rest_box)
                 };
                 let mut sample = actor_sample(actor, moment.state, space);
-                if let Some(rig) = &actor.cloth {
+                if actor.cloth {
                     let mut resident = actor.cloth_history.borrow_mut();
                     if resident.as_ref().is_none_or(|(shot, _)| *shot != moment.state.shot) {
                         let object = moment.film.scene.objects.iter().find(|o| o.name.as_str() == actor.name)
                             .expect("cloth actor is an object");
                         let history = cloth::history(
-                            &self.cloth_history, moment.film, object, moment.state, rig, &actor.mesh,
+                            &self.cloth_history, moment.film, object, moment.state, &actor.mesh,
                             actor.retarget_assets, |state, space| actor_sample(actor, state, space),
                         )?;
                         *resident = Some((moment.state.shot.clone(), history));
