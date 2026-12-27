@@ -999,7 +999,27 @@ fn touchdown_does_not_reverse_the_step_and_swing_clears_the_floor() {
     source.clips.push(Clip { name: "step".into(), duration: 1.25, channels });
     let mut map = RetargetMap::build(&source, &target, None).unwrap();
     map.ik.foot_pitch_degrees = [Some(0.0); 2];
-    let lock = RetargetSession::new(source, target.clone(), &map, 0).unwrap();
+    let lock = RetargetSession::new(source.clone(), target.clone(), &map, 0).unwrap();
+    map.ik.feet = false;
+    let free = RetargetSession::new(source, target.clone(), &map, 0).unwrap();
+    let hip_height = |session: &RetargetSession, frame| {
+        let worlds = session.node_worlds_at(frame as f32 / 24.0, false);
+        (pos(&worlds[9])[2] + pos(&worlds[12])[2]) * 0.5
+    };
+    let mut previous = [0.0; 2];
+    let mut added_acceleration = 0.0_f32;
+    for frame in 0..=30 {
+        let correction = hip_height(&lock, frame) - hip_height(&free, frame);
+        if frame >= 2 {
+            let acceleration = correction - 2.0 * previous[1] + previous[0];
+            added_acceleration = added_acceleration.max(acceleration.abs());
+        }
+        previous = [previous[1], correction];
+    }
+    assert!(
+        added_acceleration <= 0.003,
+        "foot lock added {added_acceleration} m/frame² to hip acceleration"
+    );
     let mut last = pos(&lock.node_worlds_at(0.79, false)[11])[1];
     let mut largest_reverse = 0.0_f32;
     for frame in 80..=112 {

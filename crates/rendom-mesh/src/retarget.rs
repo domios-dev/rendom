@@ -2424,6 +2424,7 @@ impl RetargetSession {
                         hip: pos_of(&worlds[leg.tgt_thigh]),
                         radius: v_len(v_add(segments[0], segments[1])),
                         max_reach: self.leg_reach * (l1 + l2),
+                        lengths: [l1, l2],
                         rotation,
                         flat_rotation: level_foot_rotation(
                             rotation,
@@ -2523,14 +2524,21 @@ impl RetargetSession {
         let mut track = vec![[0.0_f64; CONTACT_CHANNELS]; times.len()];
         for iteration in 0..9 {
             let mut solve = ContactSystem::new(times.len() * CONTACT_CHANNELS);
+            let mut knee_curves = vec![[None; 2]; times.len()];
             for (i, (poses, channels)) in frames.iter().zip(&track).enumerate() {
                 let start = i * CONTACT_CHANNELS;
                 for channel in 0..CONTACT_CHANNELS {
                     let id = start + channel;
-                    let size = if channel == 0 { 0.08 } else { 0.4 };
+                    let size = if channel < 2 {
+                        0.08
+                    } else if (channel - 2) % 6 < 2 {
+                        15.0
+                    } else {
+                        0.4
+                    };
                     solve.term(&[(id, 1.0)], 0.0, size);
                     if i > 0 && i + 1 < times.len() {
-                        let curvature = if channel < 2 { 220.0 } else { 140.0 };
+                        let curvature = if channel < 2 { 3_500_000.0 } else { 1_300.0 };
                         solve.term(
                             &[
                                 (id - CONTACT_CHANNELS, 1.0),
@@ -2551,11 +2559,16 @@ impl RetargetSession {
                         500.0,
                     );
                 }
-                let half_width = if let [a, b] = poses.as_slice() {
+                let (pelvis_turn, pelvis_centre, roll_axis) = if let [a, b] = poses.as_slice() {
+                    let (turn, centre) = pelvis_roll(a.hip, b.hip, roll / CONTACT_ROLL_SCALE);
                     let span = v_sub(b.hip, a.hip);
-                    0.5 * span[0].hypot(span[1])
+                    (
+                        turn,
+                        centre,
+                        v_norm([span[1], -span[0], 0.0]).unwrap_or([0.0, 1.0, 0.0]),
+                    )
                 } else {
-                    0.0
+                    (Q_ID, [0.0; 3], [0.0; 3])
                 };
                 for (li, pose) in poses.iter().enumerate() {
                     let leg = &self.legs[li];
@@ -2564,8 +2577,6 @@ impl RetargetSession {
                     }
                     let channel = if leg.is_left { 2 } else { 8 };
                     let x = start + channel;
-                    let roll_arm = half_width * if li == 0 { -1.0 } else { 1.0 };
-                    let dz_roll = roll_arm / CONTACT_ROLL_SCALE;
                     let shift = std::array::from_fn(|axis| channels[channel + axis]);
                     let correction = std::array::from_fn(|axis| channels[channel + 3 + axis]);
                     let rotation = apply_rotation_vector(pose.rotation, correction);
@@ -2586,24 +2597,29 @@ impl RetargetSession {
                             solve.term(
                                 &jacobian(axis),
                                 anchor[axis] - pose.ankle[axis] - sole[axis] + rotation_shift(axis),
-                                if contact.flat { 10000.0 } else { 900.0 },
+                                if contact.flat { 160_000.0 } else { 14_400.0 },
                             );
                         }
-                        solve.term(&jacobian(2), floor + rotation_shift(2), 6000.0);
+                        let (height, weight) = if contact.flat {
+                            (0.0011, 1_152_000.0)
+                        } else {
+                            (0.0, 576_000.0)
+                        };
+                        solve.term(&jacobian(2), floor + rotation_shift(2) + height, weight);
                         if contact.flat {
                             let desired = v_scale(
                                 rotation_vector(q_mul(contact.rotation, q_inv(pose.rotation))),
                                 CONTACT_PITCH_SCALE,
                             );
                             for (i, value) in desired.into_iter().enumerate() {
-                                solve.term(&[(x + 3 + i, 1.0)], value, 6000.0);
+                                solve.term(&[(x + 3 + i, 1.0)], value, 96_000.0);
                             }
                         }
                     } else {
-                        let minimum = floor + pose.swing_clearance;
+                        let minimum = floor + pose.swing_clearance.max(0.01);
                         let proximity = shift[2] - minimum;
                         if proximity < 0.001 {
-                            solve.term(&jacobian(2), minimum + rotation_shift(2), 260.0);
+                            solve.term(&jacobian(2), minimum + rotation_shift(2), 457_600.0);
                         }
                     }
                     if iteration > 0 && i > 0 && shift[2] - floor < 0.006 {
@@ -2622,7 +2638,7 @@ impl RetargetSession {
                         // Rolling contact may move from one edge to another. While
                         // the same vertex stays loaded it must have zero ground speed.
                         let near_floor = smooth_unit((0.006 - height.max(old_height)) / 0.004);
-                        let supported = smooth_unit((0.008 + height.min(old_height)) / 0.006);
+                        let supported = smooth_unit((0.014 + height.min(old_height)) / 0.009);
                         let grip = near_floor * supported;
                         if grip > 0.0 {
                             for axis in 0..2 {
@@ -2643,7 +2659,7 @@ impl RetargetSession {
                                 solve.term(
                                     &terms,
                                     current + old_place[axis] - place[axis],
-                                    1600.0 * grip,
+                                    76_800.0 * grip,
                                 );
                             }
                         }
@@ -2661,33 +2677,75 @@ impl RetargetSession {
                             )
                         });
                         for (i, value) in preferred.into_iter().enumerate() {
-                            solve.term(&[(x + 3 + i, 1.0)], value, 520.0);
+                            solve.term(&[(x + 3 + i, 1.0)], value, 1_040.0);
                         }
                     }
 
-                    let hip_raise = channels[0] + dz_roll * channels[1];
-                    let ray = v_add(
-                        v_sub(pose.ankle, pose.hip),
-                        v_sub(shift, [0.0, 0.0, hip_raise]),
-                    );
+                    let hip_relative = q_rot(pelvis_turn, v_sub(pose.hip, pelvis_centre));
+                    let hip = v_add(v_add(pelvis_centre, hip_relative), [0.0, 0.0, channels[0]]);
+                    let roll_jacobian =
+                        v_scale(v_cross(roll_axis, hip_relative), CONTACT_ROLL_SCALE.recip());
+                    let ray = v_sub(v_add(pose.ankle, shift), hip);
                     let distance = v_len(ray);
                     let direction = v_norm(ray).unwrap_or([0.0, 0.0, -1.0]);
                     let radius = pose.radius.min(pose.max_reach);
                     let radial = [
                         (start, -direction[2]),
-                        (start + 1, -direction[2] * dz_roll),
+                        (start + 1, -v_dot(direction, roll_jacobian)),
                         (x, direction[0]),
                         (x + 1, direction[1]),
                         (x + 2, direction[2]),
                     ];
-                    let value = v_dot(direction, v_sub(shift, [0.0, 0.0, hip_raise]));
+                    let value = v_dot(direction, shift)
+                        - direction[2] * channels[0]
+                        - v_dot(direction, roll_jacobian) * roll;
                     let bend = (pose.max_reach - radius).max(0.0);
                     // A small loss of reach can introduce a large angular error
                     // near a straight knee. Keep that part of the curve stiff.
-                    let stiffness = 320.0 + 16.0 / (0.008 + bend);
+                    let stiffness = (320.0 + 16.0 / (0.008 + bend)) * 2.0;
                     solve.term(&radial, value + radius - distance, stiffness);
                     if distance > pose.max_reach {
-                        solve.term(&radial, value + pose.max_reach - distance, 700.0);
+                        solve.term(&radial, value + pose.max_reach - distance, 24_500.0);
+                    }
+                    let [upper, lower] = pose.lengths;
+                    let knee_angle = |length: f64| {
+                        ((length * length - upper * upper - lower * lower) / (2.0 * upper * lower))
+                            .clamp(-1.0, 1.0)
+                            .acos()
+                    };
+                    // The reach-to-bend derivative is singular at full extension.
+                    // Continue linearly through that end of the range for fitting.
+                    let floor_angle = 5.0_f64.to_radians();
+                    let bend_radius =
+                        (upper * upper + lower * lower + 2.0 * upper * lower * floor_angle.cos())
+                            .sqrt();
+                    let at = distance.min(bend_radius);
+                    let angle = knee_angle(at);
+                    let slope = -at / (upper * lower * angle.sin().max(floor_angle.sin()));
+                    let corrected_angle = angle + slope * (distance - at);
+                    let scale = 0.10;
+                    knee_curves[i][li] = Some(KneeCurveSample {
+                        slope: radial.map(|(id, coefficient)| (id, coefficient * slope * scale)),
+                        constant: (corrected_angle - knee_angle(radius) - slope * value) * scale,
+                    });
+                }
+            }
+            for samples in knee_curves.windows(3) {
+                for side in 0..2 {
+                    if let [Some(a), Some(b), Some(c)] =
+                        [samples[0][side], samples[1][side], samples[2][side]]
+                    {
+                        let directions = [(a, 1.0), (b, -2.0), (c, 1.0)];
+                        let terms = std::array::from_fn::<_, 15, _>(|j| {
+                            let (sample, weight) = directions[j / 5];
+                            let (id, coefficient) = sample.slope[j % 5];
+                            (id, weight * coefficient)
+                        });
+                        solve.term(
+                            &terms,
+                            -a.constant + 2.0 * b.constant - c.constant,
+                            if iteration < 2 { 10.0 } else { 55_000.0 },
+                        );
                     }
                 }
             }
@@ -3268,7 +3326,7 @@ fn level_foot_rotation(fk_rot: Q4, rest_rot: Q4) -> Q4 {
 }
 
 const CONTACT_CHANNELS: usize = 14;
-const CONTACT_BAND: usize = 2 * CONTACT_CHANNELS;
+const CONTACT_BAND: usize = 3 * CONTACT_CHANNELS - 1;
 const CONTACT_PITCH_SCALE: f64 = 0.12;
 const CONTACT_ROLL_SCALE: f64 = 0.15;
 
@@ -3285,12 +3343,19 @@ struct ContactPose {
     hip: V3,
     radius: f64,
     max_reach: f64,
+    lengths: [f64; 2],
     rotation: Q4,
     flat_rotation: Q4,
     toe: Option<(V3, Q4)>,
     source_sole: [f64; 2],
     contact: Option<SoleContact>,
     swing_clearance: f64,
+}
+
+#[derive(Clone, Copy)]
+struct KneeCurveSample {
+    slope: [(usize, f64); 5],
+    constant: f64,
 }
 
 impl ContactPose {
