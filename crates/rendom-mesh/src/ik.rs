@@ -401,6 +401,29 @@ impl Skeleton {
         worlds.iter().map(mat4d_to_bone).collect()
     }
 
+    /// Applies resolved IK constraints in-place to precomputed local and world transforms.
+    pub(crate) fn apply_ik_to_locals(
+        &self,
+        locals: &mut [Mat4d],
+        worlds: &mut [Mat4d],
+        constraints: &[ResolvedIk],
+    ) {
+        for c in constraints {
+            if !c.weight.is_finite() || c.weight <= 0.0 {
+                continue;
+            }
+            if !c.target.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let weight = f64::from(c.weight.clamp(0.0, 1.0));
+            match c.kind {
+                IkKind::TwoBone => solve_two_bone(&self.nodes, locals, worlds, c, weight),
+                IkKind::Fabrik => solve_fabrik(&self.nodes, locals, worlds, c, weight),
+                IkKind::LookAt => solve_look_at(&self.nodes, locals, worlds, c, weight),
+            }
+        }
+    }
+
     fn eval_worlds_with_ik(
         &self,
         clip: Option<usize>,
@@ -411,21 +434,7 @@ impl Skeleton {
         let mut locals = self.eval_locals(clip, time, looping);
         let mut worlds = vec![ONE_D; self.nodes.len()];
         recompute_worlds_from(&self.nodes, &locals, &mut worlds, 0);
-
-        for c in constraints {
-            if !c.weight.is_finite() || c.weight <= 0.0 {
-                continue;
-            }
-            if !c.target.iter().all(|v| v.is_finite()) {
-                continue;
-            }
-            let weight = f64::from(c.weight.clamp(0.0, 1.0));
-            match c.kind {
-                IkKind::TwoBone => solve_two_bone(&self.nodes, &mut locals, &mut worlds, c, weight),
-                IkKind::Fabrik => solve_fabrik(&self.nodes, &mut locals, &mut worlds, c, weight),
-                IkKind::LookAt => solve_look_at(&self.nodes, &mut locals, &mut worlds, c, weight),
-            }
-        }
+        self.apply_ik_to_locals(&mut locals, &mut worlds, constraints);
         worlds
     }
 }

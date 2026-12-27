@@ -18,6 +18,7 @@ pub(crate) mod knobs;
 mod play;
 mod probe;
 mod render;
+mod retarget;
 mod scene;
 mod screen;
 mod serve;
@@ -40,6 +41,7 @@ use std::path::{Path, PathBuf};
 /// Command groups registered from `commands/`. One entry per noun file.
 pub const GROUPS: &[&[Command]] = &[
     render::COMMANDS,
+    retarget::COMMANDS,
     bake::COMMANDS,
     form::COMMANDS,
     film::COMMANDS,

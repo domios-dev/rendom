@@ -7,6 +7,7 @@ mod letters;
 mod mesh;
 pub(crate) mod motion;
 mod read;
+mod retarget;
 mod together;
 
 pub use change::{TRIES, let_others_pass, checked, keys_and_values, logged, made_already, refused, told_already};
@@ -319,6 +320,30 @@ const IK_NO_SKELETON: ErrorDoc = ErrorDoc {
     code: "ik.no_skeleton",
     failure: Failure::Refused,
     when: "The object is not a rigged mesh with a skeleton.",
+};
+
+const RETARGET_NO_SKELETON: ErrorDoc = ErrorDoc {
+    code: "retarget.no_skeleton",
+    failure: Failure::Refused,
+    when: "Source or target mesh has no skeleton.",
+};
+
+const RETARGET_UNKNOWN_CLIP: ErrorDoc = ErrorDoc {
+    code: "retarget.unknown_clip",
+    failure: Failure::NotFound,
+    when: "Clip missing from source skeleton.",
+};
+
+const RETARGET_UNKNOWN_BONE: ErrorDoc = ErrorDoc {
+    code: "retarget.unknown_bone",
+    failure: Failure::NotFound,
+    when: "Named bone missing from skeleton.",
+};
+
+const RETARGET_INVALID: ErrorDoc = ErrorDoc {
+    code: "retarget.invalid",
+    failure: Failure::Refused,
+    when: "Retarget map, override or .glb is invalid.",
 };
 
 pub const COMMANDS: &[Command] = &[
@@ -1598,6 +1623,7 @@ pub const COMMANDS: &[Command] = &[
         errors: &[
             CLI,
             NO_NAME,
+            NO_FILE,
             MESH_FILE,
             MESH_PACKED,
             MESH_PICTURE,
@@ -1692,6 +1718,66 @@ pub const COMMANDS: &[Command] = &[
         next: "Pin keyframes with `rendom scene ik pin OBJ NAME at=0f target=[0,0,0] --by NAME`, then draw with `rendom frame`.",
         needs_gpu: false,
         run: Action::Json(|rest| run("ik", rest, ik::run)),
+    },
+    Command {
+        path: &["scene", "retarget"],
+        topic: "meshes",
+        summary: "Show, set or remove live retarget.",
+        usage: "rendom scene retarget (show OBJ | set OBJ from=SRC.glb clip=CLIP [map=MAP.json] | rm OBJ) [--by NAME] [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        args: &[
+            Arg {
+                name: "<verb>",
+                value: "",
+                required: true,
+                unit: "show, set, or rm",
+                default: "none (required)",
+                about: "show inspects live retarget config; set binds a source rig clip and optional map; rm clears live retarget.",
+            },
+            Arg {
+                name: "<args...>",
+                value: "",
+                required: true,
+                unit: "OBJECT [KEY=VALUE...]",
+                default: "none (required)",
+                about: "set takes from=SRC.glb, clip=CLIP, optional map=MAP.json.",
+            },
+            Arg {
+                name: "--by",
+                value: "NAME",
+                required: false,
+                unit: "your own short name",
+                default: "none (required for set, rm)",
+                about: "Who makes this change. Not needed for show.",
+            },
+            BASE_REV,
+            EXPECT_REV,
+            DRY_RUN,
+            SCENE,
+            TIME,
+        ],
+        example: Example {
+            command: "rendom scene retarget show rig",
+            needs_gpu: false,
+            expect: "data.retarget and data.bones (or data.changed and data.rev for set, rm).",
+        },
+        errors: &[
+            CLI,
+            NO_NAME,
+            NO_FILE,
+            UNKNOWN_NAME,
+            MESH_FILE,
+            RETARGET_NO_SKELETON,
+            RETARGET_UNKNOWN_CLIP,
+            RETARGET_UNKNOWN_BONE,
+            RETARGET_INVALID,
+            CONFLICT,
+            REV_CONFLICT,
+            HELD,
+            LOCKED,
+        ],
+        next: "Draw with `rendom frame` or bake with `rendom retarget clip`.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run("retarget", rest, retarget::run)),
     },
     Command {
         path: &["scene", "motion", "add"],

@@ -196,6 +196,9 @@ fn no_model(scene: &Scene, model: &Name, object: &Object) -> Option<Error> {
         Build::Mesh { ik, .. } if !ik.is_empty() => {
             says("model.moves", "has IK constraints of its own", "put one object per animated character instead of copies")
         }
+        Build::Mesh { retarget: Some(_), .. } => {
+            says("model.moves", "has a live retarget of its own", "put one object per animated character instead of copies")
+        }
         Build::Solid { .. } | Build::Pieces { .. } | Build::Mesh { .. }
             if look.is_some_and(|look| look.kind.as_str() == "material.pane") =>
         {
@@ -592,7 +595,7 @@ pub(crate) fn check_located(
                 obj_path,
             ));
         }
-        if let Build::Mesh { file, ik, .. } = &object.build {
+        if let Build::Mesh { file, ik, retarget, .. } = &object.build {
             let kind = file.rsplit('.').next().unwrap_or_default().to_lowercase();
             let fault = path_fault(file).map(str::to_owned).or_else(|| {
                 let known = ["glb", "gltf"].contains(&kind.as_str());
@@ -722,6 +725,53 @@ pub(crate) fn check_located(
                             ),
                             &format!("{ik_path}/aim_axis"),
                             &ik_path,
+                        ));
+                    }
+                }
+            }
+            if let Some(rt) = retarget {
+                let rt_path = format!("{obj_path}/build/retarget");
+                let from_ext = rt.from.rsplit('.').next().unwrap_or_default().to_lowercase();
+                let from_fault = path_fault(&rt.from).map(str::to_owned).or_else(|| {
+                    (!["glb", "gltf"].contains(&from_ext.as_str()))
+                        .then(|| "is neither .glb nor .gltf".to_owned())
+                });
+                if let Some(fault) = from_fault {
+                    errors.push(locate(
+                        refused(
+                            "retarget.invalid",
+                            format!("retarget.from on \"{}\", \"{}\", {fault}", object.name, rt.from),
+                            "set retarget.from to a .glb or .gltf file inside the film folder",
+                        ),
+                        &format!("{rt_path}/from"),
+                        &rt_path,
+                    ));
+                }
+                if rt.clip.trim().is_empty() {
+                    errors.push(locate(
+                        refused(
+                            "retarget.invalid",
+                            format!("retarget.clip on \"{}\" is empty", object.name),
+                            "set retarget.clip to a clip name in the source .glb",
+                        ),
+                        &format!("{rt_path}/clip"),
+                        &rt_path,
+                    ));
+                }
+                if let Some(map_file) = &rt.map {
+                    let map_ext = map_file.rsplit('.').next().unwrap_or_default().to_lowercase();
+                    let map_fault = path_fault(map_file).map(str::to_owned).or_else(|| {
+                        (map_ext != "json").then(|| "is not a .json map file".to_owned())
+                    });
+                    if let Some(fault) = map_fault {
+                        errors.push(locate(
+                            refused(
+                                "retarget.invalid",
+                                format!("retarget.map on \"{}\", \"{map_file}\", {fault}", object.name),
+                                "set retarget.map to a .json file from `rendom retarget map`, or omit it to auto-map",
+                            ),
+                            &format!("{rt_path}/map"),
+                            &rt_path,
                         ));
                     }
                 }

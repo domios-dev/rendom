@@ -832,7 +832,7 @@ const CASES: &[Case] = &[
 ];
 
 /// Codes that have a test of their own, here or, for files of triangles, in `rendom-mesh`.
-const ELSEWHERE: [&str; 7] = [
+const ELSEWHERE: [&str; 11] = [
     "table.stale",
     "mesh.file",
     "mesh.packed",
@@ -840,6 +840,10 @@ const ELSEWHERE: [&str; 7] = [
     "ik.no_skeleton",
     "ik.short_chain",
     "ik.unknown_bone",
+    "retarget.no_skeleton",
+    "retarget.unknown_clip",
+    "retarget.unknown_bone",
+    "retarget.invalid",
 ];
 
 #[test]
@@ -1689,4 +1693,162 @@ fn scene_ik_add_pin_show_check_and_rm() {
     assert_eq!(after["data"]["ik"][0]["name"], json!("gaze"));
     assert_eq!(after["data"]["tracks"], json!({}));
     film.ok("scene check");
+}
+
+fn cli_humanoid_glb(hip_y: f32, with_walk: bool) -> Vec<u8> {
+    let (mut data, mut views, mut accessors) = (Vec::<u8>::new(), Vec::new(), Vec::new());
+    let mut add = |values: Vec<u8>, count: usize, kind: &str, number: u32, minmax: Option<([f32; 3], [f32; 3])>| {
+        views.push(json!({"buffer": 0, "byteOffset": data.len(), "byteLength": values.len()}));
+        data.extend(values);
+        data.resize(data.len().next_multiple_of(4), 0);
+        let mut acc = json!({"bufferView": views.len() - 1, "componentType": number, "count": count, "type": kind});
+        if let Some((lo, hi)) = minmax {
+            acc["min"] = json!(lo);
+            acc["max"] = json!(hi);
+        }
+        accessors.push(acc);
+        accessors.len() - 1
+    };
+    let floats = |all: &[f32]| all.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let u16s = |all: &[u16]| all.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let places: [[f32; 3]; 3] = [[-0.1, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, hip_y * 1.5, 0.0]];
+    let normals: [[f32; 3]; 3] = [[0.0, 0.0, 1.0]; 3];
+    let joints: [[u16; 4]; 3] = [[0, 0, 0, 0]; 3];
+    let weights: [[f32; 4]; 3] = [[1.0, 0.0, 0.0, 0.0]; 3];
+    let indices: [u16; 3] = [0, 1, 2];
+
+    let pos_acc = add(floats(places.as_flattened()), 3, "VEC3", 5126, Some(([-0.1, 0.0, 0.0], [0.1, hip_y * 1.5, 0.0])));
+    let nrm_acc = add(floats(normals.as_flattened()), 3, "VEC3", 5126, None);
+    let jnt_acc = add(u16s(joints.as_flattened()), 3, "VEC4", 5123, None);
+    let wgt_acc = add(floats(weights.as_flattened()), 3, "VEC4", 5126, None);
+    let idx_acc = add(u16s(&indices), 3, "SCALAR", 5123, None);
+
+    let ibm = |tx: f32, ty: f32| -> [f32; 16] {
+        [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -tx, -ty, 0.0, 1.0]
+    };
+    let mut ibms = Vec::new();
+    for (tx, ty) in [(0.0, hip_y), (0.0, hip_y * 1.25), (0.0, hip_y * 1.6), (-0.15, hip_y * 1.25), (-0.15, hip_y * 0.95), (-0.15, hip_y * 0.65)] {
+        ibms.extend_from_slice(&ibm(tx, ty));
+    }
+    let ibm_acc = add(floats(&ibms), 6, "MAT4", 5126, None);
+
+    let mut anims = Vec::new();
+    if with_walk {
+        let t_acc = add(floats(&[0.0, 0.5, 1.0]), 3, "SCALAR", 5126, None);
+        let a = 0.4_f32;
+        let r_acc = add(
+            floats(&[
+                0.0, 0.0, 0.0, 1.0,
+                (a * 0.5).sin(), 0.0, 0.0, (a * 0.5).cos(),
+                0.0, 0.0, 0.0, 1.0,
+            ]),
+            3,
+            "VEC4",
+            5126,
+            None,
+        );
+        anims.push(json!({
+            "name": "walk",
+            "samplers": [{"input": t_acc, "interpolation": "LINEAR", "output": r_acc}],
+            "channels": [{"sampler": 0, "target": {"node": 3, "path": "rotation"}}]
+        }));
+    } else {
+        let t_acc = add(floats(&[0.0, 0.5]), 2, "SCALAR", 5126, None);
+        let r_acc = add(floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]), 2, "VEC4", 5126, None);
+        anims.push(json!({
+            "name": "keep_me",
+            "samplers": [{"input": t_acc, "interpolation": "LINEAR", "output": r_acc}],
+            "channels": [{"sampler": 0, "target": {"node": 1, "path": "rotation"}}]
+        }));
+    }
+
+    let text = json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0, 6]}],
+        "nodes": [
+            {"name": "pelvis", "translation": [0.0, hip_y, 0.0], "children": [1]},
+            {"name": "torso", "translation": [0.0, hip_y * 0.25, 0.0], "children": [2, 3]},
+            {"name": "head", "translation": [0.0, hip_y * 0.35, 0.0]},
+            {"name": "uarm_L", "translation": [-0.15, 0.0, 0.0], "children": [4]},
+            {"name": "farm_L", "translation": [0.0, -hip_y * 0.3, 0.0], "children": [5]},
+            {"name": "hand_L", "translation": [0.0, -hip_y * 0.3, 0.0]},
+            {"name": "actor_mesh", "mesh": 0, "skin": 0}
+        ],
+        "skins": [{"joints": [0, 1, 2, 3, 4, 5], "inverseBindMatrices": ibm_acc}],
+        "meshes": [{"primitives": [{
+            "attributes": {"POSITION": pos_acc, "NORMAL": nrm_acc, "JOINTS_0": jnt_acc, "WEIGHTS_0": wgt_acc},
+            "indices": idx_acc
+        }]}],
+        "animations": anims,
+        "accessors": accessors,
+        "bufferViews": views,
+        "buffers": [{"byteLength": data.len()}]
+    });
+    let mut text = serde_json::to_vec(&text).unwrap();
+    text.resize(text.len().next_multiple_of(4), b' ');
+    let mut file = b"glTF".to_vec();
+    for n in [2u32, (28 + text.len() + data.len()) as u32, text.len() as u32] {
+        file.extend(n.to_le_bytes());
+    }
+    file.extend(b"JSON");
+    file.extend(text);
+    file.extend((data.len() as u32).to_le_bytes());
+    file.extend(b"BIN\0");
+    file.extend(data);
+    file
+}
+
+#[test]
+fn retarget_map_clip_and_scene_retarget_show_set_rm() {
+    let film = Film::boxes();
+    std::fs::create_dir_all(film.path("meshes")).unwrap();
+    std::fs::create_dir_all(film.path("maps")).unwrap();
+    std::fs::write(film.path("meshes/src.glb"), cli_humanoid_glb(1.0, true)).unwrap();
+    std::fs::write(film.path("meshes/tgt.glb"), cli_humanoid_glb(0.6, false)).unwrap();
+
+    // 1. `rendom retarget map` builds map JSON and reports chains + hip ratio.
+    let mapped = film.ok("retarget map meshes/src.glb meshes/tgt.glb --out maps/s2t.json --json");
+    assert!((mapped["data"]["hip_height_ratio"].as_f64().unwrap() - 0.6).abs() < 1e-3, "{mapped}");
+    assert!(mapped["data"]["chains"].as_array().unwrap().len() >= 3, "{mapped}");
+
+    // 2. `rendom retarget clip` bakes valid GLB keeping target's existing clip (`keep_me`) intact.
+    let baked = film.ok("retarget clip meshes/src.glb walk --to meshes/tgt.glb --map maps/s2t.json --out meshes/tgt_walk.glb --fps 24");
+    assert_eq!(baked["data"]["clip"], json!("walk"));
+    let baked_mesh = rendom_mesh::Mesh::read(&film.path("meshes/tgt_walk.glb")).unwrap();
+    let skel = baked_mesh.skeleton.as_ref().unwrap();
+    assert!(skel.clip_index("keep_me").is_some(), "existing target clip must be preserved");
+    assert!(skel.clip_index("walk").is_some(), "baked clip must be present");
+
+    // 3. `rendom scene retarget show|set|rm` + structured error codes.
+    film.ok("scene mesh add actor meshes/tgt.glb height=1 on=floor at=[4,0] --by anna");
+    let shown0 = film.ok("scene retarget show actor");
+    assert_eq!(shown0["data"]["retarget"], Value::Null);
+
+    film.refused(
+        "scene retarget set actor from=meshes/src.glb clip=missing_clip --by anna",
+        3,
+        "retarget.unknown_clip",
+    );
+    film.refused(
+        "scene retarget set actor from=meshes/src.glb clip=walk map=maps/nope.json --by anna",
+        3,
+        "retarget.invalid",
+    );
+    film.refused(
+        "scene retarget set cube from=meshes/src.glb clip=walk --by anna",
+        6,
+        "retarget.no_skeleton",
+    );
+
+    let set_ans = film.ok("scene retarget set actor from=meshes/src.glb clip=walk map=maps/s2t.json --by anna");
+    assert_eq!(set_ans["data"]["retarget"]["clip"], json!("walk"));
+    let shown1 = film.ok("scene retarget show actor");
+    assert_eq!(shown1["data"]["retarget"]["from"], json!("meshes/src.glb"));
+    assert_eq!(shown1["data"]["retarget"]["clip"], json!("walk"));
+    assert_eq!(film.ok("scene check")["data"]["failed"], json!(0));
+
+    film.ok("scene retarget rm actor --by anna");
+    assert_eq!(film.ok("scene retarget show actor")["data"]["retarget"], Value::Null);
+    assert_eq!(film.ok("scene check")["data"]["failed"], json!(0));
 }

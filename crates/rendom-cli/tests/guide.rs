@@ -264,7 +264,7 @@ fn is_dotted_error_code(s: &str) -> bool {
             | "job"
             | "clip"
     );
-    let known_prefix = known_prefix || matches!(prefix, "part" | "repeat" | "split" | "ik");
+    let known_prefix = known_prefix || matches!(prefix, "part" | "repeat" | "split" | "ik" | "retarget");
     known_prefix
         && suffix
             .bytes()
@@ -1210,11 +1210,17 @@ fn seed_voice_and_history(film: &Path, name: &str) {
         let stone = include_bytes!("../../../tests/fixtures/mesh/stone.glb");
         std::fs::write(film.join("meshes/stone.glb"), stone).unwrap();
     }
-    if name == "scene ik" {
+    if name == "scene ik" || name == "scene retarget" {
         std::fs::create_dir_all(film.join("meshes")).unwrap();
         let stone = include_bytes!("../../../tests/fixtures/mesh/stone.glb");
         std::fs::write(film.join("meshes/stone.glb"), stone).unwrap();
         run("rendom scene mesh add rig meshes/stone.glb height=1 at=[4,0,0.5] --by anna");
+    }
+    if name == "retarget map" || name == "retarget clip" {
+        std::fs::create_dir_all(film.join("meshes")).unwrap();
+        let glb = minimal_rigged_retarget_glb();
+        std::fs::write(film.join("meshes/src.glb"), &glb).unwrap();
+        std::fs::write(film.join("meshes/tgt.glb"), &glb).unwrap();
     }
     if name.starts_with("scene ") {
         run("rendom scene set still_box.yaw 24 --by ben");
@@ -1240,6 +1246,73 @@ fn seed_voice_and_history(film: &Path, name: &str) {
         std::fs::write(film.join("lines.json"), r#"[[1.0, "a08", "Tall tower"]]"#).unwrap();
         run("rendom clock import lines.json takes --end 5 --by setup");
     }
+}
+
+fn minimal_rigged_retarget_glb() -> Vec<u8> {
+    let (mut data, mut views, mut accessors) = (Vec::<u8>::new(), Vec::new(), Vec::new());
+    let mut add = |values: Vec<u8>, count: usize, kind: &str, number: u32, minmax: Option<([f32; 3], [f32; 3])>| {
+        views.push(json!({"buffer": 0, "byteOffset": data.len(), "byteLength": values.len()}));
+        data.extend(values);
+        data.resize(data.len().next_multiple_of(4), 0);
+        let mut acc = json!({"bufferView": views.len() - 1, "componentType": number, "count": count, "type": kind});
+        if let Some((lo, hi)) = minmax {
+            acc["min"] = json!(lo);
+            acc["max"] = json!(hi);
+        }
+        accessors.push(acc);
+        accessors.len() - 1
+    };
+    let floats = |all: &[f32]| all.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let u16s = |all: &[u16]| all.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let pos_acc = add(floats(&[-0.1, 0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 1.4, 0.0]), 3, "VEC3", 5126, Some(([-0.1, 0.0, 0.0], [0.1, 1.4, 0.0])));
+    let nrm_acc = add(floats(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]), 3, "VEC3", 5126, None);
+    let jnt_acc = add(u16s(&[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]), 3, "VEC4", 5123, None);
+    let wgt_acc = add(floats(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]), 3, "VEC4", 5126, None);
+    let idx_acc = add(u16s(&[0, 1, 2]), 3, "SCALAR", 5123, None);
+    let ibm = |ty: f32| [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -ty, 0.0, 1.0];
+    let mut ibms = Vec::new();
+    for ty in [0.9f32, 1.2, 1.5] {
+        ibms.extend_from_slice(&ibm(ty));
+    }
+    let ibm_acc = add(floats(&ibms), 3, "MAT4", 5126, None);
+    let t_acc = add(floats(&[0.0, 0.5]), 2, "SCALAR", 5126, None);
+    let r_acc = add(floats(&[0.0, 0.0, 0.0, 1.0, 0.1, 0.0, 0.0, 0.995]), 2, "VEC4", 5126, None);
+    let text = json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0, 3]}],
+        "nodes": [
+            {"name": "pelvis", "translation": [0.0, 0.9, 0.0], "children": [1]},
+            {"name": "torso", "translation": [0.0, 0.3, 0.0], "children": [2]},
+            {"name": "head", "translation": [0.0, 0.3, 0.0]},
+            {"name": "mesh", "mesh": 0, "skin": 0}
+        ],
+        "skins": [{"joints": [0, 1, 2], "inverseBindMatrices": ibm_acc}],
+        "meshes": [{"primitives": [{
+            "attributes": {"POSITION": pos_acc, "NORMAL": nrm_acc, "JOINTS_0": jnt_acc, "WEIGHTS_0": wgt_acc},
+            "indices": idx_acc
+        }]}],
+        "animations": [{
+            "name": "walk",
+            "samplers": [{"input": t_acc, "interpolation": "LINEAR", "output": r_acc}],
+            "channels": [{"sampler": 0, "target": {"node": 1, "path": "rotation"}}]
+        }],
+        "accessors": accessors,
+        "bufferViews": views,
+        "buffers": [{"byteLength": data.len()}]
+    });
+    let mut text = serde_json::to_vec(&text).unwrap();
+    text.resize(text.len().next_multiple_of(4), b' ');
+    let mut file = b"glTF".to_vec();
+    for n in [2u32, (28 + text.len() + data.len()) as u32, text.len() as u32] {
+        file.extend(n.to_le_bytes());
+    }
+    file.extend(b"JSON");
+    file.extend(text);
+    file.extend((data.len() as u32).to_le_bytes());
+    file.extend(b"BIN\0");
+    file.extend(data);
+    file
 }
 
 #[test]

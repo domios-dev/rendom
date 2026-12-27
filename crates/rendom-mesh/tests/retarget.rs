@@ -1,0 +1,850 @@
+//! Pure-Rust skeletal animation retargeting tests:
+//! - Canonical 17-chain 78-bone humanoid contract detection + finger mapping
+//! - Legacy 45-bone subset -> 78-bone contract target (extra bones held at bind)
+//! - Name-based auto-mapping (45 -> 15, 45 -> 7, Mixamo -> 15) + JSON override
+//! - A-pose vs T-pose rest alignment and bent-arm rest alignment without twist
+//! - Root/pelvis hip-height scaling + foot plant locking (skate <= 2 mm) + hand IK (<= 5 mm)
+//! - Bit-identical GLB clip baking and bake-vs-live matrix agreement (<= 1e-5)
+//! - Gated real-rig benchmark (`RENDOM_BENCH_RETARGET_DIR`, skipped when unset)
+
+use rendom_core::math::{Turn, UPRIGHT, Vec3, dot, sub, turn_around};
+use rendom_mesh::{
+    BoneMatrix, BoneNode, CANONICAL_CHAINS, Channel, Clip, HandIkConfig, HandIkMode, HandSolver,
+    Interpolation, Joint, Mesh, RetargetIkConfig, RetargetMap, RetargetSession,
+    Skeleton, Track, bake_clip_to_glb, invert_rigid, matches_canonical_contract, max_bone_diff,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Instant;
+
+fn pos(m: &BoneMatrix) -> Vec3 {
+    [m[0][3], m[1][3], m[2][3]]
+}
+
+fn dist(a: Vec3, b: Vec3) -> f32 {
+    let d = sub(a, b);
+    dot(d, d).sqrt()
+}
+
+fn build_skeleton_from_nodes(nodes: Vec<BoneNode>, clips: Vec<Clip>) -> Skeleton {
+    let mut skel = Skeleton {
+        nodes: nodes.clone(),
+        joints: Vec::new(),
+        rest_places: Vec::new(),
+        rest_normals: Vec::new(),
+        weights: Vec::new(),
+        clips,
+    };
+    let rest_w = skel.node_worlds_with_ik(None, 0.0, true, &[]);
+    skel.joints = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| Joint {
+            name: n.name.clone(),
+            node: i as u32,
+            inverse_bind: invert_rigid(&rest_w[i]),
+        })
+        .collect();
+    skel
+}
+
+fn node(name: &str, parent: Option<u32>, translation: Vec3, rotation: Turn) -> BoneNode {
+    BoneNode {
+        name: name.to_owned(),
+        parent,
+        translation,
+        rotation,
+        scale: [1.0; 3],
+        matrix: None,
+    }
+}
+
+/// Builds a synthetic 78-bone canonical humanoid rig (17 canonical chains + 26 accessory bones).
+fn synthetic_78_bone_rig(hip_h: f32, t_pose_arms: bool) -> Skeleton {
+    let arm_rot_l = if t_pose_arms {
+        turn_around([0.0, 1.0, 0.0], -std::f32::consts::FRAC_PI_2)
+    } else {
+        turn_around([0.0, 1.0, 0.0], -0.4)
+    };
+    let arm_rot_r = if t_pose_arms {
+        turn_around([0.0, 1.0, 0.0], std::f32::consts::FRAC_PI_2)
+    } else {
+        turn_around([0.0, 1.0, 0.0], 0.4)
+    };
+    let leg = (hip_h - 0.08).max(0.2);
+    let mut nodes = vec![
+        node("root", None, [0.0, 0.0, 0.0], UPRIGHT),                         // 0
+        node("pelvis", Some(0), [0.0, 0.0, hip_h], UPRIGHT),                  // 1
+        node("spine_mid", Some(1), [0.0, 0.0, 0.18 * hip_h], UPRIGHT),        // 2
+        node("chest", Some(2), [0.0, 0.0, 0.28 * hip_h], UPRIGHT),            // 3
+        node("neck", Some(3), [0.0, 0.0, 0.08 * hip_h], UPRIGHT),             // 4
+        node("head", Some(4), [0.0, 0.0, 0.18 * hip_h], UPRIGHT),             // 5
+        node("thigh_L", Some(1), [-0.08 * hip_h, 0.0, 0.0], UPRIGHT),         // 6
+        node("shin_L", Some(6), [0.0, 0.0, -0.5 * leg], UPRIGHT),             // 7
+        node("foot_L", Some(7), [0.0, 0.0, -0.5 * leg], UPRIGHT),             // 8
+        node("toe_L", Some(8), [0.0, 0.10 * hip_h, -0.05 * hip_h], UPRIGHT),  // 9
+        node("thigh_R", Some(1), [0.08 * hip_h, 0.0, 0.0], UPRIGHT),          // 10
+        node("shin_R", Some(10), [0.0, 0.0, -0.5 * leg], UPRIGHT),            // 11
+        node("foot_R", Some(11), [0.0, 0.0, -0.5 * leg], UPRIGHT),            // 12
+        node("toe_R", Some(12), [0.0, 0.10 * hip_h, -0.05 * hip_h], UPRIGHT), // 13
+        node("clavicle_L", Some(3), [-0.06 * hip_h, 0.0, 0.0], UPRIGHT),      // 14
+        node("upper_arm_L", Some(14), [-0.10 * hip_h, 0.0, 0.0], arm_rot_l),  // 15
+        node("forearm_L", Some(15), [0.0, 0.0, -0.28 * hip_h], UPRIGHT),      // 16
+        node("hand_L", Some(16), [0.0, 0.0, -0.25 * hip_h], UPRIGHT),         // 17
+        node("clavicle_R", Some(3), [0.06 * hip_h, 0.0, 0.0], UPRIGHT),       // 18
+        node("upper_arm_R", Some(18), [0.10 * hip_h, 0.0, 0.0], arm_rot_r),   // 19
+        node("forearm_R", Some(19), [0.0, 0.0, -0.28 * hip_h], UPRIGHT),      // 20
+        node("hand_R", Some(20), [0.0, 0.0, -0.25 * hip_h], UPRIGHT),         // 21
+    ];
+    // 30 finger joints (5 fingers x 3 phalanges x 2 sides).
+    for (side, hand_idx, sign) in [("L", 17u32, -1.0f32), ("R", 21u32, 1.0f32)] {
+        for (fi, fname) in ["thumb", "index", "middle", "ring", "pinky"].iter().enumerate() {
+            let mut parent = hand_idx;
+            for seg in 1..=3 {
+                let idx = nodes.len() as u32;
+                let off = if seg == 1 {
+                    [sign * 0.01 * (fi as f32 - 2.0), 0.0, -0.04 * hip_h]
+                } else {
+                    [0.0, 0.0, -0.025 * hip_h]
+                };
+                nodes.push(node(&format!("{fname}_{seg:02}_{side}"), Some(parent), off, UPRIGHT));
+                parent = idx;
+            }
+        }
+    }
+    // 26 extra accessory bones -> 78 total joints!
+    for i in 0..26 {
+        nodes.push(node(&format!("cloth_{i:02}"), Some(1), [0.0, -0.1, -0.05 * (i as f32 % 4.0)], UPRIGHT));
+    }
+    assert_eq!(nodes.len(), 78);
+
+    // Clip with root motion, pelvis bob, step + plant, arm raise, and finger curl.
+    let clip = Clip {
+        name: "walk_curl".into(),
+        duration: 1.0,
+        channels: vec![
+            Channel {
+                node: 0, // root
+                interpolation: Interpolation::Linear,
+                times: vec![0.0, 0.5, 1.0],
+                values: Track::Translation(vec![[0.0, 0.0, 0.0], [0.0, 0.20, 0.0], [0.0, 0.40, 0.0]]),
+            },
+            Channel {
+                node: 1, // pelvis
+                interpolation: Interpolation::Linear,
+                times: vec![0.0, 0.5, 1.0],
+                values: Track::Translation(vec![[0.0, 0.0, hip_h], [0.0, 0.0, hip_h - 0.05], [0.0, 0.0, hip_h]]),
+            },
+            Channel {
+                node: 6, // thigh_L
+                interpolation: Interpolation::Linear,
+                times: vec![0.0, 0.5, 1.0],
+                values: Track::Rotation(vec![
+                    UPRIGHT,
+                    turn_around([1.0, 0.0, 0.0], 0.55),
+                    UPRIGHT,
+                ]),
+            },
+            Channel {
+                node: 7, // shin_L
+                interpolation: Interpolation::Linear,
+                times: vec![0.0, 0.5, 1.0],
+                values: Track::Rotation(vec![
+                    UPRIGHT,
+                    turn_around([1.0, 0.0, 0.0], -0.65),
+                    UPRIGHT,
+                ]),
+            },
+            Channel {
+                node: 19, // upper_arm_R
+                interpolation: Interpolation::Linear,
+                times: vec![0.0, 0.5, 1.0],
+                values: Track::Rotation(vec![
+                    arm_rot_r,
+                    turn_around([1.0, 0.0, 0.0], 1.2),
+                    arm_rot_r,
+                ]),
+            },
+            Channel {
+                node: 25, // index_01_L
+                interpolation: Interpolation::Linear,
+                times: vec![0.0, 0.5, 1.0],
+                values: Track::Rotation(vec![
+                    UPRIGHT,
+                    turn_around([1.0, 0.0, 0.0], 0.8),
+                    UPRIGHT,
+                ]),
+            },
+        ],
+    };
+
+    build_skeleton_from_nodes(nodes, vec![clip])
+}
+
+/// Builds a synthetic 45-bone legacy subset rig (no root, no clavicles, no fingers; 19 core + 26 cloth).
+fn synthetic_45_bone_rig(hip_h: f32, t_pose_arms: bool) -> Skeleton {
+    let arm_rot_l = if t_pose_arms {
+        turn_around([0.0, 1.0, 0.0], -std::f32::consts::FRAC_PI_2)
+    } else {
+        turn_around([0.0, 1.0, 0.0], -0.45)
+    };
+    let arm_rot_r = if t_pose_arms {
+        turn_around([0.0, 1.0, 0.0], std::f32::consts::FRAC_PI_2)
+    } else {
+        turn_around([0.0, 1.0, 0.0], 0.45)
+    };
+    let leg = (hip_h - 0.08).max(0.2);
+    let mut nodes = vec![
+        node("pelvis", None, [0.0, 0.0, hip_h], UPRIGHT),                      // 0
+        node("spine_mid", Some(0), [0.0, 0.0, 0.18 * hip_h], UPRIGHT),         // 1
+        node("chest", Some(1), [0.0, 0.0, 0.28 * hip_h], UPRIGHT),             // 2
+        node("neck", Some(2), [0.0, 0.0, 0.08 * hip_h], UPRIGHT),              // 3
+        node("head", Some(3), [0.0, 0.0, 0.18 * hip_h], UPRIGHT),              // 4
+        node("thigh_L", Some(0), [-0.08 * hip_h, 0.0, 0.0], UPRIGHT),          // 5
+        node("shin_L", Some(5), [0.0, 0.0, -0.5 * leg], UPRIGHT),              // 6
+        node("foot_L", Some(6), [0.0, 0.0, -0.5 * leg], UPRIGHT),              // 7
+        node("toe_L", Some(7), [0.0, 0.10 * hip_h, -0.05 * hip_h], UPRIGHT),   // 8
+        node("thigh_R", Some(0), [0.08 * hip_h, 0.0, 0.0], UPRIGHT),           // 9
+        node("shin_R", Some(9), [0.0, 0.0, -0.5 * leg], UPRIGHT),              // 10
+        node("foot_R", Some(10), [0.0, 0.0, -0.5 * leg], UPRIGHT),             // 11
+        node("toe_R", Some(11), [0.0, 0.10 * hip_h, -0.05 * hip_h], UPRIGHT),  // 12
+        node("upper_arm_L", Some(2), [-0.16 * hip_h, 0.0, 0.0], arm_rot_l),    // 13
+        node("forearm_L", Some(13), [0.0, 0.0, -0.28 * hip_h], UPRIGHT),       // 14
+        node("hand_L", Some(14), [0.0, 0.0, -0.25 * hip_h], UPRIGHT),          // 15
+        node("upper_arm_R", Some(2), [0.16 * hip_h, 0.0, 0.0], arm_rot_r),     // 16
+        node("forearm_R", Some(16), [0.0, 0.0, -0.28 * hip_h], UPRIGHT),       // 17
+        node("hand_R", Some(17), [0.0, 0.0, -0.25 * hip_h], UPRIGHT),          // 18
+    ];
+    for i in 0..26 {
+        nodes.push(node(&format!("sk_cloth_{i:02}"), Some(0), [0.0, -0.1, -0.05], UPRIGHT));
+    }
+    assert_eq!(nodes.len(), 45);
+
+    // Clip where right foot stays planted at ground, left foot steps up & plants, right arm raises!
+    let clip = Clip {
+        name: "step_raise".into(),
+        duration: 1.0,
+        channels: vec![
+            Channel {
+                node: 0, // pelvis
+                interpolation: Interpolation::Linear,
+                times: vec![0.0, 0.25, 0.5, 0.75, 1.0],
+                values: Track::Translation(vec![
+                    [0.0, 0.0, hip_h],
+                    [0.0, 0.02, hip_h - 0.02],
+                    [0.0, 0.02, hip_h - 0.02],
+                    [0.0, 0.0, hip_h],
+                    [0.0, 0.0, hip_h],
+                ]),
+            },
+            Channel {
+                node: 0, // pelvis yaw+pitch
+                interpolation: Interpolation::Linear,
+                times: vec![0.0, 0.25, 0.5, 0.75, 1.0],
+                values: Track::Rotation(vec![
+                    UPRIGHT,
+                    turn_around([0.0, 0.0, 1.0], 0.15),
+                    turn_around([0.0, 0.0, 1.0], 0.15),
+                    UPRIGHT,
+                    UPRIGHT,
+                ]),
+            },
+            Channel {
+                node: 1, // spine_mid
+                interpolation: Interpolation::Linear,
+                times: vec![0.0, 0.5, 1.0],
+                values: Track::Rotation(vec![UPRIGHT, turn_around([1.0, 0.0, 0.0], 0.15), UPRIGHT]),
+            },
+            Channel {
+                node: 2, // chest
+                interpolation: Interpolation::Linear,
+                times: vec![0.0, 0.5, 1.0],
+                values: Track::Rotation(vec![UPRIGHT, turn_around([1.0, 0.0, 0.0], 0.15), UPRIGHT]),
+            },
+            Channel {
+                node: 5, // thigh_L
+                interpolation: Interpolation::Linear,
+                times: vec![0.0, 0.25, 0.5, 0.75, 1.0],
+                values: Track::Rotation(vec![
+                    UPRIGHT,
+                    turn_around([1.0, 0.0, 0.0], 0.5),
+                    turn_around([1.0, 0.0, 0.0], 0.5),
+                    UPRIGHT,
+                    UPRIGHT,
+                ]),
+            },
+            Channel {
+                node: 6, // shin_L
+                interpolation: Interpolation::Linear,
+                times: vec![0.0, 0.25, 0.5, 0.75, 1.0],
+                values: Track::Rotation(vec![
+                    UPRIGHT,
+                    turn_around([1.0, 0.0, 0.0], -0.6),
+                    turn_around([1.0, 0.0, 0.0], -0.6),
+                    UPRIGHT,
+                    UPRIGHT,
+                ]),
+            },
+            Channel {
+                node: 16, // upper_arm_R: bring arm straight down along -Z at t=0.5!
+                interpolation: Interpolation::Linear,
+                times: vec![0.0, 0.5, 1.0],
+                values: Track::Rotation(vec![arm_rot_r, UPRIGHT, arm_rot_r]),
+            },
+            Channel {
+                node: 17, // forearm_R
+                interpolation: Interpolation::Linear,
+                times: vec![0.0, 0.5, 1.0],
+                values: Track::Rotation(vec![UPRIGHT, turn_around([1.0, 0.0, 0.0], 0.7), UPRIGHT]),
+            },
+        ],
+    };
+
+    build_skeleton_from_nodes(nodes, vec![clip])
+}
+
+/// Builds a synthetic 15-bone shorter target rig (`hips`, `torso`, `head`, `uarm/farm/hand`, `thigh/shin/foot`).
+fn synthetic_15_bone_rig(hip_h: f32) -> Skeleton {
+    let leg = (hip_h - 0.06).max(0.2);
+    let nodes = vec![
+        node("hips", None, [0.0, 0.0, hip_h], UPRIGHT),                       // 0
+        node("torso", Some(0), [0.0, 0.0, 0.12 * hip_h], UPRIGHT),            // 1
+        node("head", Some(1), [0.0, 0.0, 0.75 * hip_h], UPRIGHT),             // 2
+        node("uarm_L", Some(1), [-0.35 * hip_h, 0.0, 0.55 * hip_h], UPRIGHT), // 3 (straight down rest!)
+        node("farm_L", Some(3), [0.0, 0.0, -0.40 * hip_h], UPRIGHT),          // 4
+        node("hand_L", Some(4), [0.0, 0.0, -0.38 * hip_h], UPRIGHT),          // 5
+        node("uarm_R", Some(1), [0.35 * hip_h, 0.0, 0.55 * hip_h], UPRIGHT),  // 6
+        node("farm_R", Some(6), [0.0, 0.0, -0.40 * hip_h], UPRIGHT),          // 7
+        node("hand_R", Some(7), [0.0, 0.0, -0.38 * hip_h], UPRIGHT),          // 8
+        node("thigh_L", Some(0), [-0.18 * hip_h, 0.0, -0.05 * hip_h], UPRIGHT), // 9
+        node("shin_L", Some(9), [0.0, 0.0, -0.46 * leg], UPRIGHT),            // 10
+        node("foot_L", Some(10), [0.0, 0.0, -0.46 * leg], UPRIGHT),           // 11
+        node("thigh_R", Some(0), [0.18 * hip_h, 0.0, -0.05 * hip_h], UPRIGHT), // 12
+        node("shin_R", Some(12), [0.0, 0.0, -0.46 * leg], UPRIGHT),           // 13
+        node("foot_R", Some(13), [0.0, 0.0, -0.46 * leg], UPRIGHT),           // 14
+    ];
+    assert_eq!(nodes.len(), 15);
+    build_skeleton_from_nodes(nodes, Vec::new())
+}
+
+/// Builds a synthetic 7-bone seated target rig with pre-bent rest arms and NO legs or hands.
+fn synthetic_7_bone_rig(hip_h: f32) -> Skeleton {
+    let nodes = vec![
+        node("pelvis", None, [0.0, 0.0, hip_h], UPRIGHT),                                                   // 0
+        node("torso", Some(0), [0.0, 0.0, 0.08 * hip_h], UPRIGHT),                                          // 1
+        node("head", Some(1), [0.0, 0.0, 0.85 * hip_h], UPRIGHT),                                           // 2
+        node("uarm_L", Some(1), [-0.30 * hip_h, 0.0, 0.65 * hip_h], turn_around([1.0, 0.0, 0.0], 0.5)),     // 3
+        node("farm_L", Some(3), [0.0, 0.0, -0.45 * hip_h], turn_around([1.0, 0.0, 0.0], 0.8)),              // 4
+        node("uarm_R", Some(1), [0.30 * hip_h, 0.0, 0.65 * hip_h], turn_around([1.0, 0.0, 0.0], 0.6)),      // 5
+        node("farm_R", Some(5), [0.0, 0.0, -0.45 * hip_h], turn_around([1.0, 0.0, 0.0], 0.85)),             // 6
+    ];
+    assert_eq!(nodes.len(), 7);
+    build_skeleton_from_nodes(nodes, Vec::new())
+}
+
+/// Builds a minimal Mixamo-named rig to verify naming compatibility (`mixamorig:`, `Left/Right`, `UpLeg/Leg`).
+fn synthetic_mixamo_rig() -> Skeleton {
+    let nodes = vec![
+        node("mixamorig:Hips", None, [0.0, 0.0, 0.95], UPRIGHT),
+        node("mixamorig:Spine", Some(0), [0.0, 0.0, 0.15], UPRIGHT),
+        node("mixamorig:Spine1", Some(1), [0.0, 0.0, 0.15], UPRIGHT),
+        node("mixamorig:Spine2", Some(2), [0.0, 0.0, 0.15], UPRIGHT),
+        node("mixamorig:Neck", Some(3), [0.0, 0.0, 0.10], UPRIGHT),
+        node("mixamorig:Head", Some(4), [0.0, 0.0, 0.15], UPRIGHT),
+        node("mixamorig:LeftShoulder", Some(3), [-0.08, 0.0, 0.0], UPRIGHT),
+        node("mixamorig:LeftArm", Some(6), [-0.10, 0.0, 0.0], UPRIGHT),
+        node("mixamorig:LeftForeArm", Some(7), [0.0, 0.0, -0.26], UPRIGHT),
+        node("mixamorig:LeftHand", Some(8), [0.0, 0.0, -0.24], UPRIGHT),
+        node("mixamorig:RightShoulder", Some(3), [0.08, 0.0, 0.0], UPRIGHT),
+        node("mixamorig:RightArm", Some(10), [0.10, 0.0, 0.0], UPRIGHT),
+        node("mixamorig:RightForeArm", Some(11), [0.0, 0.0, -0.26], UPRIGHT),
+        node("mixamorig:RightHand", Some(12), [0.0, 0.0, -0.24], UPRIGHT),
+        node("mixamorig:LeftUpLeg", Some(0), [-0.10, 0.0, 0.0], UPRIGHT),
+        node("mixamorig:LeftLeg", Some(14), [0.0, 0.0, -0.43], UPRIGHT),
+        node("mixamorig:LeftFoot", Some(15), [0.0, 0.0, -0.43], UPRIGHT),
+        node("mixamorig:RightUpLeg", Some(0), [0.10, 0.0, 0.0], UPRIGHT),
+        node("mixamorig:RightLeg", Some(17), [0.0, 0.0, -0.43], UPRIGHT),
+        node("mixamorig:RightFoot", Some(18), [0.0, 0.0, -0.43], UPRIGHT),
+    ];
+    build_skeleton_from_nodes(nodes, Vec::new())
+}
+
+/// Encodes a `Skeleton` into a valid glTF 2.0 `.glb` with a simple skinned triangle mesh and optional extra clip.
+fn encode_skeleton_glb(skel: &Skeleton, extra_clip: Option<&str>) -> Vec<u8> {
+    let (mut data, mut views, mut accessors) = (Vec::<u8>::new(), Vec::new(), Vec::new());
+    let mut add = |values: Vec<u8>, count: usize, kind: &str, number: u32, minmax: Option<([f32; 3], [f32; 3])>| {
+        views.push(json!({"buffer": 0, "byteOffset": data.len(), "byteLength": values.len()}));
+        data.extend(values);
+        data.resize(data.len().next_multiple_of(4), 0);
+        let mut acc = json!({"bufferView": views.len() - 1, "componentType": number, "count": count, "type": kind});
+        if let Some((lo, hi)) = minmax {
+            acc["min"] = json!(lo);
+            acc["max"] = json!(hi);
+        }
+        accessors.push(acc);
+        accessors.len() - 1
+    };
+    let floats = |all: &[f32]| all.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let u16s = |all: &[u16]| all.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+
+    let pos_acc = add(floats(&[-0.1, 0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 1.0, 0.0]), 3, "VEC3", 5126, Some(([-0.1, 0.0, 0.0], [0.1, 1.0, 0.0])));
+    let nrm_acc = add(floats(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]), 3, "VEC3", 5126, None);
+    let jnt_acc = add(u16s(&[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]), 3, "VEC4", 5123, None);
+    let wgt_acc = add(floats(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]), 3, "VEC4", 5126, None);
+    let idx_acc = add(u16s(&[0, 1, 2]), 3, "SCALAR", 5123, None);
+
+    // Convert engine inverse_bind back to glTF column-major 4x4: C_to_gltf * M * C_to_engine.
+    let mut ibms = Vec::new();
+    for j in &skel.joints {
+        let b = j.inverse_bind;
+        // Engine -> glTF: (x, y, z) -> (x, z, -y)
+        let e = [
+            [b[0][0], b[0][1], b[0][2], b[0][3]],
+            [b[1][0], b[1][1], b[1][2], b[1][3]],
+            [b[2][0], b[2][1], b[2][2], b[2][3]],
+            [0.0f32, 0.0, 0.0, 1.0],
+        ];
+        // C_g (engine->gltf) row-major:
+        // row0 = (1,0,0,0), row1 = (0,0,1,0), row2 = (0,-1,0,0), row3 = (0,0,0,1)
+        // C_e (gltf->engine) row-major:
+        // row0 = (1,0,0,0), row1 = (0,0,-1,0), row2 = (0,1,0,0), row3 = (0,0,0,1)
+        let cg = [
+            [1.0f32, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let ce = [
+            [1.0f32, 0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let mut tmp = [[0.0f32; 4]; 4];
+        for r in 0..4 {
+            for c in 0..4 {
+                tmp[r][c] = (0..4).map(|k| cg[r][k] * e[k][c]).sum();
+            }
+        }
+        let mut g = [[0.0f32; 4]; 4];
+        for r in 0..4 {
+            for c in 0..4 {
+                g[r][c] = (0..4).map(|k| tmp[r][k] * ce[k][c]).sum();
+            }
+        }
+        for col in 0..4 {
+            for row in 0..4 {
+                ibms.push(g[row][col]);
+            }
+        }
+    }
+    let ibm_acc = add(floats(&ibms), skel.joints.len(), "MAT4", 5126, None);
+
+    let mut children_map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut roots = Vec::new();
+    for (i, n) in skel.nodes.iter().enumerate() {
+        match n.parent {
+            Some(p) => children_map.entry(p as usize).or_default().push(i),
+            None => roots.push(i),
+        }
+    }
+    let mut jnodes = Vec::new();
+    for (i, n) in skel.nodes.iter().enumerate() {
+        let t = [n.translation[0], n.translation[2], -n.translation[1]];
+        let r = [n.rotation[0], n.rotation[2], -n.rotation[1], n.rotation[3]];
+        let mut obj = json!({
+            "name": n.name,
+            "translation": t,
+            "rotation": r,
+        });
+        if let Some(ch) = children_map.get(&i) {
+            obj["children"] = json!(ch);
+        }
+        jnodes.push(obj);
+    }
+    let mesh_node_idx = jnodes.len();
+    jnodes.push(json!({"name": "mesh", "mesh": 0, "skin": 0}));
+    roots.push(mesh_node_idx);
+
+    let mut anims = Vec::new();
+    if let Some(cname) = extra_clip {
+        let t_acc = add(floats(&[0.0, 0.5]), 2, "SCALAR", 5126, None);
+        let r_acc = add(floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.1, 0.0, 0.995]), 2, "VEC4", 5126, None);
+        anims.push(json!({
+            "name": cname,
+            "samplers": [{"input": t_acc, "interpolation": "LINEAR", "output": r_acc}],
+            "channels": [{"sampler": 0, "target": {"node": 1, "path": "rotation"}}]
+        }));
+    }
+
+    let joint_indices: Vec<usize> = skel.joints.iter().map(|j| j.node as usize).collect();
+    let doc = json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": roots}],
+        "nodes": jnodes,
+        "skins": [{"joints": joint_indices, "inverseBindMatrices": ibm_acc}],
+        "meshes": [{"primitives": [{
+            "attributes": {"POSITION": pos_acc, "NORMAL": nrm_acc, "JOINTS_0": jnt_acc, "WEIGHTS_0": wgt_acc},
+            "indices": idx_acc
+        }]}],
+        "animations": anims,
+        "accessors": accessors,
+        "bufferViews": views,
+        "buffers": [{"byteLength": data.len()}]
+    });
+    let mut text = serde_json::to_vec(&doc).unwrap();
+    text.resize(text.len().next_multiple_of(4), b' ');
+    let mut file = b"glTF".to_vec();
+    for n in [2u32, (28 + text.len() + data.len()) as u32, text.len() as u32] {
+        file.extend(n.to_le_bytes());
+    }
+    file.extend(b"JSON");
+    file.extend(text);
+    file.extend((data.len() as u32).to_le_bytes());
+    file.extend(b"BIN\0");
+    file.extend(data);
+    file
+}
+
+#[test]
+fn canonical_78_bone_contract_maps_all_17_chains_and_fingers() {
+    let src = synthetic_78_bone_rig(1.0, false);
+    let tgt = synthetic_78_bone_rig(0.7, true);
+    assert!(matches_canonical_contract(&src));
+    assert!(matches_canonical_contract(&tgt));
+
+    let map = RetargetMap::build(&src, &tgt, None).unwrap();
+    assert!(map.source_canonical);
+    assert!(map.target_canonical);
+    assert_eq!(map.chains.len(), CANONICAL_CHAINS.len(), "all 17 canonical chains must pair");
+    assert_eq!(map.unmapped_source.len(), 26, "26 cloth bones must be explicitly listed unmapped");
+    assert_eq!(map.unmapped_target.len(), 26);
+    assert!((map.hip_height_ratio - 0.7).abs() < 1e-4);
+
+    // Verify finger curl transfers when both sides have fingers.
+    let session = RetargetSession::new(src, tgt.clone(), &map, 0).unwrap();
+    let rest_w = tgt.node_worlds_with_ik(None, 0.0, true, &[]);
+    let anim_w = session.node_worlds_at(0.5, false);
+    let finger_idx = tgt.nodes.iter().position(|n| n.name == "index_01_L").unwrap();
+    let finger_diff = max_bone_diff(&[rest_w[finger_idx]], &[anim_w[finger_idx]]);
+    assert!(finger_diff > 0.05, "index_01_L curl should transfer between 78-bone rigs, got {finger_diff}");
+}
+
+#[test]
+fn legacy_45_bone_source_on_78_bone_target_holds_extra_bones_at_bind() {
+    let src = synthetic_45_bone_rig(0.92, false);
+    let tgt = synthetic_78_bone_rig(0.92, false);
+    assert!(!matches_canonical_contract(&src));
+    assert!(matches_canonical_contract(&tgt));
+
+    let map = RetargetMap::build(&src, &tgt, None).unwrap();
+    // Target's extra bones (root, clavicles, 30 fingers) must be listed in unmapped_target!
+    for extra in ["root", "clavicle_L", "clavicle_R", "thumb_01_L", "pinky_03_R"] {
+        assert!(
+            map.unmapped_target.iter().any(|b| b == extra),
+            "expected extra bone {extra} in unmapped_target: {:?}",
+            map.unmapped_target
+        );
+    }
+
+    let session = RetargetSession::new(src, tgt.clone(), &map, 0).unwrap();
+    let bones_t05 = session.bones_at(0.5, false);
+    // Target `root` (joint 0) has no animated ancestor, so its skinning matrix MUST stay identity!
+    let root_j = tgt.joints.iter().position(|j| j.name == "root").unwrap();
+    assert!(
+        max_bone_diff(&[bones_t05[root_j]], &[rendom_mesh::IDENTITY_BONE]) < 1e-6,
+        "root on 78-bone target must stay held at bind when source is 45-bone"
+    );
+
+    // Clavicles and fingers must have ZERO local rotation delta from bind (relative to their parent)!
+    let rest_w = tgt.node_worlds_with_ik(None, 0.0, true, &[]);
+    let anim_w = session.node_worlds_at(0.5, false);
+    for held in ["clavicle_L", "clavicle_R", "thumb_01_L", "index_02_R", "pinky_03_L"] {
+        let idx = tgt.nodes.iter().position(|n| n.name == held).unwrap();
+        let parent = tgt.nodes[idx].parent.unwrap() as usize;
+        let rest_local = rendom_mesh::mul_bone(&invert_rigid(&rest_w[parent]), &rest_w[idx]);
+        let anim_local = rendom_mesh::mul_bone(&invert_rigid(&anim_w[parent]), &anim_w[idx]);
+        let diff = max_bone_diff(&[rest_local], &[anim_local]);
+        assert!(diff < 1e-5, "extra bone {held} drifted from bind local transform by {diff}");
+    }
+}
+
+#[test]
+fn auto_map_45_to_15_and_7_and_mixamo_plus_override() {
+    let src45 = synthetic_45_bone_rig(0.92, true); // T-pose source
+    let tgt15 = synthetic_15_bone_rig(0.48);       // Straight-down arms, shorter target
+    let tgt7 = synthetic_7_bone_rig(0.60);         // Seated bent arms, no legs/hands
+    let mixamo = synthetic_mixamo_rig();
+
+    let map15 = RetargetMap::build(&src45, &tgt15, None).unwrap();
+    assert!(map15.unmapped_target.is_empty(), "all 15 target bones must map: {:?}", map15.unmapped_target);
+    assert_eq!(map15.unmapped_source.len(), 28, "26 cloth + 2 toe bones unmapped on 15-bone target");
+    // T-pose source vs straight-down target arm must report ~90 deg rest offset on uarm_R!
+    let arm_r = map15.chains.iter().find(|c| c.name == "arm_R").unwrap();
+    assert!(
+        (arm_r.rest_offsets[0].angle_deg - 90.0).abs() < 2.0,
+        "expected ~90 deg T-pose->straight rest offset, got {:?}",
+        arm_r.rest_offsets[0]
+    );
+
+    // At t=0.5 source drops right arm from T-pose straight down (-Z): aligned target arm MUST also point down (-Z),
+    // NOT clip 90 deg inward into the ribs!
+    let sess15 = RetargetSession::new(src45.clone(), tgt15.clone(), &map15, 0).unwrap();
+    let w15 = sess15.node_worlds_at(0.5, false);
+    let shoulder = pos(&w15[6]);
+    let elbow = pos(&w15[7]);
+    let dir_z = (elbow[2] - shoulder[2]) / dist(shoulder, elbow);
+    assert!(
+        dir_z < -0.95,
+        "T-pose->straight aligned arm should point straight down (-Z), got dir_z={dir_z}"
+    );
+
+    // 45 -> 7-bone seated target: all 7 bones map, no crash without legs or hands, bent forearm aligned!
+    let map7 = RetargetMap::build(&src45, &tgt7, None).unwrap();
+    assert!(map7.unmapped_target.is_empty(), "all 7 target bones must map: {:?}", map7.unmapped_target);
+    let sess7 = RetargetSession::new(src45.clone(), tgt7.clone(), &map7, 0).unwrap();
+    let bones7 = sess7.bones_at(0.5, false);
+    assert!(bones7.iter().all(|b| b.iter().flatten().all(|x| x.is_finite())));
+
+    // Mixamo -> 15-bone auto-map.
+    let map_mix = RetargetMap::build(&mixamo, &tgt15, None).unwrap();
+    assert!(map_mix.unmapped_target.is_empty(), "Mixamo->15 unmapped: {:?}", map_mix.unmapped_target);
+
+    // JSON override: rename spine -> core_spine and force custom chain.
+    let ov_json = r#"{
+        "rename_chains": {"spine": "core_spine"},
+        "ik": {"feet": true, "plant_speed": 0.2, "plant_height": 0.05, "hands": {"left": "none", "right": "source_scaled", "solver": "two_bone"}}
+    }"#;
+    let ov = RetargetMap::parse_override(ov_json).unwrap();
+    let map_ov = RetargetMap::build(&src45, &tgt15, Some(&ov)).unwrap();
+    assert!(map_ov.chains.iter().any(|c| c.name == "core_spine"));
+    assert_eq!(map_ov.ik.hands.right, HandIkMode::SourceScaled);
+}
+
+#[test]
+fn foot_plant_skate_under_2mm_hand_ik_under_5mm_and_bake_matches_live() {
+    let src45 = synthetic_45_bone_rig(0.92, false);
+    let tgt15 = synthetic_15_bone_rig(0.50);
+
+    // 1. Foot skate test + reachable hand contact target (World point within target arm's reach).
+    let mut map = RetargetMap::build(&src45, &tgt15, None).unwrap();
+    // Right shoulder on tgt15 is at [0.175, 0.0, 0.50 + 0.06 + 0.275 = 0.835], arm len = 0.39 m.
+    // Pick a reachable target at [0.22, 0.15, 0.58] (~0.30 m from shoulder).
+    map.ik = RetargetIkConfig {
+        feet: true,
+        plant_speed: 0.15,
+        plant_height: 0.04,
+        hands: HandIkConfig {
+            left: HandIkMode::World([-0.20, 1.50, 0.90]), // intentionally unreachable (> 1.5 m away!)
+            right: HandIkMode::World([0.22, 0.15, 0.58]), // reachable contact target
+            solver: HandSolver::TwoBone,
+        },
+    };
+    let session = RetargetSession::new(src45.clone(), tgt15.clone(), &map, 0).unwrap();
+    let metrics = session.measure(&map, 24.0);
+    assert!(metrics.planted_frames_r > 10, "expected planted right foot frames");
+    assert!(
+        metrics.foot_skate_l_max_mm <= 2.0 && metrics.foot_skate_r_max_mm <= 2.0,
+        "foot skate exceeded 2 mm: L={} mm, R={} mm",
+        metrics.foot_skate_l_max_mm,
+        metrics.foot_skate_r_max_mm
+    );
+    let right_err = metrics.hand_error_r_max_mm.expect("right hand error reported");
+    assert!(right_err <= 5.0, "reachable right hand error {right_err} mm exceeded 5 mm");
+    assert_eq!(metrics.hand_r_unreachable_frames, 0);
+    assert_eq!(
+        metrics.hand_l_unreachable_frames, metrics.frames,
+        "too-short left arm must report unreachable frames"
+    );
+    assert!(metrics.hand_error_l_max_mm.unwrap() > 500.0);
+
+    // 2. Bake to GLB: verify existing clip + mesh preserved bit-identically and bake vs live <= 1e-5!
+    let tgt_glb = encode_skeleton_glb(&tgt15, Some("existing_idle"));
+    let baked_glb = bake_clip_to_glb(&session, &tgt_glb, 24.0, None).unwrap();
+    let orig_mesh = Mesh::of(&rendom_mesh::Bytes {
+        name: "tgt.glb".into(),
+        file: tgt_glb.clone(),
+        beside: BTreeMap::new(),
+    })
+    .unwrap();
+    let baked_mesh = Mesh::of(&rendom_mesh::Bytes {
+        name: "baked.glb".into(),
+        file: baked_glb.clone(),
+        beside: BTreeMap::new(),
+    })
+    .unwrap();
+    assert_eq!(orig_mesh.corners, baked_mesh.corners, "mesh corners must stay bit-identical");
+    assert_eq!(orig_mesh.triangles, baked_mesh.triangles, "mesh triangles must stay bit-identical");
+
+    let baked_skel = baked_mesh.skeleton.as_ref().unwrap();
+    assert!(baked_skel.clip_index("existing_idle").is_some(), "other clips must be kept");
+    let baked_idx = baked_skel.clip_index("step_raise").expect("baked clip present");
+    let mut max_diff = 0.0_f32;
+    for f in 0..=24 {
+        let t = f as f32 / 24.0;
+        let live_b = session.bones_at(t, false);
+        let baked_b = baked_skel.bones_at(baked_idx, t, false);
+        max_diff = max_diff.max(max_bone_diff(&live_b, &baked_b));
+    }
+    assert!(
+        max_diff <= 1e-5,
+        "bake vs live bone matrix diff {max_diff} exceeded 1e-5"
+    );
+}
+
+#[test]
+fn real_rigs_retarget_bench_when_env_set() {
+    let Ok(dir_str) = std::env::var("RENDOM_BENCH_RETARGET_DIR") else {
+        return;
+    };
+    let dir = Path::new(&dir_str);
+    let mut rigs: Vec<(String, Vec<u8>, Skeleton)> = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("glb") {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let mesh = Mesh::read(&path).unwrap();
+        if let Some(skel) = mesh.skeleton {
+            let label = path.file_stem().unwrap().to_string_lossy().into_owned();
+            rigs.push((label, bytes, skel));
+        }
+    }
+    rigs.sort_by(|a, b| b.2.bone_names().len().cmp(&a.2.bone_names().len()));
+    assert!(rigs.len() >= 2, "need at least 2 rigged .glb files in {}", dir.display());
+    let (src_label, _, src_skel) = rigs.remove(0);
+    let clip_indices: Vec<usize> = (0..src_skel.clips.len().min(3)).collect();
+    assert!(!clip_indices.is_empty(), "source rig {src_label} has no clips");
+
+    for (tgt_label, tgt_glb, tgt_skel) in &rigs {
+        let map = RetargetMap::build(&src_skel, tgt_skel, None).unwrap();
+        assert!(
+            map.unmapped_target.is_empty(),
+            "{tgt_label} had unmapped target bones: {:?}",
+            map.unmapped_target
+        );
+        eprintln!(
+            "=== {src_label} ({}) -> {tgt_label} ({}): chains={} hip_ratio={:.4} unmapped_src={} unmapped_tgt={} ===",
+            src_skel.bone_names().len(),
+            tgt_skel.bone_names().len(),
+            map.chains.len(),
+            map.hip_height_ratio,
+            map.unmapped_source.len(),
+            map.unmapped_target.len()
+        );
+        for &clip_idx in &clip_indices {
+            let clip_name = &src_skel.clips[clip_idx].name;
+            let t0 = Instant::now();
+            let sess = RetargetSession::new(src_skel.clone(), tgt_skel.clone(), &map, clip_idx).unwrap();
+            let baked_glb = bake_clip_to_glb(&sess, tgt_glb, 24.0, None).unwrap();
+            let bake_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+            let metrics = sess.measure(&map, 24.0);
+            let has_legs = map.chains.iter().any(|c| c.name == "leg_L" || c.name == "leg_R");
+            if has_legs {
+                assert!(
+                    metrics.planted_frames_l > 0 || metrics.planted_frames_r > 0,
+                    "{tgt_label}/{clip_name}: expected planted foot frames"
+                );
+            }
+            assert!(
+                metrics.foot_skate_l_max_mm <= 2.0 && metrics.foot_skate_r_max_mm <= 2.0,
+                "{tgt_label}/{clip_name}: foot skate exceeded 2 mm: L={:.3}, R={:.3}",
+                metrics.foot_skate_l_max_mm,
+                metrics.foot_skate_r_max_mm
+            );
+
+            // Verify bake vs live match <= 1e-5 at 24 fps timestamps.
+            let baked_mesh = Mesh::of(&rendom_mesh::Bytes {
+                name: "baked.glb".into(),
+                file: baked_glb,
+                beside: BTreeMap::new(),
+            })
+            .unwrap();
+            let baked_skel = baked_mesh.skeleton.as_ref().unwrap();
+            let bidx = baked_skel.clip_index(clip_name).unwrap();
+            let dur = sess.duration();
+            let nframes = (dur * 24.0).round() as usize;
+            let mut max_diff = 0.0_f32;
+            for f in (0..=nframes).step_by((nframes / 20).max(1)) {
+                let t = (f as f32 / 24.0).min(dur);
+                let live_b = sess.bones_at(t, false);
+                let baked_b = baked_skel.bones_at(bidx, t, false);
+                max_diff = max_diff.max(max_bone_diff(&live_b, &baked_b));
+            }
+            assert!(
+                max_diff <= 1e-5,
+                "{tgt_label}/{clip_name}: bake vs live diff {max_diff} > 1e-5"
+            );
+
+            // Measure live per-frame CPU cost (200 evaluations).
+            let eval_n = 200usize;
+            let t_live = Instant::now();
+            let mut sink = 0.0_f32;
+            for k in 0..eval_n {
+                let t = (k as f32 / eval_n as f32) * dur;
+                let b = sess.bones_at(t, true);
+                sink += b[0][0][3];
+            }
+            let live_ms = t_live.elapsed().as_secs_f64() * 1e3 / eval_n as f64;
+            std::hint::black_box(sink);
+
+            let has_hand_r = map
+                .chains
+                .iter()
+                .any(|c| c.name == "arm_R" && c.target.len() >= 3);
+            let hand_note = if has_hand_r {
+                let mut hmap = map.clone();
+                hmap.ik.hands.right = HandIkMode::World([0.21, 0.22, 0.72]);
+                hmap.ik.hands.solver = HandSolver::TwoBone;
+                let hsess = RetargetSession::new(src_skel.clone(), tgt_skel.clone(), &hmap, clip_idx).unwrap();
+                let hm = hsess.measure(&hmap, 24.0);
+                let err = hm.hand_error_r_max_mm.unwrap_or(0.0);
+                assert!(err <= 5.0, "{tgt_label}/{clip_name}: reachable hand error {err} mm > 5 mm");
+                format!(
+                    "hand_R_contact_max={:.3}mm(mean={:.3}mm,unreach={})",
+                    err,
+                    hm.hand_error_r_mean_mm.unwrap_or(0.0),
+                    hm.hand_r_unreachable_frames
+                )
+            } else {
+                "no_hands".to_owned()
+            };
+
+            eprintln!(
+                "  clip[{clip_idx}] {clip_name:24} | planted={}/{}f skateL={:.3}/{:.3}mm skateR={:.3}/{:.3}mm | {hand_note} | bake={:.1}ms live={:.4}ms/f | bake_vs_live={:.2e}",
+                metrics.planted_frames_l,
+                metrics.planted_frames_r,
+                metrics.foot_skate_l_max_mm,
+                metrics.foot_skate_l_mean_mm,
+                metrics.foot_skate_r_max_mm,
+                metrics.foot_skate_r_mean_mm,
+                bake_ms,
+                live_ms,
+                max_diff
+            );
+        }
+    }
+
+    // Verify canonical chain contract JSON if present beside the rigs.
+    let contract_path = dir.join("skeleton_contract.json");
+    if contract_path.is_file() {
+        let text = std::fs::read_to_string(&contract_path).unwrap();
+        let val: Value = serde_json::from_str(&text).unwrap();
+        let chains = val["chains"].as_object().unwrap();
+        assert_eq!(chains.len(), CANONICAL_CHAINS.len());
+        for &(cname, cbones) in CANONICAL_CHAINS {
+            let expected: Vec<&str> = chains[cname]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            assert_eq!(expected.as_slice(), cbones, "canonical chain {cname} mismatch");
+        }
+        eprintln!("=== Verified all 17 canonical chains match contract exactly ===");
+    }
+}

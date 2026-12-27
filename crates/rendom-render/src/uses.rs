@@ -464,16 +464,18 @@ fn thing<'a>(
             parts,
             ticks: _, // the form of a frame, in `one`
             ik,
+            retarget,
             extra: _,
             operators: _,
         } => {
             let (table, _) = table.expect("a mesh is one piece");
             let rest = table.pieces(object.id())?;
             let rest = Digest::of(bytemuck::cast_slice(&rest));
-            let desc = if ik.is_empty() {
-                json(&("mesh", digest, parts))
-            } else {
-                json(&("mesh", digest, parts, ik))
+            let desc = match (ik.is_empty(), retarget.as_ref()) {
+                (true, None) => json(&("mesh", digest, parts)),
+                (false, None) => json(&("mesh", digest, parts, ik)),
+                (true, Some(rt)) => json(&("mesh", digest, parts, rt)),
+                (false, Some(rt)) => json(&("mesh", digest, parts, ik, rt)),
             };
             ("pieces", json(&rest), desc)
         }

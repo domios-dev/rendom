@@ -1814,7 +1814,7 @@ fn detail_quality(name: &str) -> Result<(String, Value, Vec<String>), Error> {
 }
 
 /// How every command ends that writes a revision of a scene: said once in the list, for it stands in twenty lines.
-const WRITERS: [&str; 4] = ["conflict", "held", "locked", "rev_conflict"];
+const WRITERS: [&str; 5] = ["conflict", "held", "locked", "not_found", "rev_conflict"];
 
 fn list_errors() -> (String, Value, Vec<String>) {
     let mut by_code: BTreeMap<&'static str, (BTreeSet<i32>, BTreeSet<String>, &'static str)> =

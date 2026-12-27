@@ -16,12 +16,16 @@ use rendom_gpu::{Buffer, Kernel};
 use rendom_graph::{BufferId, Finished, Graph as Passes};
 use rendom_letters::DistanceLayer;
 use rendom_look::{MeshSkins, Numbers as Track, asks_for_skins};
-use rendom_mesh::{Bytes, IkConstraint, Mesh, ResolvedIk, world_to_mesh_point};
+use rendom_mesh::{
+    Bytes, IkConstraint, Mesh, ResolvedIk, RetargetMap, RetargetSession, world_to_mesh_point,
+};
 use rayon::prelude::*;
 use std::cell::RefCell;
 use rendom_motion::Motion;
 use rendom_output::read_exr_from_reader;
-use rendom_scene::{Build, FrameState, IkKind as SceneIkKind, IkSpace, IkTarget, LayerFile, Object, Scene, WorldBox};
+use rendom_scene::{
+    Build, FrameState, IkKind as SceneIkKind, IkSpace, IkTarget, LayerFile, Object, RetargetSpec, Scene, WorldBox,
+};
 use rendom_shader::ShaderSource;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -37,8 +41,9 @@ struct ActorIk {
     base: ResolvedIk,
 }
 
-/// One skinned mesh object in the scene, driven per sample by its glTF clip, optional `<name>.{pace,phase,time,clip}` tracks,
-/// and optional `build.ik` constraints with `<name>.ik.<ik_name>.{x,y,z,weight,pole.x,pole.y,pole.z}` spline tracks.
+/// One skinned mesh object in the scene, driven per sample by its glTF clip (or live retarget session),
+/// optional `<name>.{pace,phase,time,clip}` tracks, and optional `build.ik` constraints with
+/// `<name>.ik.<ik_name>.{x,y,z,weight,pole.x,pole.y,pole.z}` spline tracks.
 struct SkinnedActor {
     name: String,
     group_index: Option<usize>,
@@ -46,8 +51,105 @@ struct SkinnedActor {
     mesh: Arc<Mesh>,
     /// Pre-validated IK constraints in topological/definition order.
     ik: Vec<ActorIk>,
+    /// Optional compiled live retargeting session (produces target bone matrices directly on CPU).
+    retarget: Option<RetargetSession>,
     /// Fallback world transform when CPU object space is unavailable.
     rest_box: WorldBox,
+}
+
+/// Loads a retarget source `.glb`/`.gltf` reusing `cache.meshes` so clip changes in `rendom serve`
+/// never re-read the source rig from disk or rebuild GPU BLASes/shaders.
+fn load_retarget_source(
+    shaders: &Shaders,
+    file: &str,
+    cache: Option<&mut Cache>,
+    cached_hits: &mut usize,
+    loaded_count: &mut usize,
+) -> Result<Arc<Mesh>, Error> {
+    let disk_path = shaders.film_path(file);
+    let stamp = file_stamp(&disk_path);
+    let key = canonical_key(&disk_path);
+    if let (Some(c), Some(now_stamp)) = (cache.as_deref(), stamp)
+        && let Some(entry) = c.meshes.get(&key)
+        && entry.stamp == now_stamp
+    {
+        *cached_hits += 1;
+        return Ok(entry.mesh.clone());
+    }
+    let mut bytes = Bytes::read(&disk_path)?;
+    bytes.name = file.to_owned();
+    let digest = rendom_mesh::digest(&bytes);
+    let mesh = Arc::new(Mesh::of(&bytes)?);
+    if let (Some(c), Some(now_stamp)) = (cache, stamp) {
+        c.insert_mesh(
+            key,
+            CachedMesh {
+                stamp: now_stamp,
+                digest,
+                mesh: mesh.clone(),
+                clay_mesh: None,
+            },
+        );
+    }
+    *loaded_count += 1;
+    Ok(mesh)
+}
+
+fn build_actor_retarget(
+    shaders: &Shaders,
+    object_name: &str,
+    target_skel: &rendom_mesh::Skeleton,
+    spec: &RetargetSpec,
+    cache: Option<&mut Cache>,
+    cached_hits: &mut usize,
+    loaded_count: &mut usize,
+) -> Result<RetargetSession, Error> {
+    let src_mesh = load_retarget_source(shaders, &spec.from, cache, cached_hits, loaded_count)?;
+    let Some(src_skel) = src_mesh.skeleton.as_ref() else {
+        return Err(Error::new(
+            Failure::Refused,
+            "retarget.no_skeleton",
+            format!(
+                "retarget source \"{}\" for \"{object_name}\" has no skeleton",
+                spec.from
+            ),
+            "point retarget.from to a rigged .glb/.gltf with a skin and clips",
+        ));
+    };
+    let map = match &spec.map {
+        Some(map_file) => {
+            let map_path = shaders.film_file(map_file)?;
+            let text = std::fs::read_to_string(&map_path).map_err(|e| {
+                Error::new(
+                    Failure::NotFound,
+                    "retarget.invalid",
+                    format!("cannot read retarget map \"{map_file}\" for \"{object_name}\": {e}"),
+                    "generate the map with `rendom retarget map SRC.glb TGT.glb --out map.json`",
+                )
+            })?;
+            RetargetMap::from_json(&text)?
+        }
+        None => RetargetMap::build(src_skel, target_skel, None)?,
+    };
+    let clip_idx = src_skel.clip_index(&spec.clip).ok_or_else(|| {
+        let available: Vec<&str> = src_skel.clips.iter().map(|c| c.name.as_str()).collect();
+        Error::new(
+            Failure::NotFound,
+            "retarget.unknown_clip",
+            format!(
+                "retarget source \"{}\" for \"{object_name}\" has no clip \"{}\"; available: {}",
+                spec.from,
+                spec.clip,
+                if available.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    available.join(", ")
+                }
+            ),
+            "choose one of the source clips listed above",
+        )
+    })?;
+    RetargetSession::new(src_skel.clone(), target_skel.clone(), &map, clip_idx)
 }
 
 fn scene_ik_to_mesh(target: &IkTarget) -> IkConstraint {
@@ -560,7 +662,7 @@ impl Geometry {
                 bevel,
             })
         };
-        let (mut meshes, meshes_cached, meshes_loaded) = read_meshes(shaders, scene, cache.as_deref_mut())?;
+        let (mut meshes, mut meshes_cached, mut meshes_loaded) = read_meshes(shaders, scene, cache.as_deref_mut())?;
         check_model_skeletons(scene, &meshes)?;
         let clay_coloured = if !whole {
             colour_corners(scene, &mut meshes, cache.as_deref_mut())
@@ -694,9 +796,9 @@ impl Geometry {
                     _ => None,
                 }),
             ) {
-                let ik_targets = match &object.build {
-                    Build::Mesh { ik, .. } => ik.as_slice(),
-                    _ => &[],
+                let (ik_targets, retarget_spec) = match &object.build {
+                    Build::Mesh { ik, retarget, .. } => (ik.as_slice(), retarget.as_ref()),
+                    _ => (&[][..], None),
                 };
                 if let Some(skel) = m_arc.skeleton.as_ref() {
                     let mut actor_ik = Vec::with_capacity(ik_targets.len());
@@ -708,11 +810,24 @@ impl Geometry {
                             base,
                         });
                     }
+                    let retarget = match retarget_spec {
+                        Some(spec) => Some(build_actor_retarget(
+                            shaders,
+                            object.name.as_str(),
+                            skel,
+                            spec,
+                            cache.as_deref_mut(),
+                            &mut meshes_cached,
+                            &mut meshes_loaded,
+                        )?),
+                        None => None,
+                    };
                     skinned.push(SkinnedActor {
                         name: object.name.as_str().to_owned(),
                         group_index: Some(group_index),
                         mesh: m_arc.clone(),
                         ik: actor_ik,
+                        retarget,
                         rest_box: WorldBox {
                             middle: object.at,
                             turn: object.turn(),
@@ -729,6 +844,16 @@ impl Geometry {
                             ik_targets.len()
                         ),
                         "attach IK constraints only to a rigged .glb/.gltf mesh with a skin",
+                    ));
+                } else if retarget_spec.is_some() {
+                    return Err(Error::new(
+                        Failure::Refused,
+                        "retarget.no_skeleton",
+                        format!(
+                            "object \"{}\" defines live retargeting, but its mesh has no skeleton",
+                            object.name
+                        ),
+                        "attach retarget only to a rigged .glb/.gltf mesh with a skin",
                     ));
                 }
             }
@@ -989,27 +1114,10 @@ impl parts::Geometry for Geometry {
                     .skeleton
                     .as_ref()
                     .expect("SkinnedActor always carries a skeleton");
-                let (clip_opt, anim_t) = if skeleton.clips.is_empty() {
-                    (None, 0.0)
-                } else {
-                    let clip = val(actor, "clip").map_or(0, |v| v.max(0.0).round() as usize).min(skeleton.clips.len() - 1);
-                    let dur = skeleton.clips[clip].duration;
-                    let anim_t = match val(actor, "time") {
-                        Some(explicit) => explicit,
-                        None => {
-                            let pace = val(actor, "pace").unwrap_or(1.0);
-                            let phase = val(actor, "phase").unwrap_or(0.0);
-                            t_sec * pace + phase * dur
-                        }
-                    };
-                    (Some(clip), anim_t)
-                };
-                if actor.ik.is_empty() {
-                    match clip_opt {
-                        Some(clip) => all_bones.extend(skeleton.bones_at(clip, anim_t, true)),
-                        None => all_bones.extend(skeleton.rest_bones()),
+                let resolve_scene_ik = || -> Vec<ResolvedIk> {
+                    if actor.ik.is_empty() {
+                        return Vec::new();
                     }
-                } else {
                     let world_box = moment
                         .state
                         .object(&actor.name)
@@ -1066,7 +1174,45 @@ impl parts::Geometry for Geometry {
                             ..entry.base.clone()
                         });
                     }
-                    all_bones.extend(skeleton.pose_with_ik_looping(clip_opt, anim_t, true, &resolved));
+                    resolved
+                };
+                if let Some(rt) = &actor.retarget {
+                    let dur = rt.duration();
+                    let anim_t = match val(actor, "time") {
+                        Some(explicit) => explicit,
+                        None => {
+                            let pace = val(actor, "pace").unwrap_or(1.0);
+                            let phase = val(actor, "phase").unwrap_or(0.0);
+                            t_sec * pace + phase * dur
+                        }
+                    };
+                    let resolved = resolve_scene_ik();
+                    all_bones.extend(rt.bones_at_with_ik(anim_t, true, &resolved));
+                } else {
+                    let (clip_opt, anim_t) = if skeleton.clips.is_empty() {
+                        (None, 0.0)
+                    } else {
+                        let clip = val(actor, "clip").map_or(0, |v| v.max(0.0).round() as usize).min(skeleton.clips.len() - 1);
+                        let dur = skeleton.clips[clip].duration;
+                        let anim_t = match val(actor, "time") {
+                            Some(explicit) => explicit,
+                            None => {
+                                let pace = val(actor, "pace").unwrap_or(1.0);
+                                let phase = val(actor, "phase").unwrap_or(0.0);
+                                t_sec * pace + phase * dur
+                            }
+                        };
+                        (Some(clip), anim_t)
+                    };
+                    if actor.ik.is_empty() {
+                        match clip_opt {
+                            Some(clip) => all_bones.extend(skeleton.bones_at(clip, anim_t, true)),
+                            None => all_bones.extend(skeleton.rest_bones()),
+                        }
+                    } else {
+                        let resolved = resolve_scene_ik();
+                        all_bones.extend(skeleton.pose_with_ik_looping(clip_opt, anim_t, true, &resolved));
+                    }
                 }
             }
             now.skin_bones(passes, &all_bones).map_err(of_card)?;
