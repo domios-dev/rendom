@@ -26,6 +26,7 @@ mod uses;
 pub mod values;
 
 pub use cache::{Cache, CacheStats};
+pub use fast::FastLodStats;
 pub use frame::Drawn;
 pub use identity::{ENGINE, FilmIdentity, FrameInputs};
 pub use pack_out::PictureOut;

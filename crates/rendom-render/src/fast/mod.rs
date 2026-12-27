@@ -18,8 +18,9 @@ use crate::shaders::{Cost, Shaders};
 use crate::simple::geometry::{Geometry, upload};
 use crate::simple::mover;
 use crate::values::{COPY_ROWS, Values, buffer_name};
+use rayon::prelude::*;
 use rendom_core::math::Vec3;
-use rendom_core::{Digest, Error, PieceNow, Ray};
+use rendom_core::{Digest, Error, PieceNow, PieceRest, Ray};
 use rendom_geometry::{HIT_BYTES, Now};
 use rendom_gpu::{
     ClearColor, CompareOp, Device, Format, GraphicsPipeline, GraphicsPipelineDesc, ImageDesc, Kernel,
@@ -29,14 +30,19 @@ use rendom_graph::{
 };
 use rendom_image::{ColorSpace, Extent2D, Frame, FrameMetadata, Image, PixelFormat};
 use rendom_look::{FastStage, Look, asks_for_skins, with_library};
+use rendom_mesh::{MeshTransform, SelectOptions};
 use rendom_scene::state_at;
 use rendom_shader::{ShaderSource, Stage};
 use rendom_sim::Bake;
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SHOWN_BYTES: u64 = 56;
 const EDGE_STRIDE: u32 = 512;
+const KIND_MESH: u32 = 1;
+const KIND_MESH_LOD: u32 = 4;
+const DEFAULT_MAX_PIXEL_ERROR: f32 = 0.5;
 const MESH_BUFFER_NAMES: [&str; 6] = [
     "mesh_of",
     "meshes",
@@ -45,6 +51,36 @@ const MESH_BUFFER_NAMES: [&str; 6] = [
     "mesh_normals",
     "mesh_colours",
 ];
+
+/// Cluster-LOD selection and triangle-reduction diagnostics from the most recent `Way::Fast` frame.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FastLodStats {
+    /// Number of static heavy mesh draws driven by Cluster-LOD meshlets this frame.
+    pub lod_draws: usize,
+    /// Total source LOD-0 triangles across all Cluster-LOD draws.
+    pub source_triangles: usize,
+    /// Total active triangles emitted after `<= 0.5 px` Cluster-LOD + frustum/cone culling.
+    pub active_triangles: usize,
+    /// Meshlets rejected by per-cluster frustum culling (excluding whole-BVH-subtree prunes).
+    pub frustum_culled_meshlets: usize,
+    /// Meshlets rejected by backface normal-cone culling.
+    pub backface_culled_meshlets: usize,
+    /// CPU time spent in `select_lod_clusters_with_transform` (milliseconds).
+    pub select_ms: f64,
+    /// CPU time spent gathering active corner-index triangles (milliseconds).
+    pub gather_ms: f64,
+}
+
+impl FastLodStats {
+    /// Active triangle reduction ratio (`source_triangles / active_triangles`).
+    pub fn reduction_factor(&self) -> f64 {
+        if self.active_triangles == 0 {
+            if self.source_triangles == 0 { 1.0 } else { f64::INFINITY }
+        } else {
+            self.source_triangles as f64 / self.active_triangles as f64
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::NoUninit)]
@@ -67,7 +103,7 @@ struct DrawPush {
     row: u32,
     first_corner: u32,
     kind: u32,
-    _pad: u32,
+    first_tri: u32,
 }
 
 #[repr(C)]
@@ -193,6 +229,20 @@ pub(crate) struct Fast<'a> {
     picture_only: bool,
     pack_out: PackOutput,
     open_stats: CacheStats,
+    /// Rest transforms of mesh piece rows for static Cluster-LOD selection.
+    mesh_rest: HashMap<u32, PieceRest>,
+    /// Mean world-space rest center per object group `(first_row, end_row, center)` for front-to-back Early-Z ordering.
+    group_bounds: Vec<(u32, u32, Vec3)>,
+    /// Enable Cluster-LOD meshlet rasterization for heavy static meshes (`RENDOM_FAST_LOD != 0`).
+    meshlet_lod: bool,
+    /// Screen-space geometric error budget in pixels (`<= 0.5 px`).
+    max_pixel_error: f32,
+    /// Diagnostics recorded on the most recently started frame.
+    last_lod_stats: FastLodStats,
+    /// Reusable CPU scratch for compact per-frame active LOD triangles (`[c0, c1, c2]`).
+    lod_tris_scratch: Vec<[u32; 3]>,
+    /// Reusable CPU scratch for per-triangle part indices when `has_skins` is true.
+    lod_parts_scratch: Vec<u32>,
 }
 
 enum FastOutput {
@@ -232,10 +282,46 @@ impl<'a> Fast<'a> {
         let mut world = World::new(&shaders, scene)?;
         world.attach(scene, &baked);
         let movers = mover::movers(&mut shaders, &world, film)?;
-        let geometry = Geometry::new_with_cache(&mut shaders, &world, film, cache.as_deref_mut())?;
+        let meshlet_lod = std::env::var_os("RENDOM_FAST_LOD").is_none_or(|v| v != "0");
+        let geometry = Geometry::new_fast_with_cache(
+            &mut shaders,
+            &world,
+            film,
+            meshlet_lod,
+            cache.as_deref_mut(),
+        )?;
         for gi in geometry.skinned_groups() {
             if let Some(group) = world.groups.get_mut(gi) {
                 group.skinned = true;
+            }
+        }
+        let mut mesh_rest = HashMap::new();
+        let mut group_bounds = Vec::with_capacity(world.groups.len());
+        for group in &world.groups {
+            let first = group.first as usize;
+            let count = group.table.rows();
+            if count > 0 {
+                let mut sum = [0.0f64; 3];
+                let mut n = 0usize;
+                for offset in 0..count {
+                    if let Some(&r) = world.at_hand.get(first + offset) {
+                        sum[0] += f64::from(r.rest_place[0]);
+                        sum[1] += f64::from(r.rest_place[1]);
+                        sum[2] += f64::from(r.rest_place[2]);
+                        n += 1;
+                        if group.mesh && !group.skinned {
+                            mesh_rest.insert((first + offset) as u32, r);
+                        }
+                    }
+                }
+                if n > 0 {
+                    let inv = 1.0 / n as f64;
+                    group_bounds.push((
+                        group.first,
+                        group.first + count as u32,
+                        [(sum[0] * inv) as f32, (sum[1] * inv) as f32, (sum[2] * inv) as f32],
+                    ));
+                }
             }
         }
         let look_film = rendom_look::Film {
@@ -398,6 +484,13 @@ impl<'a> Fast<'a> {
             picture_only: false,
             pack_out: PackOutput::new(gpu),
             open_stats,
+            mesh_rest,
+            group_bounds,
+            meshlet_lod,
+            max_pixel_error: DEFAULT_MAX_PIXEL_ERROR,
+            last_lod_stats: FastLodStats::default(),
+            lod_tris_scratch: Vec::new(),
+            lod_parts_scratch: Vec::new(),
         })
     }
 
@@ -447,6 +540,14 @@ impl<'a> Fast<'a> {
         self.pack_out.set_mode(mode, self.quality.size)
     }
 
+    pub(crate) fn set_meshlet_lod(&mut self, on: bool) {
+        self.meshlet_lod = on;
+    }
+
+    pub(crate) fn lod_stats(&self) -> FastLodStats {
+        self.last_lod_stats
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn record_surfaces(
         &self,
@@ -457,6 +558,7 @@ impl<'a> Fast<'a> {
         rays: BufferId,
         skins: Option<BufferId>,
         mesh_buffers: &[(&'static str, BufferId)],
+        lod_buffers: Option<(BufferId, Option<BufferId>)>,
         pieces: &[(String, BufferId)],
         shown: BufferId,
         tile_masks: Option<BufferId>,
@@ -501,6 +603,12 @@ impl<'a> Fast<'a> {
                 }
                 for &(name, buf) in &stage.mesh_skin_buffers {
                     pass = pass.read(name, buf);
+                }
+                if let Some((lod_tris, lod_parts)) = lod_buffers {
+                    pass = pass.read("lod_triangles", lod_tris);
+                    if let Some(parts) = lod_parts {
+                        pass = pass.read("lod_parts", parts);
+                    }
                 }
             }
             for (i, name) in ["plains", "stones", "waters", "panes", "metals"]
@@ -609,8 +717,234 @@ impl<'a> Fast<'a> {
             shift_y: 2.0 * half * camera.shift[1],
             _pad: [0; 3],
         };
-        let box_rows_buf = (!raster.box_rows.is_empty())
-            .then(|| upload(&mut passes, "box rows", &raster.box_rows));
+
+        // 1a. Cluster-LOD selection & compact active-triangle gather for heavy static meshes (>=16k tris).
+        enum MeshDrawPlan {
+            Full {
+                row: u32,
+                first_triangle: u32,
+                triangle_count: u32,
+                first_corner: u32,
+            },
+            Lod {
+                row: u32,
+                first_tri: u32,
+                triangle_count: u32,
+                first_corner: u32,
+            },
+        }
+        let mut mesh_plan: Vec<MeshDrawPlan> = Vec::with_capacity(raster.mesh_draws.len());
+        let mut lod_stats = FastLodStats::default();
+        self.lod_tris_scratch.clear();
+        self.lod_parts_scratch.clear();
+        if raster.meshes.is_some() {
+            let select_opts = SelectOptions {
+                near_plane: cam.z_near,
+                ..SelectOptions::default()
+            };
+            let max_px_err = self.max_pixel_error;
+            let lod_enabled = self.meshlet_lod;
+            let mut lod_candidates: Vec<(usize, &rendom_mesh::MeshletHierarchy, MeshTransform)> = Vec::new();
+            for (idx, d) in raster.mesh_draws.iter().enumerate() {
+                if d.triangle_count == 0 {
+                    continue;
+                }
+                if lod_enabled
+                    && d.is_static
+                    && let Some(ref hier) = d.meshlets
+                    && let Some(rest) = self.mesh_rest.get(&d.row)
+                {
+                    if moment.tick < rest.birth {
+                        continue;
+                    }
+                    let xform = MeshTransform::fit_box(
+                        hier.bounds,
+                        rest.rest_place,
+                        rest.full_size,
+                        rest.rest_turn,
+                    );
+                    lod_candidates.push((idx, hier.as_ref(), xform));
+                }
+            }
+
+            let t_sel = Instant::now();
+            let selections: Vec<(usize, rendom_mesh::SelectionResult)> = if lod_candidates.len() > 1 {
+                lod_candidates
+                    .par_iter()
+                    .map(|&(idx, hier, xform)| {
+                        let sel = hier.select_lod_clusters_with_transform(
+                            camera,
+                            &xform,
+                            size[0],
+                            size[1],
+                            max_px_err,
+                            select_opts,
+                        );
+                        (idx, sel)
+                    })
+                    .collect()
+            } else {
+                lod_candidates
+                    .iter()
+                    .map(|&(idx, hier, xform)| {
+                        let sel = hier.select_lod_clusters_with_transform(
+                            camera,
+                            &xform,
+                            size[0],
+                            size[1],
+                            max_px_err,
+                            select_opts,
+                        );
+                        (idx, sel)
+                    })
+                    .collect()
+            };
+            lod_stats.select_ms = t_sel.elapsed().as_secs_f64() * 1e3;
+
+            let t_gather = Instant::now();
+            let total_active: usize = selections.iter().map(|(_, s)| s.active_triangles).sum();
+            self.lod_tris_scratch.reserve(total_active);
+            if self.has_skins {
+                self.lod_parts_scratch.reserve(total_active);
+            }
+            let mut sel_iter = selections.into_iter().peekable();
+            for (idx, d) in raster.mesh_draws.iter().enumerate() {
+                if d.triangle_count == 0 {
+                    continue;
+                }
+                if sel_iter.peek().is_some_and(|(sidx, _)| *sidx == idx) {
+                    let (_, sel) = sel_iter.next().unwrap();
+                    let hier = d.meshlets.as_ref().expect("candidate has meshlets");
+                    lod_stats.lod_draws += 1;
+                    lod_stats.source_triangles += sel.lod0_triangles;
+                    lod_stats.frustum_culled_meshlets += sel.frustum_culled_meshlets;
+                    lod_stats.backface_culled_meshlets += sel.backface_culled_meshlets;
+
+                    let first_tri = self.lod_tris_scratch.len() as u32;
+                    let added = hier.append_selected_triangles(
+                        &sel.selected_meshlets,
+                        &mut self.lod_tris_scratch,
+                        self.has_skins.then_some(&mut self.lod_parts_scratch),
+                    ) as u32;
+                    lod_stats.active_triangles += added as usize;
+                    if added > 0 {
+                        mesh_plan.push(MeshDrawPlan::Lod {
+                            row: d.row,
+                            first_tri,
+                            triangle_count: added,
+                            first_corner: d.first_corner,
+                        });
+                    }
+                } else {
+                    mesh_plan.push(MeshDrawPlan::Full {
+                        row: d.row,
+                        first_triangle: d.first_triangle,
+                        triangle_count: d.triangle_count,
+                        first_corner: d.first_corner,
+                    });
+                }
+            }
+            lod_stats.gather_ms = t_gather.elapsed().as_secs_f64() * 1e3;
+        }
+        self.last_lod_stats = lod_stats;
+
+        // Upload compact active LOD triangles (power-of-two capacity so Runner pools the Device buffer cleanly).
+        let lod_buffers: Option<(BufferId, Option<BufferId>)> = if raster.meshes.is_some() {
+            if self.lod_tris_scratch.is_empty() {
+                self.lod_tris_scratch.push([0; 3]);
+            }
+            let tri_bytes = size_of_val(self.lod_tris_scratch.as_slice()) as u64;
+            let tri_cap = tri_bytes.next_power_of_two().max(64 * 1024);
+            let lod_tris_buf = passes.temp_buffer("lod triangles", tri_cap);
+            passes.upload(lod_tris_buf, &self.lod_tris_scratch);
+
+            let lod_parts_buf = self.has_skins.then(|| {
+                if self.lod_parts_scratch.is_empty() {
+                    self.lod_parts_scratch.push(0);
+                }
+                let part_bytes = size_of_val(self.lod_parts_scratch.as_slice()) as u64;
+                let part_cap = part_bytes.next_power_of_two().max(16 * 1024);
+                let buf = passes.temp_buffer("lod parts", part_cap);
+                passes.upload(buf, &self.lod_parts_scratch);
+                buf
+            });
+            Some((lod_tris_buf, lod_parts_buf))
+        } else {
+            None
+        };
+
+        // Front-to-back object ordering for hardware Early-Z (preserves intra-object row order).
+        let dist2_of_row = |row: u32| -> f32 {
+            let c = if let Some(r) = self.mesh_rest.get(&row) {
+                r.rest_place
+            } else if let Some(&(_, _, center)) = self
+                .group_bounds
+                .iter()
+                .find(|&&(first, end, _)| row >= first && row < end)
+            {
+                center
+            } else {
+                camera.pos
+            };
+            let dx = c[0] - camera.pos[0];
+            let dy = c[1] - camera.pos[1];
+            let dz = c[2] - camera.pos[2];
+            dx * dx + dy * dy + dz * dz
+        };
+        mesh_plan.sort_by(|a, b| {
+            let ra = match *a {
+                MeshDrawPlan::Full { row, .. } | MeshDrawPlan::Lod { row, .. } => row,
+            };
+            let rb = match *b {
+                MeshDrawPlan::Full { row, .. } | MeshDrawPlan::Lod { row, .. } => row,
+            };
+            dist2_of_row(ra).total_cmp(&dist2_of_row(rb))
+        });
+
+        let mut near_box_rows: Vec<u32> = Vec::new();
+        let mut far_box_rows: Vec<u32> = Vec::new();
+        if !raster.box_rows.is_empty() {
+            // Group contiguous box runs by object group, sort groups front-to-back, split near vs far.
+            let mut runs: Vec<(f32, usize, usize)> = Vec::new();
+            let mut i = 0;
+            while i < raster.box_rows.len() {
+                let r0 = raster.box_rows[i];
+                let grp = self
+                    .group_bounds
+                    .iter()
+                    .find(|&&(first, end, _)| r0 >= first && r0 < end);
+                let start = i;
+                if let Some(&(first, end, center)) = grp {
+                    while i < raster.box_rows.len()
+                        && raster.box_rows[i] >= first
+                        && raster.box_rows[i] < end
+                    {
+                        i += 1;
+                    }
+                    let dx = center[0] - camera.pos[0];
+                    let dy = center[1] - camera.pos[1];
+                    let dz = center[2] - camera.pos[2];
+                    runs.push((dx * dx + dy * dy + dz * dz, start, i));
+                } else {
+                    i += 1;
+                    runs.push((0.0, start, i));
+                }
+            }
+            runs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            const NEAR_DIST2: f32 = 50.0 * 50.0;
+            for (d2, start, end) in runs {
+                if d2 <= NEAR_DIST2 {
+                    near_box_rows.extend_from_slice(&raster.box_rows[start..end]);
+                } else {
+                    far_box_rows.extend_from_slice(&raster.box_rows[start..end]);
+                }
+            }
+        }
+        let near_box_buf = (!near_box_rows.is_empty())
+            .then(|| upload(&mut passes, "near box rows", &near_box_rows));
+        let far_box_buf = (!far_box_rows.is_empty())
+            .then(|| upload(&mut passes, "far box rows", &far_box_rows));
+
         let vis_ms = passes.temp_image(
             "vis msaa",
             ImageDesc::msaa(size[0], size[1], Format::Rg32Uint, 4),
@@ -622,40 +956,92 @@ impl<'a> Fast<'a> {
         let mut rp = passes
             .render_pass("raster vis", size[0], size[1])
             .color_clear(vis_ms, ClearColor::Uint([u32::MAX; 4]))
-            .depth_clear(depth_ms, 0.0);
-        if let Some(m) = raster.meshes {
-            for d in &raster.mesh_draws {
-                if d.triangle_count == 0 {
-                    continue;
-                }
-                let push = DrawPush {
-                    row: d.row,
-                    first_corner: d.first_corner,
-                    kind: 1,
-                    _pad: 0,
-                };
-                let draw = DrawBuilder::new(&self.pipe_mesh)
-                    .constants("cam", &cam)
-                    .constants("draw", &push)
-                    .read("rest", raster.rest)
-                    .read("now", raster.now)
-                    .read("mesh_corners", m[3]);
-                rp = rp.draw_indexed(draw, m[2], d.first_triangle * 3, d.triangle_count * 3, 0, 1, 0);
-            }
-        }
-        if let Some(box_rows_buf) = box_rows_buf {
+            .depth_clear_discard(depth_ms, 0.0);
+        // Draw near opaque boxes first to prime hardware Early-Z before heavy meshes & distant scenery.
+        if let Some(near_box_buf) = near_box_buf {
             let draw = DrawBuilder::new(&self.pipe_boxes)
                 .constants("cam", &cam)
                 .read("rest", raster.rest)
                 .read("now", raster.now)
-                .read("box_rows", box_rows_buf);
-            rp = rp.draw_direct(draw, 36, raster.box_rows.len() as u32, 0, 0);
+                .read("box_rows", near_box_buf);
+            rp = rp.draw_direct(draw, 36, near_box_rows.len() as u32, 0, 0);
+        }
+        if let Some(m) = raster.meshes {
+            let lod_tris_buf = lod_buffers.expect("lod_buffers present when meshes present").0;
+            for plan in &mesh_plan {
+                match *plan {
+                    MeshDrawPlan::Full {
+                        row,
+                        first_triangle,
+                        triangle_count,
+                        first_corner,
+                    } => {
+                        let push = DrawPush {
+                            row,
+                            first_corner,
+                            kind: KIND_MESH,
+                            first_tri: 0,
+                        };
+                        let draw = DrawBuilder::new(&self.pipe_mesh)
+                            .constants("cam", &cam)
+                            .constants("draw", &push)
+                            .read("rest", raster.rest)
+                            .read("now", raster.now)
+                            .read("mesh_corners", m[3]);
+                        rp = rp.draw_indexed(
+                            draw,
+                            m[2],
+                            first_triangle * 3,
+                            triangle_count * 3,
+                            0,
+                            1,
+                            0,
+                        );
+                    }
+                    MeshDrawPlan::Lod {
+                        row,
+                        first_tri,
+                        triangle_count,
+                        first_corner,
+                    } => {
+                        let push = DrawPush {
+                            row,
+                            first_corner,
+                            kind: KIND_MESH_LOD,
+                            first_tri,
+                        };
+                        let draw = DrawBuilder::new(&self.pipe_mesh)
+                            .constants("cam", &cam)
+                            .constants("draw", &push)
+                            .read("rest", raster.rest)
+                            .read("now", raster.now)
+                            .read("mesh_corners", m[3]);
+                        rp = rp.draw_indexed(
+                            draw,
+                            lod_tris_buf,
+                            first_tri * 3,
+                            triangle_count * 3,
+                            0,
+                            1,
+                            0,
+                        );
+                    }
+                }
+            }
         }
         if raster.plane_count > 0 {
             let draw = DrawBuilder::new(&self.pipe_planes)
                 .constants("cam", &cam)
                 .read("planes", raster.planes);
             rp = rp.draw_direct(draw, 6, raster.plane_count, 0, 0);
+        }
+        if let Some(far_box_buf) = far_box_buf {
+            let draw = DrawBuilder::new(&self.pipe_boxes)
+                .constants("cam", &cam)
+                .read("rest", raster.rest)
+                .read("now", raster.now)
+                .read("box_rows", far_box_buf);
+            rp = rp.draw_direct(draw, 36, far_box_rows.len() as u32, 0, 0);
         }
         rp.finish();
 
@@ -717,6 +1103,12 @@ impl<'a> Fast<'a> {
             for (name, buf) in MESH_BUFFER_NAMES.into_iter().zip(m) {
                 res = res.read(name, buf);
             }
+            if let Some((lod_tris, lod_parts)) = lod_buffers {
+                res = res.read("lod_triangles", lod_tris);
+                if let Some(parts) = lod_parts {
+                    res = res.read("lod_parts", parts);
+                }
+            }
         }
         if let Some(p) = raster.patterns {
             res = res
@@ -746,6 +1138,7 @@ impl<'a> Fast<'a> {
             rays,
             skins,
             &mesh_buffers,
+            lod_buffers,
             &piece_values,
             shown,
             Some(tile_masks),
@@ -760,6 +1153,7 @@ impl<'a> Fast<'a> {
             edge_rays,
             edge_skins,
             &mesh_buffers,
+            lod_buffers,
             &piece_values,
             edge_shown,
             None,

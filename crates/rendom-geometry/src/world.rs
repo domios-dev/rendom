@@ -24,6 +24,9 @@ pub struct World<'a> {
     pub forms: Vec<FormKind>,
     /// Some look asks which triangle of a mesh a ray has met, for the colours and pictures of its file.
     pub skins: bool,
+    /// Build and cache Cluster-LOD meshlet hierarchies for heavy static meshes (`>= 16,384` tris)
+    /// used by `Way::Fast` hardware rasterization. Leave `false` for `Way::Full` / `Way::Clay`.
+    pub meshlets: bool,
     /// The records of all pieces, joined in this order, and behind them those of all bodies of the models in theirs, if
     /// they lie on the card already.
     pub joined: Option<Buffer>,

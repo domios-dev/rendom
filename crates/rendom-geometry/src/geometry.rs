@@ -31,12 +31,17 @@ pub(crate) const VALUES: &str = "film_values";
 /// The length of a row of shadow rays: the card takes at most 65,535 groups in one direction.
 
 /// Draw metadata for one mesh piece row (static, rigid-moving, or GPU-skinned).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct RasterMeshDraw {
     pub row: u32,
     pub first_triangle: u32,
     pub triangle_count: u32,
     pub first_corner: u32,
+    /// `true` when this row is guaranteed static at rest (`PieceRest`) for the current frame
+    /// (not driven by operators, simulation, or skeletal skinning).
+    pub is_static: bool,
+    /// Cached Cluster-LOD [`rendom_mesh::MeshletHierarchy`] for heavy static meshes (`>= 16,384` tris).
+    pub meshlets: Option<Arc<rendom_mesh::MeshletHierarchy>>,
 }
 
 /// Zero-copy view of the current sample's GPU geometry buffers and TLASes for hardware rasterization
@@ -242,6 +247,8 @@ pub struct Now {
     pub(crate) graph_rest: BufferId,
     /// First row and number of rows of each object.
     pub(crate) objects: Vec<[u32; 2]>,
+    /// Number of rows at rest from the top of each object (excluding skinned actors, independent of `casts`).
+    static_rows: Vec<u32>,
     pub(crate) landed_ranges: Vec<Range>,
     pub(crate) unused_now: Buffer,
     pub(crate) now: Option<BufferId>,
@@ -706,6 +713,11 @@ impl Geometry {
     /// while the shutter is open (`rendom_motion::Motion::landed`).
     pub fn frame(&mut self, g: &mut Graph, landed: &[usize]) -> Result<Now> {
         top_ranges(&self.objects, landed)?;
+        let static_rows: Vec<u32> = landed
+            .iter()
+            .zip(&self.skinned)
+            .map(|(&n, &skinned)| if skinned { 0 } else { n as u32 })
+            .collect();
         // none of those that light does not notice, nor any skinned mesh, counts as landed
         let landed = effective_landed(landed, &self.casts, &self.skinned);
         let mut down = top_ranges(&self.objects, &landed)?;
@@ -809,6 +821,7 @@ impl Geometry {
             kernels,
             graph_rest,
             objects: self.objects.clone(),
+            static_rows,
             landed_ranges: down,
             unused_now: self.rest.clone(),
             now: None,
@@ -1144,15 +1157,26 @@ impl Now {
             if (range.seen & CAMERA) == 0 {
                 continue;
             }
+            let obj_idx = range.object as usize;
+            let obj_first = self.objects.get(obj_idx).map_or(range.first_row, |o| o[0]);
+            let obj_static = self.static_rows.get(obj_idx).copied().unwrap_or(0);
             for r in range.first_row..range.first_row + range.rows {
                 if let Some((first_triangle, triangle_count, first_corner)) =
                     self.forms_of.as_ref().and_then(|m| m.draw_for_row(r, moment.tick))
                 {
+                    let is_static = r.saturating_sub(obj_first) < obj_static;
+                    let meshlets = if is_static {
+                        self.forms_of.as_ref().and_then(|m| m.meshlets_for_row(r))
+                    } else {
+                        None
+                    };
                     mesh_draws.push(RasterMeshDraw {
                         row: r,
                         first_triangle,
                         triangle_count,
                         first_corner,
+                        is_static,
+                        meshlets,
                     });
                 } else {
                     box_rows.push(r);

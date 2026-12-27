@@ -478,7 +478,7 @@ fn read_sheet(path: &Path, layer: &LayerFile) -> Result<Sheet, Error> {
 impl Geometry {
     /// Compiles the passes, the film's distance function in three of them.
     pub fn new(shaders: &mut Shaders, world: &World, film: Film) -> Result<Self, Error> {
-        Self::make(shaders, world, film, true, None)
+        Self::make(shaders, world, film, true, false, None)
     }
 
     /// As [`Geometry::new`], reusing unchanged meshes, static BLASes, and mesh skins from `cache`.
@@ -488,12 +488,24 @@ impl Geometry {
         film: Film,
         cache: Option<&mut Cache>,
     ) -> Result<Self, Error> {
-        Self::make(shaders, world, film, true, cache)
+        Self::make(shaders, world, film, true, false, cache)
+    }
+
+    /// As [`Geometry::new_with_cache`], additionally building/caching Cluster-LOD meshlet
+    /// hierarchies for heavy static meshes (`>= 16,384` tris) when `want_meshlets` is `true` (`Way::Fast`).
+    pub fn new_fast_with_cache(
+        shaders: &mut Shaders,
+        world: &World,
+        film: Film,
+        want_meshlets: bool,
+        cache: Option<&mut Cache>,
+    ) -> Result<Self, Error> {
+        Self::make(shaders, world, film, true, want_meshlets, cache)
     }
 
     /// The same without the film's distance function and without the relief of stones: all shaders are the engine's own.
     pub fn bare(shaders: &mut Shaders, world: &World, film: Film) -> Result<Self, Error> {
-        Self::make(shaders, world, film, false, None)
+        Self::make(shaders, world, film, false, false, None)
     }
 
     /// As [`Geometry::bare`], reusing unchanged meshes and static BLASes from `cache`.
@@ -503,7 +515,7 @@ impl Geometry {
         film: Film,
         cache: Option<&mut Cache>,
     ) -> Result<Self, Error> {
-        Self::make(shaders, world, film, false, cache)
+        Self::make(shaders, world, film, false, false, cache)
     }
 
     /// Resident cache counters from opening this geometry.
@@ -516,6 +528,7 @@ impl Geometry {
         world: &World,
         film: Film,
         whole: bool,
+        want_meshlets: bool,
         mut cache: Option<&mut Cache>,
     ) -> Result<Self, Error> {
         let stone_of = |kind: &str, values: &_| if whole { stone_of(kind, values) } else { Ok(None) };
@@ -756,6 +769,7 @@ impl Geometry {
         };
         let there = There {
             skins: whole && asks_for_skins(scene),
+            meshlets: want_meshlets,
             models,
             pieces,
             planes: planes
