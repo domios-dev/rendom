@@ -2,6 +2,12 @@
 #include "slots.slang"
 #include "bake.slang"
 #include "edges.slang"
+#ifndef FUSE_AIR_UP
+#define FUSE_AIR_UP 0
+#endif
+#if FUSE_AIR_UP
+#include "fog.slang"
+#endif
 #if FILM_LIGHT
 #include "film_light.slang"
 #endif
@@ -14,6 +20,16 @@ StructuredBuffer<Ray> asked;
 StructuredBuffer<uint> free;
 StructuredBuffer<Pick> picks;
 StructuredBuffer<float3> baked;
+#if FUSE_AIR_UP
+StructuredBuffer<float4> half_veil;
+StructuredBuffer<float> half_depth;
+#if SHAFTS
+StructuredBuffer<float4> half_hidden;
+StructuredBuffer<float> half_shone;
+RWStructuredBuffer<float4> hidden_light;
+RWStructuredBuffer<float> shone_light;
+#endif
+#endif
 RWStructuredBuffer<Ray> rays;
 RWStructuredBuffer<Path> paths;
 RWStructuredBuffer<float3> light;
@@ -96,6 +112,12 @@ float3 edge_light(Far l, Hit h, Skin k, float3 view, float pixel)
 }
 
 // Light over a reflection may not be brighter than this: single bright dots go, see `sampling.dots`.
+float3 clamp_bright(float3 c, float most)
+{
+    float b = max(c.r, max(c.g, c.b));
+    return b > most ? c * (most / b) : c;
+}
+
 float3 no_dot(float3 c, float most)
 {
     float b = max(c.r, max(c.g, c.b));
@@ -124,6 +146,106 @@ void main(uint3 id : SV_DispatchThreadID)
     LookStage st = stage[0];
     Hit h = hits[at];
     rays[at].farthest = 0.0;
+#if FUSE_AIR_UP
+    // Depth-aware bilateral upsample of half-res air.fog + shafts fused into bounce-0 light:
+    // reuses hits/rays/paths/light already in registers, eliminating the redundant full-res air_up pass.
+    {
+        float limit = h.distance >= 0.0 ? min(h.distance, st.fog.far) : st.fog.far;
+        bool shafts = SHAFTS != 0 && frame.place_shaft != NONE;
+        uint2 hs = air_half_size();
+        float2 hf = (float2(id.xy) + 0.5) * 0.5 - 0.5;
+        int2 h0 = int2(floor(hf));
+        float2 frac = saturate(hf - float2(h0));
+        int2 lo = int2(0), hi = int2(hs) - 1;
+        if (frame.tile_x != 0)
+        {
+            int2 tile_half = int2(frame.tile_x, frame.tile_y) / 2;
+            int2 t = int2(id.xy / uint2(frame.tile_x, frame.tile_y));
+            lo = t * tile_half;
+            hi = min(lo + tile_half - 1, int2(hs) - 1);
+        }
+        float4 veil_acc = float4(0.0);
+        float3 hidden_acc = float3(0.0);
+        float shone_acc = 0.0, w_sum = 0.0, best_wd = 0.0;
+        float log_me = log(max(limit, 0.05));
+        [unroll]
+        for (int dy = 0; dy <= 1; dy++)
+            [unroll]
+            for (int dx = 0; dx <= 1; dx++)
+            {
+                int2 hc = clamp(h0 + int2(dx, dy), lo, hi);
+                uint h_at = uint(hc.y) * hs.x + uint(hc.x);
+                float depth_k = half_depth[h_at];
+                if (depth_k < 0.0) continue;
+                float log_d = abs(log(max(depth_k, 0.05)) - log_me);
+                float wd = exp(-log_d * log_d * 8.0);
+                best_wd = max(best_wd, wd);
+                float ws = lerp(0.05, 1.0, (dx == 0 ? 1.0 - frac.x : frac.x) * (dy == 0 ? 1.0 - frac.y : frac.y));
+                float w = ws * wd;
+                veil_acc += half_veil[h_at] * w;
+#if SHAFTS
+                if (shafts)
+                {
+                    hidden_acc += half_hidden[h_at].rgb * w;
+                    shone_acc += half_shone[h_at] * w;
+                }
+#endif
+                w_sum += w;
+            }
+        if (best_wd < 0.15)
+        {
+            int2 center = clamp(int2(id.xy / 2u), lo, hi);
+            int2 ring[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+            [unroll]
+            for (uint r = 0; r < 4; r++)
+            {
+                int2 hc = clamp(center + ring[r], lo, hi);
+                uint h_at = uint(hc.y) * hs.x + uint(hc.x);
+                float depth_k = half_depth[h_at];
+                if (depth_k < 0.0) continue;
+                float log_d = abs(log(max(depth_k, 0.05)) - log_me);
+                float wd = exp(-log_d * log_d * 8.0);
+                if (wd >= 0.15)
+                {
+                    best_wd = max(best_wd, wd);
+                    veil_acc += half_veil[h_at] * (0.25 * wd);
+#if SHAFTS
+                    if (shafts)
+                    {
+                        hidden_acc += half_hidden[h_at].rgb * (0.25 * wd);
+                        shone_acc += half_shone[h_at] * (0.25 * wd);
+                    }
+#endif
+                    w_sum += 0.25 * wd;
+                }
+            }
+        }
+        float3 air_sum, air_hidden = float3(0.0);
+        float air_left, air_shone = 0.0;
+        if (best_wd >= 0.15 && w_sum >= 1e-4)
+        {
+            float inv = 1.0 / w_sum;
+            air_sum = veil_acc.rgb * inv;
+            air_left = saturate(veil_acc.w * inv);
+            air_hidden = hidden_acc * inv;
+            air_shone = shone_acc * inv;
+        }
+        else
+        {
+            fog_even_fallback(st, ray, limit, shafts, air_sum, air_left, air_shone);
+        }
+#if SHAFTS
+        if (shafts)
+        {
+            hidden_light[at] = float4(air_hidden, limit);
+            shone_light[at] = air_shone;
+        }
+#endif
+        light[at] += path.carry * air_sum;
+        path.carry *= air_left;
+        path.shine *= air_left;
+    }
+#endif
     Far far_lights[2] = { st.key, st.rim };
 
     // a rough mirror shows a thing close to it sharply, and one far away as blurred as the sky
@@ -202,6 +324,8 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
         sum += path.carry * (share * all + lit * line);
     }
+    float rough_share = smoothstep(0.30, 0.42, k.roughness);
+    bool no_glow = all(k.glow == 0.0);
     if (frame.place_spot != NONE)
     {
         Ray a = asked[first + frame.place_spot];
@@ -210,7 +334,25 @@ void main(uint3 id : SV_DispatchThreadID)
         float lit = a.farthest > 0.0 ? float(free[first + frame.place_spot]) : 0.0;
         if (which != NONE) arrives += lit * saturate(dot(k.normal, a.way)) * weight * brightness(spot_light(spots[which], h.place));
         if (which != NONE && (FILM_LIGHT || lit > 0.0))
-            sum += path.carry * leaves(h, s, k, view, lit, a.way, 2 + which, spot_light(spots[which], h.place) * weight);
+        {
+            float3 colour = spot_light(spots[which], h.place) * weight;
+            float3 all = leaves(h, s, k, view, lit, a.way, 2 + which, colour);
+#if !FILM_LIGHT
+            if (frame.bounce == 0 && frame.softens != 0 && lit > 0.0 && k.roughness > 0.3)
+            {
+                Skin only = k;
+                only.colour = float3(0.0);
+                float3 spec = min(surface_light(only, a.way, view) * colour, max(all, 0.0));
+                float3 diff = max(all - spec, 0.0);
+                spec = clamp_bright(spec, max(st.sampling.dots, 2.0 * frame.strongest));
+                diff = clamp_bright(diff, max(st.sampling.dots * 2.0, 4.0 * frame.strongest));
+                all = diff + spec;
+                if (frame.softens != 0 && no_glow && rough_share > 0.0)
+                    bounced[at] += path.carry * spec * rough_share;
+            }
+#endif
+            sum += path.carry * all;
+        }
     }
     if (frame.place_lamp != NONE && picks[at].lamp != NONE)
     {
@@ -227,12 +369,32 @@ void main(uint3 id : SV_DispatchThreadID)
             only.colour = float3(0.0);
             all -= surface_light(only, a.way, view) * colour * (1.0 - from_here(k.roughness));
         }
+        if (frame.bounce == 0 && frame.softens != 0 && lit > 0.0 && k.roughness > 0.3)
+        {
+            float3 pos = max(all, 0.0);
+            Skin only = k;
+            only.colour = float3(0.0);
+            float3 spec_raw = surface_light(only, a.way, view) * colour;
+            if (any(l.across != 0.0)) spec_raw *= from_here(k.roughness);
+            float3 spec = min(spec_raw, pos);
+            float3 diff = max(pos - spec, 0.0);
+            spec = clamp_bright(spec, max(st.sampling.dots, 2.0 * frame.strongest));
+            diff = clamp_bright(diff, max(st.sampling.dots * 2.0, 4.0 * frame.strongest));
+            all = diff + spec;
+            if (frame.softens != 0 && no_glow && rough_share > 0.0)
+                bounced[at] += path.carry * spec * rough_share;
+        }
 #endif
         sum += path.carry * max(all, 0.0);
     }
     shine_on(at, no_dot(sum, st.sampling.dots));
     if (frame.bounce == 0) share[at] = saturate(arrives / frame.strongest);
-    if (frame.softens != 0 && frame.bounce == 0) dull[at] = float4(k.colour + 0.002, 0.0);
+    if (frame.softens != 0 && frame.bounce == 0 && k.roughness > 0.3 && no_glow)
+    {
+        float fres = pow(1.0 - saturate(dot(k.normal, view)), 5.0);
+        float3 spec_tint = lerp(k.mirror, float3(1.0), fres) * (0.5 * rough_share);
+        dull[at] = float4(k.colour + spec_tint + 0.002, 0.0);
+    }
     // On a dry path water stands still at `kept_time`: what a stone mirrors of it is kept too. Only water that the
     // camera sees runs, and all that is seen in it.
     if (frame.bounce == 0 && (s.is_lamp & RUNS) != 0)
@@ -254,8 +416,11 @@ void main(uint3 id : SV_DispatchThreadID)
     only.colour = float3(0.0);
     float soft = water ? min(k.roughness, SMOOTH) : k.roughness;
     float3 thrown = surface_light(only, way, view), shine = thrown * ((1.0 - from_here(soft)) / (PI * chance));
-    if (frame.softens != 0 && frame.bounce == 0 && k.roughness > 0.3)
-        dull[at].w = saturate(1.0 - brightness(thrown) / max(brightness(whole), 1e-9));
+    if (frame.softens != 0 && frame.bounce == 0 && k.roughness > 0.3 && no_glow)
+    {
+        float diff_w = saturate(1.0 - brightness(thrown) / max(brightness(whole), 1e-9));
+        dull[at].w = lerp(diff_w, 1.0, rough_share);
+    }
     Path next = { path.carry * all, chance, path.carry * shine, max(path.soft, soft) };
     // a ripple can throw light below the level of the water; it comes up again
     float under = dot(way, h.normal);
@@ -263,7 +428,10 @@ void main(uint3 id : SV_DispatchThreadID)
     // on a nearly black surface most paths end here; the others count for more, so the mean stays right
     if (k.roughness > 0.3)
     {
-        float stay = saturate(8.0 * max(next.carry.r, max(next.carry.g, next.carry.b)));
+        float max_c = max(next.carry.r, max(next.carry.g, next.carry.b));
+        if (frame.softens != 0 && max_c <= 1e-6) return;
+        float stay = saturate(8.0 * max_c);
+        if (frame.softens != 0 && frame.bounce == 0) stay = max(stay, 0.25);
         if (even_here(pixel, PAIR_END).x >= stay) return;
         next.carry /= stay;
         next.shine /= stay;

@@ -331,6 +331,7 @@ pub struct LookFrame {
     place_shaft: u32,
     shapes: u32,
     shafts: u32,
+    half_air: u32,
 }
 
 /// Samples for each cell of a bake.
@@ -560,7 +561,7 @@ struct Shading {
 }
 
 /// The passes of slang/soften.slang.
-const SOFTEN_PARTS: [&str; 3] = ["START", "STEP", "END"];
+const SOFTEN_PARTS: [&str; 4] = ["START", "STEP", "END", "DESPECKLE"];
 
 /// So many samples every pixel takes before the plan decides which tiles may stop.
 pub const FIRST: u32 = 2;
@@ -651,9 +652,12 @@ struct OurKernels<K = Kernel> {
     clusters: K,
     ask: K,
     air: K,
+    air_half: K,
+    air_up: K,
     /// Keeps the fog for a last pass of the film.
     fog: Option<K>,
-    light: K,
+    /// Plain light pass, and bounce-0 light with fused depth-aware half-res air upsampling.
+    light: [K; 2],
     /// Without and with keeping the light.
     join: [K; 2],
     bake_start: K,
@@ -707,9 +711,14 @@ impl<K> OurKernels<K> {
             lamps: add(source("lamps").define("CLUSTERS", 0).define("SCREENS", shines)),
             clusters: add(source("lamps").define("CLUSTERS", 1)),
             ask: add(source("ask")),
-            air: add(air.clone()),
+            air: add(air.clone().define("AIR_MODE", 0)),
+            air_half: add(air.clone().define("AIR_MODE", 1)),
+            air_up: add(air.clone().define("AIR_MODE", 2)),
             fog: picture.then(|| add(source("styles/air"))),
-            light: add(light.clone()),
+            light: [
+                add(light.clone().define("FUSE_AIR_UP", 0)),
+                add(light.clone().define("FUSE_AIR_UP", 1)),
+            ],
             join: [
                 add(source("join").define("KEEP", 0)),
                 add(source("join").define("KEEP", 1)),
@@ -756,6 +765,7 @@ impl<K> OurKernels<K> {
 
     fn map<U>(self, mut f: impl FnMut(K) -> U) -> OurKernels<U> {
         let [[a00, a01], [a10, a11], [a20, a21]] = self.add;
+        let [l0, l1] = self.light;
         let [j0, j1] = self.join;
         let [c0, c1] = self.cover;
         let [s0, s1] = self.shade;
@@ -765,8 +775,10 @@ impl<K> OurKernels<K> {
             clusters: f(self.clusters),
             ask: f(self.ask),
             air: f(self.air),
+            air_half: f(self.air_half),
+            air_up: f(self.air_up),
             fog: self.fog.map(&mut f),
-            light: f(self.light),
+            light: [f(l0), f(l1)],
             join: [f(j0), f(j1)],
             bake_start: f(self.bake_start),
             bake_sum: f(self.bake_sum),
@@ -806,6 +818,8 @@ pub struct Look<'a> {
     has_points: bool,
     /// First-sample count before the adaptive plan runs (default [`FIRST`]).
     first: u32,
+    /// Forces half-resolution depth-aware bilateral air.fog when requested via Quality::half_size (never in exact mode).
+    half_air_override: bool,
     copies: Option<Buffer>,
     meshes: MeshSkins,
 }
@@ -895,6 +909,12 @@ impl<'g, 'k> Bind<'g, 'k> {
     }
     pub(crate) fn write(mut self, name: &str, id: impl Into<Id>) -> Self {
         self.pass = self.pass.write(name, id);
+        self
+    }
+    pub(crate) fn write_if(mut self, name: &str, id: impl Into<Id>) -> Self {
+        if self.wants(name) {
+            self.pass = self.pass.write(name, id);
+        }
         self
     }
     pub(crate) fn update(mut self, name: &str, id: impl Into<Id>) -> Self {
@@ -1063,7 +1083,9 @@ impl<'a> Look<'a> {
             .define("SHAFTS", u32::from(has_shafts(film.scene)))
             .define("SCREENS", shines);
         let (light, light_numbers) = with("light", "film_light.slang", "FILM_LIGHT", &films.light)?;
-        let light = light.define("SHAPES", shapes);
+        let light = light
+            .define("SHAPES", shapes)
+            .define("SHAFTS", u32::from(has_shafts(film.scene)));
         // First the list, so that they are compiled beside each other; then map each index to its compiled kernel.
         let our_indices = OurKernels::list(
             &source,
@@ -1119,6 +1141,7 @@ impl<'a> Look<'a> {
             timeless,
             has_points,
             first: FIRST,
+            half_air_override: false,
             copies: None,
             meshes: MeshSkins::default(),
         })
@@ -1132,6 +1155,11 @@ impl<'a> Look<'a> {
     /// Sets the number of initial samples per pixel before adaptive stopping (at least 2).
     pub fn set_focus_first(&mut self, first: u32) {
         self.first = first.max(2);
+    }
+
+    /// Requests half-resolution depth-aware bilateral `air.fog` + shafts (ignored under `speed: exact`).
+    pub fn set_half_air(&mut self, on: bool) {
+        self.half_air_override = on;
     }
 
     /// If `focus` was asked for (by the scene or `speed auto`) but is disabled at this state, returns why.
@@ -1181,7 +1209,9 @@ impl<'a> Look<'a> {
 
     /// Takes over a changed scene. When `compile` keeps its kernels, other values cost next to nothing.
     pub fn update(&mut self, film: Film<'a>, compile: Compile) -> Result<(), Error> {
+        let half_air = self.half_air_override;
         *self = Self::new(film, compile)?;
+        self.half_air_override = half_air;
         Ok(())
     }
 
@@ -1714,6 +1744,11 @@ impl<'a> Look<'a> {
         let strongest = if strongest > 0.0 { strongest } else { 1.0 };
         let seed = self.film.scene.seed;
         let time = (f64::from(m.tick) / TICKS_PER_SECOND as f64) as f32;
+        let half_air = self.film.scene.speed != Some(rendom_scene::Speed::Exact)
+            && (v.set.sampling.half_air >= 0.5 || self.half_air_override)
+            && (v.foggy() || self.film.scene.film.air.is_some())
+            && width >= 4
+            && height >= 4;
         LookFrame {
             eye: camera.pos,
             lens: 0.5 * camera.aperture,
@@ -1758,6 +1793,7 @@ impl<'a> Look<'a> {
             place_shaft,
             shapes: u32::from(!self.faces.rows.is_empty()),
             shafts: u32::from(has_shafts(self.film.scene)),
+            half_air: u32::from(half_air),
         }
     }
 
@@ -1995,29 +2031,89 @@ impl<'a> Look<'a> {
                 .threads(size);
             let free = geometry.shadow(g, asked, pixels * places);
             first_free.get_or_insert(free);
+            let mut fused_air = None;
             if air && made.is_none() {
-                Bind::new(g, "air", &self.ours.air)
-                    .constants("frame", frame)
-                    .read("slots", slots)
-                    .read("hits", hits)
-                    .read("rays", rays)
-                    .read("stage", v.stage)
-                    .read("lamps", lamps)
-                    .read("briefs", briefs)
-                    .read("clusters", clusters)
-                    .read("spots", v.spots)
-                    .read("free", free)
-                    .read("film_values", v.film_air)
-                    .read("memory", known)
-                    .read("bare", bare)
-                    .update("paths", paths)
-                    .update("light", light)
-                    .update("veil", veil)
-                    .update("hidden_light", hidden)
-                    .update("shone_light", shone)
-                    .update("bounced", bounced)
-                    .read("dull", dull)
-                    .threads(size);
+                if bounce == 0 && frame.half_air != 0 {
+                    let half = [size[0].div_ceil(2), size[1].div_ceil(2)];
+                    let hpix = u64::from(half[0] * half[1]);
+                    let half_veil = g.temp_buffer("air half veil", 16 * hpix);
+                    let half_depth = g.temp_buffer("air half depth", 4 * hpix);
+                    let (half_hidden, half_shone) = if frame.shafts != 0 {
+                        (
+                            g.temp_buffer("air half hidden", 16 * hpix),
+                            g.temp_buffer("air half shone", 4 * hpix),
+                        )
+                    } else {
+                        (hidden, shone)
+                    };
+                    Bind::new(g, "air", &self.ours.air_half)
+                        .constants("frame", frame)
+                        .read("slots", slots)
+                        .read("hits", hits)
+                        .read("rays", rays)
+                        .read("stage", v.stage)
+                        .read("lamps", lamps)
+                        .read("briefs", briefs)
+                        .read("clusters", clusters)
+                        .read("spots", v.spots)
+                        .read("free", free)
+                        .read("film_values", v.film_air)
+                        .read("memory", known)
+                        .read("bare", bare)
+                        .read("paths", paths)
+                        .write("half_veil", half_veil)
+                        .write("half_depth", half_depth)
+                        .write_if("half_hidden", half_hidden)
+                        .write_if("half_shone", half_shone)
+                        .threads(half);
+                    if frame.splits == 0 && self.ours.fog.is_none() {
+                        fused_air = Some([half_veil, half_depth, half_hidden, half_shone]);
+                    } else {
+                        Bind::new(g, "air", &self.ours.air_up)
+                            .constants("frame", frame)
+                            .read("slots", slots)
+                            .read("hits", hits)
+                            .read("rays", rays)
+                            .read("stage", v.stage)
+                            .read("memory", known)
+                            .read("bare", bare)
+                            .read("half_veil", half_veil)
+                            .read("half_depth", half_depth)
+                            .read("half_hidden", half_hidden)
+                            .read("half_shone", half_shone)
+                            .update("paths", paths)
+                            .update("light", light)
+                            .update("veil", veil)
+                            .update("hidden_light", hidden)
+                            .update("shone_light", shone)
+                            .update("bounced", bounced)
+                            .read("dull", dull)
+                            .threads(size);
+                    }
+                } else {
+                    Bind::new(g, "air", &self.ours.air)
+                        .constants("frame", frame)
+                        .read("slots", slots)
+                        .read("hits", hits)
+                        .read("rays", rays)
+                        .read("stage", v.stage)
+                        .read("lamps", lamps)
+                        .read("briefs", briefs)
+                        .read("clusters", clusters)
+                        .read("spots", v.spots)
+                        .read("free", free)
+                        .read("film_values", v.film_air)
+                        .read("memory", known)
+                        .read("bare", bare)
+                        .update("paths", paths)
+                        .update("light", light)
+                        .update("veil", veil)
+                        .update("hidden_light", hidden)
+                        .update("shone_light", shone)
+                        .update("bounced", bounced)
+                        .read("dull", dull)
+                        .threads(size);
+                }
             }
             if let (0, None, Some(kernel)) = (bounce, made, &self.ours.fog) {
                 let kept = per_pixel(g, "fog", crate::styles::FOG);
@@ -2030,7 +2126,8 @@ impl<'a> Look<'a> {
                     .threads(size);
                 fog = Some(kept);
             }
-            Bind::new(g, "light", &self.ours.light)
+            let light_kernel = &self.ours.light[usize::from(fused_air.is_some())];
+            let mut light_pass = Bind::new(g, "light", light_kernel)
                 .constants("frame", frame)
                 .read("slots", slots)
                 .read("bake_first", bake_first)
@@ -2054,8 +2151,17 @@ impl<'a> Look<'a> {
                 .update("share", share)
                 .update("bounced", bounced)
                 .update("dull", dull)
-                .update("front", front)
-                .threads(size);
+                .update("front", front);
+            if let Some([half_veil, half_depth, half_hidden, half_shone]) = fused_air {
+                light_pass = light_pass
+                    .read("half_veil", half_veil)
+                    .read("half_depth", half_depth)
+                    .read("half_hidden", half_hidden)
+                    .read("half_shone", half_shone)
+                    .update("hidden_light", hidden)
+                    .update("shone_light", shone);
+            }
+            light_pass.threads(size);
         }
         Met {
             hits: all_hits,
@@ -2180,7 +2286,7 @@ impl<'a> Look<'a> {
                 .update("share_sum", sums.share)
         };
         pass = match planned {
-            Some(plan) => pass.read("starts", plan.starts),
+            Some(plan) => pass.read("starts", plan.starts).update("moments", sums.moments),
             None if m.sample > 0 => pass.update("moments", sums.moments),
             None => pass,
         };
@@ -2279,6 +2385,7 @@ impl<'a> Look<'a> {
         &self,
         g: &mut Graph,
         light: BufferId,
+        moments: BufferId,
         soft: Soft,
         state: &FrameState,
         size: [u32; 2],
@@ -2310,12 +2417,36 @@ impl<'a> Look<'a> {
                 .threads(size);
             from = to;
         }
+        let softened = g.temp_buffer("softened sum", 12 * u64::from(size[0] * size[1]));
         Bind::new(g, "soften", &self.ours.soften[2])
             .constants("soften", &step(1))
             .read("bounced", soft.bounced)
             .read("tint", soft.tint)
             .read("from", from)
-            .update("sum", light)
+            .read("src", light)
+            .write("dst", softened)
+            .threads(size);
+        // Two lightweight 3x3 same-surface despeckle passes (coarse stride 2 then fine stride 1):
+        // breaks up 1-3 px firefly/stipple clumps with zero blur on flat edges, 90-deg corners,
+        // thin poles, silhouettes, water/mirrors or emissive surfaces.
+        let cleaned = g.temp_buffer("despeckled sum", 12 * u64::from(size[0] * size[1]));
+        Bind::new(g, "soften", &self.ours.soften[3])
+            .constants("soften", &step(2))
+            .read("tint", soft.tint)
+            .read("place_sum", soft.place)
+            .read("normal_sum", soft.normal)
+            .read("moments", moments)
+            .read("src", softened)
+            .write("sum", cleaned)
+            .threads(size);
+        Bind::new(g, "soften", &self.ours.soften[3])
+            .constants("soften", &step(1))
+            .read("tint", soft.tint)
+            .read("place_sum", soft.place)
+            .read("normal_sum", soft.normal)
+            .read("moments", moments)
+            .read("src", cleaned)
+            .write("sum", light)
             .threads(size);
     }
 
@@ -2331,7 +2462,7 @@ impl<'a> Look<'a> {
         frame: u32,
     ) -> Result<Finished, Error> {
         if let Some(soft) = sums.soft {
-            self.soften(g, sums.light, soft, state, size);
+            self.soften(g, sums.light, sums.moments, soft, state, size);
         }
         if let Some([hidden, shone]) = sums.shafts {
             let strong = self.shafts_at(state)?;

@@ -154,6 +154,35 @@ Shaft shaft_of(LookStage s, float3 from, float3 way, float limit, float u, float
     o.takes = lights[which] * (min(f.shafts, 1.0) * sum / max(brightness(lights[which]), 1e-12));
     return o;
 }
+// Light of the far lamps and of the sky that fog at p sends along `way`, for each unit of what it takes. `body`: the
+// share of layer and bands in it; haze shows only its own colour, or the whole night would turn grey under a lamp.
+float3 fog_shows(LookStage s, float3 p, float3 way, float body)
+{
+    float3 c = s.fog.colour + (sky_glow(s.sky, way) + moon_glow(s.moon, way)) * s.fog.glow;
+    c += far_light(s.key, p) * (0.25 * body * s.fog.key * fog_phase(s.fog, dot(way, way_of(s.key))));
+    c += far_light(s.rim, p) * (0.25 * body * s.fog.key * fog_phase(s.fog, dot(way, way_of(s.rim))));
+    return c;
+}
+
+// Of that, what comes from key, rim and moon, and is missing behind things.
+float3 fog_shines(LookStage s, float3 p, float3 way, float body)
+{
+    return moon_glow(s.moon, way) * s.fog.glow + fog_far(s.fog, s.key, p, way, body) + fog_far(s.fog, s.rim, p, way, body);
+}
+
+// Closed-form analytical homogeneous fog fallback for orphaned thin foreground silhouettes (zero loops, zero halo bleed).
+void fog_even_fallback(LookStage s, Ray ray, float limit, bool shafts, out float3 sum, out float left, out float shone_b)
+{
+    Fog f = s.fog;
+    float taken = fog_even(f, ray.from.z, ray.way.z, limit);
+    float3 p = ray.from + ray.way * (0.5 * limit);
+    float body = saturate(1.0 - f.haze * limit / max(taken, 1e-9));
+    left = exp(-taken);
+    float vis = 1.0 - left;
+    sum = fog_shows(s, p, ray.way, body) * vis;
+    shone_b = shafts ? brightness(fog_shines(s, p, ray.way, body) * vis) : 0.0;
+}
+
 // What comes from a matte face is mixed from all sides; there the shafts are not looked for.
 bool has_shaft(float soft) { return SHAFTS != 0 && frame.place_shaft != NONE && (frame.bounce == 0 || abs(soft) < 0.3); }
 #endif

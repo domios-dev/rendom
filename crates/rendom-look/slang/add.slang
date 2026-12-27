@@ -45,6 +45,7 @@ StructuredBuffer<Hit> hits;             // of the camera's rays
 #endif
 #if PLANNED
 StructuredBuffer<uint> starts;
+RWStructuredBuffer<float2> moments;     // the sum of the brightness, and of its square
 #else
 RWStructuredBuffer<float2> moments;     // the sum of the brightness, and of its square
 #if MARKS
@@ -71,7 +72,13 @@ void main(uint3 id : SV_DispatchThreadID)
         {
             uint2 p = pixel_in(i / active_rounds, id.xy, add.size, add.tile);
             uint from = p.y * add.size.x + p.x;
-            sum[at] += light[from];
+            float3 c = light[from], rough = c;
+#if SOFTENS
+            rough -= bounced[from] * (0.7 * add.softens);
+#endif
+            float b = max(rough.r, max(rough.g, rough.b));
+            sum[at] += c;
+            moments[at] += float2(b, b * b);
             share_sum[at] += share[from];
             add_mirrored(at, from);
             if (add.shafts != 0) { hidden_sum[at] += hidden_light[from]; shone_sum[at] += shone_light[from]; }
@@ -85,6 +92,7 @@ void main(uint3 id : SV_DispatchThreadID)
         // now every pixel holds the sum of as many samples again
         float same = float(add.samples) / float(add.first + end - start);
         sum[at] *= same;
+        moments[at] *= same;
         share_sum[at] *= same;
         if (add.calms != 0) mirrored[at] *= same;
         if (add.shafts != 0) { hidden_sum[at] *= same; shone_sum[at] *= same; }
