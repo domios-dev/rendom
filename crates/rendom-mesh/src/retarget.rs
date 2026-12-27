@@ -14,6 +14,7 @@ use crate::skin::{
 use rendom_core::math::{Turn, Vec3};
 use rendom_core::{Error, Failure};
 use serde::{Deserialize, Serialize};
+use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -92,9 +93,15 @@ pub struct HandIkConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RetargetIkConfig {
-    /// Enable foot plant locking + analytic two-bone IK on paired legs (default `true`).
+    /// Enable analytic two-bone IK on paired legs (default `true`).
     #[serde(default = "default_true")]
     pub feet: bool,
+    /// Lock ground-space foot plants when foot IK is enabled (default `true`).
+    #[serde(default = "default_true")]
+    pub plant_lock: bool,
+    /// Ground travel to restore to an in-place source clip, in engine XY meters per second.
+    #[serde(default)]
+    pub source_velocity: [f32; 2],
     /// Source foot speed threshold (m/s) below which a low foot is considered planted.
     #[serde(default = "default_plant_speed")]
     pub plant_speed: f32,
@@ -122,6 +129,8 @@ impl Default for RetargetIkConfig {
     fn default() -> Self {
         Self {
             feet: true,
+            plant_lock: true,
+            source_velocity: [0.0; 2],
             plant_speed: DEFAULT_PLANT_SPEED,
             plant_height: DEFAULT_PLANT_HEIGHT,
             hands: HandIkConfig::default(),
@@ -195,6 +204,8 @@ pub struct RetargetMetrics {
     pub foot_skate_l_mean_mm: f32,
     pub foot_skate_r_max_mm: f32,
     pub foot_skate_r_mean_mm: f32,
+    pub foot_release_l_max_mm: Option<f32>,
+    pub foot_release_r_max_mm: Option<f32>,
     pub hand_error_l_max_mm: Option<f32>,
     pub hand_error_l_mean_mm: Option<f32>,
     pub hand_l_unreachable_frames: usize,
@@ -1270,19 +1281,36 @@ struct PlantInterval {
 
 #[derive(Debug, Clone)]
 struct CompiledLeg {
+    is_left: bool,
     src_thigh: usize,
     src_shin: usize,
     src_foot: usize,
     tgt_thigh: usize,
     tgt_shin: usize,
     tgt_foot: usize,
+    tgt_toe: Option<usize>,
     tgt_l1: f64,
     tgt_l2: f64,
     tgt_rest_foot_pos: V3,
     src_rest_foot_pos: V3,
     /// Forward horizontal hint direction in target rest space (for straight-leg knee pole fallback).
     forward_hint: V3,
+    sole: Vec<SolePoint>,
     plants: Vec<PlantInterval>,
+}
+
+#[derive(Debug, Clone)]
+struct SolePoint {
+    ankle: V3,
+    toe: V3,
+    toe_weight: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FootGoal {
+    position: V3,
+    rotation: Q4,
+    toe_rotation: Option<Q4>,
 }
 
 #[derive(Debug, Clone)]
@@ -1307,8 +1335,11 @@ pub struct RetargetSession {
     target: Skeleton,
     clip_index: usize,
     hip_ratio: f64,
+    source_velocity: [f64; 2],
+    plant_lock: bool,
     src_ground_z: f64,
     tgt_ground_z: f64,
+    tgt_floor_z: f64,
     src_root: Option<usize>,
     tgt_root: Option<usize>,
     src_pelvis: Option<usize>,
@@ -1372,6 +1403,8 @@ impl RetargetSession {
 
         let src_ground_z = src_root.map_or(0.0, |i| pos_of(&src_rest_w[i])[2]);
         let tgt_ground_z = tgt_root.map_or(0.0, |i| pos_of(&tgt_rest_w[i])[2]);
+        let tgt_floor_z = target.rest_places.iter().map(|p| f64::from(p[2])).reduce(f64::min)
+            .unwrap_or(tgt_ground_z);
         let hip_ratio = if map.hip_height_ratio.is_finite() && map.hip_height_ratio > 1e-4 {
             f64::from(map.hip_height_ratio)
         } else {
@@ -1429,6 +1462,7 @@ impl RetargetSession {
 
         // Compile foot IK legs (requires thigh -> shin -> foot on both source and target).
         let mut legs = Vec::new();
+        let source_velocity = map.ik.source_velocity.map(f64::from);
         if map.ik.feet {
             for leg_name in ["leg_L", "leg_R"] {
                 if let Some(ch) = chains.iter().find(|c| c.name == leg_name)
@@ -1445,6 +1479,8 @@ impl RetargetSession {
                             .map(|(i, _)| i)
                     });
                     let (tt, ts, tf) = (ch.tgt_nodes[0], ch.tgt_nodes[1], ch.tgt_nodes[2]);
+                    let toe = ch.tgt_nodes.get(3).copied()
+                        .filter(|&node| target.nodes[node].parent == Some(tf as u32));
                     let tgt_l1 = v_len(v_sub(pos_of(&tgt_rest_w[ts]), pos_of(&tgt_rest_w[tt])));
                     let tgt_l2 = v_len(v_sub(pos_of(&tgt_rest_w[tf]), pos_of(&tgt_rest_w[ts])));
                     if tgt_l1 > 1e-5 && tgt_l2 > 1e-5 {
@@ -1464,21 +1500,25 @@ impl RetargetSession {
                             src_rest_foot_pos,
                             tgt_rest_foot_pos,
                             hip_ratio,
+                            source_velocity,
                             map.ik.plant_speed,
                             map.ik.plant_height,
                         );
                         legs.push(CompiledLeg {
+                            is_left: leg_name == "leg_L",
                             src_thigh: st,
                             src_shin: ss,
                             src_foot: sf,
                             tgt_thigh: tt,
                             tgt_shin: ts,
                             tgt_foot: tf,
+                            tgt_toe: toe,
                             tgt_l1,
                             tgt_l2,
                             tgt_rest_foot_pos,
                             src_rest_foot_pos,
                             forward_hint,
+                            sole: compile_sole(&target, tf, toe, &tgt_rest_w),
                             plants,
                         });
                     }
@@ -1540,8 +1580,11 @@ impl RetargetSession {
             target,
             clip_index,
             hip_ratio,
+            source_velocity,
+            plant_lock: map.ik.plant_lock,
             src_ground_z,
             tgt_ground_z,
+            tgt_floor_z,
             src_root,
             tgt_root,
             src_pelvis,
@@ -1591,8 +1634,7 @@ impl RetargetSession {
             time_seconds.clamp(0.0, dur.max(0.0))
         };
 
-        let src_locals = self.source.eval_locals(Some(self.clip_index), t, looping);
-        let src_worlds = eval_worlds_from_locals(&self.source, &src_locals);
+        let src_worlds = source_worlds(&self.source, self.clip_index, t, looping, self.source_velocity);
         let src_anim_rot: Vec<Q4> = src_worlds.iter().map(world_rot).collect();
 
         // Start every target node at its exact rest local transform (unmapped bones stay held at bind!).
@@ -1700,7 +1742,7 @@ impl RetargetSession {
 
         // 4. Foot IK goals + plant locking + pelvis reach drop + analytic 2-bone leg IK via `ik.rs`.
         if !self.legs.is_empty() {
-            let mut foot_goals: Vec<(V3, f64, Q4)> = Vec::with_capacity(self.legs.len());
+            let mut foot_goals = Vec::with_capacity(self.legs.len());
             for leg in &self.legs {
                 let raw_delta = v_sub(pos_of(&src_worlds[leg.src_foot]), leg.src_rest_foot_pos);
                 let mut goal = v_add(leg.tgt_rest_foot_pos, v_scale(raw_delta, self.hip_ratio));
@@ -1708,16 +1750,42 @@ impl RetargetSession {
                 if goal[2] < leg.tgt_rest_foot_pos[2] {
                     goal[2] = leg.tgt_rest_foot_pos[2];
                 }
-                let (goal, plant_w) = apply_plant_lock(&leg.plants, t, goal);
+                let (mut goal, plant_w) = if self.plant_lock {
+                    apply_plant_lock(&leg.plants, t, goal)
+                } else {
+                    (goal, 0.0)
+                };
                 let fk_foot_rot = world_rot(&worlds[leg.tgt_foot]);
-                foot_goals.push((goal, plant_w, fk_foot_rot));
+                let rotation = q_slerp(fk_foot_rot, level_foot_rotation(fk_foot_rot, self.tgt_rest_rot[leg.tgt_foot]), plant_w);
+                let toe_rotation = leg.tgt_toe.map(|toe| {
+                    q_slerp(world_rot(&locals[toe]), world_rot(&self.tgt_rest_l[toe]), plant_w)
+                });
+                let toe_frame = leg.tgt_toe.zip(toe_rotation).map(|(toe, local_rotation)| {
+                    let rest_offset = v_sub(pos_of(&self.tgt_rest_w[toe]), leg.tgt_rest_foot_pos);
+                    let local_offset = q_rot(q_inv(self.tgt_rest_rot[leg.tgt_foot]), rest_offset);
+                    (q_rot(rotation, local_offset), q_mul(rotation, local_rotation))
+                });
+                let clearance = leg.sole.iter().map(|point| {
+                    let ankle_z = q_rot(rotation, point.ankle)[2];
+                    if let Some((offset, rot)) = toe_frame {
+                        ankle_z * (1.0 - point.toe_weight) +
+                            (offset[2] + q_rot(rot, point.toe)[2]) * point.toe_weight
+                    } else {
+                        ankle_z
+                    }
+                }).reduce(f64::min);
+                if let Some(clearance) = clearance {
+                    goal[2] = goal[2].max(self.tgt_floor_z - clearance);
+                }
+                foot_goals.push(FootGoal { position: goal, rotation, toe_rotation });
             }
 
             // Pelvis reach drop: if target legs are shorter than hip-height ratio (common on stylized rigs),
             // drop pelvis Z just enough so every active foot goal lies inside `0.992 * (l1 + l2)`.
             if let Some(tp) = self.tgt_pelvis {
                 let mut max_drop = 0.0_f64;
-                for (leg, &(goal, _, _)) in self.legs.iter().zip(&foot_goals) {
+                for (leg, foot) in self.legs.iter().zip(&foot_goals) {
+                    let goal = foot.position;
                     let hip_pos = pos_of(&worlds[leg.tgt_thigh]);
                     let reach = 0.992 * (leg.tgt_l1 + leg.tgt_l2);
                     let dx = goal[0] - hip_pos[0];
@@ -1744,7 +1812,8 @@ impl RetargetSession {
             }
 
             let mut leg_iks = Vec::with_capacity(self.legs.len());
-            for (leg, &(goal, _, _)) in self.legs.iter().zip(&foot_goals) {
+            for (leg, foot) in self.legs.iter().zip(&foot_goals) {
+                let goal = foot.position;
                 let pole = compute_limb_pole(
                     pos_of(&src_worlds[leg.src_thigh]),
                     pos_of(&src_worlds[leg.src_shin]),
@@ -1769,15 +1838,11 @@ impl RetargetSession {
             self.target.apply_ik_to_locals(&mut locals, &mut worlds, &leg_iks);
 
             // Preserve clean foot orientation after 2-bone leg solve (keeping sole flat while planted).
-            for (leg, &(_, plant_w, fk_foot_rot)) in self.legs.iter().zip(&foot_goals) {
-                let desired_rot = if plant_w > 0.0 {
-                    // Level foot pitch/roll toward rest horizontal while keeping yaw from FK.
-                    let level = level_foot_rotation(fk_foot_rot, self.tgt_rest_rot[leg.tgt_foot]);
-                    q_slerp(fk_foot_rot, level, plant_w)
-                } else {
-                    fk_foot_rot
-                };
-                set_node_world_tr(&self.target, &mut locals, &mut worlds, leg.tgt_foot, None, desired_rot);
+            for (leg, foot) in self.legs.iter().zip(&foot_goals) {
+                set_node_world_tr(&self.target, &mut locals, &mut worlds, leg.tgt_foot, None, foot.rotation);
+                if let Some((toe, rotation)) = leg.tgt_toe.zip(foot.toe_rotation) {
+                    set_node_world_tr(&self.target, &mut locals, &mut worlds, toe, None, q_mul(foot.rotation, rotation));
+                }
             }
         }
 
@@ -1883,16 +1948,13 @@ impl RetargetSession {
     /// Measures foot skate while planted (mm) and hand contact target error (mm) at `fps`.
     pub fn measure(&self, map: &RetargetMap, fps: f32) -> RetargetMetrics {
         let dur = self.duration().max(0.0);
-        let step = 1.0 / fps.max(1.0);
-        let frames = if dur <= 1e-6 {
-            1
-        } else {
-            (dur / step).round().max(1.0) as usize + 1
-        };
+        let times = sample_times(dur, fps);
 
-        let mut prev_foot: Vec<Option<V3>> = vec![None; self.legs.len()];
+        let mut prev_foot: Vec<Option<(f32, V3)>> = vec![None; self.legs.len()];
         let mut skate_l = Vec::new();
         let mut skate_r = Vec::new();
+        let mut release_l = None::<f32>;
+        let mut release_r = None::<f32>;
         let mut planted_l = 0usize;
         let mut planted_r = 0usize;
 
@@ -1901,34 +1963,31 @@ impl RetargetSession {
         let mut unreach_l = 0usize;
         let mut unreach_r = 0usize;
 
-        for f in 0..frames {
-            let t = (f as f32 * step).min(dur);
+        for &t in &times {
             let (_, worlds) = self.eval_locals_and_worlds(t, false, &[]);
-            let src_locals = self.source.eval_locals(Some(self.clip_index), t, false);
-            let src_worlds = eval_worlds_from_locals(&self.source, &src_locals);
+            let src_worlds = source_worlds(&self.source, self.clip_index, t, false, self.source_velocity);
 
             for (li, leg) in self.legs.iter().enumerate() {
-                let is_left = li == 0 && self.chains.iter().any(|c| c.name == "leg_L" && c.tgt_nodes.contains(&leg.tgt_foot));
                 let cur_pos = pos_of(&worlds[leg.tgt_foot]);
                 let in_plant = leg.plants.iter().any(|p| t >= p.start && t <= p.end);
-                if in_plant {
-                    if is_left {
-                        planted_l += 1;
-                    } else {
-                        planted_r += 1;
-                    }
-                    if let Some(prev) = prev_foot[li] {
-                        let skate_mm = (v_len(v_sub(cur_pos, prev)) * 1000.0) as f32;
-                        if is_left {
-                            skate_l.push(skate_mm);
-                        } else {
-                            skate_r.push(skate_mm);
-                        }
-                    }
-                    prev_foot[li] = Some(cur_pos);
+                let (planted, skate, release) = if leg.is_left {
+                    (&mut planted_l, &mut skate_l, &mut release_l)
                 } else {
-                    prev_foot[li] = None;
+                    (&mut planted_r, &mut skate_r, &mut release_r)
+                };
+                if in_plant {
+                    *planted += 1;
                 }
+                if let Some((prev_t, prev_pos)) = prev_foot[li] {
+                    let travel_mm = (v_len(v_sub(cur_pos, prev_pos)) * 1000.0) as f32;
+                    if leg.plants.iter().any(|p| prev_t >= p.start && t <= p.end) {
+                        skate.push(travel_mm);
+                    }
+                    if leg.plants.iter().any(|p| t > p.end && prev_t < p.end + PLANT_BLEND_SECONDS) {
+                        *release = Some(release.unwrap_or(0.0).max(travel_mm));
+                    }
+                }
+                prev_foot[li] = Some((t, cur_pos));
             }
 
             for arm in &self.arms {
@@ -1975,13 +2034,15 @@ impl RetargetSession {
         let (hand_error_r_max_mm, hand_error_r_mean_mm) = opt_stats(&hand_err_r);
 
         RetargetMetrics {
-            frames,
+            frames: times.len(),
             planted_frames_l: planted_l,
             planted_frames_r: planted_r,
             foot_skate_l_max_mm,
             foot_skate_l_mean_mm,
             foot_skate_r_max_mm,
             foot_skate_r_mean_mm,
+            foot_release_l_max_mm: release_l,
+            foot_release_r_max_mm: release_r,
             hand_error_l_max_mm,
             hand_error_l_mean_mm,
             hand_l_unreachable_frames: unreach_l,
@@ -2024,10 +2085,39 @@ fn set_node_world_tr(
 
 /// Keeps the yaw of `fk_rot` while aligning its up/vertical axis back toward `rest_rot` (prevents sole dipping).
 fn level_foot_rotation(fk_rot: Q4, rest_rot: Q4) -> Q4 {
-    let cur_up = q_rot(fk_rot, [0.0, 0.0, 1.0]);
-    let rest_up = q_rot(rest_rot, [0.0, 0.0, 1.0]);
-    let swing = q_from_two_vecs(cur_up, rest_up);
+    let up = [0.0, 0.0, 1.0];
+    let cur_up = q_rot(q_mul(fk_rot, q_inv(rest_rot)), up);
+    let swing = q_from_two_vecs(cur_up, up);
     q_mul(swing, fk_rot)
+}
+
+/// Cache shoe geometry in bind joint frames so floor clearance can be evaluated before leg IK.
+fn compile_sole(target: &Skeleton, ankle: usize, toe: Option<usize>, rest: &[Mat4d]) -> Vec<SolePoint> {
+    let ankle_joint = target.joints.iter().position(|joint| joint.node as usize == ankle);
+    let toe_joint = toe.and_then(|node| target.joints.iter().position(|joint| joint.node as usize == node));
+    let mut seen = BTreeSet::new();
+    target.rest_places.iter().zip(&target.weights).filter_map(|(&position, skin)| {
+        let mut ankle_weight = 0.0;
+        let mut toe_weight = 0.0;
+        for (joint, weight) in skin.joints.map(usize::from).into_iter().zip(skin.weights) {
+            if Some(joint) == ankle_joint {
+                ankle_weight += weight;
+            } else if Some(joint) == toe_joint {
+                toe_weight += weight;
+            }
+        }
+        if ankle_weight + toe_weight < 0.5 || !seen.insert((position.map(f32::to_bits), toe_weight.to_bits())) {
+            return None;
+        }
+        // A shin contribution on the upper shoe follows the ankle in this support estimate.
+        let world = position.map(f64::from);
+        let joint_position = |node| q_rot(q_inv(world_rot(&rest[node])), v_sub(world, pos_of(&rest[node])));
+        Some(SolePoint {
+            ankle: joint_position(ankle),
+            toe: toe.map_or([0.0; 3], joint_position),
+            toe_weight: f64::from(toe_weight),
+        })
+    }).collect()
 }
 
 /// Computes a knee or elbow pole target from the source limb's bend plane.
@@ -2059,6 +2149,23 @@ fn compute_limb_pole(
     v_add(mid, v_scale(bend_dir, tgt_len.max(0.25)))
 }
 
+fn source_worlds(
+    source: &Skeleton,
+    clip: usize,
+    time: f32,
+    looping: bool,
+    velocity: [f64; 2],
+) -> Vec<Mat4d> {
+    let locals = source.eval_locals(Some(clip), time, looping);
+    let mut worlds = eval_worlds_from_locals(source, &locals);
+    let [dx, dy] = velocity.map(|speed| speed * f64::from(time));
+    for world in &mut worlds {
+        world[3][0] += dx;
+        world[3][1] += dy;
+    }
+    worlds
+}
+
 /// Deterministically detects foot plant intervals across the source clip.
 #[allow(clippy::too_many_arguments)]
 fn analyze_foot_plants(
@@ -2068,6 +2175,7 @@ fn analyze_foot_plants(
     src_rest_foot_pos: V3,
     tgt_rest_foot_pos: V3,
     hip_ratio: f64,
+    source_velocity: [f64; 2],
     plant_speed: f32,
     plant_height: f32,
 ) -> Vec<PlantInterval> {
@@ -2087,8 +2195,7 @@ fn analyze_foot_plants(
 
     for i in 0..=n {
         let t = (i as f32 * dt).min(dur);
-        let locals = source.eval_locals(Some(clip_index), t, false);
-        let worlds = eval_worlds_from_locals(source, &locals);
+        let worlds = source_worlds(source, clip_index, t, false, source_velocity);
         let p = pos_of(&worlds[src_foot]);
         min_z = min_z.min(p[2]);
         times.push(t);
@@ -2182,6 +2289,33 @@ fn apply_plant_lock(plants: &[PlantInterval], t: f32, raw_goal: V3) -> (V3, f64)
 // Bit-preserving GLB clip baker (`rendom retarget clip`)
 // ---------------------------------------------------------------------------
 
+fn sample_times(duration: f32, fps: f32) -> Vec<f32> {
+    let fps = fps.max(1.0);
+    (0..(duration * fps).ceil() as usize)
+        .map(|frame| frame as f32 / fps)
+        .take_while(|&time| time < duration)
+        .chain(std::iter::once(duration))
+        .collect()
+}
+
+type GlbFields = BTreeMap<String, Box<RawValue>>;
+
+fn glb_json_error(error: serde_json::Error) -> Error {
+    Error::new(
+        Failure::Refused,
+        "retarget.invalid",
+        format!("invalid JSON in target .glb: {error}"),
+        "re-export the target .glb",
+    )
+}
+
+fn original_array(doc: &GlbFields, name: &str) -> Result<Vec<Box<RawValue>>, Error> {
+    match doc.get(name) {
+        Some(raw) => serde_json::from_str(raw.get()).map_err(glb_json_error),
+        None => Ok(Vec::new()),
+    }
+}
+
 /// Bakes a retargeted animation clip onto a target `.glb`, preserving the target's mesh, skin,
 /// materials, textures, and all other animation clips bit-identically.
 pub fn bake_clip_to_glb(
@@ -2217,14 +2351,8 @@ pub fn bake_clip_to_glb(
             "re-export the target .glb",
         ));
     }
-    let mut doc: Value = serde_json::from_slice(&target_glb_bytes[20..20 + json_len]).map_err(|e| {
-        Error::new(
-            Failure::Refused,
-            "retarget.invalid",
-            format!("invalid JSON chunk in target .glb: {e}"),
-            "re-export the target .glb",
-        )
-    })?;
+    let original_json = &target_glb_bytes[20..20 + json_len];
+    let mut doc: Value = serde_json::from_slice(original_json).map_err(glb_json_error)?;
 
     // Extract original BIN chunk verbatim (preserving every existing byte offset bit-identically!).
     let bin_header_off = 20 + json_len;
@@ -2258,26 +2386,13 @@ pub fn bake_clip_to_glb(
     }
 
     // Sample retargeted local TRS across the clip duration at `fps`.
-    let dur = session.duration().max(0.0);
-    let fps = fps.max(1.0);
-    let step = 1.0 / fps;
-    let frame_count = if dur <= 1e-6 {
-        1
-    } else {
-        (dur / step).round().max(1.0) as usize + 1
-    };
-    let mut times = Vec::with_capacity(frame_count);
+    let times = sample_times(session.duration().max(0.0), fps);
+    let frame_count = times.len();
     let node_count = session.target.nodes.len();
     let mut trans_tracks: Vec<Vec<[f32; 3]>> = vec![Vec::with_capacity(frame_count); node_count];
     let mut rot_tracks: Vec<Vec<[f32; 4]>> = vec![Vec::with_capacity(frame_count); node_count];
 
-    for f in 0..frame_count {
-        let t = if f + 1 == frame_count && dur > 0.0 {
-            dur
-        } else {
-            (f as f32 * step).min(dur)
-        };
-        times.push(t);
+    for &t in &times {
         let (locals, _) = session.eval_locals_and_worlds(t, false, &[]);
         for ni in 0..node_count {
             let (lt, lr, _) = decompose_trs(&locals[ni]);
@@ -2418,21 +2533,41 @@ pub fn bake_clip_to_glb(
         "channels": channels
     });
     let anims = doc_obj["animations"].as_array_mut().unwrap();
-    if let Some(existing) = anims
-        .iter_mut()
-        .find(|a| a.get("name").and_then(Value::as_str) == Some(out_name))
-    {
-        *existing = new_anim;
+    let replaced_animation = anims.iter().position(|a| a.get("name").and_then(Value::as_str) == Some(out_name));
+    if let Some(index) = replaced_animation {
+        anims[index] = new_anim;
     } else {
         anims.push(new_anim);
     }
 
-    // Update buffer 0 byteLength (keep any extra buffers untouched).
-    if let Some(buf0) = doc_obj["buffers"].as_array_mut().and_then(|b| b.first_mut()) {
-        buf0["byteLength"] = json!(bin_data.len());
+    // Reuse original JSON for retained fields and array entries, preserving exact numeric literals.
+    let mut original: GlbFields = serde_json::from_slice(original_json).map_err(glb_json_error)?;
+    for name in ["bufferViews", "accessors", "animations"] {
+        let mut entries = original_array(&original, name)?;
+        let updated = doc_obj[name].as_array().expect("output array");
+        if name == "animations" && let Some(index) = replaced_animation {
+            entries[index] = to_raw_value(&updated[index]).expect("valid animation");
+        }
+        entries.extend(updated[entries.len()..].iter().map(|value| to_raw_value(value).expect("valid entry")));
+        original.insert(name.into(), to_raw_value(&entries).expect("valid array"));
     }
 
-    let mut json_bytes = serde_json::to_vec(&doc).expect("valid JSON");
+    // Only the embedded buffer's byte length changes.
+    let mut buffers = original_array(&original, "buffers")?;
+    let mut embedded: GlbFields = match buffers.first() {
+        Some(buffer) => serde_json::from_str(buffer.get()).map_err(glb_json_error)?,
+        None => BTreeMap::new(),
+    };
+    embedded.insert("byteLength".into(), to_raw_value(&bin_data.len()).expect("valid buffer length"));
+    let embedded = to_raw_value(&embedded).expect("valid buffer");
+    if buffers.is_empty() {
+        buffers.push(embedded);
+    } else {
+        buffers[0] = embedded;
+    }
+    original.insert("buffers".into(), to_raw_value(&buffers).expect("valid array"));
+
+    let mut json_bytes = serde_json::to_vec(&original).expect("valid JSON");
     json_bytes.resize(json_bytes.len().next_multiple_of(4), b' ');
     bin_data.resize(bin_data.len().next_multiple_of(4), 0);
 

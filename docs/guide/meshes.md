@@ -32,6 +32,8 @@ Runtime IK (`build.ik`: `two_bone`, `fabrik`, `look_at`, managed with `rendom sc
 Animate IK targets, poles, and blend weights with `rendom scene ik pin` or spline tracks `<object>.ik.<name>.{x,y,z,weight,pole.x,pole.y,pole.z}`.
 Retargeting shares clips across rigs of different proportions and bone counts: build a chain map with `rendom retarget map SRC.glb TGT.glb --out map.json` (optional `--override FILE`; lists unmapped bones), bake a `.glb` with `rendom retarget clip SRC.glb CLIP --to TGT.glb --map map.json --out OUT.glb --fps 24`, or play live with `rendom scene retarget set OBJ from=SRC.glb clip=CLIP map=map.json --by anna` (`fast` and `final`, zero shader recompiles; inspect with `show`, clear with `rm`).
 
+For an in-place walk, an override such as `{"ik":{"source_velocity":[0,0.9]}}` restores ground travel in engine XY metres per second over one clip. `"plant_lock":false` leaves leg IK enabled and allows the foot goal to move during stance.
+
 ## Picture
 
 Run `rendom guide meshes --picture` to write `meshes.png` from the example above (a crystal of 18 triangles with its shadow).

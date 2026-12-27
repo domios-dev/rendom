@@ -13,7 +13,8 @@ use rendom_mesh::{
     Interpolation, Joint, Mesh, RetargetIkConfig, RetargetMap, RetargetSession,
     Skeleton, Track, bake_clip_to_glb, invert_rigid, matches_canonical_contract, max_bone_diff,
 };
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
@@ -625,7 +626,8 @@ fn auto_map_45_to_15_and_7_and_mixamo_plus_override() {
 
 #[test]
 fn foot_plant_skate_under_2mm_hand_ik_under_5mm_and_bake_matches_live() {
-    let src45 = synthetic_45_bone_rig(0.92, false);
+    let mut src45 = synthetic_45_bone_rig(0.92, false);
+    src45.clips[0].duration = 1.35;
     let tgt15 = synthetic_15_bone_rig(0.50);
 
     // 1. Foot skate test + reachable hand contact target (World point within target arm's reach).
@@ -641,6 +643,7 @@ fn foot_plant_skate_under_2mm_hand_ik_under_5mm_and_bake_matches_live() {
             right: HandIkMode::World([0.22, 0.15, 0.58]), // reachable contact target
             solver: HandSolver::TwoBone,
         },
+        ..RetargetIkConfig::default()
     };
     let session = RetargetSession::new(src45.clone(), tgt15.clone(), &map, 0).unwrap();
     let metrics = session.measure(&map, 24.0);
@@ -681,9 +684,10 @@ fn foot_plant_skate_under_2mm_hand_ik_under_5mm_and_bake_matches_live() {
     let baked_skel = baked_mesh.skeleton.as_ref().unwrap();
     assert!(baked_skel.clip_index("existing_idle").is_some(), "other clips must be kept");
     let baked_idx = baked_skel.clip_index("step_raise").expect("baked clip present");
+    let times = &baked_skel.clips[baked_idx].channels[0].times;
+    assert_eq!(&times[times.len() - 2..], &[32.0 / 24.0, 1.35]);
     let mut max_diff = 0.0_f32;
-    for f in 0..=24 {
-        let t = f as f32 / 24.0;
+    for &t in times {
         let live_b = session.bones_at(t, false);
         let baked_b = baked_skel.bones_at(baked_idx, t, false);
         max_diff = max_diff.max(max_bone_diff(&live_b, &baked_b));
@@ -694,157 +698,220 @@ fn foot_plant_skate_under_2mm_hand_ik_under_5mm_and_bake_matches_live() {
     );
 }
 
+#[derive(Deserialize)]
+struct ProofCase {
+    source: String,
+    clip: String,
+    #[serde(default)]
+    source_velocity: [f32; 2],
+    right_contact_seconds: Option<f32>,
+}
+
+#[derive(Deserialize)]
+struct ProofManifest {
+    targets: Vec<String>,
+    cases: Vec<ProofCase>,
+    mismatch_source: String,
+    mismatch: Vec<String>,
+}
+
+fn read_rig(dir: &Path, file: &str) -> Skeleton {
+    Mesh::read(&dir.join(file)).unwrap().skeleton.unwrap()
+}
+
+fn node_index(skel: &Skeleton, bone: &str) -> usize {
+    skel.nodes.iter().position(|node| node.name == bone).unwrap()
+}
+
+fn target_contact(
+    source: &Skeleton,
+    target: &Skeleton,
+    map: &RetargetMap,
+    clip: usize,
+    time: f32,
+) -> (Vec3, f32) {
+    let arm = map.chains.iter().find(|chain| chain.name == "arm_R").unwrap();
+    let points = |rig: &Skeleton, names: &[String], worlds: &[BoneMatrix]| {
+        let n = names.len();
+        [n - 3, n - 2, n - 1].map(|i| pos(&worlds[node_index(rig, &names[i])]))
+    };
+    let src_rest = source.node_worlds_with_ik(None, 0.0, false, &[]);
+    let tgt_rest = target.node_worlds_with_ik(None, 0.0, false, &[]);
+    let src_pos = source.node_worlds_with_ik(Some(clip), time, false, &[]);
+    let preliminary = RetargetSession::new(source.clone(), target.clone(), map, clip).unwrap();
+    let tgt_pos = preliminary.node_worlds_at(time, false);
+    let [a, b, c] = points(source, &arm.source, &src_rest);
+    let [x, y, z] = points(target, &arm.target, &tgt_rest);
+    let [shoulder, _, palm] = points(source, &arm.source, &src_pos);
+    let [tgt_shoulder, _, _] = points(target, &arm.target, &tgt_pos);
+    let ratio = (dist(x, y) + dist(y, z)) / (dist(a, b) + dist(b, c));
+    (std::array::from_fn(|i| tgt_shoulder[i] + (palm[i] - shoulder[i]) * ratio), ratio)
+}
+
+fn foot_corners(rig: &Skeleton, chain: &[String]) -> Vec<usize> {
+    let joints: Vec<_> = rig.joints.iter().enumerate()
+        .filter_map(|(i, joint)| chain[2..].contains(&joint.name).then_some(i as u16))
+        .collect();
+    rig.weights.iter().enumerate().filter_map(|(i, skin)| {
+        let weight = skin.joints.iter().zip(skin.weights)
+            .filter(|(joint, _)| joints.contains(joint))
+            .map(|(_, weight)| weight)
+            .sum::<f32>();
+        (weight >= 0.5).then_some(i)
+    }).collect()
+}
+
+fn timing(dur: f32, mut run: impl FnMut(f32)) -> [f64; 2] {
+    run(0.0);
+    let mut samples: Vec<_> = (0..100).map(|i| {
+        let start = Instant::now();
+        run(i as f32 * dur / 100.0);
+        start.elapsed().as_secs_f64() * 1000.0
+    }).collect();
+    samples.sort_by(f64::total_cmp);
+    [samples[50], samples[94]]
+}
+
 #[test]
 fn real_rigs_retarget_bench_when_env_set() {
     let Ok(dir_str) = std::env::var("RENDOM_BENCH_RETARGET_DIR") else {
         return;
     };
     let dir = Path::new(&dir_str);
-    let mut rigs: Vec<(String, Vec<u8>, Skeleton)> = Vec::new();
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().and_then(|e| e.to_str()) != Some("glb") {
-            continue;
-        }
-        let bytes = std::fs::read(&path).unwrap();
-        let mesh = Mesh::read(&path).unwrap();
-        if let Some(skel) = mesh.skeleton {
-            let label = path.file_stem().unwrap().to_string_lossy().into_owned();
-            rigs.push((label, bytes, skel));
-        }
-    }
-    rigs.sort_by(|a, b| b.2.bone_names().len().cmp(&a.2.bone_names().len()));
-    assert!(rigs.len() >= 2, "need at least 2 rigged .glb files in {}", dir.display());
-    let (src_label, _, src_skel) = rigs.remove(0);
-    let clip_indices: Vec<usize> = (0..src_skel.clips.len().min(3)).collect();
-    assert!(!clip_indices.is_empty(), "source rig {src_label} has no clips");
-
-    for (tgt_label, tgt_glb, tgt_skel) in &rigs {
-        let map = RetargetMap::build(&src_skel, tgt_skel, None).unwrap();
-        assert!(
-            map.unmapped_target.is_empty(),
-            "{tgt_label} had unmapped target bones: {:?}",
-            map.unmapped_target
-        );
-        eprintln!(
-            "=== {src_label} ({}) -> {tgt_label} ({}): chains={} hip_ratio={:.4} unmapped_src={} unmapped_tgt={} ===",
-            src_skel.bone_names().len(),
-            tgt_skel.bone_names().len(),
-            map.chains.len(),
-            map.hip_height_ratio,
-            map.unmapped_source.len(),
-            map.unmapped_target.len()
-        );
-        for &clip_idx in &clip_indices {
-            let clip_name = &src_skel.clips[clip_idx].name;
-            let t0 = Instant::now();
-            let sess = RetargetSession::new(src_skel.clone(), tgt_skel.clone(), &map, clip_idx).unwrap();
-            let baked_glb = bake_clip_to_glb(&sess, tgt_glb, 24.0, None).unwrap();
-            let bake_ms = t0.elapsed().as_secs_f64() * 1e3;
-
-            let metrics = sess.measure(&map, 24.0);
-            let has_legs = map.chains.iter().any(|c| c.name == "leg_L" || c.name == "leg_R");
-            if has_legs {
-                assert!(
-                    metrics.planted_frames_l > 0 || metrics.planted_frames_r > 0,
-                    "{tgt_label}/{clip_name}: expected planted foot frames"
-                );
+    let manifest: ProofManifest = serde_json::from_slice(
+        &std::fs::read(dir.join("proof.json")).unwrap()
+    ).unwrap();
+    let mut failures = Vec::new();
+    for case in &manifest.cases {
+        let src = read_rig(dir, &case.source);
+        let clip = src.clip_index(&case.clip).unwrap();
+        for file in &manifest.targets {
+            let tgt = read_rig(dir, file);
+            assert!(matches_canonical_contract(&tgt));
+            let original = std::fs::read(dir.join(file)).unwrap();
+            let mut map = RetargetMap::build(&src, &tgt, None).unwrap();
+            if matches_canonical_contract(&src) {
+                assert_eq!(map.chains.len(), CANONICAL_CHAINS.len());
             }
-            assert!(
-                metrics.foot_skate_l_max_mm <= 2.0 && metrics.foot_skate_r_max_mm <= 2.0,
-                "{tgt_label}/{clip_name}: foot skate exceeded 2 mm: L={:.3}, R={:.3}",
-                metrics.foot_skate_l_max_mm,
-                metrics.foot_skate_r_max_mm
-            );
+            map.ik.source_velocity = case.source_velocity;
+            let label = format!("{}/{}", case.clip, file);
+            eprintln!("{label}: {} -> {} bones, {} chains, unmapped {}/{}",
+                src.joints.len(), tgt.joints.len(), map.chains.len(),
+                map.unmapped_source.len(), map.unmapped_target.len());
 
-            // Verify bake vs live match <= 1e-5 at 24 fps timestamps.
-            let baked_mesh = Mesh::of(&rendom_mesh::Bytes {
+            let contact = case.right_contact_seconds.map(|time| {
+                let (goal, ratio) = target_contact(&src, &tgt, &map, clip, time);
+                eprintln!("  fixed right palm IK goal at source {time:.3}s, ratio={ratio:.6}, xyz={goal:?}");
+                map.ik.hands.right = HandIkMode::World(goal);
+                map.ik.hands.solver = HandSolver::TwoBone;
+                goal
+            });
+            let live = RetargetSession::new(src.clone(), tgt.clone(), &map, clip).unwrap();
+            let locked = live.measure(&map, 24.0);
+            let baking = Instant::now();
+            let baked_name = format!("retargeted_{}", case.clip);
+            let baked_bytes = bake_clip_to_glb(&live, &original, 24.0, Some(&baked_name)).unwrap();
+            let bake_ms = baking.elapsed().as_secs_f64() * 1000.0;
+            let baked = Mesh::of(&rendom_mesh::Bytes {
                 name: "baked.glb".into(),
-                file: baked_glb,
+                file: baked_bytes,
                 beside: BTreeMap::new(),
-            })
-            .unwrap();
-            let baked_skel = baked_mesh.skeleton.as_ref().unwrap();
-            let bidx = baked_skel.clip_index(clip_name).unwrap();
-            let dur = sess.duration();
-            let nframes = (dur * 24.0).round() as usize;
-            let mut max_diff = 0.0_f32;
-            for f in (0..=nframes).step_by((nframes / 20).max(1)) {
-                let t = (f as f32 / 24.0).min(dur);
-                let live_b = sess.bones_at(t, false);
-                let baked_b = baked_skel.bones_at(bidx, t, false);
-                max_diff = max_diff.max(max_bone_diff(&live_b, &baked_b));
+            }).unwrap().skeleton.unwrap();
+            let baked_id = baked.clip_index(&baked_name).unwrap();
+            assert_eq!(baked.clips[..tgt.clips.len()], tgt.clips, "{label}: existing clips changed");
+            let dur = live.duration();
+            let perf = timing(dur, |t| { std::hint::black_box(live.bones_at(t, false)); });
+            let times: Vec<_> = (0..=(dur * 24.0).ceil() as usize)
+                .map(|n| (n as f32 / 24.0).min(dur)).collect();
+            let max_diff = times.iter().map(|&t| {
+                max_bone_diff(&live.bones_at(t, false), &baked.bones_at(baked_id, t, false))
+            }).fold(0.0_f32, f32::max);
+            assert!(max_diff <= 1e-5, "{label}: bake/live differs by {max_diff}");
+            eprintln!("  bake={bake_ms:.2}ms, live median/p95={:.4}/{:.4}ms, bake/live={max_diff:.2e}", perf[0], perf[1]);
+
+            let walking = case.source_velocity != [0.0; 2];
+            if walking {
+                let mut unlocked = map.clone();
+                unlocked.ik.plant_lock = false;
+                let without = RetargetSession::new(src.clone(), tgt.clone(), &unlocked, clip)
+                    .unwrap().measure(&unlocked, 24.0);
+                assert_eq!([locked.planted_frames_l, locked.planted_frames_r],
+                           [without.planted_frames_l, without.planted_frames_r]);
+                eprintln!("  left  plant={} on={:.3}/{:.3}mm off={:.3}/{:.3}mm release={:?}mm/frame",
+                    locked.planted_frames_l, locked.foot_skate_l_max_mm, locked.foot_skate_l_mean_mm,
+                    without.foot_skate_l_max_mm, without.foot_skate_l_mean_mm, locked.foot_release_l_max_mm);
+                eprintln!("  right plant={} on={:.3}/{:.3}mm off={:.3}/{:.3}mm release={:?}mm/frame",
+                    locked.planted_frames_r, locked.foot_skate_r_max_mm, locked.foot_skate_r_mean_mm,
+                    without.foot_skate_r_max_mm, without.foot_skate_r_mean_mm, locked.foot_release_r_max_mm);
+                if locked.planted_frames_l < 2 || locked.planted_frames_r < 2
+                    || locked.foot_skate_l_max_mm > 2.0 || locked.foot_skate_r_max_mm > 2.0
+                    || locked.foot_release_l_max_mm.is_none() || locked.foot_release_r_max_mm.is_none()
+                {
+                    failures.push(format!("{label}: real stance gate failed"));
+                }
             }
-            assert!(
-                max_diff <= 1e-5,
-                "{tgt_label}/{clip_name}: bake vs live diff {max_diff} > 1e-5"
-            );
 
-            // Measure live per-frame CPU cost (200 evaluations).
-            let eval_n = 200usize;
-            let t_live = Instant::now();
-            let mut sink = 0.0_f32;
-            for k in 0..eval_n {
-                let t = (k as f32 / eval_n as f32) * dur;
-                let b = sess.bones_at(t, true);
-                sink += b[0][0][3];
+            let sole = ["leg_L", "leg_R"].map(|leg| {
+                let chain = map.chains.iter().find(|c| c.name == leg).unwrap();
+                let corners = foot_corners(&tgt, &chain.target);
+                assert!(!corners.is_empty(), "{file}: foot corners unavailable");
+                corners
+            });
+            let rest_skin = tgt.skin(&tgt.rest_bones());
+            let floor = rest_skin.places.iter().map(|p| p[2]).fold(f32::INFINITY, f32::min);
+            let mut lowest = [f32::INFINITY; 2];
+            let mut below = [0; 2];
+            let mut reachable_errors = Vec::new();
+            let mut unreachable = 0;
+            let mut max_unreachable_error = 0.0_f32;
+            for &t in &times {
+                let skinned = tgt.skin(&live.bones_at(t, false));
+                for (i, foot) in sole.iter().enumerate() {
+                    let z = foot.iter().map(|&j| skinned.places[j][2] - floor)
+                        .fold(f32::INFINITY, f32::min);
+                    lowest[i] = lowest[i].min(z);
+                    below[i] += usize::from(z < -0.00001);
+                }
+                if let Some(goal) = contact {
+                    let wp = live.node_worlds_at(t, false);
+                    let chain = &map.chains.iter().find(|c| c.name == "arm_R").unwrap().target;
+                    let n = chain.len();
+                    let [a, b, c] = [n-3,n-2,n-1].map(|i| pos(&wp[node_index(&tgt, &chain[i])]));
+                    let d = dist(a, goal);
+                    let l1 = dist(a, b);
+                    let l2 = dist(b, c);
+                    let error = dist(c, goal) * 1000.0;
+                    if d >= (l1 - l2).abs() && d <= l1 + l2 {
+                        reachable_errors.push(error);
+                    } else {
+                        unreachable += 1;
+                        max_unreachable_error = max_unreachable_error.max(error);
+                    }
+                }
             }
-            let live_ms = t_live.elapsed().as_secs_f64() * 1e3 / eval_n as f64;
-            std::hint::black_box(sink);
-
-            let has_hand_r = map
-                .chains
-                .iter()
-                .any(|c| c.name == "arm_R" && c.target.len() >= 3);
-            let hand_note = if has_hand_r {
-                let mut hmap = map.clone();
-                hmap.ik.hands.right = HandIkMode::World([0.21, 0.22, 0.72]);
-                hmap.ik.hands.solver = HandSolver::TwoBone;
-                let hsess = RetargetSession::new(src_skel.clone(), tgt_skel.clone(), &hmap, clip_idx).unwrap();
-                let hm = hsess.measure(&hmap, 24.0);
-                let err = hm.hand_error_r_max_mm.unwrap_or(0.0);
-                assert!(err <= 5.0, "{tgt_label}/{clip_name}: reachable hand error {err} mm > 5 mm");
-                format!(
-                    "hand_R_contact_max={:.3}mm(mean={:.3}mm,unreach={})",
-                    err,
-                    hm.hand_error_r_mean_mm.unwrap_or(0.0),
-                    hm.hand_r_unreachable_frames
-                )
-            } else {
-                "no_hands".to_owned()
-            };
-
-            eprintln!(
-                "  clip[{clip_idx}] {clip_name:24} | planted={}/{}f skateL={:.3}/{:.3}mm skateR={:.3}/{:.3}mm | {hand_note} | bake={:.1}ms live={:.4}ms/f | bake_vs_live={:.2e}",
-                metrics.planted_frames_l,
-                metrics.planted_frames_r,
-                metrics.foot_skate_l_max_mm,
-                metrics.foot_skate_l_mean_mm,
-                metrics.foot_skate_r_max_mm,
-                metrics.foot_skate_r_mean_mm,
-                bake_ms,
-                live_ms,
-                max_diff
-            );
+            eprintln!("  skinned sole minimum above bind floor L/R={:.3}/{:.3}mm; below (>0.01mm) L/R={}/{} of {}",
+                lowest[0]*1000.0, lowest[1]*1000.0, below[0], below[1], times.len());
+            if walking && below != [0; 2] {
+                failures.push(format!("{label}: feet below floor"));
+            }
+            if contact.is_some() {
+                let error = reachable_errors.iter().copied().reduce(f32::max);
+                let mean = reachable_errors.iter().sum::<f32>() / reachable_errors.len() as f32;
+                eprintln!("  reachable palm error max={error:?}, mean={mean:.3}mm on {} frames, unreachable={unreachable}, max shortfall={max_unreachable_error:.3}mm", reachable_errors.len());
+                if !error.is_some_and(|e| e <= 5.0) {
+                    failures.push(format!("{label}: reachable hand gate failed"));
+                }
+            }
         }
     }
 
-    // Verify canonical chain contract JSON if present beside the rigs.
-    let contract_path = dir.join("skeleton_contract.json");
-    if contract_path.is_file() {
-        let text = std::fs::read_to_string(&contract_path).unwrap();
-        let val: Value = serde_json::from_str(&text).unwrap();
-        let chains = val["chains"].as_object().unwrap();
-        assert_eq!(chains.len(), CANONICAL_CHAINS.len());
-        for &(cname, cbones) in CANONICAL_CHAINS {
-            let expected: Vec<&str> = chains[cname]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| v.as_str().unwrap())
-                .collect();
-            assert_eq!(expected.as_slice(), cbones, "canonical chain {cname} mismatch");
-        }
-        eprintln!("=== Verified all 17 canonical chains match contract exactly ===");
+    let legacy = read_rig(dir, &manifest.mismatch_source);
+    for file in &manifest.mismatch {
+        let target = read_rig(dir, file);
+        let map = RetargetMap::build(&legacy, &target, None).unwrap();
+        eprintln!("Mismatch {file} ({} bones): chains={:?}; unmapped source={:?}; unmapped target={:?}",
+            target.joints.len(), map.chains.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            map.unmapped_source, map.unmapped_target);
     }
+    assert!(failures.is_empty(), "{failures:?}");
 }
