@@ -5,11 +5,14 @@ mod common {
     pub mod film;
 }
 
-use rendom_core::FilmTime;
+use rendom_core::{Digest, FilmTime};
 use rendom_gpu::{Device, DeviceOptions};
-use rendom_render::{FileFormat, Film, Quality, Renderer};
+use rendom_image::{ColorSpace, Extent2D, Image, PixelFormat};
+use rendom_output::{PngWriteOptions, write_png};
+use rendom_render::{Cache, FileFormat, Film, Quality, Renderer};
 use rendom_scene::Scene;
-use std::path::Path;
+use serde_json::json;
+use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::Instant;
 
@@ -96,6 +99,618 @@ fn fast_raster_zero_validation_errors_and_matches_full_ids() {
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
     sorted[idx.min(sorted.len() - 1)]
+}
+
+/// Computes PSNR (dB), MAE (in 0..255 sRGB units), and max channel abs diff between two equal-sized RGB8 buffers.
+fn rgb8_metrics(a: &[u8], b: &[u8]) -> (f64, f64, u8) {
+    assert_eq!(a.len(), b.len());
+    let mut sum_sq = 0.0f64;
+    let mut sum_abs = 0.0f64;
+    let mut max_diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let d = x.abs_diff(y);
+        if d > max_diff {
+            max_diff = d;
+        }
+        let df = f64::from(d);
+        sum_abs += df;
+        sum_sq += df * df;
+    }
+    let n = a.len().max(1) as f64;
+    let mse = sum_sq / n;
+    let mae = sum_abs / n;
+    let psnr = if mse <= 0.0 {
+        f64::INFINITY
+    } else {
+        10.0 * ((255.0 * 255.0) / mse).log10()
+    };
+    (psnr, mae, max_diff)
+}
+
+/// Builds a closed subdivided chamfered stone pillar `.glb` (`>= 16,384` tris) carrying baked
+/// `_RENDOM_PATTERN` coordinates and two parts so Cluster-LOD, chamfer normals, `_RENDOM_PATTERN`,
+/// and multi-part `SKINS` resolution are all exercised under `RENDOM_VALIDATION=1`.
+fn build_heavy_chamfered_pattern_glb(subdiv_x: usize, subdiv_z: usize) -> Vec<u8> {
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let mut patterns: Vec<[f32; 3]> = Vec::new();
+    let mut indices_part0: Vec<u32> = Vec::new();
+    let mut indices_part1: Vec<u32> = Vec::new();
+
+    let mut add_quad = |p00: [f32; 3],
+                        p10: [f32; 3],
+                        p11: [f32; 3],
+                        p01: [f32; 3],
+                        nu: usize,
+                        nv: usize,
+                        part: usize| {
+        let e1 = [p10[0] - p00[0], p10[1] - p00[1], p10[2] - p00[2]];
+        let e2 = [p01[0] - p00[0], p01[1] - p00[1], p01[2] - p00[2]];
+        let cr = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        let len = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt().max(1e-12);
+        let n = [cr[0] / len, cr[1] / len, cr[2] / len];
+        let base = positions.len() as u32;
+        for j in 0..=nv {
+            let v = j as f32 / nv as f32;
+            for i in 0..=nu {
+                let u = i as f32 / nu as f32;
+                let a = [
+                    p00[0] * (1.0 - u) + p10[0] * u,
+                    p00[1] * (1.0 - u) + p10[1] * u,
+                    p00[2] * (1.0 - u) + p10[2] * u,
+                ];
+                let b = [
+                    p01[0] * (1.0 - u) + p11[0] * u,
+                    p01[1] * (1.0 - u) + p11[1] * u,
+                    p01[2] * (1.0 - u) + p11[2] * u,
+                ];
+                let p = [
+                    a[0] * (1.0 - v) + b[0] * v,
+                    a[1] * (1.0 - v) + b[1] * v,
+                    a[2] * (1.0 - v) + b[2] * v,
+                ];
+                // glTF is Y-up; store pattern in glTF space (rendom-mesh converts to Z-up).
+                positions.push(p);
+                normals.push(n);
+                uvs.push([u, v]);
+                patterns.push([p[0] * 3.0, p[1] * 3.0, p[2] * 3.0]);
+            }
+        }
+        let stride = (nu + 1) as u32;
+        let out = if part == 0 { &mut indices_part0 } else { &mut indices_part1 };
+        for j in 0..nv as u32 {
+            for i in 0..nu as u32 {
+                let a = base + j * stride + i;
+                let b = a + 1;
+                let c = a + stride;
+                let d = c + 1;
+                out.extend_from_slice(&[a, b, d, a, d, c]);
+            }
+        }
+    };
+
+    // Octagonal chamfered stone column (Y-up in glTF): lower half = part 0, upper half = part 1.
+    let h = 1.0f32;
+    let c = 0.18f32;
+    let ring: [[f32; 2]; 8] = [
+        [-h + c, -h],
+        [h - c, -h],
+        [h, -h + c],
+        [h, h - c],
+        [h - c, h],
+        [-h + c, h],
+        [-h, h - c],
+        [-h, -h + c],
+    ];
+    for (part, (y0, y1)) in [(0.0f32, 2.0f32), (2.0f32, 4.0f32)].into_iter().enumerate() {
+        for e in 0..8 {
+            let [x0, z0] = ring[e];
+            let [x1, z1] = ring[(e + 1) % 8];
+            let nu = if e % 2 == 1 { (subdiv_x / 3).max(4) } else { subdiv_x };
+            add_quad([x0, y0, z0], [x1, y0, z1], [x1, y1, z1], [x0, y1, z0], nu, subdiv_z, part);
+        }
+    }
+
+    let mut data: Vec<u8> = Vec::new();
+    let mut views = Vec::new();
+    let mut accessors = Vec::new();
+    let mut push_acc = |bytes: &[u8], count: usize, kind: &str, comp: u32, min_max: Option<([f32; 3], [f32; 3])>| {
+        let offset = data.len();
+        data.extend_from_slice(bytes);
+        data.resize(data.len().next_multiple_of(4), 0);
+        views.push(json!({"buffer": 0, "byteOffset": offset, "byteLength": bytes.len()}));
+        let mut acc = json!({
+            "bufferView": views.len() - 1,
+            "componentType": comp,
+            "count": count,
+            "type": kind
+        });
+        if let Some((mn, mx)) = min_max {
+            acc["min"] = json!(mn);
+            acc["max"] = json!(mx);
+        }
+        accessors.push(acc);
+        accessors.len() - 1
+    };
+
+    let mut mn = [f32::INFINITY; 3];
+    let mut mx = [f32::NEG_INFINITY; 3];
+    for p in &positions {
+        for k in 0..3 {
+            mn[k] = mn[k].min(p[k]);
+            mx[k] = mx[k].max(p[k]);
+        }
+    }
+    let pos_acc = push_acc(bytemuck::cast_slice(&positions), positions.len(), "VEC3", 5126, Some((mn, mx)));
+    let nrm_acc = push_acc(bytemuck::cast_slice(&normals), normals.len(), "VEC3", 5126, None);
+    let uv_acc = push_acc(bytemuck::cast_slice(&uvs), uvs.len(), "VEC2", 5126, None);
+    let pat_acc = push_acc(bytemuck::cast_slice(&patterns), patterns.len(), "VEC3", 5126, None);
+    let idx0_acc = push_acc(bytemuck::cast_slice(&indices_part0), indices_part0.len(), "SCALAR", 5125, None);
+    let idx1_acc = push_acc(bytemuck::cast_slice(&indices_part1), indices_part1.len(), "SCALAR", 5125, None);
+
+    let gltf = json!({
+        "asset": {"version": "2.0"},
+        "nodes": [{"name": "Pillar", "mesh": 0}],
+        "meshes": [{
+            "primitives": [
+                {
+                    "attributes": {"POSITION": pos_acc, "NORMAL": nrm_acc, "TEXCOORD_0": uv_acc, "_RENDOM_PATTERN": pat_acc},
+                    "indices": idx0_acc,
+                    "material": 0
+                },
+                {
+                    "attributes": {"POSITION": pos_acc, "NORMAL": nrm_acc, "TEXCOORD_0": uv_acc, "_RENDOM_PATTERN": pat_acc},
+                    "indices": idx1_acc,
+                    "material": 1
+                }
+            ]
+        }],
+        "materials": [
+            {"name": "Lower", "pbrMetallicRoughness": {"baseColorFactor": [0.7, 0.65, 0.6, 1.0], "metallicFactor": 0.0}},
+            {"name": "Upper", "pbrMetallicRoughness": {"baseColorFactor": [0.4, 0.5, 0.65, 1.0], "metallicFactor": 0.0}}
+        ],
+        "accessors": accessors,
+        "bufferViews": views,
+        "buffers": [{"byteLength": data.len()}]
+    });
+    let mut text = serde_json::to_vec(&gltf).unwrap();
+    text.resize(text.len().next_multiple_of(4), b' ');
+    let mut glb = b"glTF".to_vec();
+    for n in [2u32, (28 + text.len() + data.len()) as u32, text.len() as u32] {
+        glb.extend_from_slice(&n.to_le_bytes());
+    }
+    glb.extend_from_slice(b"JSON");
+    glb.extend_from_slice(&text);
+    glb.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    glb.extend_from_slice(b"BIN\0");
+    glb.extend_from_slice(&data);
+    glb
+}
+
+#[test]
+fn fast_raster_cluster_lod_preserves_patterns_chamfers_and_cache() {
+    // 2 * (4*24 + 4*8) * 40 * 2 = 20,480 triangles (>= 16,384 threshold) with _RENDOM_PATTERN + 2 parts.
+    let glb = build_heavy_chamfered_pattern_glb(24, 40);
+    let digest = Digest::of(&glb);
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("pillar.glb"), &glb).unwrap();
+    std::fs::write(
+        folder.path().join("pat_stone.slang"),
+        r#"import film;
+import hit;
+Surface film_surface(Hit hit, float pixel, FilmMoment moment)
+{
+    float band = sin(hit.pattern_point.z * 6.0) * 0.5 + 0.5;
+    float course = sin(hit.pattern_point.x * 5.0 + hit.pattern_point.y * 5.0) * 0.5 + 0.5;
+    float3 col = float3(0.25 + 0.5 * band, 0.22 + 0.35 * course, 0.18 + 0.25 * (1.0 - band));
+    return plainSurface(col, 0.85, hit.normal);
+}
+"#,
+    )
+    .unwrap();
+
+    let scene_json = json!({
+        "schema": "rendom.scene/1",
+        "name": "pillar_lod_test",
+        "frame": [640, 360],
+        "seed": 7,
+        "objects": [
+            {
+                "name": "ground",
+                "class": "stage",
+                "size": [40.0, 40.0, 0.2],
+                "at": [0.0, 0.0, -0.1],
+                "look": "ground_plain",
+                "build": {"kind": "plane"}
+            },
+            {
+                "name": "pillar",
+                "class": "free",
+                "size": [2.0, 2.0, 4.0],
+                "at": [0.0, 0.0, 2.0],
+                "look": "stone_pat",
+                "build": {
+                    "kind": "mesh",
+                    "file": "pillar.glb",
+                    "digest": digest.to_string(),
+                    "parts": {"lower": "stone_pat", "upper": "upper_plain"}
+                }
+            }
+        ],
+        "looks": {
+            "key": {"kind": "light.key", "values": {"direction": [0.5, -0.4, 0.75], "colour": [1.0, 0.92, 0.82], "strength": 3.5}},
+            "sky": {"kind": "light.sky", "values": {"low": [0.08, 0.10, 0.14], "high": [0.16, 0.22, 0.30], "fill": [0.04, 0.05, 0.06]}},
+            "ground_plain": {"kind": "material.plain", "values": {"colour": [0.22, 0.24, 0.26], "roughness": 0.9}},
+            "stone_pat": {"kind": "material.film", "surface": "pat_stone.slang", "values": {}},
+            "upper_plain": {"kind": "material.plain", "values": {"colour": [0.25, 0.45, 0.72], "roughness": 0.7}},
+            "finish": {"kind": "picture.finish", "values": {"still": 1, "grain": 0.0}}
+        },
+        "shots": [{
+            "name": "wide",
+            "from": 0,
+            "to": 2,
+            "camera": [{"at": 0, "pos": [0.0, -28.0, 3.2], "target": [0.0, 0.0, 2.0], "vfov": 35.0, "focus": 28.0}]
+        }]
+    });
+    let scene = Scene::read("scene.json", &scene_json.to_string()).unwrap();
+    let time = FilmTime::read("time.json", &json!({"rate": [24, 1], "end": 48000, "strikes": {}}).to_string()).unwrap();
+    let film = Film {
+        scene: &scene,
+        time: &time,
+        folder: folder.path(),
+    };
+    let q = Quality {
+        size: [640, 360],
+        samples: 4,
+        file: FileFormat::Png8Fast,
+        ..Quality::named(Quality::FAST).unwrap()
+    };
+
+    let mut cache = Cache::new();
+    let mut renderer = Renderer::new_with_cache(&GPU, film, &q, &mut cache).unwrap();
+    renderer.set_picture_only(true);
+
+    // Render with Cluster-LOD ON.
+    renderer.set_meshlet_lod(true);
+    let s_on = renderer.start(0).unwrap();
+    let stats_on = renderer.fast_lod_stats().unwrap();
+    let d_on = renderer.finish(s_on).unwrap();
+    GPU.check().unwrap();
+
+    assert_eq!(stats_on.lod_draws, 1, "expected 1 Cluster-LOD draw");
+    assert!(
+        stats_on.source_triangles >= 16_384,
+        "expected >= 16,384 source tris, got {}",
+        stats_on.source_triangles
+    );
+    assert!(
+        stats_on.active_triangles > 0 && stats_on.active_triangles < stats_on.source_triangles / 2,
+        "expected significant Cluster-LOD triangle reduction, got {} / {}",
+        stats_on.active_triangles,
+        stats_on.source_triangles
+    );
+
+    // Render same frame with Cluster-LOD OFF for A/B pixel parity.
+    renderer.set_meshlet_lod(false);
+    let s_off = renderer.start(0).unwrap();
+    let stats_off = renderer.fast_lod_stats().unwrap();
+    let d_off = renderer.finish(s_off).unwrap();
+    GPU.check().unwrap();
+    assert_eq!(stats_off.lod_draws, 0);
+
+    let px_on = d_on.picture.pixels().as_u8().unwrap();
+    let px_off = d_off.picture.pixels().as_u8().unwrap();
+    let (psnr, mae, max_diff) = rgb8_metrics(px_off, px_on);
+    eprintln!(
+        "[pillar_lod_test] tris={} -> {} ({:.2}x) | PSNR={psnr:.2} dB, MAE={mae:.4}/255, max_diff={max_diff}",
+        stats_on.source_triangles,
+        stats_on.active_triangles,
+        stats_on.reduction_factor(),
+    );
+    assert!(
+        psnr >= 40.0,
+        "Cluster-LOD parity PSNR {psnr:.2} dB < 40 dB (MAE={mae:.4}/255, max_diff={max_diff})"
+    );
+    assert!(
+        mae < 0.8,
+        "Cluster-LOD parity MAE {mae:.4}/255 >= 0.8/255"
+    );
+
+    // Second renderer sharing Cache must reuse the cached MeshletHierarchy + Meshes bundle with 0 rebuilds.
+    renderer.recycle(&GPU, &mut cache);
+    drop(renderer);
+    let renderer2 = Renderer::new_with_cache(&GPU, film, &q, &mut cache).unwrap();
+    assert!(
+        renderer2.cache_stats().meshes_bundle_hit,
+        "expected second Fast open to hit cached Meshes+MeshletHierarchy bundle"
+    );
+    GPU.check().unwrap();
+}
+
+fn save_rgb8_png(path: &std::path::Path, size: [u32; 2], rgb: &[u8]) {
+    let img = Image::from_u8(
+        Extent2D::new(size[0], size[1]).unwrap(),
+        PixelFormat::Rgb8,
+        ColorSpace::Srgb,
+        rgb.to_vec(),
+    )
+    .unwrap();
+    write_png(path, &img, PngWriteOptions::default()).unwrap();
+}
+
+fn save_side_by_side_and_diff(
+    out_dir: &std::path::Path,
+    tag: &str,
+    size: [u32; 2],
+    left_rgb: &[u8],
+    right_rgb: &[u8],
+) {
+    std::fs::create_dir_all(out_dir).unwrap();
+    let [w, h] = [size[0] as usize, size[1] as usize];
+    save_rgb8_png(&out_dir.join(format!("lod_off_{tag}.png")), size, left_rgb);
+    save_rgb8_png(&out_dir.join(format!("lod_on_{tag}.png")), size, right_rgb);
+
+    // Side-by-side PNG: LOD off (left) | Cluster-LOD 0.5 px (right).
+    let mut sbs = vec![0u8; w * 2 * h * 3];
+    for y in 0..h {
+        let src = y * w * 3;
+        let dst = y * w * 2 * 3;
+        sbs[dst..dst + w * 3].copy_from_slice(&left_rgb[src..src + w * 3]);
+        sbs[dst + w * 3..dst + w * 6].copy_from_slice(&right_rgb[src..src + w * 3]);
+    }
+    save_rgb8_png(&out_dir.join(format!("side_by_side_{tag}.png")), [size[0] * 2, size[1]], &sbs);
+
+    // 10x amplified absolute difference heatmap for visual inspection.
+    let diff: Vec<u8> = left_rgb
+        .iter()
+        .zip(right_rgb.iter())
+        .map(|(&a, &b)| a.abs_diff(b).saturating_mul(10))
+        .collect();
+    save_rgb8_png(&out_dir.join(format!("diff10x_{tag}.png")), size, &diff);
+}
+
+#[test]
+#[ignore]
+fn fast_lod_validation_and_ab_parity() {
+    let Some(dir) = std::env::var_os("RENDOM_BENCH_FAST_DIR") else {
+        eprintln!("Skipping external fast LOD parity test: set RENDOM_BENCH_FAST_DIR to run");
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let out_dir = std::env::var_os("RENDOM_LOD_OUT_DIR").map(PathBuf::from);
+    let scene_path = dir.join("opening_20s_wide_v3.scene.json");
+    let time_path = dir.join("time.json");
+    assert!(scene_path.is_file(), "missing {}", scene_path.display());
+
+    let scene = Scene::load_file(&scene_path).unwrap();
+    let time = FilmTime::read(
+        time_path.to_str().unwrap(),
+        &std::fs::read_to_string(&time_path).unwrap(),
+    )
+    .unwrap();
+    let folder = scene_path.parent().unwrap();
+    let film = Film {
+        scene: &scene,
+        time: &time,
+        folder,
+    };
+
+    // Visual A/B parity on Look v3 wide 1920x1080 (000f, 020f, 120f): LOD off vs Cluster-LOD 0.5 px.
+    let q1080 = Quality::named(Quality::FAST).unwrap().for_frame(scene.frame);
+    let mut cache = Cache::new();
+    let t_open = Instant::now();
+    let mut r_ab = Renderer::new_with_cache(&GPU, film, &q1080, &mut cache).unwrap();
+    let open_ms = t_open.elapsed().as_secs_f64() * 1e3;
+    println!("[Look v3 wide open (cold, includes MeshletHierarchy build)] {open_ms:.1} ms");
+    r_ab.set_picture_only(true);
+
+    for frame in [0u32, 20u32, 120u32] {
+        r_ab.set_meshlet_lod(false);
+        let s_off = r_ab.start(frame).unwrap();
+        let d_off = r_ab.finish(s_off).unwrap();
+        GPU.check().unwrap();
+
+        r_ab.set_meshlet_lod(true);
+        let s_on = r_ab.start(frame).unwrap();
+        let st_on = r_ab.fast_lod_stats().unwrap();
+        let d_on = r_ab.finish(s_on).unwrap();
+        GPU.check().unwrap();
+
+        let px_off = d_off.picture.pixels().as_u8().unwrap();
+        let px_on = d_on.picture.pixels().as_u8().unwrap();
+        let (psnr, mae, max_diff) = rgb8_metrics(px_off, px_on);
+        let rv_off = d_off.report.passes.iter().find(|p| p.name == "raster vis").map_or(0.0, |p| p.ms);
+        let rv_on = d_on.report.passes.iter().find(|p| p.name == "raster vis").map_or(0.0, |p| p.ms);
+        println!(
+            "[Look v3 wide 1080p {frame:03}f] tris={} -> {} ({:.2}x reduction, frustum_cull={}, cone_cull={}, sel={:.3}ms, gather={:.3}ms) | PSNR={psnr:.2} dB, MAE={mae:.4}/255, max_diff={max_diff} | raster_vis: off={rv_off:.3}ms -> on={rv_on:.3}ms",
+            st_on.source_triangles,
+            st_on.active_triangles,
+            st_on.reduction_factor(),
+            st_on.frustum_culled_meshlets,
+            st_on.backface_culled_meshlets,
+            st_on.select_ms,
+            st_on.gather_ms,
+        );
+        if let Some(ref od) = out_dir {
+            save_side_by_side_and_diff(od, &format!("{frame:03}f"), q1080.size, px_off, px_on);
+        }
+        assert!(
+            st_on.reduction_factor() >= 20.0,
+            "frame {frame:03}f active triangle reduction {:.2}x < 20x",
+            st_on.reduction_factor()
+        );
+        assert!(
+            psnr >= 40.0,
+            "frame {frame:03}f PSNR {psnr:.2} dB < 40 dB (MAE={mae:.4}/255, max_diff={max_diff})"
+        );
+        assert!(
+            mae < 0.8,
+            "frame {frame:03}f MAE {mae:.4}/255 >= 0.8/255"
+        );
+    }
+    GPU.check().unwrap();
+}
+
+#[test]
+#[ignore]
+fn bench_fast_lod_4k_and_10m_stress() {
+    let Some(dir) = std::env::var_os("RENDOM_BENCH_FAST_DIR") else {
+        eprintln!("Skipping external fast LOD benchmark: set RENDOM_BENCH_FAST_DIR to run");
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let scene_path = dir.join("opening_20s_wide_v3.scene.json");
+    let time_path = dir.join("time.json");
+    assert!(scene_path.is_file(), "missing {}", scene_path.display());
+
+    let scene = Scene::load_file(&scene_path).unwrap();
+    let time = FilmTime::read(
+        time_path.to_str().unwrap(),
+        &std::fs::read_to_string(&time_path).unwrap(),
+    )
+    .unwrap();
+    let folder = scene_path.parent().unwrap();
+    let film = Film {
+        scene: &scene,
+        time: &time,
+        folder,
+    };
+    let mut cache = Cache::new();
+
+    // Steady-state timing benchmark (28 frames: 4 warm-up + 24 steady >= 20 repeats) at 1080p AND 4K!
+    let run_bench_ab = |label: &str, target_film: Film<'_>, size: [u32; 2], cache: &mut Cache, pairs: u32| -> (f64, f64, f64, f64, usize, usize) {
+        let q = Quality {
+            size,
+            samples: 4,
+            file: FileFormat::Png8Fast,
+            ..Quality::named(Quality::FAST).unwrap()
+        };
+        let mut r = Renderer::new_with_cache(&GPU, target_film, &q, cache).unwrap();
+        r.set_picture_only(true);
+
+        // Warm up GPU boost clocks and runner pools before timing.
+        for f in 0..8u32 {
+            r.set_meshlet_lod(f % 2 == 1);
+            let s = r.start(f).unwrap();
+            let _ = r.finish(s).unwrap();
+        }
+
+        // Measure old (LOD off) and new (Cluster-LOD on) by turns on the same renderer/quiet card.
+        let mut gpu_off = Vec::with_capacity(pairs as usize);
+        let mut gpu_on = Vec::with_capacity(pairs as usize);
+        let mut rv_off = Vec::with_capacity(pairs as usize);
+        let mut rv_on = Vec::with_capacity(pairs as usize);
+        let mut wall_off = Vec::with_capacity(pairs as usize);
+        let mut wall_on = Vec::with_capacity(pairs as usize);
+        let mut last_src = 0usize;
+        let mut last_act = 0usize;
+
+        for i in 0..pairs {
+            let f = i % 48;
+            // Turn A: LOD off
+            r.set_meshlet_lod(false);
+            let t0 = Instant::now();
+            let s = r.start(f).unwrap();
+            let d = r.finish(s).unwrap();
+            wall_off.push(t0.elapsed().as_secs_f64() * 1e3);
+            gpu_off.push(d.report.gpu_ms);
+            rv_off.push(d.report.passes.iter().find(|p| p.name == "raster vis").map_or(0.0, |p| p.ms));
+
+            // Turn B: Cluster-LOD on
+            r.set_meshlet_lod(true);
+            let t1 = Instant::now();
+            let s = r.start(f).unwrap();
+            if let Some(st) = r.fast_lod_stats() {
+                last_src = st.source_triangles;
+                last_act = st.active_triangles;
+            }
+            let d = r.finish(s).unwrap();
+            wall_on.push(t1.elapsed().as_secs_f64() * 1e3);
+            gpu_on.push(d.report.gpu_ms);
+            rv_on.push(d.report.passes.iter().find(|p| p.name == "raster vis").map_or(0.0, |p| p.ms));
+        }
+        GPU.check().unwrap();
+        r.recycle(&GPU, cache);
+
+        for v in [&mut gpu_off, &mut gpu_on, &mut rv_off, &mut rv_on, &mut wall_off, &mut wall_on] {
+            v.sort_by(|a, b| a.total_cmp(b));
+        }
+        let goff_m = percentile(&gpu_off, 0.50);
+        let goff_95 = percentile(&gpu_off, 0.95);
+        let gon_m = percentile(&gpu_on, 0.50);
+        let gon_95 = percentile(&gpu_on, 0.95);
+        let roff_m = percentile(&rv_off, 0.50);
+        let roff_95 = percentile(&rv_off, 0.95);
+        let ron_m = percentile(&rv_on, 0.50);
+        let ron_95 = percentile(&rv_on, 0.95);
+        let woff_m = percentile(&wall_off, 0.50);
+        let woff_95 = percentile(&wall_off, 0.95);
+        let won_m = percentile(&wall_on, 0.50);
+        let won_95 = percentile(&wall_on, 0.95);
+        println!(
+            "[{label} {}x{} n={pairs} alternating]\n  LOD off: GPU med={goff_m:.3}ms ({:.1} fps) p95={goff_95:.3}ms | raster_vis med={roff_m:.3}ms p95={roff_95:.3}ms | wall med={woff_m:.3}ms p95={woff_95:.3}ms\n  LOD on : GPU med={gon_m:.3}ms ({:.1} fps) p95={gon_95:.3}ms | raster_vis med={ron_m:.3}ms p95={ron_95:.3}ms | wall med={won_m:.3}ms p95={won_95:.3}ms | tris={last_src}->{last_act} ({:.2}x)\n  raster_vis speedup: {:.2}x",
+            size[0],
+            size[1],
+            1000.0 / goff_m,
+            1000.0 / gon_m,
+            last_src as f64 / last_act.max(1) as f64,
+            roff_m / ron_m.max(1e-6),
+        );
+        (roff_m, ron_m, goff_m, gon_m, last_src, last_act)
+    };
+
+    let (_, rv1080_on, _, _, _, _) = run_bench_ab("Look v3 wide", film, [1920, 1080], &mut cache, 24);
+    let (_, rv4k_on, _, _, _, _) = run_bench_ab("Look v3 wide", film, [3840, 2160], &mut cache, 24);
+    assert!(rv1080_on <= 1.0, "Look v3 wide 1080p raster_vis {rv1080_on:.3}ms > 1.0 ms");
+    assert!(rv4k_on <= 1.0, "Look v3 wide 4K raster_vis {rv4k_on:.3}ms > 1.0 ms");
+
+    // 3. Synthetic 10M+ triangle multi-instance stress scene: 7 static instances of far.glb
+    // (12,340,930 source triangles!) + water plane + Look v3 lighting/fog.
+    let mut stress_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&scene_path).unwrap()).unwrap();
+    let far_obj = stress_val["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["name"] == "far")
+        .unwrap()
+        .clone();
+    let plain_obj = stress_val["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["name"] == "plain")
+        .unwrap()
+        .clone();
+    let mut stress_objs = vec![plain_obj, far_obj.clone()];
+    for (idx, dx) in [-18.0f64, -12.0, -6.0, 6.0, 12.0, 18.0].into_iter().enumerate() {
+        let mut copy = far_obj.clone();
+        copy["name"] = json!(format!("far_extra_{idx}"));
+        let at = copy["at"].as_array_mut().unwrap();
+        at[0] = json!(at[0].as_f64().unwrap() + dx);
+        stress_objs.push(copy);
+    }
+    stress_val["objects"] = json!(stress_objs);
+    let stress_scene = Scene::load_bytes("stress_12m.scene.json", &stress_val.to_string(), |rel| {
+        std::fs::read(folder.join(rel)).map_err(|e| e.to_string())
+    })
+    .unwrap();
+    let stress_film = Film {
+        scene: &stress_scene,
+        time: &time,
+        folder,
+    };
+
+    let (_, s1080_on, _, _, s_src, _) = run_bench_ab("12.3M-tri stress (7x far.glb)", stress_film, [1920, 1080], &mut cache, 24);
+    let (_, s4k_on, _, _, _, _) = run_bench_ab("12.3M-tri stress (7x far.glb)", stress_film, [3840, 2160], &mut cache, 24);
+    assert!(s_src >= 10_000_000, "stress scene must have >= 10M source triangles, got {s_src}");
+    assert!(s1080_on <= 1.0, "12.3M-tri 1080p raster_vis {s1080_on:.3}ms > 1.0 ms");
+    assert!(s4k_on <= 1.0, "12.3M-tri 4K raster_vis {s4k_on:.3}ms > 1.0 ms");
 }
 
 #[test]

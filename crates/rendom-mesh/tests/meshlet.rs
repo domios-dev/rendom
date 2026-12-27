@@ -916,3 +916,79 @@ fn real_meshes_far_and_man_walk_v3_meet_reduction_and_soundness_targets() {
     let man_culled_all = assert_zero_false_backface_culls(&man_h, man_cam_obj);
     eprintln!("[man_walk_v3.glb] verified 0 false culls across {man_culled_all} backface-culled meshlets");
 }
+
+#[test]
+fn pattern_seams_and_append_selected_triangles_preserve_original_corners() {
+    let mut mesh = make_chamfered_stone_mesh(24, 2.0, 0.15);
+    let n_a = mesh.corners.len() as u32;
+    let t_a = mesh.triangles.len() as u32;
+    let mut patterns: Vec<Vec3> = mesh
+        .corners
+        .iter()
+        .map(|c| [c.place[0], c.place[1], 1.0])
+        .collect();
+
+    let mut second = make_chamfered_stone_mesh(24, 2.0, 0.15);
+    for c in &mut second.corners {
+        c.place[0] += 2.0;
+    }
+    for c in &second.corners {
+        patterns.push([c.place[0], c.place[1], 2.0]);
+    }
+    mesh.corners.extend(second.corners);
+    let t_b_first = mesh.triangles.len() as u32;
+    mesh.triangles
+        .extend(second.triangles.into_iter().map(|t| [t[0] + n_a, t[1] + n_a, t[2] + n_a]));
+    let t_b = mesh.triangles.len() as u32 - t_b_first;
+    mesh.parts = vec![
+        Part {
+            node: "stone_a".into(),
+            material: 0,
+            first: 0,
+            count: t_a,
+            cut: false,
+        },
+        Part {
+            node: "stone_b".into(),
+            material: 0,
+            first: t_b_first,
+            count: t_b,
+            cut: false,
+        },
+    ];
+    mesh.patterns = patterns;
+    mesh.bounds = compute_bounds(&mesh.corners);
+
+    let hier = MeshletHierarchy::build(&mesh, MeshletConfig::default());
+    assert_hierarchy_invariants(&hier);
+
+    let cam = Camera {
+        pos: [1.0, -30.0, 2.0],
+        target: [1.0, 0.0, 2.0],
+        vfov: 40.0,
+        focus: 30.0,
+        aperture: 0.0,
+        shift: [0.0, 0.0],
+    };
+    let sel = hier.select_lod_clusters(&cam, 1920, 1080, 0.5);
+    assert!(sel.active_triangles > 0);
+
+    let mut tris = Vec::new();
+    let mut parts = Vec::new();
+    let added = hier.append_selected_triangles(&sel.selected_meshlets, &mut tris, Some(&mut parts));
+    assert_eq!(added, sel.active_triangles);
+    assert_eq!(tris.len(), added);
+    assert_eq!(parts.len(), added);
+
+    for (&tri, &part) in tris.iter().zip(&parts) {
+        let expected_key = if part == 0 { 1.0 } else { 2.0 };
+        for v in tri {
+            assert!((v as usize) < mesh.corners.len(), "corner index out of bounds: {v}");
+            let pat_z = mesh.patterns[v as usize][2];
+            assert!(
+                (pat_z - expected_key).abs() < 1e-5,
+                "part {part} triangle corner {v} leaked _RENDOM_PATTERN z={pat_z}, expected {expected_key}"
+            );
+        }
+    }
+}

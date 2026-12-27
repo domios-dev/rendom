@@ -724,7 +724,7 @@ impl MeshletHierarchy {
         };
 
         // Prepare shared read-only vertex arrays for meshopt across all parallel workers.
-        let shared = SharedMeshData::new(&mesh.corners, config);
+        let shared = SharedMeshData::new(&mesh.corners, &mesh.patterns, config);
 
         // Build each part's Cluster-LOD DAG independently in parallel (strictly preserving part/material boundaries!).
         let part_outputs: Vec<PartBuildOutput> = active_parts
@@ -1089,6 +1089,42 @@ impl MeshletHierarchy {
         result
     }
 
+    /// Appends global corner-index triangles (`[c0, c1, c2]`, exact 1:1 indices into `Mesh::corners`,
+    /// `Mesh::patterns`, normals, colours, and UVs) for all `selected_meshlets` into `out_tris`.
+    /// When `out_parts` is `Some`, appends each triangle's owning `Mesh::parts` index in lockstep.
+    /// Returns the number of triangles appended.
+    pub fn append_selected_triangles(
+        &self,
+        selected_meshlets: &[u32],
+        out_tris: &mut Vec<[u32; 3]>,
+        mut out_parts: Option<&mut Vec<u32>>,
+    ) -> usize {
+        let mut added = 0usize;
+        for &m_idx in selected_meshlets {
+            let desc = self.buffers.meshlets[m_idx as usize];
+            let v_start = desc.vertex_offset as usize;
+            let v_end = v_start + desc.vertex_count() as usize;
+            let verts = &self.buffers.meshlet_vertices[v_start..v_end];
+
+            let t_start = desc.triangle_offset as usize;
+            let t_count = desc.triangle_count() as usize;
+            let tris = &self.buffers.meshlet_triangles[t_start..t_start + t_count * 3];
+
+            for tri in tris.as_chunks::<3>().0 {
+                out_tris.push([
+                    verts[tri[0] as usize],
+                    verts[tri[1] as usize],
+                    verts[tri[2] as usize],
+                ]);
+            }
+            if let Some(parts) = out_parts.as_deref_mut() {
+                parts.resize(parts.len() + t_count, desc.part_index);
+            }
+            added += t_count;
+        }
+        added
+    }
+
     /// Materializes a flat global triangle index buffer and per-material/part
     /// [`DrawIndexedIndirectCommand`] list from a slice of selected meshlet indices.
     ///
@@ -1261,6 +1297,8 @@ impl Frustum {
 /// Read-only vertex data shared across all parallel part & group simplification tasks.
 struct SharedMeshData {
     positions: Vec<[f32; 3]>,
+    /// Optional baked `_RENDOM_PATTERN` coordinates (1:1 with `Mesh::corners` when present).
+    patterns: Vec<[f32; 3]>,
     /// Packed `[nx, ny, nz, u, v]` per vertex (`5` floats, stride `20` bytes).
     attributes: Vec<f32>,
     attribute_weights: [f32; 5],
@@ -1275,8 +1313,9 @@ struct SharedMeshData {
 }
 
 impl SharedMeshData {
-    fn new(corners: &[Corner], config: MeshletConfig) -> Self {
+    fn new(corners: &[Corner], patterns: &[Vec3], config: MeshletConfig) -> Self {
         let n = corners.len();
+        let has_patterns = patterns.len() == n && !patterns.is_empty();
         let mut positions = Vec::with_capacity(n);
         let mut attributes = Vec::with_capacity(n * 5);
 
@@ -1324,7 +1363,7 @@ impl SharedMeshData {
         }
 
         let mut crease_flags = vec![SimplifyVertex::None; n];
-        if config.protect_uv_seams || config.protect_creases {
+        if config.protect_uv_seams || config.protect_creases || has_patterns {
             for i in 0..n {
                 let r = position_remap[i] as usize;
                 if r != i {
@@ -1342,7 +1381,13 @@ impl SharedMeshData {
                     } else {
                         false
                     };
-                    if normal_split || uv_split {
+                    let pattern_split = if has_patterns {
+                        let dp = sub(patterns[i], patterns[r]);
+                        dot(dp, dp) > 1e-6
+                    } else {
+                        false
+                    };
+                    if normal_split || uv_split || pattern_split {
                         crease_flags[i] |= SimplifyVertex::Protect;
                         crease_flags[r] |= SimplifyVertex::Protect;
                     }
@@ -1352,6 +1397,7 @@ impl SharedMeshData {
 
         Self {
             positions,
+            patterns: if has_patterns { patterns.to_vec() } else { Vec::new() },
             attributes,
             attribute_weights: [
                 config.normal_weight,
@@ -1404,10 +1450,18 @@ impl SharedMeshData {
                 if cands.len() <= 1 {
                     continue;
                 }
+                let has_pat = !self.patterns.is_empty();
+                let cur_pat = if has_pat { self.patterns[*v as usize] } else { [0.0; 3] };
                 let cur_score = dot(self.normal_of(*v), face_n);
                 let mut best_v = *v;
                 let mut best_score = cur_score;
                 for &cand in cands {
+                    if has_pat {
+                        let dp = sub(self.patterns[cand as usize], cur_pat);
+                        if dot(dp, dp) > 1e-6 {
+                            continue;
+                        }
+                    }
                     let s = dot(self.normal_of(cand), face_n);
                     if s > best_score {
                         best_score = s;

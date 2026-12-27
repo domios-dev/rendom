@@ -2,10 +2,11 @@
 // Writes compact per-sample (packed_kind_and_row, prim_id) into R32G32_UINT with reversed-Z depth.
 import piece;
 
-static const uint KIND_MESH  = 1u;
-static const uint KIND_BOX   = 2u;
-static const uint KIND_PLANE = 3u;
-static const uint SEEN_CAMERA = 1u;
+static const uint KIND_MESH     = 1u;
+static const uint KIND_BOX      = 2u;
+static const uint KIND_PLANE    = 3u;
+static const uint KIND_MESH_LOD = 4u;
+static const uint SEEN_CAMERA   = 1u;
 
 #if MODE != 3
 struct RasterCam
@@ -25,7 +26,7 @@ struct DrawPush
     uint row;
     uint first_corner;
     uint kind;
-    uint _pad;
+    uint first_tri;
 };
 [[vk::push_constant]] ConstantBuffer<DrawPush> draw;
 #endif
@@ -57,6 +58,7 @@ struct VSOut
 {
     float4 pos : SV_Position;
     nointerpolation uint packed : TEXCOORD0;
+    nointerpolation uint first_tri : TEXCOORD1;
 };
 
 #if MODE != 3
@@ -77,7 +79,8 @@ VSOut vs_mesh(uint vid : SV_VertexID)
 {
     VSOut o;
     uint row = draw.row;
-    o.packed = (KIND_MESH << 28u) | row;
+    o.packed = (draw.kind << 28u) | row;
+    o.first_tri = draw.first_tri;
     PieceNow n = now[row];
     if (any(n.size <= 0.0))
     {
@@ -108,6 +111,7 @@ VSOut vs_boxes(uint vid : SV_VertexID, uint iid : SV_InstanceID)
     VSOut o;
     uint row = box_rows[iid];
     o.packed = (KIND_BOX << 28u) | row;
+    o.first_tri = 0u;
     PieceNow n = now[row];
     if (any(n.size <= 0.0))
     {
@@ -134,6 +138,7 @@ VSOut vs_planes(uint vid : SV_VertexID, uint iid : SV_InstanceID)
 {
     VSOut o;
     o.packed = (KIND_PLANE << 28u) | iid;
+    o.first_tri = 0u;
     PlaneRest p = planes[iid];
     if ((p.seen & SEEN_CAMERA) == 0u)
     {
@@ -153,6 +158,6 @@ VSOut vs_planes(uint vid : SV_VertexID, uint iid : SV_InstanceID)
 [earlydepthstencil]
 uint2 fs_vis(VSOut inp, uint prim_id : SV_PrimitiveID) : SV_Target0
 {
-    return uint2(inp.packed, prim_id);
+    return uint2(inp.packed, inp.first_tri + prim_id);
 }
 #endif

@@ -293,6 +293,18 @@ impl<'g> RenderPassBuilder<'g> {
         self
     }
 
+    /// Clears a transient depth attachment and discards it at the end of the render pass
+    /// (`VK_ATTACHMENT_STORE_OP_DONT_CARE`), saving 4x MSAA depth-store bandwidth when unread.
+    pub fn depth_clear_discard(mut self, image: ImageId, clear: f32) -> Self {
+        self.depth = Some(RenderDepth {
+            image: image.0,
+            clear: Some(clear),
+            store: false,
+        });
+        self.add_use(image.0, Use::Write);
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn draw_indexed(
         mut self,

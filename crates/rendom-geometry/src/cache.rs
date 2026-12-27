@@ -8,11 +8,14 @@
 use crate::meshes::Meshes;
 use rendom_core::{Digest, Tick};
 use rendom_gpu::Accel;
+use rendom_mesh::MeshletHierarchy;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Maximum number of unique static mesh BLAS entries kept resident before oldest-eviction.
 const MAX_STATIC_BLAS: usize = 128;
+/// Maximum number of unique static meshlet hierarchies kept resident before oldest-eviction.
+const MAX_MESHLET_HIERARCHIES: usize = 64;
 /// Maximum number of assembled `Meshes` GPU bundles kept resident (e.g. clay + final, or A/B scenes).
 const MAX_MESHES_BUNDLES: usize = 4;
 
@@ -29,6 +32,8 @@ pub(crate) struct MeshesLayoutKey {
     /// For each piece group (world pieces followed by model pieces):
     /// `(row_count, Option<(mesh_digest, moment_ticks, colour_variant_key)>)`.
     pub groups: Vec<(usize, Option<(Digest, Vec<Tick>, u64)>)>,
+    /// Whether static heavy meshes in this bundle carry cached Cluster-LOD [`MeshletHierarchy`]s.
+    pub meshlets: bool,
 }
 
 /// Cache reuse statistics recorded by the most recent [`crate::Geometry::new_with_cache`] call.
@@ -40,6 +45,10 @@ pub struct GeometryCacheStats {
     pub blas_built: usize,
     /// Whether the entire assembled GPU [`Meshes`] buffer + BLAS bundle was reused without upload.
     pub meshes_bundle_hit: bool,
+    /// Static Cluster-LOD [`MeshletHierarchy`] instances reused from memory without rebuilding.
+    pub meshlets_reused: usize,
+    /// Static Cluster-LOD [`MeshletHierarchy`] instances built anew.
+    pub meshlets_built: usize,
 }
 
 /// Resident GPU cache for `rendom-geometry` on one [`rendom_gpu::Device`].
@@ -49,6 +58,8 @@ pub struct GeometryCache {
     pub(crate) empty: Option<Accel>,
     static_blas: HashMap<StaticBlasKey, Vec<Accel>>,
     static_order: Vec<StaticBlasKey>,
+    meshlets: HashMap<Digest, Arc<MeshletHierarchy>>,
+    meshlet_order: Vec<Digest>,
     meshes_bundles: Vec<(MeshesLayoutKey, Arc<Meshes>)>,
     pub(crate) last_stats: GeometryCacheStats,
 }
@@ -64,10 +75,12 @@ impl GeometryCache {
         self.last_stats
     }
 
-    /// Drops any cached static BLASes and assembled mesh bundles referencing `digest`.
+    /// Drops any cached static BLASes, meshlet hierarchies, and assembled mesh bundles referencing `digest`.
     pub fn invalidate_mesh(&mut self, digest: Digest) {
         self.static_blas.retain(|k, _| k.digest != digest);
         self.static_order.retain(|k| k.digest != digest);
+        self.meshlets.remove(&digest);
+        self.meshlet_order.retain(|d| *d != digest);
         self.meshes_bundles
             .retain(|(k, _)| !k.groups.iter().any(|(_, m)| m.as_ref().is_some_and(|(d, _, _)| *d == digest)));
     }
@@ -78,8 +91,27 @@ impl GeometryCache {
         self.empty = None;
         self.static_blas.clear();
         self.static_order.clear();
+        self.meshlets.clear();
+        self.meshlet_order.clear();
         self.meshes_bundles.clear();
         self.last_stats = GeometryCacheStats::default();
+    }
+
+    pub(crate) fn get_meshlets(&self, digest: &Digest) -> Option<Arc<MeshletHierarchy>> {
+        self.meshlets.get(digest).cloned()
+    }
+
+    pub(crate) fn insert_meshlets(&mut self, digest: Digest, hierarchy: Arc<MeshletHierarchy>) {
+        if self.meshlets.contains_key(&digest) {
+            self.meshlets.insert(digest, hierarchy);
+            return;
+        }
+        while self.meshlet_order.len() >= MAX_MESHLET_HIERARCHIES {
+            let evicted = self.meshlet_order.remove(0);
+            self.meshlets.remove(&evicted);
+        }
+        self.meshlet_order.push(digest);
+        self.meshlets.insert(digest, hierarchy);
     }
 
     pub(crate) fn get_static_blas(&self, key: &StaticBlasKey) -> Option<&[Accel]> {

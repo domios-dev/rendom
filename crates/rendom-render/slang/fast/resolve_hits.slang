@@ -5,10 +5,12 @@
 #if MESHES
 #include "mesh.slang"
 StructuredBuffer<uint3> mesh_triangles;
+StructuredBuffer<uint3> lod_triangles;
 StructuredBuffer<float3> mesh_corners;
 StructuredBuffer<uint> mesh_normals;
 StructuredBuffer<uint> mesh_colours;
 static const uint NO_COLOURS = 0xffffffffu;
+static const uint LOD_SKIN_BIT = 0x80000000u;
 #if SKINS
 struct MeshSkin
 {
@@ -21,6 +23,7 @@ struct MeshPart { uint first; uint material; };
 StructuredBuffer<MeshSkin> mesh_skins;
 StructuredBuffer<MeshPart> mesh_parts;
 StructuredBuffer<Named> part_named;
+StructuredBuffer<uint> lod_parts;
 
 uint meshPartOf(uint row, uint triangle)
 {
@@ -42,10 +45,11 @@ static const uint NO_PATTERNS = 0xffffffffu;
 #endif
 #endif
 
-static const uint KIND_MESH  = 1u;
-static const uint KIND_BOX   = 2u;
-static const uint KIND_PLANE = 3u;
-static const uint EMPTY_VIS  = 0xffffffffu;
+static const uint KIND_MESH     = 1u;
+static const uint KIND_BOX      = 2u;
+static const uint KIND_PLANE    = 3u;
+static const uint KIND_MESH_LOD = 4u;
+static const uint EMPTY_VIS     = 0xffffffffu;
 
 // Standard Vulkan 4x MSAA sample locations within a pixel [0, 1]^2.
 static const float2 MSAA4[4] = {
@@ -130,11 +134,10 @@ float3 facingRay(float3 normal, float3 way)
     return away > 0.0 ? normalize(normal - away * way) : normal;
 }
 
-float3 meshColourAt(uint row, uint triangle, float2 shares)
+float3 meshColourFromTri(MeshRest m, uint3 tri, float2 shares)
 {
-    MeshRest m = meshOf(row);
     if (m.first_colour == NO_COLOURS) return float3(1.0);
-    uint3 corners = mesh_triangles[m.first_triangle + triangle] + m.first_colour;
+    uint3 corners = tri + m.first_colour;
     float3 share = float3(1.0 - shares.x - shares.y, shares);
     float3 colour = float3(0.0);
     [unroll]
@@ -148,12 +151,11 @@ float3 meshColourAt(uint row, uint triangle, float2 shares)
 }
 
 #if PATTERNS
-bool meshPatternAt(uint row, uint triangle, float2 shares, out float3 pattern)
+bool meshPatternFromTri(uint row, uint3 tri, float2 shares, out float3 pattern)
 {
     uint first = mesh_pattern_first[mesh_of[storedRow(row)] - 1];
     if (first == NO_PATTERNS) { pattern = float3(0.0); return false; }
-    MeshRest m = meshOf(row);
-    uint3 corners = mesh_triangles[m.first_triangle + triangle] + first;
+    uint3 corners = tri + first;
     float3 share = float3(1.0 - shares.x - shares.y, shares);
     pattern = share.x * mesh_patterns[corners.x] + share.y * mesh_patterns[corners.y] + share.z * mesh_patterns[corners.z];
     return true;
@@ -208,10 +210,11 @@ void reconstruct(uint2 vis, Ray ray, out Hit hit, out uint2 skin_out, out uint f
     float3 half_size = 0.5 * n.size;
 
 #if MESHES
-    if (kind == KIND_MESH)
+    if (kind == KIND_MESH || kind == KIND_MESH_LOD)
     {
+        bool is_lod = (kind == KIND_MESH_LOD);
         MeshRest m = meshOf(id);
-        uint3 tri = mesh_triangles[m.first_triangle + prim];
+        uint3 tri = is_lod ? lod_triangles[prim] : mesh_triangles[m.first_triangle + prim];
         uint3 cidx = tri + m.first_corner;
         float3 p0 = mesh_corners[cidx.x] * half_size;
         float3 p1 = mesh_corners[cidx.y] * half_size;
@@ -277,24 +280,28 @@ void reconstruct(uint2 vis, Ray ray, out Hit hit, out uint2 skin_out, out uint f
         hit.pattern_point = patternPoint(r, n, world_place);
 #if PATTERNS
         float3 baked_pat;
-        if (meshPatternAt(id, prim, shares, baked_pat))
+        if (meshPatternFromTri(id, tri, shares, baked_pat))
             hit.pattern_point = baked_pat;
 #endif
         hit.object = r.object;
         hit.piece = r.id;
         hit.pattern_offset = r.pattern_offset;
         hit.seed = r.seed;
-        hit.colour = r.colour * meshColourAt(id, prim, shares);
+        hit.colour = r.colour * meshColourFromTri(m, tri, shares);
         hit.row = id;
         hit.turn = turnAfter(n.turn, r.anchor_turn);
         uint2 qshares = uint2(saturate(shares) * 65535.0 + 0.5);
-        skin_out = uint2(prim, qshares.x | (qshares.y << 16u));
+        skin_out = uint2(is_lod ? (prim | LOD_SKIN_BIT) : prim, qshares.x | (qshares.y << 16u));
 
         Named nm;
         if (findNamed(hit.object, nm))
         {
 #if SKINS
-            if (nm.parts != 0u) nm = part_named[nm.parts - 1u + meshPartOf(id, prim)];
+            if (nm.parts != 0u)
+            {
+                uint part = is_lod ? lod_parts[prim] : meshPartOf(id, prim);
+                nm = part_named[nm.parts - 1u + part];
+            }
 #endif
             family_out = nm.family;
         }
@@ -365,10 +372,10 @@ uint sampleKey(uint2 vis)
     uint kind = vis.x >> 28u;
     uint id = vis.x & 0x0fffffffu;
 #if MESHES && SKINS
-    if (kind == KIND_MESH)
+    if (kind == KIND_MESH || kind == KIND_MESH_LOD)
     {
-        uint part = meshPartOf(id, vis.y);
-        return (id & 0x00ffffffu) | ((part & 0x0fu) << 24u) | (kind << 28u);
+        uint part = (kind == KIND_MESH_LOD) ? lod_parts[vis.y] : meshPartOf(id, vis.y);
+        return (id & 0x00ffffffu) | ((part & 0x0fu) << 24u) | (KIND_MESH << 28u);
     }
 #endif
     if (kind == KIND_BOX)

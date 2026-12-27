@@ -5,6 +5,9 @@
 #if MESHES
 #include "mesh_skin.slang"
 StructuredBuffer<Named> part_named;
+StructuredBuffer<uint3> lod_triangles;
+StructuredBuffer<uint> lod_parts;
+static const uint LOD_SKIN_BIT = 0x80000000u;
 #endif
 StructuredBuffer<Hit> hits;
 StructuredBuffer<Ray> rays;
@@ -100,6 +103,50 @@ void snow_over(inout Shown s, Hit h, float amount, float pixel)
     s.surface.glow *= 1.0 - lies;
 }
 
+#if MESHES && FAMILY == 7
+MeshUv meshUvLod(uint row, uint2 skin, float3 view, float pixel)
+{
+    MeshUv o = { float2(0.0), float2(0.0), float2(0.0) };
+    MeshSkin s = mesh_skins[mesh_of[storedRow(row)] - 1];
+    if (s.first_uv == NO_UV) return o;
+    MeshRest m = meshOf(row);
+    uint3 t = lod_triangles[skin.x & ~LOD_SKIN_BIT];
+    float2 shares = float2(uint2(skin.y, skin.y >> 16) & 0xffff) / 65535.0;
+    float2 a = mesh_uv[s.first_uv + t.x], to_b = mesh_uv[s.first_uv + t.y] - a, to_c = mesh_uv[s.first_uv + t.z] - a;
+    o.at = a + shares.x * to_b + shares.y * to_c;
+    float3 half_size = 0.5 * restOf(row).full_size, p = mesh_corners[m.first_corner + t.x] * half_size;
+    float3 b = mesh_corners[m.first_corner + t.y] * half_size - p, c = mesh_corners[m.first_corner + t.z] * half_size - p;
+    float3 n = cross(b, c);
+    float size2 = dot(n, n);
+    if (size2 <= 0.0) return o;
+    float3 up = n / sqrt(size2), aside = view - up * dot(up, view);
+    float facing = max(abs(dot(up, view)), 0.01), far = length(aside);
+    aside = far > 1e-4 ? aside / far : normalize(b);
+    float3 ways[2] = { aside * pixel / facing, cross(up, aside) * pixel };
+    float2 steps[2];
+    for (uint i = 0; i < 2; i++)
+        steps[i] = dot(cross(ways[i], c), n) / size2 * to_b + dot(cross(b, ways[i]), n) / size2 * to_c;
+    o.along = steps[0];
+    o.across = steps[1];
+    return o;
+}
+
+Surface meshSurfaceLod(Hit hit, uint2 skin_val, float3 view, float pixel)
+{
+    if (hit.row == NO_PIECE || !isMesh(hit.row)) return plainSurface(hit.colour, 0.6, hit.normal);
+    float3 eye = rotate(restOf(hit.row).anchor_turn, rotateBack(hit.turn, view));
+    MeshUv uv = meshUvLod(hit.row, skin_val, eye, pixel);
+    MeshSkin skin = mesh_skins[mesh_of[storedRow(hit.row)] - 1];
+    uint part = lod_parts[skin_val.x & ~LOD_SKIN_BIT];
+    MeshMaterial own = mesh_materials[mesh_parts[skin.first_part + part].material];
+    float3 rough = mesh_paint(own.roughs, uv);
+    Surface s = plainSurface(own.colour * mesh_paint(own.colours, uv) * hit.colour, clamp(own.roughness * rough.g, 0.03, 1.0), hit.normal);
+    s.metal = saturate(own.metal * rough.b);
+    s.glow = own.glow * mesh_paint(own.glows, uv);
+    return s;
+}
+#endif
+
 [shader("compute")] [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID)
 {
@@ -129,7 +176,12 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID)
     Named n;
 #if MESHES
     if (!find(hits[at].object, n)) return;
-    if (n.parts != 0) n = part_named[n.parts - 1 + meshPartOf(hits[at].row, skins[at].x)];
+    if (n.parts != 0)
+    {
+        uint sx = skins[at].x;
+        uint part = (sx & LOD_SKIN_BIT) != 0u ? lod_parts[sx & ~LOD_SKIN_BIT] : meshPartOf(hits[at].row, sx);
+        n = part_named[n.parts - 1 + part];
+    }
     if (n.family != want_family) return;
 #else
     if (!find(hits[at].object, n) || n.family != want_family) return;
@@ -172,8 +224,15 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID)
     s = shown_of(k, h.colour, 1.0);
 #elif FAMILY == 7
     Mesh look = mesh_looks[n.slot];
-    mesh_is_here(skins[at], view, flat_pixel);
-    s.surface = meshSurface(h);
+    if ((skins[at].x & LOD_SKIN_BIT) != 0u)
+    {
+        s.surface = meshSurfaceLod(h, skins[at], view, flat_pixel);
+    }
+    else
+    {
+        mesh_is_here(skins[at], view, flat_pixel);
+        s.surface = meshSurface(h);
+    }
     s.surface.colour = saturate(s.surface.colour * look.tint);
     s.surface.roughness = clamp(s.surface.roughness * look.roughness, 0.03, 1.0);
     s.surface.glow *= look.glow;

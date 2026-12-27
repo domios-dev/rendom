@@ -3,11 +3,16 @@
 use crate::cache::{GeometryCache, GeometryCacheStats, MeshesLayoutKey, StaticBlasKey};
 use crate::world::{World, refused};
 use bytemuck::{Pod, Zeroable};
+use rayon::prelude::*;
 use rendom_core::{Digest, Tick};
 use rendom_core::math::Vec3;
 use rendom_gpu::{Accel, Buffer, Device, Mesh as Triangles, Result};
-use rendom_mesh::{Beyond, BoneMatrix, Mesh, Picture, Skeleton};
+use rendom_mesh::{Beyond, BoneMatrix, Mesh, MeshletConfig, MeshletHierarchy, Picture, Skeleton};
 use std::sync::Arc;
+
+/// Minimum triangle count for a static non-skinned mesh to build a Cluster-LOD [`MeshletHierarchy`].
+/// Smaller meshes pay zero meshlet build time and draw directly from `mesh_triangles`.
+pub const MESHLET_MIN_TRIANGLES: usize = 16_384;
 
 /// The buffers of mesh.slang in rendom-core and of world.slang, in the order of [`Meshes::buffers`]. The passes that place instances read
 /// the first two.
@@ -261,6 +266,11 @@ pub(crate) struct Meshes {
     entries_skinned: Vec<bool>,
     /// Number of static compacted BLASes inside `shapes` (for cache reuse accounting).
     static_blas_count: usize,
+    /// Optional Cluster-LOD meshlet hierarchy per entry (populated for static single-moment meshes >= 16k tris
+    /// when `World::meshlets` is enabled for `Way::Fast`).
+    meshlets: Vec<Option<Arc<MeshletHierarchy>>>,
+    /// Number of non-empty meshlet hierarchies held by this bundle (for cache reuse accounting).
+    meshlet_count: usize,
 }
 
 /// A direction in two times 16 bits: folded onto an octahedron and that laid flat. No direction is off by more than
@@ -360,6 +370,7 @@ impl Meshes {
         }
         let layout_key = (all_have_keys && cache.is_some()).then_some(MeshesLayoutKey {
             groups: layout_groups,
+            meshlets: world.meshlets,
         });
         if let (Some(c), Some(key)) = (cache.as_deref_mut(), &layout_key)
             && let Some(bundle) = c.get_meshes_bundle(key)
@@ -368,6 +379,8 @@ impl Meshes {
                 blas_reused: bundle.static_blas_count,
                 blas_built: 0,
                 meshes_bundle_hit: true,
+                meshlets_reused: bundle.meshlet_count,
+                meshlets_built: 0,
             };
             return Ok(Some(bundle));
         }
@@ -650,6 +663,49 @@ impl Meshes {
                 total_bones,
             })
         };
+        // Lazily build and cache Cluster-LOD meshlet hierarchies for heavy static meshes when requested (Way::Fast).
+        let mut meshlets: Vec<Option<Arc<MeshletHierarchy>>> = vec![None; entries.len()];
+        let mut meshlets_reused = 0usize;
+        let mut meshlets_built = 0usize;
+        if world.meshlets {
+            let mut to_build: Vec<(usize, &Mesh, Option<Digest>)> = Vec::new();
+            for (idx, (mesh, key)) in entries.iter().zip(&entry_keys).enumerate() {
+                if mesh.skeleton.is_some()
+                    || mesh.moments.len() > 1
+                    || mesh.triangles.len() < MESHLET_MIN_TRIANGLES
+                {
+                    continue;
+                }
+                if let (Some(c), Some(digest)) = (cache.as_deref(), key)
+                    && let Some(cached) = c.get_meshlets(digest)
+                {
+                    meshlets[idx] = Some(cached);
+                    meshlets_reused += 1;
+                    continue;
+                }
+                to_build.push((idx, *mesh, *key));
+            }
+            let built_hierarchies: Vec<(usize, Option<Digest>, Arc<MeshletHierarchy>)> = if to_build.len() > 1 {
+                to_build
+                    .into_par_iter()
+                    .map(|(idx, mesh, key)| (idx, key, Arc::new(MeshletHierarchy::build(mesh, MeshletConfig::default()))))
+                    .collect()
+            } else {
+                to_build
+                    .into_iter()
+                    .map(|(idx, mesh, key)| (idx, key, Arc::new(MeshletHierarchy::build(mesh, MeshletConfig::default()))))
+                    .collect()
+            };
+            for (idx, key, hier) in built_hierarchies {
+                if let (Some(c), Some(digest)) = (cache.as_deref_mut(), key) {
+                    c.insert_meshlets(digest, hier.clone());
+                }
+                meshlets[idx] = Some(hier);
+                meshlets_built += 1;
+            }
+        }
+        let meshlet_count = meshlets.iter().filter(|h| h.is_some()).count();
+
         let built = Arc::new(Self {
             buffers: [
                 gpu.upload("mesh of each piece", &of)?,
@@ -671,12 +727,16 @@ impl Meshes {
             entries: entries.into_iter().map(std::ptr::from_ref).collect(),
             entry_keys,
             static_blas_count,
+            meshlets,
+            meshlet_count,
         });
         if let Some(c) = cache.as_deref_mut() {
             c.last_stats = GeometryCacheStats {
                 blas_reused,
                 blas_built,
                 meshes_bundle_hit: false,
+                meshlets_reused,
+                meshlets_built,
             };
             if let Some(key) = layout_key {
                 c.insert_meshes_bundle(key, built.clone());
@@ -755,6 +815,15 @@ impl Meshes {
         }
         let rest = self.last[idx];
         Some((rest.first_triangle, self.last_counts[idx], rest.first_corner))
+    }
+
+    /// Cached Cluster-LOD meshlet hierarchy for `row`, if `row` is a heavy static single-moment mesh.
+    pub fn meshlets_for_row(&self, row: u32) -> Option<Arc<MeshletHierarchy>> {
+        let entry = *self.of_cpu.get(row as usize)?;
+        if entry == 0 {
+            return None;
+        }
+        self.meshlets.get((entry - 1) as usize)?.clone()
     }
 
     /// The structure of one static mesh, matched by `key` when available.

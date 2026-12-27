@@ -1237,6 +1237,7 @@ name = "rendom-geometry"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "rayon",
  "rendom-core",
  "rendom-gpu",
  "rendom-graph",

@@ -2,7 +2,7 @@
 
 use crate::cache::{Cache, CacheStats};
 use crate::clay::{self, Clay};
-use crate::fast::{self, Fast};
+use crate::fast::{self, Fast, FastLodStats};
 use crate::frame::{Drawn, Full, FullStarted};
 use crate::pack_out::PictureOut;
 use crate::parts::{Film, Parts, World};
@@ -214,6 +214,22 @@ impl<'a> Renderer<'a> {
             Own::Full(own) => own.set_picture_out(mode),
             Own::Clay(own) => own.set_picture_out(mode),
             Own::Fast(own) => own.set_picture_out(mode),
+        }
+    }
+
+    /// Enables or disables Cluster-LOD meshlet rasterization on `Way::Fast` (for A/B pixel parity
+    /// and timing comparisons; defaults to `true` unless `RENDOM_FAST_LOD=0`).
+    pub fn set_meshlet_lod(&mut self, on: bool) {
+        if let Own::Fast(own) = &mut self.0 {
+            own.set_meshlet_lod(on);
+        }
+    }
+
+    /// Cluster-LOD selection and triangle-reduction diagnostics from the most recent `Way::Fast` frame.
+    pub fn fast_lod_stats(&self) -> Option<FastLodStats> {
+        match &self.0 {
+            Own::Fast(own) => Some(own.lod_stats()),
+            Own::Full(_) | Own::Clay(_) => None,
         }
     }
 
