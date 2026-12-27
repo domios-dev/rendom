@@ -9,11 +9,18 @@
 
 mod cut;
 mod file;
+pub mod meshlet;
 mod picture;
 mod skin;
 mod walk;
 
 pub use file::{Bytes, neighbours};
+pub use meshlet::{
+    ClusterBvhNode, ClusterGroupDesc, ClusterLodLevel, DrawIndexedIndirectCommand, MAX_MESHLET_TRIANGLES,
+    MAX_MESHLET_VERTICES, MeshTransform, MeshletBuffers, MeshletConfig, MeshletDesc, MeshletHierarchy,
+    MeshletSummary, MeshletVertex, PartMeshletRange, SelectOptions, SelectionResult, is_meshlet_backfacing,
+    projected_pixel_error,
+};
 pub use picture::Picture;
 pub use skin::{
     BoneMatrix, BoneNode, Channel, Clip, IDENTITY_BONE, Interpolation, Joint, Skeleton, SkinWeight, Skinned, Track,
