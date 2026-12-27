@@ -1365,6 +1365,7 @@ dependencies = [
  "png 0.17.16",
  "rayon",
  "rendom-core",
+ "serde",
  "serde_json",
  "tempfile",
  "zune-jpeg",

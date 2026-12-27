@@ -310,6 +310,9 @@ pub enum Build {
         /// Runtime inverse kinematics constraints solved on the mesh's skeleton after clip evaluation.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ik: Vec<IkTarget>,
+        /// Optional live skeletal animation retargeting from another rig's clip.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retarget: Option<RetargetSpec>,
         /// As for [`Build::Solid`].
         #[serde(default, skip_serializing_if = "no_columns")]
         extra: Table,
@@ -410,6 +413,19 @@ pub struct IkTarget {
     /// For `look_at`: bone local aim axis (default `[0, -1, 0]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aim_axis: Option<Vec3>,
+}
+
+/// Live skeletal animation retargeting configuration on a [`Build::Mesh`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetargetSpec {
+    /// Source `.glb` or `.gltf` holding the driving animation clips, relative to the scene file.
+    pub from: String,
+    /// Clip name in `from` to retarget onto this mesh's skeleton.
+    pub clip: String,
+    /// Optional retarget map JSON file produced by `rendom retarget map`, relative to the scene file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map: Option<String>,
 }
 
 /// How deep a flat sign is, in metres: it is seen from both sides and casts a shadow.

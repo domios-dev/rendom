@@ -1,0 +1,376 @@
+//! `rendom retarget map|clip`: map chains between two rigged `.glb` skeletons and bake retargeted clips.
+
+use crate::commands::shown;
+use crate::commands::words::{Words, tidy};
+use crate::table::{Action, Arg, Command, ErrorDoc, Example};
+use rendom_core::{Digest, Envelope, Error, Failure};
+use rendom_mesh::{Bytes, Mesh, RetargetMap, RetargetSession, bake_clip_to_glb};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::time::Instant;
+
+type Answer = Result<(Value, Vec<String>), Error>;
+
+const CLI: ErrorDoc = ErrorDoc {
+    code: "cli.usage",
+    failure: Failure::Usage,
+    when: "A word is missing, unknown or given twice.",
+};
+
+const NO_FILE: ErrorDoc = ErrorDoc {
+    code: "cli.no_file",
+    failure: Failure::NotFound,
+    when: "An input file cannot be read.",
+};
+
+const MESH_FILE: ErrorDoc = ErrorDoc {
+    code: "mesh.file",
+    failure: Failure::Refused,
+    when: "A .glb or .gltf file is missing, damaged or unsupported.",
+};
+
+const NO_SKELETON: ErrorDoc = ErrorDoc {
+    code: "retarget.no_skeleton",
+    failure: Failure::Refused,
+    when: "Source or target mesh has no skeleton.",
+};
+
+const UNKNOWN_BONE: ErrorDoc = ErrorDoc {
+    code: "retarget.unknown_bone",
+    failure: Failure::NotFound,
+    when: "Named bone missing from skeleton.",
+};
+
+const UNKNOWN_CLIP: ErrorDoc = ErrorDoc {
+    code: "retarget.unknown_clip",
+    failure: Failure::NotFound,
+    when: "Clip missing from source skeleton.",
+};
+
+const INVALID: ErrorDoc = ErrorDoc {
+    code: "retarget.invalid",
+    failure: Failure::Refused,
+    when: "Retarget map, override or .glb is invalid.",
+};
+
+pub const COMMANDS: &[Command] = &[
+    Command {
+        path: &["retarget", "map"],
+        topic: "meshes",
+        summary: "Map bone chains between two rigs.",
+        usage: "rendom retarget map SRC.glb TGT.glb --out MAP.json [--override FILE]",
+        args: &[
+            Arg {
+                name: "<src>",
+                value: "",
+                required: true,
+                unit: "path to source .glb/.gltf",
+                default: "none (required)",
+                about: "Source rigged mesh holding the animation clips.",
+            },
+            Arg {
+                name: "<tgt>",
+                value: "",
+                required: true,
+                unit: "path to target .glb/.gltf",
+                default: "none (required)",
+                about: "Target rigged mesh receiving the animation.",
+            },
+            Arg {
+                name: "--out",
+                value: "FILE",
+                required: true,
+                unit: "path to map JSON",
+                default: "none (required)",
+                about: "Where to write the retarget map JSON.",
+            },
+            Arg {
+                name: "--override",
+                value: "FILE",
+                required: false,
+                unit: "path to override JSON",
+                default: "none",
+                about: "Optional JSON forcing or renaming chains and IK settings.",
+            },
+        ],
+        example: Example {
+            command: "rendom retarget map meshes/src.glb meshes/tgt.glb --out maps/src_to_tgt.json",
+            needs_gpu: false,
+            expect: "data.chains, data.unmapped_source, data.unmapped_target, data.hip_height_ratio.",
+        },
+        errors: &[CLI, NO_FILE, MESH_FILE, NO_SKELETON, UNKNOWN_CLIP, UNKNOWN_BONE, INVALID],
+        next: "Bake a clip with `rendom retarget clip SRC.glb CLIP --to TGT.glb --map MAP.json --out OUT.glb`.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run(0, rest, map_cmd)),
+    },
+    Command {
+        path: &["retarget", "clip"],
+        topic: "meshes",
+        summary: "Bake a retargeted clip onto a .glb.",
+        usage: "rendom retarget clip SRC.glb CLIP --to TGT.glb --out OUT.glb [--map MAP.json] [--fps N] [--name NAME]",
+        args: &[
+            Arg {
+                name: "<src>",
+                value: "",
+                required: true,
+                unit: "path to source .glb/.gltf",
+                default: "none (required)",
+                about: "Source rigged mesh containing CLIP.",
+            },
+            Arg {
+                name: "<clip>",
+                value: "",
+                required: true,
+                unit: "clip name",
+                default: "none (required)",
+                about: "Animation clip name in SRC.glb.",
+            },
+            Arg {
+                name: "--to",
+                value: "FILE",
+                required: true,
+                unit: "path to target .glb",
+                default: "none (required)",
+                about: "Target rigged .glb whose mesh, skin and other clips are kept bit-identical.",
+            },
+            Arg {
+                name: "--out",
+                value: "FILE",
+                required: true,
+                unit: "path to output .glb",
+                default: "none (required)",
+                about: "Where to write the baked .glb.",
+            },
+            Arg {
+                name: "--map",
+                value: "FILE",
+                required: false,
+                unit: "path to map JSON",
+                default: "auto-mapped from bone names",
+                about: "Retarget map from `rendom retarget map`.",
+            },
+            Arg {
+                name: "--fps",
+                value: "N",
+                required: false,
+                unit: "frames per second",
+                default: "24",
+                about: "Bake sample rate in frames per second.",
+            },
+            Arg {
+                name: "--name",
+                value: "NAME",
+                required: false,
+                unit: "clip name",
+                default: "same as CLIP",
+                about: "Optional name for the baked clip inside OUT.glb.",
+            },
+        ],
+        example: Example {
+            command: "rendom retarget clip meshes/src.glb walk --to meshes/tgt.glb --out meshes/tgt_walk.glb --fps 24",
+            needs_gpu: false,
+            expect: "data.out, data.digest, data.frames, data.bake_ms, data.metrics.",
+        },
+        errors: &[
+            CLI,
+            NO_FILE,
+            MESH_FILE,
+            NO_SKELETON,
+            UNKNOWN_CLIP,
+            UNKNOWN_BONE,
+            INVALID,
+        ],
+        next: "Add the baked mesh with `rendom scene mesh add` or play live with `rendom scene retarget set`.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run(1, rest, clip_cmd)),
+    },
+];
+
+fn run(index: usize, rest: &[String], work: fn(&Words) -> Answer) -> Envelope {
+    let command = &COMMANDS[index];
+    match Words::read(command, rest) {
+        Ok(words) => words.envelope(command.name(), work(&words)),
+        Err(error) => Envelope {
+            command: command.name(),
+            result: Err(error),
+        },
+    }
+}
+
+fn read_skeleton(path: &Path, label: &str) -> Result<(Bytes, rendom_mesh::Skeleton), Error> {
+    let bytes = Bytes::read(path)?;
+    let mesh = Mesh::of(&bytes)?;
+    let skel = mesh.skeleton.ok_or_else(|| {
+        Error::new(
+            Failure::Refused,
+            "retarget.no_skeleton",
+            format!("{label} mesh \"{}\" has no skeleton", shown(path)),
+            "use a rigged .glb/.gltf mesh with a skin",
+        )
+    })?;
+    Ok((bytes, skel))
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            Error::new(
+                Failure::Engine,
+                "cli.no_file",
+                format!("cannot create directory {}: {e}", shown(parent)),
+                "check write permissions for --out",
+            )
+        })?;
+    }
+    let tmp = path.with_extension(format!(
+        "{}.tmp.{}",
+        path.extension().and_then(|e| e.to_str()).unwrap_or("out"),
+        std::process::id()
+    ));
+    std::fs::write(&tmp, bytes).map_err(|e| {
+        Error::new(
+            Failure::Engine,
+            "cli.no_file",
+            format!("cannot write {}: {e}", shown(path)),
+            "check disk space and write permissions",
+        )
+    })?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Error::new(
+            Failure::Engine,
+            "cli.no_file",
+            format!("cannot replace {}: {e}", shown(path)),
+            "close any process holding the output file open",
+        ));
+    }
+    Ok(())
+}
+
+fn map_cmd(words: &Words) -> Answer {
+    let [src_str, tgt_str] = words.exactly("SRC.glb TGT.glb")?;
+    let out_str = words
+        .get("--out")
+        .ok_or_else(|| words.wrong("missing required --out MAP.json"))?;
+
+    let src_path = Path::new(src_str);
+    let tgt_path = Path::new(tgt_str);
+    let out_path = Path::new(out_str);
+
+    let (_, src_skel) = read_skeleton(src_path, "source")?;
+    let (_, tgt_skel) = read_skeleton(tgt_path, "target")?;
+
+    let override_cfg = match words.get("--override") {
+        Some(ov_str) => {
+            let text = crate::commands::read_text(Path::new(ov_str), words.usage)?;
+            Some(RetargetMap::parse_override(&text)?)
+        }
+        None => None,
+    };
+
+    let map = RetargetMap::build(&src_skel, &tgt_skel, override_cfg.as_ref())?;
+    let mut text = serde_json::to_string_pretty(&map).expect("RetargetMap serializes");
+    text.push('\n');
+    write_atomic(out_path, text.as_bytes())?;
+
+    let data = json!({
+        "out": shown(out_path),
+        "source": shown(src_path),
+        "target": shown(tgt_path),
+        "source_bones": src_skel.bone_names().len(),
+        "target_bones": tgt_skel.bone_names().len(),
+        "source_canonical": map.source_canonical,
+        "target_canonical": map.target_canonical,
+        "source_hip_height": map.source_hip_height,
+        "target_hip_height": map.target_hip_height,
+        "hip_height_ratio": map.hip_height_ratio,
+        "chains": map.chains,
+        "unmapped_source": map.unmapped_source,
+        "unmapped_target": map.unmapped_target,
+        "ik": map.ik,
+    });
+    let next = vec![format!(
+        "rendom retarget clip {} CLIP --to {} --map {} --out OUT.glb",
+        shown(src_path),
+        shown(tgt_path),
+        shown(out_path)
+    )];
+    Ok((tidy(data), next))
+}
+
+fn clip_cmd(words: &Words) -> Answer {
+    let [src_str, clip_name] = words.exactly("SRC.glb CLIP")?;
+    let to_str = words
+        .get("--to")
+        .ok_or_else(|| words.wrong("missing required --to TGT.glb"))?;
+    let out_str = words
+        .get("--out")
+        .ok_or_else(|| words.wrong("missing required --out OUT.glb"))?;
+    let fps = words.number::<f32>("--fps")?.unwrap_or(24.0);
+    if !fps.is_finite() || fps <= 0.0 || fps > 480.0 {
+        return Err(words.wrong(format!("--fps {fps}: expected a number in (0, 480]")));
+    }
+    let out_clip_name = words.get("--name");
+
+    let src_path = Path::new(src_str);
+    let tgt_path = Path::new(to_str);
+    let out_path = Path::new(out_str);
+
+    let start = Instant::now();
+    let (_, src_skel) = read_skeleton(src_path, "source")?;
+    let (tgt_bytes, tgt_skel) = read_skeleton(tgt_path, "target")?;
+
+    let map = match words.get("--map") {
+        Some(map_str) => {
+            let text = crate::commands::read_text(Path::new(map_str), words.usage)?;
+            RetargetMap::from_json(&text)?
+        }
+        None => RetargetMap::build(&src_skel, &tgt_skel, None)?,
+    };
+
+    let clip_idx = src_skel.clip_index(clip_name).ok_or_else(|| {
+        let available: Vec<&str> = src_skel.clips.iter().map(|c| c.name.as_str()).collect();
+        Error::new(
+            Failure::NotFound,
+            "retarget.unknown_clip",
+            format!(
+                "source \"{}\" has no clip \"{clip_name}\"; available: {}",
+                shown(src_path),
+                if available.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    available.join(", ")
+                }
+            ),
+            "pick one of the available clips listed above",
+        )
+    })?;
+
+    let session = RetargetSession::new(src_skel, tgt_skel, &map, clip_idx)?;
+    let out_glb = bake_clip_to_glb(&session, &tgt_bytes.file, fps, out_clip_name)?;
+    let bake_ms = start.elapsed().as_secs_f64() * 1e3;
+    let metrics = session.measure(&map, fps);
+    let digest = Digest::of(&out_glb);
+    write_atomic(out_path, &out_glb)?;
+
+    let data = json!({
+        "out": shown(out_path),
+        "digest": digest,
+        "source": shown(src_path),
+        "target": shown(tgt_path),
+        "clip": out_clip_name.unwrap_or_else(|| session.clip_name()),
+        "source_clip": session.clip_name(),
+        "duration": session.duration(),
+        "fps": fps,
+        "frames": metrics.frames,
+        "bake_ms": (bake_ms * 100.0).round() / 100.0,
+        "metrics": metrics,
+        "unmapped_source": map.unmapped_source,
+        "unmapped_target": map.unmapped_target,
+    });
+    let next = vec![format!(
+        "rendom scene mesh add actor {} on=ground --by NAME",
+        shown(out_path)
+    )];
+    Ok((tidy(data), next))
+}

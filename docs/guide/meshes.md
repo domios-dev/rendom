@@ -30,6 +30,9 @@ rendom frame --at 0f
 Up and front of the file are turned to those of the scene. Many of one kind are copies: write the mesh as the only thing of one of `models`, and an object of `copies` that names it (`rendom guide tables`); its triangles are stored once. A shader of yours (`rendom guide shaders`) starts from the file with `Surface s = meshSurface(hit);` and finds its place in the pictures with `meshUv(hit).at`. Leaves cut out of cards by a picture work, near and far. A film of forms, one mesh for each moment, needs `asset.extras.rendom.ticks` in the file. Skeletons and their bone animations move on the card by time; optional tracks `<object>.pace`, `<object>.phase` (cycles), `<object>.time` (seconds) and `<object>.clip` drive each object independently without duplicating triangles. Shape keys and non-skeleton animations stay at rest.
 Runtime IK (`build.ik`: `two_bone`, `fabrik`, `look_at`, managed with `rendom scene ik`) solves in world or local space across full and fast renderers with zero shader recompiles.
 Animate IK targets, poles, and blend weights with `rendom scene ik pin` or spline tracks `<object>.ik.<name>.{x,y,z,weight,pole.x,pole.y,pole.z}`.
+Retargeting shares clips across rigs of different proportions and bone counts: build a chain map with `rendom retarget map SRC.glb TGT.glb --out map.json` (optional `--override FILE`; lists unmapped bones), bake a `.glb` with `rendom retarget clip SRC.glb CLIP --to TGT.glb --map map.json --out OUT.glb --fps 24`, or play live with `rendom scene retarget set OBJ from=SRC.glb clip=CLIP map=map.json --by anna` (`fast` and `final`, zero shader recompiles; inspect with `show`, clear with `rm`).
+
+For an in-place walk, an override such as `{"ik":{"source_velocity":[0,0.9]}}` restores ground travel in engine XY metres per second over one clip. `"plant_lock":false` leaves leg IK enabled and allows the foot goal to move during stance.
 
 ## Picture
 

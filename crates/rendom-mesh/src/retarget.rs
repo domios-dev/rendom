@@ -1,0 +1,2598 @@
+//! UE-style skeletal animation retargeting across rigs of different proportions and bone counts.
+//!
+//! All internal math operates in `f64` in engine axes (`+X` right, `-Y` front / `+Y` character forward,
+//! `+Z` up) and reuses [`crate::ik`] solvers directly for foot locking and optional hand contact targets.
+
+use crate::ik::{
+    DEFAULT_FABRIK_ITERATIONS, DEFAULT_FABRIK_TOLERANCE, DEFAULT_LOOK_AT_AIM_AXIS,
+    DEFAULT_LOOK_AT_MAX_ANGLE_DEG, IkKind, ResolvedIk, nearest_bones,
+};
+use crate::skin::{
+    BoneMatrix, Mat4d, ONE_D, Skeleton, bone_to_mat4d, mat4d_to_bone, mul_d, quat_to_gltf,
+    trs_to_mat4d, vec_to_gltf,
+};
+use rendom_core::math::{Turn, Vec3};
+use rendom_core::{Error, Failure};
+use serde::{Deserialize, Serialize};
+use serde_json::value::{RawValue, to_raw_value};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Schema identifier for serialized retarget map JSON files.
+pub const RETARGET_MAP_SCHEMA: &str = "rendom.retarget/1";
+
+/// Canonical 17-chain humanoid skeleton layout (shared-motion bone names in parent-to-child order).
+pub const CANONICAL_CHAINS: &[(&str, &[&str])] = &[
+    ("root", &["root"]),
+    ("spine", &["pelvis", "spine_mid", "chest"]),
+    ("neck_head", &["neck", "head"]),
+    ("arm_L", &["clavicle_L", "upper_arm_L", "forearm_L", "hand_L"]),
+    ("leg_L", &["thigh_L", "shin_L", "foot_L", "toe_L"]),
+    ("thumb_L", &["thumb_01_L", "thumb_02_L", "thumb_03_L"]),
+    ("index_L", &["index_01_L", "index_02_L", "index_03_L"]),
+    ("middle_L", &["middle_01_L", "middle_02_L", "middle_03_L"]),
+    ("ring_L", &["ring_01_L", "ring_02_L", "ring_03_L"]),
+    ("pinky_L", &["pinky_01_L", "pinky_02_L", "pinky_03_L"]),
+    ("arm_R", &["clavicle_R", "upper_arm_R", "forearm_R", "hand_R"]),
+    ("leg_R", &["thigh_R", "shin_R", "foot_R", "toe_R"]),
+    ("thumb_R", &["thumb_01_R", "thumb_02_R", "thumb_03_R"]),
+    ("index_R", &["index_01_R", "index_02_R", "index_03_R"]),
+    ("middle_R", &["middle_01_R", "middle_02_R", "middle_03_R"]),
+    ("ring_R", &["ring_01_R", "ring_02_R", "ring_03_R"]),
+    ("pinky_R", &["pinky_01_R", "pinky_02_R", "pinky_03_R"]),
+];
+
+/// Default foot plant speed threshold (m/s in source rig space).
+pub const DEFAULT_PLANT_SPEED: f32 = 0.15;
+/// Default foot plant height tolerance above rest/ground ankle height (m in source rig space).
+pub const DEFAULT_PLANT_HEIGHT: f32 = 0.04;
+/// Default blend window (seconds) smoothly easing into/out of foot plant locks.
+const PLANT_BLEND_SECONDS: f32 = 0.06;
+/// Pre-analysis sample rate (Hz) for deterministic foot plant interval detection.
+const PLANT_SAMPLE_HZ: f32 = 60.0;
+
+/// Optional hand IK goal mode.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandIkMode {
+    /// Pure FK retargeted arm (no hand position IK override).
+    #[default]
+    None,
+    /// Drive the target hand toward the source hand's world position scaled by the hip-height ratio.
+    SourceScaled,
+    /// Drive the target hand toward an explicit contact point in skeleton local space (engine axes).
+    World(Vec3),
+}
+
+/// Which IK solver to use when a hand contact goal is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandSolver {
+    /// Two-bone analytic IK on `[upper, lower, hand]` (or FABRIK when a 4+ bone chain is requested).
+    #[default]
+    Auto,
+    /// Analytic two-bone IK via [`crate::ik::IkKind::TwoBone`].
+    TwoBone,
+    /// Iterative FABRIK via [`crate::ik::IkKind::Fabrik`].
+    Fabrik,
+}
+
+/// Per-hand IK settings.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandIkConfig {
+    #[serde(default)]
+    pub left: HandIkMode,
+    #[serde(default)]
+    pub right: HandIkMode,
+    #[serde(default)]
+    pub solver: HandSolver,
+}
+
+/// Retarget IK goal configuration (stored in [`RetargetMap`] and customizable via override JSON).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetargetIkConfig {
+    /// Enable analytic two-bone IK on paired legs (default `true`).
+    #[serde(default = "default_true")]
+    pub feet: bool,
+    /// Lock ground-space foot plants when foot IK is enabled (default `true`).
+    #[serde(default = "default_true")]
+    pub plant_lock: bool,
+    /// Ground travel to restore to an in-place source clip, in engine XY meters per second.
+    #[serde(default)]
+    pub source_velocity: [f32; 2],
+    /// Source foot speed threshold (m/s) below which a low foot is considered planted.
+    #[serde(default = "default_plant_speed")]
+    pub plant_speed: f32,
+    /// Height above source ankle rest/ground height (m) within which a slow foot is planted.
+    #[serde(default = "default_plant_height")]
+    pub plant_height: f32,
+    /// Optional hand contact IK settings.
+    #[serde(default)]
+    pub hands: HandIkConfig,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_plant_speed() -> f32 {
+    DEFAULT_PLANT_SPEED
+}
+
+fn default_plant_height() -> f32 {
+    DEFAULT_PLANT_HEIGHT
+}
+
+impl Default for RetargetIkConfig {
+    fn default() -> Self {
+        Self {
+            feet: true,
+            plant_lock: true,
+            source_velocity: [0.0; 2],
+            plant_speed: DEFAULT_PLANT_SPEED,
+            plant_height: DEFAULT_PLANT_HEIGHT,
+            hands: HandIkConfig::default(),
+        }
+    }
+}
+
+/// Optional JSON override file passed to `rendom retarget map --override FILE`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetargetOverride {
+    /// Force or replace bone lists for source chains (empty list deletes the chain).
+    #[serde(default)]
+    pub source_chains: BTreeMap<String, Vec<String>>,
+    /// Force or replace bone lists for target chains (empty list deletes the chain).
+    #[serde(default)]
+    pub target_chains: BTreeMap<String, Vec<String>>,
+    /// Rename detected chains (`old_name -> new_name`) on both skeletons.
+    #[serde(default)]
+    pub rename_chains: BTreeMap<String, String>,
+    /// Override IK goal parameters (foot plant lock & optional hand contact targets).
+    #[serde(default)]
+    pub ik: Option<RetargetIkConfig>,
+}
+
+/// Per-target-bone rest alignment quaternion `[x, y, z, w]` in engine world space and angle in degrees.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RestOffset {
+    pub bone: String,
+    pub rotation: Turn,
+    pub angle_deg: f32,
+}
+
+/// One paired chain between source and target skeletons.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChainMapping {
+    pub name: String,
+    pub source: Vec<String>,
+    pub target: Vec<String>,
+    /// Per-target-bone world-space rest alignment quaternion aligning target rest pose to source rest pose.
+    pub rest_offsets: Vec<RestOffset>,
+}
+
+/// Complete serialized skeleton retarget map produced by `rendom retarget map`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RetargetMap {
+    pub schema: String,
+    pub source_canonical: bool,
+    pub target_canonical: bool,
+    pub source_root: Option<String>,
+    pub target_root: Option<String>,
+    pub source_pelvis: Option<String>,
+    pub target_pelvis: Option<String>,
+    pub source_hip_height: f32,
+    pub target_hip_height: f32,
+    pub hip_height_ratio: f32,
+    pub chains: Vec<ChainMapping>,
+    pub unmapped_source: Vec<String>,
+    pub unmapped_target: Vec<String>,
+    #[serde(default)]
+    pub ik: RetargetIkConfig,
+}
+
+/// Quantitative quality metrics for one retargeted clip.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RetargetMetrics {
+    pub frames: usize,
+    pub planted_frames_l: usize,
+    pub planted_frames_r: usize,
+    pub foot_skate_l_max_mm: f32,
+    pub foot_skate_l_mean_mm: f32,
+    pub foot_skate_r_max_mm: f32,
+    pub foot_skate_r_mean_mm: f32,
+    pub foot_release_l_max_mm: Option<f32>,
+    pub foot_release_r_max_mm: Option<f32>,
+    pub hand_error_l_max_mm: Option<f32>,
+    pub hand_error_l_mean_mm: Option<f32>,
+    pub hand_l_unreachable_frames: usize,
+    pub hand_error_r_max_mm: Option<f32>,
+    pub hand_error_r_mean_mm: Option<f32>,
+    pub hand_r_unreachable_frames: usize,
+    pub unmapped_source_count: usize,
+    pub unmapped_target_count: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Double-precision linear algebra helpers (self-contained, NaN-safe)
+// ---------------------------------------------------------------------------
+
+type V3 = [f64; 3];
+type Q4 = [f64; 4]; // [x, y, z, w]
+
+const Q_ID: Q4 = [0.0, 0.0, 0.0, 1.0];
+
+#[inline]
+fn v_add(a: V3, b: V3) -> V3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[inline]
+fn v_sub(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn v_scale(a: V3, s: f64) -> V3 {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+#[inline]
+fn v_dot(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn v_cross(a: V3, b: V3) -> V3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn v_len(a: V3) -> f64 {
+    v_dot(a, a).sqrt()
+}
+
+#[inline]
+fn v_norm(a: V3) -> Option<V3> {
+    let l = v_len(a);
+    if l > 1e-12 && l.is_finite() {
+        Some(v_scale(a, 1.0 / l))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn pos_of(m: &Mat4d) -> V3 {
+    [m[3][0], m[3][1], m[3][2]]
+}
+
+fn any_perp(u: V3) -> V3 {
+    let hint = if u[1].abs() < 0.9 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let p = v_sub(hint, v_scale(u, v_dot(hint, u)));
+    v_norm(p).unwrap_or([1.0, 0.0, 0.0])
+}
+
+fn q_norm(q: Q4) -> Q4 {
+    let l = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if l > 1e-15 && l.is_finite() {
+        [q[0] / l, q[1] / l, q[2] / l, q[3] / l]
+    } else {
+        Q_ID
+    }
+}
+
+fn q_inv(q: Q4) -> Q4 {
+    let q = q_norm(q);
+    [-q[0], -q[1], -q[2], q[3]]
+}
+
+fn q_mul(a: Q4, b: Q4) -> Q4 {
+    let [ax, ay, az, aw] = a;
+    let [bx, by, bz, bw] = b;
+    q_norm([
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ])
+}
+
+fn q_rot(q: Q4, v: V3) -> V3 {
+    let axis = [q[0], q[1], q[2]];
+    let t = v_scale(v_cross(axis, v), 2.0);
+    v_add(v_add(v, v_scale(t, q[3])), v_cross(axis, t))
+}
+
+fn q_from_two_vecs(from: V3, to: V3) -> Q4 {
+    let (Some(u), Some(v)) = (v_norm(from), v_norm(to)) else {
+        return Q_ID;
+    };
+    let d = v_dot(u, v).clamp(-1.0, 1.0);
+    if d > 1.0 - 1e-12 {
+        return Q_ID;
+    }
+    if d < -1.0 + 1e-12 {
+        let axis = any_perp(u);
+        return [axis[0], axis[1], axis[2], 0.0];
+    }
+    let c = v_cross(u, v);
+    q_norm([c[0], c[1], c[2], 1.0 + d])
+}
+
+fn q_slerp(a: Q4, b: Q4, t: f64) -> Q4 {
+    let t = t.clamp(0.0, 1.0);
+    let mut cos = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    let sign = if cos < 0.0 {
+        cos = -cos;
+        -1.0
+    } else {
+        1.0
+    };
+    cos = cos.clamp(-1.0, 1.0);
+    let (wa, wb) = if cos > 0.999999 {
+        (1.0 - t, t)
+    } else {
+        let angle = cos.acos();
+        let sin_a = angle.sin();
+        if sin_a.abs() < 1e-12 {
+            (1.0 - t, t)
+        } else {
+            (((1.0 - t) * angle).sin() / sin_a, (t * angle).sin() / sin_a)
+        }
+    };
+    q_norm([
+        a[0] * wa + b[0] * wb * sign,
+        a[1] * wa + b[1] * wb * sign,
+        a[2] * wa + b[2] * wb * sign,
+        a[3] * wa + b[3] * wb * sign,
+    ])
+}
+
+fn q_angle_deg(q: Q4) -> f32 {
+    let q = q_norm(q);
+    let w = q[3].abs().clamp(-1.0, 1.0);
+    (2.0 * w.acos()).to_degrees() as f32
+}
+
+fn q_to_turn(q: Q4) -> Turn {
+    let q = q_norm(q);
+    let q = if q[3] < 0.0 {
+        [-q[0], -q[1], -q[2], -q[3]]
+    } else {
+        q
+    };
+    [q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32]
+}
+
+fn turn_to_q(t: Turn) -> Q4 {
+    q_norm([f64::from(t[0]), f64::from(t[1]), f64::from(t[2]), f64::from(t[3])])
+}
+
+fn mat3_to_q(m: &[[f64; 3]; 3]) -> Q4 {
+    let m00 = m[0][0];
+    let m01 = m[1][0];
+    let m02 = m[2][0];
+    let m10 = m[0][1];
+    let m11 = m[1][1];
+    let m12 = m[2][1];
+    let m20 = m[0][2];
+    let m21 = m[1][2];
+    let m22 = m[2][2];
+    let trace = m00 + m11 + m22;
+    let q = if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        [(m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s]
+    } else if m00 > m11 && m00 > m22 {
+        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
+        [0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s]
+    } else if m11 > m22 {
+        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
+        [(m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s]
+    } else {
+        let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
+        [(m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s]
+    };
+    q_norm(q)
+}
+
+/// Extracts pure orthonormal rotation quaternion from a `Mat4d` (handling non-unit scale safely).
+fn world_rot(m: &Mat4d) -> Q4 {
+    let c0 = [m[0][0], m[0][1], m[0][2]];
+    let c1 = [m[1][0], m[1][1], m[1][2]];
+    let c2 = [m[2][0], m[2][1], m[2][2]];
+    let x = v_norm(c0).unwrap_or([1.0, 0.0, 0.0]);
+    let y_raw = v_sub(c1, v_scale(x, v_dot(c1, x)));
+    let y = v_norm(y_raw).unwrap_or_else(|| any_perp(x));
+    let mut z = v_cross(x, y);
+    if v_dot(z, c2) < 0.0 {
+        z = v_scale(z, -1.0);
+    }
+    mat3_to_q(&[x, y, z])
+}
+
+/// Decomposes a local `Mat4d` into `(translation, rotation, scale)` in engine axes.
+fn decompose_trs(m: &Mat4d) -> (Vec3, Turn, Vec3) {
+    let t = [m[3][0] as f32, m[3][1] as f32, m[3][2] as f32];
+    let c0 = [m[0][0], m[0][1], m[0][2]];
+    let c1 = [m[1][0], m[1][1], m[1][2]];
+    let c2 = [m[2][0], m[2][1], m[2][2]];
+    let sx = v_len(c0);
+    let sy = v_len(c1);
+    let mut sz = v_len(c2);
+    let det = v_dot(c0, v_cross(c1, c2));
+    if det < 0.0 {
+        sz = -sz;
+    }
+    let rx = if sx > 1e-12 { v_scale(c0, 1.0 / sx) } else { [1.0, 0.0, 0.0] };
+    let ry = if sy > 1e-12 { v_scale(c1, 1.0 / sy) } else { [0.0, 1.0, 0.0] };
+    let rz = if sz.abs() > 1e-12 { v_scale(c2, 1.0 / sz) } else { [0.0, 0.0, 1.0] };
+    let q = mat3_to_q(&[rx, ry, rz]);
+    (t, q_to_turn(q), [sx as f32, sy as f32, sz as f32])
+}
+
+fn eval_worlds_from_locals(skel: &Skeleton, locals: &[Mat4d]) -> Vec<Mat4d> {
+    let mut worlds = vec![ONE_D; skel.nodes.len()];
+    for (i, node) in skel.nodes.iter().enumerate() {
+        worlds[i] = match node.parent {
+            Some(p) => mul_d(&worlds[p as usize], &locals[i]),
+            None => locals[i],
+        };
+    }
+    worlds
+}
+
+fn recompute_worlds_from(skel: &Skeleton, locals: &[Mat4d], worlds: &mut [Mat4d], start: usize) {
+    for i in start..skel.nodes.len() {
+        worlds[i] = match skel.nodes[i].parent {
+            Some(p) => mul_d(&worlds[p as usize], &locals[i]),
+            None => locals[i],
+        };
+    }
+}
+
+fn inv_rigid_pos(parent_w: &Mat4d, world_pos: V3) -> V3 {
+    // Handles scale + rotation cleanly for parent world -> local translation.
+    let rel = v_sub(world_pos, pos_of(parent_w));
+    let c0 = [parent_w[0][0], parent_w[0][1], parent_w[0][2]];
+    let c1 = [parent_w[1][0], parent_w[1][1], parent_w[1][2]];
+    let c2 = [parent_w[2][0], parent_w[2][1], parent_w[2][2]];
+    let d0 = v_dot(c0, c0);
+    let d1 = v_dot(c1, c1);
+    let d2 = v_dot(c2, c2);
+    [
+        if d0 > 1e-12 { v_dot(c0, rel) / d0 } else { rel[0] },
+        if d1 > 1e-12 { v_dot(c1, rel) / d1 } else { rel[1] },
+        if d2 > 1e-12 { v_dot(c2, rel) / d2 } else { rel[2] },
+    ]
+}
+
+fn node_depth(skel: &Skeleton, idx: usize) -> usize {
+    let mut d = 0usize;
+    let mut cur = idx;
+    while let Some(p) = skel.nodes[cur].parent {
+        d += 1;
+        cur = p as usize;
+        if d > skel.nodes.len() {
+            break;
+        }
+    }
+    d
+}
+
+fn find_node(skel: &Skeleton, name: &str) -> Option<usize> {
+    if let Some(j) = skel.joints.iter().find(|j| j.name == name) {
+        return Some(j.node as usize);
+    }
+    if let Some(i) = skel.nodes.iter().position(|n| n.name == name) {
+        return Some(i);
+    }
+    if let Some(j) = skel.joints.iter().find(|j| j.name.eq_ignore_ascii_case(name)) {
+        return Some(j.node as usize);
+    }
+    skel.nodes.iter().position(|n| n.name.eq_ignore_ascii_case(name))
+}
+
+fn require_node(skel: &Skeleton, name: &str, side_label: &str) -> Result<usize, Error> {
+    if let Some(idx) = find_node(skel, name) {
+        return Ok(idx);
+    }
+    let available = skel.bone_names();
+    let near = nearest_bones(name, &available, 4);
+    let hint = if near.is_empty() {
+        format!("inspect {side_label} bones with `rendom scene ik show`")
+    } else {
+        format!("nearest {side_label} bones: {}", near.join(", "))
+    };
+    Err(Error::new(
+        Failure::NotFound,
+        "retarget.unknown_bone",
+        format!("unknown {side_label} bone \"{name}\""),
+        hint,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Bone name classification & canonical contract detection
+// ---------------------------------------------------------------------------
+
+/// Returns `true` if `skel` contains every bone of the canonical 17-chain humanoid layout.
+pub fn matches_canonical_contract(skel: &Skeleton) -> bool {
+    let names: BTreeSet<&str> = skel
+        .joints
+        .iter()
+        .map(|j| j.name.as_str())
+        .chain(skel.nodes.iter().map(|n| n.name.as_str()))
+        .collect();
+    CANONICAL_CHAINS
+        .iter()
+        .all(|(_, bones)| bones.iter().all(|b| names.contains(b)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Left,
+    Right,
+    Center,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ArmSlot {
+    Clavicle = 0,
+    Upper = 1,
+    Lower = 2,
+    Hand = 3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LegSlot {
+    Thigh = 0,
+    Shin = 1,
+    Foot = 2,
+    Toe = 3,
+}
+
+fn tokenize_bone(raw: &str) -> Vec<String> {
+    let mut s = raw.trim();
+    // Strip common rig namespace prefixes (never strip `sk_` so skirt/cloth bones stay unmapped).
+    for prefix in [
+        "mixamorig:",
+        "mixamorig_",
+        "mixamorig1:",
+        "mixamorig2:",
+        "bip01_",
+        "bip001_",
+        "valvebiped_",
+        "cc_base_",
+        "def-",
+        "def_",
+        "org-",
+        "mch-",
+        "jnt_",
+        "bn_",
+        "bone_",
+        "rig_",
+    ] {
+        if s.len() > prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            s = &s[prefix.len()..];
+            break;
+        }
+    }
+    // Split on delimiters AND camelCase / digit boundaries.
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = s.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if matches!(c, '_' | '-' | '.' | ':' | '/' | ' ') {
+            if !cur.is_empty() {
+                tokens.push(cur.to_ascii_lowercase());
+                cur.clear();
+            }
+            continue;
+        }
+        let split_camel = !cur.is_empty()
+            && c.is_ascii_uppercase()
+            && chars
+                .get(i.wrapping_sub(1))
+                .is_some_and(|p| p.is_ascii_lowercase() || p.is_ascii_digit());
+        if split_camel {
+            tokens.push(cur.to_ascii_lowercase());
+            cur.clear();
+        }
+        cur.push(c);
+    }
+    if !cur.is_empty() {
+        tokens.push(cur.to_ascii_lowercase());
+    }
+    tokens
+}
+
+fn detect_side(tokens: &[String]) -> (Side, Vec<String>) {
+    let mut side = Side::Center;
+    let mut rest = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        match tok.as_str() {
+            "l" | "left" | "lt" => side = Side::Left,
+            "r" | "right" | "rt" => side = Side::Right,
+            _ => rest.push(tok.clone()),
+        }
+    }
+    // Handle merged suffixes/prefixes like `leftarm`, `rightupleg`, `lhand`, `rfoot`.
+    if side == Side::Center && rest.len() == 1 {
+        let one = &rest[0];
+        if let Some(tail) = one.strip_prefix("left")
+            && !tail.is_empty()
+        {
+            return (Side::Left, vec![tail.to_owned()]);
+        }
+        if let Some(tail) = one.strip_prefix("right")
+            && !tail.is_empty()
+        {
+            return (Side::Right, vec![tail.to_owned()]);
+        }
+    }
+    (side, rest)
+}
+
+fn classify_arm_slot(name: &str) -> Option<ArmSlot> {
+    let tokens = tokenize_bone(name);
+    let (_, rest) = detect_side(&tokens);
+    let joined = rest.join("");
+    let no_digits: String = joined.chars().filter(|c| !c.is_ascii_digit()).collect();
+    if matches!(no_digits.as_str(), "clavicle" | "collar" | "shoulder" | "clav") {
+        return Some(ArmSlot::Clavicle);
+    }
+    if matches!(
+        no_digits.as_str(),
+        "upperarm" | "uarm" | "uparm" | "arm" | "bicep" | "humerus" | "armupper"
+    ) {
+        return Some(ArmSlot::Upper);
+    }
+    if matches!(
+        no_digits.as_str(),
+        "forearm" | "farm" | "lowerarm" | "lowarm" | "loarm" | "elbow" | "ulna" | "radius" | "armlower"
+    ) {
+        return Some(ArmSlot::Lower);
+    }
+    if matches!(no_digits.as_str(), "hand" | "wrist" | "palm") {
+        return Some(ArmSlot::Hand);
+    }
+    None
+}
+
+fn classify_leg_slot(name: &str) -> Option<LegSlot> {
+    let tokens = tokenize_bone(name);
+    let (_, rest) = detect_side(&tokens);
+    let joined = rest.join("");
+    let no_digits: String = joined.chars().filter(|c| !c.is_ascii_digit()).collect();
+    if matches!(
+        no_digits.as_str(),
+        "thigh" | "upleg" | "upperleg" | "uleg" | "femur" | "legupper"
+    ) {
+        return Some(LegSlot::Thigh);
+    }
+    if matches!(
+        no_digits.as_str(),
+        "shin" | "calf" | "lowerleg" | "lowleg" | "loleg" | "leg" | "knee" | "tibia" | "leglower"
+    ) {
+        return Some(LegSlot::Shin);
+    }
+    if matches!(no_digits.as_str(), "foot" | "ankle" | "heel") {
+        return Some(LegSlot::Foot);
+    }
+    if matches!(no_digits.as_str(), "toe" | "toebase" | "toes" | "ball" | "foottoe") {
+        return Some(LegSlot::Toe);
+    }
+    None
+}
+
+fn is_pelvis_name(name: &str) -> bool {
+    let tokens = tokenize_bone(name);
+    let (side, rest) = detect_side(&tokens);
+    if side != Side::Center {
+        return false;
+    }
+    let joined = rest.join("");
+    let no_digits: String = joined.chars().filter(|c| !c.is_ascii_digit()).collect();
+    matches!(no_digits.as_str(), "pelvis" | "hips" | "hip" | "cog")
+}
+
+/// Classifies one bone name into a canonical chain name (one of the 17 canonical chains), or `None`.
+fn classify_bone_chain(name: &str) -> Option<&'static str> {
+    let tokens = tokenize_bone(name);
+    if tokens.is_empty() {
+        return None;
+    }
+    // Reject obvious cloth / prop / scarf / skirt prefixes immediately.
+    if matches!(
+        tokens[0].as_str(),
+        "sk" | "skirt" | "scarf" | "coat" | "cloak" | "cape" | "tail" | "lantern" | "prop" | "weapon" | "hair"
+    ) {
+        return None;
+    }
+    let (side, rest) = detect_side(&tokens);
+    let joined = rest.join("");
+    let no_digits: String = joined.chars().filter(|c| !c.is_ascii_digit()).collect();
+
+    // Fingers first (so `handthumb1` is classified as thumb, not hand).
+    if side != Side::Center {
+        let finger_base = no_digits.strip_prefix("hand").unwrap_or(&no_digits);
+        let finger_base = finger_base.strip_prefix("finger").unwrap_or(finger_base);
+        let finger_chain = match finger_base {
+            "thumb" | "pollex" => Some(("thumb_L", "thumb_R")),
+            "index" | "pointer" => Some(("index_L", "index_R")),
+            "middle" | "mid" => Some(("middle_L", "middle_R")),
+            "ring" => Some(("ring_L", "ring_R")),
+            "pinky" | "little" | "pinkie" => Some(("pinky_L", "pinky_R")),
+            _ => None,
+        };
+        if let Some((l, r)) = finger_chain {
+            return Some(if side == Side::Left { l } else { r });
+        }
+    }
+
+    // Center chains: root, spine (pelvis..chest), neck_head.
+    if side == Side::Center {
+        if matches!(no_digits.as_str(), "root" | "armature" | "master" | "rigroot") {
+            return Some("root");
+        }
+        if matches!(
+            no_digits.as_str(),
+            "pelvis"
+                | "hips"
+                | "hip"
+                | "cog"
+                | "spine"
+                | "spinemid"
+                | "spinelower"
+                | "spineupper"
+                | "torso"
+                | "chest"
+                | "upperchest"
+                | "waist"
+                | "abdomen"
+                | "thorax"
+                | "ribcage"
+                | "back"
+        ) {
+            return Some("spine");
+        }
+        if matches!(no_digits.as_str(), "neck" | "head" | "skull" | "cranium") {
+            return Some("neck_head");
+        }
+        return None;
+    }
+
+    // Sided limbs: arm_L/R, leg_L/R.
+    if classify_arm_slot(name).is_some() {
+        return Some(if side == Side::Left { "arm_L" } else { "arm_R" });
+    }
+    if classify_leg_slot(name).is_some() {
+        return Some(if side == Side::Left { "leg_L" } else { "leg_R" });
+    }
+    None
+}
+
+/// Detects chains for a skeleton: exact canonical layout when matched, otherwise name-based auto-detect.
+fn detect_chains(skel: &Skeleton) -> (bool, BTreeMap<String, Vec<String>>) {
+    if matches_canonical_contract(skel) {
+        let mut out = BTreeMap::new();
+        for &(cname, bones) in CANONICAL_CHAINS {
+            out.insert(
+                cname.to_owned(),
+                bones.iter().map(|s| (*s).to_owned()).collect(),
+            );
+        }
+        return (true, out);
+    }
+
+    let mut grouped: BTreeMap<String, Vec<(usize, usize, String)>> = BTreeMap::new();
+    let names = skel.bone_names();
+    for (order_idx, name) in names.into_iter().enumerate() {
+        if let Some(chain) = classify_bone_chain(name)
+            && let Some(node_idx) = find_node(skel, name)
+        {
+            let depth = node_depth(skel, node_idx);
+            grouped
+                .entry(chain.to_owned())
+                .or_default()
+                .push((depth, order_idx, name.to_owned()));
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    for (cname, mut list) in grouped {
+        // Order bones parent-to-child by hierarchy depth (ties broken by joint order).
+        list.sort_by_key(|(depth, order, _)| (*depth, *order));
+        // Deduplicate if a bone name appeared twice.
+        let mut seen = BTreeSet::new();
+        let bones: Vec<String> = list
+            .into_iter()
+            .filter_map(|(_, _, n)| seen.insert(n.clone()).then_some(n))
+            .collect();
+        if !bones.is_empty() {
+            out.insert(cname, bones);
+        }
+    }
+    (false, out)
+}
+
+fn find_root_and_pelvis(skel: &Skeleton, chains: &BTreeMap<String, Vec<String>>) -> (Option<String>, Option<String>) {
+    let root = chains
+        .get("root")
+        .and_then(|v| v.first())
+        .cloned();
+    let pelvis = chains
+        .get("spine")
+        .and_then(|v| {
+            v.iter()
+                .find(|b| is_pelvis_name(b))
+                .or_else(|| v.first())
+                .cloned()
+        })
+        .or_else(|| {
+            skel.bone_names()
+                .into_iter()
+                .find(|n| is_pelvis_name(n))
+                .map(str::to_owned)
+        });
+    (root, pelvis)
+}
+
+fn hip_height_of(skel: &Skeleton, rest_worlds: &[Mat4d], root: Option<&str>, pelvis: Option<&str>) -> f32 {
+    let ground_z = root
+        .and_then(|r| find_node(skel, r))
+        .map_or(0.0, |idx| pos_of(&rest_worlds[idx])[2]);
+    let pelvis_z = pelvis
+        .and_then(|p| find_node(skel, p))
+        .map_or(1.0, |idx| pos_of(&rest_worlds[idx])[2]);
+    let h = (pelvis_z - ground_z).abs();
+    if h > 1e-4 && h.is_finite() { h as f32 } else { 1.0 }
+}
+
+// ---------------------------------------------------------------------------
+// Per-bone rest direction & alignment computation
+// ---------------------------------------------------------------------------
+
+/// Computes a representative rest-pose unit direction in engine world space for each bone in a chain.
+///
+/// For interior bones (`i < chain.len() - 1`), uses `normalize(pos(chain[i+1]) - pos(chain[i]))`.
+/// For a leaf bone (`i == chain.len() - 1`), first checks if it has a direct child node in the skeleton;
+/// otherwise transforms its parent's local bone axis through the leaf's rest world rotation (capturing
+/// bent leaf forearms like a seated rig while ignoring pure twist around the bone axis like wrist roll!).
+fn chain_rest_directions(skel: &Skeleton, rest_worlds: &[Mat4d], chain_nodes: &[usize]) -> Vec<Option<V3>> {
+    let n = chain_nodes.len();
+    let mut dirs: Vec<Option<V3>> = vec![None; n];
+    let mut local_axes: Vec<Option<V3>> = vec![None; n];
+
+    for i in 0..n {
+        let cur = chain_nodes[i];
+        let cur_pos = pos_of(&rest_worlds[cur]);
+        if i + 1 < n {
+            let next = chain_nodes[i + 1];
+            let next_pos = pos_of(&rest_worlds[next]);
+            if let Some(dir) = v_norm(v_sub(next_pos, cur_pos)) {
+                dirs[i] = Some(dir);
+                let r_inv = q_inv(world_rot(&rest_worlds[cur]));
+                local_axes[i] = v_norm(q_rot(r_inv, dir));
+            }
+        } else {
+            // Leaf of chain: try parent's local bone axis rotated by this bone's rest orientation.
+            if i > 0
+                && let Some(parent_local_ax) = local_axes[i - 1]
+            {
+                let r_leaf = world_rot(&rest_worlds[cur]);
+                dirs[i] = v_norm(q_rot(r_leaf, parent_local_ax));
+            } else {
+                // Single-bone chain: look for a direct child in the skeleton if unique.
+                let children: Vec<usize> = skel
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, nd)| nd.parent == Some(cur as u32))
+                    .map(|(ci, _)| ci)
+                    .collect();
+                if children.len() == 1 {
+                    dirs[i] = v_norm(v_sub(pos_of(&rest_worlds[children[0]]), cur_pos));
+                }
+            }
+        }
+    }
+    dirs
+}
+
+/// Normalized `[0, 1]` arc-length intervals `[(a_k, b_k)]` along a chain of nodes.
+fn chain_arc_intervals(rest_worlds: &[Mat4d], chain_nodes: &[usize]) -> Vec<(f64, f64)> {
+    let n = chain_nodes.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![(0.0, 1.0)];
+    }
+    let mut seg_lens = Vec::with_capacity(n);
+    let mut sum_real = 0.0;
+    let mut count_real = 0usize;
+    for i in 0..n - 1 {
+        let l = v_len(v_sub(pos_of(&rest_worlds[chain_nodes[i + 1]]), pos_of(&rest_worlds[chain_nodes[i]])));
+        if l > 1e-5 {
+            sum_real += l;
+            count_real += 1;
+        }
+        seg_lens.push(l);
+    }
+    let fallback = if count_real > 0 { sum_real / count_real as f64 } else { 1.0 };
+    seg_lens.push(fallback); // Leaf bone gets positive weight so its rotation transfers cleanly.
+    for l in &mut seg_lens {
+        if *l <= 1e-5 {
+            *l = fallback;
+        }
+    }
+    let total: f64 = seg_lens.iter().sum();
+    let mut acc = 0.0;
+    let mut out = Vec::with_capacity(n);
+    for l in seg_lens {
+        let a = acc / total;
+        acc += l;
+        let b = (acc / total).min(1.0);
+        out.push((a, b));
+    }
+    if let Some(last) = out.last_mut() {
+        last.1 = 1.0;
+    }
+    out
+}
+
+/// Aligns anatomical slots between source and target limb chains so missing clavicles, hands, or toes
+/// never bleed into adjacent joints (e.g. 45-bone hero -> 78-bone target keeps clavicle at bind;
+/// 45-bone hero -> 7-bone spectator maps upper_arm->uarm and forearm->farm without mixing hand).
+fn align_chain_bones(chain_name: &str, src: &[String], tgt: &[String]) -> (Vec<String>, Vec<String>) {
+    if chain_name == "arm_L" || chain_name == "arm_R" {
+        let src_slots: Vec<Option<ArmSlot>> = src.iter().map(|n| classify_arm_slot(n)).collect();
+        let tgt_slots: Vec<Option<ArmSlot>> = tgt.iter().map(|n| classify_arm_slot(n)).collect();
+        if src_slots.iter().all(Option::is_some) && tgt_slots.iter().all(Option::is_some) {
+            let mut out_s = Vec::new();
+            let mut out_t = Vec::new();
+            for slot in [ArmSlot::Clavicle, ArmSlot::Upper, ArmSlot::Lower, ArmSlot::Hand] {
+                let s_match: Vec<String> = src
+                    .iter()
+                    .zip(&src_slots)
+                    .filter(|(_, sl)| **sl == Some(slot))
+                    .map(|(n, _)| n.clone())
+                    .collect();
+                let t_match: Vec<String> = tgt
+                    .iter()
+                    .zip(&tgt_slots)
+                    .filter(|(_, sl)| **sl == Some(slot))
+                    .map(|(n, _)| n.clone())
+                    .collect();
+                if !s_match.is_empty() && !t_match.is_empty() {
+                    out_s.extend(s_match);
+                    out_t.extend(t_match);
+                }
+            }
+            if !out_s.is_empty() && !out_t.is_empty() {
+                return (out_s, out_t);
+            }
+        }
+    }
+    if chain_name == "leg_L" || chain_name == "leg_R" {
+        let src_slots: Vec<Option<LegSlot>> = src.iter().map(|n| classify_leg_slot(n)).collect();
+        let tgt_slots: Vec<Option<LegSlot>> = tgt.iter().map(|n| classify_leg_slot(n)).collect();
+        if src_slots.iter().all(Option::is_some) && tgt_slots.iter().all(Option::is_some) {
+            let mut out_s = Vec::new();
+            let mut out_t = Vec::new();
+            for slot in [LegSlot::Thigh, LegSlot::Shin, LegSlot::Foot, LegSlot::Toe] {
+                let s_match: Vec<String> = src
+                    .iter()
+                    .zip(&src_slots)
+                    .filter(|(_, sl)| **sl == Some(slot))
+                    .map(|(n, _)| n.clone())
+                    .collect();
+                let t_match: Vec<String> = tgt
+                    .iter()
+                    .zip(&tgt_slots)
+                    .filter(|(_, sl)| **sl == Some(slot))
+                    .map(|(n, _)| n.clone())
+                    .collect();
+                if !s_match.is_empty() && !t_match.is_empty() {
+                    out_s.extend(s_match);
+                    out_t.extend(t_match);
+                }
+            }
+            if !out_s.is_empty() && !out_t.is_empty() {
+                return (out_s, out_t);
+            }
+        }
+    }
+    (src.to_vec(), tgt.to_vec())
+}
+
+/// Computes per-target-bone rest alignment quaternions for one paired chain.
+fn compute_chain_rest_offsets(
+    chain_name: &str,
+    src_skel: &Skeleton,
+    src_rest_w: &[Mat4d],
+    src_bones: &[String],
+    tgt_skel: &Skeleton,
+    tgt_rest_w: &[Mat4d],
+    tgt_bones: &[String],
+) -> Result<Vec<RestOffset>, Error> {
+    let src_nodes: Vec<usize> = src_bones
+        .iter()
+        .map(|b| require_node(src_skel, b, "source"))
+        .collect::<Result<_, _>>()?;
+    let tgt_nodes: Vec<usize> = tgt_bones
+        .iter()
+        .map(|b| require_node(tgt_skel, b, "target"))
+        .collect::<Result<_, _>>()?;
+
+    let src_dirs = chain_rest_directions(src_skel, src_rest_w, &src_nodes);
+    let tgt_dirs = chain_rest_directions(tgt_skel, tgt_rest_w, &tgt_nodes);
+    let src_arcs = chain_arc_intervals(src_rest_w, &src_nodes);
+    let tgt_arcs = chain_arc_intervals(tgt_rest_w, &tgt_nodes);
+
+    let mut offsets = Vec::with_capacity(tgt_bones.len());
+    for (ti, tname) in tgt_bones.iter().enumerate() {
+        // Root, pelvis, and spine base keep identity alignment so upright characters stay upright.
+        if chain_name == "root" || (chain_name == "spine" && ti == 0 && is_pelvis_name(tname)) {
+            offsets.push(RestOffset {
+                bone: tname.clone(),
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                angle_deg: 0.0,
+            });
+            continue;
+        }
+        // Find the corresponding source bone at the midpoint of target's arc interval.
+        let t_mid = 0.5 * (tgt_arcs[ti].0 + tgt_arcs[ti].1);
+        let si = if src_bones.len() == tgt_bones.len() {
+            ti
+        } else {
+            src_arcs
+                .iter()
+                .position(|&(a, b)| t_mid >= a - 1e-9 && t_mid <= b + 1e-9)
+                .unwrap_or(src_bones.len() - 1)
+        };
+        let q = match (tgt_dirs[ti], src_dirs[si]) {
+            (Some(td), Some(sd)) => q_from_two_vecs(td, sd),
+            _ => Q_ID,
+        };
+        offsets.push(RestOffset {
+            bone: tname.clone(),
+            rotation: q_to_turn(q),
+            angle_deg: (q_angle_deg(q) * 100.0).round() / 100.0,
+        });
+    }
+    Ok(offsets)
+}
+
+impl RetargetMap {
+    /// Automatically builds a retarget map between `src` and `tgt`, applying optional JSON overrides.
+    pub fn build(
+        src: &Skeleton,
+        tgt: &Skeleton,
+        override_cfg: Option<&RetargetOverride>,
+    ) -> Result<Self, Error> {
+        let (src_canonical, mut src_chains) = detect_chains(src);
+        let (tgt_canonical, mut tgt_chains) = detect_chains(tgt);
+
+        let mut ik = RetargetIkConfig::default();
+
+        if let Some(ov) = override_cfg {
+            // Apply renames first.
+            for (old, new) in &ov.rename_chains {
+                if let Some(v) = src_chains.remove(old) {
+                    src_chains.insert(new.clone(), v);
+                }
+                if let Some(v) = tgt_chains.remove(old) {
+                    tgt_chains.insert(new.clone(), v);
+                }
+            }
+            // Apply explicit source/target chain overrides.
+            for (cname, bones) in &ov.source_chains {
+                if bones.is_empty() {
+                    src_chains.remove(cname);
+                } else {
+                    for b in bones {
+                        require_node(src, b, "source")?;
+                    }
+                    src_chains.insert(cname.clone(), bones.clone());
+                }
+            }
+            for (cname, bones) in &ov.target_chains {
+                if bones.is_empty() {
+                    tgt_chains.remove(cname);
+                } else {
+                    for b in bones {
+                        require_node(tgt, b, "target")?;
+                    }
+                    tgt_chains.insert(cname.clone(), bones.clone());
+                }
+            }
+            if let Some(ov_ik) = &ov.ik {
+                ik = ov_ik.clone();
+            }
+        }
+
+        let src_rest_l = src.eval_locals(None, 0.0, true);
+        let src_rest_w = eval_worlds_from_locals(src, &src_rest_l);
+        let tgt_rest_l = tgt.eval_locals(None, 0.0, true);
+        let tgt_rest_w = eval_worlds_from_locals(tgt, &tgt_rest_l);
+
+        let (source_root, source_pelvis) = find_root_and_pelvis(src, &src_chains);
+        let (target_root, target_pelvis) = find_root_and_pelvis(tgt, &tgt_chains);
+        let source_hip_height = hip_height_of(src, &src_rest_w, source_root.as_deref(), source_pelvis.as_deref());
+        let target_hip_height = hip_height_of(tgt, &tgt_rest_w, target_root.as_deref(), target_pelvis.as_deref());
+        let hip_height_ratio = if source_hip_height > 1e-4 {
+            target_hip_height / source_hip_height
+        } else {
+            1.0
+        };
+
+        // Order chains canonically first, then any custom renamed chains alphabetically.
+        let mut chain_order: Vec<String> = CANONICAL_CHAINS
+            .iter()
+            .map(|(n, _)| (*n).to_owned())
+            .collect();
+        for k in src_chains.keys().chain(tgt_chains.keys()) {
+            if !chain_order.contains(k) {
+                chain_order.push(k.clone());
+            }
+        }
+
+        let mut chains = Vec::new();
+        let mut mapped_src = BTreeSet::new();
+        let mut mapped_tgt = BTreeSet::new();
+
+        for cname in chain_order {
+            let (Some(sb), Some(tb)) = (src_chains.get(&cname), tgt_chains.get(&cname)) else {
+                continue;
+            };
+            if sb.is_empty() || tb.is_empty() {
+                continue;
+            }
+            let (aligned_s, aligned_t) = align_chain_bones(&cname, sb, tb);
+            let rest_offsets = compute_chain_rest_offsets(
+                &cname,
+                src,
+                &src_rest_w,
+                &aligned_s,
+                tgt,
+                &tgt_rest_w,
+                &aligned_t,
+            )?;
+            for b in &aligned_s {
+                mapped_src.insert(b.clone());
+            }
+            for b in &aligned_t {
+                mapped_tgt.insert(b.clone());
+            }
+            chains.push(ChainMapping {
+                name: cname,
+                source: aligned_s,
+                target: aligned_t,
+                rest_offsets,
+            });
+        }
+
+        let unmapped_source: Vec<String> = src
+            .bone_names()
+            .into_iter()
+            .filter(|n| !mapped_src.contains(*n))
+            .map(str::to_owned)
+            .collect();
+        let unmapped_target: Vec<String> = tgt
+            .bone_names()
+            .into_iter()
+            .filter(|n| !mapped_tgt.contains(*n))
+            .map(str::to_owned)
+            .collect();
+
+        Ok(Self {
+            schema: RETARGET_MAP_SCHEMA.to_owned(),
+            source_canonical: src_canonical,
+            target_canonical: tgt_canonical,
+            source_root,
+            target_root,
+            source_pelvis,
+            target_pelvis,
+            source_hip_height,
+            target_hip_height,
+            hip_height_ratio,
+            chains,
+            unmapped_source,
+            unmapped_target,
+            ik,
+        })
+    }
+
+    /// Parses a [`RetargetMap`] from JSON text.
+    pub fn from_json(text: &str) -> Result<Self, Error> {
+        let map: Self = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| {
+            Error::new(
+                Failure::Refused,
+                "retarget.invalid",
+                format!("cannot read retarget map JSON: {e}"),
+                "generate a map with `rendom retarget map SRC.glb TGT.glb --out map.json`",
+            )
+        })?;
+        if map.schema != RETARGET_MAP_SCHEMA {
+            return Err(Error::new(
+                Failure::Refused,
+                "retarget.invalid",
+                format!(
+                    "unsupported retarget map schema \"{}\"; expected \"{RETARGET_MAP_SCHEMA}\"",
+                    map.schema
+                ),
+                "regenerate the map with `rendom retarget map SRC.glb TGT.glb --out map.json`",
+            ));
+        }
+        Ok(map)
+    }
+
+    /// Parses a [`RetargetOverride`] from JSON text.
+    pub fn parse_override(text: &str) -> Result<RetargetOverride, Error> {
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| {
+            Error::new(
+                Failure::Refused,
+                "retarget.invalid",
+                format!("cannot read retarget override JSON: {e}"),
+                "check keys: source_chains, target_chains, rename_chains, ik",
+            )
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compiled Runtime RetargetSession (shared identically by bake and live!)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct CompiledChain {
+    name: String,
+    src_nodes: Vec<usize>,
+    tgt_nodes: Vec<usize>,
+    src_arcs: Vec<(f64, f64)>,
+    tgt_arcs: Vec<(f64, f64)>,
+    /// Per target bone: `Q_align * R_rest_T[tgt_node]` in engine world space.
+    matched_rest_rot: Vec<Q4>,
+    /// Whether bone 0 is pelvis and pinned 1-to-1 while `1..` spreads across upper spine.
+    pin_first_bone: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PlantInterval {
+    start: f32,
+    end: f32,
+    /// Locked foot target position in target skeleton local space (engine axes).
+    locked_pos: V3,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledLeg {
+    is_left: bool,
+    src_thigh: usize,
+    src_shin: usize,
+    src_foot: usize,
+    tgt_thigh: usize,
+    tgt_shin: usize,
+    tgt_foot: usize,
+    tgt_toe: Option<usize>,
+    tgt_l1: f64,
+    tgt_l2: f64,
+    tgt_rest_foot_pos: V3,
+    src_rest_foot_pos: V3,
+    /// Forward horizontal hint direction in target rest space (for straight-leg knee pole fallback).
+    forward_hint: V3,
+    sole: Vec<SolePoint>,
+    plants: Vec<PlantInterval>,
+}
+
+#[derive(Debug, Clone)]
+struct SolePoint {
+    ankle: V3,
+    toe: V3,
+    toe_weight: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FootGoal {
+    position: V3,
+    rotation: Q4,
+    toe_rotation: Option<Q4>,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledArm {
+    is_left: bool,
+    src_upper: usize,
+    src_lower: usize,
+    src_hand: usize,
+    tgt_chain: Vec<u32>,
+    tgt_upper: usize,
+    tgt_lower: usize,
+    tgt_hand: usize,
+    tgt_max_reach: f64,
+    mode: HandIkMode,
+    solver: HandSolver,
+}
+
+/// Precompiled per-clip retargeting evaluator shared identically between live rendering and glTF baking.
+#[derive(Debug, Clone)]
+pub struct RetargetSession {
+    source: Skeleton,
+    target: Skeleton,
+    clip_index: usize,
+    hip_ratio: f64,
+    source_velocity: [f64; 2],
+    plant_lock: bool,
+    src_ground_z: f64,
+    tgt_ground_z: f64,
+    tgt_floor_z: f64,
+    src_root: Option<usize>,
+    tgt_root: Option<usize>,
+    src_pelvis: Option<usize>,
+    tgt_pelvis: Option<usize>,
+    src_rest_w: Vec<Mat4d>,
+    src_rest_rot: Vec<Q4>,
+    tgt_rest_l: Vec<Mat4d>,
+    tgt_rest_w: Vec<Mat4d>,
+    tgt_rest_rot: Vec<Q4>,
+    chains: Vec<CompiledChain>,
+    legs: Vec<CompiledLeg>,
+    arms: Vec<CompiledArm>,
+}
+
+impl RetargetSession {
+    /// Compiles a retarget session for `(source, clip_index)` -> `target` using `map`.
+    /// Precomputes rest frames and foot plant intervals once (< 1 ms per clip).
+    pub fn new(
+        source: Skeleton,
+        target: Skeleton,
+        map: &RetargetMap,
+        clip_index: usize,
+    ) -> Result<Self, Error> {
+        if clip_index >= source.clips.len() {
+            let names: Vec<&str> = source.clips.iter().map(|c| c.name.as_str()).collect();
+            return Err(Error::new(
+                Failure::NotFound,
+                "retarget.unknown_clip",
+                format!(
+                    "clip index {clip_index} out of range ({} clips available)",
+                    source.clips.len()
+                ),
+                format!("available clips: {}", names.join(", ")),
+            ));
+        }
+
+        let src_rest_l = source.eval_locals(None, 0.0, true);
+        let src_rest_w = eval_worlds_from_locals(&source, &src_rest_l);
+        let src_rest_rot: Vec<Q4> = src_rest_w.iter().map(world_rot).collect();
+
+        let tgt_rest_l = target.eval_locals(None, 0.0, true);
+        let tgt_rest_w = eval_worlds_from_locals(&target, &tgt_rest_l);
+        let tgt_rest_rot: Vec<Q4> = tgt_rest_w.iter().map(world_rot).collect();
+
+        let src_root = map
+            .source_root
+            .as_deref()
+            .and_then(|n| find_node(&source, n));
+        let tgt_root = map
+            .target_root
+            .as_deref()
+            .and_then(|n| find_node(&target, n));
+        let src_pelvis = map
+            .source_pelvis
+            .as_deref()
+            .and_then(|n| find_node(&source, n));
+        let tgt_pelvis = map
+            .target_pelvis
+            .as_deref()
+            .and_then(|n| find_node(&target, n));
+
+        let src_ground_z = src_root.map_or(0.0, |i| pos_of(&src_rest_w[i])[2]);
+        let tgt_ground_z = tgt_root.map_or(0.0, |i| pos_of(&tgt_rest_w[i])[2]);
+        let tgt_floor_z = target.rest_places.iter().map(|p| f64::from(p[2])).reduce(f64::min)
+            .unwrap_or(tgt_ground_z);
+        let hip_ratio = if map.hip_height_ratio.is_finite() && map.hip_height_ratio > 1e-4 {
+            f64::from(map.hip_height_ratio)
+        } else {
+            1.0
+        };
+
+        let mut chains = Vec::with_capacity(map.chains.len());
+        for cm in &map.chains {
+            let src_nodes: Vec<usize> = cm
+                .source
+                .iter()
+                .map(|b| require_node(&source, b, "source"))
+                .collect::<Result<_, _>>()?;
+            let tgt_nodes: Vec<usize> = cm
+                .target
+                .iter()
+                .map(|b| require_node(&target, b, "target"))
+                .collect::<Result<_, _>>()?;
+            let mut matched_rest_rot = Vec::with_capacity(tgt_nodes.len());
+            for (ti, &tnode) in tgt_nodes.iter().enumerate() {
+                let q_align = cm
+                    .rest_offsets
+                    .get(ti)
+                    .map_or(Q_ID, |o| turn_to_q(o.rotation));
+                matched_rest_rot.push(q_mul(q_align, tgt_rest_rot[tnode]));
+            }
+            let pin_first_bone = cm.name == "spine"
+                && !src_nodes.is_empty()
+                && !tgt_nodes.is_empty()
+                && is_pelvis_name(&cm.source[0])
+                && is_pelvis_name(&cm.target[0]);
+            let src_arcs = if pin_first_bone && src_nodes.len() > 1 {
+                chain_arc_intervals(&src_rest_w, &src_nodes[1..])
+            } else {
+                chain_arc_intervals(&src_rest_w, &src_nodes)
+            };
+            let tgt_arcs = if pin_first_bone && tgt_nodes.len() > 1 {
+                chain_arc_intervals(&tgt_rest_w, &tgt_nodes[1..])
+            } else {
+                chain_arc_intervals(&tgt_rest_w, &tgt_nodes)
+            };
+            chains.push(CompiledChain {
+                name: cm.name.clone(),
+                src_nodes,
+                tgt_nodes,
+                src_arcs,
+                tgt_arcs,
+                matched_rest_rot,
+                pin_first_bone,
+            });
+        }
+
+        // Sort chains by minimum target node index so parent chains (root -> spine -> limbs) evaluate first!
+        chains.sort_by_key(|c| c.tgt_nodes.first().copied().unwrap_or(usize::MAX));
+
+        // Compile foot IK legs (requires thigh -> shin -> foot on both source and target).
+        let mut legs = Vec::new();
+        let source_velocity = map.ik.source_velocity.map(f64::from);
+        if map.ik.feet {
+            for leg_name in ["leg_L", "leg_R"] {
+                if let Some(ch) = chains.iter().find(|c| c.name == leg_name)
+                    && ch.src_nodes.len() >= 3
+                    && ch.tgt_nodes.len() >= 3
+                {
+                    let (st, ss, sf) = (ch.src_nodes[0], ch.src_nodes[1], ch.src_nodes[2]);
+                    let src_toe = ch.src_nodes.get(3).copied().or_else(|| {
+                        source
+                            .nodes
+                            .iter()
+                            .enumerate()
+                            .find(|(_, n)| n.parent == Some(sf as u32))
+                            .map(|(i, _)| i)
+                    });
+                    let (tt, ts, tf) = (ch.tgt_nodes[0], ch.tgt_nodes[1], ch.tgt_nodes[2]);
+                    let toe = ch.tgt_nodes.get(3).copied()
+                        .filter(|&node| target.nodes[node].parent == Some(tf as u32));
+                    let tgt_l1 = v_len(v_sub(pos_of(&tgt_rest_w[ts]), pos_of(&tgt_rest_w[tt])));
+                    let tgt_l2 = v_len(v_sub(pos_of(&tgt_rest_w[tf]), pos_of(&tgt_rest_w[ts])));
+                    if tgt_l1 > 1e-5 && tgt_l2 > 1e-5 {
+                        // Determine character forward horizontal hint from foot->toe (if present) or engine +Y/-Y.
+                        let forward_hint = src_toe
+                            .and_then(|toe| {
+                                let d = v_sub(pos_of(&src_rest_w[toe]), pos_of(&src_rest_w[sf]));
+                                v_norm([d[0], d[1], 0.0])
+                            })
+                            .unwrap_or([0.0, 1.0, 0.0]);
+                        let tgt_rest_foot_pos = pos_of(&tgt_rest_w[tf]);
+                        let src_rest_foot_pos = pos_of(&src_rest_w[sf]);
+                        let plants = analyze_foot_plants(
+                            &source,
+                            clip_index,
+                            sf,
+                            src_rest_foot_pos,
+                            tgt_rest_foot_pos,
+                            hip_ratio,
+                            source_velocity,
+                            map.ik.plant_speed,
+                            map.ik.plant_height,
+                        );
+                        legs.push(CompiledLeg {
+                            is_left: leg_name == "leg_L",
+                            src_thigh: st,
+                            src_shin: ss,
+                            src_foot: sf,
+                            tgt_thigh: tt,
+                            tgt_shin: ts,
+                            tgt_foot: tf,
+                            tgt_toe: toe,
+                            tgt_l1,
+                            tgt_l2,
+                            tgt_rest_foot_pos,
+                            src_rest_foot_pos,
+                            forward_hint,
+                            sole: compile_sole(&target, tf, toe, &tgt_rest_w),
+                            plants,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Compile optional hand IK arms.
+        let mut arms = Vec::new();
+        for (arm_name, is_left, mode) in [
+            ("arm_L", true, &map.ik.hands.left),
+            ("arm_R", false, &map.ik.hands.right),
+        ] {
+            if matches!(mode, HandIkMode::None) {
+                continue;
+            }
+            if let Some(ch) = chains.iter().find(|c| c.name == arm_name)
+                && ch.src_nodes.len() >= 3
+                && ch.tgt_nodes.len() >= 3
+            {
+                let sl = ch.src_nodes.len();
+                let tl = ch.tgt_nodes.len();
+                let (su, sf, sh) = (ch.src_nodes[sl - 3], ch.src_nodes[sl - 2], ch.src_nodes[sl - 1]);
+                let (tu, tf, th) = (ch.tgt_nodes[tl - 3], ch.tgt_nodes[tl - 2], ch.tgt_nodes[tl - 1]);
+                let use_fabrik = matches!(map.ik.hands.solver, HandSolver::Fabrik)
+                    || (matches!(map.ik.hands.solver, HandSolver::Auto) && tl >= 4);
+                let tgt_chain: Vec<u32> = if use_fabrik {
+                    ch.tgt_nodes.iter().map(|&n| n as u32).collect()
+                } else {
+                    vec![tu as u32, tf as u32, th as u32]
+                };
+                let mut reach = 0.0;
+                for w in tgt_chain.windows(2) {
+                    reach += v_len(v_sub(
+                        pos_of(&tgt_rest_w[w[1] as usize]),
+                        pos_of(&tgt_rest_w[w[0] as usize]),
+                    ));
+                }
+                if reach > 1e-5 {
+                    arms.push(CompiledArm {
+                        is_left,
+                        src_upper: su,
+                        src_lower: sf,
+                        src_hand: sh,
+                        tgt_chain,
+                        tgt_upper: tu,
+                        tgt_lower: tf,
+                        tgt_hand: th,
+                        tgt_max_reach: reach,
+                        mode: mode.clone(),
+                        solver: map.ik.hands.solver,
+                    });
+                }
+            }
+        }
+
+        Ok(Self {
+            source,
+            target,
+            clip_index,
+            hip_ratio,
+            source_velocity,
+            plant_lock: map.ik.plant_lock,
+            src_ground_z,
+            tgt_ground_z,
+            tgt_floor_z,
+            src_root,
+            tgt_root,
+            src_pelvis,
+            tgt_pelvis,
+            src_rest_w,
+            src_rest_rot,
+            tgt_rest_l,
+            tgt_rest_w,
+            tgt_rest_rot,
+            chains,
+            legs,
+            arms,
+        })
+    }
+
+    /// Clip duration in seconds.
+    pub fn duration(&self) -> f32 {
+        self.source.clips[self.clip_index].duration
+    }
+
+    /// Source clip name.
+    pub fn clip_name(&self) -> &str {
+        &self.source.clips[self.clip_index].name
+    }
+
+    /// Reference to the source skeleton.
+    pub fn source(&self) -> &Skeleton {
+        &self.source
+    }
+
+    /// Reference to the target skeleton.
+    pub fn target(&self) -> &Skeleton {
+        &self.target
+    }
+
+    /// Evaluates retargeted local transforms and world transforms at `time_seconds`.
+    pub(crate) fn eval_locals_and_worlds(
+        &self,
+        time_seconds: f32,
+        looping: bool,
+        extra_ik: &[ResolvedIk],
+    ) -> (Vec<Mat4d>, Vec<Mat4d>) {
+        let dur = self.source.clips[self.clip_index].duration;
+        let t = if looping && dur > 0.0 {
+            time_seconds.rem_euclid(dur)
+        } else {
+            time_seconds.clamp(0.0, dur.max(0.0))
+        };
+
+        let src_worlds = source_worlds(&self.source, self.clip_index, t, looping, self.source_velocity);
+        let src_anim_rot: Vec<Q4> = src_worlds.iter().map(world_rot).collect();
+
+        // Start every target node at its exact rest local transform (unmapped bones stay held at bind!).
+        let mut locals = self.tgt_rest_l.clone();
+        let mut worlds = self.tgt_rest_w.clone();
+        // Track world rotation delta applied per target node for smooth parent-child chain composition.
+        let mut tgt_delta_w: Vec<Q4> = vec![Q_ID; self.target.nodes.len()];
+
+        // 1. Root motion (floor translation scaled by hip ratio, rotation unscaled) when both have root.
+        if let (Some(sr), Some(tr)) = (self.src_root, self.tgt_root) {
+            let delta_p = v_sub(pos_of(&src_worlds[sr]), pos_of(&self.src_rest_w[sr]));
+            let new_world_p = v_add(pos_of(&self.tgt_rest_w[tr]), v_scale(delta_p, self.hip_ratio));
+            let delta_r = q_mul(src_anim_rot[sr], q_inv(self.src_rest_rot[sr]));
+            tgt_delta_w[tr] = delta_r;
+            let new_world_r = q_mul(delta_r, self.tgt_rest_rot[tr]);
+            set_node_world_tr(&self.target, &mut locals, &mut worlds, tr, Some(new_world_p), new_world_r);
+        }
+
+        // 2. Pelvis translation (hip drop + weight transfer scaled by hip ratio) and rotation (unscaled).
+        if let (Some(sp), Some(tp)) = (self.src_pelvis, self.tgt_pelvis) {
+            let delta_p = v_sub(pos_of(&src_worlds[sp]), pos_of(&self.src_rest_w[sp]));
+            let new_world_p = v_add(pos_of(&self.tgt_rest_w[tp]), v_scale(delta_p, self.hip_ratio));
+            let delta_r = q_mul(src_anim_rot[sp], q_inv(self.src_rest_rot[sp]));
+            tgt_delta_w[tp] = delta_r;
+            let new_world_r = q_mul(delta_r, self.tgt_rest_rot[tp]);
+            set_node_world_tr(&self.target, &mut locals, &mut worlds, tp, Some(new_world_p), new_world_r);
+        }
+
+        // 3. Mapped chains: world-frame rest-aligned delta transfer with normalized arc-length spreading.
+        for chain in &self.chains {
+            if chain.name == "root" {
+                continue;
+            }
+            let (src_sub, tgt_sub, match_sub, parent_src_delta, parent_tgt_delta) = if chain.pin_first_bone {
+                // Pelvis (index 0) was already set above; spread upper spine bones `1..`.
+                let sp = chain.src_nodes[0];
+                let tp = chain.tgt_nodes[0];
+                let sd = q_mul(src_anim_rot[sp], q_inv(self.src_rest_rot[sp]));
+                if chain.src_nodes.len() <= 1 || chain.tgt_nodes.len() <= 1 {
+                    continue;
+                }
+                (
+                    &chain.src_nodes[1..],
+                    &chain.tgt_nodes[1..],
+                    &chain.matched_rest_rot[1..],
+                    sd,
+                    tgt_delta_w[tp],
+                )
+            } else {
+                let parent_src_delta = self.source.nodes[chain.src_nodes[0]]
+                    .parent
+                    .map_or(Q_ID, |p| {
+                        q_mul(src_anim_rot[p as usize], q_inv(self.src_rest_rot[p as usize]))
+                    });
+                let parent_tgt_delta = self.target.nodes[chain.tgt_nodes[0]]
+                    .parent
+                    .map_or(Q_ID, |p| tgt_delta_w[p as usize]);
+                (
+                    chain.src_nodes.as_slice(),
+                    chain.tgt_nodes.as_slice(),
+                    chain.matched_rest_rot.as_slice(),
+                    parent_src_delta,
+                    parent_tgt_delta,
+                )
+            };
+
+            if src_sub.len() == tgt_sub.len() {
+                // Exact 1-to-1 world-frame delta transfer.
+                for (i, (&sn, &tn)) in src_sub.iter().zip(tgt_sub).enumerate() {
+                    let delta_s = q_mul(src_anim_rot[sn], q_inv(self.src_rest_rot[sn]));
+                    tgt_delta_w[tn] = delta_s;
+                    let new_world_r = q_mul(delta_s, match_sub[i]);
+                    set_node_world_tr(&self.target, &mut locals, &mut worlds, tn, None, new_world_r);
+                }
+            } else {
+                // Different chain lengths: spread incremental source world deltas by normalized arc length.
+                let mut src_inc: Vec<Q4> = Vec::with_capacity(src_sub.len());
+                let mut prev_d = parent_src_delta;
+                for &sn in src_sub {
+                    let d = q_mul(src_anim_rot[sn], q_inv(self.src_rest_rot[sn]));
+                    src_inc.push(q_mul(d, q_inv(prev_d)));
+                    prev_d = d;
+                }
+
+                let mut cur_tgt_delta = parent_tgt_delta;
+                for (ti, &tn) in tgt_sub.iter().enumerate() {
+                    let (c, d) = chain.tgt_arcs[ti];
+                    let mut step_delta = Q_ID;
+                    for (si, &(a, b)) in chain.src_arcs.iter().enumerate() {
+                        let span = (b - a).max(1e-9);
+                        let overlap = (b.min(d) - a.max(c)).max(0.0);
+                        let frac = (overlap / span).clamp(0.0, 1.0);
+                        if frac > 1e-6 {
+                            let part = q_slerp(Q_ID, src_inc[si], frac);
+                            step_delta = q_mul(part, step_delta);
+                        }
+                    }
+                    cur_tgt_delta = q_mul(step_delta, cur_tgt_delta);
+                    tgt_delta_w[tn] = cur_tgt_delta;
+                    let new_world_r = q_mul(cur_tgt_delta, match_sub[ti]);
+                    set_node_world_tr(&self.target, &mut locals, &mut worlds, tn, None, new_world_r);
+                }
+            }
+        }
+
+        // 4. Foot IK goals + plant locking + pelvis reach drop + analytic 2-bone leg IK via `ik.rs`.
+        if !self.legs.is_empty() {
+            let mut foot_goals = Vec::with_capacity(self.legs.len());
+            for leg in &self.legs {
+                let raw_delta = v_sub(pos_of(&src_worlds[leg.src_foot]), leg.src_rest_foot_pos);
+                let mut goal = v_add(leg.tgt_rest_foot_pos, v_scale(raw_delta, self.hip_ratio));
+                // Floor clamp: never push the target ankle below its rest floor clearance.
+                if goal[2] < leg.tgt_rest_foot_pos[2] {
+                    goal[2] = leg.tgt_rest_foot_pos[2];
+                }
+                let (mut goal, plant_w) = if self.plant_lock {
+                    apply_plant_lock(&leg.plants, t, goal)
+                } else {
+                    (goal, 0.0)
+                };
+                let fk_foot_rot = world_rot(&worlds[leg.tgt_foot]);
+                let rotation = q_slerp(fk_foot_rot, level_foot_rotation(fk_foot_rot, self.tgt_rest_rot[leg.tgt_foot]), plant_w);
+                let toe_rotation = leg.tgt_toe.map(|toe| {
+                    q_slerp(world_rot(&locals[toe]), world_rot(&self.tgt_rest_l[toe]), plant_w)
+                });
+                let toe_frame = leg.tgt_toe.zip(toe_rotation).map(|(toe, local_rotation)| {
+                    let rest_offset = v_sub(pos_of(&self.tgt_rest_w[toe]), leg.tgt_rest_foot_pos);
+                    let local_offset = q_rot(q_inv(self.tgt_rest_rot[leg.tgt_foot]), rest_offset);
+                    (q_rot(rotation, local_offset), q_mul(rotation, local_rotation))
+                });
+                let clearance = leg.sole.iter().map(|point| {
+                    let ankle_z = q_rot(rotation, point.ankle)[2];
+                    if let Some((offset, rot)) = toe_frame {
+                        ankle_z * (1.0 - point.toe_weight) +
+                            (offset[2] + q_rot(rot, point.toe)[2]) * point.toe_weight
+                    } else {
+                        ankle_z
+                    }
+                }).reduce(f64::min);
+                if let Some(clearance) = clearance {
+                    goal[2] = goal[2].max(self.tgt_floor_z - clearance);
+                }
+                foot_goals.push(FootGoal { position: goal, rotation, toe_rotation });
+            }
+
+            // Pelvis reach drop: if target legs are shorter than hip-height ratio (common on stylized rigs),
+            // drop pelvis Z just enough so every active foot goal lies inside `0.992 * (l1 + l2)`.
+            if let Some(tp) = self.tgt_pelvis {
+                let mut max_drop = 0.0_f64;
+                for (leg, foot) in self.legs.iter().zip(&foot_goals) {
+                    let goal = foot.position;
+                    let hip_pos = pos_of(&worlds[leg.tgt_thigh]);
+                    let reach = 0.992 * (leg.tgt_l1 + leg.tgt_l2);
+                    let dx = goal[0] - hip_pos[0];
+                    let dy = goal[1] - hip_pos[1];
+                    let dz = hip_pos[2] - goal[2];
+                    let horiz2 = dx * dx + dy * dy;
+                    let dist = (horiz2 + dz * dz).sqrt();
+                    if dist > reach && dz > 0.0 {
+                        let max_dz = (reach * reach - horiz2).max(0.0).sqrt();
+                        let need = (dz - max_dz).max(0.0);
+                        if need > max_drop {
+                            max_drop = need;
+                        }
+                    }
+                }
+                if max_drop > 1e-6 {
+                    let cap = 0.55 * (pos_of(&self.tgt_rest_w[tp])[2] - self.tgt_ground_z).abs().max(0.1);
+                    let drop = max_drop.min(cap);
+                    let mut p = pos_of(&worlds[tp]);
+                    p[2] -= drop;
+                    let r = world_rot(&worlds[tp]);
+                    set_node_world_tr(&self.target, &mut locals, &mut worlds, tp, Some(p), r);
+                }
+            }
+
+            let mut leg_iks = Vec::with_capacity(self.legs.len());
+            for (leg, foot) in self.legs.iter().zip(&foot_goals) {
+                let goal = foot.position;
+                let pole = compute_limb_pole(
+                    pos_of(&src_worlds[leg.src_thigh]),
+                    pos_of(&src_worlds[leg.src_shin]),
+                    pos_of(&src_worlds[leg.src_foot]),
+                    pos_of(&worlds[leg.tgt_thigh]),
+                    goal,
+                    leg.tgt_l1 + leg.tgt_l2,
+                    Some(q_rot(tgt_delta_w[leg.tgt_thigh], leg.forward_hint)),
+                );
+                leg_iks.push(ResolvedIk {
+                    kind: IkKind::TwoBone,
+                    chain: vec![leg.tgt_thigh as u32, leg.tgt_shin as u32, leg.tgt_foot as u32],
+                    target: [goal[0] as f32, goal[1] as f32, goal[2] as f32],
+                    pole: Some([pole[0] as f32, pole[1] as f32, pole[2] as f32]),
+                    weight: 1.0,
+                    iterations: DEFAULT_FABRIK_ITERATIONS,
+                    tolerance: DEFAULT_FABRIK_TOLERANCE,
+                    max_angle_deg: DEFAULT_LOOK_AT_MAX_ANGLE_DEG,
+                    aim_axis: DEFAULT_LOOK_AT_AIM_AXIS,
+                });
+            }
+            self.target.apply_ik_to_locals(&mut locals, &mut worlds, &leg_iks);
+
+            // Preserve clean foot orientation after 2-bone leg solve (keeping sole flat while planted).
+            for (leg, foot) in self.legs.iter().zip(&foot_goals) {
+                set_node_world_tr(&self.target, &mut locals, &mut worlds, leg.tgt_foot, None, foot.rotation);
+                if let Some((toe, rotation)) = leg.tgt_toe.zip(foot.toe_rotation) {
+                    set_node_world_tr(&self.target, &mut locals, &mut worlds, toe, None, q_mul(foot.rotation, rotation));
+                }
+            }
+        }
+
+        // 5. Optional hand contact IK via `ik.rs` TwoBone or FABRIK with source elbow pole.
+        if !self.arms.is_empty() {
+            let mut hand_iks = Vec::with_capacity(self.arms.len());
+            let mut saved_hand_rots = Vec::with_capacity(self.arms.len());
+            for arm in &self.arms {
+                let goal = self.hand_goal_for_arm(arm, &src_worlds);
+                let fk_hand_rot = world_rot(&worlds[arm.tgt_hand]);
+                saved_hand_rots.push((arm.tgt_hand, fk_hand_rot));
+                let pole = compute_limb_pole(
+                    pos_of(&src_worlds[arm.src_upper]),
+                    pos_of(&src_worlds[arm.src_lower]),
+                    pos_of(&src_worlds[arm.src_hand]),
+                    pos_of(&worlds[arm.tgt_upper]),
+                    goal,
+                    arm.tgt_max_reach,
+                    v_norm(v_sub(pos_of(&worlds[arm.tgt_lower]), pos_of(&worlds[arm.tgt_upper]))),
+                );
+                let kind = match arm.solver {
+                    HandSolver::TwoBone => IkKind::TwoBone,
+                    HandSolver::Fabrik => IkKind::Fabrik,
+                    HandSolver::Auto => {
+                        if arm.tgt_chain.len() == 3 {
+                            IkKind::TwoBone
+                        } else {
+                            IkKind::Fabrik
+                        }
+                    }
+                };
+                hand_iks.push(ResolvedIk {
+                    kind,
+                    chain: arm.tgt_chain.clone(),
+                    target: [goal[0] as f32, goal[1] as f32, goal[2] as f32],
+                    pole: Some([pole[0] as f32, pole[1] as f32, pole[2] as f32]),
+                    weight: 1.0,
+                    iterations: 20,
+                    tolerance: 1e-4,
+                    max_angle_deg: DEFAULT_LOOK_AT_MAX_ANGLE_DEG,
+                    aim_axis: DEFAULT_LOOK_AT_AIM_AXIS,
+                });
+            }
+            self.target.apply_ik_to_locals(&mut locals, &mut worlds, &hand_iks);
+            for (hand_idx, fk_rot) in saved_hand_rots {
+                set_node_world_tr(&self.target, &mut locals, &mut worlds, hand_idx, None, fk_rot);
+            }
+        }
+
+        // 6. Optional additional scene `build.ik` constraints layered on top of the retargeted pose.
+        if !extra_ik.is_empty() {
+            self.target.apply_ik_to_locals(&mut locals, &mut worlds, extra_ik);
+        }
+
+        (locals, worlds)
+    }
+
+    fn hand_goal_for_arm(&self, arm: &CompiledArm, src_worlds: &[Mat4d]) -> V3 {
+        match arm.mode {
+            HandIkMode::None => pos_of(&self.tgt_rest_w[arm.tgt_hand]),
+            HandIkMode::SourceScaled => {
+                let p_src = pos_of(&src_worlds[arm.src_hand]);
+                let rel = [p_src[0], p_src[1], p_src[2] - self.src_ground_z];
+                [
+                    rel[0] * self.hip_ratio,
+                    rel[1] * self.hip_ratio,
+                    self.tgt_ground_z + rel[2] * self.hip_ratio,
+                ]
+            }
+            HandIkMode::World(pt) => [f64::from(pt[0]), f64::from(pt[1]), f64::from(pt[2])],
+        }
+    }
+
+    /// Evaluates skinning bone matrices for the target skeleton at `time_seconds`.
+    pub fn bones_at(&self, time_seconds: f32, looping: bool) -> Vec<BoneMatrix> {
+        self.bones_at_with_ik(time_seconds, looping, &[])
+    }
+
+    /// Evaluates skinning bone matrices with optional extra scene IK constraints.
+    pub fn bones_at_with_ik(
+        &self,
+        time_seconds: f32,
+        looping: bool,
+        extra_ik: &[ResolvedIk],
+    ) -> Vec<BoneMatrix> {
+        let (_, worlds) = self.eval_locals_and_worlds(time_seconds, looping, extra_ik);
+        self.target
+            .joints
+            .iter()
+            .map(|joint| {
+                let inv = bone_to_mat4d(&joint.inverse_bind);
+                mat4d_to_bone(&mul_d(&worlds[joint.node as usize], &inv))
+            })
+            .collect()
+    }
+
+    /// Evaluates per-node world transforms (`target.nodes` order) at `time_seconds`.
+    pub fn node_worlds_at(&self, time_seconds: f32, looping: bool) -> Vec<BoneMatrix> {
+        let (_, worlds) = self.eval_locals_and_worlds(time_seconds, looping, &[]);
+        worlds.iter().map(mat4d_to_bone).collect()
+    }
+
+    /// Measures foot skate while planted (mm) and hand contact target error (mm) at `fps`.
+    pub fn measure(&self, map: &RetargetMap, fps: f32) -> RetargetMetrics {
+        let dur = self.duration().max(0.0);
+        let times = sample_times(dur, fps);
+
+        let mut prev_foot: Vec<Option<(f32, V3)>> = vec![None; self.legs.len()];
+        let mut skate_l = Vec::new();
+        let mut skate_r = Vec::new();
+        let mut release_l = None::<f32>;
+        let mut release_r = None::<f32>;
+        let mut planted_l = 0usize;
+        let mut planted_r = 0usize;
+
+        let mut hand_err_l = Vec::new();
+        let mut hand_err_r = Vec::new();
+        let mut unreach_l = 0usize;
+        let mut unreach_r = 0usize;
+
+        for &t in &times {
+            let (_, worlds) = self.eval_locals_and_worlds(t, false, &[]);
+            let src_worlds = source_worlds(&self.source, self.clip_index, t, false, self.source_velocity);
+
+            for (li, leg) in self.legs.iter().enumerate() {
+                let cur_pos = pos_of(&worlds[leg.tgt_foot]);
+                let in_plant = leg.plants.iter().any(|p| t >= p.start && t <= p.end);
+                let (planted, skate, release) = if leg.is_left {
+                    (&mut planted_l, &mut skate_l, &mut release_l)
+                } else {
+                    (&mut planted_r, &mut skate_r, &mut release_r)
+                };
+                if in_plant {
+                    *planted += 1;
+                }
+                if let Some((prev_t, prev_pos)) = prev_foot[li] {
+                    let travel_mm = (v_len(v_sub(cur_pos, prev_pos)) * 1000.0) as f32;
+                    if leg.plants.iter().any(|p| prev_t >= p.start && t <= p.end) {
+                        skate.push(travel_mm);
+                    }
+                    if leg.plants.iter().any(|p| t > p.end && prev_t < p.end + PLANT_BLEND_SECONDS) {
+                        *release = Some(release.unwrap_or(0.0).max(travel_mm));
+                    }
+                }
+                prev_foot[li] = Some((t, cur_pos));
+            }
+
+            for arm in &self.arms {
+                let goal = self.hand_goal_for_arm(arm, &src_worlds);
+                let actual = pos_of(&worlds[arm.tgt_hand]);
+                let err_mm = (v_len(v_sub(actual, goal)) * 1000.0) as f32;
+                let root_pos = pos_of(&worlds[arm.tgt_chain[0] as usize]);
+                let unreachable = v_len(v_sub(goal, root_pos)) > arm.tgt_max_reach * 0.998;
+                if arm.is_left {
+                    hand_err_l.push(err_mm);
+                    if unreachable {
+                        unreach_l += 1;
+                    }
+                } else {
+                    hand_err_r.push(err_mm);
+                    if unreachable {
+                        unreach_r += 1;
+                    }
+                }
+            }
+        }
+
+        let stats = |v: &[f32]| -> (f32, f32) {
+            if v.is_empty() {
+                (0.0, 0.0)
+            } else {
+                let max = v.iter().copied().fold(0.0_f32, f32::max);
+                let mean = v.iter().sum::<f32>() / v.len() as f32;
+                (max, mean)
+            }
+        };
+        let opt_stats = |v: &[f32]| -> (Option<f32>, Option<f32>) {
+            if v.is_empty() {
+                (None, None)
+            } else {
+                let (mx, mn) = stats(v);
+                (Some(mx), Some(mn))
+            }
+        };
+
+        let (foot_skate_l_max_mm, foot_skate_l_mean_mm) = stats(&skate_l);
+        let (foot_skate_r_max_mm, foot_skate_r_mean_mm) = stats(&skate_r);
+        let (hand_error_l_max_mm, hand_error_l_mean_mm) = opt_stats(&hand_err_l);
+        let (hand_error_r_max_mm, hand_error_r_mean_mm) = opt_stats(&hand_err_r);
+
+        RetargetMetrics {
+            frames: times.len(),
+            planted_frames_l: planted_l,
+            planted_frames_r: planted_r,
+            foot_skate_l_max_mm,
+            foot_skate_l_mean_mm,
+            foot_skate_r_max_mm,
+            foot_skate_r_mean_mm,
+            foot_release_l_max_mm: release_l,
+            foot_release_r_max_mm: release_r,
+            hand_error_l_max_mm,
+            hand_error_l_mean_mm,
+            hand_l_unreachable_frames: unreach_l,
+            hand_error_r_max_mm,
+            hand_error_r_mean_mm,
+            hand_r_unreachable_frames: unreach_r,
+            unmapped_source_count: map.unmapped_source.len(),
+            unmapped_target_count: map.unmapped_target.len(),
+        }
+    }
+}
+
+/// Sets a target node's world rotation (and optional world translation), preserving its rest local scale.
+fn set_node_world_tr(
+    skel: &Skeleton,
+    locals: &mut [Mat4d],
+    worlds: &mut [Mat4d],
+    idx: usize,
+    world_pos: Option<V3>,
+    world_r: Q4,
+) {
+    let (_, _, sc) = decompose_trs(&locals[idx]);
+    let local_t = match world_pos {
+        Some(wp) => match skel.nodes[idx].parent {
+            Some(p) => {
+                let lt = inv_rigid_pos(&worlds[p as usize], wp);
+                [lt[0] as f32, lt[1] as f32, lt[2] as f32]
+            }
+            None => [wp[0] as f32, wp[1] as f32, wp[2] as f32],
+        },
+        None => [locals[idx][3][0] as f32, locals[idx][3][1] as f32, locals[idx][3][2] as f32],
+    };
+    let local_r = match skel.nodes[idx].parent {
+        Some(p) => q_mul(q_inv(world_rot(&worlds[p as usize])), world_r),
+        None => world_r,
+    };
+    locals[idx] = trs_to_mat4d(local_t, q_to_turn(local_r), sc);
+    recompute_worlds_from(skel, locals, worlds, idx);
+}
+
+/// Keeps the yaw of `fk_rot` while aligning its up/vertical axis back toward `rest_rot` (prevents sole dipping).
+fn level_foot_rotation(fk_rot: Q4, rest_rot: Q4) -> Q4 {
+    let up = [0.0, 0.0, 1.0];
+    let cur_up = q_rot(q_mul(fk_rot, q_inv(rest_rot)), up);
+    let swing = q_from_two_vecs(cur_up, up);
+    q_mul(swing, fk_rot)
+}
+
+/// Cache shoe geometry in bind joint frames so floor clearance can be evaluated before leg IK.
+fn compile_sole(target: &Skeleton, ankle: usize, toe: Option<usize>, rest: &[Mat4d]) -> Vec<SolePoint> {
+    let ankle_joint = target.joints.iter().position(|joint| joint.node as usize == ankle);
+    let toe_joint = toe.and_then(|node| target.joints.iter().position(|joint| joint.node as usize == node));
+    let mut seen = BTreeSet::new();
+    target.rest_places.iter().zip(&target.weights).filter_map(|(&position, skin)| {
+        let mut ankle_weight = 0.0;
+        let mut toe_weight = 0.0;
+        for (joint, weight) in skin.joints.map(usize::from).into_iter().zip(skin.weights) {
+            if Some(joint) == ankle_joint {
+                ankle_weight += weight;
+            } else if Some(joint) == toe_joint {
+                toe_weight += weight;
+            }
+        }
+        if ankle_weight + toe_weight < 0.5 || !seen.insert((position.map(f32::to_bits), toe_weight.to_bits())) {
+            return None;
+        }
+        // A shin contribution on the upper shoe follows the ankle in this support estimate.
+        let world = position.map(f64::from);
+        let joint_position = |node| q_rot(q_inv(world_rot(&rest[node])), v_sub(world, pos_of(&rest[node])));
+        Some(SolePoint {
+            ankle: joint_position(ankle),
+            toe: toe.map_or([0.0; 3], joint_position),
+            toe_weight: f64::from(toe_weight),
+        })
+    }).collect()
+}
+
+/// Computes a knee or elbow pole target from the source limb's bend plane.
+fn compute_limb_pole(
+    src_a: V3,
+    src_b: V3,
+    src_e: V3,
+    tgt_a: V3,
+    tgt_goal: V3,
+    tgt_len: f64,
+    fallback_dir: Option<V3>,
+) -> V3 {
+    let v_ae = v_sub(src_e, src_a);
+    let bend_dir = v_norm(v_ae)
+        .and_then(|dir_ae| {
+            let v_ab = v_sub(src_b, src_a);
+            let perp = v_sub(v_ab, v_scale(dir_ae, v_dot(v_ab, dir_ae)));
+            let len = v_len(perp);
+            // Only trust source bend plane when limb has clear bend (> 1 cm offset).
+            if len > 0.01 {
+                Some(v_scale(perp, 1.0 / len))
+            } else {
+                None
+            }
+        })
+        .or(fallback_dir)
+        .unwrap_or([0.0, 1.0, 0.0]);
+    let mid = v_scale(v_add(tgt_a, tgt_goal), 0.5);
+    v_add(mid, v_scale(bend_dir, tgt_len.max(0.25)))
+}
+
+fn source_worlds(
+    source: &Skeleton,
+    clip: usize,
+    time: f32,
+    looping: bool,
+    velocity: [f64; 2],
+) -> Vec<Mat4d> {
+    let locals = source.eval_locals(Some(clip), time, looping);
+    let mut worlds = eval_worlds_from_locals(source, &locals);
+    let [dx, dy] = velocity.map(|speed| speed * f64::from(time));
+    for world in &mut worlds {
+        world[3][0] += dx;
+        world[3][1] += dy;
+    }
+    worlds
+}
+
+/// Deterministically detects foot plant intervals across the source clip.
+#[allow(clippy::too_many_arguments)]
+fn analyze_foot_plants(
+    source: &Skeleton,
+    clip_index: usize,
+    src_foot: usize,
+    src_rest_foot_pos: V3,
+    tgt_rest_foot_pos: V3,
+    hip_ratio: f64,
+    source_velocity: [f64; 2],
+    plant_speed: f32,
+    plant_height: f32,
+) -> Vec<PlantInterval> {
+    let dur = source.clips[clip_index].duration;
+    if dur <= 1e-5 {
+        return vec![PlantInterval {
+            start: 0.0,
+            end: 0.0,
+            locked_pos: tgt_rest_foot_pos,
+        }];
+    }
+    let n = ((dur * PLANT_SAMPLE_HZ).ceil() as usize).max(2);
+    let dt = dur / n as f32;
+    let mut times = Vec::with_capacity(n + 1);
+    let mut pos = Vec::with_capacity(n + 1);
+    let mut min_z = src_rest_foot_pos[2];
+
+    for i in 0..=n {
+        let t = (i as f32 * dt).min(dur);
+        let worlds = source_worlds(source, clip_index, t, false, source_velocity);
+        let p = pos_of(&worlds[src_foot]);
+        min_z = min_z.min(p[2]);
+        times.push(t);
+        pos.push(p);
+    }
+
+    let z_thresh = min_z + f64::from(plant_height.max(0.0));
+    let v_thresh = f64::from(plant_speed.max(0.0));
+    let mut planted = vec![false; n + 1];
+    for i in 0..=n {
+        let i0 = i.saturating_sub(1);
+        let i1 = (i + 1).min(n);
+        let span = f64::from((times[i1] - times[i0]).max(1e-5));
+        let speed = v_len(v_sub(pos[i1], pos[i0])) / span;
+        planted[i] = pos[i][2] <= z_thresh && speed <= v_thresh;
+    }
+
+    let mut intervals = Vec::new();
+    let mut i = 0;
+    while i <= n {
+        if !planted[i] {
+            i += 1;
+            continue;
+        }
+        let start_i = i;
+        while i + 1 <= n && planted[i + 1] {
+            i += 1;
+        }
+        let end_i = i;
+        // Compute mean horizontal position across the planted interval, locked on the floor.
+        let count = (end_i - start_i + 1) as f64;
+        let mut avg = [0.0_f64; 3];
+        for p in &pos[start_i..=end_i] {
+            avg[0] += p[0];
+            avg[1] += p[1];
+            avg[2] += p[2];
+        }
+        let src_mid = [avg[0] / count, avg[1] / count, avg[2] / count];
+        let delta = v_sub(src_mid, src_rest_foot_pos);
+        let mut locked = v_add(tgt_rest_foot_pos, v_scale(delta, hip_ratio));
+        locked[2] = tgt_rest_foot_pos[2];
+        intervals.push(PlantInterval {
+            start: times[start_i],
+            end: times[end_i],
+            locked_pos: locked,
+        });
+        i += 1;
+    }
+    intervals
+}
+
+/// Blends `raw_goal` toward locked plant position with smooth ease-in/ease-out outside `[start, end]`,
+/// and strictly `weight = 1.0` inside `[start, end]` for zero skate while planted.
+fn apply_plant_lock(plants: &[PlantInterval], t: f32, raw_goal: V3) -> (V3, f64) {
+    for p in plants {
+        if t >= p.start && t <= p.end {
+            return (p.locked_pos, 1.0);
+        }
+    }
+    let mut best_w = 0.0_f64;
+    let mut best_pos = raw_goal;
+    for p in plants {
+        let dist = if t < p.start {
+            p.start - t
+        } else {
+            t - p.end
+        };
+        if dist < PLANT_BLEND_SECONDS {
+            let u = 1.0 - f64::from(dist / PLANT_BLEND_SECONDS);
+            // Smoothstep
+            let w = u * u * (3.0 - 2.0 * u);
+            if w > best_w {
+                best_w = w;
+                best_pos = p.locked_pos;
+            }
+        }
+    }
+    if best_w > 0.0 {
+        let blended = [
+            raw_goal[0] + (best_pos[0] - raw_goal[0]) * best_w,
+            raw_goal[1] + (best_pos[1] - raw_goal[1]) * best_w,
+            raw_goal[2] + (best_pos[2] - raw_goal[2]) * best_w,
+        ];
+        (blended, best_w)
+    } else {
+        (raw_goal, 0.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bit-preserving GLB clip baker (`rendom retarget clip`)
+// ---------------------------------------------------------------------------
+
+fn sample_times(duration: f32, fps: f32) -> Vec<f32> {
+    let fps = fps.max(1.0);
+    (0..(duration * fps).ceil() as usize)
+        .map(|frame| frame as f32 / fps)
+        .take_while(|&time| time < duration)
+        .chain(std::iter::once(duration))
+        .collect()
+}
+
+type GlbFields = BTreeMap<String, Box<RawValue>>;
+
+fn glb_json_error(error: serde_json::Error) -> Error {
+    Error::new(
+        Failure::Refused,
+        "retarget.invalid",
+        format!("invalid JSON in target .glb: {error}"),
+        "re-export the target .glb",
+    )
+}
+
+fn original_array(doc: &GlbFields, name: &str) -> Result<Vec<Box<RawValue>>, Error> {
+    match doc.get(name) {
+        Some(raw) => serde_json::from_str(raw.get()).map_err(glb_json_error),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Bakes a retargeted animation clip onto a target `.glb`, preserving the target's mesh, skin,
+/// materials, textures, and all other animation clips bit-identically.
+pub fn bake_clip_to_glb(
+    session: &RetargetSession,
+    target_glb_bytes: &[u8],
+    fps: f32,
+    clip_name: Option<&str>,
+) -> Result<Vec<u8>, Error> {
+    if target_glb_bytes.len() < 20 || &target_glb_bytes[0..4] != b"glTF" {
+        return Err(Error::new(
+            Failure::Refused,
+            "retarget.invalid",
+            "target file is not a binary glTF 2.0 (.glb)",
+            "pass a .glb target skeleton file to `rendom retarget clip --to TGT.glb`",
+        ));
+    }
+    let version = u32::from_le_bytes(target_glb_bytes[4..8].try_into().unwrap());
+    if version != 2 {
+        return Err(Error::new(
+            Failure::Refused,
+            "retarget.invalid",
+            format!("unsupported glTF version {version}; expected 2"),
+            "export the target model as glTF 2.0 (.glb)",
+        ));
+    }
+    let json_len = u32::from_le_bytes(target_glb_bytes[12..16].try_into().unwrap()) as usize;
+    let json_type = &target_glb_bytes[16..20];
+    if json_type != b"JSON" || 20 + json_len > target_glb_bytes.len() {
+        return Err(Error::new(
+            Failure::Refused,
+            "retarget.invalid",
+            "corrupted JSON chunk in target .glb",
+            "re-export the target .glb",
+        ));
+    }
+    let original_json = &target_glb_bytes[20..20 + json_len];
+    let mut doc: Value = serde_json::from_slice(original_json).map_err(glb_json_error)?;
+
+    // Extract original BIN chunk verbatim (preserving every existing byte offset bit-identically!).
+    let bin_header_off = 20 + json_len;
+    let mut bin_data: Vec<u8> = if bin_header_off + 8 <= target_glb_bytes.len()
+        && &target_glb_bytes[bin_header_off + 4..bin_header_off + 8] == b"BIN\0"
+    {
+        let bin_len =
+            u32::from_le_bytes(target_glb_bytes[bin_header_off..bin_header_off + 4].try_into().unwrap()) as usize;
+        let end = (bin_header_off + 8 + bin_len).min(target_glb_bytes.len());
+        target_glb_bytes[bin_header_off + 8..end].to_vec()
+    } else {
+        Vec::new()
+    };
+    bin_data.resize(bin_data.len().next_multiple_of(4), 0);
+
+    // Map each target Skeleton::nodes[i] to its glTF node index in `doc["nodes"]`.
+    let gltf_nodes = doc["nodes"].as_array().ok_or_else(|| {
+        Error::new(
+            Failure::Refused,
+            "retarget.invalid",
+            "target .glb has no nodes array",
+            "re-export the target .glb with a skeleton",
+        )
+    })?;
+    let mut skel_to_gltf: Vec<Option<usize>> = Vec::with_capacity(session.target.nodes.len());
+    for node in &session.target.nodes {
+        let gidx = gltf_nodes
+            .iter()
+            .position(|gn| gn.get("name").and_then(Value::as_str) == Some(node.name.as_str()));
+        skel_to_gltf.push(gidx);
+    }
+
+    // Sample retargeted local TRS across the clip duration at `fps`.
+    let times = sample_times(session.duration().max(0.0), fps);
+    let frame_count = times.len();
+    let node_count = session.target.nodes.len();
+    let mut trans_tracks: Vec<Vec<[f32; 3]>> = vec![Vec::with_capacity(frame_count); node_count];
+    let mut rot_tracks: Vec<Vec<[f32; 4]>> = vec![Vec::with_capacity(frame_count); node_count];
+
+    for &t in &times {
+        let (locals, _) = session.eval_locals_and_worlds(t, false, &[]);
+        for ni in 0..node_count {
+            let (lt, lr, _) = decompose_trs(&locals[ni]);
+            trans_tracks[ni].push(vec_to_gltf(lt));
+            rot_tracks[ni].push(quat_to_gltf(lr));
+        }
+    }
+
+    // Ensure arrays exist in glTF JSON.
+    let doc_obj = doc.as_object_mut().expect("glTF root is JSON object");
+    if !doc_obj.contains_key("buffers") {
+        doc_obj.insert("buffers".into(), json!([{"byteLength": 0}]));
+    }
+    if !doc_obj.contains_key("bufferViews") {
+        doc_obj.insert("bufferViews".into(), json!([]));
+    }
+    if !doc_obj.contains_key("accessors") {
+        doc_obj.insert("accessors".into(), json!([]));
+    }
+    if !doc_obj.contains_key("animations") {
+        doc_obj.insert("animations".into(), json!([]));
+    }
+
+    let append_accessor = |doc_obj: &mut serde_json::Map<String, Value>,
+                           bin: &mut Vec<u8>,
+                           bytes: &[u8],
+                           count: usize,
+                           kind: &str,
+                           minmax: Option<(Value, Value)>|
+     -> usize {
+        bin.resize(bin.len().next_multiple_of(4), 0);
+        let offset = bin.len();
+        bin.extend_from_slice(bytes);
+        bin.resize(bin.len().next_multiple_of(4), 0);
+
+        let bvs = doc_obj["bufferViews"].as_array_mut().unwrap();
+        let bv_idx = bvs.len();
+        bvs.push(json!({
+            "buffer": 0,
+            "byteOffset": offset,
+            "byteLength": bytes.len()
+        }));
+
+        let accs = doc_obj["accessors"].as_array_mut().unwrap();
+        let acc_idx = accs.len();
+        let mut acc = json!({
+            "bufferView": bv_idx,
+            "componentType": 5126,
+            "count": count,
+            "type": kind
+        });
+        if let Some((lo, hi)) = minmax {
+            acc["min"] = lo;
+            acc["max"] = hi;
+        }
+        accs.push(acc);
+        acc_idx
+    };
+
+    // Shared input time accessor for all channels of this clip.
+    let time_bytes: Vec<u8> = times.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let t_min = times.first().copied().unwrap_or(0.0);
+    let t_max = times.last().copied().unwrap_or(0.0);
+    let time_acc = append_accessor(
+        doc_obj,
+        &mut bin_data,
+        &time_bytes,
+        times.len(),
+        "SCALAR",
+        Some((json!([t_min]), json!([t_max]))),
+    );
+
+    let mut samplers = Vec::new();
+    let mut channels = Vec::new();
+
+    for ni in 0..node_count {
+        let Some(gltf_node) = skel_to_gltf[ni] else {
+            continue;
+        };
+        let rest_t_gltf = vec_to_gltf(session.target.nodes[ni].translation);
+        let rest_r_gltf = quat_to_gltf(session.target.nodes[ni].rotation);
+
+        let trans_changed = trans_tracks[ni].iter().any(|v| {
+            (v[0] - rest_t_gltf[0]).abs() > 1e-6
+                || (v[1] - rest_t_gltf[1]).abs() > 1e-6
+                || (v[2] - rest_t_gltf[2]).abs() > 1e-6
+        });
+        let rot_changed = rot_tracks[ni].iter().any(|q| {
+            let dot = (q[0] * rest_r_gltf[0]
+                + q[1] * rest_r_gltf[1]
+                + q[2] * rest_r_gltf[2]
+                + q[3] * rest_r_gltf[3])
+                .abs();
+            dot < 1.0 - 1e-7
+        });
+
+        if trans_changed {
+            let t_bytes: Vec<u8> = trans_tracks[ni]
+                .iter()
+                .flat_map(|v| v.iter().flat_map(|x| x.to_le_bytes()))
+                .collect();
+            let out_acc = append_accessor(doc_obj, &mut bin_data, &t_bytes, times.len(), "VEC3", None);
+            let s_idx = samplers.len();
+            samplers.push(json!({
+                "input": time_acc,
+                "interpolation": "LINEAR",
+                "output": out_acc
+            }));
+            channels.push(json!({
+                "sampler": s_idx,
+                "target": {"node": gltf_node, "path": "translation"}
+            }));
+        }
+
+        if rot_changed {
+            let r_bytes: Vec<u8> = rot_tracks[ni]
+                .iter()
+                .flat_map(|q| q.iter().flat_map(|x| x.to_le_bytes()))
+                .collect();
+            let out_acc = append_accessor(doc_obj, &mut bin_data, &r_bytes, times.len(), "VEC4", None);
+            let s_idx = samplers.len();
+            samplers.push(json!({
+                "input": time_acc,
+                "interpolation": "LINEAR",
+                "output": out_acc
+            }));
+            channels.push(json!({
+                "sampler": s_idx,
+                "target": {"node": gltf_node, "path": "rotation"}
+            }));
+        }
+    }
+
+    let out_name = clip_name.unwrap_or_else(|| session.clip_name());
+    let new_anim = json!({
+        "name": out_name,
+        "samplers": samplers,
+        "channels": channels
+    });
+    let anims = doc_obj["animations"].as_array_mut().unwrap();
+    let replaced_animation = anims.iter().position(|a| a.get("name").and_then(Value::as_str) == Some(out_name));
+    if let Some(index) = replaced_animation {
+        anims[index] = new_anim;
+    } else {
+        anims.push(new_anim);
+    }
+
+    // Reuse original JSON for retained fields and array entries, preserving exact numeric literals.
+    let mut original: GlbFields = serde_json::from_slice(original_json).map_err(glb_json_error)?;
+    for name in ["bufferViews", "accessors", "animations"] {
+        let mut entries = original_array(&original, name)?;
+        let updated = doc_obj[name].as_array().expect("output array");
+        if name == "animations" && let Some(index) = replaced_animation {
+            entries[index] = to_raw_value(&updated[index]).expect("valid animation");
+        }
+        entries.extend(updated[entries.len()..].iter().map(|value| to_raw_value(value).expect("valid entry")));
+        original.insert(name.into(), to_raw_value(&entries).expect("valid array"));
+    }
+
+    // Only the embedded buffer's byte length changes.
+    let mut buffers = original_array(&original, "buffers")?;
+    let mut embedded: GlbFields = match buffers.first() {
+        Some(buffer) => serde_json::from_str(buffer.get()).map_err(glb_json_error)?,
+        None => BTreeMap::new(),
+    };
+    embedded.insert("byteLength".into(), to_raw_value(&bin_data.len()).expect("valid buffer length"));
+    let embedded = to_raw_value(&embedded).expect("valid buffer");
+    if buffers.is_empty() {
+        buffers.push(embedded);
+    } else {
+        buffers[0] = embedded;
+    }
+    original.insert("buffers".into(), to_raw_value(&buffers).expect("valid array"));
+
+    let mut json_bytes = serde_json::to_vec(&original).expect("valid JSON");
+    json_bytes.resize(json_bytes.len().next_multiple_of(4), b' ');
+    bin_data.resize(bin_data.len().next_multiple_of(4), 0);
+
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin_data.len();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total_len as u32).to_le_bytes());
+    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"JSON");
+    out.extend_from_slice(&json_bytes);
+    out.extend_from_slice(&(bin_data.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"BIN\0");
+    out.extend_from_slice(&bin_data);
+    Ok(out)
+}
+
+/// Computes the maximum element-wise difference between two slices of [`BoneMatrix`].
+pub fn max_bone_diff(a: &[BoneMatrix], b: &[BoneMatrix]) -> f32 {
+    if a.len() != b.len() {
+        return f32::INFINITY;
+    }
+    a.iter()
+        .zip(b)
+        .flat_map(|(ma, mb)| ma.iter().flatten().zip(mb.iter().flatten()))
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0_f32, f32::max)
+}

@@ -153,6 +153,11 @@ pub(crate) fn vec_to_engine(v: [f32; 3]) -> Vec3 {
     [v[0], -v[2], v[1]]
 }
 
+/// Converts an engine vector `(x, y, z)` to glTF axes `(x, z, -y)`.
+pub(crate) fn vec_to_gltf(v: Vec3) -> [f32; 3] {
+    [v[0], v[2], -v[1]]
+}
+
 /// Converts a glTF scale `(sx, sy, sz)` to engine axes `(sx, sz, sy)`.
 pub(crate) fn scale_to_engine(s: [f32; 3]) -> Vec3 {
     [s[0], s[2], s[1]]
@@ -161,6 +166,17 @@ pub(crate) fn scale_to_engine(s: [f32; 3]) -> Vec3 {
 /// Converts a glTF quaternion `[x, y, z, w]` to engine axes `[x, -z, y, w]`.
 pub(crate) fn quat_to_engine(q: [f32; 4]) -> Turn {
     let out = [q[0], -q[2], q[1], q[3]];
+    let len = (out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3]).sqrt();
+    if len > 1e-20 && len.is_finite() {
+        out.map(|x| x / len)
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+/// Converts an engine quaternion `[x, y, z, w]` to glTF axes `[x, z, -y, w]`.
+pub(crate) fn quat_to_gltf(q: Turn) -> [f32; 4] {
+    let out = [q[0], q[2], -q[1], q[3]];
     let len = (out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3]).sqrt();
     if len > 1e-20 && len.is_finite() {
         out.map(|x| x / len)

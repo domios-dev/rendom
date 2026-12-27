@@ -12,6 +12,7 @@ mod file;
 pub mod ik;
 pub mod meshlet;
 mod picture;
+pub mod retarget;
 mod skin;
 mod walk;
 
@@ -27,6 +28,11 @@ pub use meshlet::{
     projected_pixel_error,
 };
 pub use picture::Picture;
+pub use retarget::{
+    CANONICAL_CHAINS, ChainMapping, DEFAULT_PLANT_HEIGHT, DEFAULT_PLANT_SPEED, HandIkConfig, HandIkMode,
+    HandSolver, RETARGET_MAP_SCHEMA, RestOffset, RetargetIkConfig, RetargetMap, RetargetMetrics,
+    RetargetOverride, RetargetSession, bake_clip_to_glb, matches_canonical_contract, max_bone_diff,
+};
 pub use skin::{
     BoneMatrix, BoneNode, Channel, Clip, IDENTITY_BONE, Interpolation, Joint, Skeleton, SkinWeight, Skinned, Track,
     bone_rotation, frame_from_axes, invert_rigid, mul_bone,
