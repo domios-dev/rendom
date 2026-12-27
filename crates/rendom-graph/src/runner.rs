@@ -761,6 +761,30 @@ impl Runner {
                                 instance_count: *instance_count,
                                 first_instance: *first_instance,
                             },
+                            RenderGeometry::IndexedIndirect {
+                                index_buffer,
+                                indirect_buffer,
+                                offset,
+                                draw_count,
+                                stride,
+                            } => DrawGeometry::IndexedIndirect {
+                                index_buffer: buffer(*index_buffer)?.clone(),
+                                indirect_buffer: buffer(*indirect_buffer)?.clone(),
+                                offset: *offset,
+                                draw_count: *draw_count,
+                                stride: *stride,
+                            },
+                            RenderGeometry::Indirect {
+                                indirect_buffer,
+                                offset,
+                                draw_count,
+                                stride,
+                            } => DrawGeometry::Indirect {
+                                indirect_buffer: buffer(*indirect_buffer)?.clone(),
+                                offset: *offset,
+                                draw_count: *draw_count,
+                                stride: *stride,
+                            },
                             RenderGeometry::Direct {
                                 vertex_count,
                                 instance_count,

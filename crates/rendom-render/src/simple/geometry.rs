@@ -907,6 +907,16 @@ impl Geometry {
     pub fn has_mesh_patterns(&self) -> bool {
         self.own.has_mesh_patterns()
     }
+
+    /// Are any static meshes equipped with GPU-resident Cluster-LOD meshlet index buffers?
+    pub fn has_lod_meshlets(&self) -> bool {
+        self.own.has_lod_meshlets()
+    }
+
+    /// Do any GPU-resident Cluster-LOD static meshes carry multiple parts?
+    pub fn has_lod_parts(&self) -> bool {
+        self.own.has_lod_parts()
+    }
 }
 
 /// The box around all objects that are parts of the field.

@@ -108,19 +108,32 @@ impl Quality {
         })
     }
 
-    /// Adapts a named preset's pixel dimensions to a scene's `frame` (`[width, height]` ratio):
-    /// preserves the preset's long edge (`960` for half-resolution presets, `1920` for full)
-    /// while matching the scene's exact aspect ratio (`frame` may be `[9, 16]`, `[16, 9]`,
-    /// `[1080, 1920]`, `[1920, 1080]`, etc.).
+    /// Adapts a named preset's pixel dimensions to a scene's `frame` (`[width, height]` ratio or
+    /// explicit resolution): preserves the preset's long edge (`960` for half-resolution presets,
+    /// `1920` for full) for aspect-only ratios and `<= 1920` frames (`[9, 16]`, `[16, 9]`,
+    /// `[1080, 1920]`, `[1920, 1080]`), and honours explicit higher pixel resolutions such as
+    /// `[3840, 2160]` (`3840x2160` for full-res presets, `1920x1080` for half-res presets).
     pub fn for_frame(mut self, frame: [u32; 2]) -> Self {
         let [fw, fh] = frame;
         if fw == 0 || fh == 0 {
             return self;
         }
-        if u64::from(self.size[0]) * u64::from(fh) == u64::from(self.size[1]) * u64::from(fw) {
+        let preset_long = u64::from(self.size[0].max(self.size[1]));
+        let frame_long = u64::from(fw.max(fh));
+        let target_long = if frame_long > 1920 {
+            if preset_long >= 1920 {
+                frame_long
+            } else {
+                (frame_long * preset_long + 960) / 1920
+            }
+        } else {
+            preset_long
+        };
+        if u64::from(self.size[0]) * u64::from(fh) == u64::from(self.size[1]) * u64::from(fw)
+            && preset_long == target_long
+        {
             return self;
         }
-        let target_long = u64::from(self.size[0].max(self.size[1]));
         let (mut a, mut b) = (u64::from(fw), u64::from(fh));
         while b != 0 {
             let t = a % b;
@@ -174,5 +187,17 @@ mod tests {
         assert_eq!(Quality::named("look").unwrap().for_frame([1920, 1080]).size, [1920, 1080]);
         assert_eq!(Quality::named("draft").unwrap().for_frame([1920, 1080]).size, [960, 540]);
         assert_eq!(Quality::named("clay").unwrap().for_frame([1920, 1080]).size, [960, 540]);
+        // Aspect-only ratios keep 1920 / 960 long edges.
+        assert_eq!(Quality::named("fast").unwrap().for_frame([9, 16]).size, [1080, 1920]);
+        assert_eq!(Quality::named("fast").unwrap().for_frame([16, 9]).size, [1920, 1080]);
+        assert_eq!(Quality::named("fast_half").unwrap().for_frame([16, 9]).size, [960, 540]);
+        // Explicit 4K pixel frames honour native 4K for full-res presets and 1080p for half-res presets.
+        assert_eq!(Quality::named("fast").unwrap().for_frame([3840, 2160]).size, [3840, 2160]);
+        assert_eq!(Quality::named("final").unwrap().for_frame([3840, 2160]).size, [3840, 2160]);
+        assert_eq!(Quality::named("look").unwrap().for_frame([3840, 2160]).size, [3840, 2160]);
+        assert_eq!(Quality::named("fast_half").unwrap().for_frame([3840, 2160]).size, [1920, 1080]);
+        assert_eq!(Quality::named("draft").unwrap().for_frame([3840, 2160]).size, [1920, 1080]);
+        assert_eq!(Quality::named("fast").unwrap().for_frame([2160, 3840]).size, [2160, 3840]);
+        assert_eq!(Quality::named("fast_half").unwrap().for_frame([2160, 3840]).size, [1080, 1920]);
     }
 }

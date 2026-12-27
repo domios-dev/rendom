@@ -7,10 +7,29 @@
 
 use crate::meshes::Meshes;
 use rendom_core::{Digest, Tick};
-use rendom_gpu::Accel;
+use rendom_gpu::{Accel, Buffer};
 use rendom_mesh::MeshletHierarchy;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// Cached Cluster-LOD meshlet hierarchy and its GPU-resident flat triangle index buffer in VRAM,
+/// shared across all instances of one static mesh.
+#[derive(Clone)]
+pub(crate) struct CachedMeshlets {
+    pub hierarchy: Arc<MeshletHierarchy>,
+    /// Per-meshlet starting triangle offset into `gpu_triangles`.
+    pub meshlet_first_tri: Arc<[u32]>,
+    /// Per-meshlet triangle count (`<= 64`).
+    pub meshlet_tri_counts: Arc<[u32]>,
+    /// Per-meshlet `Mesh::parts` index (empty when `!multi_part`).
+    pub meshlet_parts: Arc<[u32]>,
+    /// Flat `[u32; 3]` original corner indices for all meshlets across all LOD levels (`Memory::Device`).
+    pub gpu_triangles: Buffer,
+    /// Total flat triangles in `gpu_triangles`.
+    pub total_triangles: u32,
+    /// `true` if any meshlet has `part_index != 0`.
+    pub multi_part: bool,
+}
 
 /// Maximum number of unique static mesh BLAS entries kept resident before oldest-eviction.
 const MAX_STATIC_BLAS: usize = 128;
@@ -58,7 +77,7 @@ pub struct GeometryCache {
     pub(crate) empty: Option<Accel>,
     static_blas: HashMap<StaticBlasKey, Vec<Accel>>,
     static_order: Vec<StaticBlasKey>,
-    meshlets: HashMap<Digest, Arc<MeshletHierarchy>>,
+    meshlets: HashMap<Digest, Arc<CachedMeshlets>>,
     meshlet_order: Vec<Digest>,
     meshes_bundles: Vec<(MeshesLayoutKey, Arc<Meshes>)>,
     pub(crate) last_stats: GeometryCacheStats,
@@ -97,13 +116,13 @@ impl GeometryCache {
         self.last_stats = GeometryCacheStats::default();
     }
 
-    pub(crate) fn get_meshlets(&self, digest: &Digest) -> Option<Arc<MeshletHierarchy>> {
+    pub(crate) fn get_meshlets(&self, digest: &Digest) -> Option<Arc<CachedMeshlets>> {
         self.meshlets.get(digest).cloned()
     }
 
-    pub(crate) fn insert_meshlets(&mut self, digest: Digest, hierarchy: Arc<MeshletHierarchy>) {
+    pub(crate) fn insert_meshlets(&mut self, digest: Digest, meshlets: Arc<CachedMeshlets>) {
         if self.meshlets.contains_key(&digest) {
-            self.meshlets.insert(digest, hierarchy);
+            self.meshlets.insert(digest, meshlets);
             return;
         }
         while self.meshlet_order.len() >= MAX_MESHLET_HIERARCHIES {
@@ -111,7 +130,7 @@ impl GeometryCache {
             self.meshlets.remove(&evicted);
         }
         self.meshlet_order.push(digest);
-        self.meshlets.insert(digest, hierarchy);
+        self.meshlets.insert(digest, meshlets);
     }
 
     pub(crate) fn get_static_blas(&self, key: &StaticBlasKey) -> Option<&[Accel]> {

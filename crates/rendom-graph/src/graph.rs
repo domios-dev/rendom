@@ -112,6 +112,19 @@ pub(crate) enum RenderGeometry {
         instance_count: u32,
         first_instance: u32,
     },
+    IndexedIndirect {
+        index_buffer: Id,
+        indirect_buffer: Id,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+    },
+    Indirect {
+        indirect_buffer: Id,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+    },
     Direct {
         vertex_count: u32,
         instance_count: u32,
@@ -330,6 +343,59 @@ impl<'g> RenderPassBuilder<'g> {
                 vertex_offset,
                 instance_count,
                 first_instance,
+            },
+        });
+        self
+    }
+
+    pub fn draw_indexed_indirect(
+        mut self,
+        draw: DrawBuilder,
+        index_buffer: BufferId,
+        indirect_buffer: BufferId,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+    ) -> Self {
+        for id in draw.reads {
+            self.add_use(id, Use::Read);
+        }
+        self.add_use(index_buffer.0, Use::Read);
+        self.add_use(indirect_buffer.0, Use::Read);
+        self.draws.push(RenderDraw {
+            pipeline: draw.pipeline,
+            inputs: draw.inputs,
+            geometry: RenderGeometry::IndexedIndirect {
+                index_buffer: index_buffer.0,
+                indirect_buffer: indirect_buffer.0,
+                offset,
+                draw_count,
+                stride,
+            },
+        });
+        self
+    }
+
+    pub fn draw_indirect(
+        mut self,
+        draw: DrawBuilder,
+        indirect_buffer: BufferId,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+    ) -> Self {
+        for id in draw.reads {
+            self.add_use(id, Use::Read);
+        }
+        self.add_use(indirect_buffer.0, Use::Read);
+        self.draws.push(RenderDraw {
+            pipeline: draw.pipeline,
+            inputs: draw.inputs,
+            geometry: RenderGeometry::Indirect {
+                indirect_buffer: indirect_buffer.0,
+                offset,
+                draw_count,
+                stride,
             },
         });
         self

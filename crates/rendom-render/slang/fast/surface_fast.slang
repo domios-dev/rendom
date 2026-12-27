@@ -5,9 +5,34 @@
 #if MESHES
 #include "mesh_skin.slang"
 StructuredBuffer<Named> part_named;
+#if LOD_MESHLETS
 StructuredBuffer<uint3> lod_triangles;
-StructuredBuffer<uint> lod_parts;
+#if LOD_PARTS
+StructuredBuffer<uint> lod_meshlet_first_tri;
+StructuredBuffer<uint> lod_meshlet_parts;
+#endif
 static const uint LOD_SKIN_BIT = 0x80000000u;
+
+uint3 lodTriangleOf(uint raw)
+{
+#if LOD_PARTS
+    uint m_id = raw >> 6u;
+    uint local_tri = raw & 63u;
+    return lod_triangles[lod_meshlet_first_tri[m_id] + local_tri];
+#else
+    return lod_triangles[raw];
+#endif
+}
+
+uint lodPartOf(uint raw)
+{
+#if LOD_PARTS
+    return lod_meshlet_parts[raw >> 6u];
+#else
+    return 0u;
+#endif
+}
+#endif
 #endif
 StructuredBuffer<Hit> hits;
 StructuredBuffer<Ray> rays;
@@ -103,14 +128,14 @@ void snow_over(inout Shown s, Hit h, float amount, float pixel)
     s.surface.glow *= 1.0 - lies;
 }
 
-#if MESHES && FAMILY == 7
+#if MESHES && LOD_MESHLETS && FAMILY == 7
 MeshUv meshUvLod(uint row, uint2 skin, float3 view, float pixel)
 {
     MeshUv o = { float2(0.0), float2(0.0), float2(0.0) };
     MeshSkin s = mesh_skins[mesh_of[storedRow(row)] - 1];
     if (s.first_uv == NO_UV) return o;
     MeshRest m = meshOf(row);
-    uint3 t = lod_triangles[skin.x & ~LOD_SKIN_BIT];
+    uint3 t = lodTriangleOf(skin.x & ~LOD_SKIN_BIT);
     float2 shares = float2(uint2(skin.y, skin.y >> 16) & 0xffff) / 65535.0;
     float2 a = mesh_uv[s.first_uv + t.x], to_b = mesh_uv[s.first_uv + t.y] - a, to_c = mesh_uv[s.first_uv + t.z] - a;
     o.at = a + shares.x * to_b + shares.y * to_c;
@@ -137,7 +162,7 @@ Surface meshSurfaceLod(Hit hit, uint2 skin_val, float3 view, float pixel)
     float3 eye = rotate(restOf(hit.row).anchor_turn, rotateBack(hit.turn, view));
     MeshUv uv = meshUvLod(hit.row, skin_val, eye, pixel);
     MeshSkin skin = mesh_skins[mesh_of[storedRow(hit.row)] - 1];
-    uint part = lod_parts[skin_val.x & ~LOD_SKIN_BIT];
+    uint part = lodPartOf(skin_val.x & ~LOD_SKIN_BIT);
     MeshMaterial own = mesh_materials[mesh_parts[skin.first_part + part].material];
     float3 rough = mesh_paint(own.roughs, uv);
     Surface s = plainSurface(own.colour * mesh_paint(own.colours, uv) * hit.colour, clamp(own.roughness * rough.g, 0.03, 1.0), hit.normal);
@@ -179,7 +204,11 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID)
     if (n.parts != 0)
     {
         uint sx = skins[at].x;
-        uint part = (sx & LOD_SKIN_BIT) != 0u ? lod_parts[sx & ~LOD_SKIN_BIT] : meshPartOf(hits[at].row, sx);
+#if LOD_MESHLETS
+        uint part = (sx & LOD_SKIN_BIT) != 0u ? lodPartOf(sx & ~LOD_SKIN_BIT) : meshPartOf(hits[at].row, sx);
+#else
+        uint part = meshPartOf(hits[at].row, sx);
+#endif
         n = part_named[n.parts - 1 + part];
     }
     if (n.family != want_family) return;
@@ -224,11 +253,13 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID)
     s = shown_of(k, h.colour, 1.0);
 #elif FAMILY == 7
     Mesh look = mesh_looks[n.slot];
+#if LOD_MESHLETS
     if ((skins[at].x & LOD_SKIN_BIT) != 0u)
     {
         s.surface = meshSurfaceLod(h, skins[at], view, flat_pixel);
     }
     else
+#endif
     {
         mesh_is_here(skins[at], view, flat_pixel);
         s.surface = meshSurface(h);

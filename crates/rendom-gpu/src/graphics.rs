@@ -125,7 +125,7 @@ pub struct DepthAttachment {
     pub store: bool,
 }
 
-/// Indexed or non-indexed draw geometry inside a dynamic rendering pass.
+/// Indexed, indirect, or non-indexed draw geometry inside a dynamic rendering pass.
 #[derive(Clone)]
 pub enum DrawGeometry {
     Indexed {
@@ -135,6 +135,19 @@ pub enum DrawGeometry {
         vertex_offset: i32,
         instance_count: u32,
         first_instance: u32,
+    },
+    IndexedIndirect {
+        index_buffer: Buffer,
+        indirect_buffer: Buffer,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+    },
+    Indirect {
+        indirect_buffer: Buffer,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
     },
     Direct {
         vertex_count: u32,
@@ -605,9 +618,87 @@ impl Commands {
                     _ => unreachable!(),
                 }
             }
-            if let DrawGeometry::Indexed { index_buffer, .. } = &draw.geometry {
-                self.hold(index_buffer, false)?;
-                self.touch_buffer(index_buffer, S::INDEX_INPUT, A::INDEX_READ, false);
+            match &draw.geometry {
+                DrawGeometry::Indexed { index_buffer, .. } => {
+                    self.hold(index_buffer, false)?;
+                    self.touch_buffer(index_buffer, S::INDEX_INPUT, A::INDEX_READ, false);
+                }
+                DrawGeometry::IndexedIndirect {
+                    index_buffer,
+                    indirect_buffer,
+                    offset,
+                    draw_count,
+                    stride,
+                } => {
+                    if *draw_count > 0 {
+                        let cmd_size = size_of::<vk::DrawIndexedIndirectCommand>() as u64;
+                        let need = if *draw_count == 1 {
+                            cmd_size
+                        } else {
+                            u64::from(*stride) * u64::from(*draw_count - 1) + cmd_size
+                        };
+                        if !offset.is_multiple_of(4)
+                            || (*draw_count > 1 && (!stride.is_multiple_of(4) || u64::from(*stride) < cmd_size))
+                            || !indirect_buffer.holds(*offset, need)
+                        {
+                            return Err(Error::new(
+                                "gpu.buffer_size",
+                                format!(
+                                    "Indexed indirect draw ({draw_count} cmds, stride {stride}) at {offset} does not fit in '{}' ({} bytes)",
+                                    indirect_buffer.name(),
+                                    indirect_buffer.size()
+                                ),
+                                "Use a 4-byte aligned offset, stride >= 20, and an indirect buffer large enough for draw_count commands.",
+                            ));
+                        }
+                    }
+                    self.hold(index_buffer, false)?;
+                    self.hold(indirect_buffer, false)?;
+                    self.touch_buffer(index_buffer, S::INDEX_INPUT, A::INDEX_READ, false);
+                    self.touch_buffer(
+                        indirect_buffer,
+                        S::DRAW_INDIRECT,
+                        A::INDIRECT_COMMAND_READ,
+                        false,
+                    );
+                }
+                DrawGeometry::Indirect {
+                    indirect_buffer,
+                    offset,
+                    draw_count,
+                    stride,
+                } => {
+                    if *draw_count > 0 {
+                        let cmd_size = size_of::<vk::DrawIndirectCommand>() as u64;
+                        let need = if *draw_count == 1 {
+                            cmd_size
+                        } else {
+                            u64::from(*stride) * u64::from(*draw_count - 1) + cmd_size
+                        };
+                        if !offset.is_multiple_of(4)
+                            || (*draw_count > 1 && (!stride.is_multiple_of(4) || u64::from(*stride) < cmd_size))
+                            || !indirect_buffer.holds(*offset, need)
+                        {
+                            return Err(Error::new(
+                                "gpu.buffer_size",
+                                format!(
+                                    "Indirect draw ({draw_count} cmds, stride {stride}) at {offset} does not fit in '{}' ({} bytes)",
+                                    indirect_buffer.name(),
+                                    indirect_buffer.size()
+                                ),
+                                "Use a 4-byte aligned offset, stride >= 16, and an indirect buffer large enough for draw_count commands.",
+                            ));
+                        }
+                    }
+                    self.hold(indirect_buffer, false)?;
+                    self.touch_buffer(
+                        indirect_buffer,
+                        S::DRAW_INDIRECT,
+                        A::INDIRECT_COMMAND_READ,
+                        false,
+                    );
+                }
+                DrawGeometry::Direct { .. } => {}
             }
             self.keep.push(Held::GraphicsPipeline(draw.pipeline.0.clone()));
             prepared.push(PreparedDraw {
@@ -782,6 +873,50 @@ impl Commands {
                             *index_offset,
                             *vertex_offset,
                             *first_instance,
+                        );
+                    }
+                    DrawGeometry::IndexedIndirect {
+                        index_buffer,
+                        indirect_buffer,
+                        offset,
+                        draw_count,
+                        stride,
+                    } => {
+                        if *draw_count == 0 {
+                            continue;
+                        }
+                        if index_buffer.0.buf != bound_index {
+                            core.dev.cmd_bind_index_buffer(
+                                self.cb,
+                                index_buffer.0.buf,
+                                0,
+                                vk::IndexType::UINT32,
+                            );
+                            bound_index = index_buffer.0.buf;
+                        }
+                        core.dev.cmd_draw_indexed_indirect(
+                            self.cb,
+                            indirect_buffer.0.buf,
+                            *offset,
+                            *draw_count,
+                            *stride,
+                        );
+                    }
+                    DrawGeometry::Indirect {
+                        indirect_buffer,
+                        offset,
+                        draw_count,
+                        stride,
+                    } => {
+                        if *draw_count == 0 {
+                            continue;
+                        }
+                        core.dev.cmd_draw_indirect(
+                            self.cb,
+                            indirect_buffer.0.buf,
+                            *offset,
+                            *draw_count,
+                            *stride,
                         );
                     }
                     DrawGeometry::Direct {

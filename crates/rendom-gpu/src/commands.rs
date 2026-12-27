@@ -476,8 +476,8 @@ impl Commands {
         if bytes.is_empty() {
             return Ok(());
         }
-        let (src, at) = if bytes.len() as u64 > 4 * ARENA {
-            // a large one gets its own room, which goes when the work is done
+        let (src, at) = if bytes.len() as u64 > 32 * ARENA {
+            // a very large one (> 8 MiB) gets its own room, which goes when the work is done
             let b = Buffer(Arc::new(self.core.buffer(
                 &format!("{} (upload)", to.name()),
                 bytes.len() as u64,
@@ -567,12 +567,40 @@ impl Commands {
 
     /// Copies the first bytes that fit into both.
     pub fn copy_buffer(&mut self, from: &Buffer, to: &Buffer) -> Result<()> {
+        self.copy_buffer_range(from, 0, to, 0, from.size().min(to.size()))
+    }
+
+    /// Copies `size` bytes from `from[src_offset..]` into `to[dst_offset..]`.
+    pub fn copy_buffer_range(
+        &mut self,
+        from: &Buffer,
+        src_offset: u64,
+        to: &Buffer,
+        dst_offset: u64,
+        size: u64,
+    ) -> Result<()> {
         if Arc::ptr_eq(&from.0, &to.0) {
             return Err(Error::new(
                 "gpu.copy_self",
                 format!("'{}' would be copied onto itself", from.name()),
                 "Copy into another buffer.",
             ));
+        }
+        if !from.holds(src_offset, size) || !to.holds(dst_offset, size) {
+            return Err(Error::new(
+                "gpu.buffer_size",
+                format!(
+                    "Cannot copy {size} bytes from '{}'@{src_offset} ({} B) to '{}'@{dst_offset} ({} B)",
+                    from.name(),
+                    from.size(),
+                    to.name(),
+                    to.size(),
+                ),
+                "Make both buffers large enough for the copied byte range.",
+            ));
+        }
+        if size == 0 {
+            return Ok(());
         }
         self.hold(from, false)?;
         self.hold(to, true)?;
@@ -584,7 +612,10 @@ impl Commands {
                 self.cb,
                 from.0.buf,
                 to.0.buf,
-                &[vk::BufferCopy::default().size(from.size().min(to.size()))],
+                &[vk::BufferCopy::default()
+                    .src_offset(src_offset)
+                    .dst_offset(dst_offset)
+                    .size(size)],
             )
         };
         Ok(())

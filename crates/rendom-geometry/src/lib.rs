@@ -59,7 +59,7 @@ mod world;
 pub use cache::{GeometryCache, GeometryCacheStats};
 pub use geometry::{
     Compile, Counts, EVERYWHERE, Geometry, HIT_BYTES, Moment, Now, PIECE_BYTES, RAY_BYTES,
-    RasterData, RasterMeshDraw, with_field,
+    RasterData, RasterMeshDraw, RasterMeshletData, with_field,
 };
 pub use forms::FormKind;
 pub use layers::{Layers, Next, View, Wanted};

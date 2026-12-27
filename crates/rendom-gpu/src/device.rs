@@ -443,6 +443,8 @@ impl Core {
             let mut fq = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
             let mut f2 = vk::PhysicalDeviceFeatures2::default().features(
                 vk::PhysicalDeviceFeatures::default()
+                    .multi_draw_indirect(true)
+                    .draw_indirect_first_instance(true)
                     .shader_int64(true)
                     .shader_int16(true)
                     .geometry_shader(true)
