@@ -204,9 +204,9 @@
     "width": 332
   },
   "wind": {
-    "bytes": 54257,
-    "example_sha256": "9451d27ba02bc2a68dc9d70d282ce4181cd9ecce7a819aabff9a5b8c37049346",
-    "height": 408,
-    "width": 230
+    "bytes": 49005,
+    "example_sha256": "2ca31201dade2c0ec93742d18af4dba8403a4d581c7325e2a8341be5ea07ac20",
+    "height": 347,
+    "width": 195
   }
 }

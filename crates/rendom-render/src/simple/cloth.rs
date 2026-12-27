@@ -1511,7 +1511,7 @@ mod tests {
 
     #[test]
     fn later_wind_keys_only_invalidate_frames_that_can_feel_them() {
-        let quality = crate::Quality::named("draft").unwrap();
+        let quality = crate::Quality::named(crate::Quality::DEFAULT).unwrap();
         let time = FilmTime {
             rate: FrameRate::new(24, 1).unwrap(),
             end: Tick(144_000),

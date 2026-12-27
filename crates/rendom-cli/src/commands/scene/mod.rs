@@ -1665,12 +1665,12 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "cloth"],
         topic: "wind",
-        summary: "Manage wind-driven chains on a skinned mesh.",
-        usage: "rendom scene cloth (show OBJ | add OBJ NAME bones=[...] kind=... | add OBJ --auto | set OBJ NAME KEY=VALUE... | rm OBJ NAME) [--by NAME] [--scene FILE]",
+        summary: "Edit cloth chains.",
+        usage: "rendom scene cloth (show OBJ | add OBJ NAME bones=ROOT,TIP kind=... | add OBJ --auto | set OBJ NAME KEY=VALUE... | rm OBJ NAME) [--by NAME] [--scene FILE]",
         args: &[
-            Arg { name: "<args...>", value: "", required: true, unit: "", default: "none", about: "show OBJ | add OBJ NAME bones=[...] kind=... | add OBJ --auto | set OBJ NAME KEY=VALUE... | rm OBJ NAME" },
-            Arg { name: "--by", value: "NAME", required: false, unit: "", default: "none", about: "Required for changes." },
-            Arg { name: "--auto", value: "", required: false, unit: "", default: "off", about: "Discover coat and scarf chains by bone name." },
+            Arg { name: "<args...>", value: "", required: true, unit: "VERB OBJECT [NAME] [KEY=VALUE...]", default: "none", about: "List bones from root to tip, e.g. bones=wool_0,wool_1. Choose kind=heavy_wool or kind=light_scarf." },
+            Arg { name: "--by", value: "NAME", required: false, unit: "your own short name", default: "none", about: "Required for changes." },
+            Arg { name: "--auto", value: "", required: false, unit: "switch", default: "off", about: "Discover coat and scarf chains by bone name." },
             BASE_REV, EXPECT_REV, DRY_RUN, SCENE, TIME,
         ],
         example: Example { command: "rendom scene cloth show rig", needs_gpu: false, expect: "data.cloth, data.bones, and data.proposed." },
@@ -1682,11 +1682,11 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "wind"],
         topic: "wind",
-        summary: "Set the scene air velocity and its keys.",
+        summary: "Set wind keys.",
         usage: "rendom scene wind (show | set PRESET [KEY=VALUE...] | key at=SECONDS KEY=VALUE... | rm) [--by NAME] [--scene FILE]",
         args: &[
-            Arg { name: "<args...>", value: "", required: true, unit: "", default: "none", about: "show | set PRESET [KEY=VALUE...] | key at=SECONDS KEY=VALUE... | rm" },
-            Arg { name: "--by", value: "NAME", required: false, unit: "", default: "none", about: "Required for changes." },
+            Arg { name: "<args...>", value: "", required: true, unit: "VERB [PRESET] [KEY=VALUE...]", default: "none", about: "show | set PRESET [KEY=VALUE...] | key at=SECONDS KEY=VALUE... | rm" },
+            Arg { name: "--by", value: "NAME", required: false, unit: "your own short name", default: "none", about: "Required for changes." },
 
             BASE_REV, EXPECT_REV, DRY_RUN, SCENE, TIME,
         ],
@@ -1699,7 +1699,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "ik"],
         topic: "meshes",
-        summary: "Inspect bones, add, pin or remove runtime IK on a mesh.",
+        summary: "Inspect bones or edit IK.",
         usage: "rendom scene ik (show OBJ | add OBJ NAME kind=... bone=... target=[x,y,z] ... | pin OBJ NAME at=T ... | rm OBJ NAME) [--by NAME] [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg {

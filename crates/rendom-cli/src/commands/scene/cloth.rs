@@ -65,10 +65,13 @@ pub(super) fn run(words: &Words) -> Result<(Value, Vec<String>), Error> {
                 let i = index(words, name, &current)?;
                 current.remove(i);
             }
-            _ => return Err(words.wrong("expected cloth add OBJECT NAME bones=[...] kind=... or add OBJECT --auto, set OBJECT NAME KEY=VALUE, or rm OBJECT NAME")),
+            _ => return Err(words.wrong("expected cloth add OBJECT NAME bones=ROOT,TIP kind=... or add OBJECT --auto, set OBJECT NAME KEY=VALUE, or rm OBJECT NAME")),
         }
         for chain in &current {
             for b in &chain.bones {
+                if b.trim().is_empty() {
+                    return Err(words.wrong("empty bone name in bones list, expected bones=ROOT,TIP"));
+                }
                 if !bones.contains(&b.as_str()) {
                     return Err(words.wrong(format!("unknown bone {b:?} on {object}")));
                 }
@@ -112,6 +115,10 @@ fn update(
     pairs: &[String],
 ) -> Result<ClothChain, Error> {
     let mut changes = keys_and_values(object, pairs)?;
+    if let Some(Value::String(list)) = changes.get("bones") {
+        let names = list.split(',').map(|name| Value::from(name.trim())).collect();
+        changes.insert("bones".into(), Value::Array(names));
+    }
     changes.remove("name");
     if pairs.iter().any(|pair| pair.starts_with("name=")) {
         return Err(words.wrong("give the cloth chain name as a positional argument"));

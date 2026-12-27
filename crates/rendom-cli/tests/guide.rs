@@ -1210,6 +1210,11 @@ fn seed_voice_and_history(film: &Path, name: &str) {
         let stone = include_bytes!("../../../tests/fixtures/mesh/stone.glb");
         std::fs::write(film.join("meshes/stone.glb"), stone).unwrap();
     }
+    if name == "scene cloth" {
+        std::fs::create_dir_all(film.join("meshes")).unwrap();
+        std::fs::write(film.join("meshes/rig.glb"), minimal_rigged_retarget_glb()).unwrap();
+        run("rendom scene mesh add rig meshes/rig.glb height=1 at=[4,0,0.5] --by anna");
+    }
     if name == "scene ik" || name == "scene retarget" {
         std::fs::create_dir_all(film.join("meshes")).unwrap();
         let stone = include_bytes!("../../../tests/fixtures/mesh/stone.glb");

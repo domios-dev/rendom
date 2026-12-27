@@ -1844,7 +1844,7 @@ fn list_errors() -> (String, Value, Vec<String>) {
     }
 
     let mut text = format!(
-        "ERROR CODES ({}) BY COMMAND; more: `rendom guide list errors CODE`\n\n* = whoever writes a scene: scene.{}\n",
+        "ERRORS ({})  `rendom guide list errors CODE`\n* = scene.{}\n",
         by_code.len(),
         WRITERS.join("|"),
     );
