@@ -4,7 +4,7 @@
 #include "rest.slang"
 #if MESHES
 #include "mesh.slang"
-#include "tiles.slang"
+#include "receiver_faces.slang"
 StructuredBuffer<uint3> mesh_triangles;
 #if LOD_MESHLETS
 StructuredBuffer<uint3> lod_triangles;
@@ -301,8 +301,9 @@ void reconstruct(uint2 vis, Ray ray, out Hit hit, out uint2 skin_out, out uint f
         float3 local_norm = w.x * n0 + w.y * n1 + w.z * n2;
         float3 face = cross(e1, e2);
         if (dot(face, rd) > 0.0) face = -face;
-        // The visibility mesh and the shadow mesh use the same triangle indices here.
-        if (!is_lod && dot(face, face) > 0.0)
+        if (is_lod)
+            face_normal = LOD_RECEIVER_FACE;
+        else if (dot(face, face) > 0.0)
             face_normal = pack_normal(rotate(n.turn, normalize(face)));
         if (dot(local_norm, local_norm) < 1e-8) local_norm = face;
         float side = dot(local_norm, face) < 0.0 ? -1.0 : 1.0;
