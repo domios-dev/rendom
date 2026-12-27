@@ -92,6 +92,29 @@ pub struct HandIkConfig {
     pub solver: HandSolver,
 }
 
+/// Maximum toe flex, as one limit in both directions or [up, down] in degrees.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ToeBendLimit {
+    Symmetric(f32),
+    UpDown([f32; 2]),
+}
+
+impl Default for ToeBendLimit {
+    fn default() -> Self {
+        Self::UpDown([30.0, 8.0])
+    }
+}
+
+impl ToeBendLimit {
+    fn limits(self) -> [f64; 2] {
+        match self {
+            Self::Symmetric(angle) => [f64::from(angle); 2],
+            Self::UpDown(angles) => angles.map(f64::from),
+        }
+    }
+}
+
 /// Retarget IK goal configuration (stored in [`RetargetMap`] and customizable via override JSON).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -117,6 +140,9 @@ pub struct RetargetIkConfig {
     /// Manual sole pitch correction in degrees for left/right. Null estimates from the clip.
     #[serde(default)]
     pub foot_pitch_degrees: [Option<f32>; 2],
+    /// Maximum toe flex in degrees, as a scalar or [up, down]. Zero keeps the bind pose.
+    #[serde(default)]
+    pub toe_bend_max_degrees: ToeBendLimit,
     /// Optional hand contact IK settings.
     #[serde(default)]
     pub hands: HandIkConfig,
@@ -148,6 +174,7 @@ impl Default for RetargetIkConfig {
             plant_height: DEFAULT_PLANT_HEIGHT,
             leg_reach: default_leg_reach(),
             foot_pitch_degrees: [None; 2],
+            toe_bend_max_degrees: ToeBendLimit::default(),
             hands: HandIkConfig::default(),
         }
     }
@@ -230,6 +257,9 @@ pub struct RetargetMetrics {
     pub left_leg: Option<RetargetLegMetrics>,
     pub right_leg: Option<RetargetLegMetrics>,
     pub pelvis_height_max_mm: f64,
+    pub pelvis_height_fit: Option<RetargetHeightFit>,
+    pub pelvis_vertical_speed_change_copy: Option<RetargetSpeedChange>,
+    pub pelvis_vertical_speed_change_target: Option<RetargetSpeedChange>,
     pub pelvis_horizontal_max_mm: f64,
     pub pelvis_horizontal_step_max_mm: f64,
     pub pelvis_speed_change_copy: Option<RetargetSpeedChange>,
@@ -245,6 +275,11 @@ pub struct RetargetLegMetrics {
     pub stance_knee_error_deg: Option<RetargetErrorStats>,
     pub swing_knee_error_deg: Option<RetargetErrorStats>,
     pub foot_pitch_degrees: f64,
+    pub toe_neutral_degrees: Option<f64>,
+    pub sole_bend_max_degrees: Option<f64>,
+    pub planted_sole_gap: Option<RetargetSoleGap>,
+    pub sole_gap_above_5mm: Vec<RetargetGapFrame>,
+    pub sole_bend_step_max_degrees: Option<f64>,
     pub source_boot_turn_max_deg: Option<f64>,
     pub target_boot_turn_max_deg: Option<f64>,
     pub source_boot_pitch_step_max_deg: Option<f64>,
@@ -256,6 +291,31 @@ pub struct RetargetLegMetrics {
     pub unreachable_frames: usize,
     pub unreachable_frame_indices: Vec<usize>,
     pub stance_misses: Vec<RetargetStanceMiss>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RetargetHeightFit {
+    pub constant_mm: f64,
+    pub min_offset_mm: f64,
+    pub max_offset_mm: f64,
+    pub max_offset_step_mm: f64,
+    pub scaled_source_bob_mm: f64,
+    pub target_bob_mm: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RetargetSoleGap {
+    pub median_mm: f64,
+    pub p90_mm: f64,
+    pub max_mm: f64,
+    pub min_mm: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RetargetGapFrame {
+    pub frame: usize,
+    pub time_seconds: f32,
+    pub gap_mm: f64,
 }
 
 /// Norm of the change in horizontal velocity, in mm per frame at the measurement rate.
@@ -280,6 +340,7 @@ pub struct RetargetStanceMiss {
     pub toe_drift_mm: Option<f64>,
     pub unreachable: bool,
     pub floor_lift_mm: f64,
+    pub sole_gap_mm: Option<f64>,
 }
 
 fn error_stats(values: &[f64]) -> Option<RetargetErrorStats> {
@@ -1396,13 +1457,26 @@ struct CompiledLeg {
     rest_ankle_height: f64,
     pitch_degrees: f64,
     pitch_turn: Q4,
+    toe_hinge: Option<ToeHinge>,
+    sole_planes: Option<[[usize; 3]; 2]>,
+    sole_edges: Option<[V3; 2]>,
     boot_rotations: Vec<(f32, Q4)>,
     sole: Vec<SolePoint>,
     plants: Vec<PlantInterval>,
 }
 
 #[derive(Debug, Clone)]
+struct ToeHinge {
+    source_axis: V3,
+    target_axis: V3,
+    source_rest: Q4,
+    target_rest: Q4,
+    neutral: f64,
+}
+
+#[derive(Debug, Clone)]
 struct SolePoint {
+    corner: usize,
     ankle: V3,
     toe: V3,
     toe_weight: f64,
@@ -1415,6 +1489,7 @@ struct FootGoal {
     toe_rotation: Option<Q4>,
     weight: f64,
     clearance: f64,
+    floor: f64,
     turn: bool,
 }
 
@@ -1444,8 +1519,11 @@ pub struct RetargetSession {
     feet: bool,
     plant_lock: bool,
     leg_reach: f64,
+    toe_limits: [f64; 2],
     stride_ratio: f64,
     pelvis_offsets: Vec<(f32, V3)>,
+    pelvis_heights: Vec<(f32, f64)>,
+    pelvis_height_constant: f64,
     src_ground_z: f64,
     tgt_ground_z: f64,
     tgt_floor_z: f64,
@@ -1604,12 +1682,13 @@ impl RetargetSession {
                     rest_ankle_height: pos_of(&tgt_rest_w[tf])[2],
                     pitch_degrees: 0.0,
                     pitch_turn: Q_ID,
+                    toe_hinge: None,
+                    sole_planes: toe.and_then(|toe| {
+                        Some([sole_plane(&target, tf)?, sole_plane(&target, toe)?])
+                    }),
+                    sole_edges: toe.and_then(|toe| sole_edges(&target, tf, toe, &tgt_rest_w)),
                     boot_rotations: Vec::new(),
-                    sole: if map.ik.feet {
-                        compile_sole(&target, tf, toe, &tgt_rest_w)
-                    } else {
-                        Vec::new()
-                    },
+                    sole: compile_sole(&target, tf, toe, &tgt_rest_w),
                     plants: analyze_foot_plants(
                         &source,
                         clip_index,
@@ -1686,6 +1765,18 @@ impl RetargetSession {
             }
         }
 
+        let toe_limits = map.ik.toe_bend_max_degrees.limits();
+        if toe_limits
+            .iter()
+            .any(|angle| !(0.0..=180.0).contains(angle))
+        {
+            return Err(Error::new(
+                Failure::Usage,
+                "retarget.toe_bend",
+                "ik.toe_bend_max_degrees must be between 0 and 180 degrees",
+                "use a scalar or [up, down]",
+            ));
+        }
         let mut session = Self {
             source,
             target,
@@ -1695,8 +1786,11 @@ impl RetargetSession {
             feet: map.ik.feet,
             plant_lock: map.ik.plant_lock,
             leg_reach,
+            toe_limits,
             stride_ratio,
             pelvis_offsets: Vec::new(),
+            pelvis_heights: Vec::new(),
+            pelvis_height_constant: 0.0,
             src_ground_z,
             tgt_ground_z,
             tgt_floor_z,
@@ -1728,8 +1822,10 @@ impl RetargetSession {
             ));
         }
         session.calibrate_foot_pitch(map.ik.foot_pitch_degrees);
+        session.calibrate_toes();
         session.prepare_foot_locks();
         session.prepare_boot_rotations();
+        session.prepare_pelvis_heights();
         Ok(session)
     }
 
@@ -1859,6 +1955,25 @@ impl RetargetSession {
             }
         }
 
+        for leg in &self.legs {
+            let Some(toe) = leg.tgt_toe else { continue };
+            if self.toe_limits == [0.0; 2] {
+                locals[toe] = self.tgt_rest_l[toe];
+                recompute_worlds_from(&self.target, &locals, &mut worlds, toe);
+            } else if let Some((source_toe, hinge)) = leg.src_toe.zip(leg.toe_hinge.as_ref()) {
+                let relative = q_mul(
+                    q_inv(world_rot(&src_worlds[leg.src_foot])),
+                    world_rot(&src_worlds[source_toe]),
+                );
+                let angle =
+                    toe_twist(relative, hinge.source_rest, hinge.source_axis) - hinge.neutral;
+                let angle = soft_toe_limit(angle, self.toe_limits);
+                let local = q_mul(axis_turn(hinge.target_axis, angle), hinge.target_rest);
+                let rotation = q_mul(world_rot(&worlds[leg.tgt_foot]), local);
+                set_node_world_tr(&self.target, &mut locals, &mut worlds, toe, None, rotation);
+            }
+        }
+
         (locals, worlds)
     }
 
@@ -1943,7 +2058,14 @@ impl RetargetSession {
 
         // 6. Optional additional scene `build.ik` constraints layered on top of the retargeted pose.
         if !extra_ik.is_empty() {
-            self.target.apply_ik_to_locals(&mut locals, &mut worlds, extra_ik);
+            self.target
+                .apply_ik_to_locals(&mut locals, &mut worlds, extra_ik);
+            if self.toe_limits == [0.0; 2] {
+                for toe in self.legs.iter().filter_map(|leg| leg.tgt_toe) {
+                    locals[toe] = self.tgt_rest_l[toe];
+                    recompute_worlds_from(&self.target, &locals, &mut worlds, toe);
+                }
+            }
         }
 
         (locals, worlds)
@@ -1995,6 +2117,53 @@ impl RetargetSession {
             let half = leg.pitch_degrees.to_radians() * 0.5;
             let xyz = v_scale(axis, half.sin());
             leg.pitch_turn = [xyz[0], xyz[1], xyz[2], half.cos()];
+        }
+    }
+
+    fn calibrate_toes(&mut self) {
+        for leg in &mut self.legs {
+            let Some((source_toe, target_toe)) = leg.src_toe.zip(leg.tgt_toe) else {
+                continue;
+            };
+            let Some(source_axis) = toe_axis(&self.src_rest_w, leg.src_foot, source_toe) else {
+                continue;
+            };
+            let Some(target_axis) = toe_axis(&self.tgt_rest_w, leg.tgt_foot, target_toe) else {
+                continue;
+            };
+            let source_rest = q_mul(
+                q_inv(self.src_rest_rot[leg.src_foot]),
+                self.src_rest_rot[source_toe],
+            );
+            let target_rest = world_rot(&self.tgt_rest_l[target_toe]);
+            let mut pitches = Vec::new();
+            for time in sample_times(self.source.clips[self.clip_index].duration, PLANT_SAMPLE_HZ) {
+                if leg.plants.iter().any(|plant| plant.contains(time)) {
+                    let source = source_worlds(
+                        &self.source,
+                        self.clip_index,
+                        time,
+                        false,
+                        self.source_velocity,
+                    );
+                    let relative = q_mul(
+                        q_inv(world_rot(&source[leg.src_foot])),
+                        world_rot(&source[source_toe]),
+                    );
+                    pitches.push(toe_twist(relative, source_rest, source_axis));
+                }
+            }
+            pitches.sort_by(f64::total_cmp);
+            let neutral = pitches
+                .get(pitches.len() / 2)
+                .map_or(0.0, |mid| (mid + pitches[(pitches.len() - 1) / 2]) * 0.5);
+            leg.toe_hinge = Some(ToeHinge {
+                source_axis,
+                target_axis,
+                source_rest,
+                target_rest,
+                neutral,
+            });
         }
     }
 
@@ -2189,7 +2358,7 @@ impl RetargetSession {
         offset
     }
 
-    fn pelvis_offset_at(&self, t: f32) -> V3 {
+    fn pelvis_horizontal_at(&self, t: f32) -> V3 {
         let i = self.pelvis_offsets.partition_point(|sample| sample.0 <= t);
         match (
             i.checked_sub(1).and_then(|i| self.pelvis_offsets.get(i)),
@@ -2201,6 +2370,146 @@ impl RetargetSession {
             (Some(&(_, x)), _) => x,
             _ => [0.0; 3],
         }
+    }
+
+    fn pelvis_offset_at(&self, t: f32) -> V3 {
+        let mut offset = self.pelvis_horizontal_at(t);
+        let right = self.pelvis_heights.partition_point(|sample| sample.0 <= t);
+        let prev = right
+            .checked_sub(1)
+            .and_then(|i| self.pelvis_heights.get(i));
+        offset[2] = match (prev, self.pelvis_heights.get(right)) {
+            (Some(&(a, x)), Some(&(b, y))) => x + (y - x) * f64::from((t - a) / (b - a)),
+            (Some(&(_, x)), None) | (None, Some(&(_, x))) => x,
+            _ => 0.0,
+        };
+        offset
+    }
+
+    fn prepare_pelvis_heights(&mut self) {
+        if self.pelvis_offsets.is_empty() || self.legs.iter().all(|leg| leg.sole.is_empty()) {
+            return;
+        }
+        let mut times = sample_times(self.duration(), PLANT_SAMPLE_HZ);
+        times.extend(
+            self.legs
+                .iter()
+                .flat_map(|leg| leg.plants.iter().flat_map(|p| [p.start, p.end])),
+        );
+        times.sort_by(f32::total_cmp);
+        times.dedup();
+        let demands: Vec<_> = times
+            .iter()
+            .map(|&t| {
+                let contacts: Vec<_> = self
+                    .legs
+                    .iter()
+                    .filter(|leg| {
+                        !leg.sole.is_empty() && leg.plants.iter().any(|plant| plant.contains(t))
+                    })
+                    .collect();
+                if contacts.is_empty() {
+                    return None;
+                }
+                let source = source_worlds(
+                    &self.source,
+                    self.clip_index,
+                    t,
+                    false,
+                    self.source_velocity,
+                );
+                let (_, worlds) = self.copy_pose(&source);
+                let offset = self.pelvis_horizontal_at(t);
+                let legs: Vec<_> = contacts
+                    .into_iter()
+                    .map(|leg| {
+                        let goal = self.foot_goal(leg, &worlds, t, offset);
+                        let hip = v_add(pos_of(&worlds[leg.tgt_thigh]), offset);
+                        let (segments, l1, l2) =
+                            limb_vectors(&worlds, [leg.tgt_thigh, leg.tgt_shin, leg.tgt_foot]);
+                        let horizontal =
+                            (goal.position[0] - hip[0]).hypot(goal.position[1] - hip[1]);
+                        ContactHeight {
+                            horizontal,
+                            base: goal.floor - hip[2],
+                            lengths: [l1, l2],
+                            bend: bend_angle(segments),
+                        }
+                    })
+                    .collect();
+                Some(contact_height(&legs, self.leg_reach))
+            })
+            .collect();
+        let mut support: Vec<_> = times
+            .iter()
+            .zip(&demands)
+            .filter_map(|(&t, x)| x.map(|(best, _, _, _)| (t, best)))
+            .collect();
+        if support.is_empty() {
+            return;
+        }
+        let mut heights: Vec<_> = support.iter().map(|p| p.1).collect();
+        heights.sort_by(f64::total_cmp);
+        self.pelvis_height_constant = percentile(&heights, 0.5);
+        let constant = self.pelvis_height_constant;
+        // Interpolate across unsupported time. The target of the next swing foot
+        // does not enter the height solve.
+        support.insert(0, (f32::NEG_INFINITY, support[0].1));
+        support.push((f32::INFINITY, support.last().unwrap().1));
+        let raw: Vec<_> = times
+            .iter()
+            .map(|&t| {
+                let i = support.partition_point(|p| p.0 <= t);
+                let (a, x) = support[i - 1];
+                let (b, y) = support[i];
+                let mix = if a.is_finite() && b.is_finite() {
+                    smooth_unit(f64::from((t - a) / (b - a)))
+                } else {
+                    0.0
+                };
+                (t, x - constant + (y - x) * mix)
+            })
+            .collect();
+        let preferred_heights: Vec<_> = raw
+            .iter()
+            .map(|&(t, _)| constant + smooth_height(&raw, t, 0.055))
+            .collect();
+        let mut heights = preferred_heights.clone();
+        // Keep contact reachable, but absorb isolated changes in preferred
+        // knee flexion over several samples rather than stepping the pelvis.
+        // Penalize curvature of the correction, preserving the copied bob.
+        for _ in 0..96 {
+            for i in 0..heights.len() {
+                let mut value = preferred_heights[i];
+                let mut weight = 1.0;
+                let current = heights[i];
+                if let Some((_, low, high, _)) = demands[i] {
+                    let nearest = current.clamp(low, high);
+                    if nearest != current {
+                        value += nearest * 5.0;
+                        weight += 5.0;
+                    }
+                }
+                for j in i.saturating_sub(1).max(1)..=(i + 1).min(heights.len().saturating_sub(2)) {
+                    let left = f64::from(raw[j].0 - raw[j - 1].0);
+                    let right = f64::from(raw[j + 1].0 - raw[j].0);
+                    let blend = left / (left + right);
+                    let coefficients = [1.0 - blend, -1.0, blend];
+                    let k = i + 1 - j;
+                    let coefficient = coefficients[k];
+                    let others = (0..3)
+                        .filter(|&m| m != k)
+                        .map(|m| coefficients[m] * heights[j + m - 1])
+                        .sum::<f64>();
+                    let curvature_weight = 85.0;
+                    value -= curvature_weight * coefficient * others;
+                    weight += curvature_weight * coefficient * coefficient;
+                }
+                heights[i] =
+                    demands[i].map_or(value / weight, |(_, _, _, cap)| (value / weight).min(cap));
+            }
+        }
+        self.pelvis_heights = times.into_iter().zip(heights).collect();
     }
 
     fn prepare_boot_rotations(&mut self) {
@@ -2235,7 +2544,7 @@ impl RetargetSession {
 
     fn foot_goal(&self, leg: &CompiledLeg, worlds: &[Mat4d], t: f32, offset: V3) -> FootGoal {
         let ankle = v_add(pos_of(&worlds[leg.tgt_foot]), offset);
-        let (mut position, weight, _, _) = if self.plant_lock {
+        let (mut position, weight, locked_rotation, _) = if self.plant_lock {
             blended_plant(&leg.plants, t, ankle, PLANT_BLEND_SECONDS)
         } else {
             (ankle, 0.0, Q_ID, None)
@@ -2274,14 +2583,37 @@ impl RetargetSession {
                 .map_or(leg.rest_ankle_height, |z| self.tgt_floor_z - z)
         };
         let floor = floor_for(rotation, toe_rotation);
-        let clearance = (floor - position[2]).max(0.0);
-        position[2] += clearance;
+        if self.toe_limits == [0.0; 2]
+            && weight > 0.0
+            && weight < 1.0
+            && let Some(edges) = leg.sole_edges
+        {
+            // The currently lower edge carries the sole while the foot is rolling.
+            // Transfer the contact from one edge to the other continuously near flat.
+            let rolled = edges.map(|edge| q_rot(rotation, edge));
+            let front = smooth_unit(0.5 + (rolled[0][2] - rolled[1][2]) / 0.012);
+            let flat = edges.map(|edge| q_rot(locked_rotation, edge));
+            let shift = v_add(
+                v_scale(v_sub(flat[0], rolled[0]), 1.0 - front),
+                v_scale(v_sub(flat[1], rolled[1]), front),
+            );
+            let contact = smooth_unit(1.0 - (position[2] - floor) / 0.025);
+            position[0] += shift[0] * weight * contact;
+            position[1] += shift[1] * weight * contact;
+        }
+        let original_z = position[2];
+        if !self.pelvis_heights.is_empty() && !leg.sole.is_empty() {
+            position[2] += (floor - position[2]) * weight;
+        }
+        position[2] = position[2].max(floor);
+        let clearance = (position[2] - original_z).max(0.0);
         FootGoal {
             position,
             rotation,
             toe_rotation,
             weight,
             clearance,
+            floor,
             turn: roll_weight > 0.0 || !leg.boot_rotations.is_empty(),
         }
     }
@@ -2351,9 +2683,18 @@ impl RetargetSession {
                 } else {
                     desired
                 };
-                let projected = v_scale(direction, radius);
-                position[0] = hip[0] + projected[0];
-                position[1] = hip[1] + projected[1];
+                let contact = if self.pelvis_heights.is_empty() || leg.sole.is_empty() {
+                    0.0
+                } else {
+                    goal.weight
+                };
+                // Trade at most two millimetres of lock error for knee fidelity
+                // when the two supports need different pelvis heights.
+                let correction = radius - length;
+                let shift =
+                    correction * (1.0 - contact) + correction.clamp(-0.002, 0.002) * contact;
+                position[0] += direction[0] * shift;
+                position[1] += direction[1] * shift;
             }
             let axis = v_sub(ankle, hip);
             let ray = v_sub(position, hip);
@@ -2388,7 +2729,9 @@ impl RetargetSession {
                 None,
                 goal.rotation,
             );
-            if let Some((toe, rotation)) = leg.tgt_toe.zip(goal.toe_rotation) {
+            if self.toe_limits != [0.0; 2]
+                && let Some((toe, rotation)) = leg.tgt_toe.zip(goal.toe_rotation)
+            {
                 set_node_world_tr(
                     &self.target,
                     locals,
@@ -2430,6 +2773,10 @@ impl RetargetSession {
         extra_ik: &[ResolvedIk],
     ) -> Vec<BoneMatrix> {
         let (_, worlds) = self.eval_locals_and_worlds(time_seconds, looping, extra_ik);
+        self.bones_from_worlds(&worlds)
+    }
+
+    fn bones_from_worlds(&self, worlds: &[Mat4d]) -> Vec<BoneMatrix> {
         self.target
             .joints
             .iter()
@@ -2469,6 +2816,7 @@ impl RetargetSession {
             .iter()
             .map(|leg| RetargetLegMetrics {
                 foot_pitch_degrees: leg.pitch_degrees,
+                toe_neutral_degrees: leg.toe_hinge.as_ref().map(|toe| toe.neutral.to_degrees()),
                 plants_seconds: leg.plants.iter().map(|p| [p.start, p.end]).collect(),
                 ..RetargetLegMetrics::default()
             })
@@ -2479,6 +2827,12 @@ impl RetargetSession {
         let mut prev_pelvis: Option<[V3; 2]> = None;
         let mut prev_velocity: Option<[V3; 2]> = None;
         let mut speed_changes = [Vec::new(), Vec::new()];
+        let mut vertical_changes = [Vec::new(), Vec::new()];
+        let mut z_offsets = Vec::new();
+        let mut source_z = Vec::new();
+        let mut target_z = Vec::new();
+        let mut gaps = vec![Vec::new(); self.legs.len()];
+        let mut prev_sole = vec![None; self.legs.len()];
         let mut prev_boots = vec![[None, None]; self.legs.len()];
         let mut pelvis_height_max_mm: f64 = 0.0;
         let mut pelvis_horizontal_max_mm: f64 = 0.0;
@@ -2488,9 +2842,14 @@ impl RetargetSession {
             let src_worlds = source_worlds(&self.source, self.clip_index, t, false, self.source_velocity);
 
             let (_, fk) = self.copy_pose(&src_worlds);
+            if let Some(pelvis) = self.src_pelvis.or(self.src_root) {
+                source_z.push((t, pos_of(&src_worlds[pelvis])[2] * self.stride_ratio));
+            }
             if let Some(pelvis) = self.tgt_pelvis.or(self.tgt_root) {
                 let positions = [pos_of(&fk[pelvis]), pos_of(&worlds[pelvis])];
                 let offset = v_sub(positions[1], positions[0]);
+                z_offsets.push(offset[2] * 1000.0);
+                target_z.push((t, positions[1][2]));
                 if let Some(prev) = prev_pelvis {
                     let dt = f64::from(t - times[frame - 1]);
                     if dt >= 0.999 * f64::from(fps.recip()) {
@@ -2498,6 +2857,8 @@ impl RetargetSession {
                         if let Some(prior) = prev_velocity {
                             for (i, changes) in speed_changes.iter_mut().enumerate() {
                                 changes.push(ground_mm(steps[i], prior[i]));
+                                vertical_changes[i]
+                                    .push((steps[i][2] - prior[i][2]).abs() * 1000.0);
                             }
                         }
                         prev_velocity = Some(steps);
@@ -2514,6 +2875,11 @@ impl RetargetSession {
                 prev_offset = Some(offset);
             }
 
+            let skinned = self
+                .legs
+                .iter()
+                .any(|leg| !leg.sole.is_empty())
+                .then(|| self.target.skin(&self.bones_from_worlds(&worlds)));
             for (li, leg) in self.legs.iter().enumerate() {
                 let chain = [leg.tgt_thigh, leg.tgt_shin, leg.tgt_foot];
                 let (segments, l1, l2) = limb_vectors(&worlds, chain);
@@ -2522,6 +2888,22 @@ impl RetargetSession {
                 let source_angle = bend_angle(source_segments).to_degrees();
                 let target_angle = bend_angle(segments).to_degrees();
                 let metric = &mut leg_metrics[li];
+                if let Some((mesh, planes)) = skinned.as_ref().zip(leg.sole_planes) {
+                    if let Some(axis) = sole_direction(&mesh.places, planes) {
+                        let bend = step_angle([0.0, 0.0, 1.0], axis);
+                        metric.sole_bend_max_degrees =
+                            Some(metric.sole_bend_max_degrees.unwrap_or(0.0).max(bend));
+                        if let Some(last) = prev_sole[li] {
+                            metric.sole_bend_step_max_degrees = Some(
+                                metric
+                                    .sole_bend_step_max_degrees
+                                    .unwrap_or(0.0)
+                                    .max(step_angle(last, axis)),
+                            );
+                        }
+                        prev_sole[li] = Some(axis);
+                    }
+                }
                 let [prev_src_boot, prev_tgt_boot] = &mut prev_boots[li];
                 for (toe, positions, foot, prev, turn, pitch) in [
                     (
@@ -2581,6 +2963,24 @@ impl RetargetSession {
                 }
                 let cur_pos = pos_of(&worlds[leg.tgt_foot]);
                 if let Some(plant) = plant {
+                    let sole_gap_mm = skinned.as_ref().and_then(|mesh| {
+                        leg.sole
+                            .iter()
+                            .map(|p| {
+                                (f64::from(mesh.places[p.corner][2]) - self.tgt_floor_z) * 1000.0
+                            })
+                            .reduce(f64::min)
+                    });
+                    if let Some(gap) = sole_gap_mm {
+                        gaps[li].push(gap);
+                        if gap > 5.0 {
+                            metric.sole_gap_above_5mm.push(RetargetGapFrame {
+                                frame,
+                                time_seconds: t,
+                                gap_mm: gap,
+                            });
+                        }
+                    }
                     let ankle_drift_mm = ground_mm(cur_pos, plant.ankle);
                     let toe_drift_mm = leg
                         .tgt_toe
@@ -2592,6 +2992,7 @@ impl RetargetSession {
                             Some(metric.toe_drift_max_mm.unwrap_or(0.0).max(drift));
                     }
                     if knee_error_deg >= 1.0
+                        || sole_gap_mm.is_some_and(|gap| gap.abs() > 2.0)
                         || ankle_drift_mm > 5.0
                         || toe_drift_mm.is_some_and(|drift| drift > 5.0)
                     {
@@ -2601,6 +3002,7 @@ impl RetargetSession {
                             knee_error_deg,
                             ankle_drift_mm,
                             toe_drift_mm,
+                            sole_gap_mm,
                             unreachable,
                             floor_lift_mm: if self.feet {
                                 goal.clearance * 1000.0
@@ -2676,7 +3078,18 @@ impl RetargetSession {
 
         let mut left_leg = None;
         let mut right_leg = None;
-        for ((leg, mut metric), [stance, swing]) in self.legs.iter().zip(leg_metrics).zip(errors) {
+        for (((leg, mut metric), [stance, swing]), mut gap) in
+            self.legs.iter().zip(leg_metrics).zip(errors).zip(gaps)
+        {
+            gap.sort_by(f64::total_cmp);
+            if let (Some(&min), Some(&max)) = (gap.first(), gap.last()) {
+                metric.planted_sole_gap = Some(RetargetSoleGap {
+                    median_mm: percentile(&gap, 0.5),
+                    p90_mm: percentile(&gap, 0.9),
+                    min_mm: min,
+                    max_mm: max,
+                });
+            }
             metric.stance_knee_error_deg = error_stats(&stance);
             metric.swing_knee_error_deg = error_stats(&swing);
             if leg.is_left {
@@ -2686,6 +3099,19 @@ impl RetargetSession {
             }
         }
 
+        let [copy_vertical, target_vertical] = vertical_changes;
+        let pelvis_height_fit =
+            (!z_offsets.is_empty() && !source_z.is_empty()).then(|| RetargetHeightFit {
+                constant_mm: self.pelvis_height_constant * 1000.0,
+                min_offset_mm: z_offsets.iter().copied().fold(f64::INFINITY, f64::min),
+                max_offset_mm: z_offsets.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                max_offset_step_mm: z_offsets
+                    .windows(2)
+                    .map(|x| (x[1] - x[0]).abs())
+                    .fold(0.0, f64::max),
+                scaled_source_bob_mm: height_bob(&source_z),
+                target_bob_mm: height_bob(&target_z),
+            });
         let [copy_changes, target_changes] = speed_changes;
         RetargetMetrics {
             frames: times.len(),
@@ -2706,6 +3132,9 @@ impl RetargetSession {
             left_leg,
             right_leg,
             pelvis_height_max_mm,
+            pelvis_height_fit,
+            pelvis_vertical_speed_change_copy: speed_change_stats(copy_vertical),
+            pelvis_vertical_speed_change_target: speed_change_stats(target_vertical),
             pelvis_horizontal_max_mm,
             pelvis_horizontal_step_max_mm,
             pelvis_speed_change_copy: speed_change_stats(copy_changes),
@@ -2752,33 +3181,292 @@ fn level_foot_rotation(fk_rot: Q4, rest_rot: Q4) -> Q4 {
     q_mul(swing, fk_rot)
 }
 
-/// Cache shoe geometry in bind joint frames so floor clearance can be evaluated before leg IK.
-fn compile_sole(target: &Skeleton, ankle: usize, toe: Option<usize>, rest: &[Mat4d]) -> Vec<SolePoint> {
-    let ankle_joint = target.joints.iter().position(|joint| joint.node as usize == ankle);
-    let toe_joint = toe.and_then(|node| target.joints.iter().position(|joint| joint.node as usize == node));
-    let mut seen = BTreeSet::new();
-    target.rest_places.iter().zip(&target.weights).filter_map(|(&position, skin)| {
-        let mut ankle_weight = 0.0;
-        let mut toe_weight = 0.0;
-        for (joint, weight) in skin.joints.map(usize::from).into_iter().zip(skin.weights) {
-            if Some(joint) == ankle_joint {
-                ankle_weight += weight;
-            } else if Some(joint) == toe_joint {
-                toe_weight += weight;
-            }
+/// A support leg's vertical root offset as a function of its knee flexion.
+struct ContactHeight {
+    horizontal: f64,
+    base: f64,
+    lengths: [f64; 2],
+    bend: f64,
+}
+
+impl ContactHeight {
+    fn height_for_radius(&self, radius: f64) -> f64 {
+        self.base
+            + (radius * radius - self.horizontal * self.horizontal)
+                .max(0.0)
+                .sqrt()
+    }
+
+    fn radius_for_bend(&self, angle: f64) -> f64 {
+        let [a, b] = self.lengths;
+        (a * a + b * b + 2.0 * a * b * angle.cos()).max(0.0).sqrt()
+    }
+
+    fn bend_at_height(&self, height: f64) -> f64 {
+        let [a, b] = self.lengths;
+        let distance = self.horizontal.hypot((height - self.base).max(0.0));
+        ((distance * distance - a * a - b * b) / (2.0 * a * b))
+            .clamp(-1.0, 1.0)
+            .acos()
+    }
+}
+
+fn contact_height(legs: &[ContactHeight], leg_reach: f64) -> (f64, f64, f64, f64) {
+    let mut low = f64::NEG_INFINITY;
+    let mut high = f64::INFINITY;
+    let mut preferred = f64::INFINITY;
+    let mut cap = f64::INFINITY;
+    let tolerance = 0.65_f64.to_radians();
+    for leg in legs {
+        let max_radius = leg.lengths.iter().sum::<f64>() * leg_reach;
+        let min_radius = leg.radius_for_bend((leg.bend + tolerance).min(std::f64::consts::PI));
+        let straight_radius = leg.radius_for_bend((leg.bend - tolerance).max(0.0));
+        low = low.max(leg.height_for_radius(min_radius.min(max_radius)));
+        high = high.min(leg.height_for_radius(straight_radius.min(max_radius)));
+        preferred =
+            preferred.min(leg.height_for_radius(leg.radius_for_bend(leg.bend).min(max_radius)));
+        cap = cap.min(leg.height_for_radius(max_radius));
+    }
+    if low <= high {
+        return (preferred.clamp(low, high), low, high, cap);
+    }
+    // When the two knee bands disagree, keep both goals reachable and minimize
+    // the sum of squared flexion errors between their preferred heights.
+    let mut a = preferred.min(cap);
+    let mut b = low.min(cap).max(a);
+    let error = |z| {
+        legs.iter()
+            .map(|leg| (leg.bend_at_height(z) - leg.bend).powi(2))
+            .sum::<f64>()
+    };
+    for _ in 0..18 {
+        let left = a + (b - a) / 3.0;
+        let right = b - (b - a) / 3.0;
+        if error(left) < error(right) {
+            b = right;
+        } else {
+            a = left;
         }
-        if ankle_weight + toe_weight < 0.5 || !seen.insert((position.map(f32::to_bits), toe_weight.to_bits())) {
-            return None;
-        }
-        // A shin contribution on the upper shoe follows the ankle in this support estimate.
-        let world = position.map(f64::from);
-        let joint_position = |node| q_rot(q_inv(world_rot(&rest[node])), v_sub(world, pos_of(&rest[node])));
-        Some(SolePoint {
-            ankle: joint_position(ankle),
-            toe: toe.map_or([0.0; 3], joint_position),
-            toe_weight: f64::from(toe_weight),
+    }
+    let optimum = (a + b) * 0.5;
+    (optimum, optimum, optimum, cap)
+}
+
+fn smooth_height(track: &[(f32, f64)], t: f32, sigma: f32) -> f64 {
+    let first = track.partition_point(|p| p.0 < t - 3.0 * sigma);
+    let last = track.partition_point(|p| p.0 <= t + 3.0 * sigma);
+    let (sum, total) =
+        track[first..last]
+            .iter()
+            .fold((0.0, 0.0), |(sum, total), &(time, height)| {
+                let d = f64::from((time - t) / sigma);
+                let w = (-0.5 * d * d).exp();
+                (sum + w * height, total + w)
+            });
+    sum / total
+}
+
+fn percentile(sorted: &[f64], q: f64) -> f64 {
+    let rank = (sorted.len() - 1) as f64 * q;
+    let low = sorted[rank.floor() as usize];
+    let high = sorted[rank.ceil() as usize];
+    low + (high - low) * rank.fract()
+}
+
+fn height_bob(track: &[(f32, f64)]) -> f64 {
+    let mut residuals: Vec<_> = track
+        .iter()
+        .map(|&(t, z)| z - smooth_height(track, t, 0.30))
+        .collect();
+    residuals.sort_by(f64::total_cmp);
+    (percentile(&residuals, 0.95) - percentile(&residuals, 0.05)) * 1000.0
+}
+
+fn smooth_unit(u: f64) -> f64 {
+    let u = u.clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
+fn axis_turn(axis: V3, angle: f64) -> Q4 {
+    let (sin, cos) = (angle * 0.5).sin_cos();
+    let [x, y, z] = v_scale(axis, sin);
+    [x, y, z, cos]
+}
+
+fn toe_axis(worlds: &[Mat4d], foot: usize, toe: usize) -> Option<V3> {
+    let forward = v_sub(pos_of(&worlds[toe]), pos_of(&worlds[foot]));
+    let axis = v_norm(v_cross(forward, [0.0, 0.0, 1.0]))?;
+    Some(q_rot(q_inv(world_rot(&worlds[foot])), axis))
+}
+
+fn toe_twist(relative: Q4, rest: Q4, axis: V3) -> f64 {
+    let [x, y, z, w] = q_mul(relative, q_inv(rest));
+    let sin = v_dot([x, y, z], axis) * if w < 0.0 { -1.0 } else { 1.0 };
+    2.0 * sin.atan2(w.abs())
+}
+
+fn soft_toe_limit(angle: f64, limits: [f64; 2]) -> f64 {
+    let limit = limits[usize::from(angle < 0.0)].to_radians();
+    if limit <= 0.0 {
+        return 0.0;
+    }
+    let knee = 0.7 * limit;
+    let magnitude = angle.abs();
+    let eased = if magnitude <= knee {
+        magnitude
+    } else {
+        limit - (limit - knee) * (-(magnitude - knee) / (limit - knee)).exp()
+    };
+    eased.copysign(angle)
+}
+
+fn sole_vertices(target: &Skeleton, bone: usize) -> Vec<usize> {
+    let Some(joint) = target
+        .joints
+        .iter()
+        .position(|joint| joint.node as usize == bone)
+    else {
+        return Vec::new();
+    };
+    let mut vertices: Vec<_> = target
+        .weights
+        .iter()
+        .enumerate()
+        .filter_map(|(i, skin)| {
+            let weight: f32 = skin
+                .joints
+                .map(usize::from)
+                .into_iter()
+                .zip(skin.weights)
+                .filter_map(|(j, w)| (j == joint).then_some(w))
+                .sum();
+            (weight >= 0.9).then_some(i)
         })
-    }).collect()
+        .collect();
+    let lowest = vertices
+        .iter()
+        .map(|&i| target.rest_places[i][2])
+        .reduce(f32::min);
+    vertices.retain(|&i| lowest.is_some_and(|z| target.rest_places[i][2] <= z + 0.001));
+    vertices
+}
+
+fn plane_normal(places: &[Vec3], [a, b, c]: [usize; 3]) -> V3 {
+    let a = places[a].map(f64::from);
+    v_cross(
+        v_sub(places[b].map(f64::from), a),
+        v_sub(places[c].map(f64::from), a),
+    )
+}
+
+fn sole_direction(places: &[Vec3], [heel, toe]: [[usize; 3]; 2]) -> Option<V3> {
+    let n = v_norm(plane_normal(places, heel))?;
+    let x = v_norm(v_sub(
+        places[heel[1]].map(f64::from),
+        places[heel[0]].map(f64::from),
+    ))?;
+    let y = v_cross(n, x);
+    let front = v_norm(plane_normal(places, toe))?;
+    Some([v_dot(front, x), v_dot(front, y), v_dot(front, n)])
+}
+
+fn sole_plane(target: &Skeleton, bone: usize) -> Option<[usize; 3]> {
+    let points = sole_vertices(target, bone);
+    let &a = points.first()?;
+    let at = target.rest_places[a].map(f64::from);
+    let &b = points.iter().max_by(|&&i, &&j| {
+        v_len(v_sub(target.rest_places[i].map(f64::from), at))
+            .total_cmp(&v_len(v_sub(target.rest_places[j].map(f64::from), at)))
+    })?;
+    let &c = points.iter().max_by(|&&i, &&j| {
+        v_len(plane_normal(&target.rest_places, [a, b, i]))
+            .total_cmp(&v_len(plane_normal(&target.rest_places, [a, b, j])))
+    })?;
+    let normal = plane_normal(&target.rest_places, [a, b, c]);
+    (v_len(normal) > 1e-8).then_some(if normal[2] > 0.0 {
+        [a, c, b]
+    } else {
+        [a, b, c]
+    })
+}
+
+fn sole_edges(target: &Skeleton, ankle: usize, toe: usize, rest: &[Mat4d]) -> Option<[V3; 2]> {
+    let origin = pos_of(&rest[ankle]);
+    let toe_dir = v_sub(pos_of(&rest[toe]), origin);
+    let forward = v_norm([toe_dir[0], toe_dir[1], 0.0])?;
+    let local = q_inv(world_rot(&rest[ankle]));
+    let edge = |bone: usize, sign: f64| {
+        let vertices = sole_vertices(target, bone);
+        let point = |i: usize| target.rest_places[i].map(f64::from);
+        let farthest = vertices
+            .iter()
+            .map(|&i| sign * v_dot(forward, point(i)))
+            .reduce(f64::max)?;
+        let (sum, count) = vertices
+            .iter()
+            .map(|&i| point(i))
+            .filter(|&p| sign * v_dot(forward, p) >= farthest - 0.001)
+            .fold(([0.0; 3], 0.0_f64), |(sum, n), point| {
+                (v_add(sum, point), n + 1.0)
+            });
+        Some(q_rot(local, v_sub(v_scale(sum, count.recip()), origin)))
+    };
+    Some([edge(ankle, -1.0_f64)?, edge(toe, 1.0_f64)?])
+}
+
+fn compile_sole(
+    target: &Skeleton,
+    ankle: usize,
+    toe: Option<usize>,
+    rest: &[Mat4d],
+) -> Vec<SolePoint> {
+    let ankle_joint = target
+        .joints
+        .iter()
+        .position(|joint| joint.node as usize == ankle);
+    let toe_joint = toe.and_then(|node| {
+        target
+            .joints
+            .iter()
+            .position(|joint| joint.node as usize == node)
+    });
+    let mut seen = BTreeSet::new();
+    target
+        .rest_places
+        .iter()
+        .zip(&target.weights)
+        .enumerate()
+        .filter_map(|(corner, (&position, skin))| {
+            let mut ankle_weight = 0.0;
+            let mut toe_weight = 0.0;
+            for (joint, weight) in skin.joints.map(usize::from).into_iter().zip(skin.weights) {
+                if Some(joint) == ankle_joint {
+                    ankle_weight += weight;
+                } else if Some(joint) == toe_joint {
+                    toe_weight += weight;
+                }
+            }
+            if ankle_weight + toe_weight < 0.5
+                || !seen.insert((position.map(f32::to_bits), toe_weight.to_bits()))
+            {
+                return None;
+            }
+            // A shin contribution on the upper shoe follows the ankle in this support estimate.
+            let world = position.map(f64::from);
+            let joint_position = |node| {
+                q_rot(
+                    q_inv(world_rot(&rest[node])),
+                    v_sub(world, pos_of(&rest[node])),
+                )
+            };
+            Some(SolePoint {
+                corner,
+                ankle: joint_position(ankle),
+                toe: toe.map_or([0.0; 3], joint_position),
+                toe_weight: f64::from(toe_weight),
+            })
+        })
+        .collect()
 }
 
 /// Computes a knee or elbow pole target from the source limb's bend plane.
