@@ -2,6 +2,11 @@
 #include "rendom/shading/post.slang"
 
 #if COMPOSITE
+#if POINTS
+#include "grain.slang"
+StructuredBuffer<uint> dust_low;
+StructuredBuffer<uint> dust_high;
+#endif
 struct CompParams
 {
     uint2 size;
@@ -34,6 +39,10 @@ void main(uint3 id : SV_DispatchThreadID)
         if (unique_count > 3u) acc += edge_light[meta.w] * float((packed >> 12u) & 0xfu);
         c = acc * 0.25;
     }
+#if POINTS
+    for (uint i = 0u; i < 3u; i++)
+        c[i] += light_of(dust_low[3 * at + i], dust_high[3 * at + i]);
+#endif
     mean_image[id.xy] = float4(c, 1.0);
     if (cparams.write_linear != 0u) linear_out[at] = c;
 }

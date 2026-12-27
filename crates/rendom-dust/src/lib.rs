@@ -241,6 +241,19 @@ struct Whole {
     share: f32,
 }
 
+/// Direct grain lighting and drawing against Fast's resolved visibility.
+pub struct RasterDust {
+    lit: Kernel,
+    splat: Kernel,
+}
+
+/// The resolved front surface and the additional surfaces at mixed-coverage pixels.
+pub struct RasterDepth {
+    pub hits: BufferId,
+    pub edge_hits: BufferId,
+    pub msaa_meta: BufferId,
+}
+
 /// The shaders.
 pub struct Dust {
     lit: Kernel,
@@ -307,16 +320,73 @@ impl Sum {
     }
 }
 
+fn source(file: &str, look: impl Fn(ShaderSource) -> ShaderSource) -> ShaderSource {
+    let source = ShaderSource::file(format!("{SLANG_FOLDER}/{file}.slang"));
+    look(source.include_dir(SLANG_FOLDER))
+}
+
+impl RasterDust {
+    /// Compiles just the kernels used by the raster path.
+    pub fn new(
+        look: impl Fn(ShaderSource) -> ShaderSource,
+        mut compile: impl FnMut(&ShaderSource) -> Result<Kernel, Error>,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            lit: compile(&source("lit", &look))?,
+            splat: compile(&source("splat", look).define("RASTER_DEPTH", 1))?,
+        })
+    }
+
+    /// Asks one shadow ray per lit grain.
+    pub fn light<F: NoUninit>(
+        &self,
+        g: &mut Graph,
+        lights: &Lights<F>,
+        objects: &[Values],
+        rest: BufferId,
+        now: BufferId,
+        rows: u32,
+    ) -> Asked {
+        light(&self.lit, g, lights, objects, rest, now, rows, None)
+    }
+
+    /// Draws the grains and returns the two integer words of the RGB sum for the composite.
+    pub fn draw<F>(
+        &self,
+        g: &mut Graph,
+        sample: &Sample<F>,
+        objects: &[Values],
+        lit: Lit,
+        size: [u32; 2],
+        depth: &RasterDepth,
+    ) -> [BufferId; 2] {
+        let sum = Sum::new(g, size);
+        splat(
+            g,
+            sample,
+            objects,
+            lit,
+            sum,
+            size,
+            &self.splat,
+            "dust.draw",
+            &[
+                ("depth_hits", depth.hits),
+                ("depth_edges", depth.edge_hits),
+                ("depth_meta", depth.msaa_meta),
+            ],
+        );
+        [sum.low, sum.high]
+    }
+}
+
 impl Dust {
     /// Compiles the shaders. `look` adds to a source what the shaders of `rendom-look` need to be included.
     pub fn new(
         look: impl Fn(ShaderSource) -> ShaderSource,
         mut compile: impl FnMut(&ShaderSource) -> Result<Kernel, Error>,
     ) -> Result<Self, Error> {
-        let source = |file: &str| {
-            let source = ShaderSource::file(format!("{SLANG_FOLDER}/{file}.slang"));
-            look(source.include_dir(SLANG_FOLDER))
-        };
+        let source = |file| source(file, &look);
         Ok(Self {
             lit: compile(&source("lit"))?,
             depth: compile(&source("depth"))?,
@@ -346,33 +416,7 @@ impl Dust {
         rows: u32,
         water: Option<Water>,
     ) -> Asked {
-        let size = [ROW, rows.div_ceil(ROW).max(1)];
-        let places = u64::from(size[0]) * u64::from(size[1]);
-        let rays = g.temp_buffer("rays of grains", size_of::<Ray>() as u64 * places);
-        let grains = g.temp_buffer("light of grains", GRAIN * u64::from(rows));
-        g.fill(rays, 0);
-        g.fill(grains, 0);
-        for values in objects.iter().filter(|o| o.count > 0) {
-            let params = LitParams {
-                values: *values,
-                water: water.map_or(0.0, |w| w.level),
-                has_water: u32::from(water.is_some()),
-            };
-            Bind::new(g, "dust.light", &self.lit)
-                .constants("frame", &lights.frame)
-                .constants("lit", &params)
-                .read("stage", lights.stage)
-                .read("spots", lights.spots)
-                .read("lamps", lights.lamps)
-                .read("briefs", lights.briefs)
-                .read("clusters", lights.clusters)
-                .read("rest", rest)
-                .read("now", now)
-                .update("asked", rays)
-                .update("grains", grains)
-                .threads([values.count, 1]);
-        }
-        Asked { rays, size, grains }
+        light(&self.lit, g, lights, objects, rest, now, rows, water)
     }
 
     /// Joins the question with its answer: one `uint` for each ray, 1 free. `rest` holds the grains at rest.
@@ -437,7 +481,17 @@ impl Dust {
             .read("memory", sample.memory.unwrap_or(sample.hits))
             .write("depth", depth)
             .threads(size);
-        self.splat(g, sample, objects, lit, sums.direct, size, 0, depth);
+        splat(
+            g,
+            sample,
+            objects,
+            lit,
+            sums.direct,
+            size,
+            &self.splat[0],
+            "dust.draw",
+            &[("depth", depth)],
+        );
         let (Some((water, Mirror(kept))), Some(sum)) = (sample.water, sums.water) else {
             return;
         };
@@ -446,7 +500,17 @@ impl Dust {
             return;
         }
         let image = Sum::new(g, size);
-        self.splat(g, sample, objects, lit, image, size, 1, kept);
+        splat(
+            g,
+            sample,
+            objects,
+            lit,
+            image,
+            size,
+            &self.splat[1],
+            "dust.draw in water",
+            &[("kept", kept)],
+        );
         Bind::new(g, "dust.water", &self.water)
             .constants("whole", &Whole { size, share: 1.0 })
             .read("kept", kept)
@@ -455,45 +519,6 @@ impl Dust {
             .update("low", sum.low)
             .update("high", sum.high)
             .threads(size);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn splat<F>(
-        &self,
-        g: &mut Graph,
-        sample: &Sample<F>,
-        objects: &[Values],
-        lit: Lit,
-        sum: Sum,
-        size: [u32; 2],
-        mirror: usize,
-        far: BufferId,
-    ) {
-        let [open, close] = sample.cameras.map(|camera| View::new(camera, size));
-        let [begins, ends] = sample.shutter;
-        for values in objects.iter().filter(|o| o.count > 0) {
-            let params = SplatParams {
-                open,
-                close,
-                values: *values,
-                size,
-                begins,
-                ends,
-                water: sample.water.map_or(0.0, |(water, _)| water.level),
-            };
-            let name = ["dust.draw", "dust.draw in water"][mirror];
-            let mut pass = Bind::new(g, name, &self.splat[mirror])
-                .constants("splat", &params)
-                .read("before", sample.points[0]);
-            pass = pass.read("after", sample.points[1]);
-            pass.read("grains", lit.grains)
-                .read("free", lit.free)
-                .read("rest", lit.rest)
-                .read(["depth", "kept"][mirror], far)
-                .update("low", sum.low)
-                .update("high", sum.high)
-                .threads([values.count, 1]);
-        }
     }
 
     /// Adds the mean of so many `samples` to `light`, the sum over `rounds` rounds: `float3` for each pixel. `mirrored`:
@@ -525,6 +550,87 @@ impl Dust {
                 add(water, &self.total[1], mirrored);
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn light<F: NoUninit>(
+    kernel: &Kernel,
+    g: &mut Graph,
+    lights: &Lights<F>,
+    objects: &[Values],
+    rest: BufferId,
+    now: BufferId,
+    rows: u32,
+    water: Option<Water>,
+) -> Asked {
+    let size = [ROW, rows.div_ceil(ROW).max(1)];
+    let places = u64::from(size[0]) * u64::from(size[1]);
+    let rays = g.temp_buffer("rays of grains", size_of::<Ray>() as u64 * places);
+    let grains = g.temp_buffer("light of grains", GRAIN * u64::from(rows));
+    g.fill(rays, 0);
+    g.fill(grains, 0);
+    for values in objects.iter().filter(|o| o.count > 0) {
+        let params = LitParams {
+            values: *values,
+            water: water.map_or(0.0, |w| w.level),
+            has_water: u32::from(water.is_some()),
+        };
+        Bind::new(g, "dust.light", kernel)
+            .constants("frame", &lights.frame)
+            .constants("lit", &params)
+            .read("stage", lights.stage)
+            .read("spots", lights.spots)
+            .read("lamps", lights.lamps)
+            .read("briefs", lights.briefs)
+            .read("clusters", lights.clusters)
+            .read("rest", rest)
+            .read("now", now)
+            .update("asked", rays)
+            .update("grains", grains)
+            .threads([values.count, 1]);
+    }
+    Asked { rays, size, grains }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn splat<F>(
+    g: &mut Graph,
+    sample: &Sample<F>,
+    objects: &[Values],
+    lit: Lit,
+    sum: Sum,
+    size: [u32; 2],
+    kernel: &Kernel,
+    name: &str,
+    depth: &[(&str, BufferId)],
+) {
+    let [open, close] = sample.cameras.map(|camera| View::new(camera, size));
+    let [begins, ends] = sample.shutter;
+    for values in objects.iter().filter(|o| o.count > 0) {
+        let params = SplatParams {
+            open,
+            close,
+            values: *values,
+            size,
+            begins,
+            ends,
+            water: sample.water.map_or(0.0, |(water, _)| water.level),
+        };
+        let mut pass = Bind::new(g, name, kernel)
+            .constants("splat", &params)
+            .read("before", sample.points[0]);
+        pass = pass
+            .read("after", sample.points[1])
+            .read("grains", lit.grains)
+            .read("free", lit.free)
+            .read("rest", lit.rest);
+        for &(binding, buffer) in depth {
+            pass = pass.read(binding, buffer);
+        }
+        pass.update("low", sum.low)
+            .update("high", sum.high)
+            .threads([values.count, 1]);
     }
 }
 
