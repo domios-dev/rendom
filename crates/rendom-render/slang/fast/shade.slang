@@ -100,25 +100,24 @@ float traceShadow(float3 origin, float3 dir, float tmax)
 }
 
 #if MESHES
-// Classify a center ray that may be hitting its own grazing surface.
-static const uint CLEAR_SUN = 0u, BLOCKED_SUN = 1u, SELF_SUN = 2u;
-
-uint sunBlocker(RaytracingAccelerationStructure accel, float3 origin, float3 way, uint row, uint at)
+// One for clear, zero for a cast shadow, or minus the distance to a local self-hit.
+float sunBlocker(RaytracingAccelerationStructure accel, float3 origin, float3 way, uint row, uint at, float reach)
 {
     RayDesc desc = {origin, 0.0, way, FARTHEST};
     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
     q.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, desc);
     q.Proceed();
-    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return CLEAR_SUN;
-    if (q.CommittedInstanceID() != row) return BLOCKED_SUN;
+    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return 1.0;
+    float distance = q.CommittedRayT();
+    if (q.CommittedInstanceID() != row || distance >= reach) return 0.0;
 #if SKINS
     // A front-face hit on another part is a caster. A back-face hit can be
     // the ray exiting the receiving shell through its lining.
     if (q.CommittedTriangleFrontFace() &&
         meshPartOf(row, q.CommittedPrimitiveIndex()) != meshPartOf(row, skins[at].x))
-        return BLOCKED_SUN;
+        return 0.0;
 #endif
-    return SELF_SUN;
+    return -distance;
 }
 
 float meshSunShadow(Hit h, float3 way, float size, uint at, uint packed_face)
@@ -133,17 +132,22 @@ float meshSunShadow(Hit h, float3 way, float size, uint at, uint packed_face)
     if (above >= 3.0 * radius || disagreement <= radius)
         return traceShadow(from, way, FARTHEST);
 
-    uint fly = sparams.has_flying != 0u ? sunBlocker(flying, from, way, h.row, at) : CLEAR_SUN;
-    if (fly == BLOCKED_SUN) return 0.0;
-    uint land = sparams.has_landed != 0u ? sunBlocker(landed, from, way, h.row, at) : CLEAR_SUN;
-    if (land == BLOCKED_SUN || (sparams.planes != 0u && anyPlaneHit(from, way, FARTHEST))) return 0.0;
-    if (fly == CLEAR_SUN && land == CLEAR_SUN) return 1.0;
+    // Narrow lights get a shorter reach. Even very wide lights leave distant
+    // parts of a concave mesh free to cast shadows on each other.
+    float reach = min(4.0 * radius, 0.28);
+    float fly = sparams.has_flying != 0u ? sunBlocker(flying, from, way, h.row, at, reach) : 1.0;
+    if (fly == 0.0) return 0.0;
+    float land = sparams.has_landed != 0u ? sunBlocker(landed, from, way, h.row, at, reach) : 1.0;
+    if (land == 0.0 || (sparams.planes != 0u && anyPlaneHit(from, way, FARTHEST))) return 0.0;
+    float distance = -min(fly, land);
+    if (distance < 0.0) return 1.0;
 
     // Keep the center ray for cast shadows. For a self-hit at the terminator, aim above
     // the face by at most the apparent light width, and fade in the recovered light.
     float bend = 1.0 - smoothstep(radius, 3.0 * radius, above);
     float3 raised = normalize(way + (2.0 * radius * bend) * face);
-    return traceShadow(from, raised, FARTHEST) * lerp(1.0, 0.9, bend);
+    float local = 1.0 - smoothstep(0.7 * reach, reach, distance);
+    return traceShadow(from, raised, FARTHEST) * local * lerp(1.0, 0.9, bend);
 }
 #endif
 
