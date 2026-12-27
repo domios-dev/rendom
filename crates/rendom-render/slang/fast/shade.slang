@@ -47,6 +47,7 @@ RaytracingAccelerationStructure landed;
 RaytracingAccelerationStructure flying;
 #if EDGE_PASS
 StructuredBuffer<uint> edge_counter;
+StructuredBuffer<uint> edge_pixels;
 #endif
 RWStructuredBuffer<float3> out_light;
 #if !EDGE_PASS
@@ -295,7 +296,10 @@ void main(uint3 id : SV_DispatchThreadID)
     uint count = min(edge_counter[0], sparams.max_edges);
     uint at = id.y * 512u + id.x;
     if (at >= count) return;
-    uint2 pixel = id.xy;
+    // The slot comes from an atomic append. Probe the image pixel, independent of append order.
+    uint image_at = edge_pixels[at];
+    uint y = image_at / frame.size.x;
+    uint2 pixel = uint2(image_at - y * frame.size.x, y);
 #else
     if (any(id.xy >= frame.size)) return;
     uint at = id.y * frame.size.x + id.x;
