@@ -590,7 +590,7 @@ mod tests {
         Defaults {
             scene: PathBuf::from("scene.json"),
             time: None,
-            quality: "final".into(),
+            quality: Quality::FILM.into(),
             samples: Some(16),
         }
     }
@@ -606,17 +606,18 @@ mod tests {
             LineAction::Draw { asked, reload } => {
                 assert_eq!(asked.at, vec!["20f"]);
                 assert_eq!(asked.out, Some(PathBuf::from("out/f.png")));
-                assert_eq!(asked.quality, "final");
+                assert_eq!(asked.quality, Quality::FILM);
                 assert_eq!(asked.samples, Some(16));
                 assert!(!reload);
             }
             _ => panic!("expected Draw"),
         }
         // Changing quality without explicit samples resets samples to that quality's default.
-        match parse_line(r#"{"at": 5, "quality": "clay"}"#, &d).unwrap() {
+        let req = format!(r#"{{"at": 5, "quality": "{}"}}"#, Quality::CLAY);
+        match parse_line(&req, &d).unwrap() {
             LineAction::Draw { asked, reload } => {
                 assert_eq!(asked.at, vec!["5f"]);
-                assert_eq!(asked.quality, "clay");
+                assert_eq!(asked.quality, Quality::CLAY);
                 assert_eq!(asked.samples, None);
                 assert!(reload);
             }
@@ -633,7 +634,7 @@ mod tests {
             LineAction::Draw { asked, reload } => {
                 assert_eq!(asked.at, vec!["12f"]);
                 assert_eq!(asked.out, Some(PathBuf::from("out/my frame.png")));
-                assert_eq!(asked.quality, "final");
+                assert_eq!(asked.quality, Quality::FILM);
                 assert_eq!(asked.samples, Some(16));
                 assert!(!reload);
             }
