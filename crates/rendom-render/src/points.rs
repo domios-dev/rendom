@@ -6,7 +6,9 @@ use crate::parts::{Asked, Film, Geometry, Moment, card_tick};
 use crate::shaders::Shaders;
 use rendom_core::time::sample_tick;
 use rendom_core::{Error, Name, PointNow, PointRest, Tick};
-use rendom_dust::{Dust, Lights, Lit, Mirror, Sample, Sums, Values, Water};
+use rendom_dust::{
+    Dust, Lights, Lit, Mirror, RasterDepth, RasterDust, Sample, Sums, Values, Water,
+};
 use rendom_gpu::{Buffer, Kernel};
 use rendom_graph::{BufferId, Graph as Passes};
 use rendom_look::{DUST, Look, Memory, Seen as Shown};
@@ -216,6 +218,35 @@ impl Clouds {
         }))
     }
 
+    fn values(&self, look: &Look, state: &FrameState, mirrors: bool) -> Result<Vec<Values>, Error> {
+        self.all
+            .iter()
+            .map(|cloud| {
+                let v = look.dust(&cloud.look, state)?.unwrap_or_else(|| {
+                    unreachable!("`check` has seen that points have a look of their kind")
+                });
+                Ok(Values {
+                    colour: v.colour,
+                    bright: v.bright,
+                    size: v.size,
+                    glow: v.glow,
+                    soft: v.soft,
+                    streak: v.streak,
+                    forward: v.forward,
+                    near: v.near,
+                    mirror: if cloud.direct || !mirrors {
+                        0.0
+                    } else {
+                        v.mirror
+                    },
+                    first: cloud.first,
+                    count: cloud.mover.rows(),
+                    thin: v.thin,
+                })
+            })
+            .collect()
+    }
+
     /// `PointRest` of all rows.
     pub fn rest(&self, passes: &mut Passes) -> BufferId {
         passes.buffer(&self.rest)
@@ -244,6 +275,88 @@ impl Clouds {
                 .pass(passes, &cloud.kernel, &to, strikes, tick, rows)?;
         }
         Ok(now)
+    }
+}
+
+/// Points drawn with a single camera and a single lighting moment.
+pub(crate) struct FastPoints {
+    dust: RasterDust,
+    clouds: Clouds,
+}
+
+impl FastPoints {
+    pub fn new(shaders: &mut Shaders, film: Film) -> Result<Option<Self>, Error> {
+        if !film.scene.objects.iter().any(|object| {
+            matches!(&object.build, Build::Points { table, .. } if table.rows() > 0)
+        }) {
+            return Ok(None);
+        }
+        let Some(clouds) = Clouds::new(shaders, film)? else {
+            return Ok(None);
+        };
+        let dust = RasterDust::new(rendom_look::with_library, |source| shaders.kernel(source))?;
+        Ok(Some(Self { dust, clouds }))
+    }
+
+    pub fn draw(
+        &self,
+        passes: &mut Passes,
+        moment: &Moment,
+        geometry: &dyn Geometry,
+        look: &Look,
+        stage: &rendom_look::FastStage,
+        depth: &RasterDepth,
+    ) -> Result<[BufferId; 2], Error> {
+        let film = moment.film;
+        let open = Tick(moment.tick.into());
+        let values = self.clouds.values(look, moment.state, false)?;
+        let before = self.clouds.at(passes, film, open)?;
+        let after = if values.iter().any(|v| v.streak != 0.0) {
+            let frame = i64::from(moment.frame);
+            let length = film.time.rate.shutter(frame, moment.state.shutter);
+            let length = length.min(moment.state.shot_end - open).max(Tick(0));
+            let end = stroke_end(open, length, open, 1);
+            if end > open {
+                card_tick(end)?;
+                self.clouds.at(passes, film, end)?
+            } else {
+                before
+            }
+        } else {
+            before
+        };
+
+        let lights = Lights {
+            frame: stage.frame,
+            stage: stage.stage,
+            spots: stage.spots,
+            lamps: stage.lamps,
+            briefs: stage.briefs,
+            clusters: stage.clusters,
+        };
+        let rest = self.clouds.rest(passes);
+        let asked = self
+            .dust
+            .light(passes, &lights, &values, rest, before, self.clouds.rows);
+        let [wide, high] = asked.size;
+        let question = Moment {
+            size: asked.size,
+            ..*moment
+        };
+        let free = geometry.shadow(passes, asked.rays, wide * high, &question);
+        let lit = Dust::lit(asked, free, rest);
+        let sample = Sample {
+            frame: stage.frame,
+            cameras: [moment.camera(); 2],
+            points: [before, after],
+            shutter: [0.0, 1.0],
+            hits: depth.hits,
+            memory: None,
+            water: None,
+        };
+        Ok(self
+            .dust
+            .draw(passes, &sample, &values, lit, moment.size, depth))
     }
 }
 
@@ -284,31 +397,13 @@ impl Points {
         rounds: u32,
         size: [u32; 2],
     ) -> Result<Drawing, Error> {
-        let values = self.clouds.all.iter().map(|cloud| {
-            let v = look.dust(&cloud.look, state)?.unwrap_or_else(|| {
-                unreachable!("`check` has seen that points have a look of their kind")
-            });
-            Ok(Values {
-                colour: v.colour,
-                bright: v.bright,
-                size: v.size,
-                glow: v.glow,
-                soft: v.soft,
-                streak: v.streak,
-                forward: v.forward,
-                near: v.near,
-                mirror: if cloud.direct { 0.0 } else { v.mirror },
-                first: cloud.first,
-                count: cloud.mover.rows(),
-                thin: v.thin,
-            })
-        });
+        let values = self.clouds.values(look, state, true)?;
         Ok(Drawing {
             open,
             length,
             closed,
             samples: rendom_dust::samples(rounds),
-            values: values.collect::<Result<_, Error>>()?,
+            values,
             sums: Sums::new(passes, size, self.water.is_some()),
             lit: None,
             now: None,

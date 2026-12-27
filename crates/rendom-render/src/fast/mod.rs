@@ -13,6 +13,7 @@ use crate::names::names;
 use crate::parts::{Film, Geometry as _, Moment, Mover, Pieces, World, card_tick};
 use crate::pack_out::{PackOutput, PackedTarget, PictureOut, take_gpu_image};
 use crate::pictures::Pictures;
+use crate::points::{self, FastPoints};
 use crate::quality::{FileFormat, Quality};
 use crate::shaders::{Cost, Shaders};
 use crate::simple::geometry::{Geometry, upload};
@@ -232,6 +233,7 @@ pub(crate) struct Fast<'a> {
     surfaces: Vec<FastSurfacePass>,
     shade: [Kernel; 2],
     composite: Kernel,
+    points: Option<FastPoints>,
     finish_u8: Kernel,
     has_skins: bool,
     has_lod_parts: bool,
@@ -288,7 +290,9 @@ impl<'a> Fast<'a> {
         mut cache: Option<&mut Cache>,
     ) -> Result<Self, Error> {
         let _names_guard = crate::names::SceneNamesGuard::begin(film.scene);
-        if let Some(error) = Error::all(quality.check(film.scene)) {
+        let mut errors = quality.check(film.scene);
+        errors.extend(points::check(film.scene));
+        if let Some(error) = Error::all(errors) {
             return Err(error);
         }
         let scene = film.scene;
@@ -353,6 +357,7 @@ impl<'a> Fast<'a> {
             .with_meshes(geometry.mesh_skins());
         world.at_hand = Vec::new();
         let values = Values::new(gpu, film, &world, &look.piece_values())?;
+        let points = FastPoints::new(&mut shaders, film)?;
 
         // Compile Vulkan 1.3 dynamic rendering 4x MSAA visibility graphics pipelines.
         let raster_base = shaders
@@ -437,7 +442,15 @@ impl<'a> Fast<'a> {
         let surf_specs = look.fast_surface_sources(surf_template)?;
         let shade_srcs = look.fast_shade_sources(shaders.engine("fast/shade.slang"))?;
         let comp_base = with_library(shaders.engine("fast/composite.slang"));
-        let comp_src = comp_base.clone().define("COMPOSITE", 1).define("FINISH_U8", 0);
+        let mut comp_src = comp_base
+            .clone()
+            .define("COMPOSITE", 1)
+            .define("FINISH_U8", 0);
+        if points.is_some() {
+            comp_src = comp_src
+                .include_dir(rendom_dust::SLANG_FOLDER)
+                .define("POINTS", 1);
+        }
         let finish_u8_src = comp_base.define("COMPOSITE", 0).define("FINISH_U8", 1);
 
         let mut batch: Vec<ShaderSource> = Vec::with_capacity(5 + surf_specs.len() * 2);
@@ -507,6 +520,7 @@ impl<'a> Fast<'a> {
             surfaces,
             shade,
             composite,
+            points,
             finish_u8,
             has_skins,
             has_lod_parts,
@@ -1345,6 +1359,25 @@ impl<'a> Fast<'a> {
             .threads([EDGE_STRIDE, edge_rows]);
 
         // 5. 4x MSAA Weighted Composite -> 3-Ring Bloom -> Fast Finish.
+        let dust = self
+            .points
+            .as_ref()
+            .map(|points| {
+                let depth = rendom_dust::RasterDepth {
+                    hits,
+                    edge_hits,
+                    msaa_meta,
+                };
+                points.draw(
+                    &mut passes,
+                    &moment,
+                    &self.geometry,
+                    &self.look,
+                    &stage,
+                    &depth,
+                )
+            })
+            .transpose()?;
         let mean_image = passes.temp_image(
             "mean",
             ImageDesc::new(size[0], size[1], Format::Rgba32Float),
@@ -1355,14 +1388,17 @@ impl<'a> Fast<'a> {
             write_linear: u32::from(write_layers),
             _pad: 0,
         };
-        Bind::new(&mut passes, "composite", &self.composite)
+        let mut composite = Bind::new(&mut passes, "composite", &self.composite)
             .constants("cparams", &cparams)
             .read("msaa_meta", msaa_meta)
             .read("primary_light", primary_light)
             .read("edge_light", edge_light)
             .write("mean_image", mean_image)
-            .write("linear_out", linear)
-            .threads(size);
+            .write("linear_out", linear);
+        if let Some([low, high]) = dust {
+            composite = composite.read("dust_low", low).read("dust_high", high);
+        }
+        composite.threads(size);
 
         let (glows, small) = self
             .look

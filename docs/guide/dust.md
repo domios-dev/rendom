@@ -1,6 +1,6 @@
 # Dust, Snow and Sparks
 
-Fill the air with up to millions of lit points that fall into shadow, fade in fog and show in water.
+Fill the air with up to millions of lit points that fall into shadow, fade in fog and show in water in the full renderer.
 
 ## Example
 
@@ -25,6 +25,8 @@ rendom frame --at 0f
 - `scene motion add air drift wind=[x,y,z]`: wind in m/s through the object's box without end; add `noise` after it for eddies.
 
 Other values: `size`, `soft`, `streak` (length of the stroke of a moving grain; the shot needs a `shutter` above 0), `mirror`. All: `rendom guide list materials dust`, `rendom guide list tables dust`, `rendom guide list operators drift`. What is there already: `rendom scene show`.
+
+`render fast`, `play` and `serve` draw the same points with lamp and sky light, shadows, fog and bloom. Fast tests their discs against the rasterized surfaces and their edge coverage. A shot with an open shutter can still show grain streaks. The camera, solids and lights are sampled at shutter open. Use the full renderer for grain reflections in level water. Grains are absent from bent mirrors and glass in the full renderer too.
 
 ## Picture
 

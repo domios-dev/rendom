@@ -25,6 +25,10 @@ rendom render draft --scene scene.json --range 0f..2f --out out/draft
 
 Watch the exported clip with its sound if you can, else read it as a series (`rendom guide sheets`). More: `rendom scene show`, `rendom guide list qualities`, `rendom help render draft`, `rendom help export clip`.
 
+`render fast` and `render fast_half` use the same raster renderer as Fast in `play` and `serve`. Add `--video clip.mp4` to pipe the finished pictures to MP4. Fast draws lit points in fog and adds their light before bloom. Camera and solids are sampled at shutter open. Moving grains can still streak.
+
+Fast omits mirror reflections (including grains in water), transmission through glass, surface depth of field, multiple light bounces and `film.picture`. Mirror-only objects and film distance fields are invisible to the camera. Fast draws bounds for bounded distance shapes, letters, copied models and convex pieces that lack raster meshes. The render answer reports these limits. Use `final` for their full treatment.
+
 ## Picture
 
 Run `rendom guide rendering --picture` to write `rendering.png` from the example above (the first draft frame rendered by `rendom render draft`).
