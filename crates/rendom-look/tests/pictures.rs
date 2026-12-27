@@ -630,3 +630,254 @@ fn thin_moving_pole_and_scarf_are_not_lost_and_calm_tiles_stop_early() {
     let row_8 = foc_player.draw(8, size, 16).unwrap().linear;
     assert!(alone_8 == rev_8 && alone_8 == row_8, "focus early-stop frame differed alone vs row vs reverse order");
 }
+
+/// Bright emissive portals and lamps beside a dark stylized floor at 4 and 8 spp:
+/// working quality (`speed: auto`) must eliminate bright stipple specks without blurring flat hard edges,
+/// while `speed: exact` stays untouched.
+#[test]
+fn emissive_portal_floor_edge_has_no_stipple_at_4_and_8_spp() {
+    let gpu = gpu();
+    let size = [360, 240];
+    let make = |speed: &str| {
+        let scene = json!({
+            "schema": "rendom.scene/1", "name": "portal_stipple", "frame": [3, 2], "seed": 19,
+            "speed": speed,
+            "objects": [
+                // Dark semi-gloss floor extending right up to the bright portals
+                {"name": "floor", "class": "stage", "size": [40, 40, 0.2], "at": [0, 0, -0.1], "look": "floor_mat", "build": {"kind": "plane"}},
+                // Dark surround wall framing the portals
+                {"name": "wall_l", "class": "wall", "size": [6.0, 0.4, 5.0], "at": [-4.2, 4.0, 2.5], "look": "wall_mat"},
+                {"name": "wall_m", "class": "wall", "size": [1.0, 0.4, 5.0], "at": [0.0, 4.0, 2.5], "look": "wall_mat"},
+                {"name": "wall_r", "class": "wall", "size": [6.0, 0.4, 5.0], "at": [4.2, 4.0, 2.5], "look": "wall_mat"},
+                // Left portal: bright material.pane sitting right on the floor edge (casts lamp light + direct glow)
+                {"name": "portal_pane", "class": "window", "size": [1.4, 0.06, 2.8], "at": [-1.2, 3.82, 1.4], "look": "portal_pane_mat"},
+                // Right portal: bright material.plain emissive surface sitting right on the floor edge (bounce-1 emissive fireflies)
+                {"name": "portal_emit", "class": "window", "size": [1.4, 0.06, 2.8], "at": [1.2, 3.82, 1.4], "look": "portal_emit_mat"},
+                // Secondary distant panes to force stochastic multi-lamp pick variance
+                {"name": "far_pane_1", "class": "window", "size": [0.8, 0.06, 1.6], "at": [-3.0, 3.7, 2.2], "look": "dim_pane_mat"},
+                {"name": "far_pane_2", "class": "window", "size": [0.8, 0.06, 1.6], "at": [3.0, 3.7, 2.2], "look": "dim_pane_mat"},
+                // Sharp flat-tone foreground silhouette block on the floor to verify zero silhouette/edge blur
+                {"name": "pillar", "class": "block", "size": [0.45, 0.45, 2.4], "at": [-0.35, 1.8, 1.2], "look": "pillar_mat"}
+            ],
+            "looks": {
+                "floor_mat": {"kind": "material.plain", "values": {"colour": [0.015, 0.018, 0.024], "roughness": [0.45], "mirror": [0.06], "chalk": [0.0]}},
+                "wall_mat": {"kind": "material.plain", "values": {"colour": [0.012, 0.014, 0.020], "roughness": [0.75], "mirror": [0.04], "chalk": [0.0]}},
+                "pillar_mat": {"kind": "material.plain", "values": {"colour": [0.008, 0.009, 0.012], "roughness": [0.9], "mirror": [0.0], "chalk": [0.0]}},
+                "portal_pane_mat": {"kind": "material.pane", "values": {"glow": [10.0], "cast": [2.0], "dark_share": [0.0], "glow_spread": [0.0], "cloud": [0.0]}},
+                "dim_pane_mat": {"kind": "material.pane", "values": {"glow": [2.0], "cast": [1.0], "dark_share": [0.0], "glow_spread": [0.0], "cloud": [0.0]}},
+                "portal_emit_mat": {"kind": "material.plain", "values": {"colour": [0.0, 0.0, 0.0], "roughness": [1.0], "mirror": [0.0], "glow": [14.0, 10.0, 5.0]}},
+                "lamp_edge": {"kind": "light.small", "values": {"place": [1.2, 3.65, 0.12], "colour": [1.0, 0.72, 0.35], "strength": [1.2], "size": [0.12]}},
+                "key": {"kind": "light.key", "values": {"direction": [-0.5, -0.4, 0.7], "colour": [0.4, 0.5, 0.7], "strength": [0.15], "size": [1.0]}},
+                "sky": {"kind": "light.sky", "values": {"low": [0.005, 0.008, 0.014], "high": [0.002, 0.004, 0.008]}},
+                "end": {"kind": "picture.finish", "values": {"bounces": [1], "grain": [0.0], "bloom": [0.0]}}
+            },
+            "shots": [{"name": "s", "from": 0, "to": 2, "shutter": 0, "camera": [
+                {"at": 0, "pos": [0.0, -3.2, 1.15], "target": [0.0, 3.8, 0.55], "vfov": 42}
+            ]}]
+        });
+        let time = json!({"rate": [24, 1], "end": 48000, "strikes": {}});
+        play(scene, time, stage::scenes(), Path::new("portal_stipple.json")).unwrap()
+    };
+
+    let exact_play = make("exact");
+    let auto_play = make("auto");
+    let mut exact_player = Player::new(&gpu, &exact_play).unwrap();
+    let mut auto_player = Player::new(&gpu, &auto_play).unwrap();
+
+    let (w, h) = (size[0] as usize, size[1] as usize);
+    let bright = |p: &[[f32; 3]], i: usize| p[i].iter().copied().fold(0.0_f32, f32::max);
+    // Floor occupies the lower half of the image (rows 135..238); count bright stipple specks
+    // whose sRGB peak exceeds the 2nd-brightest 8-neighbour by > 18/255.
+    let stipple_stats = |pic: &[[f32; 3]]| -> (usize, f32, f32, Vec<(usize, usize, f32, f32, f32)>) {
+        let mut spikes = Vec::new();
+        let mut top = Vec::new();
+        for y in 135..(h - 2) {
+            for x in 2..(w - 2) {
+                let i = y * w + x;
+                let b = bright(pic, i);
+                let mut hi1 = 0.0_f32;
+                let mut hi2 = 0.0_f32;
+                for dy in -1i32..=1 {
+                    for dx in -1i32..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let nb = bright(pic, ((y as i32 + dy) as usize) * w + (x as i32 + dx) as usize);
+                        if nb > hi1 {
+                            hi2 = hi1;
+                            hi1 = nb;
+                        } else if nb > hi2 {
+                            hi2 = nb;
+                        }
+                    }
+                }
+                let spike = (b - hi2).max(0.0) * 255.0;
+                spikes.push(spike);
+                if spike > 18.0 {
+                    top.push((x, y, spike, b * 255.0, hi2 * 255.0));
+                }
+            }
+        }
+        spikes.sort_by(f32::total_cmp);
+        top.sort_by(|a, b| b.2.total_cmp(&a.2));
+        top.truncate(12);
+        let count = spikes.iter().filter(|&&s| s > 18.0).count();
+        let p999 = spikes[(spikes.len() as f64 * 0.999) as usize];
+        let max_s = *spikes.last().unwrap_or(&0.0);
+        (count, p999, max_s, top)
+    };
+
+    // Sharp silhouette gradient across the foreground pillar's vertical edge (rows 60..140, cols 130..185)
+    let max_edge_grad = |pic: &[[f32; 3]]| -> f32 {
+        let mut best = 0.0_f32;
+        for y in 60..140 {
+            for x in 130..185 {
+                let a = bright(pic, y * w + x);
+                let b = bright(pic, y * w + x + 1);
+                best = best.max((a - b).abs() * 255.0);
+            }
+        }
+        best
+    };
+
+    for spp in [4u32, 8u32] {
+        let ex = exact_player.draw(0, size, spp).unwrap();
+        let au = auto_player.draw(0, size, spp).unwrap();
+        let (ex_cnt, ex_p999, ex_max, _) = stipple_stats(&ex.picture);
+        let (au_cnt, au_p999, au_max, au_top) = stipple_stats(&au.picture);
+        let (ex_edge, au_edge) = (max_edge_grad(&ex.picture), max_edge_grad(&au.picture));
+        println!(
+            "{spp} spp | exact: stipples={ex_cnt} p99.9={ex_p999:.1} max={ex_max:.1} edge={ex_edge:.1} | auto: stipples={au_cnt} p99.9={au_p999:.1} max={au_max:.1} edge={au_edge:.1}"
+        );
+        if au_cnt > 0 {
+            println!("  top auto spikes (x, y, spike, b, hi2): {au_top:?}");
+        }
+        assert!(ex_cnt > 10, "{spp} spp: reproducer must show stipple in exact mode ({ex_cnt})");
+        assert!(
+            au_cnt * 20 <= ex_cnt && au_p999 < 16.0,
+            "{spp} spp: auto mode still has bright stipple specks: count={au_cnt}, p99.9={au_p999:.1}, max={au_max:.1} (exact had count={ex_cnt}, p99.9={ex_p999:.1}, max={ex_max:.1})"
+        );
+        assert!(
+            au_edge >= ex_edge * 0.92,
+            "{spp} spp: sharp silhouette edge was blurred: auto={au_edge:.1} vs exact={ex_edge:.1}"
+        );
+    }
+}
+
+/// Half-resolution depth-aware bilateral air.fog + shafts matches full-res (RMS < 1.5/255)
+/// with zero fog halo bleed onto near almost-black silhouettes and thin poles,
+/// while `speed: exact` overrules `half_air` with 0 differing pixels.
+#[test]
+fn half_res_air_fog_matches_full_res_with_zero_silhouette_bleed() {
+    let gpu = gpu();
+    let size = [360, 240];
+    let make = |speed: Option<&str>, half_air: f32, fog_on: bool| {
+        let mut scene = json!({
+            "schema": "rendom.scene/1", "name": "half_air_parity", "frame": [3, 2], "seed": 13,
+            "objects": [
+                {"name": "ground", "class": "stage", "size": [200, 200, 0.2], "at": [0, 0, -0.1], "look": "ground_mat", "build": {"kind": "plane"}},
+                // Distant low ridge/wall leaving sky open above so key light illuminates fog and blocker casts real shafts
+                {"name": "back_wall", "class": "wall", "size": [120, 0.5, 6], "at": [0, 65, 3], "look": "back_mat"},
+                // Overhead blocker casting a crisp volumetric dark shaft through the sunlit fog
+                {"name": "blocker", "class": "block", "size": [14, 1.0, 6], "at": [-4, 25, 11], "look": "dark_mat"},
+                // Almost-black foreground monolith standing close to the camera (hard depth jump: 3.5 m vs 65 m)
+                {"name": "silhouette", "class": "block", "size": [0.9, 0.4, 3.0], "at": [-0.55, 3.5, 1.5], "look": "dark_mat"},
+                // Thin near foreground pole (~2 px wide) to test thin-silhouette inline fallback (zero halo!)
+                {"name": "thin_pole", "class": "block", "size": [0.025, 0.025, 3.2], "at": [0.55, 3.5, 1.6], "look": "dark_mat"}
+            ],
+            "looks": {
+                "ground_mat": {"kind": "material.plain", "values": {"colour": [0.02, 0.025, 0.03], "roughness": [0.9], "mirror": [0.0]}},
+                "back_mat": {"kind": "material.plain", "values": {"colour": [0.04, 0.05, 0.07], "roughness": [0.9], "mirror": [0.0]}},
+                "dark_mat": {"kind": "material.plain", "values": {"colour": [0.002, 0.002, 0.003], "roughness": [0.95], "mirror": [0.0]}},
+                "key": {"kind": "light.key", "values": {"direction": [0.15, 0.92, 0.36], "colour": [1.0, 0.65, 0.32], "strength": [3.5], "size": [0.5]}},
+                "sky": {"kind": "light.sky", "values": {"low": [0.03, 0.06, 0.09], "high": [0.01, 0.02, 0.04]}},
+                "fog": {"kind": "air.fog", "values": {
+                    "floor": [-0.2], "dense": [if fog_on { 0.09 } else { 0.0 }], "height": [2.2], "haze": [if fog_on { 0.008 } else { 0.0 }],
+                    "patches": [1.0], "patch_size": [3.5], "bands": [if fog_on { 0.004 } else { 0.0 }],
+                    "band_low": [1.5], "band_high": [10.0], "band_thick": [2.0], "band_size": [18.0],
+                    "colour": [0.03, 0.09, 0.13], "key": [0.85], "shafts": [if fog_on { 3.0 } else { 0.0 }],
+                    "drift": [1.5], "drift_way": [-90.0], "forward": [0.55], "far": [120.0]
+                }},
+                "end": {"kind": "picture.finish", "values": {"bounces": [0], "grain": [0.0], "bloom": [0.0], "half_air": [half_air]}}
+            },
+            "shots": [{"name": "s", "from": 0, "to": 2, "shutter": 0, "camera": [
+                {"at": 0, "pos": [0.0, 0.0, 1.4], "target": [0.0, 20.0, 1.4], "vfov": 42}
+            ]}]
+        });
+        if let Some(word) = speed {
+            scene["speed"] = json!(word);
+        }
+        let time = json!({"rate": [24, 1], "end": 48000, "strikes": {}});
+        play(scene, time, stage::scenes(), Path::new("half_air_parity.json")).unwrap()
+    };
+
+    let full_play = make(None, 0.0, true);
+    let half_play = make(None, 1.0, true);
+    let nofog_play = make(None, 0.0, false);
+    let exact_play = make(Some("exact"), 1.0, true);
+
+    let full_ref = Player::new(&gpu, &full_play).unwrap().draw(12, size, 128).unwrap();
+    let full = Player::new(&gpu, &full_play).unwrap().draw(12, size, 16).unwrap();
+    let half = Player::new(&gpu, &half_play).unwrap().draw(12, size, 16).unwrap();
+    let nofog = Player::new(&gpu, &nofog_play).unwrap().draw(12, size, 16).unwrap();
+    let exact = Player::new(&gpu, &exact_play).unwrap().draw(12, size, 16).unwrap();
+
+    // 1. Exact mode must overrule half_air and be bit-for-bit identical to full-res (0 differing pixels).
+    let exact_diffs = full.linear.iter().zip(&exact.linear).filter(|(a, b)| a != b).count();
+    assert_eq!(exact_diffs, 0, "exact mode differed from full-res by {exact_diffs} pixels");
+    assert_eq!(full.picture, exact.picture, "exact mode picture differed");
+
+    // 2. Fog must be visually prominent in this scene.
+    let rms_255 = |a: &[[f32; 3]], b: &[[f32; 3]]| -> f64 {
+        let s: f64 = a.iter().flatten().zip(b.iter().flatten()).map(|(x, y)| f64::from(x - y).powi(2)).sum();
+        255.0 * (s / (3 * a.len()) as f64).sqrt()
+    };
+    let fog_strength = rms_255(&full_ref.picture, &nofog.picture);
+    let full16_vs_ref = rms_255(&full.picture, &full_ref.picture);
+    let half16_vs_ref = rms_255(&half.picture, &full_ref.picture);
+    let half128 = Player::new(&gpu, &half_play).unwrap().draw(12, size, 128).unwrap();
+    let half128_vs_ref = rms_255(&half128.picture, &full_ref.picture);
+    println!(
+        "half_air parity: fog_strength={fog_strength:.2}/255, full16_vs_ref={full16_vs_ref:.3}, half16_vs_ref={half16_vs_ref:.3}, half128_vs_ref={half128_vs_ref:.3}/255"
+    );
+    let parity_rms = half128_vs_ref;
+
+    // 3. Check foreground almost-black silhouette & thin pole pixels (dark in both nofog and full_ref):
+    let bright = |c: [f32; 3]| c[0].max(c[1]).max(c[2]) * 255.0;
+    let mut fg_count = 0usize;
+    let mut pole_count = 0usize;
+    let mut max_fg_bleed = 0.0_f32;
+    let mut fg_bleed_over_3 = 0usize;
+    let mut worst_bleeds = Vec::new();
+    let w = size[0] as usize;
+    for y in 40..170 {
+        for x in 80..260 {
+            let idx = y * w + x;
+            let bf = bright(full_ref.picture[idx]);
+            if bright(nofog.picture[idx]) < 8.0 && bf < 55.0 {
+                fg_count += 1;
+                if x >= 215 {
+                    pole_count += 1;
+                }
+                let bleed = (bright(half128.picture[idx]) - bf).max(0.0);
+                max_fg_bleed = max_fg_bleed.max(bleed);
+                if bleed > 3.0 {
+                    fg_bleed_over_3 += 1;
+                    worst_bleeds.push((x, y, bf, bright(half128.picture[idx]), bleed));
+                }
+            }
+        }
+    }
+    worst_bleeds.sort_by(|a, b| b.4.total_cmp(&a.4));
+    worst_bleeds.truncate(10);
+    println!(
+        "fg silhouette check: fg_pixels={fg_count} (pole={pole_count}), max_fg_bleed={max_fg_bleed:.2}/255, bleed>3={fg_bleed_over_3} | worst={worst_bleeds:?}"
+    );
+    assert!(fog_strength > 15.0, "test scene fog too weak: {fog_strength:.2}");
+    assert!(parity_rms < 1.5, "half-res air.fog RMS {parity_rms:.3}/255 >= 1.5/255");
+    assert!(fg_count > 1000 && pole_count > 50, "foreground silhouette/pole not visible: fg={fg_count} pole={pole_count}");
+    assert!(
+        max_fg_bleed < 3.0 && fg_bleed_over_3 == 0,
+        "silhouette fog halo bleed detected: max={max_fg_bleed:.2}/255, count>3={fg_bleed_over_3}"
+    );
+}

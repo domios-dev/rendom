@@ -17,27 +17,43 @@ RWStructuredBuffer<Pick> picks;
 static const uint PARTS = 32;      // sums kept on the way through the clusters
 
 // How much a lamp may give here, roughly; never 0 where it gives something.
-float guess(Brief l, float3 p, float3 n)
+float guess(Brief l, float3 p, float3 n, float3 refl, bool calm_pick)
 {
     float3 to = l.place - p;
-    float d2 = dot(to, to), d = sqrt(d2), open = l.radius / max(d, 1e-4);
-    float here = dot(n, to) / max(d, 1e-4) + open;
+    float d2 = dot(to, to), d = sqrt(d2), inv_d = 1.0 / max(d, 1e-4), open = l.radius * inv_d;
+    float here = dot(n, to) * inv_d + open;
     if (here <= 0.0) return 0.0;
+    if (calm_pick)
+    {
+        float spec = saturate(dot(refl, to * inv_d) + open);
+        spec *= spec; spec *= spec;
+        here = max(here, 0.15 * min(open, 1.0)) + 0.35 * spec;
+    }
     float there = 1.0;
-    if (any(l.normal != 0.0)) there = min(1.0, abs(dot(l.normal, to)) / max(d, 1e-4) + 0.25 * open + 0.02);
+    if (any(l.normal != 0.0)) there = min(1.0, abs(dot(l.normal, to)) * inv_d + 0.25 * open + 0.02);
     return l.bright * min(here, 1.0) * there / (d2 + 0.25 * l.radius * l.radius);
 }
 
 // The same for a cluster. Near by its lamps are asked one by one; far away it is one lamp in its middle.
-float guess(Cluster c, float3 p, float3 n)
+float guess(Cluster c, float3 p, float3 n, float3 refl, bool calm_pick)
 {
     if (c.bright <= 0.0) return 0.0;
     float3 to = c.middle - p;
     float up = dot(n, to) + c.reach, d2 = dot(to, to);
     if (up <= 0.0) return 0.0;
-    if (d2 > 16.0 * c.reach * c.reach) return c.bright * min(up / sqrt(d2), 1.0) / d2;
+    if (d2 > 16.0 * c.reach * c.reach)
+    {
+        float d = sqrt(d2), inv_d = 1.0 / d, open = c.reach * inv_d, w = up * inv_d;
+        if (calm_pick)
+        {
+            float spec = saturate(dot(refl, to * inv_d) + open);
+            spec *= spec; spec *= spec;
+            w = max(w, 0.15 * min(open, 1.0)) + 0.35 * spec;
+        }
+        return c.bright * min(w, 1.0) / d2;
+    }
     float sum = 0.0;
-    for (uint i = c.first; i < c.first + c.count; i++) sum += guess(briefs[i], p, n);
+    for (uint i = c.first; i < c.first + c.count; i++) sum += guess(briefs[i], p, n, refl, calm_pick);
     return sum;
 }
 
@@ -71,7 +87,9 @@ Patch patch_of(Lamp l, float3 middle, float3 from)
 
 float3 patch_point(Patch p, float2 u)
 {
-    float a = u.x * p.angle + p.k, f = (cos(a) * p.b0 - p.b1) / sin(a);
+    float a = u.x * p.angle + p.k;
+    float sa = sin(a);
+    float f = (cos(a) * p.b0 - p.b1) / (abs(sa) > 1e-7 ? sa : (sa >= 0.0 ? 1e-7 : -1e-7));
     float c = clamp((f > 0.0 ? 1.0 : -1.0) / sqrt(f * f + p.b0 * p.b0), -1.0, 1.0);
     float x = clamp(-(c * p.z0) / max(sqrt(1.0 - c * c), 1e-7), p.x0, p.x1);
     float d = sqrt(x * x + p.z0 * p.z0);
@@ -94,8 +112,10 @@ void ask(uint3 id)
     ray.travelled = abs(ray.travelled);
     Hit h = hits[at];
     float path = ray.travelled + max(h.distance, 0.0);
+    uint sample_idx = frame.tile_x != 0 ? planned_sample : frame.sample;
+    bool ask_air = frame.half_air == 0 || frame.bounce != 0 || is_air_anchor(id.xy, sample_idx);
 
-    if (frame.place_beam != NONE)
+    if (ask_air && frame.place_beam != NONE)
     {
         float2 u = even_here(pixel, PAIR_BEAM);
         float weight;
@@ -111,7 +131,7 @@ void ask(uint3 id)
             }
         }
     }
-    if (has_shaft(paths[at].soft))
+    if (ask_air && has_shaft(paths[at].soft))
     {
         LookStage s = stage[0];
         float limit = h.distance >= 0.0 ? min(h.distance, s.fog.far) : s.fog.far;
@@ -146,6 +166,8 @@ void ask(uint3 id)
     }
     if (frame.place_lamp != NONE)
     {
+        bool calm_pick = frame.softens != 0;
+        float3 refl = reflect(ray.way, h.normal);
         // one lamp of all, chosen by what it may give here: first a cluster, then a lamp in it
         float sum = 0.0;
         // the sum before every part is kept, so the choice looks into one part only
@@ -154,7 +176,7 @@ void ask(uint3 id)
         for (uint i = 0; i < frame.clusters; i++)
         {
             if (i % part == 0) before[i / part] = sum;
-            sum += guess(clusters[i], h.place, h.normal);
+            sum += guess(clusters[i], h.place, h.normal, refl, calm_pick);
         }
         if (sum <= 0.0) return;
         float wanted = even_here(pixel, PAIR_CHOICE).x * sum, own = 0.0;
@@ -163,7 +185,7 @@ void ask(uint3 id)
         float passed = before[start];
         for (uint i = start * part; i < frame.clusters; i++)
         {
-            float g = guess(clusters[i], h.place, h.normal);
+            float g = guess(clusters[i], h.place, h.normal, refl, calm_pick);
             if (g <= 0.0) continue;
             which = i;
             own = g;
@@ -173,14 +195,14 @@ void ask(uint3 id)
         if (which == NONE) return;
         Cluster c = clusters[which];
         float chance = own / sum, inside = 0.0;
-        for (uint i = c.first; i < c.first + c.count; i++) inside += guess(briefs[i], h.place, h.normal);
+        for (uint i = c.first; i < c.first + c.count; i++) inside += guess(briefs[i], h.place, h.normal, refl, calm_pick);
         // what is left of the number chooses in the cluster
         wanted = saturate((wanted - passed) / own) * inside;
         which = NONE;
         passed = 0.0;
         for (uint i = c.first; i < c.first + c.count; i++)
         {
-            float g = guess(briefs[i], h.place, h.normal);
+            float g = guess(briefs[i], h.place, h.normal, refl, calm_pick);
             if (g <= 0.0) continue;
             which = i;
             own = g;
@@ -202,7 +224,7 @@ void ask(uint3 id)
             float3 middle = l.place + n * (side * (l.thick + 0.002));
             Patch p = patch_of(l, middle, from);
             // a small far patch has no exact angle in 32 bits, and needs none
-            if (p.angle > 0.02)
+            if (p.angle > (calm_pick ? 0.002 : 0.02))
             {
                 to = patch_point(p, u);
                 share *= p.angle;
@@ -210,8 +232,10 @@ void ask(uint3 id)
             else
             {
                 to = middle + l.across * (2.0 * u.x - 1.0) + l.along * (2.0 * u.y - 1.0) - from;
-                float d2 = dot(to, to);
-                share *= l.area * abs(dot(n, to)) / (d2 * sqrt(d2));
+                float d2 = calm_pick ? max(dot(to, to), 0.04 * l.area) : dot(to, to);
+                float jac = l.area * abs(dot(n, to)) / (d2 * sqrt(d2));
+                if (calm_pick) jac = min(jac, 4.0 * max(p.angle, 1e-4));
+                share *= jac;
             }
         }
         else
@@ -220,7 +244,12 @@ void ask(uint3 id)
             frame_of(normalize(l.place - from), a, b);
             float2 d = l.radius * on_disc(u);
             to = l.place + a * d.x + b * d.y - from;
-            share *= l.area / dot(to, to);
+            if (calm_pick)
+            {
+                float d2 = max(dot(to, to), l.radius * l.radius);
+                share *= min(l.area / d2, 2.0 * PI);
+            }
+            else share *= l.area / dot(to, to);
         }
         float d = length(to);
         if (d < 1e-3 || dot(h.normal, to) <= 0.0) return;

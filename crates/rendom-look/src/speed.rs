@@ -11,15 +11,16 @@ use rendom_scene::{FrameState, Scene, Speed};
 use std::path::Path;
 
 /// What `auto` turns on. The others of [`CHANGING`] make noise stand still or calm mirrors; nobody has judged them yet.
-pub const AUTO: [&str; 3] = ["focus", "soften", "calm_water"];
+pub const AUTO: [&str; 4] = ["focus", "soften", "calm_water", "half_air"];
 /// Every value of the finish that chooses a quicker method and changes the picture. `exact` turns them off.
-pub const CHANGING: [&str; 5] = ["focus", "soften", "calm_water", "still", "bake"];
+pub const CHANGING: [&str; 6] = ["focus", "soften", "calm_water", "half_air", "still", "bake"];
 
 fn value<'a>(sampling: &'a mut Sampling, name: &str) -> &'a mut f32 {
     match name {
         "focus" => &mut sampling.focus,
         "soften" => &mut sampling.soften,
         "calm_water" => &mut sampling.calm_water,
+        "half_air" => &mut sampling.half_air,
         "still" => &mut sampling.still,
         "bake" => &mut sampling.bake,
         _ => unreachable!("only the names above are asked for"),
@@ -111,7 +112,7 @@ mod tests {
         serde_json::from_value(scene).unwrap()
     }
 
-    fn settled(scene: &Scene) -> [f32; 5] {
+    fn settled(scene: &Scene) -> [f32; 6] {
         let look = &scene.looks[&Name::new("end").unwrap()];
         let block = crate::kinds::block(&Name::new("end").unwrap(), look, &Default::default());
         let mut sampling = block.unwrap().own.finish;
@@ -121,11 +122,11 @@ mod tests {
 
     #[test]
     fn a_scene_without_the_word_keeps_what_it_says() {
-        assert_eq!(settled(&scene(None, json!({}), json!({}))), [0.0; 5]);
+        assert_eq!(settled(&scene(None, json!({}), json!({}))), [0.0; 6]);
         let named = json!({"soften": 0.5, "bake": 1});
         assert_eq!(
             settled(&scene(None, named, json!({}))),
-            [0.0, 0.5, 0.0, 0.0, 1.0]
+            [0.0, 0.5, 0.0, 0.0, 0.0, 1.0]
         );
     }
 
@@ -134,11 +135,11 @@ mod tests {
         let own = json!({"focus": 0, "still": 1});
         assert_eq!(
             settled(&scene(Some("auto"), json!({}), json!({}))),
-            [1.0, 1.0, 2.0, 0.0, 0.0]
+            [1.0, 1.0, 2.0, 1.0, 0.0, 0.0]
         );
         assert_eq!(
             settled(&scene(Some("auto"), own.clone(), json!({}))),
-            [0.0, 1.0, 2.0, 1.0, 0.0]
+            [0.0, 1.0, 2.0, 1.0, 1.0, 0.0]
         );
         let track = json!({"end.soften": [{"at": 0, "value": 0.2}]});
         assert_eq!(
@@ -147,7 +148,7 @@ mod tests {
             "a track gives it, not the word"
         );
         let exact = scene(Some("exact"), own, json!({}));
-        assert_eq!(settled(&exact), [0.0; 5]);
+        assert_eq!(settled(&exact), [0.0; 6]);
         assert_eq!(overruled(&exact), ["focus", "still"]);
         assert!(overruled(&scene(Some("auto"), json!({"focus": 0}), json!({}))).is_empty());
     }

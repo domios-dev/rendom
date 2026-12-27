@@ -512,6 +512,19 @@ fn what_cannot_be_drawn_is_refused_and_not_left_out() {
         draw(film, &noisy, 0).err().unwrap().code,
         "render.not_there_yet"
     );
+    let unknown_half = Quality {
+        half_size: std::collections::BTreeSet::from([Name::new("other").unwrap()]),
+        ..quality(1)
+    };
+    assert_eq!(
+        draw(film, &unknown_half, 0).err().unwrap().code,
+        "render.not_there_yet"
+    );
+    let half_air = Quality {
+        half_size: std::collections::BTreeSet::from([Name::new("air").unwrap()]),
+        ..quality(1)
+    };
+    assert!(draw(film, &half_air, 0).is_ok());
 }
 
 #[test]

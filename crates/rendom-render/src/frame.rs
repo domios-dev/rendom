@@ -143,7 +143,10 @@ impl<'a> Full<'a> {
         let baked = rendom_sim::open(film.scene, film.time, film.folder)?;
         let mut world = World::new(&shaders, film.scene)?;
         world.attach(film.scene, &baked);
-        let parts = parts(&mut shaders, &world, film, cache.as_deref_mut())?;
+        let mut parts = parts(&mut shaders, &world, film, cache.as_deref_mut())?;
+        if quality.half_size.iter().any(|n| n.as_str() == "air") {
+            parts.look.set_half_air(true);
+        }
         for gi in parts.geometry.skinned_groups() {
             if let Some(group) = world.groups.get_mut(gi) {
                 group.skinned = true;
@@ -819,10 +822,11 @@ fn not_there_yet(quality: &Quality) -> Vec<Error> {
             ));
         }
     };
+    let unsupported_half = quality.half_size.iter().any(|n| n.as_str() != "air");
     missing(
-        !quality.half_size.is_empty(),
+        unsupported_half,
         "passes at half size",
-        "leave half_size empty",
+        "only \"air\" is supported in half_size; leave others out",
     );
     missing(quality.denoise, "denoising", "set denoise to false");
     errors

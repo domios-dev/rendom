@@ -55,6 +55,7 @@ struct LookFrame
     uint place_shaft;                     // shadow ray from a point in the fog to a light far away
     uint shapes;                          // 1: some pieces are no boxes, see edges.slang
     uint shafts;                          // 1: what is missing in the fog is summed by itself, see shade.slang
+    uint half_air;                        // 1: evaluate fog and shafts at half resolution with bilateral upsampling
 };
 ConstantBuffer<LookFrame> frame;
 
@@ -163,6 +164,22 @@ struct Pick { uint lamp; float weight; }; // the lamp chosen for a pixel, and it
 
 uint index_of(uint2 pixel) { return pixel.y * frame.size.x + pixel.x; }
 float brightness(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+
+// Half-res air: one deterministic anchor pixel per 2x2 quad per sample (independent of frame order and memory mode).
+uint2 air_half_size() { return (frame.size + 1u) / 2u; }
+uint2 air_anchor_offset(uint2 hxy, uint sample_idx)
+{
+    uint pick = (sample_idx + ((hxy.x & 1u) << 1) + (hxy.y & 1u)) & 3u;
+    return uint2(pick & 1u, (pick >> 1) & 1u);
+}
+uint2 air_anchor_slot(uint2 hxy, uint sample_idx)
+{
+    return min(hxy * 2u + air_anchor_offset(hxy, sample_idx), frame.size - 1u);
+}
+bool is_air_anchor(uint2 slot_xy, uint sample_idx)
+{
+    return all(slot_xy == air_anchor_slot(slot_xy / 2u, sample_idx));
+}
 
 // ---------------------------------------------------------------- random numbers
 // The one list of dimensions. Each name stands for a pair of numbers.

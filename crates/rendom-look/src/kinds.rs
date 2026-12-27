@@ -181,6 +181,7 @@ param_block! {
         focus:   number "0 to 1", 0.0 to 1.0, [0.0], "sends samples to where the noise is, such as windows in water, and away from calm sky: 1 quicker and a cleaner picture, 0 all pixels alike";
         soften:  number "share", 0.0 to 1.0, [0.0], "smooths the light matte faces get from all around, along each face; colours, lamps, shadows and mirrors stay sharp";
         calm_water: number "0 to 2", 0.0 to 2.0, [0.0], "up to 1 spreads single bright dots in water and mirrors over the pixels beside them; from 1 to 2 also evens the grain in streaks on rough water. No light is lost, clear images stay";
+        half_air: number "0 or 1", 0.0 to 1.0, [0.0], "evaluates fog and shafts at half resolution with depth-aware bilateral upsampling: 1 quicker fog with sharp silhouettes, 0 full resolution";
         still:   number "0 or 1", 0.0 to 1.0, [0.0], "noise on resting things while the camera stands still: 1 keeps the grain still, 0 lets it change each frame";
         bake:    number "0 or 1", 0.0 to 1.0, [0.0], "what dull surfaces reflect: 1 calmer and faster on resting stones, 0 live bounce every frame";
     }
