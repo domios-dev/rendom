@@ -2801,6 +2801,10 @@ impl RetargetSession {
                     )
                 });
             let pivot = v_add(plant.ankle, v_scale(shift, total.recip()));
+            // Clearance alone does not establish contact. A low swing can
+            // still be far from either footprint.
+            let distance = (pivot[0] - position[0]).hypot(pivot[1] - position[1]);
+            let contact = contact * smooth_unit((0.18 - distance) / 0.09);
             for axis in 0..2 {
                 position[axis] += (pivot[axis] - position[axis]) * contact;
             }
