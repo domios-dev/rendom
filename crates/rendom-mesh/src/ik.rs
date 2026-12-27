@@ -764,12 +764,32 @@ fn solve_two_bone(
     c: &ResolvedIk,
     weight: f64,
 ) {
-    if c.chain.len() != 3 {
+    solve_two_bone_with_reach(
+        nodes,
+        locals,
+        worlds,
+        &c.chain,
+        to_v3(c.target),
+        c.pole.map(to_v3),
+        weight,
+        TWO_BONE_SOFT_REACH,
+    );
+}
+
+pub(crate) fn solve_two_bone_with_reach(
+    nodes: &[crate::BoneNode],
+    locals: &mut [Mat4d],
+    worlds: &mut [Mat4d],
+    chain: &[u32],
+    target: V3,
+    pole: Option<V3>,
+    weight: f64,
+    reach: f64,
+) {
+    let [a, b, e] = chain else {
         return;
-    }
-    let a = c.chain[0] as usize;
-    let b = c.chain[1] as usize;
-    let e = c.chain[2] as usize;
+    };
+    let (a, b, e) = (*a as usize, *b as usize, *e as usize);
     if a >= nodes.len() || b >= nodes.len() || e >= nodes.len() {
         return;
     }
@@ -777,7 +797,6 @@ fn solve_two_bone(
     let pos_a = pos_of(&worlds[a]);
     let pos_b = pos_of(&worlds[b]);
     let pos_e = pos_of(&worlds[e]);
-    let target = to_v3(c.target);
 
     let v_ab = v_sub(pos_b, pos_a);
     let v_be = v_sub(pos_e, pos_b);
@@ -789,8 +808,8 @@ fn solve_two_bone(
 
     let v_at = v_sub(target, pos_a);
     let d_raw = v_len(v_at);
-    let max_reach = TWO_BONE_SOFT_REACH * (l1 + l2);
     let min_reach = (l1 - l2).abs() + 1e-4 * (l1 + l2);
+    let max_reach = (reach * (l1 + l2)).max(min_reach);
     let d = d_raw.clamp(min_reach, max_reach);
 
     let dir_ab = v_scale(v_ab, 1.0 / l1);
@@ -809,11 +828,11 @@ fn solve_two_bone(
     // 1. Explicit pole vector if valid and not collinear with A -> T.
     // 2. Otherwise rotate the current FK bend plane smoothly to align with A -> T.
     // 3. Fallback to deterministic perpendicular axis if FK limb is straight.
-    let pole_bend = c.pole.and_then(|p| {
+    let pole_bend = pole.and_then(|p| {
         if !p.iter().all(|x| x.is_finite()) {
             return None;
         }
-        let vp = v_sub(to_v3(p), pos_a);
+        let vp = v_sub(p, pos_a);
         let perp = v_sub(vp, v_scale(dir_at, v_dot(vp, dir_at)));
         v_norm(perp)
     });

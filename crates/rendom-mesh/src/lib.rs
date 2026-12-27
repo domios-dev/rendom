@@ -29,9 +29,10 @@ pub use meshlet::{
 };
 pub use picture::Picture;
 pub use retarget::{
-    CANONICAL_CHAINS, ChainMapping, DEFAULT_PLANT_HEIGHT, DEFAULT_PLANT_SPEED, HandIkConfig, HandIkMode,
-    HandSolver, RETARGET_MAP_SCHEMA, RestOffset, RetargetIkConfig, RetargetMap, RetargetMetrics,
-    RetargetOverride, RetargetSession, bake_clip_to_glb, matches_canonical_contract, max_bone_diff,
+    CANONICAL_CHAINS, ChainMapping, DEFAULT_PLANT_HEIGHT, DEFAULT_PLANT_SPEED, HandIkConfig,
+    HandIkMode, HandSolver, RETARGET_MAP_SCHEMA, RestOffset, RetargetErrorStats, RetargetIkConfig,
+    RetargetLegMetrics, RetargetMap, RetargetMetrics, RetargetOverride, RetargetSession,
+    RetargetStanceMiss, bake_clip_to_glb, matches_canonical_contract, max_bone_diff,
 };
 pub use skin::{
     BoneMatrix, BoneNode, Channel, Clip, IDENTITY_BONE, Interpolation, Joint, Skeleton, SkinWeight, Skinned, Track,

@@ -32,7 +32,9 @@ Runtime IK (`build.ik`: `two_bone`, `fabrik`, `look_at`, managed with `rendom sc
 Animate IK targets, poles, and blend weights with `rendom scene ik pin` or spline tracks `<object>.ik.<name>.{x,y,z,weight,pole.x,pole.y,pole.z}`.
 Retargeting shares clips across rigs of different proportions and bone counts: build a chain map with `rendom retarget map SRC.glb TGT.glb --out map.json` (optional `--override FILE`; lists unmapped bones), bake a `.glb` with `rendom retarget clip SRC.glb CLIP --to TGT.glb --map map.json --out OUT.glb --fps 24`, or play live with `rendom scene retarget set OBJ from=SRC.glb clip=CLIP map=map.json --by anna` (`fast` and `final`, zero shader recompiles; inspect with `show`, clear with `rm`).
 
-For an in-place walk, an override such as `{"ik":{"source_velocity":[0,0.9]}}` restores ground travel in engine XY metres per second over one clip. `"plant_lock":false` leaves leg IK enabled and allows the foot goal to move during stance.
+For an in-place walk, an override such as `{"ik":{"source_velocity":[0,0.9]}}` restores ground travel in engine XY metres per second over one clip. Horizontal travel scales with mapped leg length. Vertical travel scales with hip height. The lock holds each plant near its target ankle and toe positions at contact, preserves the copied ankle height subject to floor clearance, and applies a horizontal pelvis correction. Set `"plant_lock":false` for floor clearance alone or `"feet":false` for the copied pose. `"leg_reach":1.0` allows full extension and is the default for older maps.
+
+Clip metrics include source plant intervals in seconds, knee error and knee steps in degrees, ankle and toe drift in the ground plane over each whole plant, pelvis height and horizontal correction in mm, and unreachable frame counts for each leg. Frame indices start at zero. Apply boot pitch and pelvis-height adjustments before computing the lock. Adjustments to travel or boot pitch after baking can move the locked ankle or toe.
 
 ## Picture
 

@@ -625,6 +625,74 @@ fn auto_map_45_to_15_and_7_and_mixamo_plus_override() {
 }
 
 #[test]
+fn straight_legs_keep_their_knees_when_the_recording_slides() {
+    let mut source = synthetic_15_bone_rig(0.85);
+    let z = source.nodes[0].translation[2];
+    source.clips.push(Clip {
+        name: "slide".into(),
+        duration: 1.5,
+        channels: vec![Channel {
+            node: 0,
+            times: vec![0.0, 1.0, 1.05, 1.5],
+            values: Track::Translation(vec![
+                [0.0, 0.0, z],
+                [0.0, 0.04, z],
+                [0.0, 0.04, z],
+                [0.0, 0.3, z],
+            ]),
+            interpolation: Interpolation::Linear,
+        }],
+    });
+    let mut target = synthetic_15_bone_rig(0.70);
+    for (shin, foot) in [(10, 11), (13, 14)] {
+        target.nodes[shin].translation[2] -= 0.08;
+        target.nodes[foot].translation[2] += 0.08;
+    }
+    let target = build_skeleton_from_nodes(target.nodes, Vec::new());
+    let mut map = RetargetMap::build(&source, &target, None).unwrap();
+    let mut old_map = serde_json::to_value(&map).unwrap();
+    old_map["ik"].as_object_mut().unwrap().remove("leg_reach");
+    assert_eq!(RetargetMap::from_json(&old_map.to_string()).unwrap(), map);
+
+    let session = RetargetSession::new(source.clone(), target.clone(), &map, 0).unwrap();
+    let metrics = session.measure(&map, 24.0);
+    map.ik.feet = false;
+    let fk = RetargetSession::new(source.clone(), target.clone(), &map, 0).unwrap();
+    assert!(metrics.pelvis_height_max_mm < 0.001, "{metrics:?}");
+    assert!(metrics.pelvis_horizontal_max_mm > 20.0, "{metrics:?}");
+    for leg in [metrics.left_leg.unwrap(), metrics.right_leg.unwrap()] {
+        let [[start, end]] = leg.plants_seconds.as_slice() else {
+            panic!("{leg:?}")
+        };
+        assert_eq!(*start, 0.0);
+        assert!((1.0..1.07).contains(end));
+        assert!(leg.ankle_drift_max_mm < 5.0, "{leg:?}");
+        assert!(
+            leg.stance_knee_error_deg.as_ref().unwrap().max < 1.0,
+            "{leg:?}"
+        );
+        assert!(
+            leg.target_knee_step_max_deg <= leg.source_knee_step_max_deg + 0.5,
+            "{leg:?}"
+        );
+    }
+    assert!(
+        dist(
+            pos(&fk.node_worlds_at(0.0, false)[11]),
+            pos(&fk.node_worlds_at(1.0, false)[11])
+        ) > 0.030
+    );
+    let row: Vec<_> = (0..=36)
+        .map(|i| session.bones_at(i as f32 / 24.0, false))
+        .collect();
+    map.ik.feet = true;
+    let isolated = RetargetSession::new(source, target, &map, 0).unwrap();
+    for i in [36, 24, 8, 0, 13] {
+        assert_eq!(isolated.bones_at(i as f32 / 24.0, false), row[i]);
+    }
+}
+
+#[test]
 fn foot_plant_skate_under_2mm_hand_ik_under_5mm_and_bake_matches_live() {
     let mut src45 = synthetic_45_bone_rig(0.92, false);
     src45.clips[0].duration = 1.35;
