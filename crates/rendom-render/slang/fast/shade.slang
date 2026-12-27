@@ -222,7 +222,7 @@ float fogHalo(Brief l, Fog f, float3 from, float3 way, float limit)
 
 // Evaluates exact air.fog along the camera ray using stratified steps + 1-ray shaft shadow.
 #if KEY_SHAFT_GRID
-float shaft_hidden(uint2 pixel, float depth)
+float shaft_hidden(uint2 pixel, float depth, uint owner)
 {
     uint2 size = shaft_size();
     uint count = size.x * size.y;
@@ -236,9 +236,9 @@ float shaft_hidden(uint2 pixel, float depth)
         for (int dx = 0; dx <= 1; dx++)
         {
             uint2 p = uint2(clamp(base + int2(dx, dy), int2(0), int2(size) - 1));
-            ShaftColumn column = shaft_column_at(shaft_columns, p.y * size.x + p.x, count, depth);
+            ShaftColumn column = shaft_column_at(shaft_columns, p.y * size.x + p.x, count, depth, owner);
             float w = (dx == 0 ? 1.0 - share.x : share.x) * (dy == 0 ? 1.0 - share.y : share.y);
-            w *= shaft_depth_weight(depth, column.range.z);
+            w *= shaft_receiver_weight(column, depth, owner);
             total += w * shaft_at(column, depth);
             weights += w;
         }
@@ -252,8 +252,8 @@ float shaft_hidden(uint2 pixel, float depth)
         for (uint i = 0u; i < 4u; i++)
         {
             uint2 p = uint2(clamp(center + cardinal[i], int2(0), int2(size) - 1));
-            ShaftColumn column = shaft_column_at(shaft_columns, p.y * size.x + p.x, count, depth);
-            float w = 0.25 * shaft_depth_weight(depth, column.range.z);
+            ShaftColumn column = shaft_column_at(shaft_columns, p.y * size.x + p.x, count, depth, owner);
+            float w = 0.25 * shaft_receiver_weight(column, depth, owner);
             total += w * shaft_at(column, depth);
             weights += w;
         }
@@ -262,7 +262,7 @@ float shaft_hidden(uint2 pixel, float depth)
 }
 #endif
 
-void applyFog(LookStage st, Ray ray, float hit_dist, uint2 pixel, inout float3 colour)
+void applyFog(LookStage st, Ray ray, float hit_dist, uint object, uint2 pixel, inout float3 colour)
 {
     Fog f = st.fog;
     float limit = hit_dist >= 0.0 ? min(hit_dist, f.far) : f.far;
@@ -340,9 +340,10 @@ void applyFog(LookStage st, Ray ray, float hit_dist, uint2 pixel, inout float3 c
 #if KEY_SHAFT_GRID
         if (key_grid)
         {
-            float3 key = st.key.strength * st.key.colour;
-            key *= 0.25 * f.key * fog_phase(f, dot(ray.way, way_of(st.key)));
-            sum = max(sum - min(shaft_hidden(pixel, limit) * key, shone) * min(f.shafts, 1.0), 0.0);
+            // Apply the visibility fraction to the full-resolution in-scatter.
+            // Fully occluded cells then stay dark at either integration rate.
+            float hidden = saturate(shaft_hidden(pixel, limit, shaft_owner(hit_dist, object, f.far)));
+            sum = max(sum - shone * hidden * min(f.shafts, 1.0), 0.0);
         }
         else
 #endif
@@ -417,7 +418,7 @@ void main(uint3 id : SV_DispatchThreadID)
     if (h.distance < 0.0)
     {
         float3 c = sky_light(st.sky, ray.way) + moon_glow(st.moon, ray.way) + moon_disc(st.moon, ray.way);
-        if (sparams.foggy != 0u) applyFog(st, ray, -1.0, pixel, c);
+        if (sparams.foggy != 0u) applyFog(st, ray, -1.0, h.object, pixel, c);
         out_light[at] = c;
 #if !EDGE_PASS
         out_share[at] = 0.0;
@@ -598,7 +599,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
     sum *= dim_scale;
 
-    if (sparams.foggy != 0u) applyFog(st, ray, h.distance, pixel, sum);
+    if (sparams.foggy != 0u) applyFog(st, ray, h.distance, h.object, pixel, sum);
 
     out_light[at] = sum;
 #if !EDGE_PASS
