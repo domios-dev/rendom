@@ -254,8 +254,9 @@ void applyFog(LookStage st, Ray ray, float hit_dist, uint2 pixel, inout float3 c
     low = 0.0; high = limit;
 #endif
 
-    // Deterministic midpoint sampling keeps 1-spp drifting fog silky-smooth with zero grain.
-    float jitter = 0.5;
+    // Break up midpoint bands with a small, frame-independent shift. A full
+    // cell of jitter puts visible grain into thin fog layers.
+    float jitter = (unit(hash(pixel.x, pixel.y)) - 0.5) * 0.25;
 
     bool do_shafts = SHAFTS != 0 && frame.place_shaft != NONE && f.shafts > 0.0;
     uint steps = do_shafts ? 8u : 6u;
@@ -278,12 +279,14 @@ void applyFog(LookStage st, Ray ray, float hit_dist, uint2 pixel, inout float3 c
         float ev = fog_even(f, ray.from.z, ray.way.z, end);
         float depth = ev - even_before;
         float wide = end - before;
-        float3 p = ray.from + ray.way * (before + jitter * wide);
+        float3 p = ray.from + ray.way * (before + 0.5 * wide);
         if (stepped && i >= 1u && i <= steps)
         {
-            depth = max(0.05 * depth, depth + fog_uneven(f, p, frame.time) * wide);
+            float3 cell = ray.way * wide;
+            float3 density_at = p + jitter * cell;
+            depth = max(0.05 * depth, depth + fog_uneven(f, density_at, frame.time, cell) * wide);
 #if FILM_AIR
-            Air own = film_air(p, moment_here());
+            Air own = film_air(density_at, moment_here());
             float more = max(own.density, 0.0) * wide;
             sum += exp(-taken - 0.5 * more) * wide * own.glow;
             depth += more;
