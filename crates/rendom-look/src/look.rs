@@ -2801,6 +2801,17 @@ impl<'a> Look<'a> {
         Ok([s.clone().define("EDGE_PASS", 0), s.define("EDGE_PASS", 1)])
     }
 
+    /// Can this scene use the Fast key shaft columns at any moment?
+    pub fn fast_key_shafts(&self) -> bool {
+        let scene = self.film.scene;
+        has_shafts(scene)
+            && scene.looks.values().any(|look| look.kind.as_str() == "light.key")
+            && scene
+                .objects
+                .iter()
+                .any(|object| object.casts && object.seen != rendom_scene::Seen::Mirror)
+    }
+
     /// Uploads all look/lamp/post buffers and builds the lamp & cluster tables for one fast-rasterized frame.
     pub fn fast_stage(&self, g: &mut Graph, m: &Moment, rest: BufferId) -> Result<FastStage, Error> {
         let fog_wind = self.fog_grid(g, m.state, Tick(i64::from(m.tick)))?;
@@ -2845,6 +2856,13 @@ impl<'a> Look<'a> {
             .map(|(name, buffer)| (*name, g.buffer(buffer)))
             .collect();
         let foggy = v.foggy() || self.film.scene.film.air.is_some();
+        let lit_body = v.set.fog.dense > 0.0
+            || v.set.fog.bands > 0.0
+            || self.film.scene.film.air.is_some();
+        let key_shafts = lit_body
+            && v.set.fog.shafts > 0.0
+            && v.set.key.strength * v.set.fog.key > 0.0
+            && v.set.key.colour.iter().any(|&value| value > 0.0);
         Ok(FastStage {
             frame,
             fog_wind,
@@ -2869,6 +2887,7 @@ impl<'a> Look<'a> {
             copies,
             mesh_skin_buffers,
             foggy,
+            key_shafts,
         })
     }
 
@@ -2994,6 +3013,7 @@ pub struct FastStage {
     pub copies: BufferId,
     pub mesh_skin_buffers: Vec<(&'static str, BufferId)>,
     pub foggy: bool,
+    pub key_shafts: bool,
 }
 
 pub(crate) fn finish_values(
