@@ -48,7 +48,13 @@ In `wind.sources`, `{"kind":"shelter","of":"wall"}` calms the lee of a fixed sol
 
 For a bolder rise, use `{"kind":"wake","of":["sill_a","sill_b"],"strength":2.5}` and `air.cold_fog` with `height:0.6, dense:1.9`. `height` sets depth, `dense` sets density. Set `film.fog_ground` to rigid meshes sharing a translation.
 
-`calm` runs cloth in still air. Each cut starts a fresh history at 120 Hz with two seconds of run-up. Change it with `build.cloth_setup.preroll`. Override body contact with `build.cloth_setup.capsules` entries of `from`, `to` and `radius` in metres.
+`calm` runs cloth in still air. Each cut starts a fresh history with two seconds of run-up. Change it with `build.cloth_setup.preroll`.
+
+The default `links` solver moves the cloth chains at 120 Hz. Override its body contact with `build.cloth_setup.capsules` entries of `from`, `to` and `radius` in metres.
+
+Set `build.cloth_setup.kind` to `"sheet"` for cloth that bends across its surface at 60 Hz. The sewn edge follows the rig. The sheet uses the posed mesh for contact and takes wind pressure and drag along its faces. Its history is reused from disk for matching inputs. Set `RENDOM_CLOTH_CACHE_BYTES=0` to disable this cache.
+
+Cloth rests on the floor at Z = 0 by default, or at the wind's `ground` height. For sheets, set `build.cloth_setup.touch` to named solid boxes and rigid meshes, for example `["bench"]`. Use closed meshes with outward-facing triangles.
 
 ## Picture
 

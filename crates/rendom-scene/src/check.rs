@@ -639,6 +639,25 @@ pub(crate) fn check_located(
                 errors.push(locate(refused("cloth.invalid", fault.into(), "rendom scene cloth show OBJ"),
                     &format!("{obj_path}/build/cloth"), &obj_path));
             }
+            if let Some(setup) = cloth_setup {
+                let mut seen = BTreeSet::new();
+                for (i, name) in setup.touch.iter().enumerate() {
+                    if name == &object.name || !seen.insert(name)
+                        || !scene.objects.iter().any(|target| {
+                            &target.name == name
+                                && (matches!(&target.build, Build::Solid { .. })
+                                    || matches!(&target.build, Build::Mesh { ticks, .. } if ticks.is_empty()))
+                        })
+                    {
+                        errors.push(locate(
+                            refused("cloth.touch", format!("invalid cloth contact object {name}"),
+                                "name a different solid box or rigid mesh once"),
+                            &format!("{obj_path}/build/cloth_setup/touch/{i}"),
+                            &obj_path,
+                        ));
+                    }
+                }
+            }
             let kind = file.rsplit('.').next().unwrap_or_default().to_lowercase();
             let fault = path_fault(file).map(str::to_owned).or_else(|| {
                 let known = ["glb", "gltf"].contains(&kind.as_str());

@@ -1,6 +1,7 @@
 //! The geometry of `rendom-geometry` behind the border of a frame.
 
 use super::cloth::{self, AnimationClock, Histories, History, Sample};
+use super::cloth::sheet::Sheet as ClothSheet;
 use crate::cache::{Cache, CachedMesh, canonical_key, file_stamp};
 use crate::error::of_card;
 use crate::parts::{self, Film, Moment, Pieces, World};
@@ -57,6 +58,7 @@ struct SkinnedActor {
     /// Fallback world transform when CPU object space is unavailable.
     rest_box: WorldBox,
     cloth: bool,
+    sheet: Option<Arc<ClothSheet>>,
     cloth_history: RefCell<Option<(Name, Arc<History>)>>,
     retarget_assets: Option<Digest>,
 }
@@ -295,6 +297,7 @@ pub struct Geometry {
     /// Skinned mesh actors in the exact order of `rendom_geometry`'s skinning actors.
     skinned: Vec<SkinnedActor>,
     cloth_history: Histories,
+    cloth_meshes: BTreeMap<Digest, Arc<Mesh>>,
     /// The values behind the names of the film's field, if it has one.
     numbers: Option<Track>,
     /// The frame whose passes are being written.
@@ -788,6 +791,22 @@ impl Geometry {
         } else {
             BTreeSet::new()
         };
+        let mut cloth_sheets = BTreeMap::new();
+        if scene.wind.is_some() {
+            for object in &scene.objects {
+                let Build::Mesh { digest, cloth, cloth_setup: Some(setup), .. } = &object.build else {
+                    continue;
+                };
+                if setup.kind != rendom_scene::cloth::ClothSolver::Sheet || cloth.is_empty() {
+                    continue;
+                }
+                let source = &meshes[digest];
+                let (sheet, drawing) = ClothSheet::bind(source, cloth, setup)?;
+                let key = Digest::of(&crate::identity::json(&("sheet", digest, cloth, setup)));
+                meshes.insert(key, Arc::new(drawing));
+                cloth_sheets.insert(object.name.clone(), (key, Arc::new(sheet)));
+            }
+        }
         let mesh = |object: &Object| match &object.build {
             Build::Mesh { digest, .. } => meshes.get(digest).map(Arc::as_ref),
             _ => None,
@@ -907,7 +926,8 @@ impl Geometry {
                 scale: group.table.f32s("scale").unwrap_or_default(),
                 lean: group.table.vec3s("lean").unwrap_or_default(),
             });
-            let own_mesh = object.and_then(mesh);
+            let sheet = object.and_then(|object| cloth_sheets.get(&object.name));
+            let own_mesh = sheet.map(|(key, _)| meshes[key].as_ref()).or_else(|| object.and_then(mesh));
             if let (Some(object), Some(m_arc)) = (
                 object,
                 object.and_then(|o| match &o.build {
@@ -954,6 +974,7 @@ impl Geometry {
                         retarget,
                         retarget_assets,
                         cloth,
+                        sheet: sheet.map(|(_, sheet)| Arc::clone(sheet)),
                         cloth_history: RefCell::default(),
                         rest_box: WorldBox {
                             middle: object.at,
@@ -1003,7 +1024,7 @@ impl Geometry {
                         letters: words(object),
                         form,
                         mesh: own_mesh,
-                        mesh_key: mesh_key(object),
+                        mesh_key: sheet.map(|(key, _)| *key).or_else(|| mesh_key(object)),
                         mesh_colour_key: mesh_colour_key(object),
                     }
                 }),
@@ -1093,11 +1114,21 @@ impl Geometry {
                 }
             }
         }
+        let cloth_meshes = if scene.wind.is_none() {
+            BTreeMap::new()
+        } else {
+            scene.objects.iter().flat_map(cloth::touched).filter_map(|name| {
+                let object = scene.objects.iter().find(|object| object.name == *name)?;
+                let digest = mesh_key(object)?;
+                Some((digest, Arc::clone(meshes.get(&digest)?)))
+            }).collect()
+        };
         Ok(Self {
             own,
             groups: world.groups.clone(),
             skinned,
             cloth_history: cache.as_ref().map(|c| Arc::clone(&c.cloth)).unwrap_or_default(),
+            cloth_meshes,
             numbers,
             now: None,
             colours,
@@ -1250,9 +1281,13 @@ impl parts::Geometry for Geometry {
                             .expect("cloth actor is an object");
                         let history = cloth::history(
                             &self.cloth_history, moment.film, object, moment.state, &actor.mesh,
-                            actor.retarget_assets, |state, space| actor_sample(actor, state, space),
+                            actor.retarget_assets, &self.cloth_meshes, actor.sheet.as_deref(),
+                            |state, space| actor_sample(actor, state, space),
                         )?;
                         *resident = Some((moment.state.shot.clone(), history));
+                    }
+                    if let Some(sheet) = &actor.sheet {
+                        sample.bones.resize(sample.bones.len() + sheet.joints, rendom_mesh::IDENTITY_BONE);
                     }
                     resident.as_ref().expect("loaded shot").1.write_at(moment.state.tick, &mut sample.bones);
                 }

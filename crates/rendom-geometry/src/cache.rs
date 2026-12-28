@@ -51,6 +51,55 @@ fn meshlet_codec() -> impl Options + Copy {
     bincode::DefaultOptions::new().with_fixint_encoding()
 }
 
+/// Load a checksummed CPU-side preparation under the same disk budget as meshlets.
+pub fn load_prepared<T: serde::de::DeserializeOwned>(
+    family: &str,
+    directory: &Path,
+    key: Digest,
+) -> Option<T> {
+    let limit = preparation_budget(family);
+    let path = directory.join(format!("{key}.bin"));
+    let size = fs::metadata(&path).ok()?.len();
+    if limit == 0 || size > limit {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let (saved, data) = bytes.split_at_checked(key.0.len())?;
+    (preparation_checksum(key, data).0 == saved).then_some(())?;
+    meshlet_codec().with_limit(data.len() as u64).deserialize(data).ok()
+}
+
+/// Save a CPU-side preparation with the meshlet lock, eviction and atomic-write rules.
+pub fn save_prepared<T: serde::Serialize>(
+    family: &str,
+    directory: &Path,
+    key: Digest,
+    value: &T,
+) {
+    let limit = preparation_budget(family);
+    if limit == 0 {
+        return;
+    }
+    let path = directory.join(format!("{key}.bin"));
+    let mut bytes = vec![0; key.0.len()];
+    if meshlet_codec().serialize_into(&mut bytes, value).is_ok() {
+        let sum = preparation_checksum(key, &bytes[key.0.len()..]);
+        bytes[..key.0.len()].copy_from_slice(&sum.0);
+        let _ = store_meshlets(directory, &path, &bytes, limit);
+    }
+}
+
+fn preparation_checksum(key: Digest, data: &[u8]) -> Digest {
+    Digest::of_parts([("key", key.0.as_slice()), ("data", data)])
+}
+
+fn preparation_budget(family: &str) -> u64 {
+    std::env::var(format!("RENDOM_{family}_CACHE_BYTES"))
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(DEFAULT_MESHLET_CACHE_BYTES)
+}
+
 fn build_meshlets(mesh: &Mesh) -> MeshletHierarchy {
     MeshletHierarchy::build(mesh, MeshletConfig::default())
 }
@@ -82,18 +131,7 @@ pub(crate) fn prepare_meshlets(
         ("mesh", forms.digest.0.as_slice()),
         ("ticks", ticks.as_slice()),
     ]);
-    let path = directory.join(format!("{key}.bin"));
-    let checksum = |payload: &[u8]| Digest::of_parts([("key", key.0.as_slice()), ("data", payload)]);
-    let codec = meshlet_codec();
-    let limit = std::env::var("RENDOM_MESHLET_CACHE_BYTES")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(DEFAULT_MESHLET_CACHE_BYTES);
-    if limit > 0
-        && let Ok(bytes) = fs::read(&path)
-        && let Some((saved, payload)) = bytes.split_at_checked(key.0.len())
-        && checksum(payload).0 == saved
-        && let Ok(mut hierarchy) = codec.with_limit(payload.len() as u64).deserialize::<MeshletHierarchy>(payload)
+    if let Some(mut hierarchy) = load_prepared::<MeshletHierarchy>("MESHLET", directory, key)
         && hierarchy.bounds == mesh.bounds
     {
         hierarchy.buffers.vertices = mesh.corners.par_iter().map(MeshletVertex::from).collect();
@@ -101,12 +139,7 @@ pub(crate) fn prepare_meshlets(
     }
 
     let hierarchy = build_meshlets(mesh);
-    let mut bytes = vec![0; key.0.len()];
-    if codec.serialize_into(&mut bytes, &hierarchy).is_ok() {
-        let sum = checksum(&bytes[key.0.len()..]);
-        bytes[..key.0.len()].copy_from_slice(&sum.0);
-        let _ = store_meshlets(directory, &path, &bytes, limit);
-    }
+    save_prepared("MESHLET", directory, key, &hierarchy);
     hierarchy
 }
 
