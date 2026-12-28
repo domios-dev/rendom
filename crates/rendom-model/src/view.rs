@@ -130,6 +130,16 @@ pub(crate) fn raster_view(mesh: &Mesh, view: View) -> Vec<Sample> {
 }
 
 #[derive(Debug, Serialize)]
+pub struct RimView {
+    pub view: String,
+    pub mean_px: f32,
+    pub p95_px: f32,
+    pub raw_turn_deg_per_px: f32,
+    pub thin_turn_deg_per_px: f32,
+    pub zigzag_ratio: f32,
+}
+
+#[derive(Debug, Serialize)]
 pub struct Silhouette {
     pub max_sampled_mm: f32,
     pub pixel_mm: f32,
@@ -139,6 +149,12 @@ pub struct Silhouette {
     pub exposed_backface_pct: f32,
     pub depth_p95_mm: f32,
     pub depth_recess_pct: f32,
+    pub rim_mean_px: f32,
+    pub rim_p95_px: f32,
+    pub rim_raw_turn_deg_per_px: f32,
+    pub rim_thin_turn_deg_per_px: f32,
+    pub rim_zigzag_ratio: f32,
+    pub rim_views_px: Vec<RimView>,
     pub worst_view: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worst_place_m: Option<[f32; 3]>,
@@ -316,6 +332,8 @@ pub fn compare(heavy: &Mesh, light: &Mesh, preview: Option<&Path>) -> Result<Sil
             .min(all_depth_diffs_mm.len() - 1);
         all_depth_diffs_mm[idx]
     };
+    let (rim_mean_px, rim_p95_px, rim_raw_turn_deg_per_px, rim_thin_turn_deg_per_px, rim_zigzag_ratio, rim_views_px) =
+        measure_rim_deviation(heavy, light, span);
     Ok(Silhouette {
         max_sampled_mm: max_pixels * pixel_mm,
         pixel_mm,
@@ -325,9 +343,332 @@ pub fn compare(heavy: &Mesh, light: &Mesh, preview: Option<&Path>) -> Result<Sil
         exposed_backface_pct: backface_pct_max,
         depth_p95_mm,
         depth_recess_pct: recess_pct_max,
+        rim_mean_px,
+        rim_p95_px,
+        rim_raw_turn_deg_per_px,
+        rim_thin_turn_deg_per_px,
+        rim_zigzag_ratio,
+        rim_views_px,
         worst_view,
         worst_place_m,
     })
+}
+
+/// Extract outer silhouette and internal overhang rim pixels (foreground pixels
+/// adjacent to background or to a depth drop > `drop_m`).
+fn overhang_rim(samples: &[Sample], size: usize, drop_m: f32) -> Vec<bool> {
+    samples
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            if s.face == u32::MAX {
+                return false;
+            }
+            let x = i % size;
+            let y = i / size;
+            if x == 0 || y == 0 || x + 1 == size || y + 1 == size {
+                return true;
+            }
+            [i - 1, i + 1, i - size, i + size].iter().any(|&j| {
+                let nb = samples[j];
+                nb.face == u32::MAX || (s.depth - nb.depth) > drop_m
+            })
+        })
+        .collect()
+}
+
+fn chamfer_distance_grid(mask: &[bool], size: usize) -> Vec<f32> {
+    let mut d: Vec<f32> = mask
+        .iter()
+        .map(|&m| if m { 0.0 } else { (2 * size) as f32 })
+        .collect();
+    let diag = std::f32::consts::SQRT_2;
+    for i in 0..d.len() {
+        let x = i % size;
+        if x > 0 {
+            d[i] = d[i].min(d[i - 1] + 1.0);
+        }
+        if i >= size {
+            d[i] = d[i].min(d[i - size] + 1.0);
+            if x > 0 {
+                d[i] = d[i].min(d[i - size - 1] + diag);
+            }
+            if x + 1 < size {
+                d[i] = d[i].min(d[i - size + 1] + diag);
+            }
+        }
+    }
+    for i in (0..d.len()).rev() {
+        let x = i % size;
+        if x + 1 < size {
+            d[i] = d[i].min(d[i + 1] + 1.0);
+        }
+        if i + size < d.len() {
+            d[i] = d[i].min(d[i + size] + 1.0);
+            if x > 0 {
+                d[i] = d[i].min(d[i + size - 1] + diag);
+            }
+            if x + 1 < size {
+                d[i] = d[i].min(d[i + size + 1] + diag);
+            }
+        }
+    }
+    d
+}
+
+/// Trace ordered 8-connected pixel chains along a binary rim mask and measure
+/// roughness ALONG the rim: total unsigned turning angle (degrees) per unit pixel
+/// arc length at stride 3 after 1-pass [0.25, 0.5, 0.25] Bresenham de-stairing.
+/// Single-triangle saw teeth (3-8 px zigzags) produce markedly higher turning per
+/// length than smooth curved raw rims.
+fn rim_turning_deg_per_px(mask: &[bool], size: usize) -> (f64, f64) {
+    const DIRS: [(isize, isize); 8] = [
+        (1, 0),
+        (-1, 0),
+        (0, 1),
+        (0, -1),
+        (1, 1),
+        (1, -1),
+        (-1, 1),
+        (-1, -1),
+    ];
+    let deg_of = |x: usize, y: usize| -> usize {
+        let mut d = 0usize;
+        for (dx, dy) in DIRS {
+            let nx = x as isize + dx;
+            let ny = y as isize + dy;
+            if nx >= 0
+                && ny >= 0
+                && (nx as usize) < size
+                && (ny as usize) < size
+                && mask[ny as usize * size + nx as usize]
+            {
+                d += 1;
+            }
+        }
+        d
+    };
+    let mut visited = vec![false; size * size];
+    // Start from endpoints (degree == 1) first, then trace remaining cycles.
+    let mut seeds = Vec::new();
+    for pass in 0..2 {
+        for y in 0..size {
+            for x in 0..size {
+                let i = y * size + x;
+                if mask[i] && (pass == 1 || deg_of(x, y) == 1) {
+                    seeds.push((x, y));
+                }
+            }
+        }
+    }
+
+    let mut total_turn_deg = 0.0_f64;
+    let mut total_arc_px = 0.0_f64;
+    for (sx, sy) in seeds {
+        let si = sy * size + sx;
+        if visited[si] {
+            continue;
+        }
+        let mut chain: Vec<[f32; 2]> = Vec::new();
+        let mut cx = sx;
+        let mut cy = sy;
+        let mut prev_dir: Option<[f32; 2]> = None;
+        loop {
+            visited[cy * size + cx] = true;
+            chain.push([cx as f32, cy as f32]);
+            let mut best: Option<(usize, usize, f32)> = None;
+            for (di, &(dx, dy)) in DIRS.iter().enumerate() {
+                let nx = cx as isize + dx;
+                let ny = cy as isize + dy;
+                if nx < 0 || ny < 0 || (nx as usize) >= size || (ny as usize) >= size {
+                    continue;
+                }
+                let ni = ny as usize * size + nx as usize;
+                if !mask[ni] || visited[ni] {
+                    continue;
+                }
+                let len = ((dx * dx + dy * dy) as f32).sqrt();
+                let dir = [dx as f32 / len, dy as f32 / len];
+                let straight = prev_dir.map_or(0.0, |p| p[0] * dir[0] + p[1] * dir[1]);
+                // Slightly prefer 4-connected steps to avoid jumping diagonally across 1px corners.
+                let score = straight + if di < 4 { 0.15 } else { 0.0 };
+                if best.is_none_or(|(_, _, bs)| score > bs) {
+                    best = Some((nx as usize, ny as usize, score));
+                }
+            }
+            let Some((nx, ny, _)) = best else {
+                break;
+            };
+            let dx = nx as f32 - cx as f32;
+            let dy = ny as f32 - cy as f32;
+            let len = dx.hypot(dy).max(1e-6);
+            prev_dir = Some([dx / len, dy / len]);
+            cx = nx;
+            cy = ny;
+        }
+        if chain.len() < 28 {
+            continue;
+        }
+        // Two-pass binomial [1,4,6,4,1]/16 smoothing along the pixel chain annihilates
+        // 2-px Bresenham grid stair-stepping (cos^4(pi/2) = 0) while preserving >75% of
+        // real 6-14 px single-triangle saw-tooth zigzags at 768x768.
+        let mut smooth = chain;
+        for _ in 0..2 {
+            let prev = smooth.clone();
+            for i in 1..prev.len() - 1 {
+                smooth[i] = [
+                    0.25 * prev[i - 1][0] + 0.5 * prev[i][0] + 0.25 * prev[i + 1][0],
+                    0.25 * prev[i - 1][1] + 0.5 * prev[i][1] + 0.25 * prev[i + 1][1],
+                ];
+            }
+        }
+        // Measure signed-curvature oscillation (high-frequency zigzag |k[i+s] - k[i]| per px):
+        // smooth spirals, berries, and leaf arcs turn monotonically so |k[i+s] - k[i]| ~ 0,
+        // while single-triangle saw teeth swing left-right-left and score sharply higher!
+        let stride = 3usize;
+        if smooth.len() < 3 * stride + 2 {
+            continue;
+        }
+        let mut signed_k = Vec::with_capacity(smooth.len());
+        let mut step_len = Vec::with_capacity(smooth.len());
+        for i in stride..smooth.len() - stride {
+            let v1 = [
+                smooth[i][0] - smooth[i - stride][0],
+                smooth[i][1] - smooth[i - stride][1],
+            ];
+            let v2 = [
+                smooth[i + stride][0] - smooth[i][0],
+                smooth[i + stride][1] - smooth[i][1],
+            ];
+            let l1 = v1[0].hypot(v1[1]);
+            let l2 = v2[0].hypot(v2[1]);
+            if l1 < 0.5 || l2 < 0.5 {
+                signed_k.push(0.0_f64);
+                step_len.push(0.0_f64);
+            } else {
+                let cross2 = v1[0] * v2[1] - v1[1] * v2[0];
+                let dot2 = v1[0] * v2[0] + v1[1] * v2[1];
+                signed_k.push(f64::from(cross2.atan2(dot2).to_degrees()));
+                step_len.push(0.5 * f64::from(l1 + l2));
+            }
+        }
+        for i in 0..signed_k.len().saturating_sub(stride) {
+            let arc = 0.5 * (step_len[i] + step_len[i + stride]);
+            if arc > 0.5 {
+                total_turn_deg += (signed_k[i + stride] - signed_k[i]).abs();
+                total_arc_px += arc;
+            }
+        }
+    }
+    (total_turn_deg, total_arc_px)
+}
+
+/// Measure bidirectional overhang & silhouette rim-line deviation AND roughness along
+/// the rim (zigzag: turning angle per pixel length, raw against thin) across three
+/// views (front, right, three-quarter front-left) at 512x512.
+fn measure_rim_deviation(
+    heavy: &Mesh,
+    light: &Mesh,
+    span: f32,
+) -> (f32, f32, f32, f32, f32, Vec<RimView>) {
+    const RIM_SIZE: u32 = 768;
+    let views: [(&str, [Vec3; 3]); 3] = [
+        ("front", [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, -1.0, 0.0]]),
+        ("right", [[0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]]),
+        (
+            "three_quarter",
+            [
+                [0.70710677, -0.70710677, 0.0],
+                [0.0, 0.0, -1.0],
+                [-0.70710677, -0.70710677, 0.0],
+            ],
+        ),
+    ];
+    let drop_m = 0.030 * span;
+    let sz = RIM_SIZE as usize;
+    let mut all_dists: Vec<f32> = Vec::new();
+    let mut all_raw_turn = 0.0_f64;
+    let mut all_raw_arc = 0.0_f64;
+    let mut all_thin_turn = 0.0_f64;
+    let mut all_thin_arc = 0.0_f64;
+    let mut per_view = Vec::with_capacity(3);
+    for (name, axes) in views {
+        let v = View::new(heavy, axes, RIM_SIZE);
+        let a = raster_view(heavy, v);
+        let b = raster_view(light, v);
+        let ra = overhang_rim(&a, sz, drop_m);
+        let rb = overhang_rim(&b, sz, drop_m);
+        let (rt, rarc) = rim_turning_deg_per_px(&ra, sz);
+        let (tt, tarc) = rim_turning_deg_per_px(&rb, sz);
+        all_raw_turn += rt;
+        all_raw_arc += rarc;
+        all_thin_turn += tt;
+        all_thin_arc += tarc;
+        let raw_tpp = if rarc > 1.0 { (rt / rarc) as f32 } else { 0.0 };
+        let thin_tpp = if tarc > 1.0 { (tt / tarc) as f32 } else { 0.0 };
+        let zz_ratio = if raw_tpp > 1e-4 {
+            thin_tpp / raw_tpp
+        } else {
+            1.0
+        };
+
+        let da = chamfer_distance_grid(&ra, sz);
+        let db = chamfer_distance_grid(&rb, sz);
+        let mut vd: Vec<f32> = Vec::new();
+        for i in 0..sz * sz {
+            if ra[i] {
+                vd.push(db[i]);
+            }
+            if rb[i] {
+                vd.push(da[i]);
+            }
+        }
+        if vd.is_empty() {
+            per_view.push(RimView {
+                view: name.to_string(),
+                mean_px: 0.0,
+                p95_px: 0.0,
+                raw_turn_deg_per_px: raw_tpp,
+                thin_turn_deg_per_px: thin_tpp,
+                zigzag_ratio: zz_ratio,
+            });
+            continue;
+        }
+        let mean = vd.iter().sum::<f32>() / vd.len() as f32;
+        vd.sort_by(|x, y| x.total_cmp(y));
+        let p95 = vd[((vd.len() as f32 * 0.95) as usize).min(vd.len() - 1)];
+        all_dists.extend_from_slice(&vd);
+        per_view.push(RimView {
+            view: name.to_string(),
+            mean_px: mean,
+            p95_px: p95,
+            raw_turn_deg_per_px: raw_tpp,
+            thin_turn_deg_per_px: thin_tpp,
+            zigzag_ratio: zz_ratio,
+        });
+    }
+    let raw_all = if all_raw_arc > 1.0 {
+        (all_raw_turn / all_raw_arc) as f32
+    } else {
+        0.0
+    };
+    let thin_all = if all_thin_arc > 1.0 {
+        (all_thin_turn / all_thin_arc) as f32
+    } else {
+        0.0
+    };
+    let zz_all = if raw_all > 1e-4 {
+        thin_all / raw_all
+    } else {
+        1.0
+    };
+    if all_dists.is_empty() {
+        return (0.0, 0.0, raw_all, thin_all, zz_all, per_view);
+    }
+    let mean_all = all_dists.iter().sum::<f32>() / all_dists.len() as f32;
+    all_dists.sort_by(|x, y| x.total_cmp(y));
+    let p95_all = all_dists[((all_dists.len() as f32 * 0.95) as usize).min(all_dists.len() - 1)];
+    (mean_all, p95_all, raw_all, thin_all, zz_all, per_view)
 }
 
 fn outline(samples: &[Sample]) -> Vec<bool> {

@@ -5,6 +5,8 @@
 pub mod brush;
 pub mod canvas;
 pub mod colour;
+pub mod follow;
+pub mod hand;
 pub mod history;
 pub mod model_paint;
 pub mod paper;
@@ -15,7 +17,10 @@ pub mod stamp;
 pub mod tile;
 pub mod watercolour;
 
-pub use brush::{BrushKind, BrushStroke, StrokePoint, build_natural_path, paint_stroke};
+pub use brush::{
+    BrushDynamics, BrushKind, BrushStroke, StrokePoint, build_natural_path, paint_stroke,
+    paint_stroke_with_dynamics,
+};
 pub use canvas::{BlendMode, Composite, PaintCanvas, PaintLayer, write_before_after_png};
 pub use colour::{NamedColour, PALETTE, PigmentOptical, linear3_to_srgb, lookup_named, parse_colour, srgb3_to_linear};
 pub use history::{DOC_SCHEMA, LayerMeta, PaintDocument, StrokeOp, StrokeRecord, WashChargeSpec, resolve_doc_colour};

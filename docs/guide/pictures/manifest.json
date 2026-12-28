@@ -95,6 +95,12 @@
     "height": 347,
     "width": 195
   },
+  "foliage": {
+    "bytes": 54817,
+    "example_sha256": "a8f13330dbeba73dd2a9d147947b1d7bf74562461d76e829ed11ddd9083dd841",
+    "height": 347,
+    "width": 195
+  },
   "from-pictures": {
     "bytes": 24114,
     "example_sha256": "6e7b635668b456d64bf792400d6fdb9287ec74f175aa2c46b31ba66b5b77e38c",

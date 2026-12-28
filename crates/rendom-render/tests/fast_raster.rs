@@ -1983,3 +1983,51 @@ fn mask_cutout_mesh_and_copies_cut_raster_and_shadows_and_stay_shaped_far() {
     );
     GPU.check().unwrap();
 }
+
+#[test]
+fn fast_bounce_closed_room_blocks_outdoor_sky() {
+    let folder = tempfile::tempdir().unwrap();
+    let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+    let quality = Quality {
+        size: [320, 180],
+        file: FileFormat::Png16Small,
+        ..Quality::named(Quality::FAST).unwrap()
+    };
+
+    // Sealed dark room under bright outdoor sky + sun, no interior lamps: interior must stay dark.
+    let closed_room = json!({
+        "schema": "rendom.scene/1",
+        "name": "closed_room_sky",
+        "frame": [16, 9],
+        "seed": 3,
+        "looks": {
+            "wall": {"kind": "material.plain", "values": {"colour": [0.75, 0.75, 0.75], "roughness": 0.9}},
+            "sun": {"kind": "light.key", "values": {"direction": [0.2, 0.4, 0.85], "colour": [1.0, 0.95, 0.9], "strength": 4.0}},
+            "sky": {"kind": "light.sky", "values": {"low": [2.0, 2.5, 3.0], "high": [1.5, 2.0, 3.0], "fill": [0.6, 0.7, 0.8]}},
+            "finish": {"kind": "picture.finish", "values": {"bounces": 1, "bloom": 0.0, "grain": 0.0}}
+        },
+        "objects": [
+            {"name": "floor", "class": "stage", "at": [0, 0, -0.1], "size": [6.4, 6.4, 0.2], "look": "wall"},
+            {"name": "ceil",  "class": "stage", "at": [0, 0, 3.1],  "size": [6.4, 6.4, 0.2], "look": "wall"},
+            {"name": "back",  "class": "stage", "at": [0, 3.1, 1.5],"size": [6.4, 0.2, 3.4],"look": "wall"},
+            {"name": "left",  "class": "stage", "at": [-3.1, 0, 1.5],"size": [0.2, 6.4, 3.4],"look": "wall"},
+            {"name": "right", "class": "stage", "at": [3.1, 0, 1.5], "size": [0.2, 6.4, 3.4],"look": "wall"},
+            {"name": "front", "class": "stage", "at": [0, -3.1, 1.5],"size": [6.4, 0.2, 3.4],"look": "wall"}
+        ],
+        "shots": [{"name": "s1", "from": 0, "to": 1, "shutter": 0, "camera": [
+            {"at": 0, "pos": [0.0, -2.2, 1.4], "target": [0.0, 2.5, 1.4], "vfov": 50}
+        ]}]
+    });
+    let scene_closed = Scene::read("scene.json", &closed_room.to_string()).unwrap();
+    let film_closed = Film { scene: &scene_closed, time: &time, folder: folder.path() };
+    let mut r_closed = Renderer::new(&GPU, film_closed, &quality).unwrap();
+    let s_closed = r_closed.start(0).unwrap();
+    let d_closed = r_closed.finish(s_closed).unwrap();
+    let px_closed = d_closed.picture.pixels().as_f32().unwrap();
+    let mean_closed: f32 = px_closed.iter().copied().sum::<f32>() / px_closed.len() as f32;
+    assert!(
+        mean_closed < 0.005,
+        "closed room leaked outdoor sky into fast bounce: mean={mean_closed:.4}"
+    );
+    GPU.check().unwrap();
+}

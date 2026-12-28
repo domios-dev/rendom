@@ -1728,6 +1728,7 @@ mod tests {
             moments: Vec::new(),
             patterns: Vec::new(),
             skeleton: Some(skeleton),
+            foliage: None,
             ignored: Vec::new(),
         }
     }

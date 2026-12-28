@@ -158,7 +158,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["model", "joints", "move"],
         topic: "rig",
-        summary: "Move a joint in world metres while keeping the rest-pose skin untorn.",
+        summary: "Move a joint in world metres; the skin at rest stays whole.",
         usage: "rendom model joints move IN.glb NAME (--at X,Y,Z | --by DX,DY,DZ) [--reskin] --out OUT.glb",
         args: &[
             IN_ARG,
@@ -252,7 +252,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["model", "joints", "mirror"],
         topic: "rig",
-        summary: "Mirror joint positions across X=0 from one side to the other without tearing the rest pose.",
+        summary: "Mirror joint positions across X=0; the skin at rest stays whole.",
         usage: "rendom model joints mirror IN.glb --from L|R --out OUT.glb",
         args: &[
             IN_ARG,
@@ -504,7 +504,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["model", "weights", "transfer"],
         topic: "rig",
-        summary: "Transfer skeleton, clips, and surface-interpolated skin weights from a near mesh to a target mesh.",
+        summary: "Transfer skeleton, clips and skin weights from a near mesh to another.",
         usage: "rendom model weights transfer IN.glb --from SRC.glb [--smooth N] --out OUT.glb",
         args: &[
             IN_ARG,
@@ -539,7 +539,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["model", "bend"],
         topic: "rig",
-        summary: "Render a 6-panel rest, skeleton, weight-zone, posed-bend, and worst-tear close-up sheet for any rig.",
+        summary: "Render a sheet of rest, skeleton, weight zones, bends and the worst tear.",
         usage: "rendom model bend IN.glb [--preset auto|human|quadruped|bird|hand] [--pose JOINT=AXIS,DEG ...] --out PLATE.png",
         args: &[
             IN_ARG,
@@ -608,7 +608,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["model", "weights", "cloth"],
         topic: "rig",
-        summary: "Weight hanging cloth strictly to hips, spine, chest, and thighs (never arms/hands), cutting welded arm-to-coat seams if present.",
+        summary: "Weight hanging cloth to hips, spine, chest and thighs, never to arms.",
         usage: "rendom model weights cloth IN.glb [--part NAME] [--box X0,Y0,Z0,X1,Y1,Z1] [--passes N] [--cloth-bones] [--drape] --out OUT.glb",
         args: &[
             IN_ARG,

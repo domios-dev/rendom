@@ -524,3 +524,105 @@ fn serve_exits_cleanly_on_eof() {
     let status = serve.close_stdin_and_wait();
     assert!(status.success(), "serve must exit 0 on EOF");
 }
+
+#[test]
+fn serve_quiet_by_default_and_verbose_on_flag() {
+    use std::io::Read;
+
+    let dir = tempfile::tempdir().unwrap();
+    let _ = setup_mesh_film(dir.path());
+    let program = env!("CARGO_BIN_EXE_rendom");
+
+    // 1. Default serve with an unread stderr pipe must not block across many frames,
+    // and must emit only one startup line plus actual errors.
+    let mut child = Command::new(program)
+        .args(["serve", "--scene", "scene.json", "--quality", "clay"])
+        .current_dir(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn quiet rendom serve");
+    let mut stdin = BufWriter::new(child.stdin.take().unwrap());
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut stderr_pipe = child.stderr.take().unwrap();
+
+    let ready: Value = serde_json::from_str(&stdout.next().unwrap().unwrap()).unwrap();
+    assert_eq!(ready["ok"], true, "ready: {ready}");
+
+    for i in 0..12u32 {
+        let req = json!({"at": "0f", "out": format!("out/q_{i:02}.png"), "reload": false});
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let resp: Value = serde_json::from_str(&stdout.next().unwrap().unwrap()).unwrap();
+        assert_eq!(resp["ok"], true, "frame {i}: {resp}");
+    }
+
+    // Trigger one error and verify it is logged on stderr.
+    writeln!(stdin, "{{bad json").unwrap();
+    stdin.flush().unwrap();
+    let bad: Value = serde_json::from_str(&stdout.next().unwrap().unwrap()).unwrap();
+    assert_eq!(bad["ok"], false, "expected error: {bad}");
+
+    writeln!(stdin, r#"{{"quit": true}}"#).unwrap();
+    stdin.flush().unwrap();
+    let _ = stdout.next();
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success());
+
+    let mut stderr = String::new();
+    stderr_pipe.read_to_string(&mut stderr).unwrap();
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "quiet serve should emit 1 startup line + 1 error line, got {}:\n{stderr}",
+        lines.len()
+    );
+    assert!(
+        lines[0].starts_with("serve   ready:"),
+        "expected startup line first, got: {}",
+        lines[0]
+    );
+    assert!(
+        lines[1].starts_with("error   cli.usage:"),
+        "expected error line second, got: {}",
+        lines[1]
+    );
+
+    // 2. With --verbose, per-frame progress lines return on stderr.
+    let mut vchild = Command::new(program)
+        .args(["serve", "--scene", "scene.json", "--quality", "clay", "--verbose"])
+        .current_dir(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn verbose rendom serve");
+    let mut vstdin = BufWriter::new(vchild.stdin.take().unwrap());
+    let mut vstdout = BufReader::new(vchild.stdout.take().unwrap()).lines();
+    let mut vstderr_pipe = vchild.stderr.take().unwrap();
+
+    let vready: Value = serde_json::from_str(&vstdout.next().unwrap().unwrap()).unwrap();
+    assert_eq!(vready["ok"], true, "vready: {vready}");
+
+    writeln!(vstdin, r#"{{"at": "0f", "out": "out/v_00.png", "reload": false}}"#).unwrap();
+    vstdin.flush().unwrap();
+    let vresp: Value = serde_json::from_str(&vstdout.next().unwrap().unwrap()).unwrap();
+    assert_eq!(vresp["ok"], true, "vresp: {vresp}");
+
+    writeln!(vstdin, r#"{{"quit": true}}"#).unwrap();
+    vstdin.flush().unwrap();
+    let _ = vstdout.next();
+    drop(vstdin);
+    let vstatus = vchild.wait().unwrap();
+    assert!(vstatus.success());
+
+    let mut vstderr = String::new();
+    vstderr_pipe.read_to_string(&mut vstderr).unwrap();
+    assert!(vstderr.contains("gpu     "), "verbose stderr missing gpu:\n{vstderr}");
+    assert!(vstderr.contains("graph   "), "verbose stderr missing graph:\n{vstderr}");
+    assert!(vstderr.contains("output  "), "verbose stderr missing output:\n{vstderr}");
+    assert!(vstderr.contains("cli     "), "verbose stderr missing cli:\n{vstderr}");
+}

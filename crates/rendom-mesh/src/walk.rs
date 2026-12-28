@@ -1,6 +1,10 @@
 //! Through the nodes of a file, to one list of triangles.
 
 use crate::file::{Bytes, Whole, broken};
+use crate::foliage::{
+    Foliage, FoliageSpecies, FoliageVoxel, ImpostorLod, MiddleLod, NO_BRANCH, PlantKind, VoxelLod,
+    WindBranch, WindCorner, WindRole,
+};
 use crate::picture::picture;
 use crate::skin::{
     BoneMatrix, BoneNode, Channel, Clip, Interpolation, Joint, Skeleton, SkinMode, SkinWeight, Track,
@@ -58,6 +62,8 @@ struct Walk<'a> {
     corners: Vec<Corner>,
     /// Optional `_RENDOM_PATTERN` per corner, kept in sync with `corners` only when present in the file.
     patterns: Vec<Vec3>,
+    /// Optional `_RENDOM_WIND*` per corner, kept in sync with `corners` only when present in the file.
+    wind_corners: Vec<WindCorner>,
     /// Bind-pose places/normals and weights, kept in sync with `corners` once a skin is seen.
     rest_places: Vec<Vec3>,
     rest_normals: Vec<Vec3>,
@@ -141,6 +147,7 @@ pub(crate) fn mesh(bytes: &Bytes, whole: &Whole<'_>, selected: Option<&BTreeSet<
         parent: BTreeMap::new(),
         corners: Vec::new(),
         patterns: Vec::new(),
+        wind_corners: Vec::new(),
         rest_places: Vec::new(),
         rest_normals: Vec::new(),
         weights: Vec::new(),
@@ -331,6 +338,15 @@ impl Walk<'_> {
                 S::Extras(ref name) if name == "RENDOM_PATTERN" || name == "_RENDOM_PATTERN" => {
                     written(&accessor, &[Many::Vec3], &[Kind::F32])
                 }
+                S::Extras(ref name) if name == "RENDOM_WIND" || name == "_RENDOM_WIND" => {
+                    written(&accessor, &[Many::Vec4], &[Kind::F32])
+                }
+                S::Extras(ref name) if name == "RENDOM_WIND_PIVOT" || name == "_RENDOM_WIND_PIVOT" => {
+                    written(&accessor, &[Many::Vec3], &[Kind::F32])
+                }
+                S::Extras(ref name) if name == "RENDOM_WIND_ID" || name == "_RENDOM_WIND_ID" => {
+                    written(&accessor, &[Many::Vec4], &[Kind::U8, Kind::U16])
+                }
                 S::Extras(_) => true,
             };
             if !fits {
@@ -366,6 +382,32 @@ impl Walk<'_> {
             .and_then(|accessor| gltf::accessor::Iter::<Vec3>::new(accessor, |buffer| whole.buffers.get(buffer.index()).map(|b| b.as_ref())))
             .map(Iterator::collect);
         patterns.as_ref().map_or(Ok(()), |all| same("pattern points", all.len()))?;
+        let wind_vec: Option<Vec<[f32; 4]>> = primitive
+            .get(&gltf::Semantic::Extras("RENDOM_WIND".into()))
+            .or_else(|| primitive.get(&gltf::Semantic::Extras("_RENDOM_WIND".into())))
+            .and_then(|accessor| gltf::accessor::Iter::<[f32; 4]>::new(accessor, |buffer| whole.buffers.get(buffer.index()).map(|b| b.as_ref())))
+            .map(Iterator::collect);
+        wind_vec.as_ref().map_or(Ok(()), |all| same("wind weights", all.len()))?;
+        let wind_pivot: Option<Vec<Vec3>> = primitive
+            .get(&gltf::Semantic::Extras("RENDOM_WIND_PIVOT".into()))
+            .or_else(|| primitive.get(&gltf::Semantic::Extras("_RENDOM_WIND_PIVOT".into())))
+            .and_then(|accessor| gltf::accessor::Iter::<Vec3>::new(accessor, |buffer| whole.buffers.get(buffer.index()).map(|b| b.as_ref())))
+            .map(Iterator::collect);
+        wind_pivot.as_ref().map_or(Ok(()), |all| same("wind pivots", all.len()))?;
+        let wind_id: Option<Vec<[u16; 4]>> = primitive
+            .get(&gltf::Semantic::Extras("RENDOM_WIND_ID".into()))
+            .or_else(|| primitive.get(&gltf::Semantic::Extras("_RENDOM_WIND_ID".into())))
+            .and_then(|accessor| {
+                let get_buf = |buffer: gltf::Buffer<'_>| whole.buffers.get(buffer.index()).map(|b| b.as_ref());
+                match accessor.data_type() {
+                    Kind::U16 => gltf::accessor::Iter::<[u16; 4]>::new(accessor, get_buf).map(Iterator::collect),
+                    Kind::U8 => gltf::accessor::Iter::<[u8; 4]>::new(accessor, get_buf)
+                        .map(|it| it.map(|v| [u16::from(v[0]), u16::from(v[1]), u16::from(v[2]), u16::from(v[3]) * 257]).collect()),
+                    _ => None,
+                }
+            });
+        wind_id.as_ref().map_or(Ok(()), |all| same("wind ids", all.len()))?;
+        let has_prim_wind = wind_vec.is_some() || wind_pivot.is_some() || wind_id.is_some();
         let bones = skin.map(|(_, b)| b);
         let joint_offset = skin.map_or(0, |(off, _)| off);
         let mut hang_sets: Vec<Vec<([u16; 4], [f32; 4])>> = Vec::new();
@@ -408,6 +450,10 @@ impl Walk<'_> {
             self.patterns.extend(self.corners.iter().map(|corner| corner.place));
         }
         let keep_patterns = !self.patterns.is_empty() || patterns.is_some();
+        if has_prim_wind && self.wind_corners.is_empty() && !self.corners.is_empty() {
+            self.wind_corners.resize(self.corners.len(), WindCorner::default());
+        }
+        let keep_wind = !self.wind_corners.is_empty() || has_prim_wind;
         let is_skinned = bones.is_some() && has_hangs;
         if is_skinned && self.weights.is_empty() && !self.corners.is_empty() {
             // earlier primitives were rigid/unskinned: keep their places and normals untouched by bones
@@ -499,6 +545,29 @@ impl Walk<'_> {
             if keep_patterns {
                 self.patterns.push(pattern.unwrap_or(corner.place));
             }
+            if keep_wind {
+                let wv = wind_vec.as_ref().map_or([0.0, 1.0, 0.0, 0.0], |all| all[n]);
+                let wp = wind_pivot.as_ref().map_or([0.0; 3], |all| ours(place(matrix, all[n])));
+                let wid = wind_id.as_ref().map_or([NO_BRANCH, 0, 0, 0], |all| all[n]);
+                if !wv.iter().chain(&wp).copied().all(f32::is_finite) {
+                    return Err(refused(
+                        "mesh.numbers",
+                        format!("\"{file}\": corner {n} of \"{node}\" has non-finite wind map values"),
+                        "export it again with finite _RENDOM_WIND attributes",
+                    ));
+                }
+                self.wind_corners.push(WindCorner {
+                    branch_id: wid[0],
+                    level: (wid[1] as u8).min(3),
+                    role: WindRole::from_u16(wid[2]),
+                    branch_along: wv[0].clamp(0.0, 1.0),
+                    stiffness: wv[1].clamp(0.0, 1.0),
+                    leaf_flutter: wv[2].clamp(0.0, 1.0),
+                    phase: wv[3].rem_euclid(1.0),
+                    trunk_flex: f32::from(wid[3]) / 65535.0,
+                    pivot: wp,
+                });
+            }
             if keep_skin {
                 if corner_is_weighted {
                     let rp = vec_to_engine(*own);
@@ -563,6 +632,9 @@ impl Walk<'_> {
                     self.corners.push(corner);
                     if !self.patterns.is_empty() {
                         self.patterns.push(self.patterns[old]);
+                    }
+                    if !self.wind_corners.is_empty() {
+                        self.wind_corners.push(self.wind_corners[old]);
                     }
                     if !self.weights.is_empty() {
                         self.rest_places.push(self.rest_places[old]);
@@ -674,10 +746,12 @@ impl Walk<'_> {
         let mut place = vec![u32::MAX; self.corners.len()];
         let mut corners = Vec::new();
         let mut patterns = Vec::new();
+        let mut wind_corners = Vec::new();
         let mut rest_places = Vec::new();
         let mut rest_normals = Vec::new();
         let mut weights = Vec::new();
         let has_patterns = !self.patterns.is_empty();
+        let has_wind = !self.wind_corners.is_empty();
         let has_skin = !self.weights.is_empty();
         for n in triangles.iter_mut().flatten() {
             let new = &mut place[*n as usize];
@@ -686,6 +760,9 @@ impl Walk<'_> {
                 corners.push(self.corners[*n as usize]);
                 if has_patterns {
                     patterns.push(self.patterns[*n as usize]);
+                }
+                if has_wind {
+                    wind_corners.push(self.wind_corners[*n as usize]);
                 }
                 if has_skin {
                     rest_places.push(self.rest_places[*n as usize]);
@@ -753,7 +830,17 @@ impl Walk<'_> {
         if self.flat > 0 {
             ignored.push(format!("{} triangles without area", self.flat));
         }
-        let mut mesh = Mesh { corners, triangles, parts, materials: self.materials, pictures, bounds, moments, patterns, skeleton, ignored };
+        let foliage = if has_wind || self.whole.foliage_json.is_some() {
+            let wc = if has_wind {
+                wind_corners
+            } else {
+                vec![WindCorner::default(); corners.len()]
+            };
+            Some(parse_foliage(self.whole, document, wc))
+        } else {
+            None
+        };
+        let mut mesh = Mesh { corners, triangles, parts, materials: self.materials, pictures, bounds, moments, patterns, skeleton, foliage, ignored };
         match crate::cut::sort(&mut mesh) {
             true => Ok(mesh),
             false => Err(refused("mesh.file", format!("\"{name}\" is all clear: its pictures cut out every triangle"), "export its materials as opaque, or with a picture whose alpha is not empty")),
@@ -943,5 +1030,239 @@ impl Move {
         let (sin, cos) = self.turn.sin_cos();
         let [u, v] = [uv[0] * self.scale[0], uv[1] * self.scale[1]];
         [cos * u + sin * v + self.offset[0], cos * v - sin * u + self.offset[1]]
+    }
+}
+
+/// Parses `asset.extras.rendom.foliage` JSON (branches in glTF axes -> engine Z-up, species,
+/// and optional binary LOD bufferViews for middle clusters, prefiltered voxels, and octahedral impostors).
+fn parse_foliage(whole: &Whole<'_>, document: &gltf::Document, corners: Vec<WindCorner>) -> Foliage {
+    let Some(val) = &whole.foliage_json else {
+        return Foliage {
+            species: FoliageSpecies::default(),
+            branches: Vec::new(),
+            corners,
+            middle: None,
+            voxels: None,
+            impostor: None,
+        };
+    };
+
+    let f32_or = |v: &serde_json::Value, d: f32| v.as_f64().map_or(d, |x| x as f32);
+    let vec3_gltf = |v: &serde_json::Value, d: Vec3| -> Vec3 {
+        v.as_array()
+            .filter(|a| a.len() == 3)
+            .and_then(|a| Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32, a[2].as_f64()? as f32]))
+            .map_or(d, vec_to_engine)
+    };
+    let vec3_eng = |v: &serde_json::Value, d: Vec3| -> Vec3 {
+        v.as_array()
+            .filter(|a| a.len() == 3)
+            .and_then(|a| Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32, a[2].as_f64()? as f32]))
+            .unwrap_or(d)
+    };
+    let u32_list = |v: &serde_json::Value| -> Vec<u32> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_u64().map(|n| n as u32))
+            .collect()
+    };
+
+    let def = FoliageSpecies::default();
+    let species = FoliageSpecies {
+        kind: val["kind"].as_str().map_or(def.kind, PlantKind::from_str_lossy),
+        wood: val["wood"].as_str().map_or(def.wood, str::to_owned),
+        stiffness: f32_or(&val["stiffness"], def.stiffness).clamp(0.05, 5.0),
+        damping: f32_or(&val["damping"], def.damping).clamp(0.05, 1.0),
+        flutter_hz: f32_or(&val["flutter_hz"], def.flutter_hz).clamp(0.5, 25.0),
+        tear_speed: f32_or(&val["tear_speed"], def.tear_speed).max(0.0),
+        pale_underside: f32_or(&val["pale_underside"], def.pale_underside).clamp(0.0, 1.0),
+        wood_materials: u32_list(&val["wood_materials"]),
+        foliage_materials: u32_list(&val["foliage_materials"]),
+    };
+
+    let mut branches = Vec::new();
+    if let Some(arr) = val["branches"].as_array() {
+        for b in arr {
+            let role = b["role"].as_str().map_or(WindRole::Sways, WindRole::from_str_lossy);
+            branches.push(WindBranch {
+                parent: b["parent"].as_i64().unwrap_or(-1) as i32,
+                level: (b["level"].as_u64().unwrap_or(0) as u8).min(3),
+                role,
+                pivot: vec3_gltf(&b["pivot"], [0.0; 3]),
+                tip: vec3_gltf(&b["tip"], [0.0, 0.0, 1.0]),
+                radius: f32_or(&b["radius"], 0.08).max(0.001),
+                stiffness: f32_or(&b["stiffness"], 0.5).clamp(0.02, 1.0),
+                damping: f32_or(&b["damping"], species.damping).clamp(0.05, 1.0),
+                phase: f32_or(&b["phase"], 0.0).rem_euclid(1.0),
+                drag: f32_or(&b["drag"], 1.0).max(0.05),
+            });
+        }
+    }
+
+    let view_bytes = |view_idx: Option<u64>| -> Option<&[u8]> {
+        let idx = view_idx? as usize;
+        let view = document.views().nth(idx)?;
+        let buf = whole.buffers.get(view.buffer().index())?;
+        let start = view.offset();
+        let end = start.checked_add(view.length())?;
+        buf.get(start..end)
+    };
+
+    let lod = &val["lod"];
+    let voxels = if lod["voxels"].is_object() {
+        let v = &lod["voxels"];
+        let dims = [
+            v["dims"][0].as_u64().unwrap_or(0) as u32,
+            v["dims"][1].as_u64().unwrap_or(0) as u32,
+            v["dims"][2].as_u64().unwrap_or(0) as u32,
+        ];
+        let coarse_dims = [
+            v["coarse_dims"][0].as_u64().unwrap_or(0) as u32,
+            v["coarse_dims"][1].as_u64().unwrap_or(0) as u32,
+            v["coarse_dims"][2].as_u64().unwrap_or(0) as u32,
+        ];
+        let bounds = [
+            vec3_eng(&v["bounds"][0], [0.0; 3]),
+            vec3_eng(&v["bounds"][1], [0.0; 3]),
+        ];
+        let stride = std::mem::size_of::<FoliageVoxel>();
+        let decode_voxels = |bytes: Option<&[u8]>| -> Vec<FoliageVoxel> {
+            let Some(b) = bytes else { return Vec::new() };
+            b.chunks_exact(stride)
+                .map(|c| *bytemuck::from_bytes::<FoliageVoxel>(c))
+                .collect()
+        };
+        let fine = decode_voxels(view_bytes(v["bufferView"].as_u64()));
+        let coarse = decode_voxels(view_bytes(v["coarseBufferView"].as_u64()));
+        if !fine.is_empty() && dims.iter().all(|&d| d > 0) {
+            Some(VoxelLod {
+                bounds,
+                dims,
+                voxels: fine,
+                coarse_dims,
+                coarse_voxels: coarse,
+                area_ratio: f32_or(&v["area_ratio"], 1.0),
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let impostor = if lod["impostor"].is_object() {
+        let im = &lod["impostor"];
+        let grid = im["grid"].as_u64().unwrap_or(0) as u32;
+        let tile_size = im["tile_size"].as_u64().unwrap_or(0) as u32;
+        let albedo_alpha = view_bytes(im["albedoBufferView"].as_u64()).map(|b| b.to_vec());
+        let normal_depth = view_bytes(im["normalBufferView"].as_u64()).map(|b| b.to_vec());
+        let expected = (grid as usize) * (tile_size as usize) * (grid as usize) * (tile_size as usize) * 4;
+        if let (Some(aa), Some(nd)) = (albedo_alpha, normal_depth)
+            && expected > 0
+            && aa.len() == expected
+            && nd.len() == expected
+        {
+            Some(ImpostorLod {
+                grid,
+                tile_size,
+                center: vec3_eng(&im["center"], [0.0; 3]),
+                radius: f32_or(&im["radius"], 1.0).max(1e-3),
+                hemisphere: im["hemisphere"].as_bool().unwrap_or(true),
+                albedo_alpha: aa,
+                normal_depth: nd,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let middle = if lod["middle"].is_object() {
+        let m = &lod["middle"];
+        let corners_raw = view_bytes(m["cornersBufferView"].as_u64());
+        let tris_raw = view_bytes(m["trianglesBufferView"].as_u64());
+        let wind_raw = view_bytes(m["windBufferView"].as_u64());
+        if let (Some(cb), Some(tb)) = (corners_raw, tris_raw) {
+            // Packed MiddleLod corners: 12 f32s per corner (place:3, normal:3, uv:2, colour:4) = 48 B.
+            let m_corners: Vec<Corner> = cb
+                .chunks_exact(48)
+                .map(|c| {
+                    let f: &[f32] = bytemuck::cast_slice(c);
+                    Corner {
+                        place: [f[0], f[1], f[2]],
+                        normal: [f[3], f[4], f[5]],
+                        uv: [f[6], f[7]],
+                        colour: [f[8], f[9], f[10], f[11]],
+                    }
+                })
+                .collect();
+            let m_tris: Vec<[u32; 3]> = tb
+                .chunks_exact(12)
+                .map(|c| {
+                    let u: &[u32] = bytemuck::cast_slice(c);
+                    [u[0], u[1], u[2]]
+                })
+                .collect();
+            // Packed MiddleLod wind: 8 f32s + 4 u16s (40 B) per corner.
+            let m_wind: Vec<WindCorner> = match wind_raw {
+                Some(wb) => wb
+                    .chunks_exact(40)
+                    .map(|c| {
+                        let f: &[f32] = bytemuck::cast_slice(&c[..32]);
+                        let u: &[u16] = bytemuck::cast_slice(&c[32..40]);
+                        WindCorner {
+                            branch_along: f[0],
+                            stiffness: f[1],
+                            leaf_flutter: f[2],
+                            phase: f[3],
+                            trunk_flex: f[4],
+                            pivot: [f[5], f[6], f[7]],
+                            branch_id: u[0],
+                            level: (u[1] as u8).min(3),
+                            role: WindRole::from_u16(u[2]),
+                        }
+                    })
+                    .collect(),
+                None => vec![WindCorner::default(); m_corners.len()],
+            };
+            let m_parts: Vec<Part> = m["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|p| Part {
+                    node: p["node"].as_str().unwrap_or("mid").to_owned(),
+                    material: p["material"].as_u64().unwrap_or(0) as u32,
+                    first: p["first"].as_u64().unwrap_or(0) as u32,
+                    count: p["count"].as_u64().unwrap_or(0) as u32,
+                    cut: p["cut"].as_bool().unwrap_or(false),
+                })
+                .collect();
+            if !m_corners.is_empty() && !m_tris.is_empty() {
+                Some(MiddleLod {
+                    corners: m_corners,
+                    triangles: m_tris,
+                    parts: m_parts,
+                    wind: m_wind,
+                    area_ratio: f32_or(&m["area_ratio"], 1.0),
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Foliage {
+        species,
+        branches,
+        corners,
+        middle,
+        voxels,
+        impostor,
     }
 }

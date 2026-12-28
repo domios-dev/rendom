@@ -103,6 +103,8 @@ pub(crate) struct Kept {
     pub shaders: Vec<PathBuf>,
     /// True for one-shot `rendom frame` runs so multi-frame `.glb`s decode only requested moments.
     lazy_moments: bool,
+    /// Suppresses per-frame progress lines on stderr (used by `rendom serve` unless `--verbose`).
+    pub quiet: bool,
 }
 
 /// Detailed timings and cache reuse report for one `rendom serve` request.
@@ -132,9 +134,13 @@ impl Kept {
         }
         let gpu = Device::new(DeviceOptions::default()).map_err(rendom_render::error::of_card)?;
         let info = gpu.info();
-        log("gpu", format!("{}, driver {}", info.name, info.driver));
+        self.log("gpu", format!("{}, driver {}", info.name, info.driver));
         self.gpu = Some(gpu.clone());
         Ok(gpu)
+    }
+
+    fn log(&self, who: &str, what: String) {
+        log_if(!self.quiet, who, what);
     }
 
     /// Drops cached GPU resources after `gpu.device_lost`.
@@ -258,8 +264,10 @@ pub(crate) fn cost_of((costs, waited): (&[Cost], Duration)) -> String {
 }
 
 /// One line on standard error for each crate, written when its work is done.
-fn log(who: &str, what: String) {
-    eprintln!("{who:7} {what}");
+fn log_if(verbose: bool, who: &str, what: String) {
+    if verbose {
+        eprintln!("{who:7} {what}");
+    }
 }
 
 /// A scene with its times, and what is to be drawn of it.
@@ -354,12 +362,13 @@ fn draw_with_options(
     let start = Instant::now();
     let mut reloaded_scene = false;
     let mut reloaded_time = false;
+    let verbose = !kept.quiet;
     let mut reads = Vec::with_capacity(asked.scenes.len());
     for scene in &asked.scenes {
         let (r, rs, rt) = if use_scene_cache {
             read_cached(asked, scene, kept, reload)?
         } else {
-            (read(asked, scene)?, true, true)
+            (read(asked, scene, verbose)?, true, true)
         };
         reloaded_scene |= rs;
         reloaded_time |= rt;
@@ -398,7 +407,7 @@ fn draw_with_options(
         let drawn = renderer.finish(started)?;
         draw_wall_ms = t_draw.elapsed().as_secs_f64() * 1e3;
         gpu_ms_total = drawn.report.gpu_ms;
-        log_graph(&drawn);
+        log_graph(&drawn, verbose);
         stats_total = renderer.cache_stats();
         renderer.recycle(&gpu, &mut kept.cache);
         let (data, ft) = finish_shot(
@@ -410,13 +419,14 @@ fn draw_with_options(
             drawn,
             start,
             !use_scene_cache,
+            verbose,
             || false,
         )?
         .expect("single picture is never stopped");
         finish_timings = ft;
         kept.shaders = shaders;
         let wall_ms = start.elapsed().as_secs_f64() * 1e3;
-        log("cli", format!("{wall_ms:.0} ms in all"));
+        kept.log("cli", format!("{wall_ms:.0} ms in all"));
         data
     } else {
         let scene_counts: Vec<usize> = reads.iter().map(|read| read.shots.len()).collect();
@@ -453,7 +463,7 @@ fn draw_with_options(
             |renderer, started| {
                 let t_draw = Instant::now();
                 let drawn = renderer.finish(started)?;
-                log_graph(&drawn);
+                log_graph(&drawn, verbose);
                 Ok((drawn, t_draw.elapsed().as_secs_f64() * 1e3))
             },
             |(kept, _, stats_total, ..), mut renderer| {
@@ -480,6 +490,7 @@ fn draw_with_options(
                     drawn,
                     shot_start,
                     !use_scene_cache,
+                    verbose,
                     stopped,
                 )?
                 .map(|(v, _)| v))
@@ -491,7 +502,7 @@ fn draw_with_options(
             gpu_ms_total += f["gpu_ms"].as_f64().unwrap_or(0.0);
         }
         let wall_ms = start.elapsed().as_secs_f64() * 1e3;
-        log("cli", format!("{wall_ms:.0} ms in all"));
+        kept.log("cli", format!("{wall_ms:.0} ms in all"));
         json!({"frames": frames, "wall_ms": wall_ms})
     };
     let items = data["frames"].as_array().map_or_else(|| std::slice::from_ref(&data), Vec::as_slice);
@@ -513,7 +524,7 @@ fn draw_with_options(
     }
     if !notes.is_empty() {
         let note = notes.join(" | ");
-        log("speed", note.clone());
+        log_if(verbose, "speed", note.clone());
         data["note"] = json!(note);
     }
     let wall_ms = start.elapsed().as_secs_f64() * 1e3;
@@ -591,7 +602,7 @@ fn load_scene_cached(
     }
     let read_time = || load_time(Some(path), explicit_time, USAGE);
     let loaded = Arc::new(crate::load::scene(path, || Ok(read_time()?.time.strikes))?);
-    log("scene", format!("read {}: {}", shown(path), loaded.words()));
+    kept.log("scene", format!("read {}: {}", shown(path), loaded.words()));
     let time = Arc::new(read_time()?);
     if let Some(err) = Error::all(loaded.scene.check_time(&time.time)) {
         return Err(err);
@@ -630,7 +641,7 @@ fn read_cached<'a>(
 ) -> Result<(Read<'a>, bool, bool), Error> {
     let (loaded, time, camera_warnings, reloaded_scene, reloaded_time) =
         load_scene_cached(path, asked.time.as_deref(), kept, reload)?;
-    let shots = resolve_shots(asked, &time.time)?;
+    let shots = resolve_shots(asked, &time.time, !kept.quiet)?;
     Ok((
         Read {
             path,
@@ -644,12 +655,12 @@ fn read_cached<'a>(
     ))
 }
 
-fn resolve_shots(asked: &Asked, time: &FilmTime) -> Result<Vec<Shot>, Error> {
+fn resolve_shots(asked: &Asked, time: &FilmTime, verbose: bool) -> Result<Vec<Shot>, Error> {
     let mut shots: Vec<Shot> = Vec::new();
     for at in &asked.at {
         let frame = frame_at(at, time)?;
         let tick = time.rate.frame_to_tick(i64::from(frame));
-        log("core", format!("\"{at}\" is frame {frame}, tick {}", tick.0));
+        log_if(verbose, "core", format!("\"{at}\" is frame {frame}, tick {}", tick.0));
         if let Some(other) = shots.iter().find(|shot| shot.frame == frame) {
             return Err(Error::new(
                 Failure::Usage,
@@ -665,15 +676,15 @@ fn resolve_shots(asked: &Asked, time: &FilmTime) -> Result<Vec<Shot>, Error> {
 }
 
 /// Reads a scene and its times and finds the frames, all without the card.
-fn read<'a>(asked: &Asked, path: &'a Path) -> Result<Read<'a>, Error> {
+fn read<'a>(asked: &Asked, path: &'a Path, verbose: bool) -> Result<Read<'a>, Error> {
     let read_time = || load_time(Some(path), asked.time.as_deref(), USAGE);
     let loaded = Arc::new(crate::load::scene(path, || Ok(read_time()?.time.strikes))?);
-    log("scene", format!("read {}: {}", shown(path), loaded.words()));
+    log_if(verbose, "scene", format!("read {}: {}", shown(path), loaded.words()));
     let time = Arc::new(read_time()?);
     if let Some(err) = Error::all(loaded.scene.check_time(&time.time)) {
         return Err(err);
     }
-    let shots = resolve_shots(asked, &time.time)?;
+    let shots = resolve_shots(asked, &time.time, verbose)?;
     let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let camera_warnings = crate::commands::form::camera_bake_warnings(&loaded.scene, &time.time.strikes, folder, path);
     Ok(Read { path, loaded, time, shots, camera_warnings })
@@ -773,7 +784,7 @@ fn open_scene<'a>(
         Renderer::new_with_cache(gpu, film, quality, &mut kept.cache)?
     };
     for note in renderer.notes() {
-        log("bake", note.clone());
+        kept.log("bake", note.clone());
     }
     for warning in renderer.warnings() {
         let place = warning
@@ -781,33 +792,36 @@ fn open_scene<'a>(
             .as_ref()
             .map(|p| format!("{}:{}: ", p.file, p.line))
             .unwrap_or_default();
-        log("shader", format!("warning: {place}{}", warning.message));
+        kept.log("shader", format!("warning: {place}{}", warning.message));
     }
     for warning in &read.camera_warnings {
-        log("mesh", format!("warning: {} ({})", warning.message, warning.next));
+        kept.log("mesh", format!("warning: {} ({})", warning.message, warning.next));
     }
     if read.shots.len() == 1 {
         // there is no next frame that could use it
         renderer.remember(0);
     }
     let shaders = renderer.shaders();
-    log("shader", format!("{}, from {} files", cost_of(renderer.costs()), shaders.len()));
-    let of_motion = shaders
-        .iter()
-        .filter(|(path, _)| path.starts_with("motion/"));
-    let of_motion: Vec<&str> = of_motion.map(|(path, _)| path.as_str()).collect();
-    log(
-        "motion",
-        format!("operators in use: {}", of_motion.join(", ")),
-    );
+    if !kept.quiet {
+        kept.log("shader", format!("{}, from {} files", cost_of(renderer.costs()), shaders.len()));
+        let of_motion = shaders
+            .iter()
+            .filter(|(path, _)| path.starts_with("motion/"));
+        let of_motion: Vec<&str> = of_motion.map(|(path, _)| path.as_str()).collect();
+        kept.log(
+            "motion",
+            format!("operators in use: {}", of_motion.join(", ")),
+        );
+    }
     let own = shaders.iter().filter_map(|(path, _)| path.strip_prefix("film/"));
     let own: Vec<PathBuf> = own.map(|path| film.folder.join(path)).collect();
     Ok((renderer, own))
 }
 
-fn log_graph(drawn: &Drawn) {
+fn log_graph(drawn: &Drawn, verbose: bool) {
     let report = &drawn.report;
-    log(
+    log_if(
+        verbose,
         "graph",
         format!(
             "{} passes, {:.2} ms on the card",
@@ -1037,6 +1051,7 @@ fn finish_shot(
     drawn: Drawn,
     start: Instant,
     sync_to_disk: bool,
+    verbose: bool,
     stopped: impl Fn() -> bool,
 ) -> Result<Option<(Value, FinishTimings)>, Error> {
     let (time, frame) = (&read.time.time, shot.frame);
@@ -1112,12 +1127,15 @@ fn finish_shot(
     if stopped() {
         return Ok(None);
     }
-    log(
+    log_if(
+        verbose,
         "render",
         format!("frame {frame} with {} samples", quality.samples),
     );
-    let names: Vec<&str> = ready.layers().iter().map(|layer| layer.name()).collect();
-    log("image", format!("{size}, layers {}", names.join(", ")));
+    if verbose {
+        let names: Vec<&str> = ready.layers().iter().map(|layer| layer.name()).collect();
+        log_if(true, "image", format!("{size}, layers {}", names.join(", ")));
+    }
     let t2 = Instant::now();
     if let Some(png_bytes) = encoded_png {
         use std::io::Write;
@@ -1129,13 +1147,13 @@ fn finish_shot(
     } else {
         write(ready, &shot.out, quality.file)?;
     }
-    log("output", format!("wrote {}", shown(&shot.out)));
+    log_if(verbose, "output", format!("wrote {}", shown(&shot.out)));
     let write_ms = t2.elapsed().as_secs_f64() * 1e3;
     let t3 = Instant::now();
     let check = good(check_frame_file(&shot.out, Some(frame), metadata.tick, expected))?;
     if let (Some(linear_path), Some(linear_ready)) = (&shot.linear, linear_ready) {
         write(linear_ready, linear_path, FileFormat::Exr)?;
-        log("output", format!("wrote {}", shown(linear_path)));
+        log_if(verbose, "output", format!("wrote {}", shown(linear_path)));
         good(check_frame_file(
             linear_path,
             Some(frame),
@@ -1144,7 +1162,7 @@ fn finish_shot(
         ))?;
     }
     let check_file_ms = t3.elapsed().as_secs_f64() * 1e3;
-    log("check", format!("{}: good", check.check));
+    log_if(verbose, "check", format!("{}: good", check.check));
 
     let passes = report.passes.iter();
     let passes: Vec<Value> = passes
@@ -1182,7 +1200,7 @@ fn finish_shot(
         data["linear"] = json!(shown(linear_path));
     }
     if let Some(reason) = focus_off {
-        log("speed", reason.to_owned());
+        log_if(verbose, "speed", reason.to_owned());
         data["focus_off"] = json!(reason);
     }
     Ok(Some((
