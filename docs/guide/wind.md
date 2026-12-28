@@ -55,6 +55,8 @@ Set `build.hang` to `{"from":"hand_R","at":[0,0,0],"joint":"lamp"}` for a held l
 Set `mass` (0.65 kg) and `drag_area` (0.035 m²). `grip` sets wrist filtering and friction: 0 hangs freely, 1 holds normally, up to 4 holds tighter. The mesh holds the end pose.
 Add `"light":{"look":"flame","at":[0,0,-0.12]}` inside `hang` for a `light.small` look. This offset is in the lamp joint's local engine axes.
 
+For world-anchored ropes and chains with moving lamps, see `rendom guide tables`.
+
 ## Picture
 
 Run `rendom guide wind --picture` to see two ribbons of different materials.

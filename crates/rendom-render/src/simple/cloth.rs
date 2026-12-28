@@ -1077,18 +1077,19 @@ pub(super) fn history(
         cache.push_back(entry);
         return Ok(history);
     }
-    let prepared = sheet.map(|sheet| {
+    let prepared = (sheet.is_some() || cloth_setup.is_some()).then(|| {
         let directory = rendom_shader::default_cache_dir().join("cloth");
         let disk_key = Digest::of_parts([
             ("engine", crate::ENGINE.as_bytes()),
-            ("sheet history", key.0.as_slice()),
+            (if sheet.is_some() { "sheet history" } else { "link history" }, key.0.as_slice()),
         ]);
         if let Some(history) =
             rendom_geometry::load_prepared::<History>("CLOTH", &directory, disk_key)
             && history.start == start
             && history.last == Tick(end.0 - 1)
-            && history.stride == sheet::STRIDE
-            && history.joints.len() == sheet.joints + usize::from(hanging.is_some())
+            && history.stride == sheet.map_or(STEP, |_| sheet::STRIDE)
+            && sheet.is_none_or(|sheet| history.joints.len() == sheet.joints + usize::from(hanging.is_some()))
+            && (sheet.is_some() || history.joints.iter().all(|&joint| joint < skeleton.joints.len()))
             && history.bones.len() == history.jumps.len().saturating_mul(history.joints.len())
         {
             return (directory, disk_key, Some(Arc::new(history)));
@@ -1398,14 +1399,10 @@ pub(super) fn history(
         history.jumps.push(jump);
     }
     let history = Arc::new(history);
-    // Keep recently used shots, subject to a memory budget. A single long shot still fits as a unit.
-    while cache.iter().map(|(_, h)| h.bones.len()).sum::<usize>() + history.bones.len() > 2_500_000
-    {
-        if cache.pop_front().is_none() {
-            break;
-        }
+    if let Some((directory, disk_key, _)) = prepared {
+        rendom_geometry::save_prepared("CLOTH", &directory, disk_key, history.as_ref());
     }
-    cache.push_back((key, Arc::clone(&history)));
+    remember(&mut cache, key, &history);
     Ok(history)
 }
 

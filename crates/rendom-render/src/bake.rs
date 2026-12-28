@@ -286,6 +286,7 @@ mod tests {
                 first: 0,
                 casts: object.casts,
                 copies: false,
+                hanging: None,
                 changes: Vec::new(),
                 mesh: object.name.as_str() == "actor",
                 skinned: object.name.as_str() == "actor",

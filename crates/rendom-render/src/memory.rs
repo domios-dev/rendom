@@ -410,6 +410,7 @@ mod tests {
                 mesh: false,
                 skinned: false,
                 copies: false,
+                hanging: None,
                 stored: None,
                 still: None,
             })
