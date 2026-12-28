@@ -104,12 +104,7 @@ struct Named { uint object; uint family; uint slot; float snow; uint unlit; uint
 #endif
 static const uint PLAIN = 0, STONE = 1, WATER = 2, PANE = 3, METAL = 4;       // from 5 on: looks of the film
 
-// A surface between the passes.
-struct Shown
-{
-    Surface surface;
-    uint is_lamp;     // bit 0: its glow is also one of the lamps; bit 1: it runs with the time
-};
+#include "shown.slang"
 // What a scene has at all is known when its shaders are made, so the others do not ask for each pixel.
 #ifndef SHAFTS
 #define SHAFTS 1

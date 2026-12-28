@@ -11,6 +11,8 @@ use crate::points::{self, Drawing, Points};
 use crate::quality::Quality;
 use crate::shaders::{Cost, Shaders};
 use crate::values::{COPY_ROWS, Values, buffer_name};
+use crate::views::{Samples, Views};
+use crate::View;
 use rendom_core::math::Vec3;
 use rendom_core::time::sample_tick;
 use rendom_core::{Digest, Error, Failure, FilmTime, PieceNow, Tick};
@@ -71,6 +73,8 @@ pub(crate) struct Full<'a> {
     pack_out: PackOutput,
     /// Resident cache counters recorded when opening this renderer.
     open_stats: CacheStats,
+    view: View,
+    views: Option<Views>,
 }
 
 /// A frame the card is working on.
@@ -191,6 +195,8 @@ impl<'a> Full<'a> {
             share_closed: true,
             picture_only: false,
             pack_out: PackOutput::new(gpu),
+            view: View::Film,
+            views: None,
             open_stats,
         })
     }
@@ -275,6 +281,108 @@ impl<'a> Full<'a> {
         self.baker.bytes()
     }
 
+    pub(crate) fn set_view(&mut self, view: View) -> Result<(), Error> {
+        if matches!(view, View::Clay | View::Depth | View::Normals | View::Wire)
+            && self.views.is_none()
+        {
+            self.views = Some(Views::new(self.pack_out.gpu(), self.film, &self.world, false)?);
+        }
+        let gpu = self.pack_out.gpu();
+        let folder = self.film.folder;
+        if view == View::Wire {
+            self.parts.geometry.prepare_wire(&mut Shaders::new(gpu, folder))?;
+        }
+        self.parts.look.set_light_view(view == View::Light, &mut |sources| {
+            Shaders::new(gpu, folder).kernels_of(sources)
+        })?;
+        self.view = view;
+        Ok(())
+    }
+
+    fn begin_view(&mut self, frame: u32, open: Tick, state: &FrameState) -> Result<FullStarted, Error> {
+        let size = self.quality.size;
+        let moment = Moment {
+            film: self.film,
+            state,
+            tick: card_tick(open)?,
+            frame,
+            sample: 0,
+            size,
+        };
+        let mut passes = Passes::new(format!("view frame {frame}"));
+        let rest = passes.buffer(&self.world.rest);
+        self.parts.geometry.begin(&mut passes, self.film, open, open)?;
+        let pieces = self.prepare(&mut passes, rest, &moment)?;
+        let views = self.views.as_ref().expect("ray view kernels initialized");
+        let rays = views.camera_rays(&mut passes, &moment);
+        let (hits, wire) = if self.view == View::Wire {
+            self.parts.geometry.trace_wire(&mut passes, rays, &moment)
+        } else {
+            (self.parts.geometry.trace(&mut passes, rays, &moment, false), None)
+        };
+        let normals = if self.view == View::Normals {
+            let (dots, shown) = self.pictures.dots(self.film.scene, &self.film.time.strikes, open)?;
+            let texels = (!dots.is_empty()).then(|| {
+                let all: Vec<u32> = dots.iter().flat_map(|d| &d.texels).copied().collect();
+                let texels = passes.temp_buffer("pictures", 4 * all.len() as u64);
+                passes.upload(texels, &all);
+                texels
+            });
+            let at = rendom_look::Moment {
+                hanging_lights: self.parts.geometry.hanging_lights(),
+                state,
+                tick: moment.tick,
+                frame,
+                sample: 0,
+                size,
+                pieces: &pieces,
+                pictures: rendom_look::Pictures { texels, shown: &shown },
+            };
+            let geometry = Asked::new(&*self.parts.geometry, &moment);
+            let surface = self.parts.look.view_surfaces(&mut passes, &at, &geometry, rest, rays, hits)?;
+            Some([surface, surface])
+        } else {
+            None
+        };
+        let (picture, colour) = views.record(
+            &mut passes,
+            self.view,
+            size,
+            moment.camera(),
+            Samples {
+                hits,
+                edges: None,
+                normals,
+                wire,
+            },
+            !self.picture_only,
+        );
+        let (ids, depth) = if self.picture_only {
+            (None, None)
+        } else {
+            let (ids, depth) = self.layers(&mut passes, hits, &moment);
+            (Some(ids), Some(depth))
+        };
+        let colour = (!self.picture_only).then(|| passes.read_back(colour));
+        let asked = self.parts.geometry.end(&mut passes);
+        let picture = self.pack_out.emit(&mut passes, picture, size)?;
+        let mut metadata = FrameMetadata::new(frame);
+        metadata.tick = Some(open.0);
+        metadata.frame_rate = Some(self.film.time.rate.parts());
+        metadata.seed = Some(self.film.scene.seed);
+        metadata.samples = Some(1);
+        metadata.shot = Some(state.shot.to_string());
+        Ok(FullStarted {
+            frame: self.runner.start(passes).map_err(of_card)?,
+            layers: Layers { picture, colour, ids, depth },
+            metadata,
+            asked,
+            remembered: Remembered::default(),
+            taken: Taken::default(),
+            focus_off: None,
+        })
+    }
+
     /// Hands a frame to the card and returns. The next one may be started before this one is
     /// finished.
     pub fn start(&mut self, frame: u32) -> Result<FullStarted, Error> {
@@ -300,6 +408,9 @@ impl<'a> Full<'a> {
             return Err(outside(frame, open, time));
         }
         let first = state_at(scene, &time.strikes, open)?;
+        if !matches!(self.view, View::Film | View::Light) {
+            return self.begin_view(frame, open, &first);
+        }
         // A cut closes the shutter, so that no frame holds two cameras.
         let length = time.rate.shutter(i64::from(frame), first.shutter);
         let length = length.min(first.shot_end - open).max(Tick(0));
@@ -541,7 +652,11 @@ impl<'a> Full<'a> {
     ) -> Result<BufferId, Error> {
         let taken = self.runner.temporary_bytes();
         let (sample, pixels) = (moment.sample as usize, moment.pixels());
-        let memory = self.keeper.sample(passes, plan, sample, pixels, taken);
+        let memory = if self.view == View::Light {
+            rendom_look::Memory::Off
+        } else {
+            self.keeper.sample(passes, plan, sample, pixels, taken)
+        };
         let own_now;
         let own = match prepared {
             Some(own) => own,

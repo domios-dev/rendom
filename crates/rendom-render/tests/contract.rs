@@ -50,9 +50,14 @@ fn nobody_else_asks_which_quality_is_drawn() {
     };
     assert_eq!(search(&words[1..]), "");
     // Without the exception it finds the one file, so it does look somewhere.
-    let all = search(&words[1..words.len() - 1]);
-    let one = |line: &str| line.starts_with("crates/rendom-render/src/quality.rs:");
-    assert!(!all.is_empty() && all.lines().all(one), "{all}");
+    let all = search(&words[1..words.len() - 2]);
+    assert!(all.contains("crates/rendom-render/src/quality.rs:"));
+    assert!(all.contains("crates/rendom-render/src/view.rs:"));
+    assert!(
+        all.lines().all(|line| line.starts_with("crates/rendom-render/src/quality.rs:")
+            || line.starts_with("crates/rendom-render/src/view.rs:")),
+        "{all}"
+    );
 }
 
 #[test]

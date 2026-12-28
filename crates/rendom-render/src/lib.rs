@@ -24,6 +24,8 @@ pub mod shaders;
 pub mod simple;
 mod uses;
 pub mod values;
+mod view;
+mod views;
 
 pub use cache::{Cache, CacheStats};
 pub use fast::FastLodStats;
@@ -36,3 +38,4 @@ pub use pictures::Pictures;
 pub use quality::{FileFormat, Quality, Way};
 pub use renderer::{Experience, Renderer, Started};
 pub use simple::geometry::with_moment_ticks;
+pub use view::View;

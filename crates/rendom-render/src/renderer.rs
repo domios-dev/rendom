@@ -8,6 +8,7 @@ use crate::pack_out::PictureOut;
 use crate::parts::{Film, Parts, World};
 use crate::pictures::Pictures;
 use crate::quality::{Quality, Way};
+use crate::View;
 use crate::shaders::{Cost, Shaders};
 use rendom_core::{Digest, Error};
 use rendom_gpu::{Device, Kernel};
@@ -78,6 +79,18 @@ impl<'a> Renderer<'a> {
                 quality,
                 Some(cache),
             )?)))),
+        }
+    }
+
+    /// Changes the view used by subsequent frames on this open scene.
+    ///
+    /// Previously started frames finish with the view they began with.
+    pub fn set_view(&mut self, view: View) -> Result<(), Error> {
+        match &mut self.0 {
+            Own::Fast(own) => own.set_view(view),
+            Own::Full(own) => own.set_view(view),
+            _ if view == View::Film => Ok(()),
+            _ => Err(view.unavailable()),
         }
     }
 

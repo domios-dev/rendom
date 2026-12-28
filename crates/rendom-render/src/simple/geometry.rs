@@ -1350,6 +1350,33 @@ impl parts::Geometry for Geometry {
         hits
     }
 
+    fn prepare_wire(&mut self, shaders: &mut Shaders) -> Result<(), Error> {
+        let mut with = With { shaders, error: None };
+        let result = self.own.prepare_wire(&mut with);
+        match with.error {
+            Some(error) => Err(error),
+            None => result.map_err(of_card),
+        }
+    }
+
+    fn trace_wire(
+        &self, passes: &mut Passes, rays: BufferId, moment: &Moment,
+    ) -> (BufferId, Option<BufferId>) {
+        let camera = moment.camera();
+        let [right, forward, up] = camera.axes();
+        let camera = rendom_geometry::WireCamera {
+            right,
+            pixel: camera.pixel_size(1.0, moment.size[1]),
+            forward,
+            unused: 0.0,
+            up,
+            unused2: 0.0,
+        };
+        let hits = passes.temp_buffer("wire hits", HIT_BYTES * u64::from(moment.pixels()));
+        let wire = self.now().trace_wire(passes, rays, hits, moment.size, &camera);
+        (hits, Some(wire))
+    }
+
     fn skins(&self, hits: BufferId) -> Option<BufferId> {
         self.skins.borrow().iter().find(|(of, _)| *of == hits).map(|(_, skins)| *skins)
     }

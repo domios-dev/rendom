@@ -15,7 +15,7 @@ use rendom_output::{
     DiskWriteBackend, ExrWriteOptions, FrameWriteJob, OutputError, OutputTarget, PngCompression,
     PngWriteOptions, WriteBackend, encode_png_to_writer, write_atomically,
 };
-use rendom_render::{Cache, CacheStats, Drawn, FileFormat, Film, Quality, Renderer, for_file};
+use rendom_render::{Cache, CacheStats, Drawn, FileFormat, Film, Quality, Renderer, View, for_file};
 use rendom_render::shaders::Cost;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -40,7 +40,7 @@ fn finisher_workers(format: FileFormat, has_linear: bool, shots: usize) -> usize
 }
 
 const USAGE: &str = "rendom frame [--scene FILE]... --at 20f|1.5|box.hit+0.2[,...] [--time FILE] \
-                     [--quality clay|raw|draft|look|final] [--samples N] [--out FILE] [--linear FILE]";
+                     [--quality NAME] [--view NAME] [--samples N] [--out FILE] [--linear FILE]";
 
 /// Stands in `--out` and `--linear` for the number of the frame, with five digits.
 const FRAME: &str = "{frame}";
@@ -74,6 +74,7 @@ pub(crate) struct Asked {
     /// At least one, as written.
     pub at: Vec<String>,
     pub quality: String,
+    pub view: View,
     pub samples: Option<u32>,
     pub out: Option<PathBuf>,
     pub linear: Option<PathBuf>,
@@ -176,12 +177,14 @@ impl Asked {
         let (mut scenes, mut at) = (Vec::new(), Vec::new());
         let (mut time, mut quality, mut samples, mut out, mut linear) =
             (None, None, None, None, None);
+        let mut view = None;
         let mut words = words.iter();
         while let Some(word) = words.next() {
             let place = match word.as_str() {
                 "--scene" | "--at" => None,
                 "--time" => Some(&mut time),
                 "--quality" => Some(&mut quality),
+                "--view" => Some(&mut view),
                 "--samples" => Some(&mut samples),
                 "--out" => Some(&mut out),
                 "--linear" => Some(&mut linear),
@@ -223,6 +226,7 @@ impl Asked {
             scenes,
             at,
             quality: quality.unwrap_or_else(|| Quality::DEFAULT.into()),
+            view: view.as_deref().map(str::parse).transpose()?.unwrap_or_default(),
             samples,
             out: out.map(PathBuf::from),
             linear: linear.map(PathBuf::from),
@@ -386,6 +390,7 @@ fn draw_with_options(
         let scene_quality = quality.clone().for_frame(read.loaded.scene.frame);
         let t_open = Instant::now();
         let (mut renderer, own) = open_scene(&gpu, kept, read, &scene_quality)?;
+        renderer.set_view(asked.view)?;
         open_ms = t_open.elapsed().as_secs_f64() * 1e3;
         shaders.extend(own);
         let t_draw = Instant::now();
@@ -438,7 +443,8 @@ fn draw_with_options(
             |index| (labels[index].0.as_str(), labels[index].1.as_str()),
             |(kept, shaders, _, open_ms, ..), scene_idx| {
                 let t_open = Instant::now();
-                let (renderer, own) = open_scene(&gpu, kept, &reads[scene_idx], &qualities[scene_idx])?;
+                let (mut renderer, own) = open_scene(&gpu, kept, &reads[scene_idx], &qualities[scene_idx])?;
+                renderer.set_view(asked.view)?;
                 **open_ms += t_open.elapsed().as_secs_f64() * 1e3;
                 shaders.extend(own);
                 Ok(renderer)
@@ -1184,6 +1190,7 @@ fn finish_shot(
         "time": shown(&read.time.path),
         "time_note": read.time.source_note(),
         "quality": asked.quality,
+        "view": asked.view.name(),
         "size": [size.width, size.height],
         "samples": quality.samples,
         "gpu_ms": report.gpu_ms,
