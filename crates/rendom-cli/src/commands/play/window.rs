@@ -1,7 +1,9 @@
 use super::camera::{self, Motion};
 use super::gizmo::{Drag as GizmoDrag, Event as GizmoEvent, Gizmo, Handle, Mode};
 use super::range::Range;
-use super::timeline::{Choice, Inspector, InspectorAction, Layout, Menu, Transport};
+use super::timeline::{
+    Choice, Inspector, InspectorAction, Layout, Menu, MorePage, RowMetrics, Transport,
+};
 use super::{PlayClock, ShotSpan};
 use minifb::{CursorStyle, Key, KeyRepeat, MouseButton, MouseMode, Window};
 use rendom_gpu::Viewport;
@@ -29,7 +31,10 @@ pub(super) struct Input {
     gizmo_drag: Option<GizmoDrag>,
     gizmo_mode: Mode,
     repeat_at: Option<Instant>,
+    row_stage: Option<u8>,
+    last_layout: Option<Layout>,
     pub menu: Option<Menu>,
+    pub menu_scroll: i32,
     pub help: bool,
     pub details: bool,
     pub hovered: Option<Choice>,
@@ -104,7 +109,10 @@ impl Input {
             gizmo_drag: None,
             gizmo_mode: Mode::Move,
             repeat_at: None,
+            row_stage: None,
+            last_layout: None,
             menu: None,
+            menu_scroll: 0,
             help: false,
             details: false,
             hovered: None,
@@ -228,6 +236,39 @@ impl Input {
         }
     }
 
+    pub fn layout(&self) -> Option<Layout> {
+        self.last_layout
+    }
+
+    pub fn resolve_layout(
+        &mut self,
+        size: (usize, usize),
+        scale: f32,
+        metrics: RowMetrics,
+        fluid: bool,
+    ) -> Option<Layout> {
+        let layout = Layout::resolve(size, scale, metrics, self.row_stage);
+        self.row_stage = layout.map(|l| l.stage);
+        self.last_layout = layout;
+        if let Some(layout) = layout {
+            let next = layout.reconcile_menu(self.menu);
+            if next != self.menu {
+                self.menu = next;
+                self.menu_scroll = 0;
+            }
+            if let Some(menu) = self.menu {
+                let max = layout.popup_rect(menu, fluid).max_scroll;
+                self.menu_scroll = self.menu_scroll.clamp(0, max);
+            } else {
+                self.menu_scroll = 0;
+            }
+        } else {
+            self.menu = None;
+            self.menu_scroll = 0;
+        }
+        layout
+    }
+
     pub fn gizmo_active(&self, gizmo: &Gizmo) -> Option<Handle> {
         self.gizmo_drag
             .as_ref()
@@ -247,6 +288,7 @@ impl Input {
         picture_size: [u32; 2],
         gizmo: Option<&Gizmo>,
         inspector: Option<Inspector>,
+        row_metrics: RowMetrics,
         free: bool,
         now: Instant,
     ) -> Change {
@@ -448,6 +490,7 @@ impl Input {
         let visible = self.opacity(clock.is_paused(), pinned || free, now) != 0;
         let size = client_size(window);
         let scale = scale(window);
+        let layout = self.resolve_layout(size, scale, row_metrics, fluid);
         let reserve = if self.fullscreen() {
             0
         } else {
@@ -498,8 +541,11 @@ impl Input {
                     - i8::from(window.is_key_down(negative)) as f32
             };
             let wheel = if over_picture
-                && !Layout::new(size, scale)
-                    .is_some_and(|layout| mouse.is_some_and(|(x, y)| layout.over_timeline(x, y)))
+                && !layout.is_some_and(|layout| {
+                    mouse.is_some_and(|(x, y)| {
+                        layout.over_timeline(x, y) || layout.over_popup(x, y, self.menu, fluid)
+                    })
+                })
             {
                 window.get_scroll_wheel().map_or(0.0, |(_, y)| y.signum())
             } else {
@@ -532,10 +578,23 @@ impl Input {
             }))
             || (down && !self.mouse_down)
             || camera_drag;
-        let layout = Layout::new(size, scale);
         let middle = window.get_mouse_down(MouseButton::Middle) && window.is_active();
         // minifb's Win32 backend reports one wheel notch (120 units) as 12.0.
         let scroll = window.get_scroll_wheel().map_or(0.0, |(_, y)| y / 12.0);
+        if scroll != 0.0
+            && let Some(((x, y), layout)) = mouse.zip(layout)
+            && let Some(menu) = self.menu
+            && layout.over_popup(x, y, Some(menu), fluid)
+        {
+            let rect = layout.popup_rect(menu, fluid);
+            let step = (32.0 * scale).round() as i32;
+            let next = (self.menu_scroll - (scroll * step as f32).round() as i32)
+                .clamp(0, rect.max_scroll);
+            if next != self.menu_scroll {
+                self.menu_scroll = next;
+                change.redraw = true;
+            }
+        }
         let full = Range::all(span);
         let range = self.visible_range(span);
         if let Some(((x, y), layout)) = mouse.zip(layout)
@@ -573,7 +632,7 @@ impl Input {
             .and_then(|(x, y)| {
                 layout
                     .filter(|_| visible)
-                    .and_then(|layout| layout.click(x, y, self.menu, aspect, fluid))
+                    .and_then(|layout| layout.click(x, y, self.menu, self.menu_scroll, aspect, fluid))
             })
             .filter(|choice| *choice != Choice::Dismiss);
         let ruler = self.dragging
@@ -631,7 +690,7 @@ impl Input {
             if down && !self.mouse_down && !orbiting {
                 let click = layout
                     .filter(|_| visible)
-                    .and_then(|layout| layout.click(x, y, self.menu, aspect, fluid));
+                    .and_then(|layout| layout.click(x, y, self.menu, self.menu_scroll, aspect, fluid));
                 self.pressed = click.filter(|choice| *choice != Choice::Dismiss);
                 change.redraw = true;
                 change.cancel_clean = true;
@@ -639,16 +698,27 @@ impl Input {
                     Some(Choice::Transport(button)) => {
                         transport = Some(button);
                         self.menu = None;
+                        self.menu_scroll = 0;
                         if matches!(button, Transport::Back | Transport::Forward) {
                             self.repeat_at = Some(now + Duration::from_millis(300));
                         }
                     }
+                    Some(Choice::MoreToggle) => {
+                        self.menu = if matches!(self.menu, Some(Menu::More(_))) {
+                            None
+                        } else {
+                            Some(Menu::More(MorePage::Root))
+                        };
+                        self.menu_scroll = 0;
+                    }
                     Some(Choice::Menu(menu)) => {
-                        self.menu = (self.menu != Some(menu)).then_some(menu)
+                        self.menu = (self.menu != Some(menu)).then_some(menu);
+                        self.menu_scroll = 0;
                     }
                     Some(Choice::Pixels) => {
                         self.set_pixels(!self.pixels());
                         self.menu = None;
+                        self.menu_scroll = 0;
                     }
                     Some(Choice::Camera(on)) => {
                         change.camera = Some(if on {
@@ -660,10 +730,15 @@ impl Input {
                     Some(Choice::Fullscreen) => {
                         self.full(window, !self.fullscreen());
                         self.menu = None;
+                        self.menu_scroll = 0;
                     }
-                    Some(Choice::Dismiss) => self.menu = None,
+                    Some(Choice::Dismiss) => {
+                        self.menu = None;
+                        self.menu_scroll = 0;
+                    }
                     Some(selection) => {
                         self.menu = None;
+                        self.menu_scroll = 0;
                         change.selection = Some(selection);
                     }
                     None if layout.is_some_and(|layout| layout.over_navigator(x, y)) => {
