@@ -9,6 +9,7 @@ mod even;
 mod formula;
 mod from_views;
 mod glb;
+pub mod land;
 mod light;
 mod maps;
 mod mixed;
@@ -52,6 +53,14 @@ pub use from_views::{
     from_views_skeleton,
 };
 pub use glb::write;
+pub use land::{
+    BakedRingTextures, BaseForm, BlendMode, CpuOnlyHooks, DualHeightField, DuneStyle,
+    ErosionParams, FocusZone, HeightGrid, HeightPicture, LAND_SCHEMA, LandGpuHooks, LandOutput,
+    LandReport, LandSpec, LayerSpec, LodConfig, MaterialPreset, MaterialSpec, MeshBuild, NoiseMode,
+    ResolvedMaterial, RingConfig, RingReport, ScatterOutput, ScatterSpec, TerrainIntegrity,
+    build_land, build_land_with_hooks, export_maps_dir, read_land_spec, verify_terrain_integrity,
+    write_height16_png,
+};
 pub use light::{Light, Limit, auto_light, light};
 pub use maps::{Maps, maps};
 pub use mixed::{Mixed, mixed};
