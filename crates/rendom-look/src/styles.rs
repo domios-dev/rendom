@@ -18,7 +18,7 @@ use std::path::Path;
 use std::collections::BTreeMap;
 
 /// Bytes of `Cell` times `PARTS`, of `Border` and of `Air2` in slang/styles/records.slang.
-const CELLS: u64 = 3 * 64;
+const CELLS: u64 = 3 * 80;
 const BORDER: u64 = 48;
 pub(crate) const FOG: u64 = 8;
 
@@ -546,6 +546,8 @@ struct Gather {
     pixel: f32,
     spared: [u32; 4],
     axes: [[f32; 4]; 3],
+    objects: u32,
+    _pad: [u32; 3],
 }
 
 /// `PictureFrame` in slang/styles/finished.slang.
@@ -561,6 +563,9 @@ struct PictureFrame {
     time: f32,
     spared: [u32; 4],
     unit: f32,
+    sun: [f32; 4],
+    focus: f32,
+    _pad: [f32; 3],
 }
 
 /// What the samples of a frame leave for the last pass.
@@ -592,6 +597,21 @@ fn axes(state: &FrameState, size: [u32; 2]) -> [[f32; 4]; 3] {
     state.camera.frame(shape).map(|[x, y, z]| [x, y, z, 0.0])
 }
 
+/// Steady depth reference (metres) for a shot: initial camera-to-target distance of this shot.
+fn shot_depth_scale(scene: &Scene, state: &FrameState) -> f32 {
+    let cam = scene
+        .shots
+        .iter()
+        .find(|s| s.name == state.shot)
+        .and_then(|s| s.camera.first())
+        .map(|k| &k.camera)
+        .unwrap_or(&state.camera);
+    let dx = cam.target[0] - cam.pos[0];
+    let dy = cam.target[1] - cam.pos[1];
+    let dz = cam.target[2] - cam.pos[2];
+    (dx * dx + dy * dy + dz * dz).sqrt().max(0.05)
+}
+
 impl Style {
     /// The value of a knob when nobody gives one, in this style.
     pub fn default_of(&self, knob: &Knob) -> Option<Setting> {
@@ -613,6 +633,7 @@ impl<'a> Last<'a> {
         let source = |file: &str| {
             let mut source = ShaderSource::file(format!("{SLANG_FOLDER}/styles/{file}.slang"))
                 .include_dir(rendom_core::SLANG_FOLDER)
+                .include_dir(SLANG_FOLDER)
                 .include_dir(format!("{SLANG_FOLDER}/styles"));
             for (name, text) in rendom_shading::slang_files() {
                 source = source.with_file(name, text);
@@ -687,6 +708,8 @@ impl<'a> Last<'a> {
             pixel: m.state.camera.pixel_size(1.0, m.size[1]),
             spared: spared(self.film.scene),
             axes: axes(m.state, m.size),
+            objects: seen.objects,
+            _pad: [0; 3],
         };
         let fog = seen
             .fog
@@ -697,6 +720,8 @@ impl<'a> Last<'a> {
             .read("hits", seen.hits)
             .read("rest", rest)
             .read("copy_rest", copies)
+            .read("shown", seen.shown)
+            .read("style_named", seen.named)
             .read("light", seen.light)
             .read("share", seen.share)
             .read("fog", fog);
@@ -712,6 +737,50 @@ impl<'a> Last<'a> {
             };
         }
         pass.threads(m.size);
+    }
+
+    /// Single-sample gather for `Way::Fast` (uses `hits`, `shown`, `named`, `linear` light, `share`, and `rest`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather_fast(
+        &self,
+        g: &mut Graph,
+        state: &FrameState,
+        size: [u32; 2],
+        hits: BufferId,
+        shown: BufferId,
+        named: BufferId,
+        objects: u32,
+        light: BufferId,
+        share: BufferId,
+        rest: BufferId,
+        kept: Kept,
+    ) {
+        let constants = Gather {
+            size,
+            sample: u32::MAX,
+            pixel: state.camera.pixel_size(1.0, size[1]),
+            spared: spared(self.film.scene),
+            axes: axes(state, size),
+            objects,
+            _pad: [0; 3],
+        };
+        let dummy_fog = g.temp_buffer("fast style fog", 16);
+        g.fill(dummy_fog, 0);
+        let copies = self.copies.as_ref().map_or(rest, |copies| g.buffer(copies));
+        Bind::new(g, "picture.gather", &self.gather)
+            .constants("gather", &constants)
+            .read("hits", hits)
+            .read("rest", rest)
+            .read("copy_rest", copies)
+            .read("shown", shown)
+            .read("style_named", named)
+            .read("light", light)
+            .read("share", share)
+            .read("fog", dummy_fog)
+            .write("cells", kept.cells)
+            .write("borders", kept.borders)
+            .write("fog_sum", kept.fog)
+            .threads(size);
     }
 
     /// The tracks at this frame, with those of the plates as they were at the last even one.
@@ -744,6 +813,10 @@ impl<'a> Last<'a> {
         let look =
             settings(self.film.scene, &Self::tracks(state, held))?.expect("Last::new has seen it");
         let values = list(g, "film values", &(self.numbers)(state, Some(&look)));
+        let sun = match crate::aim::key_way(self.film.scene, state)? {
+            Some([x, y, z]) => [x, y, z, 1.0],
+            None => [0.619, -0.310, 0.722, 0.0],
+        };
         let constants = PictureFrame {
             size,
             samples: samples as f32,
@@ -754,6 +827,9 @@ impl<'a> Last<'a> {
             time: (state.tick.0 as f64 / TICKS_PER_SECOND as f64) as f32,
             spared: spared(self.film.scene),
             unit: size[1] as f32 / DETAIL_ROWS as f32,
+            sun,
+            focus: shot_depth_scale(self.film.scene, state),
+            _pad: [0.0; 3],
         };
         let bytes = 12 * u64::from(size[0]) * u64::from(size[1]);
         let picture = g.temp_buffer("styled", bytes);
