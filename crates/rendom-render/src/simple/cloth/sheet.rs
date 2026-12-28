@@ -176,12 +176,13 @@ impl Sheet {
         mesh: &Mesh,
         chains: &[ClothChain],
         setup: &ClothSetup,
+        prop: Option<usize>,
     ) -> Result<(Self, Mesh), Error> {
         let skeleton = mesh
             .skeleton
             .as_ref()
             .ok_or_else(|| error("sheet cloth needs a skeleton"))?;
-        let rig = Rig::new(skeleton, chains, Some(setup))?;
+        let rig = Rig::with_prop(skeleton, chains, Some(setup), prop)?;
         let joints = skeleton.joints.len();
         let trunk_body = rig.body.iter().position(|b| b.role == Region::Trunk);
         let pelvis = trunk_body.map_or_else(|| mesh.middle(), |i| rig.body[i].point_a);
@@ -868,6 +869,7 @@ impl Sheet {
         mut supports: Vec<(Support, WorldBox)>,
         read: impl Fn(Tick, &mut [(Support, WorldBox)]) -> Result<Sample, Error>,
         wind: impl Fn(Tick, Vec3) -> Vec3 + Sync,
+        hanging: Option<&super::hang::Binding>,
         broad_wind: bool,
     ) -> Result<History, Error> {
         let n = self.points.len();
@@ -955,8 +957,15 @@ impl Sheet {
         let mut width_gradient = vec![[0.0; 3]; n];
         let mut lap_guide = vec![None; n];
         let tethers = self.tethers(&lengths);
-        let joints: Vec<_> = (first.bones.len()..first.bones.len() + n).collect();
-        let count = (end.0 - 1 - start.0).div_euclid(STRIDE) + 2;
+        let joints: Vec<_> = (first.bones.len()..first.bones.len() + n)
+            .chain(hanging.map(|lamp| lamp.joint))
+            .collect();
+        let span = end.0 - 1 - start.0;
+        let count = if hanging.is_some() {
+            (span + STRIDE - 1).div_euclid(STRIDE) + 1
+        } else {
+            span.div_euclid(STRIDE) + 2
+        };
         let mut history = History {
             start,
             last: Tick(end.0 - 1),
@@ -966,7 +975,7 @@ impl Sheet {
             jumps: Vec::new(),
         };
         let capacity = (count as usize)
-            .checked_mul(n)
+            .checked_mul(history.joints.len())
             .ok_or_else(|| error("sheet history is too large"))?;
         history
             .bones
@@ -991,10 +1000,15 @@ impl Sheet {
                 correction: None,
             })
             .collect();
+        let mut hang_motion = super::hang::Motion::default();
+        let mut authored_prop = hanging.map(|lamp| sample.bones[lamp.joint]);
         for i in -preroll..count {
             let at = Tick((start.0 + i * STRIDE).min(end.0 - 1));
             let mut jump = false;
             let old_waist = anchors[0];
+            if let Some((lamp, bone)) = hanging.zip(authored_prop) {
+                sample.bones[lamp.joint] = bone;
+            }
             if (-ramp..=0).contains(&i) {
                 let part = (i + ramp) as f32 / ramp as f32;
                 let amount = part * part * (3.0 - 2.0 * part);
@@ -1016,14 +1030,18 @@ impl Sheet {
                     sample.space.middle = add(sample.space.middle, sub(target, place));
                 }
                 self.anchors(&sample, mesh, &mut anchors);
-                body.update(&sample, mesh);
+                if hanging.is_none() {
+                    body.update(&sample, mesh);
+                }
             } else if i > 0 {
                 let next = read(at, &mut supports)?;
                 jump = next.clock.discontinuity(sample.clock);
                 let old_anchor = anchors[0];
                 self.anchors(&next, mesh, &mut anchors);
                 sample = next;
-                body.update(&sample, mesh);
+                if hanging.is_none() {
+                    body.update(&sample, mesh);
+                }
                 if jump {
                     let travel = sub(anchors[0], old_anchor);
                     for point in &mut places {
@@ -1043,6 +1061,19 @@ impl Sheet {
                     peel = 0;
                 }
             }
+            if let Some(lamp) = hanging {
+                authored_prop = Some(sample.bones[lamp.joint]);
+                let dt = if i <= 0 { DT } else {
+                    (at.0 - (start.0 + (i - 1) * STRIDE)) as f32
+                        / rendom_core::time::TICKS_PER_SECOND as f32
+                };
+                lamp.advance(&mut hang_motion, &mut sample, mesh, &self.rig, dt, jump, |p| wind(at, p));
+                body.update(&sample, mesh);
+            }
+            let prop = hanging.and_then(|lamp| {
+                self.rig.body.iter().find(|body| body.role == Region::Prop && body.joint_a == lamp.joint)
+                    .map(|body| self.rig.capsule(body, &sample, mesh))
+            });
             let next_thighs = self.thighs(&sample, mesh);
             let bending = if next_thighs.len() >= 2 && i != 0 && !jump {
                 next_thighs
@@ -1295,6 +1326,7 @@ impl Sheet {
                 &sample,
                 mesh,
                 &body,
+                prop,
                 ground,
                 &supports,
                 &mut fine_state,
@@ -1373,6 +1405,11 @@ impl Sheet {
                     } else {
                         point
                     };
+                    if let Some(prop) = prop && !self.points[j].pinned {
+                        // Visual release follows the cage. Keep its lag from
+                        // putting the fine surface back through a swinging prop.
+                        *out = clear_prop(prop, *out, 0.024, sub(anchors[j], *out));
+                    }
                 }
                 let local: Vec<_> = rendered
                     .iter()
@@ -1393,6 +1430,9 @@ impl Sheet {
                         .with_min_len(48)
                         .map(|j| self.matrix(j, &local)),
                 );
+                if let Some(lamp) = hanging {
+                    history.bones.push(sample.bones[lamp.joint]);
+                }
                 history.jumps.push(jump);
             }
         }
@@ -1793,6 +1833,7 @@ impl Sheet {
         sample: &Sample,
         mesh: &Mesh,
         body: &Posed<'_>,
+        prop: Option<Capsule>,
         ground: f32,
         supports: &[(Support, WorldBox)],
         state: &mut [FineState],
@@ -1874,6 +1915,9 @@ impl Sheet {
                     },
                 );
                 let mut outside = add(target, push);
+                if let Some(prop) = prop {
+                    outside = clear_prop(prop, outside, 0.009, scale(side, -1.0));
+                }
                 let body_limit = outside;
                 for ((support, space), safe) in supports.iter().zip(&mut state.set) {
                     outside = keep_out(support, space, safe, outside, 0.004);
@@ -2049,6 +2093,17 @@ impl Sheet {
                 })
             })
             .collect()
+    }
+}
+
+fn clear_prop(prop: Capsule, point: Vec3, margin: f32, fallback: Vec3) -> Vec3 {
+    let axis = prop.nearest(point);
+    let offset = sub(point, axis);
+    let limit = prop.radius + margin;
+    if dot(offset, offset) < limit * limit {
+        add(axis, scale(unit(offset, unit(fallback, [1.0, 0.0, 0.0])), limit))
+    } else {
+        point
     }
 }
 

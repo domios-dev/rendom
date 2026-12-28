@@ -843,6 +843,7 @@ impl<'a> Fast<'a> {
             texels
         });
         let look_moment = rendom_look::Moment {
+            hanging_lights: self.geometry.hanging_lights(),
             state: &state,
             tick: moment.tick,
             frame,

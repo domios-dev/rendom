@@ -36,25 +36,24 @@ rendom frame --at 0f
 
 ## Five values
 
-- Wind presets include `calm`, `breeze`, `windy_ridge`, `storm`, `ridge_gust` and `dust_devil`. Use `scene wind show`, `set`, `key at=SECONDS` and `rm`.
-- Key `speed`, `direction` and `gust_strength`. Direction is degrees from +X toward +Y. Turns blend direction vectors while gusts travel continuously.
-- `gust_size` is metres. `irregularity` changes the drift of the pattern over time. `turbulence` sets the strength of the small swirls.
-- Cloth bones are ordered from root to tip. Use `scene cloth show OBJ` for names and `add OBJ --auto` for named coat and scarf chains.
-- Tune `weight` (kg/m²), `width` (m), `drag`, `damping` (1/s), `stiffness` (1/s²) and `friction` using `scene cloth set OBJ NAME`.
+- Wind presets include `calm`, `breeze`, `windy_ridge`, `storm`, `ridge_gust` and `dust_devil`.
+- Use `scene wind show`, `set`, `key at=SECONDS` or `rm`. Key `speed`, `direction` (degrees +X toward +Y) and `gust_strength`.
+- Set `gust_size` in metres, `irregularity` for drift and `turbulence` for small swirls.
+- Use `scene cloth show OBJ` for bones and `add OBJ --auto` for coat and scarf chains.
+- Use `scene cloth set OBJ NAME` to tune `weight` (kg/m²), `width` (m), `drag`, `damping` (1/s), `stiffness` (1/s²) and `friction`.
 
-A `gust_front` starts at `position`. Set `direction` in degrees, half-`width` in metres, and `speed` and `strength` in m/s. A `vortex` takes `position`, `axis`, `radius`, `height`, `spin`, `pull`, `lift` and position `keys`.
+A `gust_front` takes `position`, `direction`, half-`width`, `speed` and `strength`. A `vortex` takes `position`, `axis`, `radius`, `height`, `spin`, `pull`, `lift` and position `keys`.
 
-In `wind.sources`, `{"kind":"shelter","of":"wall"}` calms the lee of a fixed solid. `drift`, `puff` and `sway` inherit the scene wind unless they set `wind` themselves.
+In `wind.sources` use `{"kind":"shelter","of":"wall"}` for its lee or `{"kind":"wake","of":["sill_a","sill_b"],"strength":2.5}` for a rise. `drift`, `puff` and `sway` inherit wind. `air.cold_fog` has `height` and `dense`. `film.fog_ground` takes rigid meshes that translate together.
 
-For a bolder rise, use `{"kind":"wake","of":["sill_a","sill_b"],"strength":2.5}` and `air.cold_fog` with `height:0.6, dense:1.9`. `height` sets depth, `dense` sets density. Set `film.fog_ground` to rigid meshes sharing a translation.
+`calm` means still air. Each cut has two seconds of run-up by default (`build.cloth_setup.preroll`).
+`links` runs at 120 Hz. Override body contact with `build.cloth_setup.capsules` entries of `from`, `to` and `radius` (m).
+`build.cloth_setup.kind: "sheet"` runs at 60 Hz with surface drag and mesh contact. Set `RENDOM_CLOTH_CACHE_BYTES=0` to skip its disk cache.
+The floor is Z = 0 or the wind's `ground`. For sheets, list boxes and closed meshes with outward faces in `build.cloth_setup.touch`.
 
-`calm` runs cloth in still air. Each cut starts a fresh history with two seconds of run-up. Change it with `build.cloth_setup.preroll`.
-
-The default `links` solver moves the cloth chains at 120 Hz. Override its body contact with `build.cloth_setup.capsules` entries of `from`, `to` and `radius` in metres.
-
-Set `build.cloth_setup.kind` to `"sheet"` for cloth that bends across its surface at 60 Hz. The sewn edge follows the rig. The sheet uses the posed mesh for contact and takes wind pressure and drag along its faces. Its history is reused from disk for matching inputs. Set `RENDOM_CLOTH_CACHE_BYTES=0` to disable this cache.
-
-Cloth rests on the floor at Z = 0 by default, or at the wind's `ground` height. For sheets, set `build.cloth_setup.touch` to named solid boxes and rigid meshes, for example `["bench"]`. Use closed meshes with outward-facing triangles.
+Set `build.hang` to `{"from":"hand_R","at":[0,0,0],"joint":"lamp"}` for a held lamp. Give it a rigid leaf joint at the handle. `at` is the grip in the holding joint's local engine axes.
+Set `mass` (0.65 kg) and `drag_area` (0.035 m²). The bow reaches the lamp centre. It swings with the grip, gravity and wind. The mesh holds the end pose.
+Add `"light":{"look":"flame","at":[0,0,-0.12]}` inside `hang` for a `light.small` look. This offset is in the lamp joint's local engine axes.
 
 ## Picture
 

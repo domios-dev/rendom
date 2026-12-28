@@ -320,6 +320,9 @@ pub enum Build {
         cloth: Vec<crate::cloth::ClothChain>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cloth_setup: Option<crate::cloth::ClothSetup>,
+        /// A rigid prop hung from another joint in this skin.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hang: Option<crate::cloth::Hang>,
         /// As for [`Build::Solid`].
         #[serde(default, skip_serializing_if = "no_columns")]
         extra: Table,

@@ -1,6 +1,6 @@
 //! Authored cloth chains. A chain is ordered explicitly and can span sibling joints.
 
-use rendom_core::Name;
+use rendom_core::{Name, math::Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -52,6 +52,48 @@ pub struct ClothCapsule {
     pub to: String,
     /// Radius in world metres.
     pub radius: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hang {
+    pub from: String,
+    /// Handle position in the holding joint's local engine axes.
+    pub at: Vec3,
+    pub joint: String,
+    /// Body mass in kilograms.
+    #[serde(default = "lamp_mass")]
+    pub mass: f32,
+    /// Drag coefficient times projected area in square metres.
+    #[serde(default = "lamp_drag_area")]
+    pub drag_area: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<HangLight>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HangLight {
+    pub look: Name,
+    /// Emitter position in the rigid prop joint's local engine axes.
+    pub at: Vec3,
+}
+
+fn lamp_mass() -> f32 { 0.65 }
+fn lamp_drag_area() -> f32 { 0.035 }
+
+impl Hang {
+    pub(crate) fn valid(&self, cloth: &[ClothChain]) -> bool {
+        !self.from.trim().is_empty()
+            && !self.joint.trim().is_empty()
+            && self.from != self.joint
+            && self.at.iter().all(|v| v.is_finite())
+            && (0.01..=100.0).contains(&self.mass)
+            && (0.0..=10.0).contains(&self.drag_area)
+            && self.light.as_ref().is_none_or(|light| light.at.iter().all(|v| v.is_finite()))
+            && !cloth.iter().flat_map(|chain| &chain.bones)
+                .any(|joint| joint == &self.from || joint == &self.joint)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -11,7 +11,7 @@
 //! let sums = look.sums(&mut g, [1080, 1920], 64, state)?;
 //! let rest = g.buffer(rest);
 //! for sample in 0..sums.rounds() {
-//!     let moment = Moment { state, tick: 80_750, frame: 40, sample, size: [1080, 1920], pieces: &[], pictures: Default::default() };
+//!     let moment = Moment { state, hanging_lights: None, tick: 80_750, frame: 40, sample, size: [1080, 1920], pieces: &[], pictures: Default::default() };
 //!     let seen = look.sample(&mut g, &moment, rest, sums, geometry)?;   // light of this sample
 //!     look.add(&mut g, &seen, sums, &moment)?;
 //! }

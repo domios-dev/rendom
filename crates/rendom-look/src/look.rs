@@ -140,6 +140,8 @@ fn own_params() -> String {
 pub struct Moment<'a> {
     /// Camera and tracks at this very tick.
     pub state: &'a FrameState,
+    /// World-space positions supplied by hanging prop geometry.
+    pub hanging_lights: Option<&'a BTreeMap<Name, Vec3>>,
     /// The tick as the card counts.
     pub tick: i32,
     /// Number of the frame.
@@ -873,6 +875,11 @@ pub fn inherits_fog_wind(scene: &Scene) -> bool {
 
 /// Does no shader or distance function of the film ask for the time?
 pub(crate) fn is_timeless_scene(scene: &Scene, folder: &Path) -> bool {
+    if scene.objects.iter().any(|object| matches!(
+        &object.build, rendom_scene::Build::Mesh { hang: Some(hang), .. } if hang.light.is_some()
+    )) {
+        return false;
+    }
     let films = &scene.film;
     if films.distance.is_some() {
         return false;
@@ -1371,7 +1378,7 @@ impl<'a> Look<'a> {
             if scene.looks[*name].kind.as_str() == "light.small" {
                 let s = block.own.small;
                 places.push(LampAt {
-                    place: s.place,
+                    place: m.hanging_lights.and_then(|lights| lights.get(*name)).copied().unwrap_or(s.place),
                     seed: 0,
                     turn: [0.0, 0.0, 0.0, 1.0],
                     size: [0.0; 3],
