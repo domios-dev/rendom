@@ -6,6 +6,7 @@ mod icons;
 mod panels;
 mod player;
 mod present;
+mod range;
 mod style;
 mod timeline;
 mod window;
@@ -26,6 +27,7 @@ const DEFAULT_SAMPLES: u32 = 2;
 /// How often to check files for saves during playback or pause.
 const SAVE_POLL: Duration = Duration::from_millis(35);
 /// Short sleep granularity while waiting for the next frame's presentation deadline or input.
+const FAST_NEEDS_MODELS: &str = "Fast needs models: this scene has fluid shapes";
 const WAIT_STEP: Duration = Duration::from_millis(2);
 
 pub const COMMANDS: &[Command] = &[Command {
@@ -72,7 +74,7 @@ pub const COMMANDS: &[Command] = &[Command {
             required: false,
             unit: "one JSON object",
             default: "open a window",
-            about: "Send at, paused, or loop to the running window. Send {} to ask where it is.",
+            about: "Send the actions of play show as JSON to the running window. Send {} to ask where it is.",
         },
         Arg {
             name: "--scene",
@@ -813,7 +815,6 @@ fn initial_window_size([w, h]: [u32; 2]) -> (usize, usize) {
 struct Selection {
     quality: String,
     size: Option<[u32; 2]>,
-    manual_quality: bool,
     paused: bool,
     view: rendom_render::View,
 }
@@ -824,7 +825,6 @@ struct LiveScene {
     span: ShotSpan,
     quality: Quality,
     quality_name: String,
-    quality_note: Option<&'static str>,
     has_distance: bool,
 }
 
@@ -848,9 +848,7 @@ fn load_live(asked: &Asked, selection: &Selection) -> Result<LiveScene, Error> {
     } else {
         &selection.quality
     };
-    let fallback = matches!(requested, Quality::FAST | Quality::FAST_HALF)
-        && has_distance
-        && (!selection.manual_quality || playing_final);
+    let fallback = matches!(requested, Quality::FAST | Quality::FAST_HALF) && has_distance;
     let quality_name = if fallback {
         Quality::DEFAULT
     } else {
@@ -872,7 +870,6 @@ fn load_live(asked: &Asked, selection: &Selection) -> Result<LiveScene, Error> {
     {
         quality.size = size;
     }
-    let quality_note = fallback.then_some("Draft only: this scene has fluid shapes");
     if let Some(err) = Error::all(loaded.scene.check_time(&time.time))
         .or_else(|| Error::all(quality.check(&loaded.scene)))
     {
@@ -885,7 +882,6 @@ fn load_live(asked: &Asked, selection: &Selection) -> Result<LiveScene, Error> {
         span,
         quality,
         quality_name: quality_name.to_owned(),
-        quality_note,
         has_distance,
     })
 }

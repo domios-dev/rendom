@@ -276,6 +276,54 @@ pub(super) fn hit(state: &FrameState, lens: Camera, direction: Vec3) -> Vec3 {
     )
 }
 
+pub(super) fn box_on_screen(
+    lens: Camera,
+    bounds: WorldBox,
+    picture: [u32; 2],
+    area: (usize, usize),
+    viewport: rendom_gpu::Viewport,
+) -> Option<[i32; 4]> {
+    let [pw, ph] = picture.map(|v| v as f32);
+    let [width, height] = [area.0 as f32, area.1 as f32];
+    let (x, y, w, h) = match viewport {
+        rendom_gpu::Viewport::Fit => {
+            let scale = (width / pw).min(height / ph);
+            let (w, h) = ((pw * scale).round(), (ph * scale).round());
+            (
+                ((width - w) / 2.0).floor(),
+                ((height - h) / 2.0).floor(),
+                w,
+                h,
+            )
+        }
+        rendom_gpu::Viewport::Pixels { pan } => {
+            let offset = |available: f32, image: f32, pan: i32| {
+                let spare = available - image;
+                if spare < 0.0 {
+                    (spare / 2.0 + pan as f32).clamp(spare, 0.0)
+                } else {
+                    (spare / 2.0).floor()
+                }
+            };
+            (offset(width, pw, pan.0), offset(height, ph, pan.1), pw, ph)
+        }
+    };
+    let mut first = [f32::INFINITY; 2];
+    let mut last = [f32::NEG_INFINITY; 2];
+    for point in bounds.corners() {
+        let (screen, _) = lens.screen(point, pw / ph)?;
+        for axis in 0..2 {
+            first[axis] = first[axis].min(screen[axis]);
+            last[axis] = last[axis].max(screen[axis]);
+        }
+    }
+    let left = (x + first[0] * w).max(0.0);
+    let top = (y + first[1] * h).max(0.0);
+    let right = (x + last[0] * w).min(width - 1.0);
+    let bottom = (y + last[1] * h).min(height - 1.0);
+    (left < right && top < bottom).then(|| [left, top, right, bottom].map(|v| v.round() as i32))
+}
+
 pub(super) fn key(lens: Camera, time: &FilmTime, frame: u32) -> Result<Value, Error> {
     let at = When::tick(time.rate.frame_to_tick(i64::from(frame)));
     serde_json::to_value(rendom_scene::CameraKey {

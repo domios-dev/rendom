@@ -781,7 +781,10 @@ impl Swapchain {
 impl Drop for Swapchain {
     fn drop(&mut self) {
         unsafe {
-            let _ = self.core.dev.device_wait_idle();
+            {
+                let _queue = lock(&self.core.queue);
+                let _ = self.core.dev.device_wait_idle();
+            }
             for f in &mut self.frames {
                 f.kept_src = None;
                 f.kept_overlays.clear();

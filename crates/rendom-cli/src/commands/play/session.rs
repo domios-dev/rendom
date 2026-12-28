@@ -24,6 +24,7 @@ pub(super) struct Prepared {
     pub temporal: bool,
     pub settings: bool,
     pub once: Option<u32>,
+    pub ruler: Option<window::RulerAction>,
     pub view_changed: bool,
 }
 
@@ -59,6 +60,20 @@ pub(super) fn prepare_request(
     let mut camera = free.cloned();
     let mut next_mark = mark.map(str::to_owned);
     let at = displayed.picture.job.frame;
+    let ruler = request
+        .visible
+        .as_deref()
+        .map(|text| {
+            if text == "all" {
+                return Ok(window::RulerAction::ShowAll);
+            }
+            let (first, last) = control::range(text, &scene.span, &scene.time)?;
+            Ok(window::RulerAction::Set(super::super::range::Range::new(
+                f64::from(first),
+                f64::from(last),
+            )))
+        })
+        .transpose()?;
     let mut temporal = request.apply(&mut new_clock, &scene.span, &scene.time, at, now)?;
     let once = request
         .once
@@ -72,8 +87,10 @@ pub(super) fn prepare_request(
         temporal = true;
     }
     if let Some(name) = &request.quality {
+        if scene.has_distance && matches!(name.as_str(), Quality::FAST | Quality::FAST_HALF) {
+            return Err(request_error(FAST_NEEDS_MODELS));
+        }
         selected.quality = name.clone();
-        selected.manual_quality = true;
     }
     if let Some(size) = request.resolution {
         if !same_shape(size, scene.quality.size) {
@@ -86,9 +103,7 @@ pub(super) fn prepare_request(
     if let Some(view) = request.view {
         selected.view = view;
     }
-    let settings = selected.quality != selection.quality
-        || selected.size != selection.size
-        || selected.manual_quality != selection.manual_quality;
+    let settings = selected.quality != selection.quality || selected.size != selection.size;
     let way = if settings {
         super::super::resolve_quality(Some(&selected.quality), None)?.way
     } else {
@@ -145,6 +160,7 @@ pub(super) fn prepare_request(
         temporal,
         settings,
         once: once.map(|(_, last)| last),
+        ruler,
         view_changed,
     })
 }
@@ -170,6 +186,7 @@ pub(super) fn tell_position(
         "cut": scene.span.cut_at(frame).map(|cut| cut.name.as_str()),
         "shot": scene.span.cut_at(frame).map(|cut| cut.name.as_str()),
         "paused": clock.is_paused(), "playing": !clock.is_paused(),
+        "visible": input.visible_range(&scene.span).frames(),
         "quality": displayed.quality_name, "size": [image.width, image.height],
         "resolution": [image.width, image.height], "view": displayed.picture.job.view.name(),
         "range": clock.full_range(), "loop": clock.has_loop().then(|| clock.range()),

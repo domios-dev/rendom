@@ -1,17 +1,25 @@
 use super::camera::Motion;
-use super::timeline::{self, Choice, Menu, Transport};
+use super::range::Range;
+use super::timeline::Layout;
+use super::timeline::{Choice, Menu, Transport};
 use super::{PlayClock, ShotSpan};
 use minifb::{CursorStyle, Key, KeyRepeat, MouseButton, MouseMode, Window};
 use rendom_gpu::Viewport;
 use std::time::{Duration, Instant};
 
-pub(super) const HELP: &str = "Space play/pause · ←/→ step · ↑/↓ second · Home/End · I/O loop · Shift clears · [/] cuts · F11 full screen · H hide · T details";
+pub(super) const HELP: &str =
+    "Space play/pause · ←/→ step · Wheel zoom · C camera · F focus · F11 fullscreen";
 
 pub(super) struct Input {
     mouse: Option<(f32, f32)>,
     last_move: Instant,
     mouse_down: bool,
     dragging: bool,
+    ruler: Option<Range>,
+    navigation: Option<Navigation>,
+    last_navigation_click: Option<(f32, Instant)>,
+    last_ruler_tick: Instant,
+    loop_edge: Option<bool>,
     hidden: bool,
     pixels: bool,
     pan: (i32, i32),
@@ -25,6 +33,27 @@ pub(super) struct Input {
     pub hovered: Option<Choice>,
     pub pressed: Option<Choice>,
     display: native::Display,
+}
+
+#[derive(Clone, Copy)]
+enum Navigate {
+    Scroll,
+    Navigator(Option<bool>),
+}
+
+#[derive(Clone, Copy)]
+struct Navigation {
+    start: Range,
+    fraction: f64,
+    action: Navigate,
+}
+
+pub(super) enum RulerAction {
+    ShowAll,
+    Set(Range),
+    Zoom { anchor: f64, factor: f64 },
+    Scroll(f64),
+    Follow(u32),
 }
 
 #[derive(Clone, Copy)]
@@ -56,6 +85,11 @@ impl Input {
             last_move: now,
             mouse_down: false,
             dragging: false,
+            ruler: None,
+            navigation: None,
+            last_navigation_click: None,
+            last_ruler_tick: now,
+            loop_edge: None,
             hidden: false,
             pixels: false,
             pan: (0, 0),
@@ -83,6 +117,8 @@ impl Input {
             || self.help
             || self.menu.is_some()
             || self.dragging
+            || self.navigation.is_some()
+            || self.loop_edge.is_some()
             || self.panning
             || self.pressed.is_some()
         {
@@ -95,6 +131,35 @@ impl Input {
         }
         let remaining = (1.0 - fade.as_secs_f32() * 1000.0 / FADE_MS as f32).clamp(0.0, 1.0);
         (255.0 * remaining.powi(3)).round() as u8
+    }
+
+    pub fn visible_range(&self, span: &ShotSpan) -> Range {
+        let all = Range::all(span);
+        self.ruler.map_or(all, |range| range.bounded(all, 1.0))
+    }
+
+    pub fn ruler_action(
+        &mut self,
+        action: RulerAction,
+        span: &ShotSpan,
+        layout: Option<Layout>,
+    ) -> bool {
+        let all = Range::all(span);
+        let range = self.visible_range(span);
+        let minimum = layout.map_or(1.0, Layout::minimum_range);
+        let next = match action {
+            RulerAction::ShowAll => all,
+            RulerAction::Set(wanted) => wanted.bounded(all, minimum),
+            RulerAction::Zoom { anchor, factor } => range.zoom(anchor, factor, all, minimum),
+            RulerAction::Scroll(delta) => range.scroll(delta, all, minimum),
+            RulerAction::Follow(frame) => range.follow(frame, all),
+        };
+        self.ruler = (next != all).then_some(next);
+        range != next
+    }
+
+    pub fn loop_drag(&self) -> Option<bool> {
+        self.loop_edge
     }
 
     pub fn viewport(&self) -> Viewport {
@@ -287,6 +352,17 @@ impl Input {
             target = span.strikes.get(idx).map(|(_, frame)| *frame);
         }
 
+        let mut ruler_action = if once(Key::Semicolon) {
+            Some(RulerAction::ShowAll)
+        } else if once(Key::Equal) || once(Key::Minus) {
+            let frame = f64::from(displayed_frame);
+            Some(RulerAction::Zoom {
+                anchor: frame,
+                factor: if once(Key::Equal) { 0.75 } else { 1.0 / 0.75 },
+            })
+        } else {
+            None
+        };
         let mouse = window
             .get_unscaled_mouse_pos(MouseMode::Pass)
             .filter(|_| window.is_active());
@@ -297,7 +373,11 @@ impl Input {
         let visible = self.opacity(clock.is_paused(), pinned || free, now) != 0;
         let size = window.get_size();
         let scale = scale(window);
-        let reserve = timeline::Layout::reserved(size, scale) as usize;
+        let reserve = if self.fullscreen() {
+            0
+        } else {
+            Layout::reserved(size, scale) as usize
+        };
         let inside_picture = |(x, y): (f32, f32)| {
             x >= 0.0 && y >= 0.0 && x < size.0 as f32 && y < size.1.saturating_sub(reserve) as f32
         };
@@ -349,7 +429,10 @@ impl Input {
                 i8::from(window.is_key_down(positive)) as f32
                     - i8::from(window.is_key_down(negative)) as f32
             };
-            let wheel = if over_picture {
+            let wheel = if over_picture
+                && !Layout::new(size, scale)
+                    .is_some_and(|layout| mouse.is_some_and(|(x, y)| layout.over_timeline(x, y)))
+            {
                 window.get_scroll_wheel().map_or(0.0, |(_, y)| y.signum())
             } else {
                 0.0
@@ -381,7 +464,43 @@ impl Input {
             }))
             || (down && !self.mouse_down)
             || camera_drag;
-        let layout = timeline::Layout::new(size, scale);
+        let layout = Layout::new(size, scale);
+        let middle = window.get_mouse_down(MouseButton::Middle) && window.is_active();
+        // minifb's Win32 backend reports one wheel notch (120 units) as 12.0.
+        let scroll = window.get_scroll_wheel().map_or(0.0, |(_, y)| y / 12.0);
+        let full = Range::all(span);
+        let range = self.visible_range(span);
+        if let Some(((x, y), layout)) = mouse.zip(layout)
+            && visible
+            && self.menu.is_none()
+            && layout.over_timeline(x, y)
+        {
+            if scroll != 0.0 {
+                ruler_action = if shift {
+                    Some(RulerAction::Scroll(
+                        -f64::from(scroll) * range.extent() * 0.12,
+                    ))
+                } else {
+                    Some(RulerAction::Zoom {
+                        anchor: range.at(layout.fraction_at(x)),
+                        factor: 0.75_f64.powf(f64::from(scroll).clamp(-8.0, 8.0)),
+                    })
+                };
+            }
+            if middle && self.navigation.is_none() && !self.dragging && self.loop_edge.is_none() {
+                self.navigation = Some(Navigation {
+                    start: range,
+                    fraction: layout.fraction_at(x),
+                    action: Navigate::Scroll,
+                });
+                native::capture(window, true);
+            }
+        }
+        if let Some(action) = ruler_action {
+            change.redraw |= self.ruler_action(action, span, layout);
+            change.owner = true;
+            self.last_move = now;
+        }
         let hover = mouse
             .and_then(|(x, y)| {
                 layout
@@ -390,6 +509,8 @@ impl Input {
             })
             .filter(|choice| *choice != Choice::Dismiss);
         let ruler = self.dragging
+            || self.navigation.is_some()
+            || self.loop_edge.is_some()
             || (visible
                 && mouse
                     .zip(layout)
@@ -445,17 +566,38 @@ impl Input {
                         self.menu = None;
                         change.selection = Some(selection);
                     }
-                    None if ruler => {
-                        self.dragging = true;
-                        native::capture(window, true);
-                        clock.set_paused(true, now);
+                    None if layout.is_some_and(|layout| layout.over_navigator(x, y)) => {
+                        let layout = layout.expect("navigator layout");
+                        let range = self.visible_range(span);
+                        if self.last_navigation_click.take().is_some_and(|(last, at)| {
+                            (last - x).abs() <= 5.0 * scale
+                                && now - at <= Duration::from_millis(400)
+                        }) {
+                            change.redraw |=
+                                self.ruler_action(RulerAction::ShowAll, span, Some(layout));
+                        } else {
+                            self.last_navigation_click = Some((x, now));
+                            self.navigation = Some(Navigation {
+                                start: range,
+                                fraction: layout.fraction_at(x),
+                                action: Navigate::Navigator(layout.navigator_edge(x, range, full)),
+                            });
+                            native::capture(window, true);
+                        }
                     }
-                    None if self.pixels
-                        && y < size
-                            .1
-                            .saturating_sub(timeline::Layout::reserved(size, scale) as usize)
-                            as f32 =>
-                    {
+                    None if ruler => {
+                        if let Some(layout) = layout
+                            && let Some(edge) =
+                                layout.frame_edge(x, self.visible_range(span), clock)
+                        {
+                            self.loop_edge = Some(edge);
+                        } else {
+                            self.dragging = true;
+                            clock.set_paused(true, now);
+                        }
+                        native::capture(window, true);
+                    }
+                    None if self.pixels && y < size.1.saturating_sub(reserve) as f32 => {
                         self.panning = true;
                         native::capture(window, true);
                     }
@@ -480,12 +622,74 @@ impl Input {
                 if delta != (0, 0) {
                     let [w, h] = aspect.map(|side| side as i32);
                     let x_limit = ((w - size.0 as i32).max(0) + 1) / 2;
-                    let area_h = size.1 as i32 - timeline::Layout::reserved(size, scale) as i32;
+                    let area_h = size.1 as i32 - reserve as i32;
                     let y_limit = ((h - area_h).max(0) + 1) / 2;
                     self.pan.0 = self.pan.0.saturating_add(delta.0).clamp(-x_limit, x_limit);
                     self.pan.1 = self.pan.1.saturating_add(delta.1).clamp(-y_limit, y_limit);
                     change.redraw = true;
                     change.cancel_clean = true;
+                }
+            }
+            if let Some(navigation) = self.navigation
+                && let Some(layout) = layout
+            {
+                let held = match navigation.action {
+                    Navigate::Scroll => middle,
+                    Navigate::Navigator(_) => down,
+                };
+                if held {
+                    let delta = layout.fraction_at(x) - navigation.fraction;
+                    let minimum = layout.minimum_range();
+                    let next = match navigation.action {
+                        Navigate::Scroll => navigation.start.scroll(
+                            -delta * navigation.start.extent(),
+                            full,
+                            minimum,
+                        ),
+                        Navigate::Navigator(None) => {
+                            navigation
+                                .start
+                                .scroll(delta * full.extent(), full, minimum)
+                        }
+                        Navigate::Navigator(Some(false)) => {
+                            let last = navigation.start.last;
+                            Range::new(
+                                (navigation.start.first + delta * full.extent())
+                                    .clamp(full.first, (last - minimum).max(full.first)),
+                                last,
+                            )
+                        }
+                        Navigate::Navigator(Some(true)) => {
+                            let first = navigation.start.first;
+                            Range::new(
+                                first,
+                                (navigation.start.last + delta * full.extent())
+                                    .clamp((first + minimum).min(full.last), full.last),
+                            )
+                        }
+                    };
+                    let prior = self.ruler;
+                    self.ruler = (next != full).then_some(next);
+                    change.redraw |= self.ruler != prior;
+                } else {
+                    self.navigation = None;
+                    native::capture(window, false);
+                }
+            }
+            if down
+                && let Some(edge) = self.loop_edge
+                && let Some(layout) = layout
+            {
+                let frame = layout.frame_at(x, self.visible_range(span));
+                let (a, b) = clock.range();
+                let next = if edge {
+                    (clock.in_point, Some(frame.max(a)))
+                } else {
+                    (Some(frame.min(b)), clock.out_point)
+                };
+                if next != (clock.in_point, clock.out_point) {
+                    clock.set_loop(next.0, next.1, now);
+                    change.redraw = true;
                 }
             }
             if self.dragging
@@ -494,7 +698,24 @@ impl Input {
             {
                 change.cancel_clean = true;
                 change.scrubbing = true;
-                let frame = layout.frame_at(x, span);
+                let range = self.visible_range(span);
+                let fraction = layout.fraction_at(x);
+                let scroll = if fraction <= 0.015 {
+                    -1.0
+                } else if fraction >= 0.985 {
+                    1.0
+                } else {
+                    0.0
+                };
+                if scroll != 0.0 {
+                    let frames = scroll
+                        * (now - self.last_ruler_tick).as_secs_f64().min(0.05)
+                        * range.extent().max(12.0)
+                        * 0.85;
+                    change.redraw |=
+                        self.ruler_action(RulerAction::Scroll(frames), span, Some(layout));
+                }
+                let frame = layout.frame_at(x, self.visible_range(span));
                 if frame != clock.current_frame() || !self.mouse_down {
                     target = Some(span.playable(frame, frame >= clock.current_frame()));
                     change.redraw = true;
@@ -502,10 +723,11 @@ impl Input {
             }
         }
         if !down && self.mouse_down {
-            if self.panning || self.dragging {
+            if self.panning || self.dragging || self.loop_edge.is_some() {
                 native::capture(window, false);
             }
             self.dragging = false;
+            self.loop_edge = None;
             self.panning = false;
             self.repeat_at = None;
             self.pressed = None;
@@ -543,10 +765,14 @@ impl Input {
         }
         self.mouse = mouse;
         self.mouse_down = down;
+        self.last_ruler_tick = now;
         if let Some(frame) = target {
             clock.seek(span.playable(frame, true), now);
             self.last_move = now;
             change.seek = true;
+            if !change.scrubbing {
+                change.redraw |= self.ruler_action(RulerAction::Follow(frame), span, layout);
+            }
         }
         change
     }

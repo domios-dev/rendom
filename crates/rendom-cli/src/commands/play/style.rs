@@ -31,6 +31,8 @@ pub(super) mod iris {
     pub const CONTROL_HEIGHT: f32 = 32.0;
     pub const CONTROL_WIDTHS: [f32; 4] = [72.0, 88.0, 36.0, 32.0];
     pub const TIME_GROUP: f32 = 136.0;
+    pub const TIME_SEPARATOR_WIDTH: f32 = 1.0;
+    pub const TIME_SEPARATOR_HEIGHT: f32 = 18.0;
     pub const RAIL_CENTER: f32 = 12.0;
     pub const RAIL_HEIGHT: f32 = 3.0;
     pub const PLAYHEAD_SIZE: (f32, f32) = (10.0, 18.0);
@@ -44,11 +46,16 @@ pub(super) mod iris {
     pub const TICK_LABEL_SPACING: f32 = 48.0;
     pub const NAVIGATOR_TOP: f32 = 44.0;
     pub const NAVIGATOR_HEIGHT: f32 = 6.0;
+    pub const FRAME_ZOOM_PIXELS: f32 = 20.0;
+    pub const LOOP_EDGE_CATCH: f32 = 5.0;
+    pub const NAVIGATOR_MINIMUM: f32 = 28.0;
+    pub const NAVIGATOR_EDGE_CATCH: f32 = 14.0;
     pub const NAVIGATOR_GRIP: (f32, f32) = (4.0, 10.0);
     pub const TOP_RIGHT_INSET: (f32, f32) = (16.0, 20.0);
     pub const TOP_CONTROL_HEIGHT: f32 = 34.0;
     pub const TOP_CONTROL_GAP: f32 = 8.0;
     pub const TOP_CONTROL_PAD: f32 = 12.0;
+    pub const CAMERA_SEGMENT_GAP: f32 = 2.0;
     pub const CAMERA_SEGMENT_INSET: f32 = 3.0;
     pub const CAMERA_SEGMENT_HEIGHT: f32 = 28.0;
     pub const VIEW_WIDTH: f32 = 80.0;

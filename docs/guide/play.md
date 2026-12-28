@@ -15,19 +15,27 @@ rendom play --scene scene.json --at 15f --seconds 1
 ## Five values
 
 - Drag to scrub. Space plays or pauses. Left and Right stop and step one frame. Up and Down step one second.
-- I and O set loop edges. Shift clears the edge. Brackets jump between cuts. Home and End go to the ends.
-- C switches camera. Hold the right mouse button to look. WASD moves. Q and E change height. Wheel changes speed.
-- F focuses on the pointer. F11 fills the screen. Esc leaves the menu, fullscreen or free camera. Close with the cross or Alt+F4.
-- Quality, Resolution and 1:1 sit under the picture. H hides or shows the timeline. ? shows help. T shows details.
+- Wheel zooms the ruler. Shift+wheel pans. + and - zoom around the playhead. Press `;` or double-click the navigator to fit.
+- I and O set loop edges. Drag the edges to move them. Shift clears one. Brackets jump between cuts.
+- C switches camera. Right-drag looks. WASD moves. Q and E change height. Wheel over the picture changes speed. F focuses.
+- F11 fills the screen. Esc backs out. Close with the cross or Alt+F4. ? shows help. T shows details.
 
 **He says → you type**
 
-“What am I looking at?” → `rendom play state`  
-“Hold at the hit” → `rendom play show --at box.hit+0.2 --paused`  
-“Play this moment in a loop” → `rendom play show --at 15s --loop 14s..16s --play`  
-“Go one frame back” → `rendom play show --step -1`  
-“Show the lantern” → `rendom play show --focus lantern --note "coat slips here"`  
-“Back to the film camera” → `rendom play show --camera film`  
+“What am I looking at?” → `rendom play state`
+
+“Hold at the hit” → `rendom play show --at box.hit+0.2 --paused`
+
+“Play this moment in a loop” → `rendom play show --at 15s --loop 14s..16s --play`
+
+“Go one frame back” → `rendom play show --step -1`
+
+“Show the lantern” → `rendom play show --focus lantern --note "coat slips here"`
+
+“Back to the film camera” → `rendom play show --camera film`
+
+“Zoom in on that moment” → `rendom play show --visible 14s..16s`
+
 “Save this picture” → `rendom play picture --out seen.png`
 
 Ctrl+C copies the camera key. Match `--port` for another window.

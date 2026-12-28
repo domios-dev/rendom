@@ -43,6 +43,7 @@ pub(super) struct Request {
     pub quality: Option<String>,
     pub resolution: Option<[u32; 2]>,
     pub pixels: Option<bool>,
+    pub visible: Option<String>,
     pub fullscreen: Option<bool>,
     pub view: Option<rendom_render::View>,
     pub camera: Option<CameraRequest>,
@@ -148,6 +149,7 @@ impl Request {
                     })
                 }
                 "fullscreen" => request.fullscreen = Some(boolean()?),
+                "visible" => request.visible = Some(text()?),
                 "view" => request.view = Some(text()?.parse()?),
                 "camera" => request.camera = Some(pose(value)?),
                 "focus" => request.focus = Some((!value.is_null()).then(text).transpose()?),
@@ -316,7 +318,7 @@ pub(super) fn plain(words: &[String]) -> Result<Value, Error> {
                 serde_json::from_str(value).map_err(|error| usage(error.to_string()))?
             }
             "at" | "loop" | "once" | "quality" | "resolution" | "scale" | "view" | "camera"
-            | "focus" | "note" => Value::String(value.clone()),
+            | "focus" | "note" | "visible" => Value::String(value.clone()),
             _ => return Err(usage(format!("unknown flag {flag}"))),
         };
         if fields.insert(name.into(), data).is_some() {
@@ -333,12 +335,21 @@ pub(super) fn tell(port: u16, raw: &str) -> Result<Value, Error> {
     if raw.len() >= LIMIT {
         return Err(usage("--tell takes at most 4095 bytes"));
     }
-    Request::parse(raw.as_bytes())?;
+    let request = Request::parse(raw.as_bytes())?;
     // Send compact JSON so pretty-printed shell arguments are a single wire line.
     let payload: Value = serde_json::from_str(raw).map_err(|error| usage(error.to_string()))?;
     let connect = || -> std::io::Result<String> {
         let mut stream = TcpStream::connect_timeout(&address(port).into(), TIMEOUT)?;
-        stream.set_read_timeout(Some(TIMEOUT))?;
+        let budget = if payload.as_object().is_some_and(|fields| fields.is_empty()) {
+            TIMEOUT
+        } else {
+            let flight = match request.camera {
+                Some(CameraRequest::Pose(_, duration)) => duration,
+                _ => Duration::ZERO,
+            };
+            flight + Duration::from_secs(30)
+        };
+        stream.set_read_timeout(Some(budget))?;
         stream.set_write_timeout(Some(TIMEOUT))?;
         writeln!(stream, "{payload}")?;
         let mut answer = String::new();

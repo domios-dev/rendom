@@ -1,9 +1,11 @@
 use rendom_sheet::canvas::Canvas;
-use std::sync::OnceLock;
+use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock};
 
 pub(super) struct Icon {
     svg: &'static str,
     geometry: OnceLock<Geometry>,
+    bitmaps: Mutex<BTreeMap<i32, Box<[u8]>>>,
 }
 
 macro_rules! icon {
@@ -11,6 +13,7 @@ macro_rules! icon {
         pub(super) static $name: Icon = Icon {
             svg: include_str!(concat!("icons/", $file, ".svg")),
             geometry: OnceLock::new(),
+            bitmaps: Mutex::new(BTreeMap::new()),
         };
     };
 }
@@ -36,9 +39,21 @@ struct Geometry {
 
 impl Icon {
     pub fn paint(&self, canvas: &mut Canvas, x: i32, y: i32, size: i32, colour: [u8; 3]) {
+        let mut bitmaps = self.bitmaps.lock().expect("play icon cache");
+        let bitmap = bitmaps.entry(size).or_insert_with(|| self.rasterize(size));
+        for (index, &opacity) in bitmap.iter().enumerate() {
+            if opacity != 0 {
+                let (dx, dy) = (index as i32 % size, index as i32 / size);
+                canvas.blend_pixel(x + dx - size / 2, y + dy - size / 2, colour, opacity);
+            }
+        }
+    }
+
+    fn rasterize(&self, size: i32) -> Box<[u8]> {
         let geometry = self.geometry.get_or_init(|| Geometry::svg(self.svg));
         const GRID: i32 = 4;
         let spacing = 16.0 / (size * GRID) as f32;
+        let mut bitmap = Vec::with_capacity((size * size) as usize);
         for row in 0..size {
             for col in 0..size {
                 let mut covered = 0;
@@ -51,12 +66,10 @@ impl Icon {
                         covered += i32::from(geometry.contains(p));
                     }
                 }
-                if covered > 0 {
-                    let alpha = (covered * 255 / (GRID * GRID)) as u8;
-                    canvas.blend_pixel(x + col - size / 2, y + row - size / 2, colour, alpha);
-                }
+                bitmap.push((covered * 255 / (GRID * GRID)) as u8);
             }
         }
+        bitmap.into_boxed_slice()
     }
 }
 
