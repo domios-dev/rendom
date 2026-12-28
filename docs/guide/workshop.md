@@ -1,6 +1,6 @@
 # Model Workshop
 
-Build light, bevelled multi-part models from primitives, simplify baked skins, and check closedness, stars and UVs.
+Build light, bevelled multi-part models from primitives (including panelled ball, fluted shaft, acanthus leaf, and bas-relief), simplify baked skins, and check closedness, stars and UVs.
 
 ## Example
 
@@ -17,13 +17,24 @@ rendom model check stool.glb --size 1024
 
 ## Five values
 
-- `model make` and `model part add`: build closed star-free parts (`board`, `post`, `cone`, `turned`, `swept`, `plate`, `frame`, `roof`, `knob`, `hewn`).
+- `model make` / `model part add`: build bevelled star-free parts (`board`, `post`, `turned`, `swept`, `ball`, `fluted_shaft`, `leaf`, `volute`, `relief`, `mesh`).
+- Hard shapes in JSON: `ball` (panelled football), `fluted_shaft` (entasis + flutes), `leaf` and `volute` (with `repeat: ring`), `mesh` (imported GLB).
+- `model relief`: turn `--models`, 16-bit `--height`, or `--from-normal` into a silhouette-aligned bas-relief on a `plate`, `cylinder`, or `mesh`.
 - Bevels and wear: round every hard edge (`--bevel 3-6mm` wood, `8-20mm` stone, `1-3` segments) and add seeded `--wear` chips.
-- `model fit`: bake named distance functions from one `.slang` file alone and fit clean primitives to each part.
-- `model light` and `model regions`: simplify single-skin organic forms by `--triangles` or `--error` with six-view silhouette checks.
 - `model check`: reports triangles, per-part closedness, stars, razor edges, coplanar face fights, UV overlap and texel density.
 
-Pass `--slang FILE.slang` to `model make` to emit the matching formula with board-aligned wood grain or warped stone noise (`rendom guide textures`).
+```text hard_parts.json
+{"name":"demo","uv_size":512,"parts":[
+ {"name":"b","primitive":{"kind":"ball","radius_m":0.11,"subdivisions":2},"at_m":[-0.4,0,0.11]},
+ {"name":"s","primitive":{"kind":"fluted_shaft","bottom_radius_m":0.15,"top_radius_m":0.13,"height_m":1.0}},
+ {"name":"l","primitive":{"kind":"leaf","height_m":0.2,"width_m":0.1},"repeat":{"kind":"ring","count":6,"radius_m":0.1}}
+]}
+```
+
+```sh
+rendom model make hard_parts.json --out hard.glb
+rendom model relief --models hard.glb --height-size 64x32 --height-out f.png --map-size 256 --out p.glb
+```
 
 ## Picture
 

@@ -143,6 +143,12 @@
     "height": 275,
     "width": 390
   },
+  "paint": {
+    "bytes": 54805,
+    "example_sha256": "11dcbd2985689886d547135691f9579f7d24e389441c366fb74fe0a3953f368a",
+    "height": 220,
+    "width": 240
+  },
   "parts": {
     "bytes": 47479,
     "example_sha256": "131d9b530e3fdf95cf17ddd15bbaff370c94a4db7a1ff96621dd210340b9f20c",
@@ -178,6 +184,12 @@
     "example_sha256": "b6bb067ec811358b604010251cf3db7f226e164ffd0198a3263dbd849896b78e",
     "height": 295,
     "width": 166
+  },
+  "rig": {
+    "bytes": 52641,
+    "example_sha256": "1f8946bf8c68d8dba49ea2c51064746f065ad92582deef0e48bdb78b0871c0d1",
+    "height": 221,
+    "width": 332
   },
   "rim": {
     "bytes": 60629,

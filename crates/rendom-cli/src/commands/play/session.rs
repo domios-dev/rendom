@@ -175,7 +175,7 @@ pub(super) fn tell_position(
     cache: &Prefetch,
     chosen: Option<&str>,
     selected_key: Option<usize>,
-    history: &History,
+    owner: &super::super::together::OwnerView,
 ) -> Value {
     let frame = displayed.picture.job.frame;
     let lens = displayed
@@ -268,7 +268,17 @@ pub(super) fn tell_position(
             },
         },
         "edits": {
-            "dirty": history.dirty(),
+            "dirty": owner.dirty,
+            "saving": owner.saving,
+            "can_undo": owner.can_undo,
+            "can_redo": owner.can_redo,
+            "author": owner.author,
+            "base_rev": owner.base_rev,
+            "rev": owner.rev,
+            "steps": owner.steps_len,
+            "superseded": owner.superseded,
+            "kept_removed": owner.kept_removed,
+            "legacy_notice": owner.legacy_notice.as_ref().map(|n| &n.message),
             "not_applied": scene.missing_edits,
             "hidden": scene
                 .source

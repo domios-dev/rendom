@@ -267,6 +267,7 @@ fn build_skeleton_from_nodes(nodes: Vec<BoneNode>, clips: Vec<Clip>) -> Skeleton
         rest_normals: Vec::new(),
         weights: Vec::new(),
         clips,
+        skin_mode: Default::default(),
     };
     let rest_w = skel.node_worlds_with_ik(None, 0.0, true, &[]);
     skel.joints = nodes

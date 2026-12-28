@@ -160,6 +160,7 @@ pub(super) fn ease_name(ease: Ease) -> &'static str {
 }
 
 /// Each committed drag is one undo item. The persisted revision is independent of undo and redo.
+#[allow(dead_code)]
 #[derive(Clone, Default)]
 pub(super) struct History {
     pub current: Commands,
@@ -168,6 +169,7 @@ pub(super) struct History {
     redo: Vec<Commands>,
 }
 
+#[allow(dead_code)]
 impl History {
     pub fn new(current: Commands) -> Self {
         Self {
@@ -245,12 +247,14 @@ fn bad_sidecar(path: &Path, error: impl std::fmt::Display) -> Error {
     )
 }
 
+#[allow(dead_code)]
 fn sidecar_path(scene: &Path) -> PathBuf {
     let stem = scene.file_stem().unwrap_or_default().to_string_lossy();
     let name = stem.strip_suffix(".scene").unwrap_or(&stem);
     scene.with_file_name(format!("{name}.edits.json"))
 }
 
+#[allow(dead_code)]
 pub(super) fn open(scene: &Path) -> Result<Commands, Error> {
     let path = sidecar_path(scene);
     let text = match std::fs::read_to_string(&path) {
@@ -453,59 +457,6 @@ fn camera_key_shot<'a>(path: &'a str, value: &Value) -> Option<&'a str> {
         _ => false,
     };
     ok.then_some(shot)
-}
-
-/// Checks whether `shot_name`'s camera in the raw scene JSON is directly editable (array of keys or
-/// explicit static camera) and returns `Some(key_index)` for keyed arrays or `None` for static object.
-pub(super) fn shot_camera_slot(
-    scene_path: &Path,
-    shot_name: &str,
-    key_index: usize,
-) -> Result<Option<usize>, Error> {
-    let text =
-        std::fs::read_to_string(scene_path).map_err(|error| bad_sidecar(scene_path, error))?;
-    let source: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
-        .map_err(|error| bad_sidecar(scene_path, error))?;
-    let shot = source
-        .get("shots")
-        .and_then(Value::as_array)
-        .and_then(|shots| {
-            shots
-                .iter()
-                .find(|s| s.get("name").and_then(Value::as_str) == Some(shot_name))
-        })
-        .ok_or_else(|| refused(format!("No shot named {shot_name}")))?;
-    match shot.get("camera") {
-        Some(Value::Array(keys)) => {
-            if key_index >= keys.len() {
-                return Err(refused(format!(
-                    "Shot {shot_name} has no camera key {key_index}"
-                )));
-            }
-            if keys[key_index].get("want").is_some() {
-                return Err(refused(
-                    "This camera key is solved from want; author pos and target to edit it",
-                ));
-            }
-            Ok(Some(key_index))
-        }
-        Some(Value::Object(obj)) => {
-            if obj.contains_key("want") {
-                return Err(refused(
-                    "This shot camera is solved from want; author camera keys to edit its path",
-                ));
-            }
-            if key_index != 0 {
-                return Err(refused(format!(
-                    "Shot {shot_name} has only one camera key"
-                )));
-            }
-            Ok(None)
-        }
-        _ => Err(refused(format!(
-            "Shot {shot_name} has no editable camera keys"
-        ))),
-    }
 }
 
 /// Sets or updates an object keyframe at `at_tick`. If the object has no keys yet and

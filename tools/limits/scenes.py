@@ -780,8 +780,8 @@ def build_part_b_scene(slug: str, out_dir: str, frame: list[int] | None = None) 
         sc["looks"]["sign_glow"] = {"kind": "material.plain", "values": {"colour": [0.95, 0.92, 0.80], "roughness": 0.4, "glow": [1.8, 1.6, 1.2]}}
         sc["objects"].append({"name": "back_board", "class": "wall", "size": [5.5, 0.25, 2.6], "at": [0, 0.6, 1.3], "look": "floor_mat"})
         extra_cli = [
-            ["scene", "letters", "add", "title_3d", "text=LIMITS\nTEST 2026", "height=0.62", "depth=0.14", "bevel=0.015", "on=floor", "yaw=-15", "look=obj_mat", "--by", "kelvin"],
-            ["scene", "letters", "add", "sign_flat", "text=SHARP TEXT", "height=0.35", "depth=0", "at=[0,0.42,2.05]", "look=sign_glow", "hangs=mounted on board", "--by", "kelvin"],
+            ["scene", "letters", "add", "title_3d", "text=LIMITS\nTEST 2026", "height=0.62", "depth=0.14", "bevel=0.015", "on=floor", "yaw=-15", "look=obj_mat", "--by", "anna"],
+            ["scene", "letters", "add", "sign_flat", "text=SHARP TEXT", "height=0.35", "depth=0", "at=[0,0.42,2.05]", "look=sign_glow", "hangs=mounted on board", "--by", "anna"],
         ]
 
     elif slug == "14_mblur_dof_thin":

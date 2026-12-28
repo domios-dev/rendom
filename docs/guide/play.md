@@ -32,8 +32,8 @@ rendom play --scene scene.json --at 15f --seconds 1
 “Zoom in on that moment” → `rendom play show --visible 14s..16s`\
 “Save this picture” → `rendom play picture --out seen.png`
 
-Click an object to pick it; 1 moves, 2 rotates around Z, 3 scales (Shift fine, Ctrl snap). Ctrl+Z undoes, Ctrl+Shift+Z redoes, Ctrl+S saves `NAME.edits.json` beside the scene (`rendom scene apply` applies it).
-Edit flags on `rendom play show`: `--choose NAME`, `--tool MODE`, `--move X,Y,Z`, `--turn DEG[:x|y|z]` (default `z`), `--size FACTOR[:AXIS]`, `--undo`, `--redo`, `--save`.
+Click an object to pick it; 1 moves, 2 rotates around Z, 3 scales (Shift fine, Ctrl snap). Unsaved steps auto-save to `NAME.edits.json` beside the scene for crash recovery; Ctrl+S writes a revision into the scene as author `owner` (merging per value with other authors) and removes the draft. Ctrl+Z undoes and Ctrl+Shift+Z redoes only this session's `owner` steps, one step at a time even across a save. If another author overwrites a value later, click **Mine again** (or run `rendom play show --mine-again`) to restore yours.
+Edit flags on `rendom play show`: `--choose NAME`, `--tool MODE`, `--move X,Y,Z`, `--turn DEG[:x|y|z]` (default `z`), `--size FACTOR[:AXIS]`, `--undo`, `--redo`, `--save`, `--mine-again [FIELD]`, `--apply-legacy`.
 Ctrl+C copies the camera; hover the paused ruler for a preview (`--cache stop|start`); match `--port` for another window; `--tell` takes JSON locally. Kept frames and cache limits: `rendom guide cache`.
 
 ## Picture
