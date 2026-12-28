@@ -340,7 +340,7 @@ fn crash_kill_by_exact_pid_25_rounds() {
     assert_eq!(rep2.drawn_by_this_worker, 0);
 }
 
-/// Lovelace requirement 1: Pipelined tickets (`Send`, default cap 3, dropped ticket returns frame,
+/// Requirement 1: Pipelined tickets (`Send`, default cap 3, dropped ticket returns frame,
 /// per-ticket heartbeat & hang detection, frame counts as done only on `finish()`).
 #[test]
 fn pipelined_tickets_cross_thread_drop_and_per_ticket_hang() {
@@ -453,7 +453,7 @@ fn pipelined_tickets_cross_thread_drop_and_per_ticket_hang() {
     assert!(q2.hang_events().iter().all(|h| h.frame != 2));
 }
 
-/// Lovelace requirement 1 test: A process killed with three tickets in hand gives back
+/// Requirement 1 test: A process killed with three tickets in hand gives back
 /// exactly those three frames.
 #[test]
 fn killed_process_with_three_tickets_gives_back_exactly_those_three() {
@@ -536,7 +536,7 @@ fn killed_process_with_three_tickets_gives_back_exactly_those_three() {
     assert_eq!(peer.recorded_frames().unwrap().len(), total_frames as usize);
 }
 
-/// Lovelace requirement 2: A recorded frame whose external output file was deleted
+/// Requirement 2: A recorded frame whose external output file was deleted
 /// counts as missing when opened with a verifier, the plan says why, and ONLY that frame is redrawn.
 #[test]
 fn deleted_output_file_redrawn_and_only_that_one() {
