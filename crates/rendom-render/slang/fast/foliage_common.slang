@@ -434,17 +434,18 @@ float3 folShade(
     float3 sun = normalize(L.sun_dir);
 
     // Direct sun: soften diffuse contrast when roughness is high (middle/far boughs & voxels)
-    // so stands of 100+ conifers read as velvety boreal canopy instead of high-contrast glitter!
+    // and keep sunlit warm foliage rich ochre/gold instead of clipping red-pink!
     float calm = saturate((roughness - 0.82) * 8.0);
-    float wrap_k = lerp(0.18 * translucency, 0.42, calm);
+    float wrap_k = lerp(0.22 * translucency, 0.44, calm);
     float wrap_nl = saturate((dot(n, sun) + wrap_k) / (1.0 + wrap_k));
-    wrap_nl = lerp(wrap_nl, lerp(0.24, 0.88, wrap_nl), calm * 0.65);
-    float3 direct = albedo * L.sun_colour * (L.sun_strength * wrap_nl * shadow_vis);
+    wrap_nl = lerp(wrap_nl, lerp(0.24, 0.84, wrap_nl), calm * 0.65);
+    float direct_scale = translucency > 0.01 ? 0.78 : 1.0;
+    float3 direct = albedo * L.sun_colour * (L.sun_strength * direct_scale * wrap_nl * shadow_vis);
 
     if (translucency > 0.01 && shadow_vis > 0.01)
     {
         float back = pow(saturate(dot(-view, sun)), 3.0) * 0.65 + 0.35 * saturate(-dot(normal, sun));
-        direct += albedo * float3(1.15, 1.12, 0.85) * L.sun_colour * (L.sun_strength * translucency * back * shadow_vis * lerp(0.55, 0.20, calm));
+        direct += albedo * float3(0.95, 0.96, 0.72) * L.sun_colour * (L.sun_strength * translucency * back * shadow_vis * lerp(0.28, 0.14, calm));
     }
 
     // Hemisphere sky ambient modulated by interior crown AO.

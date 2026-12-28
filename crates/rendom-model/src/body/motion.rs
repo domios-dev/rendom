@@ -439,59 +439,75 @@ fn build_sit_clip(body: &ResolvedBody, rig: &QuadrupedRig, spec: &MotionSpec) ->
     emit_clip(body, &spec.name, times, &frames)
 }
 
-/// Quadruped feline walk (`walk_in_place` or `walk_forward`):
-/// Exact 4-beat lateral footfall order: Hind Left (0.00) -> Front Left (0.25) -> Hind Right (0.50) -> Front Right (0.75).
-/// Planted paws are locked to exact world contact positions via analytical IK (0.0 mm ground slide!).
+/// Quadruped walk (`walk_in_place` or `walk_forward`), driven either by default 4-beat lateral
+/// timing or by a `GaitTable` traced from a reference video ("gait from a video").
+/// Planted paws are locked to exact world contact positions via analytical IK (zero ground slide).
 fn build_walk_clip(
     body: &ResolvedBody,
     rig: &QuadrupedRig,
     spec: &MotionSpec,
     travel_forward: bool,
 ) -> Clip {
-    let cycle_s = 1.15f32;
+    let gait = spec.gait.as_ref();
+    let cycle_s = gait
+        .map(|g| g.cycle_s.max(0.25))
+        .unwrap_or(1.15f32);
     let cycles = if travel_forward { 2.0f32 } else { 1.0f32 };
     let duration = spec.duration_s.unwrap_or(cycle_s * cycles).max(0.4);
-    let stride = spec.stride_m.unwrap_or(0.22); // full stride length per cycle (metres)
-    let step_h = spec.step_height_m.unwrap_or(0.036);
-    let duty = 0.68f32; // 68% stance, 32% swing (realistic smooth stalking/walking cat!)
+    let stride = gait
+        .and_then(|g| g.stride_m)
+        .or(spec.stride_m)
+        .unwrap_or(0.22); // full stride length per cycle (metres)
+    let step_h = gait
+        .and_then(|g| g.step_height_m)
+        .or(spec.step_height_m)
+        .unwrap_or(0.036);
     let speed = stride / cycle_s; // m/s forward (-Y)
+
+    // Per-limb (touchdown phase [0,1), duty fraction [0.2, 0.95]) from `GaitTable` or 4-beat default.
+    let mut offsets_b = [0.00f32, 0.50f32];
+    let mut offsets_f = [0.25f32, 0.75f32];
+    let mut duty_b = [0.68f32, 0.68f32];
+    let mut duty_f = [0.68f32, 0.68f32];
+    if let Some(g) = gait {
+        for lg in &g.limbs {
+            let td = lg.touchdown.rem_euclid(1.0);
+            let du = lg.duty.clamp(0.25, 0.92);
+            match lg.paw.as_str() {
+                "paw_B_L" => { offsets_b[0] = td; duty_b[0] = du; }
+                "paw_B_R" => { offsets_b[1] = td; duty_b[1] = du; }
+                "paw_F_L" => { offsets_f[0] = td; duty_f[0] = du; }
+                "paw_F_R" => { offsets_f[1] = td; duty_f[1] = du; }
+                _ => {}
+            }
+        }
+    }
 
     let steps = (duration * FPS as f32).round() as usize;
     let mut times = Vec::with_capacity(steps + 1);
     let mut frames = Vec::with_capacity(steps + 1);
     let deg = f32::to_radians;
 
-    // Rest paw positions.
+    // Rest paw positions & shoulder height (used to scale subtle dynamics proportionally for cat vs hound).
     let rest_pf = [body.joints[rig.paw_f[0]].at, body.joints[rig.paw_f[1]].at];
     let rest_pb = [body.joints[rig.paw_b[0]].at, body.joints[rig.paw_b[1]].at];
+    let leg_scale = (body.joints[rig.sh[0]].at[2] / 0.24).clamp(0.75, 2.2);
 
-    // Exact lateral sequence phase offsets:
-    // BL = 0.00, FL = 0.25, BR = 0.50, FR = 0.75.
-    let offsets_b = [0.00f32, 0.50f32];
-    let offsets_f = [0.25f32, 0.75f32];
-
-    // Helper: compute exact world paw target `(target_pos, is_swing, swing_u)` for a limb at global time `t`.
-    // In `travel_forward`, the body moves at `-speed * t` along Y; during stance the paw stays FIXED in world Y!
-    // In `walk_in_place`, the body stays at Y=0 and the paw slides back at `+speed * dt` along Y (treadmill).
-    let eval_paw = |rest: Vec3, offset: f32, t: f32| -> (Vec3, f32, f32) {
+    // Helper: compute exact world paw target `(target_pos, is_swing, phase_u)` for a limb at time `t`.
+    let eval_paw = |rest: Vec3, offset: f32, duty: f32, t: f32| -> (Vec3, f32, f32) {
         let cycle_pos = t / cycle_s - offset;
         let k_step = cycle_pos.floor();
         let u = cycle_pos - k_step; // local phase in [0, 1)
         let body_y = if travel_forward { -speed * t } else { 0.0 };
 
-        // At local phase u = 0 (touchdown), paw lands forward of rest by +half_stance_span along -Y.
-        // At local phase u = duty (liftoff), paw is behind rest by -half_stance_span along -Y.
         let stance_span = stride * duty;
         if u < duty {
-            // STANCE PHASE:
+            // STANCE PHASE: world Y stays FIXED (0.0 mm slide!).
             let s = u / duty; // 0..1
             let y_world = if travel_forward {
-                // Constant world Y throughout the entire stance! Zero sliding!
-                // Mid-stance occurs at t_mid = (k_step + offset + 0.5 * duty) * cycle_s.
                 let t_mid = (k_step + offset + 0.5 * duty) * cycle_s;
                 rest[1] - speed * t_mid
             } else {
-                // In-place treadmill: linear backward sweep at exact walk speed.
                 rest[1] + (s - 0.5) * stance_span
             };
             ([rest[0], y_world, rest[2]], 0.0, s)
@@ -499,7 +515,7 @@ fn build_walk_clip(
             // SWING PHASE: smooth lift from liftoff position to next touchdown position.
             let sw = (u - duty) / (1.0 - duty); // 0..1
             let smooth_sw = sw * sw * (3.0 - 2.0 * sw);
-            let lift = (std::f32::consts::PI * sw).sin().powf(1.3) * step_h;
+            let lift = (std::f32::consts::PI * sw).sin().powf(1.15) * step_h;
             let y_world = if travel_forward {
                 let t_mid_prev = (k_step + offset + 0.5 * duty) * cycle_s;
                 let t_mid_next = (k_step + 1.0 + offset + 0.5 * duty) * cycle_s;
@@ -515,20 +531,41 @@ fn build_walk_clip(
         }
     };
 
+    // Stance-load helper: smooth bell in [0, 1] peaking at mid-stance for each limb.
+    let limb_load = |offset: f32, duty: f32, t: f32| -> f32 {
+        let u = (t / cycle_s - offset).rem_euclid(1.0);
+        if u < duty {
+            (std::f32::consts::PI * (u / duty)).sin().powi(2)
+        } else {
+            0.0
+        }
+    };
+
     for k in 0..=steps {
         let t = duration * (k as f32 / steps as f32);
         let omega = 2.0 * std::f32::consts::PI * (t / cycle_s);
         let body_y = if travel_forward { -speed * t } else { 0.0 };
 
+        let load_bl = limb_load(offsets_b[0], duty_b[0], t);
+        let load_br = limb_load(offsets_b[1], duty_b[1], t);
+        let load_fl = limb_load(offsets_f[0], duty_f[0], t);
+        let load_fr = limb_load(offsets_f[1], duty_f[1], t);
+
+        let hind_load = (load_bl + load_br).clamp(0.0, 1.5);
+        let front_load = (load_fl + load_fr).clamp(0.0, 1.5);
+        let hind_diff = load_bl - load_br;   // + when left hind carries weight
+        let front_diff = load_fl - load_fr;  // + when left front carries weight
+
         let mut pose = PoseState::rest(body);
 
-        // Pelvis travel, natural feline stalking walk crouch (-18 mm so all 4 limbs stay comfortably
-        // within IK reach with natural bend and 0.0 mm paw lift), 2x rhythm, lateral shift, and hip roll.
-        let bob = -0.018 + 0.004 * (2.0 * omega - 0.4).sin();
-        let sway_x = 0.0055 * (omega + 0.35).sin();
-        let pelvis_roll = deg(3.0) * (omega).sin();
-        let pelvis_yaw = deg(3.5) * (omega + 0.5).cos();
-        let pelvis_pitch = deg(1.0) * (2.0 * omega).cos();
+        // Pelvis travel, natural crouch so legs reach cleanly without popping, vertical give with
+        // hind loading, weight-shift sway over the supporting side, and hip roll/yaw.
+        let crouch = -0.018 * leg_scale.min(1.35);
+        let bob = crouch + 0.0075 * leg_scale * (hind_load - 0.65);
+        let sway_x = 0.0085 * leg_scale * (0.6 * hind_diff + 0.4 * front_diff);
+        let pelvis_roll = deg(4.2) * hind_diff;
+        let pelvis_yaw = deg(4.8) * (0.7 * hind_diff - 0.3 * front_diff);
+        let pelvis_pitch = deg(2.2) * (hind_load - front_load);
 
         pose.local_t[rig.pelvis] = add(body.joints[rig.pelvis].at, [sway_x, body_y, bob]);
         pose.local_r[rig.pelvis] = quat_mul(
@@ -539,23 +576,28 @@ fn build_walk_clip(
             ),
         );
 
-        // Supple feline spine S-wave counter-rotating pelvis yaw & gentle pitch flex.
+        // Supple spine give: counter-rotating lateral S-wave + gentle vertical arch/dip.
         pose.local_r[rig.spine_mid] = quat_mul(
-            quat_axis_angle([0.0, 0.0, 1.0], -1.25 * pelvis_yaw),
-            quat_axis_angle([1.0, 0.0, 0.0], deg(1.2) * (2.0 * omega + 0.8).sin()),
+            quat_axis_angle([0.0, 0.0, 1.0], -1.25 * pelvis_yaw + deg(2.8) * front_diff),
+            quat_axis_angle([1.0, 0.0, 0.0], deg(2.4) * (front_load - hind_load)),
         );
         pose.local_r[rig.chest] = quat_mul(
-            quat_axis_angle([0.0, 0.0, 1.0], 0.55 * pelvis_yaw),
-            quat_axis_angle([0.0, 1.0, 0.0], -0.6 * pelvis_roll),
+            quat_axis_angle([0.0, 0.0, 1.0], 0.55 * pelvis_yaw - deg(2.0) * front_diff),
+            quat_mul(
+                quat_axis_angle([0.0, 1.0, 0.0], -0.65 * pelvis_roll + deg(2.5) * front_diff),
+                quat_axis_angle([1.0, 0.0, 0.0], deg(-1.8) * (front_load - 0.65)),
+            ),
         );
 
-        // Signature feline scapula piston motion: rises cleanly at mid-stance.
+        // Scapula (shoulder blade) rise & fall: visibly pistons upward at mid-stance as each
+        // foreleg bears weight and drops forward/down during swing!
         for s in 0..2 {
             let ph = (t / cycle_s - offsets_f[s]).rem_euclid(1.0);
-            let scap_lift = if ph < duty {
-                0.0055 * (std::f32::consts::PI * (ph / duty)).sin().powi(2)
+            let du = duty_f[s];
+            let scap_lift = if ph < du {
+                0.011 * leg_scale * (std::f32::consts::PI * (ph / du)).sin().powf(1.4)
             } else {
-                -0.0025 * (std::f32::consts::PI * ((ph - duty) / (1.0 - duty))).sin()
+                -0.005 * leg_scale * (std::f32::consts::PI * ((ph - du) / (1.0 - du))).sin()
             };
             pose.local_t[rig.scap[s]] = add(
                 sub(body.joints[rig.scap[s]].at, body.joints[rig.chest].at),
@@ -563,23 +605,37 @@ fn build_walk_clip(
             );
             pose.local_r[rig.scap[s]] = quat_axis_angle(
                 [1.0, 0.0, 0.0],
-                deg(7.0) * (2.0 * std::f32::consts::PI * ph).cos(),
+                deg(10.5) * (2.0 * std::f32::consts::PI * ph).cos(),
             );
         }
 
-        // Head stabilization (predator gaze stays remarkably level and steady while walking).
-        pose.local_r[rig.neck_base] = quat_axis_angle([1.0, 0.0, 0.0], -0.7 * pelvis_pitch);
-        pose.local_r[rig.neck_mid] = quat_axis_angle([0.0, 0.0, 1.0], -0.35 * pelvis_yaw);
-        pose.local_r[rig.head] = quat_axis_angle([1.0, 0.0, 0.0], deg(-2.0) * (2.0 * omega).sin());
+        // Natural head & neck nod synchronized with front footfalls (dips gently as a foreleg
+        // loads weight, lifts as it swings, with relaxed forward carriage when using a gait table).
+        let walk_neck_lean = if gait.is_some() { deg(-12.0) } else { 0.0 };
+        let head_counter = if gait.is_some() { deg(9.0) } else { 0.0 };
+        let front_nod = (front_load - 0.65).clamp(-0.7, 0.7);
+        pose.local_r[rig.neck_base] = quat_mul(
+            quat_axis_angle([1.0, 0.0, 0.0], walk_neck_lean - 0.6 * pelvis_pitch + deg(-4.5) * front_nod),
+            quat_axis_angle([0.0, 0.0, 1.0], deg(-2.4) * front_diff),
+        );
+        pose.local_r[rig.neck_mid] = quat_mul(
+            quat_axis_angle([1.0, 0.0, 0.0], deg(-2.5) * front_nod),
+            quat_axis_angle([0.0, 0.0, 1.0], -0.35 * pelvis_yaw),
+        );
+        pose.local_r[rig.head] = quat_axis_angle(
+            [1.0, 0.0, 0.0],
+            head_counter + deg(3.8) * front_nod,
+        );
 
         // Solve all 4 legs via analytical IK to their exact planted/swung world paw targets!
-        // Front stance is centered 18 mm forward of rest paw so the wrist sweeps symmetrically beneath
-        // the shoulder without over-extending at late-stance push-off (0.0 mm lift, 0.0 mm slide).
         for s in 0..2 {
-            let pf_base = [rest_pf[s][0], rest_pf[s][1] - 0.018, rest_pf[s][2]];
-            let (pf, is_sw, sw) = eval_paw(pf_base, offsets_f[s], t);
+            let pf_base = [rest_pf[s][0], rest_pf[s][1] - 0.018 * leg_scale.min(1.3), rest_pf[s][2]];
+            let (pf, is_sw, sw) = eval_paw(pf_base, offsets_f[s], duty_f[s], t);
+            // Fold the front paw crisply backward at the wrist (carpus) during lift/mid-swing,
+            // then unfurl straight forward before touchdown (matching real canine gait!).
             let paw_curl = if is_sw > 0.5 {
-                deg(26.0) * (std::f32::consts::PI * sw).sin()
+                let fold = (std::f32::consts::PI * sw).sin().powf(0.85) * (1.0 - 0.55 * sw * sw);
+                deg(52.0) * fold
             } else {
                 0.0
             };
@@ -595,12 +651,11 @@ fn build_walk_clip(
             );
         }
         for s in 0..2 {
-            let (pb, is_sw, sw) = eval_paw(rest_pb[s], offsets_b[s], t);
-            // Natural ankle pitch: slight lean during stance push-off, neat tuck during swing.
+            let (pb, is_sw, sw) = eval_paw(rest_pb[s], offsets_b[s], duty_b[s], t);
             let hock_pitch = if is_sw > 0.5 {
-                deg(22.0) * (std::f32::consts::PI * sw).sin()
+                deg(28.0) * (std::f32::consts::PI * sw).sin()
             } else {
-                deg(-10.0) * (sw - 0.5)
+                deg(-12.0) * (sw - 0.5)
             };
             solve_hindleg(
                 &mut pose,
@@ -614,13 +669,15 @@ fn build_walk_clip(
             );
         }
 
-        // Fluid traveling wave along tail for natural balance.
+        // Fluid traveling wave along tail with clear inertial lag behind pelvis motion.
         let scale_t = 5.0 / rig.tail.len().max(1) as f32;
+        let tail_base_drop = if gait.is_some() { deg(-18.0) } else { 0.0 };
         for (ti, &jidx) in rig.tail.iter().enumerate() {
-            let lag = ti as f32 * 0.42;
-            let amp = (5.5 + ti as f32 * 2.8) * scale_t;
+            let lag = 0.45 + ti as f32 * 0.55;
+            let amp = (6.5 + ti as f32 * 3.4) * scale_t;
             let yaw = deg(amp) * (omega - lag).sin();
-            let pitch = deg((2.8 + ti as f32 * 1.1) * scale_t) * (2.0 * omega - lag).cos();
+            let pitch = (if ti == 0 { tail_base_drop } else { 0.0 })
+                + deg((3.6 + ti as f32 * 1.4) * scale_t) * (2.0 * omega - lag).cos();
             pose.local_r[jidx] = quat_mul(
                 quat_axis_angle([0.0, 0.0, 1.0], yaw),
                 quat_axis_angle([1.0, 0.0, 0.0], pitch),

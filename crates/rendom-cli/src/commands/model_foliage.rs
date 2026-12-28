@@ -16,8 +16,8 @@ type Answer = Result<(Value, Vec<String>), Error>;
 pub const COMMANDS: &[Command] = &[Command {
     path: &["model", "foliage"],
     topic: "foliage",
-    summary: "Build a plant wind map (from bones or centre-lines) and middle/far voxel or impostor LODs in one GLB.",
-    usage: "rendom model foliage IN.glb --out OUT.glb [--kind tree|shrub|grass|fern|moss|lichen|hedge] [--wood NAME] [--stiffness F] [--trunk-stiffness F] [--bough-stiffness F] [--twig-stiffness F] [--damping F] [--flutter-hz F] [--tear-speed M_S] [--pale-underside F] [--voxel-grid N] [--middle-ratio F] [--no-middle] [--no-voxels] [--impostor] [--impostor-grid N] [--impostor-tile N] [--rebuild-wind]",
+    summary: "Bake wind map and voxel LODs into a plant GLB.",
+    usage: "rendom model foliage IN.glb --out OUT.glb [--kind KIND] [--wood NAME] [--stiffness F] [--trunk-stiffness F] [--bough-stiffness F] [--twig-stiffness F] [--damping F] [--flutter-hz F] [--voxel-grid N] [--middle-ratio F] [--impostor]",
     args: &[
         Arg {
             name: "<input>",

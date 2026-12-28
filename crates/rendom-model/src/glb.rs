@@ -107,6 +107,7 @@ pub fn write(path: &Path, mesh: &Mesh) -> Result<(), Error> {
         if let Some(cutoff) = own.cut {
             material["alphaMode"] = json!("MASK");
             material["alphaCutoff"] = json!(cutoff);
+            material["doubleSided"] = json!(true);
         }
         material
     }).collect();

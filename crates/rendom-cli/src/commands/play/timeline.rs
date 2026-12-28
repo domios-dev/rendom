@@ -638,7 +638,7 @@ pub(super) enum SupersededAction {
     Dismiss,
 }
 
-/// Persistent 30px bottom-left bar (Iris's Play dock tokens, panel id 18) shown whenever another
+/// Persistent 30px bottom-left bar (the dock tokens of the play window, panel id 18) shown whenever another
 /// author's later write superseded an owner value, staying visible until answered.
 #[derive(Clone, Copy)]
 pub(super) struct SupersededBar {

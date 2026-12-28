@@ -305,8 +305,117 @@ fn enforce_rigid_foliage_cards(mesh: &Mesh, foliage: &mut Foliage) {
     if n == 0 || foliage.corners.len() != n {
         return;
     }
-    // Skip for grass/fern blades rooted directly at ground (they bend smoothly along their stalk).
+    // For grass/fern tufts rooted at ground: give each connected blade/frond island its own
+    // WindBranch along its actual 3D root->tip axis (zero cross-root or wide-frond stretching in storm!).
     if foliage.species.kind.brushes() {
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for &[a, b, c] in &mesh.triangles {
+            let (ia, ib, ic) = (a as usize, b as usize, c as usize);
+            if ia < n && ib < n && ic < n {
+                adj[ia].push(ib);
+                adj[ia].push(ic);
+                adj[ib].push(ia);
+                adj[ib].push(ic);
+                adj[ic].push(ia);
+                adj[ic].push(ib);
+            }
+        }
+        let mut vis = vec![false; n];
+        let mut q = VecDeque::new();
+        let mut blade = Vec::new();
+        foliage.branches.clear();
+        let mut blade_id = 0u32;
+        for s in 0..n {
+            if vis[s] {
+                continue;
+            }
+            vis[s] = true;
+            q.push_back(s);
+            blade.clear();
+            while let Some(u) = q.pop_front() {
+                blade.push(u);
+                for &v in &adj[u] {
+                    if !vis[v] {
+                        vis[v] = true;
+                        q.push_back(v);
+                    }
+                }
+            }
+            blade_id += 1;
+            let z_lo = blade
+                .iter()
+                .map(|&i| mesh.corners[i].place[2])
+                .fold(f32::INFINITY, f32::min);
+            let z_hi = blade
+                .iter()
+                .map(|&i| mesh.corners[i].place[2])
+                .fold(f32::NEG_INFINITY, f32::max);
+            let blade_h = (z_hi - z_lo).max(0.05);
+            let mut r_sum = [0.0f32; 3];
+            let mut r_cnt = 0usize;
+            for &i in &blade {
+                if mesh.corners[i].place[2] <= z_lo + 0.04 * blade_h + 0.015 {
+                    r_sum = add(r_sum, mesh.corners[i].place);
+                    r_cnt += 1;
+                }
+            }
+            let blade_root = if r_cnt > 0 {
+                scale(r_sum, 1.0 / r_cnt as f32)
+            } else {
+                mesh.corners[blade[0]].place
+            };
+            // True 3D blade/frond tip = vertex farthest from blade_root!
+            let mut tip_pos = blade_root;
+            let mut max_d2 = 0.0f32;
+            for &i in &blade {
+                let d = sub(mesh.corners[i].place, blade_root);
+                let d2 = dot(d, d);
+                if d2 > max_d2 {
+                    max_d2 = d2;
+                    tip_pos = mesh.corners[i].place;
+                }
+            }
+            let blade_len = max_d2.sqrt().max(0.05);
+            let axis = scale(sub(tip_pos, blade_root), 1.0 / blade_len);
+            let mut r_max = 0.015f32;
+            for &i in &blade {
+                let rel = sub(mesh.corners[i].place, blade_root);
+                let proj = dot(rel, axis).clamp(0.0, blade_len);
+                let perp = sub(rel, scale(axis, proj));
+                r_max = r_max.max(dot(perp, perp).sqrt());
+            }
+            let b_phase = hash_unit(blade_id.wrapping_mul(0x9e37_79b9));
+            let bi = if foliage.branches.len() < 512 {
+                let idx = foliage.branches.len();
+                foliage.branches.push(WindBranch {
+                    parent: -1,
+                    level: 1,
+                    role: WindRole::Sways,
+                    pivot: blade_root,
+                    tip: tip_pos,
+                    radius: r_max,
+                    stiffness: 0.45,
+                    damping: foliage.species.damping,
+                    phase: b_phase,
+                    drag: 1.0,
+                });
+                idx as u16
+            } else {
+                rendom_mesh::NO_BRANCH
+            };
+            for &i in &blade {
+                let rel = sub(mesh.corners[i].place, blade_root);
+                let along = (dot(rel, axis) / blade_len).clamp(0.0, 1.0);
+                let wc = &mut foliage.corners[i];
+                wc.branch_id = bi;
+                wc.level = 1;
+                wc.leaf_flutter = 0.0;
+                wc.branch_along = along;
+                wc.trunk_flex = along;
+                wc.phase = b_phase;
+                wc.pivot = blade_root;
+            }
+        }
         return;
     }
     let mut is_fol = vec![false; n];

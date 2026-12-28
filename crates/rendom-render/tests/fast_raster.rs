@@ -1162,3 +1162,824 @@ fn bench_fast_48f() {
     );
     GPU.check().unwrap();
 }
+
+/// Hardware-instanced `Build::Copies` of a multi-part `.glb` mesh (with rotation, scale, and lean)
+/// must render the actual mesh outline and per-part materials in `Way::Fast` — never bounding boxes —
+/// and match `Way::Full` (`final`) in silhouette and colour.
+#[test]
+fn instanced_mesh_copies_match_final_outline_and_materials() {
+    let dir = tempfile::tempdir().unwrap();
+    let glb = build_heavy_chamfered_pattern_glb(4, 4);
+    let digest = Digest::of(&glb);
+    let mesh_path = dir.path().join("pillar.glb");
+    std::fs::write(&mesh_path, &glb).unwrap();
+
+    // 4 copies with varied position, yaw, scale, and non-zero lean.
+    let table_json = json!({
+        "schema": "rendom.table/1",
+        "maker": {
+            "script": "test",
+            "parameters": {},
+            "digest": Digest::of(b"instanced_mesh_copies_test").to_string(),
+        },
+        "columns": {
+            "id": {"u32": [1, 2, 3, 4]},
+            "rest_place": {"vec3": [[-2.4, 0.0, 1.0], [-0.8, 0.4, 1.1], [0.9, -0.3, 0.9], [2.4, 0.2, 1.2]]},
+            "rest_turn": {"turn": [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.38268, 0.92388], [0.0, 0.0, 0.70711, 0.70711], [0.0, 0.0, 0.25882, 0.96593]]},
+            "scale": {"f32": [1.0, 1.15, 0.9, 1.2]},
+            "lean": {"vec3": [[0.14, 0.0, 0.0], [-0.12, 0.08, 0.0], [0.0, -0.15, 0.0], [0.10, 0.10, 0.0]]},
+        }
+    })
+    .to_string();
+    let table_digest = Digest::of(table_json.as_bytes());
+    std::fs::write(dir.path().join("pillars.json"), &table_json).unwrap();
+
+    let scene = json!({
+        "schema": "rendom.scene/1",
+        "name": "instanced_mesh_copies",
+        "frame": [320, 180],
+        "seed": 7,
+        "models": {
+            "pillar_model": [{
+                "name": "pillar_body",
+                "class": "free",
+                "size": [1.0, 1.0, 2.0],
+                "at": [0.0, 0.0, 0.0],
+                "build": {
+                    "kind": "mesh",
+                    "file": "pillar.glb",
+                    "digest": digest.to_string(),
+                }
+            }]
+        },
+        "objects": [
+            {"name": "ground", "class": "stage", "at": [0.0, 0.0, -0.5], "size": [30.0, 30.0, 1.0], "look": "earth"},
+            {
+                "name": "pillars",
+                "class": "free",
+                "size": [1.0, 1.0, 2.0],
+                "at": [0.0, 0.0, 0.0],
+                "look": "earth",
+                "build": {
+                    "kind": "copies",
+                    "of": ["pillar_model"],
+                    "table": {"file": "pillars.json", "digest": table_digest.to_string()},
+                }
+            }
+        ],
+        "looks": {
+            "earth": {"kind": "material.plain", "values": {"colour": [0.22, 0.20, 0.18], "roughness": 0.9}},
+            "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.65], "colour": [1.0, 0.95, 0.88], "strength": 2.4}},
+            "sky": {"kind": "light.sky", "values": {"low": [0.18, 0.24, 0.34], "high": [0.06, 0.12, 0.24], "fill": [0.04, 0.05, 0.07]}},
+            "finish": {"kind": "picture.finish", "values": {"still": 0, "focus": 0, "soften": 0, "grain": 0}}
+        },
+        "shots": [{"name": "main", "from": 0, "to": 1, "shutter": 0, "camera": [
+            {"at": 0, "pos": [0.0, -8.5, 2.1], "target": [0.0, 0.0, 1.1], "vfov": 32.0}
+        ]}]
+    });
+    let scene_path = dir.path().join("scene.json");
+    std::fs::write(&scene_path, scene.to_string()).unwrap();
+    let scene = Scene::load_file(&scene_path).unwrap();
+    let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+    let film = Film { scene: &scene, time: &time, folder: dir.path() };
+
+    let q_fast = Quality {
+        size: scene.frame,
+        ..Quality::named(Quality::FAST).unwrap()
+    };
+    let mut r_fast = Renderer::new(&GPU, film, &q_fast).unwrap();
+    r_fast.set_picture_out(rendom_render::PictureOut::Rgba8).unwrap();
+    let s_fast = r_fast.start(0).unwrap();
+    let mut fast_rgba = Vec::new();
+    r_fast.finish_rgba8(s_fast, &mut fast_rgba).unwrap();
+
+    let q_full = Quality {
+        size: scene.frame,
+        samples: 8,
+        ..Quality::named("final").unwrap()
+    };
+    let mut r_full = Renderer::new(&GPU, film, &q_full).unwrap();
+    r_full.set_picture_out(rendom_render::PictureOut::Rgba8).unwrap();
+    let s_full = r_full.start(0).unwrap();
+    let mut full_rgba = Vec::new();
+    r_full.finish_rgba8(s_full, &mut full_rgba).unwrap();
+
+    let n_px = (scene.frame[0] * scene.frame[1]) as usize;
+    let fast_stride = fast_rgba.len() / n_px;
+    let full_stride = full_rgba.len() / n_px;
+    let mut fast_rgb = Vec::with_capacity(n_px * 3);
+    let mut full_rgb = Vec::with_capacity(n_px * 3);
+    for i in 0..n_px {
+        fast_rgb.extend_from_slice(&fast_rgba[i * fast_stride..i * fast_stride + 3]);
+        full_rgb.extend_from_slice(&full_rgba[i * full_stride..i * full_stride + 3]);
+    }
+    // Check silhouette match on upper half (against sky on the same scanline, since sky has a vertical gradient):
+    let w = scene.frame[0] as usize;
+    let h = scene.frame[1] as usize;
+    let is_fg = |rgb: &[u8], x: usize, y: usize| -> bool {
+        let px = y * w + x;
+        let bg = y * w;
+        let dr = rgb[px * 3].abs_diff(rgb[bg * 3]);
+        let dg = rgb[px * 3 + 1].abs_diff(rgb[bg * 3 + 1]);
+        let db = rgb[px * 3 + 2].abs_diff(rgb[bg * 3 + 2]);
+        dr > 12 || dg > 12 || db > 12
+    };
+    let mut inter = 0usize;
+    let mut uni = 0usize;
+    let mut fg_fast = 0usize;
+    let mut fg_full = 0usize;
+    for y in 0..(h / 2) {
+        for x in 0..w {
+            let a = is_fg(&fast_rgb, x, y);
+            let b = is_fg(&full_rgb, x, y);
+            if a { fg_fast += 1; }
+            if b { fg_full += 1; }
+            if a && b {
+                inter += 1;
+            }
+            if a || b {
+                uni += 1;
+            }
+        }
+    }
+    let iou = inter as f64 / uni.max(1) as f64;
+    let (psnr, mae, _max_d) = rgb8_metrics(&fast_rgb, &full_rgb);
+    assert!(
+        uni > 500 && iou >= 0.94,
+        "instanced mesh copies silhouette mismatch vs final: IoU={iou:.4} (fg_fast={fg_fast}, fg_full={fg_full}, inter={inter}, union={uni}), MAE={mae:.2}/255, PSNR={psnr:.2} dB"
+    );
+    assert!(
+        mae <= 12.0,
+        "instanced mesh copies shading diverges from final: MAE={mae:.2}/255, PSNR={psnr:.2} dB, IoU={iou:.4}"
+    );
+    GPU.check().unwrap();
+}
+
+/// Builds a closed smooth-normal mesh from a grid or displaced sphere for shadow scale & terminator tests.
+fn pack_pos_norm_glb(positions: &[[f32; 3]], normals: &[[f32; 3]], indices: &[u32]) -> Vec<u8> {
+    let mut mn = [f32::INFINITY; 3];
+    let mut mx = [f32::NEG_INFINITY; 3];
+    for p in positions {
+        for k in 0..3 {
+            mn[k] = mn[k].min(p[k]);
+            mx[k] = mx[k].max(p[k]);
+        }
+    }
+    let pos_bytes: &[u8] = bytemuck::cast_slice(positions);
+    let nrm_bytes: &[u8] = bytemuck::cast_slice(normals);
+    let idx_bytes: &[u8] = bytemuck::cast_slice(indices);
+    let mut data = Vec::with_capacity(pos_bytes.len() + nrm_bytes.len() + idx_bytes.len());
+    data.extend_from_slice(pos_bytes);
+    let nrm_off = data.len();
+    data.extend_from_slice(nrm_bytes);
+    let idx_off = data.len();
+    data.extend_from_slice(idx_bytes);
+    let gltf = json!({
+        "asset": {"version": "2.0"},
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1}, "indices": 2}]}],
+        "buffers": [{"byteLength": data.len()}],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": pos_bytes.len()},
+            {"buffer": 0, "byteOffset": nrm_off, "byteLength": nrm_bytes.len()},
+            {"buffer": 0, "byteOffset": idx_off, "byteLength": idx_bytes.len()}
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": positions.len(), "type": "VEC3", "min": mn, "max": mx},
+            {"bufferView": 1, "componentType": 5126, "count": normals.len(), "type": "VEC3"},
+            {"bufferView": 2, "componentType": 5125, "count": indices.len(), "type": "SCALAR"}
+        ]
+    });
+    pack_glb(gltf, &data)
+}
+
+#[test]
+fn large_wavy_mesh_has_no_shadow_hatching_and_keeps_small_contact_shadow() {
+    let folder = tempfile::tempdir().unwrap();
+
+    // 1) 20 km wide wavy terrain mesh (128x128 quads = 32,768 tris -> Cluster-LOD active),
+    //    glTF Y-up (Y is height, X and -Z are horizontal).
+    let nx = 128usize;
+    let ny = 128usize;
+    let span = 20_000.0_f32;
+    let mut pos = Vec::with_capacity((nx + 1) * (ny + 1));
+    let mut nrm = Vec::with_capacity((nx + 1) * (ny + 1));
+    let mut idx = Vec::with_capacity(nx * ny * 6);
+    let height_fn = |x: f32, z: f32| -> (f32, f32, f32) {
+        let kx = std::f32::consts::TAU / 3200.0;
+        let kz = std::f32::consts::TAU / 4600.0;
+        let a1 = 180.0_f32;
+        let a2 = 75.0_f32;
+        let h = a1 * (kx * x).sin() * (0.6 * kz * z).cos() + a2 * (1.7 * kx * x + kz * z).sin();
+        let dhdx = a1 * kx * (kx * x).cos() * (0.6 * kz * z).cos()
+            + a2 * 1.7 * kx * (1.7 * kx * x + kz * z).cos();
+        let dhdz = -a1 * 0.6 * kz * (kx * x).sin() * (0.6 * kz * z).sin()
+            + a2 * kz * (1.7 * kx * x + kz * z).cos();
+        (h, dhdx, dhdz)
+    };
+    for j in 0..=ny {
+        let v = j as f32 / ny as f32 - 0.5;
+        let z = v * span;
+        for i in 0..=nx {
+            let u = i as f32 / nx as f32 - 0.5;
+            let x = u * span;
+            let (y, dhdx, dhdz) = height_fn(x, z);
+            let inv = (dhdx * dhdx + 1.0 + dhdz * dhdz).sqrt().recip();
+            pos.push([x, y, z]);
+            nrm.push([-dhdx * inv, inv, -dhdz * inv]);
+        }
+    }
+    let stride = (nx + 1) as u32;
+    for j in 0..ny as u32 {
+        for i in 0..nx as u32 {
+            let a = j * stride + i;
+            // Counter-clockwise in glTF Y-up (+X right, +Z toward viewer -> +Y up).
+            idx.extend_from_slice(&[a, a + stride + 1, a + 1, a, a + stride, a + stride + 1]);
+        }
+    }
+    let terrain_glb = pack_pos_norm_glb(&pos, &nrm, &idx);
+    std::fs::write(folder.path().join("terrain20k.glb"), &terrain_glb).unwrap();
+
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for p in &pos {
+        min_y = min_y.min(p[1]);
+        max_y = max_y.max(p[1]);
+    }
+    let h_span = (max_y - min_y).max(1.0);
+    let terrain_scene = json!({
+        "schema": "rendom.scene/1",
+        "name": "wavy20km",
+        "frame": [16, 9],
+        "seed": 11,
+        "looks": {
+            "clay": {"kind": "material.plain", "values": {"colour": [0.35, 0.35, 0.36], "roughness": 0.85}},
+            "sun": {"kind": "light.key", "values": {"direction": [-0.94, -0.18, 0.14], "colour": [1.0, 0.94, 0.85], "strength": 3.2, "size": 1.5}},
+            "sky": {"kind": "light.sky", "values": {"low": [0.16, 0.19, 0.24], "high": [0.05, 0.08, 0.14], "fill": [0.07, 0.09, 0.12]}},
+            "finish": {"kind": "picture.finish", "values": {"bounces": 1, "bloom": 0.0, "grain": 0.0}}
+        },
+        "objects": [
+            {
+                "name": "terrain",
+                "class": "free",
+                "size_reason": "20 km wavy landscape test",
+                "size": [span, span, h_span],
+                "at": [0.0, 6000.0, 0.5 * (min_y + max_y)],
+                "look": "clay",
+                "build": {"kind": "mesh", "file": "terrain20k.glb", "digest": Digest::of(&terrain_glb).to_string()}
+            }
+        ],
+        "shots": [{"name": "wide", "from": 0, "to": 1, "shutter": 0, "camera": [
+            {"at": 0, "pos": [-900.0, -3500.0, 340.0], "target": [200.0, 4500.0, 60.0], "vfov": 34.0}
+        ]}]
+    });
+    let scene = Scene::read("scene.json", &terrain_scene.to_string()).unwrap();
+    let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+    let film = Film { scene: &scene, time: &time, folder: folder.path() };
+    let quality = Quality { size: [640, 360], ..Quality::named(Quality::FAST).unwrap() };
+    let mut renderer = Renderer::new(&GPU, film, &quality).unwrap();
+    renderer.set_meshlet_lod(true);
+    let s_lod = renderer.start(0).unwrap();
+    let d_lod = renderer.finish(s_lod).unwrap();
+    renderer.set_meshlet_lod(false);
+    let s_nolod = renderer.start(0).unwrap();
+    let d_nolod = renderer.finish(s_nolod).unwrap();
+    GPU.check().unwrap();
+
+    // Verify LOD matches non-LOD cleanly (no dark LOD self-hit blotches at 20 km)
+    // and shadowed terrain pixels have no dark 4-pixel hatching spikes.
+    let px_lod = d_lod.picture.pixels().as_u8().unwrap();
+    let px_nolod = d_nolod.picture.pixels().as_u8().unwrap();
+    let (psnr, mae, _) = rgb8_metrics(px_nolod, px_lod);
+    assert!(
+        psnr >= 35.0 && mae < 1.5,
+        "20 km wavy terrain LOD vs non-LOD diverged (LOD self-hit blotches): PSNR={psnr:.2} dB, MAE={mae:.3}"
+    );
+    let w = 640usize;
+    let h = 360usize;
+    let luma = |buf: &[u8], x: usize, y: usize| -> i32 {
+        let i = 3 * (y * w + x);
+        (i32::from(buf[i]) + i32::from(buf[i + 1]) + i32::from(buf[i + 2])) / 3
+    };
+    let mut hatch_dips = 0usize;
+    let mut shaded_terrain = 0usize;
+    for y in (h / 2)..(h - 4) {
+        for x in 4..(w - 4) {
+            let c = luma(px_lod, x, y);
+            // Shadowed terrain band: darker than sunlit (~130+), brighter than black.
+            if c > 15 && c < 80 {
+                let u = luma(px_lod, x, y - 2);
+                let d = luma(px_lod, x, y + 2);
+                let l = luma(px_lod, x - 2, y);
+                let r = luma(px_lod, x + 2, y);
+                // Only inspect interior shadow (skip real sunlit ridge boundaries).
+                if u < 85 && d < 85 && l < 85 && r < 85 {
+                    shaded_terrain += 1;
+                    let nbr = (u + d + l + r) / 4;
+                    if nbr - c >= 8 {
+                        hatch_dips += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(shaded_terrain > 2000, "expected shadowed terrain pixels, got {shaded_terrain}");
+    let dip_ratio = hatch_dips as f64 / shaded_terrain as f64;
+    assert!(
+        dip_ratio < 0.005,
+        "20 km wavy terrain shows shadow hatching: {hatch_dips}/{shaded_terrain} ({:.2}%)",
+        dip_ratio * 100.0
+    );
+
+    // 2) Small object (12 cm block) resting on flat ground: contact shadow at its foot must stay dark.
+    let contact_scene = json!({
+        "schema": "rendom.scene/1",
+        "name": "small_contact",
+        "frame": [16, 9],
+        "seed": 3,
+        "looks": {
+            "ground_mat": {"kind": "material.plain", "values": {"colour": [0.55, 0.55, 0.55], "roughness": 0.85}},
+            "pebble_mat": {"kind": "material.plain", "values": {"colour": [0.40, 0.32, 0.26], "roughness": 0.7}},
+            "sun": {"kind": "light.key", "values": {"direction": [-0.75, -0.35, 0.56], "colour": [1.0, 0.96, 0.90], "strength": 3.0, "size": 1.5}},
+            "sky": {"kind": "light.sky", "values": {"low": [0.04, 0.05, 0.07], "high": [0.02, 0.03, 0.05], "fill": [0.02, 0.02, 0.03]}},
+            "finish": {"kind": "picture.finish", "values": {"bounces": 1, "bloom": 0.0, "grain": 0.0}}
+        },
+        "objects": [
+            {"name": "ground", "class": "stage", "size": [10.0, 10.0, 0.2], "at": [0.0, 0.0, -0.1], "look": "ground_mat"},
+            {"name": "pebble", "class": "free", "size_reason": "small contact shadow test", "size": [0.12, 0.12, 0.12], "at": [0.0, 0.0, 0.06], "look": "pebble_mat"}
+        ],
+        "shots": [{"name": "close", "from": 0, "to": 1, "shutter": 0, "camera": [
+            {"at": 0, "pos": [0.0, -0.85, 0.35], "target": [0.04, 0.0, 0.04], "vfov": 30.0}
+        ]}]
+    });
+    let cscene = Scene::read("contact.json", &contact_scene.to_string()).unwrap();
+    let cfilm = Film { scene: &cscene, time: &time, folder: folder.path() };
+    let cq = Quality {
+        size: [320, 180],
+        file: FileFormat::Png16Small,
+        ..Quality::named(Quality::FAST).unwrap()
+    };
+    let mut crenderer = Renderer::new(&GPU, cfilm, &cq).unwrap();
+    let cs = crenderer.start(0).unwrap();
+    let cd = crenderer.finish(cs).unwrap();
+    GPU.check().unwrap();
+    let cf = cd.picture.pixels().as_f32().unwrap();
+    let cids = cd
+        .frame
+        .layers()
+        .iter()
+        .find(|l| l.name() == "ids")
+        .unwrap()
+        .image()
+        .pixels()
+        .as_u32()
+        .unwrap();
+    let ground_id = cscene.objects.iter().find(|o| o.name.as_str() == "ground").unwrap().id().0;
+    let pebble_id = cscene.objects.iter().find(|o| o.name.as_str() == "pebble").unwrap().id().0;
+    // Find rightmost pebble pixel near the foot and inspect ground pixels 1..6 px to its right (shadow side).
+    let cw = 320usize;
+    let mut foot_shadow = Vec::new();
+    let mut sunlit_ground = Vec::new();
+    for y in 95..145 {
+        let mut right_pebble: Option<usize> = None;
+        for x in 100..220 {
+            if cids[2 * (y * cw + x)] == pebble_id {
+                right_pebble = Some(x);
+            }
+        }
+        if let Some(rx) = right_pebble {
+            for dx in 2..=6 {
+                let gx = rx + dx;
+                if gx < cw && cids[2 * (y * cw + gx)] == ground_id {
+                    let lum = cf[3 * (y * cw + gx)];
+                    foot_shadow.push(lum);
+                }
+            }
+        }
+        for x in 20..70 {
+            if cids[2 * (y * cw + x)] == ground_id {
+                sunlit_ground.push(cf[3 * (y * cw + x)]);
+            }
+        }
+    }
+    assert!(foot_shadow.len() >= 20, "expected contact shadow pixels at foot, got {}", foot_shadow.len());
+    foot_shadow.sort_by(|a, b| a.total_cmp(b));
+    sunlit_ground.sort_by(|a, b| a.total_cmp(b));
+    let shadow_med = foot_shadow[foot_shadow.len() / 2];
+    let lit_med = sunlit_ground[sunlit_ground.len() / 2];
+    assert!(
+        shadow_med < 0.35 * lit_med,
+        "contact shadow under small object leaked light: foot shadow median {shadow_med:.3} vs sunlit ground {lit_med:.3}"
+    );
+}
+
+#[test]
+fn smooth_low_poly_closed_mesh_has_no_black_terminator_triangles() {
+    // Low-poly closed ridged sphere with smooth vertex normals (concave grooves + convex bumps).
+    let rings = 14usize;
+    let segs = 24usize;
+    let mut pos: Vec<[f32; 3]> = Vec::new();
+    let mut idx: Vec<u32> = Vec::new();
+    let displace = |theta: f32, phi: f32| -> f32 {
+        1.0 + 0.16 * (5.0 * theta).sin() + 0.08 * (3.0 * phi + 2.0 * theta).cos()
+    };
+    pos.push([0.0, displace(0.0, 0.0), 0.0]);
+    for r in 1..rings {
+        let theta = std::f32::consts::PI * r as f32 / rings as f32;
+        let st = theta.sin();
+        let ct = theta.cos();
+        for s in 0..segs {
+            let phi = std::f32::consts::TAU * s as f32 / segs as f32;
+            let rad = displace(theta, phi);
+            pos.push([rad * st * phi.cos(), rad * ct, rad * st * phi.sin()]);
+        }
+    }
+    let south = pos.len() as u32;
+    pos.push([0.0, -displace(std::f32::consts::PI, 0.0), 0.0]);
+    for s in 0..segs as u32 {
+        let s1 = (s + 1) % segs as u32;
+        idx.extend_from_slice(&[0, 1 + s1, 1 + s]);
+    }
+    for r in 0..(rings - 2) as u32 {
+        let row0 = 1 + r * segs as u32;
+        let row1 = row0 + segs as u32;
+        for s in 0..segs as u32 {
+            let s1 = (s + 1) % segs as u32;
+            idx.extend_from_slice(&[row0 + s, row0 + s1, row1 + s1, row0 + s, row1 + s1, row1 + s]);
+        }
+    }
+    let last_row = 1 + (rings - 2) as u32 * segs as u32;
+    for s in 0..segs as u32 {
+        let s1 = (s + 1) % segs as u32;
+        idx.extend_from_slice(&[last_row + s, last_row + s1, south]);
+    }
+    // Area-weighted smooth vertex normals.
+    let mut nrm = vec![[0.0_f32; 3]; pos.len()];
+    for tri in idx.chunks_exact(3) {
+        let [a, b, c] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+        let e1 = [pos[b][0] - pos[a][0], pos[b][1] - pos[a][1], pos[b][2] - pos[a][2]];
+        let e2 = [pos[c][0] - pos[a][0], pos[c][1] - pos[a][1], pos[c][2] - pos[a][2]];
+        let cr = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        for v in [a, b, c] {
+            for k in 0..3 {
+                nrm[v][k] += cr[k];
+            }
+        }
+    }
+    for n in &mut nrm {
+        let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12);
+        n[0] /= l;
+        n[1] /= l;
+        n[2] /= l;
+    }
+    let rock_glb = pack_pos_norm_glb(&pos, &nrm, &idx);
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("rock.glb"), &rock_glb).unwrap();
+
+    let scene_json = json!({
+        "schema": "rendom.scene/1",
+        "name": "smooth_rock_term",
+        "frame": [1, 1],
+        "seed": 1,
+        "looks": {
+            "earth": {"kind": "material.plain", "values": {"colour": [0.05, 0.05, 0.06], "roughness": 0.7}},
+            "rock_mat": {"kind": "material.plain", "values": {"colour": [0.65, 0.62, 0.56], "roughness": 0.8}},
+            "sun": {"kind": "light.key", "values": {"colour": [1.0, 0.93, 0.84], "direction": [-0.72, -0.45, 0.52], "strength": 2.5}},
+            "finish": {"kind": "picture.finish", "values": {"bloom": 0.0, "grain": 0.0}}
+        },
+        "objects": [
+            {"name": "ground", "class": "stage", "size": [60.0, 60.0, 1.0], "at": [0.0, 0.0, -0.5], "look": "earth"},
+            {"name": "rock", "class": "free", "size_reason": "closed smooth low-poly rock", "size": [2.0, 2.0, 2.0], "at": [0.0, 0.0, 1.0], "look": "rock_mat",
+             "build": {"kind": "mesh", "file": "rock.glb", "digest": Digest::of(&rock_glb).to_string()}}
+        ],
+        "shots": [{"name": "s1", "from": 0, "to": 1, "shutter": 0, "camera": [
+            {"at": 0, "pos": [2.2, -3.5, 2.1], "target": [0.0, 0.0, 1.0], "vfov": 34.0}
+        ]}]
+    });
+    let scene = Scene::read("rock.json", &scene_json.to_string()).unwrap();
+    let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+    let film = Film { scene: &scene, time: &time, folder: folder.path() };
+    let rock_id = scene.objects.iter().find(|o| o.name.as_str() == "rock").unwrap().id().0;
+
+    for (label, quality) in [
+        (
+            "fast",
+            Quality {
+                size: [320, 320],
+                file: FileFormat::Png16Small,
+                ..Quality::named(Quality::FAST).unwrap()
+            },
+        ),
+        (
+            "final",
+            Quality {
+                size: [320, 320],
+                samples: 16,
+                ..Quality::named(Quality::DEFAULT).unwrap()
+            },
+        ),
+    ] {
+        let mut renderer = Renderer::new(&GPU, film, &quality).unwrap();
+        let s = renderer.start(0).unwrap();
+        let d = renderer.finish(s).unwrap();
+        GPU.check().unwrap();
+        let f = d.picture.pixels().as_f32().unwrap();
+        let ids = d
+            .frame
+            .layers()
+            .iter()
+            .find(|l| l.name() == "ids")
+            .unwrap()
+            .image()
+            .pixels()
+            .as_u32()
+            .unwrap();
+        // Count isolated dark pit pixels surrounded on left and right by brightly lit rock.
+        let w = 320usize;
+        let mut isolated_pits = 0usize;
+        for y in 20..300 {
+            for x in 20..300 {
+                if ids[2 * (y * w + x)] != rock_id {
+                    continue;
+                }
+                let c = f[3 * (y * w + x)];
+                if c < 0.09
+                    && ids[2 * (y * w + x - 8)] == rock_id
+                    && ids[2 * (y * w + x + 8)] == rock_id
+                    && ids[2 * ((y - 8) * w + x)] == rock_id
+                    && ids[2 * ((y + 8) * w + x)] == rock_id
+                {
+                    let l = f[3 * (y * w + x - 8)];
+                    let r = f[3 * (y * w + x + 8)];
+                    let u = f[3 * ((y - 8) * w + x)];
+                    let dn = f[3 * ((y + 8) * w + x)];
+                    if l > 0.30 && r > 0.30 && u > 0.30 && dn > 0.30 {
+                        isolated_pits += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            isolated_pits <= 3,
+            "{label}: smooth low-poly rock has {isolated_pits} isolated black shadow-terminator pit pixels"
+        );
+    }
+}
+
+/// Builds a double-sided quad `.glb` carrying an `alphaMode: "MASK"` leaf-shaped RGBA PNG texture
+/// (opaque pointed leaf in center ~32% of the quad, fully transparent corners).
+fn build_leaf_cutout_glb(tex_size: u32) -> Vec<u8> {
+    let mut rgba = vec![0u8; (tex_size * tex_size * 4) as usize];
+    for y in 0..tex_size {
+        for x in 0..tex_size {
+            let u = (x as f32 + 0.5) / tex_size as f32 * 2.0 - 1.0;
+            let v = (y as f32 + 0.5) / tex_size as f32 * 2.0 - 1.0;
+            // Pointed leaf silhouette well inside the quad (corners are 100% transparent).
+            let inside = (u.abs() / 0.52).powf(1.3) + (v.abs() / 0.78).powf(1.3) <= 1.0;
+            let i = ((y * tex_size + x) * 4) as usize;
+            rgba[i] = 56;
+            rgba[i + 1] = 148;
+            rgba[i + 2] = 44;
+            rgba[i + 3] = if inside { 255 } else { 0 };
+        }
+    }
+    let ext = Extent2D::new(tex_size, tex_size).unwrap();
+    let img = Image::from_u8(ext, PixelFormat::Rgba8, ColorSpace::Srgb, rgba).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let png_path = tmp.path().join("leaf.png");
+    write_png(&png_path, &img, PngWriteOptions::default()).unwrap();
+    let png_bytes = std::fs::read(&png_path).unwrap();
+
+    // Vertical quad in glTF Y-up space (maps to X-Z vertical plane in engine Z-up).
+    let positions: [[f32; 3]; 4] = [
+        [-1.0, 0.0, 0.0],
+        [ 1.0, 0.0, 0.0],
+        [ 1.0, 2.0, 0.0],
+        [-1.0, 2.0, 0.0],
+    ];
+    let normals: [[f32; 3]; 4] = [[0.0, 0.0, 1.0]; 4];
+    let uvs: [[f32; 2]; 4] = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+    let indices: [u32; 6] = [0, 1, 2, 0, 2, 3];
+
+    let mut data: Vec<u8> = Vec::new();
+    let mut views = Vec::new();
+    let mut push_view = |bytes: &[u8]| -> usize {
+        let offset = data.len();
+        data.extend_from_slice(bytes);
+        data.resize(data.len().next_multiple_of(4), 0);
+        views.push(json!({"buffer": 0, "byteOffset": offset, "byteLength": bytes.len()}));
+        views.len() - 1
+    };
+    let pos_v = push_view(bytemuck::cast_slice(&positions));
+    let nrm_v = push_view(bytemuck::cast_slice(&normals));
+    let uv_v = push_view(bytemuck::cast_slice(&uvs));
+    let idx_v = push_view(bytemuck::cast_slice(&indices));
+    let img_v = push_view(&png_bytes);
+
+    let gltf = json!({
+        "asset": {"version": "2.0"},
+        "nodes": [{"name": "LeafCard", "mesh": 0}],
+        "meshes": [{
+            "primitives": [{
+                "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
+                "indices": 3,
+                "material": 0
+            }]
+        }],
+        "materials": [{
+            "name": "LeafMask",
+            "alphaMode": "MASK",
+            "alphaCutoff": 0.5,
+            "doubleSided": true,
+            "pbrMetallicRoughness": {
+                "baseColorTexture": {"index": 0},
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.7
+            }
+        }],
+        "textures": [{"source": 0}],
+        "images": [{"bufferView": img_v, "mimeType": "image/png"}],
+        "accessors": [
+            {"bufferView": pos_v, "componentType": 5126, "count": 4, "type": "VEC3", "min": [-1.0, 0.0, 0.0], "max": [1.0, 2.0, 0.0]},
+            {"bufferView": nrm_v, "componentType": 5126, "count": 4, "type": "VEC3"},
+            {"bufferView": uv_v,  "componentType": 5126, "count": 4, "type": "VEC2"},
+            {"bufferView": idx_v, "componentType": 5125, "count": 6, "type": "SCALAR"}
+        ],
+        "bufferViews": views,
+        "buffers": [{"byteLength": data.len()}]
+    });
+    pack_glb(gltf, &data)
+}
+
+/// `alphaMode: MASK` cut-outs must cut both the rasterized card AND its cast shadow in `Way::Fast`
+/// (for both direct `Build::Mesh` and instanced `Build::Copies`), matching `Way::Full` (`final`),
+/// and keep transparent card corners empty when minified at a distance (never collapsing to a box).
+#[test]
+fn mask_cutout_mesh_and_copies_cut_raster_and_shadows_and_stay_shaped_far() {
+    let dir = tempfile::tempdir().unwrap();
+    let glb = build_leaf_cutout_glb(128);
+    let digest = Digest::of(&glb);
+    std::fs::write(dir.path().join("leaf.glb"), &glb).unwrap();
+
+    let table_json = json!({
+        "schema": "rendom.table/1",
+        "maker": {
+            "script": "test",
+            "parameters": {},
+            "digest": Digest::of(b"mask_cutout_copies").to_string(),
+        },
+        "columns": {
+            "id": {"u32": [1]},
+            "rest_place": {"vec3": [[1.4, 0.0, 1.0]]},
+            "rest_turn": {"turn": [[0.0, 0.0, 0.0, 1.0]]},
+            "scale": {"f32": [1.0]},
+        }
+    })
+    .to_string();
+    let table_digest = Digest::of(table_json.as_bytes());
+    std::fs::write(dir.path().join("leaves.json"), &table_json).unwrap();
+
+    let build_scene = |cam_y: f64, cam_z: f64| {
+        json!({
+            "schema": "rendom.scene/1",
+            "name": "mask_cutout_test",
+            "frame": [320, 180],
+            "seed": 3,
+            "models": {
+                "leaf_model": [{
+                    "name": "leaf_body",
+                    "class": "free",
+                    "size": [2.0, 0.02, 2.0],
+                    "at": [0.0, 0.0, 0.0],
+                    "build": {"kind": "mesh", "file": "leaf.glb", "digest": digest.to_string()}
+                }]
+            },
+            "objects": [
+                {"name": "ground", "class": "stage", "at": [0.0, 0.0, -0.5], "size": [60.0, 60.0, 1.0], "look": "sand"},
+                {
+                    "name": "leaf_direct",
+                    "class": "free",
+                    "at": [-1.4, 0.0, 1.0],
+                    "size": [2.0, 0.02, 2.0],
+                    "build": {"kind": "mesh", "file": "leaf.glb", "digest": digest.to_string()}
+                },
+                {
+                    "name": "leaf_copies",
+                    "class": "free",
+                    "at": [0.0, 0.0, 0.0],
+                    "size": [2.0, 0.02, 2.0],
+                    "look": "sand",
+                    "build": {
+                        "kind": "copies",
+                        "of": ["leaf_model"],
+                        "table": {"file": "leaves.json", "digest": table_digest.to_string()}
+                    }
+                }
+            ],
+            "looks": {
+                "sand": {"kind": "material.plain", "values": {"colour": [0.75, 0.72, 0.65], "roughness": 0.9}},
+                "sun": {"kind": "light.key", "values": {"direction": [0.0, 0.7, 0.714], "colour": [1.0, 0.98, 0.94], "strength": 2.6, "size": 0.25}},
+                "sky": {"kind": "light.sky", "values": {"low": [0.22, 0.28, 0.38], "high": [0.10, 0.16, 0.28], "fill": [0.04, 0.05, 0.06]}},
+                "finish": {"kind": "picture.finish", "values": {"still": 0, "focus": 0, "soften": 0, "grain": 0}}
+            },
+            "shots": [{"name": "main", "from": 0, "to": 1, "shutter": 0, "camera": [
+                {"at": 0, "pos": [0.0, cam_y, cam_z], "target": [0.0, 0.0, 0.9], "vfov": 35.0}
+            ]}]
+        })
+    };
+
+    // 1. Near view: compare raster silhouette AND cast ground shadow against `final`.
+    let scene_path = dir.path().join("scene_near.json");
+    std::fs::write(&scene_path, build_scene(-6.2, 2.4).to_string()).unwrap();
+    let scene = Scene::load_file(&scene_path).unwrap();
+    let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+    let film = Film { scene: &scene, time: &time, folder: dir.path() };
+
+    let q_fast = Quality { size: scene.frame, ..Quality::named(Quality::FAST).unwrap() };
+    let mut r_fast = Renderer::new(&GPU, film, &q_fast).unwrap();
+    r_fast.set_picture_out(rendom_render::PictureOut::Rgba8).unwrap();
+    let s_fast = r_fast.start(0).unwrap();
+    let mut fast_rgba = Vec::new();
+    r_fast.finish_rgba8(s_fast, &mut fast_rgba).unwrap();
+
+    let q_full = Quality { size: scene.frame, samples: 8, ..Quality::named("final").unwrap() };
+    let mut r_full = Renderer::new(&GPU, film, &q_full).unwrap();
+    r_full.set_picture_out(rendom_render::PictureOut::Rgba8).unwrap();
+    let s_full = r_full.start(0).unwrap();
+    let mut full_rgba = Vec::new();
+    r_full.finish_rgba8(s_full, &mut full_rgba).unwrap();
+
+    let w = scene.frame[0] as usize;
+    let h = scene.frame[1] as usize;
+    // Compare green-leaf silhouette AND dark-shadow footprint against `final`!
+    let is_leaf = |rgba: &[u8], px: usize| -> bool {
+        let r = rgba[px * 4] as i32;
+        let g = rgba[px * 4 + 1] as i32;
+        let b = rgba[px * 4 + 2] as i32;
+        g > r + 15 && g > b + 15
+    };
+    let is_shadow = |rgba: &[u8], x: usize, y: usize| -> bool {
+        let px = y * w + x;
+        let ref_px = y * w + 4; // unshadowed sand on left edge of same scanline
+        let lum = rgba[px * 4] as i32 + rgba[px * 4 + 1] as i32 + rgba[px * 4 + 2] as i32;
+        let ref_lum = rgba[ref_px * 4] as i32 + rgba[ref_px * 4 + 1] as i32 + rgba[ref_px * 4 + 2] as i32;
+        !is_leaf(rgba, px) && ref_lum - lum > 80
+    };
+    let (mut leaf_inter, mut leaf_uni) = (0usize, 0usize);
+    let (mut sh_inter, mut sh_uni) = (0usize, 0usize);
+    for y in 0..h {
+        for x in 0..w {
+            let px = y * w + x;
+            let la = is_leaf(&fast_rgba, px);
+            let lb = is_leaf(&full_rgba, px);
+            if la && lb { leaf_inter += 1; }
+            if la || lb { leaf_uni += 1; }
+            if y > h / 2 {
+                let sa = is_shadow(&fast_rgba, x, y);
+                let sb = is_shadow(&full_rgba, x, y);
+                if sa && sb { sh_inter += 1; }
+                if sa || sb { sh_uni += 1; }
+            }
+        }
+    }
+    let leaf_iou = leaf_inter as f64 / leaf_uni.max(1) as f64;
+    let shadow_iou = sh_inter as f64 / sh_uni.max(1) as f64;
+    assert!(
+        leaf_uni > 600 && leaf_iou >= 0.90,
+        "MASK cutout leaf silhouette mismatch vs final: IoU={leaf_iou:.4} (inter={leaf_inter}, uni={leaf_uni})"
+    );
+    assert!(
+        sh_uni > 300 && shadow_iou >= 0.85,
+        "MASK cutout shadow silhouette mismatch vs final: IoU={shadow_iou:.4} (inter={sh_inter}, uni={sh_uni})"
+    );
+
+    // 2. Far view (cards ~14 px tall): cards must keep leaf coverage without collapsing to full solid boxes.
+    let far_path = dir.path().join("scene_far.json");
+    std::fs::write(&far_path, build_scene(-36.0, 5.5).to_string()).unwrap();
+    let far_scene = Scene::load_file(&far_path).unwrap();
+    let far_film = Film { scene: &far_scene, time: &time, folder: dir.path() };
+    let mut r_far = Renderer::new(&GPU, far_film, &q_fast).unwrap();
+    r_far.set_picture_out(rendom_render::PictureOut::Rgba8).unwrap();
+    let s_far = r_far.start(0).unwrap();
+    let mut far_rgba = Vec::new();
+    r_far.finish_rgba8(s_far, &mut far_rgba).unwrap();
+
+    let mut r_far_full = Renderer::new(&GPU, far_film, &q_full).unwrap();
+    r_far_full.set_picture_out(rendom_render::PictureOut::Rgba8).unwrap();
+    let s_far_full = r_far_full.start(0).unwrap();
+    let mut far_full_rgba = Vec::new();
+    r_far_full.finish_rgba8(s_far_full, &mut far_full_rgba).unwrap();
+
+    let far_fast_leaves = (0..(w * h)).filter(|&px| is_leaf(&far_rgba, px)).count();
+    let far_full_leaves = (0..(w * h)).filter(|&px| is_leaf(&far_full_rgba, px)).count();
+    assert!(
+        far_fast_leaves >= (far_full_leaves / 2).max(20)
+            && far_fast_leaves <= far_full_leaves * 2 + 20,
+        "far MASK cutout coverage drifted (vanished or turned into box): fast={far_fast_leaves} px vs final={far_full_leaves} px"
+    );
+    GPU.check().unwrap();
+}

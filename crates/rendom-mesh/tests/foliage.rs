@@ -280,6 +280,7 @@ fn bake_from_bones_preserves_sways_and_hangs_roles() {
         rest_normals: mesh.corners.iter().map(|c| c.normal).collect(),
         weights,
         clips: Vec::new(),
+        skin_mode: Default::default(),
     };
     let meta = BonesWindMeta {
         schema: "rendom.bones/1".into(),

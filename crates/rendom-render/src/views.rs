@@ -1,4 +1,3 @@
-use crate::View;
 use crate::parts::{Film, Moment, World};
 use crate::shaders::Shaders;
 use rendom_core::math::Vec3;
@@ -47,6 +46,8 @@ struct RayParams {
     unused2: u32,
     size: [u32; 2],
 }
+
+pub(crate) const VIEW_ALBEDO_CODE: u32 = 6;
 
 pub(crate) struct Views {
     kernel: Kernel,
@@ -121,7 +122,7 @@ impl Views {
     pub(crate) fn record(
         &self,
         passes: &mut Passes,
-        view: View,
+        view_code: u32,
         size: [u32; 2],
         camera: &Camera,
         samples: Samples,
@@ -138,7 +139,7 @@ impl Views {
         passes.upload(ground_ids, ground);
         let params = Params {
             size,
-            view: view as u32,
+            view: view_code,
             write_linear: u32::from(write_linear),
             eye: camera.pos,
             near,

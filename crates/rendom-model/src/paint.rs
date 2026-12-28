@@ -142,13 +142,87 @@ pub fn paint_atlas(mesh: &Mesh, atlas: &Path, padding: u32) -> Result<(Mesh, Pai
     let picture = read_picture(atlas)?;
     let size = picture.size[0];
     let texels = atlas_texels(mesh, size)?;
-    let pixels = picture
-        .pixels
-        .chunks_exact(4)
-        .zip(texels.iter())
-        .map(|(p, t)| (t.face != EMPTY && p[3] > 0).then(|| [p[0], p[1], p[2], 255]))
-        .collect();
+    let turn_face = tall_chart_faces(mesh);
+    let mut pixels = vec![None; (size * size) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let i = (y * size + x) as usize;
+            let face = texels[i].face;
+            if face == EMPTY {
+                continue;
+            }
+            let (sx, sy) = if turn_face[face as usize] {
+                (y, x)
+            } else {
+                (x, y)
+            };
+            let si = (sy * size + sx) as usize * 4;
+            let p = &picture.pixels[si..si + 4];
+            if p[3] > 0 {
+                pixels[i] = Some([p[0], p[1], p[2], 255]);
+            }
+        }
+    }
     install(mesh, size, padding, &texels, pixels)
+}
+
+/// Returns true for faces belonging to a UV chart whose long axis lies along V rather than U
+/// (`v_span > u_span * 1.05`), so directional grain in an atlas follows the length of each part.
+fn tall_chart_faces(mesh: &Mesh) -> Vec<bool> {
+    let n_faces = mesh.triangles.len();
+    let mut turn = vec![false; n_faces];
+    if n_faces == 0 || mesh.corners.is_empty() {
+        return turn;
+    }
+    // Group faces connected in UV space via quantized corner UVs.
+    let mut uv_to_faces: BTreeMap<[i32; 2], Vec<usize>> = BTreeMap::new();
+    for (fi, tri) in mesh.triangles.iter().enumerate() {
+        for &ci in tri {
+            let uv = mesh.corners[ci as usize].uv;
+            let key = [(uv[0] * 10000.0).round() as i32, (uv[1] * 10000.0).round() as i32];
+            uv_to_faces.entry(key).or_default().push(fi);
+        }
+    }
+    let mut visited = vec![false; n_faces];
+    let mut stack = Vec::new();
+    let mut comp = Vec::new();
+    for start in 0..n_faces {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        stack.push(start);
+        comp.clear();
+        let mut u_min = f32::INFINITY;
+        let mut u_max = f32::NEG_INFINITY;
+        let mut v_min = f32::INFINITY;
+        let mut v_max = f32::NEG_INFINITY;
+        while let Some(fi) = stack.pop() {
+            comp.push(fi);
+            for &ci in &mesh.triangles[fi] {
+                let uv = mesh.corners[ci as usize].uv;
+                u_min = u_min.min(uv[0]);
+                u_max = u_max.max(uv[0]);
+                v_min = v_min.min(uv[1]);
+                v_max = v_max.max(uv[1]);
+                let key = [(uv[0] * 10000.0).round() as i32, (uv[1] * 10000.0).round() as i32];
+                if let Some(nbrs) = uv_to_faces.get(&key) {
+                    for &nf in nbrs {
+                        if !visited[nf] {
+                            visited[nf] = true;
+                            stack.push(nf);
+                        }
+                    }
+                }
+            }
+        }
+        if (v_max - v_min) > (u_max - u_min) * 1.05 {
+            for &fi in &comp {
+                turn[fi] = true;
+            }
+        }
+    }
+    turn
 }
 
 pub fn paint_views(
@@ -323,4 +397,52 @@ fn install(
             fallback_texels,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rendom_mesh::{Corner, Material, Part};
+
+    #[test]
+    fn tall_chart_turns_atlas_grain_to_long_axis() {
+        // Two disjoint quad charts: chart 0 is wide (u=[0.05..0.45], v=[0.05..0.15]),
+        // chart 1 is tall (u=[0.60..0.70], v=[0.05..0.85]).
+        let mk = |u: f32, v: f32, x: f32, y: f32| Corner {
+            place: [x, y, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            uv: [u, v],
+            colour: [1.0; 4],
+        };
+        let mesh = Mesh {
+            corners: vec![
+                mk(0.05, 0.05, 0.0, 0.0),
+                mk(0.45, 0.05, 0.4, 0.0),
+                mk(0.45, 0.15, 0.4, 0.1),
+                mk(0.05, 0.15, 0.0, 0.1),
+                mk(0.60, 0.05, 1.0, 0.0),
+                mk(0.70, 0.05, 1.1, 0.0),
+                mk(0.70, 0.85, 1.1, 0.8),
+                mk(0.60, 0.85, 1.0, 0.8),
+            ],
+            triangles: vec![[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]],
+            parts: vec![Part {
+                node: "all".into(),
+                first: 0,
+                count: 4,
+                material: 0,
+                cut: false,
+            }],
+            materials: vec![Material::default()],
+            pictures: Vec::new(),
+            bounds: [[0.0, 0.0, 0.0], [1.1, 0.8, 0.0]],
+            skeleton: None,
+            foliage: None,
+            moments: Vec::new(),
+            patterns: Vec::new(),
+            ignored: Default::default(),
+        };
+        let turn = tall_chart_faces(&mesh);
+        assert_eq!(turn, vec![false, false, true, true]);
+    }
 }

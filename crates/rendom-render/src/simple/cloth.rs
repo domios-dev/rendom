@@ -1716,6 +1716,7 @@ mod tests {
             rest_normals: Vec::new(),
             weights: Vec::new(),
             clips: Vec::new(),
+            skin_mode: Default::default(),
         };
         Mesh {
             corners: Vec::new(),

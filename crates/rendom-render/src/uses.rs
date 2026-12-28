@@ -614,6 +614,34 @@ fn thing<'a>(
             let layers: BTreeMap<_, _> = layers.iter().map(|(name, layer)| (name, layer.digest)).collect();
             ("pieces", json(&rest), json(&("shape", shape, layers)))
         }
+        Build::Volume {
+            shape,
+            path,
+            radius,
+            outline,
+            mould,
+            map,
+            grid,
+            seed,
+        } => (
+            "volume",
+            json(&(
+                at,
+                yaw,
+                pitch,
+                roll,
+                size,
+                shape,
+                path,
+                radius,
+                outline,
+                mould.as_ref().map(|f| f.digest),
+                map.as_ref().map(|f| f.digest),
+                grid.as_ref().map(|f| f.digest),
+                seed,
+            )),
+            Vec::new(),
+        ),
     };
     let rows = table.map_or(0, |(table, _)| table.rows() as u64);
     let pane = looks

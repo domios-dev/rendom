@@ -8,21 +8,29 @@ mod bake;
 mod cache;
 mod clock;
 mod compare;
+mod compose;
 mod doctor;
 mod draw;
 mod drawn;
 mod export;
+mod farm;
 mod film;
 pub(crate) mod form;
 mod job;
 mod model;
 mod model_body;
 mod model_foliage;
+mod model_front;
+mod model_grow;
 mod model_rounds;
 mod model_formula;
+mod model_land;
 mod model_parts;
+mod model_plant;
+mod model_rig;
 mod model_relief;
 mod model_views;
+mod paint;
 pub(crate) mod knobs;
 mod play;
 mod probe;
@@ -32,6 +40,7 @@ mod scene;
 mod screen;
 mod serve;
 mod sheet;
+mod shot_paint;
 mod size;
 pub(crate) mod speed;
 mod table;
@@ -54,14 +63,21 @@ pub const GROUPS: &[&[Command]] = &[
     bake::COMMANDS,
     form::COMMANDS,
     model::COMMANDS,
+    model_front::COMMANDS,
+    model_grow::COMMANDS,
+    model_plant::COMMANDS,
     model_body::COMMANDS,
     model_foliage::COMMANDS,
     model_rounds::COMMANDS,
+    model_land::COMMANDS,
     model_parts::COMMANDS,
+    model_rig::COMMANDS,
     model_relief::COMMANDS,
     model_views::COMMANDS,
+    paint::COMMANDS,
     film::COMMANDS,
     export::COMMANDS,
+    farm::COMMANDS,
     job::COMMANDS,
     doctor::COMMANDS,
     table::COMMANDS,
@@ -72,7 +88,9 @@ pub const GROUPS: &[&[Command]] = &[
     size::COMMANDS,
     speed::COMMANDS,
     sheet::COMMANDS,
+    shot_paint::COMMANDS,
     compare::COMMANDS,
+    compose::COMMANDS,
     variant::COMMANDS,
     watch::COMMANDS,
     serve::COMMANDS,

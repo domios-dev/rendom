@@ -505,12 +505,12 @@ void main(uint3 id : SV_DispatchThreadID)
         {
             float ph_rad = (corner_phase + inst_phase) * TAU;
             float osc = sin(time * 0.7 * TAU + ph_rad);
-            float stiff = max(max(stiffness, 0.08) * species_stiff, 0.08);
-            float ba = clamp(0.032 * wind_speed * (0.6 + 0.4 * osc) / stiff, -0.65, 0.65)
-                * pow(saturate(branch_along), 1.25);
-            bendAroundPivot(p, n, leaf_pivot, float3(0.0, 0.0, 1.0), wind_local, ba);
-            float ta = clamp(0.018 * mean_speed / species_stiff, -0.35, 0.35) * pow(saturate(trunk_flex), 1.35);
-            bendAroundPivot(p, n, params.root_pivot, float3(0.0, 0.0, 1.0), mean_local, ta);
+            float stiff = max(max(stiffness, 0.15) * species_stiff, 0.15);
+            float3 blade_root = params.kind_brushes != 0u ? leaf_pivot : params.root_pivot;
+            float plant_h = max(params.size.z, 0.15);
+            float base_a = 0.42 * tanh((0.0155 * wind_speed * (0.72 + 0.28 * osc) / stiff) / 0.42);
+            float s_eval = clamp(p.z - blade_root.z, 0.0, plant_h);
+            bendCantilever(p, n, blade_root, float3(0.0, 0.0, 1.0), plant_h, wind_local, base_a, s_eval, 0.08);
         }
 
         // 3. Character / actor brush-through displacement.

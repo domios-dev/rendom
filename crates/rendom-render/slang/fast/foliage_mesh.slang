@@ -215,15 +215,18 @@ VSOut vs_foliage_mesh(uint vid : SV_VertexID, uint iid : SV_InstanceID)
         }
         else if (has_wind && role != 2u && drive_spd > 1e-4)
         {
+            // Separate grass/fern blade islands bend smoothly around their OWN root foot (`leaf_pivot`).
             float ph = (corner_phase + inst_phase) * FOLIAGE_TAU;
             float osc = sin(time * 0.9 * FOLIAGE_TAU + ph);
             float stiff = max(max(stiffness, 0.15) * sp_stiff, 0.15);
             float gust_delta = wspeed - wspeed_prev;
             float rebound = gust_delta < -0.2 ? clamp(gust_delta * 0.018 / stiff, -0.22, 0.0) : 0.0;
-            float raw_a = 0.032 * wspeed * (0.72 + 0.28 * osc) / stiff + rebound;
-            float along_use = is_leaf ? trunk_flex : max(trunk_flex, branch_along);
-            float ta = 0.85 * tanh(raw_a / 0.85) * pow(saturate(along_use), 1.6);
-            folBendPivot(p, n, sp.root_stiff.xyz, float3(0.0, 0.0, 1.0), drive_l, ta);
+            float raw_a = 0.022 * wspeed * (0.72 + 0.28 * osc) / stiff + rebound;
+            float base_a = 0.65 * tanh(raw_a / 0.65);
+            float3 blade_root = sp.branch_meta.z != 0u ? leaf_pivot : sp.root_stiff.xyz;
+            float plant_h = max(sp.bounds_max_h.z - blade_root.z, 0.15);
+            float s_eval = clamp(p.z - blade_root.z, 0.0, plant_h);
+            folBendCantilever(p, n, blade_root, float3(0.0, 0.0, 1.0), plant_h, drive_l, base_a, s_eval, 0.08);
         }
 
         // Character brush-through for grass/fern/shrubs.
@@ -342,11 +345,11 @@ float4 fs_foliage_mesh(VSOut inp) : SV_Target0
     float3 albedo = tex_lin * float3(dpush.base_r, dpush.base_g, dpush.base_b) * inp.tint;
     float cam_d = length(inp.world_p - cam.eye);
     float mid_soft = dpush.is_middle != 0u ? 1.0 : saturate((cam_d - 18.0) / 28.0);
-    // Pale leaf underside flash near the camera; damped at middle/far distance to eliminate sparkle!
+    // Subtle silvery-sage underside lift on twisted leaves; never clips warm gold into pink!
     if (inp.pale_lift > 0.001)
     {
-        float lift = inp.pale_lift * (1.0 - 0.70 * mid_soft);
-        albedo = lerp(albedo, albedo * 1.40 + float3(0.05, 0.07, 0.04), lift);
+        float lift = inp.pale_lift * (1.0 - 0.75 * mid_soft);
+        albedo = lerp(albedo, albedo * 1.18 + float3(0.015, 0.025, 0.015), lift);
     }
     float eff_rough = lerp(dpush.roughness, max(dpush.roughness, 0.92), mid_soft);
     float eff_trans = dpush.translucency * (1.0 - 0.55 * mid_soft);

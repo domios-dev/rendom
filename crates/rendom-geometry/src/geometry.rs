@@ -50,6 +50,8 @@ pub struct RasterMeshletData {
 pub struct RasterMeshDraw {
     pub row: u32,
     pub first_triangle: u32,
+    /// Number of opaque triangles (`0..solid_count`). Triangles `solid_count..triangle_count` require alpha-mask testing.
+    pub solid_count: u32,
     pub triangle_count: u32,
     pub first_corner: u32,
     /// `true` when this row is guaranteed static at rest (`PieceRest`) for the current frame
@@ -57,6 +59,17 @@ pub struct RasterMeshDraw {
     pub is_static: bool,
     /// Cached Cluster-LOD metadata for heavy static meshes (`>= 16,384` tris) whose triangles live GPU-resident in VRAM.
     pub meshlets: Option<RasterMeshletData>,
+}
+
+/// One hardware-instanced mesh draw batch for `Build::Copies` referencing a `Build::Mesh` model.
+#[derive(Clone)]
+pub struct RasterInstancedMeshDraw {
+    pub first_triangle: u32,
+    /// Number of opaque triangles (`0..solid_count`). Triangles `solid_count..triangle_count` require alpha-mask testing.
+    pub solid_count: u32,
+    pub triangle_count: u32,
+    pub first_corner: u32,
+    pub rows: Vec<u32>,
 }
 
 /// Zero-copy view of the current sample's GPU geometry buffers and TLASes for hardware rasterization
@@ -74,10 +87,12 @@ pub struct RasterData {
     pub has_landed: bool,
     pub has_unlit: bool,
     pub meshes: Option<[BufferId; 6]>,
+    pub cuts: Option<[BufferId; 4]>,
     pub patterns: Option<[BufferId; 2]>,
     /// GPU-resident static Cluster-LOD buffers `(lod_triangles, lod_meshlet_first_tri, Option<lod_meshlet_parts>)`.
     pub lod_meshlets: Option<(BufferId, BufferId, Option<BufferId>)>,
     pub mesh_draws: Vec<RasterMeshDraw>,
+    pub instanced_mesh_draws: Vec<RasterInstancedMeshDraw>,
     pub box_rows: Vec<u32>,
 }
 
@@ -316,6 +331,8 @@ pub struct Now {
     pub(crate) copies: Option<([BufferId; 3], u32)>,
     /// `copy_rest` with the lean of the tables; the first of `copies` is that of the moment.
     copy_rest: Option<BufferId>,
+    /// CPU table of each row's copy model `first` body row (`u32::MAX` when not a copy).
+    copies_row_first: Vec<u32>,
     planes: BufferId,
     plane_count: u32,
     counts: BufferId,
@@ -763,6 +780,11 @@ impl Geometry {
         self.meshes.is_some()
     }
 
+    /// Do any meshes carry `alphaMode: MASK` cut-out textures?
+    pub fn has_cuts(&self) -> bool {
+        self.meshes.as_ref().is_some_and(|m| m.cuts().is_some())
+    }
+
     /// Do any meshes in this geometry carry baked rest pattern coordinates?
     pub fn has_mesh_patterns(&self) -> bool {
         self.meshes.as_ref().is_some_and(|m| m.patterns().is_some())
@@ -955,6 +977,11 @@ impl Geometry {
             foliage_wind: None,
             copies,
             copy_rest: copies.map(|(buffers, _)| buffers[0]),
+            copies_row_first: self
+                .copies
+                .as_ref()
+                .map(|c| c.row_first.clone())
+                .unwrap_or_default(),
             planes: g.buffer(&self.planes),
             plane_count: self.plane_count,
             counts,
@@ -1161,7 +1188,8 @@ impl Now {
                     first_rest: actor.first_rest,
                     first_out: actor.first_out,
                     first_bone: actor.first_bone,
-                    _pad: [0; 2],
+                    skin_mode: u32::from(actor.skeleton.skin_mode == rendom_mesh::SkinMode::Dual),
+                    _pad: 0,
                 };
                 g.pass("skin mesh", skin_kernel)
                     .constants("params", &params)
@@ -1343,6 +1371,9 @@ impl Now {
         let moment = self.moment.expect("Now::sample comes before raster_data");
         let now = self.now.unwrap_or_else(|| g.buffer(&self.unused_now));
         let mut mesh_draws = Vec::new();
+        let mut instanced_mesh_draws: Vec<RasterInstancedMeshDraw> = Vec::new();
+        let mut instanced_map: std::collections::HashMap<(u32, u32, u32, u32), usize> =
+            std::collections::HashMap::new();
         let mut box_rows = Vec::new();
         for range in self
             .landed_ranges
@@ -1371,11 +1402,11 @@ impl Now {
                 {
                     continue;
                 }
-                if let Some((first_triangle, triangle_count, first_corner)) =
+                if let Some((first_triangle, solid_count, triangle_count, first_corner)) =
                     self.forms_of.as_ref().and_then(|m| m.draw_for_row(r, moment.tick))
                 {
                     let is_static = r.saturating_sub(obj_first) < obj_static;
-                    let meshlets = if is_static {
+                    let meshlets = if is_static && solid_count == triangle_count {
                         self.forms_of
                             .as_ref()
                             .and_then(|m| m.meshlet_entry_for_row(r))
@@ -1392,11 +1423,33 @@ impl Now {
                     mesh_draws.push(RasterMeshDraw {
                         row: r,
                         first_triangle,
+                        solid_count,
                         triangle_count,
                         first_corner,
                         is_static,
                         meshlets,
                     });
+                } else if let Some(&first_body) = self.copies_row_first.get(r as usize)
+                    && first_body != u32::MAX
+                    && let Some((first_triangle, solid_count, triangle_count, first_corner)) = self
+                        .forms_of
+                        .as_ref()
+                        .and_then(|m| m.draw_for_row(first_body, moment.tick))
+                {
+                    let key = (first_triangle, solid_count, triangle_count, first_corner);
+                    if let Some(&idx) = instanced_map.get(&key) {
+                        instanced_mesh_draws[idx].rows.push(r);
+                    } else {
+                        let idx = instanced_mesh_draws.len();
+                        instanced_map.insert(key, idx);
+                        instanced_mesh_draws.push(RasterInstancedMeshDraw {
+                            first_triangle,
+                            solid_count,
+                            triangle_count,
+                            first_corner,
+                            rows: vec![r],
+                        });
+                    }
                 } else {
                     box_rows.push(r);
                 }
@@ -1414,9 +1467,11 @@ impl Now {
             has_landed: !self.landed_ranges.is_empty(),
             has_unlit: !self.only_landed && !self.unlit_ranges.is_empty(),
             meshes: self.meshes,
+            cuts: self.cuts,
             patterns: self.patterns,
             lod_meshlets: self.lod_meshlets,
             mesh_draws,
+            instanced_mesh_draws,
             box_rows,
         }
     }

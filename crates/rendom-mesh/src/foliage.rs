@@ -1141,23 +1141,30 @@ pub fn eval_wind_pose(
             let phase_rad = (wc.phase + instance_phase) * TAU;
             let osc = (sample.time * 0.7 * TAU + phase_rad).sin();
             let stiff = (wc.stiffness.max(0.15) * species_stiff).max(0.15);
-            let plant_h = (mesh.bounds[1][2] - mesh.bounds[0][2]).max(0.15);
+            // Each grass/fern blade island bends independently around its OWN root pivot `wc.pivot`
+            // (zero stretching across a multi-blade tuft's roots!).
+            let blade_root = if foliage.species.kind.brushes() {
+                wc.pivot
+            } else {
+                root_pivot
+            };
+            let plant_h = (mesh.bounds[1][2] - blade_root[2]).max(0.15);
             let base_angle = 0.42 * ((0.0155 * wind_speed * (0.72 + 0.28 * osc) / stiff) / 0.42).tanh();
             let s_eval = if is_leaf {
                 (wc.trunk_flex.clamp(0.0, 1.0) * plant_h).clamp(0.0, plant_h)
             } else {
-                (p[2] - root_pivot[2]).clamp(0.0, plant_h)
+                (p[2] - blade_root[2]).clamp(0.0, plant_h)
             };
             let (tp, tn) = bend_cantilever(
                 p,
                 n,
-                root_pivot,
+                blade_root,
                 [0.0, 0.0, 1.0],
                 plant_h,
                 sample.velocity,
                 base_angle,
                 s_eval,
-                0.15,
+                0.08,
             );
             p = tp;
             n = tn;

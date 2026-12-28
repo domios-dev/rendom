@@ -25,9 +25,9 @@ RWStructuredBuffer<uint4> bounce_tints;
 [shader("compute")] [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
-    // Sample one location in each 16-pixel square. In particular, painted
-    // materials can choose different colours and emission across one object.
-    uint2 pixel = id.xy * 16u + uint2((id.y * 7u + 5u) % 16u, (id.x * 11u + 3u) % 16u);
+    // Sample one location in each 4-pixel square so small distinct objects still receive
+    // accurate primary-camera bounce tints without dark under-sampling artifacts.
+    uint2 pixel = id.xy * 4u + uint2((id.y * 3u + 1u) % 4u, (id.x * 3u + 2u) % 4u);
     if (any(pixel >= frame.size)) return;
     uint at = index_of(pixel);
     Hit hit = hits[at];

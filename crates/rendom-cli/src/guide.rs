@@ -186,6 +186,13 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/camera.png"),
     },
     Topic {
+        name: "composition",
+        section: "timing",
+        summary: "Search diverse views, check rules without a beauty score, learn taste, and build from a picture",
+        markdown: include_str!("../../../docs/guide/composition.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/composition.png"),
+    },
+    Topic {
         name: "time",
         section: "timing",
         summary: "Ticks (48,000/s), time.json, strikes, --at forms, tracks",
@@ -245,9 +252,23 @@ pub const TOPICS: &[Topic] = &[
     Topic {
         name: "foliage",
         section: "models",
-        summary: "Plant wind maps, branch motion, character brushing, and voxel LODs",
+        summary: "Wind maps, branch sway, grass brush, voxel LODs",
         markdown: include_str!("../../../docs/guide/foliage.md"),
         picture: include_bytes!("../../../docs/guide/pictures/foliage.png"),
+    },
+    Topic {
+        name: "rig",
+        section: "models",
+        summary: "Bind any mesh with geodesic weights, edit joints and weights, judge bends",
+        markdown: include_str!("../../../docs/guide/rig.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/rig.png"),
+    },
+    Topic {
+        name: "land",
+        section: "models",
+        summary: "Procedural landscapes: dunes, mountains, erosion, masks, maps and scatter",
+        markdown: include_str!("../../../docs/guide/land.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/land.png"),
     },
     Topic {
         name: "shapes",
@@ -384,6 +405,13 @@ pub const TOPICS: &[Topic] = &[
         summary: "Ink and wash, pencil, or two-ink print; custom last pass",
         markdown: include_str!("../../../docs/guide/pictures.md"),
         picture: include_bytes!("../../../docs/guide/pictures/pictures.png"),
+    },
+    Topic {
+        name: "paint",
+        section: "looks",
+        summary: "Brushes, cutout stamps, simulated watercolour, and semantic model painting",
+        markdown: include_str!("../../../docs/guide/paint.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/paint.png"),
     },
     Topic {
         name: "shaders",

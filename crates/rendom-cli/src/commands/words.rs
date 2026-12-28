@@ -238,7 +238,15 @@ pub fn complete(text: &str, scene: Option<&str>, time: Option<&str>, by: Option<
         };
         let name = command.name();
         // What the command is about ends with the sentence.
-        let own = piece.split(';').next().unwrap_or(piece);
+        // A `;` within quotes belongs to a word, as between the keys of a movement.
+        let mut quoted_now = false;
+        let own = piece
+            .split(|c| {
+                quoted_now ^= c == '"';
+                c == ';' && !quoted_now
+            })
+            .next()
+            .unwrap_or(piece);
         let missing = |flag: &str| {
             let arg = command.args.iter().find(|arg| arg.name == flag);
             arg.filter(|_| !own.contains(&format!("{flag} ")))

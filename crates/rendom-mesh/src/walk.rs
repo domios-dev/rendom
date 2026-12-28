@@ -7,7 +7,7 @@ use crate::foliage::{
 };
 use crate::picture::picture;
 use crate::skin::{
-    BoneMatrix, BoneNode, Channel, Clip, Interpolation, Joint, Skeleton, SkinWeight, Track,
+    BoneMatrix, BoneNode, Channel, Clip, Interpolation, Joint, Skeleton, SkinMode, SkinWeight, Track,
     mat_to_engine, mat4d_to_bone, quat_raw_to_engine, quat_to_engine, scale_to_engine, vec_to_engine,
 };
 use crate::{Beyond, Corner, Material, Mesh, Moment, Paint, Part, refused};
@@ -72,6 +72,8 @@ struct Walk<'a> {
     skins: BTreeMap<usize, (u16, Vec<Matrix>)>,
     /// `(name, gltf_node_index, inverse_bind_engine)` for every joint across all skins.
     skin_joints: Vec<(String, usize, BoneMatrix)>,
+    /// Skinning mode declared in `skins[*].extras.rendom.skin` (`Linear` when absent).
+    skin_mode: SkinMode,
     /// By part: node and material, then the triangles, and the moment they belong to.
     parts: Vec<(String, u32, Vec<[u32; 3]>, usize)>,
     /// Nodes with a mesh so far. Of a form that changes each is a moment.
@@ -151,6 +153,7 @@ pub(crate) fn mesh(bytes: &Bytes, whole: &Whole<'_>, selected: Option<&BTreeSet<
         weights: Vec::new(),
         skins: BTreeMap::new(),
         skin_joints: Vec::new(),
+        skin_mode: SkinMode::Linear,
         parts: Vec::new(),
         forms: 0,
         skipped_bounds: None,
@@ -265,6 +268,13 @@ impl Walk<'_> {
     fn bones(&mut self, skin: &gltf::Skin) -> Result<(u16, Vec<Matrix>), Error> {
         if let Some(existing) = self.skins.get(&skin.index()) {
             return Ok(existing.clone());
+        }
+        if let Some(extras) = skin.extras()
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(extras.get())
+            && let Some(mode_str) = val["rendom"]["skin"].as_str()
+            && let Some(mode) = SkinMode::parse(mode_str)
+        {
+            self.skin_mode = mode;
         }
         let buffers = &self.whole.buffers;
         let reader = skin.reader(|buffer| buffers.get(buffer.index()).map(|b| b.as_ref()));
@@ -804,6 +814,7 @@ impl Walk<'_> {
                 rest_places,
                 rest_normals,
                 weights,
+                self.skin_mode,
             )?;
             if skipped_clips > 0 {
                 ignored.push(format!("{skipped_clips} animations"));
@@ -850,6 +861,7 @@ fn build_skeleton(
     rest_places: Vec<Vec3>,
     rest_normals: Vec<Vec3>,
     weights: Vec<SkinWeight>,
+    skin_mode: SkinMode,
 ) -> Result<(Skeleton, usize), Error> {
     let mut needed = BTreeSet::new();
     for (_, node_idx, _) in skin_joints {
@@ -989,7 +1001,7 @@ fn build_skeleton(
             clips.push(Clip { name: clip_name, duration, channels });
         }
     }
-    Ok((Skeleton { nodes, joints, rest_places, rest_normals, weights, clips }, skipped))
+    Ok((Skeleton { nodes, joints, rest_places, rest_normals, weights, clips, skin_mode }, skipped))
 }
 
 /// Are the numbers of this list written as one of these? The library takes it for granted.
