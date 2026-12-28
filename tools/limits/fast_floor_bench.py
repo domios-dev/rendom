@@ -156,11 +156,14 @@ def measure_passes(exe: str, scene_json: str, time_json: str, work_dir: str, fra
     }
 
 
-def render_still_diff(exe_old: str, exe_new: str, scene_json: str, out_dir: str, tag: str) -> dict[str, Any]:
+def render_still_diff(exe_old: str, exe_new: str, scene_json: str, time_json: str, out_dir: str, tag: str) -> dict[str, Any]:
     p_old = os.path.join(out_dir, f"{tag}_old.png")
     p_new = os.path.join(out_dir, f"{tag}_new.png")
     for exe, dst in ((exe_old, p_old), (exe_new, p_new)):
-        subprocess.run([exe, "frame", scene_json, "--quality", "fast", "--at", "0f", "--out", dst], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(
+            [exe, "frame", "--scene", scene_json, "--time", time_json, "--quality", "fast", "--at", "0f", "--out", dst],
+            check=True, stdout=subprocess.DEVNULL,
+        )
     a = np.asarray(Image.open(p_old).convert("RGB"), dtype=np.float32)
     b = np.asarray(Image.open(p_new).convert("RGB"), dtype=np.float32)
     diff = np.abs(a - b)
@@ -218,7 +221,7 @@ def main() -> None:
             }
         if args.new:
             sc_res["delta_no_rb_ms"] = round(sc_res["new"]["med_no_rb_ms"] - sc_res["old"]["med_no_rb_ms"], 3)
-            sc_res["parity"] = render_still_diff(args.old, args.new, info["scene"], info["dir"], args.tag)
+            sc_res["parity"] = render_still_diff(args.old, args.new, info["scene"], info["time"], info["dir"], args.tag)
             print(f"  => {name}: {sc_res['old']['med_no_rb_ms']:.3f} -> {sc_res['new']['med_no_rb_ms']:.3f} ms ({sc_res['delta_no_rb_ms']:+.3f} ms) | PSNR={sc_res['parity']['psnr_db']} dB, max_diff={sc_res['parity']['max_abs_diff']}", flush=True)
         summary["scenes"][name] = sc_res
 
