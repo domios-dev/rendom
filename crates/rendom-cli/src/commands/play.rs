@@ -8,7 +8,7 @@ mod frame_store;
 mod gizmo;
 mod icons;
 mod panels;
-mod path;
+pub(in crate::commands) mod path;
 mod player;
 mod prefetch;
 mod present;
@@ -16,6 +16,7 @@ mod range;
 mod style;
 mod timeline;
 mod together;
+mod track;
 mod window;
 
 use crate::commands::draw::{resolve_frame, resolve_quality};

@@ -9,13 +9,14 @@ pub(super) fn available_view(view: RenderView, way: Way) -> bool {
 }
 use super::background;
 use super::camera::{self, FreeCamera};
-use super::control::{self, ObjectEditRequest, Server};
+use super::control::{self, KeyEditRequest, ObjectEditRequest, Server};
 use super::edit::{self, Action as EditAction, CameraField};
 use super::together::{GizmoHold, ShotCameraSlots, TogetherEvent, TogetherWorker};
 use super::frame_store::Location;
 use super::gizmo::{Event as GizmoEvent, Gizmo};
-use super::path::{CameraPath, KeyPart};
+use super::path::{CameraPath, KeyPart, ObjectPath};
 use super::prefetch::Prefetch;
+use super::track::{KeyTrack, KeyTrackData, TRACK_HEIGHT, TrackKey, TrackTarget};
 use crate::commands::cache::raster::Form;
 
 use super::panels::Panels;
@@ -26,7 +27,7 @@ use super::timeline::{
     SupersededBar, Timeline, View, same_shape,
 };
 
-use super::window::{self, CameraAction, Input, LensEvent, RulerAction};
+use super::window::{self, CameraAction, Input, LensEvent, RulerAction, TrackAction};
 use super::{
     Asked, FAST_NEEDS_MODELS, LiveScene, NextAction, PlayClock, PlayStopGuard,
     Selection, ShotSpan, WAIT_STEP, initial_window_size, load_live, log, resolve_moment, shown,
@@ -511,6 +512,9 @@ struct Displayed {
     title: String,
     layers: Vec<Panel>,
     path: Option<CameraPath>,
+    object_path: Option<ObjectPath>,
+    key_track_data: Option<KeyTrackData>,
+    key_track: Option<KeyTrack>,
     gizmo: Option<Gizmo>,
     inspector: Option<Inspector>,
     key_inspector: Option<KeyInspector>,
@@ -521,6 +525,85 @@ struct Displayed {
     opacity: u8,
     status: Option<String>,
     quality_name: String,
+}
+
+fn build_key_track_data(
+    scene: &SceneInfo,
+    chosen: Option<&str>,
+    selected_key: Option<usize>,
+) -> Option<KeyTrackData> {
+    let fps = scene.span.fps.max(1.0);
+    if let Some(name) = chosen
+        && let Some(obj) = scene.source.objects.iter().find(|o| o.name.as_str() == name)
+    {
+        let keys = obj
+            .keys
+            .iter()
+            .enumerate()
+            .map(|(index, k)| {
+                let tick = k.at.resolve(&scene.time.strikes).unwrap_or(rendom_core::Tick(0));
+                let frame = tick.0 as f64 * fps / rendom_core::TICKS_PER_SECOND as f64;
+                TrackKey {
+                    index,
+                    tick,
+                    frame,
+                    corner: k.corner,
+                }
+            })
+            .collect();
+        return Some(KeyTrackData {
+            target: TrackTarget::Object,
+            name: name.to_owned(),
+            keys,
+        });
+    }
+    if selected_key.is_some()
+        && let Some(shot) = scene
+            .source
+            .shots
+            .iter()
+            .find(|s| s.name.as_str() == scene.span.name.as_str())
+    {
+        let keys = shot
+            .camera
+            .iter()
+            .enumerate()
+            .map(|(index, k)| {
+                let tick = k.at.resolve(&scene.time.strikes).unwrap_or(rendom_core::Tick(0));
+                let frame = tick.0 as f64 * fps / rendom_core::TICKS_PER_SECOND as f64;
+                TrackKey {
+                    index,
+                    tick,
+                    frame,
+                    corner: k.corner,
+                }
+            })
+            .collect();
+        return Some(KeyTrackData {
+            target: TrackTarget::Camera,
+            name: "Camera".to_owned(),
+            keys,
+        });
+    }
+    None
+}
+
+fn object_pose_now(
+    scene: &SceneInfo,
+    object: &rendom_scene::Object,
+    frame: u32,
+) -> rendom_scene::ObjectPose {
+    let tick = scene.time.rate.frame_to_tick(i64::from(frame));
+    rendom_scene::object_pose_at(object, &scene.time.strikes, tick)
+        .ok()
+        .flatten()
+        .unwrap_or(rendom_scene::ObjectPose {
+            pos: object.at,
+            yaw: object.yaw,
+            pitch: object.pitch,
+            roll: object.roll,
+            scale: [1.0, 1.0, 1.0],
+        })
 }
 
 impl Displayed {
@@ -556,7 +639,7 @@ impl Displayed {
         self.scale = scale;
         self.opacity = input.opacity(
             clock.is_paused(),
-            error || free_badge.is_some() || dirty,
+            error || free_badge.is_some() || dirty || input.track_busy(),
             now,
         );
         self.status = status.map(str::to_owned);
@@ -670,40 +753,105 @@ impl Displayed {
                 })
             })
             .flatten();
-        let mut chosen_pose = None;
-        if chosen.is_some() {
-            self.gizmo = marker_ref.and_then(|marker| {
-                (chosen == Some(marker.name.as_ref())).then_some(())?;
-                let object = scene
-                    .source
-                    .objects
-                    .iter()
-                    .find(|object| object.name.as_str() == marker.name.as_ref())?;
-                let angles = [object.pitch, object.roll, object.yaw];
-                chosen_pose = Some((marker.bounds.middle, angles));
-                Gizmo::project(
-                    marker.camera,
-                    marker.bounds,
-                    img_rect,
-                    aspect,
-                    scale,
-                    input.gizmo_mode(),
-                    angles,
-                )
+        self.key_track_data = build_key_track_data(scene, chosen, selected_key);
+        self.key_track = layout.zip(self.key_track_data.as_ref()).map(|(l, d)| {
+            KeyTrack::build(
+                l,
+                input.visible_range(&scene.span),
+                d,
+                input.selected_track_keys(),
+            )
+        });
+        let track_h = if self.opacity != 0 && self.key_track.is_some() {
+            layout.map_or(0, |l| l.px(TRACK_HEIGHT))
+        } else {
+            0
+        };
+        self.object_path = chosen
+            .and_then(|name| {
+                let obj = scene.source.objects.iter().find(|o| o.name.as_str() == name)?;
+                let viewer = viewer_camera?;
+                ObjectPath::project(obj, &scene.time, viewer, img_rect, aspect, scale)
             });
+        let mut chosen_pose = None;
+        if let Some(chosen_name) = chosen {
+            let object = scene
+                .source
+                .objects
+                .iter()
+                .find(|object| object.name.as_str() == chosen_name);
+            let live_pose = object.map(|obj| object_pose_now(scene, obj, frame));
+            self.gizmo = object.zip(live_pose).zip(viewer_camera).and_then(
+                |((obj, pose), viewer)| {
+                    let selected_dot = input
+                        .selected_object_key()
+                        .and_then(|idx| self.object_path.as_ref().and_then(|p| p.keys.get(idx)))
+                        .filter(|k| input.gizmo_mode() == super::gizmo::Mode::Move && k.frame != frame);
+                    let (pivot_pos, angles, box_size) = if let Some(k) = selected_dot {
+                        (
+                            k.pos,
+                            [k.pitch, k.roll, k.yaw],
+                            [0.3, 0.3, 0.3],
+                        )
+                    } else {
+                        (
+                            pose.pos,
+                            [pose.pitch, pose.roll, pose.yaw],
+                            [
+                                obj.size[0] * pose.scale[0],
+                                obj.size[1] * pose.scale[1],
+                                obj.size[2] * pose.scale[2],
+                            ],
+                        )
+                    };
+                    chosen_pose = Some((pose.pos, [pose.pitch, pose.roll, pose.yaw]));
+                    let bounds = rendom_scene::WorldBox {
+                        middle: pivot_pos,
+                        size: box_size,
+                        turn: rendom_scene::turn_from_angles(angles[2], angles[0], angles[1]),
+                    };
+                    Gizmo::project(
+                        viewer,
+                        bounds,
+                        img_rect,
+                        aspect,
+                        scale,
+                        input.gizmo_mode(),
+                        angles,
+                    )
+                },
+            );
             let show_three_axes = input.gizmo_mode() == super::gizmo::Mode::Rotate
                 || chosen_pose.is_some_and(|(_, [pitch, roll, _])| pitch != 0.0 || roll != 0.0);
+            let subject_rect = outline.map(|(b, _)| b).or_else(|| {
+                marker_ref.and_then(|marker| {
+                    camera::box_on_screen(
+                        marker.camera,
+                        marker.bounds,
+                        [desc.width, desc.height],
+                        area,
+                        viewport,
+                    )
+                })
+            });
             self.inspector = layout.map(|layout| {
                 Inspector::new(
                     layout,
                     self.gizmo.as_ref().map(|gizmo| gizmo.centre),
+                    subject_rect,
                     dirty,
                     can_undo,
                     show_three_axes,
+                    track_h,
+                    input.inspector_expanded(),
                 )
             });
             self.key_inspector = None;
-            self.dirty_bar = None;
+            self.dirty_bar = if dirty && self.inspector.is_some_and(|i| i.compact) {
+                layout.map(|layout| DirtyBar::new(layout, can_undo, track_h))
+            } else {
+                None
+            };
         } else if let Some((path, key_idx)) = self.path.as_ref().zip(selected_key)
             && let Some(key) = path.keys.get(key_idx)
         {
@@ -735,6 +883,7 @@ impl Displayed {
                     self.gizmo.as_ref().map(|gizmo| gizmo.centre),
                     dirty,
                     can_undo,
+                    track_h,
                 )
             });
             self.dirty_bar = None;
@@ -743,7 +892,7 @@ impl Displayed {
             self.inspector = None;
             self.key_inspector = None;
             self.dirty_bar = if dirty {
-                layout.map(|layout| DirtyBar::new(layout, can_undo))
+                layout.map(|layout| DirtyBar::new(layout, can_undo, track_h))
             } else {
                 None
             };
@@ -754,7 +903,7 @@ impl Displayed {
             .map(|i| i.bounds)
             .or_else(|| self.key_inspector.map(|k| k.bounds));
         self.superseded_bar = superseded_label.and_then(|label| {
-            layout.map(|l| SupersededBar::new(l, label, has_note_below, avoid_right))
+            layout.map(|l| SupersededBar::new(l, label, has_note_below, avoid_right, track_h))
         });
         let selected_key_data = self
             .path
@@ -799,6 +948,30 @@ impl Displayed {
                     .path
                     .as_ref()
                     .map(|p| (p, selected_key, input.hovered_path_key())),
+                object_path: self.object_path.as_ref().map(|p| {
+                    (
+                        p,
+                        input.selected_object_key(),
+                        input.hovered_object_key(),
+                    )
+                }),
+                key_track: self
+                    .key_track
+                    .as_ref()
+                    .zip(self.key_track_data.as_ref())
+                    .map(|(t, d)| {
+                        (
+                            t,
+                            d,
+                            input.selected_track_keys(),
+                            input.track_box(),
+                            input.track_stretch(),
+                            input.track_snap_x(),
+                            input.track_pressed(),
+                            &scene.time,
+                        )
+                    }),
+                auto_key: input.auto_key(),
                 gizmo: self
                     .gizmo
                     .as_ref()
@@ -999,12 +1172,48 @@ struct ResolvedObjectEdit {
     notice: Option<String>,
 }
 
+fn describe_superseded_action(entry: &rendom_store::SupersededEdit) -> String {
+    let by = entry.their_by.as_str();
+    let (entity, rest) = match entry.field.split_once('.') {
+        Some((e, r)) => (e, Some(r)),
+        None => (entry.field.as_str(), None),
+    };
+    if entry.their_value.is_none() && rest.is_none() {
+        return format!("{by} deleted {entity}");
+    }
+    match rest {
+        None => format!("{by} changed {entity}"),
+        Some("at" | "pos") => format!("{by} moved {entity}"),
+        Some("yaw" | "pitch" | "roll" | "turn") => format!("{by} turned {entity}"),
+        Some("size" | "scale") => format!("{by} scaled {entity}"),
+        Some("look") => format!("{by} coloured {entity}"),
+        Some(r) if r.contains("colour") || r.contains("color") => format!("{by} coloured {entity}"),
+        Some("hidden") => {
+            if entry.their_value.as_ref().and_then(Value::as_bool) == Some(false) {
+                format!("{by} showed {entity}")
+            } else {
+                format!("{by} hid {entity}")
+            }
+        }
+        Some(r) if r == "keys" || r.starts_with("keys@") => {
+            if entry.mine_value.is_none() {
+                format!("{by} added keys to {entity}")
+            } else {
+                format!("{by} changed keys on {entity}")
+            }
+        }
+        Some(r) if r.starts_with("camera") => format!("{by} moved camera"),
+        Some(_) => format!("{by} changed {entity}"),
+    }
+}
+
 fn superseded_bar_label(superseded: &[rendom_store::SupersededEdit]) -> Option<String> {
     let first = superseded.first()?;
+    let primary = describe_superseded_action(first);
     if superseded.len() == 1 {
-        Some(format!("{} · {}", first.field, first.their_by))
+        Some(primary)
     } else {
-        Some(format!("{} values · {}", superseded.len(), first.their_by))
+        Some(format!("{primary} (+{})", superseded.len() - 1))
     }
 }
 
@@ -1260,6 +1469,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         scene_path: shown(&asked.scene),
         layers: Vec::new(),
         path: None,
+        object_path: None,
+        key_track_data: None,
+        key_track: None,
         gizmo: None,
         inspector: None,
         key_inspector: None,
@@ -1323,6 +1535,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let mut drag_edit = false;
     let mut selected_key: Option<usize> = None;
     let mut drag_key_origin: Option<([f32; 3], [f32; 3])> = None;
+    let mut drag_obj_key_origin: Option<(rendom_core::Tick, rendom_scene::ObjectPose, bool)> = None;
     let mut simulation_reference = None;
     let fast_note = (asked_for_fast && scene.has_distance).then_some(FAST_NEEDS_MODELS);
     let mut camera_notice =
@@ -1581,7 +1794,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 || scene.missing_edits.is_some()
                 || together.view.dirty
                 || drag_edit
-                || selected_key.is_some(),
+                || selected_key.is_some()
+                || input.track_busy(),
             displayed.picture.job.frame,
             [
                 displayed.picture.image.desc().width,
@@ -1590,11 +1804,17 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             displayed.gizmo.as_ref(),
             displayed.inspector,
             displayed.path.as_ref(),
+            displayed.object_path.as_ref(),
+            displayed
+                .key_track
+                .as_ref()
+                .zip(displayed.key_track_data.as_ref()),
             displayed.key_inspector,
             displayed.dirty_bar,
             displayed.superseded_bar,
             selected_key_vfov,
             row_metrics,
+            &scene.time,
             free.is_some(),
             now,
         );
@@ -1705,6 +1925,11 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             pick = None;
             match result {
                 Ok(name) => {
+                    if chosen != name {
+                        input.set_selected_object_key(None);
+                        input.set_selected_track_keys(Vec::new());
+                        input.set_inspector_expanded(false);
+                    }
                     chosen = name.clone();
                     mark = name;
                     selected_key = None;
@@ -1758,6 +1983,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 GizmoEvent::Preview(action) => (true, action),
                 GizmoEvent::Commit(action) => (false, action),
             };
+            let mut key_recorded_toast: Option<String> = None;
             let resolved_action: Result<Option<EditAction>, Error> =
                 if chosen.is_none() && let Some(key_idx) = selected_key {
                     match action {
@@ -1800,11 +2026,115 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         }
                         _ => Ok(None),
                     }
+                } else if let Some(obj_name) = chosen.as_deref()
+                    && let Some(obj) = scene.source.objects.iter().find(|o| o.name.as_str() == obj_name)
+                    && (input.auto_key()
+                        || input
+                            .selected_object_key()
+                            .and_then(|idx| displayed.object_path.as_ref().and_then(|p| p.keys.get(idx)))
+                            .is_some_and(|k| {
+                                input.gizmo_mode() == super::gizmo::Mode::Move
+                                    && k.frame != displayed.picture.job.frame
+                            }))
+                {
+                    let origin = drag_obj_key_origin.unwrap_or_else(|| {
+                        let dot_key = input
+                            .selected_object_key()
+                            .and_then(|idx| displayed.object_path.as_ref().and_then(|p| p.keys.get(idx)))
+                            .filter(|k| {
+                                input.gizmo_mode() == super::gizmo::Mode::Move
+                                    && k.frame != displayed.picture.job.frame
+                            });
+                        if let Some(k) = dot_key {
+                            (
+                                k.tick,
+                                rendom_scene::ObjectPose {
+                                    pos: k.pos,
+                                    yaw: k.yaw,
+                                    pitch: k.pitch,
+                                    roll: k.roll,
+                                    scale: k.scale,
+                                },
+                                true,
+                            )
+                        } else {
+                            let cur_frame = displayed.picture.job.frame;
+                            let tick = scene.time.rate.frame_to_tick(i64::from(cur_frame));
+                            let existed = obj.keys.iter().any(|k| {
+                                k.at.resolve(&scene.time.strikes)
+                                    .is_ok_and(|t| (t.0 - tick.0).abs() <= 1)
+                            });
+                            (tick, object_pose_now(&scene, obj, cur_frame), existed)
+                        }
+                    });
+                    if preview && drag_obj_key_origin.is_none() {
+                        drag_obj_key_origin = Some(origin);
+                    }
+                    let (target_tick, mut pose, existed) = origin;
+                    let applied = match action {
+                        Some(EditAction::Move([dx, dy, dz])) => {
+                            pose.pos[0] += dx as f32;
+                            pose.pos[1] += dy as f32;
+                            pose.pos[2] += dz as f32;
+                            true
+                        }
+                        Some(EditAction::Turn { degrees, axis }) => {
+                            match axis {
+                                0 => pose.pitch = degrees as f32,
+                                1 => pose.roll = degrees as f32,
+                                _ => pose.yaw = degrees as f32,
+                            }
+                            true
+                        }
+                        Some(EditAction::Size { factor, axis }) => {
+                            let f = factor as f32;
+                            match axis {
+                                Some(i) if i < 3 => pose.scale[i] = (pose.scale[i] * f).max(0.05),
+                                _ => {
+                                    for s in &mut pose.scale {
+                                        *s = (*s * f).max(0.05);
+                                    }
+                                }
+                            }
+                            true
+                        }
+                        _ => false,
+                    };
+                    if applied {
+                        let start_tick =
+                            scene.time.rate.frame_to_tick(i64::from(scene.span.start_frame));
+                        let fnum = scene.time.rate.tick_to_frame(target_tick).max(0);
+                        if !preview {
+                            key_recorded_toast = Some(if existed {
+                                format!("Key updated · F {fnum:05}")
+                            } else {
+                                format!("Key added · F {fnum:05}")
+                            });
+                        }
+                        edit::upsert_object_key(
+                            obj,
+                            &scene.time.strikes,
+                            start_tick,
+                            target_tick,
+                            pose,
+                            None,
+                            None,
+                        )
+                        .map(|keys| {
+                            Some(EditAction::ObjectKeys {
+                                name: obj_name.to_owned(),
+                                keys,
+                            })
+                        })
+                    } else {
+                        Ok(None)
+                    }
                 } else {
                     Ok(action)
                 };
             if !preview {
                 drag_key_origin = None;
+                drag_obj_key_origin = None;
             }
             match resolved_action {
                 Ok(Some(action)) if preview => {
@@ -1834,7 +2164,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         chosen.as_deref().map(str::to_owned),
                         action,
                         chosen.as_deref().map(str::to_owned),
-                        None,
+                        key_recorded_toast,
                         None,
                         None,
                     );
@@ -1932,6 +2262,173 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         }
         let mut ui_next_choice: Option<Option<Arc<str>>> = None;
         let mut ui_object_notice: Option<String> = None;
+        if let Some(track_act) = &change.track_action
+            && !drag_edit
+        {
+            match track_act {
+                TrackAction::JumpToKey(idx) => {
+                    if let Some(k) = displayed
+                        .key_track_data
+                        .as_ref()
+                        .and_then(|d| d.keys.get(*idx))
+                    {
+                        let target_f = scene.span.playable(k.frame.round().max(0.0) as u32, true);
+                        clock.set_paused(true, now);
+                        clock.seek(target_f, now);
+                        seek = true;
+                        supersede = true;
+                        repaint = true;
+                    }
+                }
+                other => {
+                    if let Some(obj_name) = chosen.as_deref()
+                        && let Some(obj) =
+                            scene.source.objects.iter().find(|o| o.name.as_str() == obj_name)
+                    {
+                        let start_tick =
+                            scene.time.rate.frame_to_tick(i64::from(scene.span.start_frame));
+                        let end_tick =
+                            scene.time.rate.frame_to_tick(i64::from(scene.span.end_frame));
+                        let res: Result<(Vec<rendom_scene::ObjectKey>, Option<String>), Error> =
+                            match other {
+                                TrackAction::MoveKeys {
+                                    indices,
+                                    delta_ticks,
+                                } => edit::move_object_keys(
+                                    &obj.keys,
+                                    &scene.time.strikes,
+                                    indices,
+                                    *delta_ticks,
+                                    (start_tick.0, end_tick.0),
+                                )
+                                .map(|k| (k, Some("Moved key".into()))),
+                                TrackAction::CopyKeys(indices) => {
+                                    let base_dest = scene
+                                        .time
+                                        .rate
+                                        .frame_to_tick(i64::from(clock.current_frame()));
+                                    let candidates = [
+                                        base_dest,
+                                        scene.time.rate.frame_to_tick(
+                                            (i64::from(clock.current_frame()) + 12)
+                                                .min(i64::from(scene.span.end_frame)),
+                                        ),
+                                        scene.time.rate.frame_to_tick(
+                                            (i64::from(clock.current_frame()) + 6)
+                                                .min(i64::from(scene.span.end_frame)),
+                                        ),
+                                    ];
+                                    let mut result = Err(edit::refused(
+                                        "A key already exists at the destination time",
+                                    ));
+                                    let mut used_dest = base_dest;
+                                    for cand in candidates {
+                                        match edit::copy_object_keys(
+                                            &obj.keys,
+                                            &scene.time.strikes,
+                                            indices,
+                                            cand,
+                                        ) {
+                                            Ok(k) => {
+                                                used_dest = cand;
+                                                result = Ok(k);
+                                                break;
+                                            }
+                                            Err(e) => result = Err(e),
+                                        }
+                                    }
+                                    result.map(|k| {
+                                        let f = scene.time.rate.tick_to_frame(used_dest).max(0);
+                                        let msg = if indices.len() == 1 {
+                                            format!("Copied key to F {f:05}")
+                                        } else {
+                                            format!("Copied {} keys to F {f:05}", indices.len())
+                                        };
+                                        (k, Some(msg))
+                                    })
+                                }
+                                TrackAction::DeleteKeys(indices) => {
+                                    let next_keys = edit::delete_object_keys(&obj.keys, indices);
+                                    input.set_selected_track_keys(Vec::new());
+                                    input.set_selected_object_key(None);
+                                    Ok((
+                                        next_keys,
+                                        Some(if indices.len() == 1 {
+                                            "Deleted key · Ctrl+Z to undo".into()
+                                        } else {
+                                            format!(
+                                                "Deleted {} keys · Ctrl+Z to undo",
+                                                indices.len()
+                                            )
+                                        }),
+                                    ))
+                                }
+                                TrackAction::StretchKeys { from, to, factor } => {
+                                    edit::stretch_object_keys(
+                                        &obj.keys,
+                                        &scene.time.strikes,
+                                        *from,
+                                        *to,
+                                        *factor,
+                                        end_tick.0,
+                                    )
+                                    .map(|k| {
+                                        (k, Some(format!("Stretched keys {:.2}×", factor)))
+                                    })
+                                }
+                                TrackAction::ToggleCorner(idx) => {
+                                    let mut next = obj.keys.clone();
+                                    if let Some(k) = next.get_mut(*idx) {
+                                        k.corner = !k.corner;
+                                        let lbl = if k.corner { "Corner" } else { "Smooth" };
+                                        Ok((next, Some(format!("Key {:02} · {lbl}", idx + 1))))
+                                    } else {
+                                        Err(edit::refused(format!("No key {idx}")))
+                                    }
+                                }
+                                TrackAction::CycleEase(idx) => {
+                                    let mut next = obj.keys.clone();
+                                    if let Some(k) = next.get_mut(*idx) {
+                                        k.ease = match k.ease {
+                                            rendom_scene::Ease::Line
+                                            | rendom_scene::Ease::Spline => {
+                                                rendom_scene::Ease::Smooth
+                                            }
+                                            rendom_scene::Ease::Smooth => rendom_scene::Ease::In,
+                                            rendom_scene::Ease::In => rendom_scene::Ease::Out,
+                                            rendom_scene::Ease::Out
+                                            | rendom_scene::Ease::Hold => {
+                                                rendom_scene::Ease::Line
+                                            }
+                                        };
+                                        let name = edit::ease_name(k.ease);
+                                        Ok((next, Some(format!("Key {:02} · {name}", idx + 1))))
+                                    } else {
+                                        Err(edit::refused(format!("No key {idx}")))
+                                    }
+                                }
+                                TrackAction::JumpToKey(_) => unreachable!(),
+                            };
+                        match res {
+                            Ok((keys, msg)) => {
+                                pending_key_action = Some(EditAction::ObjectKeys {
+                                    name: obj_name.to_owned(),
+                                    keys,
+                                });
+                                ui_object_notice = msg;
+                            }
+                            Err(error) => {
+                                camera_notice = Some((
+                                    error.message,
+                                    now + Duration::from_millis(INFORMATION_MS),
+                                ));
+                                repaint = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Some(req) = &change.object_edit
             && !drag_edit
         {
@@ -2084,7 +2581,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 } else {
                     selected_key
                 };
-                let prepared = prepare_request(
+                let mut prepared = prepare_request(
                     request,
                     &scene,
                     &displayed,
@@ -2094,12 +2591,191 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     mark.as_deref(),
                     now,
                 )?;
+                if let Some(jump_idx) = prepared.request.jump_key {
+                    let target_tick = if let Some(name) = next_chosen.as_deref() {
+                        let obj = scene
+                            .source
+                            .objects
+                            .iter()
+                            .find(|o| o.name.as_str() == name)
+                            .ok_or_else(|| edit::refused(format!("No object named {name}")))?;
+                        let k = obj
+                            .keys
+                            .get(jump_idx)
+                            .ok_or_else(|| edit::refused(format!("{name} has no key {jump_idx}")))?;
+                        k.at.resolve(&scene.time.strikes)?
+                    } else {
+                        let shot = scene
+                            .source
+                            .shots
+                            .iter()
+                            .find(|s| s.name.as_str() == scene.span.name.as_str())
+                            .ok_or_else(|| edit::refused("No active shot"))?;
+                        let k = shot
+                            .camera
+                            .get(jump_idx)
+                            .ok_or_else(|| edit::refused(format!("No camera key {jump_idx}")))?;
+                        k.at.resolve(&scene.time.strikes)?
+                    };
+                    let target_f = scene.span.playable(
+                        scene.time.rate.tick_to_frame(target_tick).max(0) as u32,
+                        true,
+                    );
+                    prepared.new_clock.set_paused(true, now);
+                    prepared.new_clock.seek(target_f, now);
+                    prepared.temporal = true;
+                }
                 let mut req_next_choice: Option<Option<Arc<str>>> = None;
                 let mut req_notice: Option<String> = None;
                 let effective_edit = if let Some(spline) = prepared.request.path_curve {
                     Some(EditAction::ShotPath {
                         shot: scene.span.name.clone(),
                         spline,
+                    })
+                } else if let Some(key_req) = &prepared.request.key_edit {
+                    let obj_name = next_chosen
+                        .as_deref()
+                        .ok_or_else(|| edit::refused("Choose a thing first"))?;
+                    let obj = scene
+                        .source
+                        .objects
+                        .iter()
+                        .find(|o| o.name.as_str() == obj_name)
+                        .ok_or_else(|| edit::refused(format!("No object named {obj_name}")))?;
+                    let start_tick =
+                        scene.time.rate.frame_to_tick(i64::from(scene.span.start_frame));
+                    let end_tick = scene.time.rate.frame_to_tick(i64::from(scene.span.end_frame));
+                    let next_keys = match key_req {
+                        KeyEditRequest::Set {
+                            at,
+                            pos,
+                            yaw,
+                            pitch,
+                            roll,
+                            scale,
+                            corner,
+                            ease,
+                        } => {
+                            let target_tick = if let Some(m) = at.as_deref() {
+                                let w = crate::commands::moment(m, Some(&scene.time))?;
+                                w.resolve(&scene.time.strikes)?
+                            } else {
+                                scene
+                                    .time
+                                    .rate
+                                    .frame_to_tick(i64::from(prepared.new_clock.current_frame()))
+                            };
+                            let mut pose = rendom_scene::object_pose_at(
+                                obj,
+                                &scene.time.strikes,
+                                target_tick,
+                            )?
+                            .unwrap_or(rendom_scene::ObjectPose {
+                                pos: obj.at,
+                                yaw: obj.yaw,
+                                pitch: obj.pitch,
+                                roll: obj.roll,
+                                scale: [1.0, 1.0, 1.0],
+                            });
+                            if let Some(p) = pos {
+                                pose.pos = *p;
+                            }
+                            if let Some(y) = yaw {
+                                pose.yaw = *y;
+                            }
+                            if let Some(p) = pitch {
+                                pose.pitch = *p;
+                            }
+                            if let Some(r) = roll {
+                                pose.roll = *r;
+                            }
+                            if let Some(s) = scale {
+                                pose.scale = *s;
+                            }
+                            edit::upsert_object_key(
+                                obj,
+                                &scene.time.strikes,
+                                start_tick,
+                                target_tick,
+                                pose,
+                                *corner,
+                                *ease,
+                            )?
+                        }
+                        KeyEditRequest::Move {
+                            indices,
+                            to,
+                            delta_frames,
+                            delta_seconds,
+                        } => {
+                            let delta_ticks = if let Some(m) = to.as_deref() {
+                                let dest = crate::commands::moment(m, Some(&scene.time))?
+                                    .resolve(&scene.time.strikes)?;
+                                let first_idx = *indices
+                                    .first()
+                                    .ok_or_else(|| edit::refused("No key index"))?;
+                                let src = obj
+                                    .keys
+                                    .get(first_idx)
+                                    .ok_or_else(|| edit::refused(format!("No key {first_idx}")))?
+                                    .at
+                                    .resolve(&scene.time.strikes)?;
+                                dest.0 - src.0
+                            } else if let Some(df) = delta_frames {
+                                scene.time.rate.frame_to_tick(i64::from(*df)).0
+                            } else if let Some(ds) = delta_seconds {
+                                (*ds * rendom_core::TICKS_PER_SECOND as f64).round() as i64
+                            } else {
+                                return Err(edit::refused(
+                                    "key_edit.move needs at, delta_frames or delta_seconds",
+                                ));
+                            };
+                            edit::move_object_keys(
+                                &obj.keys,
+                                &scene.time.strikes,
+                                indices,
+                                delta_ticks,
+                                (start_tick.0, end_tick.0),
+                            )?
+                        }
+                        KeyEditRequest::Delete(indices) => {
+                            edit::delete_object_keys(&obj.keys, indices)
+                        }
+                        KeyEditRequest::Copy { indices, at } => {
+                            let dest = crate::commands::moment(at, Some(&scene.time))?
+                                .resolve(&scene.time.strikes)?;
+                            edit::copy_object_keys(&obj.keys, &scene.time.strikes, indices, dest)?
+                        }
+                        KeyEditRequest::Stretch { from, to, factor } => {
+                            edit::stretch_object_keys(
+                                &obj.keys,
+                                &scene.time.strikes,
+                                *from,
+                                *to,
+                                *factor,
+                                end_tick.0,
+                            )?
+                        }
+                        KeyEditRequest::Corner { index, on } => {
+                            let mut next = obj.keys.clone();
+                            let k = next
+                                .get_mut(*index)
+                                .ok_or_else(|| edit::refused(format!("No key {index}")))?;
+                            k.corner = *on;
+                            next
+                        }
+                        KeyEditRequest::Ease { index, ease } => {
+                            let mut next = obj.keys.clone();
+                            let k = next
+                                .get_mut(*index)
+                                .ok_or_else(|| edit::refused(format!("No key {index}")))?;
+                            k.ease = *ease;
+                            next
+                        }
+                    };
+                    Some(EditAction::ObjectKeys {
+                        name: obj_name.to_owned(),
+                        keys: next_keys,
                     })
                 } else if let Some(obj_req) = &prepared.request.object_edit {
                     let resolved = resolve_object_edit(
@@ -2177,6 +2853,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     }
                     if request.choose.is_some() {
                         selected_key = None;
+                        input.set_selected_object_key(None);
+                        input.set_selected_track_keys(Vec::new());
+                        input.set_inspector_expanded(false);
                         if effective_edit.is_some() {
                             deferred_choice =
                                 Some(req_next_choice.clone().unwrap_or_else(|| next_chosen.clone()));
@@ -2189,10 +2868,24 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         && let Some(choice_override) = req_next_choice.clone()
                     {
                         selected_key = None;
+                        input.set_selected_object_key(None);
+                        input.set_selected_track_keys(Vec::new());
                         deferred_choice = Some(choice_override);
+                    }
+                    if let Some(rec) = request.record {
+                        input.set_auto_key(rec);
+                        repaint = true;
                     }
                     if let Some(msg) = req_notice.as_ref() {
                         camera_notice = Some((msg.clone(), now + Duration::from_millis(INFORMATION_MS)));
+                        repaint = true;
+                    } else if effective_edit.is_some()
+                        && matches!(
+                            request.edit,
+                            Some(EditAction::Undo | EditAction::Redo)
+                        )
+                    {
+                        camera_notice = None;
                         repaint = true;
                     }
                     if let Some(show_path) = request.path {
@@ -2851,12 +3544,14 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         let setting_wait = candidate
             .as_ref()
             .is_some_and(|candidate| candidate.settings);
+        let track_drag_line = input.track_drag_status().map(str::to_owned);
         let line = status
             .as_deref()
             .or(save_failed.as_deref())
             .or(port_note.as_deref())
             .or(scene.missing_edits.as_deref())
             .or(scene.legacy_edits_note.as_deref())
+            .or(track_drag_line.as_deref())
             .or(camera_line)
             .or(note.as_ref().map(|note| note.text.as_str()))
             .or((setting_wait && scene.has_cloth && !drag_edit).then_some("Catching up…"))
@@ -2874,7 +3569,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             || free.is_some()
             || together.view.dirty
             || drag_edit
-            || selected_key.is_some();
+            || selected_key.is_some()
+            || input.track_busy();
         if repaint
             || displayed.status.as_deref() != line
             || displayed.size != window::client_size(&window)

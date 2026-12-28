@@ -5,6 +5,7 @@ use crate::arrange::{
 use crate::atomic::{AtomicWriteObserver, atomic_write, atomic_write_if};
 use crate::batch::parse_batch_text;
 use crate::error::{ExitCode, StoreError, VariantConflict};
+use crate::keys_merge::{KeyConflict, is_object_keys_path, merge_key_arrays};
 use crate::lock::{DEFAULT_LOCK_TIMEOUT, lock_exclusive, lock_shared_if_exists};
 use crate::log::{LogEntry, Renamed, append, tail};
 use crate::path::{
@@ -1051,6 +1052,8 @@ impl SceneStore {
             let mut conflicts: Vec<FieldConflict> = Vec::new();
             let mut superseded: Vec<Superseded> = Vec::new();
             let mut kept_removed: Vec<KeptRemoved> = Vec::new();
+            let mut key_merged_paths: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
             let mut conflict_line = None;
 
             for &(line_opt, op) in entries {
@@ -1170,7 +1173,33 @@ impl SceneStore {
                     other => {
                         let step_before = after.clone();
                         let mut rename_pair: Option<(&str, &str)> = None;
+                        let mut key_merge_conflicts: Option<(String, Vec<KeyConflict>)> = None;
                         match other {
+                            SceneOp::Set { path, value }
+                                if is_object_keys_path(path) && present.base.is_some() =>
+                            {
+                                let base = present.base.as_ref().expect("base");
+                                let base_path = origins.path(path);
+                                let base_keys = get_path(&base.scene, &base_path)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|v| v.as_array().cloned())
+                                    .unwrap_or_default();
+                                let current_keys = get_path(&after, path)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|v| v.as_array().cloned())
+                                    .unwrap_or_default();
+                                let ours_keys = value.as_array().cloned().unwrap_or_default();
+                                let km = merge_key_arrays(&base_keys, &current_keys, &ours_keys, true);
+                                if km.merged.is_empty() && value.is_null() {
+                                    unset_path(&mut after, path).map_err(tag)?;
+                                } else {
+                                    set_path(&mut after, path, Value::Array(km.merged))
+                                        .map_err(tag)?;
+                                }
+                                key_merge_conflicts = Some((path.clone(), km.conflicts));
+                            }
                             SceneOp::Set { .. } | SceneOp::Move { .. } | SceneOp::Scale { .. } => {
                                 transform_in_scene(&mut after, other).map_err(tag)?;
                             }
@@ -1249,7 +1278,37 @@ impl SceneStore {
                         if let Some(base) = &present.base
                             && rename_pair.is_none()
                         {
-                            if self.later_wins {
+                            if let Some((keys_path, km_conflicts)) = key_merge_conflicts {
+                                key_merged_paths.insert(keys_path.clone());
+                                let base_path = origins.path(&keys_path);
+                                let (their_name, their_rev) = base.latest_writer_for(&base_path);
+                                for kc in km_conflicts {
+                                    let field = kc.field_path(&keys_path);
+                                    if self.later_wins {
+                                        if their_name != self.by {
+                                            superseded.retain(|s| s.field != field);
+                                            superseded.push(Superseded {
+                                                field,
+                                                previous_by: their_name.clone(),
+                                                previous_rev: their_rev,
+                                                previous_value: kc.their_value.unwrap_or(Value::Null),
+                                                new_value: kc.our_value.unwrap_or(Value::Null),
+                                            });
+                                        }
+                                    } else {
+                                        conflict_line = conflict_line.or(line_opt);
+                                        conflicts.retain(|c| c.field != field);
+                                        conflicts.push(FieldConflict {
+                                            field,
+                                            base_value: kc.base_value.unwrap_or(Value::Null),
+                                            their_value: kc.their_value.unwrap_or(Value::Null),
+                                            their_name: their_name.clone(),
+                                            their_rev,
+                                            your_value: kc.our_value.unwrap_or(Value::Null),
+                                        });
+                                    }
+                                }
+                            } else if self.later_wins {
                                 for sup in base.superseded_against(&step_changed, &origins, &self.by)
                                 {
                                     superseded.retain(|s| s.field != sup.field);
@@ -1314,7 +1373,11 @@ impl SceneStore {
             }
 
             if !scene_changed.is_empty() {
-                self.collect_history_superseded(&scene_changed, &mut superseded)?;
+                self.collect_history_superseded(
+                    &scene_changed,
+                    &key_merged_paths,
+                    &mut superseded,
+                )?;
             }
 
             let outcome = if !scene_changed.is_empty() {
@@ -1607,6 +1670,8 @@ impl SceneStore {
         let mut conflicts: Vec<FieldConflict> = Vec::new();
         let mut superseded: Vec<Superseded> = Vec::new();
         let mut kept_removed: Vec<KeptRemoved> = Vec::new();
+        let mut key_merged_paths: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
 
         for mut change in raw_changes {
             let entity = change.what.split('.').next().unwrap_or(&change.what).to_string();
@@ -1682,9 +1747,37 @@ impl SceneStore {
             }
 
             let step_before = after.clone();
-            let hint = infer_collection(base_scene, &entity)
-                .or_else(|| infer_collection(proposed, &entity));
-            apply_field_change(&mut after, &change, hint)?;
+            let mut key_merge_conflicts: Option<(String, Vec<KeyConflict>)> = None;
+            if is_object_keys_path(&change.what) {
+                let base_keys = change
+                    .from
+                    .as_ref()
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let current_keys = get_path(&after, &change.what)
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+                let ours_keys = change
+                    .to
+                    .as_ref()
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let km = merge_key_arrays(&base_keys, &current_keys, &ours_keys, true);
+                if km.merged.is_empty() && change.to.is_none() {
+                    unset_path(&mut after, &change.what)?;
+                } else {
+                    set_path(&mut after, &change.what, Value::Array(km.merged))?;
+                }
+                key_merge_conflicts = Some((change.what.clone(), km.conflicts));
+            } else {
+                let hint = infer_collection(base_scene, &entity)
+                    .or_else(|| infer_collection(proposed, &entity));
+                apply_field_change(&mut after, &change, hint)?;
+            }
             let step_changed = diff_scenes(&step_before, &after);
             if !step_changed.is_empty() {
                 check_locks(
@@ -1698,7 +1791,36 @@ impl SceneStore {
                     &self.by,
                 )?;
                 if let Some(base) = &present.base {
-                    if self.later_wins {
+                    if let Some((keys_path, km_conflicts)) = key_merge_conflicts {
+                        key_merged_paths.insert(keys_path.clone());
+                        let base_path = origins.path(&keys_path);
+                        let (their_name, their_rev) = base.latest_writer_for(&base_path);
+                        for kc in km_conflicts {
+                            let field = kc.field_path(&keys_path);
+                            if self.later_wins {
+                                if their_name != self.by {
+                                    superseded.retain(|s| s.field != field);
+                                    superseded.push(Superseded {
+                                        field,
+                                        previous_by: their_name.clone(),
+                                        previous_rev: their_rev,
+                                        previous_value: kc.their_value.unwrap_or(Value::Null),
+                                        new_value: kc.our_value.unwrap_or(Value::Null),
+                                    });
+                                }
+                            } else {
+                                conflicts.retain(|c| c.field != field);
+                                conflicts.push(FieldConflict {
+                                    field,
+                                    base_value: kc.base_value.unwrap_or(Value::Null),
+                                    their_value: kc.their_value.unwrap_or(Value::Null),
+                                    their_name: their_name.clone(),
+                                    their_rev,
+                                    your_value: kc.our_value.unwrap_or(Value::Null),
+                                });
+                            }
+                        }
+                    } else if self.later_wins {
                         for sup in base.superseded_against(&step_changed, &origins, &self.by) {
                             superseded.retain(|s| s.field != sup.field);
                             superseded.push(sup);
@@ -1734,7 +1856,11 @@ impl SceneStore {
         }
 
         if !scene_changed.is_empty() {
-            self.collect_history_superseded(&scene_changed, &mut superseded)?;
+            self.collect_history_superseded(
+                &scene_changed,
+                &key_merged_paths,
+                &mut superseded,
+            )?;
         }
 
         let outcome = if !scene_changed.is_empty() {
@@ -2089,6 +2215,7 @@ impl SceneStore {
     fn collect_history_superseded(
         &self,
         scene_changed: &[FieldChange],
+        already_key_merged: &std::collections::BTreeSet<String>,
         superseded: &mut Vec<Superseded>,
     ) -> Result<(), StoreError> {
         let recent = tail(&self.log_path(), |_| true)?;
@@ -2099,7 +2226,9 @@ impl SceneStore {
             return Ok(());
         }
         for ch in scene_changed {
-            if superseded.iter().any(|s| path_overlaps(&s.field, &ch.what)) {
+            if already_key_merged.contains(&ch.what)
+                || superseded.iter().any(|s| path_overlaps(&s.field, &ch.what))
+            {
                 continue;
             }
             let prev = recent.iter().rev().find(|e| {
@@ -2111,6 +2240,42 @@ impl SceneStore {
             if let Some(prev) = prev
                 && prev.by != self.by
             {
+                if is_object_keys_path(&ch.what) {
+                    if let Some(prev_ch) = prev.changed.iter().find(|c| c.what == ch.what) {
+                        let prev_base = prev_ch
+                            .from
+                            .as_ref()
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        let prev_to = prev_ch
+                            .to
+                            .as_ref()
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        let our_to = ch
+                            .to
+                            .as_ref()
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        let km = merge_key_arrays(&prev_base, &prev_to, &our_to, true);
+                        for kc in km.conflicts {
+                            let field = kc.field_path(&ch.what);
+                            if !superseded.iter().any(|s| s.field == field) {
+                                superseded.push(Superseded {
+                                    field,
+                                    previous_by: prev.by.clone(),
+                                    previous_rev: prev.rev,
+                                    previous_value: kc.their_value.unwrap_or(Value::Null),
+                                    new_value: kc.our_value.unwrap_or(Value::Null),
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
                 superseded.push(Superseded {
                     field: ch.what.clone(),
                     previous_by: prev.by.clone(),

@@ -40,6 +40,7 @@ mod arrange;
 mod atomic;
 mod batch;
 mod error;
+mod keys_merge;
 mod live_edits;
 mod lock;
 mod log;
@@ -56,6 +57,10 @@ pub use arrange::{
 pub use atomic::{AtomicWriteObserver, WRITE_CHUNK_BYTES, atomic_write, atomic_write_observed};
 pub use batch::{BatchCommand, parse_batch_text, sidecar_commands};
 pub use error::{ExitCode, StoreError, VariantConflict};
+pub use keys_merge::{
+    KeyConflict, KeyMergeResult, KeyTime, apply_key_reclaim, is_object_keys_path,
+    merge_key_arrays, parse_key_subpath,
+};
 pub use live_edits::{
     EDITS_SCHEMA_V1, EDITS_SCHEMA_V2, EditStep, LegacySidecarNotice, LiveEdits, LoadedSidecar,
     OWNER_AUTHOR, OverlayOutcome, SupersededEdit, changes_to_absolute_commands, current_time_ms,

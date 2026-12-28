@@ -889,3 +889,187 @@ fn superseded_survives_save_and_mine_again_reclaims_it() {
     assert_vec3(obj_field(&out.scene, "lamp", "at"), [5.0, 3.0, 0.5]);
     assert!(out.superseded.is_empty());
 }
+
+fn keyed_scene() -> Value {
+    json!({
+        "schema": "rendom.scene/1",
+        "name": "keyed_test",
+        "frame": [1080, 1920],
+        "seed": 1,
+        "objects": [
+            {
+                "name": "pillar",
+                "class": "block",
+                "size": [1.0, 1.0, 2.0],
+                "at": [0.0, 0.0, 1.0],
+                "keys": [
+                    {"at": 0.0, "pos": [0.0, 0.0, 1.0], "ease": "line"},
+                    {"at": 1.0, "pos": [1.0, 0.0, 1.0], "ease": "line"},
+                    {"at": 2.0, "pos": [2.0, 0.0, 1.0], "ease": "line"}
+                ]
+            }
+        ],
+        "looks": {},
+        "shots": [
+            {"name": "main", "from": 0, "to": 3, "shutter": 0, "camera": {"pos": [0, -6, 2], "target": [0, 0, 1], "vfov": 34}}
+        ]
+    })
+}
+
+#[test]
+fn two_authors_moving_different_keys_of_same_object_both_keep_their_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keyed.scene.json");
+    let store = SceneStore::open(&path);
+    store
+        .by("setup")
+        .create_here(keyed_scene(), &rendom_store::CreateOptions::default(), &NoopHook)
+        .unwrap();
+
+    // Anna (CLI, base rev 1) moves the 0.0s key's position to [0, 5, 1].
+    let anna_keys = json!([
+        {"at": 0.0, "pos": [0.0, 5.0, 1.0], "ease": "line"},
+        {"at": 1.0, "pos": [1.0, 0.0, 1.0], "ease": "line"},
+        {"at": 2.0, "pos": [2.0, 0.0, 1.0], "ease": "line"}
+    ]);
+    store
+        .by("anna")
+        .based_on(1)
+        .set(&[("pillar.keys", anna_keys)], &OPTS, &NoopHook)
+        .unwrap();
+
+    // Bob (CLI, ALSO base rev 1!) moves the 2.0s key to 2.5s and changes its ease to smooth.
+    let bob_keys = json!([
+        {"at": 0.0, "pos": [0.0, 0.0, 1.0], "ease": "line"},
+        {"at": 1.0, "pos": [1.0, 0.0, 1.0], "ease": "line"},
+        {"at": 2.5, "pos": [2.0, 0.0, 1.0], "ease": "smooth"}
+    ]);
+    let res = store
+        .by("bob")
+        .based_on(1)
+        .set(&[("pillar.keys", bob_keys)], &OPTS, &NoopHook)
+        .unwrap();
+    assert!(res.superseded.is_empty());
+
+    let (_, latest) = store.load().unwrap();
+    let keys = latest["objects"][0]["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 3);
+    assert_eq!(keys[0]["pos"], json!([0.0, 5.0, 1.0]), "anna's 0s key kept");
+    assert_eq!(keys[2]["at"], json!(2.5), "bob's 2.5s key time kept");
+    assert_eq!(keys[2]["ease"], json!("smooth"), "bob's ease kept");
+}
+
+#[test]
+fn key_moved_in_time_by_one_and_changed_by_another_keeps_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keyed_move_and_edit.scene.json");
+    let store = SceneStore::open(&path);
+    store
+        .by("setup")
+        .create_here(keyed_scene(), &rendom_store::CreateOptions::default(), &NoopHook)
+        .unwrap();
+
+    // Anna (base rev 1) moves the 1.0s key in time to 1.5s.
+    let anna_keys = json!([
+        {"at": 0.0, "pos": [0.0, 0.0, 1.0], "ease": "line"},
+        {"at": 1.5, "pos": [1.0, 0.0, 1.0], "ease": "line"},
+        {"at": 2.0, "pos": [2.0, 0.0, 1.0], "ease": "line"}
+    ]);
+    store
+        .by("anna")
+        .based_on(1)
+        .set(&[("pillar.keys", anna_keys)], &OPTS, &NoopHook)
+        .unwrap();
+
+    // Bob (ALSO base rev 1!) edits the 1.0s key's position and sets corner=true.
+    let bob_keys = json!([
+        {"at": 0.0, "pos": [0.0, 0.0, 1.0], "ease": "line"},
+        {"at": 1.0, "pos": [4.0, 2.0, 1.0], "ease": "line", "corner": true},
+        {"at": 2.0, "pos": [2.0, 0.0, 1.0], "ease": "line"}
+    ]);
+    let res = store
+        .by("bob")
+        .based_on(1)
+        .set(&[("pillar.keys", bob_keys)], &OPTS, &NoopHook)
+        .unwrap();
+    assert!(res.superseded.is_empty());
+
+    let (_, latest) = store.load().unwrap();
+    let keys = latest["objects"][0]["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 3);
+    assert_eq!(keys[1]["at"], json!(1.5), "anna's moved time preserved");
+    assert_eq!(keys[1]["pos"], json!([4.0, 2.0, 1.0]), "bob's pose preserved");
+    assert_eq!(keys[1]["corner"], json!(true), "bob's corner preserved");
+}
+
+#[test]
+fn window_key_edits_merge_with_agent_mine_again_and_undo_across_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("window_keys.scene.json");
+    let store = SceneStore::open(&path);
+    store
+        .by("setup")
+        .create_here(keyed_scene(), &rendom_store::CreateOptions::default(), &NoopHook)
+        .unwrap();
+    let (rev1, scene1) = store.load().unwrap();
+
+    // Owner edits 1.0s key pos -> [3, 0, 1] and 2.0s key ease -> "smooth" at t=1000.
+    let mut live = LiveEdits::new(rev1);
+    let owner_keys = json!([
+        {"at": 0.0, "pos": [0.0, 0.0, 1.0], "ease": "line"},
+        {"at": 1.0, "pos": [3.0, 0.0, 1.0], "ease": "line"},
+        {"at": 2.0, "pos": [2.0, 0.0, 1.0], "ease": "smooth"}
+    ]);
+    live.record_ops_as_absolute(
+        &store,
+        &scene1,
+        &[SceneOp::Set {
+            path: "pillar.keys".into(),
+            value: owner_keys,
+        }],
+        "edit keys",
+        rev1,
+        1_000,
+    )
+    .unwrap();
+
+    // Anna LATER edits 0.0s key (different key) AND 1.0s key pos -> [9, 0, 1] (same key sub-field!).
+    let anna_keys = json!([
+        {"at": 0.0, "pos": [0.0, 7.0, 1.0], "ease": "line"},
+        {"at": 1.0, "pos": [9.0, 0.0, 1.0], "ease": "line"},
+        {"at": 2.0, "pos": [2.0, 0.0, 1.0], "ease": "line"}
+    ]);
+    store
+        .by("anna")
+        .based_on(1)
+        .set(&[("pillar.keys", anna_keys)], &OPTS, &NoopHook)
+        .unwrap();
+
+    let (rev2, scene2) = store.load().unwrap();
+    let since = store.changes_since(rev1).unwrap().revisions;
+    let out = live.overlay_onto(&scene2, rev2, &since).unwrap();
+    let keys = out.scene["objects"][0]["keys"].as_array().unwrap();
+    assert_eq!(keys[0]["pos"], json!([0.0, 7.0, 1.0]), "anna's 0s key kept");
+    assert_eq!(keys[1]["pos"], json!([9.0, 0.0, 1.0]), "anna's later 1s pos wins");
+    assert_eq!(keys[2]["ease"], json!("smooth"), "owner's 2s ease kept");
+    assert_eq!(out.superseded.len(), 1);
+    assert_eq!(out.superseded[0].field, "pillar.keys@1s.pos");
+
+    // Click "Mine again" on pillar.keys@1s.pos -> reclaims JUST 1s.pos, keeping anna's 0s key!
+    assert!(live.reclaim("pillar.keys@1s.pos", current_time_ms() + 10_000, rev2));
+    let out2 = live.overlay_onto(&scene2, rev2, &since).unwrap();
+    let keys2 = out2.scene["objects"][0]["keys"].as_array().unwrap();
+    assert_eq!(keys2[0]["pos"], json!([0.0, 7.0, 1.0]), "anna's 0s key STILL kept");
+    assert_eq!(keys2[1]["pos"], json!([3.0, 0.0, 1.0]), "owner reclaimed 1s pos");
+    assert_eq!(keys2[2]["ease"], json!("smooth"), "owner 2s ease STILL kept");
+
+    // Save -> then Ctrl+Z once undoes ONLY the reclaim (1s back to anna's [9,0,1]), keeping anna's 0s key!
+    live.commit_to_store(&store, &OPTS, &NoopHook).unwrap();
+    assert!(live.undo());
+    let (rev3, scene3) = store.load().unwrap();
+    let since3 = store.changes_since(rev1).unwrap().revisions;
+    let out3 = live.overlay_onto(&scene3, rev3, &since3).unwrap();
+    let keys3 = out3.scene["objects"][0]["keys"].as_array().unwrap();
+    assert_eq!(keys3[0]["pos"], json!([0.0, 7.0, 1.0]), "anna's 0s key untouched by owner undo");
+    assert_eq!(keys3[1]["pos"], json!([9.0, 0.0, 1.0]), "reclaim undone across save");
+}

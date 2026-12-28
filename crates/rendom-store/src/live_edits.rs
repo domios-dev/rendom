@@ -19,6 +19,9 @@
 use crate::atomic::atomic_write;
 use crate::batch::{parse_batch_text, sidecar_commands};
 use crate::error::StoreError;
+use crate::keys_merge::{
+    apply_key_reclaim, is_object_keys_path, merge_key_arrays, parse_key_subpath,
+};
 use crate::log::LogEntry;
 use crate::path::{
     ChangeOp, FieldChange, apply_field_change, diff_scenes, get_path, infer_collection,
@@ -198,6 +201,19 @@ impl LiveEdits {
     /// Restore the redo stack (for merging concurrent background save results).
     pub fn restore_redo(&mut self, stack: Vec<EditStep>) {
         self.redo_stack = stack;
+    }
+
+    /// Merge commit metadata from a finished background save snapshot into this live session
+    /// WITHOUT touching `self.steps`, `self.redo_stack`, or `self.superseded` — so any step
+    /// finished (or undone) while the save was running stays unsaved and undoable.
+    pub fn adopt_commit_snapshot(&mut self, committed_snapshot: &LiveEdits, rev: u64) {
+        self.last_commit_rev = rev;
+        self.committed_steps = committed_snapshot.committed_steps.clone();
+        self.kept_removed = committed_snapshot.kept_removed.clone();
+        self.legacy_applied |= committed_snapshot.legacy_applied;
+        if committed_snapshot.legacy_notice.is_none() {
+            self.legacy_notice = None;
+        }
     }
 
     /// Number of steps currently in `committed_steps` shared as a prefix with `steps`.
@@ -422,20 +438,73 @@ impl LiveEdits {
                 .iter()
                 .filter(|r| r.rev > self.last_commit_rev && r.by != self.author)
                 .collect();
-            // Map each field committed in `committed_steps[..common]` to its committed step.
-            let mut committed_fields: BTreeMap<String, (&FieldChange, u64)> = BTreeMap::new();
+            // Map each field committed in `committed_steps[..common]` to its committed step
+            // (preserving the earliest `from` for `.keys` arrays so per-key diffing works).
+            let mut committed_fields: BTreeMap<String, (&FieldChange, Option<Value>, u64)> =
+                BTreeMap::new();
             for step in &self.committed_steps[..common] {
                 for ch in &step.changes {
-                    committed_fields.insert(ch.what.clone(), (ch, step.id));
+                    let first_from = committed_fields
+                        .get(&ch.what)
+                        .map(|(_, ff, _)| ff.clone())
+                        .unwrap_or_else(|| ch.from.clone());
+                    committed_fields.insert(ch.what.clone(), (ch, first_from, step.id));
                 }
             }
-            for (field, (ch, step_id)) in committed_fields {
+            for (field, (ch, first_from, step_id)) in committed_fields {
+                let match_field = parse_key_subpath(&field)
+                    .map(|(kp, _, _)| kp)
+                    .unwrap_or(field.as_str());
                 if let Some(ext) = after_commit.iter().rev().find(|r| {
                     r.changed.iter().any(|c| {
-                        path_overlaps(&c.what, &field)
-                            && !is_whole_entity_delete_or_restore(c, &field, r)
+                        path_overlaps(&c.what, match_field)
+                            && !is_whole_entity_delete_or_restore(c, match_field, r)
                     })
                 }) {
+                    if is_object_keys_path(&field) {
+                        let base_keys = first_from
+                            .as_ref()
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        let ours_keys = ch
+                            .to
+                            .as_ref()
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        let disk_keys = get_path(&scene, &field)
+                            .ok()
+                            .flatten()
+                            .and_then(|v| v.as_array().cloned())
+                            .unwrap_or_default();
+                        let km = merge_key_arrays(&base_keys, &disk_keys, &ours_keys, false);
+                        for kc in km.conflicts {
+                            let sub_path = kc.field_path(&field);
+                            if self
+                                .dismissed_superseded
+                                .contains(&(sub_path.clone(), ext.rev))
+                                || unsaved_steps.iter().any(|s| {
+                                    s.changes.iter().any(|c| {
+                                        c.what == sub_path || path_overlaps(&c.what, &field)
+                                    })
+                                })
+                            {
+                                continue;
+                            }
+                            superseded.retain(|s| s.field != sub_path);
+                            superseded.push(SupersededEdit {
+                                field: sub_path,
+                                op: ChangeOp::Changed,
+                                mine_value: kc.our_value,
+                                their_value: kc.their_value,
+                                their_by: ext.by.clone(),
+                                their_rev: ext.rev,
+                                step_id,
+                            });
+                        }
+                        continue;
+                    }
                     if self
                         .dismissed_superseded
                         .contains(&(field.clone(), ext.rev))
@@ -479,6 +548,55 @@ impl LiveEdits {
                     EntityTrace::Present => ch.what.clone(),
                 };
                 let is_root = !resolved_path.contains('.');
+                if let Some((keys_path, key_label, sub_field)) = parse_key_subpath(&resolved_path) {
+                    let disk_keys = get_path(&scene, keys_path)
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.as_array().cloned())
+                        .unwrap_or_default();
+                    let reverted = apply_key_reclaim(
+                        &disk_keys,
+                        key_label,
+                        sub_field,
+                        ch.from.as_ref(),
+                    );
+                    if reverted != disk_keys {
+                        let _ = set_path(&mut scene, keys_path, Value::Array(reverted));
+                        applied_fields.push(resolved_path);
+                    }
+                    continue;
+                }
+                if is_object_keys_path(&resolved_path) {
+                    let committed_keys = ch
+                        .to
+                        .as_ref()
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let old_keys = ch
+                        .from
+                        .as_ref()
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let disk_keys = get_path(&scene, &resolved_path)
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.as_array().cloned())
+                        .unwrap_or_default();
+                    // Invert committed_keys -> old_keys via 3-way merge against disk_keys so
+                    // another author's keys on the same object are NEVER clobbered by Ctrl+Z!
+                    let km = merge_key_arrays(&committed_keys, &disk_keys, &old_keys, false);
+                    if km.merged != disk_keys {
+                        if km.merged.is_empty() && ch.from.is_none() {
+                            let _ = unset_path(&mut scene, &resolved_path);
+                        } else {
+                            let _ = set_path(&mut scene, &resolved_path, Value::Array(km.merged));
+                        }
+                        applied_fields.push(resolved_path);
+                    }
+                    continue;
+                }
                 match ch.op {
                     ChangeOp::Changed => {
                         if let (Some(old_val), Some(new_val)) = (&ch.from, &ch.to)
@@ -525,6 +643,7 @@ impl LiveEdits {
         #[derive(Clone)]
         struct ActiveEntry {
             change: FieldChange,
+            first_from: Option<Value>,
             step_id: u64,
             base_rev: u64,
             edited_at_ms: u64,
@@ -533,6 +652,10 @@ impl LiveEdits {
         let mut active_map: BTreeMap<String, ActiveEntry> = BTreeMap::new();
         for step in unsaved_steps {
             for ch in &step.changes {
+                let first_from = active_map
+                    .get(&ch.what)
+                    .map(|prev| prev.first_from.clone())
+                    .unwrap_or_else(|| ch.from.clone());
                 if !active_map.contains_key(&ch.what) {
                     active_order.push(ch.what.clone());
                 }
@@ -540,6 +663,7 @@ impl LiveEdits {
                     ch.what.clone(),
                     ActiveEntry {
                         change: ch.clone(),
+                        first_from,
                         step_id: step.id,
                         base_rev: step.base_rev,
                         edited_at_ms: step.edited_at_ms,
@@ -626,12 +750,16 @@ impl LiveEdits {
             let mut effective_change = entry.change.clone();
             effective_change.what = effective_path.clone();
 
+            let overlap_path = parse_key_subpath(&effective_path)
+                .map(|(kp, _, _)| kp)
+                .unwrap_or(effective_path.as_str());
+
             // Decision #2: owner's unsaved value counts with the time he set it; an agent's LATER
             // write wins, and the owner sees a persistent "Mine again" prompt.
             let later_external = relevant_revs.iter().rev().find(|r| {
                 let touched = r.changed.iter().any(|c| {
-                    path_overlaps(&c.what, &effective_path)
-                        && !is_whole_entity_delete_or_restore(c, &effective_path, r)
+                    path_overlaps(&c.what, overlap_path)
+                        && !is_whole_entity_delete_or_restore(c, overlap_path, r)
                 });
                 if !touched {
                     return false;
@@ -642,6 +770,92 @@ impl LiveEdits {
                         && ext_ms == entry.edited_at_ms
                         && r.rev > entry.base_rev)
             });
+
+            // Per-key reclaim step (`pillar.keys@1s.pos`): merge just that key onto disk!
+            if let Some((keys_path, key_label, sub_field)) = parse_key_subpath(&effective_path) {
+                let target_entity = keys_path.split('.').next().unwrap_or(keys_path);
+                if locate_root(&scene, target_entity).is_none() {
+                    if !missing.iter().any(|m| m == target_entity) {
+                        missing.push(target_entity.to_string());
+                    }
+                    continue;
+                }
+                let disk_keys = get_path(&scene, keys_path)
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+                let merged_keys = apply_key_reclaim(
+                    &disk_keys,
+                    key_label,
+                    sub_field,
+                    effective_change.to.as_ref(),
+                );
+                let _ = set_path(&mut scene, keys_path, Value::Array(merged_keys));
+                applied_fields.push(effective_path);
+                continue;
+            }
+
+            // Per-key 3-way merge for `<object>.keys`: different keys & time-move+value-change
+            // both survive; only same-key sub-field conflicts supersede under later-wins!
+            if is_object_keys_path(&effective_path) {
+                let target_entity = effective_path
+                    .split('.')
+                    .next()
+                    .unwrap_or(&effective_path);
+                if locate_root(&scene, target_entity).is_none() {
+                    if !missing.iter().any(|m| m == target_entity) {
+                        missing.push(target_entity.to_string());
+                    }
+                    continue;
+                }
+                let base_keys = entry
+                    .first_from
+                    .as_ref()
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let disk_keys = get_path(&scene, &effective_path)
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+                let ours_keys = effective_change
+                    .to
+                    .as_ref()
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let ours_wins = later_external.is_none();
+                let km = merge_key_arrays(&base_keys, &disk_keys, &ours_keys, ours_wins);
+                if km.merged.is_empty() && effective_change.to.is_none() {
+                    let _ = unset_path(&mut scene, &effective_path);
+                } else {
+                    let _ = set_path(&mut scene, &effective_path, Value::Array(km.merged));
+                }
+                if let Some(ext) = later_external {
+                    for kc in km.conflicts {
+                        let sub_path = kc.field_path(&effective_path);
+                        if !self
+                            .dismissed_superseded
+                            .contains(&(sub_path.clone(), ext.rev))
+                        {
+                            superseded.retain(|s| s.field != sub_path);
+                            superseded.push(SupersededEdit {
+                                field: sub_path,
+                                op: ChangeOp::Changed,
+                                mine_value: kc.our_value,
+                                their_value: kc.their_value,
+                                their_by: ext.by.clone(),
+                                their_rev: ext.rev,
+                                step_id: entry.step_id,
+                            });
+                        }
+                    }
+                }
+                applied_fields.push(effective_path);
+                continue;
+            }
 
             if let Some(ext) = later_external {
                 let their_val = get_path(&scene, &effective_path).ok().flatten();
@@ -732,6 +946,28 @@ impl LiveEdits {
         options: &MutateOptions,
         hook: &dyn SceneHook,
     ) -> Result<MutationResult, StoreError> {
+        self.commit_to_store_inner(store, options, hook, true)
+    }
+
+    /// Commit into `store` WITHOUT deleting `NAME.edits.json`. Used by off-thread background
+    /// save workers so a slow save can never delete a crash-recovery draft written by a newer
+    /// owner step finished while the save was in flight.
+    pub fn commit_to_store_keeping_draft(
+        &mut self,
+        store: &SceneStore,
+        options: &MutateOptions,
+        hook: &dyn SceneHook,
+    ) -> Result<MutationResult, StoreError> {
+        self.commit_to_store_inner(store, options, hook, false)
+    }
+
+    fn commit_to_store_inner(
+        &mut self,
+        store: &SceneStore,
+        options: &MutateOptions,
+        hook: &dyn SceneHook,
+        remove_draft: bool,
+    ) -> Result<MutationResult, StoreError> {
         let (latest_rev, latest_scene) = store.load()?;
         let since = if latest_rev > self.base_rev {
             store.changes_since(self.base_rev)?.revisions
@@ -765,7 +1001,9 @@ impl LiveEdits {
                 self.committed_steps = self.steps.clone();
                 self.last_commit_rev = result.rev;
                 self.kept_removed.clear();
-                self.remove_draft_sidecar_if_safe(store.path());
+                if remove_draft {
+                    self.remove_draft_sidecar_if_safe(store.path());
+                }
             }
             return Ok(result);
         }
@@ -773,7 +1011,9 @@ impl LiveEdits {
         if overlaid.scene == latest_scene {
             if !options.dry_run && self.legacy_notice.is_none() && self.dirty() {
                 self.committed_steps = self.steps.clone();
-                self.remove_draft_sidecar_if_safe(store.path());
+                if remove_draft {
+                    self.remove_draft_sidecar_if_safe(store.path());
+                }
             }
             return Ok(MutationResult {
                 dry_run: options.dry_run,
@@ -794,7 +1034,9 @@ impl LiveEdits {
             self.committed_steps = self.steps.clone();
             self.last_commit_rev = result.rev;
             self.kept_removed.clear();
-            self.remove_draft_sidecar_if_safe(store.path());
+            if remove_draft {
+                self.remove_draft_sidecar_if_safe(store.path());
+            }
         }
         Ok(result)
     }

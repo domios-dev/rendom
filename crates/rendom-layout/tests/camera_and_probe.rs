@@ -385,6 +385,7 @@ fn range_probe_catches_mid_shot_out_of_frame_on_castle_draft() {
                 seen: Default::default(),
                 casts: true,
                 hidden: false,
+                keys: Vec::new(),
                 build: Default::default(),
             },
             Object {
@@ -400,6 +401,7 @@ fn range_probe_catches_mid_shot_out_of_frame_on_castle_draft() {
                 seen: Default::default(),
                 casts: true,
                 hidden: false,
+                keys: Vec::new(),
                 build: Default::default(),
             },
         ],

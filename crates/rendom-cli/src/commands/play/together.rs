@@ -424,6 +424,14 @@ fn worker_loop(
                     if !noop || committed_edits.legacy_notice.is_none() {
                         session.accept_commit(&committed_edits, rev);
                     }
+                    // ONLY worker_loop owns NAME.edits.json: if the owner finished another step
+                    // while Save was running in the background, keep/refresh the draft on disk
+                    // instead of deleting it!
+                    if session.edits.dirty() {
+                        let _ = session.edits.save_draft_sidecar(&scene_path);
+                    } else if !noop || committed_edits.legacy_notice.is_none() {
+                        session.edits.remove_draft_sidecar_if_safe(&scene_path);
+                    }
                     if !noop {
                         let _ = session.sync_with_disk(&scene_path);
                         files = Files::for_film(&scene_path, time_path.as_deref(), &shaders);
@@ -510,7 +518,9 @@ fn worker_loop(
                     .name("play scene save".into())
                     .spawn(move || {
                         let store = SceneStore::open(&path_clone);
-                        let outcome = match edits_clone.commit_to_store(&store, &OPTS, &NoopHook) {
+                        let outcome = match edits_clone
+                            .commit_to_store_keeping_draft(&store, &OPTS, &NoopHook)
+                        {
                             Ok(res) => {
                                 let notice = if res.noop {
                                     if edits_clone.legacy_notice.is_some() {
@@ -519,11 +529,15 @@ fn worker_loop(
                                         "Already saved".into()
                                     }
                                 } else if !res.superseded.is_empty() {
+                                    let first = &res.superseded[0];
+                                    let entity = first
+                                        .field
+                                        .split('.')
+                                        .next()
+                                        .unwrap_or(&first.field);
                                     format!(
-                                        "Saved rev {} to scene as owner (replaced {}'s {})",
-                                        res.rev,
-                                        res.superseded[0].previous_by,
-                                        res.superseded[0].field
+                                        "Saved rev {} to scene as owner (replaced {}'s edit on {})",
+                                        res.rev, first.previous_by, entity
                                     )
                                 } else {
                                     format!("Saved rev {} to scene as owner", res.rev)
@@ -734,28 +748,10 @@ impl OwnerSession {
     }
 
     /// Merge the commit metadata from the background save lane back into `self.edits`
-    /// without losing any steps added while Save was waiting on an external lock!
+    /// without losing any steps added (or undone) while Save was waiting on an external lock!
     fn accept_commit(&mut self, committed_snapshot: &LiveEdits, rev: u64) {
-        self.edits.last_commit_rev = rev;
+        self.edits.adopt_commit_snapshot(committed_snapshot, rev);
         self.last_seen_rev = self.last_seen_rev.max(rev);
-        // Only advance committed_steps if no concurrent edits happened while saving; otherwise
-        // mark the exact prefix that was saved so newer edits remain dirty!
-        let saved_len = committed_snapshot.steps.len();
-        if self.edits.steps.len() >= saved_len
-            && self.edits.steps[..saved_len] == committed_snapshot.steps[..]
-        {
-            self.edits = {
-                let merged = self.edits.clone();
-                // Copy committed state by re-running a clean commit state update via load/merge:
-                // keep any extra steps added while Save was running.
-                let extra: Vec<_> = merged.steps[saved_len..].to_vec();
-                let redo = merged.redo_stack_snapshot();
-                let mut next = committed_snapshot.clone();
-                next.steps.extend(extra);
-                next.restore_redo(redo);
-                next
-            };
-        }
     }
 
     /// Re-overlay uncommitted session edits onto the newest `scene.json` on disk and report any
@@ -1093,6 +1089,7 @@ fn action_label(action: &Action, name: Option<&str>) -> String {
         Action::UnhideAll(_) => "show all hidden".into(),
         Action::Delete(n) => format!("delete {n}"),
         Action::Duplicate { new_name, .. } => format!("copy {new_name}"),
+        Action::ObjectKeys { name, .. } => format!("keys {name}"),
         Action::CameraKey { shot, .. } => format!("camera {shot}"),
         Action::ShotPath { shot, .. } => format!("path {shot}"),
         Action::Undo => "undo".into(),
@@ -1274,6 +1271,312 @@ mod tests {
             .unwrap();
 
         drop(hold);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn step_finished_during_slow_save_stays_unsaved_in_draft_and_undoable() {
+        let dir = std::env::temp_dir().join(format!(
+            "rendom-play-save-race-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = make_scene(&dir);
+        let store = SceneStore::open(&path);
+        // Seed history dir so `lock_path()` exists before we grab the OS lock.
+        store
+            .by("setup")
+            .set(&[("seed", json!(2))], &OPTS, &NoopHook)
+            .unwrap();
+
+        let (mut worker, _) = TogetherWorker::start(path.clone(), None).unwrap();
+
+        // Step 1: move pillar +1m.
+        worker.send_action(
+            Some("pillar".into()),
+            Action::Move([1.0, 0.0, 0.0]),
+            None,
+            None,
+            None,
+            None,
+        );
+        worker.sync();
+        let _ = worker.drain_events();
+        assert!(worker.view.dirty);
+
+        // Hold the SceneStore OS lock exclusively so the background save truly blocks in flight!
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(store.lock_path())
+            .unwrap();
+        lock_file.lock().unwrap();
+
+        // Start Save (runs in background save thread and blocks on our OS lock!).
+        worker.send_save(Some(1));
+        worker.sync();
+
+        // Step 2 finished DURING the in-flight save: move lamp +2m!
+        worker.send_action(
+            Some("lamp".into()),
+            Action::Move([2.0, 0.0, 0.0]),
+            None,
+            None,
+            None,
+            None,
+        );
+        worker.sync();
+        let _ = worker.drain_events();
+        assert!(worker.view.dirty);
+
+        // Release OS lock so the background save finishes committing Step 1!
+        lock_file.unlock().unwrap();
+        drop(lock_file);
+
+        // Wait for Saved event from background save thread.
+        let mut saw_saved = false;
+        for _ in 0..80 {
+            for ev in worker.drain_events() {
+                if let TogetherEvent::Saved { noop, .. } = ev {
+                    assert!(!noop);
+                    saw_saved = true;
+                }
+            }
+            if saw_saved {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_saved, "background save should complete");
+
+        // 1. Step 2 MUST still be unsaved (`dirty == true`)!
+        assert!(
+            worker.view.dirty,
+            "step finished during slow save must stay unsaved"
+        );
+        // 2. Draft file MUST still exist on disk after Save finished (NOT deleted by the save thread)!
+        let draft_path = rendom_store::edits_sidecar_path(&path);
+        assert!(
+            draft_path.exists(),
+            "draft file must remain on disk with the step finished during save"
+        );
+        // 3. Scene on disk has Step 1 (pillar x=1) and NOT Step 2 (lamp still x=3)!
+        let (_, disk_scene) = store.load().unwrap();
+        assert_eq!(disk_scene["objects"][1]["at"][0].as_f64().unwrap(), 1.0);
+        assert_eq!(disk_scene["objects"][2]["at"][0].as_f64().unwrap(), 3.0);
+
+        // 4. Ctrl+Z undoes Step 2 cleanly (lamp back to x=3, pillar stays x=1, dirty == false)!
+        worker.send_action(None, Action::Undo, None, None, None, None);
+        worker.sync();
+        let events = worker.drain_events();
+        let after_undo1 = events
+            .into_iter()
+            .rev()
+            .find_map(|e| match e {
+                TogetherEvent::Updated { scene_json, .. } => Some(scene_json),
+                _ => None,
+            })
+            .expect("undo step 2 scene");
+        assert_eq!(after_undo1["objects"][1]["at"][0].as_f64().unwrap(), 1.0);
+        assert_eq!(after_undo1["objects"][2]["at"][0].as_f64().unwrap(), 3.0);
+        assert!(!worker.view.dirty);
+        assert!(worker.view.can_undo);
+
+        // 5. Second Ctrl+Z undoes Step 1 across the save (pillar back to x=0)!
+        worker.send_action(None, Action::Undo, None, None, None, None);
+        worker.sync();
+        let events2 = worker.drain_events();
+        let after_undo2 = events2
+            .into_iter()
+            .rev()
+            .find_map(|e| match e {
+                TogetherEvent::Updated { scene_json, .. } => Some(scene_json),
+                _ => None,
+            })
+            .expect("undo step 1 scene");
+        assert_eq!(after_undo2["objects"][1]["at"][0].as_f64().unwrap(), 0.0);
+
+        drop(worker);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crash_right_after_slow_save_recovers_step_finished_during_save() {
+        let dir = std::env::temp_dir().join(format!(
+            "rendom-play-save-crash-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = make_scene(&dir);
+        let store = SceneStore::open(&path);
+        store
+            .by("setup")
+            .set(&[("seed", json!(2))], &OPTS, &NoopHook)
+            .unwrap();
+
+        let (mut worker, _) = TogetherWorker::start(path.clone(), None).unwrap();
+
+        // Step 1: move pillar +1m.
+        worker.send_action(
+            Some("pillar".into()),
+            Action::Move([1.0, 0.0, 0.0]),
+            None,
+            None,
+            None,
+            None,
+        );
+        worker.sync();
+        let _ = worker.drain_events();
+
+        // Hold lock -> start Save -> finish Step 2 (move lamp +2m) DURING save -> release lock!
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(store.lock_path())
+            .unwrap();
+        lock_file.lock().unwrap();
+
+        worker.send_save(Some(1));
+        worker.sync();
+        worker.send_action(
+            Some("lamp".into()),
+            Action::Move([2.0, 0.0, 0.0]),
+            None,
+            None,
+            None,
+            None,
+        );
+        worker.sync();
+        let _ = worker.drain_events();
+
+        lock_file.unlock().unwrap();
+        drop(lock_file);
+
+        let mut saw_saved = false;
+        for _ in 0..80 {
+            for ev in worker.drain_events() {
+                if matches!(ev, TogetherEvent::Saved { .. }) {
+                    saw_saved = true;
+                }
+            }
+            if saw_saved {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_saved);
+
+        // Simulate crash immediately after Save finishes (drop window without saving Step 2).
+        drop(worker);
+
+        // Reopen window: Step 1 is in scene.json (x=1), Step 2 MUST be recovered as unsaved (lamp x=5)!
+        let (reopened, recovered_json) = TogetherWorker::start(path.clone(), None).unwrap();
+        assert!(
+            reopened.view.dirty,
+            "recovered step finished during save must reopen as unsaved"
+        );
+        let json = recovered_json.expect("recovered scene json");
+        assert_eq!(json["objects"][1]["at"][0].as_f64().unwrap(), 1.0);
+        assert_eq!(json["objects"][2]["at"][0].as_f64().unwrap(), 5.0);
+
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn play7_object_keys_through_together_worker_merge_save_and_undo() {
+        let dir = std::env::temp_dir().join(format!(
+            "rendom-play-keys-worker-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = make_scene(&dir);
+        let store = SceneStore::open(&path);
+        // Seed initial keys at 0.0s and 1.0s on pillar.
+        let init_keys = json!([
+            {"at": 0.0, "pos": [0.0, 0.0, 1.0], "ease": "line"},
+            {"at": 1.0, "pos": [1.0, 0.0, 1.0], "ease": "line"}
+        ]);
+        store
+            .by("setup")
+            .set(&[("pillar.keys", init_keys)], &OPTS, &NoopHook)
+            .unwrap();
+
+        let (mut worker, _) = TogetherWorker::start(path.clone(), None).unwrap();
+
+        // Owner edits 1.0s key via Play7 Action::ObjectKeys (sets pos=[4,0,1], corner=true).
+        let keys_action = Action::ObjectKeys {
+            name: "pillar".into(),
+            keys: vec![
+                rendom_scene::ObjectKey {
+                    at: rendom_core::When::tick(rendom_core::Tick(0)),
+                    ease: rendom_scene::Ease::Line,
+                    corner: false,
+                    pos: Some([0.0, 0.0, 1.0]),
+                    yaw: None,
+                    pitch: None,
+                    roll: None,
+                    scale: None,
+                },
+                rendom_scene::ObjectKey {
+                    at: rendom_core::When::tick(rendom_core::Tick(48_000)),
+                    ease: rendom_scene::Ease::Smooth,
+                    corner: true,
+                    pos: Some([4.0, 0.0, 1.0]),
+                    yaw: None,
+                    pitch: None,
+                    roll: None,
+                    scale: None,
+                },
+            ],
+        };
+        worker.send_action(Some("pillar".into()), keys_action, None, None, None, None);
+        worker.sync();
+        let _ = worker.drain_events();
+        assert!(worker.view.dirty);
+
+        // Agent 'anna' concurrently moves 0.0s key to [0, 3, 1] and shifts 1.0s key to 1.5s!
+        let anna_keys = json!([
+            {"at": 0.0, "pos": [0.0, 3.0, 1.0], "ease": "line"},
+            {"at": 1.5, "pos": [1.0, 0.0, 1.0], "ease": "line"}
+        ]);
+        store
+            .by("anna")
+            .set(&[("pillar.keys", anna_keys)], &OPTS, &NoopHook)
+            .unwrap();
+
+        // Save owner's key edit: BOTH anna's 0s key & 1.5s time move AND owner's [4,0,1]/smooth/corner survive!
+        worker.send_save(Some(1));
+        let mut saw_saved = false;
+        for _ in 0..80 {
+            for ev in worker.drain_events() {
+                if matches!(ev, TogetherEvent::Saved { .. }) {
+                    saw_saved = true;
+                }
+            }
+            if saw_saved {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_saved);
+        let (_, disk_scene) = store.load().unwrap();
+        let keys = disk_scene["objects"][1]["keys"].as_array().unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0]["pos"], json!([0.0, 3.0, 1.0]), "anna 0s key kept");
+        assert_eq!(keys[1]["at"], json!(1.5), "anna 1.5s time move kept");
+        assert_eq!(keys[1]["pos"], json!([4.0, 0.0, 1.0]), "owner pos kept");
+        assert_eq!(keys[1]["ease"], json!("smooth"), "owner ease kept");
+        assert_eq!(keys[1]["corner"], json!(true), "owner corner kept");
+
+        drop(worker);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

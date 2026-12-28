@@ -110,7 +110,7 @@ impl Origins {
         self.0.get(name).map_or(name, String::as_str)
     }
 
-    fn path(&self, path: &str) -> String {
+    pub(crate) fn path(&self, path: &str) -> String {
         match path.split_once('.') {
             Some((name, rest)) => format!("{}.{rest}", self.of(name)),
             None => self.of(path).to_string(),
@@ -222,6 +222,19 @@ impl Base {
             },
             _ => EntityStatus::Present,
         }
+    }
+
+    /// Find the most recent writer and revision since `base` that touched `field`.
+    pub(crate) fn latest_writer_for(&self, field: &str) -> (String, u64) {
+        let writer = self
+            .since
+            .iter()
+            .rev()
+            .find(|e| e.changed.iter().any(|c| path_overlaps(&c.what, field)));
+        (
+            writer.map_or(UNNAMED, |e| &e.by).to_string(),
+            writer.map_or(0, |e| e.rev),
+        )
     }
 
     /// Converts conflicting field touches since `base` into [`Superseded`] notices when
