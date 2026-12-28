@@ -14,14 +14,22 @@ pub(super) use super::style::look::ROW_HEIGHT;
 const QUALITIES: [&str; 3] = [Quality::DEFAULT, Quality::FAST, Quality::FILM];
 const RESOLUTIONS: [[u32; 2]; 4] = [[960, 540], [1920, 1080], [3840, 2160], [1080, 1920]];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum MorePage {
+    Root,
+    Quality,
+    Resolution,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Menu {
     Quality,
     Resolution,
     View,
+    More(MorePage),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Transport {
     Start,
     Back,
@@ -38,10 +46,11 @@ const TRANSPORT: [Transport; 5] = [
     Transport::End,
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Choice {
     Transport(Transport),
     Menu(Menu),
+    MoreToggle,
     Quality(&'static str),
     Resolution([u32; 2]),
     Pixels,
@@ -51,12 +60,42 @@ pub(super) enum Choice {
     Dismiss,
 }
 
-fn options(menu: Menu) -> usize {
-    match menu {
-        Menu::Quality => QUALITIES.len(),
-        Menu::Resolution => RESOLUTIONS.len(),
-        Menu::View => rendom_render::View::ALL.len(),
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MoreItem {
+    Quality,
+    Resolution,
+    Pixels,
+    Transport(Transport),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RowMetrics {
+    pub time_full: f32,
+    pub frame_only: f32,
+    pub quality: f32,
+    pub resolution: f32,
+}
+
+impl RowMetrics {
+    pub const fn base() -> Self {
+        Self {
+            time_full: TIME_GROUP,
+            frame_only: TIME_FRAME_ONLY,
+            quality: CONTROL_WIDTHS[0],
+            resolution: CONTROL_WIDTHS[1],
+        }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PopupRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub content_height: i32,
+    pub max_scroll: i32,
+    pub header: i32,
 }
 
 pub(super) fn same_shape([w, h]: [u32; 2], [x, y]: [u32; 2]) -> bool {
@@ -257,11 +296,13 @@ pub(super) struct Controls<'a> {
     pub way: rendom_render::Way,
     pub fluid: bool,
     pub menu: Option<Menu>,
+    pub menu_scroll: i32,
     pub hovered: Option<Choice>,
     pub pressed: Option<Choice>,
+    pub layout: Option<Layout>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Layout {
     width: i32,
     top: i32,
@@ -272,79 +313,229 @@ pub(super) struct Layout {
     inset: i32,
     gap: i32,
     narrow: bool,
-    compact: bool,
+    pub stage: u8,
+    metrics: RowMetrics,
 }
 
 impl Layout {
     pub fn new(size: (usize, usize), scale: f32) -> Option<Self> {
+        Self::resolve(size, scale, RowMetrics::base(), None)
+    }
+
+    pub fn resolve(
+        size: (usize, usize),
+        scale: f32,
+        metrics: RowMetrics,
+        prev_stage: Option<u8>,
+    ) -> Option<Self> {
         let px = |value: f32| (value * scale).round() as i32;
         let width = size.0 as i32;
         let height = px(ROW_HEIGHT);
-        if size.1 < height as usize {
+        if size.1 < height as usize || scale <= 0.0 {
             return None;
         }
-        let narrow = width < px(1600.0);
-        let choose = |(small, large)| px(if narrow { small } else { large });
-        let inset = choose(ROW_INSET);
-        let gap = choose(ROW_GROUP_GAP);
-        let left = inset + px(5.0 * TRANSPORT_TARGET + 4.0 * TRANSPORT_GAP) + gap;
-        let controls = px(CONTROL_WIDTHS.iter().sum::<f32>()) + 3 * gap;
-        let right = width - inset - controls - 3 * gap - px(TIME_GROUP + TIME_SEPARATOR_WIDTH);
-        if left + px(PLAYHEAD_CATCH) < right {
-            return Some(Self {
-                width,
-                top: size.1 as i32 - height,
-                height,
-                scale,
-                left,
-                right,
-                inset,
-                gap,
-                narrow,
-                compact: false,
-            });
-        }
-        // Compact small-window bar: Play/Pause + scrub rail + Fullscreen so small sizes stay live.
-        let compact_left = inset + px(TRANSPORT_TARGET) + gap;
-        let compact_right = width - inset - px(CONTROL_WIDTHS[3]) - gap;
-        (compact_left + px(PLAYHEAD_CATCH) < compact_right).then_some(Self {
+        let logical_w = size.0 as f32 / scale;
+        let (inset_l, gap_l, narrow) = if logical_w < ROW_TINY_WIDTH {
+            (ROW_INSET_TINY, ROW_GROUP_GAP_TINY, true)
+        } else if logical_w < 1600.0 {
+            (ROW_INSET.0, ROW_GROUP_GAP.0, true)
+        } else {
+            (ROW_INSET.1, ROW_GROUP_GAP.1, false)
+        };
+        let ruler_logical = |stage: u8| -> f32 {
+            let transport_n = match stage {
+                0..=4 => 5.0,
+                5 => 3.0,
+                _ => 1.0,
+            };
+            let transport_w = transport_n * TRANSPORT_TARGET + (transport_n - 1.0) * TRANSPORT_GAP;
+            let left_l = inset_l + transport_w + gap_l;
+            let mut right_used = inset_l + CONTROL_WIDTHS[3];
+            if stage >= 2 {
+                right_used += gap_l + MORE_WIDTH;
+            }
+            if stage <= 1 {
+                right_used += gap_l + CONTROL_WIDTHS[2];
+            }
+            if stage <= 2 {
+                right_used += gap_l + metrics.resolution;
+            }
+            if stage <= 3 {
+                right_used += gap_l + metrics.quality;
+            }
+            if stage <= 6 {
+                let time_w = if stage == 0 {
+                    metrics.time_full
+                } else {
+                    metrics.frame_only
+                };
+                right_used += gap_l + TIME_SEPARATOR_WIDTH + gap_l + time_w + gap_l;
+            } else {
+                right_used += gap_l;
+            }
+            logical_w - left_l - right_used
+        };
+        let min_ruler = (logical_w / 3.0).ceil();
+        let fit_shrink = (0..=7u8)
+            .find(|&s| ruler_logical(s) >= min_ruler)
+            .unwrap_or(7);
+        let stage = match prev_stage {
+            None => fit_shrink,
+            Some(prev) if fit_shrink >= prev => fit_shrink,
+            Some(prev) => (0..prev)
+                .find(|&s| ruler_logical(s) >= min_ruler + ROW_HYSTERESIS)
+                .unwrap_or(prev),
+        };
+        let inset = px(inset_l);
+        let gap = px(gap_l);
+        let mut layout = Self {
             width,
             top: size.1 as i32 - height,
             height,
             scale,
-            left: compact_left,
-            right: compact_right,
+            left: 0,
+            right: 0,
             inset,
             gap,
-            narrow: true,
-            compact: true,
-        })
+            narrow,
+            stage,
+            metrics,
+        };
+        let transport_n = layout.transport_buttons().len();
+        let transport_w = px(
+            transport_n as f32 * TRANSPORT_TARGET + (transport_n as f32 - 1.0) * TRANSPORT_GAP,
+        );
+        layout.left = inset + transport_w + gap;
+        layout.right = layout.compute_ruler_right();
+        (layout.left + px(PLAYHEAD_CATCH) < layout.right).then_some(layout)
     }
 
     fn px(self, value: f32) -> i32 {
         (value * self.scale).round() as i32
     }
 
+    #[cfg(test)]
+    pub fn ruler_logical_width(self) -> f32 {
+        (self.right - self.left) as f32 / self.scale
+    }
+
     pub fn reserved(size: (usize, usize), scale: f32) -> u32 {
         Self::new(size, scale).map_or(0, |layout| layout.height as u32)
     }
 
-    fn transport(self) -> [(i32, i32); 5] {
-        std::array::from_fn(|i| {
-            (
-                self.inset + self.px(i as f32 * (TRANSPORT_TARGET + TRANSPORT_GAP)),
-                self.px(TRANSPORT_TARGET),
-            )
-        })
+    fn transport_buttons(self) -> &'static [Transport] {
+        match self.stage {
+            0..=4 => &TRANSPORT,
+            5 => &[Transport::Back, Transport::Play, Transport::Forward],
+            _ => &[Transport::Play],
+        }
     }
 
-    fn controls(self) -> [(i32, i32); 4] {
-        let mut x = self.right + self.gap * 3 + self.px(TIME_GROUP + TIME_SEPARATOR_WIDTH);
-        CONTROL_WIDTHS.map(|width| {
-            let item = (x, self.px(width));
-            x += item.1 + self.gap;
-            item
-        })
+    fn transport_slots(self) -> [Option<((i32, i32), Transport)>; 5] {
+        let buttons = self.transport_buttons();
+        let mut slots = [None; 5];
+        for (i, &button) in buttons.iter().enumerate() {
+            slots[i] = Some((
+                (
+                    self.inset + self.px(i as f32 * (TRANSPORT_TARGET + TRANSPORT_GAP)),
+                    self.px(TRANSPORT_TARGET),
+                ),
+                button,
+            ));
+        }
+        slots
+    }
+
+    fn right_controls_layout(self) -> ([Option<((i32, i32), Choice)>; 4], Option<i32>, Option<(i32, i32)>, i32) {
+        let mut slots = [None; 4];
+        let mut count = 0usize;
+        let mut push = |bounds: (i32, i32), choice: Choice| {
+            slots[count] = Some((bounds, choice));
+            count += 1;
+        };
+        let fs_w = self.px(CONTROL_WIDTHS[3]);
+        let mut cursor = self.width - self.inset - fs_w;
+        push((cursor, fs_w), Choice::Fullscreen);
+        if self.stage >= 2 {
+            let w = self.px(MORE_WIDTH);
+            cursor -= self.gap + w;
+            push((cursor, w), Choice::MoreToggle);
+        }
+        if self.stage <= 1 {
+            let w = self.px(CONTROL_WIDTHS[2]);
+            cursor -= self.gap + w;
+            push((cursor, w), Choice::Pixels);
+        }
+        if self.stage <= 2 {
+            let w = self.px(self.metrics.resolution);
+            cursor -= self.gap + w;
+            push((cursor, w), Choice::Menu(Menu::Resolution));
+        }
+        if self.stage <= 3 {
+            let w = self.px(self.metrics.quality);
+            cursor -= self.gap + w;
+            push((cursor, w), Choice::Menu(Menu::Quality));
+        }
+        if self.stage <= 6 {
+            let sep_w = self.px(TIME_SEPARATOR_WIDTH).max(1);
+            let sep_x = cursor - self.gap - sep_w;
+            let time_w = self.px(if self.stage == 0 {
+                self.metrics.time_full
+            } else {
+                self.metrics.frame_only
+            });
+            let time_x = sep_x - self.gap - time_w;
+            let ruler_right = time_x - self.gap;
+            (slots, Some(sep_x), Some((time_x, time_w)), ruler_right)
+        } else {
+            (slots, None, None, cursor - self.gap)
+        }
+    }
+
+    fn compute_ruler_right(self) -> i32 {
+        self.right_controls_layout().3
+    }
+
+    fn control_bounds(self, target: Choice) -> Option<(i32, i32)> {
+        self.right_controls_layout()
+            .0
+            .into_iter()
+            .flatten()
+            .find_map(|(bounds, choice)| (choice == target).then_some(bounds))
+    }
+
+    fn more_root_items(self) -> Vec<MoreItem> {
+        let mut items = Vec::with_capacity(7);
+        if self.stage >= 4 {
+            items.push(MoreItem::Quality);
+        }
+        if self.stage >= 3 {
+            items.push(MoreItem::Resolution);
+        }
+        if self.stage >= 2 {
+            items.push(MoreItem::Pixels);
+        }
+        if self.stage >= 6 {
+            items.push(MoreItem::Transport(Transport::Back));
+            items.push(MoreItem::Transport(Transport::Forward));
+        }
+        if self.stage >= 5 {
+            items.push(MoreItem::Transport(Transport::Start));
+            items.push(MoreItem::Transport(Transport::End));
+        }
+        items
+    }
+
+    pub fn reconcile_menu(self, menu: Option<Menu>) -> Option<Menu> {
+        match menu {
+            Some(Menu::Quality) if self.stage >= 4 => Some(Menu::More(MorePage::Quality)),
+            Some(Menu::More(MorePage::Quality)) if self.stage < 4 => Some(Menu::Quality),
+            Some(Menu::Resolution) if self.stage >= 3 => Some(Menu::More(MorePage::Resolution)),
+            Some(Menu::More(MorePage::Resolution)) if self.stage < 3 => Some(Menu::Resolution),
+            Some(Menu::More(MorePage::Root)) if self.stage < 2 => None,
+            Some(Menu::View) if !self.top_group_fits() => None,
+            other => other,
+        }
     }
 
     fn top_group(self) -> (i32, i32) {
@@ -354,33 +545,77 @@ impl Layout {
         (self.width - self.px(width) - inset, inset)
     }
 
-    fn popup_shape(self, menu: Menu, fluid: bool) -> (i32, i32, i32, i32) {
+    pub fn top_group_fits(self) -> bool {
+        let (small, large) = TOP_RIGHT_INSET;
+        let inset = self.px(if self.narrow { small } else { large });
+        let (x, y) = self.top_group();
+        x >= inset && y + self.px(TOP_CONTROL_HEIGHT) + inset <= self.top
+    }
+
+    pub fn popup_rect(self, menu: Menu, fluid: bool) -> PopupRect {
         let px = |u| self.px(u);
-        let width = px(MENU_WIDTH);
-        let header = if menu == Menu::Quality { px(24.0) } else { 0 };
-        let reason = if menu == Menu::Quality && fluid {
+        let width = px(MENU_WIDTH).min((self.width - 2 * px(MENU_EDGE_INSET)).max(px(140.0)));
+        let header = match menu {
+            Menu::Quality => px(24.0),
+            Menu::More(MorePage::Quality | MorePage::Resolution) => px(MENU_ITEM_HEIGHT),
+            _ => 0,
+        };
+        let rows = match menu {
+            Menu::Quality | Menu::More(MorePage::Quality) => QUALITIES.len(),
+            Menu::Resolution | Menu::More(MorePage::Resolution) => RESOLUTIONS.len(),
+            Menu::View => rendom_render::View::ALL.len(),
+            Menu::More(MorePage::Root) => self.more_root_items().len(),
+        };
+        let reason = if matches!(menu, Menu::Quality | Menu::More(MorePage::Quality)) && fluid {
             px(42.0)
         } else {
             0
         };
-        let height =
-            px(2.0 * MENU_INSET) + header + reason + px(MENU_ITEM_HEIGHT) * options(menu) as i32;
-        let (x, y) = if menu == Menu::View {
-            let (x, y) = self.top_group();
-            (x, y + px(TOP_CONTROL_HEIGHT + MENU_GAP))
+        let inset = px(MENU_INSET);
+        let content_height = header + reason + px(MENU_ITEM_HEIGHT) * rows as i32;
+        let full_height = 2 * inset + content_height;
+        let edge = px(MENU_EDGE_INSET);
+        let (anchor_x, top, max_height) = if menu == Menu::View {
+            let (tx, ty) = self.top_group();
+            let top = ty + px(TOP_CONTROL_HEIGHT + MENU_GAP);
+            let avail = (self.top - top - edge).max(px(MENU_ITEM_HEIGHT) + 2 * inset);
+            (tx, top, avail)
         } else {
-            let (x, w) = self.controls()[if menu == Menu::Quality { 0 } else { 1 }];
-            (x + w - width, self.top - px(MENU_GAP) - height)
+            let target = match menu {
+                Menu::Quality => Choice::Menu(Menu::Quality),
+                Menu::Resolution => Choice::Menu(Menu::Resolution),
+                Menu::More(_) => Choice::MoreToggle,
+                Menu::View => unreachable!(),
+            };
+            let (ax, aw) = self
+                .control_bounds(target)
+                .unwrap_or((self.width - self.inset - px(MORE_WIDTH), px(MORE_WIDTH)));
+            let avail = (self.top - px(MENU_GAP) - edge).max(px(MENU_ITEM_HEIGHT) + 2 * inset);
+            let h = full_height.min(avail);
+            (ax + aw - width, (self.top - px(MENU_GAP) - h).max(edge), avail)
         };
-        (
-            x.clamp(
-                px(MENU_EDGE_INSET),
-                (self.width - width - px(MENU_EDGE_INSET)).max(px(MENU_EDGE_INSET)),
-            ),
-            y.max(0),
+        let height = full_height.min(max_height);
+        let inner_height = (height - 2 * inset).max(1);
+        let max_scroll = (content_height - inner_height).max(0);
+        let x = anchor_x.clamp(edge, (self.width - width - edge).max(edge));
+        PopupRect {
+            x,
+            y: top,
             width,
             height,
-        )
+            content_height,
+            max_scroll,
+            header,
+        }
+    }
+
+    pub fn over_popup(self, x: f32, y: f32, menu: Option<Menu>, fluid: bool) -> bool {
+        let Some(menu) = menu else {
+            return false;
+        };
+        let rect = self.popup_rect(menu, fluid);
+        let (x, y) = (x as i32, y as i32);
+        (rect.x..rect.x + rect.width).contains(&x) && (rect.y..rect.y + rect.height).contains(&y)
     }
 
     pub fn click(
@@ -388,77 +623,80 @@ impl Layout {
         x: f32,
         y: f32,
         menu: Option<Menu>,
+        menu_scroll: i32,
         aspect: [u32; 2],
         fluid: bool,
     ) -> Option<Choice> {
         let (x, y) = (x as i32, y as i32);
         let contains = |(left, width)| (left..left + width).contains(&x);
         if let Some(menu) = menu {
-            let (left, top, width, height) = self.popup_shape(menu, fluid);
-            if (top..top + height).contains(&y) && contains((left, width)) {
-                let header = if menu == Menu::Quality {
-                    self.px(24.0)
-                } else {
-                    0
-                };
-                let content = y - top - self.px(MENU_INSET) - header;
+            let rect = self.popup_rect(menu, fluid);
+            if (rect.y..rect.y + rect.height).contains(&y) && contains((rect.x, rect.width)) {
+                let inset = self.px(MENU_INSET);
+                let scroll = menu_scroll.clamp(0, rect.max_scroll);
+                let local_y = y - rect.y - inset + scroll;
+                if local_y < 0 {
+                    return Some(Choice::Dismiss);
+                }
+                if matches!(menu, Menu::More(MorePage::Quality | MorePage::Resolution))
+                    && local_y < rect.header
+                {
+                    return Some(Choice::Menu(Menu::More(MorePage::Root)));
+                }
+                let content = local_y - rect.header;
                 if content < 0 {
                     return Some(Choice::Dismiss);
                 }
                 let index = (content / self.px(MENU_ITEM_HEIGHT)) as usize;
                 return match menu {
-                    Menu::Quality => QUALITIES.get(index).map(|name| Choice::Quality(name)),
+                    Menu::Quality | Menu::More(MorePage::Quality) => {
+                        QUALITIES.get(index).map(|name| Choice::Quality(name))
+                    }
                     Menu::View => rendom_render::View::ALL
                         .get(index)
                         .copied()
                         .map(Choice::View),
-                    Menu::Resolution => RESOLUTIONS
+                    Menu::Resolution | Menu::More(MorePage::Resolution) => RESOLUTIONS
                         .get(index)
                         .copied()
                         .filter(|&size| same_shape(size, aspect))
                         .map(Choice::Resolution),
+                    Menu::More(MorePage::Root) => {
+                        self.more_root_items().get(index).copied().map(|item| match item {
+                            MoreItem::Quality => Choice::Menu(Menu::More(MorePage::Quality)),
+                            MoreItem::Resolution => Choice::Menu(Menu::More(MorePage::Resolution)),
+                            MoreItem::Pixels => Choice::Pixels,
+                            MoreItem::Transport(button) => Choice::Transport(button),
+                        })
+                    }
                 }
                 .or(Some(Choice::Dismiss));
             }
         }
-        let (tx, ty) = self.top_group();
-        if tx >= self.inset && (ty..ty + self.px(TOP_CONTROL_HEIGHT)).contains(&y) {
-            let view = self.px(VIEW_WIDTH);
-            if contains((tx, view)) {
-                return Some(Choice::Menu(Menu::View));
-            }
-            let left = tx + view + self.px(TOP_CONTROL_GAP);
-            let half = self.px(CAMERA_SEGMENTS_WIDTH) / 2;
-            if contains((left, half * 2)) {
-                return Some(Choice::Camera(x >= left + half));
+        if self.top_group_fits() {
+            let (tx, ty) = self.top_group();
+            if (ty..ty + self.px(TOP_CONTROL_HEIGHT)).contains(&y) {
+                let view = self.px(VIEW_WIDTH);
+                if contains((tx, view)) {
+                    return Some(Choice::Menu(Menu::View));
+                }
+                let left = tx + view + self.px(TOP_CONTROL_GAP);
+                let half = self.px(CAMERA_SEGMENTS_WIDTH) / 2;
+                if contains((left, half * 2)) {
+                    return Some(Choice::Camera(x >= left + half));
+                }
             }
         }
         let button_top = self.top + (self.height - self.px(CONTROL_HEIGHT)) / 2;
         if (button_top..button_top + self.px(CONTROL_HEIGHT)).contains(&y) {
-            if self.compact {
-                if contains((self.inset, self.px(TRANSPORT_TARGET))) {
-                    return Some(Choice::Transport(Transport::Play));
+            for (bounds, button) in self.transport_slots().into_iter().flatten() {
+                if contains(bounds) {
+                    return Some(Choice::Transport(button));
                 }
-                let fs_w = self.px(CONTROL_WIDTHS[3]);
-                if contains((self.width - self.inset - fs_w, fs_w)) {
-                    return Some(Choice::Fullscreen);
-                }
-            } else {
-                for (bounds, button) in self.transport().into_iter().zip(TRANSPORT) {
-                    if contains(bounds) {
-                        return Some(Choice::Transport(button));
-                    }
-                }
-                let actions = [
-                    Choice::Menu(Menu::Quality),
-                    Choice::Menu(Menu::Resolution),
-                    Choice::Pixels,
-                    Choice::Fullscreen,
-                ];
-                for (bounds, action) in self.controls().into_iter().zip(actions) {
-                    if contains(bounds) {
-                        return Some(action);
-                    }
+            }
+            for (bounds, action) in self.right_controls_layout().0.into_iter().flatten() {
+                if contains(bounds) {
+                    return Some(action);
                 }
             }
         }
@@ -610,12 +848,32 @@ fn paint_transport(canvas: &mut Canvas, layout: Layout, view: &View<'_>) {
             },
         );
     };
-    if layout.compact {
-        draw_button(canvas, (layout.inset, px(TRANSPORT_TARGET)), Transport::Play);
-    } else {
-        for (bounds, button) in layout.transport().into_iter().zip(TRANSPORT) {
-            draw_button(canvas, bounds, button);
-        }
+    for (bounds, button) in layout.transport_slots().into_iter().flatten() {
+        draw_button(canvas, bounds, button);
+    }
+}
+
+fn tabular_width(font: &Typeface, text: &str, size: f32) -> i32 {
+    let cell = font.measure("0", size).0 as i32;
+    let mut width = 0;
+    for glyph in text.chars() {
+        let mut encoded = [0; 4];
+        let glyph = glyph.encode_utf8(&mut encoded);
+        width += if glyph.as_bytes()[0].is_ascii_digit() {
+            cell
+        } else {
+            font.measure(glyph, size).0 as i32
+        };
+    }
+    width
+}
+
+fn paint_ellipsis(canvas: &mut Canvas, cx: i32, cy: i32, scale: f32, colour: [u8; 3]) {
+    let d = (2.5 * scale).round().max(2.0) as i32;
+    let r = d / 2;
+    let step = (5.0 * scale).round().max(4.0) as i32;
+    for dx in [-step, 0, step] {
+        rounded(canvas, cx + dx - d / 2, cy - d / 2, d, d, r, colour);
     }
 }
 
@@ -1157,6 +1415,43 @@ fn resolution_label([w, h]: [u32; 2]) -> String {
 }
 
 impl Timeline {
+    pub fn measure_row(
+        &self,
+        scale: f32,
+        frame: u32,
+        fps: f64,
+        selected_quality: &str,
+        resolution: [u32; 2],
+    ) -> RowMetrics {
+        let base = RowMetrics::base();
+        if scale <= 0.0 {
+            return base;
+        }
+        let num_size = TIME_LABEL * scale;
+        let label_size = MAIN_LABEL * scale;
+        let sec_text = format!("{:.3} s", f64::from(frame) / fps.max(1.0));
+        let frame_text = format!("F {frame:05}");
+        let sec_w = tabular_width(&self.font, &sec_text, num_size) as f32 / scale;
+        let frame_w = tabular_width(&self.font, &frame_text, num_size) as f32 / scale;
+        let time_full = base.time_full.max((sec_w + BADGE_GAP + frame_w).ceil());
+        let frame_only = base.frame_only.max(frame_w.ceil());
+        let dropdown_pad = MENU_ITEM_PAD + CHEVRON_SIZE + TOP_CONTROL_PAD + 4.0;
+        let q_text = quality_label(selected_quality);
+        let quality = base
+            .quality
+            .max((self.font.measure(q_text, label_size).0 as f32 / scale + dropdown_pad).ceil());
+        let r_text = resolution_label(resolution);
+        let resolution = base
+            .resolution
+            .max((self.font.measure(&r_text, label_size).0 as f32 / scale + dropdown_pad).ceil());
+        RowMetrics {
+            time_full,
+            frame_only,
+            quality,
+            resolution,
+        }
+    }
+
     pub fn draw(
         &mut self,
         size: (usize, usize),
@@ -1164,7 +1459,7 @@ impl Timeline {
         view: View<'_>,
     ) -> Result<Vec<Panel>, Error> {
         use super::icons;
-        let Some(layout) = Layout::new(size, scale) else {
+        let Some(layout) = view.controls.layout.or_else(|| Layout::new(size, scale)) else {
             return Ok(Vec::new());
         };
         let px = |value| layout.px(value);
@@ -1396,48 +1691,28 @@ impl Timeline {
             paint_transport(&mut canvas, layout, &view);
             loop_hint = paint_ruler(font, &mut canvas, layout, &view);
             let top = px((ROW_HEIGHT - CONTROL_HEIGHT) / 2.0);
-            if layout.compact {
-                let fs_w = px(CONTROL_WIDTHS[3]);
-                let fs_x = layout.width - layout.inset - fs_w;
-                if let Some(colour) = state_fill(&view, Some(Choice::Fullscreen), false) {
-                    rounded(
-                        &mut canvas,
-                        fs_x,
-                        top,
-                        fs_w,
-                        px(CONTROL_HEIGHT),
-                        px(BUTTON_RADIUS),
-                        colour,
-                    );
-                }
-                let icon = if view.controls.fullscreen {
-                    &icons::FULLSCREEN_EXIT
-                } else {
-                    &icons::FULLSCREEN
-                };
-                icon.paint(
-                    &mut canvas,
-                    fs_x + fs_w / 2,
-                    layout.height / 2,
-                    px(ICON_SIZE),
-                    SECONDARY_TEXT,
-                );
-            } else {
+            let (right_controls, sep_x, time_box, _) = layout.right_controls_layout();
+            if let Some((time_x, _)) = time_box {
                 let y = px((ROW_HEIGHT - 16.0) / 2.0);
-                let time = format!("{:.3} s", f64::from(view.frame) / view.span.fps);
-                let x = layout.right + layout.gap;
                 let number_size = TIME_LABEL * scale;
-                let end = tabular(font, &mut canvas, x, y, &time, number_size, MAIN_TEXT);
-                tabular(
-                    font,
-                    &mut canvas,
-                    end + px(BADGE_GAP),
-                    y,
-                    &format!("F {:05}", view.frame),
-                    number_size,
-                    SECONDARY_TEXT,
-                );
-                let separator = x + px(TIME_GROUP) + layout.gap;
+                let frame_text = format!("F {:05}", view.frame);
+                if layout.stage == 0 {
+                    let time = format!("{:.3} s", f64::from(view.frame) / view.span.fps);
+                    let end = tabular(font, &mut canvas, time_x, y, &time, number_size, MAIN_TEXT);
+                    tabular(
+                        font,
+                        &mut canvas,
+                        end + px(BADGE_GAP),
+                        y,
+                        &frame_text,
+                        number_size,
+                        SECONDARY_TEXT,
+                    );
+                } else {
+                    tabular(font, &mut canvas, time_x, y, &frame_text, number_size, MAIN_TEXT);
+                }
+            }
+            if let Some(separator) = sep_x {
                 canvas.fill_rect(
                     separator,
                     px((ROW_HEIGHT - TIME_SEPARATOR_HEIGHT) / 2.0),
@@ -1445,68 +1720,91 @@ impl Timeline {
                     px(TIME_SEPARATOR_HEIGHT),
                     PANEL_EDGE,
                 );
-                let captions = [
-                    quality_label(view.controls.selected).to_owned(),
-                    resolution_label(view.controls.resolution),
-                    "1:1".to_owned(),
-                    String::new(),
-                ];
-                let choices = [
-                    Choice::Menu(Menu::Quality),
-                    Choice::Menu(Menu::Resolution),
-                    Choice::Pixels,
-                    Choice::Fullscreen,
-                ];
-                for (index, ((x, width), text)) in
-                    layout.controls().into_iter().zip(captions).enumerate()
-                {
-                    let action = choices[index];
-                    let open =
-                        matches!(action, Choice::Menu(menu) if view.controls.menu == Some(menu));
-                    let selected = action == Choice::Pixels && view.controls.pixels;
-                    let fill =
-                        state_fill(&view, Some(action), selected).or(open.then_some(HOVER_FILL));
-                    if let Some(colour) = fill {
-                        rounded(
+            }
+            for ((x, width), action) in right_controls.into_iter().flatten() {
+                let open = match action {
+                    Choice::Menu(menu) => view.controls.menu == Some(menu),
+                    Choice::MoreToggle => matches!(view.controls.menu, Some(Menu::More(_))),
+                    _ => false,
+                };
+                let selected = action == Choice::Pixels && view.controls.pixels;
+                let fill =
+                    state_fill(&view, Some(action), selected).or(open.then_some(HOVER_FILL));
+                if let Some(colour) = fill {
+                    rounded(
+                        &mut canvas,
+                        x,
+                        top,
+                        width,
+                        px(CONTROL_HEIGHT),
+                        px(BUTTON_RADIUS),
+                        colour,
+                    );
+                }
+                match action {
+                    Choice::Menu(Menu::Quality) => {
+                        let text = quality_label(view.controls.selected);
+                        font.draw(
                             &mut canvas,
-                            x,
-                            top,
-                            width,
-                            px(CONTROL_HEIGHT),
-                            px(BUTTON_RADIUS),
-                            colour,
+                            x + px(MENU_ITEM_PAD),
+                            px((ROW_HEIGHT - 18.0) / 2.0),
+                            text,
+                            MAIN_LABEL * scale,
+                            MAIN_TEXT,
+                        );
+                        let icon = if open {
+                            &icons::CHEVRON_UP
+                        } else {
+                            &icons::CHEVRON_DOWN
+                        };
+                        icon.paint(
+                            &mut canvas,
+                            x + width - px(TOP_CONTROL_PAD),
+                            layout.height / 2,
+                            px(CHEVRON_SIZE),
+                            SECONDARY_TEXT,
                         );
                     }
-                    let colour = if selected { ACTIVE_ORANGE } else { MAIN_TEXT };
-                    if index < 3 {
-                        let text_x = if index == 2 {
-                            x + (width - font.measure(&text, MAIN_LABEL * scale).0 as i32) / 2
+                    Choice::Menu(Menu::Resolution) => {
+                        let text = resolution_label(view.controls.resolution);
+                        font.draw(
+                            &mut canvas,
+                            x + px(MENU_ITEM_PAD),
+                            px((ROW_HEIGHT - 18.0) / 2.0),
+                            &text,
+                            MAIN_LABEL * scale,
+                            MAIN_TEXT,
+                        );
+                        let icon = if open {
+                            &icons::CHEVRON_UP
                         } else {
-                            x + px(MENU_ITEM_PAD)
+                            &icons::CHEVRON_DOWN
                         };
+                        icon.paint(
+                            &mut canvas,
+                            x + width - px(TOP_CONTROL_PAD),
+                            layout.height / 2,
+                            px(CHEVRON_SIZE),
+                            SECONDARY_TEXT,
+                        );
+                    }
+                    Choice::Pixels => {
+                        let text = "1:1";
+                        let colour = if selected { ACTIVE_ORANGE } else { MAIN_TEXT };
+                        let text_x = x + (width - font.measure(text, MAIN_LABEL * scale).0 as i32) / 2;
                         font.draw(
                             &mut canvas,
                             text_x,
                             px((ROW_HEIGHT - 18.0) / 2.0),
-                            &text,
+                            text,
                             MAIN_LABEL * scale,
                             colour,
                         );
-                        if index < 2 {
-                            let icon = if open {
-                                &icons::CHEVRON_UP
-                            } else {
-                                &icons::CHEVRON_DOWN
-                            };
-                            icon.paint(
-                                &mut canvas,
-                                x + width - px(TOP_CONTROL_PAD),
-                                layout.height / 2,
-                                px(CHEVRON_SIZE),
-                                SECONDARY_TEXT,
-                            );
-                        }
-                    } else {
+                    }
+                    Choice::MoreToggle => {
+                        paint_ellipsis(&mut canvas, x + width / 2, layout.height / 2, scale, MAIN_TEXT);
+                    }
+                    Choice::Fullscreen => {
                         let icon = if view.controls.fullscreen {
                             &icons::FULLSCREEN_EXIT
                         } else {
@@ -1520,6 +1818,7 @@ impl Timeline {
                             SECONDARY_TEXT,
                         );
                     }
+                    _ => (),
                 }
             }
             panels.push(
@@ -1587,7 +1886,7 @@ impl Timeline {
             );
         }
 
-        if view.opacity != 0 && layout.top_group().0 >= layout.inset {
+        if view.opacity != 0 && layout.top_group_fits() {
             let (x, y) = layout.top_group();
             let top_height = px(TOP_CONTROL_HEIGHT);
             let view_width = px(VIEW_WIDTH);
@@ -1758,85 +2057,124 @@ impl Timeline {
         }
 
         if let Some(menu) = view.controls.menu {
-            let (x, top, width, height) = layout.popup_shape(menu, view.controls.fluid);
-            let mut canvas = panel(width, height, px(PANEL_RADIUS), px(PANEL_EDGE_WIDTH), MENU)?;
-            let (caption, header) = if menu == Menu::Quality {
-                ("Quality", px(24.0))
-            } else {
-                ("", 0)
-            };
+            let rect = layout.popup_rect(menu, view.controls.fluid);
+            let (x, top, width, height) = (rect.x, rect.y, rect.width, rect.height);
             let pad = px(MENU_INSET);
             let item_pad = px(MENU_ITEM_PAD);
-            font.draw(
-                &mut canvas,
-                pad + item_pad,
-                pad + px(7.0),
-                caption,
-                HELP_LABEL * scale,
-                SECONDARY_TEXT,
-            );
-            let mut row =
-                |index: usize, label: &str, action: Choice, selected: bool, enabled: bool| {
-                    let y = pad + header + px(MENU_ITEM_HEIGHT) * index as i32;
-                    if enabled && let Some(color) = state_fill(&view, Some(action), false) {
-                        rounded(
-                            &mut canvas,
-                            pad,
-                            y,
-                            width - 2 * pad,
-                            px(MENU_ITEM_HEIGHT),
-                            px(BUTTON_RADIUS),
-                            color,
-                        );
-                    }
-                    let color = if selected {
-                        ACTIVE_ORANGE
-                    } else if enabled {
-                        MAIN_TEXT
-                    } else {
-                        DISABLED_TEXT
-                    };
-                    font.draw(
-                        &mut canvas,
-                        pad + item_pad,
-                        y + px((MENU_ITEM_HEIGHT - 18.0) / 2.0),
-                        label,
-                        MAIN_LABEL * scale,
-                        color,
-                    );
-                    if selected {
-                        let d = px(4.0);
-                        rounded(
-                            &mut canvas,
-                            width - pad - item_pad - d,
-                            y + (px(MENU_ITEM_HEIGHT) - d) / 2,
-                            d,
-                            d,
-                            d / 2,
-                            ACTIVE_ORANGE,
-                        );
-                    }
-                };
+            let item_h = px(MENU_ITEM_HEIGHT);
+            let scroll = view.controls.menu_scroll.clamp(0, rect.max_scroll);
+            let inner_w = (width - 2 * pad).max(1);
+            let inner_h = (height - 2 * pad).max(1);
+            let content_h = rect.content_height.max(inner_h);
+            let mut inner = Canvas::new(inner_w as u32, content_h as u32, MENU)?;
+            let header = rect.header;
             match menu {
                 Menu::Quality => {
+                    font.draw(
+                        &mut inner,
+                        item_pad,
+                        px(7.0),
+                        "Quality",
+                        HELP_LABEL * scale,
+                        SECONDARY_TEXT,
+                    );
+                }
+                Menu::More(MorePage::Quality | MorePage::Resolution) => {
+                    let back_action = Choice::Menu(Menu::More(MorePage::Root));
+                    if let Some(color) = state_fill(&view, Some(back_action), false) {
+                        rounded(&mut inner, 0, 0, inner_w, item_h, px(BUTTON_RADIUS), color);
+                    }
+                    let title = if menu == Menu::More(MorePage::Quality) {
+                        "‹  Quality"
+                    } else {
+                        "‹  Resolution"
+                    };
+                    font.draw(
+                        &mut inner,
+                        item_pad,
+                        px((MENU_ITEM_HEIGHT - 18.0) / 2.0),
+                        title,
+                        MAIN_LABEL * scale,
+                        SECONDARY_TEXT,
+                    );
+                    inner.draw_hline(item_pad, inner_w - item_pad, item_h - 1, PANEL_EDGE);
+                }
+                _ => (),
+            }
+            let mut row = |index: usize,
+                           label: &str,
+                           right_text: Option<&str>,
+                           action: Choice,
+                           selected: bool,
+                           enabled: bool| {
+                let y = header + item_h * index as i32;
+                if enabled && let Some(color) = state_fill(&view, Some(action), false) {
+                    rounded(&mut inner, 0, y, inner_w, item_h, px(BUTTON_RADIUS), color);
+                }
+                let color = if selected {
+                    ACTIVE_ORANGE
+                } else if enabled {
+                    MAIN_TEXT
+                } else {
+                    DISABLED_TEXT
+                };
+                let right_w = right_text.map_or(0, |text| {
+                    font.measure(text, TIME_LABEL * scale).0 as i32 + px(8.0)
+                });
+                let max_label_w = (inner_w - 2 * item_pad - right_w - if selected { px(12.0) } else { 0 }).max(16);
+                let label = fit_text(font, label, MAIN_LABEL * scale, max_label_w);
+                font.draw(
+                    &mut inner,
+                    item_pad,
+                    y + px((MENU_ITEM_HEIGHT - 18.0) / 2.0),
+                    &label,
+                    MAIN_LABEL * scale,
+                    color,
+                );
+                if let Some(right_text) = right_text {
+                    let rw = font.measure(right_text, TIME_LABEL * scale).0 as i32;
+                    font.draw(
+                        &mut inner,
+                        inner_w - item_pad - rw,
+                        y + px((MENU_ITEM_HEIGHT - 16.0) / 2.0),
+                        right_text,
+                        TIME_LABEL * scale,
+                        SECONDARY_TEXT,
+                    );
+                } else if selected {
+                    let d = px(4.0);
+                    rounded(
+                        &mut inner,
+                        inner_w - item_pad - d,
+                        y + (item_h - d) / 2,
+                        d,
+                        d,
+                        d / 2,
+                        ACTIVE_ORANGE,
+                    );
+                }
+            };
+            match menu {
+                Menu::Quality | Menu::More(MorePage::Quality) => {
                     for (i, name) in QUALITIES.into_iter().enumerate() {
                         row(
                             i,
                             quality_label(name),
+                            None,
                             Choice::Quality(name),
                             name == view.controls.selected,
                             !view.controls.fluid || name != Quality::FAST,
                         );
                     }
                     if view.controls.fluid {
-                        let y = pad + header + px(MENU_ITEM_HEIGHT) * QUALITIES.len() as i32;
-                        let left = pad + item_pad;
-                        canvas.draw_hline(left, width - left, y + px(6.0), PANEL_EDGE);
+                        let y = header + item_h * QUALITIES.len() as i32;
+                        let left = item_pad;
+                        inner.draw_hline(left, inner_w - left, y + px(6.0), PANEL_EDGE);
                         let (reason, detail) = super::FAST_NEEDS_MODELS
                             .split_once(": ")
                             .expect("Fast reason");
                         font.draw(
-                            &mut canvas,
+                            &mut inner,
                             left,
                             y + px(11.0),
                             &format!("{reason}:"),
@@ -1844,7 +2182,7 @@ impl Timeline {
                             SECONDARY_TEXT,
                         );
                         font.draw(
-                            &mut canvas,
+                            &mut inner,
                             left,
                             y + px(25.0),
                             detail,
@@ -1864,13 +2202,14 @@ impl Timeline {
                         row(
                             i,
                             &name,
+                            None,
                             Choice::View(mode),
                             mode == view.controls.view,
                             available,
                         );
                     }
                 }
-                Menu::Resolution => {
+                Menu::Resolution | Menu::More(MorePage::Resolution) => {
                     for (i, size @ [w, h]) in RESOLUTIONS.into_iter().enumerate() {
                         let enabled = same_shape(size, view.controls.resolution);
                         let label = if enabled {
@@ -1881,12 +2220,94 @@ impl Timeline {
                         row(
                             i,
                             &label,
+                            None,
                             Choice::Resolution(size),
                             size == view.controls.resolution,
                             enabled,
                         );
                     }
                 }
+                Menu::More(MorePage::Root) => {
+                    for (i, item) in layout.more_root_items().into_iter().enumerate() {
+                        match item {
+                            MoreItem::Quality => {
+                                let value = format!("{} ›", quality_label(view.controls.selected));
+                                row(
+                                    i,
+                                    "Quality",
+                                    Some(&value),
+                                    Choice::Menu(Menu::More(MorePage::Quality)),
+                                    false,
+                                    true,
+                                );
+                            }
+                            MoreItem::Resolution => {
+                                let value =
+                                    format!("{} ›", resolution_label(view.controls.resolution));
+                                row(
+                                    i,
+                                    "Resolution",
+                                    Some(&value),
+                                    Choice::Menu(Menu::More(MorePage::Resolution)),
+                                    false,
+                                    true,
+                                );
+                            }
+                            MoreItem::Pixels => {
+                                row(
+                                    i,
+                                    "1:1 pixels",
+                                    None,
+                                    Choice::Pixels,
+                                    view.controls.pixels,
+                                    true,
+                                );
+                            }
+                            MoreItem::Transport(button) => {
+                                let label = match button {
+                                    Transport::Start => "Jump to start",
+                                    Transport::Back => "Previous frame",
+                                    Transport::Forward => "Next frame",
+                                    Transport::End => "Jump to end",
+                                    Transport::Play => "Play / Pause",
+                                };
+                                row(i, label, None, Choice::Transport(button), false, true);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut canvas = panel(width, height, px(PANEL_RADIUS), px(PANEL_EDGE_WIDTH), MENU)?;
+            let (inner_rgb, _) = inner.into_pixels();
+            let stride = inner_w as usize * 3;
+            for dy in 0..inner_h {
+                let sy = (dy + scroll) as usize;
+                if sy < content_h as usize {
+                    let row_start = sy * stride;
+                    for dx in 0..inner_w {
+                        let o = row_start + dx as usize * 3;
+                        canvas.set_pixel(
+                            pad + dx,
+                            pad + dy,
+                            [inner_rgb[o], inner_rgb[o + 1], inner_rgb[o + 2]],
+                        );
+                    }
+                }
+            }
+            if rect.max_scroll > 0 {
+                let track_h = inner_h;
+                let thumb_h = ((inner_h * inner_h) / content_h).max(px(16.0)).min(track_h);
+                let thumb_y = pad + ((track_h - thumb_h) * scroll) / rect.max_scroll.max(1);
+                let thumb_w = px(3.0).max(2);
+                rounded(
+                    &mut canvas,
+                    width - px(4.0) - thumb_w,
+                    thumb_y,
+                    thumb_w,
+                    thumb_h,
+                    thumb_w / 2,
+                    TIME_RANGE_EDGES,
+                );
             }
             panels.push(self.popup.finish(
                 5,
@@ -1965,5 +2386,118 @@ impl Surface {
             opacity,
             pixels: self.pixels.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn responsive_row_keeps_ruler_at_least_one_third_across_all_widths() {
+        let metrics = RowMetrics::base();
+        for scale in [1.0_f32, 1.5_f32] {
+            for logical_w in 200..=1650 {
+                let phys_w = (logical_w as f32 * scale).round() as usize;
+                let phys_h = (600.0 * scale).round() as usize;
+                let layout = Layout::resolve((phys_w, phys_h), scale, metrics, None)
+                    .unwrap_or_else(|| panic!("missing layout at logical {logical_w} scale {scale}"));
+                let c = phys_w as f32 / scale;
+                let min_ruler = (c / 3.0).ceil();
+                let actual = layout.ruler_logical_width();
+                assert!(
+                    actual + 1.0 >= min_ruler,
+                    "ruler {actual:.1} < min {min_ruler:.1} at logical {logical_w} (scale {scale}, stage {})",
+                    layout.stage
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn responsive_row_matches_agreed_stage_boundaries() {
+        let metrics = RowMetrics::base();
+        let stage_at = |w: usize| Layout::resolve((w, 600), 1.0, metrics, None).unwrap().stage;
+        assert_eq!(stage_at(1280), 0);
+        assert_eq!(stage_at(1120), 0);
+        assert_eq!(stage_at(920), 0);
+        assert_eq!(stage_at(919), 1);
+        assert_eq!(stage_at(812), 1);
+        assert_eq!(stage_at(811), 2);
+        assert_eq!(stage_at(806), 2);
+        assert_eq!(stage_at(805), 3);
+        assert_eq!(stage_at(662), 3);
+        assert_eq!(stage_at(661), 4);
+        assert_eq!(stage_at(542), 4);
+        assert_eq!(stage_at(541), 5);
+        assert_eq!(stage_at(440), 5);
+        assert_eq!(stage_at(439), 6);
+        assert_eq!(stage_at(338), 6);
+        assert_eq!(stage_at(337), 7);
+        assert_eq!(stage_at(240), 7);
+        assert_eq!(stage_at(239), 7);
+        assert_eq!(stage_at(200), 7);
+        // 1120 physical at 144 DPI (scale 1.5) is ~747 logical -> stage 3 (resolution in More)
+        let hidpi = Layout::resolve((1120, 640), 1.5, metrics, None).unwrap();
+        assert_eq!(hidpi.stage, 3);
+        assert!(hidpi.ruler_logical_width() >= (1120.0_f32 / 1.5 / 3.0).ceil() - 1.0);
+    }
+
+    #[test]
+    fn responsive_row_hysteresis_requires_16px_on_expand_and_none_on_shrink() {
+        let metrics = RowMetrics::base();
+        // Start at stage 1 (900px)
+        let mut stage = Some(Layout::resolve((900, 600), 1.0, metrics, None).unwrap().stage);
+        assert_eq!(stage, Some(1));
+        // Expanding to 920px gives exact C/3 (0px extra) -> must stay at stage 1
+        let at_920 = Layout::resolve((920, 600), 1.0, metrics, stage).unwrap();
+        assert_eq!(at_920.stage, 1);
+        // Expanding to 943px gives 943 - 613 = 330, min = 315 (only +15px extra) -> still stage 1
+        let at_943 = Layout::resolve((943, 600), 1.0, metrics, stage).unwrap();
+        assert_eq!(at_943.stage, 1);
+        // Expanding to 944px gives 944 - 613 = 331, min = 315 (+16px extra) -> restores stage 0!
+        let at_944 = Layout::resolve((944, 600), 1.0, metrics, stage).unwrap();
+        assert_eq!(at_944.stage, 0);
+        stage = Some(at_944.stage);
+        // Shrinking to 919px must collapse immediately to stage 1 (no hysteresis on shrink)
+        let at_919 = Layout::resolve((919, 600), 1.0, metrics, stage).unwrap();
+        assert_eq!(at_919.stage, 1);
+    }
+
+    #[test]
+    fn responsive_row_long_labels_collapse_earlier_and_menu_reconciles_safely() {
+        let wide_labels = RowMetrics {
+            time_full: 170.0,
+            frame_only: 82.0,
+            quality: 96.0,
+            resolution: 112.0,
+        };
+        let layout = Layout::resolve((920, 600), 1.0, wide_labels, None).unwrap();
+        assert!(layout.stage > 0, "longer labels must collapse earlier than 920");
+        assert!(layout.ruler_logical_width() + 1.0 >= (920.0_f32 / 3.0).ceil());
+
+        // Reconciling menus across stage transitions preserves open Quality/Resolution popups.
+        let stage4 = Layout::resolve((600, 600), 1.0, RowMetrics::base(), None).unwrap();
+        assert_eq!(stage4.stage, 4);
+        assert_eq!(
+            stage4.reconcile_menu(Some(Menu::Quality)),
+            Some(Menu::More(MorePage::Quality))
+        );
+        assert_eq!(
+            stage4.reconcile_menu(Some(Menu::Resolution)),
+            Some(Menu::More(MorePage::Resolution))
+        );
+        let stage0 = Layout::resolve((1000, 600), 1.0, RowMetrics::base(), None).unwrap();
+        assert_eq!(
+            stage0.reconcile_menu(Some(Menu::More(MorePage::Quality))),
+            Some(Menu::Quality)
+        );
+        assert_eq!(stage0.reconcile_menu(Some(Menu::More(MorePage::Root))), None);
+
+        // Short client height clamps popup and enables scrolling.
+        let short = Layout::resolve((400, 150), 1.0, RowMetrics::base(), None).unwrap();
+        let rect = short.popup_rect(Menu::More(MorePage::Root), false);
+        assert!(rect.y >= 0 && rect.y + rect.height <= short.top);
+        assert!(rect.max_scroll > 0);
     }
 }

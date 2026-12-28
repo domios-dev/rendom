@@ -494,7 +494,7 @@ impl Displayed {
         cache: &mut Prefetch,
         scene: &SceneInfo,
         clock: &PlayClock,
-        input: &Input,
+        input: &mut Input,
         selection: &Selection,
         chosen: Option<&str>,
         dirty: bool,
@@ -552,6 +552,14 @@ impl Displayed {
             .size
             .filter(|&size| same_shape(size, scene.quality.size))
             .unwrap_or(scene.quality.size);
+        let row_frame = if clock.is_paused() {
+            clock.current_frame()
+        } else {
+            frame
+        };
+        let row_metrics =
+            timeline.measure_row(scale, row_frame, scene.span.fps, selected, resolution);
+        let layout = input.resolve_layout(self.size, scale, row_metrics, scene.has_distance);
         let viewport = input.viewport();
         let bottom_space = if input.fullscreen() {
             0
@@ -620,7 +628,7 @@ impl Displayed {
             )
         });
         self.inspector = chosen.and_then(|_| {
-            Layout::new(self.size, scale).map(|layout| {
+            layout.map(|layout| {
                 Inspector::new(
                     layout,
                     self.gizmo.as_ref().map(|gizmo| gizmo.centre),
@@ -682,8 +690,10 @@ impl Displayed {
                     way: scene.quality.way,
                     fluid: scene.has_distance,
                     menu: input.menu,
+                    menu_scroll: input.menu_scroll,
                     hovered: input.hovered,
                     pressed: input.pressed,
+                    layout,
                 },
             },
         )?;
@@ -1080,7 +1090,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         &mut prefetch,
         &scene,
         &clock,
-        &input,
+        &mut input,
         &selection,
         chosen.as_deref(),
         history.dirty(),
@@ -1232,7 +1242,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     &mut prefetch,
                     &scene,
                     &clock,
-                    &input,
+                    &mut input,
                     &selection,
                     chosen.as_deref(),
                     history.dirty(),
@@ -1281,6 +1291,27 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             picture_changed = true;
         }
         let was_paused = clock.is_paused();
+        let selected_quality = if scene.has_distance && selection.quality == Quality::FAST {
+            Quality::DEFAULT
+        } else {
+            selection.quality.as_str()
+        };
+        let resolution = selection
+            .size
+            .filter(|&size| same_shape(size, scene.quality.size))
+            .unwrap_or(scene.quality.size);
+        let row_frame = if clock.is_paused() {
+            clock.current_frame()
+        } else {
+            displayed.picture.job.frame
+        };
+        let row_metrics = timeline.measure_row(
+            window::scale(&window),
+            row_frame,
+            scene.span.fps,
+            selected_quality,
+            resolution,
+        );
         let change = input.poll(
             &mut window,
             &mut clock,
@@ -1300,6 +1331,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             ],
             displayed.gizmo.as_ref(),
             displayed.inspector,
+            row_metrics,
             free.is_some(),
             now,
         );
@@ -1311,7 +1343,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             break;
         }
         let mut repaint = change.redraw || picture_changed;
-        let layout = Layout::new(client, window::scale(&window));
+        let layout = input.layout();
         prefetch.set_showing_size(
             scene.quality.size,
             [
@@ -2151,7 +2183,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 &mut prefetch,
                 &scene,
                 &clock,
-                &input,
+                &mut input,
                 &selection,
                 chosen.as_deref(),
                 history.dirty(),

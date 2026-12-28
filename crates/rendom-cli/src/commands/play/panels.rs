@@ -265,9 +265,10 @@ mod native {
     }
 
     unsafe fn visual_add_visual(root: &ComPtr, child: &ComPtr) -> HResult {
+        // With referenceVisual == NULL, insertAbove == FALSE (0) appends to the front/top of z-order.
         let f: unsafe extern "system" fn(Handle, Handle, i32, Handle) -> HResult =
             unsafe { std::mem::transmute(*root.vtbl().add(16)) };
-        unsafe { f(root.raw(), child.raw(), 1, ptr::null_mut()) }
+        unsafe { f(root.raw(), child.raw(), 0, ptr::null_mut()) }
     }
 
     unsafe fn visual_remove_all(root: &ComPtr) -> HResult {
