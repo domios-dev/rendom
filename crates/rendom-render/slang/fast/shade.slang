@@ -106,10 +106,9 @@ bool lodAccelHit(RaytracingAccelerationStructure accel, RayDesc ray, uint receiv
     return retry.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
 }
 
-float lodShadow(Hit hit, float3 way, float far)
+float lodShadow(Hit hit, float3 way, float far, float local)
 {
     float3 from = off_surface(hit, 0.0, way);
-    float local = min(0.02, 0.5 * frame.pixel * hit.distance);
     RayDesc ray = {from, 0.0, way, far};
     if (sparams.has_flying != 0u && lodAccelHit(flying, ray, hit.row, local)) return 0.0;
     if (sparams.has_landed != 0u && lodAccelHit(landed, ray, hit.row, local)) return 0.0;
@@ -139,7 +138,14 @@ float sunBlocker(RaytracingAccelerationStructure accel, float3 origin, float3 wa
 
 float meshSunShadow(Hit h, float3 way, float size, uint at, uint packed_face)
 {
-    if (packed_face == LOD_RECEIVER_FACE) return lodShadow(h, way, FARTHEST);
+    if (packed_face == LOD_RECEIVER_FACE)
+    {
+        // A simplified triangle can be farther inside a rough surface
+        // than the ambient probe's offset. Test the original casters, skipping
+        // only a back face of this instance within one pixel or eight cm.
+        float local = min(0.08, frame.pixel * h.distance);
+        return lodShadow(h, way, FARTHEST, local);
+    }
     float3 from = off_surface(h, 0.0, way);
     if (packed_face == 0u) return traceShadow(from, way, FARTHEST);
 
@@ -232,6 +238,33 @@ float3 fogShows(LookStage s, float3 p, float3 way, float body)
     c += far_light(s.rim, p) * (0.25 * body * s.fog.key * fog_phase(s.fog, dot(way, way_of(s.rim))));
     return c;
 }
+
+#if REFLECTED_LAYER_FOG
+// A broad reflection high above a fog layer sees its lit top, even
+// on an upward camera ray that has no fog in front of the surface.
+float3 reflectedLayerFog(LookStage st, Hit h, Skin k, float3 view)
+{
+    Fog f = st.fog;
+    float height = (h.place.z - f.floor) / f.height;
+    float broad = fromHere(k.roughness) * smoothstep(4.0, 8.0, height);
+    if (broad <= 0.0) return float3(0.0);
+
+    // Represent the lower hemisphere at 30 degrees below the horizon.
+    // Integrate the exponential layer and the constant part below its floor.
+    const float fall = 0.5;
+    float end = height - fall * f.far / f.height;
+    float under = max(-end, 0.0);
+    float layer = exp(-max(end, 0.0)) - exp(-height) + under;
+    float depth = f.dense * f.height * layer / fall;
+    float haze = f.haze * f.far;
+    float body = depth / max(depth + haze, 1e-8);
+    float3 way = normalize(float3(k.normal.xy, -fall));
+    float3 light = fogShows(st, h.place, way, body);
+    float3 reflectance = mirrored(k.mirror, saturate(dot(k.normal, view)), k.roughness);
+    float lower = 0.5 * (1.0 - k.normal.z);
+    return reflectance * light * (broad * lower * (1.0 - exp(-depth)));
+}
+#endif
 
 float3 fogShines(LookStage s, float3 p, float3 way, float body)
 {
@@ -652,7 +685,8 @@ void main(uint3 id : SV_DispatchThreadID)
         float3 bdir = normalize(t_a * (r * cos(ang)) + t_b * (r * sin(ang)) + k.normal * sqrt(max(0.0, 1.0 - u.x)));
         float sky_vis;
 #if MESHES
-        if (packed_face == LOD_RECEIVER_FACE) sky_vis = lodShadow(h, bdir, 30.0);
+        if (packed_face == LOD_RECEIVER_FACE)
+            sky_vis = lodShadow(h, bdir, 30.0, min(0.02, 0.5 * frame.pixel * h.distance));
         else
 #endif
         sky_vis = traceShadow(off_surface(h, 0.0, bdir), bdir, 30.0);
@@ -660,6 +694,12 @@ void main(uint3 id : SV_DispatchThreadID)
         float3 bounce_spill = st.sky.fill * 0.25 + far_light(st.key, h.place) * 0.04;
         sum += k.colour * lerp(bounce_spill, amb_sky, sky_vis);
     }
+
+#if REFLECTED_LAYER_FOG
+    if (frame.bounces != 0u && st.fog.dense > 0.0 && st.fog.cold == 0.0 &&
+        (s.is_lamp & FAST_WATER) == 0u && any(k.mirror > 1e-5))
+        sum += reflectedLayerFog(st, h, k, view);
+#endif
 
 #if WATER_REFLECTION
     if ((s.is_lamp & FAST_WATER) != 0u && frame.bounces != 0u)
