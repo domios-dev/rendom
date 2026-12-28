@@ -304,6 +304,7 @@ pub struct Geometry {
     cloth_meshes: BTreeMap<Digest, Arc<Mesh>>,
     hanging_lights: BTreeMap<Name, Vec3>,
     lines: Vec<super::rope::Actor>,
+    sheet_floor: f32,
     /// The values behind the names of the film's field, if it has one.
     numbers: Option<Track>,
     /// The frame whose passes are being written.
@@ -808,7 +809,7 @@ impl Geometry {
             let Some(spec) = free::setup(object).and_then(|setup| setup.free.as_ref()) else { continue };
             let Build::Mesh { digest, .. } = &object.build else { unreachable!() };
             let (sheet, drawing) = free::Free::bind(&meshes[digest], object, spec)?;
-            let key = Digest::of(&crate::identity::json(&("free sheet", digest, object.size, spec)));
+            let key = Digest::of(&crate::identity::json(&("refined free sheet", digest, object.size, spec)));
             meshes.insert(key, Arc::new(drawing));
             free_sheets.insert(object.name.clone(), (key, Arc::new(sheet)));
         }
@@ -1168,6 +1169,7 @@ impl Geometry {
             cloth_meshes,
             hanging_lights: BTreeMap::new(),
             lines,
+            sheet_floor: scene.wind.as_ref().map_or(0.0, |wind| wind.settings().ground),
             numbers,
             now: None,
             colours,
@@ -1319,10 +1321,9 @@ impl parts::Geometry for Geometry {
                             &self.cloth_meshes, |name, tick, t| self.lines.iter().find_map(|line| line.cloth_point(name, tick, t)))?;
                         *resident = Some((moment.state.shot.clone(), Arc::new(history)));
                     }
-                    let count = actor.mesh.skeleton.as_ref().expect("sheet drawing").joints.len();
-                    let first = all_bones.len();
-                    all_bones.resize(first + count, rendom_mesh::IDENTITY_BONE);
-                    resident.as_ref().expect("loaded shot").1.write_at(moment.state.tick, &mut all_bones[first..]);
+                    let space = moment.state.object(&actor.name).expect("free sheet pose").space()?;
+                    sheet.draw_at(&resident.as_ref().expect("loaded shot").1, moment.state.tick,
+                        &actor.mesh, space, self.sheet_floor, &mut all_bones);
                     continue;
                 }
                 let space = if actor.ik.is_empty() && !actor.cloth && actor.hang.is_none() {

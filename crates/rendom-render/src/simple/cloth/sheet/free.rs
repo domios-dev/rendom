@@ -2,14 +2,17 @@
 
 use super::*;
 use crate::simple::rope;
-use rendom_mesh::{BoneNode, mesh_to_world_point, world_to_mesh_point};
+use rendom_mesh::{mesh_to_world_point, world_to_mesh_point};
 use rendom_scene::{
     Scene,
     cloth::{FreeSheet, SheetPin},
 };
+mod drawing;
+mod self_contact;
+use self_contact::SelfContact;
 
 const PASSES: usize = 24;
-const STRAIN_PASSES: usize = 32;
+const STRAIN_PASSES: usize = 52;
 const MAX_POINTS: usize = 1536;
 const UP: Vec3 = [0.0, 0.0, 1.0];
 
@@ -21,6 +24,7 @@ pub(in crate::simple) struct Free {
     frames: Vec<(usize, BoneMatrix)>,
     shapes: Vec<Option<(usize, f32)>>,
     spec: FreeSheet,
+    drawing: drawing::Drawing,
 }
 
 pub(crate) fn setup(object: &Object) -> Option<&ClothSetup> {
@@ -199,76 +203,12 @@ impl Free {
             })
             .collect();
 
-        // A thin pair of faces gives each side its own outward normal in both
-        // raster and ray tracing. Both faces use the same welded sheet points.
-        let count = mesh.corners.len() as u32;
-        let mut drawing = mesh.clone();
-        let size = rendom_mesh::safe_mesh_size(mesh.size());
-        let offset = |normal: Vec3| {
-            std::array::from_fn(|axis| {
-                0.0007 * normal[axis] * size[axis] / object.size[axis].max(1e-4)
-            })
-        };
-        drawing.corners = [1.0, -1.0]
-            .into_iter()
-            .flat_map(|side| {
-                let ids = &ids;
-                let normals = &normals;
-                mesh.corners.iter().enumerate().map(move |(i, corner)| {
-                    let normal = scale(normals[ids[i]], side);
-                    rendom_mesh::Corner {
-                        place: add(corner.place, offset(normal)),
-                        normal,
-                        ..*corner
-                    }
-                })
-            })
+        let fixed = shapes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, pin)| pin.is_some().then_some(i))
             .collect();
-        drawing.patterns.extend_from_slice(&mesh.patterns);
-        drawing.triangles.clear();
-        for part in &mut drawing.parts {
-            let original = &mesh.triangles[part.first as usize..(part.first + part.count) as usize];
-            part.first = drawing.triangles.len() as u32;
-            drawing.triangles.extend_from_slice(original);
-            drawing.triangles.extend(
-                original
-                    .iter()
-                    .map(|&[a, b, c]| [a + count, c + count, b + count]),
-            );
-            part.count *= 2;
-        }
-        let names = |i| format!("sheet_{i}");
-        drawing.skeleton = Some(rendom_mesh::Skeleton {
-            nodes: (0..rest.len())
-                .map(|i| BoneNode {
-                    name: names(i),
-                    parent: None,
-                    translation: [0.0; 3],
-                    rotation: rendom_core::math::UPRIGHT,
-                    scale: [1.0; 3],
-                    matrix: None,
-                })
-                .collect(),
-            joints: (0..rest.len())
-                .map(|i| Joint {
-                    name: names(i),
-                    node: i as u32,
-                    inverse_bind: IDENTITY_BONE,
-                })
-                .collect(),
-            rest_places: drawing.corners.iter().map(|corner| corner.place).collect(),
-            rest_normals: drawing.corners.iter().map(|corner| corner.normal).collect(),
-            weights: ids
-                .iter()
-                .cycle()
-                .take(count as usize * 2)
-                .map(|&i| SkinWeight {
-                    joints: [i as u16, 0, 0, 0],
-                    weights: [1.0, 0.0, 0.0, 0.0],
-                })
-                .collect(),
-            clips: Vec::new(),
-        });
+        let (drawing, mesh) = drawing::Drawing::new(mesh, object, &rest, &ids, fixed)?;
         Ok((
             Self {
                 rest,
@@ -278,9 +218,46 @@ impl Free {
                 frames,
                 shapes,
                 spec: spec.clone(),
+                drawing,
             },
-            drawing,
+            mesh,
         ))
+    }
+
+    pub(in crate::simple) fn draw_at(
+        &self,
+        history: &History,
+        tick: Tick,
+        mesh: &Mesh,
+        space: WorldBox,
+        floor: f32,
+        output: &mut Vec<BoneMatrix>,
+    ) {
+        let mut cage = vec![IDENTITY_BONE; self.rest.len()];
+        history.write_at(tick, &mut cage);
+        let cage: Vec<_> = cage
+            .iter()
+            .zip(&self.rest)
+            .map(|(matrix, &p)| transform(matrix, p))
+            .collect();
+        // A settled stack has only the solver's thickness between layers.
+        // Follow its exact faces there rather than round through the gap.
+        let near: f32 = cage
+            .iter()
+            .map(|&p| {
+                let z = mesh_to_world_point(
+                    p,
+                    space.middle,
+                    space.turn,
+                    space.size,
+                    mesh.middle(),
+                    mesh.size(),
+                )[2];
+                ((floor + 0.031 - z) / 0.012).clamp(0.0, 1.0)
+            })
+            .sum();
+        let t = ((near / cage.len() as f32 - 0.055) / 0.15).clamp(0.0, 1.0);
+        self.drawing.pose(&cage, t * t * (3.0 - 2.0 * t), output);
     }
 
     pub(in crate::simple) fn history(
@@ -306,7 +283,7 @@ impl Free {
         let key = Digest::of_parts([
             ("engine", crate::ENGINE.as_bytes()),
             (
-                "free sheet 4",
+                "free sheet coupled floor sweep v2",
                 json(&(object, inputs(film.scene), &film.time.strikes, start, last)).as_slice(),
             ),
         ]);
@@ -439,6 +416,7 @@ impl Free {
         let mut contacts = self.contacts(supports.len());
         let lap = vec![None; count];
         let mut response = Response::new(count);
+        let mut self_contact = SelfContact::new(&self.faces, ground + CLEARANCE);
         let pre = (setup.preroll / DT).round() as i64;
         for step in -pre..=steps as i64 {
             let tick = Tick((start.0 + step * STRIDE).min(last.0));
@@ -527,7 +505,7 @@ impl Free {
                             &mut points,
                             [a, b],
                             length,
-                            0.022,
+                            0.040,
                             [inv_mass[a], inv_mass[b]],
                         );
                     }
@@ -569,10 +547,22 @@ impl Free {
                         None,
                     );
                 }
+                if pass == 7 || pass + 1 == PASSES {
+                    self_contact.separate(&mut points, &before, &inv_mass);
+                }
                 if !adjusted {
                     break;
                 }
             }
+            self_contact.finish_on_floor(&mut points, &before, &inv_mass, |points| {
+                for _ in 0..4 {
+                    for (&[a, b], &length) in self.edges.iter().zip(&lengths) {
+                        if squared(sub(points[b], points[a])) > (length * 1.015).powi(2) {
+                            project_edge(points, [a, b], length, 1.0, [inv_mass[a], inv_mass[b]]);
+                        }
+                    }
+                }
+            });
             for (i, place) in points.iter_mut().enumerate() {
                 if response.on_set[i] {
                     let delta = sub(*place, before[i]);
