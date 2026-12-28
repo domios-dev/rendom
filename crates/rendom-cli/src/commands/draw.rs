@@ -120,9 +120,15 @@ pub fn render_frames(
         renderer.remember(0);
     }
     let mut out = Vec::with_capacity(frames.len());
+    let mut trace_shadow_ms = 0.0;
+    let mut total_gpu_ms = 0.0;
     for &frame_idx in frames {
         let started = renderer.start(frame_idx)?;
         let drawn = renderer.finish(started)?;
+        total_gpu_ms += drawn.report.gpu_ms;
+        trace_shadow_ms += drawn.report.passes.iter()
+            .filter(|pass| matches!(pass.name.as_str(), "trace" | "shadow"))
+            .map(|pass| pass.ms).sum::<f64>();
         log(
             "render",
             format!(
@@ -137,6 +143,11 @@ pub fn render_frames(
         crate::still::good(check_frame(&drawn.frame, expected))?;
         let ready = for_file(&drawn, FileFormat::Png8Fast)?;
         out.push(ready);
+    }
+    if let Some(note) = crate::commands::speed::field_note(
+        scene, scene_path, trace_shadow_ms, total_gpu_ms, frames.len() as u64,
+    ) {
+        log("speed", note);
     }
     Ok(out)
 }

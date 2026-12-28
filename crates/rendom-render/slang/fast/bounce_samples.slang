@@ -12,13 +12,12 @@ struct BounceGuide
 struct BounceSample
 {
     float3 sky;
-    float4 bounce;
     BounceGuide guide;
 };
 
 bool finiteBounce(BounceSample sample)
 {
-    return all(isfinite(sample.sky)) && all(isfinite(sample.bounce))
+    return all(isfinite(sample.sky))
         && all(isfinite(float2(sample.guide.distance, sample.guide.plane)));
 }
 
@@ -33,12 +32,9 @@ BounceSample bounceForStore(BounceSample sample)
 uint2 bounceSize() { return (frame.size + 3u) / 4u; }
 
 float bounceWeight(BounceGuide sample, uint object, float distance, float3 normal, uint packed,
-                   float3 point, float plane, bool use_depth)
+                   float3 point, float plane)
 {
     if (sample.object == 0u || sample.object != object) return 0.0;
-    // At a grazing angle adjacent pixels on the same plane can have a large
-    // difference in range. The plane test still excludes a step in the surface.
-    float depth = use_depth ? abs(sample.distance - distance) / max(0.10, 0.025 * distance) : 0.0;
     float aligned = 1.0;
     if (sample.normal != packed)
     {
@@ -48,5 +44,5 @@ float bounceWeight(BounceGuide sample, uint object, float distance, float3 norma
     }
     // Reject parallel steps and ledges even when they share an object and face normal.
     float above = abs(sample.plane - plane) / (0.012 + 0.5 * frame.pixel * distance);
-    return (1.0 - smoothstep(0.28, 1.0, max(depth, above))) * aligned;
+    return (1.0 - smoothstep(0.28, 1.0, above)) * aligned;
 }

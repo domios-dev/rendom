@@ -8,8 +8,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
-/// Moments that are baked at the same time.
-const AT_ONCE: usize = 8;
+/// Moments that are baked at the same time (leave 4 cores free for the system and card).
+fn at_once() -> usize {
+    std::thread::available_parallelism()
+        .map_or(8, usize::from)
+        .saturating_sub(4)
+        .max(1)
+}
 /// How long a question waits for those of the other moments.
 const PATIENCE: Duration = Duration::from_millis(3);
 
@@ -80,7 +85,7 @@ pub fn bake_all(
     std::thread::scope(|scope| {
         let (to, words) = channel();
         let mut answers: Vec<Option<Sender<Answer>>> = Vec::new();
-        for who in 0..AT_ONCE.min(spaces.len()) {
+        for who in 0..at_once().min(spaces.len()) {
             let (reply, from) = channel();
             answers.push(Some(reply));
             let (to, next) = (to.clone(), &next);

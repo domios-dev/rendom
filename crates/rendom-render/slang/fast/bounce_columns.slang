@@ -10,75 +10,89 @@ StructuredBuffer<BounceSample> bounce_in;
 #include "fog.slang"
 #include "fast_shadows.slang"
 #include "sky_probe.slang"
+StructuredBuffer<Shown> shown;
+StructuredBuffer<LookStage> stage;
+StructuredBuffer<Lamp> lamps;
+StructuredBuffer<Spot> spots;
 #if TRACE_SURFACE_BOUNCE
 #include "water_reflection.slang"
 #endif
-StructuredBuffer<Shown> shown;
-StructuredBuffer<LookStage> stage;
 #if MESHES
 StructuredBuffer<uint> face_normals;
 #endif
 
-// Cosine-weighted hemisphere quadrature. Rotate the strata across neighbouring
-// grid cells with a fixed pattern so a still never changes its lighting.
-float3 ambientProbe(LookStage st, Hit h, Skin skin, uint packed_face, uint2 cell, bool painted)
+// 4x4 Bayer order: every 4x4 tile of quarter-res cells visits 16 evenly
+// spaced azimuths and 16 elevation strata (64 cosine-weighted directions).
+static const uint BOUNCE_BAYER[16] = {
+     0u,  8u,  2u, 10u,
+    12u,  4u, 14u,  6u,
+     3u, 11u,  1u,  9u,
+    15u,  7u, 13u,  5u
+};
+
+void bounceBasis(float3 n, out float3 a, out float3 b)
+{
+    float k = rcp(max(1.0 + n.z, 1e-5));
+    a = float3(1.0 - n.x * n.x * k, -n.x * n.y * k, -n.x);
+    b = float3(-n.x * n.y * k, 1.0 - n.y * n.y * k, -n.y);
+    if (n.z < -0.99999) frame_of(n, a, b);
+}
+
+// Cosine-weighted hemisphere quadrature. Rotate the 4-ray cross across a
+// periodic 4x4 screen tile so nearby cells cover the full hemisphere without
+// world-space bands, ghost arcs, or frame-to-frame drift in motion.
+float3 ambientProbe(LookStage st, Hit h, Skin skin, uint packed_face, uint2 cell)
 {
     float3 tangent, bitangent;
     float3 normal = skin.normal;
-    frame_of(normal, tangent, bitangent);
-    float angle = 1.5 * sin(dot(h.pattern_point, float3(1.7, 2.3, 2.9)));
-    if (painted)
-        angle = TURN * frac(dot(float2(cell), float2(0.75487766, 0.56984029)));
-    float2 axis = float2(cos(angle), sin(angle));
+    bounceBasis(normal, tangent, bitangent);
+    uint bayer = BOUNCE_BAYER[((cell.y & 3u) << 2u) | (cell.x & 3u)];
     float3 sky = 0.0;
     float local = 0.0;
 #if MESHES
     if (packed_face == LOD_RECEIVER_FACE)
         local = min(0.02, 0.5 * frame.pixel * h.distance);
 #endif
-    float reach = 30.0;
-    uint count = painted ? 4u : 2u;
+    const float reach = 30.0;
+    const uint count = 4u;
+    [unroll]
     for (uint i = 0u; i < count; i++)
     {
-        float r2 = (float(i) + 0.5) / float(count);
-        float3 way = sqrt(r2) * (axis.x * tangent + axis.y * bitangent) + sqrt(1.0 - r2) * normal;
-        float distance = skyBlockerDistance(h, way, reach, local);
-        if (distance >= reach)
+        uint ring_sub = ((bayer >> 2u) + i) & 3u;
+        float r2 = (float(i) + (float(ring_sub) + 0.5) * 0.25) * 0.25;
+        float phi = TURN * (float(i) * 0.25 + (float(bayer) + 0.5) / 16.0 + float(i) / 64.0);
+        float r = sqrt(r2);
+        float3 way = (r * cos(phi)) * tangent + (r * sin(phi)) * bitangent + sqrt(1.0 - r2) * normal;
+#if TRACE_SURFACE_BOUNCE
+        if (sparams.surface_bounce != 0u)
         {
-            sky += ambientSky(st, way);
+            float3 from = off_surface(h, 0.0, way);
+            RayDesc ray = {from, 0.0, way, reach};
+            WaterReflectionHit hit = reflect_scene_bounce(ray, SHADOW_MASK, h.row, local);
+            if (hit.object == 0u)
+            {
+                sky += ambientSky(st, way);
+            }
+            else
+            {
+                float3 returned = bounceReturn(st, h, from, way, hit);
+                float3 transport = skin.colour * returned;
+                float peak = max(transport.r, max(transport.g, transport.b));
+                returned *= min(1.0, st.sampling.dots / max(peak, 1e-6));
+                sky += returned;
+            }
         }
         else
-        {
-            float3 returned = st.sky.fill * 0.25;
-#if TRACE_SURFACE_BOUNCE
-            if (sparams.surface_bounce != 0u)
-            {
-                // Recover the material at the same blocker the sky ray met.
-                // Keep the search close to its distance, past any LOD self-hit.
-                float gap = max(0.001, 1e-4 * distance);
-                float3 from = off_surface(h, 0.0, way);
-                RayDesc ray = {from, max(0.0, distance - gap), way, distance + gap};
-                WaterReflectionHit hit = reflect_scene(ray, SHADOW_MASK);
-                if (hit.object != 0u)
-                {
-                    returned = bounceReturn(st, h, from, way, hit);
-                    if (painted)
-                    {
-                        // Final caps the contribution after the receiving
-                        // material's throughput, separately for each path.
-                        float3 transport = skin.colour * returned;
-                        float peak = max(transport.r, max(transport.g, transport.b));
-                        returned *= min(1.0, st.sampling.dots / max(peak, 1e-6));
-                    }
-                }
-            }
 #endif
-            // Radiance from a visible face does not fall off with distance.
-            sky += painted ? returned : returned * smoothstep(0.0, 0.6, distance);
+        {
+            float distance = skyBlockerDistance(h, way, reach, local);
+            if (distance >= reach)
+                sky += ambientSky(st, way);
+            else
+                sky += st.sky.fill * 0.25 * smoothstep(0.0, 0.6, distance);
         }
-        axis = painted ? float2(-axis.y, axis.x) : -axis;
     }
-    return sky / float(count);
+    return sky * (1.0 / float(count));
 }
 #endif
 
@@ -97,30 +111,22 @@ void main(uint3 id : SV_DispatchThreadID)
         BounceGuide guide = center.guide;
         float3 normal = unpack_normal(guide.normal);
         float3 point = hits[slot].place - frame.eye;
+        int2 axis = sparams.edge_mode == 0u ? int2(1, 0) : int2(0, 1);
         float3 sky = center.sky;
-        float4 bounce = center.bounce;
         float weights = 1.0;
-        for (int dy = -2; dy <= 2; dy++)
-            for (int dx = -2; dx <= 2; dx++)
-            {
-                int radius2 = dx * dx + dy * dy;
-                if (radius2 == 0 || radius2 > 4) continue;
-                int2 p = int2(id.xy) + int2(dx, dy);
-                if (any(p < 0) || any(p >= int2(size))) continue;
-                uint other = uint(p.y) * size.x + uint(p.x);
-                float w = bounceWeight(bounce_in[other].guide, guide.object, guide.distance, normal,
-                                       guide.normal, point, guide.plane, sparams.soft_shadows.x == NONE)
-                    / (1.0 + 0.2 * float(radius2));
-                sky += w * bounce_in[other].sky;
-#if TRACE_SURFACE_BOUNCE
-                bounce += w * bounce_in[other].bounce;
-#endif
-                weights += w;
-            }
+        for (int i = -4; i <= 4; i++)
+        {
+            if (i == 0) continue;
+            int2 p = int2(id.xy) + axis * i;
+            if (any(p < 0) || any(p >= int2(size))) continue;
+            uint other = uint(p.y) * size.x + uint(p.x);
+            float w = bounceWeight(bounce_in[other].guide, guide.object, guide.distance, normal,
+                                   guide.normal, point, guide.plane)
+                * exp(-0.125 * float(i * i));
+            sky += w * bounce_in[other].sky;
+            weights += w;
+        }
         center.sky = sky / weights;
-#if TRACE_SURFACE_BOUNCE
-        center.bounce.rgb = bounce.rgb / max(bounce.w, 1e-6) * center.bounce.w;
-#endif
     }
     bounce_out[at] = bounceForStore(center);
 #else
@@ -136,39 +142,11 @@ void main(uint3 id : SV_DispatchThreadID)
 #if MESHES
             face = face_normals[slot];
 #endif
-            LookStage st = stage[0];
-            bool painted = false;
-#if TRACE_SURFACE_BOUNCE
-            // A sub-white path limit asks Final to suppress concentrated
-            // returns. For painted looks, apply it before averaging the
-            // hemisphere and skip the separate approximation of ground spill.
-            if (sparams.surface_bounce != 0u && st.sampling.dots < 1.0)
-            {
-                uint object = bounceObject(refl_named, hit.object);
-                if (object < frame.objects)
-                {
-                    uint family = refl_named[object].family;
-                    painted = family >= 5u && family < 1000u;
-                }
-            }
-#endif
-            sample.sky = ambientProbe(st, hit, skin, face, id.xy, painted);
+            sample.sky = ambientProbe(stage[0], hit, skin, face, id.xy);
             sample.guide.distance = hit.distance;
             sample.guide.normal = pack_normal(hit.normal);
             sample.guide.plane = dot(unpack_normal(sample.guide.normal), hit.place - frame.eye);
             sample.guide.object = hit.object;
-#if TRACE_SURFACE_BOUNCE
-            if (!painted && sparams.surface_bounce != 0u && (surface.is_lamp & FAST_WATER) == 0u)
-            {
-                // This distribution stays on the material as the camera moves.
-                float2 pattern = frac(float2(
-                    dot(hit.pattern_point, float3(2.1, 3.7, 5.3)),
-                    dot(hit.pattern_point, float3(4.7, -2.3, 3.1))) + 0.5);
-                float3 colour;
-                if (surfaceBounce(st, hit, skin, pattern, colour))
-                    sample.bounce = float4(colour, 1.0);
-            }
-#endif
         }
     }
     bounce_out[at] = bounceForStore(sample);
