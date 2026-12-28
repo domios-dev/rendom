@@ -385,8 +385,38 @@ const PENCIL: &[Knob] = &[
     .fine(),
 ];
 
+const GOUACHE: &[Knob] = &[
+    Knob::number(
+        "line",
+        "px of 1920",
+        [0.0, 6.0],
+        1.15,
+        "how wide the outline is on strong depth jumps; 0 draws none",
+    ),
+    Knob::number(
+        "grain",
+        "share",
+        [0.0, 1.0],
+        0.5,
+        "how much the tooth of the paper shows",
+    ),
+    Knob::three("sky_low", "sRGB", [0.0, 1.0], [0.990, 0.910, 0.695], "colour of the sky at the horizon").fine(),
+    Knob::three("sky_mid", "sRGB", [0.0, 1.0], [0.945, 0.625, 0.495], "colour of the middle sky band").fine(),
+    Knob::three("sky_high", "sRGB", [0.0, 1.0], [0.895, 0.510, 0.430], "colour of the upper sky").fine(),
+    Knob::three("light_tint", "sRGB", [0.0, 1.0], [1.000, 0.940, 0.820], "tint of sunlit surfaces").fine(),
+    Knob::three("shadow_tint", "sRGB", [0.0, 1.0], [0.560, 0.495, 0.720], "tint of shadowed surfaces").fine(),
+    Knob::three("dark_shd", "sRGB", [0.0, 1.0], [0.095, 0.068, 0.148], "deepest shadow colour of dark materials").fine(),
+    Knob::three("dark_mid", "sRGB", [0.0, 1.0], [0.240, 0.155, 0.335], "middle tone of dark materials").fine(),
+    Knob::three("dark_lit", "sRGB", [0.0, 1.0], [0.495, 0.360, 0.540], "lit tone of dark materials").fine(),
+    Knob::three("air_shd", "sRGB", [0.0, 1.0], [0.165, 0.435, 0.500], "shadow colour of distant aerial planes").fine(),
+    Knob::three("air_lit", "sRGB", [0.0, 1.0], [0.585, 0.825, 0.795], "lit colour of distant aerial planes").fine(),
+    Knob::three("water_near", "sRGB", [0.0, 1.0], [0.395, 0.735, 0.725], "colour of near water").fine(),
+    Knob::three("water_far", "sRGB", [0.0, 1.0], [0.625, 0.845, 0.805], "colour of far water").fine(),
+    Knob::three("glare", "sRGB", [0.0, 1.0], [0.996, 0.965, 0.825], "colour of sun glare on water and glowing lights").fine(),
+];
+
 /// Every style of the engine.
-pub const STYLES: [Style; 4] = [
+pub const STYLES: [Style; 7] = [
     Style {
         name: "wash",
         about: "ink outline and washes on paper; bare paper is the light",
@@ -416,6 +446,55 @@ pub const STYLES: [Style; 4] = [
         own: &[
             ("ink_one", Setting::Three([0.860, 0.850, 0.810])),
             ("ink_two", Setting::Three([0.860, 0.850, 0.810])),
+        ],
+    },
+    Style {
+        name: "gouache",
+        about: "bold opaque gouache planes with form-locked brushwork and warm evening palette",
+        file: "gouache",
+        knobs: GOUACHE,
+        own: &[],
+    },
+    Style {
+        name: "gouache_morning",
+        about: "the same opaque gouache look in a cold morning palette",
+        file: "gouache",
+        knobs: GOUACHE,
+        own: &[
+            ("sky_low", Setting::Three([0.940, 0.925, 0.905])),
+            ("sky_mid", Setting::Three([0.725, 0.825, 0.925])),
+            ("sky_high", Setting::Three([0.470, 0.635, 0.820])),
+            ("light_tint", Setting::Three([0.970, 0.985, 1.000])),
+            ("shadow_tint", Setting::Three([0.430, 0.530, 0.740])),
+            ("dark_shd", Setting::Three([0.068, 0.100, 0.165])),
+            ("dark_mid", Setting::Three([0.165, 0.245, 0.375])),
+            ("dark_lit", Setting::Three([0.375, 0.490, 0.635])),
+            ("air_shd", Setting::Three([0.290, 0.425, 0.595])),
+            ("air_lit", Setting::Three([0.735, 0.840, 0.925])),
+            ("water_near", Setting::Three([0.265, 0.460, 0.625])),
+            ("water_far", Setting::Three([0.615, 0.765, 0.875])),
+            ("glare", Setting::Three([0.975, 0.985, 1.000])),
+        ],
+    },
+    Style {
+        name: "gouache_overcast",
+        about: "the same opaque gouache look in an overcast green palette",
+        file: "gouache",
+        knobs: GOUACHE,
+        own: &[
+            ("sky_low", Setting::Three([0.855, 0.875, 0.825])),
+            ("sky_mid", Setting::Three([0.725, 0.765, 0.720])),
+            ("sky_high", Setting::Three([0.575, 0.635, 0.605])),
+            ("light_tint", Setting::Three([0.955, 0.980, 0.925])),
+            ("shadow_tint", Setting::Three([0.460, 0.555, 0.505])),
+            ("dark_shd", Setting::Three([0.080, 0.125, 0.105])),
+            ("dark_mid", Setting::Three([0.195, 0.285, 0.240])),
+            ("dark_lit", Setting::Three([0.415, 0.515, 0.450])),
+            ("air_shd", Setting::Three([0.305, 0.425, 0.380])),
+            ("air_lit", Setting::Three([0.675, 0.765, 0.715])),
+            ("water_near", Setting::Three([0.265, 0.405, 0.365])),
+            ("water_far", Setting::Three([0.560, 0.675, 0.625])),
+            ("glare", Setting::Three([0.925, 0.955, 0.895])),
         ],
     },
 ];
