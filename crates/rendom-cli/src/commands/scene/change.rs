@@ -795,10 +795,22 @@ pub fn checked(
     op: &str,
     options: &MutateOptions,
 ) -> Result<u64, Error> {
+    checked_or_idle(store, path, strikes, ops, op, options).map(|(rev, _)| rev)
+}
+
+/// As `checked`, and whether the scene was like that already, so nothing was written.
+pub fn checked_or_idle(
+    store: &SceneStore,
+    path: &Path,
+    strikes: &rendom_core::Strikes,
+    ops: &[SceneOp],
+    op: &str,
+    options: &MutateOptions,
+) -> Result<(u64, bool), Error> {
     let check = Check { lenient: false, ..Check::new(path, strikes) };
     let done = store.apply_observed(ops, &shortened(op.to_owned()), options, &check, None);
     let found = check.found.into_inner();
-    done.map(|done| done.rev).map_err(|error| match found.refused {
+    done.map(|done| (done.rev, done.noop)).map_err(|error| match found.refused {
         Some(own) if own.code == error.code => own,
         _ => of_store(error),
     })

@@ -217,6 +217,22 @@ impl<'g, 'k> Bind<'g, 'k> {
         }
         self
     }
+    fn cut_rays(mut self, raster: &RasterData) -> Self {
+        if let (Some([mesh_of, meshes, triangles, corners, _, _]), Some([cm, cp, cuv, cd])) =
+            (raster.meshes, raster.cuts)
+        {
+            self = self
+                .read("mesh_of", mesh_of)
+                .read("meshes", meshes)
+                .read("cut_triangles", triangles)
+                .read("cut_corners", corners)
+                .read("cut_meshes", cm)
+                .read("cut_parts", cp)
+                .read("cut_uv", cuv)
+                .read("cut_dots", cd);
+        }
+        self
+    }
     fn write(mut self, name: &str, id: impl Into<Id>) -> Self {
         if self.wants(name) {
             self.pass = self.pass.write(name, id);
@@ -262,6 +278,8 @@ pub(crate) struct Fast<'a> {
     last: Option<rendom_look::styles::Last<'a>>,
     pipe_mesh: GraphicsPipeline,
     pipe_mesh_instanced: GraphicsPipeline,
+    pipe_mesh_cutout: Option<GraphicsPipeline>,
+    pipe_mesh_instanced_cutout: Option<GraphicsPipeline>,
     pipe_mesh_lod: GraphicsPipeline,
     pipe_boxes: GraphicsPipeline,
     pipe_planes: GraphicsPipeline,
@@ -449,25 +467,29 @@ impl<'a> Fast<'a> {
         )?;
         let fs_vis = shaders.compile(
             &raster_base
+                .clone()
                 .define("MODE", 3)
                 .entry("fs_vis")
                 .stage(Stage::Fragment),
         )?;
-        let make_pipe = |name: &'static str, vertex: &rendom_shader::Shader| {
-            gpu.graphics_pipeline(&GraphicsPipelineDesc {
-                name,
-                vertex,
-                fragment: &fs_vis,
-                color_formats: &[Format::Rg32Uint],
-                depth_format: Some(Format::Depth32Float),
-                samples: 4,
-                cull_back: false,
-                depth_test: true,
-                depth_write: true,
-                depth_compare: CompareOp::GreaterOrEqual,
-            })
-            .map_err(of_card)
-        };
+        let make_pipe_with =
+            |name: &'static str, vertex: &rendom_shader::Shader, fragment: &rendom_shader::Shader| {
+                gpu.graphics_pipeline(&GraphicsPipelineDesc {
+                    name,
+                    vertex,
+                    fragment,
+                    color_formats: &[Format::Rg32Uint],
+                    depth_format: Some(Format::Depth32Float),
+                    samples: 4,
+                    cull_back: false,
+                    depth_test: true,
+                    depth_write: true,
+                    depth_compare: CompareOp::GreaterOrEqual,
+                })
+                .map_err(of_card)
+            };
+        let make_pipe =
+            |name: &'static str, vertex: &rendom_shader::Shader| make_pipe_with(name, vertex, &fs_vis);
         let pipe_mesh = make_pipe("fast.raster.mesh", &vs_mesh)?;
         let pipe_mesh_instanced = make_pipe("fast.raster.mesh_instanced", &vs_mesh_instanced)?;
         let pipe_mesh_lod = make_pipe("fast.raster.mesh_lod", &vs_mesh_lod)?;
@@ -476,6 +498,35 @@ impl<'a> Fast<'a> {
 
         // Prepare all compute shaders for parallel compilation.
         let has_meshes = geometry.has_meshes();
+        let has_cuts = geometry.has_cuts();
+        let (pipe_mesh_cutout, pipe_mesh_instanced_cutout) = if has_cuts {
+            let vs_cut = shaders.compile(
+                &raster_base
+                    .clone()
+                    .define("MODE", 6)
+                    .entry("vs_mesh_cutout")
+                    .stage(Stage::Vertex),
+            )?;
+            let vs_inst_cut = shaders.compile(
+                &raster_base
+                    .clone()
+                    .define("MODE", 7)
+                    .entry("vs_mesh_instanced_cutout")
+                    .stage(Stage::Vertex),
+            )?;
+            let fs_cut = shaders.compile(
+                &raster_base
+                    .define("MODE", 8)
+                    .entry("fs_vis_cutout")
+                    .stage(Stage::Fragment),
+            )?;
+            (
+                Some(make_pipe_with("fast.raster.mesh_cutout", &vs_cut, &fs_cut)?),
+                Some(make_pipe_with("fast.raster.mesh_instanced_cutout", &vs_inst_cut, &fs_cut)?),
+            )
+        } else {
+            (None, None)
+        };
         let has_skins = has_meshes && asks_for_skins(scene);
         let has_lod_meshlets = geometry.has_lod_meshlets();
         let has_lod_parts = geometry.has_lod_parts();
@@ -498,6 +549,7 @@ impl<'a> Fast<'a> {
             &look,
             has_meshes,
             has_skins,
+            has_cuts,
             water_reflection,
             points.is_some(),
             volumetric_air,
@@ -515,7 +567,12 @@ impl<'a> Fast<'a> {
         batch.push(finish_u8_src);
         if key_shafts {
             let shaft_src = shaders.engine("fast/shafts.slang");
-            let march = look.fast_shade_sources(shaft_src.clone().define("SHAFT_FILTER", 0))?;
+            let march = look.fast_shade_sources(
+                shaft_src
+                    .clone()
+                    .define("CUTS", u32::from(has_cuts))
+                    .define("SHAFT_FILTER", 0),
+            )?;
             batch.push(march[0].clone());
             batch.push(with_library(shaft_src.define("SHAFT_FILTER", 1)));
         }
@@ -537,6 +594,7 @@ impl<'a> Fast<'a> {
         let sources = look.fast_shade_sources(
             bounce.clone()
                 .define("MESHES", u32::from(has_meshes))
+                .define("CUTS", u32::from(has_cuts))
                 .define("BOUNCE_FILTER", 0),
         )?;
         batch.push(sources[0].clone());
@@ -547,6 +605,7 @@ impl<'a> Fast<'a> {
                 visibility
                     .clone()
                     .define("MESHES", u32::from(has_meshes))
+                    .define("CUTS", u32::from(has_cuts))
                     .define("COPY_BITS", look.fast_copy_bits())
                     .define("FILTER_GRID", 0),
             );
@@ -634,6 +693,8 @@ impl<'a> Fast<'a> {
             last,
             pipe_mesh,
             pipe_mesh_instanced,
+            pipe_mesh_cutout,
+            pipe_mesh_instanced_cutout,
             pipe_mesh_lod,
             pipe_boxes,
             pipe_planes,
@@ -711,7 +772,7 @@ impl<'a> Fast<'a> {
                     let mut shaders = Shaders::new(gpu, self.film.folder);
                     let source = shade_source(
                         &shaders, &self.look, self.geometry.has_meshes(),
-                        self.has_skins, self.water_reflection, self.points.is_some(),
+                        self.has_skins, self.geometry.has_cuts(), self.water_reflection, self.points.is_some(),
                         self.froxel_air.is_some(), false,
                     ).define("LIGHT_VIEW", 1);
                     let sources = self.look.fast_shade_sources(source)?;
@@ -993,6 +1054,7 @@ impl<'a> Fast<'a> {
             Full {
                 row: u32,
                 first_triangle: u32,
+                solid_count: u32,
                 triangle_count: u32,
                 first_corner: u32,
             },
@@ -1195,6 +1257,7 @@ impl<'a> Fast<'a> {
                     mesh_plan.push(MeshDrawPlan::Full {
                         row: d.row,
                         first_triangle: d.first_triangle,
+                        solid_count: d.solid_count,
                         triangle_count: d.triangle_count,
                         first_corner: d.first_corner,
                     });
@@ -1266,7 +1329,7 @@ impl<'a> Fast<'a> {
             .then(|| upload(&mut passes, "far box rows", &far_box_rows));
 
         let mut copy_mesh_rows_all: Vec<u32> = Vec::new();
-        let mut copy_mesh_batches: Vec<(u32, u32, u32, u32, u32)> = Vec::new();
+        let mut copy_mesh_batches: Vec<(u32, u32, u32, u32, u32, u32)> = Vec::new();
         for batch in &raster.instanced_mesh_draws {
             if batch.rows.is_empty() {
                 continue;
@@ -1277,6 +1340,7 @@ impl<'a> Fast<'a> {
                 base,
                 batch.rows.len() as u32,
                 batch.first_triangle,
+                batch.solid_count,
                 batch.triangle_count,
                 batch.first_corner,
             ));
@@ -1306,8 +1370,14 @@ impl<'a> Fast<'a> {
             rp = rp.draw_direct(draw, 36, near_box_rows.len() as u32, 0, 0);
         }
         if let Some(m) = raster.meshes {
+            // 1. Opaque mesh draws (Early-Z enabled, zero alpha-test overhead).
             if let Some(rows_buf) = copy_mesh_rows_buf {
-                for &(base_inst, count, first_triangle, triangle_count, first_corner) in &copy_mesh_batches {
+                for &(base_inst, count, first_triangle, solid_count, _triangle_count, first_corner) in
+                    &copy_mesh_batches
+                {
+                    if solid_count == 0 {
+                        continue;
+                    }
                     let push = DrawPush {
                         row: base_inst,
                         first_corner,
@@ -1326,7 +1396,7 @@ impl<'a> Fast<'a> {
                         draw,
                         m[2],
                         first_triangle * 3,
-                        triangle_count * 3,
+                        solid_count * 3,
                         0,
                         count,
                         0,
@@ -1339,9 +1409,13 @@ impl<'a> Fast<'a> {
                     MeshDrawPlan::Full {
                         row,
                         first_triangle,
-                        triangle_count,
+                        solid_count,
+                        triangle_count: _,
                         first_corner,
                     } => {
+                        if solid_count == 0 {
+                            continue;
+                        }
                         let push = DrawPush {
                             row,
                             first_corner,
@@ -1358,7 +1432,7 @@ impl<'a> Fast<'a> {
                             draw,
                             m[2],
                             first_triangle * 3,
-                            triangle_count * 3,
+                            solid_count * 3,
                             0,
                             1,
                             0,
@@ -1390,6 +1464,92 @@ impl<'a> Fast<'a> {
                             draw_count,
                             cmd_stride,
                         );
+                    }
+                }
+            }
+            // 2. Alpha-tested `MASK` cut-out draws (ONLY for meshes with `solid_count < triangle_count`).
+            if let Some([cm, cp, cuv, cd]) = raster.cuts {
+                if let (Some(pipe_inst_cut), Some(rows_buf)) =
+                    (&self.pipe_mesh_instanced_cutout, copy_mesh_rows_buf)
+                {
+                    for &(base_inst, count, first_triangle, solid_count, triangle_count, first_corner) in
+                        &copy_mesh_batches
+                    {
+                        if solid_count >= triangle_count {
+                            continue;
+                        }
+                        let asked = triangle_count - solid_count;
+                        let push = DrawPush {
+                            row: base_inst,
+                            first_corner,
+                            kind: KIND_MESH,
+                            first_tri: solid_count,
+                        };
+                        let draw = DrawBuilder::new(pipe_inst_cut)
+                            .constants("cam", &cam)
+                            .constants("draw", &push)
+                            .read("rest", raster.rest)
+                            .read("now", raster.now)
+                            .read("copy_rest", stage.copies)
+                            .read("copy_mesh_rows", rows_buf)
+                            .read("mesh_of", m[0])
+                            .read("meshes", m[1])
+                            .read("mesh_corners", m[3])
+                            .read("cut_meshes", cm)
+                            .read("cut_parts", cp)
+                            .read("cut_uv", cuv)
+                            .read("cut_dots", cd);
+                        rp = rp.draw_indexed(
+                            draw,
+                            m[2],
+                            (first_triangle + solid_count) * 3,
+                            asked * 3,
+                            0,
+                            count,
+                            0,
+                        );
+                    }
+                }
+                if let Some(pipe_cut) = &self.pipe_mesh_cutout {
+                    for plan in &mesh_plan {
+                        if let MeshDrawPlan::Full {
+                            row,
+                            first_triangle,
+                            solid_count,
+                            triangle_count,
+                            first_corner,
+                        } = *plan
+                            && solid_count < triangle_count
+                        {
+                            let asked = triangle_count - solid_count;
+                            let push = DrawPush {
+                                row,
+                                first_corner,
+                                kind: KIND_MESH,
+                                first_tri: solid_count,
+                            };
+                            let draw = DrawBuilder::new(pipe_cut)
+                                .constants("cam", &cam)
+                                .constants("draw", &push)
+                                .read("rest", raster.rest)
+                                .read("now", raster.now)
+                                .read("mesh_of", m[0])
+                                .read("meshes", m[1])
+                                .read("mesh_corners", m[3])
+                                .read("cut_meshes", cm)
+                                .read("cut_parts", cp)
+                                .read("cut_uv", cuv)
+                                .read("cut_dots", cd);
+                            rp = rp.draw_indexed(
+                                draw,
+                                m[2],
+                                (first_triangle + solid_count) * 3,
+                                asked * 3,
+                                0,
+                                1,
+                                0,
+                            );
+                        }
                     }
                 }
             }
@@ -1660,9 +1820,12 @@ impl<'a> Fast<'a> {
                 .read("hits", hits)
                 .read("rays", rays)
                 .read("stage", stage.stage)
+                .read("rest", rest)
+                .read("copy_rest", stage.copies)
                 .read("planes", raster.planes)
                 .read("landed", raster.landed)
                 .read("flying", raster.flying)
+                .cut_rays(&raster)
                 .read("film_values", stage.film_air)
                 .write("shaft_output", raw)
                 .threads(size);
@@ -1740,7 +1903,8 @@ impl<'a> Fast<'a> {
                 .read("bounce_tints", tints)
                 .read("refl_view_hits", hits)
                 .read("refl_view_surfaces", shown)
-                .reflection_geometry(&raster, &stage, has_unlit);
+                .reflection_geometry(&raster, &stage, has_unlit)
+                .cut_rays(&raster);
             if let Some([faces, _]) = mesh_faces {
                 trace = trace.read("face_normals", faces);
             }
@@ -1782,7 +1946,8 @@ impl<'a> Fast<'a> {
                 .read("copy_rest", stage.copies)
                 .read("planes", raster.planes)
                 .read("landed", raster.landed)
-                .read("flying", raster.flying);
+                .read("flying", raster.flying)
+                .cut_rays(&raster);
             if let Some([faces, _]) = mesh_faces {
                 area_trace = area_trace.read("face_normals", faces);
             }
@@ -1868,7 +2033,8 @@ impl<'a> Fast<'a> {
                 .read("copy_rest", stage.copies)
                 .read("shape_rows", stage.shape_rows)
                 .read("shape_faces", stage.shape_faces)
-                .read("film_values", film_shade_values);
+                .read("film_values", film_shade_values)
+                .cut_rays(&raster);
             if i == 1 {
                 shade = shade
                     .read("edge_counter", edge_counter)
@@ -2129,11 +2295,12 @@ fn resolve_source(shaders: &Shaders, copy_bits: u32, geometry: &Geometry, skins:
 }
 
 fn shade_source(
-    shaders: &Shaders, look: &Look<'_>, meshes: bool, skins: bool, water: bool, points: bool, froxel_air: bool, style_share: bool,
+    shaders: &Shaders, look: &Look<'_>, meshes: bool, skins: bool, cuts: bool, water: bool, points: bool, froxel_air: bool, style_share: bool,
 ) -> ShaderSource {
     let mut src = shaders.engine("fast/shade.slang")
         .define("MESHES", u32::from(meshes))
         .define("SKINS", u32::from(skins))
+        .define("CUTS", u32::from(cuts))
         .define("KEY_SHAFT_GRID", u32::from(look.fast_key_shafts()))
         .define("COLD_COLUMNS", u32::from(look.fast_cold_fog()))
         .define("WATER_REFLECTION", u32::from(water))

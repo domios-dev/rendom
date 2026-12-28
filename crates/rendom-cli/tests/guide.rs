@@ -1535,7 +1535,7 @@ fn seed_voice_and_history(film: &Path, name: &str) {
         let img = Image::from_u8(Extent2D::new(320, 180).unwrap(), PixelFormat::Rgb8, ColorSpace::Srgb, rgb).unwrap();
         rendom_output::write_png(&film.join("painting.png"), &img, Default::default()).unwrap();
     }
-    if matches!(name, "compose picture plane" | "compose picture project" | "compose picture status") {
+    if matches!(name, "compose picture plane" | "compose picture project" | "compose picture status" | "compose picture check") {
         run("rendom compose picture init painting.png --out out/pic_plan --scale 100");
     }
     if name == "compose picture project" {
@@ -1894,8 +1894,8 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
                 let img = read_png(&rendered_file).expect("rendered PNG must be readable");
                 if actual["command"] == "frame" {
                     assert_eq!(actual["data"]["check"]["verdict"], "pass");
-                    assert_eq!(img.width(), 540);
-                    assert_eq!(img.height(), 960);
+                    // upright or lying, as the frame of the scene says
+                    assert_eq!([img.width().min(img.height()), img.width().max(img.height())], [540, 960]);
                 } else {
                     assert!(img.width() > 0 && img.height() > 0);
                 }
@@ -1994,6 +1994,9 @@ float front_leg_r(float3 p) { return sdBox(p - float3(0.18, -0.18, -0.24), float
             // Nobody has painted here: the frame itself comes back.
             let from = pipeline_dir.path().join("paint_0f/frame.png");
             std::fs::copy(from, pipeline_dir.path().join("painted.png")).unwrap();
+        }
+        if name.starts_with("compose picture") {
+            seed_voice_and_history(pipeline_dir.path(), name);
         }
         let out = run_rendom(&arg_refs, Some(pipeline_dir.path()));
         let env = parse_envelope(&out);
