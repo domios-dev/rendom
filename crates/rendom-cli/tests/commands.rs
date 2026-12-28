@@ -7,6 +7,8 @@ mod bake;
 mod doctor;
 #[path = "commands/export.rs"]
 mod export;
+#[path = "commands/faster.rs"]
+mod faster;
 #[path = "commands/film.rs"]
 mod film;
 #[path = "commands/job.rs"]

@@ -8,6 +8,7 @@ mod bake;
 mod cache;
 mod clock;
 mod compare;
+mod compose;
 mod doctor;
 mod draw;
 mod drawn;
@@ -21,8 +22,10 @@ mod model_rounds;
 mod model_formula;
 mod model_land;
 mod model_parts;
+mod model_rig;
 mod model_relief;
 mod model_views;
+mod paint;
 pub(crate) mod knobs;
 mod play;
 mod probe;
@@ -32,6 +35,7 @@ mod scene;
 mod screen;
 mod serve;
 mod sheet;
+mod shot_paint;
 mod size;
 pub(crate) mod speed;
 mod table;
@@ -58,8 +62,10 @@ pub const GROUPS: &[&[Command]] = &[
     model_rounds::COMMANDS,
     model_land::COMMANDS,
     model_parts::COMMANDS,
+    model_rig::COMMANDS,
     model_relief::COMMANDS,
     model_views::COMMANDS,
+    paint::COMMANDS,
     film::COMMANDS,
     export::COMMANDS,
     job::COMMANDS,
@@ -72,7 +78,9 @@ pub const GROUPS: &[&[Command]] = &[
     size::COMMANDS,
     speed::COMMANDS,
     sheet::COMMANDS,
+    shot_paint::COMMANDS,
     compare::COMMANDS,
+    compose::COMMANDS,
     variant::COMMANDS,
     watch::COMMANDS,
     serve::COMMANDS,

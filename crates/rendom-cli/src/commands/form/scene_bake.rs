@@ -1,3 +1,4 @@
+use super::rigid::{self, CoarseMoment, DetectedMotion, apply_rigid_inv};
 use super::{
     Answer, aabb_of, alone, dedup_views, digest_of, files_now, refused, sample_scene_views, seed_of, shape_source,
     write,
@@ -8,9 +9,9 @@ use crate::commands::words::{Words, quoted};
 use crate::commands::{log, shown};
 use crate::load;
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
-use rendom_core::math::{Vec3, dot, scale, sub};
-use rendom_core::{Digest, Envelope, Error, Failure, FilmTime, Name, Tick};
-use rendom_form::{Baked, Extras, GlbWriter, Mesh, Options, Said, View, bake_with};
+use rendom_core::math::{Turn, Vec3, dot, rotate_back, scale, sub};
+use rendom_core::{Digest, Envelope, Error, Failure, FilmTime, Name, Strikes, TICKS_PER_SECOND, Tick};
+use rendom_form::{Baked, Extras, GlbWriter, Mesh, Options, Said, View, bake_with, write_rigid_glb};
 use rendom_render::field::{Field, Moment};
 use rendom_render::{Film, Quality, Renderer};
 use rendom_scene::{Build, Object, Scene, state_at};
@@ -23,6 +24,43 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
+
+/// Programmatic configuration for baking all solid distance forms in a scene.
+///
+/// Exposed so callers such as `rendom scene faster` and the play-window background runner can
+/// invoke scene baking directly without spawning a subprocess.
+#[derive(Debug, Clone)]
+pub struct SceneBakeOptions {
+    pub source: PathBuf,
+    pub output: Option<PathBuf>,
+    pub asset_folder: Option<String>,
+    pub time_path: Option<PathBuf>,
+    pub for_size: Option<[u32; 2]>,
+    pub cell: Option<f32>,
+    pub details: BTreeMap<String, f32>,
+    pub still: BTreeSet<String>,
+    pub leave: BTreeMap<String, String>,
+    pub measure: Option<String>,
+    pub cores: Option<usize>,
+}
+
+impl SceneBakeOptions {
+    pub fn for_scene(source: PathBuf) -> Self {
+        Self {
+            source,
+            output: None,
+            asset_folder: None,
+            time_path: None,
+            for_size: None,
+            cell: None,
+            details: BTreeMap::new(),
+            still: BTreeSet::new(),
+            leave: BTreeMap::new(),
+            measure: None,
+            cores: None,
+        }
+    }
+}
 
 pub(super) const COMMAND: Command = Command {
     path: &["bake", "scene"],
@@ -114,17 +152,54 @@ fn run(rest: &[String]) -> Envelope {
 }
 
 type Space = [Vec3; 2];
-const WAY: u32 = 5;
+const WAY: u32 = 6;
 const CKPT_MAGIC: &[u8; 4] = b"RMOM";
 const CKPT_VERSION: u32 = 1;
 const GPU_PATIENCE: Duration = Duration::from_millis(3);
 
 /// Worker threads for parallel moment baking (leave 4 cores free for the system and card).
-fn worker_cores() -> usize {
+pub(crate) fn worker_cores() -> usize {
     std::thread::available_parallelism()
         .map_or(4, usize::from)
         .saturating_sub(4)
         .max(1)
+}
+
+/// Evaluates camera views for each film tick so moving forms can size each moment to the camera
+/// that actually sees that frame (instead of the closest camera position anywhere in the whole film).
+fn views_for_ticks(scene: &Scene, strikes: &Strikes, ticks: &[Tick]) -> Vec<Vec<View>> {
+    let [w, h] = scene.frame;
+    if w == 0 || h == 0 {
+        return vec![Vec::new(); ticks.len()];
+    }
+    let aspect = w as f32 / h as f32;
+    let light = Scene {
+        objects: Vec::new(),
+        groups: Vec::new(),
+        models: BTreeMap::new(),
+        ..scene.clone()
+    };
+    let single: Vec<Option<View>> = ticks
+        .iter()
+        .map(|&tick| {
+            let st = state_at(&light, strikes, tick).ok()?;
+            View::new(st.camera.pos, st.camera.target, st.camera.vfov, aspect, st.camera.shift, h)
+        })
+        .collect();
+    (0..ticks.len())
+        .map(|i| {
+            let mut v = Vec::with_capacity(2);
+            if let Some(a) = single[i] {
+                v.push(a);
+            }
+            if let Some(b) = single.get(i + 1).copied().flatten()
+                && !v.contains(&b)
+            {
+                v.push(b);
+            }
+            v
+        })
+        .collect()
 }
 
 fn emit_progress(
@@ -529,9 +604,11 @@ struct Part<'a> {
     origin: Vec3,
     space: Space,
     options: Options,
+    cell_floor: f32,
     first_only: bool,
     auto_cell: bool,
     coarsened: bool,
+    rigid: Option<(Vec3, Vec<(Vec3, Turn)>, f32, Mesh)>,
     input: Value,
     measurements: Vec<Value>,
     ticks: Vec<Tick>,
@@ -598,6 +675,80 @@ impl Part<'_> {
         self.triangles.push(mesh.corners.len());
         self.last = Some(digest);
         Ok(())
+    }
+
+    fn finish_rigid(
+        self,
+        folder: &Path,
+        files: &[(String, Digest)],
+        all_ticks: &[Tick],
+        pivot: Vec3,
+        poses: &[(Vec3, Turn)],
+        max_error_m: f32,
+        mesh: &Mesh,
+    ) -> Result<Value, Error> {
+        let [low, high] = self.space.map(|p| sub(p, self.origin));
+        let present = || self.measurements.iter().filter(|m| m["triangles"] != 0);
+        let largest_error_px = present().all(|m| m["largest_error_px"].is_number()).then(|| {
+            present()
+                .filter_map(|m| m["largest_error_px"].as_f64())
+                .fold(0.0, f64::max)
+        });
+        let lost = present()
+            .filter_map(|m| m["lost_fraction"].as_f64())
+            .fold(0.0, f64::max);
+        let extra = Extras::from_iter([("box".into(), json!([low, high]))]);
+        let times_s: Vec<f32> = all_ticks
+            .iter()
+            .map(|t| t.0 as f32 / TICKS_PER_SECOND as f32)
+            .collect();
+        let pivot_local = sub(pivot, self.origin);
+        let start = Instant::now();
+        let asset_folder = self.path.parent().expect("a mesh asset folder");
+        std::fs::create_dir_all(asset_folder).map_err(|e| self.spool_error(e))?;
+        let mut output = tempfile::NamedTempFile::new_in(asset_folder).map_err(|e| self.spool_error(e))?;
+        let bytes = write_rigid_glb(
+            self.object.name.as_str(),
+            mesh,
+            pivot_local,
+            &times_s,
+            poses,
+            &extra,
+            output.as_file_mut(),
+        )
+        .map_err(|e| self.spool_error(e))?;
+        let digest = digest_of(output.path())?;
+        let file = asset_folder.join(format!("{digest}.glb"));
+        if digest_of(&file).as_deref().ok() != Some(digest.as_str()) {
+            output.persist(&file).map_err(|e| self.spool_error(e.error))?;
+        }
+        let rel = file.strip_prefix(folder).unwrap_or(&file);
+        let build = json!({"kind": "mesh", "file": shown(rel), "digest": digest});
+        let result = json!({
+            "name": self.object.name,
+            "triangles": mesh.corners.len(),
+            "largest_error_px": largest_error_px,
+            "lost_fraction": lost,
+            "samples": self.measurements,
+            "mesh_moments": 1,
+            "rigid_motion": true,
+            "rigid_frames": all_ticks.len(),
+            "rigid_max_error_mm": (f64::from(max_error_m) * 1e6).round() / 1e3,
+            "cell_min_m": self.options.cell,
+            "coarsened_to_fit": self.coarsened,
+            "size": sub(high, low),
+            "build": build,
+            "bytes": bytes,
+            "seconds": self.seconds + start.elapsed().as_secs_f64(),
+            "up_to_date": false,
+        });
+        let manifest = json!({
+            "stamp": stamp(&self.input, files),
+            "files": files.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            "result": result,
+        });
+        write(&self.path, &serde_json::to_vec(&manifest).expect("a JSON value"))?;
+        Ok(result)
     }
 
     fn finish(mut self, folder: &Path, files: &[(String, Digest)]) -> Result<Value, Error> {
@@ -716,7 +867,7 @@ impl FieldFrame<'_> {
             .collect())
     }
 
-    fn bake(&mut self, part: &Part<'_>) -> Result<Baked, Error> {
+    fn bake(&mut self, part: &Part<'_>, space: Space, options: &Options) -> Result<Baked, Error> {
         use std::cell::RefCell;
         let shared = RefCell::new(self);
         let id = part.object.id().0;
@@ -730,8 +881,8 @@ impl FieldFrame<'_> {
             &mut ask,
             None,
             Some(&mut pattern),
-            part.space,
-            &part.options,
+            space,
+            options,
             &mut |_| {},
         )
     }
@@ -748,12 +899,83 @@ fn empty(e: &Error) -> bool {
 fn answer(words: &Words) -> Answer {
     let [] = words.exactly("no positional words")?;
     let source = words.scene();
-    let (output, asset_folder) = output_paths(&source)?;
+    let for_size = words
+        .get("--for-size")
+        .map(|_| picture_size(words, [1, 1]))
+        .transpose()?;
+    let cell = words.number::<f32>("--cell")?;
+    if let Some(c) = cell
+        && (!c.is_finite() || c <= 0.0)
+    {
+        return Err(words.wrong("--cell needs a positive finite length"));
+    }
+    let mut details = BTreeMap::new();
+    for entry in words.get("--detail").into_iter().flat_map(|text| text.split(',')) {
+        let pair = entry
+            .split_once('=')
+            .and_then(|(name, cell)| Some((name.trim(), cell.trim().parse::<f32>().ok()?)));
+        let (name, cell) = pair
+            .filter(|(name, cell)| !name.is_empty() && cell.is_finite() && *cell > 0.0)
+            .ok_or_else(|| words.wrong("--detail needs NAME=M entries with positive finite lengths"))?;
+        if details.insert(name.to_owned(), cell).is_some() {
+            return Err(words.wrong(format!("{name} is given twice in --detail")));
+        }
+    }
+    let still: BTreeSet<String> = words
+        .get("--still")
+        .into_iter()
+        .flat_map(|text| text.split(','))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut leave = BTreeMap::new();
+    for entry in words.get("--leave").into_iter().flat_map(|text| text.split(';')) {
+        let (name, reason) = entry
+            .split_once('=')
+            .filter(|(name, reason)| !name.trim().is_empty() && !reason.trim().is_empty())
+            .ok_or_else(|| words.wrong("--leave takes NAME=REASON entries"))?;
+        if leave.insert(name.trim().to_owned(), reason.trim().to_owned()).is_some() {
+            return Err(words.wrong(format!("{name} is given twice in --leave")));
+        }
+    }
+    let opts = SceneBakeOptions {
+        source,
+        output: None,
+        asset_folder: None,
+        time_path: words.get("--time").map(PathBuf::from),
+        for_size,
+        cell,
+        details,
+        still,
+        leave,
+        measure: words.get("--measure").map(str::to_owned),
+        cores: None,
+    };
+    run_scene_bake(&opts)
+}
+
+/// Runs `bake scene` programmatically and writes the baked scene file.
+pub fn run_scene_bake(opts: &SceneBakeOptions) -> Answer {
+    let source = opts.source.clone();
+    let (default_output, default_asset_folder) = output_paths(&source)?;
+    let output = opts.output.clone().unwrap_or(default_output);
+    let asset_folder = opts.asset_folder.clone().unwrap_or(default_asset_folder);
     let folder = source
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let loaded = load::scene(&source, || words.strikes())?;
+    let loaded = load::scene(&source, || {
+        let has_time = opts.time_path.is_some()
+            || source.with_file_name("clock.json").exists()
+            || source.with_file_name("time.json").exists();
+        if has_time {
+            Ok(crate::commands::load_time(Some(&source), opts.time_path.as_deref(), COMMAND.usage)?
+                .time
+                .strikes)
+        } else {
+            Ok(Strikes::default())
+        }
+    })?;
     let scene = &loaded.scene;
     if scene.film.distance.is_some() {
         let dependent: Vec<_> = scene
@@ -776,46 +998,25 @@ fn answer(words: &Words) -> Answer {
             ));
         }
     }
-    let time = film_time(&source, words.get("--time").map(Path::new), words.usage, scene)?;
+    let time = film_time(&source, opts.time_path.as_deref(), COMMAND.usage, scene)?;
     if let Some(error) = Error::all(scene.check_time(&time)) {
         return Err(error);
     }
-    let frame = picture_size(words, scene.frame)?;
-    let cell_min = words.number::<f32>("--cell")?.unwrap_or(0.004);
+    let frame = opts.for_size.unwrap_or(scene.frame);
+    let cell_min = opts.cell.unwrap_or(0.004);
     if !cell_min.is_finite() || cell_min <= 0.0 {
-        return Err(words.wrong("--cell needs a positive finite length"));
+        return Err(crate::commands::usage_error(
+            "--cell needs a positive finite length",
+            COMMAND.usage,
+        ));
     }
-    let mut details = BTreeMap::new();
-    for entry in words.get("--detail").into_iter().flat_map(|text| text.split(',')) {
-        let pair = entry
-            .split_once('=')
-            .and_then(|(name, cell)| Some((name.trim(), cell.trim().parse::<f32>().ok()?)));
-        let (name, cell) = pair
-            .filter(|(name, cell)| !name.is_empty() && cell.is_finite() && *cell > 0.0)
-            .ok_or_else(|| words.wrong("--detail needs NAME=M entries with positive finite lengths"))?;
-        if details.insert(name, cell).is_some() {
-            return Err(words.wrong(format!("{name} is given twice in --detail")));
-        }
-    }
+    let mut details = opts.details.clone();
     let mut sized = scene.clone();
     sized.frame = frame;
-    let mut still: BTreeSet<&str> = words
-        .get("--still")
-        .into_iter()
-        .flat_map(|text| text.split(','))
-        .map(str::trim)
-        .collect();
+    let mut still = opts.still.clone();
     let mut left = Vec::new();
-    let mut leave_by_name = BTreeMap::new();
-    for entry in words.get("--leave").into_iter().flat_map(|text| text.split(';')) {
-        let (name, reason) = entry
-            .split_once('=')
-            .filter(|(name, reason)| !name.trim().is_empty() && !reason.trim().is_empty())
-            .ok_or_else(|| words.wrong("--leave takes NAME=REASON entries"))?;
-        if leave_by_name.insert(name.trim(), reason.trim()).is_some() {
-            return Err(words.wrong(format!("{name} is given twice in --leave")));
-        }
-    }
+    let mut leave_by_name = opts.leave.clone();
+    let cores = opts.cores.unwrap_or_else(worker_cores).max(1);
 
     let mut baked = BTreeMap::new();
     let mut local = Vec::new();
@@ -845,7 +1046,8 @@ fn answer(words: &Words) -> Answer {
                 "add a camera to a shot",
             ));
         }
-        rendom_form::hold_to_cores(worker_cores());
+        rendom_form::hold_to_cores(cores);
+        let per_tick_views = views_for_ticks(&sized, &time.strikes, &ticks);
         for (index, object) in scene.objects.iter().enumerate() {
             let Build::Field { shape, .. } = &object.build else {
                 continue;
@@ -854,15 +1056,19 @@ fn answer(words: &Words) -> Answer {
             let first_only = still.remove(name);
             let absolute = shape.is_none();
             if first_only && !absolute {
-                return Err(words.wrong(format!(
-                    "{name} is a named shape, whose shape tracks determine when to bake it"
-                )));
+                return Err(crate::commands::usage_error(
+                    format!("{name} is a named shape, whose shape tracks determine when to bake it"),
+                    COMMAND.usage,
+                ));
             }
             if let Some(reason) = leave_by_name.remove(name) {
                 if first_only {
-                    return Err(words.wrong(format!("{name} is in both --leave and --still")));
+                    return Err(crate::commands::usage_error(
+                        format!("{name} is in both --leave and --still"),
+                        COMMAND.usage,
+                    ));
                 }
-                leave(&mut left, &object.name, reason);
+                leave(&mut left, &object.name, &reason);
                 omitted_shared += usize::from(absolute);
                 continue;
             }
@@ -886,7 +1092,8 @@ fn answer(words: &Words) -> Answer {
                 ([0.0; 3], [scale(half, -1.0), half], eyes)
             };
             let detail = details.remove(name);
-            let options = options(space, eyes, detail.unwrap_or(cell_min));
+            let cell_floor = detail.unwrap_or(cell_min);
+            let options = options(space, eyes, cell_floor);
             let path = folder.join("meshes").join(&asset_folder).join(format!("{name}.json"));
             let input = json!([
                 object,
@@ -904,9 +1111,11 @@ fn answer(words: &Words) -> Answer {
                 origin,
                 space,
                 options,
+                cell_floor,
                 first_only,
-                auto_cell: detail.is_none() && !words.has("--cell"),
+                auto_cell: detail.is_none() && opts.cell.is_none(),
                 coarsened: false,
+                rigid: None,
                 input,
                 seconds: 0.0,
                 measurements: Vec::new(),
@@ -927,11 +1136,14 @@ fn answer(words: &Words) -> Answer {
         }
         if let Some(name) = still
             .first()
-            .copied()
-            .or_else(|| leave_by_name.first_key_value().map(|(name, _)| *name))
-            .or_else(|| details.first_key_value().map(|(name, _)| *name))
+            .map(String::as_str)
+            .or_else(|| leave_by_name.first_key_value().map(|(name, _)| name.as_str()))
+            .or_else(|| details.first_key_value().map(|(name, _)| name.as_str()))
         {
-            return Err(words.wrong(format!("{name} is no field object")));
+            return Err(crate::commands::usage_error(
+                format!("{name} is no field object"),
+                COMMAND.usage,
+            ));
         }
         for part in local {
             let name = part.object.name.clone();
@@ -952,16 +1164,22 @@ fn answer(words: &Words) -> Answer {
                     folder,
                 },
                 &ticks,
+                &world_views,
+                &per_tick_views,
+                cores,
             )?;
         }
     }
     if let Some(name) = still
         .first()
-        .copied()
-        .or_else(|| leave_by_name.first_key_value().map(|(name, _)| *name))
-        .or_else(|| details.first_key_value().map(|(name, _)| *name))
+        .map(String::as_str)
+        .or_else(|| leave_by_name.first_key_value().map(|(name, _)| name.as_str()))
+        .or_else(|| details.first_key_value().map(|(name, _)| name.as_str()))
     {
-        return Err(words.wrong(format!("{name} is no field object")));
+        return Err(crate::commands::usage_error(
+            format!("{name} is no field object"),
+            COMMAND.usage,
+        ));
     }
     for object in scene.model_objects().filter(|o| matches!(o.build, Build::Field { .. })) {
         omitted_shared += usize::from(object.is_film_field());
@@ -1019,8 +1237,9 @@ fn answer(words: &Words) -> Answer {
         return Err(error);
     }
     write(&output, &serde_json::to_vec_pretty(&next).expect("a JSON value"))?;
-    let measured = words
-        .get("--measure")
+    let measured = opts
+        .measure
+        .as_deref()
         .map(|at| {
             let frame_number = resolve_frame(at, &time)?;
             measure(
@@ -1373,6 +1592,9 @@ fn bake_shared(
     mut parts: Vec<Part<'_>>,
     film: Film<'_>,
     ticks: &[Tick],
+    world_views: &[View],
+    per_tick_views: &[Vec<View>],
+    cores: usize,
 ) -> Result<usize, Error> {
     let gpu = open_gpu()?;
     let mut field = Field::new_with_pattern(&gpu, film, ticks[0])?;
@@ -1385,7 +1607,7 @@ fn bake_shared(
         read_tuned_options(dir, &mut part.options, &mut part.coarsened);
     }
 
-    let totals: Vec<usize> = parts
+    let mut totals: Vec<usize> = parts
         .iter()
         .map(|p| if p.first_only { 1 } else { ticks.len() })
         .collect();
@@ -1413,17 +1635,99 @@ fn bake_shared(
             }
         }
     }
-    let remaining_by_part: Vec<usize> = missing_by_part.iter().map(Vec::len).collect();
+    let mut remaining_by_part: Vec<usize> = missing_by_part.iter().map(Vec::len).collect();
     let mut asked = 0usize;
 
-    // 1. Frame 0 sequentially for any part needing auto-tuning or single-frame baking.
+    // 0. Coarse per-moment moving-box scan for all moving parts (batched in one GPU call).
+    let moving_indices: Vec<usize> = (0..parts.len())
+        .filter(|&pi| !parts[pi].first_only && ticks.len() > 1)
+        .collect();
+    let mut all_moments: Vec<Moment> = Vec::new();
+    let mut coarse_by_part: Vec<Option<Vec<CoarseMoment>>> = vec![None; parts.len()];
+    if !moving_indices.is_empty() {
+        let scan_t0 = Instant::now();
+        all_moments = ticks
+            .iter()
+            .map(|&tick| field.moment_at(film, tick))
+            .collect::<Result<Vec<_>, _>>()?;
+        let specs: Vec<(u32, Space)> = moving_indices
+            .iter()
+            .map(|&pi| (parts[pi].object.id().0, parts[pi].space))
+            .collect();
+        let (scanned, scan_asked) = rigid::coarse_moving_boxes(&mut field, &all_moments, &specs)?;
+        asked += scan_asked;
+        for (pi, moments_coarse) in moving_indices.iter().copied().zip(scanned) {
+            coarse_by_part[pi] = Some(moments_coarse);
+        }
+        log(
+            "bake",
+            format!(
+                "coarse moving-box scan for {} moving form(s) x {} moments done in {:.2}s ({scan_asked} pts)",
+                moving_indices.len(),
+                ticks.len(),
+                scan_t0.elapsed().as_secs_f64()
+            ),
+        );
+    }
+
+    // Helper: build moment-specific Space & Options using the tight moving box and per-moment camera view.
+    let moment_box_and_opts = |part: &Part<'_>, coarse: Option<&[CoarseMoment]>, ti: usize| -> (Option<Space>, Options) {
+        let is_moving = !part.first_only && ticks.len() > 1;
+        let tight_space = if is_moving {
+            match coarse.and_then(|c| c.get(ti)) {
+                Some(cm) => cm.space,
+                None => Some(part.space),
+            }
+        } else {
+            Some(part.space)
+        };
+        let Some(space) = tight_space else {
+            return (None, part.options.clone());
+        };
+        if !is_moving {
+            return (Some(space), part.options.clone());
+        }
+        let views = per_tick_views
+            .get(ti)
+            .filter(|v| !v.is_empty())
+            .cloned()
+            .unwrap_or_else(|| world_views.to_vec());
+        let fine_ratio = (part.options.fine / part.options.cell.max(1e-6)).clamp(0.25, 1.0);
+        let floor = if part.coarsened {
+            part.options.cell
+        } else {
+            part.cell_floor
+        };
+        let cell = rendom_form::want_of(&views, space[0], space[1], floor, part.options.max_cell);
+        let fine = if fine_ratio < 0.95 {
+            (cell * fine_ratio).max(0.002)
+        } else {
+            cell
+        };
+        let opts = Options {
+            cell,
+            fine,
+            keep: 0.1 * cell,
+            views,
+            ..part.options.clone()
+        };
+        (Some(space), opts)
+    };
+
+    // 1. Frame 0 sequentially for auto-tuning, single-frame parts, and static/rigid detection.
     let need_frame0: Vec<usize> = (0..parts.len())
         .filter(|&pi| {
-            missing_by_part[pi].first().copied() == Some(0) && (parts[pi].auto_cell || parts[pi].first_only)
+            missing_by_part[pi].first().copied() == Some(0)
+                && (parts[pi].auto_cell || parts[pi].first_only || !parts[pi].first_only && ticks.len() > 1)
         })
         .collect();
+    let mut frame0_saved: HashMap<usize, SavedMoment> = HashMap::new();
     if !need_frame0.is_empty() {
-        let moment0 = field.moment_at(film, ticks[0])?;
+        let moment0 = all_moments
+            .first()
+            .cloned()
+            .map(Ok)
+            .unwrap_or_else(|| field.moment_at(film, ticks[0]))?;
         let mut at = FieldFrame {
             field: &mut field,
             moment: moment0,
@@ -1431,73 +1735,100 @@ fn bake_shared(
             asked: 0,
         };
         for pi in need_frame0 {
+            let (space0_opt, mut opts0) = moment_box_and_opts(&parts[pi], coarse_by_part[pi].as_deref(), 0);
             let part = &mut parts[pi];
             let start = Instant::now();
-            let mut answer = at.bake(part);
-            if part.auto_cell && answer.as_ref().is_err_and(|e| e.code == "form.too_fine") {
-                let [low, high] = part.space;
-                let middle = scale(rendom_core::math::add(low, high), 0.5);
-                let floor = part.options.cell;
-                let centre = rendom_form::want_of(&part.options.views, middle, middle, floor, part.options.max_cell);
-                let coarser = (2.0 * centre).max(2.0 * floor);
-                part.options.cell = coarser;
-                part.options.fine = coarser;
-                part.options.keep = 0.1 * coarser;
-                part.options.max_cell = part.options.max_cell.max(coarser);
-                part.coarsened = true;
-                log(
-                    "bake",
-                    format!(
-                        "{} reached the cell limit. Sampling with a {coarser:.4} m minimum.",
-                        part.object.name
-                    ),
-                );
-                answer = at.bake(part);
-            }
-            if part.auto_cell && !part.coarsened {
-                for _ in 0..2 {
-                    let Some(lost) = answer.as_ref().ok().map(|b| b.error.lost) else {
-                        break;
-                    };
-                    if lost <= 0.005 || part.options.cell <= 0.003 {
-                        break;
+            let saved = match space0_opt {
+                None => saved_empty(ticks[0], 0.0),
+                Some(space0) => {
+                    let mut answer = at.bake(part, space0, &opts0);
+                    if part.auto_cell && answer.as_ref().is_err_and(|e| e.code == "form.too_fine") {
+                        let [low, high] = space0;
+                        let middle = scale(rendom_core::math::add(low, high), 0.5);
+                        let floor = opts0.cell;
+                        let centre = rendom_form::want_of(&opts0.views, middle, middle, floor, opts0.max_cell);
+                        let coarser = (2.0 * centre).max(2.0 * floor);
+                        opts0.cell = coarser;
+                        opts0.fine = coarser;
+                        opts0.keep = 0.1 * coarser;
+                        opts0.max_cell = opts0.max_cell.max(coarser);
+                        part.options.cell = coarser;
+                        part.options.fine = coarser;
+                        part.options.keep = 0.1 * coarser;
+                        part.options.max_cell = part.options.max_cell.max(coarser);
+                        part.coarsened = true;
+                        log(
+                            "bake",
+                            format!(
+                                "{} reached the cell limit. Sampling with a {coarser:.4} m minimum.",
+                                part.object.name
+                            ),
+                        );
+                        answer = at.bake(part, space0, &opts0);
                     }
-                    let finer = (0.5 * part.options.cell).max(0.003);
-                    let saved = part.options.clone();
-                    part.options.cell = finer;
-                    part.options.fine = finer;
-                    part.options.keep = 0.1 * finer;
-                    log(
-                        "bake",
-                        format!(
-                            "{} lost {:.2}% thin surface. Refining cell minimum to {finer:.4} m.",
-                            part.object.name,
-                            lost * 100.0
-                        ),
-                    );
-                    match at.bake(part) {
-                        Ok(refined) => answer = Ok(refined),
-                        Err(e) if e.code == "form.too_fine" => {
-                            part.options = saved;
-                            break;
+                    // Thin-only local refinement: shrink `fine` ONLY (keeping `cell` and `keep` at half-pixel
+                    // so normal thick surfaces stay compact and fast instead of subdividing everywhere).
+                    if part.auto_cell && !part.coarsened {
+                        for step in 0..2 {
+                            let Some(lost) = answer.as_ref().ok().map(|b| b.error.lost) else {
+                                break;
+                            };
+                            if lost <= 0.005 || opts0.fine <= 0.002 {
+                                break;
+                            }
+                            let finer = (0.5 * opts0.fine).max(0.002);
+                            let saved_opts = opts0.clone();
+                            opts0.fine = finer;
+                            part.options.fine = (part.options.cell * (finer / opts0.cell.max(1e-6))).max(0.002);
+                            log(
+                                "bake",
+                                format!(
+                                    "{} lost {:.2}% thin surface. Refining thin places only to {finer:.4} m (cell stays {:.4} m).",
+                                    part.object.name,
+                                    lost * 100.0,
+                                    opts0.cell,
+                                ),
+                            );
+                            match at.bake(part, space0, &opts0) {
+                                Ok(refined) => {
+                                    // If thin-only refinement still left >2% lost on the final step, also tighten cell.
+                                    let still_lost = refined.error.lost;
+                                    answer = Ok(refined);
+                                    if step == 1 && still_lost > 0.02 && opts0.cell > 0.003 {
+                                        let tighter = (0.5 * opts0.cell).max(0.003);
+                                        opts0.cell = tighter;
+                                        opts0.keep = 0.1 * tighter;
+                                        part.options.cell = tighter;
+                                        part.options.keep = 0.1 * tighter;
+                                        if let Ok(r2) = at.bake(part, space0, &opts0) {
+                                            answer = Ok(r2);
+                                        }
+                                    }
+                                }
+                                Err(e) if e.code == "form.too_fine" => {
+                                    opts0 = saved_opts;
+                                    part.options.fine = part.options.cell;
+                                    break;
+                                }
+                                Err(e) => return Err(e),
+                            }
                         }
-                        Err(e) => return Err(e),
                     }
-                }
-            }
-            write_tuned_options(&dirs[pi], &part.options, part.coarsened);
-            let elapsed = start.elapsed().as_secs_f64();
-            let saved = match answer {
-                Ok(mesh) => saved_from_baked(&part.options, part.origin, ticks[0], mesh, elapsed),
-                Err(e) if empty(&e) => saved_empty(ticks[0], elapsed),
-                Err(mut e) => {
-                    e.message = format!(
-                        "{} at {}f: {}",
-                        part.object.name,
-                        film.time.rate.tick_to_frame(ticks[0]),
-                        e.message
-                    );
-                    return Err(e);
+                    write_tuned_options(&dirs[pi], &part.options, part.coarsened);
+                    let elapsed = start.elapsed().as_secs_f64();
+                    match answer {
+                        Ok(mesh) => saved_from_baked(&opts0, part.origin, ticks[0], mesh, elapsed),
+                        Err(e) if empty(&e) => saved_empty(ticks[0], elapsed),
+                        Err(mut e) => {
+                            e.message = format!(
+                                "{} at {}f: {}",
+                                part.object.name,
+                                film.time.rate.tick_to_frame(ticks[0]),
+                                e.message
+                            );
+                            return Err(e);
+                        }
+                    }
                 }
             };
             write_ckpt(&dirs[pi], 0, &saved)?;
@@ -1514,12 +1845,186 @@ fn bake_shared(
                 remaining_by_part[pi],
                 false,
             );
+            frame0_saved.insert(pi, saved);
         }
         asked += at.asked;
     }
 
-    // 2. Remaining moments in parallel across worker_cores() threads (leave 4 cores free),
-    //    coalescing GPU field queries onto the single card coordinator thread.
+    // 1b. Detect STATIC or RIGID motion on moving parts so they bake ONCE instead of per moment!
+    for &pi in &moving_indices {
+        let Some(coarse) = coarse_by_part[pi].as_deref() else { continue };
+        let Some(saved0) = frame0_saved.get(&pi).or_else(|| None) else { continue };
+        if saved0.mesh.corners.is_empty() {
+            // If all moments are empty in coarse scan, mark all empty immediately!
+            if coarse.iter().all(|c| c.space.is_none()) {
+                parts[pi].first_only = true;
+                totals[pi] = 1;
+                missing_by_part[pi].clear();
+                remaining_by_part[pi] = 0;
+            }
+            continue;
+        }
+        let id = parts[pi].object.id().0;
+        let origin = parts[pi].origin;
+        let cell0 = parts[pi].options.cell;
+        let (detected, det_asked) = rigid::detect_static_or_rigid(
+            &mut field,
+            &all_moments,
+            coarse,
+            id,
+            &saved0.mesh,
+            origin,
+            cell0,
+        )?;
+        asked += det_asked;
+        match detected {
+            DetectedMotion::Static => {
+                log(
+                    "bake",
+                    format!(
+                        "{}: detected static across all {} moments -> baked ONCE",
+                        parts[pi].object.name,
+                        ticks.len()
+                    ),
+                );
+                // Re-bake moment 0 once against all world_views if camera approaches closer later in the shot.
+                let space0 = coarse[0].space.unwrap_or(parts[pi].space);
+                let all_cell = rendom_form::want_of(
+                    world_views,
+                    space0[0],
+                    space0[1],
+                    parts[pi].cell_floor,
+                    parts[pi].options.max_cell,
+                );
+                let cell_at_0 = rendom_form::want_of(
+                    per_tick_views.first().map_or(world_views, Vec::as_slice),
+                    space0[0],
+                    space0[1],
+                    parts[pi].cell_floor,
+                    parts[pi].options.max_cell,
+                );
+                if all_cell < cell_at_0 * 0.85 {
+                    let mut at = FieldFrame {
+                        field: &mut field,
+                        moment: all_moments[0].clone(),
+                        points: HashMap::new(),
+                        asked: 0,
+                    };
+                    let fine_ratio = (parts[pi].options.fine / parts[pi].options.cell.max(1e-6)).clamp(0.25, 1.0);
+                    let opts_all = Options {
+                        cell: all_cell,
+                        fine: (all_cell * fine_ratio).max(0.002),
+                        keep: 0.1 * all_cell,
+                        views: world_views.to_vec(),
+                        ..parts[pi].options.clone()
+                    };
+                    let t0 = Instant::now();
+                    if let Ok(b) = at.bake(&parts[pi], space0, &opts_all) {
+                        let s = saved_from_baked(&opts_all, origin, ticks[0], b, t0.elapsed().as_secs_f64());
+                        write_ckpt(&dirs[pi], 0, &s)?;
+                    }
+                    asked += at.asked;
+                }
+                parts[pi].first_only = true;
+                totals[pi] = 1;
+                missing_by_part[pi].clear();
+                remaining_by_part[pi] = 0;
+            }
+            DetectedMotion::Rigid {
+                pivot,
+                poses,
+                max_error_m,
+            } => {
+                log(
+                    "bake",
+                    format!(
+                        "{}: detected rigid motion across {} moments (max err {:.2} mm) -> baking ONCE as 1-bone rigid GLB",
+                        parts[pi].object.name,
+                        ticks.len(),
+                        max_error_m * 1e3
+                    ),
+                );
+                // Transform all per-frame camera views into moment 0's local pose so the single mesh
+                // has full resolution at the rigid form's closest approach anywhere in the shot.
+                let mut inv_views: Vec<View> = Vec::new();
+                for (ti, &(tk, qk)) in poses.iter().enumerate() {
+                    let vs = per_tick_views.get(ti).map_or(world_views, Vec::as_slice);
+                    for &v in vs {
+                        inv_views.push(View {
+                            pos: apply_rigid_inv(v.pos, pivot, tk, qk),
+                            forward: rotate_back(qk, v.forward),
+                            right: rotate_back(qk, v.right),
+                            up: rotate_back(qk, v.up),
+                            ..v
+                        });
+                    }
+                }
+                let inv_views = dedup_views(inv_views);
+                let space0 = coarse[0].space.unwrap_or(parts[pi].space);
+                let want_all = rendom_form::want_of(
+                    &inv_views,
+                    space0[0],
+                    space0[1],
+                    parts[pi].cell_floor,
+                    parts[pi].options.max_cell,
+                );
+                let cell_at_0 = rendom_form::want_of(
+                    per_tick_views.first().map_or(world_views, Vec::as_slice),
+                    space0[0],
+                    space0[1],
+                    parts[pi].cell_floor,
+                    parts[pi].options.max_cell,
+                );
+                let final_saved = if want_all < cell_at_0 * 0.85 {
+                    let mut at = FieldFrame {
+                        field: &mut field,
+                        moment: all_moments[0].clone(),
+                        points: HashMap::new(),
+                        asked: 0,
+                    };
+                    let fine_ratio = (parts[pi].options.fine / parts[pi].options.cell.max(1e-6)).clamp(0.25, 1.0);
+                    let opts_all = Options {
+                        cell: want_all,
+                        fine: (want_all * fine_ratio).max(0.002),
+                        keep: 0.1 * want_all,
+                        views: inv_views,
+                        ..parts[pi].options.clone()
+                    };
+                    let t0 = Instant::now();
+                    let res = at.bake(&parts[pi], space0, &opts_all)?;
+                    asked += at.asked;
+                    saved_from_baked(&opts_all, origin, ticks[0], res, t0.elapsed().as_secs_f64())
+                } else {
+                    read_ckpt(&dirs[pi], 0).expect("moment 0 checkpoint written")
+                };
+                parts[pi].seconds += final_saved.seconds;
+                parts[pi].measurements.push(final_saved.measurement);
+                parts[pi].rigid = Some((pivot, poses, max_error_m, final_saved.mesh));
+                parts[pi].first_only = true;
+                totals[pi] = 1;
+                missing_by_part[pi].clear();
+                remaining_by_part[pi] = 0;
+            }
+            DetectedMotion::Deforming => {
+                // Immediately checkpoint any empty moments found by the coarse scan so workers skip them.
+                let mut kept = Vec::new();
+                for &ti in &missing_by_part[pi] {
+                    if coarse.get(ti).is_some_and(|c| c.space.is_none()) {
+                        write_ckpt(&dirs[pi], ti, &saved_empty(ticks[ti], 0.0))?;
+                        done_counts[pi] += 1;
+                        newly_counts[pi] += 1;
+                    } else {
+                        kept.push(ti);
+                    }
+                }
+                missing_by_part[pi] = kept;
+                remaining_by_part[pi] = missing_by_part[pi].len();
+            }
+        }
+    }
+
+    // 2. Remaining moments in parallel across `cores` threads (leave 4 cores free),
+    //    coalescing BOTH distance AND pattern GPU queries onto the single card coordinator thread.
     let mut by_tick: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (pi, missing) in missing_by_part.iter().enumerate() {
         for &ti in missing {
@@ -1530,7 +2035,11 @@ fn bake_shared(
     if !tick_jobs.is_empty() {
         let mut moments: HashMap<usize, Moment> = HashMap::with_capacity(tick_jobs.len());
         for &(ti, _) in &tick_jobs {
-            moments.insert(ti, field.moment_at(film, ticks[ti])?);
+            if let Some(m) = all_moments.get(ti) {
+                moments.insert(ti, m.clone());
+            } else {
+                moments.insert(ti, field.moment_at(film, ticks[ti])?);
+            }
         }
 
         enum SharedWord {
@@ -1629,21 +2138,30 @@ fn bake_shared(
             )
         }
 
-        let workers = worker_cores().min(tick_jobs.len());
+        let workers = cores.min(tick_jobs.len()).max(1);
         let next = AtomicUsize::new(0);
         let mut wrong: Option<Error> = None;
-        let part_specs: Vec<(u32, String, Space, Vec3, Options, PathBuf)> = parts
+
+        // Precompute per-(ti, pi) tight space and moment-sized Options so workers stay zero-lock.
+        let job_specs: Vec<(usize, Vec<(usize, u32, String, Option<Space>, Vec3, Options, PathBuf)>)> = tick_jobs
             .iter()
-            .zip(&dirs)
-            .map(|(p, d)| {
-                (
-                    p.object.id().0,
-                    p.object.name.as_str().to_owned(),
-                    p.space,
-                    p.origin,
-                    p.options.clone(),
-                    d.clone(),
-                )
+            .map(|(ti, pis)| {
+                let items = pis
+                    .iter()
+                    .map(|&pi| {
+                        let (space_opt, opts_ti) = moment_box_and_opts(&parts[pi], coarse_by_part[pi].as_deref(), *ti);
+                        (
+                            pi,
+                            parts[pi].object.id().0,
+                            parts[pi].object.name.as_str().to_owned(),
+                            space_opt,
+                            parts[pi].origin,
+                            opts_ti,
+                            dirs[pi].clone(),
+                        )
+                    })
+                    .collect();
+                (*ti, items)
             })
             .collect();
 
@@ -1655,14 +2173,13 @@ fn bake_shared(
                 replies.push(Some(r_tx));
                 let to = to.clone();
                 let next = &next;
-                let tick_jobs = &tick_jobs;
-                let part_specs = &part_specs;
+                let job_specs = &job_specs;
                 let ticks = ticks;
                 let rate = film.time.rate;
                 scope.spawn(move || {
                     loop {
                         let slot = next.fetch_add(1, Ordering::Relaxed);
-                        let Some((ti, part_indices)) = tick_jobs.get(slot) else {
+                        let Some((ti, items)) = job_specs.get(slot) else {
                             break;
                         };
                         let ti = *ti;
@@ -1676,32 +2193,36 @@ fn bake_shared(
                             asked: 0,
                         };
                         let mut failed = false;
-                        for &pi in part_indices {
-                            let (id, ref name, space, origin, ref options, ref dir) = part_specs[pi];
+                        for (pi, id, name, space_opt, origin, options, dir) in items {
                             let before_asked = wf.asked;
                             let start = Instant::now();
-                            let baked = {
-                                use std::cell::RefCell;
-                                let shared = RefCell::new(&mut wf);
-                                let mut ask = |p: &[Vec3]| shared.borrow_mut().ask(p, id);
-                                let mut pat = |p: &[Vec3]| shared.borrow_mut().pattern(p);
-                                bake_with(&mut ask, None, Some(&mut pat), space, options, &mut |_| {})
-                            };
-                            let elapsed = start.elapsed().as_secs_f64();
-                            let saved = match baked {
-                                Ok(b) => Ok(saved_from_baked(options, origin, tick, b, elapsed)),
-                                Err(e) if empty(&e) => Ok(saved_empty(tick, elapsed)),
-                                Err(mut e) => {
-                                    if e.code != "form.stopped" {
-                                        e.message = format!("{name} at {}f: {}", rate.tick_to_frame(tick), e.message);
+                            let saved = match space_opt {
+                                None => Ok(saved_empty(tick, 0.0)),
+                                Some(space) => {
+                                    let baked = {
+                                        use std::cell::RefCell;
+                                        let shared = RefCell::new(&mut wf);
+                                        let mut ask = |p: &[Vec3]| shared.borrow_mut().ask(p, *id);
+                                        let mut pat = |p: &[Vec3]| shared.borrow_mut().pattern(p);
+                                        bake_with(&mut ask, None, Some(&mut pat), *space, options, &mut |_| {})
+                                    };
+                                    let elapsed = start.elapsed().as_secs_f64();
+                                    match baked {
+                                        Ok(b) => Ok(saved_from_baked(options, *origin, tick, b, elapsed)),
+                                        Err(e) if empty(&e) => Ok(saved_empty(tick, elapsed)),
+                                        Err(mut e) => {
+                                            if e.code != "form.stopped" {
+                                                e.message = format!("{name} at {}f: {}", rate.tick_to_frame(tick), e.message);
+                                            }
+                                            Err(e)
+                                        }
                                     }
-                                    Err(e)
                                 }
                             };
                             match saved.and_then(|s| write_ckpt(dir, ti, &s)) {
                                 Ok(()) => {
                                     let _ = to.send(SharedWord::StepDone {
-                                        pi,
+                                        pi: *pi,
                                         ti,
                                         asked: wf.asked - before_asked,
                                     });
@@ -1725,11 +2246,13 @@ fn bake_shared(
             drop(to);
 
             let mut waiting: Vec<(usize, usize, Vec<Vec3>)> = Vec::new();
+            let mut waiting_pat: Vec<(usize, usize, Vec<Vec3>)> = Vec::new();
             let mut active = workers;
             while active > 0 {
-                let word = if waiting.is_empty() {
+                let queued = waiting.len() + waiting_pat.len();
+                let word = if queued == 0 {
                     words.recv().map_err(RecvTimeoutError::from)
-                } else if waiting.len() >= active {
+                } else if queued >= active {
                     Err(RecvTimeoutError::Timeout)
                 } else {
                     words.recv_timeout(GPU_PATIENCE)
@@ -1737,21 +2260,11 @@ fn bake_shared(
                 let flush = match word {
                     Ok(SharedWord::Ask { who, ti, places }) => {
                         waiting.push((who, ti, places));
-                        waiting.len() >= active
+                        waiting.len() + waiting_pat.len() >= active
                     }
                     Ok(SharedWord::Pattern { who, ti, places }) => {
-                        match field.pattern_at(&moments[&ti], &places) {
-                            Ok(pat) => {
-                                if let Some(tx) = &replies[who] {
-                                    let _ = tx.send(SharedReply::Pattern(pat));
-                                }
-                            }
-                            Err(e) => {
-                                wrong.get_or_insert(e);
-                                replies.iter_mut().for_each(|r| *r = None);
-                            }
-                        }
-                        false
+                        waiting_pat.push((who, ti, places));
+                        waiting.len() + waiting_pat.len() >= active
                     }
                     Ok(SharedWord::StepDone { pi, ti, asked: n }) => {
                         asked += n;
@@ -1772,7 +2285,8 @@ fn bake_shared(
                     Ok(SharedWord::TickDone { who }) => {
                         replies[who] = None;
                         active = active.saturating_sub(1);
-                        !waiting.is_empty() && waiting.len() >= active
+                        let q = waiting.len() + waiting_pat.len();
+                        q > 0 && q >= active
                     }
                     Ok(SharedWord::Failed { error }) => {
                         wrong.get_or_insert(error);
@@ -1802,6 +2316,26 @@ fn bake_shared(
                         }
                     }
                 }
+                if flush && wrong.is_none() && !waiting_pat.is_empty() {
+                    let batch = std::mem::take(&mut waiting_pat);
+                    let questions: Vec<(&Moment, &[Vec3])> = batch
+                        .iter()
+                        .map(|(_, ti, places)| (&moments[ti], places.as_slice()))
+                        .collect();
+                    match field.pattern_at_many(&questions) {
+                        Ok(answers) => {
+                            for ((who, _, _), ans) in batch.into_iter().zip(answers) {
+                                if let Some(tx) = &replies[who] {
+                                    let _ = tx.send(SharedReply::Pattern(ans));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            wrong.get_or_insert(e);
+                            replies.iter_mut().for_each(|r| *r = None);
+                        }
+                    }
+                }
             }
         });
         if let Some(error) = wrong {
@@ -1814,6 +2348,15 @@ fn bake_shared(
     drop(gpu);
 
     for ((mut part, dir), total) in parts.into_iter().zip(dirs).zip(totals) {
+        let name = part.object.name.clone();
+        if let Some((pivot, poses, max_err, mesh)) = part.rigid.take() {
+            baked.insert(
+                name,
+                part.finish_rigid(film.folder, &files, ticks, pivot, &poses, max_err, &mesh)?,
+            );
+            cleanup_ckpt_dir(&dir);
+            continue;
+        }
         for ti in 0..total {
             let saved = read_ckpt(&dir, ti).ok_or_else(|| {
                 refused(
@@ -1826,7 +2369,6 @@ fn bake_shared(
             part.measurements.push(saved.measurement);
             part.push(saved.tick, &saved.mesh)?;
         }
-        let name = part.object.name.clone();
         baked.insert(name, part.finish(film.folder, &files)?);
         cleanup_ckpt_dir(&dir);
     }

@@ -5,7 +5,7 @@ use super::sdf::BodyField;
 use super::spec::{ResolvedBody, ResolvedEye, ResolvedWhisker};
 use rendom_core::math::{Turn, Vec3, add, cross, dot, normalize, scale, sub};
 use rendom_mesh::{
-    BoneNode, Corner, Joint, Material, Mesh, Part, Skeleton, SkinWeight,
+    BoneNode, Corner, Joint, Material, Mesh, Part, Skeleton, SkinMode, SkinWeight,
 };
 use std::collections::HashMap;
 
@@ -256,6 +256,7 @@ pub fn attach_skeleton(
         rest_normals,
         weights,
         clips: Vec::new(),
+        skin_mode: SkinMode::Dual,
     });
 }
 

@@ -1,4 +1,5 @@
 #if MESHES
+#include "rest.slang"
 #include "receiver_faces.slang"
 
 // Back-face self-hit skip distance against the full BLAS.
@@ -33,7 +34,8 @@ float skyBlocker(RaytracingAccelerationStructure accel, RayDesc ray, uint receiv
     q.Proceed();
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return ray.TMax;
 #if MESHES
-    if (local <= 0.0 || q.CommittedInstanceID() != receiver || q.CommittedTriangleFrontFace() || q.CommittedRayT() >= local)
+    uint inst = pieceRow(receiver);
+    if (local <= 0.0 || q.CommittedInstanceID() != inst || q.CommittedTriangleFrontFace() || q.CommittedRayT() >= local)
         return q.CommittedRayT();
 
     // The simplified or distant mesh started just inside the original BLAS. Keep
@@ -43,7 +45,7 @@ float skyBlocker(RaytracingAccelerationStructure accel, RayDesc ray, uint receiv
     while (retry.Proceed())
     {
         if (retry.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
-        if (retry.CandidateInstanceID() != receiver || retry.CandidateTriangleFrontFace() ||
+        if (retry.CandidateInstanceID() != inst || retry.CandidateTriangleFrontFace() ||
             retry.CandidateTriangleRayT() >= local)
             retry.CommitNonOpaqueTriangleHit();
     }

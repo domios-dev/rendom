@@ -39,7 +39,8 @@ float screenForeshorten(float3 normal, float3 view, float3 axis)
 
 float areaReceiverWeight(BounceGuide guide, Hit h, float3 point, uint packed, float plane)
 {
-    if (guide.object == 0u || guide.object != h.object) return 0.0;
+    uint key = receiverKey(h);
+    if (guide.object == 0u || guide.object != key) return 0.0;
     float alignment = 1.0;
     float ndot = 1.0;
     if (guide.normal != packed)

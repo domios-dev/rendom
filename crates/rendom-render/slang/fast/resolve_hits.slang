@@ -293,10 +293,31 @@ float wire_at(uint2 vis, float2 sample_at)
 #if MESHES
         if (kind == KIND_MESH || kind == KIND_MESH_LOD)
         {
+#if COPY_BITS
+            uint hit_row = copy_rest[row].first != NO_COPY ? rowInCopy(row, 0u) : row;
+            if (isInCopy(hit_row))
+            {
+                CopyRest k = copy_rest[row];
+                PieceRest body = rest[storedRow(hit_row)];
+                float3 m_grown = n.size / max(r.full_size, float3(1e-8));
+                MeshTriangle triangle = receiverTriangle(vis, meshOf(hit_row), 0.5 * body.full_size * k.scale);
+                a = n.place + leanBy(k.lean, rotate(n.turn, (body.rest_place * k.scale + rotate(body.rest_turn, triangle.p0)) * m_grown));
+                b = n.place + leanBy(k.lean, rotate(n.turn, (body.rest_place * k.scale + rotate(body.rest_turn, triangle.p1)) * m_grown));
+                c = n.place + leanBy(k.lean, rotate(n.turn, (body.rest_place * k.scale + rotate(body.rest_turn, triangle.p2)) * m_grown));
+            }
+            else
+            {
+                MeshTriangle triangle = receiverTriangle(vis, meshOf(hit_row), half_size);
+                a = middle + rotate(n.turn, triangle.p0);
+                b = middle + rotate(n.turn, triangle.p1);
+                c = middle + rotate(n.turn, triangle.p2);
+            }
+#else
             MeshTriangle triangle = receiverTriangle(vis, meshOf(row), half_size);
             a = middle + rotate(n.turn, triangle.p0);
             b = middle + rotate(n.turn, triangle.p1);
             c = middle + rotate(n.turn, triangle.p2);
+#endif
         }
         else
 #endif
@@ -360,10 +381,34 @@ void reconstruct(uint2 vis, inout Ray ray, uint2 pixel, bool at_center, uint2 sa
 #if MESHES
     if (kind == KIND_MESH || kind == KIND_MESH_LOD)
     {
-        MeshRest m = meshOf(id);
+#if COPY_BITS
+        uint hit_row = copy_rest[id].first != NO_COPY ? rowInCopy(id, 0u) : id;
+        bool in_copy = isInCopy(hit_row);
+        PieceRest mr = restOf(hit_row);
+        CopyRest k = copy_rest[id];
+        PieceRest body = in_copy ? rest[storedRow(hit_row)] : r;
+        float3 m_grown = n.size / max(r.full_size, float3(1e-8));
+        float4 m_turn = in_copy ? turnOf(n.turn, body.rest_turn) : n.turn;
+        float3 m_size = in_copy ? body.full_size * k.scale : n.size;
+        float3 m_half = 0.5 * m_size;
+        float3 ro = in_copy
+            ? rotateBack(body.rest_turn, rotateBack(n.turn, leanBy(-k.lean, ray.from - n.place)) / m_grown - body.rest_place * k.scale)
+            : rotateBack(n.turn, ray.from - mid);
+        float3 rd = in_copy
+            ? rotateBack(body.rest_turn, rotateBack(n.turn, leanBy(-k.lean, ray.way)) / m_grown)
+            : rotateBack(n.turn, ray.way);
+#else
+        uint hit_row = id;
+        bool in_copy = false;
+        PieceRest mr = r;
+        float4 m_turn = n.turn;
+        float3 m_size = n.size;
+        float3 m_half = half_size;
         float3 ro = rotateBack(n.turn, ray.from - mid);
         float3 rd = rotateBack(n.turn, ray.way);
-        MeshTriangle triangle = receiverTriangle(vis, m, half_size);
+#endif
+        MeshRest m = meshOf(hit_row);
+        MeshTriangle triangle = receiverTriangle(vis, m, m_half);
         float3 uvt = receiverIntersection(triangle, ro, rd);
         if (at_center && !coversCenter(uvt))
         {
@@ -377,7 +422,7 @@ void reconstruct(uint2 vis, inout Ray ray, uint2 pixel, bool at_center, uint2 sa
                 uint2 candidate = samples[i];
                 if (all(candidate == vis) || all(candidate == previous)) continue;
                 previous = candidate;
-                MeshTriangle other = receiverTriangle(candidate, m, half_size);
+                MeshTriangle other = receiverTriangle(candidate, m, m_half);
                 float3 other_uvt = receiverIntersection(other, ro, rd);
                 if (coversCenter(other_uvt) && other_uvt.z < nearest)
                 {
@@ -393,7 +438,13 @@ void reconstruct(uint2 vis, inout Ray ray, uint2 pixel, bool at_center, uint2 sa
                 // Coverage can surround a subpixel gap. Use the actual
                 // raster sample, just as when the pixel spans two buckets.
                 ray = cameraRay(pixel, MSAA4[0]);
-                rd = rotateBack(n.turn, ray.way);
+#if COPY_BITS
+                rd = in_copy
+                    ? rotateBack(body.rest_turn, rotateBack(n.turn, leanBy(-k.lean, ray.way)) / m_grown)
+                    : rotateBack(n.turn, ray.way);
+#else
+                rd = rotateBack(m_turn, ray.way);
+#endif
                 uvt = receiverIntersection(triangle, ro, rd);
             }
         }
@@ -423,17 +474,30 @@ void reconstruct(uint2 vis, inout Ray ray, uint2 pixel, bool at_center, uint2 sa
         float3 w = float3(1.0 - u - v, u, v);
 
         // Smooth normal + Hanika shadow terminator shift (matches meshFace in world.slang).
-        float3 n0 = normalize(unfoldNormal(mesh_normals[cidx.x]) * m.size / n.size);
-        float3 n1 = normalize(unfoldNormal(mesh_normals[cidx.y]) * m.size / n.size);
-        float3 n2 = normalize(unfoldNormal(mesh_normals[cidx.z]) * m.size / n.size);
+        float3 n0 = normalize(unfoldNormal(mesh_normals[cidx.x]) * m.size / m_size);
+        float3 n1 = normalize(unfoldNormal(mesh_normals[cidx.y]) * m.size / m_size);
+        float3 n2 = normalize(unfoldNormal(mesh_normals[cidx.z]) * m.size / m_size);
         float3 local_place = w.x * p0 + w.y * p1 + w.z * p2;
         float3 local_norm = w.x * n0 + w.y * n1 + w.z * n2;
         float3 face = cross(e1, e2);
         if (dot(face, rd) > 0.0) face = -face;
+        float3 world_face = float3(0.0);
+        if (dot(face, face) > 0.0)
+        {
+#if COPY_BITS
+            float3 wf = in_copy
+                ? rotate(n.turn, rotate(body.rest_turn, normalize(face)) / m_grown)
+                : rotate(n.turn, normalize(face));
+            if (in_copy) wf.z -= dot(k.lean, wf.xy);
+            world_face = normalize(wf);
+#else
+            world_face = rotate(m_turn, normalize(face));
+#endif
+        }
         if (is_lod)
             face_normal = LOD_RECEIVER_FACE;
         else if (dot(face, face) > 0.0)
-            face_normal = pack_normal(rotate(n.turn, normalize(face)));
+            face_normal = pack_normal(world_face);
         if (dot(local_norm, local_norm) < 1e-8) local_norm = face;
         float side = dot(local_norm, face) < 0.0 ? -1.0 : 1.0;
         local_norm = normalize(side * local_norm);
@@ -453,31 +517,55 @@ void reconstruct(uint2 vis, inout Ray ray, uint2 pixel, bool at_center, uint2 sa
                                 + w.z * max(dot(p2 - lifted, local_norm), 0.0));
         shift += rem * local_norm;
 
-        float3 world_place = mid + rotate(n.turn, local_place + shift);
-        // When a multi-km mesh sits far from the origin, mid + local_place cancels
+#if COPY_BITS
+        float3 world_place = in_copy
+            ? n.place + leanBy(k.lean, rotate(n.turn, (body.rest_place * k.scale + rotate(body.rest_turn, local_place + shift)) * m_grown))
+            : mid + rotate(n.turn, local_place + shift);
+        float3 world_norm = in_copy
+            ? rotate(n.turn, rotate(body.rest_turn, local_norm) / m_grown)
+            : rotate(n.turn, local_norm);
+        if (in_copy) world_norm.z -= dot(k.lean, world_norm.xy);
+        // When a multi-km mesh (or copy) sits far from the origin, mid + local_place cancels
         // large float32 coordinates near the camera. Keep the hit past that ULP.
+        float3 wp_abs = abs(world_place);
+        float world_scale = max(wp_abs.x, max(wp_abs.y, wp_abs.z));
+        float3 ms_abs = in_copy
+            ? (abs(n.place) + abs(body.rest_place * k.scale * m_grown) + m_half * m_grown)
+            : (abs(mid) + half_size);
+        float mesh_scale = max(ms_abs.x, max(ms_abs.y, ms_abs.z));
+        if (mesh_scale > 2.0 * max(world_scale, 1.0) && dot(face, face) > 0.0)
+            world_place += world_face * (2e-6 * (mesh_scale - world_scale));
+        hit.place = world_place;
+        hit.distance = t;
+        hit.normal = facingRay(normalize(world_norm), ray.way);
+        hit.pattern_point = in_copy
+            ? rotateBack(mr.anchor_turn, (local_place + shift) - mr.anchor_place)
+            : patternPoint(mr, n, world_place);
+#else
+        float3 world_place = mid + rotate(m_turn, local_place + shift);
         float3 wp_abs = abs(world_place);
         float world_scale = max(wp_abs.x, max(wp_abs.y, wp_abs.z));
         float3 ms_abs = abs(mid) + half_size;
         float mesh_scale = max(ms_abs.x, max(ms_abs.y, ms_abs.z));
         if (mesh_scale > 2.0 * max(world_scale, 1.0) && dot(face, face) > 0.0)
-            world_place += rotate(n.turn, normalize(face)) * (2e-6 * (mesh_scale - world_scale));
+            world_place += world_face * (2e-6 * (mesh_scale - world_scale));
         hit.place = world_place;
         hit.distance = t;
-        hit.normal = facingRay(rotate(n.turn, local_norm), ray.way);
-        hit.pattern_point = patternPoint(r, n, world_place);
+        hit.normal = facingRay(rotate(m_turn, local_norm), ray.way);
+        hit.pattern_point = patternPoint(mr, n, world_place);
+#endif
 #if PATTERNS
         float3 baked_pat;
-        if (meshPatternFromTri(id, tri, shares, baked_pat))
+        if (meshPatternFromTri(hit_row, tri, shares, baked_pat))
             hit.pattern_point = baked_pat;
 #endif
-        hit.object = r.object;
-        hit.piece = r.id;
-        hit.pattern_offset = r.pattern_offset;
-        hit.seed = r.seed;
-        hit.colour = r.colour * meshColourFromTri(m, tri, shares);
-        hit.row = id;
-        hit.turn = turnAfter(n.turn, r.anchor_turn);
+        hit.object = mr.object;
+        hit.piece = mr.id;
+        hit.pattern_offset = mr.pattern_offset;
+        hit.seed = mr.seed;
+        hit.colour = mr.colour * meshColourFromTri(m, tri, shares);
+        hit.row = hit_row;
+        hit.turn = turnAfter(m_turn, mr.anchor_turn);
         uint2 qshares = uint2(saturate(shares) * 65535.0 + 0.5);
         skin_out = uint2(is_lod ? (prim | LOD_SKIN_BIT) : prim, qshares.x | (qshares.y << 16u));
 
@@ -488,9 +576,9 @@ void reconstruct(uint2 vis, inout Ray ray, uint2 pixel, bool at_center, uint2 sa
             if (nm.parts != 0u)
             {
 #if LOD_MESHLETS
-                uint part = is_lod ? lodPartOf(prim) : meshPartOf(id, prim);
+                uint part = is_lod ? lodPartOf(prim) : meshPartOf(hit_row, prim);
 #else
-                uint part = meshPartOf(id, prim);
+                uint part = meshPartOf(hit_row, prim);
 #endif
                 nm = part_named[nm.parts - 1u + part];
             }
@@ -545,14 +633,21 @@ void reconstruct(uint2 vis, inout Ray ray, uint2 pixel, bool at_center, uint2 sa
     hit.place = world_place;
     hit.distance = t;
     hit.normal = rotate(n.turn, local_n);
-    hit.object = r.object;
-    hit.piece = r.id;
-    hit.pattern_point = patternPoint(r, n, world_place);
-    hit.pattern_offset = r.pattern_offset;
-    hit.seed = r.seed;
-    hit.colour = r.colour;
-    hit.row = id;
-    hit.turn = turnAfter(n.turn, r.anchor_turn);
+#if COPY_BITS
+    uint hit_row = copy_rest[id].first != NO_COPY ? rowInCopy(id, 0u) : id;
+    PieceRest br = restOf(hit_row);
+#else
+    uint hit_row = id;
+    PieceRest br = r;
+#endif
+    hit.object = br.object;
+    hit.piece = br.id;
+    hit.pattern_point = patternPoint(br, n, world_place);
+    hit.pattern_offset = br.pattern_offset;
+    hit.seed = br.seed;
+    hit.colour = br.colour;
+    hit.row = hit_row;
+    hit.turn = turnAfter(n.turn, br.anchor_turn);
     Named nm;
     if (findNamed(hit.object, nm)) family_out = nm.family;
 }
@@ -566,10 +661,15 @@ uint sampleKey(uint2 vis)
 #if MESHES && SKINS
     if (kind == KIND_MESH || kind == KIND_MESH_LOD)
     {
-#if LOD_MESHLETS
-        uint part = (kind == KIND_MESH_LOD) ? lodPartOf(vis.y) : meshPartOf(id, vis.y);
+#if COPY_BITS
+        uint part_row = copy_rest[id].first != NO_COPY ? rowInCopy(id, 0u) : id;
 #else
-        uint part = meshPartOf(id, vis.y);
+        uint part_row = id;
+#endif
+#if LOD_MESHLETS
+        uint part = (kind == KIND_MESH_LOD) ? lodPartOf(vis.y) : meshPartOf(part_row, vis.y);
+#else
+        uint part = meshPartOf(part_row, vis.y);
 #endif
         return (id & 0x00ffffffu) | ((part & 0x0fu) << 24u) | (KIND_MESH << 28u);
     }
