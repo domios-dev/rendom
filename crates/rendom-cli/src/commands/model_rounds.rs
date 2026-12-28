@@ -102,6 +102,14 @@ const CPU_ARG: Arg = Arg {
     default: "off",
     about: "Draw shaded views on CPU instead of the GPU studio path tracer.",
 };
+const JSON_ARG: Arg = Arg {
+    name: "--json",
+    value: "",
+    required: false,
+    unit: "switch",
+    default: "off",
+    about: "Print one JSON envelope instead of text.",
+};
 const NAME_ARG: Arg = Arg {
     name: "--name",
     value: "ID=NAME",
@@ -142,6 +150,7 @@ const TRY: Command = Command {
     summary: "Compare modelling methods on one sheet under engine grazing light.",
     usage: "rendom model try IN.glb|SPEC.parts.json [--ways LIST] [--against HEAVY.glb] [--function NAME=FILE.slang] [--origin X,Y,Z] [--map-size N] [--error MM] [--name ID=NAME]... [--cpu] [--out NEW_FOLDER] [--json]",
     args: &[
+        JSON_ARG,
         INPUT,
         WAYS,
         AGAINST_ARG,
