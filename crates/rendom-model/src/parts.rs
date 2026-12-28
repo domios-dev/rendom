@@ -3,7 +3,13 @@
 //! baked SDF parts back to clean primitives.
 
 use crate::check::shape;
+use crate::parts_ball::{BallParams, BallPolyhedron, ball_slang_expr, build_ball};
+use crate::parts_flute::{FlutedShaftParams, build_fluted_shaft, fluted_slang_expr};
+use crate::parts_leaf::{
+    LeafParams, VoluteParams, build_leaf, build_volute, leaf_slang_expr, volute_slang_expr,
+};
 use crate::planar::{distance, make_tree};
+use crate::relief::{HeightImage, ReliefSurface, build_relief_geometry};
 use crate::{refused, save};
 use rendom_core::Error;
 use rendom_core::math::{Vec3, add, cross, dot, scale, sub};
@@ -143,6 +149,171 @@ pub enum Primitive {
         #[serde(default = "default_wear_mm")]
         chip_mm: f32,
     },
+    /// Panelled ball from a spherical polyhedron (truncated_icosahedron, cube, dodecahedron, geodesic).
+    Ball {
+        radius_m: f32,
+        #[serde(default)]
+        polyhedron: BallPolyhedron,
+        #[serde(default = "default_ball_subdivisions")]
+        subdivisions: u32,
+        #[serde(default = "default_ball_seam_width_mm")]
+        seam_width_mm: f32,
+        #[serde(default = "default_ball_seam_depth_mm")]
+        seam_depth_mm: f32,
+        #[serde(default = "default_ball_dome_mm")]
+        dome_mm: f32,
+        #[serde(default = "default_ball_frequency")]
+        frequency: u32,
+        #[serde(default)]
+        alt_material_id: Option<u32>,
+    },
+    /// Fluted column shaft with classical entasis swelling and rounded conch flute ends.
+    FlutedShaft {
+        bottom_radius_m: f32,
+        top_radius_m: f32,
+        height_m: f32,
+        #[serde(default = "default_entasis_mm")]
+        entasis_mm: f32,
+        #[serde(default = "default_flutes")]
+        flutes: u32,
+        #[serde(default = "default_flute_depth_mm")]
+        flute_depth_mm: f32,
+        #[serde(default = "default_fillet_share")]
+        fillet_share: f32,
+        #[serde(default = "default_end_margin_m")]
+        end_margin_m: f32,
+        #[serde(default = "default_end_round_m")]
+        end_round_m: f32,
+        #[serde(default = "default_samples_per_flute")]
+        samples_per_flute: u32,
+        #[serde(default = "default_axial_rings")]
+        axial_rings: u32,
+        #[serde(default)]
+        chip_seed: u32,
+        #[serde(default)]
+        chip_breaks: u32,
+    },
+    /// Sculpted classical acanthus leaf with compound S-curve curl, serrated lobes, and bevelled edges.
+    Leaf {
+        height_m: f32,
+        width_m: f32,
+        #[serde(default = "default_leaf_thickness_mm")]
+        thickness_mm: f32,
+        #[serde(default = "default_leaf_curl_deg")]
+        curl_deg: f32,
+        #[serde(default = "default_leaf_lean_m")]
+        outward_lean_m: f32,
+        #[serde(default = "default_leaf_lobes")]
+        lobes: u32,
+        #[serde(default = "default_leaf_vein_mm")]
+        vein_depth_mm: f32,
+        #[serde(default)]
+        cup_radius_m: f32,
+        #[serde(default = "default_leaf_sub_u")]
+        subdivisions_u: u32,
+        #[serde(default = "default_leaf_sub_v")]
+        subdivisions_v: u32,
+    },
+    /// Tapering 3D spiral scroll volute for Corinthian or Ionic capitals.
+    Volute {
+        start_radius_m: f32,
+        end_radius_m: f32,
+        stem_height_m: f32,
+        stem_reach_m: f32,
+        spiral_radius_m: f32,
+        #[serde(default = "default_volute_turns")]
+        scroll_turns: f32,
+        #[serde(default = "default_volute_sides")]
+        sides: u32,
+        #[serde(default = "default_volute_steps")]
+        steps: u32,
+    },
+    /// Displaced bas-relief part driven by a 16-bit height picture laid on a plate or cylinder.
+    Relief {
+        height_png: String,
+        surface: ReliefSurface,
+        #[serde(default = "default_relief_depth_mm")]
+        depth_mm: f32,
+        #[serde(default = "default_relief_blur_px")]
+        macro_blur_px: f32,
+    },
+}
+
+fn default_entasis_mm() -> f32 {
+    10.0
+}
+fn default_flutes() -> u32 {
+    24
+}
+fn default_flute_depth_mm() -> f32 {
+    14.0
+}
+fn default_fillet_share() -> f32 {
+    0.22
+}
+fn default_end_margin_m() -> f32 {
+    0.055
+}
+fn default_end_round_m() -> f32 {
+    0.045
+}
+fn default_samples_per_flute() -> u32 {
+    6
+}
+fn default_axial_rings() -> u32 {
+    26
+}
+fn default_leaf_thickness_mm() -> f32 {
+    22.0
+}
+fn default_leaf_curl_deg() -> f32 {
+    82.0
+}
+fn default_leaf_lean_m() -> f32 {
+    0.055
+}
+fn default_leaf_lobes() -> u32 {
+    7
+}
+fn default_leaf_vein_mm() -> f32 {
+    8.5
+}
+fn default_leaf_sub_u() -> u32 {
+    10
+}
+fn default_leaf_sub_v() -> u32 {
+    14
+}
+fn default_volute_turns() -> f32 {
+    1.35
+}
+fn default_volute_sides() -> u32 {
+    8
+}
+fn default_volute_steps() -> u32 {
+    24
+}
+fn default_relief_depth_mm() -> f32 {
+    16.0
+}
+fn default_relief_blur_px() -> f32 {
+    2.2
+}
+
+fn default_ball_subdivisions() -> u32 {
+    5
+}
+fn default_ball_seam_width_mm() -> f32 {
+    7.0
+}
+fn default_ball_seam_depth_mm() -> f32 {
+    2.2
+}
+fn default_ball_dome_mm() -> f32 {
+    3.2
+}
+fn default_ball_frequency() -> u32 {
+    2
 }
 
 fn default_sides() -> u32 {
@@ -223,15 +394,38 @@ impl PartSpec {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelMaterialSpec {
+    pub id: u32,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default = "default_mat_colour")]
+    pub colour: [f32; 3],
+    #[serde(default = "default_mat_rough")]
+    pub roughness: f32,
+    #[serde(default)]
+    pub metallic: f32,
+}
+
+fn default_mat_colour() -> [f32; 3] {
+    [0.72, 0.72, 0.72]
+}
+fn default_mat_rough() -> f32 {
+    0.55
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelSpec {
     pub name: String,
     #[serde(default)]
     pub uv_size: Option<u32>,
     #[serde(default)]
     pub uv_texels_per_metre: Option<f32>,
-    /// Optional surface grain hint for generated Slang colour/relief (`wood` or `stone`).
+    /// Optional surface grain hint for generated Slang colour/relief (`wood`, `stone`, or `leather`).
     #[serde(default)]
     pub grain: Option<String>,
+    /// Optional material palette indexed by `material_id`.
+    #[serde(default)]
+    pub materials: Vec<ModelMaterialSpec>,
     pub parts: Vec<PartSpec>,
 }
 
@@ -287,6 +481,7 @@ struct Chart {
     positions: Vec<Vec3>,
     uvs: Vec<[f32; 2]>,
     tris: Vec<[usize; 3]>,
+    material_id: Option<u32>,
 }
 
 struct PartGeom {
@@ -460,6 +655,16 @@ fn build_bevelled_box(
 /// Intrinsic metric UV chart referencing welded vertex indices in `positions`.
 struct ChartRef {
     tris: Vec<[(u32, [f32; 2]); 3]>,
+    material_id: Option<u32>,
+}
+
+impl ChartRef {
+    fn plain(tris: Vec<[(u32, [f32; 2]); 3]>) -> Self {
+        Self {
+            tris,
+            material_id: None,
+        }
+    }
 }
 
 /// Build a closed cube-grid rounded box/frustum with `k` bevel subdivisions on
@@ -607,7 +812,7 @@ fn build_cube_grid(
                 ctris.push([(a, uva), (c, uvc), (d, uvd)]);
             }
         }
-        charts.push(ChartRef { tris: ctris });
+        charts.push(ChartRef::plain(ctris));
     }
 
     (positions, edge_weight, tris, charts)
@@ -676,7 +881,7 @@ fn build_chamfer_box(
                 ctris.push([(a, [xu0, yv0]), (c, [xu1, yv1]), (d, [xu0, yv1])]);
             }
         }
-        charts.push(ChartRef { tris: ctris });
+        charts.push(ChartRef::plain(ctris));
         grids.push(grid);
     }
 
@@ -745,7 +950,7 @@ fn build_chamfer_box(
                         ctris.push([(p0, [x0, 0.0]), (q0, [x0, bevel_w]), (q1, [x1, bevel_w])]);
                     }
                 }
-                charts.push(ChartRef { tris: ctris });
+                charts.push(ChartRef::plain(ctris));
             }
         }
     }
@@ -784,7 +989,7 @@ fn build_chamfer_box(
                         (vy, [0.5 * bevel_w, tri_h]),
                     ]
                 };
-                charts.push(ChartRef { tris: vec![ctri] });
+                charts.push(ChartRef::plain(vec![ctri]));
             }
         }
     }
@@ -802,7 +1007,7 @@ fn cap_ring_zero_star(
     let n = ring.len();
     let mut ctris = Vec::with_capacity(n.saturating_sub(2));
     if n < 3 {
-        return ChartRef { tris: ctris };
+        return ChartRef::plain(ctris);
     }
     let min_u = ring_uv.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
     let min_v = ring_uv.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
@@ -826,7 +1031,7 @@ fn cap_ring_zero_star(
         lo += 1;
         hi -= 1;
     }
-    ChartRef { tris: ctris }
+    ChartRef::plain(ctris)
 }
 
 /// Build a rotational lathe mesh from a profile `[(radius, z)]` with `sides`
@@ -896,7 +1101,7 @@ fn build_lathe(
         positions,
         edge_weight,
         tris,
-        vec![ChartRef { tris: side_tris }, bot_chart, top_chart],
+        vec![ChartRef::plain(side_tris), bot_chart, top_chart],
     )
 }
 
@@ -1086,7 +1291,7 @@ fn build_swept(
         positions,
         edge_weight,
         tris,
-        vec![ChartRef { tris: side_tris }, cap0, cap1],
+        vec![ChartRef::plain(side_tris), cap0, cap1],
     ))
 }
 
@@ -1298,7 +1503,7 @@ fn build_frame(
         positions,
         edge_weight,
         tris,
-        vec![ChartRef { tris: chart_tris }],
+        vec![ChartRef::plain(chart_tris)],
     ))
 }
 
@@ -1438,9 +1643,9 @@ fn build_plate(
         edge_weight,
         tris,
         vec![
-            ChartRef { tris: side_tris },
-            ChartRef { tris: bot_tris },
-            ChartRef { tris: top_tris },
+            ChartRef::plain(side_tris),
+            ChartRef::plain(bot_tris),
+            ChartRef::plain(top_tris),
         ],
     ))
 }
@@ -1477,6 +1682,7 @@ fn materialize_charts(positions: &[Vec3], chart_refs: Vec<ChartRef>, flipped: bo
             positions: cpos,
             uvs: cuvs,
             tris: ctris,
+            material_id: cr.material_id,
         });
     }
     charts
@@ -1671,6 +1877,152 @@ fn build_single_instance(
                 ));
             }
             build_knob(*radius_m, *segments)
+        }
+        Primitive::Ball {
+            radius_m,
+            polyhedron,
+            subdivisions,
+            seam_width_mm,
+            seam_depth_mm,
+            dome_mm,
+            frequency,
+            alt_material_id,
+        } => {
+            let built = build_ball(&BallParams {
+                radius_m: *radius_m,
+                polyhedron: *polyhedron,
+                subdivisions: *subdivisions,
+                seam_width_mm: *seam_width_mm,
+                seam_depth_mm: *seam_depth_mm,
+                dome_mm: *dome_mm,
+                frequency: *frequency,
+                primary_material: spec.material_id,
+                alt_material: *alt_material_id,
+            })?;
+            let cref = built
+                .charts
+                .into_iter()
+                .map(|(material_id, tris)| ChartRef { tris, material_id })
+                .collect();
+            (built.positions, built.edge_weight, built.tris, cref)
+        }
+        Primitive::FlutedShaft {
+            bottom_radius_m,
+            top_radius_m,
+            height_m,
+            entasis_mm,
+            flutes,
+            flute_depth_mm,
+            fillet_share,
+            end_margin_m,
+            end_round_m,
+            samples_per_flute,
+            axial_rings,
+            chip_seed,
+            chip_breaks,
+        } => {
+            let mut built = build_fluted_shaft(&FlutedShaftParams {
+                bottom_radius_m: *bottom_radius_m,
+                top_radius_m: *top_radius_m,
+                height_m: *height_m,
+                entasis_mm: *entasis_mm,
+                flutes: *flutes,
+                flute_depth_mm: *flute_depth_mm,
+                fillet_share: *fillet_share,
+                end_margin_m: *end_margin_m,
+                end_round_m: *end_round_m,
+                samples_per_flute: *samples_per_flute,
+                axial_rings: *axial_rings,
+                bevel_mm: spec.bevel_mm.max(4.0),
+                chip_seed: *chip_seed,
+                chip_breaks: *chip_breaks,
+            })?;
+            let bot_chart =
+                cap_ring_zero_star(&built.bot_ring, &built.bot_uv, true, &mut built.tris);
+            let top_chart =
+                cap_ring_zero_star(&built.top_ring, &built.top_uv, false, &mut built.tris);
+            (
+                built.positions,
+                built.edge_weight,
+                built.tris,
+                vec![ChartRef::plain(built.side_tris), bot_chart, top_chart],
+            )
+        }
+        Primitive::Leaf {
+            height_m,
+            width_m,
+            thickness_mm,
+            curl_deg,
+            outward_lean_m,
+            lobes,
+            vein_depth_mm,
+            cup_radius_m,
+            subdivisions_u,
+            subdivisions_v,
+        } => {
+            let built = build_leaf(&LeafParams {
+                height_m: *height_m,
+                width_m: *width_m,
+                thickness_mm: *thickness_mm,
+                curl_deg: *curl_deg,
+                outward_lean_m: *outward_lean_m,
+                lobes: *lobes,
+                vein_depth_mm: *vein_depth_mm,
+                cup_radius_m: *cup_radius_m,
+                subdivisions_u: *subdivisions_u,
+                subdivisions_v: *subdivisions_v,
+            })?;
+            (
+                built.positions,
+                built.edge_weight,
+                built.tris,
+                vec![
+                    ChartRef::plain(built.front_tris),
+                    ChartRef::plain(built.back_tris),
+                    ChartRef::plain(built.edge_tris),
+                ],
+            )
+        }
+        Primitive::Volute {
+            start_radius_m,
+            end_radius_m,
+            stem_height_m,
+            stem_reach_m,
+            spiral_radius_m,
+            scroll_turns,
+            sides,
+            steps,
+        } => {
+            let mut built = build_volute(&VoluteParams {
+                start_radius_m: *start_radius_m,
+                end_radius_m: *end_radius_m,
+                stem_height_m: *stem_height_m,
+                stem_reach_m: *stem_reach_m,
+                spiral_radius_m: *spiral_radius_m,
+                scroll_turns: *scroll_turns,
+                sides: *sides,
+                steps: *steps,
+            })?;
+            let cap0 =
+                cap_ring_zero_star(&built.start_ring, &built.start_uv, true, &mut built.tris);
+            let cap1 = cap_ring_zero_star(&built.end_ring, &built.end_uv, false, &mut built.tris);
+            (
+                built.positions,
+                built.edge_weight,
+                built.tris,
+                vec![ChartRef::plain(built.side_tris), cap0, cap1],
+            )
+        }
+        Primitive::Relief {
+            height_png,
+            surface,
+            depth_mm,
+            macro_blur_px,
+        } => {
+            let himg = HeightImage::read_png16(Path::new(height_png))?;
+            let (built, _) = build_relief_geometry(&himg, surface, *depth_mm, *macro_blur_px)?;
+            let crefs = built.charts.into_iter().map(ChartRef::plain).collect();
+            (built.positions, built.edge_weight, built.tris, crefs)
         }
     };
 
@@ -1929,16 +2281,36 @@ pub fn build_parts(spec: &ModelSpec) -> Result<(Mesh, PartsReport), Error> {
     let mut all_lo = [f32::INFINITY; 3];
     let mut all_hi = [f32::NEG_INFINITY; 3];
 
-    for (pi, part) in expanded.iter().enumerate() {
-        let mat_idx = *mat_map.entry(part.material_id).or_insert_with(|| {
+    let mat_specs: HashMap<u32, &ModelMaterialSpec> =
+        spec.materials.iter().map(|m| (m.id, m)).collect();
+    let ensure_mat = |mid: u32,
+                          mat_map: &mut HashMap<u32, usize>,
+                          materials: &mut Vec<Material>|
+     -> usize {
+        *mat_map.entry(mid).or_insert_with(|| {
             let idx = materials.len();
-            materials.push(Material {
-                name: format!("part_{}", part.material_id),
-                ..Material::default()
-            });
+            if let Some(ms) = mat_specs.get(&mid) {
+                materials.push(Material {
+                    name: ms
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| format!("part_{mid}")),
+                    colour: [ms.colour[0], ms.colour[1], ms.colour[2], 1.0],
+                    rough: ms.roughness,
+                    metal: ms.metallic,
+                    ..Material::default()
+                });
+            } else {
+                materials.push(Material {
+                    name: format!("part_{mid}"),
+                    ..Material::default()
+                });
+            }
             idx
-        });
+        })
+    };
 
+    for (pi, part) in expanded.iter().enumerate() {
         // Compute area-weighted vertex normals per crease group on this part's welded mesh.
         let v_normals = part_vertex_normals(&part.positions, &part.tris);
         let mut pos_lookup: HashMap<[u32; 3], Vec<(Vec3, Vec3)>> = HashMap::new();
@@ -1955,60 +2327,81 @@ pub fn build_parts(spec: &ModelSpec) -> Result<(Mesh, PartsReport), Error> {
             }
         }
 
-        let first = triangles.len() as u32;
-        for (ci, ch) in part.charts.iter().enumerate() {
-            let [ox, oy] = placements[&(pi, ci)];
-            for &[a, b, c] in &ch.tris {
-                let [pa, pb, pc] = [ch.positions[a], ch.positions[b], ch.positions[c]];
-                let fnrm = unit(cross(sub(pb, pa), sub(pc, pa)));
-                let mut tri_idx = [0u32; 3];
-                for (k, &vi) in [a, b, c].iter().enumerate() {
-                    let place = ch.positions[vi];
-                    let uv = [
-                        ox + ch.uvs[vi][0] * best_scale,
-                        oy + ch.uvs[vi][1] * best_scale,
-                    ];
-                    let key = place.map(|v| if v == 0.0 { 0 } else { v.to_bits() });
-                    let normal = pos_lookup
-                        .get(&key)
-                        .and_then(|list| {
-                            list.iter()
-                                .max_by(|x, y| dot(x.0, fnrm).total_cmp(&dot(y.0, fnrm)))
-                                .map(|&(_, vn)| vn)
-                        })
-                        .unwrap_or(fnrm);
-                    let cid = corners.len() as u32;
-                    corners.push(Corner {
-                        place,
-                        normal,
-                        uv,
-                        colour: [1.0; 4],
-                    });
-                    tri_idx[k] = cid;
-                }
-                triangles.push(tri_idx);
+        // Group charts by their material_id while preserving deterministic order.
+        let mut group_order: Vec<u32> = Vec::new();
+        for ch in &part.charts {
+            let mid = ch.material_id.unwrap_or(part.material_id);
+            if !group_order.contains(&mid) {
+                group_order.push(mid);
             }
         }
-        let count = triangles.len() as u32 - first;
+        let multi_mat = group_order.len() > 1;
+
+        for mid in group_order {
+            let mat_idx = ensure_mat(mid, &mut mat_map, &mut materials);
+            let first = triangles.len() as u32;
+            for (ci, ch) in part.charts.iter().enumerate() {
+                if ch.material_id.unwrap_or(part.material_id) != mid {
+                    continue;
+                }
+                let [ox, oy] = placements[&(pi, ci)];
+                for &[a, b, c] in &ch.tris {
+                    let [pa, pb, pc] = [ch.positions[a], ch.positions[b], ch.positions[c]];
+                    let fnrm = unit(cross(sub(pb, pa), sub(pc, pa)));
+                    let mut tri_idx = [0u32; 3];
+                    for (k, &vi) in [a, b, c].iter().enumerate() {
+                        let place = ch.positions[vi];
+                        let uv = [
+                            ox + ch.uvs[vi][0] * best_scale,
+                            oy + ch.uvs[vi][1] * best_scale,
+                        ];
+                        let key = place.map(|v| if v == 0.0 { 0 } else { v.to_bits() });
+                        let normal = pos_lookup
+                            .get(&key)
+                            .and_then(|list| {
+                                list.iter()
+                                    .max_by(|x, y| dot(x.0, fnrm).total_cmp(&dot(y.0, fnrm)))
+                                    .map(|&(_, vn)| vn)
+                            })
+                            .unwrap_or(fnrm);
+                        let cid = corners.len() as u32;
+                        corners.push(Corner {
+                            place,
+                            normal,
+                            uv,
+                            colour: [1.0; 4],
+                        });
+                        tri_idx[k] = cid;
+                    }
+                    triangles.push(tri_idx);
+                }
+            }
+            let count = triangles.len() as u32 - first;
+            let part_node = if multi_mat {
+                format!("{}_{}", part.name, materials[mat_idx].name)
+            } else {
+                part.name.clone()
+            };
+            mesh_parts.push(Part {
+                node: part_node.clone(),
+                material: mat_idx as u32,
+                first,
+                count,
+                cut: false,
+            });
+            built_parts.push(BuiltPart {
+                name: part_node,
+                source_part: part.source_part.clone(),
+                material_id: mid,
+                first_triangle: first,
+                triangle_count: count,
+                bounds_m: part.bounds,
+            });
+        }
         for k in 0..3 {
             all_lo[k] = all_lo[k].min(part.bounds[0][k]);
             all_hi[k] = all_hi[k].max(part.bounds[1][k]);
         }
-        mesh_parts.push(Part {
-            node: part.name.clone(),
-            material: mat_idx as u32,
-            first,
-            count,
-            cut: false,
-        });
-        built_parts.push(BuiltPart {
-            name: part.name.clone(),
-            source_part: part.source_part.clone(),
-            material_id: part.material_id,
-            first_triangle: first,
-            triangle_count: count,
-            bounds_m: part.bounds,
-        });
     }
 
     let mesh = Mesh {
@@ -2285,6 +2678,118 @@ float _rp_stone_relief(float3 p) {
                 )
                 .ok();
             }
+            Primitive::Ball {
+                radius_m,
+                polyhedron,
+                subdivisions,
+                seam_width_mm,
+                seam_depth_mm,
+                dome_mm,
+                frequency,
+                alt_material_id,
+            } => {
+                ball_slang_expr(
+                    &mut s,
+                    &BallParams {
+                        radius_m: *radius_m,
+                        polyhedron: *polyhedron,
+                        subdivisions: *subdivisions,
+                        seam_width_mm: *seam_width_mm,
+                        seam_depth_mm: *seam_depth_mm,
+                        dome_mm: *dome_mm,
+                        frequency: *frequency,
+                        primary_material: part.material_id,
+                        alt_material: *alt_material_id,
+                    },
+                );
+            }
+            Primitive::FlutedShaft {
+                bottom_radius_m,
+                top_radius_m,
+                height_m,
+                entasis_mm,
+                flutes,
+                flute_depth_mm,
+                fillet_share,
+                end_margin_m,
+                end_round_m,
+                samples_per_flute,
+                axial_rings,
+                chip_seed,
+                chip_breaks,
+            } => {
+                fluted_slang_expr(
+                    &mut s,
+                    &FlutedShaftParams {
+                        bottom_radius_m: *bottom_radius_m,
+                        top_radius_m: *top_radius_m,
+                        height_m: *height_m,
+                        entasis_mm: *entasis_mm,
+                        flutes: *flutes,
+                        flute_depth_mm: *flute_depth_mm,
+                        fillet_share: *fillet_share,
+                        end_margin_m: *end_margin_m,
+                        end_round_m: *end_round_m,
+                        samples_per_flute: *samples_per_flute,
+                        axial_rings: *axial_rings,
+                        bevel_mm: part.bevel_mm,
+                        chip_seed: *chip_seed,
+                        chip_breaks: *chip_breaks,
+                    },
+                );
+            }
+            Primitive::Leaf {
+                height_m,
+                width_m,
+                thickness_mm,
+                curl_deg,
+                outward_lean_m,
+                lobes,
+                vein_depth_mm,
+                cup_radius_m,
+                subdivisions_u,
+                subdivisions_v,
+            } => {
+                leaf_slang_expr(
+                    &mut s,
+                    &LeafParams {
+                        height_m: *height_m,
+                        width_m: *width_m,
+                        thickness_mm: *thickness_mm,
+                        curl_deg: *curl_deg,
+                        outward_lean_m: *outward_lean_m,
+                        lobes: *lobes,
+                        vein_depth_mm: *vein_depth_mm,
+                        cup_radius_m: *cup_radius_m,
+                        subdivisions_u: *subdivisions_u,
+                        subdivisions_v: *subdivisions_v,
+                    },
+                );
+            }
+            Primitive::Volute {
+                start_radius_m,
+                end_radius_m,
+                stem_height_m,
+                stem_reach_m,
+                spiral_radius_m,
+                scroll_turns,
+                sides,
+                steps,
+            } => {
+                volute_slang_expr(
+                    &mut s,
+                    &VoluteParams {
+                        start_radius_m: *start_radius_m,
+                        end_radius_m: *end_radius_m,
+                        stem_height_m: *stem_height_m,
+                        stem_reach_m: *stem_reach_m,
+                        spiral_radius_m: *spiral_radius_m,
+                        scroll_turns: *scroll_turns,
+                        sides: *sides,
+                        steps: *steps,
+                    },
+                );
+            }
             _ => {
                 writeln!(s, "      float dp = length(q) - 0.1;").ok();
             }
@@ -2480,6 +2985,7 @@ pub fn fit_part_mesh(
             uv_size: Some(1024),
             uv_texels_per_metre: None,
             grain: None,
+            materials: Vec::new(),
             parts: vec![cspec.clone()],
         };
         if let Ok((mesh, _)) = build_parts(&mspec)

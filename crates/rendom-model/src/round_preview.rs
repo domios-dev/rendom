@@ -90,12 +90,24 @@ pub fn judge_model(
     }
     let span = mesh.size().into_iter().fold(0.0_f32, f32::max);
     let is_faceted = report.hard_edges.hard_m > 0.25 * span || quality.flat_stars > 0;
-    let max_tris = if is_faceted {
-        ((span * 2500.0).round() as usize).clamp(2000, 12000)
+    // Count flat-interior triangles (all incident edges coplanar within 2 degrees):
+    // flat bloat on boxes/planks stays strictly capped while curved, fluted, domed,
+    // or sculpted hero forms with genuine curvature/relief earn a higher budget.
+    let flat_interior = flat_interior_triangles(mesh);
+    let max_flat_tris = ((span * 2500.0).round() as usize).clamp(2000, 12000);
+    let max_tris = if quality.flat_stars > 0 {
+        max_flat_tris
+    } else if flat_interior > max_flat_tris {
+        max_flat_tris
     } else {
-        ((span * 6000.0).round() as usize).clamp(6000, 24000)
+        ((span * 15000.0).round() as usize).clamp(12000, 60000)
     };
-    if mesh.triangles.len() > max_tris {
+    if flat_interior > max_flat_tris {
+        reasons.push(format!(
+            "too many flat interior triangles ({} for a {:.2} m model; aim under {})",
+            flat_interior, span, max_flat_tris
+        ));
+    } else if mesh.triangles.len() > max_tris {
         reasons.push(format!(
             "too many triangles ({} for a {:.2} m model; aim under {})",
             mesh.triangles.len(),
@@ -122,6 +134,38 @@ pub fn judge_model(
         reasons,
         next,
     }
+}
+
+fn flat_interior_triangles(mesh: &Mesh) -> usize {
+    let normals: Vec<Vec3> = mesh
+        .triangles
+        .iter()
+        .map(|t| {
+            let [a, b, c] = t.map(|i| mesh.corners[i as usize].place);
+            let n = rendom_core::math::cross(sub(b, a), sub(c, a));
+            let l = dot(n, n).sqrt();
+            if l > 1e-12 {
+                n.map(|v| v / l)
+            } else {
+                [0.0; 3]
+            }
+        })
+        .collect();
+    let cos_flat = 2.0_f32.to_radians().cos();
+    let mut is_flat = vec![true; mesh.triangles.len()];
+    for edge in crate::check::topology(mesh).values() {
+        if let [a, b] = edge.faces.as_slice() {
+            if dot(normals[*a], normals[*b]) < cos_flat {
+                is_flat[*a] = false;
+                is_flat[*b] = false;
+            }
+        } else {
+            for &f in &edge.faces {
+                is_flat[f] = false;
+            }
+        }
+    }
+    is_flat.into_iter().filter(|&f| f).count()
 }
 
 pub struct RoundPreview {

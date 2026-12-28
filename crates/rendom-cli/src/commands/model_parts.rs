@@ -10,8 +10,10 @@ use rendom_core::{Envelope, Error, Failure, FilmTime, FrameRate, Strikes, Tick};
 use rendom_form::{Options as FormOptions, Said, bake as bake_form, write_glb};
 use rendom_mesh::{Material, Mesh, Part};
 use rendom_model::{
-    Axis, ModelSpec, PartSpec, Placement, Primitive, Relation, Wear, build_parts, check, compare,
-    fit_part_mesh, parts_slang, read, read_parts_spec, triangle_quality, write, write_parts_spec,
+    Axis, BallParams, BallPolyhedron, HeightImage, ModelSpec, PartSpec, Placement, Primitive,
+    Relation, ReliefApplyOptions, Wear, bake_ball_leather_maps, bake_relief_maps_at, build_parts,
+    check, compare, fit_part_mesh, parts_slang, read, read_parts_spec, triangle_quality, write,
+    write_parts_spec,
 };
 use rendom_render::{Film, field::Field};
 use rendom_scene::Scene;
@@ -49,7 +51,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["model", "make"],
         topic: "meshes",
         summary: "Build a star-free multi-part GLB from a parts spec.",
-        usage: "rendom model make SPEC.parts.json --out OUT.glb [--preview WIRE.png] [--against HEAVY.glb] [--slang OUT.slang] [--uv-size N]",
+        usage: "rendom model make SPEC.parts.json --out OUT.glb [--preview WIRE.png] [--against HEAVY.glb] [--slang OUT.slang] [--maps DIR] [--uv-size N]",
         args: &[
             Arg {
                 name: "<spec>",
@@ -90,6 +92,14 @@ pub const COMMANDS: &[Command] = &[
                 unit: "path",
                 default: "none",
                 about: "Write the matching Slang distance and colour functions from the same spec.",
+            },
+            Arg {
+                name: "--maps",
+                value: "DIR",
+                required: false,
+                unit: "path",
+                default: "none",
+                about: "Bake procedural surface maps (e.g. leather grain and stitches for Ball parts) into DIR and embed in the GLB.",
             },
             Arg {
                 name: "--uv-size",
@@ -495,7 +505,85 @@ fn run_make(rest: &[String]) -> Envelope {
                 .map_err(|_| words.wrong("--uv-size must be a positive integer"))?;
             spec.uv_size = Some(n);
         }
-        let (mesh, report) = build_parts(&spec)?;
+        let (mut mesh, report) = build_parts(&spec)?;
+        if let Some(maps_dir) = words.get("--maps") {
+            let padding = (report.uv_size / 128).clamp(4, 12);
+            if let Some(ball_part) = spec.parts.iter().find(|p| matches!(p.primitive, Primitive::Ball { .. }))
+                && let Primitive::Ball {
+                    radius_m,
+                    polyhedron,
+                    subdivisions,
+                    seam_width_mm,
+                    seam_depth_mm,
+                    dome_mm,
+                    frequency,
+                    alt_material_id,
+                } = ball_part.primitive
+            {
+                let params = BallParams {
+                    radius_m,
+                    polyhedron,
+                    subdivisions,
+                    seam_width_mm,
+                    seam_depth_mm,
+                    dome_mm,
+                    frequency,
+                    primary_material: ball_part.material_id,
+                    alt_material: alt_material_id,
+                };
+                mesh = bake_ball_leather_maps(
+                    &mesh,
+                    &params,
+                    ball_part.at_m,
+                    ball_part.rotate_deg,
+                    report.uv_size,
+                    padding,
+                    Path::new(maps_dir),
+                )?;
+            } else if let Some(rel_part) = spec
+                .parts
+                .iter()
+                .find(|p| matches!(p.primitive, Primitive::Relief { .. }))
+                && let Primitive::Relief {
+                    ref height_png,
+                    ref surface,
+                    depth_mm,
+                    macro_blur_px,
+                } = rel_part.primitive
+            {
+                let himg = HeightImage::read_png16(Path::new(height_png))?;
+                let relief_origin = report
+                    .parts
+                    .iter()
+                    .find(|bp| bp.source_part == rel_part.name)
+                    .map(|bp| {
+                        [
+                            0.5 * (bp.bounds_m[0][0] + bp.bounds_m[1][0]),
+                            0.5 * (bp.bounds_m[0][1] + bp.bounds_m[1][1]),
+                            0.5 * (bp.bounds_m[0][2] + bp.bounds_m[1][2]),
+                        ]
+                    })
+                    .unwrap_or(rel_part.at_m);
+                let mut opts = ReliefApplyOptions {
+                    depth_mm,
+                    macro_blur_px,
+                    map_size: report.uv_size,
+                    ..ReliefApplyOptions::default()
+                };
+                if let Some(m0) = spec.materials.first() {
+                    opts.stone_colour = m0.colour;
+                    opts.stone_roughness = m0.roughness;
+                }
+                mesh = bake_relief_maps_at(
+                    &mesh,
+                    &himg,
+                    Some(surface),
+                    relief_origin,
+                    &opts,
+                    Some(Path::new(maps_dir)),
+                )?;
+            }
+        }
         write(out_path, &mesh)?;
         let audit = check(&mesh, report.uv_size);
         let quality = triangle_quality(&mesh, None)?;
@@ -574,6 +662,7 @@ fn run_part_add(rest: &[String]) -> Envelope {
                 uv_size: Some(2048),
                 uv_texels_per_metre: None,
                 grain: None,
+                materials: Vec::new(),
                 parts: Vec::new(),
             }
         };
@@ -638,9 +727,19 @@ fn run_part_add(rest: &[String]) -> Envelope {
                     opening_offset_m: [0.0, 0.0],
                 }
             }
+            "ball" => Primitive::Ball {
+                radius_m: parse_f32_opt(words, "--radius")?.unwrap_or(0.11),
+                polyhedron: BallPolyhedron::TruncatedIcosahedron,
+                subdivisions: 5,
+                seam_width_mm: 7.0,
+                seam_depth_mm: 2.2,
+                dome_mm: 3.2,
+                frequency: 2,
+                alt_material_id: Some(1),
+            },
             other => {
                 return Err(words.wrong(format!(
-                    "unknown part kind {other:?} (use board, post, cone, roof, knob, hewn, frame)"
+                    "unknown part kind {other:?} (use board, post, cone, roof, knob, hewn, frame, ball)"
                 )));
             }
         };
@@ -915,6 +1014,7 @@ fn run_fit(rest: &[String]) -> Envelope {
             uv_size: Some(2048),
             uv_texels_per_metre: None,
             grain: None,
+            materials: Vec::new(),
             parts: fitted_specs,
         };
         if let Some(spec_out) = words.get("--spec") {
