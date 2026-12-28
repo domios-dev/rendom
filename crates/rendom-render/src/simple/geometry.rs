@@ -213,6 +213,7 @@ fn build_actor_retarget(
     shaders: &Shaders,
     object_name: &str,
     target_skel: &rendom_mesh::Skeleton,
+    target_triangles: &[[u32; 3]],
     spec: &RetargetSpec,
     cache: Option<&mut Cache>,
     cached_hits: &mut usize,
@@ -263,7 +264,9 @@ fn build_actor_retarget(
             "choose one of the source clips listed above",
         )
     })?;
-    let session = RetargetSession::new(src_skel.clone(), target_skel.clone(), &map, clip_idx)?;
+    let session = RetargetSession::with_target_triangles(
+        src_skel.clone(), target_skel.clone(), &map, clip_idx, target_triangles,
+    )?;
     Ok((session, Digest::of_parts([("source", source_digest.0.as_slice()), ("map", &map_digest.0)])))
 }
 
@@ -932,6 +935,7 @@ impl Geometry {
                             shaders,
                             object.name.as_str(),
                             skel,
+                            &m_arc.triangles,
                             spec,
                             cache.as_deref_mut(),
                             &mut meshes_cached,

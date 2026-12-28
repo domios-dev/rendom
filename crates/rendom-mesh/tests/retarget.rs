@@ -1008,6 +1008,66 @@ fn rigid_boot_sole_stays_on_the_floor_through_both_rolls() {
     assert!(swing[landing].2.abs() < 0.035, "the roll was still present when the heel landed");
 }
 
+fn clearance_fixture(half_width: f32) -> (Skeleton, Skeleton, Vec<[u32; 3]>) {
+    let source = synthetic_45_bone_rig(0.85, false);
+    let mut target = source.clone();
+    target.clips.clear();
+    let bind = target.node_worlds_with_ik(None, 0.0, false, &[]);
+    let mut triangles = Vec::new();
+    for foot in [7, 11] {
+        let start = target.rest_places.len() as u32;
+        for z in [0.0, 0.12] {
+            for y in [-0.08, 0.13] {
+                for x in [-half_width, half_width] {
+                    target.rest_places.push([bind[foot][0][3] + x, y, z]);
+                    target.rest_normals.push([0.0, 0.0, 1.0]);
+                    target.weights.push(rendom_mesh::SkinWeight {
+                        joints: [foot as u16, 0, 0, 0],
+                        weights: [1.0, 0.0, 0.0, 0.0],
+                    });
+                }
+            }
+        }
+        let faces = [
+            [0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 4, 5],
+            [2, 3, 6, 7], [0, 2, 4, 6], [1, 3, 5, 7],
+        ];
+        for [a, b, c, d] in faces {
+            triangles.push([a, b, c].map(|i| start + i));
+            triangles.push([b, d, c].map(|i| start + i));
+        }
+    }
+    (source, target, triangles)
+}
+
+#[test]
+fn narrow_step_clears_the_wide_boot_surfaces() {
+    let (source, target, faces) = clearance_fixture(0.08);
+    let mut map = RetargetMap::build(&source, &target, None).unwrap();
+    map.ik.leg_gap_mm = 5.0;
+    let cleared =
+        RetargetSession::with_target_triangles(source, target.clone(), &map, 0, &faces).unwrap();
+    for key in 0..=48 {
+        let shape = target.skin(&cleared.bones_at(key as f32 / 48.0, false));
+        let left = shape.places[..8].iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+        let right = shape.places[8..].iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+        assert!(right - left >= 0.005, "key {key} has {:.2} mm across", (right - left) * 1000.0);
+    }
+}
+
+#[test]
+fn clear_step_bakes_identical_bytes_with_clearance_enabled() {
+    let (source, target, faces) = clearance_fixture(0.023);
+    let mut map = RetargetMap::build(&source, &target, None).unwrap();
+    let bake = |map: &RetargetMap| {
+        let session = RetargetSession::with_target_triangles(source.clone(), target.clone(), map, 0, &faces).unwrap();
+        bake_clip_to_glb(&session, &encode_skeleton_glb(&target, None), 48.0, None).unwrap()
+    };
+    let original = bake(&map);
+    map.ik.leg_gap_mm = 5.0;
+    assert_eq!(bake(&map), original);
+}
+
 #[test]
 fn rigid_boots_leave_the_floor_during_a_recorded_jump() {
     let mut target = synthetic_45_bone_rig(0.85, false);
