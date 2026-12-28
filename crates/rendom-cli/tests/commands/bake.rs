@@ -457,3 +457,98 @@ fn bake_form_for_other_scene_without_time_json() {
     let near = done.envelope["data"]["camera"]["nearest_m"].as_f64().unwrap();
     assert!(near > 8.5 && near < 11.0, "expected ~9.5 m from other/cam.json, got {near}");
 }
+
+#[test]
+fn bake_scene_keeps_still_shape_and_records_shape_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("small.scene.json");
+    let source_arg = source.to_str().unwrap();
+    let rock = |name, x| json!({
+        "name": name, "class": "free", "size": [1.0,1.0,1.0], "at": [x,0.0,1.0],
+        "look": "plain", "build": {"kind":"field","shape":"rock"}
+    });
+    let text = json!({
+        "schema":"rendom.scene/1", "name":"small", "frame":[640,360], "seed":3,
+        "objects":[rock("still",-1), rock("moving",1), rock("left",3)],
+        "looks":{"plain":{"kind":"material.plain"}},
+        "tracks":{"moving.sharp":[{"at":0,"value":0.1},{"at":0.042,"value":0.8}]},
+        "shots":[{"name":"s","from":0,"to":0.08334,"shutter":0,
+            "camera":[{"at":0,"pos":[0,-12,1],"target":[0,0,1],"vfov":40}]}]
+    }).to_string();
+    std::fs::write(&source,&text).unwrap();
+    let args = ["bake","scene","--scene",source_arg,"--for-size","640x360","--leave","left=kept for this test"];
+    let result = run_rendom(&args);
+    assert_eq!(result.code,0,"{}",result.envelope);
+    assert_eq!(std::fs::read_to_string(&source).unwrap(),text);
+    let output = dir.path().join("small.baked.scene.json");
+    let written: Value = serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
+    let objects = written["objects"].as_array().unwrap();
+    assert_eq!(objects[0]["build"]["kind"],"mesh");
+    assert!(objects[0]["build"].get("ticks").is_none());
+    assert_eq!(objects[0]["size"],json!([1.0,1.0,1.0]));
+    assert_eq!(objects[1]["build"]["kind"],"mesh");
+    assert_eq!(objects[1]["build"]["ticks"],json!([0,2000]));
+    assert_eq!(objects[2]["build"]["kind"],"field");
+    assert_eq!(result.envelope["data"]["left_live"][0]["reason"],"kept for this test");
+    let cached = run_rendom(&args);
+    assert_eq!(cached.code,0,"{}",cached.envelope);
+    assert!(cached.envelope["data"]["forms"].as_array().unwrap().iter().all(|f| f["up_to_date"] == true));
+}
+
+#[test]
+fn baked_pattern_keeps_constant_label_in_look_and_fast() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path();
+    std::fs::write(folder.join("time.json"), r#"{"rate":[24,1],"end":2000,"strikes":{}}"#).unwrap();
+    let mut mesh = rendom_form::Mesh::default();
+    mesh.places = vec![[-1.,0.,-1.],[1.,0.,-1.],[1.,0.,1.],[-1.,0.,1.]];
+    mesh.normals = vec![[0.,-1.,0.];4];
+    mesh.corners = vec![[0,1,2],[0,2,3]];
+    mesh.patterns = mesh.places.iter().map(|[x,_,z]| [*x,*z,8.0]).collect();
+    let extras = rendom_form::Extras::from_iter([("box".into(),json!([[-1.,-0.01,-1.],[1.,0.01,1.]]))]);
+    let bytes = rendom_form::write_glb("label",&[mesh],&extras);
+    let digest = rendom_core::Digest::of(&bytes);
+    std::fs::write(folder.join("label.glb"),bytes).unwrap();
+    std::fs::write(folder.join("paint.slang"), r#"
+        import film;
+        import hit;
+        Surface film_surface(Hit hit, float pixel, FilmMoment m) {
+            Surface s = plainSurface(float3(0), 1.0, hit.normal);
+            s.glow = hit.pattern_point.z == 8.0 ? float3(0, 1, 0) : float3(1, 0, 0);
+            return s;
+        }
+    "#).unwrap();
+    let source = folder.join("label.scene.json");
+    std::fs::write(&source, json!({
+        "schema":"rendom.scene/1", "name":"label", "frame":[640,360], "seed":3,
+        "objects":[{"name":"label_mesh","class":"free","size":[2,0.02,2],"at":[0,0,0],
+            "look":"paint","build":{"kind":"mesh","file":"label.glb","digest":digest}}],
+        "looks":{"paint":{"kind":"material.film","surface":"paint.slang"}},
+        "shots":[{"name":"s","from":0,"to":0.04167,"shutter":0,
+            "camera":[{"at":0,"pos":[0,-4,0],"target":[0,0,0],"vfov":40}]}]
+    }).to_string()).unwrap();
+
+    for quality in ["look","fast"] {
+        let path = folder.join(format!("{quality}.png"));
+        let drawn = run_rendom(&["frame","--scene",source.to_str().unwrap(),"--quality",quality,
+            "--at","0f","--samples","4","--out",path.to_str().unwrap()]);
+        assert_eq!(drawn.code, 0, "{}", drawn.envelope);
+        let image = rendom_output::read_png(&path).unwrap();
+        let stride = image.format().channels() as usize;
+        let width = image.width() as usize;
+        let height = image.height() as usize;
+        let samples = image.pixels();
+        for y in 7*height/16..9*height/16 {
+            for x in 7*width/16..9*width/16 {
+                let i = (y*width+x)*stride;
+                let [red,green] = if let Some(p) = samples.as_u8() {
+                    [u16::from(p[i]), u16::from(p[i+1])]
+                } else {
+                    let p = samples.as_u16().unwrap();
+                    [p[i]/257,p[i+1]/257]
+                };
+                assert!(green > red.saturating_add(32), "{quality} at {x},{y}: green {green}, red {red}");
+            }
+        }
+    }
+}

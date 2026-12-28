@@ -193,11 +193,25 @@ pub(crate) fn mesh(bytes: &Bytes, whole: &Whole<'_>, selected: Option<&BTreeSet<
         }
         Some(keep)
     });
+    let mut empty_moments = Vec::new();
     for node in &order {
         if node.camera().is_some() {
             *walk.ignored.entry("cameras").or_default() += 1;
         }
-        if let Some(mesh) = node.mesh() {
+        let empty = node.extras().as_ref().is_some_and(|own| {
+            serde_json::from_str::<serde_json::Value>(own.get()).is_ok_and(|value| {
+                value["rendom_empty_moment"] == true
+            })
+        });
+        if empty {
+            if whole.around.is_none() || node.mesh().is_some() || node.children().next().is_some() || node.skin().is_some() {
+                return Err(broken(&bytes.name, "an empty mesh moment needs a sequence box, no triangles, no children and no skin"));
+            }
+            if active_selected.is_none_or(|keep| keep.contains(&walk.forms)) {
+                empty_moments.push(walk.forms);
+            }
+            walk.forms += 1;
+        } else if let Some(mesh) = node.mesh() {
             if let Some(keep) = active_selected
                 && !keep.contains(&walk.forms)
             {
@@ -223,7 +237,7 @@ pub(crate) fn mesh(bytes: &Bytes, whole: &Whole<'_>, selected: Option<&BTreeSet<
             walk.node(node, &mesh)?;
         }
     }
-    walk.finish(document, &order, active_selected)
+    walk.finish(document, &order, active_selected, &empty_moments)
 }
 
 impl Walk<'_> {
@@ -629,7 +643,7 @@ impl Walk<'_> {
         Ok(number)
     }
 
-    fn finish(self, document: &gltf::Document, order: &[gltf::Node], selected: Option<&BTreeSet<usize>>) -> Result<Mesh, Error> {
+    fn finish(self, document: &gltf::Document, order: &[gltf::Node], selected: Option<&BTreeSet<usize>>, empty_moments: &[usize]) -> Result<Mesh, Error> {
         let name = &self.bytes.name;
         let (mut triangles, mut parts) = (Vec::new(), Vec::new());
         let mut moments: Vec<Moment> = Vec::new();
@@ -648,7 +662,7 @@ impl Walk<'_> {
             parts.push(Part { node, material, first: triangles.len() as u32, count: own.len() as u32, cut: false });
             triangles.extend(own);
         }
-        if triangles.is_empty() {
+        if triangles.is_empty() && empty_moments.is_empty() {
             return Err(refused("mesh.file", format!("\"{name}\" holds no triangles"), "export the thing itself, as a mesh; `rendom scene mesh show` lists what is in a file"));
         }
         // only corners that a triangle uses, in the order of use
@@ -677,10 +691,18 @@ impl Walk<'_> {
             *n = *new;
         }
         let of = |i: usize, pick: fn(f32, f32) -> f32| corners.iter().map(|c| c.place[i]).reduce(pick).unwrap_or_default();
-        let mut bounds: [Vec3; 2] = [std::array::from_fn(|i| of(i, f32::min)), std::array::from_fn(|i| of(i, f32::max))];
+        let mut bounds: [Vec3; 2] = if corners.is_empty() {
+            self.whole.around.expect("empty moments require the sequence box")
+        } else {
+            [std::array::from_fn(|i| of(i, f32::min)), std::array::from_fn(|i| of(i, f32::max))]
+        };
         if let Some([low, high]) = self.skipped_bounds {
             bounds = [std::array::from_fn(|i| bounds[0][i].min(low[i])), std::array::from_fn(|i| bounds[1][i].max(high[i]))];
         }
+        moments.extend(empty_moments.iter().filter_map(|&moment| {
+            ticks.get(moment).map(|&tick| Moment { tick: Tick(tick), first: 0, count: 0 })
+        }));
+        moments.sort_by_key(|moment| moment.tick);
         let expected_moments = selected.map_or(ticks.len(), BTreeSet::len);
         if !ticks.is_empty() && moments.len() != expected_moments {
             return Err(broken(name, "one of its moments has no triangles"));

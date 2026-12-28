@@ -19,10 +19,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+mod scene_bake;
+
 type Answer = Result<(Value, Vec<String>), Error>;
 
 /// The way of baking. Another number makes every file on disk out of date.
-const WAY: u32 = 9;
+const WAY: u32 = 10;
 
 pub const COMMANDS: &[Command] = &[Command {
     path: &["bake", "form"],
@@ -180,7 +182,7 @@ pub const COMMANDS: &[Command] = &[Command {
     next: "Put it into the scene in place of the function: data.build, data.size and data.at.",
     needs_gpu: true,
     run: Action::Json(run),
-}];
+}, scene_bake::COMMAND];
 
 fn run(rest: &[String]) -> Envelope {
     let command = &COMMANDS[0];
@@ -259,6 +261,15 @@ fn slang_path(path: &Path) -> String {
 }
 
 const ONLY: &str = "FieldPoint film_distance(float3 place, FilmMoment moment)\n{ FieldPoint found; found.object = 1; found.pattern_point = place; found.distance = ";
+
+fn shape_source(shape: &Shape, file: &Path, values: &[f32], size: Vec3, seed: u32) -> String {
+    let sets: String = shape.values.iter().zip(values).map(|(knob, value)| format!(" my.{} = {value:?};", knob.name)).collect();
+    let [x, y, z] = size;
+    format!(
+        "import film;\n{}#include \"{}\"\nfloat asked(float3 place) {{ {} my; my.size = float3({x:?}, {y:?}, {z:?}); my.seed = {seed}u;{sets} return {}(place, my); }}\n{ONLY}asked(place); return found; }}\n",
+        shape.slang_struct(), slang_path(file), shape.slang_type(), shape.name
+    )
+}
 
 /// The scene a function of its own is asked in, when there is none.
 fn no_scene() -> Scene {
@@ -558,13 +569,7 @@ fn answer(words: &Words) -> Answer {
                     ));
                 }
                 let (_, values) = scene.shape_of(object, &states[0])?.expect("it names a shape");
-                let sets: String = shape.values.iter().zip(values).map(|(knob, value)| format!(" my.{} = {value:?};", knob.name)).collect();
-                let [x, y, z] = object.size;
-                let seed = seed_of(object)?;
-                let text = format!(
-                    "import film;\n{}#include \"{}\"\nfloat asked(float3 place) {{ {} my; my.size = float3({x:?}, {y:?}, {z:?}); my.seed = {seed}u;{sets} return {}(place, my); }}\n{ONLY}asked(place); return found; }}\n",
-                    shape.slang_struct(), slang_path(&folder.join(file)), shape.slang_type(), shape.name
-                );
+                let text = shape_source(&shape, &folder.join(file), &values, object.size, seed_of(object)?);
                 card = Some(open(Some(&written.insert(alone(&text)?).0))?);
             }
         }

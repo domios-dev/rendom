@@ -27,6 +27,17 @@ pub struct Mesh {
 }
 
 impl Mesh {
+    /// Identity of the attributes that are stored in the GLB.
+    pub fn stored_digest(&self) -> rendom_core::Digest {
+        rendom_core::Digest::of_parts([
+            ("places", bytemuck::cast_slice(&self.places)),
+            ("normals", bytemuck::cast_slice(&self.normals)),
+            ("colours", bytemuck::cast_slice(&self.colours)),
+            ("patterns", bytemuck::cast_slice(&self.patterns)),
+            ("corners", bytemuck::cast_slice(&self.corners)),
+        ])
+    }
+
     /// Lowest and highest corner.
     pub fn space(&self) -> [Vec3; 2] {
         let start = [[f32::MAX; 3], [f32::MIN; 3]];

@@ -29,9 +29,10 @@ mod many;
 mod measure;
 mod mesh;
 mod octree;
+mod seams;
 
 pub use contour::Surface;
-pub use glb::{Extras, write_glb};
+pub use glb::{Extras, GlbWriter, write_glb};
 pub use many::{Forms, bake_all};
 pub use measure::Measured;
 pub use mesh::Mesh;
@@ -168,18 +169,21 @@ pub fn bake_painted(
 pub fn bake_with(
     form: &mut dyn Form,
     painter: Option<Painter>,
-    pattern: Option<Patterner>,
+    mut pattern: Option<Patterner>,
     space: [Vec3; 2],
     options: &Options,
     tell: &mut dyn FnMut(&str),
 ) -> Result<Baked, Error> {
     let mut form = Boxed { form, space, asked: 0 };
-    let surface = if options.views.is_empty() {
+    let mut surface = if options.views.is_empty() {
         contour::contour(&mut form, space, options.cell, options.fine, options.keep, tell)?
     } else {
         octree::contour_adaptive(&mut form, space, &options.views, options.cell, options.max_cell, tell)?
     };
     let before = surface.corners.len();
+    if let Some(ask) = &mut pattern {
+        seams::split(&mut surface, *ask)?;
+    }
     let mut full = mesh::with_normals(&mut form, &surface, pattern, options.cell)?;
     if let Some(painter) = painter {
         let places: Vec<(Vec3, Vec3)> = full.places.iter().copied().zip(full.normals.iter().copied()).collect();

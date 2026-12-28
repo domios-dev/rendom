@@ -1549,9 +1549,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         log("speed", reason.to_owned());
         data["focus_off"] = json!(reason);
     }
-    if drawn_by_this_worker > 0
-        && let Some(note) = crate::commands::speed::field_note(
-            quality_name,
+    if let Some(note) = crate::commands::speed::field_note(
             scene,
             &asked.scene,
             trace_shadow_ms,
@@ -1808,6 +1806,8 @@ fn execute_video_pipe(
         })
     });
 
+    let trace_shadow_ms = ["trace", "shadow"].into_iter()
+        .filter_map(|name| pass_totals.get(name).map(|&(ms, _)| ms)).sum();
     let passes: Vec<Value> = pass_totals
         .into_iter()
         .map(|(name, (ms, runs))| json!({ "name": name, "ms": ms, "runs": runs }))
@@ -1856,6 +1856,10 @@ fn execute_video_pipe(
     tell_fast_limits(&mut data, scene, quality);
     if !camera_warnings.is_empty() {
         data["warnings"] = json!(camera_warnings);
+    }
+    if let Some(note) = crate::commands::speed::field_note(&loaded.scene, &asked.scene, trace_shadow_ms, total_gpu_ms, drawn_count) {
+        log("speed", &note);
+        data["note"] = json!(note);
     }
     Ok((data, vec![]))
 }
