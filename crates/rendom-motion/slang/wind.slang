@@ -79,6 +79,25 @@ float3 windVortex(float3 place, float aboveGround, WindVortex source)
     float radius = source.positionRadius.w;
     float3 axis = source.axisHeight.xyz;
     float3 delta = place - source.positionRadius.xyz;
+    if (source.speeds.w == 3.0)
+    {
+        float3 edge = float3(axis.xy, 0.0);
+        float3 front = float3(axis.y, -axis.x, 0.0);
+        float3 up = float3(0.0, 0.0, axis.z);
+        float across = dot(delta, edge) / source.speeds.y;
+        float outside = dot(delta, front) / radius;
+        float high = dot(delta, up) / source.axisHeight.w;
+        float aa = across * across;
+        float span = saturate(1.0 - 0.60 * aa * aa);
+        float od = outside - 0.15, hd = high + 0.52;
+        float draw = max(1.0 - 0.39 * od * od - 0.90 * hd * hd, 0.0);
+        float oc = outside - 0.48, hc = high - 0.11;
+        float curl = max(1.0 - 0.54 * oc * oc - 1.65 * hc * hc, 0.0);
+        float speed = source.speeds.x, coast = source.speeds.z;
+        float normal = speed * draw * (-0.62 - 0.26 * high) + coast * curl * curl * (0.34 - 1.85 * high);
+        float vertical = speed * draw * (0.68 + 0.14 * outside) + coast * curl * curl * (0.86 - 0.99 * outside);
+        return (front * normal + up * vertical) * span;
+    }
     if (source.speeds.w == 1.0)
     {
         float across = dot(delta, axis) / radius;

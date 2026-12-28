@@ -268,21 +268,29 @@ pub(crate) fn check_located(
             errors.push(locate(refused("wind.invalid", fault.into(), "rendom scene wind show"), "/wind", ""));
         }
         for (index, source) in settings.sources.iter().enumerate() {
-            if let rendom_motion::wind::Source::Wake { object } = source
-                && !scene.objects.iter().any(|o| o.name.as_str() == object && crate::state::wake_solid(o))
-            {
-                errors.push(locate(refused("wind.wake", format!("wind wake needs a named solid: {object:?}"),
-                    "name a solid scene object"), &format!("/wind/sources/{index}/of"), "/wind"));
+            if let rendom_motion::wind::Source::Wake { object } = source {
+                for name in object.names() {
+                    if !scene.objects.iter().any(|o| o.name.as_str() == name && crate::state::wake_solid(o)) {
+                        errors.push(locate(refused("wind.wake", format!("wind wake needs a named solid: {name:?}"),
+                            "name a solid scene object"), &format!("/wind/sources/{index}/of"), "/wind"));
+                    }
+                }
             }
         }
     }
-    if let Some(name) = &scene.film.fog_ground
-        && !scene.objects.iter().any(|object| object.name == *name
-            && matches!(&object.build, Build::Mesh { ticks, operators, .. }
-                if ticks.is_empty() && operators.nodes.is_empty()))
-    {
-        errors.push(locate(refused("fog.ground", format!("fog ground {name:?} needs a static mesh"),
-            "name the static mesh of the walkable surface"), "/film/fog_ground", "/film"));
+    if let Some(ground) = &scene.film.fog_ground {
+        if !ground.valid() {
+            errors.push(locate(refused("fog.ground", "fog ground names must be distinct".into(),
+                "name one to sixteen meshes"), "/film/fog_ground", "/film"));
+        }
+        for name in ground.names() {
+            if !scene.object(name).is_some_and(|object| matches!(&object.build,
+                Build::Mesh { ticks, .. } if ticks.is_empty()))
+            {
+                errors.push(locate(refused("fog.ground", format!("fog ground {name:?} needs a mesh"),
+                    "name a rigid mesh of the supporting surface"), "/film/fog_ground", "/film"));
+            }
+        }
     }
     if scene.schema != SCHEMA {
         errors.push(locate(

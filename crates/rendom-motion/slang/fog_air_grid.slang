@@ -7,6 +7,7 @@ struct FogWindMap
     float4 stepGround;
     float4 travelHeight;
     float4 groundGrid;
+    float4 carrier;
 };
 
 ConstantBuffer<FogWindMap> fogWindMap;
@@ -33,10 +34,25 @@ float wakeOpening(float3 p, WindVortex s, float age)
     return (opening - 0.78 * edges) * trail * fades * speed;
 }
 
+// Negative while a ledge is drawing a trail, positive while its air coasts
+// past the stopped ledge. The falling return is negative again.
+float ledgePhase(float3 p, WindVortex s)
+{
+    float3 delta = p - s.positionRadius.xyz;
+    float2 edge = s.axisHeight.xy;
+    float across = dot(delta.xy, edge) / s.speeds.y;
+    float front = dot(delta.xy, float2(edge.y, -edge.x)) / s.positionRadius.w;
+    float high = delta.z / s.axisHeight.w;
+    float envelope = (1.0 - smoothstep(0.65, 1.65, abs(across)))
+        * (1.0 - smoothstep(0.78, 2.4, abs(front - 0.3)))
+        * (1.0 - smoothstep(0.6, 1.6, abs(high)));
+    return envelope * clamp(s.speeds.z - 0.52 * s.speeds.x, -3.0, 3.0);
+}
+
 float groundHeight(uint x, uint y, uint side, float floor)
 {
     float z = groundHeights[y * side + x];
-    return z == -65504.0 ? floor : z;
+    return z == -65504.0 ? floor : z + fogWindMap.carrier.z;
 }
 
 [shader("compute")]
@@ -51,12 +67,19 @@ void main(uint3 id : SV_DispatchThreadID)
         uint x = id.x, y = id.y - 192;
         uint right = min(x + 1, width - 1), above = min(y + 1, width - 1);
         float floor = asfloat(airClock.padding.y);
-        float z = groundHeight(x, y, width, floor);
-        float east = groundHeight(right, y, width, floor);
-        float north = groundHeight(x, above, width, floor);
-        float diagonal = groundHeight(right, above, width, floor);
-        fogMotion[id.xy] = float4(z, min(min(z, east), min(north, diagonal)),
-            max(max(z, east), max(north, diagonal)), 0.0);
+        bool moving = fogWindMap.carrier.w > 0.0;
+        float missing = moving ? -65504.0 : floor;
+        float z = groundHeight(x, y, width, missing);
+        float east = groundHeight(right, y, width, missing);
+        float north = groundHeight(x, above, width, missing);
+        float diagonal = groundHeight(right, above, width, missing);
+        float upper = max(max(z, east), max(north, diagonal));
+        float4 corners = float4(z, east, north, diagonal);
+        if (moving) corners = select(corners == missing, float4(65504.0), corners);
+        float lower = min(min(corners.x, corners.y), min(corners.z, corners.w));
+        float valid = groundHeights[y * width + x] != -65504.0 ? 1.0 : 0.0;
+        if (moving && upper == missing) { lower = floor; upper = floor; }
+        fogMotion[id.xy] = float4(moving && valid == 0.0 ? 0.0 : z, lower, upper, valid);
         return;
     }
     if (id.x >= 24) return;
@@ -64,7 +87,7 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 from = where;
     float time = fogWindMap.originTime.w;
     float travelled = 0.0;
-    float opening = 0.0, edges = 0.0;
+    float opening = 0.0, edges = 0.0, ledge = 0.0;
     WindSpan now = airSpan(airSpans, airClock.spanCount, time);
     // Follow the nearby source and gust history backward. Beyond this interval
     // the broad flow carries the fog texture by its analytic travel.
@@ -79,6 +102,11 @@ void main(uint3 id : SV_DispatchThreadID)
             for (uint j = 0; j < airClock.sourceCount; ++j)
             {
                 WindVortex s = airSources[first + j];
+                if (s.speeds.w == 3.0 && step == 0 && fogWindMap.carrier.w > 0.0)
+                {
+                    float pulse = ledgePhase(where, s);
+                    if (abs(pulse) > abs(ledge)) ledge = pulse;
+                }
                 if (s.speeds.w != 2.0) continue;
                 float tear = wakeOpening(where - drift, s, time - at);
                 opening = max(tear, opening);
@@ -93,5 +121,5 @@ void main(uint3 id : SV_DispatchThreadID)
     float start = time - travelled;
     WindSpan then = airSpan(airSpans, airClock.spanCount, start);
     float3 motion = where - from + airTravel(start, then) * airHeight(from, airClock);
-    fogMotion[id.xy] = float4(clamp(motion, -65504.0, 65504.0), opening - edges * (1.0 - opening));
+    fogMotion[id.xy] = float4(clamp(motion, -65504.0, 65504.0), fogWindMap.carrier.w > 0.0 ? ledge : opening - edges * (1.0 - opening));
 }

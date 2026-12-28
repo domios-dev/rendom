@@ -500,6 +500,23 @@ fn a_named_wake_tracks_the_moving_box_and_stops_with_it() {
     assert_eq!(sample(0.5).speeds[0], 0.0);
     assert_eq!(sample(2.5).speeds[0], 0.0);
 
+    let mut with_sills = serde_json::to_value(&scene).unwrap();
+    let mut sill = with_sills["objects"][0].clone();
+    sill["name"] = "lower_sill".into();
+    sill["size"] = serde_json::json!([2.4, 0.5, 0.14]);
+    with_sills["objects"].as_array_mut().unwrap().push(sill.clone());
+    sill["name"] = "upper_sill".into();
+    sill["at"] = serde_json::json!([0.24, 0.6, 7.2]);
+    with_sills["objects"].as_array_mut().unwrap().push(sill);
+    with_sills["wind"]["sources"][0]["of"] = serde_json::json!(["lower_sill","upper_sill"]);
+    let with_sills = serde_json::from_value::<Scene>(with_sills).unwrap();
+    let sills = rendom_scene::wind_field(&with_sills, &time.strikes).unwrap().unwrap();
+    let wake: Vec<_> = sills.wake_samples(2.05).collect();
+    assert_eq!(wake.len(), 2);
+    assert!(wake.iter().all(|edge| edge.speeds[3] == 3.0 && edge.speeds[2] > 0.5));
+    assert!((wake[1].position_radius[2] - wake[0].position_radius[2] - 3.2).abs() < 1e-5);
+    assert!(sills.wake_samples(2.55).all(|edge| edge.speeds[2] < 0.0));
+
     let mut broken = scene;
     broken.objects.remove(0);
     assert_eq!(rendom_scene::wind_field(&broken, &time.strikes).err().unwrap().code, "wind.wake");

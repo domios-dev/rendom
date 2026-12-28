@@ -336,9 +336,10 @@ fn parts<'a>(
         matches!(&object.build, Build::Points { .. })
             && table.as_ref().is_some_and(|(table, graph)| table.rows() > 0 && inherits_air(table, graph))
     }));
-    let ground = scene.film.fog_ground.as_ref()
-        .and_then(|name| scene.objects.iter().find(|object| object.name == *name))
-        .map(json);
+    let ground = scene.film.fog_ground.as_ref().map(|names| {
+        let objects: Vec<_> = names.names().iter().filter_map(|name| scene.object(name)).collect();
+        if let [object] = objects.as_slice() { json(object) } else { json(&objects) }
+    });
     let wind = wind.map(|wind| {
         let wakes = rendom_scene::wake_objects(scene).collect::<Vec<_>>();
         if wakes.is_empty() { json(wind) } else { json(&(wind, wakes)) }

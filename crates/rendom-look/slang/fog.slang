@@ -55,6 +55,21 @@ float2 cold_fog(Fog f, float3 p, float time)
     float base = f.floor, lip = f.floor, down = f.floor, banks = 1.0;
 #if FOG_WIND
     motion = fog_wind_sample(p);
+    if (fogWindMap.carrier.w > 0.0)
+    {
+        float2 support = fog_ground_surface(p.xy, f.floor);
+        float above = p.z - support.x;
+        if (support.y < 0.82 || above <= -COLD_FOG_BELOW || above > COLD_FOG_TOP * f.height)
+            return float2(0.0, 1.0);
+        float3 own = p - fogWindMap.carrier.xyz - motion.xyz;
+        float fold = smooth_noise(own * float3(2.4, 3.1, 3.7) / max(f.patch_size, 0.32), 116).height;
+        float depth = f.height * (1.0 + 0.44 * fold);
+        float density = f.dense * smoothstep(0.82, 1.0, support.y)
+            * smoothstep(-COLD_FOG_BELOW, 0.05, above)
+            * (1.0 - smoothstep(depth * 0.35, depth * 1.28, above))
+            * (0.72 + 0.48 * fold);
+        return float2(density, lerp(0.63, 1.27, smoothstep(0.04, depth, above)));
+    }
     base = fog_ground_height(p.xy, f.floor);
     float2 flow = length(fogWindMap.travelHeight.xy) > 0.001 ? normalize(fogWindMap.travelHeight.xy) : float2(cos(a), sin(a));
     lip = fog_ground_height(p.xy - flow * 0.23, f.floor);
