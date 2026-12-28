@@ -1182,8 +1182,12 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
 
         let selection_changed = match change.selection {
             Some(Choice::Quality(quality)) if !scene.has_distance || quality != Quality::FAST => {
-                selection.quality = quality.into();
-                true
+                if selection.quality == quality {
+                    false
+                } else {
+                    selection.quality = quality.into();
+                    true
+                }
             }
             Some(Choice::Quality(_)) => {
                 camera_notice = Some((
@@ -1194,9 +1198,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             }
             Some(Choice::Resolution(size)) => {
                 selection.size = Some(size);
-                true
+                size != scene.quality.size
             }
-            Some(Choice::View(view)) => {
+            Some(Choice::View(view)) if view != selection.view => {
                 if view_enabled(view, scene.quality.way) {
                     selection.view = view;
                     prefetch.setup(cache_setup(&scene, &selection, &asked), false, now);

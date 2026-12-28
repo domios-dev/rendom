@@ -120,8 +120,13 @@ impl Background {
                         }
                         match request.work {
                             Work::Thumbnail => {
-                                let renderer =
-                                    open(&mut thumb_renderer, &gpu, film, &thumb, setup.view)?;
+                                let renderer = open(
+                                    &mut thumb_renderer,
+                                    &gpu,
+                                    thumbnail_film,
+                                    &thumb,
+                                    setup.view,
+                                )?;
                                 let image =
                                     render(renderer, request.frame, &request.stop, thumb.way)?;
                                 let rgb = super::player::read_picture(&gpu, &image)?.into();
