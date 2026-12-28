@@ -301,6 +301,7 @@ pub struct Geometry {
     cloth_history: Histories,
     cloth_meshes: BTreeMap<Digest, Arc<Mesh>>,
     hanging_lights: BTreeMap<Name, Vec3>,
+    lines: Vec<super::rope::Actor>,
     /// The values behind the names of the film's field, if it has one.
     numbers: Option<Track>,
     /// The frame whose passes are being written.
@@ -789,6 +790,11 @@ impl Geometry {
         };
         let (mut meshes, mut meshes_cached, mut meshes_loaded) = read_meshes(shaders, scene, cache.as_deref_mut())?;
         check_model_skeletons(scene, &meshes)?;
+        let lines = scene.objects.iter().filter(|object| matches!(object.build, Build::Copies { hang: Some(_), .. })).map(|object| {
+            let mut matching = world.groups.iter().filter(|group| group.hanging == Some(object.id()));
+            let first = matching.next().expect("a line has links").first;
+            super::rope::Actor::new(shaders, scene, object, first, &meshes)
+        }).collect::<Result<_, Error>>()?;
         let clay_coloured = if !whole {
             colour_corners(scene, &mut meshes, cache.as_deref_mut())
         } else {
@@ -923,7 +929,12 @@ impl Geometry {
         for (group_index, (((rest, group), of), form)) in
             rest.iter().copied().zip(&world.groups).zip(&of).zip(forms).enumerate()
         {
-            let object = scene.objects.iter().find(|o| o.id() == group.object);
+            let parent = group.hanging.and_then(|id| scene.objects.iter().find(|object| object.id() == id));
+            let object = if parent.is_some() {
+                scene.model_objects().find(|o| o.id() == group.object)
+            } else {
+                scene.objects.iter().find(|o| o.id() == group.object)
+            };
             let look = object.and_then(|object| scene.looks.get(&object.look));
             let copies = group.copies.then(|| Copies {
                 of,
@@ -1026,7 +1037,7 @@ impl Geometry {
             pieces.push(Stones {
                 copies,
                 rest,
-                seen: object.map_or(Seen::Both, |object| seen(object.seen)),
+                seen: parent.or(object).map_or(Seen::Both, |object| seen(object.seen)),
                 casts: group.casts,
                 shapes: object.map_or(Shapes::default(), |object| {
                     let (of, list) = object.shapes();
@@ -1142,6 +1153,7 @@ impl Geometry {
             cloth_history: cache.as_ref().map(|c| Arc::clone(&c.cloth)).unwrap_or_default(),
             cloth_meshes,
             hanging_lights: BTreeMap::new(),
+            lines,
             numbers,
             now: None,
             colours,
@@ -1279,6 +1291,9 @@ impl parts::Geometry for Geometry {
             now.form_values(upload(passes, "values of shapes", &forms));
         }
         self.hanging_lights.clear();
+        for line in &mut self.lines {
+            line.record(passes, pieces.now, moment, &mut self.hanging_lights)?;
+        }
         if !self.skinned.is_empty() {
             let mut all_bones = Vec::new();
             for actor in &self.skinned {

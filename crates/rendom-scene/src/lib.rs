@@ -7,6 +7,7 @@ mod check;
 pub mod cloth;
 pub use rendom_motion::wind;
 mod read;
+pub mod rope;
 pub mod scene;
 pub mod state;
 pub mod table_bin;

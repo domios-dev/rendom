@@ -6,4 +6,5 @@ pub(crate) mod cloth;
 mod cloth_support;
 pub mod geometry;
 pub mod mover;
+pub(crate) mod rope;
 mod skins;

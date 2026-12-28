@@ -895,7 +895,7 @@ fn tell_fast_limits(data: &mut Value, scene: &rendom_scene::Scene, quality: &Qua
     let copies = scene
         .objects
         .iter()
-        .filter(|o| matches!(o.build, rendom_scene::Build::Copies { .. }))
+        .filter(|o| matches!(o.build, rendom_scene::Build::Copies { hang: None, .. }))
         .map(|o| o.name.as_str())
         .collect::<Vec<_>>();
     let mirror_only = scene

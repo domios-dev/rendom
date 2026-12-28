@@ -29,6 +29,17 @@ Grass, trees, a row of towers: put the thing once into `models` and let `"build"
 
 Axes: `[right, away from the camera, up]` object-space metres. What is there already: `rendom scene show`. Things that lie on another thing, and breaking: `rendom guide breaking`. Stone shapes, Python `made_by` scripts, and all knobs: `rendom guide list stones`, `rendom guide list tables wall`, `rendom help table make`.
 
+A hanging line makes its own copy rows. Put this in the object's `build`:
+
+```json
+{"kind":"copies","of":["round_rope_piece","lantern"],"table":{},
+ "hang":{"from":[-3,0,3],"to":[3,0,3],"links":24,"length":6.6,"thickness":0.028,"weight":0.19,
+         "bodies":[{"node":12,"model":"lantern","light":{"look":"flame","at":[0,0,-0.25]}}]},
+ "cloth_setup":{"touch":["nearby_box"],"preroll":2}}
+```
+
+Use one centred mesh link along local +Z. For `"kind":"chain"`, model its link at the chosen pitch. Adjacent links turn a quarter turn. Body models have zero at the mount. Set body `mass` in kg and `drag_area` in m². Omit `to` for a free end and `bodies` for a bare line. An anchor can also be `{"object":"moving_post","at":[0,0,0.5]}`, with the offset in local metres. Use 1–24 links, length and thickness in metres, and weight in kg/m. Lines use the scene wind and cloth cache, and contact the floor and rigid `touch` objects.
+
 ## Picture
 
 Run `rendom guide tables --picture` to write `tables.png` from the example above (the castellated round stone tower built by `rendom table make --builtin round_wall`).
