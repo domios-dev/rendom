@@ -48,7 +48,11 @@ In `wind.sources`, `{"kind":"shelter","of":"wall"}` calms the lee of a fixed sol
 
 For a bolder rise, use `{"kind":"wake","of":["sill_a","sill_b"],"strength":2.5}` and `air.cold_fog` with `height:0.6, dense:1.9`. `height` sets depth, `dense` sets density. Set `film.fog_ground` to rigid meshes sharing a translation.
 
-`calm` runs cloth in still air. Each cut starts a fresh history at 120 Hz with two seconds of run-up. Change it with `build.cloth_setup.preroll`. Override body contact with `build.cloth_setup.capsules` entries of `from`, `to` and `radius` in metres.
+`calm` runs cloth in still air. Each cut starts a fresh history with two seconds of run-up. Change it with `build.cloth_setup.preroll`.
+
+The default `links` solver moves the cloth chains at 120 Hz. Override its body contact with `build.cloth_setup.capsules` entries of `from`, `to` and `radius` in metres.
+
+Set `build.cloth_setup.kind` to `"sheet"` to let a coat or scarf bend across its surface. The sheet uses the existing cloth chains to locate the garment on the mesh. It runs at 60 Hz and uses the posed mesh for body contact. The sewn edge follows the rig, and the rest of the garment is skinned to the moving sheet.
 
 Cloth rests on the floor at Z = 0 by default, or at the scene wind's `ground` height. Set `build.cloth_setup.touch` to a list of object names to add solid boxes and rigid meshes, for example `["bench"]`. Use closed meshes with outward-facing triangles for contact inside a solid.
 
