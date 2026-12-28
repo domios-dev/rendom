@@ -445,8 +445,23 @@ void reconstruct(uint2 vis, inout Ray ray, uint2 pixel, bool at_center, uint2 sa
         shift -= w.x * min(dot(local_place - p0, sn0), 0.0) * sn0;
         shift -= w.y * min(dot(local_place - p1, sn1), 0.0) * sn1;
         shift -= w.z * min(dot(local_place - p2, sn2), 0.0) * sn2;
+        float face_len2 = dot(face, face);
+        float bend = face_len2 > 0.0 ? smoothstep(0.998, 0.985, dot(face * rsqrt(face_len2), local_norm)) : 0.0;
+        float3 lifted = local_place + shift;
+        float rem = 2.5 * bend * (w.x * max(dot(p0 - lifted, local_norm), 0.0)
+                                + w.y * max(dot(p1 - lifted, local_norm), 0.0)
+                                + w.z * max(dot(p2 - lifted, local_norm), 0.0));
+        shift += rem * local_norm;
 
         float3 world_place = mid + rotate(n.turn, local_place + shift);
+        // When a multi-km mesh sits far from the origin, mid + local_place cancels
+        // large float32 coordinates near the camera. Keep the hit past that ULP.
+        float3 wp_abs = abs(world_place);
+        float world_scale = max(wp_abs.x, max(wp_abs.y, wp_abs.z));
+        float3 ms_abs = abs(mid) + half_size;
+        float mesh_scale = max(ms_abs.x, max(ms_abs.y, ms_abs.z));
+        if (mesh_scale > 2.0 * max(world_scale, 1.0) && dot(face, face) > 0.0)
+            world_place += rotate(n.turn, normalize(face)) * (2e-6 * (mesh_scale - world_scale));
         hit.place = world_place;
         hit.distance = t;
         hit.normal = facingRay(rotate(n.turn, local_norm), ray.way);

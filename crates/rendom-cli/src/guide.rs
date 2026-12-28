@@ -243,6 +243,13 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/meshes.png"),
     },
     Topic {
+        name: "rig",
+        section: "models",
+        summary: "Bind any mesh with geodesic weights, edit joints and weights, judge bends",
+        markdown: include_str!("../../../docs/guide/rig.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/rig.png"),
+    },
+    Topic {
         name: "shapes",
         section: "models",
         summary: "Named shapes (tower, rock, arch, column, dome); bake solid ones to models",
@@ -377,6 +384,13 @@ pub const TOPICS: &[Topic] = &[
         summary: "Ink and wash, pencil, or two-ink print; custom last pass",
         markdown: include_str!("../../../docs/guide/pictures.md"),
         picture: include_bytes!("../../../docs/guide/pictures/pictures.png"),
+    },
+    Topic {
+        name: "paint",
+        section: "looks",
+        summary: "Brushes, cutout stamps, simulated watercolour, and semantic model painting",
+        markdown: include_str!("../../../docs/guide/paint.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/paint.png"),
     },
     Topic {
         name: "shaders",

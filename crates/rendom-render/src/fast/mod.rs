@@ -5,6 +5,8 @@
 //! materials (`material.film`, `looks.<name>.values`, `material.plain/slate/honey/rock/water/pane/metal/screen/mesh`),
 //! hardware RT shadows, light spill/bounce, sky, `air.fog`, and 3-ring bloom at >= 100 fps (1080p).
 
+mod air;
+
 use crate::{View, views::Views};
 use crate::cache::{Cache, CacheStats};
 use crate::error::{of_card, of_image};
@@ -268,6 +270,7 @@ pub(crate) struct Fast<'a> {
     shade: [Kernel; 2],
     shaft_grid: Option<[Kernel; 2]>,
     cold_columns: Option<[Kernel; 2]>,
+    froxel_air: Option<air::FroxelAir>,
     water_reflection: bool,
     bounce_tints: Option<Kernel>,
     bounce_columns: [Kernel; 2],
@@ -304,6 +307,7 @@ pub(crate) struct Fast<'a> {
     /// Cached `FrameState` updated in place per frame to avoid re-cloning constant tracks on every frame.
     cached_state: Option<FrameState>,
     view: View,
+    albedo_view: bool,
     views: Option<Views>,
     wire_resolve: Option<Kernel>,
     light_shade: Option<[Kernel; 2]>,
@@ -476,10 +480,18 @@ impl<'a> Fast<'a> {
         let surf_specs = look.fast_surface_sources(surf_template)?;
         let key_shafts = look.fast_key_shafts();
         let cold_columns = look.fast_cold_fog();
+        let volumetric_air = rendom_look::uses_volumetric_air(scene);
         let water_reflection = surf_specs.iter().any(|spec| spec.pass == "surface.water");
         let surface_bounce = look.fast_surface_bounce();
         let soft_shadows = look.fast_soft_shadows();
-        let shade_template = shade_source(&shaders, &look, has_meshes, has_skins, water_reflection);
+        let shade_template = shade_source(
+            &shaders,
+            &look,
+            has_meshes,
+            has_skins,
+            water_reflection,
+            volumetric_air,
+        );
         let shade_srcs = look.fast_shade_sources(shade_template)?;
         let comp_base = with_library(shaders.engine("fast/composite.slang"));
         let mut comp_src = comp_base
@@ -529,8 +541,16 @@ impl<'a> Fast<'a> {
         batch.push(with_library(bounce.define("BOUNCE_FILTER", 1)));
         if soft_shadows {
             let visibility = with_library(shaders.engine("fast/soft_shadow_grid.slang"));
-            batch.push(visibility.clone().define("FILTER_GRID", 0));
+            batch.push(
+                visibility
+                    .clone()
+                    .define("MESHES", u32::from(has_meshes))
+                    .define("FILTER_GRID", 0),
+            );
             batch.push(visibility.define("FILTER_GRID", 1));
+        }
+        if volumetric_air {
+            air::FroxelAir::push_sources(&shaders, &look, &mut batch)?;
         }
         for spec in &surf_specs {
             batch.push(spec.primary.clone());
@@ -567,6 +587,7 @@ impl<'a> Fast<'a> {
                 compiled.next().expect("fast area shadow filter"),
             ]
         });
+        let froxel_air = volumetric_air.then(|| air::FroxelAir::take_kernels(&mut compiled));
         let mut surfaces = Vec::with_capacity(surf_specs.len());
         for spec in surf_specs {
             surfaces.push(FastSurfacePass {
@@ -617,6 +638,7 @@ impl<'a> Fast<'a> {
             shade,
             shaft_grid,
             cold_columns,
+            froxel_air,
             water_reflection,
             bounce_tints,
             bounce_columns,
@@ -645,6 +667,7 @@ impl<'a> Fast<'a> {
             lod_meta_scratch: Vec::new(),
             cached_state: None,
             view: View::Film,
+            albedo_view: false,
             views: None,
             wire_resolve: None,
             light_shade: None,
@@ -685,7 +708,7 @@ impl<'a> Fast<'a> {
                     let mut shaders = Shaders::new(gpu, self.film.folder);
                     let source = shade_source(
                         &shaders, &self.look, self.geometry.has_meshes(),
-                        self.has_skins, self.water_reflection,
+                        self.has_skins, self.water_reflection, self.froxel_air.is_some(),
                     ).define("LIGHT_VIEW", 1);
                     let sources = self.look.fast_shade_sources(source)?;
                     let mut kernels = shaders.kernels_of(&sources)?.into_iter();
@@ -697,6 +720,16 @@ impl<'a> Fast<'a> {
             }
         }
         self.view = view;
+        self.albedo_view = false;
+        Ok(())
+    }
+
+    pub(crate) fn set_albedo_view(&mut self, on: bool) -> Result<(), Error> {
+        if on && self.views.is_none() {
+            let gpu = self.pack_out.gpu();
+            self.views = Some(Views::new(gpu, self.film, &self.world, true)?);
+        }
+        self.albedo_view = on;
         Ok(())
     }
 
@@ -1334,8 +1367,10 @@ impl<'a> Fast<'a> {
             PictureOut::Rgba8 => true,
             PictureOut::Default => self.picture_only || self.quality.file == FileFormat::Png8Fast,
         };
-        let diagnostic = matches!(self.view, View::Clay | View::Wire | View::Depth | View::Normals);
-        let wire = (self.view == View::Wire).then(|| passes.temp_buffer("wire coverage", 4 * pixels));
+        let diagnostic = self.albedo_view
+            || matches!(self.view, View::Clay | View::Wire | View::Depth | View::Normals);
+        let wire = (!self.albedo_view && self.view == View::Wire)
+            .then(|| passes.temp_buffer("wire coverage", 4 * pixels));
         let write_layers = out_mode == PictureOut::Default && (diagnostic || !use_u8);
         let tiles_x = size[0].div_ceil(8);
         let tiles_y = size[1].div_ceil(8);
@@ -1435,7 +1470,7 @@ impl<'a> Fast<'a> {
 
         // 3. Tile-masked primary surface passes + compact edge surface passes.
         let mesh_buffers = self.geometry.meshes();
-        let (shown, edge_shown) = if !diagnostic || self.view == View::Normals {
+        let (shown, edge_shown) = if !diagnostic || self.view == View::Normals || self.albedo_view {
             let shown = passes.temp_buffer("shown", SHOWN_BYTES * pixels);
             let edge_shown = passes.temp_buffer("edge shown", SHOWN_BYTES * u64::from(max_edges));
             if diagnostic {
@@ -1459,15 +1494,21 @@ impl<'a> Fast<'a> {
 
         if diagnostic {
             let views = self.views.as_ref().expect("view kernel initialized");
+            let view_code = if self.albedo_view {
+                crate::views::VIEW_ALBEDO_CODE
+            } else {
+                self.view as u32
+            };
             let (picture, colour) = views.record(
                 &mut passes,
-                self.view,
+                view_code,
                 size,
                 camera,
                 crate::views::Samples {
                     hits,
                     edges: Some(crate::views::Edges { hits: edge_hits, msaa: msaa_meta }),
-                    normals: (self.view == View::Normals).then_some([shown, edge_shown]),
+                    normals: (self.view == View::Normals || self.albedo_view)
+                        .then_some([shown, edge_shown]),
                     wire,
                 },
                 write_layers,
@@ -1657,7 +1698,7 @@ impl<'a> Fast<'a> {
             let sampled = passes.temp_buffer("area shadow samples", bytes);
             let across = passes.temp_buffer("area shadow horizontal", bytes);
             let filtered = passes.temp_buffer("area shadow filtered", bytes);
-            Bind::new(&mut passes, "fast area shadow trace", trace)
+            let mut area_trace = Bind::new(&mut passes, "fast area shadow trace", trace)
                 .constants("frame", &stage.frame)
                 .constants("sparams", &sparams_primary)
                 .read("hits", hits)
@@ -1665,9 +1706,11 @@ impl<'a> Fast<'a> {
                 .read("lamps", stage.lamps)
                 .read("planes", raster.planes)
                 .read("landed", raster.landed)
-                .read("flying", raster.flying)
-                .write("area_out", sampled)
-                .threads(grid);
+                .read("flying", raster.flying);
+            if let Some([faces, _]) = mesh_faces {
+                area_trace = area_trace.read("face_normals", faces);
+            }
+            area_trace.write("area_out", sampled).threads(grid);
             for (axis, (input, output)) in
                 [(sampled, across), (across, filtered)].into_iter().enumerate()
             {
@@ -1686,6 +1729,19 @@ impl<'a> Fast<'a> {
             filtered
         } else {
             hits
+        };
+        let froxel_out = match &self.froxel_air {
+            Some(froxel) => Some(froxel.record(
+                &mut passes,
+                self.film.scene,
+                state,
+                size,
+                cam.forward,
+                &stage,
+                &raster,
+                &sparams_primary,
+            )?),
+            None => None,
         };
         let shade_kernels = if self.view == View::Light {
             self.light_shade.as_ref().expect("light view kernels initialized")
@@ -1756,6 +1812,9 @@ impl<'a> Fast<'a> {
                 for &(name, buf) in mesh_buffers.iter().chain(&stage.mesh_skin_buffers) {
                     shade = shade.read(name, buf);
                 }
+            }
+            if let Some(froxel) = &froxel_out {
+                shade.pass = air::bind_froxel_read(shade.pass, shade.kernel, froxel);
             }
             shade.threads(threads);
         }
@@ -1971,7 +2030,7 @@ fn resolve_source(shaders: &Shaders, copy_bits: u32, geometry: &Geometry, skins:
 }
 
 fn shade_source(
-    shaders: &Shaders, look: &Look<'_>, meshes: bool, skins: bool, water: bool,
+    shaders: &Shaders, look: &Look<'_>, meshes: bool, skins: bool, water: bool, froxel_air: bool,
 ) -> ShaderSource {
     shaders.engine("fast/shade.slang")
         .define("MESHES", u32::from(meshes))
@@ -1980,4 +2039,5 @@ fn shade_source(
         .define("COLD_COLUMNS", u32::from(look.fast_cold_fog()))
         .define("WATER_REFLECTION", u32::from(water))
         .define("SOFT_SHADOWS", u32::from(look.fast_soft_shadows()))
+        .define("FROXEL_AIR", u32::from(froxel_air))
 }

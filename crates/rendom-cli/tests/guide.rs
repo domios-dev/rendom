@@ -1465,6 +1465,34 @@ fn seed_voice_and_history(film: &Path, name: &str) {
     if name == "model raking" {
         std::fs::copy(film.join("meshes/stone.glb"), film.join("painted.glb")).unwrap();
     }
+    if name.starts_with("model rig")
+        || name.starts_with("model joints")
+        || name.starts_with("model weights")
+        || name == "model bend"
+    {
+        std::fs::write(film.join("actor.glb"), minimal_rigged_retarget_glb()).unwrap();
+        std::fs::copy(film.join("meshes/stone.glb"), film.join("far.glb")).unwrap();
+    }
+    if name == "model relief" {
+        for fig in ["fig1.glb", "fig2.glb", "fig3.glb", "fig4.glb"] {
+            std::fs::copy(film.join("meshes/stone.glb"), film.join(fig)).unwrap();
+        }
+    }
+    if name == "paint recipe" {
+        let stone = include_bytes!("../../../tests/fixtures/mesh/stone.glb");
+        std::fs::write(film.join("rock.glb"), stone).unwrap();
+    }
+    if matches!(name, "paint apply" | "paint undo" | "paint layers" | "paint export-tile") {
+        run(r#"rendom paint stroke canvas.paint.json --canvas 256x256 --where "line:0.1,0.5;0.9,0.5" --brush gouache --colour vermilion"#);
+    }
+    if name == "paint cut-sheet" {
+        let mut rgb = [0u8, 255, 0].repeat(128 * 64);
+        for (x0, y) in [16usize, 80].into_iter().flat_map(|x| (16..48).map(move |y| (x, y))) {
+            rgb[3 * (y * 128 + x0)..][..96].copy_from_slice(&[90, 110, 60].repeat(32));
+        }
+        let img = Image::from_u8(Extent2D::new(128, 64).unwrap(), PixelFormat::Rgb8, ColorSpace::Srgb, rgb).unwrap();
+        rendom_output::write_png(&film.join("leaves.png"), &img, Default::default()).unwrap();
+    }
     if name == "scene cloth" {
         std::fs::create_dir_all(film.join("meshes")).unwrap();
         std::fs::write(film.join("meshes/rig.glb"), minimal_rigged_retarget_glb()).unwrap();
@@ -1701,7 +1729,7 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
     for cmd in cmds_env["data"]["items"].as_array().unwrap() {
         let name = cmd["name"].as_str().unwrap();
         if cmd["example"]["needs_gpu"] == Value::Bool(true)
-            || matches!(name, "job status" | "film check" | "export clip")
+            || matches!(name, "job status" | "film check" | "export clip" | "shot paint look")
         {
             continue;
         }
@@ -1871,8 +1899,8 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
             "scene",
             "motion",
             "keys",
-            "keep",
-            "0s at=0,0,8 ; 1.0s at=2,0,8 yaw=30",
+            "cube",
+            "0s at=1,0,0.5 ; 1.0s at=2,0,0.5 yaw=30",
             "--by",
             "setup",
         ],
@@ -1902,6 +1930,8 @@ float front_leg_r(float3 p) { return sdBox(p - float3(0.18, -0.18, -0.24), float
         "render look",
         "render final",
         "doctor",
+        "shot paint start",
+        "shot paint look",
     ];
     let mut ordered: Vec<&Value> = Vec::new();
     for want in preferred {
@@ -1921,6 +1951,11 @@ float front_leg_r(float3 p) { return sdBox(p - float3(0.18, -0.18, -0.24), float
         let line = cmd["example"]["command"].as_str().unwrap();
         let args = split_cmd(line);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        if name == "shot paint look" {
+            // Nobody has painted here: the frame itself comes back.
+            let from = pipeline_dir.path().join("paint_0f/frame.png");
+            std::fs::copy(from, pipeline_dir.path().join("painted.png")).unwrap();
+        }
         let out = run_rendom(&arg_refs, Some(pipeline_dir.path()));
         let env = parse_envelope(&out);
         if name == "doctor" {

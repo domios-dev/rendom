@@ -28,6 +28,12 @@ StructuredBuffer<ShaftColumn> shaft_columns;
 #if WATER_REFLECTION
 #include "water_reflection.slang"
 #endif
+#ifndef FROXEL_AIR
+#define FROXEL_AIR 0
+#endif
+#if FROXEL_AIR
+#include "froxel_read.slang"
+#endif
 #include "bounce_samples.slang"
 StructuredBuffer<BounceSample> bounce_columns;
 #if COLD_COLUMNS
@@ -81,7 +87,7 @@ StructuredBuffer<Lamp> lamps;
 #include "area_visibility.slang"
 StructuredBuffer<AreaVisibility> area_visibility;
 
-float unfilteredAreaShadow(uint2 pixel, float3 from, float3 way, float end, float slope)
+float unfilteredAreaShadow(Hit h, uint2 pixel, float3 from, float3 way, float end, float slope, uint packed_face)
 {
     float3 a, b;
     areaBasis(way, a, b);
@@ -95,12 +101,19 @@ float unfilteredAreaShadow(uint2 pixel, float3 from, float3 way, float end, floa
         float2 disc = on_disc(float2((float(i) + 0.5) / float(taps), frac(float(i) * 0.618034 + spin)));
         float3 ray = way + slope * (disc.x * a + disc.y * b);
         float length_scale = length(ray);
-        visibility += traceShadow(from, ray / length_scale, min(end * length_scale, FARTHEST));
+        float3 dir = ray / length_scale;
+        float far = min(end * length_scale, FARTHEST);
+#if MESHES
+        float local = localSelfSkip(h, dir, packed_face == LOD_RECEIVER_FACE);
+        visibility += local > 0.0 ? lodShadowFrom(h, from, dir, far, local) : traceShadow(from, dir, far);
+#else
+        visibility += traceShadow(from, dir, far);
+#endif
     }
     return visibility / float(taps);
 }
 
-float areaShadow(Hit h, uint2 pixel, uint slot, float3 from, float3 way, float end, float slope)
+float areaShadow(Hit h, uint2 pixel, uint slot, float3 from, float3 way, float end, float slope, uint packed_face)
 {
     uint2 size = areaGridSize();
     float2 at = (float2(pixel) - 2.0) * 0.25;
@@ -131,7 +144,7 @@ float areaShadow(Hit h, uint2 pixel, uint slot, float3 from, float3 way, float e
         }
     // Thin pieces and the ground just behind a silhouette may have no
     // accepted neighbour. A centre-only fallback would flash a hard shadow there.
-    if (weight < 1e-4) return unfilteredAreaShadow(pixel, from, way, end, slope);
+    if (weight < 1e-4) return unfilteredAreaShadow(h, pixel, from, way, end, slope, packed_face);
 
     float visibility = lit / weight;
     float3 view = normalize(-point);
@@ -147,13 +160,18 @@ float areaShadow(Hit h, uint2 pixel, uint slot, float3 from, float3 way, float e
     float narrow = 1.0 - smoothstep(2.2, 3.6, penumbra);
     if (narrow > 0.0)
     {
-        float exact = unfilteredAreaShadow(pixel, from, way, end, slope);
+        float exact = unfilteredAreaShadow(h, pixel, from, way, end, slope, packed_face);
         return lerp(visibility, exact, narrow);
     }
 
     if (near_blocker <= 1e-4) return visibility;
     float contact = min(end, 0.15);
+#if MESHES
+    float local_c = localSelfSkip(h, way, packed_face == LOD_RECEIVER_FACE);
+    float t = local_c > 0.0 ? lodClosestBlocker(h, from, way, contact, local_c) : closestBlocker(from, way, contact);
+#else
     float t = closestBlocker(from, way, contact);
+#endif
     if (t == contact && near_blocker <= 1e-4) return visibility;
 
     // Resolve the small contact penumbra for wide emitters at full resolution.
@@ -165,7 +183,12 @@ float areaShadow(Hit h, uint2 pixel, uint slot, float3 from, float3 way, float e
     {
         float2 disc = on_disc(float2((float(i) + 0.5) / float(taps), frac(float(i) * 0.618034)));
         float3 dir = normalize(way + slope * (disc.x * a + disc.y * b));
+#if MESHES
+        float local_t = localSelfSkip(h, dir, packed_face == LOD_RECEIVER_FACE);
+        float blocker = local_t > 0.0 ? lodClosestBlocker(h, from, dir, contact, local_t) : closestBlocker(from, dir, contact);
+#else
         float blocker = closestBlocker(from, dir, contact);
+#endif
         if (blocker < contact) covered += 1.0 - smoothstep(0.05, 0.15, blocker);
     }
     return min(visibility, 1.0 - covered / float(taps));
@@ -234,12 +257,14 @@ float meshSunShadow(Hit h, float3 way, float size, uint at, uint packed_face)
 {
     if (packed_face == LOD_RECEIVER_FACE)
     {
-        // A simplified triangle can be farther inside a rough surface
-        // than the ambient probe's offset. Test the original casters, skipping
-        // only a back face of this instance within one pixel or eight cm.
-        float local = min(0.08, frame.pixel * h.distance);
-        return lodShadow(h, way, FARTHEST, local);
+        // A simplified triangle can sit inside the original BLAS by up to the
+        // LOD pixel error divided by grazing slope. Skip only back-face hits on
+        // this instance within that error so real casters keep full shadows.
+        return lodShadow(h, way, FARTHEST, localSelfSkip(h, way, true));
     }
+    float local_far = localSelfSkip(h, way, false);
+    if (local_far > 0.0 && packed_face == 0u)
+        return lodShadow(h, way, FARTHEST, local_far);
     float3 from = off_surface(h, 0.0, way);
     if (packed_face == 0u) return traceShadow(from, way, FARTHEST);
 
@@ -622,6 +647,7 @@ void indirectAt(uint2 pixel, Hit h, out float3 sky, out float coverage)
     uint packed = pack_normal(h.normal);
     float3 point = h.place - frame.eye;
     float plane = dot(unpack_normal(packed), point);
+    float grazing = rcp(max(abs(dot(h.normal, normalize(-point))), 0.08));
     [unroll]
     for (int dy = 0; dy <= 1; dy++)
         [unroll]
@@ -638,23 +664,29 @@ void indirectAt(uint2 pixel, Hit h, out float3 sky, out float coverage)
             if (sample.guide.object == h.object)
             {
                 float3 neighbour = unpack_normal(sample.guide.normal);
-                float nd = smoothstep(0.35, 0.90, dot(neighbour, h.normal));
+                float ndot = dot(neighbour, h.normal);
+                float nd = smoothstep(0.35, 0.90, ndot);
+                float sep = length(float2(4.0 * frame.pixel * h.distance, sample.guide.distance - h.distance));
+                float curve = sep * (0.004 + 0.75 * sqrt(max(0.0, 1.0 - ndot * ndot)));
                 float gap = abs(sample.guide.plane - dot(neighbour, point))
-                    / (0.04 + 2.0 * frame.pixel * h.distance);
+                    / (0.04 + 0.004 * h.distance + 2.0 * frame.pixel * h.distance * grazing + curve);
                 float lw = nd * (1.0 - smoothstep(0.3, 1.0, gap)) * bilinear;
                 loose_sky += lw * sample.sky;
                 loose_weights += lw;
             }
         }
-    if (weights >= 0.03)
+    float strict_cov = smoothstep(0.03, 0.24, weights);
+    float loose_cov = smoothstep(0.03, 0.24, loose_weights);
+    if (strict_cov >= loose_cov && weights >= 0.03)
     {
         sky /= weights;
-        coverage = smoothstep(0.03, 0.24, weights);
+        coverage = strict_cov;
     }
     else if (loose_weights >= 0.03)
     {
-        sky = loose_sky / loose_weights;
-        coverage = smoothstep(0.03, 0.24, loose_weights);
+        float3 loose = loose_sky / loose_weights;
+        sky = weights >= 0.03 ? lerp(loose, sky / weights, strict_cov) : loose;
+        coverage = max(strict_cov, loose_cov);
     }
     else
     {
@@ -753,7 +785,7 @@ void main(uint3 id : SV_DispatchThreadID)
         {
 #if SOFT_SHADOWS
             if (slot != NONE)
-                lit = areaShadow(h, pixel, slot, off_surface(h, 0.0, way), way, FARTHEST, tan(radians(0.5 * l.size)));
+                lit = areaShadow(h, pixel, slot, off_surface(h, 0.0, way), way, FARTHEST, tan(radians(0.5 * l.size)), packed_face);
             else
 #endif
             {
@@ -880,7 +912,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 {
 #if SOFT_SHADOWS
                     if (slot != NONE && nl > 0.0)
-                        lit = areaShadow(h, pixel, slot, from, way, d, l.radius / d);
+                        lit = areaShadow(h, pixel, slot, from, way, d, l.radius / d, packed_face);
                     else
 #endif
                         lit = lampShadow(from, to, way, d, l);
@@ -979,7 +1011,12 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
     sum *= dim_scale;
 
+#if FROXEL_AIR
+    if (sparams.foggy != 0u && froxel_params.global_fog == 0u) applyFog(st, ray, h.distance, h.object, pixel, sum);
+    applyFroxelAir(st, ray, h.distance, pixel, sum);
+#else
     if (sparams.foggy != 0u) applyFog(st, ray, h.distance, h.object, pixel, sum);
+#endif
 
     out_light[at] = all(isfinite(sum)) ? sum : float3(0.0);
 #if !EDGE_PASS

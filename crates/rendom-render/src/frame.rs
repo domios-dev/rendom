@@ -74,6 +74,7 @@ pub(crate) struct Full<'a> {
     /// Resident cache counters recorded when opening this renderer.
     open_stats: CacheStats,
     view: View,
+    albedo_view: bool,
     views: Option<Views>,
 }
 
@@ -196,6 +197,7 @@ impl<'a> Full<'a> {
             picture_only: false,
             pack_out: PackOutput::new(gpu).with_16_bit_image(quality.file == FileFormat::Png16Small),
             view: View::Film,
+            albedo_view: false,
             views: None,
             open_stats,
         })
@@ -296,6 +298,15 @@ impl<'a> Full<'a> {
             Shaders::new(gpu, folder).kernels_of(sources)
         })?;
         self.view = view;
+        self.albedo_view = false;
+        Ok(())
+    }
+
+    pub(crate) fn set_albedo_view(&mut self, on: bool) -> Result<(), Error> {
+        if on && self.views.is_none() {
+            self.views = Some(Views::new(self.pack_out.gpu(), self.film, &self.world, false)?);
+        }
+        self.albedo_view = on;
         Ok(())
     }
 
@@ -320,7 +331,7 @@ impl<'a> Full<'a> {
         } else {
             (self.parts.geometry.trace(&mut passes, rays, &moment, false), None)
         };
-        let normals = if self.view == View::Normals {
+        let normals = if self.view == View::Normals || self.albedo_view {
             let (dots, shown) = self.pictures.dots(self.film.scene, &self.film.time.strikes, open)?;
             let texels = (!dots.is_empty()).then(|| {
                 let all: Vec<u32> = dots.iter().flat_map(|d| &d.texels).copied().collect();
@@ -344,9 +355,14 @@ impl<'a> Full<'a> {
         } else {
             None
         };
+        let view_code = if self.albedo_view {
+            crate::views::VIEW_ALBEDO_CODE
+        } else {
+            self.view as u32
+        };
         let (picture, colour) = views.record(
             &mut passes,
-            self.view,
+            view_code,
             size,
             moment.camera(),
             Samples {
@@ -429,7 +445,7 @@ impl<'a> Full<'a> {
             return Err(outside(frame, open, time));
         }
         let first = state_at(scene, &time.strikes, open)?;
-        if !matches!(self.view, View::Film | View::Light) {
+        if self.albedo_view || !matches!(self.view, View::Film | View::Light) {
             return self.begin_view(frame, open, &first);
         }
         // A cut closes the shutter, so that no frame holds two cameras.

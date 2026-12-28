@@ -1,6 +1,6 @@
 use crate::{png, save};
 use rendom_core::Error;
-use rendom_core::math::{Vec3, dot, sub};
+use rendom_core::math::{Vec3, add, cross, dot, scale, sub};
 use rendom_mesh::Mesh;
 use serde::Serialize;
 use std::path::Path;
@@ -24,11 +24,34 @@ pub(crate) struct View {
 
 impl View {
     pub fn new(mesh: &Mesh, axes: [Vec3; 3], size: u32) -> Self {
-        let span = mesh.size().into_iter().fold(0.0, f32::max).max(0.000001);
+        Self::from_box(mesh.bounds, axes, size)
+    }
+
+    pub fn from_box(bounds: [Vec3; 2], axes: [Vec3; 3], size: u32) -> Self {
+        let sz = [
+            bounds[1][0] - bounds[0][0],
+            bounds[1][1] - bounds[0][1],
+            bounds[1][2] - bounds[0][2],
+        ];
+        let span = sz.into_iter().fold(0.0, f32::max).max(0.000001);
+        let middle = [
+            0.5 * (bounds[0][0] + bounds[1][0]),
+            0.5 * (bounds[0][1] + bounds[1][1]),
+            0.5 * (bounds[0][2] + bounds[1][2]),
+        ];
         Self {
             axes,
-            middle: mesh.middle(),
+            middle,
             step: 1.1 * span / size as f32,
+            size,
+        }
+    }
+
+    pub fn from_params(axes: [Vec3; 3], middle: Vec3, step: f32, size: u32) -> Self {
+        Self {
+            axes,
+            middle,
+            step,
             size,
         }
     }
@@ -111,16 +134,68 @@ pub struct Silhouette {
     pub max_sampled_mm: f32,
     pub pixel_mm: f32,
     pub view_count: usize,
+    pub silhouette_iou_min: f32,
+    pub missing_pixels_pct: f32,
+    pub exposed_backface_pct: f32,
+    pub depth_p95_mm: f32,
+    pub depth_recess_pct: f32,
+    pub worst_view: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worst_place_m: Option<[f32; 3]>,
 }
 
 const PREVIEW_SIZE: u32 = 384;
 
+fn triangle_unit_normals(mesh: &Mesh) -> Vec<Vec3> {
+    mesh.triangles
+        .iter()
+        .map(|tri| {
+            let [a, b, c] = tri.map(|i| mesh.corners[i as usize].place);
+            let n = cross(sub(b, a), sub(c, a));
+            let len = dot(n, n).sqrt();
+            if len > 1e-12 {
+                n.map(|v| v / len)
+            } else {
+                [0.0; 3]
+            }
+        })
+        .collect()
+}
+
+fn sample_world_point(mesh: &Mesh, sample: Sample) -> Vec3 {
+    let tri = mesh.triangles[sample.face as usize];
+    let p = tri.map(|i| mesh.corners[i as usize].place);
+    add(
+        add(scale(p[0], sample.bary[0]), scale(p[1], sample.bary[1])),
+        scale(p[2], sample.bary[2]),
+    )
+}
+
 pub fn compare(heavy: &Mesh, light: &Mesh, preview: Option<&Path>) -> Result<Silhouette, Error> {
     let mut max_pixels = 0.0_f32;
     let mut pixel_mm = 0.0_f32;
+    let heavy_normals = triangle_unit_normals(heavy);
+    let light_normals = triangle_unit_normals(light);
+    let sz = [
+        heavy.bounds[1][0] - heavy.bounds[0][0],
+        heavy.bounds[1][1] - heavy.bounds[0][1],
+        heavy.bounds[1][2] - heavy.bounds[0][2],
+    ];
+    let span = sz.into_iter().fold(0.0_f32, f32::max).max(1e-4);
+
+    let mut iou_min = 1.0_f32;
+    let mut missing_pct_max = 0.0_f32;
+    let mut backface_pct_max = 0.0_f32;
+    let mut recess_pct_max = 0.0_f32;
+    let mut all_depth_diffs_mm: Vec<f32> = Vec::new();
+    let mut worst_score = 0.0_f32;
+    let mut worst_view = String::from("front");
+    let mut worst_place_m: Option<[f32; 3]> = None;
+
     for (name, across, down, toward) in AXES {
         let view = View::new(heavy, [across, down, toward], PREVIEW_SIZE);
         pixel_mm = view.step * 1000.0;
+        let recess_thresh_m = (0.03 * span).max(3.0 * view.step);
         let a = raster_view(heavy, view);
         let b = raster_view(light, view);
         let outlines = [outline(&a), outline(&b)];
@@ -135,6 +210,89 @@ pub fn compare(heavy: &Mesh, light: &Mesh, preview: Option<&Path>) -> Result<Sil
                     .fold(0.0, f32::max),
             );
         }
+
+        let mut heavy_cov = 0usize;
+        let mut light_cov = 0usize;
+        let mut inter = 0usize;
+        let mut union = 0usize;
+        let mut missing = 0usize;
+        let mut exposed_bf = 0usize;
+        let mut recessed = 0usize;
+        let mut view_worst_err = 0.0_f32;
+        let mut view_worst_pt: Option<[f32; 3]> = None;
+
+        for (sa, sb) in a.iter().zip(&b) {
+            let ha = sa.face != u32::MAX;
+            let hb = sb.face != u32::MAX;
+            if ha {
+                heavy_cov += 1;
+            }
+            if hb {
+                light_cov += 1;
+            }
+            if ha || hb {
+                union += 1;
+            }
+            if ha && hb {
+                inter += 1;
+                let hn = heavy_normals[sa.face as usize];
+                let ln = light_normals[sb.face as usize];
+                let heavy_front = dot(hn, toward) > 0.05;
+                let light_back = dot(ln, toward) < -0.05;
+                if heavy_front && light_back {
+                    exposed_bf += 1;
+                    let score = 2.0 * span;
+                    if score > view_worst_err {
+                        view_worst_err = score;
+                        view_worst_pt = Some(sample_world_point(light, *sb));
+                    }
+                }
+                let dz = sa.depth - sb.depth;
+                all_depth_diffs_mm.push(dz.abs() * 1000.0);
+                if dz > recess_thresh_m {
+                    recessed += 1;
+                    if dz > view_worst_err {
+                        view_worst_err = dz;
+                        view_worst_pt = Some(sample_world_point(heavy, *sa));
+                    }
+                }
+            } else if ha && !hb {
+                missing += 1;
+                let score = 1.5 * span;
+                if score > view_worst_err {
+                    view_worst_err = score;
+                    view_worst_pt = Some(sample_world_point(heavy, *sa));
+                }
+            }
+        }
+        if union > 0 {
+            iou_min = iou_min.min(inter as f32 / union as f32);
+        }
+        let miss_pct = if heavy_cov > 0 {
+            100.0 * missing as f32 / heavy_cov as f32
+        } else {
+            0.0
+        };
+        let bf_pct = if light_cov > 0 {
+            100.0 * exposed_bf as f32 / light_cov as f32
+        } else {
+            0.0
+        };
+        let rec_pct = if inter > 0 {
+            100.0 * recessed as f32 / inter as f32
+        } else {
+            0.0
+        };
+        missing_pct_max = missing_pct_max.max(miss_pct);
+        backface_pct_max = backface_pct_max.max(bf_pct);
+        recess_pct_max = recess_pct_max.max(rec_pct);
+        let view_severity = bf_pct * 4.0 + miss_pct * 2.0 + rec_pct * 2.0;
+        if view_severity > worst_score {
+            worst_score = view_severity;
+            worst_view = name.to_string();
+            worst_place_m = view_worst_pt;
+        }
+
         if name == "front"
             && let Some(path) = preview
         {
@@ -150,10 +308,25 @@ pub fn compare(heavy: &Mesh, light: &Mesh, preview: Option<&Path>) -> Result<Sil
             wire_pair(path, view, [heavy, light])?;
         }
     }
+    let depth_p95_mm = if all_depth_diffs_mm.is_empty() {
+        0.0
+    } else {
+        all_depth_diffs_mm.sort_by(|a, b| a.total_cmp(b));
+        let idx = ((all_depth_diffs_mm.len() as f32 * 0.95) as usize)
+            .min(all_depth_diffs_mm.len() - 1);
+        all_depth_diffs_mm[idx]
+    };
     Ok(Silhouette {
         max_sampled_mm: max_pixels * pixel_mm,
         pixel_mm,
         view_count: AXES.len(),
+        silhouette_iou_min: iou_min,
+        missing_pixels_pct: missing_pct_max,
+        exposed_backface_pct: backface_pct_max,
+        depth_p95_mm,
+        depth_recess_pct: recess_pct_max,
+        worst_view,
+        worst_place_m,
     })
 }
 

@@ -1054,7 +1054,7 @@ fn asks_film_field(scene: &Scene) -> bool {
             | Build::Mesh { operators, .. }
             | Build::Copies { operators, .. }
             | Build::Field { operators, .. } => &operators.nodes[..],
-            Build::Plane => &[],
+            Build::Plane | Build::Volume { .. } => &[],
         };
         nodes.iter().any(|node| known.iter().any(|op| op.name == node.operator && op.asks_field(node)))
     })

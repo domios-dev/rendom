@@ -39,8 +39,8 @@ pub use retarget::{
     ToeBendLimit, bake_clip_to_glb, matches_canonical_contract, max_bone_diff,
 };
 pub use skin::{
-    BoneMatrix, BoneNode, Channel, Clip, IDENTITY_BONE, Interpolation, Joint, Skeleton, SkinWeight, Skinned, Track,
-    bone_rotation, frame_from_axes, invert_rigid, mul_bone,
+    BoneMatrix, BoneNode, Channel, Clip, IDENTITY_BONE, Interpolation, Joint, Skeleton, SkinMode, SkinWeight, Skinned,
+    Track, bone_rotation, frame_from_axes, invert_rigid, mul_bone,
 };
 
 use rendom_core::math::Vec3;

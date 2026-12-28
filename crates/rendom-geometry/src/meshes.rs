@@ -41,7 +41,8 @@ pub(crate) struct SkinParams {
     pub first_rest: u32,
     pub first_out: u32,
     pub first_bone: u32,
-    pub _pad: [u32; 2],
+    pub skin_mode: u32,
+    pub _pad: u32,
 }
 
 /// Matches `SkinWeight` in `skin.slang` (32 bytes, 16-byte aligned).

@@ -100,7 +100,7 @@ pub(crate) struct Core {
     pub tick_ms: f64,
     pub options: DeviceOptions,
     pub info: DeviceInfo,
-    pub samplers: [vk::Sampler; 2],
+    pub samplers: [vk::Sampler; 3],
     lost: AtomicBool,
     fault: Mutex<Option<Fault>>,
 }
@@ -508,16 +508,15 @@ impl Core {
             let d = dev.clone();
             undo.push("semaphore", move || d.destroy_semaphore(timeline, None))
                 .map_err(|r| bad("make a semaphore", r))?;
-            let mut sampler = |step: &str, f: vk::Filter| {
-                let e = vk::SamplerAddressMode::CLAMP_TO_EDGE;
+            let mut sampler = |step: &str, f: vk::Filter, addr: vk::SamplerAddressMode| {
                 let s = dev
                     .create_sampler(
                         &vk::SamplerCreateInfo::default()
                             .mag_filter(f)
                             .min_filter(f)
-                            .address_mode_u(e)
-                            .address_mode_v(e)
-                            .address_mode_w(e),
+                            .address_mode_u(addr)
+                            .address_mode_v(addr)
+                            .address_mode_w(addr),
                         None,
                     )
                     .map_err(|r| bad("make a sampler", r))?;
@@ -527,8 +526,9 @@ impl Core {
                 Ok(s)
             };
             let samplers = [
-                sampler("sampler", vk::Filter::NEAREST)?,
-                sampler("samplers", vk::Filter::LINEAR)?,
+                sampler("sampler", vk::Filter::NEAREST, vk::SamplerAddressMode::CLAMP_TO_EDGE)?,
+                sampler("sampler_linear", vk::Filter::LINEAR, vk::SamplerAddressMode::CLAMP_TO_EDGE)?,
+                sampler("samplers", vk::Filter::LINEAR, vk::SamplerAddressMode::REPEAT)?,
             ];
             Ok(Core {
                 accel: khr::acceleration_structure::Device::new(&instance, &dev),

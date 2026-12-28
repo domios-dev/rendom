@@ -382,11 +382,15 @@ pub fn write_skinned_glb(path: &Path, mesh: &Mesh) -> Result<(), Error> {
             None,
             None,
         );
-        skins_json.push(json!({
+        let mut skin_obj = json!({
             "name": "skeleton",
             "joints": joint_nodes,
             "inverseBindMatrices": ibm_acc,
-        }));
+        });
+        if skel.skin_mode == rendom_mesh::SkinMode::Dual {
+            skin_obj["extras"] = json!({"rendom": {"skin": "dual"}});
+        }
+        skins_json.push(skin_obj);
 
         for clip in &skel.clips {
             let mut samplers = Vec::new();
