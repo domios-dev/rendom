@@ -96,6 +96,17 @@ fn find_object_index(scene: &Value, name: &str) -> Result<usize, Error> {
     ))
 }
 
+/// Why a name leads to no single body: nothing is called so, or it stands for several.
+fn no_single(scene: &Value, name: &str) -> Error {
+    match find_object_index(scene, name) {
+        Err(error) => error,
+        Ok(_) => keys_err(
+            format!("\"{name}\" is built of a part or repeated, so it is several bodies, and keys move a single one"),
+            format!("rendom scene split {name} --by NAME, or see its members: rendom scene show {name}"),
+        ),
+    }
+}
+
 fn parse_moment_token(raw: &str, time: &FilmTime, prev_tick: Option<Tick>) -> Result<When, Error> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -752,7 +763,8 @@ fn attach_summary(
     {
         data["keys"] = summary;
     }
-    if !dry_run {
+    // To do it once more is what somebody asks who gave the same command twice.
+    if !dry_run && data.get("already_made_in").is_none() {
         next.insert(
             0,
             format!("rendom scene motion strip {target} --out out/{target}_strip.png"),
@@ -792,7 +804,7 @@ pub fn keys(words: &Words) -> Answer {
             roll: o.roll,
             scale: [1.0, 1.0, 1.0],
         })
-        .ok_or_else(|| find_object_index(&laid.written, &target).unwrap_err())?;
+        .ok_or_else(|| no_single(&laid.written, &target))?;
 
     let incoming = if let Some(path) = from_file {
         load_keys_from_json_file(&path, &time)?
@@ -842,7 +854,7 @@ pub fn list(words: &Words) -> Answer {
             .objects
             .iter()
             .find(|o| o.name.as_str() == target)
-            .ok_or_else(|| find_object_index(&laid.written, target).unwrap_err())?;
+            .ok_or_else(|| no_single(&laid.written, target))?;
         let summary = analyze_object_keys(&laid.solved.scene, &time, obj)?;
         let next = if obj.keys.is_empty() {
             vec![format!(
@@ -879,7 +891,7 @@ pub fn move_keys(words: &Words) -> Answer {
     let (_, _, time) = load_scene_and_time(words)?;
 
     let after_cell = std::cell::RefCell::new(None);
-    let answer = perform("motion move", words, false, |scene| {
+    let answer = perform("motion move", words, true, |scene| {
         let idx = find_object_index(scene, &target)?;
         let mut keys: Vec<ObjectKey> = scene["objects"][idx]
             .get("keys")
@@ -937,7 +949,7 @@ pub fn stretch(words: &Words) -> Answer {
         .ok_or_else(|| words.wrong("source span needs A..B (e.g. 0..2 or 0s..2s)"))?;
 
     let after_cell = std::cell::RefCell::new(None);
-    let answer = perform("motion stretch", words, false, |scene| {
+    let answer = perform("motion stretch", words, true, |scene| {
         let idx = find_object_index(scene, &target)?;
         let keys: Vec<ObjectKey> = scene["objects"][idx]
             .get("keys")
@@ -1162,7 +1174,7 @@ pub fn delete(words: &Words) -> Answer {
     let dry_run = words.has("--dry-run");
 
     let after_cell = std::cell::RefCell::new(None);
-    let answer = perform("motion delete", words, false, |scene| {
+    let answer = perform("motion delete", words, true, |scene| {
         let idx = find_object_index(scene, &target)?;
         let keys: Vec<ObjectKey> = scene["objects"][idx]
             .get("keys")
@@ -1215,7 +1227,7 @@ pub fn strip(words: &Words) -> Answer {
         .objects
         .iter()
         .find(|o| o.name.as_str() == target)
-        .ok_or_else(|| find_object_index(&laid.written, target).unwrap_err())?;
+        .ok_or_else(|| no_single(&laid.written, target))?;
     if obj.keys.is_empty() {
         return Err(keys_err(
             format!("\"{target}\" has no keys to draw"),

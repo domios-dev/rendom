@@ -1,6 +1,7 @@
 //! `rendom scene ...`: a scene is read and changed by commands, by one or by several at once.
 
 mod change;
+pub(crate) mod faster;
 mod hook;
 mod ik;
 mod keys;
@@ -13,7 +14,7 @@ mod read;
 mod retarget;
 mod together;
 
-pub use change::{TRIES, let_others_pass, checked, keys_and_values, logged, made_already, refused, told_already};
+pub use change::{TRIES, let_others_pass, checked, checked_or_idle, keys_and_values, logged, made_already, refused, told_already};
 pub use read::short;
 
 use crate::commands::probe::{SCENE, TIME};
@@ -2022,6 +2023,7 @@ pub const COMMANDS: &[Command] = &[
         needs_gpu: false,
         run: Action::Json(|rest| run_path(&["scene", "motion", "rm"], rest, motion::rm)),
     },
+    faster::COMMAND,
     Command {
         path: &["scene", "motion", "keys"],
         topic: "keys",
@@ -2119,11 +2121,12 @@ pub const COMMANDS: &[Command] = &[
         path: &["scene", "motion", "move"],
         topic: "keys",
         summary: "Shift object keys in time.",
-        usage: "rendom scene motion move TARGET SELECTOR TO_OR_DELTA --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        usage: "rendom scene motion move TARGET SELECTOR TO_OR_DELTA [--again] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg { name: "<target>", value: "", required: true, unit: "object name", default: "none", about: "Keyed object." },
             Arg { name: "<selector>", value: "", required: true, unit: "0, 1..2, 0,2, or all", default: "none", about: "0-based key indices to move." },
             Arg { name: "<to_or_delta>", value: "", required: true, unit: "+0.5s, -12f, 2.0s, 48f, or strike", default: "none", about: "Relative time shift or new time for first selected key." },
+            AGAIN,
             BY,
             BASE_REV,
             EXPECT_REV,
@@ -2145,11 +2148,12 @@ pub const COMMANDS: &[Command] = &[
         path: &["scene", "motion", "stretch"],
         topic: "keys",
         summary: "Retime a key span A..B to C..D (or by a factor).",
-        usage: "rendom scene motion stretch TARGET A..B [to] C..D --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        usage: "rendom scene motion stretch TARGET A..B [to] C..D [--again] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg { name: "<target>", value: "", required: true, unit: "object name", default: "none", about: "Keyed object." },
             Arg { name: "<a..b>", value: "", required: true, unit: "0..2 or 0s..1.5s", default: "none", about: "Source key index range or time range." },
             Arg { name: "<c..d>", value: "", required: true, unit: "0s..2.5s or factor (1.5)", default: "none", about: "Target time span (optional literal `to` before it) or scale factor." },
+            AGAIN,
             BY,
             BASE_REV,
             EXPECT_REV,
@@ -2198,10 +2202,11 @@ pub const COMMANDS: &[Command] = &[
         path: &["scene", "motion", "delete"],
         topic: "keys",
         summary: "Delete object keyframes by index or range.",
-        usage: "rendom scene motion delete TARGET SELECTOR --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        usage: "rendom scene motion delete TARGET SELECTOR [--again] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg { name: "<target>", value: "", required: true, unit: "object name", default: "none", about: "Keyed object." },
             Arg { name: "<selector>", value: "", required: true, unit: "1, 1..2, or all", default: "none", about: "0-based key indices to remove." },
+            AGAIN,
             BY,
             BASE_REV,
             EXPECT_REV,
@@ -2234,7 +2239,7 @@ pub const COMMANDS: &[Command] = &[
             TIME,
         ],
         example: Example {
-            command: "rendom scene motion strip keep --out out/keys_keep.png",
+            command: "rendom scene motion strip cube --out out/keys_cube.png",
             needs_gpu: true,
             expect: "data.file, data.tile_count, and data.keys with path summary and warnings.",
         },

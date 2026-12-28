@@ -21,6 +21,7 @@ pub struct Check {
     pub degenerate_faces: usize,
     pub slivers: usize,
     pub uv_faces: usize,
+    pub uv_charts: usize,
     pub uv_outside_faces: usize,
     pub uv_overlap_pairs: usize,
     pub texels_per_metre: Option<f64>,
@@ -28,6 +29,12 @@ pub struct Check {
     pub hard_edges: HardEdges,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub face_fights: Vec<FaceFight>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub flat_fill_blocks: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Default)]
@@ -279,12 +286,14 @@ pub(crate) fn shape(mesh: &Mesh) -> Check {
         degenerate_faces: 0,
         slivers: 0,
         uv_faces: 0,
+        uv_charts: 0,
         uv_outside_faces: 0,
         uv_overlap_pairs: 0,
         texels_per_metre: None,
         atlas_size: 0,
         hard_edges: HardEdges::default(),
         face_fights: Vec::new(),
+        flat_fill_blocks: 0,
     };
     for triangle in &mesh.triangles {
         let [a, b, c] = triangle.map(|i| mesh.corners[i as usize]);
@@ -416,6 +425,7 @@ pub fn check(mesh: &Mesh, atlas_size: u32) -> Check {
     report.atlas_size = atlas_size;
     report.hard_edges = hard_edges(mesh);
     report.face_fights = face_fights(mesh);
+    report.flat_fill_blocks = detect_flat_fill_blocks(mesh);
     let mut surface_area = 0.0;
     let mut uv_area = 0.0;
     let mut bounds = Vec::new();
@@ -444,6 +454,7 @@ pub fn check(mesh: &Mesh, atlas_size: u32) -> Check {
         bounds.push((low, high, uv));
     }
     report.uv_faces = bounds.len();
+    report.uv_charts = count_uv_charts(mesh);
     report.texels_per_metre =
         (surface_area > 0.0).then(|| (uv_area / surface_area).sqrt() * f64::from(atlas_size));
     bounds.sort_unstable_by(|a, b| a.0[0].total_cmp(&b.0[0]));
@@ -460,8 +471,162 @@ pub fn check(mesh: &Mesh, atlas_size: u32) -> Check {
     report
 }
 
+/// Return triangle indices participating in any 2D UV interior overlap so `unwrap`
+/// can surgically detach only folded faces without shattering smooth angle-merged charts.
+pub(crate) fn overlapping_uv_faces(mesh: &Mesh) -> Vec<usize> {
+    let mut bounds = Vec::with_capacity(mesh.triangles.len());
+    for (fi, triangle) in mesh.triangles.iter().enumerate() {
+        let uv = triangle.map(|i| mesh.corners[i as usize].uv.map(f64::from));
+        if orient(uv[0], uv[1], uv[2]).abs() == 0.0 {
+            continue;
+        }
+        let (low, high) = uv.iter().fold(
+            ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]),
+            |(lo, hi), p| {
+                (
+                    [lo[0].min(p[0]), lo[1].min(p[1])],
+                    [hi[0].max(p[0]), hi[1].max(p[1])],
+                )
+            },
+        );
+        bounds.push((low, high, uv, fi));
+    }
+    bounds.sort_unstable_by(|a, b| a.0[0].total_cmp(&b.0[0]));
+    let mut flagged = HashSet::new();
+    for (i, (low, high, uv, fi)) in bounds.iter().enumerate() {
+        for (other_low, other_high, other_uv, fj) in &bounds[i + 1..] {
+            if other_low[0] >= high[0] {
+                break;
+            }
+            if other_low[1] < high[1] && other_high[1] > low[1] && overlap(*uv, *other_uv) {
+                flagged.insert(*fi);
+                flagged.insert(*fj);
+            }
+        }
+    }
+    let mut out: Vec<usize> = flagged.into_iter().collect();
+    out.sort_unstable();
+    out
+}
+
+/// Report comparing position-welded open boundary edges of a candidate mesh
+/// against its source mesh so `model check --against` fails when a step tears holes.
+#[derive(Debug, Clone, Serialize)]
+pub struct OpenedEdges {
+    pub source_open_edges: usize,
+    pub candidate_open_edges: usize,
+    pub opened_count: usize,
+    pub places_m: Vec<[f32; 3]>,
+}
+
+fn position_welded_open_edges(mesh: &Mesh) -> (usize, Vec<[f32; 3]>) {
+    let mut vmap: HashMap<[i64; 3], u32> = HashMap::with_capacity(mesh.corners.len());
+    let mut welded_pos: Vec<[f32; 3]> = Vec::new();
+    let mut vid: Vec<u32> = Vec::with_capacity(mesh.corners.len());
+    for c in &mesh.corners {
+        let key = c.place.map(|v| (f64::from(v) * 100_000.0).round() as i64);
+        let id = *vmap.entry(key).or_insert_with(|| {
+            let next = welded_pos.len() as u32;
+            welded_pos.push(c.place);
+            next
+        });
+        vid.push(id);
+    }
+    let mut counts: HashMap<[u32; 2], usize> = HashMap::new();
+    for tri in &mesh.triangles {
+        let [a, b, c] = tri.map(|i| vid[i as usize]);
+        if a == b || b == c || c == a {
+            continue;
+        }
+        for [u, v] in [[a, b], [b, c], [c, a]] {
+            *counts.entry([u.min(v), u.max(v)]).or_insert(0) += 1;
+        }
+    }
+    let mut open_places = Vec::new();
+    let mut open_count = 0usize;
+    for ([u, v], cnt) in counts {
+        if cnt == 1 {
+            open_count += 1;
+            let pa = welded_pos[u as usize];
+            let pb = welded_pos[v as usize];
+            open_places.push([
+                0.5 * (pa[0] + pb[0]),
+                0.5 * (pa[1] + pb[1]),
+                0.5 * (pa[2] + pb[2]),
+            ]);
+        }
+    }
+    open_places.sort_by(|a, b| {
+        a[0].total_cmp(&b[0])
+            .then(a[1].total_cmp(&b[1]))
+            .then(a[2].total_cmp(&b[2]))
+    });
+    open_places.truncate(5);
+    (open_count, open_places)
+}
+
+/// Compare position-welded open edges between `source` and `candidate`.
+/// `opened_count > 0` indicates the candidate tore open boundary edges not present in `source`.
+pub fn check_opened_edges(source: &Mesh, candidate: &Mesh) -> OpenedEdges {
+    let (source_open_edges, _) = position_welded_open_edges(source);
+    let (candidate_open_edges, places_m) = position_welded_open_edges(candidate);
+    let opened_count = candidate_open_edges.saturating_sub(source_open_edges);
+    OpenedEdges {
+        source_open_edges,
+        candidate_open_edges,
+        opened_count,
+        places_m: if opened_count > 0 { places_m } else { Vec::new() },
+    }
+}
+
 fn orient(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
     (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+}
+
+/// Count connected UV islands (triangles sharing an edge in UV space).
+fn count_uv_charts(mesh: &Mesh) -> usize {
+    let mut uv_map: HashMap<[u32; 2], u32> = HashMap::new();
+    let mut valid_faces = Vec::new();
+    let mut edge_faces: HashMap<[u32; 2], Vec<usize>> = HashMap::new();
+    for (fi, tri) in mesh.triangles.iter().enumerate() {
+        let uv = tri.map(|i| mesh.corners[i as usize].uv.map(f64::from));
+        if orient(uv[0], uv[1], uv[2]).abs() == 0.0 {
+            continue;
+        }
+        let local_id = valid_faces.len();
+        valid_faces.push(fi);
+        let vid = tri.map(|i| {
+            let p = mesh.corners[i as usize].uv;
+            // Quantize to 1e-5 UV units so welded chart edges always match.
+            let key = [
+                (p[0] * 100_000.0).round() as i32 as u32,
+                (p[1] * 100_000.0).round() as i32 as u32,
+            ];
+            let next = uv_map.len() as u32;
+            *uv_map.entry(key).or_insert(next)
+        });
+        for [a, b] in [[vid[0], vid[1]], [vid[1], vid[2]], [vid[2], vid[0]]] {
+            edge_faces
+                .entry([a.min(b), a.max(b)])
+                .or_default()
+                .push(local_id);
+        }
+    }
+    let n = valid_faces.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut parent: Vec<usize> = (0..n).collect();
+    for faces in edge_faces.values() {
+        if faces.len() >= 2 {
+            let r0 = root(&mut parent, faces[0]);
+            for &f in &faces[1..] {
+                let rf = root(&mut parent, f);
+                parent[rf] = r0;
+            }
+        }
+    }
+    (0..n).filter(|&i| root(&mut parent, i) == i).count()
 }
 
 fn overlap(a: [[f64; 2]; 3], b: [[f64; 2]; 3]) -> bool {
@@ -474,4 +639,80 @@ fn overlap(a: [[f64; 2]; 3], b: [[f64; 2]; 3]) -> bool {
         })
     };
     !separated(a, b) && !separated(b, a)
+}
+
+/// Detect unintended flat-fill / background patches (32x32 opaque blocks with near-zero luminance
+/// variance) inside textured colour maps that otherwise contain real surface detail.
+pub fn detect_flat_fill_blocks(mesh: &Mesh) -> usize {
+    let mut bad = 0usize;
+    let mut seen = HashSet::new();
+    for mat in &mesh.materials {
+        let Some(paint) = mat.colour_picture else {
+            continue;
+        };
+        if !seen.insert(paint.picture) {
+            continue;
+        }
+        let Some(pic) = mesh.pictures.get(paint.picture as usize) else {
+            continue;
+        };
+        let [w, h] = pic.size;
+        if w < 64 || h < 64 || pic.pixels.len() < (w as usize) * (h as usize) * 4 {
+            continue;
+        }
+        let (w, h) = (w as usize, h as usize);
+        // Compute overall opaque luminance std-dev; skip intentionally uniform/solid colour maps.
+        let (mut sum, mut sum2, mut count) = (0.0f64, 0.0f64, 0usize);
+        for px in pic.pixels.chunks_exact(4) {
+            if px[3] < 245 {
+                continue;
+            }
+            let lum = 0.299 * f64::from(px[0]) + 0.587 * f64::from(px[1]) + 0.114 * f64::from(px[2]);
+            sum += lum;
+            sum2 += lum * lum;
+            count += 1;
+        }
+        if count < 1024 {
+            continue;
+        }
+        let mean = sum / count as f64;
+        let global_std = (sum2 / count as f64 - mean * mean).max(0.0).sqrt();
+        if global_std < 12.0 {
+            continue;
+        }
+        // Check each full opaque 32x32 tile inside the colour map for leaked plain fill.
+        let step = 32usize;
+        for by in (0..h.saturating_sub(step - 1)).step_by(step) {
+            for bx in (0..w.saturating_sub(step - 1)).step_by(step) {
+                let (mut bs, mut bs2, mut bc) = (0.0f64, 0.0f64, 0usize);
+                for y in by..by + step {
+                    let row = y * w;
+                    for x in bx..bx + step {
+                        let i = (row + x) * 4;
+                        if pic.pixels[i + 3] < 250 {
+                            bc = 0;
+                            break;
+                        }
+                        let lum = 0.299 * f64::from(pic.pixels[i])
+                            + 0.587 * f64::from(pic.pixels[i + 1])
+                            + 0.114 * f64::from(pic.pixels[i + 2]);
+                        bs += lum;
+                        bs2 += lum * lum;
+                        bc += 1;
+                    }
+                    if bc == 0 {
+                        break;
+                    }
+                }
+                if bc == step * step {
+                    let bm = bs / bc as f64;
+                    let bstd = (bs2 / bc as f64 - bm * bm).max(0.0).sqrt();
+                    if bstd < 2.2 {
+                        bad += 1;
+                    }
+                }
+            }
+        }
+    }
+    bad
 }

@@ -77,6 +77,7 @@ impl Format {
 pub struct ImageDesc {
     pub width: u32,
     pub height: u32,
+    pub depth: u32,
     pub format: Format,
     pub samples: u32,
 }
@@ -86,6 +87,16 @@ impl ImageDesc {
         ImageDesc {
             width,
             height,
+            depth: 1,
+            format,
+            samples: 1,
+        }
+    }
+    pub fn volume(width: u32, height: u32, depth: u32, format: Format) -> Self {
+        ImageDesc {
+            width,
+            height,
+            depth,
             format,
             samples: 1,
         }
@@ -94,12 +105,20 @@ impl ImageDesc {
         ImageDesc {
             width,
             height,
+            depth: 1,
             format,
             samples: samples.max(1),
         }
     }
+    pub fn is_3d(&self) -> bool {
+        self.depth > 1
+    }
     pub fn bytes(&self) -> u64 {
-        self.width as u64 * self.height as u64 * self.format.bytes() * self.samples.max(1) as u64
+        self.width as u64
+            * self.height as u64
+            * self.depth.max(1) as u64
+            * self.format.bytes()
+            * self.samples.max(1) as u64
     }
 }
 
@@ -422,13 +441,24 @@ impl Core {
     fn image(self: &Arc<Core>, name: &str, desc: ImageDesc) -> Result<ImageInner> {
         use vk::ImageUsageFlags as U;
         self.alive()?;
-        let max = self.limits.max_image_dimension2_d;
-        if desc.width == 0 || desc.height == 0 || desc.width > max || desc.height > max {
+        let is_3d = desc.depth > 1;
+        let max = if is_3d {
+            self.limits.max_image_dimension3_d
+        } else {
+            self.limits.max_image_dimension2_d
+        };
+        if desc.width == 0
+            || desc.height == 0
+            || desc.depth == 0
+            || desc.width > max
+            || desc.height > max
+            || desc.depth > max
+        {
             return Err(Error::new(
                 "gpu.image_size",
                 format!(
-                    "The image '{name}' would be {} x {} pixels",
-                    desc.width, desc.height
+                    "The image '{name}' would be {} x {} x {} pixels",
+                    desc.width, desc.height, desc.depth
                 ),
                 format!("Each side must be 1 to {max} pixels."),
             ));
@@ -450,6 +480,8 @@ impl Core {
             U::DEPTH_STENCIL_ATTACHMENT | U::SAMPLED
         } else if desc.samples > 1 {
             U::COLOR_ATTACHMENT | U::SAMPLED
+        } else if is_3d {
+            U::STORAGE | U::SAMPLED | U::TRANSFER_SRC | U::TRANSFER_DST
         } else {
             U::STORAGE | U::SAMPLED | U::TRANSFER_SRC | U::TRANSFER_DST | U::COLOR_ATTACHMENT
         };
@@ -460,12 +492,16 @@ impl Core {
         let what = format!("make the image '{name}'");
         unsafe {
             let ci = vk::ImageCreateInfo::default()
-                .image_type(vk::ImageType::TYPE_2D)
+                .image_type(if is_3d {
+                    vk::ImageType::TYPE_3D
+                } else {
+                    vk::ImageType::TYPE_2D
+                })
                 .format(desc.format.vk())
                 .extent(vk::Extent3D {
                     width: desc.width,
                     height: desc.height,
-                    depth: 1,
+                    depth: desc.depth,
                 })
                 .mip_levels(1)
                 .array_layers(1)
@@ -499,7 +535,11 @@ impl Core {
                 .create_image_view(
                     &vk::ImageViewCreateInfo::default()
                         .image(image)
-                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .view_type(if is_3d {
+                            vk::ImageViewType::TYPE_3D
+                        } else {
+                            vk::ImageViewType::TYPE_2D
+                        })
                         .format(desc.format.vk())
                         .subresource_range(range),
                     None,

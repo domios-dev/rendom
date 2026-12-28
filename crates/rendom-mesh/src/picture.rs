@@ -18,6 +18,28 @@ pub struct Picture {
 /// More cells than this no picture may have: 16k by 16k.
 const MOST: u64 = 1 << 28;
 
+impl Picture {
+    /// Decode a PNG or JPEG byte slice into RGBA8 pixels.
+    pub fn decode(name: impl Into<String>, data: &[u8]) -> Result<Self, Error> {
+        let name = name.into();
+        let wrong = |what: String| {
+            refused(
+                "mesh.picture",
+                format!("picture \"{name}\": {what}"),
+                "supply a valid PNG or JPEG picture",
+            )
+        };
+        let (size, pixels) = if data.starts_with(b"\x89PNG") {
+            png(data).map_err(|error| wrong(error.to_string()))?
+        } else if data.starts_with(&[0xff, 0xd8]) {
+            jpeg(data).map_err(wrong)?
+        } else {
+            return Err(wrong("it is neither PNG nor JPEG".into()));
+        };
+        Ok(Self { name, size, pixels })
+    }
+}
+
 pub(crate) fn picture(bytes: &Bytes, whole: &Whole, image: &gltf::image::Image) -> Result<Picture, Error> {
     let number = image.index();
     let (data, name) = match image.source() {

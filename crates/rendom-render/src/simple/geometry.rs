@@ -597,7 +597,34 @@ fn read_meshes(
         String,
     )> = Vec::new();
 
-    for object in scene.objects.iter().chain(scene.model_objects()) {
+    let needed_models: BTreeSet<&Name> = scene
+        .objects
+        .iter()
+        .filter(|o| !o.hidden)
+        .filter_map(|o| match &o.build {
+            Build::Copies { of, .. } => Some(of.iter()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let mut kept_hidden: BTreeSet<&str> = BTreeSet::new();
+    if let Some(fg) = &scene.film.fog_ground {
+        kept_hidden.extend(fg.names().iter().map(String::as_str));
+    }
+    for o in scene.objects.iter().filter(|o| !o.hidden) {
+        kept_hidden.extend(cloth::touched(o).into_iter().map(Name::as_str));
+    }
+    let visible_objects = scene
+        .objects
+        .iter()
+        .filter(|o| !o.hidden || kept_hidden.contains(o.name.as_str()));
+    let used_model_objects = scene
+        .models
+        .iter()
+        .filter(|(name, _)| needed_models.contains(name))
+        .flat_map(|(_, objs)| objs.iter());
+
+    for object in visible_objects.chain(used_model_objects) {
         let Build::Mesh { file, digest, ticks, .. } = &object.build else {
             continue;
         };
@@ -963,7 +990,7 @@ impl Geometry {
         };
         let (mut meshes, mut meshes_cached, mut meshes_loaded) = read_meshes(shaders, scene, cache.as_deref_mut())?;
         check_model_skeletons(scene, &meshes)?;
-        let lines = scene.objects.iter().filter(|object| matches!(object.build, Build::Copies { hang: Some(_), .. })).map(|object| {
+        let lines = scene.objects.iter().filter(|object| !object.hidden && matches!(object.build, Build::Copies { hang: Some(_), .. })).map(|object| {
             let mut matching = world.groups.iter().filter(|group| group.hanging == Some(object.id()));
             let first = matching.next().expect("a line has links").first;
             super::rope::Actor::new(shaders, scene, object, first, &meshes)
@@ -975,7 +1002,7 @@ impl Geometry {
         };
         let mut cloth_sheets = BTreeMap::new();
         let mut free_sheets = BTreeMap::new();
-        for object in &scene.objects {
+        for object in scene.objects.iter().filter(|o| !o.hidden) {
             let Some(spec) = free::setup(object).and_then(|setup| setup.free.as_ref()) else { continue };
             let Build::Mesh { digest, .. } = &object.build else { unreachable!() };
             let (sheet, drawing) = free::Free::bind(&meshes[digest], object, spec)?;
@@ -984,7 +1011,7 @@ impl Geometry {
             free_sheets.insert(object.name.clone(), (key, Arc::new(sheet)));
         }
         if scene.wind.is_some() {
-            for object in &scene.objects {
+            for object in scene.objects.iter().filter(|o| !o.hidden) {
                 let Build::Mesh { digest, cloth, cloth_setup: Some(setup), hang, .. } = &object.build else {
                     continue;
                 };
@@ -1461,6 +1488,11 @@ impl Geometry {
     /// Are any meshes present in this geometry?
     pub fn has_meshes(&self) -> bool {
         self.own.has_meshes()
+    }
+
+    /// Do any meshes carry `alphaMode: MASK` cut-out textures?
+    pub fn has_cuts(&self) -> bool {
+        self.own.has_cuts()
     }
 
     /// Do any meshes carry baked rest pattern coordinates?
@@ -1974,6 +2006,7 @@ mod tests {
                 rest_normals: vec![[0.0, 0.0, 1.0]; 3],
                 weights: vec![SkinWeight { joints: [0; 4], weights: [1.0, 0.0, 0.0, 0.0] }; 3],
                 clips: Vec::new(),
+                skin_mode: Default::default(),
             }),
             ignored: Vec::new(),
         };

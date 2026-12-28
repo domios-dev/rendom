@@ -185,6 +185,14 @@ pub const CLASSES: &[SizeClass] = &[
         is_reference: false,
     },
     SizeClass {
+        name: "air",
+        alias: None,
+        height: None,
+        side: None,
+        needs_reason: false,
+        is_reference: false,
+    },
+    SizeClass {
         name: "free",
         alias: None,
         height: None,
@@ -455,6 +463,8 @@ fn check_internal(
     // Build resting world boxes for all objects with positive finite size.
     let valid_boxes: Vec<(&Object, WorldBox, [f64; 3], [f64; 3])> = objs
         .iter()
+        // Air volumes envelop geometry and never support or collide with solids.
+        .filter(|o| o.class != "air" && !matches!(o.build, Build::Volume { .. }))
         // A simulated line is placed by its pins and history, rather than its authored box.
         .filter(|o| !matches!(o.build, Build::Copies { hang: Some(_), .. }))
         .filter(|o| !matches!(&o.build, Build::Mesh { cloth_setup: Some(setup), .. } if setup.free.is_some()))
@@ -469,7 +479,7 @@ fn check_internal(
     // 2. place.floating
     for (o, wb, lo, _hi) in &valid_boxes {
         // the air stands on nothing
-        if o.class == "stage" || matches!(o.build, Build::Points { .. }) {
+        if o.class == "stage" || o.class == "air" || matches!(o.build, Build::Points { .. } | Build::Volume { .. }) {
             continue;
         }
         if let Some(reason) = hangs.get(&o.name) {
@@ -581,8 +591,8 @@ fn check_internal(
     for i in 0..valid_boxes.len() {
         let (a, wb_a, lo_a, hi_a) = &valid_boxes[i];
         for (b, wb_b, lo_b, hi_b) in &valid_boxes[i + 1..] {
-            // Points are air: dust and snow lie around everything, also around what stands in them.
-            if [a, b].iter().any(|o| matches!(o.build, Build::Points { .. })) {
+            // Points and air volumes envelop everything, also around what stands in them.
+            if [a, b].iter().any(|o| o.class == "air" || matches!(o.build, Build::Points { .. } | Build::Volume { .. })) {
                 continue;
             }
             // Fast AABB rejection: must overlap by more than 1 cm on all 3 axes to exceed tolerance.

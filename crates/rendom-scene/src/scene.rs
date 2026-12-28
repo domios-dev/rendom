@@ -418,6 +418,38 @@ pub enum Build {
         #[serde(default, skip_serializing_if = "no_nodes")]
         operators: Graph,
     },
+    /// A 3D volume of air: mist, fog bank, cloud, smoke or steam.
+    /// Drawn through the unified froxel air grid and cloud raymarcher; never solid geometry.
+    Volume {
+        /// Outer form: `"box"`, `"sphere"`, `"slab"`, `"path"`, `"mould"`, or `"grid"`.
+        #[serde(default = "default_volume_shape")]
+        shape: String,
+        /// Optional 3D path control points in object space `[[x, y, z], ...]` for `shape: "path"`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        path: Vec<Vec3>,
+        /// Tube radius in metres for `shape: "path"`.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        radius: f32,
+        /// Optional 2D outline polygon in object XY `[[x, y], ...]` to shape a cloud or mist bank.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        outline: Vec<[f32; 2]>,
+        /// Optional `.glb`/`.gltf` model used as a 3D mould (`shape: "mould"`), relative to scene file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mould: Option<LayerFile>,
+        /// Optional 2D coverage/height/type map (`.png` or `.exr`, top-down), relative to scene file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        map: Option<LayerFile>,
+        /// Optional stored 3D density grid file (`.rvol`), relative to scene file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grid: Option<LayerFile>,
+        /// Optional seed for procedural billow/patch noise (defaults to object name hash).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seed: Option<u32>,
+    },
+}
+
+fn default_volume_shape() -> String {
+    "box".to_owned()
 }
 
 /// A layer in a file of the film: distances of words (`.rdl`, from `rendom-letters`), or numbers for a named shape.
@@ -1066,6 +1098,11 @@ impl Object {
     /// Is it a part of the film's one distance field?
     pub fn is_film_field(&self) -> bool {
         matches!(self.build, Build::Field { shape: None, .. })
+    }
+
+    /// Is it a 3D air volume (fog, cloud, smoke or steam)?
+    pub fn is_volume(&self) -> bool {
+        matches!(self.build, Build::Volume { .. })
     }
 
     /// Its full size as a body: that of the scene, but a flat sign has two sides.

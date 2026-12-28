@@ -1435,6 +1435,13 @@ fn seed_voice_and_history(film: &Path, name: &str) {
         )
         .unwrap();
     }
+    if name == "model land" {
+        std::fs::write(
+            film.join("valley.land.json"),
+            r#"{"schema":"rendom.land/1","seed":42,"size":[160,160],"grid":64,"wind_degrees":25,"focus":[{"at":[0,0],"radius":40,"cell":4}],"lod":{"min_cell":4,"max_cell":16,"tile_cells":8},"rings":[{"name":"land","radius":120,"texture_size":64}],"layers":[{"kind":"base","form":"dunes","height":14,"wavelength":60,"style":"mixed","slip_degrees":33}],"material":{"preset":"dunes"}}"#,
+        )
+        .unwrap();
+    }
     if matches!(name, "model views-in" | "model from-views") {
         let (w, h) = (320u32, 80u32);
         let mut rgb = vec![0u8; (w * h * 3) as usize];
@@ -1465,6 +1472,37 @@ fn seed_voice_and_history(film: &Path, name: &str) {
     if name == "model raking" {
         std::fs::copy(film.join("meshes/stone.glb"), film.join("painted.glb")).unwrap();
     }
+    if name.starts_with("model rig")
+        || name.starts_with("model joints")
+        || name.starts_with("model weights")
+        || name == "model bend"
+    {
+        std::fs::write(film.join("actor.glb"), minimal_rigged_retarget_glb()).unwrap();
+        std::fs::copy(film.join("meshes/stone.glb"), film.join("far.glb")).unwrap();
+    }
+    if name == "model relief" {
+        for fig in ["fig1.glb", "fig2.glb", "fig3.glb", "fig4.glb"] {
+            std::fs::copy(film.join("meshes/stone.glb"), film.join(fig)).unwrap();
+        }
+    }
+    if matches!(name, "model show" | "model change" | "model finish" | "model put") {
+        run("rendom model new stool --brief \"wooden stool\"");
+    }
+    if name == "paint recipe" {
+        let stone = include_bytes!("../../../tests/fixtures/mesh/stone.glb");
+        std::fs::write(film.join("rock.glb"), stone).unwrap();
+    }
+    if matches!(name, "paint apply" | "paint undo" | "paint layers" | "paint export-tile") {
+        run(r#"rendom paint stroke canvas.paint.json --canvas 256x256 --where "line:0.1,0.5;0.9,0.5" --brush gouache --colour vermilion"#);
+    }
+    if name == "paint cut-sheet" {
+        let mut rgb = [0u8, 255, 0].repeat(128 * 64);
+        for (x0, y) in [16usize, 80].into_iter().flat_map(|x| (16..48).map(move |y| (x, y))) {
+            rgb[3 * (y * 128 + x0)..][..96].copy_from_slice(&[90, 110, 60].repeat(32));
+        }
+        let img = Image::from_u8(Extent2D::new(128, 64).unwrap(), PixelFormat::Rgb8, ColorSpace::Srgb, rgb).unwrap();
+        rendom_output::write_png(&film.join("leaves.png"), &img, Default::default()).unwrap();
+    }
     if name == "scene cloth" {
         std::fs::create_dir_all(film.join("meshes")).unwrap();
         std::fs::write(film.join("meshes/rig.glb"), minimal_rigged_retarget_glb()).unwrap();
@@ -1481,6 +1519,34 @@ fn seed_voice_and_history(film: &Path, name: &str) {
         let glb = minimal_rigged_retarget_glb();
         std::fs::write(film.join("meshes/src.glb"), &glb).unwrap();
         std::fs::write(film.join("meshes/tgt.glb"), &glb).unwrap();
+    }
+    if name == "compose from" || name.starts_with("compose picture") {
+        // a sky, a far hill, a middle one, the near ground and one tall thing
+        let blocks: [([usize; 4], [u8; 3]); 5] = [
+            ([0, 0, 320, 180], [235, 238, 244]),
+            ([0, 110, 320, 180], [24, 26, 30]),
+            ([96, 48, 224, 114], [34, 38, 44]),
+            ([0, 84, 80, 110], [150, 154, 160]),
+            ([240, 70, 320, 110], [95, 100, 108]),
+        ];
+        let mut rgb = vec![0u8; 320 * 180 * 3];
+        for ([x0, y0, x1, y1], colour) in blocks {
+            for y in y0..y1 {
+                rgb[3 * (y * 320 + x0)..3 * (y * 320 + x1)].copy_from_slice(&colour.repeat(x1 - x0));
+            }
+        }
+        let img = Image::from_u8(Extent2D::new(320, 180).unwrap(), PixelFormat::Rgb8, ColorSpace::Srgb, rgb).unwrap();
+        rendom_output::write_png(&film.join("painting.png"), &img, Default::default()).unwrap();
+    }
+    if matches!(name, "compose picture plane" | "compose picture project" | "compose picture status" | "compose picture check") {
+        run("rendom compose picture init painting.png --out out/pic_plan --scale 100");
+    }
+    if name == "compose picture project" {
+        run("rendom compose picture plane out/pic_plan --name main --regions 3,5 --behind near --confirm");
+    }
+    if name == "retarget check" {
+        std::fs::create_dir_all(film.join("meshes")).unwrap();
+        std::fs::write(film.join("meshes/actor_walk.glb"), minimal_rigged_retarget_glb()).unwrap();
     }
     if name == "retarget joints" {
         std::fs::write(film.join("actor.glb"), minimal_rigged_retarget_glb()).unwrap();
@@ -1510,6 +1576,38 @@ fn seed_voice_and_history(film: &Path, name: &str) {
     }
     if name.starts_with("variant ") {
         run("rendom variant new alt --set still_box.yaw 30");
+    }
+    if name.starts_with("farm ") {
+        let store = film.join("farm_store");
+        std::fs::create_dir_all(store.join("state")).unwrap();
+        std::fs::create_dir_all(store.join("jobs/a")).unwrap();
+        std::fs::create_dir_all(store.join("done")).unwrap();
+        std::fs::create_dir_all(film.join("farm_dir")).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let hb = json!({
+            "name": "a", "time": now, "state": "free", "reason": "", "job": "", "done": 0,
+            "card": [8192, 2, 40], "disk_free_gb": 100.0, "farm_dir_gb": 0.1, "farm_cap_gb": 15.0,
+            "exes_cached": [], "self_exe_sha256": "0".repeat(64), "warm": true
+        });
+        std::fs::write(store.join("state/a.json"), hb.to_string()).unwrap();
+        if name == "farm first" {
+            let slip = json!({
+                "job_id": "job_1", "exe_sha256": "0".repeat(64), "args": ["doctor"],
+                "files": {}, "env": {}, "priority": 0, "submitted_at": now
+            });
+            std::fs::write(store.join("jobs/a/1000-job_1.json"), slip.to_string()).unwrap();
+        }
+        if name == "farm watch" {
+            let done = json!({
+                "job_id": "job_1", "machine": "a", "status": "done", "reason": "",
+                "exit_code": 0, "wall_s": 0.2, "gpu_ms": 10.0, "upload_s": 0.01,
+                "warm_reused": true, "new_files": 0, "files": []
+            });
+            std::fs::write(store.join("done/job_1.json"), done.to_string()).unwrap();
+        }
     }
     if name.starts_with("clock ") {
         std::fs::create_dir(film.join("takes")).unwrap();
@@ -1663,13 +1761,14 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
         }
     }
 
+    let mut failed = Vec::new();
     // 2. Non-GPU examples from `rendom guide list commands --json` that do not depend on
     // rendered output directories (pipeline commands run after `render draft` in the GPU test).
     let cmds_env = parse_envelope(&run_rendom(&["guide", "list", "commands", "--json"], None));
     for cmd in cmds_env["data"]["items"].as_array().unwrap() {
         let name = cmd["name"].as_str().unwrap();
         if cmd["example"]["needs_gpu"] == Value::Bool(true)
-            || matches!(name, "job status" | "film check" | "export clip")
+            || matches!(name, "job status" | "film check" | "export clip" | "shot paint look" | "compose choose")
         {
             continue;
         }
@@ -1690,9 +1789,12 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
             assert_eq!(out.code, 0, "{}", out.stdout);
         }
         let out = run_rendom(&arg_refs, Some(film.path()));
-        assert_eq!(out.code, 0, "help example `{line}` failed:\n{}", out.stdout);
+        if out.code != 0 {
+            failed.push(format!("`{line}`: {}", out.stdout));
+        }
         ran_count += 1;
     }
+    assert!(failed.is_empty(), "help examples failed:\n{}", failed.join("\n"));
 
     assert!(ran_count >= 10, "expected at least 10 non-GPU examples, ran {ran_count}");
 }
@@ -1795,8 +1897,8 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
                 let img = read_png(&rendered_file).expect("rendered PNG must be readable");
                 if actual["command"] == "frame" {
                     assert_eq!(actual["data"]["check"]["verdict"], "pass");
-                    assert_eq!(img.width(), 540);
-                    assert_eq!(img.height(), 960);
+                    // upright or lying, as the frame of the scene says
+                    assert_eq!([img.width().min(img.height()), img.width().max(img.height())], [540, 960]);
                 } else {
                     assert!(img.width() > 0 && img.height() > 0);
                 }
@@ -1839,8 +1941,8 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
             "scene",
             "motion",
             "keys",
-            "keep",
-            "0s at=0,0,8 ; 1.0s at=2,0,8 yaw=30",
+            "cube",
+            "0s at=1,0,0.5 ; 1.0s at=2,0,0.5 yaw=30",
             "--by",
             "setup",
         ],
@@ -1870,6 +1972,8 @@ float front_leg_r(float3 p) { return sdBox(p - float3(0.18, -0.18, -0.24), float
         "render look",
         "render final",
         "doctor",
+        "shot paint start",
+        "shot paint look",
     ];
     let mut ordered: Vec<&Value> = Vec::new();
     for want in preferred {
@@ -1889,6 +1993,14 @@ float front_leg_r(float3 p) { return sdBox(p - float3(0.18, -0.18, -0.24), float
         let line = cmd["example"]["command"].as_str().unwrap();
         let args = split_cmd(line);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        if name == "shot paint look" {
+            // Nobody has painted here: the frame itself comes back.
+            let from = pipeline_dir.path().join("paint_0f/frame.png");
+            std::fs::copy(from, pipeline_dir.path().join("painted.png")).unwrap();
+        }
+        if name.starts_with("compose picture") {
+            seed_voice_and_history(pipeline_dir.path(), name);
+        }
         let out = run_rendom(&arg_refs, Some(pipeline_dir.path()));
         let env = parse_envelope(&out);
         if name == "doctor" {
