@@ -48,10 +48,9 @@ float3 ambientProbe(LookStage st, Hit h, Skin skin, uint packed_face, uint2 cell
     bounceBasis(normal, tangent, bitangent);
     uint bayer = BOUNCE_BAYER[((cell.y & 3u) << 2u) | (cell.x & 3u)];
     float3 sky = 0.0;
-    float local = 0.0;
+    bool is_lod = false;
 #if MESHES
-    if (packed_face == LOD_RECEIVER_FACE)
-        local = min(0.02, 0.5 * frame.pixel * h.distance);
+    is_lod = (packed_face == LOD_RECEIVER_FACE);
 #endif
     const float reach = 30.0;
     const uint count = 4u;
@@ -63,6 +62,10 @@ float3 ambientProbe(LookStage st, Hit h, Skin skin, uint packed_face, uint2 cell
         float phi = TURN * (float(i) * 0.25 + (float(bayer) + 0.5) / 16.0 + float(i) / 64.0);
         float r = sqrt(r2);
         float3 way = (r * cos(phi)) * tangent + (r * sin(phi)) * bitangent + sqrt(1.0 - r2) * normal;
+        float local = 0.0;
+#if MESHES
+        local = localSelfSkip(h, way, is_lod);
+#endif
 #if TRACE_SURFACE_BOUNCE
         if (sparams.surface_bounce != 0u)
         {

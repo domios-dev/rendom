@@ -1,0 +1,115 @@
+{
+  "name": "cat",
+  "symmetry": "x",
+  "cell_m": 0.0032,
+  "ground_z": 0.0,
+  "ground_bevel_m": 0.0025,
+  "joints": [
+    { "name": "pelvis",    "parent": null,        "at": [0.000,  0.122, 0.214], "radius": 0.043, "aspect": [1.02, 0.96], "smooth_m": 0.028, "density": 1.05 },
+    { "name": "spine_mid", "parent": "pelvis",    "at": [0.000,  0.016, 0.216], "radius": 0.043, "aspect": [0.96, 1.02], "smooth_m": 0.024, "spline": true, "density": 1.15 },
+    { "name": "chest",     "parent": "spine_mid", "at": [0.000, -0.088, 0.208], "radius": 0.049, "aspect": [0.90, 1.16], "smooth_m": 0.026, "spline": true, "density": 1.10 },
+    { "name": "neck_base", "parent": "chest",     "at": [0.000, -0.140, 0.240], "radius": 0.036, "aspect": [0.94, 1.02], "smooth_m": 0.024, "spline": true, "density": 0.85 },
+    { "name": "neck_mid",  "parent": "neck_base", "at": [0.000, -0.172, 0.276], "radius": 0.031, "aspect": [0.96, 1.00], "smooth_m": 0.018, "spline": true, "density": 0.72 },
+    { "name": "head",      "parent": "neck_mid",  "at": [0.000, -0.202, 0.304], "radius": 0.040, "capsule": false, "density": 0.36 },
+    { "name": "muzzle",    "parent": "head",      "at": [0.000, -0.241, 0.291], "radius": 0.015, "capsule": false, "density": 0.25 },
+
+    { "name": "ear_base",  "parent": "head",      "at": [0.025, -0.199, 0.330], "radius": 0.018, "capsule": false, "density": 0.44, "mirror": true },
+    { "name": "ear_tip",   "parent": "ear_base",  "at": [0.049, -0.204, 0.368], "radius": 0.005, "capsule": false, "density": 0.40, "mirror": true },
+
+    { "name": "tail_1",    "parent": "pelvis",    "at": [0.000,  0.176, 0.222], "radius": 0.0200, "parent_radius": 0.024, "smooth_m": 0.022, "spline": true, "density": 0.85 },
+    { "name": "tail_2",    "parent": "tail_1",    "at": [0.000,  0.224, 0.212], "radius": 0.0182, "smooth_m": 0.002, "spline": true, "density": 0.85 },
+    { "name": "tail_3",    "parent": "tail_2",    "at": [0.000,  0.272, 0.206], "radius": 0.0164, "smooth_m": 0.002, "spline": true, "density": 0.82 },
+    { "name": "tail_4",    "parent": "tail_3",    "at": [0.000,  0.318, 0.214], "radius": 0.0146, "smooth_m": 0.002, "spline": true, "density": 0.80 },
+    { "name": "tail_5",    "parent": "tail_4",    "at": [0.000,  0.358, 0.238], "radius": 0.0128, "smooth_m": 0.002, "spline": true, "density": 0.78 },
+    { "name": "tail_6",    "parent": "tail_5",    "at": [0.000,  0.386, 0.274], "radius": 0.0108, "smooth_m": 0.002, "spline": true, "density": 0.76 },
+    { "name": "tail_tip",  "parent": "tail_6",    "at": [0.000,  0.404, 0.314], "radius": 0.0086, "smooth_m": 0.002, "spline": true, "density": 0.74 },
+
+    { "name": "scapula",   "parent": "chest",     "at": [0.025, -0.098, 0.242], "radius": 0.020, "capsule": false, "density": 0.90, "mirror": true },
+    { "name": "shoulder",  "parent": "scapula",   "at": [0.039, -0.124, 0.184], "radius": 0.024, "parent_radius": 0.022, "aspect": [0.85, 1.12], "smooth_m": 0.022, "density": 0.80, "mirror": true },
+    { "name": "elbow",     "parent": "shoulder",  "at": [0.041, -0.094, 0.124], "radius": 0.020, "parent_radius": 0.024, "aspect": [0.88, 1.08], "smooth_m": 0.012, "density": 0.72, "mirror": true },
+    { "name": "wrist",     "parent": "elbow",     "at": [0.040, -0.100, 0.040], "radius": 0.013, "parent_radius": 0.019, "smooth_m": 0.006, "density": 0.65, "mirror": true },
+    { "name": "paw_F",     "parent": "wrist",     "at": [0.040, -0.118, 0.013], "radius": 0.0155, "parent_radius": 0.0125, "smooth_m": 0.005, "density": 0.46, "mirror": true },
+
+    { "name": "hip",       "parent": "pelvis",    "at": [0.037,  0.126, 0.202], "radius": 0.028, "capsule": false, "density": 0.90, "mirror": true },
+    { "name": "knee",      "parent": "hip",       "at": [0.044,  0.080, 0.132], "radius": 0.026, "parent_radius": 0.033, "aspect": [0.82, 1.18], "smooth_m": 0.022, "density": 0.72, "mirror": true },
+    { "name": "hock",      "parent": "knee",      "at": [0.043,  0.146, 0.070], "radius": 0.0145, "parent_radius": 0.024, "aspect": [0.84, 1.14], "smooth_m": 0.008, "density": 0.65, "mirror": true },
+    { "name": "paw_B",     "parent": "hock",      "at": [0.043,  0.122, 0.013], "radius": 0.0155, "parent_radius": 0.013, "smooth_m": 0.005, "density": 0.46, "mirror": true }
+  ],
+  "volumes": [
+    { "name": "cranium",         "bone": "head",     "kind": "ellipsoid", "mode": "add",      "at": [0.000, -0.200, 0.308], "size": [0.046, 0.045, 0.040], "smooth_m": 0.018 },
+    { "name": "cheekbone",       "bone": "head",     "kind": "ellipsoid", "mode": "add",      "at": [0.029, -0.211, 0.294], "size": [0.024, 0.027, 0.022], "rotate_deg": [0, 0, -14], "smooth_m": 0.014, "mirror": true },
+    { "name": "brow_ridge",      "bone": "head",     "kind": "ellipsoid", "mode": "add",      "at": [0.018, -0.228, 0.318], "size": [0.017, 0.015, 0.0095], "rotate_deg": [10, 8, -14], "smooth_m": 0.009, "mirror": true },
+    { "name": "nose_bridge",     "bone": "muzzle",   "kind": "capsule",   "mode": "add",      "at": [0.000, -0.224, 0.309], "to": [0.000, -0.246, 0.296], "radius_a": 0.0115, "radius_b": 0.0085, "size": [0.95, 0.85, 1.0], "smooth_m": 0.008 },
+    { "name": "nose_leather",    "bone": "muzzle",   "kind": "ellipsoid", "mode": "add",      "at": [0.000, -0.250, 0.2945], "size": [0.0080, 0.0066, 0.0050], "rotate_deg": [-10, 0, 0], "smooth_m": 0.0028 },
+    { "name": "nose_tip_v",      "bone": "muzzle",   "kind": "ellipsoid", "mode": "add",      "at": [0.000, -0.2495, 0.2912], "size": [0.0042, 0.0050, 0.0036], "smooth_m": 0.0024 },
+    { "name": "nostril",         "bone": "muzzle",   "kind": "ellipsoid", "mode": "subtract", "at": [0.0042, -0.2538, 0.2935], "size": [0.0020, 0.0022, 0.0016], "rotate_deg": [0, 15, -24], "smooth_m": 0.0022, "mirror": true },
+    { "name": "whisker_pad",     "bone": "muzzle",   "kind": "ellipsoid", "mode": "add",      "at": [0.0112, -0.244, 0.2855], "size": [0.0128, 0.0125, 0.0102], "smooth_m": 0.0038, "mirror": true },
+    { "name": "chin",            "bone": "muzzle",   "kind": "ellipsoid", "mode": "add",      "at": [0.000, -0.236, 0.2775], "size": [0.0112, 0.0120, 0.0076], "smooth_m": 0.0060 },
+    { "name": "philtrum_groove", "bone": "muzzle",   "kind": "capsule",   "mode": "subtract", "at": [0.000, -0.2535, 0.2902], "to": [0.000, -0.2525, 0.2815], "radius_a": 0.0018, "radius_b": 0.0022, "size": [0.95, 1.0, 1.0], "smooth_m": 0.0024 },
+    { "name": "lip_groove",      "bone": "muzzle",   "kind": "capsule",   "mode": "subtract", "at": [0.000, -0.2520, 0.2812], "to": [0.0140, -0.2445, 0.2790], "radius_a": 0.0022, "radius_b": 0.0018, "size": [1.0, 1.0, 1.0], "smooth_m": 0.0024, "mirror": true },
+
+    { "name": "ear_shell",       "bone": "ear_base", "kind": "capsule",   "mode": "add",      "at": [0.024, -0.197, 0.326], "to": [0.049, -0.204, 0.368], "radius_a": 0.0265, "radius_b": 0.0062, "size": [1.14, 0.94, 1.0], "smooth_m": 0.010, "mirror": true },
+    { "name": "ear_front_rim",   "bone": "ear_base", "kind": "capsule",   "mode": "add",      "at": [0.022, -0.214, 0.328], "to": [0.045, -0.207, 0.364], "radius_a": 0.0105, "radius_b": 0.0045, "size": [0.95, 0.85, 1.0], "smooth_m": 0.008, "mirror": true },
+    { "name": "ear_hollow",      "bone": "ear_base", "kind": "capsule",   "mode": "subtract", "at": [0.028, -0.212, 0.333], "to": [0.047, -0.214, 0.362], "radius_a": 0.0155, "radius_b": 0.0038, "size": [0.95, 0.68, 1.0], "smooth_m": 0.005, "mirror": true },
+
+    { "name": "eye_socket",      "bone": "head",     "kind": "ellipsoid", "mode": "subtract", "at": [0.0205, -0.2355, 0.3035], "size": [0.0096, 0.0096, 0.0074], "rotate_deg": [0, 0, -18], "smooth_m": 0.0048, "mirror": true },
+
+    { "name": "neck_throat",     "bone": "neck_base","kind": "ellipsoid", "mode": "add",      "at": [0.000, -0.156, 0.250], "size": [0.032, 0.038, 0.034], "rotate_deg": [32, 0, 0], "smooth_m": 0.024 },
+    { "name": "scapula_blade",   "bone": "scapula",  "kind": "ellipsoid", "mode": "add",      "at": [0.024, -0.100, 0.236], "size": [0.022, 0.036, 0.030], "rotate_deg": [18, 0, -6], "smooth_m": 0.020, "mirror": true },
+    { "name": "back_sweep",      "bone": "spine_mid","kind": "capsule",   "mode": "add",      "at": [0.000, -0.102, 0.224], "to": [0.000, 0.128, 0.222], "radius_a": 0.038, "radius_b": 0.038, "size": [1.05, 0.86, 1.0], "smooth_m": 0.028 },
+    { "name": "ribcage",         "bone": "chest",    "kind": "ellipsoid", "mode": "add",      "at": [0.000, -0.078, 0.197], "size": [0.047, 0.072, 0.052], "rotate_deg": [-12, 0, 0], "smooth_m": 0.030 },
+    { "name": "chest_front",     "bone": "chest",    "kind": "ellipsoid", "mode": "add",      "at": [0.000, -0.126, 0.186], "size": [0.038, 0.038, 0.046], "smooth_m": 0.024 },
+    { "name": "rump_croup",      "bone": "pelvis",   "kind": "ellipsoid", "mode": "add",      "at": [0.000,  0.132, 0.214], "size": [0.046, 0.054, 0.042], "smooth_m": 0.028 },
+    { "name": "haunch",          "bone": "hip",      "kind": "ellipsoid", "mode": "add",      "at": [0.038,  0.114, 0.172], "size": [0.026, 0.052, 0.052], "rotate_deg": [-28, 0, 4], "smooth_m": 0.022, "mirror": true },
+    { "name": "thigh_front",     "bone": "knee",     "kind": "ellipsoid", "mode": "add",      "at": [0.041,  0.084, 0.142], "size": [0.022, 0.034, 0.036], "rotate_deg": [-22, 0, 0], "smooth_m": 0.020, "mirror": true },
+    { "name": "gaskin_calf",     "bone": "knee",     "kind": "capsule",   "mode": "add",      "at": [0.043,  0.088, 0.130], "to": [0.043, 0.142, 0.074], "radius_a": 0.025, "radius_b": 0.015, "size": [0.85, 1.15, 1.0], "smooth_m": 0.012, "mirror": true },
+    { "name": "belly_tuck",      "bone": "pelvis",   "kind": "ellipsoid", "mode": "subtract", "at": [0.000,  0.044, 0.128], "size": [0.034, 0.078, 0.044], "rotate_deg": [-15, 0, 0], "smooth_m": 0.026 },
+
+    { "name": "paw_pad_F",       "bone": "paw_F",    "kind": "ellipsoid", "mode": "add",      "at": [0.040, -0.123, 0.013], "size": [0.020, 0.022, 0.013], "smooth_m": 0.006, "mirror": true },
+    { "name": "toe_F_mid",       "bone": "paw_F",    "kind": "ellipsoid", "mode": "add",      "at": [0.040, -0.142, 0.009], "size": [0.0072, 0.010, 0.0085], "smooth_m": 0.0035, "mirror": true },
+    { "name": "toe_F_out",       "bone": "paw_F",    "kind": "ellipsoid", "mode": "add",      "at": [0.052, -0.137, 0.009], "size": [0.0068, 0.0095, 0.008], "smooth_m": 0.0035, "mirror": true },
+    { "name": "toe_F_in",        "bone": "paw_F",    "kind": "ellipsoid", "mode": "add",      "at": [0.028, -0.137, 0.009], "size": [0.0068, 0.0095, 0.008], "smooth_m": 0.0035, "mirror": true },
+
+    { "name": "paw_pad_B",       "bone": "paw_B",    "kind": "ellipsoid", "mode": "add",      "at": [0.043,  0.116, 0.013], "size": [0.019, 0.022, 0.013], "smooth_m": 0.006, "mirror": true },
+    { "name": "toe_B_mid",       "bone": "paw_B",    "kind": "ellipsoid", "mode": "add",      "at": [0.043,  0.097, 0.009], "size": [0.0070, 0.010, 0.0085], "smooth_m": 0.0035, "mirror": true },
+    { "name": "toe_B_out",       "bone": "paw_B",    "kind": "ellipsoid", "mode": "add",      "at": [0.054,  0.102, 0.009], "size": [0.0065, 0.0095, 0.008], "smooth_m": 0.0035, "mirror": true },
+    { "name": "toe_B_in",        "bone": "paw_B",    "kind": "ellipsoid", "mode": "add",      "at": [0.032,  0.102, 0.009], "size": [0.0065, 0.0095, 0.008], "smooth_m": 0.0035, "mirror": true },
+
+    { "name": "cheek_ruff_1",    "bone": "head",     "kind": "ellipsoid", "mode": "add",      "at": [0.045, -0.202, 0.285], "size": [0.013, 0.016, 0.009], "rotate_deg": [0, 18, -22], "smooth_m": 0.008, "mirror": true, "fur_only": true },
+    { "name": "cheek_ruff_2",    "bone": "head",     "kind": "ellipsoid", "mode": "add",      "at": [0.040, -0.199, 0.276], "size": [0.012, 0.015, 0.008], "rotate_deg": [0, 26, -18], "smooth_m": 0.007, "mirror": true, "fur_only": true },
+    { "name": "chest_fluff",     "bone": "chest",    "kind": "ellipsoid", "mode": "add",      "at": [0.000, -0.148, 0.190], "size": [0.025, 0.017, 0.026], "rotate_deg": [15, 0, 0], "smooth_m": 0.014, "fur_only": true }
+  ],
+  "eyes": [
+    {
+      "name": "eye",
+      "bone": "head",
+      "at": [0.0205, -0.2312, 0.3035],
+      "radius": 0.0102,
+      "aim": [0.22, -0.97, -0.02],
+      "iris_colour": [0.22, 0.45, 0.09],
+      "pupil_slit": 0.33,
+      "mirror": true
+    }
+  ],
+  "whiskers": [
+    { "name": "whisker_top", "bone": "muzzle", "root": [0.014, -0.243, 0.289], "tip": [0.070, -0.235, 0.293], "droop": 0.006, "radius_base": 0.00028, "radius_tip": 0.00009, "mirror": true },
+    { "name": "whisker_mid", "bone": "muzzle", "root": [0.015, -0.244, 0.285], "tip": [0.075, -0.232, 0.284], "droop": 0.009, "radius_base": 0.00028, "radius_tip": 0.00009, "mirror": true },
+    { "name": "whisker_low", "bone": "muzzle", "root": [0.014, -0.243, 0.281], "tip": [0.066, -0.233, 0.274], "droop": 0.010, "radius_base": 0.00028, "radius_tip": 0.00009, "mirror": true }
+  ],
+  "coat": {
+    "pattern": "mackerel_tabby",
+    "base_colour": [0.24, 0.145, 0.072],
+    "stripe_colour": [0.016, 0.011, 0.008],
+    "belly_colour": [0.64, 0.54, 0.42],
+    "nose_colour": [0.48, 0.20, 0.19],
+    "inner_ear_colour": [0.50, 0.27, 0.24],
+    "fur_strength": 0.90,
+    "fur_scale": 115.0
+  },
+  "motions": [
+    { "name": "idle",          "kind": "idle_breath",   "duration_s": 3.0 },
+    { "name": "sit",           "kind": "sit",           "duration_s": 4.0 },
+    { "name": "walk_in_place", "kind": "walk_in_place", "duration_s": 1.15, "stride_m": 0.19, "step_height_m": 0.034 },
+    { "name": "walk",          "kind": "walk_forward",  "duration_s": 2.30, "stride_m": 0.19, "step_height_m": 0.034 }
+  ]
+}

@@ -8,13 +8,15 @@ mod frame_store;
 mod gizmo;
 mod icons;
 mod panels;
-mod path;
+pub(in crate::commands) mod path;
 mod player;
 mod prefetch;
 mod present;
 mod range;
 mod style;
 mod timeline;
+mod together;
+mod track;
 mod window;
 
 use crate::commands::draw::{resolve_frame, resolve_quality};
@@ -30,8 +32,6 @@ use std::time::{Duration, Instant};
 
 /// Default samples per pixel for interactive window playback.
 const DEFAULT_SAMPLES: u32 = 2;
-/// How often to check files for saves during playback or pause.
-const SAVE_POLL: Duration = Duration::from_millis(35);
 /// Short sleep granularity while waiting for the next frame's presentation deadline or input.
 const FAST_NEEDS_MODELS: &str = "Fast needs models: this scene has fluid shapes";
 const WAIT_STEP: Duration = Duration::from_millis(2);
@@ -194,7 +194,7 @@ pub const COMMANDS: &[Command] = &[Command {
             when: "The playback window could not be opened.",
         },
     ],
-    next: "Space plays or pauses; arrows stop and step; C switches camera; F focuses; F11 fills the screen. Esc backs out; close with the window cross or Alt+F4. Use rendom play state, show or picture, and rendom guide play for examples.",
+    next: "Space plays or pauses; arrows stop and step; C switches camera; F focuses; F11 fills the screen; Ctrl+S saves a revision into the scene as owner; Ctrl+Z/Ctrl+Shift+Z undo/redo this session. Use rendom play state, show or picture, and rendom guide play for examples.",
     needs_gpu: true,
     run: Action::Json(run),
 }];
@@ -824,6 +824,10 @@ struct Selection {
     paused: bool,
     view: rendom_render::View,
     edits: edit::Commands,
+    live_edits: std::sync::Arc<rendom_store::LiveEdits>,
+    /// Pre-overlaid JSON snapshot produced off the window thread so drag/edit reloads do not
+    /// re-read and re-parse multi-megabyte scene files from disk.
+    overlaid_json: Option<std::sync::Arc<serde_json::Value>>,
     required_edit: Option<String>,
     pose_preview: bool,
 }
@@ -836,6 +840,8 @@ struct LiveScene {
     quality_name: String,
     has_distance: bool,
     missing_edits: Vec<String>,
+    legacy_edits_note: Option<String>,
+    camera_slots: together::ShotCameraSlots,
 }
 
 fn load_live(asked: &Asked, selection: &Selection) -> Result<LiveScene, Error> {
@@ -848,22 +854,69 @@ fn load_live(asked: &Asked, selection: &Selection) -> Result<LiveScene, Error> {
         time = Some(loaded);
         Ok(strikes)
     };
-    let (loaded, missing_edits) = if selection.edits.is_empty() {
-        (load::scene(&asked.scene, strikes)?, Vec::new())
-    } else {
-        let (source, missing) = edit::overlay(&asked.scene, &selection.edits)?;
-        if let Some(name) = &selection.required_edit {
-            if missing.contains(name) {
-                return Err(edit::refused(format!(
-                    "{name} has no editable authored pose"
-                )));
+    let (loaded, missing_edits, legacy_edits_note, camera_slots) =
+        if let Some(source) = selection.overlaid_json.as_deref() {
+            let slots = together::ShotCameraSlots::from_value(source);
+            (
+                load::scene_from_value(source, &asked.scene, strikes)?,
+                Vec::new(),
+                selection
+                    .live_edits
+                    .legacy_notice
+                    .as_ref()
+                    .map(|n| n.message.clone()),
+                slots,
+            )
+        } else if !selection.live_edits.steps.is_empty() || selection.live_edits.dirty() {
+            let outcome = together::overlay_live_edits(&asked.scene, &selection.live_edits)?;
+            if let Some(name) = &selection.required_edit {
+                if outcome.missing.contains(name) {
+                    return Err(edit::refused(format!(
+                        "{name} has no editable authored pose"
+                    )));
+                }
             }
-        }
-        (
-            load::scene_from_value(&source, &asked.scene, strikes)?,
-            missing,
-        )
-    };
+            let slots = together::ShotCameraSlots::from_value(&outcome.scene);
+            (
+                load::scene_from_value(&outcome.scene, &asked.scene, strikes)?,
+                outcome.missing,
+                outcome.legacy_notice.map(|n| n.message),
+                slots,
+            )
+        } else if selection.edits.is_empty() {
+            let loaded = load::scene(&asked.scene, strikes)?;
+            let slots = std::fs::read_to_string(&asked.scene)
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(t.trim_start_matches('\u{feff}')).ok())
+                .map(|v| together::ShotCameraSlots::from_value(&v))
+                .unwrap_or_default();
+            (
+                loaded,
+                Vec::new(),
+                selection
+                    .live_edits
+                    .legacy_notice
+                    .as_ref()
+                    .map(|n| n.message.clone()),
+                slots,
+            )
+        } else {
+            let (source, missing) = edit::overlay(&asked.scene, &selection.edits)?;
+            if let Some(name) = &selection.required_edit {
+                if missing.contains(name) {
+                    return Err(edit::refused(format!(
+                        "{name} has no editable authored pose"
+                    )));
+                }
+            }
+            let slots = together::ShotCameraSlots::from_value(&source);
+            (
+                load::scene_from_value(&source, &asked.scene, strikes)?,
+                missing,
+                None,
+                slots,
+            )
+        };
     let time = time.map_or_else(read_time, Ok)?;
     let scene = &loaded.scene;
     let has_distance =
@@ -921,6 +974,8 @@ fn load_live(asked: &Asked, selection: &Selection) -> Result<LiveScene, Error> {
         quality_name: quality_name.to_owned(),
         has_distance,
         missing_edits,
+        legacy_edits_note,
+        camera_slots,
     })
 }
 

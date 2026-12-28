@@ -5,7 +5,8 @@ use crate::names::names;
 use crate::shaders::Shaders;
 use crate::simple::geometry::upload;
 use crate::error::{of_card, refused};
-use rendom_core::{Error, PieceRest, Table, Tick};
+use rendom_core::math::{add, rotate, rotate_back, sub, turn_after};
+use rendom_core::{Error, PieceNow, PieceRest, Table, Tick};
 use rendom_geometry::{Field, with_field};
 use rendom_gpu::Kernel;
 use rendom_graph::{BufferId, Graph as Passes};
@@ -23,8 +24,16 @@ struct Object {
     first: u32,
     still: Option<Tick>,
     simulated: Option<Simulated>,
+    keyed: Option<Keyed>,
     /// The values behind the names of the film's field, if an operator asks it.
     numbers: Option<Numbers>,
+}
+
+/// What a keyframed object needs to move its pieces along its spline path each sample.
+struct Keyed {
+    object: rendom_scene::Object,
+    rest: Vec<PieceRest>,
+    kernel: Kernel,
 }
 
 /// What an object needs once its pieces are simulated: then its places are read, not calculated.
@@ -111,6 +120,19 @@ fn object(shaders: &mut Shaders, group: &Group, film: Film, air: Option<&Arc<Air
         // without its store the mover refuses every moment after `at`
         _ => None,
     };
+    let keyed = match film
+        .scene
+        .objects
+        .iter()
+        .find(|o| o.id() == group.object && !o.keys.is_empty())
+    {
+        Some(obj) => Some(Keyed {
+            object: obj.clone(),
+            rest: group.table.pieces(group.object)?,
+            kernel: shaders.kernel(&shaders.engine("stored.slang"))?,
+        }),
+        None => None,
+    };
     Ok(Object {
         kernel: shaders.kernel(&source)?,
         mover,
@@ -118,6 +140,7 @@ fn object(shaders: &mut Shaders, group: &Group, film: Film, air: Option<&Arc<Air
         first: group.first,
         still: group.still,
         simulated,
+        keyed,
         numbers,
     })
 }
@@ -156,6 +179,55 @@ impl Mover for Object {
                 self.mover.pass_in_field(passes, &self.kernel, &to, strikes, tick, 0..self.mover.rows(), field)
             }
         };
+        if let Some(keyed) = &self.keyed {
+            if !values.is_empty() {
+                move_rows(passes, true)?;
+            }
+            if let Some(pose) = rendom_scene::object_pose_at(&keyed.object, strikes, tick)? {
+                let rest_at = keyed.object.at;
+                let rest_turn = keyed.object.turn();
+                let new_turn =
+                    rendom_scene::turn_from_angles(pose.yaw, pose.pitch, pose.roll);
+                let rest_turn_inv = [-rest_turn[0], -rest_turn[1], -rest_turn[2], rest_turn[3]];
+                let delta_turn = turn_after(new_turn, rest_turn_inv);
+                let now: Vec<PieceNow> = keyed
+                    .rest
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, piece)| {
+                        let local = rotate_back(rest_turn, sub(piece.rest_place, rest_at));
+                        let scaled = [
+                            local[0] * pose.scale[0],
+                            local[1] * pose.scale[1],
+                            local[2] * pose.scale[2],
+                        ];
+                        PieceNow {
+                            place: add(pose.pos, rotate(new_turn, scaled)),
+                            row: self.first + idx as u32,
+                            turn: turn_after(delta_turn, piece.rest_turn),
+                            size: [
+                                piece.full_size[0] * pose.scale[0],
+                                piece.full_size[1] * pose.scale[1],
+                                piece.full_size[2] * pose.scale[2],
+                            ],
+                            at_rest: 0,
+                        }
+                    })
+                    .collect();
+                let from = upload(passes, "keyed pieces", &now);
+                let params = Params {
+                    first: self.first,
+                    count: now.len() as u32,
+                };
+                passes
+                    .pass("read stored", &keyed.kernel)
+                    .constants("params", &params)
+                    .read("from", from)
+                    .update("now", pieces.now)
+                    .threads([params.count, 1, 1]);
+                return Ok(());
+            }
+        }
         if let Some(own) = self.simulated.as_ref().filter(|own| tick > own.at) {
             // a stone that glows goes on cooling while it falls
             if !values.is_empty() {

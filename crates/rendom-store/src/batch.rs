@@ -15,12 +15,13 @@ struct Token {
     quoted: bool,
 }
 
-/// Decode the named scene commands in a play edits sidecar.
+/// Decode the named scene commands in a play edits sidecar (`rendom.edits/1` or `rendom.edits/2`).
 pub fn sidecar_commands(text: &str) -> Result<Option<Vec<String>>, StoreError> {
     let Ok(value) = serde_json::from_str::<Value>(text) else {
         return Ok(None);
     };
-    if value.get("schema").and_then(Value::as_str) != Some("rendom.edits/1") {
+    let schema = value.get("schema").and_then(Value::as_str);
+    if !matches!(schema, Some("rendom.edits/1" | "rendom.edits/2")) {
         return Ok(None);
     }
     let commands = value.get("commands").and_then(Value::as_array).ok_or_else(|| {

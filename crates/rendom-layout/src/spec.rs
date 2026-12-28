@@ -236,6 +236,9 @@ pub struct LayoutObject {
     /// When `true`, the object stays in the scene and layout relations but is omitted from rendering.
     #[serde(default, skip_serializing_if = "is_false")]
     pub hidden: bool,
+    /// Keyframes moving this object over film time (smooth spline by default; corner per key).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<rendom_scene::ObjectKey>,
     /// What the object is made of.
     #[serde(default)]
     pub build: Build,

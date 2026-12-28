@@ -1,19 +1,31 @@
 # Models
 
-Every hard edge needs a bevel in the form, as a strip on the mesh, or in the normal map. Razor edges catch no light and look like plastic. Start with 3–6 mm for furniture, 2–4 mm for planed boards, 8–20 mm for cut stone and 0.5–2 mm for metal. Vary width on worn stone. Under about one pixel, use a normal map or omit the bevel for that shot.
+Choose the starting way by **form**, and always finish hero models in the workshop. No generator reaches a finished near-camera prop on its own (blind tests cap raw outputs at 5 to 7 out of 10 near by): every way ends with checking, unwrapping, maps, and hand fixes.
 
-Bake solid distance forms once. Keep the heavy mesh as a source of detail. Use a light copy for repeated props and distant silhouettes. Keep more triangles for close, thin or sharply edged pieces.
+## Which way to start
 
-1. Bake at a cell size that resolves the narrowest wall. Keep the heavy result.
-2. Light accepts a triangle budget or absolute simplifier error in millimetres. Inspect the wire and the sampled six-view silhouette error at its reported pixel size. A crease, a border or a failed topology check can prevent the requested reduction. For closed axis-aligned boards or masonry, try `--planar --error MM` and inspect the resulting wire.
-3. Unwrap packs a single square atlas. Open the layout and check the coverage, overlap and average texels per metre at the chosen size.
-4. Maps transfers the nearest heavy surface in the same coordinates. It writes colour, tangent-space normal, height, ambient occlusion, position, material ID and roughness/metallic PNGs. The GLB carries the material maps.
-5. Paint the colour atlas without moving its islands. Alternatively, paint the six fixed orthographic views. Keep their framing and alpha. Pass each painted view by name. Depth hides covered surfaces and the projection favours the most face-on view.
-6. Add the finished GLB to the scene and inspect it in Fast and Final under the intended lights. The imported material applies base colour, normal and roughness. The engine traces its own occlusion.
+1. **Straight, bevelled, or turned form** (furniture, machined props, columns) -> **Parts** (`rendom model make`), then `rendom model paint` for a near surface. Plain painted furniture reaches near quality directly; edits take under a second.
+2. **Carved, creased, organic, weathered, or living form** (boots, busts, stones, fallen wood) -> **Pictures** (generate a raw mesh outside the engine, then `rendom model clean`, `rendom model unwrap`, `rendom model maps`, `rendom model paint`). Record the external tool and its licence beside the model.
+3. **Carved bas-relief & ornamental leaves** -> **1 front picture + normals**: `rendom model relief --from-normal` beats posed-body relief by eye (33 s vs 1.3 s); one picture-driven `leaf` repeated in a ring beats full-capital reconstruction.
+4. **Living thing that moves** (people, animals) -> **Mixed**: pictures for form and coat, joined to a skeleton file for bones, separate eyes, and motion (`rendom model body --mesh`).
+5. **Branching or strewn plants** (trees, ferns, moss, grass, ivy) -> **Procedural structure + one botanical sheet**: code for trunk, branches, or hugging cushions, plus one flat-lit chroma-key sheet cut cleanly with X-flipped normals, translucency, and matching bark, copied onto branch tips or hollows.
+6. **Ground and mountains** -> **Procedural** for dunes and basalt; **public-domain elevation data (DEM)** for real mountains, with near rock meshes from pictures copied into the walls (`rendom scene mesh add`).
+7. **Air, fog, smoke, water surface, melting forms** -> **Live shader function** (`rendom guide shaders`). Every solid thing is a **baked mesh** (`rendom bake form`). Formula baked once loses near the camera and resists proportion edits; keep it for rough drafts only.
+
+**What this rule does not promise:** near the camera, no single step yields a hero model. Expect to repair silhouette kinks, open seams, flat atlas fill, ground contact, and close-up texture detail in the workshop.
+
+## Workshop steps
+
+Every hard edge needs a bevel in the form, as a strip on the mesh, or in the normal map (3–6 mm furniture, 2–4 mm boards, 8–20 mm cut stone, 0.5–2 mm metal; under one pixel use a normal map).
+
+1. **Build or bake the heavy source.** Keep it as the reference surface.
+2. **Simplify** with `rendom model light` to a triangle budget or millimetre error; inspect the wire and six-view silhouette error. For closed boards or masonry, try `--planar --error MM`.
+3. **Unwrap** with `rendom model unwrap` into one square atlas; check coverage, overlap, and texels per metre with `rendom model check`.
+4. **Transfer maps** with `rendom model maps` (colour, tangent-space normal, height, AO, roughness/metallic).
+5. **Paint** with `rendom model paint` via `--atlas` (grain follows each chart's long axis) or orthographic `--view` renders from `rendom model views --cameras 8` (`--min-iou 0.97 --warp --delight`; see `docs/model-from-pictures.md`).
+6. **Place and check** with `rendom scene mesh add` and inspect in Fast and Final under the shot light.
 
 ## Copyable example
-
-This example uses the transferred colour atlas as input to paint. Substitute artwork using the same atlas layout.
 
 ```sh
 rendom bake form rock --box "-1,-1,-1,1,1,1" --cell 0.025 --keep 0 --out heavy.glb
@@ -30,20 +42,11 @@ rendom frame --at 0f --quality final --out final.png
 rendom render fast --range 0f..1f --out fast
 ```
 
-Each round updates `light.model.json` and archives its predecessor. Use `rendom model restore light.model.json 1 --out earlier.glb` to retrieve it. Blue in the error picture means less surface displacement; red means more.
-
-For views, run `rendom model views baked.glb --out views --size 768 --cameras 8`, paint the images, then run `rendom model paint baked.glb --view front=front.png --view right=right.png --size 1024 --maps maps --min-iou 0.97 --warp --delight --out painted.glb`. Add more views for undercuts, hidden faces and backs. Remaining patches use smooth diffusion hole fill within the atlas. See `docs/model-from-pictures.md` for the full turnaround-to-model-and-maps recipe (`views-in`, `from-views`, `clean`, `paint`, `raking`).
-
-## Write a form that bakes well
-
-Export helpers with `rendom model library --out model-forms.slang`. Include that file beside your own Slang source. Board, round post, turned leg and stone helpers take metres. Give wood grain to the colour function. A rounded union gives a fillet, a chamfered union gives a straight face. Overlap joints enough to sample both sides, choose a cell smaller than a bevel you want to keep, and reserve finer detail for maps.
-
-Use `rendom model maps uv.glb --function NAME=FILE.slang --origin X,Y,Z --out baked.glb --maps maps` for direct formula sampling on the GPU. Use the `at` coordinates from the standalone bake. Optional `--colour-function` and `--pattern-function` take a function name in the same source with a float3 result. Height is a signed distance along the light mesh normal, encoded as 16-bit grayscale. `maps.json` records the range in metres. The renderer currently uses tangent-space normals for relief. Height is available as an export.
-
-Use `rendom model check light.glb --quality-picture angles.png` to see stars and sliver fans in yellow and small angles in red. Instant Meshes left open edges in the three comparison meshes. Inspect the result of `--bevel 4mm` or `--bevel worn` on a closed, unpainted model. These options work on convex razor edges and can reduce width near a short edge. Use `--sharp` when a razor edge is intentional.
+Each `model light` round updates `light.model.json` and archives the previous mesh (`rendom model restore light.model.json 1 --out earlier.glb`). For custom Slang forms, export helpers with `rendom model library --out model-forms.slang`, or sample a formula directly onto a light mesh with `rendom model maps uv.glb --function NAME=FILE.slang --origin X,Y,Z`. Check stars and slivers with `rendom model check light.glb --quality-picture angles.png`; soften convex razor edges with `--bevel 4mm` or `--bevel worn` (or keep them with `--sharp`). See `docs/models-which-way.md` for the full measured comparison table.
 
 ## Usual mistakes
 
-- Thin walls disappear or shells touch. Check the heavy mesh first and rebake with smaller cells or separate the source forms.
-- Detail lands on the wrong side of a thin wall. Inspect the transfer distance and the normal map, then raise the light mesh budget where needed.
-- Painted shadows fight the scene light. Paint surface colour and keep lighting in the scene.
+- **Trusting a raw generated mesh near the camera:** raw neural meshes carry pinched joints, non-manifold slits, and melted small details. Clean, check, unwrap, and repair before hero framing.
+- **Plain fill or background leaking into a tiled bark or wood swatch:** crop strictly inside the opaque specimen mask, tile by crossfade (not mirror symmetry), and reject any flat-variance block.
+- **Painted shadows fighting scene light:** keep colour maps flat and shadowless; let the renderer trace shadows and occlusion.
+- **Thin walls vanishing or detail bleeding through:** raise cell resolution when baking, or raise the light mesh budget near thin collars and rims.
