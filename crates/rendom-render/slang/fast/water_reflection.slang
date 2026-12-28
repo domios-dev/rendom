@@ -214,8 +214,9 @@ float3 reflected_surface(LookStage st, WaterReflectionHit hit, float3 place, flo
     float3 n = dot(direction, hit.normal) > 0.0 ? -hit.normal : hit.normal;
     float3 light = sky_light(st.sky, n) + st.sky.fill + moon_glow(st.moon, n);
     light += far_light(st.key, place) * saturate(dot(n, way_of(st.key))) / PI;
-    float facing_rim = saturate(dot(n, way_of(st.rim)));
-    float3 rim = far_light(st.rim, place);
+    bool screen_only_rim = st.rim.screen_width > 0.0 && st.rim.screen_marked >= 0.5;
+    float facing_rim = screen_only_rim ? 0.0 : saturate(dot(n, way_of(st.rim)));
+    float3 rim = screen_only_rim ? float3(0.0) : far_light(st.rim, place);
     light += rim * facing_rim / PI;
     float side = 1.0 - saturate(dot(n, -direction));
     float drawn = st.rim.draw * smoothstep(1.0 - st.rim.draw_wide, 1.0, side) * saturate(3.0 * facing_rim);

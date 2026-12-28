@@ -258,7 +258,8 @@ Shaft shaft_of(LookStage s, float3 from, float3 way, float limit, float u, float
     float3 p = from + way * t;
     float banks = f.bands > 0.0 && p.z > f.band_low && p.z < f.band_high ? BANDS_MEAN * f.bands : 0.0;
     float thick = fog_layer(f, p.z) + banks, body = thick / max(thick + f.haze, 1e-9);
-    float3 lights[3] = { fog_far(f, s.key, p, way, body), fog_far(f, s.rim, p, way, body), moon_glow(s.moon, way) * f.glow };
+    bool rim_in_fog = !(s.rim.screen_width > 0.0 && s.rim.screen_marked >= 0.5);
+    float3 lights[3] = { fog_far(f, s.key, p, way, body), rim_in_fog ? fog_far(f, s.rim, p, way, body) : float3(0.0), moon_glow(s.moon, way) * f.glow };
     float b0 = brightness(lights[0]), b1 = brightness(lights[1]), b2 = brightness(lights[2]), sum = b0 + b1 + b2;
     if (sum <= 0.0) return o;
     pick *= sum;
@@ -281,14 +282,16 @@ float3 fog_shows(LookStage s, float3 p, float3 way, float body)
 {
     float3 c = s.fog.colour + (sky_glow(s.sky, way) + moon_glow(s.moon, way)) * s.fog.glow;
     c += far_light(s.key, p) * (0.25 * body * s.fog.key * fog_phase(s.fog, dot(way, way_of(s.key))));
-    c += far_light(s.rim, p) * (0.25 * body * s.fog.key * fog_phase(s.fog, dot(way, way_of(s.rim))));
+    if (!(s.rim.screen_width > 0.0 && s.rim.screen_marked >= 0.5))
+        c += far_light(s.rim, p) * (0.25 * body * s.fog.key * fog_phase(s.fog, dot(way, way_of(s.rim))));
     return c;
 }
 
 // Of that, what comes from key, rim and moon, and is missing behind things.
 float3 fog_shines(LookStage s, float3 p, float3 way, float body)
 {
-    return moon_glow(s.moon, way) * s.fog.glow + fog_far(s.fog, s.key, p, way, body) + fog_far(s.fog, s.rim, p, way, body);
+    float3 rim = (s.rim.screen_width > 0.0 && s.rim.screen_marked >= 0.5) ? float3(0.0) : fog_far(s.fog, s.rim, p, way, body);
+    return moon_glow(s.moon, way) * s.fog.glow + fog_far(s.fog, s.key, p, way, body) + rim;
 }
 
 // Closed-form analytical homogeneous fog fallback for orphaned thin foreground silhouettes (zero loops, zero halo bleed).

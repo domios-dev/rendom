@@ -3,11 +3,11 @@
 #define RENDOM_SCREEN_RIM
 #include "named.slang"
 
-float3 screenRim(Far rim, Hit h, uint2 pixel, StructuredBuffer<Hit> image_hits)
+float3 screenRim(Far rim, Hit h, uint2 pixel, StructuredBuffer<Hit> image_hits, uint surface_flags)
 {
     Named receiver;
     if (frame.objects == 0 || !find(h.object, receiver) || receiver.mesh == 0) return float3(0.0);
-    if (rim.screen_marked >= 0.5 && (receiver.mesh & 2u) == 0) return float3(0.0);
+    if (rim.screen_marked >= 0.5 && (surface_flags & RIM_MARKED) == 0u) return float3(0.0);
     float3 way = way_of(rim);
     if (rim.screen_aim > 0.0)
     {

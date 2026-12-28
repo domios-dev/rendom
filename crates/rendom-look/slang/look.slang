@@ -112,7 +112,7 @@ static const uint PLAIN = 0, STONE = 1, WATER = 2, PANE = 3, METAL = 4;       //
 #ifndef SHAPES
 #define SHAPES 1
 #endif
-static const uint RUNS = 2, FAST_WATER = 4, DIM_AT = 8;    // from this bit on, 8 bits: how much less it mirrors than it should
+static const uint RUNS = 2, FAST_WATER = 4, RIM_MARKED = 8, DIM_AT = 8;    // bits 0..3 flags; bits 8..15: how much less it mirrors than it should
 // Smoother than this a surface is a mirror, and shows what light does not notice. Its light is not kept where there is
 // such a thing, because the memory knows nothing of it.
 static const float A_MIRROR = 0.15;

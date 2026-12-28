@@ -337,8 +337,7 @@ fn limb(
 
 #[derive(Clone, Copy)]
 struct Plant {
-    start: usize,
-    end: usize,
+    id: usize,
     anchor: V3,
 }
 
@@ -396,6 +395,7 @@ fn legs(
                     <= f64::from(DEFAULT_PLANT_HEIGHT)
             };
             let mut start = 0;
+            let mut next_id = 0usize;
             while start + 1 < plants.len() {
                 let mut end = start;
                 while end + 1 < plants.len()
@@ -414,7 +414,8 @@ fn legs(
                     let center = (start + end) / 2;
                     let mid = point(center);
                     let anchor = v_scale([mid[0], mid[1], ground(start)], person.scale.recip());
-                    plants[start..=end].fill(Some(Plant { start, end, anchor }));
+                    plants[start..=end].fill(Some(Plant { id: next_id, anchor }));
+                    next_id += 1;
                 }
                 start = end + 1;
             }
@@ -438,6 +439,64 @@ fn sole_height(leg: &Leg, ankle: &Mat4d, turn: Q4) -> f64 {
         .map(|&p| q_rot(turn, ankle_offset(ankle, p))[2])
         .min_by(f64::total_cmp)
         .expect("at least one sole point")
+}
+
+/// Stabilize a two-bone bend pole across frames in the parent bone's frame when nearly straight.
+/// Frame 0 has no prior pole and matches the raw bend plane identically.
+fn stable_pole(
+    start: V3,
+    mid: V3,
+    end: V3,
+    parent_rot: Q4,
+    dt: f64,
+    prev_local: &mut Option<V3>,
+) -> Option<V3> {
+    let chord = v_sub(end, start);
+    let chord_len = v_len(chord);
+    if chord_len < 1e-6 {
+        return Some(mid);
+    }
+    let chord_dir = v_scale(chord, 1.0 / chord_len);
+    let v_sm = v_sub(mid, start);
+    let l_sm = v_len(v_sm);
+    let perp = projected(chord_dir, v_sm);
+    let perp_len = v_len(perp);
+    let sin_bend = if l_sm > 1e-6 {
+        (perp_len / l_sm).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let obs_dir = if perp_len > 1e-6 {
+        Some(v_scale(perp, 1.0 / perp_len))
+    } else {
+        None
+    };
+    let prev_dir = prev_local.and_then(|p| v_norm(projected(chord_dir, q_rot(parent_rot, p))));
+    let dir = match (obs_dir, prev_dir) {
+        (Some(obs), Some(prev_d)) if dt > 0.0 => {
+            let cos_a = v_dot(prev_d, obs).clamp(-1.0, 1.0);
+            let ang = cos_a.acos();
+            let blend = super::smooth_unit((sin_bend / 0.45).clamp(0.0, 1.0));
+            let max_step = (3.0 + 11.0 * blend) * dt;
+            if ang <= max_step || ang < 1e-6 {
+                obs
+            } else if ang > std::f64::consts::PI - 1e-4 {
+                prev_d
+            } else {
+                let t = (max_step / ang).clamp(0.0, 1.0);
+                let sin_a = ang.sin();
+                let a = ((1.0 - t) * ang).sin() / sin_a;
+                let b = (t * ang).sin() / sin_a;
+                v_norm(v_add(v_scale(prev_d, a), v_scale(obs, b))).unwrap_or(prev_d)
+            }
+        }
+        (Some(obs), _) => obs,
+        (None, Some(prev_d)) => prev_d,
+        (None, None) => return Some(mid),
+    };
+    *prev_local = Some(q_rot(q_inv(parent_rot), dir));
+    let mid_chord = v_add(start, v_scale(chord, 0.5));
+    Some(v_add(mid_chord, v_scale(dir, 0.5)))
 }
 
 /// Bake in the source time domain. Original sample instants are retained even when a bake rate is supplied.
@@ -511,21 +570,15 @@ pub fn bake(
         .map(|chain| limb(table, chain, target, &binding))
         .collect::<Result<Vec<_>, _>>()?;
     let times = &table.times;
-    let mut translations = vec![Vec::with_capacity(times.len()); rest.len()];
-    let mut rotations = vec![Vec::with_capacity(times.len()); rest.len()];
-    let mut metrics = JointMetrics {
-        frames: times.len(),
-        mapped_joints: binding.by_bone.iter().flatten().count(),
-        mean_joint_error_mm: 0.0,
-        max_joint_error_mm: 0.0,
-        planted_samples: 0,
-        max_foot_slide_mm: 0.0,
-        max_ground_error_mm: 0.0,
-        jump_frames: Vec::new(),
-    };
-    let mm = person.scale * 1000.0;
-    let mut previous_residual = vec![[0.0; 3]; rest.len()];
-    let mut previous_sole = vec![None; legs.len()];
+    let n_frames = times.len();
+
+    // First pass: FK pose for every frame and planted-frame ankle correction offsets.
+    // Holding full contact lock across [plant.start..=plant.end] and easing the correction
+    // offset in swing (before touchdown and after liftoff) eliminates contact-edge snaps
+    // without letting planted feet slide.
+    let mut fk_frames = Vec::with_capacity(n_frames);
+    let mut plant_deltas = vec![vec![None::<V3>; n_frames]; legs.len()];
+    let mut plant_support = vec![vec![None::<Q4>; n_frames]; legs.len()];
     for (frame, row) in person.positions.iter().enumerate() {
         let points: Vec<_> = row
             .iter()
@@ -562,7 +615,75 @@ pub fn bake(
                 q_mul(delta, rest_rot),
             );
         }
+        for (i, leg) in legs.iter().enumerate() {
+            let Some(plant) = leg.plants[frame] else {
+                continue;
+            };
+            let e = leg.limb.bones[2] as usize;
+            let fk_rotation = world_rot(&worlds[e]);
+            let observed = points[leg.limb.source[2]];
+            let support_rotation = if leg.ball_local.is_some() {
+                fk_rotation
+            } else {
+                level_foot_rotation(fk_rotation, world_rot(&rest[e]))
+            };
+            let to_support = q_mul(support_rotation, q_inv(fk_rotation));
+            let sole = sole_height(leg, &worlds[e], to_support);
+            let ball = leg
+                .ball_local
+                .map_or([0.0; 3], |p| ankle_offset(&worlds[e], p));
+            let desired = v_sub(plant.anchor, [ball[0], ball[1], sole]);
+            plant_deltas[i][frame] = Some(v_sub(desired, observed));
+            plant_support[i][frame] = Some(support_rotation);
+        }
+        fk_frames.push((points, locals, worlds));
+    }
 
+    // Precompute previous and next planted frame index for each swing frame.
+    let mut prev_planted = vec![vec![None::<usize>; n_frames]; legs.len()];
+    let mut next_planted = vec![vec![None::<usize>; n_frames]; legs.len()];
+    for (i, leg) in legs.iter().enumerate() {
+        let mut last = None;
+        for f in 0..n_frames {
+            if leg.plants[f].is_some() {
+                last = Some(f);
+            }
+            prev_planted[i][f] = last;
+        }
+        let mut next = None;
+        for f in (0..n_frames).rev() {
+            if leg.plants[f].is_some() {
+                next = Some(f);
+            }
+            next_planted[i][f] = next;
+        }
+    }
+
+    let mut translations = vec![Vec::with_capacity(n_frames); rest.len()];
+    let mut rotations = vec![Vec::with_capacity(n_frames); rest.len()];
+    let mut metrics = JointMetrics {
+        frames: n_frames,
+        mapped_joints: binding.by_bone.iter().flatten().count(),
+        mean_joint_error_mm: 0.0,
+        max_joint_error_mm: 0.0,
+        planted_samples: 0,
+        max_foot_slide_mm: 0.0,
+        max_ground_error_mm: 0.0,
+        jump_frames: Vec::new(),
+    };
+    let mm = person.scale * 1000.0;
+    let fade = 0.095_f32;
+    let mut previous_residual = vec![[0.0; 3]; rest.len()];
+    let mut previous_sole: Vec<Option<(usize, V3)>> = vec![None; legs.len()];
+    let mut limb_poles = vec![None::<V3>; limbs.len()];
+    let mut prev_pelvis_drop = 0.0_f64;
+
+    for (frame, (points, mut locals, mut worlds)) in fk_frames.into_iter().enumerate() {
+        let dt = if frame > 0 {
+            f64::from((times[frame] - times[frame - 1]).max(0.0))
+        } else {
+            0.0
+        };
         let mut goals = Vec::with_capacity(legs.len());
         let mut pelvis_drop: f64 = 0.0;
         for (i, leg) in legs.iter().enumerate() {
@@ -570,57 +691,77 @@ pub fn bake(
             let ankle = pos_of(&worlds[e]);
             let fk_rotation = world_rot(&worlds[e]);
             let observed = points[leg.limb.source[2]];
-            let Some(plant) = leg.plants[frame] else {
-                goals.push((i, observed, fk_rotation, 0.0));
-                continue;
-            };
-            // A planted toe may still carry a heel lift or a turn around the ball.
-            let support_rotation = if leg.ball_local.is_some() {
-                fk_rotation
+            let (goal, rotation, pelvis_weight, locked) = if let Some(delta) = plant_deltas[i][frame] {
+                let support_rotation = plant_support[i][frame].unwrap_or(fk_rotation);
+                (v_add(observed, delta), support_rotation, 1.0, true)
             } else {
-                level_foot_rotation(fk_rotation, world_rot(&rest[e]))
+                let prev_f = prev_planted[i][frame];
+                let next_f = next_planted[i][frame];
+                let gap = match (prev_f, next_f) {
+                    (Some(pf), Some(nf)) => (times[nf] - times[pf]).max(1e-6),
+                    _ => f32::INFINITY,
+                };
+                let span = fade.min(gap);
+                let w_prev = prev_f.map_or(0.0, |pf| {
+                    super::smooth_unit(
+                        (1.0 - f64::from((times[frame] - times[pf]) / span)).clamp(0.0, 1.0),
+                    )
+                });
+                let w_next = next_f.map_or(0.0, |nf| {
+                    super::smooth_unit(
+                        (1.0 - f64::from((times[nf] - times[frame]) / span)).clamp(0.0, 1.0),
+                    )
+                });
+                let mut delta = [0.0; 3];
+                if let Some(pf) = prev_f {
+                    if w_prev > 0.0 {
+                        delta = v_add(delta, v_scale(plant_deltas[i][pf].unwrap(), w_prev));
+                    }
+                }
+                if let Some(nf) = next_f {
+                    if w_next > 0.0 {
+                        delta = v_add(delta, v_scale(plant_deltas[i][nf].unwrap(), w_next));
+                    }
+                }
+                let ease_w = (w_prev + w_next).clamp(0.0, 1.0);
+                let support_rotation = if leg.ball_local.is_some() {
+                    fk_rotation
+                } else {
+                    q_slerp(
+                        fk_rotation,
+                        level_foot_rotation(fk_rotation, world_rot(&rest[e])),
+                        ease_w,
+                    )
+                };
+                (v_add(observed, delta), support_rotation, ease_w, false)
             };
-            let enter = if plant.start == 0 {
-                f32::INFINITY
-            } else {
-                times[frame] - times[plant.start]
-            };
-            let exit = if plant.end == times.len() - 1 {
-                f32::INFINITY
-            } else {
-                times[plant.end] - times[frame]
-            };
-            let weight = super::smooth_unit((f64::from(enter.min(exit)) / 0.055).clamp(0.0, 1.0));
-            let to_support = q_mul(support_rotation, q_inv(fk_rotation));
-            let sole = sole_height(leg, &worlds[e], to_support);
-            let ball = leg
-                .ball_local
-                .map_or([0.0; 3], |p| ankle_offset(&worlds[e], p));
-            let desired = v_sub(plant.anchor, [ball[0], ball[1], sole]);
-            let goal = v_add(observed, v_scale(v_sub(desired, observed), weight));
-            let hip = pos_of(&worlds[a]);
-            let lengths =
-                v_len(v_sub(hip, pos_of(&worlds[b]))) + v_len(v_sub(pos_of(&worlds[b]), ankle));
-            let reach = lengths * 0.997;
-            let diff = v_sub(hip, goal);
-            pelvis_drop = pelvis_drop.max(
-                weight
-                    * (diff[2]
-                        - (reach * reach - diff[0] * diff[0] - diff[1] * diff[1])
-                            .max(0.0)
-                            .sqrt())
-                    .max(0.0),
-            );
-            goals.push((
-                i,
-                goal,
-                q_slerp(fk_rotation, support_rotation, weight),
-                weight,
-            ));
+            if pelvis_weight > 0.0 {
+                let hip = pos_of(&worlds[a]);
+                let lengths = v_len(v_sub(hip, pos_of(&worlds[b])))
+                    + v_len(v_sub(pos_of(&worlds[b]), ankle));
+                let reach = lengths * 0.997;
+                let diff = v_sub(hip, goal);
+                pelvis_drop = pelvis_drop.max(
+                    pelvis_weight
+                        * (diff[2]
+                            - (reach * reach - diff[0] * diff[0] - diff[1] * diff[1])
+                                .max(0.0)
+                                .sqrt())
+                        .max(0.0),
+                );
+            }
+            goals.push((i, goal, rotation, locked));
         }
-        if pelvis_drop > 0.0 {
+        let raw_drop = pelvis_drop.min(0.12 / person.scale);
+        let smooth_drop = if frame > 0 {
+            raw_drop.max((prev_pelvis_drop - (0.55 / person.scale) * dt).max(0.0))
+        } else {
+            raw_drop
+        };
+        prev_pelvis_drop = smooth_drop;
+        if smooth_drop > 0.0 {
             let mut pelvis = pos_of(&worlds[root]);
-            pelvis[2] -= pelvis_drop.min(0.12 / person.scale);
+            pelvis[2] -= smooth_drop;
             let rotation = world_rot(&worlds[root]);
             set_node_world_tr(
                 target,
@@ -631,19 +772,30 @@ pub fn bake(
                 rotation,
             );
         }
-        for limb in &limbs {
+        for (idx, limb) in limbs.iter().enumerate() {
+            let parent_rot = target.nodes[limb.bones[0] as usize]
+                .parent
+                .map_or([0.0, 0.0, 0.0, 1.0], |p| world_rot(&worlds[p as usize]));
+            let pole = stable_pole(
+                points[limb.source[0]],
+                points[limb.source[1]],
+                points[limb.source[2]],
+                parent_rot,
+                dt,
+                &mut limb_poles[idx],
+            );
             solve_two_bone_with_reach(
                 &target.nodes,
                 &mut locals,
                 &mut worlds,
                 &limb.bones,
                 points[limb.source[2]],
-                Some(points[limb.source[1]]),
+                pole,
                 1.0,
                 0.999,
             );
         }
-        for (i, goal, rotation, weight) in goals {
+        for (i, goal, rotation, locked) in goals {
             let leg = &legs[i];
             let ankle = leg.limb.bones[2] as usize;
             solve_two_bone_with_reach(
@@ -657,23 +809,25 @@ pub fn bake(
                 0.997,
             );
             set_node_world_tr(target, &mut locals, &mut worlds, ankle, None, rotation);
-            if weight >= 1.0 {
+            if locked {
+                let plant = leg.plants[frame].expect("planted foot goal");
                 let ankle_world = &worlds[ankle];
                 let ball = leg
                     .ball_local
                     .map_or([0.0; 3], |p| ankle_offset(ankle_world, p));
                 let now = v_add(pos_of(ankle_world), ball);
-                if let Some(before) = previous_sole[i] {
-                    metrics.max_foot_slide_mm = metrics
-                        .max_foot_slide_mm
-                        .max(person.scale * super::ground_mm(now, before));
+                if let Some((prev_id, before)) = previous_sole[i] {
+                    if prev_id == plant.id {
+                        metrics.max_foot_slide_mm = metrics
+                            .max_foot_slide_mm
+                            .max(person.scale * super::ground_mm(now, before));
+                    }
                 }
-                previous_sole[i] = Some(now);
-                let anchor = leg.plants[frame].expect("planted foot goal").anchor;
+                previous_sole[i] = Some((plant.id, now));
                 let sole = sole_height(leg, ankle_world, [0.0, 0.0, 0.0, 1.0]);
                 metrics.max_ground_error_mm = metrics
                     .max_ground_error_mm
-                    .max(mm * (ankle_world[3][2] + sole - anchor[2]).abs());
+                    .max(mm * (ankle_world[3][2] + sole - plant.anchor[2]).abs());
                 metrics.planted_samples += 1;
             } else {
                 previous_sole[i] = None;
