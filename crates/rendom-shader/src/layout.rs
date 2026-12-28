@@ -119,8 +119,10 @@ impl Layout {
                         stride: size.next_multiple_of(step.max(1)),
                     }
                 }
-                ("resource", "texture2D" | "texture2DMS") if writable => ParamKind::Image,
-                ("resource", "texture2D" | "texture2DMS") => ParamKind::Texture,
+                ("resource", "texture2D" | "texture2DMS" | "texture3D") if writable => {
+                    ParamKind::Image
+                }
+                ("resource", "texture2D" | "texture2DMS" | "texture3D") => ParamKind::Texture,
                 ("resource", "accelerationStructure") => ParamKind::Accel,
                 ("samplerState", _) => ParamKind::Sampler,
                 (k, s) => {

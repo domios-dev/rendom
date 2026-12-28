@@ -33,6 +33,7 @@ Real metres; height is z, side the longest of the three. The ranges are working 
 | `tree` | 15 high | 1 to 60 | same as height |
 | `rock` | 50 high | 1 to 400 | 2 to 2000 |
 | `stage` (table, floor, water) | flat | 0 to 1 | 1 to 5000 |
+| `air` (mist, cloud, smoke) | any | any | any |
 | `free` | none | any | any, but needs `size_reason` |
 
 `fantasy_tower` says openly that nobody could visit it. A thing of thousands of pieces is one object with one size.

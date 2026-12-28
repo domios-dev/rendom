@@ -106,6 +106,18 @@ fn files(scene: &Scene) -> Vec<(String, &str)> {
         let picture = look.picture.iter();
         files.extend(picture.map(|p| (format!("/looks/{name}/picture"), p.source.as_str())));
     }
+    for (i, object) in scene.objects.iter().enumerate() {
+        if let Build::Volume {
+            mould, map, grid, ..
+        } = &object.build
+        {
+            for (field, layer) in [("mould", mould), ("map", map), ("grid", grid)] {
+                if let Some(layer) = layer {
+                    files.push((format!("/objects/{i}/build/{field}/file"), layer.file.as_str()));
+                }
+            }
+        }
+    }
     files
 }
 
@@ -234,9 +246,9 @@ fn no_model(scene: &Scene, model: &Name, object: &Object) -> Option<Error> {
             "is made of letters",
             "write the words as an object beside the copies",
         ),
-        Build::Plane | Build::Field { .. } => says(
+        Build::Plane | Build::Field { .. } | Build::Volume { .. } => says(
             "model.build",
-            "is a plane or a part of the field",
+            "is a plane, air volume or a part of the field",
             "build it as a solid or of pieces",
         ),
     }
@@ -1016,6 +1028,77 @@ pub(crate) fn check_located(
                 (table, operators, table.check_copies(of.len()))
             }
             Build::Points { table, operators } => (table, operators, table.check_points()),
+            Build::Volume {
+                shape,
+                path,
+                radius,
+                outline,
+                mould,
+                map,
+                grid,
+                ..
+            } => {
+                let valid_shapes = ["box", "sphere", "slab", "path", "mould", "grid"];
+                if !valid_shapes.contains(&shape.as_str()) {
+                    errors.push(locate(
+                        refused(
+                            "volume.shape",
+                            format!("volume \"{}\" has unknown shape \"{shape}\"", object.name),
+                            "use one of: box, sphere, slab, path, mould, grid",
+                        ),
+                        &format!("{obj_path}/build/shape"),
+                        obj_path,
+                    ));
+                }
+                if shape == "path" && path.len() < 2 {
+                    errors.push(locate(
+                        refused(
+                            "volume.path",
+                            format!("volume \"{}\" has shape \"path\" with fewer than 2 points", object.name),
+                            "give at least two [x, y, z] points in build.path",
+                        ),
+                        &format!("{obj_path}/build/path"),
+                        obj_path,
+                    ));
+                }
+                if !radius.is_finite() || *radius < 0.0 {
+                    errors.push(locate(
+                        refused(
+                            "volume.radius",
+                            format!("volume \"{}\" has invalid radius {radius}", object.name),
+                            "give a non-negative finite radius in metres",
+                        ),
+                        &format!("{obj_path}/build/radius"),
+                        obj_path,
+                    ));
+                }
+                if path.iter().any(|p| !p.iter().all(|v| v.is_finite())) {
+                    errors.push(locate(
+                        refused(
+                            "volume.path",
+                            format!("volume \"{}\" has non-finite coordinates in build.path", object.name),
+                            "write finite [x, y, z] points in metres",
+                        ),
+                        &format!("{obj_path}/build/path"),
+                        obj_path,
+                    ));
+                }
+                if outline.iter().any(|p| !p.iter().all(|v| v.is_finite()))
+                    || (!outline.is_empty() && outline.len() < 3)
+                {
+                    errors.push(locate(
+                        refused(
+                            "volume.outline",
+                            format!("volume \"{}\" has an invalid 2D outline", object.name),
+                            "give at least 3 finite [x, y] vertices in build.outline",
+                        ),
+                        &format!("{obj_path}/build/outline"),
+                        obj_path,
+                    ));
+                }
+                let _ = (mould, map, grid);
+                continue;
+            }
             Build::Plane | Build::Field { shape: None, .. } => continue,
         };
         let table_path = format!("{obj_path}/build/table");
@@ -1377,7 +1460,7 @@ pub(crate) fn check_time(scene: &Scene, time: &FilmTime) -> Vec<Error> {
             | Build::Copies { operators, .. }
             | Build::Points { operators, .. } => &operators.nodes,
             Build::Field { operators, .. } => &operators.nodes,
-            Build::Plane => continue,
+            Build::Plane | Build::Volume { .. } => continue,
         };
         for node in ops {
             let operator = operators.iter().find(|o| o.name == node.operator);

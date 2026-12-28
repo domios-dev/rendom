@@ -28,6 +28,12 @@ StructuredBuffer<ShaftColumn> shaft_columns;
 #if WATER_REFLECTION
 #include "water_reflection.slang"
 #endif
+#ifndef FROXEL_AIR
+#define FROXEL_AIR 0
+#endif
+#if FROXEL_AIR
+#include "froxel_read.slang"
+#endif
 #include "bounce_samples.slang"
 StructuredBuffer<BounceSample> bounce_columns;
 #if COLD_COLUMNS
@@ -979,7 +985,12 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
     sum *= dim_scale;
 
+#if FROXEL_AIR
+    if (sparams.foggy != 0u && froxel_params.global_fog == 0u) applyFog(st, ray, h.distance, h.object, pixel, sum);
+    applyFroxelAir(st, ray, h.distance, pixel, sum);
+#else
     if (sparams.foggy != 0u) applyFog(st, ray, h.distance, h.object, pixel, sum);
+#endif
 
     out_light[at] = all(isfinite(sum)) ? sum : float3(0.0);
 #if !EDGE_PASS
