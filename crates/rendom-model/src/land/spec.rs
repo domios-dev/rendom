@@ -212,7 +212,6 @@ pub enum NoiseMode {
     Billow,
 }
 
-<<<<<<< HEAD
 /// Gravity field mode for `LayerSpec::Gravity`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -265,7 +264,8 @@ pub enum OverhangKind {
     Hoodoo,
     FloatingIslands,
     RingWorld,
-=======
+}
+
 /// One drawn 3D crest polyline (`[x, y, height_m]`) for [`LayerSpec::Ridges`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RidgeCrest {
@@ -311,7 +311,6 @@ pub struct RidgeRiver {
     /// Bank transition width in metres where ridge flanks sweep down to the water (default `35.0`).
     #[serde(default = "default_river_bank")]
     pub bank: f32,
->>>>>>> main
 }
 
 /// One procedural or data-driven layer in the heightfield stack.

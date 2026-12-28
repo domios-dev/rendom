@@ -735,12 +735,9 @@ pub fn build_terrain_mesh_result(
             uv_h: f32,
             spec: &LandSpec,
             hf: &DualHeightField,
-<<<<<<< HEAD
             world_bend: Option<([f32; 2], f32)>,
-=======
             drawn_crest_segs: &[[f32; 4]],
             has_drawn_ridges: bool,
->>>>>>> main
             min_cell_at: &HashMap<(u64, u64), f32>,
             ring_mask_at: &HashMap<(u64, u64), u64>,
             vert_map: &mut HashMap<(u64, u64), u32>,
@@ -822,12 +819,9 @@ pub fn build_terrain_mesh_result(
                         uv_h,
                         spec,
                         hf,
-<<<<<<< HEAD
                         world_bend,
-=======
                         &drawn_crest_segs,
                         has_drawn_ridges,
->>>>>>> main
                         &min_cell_at,
                         &ring_mask_at,
                         &mut vert_map,
