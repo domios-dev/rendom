@@ -239,6 +239,9 @@ StructuredBuffer<uint> dust_high;
 #endif
 RWTexture2D<float4> mean_image;
 RWStructuredBuffer<float3> linear_out;
+#if STYLE_SHARE
+RWStructuredBuffer<float> out_share;
+#endif
 
 void writePrimaryPixel(uint2 pixel, uint at, float3 c)
 {
@@ -267,9 +270,21 @@ void writePrimaryPixel(uint2 pixel, uint at, float3 c)
 float sunBlocker(RaytracingAccelerationStructure accel, float3 origin, float3 way, uint row, uint at, float reach)
 {
     RayDesc desc = {origin, 0.0, way, FARTHEST};
+#if CUTS
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+    q.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, desc);
+    while (q.Proceed())
+    {
+        if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+        if (cutThereRay(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateGeometryIndex(),
+                        q.CandidateTriangleBarycentrics(), origin, way, q.CandidateTriangleRayT(), frame.pixel))
+            q.CommitNonOpaqueTriangleHit();
+    }
+#else
     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
     q.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, desc);
     q.Proceed();
+#endif
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return 1.0;
     float distance = q.CommittedRayT();
     if (q.CommittedInstanceID() != pieceRow(row) || distance >= reach) return 0.0;
@@ -761,6 +776,9 @@ void main(uint3 id : SV_DispatchThreadID)
         out_light[at] = all(isfinite(c)) ? c : float3(0.0);
 #else
         writePrimaryPixel(pixel, at, c);
+#if STYLE_SHARE
+        out_share[at] = 0.0;
+#endif
 #endif
         return;
     }
@@ -1063,5 +1081,8 @@ void main(uint3 id : SV_DispatchThreadID)
     out_light[at] = all(isfinite(sum)) ? sum : float3(0.0);
 #else
     writePrimaryPixel(pixel, at, sum);
+#if STYLE_SHARE
+    out_share[at] = frame.strongest > 0.0 ? saturate(arrives / frame.strongest) : 0.0;
+#endif
 #endif
 }

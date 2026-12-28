@@ -29,9 +29,21 @@ float localSelfSkip(Hit hit, float3 way, bool is_lod)
 float skyBlocker(RaytracingAccelerationStructure accel, RayDesc ray, uint receiver, float local, bool closest)
 {
     uint flags = closest ? RAY_FLAG_NONE : RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH;
+#if CUTS
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(accel, flags, SHADOW_MASK, ray);
+    while (q.Proceed())
+    {
+        if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+        if (cutThereRay(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateGeometryIndex(),
+                        q.CandidateTriangleBarycentrics(), ray.Origin, ray.Direction, q.CandidateTriangleRayT(), frame.pixel))
+            q.CommitNonOpaqueTriangleHit();
+    }
+#else
     RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
     q.TraceRayInline(accel, flags, SHADOW_MASK, ray);
     q.Proceed();
+#endif
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return ray.TMax;
 #if MESHES
     uint inst = pieceRow(receiver);
@@ -47,7 +59,15 @@ float skyBlocker(RaytracingAccelerationStructure accel, RayDesc ray, uint receiv
         if (retry.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
         if (retry.CandidateInstanceID() != inst || retry.CandidateTriangleFrontFace() ||
             retry.CandidateTriangleRayT() >= local)
+        {
+#if CUTS
+            if (retry.CandidateGeometryIndex() != 0u &&
+                !cutThereRay(retry.CandidateInstanceID(), retry.CandidatePrimitiveIndex(), retry.CandidateGeometryIndex(),
+                             retry.CandidateTriangleBarycentrics(), ray.Origin, ray.Direction, retry.CandidateTriangleRayT(), frame.pixel))
+                continue;
+#endif
             retry.CommitNonOpaqueTriangleHit();
+        }
     }
     return retry.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? retry.CommittedRayT() : ray.TMax;
 #else

@@ -107,7 +107,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["retarget", "clip"],
         topic: "meshes",
         summary: "Bake a retargeted clip onto a .glb.",
-        usage: "rendom retarget clip SRC.glb CLIP --to TGT.glb --out OUT.glb [--map MAP.json] [--fps N] [--name NAME]",
+        usage: "rendom retarget clip SRC.glb CLIP --to TGT.glb --out OUT.glb [--map MAP.json] [--fps N] [--name NAME] [--relax-hands]",
         args: &[
             Arg {
                 name: "<src>",
@@ -164,6 +164,14 @@ pub const COMMANDS: &[Command] = &[
                 unit: "clip name",
                 default: "same as CLIP",
                 about: "Optional name for the baked clip inside OUT.glb.",
+            },
+            Arg {
+                name: "--relax-hands",
+                value: "",
+                required: false,
+                unit: "switch",
+                default: "off",
+                about: "Gently curl unmapped target fingers into a half-closed resting hand.",
             },
         ],
         example: Example {
@@ -369,13 +377,16 @@ fn clip_cmd(words: &Words) -> Answer {
     let (_, src_skel, _) = read_skeleton(src_path, "source")?;
     let (tgt_bytes, tgt_skel, triangles) = read_skeleton(tgt_path, "target")?;
 
-    let map = match words.get("--map") {
+    let mut map = match words.get("--map") {
         Some(map_str) => {
             let text = crate::commands::read_text(Path::new(map_str), words.usage)?;
             RetargetMap::from_json(&text)?
         }
         None => RetargetMap::build(&src_skel, &tgt_skel, None)?,
     };
+    if words.has("--relax-hands") {
+        map.ik.relax_hands = true;
+    }
 
     let clip_idx = src_skel.clip_index(clip_name).ok_or_else(|| {
         let available: Vec<&str> = src_skel.clips.iter().map(|c| c.name.as_str()).collect();
@@ -605,6 +616,7 @@ fn joints_cmd(words: &Words) -> Answer {
             max_foot_slide_mm: metrics.max_foot_slide_mm,
             min_knee_bend_l_deg: None,
             min_knee_bend_r_deg: None,
+            max_trunk_roll_error_deg: None,
             issues: vec![],
         });
     write_atomic(out, &glb)?;
