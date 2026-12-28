@@ -39,6 +39,7 @@ pub(super) struct Input {
     key_part: KeyPart,
     hovered_path_key: Option<usize>,
     auto_key: bool,
+    inspector_expanded: bool,
     track_focus: bool,
     selected_track_keys: Vec<usize>,
     selected_object_key: Option<usize>,
@@ -111,7 +112,7 @@ struct TrackKeyDrag {
 #[derive(Clone, Debug)]
 pub(super) enum TrackAction {
     MoveKeys { indices: Vec<usize>, delta_ticks: i64 },
-    CopyKey(usize),
+    CopyKeys(Vec<usize>),
     DeleteKeys(Vec<usize>),
     StretchKeys { from: usize, to: usize, factor: f64 },
     ToggleCorner(usize),
@@ -170,6 +171,7 @@ impl Input {
             key_part: KeyPart::Pos,
             hovered_path_key: None,
             auto_key: false,
+            inspector_expanded: false,
             track_focus: false,
             selected_track_keys: Vec::new(),
             selected_object_key: None,
@@ -342,6 +344,14 @@ impl Input {
         self.auto_key = on;
     }
 
+    pub fn inspector_expanded(&self) -> bool {
+        self.inspector_expanded
+    }
+
+    pub fn set_inspector_expanded(&mut self, expanded: bool) {
+        self.inspector_expanded = expanded;
+    }
+
     pub fn selected_track_keys(&self) -> &[usize] {
         &self.selected_track_keys
     }
@@ -503,7 +513,8 @@ impl Input {
         if once(Key::C) {
             if ctrl && self.track_focus && key_track.is_some() && !self.selected_track_keys.is_empty()
             {
-                change.track_action = Some(TrackAction::CopyKey(self.selected_track_keys[0]));
+                change.track_action =
+                    Some(TrackAction::CopyKeys(self.selected_track_keys.clone()));
             } else {
                 change.camera = Some(if ctrl {
                     CameraAction::Copy
@@ -531,6 +542,9 @@ impl Input {
                 self.track_snap_x = None;
                 self.track_drag_status = None;
                 native::capture(window, false);
+                change.redraw = true;
+            } else if self.inspector_expanded {
+                self.inspector_expanded = false;
                 change.redraw = true;
             } else if self.menu.take().is_none() {
                 if self.fullscreen() {
@@ -1083,7 +1097,9 @@ impl Input {
                         let first = sel.first().copied();
                         let key_count = key_track.map_or(0, |(_, d)| d.keys.len());
                         change.track_action = match act {
-                            KeyMenuAction::Copy => first.map(TrackAction::CopyKey),
+                            KeyMenuAction::Copy => {
+                                (!sel.is_empty()).then_some(TrackAction::CopyKeys(sel))
+                            }
                             KeyMenuAction::Delete => {
                                 (!sel.is_empty()).then_some(TrackAction::DeleteKeys(sel))
                             }
@@ -1175,8 +1191,10 @@ impl Input {
                                 change.redraw = true;
                             }
                             Some(TrackHit::Copy) => {
-                                if let Some(&idx) = self.selected_track_keys.first() {
-                                    change.track_action = Some(TrackAction::CopyKey(idx));
+                                if !self.selected_track_keys.is_empty() {
+                                    change.track_action = Some(TrackAction::CopyKeys(
+                                        self.selected_track_keys.clone(),
+                                    ));
                                 }
                             }
                             Some(TrackHit::Delete) => {
@@ -1335,30 +1353,48 @@ impl Input {
                                 self.auto_key = !self.auto_key;
                                 change.redraw = true;
                             }
+                            Some(InspectorAction::ToggleExpand) => {
+                                self.inspector_expanded = !self.inspector_expanded;
+                                change.redraw = true;
+                            }
                             Some(InspectorAction::Mode(mode)) => {
                                 self.set_gizmo_mode(mode);
+                                self.inspector_expanded = false;
                                 change.redraw = true;
                             }
                             Some(InspectorAction::Drop) => {
+                                self.inspector_expanded = false;
                                 change.object_edit = Some(ObjectEditRequest::Drop);
                             }
                             Some(InspectorAction::Copy) => {
+                                self.inspector_expanded = false;
                                 change.object_edit = Some(ObjectEditRequest::Duplicate(None));
                             }
                             Some(InspectorAction::Hide) => {
+                                self.inspector_expanded = false;
                                 change.object_edit = Some(ObjectEditRequest::Hide);
                             }
                             Some(InspectorAction::Delete) => {
+                                self.inspector_expanded = false;
                                 change.object_edit = Some(ObjectEditRequest::Delete);
                             }
-                            Some(InspectorAction::Edit(action)) => change.edit = Some(action),
+                            Some(InspectorAction::Edit(action)) => {
+                                self.inspector_expanded = false;
+                                change.edit = Some(action);
+                            }
                             None => (),
                         }
                     }
                     None if dirty_bar.is_some_and(|panel| panel.contains(x, y)) => {
+                        self.inspector_expanded = false;
                         if let Some(action) = dirty_bar.and_then(|panel| panel.hit(x, y)) {
                             change.edit = Some(action);
                         }
+                    }
+                    None if self.inspector_expanded => {
+                        // Clicking outside the explicitly expanded transient Inspector closes it cleanly.
+                        self.inspector_expanded = false;
+                        change.redraw = true;
                     }
                     None if !self.pixels
                         && gizmo.is_some_and(|item| item.hit([x, y]).is_some()) =>

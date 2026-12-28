@@ -89,7 +89,7 @@ pub(super) enum KeyEditRequest {
     },
     Delete(Vec<usize>),
     Copy {
-        index: usize,
+        indices: Vec<usize>,
         at: String,
     },
     Stretch {
@@ -290,13 +290,17 @@ fn parse_key_edit(value: &Value) -> Result<KeyEditRequest, Error> {
         Ok(KeyEditRequest::Delete(idx_list(del)?))
     } else if let Some(cp) = obj.get("copy") {
         let m = cp.as_object().ok_or_else(|| usage("key_edit.copy needs an object"))?;
-        let index = idx_val(m.get("index").ok_or_else(|| usage("copy needs index"))?)?;
+        let indices = idx_list(
+            m.get("indices")
+                .or_else(|| m.get("index"))
+                .ok_or_else(|| usage("copy needs index or indices"))?,
+        )?;
         let at = m
             .get("at")
             .and_then(Value::as_str)
             .ok_or_else(|| usage("copy needs at"))?
             .to_owned();
-        Ok(KeyEditRequest::Copy { index, at })
+        Ok(KeyEditRequest::Copy { indices, at })
     } else if let Some(st) = obj.get("stretch") {
         let m = st.as_object().ok_or_else(|| usage("key_edit.stretch needs an object"))?;
         let from = idx_val(m.get("from").ok_or_else(|| usage("stretch needs from"))?)?;

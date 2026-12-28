@@ -789,18 +789,35 @@ impl Displayed {
             );
             let show_three_axes = input.gizmo_mode() == super::gizmo::Mode::Rotate
                 || chosen_pose.is_some_and(|(_, [pitch, roll, _])| pitch != 0.0 || roll != 0.0);
+            let subject_rect = outline.map(|(b, _)| b).or_else(|| {
+                marker_ref.and_then(|marker| {
+                    camera::box_on_screen(
+                        marker.camera,
+                        marker.bounds,
+                        [desc.width, desc.height],
+                        area,
+                        viewport,
+                    )
+                })
+            });
             self.inspector = layout.map(|layout| {
                 Inspector::new(
                     layout,
                     self.gizmo.as_ref().map(|gizmo| gizmo.centre),
+                    subject_rect,
                     dirty,
                     can_undo,
                     show_three_axes,
                     track_h,
+                    input.inspector_expanded(),
                 )
             });
             self.key_inspector = None;
-            self.dirty_bar = None;
+            self.dirty_bar = if dirty && self.inspector.is_some_and(|i| i.compact) {
+                layout.map(|layout| DirtyBar::new(layout, can_undo, track_h))
+            } else {
+                None
+            };
         } else if let Some((path, key_idx)) = self.path.as_ref().zip(selected_key)
             && let Some(key) = path.keys.get(key_idx)
         {
@@ -1848,6 +1865,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     if chosen != name {
                         input.set_selected_object_key(None);
                         input.set_selected_track_keys(Vec::new());
+                        input.set_inspector_expanded(false);
                     }
                     chosen = name.clone();
                     mark = name;
@@ -2200,24 +2218,50 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                     (start_tick.0, end_tick.0),
                                 )
                                 .map(|k| (k, Some("Moved key".into()))),
-                                TrackAction::CopyKey(idx) => {
-                                    let mut dest = scene
+                                TrackAction::CopyKeys(indices) => {
+                                    let base_dest = scene
                                         .time
                                         .rate
                                         .frame_to_tick(i64::from(clock.current_frame()));
-                                    if obj.keys.get(*idx).and_then(|k| k.at.resolve(&scene.time.strikes).ok())
-                                        .is_some_and(|t| (t.0 - dest.0).abs() <= 1)
-                                    {
-                                        dest = scene.time.rate.frame_to_tick(
+                                    let candidates = [
+                                        base_dest,
+                                        scene.time.rate.frame_to_tick(
                                             (i64::from(clock.current_frame()) + 12)
                                                 .min(i64::from(scene.span.end_frame)),
-                                        );
+                                        ),
+                                        scene.time.rate.frame_to_tick(
+                                            (i64::from(clock.current_frame()) + 6)
+                                                .min(i64::from(scene.span.end_frame)),
+                                        ),
+                                    ];
+                                    let mut result = Err(edit::refused(
+                                        "A key already exists at the destination time",
+                                    ));
+                                    let mut used_dest = base_dest;
+                                    for cand in candidates {
+                                        match edit::copy_object_keys(
+                                            &obj.keys,
+                                            &scene.time.strikes,
+                                            indices,
+                                            cand,
+                                        ) {
+                                            Ok(k) => {
+                                                used_dest = cand;
+                                                result = Ok(k);
+                                                break;
+                                            }
+                                            Err(e) => result = Err(e),
+                                        }
                                     }
-                                    edit::copy_object_key(&obj.keys, &scene.time.strikes, *idx, dest)
-                                        .map(|k| {
-                                            let f = scene.time.rate.tick_to_frame(dest).max(0);
-                                            (k, Some(format!("Copied key to F {f:05}")))
-                                        })
+                                    result.map(|k| {
+                                        let f = scene.time.rate.tick_to_frame(used_dest).max(0);
+                                        let msg = if indices.len() == 1 {
+                                            format!("Copied key to F {f:05}")
+                                        } else {
+                                            format!("Copied {} keys to F {f:05}", indices.len())
+                                        };
+                                        (k, Some(msg))
+                                    })
                                 }
                                 TrackAction::DeleteKeys(indices) => {
                                     let next_keys = edit::delete_object_keys(&obj.keys, indices);
@@ -2344,6 +2388,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         if let Some(msg) = ui_object_notice {
                             camera_notice =
                                 Some((msg, now + Duration::from_millis(INFORMATION_MS)));
+                        } else if matches!(action, EditAction::Undo | EditAction::Redo) {
+                            camera_notice = None;
                         }
                         selection.edits = history.current.clone();
                         selection.required_edit = None;
@@ -2653,10 +2699,10 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         KeyEditRequest::Delete(indices) => {
                             edit::delete_object_keys(&obj.keys, indices)
                         }
-                        KeyEditRequest::Copy { index, at } => {
+                        KeyEditRequest::Copy { indices, at } => {
                             let dest = crate::commands::moment(at, Some(&scene.time))?
                                 .resolve(&scene.time.strikes)?;
-                            edit::copy_object_key(&obj.keys, &scene.time.strikes, *index, dest)?
+                            edit::copy_object_keys(&obj.keys, &scene.time.strikes, indices, dest)?
                         }
                         KeyEditRequest::Stretch { from, to, factor } => {
                             edit::stretch_object_keys(
@@ -2779,6 +2825,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         selected_key = None;
                         input.set_selected_object_key(None);
                         input.set_selected_track_keys(Vec::new());
+                        input.set_inspector_expanded(false);
                         if edited {
                             deferred_choice = Some(req_next_choice.unwrap_or_else(|| next_chosen.clone()));
                         } else {
@@ -2798,6 +2845,14 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     }
                     if let Some(msg) = req_notice {
                         camera_notice = Some((msg, now + Duration::from_millis(INFORMATION_MS)));
+                        repaint = true;
+                    } else if edited
+                        && matches!(
+                            request.edit,
+                            Some(EditAction::Undo | EditAction::Redo)
+                        )
+                    {
+                        camera_notice = None;
                         repaint = true;
                     }
                     if let Some(show_path) = request.path {

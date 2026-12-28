@@ -598,30 +598,59 @@ pub(super) fn move_object_keys(
     Ok(resolved.into_iter().map(|(_, k)| k).collect())
 }
 
+/// Copies all keys at `indices` to start at `to_tick`, preserving their exact relative `Tick`
+/// intervals and inserting them atomically in time order.
+pub(super) fn copy_object_keys(
+    keys: &[ObjectKey],
+    strikes: &Strikes,
+    indices: &[usize],
+    to_tick: Tick,
+) -> Result<Vec<ObjectKey>, Error> {
+    let mut picked: Vec<usize> = indices.to_vec();
+    picked.sort_unstable();
+    picked.dedup();
+    if picked.is_empty() {
+        return Err(refused("Select at least one key to copy"));
+    }
+    let mut resolved: Vec<(i64, ObjectKey)> = keys
+        .iter()
+        .cloned()
+        .map(|k| Ok((k.at.resolve(strikes)?.0, k)))
+        .collect::<Result<_, Error>>()?;
+    let first_src_tick = resolved
+        .get(picked[0])
+        .ok_or_else(|| refused(format!("No object key {}", picked[0])))?
+        .0;
+    let shift = to_tick.0 - first_src_tick;
+    let mut copies = Vec::with_capacity(picked.len());
+    for &idx in &picked {
+        let (src_t, src_k) = resolved
+            .get(idx)
+            .ok_or_else(|| refused(format!("No object key {idx}")))?;
+        let dest_t = (*src_t + shift).max(0);
+        if resolved.iter().any(|(t, _)| (*t - dest_t).abs() <= 1)
+            || copies.iter().any(|(t, _): &(i64, ObjectKey)| (*t - dest_t).abs() <= 1)
+        {
+            return Err(refused("A key already exists at the destination time"));
+        }
+        let mut dup = src_k.clone();
+        dup.at = When::tick(Tick(dest_t));
+        copies.push((dest_t, dup));
+    }
+    resolved.extend(copies);
+    resolved.sort_by_key(|(t, _)| *t);
+    Ok(resolved.into_iter().map(|(_, k)| k).collect())
+}
+
 /// Copies key `index` to `to_tick` (inserting in time order).
+#[cfg(test)]
 pub(super) fn copy_object_key(
     keys: &[ObjectKey],
     strikes: &Strikes,
     index: usize,
     to_tick: Tick,
 ) -> Result<Vec<ObjectKey>, Error> {
-    let src = keys
-        .get(index)
-        .ok_or_else(|| refused(format!("No object key {index}")))?
-        .clone();
-    let mut resolved: Vec<(i64, ObjectKey)> = keys
-        .iter()
-        .cloned()
-        .map(|k| Ok((k.at.resolve(strikes)?.0, k)))
-        .collect::<Result<_, Error>>()?;
-    if resolved.iter().any(|(t, _)| (*t - to_tick.0).abs() <= 1) {
-        return Err(refused("A key already exists at the destination time"));
-    }
-    let mut dup = src;
-    dup.at = When::tick(to_tick);
-    resolved.push((to_tick.0, dup));
-    resolved.sort_by_key(|(t, _)| *t);
-    Ok(resolved.into_iter().map(|(_, k)| k).collect())
+    copy_object_keys(keys, strikes, &[index], to_tick)
 }
 
 /// Removes `indices` from `keys`.
@@ -848,6 +877,16 @@ mod tests {
         assert_eq!(stretched[0].at.resolve(&strikes).unwrap(), Tick(0));
         assert_eq!(stretched[1].at.resolve(&strikes).unwrap(), Tick(72_000));
         assert_eq!(stretched[2].at.resolve(&strikes).unwrap(), Tick(144_000));
+
+        // Multi-key copy preserves relative Tick intervals atomically.
+        let copied_two = copy_object_keys(&stretched, &strikes, &[1, 2], Tick(10_000)).unwrap();
+        assert_eq!(copied_two.len(), 5);
+        let ticks: Vec<i64> = copied_two
+            .iter()
+            .map(|k| k.at.resolve(&strikes).unwrap().0)
+            .collect();
+        assert!(ticks.contains(&10_000));
+        assert!(ticks.contains(&(10_000 + (144_000 - 72_000))));
 
         // Move key 1 by +12_000 ticks, then delete key 2
         let moved = move_object_keys(&stretched, &strikes, &[1], 12_000, (0, 240_000)).unwrap();

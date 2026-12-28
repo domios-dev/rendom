@@ -160,6 +160,7 @@ pub(super) struct Timeline {
     marker: [Surface; 5],
     gizmo: Surface,
     inspector: Surface,
+    dirty_bar: Surface,
     font: Typeface,
 }
 
@@ -185,6 +186,7 @@ impl Default for Timeline {
             marker: std::array::from_fn(|_| Surface::default()),
             gizmo: Surface::default(),
             inspector: Surface::default(),
+            dirty_bar: Surface::default(),
             font: Typeface::from_bytes(font),
         }
     }
@@ -242,6 +244,7 @@ pub(super) struct View<'a> {
 #[derive(Clone)]
 pub(super) enum InspectorAction {
     ToggleAutoKey,
+    ToggleExpand,
     Mode(Mode),
     Drop,
     Copy,
@@ -253,7 +256,10 @@ pub(super) enum InspectorAction {
 /// The same physical rectangles drive the inspector painter and hit testing.
 #[derive(Clone, Copy)]
 pub(super) struct Inspector {
-    bounds: [i32; 4],
+    pub bounds: [i32; 4],
+    pub compact: bool,
+    pub expanded: bool,
+    pub disclosure: [i32; 4],
     pub auto_key: [i32; 4],
     modes: [[i32; 4]; 3],
     actions: [[i32; 4]; 4],
@@ -265,13 +271,16 @@ pub(super) struct Inspector {
 }
 
 impl Inspector {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         layout: Layout,
         centre: Option<[f32; 2]>,
+        subject: Option<[i32; 4]>,
         dirty: bool,
         can_undo: bool,
         three_axes: bool,
         track_height: i32,
+        expanded: bool,
     ) -> Self {
         let inset = layout.px(INSPECTOR_INSET);
         let pad = layout.px(INSPECTOR_PADDING);
@@ -283,24 +292,82 @@ impl Inspector {
         let values_y = mode_y + mode_h + layout.px(10.0);
         let actions_y = values_y + layout.px(if three_axes { 70.0 } else { 36.0 });
         let buttons_y = actions_y + btn_h + layout.px(8.0);
-        let height = buttons_y + btn_h + pad;
-        let y = inset + layout.px(TOP_CONTROL_HEIGHT + TOP_CONTROL_GAP);
-        let clear = layout.px(INSPECTOR_CLEARANCE + GIZMO_ARM) as f32;
-        let collides = centre.is_some_and(|[x, cy]| {
-            x <= (inset + width) as f32 + clear
-                && cy >= y as f32 - clear
-                && cy <= (y + height) as f32 + clear
-        });
-        let (x, y) = if collides {
-            (
-                layout.width - inset - width,
-                (layout.top - track_height - inset - height).max(y),
-            )
+        let full_height = buttons_y + btn_h + pad;
+        let compact_height = btn_h + 2 * pad; // 56 logical px
+
+        let top_y = if layout.top_group_fits() {
+            inset + layout.px(TOP_CONTROL_HEIGHT + TOP_CONTROL_GAP)
         } else {
-            (inset, y)
+            inset
         };
+        let ui_bottom = (layout.top - track_height).max(top_y + compact_height);
+        let left_x = inset;
+        let right_x = (layout.width - inset - width).max(inset);
+        let clear = layout.px(INSPECTOR_CLEARANCE) as f32;
+        let gizmo_clear = layout.px(INSPECTOR_CLEARANCE + GIZMO_ARM) as f32;
+
+        let overlaps_subject = |rect: [i32; 4]| -> bool {
+            let [rx, ry, rw, rh] = rect;
+            let hits_gizmo = centre.is_some_and(|[gx, gy]| {
+                gx >= rx as f32 - gizmo_clear
+                    && gx <= (rx + rw) as f32 + gizmo_clear
+                    && gy >= ry as f32 - gizmo_clear
+                    && gy <= (ry + rh) as f32 + gizmo_clear
+            });
+            let hits_box = subject.is_some_and(|[sx0, sy0, sx1, sy1]| {
+                (rx as f32) < (sx1 as f32 + clear)
+                    && ((rx + rw) as f32) > (sx0 as f32 - clear)
+                    && (ry as f32) < (sy1 as f32 + clear)
+                    && ((ry + rh) as f32) > (sy0 as f32 - clear)
+            });
+            hits_gizmo || hits_box
+        };
+
+        let full_bottom_y = ui_bottom - inset - full_height;
+        let full_fits_vert = top_y + full_height <= ui_bottom - inset;
+        let full_corners = [
+            (left_x, top_y),
+            (right_x, top_y),
+            (right_x, full_bottom_y),
+            (left_x, full_bottom_y),
+        ];
+        let clear_full = if full_fits_vert {
+            full_corners.into_iter().find(|&(cx, cy)| {
+                cy >= top_y
+                    && cy + full_height <= ui_bottom - inset
+                    && !overlaps_subject([cx, cy, width, full_height])
+            })
+        } else {
+            None
+        };
+
+        let compact = clear_full.is_none() && !expanded;
+        let height = if compact { compact_height } else { full_height };
+        let (x, y) = if let Some(pos) = clear_full {
+            pos
+        } else if compact {
+            let c_bottom = (ui_bottom - inset - compact_height).max(top_y);
+            let candidates = [
+                (left_x, top_y),
+                (right_x, top_y),
+                (left_x, c_bottom),
+                (right_x, c_bottom),
+            ];
+            candidates
+                .into_iter()
+                .find(|&(cx, cy)| !overlaps_subject([cx, cy, width, compact_height]))
+                .unwrap_or((left_x, top_y))
+        } else {
+            // Explicit transient expansion when user clicked the compact header
+            let exp_y = top_y.min((ui_bottom - inset - full_height).max(inset));
+            (left_x, exp_y)
+        };
+
         let ak_w = layout.px(AUTO_KEY_WIDTH);
         let auto_key = [x + width - pad - ak_w, y + pad, ak_w, btn_h];
+        // Compact header layout: pad(12) + name(70) + gap(8) + chevron(16) + gap(8) + Auto key(84) + pad(12) = 210
+        let disclosure_w = (auto_key[0] - (x + pad) - layout.px(8.0)).max(layout.px(48.0));
+        let disclosure = [x + pad, y + pad, disclosure_w, btn_h];
         let gap = layout.px(CAMERA_SEGMENT_GAP);
         let pill = (inner - 2 * gap) / 3;
         let modes = [
@@ -332,6 +399,9 @@ impl Inspector {
         let undo_x = save_x - action_gap - undo_w;
         Self {
             bounds: [x, y, width, height],
+            compact,
+            expanded: clear_full.is_none() && expanded,
+            disclosure,
             auto_key,
             modes,
             actions,
@@ -350,6 +420,12 @@ impl Inspector {
     pub fn hit(self, x: f32, y: f32) -> Option<InspectorAction> {
         if contains_rect(self.auto_key, x, y) {
             return Some(InspectorAction::ToggleAutoKey);
+        }
+        if (self.compact || self.expanded) && contains_rect(self.disclosure, x, y) {
+            return Some(InspectorAction::ToggleExpand);
+        }
+        if self.compact {
+            return None;
         }
         for (rect, mode) in self.modes.into_iter().zip([Mode::Move, Mode::Rotate, Mode::Scale]) {
             if contains_rect(rect, x, y) {
@@ -1923,7 +1999,28 @@ impl Timeline {
             let edge = px(PANEL_EDGE_WIDTH).max(1);
             let radius = px(PANEL_RADIUS);
             let mut canvas = panel(width, height, radius, edge, OVERLAY_PANEL)?;
-            let name_max_w = (place.auto_key[0] - (x + pad) - px(8.0)).max(24) as usize;
+            let show_disclosure = place.compact || place.expanded;
+            let disc_hov = show_disclosure
+                && view
+                    .pointer
+                    .is_some_and(|(mx, my)| contains_rect(place.disclosure, mx, my));
+            if disc_hov {
+                let [dx, dy, dw, dh] = place.disclosure;
+                rounded(
+                    &mut canvas,
+                    dx - x,
+                    dy - y,
+                    dw,
+                    dh,
+                    px(BUTTON_RADIUS),
+                    HOVER_FILL,
+                );
+            }
+            let name_max_w = if show_disclosure {
+                px(70.0).max(24) as usize
+            } else {
+                (place.auto_key[0] - (x + pad) - px(8.0)).max(24) as usize
+            };
             let name = fit_label(font, name, MAIN_LABEL * scale, name_max_w);
             font.draw(
                 &mut canvas,
@@ -1933,6 +2030,21 @@ impl Timeline {
                 MAIN_LABEL * scale,
                 MAIN_TEXT,
             );
+            if show_disclosure {
+                let chev_icon = if place.expanded {
+                    &icons::CHEVRON_UP
+                } else {
+                    &icons::CHEVRON_DOWN
+                };
+                // 12 pad + 70 name + 8 gap + 8 half-chevron = 98 logical px center
+                chev_icon.paint(
+                    &mut canvas,
+                    pad + px(70.0 + 8.0 + 8.0),
+                    pad + px(CONTROL_HEIGHT / 2.0),
+                    px(CHEVRON_SIZE),
+                    if disc_hov { MAIN_TEXT } else { SECONDARY_TEXT },
+                );
+            }
             // Quiet Auto key toggle in Inspector header (84x32, no red REC)
             let [akx, aky, akw, akh] = place.auto_key;
             let ak_hov = view
@@ -1981,6 +2093,7 @@ impl Timeline {
                 HELP_LABEL * scale,
                 ak_ink,
             );
+            if !place.compact {
             for (rect, mode) in place
                 .modes
                 .into_iter()
@@ -2196,6 +2309,7 @@ impl Timeline {
                     size,
                     ink,
                 );
+            }
             }
             panels.push(
                 self.inspector
@@ -2428,7 +2542,8 @@ impl Timeline {
                 self.inspector
                     .finish(14, (x as u32, y as u32), canvas, radius, 255)?,
             );
-        } else if let Some(bar) = view.dirty_bar {
+        }
+        if let Some(bar) = view.dirty_bar {
             let [x, y, width, height] = bar.bounds;
             let pad = px(INSPECTOR_PADDING);
             let edge = px(PANEL_EDGE_WIDTH).max(1);
@@ -2484,8 +2599,8 @@ impl Timeline {
                 );
             }
             panels.push(
-                self.inspector
-                    .finish(14, (x as u32, y as u32), canvas, radius, 255)?,
+                self.dirty_bar
+                    .finish(18, (x as u32, y as u32), canvas, radius, 255)?,
             );
         }
         let mut loop_hint = None;
@@ -2730,9 +2845,13 @@ impl Timeline {
                 label,
                 color,
             );
+            let note_bottom = match view.dirty_bar {
+                Some(bar) if px(BADGE_INSET) + width + px(8.0) > bar.bounds[0] => bar.bounds[1],
+                _ => ui_bottom,
+            };
             let at = (
                 px(BADGE_INSET) as u32,
-                (ui_bottom - height - px(NOTE_GAP)).max(0) as u32,
+                (note_bottom - height - px(NOTE_GAP)).max(0) as u32,
             );
             panels.push(
                 self.note
