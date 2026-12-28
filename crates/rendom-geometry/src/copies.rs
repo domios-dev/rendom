@@ -35,6 +35,8 @@ pub(crate) struct Copies {
     pub models: Vec<Accel>,
     /// The row of the first body in the buffer at rest: the number of all pieces.
     pub first_body: u32,
+    /// CPU copy of each piece row's model `first` body row (`u32::MAX` when not a copy).
+    pub row_first: Vec<u32>,
 }
 
 /// The bodies of all models in the order in which they lie behind the pieces.
@@ -194,6 +196,7 @@ impl Copies {
         for (entry, row) in rest.iter_mut().zip(&numbers) {
             entry.row_of = *row;
         }
+        let row_first: Vec<u32> = rest.iter().map(|entry| entry.first).collect();
         let addresses: Vec<u64> = models.iter().map(Accel::address).collect();
         Ok(Some(Self {
             bits,
@@ -204,6 +207,7 @@ impl Copies {
             ],
             models,
             first_body: rows as u32,
+            row_first,
         }))
     }
 

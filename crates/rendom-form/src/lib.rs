@@ -32,7 +32,7 @@ mod octree;
 mod seams;
 
 pub use contour::Surface;
-pub use glb::{Extras, GlbWriter, write_glb};
+pub use glb::{Extras, GlbWriter, write_glb, write_rigid_glb};
 pub use many::{Forms, bake_all};
 pub use measure::Measured;
 pub use mesh::Mesh;
@@ -178,7 +178,7 @@ pub fn bake_with(
     let mut surface = if options.views.is_empty() {
         contour::contour(&mut form, space, options.cell, options.fine, options.keep, tell)?
     } else {
-        octree::contour_adaptive(&mut form, space, &options.views, options.cell, options.max_cell, tell)?
+        octree::contour_adaptive(&mut form, space, &options.views, options.cell, options.fine, options.max_cell, tell)?
     };
     let before = surface.corners.len();
     if let Some(ask) = &mut pattern {

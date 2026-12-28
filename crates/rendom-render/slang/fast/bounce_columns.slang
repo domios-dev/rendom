@@ -149,7 +149,7 @@ void main(uint3 id : SV_DispatchThreadID)
             sample.guide.distance = hit.distance;
             sample.guide.normal = pack_normal(hit.normal);
             sample.guide.plane = dot(unpack_normal(sample.guide.normal), hit.place - frame.eye);
-            sample.guide.object = hit.object;
+            sample.guide.object = receiverKey(hit);
         }
     }
     bounce_out[at] = bounceForStore(sample);
