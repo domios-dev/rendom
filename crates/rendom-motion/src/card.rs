@@ -138,7 +138,7 @@ impl Mover {
             .into_iter()
             .filter_map(|node| Some((node.clone(), find(node)?.clone())))
             .collect();
-        let wind = scene_wind && points && chain.iter().any(|(node, _)| card_air::inherits(node));
+        let wind = scene_wind && chain.iter().any(|(node, _)| card_air::inherits(node));
         let mut writer = Writer::new(table, points, &chain);
         writer.wind = wind;
         let text = writer.text(film)?;
@@ -258,9 +258,9 @@ impl Mover {
     /// Points in the scene air. The packed rest records also feed the shot bake.
     pub fn pass_in_air(
         &self, frame: &mut rendom_graph::Graph, kernel: &Kernel, to: &Joined,
-        strikes: &Strikes, tick: Tick, air: &AirAt<'_>, rest: &Buffer,
+        strikes: &Strikes, tick: Tick, field: Option<FieldNow>, air: &AirAt<'_>, rest: Option<&Buffer>,
     ) -> Result<(), Error> {
-        self.record(frame, kernel, to, strikes, tick, 0..self.rows, None, Some((air, rest)))
+        self.record(frame, kernel, to, strikes, tick, 0..self.rows, field, Some((air, rest)))
     }
 
     /// The same for all rows at a tick after [`Mover::simulated_at`]: the values the film's operators write are right
@@ -289,7 +289,7 @@ impl Mover {
         tick: Tick,
         rows: Range<u32>,
         field: Option<FieldNow>,
-        air: Option<(&AirAt<'_>, &Buffer)>,
+        air: Option<(&AirAt<'_>, Option<&Buffer>)>,
     ) -> Result<(), Error> {
         let frame_number = field.map_or(0, |field| field.frame);
         if self.asks_field && field.is_none() {
@@ -347,7 +347,7 @@ impl Mover {
         let columns: Vec<BufferId> = self.columns.iter().map(|(_, b)| frame.buffer(b)).collect();
         let air = if self.wind {
             let Some((air, rest)) = air else {
-                return Err(engine("the point graph asks for scene wind".into(), "supply the scene wind with pass_in_air"));
+                return Err(engine("the motion graph asks for scene wind".into(), "supply the scene wind with pass_in_air"));
             };
             let spans = air.spans(frame);
             let mut histories = Vec::new();
@@ -361,7 +361,7 @@ impl Mover {
                 );
                 let inputs = ["column_born", "column_lasts", "column_throw"]
                     .map(|name| &self.columns.iter().find(|(column, _)| column == name).expect("checked puff column").1);
-                let (buffer, layout) = match history.get(air, rest, inputs, asks, to.first)? {
+                let (buffer, layout) = match history.get(air, rest.expect("puff rest buffer"), inputs, asks, to.first)? {
                     Some(kept) => (frame.buffer(&kept.positions), kept.layout),
                     None => (air.empty(frame), [0; 4]),
                 };
@@ -596,6 +596,7 @@ impl<'a> Writer<'a> {
             if self.wind && ours && card_air::inherits(node) {
                 match function.as_str() {
                     "drift" => write!(call, " {types}Out to = driftInAir(my, still.birth);").ok(),
+                    "sway" => write!(call, " {types}Out to = swayInAir(my);").ok(),
                     "puff" => {
                         writeln!(operators, "{mark}StructuredBuffer<uint2> airHistory{i}; ConstantBuffer<AirHistory> airHistoryInfo{i};").ok();
                         write!(call, " {types}Out to = puffInAir(my, airHistory{i}, airHistoryInfo{i});").ok()

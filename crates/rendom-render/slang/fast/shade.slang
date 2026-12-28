@@ -364,6 +364,15 @@ void applyFog(LookStage st, Ray ray, float hit_dist, uint object, uint2 pixel, i
 #if FILM_AIR
             FilmMoment m = moment_here();
             Air own;
+#if RENDOM_STEADY_FILM_AIR
+            // A film with painted fog can ask for fixed three-point quadrature
+            // in the custom air. Engine fog keeps its own sampling pattern.
+            Air a = film_air(p - 0.3872983 * cell, m);
+            Air b = film_air(p, m);
+            Air c = film_air(p + 0.3872983 * cell, m);
+            own.density = (5.0 * (max(a.density, 0.0) + max(c.density, 0.0)) + 8.0 * max(b.density, 0.0)) / 18.0;
+            own.glow = (5.0 * (a.glow + c.glow) + 8.0 * b.glow) / 18.0;
+#else
             if (wide > max(0.5, 2.0 * f.height))
             {
                 // Film air can contain thin sheets with no engine footprint.
@@ -374,6 +383,7 @@ void applyFog(LookStage st, Ray ray, float hit_dist, uint object, uint2 pixel, i
                 own.glow = 0.5 * (a.glow + b.glow);
             }
             else own = film_air(density_at, m);
+#endif
             float more = max(own.density, 0.0) * wide;
             sum += exp(-taken - 0.5 * more) * wide * own.glow;
             depth += more;

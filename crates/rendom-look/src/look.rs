@@ -4,7 +4,7 @@ use crate::SLANG_FOLDER;
 use crate::clusters::{Cluster, clusters};
 use crate::kinds::{self, Block, LookStage, Own};
 use crate::screen::{Pictures, Screen, screens};
-use crate::ground::ground_of;
+use crate::ground::{ground_of, GroundCarrier};
 use bytemuck::{NoUninit, Pod, Zeroable};
 use rendom_core::math::{Turn, Vec3, add, dot, mix, rotate};
 use rendom_core::{
@@ -824,7 +824,7 @@ pub struct Look<'a> {
     first: u32,
     /// Forces half-resolution depth-aware bilateral air.fog when requested via Quality::half_size (never in exact mode).
     half_air_override: bool,
-    fog_wind: Option<(FogAir, Kernel)>,
+    fog_wind: Option<(FogAir, Kernel, GroundCarrier<'a>)>,
     copies: Option<Buffer>,
     meshes: MeshSkins,
 }
@@ -1158,8 +1158,8 @@ impl<'a> Look<'a> {
             } else {
                 Field::new(Settings::default()).expect("still air")
             };
-            let ground = ground_of(film.scene, film.folder)?;
-            Some((FogAir::with_field(field, ground), made[i].clone()))
+            let (ground, carrier) = ground_of(film.scene, film.folder)?;
+            Some((FogAir::with_field(field, ground), made[i].clone(), carrier))
         } else {
             None
         };
@@ -1302,12 +1302,12 @@ impl<'a> Look<'a> {
     /// Records the fog displacement once at the opening of the frame. All
     /// shutter samples and the grain lighting can reuse the resulting image.
     pub fn fog_grid(&self, g: &mut Graph, state: &FrameState, tick: Tick) -> Result<Option<FogGrid>, Error> {
-        let Some((air, kernel)) = &self.fog_wind else { return Ok(None) };
+        let Some((air, kernel, carrier)) = &self.fog_wind else { return Ok(None) };
         let blocks = self.blocks(state)?;
         let fog = blocks.iter().rev()
             .find(|(name, _)| is_fog(self.film.scene.looks[**name].kind.as_str()))
             .expect("scene fog wind requires an air.fog look").1.own.fog;
-        Ok(Some(air.record(g, kernel, tick, state.camera.target, fog.floor, fog.height, fog.patch_size)))
+        Ok(Some(air.record(g, kernel, tick, state.camera.target, fog.floor, fog.height, fog.patch_size, carrier.offset(state)?)))
     }
 
     fn values(&self, g: &mut Graph, m: &Moment, fog_wind: Option<FogGrid>) -> Result<Buffers, Error> {

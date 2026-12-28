@@ -1321,7 +1321,7 @@ pub(crate) fn frame_inputs(
         let wind_packet = |tick: Tick| {
             let at = tick.seconds() as f32;
             let clock = field.as_ref().map(|f| f.clock_packet(at));
-            let wakes: Vec<_> = field.iter().flat_map(|f| f.wake_samples(at))
+            let wakes: Vec<_> = field.iter().flat_map(|f| f.wake_samples(at).chain(f.shelter_samples()))
                 .map(|p| [p.position_radius, p.axis_height, p.speeds]).collect();
             if wakes.is_empty() { json(&clock) } else { json(&(clock, wakes)) }
         };

@@ -355,11 +355,11 @@ fn the_wind_of_the_card_is_that_of_the_plain_version() {
 
 #[test]
 fn keyed_scene_wind_vortex_and_front_match_slang() {
-    use rendom_motion::wind::{Field, Key, PositionKey, Preset, Settings, Source, WakeTrack};
+    use rendom_motion::wind::{Field, Key, PositionKey, Preset, Settings, Source, WakeTrack, ObjectNames};
     use rendom_shader::ShaderSource;
 
     let (_one, gpu) = gpu();
-    let wind = Field::with_wakes(Settings {
+    let wind = Field::with_objects(Settings {
         seed: 9732,
         keys: vec![
             Key { at: 2.0, speed: Some(11.0), direction: Some(135.0), gust_strength: None },
@@ -373,21 +373,33 @@ fn keyed_scene_wind_vortex_and_front_match_slang() {
         }, Source::GustFront {
             position: [-2.0, 0.0, 0.0], direction: 14.0, width: 3.2,
             speed: 2.3, strength: 4.8,
-        }, Source::Wake { object: "runner".into() },
-           Source::Wake { object: "tower".into() }],
+        }, Source::Wake { object: "runner".into(), strength: 1.0 },
+           Source::Wake { object: ObjectNames::Many(vec!["tower".into(), "sill".into()]), strength: 1.0 },
+           Source::Shelter { object: "wall".into() }],
         ..Preset::WindyRidge.settings()
     }, vec![
-        WakeTrack { start: 0.0, step: 1.0, boxes: vec![
+        WakeTrack::new(0.0, 1.0, vec![
             ([-1.0, 0.0, 0.28], [0.8, 0.55, 1.7]),
             ([2.0, 0.0, 0.28], [0.8, 0.55, 1.7]),
-        ] },
-        WakeTrack { start: 0.0, step: 1.0, boxes: vec![
+        ], 0.0),
+        WakeTrack::new(0.0, 1.0, vec![
             ([0.0, 0.0, 0.9], [3.7, 3.2, 5.0]),
             ([0.0, 0.0, 4.1], [3.7, 3.2, 5.0]),
-        ] },
-    ]).unwrap();
-    let times = [-2.0, -0.1, 0.0, 0.41, 1.9999, 2.0, 2.0001, 4.35, 5.0, 18.5];
-    let places = [[0.0, 0.0, 0.0], [1.0, -0.5, 0.8], [-7.0, 12.0, 4.4], [-0.5, 0.25, 1.5]];
+        ], 0.0),
+        WakeTrack::new(0.0, 0.05, (0..101).map(|row| {
+            let z = ((row as f32 * 0.05 - 1.0).clamp(0.0, 1.0)) * 3.2;
+            ([0.0, -0.25, z], [2.4, 0.50, 0.14])
+        }).collect(), 0.0),
+    ], vec![([-1.0, -0.5, 1.0], [0.2, 1.2, 1.0])]).unwrap();
+    assert_eq!(wind.source_count(), 6);
+    let times = [-2.0, -0.1, 0.0, 0.41, 1.4, 1.9999, 2.0, 2.0001, 2.28, 2.7, 4.35, 5.0, 18.5];
+    let places = [[0.0, 0.0, 0.0], [1.0, -0.5, 0.8], [-7.0, 12.0, 4.4], [-0.5, 0.25, 1.5],
+        [-0.57,-0.75,2.95], [0.53, -0.66, 3.50]];
+    let after_stop = wind.wake_samples(2.05).nth(2).unwrap();
+    let settled = wind.wake_samples(4.5).nth(2).unwrap();
+    assert_eq!(after_stop.speeds[3], 3.0);
+    assert!(after_stop.speeds[2] > 0.5);
+    assert!(settled.speeds[2].abs() < 0.05);
     let mut args = Vec::<f32>::new();
     let mut sources = Vec::new();
     let mut expected = Vec::new();
@@ -439,7 +451,7 @@ void main(uint3 id : SV_DispatchThreadID)
     s.referenceHeight = args[i + 26];
     s.heightExponent = args[i + 27];
     s.seed = asuint(args[i + 28]);
-    result[id.x] = float4(wind(place, args[i + 3], s, w, sources, id.x * 4, 4), 0);
+    result[id.x] = float4(wind(place, args[i + 3], s, w, sources, id.x * 6, 6), 0);
 }
 "#).include_dir(rendom_motion::SLANG_FOLDER).include_dir(rendom_core::SLANG_FOLDER);
     let kernel = gpu.kernel(&Compiler::new().compile(&source).unwrap()).unwrap();

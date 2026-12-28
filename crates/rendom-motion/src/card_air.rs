@@ -18,7 +18,7 @@ const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_STEPS: i64 = 36_000;
 
 pub fn inherits(node: &crate::Node) -> bool {
-    matches!(node.operator.as_str(), "puff" | "drift")
+    matches!(node.operator.as_str(), "puff" | "drift" | "sway")
         && !node.set.keys().any(|key| key.as_str() == "wind")
 }
 
@@ -57,7 +57,7 @@ fn clock(field: &Field, span_count: usize) -> Clock {
     [
         s.gust_size.to_bits(), s.irregularity.to_bits(), s.turbulence.to_bits(),
         s.ground.to_bits(), s.reference_height.to_bits(), s.height_exponent.to_bits(),
-        s.seed, span_count as u32, s.sources.len() as u32, 0, 0, 0,
+        s.seed, span_count as u32, field.source_count() as u32, 0, 0, 0,
     ]
 }
 
@@ -151,7 +151,7 @@ pub struct Ground {
     pub top: f32,
 }
 
-pub type FogWords = [[f32; 4]; 4];
+pub type FogWords = [[f32; 4]; 5];
 
 /// Displacement of the fog texture, in a small trilinearly sampled world grid.
 /// The layers are stacked in one image so the sampling pass only needs two filtered reads.
@@ -194,12 +194,12 @@ impl FogAir {
     }
 
     pub fn record(&self, passes: &mut Passes, kernel: &Kernel, tick: Tick,
-                  target: [f32; 3], floor: f32, height: f32, patch_size: f32) -> FogGrid {
+                  target: [f32; 3], floor: f32, height: f32, patch_size: f32, carrier: [f32; 4]) -> FogGrid {
         let time = seconds(tick.0);
         let smallest_cell = if self.ground.is_some() { 0.43 } else { 0.7 };
         let step = (patch_size * 0.6).clamp(smallest_cell, 4.0);
         let base = self.field.settings.ground;
-        let ground_top = self.ground.as_ref().map_or(floor, |ground| ground.top.max(floor));
+        let ground_top = self.ground.as_ref().map_or(floor, |ground| (ground.top + carrier[2]).max(floor));
         let vertical = (height * 0.7).max((ground_top + height - floor) / 6.0).clamp(0.35, 18.0);
         let extent = FOG_SIDE as f32 * 0.5;
         let origin = [(target[0] / step).floor() * step - extent * step,
@@ -210,7 +210,8 @@ impl FogAir {
             [origin[0], origin[1], origin[2], time],
             [step, step, vertical, base],
             [travel[0], travel[1], self.field.settings.height_exponent, self.field.settings.reference_height],
-            self.ground.as_ref().map_or([0.0; 4], |g| [g.lower[0], g.lower[1], g.step[0], g.step[1]]),
+            self.ground.as_ref().map_or([0.0; 4], |g| [g.lower[0] + carrier[0], g.lower[1] + carrier[1], g.step[0], g.step[1]]),
+            carrier,
         ];
         let sources: Vec<_> = (0..FOG_STEPS).flat_map(|i| {
             self.field.source_samples(time - (i as f32 + 0.5) * FOG_INTERVAL)

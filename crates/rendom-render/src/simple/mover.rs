@@ -10,6 +10,7 @@ use rendom_geometry::{Field, with_field};
 use rendom_gpu::Kernel;
 use rendom_graph::{BufferId, Graph as Passes};
 use rendom_motion::card::{self, FieldNow};
+use rendom_motion::card_air::{Air, At, inherits};
 use rendom_motion::operator::Port;
 use rendom_look::Numbers;
 use rendom_motion::{Graph, Motion, Stored};
@@ -17,6 +18,7 @@ use std::sync::Arc;
 
 struct Object {
     mover: card::Mover,
+    air: Option<Arc<Air>>,
     kernel: Kernel,
     first: u32,
     still: Option<Tick>,
@@ -52,17 +54,30 @@ pub fn movers(
     film: Film,
 ) -> Result<Vec<Box<dyn Mover>>, Error> {
     let groups = world.groups.iter();
+    let air = if film.scene.wind.is_some() && groups.clone().any(|group| {
+        group.graph.nodes.iter().any(inherits)
+    }) {
+        let field = rendom_scene::wind_field(film.scene, &film.time.strikes)?.expect("scene wind");
+        Some(Arc::new(Air::with_field(shaders.gpu(), field)?))
+    } else {
+        None
+    };
     groups
-        .map(|group| Ok(Box::new(object(shaders, group, film)?) as Box<dyn Mover>))
+        .map(|group| Ok(Box::new(object(shaders, group, film, air.as_ref())?) as Box<dyn Mover>))
         .collect()
 }
 
-fn object(shaders: &mut Shaders, group: &Group, film: Film) -> Result<Object, Error> {
+fn object(shaders: &mut Shaders, group: &Group, film: Film, air: Option<&Arc<Air>>) -> Result<Object, Error> {
     let own = card::Film {
         operators: &film.scene.film.operators,
         folder: film.folder,
     };
-    let mover = card::Mover::new(shaders.gpu(), &group.table, &group.graph, &own)?;
+    let mover = if air.is_some() && group.graph.nodes.iter().any(inherits) {
+        card::Mover::new_windy(shaders.gpu(), &group.table, &group.graph, &own)?
+    } else {
+        card::Mover::new(shaders.gpu(), &group.table, &group.graph, &own)?
+    };
+    let air = air.filter(|_| mover.asks_wind()).cloned();
     let mut source = mover.source().clone();
     let mut numbers = None;
     if mover.asks_field() {
@@ -98,6 +113,7 @@ fn object(shaders: &mut Shaders, group: &Group, film: Film) -> Result<Object, Er
     Ok(Object {
         kernel: shaders.kernel(&source)?,
         mover,
+        air,
         first: group.first,
         still: group.still,
         simulated,
@@ -128,11 +144,21 @@ impl Mover for Object {
                 values: Some(upload(passes, "values", &numbers(moment.state, None))),
             })
         };
+        let field = field();
+        let move_rows = |passes: &mut Passes, values_only| {
+            if let Some(air) = &self.air {
+                let at = At { air, sources: air.sample(passes, tick), shot: tick..tick, bake: None };
+                self.mover.pass_in_air(passes, &self.kernel, &to, strikes, tick, field, &at, None)
+            } else if values_only {
+                self.mover.values_pass(passes, &self.kernel, &to, strikes, tick, field)
+            } else {
+                self.mover.pass_in_field(passes, &self.kernel, &to, strikes, tick, 0..self.mover.rows(), field)
+            }
+        };
         if let Some(own) = self.simulated.as_ref().filter(|own| tick > own.at) {
             // a stone that glows goes on cooling while it falls
             if !values.is_empty() {
-                let field = field();
-                self.mover.values_pass(passes, &self.kernel, &to, strikes, tick, field)?;
+                move_rows(passes, true)?;
             }
             let motion = Motion::new(&own.table, &own.graph, strikes)?;
             let mut now = motion.with_stored(Some(&*own.stored)).pieces(&own.rest, tick)?;
@@ -150,9 +176,6 @@ impl Mover for Object {
                 .threads([params.count, 1, 1]);
             return Ok(());
         }
-        let rows = 0..self.mover.rows();
-        let field = field();
-        self.mover
-            .pass_in_field(passes, &self.kernel, &to, strikes, tick, rows, field)
+        move_rows(passes, false)
     }
 }

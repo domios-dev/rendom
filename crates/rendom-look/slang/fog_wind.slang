@@ -4,6 +4,7 @@ struct FogWindMap
     float4 stepGround;
     float4 travelHeight;
     float4 groundGrid;
+    float4 carrier;
 };
 
 ConstantBuffer<FogWindMap> fogWindMap;
@@ -41,14 +42,19 @@ float3 fog_wind(float3 p) { return fog_wind_sample(p).xyz; }
 
 // Shared height above the static surface for cold fog and ground effects.
 // Return the scene floor outside the selected mesh or inside an atlas gap.
-float fog_ground_height(float2 p, float floor)
+float2 fog_ground_surface(float2 p, float floor)
 {
-    if (fogWindMap.groundGrid.z == 0.0) return floor;
+    if (fogWindMap.groundGrid.z == 0.0) return float2(floor, 0.0);
     float2 uv = (p - fogWindMap.groundGrid.xy) / fogWindMap.groundGrid.zw;
-    if (any(uv < 0.0) || any(uv > 95.0)) return floor;
-    return fogMotion.SampleLevel(fogMotionSampler,
-        (uv + float2(0.5, 192.5)) / float2(96.0, 288.0), 0.0).x;
+    if (any(uv < 0.0) || any(uv > 95.0)) return float2(floor, 0.0);
+    float2 surface = fogMotion.SampleLevel(fogMotionSampler,
+        (uv + float2(0.5, 192.5)) / float2(96.0, 288.0), 0.0).xw;
+    if (fogWindMap.carrier.w > 0.0)
+        surface.x = surface.y > 0.0 ? surface.x / surface.y : floor;
+    return surface;
 }
+
+float fog_ground_height(float2 p, float floor) { return fog_ground_surface(p, floor).x; }
 
 // Four corners of each bilinear terrain cell bound its interpolated height.
 // The grid bake keeps those bounds next to the height for ray traversal.

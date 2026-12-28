@@ -79,6 +79,25 @@ float3 windVortex(float3 place, float aboveGround, WindVortex source)
     float radius = source.positionRadius.w;
     float3 axis = source.axisHeight.xyz;
     float3 delta = place - source.positionRadius.xyz;
+    if (source.speeds.w == 3.0)
+    {
+        float3 edge = float3(axis.xy, 0.0);
+        float3 front = float3(axis.y, -axis.x, 0.0);
+        float3 up = float3(0.0, 0.0, axis.z);
+        float across = dot(delta, edge) / source.speeds.y;
+        float outside = dot(delta, front) / radius;
+        float high = dot(delta, up) / source.axisHeight.w;
+        float aa = across * across;
+        float span = saturate(1.0 - 0.60 * aa * aa);
+        float od = outside - 0.15, hd = high + 0.52;
+        float draw = max(1.0 - 0.39 * od * od - 0.90 * hd * hd, 0.0);
+        float oc = outside - 0.48, hc = high - 0.11;
+        float curl = max(1.0 - 0.54 * oc * oc - 1.65 * hc * hc, 0.0);
+        float speed = source.speeds.x, coast = source.speeds.z;
+        float normal = speed * draw * (-0.62 - 0.26 * high) + coast * curl * curl * (0.34 - 1.85 * high);
+        float vertical = speed * draw * (0.68 + 0.14 * outside) + coast * curl * curl * (0.86 - 0.99 * outside);
+        return (front * normal + up * vertical) * span;
+    }
     if (source.speeds.w == 1.0)
     {
         float across = dot(delta, axis) / radius;
@@ -152,13 +171,40 @@ public float3 wind(float3 place, float time, SceneWind s, WindSpan span)
 }
 
 
+float shelterFactor(float3 place, float2 way, WindVortex s)
+{
+    float3 d = place - s.positionRadius.xyz;
+    float3 halfSize = s.axisHeight.xyz;
+    float2 side = float2(-way.y, way.x);
+    float deep = dot(halfSize.xy, abs(way));
+    float wide = dot(halfSize.xy, abs(side));
+    float lee = dot(d.xy, way) - deep;
+    float core = max(0.0, wide - max(lee, 0.0) * 0.085);
+    float edges = 1.0 - smoothstep(core * 0.66, core + 0.22 * halfSize.z, abs(dot(d.xy, side)));
+    float top = 1.0 - smoothstep(0.54 * halfSize.z, 1.12 * halfSize.z, d.z);
+    float tail = smoothstep(-0.2 * halfSize.z, 0.25 * halfSize.z, lee)
+        * (1.0 - smoothstep(2.52 * halfSize.z, 9.0 * halfSize.z, lee));
+    return 1.0 - 0.95 * edges * top * tail;
+}
+
 // A caller can upload the sampled source list once and reuse it across its queries.
 public float3 wind(float3 place, float time, SceneWind s, WindSpan span,
                    StructuredBuffer<WindVortex> sources, uint first, uint count)
 {
     float3 velocity = wind(place, time, s, span);
     float aboveGround = max(0.0, place.z - s.ground);
-    for (uint i = 0; i < count; ++i)
-        velocity += windVortex(place, aboveGround, sources[first + i]);
+    uint i = 0;
+    for (; i < count; ++i)
+    {
+        WindVortex source = sources[first + i];
+        if (source.speeds.w == 4.0) break;
+        velocity += windVortex(place, aboveGround, source);
+    }
+    if (i < count && length(velocity.xy) > 1e-4)
+    {
+        float2 way = normalize(velocity.xy);
+        for (; i < count; ++i)
+            velocity *= shelterFactor(place, way, sources[first + i]);
+    }
     return velocity;
 }

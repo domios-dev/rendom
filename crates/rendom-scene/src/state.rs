@@ -276,12 +276,20 @@ pub(crate) fn wake_solid(object: &Object) -> bool {
         Build::Field { shape: Some(_), .. })
 }
 
+pub(crate) fn shelter_solid(object: &Object) -> bool {
+    wake_solid(object) && is_static_rest_object(object)
+}
+
 /// Objects whose scene motion contributes to the wind and its render identity.
 pub fn wake_objects(scene: &Scene) -> impl Iterator<Item = &Object> {
     let wind = scene.wind.as_ref().map(|wind| wind.settings());
     scene.objects.iter().filter(move |object| {
         wind.as_ref().is_some_and(|settings| settings.sources.iter().any(|source| {
-            matches!(source, WindSource::Wake { object: name } if object.name.as_str() == name)
+            match source {
+                WindSource::Wake { object: names, .. } => names.names().iter().any(|name| object.name.as_str() == name),
+                WindSource::Shelter { object: name } => object.name.as_str() == name,
+                _ => false,
+            }
         }))
     })
 }
@@ -295,32 +303,54 @@ pub fn wind_field(scene: &Scene, strikes: &Strikes) -> Result<Option<WindField>,
         Failure::Refused, "wind.wake", message,
         "name a solid scene object moved by an engine motion operator",
     );
+    let shelters = settings.sources.iter().filter_map(|source| match source {
+        WindSource::Shelter { object } => Some(object),
+        _ => None,
+    }).map(|name| {
+        let object = scene.object(name).filter(|object| shelter_solid(object))
+            .ok_or_else(|| err(format!("wind shelter {name:?} needs a stationary solid")))?;
+        let own = space_at(object, strikes, Tick(0))??;
+        let half = own.corners().into_iter().fold([0.0_f32; 3], |half, corner| {
+            std::array::from_fn(|i| half[i].max((corner[i] - own.middle[i]).abs()))
+        });
+        Ok((own.middle, half.map(|axis| axis.max(0.01))))
+    }).collect::<Result<Vec<_>, Error>>()?;
     let mut tracks = Vec::new();
-    for source in &settings.sources {
-        let WindSource::Wake { object: name } = source else { continue };
+    let names = settings.sources.iter().flat_map(|source| match source {
+        WindSource::Wake { object, .. } => object.names(),
+        _ => &[],
+    });
+    let mut end = None;
+    for name in names {
         let object = scene.objects.iter().find(|object| object.name.as_str() == name)
             .ok_or_else(|| err(format!("wind wake object {name:?} does not exist")))?;
         if !wake_solid(object) {
             return Err(err(format!("wind wake object {name:?} needs one moving solid")));
         }
         if is_static_rest_object(object) {
-            tracks.push(WakeTrack { start: 0.0, step: 1.0, boxes: vec![(object.at, object.body()); 2] });
+            tracks.push(WakeTrack::new(0.0, 1.0, vec![(object.at, object.body()); 2], object.yaw));
             continue;
         }
-        let end = scene.shots.iter().try_fold(Tick(0), |end, shot| {
-            shot.to.resolve(strikes).map(|to| end.max(to))
-        })?;
+        let end = match end {
+            Some(end) => end,
+            None => {
+                let last = scene.shots.iter().try_fold(Tick(0), |end, shot| {
+                    shot.to.resolve(strikes).map(|to| end.max(to))
+                })?;
+                end = Some(last);
+                last
+            }
+        };
         let step = 800_i64.max(end.0.div_euclid(216_000) + 1);
         let count = end.0.max(0).div_euclid(step) + 2;
         let mut boxes = Vec::with_capacity(count as usize);
         for row in 0..count {
             let at = space_at(object, strikes, Tick(row * step))??;
-            let [x,y,z] = at.middle;
-            boxes.push(([x,y,z - at.size[2] * 0.33], at.size));
+            boxes.push((at.middle, at.size));
         }
-        tracks.push(WakeTrack { start: 0.0, step: Tick(step).seconds() as f32, boxes });
+        tracks.push(WakeTrack::new(0.0, Tick(step).seconds() as f32, boxes, object.yaw));
     }
-    WindField::with_wakes(settings, tracks).map(Some).map_err(|fault| err(fault.into()))
+    WindField::with_objects(settings, tracks, shelters).map(Some).map_err(|fault| err(fault.into()))
 }
 
 /// The inner error is the answer that only the card knows the place.
