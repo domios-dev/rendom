@@ -3,6 +3,8 @@
 RWStructuredBuffer<BounceSample> bounce_out;
 StructuredBuffer<Hit> hits;
 #if BOUNCE_FILTER
+#define SHADOW_PARAMS_ONLY 1
+#include "fast_shadows.slang"
 StructuredBuffer<BounceSample> bounce_in;
 #else
 #include "fog.slang"
@@ -106,7 +108,8 @@ void main(uint3 id : SV_DispatchThreadID)
                 int2 p = int2(id.xy) + int2(dx, dy);
                 if (any(p < 0) || any(p >= int2(size))) continue;
                 uint other = uint(p.y) * size.x + uint(p.x);
-                float w = bounceWeight(bounce_in[other].guide, guide.object, guide.distance, normal, guide.normal, point, guide.plane)
+                float w = bounceWeight(bounce_in[other].guide, guide.object, guide.distance, normal,
+                                       guide.normal, point, guide.plane, sparams.soft_shadows.x == NONE)
                     / (1.0 + 0.2 * float(radius2));
                 sky += w * bounce_in[other].sky;
 #if TRACE_SURFACE_BOUNCE

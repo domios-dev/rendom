@@ -73,6 +73,77 @@ StructuredBuffer<Shown> shown;
 StructuredBuffer<LookStage> stage;
 StructuredBuffer<Lamp> lamps;
 
+#if SOFT_SHADOWS
+#include "area_visibility.slang"
+StructuredBuffer<AreaVisibility> area_visibility;
+
+float unfilteredAreaShadow(float3 from, float3 way, float end, float slope)
+{
+    float3 a, b;
+    areaBasis(way, a, b);
+    float visibility = 0.0;
+    const uint taps = 8u;
+    for (uint i = 0u; i < taps; ++i)
+    {
+        float2 disc = on_disc(float2((float(i) + 0.5) / float(taps), frac(float(i) * 0.618034)));
+        float3 ray = way + slope * (disc.x * a + disc.y * b);
+        float length_scale = length(ray);
+        visibility += traceShadow(from, ray / length_scale, min(end * length_scale, FARTHEST));
+    }
+    return visibility / float(taps);
+}
+
+float areaShadow(Hit h, uint2 pixel, uint slot, float3 from, float3 way, float end, float slope)
+{
+    uint2 size = areaGridSize();
+    float2 at = (float2(pixel) - 2.0) * 0.25;
+    int2 base = int2(floor(at));
+    float2 share = frac(at);
+    float3 point = h.place - frame.eye;
+    uint packed = pack_normal(h.normal);
+    float plane = dot(unpack_normal(packed), point);
+    float lit = 0.0, weight = 0.0, near_blocker = 0.0;
+    [unroll]
+    for (int dy = 0; dy <= 1; dy++)
+        [unroll]
+        for (int dx = 0; dx <= 1; dx++)
+        {
+            uint2 cell = uint2(clamp(base + int2(dx, dy), int2(0), int2(size) - 1));
+            AreaVisibility sample = area_visibility[cell.y * size.x + cell.x];
+            float w = areaReceiverWeight(sample.guide, h, point, packed, plane)
+                * (dx == 0 ? 1.0 - share.x : share.x) * (dy == 0 ? 1.0 - share.y : share.y);
+            lit += w * sample.lit[slot];
+            weight += w;
+            near_blocker += w * sample.near_blocker[slot];
+        }
+    // Thin pieces and the ground just behind a silhouette may have no
+    // accepted neighbour. A centre-only fallback would flash a hard shadow there.
+    if (weight < 1e-4) return unfilteredAreaShadow(from, way, end, slope);
+
+    float visibility = lit / weight;
+    if (visibility <= 0.0) return 0.0;
+    if (visibility >= 0.999 && near_blocker <= 1e-4) return visibility;
+    float contact = min(end, 0.15);
+    float t = closestBlocker(from, way, contact);
+    if (t == contact && near_blocker <= 1e-4) return visibility;
+
+    // Resolve the small contact penumbra at full resolution. A centre hit
+    // alone could switch off the entire emitter when a shoe crosses that ray.
+    float3 a, b;
+    areaBasis(way, a, b);
+    float covered = 0.0;
+    const uint taps = 12u;
+    for (uint i = 0u; i < taps; ++i)
+    {
+        float2 disc = on_disc(float2((float(i) + 0.5) / float(taps), frac(float(i) * 0.618034)));
+        float3 dir = normalize(way + slope * (disc.x * a + disc.y * b));
+        float blocker = closestBlocker(from, dir, contact);
+        if (blocker < contact) covered += 1.0 - smoothstep(0.05, 0.15, blocker);
+    }
+    return min(visibility, 1.0 - covered / float(taps));
+}
+#endif
+
 float lampShadow(float3 from, float3 to, float3 way, float distance, Lamp lamp)
 {
     if (lamp.thick <= 0.0 || any(lamp.across != 0.0))
@@ -527,7 +598,8 @@ void indirectAt(uint2 pixel, Hit h, float bounce_share, out float3 sky, out floa
         {
             uint2 p = uint2(clamp(base + int2(dx, dy), int2(0), int2(size) - 1));
             uint slot = p.y * size.x + p.x;
-            float w = bounceWeight(bounce_columns[slot].guide, h.object, h.distance, h.normal, packed, point, plane)
+            float w = bounceWeight(bounce_columns[slot].guide, h.object, h.distance, h.normal,
+                                   packed, point, plane, sparams.soft_shadows.x == NONE)
                 * (dx == 0 ? 1.0 - share.x : share.x) * (dy == 0 ? 1.0 - share.y : share.y);
             sky += w * bounce_columns[slot].sky;
             weights += w;
@@ -611,13 +683,23 @@ void main(uint3 id : SV_DispatchThreadID)
         if (!has_albedo && l.draw <= 0.0 && !FILM_LIGHT) continue;
 
         float lit = 0.0;
+#if SOFT_SHADOWS
+        uint slot = i == 0u ? areaSlot(AREA_KEY) : NONE;
+#endif
         if (facing)
         {
-#if MESHES
-            if (i == 0) lit = meshSunShadow(h, way, l.size, at, packed_face);
+#if SOFT_SHADOWS
+            if (slot != NONE)
+                lit = areaShadow(h, pixel, slot, off_surface(h, 0.0, way), way, FARTHEST, tan(radians(0.5 * l.size)));
             else
 #endif
-            lit = traceShadow(off_surface(h, 0.0, way), way, FARTHEST);
+            {
+#if MESHES
+                if (i == 0) lit = meshSunShadow(h, way, l.size, at, packed_face);
+                else
+#endif
+                lit = traceShadow(off_surface(h, 0.0, way), way, FARTHEST);
+            }
         }
         float3 source = far_light(l, h.place);
         float3 col = source;
@@ -659,6 +741,8 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
 #if MESHES && !FILM_LIGHT
         all *= lit;
+#elif SOFT_SHADOWS && !FILM_LIGHT
+        if (slot != NONE) all *= lit;
 #endif
         sum += all + lit * line;
     }
@@ -684,8 +768,7 @@ void main(uint3 id : SV_DispatchThreadID)
         }
     }
 
-    // Active small lamps (lanterns & glowing panes): deterministic noise-free evaluation!
-    // Ordinary lamps use a single ray. A carried ball samples its area at fixed positions.
+    // Active small lamps and glowing panes.
     if (frame.lamps > 0u && (has_albedo || FILM_LIGHT))
     {
         uint max_direct = min(frame.lamps, 32u);
@@ -693,7 +776,8 @@ void main(uint3 id : SV_DispatchThreadID)
         float best_score = 0.0;
         float3 from = off_surface(h, 0.0, h.normal);
 
-        // First pass: find strongest lamp if > 4 lamps, else shadow-test each active lamp directly.
+        // Test each lamp directly in a small array. In a dense array only
+        // the strongest lamp at each receiver casts a shadow.
         if (max_direct <= 8u)
         {
             for (uint i = 0; i < max_direct; i++)
@@ -713,9 +797,24 @@ void main(uint3 id : SV_DispatchThreadID)
                     col *= abs(dot(pn, way));
                 }
                 if (brightness(col) * max(nl, 0.0) < 1e-4) continue;
-                float lit = nl > 0.0 ? lampShadow(from, to, way, d, l) : 0.0;
+#if SOFT_SHADOWS
+                uint slot = areaSlot(i);
+#endif
+                float lit = 0.0;
+                if (nl > 0.0)
+                {
+#if SOFT_SHADOWS
+                    if (slot != NONE)
+                        lit = areaShadow(h, pixel, slot, from, way, d, l.radius / d);
+                    else
+#endif
+                        lit = lampShadow(from, to, way, d, l);
+                }
                 arrives += lit * saturate(dot(k.normal, way)) * brightness(col);
                 float3 all = leavesLight(h, s, k, view, lit, way, l.index, col);
+#if SOFT_SHADOWS && !FILM_LIGHT
+                if (slot != NONE) all *= lit;
+#endif
                 sum += max(all, 0.0);
             }
         }

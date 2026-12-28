@@ -468,7 +468,7 @@ struct LampAt {
     radius: f32,
     cast: f32,
     soft_radius: f32,
-    unused: f32,
+    carrier: u32,
 }
 
 #[repr(C)]
@@ -1377,6 +1377,14 @@ impl<'a> Look<'a> {
             if scene.looks[*name].kind.as_str() == "light.small" {
                 let s = block.own.small;
                 let carried = m.hanging_lights.and_then(|lights| lights.get(*name)).copied();
+                let carrier = carried
+                    .and_then(|_| {
+                        scene.objects.iter().find(|object| {
+                            matches!(&object.build, rendom_scene::Build::Mesh { hang: Some(hang), .. }
+                                if hang.light.as_ref().is_some_and(|light| &light.look == *name))
+                        })
+                    })
+                    .map_or(0, |object| object.id().0);
                 places.push(LampAt {
                     place: carried.unwrap_or(s.place),
                     seed: 0,
@@ -1388,7 +1396,7 @@ impl<'a> Look<'a> {
                     radius: s.size,
                     cast: 1.0,
                     soft_radius: carried.map_or(0.0, |_| s.size),
-                    unused: 0.0,
+                    carrier,
                 });
                 lights += 1;
             }
@@ -1427,7 +1435,7 @@ impl<'a> Look<'a> {
                     radius: 0.0,
                     cast,
                     soft_radius: 0.0,
-                    unused: 0.0,
+                    carrier: 0,
                 });
             }
             lights += panes.rest.len() as u32;
@@ -1465,7 +1473,7 @@ impl<'a> Look<'a> {
                     radius: 0.0,
                     cast: share * grown[0].min(1.0) * grown[2].min(1.0),
                     soft_radius: 0.0,
-                    unused: 0.0,
+                    carrier: 0,
                 });
                 lights += 1;
             }
@@ -2879,6 +2887,24 @@ impl<'a> Look<'a> {
                 .any(|object| object.casts && object.seen != rendom_scene::Seen::Mirror)
     }
 
+    /// Whether this scene can use the fast area visibility pass.
+    pub fn fast_soft_shadows(&self) -> bool {
+        let scene = self.film.scene;
+        scene.looks.iter().any(|(name, look)| match look.kind.as_str() {
+            "light.small" => true,
+            "light.key" => {
+                look.values
+                    .iter()
+                    .any(|(key, value)| key.as_str() == "size" && value[0] > 3.0)
+                    || {
+                        let track = format!("{name}.size");
+                        scene.tracks.keys().any(|key| key.as_str() == track)
+                    }
+            }
+            _ => false,
+        })
+    }
+
     /// Uploads all look/lamp/post buffers and builds the lamp & cluster tables for one fast-rasterized frame.
     pub fn fast_stage(&self, g: &mut Graph, m: &Moment, rest: BufferId) -> Result<FastStage, Error> {
         let fog_wind = self.fog_grid(g, m.state, Tick(i64::from(m.tick)))?;
@@ -2937,6 +2963,50 @@ impl<'a> Look<'a> {
             && (key
                 || sky.fill.into_iter().chain(sky.low).chain(sky.high).chain(sky.glow).any(|v| v > 0.0)
                 || (moon.bright > 0.0 && moon.halo > 0.0 && moon.colour.iter().any(|&v| v > 0.0)));
+        // Rank emitters independently of the camera and receiver so a moving
+        // light does not switch between soft and hard shadows across a surface.
+        let mut soft_shadows = [NONE; 2];
+        let mut strength = [0.0; 2];
+        let luma = [0.2126, 0.7152, 0.0722];
+        if key && v.set.key.size > 3.0 {
+            soft_shadows[0] = NONE - 1;
+            strength[0] = f32::INFINITY;
+        }
+        // Dense lamp arrays already choose a single caster per receiver.
+        // Keep that policy for those arrays, where global ranking would also
+        // change which lights cast a shadow.
+        if frame.lamps <= 8 {
+            // Compare fill lamps at one metre with the full strength of an
+            // unpooled key. A weak accent need not consume a visibility slot.
+            let minimum = if v.set.key.pool >= 1_000_000.0 {
+                0.1 * v.set.key.strength * dot(v.set.key.colour, luma)
+            } else {
+                0.0
+            };
+            for (i, lamp) in v.places.iter().enumerate() {
+                if lamp.pane != NONE || lamp.radius <= 0.001 {
+                    continue;
+                }
+                let power = dot(lamp.colour, luma);
+                if power <= minimum {
+                    continue;
+                }
+                let brighter = |slot: usize| {
+                    power > strength[slot]
+                        || (power == strength[slot]
+                            && v.places.get(soft_shadows[slot] as usize).is_some_and(|other| lamp.index < other.index))
+                };
+                if brighter(0) {
+                    soft_shadows[1] = soft_shadows[0];
+                    strength[1] = strength[0];
+                    soft_shadows[0] = i as u32;
+                    strength[0] = power;
+                } else if brighter(1) {
+                    soft_shadows[1] = i as u32;
+                    strength[1] = power;
+                }
+            }
+        }
         Ok(FastStage {
             frame,
             fog_wind,
@@ -2964,6 +3034,8 @@ impl<'a> Look<'a> {
             key_shafts,
             cold_fog: v.set.fog.cold > 0.0 && v.set.fog.dense > 0.0,
             indirect,
+            soft_shadows,
+            shadow_carriers: soft_shadows.map(|i| v.places.get(i as usize).map_or(0, |l| l.carrier)),
             bounce_objects: if frame.bounces > 0 && key {
                 frame.objects
             } else {
@@ -3097,6 +3169,9 @@ pub struct FastStage {
     pub key_shafts: bool,
     pub cold_fog: bool,
     pub indirect: bool,
+    /// Two emitters for the fast visibility grid. MAX is empty, MAX-1 is the key.
+    pub soft_shadows: [u32; 2],
+    pub shadow_carriers: [u32; 2],
     pub bounce_objects: u32,
 }
 
