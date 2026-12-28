@@ -5,6 +5,7 @@
 #include "air_common.slang"
 #include "raster_camera.slang"
 #include "fast_shadows.slang"
+#include "fast_gbuf.slang"
 
 struct AirRibbonSegGpu
 {
@@ -19,7 +20,7 @@ StructuredBuffer<LookStage> stage;
 StructuredBuffer<AirVolumeGpu> volumes;
 StructuredBuffer<AirRibbonSegGpu> ribbon_segs;
 StructuredBuffer<AirObstacleGpu> air_obstacles;
-StructuredBuffer<Hit> hits;
+StructuredBuffer<FastHit> hits;
 Texture3D<float4> cloud_shape_tex;
 Texture3D<float4> cloud_detail_tex;
 SamplerState cloud_wrap_sampler;

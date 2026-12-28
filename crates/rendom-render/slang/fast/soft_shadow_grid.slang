@@ -3,8 +3,9 @@
 #include "fast_shadows.slang"
 #include "bounce_samples.slang"
 #include "area_visibility.slang"
+#include "fast_gbuf.slang"
 
-StructuredBuffer<Hit> hits;
+StructuredBuffer<FastHit> hits;
 RWStructuredBuffer<AreaVisibility> area_out;
 
 #if FILTER_GRID
@@ -95,7 +96,7 @@ void main(uint3 id : SV_DispatchThreadID)
     uint2 size = areaGridSize();
     if (any(id.xy >= size)) return;
     uint at = id.y * size.x + id.x;
-    Hit h = hits[index_of(areaPixel(id.xy))];
+    Hit h = fastUnpackHitBasic(hits[index_of(areaPixel(id.xy))]);
     AreaVisibility sample = {};
 #if FILTER_GRID
     sample = area_in[at];
