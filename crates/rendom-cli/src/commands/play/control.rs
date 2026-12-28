@@ -1,5 +1,6 @@
-use super::edit::Action as EditAction;
+use super::edit::{Action as EditAction, CameraField};
 use super::gizmo::Mode as EditMode;
+use super::path::{KeyPart, vfov_from_mm};
 use super::{COMMANDS, PlayClock, ShotSpan, resolve_moment, usage_error};
 use rendom_core::{Error, Failure, FilmTime};
 use serde_json::{Value, json};
@@ -53,10 +54,28 @@ pub(super) struct Request {
     pub focus: Option<Option<String>>,
     pub note: Option<Option<(String, Option<Duration>)>>,
     pub choose: Option<Option<String>>,
+    pub path: Option<bool>,
+    pub path_key: Option<Option<usize>>,
+    pub key_part: Option<KeyPart>,
     pub edit: Option<EditAction>,
+    pub camera_key_edit: Option<CameraKeyEditRequest>,
     pub tool: Option<EditMode>,
     pub copy_camera: bool,
     pub picture: Option<(std::path::PathBuf, bool)>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct CameraKeyEditRequest {
+    pub key: Option<usize>,
+    pub field: CameraKeyEditField,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum CameraKeyEditField {
+    Pos([f64; 3]),
+    Target([f64; 3]),
+    Vfov(f64),
+    LensMm(f64),
 }
 
 fn edit_action(value: &Value) -> Result<EditAction, Error> {
@@ -136,6 +155,72 @@ fn edit_action(value: &Value) -> Result<EditAction, Error> {
     }
 }
 
+fn camera_key_edit(value: &Value) -> Result<CameraKeyEditRequest, Error> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| usage("camera_key needs an object with pos, target, vfov or lens"))?;
+    let key = obj
+        .get("key")
+        .map(|v| {
+            v.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| usage("camera_key.key needs a non-negative integer"))
+        })
+        .transpose()?;
+    let vec3 = |v: &Value, label: &str| -> Result<[f64; 3], Error> {
+        let Some([x, y, z]) = v.as_array().map(Vec::as_slice) else {
+            return Err(usage(format!("{label} needs [x, y, z]")));
+        };
+        let num = |a: &Value| {
+            a.as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| usage(format!("{label} must contain finite numbers")))
+        };
+        Ok([num(x)?, num(y)?, num(z)?])
+    };
+    let field = if let Some(pos) = obj.get("pos") {
+        CameraKeyEditField::Pos(vec3(pos, "pos")?)
+    } else if let Some(target) = obj.get("target") {
+        CameraKeyEditField::Target(vec3(target, "target")?)
+    } else if let Some(vfov) = obj.get("vfov") {
+        let deg = vfov
+            .as_f64()
+            .filter(|n| n.is_finite() && *n > 0.0 && *n < 180.0)
+            .ok_or_else(|| usage("vfov must be between 1 and 179 degrees"))?;
+        CameraKeyEditField::Vfov(deg)
+    } else if let Some(lens) = obj.get("lens") {
+        let mm = lens
+            .as_f64()
+            .filter(|n| n.is_finite() && (8.0..=400.0).contains(n))
+            .ok_or_else(|| usage("lens must be between 8 and 400 mm"))?;
+        CameraKeyEditField::LensMm(mm)
+    } else {
+        return Err(usage("camera_key needs pos, target, vfov or lens"));
+    };
+    Ok(CameraKeyEditRequest { key, field })
+}
+
+pub(super) fn resolve_camera_key_edit(
+    req: &CameraKeyEditRequest,
+    shot: &str,
+    slot: Option<usize>,
+    aspect: f32,
+) -> EditAction {
+    let field = match req.field {
+        CameraKeyEditField::Pos(p) => CameraField::Pos(p),
+        CameraKeyEditField::Target(t) => CameraField::Target(t),
+        CameraKeyEditField::Vfov(v) => CameraField::Vfov(v),
+        CameraKeyEditField::LensMm(mm) => {
+            CameraField::Vfov(f64::from(vfov_from_mm(mm as f32, aspect)))
+        }
+    };
+    EditAction::CameraKey {
+        shot: shot.to_owned(),
+        index: slot,
+        field,
+    }
+}
+
 fn duration(value: &Value) -> Result<Duration, Error> {
     let seconds = value
         .as_f64()
@@ -195,7 +280,7 @@ impl Request {
         if object.contains_key("edit")
             && object
                 .keys()
-                .any(|key| !matches!(key.as_str(), "choose" | "edit"))
+                .any(|key| !matches!(key.as_str(), "choose" | "path" | "path_key" | "edit"))
         {
             return Err(usage("send an edit with its selection in one request"));
         }
@@ -266,7 +351,36 @@ impl Request {
                     })
                 }
                 "choose" => request.choose = Some((!value.is_null()).then(text).transpose()?),
-                "edit" => request.edit = Some(edit_action(value)?),
+                "path" => request.path = Some(boolean()?),
+                "path_key" => {
+                    request.path_key = Some(if value.is_null() {
+                        None
+                    } else {
+                        Some(
+                            value
+                                .as_u64()
+                                .and_then(|n| usize::try_from(n).ok())
+                                .ok_or_else(|| usage("path_key needs a non-negative integer or null"))?,
+                        )
+                    })
+                }
+                "key_part" => {
+                    request.key_part = Some(match text()?.as_str() {
+                        "pos" => KeyPart::Pos,
+                        "target" => KeyPart::Target,
+                        _ => return Err(usage("key_part needs pos or target")),
+                    })
+                }
+                "edit" => {
+                    if let Some(obj) = value.as_object()
+                        && let Some(ck) = obj.get("camera_key")
+                        && obj.len() == 1
+                    {
+                        request.camera_key_edit = Some(camera_key_edit(ck)?);
+                    } else {
+                        request.edit = Some(edit_action(value)?);
+                    }
+                }
                 "tool" => {
                     request.tool = Some(match text()?.as_str() {
                         "move" => EditMode::Move,
@@ -427,6 +541,51 @@ pub(super) fn plain(words: &[String]) -> Result<Value, Error> {
                     .parse::<bool>()
                     .map_err(|_| usage("fullscreen needs true or false"))?
             ),
+            "path" => json!(match value.as_str() {
+                "on" | "true" => true,
+                "off" | "false" => false,
+                _ => return Err(usage("path needs on or off")),
+            }),
+            "path-key" => {
+                let v = if value == "none" {
+                    Value::Null
+                } else {
+                    json!(
+                        value
+                            .parse::<usize>()
+                            .map_err(|_| usage("path-key needs a key index or none"))?
+                    )
+                };
+                if fields.insert("path_key".into(), v).is_some() {
+                    return Err(usage("--path-key was given twice"));
+                }
+                continue;
+            }
+            "key-part" => {
+                if fields
+                    .insert("key_part".into(), Value::String(value.clone()))
+                    .is_some()
+                {
+                    return Err(usage("--key-part was given twice"));
+                }
+                continue;
+            }
+            "lens" | "vfov" => {
+                let n = value
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite() && *n > 0.0)
+                    .ok_or_else(|| usage(format!("{name} needs a positive number")))?;
+                let payload = if name == "lens" {
+                    json!({"camera_key": {"lens": n}})
+                } else {
+                    json!({"camera_key": {"vfov": n}})
+                };
+                if fields.insert("edit".into(), payload).is_some() {
+                    return Err(usage("choose one edit action"));
+                }
+                continue;
+            }
             "move" | "turn" | "size" => {
                 let data: Value = if name == "move" {
                     let numbers = value
