@@ -260,6 +260,7 @@ pub(crate) struct Fast<'a> {
     geometry: Geometry,
     look: Look<'a>,
     pipe_mesh: GraphicsPipeline,
+    pipe_mesh_instanced: GraphicsPipeline,
     pipe_mesh_lod: GraphicsPipeline,
     pipe_boxes: GraphicsPipeline,
     pipe_planes: GraphicsPipeline,
@@ -414,6 +415,13 @@ impl<'a> Fast<'a> {
                 .entry("vs_mesh")
                 .stage(Stage::Vertex),
         )?;
+        let vs_mesh_instanced = shaders.compile(
+            &raster_base
+                .clone()
+                .define("MODE", 5)
+                .entry("vs_mesh_instanced")
+                .stage(Stage::Vertex),
+        )?;
         let vs_mesh_lod = shaders.compile(
             &raster_base
                 .clone()
@@ -457,6 +465,7 @@ impl<'a> Fast<'a> {
             .map_err(of_card)
         };
         let pipe_mesh = make_pipe("fast.raster.mesh", &vs_mesh)?;
+        let pipe_mesh_instanced = make_pipe("fast.raster.mesh_instanced", &vs_mesh_instanced)?;
         let pipe_mesh_lod = make_pipe("fast.raster.mesh_lod", &vs_mesh_lod)?;
         let pipe_boxes = make_pipe("fast.raster.boxes", &vs_boxes)?;
         let pipe_planes = make_pipe("fast.raster.planes", &vs_planes)?;
@@ -609,6 +618,7 @@ impl<'a> Fast<'a> {
             geometry,
             look,
             pipe_mesh,
+            pipe_mesh_instanced,
             pipe_mesh_lod,
             pipe_boxes,
             pipe_planes,
@@ -1228,6 +1238,25 @@ impl<'a> Fast<'a> {
         let far_box_buf = (!far_box_rows.is_empty())
             .then(|| upload(&mut passes, "far box rows", &far_box_rows));
 
+        let mut copy_mesh_rows_all: Vec<u32> = Vec::new();
+        let mut copy_mesh_batches: Vec<(u32, u32, u32, u32, u32)> = Vec::new();
+        for batch in &raster.instanced_mesh_draws {
+            if batch.rows.is_empty() {
+                continue;
+            }
+            let base = copy_mesh_rows_all.len() as u32;
+            copy_mesh_rows_all.extend_from_slice(&batch.rows);
+            copy_mesh_batches.push((
+                base,
+                batch.rows.len() as u32,
+                batch.first_triangle,
+                batch.triangle_count,
+                batch.first_corner,
+            ));
+        }
+        let copy_mesh_rows_buf = (!copy_mesh_rows_all.is_empty())
+            .then(|| upload(&mut passes, "copy mesh rows", &copy_mesh_rows_all));
+
         let vis_ms = passes.temp_image(
             "vis msaa",
             ImageDesc::msaa(size[0], size[1], Format::Rg32Uint, 4),
@@ -1250,6 +1279,33 @@ impl<'a> Fast<'a> {
             rp = rp.draw_direct(draw, 36, near_box_rows.len() as u32, 0, 0);
         }
         if let Some(m) = raster.meshes {
+            if let Some(rows_buf) = copy_mesh_rows_buf {
+                for &(base_inst, count, first_triangle, triangle_count, first_corner) in &copy_mesh_batches {
+                    let push = DrawPush {
+                        row: base_inst,
+                        first_corner,
+                        kind: KIND_MESH,
+                        first_tri: 0,
+                    };
+                    let draw = DrawBuilder::new(&self.pipe_mesh_instanced)
+                        .constants("cam", &cam)
+                        .constants("draw", &push)
+                        .read("rest", raster.rest)
+                        .read("now", raster.now)
+                        .read("copy_rest", stage.copies)
+                        .read("copy_mesh_rows", rows_buf)
+                        .read("mesh_corners", m[3]);
+                    rp = rp.draw_indexed(
+                        draw,
+                        m[2],
+                        first_triangle * 3,
+                        triangle_count * 3,
+                        0,
+                        count,
+                        0,
+                    );
+                }
+            }
             let cmd_stride = size_of::<DrawIndexedIndirectCommand>() as u32;
             for plan in &mesh_plan {
                 match *plan {
@@ -1596,7 +1652,7 @@ impl<'a> Fast<'a> {
                 .read("shown", shown)
                 .read("names", stage.named)
                 .update("bounce_tints", tints)
-                .threads(size.map(|n| n.div_ceil(16)));
+                .threads(size.map(|n| n.div_ceil(4)));
             tints
         } else {
             stage.named

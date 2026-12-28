@@ -195,7 +195,7 @@ float sunBlocker(RaytracingAccelerationStructure accel, float3 origin, float3 wa
     q.Proceed();
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return 1.0;
     float distance = q.CommittedRayT();
-    if (q.CommittedInstanceID() != row || distance >= reach) return 0.0;
+    if (q.CommittedInstanceID() != pieceRow(row) || distance >= reach) return 0.0;
 #if SKINS
     // A front-face hit on another part is a caster. A back-face hit can be
     // the ray exiting the receiving shell through its lining.
@@ -604,7 +604,7 @@ void indirectAt(uint2 pixel, Hit h, float bounce_share, out float3 sky, out floa
         {
             uint2 p = uint2(clamp(base + int2(dx, dy), int2(0), int2(size) - 1));
             uint slot = p.y * size.x + p.x;
-            float w = bounceWeight(bounce_columns[slot].guide, h.object, h.distance, h.normal,
+            float w = bounceWeight(bounce_columns[slot].guide, receiverKey(h), h.distance, h.normal,
                                    packed, point, plane, sparams.soft_shadows.x == NONE)
                 * (dx == 0 ? 1.0 - share.x : share.x) * (dy == 0 ? 1.0 - share.y : share.y);
             sky += w * bounce_columns[slot].sky;

@@ -58,6 +58,15 @@ pub struct RasterMeshDraw {
     pub meshlets: Option<RasterMeshletData>,
 }
 
+/// One hardware-instanced mesh draw batch for `Build::Copies` referencing a `Build::Mesh` model.
+#[derive(Clone)]
+pub struct RasterInstancedMeshDraw {
+    pub first_triangle: u32,
+    pub triangle_count: u32,
+    pub first_corner: u32,
+    pub rows: Vec<u32>,
+}
+
 /// Zero-copy view of the current sample's GPU geometry buffers and TLASes for hardware rasterization
 /// and inline hardware RT ray-query shading.
 #[derive(Clone)]
@@ -77,6 +86,7 @@ pub struct RasterData {
     /// GPU-resident static Cluster-LOD buffers `(lod_triangles, lod_meshlet_first_tri, Option<lod_meshlet_parts>)`.
     pub lod_meshlets: Option<(BufferId, BufferId, Option<BufferId>)>,
     pub mesh_draws: Vec<RasterMeshDraw>,
+    pub instanced_mesh_draws: Vec<RasterInstancedMeshDraw>,
     pub box_rows: Vec<u32>,
 }
 
@@ -309,6 +319,8 @@ pub struct Now {
     pub(crate) copies: Option<([BufferId; 3], u32)>,
     /// `copy_rest` with the lean of the tables; the first of `copies` is that of the moment.
     copy_rest: Option<BufferId>,
+    /// CPU table of each row's copy model `first` body row (`u32::MAX` when not a copy).
+    copies_row_first: Vec<u32>,
     planes: BufferId,
     plane_count: u32,
     counts: BufferId,
@@ -925,6 +937,11 @@ impl Geometry {
             skin_bones: None,
             copies,
             copy_rest: copies.map(|(buffers, _)| buffers[0]),
+            copies_row_first: self
+                .copies
+                .as_ref()
+                .map(|c| c.row_first.clone())
+                .unwrap_or_default(),
             planes: g.buffer(&self.planes),
             plane_count: self.plane_count,
             counts,
@@ -1238,6 +1255,9 @@ impl Now {
         let moment = self.moment.expect("Now::sample comes before raster_data");
         let now = self.now.unwrap_or_else(|| g.buffer(&self.unused_now));
         let mut mesh_draws = Vec::new();
+        let mut instanced_mesh_draws: Vec<RasterInstancedMeshDraw> = Vec::new();
+        let mut instanced_map: std::collections::HashMap<(u32, u32, u32), usize> =
+            std::collections::HashMap::new();
         let mut box_rows = Vec::new();
         for range in self
             .landed_ranges
@@ -1279,6 +1299,26 @@ impl Now {
                         is_static,
                         meshlets,
                     });
+                } else if let Some(&first_body) = self.copies_row_first.get(r as usize)
+                    && first_body != u32::MAX
+                    && let Some((first_triangle, triangle_count, first_corner)) = self
+                        .forms_of
+                        .as_ref()
+                        .and_then(|m| m.draw_for_row(first_body, moment.tick))
+                {
+                    let key = (first_triangle, triangle_count, first_corner);
+                    if let Some(&idx) = instanced_map.get(&key) {
+                        instanced_mesh_draws[idx].rows.push(r);
+                    } else {
+                        let idx = instanced_mesh_draws.len();
+                        instanced_map.insert(key, idx);
+                        instanced_mesh_draws.push(RasterInstancedMeshDraw {
+                            first_triangle,
+                            triangle_count,
+                            first_corner,
+                            rows: vec![r],
+                        });
+                    }
                 } else {
                     box_rows.push(r);
                 }
@@ -1299,6 +1339,7 @@ impl Now {
             patterns: self.patterns,
             lod_meshlets: self.lod_meshlets,
             mesh_draws,
+            instanced_mesh_draws,
             box_rows,
         }
     }

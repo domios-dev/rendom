@@ -116,7 +116,7 @@ void main(uint3 id : SV_DispatchThreadID)
     if (h.distance >= 0.0)
     {
         uint packed = pack_normal(h.normal);
-        sample.guide = {h.distance, dot(unpack_normal(packed), h.place - frame.eye), h.object, packed};
+        sample.guide = {h.distance, dot(unpack_normal(packed), h.place - frame.eye), receiverKey(h), packed};
         for (uint i = 0u; i < 2u; ++i)
         {
             uint light = sparams.soft_shadows[i];

@@ -1,4 +1,5 @@
 #if MESHES
+#include "rest.slang"
 #include "receiver_faces.slang"
 #endif
 
@@ -10,7 +11,8 @@ float skyBlocker(RaytracingAccelerationStructure accel, RayDesc ray, uint receiv
     q.Proceed();
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return ray.TMax;
 #if MESHES
-    if (q.CommittedInstanceID() != receiver || q.CommittedTriangleFrontFace() || q.CommittedRayT() >= local)
+    uint inst = pieceRow(receiver);
+    if (q.CommittedInstanceID() != inst || q.CommittedTriangleFrontFace() || q.CommittedRayT() >= local)
         return q.CommittedRayT();
 
     // The simplified surface started just inside the original mesh. Keep
@@ -20,7 +22,7 @@ float skyBlocker(RaytracingAccelerationStructure accel, RayDesc ray, uint receiv
     while (retry.Proceed())
     {
         if (retry.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
-        if (retry.CandidateInstanceID() != receiver || retry.CandidateTriangleFrontFace() ||
+        if (retry.CandidateInstanceID() != inst || retry.CandidateTriangleFrontFace() ||
             retry.CandidateTriangleRayT() >= local)
             retry.CommitNonOpaqueTriangleHit();
     }

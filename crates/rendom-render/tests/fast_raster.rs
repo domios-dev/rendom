@@ -1042,3 +1042,155 @@ fn bench_fast_48f() {
     );
     GPU.check().unwrap();
 }
+
+/// Hardware-instanced `Build::Copies` of a multi-part `.glb` mesh (with rotation, scale, and lean)
+/// must render the actual mesh outline and per-part materials in `Way::Fast` — never bounding boxes —
+/// and match `Way::Full` (`final`) in silhouette and colour.
+#[test]
+fn instanced_mesh_copies_match_final_outline_and_materials() {
+    let dir = tempfile::tempdir().unwrap();
+    let glb = build_heavy_chamfered_pattern_glb(4, 4);
+    let digest = Digest::of(&glb);
+    let mesh_path = dir.path().join("pillar.glb");
+    std::fs::write(&mesh_path, &glb).unwrap();
+
+    // 4 copies with varied position, yaw, scale, and non-zero lean.
+    let table_json = json!({
+        "schema": "rendom.table/1",
+        "maker": {
+            "script": "test",
+            "parameters": {},
+            "digest": Digest::of(b"instanced_mesh_copies_test").to_string(),
+        },
+        "columns": {
+            "id": {"u32": [1, 2, 3, 4]},
+            "rest_place": {"vec3": [[-2.4, 0.0, 1.0], [-0.8, 0.4, 1.1], [0.9, -0.3, 0.9], [2.4, 0.2, 1.2]]},
+            "rest_turn": {"turn": [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.38268, 0.92388], [0.0, 0.0, 0.70711, 0.70711], [0.0, 0.0, 0.25882, 0.96593]]},
+            "scale": {"f32": [1.0, 1.15, 0.9, 1.2]},
+            "lean": {"vec3": [[0.14, 0.0, 0.0], [-0.12, 0.08, 0.0], [0.0, -0.15, 0.0], [0.10, 0.10, 0.0]]},
+        }
+    })
+    .to_string();
+    let table_digest = Digest::of(table_json.as_bytes());
+    std::fs::write(dir.path().join("pillars.json"), &table_json).unwrap();
+
+    let scene = json!({
+        "schema": "rendom.scene/1",
+        "name": "instanced_mesh_copies",
+        "frame": [320, 180],
+        "seed": 7,
+        "models": {
+            "pillar_model": [{
+                "name": "pillar_body",
+                "class": "free",
+                "size": [1.0, 1.0, 2.0],
+                "at": [0.0, 0.0, 0.0],
+                "build": {
+                    "kind": "mesh",
+                    "file": "pillar.glb",
+                    "digest": digest.to_string(),
+                }
+            }]
+        },
+        "objects": [
+            {"name": "ground", "class": "stage", "at": [0.0, 0.0, -0.5], "size": [30.0, 30.0, 1.0], "look": "earth"},
+            {
+                "name": "pillars",
+                "class": "free",
+                "size": [1.0, 1.0, 2.0],
+                "at": [0.0, 0.0, 0.0],
+                "look": "earth",
+                "build": {
+                    "kind": "copies",
+                    "of": ["pillar_model"],
+                    "table": {"file": "pillars.json", "digest": table_digest.to_string()},
+                }
+            }
+        ],
+        "looks": {
+            "earth": {"kind": "material.plain", "values": {"colour": [0.22, 0.20, 0.18], "roughness": 0.9}},
+            "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.65], "colour": [1.0, 0.95, 0.88], "strength": 2.4}},
+            "sky": {"kind": "light.sky", "values": {"low": [0.18, 0.24, 0.34], "high": [0.06, 0.12, 0.24], "fill": [0.04, 0.05, 0.07]}},
+            "finish": {"kind": "picture.finish", "values": {"still": 0, "focus": 0, "soften": 0, "grain": 0}}
+        },
+        "shots": [{"name": "main", "from": 0, "to": 1, "shutter": 0, "camera": [
+            {"at": 0, "pos": [0.0, -8.5, 2.1], "target": [0.0, 0.0, 1.1], "vfov": 32.0}
+        ]}]
+    });
+    let scene_path = dir.path().join("scene.json");
+    std::fs::write(&scene_path, scene.to_string()).unwrap();
+    let scene = Scene::load_file(&scene_path).unwrap();
+    let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+    let film = Film { scene: &scene, time: &time, folder: dir.path() };
+
+    let q_fast = Quality {
+        size: scene.frame,
+        ..Quality::named(Quality::FAST).unwrap()
+    };
+    let mut r_fast = Renderer::new(&GPU, film, &q_fast).unwrap();
+    r_fast.set_picture_out(rendom_render::PictureOut::Rgba8).unwrap();
+    let s_fast = r_fast.start(0).unwrap();
+    let mut fast_rgba = Vec::new();
+    r_fast.finish_rgba8(s_fast, &mut fast_rgba).unwrap();
+
+    let q_full = Quality {
+        size: scene.frame,
+        samples: 8,
+        ..Quality::named("final").unwrap()
+    };
+    let mut r_full = Renderer::new(&GPU, film, &q_full).unwrap();
+    r_full.set_picture_out(rendom_render::PictureOut::Rgba8).unwrap();
+    let s_full = r_full.start(0).unwrap();
+    let mut full_rgba = Vec::new();
+    r_full.finish_rgba8(s_full, &mut full_rgba).unwrap();
+
+    let n_px = (scene.frame[0] * scene.frame[1]) as usize;
+    let fast_stride = fast_rgba.len() / n_px;
+    let full_stride = full_rgba.len() / n_px;
+    let mut fast_rgb = Vec::with_capacity(n_px * 3);
+    let mut full_rgb = Vec::with_capacity(n_px * 3);
+    for i in 0..n_px {
+        fast_rgb.extend_from_slice(&fast_rgba[i * fast_stride..i * fast_stride + 3]);
+        full_rgb.extend_from_slice(&full_rgba[i * full_stride..i * full_stride + 3]);
+    }
+    // Check silhouette match on upper half (against sky on the same scanline, since sky has a vertical gradient):
+    let w = scene.frame[0] as usize;
+    let h = scene.frame[1] as usize;
+    let is_fg = |rgb: &[u8], x: usize, y: usize| -> bool {
+        let px = y * w + x;
+        let bg = y * w;
+        let dr = rgb[px * 3].abs_diff(rgb[bg * 3]);
+        let dg = rgb[px * 3 + 1].abs_diff(rgb[bg * 3 + 1]);
+        let db = rgb[px * 3 + 2].abs_diff(rgb[bg * 3 + 2]);
+        dr > 12 || dg > 12 || db > 12
+    };
+    let mut inter = 0usize;
+    let mut uni = 0usize;
+    let mut fg_fast = 0usize;
+    let mut fg_full = 0usize;
+    for y in 0..(h / 2) {
+        for x in 0..w {
+            let a = is_fg(&fast_rgb, x, y);
+            let b = is_fg(&full_rgb, x, y);
+            if a { fg_fast += 1; }
+            if b { fg_full += 1; }
+            if a && b {
+                inter += 1;
+            }
+            if a || b {
+                uni += 1;
+            }
+        }
+    }
+    let iou = inter as f64 / uni.max(1) as f64;
+    let (psnr, mae, _max_d) = rgb8_metrics(&fast_rgb, &full_rgb);
+    assert!(
+        uni > 500 && iou >= 0.94,
+        "instanced mesh copies silhouette mismatch vs final: IoU={iou:.4} (fg_fast={fg_fast}, fg_full={fg_full}, inter={inter}, union={uni}), MAE={mae:.2}/255, PSNR={psnr:.2} dB"
+    );
+    assert!(
+        mae <= 12.0,
+        "instanced mesh copies shading diverges from final: MAE={mae:.2}/255, PSNR={psnr:.2} dB, IoU={iou:.4}"
+    );
+    GPU.check().unwrap();
+}

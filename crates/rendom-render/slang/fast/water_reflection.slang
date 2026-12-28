@@ -30,6 +30,7 @@ struct WaterReflectionHit
 {
     float distance;
     uint object;
+    uint fallback_object;
     uint seed;
     float3 colour;
     float3 normal;
@@ -66,6 +67,11 @@ void reflect_accel(RaytracingAccelerationStructure accel, RayDesc ray, bool at_r
     }
     hit.distance = q.CommittedRayT();
     hit.object = r.object;
+#if COPY_BITS
+    hit.fallback_object = isInCopy(row) ? rest[pieceRow(row)].object : 0u;
+#else
+    hit.fallback_object = 0u;
+#endif
     hit.seed = r.seed;
     hit.colour = r.colour;
     float3 normal = float3(0.0);
@@ -105,7 +111,7 @@ void reflect_accel(RaytracingAccelerationStructure accel, RayDesc ray, bool at_r
 
 WaterReflectionHit reflect_scene(RayDesc ray, uint mask)
 {
-    WaterReflectionHit hit = {ray.TMax, 0u, 0u, float3(1.0), float3(0.0, 0.0, 1.0)};
+    WaterReflectionHit hit = {ray.TMax, 0u, 0u, 0u, float3(1.0), float3(0.0, 0.0, 1.0)};
     if (sparams.has_landed != 0u) reflect_accel(landed, ray, true, mask, hit);
     if (sparams.has_flying != 0u) reflect_accel(flying, ray, false, mask, hit);
     if (mask == MIRROR_MASK && sparams.has_unlit != 0u) reflect_accel(refl_unlit, ray, false, mask, hit);
@@ -118,7 +124,7 @@ WaterReflectionHit reflect_scene(RayDesc ray, uint mask)
         if (abs(way.z) < 1e-8) continue;
         float t = (0.5 * plane.size.z - origin.z) / way.z;
         if (t <= ray.TMin || t >= hit.distance || any(abs(origin.xy + way.xy * t) > 0.5 * plane.size.xy)) continue;
-        hit = {t, plane.object, plane.object, float3(1.0), rotate(plane.turn, float3(0.0, 0.0, 1.0))};
+        hit = {t, plane.object, 0u, plane.object, float3(1.0), rotate(plane.turn, float3(0.0, 0.0, 1.0))};
     }
     return hit;
 }
@@ -262,10 +268,19 @@ float3 bounceSky(LookStage st, float3 direction)
 float3 bounceReturn(LookStage st, Hit h, float3 from, float3 way, WaterReflectionHit hit)
 {
     uint object = bounceObject(refl_named, hit.object);
+    uint4 sampled = object < frame.objects ? bounce_tints[2u * object] : uint4(0u);
+    if (sampled.w == 0u && hit.fallback_object != 0u)
+    {
+        uint fb = bounceObject(refl_named, hit.fallback_object);
+        if (fb < frame.objects)
+        {
+            object = fb;
+            sampled = bounce_tints[2u * object];
+        }
+    }
     float3 returned = st.sky.fill * 0.25;
     if (object < frame.objects)
     {
-        uint4 sampled = bounce_tints[2u * object];
         if (sampled.w != 0u)
         {
             float scale = rcp(BOUNCE_TINT_SCALE * float(sampled.w));

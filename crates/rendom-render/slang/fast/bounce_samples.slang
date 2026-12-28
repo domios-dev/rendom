@@ -32,6 +32,13 @@ BounceSample bounceForStore(BounceSample sample)
 
 uint2 bounceSize() { return (frame.size + 3u) / 4u; }
 
+uint receiverKey(Hit h)
+{
+    if ((h.row & 0x80000000u) != 0u && h.row != NO_PIECE)
+        return (h.object ^ (h.row * 2654435761u)) | 1u;
+    return h.object;
+}
+
 float bounceWeight(BounceGuide sample, uint object, float distance, float3 normal, uint packed,
                    float3 point, float plane, bool use_depth)
 {
