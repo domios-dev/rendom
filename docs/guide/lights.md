@@ -25,6 +25,9 @@ rendom frame --scene scene.json --at 0f
 
 A light may name a thing: `looks.<name>.lights keep` or `looks.<name>.behind keep` finds place and direction by itself (`rendom guide backlight`); an unknown name is refused (`scene.unknown_name`).
 
+Fast gives area shadows to a key wider than 3° and to the strongest small lamps with radii above 1 mm, with two lights total. Dense lamp arrays keep their per-surface shadow choice.
+At 1080p on an RTX 4090, paired measurements added a median 1.1 ms with one qualifying light and 1.5 ms with two. The visibility pass runs only when a light qualifies.
+
 Lights work on the whole scene by themselves (unlike material looks, which objects name with `keep.look`). Existing looks and active values: `rendom scene show` and `rendom scene show <look>`. All values: `rendom guide list materials key` and `rendom guide list presets`.
 
 ## Picture
