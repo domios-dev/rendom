@@ -374,6 +374,16 @@ impl Posed<'_> {
         })
     }
 
+    pub(super) fn shades(&self, point: Vec3, incoming: Vec3) -> bool {
+        let Some(root) = self.bounds.len().checked_sub(1) else {
+            return false;
+        };
+        let span = Bounds::point(point).extend(Bounds::point(add(point, scale(incoming, 0.05))));
+        let mut first = Some((0.05, false));
+        self.exit(root, span, point, incoming, 1, &mut first, true);
+        first.is_some_and(|(distance, _)| distance < 0.05)
+    }
+
     /// Catch an enclosed particle after the iterative constraints have
     /// crossed a narrow part of the approximation. Exit along its last
     /// exterior side. Both directions must leave a shell at a front face.
@@ -386,7 +396,7 @@ impl Posed<'_> {
             let end = add(point, scale(direction, 0.25));
             let span = Bounds::point(point).extend(Bounds::point(end));
             let mut first = None;
-            self.exit(root, span, point, direction, mask, &mut first);
+            self.exit(root, span, point, direction, mask, &mut first, false);
             first
         };
         let Some((distance, true)) = cast(outside) else {
@@ -409,14 +419,18 @@ impl Posed<'_> {
         direction: Vec3,
         mask: u8,
         first: &mut Option<(f32, bool)>,
+        any: bool,
     ) {
         if !self.bounds[node].near(span, 0.0) {
             return;
         }
         match &self.surface.tree[node] {
             Node::Branch(a, b) => {
-                self.exit(*a, span, origin, direction, mask, first);
-                self.exit(*b, span, origin, direction, mask, first);
+                let previous = *first;
+                self.exit(*a, span, origin, direction, mask, first, any);
+                if !any || *first == previous {
+                    self.exit(*b, span, origin, direction, mask, first, any);
+                }
             }
             Node::Leaves(range) => {
                 for index in range.clone() {
@@ -443,6 +457,9 @@ impl Posed<'_> {
                         .all(|(a, b)| dot(cross(sub(b, a), sub(hit, a)), normal) >= -1e-8)
                     {
                         *first = Some((t, facing > 0.0));
+                        if any {
+                            return;
+                        }
                     }
                 }
             }

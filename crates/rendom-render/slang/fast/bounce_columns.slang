@@ -16,6 +16,53 @@ StructuredBuffer<LookStage> stage;
 #if MESHES
 StructuredBuffer<uint> face_normals;
 #endif
+
+// Cosine-weighted hemisphere quadrature in the surface frame. A gentle
+// rotation in material space spreads the directions across nearby samples.
+float3 ambientProbe(LookStage st, Hit h, float3 normal, uint packed_face)
+{
+    float3 tangent, bitangent;
+    frame_of(normal, tangent, bitangent);
+    float angle = 1.5 * sin(dot(h.pattern_point, float3(1.7, 2.3, 2.9)));
+    float2 axis = float2(cos(angle), sin(angle));
+    float3 sky = 0.0;
+    float local = 0.0;
+#if MESHES
+    if (packed_face == LOD_RECEIVER_FACE)
+        local = min(0.02, 0.5 * frame.pixel * h.distance);
+#endif
+    float reach = 30.0;
+    [unroll]
+    for (uint i = 0u; i < 2u; i++)
+    {
+        float r2 = 0.25 + 0.5 * float(i);
+        float3 way = sqrt(r2) * (axis.x * tangent + axis.y * bitangent) + sqrt(1.0 - r2) * normal;
+        float distance = skyBlockerDistance(h, way, reach, local);
+        if (distance >= reach)
+        {
+            sky += ambientSky(st, way);
+        }
+        else
+        {
+            float3 returned = st.sky.fill * 0.25;
+#if TRACE_SURFACE_BOUNCE
+            if (sparams.surface_bounce != 0u)
+            {
+                // Recover the material at the same blocker the sky ray met.
+                // Keep the search close to its distance, past any LOD self-hit.
+                float gap = max(0.001, 1e-4 * distance);
+                float3 from = off_surface(h, 0.0, way);
+                RayDesc ray = {from, max(0.0, distance - gap), way, distance + gap};
+                WaterReflectionHit hit = reflect_scene(ray, SHADOW_MASK);
+                if (hit.object != 0u) returned = bounceReturn(st, h, from, way, hit);
+            }
+#endif
+            sky += returned * smoothstep(0.0, 0.6, distance);
+        }
+        axis = -axis;
+    }
+    return sky * 0.5;
+}
 #endif
 
 [shader("compute")] [numthreads(8, 8, 1)]
@@ -33,7 +80,7 @@ void main(uint3 id : SV_DispatchThreadID)
         BounceGuide guide = center.guide;
         float3 normal = unpack_normal(guide.normal);
         float3 point = hits[slot].place - frame.eye;
-        float4 sky = center.sky;
+        float3 sky = center.sky;
         float4 bounce = center.bounce;
         float weights = 1.0;
         for (int dy = -2; dy <= 2; dy++)
@@ -71,7 +118,7 @@ void main(uint3 id : SV_DispatchThreadID)
 #if MESHES
             face = face_normals[slot];
 #endif
-            sample.sky = skyProbe(stage[0], hit, skin.normal, face);
+            sample.sky = ambientProbe(stage[0], hit, skin.normal, face);
             sample.guide.distance = hit.distance;
             sample.guide.normal = pack_normal(hit.normal);
             sample.guide.plane = dot(unpack_normal(sample.guide.normal), hit.place - frame.eye);
