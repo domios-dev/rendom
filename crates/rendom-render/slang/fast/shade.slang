@@ -81,15 +81,18 @@ StructuredBuffer<Lamp> lamps;
 #include "area_visibility.slang"
 StructuredBuffer<AreaVisibility> area_visibility;
 
-float unfilteredAreaShadow(float3 from, float3 way, float end, float slope)
+float unfilteredAreaShadow(uint2 pixel, float3 from, float3 way, float end, float slope)
 {
     float3 a, b;
     areaBasis(way, a, b);
+    // Interleaved gradient spin breaks up fixed-tap banding along straight penumbras
+    // while staying deterministic and static in screen space.
+    float spin = frac(52.9829189 * frac(dot(float2(pixel), float2(0.06711056, 0.00583715))));
     float visibility = 0.0;
-    const uint taps = 8u;
+    const uint taps = 12u;
     for (uint i = 0u; i < taps; ++i)
     {
-        float2 disc = on_disc(float2((float(i) + 0.5) / float(taps), frac(float(i) * 0.618034)));
+        float2 disc = on_disc(float2((float(i) + 0.5) / float(taps), frac(float(i) * 0.618034 + spin)));
         float3 ray = way + slope * (disc.x * a + disc.y * b);
         float length_scale = length(ray);
         visibility += traceShadow(from, ray / length_scale, min(end * length_scale, FARTHEST));
@@ -107,6 +110,7 @@ float areaShadow(Hit h, uint2 pixel, uint slot, float3 from, float3 way, float e
     uint packed = pack_normal(h.normal);
     float plane = dot(unpack_normal(packed), point);
     float lit = 0.0, weight = 0.0, near_blocker = 0.0;
+    float pen_sum = 0.0, pen_weight = 0.0;
     [unroll]
     for (int dy = 0; dy <= 1; dy++)
         [unroll]
@@ -119,20 +123,40 @@ float areaShadow(Hit h, uint2 pixel, uint slot, float3 from, float3 way, float e
             lit += w * sample.lit[slot];
             weight += w;
             near_blocker += w * sample.near_blocker[slot];
+            if (sample.penumbra[slot] > 0.0)
+            {
+                pen_sum += w * sample.penumbra[slot];
+                pen_weight += w;
+            }
         }
     // Thin pieces and the ground just behind a silhouette may have no
     // accepted neighbour. A centre-only fallback would flash a hard shadow there.
-    if (weight < 1e-4) return unfilteredAreaShadow(from, way, end, slope);
+    if (weight < 1e-4) return unfilteredAreaShadow(pixel, from, way, end, slope);
 
     float visibility = lit / weight;
-    if (visibility <= 0.0) return 0.0;
+    float3 view = normalize(-point);
+    float fx = screenForeshorten(h.normal, view, normalize(frame.right));
+    float fy = screenForeshorten(h.normal, view, normalize(frame.up));
+    float penumbra = (pen_weight > 0.0 ? pen_sum / pen_weight : 0.0) * min(fx, fy);
+    if (visibility <= 0.001 && near_blocker <= 1e-4) return 0.0;
     if (visibility >= 0.999 && near_blocker <= 1e-4) return visibility;
+
+    // Where the physical penumbra is narrower than the quarter-res filter footprint
+    // (contact edges and modest suns), evaluate the exact cone at full resolution
+    // along the shadow border so penumbra stays sharp at contact and grows with distance.
+    float narrow = 1.0 - smoothstep(2.2, 3.6, penumbra);
+    if (narrow > 0.0)
+    {
+        float exact = unfilteredAreaShadow(pixel, from, way, end, slope);
+        return lerp(visibility, exact, narrow);
+    }
+
+    if (near_blocker <= 1e-4) return visibility;
     float contact = min(end, 0.15);
     float t = closestBlocker(from, way, contact);
     if (t == contact && near_blocker <= 1e-4) return visibility;
 
-    // Resolve the small contact penumbra at full resolution. A centre hit
-    // alone could switch off the entire emitter when a shoe crosses that ray.
+    // Resolve the small contact penumbra for wide emitters at full resolution.
     float3 a, b;
     areaBasis(way, a, b);
     float covered = 0.0;

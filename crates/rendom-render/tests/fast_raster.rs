@@ -105,6 +105,126 @@ fn an_empty_copy_table_does_not_change_fast_bounce() {
 }
 
 #[test]
+fn fast_bounce_has_no_blotches_ghost_arcs_or_hard_default_sun_shadow() {
+    let folder = tempfile::tempdir().unwrap();
+    // Plain warm wooden posts on a dark grey ground in low sun with default `size` (2.5 deg).
+    // Mirrors the chair fault: shaded vertical faces, bare ground left of the posts, and default sun penumbra.
+    let scene = json!({
+        "schema": "rendom.scene/1",
+        "name": "fast_bounce_clean",
+        "frame": [16, 9],
+        "seed": 1,
+        "looks": {
+            "earth": {"kind": "material.plain", "values": {"colour": [0.05, 0.05, 0.06], "roughness": 0.7}},
+            "wood": {"kind": "material.plain", "values": {"colour": [0.52, 0.25, 0.12], "roughness": 0.75}},
+            "sun": {"kind": "light.key", "values": {"colour": [1.0, 0.93, 0.84], "direction": [-0.82, -0.23, 0.42], "strength": 2.5}},
+            "finish": {"kind": "picture.finish", "values": {"bloom": 0.0, "grain": 0.0}}
+        },
+        "objects": [
+            {"name": "ground", "class": "stage", "size": [60, 60, 1], "at": [0, 0, -0.5], "look": "earth"},
+            {"name": "post_a", "class": "free", "size": [0.28, 0.28, 1.0], "at": [-0.15, 0.0, 0.5], "look": "wood"},
+            {"name": "post_b", "class": "free", "size": [0.28, 0.28, 1.0], "at": [0.35, 0.15, 0.5], "look": "wood"}
+        ],
+        "shots": [{"name": "s1", "from": 0, "to": 1, "shutter": 0, "camera": [
+            {"at": 0, "pos": [0.95, -2.35, 1.05], "target": [0.0, 0.05, 0.50], "vfov": 36}
+        ]}]
+    });
+    let scene = Scene::read("scene.json", &scene.to_string()).unwrap();
+    let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+    let film = Film { scene: &scene, time: &time, folder: folder.path() };
+    let quality = Quality {
+        size: [480, 270],
+        file: FileFormat::Png16Small,
+        ..Quality::named(Quality::FAST).unwrap()
+    };
+    let mut renderer = Renderer::new(&GPU, film, &quality).unwrap();
+    let s1 = renderer.start(0).unwrap();
+    let d1 = renderer.finish(s1).unwrap();
+    let s2 = renderer.start(0).unwrap();
+    let d2 = renderer.finish(s2).unwrap();
+    GPU.check().unwrap();
+
+    // 1. Default light.key (size 2.5 deg) must run the soft area shadow pass.
+    assert!(
+        d1.report.passes.iter().any(|p| p.name == "fast area shadow trace"),
+        "default light.key (2.5 deg) must activate fast area soft shadows"
+    );
+
+    // 2. Second run must be bit-identical.
+    let f1 = d1.picture.pixels().as_f32().unwrap();
+    let f2 = d2.picture.pixels().as_f32().unwrap();
+    assert_eq!(f1, f2, "second run differed");
+
+    let w = 480usize;
+    let ids_layer = d1.frame.layers().iter().find(|l| l.name() == "ids").unwrap();
+    let ids = ids_layer.image().pixels().as_u32().unwrap();
+    let obj_at = |x: usize, y: usize| ids[2 * (y * w + x)];
+    let rgb_u8 = |x: usize, y: usize| -> [i32; 3] {
+        let i = 3 * (y * w + x);
+        [
+            (f1[i].clamp(0.0, 1.0) * 255.0).round() as i32,
+            (f1[i + 1].clamp(0.0, 1.0) * 255.0).round() as i32,
+            (f1[i + 2].clamp(0.0, 1.0) * 255.0).round() as i32,
+        ]
+    };
+
+    // 3. Bare sunlit ground left of the posts must have no pale orange ghost arcs.
+    let mut min_rb = i32::MAX;
+    let mut max_rb = i32::MIN;
+    for y in 185..255 {
+        for x in 15..145 {
+            let [r, _, b] = rgb_u8(x, y);
+            let rb = r - b;
+            min_rb = min_rb.min(rb);
+            max_rb = max_rb.max(rb);
+        }
+    }
+    assert!(
+        max_rb - min_rb <= 4,
+        "bare ground left of posts shows colour arc/banding: R-B span {} ({}..={})",
+        max_rb - min_rb, min_rb, max_rb
+    );
+
+    // 4. Shaded right face of post_a must be smoothly lit by bounce with no black blotches.
+    let post_a_id = scene.objects.iter().find(|o| o.name.as_str() == "post_a").unwrap().id().0;
+    let mut shaded_red = Vec::new();
+    let mut vertical_steps = Vec::new();
+    for x in 204..232 {
+        let mut col: Vec<(usize, i32)> = Vec::new();
+        for y in 100..185 {
+            if obj_at(x, y) != post_a_id {
+                continue;
+            }
+            let [r, _, _] = rgb_u8(x, y);
+            // Shaded vertical face lies well below the sunlit face brightness (~180+).
+            if r < 95 {
+                shaded_red.push(r);
+                col.push((y, r));
+            }
+        }
+        for pair in col.windows(7) {
+            if pair[6].0 - pair[0].0 == 6 {
+                vertical_steps.push((pair[6].1 - pair[0].1).abs());
+            }
+        }
+    }
+    assert!(
+        shaded_red.len() >= 150,
+        "expected shaded vertical post pixels, found only {}",
+        shaded_red.len()
+    );
+    shaded_red.sort_unstable();
+    vertical_steps.sort_unstable();
+    let p05 = shaded_red[shaded_red.len() / 20];
+    let step_p95 = vertical_steps[vertical_steps.len() * 19 / 20];
+    assert!(
+        p05 >= 10 && step_p95 <= 14,
+        "shaded post face has dark blotches or uneven bands: p05={p05}, 6px vertical step p95={step_p95} (n={})",
+        shaded_red.len()
+    );
+}
+
+#[test]
 fn fast_raster_zero_validation_errors_and_matches_full_ids() {
     let film = common::film::film();
     let folder = film.folder();
