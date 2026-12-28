@@ -243,6 +243,13 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/meshes.png"),
     },
     Topic {
+        name: "land",
+        section: "models",
+        summary: "Procedural landscapes: dunes, mountains, erosion, masks, maps and scatter",
+        markdown: include_str!("../../../docs/guide/land.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/land.png"),
+    },
+    Topic {
         name: "shapes",
         section: "models",
         summary: "Named shapes (tower, rock, arch, column, dome); bake solid ones to models",
