@@ -2,7 +2,7 @@ use crate::View;
 use crate::parts::{Film, Moment, World};
 use crate::shaders::Shaders;
 use rendom_core::math::Vec3;
-use rendom_core::{Error, Ray};
+use rendom_core::{Camera, Error, Ray};
 use rendom_gpu::{Device, Kernel};
 use rendom_graph::{BufferId, Graph as Passes};
 use rendom_look::with_library;
@@ -17,6 +17,9 @@ struct Params {
     near: f32,
     forward: Vec3,
     far: f32,
+    key: Vec3,
+    ground_count: u32,
+    pixel: f32,
 }
 
 pub(crate) struct Samples {
@@ -49,6 +52,7 @@ pub(crate) struct Views {
     kernel: Kernel,
     rays: Option<Kernel>,
     depth_range: [f32; 2],
+    ground: Vec<u32>,
 }
 
 impl Views {
@@ -63,6 +67,12 @@ impl Views {
             with_library(shaders.engine("views.slang")).define("RASTER_VIEW", u32::from(raster));
         let kernel = shaders.kernel(&source)?;
         let depth_range = depth_range(film, world);
+        let ground = film.scene.objects.iter().filter(|object| {
+            let [x, y, z] = object.size;
+            matches!(object.build, rendom_scene::Build::Plane)
+                || (matches!(object.build, rendom_scene::Build::Solid { .. }) && x.min(y) >= 5.0 * z && x.min(y) >= 2.0)
+                || object.class == "ground"
+        }).map(|object| object.id().0).collect();
         let rays = if raster {
             None
         } else {
@@ -76,6 +86,7 @@ impl Views {
             kernel,
             rays,
             depth_range,
+            ground,
         })
     }
 
@@ -112,8 +123,7 @@ impl Views {
         passes: &mut Passes,
         view: View,
         size: [u32; 2],
-        eye: Vec3,
-        forward: Vec3,
+        camera: &Camera,
         samples: Samples,
         write_linear: bool,
     ) -> (BufferId, BufferId) {
@@ -121,30 +131,39 @@ impl Views {
         let picture = passes.temp_buffer("view picture", 12 * pixels);
         let colour = passes.temp_buffer("view colour", if write_linear { 12 * pixels } else { 16 });
         let [near, far] = self.depth_range;
+        let [right, forward, up] = camera.axes();
+        let key = std::array::from_fn(|i| -0.65 * right[i] + 0.72 * up[i] - 0.63 * forward[i]);
+        let ground = if self.ground.is_empty() { &[u32::MAX] } else { self.ground.as_slice() };
+        let ground_ids = passes.temp_buffer("view ground ids", ground.len() as u64 * 4);
+        passes.upload(ground_ids, ground);
         let params = Params {
             size,
             view: view as u32,
             write_linear: u32::from(write_linear),
-            eye,
+            eye: camera.pos,
             near,
             forward,
             far,
+            key,
+            ground_count: self.ground.len() as u32,
+            pixel: camera.pixel_size(1.0, size[1]),
         };
         let hits = samples.hits;
         let mut pass = passes
             .pass("scene view", &self.kernel)
             .constants("view_params", &params)
             .read("hits", hits)
+            .read("ground_ids", ground_ids)
+            .read("shown", samples.normals.map_or(hits, |n| n[0]))
+            .read("wire_coverage", samples.wire.unwrap_or(hits))
             .write("picture", picture)
             .write("colour", colour);
         if let Some(edges) = samples.edges {
-            let [shown, edge_shown] = samples.normals.unwrap_or([hits, edges.hits]);
+            let edge_shown = samples.normals.map_or(edges.hits, |n| n[1]);
             pass = pass
                 .read("edge_hits", edges.hits)
-                .read("shown", shown)
                 .read("edge_shown", edge_shown)
-                .read("msaa_meta", edges.msaa)
-                .read("wire_coverage", samples.wire.unwrap_or(edges.msaa));
+                .read("msaa_meta", edges.msaa);
         }
         pass.threads([size[0], size[1], 1]);
         (picture, colour)

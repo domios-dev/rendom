@@ -662,7 +662,7 @@ impl<'a> Fast<'a> {
                     rendom_core::Failure::Refused,
                     "render.view_requires_baked_field",
                     format!("Fast cannot show the {view} view with the unbaked form {}", object.name),
-                    format!("use --quality draft for Clay or Depth, or convert the form with rendom bake form {}", object.name),
+                    format!("use --quality draft, or convert the form with rendom bake form {}", object.name),
                 ));
             }
         }
@@ -1463,8 +1463,7 @@ impl<'a> Fast<'a> {
                 &mut passes,
                 self.view,
                 size,
-                cam.eye,
-                cam.forward,
+                camera,
                 crate::views::Samples {
                     hits,
                     edges: Some(crate::views::Edges { hits: edge_hits, msaa: msaa_meta }),

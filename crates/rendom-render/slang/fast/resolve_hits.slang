@@ -250,6 +250,7 @@ bool coversCenter(float3 uvt)
 #endif
 
 #if WIRE_VIEW
+import view_wire;
 #include "raster_camera.slang"
 #include "raster_faces.slang"
 RWStructuredBuffer<float> wire_coverage;
@@ -263,12 +264,6 @@ float3 wire_project(float3 point)
     float x = (dot(relative, cam.right) - cam.shift_x * depth) * cam.inv_half_x;
     float y = -(dot(relative, cam.up) - cam.shift_y * depth) * cam.inv_half_y;
     return float3((float2(x, y) + depth) * (0.5 * float2(frame.size)), depth);
-}
-
-float edge_distance(float3 a, float3 b, float2 sample_at)
-{
-    float3 line = cross(a, b);
-    return abs(dot(line, float3(sample_at, 1.0))) / max(length(line.xy), 1e-8);
 }
 
 float wire_at(uint2 vis, float2 sample_at)
@@ -314,22 +309,7 @@ float wire_at(uint2 vis, float2 sample_at)
         }
     }
 
-    a = wire_project(a);
-    b = wire_project(b);
-    c = wire_project(c);
-    float d = min(edge_distance(a, b, sample_at),
-                  min(edge_distance(b, c, sample_at), edge_distance(c, a, sample_at)));
-    // Projected altitudes suppress subpixel triangles, further away first.
-    float extent = 1.0;
-    if (min(a.z, min(b.z, c.z)) > cam.z_near)
-    {
-        float h = min(edge_distance(a, b, c.xy / c.z),
-                      min(edge_distance(b, c, a.xy / a.z), edge_distance(c, a, b.xy / b.z)));
-        extent = smoothstep(0.9, 4.0, h);
-    }
-    float depth = max(cam.z_near, (a.z + b.z + c.z) / 3.0);
-    float distance_fade = rcp(1.0 + depth * 0.035);
-    return (1.0 - smoothstep(0.15, 0.85, d)) * extent * distance_fade;
+    return wireCoverage(wire_project(a), wire_project(b), wire_project(c), sample_at, cam.z_near);
 }
 #endif
 

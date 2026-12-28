@@ -246,6 +246,7 @@ pub(crate) struct FrameKernels {
     flying: Kernel,
     landed: Kernel,
     trace: Kernel,
+    wire: Option<Kernel>,
     shadow: Kernel,
     pub layers: Kernel,
     pub mask: Kernel,
@@ -309,6 +310,18 @@ pub struct Now {
     fast_reflections: bool,
     pub(crate) moment: Option<Moment>,
     read: Option<[Readback; 2]>,
+}
+
+/// Camera axes and pixel width for the mesh-edge query.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+pub struct WireCamera {
+    pub right: [f32; 3],
+    pub pixel: f32,
+    pub forward: [f32; 3],
+    pub unused: f32,
+    pub up: [f32; 3],
+    pub unused2: f32,
 }
 
 fn total(ranges: &[Range]) -> u32 {
@@ -487,6 +500,7 @@ impl FrameKernels {
             flying: compile.kernel(flying)?,
             landed: compile.kernel(landed)?,
             trace: compile.kernel(trace)?,
+            wire: None,
             shadow: compile.kernel(shadow)?,
             layers: compile.kernel(layers)?,
             mask: compile.kernel(mask)?,
@@ -497,6 +511,15 @@ impl FrameKernels {
 }
 
 impl Geometry {
+    /// Compiles the same first-hit query with an additional mesh edge coverage output.
+    pub fn prepare_wire(&mut self, compile: &mut dyn Compile) -> Result<()> {
+        if self.kernels.wire.is_none() {
+            let [_, _, trace, ..] = &self.sources;
+            self.kernels.wire = Some(compile.kernel(&trace.clone().define("WIRE_VIEW", 1))?);
+        }
+        Ok(())
+    }
+
     /// Brings a world to the card and compiles the shaders, the film's field among them.
     pub fn new(gpu: &Device, compile: &mut dyn Compile, world: &World) -> Result<Self> {
         Self::new_with_cache(gpu, compile, world, None)
@@ -1289,6 +1312,16 @@ impl Now {
         self.trace_from(g, Some(before), rays, hits, size, mirror)
     }
 
+    /// Traces camera rays and writes analytic coverage of each visible mesh triangle's edges.
+    pub fn trace_wire(
+        &self, g: &mut Graph, rays: BufferId, hits: BufferId, size: [u32; 2], camera: &WireCamera,
+    ) -> BufferId {
+        let count = size[0] * size[1];
+        let wire = g.temp_buffer("wire coverage", u64::from(count) * 4);
+        self.trace_from_with_wire(g, None, rays, hits, size, false, Some((camera, wire)));
+        wire
+    }
+
     #[track_caller]
     fn trace_from(
         &self,
@@ -1299,14 +1332,26 @@ impl Now {
         size: [u32; 2],
         mirror: bool,
     ) -> Option<BufferId> {
-        let kernel = self.kernels.trace.clone();
+        self.trace_from_with_wire(g, before, rays, hits, size, mirror, None)
+    }
+
+    #[track_caller]
+    #[allow(clippy::too_many_arguments)]
+    fn trace_from_with_wire(
+        &self, g: &mut Graph, before: Option<BufferId>, rays: BufferId, hits: BufferId,
+        size: [u32; 2], mirror: bool, wire: Option<(&WireCamera, BufferId)>,
+    ) -> Option<BufferId> {
+        let kernel = match wire {
+            Some(_) => self.kernels.wire.as_ref().expect("prepared wire kernel"),
+            None => &self.kernels.trace,
+        };
         let seen = if mirror { MIRROR } else { CAMERA };
         let count = size[0] * size[1];
         // without a hit before, any buffer will do: nobody reads it
         let known = self.bodies.map(|_| before.unwrap_or(self.planes));
         let goes_on = before.is_some();
         let skins = self.skins.then(|| g.temp_buffer("skins", 8 * u64::from(count)));
-        let mut pass = self.ask(g, "trace", &kernel, rays, size, count, seen, false, goes_on);
+        let mut pass = self.ask(g, "trace", kernel, rays, size, count, seen, false, goes_on);
         if let Some(skins) = skins {
             pass = pass.write("skins", skins);
         }
@@ -1317,6 +1362,12 @@ impl Now {
         }
         if let Some(known) = known {
             pass = pass.read("before", known);
+        }
+        if let Some((camera, coverage)) = wire {
+            pass = pass.write("wire_coverage", coverage);
+            if self.meshes.is_some() {
+                pass = pass.constants("wire_camera", camera);
+            }
         }
         pass.write("hits", hits).threads([size[0], size[1], 1]);
         skins

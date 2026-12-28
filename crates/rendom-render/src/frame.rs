@@ -282,15 +282,19 @@ impl<'a> Full<'a> {
     }
 
     pub(crate) fn set_view(&mut self, view: View) -> Result<(), Error> {
-        match view {
-            View::Film => {}
-            View::Clay | View::Depth => {
-                if self.views.is_none() {
-                    self.views = Some(Views::new(self.pack_out.gpu(), self.film, &self.world, false)?);
-                }
-            }
-            _ => return Err(view.unavailable()),
+        if matches!(view, View::Clay | View::Depth | View::Normals | View::Wire)
+            && self.views.is_none()
+        {
+            self.views = Some(Views::new(self.pack_out.gpu(), self.film, &self.world, false)?);
         }
+        let gpu = self.pack_out.gpu();
+        let folder = self.film.folder;
+        if view == View::Wire {
+            self.parts.geometry.prepare_wire(&mut Shaders::new(gpu, folder))?;
+        }
+        self.parts.look.set_light_view(view == View::Light, &mut |sources| {
+            Shaders::new(gpu, folder).kernels_of(sources)
+        })?;
         self.view = view;
         Ok(())
     }
@@ -308,22 +312,48 @@ impl<'a> Full<'a> {
         let mut passes = Passes::new(format!("view frame {frame}"));
         let rest = passes.buffer(&self.world.rest);
         self.parts.geometry.begin(&mut passes, self.film, open, open)?;
-        self.prepare(&mut passes, rest, &moment)?;
+        let pieces = self.prepare(&mut passes, rest, &moment)?;
         let views = self.views.as_ref().expect("ray view kernels initialized");
         let rays = views.camera_rays(&mut passes, &moment);
-        let hits = self.parts.geometry.trace(&mut passes, rays, &moment, false);
-        let camera = moment.camera();
+        let (hits, wire) = if self.view == View::Wire {
+            self.parts.geometry.trace_wire(&mut passes, rays, &moment)
+        } else {
+            (self.parts.geometry.trace(&mut passes, rays, &moment, false), None)
+        };
+        let normals = if self.view == View::Normals {
+            let (dots, shown) = self.pictures.dots(self.film.scene, &self.film.time.strikes, open)?;
+            let texels = (!dots.is_empty()).then(|| {
+                let all: Vec<u32> = dots.iter().flat_map(|d| &d.texels).copied().collect();
+                let texels = passes.temp_buffer("pictures", 4 * all.len() as u64);
+                passes.upload(texels, &all);
+                texels
+            });
+            let at = rendom_look::Moment {
+                hanging_lights: self.parts.geometry.hanging_lights(),
+                state,
+                tick: moment.tick,
+                frame,
+                sample: 0,
+                size,
+                pieces: &pieces,
+                pictures: rendom_look::Pictures { texels, shown: &shown },
+            };
+            let geometry = Asked::new(&*self.parts.geometry, &moment);
+            let surface = self.parts.look.view_surfaces(&mut passes, &at, &geometry, rest, rays, hits)?;
+            Some([surface, surface])
+        } else {
+            None
+        };
         let (picture, colour) = views.record(
             &mut passes,
             self.view,
             size,
-            camera.pos,
-            camera.axes()[1],
+            moment.camera(),
             Samples {
                 hits,
                 edges: None,
-                normals: None,
-                wire: None,
+                normals,
+                wire,
             },
             !self.picture_only,
         );
@@ -378,7 +408,7 @@ impl<'a> Full<'a> {
             return Err(outside(frame, open, time));
         }
         let first = state_at(scene, &time.strikes, open)?;
-        if self.view != View::Film {
+        if !matches!(self.view, View::Film | View::Light) {
             return self.begin_view(frame, open, &first);
         }
         // A cut closes the shutter, so that no frame holds two cameras.
@@ -622,7 +652,11 @@ impl<'a> Full<'a> {
     ) -> Result<BufferId, Error> {
         let taken = self.runner.temporary_bytes();
         let (sample, pixels) = (moment.sample as usize, moment.pixels());
-        let memory = self.keeper.sample(passes, plan, sample, pixels, taken);
+        let memory = if self.view == View::Light {
+            rendom_look::Memory::Off
+        } else {
+            self.keeper.sample(passes, plan, sample, pixels, taken)
+        };
         let own_now;
         let own = match prepared {
             Some(own) => own,
