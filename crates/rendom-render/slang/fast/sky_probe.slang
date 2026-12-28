@@ -1,5 +1,29 @@
 #if MESHES
+#include "rest.slang"
 #include "receiver_faces.slang"
+
+// Back-face self-hit skip distance against the full BLAS.
+// - Cluster-LOD receivers (`is_lod`): follows the 0.5-pixel geometric error
+//   divided by grazing slope, plus float precision at world distance.
+// - Non-LOD receivers far from the origin (`> 200 m`): covers float32
+//   BLAS/raster error on multi-km meshes while staying 0 on small scenes.
+// Only back-face hits on the receiver's own instance are skipped, so separate
+// casters and front-facing overhangs keep full contact shadows at every scale.
+float localSelfSkip(Hit hit, float3 way, bool is_lod)
+{
+    float3 size = abs(hit.place);
+    float coord = max(size.x, max(size.y, size.z));
+    float slope = max(abs(dot(hit.normal, way)), 0.15);
+    if (is_lod)
+    {
+        float pixel_err = frame.pixel * hit.distance;
+        float skip = max(1e-3 + 4e-6 * coord, 1.5 * pixel_err / slope);
+        return min(skip, 0.05 * hit.distance);
+    }
+    if (coord > 200.0)
+        return min(4e-6 * coord / slope, 0.05 * hit.distance);
+    return 0.0;
+}
 #endif
 
 float skyBlocker(RaytracingAccelerationStructure accel, RayDesc ray, uint receiver, float local, bool closest)
@@ -10,17 +34,18 @@ float skyBlocker(RaytracingAccelerationStructure accel, RayDesc ray, uint receiv
     q.Proceed();
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return ray.TMax;
 #if MESHES
-    if (q.CommittedInstanceID() != receiver || q.CommittedTriangleFrontFace() || q.CommittedRayT() >= local)
+    uint inst = pieceRow(receiver);
+    if (local <= 0.0 || q.CommittedInstanceID() != inst || q.CommittedTriangleFrontFace() || q.CommittedRayT() >= local)
         return q.CommittedRayT();
 
-    // The simplified surface started just inside the original mesh. Keep
+    // The simplified or distant mesh started just inside the original BLAS. Keep
     // looking from the original ray origin so another caster still counts.
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> retry;
     retry.TraceRayInline(accel, flags, SHADOW_MASK, ray);
     while (retry.Proceed())
     {
         if (retry.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
-        if (retry.CandidateInstanceID() != receiver || retry.CandidateTriangleFrontFace() ||
+        if (retry.CandidateInstanceID() != inst || retry.CandidateTriangleFrontFace() ||
             retry.CandidateTriangleRayT() >= local)
             retry.CommitNonOpaqueTriangleHit();
     }
@@ -31,9 +56,9 @@ float skyBlocker(RaytracingAccelerationStructure accel, RayDesc ray, uint receiv
 }
 
 #if MESHES
-float lodShadow(Hit hit, float3 way, float far, float local)
+float lodShadowFrom(Hit hit, float3 from, float3 way, float far, float local)
 {
-    float3 from = off_surface(hit, 0.0, way);
+    if (far <= 0.0) return 1.0;
     RayDesc ray = {from, 0.0, way, far};
     if (sparams.has_flying != 0u && skyBlocker(flying, ray, hit.row, local, false) < far) return 0.0;
     if (sparams.has_landed != 0u && skyBlocker(landed, ray, hit.row, local, false) < far) return 0.0;
@@ -41,6 +66,20 @@ float lodShadow(Hit hit, float3 way, float far, float local)
     return 1.0;
 }
 
+float lodShadow(Hit hit, float3 way, float far, float local)
+{
+    return lodShadowFrom(hit, off_surface(hit, 0.0, way), way, far, local);
+}
+
+float lodClosestBlocker(Hit hit, float3 from, float3 way, float far, float local)
+{
+    RayDesc ray = {from, 0.0, way, far};
+    if (sparams.has_flying != 0u) ray.TMax = skyBlocker(flying, ray, hit.row, local, true);
+    if (sparams.has_landed != 0u) ray.TMax = skyBlocker(landed, ray, hit.row, local, true);
+    for (uint i = 0u; i < sparams.planes; i++)
+        ray.TMax = planeHitDistance(planes[i], from, way, ray.TMax);
+    return ray.TMax;
+}
 #endif
 
 float skyBlockerDistance(Hit hit, float3 way, float far, float local)

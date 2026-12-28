@@ -99,10 +99,33 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(|broken| broken.into_inner())
 }
 
-/// The looks with pictures that something is made of, in the order of their names.
+/// The looks with pictures that something visible is made of, in the order of their names.
 fn looks(scene: &Scene) -> impl Iterator<Item = (&Name, &[Picture])> {
+    let needed_models: std::collections::BTreeSet<&Name> = scene
+        .objects
+        .iter()
+        .filter(|o| !o.hidden)
+        .filter_map(|o| match &o.build {
+            rendom_scene::Build::Copies { of, .. } => Some(of.iter()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
     let looks = scene.looks.iter();
-    let made = |name: &Name| scene.objects.iter().chain(scene.model_objects()).any(|object| object.looks().any(|look| look == name));
+    let made = move |name: &Name| {
+        scene
+            .objects
+            .iter()
+            .filter(|o| !o.hidden)
+            .chain(
+                scene
+                    .models
+                    .iter()
+                    .filter(|(m, _)| needed_models.contains(m))
+                    .flat_map(|(_, objs)| objs.iter()),
+            )
+            .any(|object| object.looks().any(|look| look == name))
+    };
     looks
         .filter(move |(name, look)| !look.picture.is_empty() && made(name))
         .map(|(name, look)| (name, look.picture.as_slice()))

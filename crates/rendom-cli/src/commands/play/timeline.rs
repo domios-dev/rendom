@@ -161,6 +161,7 @@ pub(super) struct Timeline {
     gizmo: Surface,
     inspector: Surface,
     dirty_bar: Surface,
+    superseded_bar: Surface,
     font: Typeface,
 }
 
@@ -187,6 +188,7 @@ impl Default for Timeline {
             gizmo: Surface::default(),
             inspector: Surface::default(),
             dirty_bar: Surface::default(),
+            superseded_bar: Surface::default(),
             font: Typeface::from_bytes(font),
         }
     }
@@ -229,6 +231,7 @@ pub(super) struct View<'a> {
     pub inspector: Option<Inspector>,
     pub key_inspector: Option<KeyInspector>,
     pub dirty_bar: Option<DirtyBar>,
+    pub superseded_bar: Option<(SupersededBar, &'a str)>,
     pub selected_key: Option<&'a PathKey>,
     pub key_part: KeyPart,
     pub path_visible: bool,
@@ -621,6 +624,99 @@ impl DirtyBar {
             Some(super::edit::Action::Save)
         } else if self.can_undo && contains_rect(self.undo, x, y) {
             Some(super::edit::Action::Undo)
+        } else {
+            None
+        }
+    }
+}
+
+/// Click action on the persistent bottom-left "Mine again" bar when another author overwrote
+/// an owner value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum SupersededAction {
+    MineAgain,
+    Dismiss,
+}
+
+/// Persistent 30px bottom-left bar (the dock tokens of the play window, panel id 18) shown whenever another
+/// author's later write superseded an owner value, staying visible until answered.
+#[derive(Clone, Copy)]
+pub(super) struct SupersededBar {
+    pub bounds: [i32; 4],
+    pub reclaim: [i32; 4],
+    pub dismiss: [i32; 4],
+}
+
+impl SupersededBar {
+    pub fn new(
+        layout: Layout,
+        label: &str,
+        has_note_below: bool,
+        avoid_right: Option<[i32; 4]>,
+        track_height: i32,
+    ) -> Self {
+        let inset = layout.px(BADGE_INSET);
+        let height = layout.px(BADGE_HEIGHT);
+        let gap_y = layout.px(NOTE_GAP);
+        let pad = layout.px(BADGE_PAD);
+        let right_pad = layout.px(1.0);
+        let btn_h = layout.px(28.0);
+        let dismiss_w = layout.px(28.0);
+        let reclaim_w = layout.px(74.0);
+        let btn_gap = layout.px(6.0);
+        let dot_and_gaps = layout.px(6.0 + 8.0 + 10.0);
+        let label_w = layout.px((label.chars().count() as f32 * 6.8).max(48.0));
+        let ideal_w = pad + dot_and_gaps + label_w + reclaim_w + btn_gap + dismiss_w + right_pad;
+        let hard_max = layout
+            .px(NOTE_MAX_WIDTH)
+            .min((layout.width - 2 * inset).max(layout.px(180.0)));
+        let stack = if has_note_below {
+            height + layout.px(6.0)
+        } else {
+            0
+        };
+        let x = inset;
+        let mut y = (layout.top - track_height - gap_y - height - stack).max(inset);
+        let mut width = ideal_w.min(hard_max);
+        if let Some([rx, ry, _rw, rh]) = avoid_right {
+            let clearance = layout.px(12.0);
+            let overlaps_y = y < ry + rh && y + height > ry;
+            if overlaps_y && x + width + clearance > rx {
+                let avail = rx - x - clearance;
+                let min_comfortable = pad
+                    + dot_and_gaps
+                    + layout.px(72.0)
+                    + reclaim_w
+                    + btn_gap
+                    + dismiss_w
+                    + right_pad;
+                if avail >= min_comfortable {
+                    width = width.min(avail);
+                } else {
+                    // Too narrow to sit beside Inspector without overlap: place above Inspector.
+                    y = (ry - clearance - height).max(inset);
+                }
+            }
+        }
+        let btn_y = y + (height - btn_h) / 2;
+        let dismiss_x = x + width - right_pad - dismiss_w;
+        let reclaim_x = dismiss_x - btn_gap - reclaim_w;
+        Self {
+            bounds: [x, y, width, height],
+            reclaim: [reclaim_x, btn_y, reclaim_w, btn_h],
+            dismiss: [dismiss_x, btn_y, dismiss_w, btn_h],
+        }
+    }
+
+    pub fn contains(self, x: f32, y: f32) -> bool {
+        contains_rect(self.bounds, x, y)
+    }
+
+    pub fn hit(self, x: f32, y: f32) -> Option<SupersededAction> {
+        if contains_rect(self.reclaim, x, y) {
+            Some(SupersededAction::MineAgain)
+        } else if contains_rect(self.dismiss, x, y) {
+            Some(SupersededAction::Dismiss)
         } else {
             None
         }
@@ -2856,6 +2952,62 @@ impl Timeline {
             panels.push(
                 self.note
                     .finish(1, at, canvas, px(BUTTON_RADIUS), view.opacity)?,
+            );
+        }
+
+        if let Some((bar, text)) = view.superseded_bar {
+            let [bx, by, width, height] = bar.bounds;
+            let radius = px(BUTTON_RADIUS);
+            let mut canvas = Canvas::new(width as u32, height as u32, OVERLAY_PANEL)?
+                .with_background_alpha(OVERLAY_ALPHA);
+            let dot = px(6.0);
+            rounded(
+                &mut canvas,
+                px(BADGE_PAD),
+                (height - dot) / 2,
+                dot,
+                dot,
+                dot / 2,
+                ACTIVE_ORANGE,
+            );
+            let text_left = px(BADGE_PAD + BADGE_GAP + 6.0);
+            let reclaim_local_x = bar.reclaim[0] - bx;
+            let label_size = TIME_LABEL * scale;
+            let max_text = (reclaim_local_x - text_left - px(BADGE_GAP)).max(px(40.0));
+            let fitted = fit_text(font, text, label_size, max_text);
+            font.draw(
+                &mut canvas,
+                text_left,
+                px((BADGE_HEIGHT - 16.0) / 2.0),
+                &fitted,
+                label_size,
+                MAIN_TEXT,
+            );
+            let hover_pt = view.pointer;
+            let draw_btn = |canvas: &mut Canvas, rect: [i32; 4], caption: &str, primary: bool| {
+                let rx = rect[0] - bx;
+                let ry = rect[1] - by;
+                let hovered = hover_pt.is_some_and(|(px_, py_)| contains_rect(rect, px_, py_));
+                let fill = if hovered { HOVER_FILL } else { MENU };
+                rounded(canvas, rx, ry, rect[2], rect[3], radius, fill);
+                let tw = font.measure(caption, label_size).0 as i32;
+                let tx = rx + (rect[2] - tw) / 2;
+                let ty = ry + (rect[3] - px(15.0)) / 2;
+                font.draw(
+                    canvas,
+                    tx,
+                    ty,
+                    caption,
+                    label_size,
+                    if primary { MAIN_TEXT } else { SECONDARY_TEXT },
+                );
+            };
+            draw_btn(&mut canvas, bar.reclaim, "Mine again", true);
+            draw_btn(&mut canvas, bar.dismiss, "×", false);
+            // Persistent opacity 255 independent of fullscreen transport fade until answered.
+            panels.push(
+                self.superseded_bar
+                    .finish(18, (bx as u32, by as u32), canvas, radius, 255)?,
             );
         }
 

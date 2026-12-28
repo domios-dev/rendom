@@ -841,8 +841,27 @@ pub(crate) fn is_fog(kind: &str) -> bool {
 }
 
 pub fn uses_fog_grid(scene: &Scene) -> bool {
-    inherits_fog_wind(scene) || (scene.film.fog_ground.is_some() && scene.looks.values().any(|look| is_fog(look.kind.as_str())))
+    inherits_fog_wind(scene)
+        || (scene.wind.is_some() && scene.objects.iter().any(|o| !o.hidden && o.is_volume()))
+        || (scene.film.fog_ground.is_some() && scene.looks.values().any(|look| is_fog(look.kind.as_str())))
         || uses_cold_fog(scene)
+}
+
+/// True when the scene opts into the unified volumetric froxel / cloud pipeline.
+/// Existing scenes without `Build::Volume` objects or `fog.froxel > 0` return `false`
+/// and stay bit-for-bit identical on the legacy path.
+pub fn uses_volumetric_air(scene: &Scene) -> bool {
+    if scene.objects.iter().any(|o| !o.hidden && o.is_volume()) {
+        return true;
+    }
+    scene.looks.iter().any(|(name, look)| {
+        is_fog(look.kind.as_str())
+            && (look
+                .values
+                .iter()
+                .any(|(k, v)| k.as_str() == "froxel" && v.iter().any(|x| *x > 0.5))
+                || scene.tracks.keys().any(|t| t.as_str() == format!("{name}.froxel")))
+    })
 }
 
 fn uses_cold_fog(scene: &Scene) -> bool {
@@ -1349,9 +1368,12 @@ impl<'a> Look<'a> {
     pub fn fog_grid(&self, g: &mut Graph, state: &FrameState, tick: Tick) -> Result<Option<FogGrid>, Error> {
         let Some((air, kernel, carrier)) = &self.fog_wind else { return Ok(None) };
         let blocks = self.blocks(state)?;
-        let fog = blocks.iter().rev()
+        let fog = blocks
+            .iter()
+            .rev()
             .find(|(name, _)| is_fog(self.film.scene.looks[**name].kind.as_str()))
-            .expect("scene fog wind requires an air.fog look").1.own.fog;
+            .map(|(_, b)| b.own.fog)
+            .unwrap_or_else(|| kinds::Own::default().fog);
         Ok(Some(air.record(g, kernel, tick, state.camera.target, fog.floor, fog.height, fog.patch_size, carrier.offset(state)?)))
     }
 

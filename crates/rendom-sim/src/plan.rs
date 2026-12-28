@@ -516,7 +516,7 @@ pub fn words(scene: &Scene, strikes: &Strikes, simulation: &Simulation) -> Diges
             } => ("mesh", Some(extra), Some(operators)),
             Build::Pieces { table, operators, .. } => ("pieces", Some(table), Some(operators)),
             Build::Copies { table, operators, .. } => ("copies", Some(table), Some(operators)),
-            Build::Points { .. } => continue,
+            Build::Points { .. } | Build::Volume { .. } => continue,
             Build::Plane => ("plane", None, None),
             Build::Field { shape: None, .. } => ("field", None, None),
             // they fall as their box, like words
