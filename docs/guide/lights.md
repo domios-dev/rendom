@@ -21,6 +21,7 @@ rendom frame --scene scene.json --at 0f
 - `looks.<name>.values.strength` (`key` default `1`, `rim` `0.6`, `small` `1`): `0` off, `2` clear key; `light.small` fades by distance squared (`40` at 3 m).
 - `looks.<name>.values.size` (`key` default `2.5` deg, `rim` `6` deg): `0.5` sharp shadow, `3` crisp filmic edge, `20` soft overcast.
 - `looks.<name>.values.draw` & `draw_wide` (`rim`, `key`, defaults `0`, `0.3`): `draw` `3`–`5` rims curved or angled edges; `draw_wide` `0.08` hairline to `0.6` broad.
+- `looks.<name>.values.screen_width` (`rim`, default `0`): width in output pixels measured in from a mesh's lit silhouette. Use `2` for a thin line, `colour` and `strength` for its tone, and `direction` to choose the lit side. This mode takes a sample across the whole picture each round.
 - `looks.<name>.values.place` & `angle` (`small`, `spot`, `angle` default `24` deg): `place` in metres; `18` tight beam, `50` wide wash (`beam` default `1`).
 
 A light may name a thing: `looks.<name>.lights keep` or `looks.<name>.behind keep` finds place and direction by itself (`rendom guide backlight`); an unknown name is refused (`scene.unknown_name`).

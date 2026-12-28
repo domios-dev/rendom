@@ -2,6 +2,7 @@
 // deterministic active lamps + filtered indirect light + sky + drifting air.fog.
 #include "fog.slang"
 #include "edges.slang"
+#include "screen_rim.slang"
 #if MESHES
 StructuredBuffer<uint> face_normals;
 #if SKINS
@@ -68,6 +69,9 @@ ColdColumn cold_for(uint2 pixel, float depth)
 static const float HALO_SIZES = 4.0;
 
 StructuredBuffer<Hit> hits;
+#if EDGE_PASS
+StructuredBuffer<Hit> primary_hits;
+#endif
 StructuredBuffer<Ray> rays;
 StructuredBuffer<Shown> shown;
 StructuredBuffer<LookStage> stage;
@@ -660,6 +664,14 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 view = -ray.way;
     float dim_scale = 1.0 - float(s.is_lamp >> DIM_AT) / 255.0;
     float3 sum = k.glow;
+    if (st.rim.screen_width > 0.0 && st.rim.strength > 0.0)
+    {
+#if EDGE_PASS
+        sum += screenRim(st.rim, h, pixel, primary_hits);
+#else
+        sum += screenRim(st.rim, h, pixel, hits);
+#endif
+    }
     float arrives = 0.0;
 #if SURFACE_BOUNCE
     float key_facing = 0.0;

@@ -2,6 +2,7 @@
 #include "slots.slang"
 #include "bake.slang"
 #include "edges.slang"
+#include "screen_rim.slang"
 #ifndef FUSE_AIR_UP
 #define FUSE_AIR_UP 0
 #endif
@@ -287,6 +288,8 @@ void main(uint3 id : SV_DispatchThreadID)
         path.shine *= 1.0 - float(dim) / 255.0;
     }
     float3 sum = ((s.is_lamp & 1) != 0 ? path.shine : path.carry) * k.glow;
+    if (frame.bounce == 0 && st.rim.screen_width > 0.0 && st.rim.strength > 0.0)
+        sum += path.carry * screenRim(st.rim, h, pixel, hits);
     if (ends_baked(h, path.soft))
     {
         PieceRest r = restOf(h.row);

@@ -98,7 +98,7 @@ FilmMoment moment_here()
 
 // Which look an object has. Sorted by object.
 // parts: 0, or the first of its parts in `part_named`, counted from 1. A part without a look of its own has its object's.
-struct Named { uint object; uint family; uint slot; float snow; uint unlit; uint parts; };
+struct Named { uint object; uint family; uint slot; float snow; uint unlit; uint parts; uint mesh; };
 #ifndef MESHES
 #define MESHES 0
 #endif

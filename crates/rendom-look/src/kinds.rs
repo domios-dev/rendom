@@ -46,6 +46,7 @@ param_block! {
         edges:     number "1", 0.0 to 5.0, [0.0, 0.0], "a thin line of this light on the edges of each stone that lead towards it, also on the dark side";
         edge_wide: number "m", 0.005 to 0.2, [0.03, 0.03], "width of these lines on the stone";
         draw_wide: number "share", 0.02 to 1.0, [0.30, 0.30], "how far this line reaches into the form";
+        screen_width: number "pixels", 0.0 to 6.0, [0.0, 0.0], "width inside the lit silhouette of a mesh; 0 switches the screen-space line off";
         aside: number "degrees", -180.0 to 180.0, [0.0, 0.0], "turns a light that names a thing (`lights`, `behind`) to the right of it, seen by the camera";
         above: number "degrees", -90.0 to 90.0, [0.0, 0.0], "the same upwards";
     }
@@ -386,6 +387,7 @@ pub const KINDS: [LookKind; 20] = [
             "draw",
             "edges",
             "draw_wide",
+            "screen_width",
             "colour",
         ],
     ),
