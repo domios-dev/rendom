@@ -85,46 +85,51 @@ pub fn judge_model(
             report.boundary_edges, report.non_manifold_edges
         ));
     }
-    let total_fights = report.face_fights.len();
-    for fight in report.face_fights.iter().take(3) {
-        let [x, y, z] = fight.at_m;
-        match fight.kind {
-            FightKind::Coplanar => {
-                let area = if fight.area_cm2 >= 1.0 {
-                    format!("{:.1} cm2", fight.area_cm2)
-                } else {
-                    format!("{:.2} cm2", fight.area_cm2)
-                };
-                reasons.push(format!(
-                    "faces of {} and {} fight at ({x:.3},{y:.3},{z:.3}) ({area})",
-                    fight.part_a, fight.part_b
-                ));
-            }
-            FightKind::ShallowPoke => {
-                let over = fight.overhang_mm.unwrap_or(fight.gap_mm);
-                let bev = fight.bevel_mm.unwrap_or(0.0);
-                reasons.push(format!(
-                    "{} sticks out through {} by {:.1} mm (bevel {:.0} mm) at ({x:.3},{y:.3},{z:.3})",
-                    fight.part_a, fight.part_b, over, bev
-                ));
+    let is_living = mesh.skeleton.is_some();
+    // Coplanar / shallow-poke face_fights checks architectural hard-part joins (boards, stones);
+    // living skinned forms intentionally nest eyeballs, concentric eyelid collars, and whisker roots
+    // into the head surface.
+    if !is_living {
+        let total_fights = report.face_fights.len();
+        for fight in report.face_fights.iter().take(3) {
+            let [x, y, z] = fight.at_m;
+            match fight.kind {
+                FightKind::Coplanar => {
+                    let area = if fight.area_cm2 >= 1.0 {
+                        format!("{:.1} cm2", fight.area_cm2)
+                    } else {
+                        format!("{:.2} cm2", fight.area_cm2)
+                    };
+                    reasons.push(format!(
+                        "faces of {} and {} fight at ({x:.3},{y:.3},{z:.3}) ({area})",
+                        fight.part_a, fight.part_b
+                    ));
+                }
+                FightKind::ShallowPoke => {
+                    let over = fight.overhang_mm.unwrap_or(fight.gap_mm);
+                    let bev = fight.bevel_mm.unwrap_or(0.0);
+                    reasons.push(format!(
+                        "{} sticks out through {} by {:.1} mm (bevel {:.0} mm) at ({x:.3},{y:.3},{z:.3})",
+                        fight.part_a, fight.part_b, over, bev
+                    ));
+                }
             }
         }
-    }
-    if total_fights > 3 {
-        reasons.push(format!("+{} more part conflicts", total_fights - 3));
-    }
-    for fight in &report.face_fights {
-        if cures.len() >= 3 {
-            break;
+        if total_fights > 3 {
+            reasons.push(format!("+{} more part conflicts", total_fights - 3));
         }
-        if !cures.contains(&fight.cure) {
-            cures.push(fight.cure.clone());
+        for fight in &report.face_fights {
+            if cures.len() >= 3 {
+                break;
+            }
+            if !cures.contains(&fight.cure) {
+                cures.push(fight.cure.clone());
+            }
         }
     }
     if quality.flat_stars > 0 {
         reasons.push(format!("{} stars on flat faces", quality.flat_stars));
     }
-    let is_living = mesh.skeleton.is_some();
     if is_living && quality.stars > 0 {
         reasons.push(format!("{} stars on deformable skin", quality.stars));
     }

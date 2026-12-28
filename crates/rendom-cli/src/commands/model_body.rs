@@ -36,7 +36,7 @@ pub const COMMANDS: &[Command] = &[Command {
     path: &["model", "body"],
     topic: "meshes",
     summary: "Build one closed, rigged living skin from a skeleton-and-volumes JSON file.",
-    usage: "rendom model body SPEC.body.json --out OUT.glb [--mesh IN.glb] [--far FAR.glb] [--triangles N] [--far-triangles N] [--cell M] [--passes N] [--atlas-size N] [--clay-only] [--no-fur-tufts] [--silhouettes PNG] [--clay PNG] [--wire-bends PNG]",
+    usage: "rendom model body SPEC.body.json --out OUT.glb [--mesh IN.glb] [--with-eyes] [--far FAR.glb] [--triangles N] [--far-triangles N] [--cell M] [--passes N] [--atlas-size N] [--clay-only] [--no-fur-tufts] [--silhouettes PNG] [--clay PNG] [--wire-bends PNG]",
     args: &[
         Arg {
             name: "<spec>",
@@ -53,6 +53,14 @@ pub const COMMANDS: &[Command] = &[Command {
             unit: "path",
             default: "none",
             about: "Optional existing GLB mesh to bind onto this skeleton with anatomical weights instead of generating skin.",
+        },
+        Arg {
+            name: "--with-eyes",
+            value: "",
+            required: false,
+            unit: "switch",
+            default: "off",
+            about: "When used with --mesh, also append the spec's glossy slit-pupil eyeballs and eyelid rings.",
         },
         Arg {
             name: "--out",
@@ -191,7 +199,7 @@ fn answer(words: &Words) -> Answer {
     let spec = read_body_spec(Path::new(spec_path))?;
     if let Some(ext_mesh_path) = words.get("--mesh") {
         let external = read_any(Path::new(ext_mesh_path))?;
-        let (rigged, report) = rig_external_mesh(&spec, &external, !clay_only)?;
+        let (rigged, report) = rig_external_mesh(&spec, &external, words.has("--with-eyes"), !clay_only)?;
         write_skinned_glb(out_path, &rigged)?;
         let silhouettes_out = words.get("--silhouettes").map(Path::new);
         if let Some(p) = silhouettes_out {

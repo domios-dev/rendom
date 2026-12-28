@@ -126,11 +126,12 @@ fn max_weight_sum_err(mesh: &Mesh) -> f32 {
         .fold(0.0f32, f32::max)
 }
 
-/// Attach the skeleton, anatomical bone weights, and optional procedural motions from a
-/// [`BodySpec`] directly onto an existing external static mesh (`--mesh IN.glb`).
+/// Attach the skeleton, anatomical bone weights, optional glossy slit-pupil eyes, and optional
+/// procedural motions from a [`BodySpec`] directly onto an existing external static mesh (`--mesh IN.glb`).
 pub fn rig_external_mesh(
     spec: &BodySpec,
     external: &Mesh,
+    include_eyes: bool,
     include_motions: bool,
 ) -> Result<(Mesh, BodyReport), Error> {
     let t0 = Instant::now();
@@ -138,7 +139,16 @@ pub fn rig_external_mesh(
     let field = sdf::BodyField::compile(&resolved, false);
     let mut mesh = external.clone();
     mesh.skeleton = None;
-    rig::attach_skeleton(&mut mesh, &resolved, &field, &[]);
+    let rigid_bindings = if include_eyes && !resolved.eyes.is_empty() {
+        let mut eyes_only = resolved.clone();
+        eyes_only.whiskers.clear();
+        let b = rig::append_anatomical_parts(&mut mesh, &eyes_only);
+        coat::paint_eye_texture(&mut mesh, &eyes_only)?;
+        b
+    } else {
+        Vec::new()
+    };
+    rig::attach_skeleton(&mut mesh, &resolved, &field, &rigid_bindings);
     let mut clip_names = Vec::new();
     if include_motions && !resolved.motions.is_empty() {
         let clips = motion::build_motions(&resolved);

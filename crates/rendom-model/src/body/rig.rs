@@ -474,27 +474,31 @@ fn append_almond_eyelid_ring(mesh: &mut Mesh, eye: &ResolvedEye, material: u32) 
 
     let r_eye = eye.radius;
     // Cross-section profile of the eyelid cuff `(radial_offset_from_aperture, axial_offset_along_eye_normal)`.
-    // Forms a crisp inner lash bevel hugging the eyeball, rounded lid crest, and smooth outer taper into the socket.
+    // Hugging the eyeball tightly with a subtle inner lash bevel and smooth outer blend into the socket.
     let profile: [(f32, f32); 6] = [
-        (-0.0002, 0.0004), // inner lash edge kissing the eyeball
-        (0.0010, 0.0020),  // lid front rim crest (clean lash-line loop)
-        (0.0028, 0.0021),  // lid outer fold loop
-        (0.0044, 0.0008),  // outer blend into cheek/brow socket
-        (0.0036, -0.0016), // tucked back rim inside socket
-        (0.0005, -0.0018), // inner socket seal behind lash rim
+        (-0.0005, 0.0003), // inner lash edge kissing the eyeball tightly
+        (0.0006, 0.0014),  // delicate lash-line rim
+        (0.0022, 0.0016),  // smooth outer lid fold
+        (0.0040, 0.0004),  // outer blend tucked smoothly into cheek/brow
+        (0.0032, -0.0018), // tucked back rim inside socket
+        (0.0002, -0.0018), // inner socket seal behind lash rim
     ];
 
     for iu in 0..segs_u {
         let theta = 2.0 * std::f32::consts::PI * (iu as f32 / segs_u as f32);
         let (st, ct) = theta.sin_cos();
-        // Almond feline contour: wider horizontally (0.96), gently arched vertically (0.76),
-        // subtle upward outer-canthus tilt and fuller upper lid.
-        let tilt = 0.14 * side_sign * ct;
+        // Confident, relaxed feline almond contour: upper lid rests gently lower over the top of the iris
+        // (avoiding wide-eyed shock), with an upward outer-canthus cat-eye tilt and crisp inner corner.
+        let tilt = 0.16 * side_sign * ct;
         let upper = st.max(0.0);
-        let ax_x = ct * 0.94;
-        let ax_y = st * (0.72 + 0.06 * upper) + tilt;
+        let ax_x = ct * 0.86;
+        let ax_y = if st >= 0.0 {
+            st * 0.56 + tilt - 0.04
+        } else {
+            st * 0.62 + tilt - 0.02
+        };
         // Project aperture point onto sphere of radius `r_eye`.
-        let r2 = (ax_x * ax_x + ax_y * ax_y).min(0.92);
+        let r2 = (ax_x * ax_x + ax_y * ax_y).min(0.90);
         let ax_z = (1.0 - r2).sqrt();
         let surf_dir = normalize(add(
             add(scale(right, ax_x), scale(up, ax_y)),
@@ -503,8 +507,8 @@ fn append_almond_eyelid_ring(mesh: &mut Mesh, eye: &ResolvedEye, material: u32) 
         // Outward tangent on eyeball surface perpendicular to the almond rim.
         let radial_flat = add(scale(right, ax_x), scale(up, ax_y));
         let radial = normalize(sub(radial_flat, scale(surf_dir, dot(radial_flat, surf_dir))));
-        // Slightly fuller upper eyelid volume for expressive animated-film appeal.
-        let thick_scale = 1.0 + 0.28 * upper;
+        // Gently fuller upper lid for natural animated-film charm.
+        let thick_scale = 1.0 + 0.32 * upper;
 
         for iv in 0..segs_v {
             let (dr, dz) = profile[iv];
@@ -513,12 +517,18 @@ fn append_almond_eyelid_ring(mesh: &mut Mesh, eye: &ResolvedEye, material: u32) 
 
             // Outward cross-section normal from toroidal profile center.
             let c_mid = add(
-                add(eye.at, scale(surf_dir, r_eye + 0.0004 * thick_scale)),
-                scale(radial, 0.0020 * thick_scale),
+                add(eye.at, scale(surf_dir, r_eye + 0.0002 * thick_scale)),
+                scale(radial, 0.0018 * thick_scale),
             );
             let n = normalize(sub(place, c_mid));
-            // UV: u = angle around eye, v = 0 at inner lash line -> 1 at outer lid fold (for dark lash gradient!).
-            let uv = [iu as f32 / segs_u as f32, (iv as f32 / 3.0).clamp(0.0, 1.0)];
+            // UV: u = angle around eye, v = 0 at inner lash line -> 1 at outer lid fold.
+            let v_uv = match iv {
+                0 => 0.0,
+                1 => 0.22,
+                2 => 0.68,
+                _ => 1.0,
+            };
+            let uv = [iu as f32 / segs_u as f32, v_uv];
             let id = mesh.corners.len() as u32;
             mesh.corners.push(Corner {
                 place,

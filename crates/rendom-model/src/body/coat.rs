@@ -203,38 +203,43 @@ fn fur_clump_height(p: Vec3, flow: Vec3, scale_f: f32) -> f32 {
 
 fn eval_coat_sample(p: Vec3, n: Vec3, coat: &CoatSpec, lm: &Landmarks) -> ([f32; 3], f32, f32) {
     // Returns (linear_rgb, roughness, fur_mask 0..1)
-    let warp = (fbm3([p[0] * 14.0, p[1] * 14.0, p[2] * 14.0]) - 0.5) * 0.026;
-    let grain = (fbm3([p[0] * 65.0, p[1] * 65.0, p[2] * 65.0]) - 0.5) * 0.09;
+    let flow = hair_flow_dir(p, lm);
+    let tuft = fur_clump_height(p, flow, coat.fur_scale * 0.85);
+    let warp = (fbm3([p[0] * 16.0, p[1] * 16.0, p[2] * 16.0]) - 0.5) * 0.032 + (tuft - 0.5) * 0.012;
+    let grain = (fbm3([p[0] * 72.0, p[1] * 72.0, p[2] * 72.0]) - 0.5) * 0.14 + (tuft - 0.5) * 0.10;
 
-    // 1. Base fur gradient: warmer/richer on back, lighter toward lower flanks.
+    // 1. Rich warm mackerel tabby base: deeper golden-brown saddle on back, softer sandy flanks.
     let mut col = coat.base_colour;
-    let back_rich = smoothstep(-0.15, 0.75, n[2]);
+    let back_rich = smoothstep(-0.10, 0.72, n[2]);
     col = mix3(
-        mix3(col, coat.belly_colour, 0.22),
-        [col[0] * 0.94, col[1] * 0.91, col[2] * 0.88],
+        mix3(col, coat.belly_colour, 0.20),
+        [col[0] * 0.85, col[1] * 0.80, col[2] * 0.75],
         back_rich,
     );
 
-    // 2. Tabby / coat markings.
+    // 2. Organic mackerel tabby markings (NO overlapping plaid on thighs; fur-feathered edges!).
     let stripe_mask = match coat.pattern {
         CoatPattern::Solid => 0.0,
         CoatPattern::MackerelTabby | CoatPattern::ClassicTabby => {
             // Dorsal dark ridge along spine from neck to tail base.
-            let dorsal = (1.0 - smoothstep(0.012, 0.042, p[0].abs()))
-                * smoothstep(0.35, 0.78, n[2])
+            let dorsal = (1.0 - smoothstep(0.012, 0.044, p[0].abs() + warp * 0.35))
+                * smoothstep(0.42, 0.82, n[2])
                 * smoothstep(lm.head[1] + 0.01, lm.head[1] + 0.06, p[1]);
 
-            // Torso vertical mackerel stripes wrapping over ribs & haunches.
-            let body_zone = smoothstep(lm.chest[1] - 0.04, lm.chest[1] + 0.02, p[1])
-                * (1.0 - smoothstep(lm.pelvis[1] + 0.04, lm.pelvis[1] + 0.09, p[1]))
-                * smoothstep(-0.35, 0.15, n[2]);
-            let rib_phase = (p[1] + warp + 0.18 * (p[2] - 0.20).abs()) * 92.0;
-            let rib_wave = (0.5 + 0.5 * rib_phase.sin()).powf(2.4);
-            let torso_stripes = body_zone * smoothstep(0.38, 0.72, rib_wave);
+            // Torso vertical mackerel stripes curving gently back along ribs & upper haunch, fading softly down flanks.
+            let body_zone = smoothstep(lm.chest[1] - 0.03, lm.chest[1] + 0.03, p[1])
+                * (1.0 - smoothstep(lm.pelvis[1] + 0.03, lm.pelvis[1] + 0.08, p[1]))
+                * smoothstep(0.115, 0.175, p[2])
+                * smoothstep(-0.22, 0.22, n[2]);
+            let curve_y = p[1] + 0.24 * (0.22 - p[2]).max(0.0) + warp;
+            let rib_wave = (0.5 + 0.5 * (curve_y * 105.0).sin()).powf(2.6);
+            // Break up slightly into organic tapered mackerel bars (not uniform printer bars).
+            let break_mod = 0.65 + 0.45 * fbm3([p[0] * 28.0, p[1] * 14.0, p[2] * 28.0]);
+            let torso_stripes = body_zone * smoothstep(0.36, 0.74, rib_wave * break_mod);
 
-            // Tail rings along tail length.
+            // Tail rings along tail length + dark tail tip.
             let mut tail_rings = 0.0f32;
-            if lm.tail.len() >= 2 && p[1] > lm.pelvis[1] + 0.02 {
+            if lm.tail.len() >= 2 && p[1] > lm.pelvis[1] + 0.025 {
                 let mut best_d = f32::MAX;
                 let mut best_arc = 0.0f32;
                 let mut accum = 0.0f32;
@@ -248,45 +253,47 @@ fn eval_coat_sample(p: Vec3, n: Vec3, coat: &CoatSpec, lm: &Landmarks) -> ([f32;
                     accum += seg_len;
                 }
                 if best_d < 0.042 {
-                    let ring = (0.5 + 0.5 * ((best_arc + warp * 0.4) * 145.0).sin()).powf(2.0);
+                    let ring = (0.5 + 0.5 * ((best_arc + warp * 0.35) * 140.0).sin()).powf(2.1);
                     let tip_dark = smoothstep(accum * 0.76, accum * 0.94, best_arc);
-                    tail_rings = smoothstep(0.35, 0.70, ring).max(tip_dark * 0.85);
+                    tail_rings = smoothstep(0.35, 0.72, ring).max(tip_dark * 0.90);
                 }
             }
 
-            // Leg bracelets (horizontal rings on upper limbs).
+            // Leg bracelets strictly on lower limbs (Z < 0.135 front, Z < 0.115 hind) -> ZERO plaid crossing on thigh!
             let mut leg_bars = 0.0f32;
-            if p[2] > 0.032 && p[2] < lm.chest[2] + 0.01 {
+            let max_leg_z = if p[1] < 0.0 { 0.145 } else { 0.115 };
+            if p[2] > 0.036 && p[2] < max_leg_z {
+                let leg_fade = 1.0 - smoothstep(max_leg_z - 0.025, max_leg_z, p[2]);
                 for &(a, b) in &lm.limbs {
                     let (d, _) = seg_param(p, a, b);
-                    if d < 0.042 {
-                        let bar = (0.5 + 0.5 * ((p[2] + warp * 0.5) * 135.0).sin()).powf(2.2);
-                        leg_bars = leg_bars.max(smoothstep(0.45, 0.78, bar) * 0.75);
+                    if d < 0.038 {
+                        let bar = (0.5 + 0.5 * ((p[2] + warp * 0.4) * 140.0).sin()).powf(2.4);
+                        leg_bars = leg_bars.max(smoothstep(0.45, 0.78, bar) * 0.72 * leg_fade);
                     }
                 }
             }
 
-            // Forehead tabby "M" & mascara cheek stripes on head.
+            // Forehead tabby "M" & mascara cheek lines on head.
             let mut face_marks = 0.0f32;
             let rel_h = sub(p, lm.head);
             if dot(rel_h, rel_h).sqrt() < 0.072 {
-                // Forehead M: 3 arched stripes between eyes and crown.
-                if p[1] < lm.head[1] + 0.005 && p[2] > lm.head[2] + 0.002 && p[2] < lm.head[2] + 0.048 {
-                    let ax = p[0].abs();
-                    let s_mid = 1.0 - smoothstep(0.003, 0.009, ax);
-                    let s_side = 1.0 - smoothstep(0.003, 0.009, (ax - 0.014 - 0.20 * (p[2] - lm.head[2])).abs());
-                    let s_outer = 1.0 - smoothstep(0.003, 0.008, (ax - 0.028).abs());
-                    let m_mask = smoothstep(lm.head[2] + 0.004, lm.head[2] + 0.014, p[2])
-                        * (1.0 - smoothstep(lm.head[2] + 0.036, lm.head[2] + 0.046, p[2]));
+                if p[1] < lm.head[1] + 0.008 && p[2] > lm.head[2] + 0.006 && p[2] < lm.head[2] + 0.046 {
+                    let ax = p[0].abs() + warp * 0.12;
+                    let s_mid = 1.0 - smoothstep(0.0025, 0.0075, ax);
+                    let s_side = 1.0 - smoothstep(0.0025, 0.0075, (ax - 0.013 - 0.22 * (p[2] - lm.head[2])).abs());
+                    let s_outer = 1.0 - smoothstep(0.0025, 0.0075, (ax - 0.026).abs());
+                    let m_mask = smoothstep(lm.head[2] + 0.008, lm.head[2] + 0.016, p[2])
+                        * (1.0 - smoothstep(lm.head[2] + 0.034, lm.head[2] + 0.044, p[2]));
                     face_marks = face_marks.max((s_mid.max(s_side).max(s_outer)) * m_mask * 0.85);
                 }
-                // Cheek mascara lines sweeping back from outer eye corners.
-                if p[0].abs() > 0.020 && p[1] > lm.nose[1] && p[1] < lm.head[1] + 0.025 {
-                    let dz1 = (p[2] - (lm.head[2] - 0.006 - 0.18 * (p[1] - lm.head[1]))).abs();
-                    let dz2 = (p[2] - (lm.head[2] - 0.020 - 0.14 * (p[1] - lm.head[1]))).abs();
-                    let line = (1.0 - smoothstep(0.0025, 0.0065, dz1))
-                        .max(1.0 - smoothstep(0.0025, 0.0065, dz2));
-                    face_marks = face_marks.max(line * 0.72);
+                // Cheek mascara lines sweeping softly back from outer eye corners.
+                if p[0].abs() > 0.022 && p[1] > lm.nose[1] + 0.005 && p[1] < lm.head[1] + 0.025 {
+                    let dz1 = (p[2] - (lm.head[2] - 0.004 - 0.18 * (p[1] - lm.head[1]))).abs();
+                    let dz2 = (p[2] - (lm.head[2] - 0.016 - 0.14 * (p[1] - lm.head[1]))).abs();
+                    let line = (1.0 - smoothstep(0.002, 0.0055, dz1))
+                        .max(1.0 - smoothstep(0.002, 0.0055, dz2));
+                    let fade_back = 1.0 - smoothstep(lm.head[1] + 0.008, lm.head[1] + 0.024, p[1]);
+                    face_marks = face_marks.max(line * fade_back * 0.68);
                 }
             }
 
@@ -299,61 +306,84 @@ fn eval_coat_sample(p: Vec3, n: Vec3, coat: &CoatSpec, lm: &Landmarks) -> ([f32;
     };
     col = mix3(col, coat.stripe_colour, stripe_mask * 0.88);
 
-    // 3. Soft cream/ivory underside: belly, chest bib, chin, muzzle pads, and paw "socks".
+    // 3. Soft warm cream underside: belly, chest bib, chin, muzzle pads, and neat paw "socks".
     let belly = smoothstep(-0.12, -0.68, n[2])
-        * (1.0 - smoothstep(0.035, 0.075, p[0].abs()))
+        * (1.0 - smoothstep(0.032, 0.072, p[0].abs()))
         * smoothstep(lm.chest[1] - 0.06, lm.chest[1] + 0.01, p[1])
         * (1.0 - smoothstep(lm.pelvis[1] + 0.02, lm.pelvis[1] + 0.07, p[1]));
-    let chest_bib = (1.0 - smoothstep(0.018, 0.052, p[0].abs()))
+    let chest_bib = (1.0 - smoothstep(0.016, 0.048, p[0].abs()))
         * smoothstep(-0.35, -0.78, n[1])
-        * smoothstep(0.11, 0.17, p[2])
-        * (1.0 - smoothstep(0.22, 0.27, p[2]))
+        * smoothstep(0.12, 0.18, p[2])
+        * (1.0 - smoothstep(0.23, 0.28, p[2]))
         * (1.0 - smoothstep(lm.chest[1] + 0.01, lm.chest[1] + 0.06, p[1]));
-    let d_muzzle = sub(p, [lm.nose[0], lm.nose[1] + 0.006, lm.nose[2] - 0.010]);
-    let muzzle_cream = (1.0 - smoothstep(0.018, 0.034, dot(d_muzzle, d_muzzle).sqrt()))
-        * smoothstep(lm.nose[2] + 0.008, lm.nose[2] - 0.008, p[2]);
-    let paw_socks = 1.0 - smoothstep(0.018, 0.036, p[2] + warp * 0.35);
+    let d_muzzle = sub(p, [lm.nose[0], lm.nose[1] + 0.005, lm.nose[2] - 0.010]);
+    let muzzle_cream = (1.0 - smoothstep(0.017, 0.032, dot(d_muzzle, d_muzzle).sqrt()))
+        * smoothstep(lm.nose[2] + 0.005, lm.nose[2] - 0.008, p[2]);
+    let paw_socks = 1.0 - smoothstep(0.020, 0.038, p[2] + warp * 0.35);
 
-    let cream_mask = belly.max(chest_bib * 0.90).max(muzzle_cream * 0.92).max(paw_socks * 0.88);
+    let cream_mask = belly.max(chest_bib * 0.88).max(muzzle_cream * 0.90).max(paw_socks * 0.90);
     col = mix3(col, coat.belly_colour, cream_mask);
 
-    // Subtle dark eyeliner around eye sockets so eyes read cleanly from afar and close up.
+    // Subtle dark shadow inside socket behind eyelids.
     for &eye_at in &lm.eyes {
         let de = dot(sub(p, eye_at), sub(p, eye_at)).sqrt();
-        let rim = 1.0 - smoothstep(0.011, 0.0165, de);
-        col = mix3(col, [0.06, 0.05, 0.05], rim * 0.82);
+        let rim = 1.0 - smoothstep(0.0115, 0.0148, de);
+        col = mix3(col, [0.04, 0.035, 0.032], rim * 0.72);
     }
 
-    // 4. Ears: darker velvety back & tips, warm pink inner concha.
+    // 4. Ears: darker velvety back & tips, warm blush-pink inner concha.
     let mut fur_mask = 1.0f32;
-    let mut rough = 0.84f32;
+    let mut rough = 0.85f32;
     for &(eb, et) in &lm.ears {
         let (de, t) = seg_param(p, eb, et);
-        if de < 0.032 {
-            // Outer ear back & tip slightly darker.
+        if de < 0.034 {
             let tip_t = smoothstep(0.55, 0.95, t);
             col = mix3(col, coat.stripe_colour, tip_t * 0.55);
-            // Concave inner ear facing forward (-Y).
-            let inner = smoothstep(-0.25, -0.78, n[1]) * (1.0 - smoothstep(0.008, 0.022, de)) * (1.0 - smoothstep(0.72, 0.92, t));
-            col = mix3(col, coat.inner_ear_colour, inner * 0.85);
+            let inner = smoothstep(-0.22, -0.75, n[1])
+                * (1.0 - smoothstep(0.008, 0.023, de))
+                * (1.0 - smoothstep(0.72, 0.92, t));
+            col = mix3(col, coat.inner_ear_colour, inner * 0.88);
             fur_mask *= 1.0 - 0.65 * inner;
             rough = rough * (1.0 - inner) + 0.68 * inner;
         }
     }
 
-    // 5. Nose leather: triangular terracotta-pink tip at muzzle front, smoother surface.
-    let d_nose = sub(p, [lm.nose[0], lm.nose[1] - 0.008, lm.nose[2] + 0.002]);
-    let nose_r = ((d_nose[0] / 0.0095).powi(2) + (d_nose[1] / 0.009).powi(2) + (d_nose[2] / 0.0075).powi(2)).sqrt();
-    let nose_mask = (1.0 - smoothstep(0.65, 1.05, nose_r)) * smoothstep(-0.2, -0.65, n[1]);
-    col = mix3(col, coat.nose_colour, nose_mask);
+    // 5. Crisp triangular cat nose leather + delicate feline `:3` mouth & philtrum line!
+    let dn = sub(p, [lm.nose[0], lm.nose[1] - 0.006, lm.nose[2] + 0.002]);
+    // Inverted triangle nose shape: wider at top (z > 0), tapering to a cute point at bottom (z < 0).
+    let half_w = (0.0075 + 0.42 * dn[2]).clamp(0.0025, 0.0095);
+    let nx = dn[0].abs() / half_w;
+    let nz = (dn[2] - 0.001) / 0.0062;
+    let ny = dn[1] / 0.011;
+    let nose_sdf = (nx * nx + nz * nz + ny * ny).sqrt();
+    let nose_mask = (1.0 - smoothstep(0.78, 1.08, nose_sdf)) * smoothstep(-0.25, -0.68, n[1]);
+    // Subtle dark nostril slits on lower sides of nose leather.
+    let nostril_d = ((dn[0].abs() - 0.0038) / 0.0022).powi(2) + ((dn[2] + 0.0012) / 0.0016).powi(2);
+    let nostril = (1.0 - smoothstep(0.5, 1.1, nostril_d.sqrt())) * nose_mask;
+    let nose_final = mix3(coat.nose_colour, [0.10, 0.04, 0.04], nostril * 0.75);
+    col = mix3(col, nose_final, nose_mask);
     fur_mask *= 1.0 - 0.92 * nose_mask;
-    rough = rough * (1.0 - nose_mask) + 0.42 * nose_mask;
+    rough = rough * (1.0 - nose_mask) + 0.36 * nose_mask;
 
-    // 6. Subtle natural fur grain variation.
+    // Delicate dark philtrum (vertical slit below nose) + gentle `:3` feline smile line!
+    if p[1] < lm.nose[1] + 0.004 && p[2] < lm.nose[2] && p[2] > lm.nose[2] - 0.022 && p[0].abs() < 0.020 {
+        let philtrum = (1.0 - smoothstep(0.0008, 0.0022, p[0].abs()))
+            * smoothstep(lm.nose[2] - 0.011, lm.nose[2] - 0.008, p[2])
+            * (1.0 - smoothstep(lm.nose[2] - 0.003, lm.nose[2] - 0.001, p[2]));
+        // Gentle curved `:3` lip line curving slightly up at the sides of the whisker pads.
+        let smile_z = (lm.nose[2] - 0.0105) + 0.25 * (p[0].abs() - 0.007).powi(2) * 18.0 - 0.0025;
+        let smile = (1.0 - smoothstep(0.0008, 0.0022, (p[2] - smile_z).abs()))
+            * (1.0 - smoothstep(0.012, 0.017, p[0].abs()))
+            * smoothstep(-0.15, -0.55, n[1]);
+        let mouth_line = philtrum.max(smile) * 0.78;
+        col = mix3(col, [0.055, 0.042, 0.038], mouth_line);
+    }
+
+    // 6. Natural fur tuft shading & grain variation.
     col = [
-        (col[0] * (1.0 + grain)).clamp(0.01, 0.98),
-        (col[1] * (1.0 + grain)).clamp(0.01, 0.98),
-        (col[2] * (1.0 + grain)).clamp(0.01, 0.98),
+        (col[0] * (1.0 + grain)).clamp(0.008, 0.96),
+        (col[1] * (1.0 + grain)).clamp(0.008, 0.96),
+        (col[2] * (1.0 + grain)).clamp(0.008, 0.96),
     ];
 
     (col, rough, fur_mask)
@@ -460,38 +490,37 @@ pub fn paint_eye_texture(mesh: &mut Mesh, body: &ResolvedBody) -> Result<(), Err
             let r = (dx * dx + dy * dy).sqrt();
             let ang = dy.atan2(dx);
 
-            // Sclera outside iris.
-            let mut rgb = [0.82f32, 0.80, 0.74];
-            if r < 0.78 {
-                // Radial iris fiber variation + golden inner halo + deep outer limbal ring.
+            // Large luminous feline iris filling almost the entire almond aperture (no bug-eyed white ring!).
+            let mut rgb = [0.76f32, 0.74, 0.66];
+            if r < 0.96 {
+                // Radial iris fiber variation + warm golden-amber inner halo + deep forest-green outer limbal ring.
                 let fibers = 0.5 + 0.5 * (ang * 28.0 + (r * 14.0).sin() * 1.4).sin();
                 let fibers2 = 0.5 + 0.5 * (ang * 53.0 - r * 9.0).cos();
-                let fiber_mod = 0.84 + 0.28 * (0.65 * fibers + 0.35 * fibers2);
-                let gold_inner = 1.0 - smoothstep(0.18, 0.48, r);
-                let limbal = smoothstep(0.60, 0.76, r);
+                let fiber_mod = 0.80 + 0.32 * (0.65 * fibers + 0.35 * fibers2);
+                let gold_inner = 1.0 - smoothstep(0.22, 0.56, r);
+                let limbal = smoothstep(0.74, 0.93, r);
 
                 let inner_gold = [
-                    (iris_base[0] * 1.35 + 0.16).min(0.95),
-                    (iris_base[1] * 1.18 + 0.08).min(0.95),
-                    (iris_base[2] * 0.55).min(0.95),
+                    (iris_base[0] * 1.45 + 0.14).min(0.92),
+                    (iris_base[1] * 1.15 + 0.06).min(0.92),
+                    (iris_base[2] * 0.42).min(0.92),
                 ];
-                let mut iris = mix3(iris_base, inner_gold, gold_inner * 0.70);
+                let mut iris = mix3(iris_base, inner_gold, gold_inner * 0.72);
                 iris = [iris[0] * fiber_mod, iris[1] * fiber_mod, iris[2] * fiber_mod];
-                iris = mix3(iris, [0.05, 0.07, 0.04], limbal * 0.88);
-                // Soft blend at iris outer border.
-                let edge_t = 1.0 - smoothstep(0.72, 0.78, r);
+                iris = mix3(iris, [0.025, 0.045, 0.020], limbal * 0.92);
+                let edge_t = 1.0 - smoothstep(0.88, 0.96, r);
                 rgb = mix3(rgb, iris, edge_t);
 
-                // Vertical cat slit pupil.
-                let px_s = dx / (0.48 * slit);
-                let py_s = dy / 0.48;
+                // Expressive feline vertical slit pupil (slightly fuller & warmer, not pin-prick frightened).
+                let px_s = dx / (0.58 * slit);
+                let py_s = dy / 0.58;
                 let pr = (px_s * px_s + py_s * py_s).sqrt();
-                let pupil = 1.0 - smoothstep(0.90, 1.02, pr);
-                rgb = mix3(rgb, [0.008, 0.008, 0.010], pupil);
+                let pupil = 1.0 - smoothstep(0.88, 1.02, pr);
+                rgb = mix3(rgb, [0.005, 0.005, 0.007], pupil);
             }
-            // Subtle upper-eyelid ambient shadow gradient on top of eyeball for depth.
-            let lid_shadow = smoothstep(-0.35, -0.78, dy);
-            rgb = mix3(rgb, [rgb[0] * 0.45, rgb[1] * 0.45, rgb[2] * 0.48], lid_shadow * 0.55);
+            // Soft upper-eyelid cast shadow across the top third of the iris for depth & calm expression.
+            let lid_shadow = smoothstep(-0.12, -0.65, dy);
+            rgb = mix3(rgb, [rgb[0] * 0.38, rgb[1] * 0.38, rgb[2] * 0.42], lid_shadow * 0.65);
 
             let idx = ((py * size + px) * 4) as usize;
             pixels[idx] = encode(rgb[0]);
@@ -502,18 +531,18 @@ pub fn paint_eye_texture(mesh: &mut Mesh, body: &ResolvedBody) -> Result<(), Err
     }
 
     let paint = add_picture(mesh, "eye_colour", size, pixels);
-    // Also paint a clean gradient texture for the concentric eyelid rings:
-    // v = 0 (inner lash rim) = rich dark feline eyeliner -> v = 1 (outer fold) = warm tabby coat base!
+    // Delicate eyeliner strictly on the inner lash bevel (v < 0.25), transitioning quickly
+    // to warm tabby coat fur on the outer lid fold so it integrates seamlessly with the face!
     let lid_size = 128u32;
     let coat_base = body
         .coat
         .as_ref()
-        .map_or([0.46, 0.34, 0.24], |c| c.base_colour);
+        .map_or([0.24, 0.14, 0.075], |c| c.base_colour);
     let mut lid_px = vec![0u8; (lid_size * lid_size * 4) as usize];
     for py in 0..lid_size {
         let v = (py as f32 + 0.5) / lid_size as f32;
-        let t = smoothstep(0.18, 0.88, v);
-        let col = mix3([0.045, 0.038, 0.036], coat_base, t);
+        let t = smoothstep(0.08, 0.42, v);
+        let col = mix3([0.025, 0.020, 0.018], coat_base, t);
         let px_rgba = [encode(col[0]), encode(col[1]), encode(col[2]), 255];
         for px in 0..lid_size {
             let idx = ((py * lid_size + px) * 4) as usize;
