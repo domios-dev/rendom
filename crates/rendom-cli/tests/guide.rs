@@ -1485,6 +1485,9 @@ fn seed_voice_and_history(film: &Path, name: &str) {
             std::fs::copy(film.join("meshes/stone.glb"), film.join(fig)).unwrap();
         }
     }
+    if matches!(name, "model show" | "model change" | "model finish" | "model put") {
+        run("rendom model new stool --brief \"wooden stool\"");
+    }
     if name == "paint recipe" {
         let stone = include_bytes!("../../../tests/fixtures/mesh/stone.glb");
         std::fs::write(film.join("rock.glb"), stone).unwrap();
