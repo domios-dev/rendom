@@ -77,7 +77,7 @@ pub(super) const ERRORS: &[ErrorDoc] = &[
 pub const COMMANDS: &[Command] = &[
     Command {
         path: &["model", "light"],
-        topic: "meshes",
+        topic: "workshop",
         summary: "Reduce the triangles of a static model and measure sampled silhouette error.",
         usage: "rendom model light IN.glb (--triangles N | --error MM) --out OUT.glb [--preview WIRE.png] [--error-picture PNG] [--planar | --mixed] [--bevel MM|worn] [--auto] [--resume MODEL.json] [--sharp]",
         args: &[
@@ -169,7 +169,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "check"],
-        topic: "meshes",
+        topic: "workshop",
         summary: "Inspect geometry, UV overlap and texel density.",
         usage: "rendom model check IN.glb [--size N] [--against HEAVY.glb [--preview WIRE.png]] [--quality-picture PNG] [--sharp]",
         args: &[
@@ -213,7 +213,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "unwrap"],
-        topic: "meshes",
+        topic: "textures",
         summary: "Pack unique UV islands and write a layout picture.",
         usage: "rendom model unwrap IN.glb --out OUT.glb --layout LAYOUT.png [--size N] [--padding N]",
         args: &[
@@ -249,7 +249,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "maps"],
-        topic: "meshes",
+        topic: "textures",
         summary: "Bake colour, normal, height, AO and reference maps from a mesh or distance formula.",
         usage: "rendom model maps HEAVY.glb UV.glb [--size N] --out OUT.glb --maps DIR [--padding N] | rendom model maps UV.glb --function NAME=FILE --origin X,Y,Z --out OUT.glb --maps DIR [--colour-function NAME] [--pattern-function NAME] [--size N] [--padding N]",
         args: &[
@@ -317,7 +317,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "views"],
-        topic: "meshes",
+        topic: "textures",
         summary: "Write six orthographic templates with separate depth and outline images.",
         usage: "rendom model views IN.glb --out DIR [--size N]",
         args: &[INPUT, OUT, SIZE],
@@ -333,7 +333,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "paint"],
-        topic: "meshes",
+        topic: "textures",
         summary: "Import a painted atlas or blend the visible parts of painted views into it.",
         usage: "rendom model paint IN.glb (--atlas PAINT.png | --view NAME=PAINT.png ...) --out OUT.glb [--size N] [--padding N]",
         args: &[
@@ -377,7 +377,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "library"],
-        topic: "meshes",
+        topic: "workshop",
         summary: "Export the bundled Slang primitives for bevelled boards, stone and turned parts.",
         usage: "rendom model library --out FILE.slang",
         args: &[OUT],
@@ -393,7 +393,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "relax"],
-        topic: "meshes",
+        topic: "workshop",
         summary: "Relax triangle positions and improve diagonals on an unpainted surface.",
         usage: "rendom model relax IN.glb --against SOURCE.glb --error MM --out OUT.glb [--passes N]",
         args: &[
@@ -436,7 +436,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "restore"],
-        topic: "meshes",
+        topic: "workshop",
         summary: "Write a saved earlier light model to another GLB.",
         usage: "rendom model restore MODEL.json ROUND --out OUT.glb",
         args: &[OUT],
@@ -452,7 +452,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "separate"],
-        topic: "meshes",
+        topic: "workshop",
         summary: "Separate closed sheets that touch at coincident edges or vertices.",
         usage: "rendom model separate IN.glb --out OUT.glb [--shift MM]",
         args: &[
@@ -479,7 +479,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "even"],
-        topic: "meshes",
+        topic: "workshop",
         summary: "Split, collapse, flip and slide a closed mesh onto its source surface.",
         usage: "rendom model even IN.glb --triangles N --error MM --out OUT.glb [--adaptive] [--passes N] [--feature-angle DEG] [--function NAME=FILE --origin X,Y,Z]",
         args: &[
@@ -554,7 +554,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "regions"],
-        topic: "meshes",
+        topic: "workshop",
         summary: "Fit and label flat and curved regions and show their shared borders.",
         usage: "rendom model regions IN.glb --out REGIONS.png [--error MM]",
         args: &[
