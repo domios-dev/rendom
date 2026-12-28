@@ -1,5 +1,5 @@
 use super::player::Picture;
-use super::style::iris::BACKGROUND;
+use super::style::look::BACKGROUND;
 use rendom_core::{Error, Failure};
 use rendom_gpu::{Swapchain, Viewport};
 use std::io;

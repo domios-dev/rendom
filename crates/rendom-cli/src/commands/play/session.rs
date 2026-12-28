@@ -243,7 +243,7 @@ impl Snapshot {
             let (w, h) = (self.size.0 as u32, self.size.1 as u32);
             let film_h = h.saturating_sub(self.bottom_space).max(1);
             let mut canvas =
-                rendom_sheet::canvas::Canvas::new(w, h, super::super::style::iris::BACKGROUND)?;
+                rendom_sheet::canvas::Canvas::new(w, h, super::super::style::look::BACKGROUND)?;
             let (x, y, sw, sh) = match self.viewport {
                 rendom_gpu::Viewport::Fit => {
                     let fit =

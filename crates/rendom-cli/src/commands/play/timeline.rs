@@ -5,10 +5,10 @@ use rendom_sheet::canvas::Canvas;
 use rendom_sheet::font::Typeface;
 
 use super::range::Range;
-use super::style::iris::*;
+use super::style::look::*;
 use std::sync::Arc;
 
-pub(super) use super::style::iris::ROW_HEIGHT;
+pub(super) use super::style::look::ROW_HEIGHT;
 const QUALITIES: [&str; 3] = [Quality::DEFAULT, Quality::FAST, Quality::FILM];
 const RESOLUTIONS: [[u32; 2]; 4] = [[960, 540], [1920, 1080], [3840, 2160], [1080, 1920]];
 

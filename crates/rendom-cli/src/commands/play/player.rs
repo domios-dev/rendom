@@ -11,7 +11,7 @@ use super::control::{self, Server};
 
 use super::panels::Panels;
 use super::present::{Present, Presenter};
-use super::style::iris::INFORMATION_MS;
+use super::style::look::INFORMATION_MS;
 use super::timeline::{Choice, Controls, Layout, Panel, Timeline, View, same_shape};
 
 use super::window::{self, CameraAction, Input, RulerAction};

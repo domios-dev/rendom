@@ -74,7 +74,7 @@ impl Icon {
 }
 
 impl Geometry {
-    /// Iris's transport SVGs use straight subpaths and round stroke caps/joins.
+    /// The transport SVGs use straight subpaths and round stroke caps/joins.
     fn svg(svg: &str) -> Self {
         fn attribute<'a>(svg: &'a str, name: &str) -> Option<&'a str> {
             svg.split_once(name)?
@@ -82,9 +82,9 @@ impl Geometry {
                 .split_once('"')
                 .map(|(value, _)| value)
         }
-        let path = attribute(svg, " d=\"").expect("Iris icon path");
+        let path = attribute(svg, " d=\"").expect("icon path");
         let stroke = attribute(svg, " stroke-width=\"")
-            .map_or(0.0, |value| value.parse().expect("Iris stroke width"));
+            .map_or(0.0, |value| value.parse().expect("stroke width"));
         let mut paths: Vec<Vec<Point>> = Vec::new();
         let mut current = [0.0, 0.0];
         let mut command = b'M';
@@ -108,9 +108,9 @@ impl Geometry {
             let (value, rest) = input.split_at(end);
             *input = rest;
             std::str::from_utf8(value)
-                .expect("Iris coordinate")
+                .expect("coordinate")
                 .parse::<f32>()
-                .expect("Iris numeric coordinate")
+                .expect("numeric coordinate")
         };
         loop {
             trim(&mut bytes);
@@ -134,7 +134,7 @@ impl Geometry {
                         paths.push(vec![current]);
                         command = if relative { b'l' } else { b'L' };
                     } else {
-                        paths.last_mut().expect("Iris line subpath").push(current);
+                        paths.last_mut().expect("line subpath").push(current);
                     }
                 }
                 b'H' | b'V' => {
@@ -145,14 +145,14 @@ impl Geometry {
                     } else {
                         value
                     };
-                    paths.last_mut().expect("Iris line subpath").push(current);
+                    paths.last_mut().expect("line subpath").push(current);
                 }
                 b'Z' => {
-                    let part = paths.last_mut().expect("Iris closed subpath");
+                    let part = paths.last_mut().expect("closed subpath");
                     current = part[0];
                     part.push(current);
                 }
-                _ => panic!("unsupported command in Iris transport SVG"),
+                _ => panic!("unsupported command in transport SVG"),
             }
         }
         Self { paths, stroke }

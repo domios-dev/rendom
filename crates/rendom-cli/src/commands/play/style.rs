@@ -1,5 +1,5 @@
-/// Iris v1. Dimensions are logical pixels at 100%; rasterizers apply monitor scale.
-pub(super) mod iris {
+/// v1. Dimensions are logical pixels at 100%; rasterizers apply monitor scale.
+pub(super) mod look {
     pub const BACKGROUND: [u8; 3] = [0x0b, 0x0d, 0x0f];
     pub const ROW: [u8; 3] = [0x19, 0x1c, 0x1f];
     pub const OVERLAY_PANEL: [u8; 3] = [0x14, 0x17, 0x1a];

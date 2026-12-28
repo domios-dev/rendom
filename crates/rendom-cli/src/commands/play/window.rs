@@ -107,7 +107,7 @@ impl Input {
     }
 
     pub fn opacity(&self, paused: bool, pinned: bool, now: Instant) -> u8 {
-        use super::style::iris::{FADE_MS, FULLSCREEN_IDLE_MS};
+        use super::style::look::{FADE_MS, FULLSCREEN_IDLE_MS};
         if self.hidden {
             return 0;
         }

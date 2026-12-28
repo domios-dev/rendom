@@ -16,6 +16,9 @@ A distance function stays in a scene only if
 1. it is **measured** faster than the model, with both times written down, or
 2. the thing cannot sensibly be modelled: air, fog, smoke, flowing water, one form melting into another.
 
+People, animals, heads, clothes, buildings and stones are never drawn as distance functions: think them up as one if that is
+quick, bake them, draw the model. In a scene a distance function is for effects only.
+
 If it slows the scene down it goes, however handy it was to write. As a tool that makes a model it is welcome:
 `rendom bake form` once for what keeps its form, with `--frames` one mesh for each picture for what moves.
 
