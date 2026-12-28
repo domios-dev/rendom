@@ -295,12 +295,12 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
             assert!(out.stdout.contains(sec), "overview missing section {sec}");
         }
         for topic in [
-            "start", "film", "chair", "walk", "window", "faster", "clip",
-            "scene", "sizes", "places", "parts", "tables", "changing", "together",
+            "start", "style", "film", "chair", "walk", "window", "faster", "clip",
+            "scene", "sizes", "places", "parts", "tables", "plant", "changing", "together",
             "camera", "time", "clock",
-            "making", "rounds", "meshes", "shapes", "letters",
+            "making", "rounds", "meshes", "land", "grow", "shapes", "letters",
             "motions", "keys", "joints", "wind", "breaking", "simulate", "puffs",
-            "lights", "rim", "sky", "fog", "backlight", "dust",
+            "lights", "rim", "sky", "fog", "air", "backlight", "dust",
             "materials", "screens", "finish", "pictures", "shaders",
             "looking", "play", "cache", "sheets",
             "rendering", "speed", "errors",
@@ -1892,6 +1892,10 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
                 assert!(clip_path.is_file() && std::fs::metadata(&clip_path).unwrap().len() > 0, "clip missing: {}", clip_path.display());
                 assert!(sidecar_path.is_file() && std::fs::metadata(&sidecar_path).unwrap().len() > 0, "clip.json missing: {}", sidecar_path.display());
                 None
+            } else if let Some(video) = actual["data"]["video"].as_str() {
+                let clip_path = temp.path().join(video);
+                assert!(clip_path.is_file() && std::fs::metadata(&clip_path).unwrap().len() > 0, "video missing: {}", clip_path.display());
+                None
             } else {
                 let rendered_file = if let Some(file) = actual["data"]["file"].as_str() {
                     temp.path().join(file)
@@ -3087,6 +3091,13 @@ fn make_guide_pictures() {
         } else if topic == "cache" {
             let env: Value = serde_json::from_str(last_stdout.as_deref().unwrap().trim()).unwrap();
             render_json_card("PLAYBACK FRAME CACHE LIMITS", "rendom cache limit", &env)
+        } else if topic == "plant" {
+            let env: Value = serde_json::from_str(last_stdout.as_deref().unwrap().trim()).unwrap();
+            render_json_card(
+                "PLANT ECOLOGICAL FOREST TABLES",
+                "rendom scene plant --spec forest.grow.json --out out/forest --seed 7",
+                &env,
+            )
         } else {
             // the example may draw several pictures; the last command tells which one it is about
             let told = last_stdout.as_deref().and_then(|out| serde_json::from_str::<Value>(out.trim()).ok());
@@ -3124,6 +3135,10 @@ fn make_guide_pictures() {
                         "together" => &[
                             "compare", "2", "4", "--scene", "scene.json", "--at", "0f",
                             "--out", "out/guide_pic.png",
+                        ],
+                        "style" => &[
+                            "frame", "--scene", "scene.json", "--at", "0f", "--quality",
+                            "fast_half", "--out", "out/guide_pic.png",
                         ],
                         _ => &[
                             "frame", "--scene", "scene.json", "--at", "0f", "--quality", "draft",
@@ -3624,11 +3639,12 @@ fn topic_default_scopes(topic: &str) -> &'static [&'static str] {
         "rim" => &["rim", "plain"],
         "sky" => &["sky", "moon"],
         "fog" => &["fog"],
+        "air" => &["volume", "fog"],
         "dust" => &["dust", "drift"],
         "puffs" => &["puffs", "puff"],
         "backlight" => &["key", "fog"],
         "finish" | "speed" => &["finish"],
-        "pictures" => &["wash", "plates", "pencil", "black_plate"],
+        "pictures" => &["gouache", "gouache_morning", "gouache_overcast", "wash", "plates", "pencil", "black_plate"],
         "tables" => &["wall", "round_wall", "scatter", "dust"],
         "simulate" => &["simulate"],
         "screens" => &["screen"],
@@ -3713,6 +3729,7 @@ fn validate_page_defaults(topic: &str, raw: &str, live: &LiveDefaults) -> (usize
                             "plain" | "water" | "metal" | "slate" | "rock" | "pane" | "honey"
                                 | "key" | "rim" | "spot" | "small" | "sky" | "moon" | "fog"
                                 | "finish" | "wash" | "plates" | "pencil" | "black_plate"
+                                | "gouache" | "gouache_morning" | "gouache_overcast"
                                 | "wall" | "round_wall" | "scatter" | "arrival" | "fall"
                         );
                         if !is_scope_tok {
@@ -3756,7 +3773,7 @@ fn validate_page_defaults(topic: &str, raw: &str, live: &LiveDefaults) -> (usize
                 .filter(|s| {
                     matches!(
                         *s,
-                        "wall" | "round_wall" | "scatter" | "wash" | "plates" | "slate" | "pane"
+                        "wall" | "round_wall" | "scatter" | "wash" | "plates" | "gouache" | "slate" | "pane"
                             | "plain" | "water" | "metal" | "key" | "rim" | "spot" | "small"
                             | "sky" | "moon" | "fog" | "finish" | "arrival" | "fall"
                     )
@@ -3819,7 +3836,7 @@ fn validate_page_defaults(topic: &str, raw: &str, live: &LiveDefaults) -> (usize
                     short_scope,
                     "slate" | "honey" | "rock" | "plain" | "water" | "metal" | "pane" | "key"
                         | "rim" | "spot" | "small" | "sky" | "moon" | "fog" | "finish" | "wash"
-                        | "plates" | "pencil" | "black_plate" | "wall" | "round_wall"
+                        | "plates" | "pencil" | "black_plate" | "gouache" | "gouache_morning" | "gouache_overcast" | "wall" | "round_wall"
                         | "scatter" | "arrival" | "fall"
                 );
                 if is_known_scope {

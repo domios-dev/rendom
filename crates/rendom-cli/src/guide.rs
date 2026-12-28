@@ -85,6 +85,13 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/start.png"),
     },
     Topic {
+        name: "style",
+        section: "begin",
+        summary: "A shot in our style from an empty folder to a clip in ten steps",
+        markdown: include_str!("../../../docs/guide/style.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/style.png"),
+    },
+    Topic {
         name: "film",
         section: "begin",
         summary: "End-to-end shot: character, baked set, motion, flat look, preview, final",
@@ -162,6 +169,13 @@ pub const TOPICS: &[Topic] = &[
         summary: "Built-in stone walls and snow scatter, Python scripts, hanging lines",
         markdown: include_str!("../../../docs/guide/tables.md"),
         picture: include_bytes!("../../../docs/guide/pictures/tables.png"),
+    },
+    Topic {
+        name: "plant",
+        section: "scenes",
+        summary: "Ecological forests and undergrowth on terrain (.rtab copy tables)",
+        markdown: include_str!("../../../docs/guide/plant.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/plant.png"),
     },
     Topic {
         name: "changing",
@@ -264,6 +278,13 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/land.png"),
     },
     Topic {
+        name: "grow",
+        section: "models",
+        summary: "Grow unique trees, vines, roots, and plants with built-in wind attributes",
+        markdown: include_str!("../../../docs/guide/grow.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/grow.png"),
+    },
+    Topic {
         name: "shapes",
         section: "models",
         summary: "Named shapes (tower, rock, arch, column, dome); bake solid ones to models",
@@ -357,6 +378,13 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/fog.png"),
     },
     Topic {
+        name: "air",
+        section: "lighting",
+        summary: "Volumetric valley fog, shadowed clouds, smoke, and blown sand ribbons",
+        markdown: include_str!("../../../docs/guide/air.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/air.png"),
+    },
+    Topic {
         name: "backlight",
         section: "lighting",
         summary: "Moon behind a tower, shafts in fog, edges, lights that find a thing",
@@ -395,7 +423,7 @@ pub const TOPICS: &[Topic] = &[
     Topic {
         name: "pictures",
         section: "looks",
-        summary: "Ink and wash, pencil, or two-ink print; custom last pass",
+        summary: "Gouache in three palettes, ink and wash, pencil, print; custom last pass",
         markdown: include_str!("../../../docs/guide/pictures.md"),
         picture: include_bytes!("../../../docs/guide/pictures/pictures.png"),
     },

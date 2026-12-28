@@ -1,14 +1,14 @@
-# Pictures: Painted and Print Styles
+# Pictures: Gouache, Wash, and Print Looks
 
-Redraw any finished scene as ink-and-wash, pencil, or two-ink print by setting `film.picture` without changing scene, times, or lights.
+Lay a painted or printed look lightly over a scene with `film.picture` — light steps, air, and paper tooth without changing models or lights.
 
 ## Example
 
 ```sh gpu
-rendom scene new --name wash_demo --by anna
+rendom scene new --name gouache_demo --by anna
 rendom table make keep --builtin wall class=tower size=[9,9,18] on=ground with.thick=1 --scene scene.json --by anna
-rendom scene set film.picture wash film.picture_values.bare 0.35 film.picture_values.dark 1.1 --by anna
-rendom frame --scene scene.json --at 0f
+rendom scene set film.picture gouache film.picture_values.line 1.2 film.picture_values.grain 0.5 --by anna
+rendom frame --scene scene.json --at 0f --quality fast_half
 ```
 
 ```json expect
@@ -17,18 +17,18 @@ rendom frame --scene scene.json --at 0f
 
 ## Five values
 
-- `film.picture` (default none): `"wash"` (ink and wash), `"pencil"`, `"plates"` (two inks on black), `"black_plate"`, or custom `"my.slang"`.
-- `film.picture_values.bare` & `dark` (`wash` defaults `0.6`, `0.95`): `bare` leaves more pale paper as light; `dark` deepens ink shadows.
-- `film.picture_values.line` (`wash` default `3.2`, `plates` `2.6`, px of 1920): ink outline width (`0` draws none; drops beyond `3x far`).
-- `film.picture_values.light` & `slide_x` (`plates` defaults `0.55`, `0`): `light` widens first ink (`ink_two` colours second); `slide_x` shifts second plate on twos.
-- `film.picture_spared` & tracks: up to four objects spared from outlines (like snow); animate knobs with tracks (`picture.bare`).
+- `film.picture` (default none): `gouache` (warm evening), `gouache_morning` (cold), `gouache_overcast` (green), `wash`, `pencil`, `plates`, `black_plate`, or custom `.slang`.
+- `film.picture_values.line` & `grain` (`gouache` defaults `1.15`, `0.5`): `line` draws depth outlines (`0` off); `grain` sets paper tooth.
+- Gouache palette (`film.picture_values`): set sRGB triples `sky_low`, `sky_mid`, `sky_high`, `light_tint`, `shadow_tint`, `dark_shd`, `dark_mid`, `dark_lit`, `air_shd`, `air_lit`, `water_near`, `water_far`, `glare`.
+- `wash` & `plates`: `bare` / `dark` (`wash` defaults `0.6`, `0.95`), `light` / `slide_x` (`plates` defaults `0.55`, `0`), `line` (`wash` default `3.2`, `plates` `2.6`).
+- `film.picture_spared` & tracks: list up to four objects spared from outlines; animate any number with tracks (`picture.line`, `picture.bare`) without recompiling.
 
-All styles and knobs: `rendom guide list pictures`, `rendom guide list pictures wash`, `rendom guide list presets`.
+To make a gouache palette from a reference picture, run `rendom compose from ref.png` for light and sky, then pick the thirteen sRGB palette colours from the picture (three sky bands, light and shadow tints, three dark tones, two far-air tones, water near and far, glare) and set them in `film.picture_values` on `gouache`. Swapping colours compiles no shaders. In `gouache`, the initial camera-to-target distance sets the near, mid, and far air planes — aim `target` at the midground, not at your feet. All styles: `rendom guide list pictures`, `rendom guide list pictures gouache`.
 
 ## Picture
 
-Run `rendom guide pictures --picture` to write `pictures.png` from the example above (a stone tower redrawn in ink-and-wash style).
+Run `rendom guide pictures --picture` to write `pictures.png` from the example above (a stone tower in the warm evening gouache look).
 
 ## Usual mistake
 
-- Missing outlines on far towers or black dots on snow: raise `film.picture_values.far` (default `160` m) or list snow in `film.picture_spared`.
+- Passing linear light or 0..255 numbers to gouache palette colours: every `film.picture_values` colour is sRGB `0..1`; list snow in `film.picture_spared`.

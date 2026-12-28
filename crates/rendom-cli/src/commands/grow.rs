@@ -158,7 +158,7 @@ const GROW_ERRORS: &[ErrorDoc] = &[
 
 pub const COMMANDS: &[Command] = &[Command {
     path: &["scene", "plant"],
-    topic: "tables",
+    topic: "plant",
     summary: "Plant trees and undergrowth on terrain by ecological rules and composition overrides.",
     usage: GROW_USAGE,
     args: GROW_ARGS,
