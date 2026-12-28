@@ -68,7 +68,11 @@ impl Prefetch {
             self.showing_size = showing_size(setup.quality.size, self.showing_size);
         }
         self.store.showing_target = self.showing_size;
-        self.setup = Some(setup);
+        if let Some(old_setup) = self.setup.replace(setup) {
+            let _ = std::thread::Builder::new()
+                .name("play drop old prefetch".into())
+                .spawn(move || drop(old_setup));
+        }
         self.store.invalidate(keep_old);
         self.next_work = now;
         self.warmed_failed = false;

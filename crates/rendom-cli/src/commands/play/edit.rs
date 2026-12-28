@@ -440,59 +440,6 @@ fn camera_key_shot<'a>(path: &'a str, value: &Value) -> Option<&'a str> {
     ok.then_some(shot)
 }
 
-/// Checks whether `shot_name`'s camera in the raw scene JSON is directly editable (array of keys or
-/// explicit static camera) and returns `Some(key_index)` for keyed arrays or `None` for static object.
-pub(super) fn shot_camera_slot(
-    scene_path: &Path,
-    shot_name: &str,
-    key_index: usize,
-) -> Result<Option<usize>, Error> {
-    let text =
-        std::fs::read_to_string(scene_path).map_err(|error| bad_sidecar(scene_path, error))?;
-    let source: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
-        .map_err(|error| bad_sidecar(scene_path, error))?;
-    let shot = source
-        .get("shots")
-        .and_then(Value::as_array)
-        .and_then(|shots| {
-            shots
-                .iter()
-                .find(|s| s.get("name").and_then(Value::as_str) == Some(shot_name))
-        })
-        .ok_or_else(|| refused(format!("No shot named {shot_name}")))?;
-    match shot.get("camera") {
-        Some(Value::Array(keys)) => {
-            if key_index >= keys.len() {
-                return Err(refused(format!(
-                    "Shot {shot_name} has no camera key {key_index}"
-                )));
-            }
-            if keys[key_index].get("want").is_some() {
-                return Err(refused(
-                    "This camera key is solved from want; author pos and target to edit it",
-                ));
-            }
-            Ok(Some(key_index))
-        }
-        Some(Value::Object(obj)) => {
-            if obj.contains_key("want") {
-                return Err(refused(
-                    "This shot camera is solved from want; author camera keys to edit its path",
-                ));
-            }
-            if key_index != 0 {
-                return Err(refused(format!(
-                    "Shot {shot_name} has only one camera key"
-                )));
-            }
-            Ok(None)
-        }
-        _ => Err(refused(format!(
-            "Shot {shot_name} has no editable camera keys"
-        ))),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

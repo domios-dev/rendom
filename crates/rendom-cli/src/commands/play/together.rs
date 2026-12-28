@@ -1,43 +1,31 @@
-//! Multi-author ("Together") integration for the play window.
+//! Multi-author ("Together") off-thread engine for the play window.
 //!
-//! Bridges `rendom_store::LiveEdits` and `SceneStore` (as author `"owner"`) into `rendom play`:
-//! - Interactive edits are stored as absolute per-value [`FieldChange`]s so nothing compounds.
-//! - Unsaved edits overlay onto the newest `scene.json` with timestamp-based later-wins on the
-//!   same key (and one-click "Mine again" when an external author writes later).
-//! - Delete against move: delete wins and the move is kept so undoing the delete restores it at
-//!   its new place.
-//! - Ctrl+Z undoes only `"owner"`'s own unsaved steps, then `"owner"`'s own committed revisions.
-//! - Gizmo drag acquires and releases a short `SceneStore::hold` off the window thread.
+//! Keeps ALL disk I/O, `SceneStore` locking, file watching, crash-recovery draft writes,
+//! and multi-megabyte JSON manipulation strictly off the window thread so the UI loop never
+//! stalls during drags, saves, external edits, or lock contention.
 
 use super::edit::{self, Action};
+use crate::commands::shown;
+use crate::commands::watch::Files;
 use crate::commands::words::of_store;
 use rendom_core::Error;
 use rendom_store::{
     FieldChange, KeptRemoved, LegacySidecarNotice, LiveEdits, MutateOptions, NoopHook,
-    OWNER_AUTHOR, OverlayOutcome, SceneOp, SceneStore, SupersededEdit, current_time_ms,
-    parse_batch_text,
+    OWNER_AUTHOR, OverlayOutcome, SceneOp, SceneStore, SupersededEdit, apply_field_change,
+    current_time_ms, parse_batch_text,
 };
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::{Duration, Instant};
 
 const OPTS: MutateOptions = MutateOptions {
     dry_run: false,
     expect_rev: None,
 };
-
-/// Result of applying an interactive edit action through [`OwnerSession`].
-pub(super) enum StepOutcome {
-    /// No state change (e.g. Undo at bottom of stack, or no-op edit).
-    Noop,
-    /// Unsaved overlay updated; reload the live scene with the new `LiveEdits`.
-    OverlayChanged,
-    /// Committed directly to `scene.json` via `SceneStore` as `"owner"`.
-    Committed { #[allow(dead_code)] rev: u64, notice: String },
-    /// Undid an already-committed `"owner"` revision in `SceneStore`.
-    UndidCommitted { #[allow(dead_code)] rev: u64 },
-}
+const WATCH_POLL: Duration = Duration::from_millis(35);
 
 /// Summary of an external author's change for arrival outlines and notices.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,27 +36,641 @@ pub(super) struct ExternalChange {
     pub summary: String,
 }
 
-/// Window-side multi-author session for `"owner"`.
+/// Lightweight, window-thread-safe snapshot of the owner's edit state (~200 B, zero JSON).
+#[derive(Clone, Default)]
+pub(super) struct OwnerView {
+    pub dirty: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub saving: bool,
+    pub author: String,
+    pub base_rev: u64,
+    pub rev: u64,
+    pub steps_len: usize,
+    pub superseded: Vec<SupersededEdit>,
+    pub kept_removed: Vec<KeptRemoved>,
+    pub legacy_notice: Option<LegacySidecarNotice>,
+    pub edits: Arc<LiveEdits>,
+}
+
+/// Camera key editability precomputed off-thread from raw scene JSON so clicking or dragging
+/// camera keys never reads `scene.json` on the window thread.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ShotCameraSlots {
+    shots: BTreeMap<String, ShotSlotKind>,
+}
+
+#[derive(Clone, Debug)]
+enum ShotSlotKind {
+    Array { wants: Vec<bool> },
+    Single { want: bool },
+    None,
+}
+
+impl ShotCameraSlots {
+    pub fn from_value(source: &Value) -> Self {
+        let mut shots = BTreeMap::new();
+        if let Some(arr) = source.get("shots").and_then(Value::as_array) {
+            for shot in arr {
+                let Some(name) = shot.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let kind = match shot.get("camera") {
+                    Some(Value::Array(keys)) => ShotSlotKind::Array {
+                        wants: keys.iter().map(|k| k.get("want").is_some()).collect(),
+                    },
+                    Some(Value::Object(obj)) => ShotSlotKind::Single {
+                        want: obj.contains_key("want"),
+                    },
+                    _ => ShotSlotKind::None,
+                };
+                shots.insert(name.to_owned(), kind);
+            }
+        }
+        Self { shots }
+    }
+
+    pub fn resolve(&self, shot_name: &str, key_index: usize) -> Result<Option<usize>, Error> {
+        let kind = self
+            .shots
+            .get(shot_name)
+            .ok_or_else(|| edit::refused(format!("No shot named {shot_name}")))?;
+        match kind {
+            ShotSlotKind::Array { wants } => {
+                let want = wants.get(key_index).copied().ok_or_else(|| {
+                    edit::refused(format!("Shot {shot_name} has no camera key {key_index}"))
+                })?;
+                if want {
+                    return Err(edit::refused(
+                        "This camera key is solved from want; author pos and target to edit it",
+                    ));
+                }
+                Ok(Some(key_index))
+            }
+            ShotSlotKind::Single { want } => {
+                if *want {
+                    return Err(edit::refused(
+                        "This shot camera is solved from want; author camera keys to edit its path",
+                    ));
+                }
+                if key_index != 0 {
+                    return Err(edit::refused(format!(
+                        "Shot {shot_name} has only one camera key"
+                    )));
+                }
+                Ok(None)
+            }
+            ShotSlotKind::None => Err(edit::refused(format!(
+                "Shot {shot_name} has no editable camera keys"
+            ))),
+        }
+    }
+}
+
+/// Asynchronous reply delivered back to the window thread (polled via `try_recv`, < 0.01 ms).
+pub(super) enum TogetherEvent {
+    /// Coalesced drag preview ready to hand to the render reload worker.
+    PreviewReady {
+        view: OwnerView,
+        preview_edits: Arc<LiveEdits>,
+        scene_json: Arc<Value>,
+        required_edit: Option<String>,
+    },
+    /// Interactive edit / undo / redo / reclaim / apply-legacy completed off-thread.
+    Updated {
+        view: OwnerView,
+        scene_json: Arc<Value>,
+        reload: bool,
+        required_edit: Option<String>,
+        notice: Option<String>,
+        choice_override: Option<Option<Arc<str>>>,
+        control_id: Option<u64>,
+    },
+    /// Background save into `SceneStore` as `"owner"` finished.
+    Saved {
+        view: OwnerView,
+        rev: u64,
+        noop: bool,
+        notice: String,
+        control_id: Option<u64>,
+    },
+    /// Lightweight UI state update (e.g. superseded dismissed).
+    StateOnly {
+        view: OwnerView,
+        control_id: Option<u64>,
+    },
+    /// One or more watched files changed externally on disk.
+    ExternalReload {
+        view: OwnerView,
+        scene_json: Option<Arc<Value>>,
+        changed_files: Vec<String>,
+        #[allow(dead_code)]
+        arrived: Vec<ExternalChange>,
+    },
+    /// An off-thread edit or save failed without blocking the window thread.
+    Failed {
+        view: OwnerView,
+        is_save: bool,
+        error: Error,
+        control_id: Option<u64>,
+    },
+}
+
+struct PreviewSlot {
+    chosen: Option<String>,
+    action: Action,
+    required_edit: Option<String>,
+}
+
+enum WorkerCmd {
+    Apply {
+        chosen: Option<String>,
+        action: Action,
+        required_edit: Option<String>,
+        notice: Option<String>,
+        choice_override: Option<Option<Arc<str>>>,
+        control_id: Option<u64>,
+    },
+    Save {
+        control_id: Option<u64>,
+    },
+    Reclaim {
+        field: Option<String>,
+        control_id: Option<u64>,
+    },
+    DismissSuperseded {
+        field: Option<String>,
+        control_id: Option<u64>,
+    },
+    ApplyLegacy {
+        control_id: Option<u64>,
+    },
+    FollowShaders(Vec<PathBuf>),
+    DropJson(Arc<Value>),
+    #[cfg(test)]
+    Sync(mpsc::Sender<()>),
+    Shutdown,
+}
+
+enum SaveOutcome {
+    Ok {
+        committed_edits: LiveEdits,
+        rev: u64,
+        noop: bool,
+        notice: String,
+        control_id: Option<u64>,
+    },
+    Err {
+        error: Error,
+        control_id: Option<u64>,
+    },
+}
+
+/// Off-thread coordinator owning `OwnerSession`, file watching, draft auto-saving, and
+/// non-blocking `SceneStore` saves (even under lock contention).
+pub(super) struct TogetherWorker {
+    tx: mpsc::Sender<WorkerCmd>,
+    preview_mailbox: Arc<Mutex<Option<PreviewSlot>>>,
+    rx: mpsc::Receiver<TogetherEvent>,
+    pub view: OwnerView,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl TogetherWorker {
+    /// Open the initial scene state (once at startup before the window loop begins) and spawn
+    /// the background worker thread.
+    pub fn start(
+        scene_path: PathBuf,
+        time_path: Option<PathBuf>,
+    ) -> Result<(Self, Option<Arc<Value>>), Error> {
+        let session = OwnerSession::open(&scene_path)?;
+        let initial_view = session.view(false);
+        let initial_json = (!session.overlaid_scene.is_null())
+            .then(|| Arc::new(session.overlaid_scene.clone()));
+
+        let (tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
+        let (ev_tx, ev_rx) = mpsc::channel::<TogetherEvent>();
+        let preview_mailbox: Arc<Mutex<Option<PreviewSlot>>> = Arc::new(Mutex::new(None));
+        let preview_box = Arc::clone(&preview_mailbox);
+
+        let handle = thread::Builder::new()
+            .name("play together worker".into())
+            .spawn(move || {
+                worker_loop(scene_path, time_path, session, cmd_rx, preview_box, ev_tx);
+            })
+            .map_err(|e| {
+                Error::new(
+                    rendom_core::Failure::Engine,
+                    "play.together",
+                    format!("could not start together worker: {e}"),
+                    "reopen play",
+                )
+            })?;
+
+        Ok((
+            Self {
+                tx,
+                preview_mailbox,
+                rx: ev_rx,
+                view: initial_view,
+                thread: Some(handle),
+            },
+            initial_json,
+        ))
+    }
+
+    /// Coalesced non-blocking drag preview (overwrites any unconsumed preview slot; < 0.01 ms).
+    pub fn queue_preview(
+        &self,
+        chosen: Option<String>,
+        action: Action,
+        required_edit: Option<String>,
+    ) {
+        if let Ok(mut slot) = self.preview_mailbox.lock() {
+            *slot = Some(PreviewSlot {
+                chosen,
+                action,
+                required_edit,
+            });
+        }
+    }
+
+    /// Clear any unconsumed drag preview when a drag finishes or cancels.
+    pub fn clear_preview(&self) {
+        if let Ok(mut slot) = self.preview_mailbox.lock() {
+            *slot = None;
+        }
+    }
+
+    /// Queue an edit / undo / redo action off-thread (returns immediately; < 0.01 ms).
+    pub fn send_action(
+        &self,
+        chosen: Option<String>,
+        action: Action,
+        required_edit: Option<String>,
+        notice: Option<String>,
+        choice_override: Option<Option<Arc<str>>>,
+        control_id: Option<u64>,
+    ) {
+        if matches!(action, Action::Save) {
+            self.send_save(control_id);
+            return;
+        }
+        let _ = self.tx.send(WorkerCmd::Apply {
+            chosen,
+            action,
+            required_edit,
+            notice,
+            choice_override,
+            control_id,
+        });
+    }
+
+    /// Queue a background commit into `SceneStore` as `"owner"` (< 0.01 ms on window thread).
+    pub fn send_save(&self, control_id: Option<u64>) {
+        let _ = self.tx.send(WorkerCmd::Save { control_id });
+    }
+
+    /// One-click "Mine again" off-thread (< 0.01 ms on window thread).
+    pub fn send_reclaim(&self, field: Option<String>, control_id: Option<u64>) {
+        let _ = self.tx.send(WorkerCmd::Reclaim { field, control_id });
+    }
+
+    /// Dismiss superseded banner off-thread (< 0.01 ms on window thread).
+    pub fn send_dismiss_superseded(&self, field: Option<String>, control_id: Option<u64>) {
+        let _ = self.tx.send(WorkerCmd::DismissSuperseded { field, control_id });
+    }
+
+    /// Explicitly apply an unapplied legacy `rendom.edits/1` file off-thread (< 0.01 ms).
+    pub fn send_apply_legacy(&self, control_id: Option<u64>) {
+        let _ = self.tx.send(WorkerCmd::ApplyLegacy { control_id });
+    }
+
+    /// Tell the off-thread watcher to follow newly compiled film shaders.
+    pub fn follow_shaders(&self, shaders: Vec<PathBuf>) {
+        let _ = self.tx.send(WorkerCmd::FollowShaders(shaders));
+    }
+
+    /// Hand an old `Arc<Value>` scene snapshot back to the worker thread so freeing a
+    /// multi-megabyte JSON tree never stalls the window thread.
+    pub fn recycle_json(&self, old: Option<Arc<Value>>) {
+        if let Some(json) = old {
+            let _ = self.tx.send(WorkerCmd::DropJson(json));
+        }
+    }
+
+    /// Non-blocking drain of all ready replies from the background worker (< 0.01 ms).
+    pub fn drain_events(&mut self) -> Vec<TogetherEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = self.rx.try_recv() {
+            match &ev {
+                TogetherEvent::PreviewReady { view, .. }
+                | TogetherEvent::Updated { view, .. }
+                | TogetherEvent::Saved { view, .. }
+                | TogetherEvent::StateOnly { view, .. }
+                | TogetherEvent::ExternalReload { view, .. }
+                | TogetherEvent::Failed { view, .. } => {
+                    self.view = view.clone();
+                }
+            }
+            out.push(ev);
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sync(&self) {
+        let (tx, rx) = mpsc::channel();
+        if self.tx.send(WorkerCmd::Sync(tx)).is_ok() {
+            let _ = rx.recv();
+        }
+    }
+}
+
+impl Drop for TogetherWorker {
+    fn drop(&mut self) {
+        let _ = self.tx.send(WorkerCmd::Shutdown);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn worker_loop(
+    scene_path: PathBuf,
+    time_path: Option<PathBuf>,
+    mut session: OwnerSession,
+    cmd_rx: mpsc::Receiver<WorkerCmd>,
+    preview_mailbox: Arc<Mutex<Option<PreviewSlot>>>,
+    ev_tx: mpsc::Sender<TogetherEvent>,
+) {
+    let mut files = Files::for_film(&scene_path, time_path.as_deref(), &[]);
+    let mut shaders: Vec<PathBuf> = Vec::new();
+    let mut last_watch = Instant::now();
+    let mut save_rx: Option<mpsc::Receiver<SaveOutcome>> = None;
+
+    loop {
+        // 1. Check if a background Save thread has completed (never blocks drag/watch!).
+        if let Some(rx) = &save_rx {
+            match rx.try_recv() {
+                Ok(SaveOutcome::Ok {
+                    committed_edits,
+                    rev,
+                    noop,
+                    notice,
+                    control_id,
+                }) => {
+                    save_rx = None;
+                    if !noop || committed_edits.legacy_notice.is_none() {
+                        session.accept_commit(&committed_edits, rev);
+                    }
+                    if !noop {
+                        let _ = session.sync_with_disk(&scene_path);
+                        files = Files::for_film(&scene_path, time_path.as_deref(), &shaders);
+                    }
+                    let _ = ev_tx.send(TogetherEvent::Saved {
+                        view: session.view(false),
+                        rev,
+                        noop,
+                        notice,
+                        control_id,
+                    });
+                }
+                Ok(SaveOutcome::Err { error, control_id }) => {
+                    save_rx = None;
+                    let _ = ev_tx.send(TogetherEvent::Failed {
+                        view: session.view(false),
+                        is_save: true,
+                        error,
+                        control_id,
+                    });
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    save_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // 2. Process coalesced drag preview immediately (keeps mouse dragging instant!).
+        let pending_preview = preview_mailbox
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(req) = pending_preview {
+            match session.preview_fast(&scene_path, req.chosen.as_deref(), &req.action) {
+                Ok((preview_edits, preview_scene)) => {
+                    let _ = ev_tx.send(TogetherEvent::PreviewReady {
+                        view: session.view(save_rx.is_some()),
+                        preview_edits: Arc::new(preview_edits),
+                        scene_json: Arc::new(preview_scene),
+                        required_edit: req.required_edit,
+                    });
+                }
+                Err(error) => {
+                    let _ = ev_tx.send(TogetherEvent::Failed {
+                        view: session.view(save_rx.is_some()),
+                        is_save: false,
+                        error,
+                        control_id: None,
+                    });
+                }
+            }
+        }
+
+        // 3. Receive next command with a short timeout so file-watching & previews stay lively.
+        match cmd_rx.recv_timeout(Duration::from_millis(8)) {
+            Ok(WorkerCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(WorkerCmd::FollowShaders(next_shaders)) => {
+                shaders = next_shaders;
+                files.follow_shaders(&shaders);
+            }
+            Ok(WorkerCmd::DropJson(old)) => {
+                drop(old);
+            }
+            #[cfg(test)]
+            Ok(WorkerCmd::Sync(done)) => {
+                let _ = done.send(());
+            }
+            Ok(WorkerCmd::Save { control_id }) => {
+                if save_rx.is_some() {
+                    let _ = ev_tx.send(TogetherEvent::Failed {
+                        view: session.view(true),
+                        is_save: true,
+                        error: edit::refused("Save is already in progress"),
+                        control_id,
+                    });
+                    continue;
+                }
+                let path_clone = scene_path.clone();
+                let mut edits_clone = session.edits.clone();
+                let (stx, srx) = mpsc::channel();
+                save_rx = Some(srx);
+                let _ = thread::Builder::new()
+                    .name("play scene save".into())
+                    .spawn(move || {
+                        let store = SceneStore::open(&path_clone);
+                        let outcome = match edits_clone.commit_to_store(&store, &OPTS, &NoopHook) {
+                            Ok(res) => {
+                                let notice = if res.noop {
+                                    if edits_clone.legacy_notice.is_some() {
+                                        "Nothing to save (old edits file kept untouched)".into()
+                                    } else {
+                                        "Already saved".into()
+                                    }
+                                } else if !res.superseded.is_empty() {
+                                    format!(
+                                        "Saved rev {} to scene as owner (replaced {}'s {})",
+                                        res.rev,
+                                        res.superseded[0].previous_by,
+                                        res.superseded[0].field
+                                    )
+                                } else {
+                                    format!("Saved rev {} to scene as owner", res.rev)
+                                };
+                                SaveOutcome::Ok {
+                                    committed_edits: edits_clone,
+                                    rev: res.rev,
+                                    noop: res.noop,
+                                    notice,
+                                    control_id,
+                                }
+                            }
+                            Err(error) => SaveOutcome::Err {
+                                error: of_store(error),
+                                control_id,
+                            },
+                        };
+                        let _ = stx.send(outcome);
+                    });
+            }
+            Ok(WorkerCmd::Apply {
+                chosen,
+                action,
+                required_edit,
+                notice,
+                choice_override,
+                control_id,
+            }) => match session.apply_action(&scene_path, chosen.as_deref(), &action) {
+                Ok(changed) => {
+                    if changed {
+                        let _ = session.edits.save_draft_sidecar(&scene_path);
+                    }
+                    let _ = ev_tx.send(TogetherEvent::Updated {
+                        view: session.view(save_rx.is_some()),
+                        scene_json: Arc::new(session.overlaid_scene.clone()),
+                        reload: changed,
+                        required_edit,
+                        notice,
+                        choice_override,
+                        control_id,
+                    });
+                }
+                Err(error) => {
+                    let _ = ev_tx.send(TogetherEvent::Failed {
+                        view: session.view(save_rx.is_some()),
+                        is_save: false,
+                        error,
+                        control_id,
+                    });
+                }
+            },
+            Ok(WorkerCmd::Reclaim { field, control_id }) => {
+                let changed = session.reclaim(&scene_path, field.as_deref());
+                if changed {
+                    let _ = session.edits.save_draft_sidecar(&scene_path);
+                }
+                let _ = ev_tx.send(TogetherEvent::Updated {
+                    view: session.view(save_rx.is_some()),
+                    scene_json: Arc::new(session.overlaid_scene.clone()),
+                    reload: changed,
+                    required_edit: None,
+                    notice: changed.then(|| "Restored your value".into()),
+                    choice_override: None,
+                    control_id,
+                });
+            }
+            Ok(WorkerCmd::DismissSuperseded { field, control_id }) => {
+                let _ = session.edits.dismiss_superseded(field.as_deref());
+                session.superseded = session.edits.superseded.clone();
+                if session.edits.dirty() {
+                    let _ = session.edits.save_draft_sidecar(&scene_path);
+                }
+                let _ = ev_tx.send(TogetherEvent::StateOnly {
+                    view: session.view(save_rx.is_some()),
+                    control_id,
+                });
+            }
+            Ok(WorkerCmd::ApplyLegacy { control_id }) => {
+                match session.apply_legacy(&scene_path) {
+                    Ok(changed) => {
+                        let notice = if changed {
+                            Some("Applied old edits — press Ctrl+S to save into scene".into())
+                        } else {
+                            Some("No pending old edits to apply".into())
+                        };
+                        let _ = ev_tx.send(TogetherEvent::Updated {
+                            view: session.view(save_rx.is_some()),
+                            scene_json: Arc::new(session.overlaid_scene.clone()),
+                            reload: changed,
+                            required_edit: None,
+                            notice,
+                            choice_override: None,
+                            control_id,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = ev_tx.send(TogetherEvent::Failed {
+                            view: session.view(save_rx.is_some()),
+                            is_save: false,
+                            error,
+                            control_id,
+                        });
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+
+        // 4. Poll watched files every 35 ms OFF the window thread!
+        if last_watch.elapsed() >= WATCH_POLL {
+            last_watch = Instant::now();
+            let changed = files.changed();
+            if !changed.is_empty() {
+                let changed_files: Vec<String> =
+                    changed.iter().map(|(path, _)| shown(path)).collect();
+                files = Files::for_film(&scene_path, time_path.as_deref(), &shaders);
+                let (scene_json, arrived) = match session.sync_with_disk(&scene_path) {
+                    Ok(arrived) => (Some(Arc::new(session.overlaid_scene.clone())), arrived),
+                    Err(_) => (None, Vec::new()),
+                };
+                let _ = ev_tx.send(TogetherEvent::ExternalReload {
+                    view: session.view(save_rx.is_some()),
+                    scene_json,
+                    changed_files,
+                    arrived,
+                });
+            }
+        }
+    }
+}
+
+/// Pure session state (lives inside [`TogetherWorker`], never touched on the window thread).
 #[derive(Clone)]
 pub(super) struct OwnerSession {
     pub edits: LiveEdits,
-    /// Snapshot of the last overlaid scene JSON (used to convert interactive deltas into
-    /// absolute per-value changes without blocking the window thread on disk I/O).
     pub overlaid_scene: Value,
     pub last_seen_rev: u64,
     pub superseded: Vec<SupersededEdit>,
     pub kept_removed: Vec<KeptRemoved>,
     pub legacy_notice: Option<LegacySidecarNotice>,
-    pub has_committed_own: bool,
 }
 
 impl OwnerSession {
     /// Open the scene (read-only; leaves old scenes byte-for-byte untouched) and load any
-    /// `NAME.edits.json` sidecar beside it.
+    /// `NAME.edits.json` sidecar beside it. Fresh windows NEVER undo prior sessions.
     pub fn open(scene_path: &Path) -> Result<Self, Error> {
         if !scene_path.exists() {
-            // Defer missing-scene reporting to `load_live` so the canonical `scene.missing`
-            // error envelope is returned unchanged.
             return Ok(Self {
                 edits: LiveEdits::default(),
                 overlaid_scene: Value::Null,
@@ -76,7 +678,6 @@ impl OwnerSession {
                 superseded: Vec::new(),
                 kept_removed: Vec::new(),
                 legacy_notice: None,
-                has_committed_own: false,
             });
         }
         let store = SceneStore::open(scene_path);
@@ -85,7 +686,6 @@ impl OwnerSession {
         let mut edits = loaded.edits;
         let legacy_notice = loaded.legacy_notice;
 
-        // Legacy rendom.edits/1 on an unversioned/rev-1 scene: convert once into absolute values.
         if !loaded.legacy_commands_to_convert.is_empty() {
             let ops = parse_edit_commands(&scene, &loaded.legacy_commands_to_convert)?;
             if !ops.is_empty() {
@@ -102,37 +702,64 @@ impl OwnerSession {
             }
         }
 
-        let has_committed_own = rev > 0
-            && store
-                .log()
-                .ok()
-                .is_some_and(|entries| entries.iter().any(|e| e.by == OWNER_AUTHOR && e.rev > 1));
-
         let mut session = Self {
             edits,
-            overlaid_scene: scene.clone(),
+            overlaid_scene: scene,
             last_seen_rev: rev,
             superseded: Vec::new(),
             kept_removed: Vec::new(),
             legacy_notice,
-            has_committed_own,
         };
-        if !session.edits.steps.is_empty() {
+        if session.edits.dirty() || !session.edits.superseded.is_empty() {
             let _ = session.sync_with_disk(scene_path)?;
         }
         Ok(session)
     }
 
-    pub fn dirty(&self) -> bool {
-        self.edits.dirty()
+    pub fn view(&self, saving: bool) -> OwnerView {
+        OwnerView {
+            dirty: self.edits.dirty(),
+            can_undo: self.edits.can_undo(),
+            can_redo: self.edits.can_redo(),
+            saving,
+            author: self.edits.author.clone(),
+            base_rev: self.edits.base_rev,
+            rev: self.last_seen_rev,
+            steps_len: self.edits.steps.len(),
+            superseded: self.superseded.clone(),
+            kept_removed: self.kept_removed.clone(),
+            legacy_notice: self.legacy_notice.clone(),
+            edits: Arc::new(self.edits.clone()),
+        }
     }
 
-    pub fn can_undo(&self) -> bool {
-        self.edits.can_undo_local() || self.has_committed_own
+    /// Merge the commit metadata from the background save lane back into `self.edits`
+    /// without losing any steps added while Save was waiting on an external lock!
+    fn accept_commit(&mut self, committed_snapshot: &LiveEdits, rev: u64) {
+        self.edits.last_commit_rev = rev;
+        self.last_seen_rev = self.last_seen_rev.max(rev);
+        // Only advance committed_steps if no concurrent edits happened while saving; otherwise
+        // mark the exact prefix that was saved so newer edits remain dirty!
+        let saved_len = committed_snapshot.steps.len();
+        if self.edits.steps.len() >= saved_len
+            && self.edits.steps[..saved_len] == committed_snapshot.steps[..]
+        {
+            self.edits = {
+                let merged = self.edits.clone();
+                // Copy committed state by re-running a clean commit state update via load/merge:
+                // keep any extra steps added while Save was running.
+                let extra: Vec<_> = merged.steps[saved_len..].to_vec();
+                let redo = merged.redo_stack_snapshot();
+                let mut next = committed_snapshot.clone();
+                next.steps.extend(extra);
+                next.restore_redo(redo);
+                next
+            };
+        }
     }
 
-    /// Re-overlay unsaved edits onto the newest `scene.json` on disk and report any external
-    /// revisions that arrived since `self.last_seen_rev`.
+    /// Re-overlay uncommitted session edits onto the newest `scene.json` on disk and report any
+    /// external revisions that arrived since `self.last_seen_rev`.
     pub fn sync_with_disk(&mut self, scene_path: &Path) -> Result<Vec<ExternalChange>, Error> {
         let store = SceneStore::open(scene_path);
         let (latest_rev, latest_scene) = store.load().map_err(of_store)?;
@@ -174,83 +801,43 @@ impl OwnerSession {
         self.last_seen_rev = latest_rev;
         self.superseded = outcome.superseded;
         self.kept_removed = outcome.kept_removed;
-        if outcome.legacy_notice.is_some() {
-            self.legacy_notice = outcome.legacy_notice;
-        }
+        self.legacy_notice = outcome.legacy_notice;
         Ok(arrived)
     }
 
-    /// Apply an interactive edit action as absolute per-value changes on top of the current
-    /// overlaid scene.
+    /// Apply an interactive edit, undo, or redo in this session (never reaches into prior
+    /// sessions' commits; undoes/redoes one step at a time even across Save).
     pub fn apply_action(
         &mut self,
         scene_path: &Path,
         name: Option<&str>,
         action: &Action,
-    ) -> Result<StepOutcome, Error> {
+    ) -> Result<bool, Error> {
         match action {
             Action::Undo => {
                 if self.edits.undo() {
                     let _ = self.sync_with_disk(scene_path);
-                    return Ok(StepOutcome::OverlayChanged);
+                    Ok(true)
+                } else {
+                    Ok(false)
                 }
-                if self.has_committed_own {
-                    let store = SceneStore::open(scene_path);
-                    let res = store
-                        .by(OWNER_AUTHOR)
-                        .undo_own(&OPTS, &NoopHook)
-                        .map_err(of_store)?;
-                    if !res.noop {
-                        let _ = self.sync_with_disk(scene_path);
-                        return Ok(StepOutcome::UndidCommitted { rev: res.rev });
-                    }
-                    self.has_committed_own = false;
-                }
-                Ok(StepOutcome::Noop)
             }
             Action::Redo => {
                 if self.edits.redo() {
                     let _ = self.sync_with_disk(scene_path);
-                    Ok(StepOutcome::OverlayChanged)
+                    Ok(true)
                 } else {
-                    Ok(StepOutcome::Noop)
+                    Ok(false)
                 }
             }
-            Action::Save => {
-                let store = SceneStore::open(scene_path);
-                let res = self
-                    .edits
-                    .commit_to_store(&store, &OPTS, &NoopHook)
-                    .map_err(of_store)?;
-                LiveEdits::clear_sidecar(scene_path);
-                if res.noop {
-                    return Ok(StepOutcome::Noop);
-                }
-                self.has_committed_own = true;
-                self.superseded.clear();
-                self.kept_removed.clear();
-                self.legacy_notice = None;
-                let _ = self.sync_with_disk(scene_path);
-                let note = if !res.superseded.is_empty() {
-                    format!(
-                        "Saved rev {} (replaced {}'s {})",
-                        res.rev, res.superseded[0].previous_by, res.superseded[0].field
-                    )
-                } else {
-                    format!("Saved rev {}", res.rev)
-                };
-                Ok(StepOutcome::Committed {
-                    rev: res.rev,
-                    notice: note,
-                })
-            }
+            Action::Save => Ok(false),
             other => {
                 let commands = other
                     .commands(name)
                     .ok_or_else(|| edit::refused("Choose a thing first"))?;
                 let ops = parse_edit_commands(&self.overlaid_scene, &commands)?;
                 if ops.is_empty() {
-                    return Ok(StepOutcome::Noop);
+                    return Ok(false);
                 }
                 let store = SceneStore::open(scene_path);
                 let label = action_label(other, name);
@@ -266,32 +853,35 @@ impl OwnerSession {
                     )
                     .map_err(of_store)?;
                 if recorded.is_none() {
-                    return Ok(StepOutcome::Noop);
+                    return Ok(false);
                 }
-                // Update our cached overlaid scene immediately in memory (no disk I/O!).
-                let after = store
-                    .by(OWNER_AUTHOR)
-                    .preview_transforms(&self.overlaid_scene, &ops)
-                    .map_err(of_store)?;
-                self.overlaid_scene = after;
-                Ok(StepOutcome::OverlayChanged)
+                // Apply the newly recorded absolute changes directly in-place on our cached
+                // `overlaid_scene` (O(1) key patch instead of cloning 4.9 MB!).
+                if let Some(step) = self.edits.steps.last() {
+                    for ch in &step.changes {
+                        apply_field_change(&mut self.overlaid_scene, ch, None).map_err(of_store)?;
+                    }
+                }
+                self.superseded = self.edits.superseded.clone();
+                Ok(true)
             }
         }
     }
 
-    /// Preview a drag frame without mutating `self.edits` (returns a cloned `LiveEdits` with
-    /// the preview step applied as absolute values).
-    pub fn preview_edits(
+    /// Fast drag preview: computes ONLY the single-entity absolute change and patches a clone
+    /// off the window thread.
+    pub fn preview_fast(
         &self,
         scene_path: &Path,
         name: Option<&str>,
         action: &Action,
-    ) -> Result<LiveEdits, Error> {
+    ) -> Result<(LiveEdits, Value), Error> {
         let mut next = self.edits.clone();
         let commands = action
             .commands(name)
             .ok_or_else(|| edit::refused("Choose a thing first"))?;
         let ops = parse_edit_commands(&self.overlaid_scene, &commands)?;
+        let mut preview_scene = self.overlaid_scene.clone();
         if !ops.is_empty() {
             let store = SceneStore::open(scene_path);
             let _ = next
@@ -304,11 +894,15 @@ impl OwnerSession {
                     current_time_ms(),
                 )
                 .map_err(of_store)?;
+            if let Some(step) = next.steps.last() {
+                for ch in &step.changes {
+                    apply_field_change(&mut preview_scene, ch, None).map_err(of_store)?;
+                }
+            }
         }
-        Ok(next)
+        Ok((next, preview_scene))
     }
 
-    /// One-click "Mine again": reclaims a superseded unsaved owner value (or all of them).
     pub fn reclaim(&mut self, scene_path: &Path, field: Option<&str>) -> bool {
         let now = current_time_ms();
         let changed = match field {
@@ -321,25 +915,26 @@ impl OwnerSession {
         changed
     }
 
-    /// Format a quiet notice if an external author wrote later on a key the owner had unsaved.
-    pub fn superseded_note(&self) -> Option<String> {
-        let first = self.superseded.first()?;
-        if self.superseded.len() == 1 {
-            Some(format!(
-                "{} updated by {} · Mine again",
-                first.field, first.their_by
-            ))
-        } else {
-            Some(format!(
-                "{} values updated by {} · Mine again",
-                self.superseded.len(),
-                first.their_by
-            ))
+    pub fn apply_legacy(&mut self, scene_path: &Path) -> Result<bool, Error> {
+        let store = SceneStore::open(scene_path);
+        let applied = self
+            .edits
+            .apply_legacy(
+                &store,
+                &self.overlaid_scene,
+                self.last_seen_rev,
+                current_time_ms(),
+            )
+            .map_err(of_store)?;
+        if applied {
+            let _ = self.sync_with_disk(scene_path);
         }
+        Ok(applied)
     }
 }
 
-/// Overlay `edits` onto `scene_path` off the window thread (used inside `load_live`).
+/// Overlay `edits` onto `scene_path` off the window thread (fallback when `load_live` does not
+/// already have a pre-overlaid JSON snapshot).
 pub(super) fn overlay_live_edits(
     scene_path: &Path,
     edits: &LiveEdits,
@@ -360,7 +955,7 @@ pub(super) fn overlay_live_edits(
 }
 
 /// Off-thread short gizmo hold manager so acquiring/releasing `SceneStore::hold` never blocks
-/// the window thread.
+/// the window thread or waits behind a slow Save lock.
 pub(super) struct GizmoHold {
     tx: mpsc::Sender<HoldCmd>,
     active_target: Option<String>,
@@ -392,8 +987,6 @@ impl GizmoHold {
                             if let Some(prev) = held.take() {
                                 let _ = store.release(&prev, &OPTS);
                             }
-                            // Only acquire if the scene already has a history directory OR
-                            // we want to guard concurrent writers; `hold` never rewrites scene.json.
                             if store.hold(&target, "gizmo drag", &OPTS).is_ok() {
                                 held = Some(target);
                             }
@@ -428,7 +1021,6 @@ impl GizmoHold {
         }
     }
 
-    /// Begin holding `target` for `"owner"` while the mouse drags a gizmo handle.
     pub fn begin(&mut self, target: &str) {
         if self.active_target.as_deref() == Some(target) {
             return;
@@ -438,7 +1030,6 @@ impl GizmoHold {
         let _ = self.tx.send(HoldCmd::Acquire(target.to_owned()));
     }
 
-    /// Release the active hold when the mouse releases the gizmo handle.
     pub fn end(&mut self) {
         if let Some(target) = self.active_target.take() {
             let _ = self.tx.send(HoldCmd::Release(target));
@@ -480,7 +1071,6 @@ fn guarded_entity(op: &SceneOp) -> Option<&str> {
         SceneOp::Copy { source, .. } => Some(source.as_str()),
         SceneOp::Set { path, .. } => {
             let segs: Vec<&str> = path.split('.').collect();
-            // Shots/camera keys are not parts-guarded.
             if matches!(segs.as_slice(), [_, "camera", ..] | [_, "path"]) {
                 None
             } else {
@@ -511,7 +1101,6 @@ fn action_label(action: &Action, name: Option<&str>) -> String {
     }
 }
 
-/// Extract clean per-field change summaries for tests or UI.
 #[allow(dead_code)]
 pub(super) fn summarize_changes(changes: &[FieldChange]) -> String {
     changes
@@ -547,55 +1136,108 @@ mod tests {
     }
 
     #[test]
-    fn owner_session_move_save_and_owner_only_undo_with_external_edits() {
+    fn together_worker_drag_save_undo_redo_across_save_and_crash_draft() {
         let dir = std::env::temp_dir().join(format!(
-            "rendom-play-together-test-{}",
+            "rendom-play-together-worker-test-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = make_scene(&dir);
-
-        let mut owner = OwnerSession::open(&path).unwrap();
-        assert!(!owner.dirty());
-
-        // Owner moves pillar unsaved.
-        let out = owner
-            .apply_action(&path, Some("pillar"), &Action::Move([2.0, 0.0, 0.0]))
-            .unwrap();
-        assert!(matches!(out, StepOutcome::OverlayChanged));
-        assert!(owner.dirty());
-
-        // Agent edits lamp.look externally.
         let store = SceneStore::open(&path);
+
+        let (mut worker, _) = TogetherWorker::start(path.clone(), None).unwrap();
+        assert!(!worker.view.dirty);
+        assert!(!worker.view.can_undo);
+
+        // Two moves -> auto-saves crash draft off-thread!
+        worker.send_action(
+            Some("pillar".into()),
+            Action::Move([1.0, 0.0, 0.0]),
+            None,
+            None,
+            None,
+            None,
+        );
+        worker.send_action(
+            Some("pillar".into()),
+            Action::Move([1.0, 0.0, 0.0]),
+            None,
+            None,
+            None,
+            None,
+        );
+        worker.sync();
+        let _ = worker.drain_events();
+        assert!(worker.view.dirty);
+        assert_eq!(worker.view.steps_len, 2);
+        assert!(
+            rendom_store::edits_sidecar_path(&path).exists(),
+            "crash-recovery draft should be written off-thread after edits"
+        );
+
+        // Agent edits lamp externally.
         store
             .by("anna")
             .set(&[("lamp.look", json!("gold"))], &OPTS, &NoopHook)
             .unwrap();
 
-        let arrived = owner.sync_with_disk(&path).unwrap();
-        assert_eq!(arrived.len(), 1);
-        assert_eq!(arrived[0].by, "anna");
-        assert_eq!(arrived[0].entity, "lamp");
+        // Save off-thread -> commits pillar at x=2 while keeping anna's lamp.look, removes draft!
+        worker.send_save(Some(1));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saved = false;
+        while Instant::now() < deadline && !saved {
+            for ev in worker.drain_events() {
+                if matches!(ev, TogetherEvent::Saved { noop: false, .. }) {
+                    saved = true;
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saved);
+        assert!(!worker.view.dirty);
+        assert!(worker.view.can_undo, "undo must remain available after Save!");
+        assert!(!rendom_store::edits_sidecar_path(&path).exists());
+        let (_, scene_saved) = store.load().unwrap();
+        assert_eq!(scene_saved["objects"][1]["at"][0].as_f64().unwrap(), 2.0);
+        assert_eq!(scene_saved["objects"][2]["look"], json!("gold"));
 
-        // Owner saves -> commits to SceneStore as "owner" without losing anna's lamp.look.
-        let saved = owner.apply_action(&path, None, &Action::Save).unwrap();
-        assert!(matches!(saved, StepOutcome::Committed { rev: 3, .. }));
-        assert!(!owner.dirty());
+        // Ctrl+Z ONCE after Save undoes ONLY step 2 (pillar x: 2 -> 1), NOT step 1!
+        worker.send_action(None, Action::Undo, None, None, None, None);
+        worker.sync();
+        let events = worker.drain_events();
+        let last_scene = events
+            .into_iter()
+            .rev()
+            .find_map(|e| match e {
+                TogetherEvent::Updated { scene_json, .. } => Some(scene_json),
+                _ => None,
+            })
+            .expect("undo scene");
+        assert_eq!(last_scene["objects"][1]["at"][0].as_f64().unwrap(), 1.0);
+        assert_eq!(last_scene["objects"][2]["look"], json!("gold"));
+        assert!(worker.view.can_redo);
 
-        // Agent makes another edit after owner saved.
-        store
-            .by("anna")
-            .set(&[("lamp.yaw", json!(45))], &OPTS, &NoopHook)
-            .unwrap();
+        // Ctrl+Shift+Z (Redo) brings pillar back to x = 2!
+        worker.send_action(None, Action::Redo, None, None, None, None);
+        worker.sync();
+        let events = worker.drain_events();
+        let redone_scene = events
+            .into_iter()
+            .rev()
+            .find_map(|e| match e {
+                TogetherEvent::Updated { scene_json, .. } => Some(scene_json),
+                _ => None,
+            })
+            .expect("redo scene");
+        assert_eq!(redone_scene["objects"][1]["at"][0].as_f64().unwrap(), 2.0);
 
-        // Owner presses Ctrl+Z -> undoes ONLY owner's pillar move, leaving anna's edits intact!
-        let undone = owner.apply_action(&path, None, &Action::Undo).unwrap();
-        assert!(matches!(undone, StepOutcome::UndidCommitted { .. }));
-        let (_, final_scene) = store.load().unwrap();
-        assert_eq!(final_scene["objects"][1]["at"][0].as_f64().unwrap(), 0.0);
-        assert_eq!(final_scene["objects"][2]["look"], json!("gold"));
-        assert_eq!(final_scene["objects"][2]["yaw"], json!(45));
+        drop(worker);
+
+        // Fresh window MUST NOT undo previous session's save!
+        let (fresh, _) = TogetherWorker::start(path.clone(), None).unwrap();
+        assert!(!fresh.view.can_undo);
+        drop(fresh);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -630,3 +630,262 @@ fn old_scene_stays_byte_for_byte_identical_during_read_and_unsaved_overlay() {
     assert_eq!(fs::read(&path).unwrap(), raw_bytes);
     assert!(!store.history_dir().exists());
 }
+
+#[test]
+fn legacy_v1_open_then_save_keeps_file_byte_equal_and_apply_legacy_works() {
+    let (_dir, store) = setup();
+    let sidecar = edits_sidecar_path(store.path());
+    let raw_v1 = b"{\n  \"schema\": \"rendom.edits/1\",\n  \"commands\": [\n    \"move \\\"lamp\\\" --by 2 0 0\"\n  ]\n}\n";
+    fs::write(&sidecar, raw_v1).unwrap();
+
+    // Advance scene to rev 2 so legacy v1 is read onto another revision.
+    store
+        .by("anna")
+        .set(&[("hall.look", json!("marble"))], &OPTS, &NoopHook)
+        .unwrap();
+    let (rev2, scene2) = store.load().unwrap();
+    assert_eq!(rev2, 2);
+
+    // Open legacy v1 -> notice present, steps empty.
+    let mut loaded = LiveEdits::load_sidecar(store.path(), rev2).unwrap();
+    assert!(loaded.legacy_notice.is_some());
+    assert!(!loaded.edits.dirty());
+
+    // Calling Save (and draft auto-save) MUST NOT delete or alter the legacy file!
+    let save_res = loaded.edits.commit_to_store(&store, &OPTS, &NoopHook).unwrap();
+    assert!(save_res.noop);
+    assert!(loaded.edits.save_draft_sidecar(store.path()).unwrap().is_none());
+    assert!(sidecar.exists(), "legacy rendom.edits/1 file was deleted on Save!");
+    assert_eq!(
+        fs::read(&sidecar).unwrap(),
+        raw_v1,
+        "legacy rendom.edits/1 bytes changed!"
+    );
+
+    // Explicit apply_legacy imports the legacy edits as absolute values, and saving NOW commits
+    // them into scene.json AND removes the old file!
+    let applied = loaded
+        .edits
+        .apply_legacy(&store, &scene2, rev2, current_time_ms())
+        .unwrap();
+    assert!(applied);
+    assert!(loaded.edits.dirty());
+    let commit = loaded.edits.commit_to_store(&store, &OPTS, &NoopHook).unwrap();
+    assert!(!commit.noop);
+    let (_, after) = store.load().unwrap();
+    assert_vec3(obj_field(&after, "lamp", "at"), [5.0, 3.0, 0.5]);
+    assert_eq!(obj_field(&after, "hall", "look"), Some(json!("marble")));
+    assert!(!sidecar.exists(), "applied legacy file should be removed after real commit");
+}
+
+#[test]
+fn five_steps_then_save_then_undo_and_redo_step_by_step_without_touching_others() {
+    let (_dir, store) = setup();
+    let (rev1, mut cur) = store.load().unwrap();
+    let mut live = LiveEdits::new(rev1);
+
+    // 5 distinct owner steps before Save!
+    let moves: [(&str, [f64; 3]); 5] = [
+        ("lamp", [1.0, 0.0, 0.0]), // lamp.x: 3 -> 4
+        ("lamp", [1.0, 0.0, 0.0]), // lamp.x: 4 -> 5
+        ("hall", [0.0, 1.0, 0.0]), // hall.y: 0 -> 1
+        ("hall", [0.0, 1.0, 0.0]), // hall.y: 1 -> 2
+        ("gate", [0.0, 0.0, 1.0]), // gate.z: 1 -> 2
+    ];
+    for (i, (name, by)) in moves.iter().enumerate() {
+        live.record_ops_as_absolute(
+            &store,
+            &cur,
+            &[SceneOp::Move {
+                name: (*name).into(),
+                by: *by,
+            }],
+            format!("step {}", i + 1),
+            rev1,
+            current_time_ms() + i as u64,
+        )
+        .unwrap();
+        let out = live.overlay_onto(&cur, rev1, &[]).unwrap();
+        cur = out.scene;
+    }
+    assert_eq!(live.steps.len(), 5);
+
+    // Ctrl+S saves all 5 into rev 2 — WITHOUT clearing undo/redo!
+    let saved = live.commit_to_store(&store, &OPTS, &NoopHook).unwrap();
+    assert_eq!(saved.rev, 2);
+    assert!(!live.dirty());
+    assert!(live.can_undo());
+    assert_eq!(live.steps.len(), 5);
+
+    // Meanwhile Anna edits hall.look = "gold" (rev 3) and lamp.look = "copper" (rev 4).
+    store
+        .by("anna")
+        .set(&[("hall.look", json!("gold"))], &OPTS, &NoopHook)
+        .unwrap();
+    store
+        .by("anna")
+        .set(&[("lamp.look", json!("copper"))], &OPTS, &NoopHook)
+        .unwrap();
+
+    let (rev4, scene4) = store.load().unwrap();
+    let since = store.changes_since(rev1).unwrap().revisions;
+
+    // 1st Ctrl+Z across Save: undoes ONLY step 5 (gate.z 2 -> 1); steps 1..4 & Anna stay!
+    assert!(live.undo());
+    assert!(live.dirty());
+    let u1 = live.overlay_onto(&scene4, rev4, &since).unwrap().scene;
+    assert_vec3(obj_field(&u1, "gate", "at"), [-3.0, 0.0, 1.0]);
+    assert_vec3(obj_field(&u1, "hall", "at"), [0.0, 2.0, 1.0]);
+    assert_vec3(obj_field(&u1, "lamp", "at"), [5.0, 3.0, 0.5]);
+    assert_eq!(obj_field(&u1, "hall", "look"), Some(json!("gold")));
+    assert_eq!(obj_field(&u1, "lamp", "look"), Some(json!("copper")));
+
+    // 2nd Ctrl+Z across Save: undoes ONLY step 4 (hall.y 2 -> 1); steps 1..3 & Anna stay!
+    assert!(live.undo());
+    let u2 = live.overlay_onto(&scene4, rev4, &since).unwrap().scene;
+    assert_vec3(obj_field(&u2, "hall", "at"), [0.0, 1.0, 1.0]);
+    assert_vec3(obj_field(&u2, "lamp", "at"), [5.0, 3.0, 0.5]);
+
+    // Ctrl+Shift+Z (Redo) brings step 4 forward again (hall.y 1 -> 2), step 5 still undone!
+    assert!(live.redo());
+    let r1 = live.overlay_onto(&scene4, rev4, &since).unwrap().scene;
+    assert_vec3(obj_field(&r1, "hall", "at"), [0.0, 2.0, 1.0]);
+    assert_vec3(obj_field(&r1, "gate", "at"), [-3.0, 0.0, 1.0]);
+    assert_eq!(obj_field(&r1, "hall", "look"), Some(json!("gold")));
+
+    // Save again commits ONLY the reverted gate.z while preserving Anna's edits!
+    let saved2 = live.commit_to_store(&store, &OPTS, &NoopHook).unwrap();
+    assert!(!saved2.noop);
+    let (_, final_scene) = store.load().unwrap();
+    assert_vec3(obj_field(&final_scene, "gate", "at"), [-3.0, 0.0, 1.0]);
+    assert_vec3(obj_field(&final_scene, "hall", "at"), [0.0, 2.0, 1.0]);
+    assert_eq!(
+        obj_field(&final_scene, "hall", "look"),
+        Some(json!("gold"))
+    );
+    assert_eq!(
+        obj_field(&final_scene, "lamp", "look"),
+        Some(json!("copper"))
+    );
+}
+
+#[test]
+fn fresh_session_cannot_undo_prior_sessions_committed_revisions() {
+    let (_dir, store) = setup();
+    // Prior session saved an edit by "owner" into rev 2.
+    store
+        .by(OWNER_AUTHOR)
+        .set(&[("hall.look", json!("gold"))], &OPTS, &NoopHook)
+        .unwrap();
+    let (rev2, _) = store.load().unwrap();
+    assert_eq!(rev2, 2);
+
+    // Fresh window opens on rev 2: cannot undo prior session!
+    let mut fresh = LiveEdits::load_sidecar(store.path(), rev2).unwrap().edits;
+    assert!(!fresh.can_undo());
+    assert!(!fresh.undo());
+    assert_eq!(
+        obj_field(&store.load().unwrap().1, "hall", "look"),
+        Some(json!("gold"))
+    );
+}
+
+#[test]
+fn crash_recovery_draft_sidecar_reopens_as_unsaved_and_clears_after_real_save() {
+    let (_dir, store) = setup();
+    let (rev1, scene1) = store.load().unwrap();
+    let mut live = LiveEdits::new(rev1);
+
+    live.record_ops_as_absolute(
+        &store,
+        &scene1,
+        &[SceneOp::Move {
+            name: "lamp".into(),
+            by: [2.0, 0.0, 0.0],
+        }],
+        "move lamp",
+        rev1,
+        current_time_ms(),
+    )
+    .unwrap();
+    // Auto-save draft after step completes.
+    let draft_path = live.save_draft_sidecar(store.path()).unwrap().unwrap();
+    assert!(draft_path.exists());
+
+    // Simulate crash & reopen window -> edits are recovered as UNSAVED (`dirty() == true`)!
+    let mut recovered = LiveEdits::load_sidecar(store.path(), rev1).unwrap().edits;
+    assert!(recovered.dirty(), "recovered draft must reopen as unsaved");
+    assert!(recovered.can_undo());
+    let out = recovered.overlay_onto(&scene1, rev1, &[]).unwrap();
+    assert_vec3(obj_field(&out.scene, "lamp", "at"), [5.0, 3.0, 0.5]);
+
+    // Real Save commits to scene.json AND removes the draft file!
+    let res = recovered.commit_to_store(&store, &OPTS, &NoopHook).unwrap();
+    assert!(!res.noop);
+    assert!(!recovered.dirty());
+    assert!(!draft_path.exists(), "draft sidecar must be removed after real save");
+    assert_vec3(
+        obj_field(&store.load().unwrap().1, "lamp", "at"),
+        [5.0, 3.0, 0.5],
+    );
+}
+
+#[test]
+fn superseded_survives_save_and_mine_again_reclaims_it() {
+    let (_dir, store) = setup();
+    let (rev1, _) = store.load().unwrap();
+    let mut live = LiveEdits::new(rev1);
+
+    // Owner edits both lamp.at and gate.gap earlier (t = 1000).
+    live.record_step(
+        "move lamp",
+        rev1,
+        1_000,
+        vec![FieldChange {
+            op: ChangeOp::Changed,
+            what: "lamp.at".into(),
+            from: Some(json!([3, 3, 0.5])),
+            to: Some(json!([5.0, 3.0, 0.5])),
+        }],
+    );
+    live.record_step(
+        "set gate gap",
+        rev1,
+        1_001,
+        vec![FieldChange {
+            op: ChangeOp::Changed,
+            what: "gate.gap".into(),
+            from: Some(json!(1)),
+            to: Some(json!(4)),
+        }],
+    );
+
+    // Anna writes lamp.at LATER (current time >> 1000).
+    store
+        .by("anna")
+        .set(&[("lamp.at", json!([9.0, 3.0, 0.5]))], &OPTS, &NoopHook)
+        .unwrap();
+
+    // Save commits gate.gap (owner's uncontested edit), while Anna's lamp.at stands...
+    let save_res = live.commit_to_store(&store, &OPTS, &NoopHook).unwrap();
+    assert!(!save_res.noop);
+    let (rev3, scene3) = store.load().unwrap();
+    assert_eq!(obj_field(&scene3, "gate", "gap"), Some(json!(4)));
+    assert_vec3(obj_field(&scene3, "lamp", "at"), [9.0, 3.0, 0.5]);
+
+    // ...AND superseded MUST STILL BE REACHABLE AFTER SAVE!
+    assert_eq!(
+        live.superseded.len(),
+        1,
+        "Save must not clear superseded owner value!"
+    );
+    assert_eq!(live.superseded[0].field, "lamp.at");
+    assert_eq!(live.superseded[0].their_by, "anna");
+
+    // Clicking "Mine again" AFTER Save still reclaims lamp.at = [5.0, 3.0, 0.5]!
+    assert!(live.reclaim("lamp.at", current_time_ms() + 10_000, rev3));
+    let since = store.changes_since(rev1).unwrap().revisions;
+    let out = live.overlay_onto(&scene3, rev3, &since).unwrap();
+    assert_vec3(obj_field(&out.scene, "lamp", "at"), [5.0, 3.0, 0.5]);
+    assert!(out.superseded.is_empty());
+}

@@ -11,7 +11,7 @@ use super::background;
 use super::camera::{self, FreeCamera};
 use super::control::{self, ObjectEditRequest, Server};
 use super::edit::{self, Action as EditAction, CameraField};
-use super::together::{GizmoHold, OwnerSession, StepOutcome};
+use super::together::{GizmoHold, ShotCameraSlots, TogetherEvent, TogetherWorker};
 use super::frame_store::Location;
 use super::gizmo::{Event as GizmoEvent, Gizmo};
 use super::path::{CameraPath, KeyPart};
@@ -22,20 +22,21 @@ use super::panels::Panels;
 use super::present::{Present, Presenter};
 use super::style::look::INFORMATION_MS;
 use super::timeline::{
-    Choice, Controls, DirtyBar, Inspector, KeyInspector, Layout, Panel, Timeline, View, same_shape,
+    Choice, Controls, DirtyBar, Inspector, KeyInspector, Layout, Panel, SupersededAction,
+    SupersededBar, Timeline, View, same_shape,
 };
 
 use super::window::{self, CameraAction, Input, LensEvent, RulerAction};
 use super::{
-    Asked, FAST_NEEDS_MODELS, LiveScene, NextAction, PlayClock, PlayStopGuard, SAVE_POLL,
+    Asked, FAST_NEEDS_MODELS, LiveScene, NextAction, PlayClock, PlayStopGuard,
     Selection, ShotSpan, WAIT_STEP, initial_window_size, load_live, log, resolve_moment, shown,
 };
-use crate::commands::watch::Files;
 use minifb::{ScaleMode, Window, WindowOptions};
 use rendom_core::{Camera, Error, Failure, FilmTime};
 use rendom_gpu::{Device, DeviceOptions, Image};
 use rendom_render::{Cache, Film, PictureOut, Quality, Renderer, View as RenderView, Way};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -56,6 +57,7 @@ struct SceneInfo {
     pose_preview: bool,
     missing_edits: Option<String>,
     legacy_edits_note: Option<String>,
+    camera_slots: ShotCameraSlots,
 }
 
 #[derive(Clone, Copy)]
@@ -221,6 +223,7 @@ impl Worker {
                                     format!("not applied: {}", live.missing_edits.join(", "))
                                 }),
                                 legacy_edits_note: live.legacy_edits_note,
+                                camera_slots: live.camera_slots,
                                 has_cloth: film.scene.objects.iter().any(|object| {
                                     matches!(
                                         &object.build,
@@ -435,7 +438,7 @@ struct Candidate {
     changed: Vec<String>,
     stale: bool,
     window_started: Instant,
-    edits: rendom_store::LiveEdits,
+    edits: Arc<rendom_store::LiveEdits>,
     pose_preview: bool,
 }
 
@@ -466,9 +469,35 @@ struct Stats {
     presented: u64,
     last_present: Option<Instant>,
     max_present_gap_ms: f64,
+    max_loop_stall_ms: f64,
+    recent_stalls: std::collections::VecDeque<(Instant, f64)>,
     first_frame_ms: f64,
     reloads: u64,
     reload_errors: u64,
+}
+
+impl Stats {
+    fn record_loop_stall(&mut self, now: Instant, ms: f64) {
+        self.max_loop_stall_ms = self.max_loop_stall_ms.max(ms);
+        self.recent_stalls.push_back((now, ms));
+        let cutoff = now.checked_sub(Duration::from_secs(2)).unwrap_or(now);
+        while self
+            .recent_stalls
+            .front()
+            .is_some_and(|(t, _)| *t < cutoff)
+        {
+            self.recent_stalls.pop_front();
+        }
+    }
+
+    fn recent_max_loop_stall_ms(&self, now: Instant) -> f64 {
+        let cutoff = now.checked_sub(Duration::from_secs(2)).unwrap_or(now);
+        self.recent_stalls
+            .iter()
+            .filter(|(t, _)| *t >= cutoff)
+            .map(|(_, ms)| *ms)
+            .fold(0.0, f64::max)
+    }
 }
 
 struct Displayed {
@@ -486,6 +515,7 @@ struct Displayed {
     inspector: Option<Inspector>,
     key_inspector: Option<KeyInspector>,
     dirty_bar: Option<DirtyBar>,
+    superseded_bar: Option<SupersededBar>,
     viewport: rendom_gpu::Viewport,
     bottom_space: u32,
     opacity: u8,
@@ -509,6 +539,7 @@ impl Displayed {
         selected_key: Option<usize>,
         dirty: bool,
         can_undo: bool,
+        superseded_label: Option<&str>,
         free_badge: Option<&str>,
         mark: Option<&str>,
         status: Option<&str>,
@@ -717,6 +748,14 @@ impl Displayed {
                 None
             };
         }
+        let has_note_below = status.is_some() || input.help || input.details;
+        let avoid_right = self
+            .inspector
+            .map(|i| i.bounds)
+            .or_else(|| self.key_inspector.map(|k| k.bounds));
+        self.superseded_bar = superseded_label.and_then(|label| {
+            layout.map(|l| SupersededBar::new(l, label, has_note_below, avoid_right))
+        });
         let selected_key_data = self
             .path
             .as_ref()
@@ -767,6 +806,7 @@ impl Displayed {
                 inspector: self.inspector,
                 key_inspector: self.key_inspector,
                 dirty_bar: self.dirty_bar,
+                superseded_bar: self.superseded_bar.zip(superseded_label),
                 selected_key: selected_key_data,
                 key_part: input.key_part(),
                 path_visible: input.path_visible(),
@@ -959,11 +999,18 @@ struct ResolvedObjectEdit {
     notice: Option<String>,
 }
 
+fn superseded_bar_label(superseded: &[rendom_store::SupersededEdit]) -> Option<String> {
+    let first = superseded.first()?;
+    if superseded.len() == 1 {
+        Some(format!("{} · {}", first.field, first.their_by))
+    } else {
+        Some(format!("{} values · {}", superseded.len(), first.their_by))
+    }
+}
+
 fn resolve_object_edit(
     req: &ObjectEditRequest,
     scene: &SceneInfo,
-    scene_path: &Path,
-    owner: &OwnerSession,
     chosen: Option<&str>,
 ) -> Result<ResolvedObjectEdit, Error> {
     match req {
@@ -995,20 +1042,10 @@ fn resolve_object_edit(
                 .iter()
                 .find(|o| o.name.as_str() == source)
                 .map_or(0.6, |o| f64::from(o.size[0]).max(0.4) * 1.25);
-            let shifted = EditAction::Duplicate {
+            let action = EditAction::Duplicate {
                 source: source.to_owned(),
                 new_name: new_name.clone(),
                 offset: Some([dx, 0.0, 0.0]),
-            };
-            let offset_ok = owner.preview_edits(scene_path, None, &shifted).is_ok();
-            let action = if offset_ok {
-                shifted
-            } else {
-                EditAction::Duplicate {
-                    source: source.to_owned(),
-                    new_name: new_name.clone(),
-                    offset: None,
-                }
             };
             Ok(ResolvedObjectEdit {
                 action: Some(action),
@@ -1078,21 +1115,6 @@ fn resolve_object_edit(
     }
 }
 
-fn stage_edit(
-    owner: &OwnerSession,
-    confirmed: &rendom_store::LiveEdits,
-    scene_path: &Path,
-    name: Option<&str>,
-    action: &EditAction,
-) -> Result<(OwnerSession, StepOutcome), Error> {
-    if owner.edits.steps != confirmed.steps {
-        return Err(edit::refused("Wait for the current edit to finish"));
-    }
-    let mut next = owner.clone();
-    let outcome = next.apply_action(scene_path, name, action)?;
-    Ok((next, outcome))
-}
-
 fn from_kept(image: Image, job: Job, form: Form) -> Picture {
     Picture {
         image,
@@ -1107,8 +1129,9 @@ fn from_kept(image: Image, job: Job, form: Form) -> Picture {
 pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let _stop = PlayStopGuard::install();
     rendom_scene::keep_tables();
-    let mut owner = OwnerSession::open(&asked.scene)?;
-    let mut confirmed_edits = owner.edits.clone();
+    let (mut together, initial_json) =
+        TogetherWorker::start(asked.scene.clone(), asked.time.clone())?;
+    let mut confirmed_edits = together.view.edits.clone();
     let mut gizmo_hold = GizmoHold::new(asked.scene.clone());
     let mut selection = Selection {
         quality: asked.quality.clone(),
@@ -1116,7 +1139,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         paused: asked.paused,
         view: RenderView::Film,
         edits: edit::Commands::default(),
-        live_edits: owner.edits.clone(),
+        live_edits: together.view.edits.clone(),
+        overlaid_json: initial_json,
         required_edit: None,
         pose_preview: false,
     };
@@ -1196,7 +1220,6 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let presenter = Presenter::new(swapchain)?;
     let cache = Arc::new(Mutex::new(Cache::new()));
     let asked = Arc::new(asked);
-    let mut files = Files::for_film(&asked.scene, asked.time.as_deref(), &[]);
     let mut worker = Worker::start(
         gpu.clone(),
         cache.clone(),
@@ -1228,7 +1251,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     {
         log("play", FAST_NEEDS_MODELS);
     }
-    files.follow_shaders(&scene.shaders);
+    together.follow_shaders(scene.shaders.clone());
     let mut displayed = Displayed {
         picture: opened.picture.clone(),
         latest: opened.picture,
@@ -1241,6 +1264,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         inspector: None,
         key_inspector: None,
         dirty_bar: None,
+        superseded_bar: None,
         viewport: rendom_gpu::Viewport::Fit,
         bottom_space: 0,
         size: (w, h),
@@ -1286,8 +1310,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let mut pending: Option<Pending> = None;
     let mut seek = false;
     let mut clean = false;
-    let mut last_poll = now;
     let mut replies: Vec<Reply> = Vec::new();
+    let mut next_control_id: u64 = 1;
+    let mut pending_control: BTreeMap<u64, Reply> = BTreeMap::new();
     let mut free: Option<FreeCamera> = None;
     let mut mark: Option<Arc<str>> = None;
     let mut note: Option<Note> = None;
@@ -1315,8 +1340,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         &selection,
         chosen.as_deref(),
         selected_key,
-        owner.dirty(),
-        owner.can_undo(),
+        together.view.dirty,
+        together.view.can_undo,
+        superseded_bar_label(&together.view.superseded).as_deref(),
         None,
         None,
         fast_note,
@@ -1328,6 +1354,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     stats.draw_ms = displayed.picture.draw_ms;
     stats.gpu_ms = displayed.picture.gpu_ms;
     loop {
+        let loop_began = Instant::now();
         let mut live_error: Option<Error> = None;
         window::poll_events(&mut window, &mut |resized| {
             if live_error.is_some() {
@@ -1468,8 +1495,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     &selection,
                     chosen.as_deref(),
                     selected_key,
-                    owner.dirty(),
-                    owner.can_undo(),
+                    together.view.dirty,
+                    together.view.can_undo,
+                    superseded_bar_label(&together.view.superseded).as_deref(),
                     free.as_ref().map(|camera| camera.speed_feedback(now)).as_deref(),
                     mark.as_deref(),
                     line,
@@ -1551,7 +1579,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 || save_failed.is_some()
                 || port_note.is_some()
                 || scene.missing_edits.is_some()
-                || owner.dirty()
+                || together.view.dirty
                 || drag_edit
                 || selected_key.is_some(),
             displayed.picture.job.frame,
@@ -1564,6 +1592,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             displayed.path.as_ref(),
             displayed.key_inspector,
             displayed.dirty_bar,
+            displayed.superseded_bar,
             selected_key_vfov,
             row_metrics,
             free.is_some(),
@@ -1694,48 +1723,29 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 LensEvent::Preview(v) => (true, v),
                 LensEvent::Commit(v) => (false, v),
             };
-            match edit::shot_camera_slot(&asked.scene, &scene.span.name, key_idx) {
+            match scene.camera_slots.resolve(&scene.span.name, key_idx) {
                 Ok(slot) => {
                     let action = EditAction::CameraKey {
                         shot: scene.span.name.clone(),
                         index: slot,
                         field: CameraField::Vfov(vfov),
                     };
-                    let preview_edits = if preview {
-                        owner.preview_edits(&asked.scene, None, &action).ok()
-                    } else {
-                        let mut trial = owner.clone();
-                        trial
-                            .apply_action(&asked.scene, None, &action)
-                            .ok()
-                            .map(|_| trial)
-                            .map(|t| {
-                                let edits = t.edits.clone();
-                                owner = t;
-                                edits
-                            })
-                    };
-                    if let Some(next_edits) = preview_edits {
-                        let changed = next_edits.steps != selection.live_edits.steps
-                            || selection.pose_preview != preview;
-                        if changed {
-                            if !drag_edit {
-                                simulation_reference = Some(scene.source.clone());
-                                prefetch.stale(now);
-                            }
-                            drag_edit = preview;
-                            selection.live_edits = next_edits;
-                            selection.required_edit = None;
-                            selection.pose_preview = preview;
-                            if !preview {
-                                simulation_reference = None;
-                                save_failed = None;
-                            }
-                            settings_pending = true;
-                            repaint = true;
-                            cancel = true;
+                    if preview {
+                        if !drag_edit {
+                            simulation_reference = Some(scene.source.clone());
+                            prefetch.stale(now);
                         }
+                        drag_edit = true;
+                        together.queue_preview(None, action, None);
+                    } else {
+                        together.clear_preview();
+                        drag_edit = false;
+                        simulation_reference = None;
+                        save_failed = None;
+                        together.send_action(None, action, None, None, None, None);
                     }
+                    repaint = true;
+                    cancel = true;
                 }
                 Err(error) => {
                     camera_notice =
@@ -1763,7 +1773,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                 drag_key_origin = origin;
                             }
                             if let Some((pos, target)) = origin {
-                                edit::shot_camera_slot(&asked.scene, &scene.span.name, key_idx).map(
+                                scene.camera_slots.resolve(&scene.span.name, key_idx).map(
                                     |slot| {
                                         let field = match input.key_part() {
                                             KeyPart::Pos => CameraField::Pos([
@@ -1796,69 +1806,72 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             if !preview {
                 drag_key_origin = None;
             }
-            let edited: Result<Option<(OwnerSession, rendom_store::LiveEdits)>, Error> =
-                resolved_action.and_then(|act| match act {
-                    Some(action) if preview => {
-                        let preview_edits =
-                            owner.preview_edits(&asked.scene, chosen.as_deref(), &action)?;
-                        Ok(Some((owner.clone(), preview_edits)))
-                    }
-                    Some(action) => {
-                        let mut next = owner.clone();
-                        let outcome =
-                            next.apply_action(&asked.scene, chosen.as_deref(), &action)?;
-                        let edits = next.edits.clone();
-                        if matches!(outcome, StepOutcome::Noop) && !drag_edit {
-                            Ok(None)
-                        } else {
-                            Ok(Some((next, edits)))
+            match resolved_action {
+                Ok(Some(action)) if preview => {
+                    if !drag_edit {
+                        simulation_reference = Some(scene.source.clone());
+                        prefetch.stale(now);
+                        if let Some(target) = chosen.as_deref() {
+                            gizmo_hold.begin(target);
                         }
                     }
-                    None if drag_edit => Ok(Some((owner.clone(), owner.edits.clone()))),
-                    None => Ok(None),
-                });
-            match edited {
-                Ok(Some((next_owner, next_edits))) => {
-                    let changed = next_edits.steps != selection.live_edits.steps
-                        || selection.pose_preview != preview;
-                    if changed || drag_edit != preview {
-                        if !drag_edit && preview {
-                            simulation_reference = Some(scene.source.clone());
-                            prefetch.stale(now);
-                            if let Some(target) = chosen.as_deref() {
-                                gizmo_hold.begin(target);
-                            }
-                        }
-                        drag_edit = preview;
-                        selection.live_edits = next_edits;
-                        selection.required_edit = chosen.as_deref().map(str::to_owned);
-                        selection.pose_preview = preview;
-                        if !preview {
-                            gizmo_hold.end();
-                            owner = next_owner;
-                            simulation_reference = None;
-                            save_failed = None;
-                        }
-                        settings_pending = true;
-                        repaint = true;
-                        cancel = true;
-                    }
+                    drag_edit = true;
+                    together.queue_preview(
+                        chosen.as_deref().map(str::to_owned),
+                        action,
+                        chosen.as_deref().map(str::to_owned),
+                    );
+                    repaint = true;
+                    cancel = true;
+                }
+                Ok(Some(action)) => {
+                    together.clear_preview();
+                    drag_edit = false;
+                    gizmo_hold.end();
+                    simulation_reference = None;
+                    save_failed = None;
+                    together.send_action(
+                        chosen.as_deref().map(str::to_owned),
+                        action,
+                        chosen.as_deref().map(str::to_owned),
+                        None,
+                        None,
+                        None,
+                    );
+                    repaint = true;
+                    cancel = true;
                 }
                 Ok(None) => {
                     if drag_edit && !preview {
+                        together.clear_preview();
                         drag_edit = false;
                         gizmo_hold.end();
+                        simulation_reference = None;
+                        selection.live_edits = together.view.edits.clone();
+                        together.recycle_json(selection.overlaid_json.take());
+                        selection.pose_preview = false;
+                        settings_pending = true;
+                        repaint = true;
                     }
                 }
                 Err(error) => {
                     if drag_edit && !preview {
+                        together.clear_preview();
                         drag_edit = false;
                         gizmo_hold.end();
+                        simulation_reference = None;
                     }
                     camera_notice =
                         Some((error.message, now + Duration::from_millis(INFORMATION_MS)));
                 }
             }
+        }
+        if let Some(action) = change.superseded {
+            match action {
+                SupersededAction::MineAgain => together.send_reclaim(None, None),
+                SupersededAction::Dismiss => together.send_dismiss_superseded(None, None),
+            }
+            repaint = true;
         }
         let mut pending_key_action: Option<EditAction> = None;
         if change.key_toggle_corner
@@ -1872,7 +1885,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     spline: true,
                 });
             } else {
-                match edit::shot_camera_slot(&asked.scene, &scene.span.name, key_idx) {
+                match scene.camera_slots.resolve(&scene.span.name, key_idx) {
                     Ok(slot) => {
                         pending_key_action = Some(EditAction::CameraKey {
                             shot: scene.span.name.clone(),
@@ -1893,7 +1906,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 .as_ref()
                 .and_then(|p| p.keys.get(key_idx))
         {
-            match edit::shot_camera_slot(&asked.scene, &scene.span.name, key_idx) {
+            match scene.camera_slots.resolve(&scene.span.name, key_idx) {
                 Ok(slot) => {
                     let next_ease = match key.ease {
                         rendom_scene::Ease::Line | rendom_scene::Ease::Spline => {
@@ -1922,7 +1935,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         if let Some(req) = &change.object_edit
             && !drag_edit
         {
-            match resolve_object_edit(req, &scene, &asked.scene, &owner, chosen.as_deref()) {
+            match resolve_object_edit(req, &scene, chosen.as_deref()) {
                 Ok(resolved) => {
                     pending_key_action = resolved.action;
                     ui_next_choice = resolved.next_choice;
@@ -1945,56 +1958,16 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         if let Some(action) = ui_edit_action
             && !drag_edit
         {
-            match stage_edit(
-                &owner,
-                &confirmed_edits,
-                &asked.scene,
-                chosen.as_deref(),
-                action,
-            ) {
-                Ok((next, outcome)) => {
-                    owner = next;
-                    save_failed = None;
-                    match outcome {
-                        StepOutcome::OverlayChanged | StepOutcome::UndidCommitted { .. } => {
-                            if let Some(choice_override) = ui_next_choice {
-                                deferred_choice = Some(choice_override);
-                            }
-                            if let Some(msg) = ui_object_notice {
-                                camera_notice =
-                                    Some((msg, now + Duration::from_millis(INFORMATION_MS)));
-                            }
-                            selection.live_edits = owner.edits.clone();
-                            selection.required_edit = None;
-                            settings_pending = true;
-                            prefetch.stale(now);
-                            cancel = true;
-                            if let Some(candidate) = &mut candidate {
-                                candidate.stale = true;
-                            }
-                        }
-                        StepOutcome::Committed { notice, .. } => {
-                            confirmed_edits = owner.edits.clone();
-                            selection.live_edits = owner.edits.clone();
-                            selection.required_edit = None;
-                            settings_pending = true;
-                            camera_notice =
-                                Some((notice, now + Duration::from_millis(INFORMATION_MS)));
-                        }
-                        StepOutcome::Noop => {}
-                    }
-                    repaint = true;
-                }
-                Err(error) => {
-                    if matches!(action, EditAction::Save) {
-                        save_failed = Some(error.message);
-                    } else {
-                        camera_notice =
-                            Some((error.message, now + Duration::from_millis(INFORMATION_MS)));
-                    }
-                    repaint = true;
-                }
-            }
+            save_failed = None;
+            together.send_action(
+                chosen.as_deref().map(str::to_owned),
+                action.clone(),
+                None,
+                ui_object_notice,
+                ui_next_choice,
+                None,
+            );
+            repaint = true;
         }
         let mut visual_change = false;
         match change.camera {
@@ -2132,8 +2105,6 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     let resolved = resolve_object_edit(
                         obj_req,
                         &scene,
-                        &asked.scene,
-                        &owner,
                         next_chosen.as_deref(),
                     )?;
                     req_next_choice = resolved.next_choice;
@@ -2144,7 +2115,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         .key
                         .or(next_key)
                         .ok_or_else(|| edit::refused("Choose a camera key first"))?;
-                    let slot = edit::shot_camera_slot(&asked.scene, &scene.span.name, key_idx)?;
+                    let slot = scene.camera_slots.resolve(&scene.span.name, key_idx)?;
                     let aspect = scene.source.frame[0] as f32 / scene.source.frame[1].max(1) as f32;
                     Some(control::resolve_camera_key_edit(
                         ck,
@@ -2155,34 +2126,11 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 } else {
                     prepared.request.edit.clone()
                 };
-                let (next_owner, outcome) = if let Some(field) = &prepared.request.reclaim {
-                    let mut next = owner.clone();
-                    let changed = next.reclaim(&asked.scene, field.as_deref());
-                    (
-                        next,
-                        if changed {
-                            StepOutcome::OverlayChanged
-                        } else {
-                            StepOutcome::Noop
-                        },
-                    )
-                } else if let Some(action) = &effective_edit {
-                    stage_edit(
-                        &owner,
-                        &confirmed_edits,
-                        &asked.scene,
-                        next_chosen.as_deref(),
-                        action,
-                    )?
-                } else {
-                    (owner.clone(), StepOutcome::Noop)
-                };
                 Ok((
                     prepared,
                     next_chosen,
                     next_key,
-                    next_owner,
-                    outcome,
+                    effective_edit,
                     req_next_choice,
                     req_notice,
                 ))
@@ -2192,19 +2140,10 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     prepared,
                     next_chosen,
                     next_key,
-                    next_owner,
-                    outcome,
+                    effective_edit,
                     req_next_choice,
                     req_notice,
                 )) => {
-                    let edited = matches!(
-                        outcome,
-                        StepOutcome::OverlayChanged | StepOutcome::UndidCommitted { .. }
-                    );
-                    let saved_notice = match &outcome {
-                        StepOutcome::Committed { notice, .. } => Some(notice.clone()),
-                        _ => None,
-                    };
                     let Prepared {
                         request,
                         selected,
@@ -2217,6 +2156,10 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         view_changed,
                         ruler,
                     } = prepared;
+                    let async_together = request.reclaim.is_some()
+                        || request.dismiss_superseded.is_some()
+                        || request.apply_legacy
+                        || effective_edit.is_some();
                     if temporal
                         || settings
                         || request.camera.is_some()
@@ -2234,19 +2177,22 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     }
                     if request.choose.is_some() {
                         selected_key = None;
-                        if edited {
-                            deferred_choice = Some(req_next_choice.unwrap_or_else(|| next_chosen.clone()));
+                        if effective_edit.is_some() {
+                            deferred_choice =
+                                Some(req_next_choice.clone().unwrap_or_else(|| next_chosen.clone()));
                         } else {
                             chosen = next_chosen.clone();
                             mark = next_chosen.clone();
                             repaint = true;
                         }
-                    } else if edited && let Some(choice_override) = req_next_choice {
+                    } else if effective_edit.is_some()
+                        && let Some(choice_override) = req_next_choice.clone()
+                    {
                         selected_key = None;
                         deferred_choice = Some(choice_override);
                     }
-                    if let Some(msg) = req_notice {
-                        camera_notice = Some((msg, now + Duration::from_millis(INFORMATION_MS)));
+                    if let Some(msg) = req_notice.as_ref() {
+                        camera_notice = Some((msg.clone(), now + Duration::from_millis(INFORMATION_MS)));
                         repaint = true;
                     }
                     if let Some(show_path) = request.path {
@@ -2267,36 +2213,6 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     }
                     if let Some(part) = request.key_part {
                         input.set_key_part(part);
-                        repaint = true;
-                    }
-                    owner = next_owner;
-                    if edited {
-                        save_failed = None;
-                        selection.live_edits = owner.edits.clone();
-                        selection.required_edit = match request.edit {
-                            Some(
-                                EditAction::Move(_)
-                                | EditAction::Turn { .. }
-                                | EditAction::Size { .. },
-                            ) => next_chosen.as_deref().map(str::to_owned),
-                            _ => None,
-                        };
-                        settings_pending = true;
-                        prefetch.stale(now);
-                        cancel = true;
-                        repaint = true;
-                        if let Some(candidate) = &mut candidate {
-                            candidate.stale = true;
-                        }
-                    }
-                    if let Some(notice) = saved_notice {
-                        save_failed = None;
-                        confirmed_edits = owner.edits.clone();
-                        selection.live_edits = owner.edits.clone();
-                        selection.required_edit = None;
-                        settings_pending = true;
-                        camera_notice =
-                            Some((notice, now + Duration::from_millis(INFORMATION_MS)));
                         repaint = true;
                     }
                     if temporal && ruler.is_none() {
@@ -2347,14 +2263,52 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         });
                         repaint = true;
                     }
-                    if temporal
+                    if async_together {
+                        let cid = next_control_id;
+                        next_control_id += 1;
+                        pending_control.insert(
+                            cid,
+                            Reply {
+                                socket,
+                                frame: clock.is_paused().then(|| clock.current_frame()),
+                                camera: free.as_ref().map(FreeCamera::view),
+                                picture: request.picture,
+                                copy: request.copy_camera,
+                                view: selection.view,
+                            },
+                        );
+                        if let Some(field) = request.reclaim {
+                            together.send_reclaim(field, Some(cid));
+                        } else if let Some(field) = request.dismiss_superseded {
+                            together.send_dismiss_superseded(field, Some(cid));
+                        } else if request.apply_legacy {
+                            together.send_apply_legacy(Some(cid));
+                        } else if let Some(action) = effective_edit {
+                            let req_edit = match request.edit {
+                                Some(
+                                    EditAction::Move(_)
+                                    | EditAction::Turn { .. }
+                                    | EditAction::Size { .. },
+                                ) => next_chosen.as_deref().map(str::to_owned),
+                                _ => None,
+                            };
+                            together.send_action(
+                                next_chosen.as_deref().map(str::to_owned),
+                                action,
+                                req_edit,
+                                req_notice,
+                                req_next_choice,
+                                Some(cid),
+                            );
+                        }
+                        repaint = true;
+                    } else if temporal
                         || settings
                         || request.camera.is_some()
                         || request.focus.is_some()
                         || request.picture.is_some()
                         || request.copy_camera
                         || request.choose.is_some()
-                        || edited
                         || view_changed
                     {
                         replies.push(Reply {
@@ -2366,21 +2320,21 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             view: selection.view,
                         });
                     } else {
-                        control::reply(
-                            socket,
-                            Ok(tell_position(
-                                &clock,
-                                &displayed,
-                                &scene,
-                                mark.as_deref(),
-                                note.as_ref(),
-                                &input,
-                                &prefetch,
-                                chosen.as_deref(),
-                                selected_key,
-                                &owner,
-                            )),
+                        let mut state = tell_position(
+                            &clock,
+                            &displayed,
+                            &scene,
+                            mark.as_deref(),
+                            note.as_ref(),
+                            &input,
+                            &prefetch,
+                            chosen.as_deref(),
+                            selected_key,
+                            &together.view,
                         );
+                        state["max_loop_stall_ms"] = json!(stats.max_loop_stall_ms);
+                        state["recent_loop_stall_ms"] = json!(stats.recent_max_loop_stall_ms(now));
+                        control::reply(socket, Ok(state));
                     }
                 }
                 Err(error) => {
@@ -2448,23 +2402,175 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             }
         }
 
-        if last_poll.elapsed() >= SAVE_POLL {
-            last_poll = now;
-            let changed = files.changed();
-            if !changed.is_empty() {
-                cancel = true;
-                prefetch.stale(now);
-                repaint = true;
-                reload_names = changed.iter().map(|(path, _)| shown(path)).collect();
-                files = Files::for_film(&asked.scene, asked.time.as_deref(), &scene.shaders);
-                if let Ok(_arrived) = owner.sync_with_disk(&asked.scene) {
-                    selection.live_edits = owner.edits.clone();
-                    if let Some(msg) = owner.superseded_note() {
-                        camera_notice = Some((msg, now + Duration::from_millis(INFORMATION_MS)));
+        // Drain off-thread together/file-watch/save replies (< 0.01 ms on window thread).
+        for event in together.drain_events() {
+            match event {
+                TogetherEvent::PreviewReady {
+                    preview_edits,
+                    scene_json,
+                    required_edit,
+                    ..
+                } => {
+                    if drag_edit {
+                        selection.live_edits = preview_edits;
+                        together.recycle_json(selection.overlaid_json.replace(scene_json));
+                        selection.required_edit = required_edit;
+                        selection.pose_preview = true;
+                        settings_pending = true;
+                        repaint = true;
+                        cancel = true;
+                    } else {
+                        together.recycle_json(Some(scene_json));
                     }
                 }
-                if let Some(candidate) = &mut candidate {
-                    candidate.stale = true;
+                TogetherEvent::Updated {
+                    scene_json,
+                    reload,
+                    required_edit,
+                    notice,
+                    choice_override,
+                    control_id,
+                    ..
+                } => {
+                    save_failed = None;
+                    if let Some(msg) = notice {
+                        camera_notice = Some((msg, now + Duration::from_millis(INFORMATION_MS)));
+                    }
+                    if reload {
+                        if let Some(choice) = choice_override {
+                            deferred_choice = Some(choice);
+                        }
+                        selection.live_edits = together.view.edits.clone();
+                        together.recycle_json(selection.overlaid_json.replace(scene_json));
+                        selection.required_edit = required_edit;
+                        selection.pose_preview = false;
+                        settings_pending = true;
+                        prefetch.stale(now);
+                        cancel = true;
+                        if let Some(candidate) = &mut candidate {
+                            candidate.stale = true;
+                        }
+                        if let Some(cid) = control_id
+                            && let Some(reply) = pending_control.remove(&cid)
+                        {
+                            replies.push(reply);
+                        }
+                    } else {
+                        together.recycle_json(Some(scene_json));
+                        if let Some(cid) = control_id
+                            && let Some(reply) = pending_control.remove(&cid)
+                        {
+                            let mut answer = tell_position(
+                                &clock,
+                                &displayed,
+                                &scene,
+                                mark.as_deref(),
+                                note.as_ref(),
+                                &input,
+                                &prefetch,
+                                chosen.as_deref(),
+                                selected_key,
+                                &together.view,
+                            );
+                            answer["max_loop_stall_ms"] = json!(stats.max_loop_stall_ms);
+                            control::reply(reply.socket, Ok(answer));
+                        }
+                    }
+                    repaint = true;
+                }
+                TogetherEvent::Saved {
+                    rev,
+                    noop,
+                    notice,
+                    control_id,
+                    ..
+                } => {
+                    save_failed = None;
+                    confirmed_edits = together.view.edits.clone();
+                    selection.live_edits = together.view.edits.clone();
+                    selection.required_edit = None;
+                    camera_notice =
+                        Some((notice.clone(), now + Duration::from_millis(INFORMATION_MS)));
+                    if let Some(cid) = control_id
+                        && let Some(reply) = pending_control.remove(&cid)
+                    {
+                        let mut answer = tell_position(
+                            &clock,
+                            &displayed,
+                            &scene,
+                            mark.as_deref(),
+                            note.as_ref(),
+                            &input,
+                            &prefetch,
+                            chosen.as_deref(),
+                            selected_key,
+                            &together.view,
+                        );
+                        answer["saved"] = json!({
+                            "rev": rev,
+                            "noop": noop,
+                            "author": together.view.author,
+                            "message": notice,
+                        });
+                        answer["max_loop_stall_ms"] = json!(stats.max_loop_stall_ms);
+                        control::reply(reply.socket, Ok(answer));
+                    }
+                    repaint = true;
+                }
+                TogetherEvent::StateOnly { control_id, .. } => {
+                    if let Some(cid) = control_id
+                        && let Some(reply) = pending_control.remove(&cid)
+                    {
+                        let mut answer = tell_position(
+                            &clock,
+                            &displayed,
+                            &scene,
+                            mark.as_deref(),
+                            note.as_ref(),
+                            &input,
+                            &prefetch,
+                            chosen.as_deref(),
+                            selected_key,
+                            &together.view,
+                        );
+                        answer["max_loop_stall_ms"] = json!(stats.max_loop_stall_ms);
+                        control::reply(reply.socket, Ok(answer));
+                    }
+                    repaint = true;
+                }
+                TogetherEvent::ExternalReload {
+                    scene_json,
+                    changed_files,
+                    ..
+                } => {
+                    cancel = true;
+                    prefetch.stale(now);
+                    repaint = true;
+                    reload_names = changed_files;
+                    selection.live_edits = together.view.edits.clone();
+                    together.recycle_json(std::mem::replace(&mut selection.overlaid_json, scene_json));
+                    if let Some(candidate) = &mut candidate {
+                        candidate.stale = true;
+                    }
+                }
+                TogetherEvent::Failed {
+                    is_save,
+                    error,
+                    control_id,
+                    ..
+                } => {
+                    if is_save {
+                        save_failed = Some(error.message.clone());
+                    } else {
+                        camera_notice =
+                            Some((error.message.clone(), now + Duration::from_millis(INFORMATION_MS)));
+                    }
+                    if let Some(cid) = control_id
+                        && let Some(reply) = pending_control.remove(&cid)
+                    {
+                        control::reply(reply.socket, Err(error));
+                    }
+                    repaint = true;
                 }
             }
         }
@@ -2481,10 +2587,12 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         Ok(opened) => {
                             stats.reloads += u64::from(!opening.changed.is_empty());
                             status = None;
-                            scene = opened.scene;
+                            let old_scene = std::mem::replace(&mut scene, opened.scene);
                             let edited = opening.edits.steps != confirmed_edits.steps;
-                            if !opening.pose_preview && opening.edits.steps == owner.edits.steps {
-                                confirmed_edits = owner.edits.clone();
+                            if !opening.pose_preview
+                                && opening.edits.steps == together.view.edits.steps
+                            {
+                                confirmed_edits = together.view.edits.clone();
                                 selection.required_edit = None;
                                 if let Some(name) = deferred_choice.take() {
                                     chosen = name.clone();
@@ -2501,8 +2609,11 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                     now,
                                 );
                             }
-                            files.follow_shaders(&scene.shaders);
-                            worker = opening.worker;
+                            together.follow_shaders(scene.shaders.clone());
+                            let old_worker = std::mem::replace(&mut worker, opening.worker);
+                            let _ = std::thread::Builder::new()
+                                .name("play drop old scene".into())
+                                .spawn(move || drop((old_scene, old_worker)));
                             pending = None;
                             clock.update_span(
                                 scene.span.start_frame,
@@ -2550,11 +2661,11 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         }
                         Err(error) => {
                             let preview = opening.pose_preview;
-                            let edited = owner.edits.steps != confirmed_edits.steps;
+                            let edited = together.view.edits.steps != confirmed_edits.steps;
                             if !preview && edited && opening.changed.is_empty() {
                                 deferred_choice = None;
-                                owner.edits = confirmed_edits.clone();
-                                selection.live_edits = owner.edits.clone();
+                                selection.live_edits = confirmed_edits.clone();
+                                together.recycle_json(selection.overlaid_json.take());
                                 selection.required_edit = None;
                                 if scene.pose_preview {
                                     settings_pending = true;
@@ -2759,8 +2870,11 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             || save_failed.is_some()
             || port_note.is_some()
             || scene.missing_edits.is_some();
-        let pinned =
-            has_error || free.is_some() || owner.dirty() || drag_edit || selected_key.is_some();
+        let pinned = has_error
+            || free.is_some()
+            || together.view.dirty
+            || drag_edit
+            || selected_key.is_some();
         if repaint
             || displayed.status.as_deref() != line
             || displayed.size != window::client_size(&window)
@@ -2779,8 +2893,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 &selection,
                 chosen.as_deref(),
                 selected_key,
-                owner.dirty(),
-                owner.can_undo(),
+                together.view.dirty,
+                together.view.can_undo,
+                superseded_bar_label(&together.view.superseded).as_deref(),
                 free_badge.as_deref(),
                 mark.as_deref(),
                 line,
@@ -2788,8 +2903,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 has_error,
                 now,
             )?;
+        } else {
+            native.show(hwnd, &displayed.layers)?;
         }
-        native.show(hwnd, &displayed.layers)?;
         if pending.is_none() && stats.presented != 0 {
             let picture_job = |frame, samples| Job {
                 frame,
@@ -2955,8 +3071,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     &prefetch,
                     chosen.as_deref(),
                     selected_key,
-                    &owner,
+                    &together.view,
                 );
+                answer["max_loop_stall_ms"] = json!(stats.max_loop_stall_ms);
                 let result = (|| {
                     if reply.copy {
                         let (path, key) = copy_camera(&window, &scene, &displayed)?;
@@ -2981,6 +3098,10 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 }
             }
             replies = retained;
+        }
+        let iter_ms = loop_began.elapsed().as_secs_f64() * 1000.0;
+        if stats.presented > 0 {
+            stats.record_loop_stall(Instant::now(), iter_ms);
         }
         std::thread::sleep(WAIT_STEP);
     }
@@ -3014,6 +3135,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         "first_frame_ms": stats.first_frame_ms, "avg_draw_ms": stats.draw_ms / frames,
         "avg_gpu_ms": stats.gpu_ms / frames, "avg_present_ms": stats.present_ms / stats.presented.max(1) as f64,
         "max_present_gap_ms": stats.max_present_gap_ms,
+        "max_loop_stall_ms": stats.max_loop_stall_ms,
         "cache": cache_state, "cache_hits": cache_hits, "thumbnail_draw_ms": thumb_ms, "hover_to_exact_ms": hover_ms,
         "reloads": stats.reloads, "reload_errors": stats.reload_errors,
         "card": {"name": card_info.name, "driver": card_info.driver},
