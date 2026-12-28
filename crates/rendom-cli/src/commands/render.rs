@@ -904,7 +904,7 @@ fn tell_fast_limits(data: &mut Value, scene: &rendom_scene::Scene, quality: &Qua
     let mut limits: Vec<String> = limits.into_iter().map(str::to_owned).collect();
     if !fields.is_empty() {
         limits.push(format!(
-            "Fast omits the camera view of these distance fields. {}",
+            "Fast DOES NOT DRAW these distance fields, they are missing in the picture. Bake each once with `rendom bake form NAME`. {}",
             fields.join(", ")
         ));
     }

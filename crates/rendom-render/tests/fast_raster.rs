@@ -138,6 +138,47 @@ fn foggy_edges_use_their_own_pixel_in_every_draw() {
     GPU.check().unwrap();
 }
 
+/// Grains ask for shadows while a thing that casts none moves: its ray structure is never built in fast.
+#[test]
+fn grains_are_lit_beside_a_moving_thing_that_casts_no_shadow() {
+    let folder = tempfile::tempdir().unwrap();
+    let scene = |casts: bool| {
+        json!({
+            "schema": "rendom.scene/1", "name": "unlit", "frame": [16, 9], "seed": 7,
+            "objects": [
+                {"name": "floor", "class": "free", "at": [0, 0, -0.15], "size": [20, 20, 0.3], "look": "stone"},
+                {"name": "ghost", "class": "free", "at": [0.8, 0, 1], "size": [0.4, 0.4, 0.4], "look": "stone", "casts": casts},
+                {"name": "grains", "class": "free", "at": [0, 0, 1], "size": [2, 2, 2], "look": "dust",
+                 "build": {"kind": "points", "table": {
+                    "id": {"u32": [0, 1]}, "rest_place": {"vec3": [[0, 0, 0], [0.3, 0, 0.2]]},
+                    "air_place": {"vec3": [[0, 0, 0], [0.3, 0, 0.2]]}, "rest_radius": {"f32": [0.02, 0.02]}
+                 }}}
+            ],
+            "looks": {
+                "stone": {"kind": "material.plain", "values": {"colour": [0.3, 0.3, 0.3]}},
+                "dust": {"kind": "material.dust", "values": {"glow": 1.5, "size": 1.2}},
+                "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "strength": 2.2}},
+                "sky": {"kind": "light.sky", "values": {"low": [0.2, 0.25, 0.3], "high": [0.1, 0.15, 0.25]}}
+            },
+            "tracks": {"ghost.x": [{"at": 0, "value": 0.8}, {"at": 1, "value": 1.2}]},
+            "shots": [{"name": "main", "from": 0, "to": 1, "camera": [
+                {"at": 0, "pos": [0, -6, 1.5], "target": [0, 0, 1], "vfov": 35}
+            ]}]
+        })
+        .to_string()
+    };
+    let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+    for casts in [true, false] {
+        let scene = Scene::read("scene.json", &scene(casts)).unwrap();
+        let film = Film { scene: &scene, time: &time, folder: folder.path() };
+        let quality = Quality::named(Quality::FAST).unwrap().for_frame(scene.frame);
+        let mut renderer = Renderer::new(&GPU, film, &quality).unwrap();
+        let started = renderer.start(6).unwrap();
+        renderer.finish(started).unwrap();
+    }
+    GPU.check().unwrap();
+}
+
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
     sorted[idx.min(sorted.len() - 1)]
