@@ -249,6 +249,90 @@ bool coversCenter(float3 uvt)
 }
 #endif
 
+#if WIRE_VIEW
+#include "raster_camera.slang"
+#include "raster_faces.slang"
+RWStructuredBuffer<float> wire_coverage;
+
+// In homogeneous pixel coordinates each triangle side is a line, including
+// the sides of triangles that cross the near plane.
+float3 wire_project(float3 point)
+{
+    float3 relative = point - cam.eye;
+    float depth = dot(relative, cam.forward);
+    float x = (dot(relative, cam.right) - cam.shift_x * depth) * cam.inv_half_x;
+    float y = -(dot(relative, cam.up) - cam.shift_y * depth) * cam.inv_half_y;
+    return float3((float2(x, y) + depth) * (0.5 * float2(frame.size)), depth);
+}
+
+float edge_distance(float3 a, float3 b, float2 sample_at)
+{
+    float3 line = cross(a, b);
+    return abs(dot(line, float3(sample_at, 1.0))) / max(length(line.xy), 1e-8);
+}
+
+float wire_at(uint2 vis, float2 sample_at)
+{
+    if (vis.x == EMPTY_VIS) return 0.0;
+    uint kind = vis.x >> 28u;
+    uint row = vis.x & 0x0fffffffu;
+    float3 a, b, c;
+    if (kind == KIND_PLANE)
+    {
+        PlaneRest p = planes[row];
+        uint first = 3u * vis.y;
+        a = p.middle + rotate(p.turn, float3(QUAD_UV[first] * p.size.xy, 0.5 * p.size.z));
+        b = p.middle + rotate(p.turn, float3(QUAD_UV[first + 1u] * p.size.xy, 0.5 * p.size.z));
+        c = p.middle + rotate(p.turn, float3(QUAD_UV[first + 2u] * p.size.xy, 0.5 * p.size.z));
+    }
+    else
+    {
+        PieceRest r = rest[row];
+        PieceNow n = now[row];
+        float3 middle = pieceMiddle(r, n);
+        float3 half_size = 0.5 * n.size;
+#if MESHES
+        if (kind == KIND_MESH || kind == KIND_MESH_LOD)
+        {
+            MeshTriangle triangle = receiverTriangle(vis, meshOf(row), half_size);
+            a = middle + rotate(n.turn, triangle.p0);
+            b = middle + rotate(n.turn, triangle.p1);
+            c = middle + rotate(n.turn, triangle.p2);
+        }
+        else
+#endif
+        {
+            float3 points[3];
+            [unroll]
+            for (uint i = 0u; i < 3u; ++i)
+            {
+                uint corner = BOX_CORNERS[3u * vis.y + i];
+                float3 sign = select((corner & uint3(1u, 2u, 4u)) != 0u, float3(1.0), float3(-1.0));
+                points[i] = middle + rotate(n.turn, half_size * sign);
+            }
+            a = points[0]; b = points[1]; c = points[2];
+        }
+    }
+
+    a = wire_project(a);
+    b = wire_project(b);
+    c = wire_project(c);
+    float d = min(edge_distance(a, b, sample_at),
+                  min(edge_distance(b, c, sample_at), edge_distance(c, a, sample_at)));
+    // Projected altitudes suppress subpixel triangles, further away first.
+    float extent = 1.0;
+    if (min(a.z, min(b.z, c.z)) > cam.z_near)
+    {
+        float h = min(edge_distance(a, b, c.xy / c.z),
+                      min(edge_distance(b, c, a.xy / a.z), edge_distance(c, a, b.xy / b.z)));
+        extent = smoothstep(0.9, 4.0, h);
+    }
+    float depth = max(cam.z_near, (a.z + b.z + c.z) / 3.0);
+    float distance_fade = rcp(1.0 + depth * 0.035);
+    return (1.0 - smoothstep(0.15, 0.85, d)) * extent * distance_fade;
+}
+#endif
+
 // Reconstructs exact Hit (and optional skin uint2 + material family) from one visibility sample.
 void reconstruct(uint2 vis, inout Ray ray, uint2 pixel, bool at_center, uint2 samples[4],
     out Hit hit, out uint2 skin_out, out uint family_out, out uint face_normal)
@@ -523,6 +607,14 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 g
             s[i] = vis_ms.Load(int2(id.xy), int(i));
             k[i] = sampleKey(s[i]);
         }
+
+#if WIRE_VIEW
+        float wire = 0.0;
+        [unroll]
+        for (uint i = 0u; i < 4u; ++i)
+            wire += wire_at(s[i], float2(id.xy) + MSAA4[i]);
+        wire_coverage[at] = 0.25 * wire;
+#endif
 
         // Group the 4 MSAA samples into 1..4 unique surface buckets.
         uint rep[4];

@@ -5,9 +5,7 @@
 //! materials (`material.film`, `looks.<name>.values`, `material.plain/slate/honey/rock/water/pane/metal/screen/mesh`),
 //! hardware RT shadows, light spill/bounce, sky, `air.fog`, and 3-ring bloom at >= 100 fps (1080p).
 
-mod views;
-
-use crate::View;
+use crate::{View, views::Views};
 use crate::cache::{Cache, CacheStats};
 use crate::error::{of_card, of_image};
 use crate::frame::{Drawn, Layers, outside, pack};
@@ -302,7 +300,9 @@ pub(crate) struct Fast<'a> {
     /// Cached `FrameState` updated in place per frame to avoid re-cloning constant tracks on every frame.
     cached_state: Option<FrameState>,
     view: View,
-    views: Option<views::Views>,
+    views: Option<Views>,
+    wire_resolve: Option<Kernel>,
+    light_shade: Option<[Kernel; 2]>,
 }
 
 enum FastOutput {
@@ -460,20 +460,10 @@ impl<'a> Fast<'a> {
         // Prepare all compute shaders for parallel compilation.
         let has_meshes = geometry.has_meshes();
         let has_skins = has_meshes && asks_for_skins(scene);
-        let has_patterns = geometry.has_mesh_patterns();
         let has_lod_meshlets = geometry.has_lod_meshlets();
         let has_lod_parts = geometry.has_lod_parts();
-        let copy_bits = scene.copy_bits();
 
-        let mut resolve_src = with_library(shaders.engine("fast/resolve_hits.slang"))
-            .define("MESHES", u32::from(has_meshes))
-            .define("SKINS", u32::from(has_skins))
-            .define("PATTERNS", u32::from(has_patterns))
-            .define("LOD_MESHLETS", u32::from(has_lod_meshlets))
-            .define("LOD_PARTS", u32::from(has_lod_parts));
-        if copy_bits != 0 {
-            resolve_src = resolve_src.define("COPY_BITS", copy_bits);
-        }
+        let resolve_src = resolve_source(&shaders, film, &geometry, has_skins);
 
         let surf_template = shaders
             .engine("fast/surface_fast.slang")
@@ -484,14 +474,7 @@ impl<'a> Fast<'a> {
         let cold_columns = look.fast_cold_fog();
         let water_reflection = surf_specs.iter().any(|spec| spec.pass == "surface.water");
         let surface_bounce = look.fast_surface_bounce();
-        let shade_template = shaders
-            .engine("fast/shade.slang")
-            .define("MESHES", u32::from(has_meshes))
-            .define("SKINS", u32::from(has_skins))
-            .define("KEY_SHAFT_GRID", u32::from(key_shafts))
-            .define("COLD_COLUMNS", u32::from(cold_columns))
-            .define("WATER_REFLECTION", u32::from(water_reflection))
-            .define("SURFACE_BOUNCE", u32::from(surface_bounce));
+        let shade_template = shade_source(&shaders, &look, has_meshes, has_skins, water_reflection);
         let shade_srcs = look.fast_shade_sources(shade_template)?;
         let comp_base = with_library(shaders.engine("fast/composite.slang"));
         let mut comp_src = comp_base
@@ -646,22 +629,55 @@ impl<'a> Fast<'a> {
             cached_state: None,
             view: View::Film,
             views: None,
+            wire_resolve: None,
+            light_shade: None,
         })
     }
 
     pub(crate) fn set_view(&mut self, view: View) -> Result<(), Error> {
+        if view != View::Film {
+            let objects = self.film.scene.objects.iter().chain(self.film.scene.models.values().flatten());
+            if let Some(object) = objects.into_iter().find(|object| {
+                matches!(object.build, rendom_scene::Build::Field { .. } | rendom_scene::Build::Letters { .. })
+                    || !object.shapes().1.is_empty()
+            }) {
+                return Err(Error::new(
+                    rendom_core::Failure::Refused,
+                    "render.view_requires_baked_field",
+                    format!("Fast cannot show the {view} view with the unbaked form {}", object.name),
+                    format!("use --quality draft for Clay or Depth, or convert the form with rendom bake form {}", object.name),
+                ));
+            }
+        }
+        let gpu = self.pack_out.gpu();
         match view {
             View::Film => {}
-            View::Clay | View::Depth | View::Normals => {
+            View::Clay | View::Depth | View::Normals | View::Wire => {
                 if self.views.is_none() {
-                    self.views = Some(views::Views::new(
-                        self.pack_out.gpu(),
-                        self.film,
-                        &self.world,
-                    )?);
+                    self.views = Some(Views::new(gpu, self.film, &self.world, true)?);
+                }
+                if view == View::Wire && self.wire_resolve.is_none() {
+                    let mut shaders = Shaders::new(gpu, self.film.folder);
+                    let source = resolve_source(&shaders, self.film, &self.geometry, self.has_skins)
+                        .define("WIRE_VIEW", 1);
+                    self.wire_resolve = Some(shaders.kernel(&source)?);
                 }
             }
-            View::Wire | View::Light => return Err(view.unavailable()),
+            View::Light => {
+                if self.light_shade.is_none() {
+                    let mut shaders = Shaders::new(gpu, self.film.folder);
+                    let source = shade_source(
+                        &shaders, &self.look, self.geometry.has_meshes(),
+                        self.has_skins, self.water_reflection,
+                    ).define("LIGHT_VIEW", 1);
+                    let sources = self.look.fast_shade_sources(source)?;
+                    let mut kernels = shaders.kernels_of(&sources)?.into_iter();
+                    self.light_shade = Some([
+                        kernels.next().expect("light view primary"),
+                        kernels.next().expect("light view edge"),
+                    ]);
+                }
+            }
         }
         self.view = view;
         Ok(())
@@ -1301,7 +1317,8 @@ impl<'a> Fast<'a> {
             PictureOut::Rgba8 => true,
             PictureOut::Default => self.picture_only || self.quality.file == FileFormat::Png8Fast,
         };
-        let diagnostic = self.view != View::Film;
+        let diagnostic = matches!(self.view, View::Clay | View::Wire | View::Depth | View::Normals);
+        let wire = (self.view == View::Wire).then(|| passes.temp_buffer("wire coverage", 4 * pixels));
         let write_layers = out_mode == PictureOut::Default && (diagnostic || !use_u8);
         let tiles_x = size[0].div_ceil(8);
         let tiles_y = size[1].div_ceil(8);
@@ -1338,7 +1355,12 @@ impl<'a> Fast<'a> {
             tiles_x,
             _pad: 0,
         };
-        let mut res = Bind::new(&mut passes, "resolve hits", &self.resolve_hits)
+        let resolve = if wire.is_some() {
+            self.wire_resolve.as_ref().expect("wire view kernel initialized")
+        } else {
+            &self.resolve_hits
+        };
+        let mut res = Bind::new(&mut passes, "resolve hits", resolve)
             .constants("frame", &stage.frame)
             .constants("rparams", &rparams)
             .read("vis_ms", vis_ms)
@@ -1389,6 +1411,9 @@ impl<'a> Fast<'a> {
                 res = res.read(name, buf);
             }
         }
+        if let Some(wire) = wire {
+            res = res.constants("cam", &cam).write("wire_coverage", wire);
+        }
         res.threads(size);
 
         // 3. Tile-masked primary surface passes + compact edge surface passes.
@@ -1423,9 +1448,12 @@ impl<'a> Fast<'a> {
                 size,
                 cam.eye,
                 cam.forward,
-                [hits, edge_hits],
-                [shown, edge_shown],
-                msaa_meta,
+                crate::views::Samples {
+                    hits,
+                    edges: Some(crate::views::Edges { hits: edge_hits, msaa: msaa_meta }),
+                    normals: (self.view == View::Normals).then_some([shown, edge_shown]),
+                    wire,
+                },
                 write_layers,
             );
             let asked = self.geometry.end(&mut passes);
@@ -1589,6 +1617,11 @@ impl<'a> Fast<'a> {
         } else {
             stage.named
         };
+        let shade_kernels = if self.view == View::Light {
+            self.light_shade.as_ref().expect("light view kernels initialized")
+        } else {
+            &self.shade
+        };
         let shade_passes = [
             ("fast shade", hits, rays, shown, skins, primary_light, size),
             (
@@ -1608,7 +1641,7 @@ impl<'a> Fast<'a> {
                 edge_mode: i as u32,
                 ..sparams_primary
             };
-            let mut shade = Bind::new(&mut passes, name, &self.shade[i])
+            let mut shade = Bind::new(&mut passes, name, &shade_kernels[i])
                 .constants("frame", &stage.frame)
                 .fog_wind(stage.fog_wind)
                 .constants("sparams", &params)
@@ -1851,4 +1884,27 @@ impl<'a> Fast<'a> {
         out.extend_from_slice(&bytes[..used]);
         Ok(done.report)
     }
+}
+
+fn resolve_source(shaders: &Shaders, film: Film<'_>, geometry: &Geometry, skins: bool) -> ShaderSource {
+    let source = with_library(shaders.engine("fast/resolve_hits.slang"))
+        .define("MESHES", u32::from(geometry.has_meshes()))
+        .define("SKINS", u32::from(skins))
+        .define("PATTERNS", u32::from(geometry.has_mesh_patterns()))
+        .define("LOD_MESHLETS", u32::from(geometry.has_lod_meshlets()))
+        .define("LOD_PARTS", u32::from(geometry.has_lod_parts()));
+    let copy_bits = film.scene.copy_bits();
+    if copy_bits == 0 { source } else { source.define("COPY_BITS", copy_bits) }
+}
+
+fn shade_source(
+    shaders: &Shaders, look: &Look<'_>, meshes: bool, skins: bool, water: bool,
+) -> ShaderSource {
+    shaders.engine("fast/shade.slang")
+        .define("MESHES", u32::from(meshes))
+        .define("SKINS", u32::from(skins))
+        .define("KEY_SHAFT_GRID", u32::from(look.fast_key_shafts()))
+        .define("COLD_COLUMNS", u32::from(look.fast_cold_fog()))
+        .define("WATER_REFLECTION", u32::from(water))
+        .define("SURFACE_BOUNCE", u32::from(look.fast_surface_bounce()))
 }

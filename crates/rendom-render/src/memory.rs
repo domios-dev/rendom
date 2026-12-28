@@ -72,8 +72,8 @@ pub(crate) struct Plan {
     pub done: Remembered,
 }
 
-/// Belongs to a frame under way.
-#[derive(Clone, Copy)]
+/// Belongs to a frame under way. The default has no dependencies on earlier frames.
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Taken {
     age: u64,
     read: bool,

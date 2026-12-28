@@ -578,6 +578,12 @@ void main(uint3 id : SV_DispatchThreadID)
     }
 
     Shown s = shown[at];
+#if LIGHT_VIEW
+    // Keep the receiver's relief and the film's light transport; display it on matte grey.
+    s.surface = { float3(0.18), 1.0, s.surface.normal, 0.0, float3(0.0), 0.0, 0.0 };
+    h.colour = float3(1.0);
+    s.is_lamp = 0u;
+#endif
     Skin k = skin_of(s);
     float3 view = -ray.way;
     float dim_scale = 1.0 - float(s.is_lamp >> DIM_AT) / 255.0;

@@ -11,6 +11,8 @@ use crate::points::{self, Drawing, Points};
 use crate::quality::Quality;
 use crate::shaders::{Cost, Shaders};
 use crate::values::{COPY_ROWS, Values, buffer_name};
+use crate::views::{Samples, Views};
+use crate::View;
 use rendom_core::math::Vec3;
 use rendom_core::time::sample_tick;
 use rendom_core::{Digest, Error, Failure, FilmTime, PieceNow, Tick};
@@ -71,6 +73,8 @@ pub(crate) struct Full<'a> {
     pack_out: PackOutput,
     /// Resident cache counters recorded when opening this renderer.
     open_stats: CacheStats,
+    view: View,
+    views: Option<Views>,
 }
 
 /// A frame the card is working on.
@@ -191,6 +195,8 @@ impl<'a> Full<'a> {
             share_closed: true,
             picture_only: false,
             pack_out: PackOutput::new(gpu),
+            view: View::Film,
+            views: None,
             open_stats,
         })
     }
@@ -275,6 +281,78 @@ impl<'a> Full<'a> {
         self.baker.bytes()
     }
 
+    pub(crate) fn set_view(&mut self, view: View) -> Result<(), Error> {
+        match view {
+            View::Film => {}
+            View::Clay | View::Depth => {
+                if self.views.is_none() {
+                    self.views = Some(Views::new(self.pack_out.gpu(), self.film, &self.world, false)?);
+                }
+            }
+            _ => return Err(view.unavailable()),
+        }
+        self.view = view;
+        Ok(())
+    }
+
+    fn begin_view(&mut self, frame: u32, open: Tick, state: &FrameState) -> Result<FullStarted, Error> {
+        let size = self.quality.size;
+        let moment = Moment {
+            film: self.film,
+            state,
+            tick: card_tick(open)?,
+            frame,
+            sample: 0,
+            size,
+        };
+        let mut passes = Passes::new(format!("view frame {frame}"));
+        let rest = passes.buffer(&self.world.rest);
+        self.parts.geometry.begin(&mut passes, self.film, open, open)?;
+        self.prepare(&mut passes, rest, &moment)?;
+        let views = self.views.as_ref().expect("ray view kernels initialized");
+        let rays = views.camera_rays(&mut passes, &moment);
+        let hits = self.parts.geometry.trace(&mut passes, rays, &moment, false);
+        let camera = moment.camera();
+        let (picture, colour) = views.record(
+            &mut passes,
+            self.view,
+            size,
+            camera.pos,
+            camera.axes()[1],
+            Samples {
+                hits,
+                edges: None,
+                normals: None,
+                wire: None,
+            },
+            !self.picture_only,
+        );
+        let (ids, depth) = if self.picture_only {
+            (None, None)
+        } else {
+            let (ids, depth) = self.layers(&mut passes, hits, &moment);
+            (Some(ids), Some(depth))
+        };
+        let colour = (!self.picture_only).then(|| passes.read_back(colour));
+        let asked = self.parts.geometry.end(&mut passes);
+        let picture = self.pack_out.emit(&mut passes, picture, size)?;
+        let mut metadata = FrameMetadata::new(frame);
+        metadata.tick = Some(open.0);
+        metadata.frame_rate = Some(self.film.time.rate.parts());
+        metadata.seed = Some(self.film.scene.seed);
+        metadata.samples = Some(1);
+        metadata.shot = Some(state.shot.to_string());
+        Ok(FullStarted {
+            frame: self.runner.start(passes).map_err(of_card)?,
+            layers: Layers { picture, colour, ids, depth },
+            metadata,
+            asked,
+            remembered: Remembered::default(),
+            taken: Taken::default(),
+            focus_off: None,
+        })
+    }
+
     /// Hands a frame to the card and returns. The next one may be started before this one is
     /// finished.
     pub fn start(&mut self, frame: u32) -> Result<FullStarted, Error> {
@@ -300,6 +378,9 @@ impl<'a> Full<'a> {
             return Err(outside(frame, open, time));
         }
         let first = state_at(scene, &time.strikes, open)?;
+        if self.view != View::Film {
+            return self.begin_view(frame, open, &first);
+        }
         // A cut closes the shutter, so that no frame holds two cameras.
         let length = time.rate.shutter(i64::from(frame), first.shutter);
         let length = length.min(first.shot_end - open).max(Tick(0));

@@ -25,6 +25,37 @@ static GPU: LazyLock<Device> = LazyLock::new(|| {
 });
 
 #[test]
+fn views_switch_on_one_open_fast_renderer() {
+    use rendom_render::{PictureOut, View};
+
+    let fixture = common::film::film();
+    let folder = fixture.folder();
+    let scene = Scene::read("scene.json", &fixture.scene.to_string()).unwrap();
+    let time = FilmTime::read("time.json", &fixture.time.to_string()).unwrap();
+    let film = Film { scene: &scene, time: &time, folder: folder.path() };
+    let quality = Quality { size: [180, 320], ..Quality::named(Quality::FAST).unwrap() };
+    let mut renderer = Renderer::new(&GPU, film, &quality).unwrap();
+    renderer.set_picture_out(PictureOut::Rgba8).unwrap();
+
+    let mut draw = |view| {
+        renderer.set_view(view).unwrap();
+        let started = renderer.start(0).unwrap();
+        let mut pixels = Vec::new();
+        renderer.finish_rgba8(started, &mut pixels).unwrap();
+        pixels
+    };
+    let film = draw(View::Film);
+    for view in View::ALL.into_iter().skip(1) {
+        let pixels = draw(view);
+        assert!(pixels != film, "{view} used film pixels");
+        assert!(pixels == draw(view), "{view} changed on the same frame");
+    }
+    assert!(film == draw(View::Film), "switching back changed the film picture");
+    assert_eq!("unknown".parse::<View>().unwrap_err().code, "render.view_unknown");
+    GPU.check().unwrap();
+}
+
+#[test]
 fn fast_raster_zero_validation_errors_and_matches_full_ids() {
     let film = common::film::film();
     let folder = film.folder();

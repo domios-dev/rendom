@@ -88,6 +88,7 @@ impl<'a> Renderer<'a> {
     pub fn set_view(&mut self, view: View) -> Result<(), Error> {
         match &mut self.0 {
             Own::Fast(own) => own.set_view(view),
+            Own::Full(own) => own.set_view(view),
             _ if view == View::Film => Ok(()),
             _ => Err(view.unavailable()),
         }

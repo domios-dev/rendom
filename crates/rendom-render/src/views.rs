@@ -1,9 +1,8 @@
-use super::Bind;
 use crate::View;
-use crate::parts::{Film, World};
+use crate::parts::{Film, Moment, World};
 use crate::shaders::Shaders;
-use rendom_core::Error;
 use rendom_core::math::Vec3;
+use rendom_core::{Error, Ray};
 use rendom_gpu::{Device, Kernel};
 use rendom_graph::{BufferId, Graph as Passes};
 use rendom_look::with_library;
@@ -20,34 +19,102 @@ struct Params {
     far: f32,
 }
 
-pub(super) struct Views {
+pub(crate) struct Samples {
+    pub hits: BufferId,
+    pub edges: Option<Edges>,
+    pub normals: Option<[BufferId; 2]>,
+    pub wire: Option<BufferId>,
+}
+
+pub(crate) struct Edges {
+    pub hits: BufferId,
+    pub msaa: BufferId,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+struct RayParams {
+    eye: Vec3,
+    sample: u32,
+    right: Vec3,
+    unused: u32,
+    middle: Vec3,
+    farthest: f32,
+    up: Vec3,
+    unused2: u32,
+    size: [u32; 2],
+}
+
+pub(crate) struct Views {
     kernel: Kernel,
+    rays: Option<Kernel>,
     depth_range: [f32; 2],
 }
 
 impl Views {
-    pub(super) fn new(gpu: &Device, film: Film<'_>, world: &World) -> Result<Self, Error> {
+    pub(crate) fn new(
+        gpu: &Device,
+        film: Film<'_>,
+        world: &World,
+        raster: bool,
+    ) -> Result<Self, Error> {
         let mut shaders = Shaders::with_cache(gpu, film.folder, None);
-        let source = with_library(shaders.engine("fast/views.slang"));
+        let source =
+            with_library(shaders.engine("views.slang")).define("RASTER_VIEW", u32::from(raster));
         let kernel = shaders.kernel(&source)?;
         let depth_range = depth_range(film, world);
+        let rays = if raster {
+            None
+        } else {
+            let source = shaders
+                .engine("clay_rays.slang")
+                .include_dir(rendom_core::SLANG_FOLDER)
+                .define("CENTER_SAMPLE", 1);
+            Some(shaders.kernel(&source)?)
+        };
         Ok(Self {
             kernel,
+            rays,
             depth_range,
         })
     }
 
+    pub(crate) fn camera_rays(&self, passes: &mut Passes, moment: &Moment) -> BufferId {
+        let size = moment.size;
+        let camera = moment.camera();
+        let [right, middle, up] = camera.frame(size[0] as f32 / size[1] as f32);
+        let params = RayParams {
+            eye: camera.pos,
+            sample: 0,
+            right,
+            unused: 0,
+            middle,
+            farthest: 1e6,
+            up,
+            unused2: 0,
+            size,
+        };
+        let rays = passes.temp_buffer(
+            "view rays",
+            size_of::<Ray>() as u64 * u64::from(moment.pixels()),
+        );
+        passes
+            .pass("view rays", self.rays.as_ref().expect("ray view camera"))
+            .constants("params", &params)
+            .write("rays", rays)
+            .threads([size[0], size[1], 1]);
+        rays
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn record(
+    pub(crate) fn record(
         &self,
         passes: &mut Passes,
         view: View,
         size: [u32; 2],
         eye: Vec3,
         forward: Vec3,
-        hits: [BufferId; 2],
-        shown: [BufferId; 2],
-        msaa: BufferId,
+        samples: Samples,
         write_linear: bool,
     ) -> (BufferId, BufferId) {
         let pixels = u64::from(size[0]) * u64::from(size[1]);
@@ -63,16 +130,23 @@ impl Views {
             forward,
             far,
         };
-        Bind::new(passes, "fast view", &self.kernel)
+        let hits = samples.hits;
+        let mut pass = passes
+            .pass("scene view", &self.kernel)
             .constants("view_params", &params)
-            .read("hits", hits[0])
-            .read("edge_hits", hits[1])
-            .read("shown", shown[0])
-            .read("edge_shown", shown[1])
-            .read("msaa_meta", msaa)
+            .read("hits", hits)
             .write("picture", picture)
-            .write("colour", colour)
-            .threads(size);
+            .write("colour", colour);
+        if let Some(edges) = samples.edges {
+            let [shown, edge_shown] = samples.normals.unwrap_or([hits, edges.hits]);
+            pass = pass
+                .read("edge_hits", edges.hits)
+                .read("shown", shown)
+                .read("edge_shown", edge_shown)
+                .read("msaa_meta", edges.msaa)
+                .read("wire_coverage", samples.wire.unwrap_or(edges.msaa));
+        }
+        pass.threads([size[0], size[1], 1]);
         (picture, colour)
     }
 }
