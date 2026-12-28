@@ -80,7 +80,8 @@ pub fn judge_model(
     let has_normal_map = mesh.materials.iter().any(|m| m.normal_picture.is_some());
     if !accept_sharp
         && !has_normal_map
-        && report.hard_edges.warning().is_some()
+        && report.hard_edges.razor_percent >= 5.0
+        && report.hard_edges.razor_m > 0.05
     {
         reasons.push(format!(
             "{:.0}% of hard edges are razor-sharp (no bevel)",

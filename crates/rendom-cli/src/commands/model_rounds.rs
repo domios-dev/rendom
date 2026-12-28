@@ -1,5 +1,6 @@
 mod edit;
 mod mix;
+mod parts;
 mod regions;
 mod studio;
 mod tune;
@@ -109,6 +110,22 @@ const NAME_ARG: Arg = Arg {
     default: "none",
     about: "Persist a human name for a region (for example --name r3=mouth).",
 };
+const AGAINST_ARG: Arg = Arg {
+    name: "--against",
+    value: "HEAVY.glb",
+    required: false,
+    unit: "path",
+    default: "none",
+    about: "Optional heavy reference GLB for comparing a .parts.json build.",
+};
+const MAP_SWITCH_ARG: Arg = Arg {
+    name: "--map",
+    value: "",
+    required: false,
+    unit: "switch",
+    default: "off",
+    about: "Bake normal/AO/height maps from --function or --against onto the edited parts mesh.",
+};
 
 pub const COMMANDS: &[Command] = &[
     TRY,
@@ -123,10 +140,11 @@ const TRY: Command = Command {
     path: &["model", "try"],
     topic: "meshes",
     summary: "Compare modelling methods on one sheet under engine grazing light.",
-    usage: "rendom model try IN.glb [--ways LIST] [--function NAME=FILE.slang] [--origin X,Y,Z] [--map-size N] [--error MM] [--name ID=NAME]... [--cpu] [--out NEW_FOLDER] [--json]",
+    usage: "rendom model try IN.glb|SPEC.parts.json [--ways LIST] [--against HEAVY.glb] [--function NAME=FILE.slang] [--origin X,Y,Z] [--map-size N] [--error MM] [--name ID=NAME]... [--cpu] [--out NEW_FOLDER] [--json]",
     args: &[
         INPUT,
         WAYS,
+        AGAINST_ARG,
         FUNCTION_ARG,
         ORIGIN_ARG,
         MAP_SIZE_ARG,
@@ -681,12 +699,21 @@ fn render_column_shaded(
     // measured directly on the engine's own path-traced pictures (maps, shadows, AO included).
     const PROBE_SIZE: u32 = 192;
     const PROBE_SAMPLES: u32 = 8;
-    let source_col = columns.iter().position(|c| c.label == "source" && c.result.is_ok());
+    let has_external_glb_ref = reference
+        .source
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("glb") || e.eq_ignore_ascii_case("gltf"));
+    let source_col = columns.iter().position(|c| {
+        c.result.is_ok()
+            && (c.label == "source" || (!has_external_glb_ref && c.label == "base"))
+    });
 
     let mut ref_main: Option<Vec<[u8; 3]>> = None;
     let mut ref_probes: Vec<Vec<[u8; 3]>> = Vec::new();
     let ref_glb_path = source_col
         .map(|i| glb_paths[i].clone())
+        .or_else(|| has_external_glb_ref.then(|| reference.source.clone()))
+        .or_else(|| glb_paths.iter().find(|p| p.is_file()).cloned())
         .unwrap_or_else(|| reference.source.clone());
 
     for (i, (column, glb_path)) in columns.iter_mut().zip(glb_paths).enumerate() {
@@ -1321,8 +1348,11 @@ fn try_round(
     cached: Option<&Arc<Reference>>,
     studio: &mut studio::Studio,
 ) -> Answer {
-    let [input] = words.exactly("one heavy GLB")?;
+    let [input] = words.exactly("one heavy GLB or .parts.json file")?;
     let source = Path::new(input);
+    if parts::is_parts_spec(source) {
+        return parts::try_parts(words, source, studio);
+    }
     let error_mm = words.number::<f32>("--error")?.unwrap_or(3.0);
     if !error_mm.is_finite() || error_mm <= 0.0 {
         return Err(words.wrong("--error must be a positive distance in mm"));

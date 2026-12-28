@@ -187,6 +187,7 @@ pub(super) fn execute(
         version: 1,
         source: std::fs::canonicalize(&manifest.source)
             .unwrap_or_else(|_| manifest.source.clone()),
+        parts_spec: None,
         region_error_mm: error_mm,
         formula: manifest.formula.clone(),
         ways: manifest.ways.clone(),
@@ -197,6 +198,7 @@ pub(super) fn execute(
             parent: None,
             kind: "mix".into(),
             file: snap_rel.into(),
+            spec_file: None,
             sha256: sha.clone(),
             ops: ops.clone(),
             methods,

@@ -1225,6 +1225,13 @@ fn seed_voice_and_history(film: &Path, name: &str) {
     if matches!(name, "model edit" | "model recall") {
         run("rendom model mix round-one --take A --region r1=relax:1 --cpu --out mixed-one");
     }
+    if matches!(name, "model make" | "model part list" | "model part remove") {
+        std::fs::write(
+            film.join("chair.parts.json"),
+            r#"{"name":"chair","uv_size":512,"parts":[{"name":"seat","primitive":{"kind":"board","size_m":[0.5,0.5,0.06]},"bevel_mm":6.0,"bevel_segments":2},{"name":"rail","primitive":{"kind":"board","size_m":[0.4,0.04,0.08]},"at_m":[0,0.2,0.3],"bevel_mm":4.0,"bevel_segments":2}]}"#,
+        )
+        .unwrap();
+    }
     if name == "scene cloth" {
         std::fs::create_dir_all(film.join("meshes")).unwrap();
         std::fs::write(film.join("meshes/rig.glb"), minimal_rigged_retarget_glb()).unwrap();

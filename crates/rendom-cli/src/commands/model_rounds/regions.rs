@@ -43,6 +43,8 @@ pub(super) struct HistoryEntry {
     pub(super) parent: Option<u32>,
     pub(super) kind: String,
     pub(super) file: String,
+    #[serde(default)]
+    pub(super) spec_file: Option<String>,
     pub(super) sha256: String,
     pub(super) ops: Vec<String>,
     pub(super) methods: BTreeMap<u32, StoredMethod>,
@@ -66,6 +68,8 @@ pub(super) struct WayRecord {
 pub(super) struct RoundManifest {
     pub(super) version: u32,
     pub(super) source: PathBuf,
+    #[serde(default)]
+    pub(super) parts_spec: Option<PathBuf>,
     #[serde(default = "default_region_error")]
     pub(super) region_error_mm: f32,
     #[serde(default)]

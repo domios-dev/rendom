@@ -7,7 +7,7 @@ pub(super) const EDIT_COMMAND: Command = Command {
     path: &["model", "edit"],
     topic: "meshes",
     summary: "Apply a list of regional edits in one command with before/after view and history.",
-    usage: "rendom model edit ROUND_OR_GLB --do \"OPS\" [--from N] [--name ID=NAME]... [--error MM] [--cpu] [--out NEW_FOLDER] [--json]",
+    usage: "rendom model edit ROUND_OR_GLB|SPEC.parts.json --do \"OPS\" [--from N] [--against HEAVY.glb] [--function NAME=FILE.slang] [--origin X,Y,Z] [--map] [--map-size N] [--name ID=NAME]... [--error MM] [--cpu] [--out NEW_FOLDER] [--json]",
     args: &[
         Arg {
             name: "<input>",
@@ -15,7 +15,7 @@ pub(super) const EDIT_COMMAND: Command = Command {
             required: true,
             unit: "path",
             default: "none",
-            about: "Existing round folder, rounds.json, or heavy reference GLB.",
+            about: "Existing round folder, rounds.json, .parts.json spec, or heavy reference GLB.",
         },
         Arg {
             name: "--do",
@@ -23,7 +23,7 @@ pub(super) const EDIT_COMMAND: Command = Command {
             required: true,
             unit: "semicolon-separated",
             default: "none",
-            about: "Operations: more SPEC FACTOR; less SPEC FACTOR; relax SPEC [PASSES]; flat SPEC; keep SPEC; even SPEC N; adaptive SPEC N; bevel [SPEC] WIDTH; name r3=mouth.",
+            about: "Mesh edits (more/less/relax/flat/keep/even/bevel/name) or parts edits (PART bevel|segments|taper|lean|bend|wear|at|move|rotate|size VALUE; map).",
         },
         Arg {
             name: "--from",
@@ -33,6 +33,11 @@ pub(super) const EDIT_COMMAND: Command = Command {
             default: "latest round",
             about: "Branch from an older round number instead of the latest round.",
         },
+        AGAINST_ARG,
+        FUNCTION_ARG,
+        ORIGIN_ARG,
+        MAP_SWITCH_ARG,
+        MAP_SIZE_ARG,
         NAME_ARG,
         ERROR_ARG,
         CPU_ARG,
@@ -252,8 +257,11 @@ pub(super) fn execute_edit(
     cached: Option<&Arc<Reference>>,
     studio: &mut Studio,
 ) -> Answer {
-    let [input_arg] = words.exactly("a round folder, rounds.json, or heavy GLB")?;
+    let [input_arg] = words.exactly("a round folder, rounds.json, .parts.json, or heavy GLB")?;
     let input_path = Path::new(input_arg);
+    if parts::is_parts_round(input_path) {
+        return parts::edit_parts(words, input_path, studio);
+    }
     let do_text = words
         .get("--do")
         .ok_or_else(|| words.wrong("give --do \"OPS\""))?;
@@ -274,6 +282,7 @@ pub(super) fn execute_edit(
             RoundManifest {
                 version: 1,
                 source: canonical,
+                parts_spec: None,
                 region_error_mm: words.number::<f32>("--error")?.unwrap_or(3.0),
                 formula: None,
                 ways: Vec::new(),
@@ -587,6 +596,7 @@ pub(super) fn execute_edit(
             parent: base_entry.as_ref().map(|e| e.round),
             kind: "edit".into(),
             file: snap_rel.clone(),
+            spec_file: None,
             sha256: sha.clone(),
             ops: op_labels.clone(),
             methods,
@@ -641,6 +651,7 @@ pub(super) fn execute_edit(
             parent: base_entry.as_ref().map(|e| e.round),
             kind: "edit".into(),
             file: snap_rel.clone(),
+            spec_file: None,
             sha256: sha.clone(),
             ops: op_labels.clone(),
             methods,

@@ -377,7 +377,7 @@ fn tune_stops_at_goal_and_at_time() {
     ]);
     assert_eq!(c, 0, "tune sphere goal failed: {v}");
     assert_eq!(v["data"]["stop"], "goal");
-    assert_eq!(v["data"]["ways"][0]["verdict"]["accepted"], true);
+    assert_eq!(v["data"]["ways"][0]["verdict"]["accepted"], true, "way 0 verdict: {}", v["data"]["ways"][0]);
 
     let time_dir = tmp.path().join("tune_time");
     let (c, v, _) = run_json(&[
@@ -462,4 +462,89 @@ fn turn_and_warm_serve_work_end_to_end() {
     assert!(serve_turn.join("sheet.png").is_file());
     assert!(serve_turn.join("turn.mp4").is_file());
     assert_eq!(lines[4]["data"]["quit"], true);
+}
+
+#[test]
+fn parts_try_edit_and_recall_work_with_zero_stars() {
+    let tmp = TempDir::new().unwrap();
+    let spec_path = tmp.path().join("chair.parts.json");
+    std::fs::write(
+        &spec_path,
+        r#"{
+          "name": "chair",
+          "uv_size": 512,
+          "parts": [
+            {"name": "seat", "primitive": {"kind": "board", "size_m": [0.5, 0.5, 0.06]}, "at_m": [0, 0, 0.45], "bevel_mm": 4.0, "bevel_segments": 2},
+            {"name": "leg_fl", "primitive": {"kind": "board", "size_m": [0.05, 0.05, 0.45]}, "at_m": [-0.2, -0.2, 0.225], "bevel_mm": 3.0, "bevel_segments": 2, "mirror": ["x", "y"]},
+            {"name": "back_slat", "primitive": {"kind": "board", "size_m": [0.46, 0.04, 0.42]}, "at_m": [0, 0.22, 0.70], "bevel_mm": 4.0, "bevel_segments": 2}
+          ]
+        }"#,
+    )
+    .unwrap();
+
+    let try_dir = tmp.path().join("parts_try");
+    let (c, v, _) = run_json(&[
+        "model",
+        "try",
+        spec_path.to_str().unwrap(),
+        "--ways",
+        "base,bevel:6mm,seg:1,wear:2mm",
+        "--cpu",
+        "--out",
+        try_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c, 0, "parts try failed: {v}");
+    assert_eq!(v["ok"], true);
+    assert!(try_dir.join("sheet.png").is_file());
+    assert!(try_dir.join("A.parts.json").is_file());
+    assert_eq!(v["data"]["ways"][0]["verdict"]["accepted"], true, "way 0 verdict: {}", v["data"]["ways"][0]);
+    assert_eq!(v["data"]["ways"][0]["metrics"]["stars"], 0);
+
+    let edit_dir = tmp.path().join("parts_edit");
+    let (c, v, _) = run_json(&[
+        "model",
+        "edit",
+        spec_path.to_str().unwrap(),
+        "--do",
+        "seat bevel 6mm; legs taper 0.9; back lean 6deg",
+        "--cpu",
+        "--out",
+        edit_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c, 0, "parts edit failed: {v}");
+    assert_eq!(v["data"]["verdict"]["accepted"], true);
+    assert_eq!(v["data"]["after"]["stars"], 0);
+    let edited = rendom_model::read(&edit_dir.join("current.glb")).unwrap();
+    let chk = rendom_model::check(&edited, 512);
+    assert!(chk.closed, "edited parts mesh must be closed: {chk:?}");
+    let r1_bytes = std::fs::read(edit_dir.join("history/0001.glb")).unwrap();
+
+    // Round 2 in-place edit, then recall round 1 byte-for-byte.
+    let (c, v, _) = run_json(&[
+        "model",
+        "edit",
+        edit_dir.to_str().unwrap(),
+        "--do",
+        "seat bevel 8mm",
+        "--cpu",
+        "--json",
+    ]);
+    assert_eq!(c, 0, "parts edit r2 failed: {v}");
+    assert_eq!(v["data"]["round"], 2);
+
+    let recalled = tmp.path().join("parts_r1.glb");
+    let (c, _, _) = run_json(&[
+        "model",
+        "recall",
+        edit_dir.to_str().unwrap(),
+        "--round",
+        "1",
+        "--out",
+        recalled.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c, 0);
+    assert_eq!(std::fs::read(&recalled).unwrap(), r1_bytes);
 }
