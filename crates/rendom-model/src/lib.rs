@@ -37,7 +37,7 @@ mod view;
 mod view_maps;
 mod views_in;
 
-pub use atlas::{Atlas, unwrap};
+pub use atlas::{Atlas, FocusBox, UnwrapWeights, unwrap, unwrap_weighted};
 pub use bevel::{Bevel, BevelReport, bevel};
 pub use body::{
     BodyOptions, BodyReport, BodySpec as SkeletonBodySpec, BooleanMode, BuiltBody, CoatPattern,
@@ -119,7 +119,7 @@ pub use round_preview::{
     BACKGROUND, BevelSpotCheck, PANEL, RegionTag, RoundMetrics, RoundPreview, RoundReference,
     SHADED_PANEL, Verdict, judge_model,
 };
-pub use view::{Silhouette, compare};
+pub use view::{RimView, Silhouette, compare};
 pub use view_maps::{
     DetailViewInput, ViewMapsOptions, ViewMapsReport, extract_hf_detail, project_views_to_maps,
     project_views_to_maps_with_details, raking_light_sheet, read_views_manifest, render_views,

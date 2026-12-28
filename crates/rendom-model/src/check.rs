@@ -471,13 +471,14 @@ pub fn check(mesh: &Mesh, atlas_size: u32) -> Check {
     report
 }
 
-/// Return triangle indices participating in any 2D UV interior overlap so `unwrap`
-/// can surgically detach only folded faces without shattering smooth angle-merged charts.
+/// Return ONE triangle index per overlapping 2D UV pair (preferring the smaller-UV
+/// or folded face) so `unwrap` detaches the minimum set of faces without doubling charts.
 pub(crate) fn overlapping_uv_faces(mesh: &Mesh) -> Vec<usize> {
     let mut bounds = Vec::with_capacity(mesh.triangles.len());
     for (fi, triangle) in mesh.triangles.iter().enumerate() {
         let uv = triangle.map(|i| mesh.corners[i as usize].uv.map(f64::from));
-        if orient(uv[0], uv[1], uv[2]).abs() == 0.0 {
+        let area = orient(uv[0], uv[1], uv[2]);
+        if area.abs() == 0.0 {
             continue;
         }
         let (low, high) = uv.iter().fold(
@@ -489,18 +490,24 @@ pub(crate) fn overlapping_uv_faces(mesh: &Mesh) -> Vec<usize> {
                 )
             },
         );
-        bounds.push((low, high, uv, fi));
+        bounds.push((low, high, uv, area.abs(), fi));
     }
     bounds.sort_unstable_by(|a, b| a.0[0].total_cmp(&b.0[0]));
     let mut flagged = HashSet::new();
-    for (i, (low, high, uv, fi)) in bounds.iter().enumerate() {
-        for (other_low, other_high, other_uv, fj) in &bounds[i + 1..] {
+    for (i, (low, high, uv, area_i, fi)) in bounds.iter().enumerate() {
+        for (other_low, other_high, other_uv, area_j, fj) in &bounds[i + 1..] {
             if other_low[0] >= high[0] {
                 break;
             }
             if other_low[1] < high[1] && other_high[1] > low[1] && overlap(*uv, *other_uv) {
-                flagged.insert(*fi);
-                flagged.insert(*fj);
+                if flagged.contains(fi) || flagged.contains(fj) {
+                    continue;
+                }
+                if area_i <= area_j {
+                    flagged.insert(*fi);
+                } else {
+                    flagged.insert(*fj);
+                }
             }
         }
     }

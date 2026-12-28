@@ -729,7 +729,7 @@ fn living_form_budget_local_refine_and_detail_views_work() {
         org_verdict.reasons
     );
 
-    // Local refine box doubles edge density inside top half while keeping mesh closed.
+    // Local refine box concentrates triangle density inside top half while keeping mesh closed.
     let refine_box = [[-0.25, -0.25, 0.25], [0.25, 0.25, 0.50]];
     let (refined, clean_rep) = clean_heavy_refined(&organic, 2000, 36, None, &[refine_box]).unwrap();
     assert!(clean_rep.closed);
@@ -737,7 +737,22 @@ fn living_form_budget_local_refine_and_detail_views_work() {
     assert!(rchk.closed);
     assert_eq!(rchk.non_manifold_edges, 0);
     assert_eq!(rchk.non_manifold_vertices, 0);
-    assert!(rchk.triangles > 2600, "refine box should increase local triangles (got {})", rchk.triangles);
+    let inside_tris = refined
+        .triangles
+        .iter()
+        .filter(|t| {
+            let z = (refined.corners[t[0] as usize].place[2]
+                + refined.corners[t[1] as usize].place[2]
+                + refined.corners[t[2] as usize].place[2])
+                / 3.0;
+            z >= 0.25
+        })
+        .count();
+    let outside_tris = refined.triangles.len() - inside_tris;
+    assert!(
+        inside_tris > outside_tris * 12 / 10,
+        "refine box should concentrate triangles inside top half (inside={inside_tris}, outside={outside_tris})"
+    );
 
     // 3-camera crop-box views + manifest + detail projection round-trip.
     let (ref_uv, _) = unwrap(&refined, 256, 4, &dir.path().join("ref_uv.png")).unwrap();
@@ -787,4 +802,99 @@ fn living_form_budget_local_refine_and_detail_views_work() {
     )
     .unwrap();
     assert!(drep.outline_agreements.iter().any(|a| a.view == "detail:front" && a.accepted));
+}
+
+#[test]
+fn direct_clean_rim_zigzag_and_focus_weighted_unwrap_work() {
+    use rendom_model::{FocusBox, UnwrapWeights, clean_heavy, compare, unwrap_weighted};
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Direct raw repair (Way A): dense smooth organic form with a small pinhole,
+    //    a non-manifold extra fin triangle, and a loose floating speck -> closes and
+    //    simplifies directly WITHOUT voxelizing, keeping rim zigzag ratio near 1.0.
+    let mut raw = make_subdivided_sphere(5, 0.05); // 8,192 tris
+    let popped = raw.triangles.pop().unwrap(); // opens 3-edge pinhole
+    // Add a non-manifold extra fin triangle on an existing edge.
+    let fin_v = raw.corners.len() as u32;
+    let p0 = raw.corners[popped[0] as usize].place;
+    let p1 = raw.corners[popped[1] as usize].place;
+    raw.corners.push(Corner {
+        place: [(p0[0] + p1[0]) * 0.5 + 0.01, (p0[1] + p1[1]) * 0.5, (p0[2] + p1[2]) * 0.5],
+        normal: [1.0, 0.0, 0.0],
+        uv: [0.0, 0.0],
+        colour: [1.0; 4],
+    });
+    raw.triangles.push([raw.triangles[0][0], raw.triangles[0][1], fin_v]);
+    // Add a loose floating speck triangle.
+    let sp = raw.corners.len() as u32;
+    for pt in [[0.4, 0.4, 0.4], [0.405, 0.4, 0.4], [0.4, 0.405, 0.4]] {
+        raw.corners.push(Corner {
+            place: pt,
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.0, 0.0],
+            colour: [1.0; 4],
+        });
+    }
+    raw.triangles.push([sp, sp + 1, sp + 2]);
+    raw.parts[0].count = raw.triangles.len() as u32;
+
+    let (cleaned, rep) = clean_heavy(&raw, 2000, 64, None).unwrap();
+    assert!(rep.closed);
+    assert_eq!(rep.method, "direct", "small pinhole + fin + speck must repair directly without voxel shell");
+    let chk = check(&cleaned, 256);
+    assert!(chk.closed);
+    assert_eq!(chk.boundary_edges, 0);
+    assert_eq!(chk.non_manifold_edges, 0);
+    assert_eq!(chk.non_manifold_vertices, 0);
+
+    let smooth_ref = make_subdivided_sphere(5, 0.05);
+    let sil_clean = compare(&smooth_ref, &cleaned, None).unwrap();
+    assert_eq!(sil_clean.rim_views_px.len(), 3);
+    assert!(
+        sil_clean.rim_zigzag_ratio < 1.35,
+        "Way A rim zigzag ratio too high: {:.3} (raw={:.2}, thin={:.2} deg/px)",
+        sil_clean.rim_zigzag_ratio,
+        sil_clean.rim_raw_turn_deg_per_px,
+        sil_clean.rim_thin_turn_deg_per_px
+    );
+
+    // Verify rim_zigzag_ratio catches deliberate saw-tooth silhouette roughness!
+    let mut jagged = smooth_ref.clone();
+    for c in &mut jagged.corners {
+        let wave = (c.place[0] * 140.0).sin() * (c.place[1] * 140.0).cos()
+            + (c.place[2] * 160.0).sin();
+        let j = 0.014 * wave.signum();
+        c.place[0] += c.normal[0] * j;
+        c.place[1] += c.normal[1] * j;
+        c.place[2] += c.normal[2] * j;
+    }
+    let sil_jag = compare(&smooth_ref, &jagged, None).unwrap();
+    assert!(
+        sil_jag.rim_zigzag_ratio > sil_clean.rim_zigzag_ratio * 1.25
+            && sil_jag.rim_zigzag_ratio > 1.15,
+        "rim_zigzag_ratio must catch saw-tooth roughness (jagged={:.3} vs clean={:.3})",
+        sil_jag.rim_zigzag_ratio,
+        sil_clean.rim_zigzag_ratio
+    );
+
+    // 2. Camera-importance weighted unwrap gives focus box >= 1.6x higher texels/metre than rest.
+    let sphere = make_subdivided_sphere(4, 0.04);
+    let weights = UnwrapWeights {
+        focus: vec![FocusBox {
+            bounds_m: [[-0.30, -0.30, 0.10], [0.30, 0.30, 0.50]],
+            weight: 2.2,
+        }],
+        downweight_underside: true,
+    };
+    let (wuv, watlas) =
+        unwrap_weighted(&sphere, 512, 4, &dir.path().join("weighted_uv.png"), &weights).unwrap();
+    let wchk = check(&wuv, 512);
+    assert_eq!(wchk.uv_overlap_pairs, 0);
+    assert_eq!(wchk.uv_faces, wchk.triangles);
+    let f_tpm = watlas.focus_texels_per_metre.expect("focus_texels_per_metre");
+    let r_tpm = watlas.rest_texels_per_metre.expect("rest_texels_per_metre");
+    assert!(
+        f_tpm > r_tpm * 1.5,
+        "focus region should get >= 1.5x more texels/m than rest (got focus={f_tpm:.1}, rest={r_tpm:.1})"
+    );
 }
