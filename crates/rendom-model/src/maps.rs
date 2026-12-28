@@ -1,0 +1,536 @@
+use crate::atlas::atlas_size;
+use crate::view::raster_triangle;
+use crate::{check, png, refused, save};
+use parry3d::math::Vector;
+use parry3d::query::{PointQueryWithLocation, Ray, RayCast};
+use parry3d::shape::TriMesh;
+use rayon::prelude::*;
+use rendom_core::Error;
+use rendom_core::math::{Vec3, add, cross, dot, normalize, scale, sub};
+use rendom_mesh::{Beyond, Corner, Material, Mesh, Paint, Picture};
+use serde::Serialize;
+use std::collections::VecDeque;
+use std::path::Path;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Texel {
+    pub face: u32,
+    pub weight: Vec3,
+}
+
+pub(crate) const EMPTY: u32 = u32::MAX;
+
+pub(crate) fn atlas_texels(mesh: &Mesh, size: u32) -> Result<Vec<Texel>, Error> {
+    atlas_size(size)?;
+    let audit = check(mesh, size);
+    if audit.uv_faces != audit.triangles
+        || audit.uv_overlap_pairs != 0
+        || audit.uv_outside_faces != 0
+    {
+        return Err(refused(
+            "a complete atlas with unique UVs is required",
+            "run rendom model unwrap first",
+        ));
+    }
+    let mut texels = vec![
+        Texel {
+            face: EMPTY,
+            weight: [0.0; 3]
+        };
+        (size * size) as usize
+    ];
+    for (face, triangle) in mesh.triangles.iter().enumerate() {
+        let tri = triangle.map(|index| {
+            let [x, y] = mesh.corners[index as usize].uv;
+            [x * size as f32, y * size as f32, 0.0]
+        });
+        raster_triangle(size, tri, |i, weight| {
+            texels[i] = Texel {
+                face: face as u32,
+                weight,
+            }
+        });
+    }
+    if texels.iter().all(|texel| texel.face == EMPTY) {
+        return Err(refused(
+            "no faces cover atlas texel centres at this size",
+            "increase --size and unwrap again",
+        ));
+    }
+    Ok(texels)
+}
+
+pub(crate) fn corners(mesh: &Mesh, face: u32) -> [Corner; 3] {
+    mesh.triangles[face as usize].map(|i| mesh.corners[i as usize])
+}
+
+pub(crate) fn place(corners: [Corner; 3], weight: Vec3) -> Vec3 {
+    std::array::from_fn(|i| dot(corners.map(|c| c.place[i]), weight))
+}
+
+pub(crate) fn normal(corners: [Corner; 3], weight: Vec3) -> Vec3 {
+    let n: Vec3 = std::array::from_fn(|i| dot(corners.map(|c| c.normal[i]), weight));
+    if dot(n, n) > 1e-12 {
+        normalize(n)
+    } else {
+        normalize(cross(
+            sub(corners[1].place, corners[0].place),
+            sub(corners[2].place, corners[0].place),
+        ))
+    }
+}
+
+pub(crate) fn tangent([a, b, c]: [Corner; 3], normal: Vec3) -> (Vec3, Vec3) {
+    let b_uv = [b.uv[0] - a.uv[0], b.uv[1] - a.uv[1]];
+    let c_uv = [c.uv[0] - a.uv[0], c.uv[1] - a.uv[1]];
+    let sign = (b_uv[0] * c_uv[1] - b_uv[1] * c_uv[0]).signum();
+    let b = sub(b.place, a.place);
+    let c = sub(c.place, a.place);
+    let u = scale(sub(scale(b, c_uv[1]), scale(c, b_uv[1])), sign);
+    let v = scale(sub(scale(c, b_uv[0]), scale(b, c_uv[0])), sign);
+    let t = normalize(sub(u, scale(normal, dot(normal, u))));
+    let clockwise = cross(normal, t);
+    let sign = if dot(clockwise, v) < 0.0 { -1.0 } else { 1.0 };
+    (t, scale(clockwise, sign))
+}
+
+pub(crate) fn source_picture(picture: &Picture, paint: Paint, uv: [f32; 2], linear: bool) -> Vec3 {
+    let [width, height] = picture.size;
+    let [x, y] = [uv[0] * width as f32 - 0.5, uv[1] * height as f32 - 0.5];
+    let [fx, fy] = [x - x.floor(), y - y.floor()];
+    let wrap = |value: i32, size: u32, mode: Beyond| {
+        let size = size as i32;
+        (match mode {
+            Beyond::Repeat => value.rem_euclid(size),
+            Beyond::Hold => value.clamp(0, size - 1),
+            Beyond::Mirror => {
+                let q = value.rem_euclid(size * 2);
+                q.min(2 * size - q - 1)
+            }
+        }) as usize
+    };
+    let get = |dx: i32, dy: i32| {
+        let s = wrap(x.floor() as i32 + dx, width, paint.beyond[0]);
+        let t = wrap(y.floor() as i32 + dy, height, paint.beyond[1]);
+        std::array::from_fn(|i| {
+            let v = picture.pixels[4 * (t * width as usize + s) + i];
+            if linear {
+                f32::from(v) / 255.0
+            } else {
+                decode(v)
+            }
+        })
+    };
+    let top = add(scale(get(0, 0), 1.0 - fx), scale(get(1, 0), fx));
+    let bottom = add(scale(get(0, 1), 1.0 - fx), scale(get(1, 1), fx));
+    add(scale(top, 1.0 - fy), scale(bottom, fy))
+}
+
+pub(crate) fn decode(value: u8) -> f32 {
+    let v = f32::from(value) / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub(crate) fn encode(v: f32) -> u8 {
+    byte(if v <= 0.0031308 {
+        12.92 * v
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    })
+}
+
+pub(crate) fn byte(v: f32) -> u8 {
+    (255.0 * v.clamp(0.0, 1.0) + 0.5) as u8
+}
+
+// Extend valid pixels out into nearby gutters. A texel is filled once, with
+// the nearest source in grid distance. Existing islands always keep their data.
+pub(crate) fn gutter(valid: impl Iterator<Item = bool>, size: u32, padding: u32) -> Vec<u32> {
+    let mut source: Vec<u32> = valid
+        .enumerate()
+        .map(|(i, valid)| if valid { i as u32 } else { EMPTY })
+        .collect();
+    let mut queue = VecDeque::new();
+    for at in 0..size * size {
+        if source[at as usize] != EMPTY
+            && neighbours(at, size)
+                .flatten()
+                .any(|i| source[i as usize] == EMPTY)
+        {
+            queue.push_back(at);
+        }
+    }
+    for _ in 0..padding {
+        for _ in 0..queue.len() {
+            let at = queue.pop_front().expect("queue length");
+            for next in neighbours(at, size).flatten() {
+                if source[next as usize] == EMPTY {
+                    source[next as usize] = source[at as usize];
+                    queue.push_back(next);
+                }
+            }
+        }
+        if queue.is_empty() {
+            break;
+        }
+    }
+    source
+}
+
+pub(crate) fn neighbours(at: u32, size: u32) -> impl Iterator<Item = Option<u32>> {
+    [
+        (at % size != 0).then(|| at - 1),
+        (at % size != size - 1).then(|| at + 1),
+        (at >= size).then(|| at - size),
+        (at + size < size * size).then(|| at + size),
+    ]
+    .into_iter()
+}
+
+pub(crate) fn add_picture(mesh: &mut Mesh, name: &str, size: u32, pixels: Vec<u8>) -> Paint {
+    let picture = mesh.pictures.len() as u32;
+    mesh.pictures.push(Picture {
+        name: name.into(),
+        size: [size; 2],
+        pixels,
+    });
+    Paint {
+        picture,
+        beyond: [Beyond::Hold; 2],
+    }
+}
+
+#[derive(Serialize)]
+pub struct Maps {
+    pub size: u32,
+    pub covered_texels: usize,
+    pub padding: u32,
+    pub largest_transfer_mm: f32,
+    pub ao_radius_m: f32,
+    pub height_range_m: [f32; 2],
+    pub position_bounds_m: [Vec3; 2],
+}
+
+pub(crate) type Pixel = [u8; 4];
+#[derive(Clone, Copy)]
+pub(crate) struct Baked {
+    pub pixels: [Pixel; 6],
+    pub distance: f32,
+    pub height: f32,
+    pub curvature: f32,
+    pub pattern: Option<Vec3>,
+}
+
+pub fn maps(
+    heavy: &Mesh,
+    light: &Mesh,
+    size: u32,
+    padding: u32,
+    folder: &Path,
+) -> Result<(Mesh, Maps), Error> {
+    if light
+        .materials
+        .iter()
+        .chain(&heavy.materials)
+        .any(|m| m.cut.is_some())
+    {
+        return Err(refused(
+            "texture transfer requires solid materials",
+            "supply meshes without alpha cutouts",
+        ));
+    }
+    let texels = atlas_texels(light, size)?;
+    let tree = TriMesh::new(
+        heavy
+            .corners
+            .iter()
+            .map(|c| Vector::from_array(c.place))
+            .collect(),
+        heavy.triangles.clone(),
+    )
+    .map_err(|e| {
+        refused(
+            format!("could not index the source mesh: {e}"),
+            "check the heavy mesh",
+        )
+    })?;
+    let mut material = vec![0; heavy.triangles.len()];
+    for part in &heavy.parts {
+        let start = part.first as usize;
+        material[start..start + part.count as usize].fill(part.material as usize);
+    }
+    let [low, _] = heavy.bounds;
+    let extent = heavy.size();
+    let radius = 0.08 * extent.into_iter().fold(0.0, f32::max);
+    let baked: Vec<Option<Baked>> = texels
+        .par_iter()
+        .map(|texel| {
+            if texel.face == EMPTY {
+                return None;
+            }
+            let target = corners(light, texel.face);
+            let point = Vector::from_array(place(target, texel.weight));
+            let n = normal(target, texel.weight);
+            let (projection, (face, location)) =
+                tree.project_local_point_and_get_location(point, false);
+            let weights = location
+                .barycentric_coordinates()
+                .unwrap_or([1.0, 0.0, 0.0]);
+            let source = corners(heavy, face);
+            let own = &heavy.materials[material[face as usize]];
+            let uv = std::array::from_fn(|i| dot(source.map(|v| v.uv[i]), weights));
+            let paint = |paint: Option<Paint>, linear| {
+                paint.map_or([1.0; 3], |p| {
+                    source_picture(&heavy.pictures[p.picture as usize], p, uv, linear)
+                })
+            };
+            let colour = paint(own.colour_picture, false);
+            let colour = std::array::from_fn::<_, 3, _>(|i| {
+                encode(colour[i] * own.colour[i] * dot(source.map(|v| v.colour[i]), weights))
+            });
+            let rough = paint(own.rough_picture, true);
+            let mut high_normal = normal(source, weights);
+            if let Some((p, strength)) = own.normal_picture {
+                let map = paint(Some(p), true).map(|v| 2.0 * v - 1.0);
+                let (t, b) = tangent(source, high_normal);
+                high_normal = normalize(add(
+                    scale(high_normal, map[2]),
+                    add(scale(t, strength * map[0]), scale(b, strength * map[1])),
+                ));
+            }
+            let (t, b) = tangent(target, n);
+            let encoded_normal = [
+                dot(t, high_normal),
+                dot(b, high_normal),
+                dot(n, high_normal),
+            ]
+            .map(|v| byte(0.5 * (v + 1.0)));
+            let position = std::array::from_fn::<_, 3, _>(|i| {
+                byte((projection.point[i] - low[i]) / extent[i].max(1e-8))
+            });
+            let shadow = byte(ambient(
+                &tree,
+                projection.point,
+                normal(source, weights),
+                radius,
+            ));
+            let id = (material[face as usize] + 1) as u32;
+            let rgb = |[r, g, b]: [u8; 3]| [r, g, b, 255];
+            Some(Baked {
+                pixels: [
+                    rgb(colour),
+                    rgb(encoded_normal),
+                    rgb([shadow; 3]),
+                    rgb(position),
+                    rgb([id as u8, (id >> 8) as u8, (id >> 16) as u8]),
+                    rgb([255, byte(own.rough * rough[1]), byte(own.metal * rough[2])]),
+                ],
+                distance: point.distance(projection.point),
+                height: dot((projection.point - point).to_array(), n),
+                curvature: 0.0,
+                pattern: None,
+            })
+        })
+        .collect();
+    finish(
+        light,
+        size,
+        padding,
+        folder,
+        &baked,
+        radius,
+        heavy.bounds,
+        false,
+    )
+}
+
+pub(crate) fn finish(
+    light: &Mesh,
+    size: u32,
+    padding: u32,
+    folder: &Path,
+    baked: &[Option<Baked>],
+    radius: f32,
+    position_bounds_m: [Vec3; 2],
+    formula: bool,
+) -> Result<(Mesh, Maps), Error> {
+    let count = baked.iter().flatten().count();
+    let height_range = range(baked.iter().flatten().map(|sample| sample.height));
+    let owners = gutter(baked.iter().map(Option::is_some), size, padding);
+    let mut mesh = light.clone();
+    mesh.pictures.clear();
+    for corner in &mut mesh.corners {
+        corner.colour = [1.0; 4];
+    }
+    let mut paints = Vec::new();
+    for (channel, name) in ["colour", "normal", "ao", "position", "id", "roughness"]
+        .into_iter()
+        .enumerate()
+    {
+        let pixels: Vec<u8> = owners
+            .iter()
+            .flat_map(|&i| {
+                baked
+                    .get(i as usize)
+                    .and_then(|sample| *sample)
+                    .map_or([0; 4], |sample| sample.pixels[channel])
+            })
+            .collect();
+        save(
+            &folder.join(format!("{name}.png")),
+            &png([size; 2], &pixels)?,
+        )?;
+        if matches!(channel, 0 | 1 | 2 | 5) {
+            paints.push(add_picture(&mut mesh, name, size, pixels));
+        }
+    }
+    write_scalar(
+        &folder.join("height.png"),
+        size,
+        &owners,
+        |at| baked[at].map(|s| s.height),
+        height_range,
+    )?;
+    let mut metadata = serde_json::json!({
+        "height": {"units": "metres", "range": height_range, "encoding": "unsigned 16-bit grayscale", "zero_reserved_for_background": true},
+        "position": {"units": "metres", "bounds": position_bounds_m},
+    });
+    if formula {
+        let span = range(baked.iter().flatten().map(|sample| sample.curvature));
+        write_scalar(
+            &folder.join("curvature.png"),
+            size,
+            &owners,
+            |at| baked[at].map(|s| s.curvature),
+            span,
+        )?;
+        metadata["curvature"] = serde_json::json!({"units": "1/metre", "range": span, "sign": "positive on convex surfaces"});
+        if baked
+            .iter()
+            .flatten()
+            .any(|sample| sample.pattern.is_some())
+        {
+            let span: [[f32; 2]; 3] = std::array::from_fn(|i| {
+                range(
+                    baked
+                        .iter()
+                        .flatten()
+                        .filter_map(|s| s.pattern.map(|p| p[i])),
+                )
+            });
+            let pixels = owners
+                .iter()
+                .flat_map(|&i| {
+                    baked
+                        .get(i as usize)
+                        .and_then(|b| b.and_then(|s| s.pattern))
+                        .map_or([0; 4], |p| {
+                            [
+                                byte(normalized(p[0], span[0])),
+                                byte(normalized(p[1], span[1])),
+                                byte(normalized(p[2], span[2])),
+                                255,
+                            ]
+                        })
+                })
+                .collect::<Vec<_>>();
+            save(&folder.join("pattern.png"), &png([size; 2], &pixels)?)?;
+            metadata["pattern"] = serde_json::json!({"ranges": span});
+        }
+    }
+    save(&folder.join("maps.json"), metadata.to_string().as_bytes())?;
+    for material in &mut mesh.materials {
+        *material = Material {
+            name: std::mem::take(&mut material.name),
+            colour_picture: Some(paints[0]),
+            normal_picture: Some((paints[1], 1.0)),
+            occlusion_picture: Some((paints[2], 1.0)),
+            rough_picture: Some(paints[3]),
+            metal: 1.0,
+            ..Material::default()
+        };
+    }
+    Ok((
+        mesh,
+        Maps {
+            size,
+            padding,
+            covered_texels: count,
+            ao_radius_m: radius,
+            height_range_m: height_range,
+            position_bounds_m,
+            largest_transfer_mm: baked
+                .iter()
+                .flatten()
+                .map(|sample| sample.distance)
+                .fold(0.0, f32::max)
+                * 1000.0,
+        },
+    ))
+}
+
+fn range(values: impl Iterator<Item = f32>) -> [f32; 2] {
+    values.fold([f32::INFINITY, f32::NEG_INFINITY], |[min, max], v| {
+        [min.min(v), max.max(v)]
+    })
+}
+
+fn normalized(value: f32, [min, max]: [f32; 2]) -> f32 {
+    ((value - min) / (max - min).max(1.0e-20)).clamp(0.0, 1.0)
+}
+
+fn write_scalar(
+    path: &Path,
+    size: u32,
+    owners: &[u32],
+    value: impl Fn(usize) -> Option<f32>,
+    span: [f32; 2],
+) -> Result<(), Error> {
+    let pixels: Vec<_> = owners
+        .iter()
+        .flat_map(|&i| {
+            let code = if i == EMPTY {
+                0
+            } else {
+                value(i as usize).map_or(0, |v| 1 + (65534.0 * normalized(v, span)).round() as u16)
+            };
+            code.to_be_bytes()
+        })
+        .collect();
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, size, size);
+    encoder.set_color(png::ColorType::Grayscale);
+    encoder.set_depth(png::BitDepth::Sixteen);
+    let fail = |e: png::EncodingError| refused(e.to_string(), "check the atlas size");
+    let mut writer = encoder.write_header().map_err(fail)?;
+    writer.write_image_data(&pixels).map_err(fail)?;
+    writer.finish().map_err(fail)?;
+    save(path, &bytes)
+}
+
+fn ambient(tree: &TriMesh, point: Vector, normal: Vec3, radius: f32) -> f32 {
+    const RAYS: u32 = 12;
+    let n = Vector::from_array(normal);
+    let along = (if n.z.abs() < 0.85 {
+        Vector::Z
+    } else {
+        Vector::X
+    })
+    .cross(n)
+    .normalize();
+    let across = n.cross(along);
+    let mut visible = 0;
+    for i in 0..RAYS {
+        let h = (i as f32 + 0.5) / RAYS as f32;
+        let angle = i as f32 * 2.3999631;
+        let (sin, cos) = angle.sin_cos();
+        let direction = (along * cos + across * sin) * h.sqrt() + n * (1.0 - h).sqrt();
+        let ray = Ray::new(point + n * (radius * 0.0007), direction);
+        visible += u32::from(tree.cast_local_ray(&ray, radius, false).is_none());
+    }
+    visible as f32 / RAYS as f32
+}

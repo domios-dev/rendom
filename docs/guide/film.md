@@ -2,6 +2,8 @@
 
 Build a shot end to end: shared-skeleton character, baked set, moving part, flat scene-value look, live preview, and final render.
 
+Every hard edge needs a bevel in the form, as a strip on the mesh, or in the normal map. Razor edges catch no light and look like plastic.
+
 ## Example
 
 ```slang flat.slang

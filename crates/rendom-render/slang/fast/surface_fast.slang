@@ -166,6 +166,8 @@ Surface meshSurfaceLod(Hit hit, uint2 skin_val, float3 view, float pixel)
     MeshMaterial own = mesh_materials[mesh_parts[skin.first_part + part].material];
     float3 rough = mesh_paint(own.roughs, uv);
     Surface s = plainSurface(own.colour * mesh_paint(own.colours, uv) * hit.colour, clamp(own.roughness * rough.g, 0.03, 1.0), hit.normal);
+    if (own.normals.levels != 0)
+        s.normal = meshMappedNormal(hit, lodTriangleOf(skin_val.x & ~LOD_SKIN_BIT), uv, own);
     s.metal = saturate(own.metal * rough.b);
     s.glow = own.glow * mesh_paint(own.glows, uv);
     return s;

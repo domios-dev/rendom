@@ -14,6 +14,8 @@ mod export;
 mod film;
 pub(crate) mod form;
 mod job;
+mod model;
+mod model_formula;
 pub(crate) mod knobs;
 mod play;
 mod probe;
@@ -44,6 +46,7 @@ pub const GROUPS: &[&[Command]] = &[
     retarget::COMMANDS,
     bake::COMMANDS,
     form::COMMANDS,
+    model::COMMANDS,
     film::COMMANDS,
     export::COMMANDS,
     job::COMMANDS,
