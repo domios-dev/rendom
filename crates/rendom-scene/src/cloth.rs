@@ -11,6 +11,20 @@ pub enum ClothKind {
     LightScarf,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClothSolver {
+    #[default]
+    Links,
+    Sheet,
+}
+
+impl ClothSolver {
+    fn is_links(&self) -> bool {
+        *self == Self::Links
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClothChain {
@@ -43,6 +57,8 @@ pub struct ClothCapsule {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClothSetup {
+    #[serde(default, skip_serializing_if = "ClothSolver::is_links")]
+    pub kind: ClothSolver,
     #[serde(default = "preroll")]
     pub preroll: f32,
     /// Replaces inferred body capsules when present.
@@ -60,6 +76,7 @@ fn preroll() -> f32 {
 impl Default for ClothSetup {
     fn default() -> Self {
         Self {
+            kind: ClothSolver::Links,
             preroll: preroll(),
             capsules: None,
             touch: Vec::new(),

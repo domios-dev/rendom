@@ -1,5 +1,7 @@
 //! Samples cloth histories in world metres and returns mesh-space skin matrices.
 
+pub(super) mod sheet;
+
 use super::cloth_support::{CLEARANCE, Support};
 use crate::identity::json;
 use crate::parts::Film;
@@ -961,6 +963,7 @@ pub(super) struct Sample {
 pub(crate) struct History {
     start: Tick,
     last: Tick,
+    stride: i64,
     joints: Vec<usize>,
     bones: Vec<BoneMatrix>,
     jumps: Vec<bool>,
@@ -969,9 +972,9 @@ pub(crate) struct History {
 impl History {
     pub(super) fn write_at(&self, tick: Tick, output: &mut [BoneMatrix]) {
         let offset = (tick.0 - self.start.0).clamp(0, self.last.0 - self.start.0);
-        let low = (offset / STEP) as usize;
-        let width = (self.last.0 - self.start.0 - low as i64 * STEP).clamp(1, STEP);
-        let part = (offset % STEP) as f32 / width as f32;
+        let low = (offset / self.stride) as usize;
+        let width = (self.last.0 - self.start.0 - low as i64 * self.stride).clamp(1, self.stride);
+        let part = (offset % self.stride) as f32 / width as f32;
         let stride = self.joints.len();
         let a = &self.bones[low * stride..][..stride];
         let high = low + 1;
@@ -1020,6 +1023,7 @@ pub(super) fn history(
     mesh: &Mesh,
     retarget_assets: Option<Digest>,
     meshes: &BTreeMap<Digest, Arc<Mesh>>,
+    sheet: Option<&sheet::Sheet>,
     sample: impl Fn(&FrameState, WorldBox) -> Sample,
 ) -> Result<Arc<History>, Error> {
     let shot = film
@@ -1086,11 +1090,16 @@ pub(super) fn history(
     else {
         unreachable!()
     };
-    let rig = Rig::new(
-        mesh.skeleton.as_ref().expect("skinned mesh"),
-        cloth,
-        cloth_setup.as_ref(),
-    )?;
+    let links = sheet
+        .is_none()
+        .then(|| {
+            Rig::new(
+                mesh.skeleton.as_ref().expect("skinned mesh"),
+                cloth,
+                cloth_setup.as_ref(),
+            )
+        })
+        .transpose()?;
     let mut scene = film.scene.clone();
     scene
         .objects
@@ -1149,6 +1158,20 @@ pub(super) fn history(
             .space()?;
         Ok::<_, Error>(sample(&state, space))
     };
+    let ground = field.as_ref().map_or(0.0, |f| f.settings.ground);
+    let wind_at = |tick: Tick, p| {
+        field
+            .as_ref()
+            .map_or([0.0; 3], |f| f.velocity(p, tick.seconds() as f32))
+    };
+    if let Some(sheet) = sheet {
+        let first = read(start, &mut supports)?;
+        let history =
+            Arc::new(sheet.history(start, end, first, mesh, ground, supports, read, wind_at)?);
+        remember(&mut cache, key, &history);
+        return Ok(history);
+    }
+    let rig = links.expect("links prepared without a sheet");
     let ahead = read(Tick((start.0 + STEP).min(end.0 - 1)), &mut supports)?;
     let first = read(start, &mut supports)?;
     let pose = rig.pose(&first, mesh);
@@ -1186,12 +1209,6 @@ pub(super) fn history(
             simulation
         })
         .collect();
-    let ground = field.as_ref().map_or(0.0, |f| f.settings.ground);
-    let wind_at = |tick: Tick, p| {
-        field
-            .as_ref()
-            .map_or([0.0; 3], |f| f.velocity(p, tick.seconds() as f32))
-    };
     let entry = if first.space.middle != ahead.space.middle {
         scale(sub(ahead.space.middle, first.space.middle), 1.0 / cloth::DT)
     } else {
@@ -1253,6 +1270,7 @@ pub(super) fn history(
     let mut history = History {
         start,
         last: Tick(end.0 - 1),
+        stride: STEP,
         joints,
         bones,
         jumps: Vec::new(),
@@ -1324,6 +1342,11 @@ pub(super) fn history(
         history.jumps.push(jump);
     }
     let history = Arc::new(history);
+    remember(&mut cache, key, &history);
+    Ok(history)
+}
+
+fn remember(cache: &mut VecDeque<(Digest, Arc<History>)>, key: Digest, history: &Arc<History>) {
     // Keep recently used shots, subject to a memory budget. A single long shot still fits as a unit.
     while cache.iter().map(|(_, h)| h.bones.len()).sum::<usize>() + history.bones.len() > 2_500_000
     {
@@ -1331,8 +1354,7 @@ pub(super) fn history(
             break;
         }
     }
-    cache.push_back((key, Arc::clone(&history)));
-    Ok(history)
+    cache.push_back((key, Arc::clone(history)));
 }
 
 pub(crate) fn is_pose_track(actor: &rendom_core::Name, name: &str) -> bool {
@@ -1362,6 +1384,15 @@ pub(crate) fn frame_inputs(
     if inputs.scene.wind.is_none() || actors.is_empty() || frames.is_empty() {
         return Ok(BTreeMap::new());
     }
+    let sampling = if actors.iter().any(|actor| {
+        matches!(&actor.build, Build::Mesh {
+        cloth_setup: Some(setup), ..
+    } if setup.kind == rendom_scene::cloth::ClothSolver::Sheet)
+    }) {
+        sheet::STRIDE
+    } else {
+        STEP
+    };
     let mut scene = inputs.scene.clone();
     let supports: Vec<_> = scene
         .objects
@@ -1425,7 +1456,15 @@ pub(crate) fn frame_inputs(
         let pre = cloth_setup
             .as_ref()
             .map_or_else(|| ClothSetup::default().preroll, |s| s.preroll);
-        prerolls.push((pre * cloth::HZ as f32).round() as i64);
+        let preroll_steps = if cloth_setup
+            .as_ref()
+            .is_some_and(|setup| setup.kind == rendom_scene::cloth::ClothSolver::Sheet)
+        {
+            sheet::preroll_steps(pre) * (sheet::STRIDE / STEP)
+        } else {
+            (pre * cloth::HZ as f32).round() as i64
+        };
+        prerolls.push(preroll_steps);
         asset_inputs.push(json(&(
             &actor.name,
             digest,
@@ -1474,7 +1513,8 @@ pub(crate) fn frame_inputs(
                     .chain(std::iter::once(open))
                     .max()
                     .unwrap_or(open);
-                Some((frame, ((last.0 - start.0 + STEP - 1) / STEP).max(0)))
+                let through = ((last.0 - start.0 + sampling - 1) / sampling).max(0);
+                Some((frame, through * (sampling / STEP)))
             })
             .collect();
         if asked.is_empty() {
@@ -1649,6 +1689,7 @@ mod tests {
                 &mesh,
                 None,
                 &BTreeMap::new(),
+                None,
                 |s, b| sample(&mesh, s, b),
             )
             .unwrap()
@@ -1701,6 +1742,7 @@ mod tests {
             &mesh,
             None,
             &BTreeMap::new(),
+            None,
             |state, space| {
                 let time = state.tick.seconds() as f32;
                 let position = time.rem_euclid(1.0);
@@ -1938,6 +1980,7 @@ mod tests {
                     &mesh,
                     None,
                     &BTreeMap::new(),
+                    None,
                     |s, b| sample(&mesh, s, b),
                 )
                 .unwrap();
@@ -1977,6 +2020,7 @@ mod tests {
                     &mesh,
                     None,
                     &BTreeMap::new(),
+                    None,
                     |s, b| sample(&mesh, s, b),
                 )
                 .unwrap();
@@ -2080,6 +2124,7 @@ mod tests {
                 &mesh,
                 None,
                 &BTreeMap::new(),
+                None,
                 |s, b| sample(&mesh, s, b),
             )
             .unwrap();

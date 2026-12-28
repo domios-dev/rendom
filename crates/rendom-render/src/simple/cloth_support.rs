@@ -128,11 +128,15 @@ impl Support {
     }
 
     pub(super) fn correction(&self, space: &WorldBox, point: Vec3) -> Vec3 {
+        self.correction_for(space, point, CLEARANCE)
+    }
+
+    pub(super) fn correction_for(&self, space: &WorldBox, point: Vec3, margin: f32) -> Vec3 {
         if space.size.iter().any(|&size| size <= 1e-6) {
             return [0.0; 3];
         }
         let own = rotate_back(space.turn, sub(point, space.middle));
-        let margins: Vec3 = std::array::from_fn(|i| space.size[i] * 0.5 + CLEARANCE - own[i].abs());
+        let margins: Vec3 = std::array::from_fn(|i| space.size[i] * 0.5 + margin - own[i].abs());
         if margins.iter().any(|&margin| margin <= 0.0) {
             return [0.0; 3];
         }
@@ -156,7 +160,7 @@ impl Support {
                     if lo.outward < 0.0 && hi.outward > 0.0)
                 });
                 let mut push = [0.0; 3];
-                let mut best = if enclosed { f32::INFINITY } else { CLEARANCE };
+                let mut best = if enclosed { f32::INFINITY } else { margin };
                 // On an outside face apply only the contact margin. For
                 // points in solid stone, take the shortest axial exit.
                 for (axis, pair) in hits.iter().enumerate() {
@@ -168,9 +172,9 @@ impl Support {
                             push = [0.0; 3];
                             push[axis] = hit.outward
                                 * if enclosed {
-                                    hit.distance + CLEARANCE
+                                    hit.distance + margin
                                 } else {
-                                    CLEARANCE - hit.distance
+                                    margin - hit.distance
                                 };
                         }
                     }
