@@ -137,7 +137,7 @@ float air_powder(float tau, float cos_theta)
     return lerp(1.0, lerp(0.55, 1.0, powder), saturate(0.5 - 0.5 * cos_theta));
 }
 
-// --- Shared 3D Light Grid hook (matches Turner's light_grid.slang v1 contract) ---
+// --- Shared 3D Light Grid hook (the v1 contract of light_grid.slang) ---
 #ifndef RENDOM_LIGHT_GRID
 #define RENDOM_LIGHT_GRID
 struct LightGridSample
@@ -147,7 +147,7 @@ struct LightGridSample
     float  coverage;
 };
 
-// Stub until Turner's light_grid.slang is enabled: returns coverage=0 so air falls
+// Stub until light_grid.slang is enabled: returns coverage=0 so air falls
 // back cleanly to directional sky + ground-bounce ambient.
 LightGridSample sampleLightGridVolume(float3 world_pos, float3 ray_dir, float phase_g)
 {
