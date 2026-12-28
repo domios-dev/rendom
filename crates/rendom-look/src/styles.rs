@@ -7,10 +7,11 @@
 //! stone. Paper and dots belong to the sheet and stand still. Edges are looked for in every sample.
 
 use crate::look::{Bind, Compile, Film, Finished, Moment, Numbers, Seen, include, list};
+use crate::world_strokes::WorldStrokeAsset;
 use crate::{DETAIL_ROWS, SLANG_FOLDER};
 use bytemuck::NoUninit;
 use rendom_core::{Error, Failure, Knob, Name, Setting, TICKS_PER_SECOND};
-use rendom_gpu::{Buffer, Kernel};
+use rendom_gpu::{Buffer, Device, Kernel};
 use rendom_graph::{BufferId, Graph};
 use rendom_scene::{FrameState, Look, Scene};
 use rendom_shader::ShaderSource;
@@ -699,6 +700,7 @@ pub struct Last<'a> {
     /// Behind the names of its shader.
     numbers: Numbers,
     copies: Option<Buffer>,
+    world_strokes: Option<WorldStrokeAsset>,
 }
 
 /// The numbers of the objects without a line.
@@ -767,7 +769,14 @@ impl<'a> Last<'a> {
                 bits => source.define("COPY_BITS", bits),
             }
         };
-        let last = source("last");
+        let world_strokes = match film.scene.film.picture_strokes.as_deref() {
+            Some(file) => Some(WorldStrokeAsset::load(film.folder, file)?),
+            None => None,
+        };
+        let last = match &world_strokes {
+            Some(ws) => ws.define_on(source("last")),
+            None => source("last"),
+        };
         let names = |file: &Path| (film.names)(film.scene, Some(&look), file, film.folder);
         let (last, names) = match film.scene.film.picture_file() {
             Some(file) => {
@@ -804,6 +813,7 @@ impl<'a> Last<'a> {
             fast: None,
             numbers: names.numbers,
             copies: None,
+            world_strokes,
         }))
     }
 
@@ -828,7 +838,14 @@ impl<'a> Last<'a> {
                 bits => source.define("COPY_BITS", bits),
             }
         };
-        let last_base = source("last").define("FAST_STYLE", 1);
+        let world_strokes = match film.scene.film.picture_strokes.as_deref() {
+            Some(file) => Some(WorldStrokeAsset::load(film.folder, file)?),
+            None => None,
+        };
+        let last_base = match &world_strokes {
+            Some(ws) => ws.define_on(source("last").define("FAST_STYLE", 1)),
+            None => source("last").define("FAST_STYLE", 1),
+        };
         let names = |file: &Path| (film.names)(film.scene, Some(&look), file, film.folder);
         let (last_base, names, style_text) = match film.scene.film.picture_file() {
             Some(file) => {
@@ -907,6 +924,7 @@ impl<'a> Last<'a> {
             }),
             numbers: names.numbers,
             copies: None,
+            world_strokes,
         }))
     }
 
@@ -921,6 +939,14 @@ impl<'a> Last<'a> {
     pub fn with_copies(mut self, copies: Option<Buffer>) -> Self {
         self.copies = copies;
         self
+    }
+
+    /// Uploads static world-stroke or baked paint-layer buffers once onto GPU memory.
+    pub fn with_gpu(mut self, gpu: &Device) -> Result<Self, Error> {
+        if let Some(ws) = &mut self.world_strokes {
+            ws.upload_static(gpu)?;
+        }
+        Ok(self)
     }
 
     /// Room for what the samples leave.
@@ -1127,7 +1153,8 @@ impl<'a> Last<'a> {
         };
         let rgba8 = g.temp_buffer("styled rgba8", 4 * u64::from(size[0]) * u64::from(size[1]));
         let colour_buf = finished_colour.unwrap_or(linear);
-        Bind::new(g, "picture", &fk.last_u8)
+        let prepared_ws = self.world_strokes.as_ref().map(|ws| ws.prepare(g, state, size));
+        let mut pass = Bind::new(g, "picture", &fk.last_u8)
             .constants("picture", &constants)
             .read("finished_colour", colour_buf)
             .read("finished_linear", linear)
@@ -1141,8 +1168,11 @@ impl<'a> Last<'a> {
             .read("rest", rest)
             .read("copy_rest", copies)
             .read("film_values", values)
-            .write("result_rgba8", rgba8)
-            .threads(size);
+            .write("result_rgba8", rgba8);
+        if let Some(ws) = prepared_ws {
+            pass = ws.bind(pass);
+        }
+        pass.threads(size);
         Ok(rgba8)
     }
 
@@ -1203,7 +1233,8 @@ impl<'a> Last<'a> {
         let picture = g.temp_buffer("styled", bytes);
         let styled_linear = g.temp_buffer("styled linear", bytes);
         let colour_buf = finished_colour.unwrap_or(linear);
-        Bind::new(g, "picture", &self.last)
+        let prepared_ws = self.world_strokes.as_ref().map(|ws| ws.prepare(g, state, size));
+        let mut pass = Bind::new(g, "picture", &self.last)
             .constants("picture", &constants)
             .read("finished_colour", colour_buf)
             .read("finished_linear", linear)
@@ -1218,8 +1249,11 @@ impl<'a> Last<'a> {
             .read("copy_rest", copies)
             .read("film_values", values)
             .write("result", picture)
-            .write("result_linear", styled_linear)
-            .threads(size);
+            .write("result_linear", styled_linear);
+        if let Some(ws) = prepared_ws {
+            pass = ws.bind(pass);
+        }
+        pass.threads(size);
         Ok(Finished {
             linear: styled_linear,
             picture,
@@ -1284,7 +1318,8 @@ impl<'a> Last<'a> {
         let picture = g.temp_buffer("styled", bytes);
         let linear = g.temp_buffer("styled linear", bytes);
         let copies = self.copies.as_ref().map_or(rest, |copies| g.buffer(copies));
-        Bind::new(g, "picture", &self.last)
+        let prepared_ws = self.world_strokes.as_ref().map(|ws| ws.prepare(g, state, size));
+        let mut pass = Bind::new(g, "picture", &self.last)
             .constants("picture", &constants)
             .read("finished_colour", done.picture)
             .read("finished_linear", done.linear)
@@ -1296,8 +1331,11 @@ impl<'a> Last<'a> {
             .read("copy_rest", copies)
             .read("film_values", values)
             .write("result", picture)
-            .write("result_linear", linear)
-            .threads(size);
+            .write("result_linear", linear);
+        if let Some(ws) = prepared_ws {
+            pass = ws.bind(pass);
+        }
+        pass.threads(size);
         Ok(Finished {
             linear,
             picture,

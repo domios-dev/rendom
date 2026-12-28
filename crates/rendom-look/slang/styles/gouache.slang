@@ -5,6 +5,7 @@ import hit;
 import finished;
 import names;
 #include "brush.slang"
+#include "world_strokes.slang"
 
 float gouache_step(float x, float steps, float edge_soft)
 {
@@ -83,7 +84,7 @@ float strokes_curved(Part part, float3 n_ref, float px_width, float stretch, boo
 }
 
 // Quiet direction-locked sky bands using swappable palette stops (`sky_low`, `sky_mid`, `sky_high`).
-float3 gouache_sky(float3 dir)
+float3 gouache_sky(int2 p, float3 dir)
 {
     float3 s0 = filmValue3(LOOK_SKY_LOW);
     float3 s2 = filmValue3(LOOK_SKY_MID);
@@ -105,7 +106,8 @@ float3 gouache_sky(float3 dir)
     else col = lerp(s2, s3, (hs - 0.667) * 3.0);
 
     float quiet_brush = smoothstep(-0.35, 0.55, broad) * 0.018 - 0.009;
-    return saturate(col + quiet_brush * lerp(float3(1.0), s0, 0.5));
+    float3 sky_col = saturate(col + quiet_brush * lerp(float3(1.0), s0, 0.5));
+    return apply_sky_strokes(p, dir, sky_col);
 }
 
 // Calm water (`part.water` only) using swappable palette (`water_near`, `water_far`, `glare`) and horizontal jags.
@@ -253,7 +255,7 @@ float3 paint_air_gouache(int2 p, Part part, float3 way, float3 col)
 
 float3 shade_part(int2 p, Part part, float3 way)
 {
-    if (part.object == 0) return paint_air_gouache(p, part, way, gouache_sky(part.home));
+    if (part.object == 0) return paint_air_gouache(p, part, way, gouache_sky(p, part.home));
     if (part.water) return paint_air_gouache(p, part, way, gouache_water(p, part, way));
 
     float3 pal_light_tint  = filmValue3(LOOK_LIGHT_TINT);
@@ -445,7 +447,13 @@ float3 shade_part(int2 p, Part part, float3 way)
     float brush_amp  = lerp(0.25, 0.85, brush_active);
     float3 warm_lift = (pal_light_tint - 0.5) * 0.048;
     float3 cool_dip  = (pal_shadow_tint - 1.0) * 0.036;
+#if HAS_PAINT_LAYER
+    // Dial down procedural shader strokes where a baked surface paint layer carries the brushwork.
+    col += (brush_step * brush_amp * (brush_step > 0.0 ? warm_lift : cool_dip)) * 0.12;
+    col = apply_world_strokes(p, part, saturate(col), q);
+#else
     col += brush_step * brush_amp * (brush_step > 0.0 ? warm_lift : cool_dip);
+#endif
 
     if (part.emissive)
     {

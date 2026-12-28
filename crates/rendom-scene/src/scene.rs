@@ -867,6 +867,10 @@ pub struct Film {
     /// Objects the last pass leaves bare, without a line: falling snow. At most four.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub picture_spared: Vec<Name>,
+    /// Optional world-anchored 3D strokes or baked paint layer JSON manifest (`rendom.strokes.3d/1`)
+    /// applied by the style pass (`film.picture`). Relative to the scene folder; zero cost when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_strokes: Option<String>,
     /// Operators of the film.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub operators: Vec<Operator>,
