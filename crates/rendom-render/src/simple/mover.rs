@@ -63,6 +63,7 @@ pub fn movers(
         None
     };
     groups
+        .filter(|group| group.hanging.is_none())
         .map(|group| Ok(Box::new(object(shaders, group, film, air.as_ref())?) as Box<dyn Mover>))
         .collect()
 }

@@ -14,6 +14,7 @@ pub mod meshlet;
 mod picture;
 pub mod retarget;
 pub mod cloth;
+pub mod rope;
 mod skin;
 mod walk;
 

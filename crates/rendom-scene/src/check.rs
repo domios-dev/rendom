@@ -662,10 +662,8 @@ pub(crate) fn check_located(
                 let light_ok = hang.light.as_ref().is_none_or(|light| {
                     scene.looks.get(&light.look).is_some_and(|look| {
                         look.kind.as_str() == "light.small" && look.lights.is_none() && look.behind.is_none()
-                    }) && scene.objects.iter().filter(|other| {
-                        matches!(&other.build, Build::Mesh { hang: Some(h), .. }
-                            if h.light.as_ref().is_some_and(|l| l.look == light.look))
-                    }).count() == 1
+                    }) && scene.objects.iter().flat_map(Object::hanging_lights)
+                        .filter(|other| other.look == light.look).count() == 1
                 });
                 if !ticks.is_empty() || !hang.valid(cloth) || !light_ok {
                     errors.push(locate(refused("hang.invalid",
@@ -963,6 +961,8 @@ pub(crate) fn check_located(
                 table,
                 operators,
                 sizes: _,
+                hang,
+                cloth_setup,
             } => {
                 for name in of.iter().filter(|name| !scene.models.contains_key(name)) {
                     errors.push(locate(
@@ -970,6 +970,33 @@ pub(crate) fn check_located(
                         &format!("{obj_path}/build/of"),
                         obj_path,
                     ));
+                }
+                if let Some(hang) = hang {
+                    let light_ok = object.hanging_lights().all(|light| {
+                        scene.looks.get(&light.look).is_some_and(|look| {
+                            look.kind.as_str() == "light.small" && look.lights.is_none() && look.behind.is_none()
+                        }) && scene.objects.iter().flat_map(Object::hanging_lights)
+                            .filter(|other| other.look == light.look).count() == 1
+                    });
+                    let setup_ok = crate::cloth::validate(&[], cloth_setup.as_ref()).is_ok()
+                        && cloth_setup.as_ref().is_none_or(|setup| {
+                            let mut seen = BTreeSet::new();
+                            setup.capsules.is_none() && setup.touch.iter().all(|name| {
+                                seen.insert(name) && scene.object(name.as_str()).is_some_and(|target| {
+                                    matches!(&target.build, Build::Solid { .. })
+                                        || matches!(&target.build, Build::Mesh { ticks, .. } if ticks.is_empty())
+                                })
+                            })
+                        });
+                    if !hang.valid(scene, &object.name, of) || !light_ok || !setup_ok
+                        || table.rows() != 0 || !operators.nodes.is_empty()
+                    {
+                        errors.push(locate(refused("rope.invalid",
+                            "invalid hanging line, body, light or contact".into(),
+                            "use 1–24 links, one centred mesh link model, solid anchors and supports, unique light.small looks, and an empty table and operators"),
+                            &format!("{obj_path}/build/hang"), obj_path));
+                    }
+                    continue;
                 }
                 (table, operators, table.check_copies(of.len()))
             }

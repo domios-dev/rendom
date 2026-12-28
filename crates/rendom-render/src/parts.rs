@@ -82,6 +82,8 @@ pub struct Group {
     pub casts: bool,
     /// Are its rows copies of models?
     pub copies: bool,
+    /// Does a line history provide the world poses of these copies?
+    pub hanging: Option<ObjectId>,
     /// When its triangles become others, if it is a mesh that changes or copies one ([`Scene::changes`]).
     pub changes: Vec<Tick>,
     /// Is it a mesh of triangles? Then its box says little about its surface.
@@ -97,7 +99,7 @@ pub struct Group {
 impl Group {
     /// Will its triangles become others after this tick?
     pub fn changes_after(&self, tick: Tick) -> bool {
-        self.changes.last().is_some_and(|last| *last > tick)
+        self.hanging.is_some() || self.changes.last().is_some_and(|last| *last > tick)
     }
 }
 
@@ -122,6 +124,31 @@ impl World {
         let mut joined: Vec<PieceRest> = Vec::new();
         let mut groups = Vec::new();
         for object in scene.by_name() {
+            if let rendom_scene::Build::Copies { of, hang: Some(line), .. } = &object.build {
+                let variants = std::iter::repeat_n(&of[0], usize::from(line.links))
+                    .chain(line.bodies.iter().map(|body| &body.model));
+                for (i, model) in variants.enumerate() {
+                    for part in &scene.models[model] {
+                        let (table, _) = part.pieces().expect("a model part has pieces");
+                        let mut rest = table.pieces(part.id())?;
+                        if rest.is_empty() {
+                            continue;
+                        }
+                        for piece in &mut rest {
+                            piece.seed = rendom_core::random::of_element(piece.seed, i as u32);
+                        }
+                        let first = joined.len() as u32;
+                        joined.extend(rest);
+                        groups.push(Group {
+                            object: part.id(), table, graph: Graph::default(), first,
+                            casts: object.casts && part.casts, copies: false, hanging: Some(object.id()),
+                            changes: Vec::new(), mesh: matches!(part.build, rendom_scene::Build::Mesh { .. }),
+                            skinned: false, stored: None, still: None,
+                        });
+                    }
+                }
+                continue;
+            }
             let Some((table, graph)) = object.pieces() else {
                 continue;
             };
@@ -136,6 +163,7 @@ impl World {
                     first,
                     casts: object.casts,
                     copies: matches!(object.build, rendom_scene::Build::Copies { .. }),
+                    hanging: None,
                     changes: scene.changes(object),
                     mesh: matches!(object.build, rendom_scene::Build::Mesh { .. }),
                     skinned: false,

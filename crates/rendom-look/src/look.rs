@@ -876,9 +876,7 @@ pub fn inherits_fog_wind(scene: &Scene) -> bool {
 
 /// Does no shader or distance function of the film ask for the time?
 pub(crate) fn is_timeless_scene(scene: &Scene, folder: &Path) -> bool {
-    if scene.objects.iter().any(|object| matches!(
-        &object.build, rendom_scene::Build::Mesh { hang: Some(hang), .. } if hang.light.is_some()
-    )) {
+    if scene.objects.iter().any(|object| object.hanging_lights().next().is_some()) {
         return false;
     }
     let films = &scene.film;
