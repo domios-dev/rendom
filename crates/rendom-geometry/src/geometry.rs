@@ -306,6 +306,7 @@ pub struct Now {
     steps: u32,
     only_landed: bool,
     fast_mode: bool,
+    fast_reflections: bool,
     pub(crate) moment: Option<Moment>,
     read: Option<[Readback; 2]>,
 }
@@ -890,6 +891,7 @@ impl Geometry {
             steps: self.steps,
             only_landed: false,
             fast_mode: false,
+            fast_reflections: false,
             moment: None,
             read: None,
         })
@@ -1112,7 +1114,7 @@ impl Now {
             ),
         ];
         for (idx, (names, ranges, into)) in both.into_iter().enumerate() {
-            if ranges.is_empty() || (self.fast_mode && idx == 1) {
+            if ranges.is_empty() || (self.fast_mode && !self.fast_reflections && idx == 1) {
                 continue;
             }
             let build = Build {
@@ -1162,8 +1164,9 @@ impl Now {
     }
 
     /// Enables fast-rasterizer acceleration mode (in-place skinned BLAS refit and skipping unused unlit TLAS).
-    pub fn set_fast_mode(&mut self, on: bool) {
+    pub fn set_fast_mode(&mut self, on: bool, reflections: bool) {
         self.fast_mode = on;
+        self.fast_reflections = reflections;
     }
 
     /// From now on rays meet only what has landed, planes and the field, until this is taken back. For light that is

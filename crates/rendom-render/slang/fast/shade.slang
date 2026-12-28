@@ -24,6 +24,9 @@ StructuredBuffer<uint> face_normals;
 #include "shaft_columns.slang"
 StructuredBuffer<ShaftColumn> shaft_columns;
 #endif
+#if WATER_REFLECTION
+#include "water_reflection.slang"
+#endif
 static const float HALO_SIZES = 4.0;
 
 StructuredBuffer<Hit> hits;
@@ -597,6 +600,10 @@ void main(uint3 id : SV_DispatchThreadID)
         sum += k.colour * lerp(bounce_spill, amb_sky, sky_vis);
     }
 
+#if WATER_REFLECTION
+    if ((s.is_lamp & FAST_WATER) != 0u && frame.bounces != 0u)
+        sum += water_reflection(st, ray, h, k);
+#endif
     sum *= dim_scale;
 
     if (sparams.foggy != 0u) applyFog(st, ray, h.distance, h.object, pixel, sum);
