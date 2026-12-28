@@ -131,6 +131,9 @@ def main():
         for file in sorted((slang / folder).iterdir()):
             put(file, f"{slang.name}/{folder}/{file.name}", "text of a licence of a part of Slang")
     put(rust, "licences/rust-libraries.txt", "texts of the licences of the Rust libraries")
+    for file in ("LICENSE", "NOTICE.md"):
+        put(ROOT / "crates/rendom-model/vendor/xatlas" / file, f"licences/xatlas-{file}", "xatlas and included MIT notices")
+    put(ROOT / "crates/rendom-model/vendor/pmp-notice/LICENSE.txt", "licences/PMP-LICENSE.txt", "PMP remeshing algorithm, MIT")
     for file, licence in FONTS.items():
         put(ROOT / file, f"licences/{Path(file).name}", f"text of the licence of a font: {licence}")
 

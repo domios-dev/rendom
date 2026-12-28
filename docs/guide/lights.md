@@ -23,12 +23,9 @@ rendom frame --scene scene.json --at 0f
 - `looks.<name>.values.draw` & `draw_wide` (`rim`, `key`, defaults `0`, `0.3`): `draw` `3`–`5` rims curved or angled edges; `draw_wide` `0.08` hairline to `0.6` broad.
 - `looks.<name>.values.place` & `angle` (`small`, `spot`, `angle` default `24` deg): `place` in metres; `18` tight beam, `50` wide wash (`beam` default `1`).
 
-A light may name a thing: `looks.<name>.lights keep` or `looks.<name>.behind keep` finds place and direction by itself (`rendom guide backlight`); an unknown name is refused (`scene.unknown_name`).
+A light may name a thing: `looks.<name>.lights keep` or `looks.<name>.behind keep` finds place and direction automatically (`rendom guide backlight`, unknown names fail with `scene.unknown_name`). For a thin pixel-width rim line on mesh silhouettes, see `rendom guide rim`.
 
-Fast gives area shadows to a key wider than 3° and to the strongest small lamps with radii above 1 mm, with two lights total. Dense lamp arrays keep their per-surface shadow choice.
-At 1080p on an RTX 4090, paired measurements added a median 1.1 ms with one qualifying light and 1.5 ms with two. The visibility pass runs only when a light qualifies.
-
-Lights work on the whole scene by themselves (unlike material looks, which objects name with `keep.look`). Existing looks and active values: `rendom scene show` and `rendom scene show <look>`. All values: `rendom guide list materials key` and `rendom guide list presets`.
+Fast gives area shadows to a key wider than 3° and to the two strongest small lamps with radii above 1 mm (two lights total; dense arrays keep per-surface shadow choice). Lights act scene-wide. All values: `rendom guide list materials key` and `rendom guide list presets`.
 
 ## Picture
 

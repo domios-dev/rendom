@@ -27,9 +27,29 @@ fn font(bold: bool) -> &'static Font {
     }
 }
 
+/// An optional operating-system typeface. Falls back to the embedded sheet font.
+pub struct Typeface(Option<Font>);
+
+impl Typeface {
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self(Font::from_bytes(bytes, FontSettings::default()).ok())
+    }
+
+    pub fn measure(&self, text: &str, px: f32) -> (u32, u32) {
+        measure_with(self.0.as_ref().unwrap_or_else(|| font(false)), text, px)
+    }
+
+    pub fn draw(&self, canvas: &mut Canvas, x: i32, y: i32, text: &str, px: f32, color: Rgb) {
+        draw_with(self.0.as_ref().unwrap_or_else(|| font(false)), canvas, x, y, text, px, color)
+    }
+}
+
 /// Returns `(width_px, line_height_px)` for a single line of text at `px` pixels.
 pub fn measure_text(text: &str, px: f32, bold: bool) -> (u32, u32) {
-    let f = font(bold);
+    measure_with(font(bold), text, px)
+}
+
+fn measure_with(f: &Font, text: &str, px: f32) -> (u32, u32) {
     let line_h = f
         .horizontal_line_metrics(px)
         .map(|m| m.new_line_size.ceil().max(px))
@@ -44,7 +64,10 @@ pub fn measure_text(text: &str, px: f32, bold: bool) -> (u32, u32) {
 
 /// Draws a single line of text anchored at its top-left corner `(x, y)`.
 pub fn draw_text(canvas: &mut Canvas, x: i32, y: i32, text: &str, px: f32, color: Rgb, bold: bool) {
-    let f = font(bold);
+    draw_with(font(bold), canvas, x, y, text, px, color);
+}
+
+fn draw_with(f: &Font, canvas: &mut Canvas, x: i32, y: i32, text: &str, px: f32, color: Rgb) {
     let ascent = f
         .horizontal_line_metrics(px)
         .map(|m| m.ascent)

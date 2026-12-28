@@ -76,11 +76,34 @@ pub struct FrameState {
     pub values: BTreeMap<Name, f32>,
 }
 
-/// The state of the film at a tick. The same question always has the same answer; no other
-/// tick is looked at. A place that only the card knows is no error here, but in
-/// [`ObjectState::space`].
-pub fn state_at(scene: &Scene, strikes: &Strikes, tick: Tick) -> Result<FrameState, Error> {
-    let (shot, shot_end) = shot_at(scene, strikes, tick)?;
+thread_local! {
+    static VIEW_CAMERA: std::cell::Cell<Option<Camera>> = const { std::cell::Cell::new(None) };
+}
+
+/// Overrides the camera for viewport draws on this thread. The source shot keys stay available
+/// through `camera_at` and no object, track or shutter state changes.
+pub fn with_view_camera<T>(camera: Camera, draw: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Camera>);
+    impl Drop for Restore {
+        fn drop(&mut self) { VIEW_CAMERA.set(self.0); }
+    }
+    let _restore = Restore(VIEW_CAMERA.replace(Some(camera)));
+    draw()
+}
+
+pub fn check_view_camera(camera: &Camera) -> Result<(), Error> {
+    if let Some(message) = check_camera(camera) {
+        return Err(Error::new(Failure::Refused, "scene.bad_camera", message,
+            "give a finite position, target and lens without a vertical view"));
+    }
+    Ok(())
+}
+
+pub fn camera_at(scene: &Scene, strikes: &Strikes, tick: Tick) -> Result<Camera, Error> {
+    evaluate_camera(shot_at(scene, strikes, tick)?.0, strikes, tick)
+}
+
+fn evaluate_camera(shot: &Shot, strikes: &Strikes, tick: Tick) -> Result<Camera, Error> {
     let of = camera_of(&shot.name);
     let keys = shot.camera.iter();
     let keys = keys.map(|key| (&key.at, key.ease, camera_to_array(&key.camera)));
@@ -94,6 +117,19 @@ pub fn state_at(scene: &Scene, strikes: &Strikes, tick: Tick) -> Result<FrameSta
             "add a key, so that the camera goes around its target",
         ));
     }
+    Ok(camera)
+}
+
+fn view_camera(shot: &Shot, strikes: &Strikes, tick: Tick) -> Result<Camera, Error> {
+    VIEW_CAMERA.get().map_or_else(|| evaluate_camera(shot, strikes, tick), Ok)
+}
+
+/// The state of the film at a tick. The same question always has the same answer; no other
+/// tick is looked at. A place that only the card knows is no error here, but in
+/// [`ObjectState::space`].
+pub fn state_at(scene: &Scene, strikes: &Strikes, tick: Tick) -> Result<FrameState, Error> {
+    let (shot, shot_end) = shot_at(scene, strikes, tick)?;
+    let camera = view_camera(shot, strikes, tick)?;
     let objects = scene
         .objects
         .iter()
@@ -143,18 +179,7 @@ pub fn update_state_at(
     state: &mut FrameState,
 ) -> Result<(), Error> {
     let (shot, shot_end) = shot_at(scene, strikes, tick)?;
-    let of = camera_of(&shot.name);
-    let keys = shot.camera.iter();
-    let keys = keys.map(|key| (&key.at, key.ease, camera_to_array(&key.camera)));
-    let camera = array_to_camera(eval_keys(&in_order(&of, keys, strikes)?, tick)?);
-    if let Some(fault) = check_camera(&camera) {
-        return Err(Error::new(
-            Failure::Refused,
-            "scene.bad_camera",
-            format!("{of} at tick {}: {fault}", tick.0),
-            "add a key, so that the camera goes around its target",
-        ));
-    }
+    let camera = view_camera(shot, strikes, tick)?;
     state.tick = tick;
     if state.shot != shot.name {
         state.shot = shot.name.clone();
@@ -199,6 +224,7 @@ fn is_static_rest_object(object: &Object) -> bool {
 /// Does the camera rest at this moment: between two equal keys, after a key that holds, and outside the first and last
 /// key? It follows from the keys and the moment alone.
 pub fn camera_rests(scene: &Scene, strikes: &Strikes, state: &FrameState) -> bool {
+    if VIEW_CAMERA.get().is_some() { return false; }
     let shot = scene.shots.iter().find(|s| s.name == state.shot);
     let Some(shot) = shot else { return false };
     let begun = |key: &CameraKey| {

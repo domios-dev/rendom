@@ -287,9 +287,10 @@ pub(crate) struct Meshes {
     patterns: Option<Patterns>,
     /// Skinned actors and their shared bind-pose buffers, if any mesh carries a skeleton.
     pub skinning: Option<Skinning>,
-    /// The `&Mesh` behind each entry of `meshes` (static deduplicated; one entry per skinned actor),
+    /// Identity addresses used only for matching live inputs, not for accessing mesh data.
+    /// One per entry of `meshes` (static deduplicated; one entry per skinned actor),
     /// their optional content digests, and whether each entry is skinned.
-    entries: Vec<*const Mesh>,
+    entries: Vec<usize>,
     entry_keys: Vec<Option<Digest>>,
     entries_skinned: Vec<bool>,
     /// Number of static compacted BLASes inside `shapes` (for cache reuse accounting).
@@ -866,7 +867,7 @@ impl Meshes {
             patterns: Patterns::new(gpu, &entries)?,
             skinning,
             entries_skinned: entries.iter().map(|m| m.skeleton.is_some()).collect(),
-            entries: entries.into_iter().map(std::ptr::from_ref).collect(),
+            entries: entries.into_iter().map(|mesh| std::ptr::from_ref(mesh).addr()).collect(),
             entry_keys,
             static_blas_count,
             meshlets,
@@ -912,11 +913,11 @@ impl Meshes {
                 .zip(&self.entries_skinned)
                 .position(|(old, &skinned)| !skinned && *old == Some(k));
         }
-        static_entry_index(&self.entries, &self.entries_skinned, std::ptr::from_ref(mesh))
+        static_entry_index(&self.entries, &self.entries_skinned, std::ptr::from_ref(mesh).addr())
     }
 
     /// Every entry in `meshes`, in buffer order (for building `mesh_skins`).
-    pub fn entries(&self) -> &[*const Mesh] {
+    pub fn entries(&self) -> &[usize] {
         &self.entries
     }
 
@@ -993,17 +994,17 @@ impl Meshes {
 }
 
 /// Finds the static (non-skinned) entry matching `mesh` so a model lookup never aliases a skinned actor's BLAS.
-fn static_entry_index(entries: &[*const Mesh], entries_skinned: &[bool], mesh: *const Mesh) -> Option<usize> {
+fn static_entry_index(entries: &[usize], entries_skinned: &[bool], mesh: usize) -> Option<usize> {
     entries
         .iter()
         .zip(entries_skinned)
-        .position(|(old, &skinned)| !skinned && std::ptr::eq(*old, mesh))
+        .position(|(old, &skinned)| !skinned && *old == mesh)
 }
 
 #[test]
 fn static_entry_lookup_never_aliases_a_skinned_actor() {
-    let a = std::ptr::dangling::<Mesh>();
-    let b = a.wrapping_add(1);
+    let a = 1;
+    let b = 2;
     let entries = [a, b, a];
     let skinned = [true, false, false];
     assert_eq!(static_entry_index(&entries, &skinned, a), Some(2));

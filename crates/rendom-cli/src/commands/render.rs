@@ -672,6 +672,7 @@ impl Finishers {
         out_dir: PathBuf,
         format: FileFormat,
         expected: IntegrityConfig,
+        playback: Option<super::cache::writer::Publisher>,
         outcomes: mpsc::Sender<WriteOutcome>,
         finish_us: Arc<AtomicU64>,
         write_us: Arc<AtomicU64>,
@@ -684,6 +685,7 @@ impl Finishers {
         for number in 0..workers {
             let (from, writer, out_dir) = (from.clone(), writer.clone(), out_dir.clone());
             let outcomes = outcomes.clone();
+            let playback = playback.clone();
             let finish_us = finish_us.clone();
             let write_us = write_us.clone();
             let work = move || {
@@ -705,17 +707,22 @@ impl Finishers {
                     finish_us.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
                     drop(done.drawn);
                     match ready {
-                        Ok(ready) => hand_to_writer(
-                            &writer,
-                            &out_dir,
-                            format,
-                            ready,
-                            ticket,
-                            frame,
-                            done.gpu_started_at,
-                            &outcomes,
-                            write_us.clone(),
-                        ),
+                        Ok(ready) => {
+                            if let Some(playback) = &playback {
+                                playback.film_png(ticket.identity(), &ready);
+                            }
+                            hand_to_writer(
+                                &writer,
+                                &out_dir,
+                                format,
+                                ready,
+                                ticket,
+                                frame,
+                                done.gpu_started_at,
+                                &outcomes,
+                                write_us.clone(),
+                            );
+                        }
                         Err(error) => {
                             let outcome = ticket.fail(DrawError::with_details(&error.code, &error.message, &error.next));
                             let _ = outcomes.send(WriteOutcome::Refused { frame, error, outcome });
@@ -1184,12 +1191,23 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         ..Default::default()
     };
 
+    let playback = if quality_name == Quality::FILM
+        && quality.file == FileFormat::Png16Small
+        && std::env::var_os("RENDOM_SHADERS").is_none()
+    {
+        let settings = super::cache::settings::Settings::read().unwrap_or_default();
+        super::cache::settings::disk_for_scene(settings.disk(), &asked.scene)
+            .and_then(|(disk, scene)| super::cache::writer::Writer::start(disk, scene, 0))
+    } else {
+        None
+    };
     let finishers = Finishers::new(
         finishers_count,
         writer,
         asked.out_dir.clone(),
         quality.file,
         expected_integrity,
+        playback.as_ref().map(super::cache::writer::Writer::publisher),
         outcome_tx,
         finish_cpu_us.clone(),
         write_queue_us.clone(),
@@ -1402,6 +1420,9 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         );
     }
     let all_files_done = Instant::now();
+    if let Some(playback) = playback {
+        playback.finish();
+    }
 
     if stopped_by_signal {
         let _ = cleanup_temp_files(&asked.out_dir);

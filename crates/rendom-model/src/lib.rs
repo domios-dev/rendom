@@ -1,0 +1,123 @@
+//! Prepare static triangle models in metres for rendering.
+
+mod atlas;
+mod bevel;
+mod check;
+mod deviation;
+mod even;
+mod formula;
+mod glb;
+mod light;
+mod maps;
+mod mixed;
+mod paint;
+mod part_conflicts;
+mod parts;
+mod planar;
+mod quality;
+mod regional;
+mod regions;
+mod relax;
+mod repair;
+mod round;
+mod round_preview;
+mod structured;
+mod view;
+
+pub use atlas::{Atlas, unwrap};
+pub use bevel::{Bevel, BevelReport, bevel};
+pub use check::{Check, HardEdges, RazorPlace, check, hard_edges};
+pub use deviation::{ErrorPicture, ErrorRegion, error_picture};
+pub use even::{Even, EvenOptions, Project, even};
+pub use formula::{Formula, FormulaMaps, VectorSampler, formula_maps, project_formula};
+pub use glb::write;
+pub use light::{Light, Limit, auto_light, light};
+pub use maps::{Maps, maps};
+pub use mixed::{Mixed, mixed};
+pub use paint::{Painted, paint_atlas, paint_views, views};
+pub use part_conflicts::{FaceFight, FightKind, face_fights};
+pub use parts::{
+    Axis, BuiltPart, FittedPart, ModelSpec, PartSpec, PartsReport, Placement, Primitive, Relation,
+    Repeat, Wear, build_parts, fit_part_mesh, parts_slang, read_parts_spec, write_parts_spec,
+};
+pub use planar::{Planar, planar};
+pub use quality::{TriangleQuality, triangle_quality};
+pub use regional::{RegionMethod, RegionalChange, remesh_regions};
+pub use regions::{Border, Region, RegionKind, Regions, region_picture, regions};
+pub use relax::{Relaxed, relax};
+pub use repair::{Repair, separate};
+pub use round::{History, Round, Settings, read_round, restore};
+pub use round_preview::{
+    BACKGROUND, BevelSpotCheck, PANEL, RegionTag, RoundMetrics, RoundPreview, RoundReference,
+    SHADED_PANEL, Verdict, judge_model,
+};
+pub use view::{Silhouette, compare};
+
+use rendom_core::{Error, Failure};
+use rendom_mesh::Mesh;
+use std::io::Write;
+use std::path::Path;
+
+/// Export the Slang primitives used by standalone workshop formulas.
+pub fn write_library(path: &Path) -> Result<(), Error> {
+    save(path, include_bytes!("../forms/model-forms.slang"))
+}
+
+pub fn read(path: &Path) -> Result<Mesh, Error> {
+    let model = Mesh::read(path)?;
+    if model.skeleton.is_some() || !model.moments.is_empty() {
+        return Err(refused(
+            "the workshop works on one static surface",
+            "export one pose or one baked frame",
+        ));
+    }
+    if model.triangles.is_empty() {
+        return Err(refused(
+            "the model has no triangles",
+            "supply a GLB with a static triangle surface",
+        ));
+    }
+    Ok(model)
+}
+
+fn refused(message: impl Into<String>, next: &str) -> Error {
+    Error::new(Failure::Refused, "model.surface", message, next)
+}
+
+pub(crate) fn save(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    let error = |e: std::io::Error| {
+        Error::new(
+            Failure::Engine,
+            "model.write",
+            format!("{}: {e}", path.display()),
+            "check the output path",
+        )
+    };
+    let folder = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(folder).map_err(error)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(folder).map_err(error)?;
+    temporary.write_all(bytes).map_err(error)?;
+    temporary.as_file().sync_all().map_err(error)?;
+    rendom_files::replace(temporary.path(), path).map_err(error)
+}
+
+pub(crate) fn png(size: [u32; 2], pixels: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, size[0], size[1]);
+    encoder.set_color(png::ColorType::Rgba);
+    let error = |e: png::EncodingError| {
+        Error::new(
+            Failure::Engine,
+            "model.png",
+            e.to_string(),
+            "check the image size",
+        )
+    };
+    let mut writer = encoder.write_header().map_err(error)?;
+    writer.write_image_data(pixels).map_err(error)?;
+    writer.finish().map_err(error)?;
+    Ok(bytes)
+}

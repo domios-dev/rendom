@@ -17,9 +17,9 @@ pub use check::{other_spelling, path_fault};
 pub use read::{OBJECT_RELATION_KEYS, keep_tables, read_table_ref, shapes_twice};
 pub use scene::{
     Build, CameraKey, Ease, BANDS, End, FLAT, Film, Fit, Group, IkKind, IkSpace, IkTarget, LayerFile, Look, MOST_BANDS, Object, Picture, RetargetSpec, SCHEMA, Scene, Seen, Shot,
-    Speed, TABLE_SCHEMA, TableFile, TableMaker, Track, TrackKey, OWN_COLOURS, own_colours,
+    Speed, TABLE_SCHEMA, TableFile, TableMaker, Track, TrackKey, OWN_COLOURS, own_colours, turn_from_angles,
 };
-pub use state::{FrameState, ObjectState, WorldBox, camera_rests, event_ticks, state_at, update_state_at, wake_objects, wind_field};
+pub use state::{FrameState, ObjectState, WorldBox, camera_at, camera_rests, check_view_camera, event_ticks, state_at, update_state_at, wake_objects, wind_field, with_view_camera};
 pub use table_bin::{
     TABLE_ALIGN, TABLE_BIN_SCHEMA, TABLE_EXT, TABLE_HEADER_START, TABLE_MAGIC, TableColumnInfo,
     TableHeader,

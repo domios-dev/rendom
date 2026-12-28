@@ -432,6 +432,7 @@ struct Named {
     unlit: u32,
     /// The first of its parts, counted from 1.
     parts: u32,
+    mesh: u32,
 }
 
 /// The colours of the files of triangles, as `mesh_skin.slang` reads them.
@@ -1261,6 +1262,9 @@ impl<'a> Look<'a> {
         if !wanted {
             return None;
         }
+        if self.screen_rim() {
+            return Some("focus is off: a screen-space rim needs neighboring pixels from the same sample");
+        }
         if self.film.scene.film.picture.is_some() {
             return Some("focus is off: the style of this film (film.picture) needs all pixels drawn alike");
         }
@@ -1276,10 +1280,22 @@ impl<'a> Look<'a> {
     /// alone, so a frame drawn by itself has the same. The value `still` of the finish turns it off.
     pub fn repeats(&self, state: &FrameState) -> bool {
         let wanted = self.finish_values(state).is_ok_and(|v| v.1.still >= 0.5);
-        if !wanted || !self.timeless {
+        if !wanted || !self.timeless || self.screen_rim() {
             return false;
         }
         rendom_scene::camera_rests(self.film.scene, self.film.strikes, state)
+    }
+
+    fn screen_rim(&self) -> bool {
+        let scene = self.film.scene;
+        scene.looks.iter().any(|(name, look)| {
+            look.kind.as_str() == "light.rim"
+                && (look.values.iter().any(|(key, value)| {
+                    key.as_str() == "screen_width" && value.first().is_some_and(|&width| width > 0.0)
+                }) || Name::new(&format!("{name}.screen_width")).ok().is_some_and(|key| {
+                    scene.tracks.get(&key).is_some_and(|track| track.keys.iter().any(|key| key.value > 0.0))
+                }))
+        })
     }
 
     /// The buffers with values of single pieces that the looks of the film read, by name. The caller gives them in
@@ -1541,6 +1557,7 @@ impl<'a> Look<'a> {
                     snow: snow.get(look).copied().unwrap_or(0.0),
                     unlit: u32::from(!object.casts || unlit_copies),
                     parts: 0,
+                    mesh: 1,
                 });
             }
         }
@@ -1561,6 +1578,7 @@ impl<'a> Look<'a> {
                     snow: snow.get(&o.look).copied().unwrap_or(0.0),
                     unlit: u32::from(unlit),
                     parts: parts.get(&o.name).copied().unwrap_or(0),
+                    mesh: u32::from(matches!(&o.build, rendom_scene::Build::Mesh { .. })),
                 })
             })
             .collect();
@@ -2310,6 +2328,7 @@ impl<'a> Look<'a> {
                 .read("shape_rows", v.shape_rows)
                 .read("shape_faces", v.shape_faces)
                 .read("hits", hits)
+                .read("named", v.named)
                 .read("shown", shown)
                 .read("stage", v.stage)
                 .read("lamps", lamps)
@@ -2380,6 +2399,7 @@ impl<'a> Look<'a> {
         let alike = self.repeats(state) || self.film.scene.film.picture.is_some();
         if let Some(tile) = tile_of(size)
             && !alike
+            && !self.screen_rim()
             && sampling.focus > 0.0
             && rounds > first
             && samples > first
@@ -2621,6 +2641,22 @@ impl<'a> Look<'a> {
             .read("src", cleaned)
             .write("sum", light)
             .threads(size);
+    }
+
+    /// Finishes an intermediate picture without changing the light sum used by later samples.
+    pub fn preview(
+        &self,
+        g: &mut Graph,
+        mut sums: Sums,
+        state: &FrameState,
+        size: [u32; 2],
+        samples: u32,
+        frame: u32,
+    ) -> Result<Finished, Error> {
+        let copy = g.temp_buffer("preview light sum", 12 * u64::from(size[0] * size[1]));
+        g.copy(sums.light, copy);
+        sums.light = copy;
+        self.finish(g, sums, state, size, samples, frame)
     }
 
     /// From the sum of `samples` samples to the picture. `state` is that at the frame's own tick.

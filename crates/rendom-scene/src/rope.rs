@@ -31,7 +31,7 @@ impl Anchor {
         }
     }
 
-    fn valid(&self, scene: &Scene, own: &Name) -> bool {
+    pub(crate) fn valid(&self, scene: &Scene, own: &Name) -> bool {
         let at = match self {
             Self::World(at) => at,
             Self::Object { object, at } => {
@@ -115,7 +115,7 @@ impl Line {
             && self.to.as_ref().is_none_or(|anchor| anchor.valid(scene, own))
             && models.first().and_then(|model| scene.models.get(model)).is_some_and(|objects| {
                 matches!(objects.as_slice(), [object] if matches!(object.build, Build::Mesh { .. })
-                    && object.at == [0.0; 3] && object.yaw == 0.0 && object.size.iter().all(|s| *s > 0.0))
+                    && object.at == [0.0; 3] && !object.has_turn() && object.size.iter().all(|s| *s > 0.0))
             })
             && self.bodies.len() <= 24
             && self.bodies.iter().all(|body| {

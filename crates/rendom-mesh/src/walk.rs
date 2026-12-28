@@ -564,9 +564,8 @@ impl Walk<'_> {
         }
     }
 
-    fn paint(&mut self, info: &gltf::texture::Info) -> Paint {
+    fn paint(&mut self, texture: gltf::Texture) -> Paint {
         use gltf::texture::WrappingMode as W;
-        let texture = info.texture();
         let image = texture.source().index();
         let picture = match self.pictures.iter().position(|known| *known == image) {
             Some(known) => known,
@@ -592,7 +591,9 @@ impl Walk<'_> {
             let own = own.unwrap_or_default();
             (own.set.unwrap_or(info.tex_coord()), Move { set: None, ..own })
         });
-        let all: Vec<(u32, Move)> = all.collect();
+        let normal = material.normal_texture().map(|one| (one.tex_coord(), Move::default()));
+        let ao = material.occlusion_texture().map(|one| (one.tex_coord(), Move::default()));
+        let all: Vec<(u32, Move)> = all.chain(normal).chain(ao).collect();
         let first = all.first().copied().unwrap_or_default();
         if all.iter().any(|one| *one != first) {
             *self.ignored.entry("second uv of materials (all pictures take the uv of the colour)").or_default() += 1;
@@ -614,27 +615,21 @@ impl Walk<'_> {
                 Some(0.5)
             }
         };
-        for (there, what) in [
-            (material.normal_texture().is_some(), "pictures of normals"),
-            (material.occlusion_texture().is_some(), "pictures of soft shade (the engine casts its own)"),
-        ] {
-            if there {
-                *self.ignored.entry(what).or_default() += 1;
-            }
-        }
         let own = Material {
             name: material.name().map_or_else(|| material.index().map_or("plain".into(), |n| format!("material_{n}")), str::to_owned),
             colour: pbr.base_color_factor(),
             rough: pbr.roughness_factor(),
             metal: pbr.metallic_factor(),
             glow: material.emissive_factor().map(|x| x * strength),
-            colour_picture: pbr.base_color_texture().map(|info| self.paint(&info)),
-            rough_picture: pbr.metallic_roughness_texture().map(|info| self.paint(&info)),
-            glow_picture: material.emissive_texture().map(|info| self.paint(&info)),
+            colour_picture: pbr.base_color_texture().map(|info| self.paint(info.texture())),
+            rough_picture: pbr.metallic_roughness_texture().map(|info| self.paint(info.texture())),
+            glow_picture: material.emissive_texture().map(|info| self.paint(info.texture())),
+            normal_picture: material.normal_texture().map(|info| (self.paint(info.texture()), info.scale())),
+            occlusion_picture: material.occlusion_texture().map(|info| (self.paint(info.texture()), info.strength())),
             cut,
         };
         let numbers = own.colour.iter().chain(&own.glow).chain([&own.rough, &own.metal]);
-        if !numbers.copied().all(f32::is_finite) {
+        if !numbers.copied().all(f32::is_finite) || own.normal_picture.is_some_and(|(_, scale)| !scale.is_finite()) {
             return Err(broken(&self.bytes.name, format_args!("material \"{}\" has a colour that is no number", own.name)));
         }
         self.materials.push(own);

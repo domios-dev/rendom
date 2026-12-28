@@ -18,7 +18,7 @@ pub enum PictureOut {
     Default,
     /// Pack sRGB to 8-bit `Rgba8` on the GPU and read back only 4 bytes/pixel (for `--video`).
     Rgba8,
-    /// Pack sRGB to a persistent GPU `Rgba8` image with zero GPU->CPU readback (for `rendom play`).
+    /// Pack sRGB to a persistent GPU image at the picture's display precision with zero GPU->CPU readback (for `rendom play`).
     GpuImage,
 }
 
@@ -39,6 +39,7 @@ pub(crate) enum PackedTarget {
 pub(crate) struct PackOutput {
     gpu: Device,
     mode: PictureOut,
+    image_format: Format,
     to_image: Option<Kernel>,
     to_u8: Option<Kernel>,
     ring: Vec<Image>,
@@ -51,12 +52,20 @@ impl PackOutput {
         Self {
             gpu: gpu.clone(),
             mode: PictureOut::Default,
+            image_format: Format::Rgba8,
             to_image: None,
             to_u8: None,
             ring: Vec::new(),
             ring_size: [0, 0],
             ring_next: 0,
         }
+    }
+
+    pub fn with_16_bit_image(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.image_format = Format::Rgba16Unorm;
+        }
+        self
     }
 
     pub fn gpu(&self) -> &Device {
@@ -80,8 +89,13 @@ impl PackOutput {
             }
             PictureOut::GpuImage => {
                 if self.to_image.is_none() {
+                    let precision = if self.image_format == Format::Rgba16Unorm {
+                        2
+                    } else {
+                        1
+                    };
                     let shader = Compiler::new()
-                        .compile(&ShaderSource::file(PACK_SHADER).define("TO_IMAGE", 1))
+                        .compile(&ShaderSource::file(PACK_SHADER).define("TO_IMAGE", precision))
                         .map_err(of_card)?;
                     self.to_image = Some(self.gpu.kernel(&shader).map_err(of_card)?);
                 }
@@ -97,7 +111,7 @@ impl PackOutput {
             return Ok(());
         }
         self.ring.clear();
-        let desc = ImageDesc::new(size[0], size[1], Format::Rgba8);
+        let desc = ImageDesc::new(size[0], size[1], self.image_format);
         for i in 0..IMAGE_RING_LEN {
             let img = self
                 .gpu
@@ -108,6 +122,48 @@ impl PackOutput {
         self.ring_size = size;
         self.ring_next = 0;
         Ok(())
+    }
+
+    /// A distinct checkpoint image keeps the graph from discarding its write as overwritten.
+    pub fn preview(
+        &self,
+        passes: &mut Passes,
+        picture: BufferId,
+        size: [u32; 2],
+    ) -> Result<Image, Error> {
+        let kernel = self.to_image.as_ref().ok_or_else(|| {
+            Error::new(
+                Failure::Usage,
+                "render.picture_out",
+                "progressive preview needs GPU image output",
+                "set PictureOut::GpuImage before drawing",
+            )
+        })?;
+        let image = self
+            .gpu
+            .image(
+                "progressive picture",
+                ImageDesc::new(size[0], size[1], self.image_format),
+            )
+            .map_err(of_card)?;
+        Self::pack_image(passes, kernel, picture, &image, size);
+        Ok(image)
+    }
+
+    fn pack_image(
+        passes: &mut Passes,
+        kernel: &Kernel,
+        picture: BufferId,
+        image: &Image,
+        size: [u32; 2],
+    ) {
+        let dst = passes.image(image);
+        passes
+            .pass("pack_rgba8", kernel)
+            .constants("params", &PackParams { size })
+            .read("picture", picture)
+            .write("out_image", dst)
+            .threads([size[0], size[1], 1]);
     }
 
     /// Appends the configured picture output operation to `passes`.
@@ -138,16 +194,22 @@ impl PackOutput {
                     .to_image
                     .as_ref()
                     .expect("pack_rgba8 image kernel compiled");
-                let img = self.ring[self.ring_next].clone();
-                self.ring_next = (self.ring_next + 1) % self.ring.len();
-                let dst = passes.image(&img);
-                let params = PackParams { size };
-                passes
-                    .pass("pack_rgba8", kernel)
-                    .constants("params", &params)
-                    .read("picture", picture)
-                    .write("out_image", dst)
-                    .threads([size[0], size[1], 1]);
+                let len = self.ring.len();
+                let ready = (0..len)
+                    .map(|offset| (self.ring_next + offset) % len)
+                    .find(|&index| !self.ring[index].is_shared());
+                let img = if let Some(index) = ready {
+                    self.ring_next = (index + 1) % len;
+                    self.ring[index].clone()
+                } else {
+                    self.gpu
+                        .image(
+                            "play_picture_in_flight",
+                            ImageDesc::new(size[0], size[1], self.image_format),
+                        )
+                        .map_err(of_card)?
+                };
+                Self::pack_image(passes, kernel, picture, &img, size);
                 Ok(PackedTarget::GpuImage(img))
             }
         }

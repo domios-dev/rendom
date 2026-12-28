@@ -146,7 +146,8 @@ void ask(uint3 id)
     {
         if (far_places[i] == NONE) continue;
         float3 way = far_way(far_lights[i], even_here(pixel, far_pairs[i]));
-        bool facing = dot(h.normal, way) > 0.0 && pool_of(far_lights[i], h.place) > 0.0;
+        bool screen_only = i == 1 && far_lights[i].screen_width > 0.0 && far_lights[i].screen_marked >= 0.5;
+        bool facing = !screen_only && dot(h.normal, way) > 0.0 && pool_of(far_lights[i], h.place) > 0.0;
         asked[first + far_places[i]] = { off_surface(h, ray.travelled, way), facing ? FARTHEST : 0.0, way, path };
     }
     if (frame.place_spot != NONE)

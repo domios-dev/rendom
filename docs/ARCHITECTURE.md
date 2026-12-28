@@ -29,12 +29,13 @@ rendom-sheet: rendom-core rendom-image rendom-output
 rendom-parts: rendom-core rendom-files rendom-scene rendom-layout
 rendom-letters: rendom-core rendom-files rendom-image
 rendom-mesh: rendom-core
+rendom-model: rendom-core rendom-files rendom-mesh
 rendom-geometry: rendom-core rendom-gpu rendom-shader rendom-graph rendom-shading rendom-kit rendom-mesh
 rendom-look: rendom-core rendom-motion rendom-scene rendom-mesh rendom-gpu rendom-shader rendom-graph rendom-shading
 rendom-dust: rendom-core rendom-gpu rendom-shader rendom-graph
 rendom-sim: rendom-core rendom-scene rendom-motion rendom-cache rendom-gpu rendom-shader rendom-graph
 rendom-render: rendom-core rendom-kit rendom-scene rendom-motion rendom-cache rendom-sim rendom-geometry rendom-letters rendom-mesh rendom-look rendom-dust rendom-gpu rendom-shader rendom-graph rendom-image rendom-output
-rendom-cli: rendom-core rendom-files rendom-form rendom-scene rendom-motion rendom-cache rendom-sim rendom-layout rendom-parts rendom-kit rendom-letters rendom-mesh rendom-clock rendom-store rendom-sheet rendom-render rendom-gpu rendom-shader rendom-shading rendom-look rendom-graph rendom-image rendom-output rendom-check rendom-jobs
+rendom-cli: rendom-core rendom-files rendom-form rendom-model rendom-scene rendom-motion rendom-cache rendom-sim rendom-layout rendom-parts rendom-kit rendom-letters rendom-mesh rendom-clock rendom-store rendom-sheet rendom-render rendom-gpu rendom-shader rendom-shading rendom-look rendom-graph rendom-image rendom-output rendom-check rendom-jobs
 ```
 
 | Crate | Owns | Does not own | Error prefixes |
@@ -56,6 +57,7 @@ rendom-cli: rendom-core rendom-files rendom-form rendom-scene rendom-motion rend
 | `parts` | parts, repeats, stale-table checks, unfolding to plain objects | layout solver | `part.` `table.` |
 | `letters` | fonts/text -> distance layer, paths, points, framing & contrast checks | tracing | `letters.` |
 | `mesh` | glTF/glb loading into engine axes, alpha-cut classification, digest | tracing, look assignment | `mesh.` |
+| `model` | Static model simplification, UV charts, texture baking and projection | distance fields, scene rendering | `model.` |
 | `store` | JSON revisions, undo, dry run, variants, `SceneHook` | scene semantics | `scene.` `store.` `variant.` |
 | `sheet` | contact, strike, scale and variant sheets, image comparison, `clip.json` | rendering | `sheet.` `compare.` |
 | `cli` | CLI parsing, JSON envelopes, command dispatch | computation | `cli.` |
@@ -291,6 +293,14 @@ Medians from `docs/measurements.md` (section 2: 3,000 boxes; Q9a: 90 % landed). 
 Do not compare across columns (higher counts occlude more view). Exceeding 2x budget requires explanation.
 
 ## 9. Core runtime entry points and open gaps
+
+### Free cloth
+
+A static mesh can set `build.cloth_setup.kind` to `"sheet"` and give it a `free` object with `pins`, surface `weight` in kg/m², and `drag`. Use a consistently wound, triangulated surface. Coincident drawing vertices are joined in the simulation. The renderer refines only the free sheet's drawing surface, keeping its pins, boundary and authored creases. The two sides retain the mesh's materials and UVs.
+
+Each pin selects a `point` or a straight boundary `edge` in the imported mesh's engine axes, before scene placement. The section must have vertices within 2 mm. With no target, the pin holds the authored point. `from` sets the target of a point. `from` and `to` set the ends of a pinned edge. Targets can be world points or `{"object":"pole","at":[0.08,0,1.3]}` with an offset in the rigid object's local axes. An edge can instead specify `"line":{"object":"wash_line","span":[0.2,0.5]}` to follow that part of a solved two-ended rope, measured as fractions of its length. Match the rest edge length to the span along the rope. A pin's `release` accepts a time or named strike.
+
+The sheet runs at 60 Hz with the coat's edge constraints, face drag and contact projections. It receives the shared wind and the solved rope positions. It separates nearby layers and shortens unresolved crossing sweeps when a layer hits the floor. `cloth_setup.touch` names solid or rigid-mesh contacts in addition to the floor. Set `cloth_setup.preroll` for the cut's run-up. The poses use the same disk cache and skinning path in Fast, Final and serve.
 
 - **GPU & graph:** `rendom_gpu::Device` (one per process), `rendom_graph::Graph` + `Runner` (`start`/`finish`), `Kernels::reload` between frames. Open gap: off-thread shader compilation in `rendom-graph`.
 - **Rendering:** `rendom_render::Renderer::new(gpu, film, quality)`, `start`/`finish`, `for_file`, `Parts::simple` (`parts.rs` plugs in `Mover`, `Geometry`, `Look`).

@@ -726,9 +726,11 @@ impl Geometry {
         self.meshes.as_ref()?.number(mesh)
     }
 
-    /// Each mesh behind an entry of `meshes` in buffer order (one per static unique mesh, one per skinned actor).
+    /// Comparison-only mesh identities in buffer order (one per static unique mesh, one per skinned actor).
     pub fn mesh_entries(&self) -> Vec<*const rendom_mesh::Mesh> {
-        self.meshes.as_ref().map_or_else(Vec::new, |m| m.entries().to_vec())
+        self.meshes.as_ref().map_or_else(Vec::new, |m| {
+            m.entries().iter().copied().map(std::ptr::without_provenance).collect()
+        })
     }
 
     /// Content digests of each mesh entry in buffer order, when provided via `Shapes::mesh_key`.

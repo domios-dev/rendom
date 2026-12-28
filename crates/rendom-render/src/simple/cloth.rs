@@ -2,6 +2,7 @@
 
 pub(super) mod sheet;
 pub(super) mod hang;
+pub(crate) use sheet::free::inputs as free_inputs;
 
 use super::cloth_support::Support;
 use crate::identity::json;

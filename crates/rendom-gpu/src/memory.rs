@@ -19,6 +19,7 @@ pub enum Memory {
 pub enum Format {
     Rgba32Float,
     Rgba16Float,
+    Rgba16Unorm,
     Rgba8,
     Rg32Float,
     Rg16Float,
@@ -34,7 +35,7 @@ impl Format {
     pub fn bytes(self) -> u64 {
         match self {
             Format::Rgba32Float => 16,
-            Format::Rgba16Float | Format::Rg32Float | Format::Rg32Uint => 8,
+            Format::Rgba16Float | Format::Rgba16Unorm | Format::Rg32Float | Format::Rg32Uint => 8,
             Format::Rgba8
             | Format::Rg16Float
             | Format::R32Float
@@ -58,6 +59,7 @@ impl Format {
         match self {
             Format::Rgba32Float => vk::Format::R32G32B32A32_SFLOAT,
             Format::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
+            Format::Rgba16Unorm => vk::Format::R16G16B16A16_UNORM,
             Format::Rgba8 => vk::Format::R8G8B8A8_UNORM,
             Format::Rg32Float => vk::Format::R32G32_SFLOAT,
             Format::Rg16Float => vk::Format::R16G16_SFLOAT,
@@ -615,6 +617,10 @@ impl Image {
     /// Are both handles of the same image?
     pub fn is(&self, other: &Image) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+    /// Whether a presenter, readback or queued GPU operation still holds the image.
+    pub fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
     }
     pub fn name(&self) -> &str {
         &self.0.name

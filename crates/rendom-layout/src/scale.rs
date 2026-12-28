@@ -5,7 +5,7 @@
 //! first mistake.
 
 use crate::solve::SolvedLayout;
-use rendom_core::math::{Vec3, rotate, rotate_back, sub, turn_around};
+use rendom_core::math::{Vec3, rotate, rotate_back, sub};
 use rendom_core::{Camera, Column, Error, Failure, Name, Strikes};
 use rendom_scene::{Build, Object, Scene, WorldBox, state_at};
 use serde::{Deserialize, Serialize};
@@ -457,6 +457,7 @@ fn check_internal(
         .iter()
         // A simulated line is placed by its pins and history, rather than its authored box.
         .filter(|o| !matches!(o.build, Build::Copies { hang: Some(_), .. }))
+        .filter(|o| !matches!(&o.build, Build::Mesh { cloth_setup: Some(setup), .. } if setup.free.is_some()))
         .filter(|o| o.body().iter().all(|&v| v.is_finite() && v > 0.0))
         .map(|o| {
             let wb = object_world_box(o);
@@ -826,7 +827,7 @@ fn is_allowed_into(
 pub fn object_world_box(o: &Object) -> WorldBox {
     WorldBox {
         middle: o.at,
-        turn: turn_around([0.0, 0.0, 1.0], o.yaw.to_radians()),
+        turn: o.turn(),
         size: o.body(),
     }
 }
@@ -844,18 +845,47 @@ pub fn world_box_aabb(wb: &WorldBox) -> ([f64; 3], [f64; 3]) {
     (lo, hi)
 }
 
-/// Returns the 4 XY footprint corners of a Z-rotated box in counterclockwise order.
-fn xy_polygon(wb: &WorldBox) -> [[f64; 2]; 4] {
-    let hx = wb.size[0] * 0.5;
-    let hy = wb.size[1] * 0.5;
-    let local = [[-hx, -hy, 0.0], [hx, -hy, 0.0], [hx, hy, 0.0], [-hx, hy, 0.0]];
-    local.map(|p| {
-        let w = rotate(wb.turn, p);
-        [
-            f64::from(wb.middle[0] + w[0]),
-            f64::from(wb.middle[1] + w[1]),
-        ]
-    })
+/// Returns the CCW 2D convex hull of a turned box's 8 corners projected onto the XY plane.
+fn xy_hull(wb: &WorldBox) -> Vec<[f64; 2]> {
+    let mut pts: Vec<[f64; 2]> = wb
+        .corners()
+        .into_iter()
+        .map(|c| [f64::from(c[0]), f64::from(c[1])])
+        .collect();
+    pts.sort_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
+    let cross = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| {
+        (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    };
+    let mut lower: Vec<[f64; 2]> = Vec::with_capacity(8);
+    for &p in &pts {
+        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 1e-12
+        {
+            lower.pop();
+        }
+        if lower
+            .last()
+            .is_none_or(|&q| (p[0] - q[0]).hypot(p[1] - q[1]) > 1e-12)
+        {
+            lower.push(p);
+        }
+    }
+    let mut upper: Vec<[f64; 2]> = Vec::with_capacity(8);
+    for &p in pts.iter().rev() {
+        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 1e-12
+        {
+            upper.pop();
+        }
+        if upper
+            .last()
+            .is_none_or(|&q| (p[0] - q[0]).hypot(p[1] - q[1]) > 1e-12)
+        {
+            upper.push(p);
+        }
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
 }
 
 /// Exact area of a 2D polygon using the shoelace formula.
@@ -908,12 +938,12 @@ fn clip_polygon(poly: &[[f64; 2]], e0: [f64; 2], e1: [f64; 2]) -> Vec<[f64; 2]> 
 
 /// Exact fraction (`0.0..=1.0`) of `top`'s XY footprint covered by `support`'s XY footprint.
 pub fn footprint_overlap_share(top: &WorldBox, support: &WorldBox) -> f64 {
-    let top_area = f64::from(top.size[0]) * f64::from(top.size[1]);
-    if top_area <= 1e-12 {
-        return 0.0;
-    }
     // Zero-allocation fast path for unrotated boxes (the common case).
     if top.turn == rendom_core::math::UPRIGHT && support.turn == rendom_core::math::UPRIGHT {
+        let top_area = f64::from(top.size[0]) * f64::from(top.size[1]);
+        if top_area <= 1e-12 {
+            return 0.0;
+        }
         let ox = ((f64::from(top.middle[0]) + 0.5 * f64::from(top.size[0]))
             .min(f64::from(support.middle[0]) + 0.5 * f64::from(support.size[0]))
             - (f64::from(top.middle[0]) - 0.5 * f64::from(top.size[0]))
@@ -926,10 +956,14 @@ pub fn footprint_overlap_share(top: &WorldBox, support: &WorldBox) -> f64 {
         .max(0.0);
         return ((ox * oy) / top_area).clamp(0.0, 1.0);
     }
-    let clip_rect = xy_polygon(support);
-    let mut poly = xy_polygon(top).to_vec();
-    for i in 0..4 {
-        poly = clip_polygon(&poly, clip_rect[i], clip_rect[(i + 1) % 4]);
+    let clip_rect = xy_hull(support);
+    let mut poly = xy_hull(top);
+    let top_area = polygon_area(&poly);
+    if top_area <= 1e-12 || clip_rect.len() < 3 {
+        return 0.0;
+    }
+    for i in 0..clip_rect.len() {
+        poly = clip_polygon(&poly, clip_rect[i], clip_rect[(i + 1) % clip_rect.len()]);
         if poly.is_empty() {
             return 0.0;
         }
@@ -937,50 +971,82 @@ pub fn footprint_overlap_share(top: &WorldBox, support: &WorldBox) -> f64 {
     (polygon_area(&poly) / top_area).clamp(0.0, 1.0)
 }
 
-/// Separating-axis penetration depth (in metres) between two Z-rotated boxes, or 0.0 if separated.
+/// Separating-axis penetration depth (in metres) between two 3D-rotated boxes, or 0.0 if separated.
 pub fn box_overlap_depth(a: &WorldBox, b: &WorldBox) -> f64 {
-    let (lo_a, hi_a) = world_box_aabb(a);
-    let (lo_b, hi_b) = world_box_aabb(b);
-    let mut min_depth = hi_a[2].min(hi_b[2]) - lo_a[2].max(lo_b[2]);
-    if min_depth <= 0.0 {
-        return 0.0;
-    }
-
-    let pa = xy_polygon(a);
-    let pb = xy_polygon(b);
-
-    for poly in [&pa, &pb] {
-        for edge in 0..2 {
-            let p0 = poly[edge];
-            let p1 = poly[edge + 1];
-            let dx = p1[0] - p0[0];
-            let dy = p1[1] - p0[1];
-            let len = dx.hypot(dy);
-            if len <= 1e-12 {
-                continue;
-            }
-            let nx = -dy / len;
-            let ny = dx / len;
-            let proj = |pts: &[[f64; 2]; 4]| -> (f64, f64) {
-                let mut lo = f64::INFINITY;
-                let mut hi = f64::NEG_INFINITY;
-                for p in pts {
-                    let v = p[0] * nx + p[1] * ny;
-                    lo = lo.min(v);
-                    hi = hi.max(v);
-                }
-                (lo, hi)
-            };
-            let (a0, a1) = proj(&pa);
-            let (b0, b1) = proj(&pb);
-            let d = a1.min(b1) - a0.max(b0);
-            if d <= 0.0 {
-                return 0.0;
-            }
-            min_depth = min_depth.min(d);
+    let basis = |turn| -> [[f64; 3]; 3] {
+        [
+            rotate(turn, [1.0, 0.0, 0.0]).map(f64::from),
+            rotate(turn, [0.0, 1.0, 0.0]).map(f64::from),
+            rotate(turn, [0.0, 0.0, 1.0]).map(f64::from),
+        ]
+    };
+    let dot3 = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    let cross3 = |u: [f64; 3], v: [f64; 3]| {
+        [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ]
+    };
+    let ua = basis(a.turn);
+    let ub = basis(b.turn);
+    let ha = [
+        0.5 * f64::from(a.size[0]),
+        0.5 * f64::from(a.size[1]),
+        0.5 * f64::from(a.size[2]),
+    ];
+    let hb = [
+        0.5 * f64::from(b.size[0]),
+        0.5 * f64::from(b.size[1]),
+        0.5 * f64::from(b.size[2]),
+    ];
+    let d = [
+        f64::from(b.middle[0]) - f64::from(a.middle[0]),
+        f64::from(b.middle[1]) - f64::from(a.middle[1]),
+        f64::from(b.middle[2]) - f64::from(a.middle[2]),
+    ];
+    let mut min_depth = f64::INFINITY;
+    let mut test_axis = |axis: [f64; 3]| -> bool {
+        let len = dot3(axis, axis).sqrt();
+        if len <= 1e-9 {
+            return true;
+        }
+        let n = [axis[0] / len, axis[1] / len, axis[2] / len];
+        let ra = ha[0] * dot3(ua[0], n).abs()
+            + ha[1] * dot3(ua[1], n).abs()
+            + ha[2] * dot3(ua[2], n).abs();
+        let rb = hb[0] * dot3(ub[0], n).abs()
+            + hb[1] * dot3(ub[1], n).abs()
+            + hb[2] * dot3(ub[2], n).abs();
+        let depth = ra + rb - dot3(d, n).abs();
+        if depth <= 0.0 {
+            return false;
+        }
+        min_depth = min_depth.min(depth);
+        true
+    };
+    for &axis in &ua {
+        if !test_axis(axis) {
+            return 0.0;
         }
     }
-    min_depth.max(0.0)
+    for &axis in &ub {
+        if !test_axis(axis) {
+            return 0.0;
+        }
+    }
+    for &ax in &ua {
+        for &bx in &ub {
+            if !test_axis(cross3(ax, bx)) {
+                return 0.0;
+            }
+        }
+    }
+    if min_depth.is_finite() {
+        min_depth.max(0.0)
+    } else {
+        0.0
+    }
 }
 
 /// Ray-OBB slab intersection test for sightline occlusion checks in `probe`.
@@ -1017,4 +1083,83 @@ pub(crate) fn segment_hits_box(origin: Vec3, target: Vec3, blocker: &WorldBox) -
         }
     }
     tmin < tmax && tmax > 1e-6 && tmin < 0.999
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::*;
+    use crate::diff::diff_layouts;
+    use crate::solve::solve;
+    use crate::spec::LayoutScene;
+    use rendom_core::Strikes;
+    use rendom_scene::turn_from_angles;
+
+    #[test]
+    fn fallen_stone_pitch_roll_rests_on_ground_and_old_scenes_stay_unchanged() {
+        let base_json = r#"{
+            "schema": "rendom.scene/1",
+            "name": "fallen_stone",
+            "frame": [16, 9],
+            "seed": 1,
+            "objects": [
+                {"name": "ground", "class": "stage", "size": [20, 20, 0.2], "at": [0, 0, -0.1]},
+                {"name": "pillar", "class": "block", "size": [0.6, 0.6, 1.4], "at": [0, 0], "on": "ground", "yaw": 20}
+            ],
+            "shots": [{"name": "s1", "from": 0, "to": 1, "camera": {"pos": [0, -8, 2], "target": [0, 0, 1], "vfov": 35}}]
+        }"#;
+        let layout_old: LayoutScene = serde_json::from_str(base_json).unwrap();
+        let solved_old = solve(&layout_old, &Strikes::default()).unwrap();
+        // Old scene without pitch/roll omits both keys on serialize.
+        let serialized = serde_json::to_string(&solved_old.scene).unwrap();
+        assert!(!serialized.contains("\"pitch\""), "old scene must not emit pitch");
+        assert!(!serialized.contains("\"roll\""), "old scene must not emit roll");
+        assert!((solved_old.scene.objects[1].at[2] - 0.7).abs() < 1e-4);
+
+        // Now lay the same pillar on its side (pitch = 90) and roll it 45 deg:
+        // half-height becomes 0.5 * (0.6*sin45 + 0.6*cos45) = 0.6 * sqrt(2)/2 ~= 0.4243 m!
+        let mut layout_fallen = layout_old.clone();
+        layout_fallen.objects[1].pitch = 90.0;
+        layout_fallen.objects[1].roll = 45.0;
+        let solved_fallen = solve(&layout_fallen, &Strikes::default()).unwrap();
+        let pillar = &solved_fallen.scene.objects[1];
+        let wb = object_world_box(pillar);
+        let (lo, _hi) = world_box_aabb(&wb);
+        assert!(lo[2].abs() < 1e-3, "lowest corner must touch ground z=0, got {}", lo[2]);
+        let ground_wb = object_world_box(&solved_fallen.scene.objects[0]);
+        assert!(
+            footprint_overlap_share(&wb, &ground_wb) > 0.99,
+            "fallen stone full footprint must rest on ground"
+        );
+        let check = check_layout(&solved_fallen, &Strikes::default());
+        assert!(
+            check.errors.is_empty(),
+            "fallen stone should pass layout checks, got {:?}",
+            check.errors
+        );
+
+        // diff_layouts reports pitch and roll changes.
+        let diff = diff_layouts(&solved_old, &solved_fallen, &Strikes::default(), None).unwrap();
+        let moved = diff.moved.iter().find(|m| m.name.as_str() == "pillar").unwrap();
+        assert_eq!(moved.pitch, Some((0.0, 90.0)));
+        assert_eq!(moved.roll, Some((0.0, 45.0)));
+
+        // 3D SAT separates two tilted boxes that do not touch and detects real overlap.
+        let tilted_a = WorldBox {
+            middle: [0.0, 0.0, 1.0],
+            size: [1.0, 1.0, 2.0],
+            turn: turn_from_angles(0.0, 45.0, 0.0),
+        };
+        let tilted_far = WorldBox {
+            middle: [0.0, 3.0, 1.0],
+            size: [1.0, 1.0, 2.0],
+            turn: turn_from_angles(0.0, -45.0, 20.0),
+        };
+        assert_eq!(box_overlap_depth(&tilted_a, &tilted_far), 0.0);
+        let tilted_near = WorldBox {
+            middle: [0.0, 0.4, 1.0],
+            size: [1.0, 1.0, 2.0],
+            turn: turn_from_angles(15.0, -30.0, 20.0),
+        };
+        assert!(box_overlap_depth(&tilted_a, &tilted_near) > 0.1);
+    }
 }

@@ -1693,6 +1693,7 @@ impl<'a> Fast<'a> {
                 [EDGE_STRIDE, edge_rows],
             ),
         ];
+        let primary_hits = hits;
         for (i, (name, hits, rays, shown, skins, light, threads)) in
             shade_passes.into_iter().enumerate()
         {
@@ -1705,6 +1706,8 @@ impl<'a> Fast<'a> {
                 .fog_wind(stage.fog_wind)
                 .constants("sparams", &params)
                 .read("hits", hits)
+                .read("primary_hits", primary_hits)
+                .read("named", stage.named)
                 .read("rays", rays)
                 .read("shown", shown)
                 .read("stage", stage.stage)

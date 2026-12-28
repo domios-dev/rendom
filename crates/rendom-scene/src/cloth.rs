@@ -114,6 +114,74 @@ pub struct ClothSetup {
     /// Named solid boxes and rigid meshes that can support the cloth.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub touch: Vec<Name>,
+    /// Boundary anchors for a sheet without a skeleton.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free: Option<FreeSheet>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FreeSheet {
+    pub pins: Vec<SheetPin>,
+    #[serde(default = "sheet_weight")]
+    pub weight: f32,
+    #[serde(default = "sheet_drag")]
+    pub drag: f32,
+}
+
+fn sheet_weight() -> f32 { 0.6 }
+fn sheet_drag() -> f32 { 0.8 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SheetPin {
+    /// One vertex or two ends of a straight boundary edge in mesh coordinates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<rendom_core::math::Vec3>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<[rendom_core::math::Vec3; 2]>,
+    /// Omit the target to hold the vertex at its authored placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<crate::rope::Anchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<crate::rope::Anchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<SheetLine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<rendom_core::When>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SheetLine {
+    pub object: Name,
+    /// Fractions of the line's length, from its first pin.
+    pub span: [f32; 2],
+}
+
+impl SheetPin {
+    pub(crate) fn valid(&self, scene: &crate::Scene, own: &Name) -> bool {
+        let edge = self.edge.is_some();
+        if self.point.is_some() == edge || self.edge.is_some_and(|[a, b]| a == b)
+            || !self.point.iter().chain(self.edge.iter().flatten()).flatten().all(|v| v.is_finite())
+        {
+            return false;
+        }
+        if let Some(line) = &self.line {
+            return edge && self.from.is_none() && self.to.is_none()
+                && line.span[0] != line.span[1] && line.span.iter().all(|t| (0.0..=1.0).contains(t))
+                && scene.object(line.object.as_str()).is_some_and(|object| {
+                    matches!(&object.build, crate::Build::Copies { hang: Some(line), .. } if line.to.is_some())
+                });
+        }
+        (!edge && self.to.is_none() || edge && self.from.is_some() == self.to.is_some())
+            && self.from.iter().chain(&self.to).all(|anchor| anchor.valid(scene, own))
+    }
+
+    pub fn targets(&self) -> impl Iterator<Item = &Name> {
+        self.from.iter().chain(&self.to).filter_map(crate::rope::Anchor::object)
+            .chain(self.line.iter().map(|line| &line.object))
+    }
 }
 
 fn preroll() -> f32 {
@@ -127,6 +195,7 @@ impl Default for ClothSetup {
             preroll: preroll(),
             capsules: None,
             touch: Vec::new(),
+            free: None,
         }
     }
 }
@@ -168,6 +237,13 @@ pub(crate) fn validate(
             {
                 return Err("cloth capsules need two bone names and a positive radius");
             }
+        }
+        if let Some(free) = &setup.free
+            && (setup.kind != ClothSolver::Sheet || !chains.is_empty() || setup.capsules.is_some()
+                || !(0.05..=10.0).contains(&free.weight) || !(0.0..=3.0).contains(&free.drag)
+                || free.pins.is_empty() || free.pins.len() > 32)
+        {
+            return Err("use a sheet with 1–32 pins, weight 0.05–10 kg/m², and drag 0–3");
         }
     }
     Ok(())

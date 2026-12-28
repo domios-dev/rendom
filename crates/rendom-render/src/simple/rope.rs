@@ -366,6 +366,14 @@ impl Rig {
 }
 
 impl Actor {
+    pub(super) fn cloth_point(&self, name: &Name, tick: Tick, t: f32) -> Option<Vec3> {
+        if self.line.name != *name {
+            return None;
+        }
+        let history = &self.resident.as_ref()?.1;
+        Some(history.point(self.line.spec.links, tick, t))
+    }
+
     pub(super) fn new(
         shaders: &mut Shaders,
         scene: &Scene,
@@ -404,6 +412,7 @@ impl Actor {
         passes: &mut Graph,
         now: BufferId,
         moment: &Moment,
+        previous: Option<(crate::parts::Film<'_>, &FrameState)>,
         lights: &mut BTreeMap<Name, Vec3>,
     ) -> Result<(), Error> {
         if self
@@ -413,7 +422,10 @@ impl Actor {
         {
             self.resident = Some((
                 moment.state.shot.clone(),
-                self.line.history(moment.film, moment.state)?,
+                match previous {
+                    Some((film, state)) => self.line.history(film, state)?,
+                    None => self.line.history(moment.film, moment.state)?,
+                },
             ));
         }
         let history = &self.resident.as_ref().expect("loaded cut").1;
@@ -440,7 +452,24 @@ impl Actor {
             .as_ref()
             .map(|anchor| pin(moment.state, anchor))
             .transpose()?;
-        if !Line::sample(points, from, to, length) {
+        if let Some((_, previous_state)) = previous {
+            let moved_anchor = [Some(&spec.from), spec.to.as_ref()]
+                .into_iter()
+                .flatten()
+                .find_map(|anchor| {
+                    let name = anchor.object()?;
+                    let before = previous_state.object(name.as_str())?.space().ok()?;
+                    let after = moment.state.object(name.as_str())?.space().ok()?;
+                    (before != after).then_some((before, after))
+                });
+            if let Some((before, after)) = moved_anchor {
+                let [x, y, z, w] = before.turn;
+                for point in points.iter_mut() {
+                    let local = rotate([-x, -y, -z, w], sub(*point, before.middle));
+                    *point = add(after.middle, rotate(after.turn, local));
+                }
+            }
+        } else if !Line::sample(points, from, to, length) {
             return Err(error(format!(
                 "{} cannot satisfy its length at shutter time",
                 self.line.name
@@ -516,6 +545,54 @@ impl Actor {
             rows.push(placed);
         }
     }
+}
+
+impl History {
+    fn point(&self, links: u8, tick: Tick, t: f32) -> Vec3 {
+        let links = usize::from(links);
+        let width = links + 1;
+        let elapsed = (tick.0 - self.start.0).max(0);
+        let last = self.points.len() / width - 1;
+        let index = ((elapsed / STEP) as usize).min(last);
+        let next = (index + 1).min(last);
+        let time = (elapsed % STEP) as f32 / STEP as f32;
+        let along = t * links as f32;
+        let node = (along as usize).min(links - 1);
+        let at = |i| {
+            mix(
+                self.points[i * width + node],
+                self.points[i * width + node + 1],
+                along - node as f32,
+            )
+        };
+        mix(at(index), at(next), time)
+    }
+}
+
+#[cfg(test)]
+pub(super) fn cloth_replay<'a>(
+    film: crate::parts::Film<'a>,
+    state: &FrameState,
+    meshes: &BTreeMap<Digest, Arc<Mesh>>,
+) -> Result<impl Fn(&Name, Tick, f32) -> Option<Vec3> + use<>, Error> {
+    let mut tapes = BTreeMap::new();
+    for object in film
+        .scene
+        .objects
+        .iter()
+        .filter(|object| spec(object).is_some())
+    {
+        let rig = Rig::new(film.scene, object, meshes)?;
+        tapes.insert(
+            object.name.clone(),
+            (rig.spec.links, rig.history(film, state)?),
+        );
+    }
+    Ok(move |name: &Name, tick: Tick, t: f32| {
+        tapes
+            .get(name)
+            .map(|(links, history)| history.point(*links, tick, t))
+    })
 }
 
 #[cfg(test)]

@@ -23,11 +23,11 @@ rendom frame --scene scene.json --at 0f
 - `scatter`: `with.count` (default `300`), `with.grain` (default `0.05` m), `with.speed` (default `1.4` m/s), `with.wind` (default `0.3` m/s).
 - `table show` / `filter` / `set` / `clean` / `convert`: edit rows as one revision, prune old files, or convert to `.rtab`.
 
-Stones that hang out of the picture before they fly: in a table of your own script or rows, give them a column `birth` (whole ticks, 48000 per second) shortly before the flight. Then a change of their material draws only the frames in which they are there. It changes the picture a little: waiting stones shade and colour the ground even from outside it (36 m above a wall 2 % of the pixels, by up to 10 of 255).
+Stones that hang out of the picture before they fly: in a custom table, add a column `birth` (whole ticks, 48,000/s) shortly before flight so material edits only redraw frames where they exist (waiting stones still shade the ground slightly from above).
 
-Grass, trees, a row of towers: put the thing once into `models` and let `"build": {"kind": "copies", "of": ["tuft_a", "tuft_b"], "table": ..}` set it many times. One row per copy: `id`, `rest_place`, `variant` (from 0), `rest_turn`, `scale`, `lean`, `colour`. Give each its own turn, size, lean and tone, and mix three variants, or the eye finds the row.
+Grass, trees, a row of towers: put the thing once into `models` and let `"build": {"kind": "copies", "of": ["tuft_a", "tuft_b"], "table": ..}` set it many times. One row per copy: `id`, `rest_place`, `variant` (from 0), `rest_turn`, `scale`, `lean`, `colour`. Mix three variants with varied turn, size, lean, and tone so the eye does not spot a grid.
 
-Axes: `[right, away from the camera, up]` object-space metres. What is there already: `rendom scene show`. Things that lie on another thing, and breaking: `rendom guide breaking`. Stone shapes, Python `made_by` scripts, and all knobs: `rendom guide list stones`, `rendom guide list tables wall`, `rendom help table make`.
+Axes: `[right, away from the camera, up]` object-space metres. Breaking and lying on surfaces: `rendom guide breaking`. Stone shapes, Python `made_by` scripts, and knobs: `rendom guide list stones`, `rendom guide list tables wall`, `rendom help table make`.
 
 A hanging line makes its own copy rows. Put this in the object's `build`:
 
@@ -38,7 +38,7 @@ A hanging line makes its own copy rows. Put this in the object's `build`:
  "cloth_setup":{"touch":["nearby_box"],"preroll":2}}
 ```
 
-Use one centred mesh link along local +Z. For `"kind":"chain"`, model its link at the chosen pitch. Adjacent links turn a quarter turn. Body models have zero at the mount. Set body `mass` in kg and `drag_area` in m². Omit `to` for a free end and `bodies` for a bare line. An anchor can also be `{"object":"moving_post","at":[0,0,0.5]}`, with the offset in local metres. Use 1–24 links, length and thickness in metres, and weight in kg/m. Lines use the scene wind and cloth cache, and contact the floor and rigid `touch` objects.
+Use one centred mesh link along local +Z. For `"kind":"chain"`, model its link at the chosen pitch. Adjacent links turn a quarter turn. Body models have zero at the mount. Set body `mass` in kg and `drag_area` in m². Omit `to` for a free end and `bodies` for a bare line. An anchor can also be `{"object":"moving_post","at":[0,0,0.5]}`, with the offset in local metres. Use 1–24 links, length and thickness in metres, and weight in kg/m. Lines use the scene wind and cloth cache, and contact the floor and rigid `touch` objects. For a free mesh sheet use `build.cloth_setup` with `"kind":"sheet"` and `"free":{"pins":[{"edge":[[-1,0,1],[1,0,1]],"line":{"object":"wash_line","span":[0.2,0.5]}}]}`. Edge coordinates are in mesh axes. A pin can have a named `release`.
 
 ## Picture
 

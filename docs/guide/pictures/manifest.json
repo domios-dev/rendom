@@ -11,15 +11,33 @@
     "height": 295,
     "width": 166
   },
+  "cache": {
+    "bytes": 15780,
+    "example_sha256": "37ee4f85d52081f8ab3091d407813290db238bfec997ed8dbb18502125d7cce9",
+    "height": 320,
+    "width": 540
+  },
   "camera": {
     "bytes": 47404,
     "example_sha256": "bef68204bbe7444f4faf5a617f69cc72de559a33276e52f4effa5b5f2a9f0370",
     "height": 347,
     "width": 195
   },
+  "chair": {
+    "bytes": 51532,
+    "example_sha256": "64214e167950a6005cee02822208e463ac2f67978a5679b54f07b4f44f2793d7",
+    "height": 347,
+    "width": 195
+  },
   "changing": {
     "bytes": 49804,
     "example_sha256": "b373a1b8904782755a4221311ce953bf8d93b1fd0566053f23980275bec1c1b4",
+    "height": 347,
+    "width": 195
+  },
+  "clip": {
+    "bytes": 44205,
+    "example_sha256": "fafa70dba0155d474266188191d3f9a4968d764623efe447378b0767fa1c1748",
     "height": 347,
     "width": 195
   },
@@ -41,6 +59,12 @@
     "height": 384,
     "width": 540
   },
+  "faster": {
+    "bytes": 55143,
+    "example_sha256": "6aceb9df1eb014e0686a4717d49ab18d1575bc6cdb89c86fe9d5b079d7c8aa03",
+    "height": 408,
+    "width": 230
+  },
   "film": {
     "bytes": 45027,
     "example_sha256": "cae82523f484843593f4b8cb19f061cab1c369d801db47e0e41c1f77b3fdde62",
@@ -59,6 +83,12 @@
     "height": 347,
     "width": 195
   },
+  "joints": {
+    "bytes": 22166,
+    "example_sha256": "6423112ac66fb064ba7e6140c7dd37efbc608da61448f62f8e42904cd267b601",
+    "height": 320,
+    "width": 540
+  },
   "letters": {
     "bytes": 54273,
     "example_sha256": "769f1463e9001419f76a52ffd11af7acd50efb020b1f5f171b3d21da02612e60",
@@ -74,6 +104,12 @@
   "looking": {
     "bytes": 45731,
     "example_sha256": "15ade4ee111c4e7f739f243062e57989f0b9b02f307fb8920a455f80d125d658",
+    "height": 347,
+    "width": 195
+  },
+  "making": {
+    "bytes": 46866,
+    "example_sha256": "45c8c0796491df6b7616fca477297fcaf17255c411b8256c59029ca51161e90a",
     "height": 347,
     "width": 195
   },
@@ -113,6 +149,12 @@
     "height": 347,
     "width": 195
   },
+  "play": {
+    "bytes": 49885,
+    "example_sha256": "3016d187bbb0e9d5fb74cb36956dcb9e9e4977dfa71ac2108c665d4736a9716f",
+    "height": 376,
+    "width": 640
+  },
   "puffs": {
     "bytes": 52883,
     "example_sha256": "52ae08b85263e1a822abe15deec77543a459ecc641e0240e553b91a63b923d97",
@@ -124,6 +166,18 @@
     "example_sha256": "b6bb067ec811358b604010251cf3db7f226e164ffd0198a3263dbd849896b78e",
     "height": 295,
     "width": 166
+  },
+  "rim": {
+    "bytes": 60629,
+    "example_sha256": "27e9ecb6bc8ccaabd949cb826bb2bbce9d44213c9efa6150c65f48e4deb561e1",
+    "height": 408,
+    "width": 230
+  },
+  "rounds": {
+    "bytes": 59654,
+    "example_sha256": "37317e75b3faaa8e8ffddbfc3064743afec702eee328ac2d0f35bd4d9219f85d",
+    "height": 451,
+    "width": 459
   },
   "scene": {
     "bytes": 54308,
@@ -203,9 +257,21 @@
     "height": 235,
     "width": 332
   },
+  "walk": {
+    "bytes": 51831,
+    "example_sha256": "0550994f9aa6bdd009772c3365aaf8e563f5661a8a087586c7573a9e35ad4217",
+    "height": 275,
+    "width": 390
+  },
   "wind": {
     "bytes": 49005,
     "example_sha256": "2ca31201dade2c0ec93742d18af4dba8403a4d581c7325e2a8341be5ea07ac20",
+    "height": 347,
+    "width": 195
+  },
+  "window": {
+    "bytes": 44380,
+    "example_sha256": "cfb20739c6f428177ae2b48309f54b6f9bdd8ed6f128d18b296e7f78fcb4df77",
     "height": 347,
     "width": 195
   }

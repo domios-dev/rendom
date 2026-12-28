@@ -206,7 +206,19 @@ impl Runner {
 
     /// Hands a frame to the card. Returns when everything is handed over, not when it is drawn: prepare or start the
     /// next frame meanwhile, and [`Runner::finish`] this one when it is wanted.
-    pub fn start(&mut self, mut g: Graph) -> Result<Frame> {
+    pub fn start(&mut self, g: Graph) -> Result<Frame> {
+        Ok(self
+            .start_with_checkpoints(g, |_| true)?
+            .expect("no checkpoint cancelled"))
+    }
+
+    /// Sends the graph in pieces and calls `observe` after the card completes each checkpoint.
+    /// Returning false from the observer discards the remaining work.
+    pub fn start_with_checkpoints(
+        &mut self,
+        mut g: Graph,
+        mut observe: impl FnMut(usize) -> bool,
+    ) -> Result<Option<Frame>> {
         let start = Instant::now();
         let live = g.check().map_err(|mut e| {
             e.message = format!("{}: {}", g.name, e.message);
@@ -270,18 +282,20 @@ impl Runner {
             parts: vec![],
             planned: 0.0,
         };
-        let done = self.record(&g, &live, &record, &mut list);
+        let done = self.record(&g, &live, &record, &mut list, &mut observe);
         // also after an error: what was recorded must reach the card, later work counts on it
         let sent = self.send(&mut list, &record);
-        done.and(sent).map_err(|mut e| {
-            e.message = format!("{}: {}", g.name, e.message);
-            e
-        })?;
-        Ok(Frame {
+        let complete = done
+            .and_then(|complete| sent.map(|()| complete))
+            .map_err(|mut e| {
+                e.message = format!("{}: {}", g.name, e.message);
+                e
+            })?;
+        Ok(complete.then_some(Frame {
             graph: g.id,
             serial: self.serial,
             record,
-        })
+        }))
     }
 
     fn frames_under_way(&self) -> usize {
@@ -435,7 +449,8 @@ impl Runner {
         live: &[bool],
         record: &Arc<Mutex<Record>>,
         list: &mut List,
-    ) -> Result<()> {
+        observe: &mut impl FnMut(usize) -> bool,
+    ) -> Result<bool> {
         // which pass touches a temporary thing first and last
         let mut span: Vec<Option<(usize, usize)>> = vec![None; g.resources.len()];
         for (i, p) in g.passes.iter().enumerate().filter(|(i, _)| live[*i]) {
@@ -459,51 +474,77 @@ impl Runner {
             self.images.iter().map(|i| i.0.clone()).collect(),
         );
 
-        for (i, p) in g.passes.iter().enumerate().filter(|(i, _)| live[*i]) {
-            // an error of the card itself has no line; everything else belongs to the pass
-            let here = |e: Error| {
-                if e.code == "gpu.device_lost" {
-                    e
-                } else {
-                    e.at(p.place)
+        let mut checkpoints = g.checkpoints.iter().enumerate().peekable();
+        for (i, p) in g.passes.iter().enumerate() {
+            if live[i] {
+                // an error of the card itself has no line; everything else belongs to the pass
+                let here = |e: Error| {
+                    if e.code == "gpu.device_lost" {
+                        e
+                    } else {
+                        e.at(p.place)
+                    }
+                };
+                for (id, _) in &p.uses {
+                    let at = id.index as usize;
+                    if span[at].is_some_and(|s| s.0 == i) {
+                        match &g.resources[at] {
+                            Resource::TempBuffer { name, size } => {
+                                real[at] = Real::Buffer(
+                                    self.temp_buffer(&mut free_buffers, name, *size)
+                                        .map_err(here)?,
+                                )
+                            }
+                            Resource::TempImage { name, desc } => {
+                                real[at] = Real::Image(
+                                    self.temp_image(&mut free_images, name, *desc)
+                                        .map_err(here)?,
+                                )
+                            }
+                            _ => {}
+                        }
+                    }
                 }
-            };
-            for (id, _) in &p.uses {
-                let at = id.index as usize;
-                if span[at].is_some_and(|s| s.0 == i) {
-                    match &g.resources[at] {
-                        Resource::TempBuffer { name, size } => {
-                            real[at] = Real::Buffer(
-                                self.temp_buffer(&mut free_buffers, name, *size)
-                                    .map_err(here)?,
-                            )
+                if self.gpu.has_validation() {
+                    self.spoil(g, i, &span, &real, list)?;
+                }
+                self.pass(g, i, &real, record, list).map_err(here)?;
+                for (id, _) in &p.uses {
+                    let at = id.index as usize;
+                    if g.resources[at].is_temporary() && span[at].is_some_and(|s| s.1 == i) {
+                        match std::mem::replace(&mut real[at], Real::None) {
+                            Real::Buffer(b) => free_buffers.push(b),
+                            Real::Image(i) => free_images.push(i),
+                            _ => {}
                         }
-                        Resource::TempImage { name, desc } => {
-                            real[at] = Real::Image(
-                                self.temp_image(&mut free_images, name, *desc)
-                                    .map_err(here)?,
-                            )
-                        }
-                        _ => {}
                     }
                 }
             }
-            if self.gpu.has_validation() {
-                self.spoil(g, i, &span, &real, list)?;
-            }
-            self.pass(g, i, &real, record, list).map_err(here)?;
-            for (id, _) in &p.uses {
-                let at = id.index as usize;
-                if g.resources[at].is_temporary() && span[at].is_some_and(|s| s.1 == i) {
-                    match std::mem::replace(&mut real[at], Real::None) {
-                        Real::Buffer(b) => free_buffers.push(b),
-                        Real::Image(i) => free_images.push(i),
-                        _ => {}
+            while let Some(&(checkpoint, &pass)) = checkpoints.peek() {
+                if pass != i {
+                    break;
+                }
+                checkpoints.next();
+                self.send(list, record)?;
+                loop {
+                    let (left, failed) = {
+                        let current = lock(record);
+                        (current.left, current.failed.clone())
+                    };
+                    if let Some(error) = failed {
+                        return Err(error);
                     }
+                    if left == 0 {
+                        break;
+                    }
+                    self.settle()?;
+                }
+                if !observe(checkpoint) {
+                    return Ok(false);
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Room of a temporary thing is shared: the barriers know who used it last, also over the border of frames.
@@ -804,7 +845,13 @@ impl Runner {
                         })
                     })
                     .collect::<Result<_>>()?;
-                c.render_pass(*width, *height, &color_atts, depth_att.as_ref(), &draw_calls)?;
+                c.render_pass(
+                    *width,
+                    *height,
+                    &color_atts,
+                    depth_att.as_ref(),
+                    &draw_calls,
+                )?;
             }
             Work::Build { accel, instances } => {
                 let Real::Accel(a) = &real[accel.index as usize] else {
