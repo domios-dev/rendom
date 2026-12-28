@@ -492,6 +492,7 @@ fn thing<'a>(
             retarget,
             cloth: _,
             cloth_setup: _,
+            hang,
             extra: _,
             operators: _,
         } => {
@@ -504,6 +505,7 @@ fn thing<'a>(
                 (true, Some(rt)) => json(&("mesh", digest, parts, rt)),
                 (false, Some(rt)) => json(&("mesh", digest, parts, ik, rt)),
             };
+            let desc = if let Some(hang) = hang { json(&(&desc, hang)) } else { desc };
             ("pieces", json(&rest), desc)
         }
         Build::Copies {

@@ -634,7 +634,7 @@ pub(crate) fn check_located(
                 obj_path,
             ));
         }
-        if let Build::Mesh { file, ik, retarget, cloth, cloth_setup, .. } = &object.build {
+        if let Build::Mesh { file, ik, retarget, cloth, cloth_setup, hang, ticks, .. } = &object.build {
             if let Err(fault) = crate::cloth::validate(cloth, cloth_setup.as_ref()) {
                 errors.push(locate(refused("cloth.invalid", fault.into(), "rendom scene cloth show OBJ"),
                     &format!("{obj_path}/build/cloth"), &obj_path));
@@ -656,6 +656,22 @@ pub(crate) fn check_located(
                             &obj_path,
                         ));
                     }
+                }
+            }
+            if let Some(hang) = hang {
+                let light_ok = hang.light.as_ref().is_none_or(|light| {
+                    scene.looks.get(&light.look).is_some_and(|look| {
+                        look.kind.as_str() == "light.small" && look.lights.is_none() && look.behind.is_none()
+                    }) && scene.objects.iter().filter(|other| {
+                        matches!(&other.build, Build::Mesh { hang: Some(h), .. }
+                            if h.light.as_ref().is_some_and(|l| l.look == light.look))
+                    }).count() == 1
+                });
+                if !ticks.is_empty() || !hang.valid(cloth) || !light_ok {
+                    errors.push(locate(refused("hang.invalid",
+                        "invalid hanging prop joints, material or light".into(),
+                        "use distinct non-cloth joints on one skinned mesh and at most one uniquely attached light.small"),
+                        &format!("{obj_path}/build/hang"), &obj_path));
                 }
             }
             let kind = file.rsplit('.').next().unwrap_or_default().to_lowercase();
