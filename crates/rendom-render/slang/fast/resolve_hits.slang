@@ -206,8 +206,52 @@ Ray cameraRay(uint2 pixel, float2 offset)
     return r;
 }
 
+#if MESHES
+struct MeshTriangle
+{
+    uint3 corners;
+    float3 p0;
+    float3 p1;
+    float3 p2;
+};
+
+MeshTriangle receiverTriangle(uint2 vis, MeshRest mesh, float3 half_size)
+{
+    uint3 corners;
+#if LOD_MESHLETS
+    if ((vis.x >> 28u) == KIND_MESH_LOD)
+        corners = lodTriangleOf(vis.y);
+    else
+#endif
+        corners = mesh_triangles[mesh.first_triangle + vis.y];
+    uint3 at = corners + mesh.first_corner;
+    MeshTriangle triangle = { corners, mesh_corners[at.x] * half_size,
+        mesh_corners[at.y] * half_size, mesh_corners[at.z] * half_size };
+    return triangle;
+}
+
+// Moller-Trumbore. Keep the unclamped shares to test centre coverage.
+float3 receiverIntersection(MeshTriangle triangle, float3 ro, float3 rd)
+{
+    float3 e1 = triangle.p1 - triangle.p0;
+    float3 e2 = triangle.p2 - triangle.p0;
+    float3 hvec = cross(rd, e2);
+    float det = dot(e1, hvec);
+    float inv_det = abs(det) > 1e-12 ? (1.0 / det) : 0.0;
+    float3 svec = ro - triangle.p0;
+    float3 qvec = cross(svec, e1);
+    return float3(dot(svec, hvec), dot(rd, qvec), dot(e2, qvec)) * inv_det;
+}
+
+bool coversCenter(float3 uvt)
+{
+    return all(uvt >= 0.0) && uvt.z > 0.0 && uvt.x + uvt.y <= 1.0 && isfinite(uvt.z);
+}
+#endif
+
 // Reconstructs exact Hit (and optional skin uint2 + material family) from one visibility sample.
-void reconstruct(uint2 vis, Ray ray, out Hit hit, out uint2 skin_out, out uint family_out, out uint face_normal)
+void reconstruct(uint2 vis, inout Ray ray, uint2 pixel, bool at_center, uint2 samples[4],
+    out Hit hit, out uint2 skin_out, out uint family_out, out uint face_normal)
 {
     hit = { float3(0.0), -1.0, float3(0.0), 0, float3(0.0), NO_PIECE, float3(0.0), 0, float3(1.0), NO_PIECE, float4(0, 0, 0, 1) };
     skin_out = uint2(0, 0);
@@ -248,33 +292,50 @@ void reconstruct(uint2 vis, Ray ray, out Hit hit, out uint2 skin_out, out uint f
 #if MESHES
     if (kind == KIND_MESH || kind == KIND_MESH_LOD)
     {
-        bool is_lod = (kind == KIND_MESH_LOD);
         MeshRest m = meshOf(id);
-#if LOD_MESHLETS
-        uint3 tri = is_lod ? lodTriangleOf(prim) : mesh_triangles[m.first_triangle + prim];
-#else
-        uint3 tri = mesh_triangles[m.first_triangle + prim];
-#endif
-        uint3 cidx = tri + m.first_corner;
-        float3 p0 = mesh_corners[cidx.x] * half_size;
-        float3 p1 = mesh_corners[cidx.y] * half_size;
-        float3 p2 = mesh_corners[cidx.z] * half_size;
-
-        // Ray in piece-local space (matches ownRay in world.slang).
         float3 ro = rotateBack(n.turn, ray.from - mid);
         float3 rd = rotateBack(n.turn, ray.way);
+        MeshTriangle triangle = receiverTriangle(vis, m, half_size);
+        float3 uvt = receiverIntersection(triangle, ro, rd);
+        if (at_center && !coversCenter(uvt))
+        {
+            // A surface bucket may span several triangles. Clamping a centre
+            // ray to the first sample's triangle can move the shadow origin
+            // far along an edge. Try the other triangles from this bucket.
+            float nearest = FARTHEST;
+            uint2 previous = vis;
+            for (uint i = 1u; i < 4u; i++)
+            {
+                uint2 candidate = samples[i];
+                if (all(candidate == vis) || all(candidate == previous)) continue;
+                previous = candidate;
+                MeshTriangle other = receiverTriangle(candidate, m, half_size);
+                float3 other_uvt = receiverIntersection(other, ro, rd);
+                if (coversCenter(other_uvt) && other_uvt.z < nearest)
+                {
+                    triangle = other;
+                    uvt = other_uvt;
+                    nearest = other_uvt.z;
+                    prim = candidate.y;
+                    kind = candidate.x >> 28u;
+                }
+            }
+            if (nearest == FARTHEST)
+            {
+                // Coverage can surround a subpixel gap. Use the actual
+                // raster sample, just as when the pixel spans two buckets.
+                ray = cameraRay(pixel, MSAA4[0]);
+                rd = rotateBack(n.turn, ray.way);
+                uvt = receiverIntersection(triangle, ro, rd);
+            }
+        }
 
-        // Moller-Trumbore intersection.
-        float3 e1 = p1 - p0;
-        float3 e2 = p2 - p0;
-        float3 hvec = cross(rd, e2);
-        float det = dot(e1, hvec);
-        float inv_det = abs(det) > 1e-12 ? (1.0 / det) : 0.0;
-        float3 svec = ro - p0;
-        float u = dot(svec, hvec) * inv_det;
-        float3 qvec = cross(svec, e1);
-        float v = dot(rd, qvec) * inv_det;
-        float t = dot(e2, qvec) * inv_det;
+        bool is_lod = (kind == KIND_MESH_LOD);
+        uint3 tri = triangle.corners;
+        uint3 cidx = tri + m.first_corner;
+        float3 p0 = triangle.p0, p1 = triangle.p1, p2 = triangle.p2;
+        float3 e1 = p1 - p0, e2 = p2 - p0;
+        float u = uvt.x, v = uvt.y, t = uvt.z;
         if (!isfinite(u) || !isfinite(v) || !isfinite(t) || t <= 0.0)
         {
             u = 1.0 / 3.0;
@@ -499,7 +560,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 g
         uint2 skin0;
         uint fam0;
         uint face0;
-        reconstruct(s[rep[0]], ray0, hit0, skin0, fam0, face0);
+        reconstruct(s[0], ray0, id.xy, unique_count == 1u, s, hit0, skin0, fam0, face0);
         hits[at] = hit0;
         rays[at] = ray0;
 #if MESHES
@@ -543,7 +604,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 g
                     uint2 skinj;
                     uint famj;
                     uint facej;
-                    reconstruct(s[rep[j]], rj, hj, skinj, famj, facej);
+                    reconstruct(s[rep[j]], rj, id.xy, false, s, hj, skinj, famj, facej);
                     edge_hits[slot] = hj;
                     edge_rays[slot] = rj;
                     edge_pixels[slot] = at;
