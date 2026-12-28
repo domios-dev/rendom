@@ -30,12 +30,17 @@ pub fn check(words: &Words) -> Answer {
     if let Some(time) = &time {
         errors.extend(laid.solved.scene.check_time(time));
     }
+    let field_warning = crate::commands::speed::solid_field_warning(&laid.solved.scene, &path);
     if let Some(error) = Error::all(errors) {
+        if let Some(warning) = field_warning {
+            crate::commands::log("scene", format!("{} {}", warning.message, warning.next));
+        }
         return Err(error);
     }
     let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
     let mut warnings = report.warnings;
     warnings.extend(crate::commands::form::camera_bake_warnings(&laid.solved.scene, &strikes, folder, &path));
+    warnings.extend(field_warning);
     let data = json!({
         "scene": file(&path),
         "rev": read_scene_revision(&path),

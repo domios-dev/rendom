@@ -492,12 +492,16 @@ impl Meshes {
             }
             let corners = unit(mesh);
             let forms = mesh.forms();
-            blas_built += forms.len();
+            let present = forms.iter().filter(|form| form[1] > 0).count();
+            blas_built += present;
             static_entries.push(StaticEntry::Built {
-                count: forms.len(),
+                count: present,
                 key: blas_key,
             });
             for [first, count, solid] in forms {
+                if count == 0 {
+                    continue;
+                }
                 let own = &mesh.triangles[first as usize..(first + count) as usize];
                 let low = own.iter().flatten().copied().min().unwrap_or(0);
                 let high = own.iter().flatten().copied().max().unwrap_or(0);
@@ -641,11 +645,11 @@ impl Meshes {
                 let forms: Vec<(MeshRest, u32)> = mesh
                     .forms()
                     .into_iter()
-                    .zip(packed_iter.by_ref())
-                    .map(|([first, count, solid], shape)| {
+                    .map(|[first, count, solid]| {
+                        let address = if count == 0 { 0 } else { packed_iter.next().expect("nonempty moment has a BLAS").address() };
                         (
                             MeshRest {
-                                shape: shape.address(),
+                                shape: address,
                                 first_triangle: first_triangle + first,
                                 first_corner,
                                 size: size(mesh),
@@ -841,6 +845,10 @@ impl Meshes {
         };
         let meshlet_count = meshlets.iter().filter(|h| h.is_some()).count();
 
+        // A selected window can contain only empty mesh moments.
+        triangles.resize(triangles.len().max(1), [0; 3]);
+        corners.resize(corners.len().max(1), [0.0; 3]);
+        normals.resize(normals.len().max(1), 0);
         let built = Arc::new(Self {
             buffers: [
                 gpu.upload("mesh of each piece", &of)?,
