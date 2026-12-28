@@ -18,6 +18,14 @@ uint2 shaft_size() { return (frame.size + 3u) / 4u; }
 float shaft_depth(ShaftColumn column) { return asfloat(column.range.z & ~SHAFT_NEAR); }
 bool shaft_has_near(ShaftColumn column) { return (column.range.z & SHAFT_NEAR) != 0u; }
 
+ShaftColumn shaftForStore(ShaftColumn column)
+{
+    if (all(isfinite(column.blocked)) && all(isfinite(asfloat(column.range.xy))) && isfinite(shaft_depth(column)))
+        return column;
+    ShaftColumn empty = {};
+    return empty;
+}
+
 float shaft_at(ShaftColumn column, float depth)
 {
     float span = asfloat(column.range.y) - asfloat(column.range.x);

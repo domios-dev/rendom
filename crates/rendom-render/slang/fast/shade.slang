@@ -570,7 +570,7 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         float3 c = sky_light(st.sky, ray.way) + moon_glow(st.moon, ray.way) + moon_disc(st.moon, ray.way);
         if (sparams.foggy != 0u) applyFog(st, ray, -1.0, h.object, pixel, c);
-        out_light[at] = c;
+        out_light[at] = all(isfinite(c)) ? c : float3(0.0);
 #if !EDGE_PASS
         out_share[at] = 0.0;
 #endif
@@ -796,8 +796,9 @@ void main(uint3 id : SV_DispatchThreadID)
 
     if (sparams.foggy != 0u) applyFog(st, ray, h.distance, h.object, pixel, sum);
 
-    out_light[at] = sum;
+    out_light[at] = all(isfinite(sum)) ? sum : float3(0.0);
 #if !EDGE_PASS
-    out_share[at] = saturate(arrives / frame.strongest);
+    float share = saturate(arrives / frame.strongest);
+    out_share[at] = isfinite(share) ? share : 0.0;
 #endif
 }
