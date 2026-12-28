@@ -204,7 +204,9 @@ fn set(words: &Words, rest: &[String]) -> Answer {
             None => RetargetMap::build(src_skel, tgt_skel, None)?,
         };
         // Validate full session construction (checks all bones exist in both skeletons).
-        let _ = RetargetSession::new(src_skel.clone(), tgt_skel.clone(), &map, clip_idx)?;
+        let _ = RetargetSession::with_target_triangles(
+            src_skel.clone(), tgt_skel.clone(), &map, clip_idx, &tgt_mesh.triangles,
+        )?;
 
         let mut entry = Map::new();
         entry.insert("from".into(), json!(from_s));
