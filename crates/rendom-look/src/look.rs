@@ -2708,10 +2708,15 @@ impl<'a> Look<'a> {
         })
     }
 
+    /// Packed copy rows are available only when geometry uploaded a copy table.
+    pub fn fast_copy_bits(&self) -> u32 {
+        self.copies.as_ref().map_or(0, |_| self.film.scene.copy_bits())
+    }
+
     /// Shader sources for the fast rasterizer's tile-masked primary (`EDGE_PASS=0`) and compact edge (`EDGE_PASS=1`)
     /// surface passes, one entry per active material family in this scene.
     pub fn fast_surface_sources(&self, template: ShaderSource) -> Result<Vec<FastSurfaceSpec>, Error> {
-        let copy_bits = self.film.scene.copy_bits();
+        let copy_bits = self.fast_copy_bits();
         let shapes = u32::from(!self.faces.all.is_empty());
         let skins = asks_for_skins(self.film.scene);
         let mut base = with_library(template);
@@ -2766,7 +2771,7 @@ impl<'a> Look<'a> {
     /// Shader sources for the fast rasterizer's fused shade+RT shadow+fog passes (`[primary, edge]`).
     pub fn fast_shade_sources(&self, template: ShaderSource) -> Result<[ShaderSource; 2], Error> {
         let scene = self.film.scene;
-        let copy_bits = scene.copy_bits();
+        let copy_bits = self.fast_copy_bits();
         let shapes = u32::from(!self.faces.all.is_empty());
         let reflected_layer_fog = scene.looks.iter().any(|(name, look)| {
             if look.kind.as_str() != "air.fog" {

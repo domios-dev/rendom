@@ -119,7 +119,7 @@ void main(uint3 id : SV_DispatchThreadID)
         center.bounce.rgb = bounce.rgb / max(bounce.w, 1e-6) * center.bounce.w;
 #endif
     }
-    bounce_out[at] = center;
+    bounce_out[at] = bounceForStore(center);
 #else
     Hit hit = hits[slot];
     BounceSample sample = {};
@@ -168,6 +168,6 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
         }
     }
-    bounce_out[at] = sample;
+    bounce_out[at] = bounceForStore(sample);
 #endif
 }
