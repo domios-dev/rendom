@@ -5,7 +5,7 @@
 
 use crate::error::StoreError;
 use crate::path::FieldChange;
-use crate::writers::UNNAMED;
+use crate::writers::{KeptRemoved, Superseded, UNNAMED};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
@@ -30,6 +30,9 @@ pub struct Renamed {
 pub struct LogEntry {
     pub rev: u64,
     pub timestamp_utc: String,
+    /// Milliseconds since UNIX epoch for sub-second ordering between concurrent authors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_ms: Option<u64>,
     /// Who made the change.
     #[serde(default = "unnamed")]
     pub by: String,
@@ -50,6 +53,16 @@ pub struct LogEntry {
     pub renamed: Vec<Renamed>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undone_to: Option<u64>,
+    /// Single revision selectively reverted by [`crate::SceneStore::undo_own`] / `undo_rev`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undone_rev: Option<u64>,
+    /// Earlier authors' values overwritten by this revision.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded: Vec<Superseded>,
+    /// Edits kept against entities that were deleted since `base_rev`, so undoing the delete
+    /// brings them back at their updated values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_removed: Vec<KeptRemoved>,
 }
 
 fn unnamed() -> String {

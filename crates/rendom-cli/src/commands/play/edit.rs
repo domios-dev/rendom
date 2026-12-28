@@ -149,6 +149,7 @@ pub(super) fn ease_name(ease: Ease) -> &'static str {
 }
 
 /// Each committed drag is one undo item. The persisted revision is independent of undo and redo.
+#[allow(dead_code)]
 #[derive(Clone, Default)]
 pub(super) struct History {
     pub current: Commands,
@@ -157,6 +158,7 @@ pub(super) struct History {
     redo: Vec<Commands>,
 }
 
+#[allow(dead_code)]
 impl History {
     pub fn new(current: Commands) -> Self {
         Self {
@@ -234,12 +236,14 @@ fn bad_sidecar(path: &Path, error: impl std::fmt::Display) -> Error {
     )
 }
 
+#[allow(dead_code)]
 fn sidecar_path(scene: &Path) -> PathBuf {
     let stem = scene.file_stem().unwrap_or_default().to_string_lossy();
     let name = stem.strip_suffix(".scene").unwrap_or(&stem);
     scene.with_file_name(format!("{name}.edits.json"))
 }
 
+#[allow(dead_code)]
 pub(super) fn open(scene: &Path) -> Result<Commands, Error> {
     let path = sidecar_path(scene);
     let text = match std::fs::read_to_string(&path) {

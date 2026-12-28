@@ -10,7 +10,8 @@ pub(super) fn available_view(view: RenderView, way: Way) -> bool {
 use super::background;
 use super::camera::{self, FreeCamera};
 use super::control::{self, ObjectEditRequest, Server};
-use super::edit::{self, Action as EditAction, CameraField, History};
+use super::edit::{self, Action as EditAction, CameraField};
+use super::together::{GizmoHold, OwnerSession, StepOutcome};
 use super::frame_store::Location;
 use super::gizmo::{Event as GizmoEvent, Gizmo};
 use super::path::{CameraPath, KeyPart};
@@ -54,6 +55,7 @@ struct SceneInfo {
     has_cloth: bool,
     pose_preview: bool,
     missing_edits: Option<String>,
+    legacy_edits_note: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -218,6 +220,7 @@ impl Worker {
                                 missing_edits: (!live.missing_edits.is_empty()).then(|| {
                                     format!("not applied: {}", live.missing_edits.join(", "))
                                 }),
+                                legacy_edits_note: live.legacy_edits_note,
                                 has_cloth: film.scene.objects.iter().any(|object| {
                                     matches!(
                                         &object.build,
@@ -432,7 +435,7 @@ struct Candidate {
     changed: Vec<String>,
     stale: bool,
     window_started: Instant,
-    edits: edit::Commands,
+    edits: rendom_store::LiveEdits,
     pose_preview: bool,
 }
 
@@ -960,7 +963,7 @@ fn resolve_object_edit(
     req: &ObjectEditRequest,
     scene: &SceneInfo,
     scene_path: &Path,
-    history: &History,
+    owner: &OwnerSession,
     chosen: Option<&str>,
 ) -> Result<ResolvedObjectEdit, Error> {
     match req {
@@ -997,9 +1000,7 @@ fn resolve_object_edit(
                 new_name: new_name.clone(),
                 offset: Some([dx, 0.0, 0.0]),
             };
-            let mut trial = history.clone();
-            let offset_ok = trial.apply(None, &shifted).is_ok()
-                && edit::overlay(scene_path, &trial.current).is_ok();
+            let offset_ok = owner.preview_edits(scene_path, None, &shifted).is_ok();
             let action = if offset_ok {
                 shifted
             } else {
@@ -1078,23 +1079,18 @@ fn resolve_object_edit(
 }
 
 fn stage_edit(
-    history: &History,
-    confirmed: &History,
+    owner: &OwnerSession,
+    confirmed: &rendom_store::LiveEdits,
     scene_path: &Path,
     name: Option<&str>,
     action: &EditAction,
-) -> Result<(History, bool, Option<PathBuf>), Error> {
-    if history.current != confirmed.current {
+) -> Result<(OwnerSession, StepOutcome), Error> {
+    if owner.edits.steps != confirmed.steps {
         return Err(edit::refused("Wait for the current edit to finish"));
     }
-    let mut next = history.clone();
-    if matches!(action, EditAction::Save) {
-        let path = next.save(scene_path)?;
-        Ok((next, false, Some(path)))
-    } else {
-        let edited = next.apply(name, action)?;
-        Ok((next, edited, None))
-    }
+    let mut next = owner.clone();
+    let outcome = next.apply_action(scene_path, name, action)?;
+    Ok((next, outcome))
 }
 
 fn from_kept(image: Image, job: Job, form: Form) -> Picture {
@@ -1111,17 +1107,19 @@ fn from_kept(image: Image, job: Job, form: Form) -> Picture {
 pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let _stop = PlayStopGuard::install();
     rendom_scene::keep_tables();
+    let mut owner = OwnerSession::open(&asked.scene)?;
+    let mut confirmed_edits = owner.edits.clone();
+    let mut gizmo_hold = GizmoHold::new(asked.scene.clone());
     let mut selection = Selection {
         quality: asked.quality.clone(),
         size: None,
         paused: asked.paused,
         view: RenderView::Film,
-        edits: edit::open(&asked.scene)?,
+        edits: edit::Commands::default(),
+        live_edits: owner.edits.clone(),
         required_edit: None,
         pose_preview: false,
     };
-    let mut history = History::new(selection.edits.clone());
-    let mut confirmed_edits = history.clone();
     let mut chosen: Option<Arc<str>> = None;
     let mut deferred_choice = None;
     let mut pick = None;
@@ -1317,8 +1315,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         &selection,
         chosen.as_deref(),
         selected_key,
-        history.dirty(),
-        history.can_undo(),
+        owner.dirty(),
+        owner.can_undo(),
         None,
         None,
         fast_note,
@@ -1470,8 +1468,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     &selection,
                     chosen.as_deref(),
                     selected_key,
-                    history.dirty(),
-                    history.can_undo(),
+                    owner.dirty(),
+                    owner.can_undo(),
                     free.as_ref().map(|camera| camera.speed_feedback(now)).as_deref(),
                     mark.as_deref(),
                     line,
@@ -1553,7 +1551,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 || save_failed.is_some()
                 || port_note.is_some()
                 || scene.missing_edits.is_some()
-                || history.dirty()
+                || owner.dirty()
                 || drag_edit
                 || selected_key.is_some(),
             displayed.picture.job.frame,
@@ -1703,21 +1701,33 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         index: slot,
                         field: CameraField::Vfov(vfov),
                     };
-                    let mut next = history.clone();
-                    if let Ok(changes) = next.apply(None, &action) {
-                        let changed =
-                            next.current != selection.edits || selection.pose_preview != preview;
-                        if changed && (changes || drag_edit) {
+                    let preview_edits = if preview {
+                        owner.preview_edits(&asked.scene, None, &action).ok()
+                    } else {
+                        let mut trial = owner.clone();
+                        trial
+                            .apply_action(&asked.scene, None, &action)
+                            .ok()
+                            .map(|_| trial)
+                            .map(|t| {
+                                let edits = t.edits.clone();
+                                owner = t;
+                                edits
+                            })
+                    };
+                    if let Some(next_edits) = preview_edits {
+                        let changed = next_edits.steps != selection.live_edits.steps
+                            || selection.pose_preview != preview;
+                        if changed {
                             if !drag_edit {
                                 simulation_reference = Some(scene.source.clone());
                                 prefetch.stale(now);
                             }
                             drag_edit = preview;
-                            selection.edits = next.current.clone();
+                            selection.live_edits = next_edits;
                             selection.required_edit = None;
                             selection.pose_preview = preview;
                             if !preview {
-                                history = next;
                                 simulation_reference = None;
                                 save_failed = None;
                             }
@@ -1786,27 +1796,46 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             if !preview {
                 drag_key_origin = None;
             }
-            let mut next = history.clone();
-            let edited = resolved_action.and_then(|act| {
-                act.as_ref()
-                    .map(|action| next.apply(chosen.as_deref(), action))
-                    .transpose()
-            });
+            let edited: Result<Option<(OwnerSession, rendom_store::LiveEdits)>, Error> =
+                resolved_action.and_then(|act| match act {
+                    Some(action) if preview => {
+                        let preview_edits =
+                            owner.preview_edits(&asked.scene, chosen.as_deref(), &action)?;
+                        Ok(Some((owner.clone(), preview_edits)))
+                    }
+                    Some(action) => {
+                        let mut next = owner.clone();
+                        let outcome =
+                            next.apply_action(&asked.scene, chosen.as_deref(), &action)?;
+                        let edits = next.edits.clone();
+                        if matches!(outcome, StepOutcome::Noop) && !drag_edit {
+                            Ok(None)
+                        } else {
+                            Ok(Some((next, edits)))
+                        }
+                    }
+                    None if drag_edit => Ok(Some((owner.clone(), owner.edits.clone()))),
+                    None => Ok(None),
+                });
             match edited {
-                Ok(changes) => {
-                    let changed =
-                        next.current != selection.edits || selection.pose_preview != preview;
-                    if changed && (changes == Some(true) || drag_edit) {
-                        if !drag_edit {
+                Ok(Some((next_owner, next_edits))) => {
+                    let changed = next_edits.steps != selection.live_edits.steps
+                        || selection.pose_preview != preview;
+                    if changed || drag_edit != preview {
+                        if !drag_edit && preview {
                             simulation_reference = Some(scene.source.clone());
                             prefetch.stale(now);
+                            if let Some(target) = chosen.as_deref() {
+                                gizmo_hold.begin(target);
+                            }
                         }
                         drag_edit = preview;
-                        selection.edits = next.current.clone();
+                        selection.live_edits = next_edits;
                         selection.required_edit = chosen.as_deref().map(str::to_owned);
                         selection.pose_preview = preview;
                         if !preview {
-                            history = next;
+                            gizmo_hold.end();
+                            owner = next_owner;
                             simulation_reference = None;
                             save_failed = None;
                         }
@@ -1815,7 +1844,17 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         cancel = true;
                     }
                 }
+                Ok(None) => {
+                    if drag_edit && !preview {
+                        drag_edit = false;
+                        gizmo_hold.end();
+                    }
+                }
                 Err(error) => {
+                    if drag_edit && !preview {
+                        drag_edit = false;
+                        gizmo_hold.end();
+                    }
                     camera_notice =
                         Some((error.message, now + Duration::from_millis(INFORMATION_MS)));
                 }
@@ -1883,7 +1922,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         if let Some(req) = &change.object_edit
             && !drag_edit
         {
-            match resolve_object_edit(req, &scene, &asked.scene, &history, chosen.as_deref()) {
+            match resolve_object_edit(req, &scene, &asked.scene, &owner, chosen.as_deref()) {
                 Ok(resolved) => {
                     pending_key_action = resolved.action;
                     ui_next_choice = resolved.next_choice;
@@ -1907,42 +1946,42 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             && !drag_edit
         {
             match stage_edit(
-                &history,
+                &owner,
                 &confirmed_edits,
                 &asked.scene,
                 chosen.as_deref(),
                 action,
             ) {
-                Ok((next, edited, saved)) => {
-                    history = next;
+                Ok((next, outcome)) => {
+                    owner = next;
                     save_failed = None;
-                    if edited {
-                        if let Some(choice_override) = ui_next_choice {
-                            deferred_choice = Some(choice_override);
+                    match outcome {
+                        StepOutcome::OverlayChanged | StepOutcome::UndidCommitted { .. } => {
+                            if let Some(choice_override) = ui_next_choice {
+                                deferred_choice = Some(choice_override);
+                            }
+                            if let Some(msg) = ui_object_notice {
+                                camera_notice =
+                                    Some((msg, now + Duration::from_millis(INFORMATION_MS)));
+                            }
+                            selection.live_edits = owner.edits.clone();
+                            selection.required_edit = None;
+                            settings_pending = true;
+                            prefetch.stale(now);
+                            cancel = true;
+                            if let Some(candidate) = &mut candidate {
+                                candidate.stale = true;
+                            }
                         }
-                        if let Some(msg) = ui_object_notice {
+                        StepOutcome::Committed { notice, .. } => {
+                            confirmed_edits = owner.edits.clone();
+                            selection.live_edits = owner.edits.clone();
+                            selection.required_edit = None;
+                            settings_pending = true;
                             camera_notice =
-                                Some((msg, now + Duration::from_millis(INFORMATION_MS)));
+                                Some((notice, now + Duration::from_millis(INFORMATION_MS)));
                         }
-                        selection.edits = history.current.clone();
-                        selection.required_edit = None;
-                        settings_pending = true;
-                        prefetch.stale(now);
-                        cancel = true;
-                        if let Some(candidate) = &mut candidate {
-                            candidate.stale = true;
-                        }
-                    }
-                    if let Some(path) = saved {
-                        confirmed_edits = history.clone();
-                        let label = path
-                            .file_name()
-                            .unwrap_or(path.as_os_str())
-                            .to_string_lossy();
-                        camera_notice = Some((
-                            format!("Saved {label}"),
-                            now + Duration::from_millis(INFORMATION_MS),
-                        ));
+                        StepOutcome::Noop => {}
                     }
                     repaint = true;
                 }
@@ -2094,7 +2133,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         obj_req,
                         &scene,
                         &asked.scene,
-                        &history,
+                        &owner,
                         next_chosen.as_deref(),
                     )?;
                     req_next_choice = resolved.next_choice;
@@ -2116,23 +2155,34 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 } else {
                     prepared.request.edit.clone()
                 };
-                let (next_history, edited, saved) = match &effective_edit {
-                    Some(action) => stage_edit(
-                        &history,
+                let (next_owner, outcome) = if let Some(field) = &prepared.request.reclaim {
+                    let mut next = owner.clone();
+                    let changed = next.reclaim(&asked.scene, field.as_deref());
+                    (
+                        next,
+                        if changed {
+                            StepOutcome::OverlayChanged
+                        } else {
+                            StepOutcome::Noop
+                        },
+                    )
+                } else if let Some(action) = &effective_edit {
+                    stage_edit(
+                        &owner,
                         &confirmed_edits,
                         &asked.scene,
                         next_chosen.as_deref(),
                         action,
-                    )?,
-                    None => (history.clone(), false, None),
+                    )?
+                } else {
+                    (owner.clone(), StepOutcome::Noop)
                 };
                 Ok((
                     prepared,
                     next_chosen,
                     next_key,
-                    next_history,
-                    edited,
-                    saved,
+                    next_owner,
+                    outcome,
                     req_next_choice,
                     req_notice,
                 ))
@@ -2142,12 +2192,19 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     prepared,
                     next_chosen,
                     next_key,
-                    next_history,
-                    edited,
-                    saved,
+                    next_owner,
+                    outcome,
                     req_next_choice,
                     req_notice,
                 )) => {
+                    let edited = matches!(
+                        outcome,
+                        StepOutcome::OverlayChanged | StepOutcome::UndidCommitted { .. }
+                    );
+                    let saved_notice = match &outcome {
+                        StepOutcome::Committed { notice, .. } => Some(notice.clone()),
+                        _ => None,
+                    };
                     let Prepared {
                         request,
                         selected,
@@ -2212,10 +2269,10 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         input.set_key_part(part);
                         repaint = true;
                     }
-                    history = next_history;
+                    owner = next_owner;
                     if edited {
                         save_failed = None;
-                        selection.edits = history.current.clone();
+                        selection.live_edits = owner.edits.clone();
                         selection.required_edit = match request.edit {
                             Some(
                                 EditAction::Move(_)
@@ -2232,17 +2289,14 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             candidate.stale = true;
                         }
                     }
-                    if let Some(path) = saved {
+                    if let Some(notice) = saved_notice {
                         save_failed = None;
-                        confirmed_edits = history.clone();
-                        let label = path
-                            .file_name()
-                            .unwrap_or(path.as_os_str())
-                            .to_string_lossy();
-                        camera_notice = Some((
-                            format!("Saved {label}"),
-                            now + Duration::from_millis(INFORMATION_MS),
-                        ));
+                        confirmed_edits = owner.edits.clone();
+                        selection.live_edits = owner.edits.clone();
+                        selection.required_edit = None;
+                        settings_pending = true;
+                        camera_notice =
+                            Some((notice, now + Duration::from_millis(INFORMATION_MS)));
                         repaint = true;
                     }
                     if temporal && ruler.is_none() {
@@ -2324,7 +2378,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                 &prefetch,
                                 chosen.as_deref(),
                                 selected_key,
-                                &history,
+                                &owner,
                             )),
                         );
                     }
@@ -2403,6 +2457,12 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 repaint = true;
                 reload_names = changed.iter().map(|(path, _)| shown(path)).collect();
                 files = Files::for_film(&asked.scene, asked.time.as_deref(), &scene.shaders);
+                if let Ok(_arrived) = owner.sync_with_disk(&asked.scene) {
+                    selection.live_edits = owner.edits.clone();
+                    if let Some(msg) = owner.superseded_note() {
+                        camera_notice = Some((msg, now + Duration::from_millis(INFORMATION_MS)));
+                    }
+                }
                 if let Some(candidate) = &mut candidate {
                     candidate.stale = true;
                 }
@@ -2422,9 +2482,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             stats.reloads += u64::from(!opening.changed.is_empty());
                             status = None;
                             scene = opened.scene;
-                            let edited = opening.edits != confirmed_edits.current;
-                            if !opening.pose_preview && opening.edits == history.current {
-                                confirmed_edits = history.clone();
+                            let edited = opening.edits.steps != confirmed_edits.steps;
+                            if !opening.pose_preview && opening.edits.steps == owner.edits.steps {
+                                confirmed_edits = owner.edits.clone();
                                 selection.required_edit = None;
                                 if let Some(name) = deferred_choice.take() {
                                     chosen = name.clone();
@@ -2490,11 +2550,11 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         }
                         Err(error) => {
                             let preview = opening.pose_preview;
-                            let edited = history.current != confirmed_edits.current;
-                            if !preview && edited {
+                            let edited = owner.edits.steps != confirmed_edits.steps;
+                            if !preview && edited && opening.changed.is_empty() {
                                 deferred_choice = None;
-                                history = confirmed_edits.clone();
-                                selection.edits = history.current.clone();
+                                owner.edits = confirmed_edits.clone();
+                                selection.live_edits = owner.edits.clone();
                                 selection.required_edit = None;
                                 if scene.pose_preview {
                                     settings_pending = true;
@@ -2543,7 +2603,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         .flatten(),
                     None,
                 )?,
-                edits: selection.edits.clone(),
+                edits: selection.live_edits.clone(),
                 pose_preview: selection.pose_preview,
                 changed: std::mem::take(&mut reload_names),
                 stale: false,
@@ -2685,6 +2745,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             .or(save_failed.as_deref())
             .or(port_note.as_deref())
             .or(scene.missing_edits.as_deref())
+            .or(scene.legacy_edits_note.as_deref())
             .or(camera_line)
             .or(note.as_ref().map(|note| note.text.as_str()))
             .or((setting_wait && scene.has_cloth && !drag_edit).then_some("Catching up…"))
@@ -2699,7 +2760,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             || port_note.is_some()
             || scene.missing_edits.is_some();
         let pinned =
-            has_error || free.is_some() || history.dirty() || drag_edit || selected_key.is_some();
+            has_error || free.is_some() || owner.dirty() || drag_edit || selected_key.is_some();
         if repaint
             || displayed.status.as_deref() != line
             || displayed.size != window::client_size(&window)
@@ -2718,8 +2779,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 &selection,
                 chosen.as_deref(),
                 selected_key,
-                history.dirty(),
-                history.can_undo(),
+                owner.dirty(),
+                owner.can_undo(),
                 free_badge.as_deref(),
                 mark.as_deref(),
                 line,
@@ -2894,7 +2955,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     &prefetch,
                     chosen.as_deref(),
                     selected_key,
-                    &history,
+                    &owner,
                 );
                 let result = (|| {
                     if reply.copy {

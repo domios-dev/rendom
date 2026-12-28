@@ -61,6 +61,7 @@ pub(super) struct Request {
     pub edit: Option<EditAction>,
     pub object_edit: Option<ObjectEditRequest>,
     pub camera_key_edit: Option<CameraKeyEditRequest>,
+    pub reclaim: Option<Option<String>>,
     pub tool: Option<EditMode>,
     pub copy_camera: bool,
     pub picture: Option<(std::path::PathBuf, bool)>,
@@ -459,6 +460,15 @@ impl Request {
                     } else {
                         request.edit = Some(edit_action(value)?);
                     }
+                }
+                "reclaim" => {
+                    request.reclaim = Some(if value.is_null() || value.as_bool() == Some(true) {
+                        None
+                    } else if let Some(field) = value.as_str().filter(|s| !s.is_empty()) {
+                        Some(field.to_owned())
+                    } else {
+                        return Err(usage("reclaim needs true, null, or a field name"));
+                    });
                 }
                 "tool" => {
                     request.tool = Some(match text()?.as_str() {

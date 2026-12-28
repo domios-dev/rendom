@@ -3,7 +3,7 @@
 
 use crate::error::StoreError;
 use crate::log::LogEntry;
-use crate::path::{ChangeOp, FieldChange, diff_scenes, locate_root};
+use crate::path::{ChangeOp, FieldChange, diff_scenes, infer_collection, locate_root};
 use crate::scene_lock::path_overlaps;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,13 +35,65 @@ pub struct FieldConflict {
     pub your_value: Value,
 }
 
+/// A previous author's value overwritten by a later edit to the same field.
+/// Recorded on the winning revision so the earlier author is told and can restore it in one undo.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Superseded {
+    pub field: String,
+    pub previous_by: String,
+    pub previous_rev: u64,
+    pub previous_value: Value,
+    pub new_value: Value,
+}
+
+/// Notification returned by [`crate::SceneStore::superseded_for`] when another author
+/// overwrote one of this author's values.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SupersededNotice {
+    pub rev: u64,
+    pub by: String,
+    #[serde(flatten)]
+    pub superseded: Superseded,
+}
+
+/// An edit made to an entity that was already deleted since `base_rev`.
+/// The delete stays in force in the live scene, and the entity's updated snapshot is stored
+/// here so undoing the delete brings it back at its new place.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeptRemoved {
+    pub name: String,
+    pub collection: String,
+    pub removed_by: String,
+    pub removed_rev: u64,
+    pub snapshot: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
+}
+
+/// What happened to an entity from `base_rev` up to `present`.
+#[derive(Debug, Clone)]
+pub(crate) enum EntityStatus {
+    Present,
+    Renamed {
+        to: String,
+        by: String,
+        rev: u64,
+    },
+    Removed {
+        by: String,
+        rev: u64,
+        collection: String,
+        snapshot: Value,
+    },
+}
+
 /// The revision a change was thought out on, and what has happened since.
 pub(crate) struct Base {
-    scene: Value,
+    pub(crate) scene: Value,
     /// Every revision since, oldest first, with its changes.
-    since: Vec<LogEntry>,
+    pub(crate) since: Vec<LogEntry>,
     /// What is different now, whatever happened in between.
-    theirs: Vec<FieldChange>,
+    pub(crate) theirs: Vec<FieldChange>,
 }
 
 /// Names that this change has given itself, with the names in the scene it started from.
@@ -79,21 +131,38 @@ impl Base {
     /// Refuses if the thing that had this name in the base has been removed or renamed since.
     /// Another thing may carry the name now.
     pub fn still_there(&self, name: &str) -> Result<(), StoreError> {
-        if locate_root(&self.scene, name).is_none() {
-            return Ok(());
+        match self.entity_status(name) {
+            EntityStatus::Present => Ok(()),
+            EntityStatus::Removed { by, rev, .. } => Err(StoreError::gone(name, None, &by, rev)),
+            EntityStatus::Renamed { to, by, rev } => {
+                Err(StoreError::gone(name, Some(&to), &by, rev))
+            }
         }
-        // What it is called, whether it is gone, and who has done that last: at the base and
-        // after each revision since.
-        let mut states: Vec<(String, bool, Option<&LogEntry>)> = vec![(name.into(), false, None)];
+    }
+
+    /// Detailed status of `name` from `base` up to `present`, including the latest snapshot
+    /// (with any earlier [`KeptRemoved`] edits already folded in) if the entity was removed.
+    pub fn entity_status(&self, name: &str) -> EntityStatus {
+        let Some(base_loc) = locate_root(&self.scene, name) else {
+            return EntityStatus::Present;
+        };
+        let base_coll = infer_collection(&self.scene, name)
+            .unwrap_or("objects")
+            .to_string();
+        let base_snapshot = crate::path::get_entity(&self.scene, &base_loc)
+            .cloned()
+            .unwrap_or(Value::Null);
+
+        let mut states: Vec<(String, bool, Option<&LogEntry>, Option<Value>)> =
+            vec![(name.into(), false, None, Some(base_snapshot.clone()))];
         for entry in &self.since {
             let base = entry.rev - states.len() as u64;
-            // An undo to a revision since the base brings back the state of that time.
             if let Some(target) = entry.undone_to.filter(|target| *target >= base) {
-                let (now, removed, _) = states[(target - base) as usize].clone();
-                states.push((now, removed, Some(entry)));
+                let (now, removed, _, snap) = states[(target - base) as usize].clone();
+                states.push((now, removed, Some(entry), snap));
                 continue;
             }
-            let (mut now, mut removed, mut last) = states[states.len() - 1].clone();
+            let (mut now, mut removed, mut last, mut snap) = states[states.len() - 1].clone();
             if !removed {
                 let before = now.clone();
                 for step in &entry.renamed {
@@ -102,27 +171,78 @@ impl Base {
                         last = Some(entry);
                     }
                 }
-                let has = |op| entry.changed.iter().any(|c| c.op == op && c.what == now);
-                // Renamed and removed in one step: the new name has never appeared.
+                let removed_change = entry
+                    .changed
+                    .iter()
+                    .find(|c| c.op == ChangeOp::Removed && c.what == now);
+                let added_change = entry
+                    .changed
+                    .iter()
+                    .find(|c| c.op == ChangeOp::Added && c.what == now);
                 removed = if before == now {
-                    has(ChangeOp::Removed)
+                    removed_change.is_some()
                 } else {
-                    !has(ChangeOp::Added)
+                    added_change.is_none()
                 };
                 if removed {
                     last = Some(entry);
+                    if let Some(from) = removed_change.and_then(|c| c.from.clone()) {
+                        snap = Some(from);
+                    }
+                }
+            } else {
+                // Only an undo brings the original entity back; a fresh add with the same name
+                // is a different entity.
+                if entry.undone_rev.is_some()
+                    && entry
+                        .changed
+                        .iter()
+                        .any(|c| c.op == ChangeOp::Added && c.what == now)
+                {
+                    removed = false;
+                    last = Some(entry);
+                } else if let Some(kept) = entry.kept_removed.iter().rev().find(|k| k.name == now) {
+                    snap = Some(kept.snapshot.clone());
                 }
             }
-            states.push((now, removed, last));
+            states.push((now, removed, last, snap));
         }
-        let (now, removed, last) = states.pop().unwrap_or_default();
+        let (now, removed, last, snap) = states.pop().unwrap_or_default();
         match last {
-            Some(entry) if removed => Err(StoreError::gone(name, None, &entry.by, entry.rev)),
-            Some(entry) if now != name => {
-                Err(StoreError::gone(name, Some(&now), &entry.by, entry.rev))
-            }
-            _ => Ok(()),
+            Some(entry) if removed => EntityStatus::Removed {
+                by: entry.by.clone(),
+                rev: entry.rev,
+                collection: base_coll,
+                snapshot: snap.unwrap_or(base_snapshot),
+            },
+            Some(entry) if now != name => EntityStatus::Renamed {
+                to: now,
+                by: entry.by.clone(),
+                rev: entry.rev,
+            },
+            _ => EntityStatus::Present,
         }
+    }
+
+    /// Converts conflicting field touches since `base` into [`Superseded`] notices when
+    /// later-wins semantics are used.
+    pub fn superseded_against(
+        &self,
+        mine: &[FieldChange],
+        origins: &Origins,
+        by: &str,
+    ) -> Vec<Superseded> {
+        self.conflicts(mine, origins)
+            .into_iter()
+            .filter(|c| c.their_name != by)
+            .map(|c| Superseded {
+                field: c.field,
+                previous_by: c.their_name,
+                previous_rev: c.their_rev,
+                previous_value: c.their_value,
+                new_value: c.your_value,
+            })
+            .collect()
     }
 
     /// The fields that `mine`, a difference to the present scene, takes away from the others.

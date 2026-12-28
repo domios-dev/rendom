@@ -15,6 +15,7 @@ mod present;
 mod range;
 mod style;
 mod timeline;
+mod together;
 mod window;
 
 use crate::commands::draw::{resolve_frame, resolve_quality};
@@ -824,6 +825,7 @@ struct Selection {
     paused: bool,
     view: rendom_render::View,
     edits: edit::Commands,
+    live_edits: rendom_store::LiveEdits,
     required_edit: Option<String>,
     pose_preview: bool,
 }
@@ -836,6 +838,7 @@ struct LiveScene {
     quality_name: String,
     has_distance: bool,
     missing_edits: Vec<String>,
+    legacy_edits_note: Option<String>,
 }
 
 fn load_live(asked: &Asked, selection: &Selection) -> Result<LiveScene, Error> {
@@ -848,8 +851,30 @@ fn load_live(asked: &Asked, selection: &Selection) -> Result<LiveScene, Error> {
         time = Some(loaded);
         Ok(strikes)
     };
-    let (loaded, missing_edits) = if selection.edits.is_empty() {
-        (load::scene(&asked.scene, strikes)?, Vec::new())
+    let (loaded, missing_edits, legacy_edits_note) = if !selection.live_edits.steps.is_empty() {
+        let outcome = together::overlay_live_edits(&asked.scene, &selection.live_edits)?;
+        if let Some(name) = &selection.required_edit {
+            if outcome.missing.contains(name) {
+                return Err(edit::refused(format!(
+                    "{name} has no editable authored pose"
+                )));
+            }
+        }
+        (
+            load::scene_from_value(&outcome.scene, &asked.scene, strikes)?,
+            outcome.missing,
+            outcome.legacy_notice.map(|n| n.message),
+        )
+    } else if selection.edits.is_empty() {
+        (
+            load::scene(&asked.scene, strikes)?,
+            Vec::new(),
+            selection
+                .live_edits
+                .legacy_notice
+                .as_ref()
+                .map(|n| n.message.clone()),
+        )
     } else {
         let (source, missing) = edit::overlay(&asked.scene, &selection.edits)?;
         if let Some(name) = &selection.required_edit {
@@ -862,6 +887,7 @@ fn load_live(asked: &Asked, selection: &Selection) -> Result<LiveScene, Error> {
         (
             load::scene_from_value(&source, &asked.scene, strikes)?,
             missing,
+            None,
         )
     };
     let time = time.map_or_else(read_time, Ok)?;
@@ -921,6 +947,7 @@ fn load_live(asked: &Asked, selection: &Selection) -> Result<LiveScene, Error> {
         quality_name: quality_name.to_owned(),
         has_distance,
         missing_edits,
+        legacy_edits_note,
     })
 }
 
