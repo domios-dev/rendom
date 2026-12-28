@@ -710,16 +710,8 @@ fn run_warm_session_chain(
     let frames_done_counter = Arc::new(AtomicU64::new(0));
 
     let base_apps = query_compute_apps();
-    let mut base_cpu: BTreeMap<u32, f64> = BTreeMap::new();
     let self_pid = std::process::id();
-    for (&pid, pname) in &base_apps {
-        if pid == self_pid || pname.to_ascii_lowercase().contains("dwm") {
-            continue;
-        }
-        if let Some(ct) = get_proc_cpu_seconds(pid) {
-            base_cpu.insert(pid, ct);
-        }
-    }
+    let mut rt_guard = RuntimeGuard::new(self_pid, base_apps);
 
     let wd_ctx = ctx.clone();
     let wd_stop = stop_flag.clone();
@@ -733,9 +725,6 @@ fn run_warm_session_chain(
     let watchdog = std::thread::Builder::new()
         .name("farm-watchdog".into())
         .spawn(move || {
-            let mut vram_hi = 0u32;
-            let mut foreign_cpu_streak: BTreeMap<u32, u32> = BTreeMap::new();
-            let mut prev_cpu = base_cpu;
             let mut tick = 0u64;
             while !wd_done.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(1500));
@@ -745,92 +734,14 @@ fn run_warm_session_chain(
                 tick += 1;
                 let jid = wd_jid.lock().unwrap().clone();
                 let elapsed_s = now_ms().saturating_sub(wd_bstart.load(Ordering::Acquire)) as f64 / 1000.0;
-                if elapsed_s > wd_timeout.load(Ordering::Acquire) as f64 {
-                    *wd_abort.lock().unwrap() = ("timeout".into(), format!("exceeded_{}s", wd_timeout.load(Ordering::Acquire)));
-                    wd_stop.store(true, Ordering::Release);
-                    break;
-                }
-                if wd_ctx.root.join("STOP").exists() {
-                    *wd_abort.lock().unwrap() = ("cancelled".into(), "local_stop_file".into());
-                    wd_stop.store(true, Ordering::Release);
-                    break;
-                }
-                if tick % 2 == 0 {
-                    if wd_ctx.check_shutdown() {
-                        *wd_abort.lock().unwrap() = ("cancelled".into(), "farm_shutdown".into());
-                        wd_stop.store(true, Ordering::Release);
-                        break;
-                    }
-                    if wd_ctx.is_cancelled(&jid) {
-                        *wd_abort.lock().unwrap() = ("cancelled".into(), "remote_cancel".into());
-                        wd_stop.store(true, Ordering::Release);
-                        break;
-                    }
-                }
-                if !wd_ctx.ignore_user_idle {
-                    match get_user_idle_s() {
-                        None => {
-                            *wd_abort.lock().unwrap() = ("paused".into(), "user_idle_unknown".into());
-                            wd_stop.store(true, Ordering::Release);
-                            break;
-                        }
-                        Some(u) if u < 5.0 => {
-                            *wd_abort.lock().unwrap() = ("paused".into(), format!("user_active({u:.1}s)"));
-                            wd_stop.store(true, Ordering::Release);
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                let g = query_gpu();
-                if g.vram_total_mb > 0 && (g.vram_used_mb as f64 / g.vram_total_mb as f64) > 0.80 {
-                    vram_hi += 1;
-                    if vram_hi >= 2 {
-                        *wd_abort.lock().unwrap() = (
-                            "paused".into(),
-                            format!("vram_over_80pct({}/{}MB)", g.vram_used_mb, g.vram_total_mb),
-                        );
-                        wd_stop.store(true, Ordering::Release);
-                        break;
-                    }
-                } else {
-                    vram_hi = 0;
-                }
-                let cur_apps = query_compute_apps();
-                let mut foreign_found = None;
-                for (pid, pname) in &cur_apps {
-                    if *pid == self_pid || pname.to_ascii_lowercase().contains("dwm") {
-                        continue;
-                    }
-                    if !base_apps.contains_key(pid) {
-                        foreign_found = Some(format!("foreign_gpu_pid:{pid}"));
-                        break;
-                    }
-                }
-                if let Some(why) = foreign_found {
-                    *wd_abort.lock().unwrap() = ("paused".into(), why);
-                    wd_stop.store(true, Ordering::Release);
-                    break;
-                }
-                let mut wake_found = None;
-                for (&pid, prev) in prev_cpu.iter_mut() {
-                    if let Some(cur) = get_proc_cpu_seconds(pid) {
-                        let delta = cur - *prev;
-                        *prev = cur;
-                        if delta > 0.45 {
-                            let c = foreign_cpu_streak.entry(pid).or_insert(0);
-                            *c += 1;
-                            if *c >= 2 {
-                                wake_found = Some(format!("foreign_gpu_active:{pid}"));
-                                break;
-                            }
-                        } else {
-                            foreign_cpu_streak.insert(pid, 0);
-                        }
-                    }
-                }
-                if let Some(why) = wake_found {
-                    *wd_abort.lock().unwrap() = ("paused".into(), why);
+                if let Some((ab_st, ab_why)) = rt_guard.check(
+                    &wd_ctx,
+                    &jid,
+                    elapsed_s,
+                    wd_timeout.load(Ordering::Acquire),
+                    tick,
+                ) {
+                    *wd_abort.lock().unwrap() = (ab_st, ab_why);
                     wd_stop.store(true, Ordering::Release);
                     break;
                 }
@@ -912,6 +823,28 @@ fn run_warm_session_chain(
     let scene_abs = session_work.join(&scene_rel);
     let time_abs = time_rel.as_deref().map(|t| session_work.join(t));
 
+    // Resolved containment checks for warm scene, time, and output directories.
+    if !is_contained_in(&first_out, &ctx.work_dir())
+        || !is_contained_in(&scene_abs, &session_work)
+        || !scene_abs.is_file()
+        || time_abs
+            .as_ref()
+            .is_some_and(|t| !is_contained_in(t, &session_work) || !t.is_file())
+    {
+        watchdog_done.store(true, Ordering::Release);
+        let _ = watchdog.join();
+        let _ = fs::remove_dir_all(&session_work);
+        ctx.in_flight_slips.lock().unwrap().remove(&first_slip_key);
+        ctx.finish_error(
+            &first_slip_key,
+            &first_slip.job_id,
+            "failed",
+            "warm session path failed resolved containment".into(),
+            0.0,
+        );
+        return;
+    }
+
     let chain_res = run_warm_chain(
         warm_engine,
         &scene_abs,
@@ -991,8 +924,18 @@ fn run_warm_session_chain(
                             ctx.finish_error(&next_key, &next_slip.job_id, "cancelled", "cancelled_before_start".into(), 0.0);
                             continue;
                         }
-                        ctx.in_flight_slips.lock().unwrap().insert(next_key.clone());
                         let next_out = ctx.work_dir().join(format!("out_{}", next_slip.job_id));
+                        if !is_contained_in(&next_out, &ctx.work_dir()) {
+                            ctx.finish_error(
+                                &next_key,
+                                &next_slip.job_id,
+                                "failed",
+                                "chained output dir failed containment".into(),
+                                0.0,
+                            );
+                            continue;
+                        }
+                        ctx.in_flight_slips.lock().unwrap().insert(next_key.clone());
                         let next_frames = next_slip.frames.clone();
                         set_live_job(&next_slip, true);
                         *cur_meta.lock().unwrap() = (next_key, next_slip, true, 0);
@@ -1025,8 +968,107 @@ fn run_warm_session_chain(
     ctx.publish_state(None);
 }
 
-/// Fallback executor for non-render subcommands (`doctor`, `check`) or jobs targeting another
-/// locally pinned binary digest.
+/// Shared continuous runtime guard used by both warm in-process sessions and pinned subprocesses.
+struct RuntimeGuard {
+    own_pid: u32,
+    base_apps: BTreeMap<u32, String>,
+    prev_cpu: BTreeMap<u32, f64>,
+    foreign_cpu_streak: BTreeMap<u32, u32>,
+    vram_hi: u32,
+}
+
+impl RuntimeGuard {
+    fn new(own_pid: u32, base_apps: BTreeMap<u32, String>) -> Self {
+        let mut prev_cpu = BTreeMap::new();
+        for (&pid, pname) in &base_apps {
+            if pid == own_pid || pname.to_ascii_lowercase().contains("dwm") {
+                continue;
+            }
+            if let Some(ct) = get_proc_cpu_seconds(pid) {
+                prev_cpu.insert(pid, ct);
+            }
+        }
+        Self {
+            own_pid,
+            base_apps,
+            prev_cpu,
+            foreign_cpu_streak: BTreeMap::new(),
+            vram_hi: 0,
+        }
+    }
+
+    fn check(
+        &mut self,
+        ctx: &NodeCtx,
+        job_id: &str,
+        elapsed_s: f64,
+        timeout_s: u64,
+        tick: u64,
+    ) -> Option<(String, String)> {
+        if elapsed_s > timeout_s as f64 {
+            return Some(("timeout".into(), format!("exceeded_{timeout_s}s")));
+        }
+        if ctx.root.join("STOP").exists() {
+            return Some(("cancelled".into(), "local_stop_file".into()));
+        }
+        if tick % 2 == 0 {
+            if ctx.check_shutdown() {
+                return Some(("cancelled".into(), "farm_shutdown".into()));
+            }
+            if ctx.is_cancelled(job_id) {
+                return Some(("cancelled".into(), "remote_cancel".into()));
+            }
+        }
+        if !ctx.ignore_user_idle {
+            match get_user_idle_s() {
+                None => return Some(("paused".into(), "user_idle_unknown".into())),
+                Some(u) if u < 5.0 => return Some(("paused".into(), format!("user_active({u:.1}s)"))),
+                _ => {}
+            }
+        }
+        let g = query_gpu();
+        if g.vram_total_mb > 0 && (g.vram_used_mb as f64 / g.vram_total_mb as f64) > 0.80 {
+            self.vram_hi += 1;
+            if self.vram_hi >= 2 {
+                return Some((
+                    "paused".into(),
+                    format!("vram_over_80pct({}/{}MB)", g.vram_used_mb, g.vram_total_mb),
+                ));
+            }
+        } else {
+            self.vram_hi = 0;
+        }
+        let cur_apps = query_compute_apps();
+        for (pid, pname) in &cur_apps {
+            if *pid == self.own_pid || pname.to_ascii_lowercase().contains("dwm") {
+                continue;
+            }
+            if !self.base_apps.contains_key(pid) {
+                return Some(("paused".into(), format!("foreign_gpu_pid:{pid}")));
+            }
+        }
+        for (&pid, prev) in self.prev_cpu.iter_mut() {
+            if let Some(cur) = get_proc_cpu_seconds(pid) {
+                let delta = cur - *prev;
+                *prev = cur;
+                if delta > 0.45 {
+                    let c = self.foreign_cpu_streak.entry(pid).or_insert(0);
+                    *c += 1;
+                    if *c >= 2 {
+                        return Some(("paused".into(), format!("foreign_gpu_active:{pid}")));
+                    }
+                } else {
+                    self.foreign_cpu_streak.insert(pid, 0);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Guarded fallback executor for non-render subcommands (`doctor`, `check`) or jobs targeting
+/// another locally pinned binary digest. Applies the exact same continuous runtime guard as warm
+/// sessions (STOP, cancel, shutdown, user return, VRAM >80%, foreign GPU compute, timeout).
 fn run_pinned_subprocess(
     ctx: &Arc<NodeCtx>,
     uploader: &BackgroundUploader,
@@ -1069,12 +1111,27 @@ fn run_pinned_subprocess(
             return;
         }
     };
+
+    let stdout_log = job_work.join("_stdout.log");
+    let stderr_log = job_work.join("_stderr.log");
+    let Ok(fout) = fs::File::create(&stdout_log) else {
+        let _ = fs::remove_dir_all(&job_work);
+        ctx.finish_error(&slip_key, &slip.job_id, "failed", "cannot create stdout log".into(), 0.0);
+        return;
+    };
+    let Ok(ferr) = fs::File::create(&stderr_log) else {
+        let _ = fs::remove_dir_all(&job_work);
+        ctx.finish_error(&slip_key, &slip.job_id, "failed", "cannot create stderr log".into(), 0.0);
+        return;
+    };
+
+    let base_apps = query_compute_apps();
     let mut cmd = Command::new(&exe);
     cmd.args(&args)
         .current_dir(&job_work)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdout(Stdio::from(fout))
+        .stderr(Stdio::from(ferr));
     for (k, v) in &slip.env {
         cmd.env(k, v);
     }
@@ -1082,18 +1139,56 @@ fn run_pinned_subprocess(
     cmd.env("TEMP", &tmp_dir);
     cmd.env("TMP", &tmp_dir);
 
-    let out = match cmd.output() {
-        Ok(o) => o,
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
         Err(e) => {
             let _ = fs::remove_dir_all(&job_work);
             ctx.finish_error(&slip_key, &slip.job_id, "failed", format!("spawn failed: {e}"), t0.elapsed().as_secs_f64());
             return;
         }
     };
+    let mut rt_guard = RuntimeGuard::new(child.id(), base_apps);
+    {
+        let mut s = ctx.state.lock().unwrap();
+        s.state = "busy".into();
+        s.reason = "running_subprocess".into();
+        s.job = slip.job_id.clone();
+    }
+    ctx.publish_state(None);
+
+    let mut aborted: Option<(String, String)> = None;
+    let mut exit_code = -1i32;
+    let mut tick = 0u64;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                exit_code = st.code().unwrap_or(-1);
+                break;
+            }
+            Ok(None) => {}
+            Err(_) => break,
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        tick += 1;
+        if let Some((ab_st, ab_why)) =
+            rt_guard.check(ctx, &slip.job_id, t0.elapsed().as_secs_f64(), slip.timeout_s, tick)
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            aborted = Some((ab_st, ab_why));
+            break;
+        }
+    }
+
     let wall_s = (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0;
-    let exit_code = out.status.code().unwrap_or(-1);
-    let stdout_str = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr_str = String::from_utf8_lossy(&out.stderr).into_owned();
+    let stdout_str = fs::read_to_string(&stdout_log).unwrap_or_default();
+    let stderr_str = fs::read_to_string(&stderr_log).unwrap_or_default();
+
+    if let Some((ab_status, ab_reason)) = aborted {
+        let _ = fs::remove_dir_all(&job_work);
+        ctx.finish_error(&slip_key, &slip.job_id, &ab_status, ab_reason, wall_s);
+        return;
+    }
 
     let mut produced = Vec::new();
     collect_produced_files(&out_dir, &mut produced);
@@ -1120,7 +1215,6 @@ fn run_pinned_subprocess(
             }),
         });
     } else {
-        let _ = fs::remove_dir_all(&job_work);
         let done = DoneManifest {
             job_id: slip.job_id.clone(),
             machine: ctx.name.clone(),
@@ -1136,11 +1230,23 @@ fn run_pinned_subprocess(
             stdout_tail: tail_chars(&stdout_str, 8000),
             stderr_tail: tail_chars(&stderr_str, 4000),
         };
-        if let Ok(body) = serde_json::to_vec(&done) {
-            let _ = ctx.store.put_bytes(&format!("done/{}.json", slip.job_id), &body);
+        let manifest_ok = serde_json::to_vec(&done)
+            .ok()
+            .and_then(|body| ctx.store.put_bytes(&format!("done/{}.json", slip.job_id), &body).ok())
+            .is_some();
+        if manifest_ok {
+            let _ = ctx.store.delete(&slip_key);
+            let _ = fs::remove_dir_all(&job_work);
         }
-        let _ = ctx.store.delete(&slip_key);
     }
+    {
+        let mut s = ctx.state.lock().unwrap();
+        s.state = "free".into();
+        s.reason.clear();
+        s.job.clear();
+        s.job_detail = None;
+    }
+    ctx.publish_state(None);
 }
 
 fn collect_produced_files(root: &Path, out: &mut Vec<PathBuf>) {

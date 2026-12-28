@@ -479,43 +479,7 @@ impl BackgroundUploader {
             .name("farm-uploader".into())
             .spawn(move || {
                 while let Ok(task) = rx.recv() {
-                    let up_t0 = Instant::now();
-                    let uploaded = upload_files_parallel(&store, &task.job_id, &task.out_dir, &task.files);
-                    let upload_s = (up_t0.elapsed().as_secs_f64() * 100.0).round() / 100.0;
-                    let (status, reason, entries) = match uploaded {
-                        Ok(list) => (task.status.clone(), task.reason.clone(), list),
-                        Err(e) => ("failed".into(), format!("upload: {}", e.message), Vec::new()),
-                    };
-                    let n_sent = entries.len() as u64;
-                    let done = DoneManifest {
-                        job_id: task.job_id.clone(),
-                        machine: task.machine.clone(),
-                        status,
-                        reason,
-                        exit_code: if n_sent > 0 || task.status == "done" { 0 } else { 1 },
-                        wall_s: task.draw_wall_s,
-                        gpu_ms: (task.gpu_ms * 100.0).round() / 100.0,
-                        upload_s,
-                        warm_reused: task.warm_reused,
-                        new_files: task.new_files,
-                        files: entries,
-                        stdout_tail: String::new(),
-                        stderr_tail: String::new(),
-                    };
-                    if let Ok(body) = serde_json::to_vec(&done) {
-                        let _ = store.put_bytes(&format!("done/{}.json", task.job_id), &body);
-                    }
-                    let _ = store.delete(&task.slip_key);
-                    let _ = store.delete(&format!("cancel/{}.json", task.job_id));
-                    let _ = store.delete(&format!("progress/{}.json", task.job_id));
-                    for p in &task.files {
-                        let _ = fs::remove_file(p);
-                    }
-                    let _ = fs::remove_dir_all(&task.out_dir);
-                    if let Some(wd) = &task.work_dir_to_remove {
-                        let _ = fs::remove_dir_all(wd);
-                    }
-                    (task.on_complete)(n_sent);
+                    process_upload_task(&store, task);
                 }
             })
             .expect("spawn farm-uploader");
@@ -625,4 +589,214 @@ pub fn format_ext_for_quality(quality_name: &str) -> &'static str {
     Quality::named(quality_name)
         .map(|q| format_extension(q.file))
         .unwrap_or("png")
+}
+
+/// Uploads finished outputs, commits `done/<job_id>.json`, and ONLY deletes the durable slip
+/// and local outputs once both uploads and the completion manifest succeed.
+fn process_upload_task(store: &Arc<dyn FarmStore>, task: UploadBlockTask) {
+    let up_t0 = Instant::now();
+    let mut uploaded = upload_files_parallel(store, &task.job_id, &task.out_dir, &task.files);
+    if uploaded.is_err() {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        uploaded = upload_files_parallel(store, &task.job_id, &task.out_dir, &task.files);
+    }
+    let upload_s = (up_t0.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+    let upload_ok = uploaded.is_ok();
+    let (status, reason, entries) = match uploaded {
+        Ok(list) => (task.status.clone(), task.reason.clone(), list),
+        Err(e) => ("failed".into(), format!("upload: {}", e.message), Vec::new()),
+    };
+    let n_sent = entries.len() as u64;
+    let exit_code = if upload_ok && status == "done" { 0 } else { 1 };
+    let done = DoneManifest {
+        job_id: task.job_id.clone(),
+        machine: task.machine.clone(),
+        status,
+        reason,
+        exit_code,
+        wall_s: task.draw_wall_s,
+        gpu_ms: (task.gpu_ms * 100.0).round() / 100.0,
+        upload_s,
+        warm_reused: task.warm_reused,
+        new_files: task.new_files,
+        files: entries,
+        stdout_tail: String::new(),
+        stderr_tail: String::new(),
+    };
+    let done_key = format!("done/{}.json", task.job_id);
+    let mut manifest_ok = serde_json::to_vec(&done)
+        .ok()
+        .is_some_and(|body| store.put_bytes(&done_key, &body).is_ok());
+    if !manifest_ok
+        && let Ok(body) = serde_json::to_vec(&done)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        manifest_ok = store.put_bytes(&done_key, &body).is_ok();
+    }
+
+    if upload_ok && manifest_ok {
+        let _ = store.delete(&task.slip_key);
+        let _ = store.delete(&format!("cancel/{}.json", task.job_id));
+        let _ = store.delete(&format!("progress/{}.json", task.job_id));
+        for p in &task.files {
+            let _ = fs::remove_file(p);
+        }
+        let _ = fs::remove_dir_all(&task.out_dir);
+        if let Some(wd) = &task.work_dir_to_remove {
+            let _ = fs::remove_dir_all(wd);
+        }
+    } else if manifest_ok {
+        // Upload failed, but the failure manifest was durably written: remove the slip so it does
+        // not re-loop immediately, while preserving local rendered files for diagnosis/recovery.
+        let _ = store.delete(&task.slip_key);
+        log(
+            "farm",
+            format!(
+                "preserved local outputs in {} after upload failure for {}",
+                task.out_dir.display(),
+                task.job_id
+            ),
+        );
+    } else {
+        // Neither upload nor manifest could reach the store: preserve both slip and local outputs.
+        log(
+            "farm",
+            format!(
+                "preserved slip {} and local outputs in {} after store write failure",
+                task.slip_key,
+                task.out_dir.display()
+            ),
+        );
+    }
+    (task.on_complete)(if upload_ok && manifest_ok { n_sent } else { 0 });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::farm::store::StoreObject;
+
+    struct FailingStore {
+        fail_out: bool,
+        fail_done: bool,
+        written: Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+        deleted: Mutex<Vec<String>>,
+    }
+
+    impl FarmStore for FailingStore {
+        fn kind(&self) -> &'static str {
+            "mock"
+        }
+        fn put_bytes(&self, key: &str, data: &[u8]) -> Result<(), Error> {
+            if self.fail_done && key.starts_with("done/") {
+                return Err(Error::new(Failure::Engine, "farm.store_io", "simulated done error", "retry"));
+            }
+            self.written.lock().unwrap().insert(key.to_owned(), data.to_vec());
+            Ok(())
+        }
+        fn put_file(&self, key: &str, _src: &Path) -> Result<(), Error> {
+            if self.fail_out && key.starts_with("out/") {
+                return Err(Error::new(Failure::Engine, "farm.store_io", "simulated out error", "retry"));
+            }
+            self.written.lock().unwrap().insert(key.to_owned(), Vec::new());
+            Ok(())
+        }
+        fn get_bytes(&self, _key: &str) -> Result<Option<Vec<u8>>, Error> {
+            Ok(None)
+        }
+        fn get_file(&self, _key: &str, _dst: &Path) -> Result<bool, Error> {
+            Ok(false)
+        }
+        fn head_size(&self, _key: &str) -> Result<Option<u64>, Error> {
+            Ok(None)
+        }
+        fn delete(&self, key: &str) -> Result<(), Error> {
+            self.deleted.lock().unwrap().push(key.to_owned());
+            Ok(())
+        }
+        fn list_prefix(&self, _prefix: &str) -> Result<Vec<StoreObject>, Error> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn failed_upload_reports_nonzero_exit_and_preserves_outputs() {
+        let td = tempfile::tempdir().unwrap();
+        let out_dir = td.path().join("out_job_err");
+        fs::create_dir_all(&out_dir).unwrap();
+        let frame = out_dir.join("f_00000.png");
+        fs::write(&frame, b"pngbytes").unwrap();
+
+        let store = Arc::new(FailingStore {
+            fail_out: true,
+            fail_done: false,
+            written: Mutex::new(Default::default()),
+            deleted: Mutex::new(Vec::new()),
+        });
+        let store_dyn: Arc<dyn FarmStore> = store.clone();
+        process_upload_task(
+            &store_dyn,
+            UploadBlockTask {
+                job_id: "job_err".into(),
+                slip_key: "jobs/a/slip.json".into(),
+                machine: "a".into(),
+                out_dir: out_dir.clone(),
+                work_dir_to_remove: None,
+                files: vec![frame.clone()],
+                draw_wall_s: 1.0,
+                gpu_ms: 50.0,
+                warm_reused: true,
+                new_files: 0,
+                status: "done".into(),
+                reason: String::new(),
+                on_complete: Box::new(|_| {}),
+            },
+        );
+        // Output file MUST be preserved on disk and manifest MUST carry exit_code != 0.
+        assert!(frame.is_file(), "local rendered frame must survive upload failure");
+        let raw = store.written.lock().unwrap().get("done/job_err.json").unwrap().clone();
+        let done: DoneManifest = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(done.status, "failed");
+        assert_ne!(done.exit_code, 0);
+    }
+
+    #[test]
+    fn failed_manifest_preserves_both_slip_and_outputs() {
+        let td = tempfile::tempdir().unwrap();
+        let out_dir = td.path().join("out_job_down");
+        fs::create_dir_all(&out_dir).unwrap();
+        let frame = out_dir.join("f_00000.png");
+        fs::write(&frame, b"pngbytes").unwrap();
+
+        let store = Arc::new(FailingStore {
+            fail_out: false,
+            fail_done: true,
+            written: Mutex::new(Default::default()),
+            deleted: Mutex::new(Vec::new()),
+        });
+        let store_dyn: Arc<dyn FarmStore> = store.clone();
+        process_upload_task(
+            &store_dyn,
+            UploadBlockTask {
+                job_id: "job_down".into(),
+                slip_key: "jobs/a/slip.json".into(),
+                machine: "a".into(),
+                out_dir: out_dir.clone(),
+                work_dir_to_remove: None,
+                files: vec![frame.clone()],
+                draw_wall_s: 1.0,
+                gpu_ms: 50.0,
+                warm_reused: true,
+                new_files: 0,
+                status: "done".into(),
+                reason: String::new(),
+                on_complete: Box::new(|_| {}),
+            },
+        );
+        assert!(frame.is_file(), "local rendered frame must survive manifest failure");
+        assert!(
+            store.deleted.lock().unwrap().is_empty(),
+            "slip must NOT be deleted when done manifest could not be written"
+        );
+    }
 }

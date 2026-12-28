@@ -47,19 +47,41 @@ pub fn is_valid_node_name(s: &str) -> bool {
 }
 
 /// Resolved containment check: `child` must equal or lie strictly inside `parent`.
+/// Walks up `child` to the nearest existing ancestor before canonicalizing so nested
+/// not-yet-created subdirectories (e.g. `work/meshes/foo.glb`) resolve with the exact
+/// same canonical prefix (including Windows `\\?\`) as `parent` while rejecting any `..`
+/// traversal or symlink/junction escaping `parent`.
 pub fn is_contained_in(child: &Path, parent: &Path) -> bool {
-    let rp = parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf());
-    let rc = if child.exists() {
-        child.canonicalize().unwrap_or_else(|_| child.to_path_buf())
-    } else if let Some(p) = child.parent() {
-        let mut base = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-        if let Some(name) = child.file_name() {
-            base.push(name);
-        }
-        base
-    } else {
+    if child
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let Ok(rp) = parent.canonicalize() else {
         return false;
     };
+    let mut cur = child;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            return false;
+        };
+        if name == ".." || name == "." {
+            return false;
+        }
+        tail.push(name.to_os_string());
+        match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() => cur = p,
+            _ => return false,
+        }
+    }
+    let Ok(mut rc) = cur.canonicalize() else {
+        return false;
+    };
+    for comp in tail.into_iter().rev() {
+        rc.push(comp);
+    }
     rc == rp || rc.starts_with(&rp)
 }
 
@@ -160,6 +182,8 @@ pub fn validate_job_slip(slip: &JobSlip) -> Result<(), Error> {
         }
         i += 1;
     }
+    let mut arg_scene: Option<&str> = None;
+    let mut arg_time: Option<&str> = None;
     while i < slip.args.len() {
         let tok = slip.args[i].as_str();
         if tok.contains('\0') || tok.len() > 512 {
@@ -182,6 +206,11 @@ pub fn validate_job_slip(slip: &JobSlip) -> Result<(), Error> {
                     return Err(refused(format!(
                         "input path {tok}=\"{val}\" must be declared in job.files"
                     )));
+                }
+                if tok == "--scene" {
+                    arg_scene = Some(val.as_str());
+                } else {
+                    arg_time = Some(val.as_str());
                 }
             } else if tok == "--out" || tok == "--linear" || tok == "--video" {
                 validate_out_placeholder(tok, val, cmd)?;
@@ -210,6 +239,27 @@ pub fn validate_job_slip(slip: &JobSlip) -> Result<(), Error> {
             continue;
         }
         return Err(refused(format!("disallowed flag or positional arg for {cmd}: \"{tok}\"")));
+    }
+
+    if let Some(sc) = &slip.scene {
+        if !is_safe_rel_path(sc, false) || !slip.files.contains_key(sc) {
+            return Err(refused(format!("warm scene path \"{sc}\" must be a safe staged file")));
+        }
+        if arg_scene != Some(sc.as_str()) {
+            return Err(refused(format!(
+                "warm scene path \"{sc}\" must match validated --scene argument"
+            )));
+        }
+    }
+    if let Some(tm) = &slip.time {
+        if !is_safe_rel_path(tm, false) || !slip.files.contains_key(tm) {
+            return Err(refused(format!("warm time path \"{tm}\" must be a safe staged file")));
+        }
+        if arg_time != Some(tm.as_str()) {
+            return Err(refused(format!(
+                "warm time path \"{tm}\" must match validated --time argument"
+            )));
+        }
     }
 
     for (k, _) in &slip.env {
@@ -702,8 +752,35 @@ mod tests {
         assert!(validate_job_slip(&sample_slip(&["render", "fast", "--out", "C:\\temp\\x"])).is_err());
         assert!(validate_job_slip(&sample_slip(&["frame", "--scene", "scene.json", "--at", "0f", "--out", "__OUT_FILE__/../x.png"])).is_err());
         let mut env_bad = sample_slip(&["doctor"]);
+        env_bad.scene = None;
+        env_bad.time = None;
         env_bad.env.insert("RENDOM_CACHE".into(), "C:\\elsewhere".into());
         assert!(validate_job_slip(&env_bad).is_err());
+
+        // Warm scene/time fields must match validated --scene/--time args and never escape.
+        let mut warm_escape = sample_slip(&[
+            "render", "fast", "--scene", "scene.json", "--time", "time.json", "--range", "0f..4f", "--out", "__OUT_DIR__",
+        ]);
+        warm_escape.scene = Some("../outside.scene.json".into());
+        assert!(validate_job_slip(&warm_escape).is_err());
+
+        let mut warm_mismatch = sample_slip(&[
+            "render", "fast", "--scene", "scene.json", "--time", "time.json", "--range", "0f..4f", "--out", "__OUT_DIR__",
+        ]);
+        warm_mismatch.files.insert("other.json".into(), "d".repeat(64));
+        warm_mismatch.scene = Some("other.json".into());
+        assert!(validate_job_slip(&warm_mismatch).is_err());
+    }
+
+    #[test]
+    fn containment_handles_nested_uncreated_subdirs_and_rejects_escapes() {
+        let td = tempfile::tempdir().unwrap();
+        let work = td.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        assert!(is_contained_in(&work.join("meshes/sub/model.glb"), &work));
+        assert!(is_contained_in(&work.join("scene.json"), &work));
+        assert!(!is_contained_in(&work.join("meshes/../outside.glb"), &work));
+        assert!(!is_contained_in(&td.path().join("other/file.glb"), &work));
     }
 
     #[test]
