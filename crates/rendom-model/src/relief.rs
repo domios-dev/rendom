@@ -2017,6 +2017,7 @@ pub fn build_relief_mesh(
         moments: Vec::new(),
         patterns: Vec::new(),
         skeleton: None,
+        foliage: None,
         ignored: Vec::new(),
     };
     recompute_smooth_normals(&mut mesh);

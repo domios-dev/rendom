@@ -1,13 +1,14 @@
 //! Meshes of triangles on the card, each different one once (and each skinned instance with its own posed corners and BLAS).
 
 use crate::cache::{CachedMeshlets, GeometryCache, GeometryCacheStats, MeshFormsKey, MeshesLayoutKey};
+use crate::foliage::{FoliageActor, FoliageDeform};
 use crate::world::{World, refused};
 use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
 use rendom_core::{Digest, Tick};
 use rendom_core::math::Vec3;
 use rendom_gpu::{Accel, Buffer, Device, Memory, Mesh as Triangles, Result};
-use rendom_mesh::{Beyond, BoneMatrix, Mesh, MeshletHierarchy, Picture, Skeleton};
+use rendom_mesh::{Beyond, BoneMatrix, GpuWindBranch, GpuWindCorner, Mesh, MeshletHierarchy, Picture, Skeleton};
 use std::sync::Arc;
 
 /// Minimum triangle count for a static non-skinned mesh to build a Cluster-LOD [`MeshletHierarchy`].
@@ -148,6 +149,14 @@ struct CutMesh {
     first_uv: u32,
     first_part: u32,
     parts: u32,
+    /// Byte offset into `cut_dots` of a dense 3D prefiltered voxel density grid (`u32::MAX` when absent).
+    voxel_dot: u32,
+    voxel_dims: [u32; 3],
+    /// Voxel grid bounds in normalized `[-1, 1]^3` `mesh_corners` space.
+    voxel_min: [f32; 3],
+    _pad0: u32,
+    voxel_max: [f32; 3],
+    _pad1: u32,
 }
 
 #[repr(C)]
@@ -165,15 +174,20 @@ struct Cuts {
     buffers: [Buffer; 4],
 }
 
+/// Minimum side length (in texels) of cut-out coverage mip levels.
+/// Stopping at 16 dots across prevents distant foliage whorl cards from collapsing into uniform
+/// 4x4/2x2/1x1 dithered rectangles while conserving exact alpha coverage from level to level.
+const MIN_CUT_MIP_SIDE: usize = 16;
+
 /// Appends a picture as a shader asks it, and its smaller versions. In the first a half is where the edge runs; all others
-/// hold the share of the first that is there.
+/// hold the share of the first that is there, floored at `MIN_CUT_MIP_SIDE` dots per side.
 fn dots_of(all: &mut Vec<u8>, picture: &Picture, share: f32, cut: f32) -> u32 {
     let alpha = || picture.pixels.iter().skip(3).step_by(4).map(|a| f32::from(*a) / 255.0 * share);
     all.extend(alpha().map(|a| (a / cut.max(1e-3) * 127.5).min(255.0).round() as u8));
     let mut dots: Vec<f32> = alpha().map(|a| f32::from(u8::from(a >= cut))).collect();
     let ([mut wide, mut high], mut levels) = (picture.size.map(|side| side as usize), 1);
-    while wide > 1 || high > 1 {
-        let (w, h) = ((wide / 2).max(1), (high / 2).max(1));
+    while (wide / 2) >= MIN_CUT_MIP_SIDE && (high / 2) >= MIN_CUT_MIP_SIDE {
+        let (w, h) = (wide / 2, high / 2);
         // an odd side gives its last dots to the last one
         let from = |at: usize, less: usize, more: usize| at * more / less..((at + 1) * more).div_ceil(less).min(more);
         let mean = |x: usize, y: usize| {
@@ -224,7 +238,48 @@ impl Cuts {
                 parts.push(CutPart { first: part.first, ..own });
             }
             let count = parts.len() as u32 - first_part;
-            let entry = CutMesh { first_triangle, first_uv: uv.len() as u32, first_part, parts: count };
+            let (voxel_dot, voxel_dims, voxel_min, voxel_max) = if count > 0
+                && let Some(vlod) = mesh.foliage.as_ref().and_then(|f| f.voxels.as_ref())
+                && !vlod.voxels.is_empty()
+                && vlod.dims[0] > 0
+                && vlod.dims[1] > 0
+                && vlod.dims[2] > 0
+            {
+                let [dx, dy, dz] = vlod.dims;
+                let total = (dx as usize) * (dy as usize) * (dz as usize);
+                let first_v = dots.len() as u32;
+                let mut grid = vec![0u8; total];
+                for v in &vlod.voxels {
+                    let [vx, vy, vz] = v.cell_coords();
+                    let (vx, vy, vz) = (vx as usize, vy as usize, vz as usize);
+                    if vx < dx as usize && vy < dy as usize && vz < dz as usize {
+                        let ([sx, sy, sz], _) = v.coverage();
+                        let dens = (((sx + sy + sz) / 3.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+                        let idx = (vz * dy as usize + vy) * dx as usize + vx;
+                        grid[idx] = grid[idx].max(dens);
+                    }
+                }
+                dots.extend_from_slice(&grid);
+                let (middle, msize) = (mesh.middle(), size(mesh));
+                let into = |p: Vec3| {
+                    std::array::from_fn(|a| (2.0 * (p[a] - middle[a]) / msize[a]).clamp(-1.0, 1.0))
+                };
+                (first_v, vlod.dims, into(vlod.bounds[0]), into(vlod.bounds[1]))
+            } else {
+                (u32::MAX, [0; 3], [-1.0; 3], [1.0; 3])
+            };
+            let entry = CutMesh {
+                first_triangle,
+                first_uv: uv.len() as u32,
+                first_part,
+                parts: count,
+                voxel_dot,
+                voxel_dims,
+                voxel_min,
+                _pad0: 0,
+                voxel_max,
+                _pad1: 0,
+            };
             if count > 0 {
                 uv.extend(mesh.corners.iter().map(|corner| corner.uv));
             }
@@ -287,6 +342,8 @@ pub(crate) struct Meshes {
     patterns: Option<Patterns>,
     /// Skinned actors and their shared bind-pose buffers, if any mesh carries a skeleton.
     pub skinning: Option<Skinning>,
+    /// Wind-deformed foliage actors and their shared rest/wind buffers, if any standalone mesh carries a wind map.
+    pub foliage: Option<FoliageDeform>,
     /// Identity addresses used only for matching live inputs, not for accessing mesh data.
     /// One per entry of `meshes` (static deduplicated; one entry per skinned actor),
     /// their optional content digests, and whether each entry is skinned.
@@ -344,6 +401,17 @@ struct SharedSkinned {
     first_triangle: u32,
     first_colour: u32,
     first_rest: u32,
+    blas_indices: Buffer,
+}
+
+/// Shared static data uploaded once per unique wind-mapped foliage `&Mesh`.
+struct SharedFoliage {
+    ptr: *const Mesh,
+    first_triangle: u32,
+    first_colour: u32,
+    first_rest: u32,
+    first_branch: u32,
+    branch_count: u32,
     blas_indices: Buffer,
 }
 
@@ -416,20 +484,32 @@ impl Meshes {
             return Ok(Some(bundle));
         }
 
-        // Entries in `meshes`: static meshes deduplicated by key (or pointer); each skinned object gets its own actor entry.
+        // Entries in `meshes`: static meshes deduplicated by key (or pointer); each skinned or wind-deformed
+        // standalone foliage object gets its own dynamic actor entry.
         let mut entries: Vec<&Mesh> = Vec::new();
         let mut entry_keys: Vec<Option<Digest>> = Vec::new();
+        let mut entry_foliage_piece: Vec<Option<rendom_core::PieceRest>> = Vec::new();
         let mut of: Vec<u32> = Vec::new();
-        for pieces in all() {
+        let world_piece_count = world.pieces.len();
+        for (pi, pieces) in all().enumerate() {
+            let in_model = pi >= world_piece_count;
             let number = pieces.shapes.mesh.map_or(0, |mesh| {
                 let key = pieces.shapes.mesh_key;
+                let is_foliage_actor = !in_model && mesh.skeleton.is_none() && mesh.foliage.is_some();
                 if mesh.skeleton.is_some() {
                     entries.push(mesh);
                     entry_keys.push(key);
+                    entry_foliage_piece.push(None);
+                    entries.len() as u32
+                } else if is_foliage_actor {
+                    entries.push(mesh);
+                    entry_keys.push(key);
+                    entry_foliage_piece.push(pieces.rest.first().copied());
                     entries.len() as u32
                 } else {
-                    let place = entries.iter().zip(&entry_keys).position(|(old, old_key)| {
+                    let place = entries.iter().zip(&entry_keys).zip(&entry_foliage_piece).position(|((old, old_key), fol_p)| {
                         old.skeleton.is_none()
+                            && fol_p.is_none()
                             && match (key, *old_key) {
                                 (Some(a), Some(b)) => a == b,
                                 _ => std::ptr::eq(*old, mesh),
@@ -438,6 +518,7 @@ impl Meshes {
                     place.unwrap_or_else(|| {
                         entries.push(mesh);
                         entry_keys.push(key);
+                        entry_foliage_piece.push(None);
                         entries.len() - 1
                     }) as u32
                         + 1
@@ -475,8 +556,8 @@ impl Meshes {
         let mut static_to_pack = Vec::new();
         let mut blas_reused = 0usize;
         let mut blas_built = 0usize;
-        for (n, (mesh, key)) in entries.iter().zip(&entry_keys).enumerate() {
-            if mesh.skeleton.is_some() {
+        for (n, ((mesh, key), fol_piece)) in entries.iter().zip(&entry_keys).zip(&entry_foliage_piece).enumerate() {
+            if mesh.skeleton.is_some() || fol_piece.is_some() {
                 continue;
             }
             let blas_key = key.map(|digest| MeshFormsKey {
@@ -556,7 +637,14 @@ impl Meshes {
         let mut actors: Vec<SkinnedActor> = Vec::new();
         let mut total_bones: u32 = 0;
 
-        for (number, mesh) in entries.iter().enumerate() {
+        let mut shared_foliage: Vec<SharedFoliage> = Vec::new();
+        let mut fol_rest_places: Vec<Vec3> = Vec::new();
+        let mut fol_rest_normals: Vec<Vec3> = Vec::new();
+        let mut fol_wind_corners: Vec<GpuWindCorner> = Vec::new();
+        let mut fol_wind_branches: Vec<GpuWindBranch> = Vec::new();
+        let mut foliage_actors: Vec<FoliageActor> = Vec::new();
+
+        for (number, (mesh, fol_piece)) in entries.iter().zip(&entry_foliage_piece).enumerate() {
             if let Some(skel) = &mesh.skeleton {
                 let shared_idx = if let Some(idx) = shared_skinned.iter().position(|s| std::ptr::eq(s.ptr, *mesh)) {
                     idx
@@ -630,6 +718,104 @@ impl Meshes {
                     skeleton: skel.clone(),
                 });
                 total_bones += bone_count;
+            } else if let (Some(fol), Some(piece_rest)) = (&mesh.foliage, *fol_piece) {
+                let shared_idx = if let Some(idx) = shared_foliage.iter().position(|s| std::ptr::eq(s.ptr, *mesh)) {
+                    idx
+                } else {
+                    let first_triangle = triangles.len() as u32;
+                    triangles.extend_from_slice(&mesh.triangles);
+                    let coloured = mesh.corners.iter().any(|corner| corner.colour[..3] != [1.0; 3]);
+                    let first_colour = if coloured { colours.len() as u32 } else { NO_COLOURS };
+                    if coloured {
+                        colours.extend(mesh.corners.iter().map(|corner| pack(corner.colour)));
+                    }
+                    let first_rest = fol_rest_places.len() as u32;
+                    fol_rest_places.extend(mesh.corners.iter().map(|c| c.place));
+                    fol_rest_normals.extend(mesh.corners.iter().map(|c| c.normal));
+                    fol_wind_corners.extend(fol.pack_gpu_corners(&mesh.corners));
+                    let first_branch = fol_wind_branches.len() as u32;
+                    let packed_branches = fol.pack_gpu_branches();
+                    let branch_count = packed_branches.len() as u32;
+                    fol_wind_branches.extend(packed_branches);
+                    let blas_indices = gpu.upload("triangles of foliage mesh", &mesh.triangles)?;
+                    shared_foliage.push(SharedFoliage {
+                        ptr: std::ptr::from_ref(*mesh),
+                        first_triangle,
+                        first_colour,
+                        first_rest,
+                        first_branch,
+                        branch_count,
+                        blas_indices,
+                    });
+                    shared_foliage.len() - 1
+                };
+                let shared = &shared_foliage[shared_idx];
+                let first_out = corners.len() as u32;
+                let init_corners = unit(mesh);
+                corners.extend_from_slice(&init_corners);
+                normals.extend(mesh.corners.iter().map(|c| fold(c.normal)));
+
+                let [_, count, solid] = mesh.forms()[0];
+                let blas_corners = gpu.upload(&format!("foliage corners {number}"), &init_corners)?;
+                let blas = gpu.dynamic_mesh_accel(
+                    &format!("foliage mesh {number}"),
+                    Triangles {
+                        corners: blas_corners.clone(),
+                        corner_count: mesh.corners.len() as u32,
+                        indices: shared.blas_indices.clone(),
+                        triangles: solid,
+                        asked: count - solid,
+                    },
+                )?;
+                let msize = size(mesh);
+                let rest = MeshRest {
+                    shape: blas.address(),
+                    first_triangle: shared.first_triangle,
+                    first_corner: first_out,
+                    size: msize,
+                    first_colour: shared.first_colour,
+                    solid,
+                    asks: u32::from(solid < count),
+                };
+                last.push(rest);
+                last_counts.push(count);
+                first_triangles.push(shared.first_triangle);
+                shapes.push(blas.clone());
+
+                let world_scale = std::array::from_fn(|k| {
+                    if msize[k].abs() > 1e-6 { piece_rest.full_size[k] / msize[k] } else { 1.0 }
+                });
+                let root_pivot = fol.branches.first().map_or(
+                    [
+                        0.5 * (mesh.bounds[0][0] + mesh.bounds[1][0]),
+                        0.5 * (mesh.bounds[0][1] + mesh.bounds[1][1]),
+                        mesh.bounds[0][2],
+                    ],
+                    |b| b.pivot,
+                );
+                foliage_actors.push(FoliageActor {
+                    middle: mesh.middle(),
+                    size: msize,
+                    root_pivot,
+                    corner_count: mesh.corners.len() as u32,
+                    first_rest: shared.first_rest,
+                    first_out,
+                    first_branch: shared.first_branch,
+                    branch_count: shared.branch_count,
+                    world_origin: piece_rest.rest_place,
+                    world_turn: piece_rest.rest_turn,
+                    world_scale,
+                    species: [
+                        fol.species.stiffness,
+                        fol.species.damping,
+                        fol.species.flutter_hz,
+                        fol.species.tear_speed,
+                    ],
+                    seed: piece_rest.seed,
+                    kind_brushes: u32::from(fol.species.kind.brushes()),
+                    blas_corners,
+                    blas,
+                });
             } else {
                 let first_triangle = triangles.len() as u32;
                 let first_corner = corners.len() as u32;
@@ -698,6 +884,25 @@ impl Meshes {
                 total_bones,
             })
         };
+        let foliage = if foliage_actors.is_empty() {
+            None
+        } else {
+            let mut commands = gpu.commands()?;
+            for actor in &foliage_actors {
+                commands.build(&actor.blas, None)?;
+            }
+            let work = gpu.submit(commands)?;
+            gpu.wait(&work, "build foliage meshes at rest")?;
+            Some(FoliageDeform {
+                rest_buffers: [
+                    gpu.upload("rest places of foliage meshes", &fol_rest_places)?,
+                    gpu.upload("rest normals of foliage meshes", &fol_rest_normals)?,
+                    gpu.upload("wind corners of foliage meshes", &fol_wind_corners)?,
+                    gpu.upload("wind branches of foliage meshes", &fol_wind_branches)?,
+                ],
+                actors: foliage_actors,
+            })
+        };
         // Lazily build and cache Cluster-LOD meshlet hierarchies + GPU-resident flat triangle index buffers
         // in VRAM (shared across all instances of each unique static mesh).
         let mut cached_meshlets: Vec<Option<Arc<CachedMeshlets>>> = vec![None; entries.len()];
@@ -705,8 +910,9 @@ impl Meshes {
         let mut meshlets_built = 0usize;
         if world.meshlets {
             let mut to_build = Vec::new();
-            for (idx, (mesh, key)) in entries.iter().zip(&entry_keys).enumerate() {
+            for (idx, ((mesh, key), fol_p)) in entries.iter().zip(&entry_keys).zip(&entry_foliage_piece).enumerate() {
                 if mesh.skeleton.is_some()
+                    || fol_p.is_some()
                     || mesh.moments.len() > 1
                     || mesh.triangles.len() < MESHLET_MIN_TRIANGLES
                 {
@@ -866,7 +1072,8 @@ impl Meshes {
             cuts: Cuts::new(gpu, &entries, &first_triangles)?,
             patterns: Patterns::new(gpu, &entries)?,
             skinning,
-            entries_skinned: entries.iter().map(|m| m.skeleton.is_some()).collect(),
+            foliage,
+            entries_skinned: entries.iter().zip(&entry_foliage_piece).map(|(m, fp)| m.skeleton.is_some() || fp.is_some()).collect(),
             entries: entries.into_iter().map(|mesh| std::ptr::from_ref(mesh).addr()).collect(),
             entry_keys,
             static_blas_count,
@@ -931,6 +1138,11 @@ impl Meshes {
         self.skinning.is_some()
     }
 
+    /// Are any standalone meshes wind-deformed foliage actors?
+    pub fn has_foliage(&self) -> bool {
+        self.foliage.is_some()
+    }
+
     /// What `meshes` holds at a moment: of each mesh that changes the form it has then. `None`: none of them changes.
     pub fn at(&self, tick: Tick) -> Option<Vec<u8>> {
         if self.changing.is_empty() {
@@ -988,8 +1200,9 @@ impl Meshes {
         let cuts = self.cuts.iter().flat_map(|cuts| &cuts.buffers);
         let patterns = self.patterns.iter().flat_map(|patterns| &patterns.buffers);
         let skin = self.skinning.as_ref().map_or(0, Skinning::bytes);
+        let fol = self.foliage.as_ref().map_or(0, FoliageDeform::bytes);
         let lod = self.lod_gpu.as_ref().map_or(0, LodMeshletGpu::bytes);
-        structures + skin + lod + self.buffers.iter().chain(cuts).chain(patterns).map(Buffer::size).sum::<u64>()
+        structures + skin + fol + lod + self.buffers.iter().chain(cuts).chain(patterns).map(Buffer::size).sum::<u64>()
     }
 }
 

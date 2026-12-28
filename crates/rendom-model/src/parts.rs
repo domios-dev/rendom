@@ -2526,6 +2526,7 @@ pub fn build_parts(spec: &ModelSpec) -> Result<(Mesh, PartsReport), Error> {
         moments: Vec::new(),
         patterns: Vec::new(),
         skeleton: None,
+        foliage: None,
         ignored: Vec::new(),
     };
     let report = PartsReport {

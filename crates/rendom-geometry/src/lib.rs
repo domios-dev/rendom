@@ -48,6 +48,7 @@
 mod bodies;
 mod cache;
 mod copies;
+pub mod foliage;
 mod forms;
 mod geometry;
 mod layers;
@@ -57,6 +58,7 @@ mod stone;
 mod world;
 
 pub use cache::{GeometryCache, GeometryCacheStats, load_prepared, save_prepared};
+pub use foliage::{FoliageWindFrame, FoliageWindSource, FoliageWindState};
 pub use geometry::WireCamera;
 pub use geometry::{
     Compile, Counts, EVERYWHERE, Geometry, HIT_BYTES, Moment, Now, PIECE_BYTES, RAY_BYTES,

@@ -9,6 +9,7 @@
 
 mod cut;
 mod file;
+pub mod foliage;
 pub mod ik;
 pub mod meshlet;
 mod picture;
@@ -19,6 +20,13 @@ mod skin;
 mod walk;
 
 pub use file::{Bytes, neighbours};
+pub use foliage::{
+    BentFoliage, BoneChainWind, BoneJointWind, BoneSocketWind, BonesWindMeta, BrushObstacle,
+    FOLIAGE_SCHEMA, Foliage, FoliageSpecies, FoliageVoxel, GpuWindBranch, GpuWindCorner,
+    ImpostorLod, MAX_BRANCH_DEPTH, MiddleLod, NO_BRANCH, PlantKind, StormDistortion, VoxelLod,
+    WindBranch, WindCorner, WindRole, WindSample, bake_from_skeleton, eval_wind_pose,
+    measure_storm_distortion,
+};
 pub use ik::{
     DEFAULT_FABRIK_ITERATIONS, DEFAULT_FABRIK_TOLERANCE, DEFAULT_LOOK_AT_AIM_AXIS, DEFAULT_LOOK_AT_MAX_ANGLE_DEG,
     HandLinkChain, HandLinkParams, IkConstraint, IkKind, ResolvedIk, RigTransform,
@@ -66,6 +74,8 @@ pub struct Mesh {
     pub patterns: Vec<Vec3>,
     /// Skeleton, per-corner weights, bind-pose geometry, and animations when the file has a skin.
     pub skeleton: Option<Skeleton>,
+    /// Plant wind map, branch hierarchy, and optional middle/far LODs when the file carries foliage data.
+    pub foliage: Option<Foliage>,
     /// What is in the file and not in the picture, each in one line for people.
     pub ignored: Vec<String>,
 }

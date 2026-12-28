@@ -243,6 +243,13 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/meshes.png"),
     },
     Topic {
+        name: "foliage",
+        section: "models",
+        summary: "Plant wind maps, branch motion, character brushing, and voxel LODs",
+        markdown: include_str!("../../../docs/guide/foliage.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/foliage.png"),
+    },
+    Topic {
         name: "shapes",
         section: "models",
         summary: "Named shapes (tower, rock, arch, column, dome); bake solid ones to models",

@@ -5,6 +5,9 @@
 //! materials (`material.film`, `looks.<name>.values`, `material.plain/slate/honey/rock/water/pane/metal/screen/mesh`),
 //! hardware RT shadows, light spill/bounce, sky, `air.fog`, and 3-ring bloom at >= 100 fps (1080p).
 
+mod foliage;
+
+use self::foliage::FastFoliage;
 use crate::{View, views::Views};
 use crate::cache::{Cache, CacheStats};
 use crate::error::{of_card, of_image};
@@ -274,6 +277,7 @@ pub(crate) struct Fast<'a> {
     soft_shadows: Option<[Kernel; 2]>,
     composite: Kernel,
     points: Option<FastPoints>,
+    foliage: Option<FastFoliage>,
     finish_u8: Kernel,
     has_skins: bool,
     has_lod_parts: bool,
@@ -349,7 +353,7 @@ impl<'a> Fast<'a> {
         world.attach(scene, &baked);
         let movers = mover::movers(&mut shaders, &world, film)?;
         let meshlet_lod = std::env::var_os("RENDOM_FAST_LOD").is_none_or(|v| v != "0");
-        let geometry = Geometry::new_fast_with_cache(
+        let mut geometry = Geometry::new_fast_with_cache(
             &mut shaders,
             &world,
             film,
@@ -399,6 +403,7 @@ impl<'a> Fast<'a> {
         let look = Look::new(look_film, &mut |sources| shaders.kernels_of(sources))?
             .with_copies(geometry.copies())
             .with_meshes(geometry.mesh_skins());
+        let foliage = FastFoliage::new(gpu, &mut shaders, film, &world, geometry.loaded_meshes())?;
         world.at_hand = Vec::new();
         let values = Values::new(gpu, film, &world, &look.piece_values())?;
         let points = FastPoints::new(&mut shaders, film)?;
@@ -477,6 +482,7 @@ impl<'a> Fast<'a> {
         let key_shafts = look.fast_key_shafts();
         let cold_columns = look.fast_cold_fog();
         let water_reflection = surf_specs.iter().any(|spec| spec.pass == "surface.water");
+        geometry.set_skip_unlit(!water_reflection);
         let surface_bounce = look.fast_surface_bounce();
         let soft_shadows = look.fast_soft_shadows();
         let shade_template = shade_source(&shaders, &look, has_meshes, has_skins, water_reflection);
@@ -623,6 +629,7 @@ impl<'a> Fast<'a> {
             soft_shadows,
             composite,
             points,
+            foliage,
             finish_u8,
             has_skins,
             has_lod_parts,
@@ -882,7 +889,8 @@ impl<'a> Fast<'a> {
         self.geometry.begin(&mut passes, self.film, open, open)?;
         self.geometry.set_fast_mode(true, self.water_reflection);
         self.geometry.build(&mut passes, pieces, &moment)?;
-        let raster = self.geometry.raster_data(&mut passes);
+        let skip_rows: &[(u32, u32)] = self.foliage.as_ref().map_or(&[], FastFoliage::owned_rows);
+        let raster = self.geometry.raster_data_skip(&mut passes, skip_rows);
 
         let piece_values: Vec<(String, BufferId)> = values_now
             .iter()
@@ -1192,6 +1200,10 @@ impl<'a> Fast<'a> {
             let mut i = 0;
             while i < raster.box_rows.len() {
                 let r0 = raster.box_rows[i];
+                if self.foliage.as_ref().is_some_and(|f| f.owns_row(r0)) {
+                    i += 1;
+                    continue;
+                }
                 let grp = self
                     .group_bounds
                     .iter()
@@ -1801,6 +1813,10 @@ impl<'a> Fast<'a> {
             composite = composite.read("dust_low", low).read("dust_high", high);
         }
         composite.threads(size);
+
+        if let Some(ref foliage) = self.foliage {
+            foliage.record(&mut passes, &moment, size, hits, mean_image);
+        }
 
         let (glows, small) = self
             .look

@@ -3,6 +3,7 @@
 use crate::bodies::Bodies;
 use crate::cache::GeometryCache;
 use crate::copies::{self, Copies};
+use crate::foliage::{FoliageActorParams, FoliageWindFrame, FoliageWindSource, FoliageWindState};
 use crate::meshes::{self, Meshes};
 use crate::world::{CAMERA, Field, LIGHT, MIRROR, SHADOW, Seen, World, refused};
 use crate::forms::with_forms;
@@ -237,6 +238,8 @@ pub struct Geometry {
     /// What an instance may point to: the unit box and every model.
     shapes: Vec<Accel>,
     steps: u32,
+    /// When `true` (`Way::Fast` without water reflections), `unlit` TLAS is never traced so skip allocating it.
+    skip_unlit: bool,
 }
 
 /// The second structure, and what is known of its content.
@@ -265,6 +268,8 @@ pub(crate) struct FrameKernels {
     lean: Option<Kernel>,
     /// Only for a film with skinned meshes.
     skin: Option<Kernel>,
+    /// Only for a film with wind-mapped foliage meshes.
+    foliage: Option<Kernel>,
 }
 
 /// The geometry of one frame, while its graph is written. First [`Now::sample`] for a moment,
@@ -305,6 +310,8 @@ pub struct Now {
     forms_of: Option<Arc<Meshes>>,
     /// Bone matrices uploaded for the next sample's skinned meshes, if supplied by the caller.
     skin_bones: Option<BufferId>,
+    /// Wind state & brush obstacles for the next sample's foliage actors, if supplied by the caller.
+    foliage_wind: Option<(FoliageWindState, BufferId, BufferId)>,
     /// `copy_rest` and the other two, and the row of the first body.
     pub(crate) copies: Option<([BufferId; 3], u32)>,
     /// `copy_rest` with the lean of the tables; the first of `copies` is that of the moment.
@@ -510,8 +517,12 @@ fn skin_source() -> ShaderSource {
     ShaderSource::file(format!("{SLANG_FOLDER}/skin.slang")).include_dir(rendom_core::SLANG_FOLDER)
 }
 
+fn foliage_source() -> ShaderSource {
+    ShaderSource::file(format!("{SLANG_FOLDER}/foliage_wind.slang")).include_dir(rendom_core::SLANG_FOLDER)
+}
+
 impl FrameKernels {
-    fn new(sources: &[ShaderSource; 7], copies: bool, skinned: bool, compile: &mut dyn Compile) -> Result<Self> {
+    fn new(sources: &[ShaderSource; 7], copies: bool, skinned: bool, foliage: bool, compile: &mut dyn Compile) -> Result<Self> {
         let [flying, landed, trace, shadow, layers, mask, lean] = sources;
         compile.ahead(&[trace, shadow, layers, flying, landed, mask]);
         Ok(Self {
@@ -524,6 +535,7 @@ impl FrameKernels {
             mask: compile.kernel(mask)?,
             lean: copies.then(|| compile.kernel(lean)).transpose()?,
             skin: skinned.then(|| compile.kernel(&skin_source())).transpose()?,
+            foliage: foliage.then(|| compile.kernel(&foliage_source())).transpose()?,
         })
     }
 }
@@ -565,7 +577,8 @@ impl Geometry {
             }
         }
         let skinned = meshes.as_ref().is_some_and(|m| m.has_skinned());
-        let kernels = FrameKernels::new(&sources, bits > 0, skinned, compile)?;
+        let foliage = meshes.as_ref().is_some_and(|m| m.has_foliage());
+        let kernels = FrameKernels::new(&sources, bits > 0, skinned, foliage, compile)?;
 
         let mut rest: Vec<PieceRest> = Vec::new();
         let mut objects = Vec::new();
@@ -628,7 +641,7 @@ impl Geometry {
             skinned: world
                 .pieces
                 .iter()
-                .map(|p| p.shapes.mesh.is_some_and(|m| m.skeleton.is_some()))
+                .map(|p| p.shapes.mesh.is_some_and(|m| m.skeleton.is_some() || m.foliage.is_some()))
                 .collect(),
             has_field: world.field.is_some(),
             flying: None,
@@ -646,14 +659,21 @@ impl Geometry {
                 stamp: gpu.buffer("landed version", 16, Memory::Device)?,
             },
             steps: 256,
+            skip_unlit: false,
             gpu: gpu.clone(),
         })
+    }
+
+    /// Skips allocating the unused `unlit` TLAS in `Way::Fast` when no water reflections trace it.
+    pub fn set_skip_unlit(&mut self, skip: bool) {
+        self.skip_unlit = skip;
     }
 
     /// Takes the newest good kernels, after `Kernels::reload`. Frames under way keep theirs.
     pub fn reload(&mut self, compile: &mut dyn Compile) -> Result<()> {
         let skinned = self.meshes.as_ref().is_some_and(|m| m.has_skinned());
-        self.kernels = FrameKernels::new(&self.sources, self.copy_bits > 0, skinned, compile)?;
+        let foliage = self.meshes.as_ref().is_some_and(|m| m.has_foliage());
+        self.kernels = FrameKernels::new(&self.sources, self.copy_bits > 0, skinned, foliage, compile)?;
         Ok(())
     }
 
@@ -766,6 +786,11 @@ impl Geometry {
         self.meshes.as_ref().is_some_and(|m| m.has_skinned())
     }
 
+    /// Are any standalone meshes driven by foliage wind?
+    pub fn has_foliage_meshes(&self) -> bool {
+        self.meshes.as_ref().is_some_and(|m| m.has_foliage())
+    }
+
     /// Different bodies on the card. Equal shapes are stored once.
     pub fn shape_count(&self) -> usize {
         self.bodies.as_ref().map_or(0, |b| b.count)
@@ -825,18 +850,22 @@ impl Geometry {
                 .0
             }
         };
-        let alone = match total(&unlit) {
-            0 => self.empty.clone(),
-            n => {
-                room(
-                    &self.gpu,
-                    &self.shapes,
-                    "unlit pieces",
-                    &mut self.unlit,
-                    n,
-                    all,
-                )?
-                .0
+        let alone = if self.skip_unlit {
+            self.empty.clone()
+        } else {
+            match total(&unlit) {
+                0 => self.empty.clone(),
+                n => {
+                    room(
+                        &self.gpu,
+                        &self.shapes,
+                        "unlit pieces",
+                        &mut self.unlit,
+                        n,
+                        all,
+                    )?
+                    .0
+                }
             }
         };
         let graph_rest = g.buffer(&self.rest);
@@ -923,6 +952,7 @@ impl Geometry {
             skins: self.skins,
             forms_of: self.meshes.clone(),
             skin_bones: None,
+            foliage_wind: None,
             copies,
             copy_rest: copies.map(|(buffers, _)| buffers[0]),
             planes: g.buffer(&self.planes),
@@ -1150,6 +1180,53 @@ impl Now {
                 }
             }
         }
+        if let (Some(meshes_arc), Some(fol_kernel), Some(mesh_bufs)) =
+            (&self.forms_of, &self.kernels.foliage, &self.meshes)
+            && let Some(foliage) = &meshes_arc.foliage
+            && let Some((wind_state, sources_buf, obstacles_buf)) = self.foliage_wind.take()
+        {
+            let rest_bufs = foliage.rest_buffers.each_ref().map(|b| g.buffer(b));
+            for actor in &foliage.actors {
+                let blas_corners = g.buffer(&actor.blas_corners);
+                let blas = g.accel(&actor.blas);
+                let params = FoliageActorParams {
+                    middle: actor.middle,
+                    count: actor.corner_count,
+                    size: actor.size,
+                    first_rest: actor.first_rest,
+                    world_origin: actor.world_origin,
+                    first_out: actor.first_out,
+                    world_turn: actor.world_turn,
+                    world_scale: actor.world_scale,
+                    first_branch: actor.first_branch,
+                    species: actor.species,
+                    root_pivot: actor.root_pivot,
+                    branch_count: actor.branch_count,
+                    seed: actor.seed,
+                    kind_brushes: actor.kind_brushes,
+                    gust_boost: 0.0,
+                    _pad: 0,
+                };
+                g.pass("foliage wind", fol_kernel)
+                    .constants("params", &params)
+                    .constants("wind_state", &wind_state)
+                    .read("rest_places", rest_bufs[0])
+                    .read("rest_normals", rest_bufs[1])
+                    .read("wind_corners", rest_bufs[2])
+                    .read("wind_branches", rest_bufs[3])
+                    .read("wind_sources", sources_buf)
+                    .read("brush_obstacles", obstacles_buf)
+                    .write("blas_corners", blas_corners)
+                    .update("mesh_corners", mesh_bufs[3])
+                    .update("mesh_normals", mesh_bufs[4])
+                    .threads([actor.corner_count, 1, 1]);
+                if self.fast_mode {
+                    g.refit_mesh("refit foliage mesh", blas);
+                } else {
+                    g.build_mesh("build foliage mesh", blas);
+                }
+            }
+        }
         if let (Some(now), Some(buffers)) = (self.forms_of.as_ref().and_then(|m| m.at(moment.tick)), &mut self.meshes) {
             let list = g.temp_buffer("meshes now", now.len() as u64);
             g.upload(list, &now);
@@ -1189,6 +1266,28 @@ impl Now {
         if let Some([_, own, ..]) = &mut self.forms {
             *own = values;
         }
+    }
+
+    /// Uploads foliage wind state, sources, and character brush obstacles for the next [`Now::sample`].
+    pub fn foliage_wind(&mut self, g: &mut Graph, frame: &FoliageWindFrame) {
+        if self.forms_of.as_ref().and_then(|m| m.foliage.as_ref()).is_none() {
+            return;
+        }
+        let sources: &[FoliageWindSource] = if frame.sources.is_empty() {
+            &[FoliageWindSource::default()]
+        } else {
+            &frame.sources
+        };
+        let obstacles: &[rendom_mesh::BrushObstacle] = if frame.obstacles.is_empty() {
+            &[rendom_mesh::BrushObstacle::default()]
+        } else {
+            &frame.obstacles
+        };
+        let src_buf = g.temp_buffer("foliage wind sources", size_of_val(sources) as u64);
+        g.upload(src_buf, sources);
+        let obs_buf = g.temp_buffer("foliage brush obstacles", size_of_val(obstacles) as u64);
+        g.upload(obs_buf, obstacles);
+        self.foliage_wind = Some((frame.state, src_buf, obs_buf));
     }
 
     /// Uploads concatenated bone matrices (`rendom_mesh::BoneMatrix`) for all skinned actors for the next [`Now::sample`].
@@ -1235,6 +1334,12 @@ impl Now {
     /// Zero-copy view of the current sample's GPU buffers, TLASes, and per-row draw lists
     /// for Vulkan 1.3 dynamic-rendering hardware rasterization + inline `VK_KHR_ray_query`.
     pub fn raster_data(&self, g: &mut Graph) -> RasterData {
+        self.raster_data_skip(g, &[])
+    }
+
+    /// As [`Now::raster_data`], omitting whole row ranges owned by a dedicated instanced pass
+    /// (e.g. `FastFoliage` drawing 50k trees + 1M small plants directly from GPU instance buffers).
+    pub fn raster_data_skip(&self, g: &mut Graph, skip_ranges: &[(u32, u32)]) -> RasterData {
         let moment = self.moment.expect("Now::sample comes before raster_data");
         let now = self.now.unwrap_or_else(|| g.buffer(&self.unused_now));
         let mut mesh_draws = Vec::new();
@@ -1249,10 +1354,23 @@ impl Now {
             if (range.seen & CAMERA) == 0 {
                 continue;
             }
+            let r_start = range.first_row;
+            let r_end = range.first_row + range.rows;
+            if skip_ranges
+                .iter()
+                .any(|&(s, e)| r_start >= s && r_end <= e)
+            {
+                continue;
+            }
             let obj_idx = range.object as usize;
             let obj_first = self.objects.get(obj_idx).map_or(range.first_row, |o| o[0]);
             let obj_static = self.static_rows.get(obj_idx).copied().unwrap_or(0);
-            for r in range.first_row..range.first_row + range.rows {
+            for r in r_start..r_end {
+                if !skip_ranges.is_empty()
+                    && skip_ranges.iter().any(|&(s, e)| r >= s && r < e)
+                {
+                    continue;
+                }
                 if let Some((first_triangle, triangle_count, first_corner)) =
                     self.forms_of.as_ref().and_then(|m| m.draw_for_row(r, moment.tick))
                 {

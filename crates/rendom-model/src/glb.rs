@@ -35,9 +35,20 @@ impl Glb {
         shape: &str,
         bounds: Option<[[f32; 3]; 2]>,
     ) -> usize {
+        self.accessor_typed(data, count, shape, if shape == "SCALAR" { 5125 } else { 5126 }, bounds)
+    }
+
+    fn accessor_typed(
+        &mut self,
+        data: &[u8],
+        count: usize,
+        shape: &str,
+        component_type: u32,
+        bounds: Option<[[f32; 3]; 2]>,
+    ) -> usize {
         let scalar = shape == "SCALAR";
         let view = self.view(data, Some(if scalar { 34963 } else { 34962 }));
-        let mut accessor = json!({"bufferView": view, "componentType": if scalar { 5125 } else { 5126 }, "type": shape, "count": count});
+        let mut accessor = json!({"bufferView": view, "componentType": component_type, "type": shape, "count": count});
         if let Some([low, high]) = bounds {
             accessor["min"] = json!(low);
             accessor["max"] = json!(high);
@@ -153,6 +164,37 @@ pub fn write(path: &Path, mesh: &Mesh) -> Result<(), Error> {
             attributes["_RENDOM_PATTERN"] =
                 json!(glb.accessor(bytemuck::cast_slice(&patterns), count, "VEC3", None));
         }
+        if let Some(fol) = &mesh.foliage {
+            let winds: Vec<[f32; 4]> = corners
+                .iter()
+                .map(|&i| {
+                    let w = fol.corners.get(i).copied().unwrap_or_default();
+                    [w.branch_along, w.stiffness, w.leaf_flutter, w.phase]
+                })
+                .collect();
+            let pivots: Vec<[f32; 3]> = corners
+                .iter()
+                .map(|&i| turned(fol.corners.get(i).copied().unwrap_or_default().pivot))
+                .collect();
+            let ids: Vec<[u16; 4]> = corners
+                .iter()
+                .map(|&i| {
+                    let w = fol.corners.get(i).copied().unwrap_or_default();
+                    [
+                        w.branch_id,
+                        u16::from(w.level),
+                        w.role as u16,
+                        (w.trunk_flex.clamp(0.0, 1.0) * 65535.0).round() as u16,
+                    ]
+                })
+                .collect();
+            attributes["_RENDOM_WIND"] =
+                json!(glb.accessor(bytemuck::cast_slice(&winds), count, "VEC4", None));
+            attributes["_RENDOM_WIND_PIVOT"] =
+                json!(glb.accessor(bytemuck::cast_slice(&pivots), count, "VEC3", None));
+            attributes["_RENDOM_WIND_ID"] =
+                json!(glb.accessor_typed(bytemuck::cast_slice(&ids), count, "VEC4", 5123, None));
+        }
         let indices = glb.accessor(
             bytemuck::cast_slice(&indices),
             indices.len(),
@@ -162,8 +204,123 @@ pub fn write(path: &Path, mesh: &Mesh) -> Result<(), Error> {
         nodes.push(json!({"name": part.node, "mesh": meshes.len()}));
         meshes.push(json!({"name": part.node, "primitives": [{"attributes": attributes, "indices": indices, "material": part.material}]}));
     }
+    let mut asset = json!({"version": "2.0", "generator": "rendom model"});
+    if let Some(fol) = &mesh.foliage {
+        let branches: Vec<Value> = fol
+            .branches
+            .iter()
+            .map(|b| {
+                let role = match b.role {
+                    rendom_mesh::WindRole::Sways => "sways",
+                    rendom_mesh::WindRole::Hangs => "hangs",
+                    rendom_mesh::WindRole::Rigid => "rigid",
+                };
+                json!({
+                    "parent": b.parent,
+                    "level": b.level,
+                    "role": role,
+                    "pivot": turned(b.pivot),
+                    "tip": turned(b.tip),
+                    "radius": b.radius,
+                    "stiffness": b.stiffness,
+                    "damping": b.damping,
+                    "phase": b.phase,
+                    "drag": b.drag,
+                })
+            })
+            .collect();
+        let mut lod = json!({});
+        if let Some(mid) = &fol.middle {
+            let c_floats: Vec<[f32; 12]> = mid
+                .corners
+                .iter()
+                .map(|c| {
+                    [
+                        c.place[0], c.place[1], c.place[2], c.normal[0], c.normal[1], c.normal[2],
+                        c.uv[0], c.uv[1], c.colour[0], c.colour[1], c.colour[2], c.colour[3],
+                    ]
+                })
+                .collect();
+            let c_bv = glb.view(bytemuck::cast_slice(&c_floats), None);
+            let t_bv = glb.view(bytemuck::cast_slice(&mid.triangles), None);
+            let mut w_bytes = Vec::with_capacity(mid.wind.len() * 40);
+            for w in &mid.wind {
+                let f = [
+                    w.branch_along, w.stiffness, w.leaf_flutter, w.phase, w.trunk_flex,
+                    w.pivot[0], w.pivot[1], w.pivot[2],
+                ];
+                let u = [w.branch_id, u16::from(w.level), w.role as u16, 0u16];
+                w_bytes.extend_from_slice(bytemuck::cast_slice(&f));
+                w_bytes.extend_from_slice(bytemuck::cast_slice(&u));
+            }
+            let w_bv = glb.view(&w_bytes, None);
+            let parts: Vec<Value> = mid
+                .parts
+                .iter()
+                .map(|p| {
+                    json!({
+                        "node": p.node,
+                        "material": p.material,
+                        "first": p.first,
+                        "count": p.count,
+                        "cut": p.cut,
+                    })
+                })
+                .collect();
+            lod["middle"] = json!({
+                "cornersBufferView": c_bv,
+                "trianglesBufferView": t_bv,
+                "windBufferView": w_bv,
+                "parts": parts,
+                "area_ratio": mid.area_ratio,
+            });
+        }
+        if let Some(vox) = &fol.voxels {
+            let bv = glb.view(bytemuck::cast_slice(&vox.voxels), None);
+            let cbv = glb.view(bytemuck::cast_slice(&vox.coarse_voxels), None);
+            lod["voxels"] = json!({
+                "bounds": [vox.bounds[0], vox.bounds[1]],
+                "dims": vox.dims,
+                "bufferView": bv,
+                "coarse_dims": vox.coarse_dims,
+                "coarseBufferView": cbv,
+                "area_ratio": vox.area_ratio,
+            });
+        }
+        if let Some(im) = &fol.impostor {
+            let a_bv = glb.view(&im.albedo_alpha, None);
+            let n_bv = glb.view(&im.normal_depth, None);
+            lod["impostor"] = json!({
+                "grid": im.grid,
+                "tile_size": im.tile_size,
+                "center": im.center,
+                "radius": im.radius,
+                "hemisphere": im.hemisphere,
+                "albedoBufferView": a_bv,
+                "normalBufferView": n_bv,
+            });
+        }
+        asset["extras"] = json!({
+            "rendom": {
+                "foliage": {
+                    "schema": rendom_mesh::FOLIAGE_SCHEMA,
+                    "kind": fol.species.kind.as_str(),
+                    "wood": fol.species.wood,
+                    "stiffness": fol.species.stiffness,
+                    "damping": fol.species.damping,
+                    "flutter_hz": fol.species.flutter_hz,
+                    "tear_speed": fol.species.tear_speed,
+                    "pale_underside": fol.species.pale_underside,
+                    "wood_materials": fol.species.wood_materials,
+                    "foliage_materials": fol.species.foliage_materials,
+                    "branches": branches,
+                    "lod": lod,
+                }
+            }
+        });
+    }
     let mut document = json!({
-        "asset": {"version": "2.0", "generator": "rendom model"},
+        "asset": asset,
         "scene": 0, "scenes": [{"nodes": (0..nodes.len()).collect::<Vec<_>>()}],
         "nodes": nodes, "meshes": meshes, "materials": materials,
         "bufferViews": glb.views, "accessors": glb.accessors,

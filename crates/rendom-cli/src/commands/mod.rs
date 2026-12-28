@@ -17,6 +17,7 @@ pub(crate) mod form;
 mod job;
 mod model;
 mod model_body;
+mod model_foliage;
 mod model_rounds;
 mod model_formula;
 mod model_parts;
@@ -54,6 +55,7 @@ pub const GROUPS: &[&[Command]] = &[
     form::COMMANDS,
     model::COMMANDS,
     model_body::COMMANDS,
+    model_foliage::COMMANDS,
     model_rounds::COMMANDS,
     model_parts::COMMANDS,
     model_relief::COMMANDS,
