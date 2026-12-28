@@ -29,6 +29,7 @@ struct Point {
     scarf: bool,
     margin: f32,
     friction: f32,
+    air_drag: f32,
     attachment: f32,
     fall: f32,
     front_seam: Option<usize>,
@@ -67,6 +68,11 @@ struct Edge {
     stiffness: f32,
 }
 
+struct SkirtRow {
+    edges: Vec<[usize; 2]>,
+    free: Vec<usize>,
+}
+
 struct Frame {
     neighbours: Vec<(usize, [f32; 2])>,
     inverse: BoneMatrix,
@@ -90,18 +96,30 @@ struct FineCorrection {
     weight_sq: f32,
     thigh: Option<usize>,
     on_set: bool,
+    on_body: bool,
 }
 
 #[derive(Clone, Copy)]
 struct Thigh {
     joint: usize,
     hip: Vec3,
+    knee: Vec3,
     axis: Vec3,
 }
 
 impl Thigh {
     fn bend(self) -> f32 {
         (-self.axis[2]).clamp(-1.0, 1.0).acos()
+    }
+
+    fn track(self, point: Vec3, previous: Self) -> (f32, f32) {
+        let axis = sub(self.knee, self.hip);
+        let t = (dot(sub(point, self.hip), axis) / dot(axis, axis).max(1e-8)).clamp(0.0, 1.0);
+        let on = add(self.hip, scale(axis, t));
+        let then = add(previous.hip, scale(sub(previous.knee, previous.hip), t));
+        let gap = sub(point, on);
+        let travel = sub(on, then);
+        (dot(gap, gap), dot(travel, travel).sqrt())
     }
 }
 
@@ -112,6 +130,7 @@ pub(in crate::simple) struct Sheet {
     edges: Vec<Edge>,
     faces: Vec<[usize; 3]>,
     sides: Vec<[usize; 2]>,
+    skirt_rows: Vec<SkirtRow>,
     axes: Vec<Option<Frame>>,
     surface: Surface,
     waist: Vec3,
@@ -127,6 +146,7 @@ struct Chart {
     minor: Vec3,
     scarf: bool,
     friction: f32,
+    air_drag: f32,
 }
 
 impl Chart {
@@ -162,6 +182,9 @@ impl Sheet {
             minor: [1., 0., 0.],
             scarf: false,
             friction: wool.map_or(0.25, |c| c.material.friction),
+            air_drag: wool.map_or(0.6 * 0.59 / 1.05, |c| {
+                0.6 * c.material.drag / c.material.weight
+            }),
         }];
         let mut groups = vec![None; joints];
         for chain in &rig.chains {
@@ -176,6 +199,7 @@ impl Sheet {
                     minor,
                     scarf: true,
                     friction: chain.material.friction,
+                    air_drag: 0.6 * chain.material.drag / chain.material.weight,
                 });
                 group
             } else {
@@ -316,12 +340,13 @@ impl Sheet {
                 scarf,
                 margin: 0.006,
                 friction: charts[group].friction,
+                air_drag: charts[group].air_drag,
                 attachment,
                 fall: row as f32 / if scarf { 19.0 } else { 13.0 },
                 front_seam: (!scarf && id != held_id && rest[1] > pelvis[1]).then_some(held_id),
             });
         }
-        let indices: Vec<_> = assignment
+        let mut indices: Vec<_> = assignment
             .iter()
             .map(|key| key.map(|key| ids[&key]))
             .collect();
@@ -407,6 +432,27 @@ impl Sheet {
             }
         }
         let sides = edges.keys().copied().collect();
+        let skirt_rows = (0..14)
+            .map(|row| {
+                let edges: Vec<_> = (0..32)
+                    .filter_map(|column| {
+                        let a = *ids.get(&[0, column, row])?;
+                        let b = *ids.get(&[0, (column + 1) % 32, row])?;
+                        let edge = [a.min(b), a.max(b)];
+                        edges.contains_key(&edge).then_some(edge)
+                    })
+                    .collect();
+                let free = edges
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&i| !points[i].pinned)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                SkirtRow { edges, free }
+            })
+            .collect();
         let vec_at = |i: usize, j: usize| sub(points[j].rest, points[i].rest);
         let axes = neighbours
             .iter()
@@ -495,6 +541,62 @@ impl Sheet {
                 incident[id].push(face);
             }
         }
+        let [u0, v0, u1, v1] = extents[0];
+        let pitch = (v1 - v0) / 14.0;
+        let body_joints: BTreeSet<_> = rig
+            .body
+            .iter()
+            .flat_map(|b| [b.joint_a, b.joint_b])
+            .collect();
+        let mut inner_flap = vec![false; indices.len()];
+        if has_outer {
+            for (part, &facing) in mesh.parts.iter().zip(&facing) {
+                if facing >= 0.0 {
+                    continue;
+                }
+                for &corner in part_triangles(part).iter().flatten() {
+                    let i = corner as usize;
+                    if indices[i].is_some() {
+                        continue;
+                    }
+                    let place = skeleton.rest_places[i];
+                    let [u, v] = charts[0].coordinates(place);
+                    if !(v0..=v1).contains(&v) || !(u0..=u1).contains(&u) {
+                        continue;
+                    }
+                    let weight = skeleton.weights[i];
+                    let unclaimed: f32 = weight
+                        .joints
+                        .into_iter()
+                        .zip(weight.weights)
+                        .filter(|&(joint, _)| {
+                            groups[joint as usize].is_none()
+                                && !body_joints.contains(&(joint as usize))
+                        })
+                        .map(|(_, share)| share)
+                        .sum();
+                    if unclaimed < 0.14 {
+                        continue;
+                    }
+                    let column = (((u - u0) / (u1 - u0) * 32.0) as usize).min(31);
+                    let row = (((v - v0) / (v1 - v0) * 14.0) as usize).min(13);
+                    let Some(&home) = ids.get(&[0, column, row]) else {
+                        continue;
+                    };
+                    let offset = sub(place, points[home].rest);
+                    if dot(offset, offset) > (3.0 * pitch).powi(2) {
+                        continue;
+                    }
+                    // This lower lining already belongs to the garment, but
+                    // its hem joint wasn't in the authored cloth chains.
+                    // Skin its rest offset from the same sheet without
+                    // inserting a second layer of stretch or wind constraints.
+                    indices[i] = Some(home);
+                    selected[i] = Some((0, [u, v], 0.0));
+                    inner_flap[i] = true;
+                }
+            }
+        }
         let mut fine = BTreeMap::new();
         for (i, entry) in selected.into_iter().enumerate() {
             let Some((group, _, _)) = entry else { continue };
@@ -540,7 +642,7 @@ impl Sheet {
                 .fold(dot(home_delta, home_delta), f32::min)
                 .sqrt();
             for (id, w) in weight.joints.into_iter().zip(weight.weights) {
-                if w > 0.0 {
+                if w > 0.0 && !inner_flap[i] {
                     let p = &mut points[id as usize - joints];
                     p.margin = p.margin.max(0.006 + seam[i] * offset);
                 }
@@ -558,7 +660,7 @@ impl Sheet {
                 .any(|(j, w)| {
                     w > 0.0 && j as usize >= joints && !points[j as usize - joints].pinned
                 });
-            if movable {
+            if movable && !inner_flap[i] {
                 let [x, y, z] = place.map(|p| (p / 0.024).floor() as i32);
                 fine.entry([group as i32, x, y, z]).or_insert(FineProbe {
                     rest: place,
@@ -596,6 +698,7 @@ impl Sheet {
                     .collect(),
                 faces: faces.into_iter().collect(),
                 sides,
+                skirt_rows,
                 axes,
                 surface,
                 waist: pelvis,
@@ -745,6 +848,49 @@ impl Sheet {
                 dot(delta, delta).sqrt()
             })
             .collect();
+        let stretched_rest: Vec<Vec3> = rest
+            .iter()
+            .map(|&p| std::array::from_fn(|i| p[i] * stretch[i]))
+            .collect();
+        let mut incident_area = vec![0.0; n];
+        for &face in &self.faces {
+            let [a, b, c] = face.map(|i| stretched_rest[i]);
+            let normal = cross(sub(b, a), sub(c, a));
+            let area = dot(normal, normal).sqrt();
+            for i in face {
+                incident_area[i] += area;
+            }
+        }
+        let air_mass: Vec<_> = self
+            .points
+            .iter()
+            .zip(incident_area)
+            .map(|(point, area)| {
+                if area > 0.0 {
+                    point.air_drag / area
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let mut airflow = vec![[0.0; 3]; n];
+        let mut air_force = vec![[0.0; 3]; n];
+        let mut velocities = vec![[0.0; 3]; n];
+        let mut adjacent_flow = vec![([0.0; 3], 0); n];
+        let width: Vec<_> = self
+            .skirt_rows
+            .iter()
+            .map(|row| {
+                row.edges
+                    .iter()
+                    .map(|&[a, b]| {
+                        let span = sub(stretched_rest[b], stretched_rest[a]);
+                        dot(span, span).sqrt()
+                    })
+                    .sum::<f32>()
+            })
+            .collect();
+        let mut width_gradient = vec![[0.0; 3]; n];
         let tethers = self.tethers(&lengths);
         let joints: Vec<_> = (first.bones.len()..first.bones.len() + n).collect();
         let count = (end.0 - 1 - start.0).div_euclid(STRIDE) + 2;
@@ -768,6 +914,8 @@ impl Sheet {
         let margin_scale = stretch.into_iter().fold(0.0, f32::max);
         let mut contacts = self.contacts(margin_scale, supports.len());
         let mut response = Response::new(n);
+        let mut release = vec![0_u8; n];
+        let mut step_reach = vec![f32::INFINITY; n];
         let mut fine_state: Vec<_> = self
             .fine
             .iter()
@@ -780,6 +928,7 @@ impl Sheet {
         for i in -preroll..count {
             let at = Tick((start.0 + i * STRIDE).min(end.0 - 1));
             let mut jump = false;
+            let old_waist = anchors[0];
             if (-ramp..=0).contains(&i) {
                 let part = (i + ramp) as f32 / ramp as f32;
                 let amount = part * part * (3.0 - 2.0 * part);
@@ -824,6 +973,7 @@ impl Sheet {
                         probe.previous = None;
                         probe.set.fill(None);
                     }
+                    release.fill(0);
                 }
             }
             let next_thighs = self.thighs(&sample, mesh);
@@ -837,19 +987,60 @@ impl Sheet {
             } else {
                 0.0
             };
-            thighs = next_thighs;
+            let previous_thighs = std::mem::replace(&mut thighs, next_thighs);
+            for (j, &position) in places.iter().enumerate() {
+                airflow[j] = wind(at, position);
+                velocities[j] = sub(position, before[j]);
+            }
+            let blowing = airflow.iter().any(|&v| v != [0.0; 3]);
+            let waist_travel = sub(anchors[0], old_waist);
+            let waist_distance = dot(waist_travel, waist_travel).sqrt();
+            let support_step = i > 0 && !jump && !supports.is_empty();
+            for (j, point) in self.points.iter().enumerate() {
+                let resting_skirt = support_step && !blowing && !point.scarf;
+                let reach = if !point.pinned && (release[j] > 0 || resting_skirt) {
+                    let body = thighs
+                        .iter()
+                        .zip(&previous_thighs)
+                        .map(|(&now, &then)| now.track(places[j], then))
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .map_or(waist_distance, |(_, travel)| travel);
+                    if resting_skirt && body.max(waist_distance) < 0.00065 {
+                        0.00032
+                    } else {
+                        let fall = (-velocities[j][2]).clamp(0.0, DT) + 9.81 * DT * DT;
+                        2.0 * body.max(waist_distance) + fall
+                    }
+                } else {
+                    f32::INFINITY
+                };
+                step_reach[j] = reach;
+            }
+            if blowing {
+                air_force.fill([0.0; 3]);
+                self.air_forces(&places, &velocities, &airflow, &air_mass, &mut air_force);
+                adjacent_flow.fill(([0.0; 3], 0));
+                for &[a, b] in &self.sides {
+                    adjacent_flow[a].0 = add(adjacent_flow[a].0, velocities[b]);
+                    adjacent_flow[a].1 += 1;
+                    adjacent_flow[b].0 = add(adjacent_flow[b].0, velocities[a]);
+                    adjacent_flow[b].1 += 1;
+                }
+            }
             for (j, p) in places.iter_mut().enumerate() {
-                let velocity = sub(*p, before[j]);
+                let velocity = velocities[j];
                 before[j] = *p;
                 if self.points[j].pinned {
                     *p = anchors[j];
                 } else {
-                    let relative = sub(wind(at, *p), scale(velocity, DT.recip()));
-                    let drag = if self.points[j].scarf { 2.3 } else { 0.38 };
-                    let mut acceleration = add(
-                        [0., 0., -9.81],
-                        scale(relative, drag * dot(relative, relative).sqrt().min(25.0)),
-                    );
+                    let force = if blowing {
+                        air_force[j]
+                    } else {
+                        let relative = sub(airflow[j], scale(velocity, DT.recip()));
+                        let drag = if self.points[j].scarf { 2.3 } else { 0.38 };
+                        scale(relative, drag * dot(relative, relative).sqrt().min(25.0))
+                    };
+                    let mut acceleration = add([0., 0., -9.81], force);
                     if !self.points[j].scarf && bending > 0.0 {
                         let relative = sub(self.points[j].rest, self.waist);
                         let front = unit([relative[0], relative[1], 0.0], [0.; 3])[1].max(0.0);
@@ -874,6 +1065,13 @@ impl Sheet {
                             );
                         }
                     }
+                    let velocity = if blowing && adjacent_flow[j].1 > 0 {
+                        let (sum, neighbours) = adjacent_flow[j];
+                        let local = scale(sum, (neighbours as f32).recip());
+                        add(velocity, scale(sub(local, velocity), 0.18))
+                    } else {
+                        velocity
+                    };
                     *p = add(*p, add(scale(velocity, 0.93), scale(acceleration, DT * DT)));
                 }
             }
@@ -881,6 +1079,9 @@ impl Sheet {
             response.carrier.fill(([0.0; 3], 0));
             response.thigh.fill(None);
             response.on_set.fill(false);
+            response.on_body.fill(false);
+            response.correction_distance.fill(0.0);
+            response.limit_trapped = support_step;
             let trunk_up = self.trunk_up(&sample, stretch);
             for pass in 0..5 {
                 for ((position, &anchor), point) in
@@ -914,6 +1115,9 @@ impl Sheet {
                         places[j] = add(places[a], scale(delta, reach / length_sq.sqrt()));
                     }
                 }
+                if blowing {
+                    self.keep_skirt_width(&mut places, &width, &mut width_gradient);
+                }
                 self.keep_below_seam(&mut places, &anchors, trunk_up);
                 solve_contact(
                     &mut contacts,
@@ -930,6 +1134,21 @@ impl Sheet {
             // Stretch can pull a vertex back through an obstacle. End with
             // unilateral contact on triangle interiors, edges and vertices.
             for pass in 0..2 {
+                if blowing && pass == 1 {
+                    self.keep_skirt_width(&mut places, &width, &mut width_gradient);
+                }
+                if pass == 1 {
+                    // Bound elastic release before the last separation.
+                    // Otherwise the limit can undo separation at the knee.
+                    for ((point, &prior), &reach) in places.iter_mut().zip(&before).zip(&step_reach)
+                    {
+                        let delta = sub(*point, prior);
+                        let square = dot(delta, delta);
+                        if square > reach * reach {
+                            *point = add(prior, scale(delta, reach / square.sqrt()));
+                        }
+                    }
+                }
                 solve_contact(
                     &mut contacts,
                     &mut places,
@@ -942,6 +1161,7 @@ impl Sheet {
                     (pass == 1).then_some(sample.space.turn),
                 );
             }
+            self.keep_below_seam(&mut places, &anchors, trunk_up);
             self.protect_fine(
                 &mut places,
                 &sample,
@@ -952,8 +1172,21 @@ impl Sheet {
                 &mut fine_state,
                 &mut response,
             );
-            self.keep_below_seam(&mut places, &anchors, trunk_up);
-            for (j, point) in places.iter().enumerate() {
+            for (j, point) in places.iter_mut().enumerate() {
+                let trapped = response.limit_trapped && response.on_set[j] && response.on_body[j];
+                release[j] = if trapped {
+                    12
+                } else {
+                    release[j].saturating_sub(1)
+                };
+                if !response.on_body[j] && !response.on_set[j] {
+                    let delta = sub(*point, before[j]);
+                    let square = dot(delta, delta);
+                    let reach = step_reach[j];
+                    if square > reach * reach {
+                        *point = add(before[j], scale(delta, reach / square.sqrt()));
+                    }
+                }
                 let contact = response.travel[j];
                 if dot(contact, contact) > 1e-12 {
                     let normal = unit(contact, [0.0; 3]);
@@ -961,7 +1194,9 @@ impl Sheet {
                     let carrier = scale(sum, (count.max(1) as f32).recip());
                     let velocity = sub(sub(*point, before[j]), carrier);
                     let tangent = sub(velocity, scale(normal, dot(velocity, normal)));
-                    let friction = self.points[j].friction * dot(contact, contact).sqrt();
+                    let friction = self.points[j].friction
+                        * dot(contact, contact).sqrt()
+                        * if trapped { 0.1 } else { 1.0 };
                     let slow = |v: Vec3, limit: f32| {
                         scale(v, (1.0 - limit / dot(v, v).sqrt().max(1e-8)).max(0.0))
                     };
@@ -1014,6 +1249,67 @@ impl Sheet {
             }
         }
         Ok(history)
+    }
+
+    fn keep_skirt_width(&self, places: &mut [Vec3], width: &[f32], gradient: &mut [Vec3]) {
+        gradient.fill([0.0; 3]);
+        for (row, &rest) in self.skirt_rows.iter().zip(width) {
+            let mut current = 0.0;
+            for &[a, b] in &row.edges {
+                let span = sub(places[b], places[a]);
+                let length = dot(span, span).sqrt();
+                let direction = scale(span, length.max(1e-8).recip());
+                gradient[a] = sub(gradient[a], direction);
+                gradient[b] = add(gradient[b], direction);
+                current += length;
+            }
+            if current >= rest {
+                continue;
+            }
+            let norm: f32 = row
+                .free
+                .iter()
+                .map(|&i| dot(gradient[i], gradient[i]))
+                .sum();
+            let amount = (rest - current) / norm.max(1e-8);
+            for &i in &row.free {
+                places[i] = add(places[i], scale(gradient[i], amount));
+            }
+        }
+    }
+
+    fn air_forces(
+        &self,
+        places: &[Vec3],
+        velocity: &[Vec3],
+        air: &[Vec3],
+        air_mass: &[f32],
+        output: &mut [Vec3],
+    ) {
+        for &face in &self.faces {
+            let [a, b, c] = face.map(|i| places[i]);
+            let normal = cross(sub(b, a), sub(c, a));
+            let area = dot(normal, normal).sqrt();
+            if area <= 1e-10 {
+                continue;
+            }
+            let normal = scale(normal, area.recip());
+            let relative = face.iter().copied().fold([0.0; 3], |sum, i| {
+                add(sum, sub(air[i], scale(velocity[i], DT.recip())))
+            });
+            let relative = scale(relative, 1.0 / 3.0);
+            let speed = dot(relative, relative).sqrt();
+            let relative = scale(relative, 25.0 / speed.max(25.0));
+            let across = dot(relative, normal);
+            let tangent = sub(relative, scale(normal, across));
+            let force = add(
+                scale(normal, across * across.abs()),
+                scale(tangent, 0.1 * dot(tangent, tangent).sqrt()),
+            );
+            for i in face {
+                output[i] = add(output[i], scale(force, area * air_mass[i]));
+            }
+        }
     }
 
     fn matrix(&self, j: usize, points: &[Vec3]) -> BoneMatrix {
@@ -1083,6 +1379,7 @@ impl Sheet {
                 Thigh {
                     joint: b.joint_a,
                     hip,
+                    knee,
                     axis: unit(sub(knee, hip), [0.0, 0.0, -1.0]),
                 }
             })
@@ -1212,6 +1509,7 @@ impl Sheet {
                     weight_sq,
                     thigh,
                     on_set: outside != body_limit,
+                    on_body: body_limit != target,
                 });
             });
         // Keep the accumulation in mesh order so thread scheduling cannot
@@ -1222,6 +1520,7 @@ impl Sheet {
                 weight_sq,
                 thigh,
                 on_set,
+                on_body,
             }) = state.correction
             else {
                 continue;
@@ -1239,6 +1538,7 @@ impl Sheet {
                         response.thigh[id - joints] = Some(thigh);
                     }
                     response.on_set[id - joints] |= on_set;
+                    response.on_body[id - joints] |= on_body;
                 }
             }
         }
@@ -1368,6 +1668,7 @@ impl Sheet {
                     set_plane: None,
                     push: [0.0; 3],
                     on_set: false,
+                    on_body: false,
                 })
             })
             .collect()
@@ -1391,6 +1692,7 @@ struct Contact {
     set_plane: Option<(Vec3, f32)>,
     push: Vec3,
     on_set: bool,
+    on_body: bool,
 }
 
 fn blend_seam(body: SkinWeight, sheet: SkinWeight, share: f32) -> SkinWeight {
@@ -1415,6 +1717,9 @@ struct Response {
     carrier: Vec<(Vec3, u32)>,
     thigh: Vec<Option<usize>>,
     on_set: Vec<bool>,
+    on_body: Vec<bool>,
+    correction_distance: Vec<f32>,
+    limit_trapped: bool,
 }
 
 impl Response {
@@ -1425,17 +1730,32 @@ impl Response {
             carrier: vec![([0.0; 3], 0); count],
             thigh: vec![None; count],
             on_set: vec![false; count],
+            on_body: vec![false; count],
+            correction_distance: vec![0.0; count],
+            limit_trapped: false,
         }
     }
 
     fn apply(&mut self, points: &mut [Vec3]) {
-        for ((point, correction), travel) in points
+        for (i, ((point, correction), travel)) in points
             .iter_mut()
             .zip(&mut self.pending)
             .zip(&mut self.travel)
+            .enumerate()
         {
             if correction.1 > 0 {
-                let delta = scale(correction.0, (correction.1 as f32).recip());
+                let mut delta = scale(correction.0, (correction.1 as f32).recip());
+                if self.limit_trapped {
+                    let mut distance = dot(delta, delta).sqrt();
+                    if self.on_set[i] && self.on_body[i] {
+                        let available = (DT - self.correction_distance[i]).max(0.0);
+                        if distance > available {
+                            delta = scale(delta, available / distance);
+                            distance = available;
+                        }
+                    }
+                    self.correction_distance[i] += distance;
+                }
                 *point = add(*point, delta);
                 *travel = add(*travel, delta);
                 *correction = ([0.0; 3], 0);
@@ -1529,6 +1849,7 @@ fn solve_contact(
             );
             contact.push = push;
             contact.on_set = outside != body_limit;
+            contact.on_body = body_limit != target;
         };
         // Refresh does the triangle queries. The intervening stretch
         // passes only project against the planes we already found.
@@ -1554,6 +1875,7 @@ fn solve_contact(
                             response.thigh[i] = Some(thigh);
                         }
                         response.on_set[i] |= contact.on_set;
+                        response.on_body[i] |= contact.on_body;
                     }
                 }
             }

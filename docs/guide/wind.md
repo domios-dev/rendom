@@ -52,7 +52,7 @@ For a bolder rise, use `{"kind":"wake","of":["sill_a","sill_b"],"strength":2.5}`
 
 The default `links` solver moves the cloth chains at 120 Hz. Override its body contact with `build.cloth_setup.capsules` entries of `from`, `to` and `radius` in metres.
 
-Set `build.cloth_setup.kind` to `"sheet"` to let a coat or scarf bend across its surface. The sheet uses the existing cloth chains to locate the garment on the mesh. It runs at 60 Hz and uses the posed mesh for body contact. The sewn edge follows the rig, and the rest of the garment is skinned to the moving sheet.
+Set `build.cloth_setup.kind` to `"sheet"` for cloth that bends across its surface at 60 Hz. The sewn edge follows the rig. The sheet uses the posed mesh for contact and takes wind pressure and drag along its faces. Its history is reused from disk for matching inputs. Set `RENDOM_CLOTH_CACHE_BYTES=0` to disable this cache.
 
 Cloth rests on the floor at Z = 0 by default, or at the scene wind's `ground` height. Set `build.cloth_setup.touch` to a list of object names to add solid boxes and rigid meshes, for example `["bench"]`. Use closed meshes with outward-facing triangles for contact inside a solid.
 
