@@ -113,8 +113,8 @@ mod card {
                 rows: 1, first: 0, values: &[],
             };
             mover.pass_in_air(
-                &mut passes, kernels.get(main), &to, &common::strikes(), tick,
-                &card_air::At { air: &air, sources, shot: Tick(0)..Tick(192_000), bake: Some(kernels.get(bake)) }, &rest,
+                &mut passes, kernels.get(main), &to, &common::strikes(), tick, None,
+                &card_air::At { air: &air, sources, shot: Tick(0)..Tick(192_000), bake: Some(kernels.get(bake)) }, Some(&rest),
             ).unwrap();
             let back = passes.read_back(to.now);
             let point: Vec<PointNow> = Runner::new(gpu).run(passes).unwrap().values(back).unwrap();
