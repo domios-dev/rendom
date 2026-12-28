@@ -8,7 +8,7 @@ use crate::commands::usage_error;
 use crate::still::{self, Asked, Kept};
 use crate::table::{Action, Arg, Command, Example, FRAME_ERRORS};
 use rendom_core::{Envelope, Error, Failure};
-use rendom_render::Quality;
+use rendom_render::{Quality, View};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -18,7 +18,7 @@ pub const COMMANDS: &[Command] = &[Command {
     path: &["serve"],
     topic: "looking",
     summary: "Warm GPU still server (JSON lines).",
-    usage: "rendom serve [--scene FILE] [--time FILE] [--quality NAME] [--samples N] [--json]",
+    usage: "rendom serve [--scene FILE] [--time FILE] [--quality NAME] [--view NAME] [--samples N] [--json]",
     args: &[
         Arg {
             name: "--scene",
@@ -43,6 +43,14 @@ pub const COMMANDS: &[Command] = &[Command {
             unit: "quality preset name",
             default: Quality::DEFAULT,
             about: "Default quality preset (clay, raw, draft, look, or final).",
+        },
+        Arg {
+            name: "--view",
+            value: "NAME",
+            required: false,
+            unit: "view name",
+            default: "film",
+            about: "Film, clay, wire, depth, normals or light.",
         },
         Arg {
             name: "--samples",
@@ -133,6 +141,7 @@ struct Defaults {
     scene: PathBuf,
     time: Option<PathBuf>,
     quality: String,
+    view: View,
     samples: Option<u32>,
 }
 
@@ -142,6 +151,7 @@ impl Defaults {
         let mut scene: Option<String> = None;
         let mut time: Option<String> = None;
         let mut quality: Option<String> = None;
+        let mut view = None;
         let mut samples_str: Option<String> = None;
 
         let mut iter = words.iter();
@@ -153,6 +163,7 @@ impl Defaults {
                 "--scene" => &mut scene,
                 "--time" => &mut time,
                 "--quality" => &mut quality,
+                "--view" => &mut view,
                 "--samples" => &mut samples_str,
                 _ => return Err(usage_error(format!("unknown flag \"{word}\""), usage)),
             };
@@ -183,6 +194,7 @@ impl Defaults {
             scene: PathBuf::from(scene.unwrap_or_else(|| "scene.json".to_owned())),
             time: time.map(PathBuf::from),
             quality,
+            view: view.as_deref().map(str::parse).transpose()?.unwrap_or_default(),
             samples,
         })
     }
@@ -278,7 +290,7 @@ fn parse_json_request(line: &str, defaults: &Defaults) -> Result<LineAction, Err
     for key in map.keys() {
         if !matches!(
             key.as_str(),
-            "at" | "out" | "scene" | "time" | "quality" | "samples" | "linear" | "reload" | "quit"
+            "at" | "out" | "scene" | "time" | "quality" | "view" | "samples" | "linear" | "reload" | "quit"
         ) {
             return Err(req_usage(format!("unknown request field \"{key}\"")));
         }
@@ -308,6 +320,11 @@ fn parse_json_request(line: &str, defaults: &Defaults) -> Result<LineAction, Err
         Some(Value::String(s)) => Some(s.clone()),
         Some(_) => return Err(req_usage("\"quality\" must be a string")),
         None => None,
+    };
+    let view = match map.get("view") {
+        Some(Value::String(name)) => name.parse()?,
+        Some(_) => return Err(req_usage(r#""view" must be a string"#)),
+        None => defaults.view,
     };
     let samples = match map.get("samples") {
         Some(Value::Null) => None,
@@ -351,6 +368,7 @@ fn parse_json_request(line: &str, defaults: &Defaults) -> Result<LineAction, Err
             time,
             at,
             quality,
+            view,
             samples,
             out,
             linear,
@@ -406,6 +424,7 @@ fn parse_line(line: &str, defaults: &Defaults) -> Result<LineAction, Error> {
     let mut has_scene = false;
     let mut has_time = false;
     let mut has_quality = false;
+    let mut has_view = false;
     let mut has_samples = false;
     for word in words {
         match word.as_str() {
@@ -418,6 +437,8 @@ fn parse_line(line: &str, defaults: &Defaults) -> Result<LineAction, Error> {
                     has_time = true;
                 } else if word == "--quality" {
                     has_quality = true;
+                } else if word == "--view" {
+                    has_view = true;
                 } else if word == "--samples" {
                     has_samples = true;
                 }
@@ -438,6 +459,10 @@ fn parse_line(line: &str, defaults: &Defaults) -> Result<LineAction, Error> {
     if !has_quality {
         filtered.push("--quality".into());
         filtered.push(defaults.quality.clone());
+    }
+    if !has_view {
+        filtered.push("--view".into());
+        filtered.push(defaults.view.name().into());
     }
     if !has_samples
         && !has_quality
@@ -591,6 +616,7 @@ mod tests {
             scene: PathBuf::from("scene.json"),
             time: None,
             quality: Quality::FILM.into(),
+            view: View::Film,
             samples: Some(16),
         }
     }

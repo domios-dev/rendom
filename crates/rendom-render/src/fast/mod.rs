@@ -5,6 +5,9 @@
 //! materials (`material.film`, `looks.<name>.values`, `material.plain/slate/honey/rock/water/pane/metal/screen/mesh`),
 //! hardware RT shadows, light spill/bounce, sky, `air.fog`, and 3-ring bloom at >= 100 fps (1080p).
 
+mod views;
+
+use crate::View;
 use crate::cache::{Cache, CacheStats};
 use crate::error::{of_card, of_image};
 use crate::frame::{Drawn, Layers, outside, pack};
@@ -298,6 +301,8 @@ pub(crate) struct Fast<'a> {
     lod_meta_scratch: Vec<MeshletDrawMeta>,
     /// Cached `FrameState` updated in place per frame to avoid re-cloning constant tracks on every frame.
     cached_state: Option<FrameState>,
+    view: View,
+    views: Option<views::Views>,
 }
 
 enum FastOutput {
@@ -639,7 +644,27 @@ impl<'a> Fast<'a> {
             lod_cmds_scratch: Vec::new(),
             lod_meta_scratch: Vec::new(),
             cached_state: None,
+            view: View::Film,
+            views: None,
         })
+    }
+
+    pub(crate) fn set_view(&mut self, view: View) -> Result<(), Error> {
+        match view {
+            View::Film => {}
+            View::Clay | View::Depth | View::Normals => {
+                if self.views.is_none() {
+                    self.views = Some(views::Views::new(
+                        self.pack_out.gpu(),
+                        self.film,
+                        &self.world,
+                    )?);
+                }
+            }
+            View::Wire | View::Light => return Err(view.unavailable()),
+        }
+        self.view = view;
+        Ok(())
     }
 
     pub(crate) fn learned(&mut self) -> (&mut Runner, &[Kernel]) {
@@ -1276,7 +1301,8 @@ impl<'a> Fast<'a> {
             PictureOut::Rgba8 => true,
             PictureOut::Default => self.picture_only || self.quality.file == FileFormat::Png8Fast,
         };
-        let write_layers = matches!(out_mode, PictureOut::Default) && !use_u8;
+        let diagnostic = self.view != View::Film;
+        let write_layers = out_mode == PictureOut::Default && (diagnostic || !use_u8);
         let tiles_x = size[0].div_ceil(8);
         let tiles_y = size[1].div_ceil(8);
         let max_edges = ((pixels as u32) / 8).max(8192).next_multiple_of(4096);
@@ -1367,38 +1393,66 @@ impl<'a> Fast<'a> {
 
         // 3. Tile-masked primary surface passes + compact edge surface passes.
         let mesh_buffers = self.geometry.meshes();
-        let shown = passes.temp_buffer("shown", SHOWN_BYTES * pixels);
-        let edge_shown = passes.temp_buffer("edge shown", SHOWN_BYTES * u64::from(max_edges));
-        self.record_surfaces(
-            &mut passes,
-            &stage,
-            rest,
-            hits,
-            rays,
-            skins,
-            &mesh_buffers,
-            lod_buffers,
-            &piece_values,
-            shown,
-            Some(tile_masks),
-            None,
-            size,
-        );
-        self.record_surfaces(
-            &mut passes,
-            &stage,
-            rest,
-            edge_hits,
-            edge_rays,
-            edge_skins,
-            &mesh_buffers,
-            lod_buffers,
-            &piece_values,
-            edge_shown,
-            None,
-            Some(edge_counter),
-            [EDGE_STRIDE, edge_rows],
-        );
+        let (shown, edge_shown) = if !diagnostic || self.view == View::Normals {
+            let shown = passes.temp_buffer("shown", SHOWN_BYTES * pixels);
+            let edge_shown = passes.temp_buffer("edge shown", SHOWN_BYTES * u64::from(max_edges));
+            if diagnostic {
+                passes.fill(shown, 0);
+                passes.fill(edge_shown, 0);
+            }
+            self.record_surfaces(
+                &mut passes, &stage, rest, hits, rays, skins, &mesh_buffers, lod_buffers,
+                &piece_values, shown, Some(tile_masks), None, size,
+            );
+            self.record_surfaces(
+                &mut passes, &stage, rest, edge_hits, edge_rays, edge_skins, &mesh_buffers,
+                lod_buffers, &piece_values, edge_shown, None, Some(edge_counter),
+                [EDGE_STRIDE, edge_rows],
+            );
+            (shown, edge_shown)
+        } else {
+            // The clay and depth views do not read either surface binding.
+            (hits, edge_hits)
+        };
+
+        if diagnostic {
+            let views = self.views.as_ref().expect("view kernel initialized");
+            let (picture, colour) = views.record(
+                &mut passes,
+                self.view,
+                size,
+                cam.eye,
+                cam.forward,
+                [hits, edge_hits],
+                [shown, edge_shown],
+                msaa_meta,
+                write_layers,
+            );
+            let asked = self.geometry.end(&mut passes);
+            let output = match self.pack_out.emit(&mut passes, picture, size)? {
+                PackedTarget::Default(picture) => FastOutput::FullLayers(Layers {
+                    colour: Some(passes.read_back(colour)),
+                    picture: PackedTarget::Default(picture),
+                    ids: Some(passes.read_back(ids)),
+                    depth: Some(passes.read_back(depth)),
+                }),
+                PackedTarget::Rgba8(readback) => FastOutput::Rgba8(readback),
+                target @ PackedTarget::GpuImage(_) => FastOutput::Packed(target),
+            };
+            let mut metadata = FrameMetadata::new(frame);
+            metadata.tick = Some(open.0);
+            metadata.frame_rate = Some(time.rate.parts());
+            metadata.seed = Some(scene.seed);
+            metadata.samples = Some(4);
+            metadata.shot = Some(state.shot.to_string());
+            self.cached_state = state_slot;
+            return Ok(Started {
+                frame: self.runner.start(passes).map_err(of_card)?,
+                metadata,
+                output,
+                asked,
+            });
+        }
 
         // 4. Fused stylized shading, hardware RT shadows, bounce, sky and air.fog.
         let primary_light = passes.temp_buffer("primary light", 12 * pixels);

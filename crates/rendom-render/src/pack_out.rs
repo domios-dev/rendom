@@ -59,6 +59,10 @@ impl PackOutput {
         }
     }
 
+    pub fn gpu(&self) -> &Device {
+        &self.gpu
+    }
+
     pub fn mode(&self) -> PictureOut {
         self.mode
     }
