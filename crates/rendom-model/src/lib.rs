@@ -31,10 +31,11 @@ mod views_in;
 pub use atlas::{Atlas, unwrap};
 pub use bevel::{Bevel, BevelReport, bevel};
 pub use body::{
-    BodyOptions, BodyReport, BodySpec, BooleanMode, BuiltBody, CoatPattern, CoatSpec, EyeSpec,
-    JointSpec, MotionKind, MotionSpec, ResolvedBody, Symmetry, VolumeKind, VolumeSpec,
-    WhiskerSpec, build_body, read_body_spec, render_clay_sheet, render_silhouettes_sheet,
-    render_wire_bend_sheet, rig_external_mesh, write_body_spec, write_skinned_glb,
+    BodyOptions, BodyReport, BodySpec as SkeletonBodySpec, BooleanMode, BuiltBody, CoatPattern,
+    CoatSpec, EyeSpec, JointSpec, MotionKind, MotionSpec, ResolvedBody, Symmetry, VolumeKind,
+    VolumeSpec, WhiskerSpec, build_body, read_body_spec, render_clay_sheet,
+    render_silhouettes_sheet, render_wire_bend_sheet, rig_external_mesh, write_body_spec,
+    write_skinned_glb,
 };
 pub use check::{Check, HardEdges, RazorPlace, check, hard_edges};
 pub use deviation::{ErrorPicture, ErrorRegion, error_picture};

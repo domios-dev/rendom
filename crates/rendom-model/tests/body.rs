@@ -6,9 +6,10 @@
 //! - generality across species (both quadruped and bird!)
 
 use rendom_mesh::Mesh;
+use rendom_model::body::BodySpec;
 use rendom_model::{
-    BodyOptions, BodySpec, BooleanMode, JointSpec, Symmetry, VolumeKind, VolumeSpec, build_body,
-    check, judge_model, triangle_quality, write_skinned_glb,
+    BodyOptions, BooleanMode, JointSpec, Symmetry, VolumeKind, VolumeSpec, build_body, check,
+    judge_model, triangle_quality, write_skinned_glb,
 };
 
 fn mini_bird_spec() -> BodySpec {
