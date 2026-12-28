@@ -9,7 +9,7 @@ pub(super) fn available_view(view: RenderView, way: Way) -> bool {
 }
 use super::background;
 use super::camera::{self, FreeCamera};
-use super::control::{self, Server};
+use super::control::{self, ObjectEditRequest, Server};
 use super::edit::{self, Action as EditAction, CameraField, History};
 use super::frame_store::Location;
 use super::gizmo::{Event as GizmoEvent, Gizmo};
@@ -21,7 +21,7 @@ use super::panels::Panels;
 use super::present::{Present, Presenter};
 use super::style::look::INFORMATION_MS;
 use super::timeline::{
-    Choice, Controls, Inspector, KeyInspector, Layout, Panel, Timeline, View, same_shape,
+    Choice, Controls, DirtyBar, Inspector, KeyInspector, Layout, Panel, Timeline, View, same_shape,
 };
 
 use super::window::{self, CameraAction, Input, LensEvent, RulerAction};
@@ -482,6 +482,7 @@ struct Displayed {
     gizmo: Option<Gizmo>,
     inspector: Option<Inspector>,
     key_inspector: Option<KeyInspector>,
+    dirty_bar: Option<DirtyBar>,
     viewport: rendom_gpu::Viewport,
     bottom_space: u32,
     opacity: u8,
@@ -668,6 +669,7 @@ impl Displayed {
                 )
             });
             self.key_inspector = None;
+            self.dirty_bar = None;
         } else if let Some((path, key_idx)) = self.path.as_ref().zip(selected_key)
             && let Some(key) = path.keys.get(key_idx)
         {
@@ -701,10 +703,16 @@ impl Displayed {
                     can_undo,
                 )
             });
+            self.dirty_bar = None;
         } else {
             self.gizmo = None;
             self.inspector = None;
             self.key_inspector = None;
+            self.dirty_bar = if dirty {
+                layout.map(|layout| DirtyBar::new(layout, can_undo))
+            } else {
+                None
+            };
         }
         let selected_key_data = self
             .path
@@ -755,6 +763,7 @@ impl Displayed {
                     .map(|gizmo| (gizmo, input.gizmo_active(gizmo))),
                 inspector: self.inspector,
                 key_inspector: self.key_inspector,
+                dirty_bar: self.dirty_bar,
                 selected_key: selected_key_data,
                 key_part: input.key_part(),
                 path_visible: input.path_visible(),
@@ -941,6 +950,133 @@ fn pick_on_card(
     Ok(Some(Arc::from(laid.owner(object.name.as_str()))))
 }
 
+struct ResolvedObjectEdit {
+    action: Option<EditAction>,
+    next_choice: Option<Option<Arc<str>>>,
+    notice: Option<String>,
+}
+
+fn resolve_object_edit(
+    req: &ObjectEditRequest,
+    scene: &SceneInfo,
+    scene_path: &Path,
+    history: &History,
+    chosen: Option<&str>,
+) -> Result<ResolvedObjectEdit, Error> {
+    match req {
+        ObjectEditRequest::Drop => {
+            let name = chosen.ok_or_else(|| edit::refused("Choose a thing first"))?;
+            let dz = edit::ground_snap_dz(&scene.source, name)?;
+            if dz.abs() < 1e-4 {
+                Ok(ResolvedObjectEdit {
+                    action: None,
+                    next_choice: None,
+                    notice: Some(format!("{name} is already on ground")),
+                })
+            } else {
+                Ok(ResolvedObjectEdit {
+                    action: Some(EditAction::Move([0.0, 0.0, dz])),
+                    next_choice: None,
+                    notice: None,
+                })
+            }
+        }
+        ObjectEditRequest::Duplicate(custom) => {
+            let source = chosen.ok_or_else(|| edit::refused("Choose a thing first"))?;
+            let new_name = custom
+                .clone()
+                .unwrap_or_else(|| edit::next_copy_name(&scene.source, source));
+            let dx = scene
+                .source
+                .objects
+                .iter()
+                .find(|o| o.name.as_str() == source)
+                .map_or(0.6, |o| f64::from(o.size[0]).max(0.4) * 1.25);
+            let shifted = EditAction::Duplicate {
+                source: source.to_owned(),
+                new_name: new_name.clone(),
+                offset: Some([dx, 0.0, 0.0]),
+            };
+            let mut trial = history.clone();
+            let offset_ok = trial.apply(None, &shifted).is_ok()
+                && edit::overlay(scene_path, &trial.current).is_ok();
+            let action = if offset_ok {
+                shifted
+            } else {
+                EditAction::Duplicate {
+                    source: source.to_owned(),
+                    new_name: new_name.clone(),
+                    offset: None,
+                }
+            };
+            Ok(ResolvedObjectEdit {
+                action: Some(action),
+                next_choice: Some(Some(Arc::from(new_name.as_str()))),
+                notice: None,
+            })
+        }
+        ObjectEditRequest::Hide => {
+            let name = chosen.ok_or_else(|| edit::refused("Choose a thing first"))?;
+            Ok(ResolvedObjectEdit {
+                action: Some(EditAction::Hide {
+                    name: name.to_owned(),
+                    hidden: true,
+                }),
+                next_choice: Some(None),
+                notice: Some(format!("Hid {name} · Alt+H shows all")),
+            })
+        }
+        ObjectEditRequest::Unhide(name) => {
+            if !scene.source.objects.iter().any(|o| o.name.as_str() == name) {
+                return Err(edit::refused(format!("No object named {name}")));
+            }
+            Ok(ResolvedObjectEdit {
+                action: Some(EditAction::Hide {
+                    name: name.clone(),
+                    hidden: false,
+                }),
+                next_choice: Some(Some(Arc::from(name.as_str()))),
+                notice: Some(format!("Showed {name}")),
+            })
+        }
+        ObjectEditRequest::UnhideAll => {
+            let names: Vec<String> = scene
+                .source
+                .objects
+                .iter()
+                .filter(|o| o.hidden)
+                .map(|o| o.name.as_str().to_owned())
+                .collect();
+            if names.is_empty() {
+                Ok(ResolvedObjectEdit {
+                    action: None,
+                    next_choice: None,
+                    notice: Some("No hidden objects".into()),
+                })
+            } else {
+                let msg = if names.len() == 1 {
+                    format!("Showed {}", names[0])
+                } else {
+                    format!("Showed {} hidden", names.len())
+                };
+                Ok(ResolvedObjectEdit {
+                    action: Some(EditAction::UnhideAll(names)),
+                    next_choice: None,
+                    notice: Some(msg),
+                })
+            }
+        }
+        ObjectEditRequest::Delete => {
+            let name = chosen.ok_or_else(|| edit::refused("Choose a thing first"))?;
+            Ok(ResolvedObjectEdit {
+                action: Some(EditAction::Delete(name.to_owned())),
+                next_choice: Some(None),
+                notice: Some(format!("Deleted {name} · Ctrl+Z to undo")),
+            })
+        }
+    }
+}
+
 fn stage_edit(
     history: &History,
     confirmed: &History,
@@ -1106,6 +1242,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         gizmo: None,
         inspector: None,
         key_inspector: None,
+        dirty_bar: None,
         viewport: rendom_gpu::Viewport::Fit,
         bottom_space: 0,
         size: (w, h),
@@ -1428,6 +1565,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             displayed.inspector,
             displayed.path.as_ref(),
             displayed.key_inspector,
+            displayed.dirty_bar,
             selected_key_vfov,
             row_metrics,
             free.is_some(),
@@ -1740,6 +1878,30 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 }
             }
         }
+        let mut ui_next_choice: Option<Option<Arc<str>>> = None;
+        let mut ui_object_notice: Option<String> = None;
+        if let Some(req) = &change.object_edit
+            && !drag_edit
+        {
+            match resolve_object_edit(req, &scene, &asked.scene, &history, chosen.as_deref()) {
+                Ok(resolved) => {
+                    pending_key_action = resolved.action;
+                    ui_next_choice = resolved.next_choice;
+                    ui_object_notice = resolved.notice;
+                }
+                Err(error) => {
+                    camera_notice =
+                        Some((error.message, now + Duration::from_millis(INFORMATION_MS)));
+                    repaint = true;
+                }
+            }
+        }
+        if pending_key_action.is_none()
+            && let Some(msg) = ui_object_notice.take()
+        {
+            camera_notice = Some((msg, now + Duration::from_millis(INFORMATION_MS)));
+            repaint = true;
+        }
         let ui_edit_action = change.edit.as_ref().or(pending_key_action.as_ref());
         if let Some(action) = ui_edit_action
             && !drag_edit
@@ -1755,6 +1917,13 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     history = next;
                     save_failed = None;
                     if edited {
+                        if let Some(choice_override) = ui_next_choice {
+                            deferred_choice = Some(choice_override);
+                        }
+                        if let Some(msg) = ui_object_notice {
+                            camera_notice =
+                                Some((msg, now + Duration::from_millis(INFORMATION_MS)));
+                        }
                         selection.edits = history.current.clone();
                         selection.required_edit = None;
                         settings_pending = true;
@@ -1913,11 +2082,24 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     mark.as_deref(),
                     now,
                 )?;
+                let mut req_next_choice: Option<Option<Arc<str>>> = None;
+                let mut req_notice: Option<String> = None;
                 let effective_edit = if let Some(spline) = prepared.request.path_curve {
                     Some(EditAction::ShotPath {
                         shot: scene.span.name.clone(),
                         spline,
                     })
+                } else if let Some(obj_req) = &prepared.request.object_edit {
+                    let resolved = resolve_object_edit(
+                        obj_req,
+                        &scene,
+                        &asked.scene,
+                        &history,
+                        next_chosen.as_deref(),
+                    )?;
+                    req_next_choice = resolved.next_choice;
+                    req_notice = resolved.notice;
+                    resolved.action
                 } else if let Some(ck) = &prepared.request.camera_key_edit {
                     let key_idx = ck
                         .key
@@ -1944,10 +2126,28 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     )?,
                     None => (history.clone(), false, None),
                 };
-                Ok((prepared, next_chosen, next_key, next_history, edited, saved))
+                Ok((
+                    prepared,
+                    next_chosen,
+                    next_key,
+                    next_history,
+                    edited,
+                    saved,
+                    req_next_choice,
+                    req_notice,
+                ))
             });
             match result {
-                Ok((prepared, next_chosen, next_key, next_history, edited, saved)) => {
+                Ok((
+                    prepared,
+                    next_chosen,
+                    next_key,
+                    next_history,
+                    edited,
+                    saved,
+                    req_next_choice,
+                    req_notice,
+                )) => {
                     let Prepared {
                         request,
                         selected,
@@ -1978,12 +2178,19 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     if request.choose.is_some() {
                         selected_key = None;
                         if edited {
-                            deferred_choice = Some(next_chosen.clone());
+                            deferred_choice = Some(req_next_choice.unwrap_or_else(|| next_chosen.clone()));
                         } else {
                             chosen = next_chosen.clone();
                             mark = next_chosen.clone();
                             repaint = true;
                         }
+                    } else if edited && let Some(choice_override) = req_next_choice {
+                        selected_key = None;
+                        deferred_choice = Some(choice_override);
+                    }
+                    if let Some(msg) = req_notice {
+                        camera_notice = Some((msg, now + Duration::from_millis(INFORMATION_MS)));
+                        repaint = true;
                     }
                     if let Some(show_path) = request.path {
                         input.set_path_visible(show_path);

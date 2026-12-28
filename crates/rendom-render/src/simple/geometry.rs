@@ -1240,7 +1240,7 @@ impl Geometry {
             });
         }
         let planes = scene.by_name().into_iter();
-        let planes = planes.filter(|object| matches!(object.build, Build::Plane));
+        let planes = planes.filter(|object| !object.hidden && matches!(object.build, Build::Plane));
         let (field, numbers) = match &scene.film.distance {
             _ if !whole => (None, None),
             None => (None, None),
