@@ -16,6 +16,7 @@ mod export;
 mod farm;
 mod film;
 pub(crate) mod form;
+mod grow;
 mod job;
 mod model;
 mod model_body;
@@ -80,6 +81,7 @@ pub const GROUPS: &[&[Command]] = &[
     farm::COMMANDS,
     job::COMMANDS,
     doctor::COMMANDS,
+    grow::COMMANDS,
     table::COMMANDS,
     scene::COMMANDS,
     screen::COMMANDS,
