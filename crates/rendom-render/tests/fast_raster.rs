@@ -56,6 +56,55 @@ fn views_switch_on_one_open_fast_renderer() {
 }
 
 #[test]
+fn an_empty_copy_table_does_not_change_fast_bounce() {
+    let folder = tempfile::tempdir().unwrap();
+    let glb = build_heavy_chamfered_pattern_glb(2, 2);
+    std::fs::write(folder.path().join("pillar.glb"), &glb).unwrap();
+    let mut scene = json!({
+        "schema": "rendom.scene/1", "name": "bounce", "frame": [16, 9], "seed": 17,
+        "looks": {
+            "stone": {"kind": "material.plain", "values": {"colour": [0.35, 0.3, 0.25], "roughness": 0.9}},
+            "key": {"kind": "light.key", "values": {"direction": [0.2, -0.6, 0.8], "strength": 0.4}},
+            "finish": {"kind": "picture.finish", "values": {"bounces": 1, "bloom": 0, "grain": 0}}
+        },
+        "objects": [
+            {"name": "ground", "class": "stage", "at": [0, 0, -0.1], "size": [40, 40, 0.2],
+             "look": "stone", "build": {"kind": "plane"}},
+            {"name": "pillar", "class": "free", "at": [0.65, 0, 1.5], "size": [1.3, 1.2, 3.0],
+             "look": "stone",
+             "build": {"kind": "mesh", "file": "pillar.glb", "digest": Digest::of(&glb).to_string()}}
+        ],
+        "shots": [{"name": "main", "from": 0, "to": 1, "shutter": 0, "camera": [
+            {"at": 0, "pos": [0, -7, 2.4], "target": [0, 0, 1], "vfov": 37}
+        ]}]
+    });
+    let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+    let quality = Quality { size: [320, 180], ..Quality::named(Quality::FAST).unwrap() };
+    let render = |text: &serde_json::Value| {
+        let scene = Scene::read("scene.json", &text.to_string()).unwrap();
+        let film = Film { scene: &scene, time: &time, folder: folder.path() };
+        let mut renderer = Renderer::new(&GPU, film, &quality).unwrap();
+        let started = renderer.start(0).unwrap();
+        let drawn = renderer.finish(started).unwrap();
+        assert!(drawn.report.passes.iter().any(|pass| pass.name == "fast bounce trace"));
+        drawn.picture.pixels().as_u8().unwrap().to_vec()
+    };
+    let before = render(&scene);
+    scene["models"] = json!({
+        "stored": [{"name": "body", "class": "free", "at": [0, 0, 0], "size": [1, 1, 1],
+                    "look": "stone", "build": {"kind": "solid"}}]
+    });
+    scene["objects"].as_array_mut().unwrap().push(json!({
+        "name": "empty", "class": "free", "at": [0, 0, 0], "size": [1, 1, 1], "look": "stone",
+        "build": {"kind": "copies", "of": ["stored"],
+                  "table": {"id": {"u32": []}, "rest_place": {"vec3": []}}}
+    }));
+    let after = render(&scene);
+    assert_eq!(before.len(), after.len());
+    assert_eq!(before.iter().zip(&after).position(|(a, b)| a != b), None);
+}
+
+#[test]
 fn fast_raster_zero_validation_errors_and_matches_full_ids() {
     let film = common::film::film();
     let folder = film.folder();

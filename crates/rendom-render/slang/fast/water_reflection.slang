@@ -275,6 +275,9 @@ float3 bounceReturn(LookStage st, Hit h, float3 from, float3 way, WaterReflectio
                 colour = float3(sampled.xyz) * scale;
                 glow = float3(bounce_tints[2u * object + 1u].xyz) * scale;
             }
+            // The carried emitter already supplies this glow through direct
+            // lighting. Keep the fixture's reflected tint and its visible glow.
+            if (any(sparams.shadow_carriers == hit.object)) glow = float3(0.0);
             float3 normal = dot(hit.normal, way) > 0.0 ? -hit.normal : hit.normal;
             float3 key_way = way_of(st.key);
             float nl = dot(normal, key_way);

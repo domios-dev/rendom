@@ -1,14 +1,5 @@
 static const uint SHADOW_MASK = 4u | (4u << 4u); // SHADOW bit for both boxes/shapes and meshes
 
-struct PlaneRest
-{
-    float3 middle;
-    uint object;
-    float4 turn;
-    float3 size;
-    uint seen;
-};
-
 struct FastShadeParams
 {
     uint has_landed;
@@ -21,8 +12,20 @@ struct FastShadeParams
     uint has_unlit;
     uint surface_bounce;
     uint indirect;
+    uint2 soft_shadows;
+    uint2 shadow_carriers;
 };
 ConstantBuffer<FastShadeParams> sparams;
+
+#if !SHADOW_PARAMS_ONLY
+struct PlaneRest
+{
+    float3 middle;
+    uint object;
+    float4 turn;
+    float3 size;
+    uint seen;
+};
 
 StructuredBuffer<PlaneRest> planes;
 RaytracingAccelerationStructure landed;
@@ -64,4 +67,24 @@ float traceShadow(float3 origin, float3 dir, float tmax)
     if (sparams.planes != 0u && anyPlaneHit(origin, dir, tmax)) return 0.0;
     return 1.0;
 }
+
+float closestAccelBlocker(RaytracingAccelerationStructure accel, float3 origin, float3 dir, float limit)
+{
+    RayDesc desc = {origin, 0.0, dir, limit};
+    RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
+    q.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, desc);
+    q.Proceed();
+    return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? q.CommittedRayT() : limit;
+}
+
+float closestBlocker(float3 origin, float3 dir, float limit)
+{
+    float t = limit;
+    if (sparams.has_flying != 0u) t = closestAccelBlocker(flying, origin, dir, t);
+    if (sparams.has_landed != 0u) t = closestAccelBlocker(landed, origin, dir, t);
+    for (uint i = 0u; i < sparams.planes; i++)
+        t = planeHitDistance(planes[i], origin, dir, t);
+    return t;
+}
+#endif
 

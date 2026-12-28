@@ -23,7 +23,7 @@ void main(uint3 id : SV_DispatchThreadID)
             float2 cell = fog_ground_cell_bounds(int2(id.xy) * COARSE + int2(x, y), floor);
             range = float2(min(range.x, cell.x), max(range.y, cell.y));
         }
-    coarse_out[id.y * BLOCKS + id.x] = range;
+    coarse_out[id.y * BLOCKS + id.x] = all(isfinite(range)) ? range : float2(floor);
 }
 #else
 StructuredBuffer<float2> coarse_in;
@@ -164,6 +164,7 @@ void main(uint3 id : SV_DispatchThreadID)
             column.optical.x += value.x * value.y * wide;
         }
     }
-    cold_output[dst] = column;
+    ColdColumn empty = {};
+    cold_output[dst] = all(isfinite(column.slab)) && all(isfinite(column.optical)) ? column : empty;
 }
 #endif

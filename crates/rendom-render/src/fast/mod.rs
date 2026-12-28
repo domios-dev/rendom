@@ -43,6 +43,7 @@ use std::time::{Duration, Instant};
 const SHOWN_BYTES: u64 = 56;
 const SHAFT_COLUMN_BYTES: u64 = 32;
 const BOUNCE_SAMPLE_BYTES: u64 = 44;
+const SOFT_SHADOW_SAMPLE_BYTES: u64 = 40;
 const EDGE_STRIDE: u32 = 512;
 const KIND_MESH: u32 = 1;
 const DEFAULT_MAX_PIXEL_ERROR: f32 = 0.5;
@@ -146,6 +147,8 @@ struct FastShadeParams {
     has_unlit: u32,
     surface_bounce: u32,
     indirect: u32,
+    soft_shadows: [u32; 2],
+    shadow_carriers: [u32; 2],
 }
 
 #[repr(C)]
@@ -268,6 +271,7 @@ pub(crate) struct Fast<'a> {
     water_reflection: bool,
     bounce_tints: Option<Kernel>,
     bounce_columns: [Kernel; 2],
+    soft_shadows: Option<[Kernel; 2]>,
     composite: Kernel,
     points: Option<FastPoints>,
     finish_u8: Kernel,
@@ -463,7 +467,7 @@ impl<'a> Fast<'a> {
         let has_lod_meshlets = geometry.has_lod_meshlets();
         let has_lod_parts = geometry.has_lod_parts();
 
-        let resolve_src = resolve_source(&shaders, film, &geometry, has_skins);
+        let resolve_src = resolve_source(&shaders, look.fast_copy_bits(), &geometry, has_skins);
 
         let surf_template = shaders
             .engine("fast/surface_fast.slang")
@@ -474,6 +478,7 @@ impl<'a> Fast<'a> {
         let cold_columns = look.fast_cold_fog();
         let water_reflection = surf_specs.iter().any(|spec| spec.pass == "surface.water");
         let surface_bounce = look.fast_surface_bounce();
+        let soft_shadows = look.fast_soft_shadows();
         let shade_template = shade_source(&shaders, &look, has_meshes, has_skins, water_reflection);
         let shade_srcs = look.fast_shade_sources(shade_template)?;
         let comp_base = with_library(shaders.engine("fast/composite.slang"));
@@ -522,6 +527,11 @@ impl<'a> Fast<'a> {
         )?;
         batch.push(sources[0].clone());
         batch.push(with_library(bounce.define("BOUNCE_FILTER", 1)));
+        if soft_shadows {
+            let visibility = with_library(shaders.engine("fast/soft_shadow_grid.slang"));
+            batch.push(visibility.clone().define("FILTER_GRID", 0));
+            batch.push(visibility.define("FILTER_GRID", 1));
+        }
         for spec in &surf_specs {
             batch.push(spec.primary.clone());
             batch.push(spec.edge.clone());
@@ -551,6 +561,12 @@ impl<'a> Fast<'a> {
             compiled.next().expect("fast bounce columns"),
             compiled.next().expect("fast bounce filter"),
         ];
+        let soft_shadows = soft_shadows.then(|| {
+            [
+                compiled.next().expect("fast area shadow trace"),
+                compiled.next().expect("fast area shadow filter"),
+            ]
+        });
         let mut surfaces = Vec::with_capacity(surf_specs.len());
         for spec in surf_specs {
             surfaces.push(FastSurfacePass {
@@ -604,6 +620,7 @@ impl<'a> Fast<'a> {
             water_reflection,
             bounce_tints,
             bounce_columns,
+            soft_shadows,
             composite,
             points,
             finish_u8,
@@ -658,7 +675,7 @@ impl<'a> Fast<'a> {
                 }
                 if view == View::Wire && self.wire_resolve.is_none() {
                     let mut shaders = Shaders::new(gpu, self.film.folder);
-                    let source = resolve_source(&shaders, self.film, &self.geometry, self.has_skins)
+                    let source = resolve_source(&shaders, self.look.fast_copy_bits(), &self.geometry, self.has_skins)
                         .define("WIRE_VIEW", 1);
                     self.wire_resolve = Some(shaders.kernel(&source)?);
                 }
@@ -1499,6 +1516,10 @@ impl<'a> Fast<'a> {
                 && (raster.has_landed || raster.has_flying || raster.plane_count > 0)
         });
         let has_unlit = self.water_reflection && raster.has_unlit;
+        let soft_shadows = self.soft_shadows.as_ref().filter(|_| {
+            stage.soft_shadows[0] != u32::MAX
+                && (raster.has_landed || raster.has_flying || raster.plane_count > 0)
+        });
         let sparams_primary = FastShadeParams {
             has_landed: u32::from(raster.has_landed),
             has_flying: u32::from(raster.has_flying),
@@ -1510,6 +1531,8 @@ impl<'a> Fast<'a> {
             has_unlit: u32::from(has_unlit),
             surface_bounce: u32::from(surface_bounce.is_some()),
             indirect: u32::from(stage.indirect),
+            soft_shadows: soft_shadows.map_or([u32::MAX; 2], |_| stage.soft_shadows),
+            shadow_carriers: soft_shadows.map_or([0; 2], |_| stage.shadow_carriers),
         };
         let shaft_columns = if let Some([march, filter]) = key_shafts {
             let size = size.map(|n| n.div_ceil(4));
@@ -1609,6 +1632,7 @@ impl<'a> Fast<'a> {
                 .threads(grid);
             Bind::new(&mut passes, "fast bounce filter", filter)
                 .constants("frame", &stage.frame)
+                .constants("sparams", &sparams_primary)
                 .read("hits", hits)
                 .read("bounce_in", sampled)
                 .write("bounce_out", filtered)
@@ -1616,6 +1640,42 @@ impl<'a> Fast<'a> {
             filtered
         } else {
             stage.named
+        };
+        let area_visibility = if let Some([trace, filter]) = soft_shadows {
+            let grid = size.map(|n| n.div_ceil(4));
+            let bytes = u64::from(grid[0]) * u64::from(grid[1]) * SOFT_SHADOW_SAMPLE_BYTES;
+            let sampled = passes.temp_buffer("area shadow samples", bytes);
+            let across = passes.temp_buffer("area shadow horizontal", bytes);
+            let filtered = passes.temp_buffer("area shadow filtered", bytes);
+            Bind::new(&mut passes, "fast area shadow trace", trace)
+                .constants("frame", &stage.frame)
+                .constants("sparams", &sparams_primary)
+                .read("hits", hits)
+                .read("stage", stage.stage)
+                .read("lamps", stage.lamps)
+                .read("planes", raster.planes)
+                .read("landed", raster.landed)
+                .read("flying", raster.flying)
+                .write("area_out", sampled)
+                .threads(grid);
+            for (axis, (input, output)) in
+                [(sampled, across), (across, filtered)].into_iter().enumerate()
+            {
+                let params = FastShadeParams {
+                    edge_mode: axis as u32,
+                    ..sparams_primary
+                };
+                Bind::new(&mut passes, "fast area shadow filter", filter)
+                    .constants("frame", &stage.frame)
+                    .constants("sparams", &params)
+                    .read("hits", hits)
+                    .read("area_in", input)
+                    .write("area_out", output)
+                    .threads(grid);
+            }
+            filtered
+        } else {
+            hits
         };
         let shade_kernels = if self.view == View::Light {
             self.light_shade.as_ref().expect("light view kernels initialized")
@@ -1652,6 +1712,7 @@ impl<'a> Fast<'a> {
                 .read("shaft_columns", shaft_columns)
                 .read("cold_columns", cold_columns)
                 .read("bounce_columns", bounce_columns)
+                .read("area_visibility", area_visibility)
                 .read("lamps", stage.lamps)
                 .read("briefs", stage.briefs)
                 .read("clusters", stage.clusters)
@@ -1886,14 +1947,13 @@ impl<'a> Fast<'a> {
     }
 }
 
-fn resolve_source(shaders: &Shaders, film: Film<'_>, geometry: &Geometry, skins: bool) -> ShaderSource {
+fn resolve_source(shaders: &Shaders, copy_bits: u32, geometry: &Geometry, skins: bool) -> ShaderSource {
     let source = with_library(shaders.engine("fast/resolve_hits.slang"))
         .define("MESHES", u32::from(geometry.has_meshes()))
         .define("SKINS", u32::from(skins))
         .define("PATTERNS", u32::from(geometry.has_mesh_patterns()))
         .define("LOD_MESHLETS", u32::from(geometry.has_lod_meshlets()))
         .define("LOD_PARTS", u32::from(geometry.has_lod_parts()));
-    let copy_bits = film.scene.copy_bits();
     if copy_bits == 0 { source } else { source.define("COPY_BITS", copy_bits) }
 }
 
@@ -1907,4 +1967,5 @@ fn shade_source(
         .define("COLD_COLUMNS", u32::from(look.fast_cold_fog()))
         .define("WATER_REFLECTION", u32::from(water))
         .define("SURFACE_BOUNCE", u32::from(look.fast_surface_bounce()))
+        .define("SOFT_SHADOWS", u32::from(look.fast_soft_shadows()))
 }
