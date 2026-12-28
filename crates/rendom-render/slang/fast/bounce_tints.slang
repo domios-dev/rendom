@@ -15,7 +15,6 @@ uint bounceObject(StructuredBuffer<Named> names, uint object)
 }
 
 static const float BOUNCE_TINT_SCALE = 1024.0;
-static const float BOUNCE_GLOW_SCALE = 128.0;
 
 #if BUILD_BOUNCE_TINTS
 StructuredBuffer<Hit> hits;
@@ -37,7 +36,7 @@ void main(uint3 id : SV_DispatchThreadID)
     if (object == frame.objects) return;
     Skin skin = skin_of(shown[at]);
     uint3 colour = uint3(clamp(skin.colour, 0.0, 8.0) * BOUNCE_TINT_SCALE + 0.5);
-    uint3 glow = uint3(clamp(skin.glow, 0.0, 64.0) * BOUNCE_GLOW_SCALE + 0.5);
+    uint3 glow = uint3(clamp(skin.glow, 0.0, 8.0) * BOUNCE_TINT_SCALE + 0.5);
     uint row = 2u * object;
     InterlockedAdd(bounce_tints[row].x, colour.x);
     InterlockedAdd(bounce_tints[row].y, colour.y);

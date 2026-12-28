@@ -347,9 +347,9 @@ float3 bounceReturn(LookStage st, Hit h, float3 from, float3 way, WaterReflectio
         }
         else if (sampled.w != 0u)
         {
-            float count_rcp = rcp(float(sampled.w));
-            colour = float3(sampled.xyz) * (count_rcp / BOUNCE_TINT_SCALE);
-            glow = float3(bounce_tints[2u * object + 1u].xyz) * (count_rcp / BOUNCE_GLOW_SCALE);
+            float scale = rcp(BOUNCE_TINT_SCALE * float(sampled.w));
+            colour = float3(sampled.xyz) * scale;
+            glow = float3(bounce_tints[2u * object + 1u].xyz) * scale;
             have_colour = true;
         }
         else
@@ -367,13 +367,6 @@ float3 bounceReturn(LookStage st, Hit h, float3 from, float3 way, WaterReflectio
             {
                 Stone stone = refl_stone[n.slot];
                 colour = hit.colour * 0.5 * (stone.colour_dark + stone.colour_light);
-                have_colour = true;
-            }
-            else if (n.family == PANE)
-            {
-                Pane p = refl_pane[n.slot];
-                colour = hit.colour * 0.01;
-                glow = hit.colour * glowing(p.warmth) * pane_light(hit.seed, p);
                 have_colour = true;
             }
             else if (n.family == 1001u)

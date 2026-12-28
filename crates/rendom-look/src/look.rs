@@ -1032,7 +1032,6 @@ struct Buffers {
     objects: u32,
     spot_count: u32,
     brightest_spot: f32,
-    has_emissive: bool,
     set: LookStage,
 }
 
@@ -1632,9 +1631,6 @@ impl<'a> Look<'a> {
             list(g, "film values", &own.unwrap_or_else(|| vec![0.0]))
         };
         let (film_air, film_light) = (of(&self.air_numbers), of(&self.light_numbers));
-        let has_emissive = plains.iter().any(|p| p.glow.iter().any(|&c| c > 0.0))
-            || pane_values.iter().any(|p| p.glow > 0.0)
-            || scene.looks.values().any(|l| l.kind.as_str() == "material.film");
         Ok(Buffers {
             fog_wind,
             stage: list(g, "stage", &[set]),
@@ -1665,7 +1661,6 @@ impl<'a> Look<'a> {
                 .iter()
                 .map(|s| s.strength * dot(s.colour, [0.2126, 0.7152, 0.0722]))
                 .fold(0.0, f32::max),
-            has_emissive,
             set,
         })
     }
@@ -2987,31 +2982,24 @@ impl<'a> Look<'a> {
         uses_cold_fog(self.film.scene)
     }
 
-    /// Can an active light or glowing surface contribute a diffuse bounce in Fast?
+    /// Can an active light contribute a diffuse bounce in Fast?
     pub fn fast_surface_bounce(&self) -> bool {
         let scene = self.film.scene;
-        let has_emitter = scene.looks.iter().any(|(name, look)| match look.kind.as_str() {
-            "light.key" | "light.small" | "light.spot" | "material.pane" | "material.film" => true,
-            "material.plain" => {
-                look.values
-                    .iter()
-                    .find(|(key, _)| key.as_str() == "glow")
-                    .is_some_and(|(_, value)| value.iter().any(|&c| c > 0.0))
-                    || scene.tracks.keys().any(|key| key.as_str() == format!("{name}.glow"))
-            }
-            _ => false,
-        });
-        has_emitter
-            && scene
-                .looks
-                .iter()
-                .find(|(_, look)| look.kind.as_str() == "picture.finish")
-                .is_none_or(|(name, look)| {
-                    let bounces = look.values.iter().find(|(key, _)| key.as_str() == "bounces");
-                    let track = format!("{name}.bounces");
-                    bounces.is_none_or(|(_, value)| value[0] > 0.0)
-                        || scene.tracks.keys().any(|key| key.as_str() == track)
-                })
+        scene.looks.values().any(|look| {
+            matches!(
+                look.kind.as_str(),
+                "light.key" | "light.small" | "light.spot"
+            )
+        }) && scene
+            .looks
+            .iter()
+            .find(|(_, look)| look.kind.as_str() == "picture.finish")
+            .is_none_or(|(name, look)| {
+                let bounces = look.values.iter().find(|(key, _)| key.as_str() == "bounces");
+                let track = format!("{name}.bounces");
+                bounces.is_none_or(|(_, value)| value[0] > 0.0)
+                    || scene.tracks.keys().any(|key| key.as_str() == track)
+            })
     }
 
     /// Can this scene use the Fast key shaft columns at any moment?
@@ -3096,7 +3084,7 @@ impl<'a> Look<'a> {
         let sky = &v.set.sky;
         let moon = &v.set.moon;
         let key = v.set.key.strength > 0.0 && v.set.key.colour.iter().any(|&value| value > 0.0);
-        let has_bounce_light = key || frame.lamps > 0 || frame.spots > 0 || v.has_emissive;
+        let has_bounce_light = key || frame.lamps > 0 || frame.spots > 0;
         let indirect = (frame.bounces > 0 || sky.fill.into_iter().chain(sky.low).any(|v| v > 1e-5))
             && (has_bounce_light
                 || sky.fill.into_iter().chain(sky.low).chain(sky.high).chain(sky.glow).any(|v| v > 0.0)
