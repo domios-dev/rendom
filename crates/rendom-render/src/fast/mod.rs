@@ -5,6 +5,8 @@
 //! materials (`material.film`, `looks.<name>.values`, `material.plain/slate/honey/rock/water/pane/metal/screen/mesh`),
 //! hardware RT shadows, light spill/bounce, sky, `air.fog`, and 3-ring bloom at >= 100 fps (1080p).
 
+mod air;
+
 use crate::{View, views::Views};
 use crate::cache::{Cache, CacheStats};
 use crate::error::{of_card, of_image};
@@ -268,6 +270,7 @@ pub(crate) struct Fast<'a> {
     shade: [Kernel; 2],
     shaft_grid: Option<[Kernel; 2]>,
     cold_columns: Option<[Kernel; 2]>,
+    froxel_air: Option<air::FroxelAir>,
     water_reflection: bool,
     bounce_tints: Option<Kernel>,
     bounce_columns: [Kernel; 2],
@@ -477,10 +480,18 @@ impl<'a> Fast<'a> {
         let surf_specs = look.fast_surface_sources(surf_template)?;
         let key_shafts = look.fast_key_shafts();
         let cold_columns = look.fast_cold_fog();
+        let volumetric_air = rendom_look::uses_volumetric_air(scene);
         let water_reflection = surf_specs.iter().any(|spec| spec.pass == "surface.water");
         let surface_bounce = look.fast_surface_bounce();
         let soft_shadows = look.fast_soft_shadows();
-        let shade_template = shade_source(&shaders, &look, has_meshes, has_skins, water_reflection);
+        let shade_template = shade_source(
+            &shaders,
+            &look,
+            has_meshes,
+            has_skins,
+            water_reflection,
+            volumetric_air,
+        );
         let shade_srcs = look.fast_shade_sources(shade_template)?;
         let comp_base = with_library(shaders.engine("fast/composite.slang"));
         let mut comp_src = comp_base
@@ -538,6 +549,9 @@ impl<'a> Fast<'a> {
             );
             batch.push(visibility.define("FILTER_GRID", 1));
         }
+        if volumetric_air {
+            air::FroxelAir::push_sources(&shaders, &look, &mut batch)?;
+        }
         for spec in &surf_specs {
             batch.push(spec.primary.clone());
             batch.push(spec.edge.clone());
@@ -573,6 +587,7 @@ impl<'a> Fast<'a> {
                 compiled.next().expect("fast area shadow filter"),
             ]
         });
+        let froxel_air = volumetric_air.then(|| air::FroxelAir::take_kernels(&mut compiled));
         let mut surfaces = Vec::with_capacity(surf_specs.len());
         for spec in surf_specs {
             surfaces.push(FastSurfacePass {
@@ -623,6 +638,7 @@ impl<'a> Fast<'a> {
             shade,
             shaft_grid,
             cold_columns,
+            froxel_air,
             water_reflection,
             bounce_tints,
             bounce_columns,
@@ -692,7 +708,7 @@ impl<'a> Fast<'a> {
                     let mut shaders = Shaders::new(gpu, self.film.folder);
                     let source = shade_source(
                         &shaders, &self.look, self.geometry.has_meshes(),
-                        self.has_skins, self.water_reflection,
+                        self.has_skins, self.water_reflection, self.froxel_air.is_some(),
                     ).define("LIGHT_VIEW", 1);
                     let sources = self.look.fast_shade_sources(source)?;
                     let mut kernels = shaders.kernels_of(&sources)?.into_iter();
@@ -1714,6 +1730,19 @@ impl<'a> Fast<'a> {
         } else {
             hits
         };
+        let froxel_out = match &self.froxel_air {
+            Some(froxel) => Some(froxel.record(
+                &mut passes,
+                self.film.scene,
+                state,
+                size,
+                cam.forward,
+                &stage,
+                &raster,
+                &sparams_primary,
+            )?),
+            None => None,
+        };
         let shade_kernels = if self.view == View::Light {
             self.light_shade.as_ref().expect("light view kernels initialized")
         } else {
@@ -1783,6 +1812,9 @@ impl<'a> Fast<'a> {
                 for &(name, buf) in mesh_buffers.iter().chain(&stage.mesh_skin_buffers) {
                     shade = shade.read(name, buf);
                 }
+            }
+            if let Some(froxel) = &froxel_out {
+                shade.pass = air::bind_froxel_read(shade.pass, shade.kernel, froxel);
             }
             shade.threads(threads);
         }
@@ -1998,7 +2030,7 @@ fn resolve_source(shaders: &Shaders, copy_bits: u32, geometry: &Geometry, skins:
 }
 
 fn shade_source(
-    shaders: &Shaders, look: &Look<'_>, meshes: bool, skins: bool, water: bool,
+    shaders: &Shaders, look: &Look<'_>, meshes: bool, skins: bool, water: bool, froxel_air: bool,
 ) -> ShaderSource {
     shaders.engine("fast/shade.slang")
         .define("MESHES", u32::from(meshes))
@@ -2007,4 +2039,5 @@ fn shade_source(
         .define("COLD_COLUMNS", u32::from(look.fast_cold_fog()))
         .define("WATER_REFLECTION", u32::from(water))
         .define("SOFT_SHADOWS", u32::from(look.fast_soft_shadows()))
+        .define("FROXEL_AIR", u32::from(froxel_air))
 }

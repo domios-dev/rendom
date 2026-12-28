@@ -794,7 +794,7 @@ fn has_motion(object: &Object) -> bool {
         | Build::Letters { operators, .. }
         | Build::Mesh { operators, .. }
         | Build::Field { operators, .. } => !operators.nodes.is_empty(),
-        Build::Plane => false,
+        Build::Plane | Build::Volume { .. } => false,
     }
 }
 
