@@ -223,7 +223,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["retarget", "check"],
         topic: "meshes",
-        summary: "Audit any baked clip on a rigged .glb for floating, sliding, crouching knees, and joint range.",
+        summary: "Check a baked clip for floating, sliding, knees and joint range.",
         usage: "rendom retarget check FILE.glb CLIP [--fps N]",
         args: &[
             Arg { name: "<file>", value: "", required: true, unit: "path to .glb/.gltf", default: "none", about: "Rigged mesh containing CLIP." },

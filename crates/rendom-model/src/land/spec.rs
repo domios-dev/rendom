@@ -212,6 +212,7 @@ pub enum NoiseMode {
     Billow,
 }
 
+<<<<<<< HEAD
 /// Gravity field mode for `LayerSpec::Gravity`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -264,6 +265,53 @@ pub enum OverhangKind {
     Hoodoo,
     FloatingIslands,
     RingWorld,
+=======
+/// One drawn 3D crest polyline (`[x, y, height_m]`) for [`LayerSpec::Ridges`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RidgeCrest {
+    /// Control points along the crest `[x, y, height_m]` in world metres (at least 2 points).
+    pub points: Vec<[f32; 3]>,
+    /// Optional per-crest upper flank slope in degrees (overrides layer `slope_degrees`).
+    #[serde(default)]
+    pub slope_degrees: Option<f32>,
+    /// Optional per-crest concavity exponent (`> 1.0`, overrides layer `concavity`).
+    #[serde(default)]
+    pub concavity: Option<f32>,
+    /// Optional per-crest lateral reach in metres (defaults to auto-computed from height & slope).
+    #[serde(default)]
+    pub width: Option<f32>,
+    /// Optional per-crest branching side-spur strength (`0..1`, overrides layer `spur_strength`).
+    #[serde(default)]
+    pub spur_strength: Option<f32>,
+    /// Optional crest sharpness (`0..1`, overrides layer `sharpness`).
+    #[serde(default)]
+    pub sharpness: Option<f32>,
+    /// Optional uneven peaks & saddles between drawn control points (`0..0.6`, overrides layer `skyline_relief`).
+    #[serde(default)]
+    pub skyline_relief: Option<f32>,
+}
+
+/// Optional drawn river / valley floor centreline for [`LayerSpec::Ridges`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RidgeRiver {
+    /// River centreline `[x, y]` points in world metres (at least 2 points).
+    pub points: Vec<[f32; 2]>,
+    /// River water/bank elevation in metres (default `0.0`).
+    #[serde(default)]
+    pub height: f32,
+    /// River width at the start of the polyline in metres (default `25.0`).
+    #[serde(default = "default_river_width")]
+    pub width: f32,
+    /// Optional river width at the far end of the polyline in metres (linearly tapered from `width`).
+    #[serde(default)]
+    pub far_width: Option<f32>,
+    /// Channel carve depth below `height` in metres (default `2.5`).
+    #[serde(default = "default_river_depth")]
+    pub depth: f32,
+    /// Bank transition width in metres where ridge flanks sweep down to the water (default `35.0`).
+    #[serde(default = "default_river_bank")]
+    pub bank: f32,
+>>>>>>> main
 }
 
 /// One procedural or data-driven layer in the heightfield stack.
@@ -570,6 +618,34 @@ pub enum LayerSpec {
         #[serde(default)]
         seed_offset: u32,
     },
+    /// Land sculpted directly from drawn 3D crest polylines (`[x, y, height_m]`) and an optional
+    /// valley river line: concave slopes descend from every crest toward the river, with branching
+    /// downhill side-ridges (spurs) and gullies running off each crest.
+    Ridges {
+        crests: Vec<RidgeCrest>,
+        #[serde(default)]
+        river: Option<RidgeRiver>,
+        #[serde(default)]
+        valley_height: f32,
+        #[serde(default = "default_ridge_slope")]
+        slope_degrees: f32,
+        #[serde(default = "default_ridge_concavity")]
+        concavity: f32,
+        #[serde(default = "default_ridge_spurs")]
+        spur_strength: f32,
+        #[serde(default = "default_ridge_spur_spacing")]
+        spur_spacing: f32,
+        #[serde(default = "default_ridge_sharpness")]
+        sharpness: f32,
+        #[serde(default = "default_ridge_skyline_relief")]
+        skyline_relief: f32,
+        #[serde(default = "default_ridge_warp")]
+        warp: f32,
+        #[serde(default = "default_blend_replace")]
+        blend: BlendMode,
+        #[serde(default)]
+        seed_offset: u32,
+    },
     /// Glacial ice-flow erosion: parabolic U-valleys, amphitheatre cirques, and pyramidal horns.
     Glacier {
         #[serde(default = "default_glacier_iters")]
@@ -691,6 +767,39 @@ pub enum LayerSpec {
 
 fn default_relief_strength() -> f32 {
     2.4
+}
+fn default_river_width() -> f32 {
+    25.0
+}
+fn default_river_depth() -> f32 {
+    2.5
+}
+fn default_river_bank() -> f32 {
+    35.0
+}
+fn default_ridge_slope() -> f32 {
+    38.0
+}
+fn default_ridge_concavity() -> f32 {
+    2.1
+}
+fn default_ridge_spurs() -> f32 {
+    0.65
+}
+fn default_ridge_spur_spacing() -> f32 {
+    30.0
+}
+fn default_ridge_sharpness() -> f32 {
+    0.98
+}
+fn default_ridge_skyline_relief() -> f32 {
+    0.22
+}
+fn default_ridge_warp() -> f32 {
+    5.0
+}
+fn default_blend_replace() -> BlendMode {
+    BlendMode::Replace
 }
 
 fn default_base_height() -> f32 {
@@ -1402,6 +1511,25 @@ impl LandSpec {
                     return Err(bad(format!(
                         "layer {i} (overhang): scale and cell must be > 0"
                     )));
+                }
+                LayerSpec::Ridges { crests, river, .. } => {
+                    if crests.is_empty() {
+                        return Err(bad(format!("layer {i} (ridges): needs at least 1 crest")));
+                    }
+                    for (ci, c) in crests.iter().enumerate() {
+                        if c.points.len() < 2 {
+                            return Err(bad(format!(
+                                "layer {i} (ridges): crest {ci} needs at least 2 points"
+                            )));
+                        }
+                    }
+                    if let Some(r) = river
+                        && r.points.len() < 2
+                    {
+                        return Err(bad(format!(
+                            "layer {i} (ridges): river needs at least 2 points"
+                        )));
+                    }
                 }
                 _ => {}
             }

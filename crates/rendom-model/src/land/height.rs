@@ -1804,6 +1804,36 @@ fn eval_layers(
                     layer_seed,
                 );
             }
+            LayerSpec::Ridges {
+                crests,
+                river,
+                valley_height,
+                slope_degrees,
+                concavity,
+                spur_strength,
+                spur_spacing,
+                sharpness,
+                skyline_relief,
+                warp,
+                blend,
+                seed_offset,
+            } => {
+                crate::land::ridges::apply_ridges_layer(
+                    grid,
+                    crests,
+                    river.as_ref(),
+                    *valley_height,
+                    *slope_degrees,
+                    *concavity,
+                    *spur_strength,
+                    *spur_spacing,
+                    *sharpness,
+                    *skyline_relief,
+                    *warp,
+                    *blend,
+                    layer_seed.wrapping_add(*seed_offset),
+                );
+            }
         }
     }
     if grid.has_skyline {

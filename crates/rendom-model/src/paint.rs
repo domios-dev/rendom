@@ -437,6 +437,7 @@ mod tests {
             pictures: Vec::new(),
             bounds: [[0.0, 0.0, 0.0], [1.1, 0.8, 0.0]],
             skeleton: None,
+            foliage: None,
             moments: Vec::new(),
             patterns: Vec::new(),
             ignored: Default::default(),

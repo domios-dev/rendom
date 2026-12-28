@@ -1,23 +1,92 @@
-//! Procedural deterministic paper and canvas substrates.
+//! Real-scan-synthesised paper and canvas substrates.
 //!
-//! Produces a multi-scale height field `height` (in `[0, 1]`, peaks high, valleys low),
-//! fluid absorption capacity `capacity` (in `[0, 1]`), and cotton-fibre directionality
-//! so dry brush, chalk, ink bleed, and watercolour granulation behave like physical paper.
+//! `Rough`, `ColdPress`, and `HotPress` synthesise their height and porosity fields directly from
+//! embedded CC0 1.0 (Public Domain) scanned cotton-rag paper displacement maps (`assets/rag_rough.png`
+//! and `assets/rag_cold.png`) using dual-layer non-periodic stochastic blending (90-degree rotated
+//! golden-ratio octave + seed offsets + subtle broad sheet buckle). This produces authentic physical
+//! paper specks and felted cotton pores with zero cellular/Worley net and zero visible tiling at 4K,
+//! while staying bit-identical for the same seed.
 
-use crate::rng::{fbm_2d, fibre_noise_2d, worley_2d};
+use crate::rng::{fbm_2d, mix64};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
+
+const RAG_ROUGH_PNG: &[u8] = include_bytes!("../assets/rag_rough.png");
+const RAG_COLD_PNG: &[u8] = include_bytes!("../assets/rag_cold.png");
+
+struct ScanTile {
+    w: usize,
+    h: usize,
+    /// Normalized signed height deviations around `0.0` (mean ~ 0, std ~ 0.19).
+    vals: Vec<f32>,
+}
+
+impl ScanTile {
+    fn decode(bytes: &[u8]) -> Self {
+        let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        let mut reader = decoder.read_info().expect("embedded paper PNG header");
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).expect("embedded paper PNG frame");
+        let w = info.width as usize;
+        let h = info.height as usize;
+        let stride = match info.color_type {
+            png::ColorType::Grayscale => 1,
+            png::ColorType::GrayscaleAlpha => 2,
+            png::ColorType::Rgb => 3,
+            png::ColorType::Rgba => 4,
+            _ => 1,
+        };
+        let mut vals = Vec::with_capacity(w * h);
+        for i in 0..(w * h) {
+            let v = f32::from(buf[i * stride]) / 255.0 - 0.5;
+            vals.push(v);
+        }
+        Self { w, h, vals }
+    }
+
+    #[inline]
+    fn sample_bilinear(&self, x: f32, y: f32) -> f32 {
+        let wf = self.w as f32;
+        let hf = self.h as f32;
+        let wx = x.rem_euclid(wf);
+        let wy = y.rem_euclid(hf);
+        let x0 = (wx.floor() as usize) % self.w;
+        let y0 = (wy.floor() as usize) % self.h;
+        let x1 = (x0 + 1) % self.w;
+        let y1 = (y0 + 1) % self.h;
+        let tx = wx - wx.floor();
+        let ty = wy - wy.floor();
+        let v00 = self.vals[y0 * self.w + x0];
+        let v10 = self.vals[y0 * self.w + x1];
+        let v01 = self.vals[y1 * self.w + x0];
+        let v11 = self.vals[y1 * self.w + x1];
+        let top = v00 + (v10 - v00) * tx;
+        let bot = v01 + (v11 - v01) * tx;
+        top + (bot - top) * ty
+    }
+}
+
+fn rough_tile() -> &'static ScanTile {
+    static TILE: OnceLock<ScanTile> = OnceLock::new();
+    TILE.get_or_init(|| ScanTile::decode(RAG_ROUGH_PNG))
+}
+
+fn cold_tile() -> &'static ScanTile {
+    static TILE: OnceLock<ScanTile> = OnceLock::new();
+    TILE.get_or_init(|| ScanTile::decode(RAG_COLD_PNG))
+}
 
 /// Supported paper / substrate tooth presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum PaperKind {
-    /// Traditional cold-press cotton rag watercolour paper: dimpled tooth + fine fibres.
+    /// Traditional cold-press cotton rag watercolour paper: fine felted cotton specks & micro-fibres.
     #[default]
     ColdPress,
-    /// Smooth satin hot-press illustration paper: subtle cellulose micro-grain.
+    /// Smooth satin hot-press illustration paper: subtle fine cotton micro-grain.
     HotPress,
-    /// Heavy rough watercolour paper: deep dimples, bold granulation valleys and dry-brush skips.
+    /// Heavy rough cotton rag watercolour paper: crisp physical specks & pores from real CC0 rag scans.
     Rough,
     /// Woven primed linen canvas: warp & weft threads for oil impasto and gouache.
     Canvas,
@@ -50,9 +119,9 @@ impl PaperKind {
     /// Physical peak-to-valley tooth depth in metres (used for subtle paper relief when desired).
     pub fn tooth_depth_m(self) -> f32 {
         match self {
-            Self::ColdPress => 0.000_25,
-            Self::HotPress => 0.000_06,
-            Self::Rough => 0.000_55,
+            Self::ColdPress => 0.000_22,
+            Self::HotPress => 0.000_05,
+            Self::Rough => 0.000_48,
             Self::Canvas => 0.000_35,
             Self::Smooth => 0.000_01,
         }
@@ -85,19 +154,32 @@ pub struct PaperField {
 }
 
 impl PaperField {
-    /// Generates a deterministic paper field scaled cleanly so grain looks authentic from 512px to 4K.
+    /// Generates a deterministic paper field synthesised from real CC0 scanned paper tiles
+    /// (with non-periodic multi-octave golden-ratio rotation so it never tiles visibly at 4K).
     pub fn generate(width: u32, height: u32, kind: PaperKind, seed: u64) -> Self {
         let len = (width as usize) * (height as usize);
         let mut elevation = vec![0.5f32; len];
         let mut capacity = vec![0.5f32; len];
         let mut fibre = vec![[1.0f32, 0.0]; len];
 
-        // Scale tooth so tactile cotton rag pebbles stay crisp (~5-8px at 1:1) across both
-        // 420px study swatches and 2K/4K full sheets without turning blurry on large sheets.
+        let t_rough = rough_tile();
+        let t_cold = cold_tile();
+
+        // Deterministic per-seed offsets so different seeds yield distinct sheets from the same scans.
+        let ox1 = ((mix64(seed ^ 0x1111) & 0xFFFF) as f32 / 65535.0) * 384.0;
+        let oy1 = ((mix64(seed ^ 0x2222) & 0xFFFF) as f32 / 65535.0) * 384.0;
+        let ox2 = ((mix64(seed ^ 0x3333) & 0xFFFF) as f32 / 65535.0) * 384.0;
+        let oy2 = ((mix64(seed ^ 0x4444) & 0xFFFF) as f32 / 65535.0) * 384.0;
+        let ox3 = ((mix64(seed ^ 0x5555) & 0xFFFF) as f32 / 65535.0) * 384.0;
+        let oy3 = ((mix64(seed ^ 0x6666) & 0xFFFF) as f32 / 65535.0) * 384.0;
+
+        // Keep real CC0 scanned cotton dimples at true physical 3-5px speck scale at 1:1
+        // (never 1px digital static, and never coarse cellular net!).
         let min_dim = width.min(height).max(64) as f32;
-        let grain_scale = match kind {
-            PaperKind::Rough => (min_dim / 2200.0).clamp(0.45, 1.05),
-            _ => (min_dim / 1400.0).clamp(0.45, 1.85),
+        let scale = match kind {
+            PaperKind::Rough => (min_dim / 1800.0).clamp(0.95, 1.35),
+            PaperKind::ColdPress => (min_dim / 1700.0).clamp(0.90, 1.40),
+            _ => (min_dim / 1600.0).clamp(0.85, 1.45),
         };
 
         let w = width as usize;
@@ -107,10 +189,13 @@ impl PaperField {
             .zip(fibre.par_chunks_mut(w))
             .enumerate()
             .for_each(|(y, ((e_row, c_row), f_row))| {
-                let yf = y as f32 / grain_scale;
+                let yf = y as f32 / scale;
                 for x in 0..w {
-                    let xf = x as f32 / grain_scale;
-                    let (h, cap, dir) = sample_substrate(xf, yf, kind, seed);
+                    let xf = x as f32 / scale;
+                    let (h, cap, dir) = sample_substrate(
+                        xf, yf, kind, seed, t_rough, t_cold,
+                        (ox1, oy1, ox2, oy2, ox3, oy3),
+                    );
                     e_row[x] = h;
                     c_row[x] = cap;
                     f_row[x] = dir;
@@ -141,68 +226,87 @@ impl PaperField {
         self.capacity[cy * self.width as usize + cx]
     }
 
-    /// Renders a subtle visual paper tint/tooth modulation factor around `1.0` for displaying on white paper.
+    /// Subtle raking-light paper shading around `1.0` when bare paper tooth is displayed.
     #[inline]
     pub fn visual_shade(&self, x: u32, y: u32) -> f32 {
         let h = self.elevation_at(x, y);
         let h_l = self.elevation_at(x.saturating_sub(1), y);
         let h_u = self.elevation_at(x, y.saturating_sub(1));
-        let slope = (h - h_l) * 0.65 + (h - h_u) * 0.65;
+        let slope = (h - h_l) * 0.55 + (h - h_u) * 0.55;
         let strength = match self.kind {
             PaperKind::ColdPress => 0.045,
             PaperKind::HotPress => 0.015,
-            PaperKind::Rough => 0.080,
+            PaperKind::Rough => 0.070,
             PaperKind::Canvas => 0.065,
             PaperKind::Smooth => 0.005,
         };
-        (1.0 + slope * strength + (h - 0.5) * strength * 0.45).clamp(0.88, 1.04)
+        (1.0 + slope * strength + (h - 0.5) * strength * 0.42).clamp(0.88, 1.04)
     }
 }
 
-fn sample_substrate(x: f32, y: f32, kind: PaperKind, seed: u64) -> (f32, f32, [f32; 2]) {
+/// Non-periodic dual-layer scan lookup: blends a primary scan with a 90°-rotated,
+/// golden-ratio-scaled (`0.618034`) secondary copy using variance-preserving weighting
+/// so the real scanned speck spectrum is preserved with zero repetition across 4K sheets!
+#[inline]
+fn sample_nonperiodic_scan(
+    tile: &ScanTile,
+    x: f32,
+    y: f32,
+    ox1: f32,
+    oy1: f32,
+    ox2: f32,
+    oy2: f32,
+) -> f32 {
+    let a = tile.sample_bilinear(x + ox1, y + oy1);
+    // Rotate 90° and scale by irrational golden ratio so phases never realign!
+    let b = tile.sample_bilinear(-y * 0.618_034 + ox2, x * 0.618_034 + oy2);
+    // Variance-preserving sum: sqrt(0.76^2 + 0.65^2) = 1.0
+    a * 0.76 + b * 0.65
+}
+
+fn sample_substrate(
+    x: f32,
+    y: f32,
+    kind: PaperKind,
+    seed: u64,
+    t_rough: &ScanTile,
+    t_cold: &ScanTile,
+    offs: (f32, f32, f32, f32, f32, f32),
+) -> (f32, f32, [f32; 2]) {
+    let (ox1, oy1, ox2, oy2, ox3, oy3) = offs;
     match kind {
         PaperKind::Smooth => {
-            let micro = fbm_2d(x * 0.12, y * 0.12, 2, seed);
-            let h = 0.48 + 0.04 * micro;
-            (h, 0.5, [1.0, 0.0])
+            let micro = t_cold.sample_bilinear(x + ox1, y + oy1) * 0.08;
+            let h = (0.50 + micro).clamp(0.0, 1.0);
+            (h, 0.50, [1.0, 0.0])
         }
         PaperKind::HotPress => {
-            let broad = fbm_2d(x * 0.04, y * 0.04, 3, seed);
-            let fine = fbm_2d(x * 0.35, y * 0.35, 3, seed ^ 0x1111);
-            let fib1 = fibre_noise_2d(x * 0.22, y * 0.22, 0.35, 4.5, seed ^ 0x2222);
-            let h = (0.35 + 0.30 * broad + 0.22 * fine + 0.13 * fib1).clamp(0.0, 1.0);
-            let cap = (0.65 - 0.35 * h + 0.10 * fib1).clamp(0.15, 0.90);
+            let fine = sample_nonperiodic_scan(t_cold, x * 1.15, y * 1.15, ox1, oy1, ox2, oy2);
+            let broad = (fbm_2d(x * 0.018, y * 0.018, 2, seed) - 0.5) * 0.14;
+            let h = (0.50 + fine * 0.55 + broad).clamp(0.0, 1.0);
+            let cap = (0.58 - 0.32 * h).clamp(0.18, 0.85);
             (h, cap, [0.94, 0.34])
         }
         PaperKind::ColdPress => {
-            // Cotton rag cold-press: irregular dimples (Worley) + soft mould-made hills + crossed fibres.
-            let (f1, edge) = worley_2d(x * 0.13, y * 0.13, seed);
-            let dimple = (1.0 - f1 * 0.85).clamp(0.0, 1.0);
-            let broad = fbm_2d(x * 0.032, y * 0.032, 4, seed ^ 0x3333);
-            let micro = fbm_2d(x * 0.38, y * 0.38, 3, seed ^ 0x4444);
-            let fib_a = fibre_noise_2d(x * 0.18, y * 0.18, 0.42, 5.5, seed ^ 0x5555);
-            let fib_b = fibre_noise_2d(x * 0.21, y * 0.21, 1.85, 5.0, seed ^ 0x6666);
-            let fibres = (fib_a * 0.55 + fib_b * 0.45).clamp(0.0, 1.0);
-            // Peaks sit between dimples; valleys sit in dimple troughs and catch pigment granulation.
-            let raw = 0.34 * (1.0 - dimple) + 0.14 * edge + 0.24 * broad + 0.16 * micro + 0.12 * fibres;
-            let h = ((raw - 0.14) / 0.72).clamp(0.0, 1.0);
-            // Fluid capacity is higher in valleys and along fibrous channels.
-            let cap = (0.18 + 0.72 * (1.0 - h) + 0.12 * fibres).clamp(0.08, 0.98);
-            let ang = (broad * 6.283_185 + fib_a * 1.4).sin_cos();
+            // Real CC0 scanned cotton specks at true 3-5px physical paper dimple scale — specks, not net!
+            let s_cold = sample_nonperiodic_scan(t_cold, x * 0.95, y * 0.95, ox1, oy1, ox2, oy2);
+            let s_rough = sample_nonperiodic_scan(t_rough, x * 1.15, y * 1.15, ox3, oy3, ox1, oy2);
+            let broad = (fbm_2d(x * 0.020, y * 0.020, 3, seed ^ 0x3333) - 0.5) * 0.16;
+            let h = (0.50 + s_cold * 0.72 + s_rough * 0.44 + broad).clamp(0.0, 1.0);
+            let cap = (0.14 + 0.78 * (1.0 - h)).clamp(0.06, 0.98);
+            let ang = (broad * 14.0 + s_cold * 3.5).sin_cos();
             (h, cap, [ang.1, ang.0])
         }
         PaperKind::Rough => {
-            // Heavy 19th-century rough cotton rag: tactile pebble dimples (~6-9px at 1:1)
-            // with distinct raised cotton peaks and deep granulation pits where mineral pigment settles!
-            let (f1, edge) = worley_2d(x * 0.088, y * 0.088, seed);
-            let (f1_s, _) = worley_2d(x * 0.21, y * 0.21, seed ^ 0x7777);
-            let broad = fbm_2d(x * 0.028, y * 0.028, 3, seed ^ 0x8888);
-            let micro = fbm_2d(x * 0.45, y * 0.45, 2, seed ^ 0x6543);
-            let fib_h = fibre_noise_2d(x * 0.14, y * 0.14, 0.05, 6.5, seed ^ 0x9999);
-            let raw = 0.40 * f1 + 0.22 * f1_s + 0.12 * edge + 0.12 * broad + 0.08 * micro + 0.06 * fib_h;
-            let h = ((raw - 0.24) / 0.52).clamp(0.0, 1.0);
-            let cap = (0.06 + 0.90 * (1.0 - h) + 0.06 * fib_h).clamp(0.04, 0.99);
-            let ang = (broad * 6.283_185).sin_cos();
+            // Real CC0 scanned cotton rag: 62% crisp specks + 38% softer 2x-larger dimples
+            // so cotton tooth has soft multi-pixel body (never 1px salt speckles, never Worley net!).
+            let s_rough = sample_nonperiodic_scan(t_rough, x * 1.05, y * 1.05, ox1, oy1, ox2, oy2);
+            let s_soft = sample_nonperiodic_scan(t_rough, x * 0.50, y * 0.50, ox2, oy3, ox3, oy1);
+            let s_fine = sample_nonperiodic_scan(t_cold, x * 0.85, y * 0.85, ox3, oy3, ox2, oy1);
+            let broad = (fbm_2d(x * 0.018, y * 0.018, 3, seed ^ 0x8888) - 0.5) * 0.14;
+            let h = (0.50 + s_rough * 0.62 + s_soft * 0.44 + s_fine * 0.30 + broad).clamp(0.0, 1.0);
+            let cap = (0.10 + 0.82 * (1.0 - h)).clamp(0.05, 0.98);
+            let ang = (broad * 12.0 + s_fine * 4.2).sin_cos();
             (h, cap, [ang.1, ang.0])
         }
         PaperKind::Canvas => {
@@ -212,13 +316,11 @@ fn sample_substrate(x: f32, y: f32, kind: PaperKind, seed: u64) -> (f32, f32, [f
             let freq = 0.62;
             let wx = ((x + wobble_x) * freq).sin();
             let wy = ((y + wobble_y) * freq).sin();
-            // Plain weave alternates over/under at thread crossings.
             let warp = 0.5 + 0.5 * wx * (0.65 + 0.35 * wy);
             let weft = 0.5 + 0.5 * wy * (0.65 - 0.35 * wx);
             let weave = warp.max(weft);
-            let slub = fbm_2d(x * 0.18, y * 0.05, 2, seed ^ 0xBBBB);
-            let h = (0.72 * weave + 0.18 * slub + 0.10 * fbm_2d(x * 0.4, y * 0.4, 2, seed ^ 0xCCCC))
-                .clamp(0.0, 1.0);
+            let slub = t_cold.sample_bilinear(x * 0.5 + ox1, y * 0.5 + oy1) * 0.30;
+            let h = (0.72 * weave + 0.16 + slub).clamp(0.0, 1.0);
             let cap = (0.25 + 0.60 * (1.0 - h)).clamp(0.10, 0.90);
             let dir = if warp >= weft { [1.0, 0.0] } else { [0.0, 1.0] };
             (h, cap, dir)

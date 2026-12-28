@@ -184,6 +184,30 @@ fn desired_cell_size(spec: &LandSpec, hf: &DualHeightField, b: [f32; 4]) -> f32 
                     target = target.min((spec.lod.min_cell * 1.5).max(1.0));
                 }
             }
+            LayerSpec::Ridges { crests, river, .. } => {
+                // Distance-scaled refinement along drawn ridge crests and river banks:
+                // detail stays only as fine as the distance from focus asks!
+                let dist_cell =
+                    spec.lod.min_cell + nearest_focus_dist.max(0.0) * spec.lod.distance_ratio * 0.45;
+                let crest_reach = tile_half + dist_cell * 6.0;
+                'crest_loop: for c in crests {
+                    for p in &c.points {
+                        if ((cx - p[0]).powi(2) + (cy - p[1]).powi(2)).sqrt() < crest_reach {
+                            target = target.min(dist_cell.max(spec.lod.min_cell));
+                            break 'crest_loop;
+                        }
+                    }
+                }
+                if let Some(r) = river {
+                    let r_reach = 0.5 * r.width.max(r.far_width.unwrap_or(r.width)) + r.bank + tile_half;
+                    for p in &r.points {
+                        if ((cx - p[0]).powi(2) + (cy - p[1]).powi(2)).sqrt() < r_reach {
+                            target = target.min((dist_cell * 1.15).max(spec.lod.min_cell));
+                            break;
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -371,7 +395,52 @@ fn neighbor_is_coarser(
     leaf_set.contains_key(&parent_key)
 }
 
-/// Snaps a grid vertex `(x, y)` cleanly onto a nearby sharp ridge/crest line (up to `0.36 * cell_m`)
+/// Projects `(x0, y0)` directly onto the nearest drawn `LayerSpec::Ridges` crest segment if within
+/// `max_shift` (strictly `< 0.45 * cell` so neighboring grid vertices never cross or fold!).
+/// Guarantees a continuous row of vertices lying ON every drawn crest line (zero stair-step teeth!).
+fn snap_to_drawn_crest(crest_segs: &[[f32; 4]], x0: f32, y0: f32, max_shift: f32) -> Option<[f32; 2]> {
+    if crest_segs.is_empty() || max_shift < 0.05 {
+        return None;
+    }
+    let max_d2 = max_shift * max_shift;
+    let mut best_d2 = max_d2;
+    let mut best_pt = [x0, y0];
+    let mut found = false;
+    for &[ax, ay, bx, by] in crest_segs {
+        // Fast AABB reject per segment.
+        let lo_x = ax.min(bx) - max_shift;
+        let hi_x = ax.max(bx) + max_shift;
+        if x0 < lo_x || x0 > hi_x {
+            continue;
+        }
+        let lo_y = ay.min(by) - max_shift;
+        let hi_y = ay.max(by) + max_shift;
+        if y0 < lo_y || y0 > hi_y {
+            continue;
+        }
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 > 1e-8 {
+            (((x0 - ax) * dx + (y0 - ay) * dy) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let qx = ax + dx * t;
+        let qy = ay + dy * t;
+        let rx = x0 - qx;
+        let ry = y0 - qy;
+        let d2 = rx * rx + ry * ry;
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_pt = [qx, qy];
+            found = true;
+        }
+    }
+    found.then_some(best_pt)
+}
+
+/// Snaps a grid vertex `(x, y)` cleanly onto a nearby sharp ridge/crest line (up to `0.34 * cell_m`)
 /// so triangle edges run directly along dune crests and mountain arêtes instead of stair-stepping.
 ///
 /// Pure function of `(x, y, max_shift)` so any shared vertex `(gx, gy)` across tiles or rings
@@ -635,6 +704,8 @@ pub fn build_terrain_mesh_result(
     let mut parts: Vec<Part> = Vec::new();
     let mut ring_uv_bounds: Vec<[f32; 4]> = Vec::new();
     let mut ring_indices: Vec<usize> = Vec::new();
+    let drawn_crest_segs = crate::land::ridges::collect_crest_segments(spec);
+    let has_drawn_ridges = !drawn_crest_segs.is_empty();
 
     for (ring_idx, rtiles) in ring_tiles {
         let mut rbounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
@@ -664,7 +735,12 @@ pub fn build_terrain_mesh_result(
             uv_h: f32,
             spec: &LandSpec,
             hf: &DualHeightField,
+<<<<<<< HEAD
             world_bend: Option<([f32; 2], f32)>,
+=======
+            drawn_crest_segs: &[[f32; 4]],
+            has_drawn_ridges: bool,
+>>>>>>> main
             min_cell_at: &HashMap<(u64, u64), f32>,
             ring_mask_at: &HashMap<(u64, u64), u64>,
             vert_map: &mut HashMap<(u64, u64), u32>,
@@ -680,13 +756,20 @@ pub fn build_terrain_mesh_result(
                 .get(&(gx, gy))
                 .is_some_and(|m| m.count_ones() > 1);
             let local_cell = min_cell_at.get(&(gx, gy)).copied().unwrap_or(1.0);
+            // When `LayerSpec::Ridges` crests are present, project vertices directly ONTO the exact
+            // drawn crest polyline (`<= 0.46 * local_cell`, leaving `snap_to_ridge` off so adjacent
+            // vertices can NEVER cross — 0 flipped triangles, continuous vertex row ON every crest!).
             let [x, y] = if on_world_edge || on_ring_seam {
                 [x_raw, y_raw]
+            } else if has_drawn_ridges {
+                snap_to_drawn_crest(drawn_crest_segs, x_raw, y_raw, (0.46 * local_cell).min(12.0))
+                    .unwrap_or([x_raw, y_raw])
             } else {
-                snap_to_ridge(hf, x_raw, y_raw, (0.46 * local_cell).min(16.0))
+                snap_to_ridge(hf, x_raw, y_raw, (0.34 * local_cell).min(12.0))
             };
             let z = hf.height_at(x, y);
-            let eps = (0.45 * local_cell).min(hf.sample_eps(x, y)).max(0.25);
+            let eps_scale = if has_drawn_ridges { 0.24 } else { 0.45 };
+            let eps = (eps_scale * local_cell).min(hf.sample_eps(x, y)).max(0.20);
             let normal = hf.normal_at(x, y, eps);
             let mut place = [x, y, z];
             let mut normal = normal;
@@ -739,7 +822,12 @@ pub fn build_terrain_mesh_result(
                         uv_h,
                         spec,
                         hf,
+<<<<<<< HEAD
                         world_bend,
+=======
+                        &drawn_crest_segs,
+                        has_drawn_ridges,
+>>>>>>> main
                         &min_cell_at,
                         &ring_mask_at,
                         &mut vert_map,

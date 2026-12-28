@@ -1795,6 +1795,23 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
             let out = run_rendom(&words.split(' ').collect::<Vec<_>>(), Some(film.path()));
             assert_eq!(out.code, 0, "{}", out.stdout);
         }
+        if name == "shot paint auto" {
+            // Seed a tiny rendered look frame so the help example runs end-to-end without GPU.
+            let mut rgba = vec![0u8; 64 * 48 * 4];
+            for y in 0..48usize {
+                for x in 0..64usize {
+                    let p = (y * 64 + x) * 4;
+                    if y < 20 {
+                        rgba[p..p + 4].copy_from_slice(&[190, 210, 232, 255]);
+                    } else if x < 42 {
+                        rgba[p..p + 4].copy_from_slice(&[218, 134, 82, 255]);
+                    } else {
+                        rgba[p..p + 4].copy_from_slice(&[92, 62, 48, 255]);
+                    }
+                }
+            }
+            rendom_brush::write_rgba_png(&film.path().join("look.png"), 64, 48, &rgba).unwrap();
+        }
         let out = run_rendom(&arg_refs, Some(film.path()));
         if out.code != 0 {
             failed.push(format!("`{line}`: {}", out.stdout));

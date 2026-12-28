@@ -2638,6 +2638,7 @@ mod tests {
             moments: Vec::new(),
             patterns: Vec::new(),
             skeleton: None,
+            foliage: None,
             ignored: Vec::new(),
         };
         let h = MeshletHierarchy::build(&empty, MeshletConfig::default());
@@ -2708,6 +2709,7 @@ mod tests {
             moments: Vec::new(),
             patterns: Vec::new(),
             skeleton: None,
+            foliage: None,
             ignored: Vec::new(),
         };
         let h_multi = MeshletHierarchy::build(&two_part, MeshletConfig::default());

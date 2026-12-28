@@ -12,6 +12,12 @@ struct CutMesh
     uint first_uv;           // of its corners
     uint first_part;
     uint parts;
+    uint voxel_dot;          // byte offset into cut_dots of prefiltered 3D voxel density grid (0xffffffff if none)
+    uint3 voxel_dims;
+    float3 voxel_min;        // voxel grid bounds in normalized [-1, 1]^3 mesh_corners space
+    uint _pad0;
+    float3 voxel_max;
+    uint _pad1;
 };
 
 struct CutPart
@@ -75,22 +81,11 @@ float cutBilinear(CutPart p, uint level, float2 at)
     return lerp(top, foot, f.y);
 }
 
-// Floor on coarse mip resolution (MIN_CUT_MIP_SIDE = 16 texels, matching `dots_of` in meshes.rs)
-// so minified leaf/grass cards retain their silhouette and transparent corners stay empty rather
-// than smearing into boxes.
-static const uint MIN_CUT_MIP_SIDE = 16u;
-
+// Single source of truth for the 16-dot coarse mip floor lives in `rendom-geometry::meshes::dots_of`;
+// `p.levels` already stops at >= 16 dots across so raster and ray paths cut identically.
 uint cutMaxLevel(CutPart p)
 {
-    if (p.levels < 2u) return 0u;
-    uint max_lvl = 0u;
-    for (uint i = 1u; i < p.levels; i++)
-    {
-        uint2 s = max(p.size >> i, 1u);
-        if (min(s.x, s.y) < MIN_CUT_MIP_SIDE) break;
-        max_lvl = i;
-    }
-    return max_lvl;
+    return p.levels > 1u ? (p.levels - 1u) : 0u;
 }
 
 CutPart cutFindPart(CutMesh c, uint mesh_tri)
@@ -165,6 +160,23 @@ bool cutThereRay(uint inst_id, uint prim_idx, uint geom_idx, float2 shares,
     }
     uint lvl = min(uint(ceil(level)), max_lvl);
     float share = cutBilinear(p, lvl, at);
+    // Cross-fade into prefiltered 3D voxel density before a foliage card falls below ~16 dots across.
+    if (c.voxel_dot != 0xffffffffu)
+    {
+        float card_dots = float(min(p.size.x, p.size.y)) * exp2(-level);
+        if (card_dots < 18.0)
+        {
+            float3 c0 = cut_corners[m.first_corner + corners.x];
+            float3 c1 = cut_corners[m.first_corner + corners.y];
+            float3 c2 = cut_corners[m.first_corner + corners.z];
+            float3 p_norm = c0 * (1.0 - shares.x - shares.y) + c1 * shares.x + c2 * shares.y;
+            float3 u = saturate((p_norm - c.voxel_min) / max(c.voxel_max - c.voxel_min, float3(1e-5)));
+            uint3 cell = min(uint3(floor(u * float3(c.voxel_dims))), c.voxel_dims - 1u);
+            uint vdot = c.voxel_dot + (cell.z * c.voxel_dims.y + cell.y) * c.voxel_dims.x + cell.x;
+            float vcov = float((cut_dots[vdot >> 2u] >> (8u * (vdot & 3u))) & 255u) * (1.0 / 255.0);
+            share = lerp(share, vcov, smoothstep(18.0, 14.0, card_dots));
+        }
+    }
     if (share <= 0.04) return false;
     if (share >= 0.96) return true;
     return share > cutHash(ray_from, ray_way, row, tri);

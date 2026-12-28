@@ -52,7 +52,7 @@ const ERRORS: &[ErrorDoc] = &[
 pub const COMMANDS: &[Command] = &[Command {
     path: &["model", "land"],
     topic: "land",
-    summary: "Build a crack-free adaptive landscape GLB, maps, masks and scatter tables from a *.land.json file or directly from an elevation picture.",
+    summary: "Build a landscape, its maps, masks and scatter tables from a *.land.json file or an elevation picture.",
     usage: "rendom model land [SPEC.land.json] [--from-heightmap PNG] [--layers LIST] [--gravity SPEC] [--skyline PTS] [--leading-line PTS] [--focus SPEC] [--sun AZ,EL] [--size W,H] [--relief M] [--min-height M] [--camera X,Y] [--target X,Y] [--preset NAME] [--flatten X,Y,W,D] --out OUT.glb [--maps DIR] [--scatter DIR] [--mask-size N] [--seed N] [--no-gpu]",
     args: &[
         Arg {

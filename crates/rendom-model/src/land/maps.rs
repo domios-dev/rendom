@@ -64,54 +64,80 @@ fn horizon_ao(hf: &DualHeightField, x: f32, y: f32, z0: f32, step_m: f32) -> f32
     (vis_sum / 8.0).clamp(0.0, 1.0)
 }
 
-/// Two-scale wind-aligned sinuous ripple normal perturbation (in world `[gx, gy]` slope units).
-/// Combines medium-scale desert megaripples (`2.8 * wavelength`, readable 15-150 m out in both
-/// `fast` and `final`) with crisp close-up ripples (`wavelength`), auto-attenuated near Nyquist
-/// (`texel_m`) and fading cleanly to zero on avalanche slip faces (`> 26 deg`).
+/// Realistic 8-15 cm aeolian wind ripples (in world `[gx, gy]` slope units):
+/// - Forks and merges organically (Y-junction bifurcations from two slightly angled warped wave trains)
+/// - Turns smoothly with the local dune slope (cross-slope wind deflection)
+/// - Vanishes cleanly on avalanche slip faces (`> 18..24 deg`) and shaded lee hollows
+/// - Fades smoothly toward the outer boundary of tight foreground rings (`ring_fade`) so ripples
+///   read crisply within ~30 m and dissolve into silky fine sand grain beyond (never corduroy stripes!).
+#[allow(clippy::too_many_arguments)]
 fn sand_ripple_grad(
     x: f32,
     y: f32,
     wind_dir: [f32; 2],
+    gx_base: f32,
+    gy_base: f32,
     wavelength: f32,
     strength: f32,
     slope_deg: f32,
     wind_mask: f32,
     texel_m: f32,
+    ring_fade: f32,
     seed: u32,
 ) -> [f32; 2] {
-    if wavelength <= 0.02 || strength <= 1e-4 {
+    if wavelength <= 0.02 || strength <= 1e-4 || ring_fade <= 1e-3 {
         return [0.0, 0.0];
     }
-    // Real wind ripples vanish on avalanche slip faces (> 26 deg) and sheltered lee troughs.
-    let slip_fade = 1.0 - smoothstep(18.0, 28.0, slope_deg);
-    let lee_fade = smoothstep(0.18, 0.50, wind_mask);
-    let mask = slip_fade * lee_fade;
+    // Auto-fade cleanly before Nyquist aliasing so distant rings never turn into wide corduroy stripes.
+    let nyq = smoothstep(texel_m * 1.9, texel_m * 3.8, wavelength);
+    if nyq <= 1e-3 {
+        return [0.0, 0.0];
+    }
+    // Real wind ripples vanish cleanly on glassy avalanche slip faces (> 18..24 deg) and lee hollows.
+    let slip_fade = 1.0 - smoothstep(16.5, 23.5, slope_deg);
+    let lee_fade = smoothstep(0.12, 0.45, wind_mask);
+    let mask = slip_fade * lee_fade * nyq * ring_fade;
     if mask <= 1e-3 {
         return [0.0, 0.0];
     }
-    let u = x * wind_dir[0] + y * wind_dir[1];
-    let v = -x * wind_dir[1] + y * wind_dir[0];
 
-    let mut du = 0.0f32;
-    // 1. Medium-scale wind megaripples (~2.8x wavelength): crisp across 15-180 m without Nyquist washout.
-    let mega_wl = wavelength * 2.8;
-    let nyq_mega = smoothstep(texel_m * 2.2, texel_m * 4.5, mega_wl);
-    if nyq_mega > 0.01 {
-        let wav = perlin2(u / (mega_wl * 6.5), v / (mega_wl * 5.0), seed + 863) * 0.95
-            + perlin2(u / (mega_wl * 18.0), v / (mega_wl * 14.0), seed + 877) * 1.5;
-        let ph = (u / mega_wl) * std::f32::consts::TAU + wav;
-        du += (ph.cos() + 0.36 * (2.0 * ph).cos()) * 0.34 * nyq_mega;
-    }
-    // 2. Fine wind ripples at exact `wavelength` for near-camera grain.
-    let nyq_fine = smoothstep(texel_m * 2.2, texel_m * 4.5, wavelength);
-    if nyq_fine > 0.01 {
-        let wav = perlin2(u / (wavelength * 7.5), v / (wavelength * 6.0), seed + 881) * 0.85
-            + perlin2(u / (wavelength * 22.0), v / (wavelength * 18.0), seed + 911) * 1.4;
-        let ph = (u / wavelength) * std::f32::consts::TAU + wav;
-        du += (ph.cos() + 0.32 * (2.0 * ph).cos()) * 0.42 * nyq_fine;
-    }
-    du *= strength * mask;
-    [du * wind_dir[0], du * wind_dir[1]]
+    // Turn ripples gracefully with the dune slope (deflect wind slightly along contour / up-slope curve).
+    let g_len = (gx_base * gx_base + gy_base * gy_base).sqrt();
+    let dir = if g_len > 0.03 {
+        let mut sx = gx_base / g_len;
+        let mut sy = gy_base / g_len;
+        if sx * wind_dir[0] + sy * wind_dir[1] < 0.0 {
+            sx = -sx;
+            sy = -sy;
+        }
+        let deflect = 0.28 * smoothstep(2.0, 15.0, slope_deg);
+        let dx = wind_dir[0] * (1.0 - deflect) + sx * deflect;
+        let dy = wind_dir[1] * (1.0 - deflect) + sy * deflect;
+        let dl = (dx * dx + dy * dy).sqrt().max(1e-5);
+        [dx / dl, dy / dl]
+    } else {
+        wind_dir
+    };
+
+    let u = x * dir[0] + y * dir[1];
+    let v = -x * dir[1] + y * dir[0];
+
+    // One single domain-warped wave family across the wind (long continuous sinuous lines that
+    // naturally curve & fork via smooth phase drift, NEVER a crossed diamond waffle grid!).
+    let warp = perlin2(u / (wavelength * 9.5), v / (wavelength * 18.0), seed + 881) * 2.4
+        + perlin2(u / (wavelength * 28.0), v / (wavelength * 42.0), seed + 911) * 3.6;
+    let ph = (u / wavelength) * std::f32::consts::TAU + warp;
+    // Asymmetric aeolian ripple profile (gentle windward rise, crisp mini-lee facet)
+    let wave = ph.cos() + 0.35 * (2.0 * ph - 0.5).cos();
+    let patch_amp = 0.35
+        + 0.65
+            * smoothstep(
+                -0.45,
+                0.65,
+                perlin2(u / (wavelength * 28.0), v / (wavelength * 36.0), seed + 937),
+            );
+    let du = wave * 0.34 * patch_amp * strength * mask;
+    [du * dir[0], du * dir[1]]
 }
 
 /// Baked per-ring pictures & glTF material ready to attach to a [`rendom_mesh::Mesh`].
@@ -245,16 +271,31 @@ pub fn bake_ring_textures(
                 let slope_deg = n_macro[2].clamp(0.0, 1.0).acos().to_degrees();
                 let [slope_m, height_m, wet_m, wind_m] = hf.masks_at(x, y, eps);
 
-                // Micro-detail normal perturbation (sand ripples or fine rock strata grain).
+                // Smooth radial fade toward the outer edge of tight foreground rings (so ripples
+                // dissolve invisibly into silky sand grain around ~30 m with zero ring seam!).
+                let ring_cx = 0.5 * (uv_bounds[0] + uv_bounds[2]);
+                let ring_cy = 0.5 * (uv_bounds[1] + uv_bounds[3]);
+                let ring_r = 0.5 * bw.min(bh).max(1e-3);
+                let dist_norm = ((x - ring_cx).hypot(y - ring_cy)) / ring_r;
+                let ring_fade = if ring.radius <= 80.0 {
+                    1.0 - smoothstep(0.58, 0.96, dist_norm)
+                } else {
+                    1.0
+                };
+
+                // Micro-detail normal perturbation (forking slope-turning sand ripples or fine grain).
                 let [rgx, rgy] = sand_ripple_grad(
                     x,
                     y,
                     hf.wind_dir,
+                    gx_base,
+                    gy_base,
                     ripple_wl,
                     ripple_str,
                     slope_deg,
                     wind_m,
                     texel_m,
+                    ring_fade,
                     spec.seed,
                 );
                 let grain_scale = (texel_m * 6.0).max(0.8);
