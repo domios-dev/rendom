@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 
 const SHOWN_BYTES: u64 = 56;
 const SHAFT_COLUMN_BYTES: u64 = 32;
-const BOUNCE_SAMPLE_BYTES: u64 = 24;
+const BOUNCE_SAMPLE_BYTES: u64 = 48;
 const EDGE_STRIDE: u32 = 512;
 const KIND_MESH: u32 = 1;
 const DEFAULT_MAX_PIXEL_ERROR: f32 = 0.5;
@@ -144,6 +144,7 @@ struct FastShadeParams {
     shaft_grid: u32,
     has_unlit: u32,
     surface_bounce: u32,
+    indirect: u32,
 }
 
 #[repr(C)]
@@ -264,7 +265,8 @@ pub(crate) struct Fast<'a> {
     shaft_grid: Option<[Kernel; 2]>,
     cold_columns: Option<[Kernel; 2]>,
     water_reflection: bool,
-    surface_bounce: Option<[Kernel; 3]>,
+    bounce_tints: Option<Kernel>,
+    bounce_columns: [Kernel; 2],
     composite: Kernel,
     points: Option<FastPoints>,
     finish_u8: Kernel,
@@ -521,16 +523,17 @@ impl<'a> Fast<'a> {
             batch.push(with_library(
                 shaders.engine("fast/bounce_tints.slang").define("BUILD_BOUNCE_TINTS", 1),
             ));
-            let bounce = shaders.engine("fast/bounce_columns.slang");
-            let sources = look.fast_shade_sources(
-                bounce.clone()
-                    .define("MESHES", u32::from(has_meshes))
-                    .define("TRACE_SURFACE_BOUNCE", 1)
-                    .define("BOUNCE_FILTER", 0),
-            )?;
-            batch.push(sources[0].clone());
-            batch.push(with_library(bounce.define("BOUNCE_FILTER", 1)));
         }
+        let bounce = shaders
+            .engine("fast/bounce_columns.slang")
+            .define("TRACE_SURFACE_BOUNCE", u32::from(surface_bounce));
+        let sources = look.fast_shade_sources(
+            bounce.clone()
+                .define("MESHES", u32::from(has_meshes))
+                .define("BOUNCE_FILTER", 0),
+        )?;
+        batch.push(sources[0].clone());
+        batch.push(with_library(bounce.define("BOUNCE_FILTER", 1)));
         for spec in &surf_specs {
             batch.push(spec.primary.clone());
             batch.push(spec.edge.clone());
@@ -555,13 +558,11 @@ impl<'a> Fast<'a> {
                 compiled.next().expect("fast cold march"),
             ]
         });
-        let surface_bounce = surface_bounce.then(|| {
-            [
-                compiled.next().expect("fast bounce tints"),
-                compiled.next().expect("fast bounce columns"),
-                compiled.next().expect("fast bounce filter"),
-            ]
-        });
+        let bounce_tints = surface_bounce.then(|| compiled.next().expect("fast bounce tints"));
+        let bounce_columns = [
+            compiled.next().expect("fast bounce columns"),
+            compiled.next().expect("fast bounce filter"),
+        ];
         let mut surfaces = Vec::with_capacity(surf_specs.len());
         for spec in surf_specs {
             surfaces.push(FastSurfacePass {
@@ -613,7 +614,8 @@ impl<'a> Fast<'a> {
             shaft_grid,
             cold_columns,
             water_reflection,
-            surface_bounce,
+            bounce_tints,
+            bounce_columns,
             composite,
             points,
             finish_u8,
@@ -1409,7 +1411,7 @@ impl<'a> Fast<'a> {
         let key_shafts = self.shaft_grid.as_ref().filter(|_| {
             stage.key_shafts && (raster.has_landed || raster.has_flying || raster.plane_count > 0)
         });
-        let surface_bounce = self.surface_bounce.as_ref().filter(|_| {
+        let surface_bounce = self.bounce_tints.as_ref().filter(|_| {
             stage.bounce_objects > 0
                 && (raster.has_landed || raster.has_flying || raster.plane_count > 0)
         });
@@ -1424,6 +1426,7 @@ impl<'a> Fast<'a> {
             shaft_grid: u32::from(key_shafts.is_some()),
             has_unlit: u32::from(has_unlit),
             surface_bounce: u32::from(surface_bounce.is_some()),
+            indirect: u32::from(stage.indirect),
         };
         let shaft_columns = if let Some([march, filter]) = key_shafts {
             let size = size.map(|n| n.div_ceil(4));
@@ -1479,7 +1482,7 @@ impl<'a> Fast<'a> {
             hits
         };
         let reflection_view = (hits, shown);
-        let bounce_columns = if let Some([collect, trace, filter]) = surface_bounce {
+        let tints = if let Some(collect) = surface_bounce {
             let tints = passes.temp_buffer("bounce tints", 32 * u64::from(stage.bounce_objects));
             passes.fill(tints, 0);
             Bind::new(&mut passes, "fast bounce tints", collect)
@@ -1489,11 +1492,17 @@ impl<'a> Fast<'a> {
                 .read("names", stage.named)
                 .update("bounce_tints", tints)
                 .threads(size.map(|n| n.div_ceil(16)));
+            tints
+        } else {
+            stage.named
+        };
+        let bounce_columns = if stage.indirect {
+            let [trace, filter] = &self.bounce_columns;
             let grid = size.map(|n| n.div_ceil(4));
             let bytes = u64::from(grid[0]) * u64::from(grid[1]) * BOUNCE_SAMPLE_BYTES;
             let sampled = passes.temp_buffer("bounce samples", bytes);
             let filtered = passes.temp_buffer("filtered bounce", bytes);
-            Bind::new(&mut passes, "fast bounce trace", trace)
+            let mut trace = Bind::new(&mut passes, "fast bounce trace", trace)
                 .constants("frame", &stage.frame)
                 .constants("sparams", &sparams_primary)
                 .fog_wind(stage.fog_wind)
@@ -1508,11 +1517,16 @@ impl<'a> Fast<'a> {
                 .read("bounce_tints", tints)
                 .read("refl_view_hits", hits)
                 .read("refl_view_surfaces", shown)
-                .reflection_geometry(&raster, &stage, has_unlit)
+                .reflection_geometry(&raster, &stage, has_unlit);
+            if let Some([faces, _]) = mesh_faces {
+                trace = trace.read("face_normals", faces);
+            }
+            trace
                 .write("bounce_out", sampled)
                 .threads(grid);
             Bind::new(&mut passes, "fast bounce filter", filter)
                 .constants("frame", &stage.frame)
+                .read("hits", hits)
                 .read("bounce_in", sampled)
                 .write("bounce_out", filtered)
                 .threads(grid);

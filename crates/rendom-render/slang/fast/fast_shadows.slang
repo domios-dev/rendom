@@ -20,6 +20,7 @@ struct FastShadeParams
     uint shaft_grid;
     uint has_unlit;
     uint surface_bounce;
+    uint indirect;
 };
 ConstantBuffer<FastShadeParams> sparams;
 
@@ -35,22 +36,22 @@ bool anyAccelHit(RaytracingAccelerationStructure accel, float3 origin, float3 di
     return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
 }
 
+float planeHitDistance(PlaneRest p, float3 origin, float3 dir, float tmax)
+{
+    if ((p.seen & 4u) == 0u) return tmax;
+    float3 from = rotateBack(p.turn, origin - p.middle);
+    float3 way = rotateBack(p.turn, dir);
+    if (abs(way.z) < 1e-8) return tmax;
+    float t = (0.5 * p.size.z - from.z) / way.z;
+    if (t <= 0.0 || t >= tmax) return tmax;
+    float2 place = from.xy + t * way.xy;
+    return all(abs(place) <= 0.5 * p.size.xy) ? t : tmax;
+}
+
 bool anyPlaneHit(float3 origin, float3 dir, float tmax)
 {
-    for (uint i = 0; i < sparams.planes; i++)
-    {
-        PlaneRest p = planes[i];
-        if ((p.seen & 4u) == 0u) continue;
-        float3 from = rotateBack(p.turn, origin - p.middle);
-        float3 way = rotateBack(p.turn, dir);
-        if (abs(way.z) < 1e-8) continue;
-        float t = (0.5 * p.size.z - from.z) / way.z;
-        if (t > 0.0 && t < tmax)
-        {
-            float2 place = from.xy + way.xy * t;
-            if (all(abs(place) <= 0.5 * p.size.xy)) return true;
-        }
-    }
+    for (uint i = 0u; i < sparams.planes; i++)
+        if (planeHitDistance(planes[i], origin, dir, tmax) < tmax) return true;
     return false;
 }
 
