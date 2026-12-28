@@ -35,12 +35,12 @@ struct WaterReflectionHit
     float3 normal;
 };
 
-void reflect_accel(RaytracingAccelerationStructure accel, RayDesc ray, bool at_rest,
+void reflect_accel(RaytracingAccelerationStructure accel, RayDesc ray, bool at_rest, uint mask,
                    inout WaterReflectionHit hit)
 {
     ray.TMax = hit.distance;
     RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
-    q.TraceRayInline(accel, RAY_FLAG_NONE, MIRROR_MASK, ray);
+    q.TraceRayInline(accel, RAY_FLAG_NONE, mask, ray);
     q.Proceed();
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return;
     uint row = q.CommittedInstanceID();
@@ -103,16 +103,16 @@ void reflect_accel(RaytracingAccelerationStructure accel, RayDesc ray, bool at_r
     hit.normal = rotate(turn, normal);
 }
 
-WaterReflectionHit reflect_scene(RayDesc ray)
+WaterReflectionHit reflect_scene(RayDesc ray, uint mask)
 {
     WaterReflectionHit hit = {ray.TMax, 0u, 0u, float3(1.0), float3(0.0, 0.0, 1.0)};
-    if (sparams.has_landed != 0u) reflect_accel(landed, ray, true, hit);
-    if (sparams.has_flying != 0u) reflect_accel(flying, ray, false, hit);
-    if (sparams.has_unlit != 0u) reflect_accel(refl_unlit, ray, false, hit);
+    if (sparams.has_landed != 0u) reflect_accel(landed, ray, true, mask, hit);
+    if (sparams.has_flying != 0u) reflect_accel(flying, ray, false, mask, hit);
+    if (mask == MIRROR_MASK && sparams.has_unlit != 0u) reflect_accel(refl_unlit, ray, false, mask, hit);
     for (uint i = 0u; i < sparams.planes; i++)
     {
         PlaneRest plane = planes[i];
-        if ((plane.seen & 2u) == 0u) continue;
+        if ((plane.seen & mask & 15u) == 0u) continue;
         float3 origin = rotateBack(plane.turn, ray.Origin - plane.middle);
         float3 way = rotateBack(plane.turn, ray.Direction);
         if (abs(way.z) < 1e-8) continue;
@@ -231,7 +231,7 @@ float3 water_reflection(LookStage st, Ray camera, Hit water_hit, Skin water_skin
     if (dot(water_hit.normal, way) <= 0.0) return float3(0.0);
     float3 from = off_surface(water_hit, 0.0, way);
     RayDesc ray = {from, 0.0, way, FARTHEST};
-    WaterReflectionHit hit = reflect_scene(ray);
+    WaterReflectionHit hit = reflect_scene(ray, MIRROR_MASK);
     float sky_share = smoothstep(0.06, 0.43, water_skin.roughness);
     float3 sky = sky_light(st.sky, way) + moon_glow(st.moon, way) + (1.0 - sky_share) * moon_disc(st.moon, way);
     float footprint = frame.pixel * (water_hit.distance + hit.distance)
@@ -258,26 +258,8 @@ float3 bounceSky(LookStage st, float3 direction)
         + st.sky.fill * lerp(1.0, 0.5 + 0.5 * direction.z, st.sky.fill_up);
 }
 
-bool surfaceBounce(LookStage st, Hit h, Skin k, float2 pattern, out float3 bounce)
+float3 bounceReturn(LookStage st, Hit h, float3 from, float3 way, WaterReflectionHit hit)
 {
-    bounce = float3(0.0);
-    float lower = 0.5 * (1.0 - k.normal.z);
-    if (lower <= 0.08) return false;
-    float2 tangent = normalize(float2(k.normal.y, -k.normal.x) + 1e-5);
-    float across = 2.0 * pattern.x - 1.0;
-    float sideways = sign(across) * lerp(0.28, 0.95, abs(across));
-    float3 way = normalize(0.45 * k.normal + float3(sideways * tangent, -lerp(0.50, 0.95, pattern.y)));
-    if (way.z >= 0.0 || dot(way, h.normal) <= 0.0) return false;
-    float3 from = off_surface(h, 0.0, way);
-    RayDesc ray = {from, 0.0, way, FARTHEST};
-    WaterReflectionHit hit = reflect_scene(ray);
-    float3 sky = bounceSky(st, normalize(float3(k.normal.xy, 0.5)));
-    if (hit.object == 0u)
-    {
-        bounce = lerp(sky, bounceSky(st, way), lower);
-        return true;
-    }
-
     uint object = bounceObject(refl_named, hit.object);
     float3 returned = st.sky.fill * 0.25;
     if (object < frame.objects)
@@ -312,6 +294,30 @@ bool surfaceBounce(LookStage st, Hit h, Skin k, float2 pattern, out float3 bounc
         float depth = fog_even(st.fog, from.z, way.z, min(hit.distance, st.fog.far));
         returned = lerp(st.fog.colour, returned, exp(-depth));
     }
+    return returned;
+}
+
+bool surfaceBounce(LookStage st, Hit h, Skin k, float2 pattern, out float3 bounce)
+{
+    bounce = float3(0.0);
+    float lower = 0.5 * (1.0 - k.normal.z);
+    if (lower <= 0.08) return false;
+    float2 tangent = normalize(float2(k.normal.y, -k.normal.x) + 1e-5);
+    float across = 2.0 * pattern.x - 1.0;
+    float sideways = sign(across) * lerp(0.28, 0.95, abs(across));
+    float3 way = normalize(0.45 * k.normal + float3(sideways * tangent, -lerp(0.50, 0.95, pattern.y)));
+    if (way.z >= 0.0 || dot(way, h.normal) <= 0.0) return false;
+    float3 from = off_surface(h, 0.0, way);
+    RayDesc ray = {from, 0.0, way, FARTHEST};
+    WaterReflectionHit hit = reflect_scene(ray, MIRROR_MASK);
+    float3 sky = bounceSky(st, normalize(float3(k.normal.xy, 0.5)));
+    if (hit.object == 0u)
+    {
+        bounce = lerp(sky, bounceSky(st, way), lower);
+        return true;
+    }
+
+    float3 returned = bounceReturn(st, h, from, way, hit);
     bounce = lerp(sky, returned, lower);
     return true;
 }

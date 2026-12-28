@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 
 const SHOWN_BYTES: u64 = 56;
 const SHAFT_COLUMN_BYTES: u64 = 32;
-const BOUNCE_SAMPLE_BYTES: u64 = 48;
+const BOUNCE_SAMPLE_BYTES: u64 = 44;
 const EDGE_STRIDE: u32 = 512;
 const KIND_MESH: u32 = 1;
 const DEFAULT_MAX_PIXEL_ERROR: f32 = 0.5;
