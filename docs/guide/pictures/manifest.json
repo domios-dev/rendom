@@ -245,6 +245,12 @@
     "height": 295,
     "width": 166
   },
+  "textures": {
+    "bytes": 15891,
+    "example_sha256": "47176cb9be79bf88374ddef06704bfc2d39cf15d791e7214a5123467219476ca",
+    "height": 512,
+    "width": 512
+  },
   "time": {
     "bytes": 53318,
     "example_sha256": "71aa38924dfade66294c8cba73c29b47e83f47384f8329075ab34ed2160229aa",
@@ -274,5 +280,11 @@
     "example_sha256": "cfb20739c6f428177ae2b48309f54b6f9bdd8ed6f128d18b296e7f78fcb4df77",
     "height": 347,
     "width": 195
+  },
+  "workshop": {
+    "bytes": 51119,
+    "example_sha256": "bb79cfcb48b941797d19952e647300e9eed7a5d6db31e59a4a8454a587e17664",
+    "height": 270,
+    "width": 540
   }
 }

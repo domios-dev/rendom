@@ -465,6 +465,7 @@ fn find_on_200_object_scene() {
         groups,
         looks: BTreeMap::new(),
         tracks: BTreeMap::new(),
+        links: Vec::new(),
         shots: vec![LayoutShot {
             name: Name::new("s1").unwrap(),
             from: When::tick(Tick(0)),

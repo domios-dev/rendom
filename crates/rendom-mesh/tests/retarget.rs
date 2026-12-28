@@ -92,6 +92,173 @@ fn joint_table_pins_to_supplied_step_and_refuses_unknown_joint() {
     assert_eq!(failure.code, "retarget.unknown_bone");
 }
 
+#[test]
+fn joint_table_sole_never_below_step() {
+    use rendom_mesh::retarget::joints::{GroundBox, GroundSurface, JointMap, JointTable, bake_with_ground};
+    let mut rig = build_skeleton_from_nodes(vec![
+        node("hip", None, [0.0, 0.0, 0.9], UPRIGHT),
+        node("knee", Some(0), [0.0, 0.16, -0.4], UPRIGHT),
+        node("ankle", Some(1), [0.0, -0.16, -0.4], UPRIGHT),
+        node("toe", Some(2), [0.0, 0.14, -0.05], UPRIGHT),
+    ], vec![]);
+    // Attach skinned sole vertices under both ankle (heel) and toe.
+    let rest_w = rig.node_worlds_with_ik(None, 0.0, false, &[]);
+    let ankle_p = pos(&rest_w[2]);
+    for &(joint, dy) in &[(2u16, -0.05f32), (2u16, 0.04), (3u16, 0.12), (3u16, 0.16)] {
+        rig.rest_places.push([ankle_p[0], ankle_p[1] + dy, 0.0]);
+        rig.rest_normals.push([0.0, 0.0, -1.0]);
+        rig.weights.push(rendom_mesh::SkinWeight {
+            joints: [joint, 0, 0, 0],
+            weights: [1.0, 0.0, 0.0, 0.0],
+        });
+    }
+    let glb = encode_skeleton_glb(&rig, None);
+    // Stair tread at z = 0.25 covering y in [-0.5, 0.5].
+    let ground = GroundSurface {
+        boxes: vec![GroundBox::aabb([-1.0, -0.5, 0.0], [1.0, 0.5, 0.25])],
+    };
+    // Source dips 6 cm below the 0.25 tread at the middle landing frames (frames 2..=4).
+    let dips = [0.05, 0.0, -0.06, -0.06, -0.04, 0.0];
+    let times: Vec<f64> = (0..dips.len()).map(|i| i as f64 / 24.0).collect();
+    let positions: Vec<[[f64; 3]; 4]> = dips.iter().map(|&dz| {
+        let base_z = 0.25 + dz;
+        [
+            [0.0, 0.0, base_z + 0.85],
+            [0.0, 0.16, base_z + 0.45],
+            [0.0, 0.0, base_z + 0.10],
+            [0.0, 0.14, base_z + 0.05],
+        ]
+    }).collect();
+    let table: JointTable = serde_json::from_value(json!({
+        "names": ["hip", "knee", "ankle", "toe"],
+        "parents": [null, 0, 1, 2],
+        "times": times,
+        "people": [{"positions": positions}],
+        "feet": [{"chain": ["hip", "knee", "ankle"], "contact": "toe", "contact_height": 0.05}],
+    })).unwrap();
+
+    // Without scene ground surface, the source dip drives the sole below 0.25.
+    let (raw_bytes, _) = bake_with_ground(&table, &rig, &glb, &JointMap::default(), 0, None, false, None, "raw").unwrap();
+    let raw_skel = Mesh::of(&rendom_mesh::Bytes {
+        name: "raw.glb".into(), file: raw_bytes, beside: BTreeMap::new(),
+    }).unwrap().skeleton.unwrap();
+    let raw_clip = raw_skel.clip_index("raw").unwrap();
+    let raw_min_z = (0..dips.len()).map(|f| {
+        let w = raw_skel.node_worlds_with_ik(Some(raw_clip), f as f32 / 24.0, false, &[]);
+        pos(&w[3])[2] - 0.05
+    }).fold(f32::INFINITY, f32::min);
+    assert!(raw_min_z < 0.21, "control case should dip below the 0.25 tread, got {raw_min_z}");
+
+    // With scene ground surface, sole never penetrates the 0.25 tread and landing is absorbed in knee/hip.
+    let (baked, metrics) = bake_with_ground(&table, &rig, &glb, &JointMap::default(), 0, None, true, Some(&ground), "grounded").unwrap();
+    assert!(
+        metrics.max_ground_penetration_mm < 0.1,
+        "sole penetrated stair tread: {metrics:?}"
+    );
+    let baked_skel = Mesh::of(&rendom_mesh::Bytes {
+        name: "grounded.glb".into(), file: baked, beside: BTreeMap::new(),
+    }).unwrap().skeleton.unwrap();
+    let clip = baked_skel.clip_index("grounded").unwrap();
+    for f in 0..dips.len() {
+        let bones = baked_skel.bones_at(clip, f as f32 / 24.0, false);
+        let skinned = rig.skin(&bones);
+        let min_sole = skinned.places.iter().map(|p| p[2]).fold(f32::INFINITY, f32::min);
+        assert!(
+            min_sole >= 0.249,
+            "frame {f}: skinned sole vertex dipped below 0.25 tread: {min_sole}"
+        );
+    }
+}
+
+#[test]
+fn joint_table_planted_foot_does_not_slide_and_converts_ground_slide_to_step() {
+    use rendom_mesh::retarget::joints::{GroundBox, GroundSurface, JointMap, JointTable, bake_with_ground};
+    let mut rig = build_skeleton_from_nodes(vec![
+        node("pelvis", None, [0.0, 0.0, 0.90], UPRIGHT),
+        node("thigh_L", Some(0), [-0.10, 0.0, 0.0], UPRIGHT),
+        node("shin_L", Some(1), [0.0, 0.12, -0.40], UPRIGHT),
+        node("foot_L", Some(2), [0.0, -0.12, -0.40], UPRIGHT),
+        node("toe_L", Some(3), [0.0, 0.14, -0.05], UPRIGHT),
+        node("thigh_R", Some(0), [0.10, 0.0, 0.0], UPRIGHT),
+        node("shin_R", Some(5), [0.0, 0.12, -0.40], UPRIGHT),
+        node("foot_R", Some(6), [0.0, -0.12, -0.40], UPRIGHT),
+        node("toe_R", Some(7), [0.0, 0.14, -0.05], UPRIGHT),
+    ], vec![]);
+    let rest_w = rig.node_worlds_with_ik(None, 0.0, false, &[]);
+    for &(ankle, toe) in &[(3usize, 4usize), (7, 8)] {
+        let p = pos(&rest_w[ankle]);
+        for &(j, dy) in &[(ankle as u16, -0.04f32), (toe as u16, 0.14)] {
+            rig.rest_places.push([p[0], p[1] + dy, 0.0]);
+            rig.rest_normals.push([0.0, 0.0, -1.0]);
+            rig.weights.push(rendom_mesh::SkinWeight {
+                joints: [j, 0, 0, 0],
+                weights: [1.0, 0.0, 0.0, 0.0],
+            });
+        }
+    }
+    let glb = encode_skeleton_glb(&rig, None);
+    let ground = GroundSurface {
+        boxes: vec![GroundBox::aabb([-2.0, -2.0, -0.2], [2.0, 2.0, 0.0])],
+    };
+    // 14 frames at 24 fps:
+    // frames 0..=2: left foot planted at x = -0.30, right foot airborne at z = 0.16
+    // frames 3..=8: left foot slides 22 cm flush across the floor (-0.30 -> -0.08) at z = 0.01
+    // frames 9..=13: left foot planted at x = -0.08
+    let xs = [-0.30, -0.30, -0.30, -0.26, -0.22, -0.18, -0.14, -0.10, -0.08, -0.08, -0.08, -0.08, -0.08, -0.08];
+    let times: Vec<f64> = (0..xs.len()).map(|i| i as f64 / 24.0).collect();
+    let positions: Vec<[[f64; 3]; 9]> = xs.iter().enumerate().map(|(f, &lx)| {
+        let px = lx + 0.12;
+        let rz = if (1..=6).contains(&f) { 0.16 } else { 0.0 };
+        [
+            [px, 0.0, 0.88],
+            [px - 0.10, 0.0, 0.88],
+            [lx, 0.12, 0.49],
+            [lx, 0.0, 0.105],
+            [lx, 0.14, 0.055],
+            [px + 0.10, 0.0, 0.88],
+            [px + 0.10, 0.12, 0.48 + rz],
+            [px + 0.10, 0.0, 0.10 + rz],
+            [px + 0.10, 0.14, 0.05 + rz],
+        ]
+    }).collect();
+    let table: JointTable = serde_json::from_value(json!({
+        "names": ["pelvis", "thigh_L", "shin_L", "foot_L", "toe_L", "thigh_R", "shin_R", "foot_R", "toe_R"],
+        "parents": [null, 0, 1, 2, 3, 0, 5, 6, 7],
+        "times": times,
+        "people": [{"positions": positions}],
+        "feet": [
+            {"chain": ["thigh_L", "shin_L", "foot_L"], "contact": "toe_L", "contact_height": 0.05},
+            {"chain": ["thigh_R", "shin_R", "foot_R"], "contact": "toe_R", "contact_height": 0.05}
+        ],
+    })).unwrap();
+
+    let (baked, metrics) = bake_with_ground(&table, &rig, &glb, &JointMap::default(), 0, None, true, Some(&ground), "step").unwrap();
+    assert!(
+        metrics.converted_slide_steps >= 1,
+        "expected ground slide to be converted into a lifted step: {metrics:?}"
+    );
+    assert!(
+        metrics.max_foot_slide_mm < 0.1,
+        "planted foot slid: {metrics:?}"
+    );
+    assert!(
+        metrics.max_ground_penetration_mm < 0.1,
+        "step penetrated ground: {metrics:?}"
+    );
+    let baked_skel = Mesh::of(&rendom_mesh::Bytes {
+        name: "step.glb".into(), file: baked, beside: BTreeMap::new(),
+    }).unwrap().skeleton.unwrap();
+    let clip = baked_skel.clip_index("step").unwrap();
+    let peak_toe_l_z = (0..xs.len()).map(|f| {
+        let w = baked_skel.node_worlds_with_ik(Some(clip), f as f32 / 24.0, false, &[]);
+        pos(&w[4])[2]
+    }).fold(0.0f32, f32::max);
+    assert!(
+        peak_toe_l_z > 0.085,
+        "converted step must lift the sliding foot clearly off the ground, peak toe_L z={peak_toe_l_z}"
+    );
+}
+
 fn build_skeleton_from_nodes(nodes: Vec<BoneNode>, clips: Vec<Clip>) -> Skeleton {
     let mut skel = Skeleton {
         nodes: nodes.clone(),

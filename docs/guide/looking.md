@@ -20,7 +20,7 @@ rendom frame --scene scene.json --at 0f --out out/look_0.png
 - `--view NAME` (default `film`): `film`, `clay`, `wire`, `depth`, `normals`, or `light`; `--quality` defaults to `draft` (`samples`, `passes`).
 - `data.check`, `data.file`, `data.gpu_ms`: PNG writes only on `verdict: "pass"` (`--check-regions` checks boxes); logs go to stderr.
 - `rendom film check --scene scene.json --dir out/draft`: checks sequences for missing frames, exposure, and jumps (`film.no_scene`, `film.other_time`).
-- `watch`, `serve`, `play`: `watch` redraws on save (clay); `serve --quality final` answers warm JSON-line stills; `play` scrubs live (`rendom guide play`).
+- `watch`, `serve`, `play`: `watch` redraws on save (clay); `serve --quality final` answers warm JSON-line stills; `rendom play` scrubs live (`rendom guide play`).
 
 Watch exported clips with sound if you can (`rendom guide rendering`), else use strips (`rendom guide sheets`). More: `rendom help frame`, `rendom help serve`, `rendom help film check`.
 

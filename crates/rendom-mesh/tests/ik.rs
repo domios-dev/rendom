@@ -365,3 +365,110 @@ fn invalid_bone_and_short_chain_return_structured_errors() {
     // Sanity check: IDENTITY_BONE untouched.
     assert_eq!(IDENTITY_BONE[0][0], 1.0);
 }
+
+fn arm_link_skeleton(side: &str, scale: f32) -> Skeleton {
+    let sign = if side == "L" { -1.0 } else { 1.0 };
+    let nodes = vec![
+        BoneNode { name: "hips".into(), parent: None, translation: [0.0, 0.0, 0.95 * scale], rotation: UPRIGHT, scale: [1.0; 3], matrix: None },
+        BoneNode { name: "chest".into(), parent: Some(0), translation: [0.0, 0.0, 0.35 * scale], rotation: UPRIGHT, scale: [1.0; 3], matrix: None },
+        BoneNode { name: format!("clavicle_{side}"), parent: Some(1), translation: [sign * 0.06 * scale, 0.0, 0.06 * scale], rotation: UPRIGHT, scale: [1.0; 3], matrix: None },
+        BoneNode { name: format!("upper_arm_{side}"), parent: Some(2), translation: [sign * 0.12 * scale, 0.0, 0.0], rotation: UPRIGHT, scale: [1.0; 3], matrix: None },
+        BoneNode { name: format!("forearm_{side}"), parent: Some(3), translation: [0.0, 0.0, -0.28 * scale], rotation: UPRIGHT, scale: [1.0; 3], matrix: None },
+        BoneNode { name: format!("hand_{side}"), parent: Some(4), translation: [0.0, 0.0, -0.26 * scale], rotation: UPRIGHT, scale: [1.0; 3], matrix: None },
+        BoneNode { name: format!("finger_{side}"), parent: Some(5), translation: [0.0, 0.0, -0.08 * scale], rotation: UPRIGHT, scale: [1.0; 3], matrix: None },
+    ];
+    let mut skel = Skeleton {
+        nodes: nodes.clone(),
+        joints: Vec::new(),
+        rest_places: Vec::new(),
+        rest_normals: Vec::new(),
+        weights: Vec::new(),
+        clips: Vec::new(),
+    };
+    let rest_w = skel.node_worlds_with_ik(None, 0.0, false, &[]);
+    skel.joints = nodes.iter().enumerate().map(|(i, n)| Joint {
+        name: n.name.clone(),
+        node: i as u32,
+        inverse_bind: invert_rigid(&rest_w[i]),
+    }).collect();
+    skel
+}
+
+#[test]
+fn two_rig_hand_link_keeps_hands_together_and_pulls_shoulders() {
+    use rendom_mesh::{HandLinkParams, RigTransform, solve_two_rig_hand_link_locals};
+
+    let mut woman = arm_link_skeleton("L", 1.0);
+    // Swing woman's left arm forward in front of her chest (-Y), away from the child behind her (+Y).
+    woman.nodes[3].rotation = turn_around([1.0, 0.0, 0.0], -1.1);
+    let child = arm_link_skeleton("R", 0.72);
+
+    let chain_a = woman.resolve_hand_link("hand_L").unwrap();
+    let chain_b = child.resolve_hand_link("hand_R").unwrap();
+    assert!(chain_a.clavicle.is_some() && chain_a.chest.is_some());
+    assert!(chain_b.clavicle.is_some() && chain_b.chest.is_some());
+
+    let xf_a = RigTransform {
+        actor_middle: [0.0, 0.0, 0.0],
+        actor_turn: UPRIGHT,
+        actor_size: [1.0, 1.0, 1.0],
+        mesh_middle: [0.0, 0.0, 0.0],
+        mesh_size: [1.0, 1.0, 1.0],
+    };
+    let xf_b = RigTransform {
+        actor_middle: [-0.25, 0.45, 0.0],
+        actor_turn: UPRIGHT,
+        actor_size: [1.0, 1.0, 1.0],
+        mesh_middle: [0.0, 0.0, 0.0],
+        mesh_size: [1.0, 1.0, 1.0],
+    };
+
+    // Weight 0 must stay bit-identical to FK.
+    let (mut la0, mut wa0) = woman.eval_locals_and_worlds_with_ik(None, 0.0, false, &[]);
+    let (mut lb0, mut wb0) = child.eval_locals_and_worlds_with_ik(None, 0.0, false, &[]);
+    let fk_a = woman.worlds_to_skin_bones(&wa0);
+    let fk_b = child.worlds_to_skin_bones(&wb0);
+    solve_two_rig_hand_link_locals(
+        &woman, &mut la0, &mut wa0, &xf_a, chain_a,
+        &child, &mut lb0, &mut wb0, &xf_b, chain_b,
+        HandLinkParams { bias: 0.5, pull: 0.8, weight: 0.0 },
+    );
+    assert!(bit_identical(&fk_a, &woman.worlds_to_skin_bones(&wa0)));
+    assert!(bit_identical(&fk_b, &child.worlds_to_skin_bones(&wb0)));
+
+    let wpos = |m: &[[f64; 4]; 4]| [m[3][0], m[3][1], m[3][2]];
+
+    // Before solving, woman's left hand is swung forward (-Y), far from child's right hand (+Y).
+    let raw_ha = xf_a.to_world(wpos(&wa0[5]));
+    let raw_hb = xf_b.to_world(wpos(&wb0[5]));
+    let raw_dist = ((raw_ha[0] - raw_hb[0]).powi(2) + (raw_ha[1] - raw_hb[1]).powi(2) + (raw_ha[2] - raw_hb[2]).powi(2)).sqrt();
+    assert!(raw_dist > 0.50, "control pose hands should start far apart, got {raw_dist}");
+
+    // Solve at full weight.
+    let raw_sh_a = xf_a.to_world(wpos(&wa0[3]));
+    let raw_sh_b = xf_b.to_world(wpos(&wb0[3]));
+    let (mut la, mut wa) = woman.eval_locals_and_worlds_with_ik(None, 0.0, false, &[]);
+    let (mut lb, mut wb) = child.eval_locals_and_worlds_with_ik(None, 0.0, false, &[]);
+    solve_two_rig_hand_link_locals(
+        &woman, &mut la, &mut wa, &xf_a, chain_a,
+        &child, &mut lb, &mut wb, &xf_b, chain_b,
+        HandLinkParams { bias: 0.5, pull: 0.8, weight: 1.0 },
+    );
+    let solved_a = woman.worlds_to_skin_bones(&wa);
+    let solved_b = child.worlds_to_skin_bones(&wb);
+    assert!(all_finite(&solved_a) && all_finite(&solved_b));
+
+    let ha = xf_a.to_world(wpos(&wa[5]));
+    let hb = xf_b.to_world(wpos(&wb[5]));
+    let hand_dist = ((ha[0] - hb[0]).powi(2) + (ha[1] - hb[1]).powi(2) + (ha[2] - hb[2]).powi(2)).sqrt();
+    assert!(hand_dist < 0.03, "linked hands should meet within 3 cm (palm thickness), got {hand_dist} m");
+    // Woman's hand must be behind her (+Y, toward child), not in front (-Y).
+    assert!(ha[1] > 0.0, "woman's linked hand should stay behind her toward the child, got y={}", ha[1]);
+
+    // Both shoulders must visibly respond to the pull.
+    let sh_a = xf_a.to_world(wpos(&wa[3]));
+    let sh_b = xf_b.to_world(wpos(&wb[3]));
+    let move_a = ((sh_a[0] - raw_sh_a[0]).powi(2) + (sh_a[1] - raw_sh_a[1]).powi(2) + (sh_a[2] - raw_sh_a[2]).powi(2)).sqrt();
+    let move_b = ((sh_b[0] - raw_sh_b[0]).powi(2) + (sh_b[1] - raw_sh_b[1]).powi(2) + (sh_b[2] - raw_sh_b[2]).powi(2)).sqrt();
+    assert!(move_a > 0.005 && move_b > 0.005, "pull must move both shoulders: a={move_a}, b={move_b}");
+}
