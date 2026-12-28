@@ -140,6 +140,8 @@ fn own_params() -> String {
 pub struct Moment<'a> {
     /// Camera and tracks at this very tick.
     pub state: &'a FrameState,
+    /// World-space positions supplied by hanging prop geometry.
+    pub hanging_lights: Option<&'a BTreeMap<Name, Vec3>>,
     /// The tick as the card counts.
     pub tick: i32,
     /// Number of the frame.
@@ -465,7 +467,8 @@ struct LampAt {
     index: u32,
     radius: f32,
     cast: f32,
-    unused: [f32; 2],
+    soft_radius: f32,
+    unused: f32,
 }
 
 #[repr(C)]
@@ -873,6 +876,11 @@ pub fn inherits_fog_wind(scene: &Scene) -> bool {
 
 /// Does no shader or distance function of the film ask for the time?
 pub(crate) fn is_timeless_scene(scene: &Scene, folder: &Path) -> bool {
+    if scene.objects.iter().any(|object| matches!(
+        &object.build, rendom_scene::Build::Mesh { hang: Some(hang), .. } if hang.light.is_some()
+    )) {
+        return false;
+    }
     let films = &scene.film;
     if films.distance.is_some() {
         return false;
@@ -1370,8 +1378,9 @@ impl<'a> Look<'a> {
         for (name, block) in &blocks {
             if scene.looks[*name].kind.as_str() == "light.small" {
                 let s = block.own.small;
+                let carried = m.hanging_lights.and_then(|lights| lights.get(*name)).copied();
                 places.push(LampAt {
-                    place: s.place,
+                    place: carried.unwrap_or(s.place),
                     seed: 0,
                     turn: [0.0, 0.0, 0.0, 1.0],
                     size: [0.0; 3],
@@ -1380,7 +1389,8 @@ impl<'a> Look<'a> {
                     index: lights,
                     radius: s.size,
                     cast: 1.0,
-                    unused: [0.0; 2],
+                    soft_radius: carried.map_or(0.0, |_| s.size),
+                    unused: 0.0,
                 });
                 lights += 1;
             }
@@ -1418,7 +1428,8 @@ impl<'a> Look<'a> {
                     index: lights + row as u32,
                     radius: 0.0,
                     cast,
-                    unused: [0.0; 2],
+                    soft_radius: 0.0,
+                    unused: 0.0,
                 });
             }
             lights += panes.rest.len() as u32;
@@ -1455,7 +1466,8 @@ impl<'a> Look<'a> {
                     index: lights,
                     radius: 0.0,
                     cast: share * grown[0].min(1.0) * grown[2].min(1.0),
-                    unused: [0.0; 2],
+                    soft_radius: 0.0,
+                    unused: 0.0,
                 });
                 lights += 1;
             }

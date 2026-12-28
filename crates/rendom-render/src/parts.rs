@@ -220,6 +220,10 @@ pub trait Geometry {
     ) -> Result<(), Error>;
     /// Gets ready for the rays of one sample: ray structures, boxes of planes and fields.
     fn build(&mut self, passes: &mut Passes, pieces: Pieces, moment: &Moment) -> Result<(), Error>;
+    /// Positions of lights carried by simulated geometry at this sample.
+    fn hanging_lights(&self) -> Option<&std::collections::BTreeMap<rendom_core::Name, rendom_core::math::Vec3>> {
+        None
+    }
     /// One `Hit` for each ray of a picture. `mirror`: the rays come from a mirror, not from the
     /// camera, and so they meet other objects (`"seen"` in the scene).
     fn trace(&self, passes: &mut Passes, rays: BufferId, moment: &Moment, mirror: bool)

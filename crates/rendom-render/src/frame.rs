@@ -556,7 +556,9 @@ impl<'a> Full<'a> {
             last,
             ..
         } = &mut self.parts;
+        let hanging_lights = geometry.hanging_lights().cloned();
         let at = rendom_look::Moment {
+            hanging_lights: hanging_lights.as_ref(),
             pieces: own,
             pictures,
             state: moment.state,
