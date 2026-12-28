@@ -37,7 +37,7 @@ pub use body::{
     render_silhouettes_sheet, render_wire_bend_sheet, rig_external_mesh, write_body_spec,
     write_skinned_glb,
 };
-pub use check::{Check, HardEdges, RazorPlace, check, hard_edges};
+pub use check::{Check, HardEdges, OpenedEdges, RazorPlace, check, check_opened_edges, hard_edges};
 pub use deviation::{ErrorPicture, ErrorRegion, error_picture};
 pub use even::{Even, EvenOptions, Project, even};
 pub use formula::{Formula, FormulaMaps, VectorSampler, formula_maps, project_formula};

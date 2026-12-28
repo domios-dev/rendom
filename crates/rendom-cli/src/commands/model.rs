@@ -954,7 +954,64 @@ fn run_check(rest: &[String]) -> Envelope {
         }
         let picture = words.get("--quality-picture").map(Path::new);
         let quality = rendom_model::triangle_quality(&model, picture)?;
-        let verdict = rendom_model::judge_model(&model, &report, &quality, words.has("--sharp"));
+        let mut verdict = rendom_model::judge_model(&model, &report, &quality, words.has("--sharp"));
+        if let Some(reference) = words.get("--against") {
+            let heavy = rendom_model::read(Path::new(reference))?;
+            let sil = rendom_model::compare(
+                &heavy,
+                &model,
+                words.get("--preview").map(Path::new),
+            )?;
+            let place_str = sil
+                .worst_place_m
+                .map(|p| format!(" at ({:.3}, {:.3}, {:.3})", p[0], p[1], p[2]))
+                .unwrap_or_default();
+            if sil.exposed_backface_pct > 0.5 {
+                verdict.accepted = false;
+                verdict.reasons.push(format!(
+                    "exposed back-facing/turned surface vs source ({:.1}% in {} view{})",
+                    sil.exposed_backface_pct, sil.worst_view, place_str
+                ));
+            }
+            if sil.missing_pixels_pct > 2.0 {
+                verdict.accepted = false;
+                verdict.reasons.push(format!(
+                    "missing silhouette / through-hole vs source ({:.1}% in {} view{})",
+                    sil.missing_pixels_pct, sil.worst_view, place_str
+                ));
+            }
+            if sil.depth_recess_pct > 2.5 {
+                verdict.accepted = false;
+                verdict.reasons.push(format!(
+                    "surface recessed/collapsed behind source ({:.1}% in {} view{})",
+                    sil.depth_recess_pct, sil.worst_view, place_str
+                ));
+            }
+            if sil.silhouette_iou_min < 0.90 {
+                verdict.accepted = false;
+                verdict.reasons.push(format!(
+                    "silhouette outline mismatch vs source (min IoU {:.3} in {} view)",
+                    sil.silhouette_iou_min, sil.worst_view
+                ));
+            }
+            data["silhouette"] = json!(sil);
+            let opened = rendom_model::check_opened_edges(&heavy, &model);
+            if opened.opened_count > 0 {
+                let place = opened
+                    .places_m
+                    .first()
+                    .map(|p| format!(" at ({:.3}, {:.3}, {:.3})", p[0], p[1], p[2]))
+                    .unwrap_or_default();
+                verdict.accepted = false;
+                verdict.reasons.push(format!(
+                    "opened {} boundary edges not in source (source {}, candidate {}){place}",
+                    opened.opened_count, opened.source_open_edges, opened.candidate_open_edges
+                ));
+            }
+            data["opened_edges"] = json!(opened);
+        } else if words.has("--preview") {
+            return Err(words.wrong("--preview needs --against HEAVY.glb"));
+        }
         data["triangle_quality"] = json!(quality);
         data["verdict"] = json!({
             "accepted": verdict.accepted,
@@ -977,16 +1034,6 @@ fn run_check(rest: &[String]) -> Envelope {
         }
         if let Some(picture) = picture {
             data["quality_picture"] = json!(shown(picture));
-        }
-        if let Some(reference) = words.get("--against") {
-            let heavy = rendom_model::read(Path::new(reference))?;
-            data["silhouette"] = json!(rendom_model::compare(
-                &heavy,
-                &model,
-                words.get("--preview").map(Path::new)
-            )?);
-        } else if words.has("--preview") {
-            return Err(words.wrong("--preview needs --against HEAVY.glb"));
         }
         Ok((data, next))
     })

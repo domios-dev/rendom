@@ -21,6 +21,7 @@ unsafe extern "C" {
         normal_seam: f32,
         max_cost: f32,
         roundness: f32,
+        straightness: f32,
         max_chart_area: f32,
         info: *mut u32,
     ) -> *mut c_void;
@@ -88,6 +89,7 @@ pub fn unwrap(
                     normal_seam: f32,
                     max_cost: f32,
                     roundness: f32,
+                    straightness: f32,
                     max_chart_area: f32,
                     face_mats: &[u32]|
      -> Result<(Mesh, u32, Vec<i32>, f32, check::Check), Error> {
@@ -106,6 +108,7 @@ pub fn unwrap(
                 normal_seam,
                 max_cost,
                 roundness,
+                straightness,
                 max_chart_area,
                 info.as_mut_ptr(),
             )
@@ -162,22 +165,23 @@ pub fn unwrap(
     };
 
     let (mut mesh, mut charts, mut chart, mut extent, mut audit) =
-        run_once(2.0, 4.0, 2.5, 0.08, 0.0, &materials)?;
+        run_once(2.0, 4.0, 2.5, 0.08, 2.0, 0.0, &materials)?;
     let is_good = |a: &check::Check| {
         a.uv_faces == a.triangles
             && a.uv_overlap_pairs == 0
             && a.uv_outside_faces == 0
             && a.uv_charts <= max_charts
     };
-    let mut best_params = (2.0_f32, 4.0_f32, 2.5_f32, 0.08_f32, 0.0_f32);
-    // 1. If chart count exceeds max_charts, relax angle/cost first to merge charts.
+    let mut best_params = (2.0_f32, 4.0_f32, 2.5_f32, 0.08_f32, 2.0_f32, 0.0_f32);
+    // 1. If chart count exceeds max_charts, relax angle/cost/straightness first to merge charts.
     if audit.uv_charts > max_charts {
-        for &(nd, ns, mc, rnd, mca) in &[
-            (1.0_f32, 1.5_f32, 4.5_f32, 0.05_f32, 0.0_f32),
-            (0.5, 1.0, 8.0, 0.02, 0.0),
-            (0.25, 0.8, 14.0, 0.01, 0.0),
+        for &(nd, ns, mc, rnd, strw, mca) in &[
+            (1.0_f32, 1.5_f32, 4.5_f32, 0.04_f32, 0.8_f32, 0.0_f32),
+            (0.5, 1.0, 8.0, 0.02, 0.3, 0.0),
+            (0.25, 0.6, 16.0, 0.01, 0.1, 0.0),
+            (0.10, 0.3, 32.0, 0.005, 0.0, 0.0),
         ] {
-            if let Ok((m2, c2, ch2, ex2, a2)) = run_once(nd, ns, mc, rnd, mca, &materials)
+            if let Ok((m2, c2, ch2, ex2, a2)) = run_once(nd, ns, mc, rnd, strw, mca, &materials)
                 && a2.uv_charts < audit.uv_charts
             {
                 mesh = m2;
@@ -185,7 +189,7 @@ pub fn unwrap(
                 chart = ch2;
                 extent = ex2;
                 audit = a2;
-                best_params = (nd, ns, mc, rnd, mca);
+                best_params = (nd, ns, mc, rnd, strw, mca);
                 if audit.uv_charts <= max_charts {
                     break;
                 }
@@ -194,20 +198,29 @@ pub fn unwrap(
     }
     // 2. If LSCM folded a small set of undercut triangles, detach ONLY those faces
     //    into separate xatlas face-material groups (leaving output materials untouched).
-    if audit.uv_overlap_pairs > 0 && audit.uv_charts <= max_charts {
+    //    If folds persist after 4 passes, also relax chart merging on remaining faces so
+    //    carved capitals, vases, and rocks unwrap cleanly in one go.
+    if audit.uv_overlap_pairs > 0 {
         let mut split_mats = materials.clone();
         let mut next_mat = split_mats.iter().copied().max().unwrap_or(0) + 1;
-        let (nd, ns, mc, rnd, mca) = best_params;
-        for _pass in 0..4 {
+        let (mut nd, mut ns, mut mc, mut rnd, mut strw, mca) = best_params;
+        for pass in 0..8 {
             let bad = check::overlapping_uv_faces(&mesh);
             if bad.is_empty() {
                 break;
+            }
+            if pass >= 4 {
+                nd = nd.min(0.4);
+                ns = ns.min(0.8);
+                mc = mc.max(16.0);
+                rnd = rnd.min(0.01);
+                strw = strw.min(0.1);
             }
             for fi in bad {
                 split_mats[fi] = next_mat;
                 next_mat += 1;
             }
-            let (m2, c2, ch2, ex2, a2) = run_once(nd, ns, mc, rnd, mca, &split_mats)?;
+            let (m2, c2, ch2, ex2, a2) = run_once(nd, ns, mc, rnd, strw, mca, &split_mats)?;
             mesh = m2;
             charts = c2;
             chart = ch2;
@@ -215,6 +228,27 @@ pub fn unwrap(
             audit = a2;
             if is_good(&audit) {
                 break;
+            }
+        }
+        if audit.uv_overlap_pairs == 0 && audit.uv_charts > max_charts {
+            for &(nd2, ns2, mc2, rnd2, str2) in &[
+                (0.2_f32, 0.5_f32, 20.0_f32, 0.01_f32, 0.05_f32),
+                (0.08, 0.25, 36.0, 0.005, 0.0),
+            ] {
+                if let Ok((m2, c2, ch2, ex2, a2)) =
+                    run_once(nd2, ns2, mc2, rnd2, str2, 0.0, &split_mats)
+                    && a2.uv_overlap_pairs == 0
+                    && a2.uv_charts < audit.uv_charts
+                {
+                    mesh = m2;
+                    charts = c2;
+                    chart = ch2;
+                    extent = ex2;
+                    audit = a2;
+                    if audit.uv_charts <= max_charts {
+                        break;
+                    }
+                }
             }
         }
     }

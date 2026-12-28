@@ -5,7 +5,7 @@
 extern "C" xatlas::Atlas* model_atlas(const float* places, const float* normals,
     uint32_t vertices, const uint32_t* indices, uint32_t count, const uint32_t* materials,
     uint32_t size, uint32_t padding, float normal_dev, float normal_seam, float max_cost,
-    float roundness, float max_chart_area, uint32_t* info)
+    float roundness, float straightness, float max_chart_area, uint32_t* info)
 {
     auto* atlas = xatlas::Create();
     xatlas::MeshDecl mesh;
@@ -29,6 +29,7 @@ extern "C" xatlas::Atlas* model_atlas(const float* places, const float* normals,
     charts.normalSeamWeight = normal_seam;
     charts.maxCost = max_cost;
     charts.roundnessWeight = roundness;
+    charts.straightnessWeight = straightness;
     charts.maxChartArea = max_chart_area;
     charts.maxIterations = 2;
     charts.fixWinding = false;

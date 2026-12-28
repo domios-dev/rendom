@@ -1,11 +1,11 @@
 use rendom_mesh::{Corner, Material, Mesh, Part};
 use rendom_model::{
     BodyJoint, BodySpec, DetailViewInput, FromViewsMethod, FromViewsOptions, RgbaImage,
-    ViewMapsOptions, ViewsInOptions, align_view_to_mask, check, clean_heavy_refined,
-    extract_hf_detail, from_views_hull, from_views_skeleton, judge_model, maps, mask_iou,
-    project_views_to_maps, project_views_to_maps_with_details, raking_light_sheet, read_rgba_png,
-    read_views_manifest, render_views, render_views_in_box, triangle_quality, unwrap, views_in,
-    write,
+    ViewMapsOptions, ViewsInOptions, align_view_to_mask, check, check_opened_edges,
+    clean_heavy_refined, extract_hf_detail, from_views_hull, from_views_skeleton, judge_model,
+    maps, mask_iou, project_views_to_maps, project_views_to_maps_with_details, raking_light_sheet,
+    read_rgba_png, read_views_manifest, render_views, render_views_in_box, triangle_quality,
+    unwrap, views_in, write,
 };
 use std::collections::BTreeMap;
 
@@ -615,6 +615,101 @@ fn maps_thin_undercut_shell_has_no_backface_normal_flakes() {
     assert_eq!(
         bad_texels, 0,
         "found {bad_texels} inverted/backface normal flakes on thin double-sided shell"
+    );
+    // Verify maps() NEVER paints hardcoded [204,204,204] studio-grey fallback pixels or pitch-black spots.
+    let col = read_rgba_png(&maps_dir.join("colour.png")).unwrap();
+    let grey_fallbacks = col
+        .pixels
+        .chunks_exact(4)
+        .filter(|px| px[3] > 0 && px[0] == 204 && px[1] == 204 && px[2] == 204)
+        .count();
+    assert_eq!(
+        grey_fallbacks, 0,
+        "maps() emitted {grey_fallbacks} hardcoded grey fallback texels on thin leaf"
+    );
+    let ao_img = read_rgba_png(&maps_dir.join("ao.png")).unwrap();
+    let black_ao = ao_img
+        .pixels
+        .chunks_exact(4)
+        .filter(|px| px[3] > 0 && px[0] == 0 && px[1] == 0 && px[2] == 0)
+        .count();
+    assert_eq!(
+        black_ao, 0,
+        "maps() emitted {black_ao} pitch-black AO spots on thin leaf"
+    );
+    // Verify fallback_texels / neighbour_filled_texels report counts when a mesh sits far from heavy.
+    let far_light = make_thin_box(0.12, 0.12, 0.004, 0.08);
+    let (far_uv, _) = unwrap(&far_light, 128, 4, &dir.path().join("far_uv.png")).unwrap();
+    let far_maps_dir = dir.path().join("far_maps");
+    let (_, far_rep) = maps(&heavy, &far_uv, 128, 4, &far_maps_dir).unwrap();
+    assert!(
+        far_rep.fallback_texels > 0,
+        "expected fallback_texels > 0 when cage rays miss heavy mesh"
+    );
+    let far_col = read_rgba_png(&far_maps_dir.join("colour.png")).unwrap();
+    let black_col = far_col
+        .pixels
+        .chunks_exact(4)
+        .filter(|px| px[3] > 0 && px[0] == 0 && px[1] == 0 && px[2] == 0)
+        .count();
+    assert_eq!(black_col, 0, "missed rays must never write black colour");
+
+    // Verify check_opened_edges passes on closed thin double leaf and FAILS (naming exact 3D place)
+    // when a step tears open boundary edges not present in the source.
+    let ok_edges = check_opened_edges(&heavy, &light_uv);
+    assert_eq!(ok_edges.source_open_edges, 0);
+    assert_eq!(ok_edges.candidate_open_edges, 0);
+    assert_eq!(ok_edges.opened_count, 0);
+
+    // View-based outline + depth + exposed-backface comparison passes on the intact thin leaf.
+    let ok_sil = rendom_model::compare(&heavy, &heavy, None).unwrap();
+    assert_eq!(ok_sil.exposed_backface_pct, 0.0);
+    assert_eq!(ok_sil.missing_pixels_pct, 0.0);
+    assert_eq!(ok_sil.depth_recess_pct, 0.0);
+    assert!(ok_sil.silhouette_iou_min > 0.99);
+
+    // Closed leaf with flipped/turned front faces (0 open edges!) must be caught by view comparison.
+    let mut flipped = heavy.clone();
+    for tri in &mut flipped.triangles {
+        let [a, b, c] = tri.map(|i| flipped.corners[i as usize].place);
+        let z_avg = (a[2] + b[2] + c[2]) / 3.0;
+        if z_avg > 0.001 {
+            tri.swap(1, 2);
+        }
+    }
+    let flip_edges = check_opened_edges(&heavy, &flipped);
+    assert_eq!(flip_edges.opened_count, 0, "flipped faces still have 0 open edges");
+    let flip_sil = rendom_model::compare(&heavy, &flipped, None).unwrap();
+    assert!(
+        flip_sil.exposed_backface_pct > 50.0,
+        "view comparison must catch turned faces on closed thin leaf, got {}%",
+        flip_sil.exposed_backface_pct
+    );
+    assert!(flip_sil.worst_place_m.is_some());
+
+    // Sheet crossing / collapsing behind the source depth must be caught by depth recess check.
+    let mut collapsed = make_thin_box(0.12, 0.12, 0.004, -0.025);
+    collapsed.bounds = heavy.bounds;
+    let col_sil = rendom_model::compare(&heavy, &collapsed, None).unwrap();
+    assert!(
+        col_sil.depth_recess_pct > 50.0,
+        "view depth comparison must catch recessed/collapsed thin leaf, got {}%",
+        col_sil.depth_recess_pct
+    );
+    assert!(col_sil.worst_place_m.is_some());
+
+    let mut torn = light_uv.clone();
+    torn.triangles.pop();
+    torn.parts[0].count = torn.triangles.len() as u32;
+    let opened = check_opened_edges(&heavy, &torn);
+    assert!(
+        opened.opened_count >= 3,
+        "expected >= 3 opened edges on torn thin double leaf, got {}",
+        opened.opened_count
+    );
+    assert!(
+        !opened.places_m.is_empty(),
+        "check_opened_edges must name the 3D place of opened edges"
     );
 }
 

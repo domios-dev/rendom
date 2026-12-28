@@ -501,6 +501,76 @@ pub(crate) fn overlapping_uv_faces(mesh: &Mesh) -> Vec<usize> {
     out
 }
 
+/// Report comparing position-welded open boundary edges of a candidate mesh
+/// against its source mesh so `model check --against` fails when a step tears holes.
+#[derive(Debug, Clone, Serialize)]
+pub struct OpenedEdges {
+    pub source_open_edges: usize,
+    pub candidate_open_edges: usize,
+    pub opened_count: usize,
+    pub places_m: Vec<[f32; 3]>,
+}
+
+fn position_welded_open_edges(mesh: &Mesh) -> (usize, Vec<[f32; 3]>) {
+    let mut vmap: HashMap<[i64; 3], u32> = HashMap::with_capacity(mesh.corners.len());
+    let mut welded_pos: Vec<[f32; 3]> = Vec::new();
+    let mut vid: Vec<u32> = Vec::with_capacity(mesh.corners.len());
+    for c in &mesh.corners {
+        let key = c.place.map(|v| (f64::from(v) * 100_000.0).round() as i64);
+        let id = *vmap.entry(key).or_insert_with(|| {
+            let next = welded_pos.len() as u32;
+            welded_pos.push(c.place);
+            next
+        });
+        vid.push(id);
+    }
+    let mut counts: HashMap<[u32; 2], usize> = HashMap::new();
+    for tri in &mesh.triangles {
+        let [a, b, c] = tri.map(|i| vid[i as usize]);
+        if a == b || b == c || c == a {
+            continue;
+        }
+        for [u, v] in [[a, b], [b, c], [c, a]] {
+            *counts.entry([u.min(v), u.max(v)]).or_insert(0) += 1;
+        }
+    }
+    let mut open_places = Vec::new();
+    let mut open_count = 0usize;
+    for ([u, v], cnt) in counts {
+        if cnt == 1 {
+            open_count += 1;
+            let pa = welded_pos[u as usize];
+            let pb = welded_pos[v as usize];
+            open_places.push([
+                0.5 * (pa[0] + pb[0]),
+                0.5 * (pa[1] + pb[1]),
+                0.5 * (pa[2] + pb[2]),
+            ]);
+        }
+    }
+    open_places.sort_by(|a, b| {
+        a[0].total_cmp(&b[0])
+            .then(a[1].total_cmp(&b[1]))
+            .then(a[2].total_cmp(&b[2]))
+    });
+    open_places.truncate(5);
+    (open_count, open_places)
+}
+
+/// Compare position-welded open edges between `source` and `candidate`.
+/// `opened_count > 0` indicates the candidate tore open boundary edges not present in `source`.
+pub fn check_opened_edges(source: &Mesh, candidate: &Mesh) -> OpenedEdges {
+    let (source_open_edges, _) = position_welded_open_edges(source);
+    let (candidate_open_edges, places_m) = position_welded_open_edges(candidate);
+    let opened_count = candidate_open_edges.saturating_sub(source_open_edges);
+    OpenedEdges {
+        source_open_edges,
+        candidate_open_edges,
+        opened_count,
+        places_m: if opened_count > 0 { places_m } else { Vec::new() },
+    }
+}
+
 fn orient(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
     (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
 }

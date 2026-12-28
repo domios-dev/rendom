@@ -522,12 +522,101 @@ struct PreparedView {
     view: View,
     depth: Vec<crate::view::Sample>,
     edge_dist: Vec<f32>,
+    occ_dist: Vec<f32>,
     colour_rgba: Vec<u8>,
     hf_slope: Vec<[f32; 2]>,
     height_val: Vec<f32>,
     rough_val: Vec<f32>,
     is_detail: bool,
-    res_boost: f32,
+}
+
+/// Suppress chroma-key green anti-aliasing spill within 6 px of the silhouette and
+/// bleed clean interior surface colour outward across the outermost 3.5 px rim so no
+/// green-grey background fringe can ever project onto ear tips, paws, or outlines.
+fn despill_and_bleed_edges(rgba: &mut [u8], mask: &[bool], edge_dist: &[f32], size: usize) {
+    // 1. Chroma-key green-spill suppression on the outer 6-pixel silhouette rim (never touches interior eyes).
+    for i in 0..size * size {
+        if mask[i] && edge_dist[i] <= 6.0 {
+            let p = &mut rgba[4 * i..4 * i + 4];
+            let rb_avg = ((p[0] as u16 + p[2] as u16) / 2) as u8;
+            let cap = p[0].min(rb_avg.saturating_add(16)).max(rb_avg);
+            if p[1] > cap {
+                p[1] = cap;
+            }
+        }
+    }
+    // 2. Replace outermost 3.5 px anti-aliased rim pixels with nearest clean interior colour.
+    let mut clean: Vec<bool> = (0..size * size)
+        .map(|i| mask[i] && edge_dist[i] > 3.5)
+        .collect();
+    for _pass in 0..6 {
+        let prev_rgba = rgba.to_vec();
+        let prev_clean = clean.clone();
+        let mut changed = 0usize;
+        for y in 0..size {
+            for x in 0..size {
+                let i = y * size + x;
+                if !mask[i] || prev_clean[i] {
+                    continue;
+                }
+                let mut sum = [0u32; 3];
+                let mut cnt = 0u32;
+                for (dx, dy) in [(-1isize, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
+                    let nx = x as isize + dx;
+                    let ny = y as isize + dy;
+                    if nx >= 0 && ny >= 0 && (nx as usize) < size && (ny as usize) < size {
+                        let j = ny as usize * size + nx as usize;
+                        if prev_clean[j] {
+                            sum[0] += u32::from(prev_rgba[4 * j]);
+                            sum[1] += u32::from(prev_rgba[4 * j + 1]);
+                            sum[2] += u32::from(prev_rgba[4 * j + 2]);
+                            cnt += 1;
+                        }
+                    }
+                }
+                if cnt > 0 {
+                    rgba[4 * i] = (sum[0] / cnt) as u8;
+                    rgba[4 * i + 1] = (sum[1] / cnt) as u8;
+                    rgba[4 * i + 2] = (sum[2] / cnt) as u8;
+                    clean[i] = true;
+                    changed += 1;
+                }
+            }
+        }
+        if changed == 0 {
+            break;
+        }
+    }
+}
+
+/// Compute distance (in pixels) from background OR self-occlusion depth-jump edges
+/// so occluded surfaces (e.g. a tail behind a head) fade smoothly without hard lines.
+fn occlusion_edge_distance(depth: &[crate::view::Sample], step: f32, size: usize) -> Vec<f32> {
+    let jump = 4.0 * step;
+    let mut seam = vec![false; size * size];
+    for y in 0..size {
+        for x in 0..size {
+            let i = y * size + x;
+            let s = depth[i];
+            if s.face == EMPTY {
+                seam[i] = true;
+                continue;
+            }
+            for (dx, dy) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
+                let nx = x as isize + dx;
+                let ny = y as isize + dy;
+                if nx < 0 || ny < 0 || (nx as usize) >= size || (ny as usize) >= size {
+                    continue;
+                }
+                let ns = depth[ny as usize * size + nx as usize];
+                if ns.face == EMPTY || (ns.depth - s.depth) > jump {
+                    seam[i] = true;
+                    break;
+                }
+            }
+        }
+    }
+    euclidean_distance_2d(&seam, size, size)
 }
 
 /// High-resolution sub-region painted view (e.g. a 1024px close-up head view)
@@ -770,20 +859,22 @@ pub fn project_views_to_maps_with_details(
                 .collect()
         };
 
-        // Distance inside geometry silhouette (in pixels) so rim pixels fade smoothly.
+        // Distance inside geometry silhouette & self-occlusion boundaries so rim & occlusion lines fade cleanly.
         let bg_mask: Vec<bool> = geom_mask.iter().map(|&m| !m).collect();
         let edge_dist = euclidean_distance_2d(&bg_mask, v_size as usize, v_size as usize);
+        let occ_dist = occlusion_edge_distance(&depth, view.step, v_size as usize);
+        despill_and_bleed_edges(&mut aligned_rgba, &geom_mask, &edge_dist, v_size as usize);
 
         prepared.push(PreparedView {
             view,
             depth,
             edge_dist,
+            occ_dist,
             colour_rgba: aligned_rgba,
             hf_slope,
             height_val,
             rough_val,
             is_detail: false,
-            res_boost: 1.0,
         });
     }
 
@@ -856,17 +947,19 @@ pub fn project_views_to_maps_with_details(
             .collect();
         let bg_mask: Vec<bool> = geom_mask.iter().map(|&m| !m).collect();
         let edge_dist = euclidean_distance_2d(&bg_mask, v_size as usize, v_size as usize);
+        let occ_dist = occlusion_edge_distance(&depth, view.step, v_size as usize);
+        despill_and_bleed_edges(&mut aligned_rgba, &geom_mask, &edge_dist, v_size as usize);
 
         prepared.push(PreparedView {
             view,
             depth,
             edge_dist,
+            occ_dist,
             colour_rgba: aligned_rgba,
             hf_slope,
             height_val: lum_hf,
             rough_val,
             is_detail: true,
-            res_boost,
         });
     }
 
@@ -992,7 +1085,9 @@ pub fn project_views_to_maps_with_details(
             let (t_vec, b_vec) = tangent(c, n);
             let ao = geometry_ao(&tree, Vector::from_array(p), n, ao_radius);
 
-            // Evaluate candidate views and apply dominant-angle blending (prevents doubled features).
+            // Evaluate base (full-body) views and close-up detail views separately, then blend
+            // detail over base via a wide 3D form-following ellipsoidal feather so there is never
+            // a hard box step across the chest, neck, or shoulder.
             struct Contrib {
                 weight: f32,
                 rgb: [f32; 3],
@@ -1000,25 +1095,18 @@ pub fn project_views_to_maps_with_details(
                 rough: f32,
                 height: f32,
             }
-            let mut contribs: Vec<Contrib> = Vec::with_capacity(prepared.len());
-            let mut max_w = 0.0_f32;
+            let mut base_contribs: Vec<Contrib> = Vec::with_capacity(prepared.len());
+            let mut detail_contribs: Vec<Contrib> = Vec::with_capacity(prepared.len());
+            let mut base_max = 0.0_f32;
+            let mut detail_max = 0.0_f32;
+            let mut detail_alpha = 0.0_f32;
+
             for (vi, pv) in prepared.iter().enumerate() {
                 let facing = dot(n, pv.view.axes[2]);
                 if facing < 0.18 {
                     continue;
                 }
                 let [fx, fy, z] = pv.view.project(p);
-                let depth_w = if pv.is_detail {
-                    // Restrict close-up detail views to their 3D crop-box depth slab
-                    // so a front head view never projects onto the tail behind the head.
-                    let half_depth = 0.58 * pv.view.step * pv.view.size as f32;
-                    if z.abs() >= half_depth {
-                        continue;
-                    }
-                    ((half_depth - z.abs()) / (0.18 * half_depth)).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
                 let xi = fx.floor() as i32;
                 let yi = fy.floor() as i32;
                 if xi < 0 || yi < 0 || xi >= pv.view.size as i32 || yi >= pv.view.size as i32 {
@@ -1037,36 +1125,116 @@ pub fn project_views_to_maps_with_details(
                 let gain = view_gains[vi];
                 let rgb = std::array::from_fn(|ch| (raw_rgb[ch] * gain[ch]).clamp(0.0, 1.0));
                 let ed = pv.edge_dist[at];
-                let edge_w = ((ed - 0.5) / 3.5).clamp(0.05, 1.0);
-                let border_w = if pv.is_detail {
-                    let s = pv.view.size as f32;
-                    let margin = fx.min(fy).min(s - fx).min(s - fy);
-                    (margin / (0.16 * s)).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                let w = facing.powi(5) * edge_w * border_w * depth_w * pv.res_boost * pv.res_boost;
-                if w <= 1e-6 {
-                    continue;
-                }
+                let edge_w = ((ed - 1.0) / 4.0).clamp(0.04, 1.0);
+                // Smooth fade away from self-occlusion edges (e.g. head occluding tail in front view).
+                let occ_w = ((pv.occ_dist[at] - 1.0) / 8.0).clamp(0.02, 1.0);
                 let slope = sample_vec2_at(&pv.hf_slope, pv.view.size as usize, fx, fy);
-                // Convert camera-space HF slope into world-space perturbation tangent to n.
                 let cam_up = scale(pv.view.axes[1], -1.0);
                 let raw_delta = add(scale(pv.view.axes[0], slope[0]), scale(cam_up, slope[1]));
                 let tan_delta = sub(raw_delta, scale(n, dot(raw_delta, n)));
                 let rough = sample_scalar_at(&pv.rough_val, pv.view.size as usize, fx, fy);
                 let height = sample_scalar_at(&pv.height_val, pv.view.size as usize, fx, fy);
-                max_w = max_w.max(w);
-                contribs.push(Contrib {
-                    weight: w,
-                    rgb,
-                    delta_n: tan_delta,
-                    rough,
-                    height,
-                });
+
+                if pv.is_detail {
+                    // Wide 3D ellipsoidal form-following mask centered on the close-up box
+                    // (fades smoothly from r = 0.25 out to r = 0.96, never a hard square edge).
+                    let half_span = 0.50 * pv.view.step * pv.view.size as f32;
+                    let d3 = sub(p, pv.view.middle);
+                    let rx = d3[0] / (1.02 * half_span);
+                    let ry = d3[1] / (1.02 * half_span);
+                    let rz = d3[2] / (1.02 * half_span);
+                    let r_ellip = (rx * rx + ry * ry + rz * rz).sqrt();
+                    if r_ellip >= 0.96 {
+                        continue;
+                    }
+                    let t_rad = ((0.96 - r_ellip) / (0.96 - 0.28)).clamp(0.0, 1.0);
+                    let smooth_rad = t_rad * t_rad * (3.0 - 2.0 * t_rad);
+                    let s = pv.view.size as f32;
+                    let margin = fx.min(fy).min(s - fx).min(s - fy);
+                    let frame_t = (margin / (0.22 * s)).clamp(0.0, 1.0);
+                    let frame_w = frame_t * frame_t * (3.0 - 2.0 * frame_t);
+                    let local_alpha = smooth_rad * frame_w;
+                    if local_alpha <= 1e-4 {
+                        continue;
+                    }
+                    let w = facing.powi(5) * edge_w * occ_w;
+                    if w <= 1e-6 {
+                        continue;
+                    }
+                    detail_alpha = detail_alpha.max(local_alpha);
+                    detail_max = detail_max.max(w);
+                    detail_contribs.push(Contrib {
+                        weight: w,
+                        rgb,
+                        delta_n: tan_delta,
+                        rough,
+                        height,
+                    });
+                } else {
+                    let w = facing.powi(5) * edge_w * occ_w;
+                    if w <= 1e-6 {
+                        continue;
+                    }
+                    base_max = base_max.max(w);
+                    base_contribs.push(Contrib {
+                        weight: w,
+                        rgb,
+                        delta_n: tan_delta,
+                        rough,
+                        height,
+                    });
+                }
             }
 
-            if contribs.is_empty() || max_w <= 1e-6 {
+            let combine = |contribs: &[Contrib], max_w: f32| -> Option<([f32; 3], Vec3, f32, f32)> {
+                if contribs.is_empty() || max_w <= 1e-6 {
+                    return None;
+                }
+                let mut rgb = [0.0_f32; 3];
+                let mut delta_n = [0.0_f32; 3];
+                let mut rough = 0.0_f32;
+                let mut height = 0.0_f32;
+                let mut w_total = 0.0_f32;
+                for item in contribs {
+                    let rel = item.weight / max_w;
+                    if rel < 0.14 {
+                        continue;
+                    }
+                    let f = ((rel - 0.14) / 0.86).powi(2);
+                    for ch in 0..3 {
+                        rgb[ch] += f * item.rgb[ch];
+                        delta_n[ch] += f * item.delta_n[ch];
+                    }
+                    rough += f * item.rough;
+                    height += f * item.height;
+                    w_total += f;
+                }
+                if w_total <= 1e-6 {
+                    return None;
+                }
+                let inv = 1.0 / w_total;
+                Some((rgb.map(|v| v * inv), scale(delta_n, inv), rough * inv, height * inv))
+            };
+
+            let base_res = combine(&base_contribs, base_max);
+            let detail_res = combine(&detail_contribs, detail_max);
+            let final_res = match (base_res, detail_res) {
+                (Some((bc, bd, br, bh)), Some((dc, dd, dr, dh))) => {
+                    let a = detail_alpha.clamp(0.0, 1.0);
+                    let ia = 1.0 - a;
+                    Some((
+                        std::array::from_fn(|ch| ia * bc[ch] + a * dc[ch]),
+                        add(scale(bd, ia), scale(dd, a)),
+                        ia * br + a * dr,
+                        ia * bh + a * dh,
+                    ))
+                }
+                (Some(b), None) => Some(b),
+                (None, Some(d)) => Some(d),
+                (None, None) => None,
+            };
+
+            let Some((rgb, delta_n, rough, height)) = final_res else {
                 return Some(TexelSample {
                     colour: [0.5, 0.5, 0.5],
                     world_delta: [0.0; 3],
@@ -1078,34 +1246,12 @@ pub fn project_views_to_maps_with_details(
                     tan_b: b_vec,
                     base_n: n,
                 });
-            }
-
-            // Dominant-view focus: keep views >= 15% of best view's weight with smooth quadratic ramp.
-            let mut rgb = [0.0_f32; 3];
-            let mut delta_n = [0.0_f32; 3];
-            let mut rough = 0.0_f32;
-            let mut height = 0.0_f32;
-            let mut w_total = 0.0_f32;
-            for item in &contribs {
-                let rel = item.weight / max_w;
-                if rel < 0.15 {
-                    continue;
-                }
-                let f = ((rel - 0.15) / 0.85).powi(2);
-                for ch in 0..3 {
-                    rgb[ch] += f * item.rgb[ch];
-                    delta_n[ch] += f * item.delta_n[ch];
-                }
-                rough += f * item.rough;
-                height += f * item.height;
-                w_total += f;
-            }
-            let inv = 1.0 / w_total.max(1e-6);
+            };
             Some(TexelSample {
-                colour: rgb.map(|v| v * inv),
-                world_delta: scale(delta_n, inv),
-                rough: rough * inv,
-                height: height * inv,
+                colour: rgb,
+                world_delta: delta_n,
+                rough,
+                height,
                 projected: true,
                 ao,
                 tan_t: t_vec,
