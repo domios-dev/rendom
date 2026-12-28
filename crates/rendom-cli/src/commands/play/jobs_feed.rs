@@ -624,9 +624,12 @@ mod tests {
         let jobs_dir = dir.join("jobs");
         std::fs::create_dir_all(&jobs_dir).unwrap();
         let farm_file = dir.join("status.json");
+        let now_ms = now_unix_ms();
         std::fs::write(
             &farm_file,
-            r#"{"schema":"rendom.farm.status/1","updated_at_ms":1000,"store_kind":"dir","machines":[{"name":"ROG","local":false,"connected":true,"state":"busy","reason":"","card":null,"job_id":"f1","disk_free_gb":100,"farm_dir_gb":1,"farm_cap_gb":50,"user_idle_s":10,"last_seen_s":0.2,"done_total":5}],"jobs":[{"id":"f1","kind":"farm_render","by":"anna","what":"shot1","object":null,"scene":"a.scene.json","quality":"film","command":"render","state":"running","machines":["ROG"],"done":5,"total":20,"frames_done":5,"frames_total":20,"rate_fps":1.0,"seconds_left":15.0,"priority":0,"last_good_kept":true,"started_at_ms":1000,"updated_at_ms":2000,"error":null}]}"#,
+            format!(
+                r#"{{"schema":"rendom.farm.status/1","updated_at_ms":{now_ms},"store_kind":"dir","machines":[{{"name":"second-pc","local":false,"connected":true,"state":"busy","reason":"","card":null,"job_id":"f1","disk_free_gb":100,"farm_dir_gb":1,"farm_cap_gb":50,"user_idle_s":10,"last_seen_s":0.2,"done_total":5}}],"jobs":[{{"id":"f1","kind":"farm_render","by":"anna","what":"shot1","object":null,"scene":"a.scene.json","quality":"film","command":"render","state":"running","machines":["second-pc"],"done":5,"total":20,"frames_done":5,"frames_total":20,"rate_fps":1.0,"seconds_left":15.0,"priority":0,"last_good_kept":true,"started_at_ms":{now_ms},"updated_at_ms":{now_ms},"error":null}}]}}"#
+            ),
         )
         .unwrap();
 

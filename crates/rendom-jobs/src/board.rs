@@ -20,6 +20,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::types::Progress;
 
+/// Maximum age of a farm `status.json` before active jobs are treated as unresponsive ("no answer").
+pub const STALE_FARM_STATUS_MS: u64 = 30_000;
+
+/// Maximum age of a PID-less external `.job.json` before it is discarded as abandoned.
+pub const STALE_LOCAL_JOB_MS: u64 = 120_000;
+
 /// Schema version shared with `rendom farm status --json` and `status.json`.
 pub const FARM_STATUS_SCHEMA: &str = "rendom.farm.status/1";
 
@@ -279,6 +285,10 @@ pub struct JobEntry {
     pub started_at_ms: u64,
     pub updated_at_ms: u64,
     pub detail: Option<String>,
+    /// OS process id of the external local writer (for dead-process cleanup on crash).
+    pub pid: Option<u32>,
+    /// Creation timestamp of `pid` (prevents PID reuse confusion).
+    pub pid_start_time: u64,
     /// True when this entry came from `rendom.farm.status/1` (remote/farm controlled via `rendom farm`).
     pub is_farm: bool,
 }
@@ -314,6 +324,8 @@ impl JobEntry {
             started_at_ms: now,
             updated_at_ms: now,
             detail: None,
+            pid: None,
+            pid_start_time: 0,
             is_farm: false,
         }
     }
@@ -370,6 +382,8 @@ impl JobEntry {
                 "{}/{} frames ({} in flight)",
                 progress.done, progress.total, progress.in_flight
             )),
+            pid: None,
+            pid_start_time: 0,
             is_farm,
         }
     }
@@ -426,6 +440,10 @@ impl JobEntry {
         push_u64_field(&mut s, "started_at_ms", self.started_at_ms);
         push_u64_field(&mut s, "updated_at_ms", self.updated_at_ms);
         push_opt_str_field(&mut s, "detail", self.detail.as_deref());
+        if let Some(pid) = self.pid {
+            push_u64_field(&mut s, "pid", u64::from(pid));
+            push_u64_field(&mut s, "pid_start_time", self.pid_start_time);
+        }
         match &self.state {
             JobState::Failed {
                 message,
@@ -444,9 +462,13 @@ impl JobEntry {
     }
 
     /// Parse a single [`JobEntry`] from JSON (accepts both `rendom.job/1` and an item from
-    /// `rendom.farm.status/1` `jobs[]`).
+    /// `rendom.farm.status/1` `jobs[]`). Returns `None` on truncated or malformed JSON.
     pub fn from_json(text: &str) -> Option<Self> {
-        let id = extract_json_str(text, "id")?;
+        let trimmed = text.trim();
+        if extract_bracketed_slice(trimmed, 0, b'{', b'}') != Some(trimmed) {
+            return None;
+        }
+        let id = extract_json_str(trimmed, "id")?;
         let scene = extract_json_str(text, "scene");
         let kind_str = extract_json_str(text, "kind").unwrap_or_else(|| "other".to_string());
         let kind = JobKind::from_str_lossy(&kind_str);
@@ -526,6 +548,8 @@ impl JobEntry {
             .or_else(|| extract_json_u64(text, "updated_unix_ms"))
             .unwrap_or(started_at_ms);
         let detail = extract_json_str(text, "detail");
+        let pid = extract_json_u64(text, "pid").and_then(|v| u32::try_from(v).ok());
+        let pid_start_time = extract_json_u64(text, "pid_start_time").unwrap_or(0);
         Some(Self {
             id,
             what,
@@ -547,17 +571,21 @@ impl JobEntry {
             started_at_ms,
             updated_at_ms,
             detail,
+            pid,
+            pid_start_time,
             is_farm,
         })
     }
 }
 
 /// Parse a `rendom.farm.status/1` JSON document into machines and unified [`JobEntry`]s.
+/// Returns `None` cleanly on half-written or truncated JSON.
 pub fn parse_farm_status_json(text: &str) -> Option<FarmStatusSnapshot> {
-    if !text.trim_start().starts_with('{') {
+    let trimmed = text.trim();
+    if extract_bracketed_slice(trimmed, 0, b'{', b'}') != Some(trimmed) {
         return None;
     }
-    let updated_at_ms = extract_json_u64(text, "updated_at_ms").unwrap_or(0);
+    let updated_at_ms = extract_json_u64(trimmed, "updated_at_ms").unwrap_or(0);
     let store_kind = extract_json_str(text, "store_kind").unwrap_or_default();
 
     let mut machines = Vec::new();
@@ -667,7 +695,7 @@ pub struct BoardSnapshot {
     pub failed_count: usize,
     pub distinct_objects: Vec<String>,
     pub elapsed_seconds: u64,
-    /// Quiet summary line following Iris's `iris-background` spec (e.g. `"Refining 3 objects · 40 s"`).
+    /// Quiet summary line for the bottom-left dock (e.g. `"Refining 3 objects · 40 s"`).
     pub summary_line: Option<String>,
     /// Quiet fault clause (`"1 failed"` while active, `"1 not updated · last good kept"` when idle).
     pub fault_line: Option<String>,
@@ -966,6 +994,21 @@ impl JobBoard {
                     && let Ok(text) = fs::read_to_string(&path)
                     && let Some(job) = JobEntry::from_json(&text)
                 {
+                    // Clean up local .job.json files left behind by crashed processes or abandoned runs.
+                    if job.where_.is_local() {
+                        if let Some(pid) = job.pid {
+                            if !crate::sys::is_process_alive(pid, job.pid_start_time) {
+                                let _ = fs::remove_file(&path);
+                                continue;
+                            }
+                        } else if job.state.is_active()
+                            && job.updated_at_ms > 0
+                            && now_ms.saturating_sub(job.updated_at_ms) > STALE_LOCAL_JOB_MS
+                        {
+                            let _ = fs::remove_file(&path);
+                            continue;
+                        }
+                    }
                     merged.insert(job.id.clone(), job);
                 }
             }
@@ -975,8 +1018,27 @@ impl JobBoard {
             && let Ok(text) = fs::read_to_string(&path)
             && let Some(farm) = parse_farm_status_json(&text)
         {
+            let farm_stale = farm.updated_at_ms > 0
+                && now_ms.saturating_sub(farm.updated_at_ms) > STALE_FARM_STATUS_MS;
             machines = farm.machines;
-            for job in farm.jobs {
+            if farm_stale {
+                for m in &mut machines {
+                    if m.state == "busy" || m.state == "free" {
+                        m.state = "no answer".to_string();
+                    }
+                }
+            }
+            for mut job in farm.jobs {
+                let job_stale = farm_stale
+                    || (job.updated_at_ms > 0
+                        && now_ms.saturating_sub(job.updated_at_ms) > STALE_FARM_STATUS_MS);
+                if job_stale && job.state.is_active() {
+                    job.state = JobState::Failed {
+                        message: "No answer from farm".to_string(),
+                        last_good_kept: true,
+                    };
+                    job.seconds_left = None;
+                }
                 merged.insert(job.id.clone(), job);
             }
         }
@@ -1051,7 +1113,7 @@ impl JobBoard {
 
         let distinct_objects: Vec<String> = objects.into_iter().collect();
 
-        // Quiet summary line strictly following Iris's `iris-background` & `iris-jobs` specs:
+        // Quiet summary line for the bottom-left dock:
         // - Keep running and queued counts distinct (`2 running · 1 queued · 40 s`).
         // - Only say `Refining N objects · Xs` when all active items are running object refinements.
         // - Elapsed seconds (never ETA) on the quiet line.
@@ -1075,7 +1137,7 @@ impl JobBoard {
             Some(format!("{active_count} {noun} · {elapsed_seconds} s"))
         };
 
-        // Quiet fault line strictly following Iris's `iris-background/README.md`:
+        // Quiet fault line for the bottom-left dock:
         let fault_line = if failed_count == 0 {
             None
         } else if active_count > 0 {
@@ -1120,13 +1182,19 @@ impl JobBoard {
 }
 
 /// Atomically publish a single external job entry into `dir/<sanitized_id>.job.json` using
-/// `rendom_files::replace` so Windows scanners/readers never see half-written JSON.
+/// `rendom_files::replace` so readers never see half-written JSON. Stamps the current OS PID
+/// and process creation time on local entries so dead/crashed jobs are cleaned up automatically.
 pub fn write_external_job_file(dir: &Path, entry: &JobEntry) -> io::Result<PathBuf> {
     fs::create_dir_all(dir)?;
-    let safe = sanitize_id(&entry.id);
+    let mut stamped = entry.clone();
+    if stamped.where_.is_local() && stamped.pid.is_none() {
+        stamped.pid = Some(std::process::id());
+        stamped.pid_start_time = crate::sys::current_process_start_time();
+    }
+    let safe = sanitize_id(&stamped.id);
     let target = dir.join(format!("{safe}.job.json"));
     let tmp = dir.join(format!("{safe}.job.tmp.{}", std::process::id()));
-    let mut bytes = entry.to_json().into_bytes();
+    let mut bytes = stamped.to_json().into_bytes();
     bytes.push(b'\n');
     fs::write(&tmp, &bytes)?;
     rendom_files::replace(&tmp, &target)?;
@@ -1505,19 +1573,19 @@ mod tests {
         fs::create_dir_all(&jobs_dir).unwrap();
         let farm_file = dir.join("status.json");
 
-        // Write a real Marconi `rendom.farm.status/1` file!
+        // Write a `rendom.farm.status/1` status file.
         let farm_json = r#"{
             "schema": "rendom.farm.status/1",
             "updated_at_ms": 1700000040000,
             "store_kind": "dir",
             "machines": [
                 {
-                    "name": "ROG",
+                    "name": "second-pc",
                     "local": false,
                     "connected": true,
                     "state": "busy",
                     "reason": "",
-                    "card": {"name": "RTX 4090", "driver": "560.94", "vram_total_mb": 24564, "vram_used_mb": 8100, "vram_free_mb": 16464, "gpu_util_pct": 94, "temp_c": 67},
+                    "card": {"name": "GPU-0", "driver": "560.94", "vram_total_mb": 24564, "vram_used_mb": 8100, "vram_free_mb": 16464, "gpu_util_pct": 94, "temp_c": 67},
                     "job_id": "farm-job-1",
                     "disk_free_gb": 420.5,
                     "farm_dir_gb": 12.2,
@@ -1538,7 +1606,7 @@ mod tests {
                     "quality": "film",
                     "command": "render film --range 0f..48f",
                     "state": "running",
-                    "machines": ["ROG"],
+                    "machines": ["second-pc"],
                     "done": 12,
                     "total": 48,
                     "frames_done": 12,
@@ -1608,14 +1676,14 @@ mod tests {
         assert_eq!(snap.local_active, 3);
         assert_eq!(snap.remote_active, 1);
         assert_eq!(snap.machines.len(), 1);
-        assert_eq!(snap.machines[0].name, "ROG");
+        assert_eq!(snap.machines[0].name, "second-pc");
         assert_eq!(
             snap.summary_line.as_deref(),
             Some("2 running · 2 queued · 40 s")
         );
         let json_text = snap.to_json();
         assert!(json_text.contains("\"by\":\"anna\""));
-        assert!(json_text.contains("\"ROG\""));
+        assert!(json_text.contains("\"second-pc\""));
 
         // Stop local job -> signals AtomicBool; stop farm job -> ForwardFarm!
         assert_eq!(
@@ -1632,7 +1700,7 @@ mod tests {
     }
 
     #[test]
-    fn fault_lines_follow_iris_spec_and_json_round_trips() {
+    fn fault_lines_and_json_round_trips() {
         let board = JobBoard::new();
         let t0 = 1_700_000_000_000u64;
 
@@ -1673,5 +1741,59 @@ mod tests {
 
         board.clear_fault_for_object("pillar");
         assert!(board.snapshot(t0 + 16_000).is_healthy_idle());
+    }
+
+    #[test]
+    fn stale_farm_status_reports_no_answer_and_half_written_json_is_ignored() {
+        let dir = std::env::temp_dir().join(format!(
+            "rendom-job-board-stale-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let jobs_dir = dir.join("jobs");
+        fs::create_dir_all(&jobs_dir).unwrap();
+        let farm_file = dir.join("status.json");
+
+        // 1. Half-written / truncated JSON must return None and never panic or pollute the board.
+        fs::write(&farm_file, "{\"schema\":\"rendom.farm.status/1\",\"jobs\":[{\"id\":\"x").unwrap();
+        fs::write(jobs_dir.join("broken.job.json"), "{\"schema\":\"rendom.job/1\",\"id\":\"b").unwrap();
+        let board = JobBoard::with_sources(Some(jobs_dir.clone()), Some(farm_file.clone()));
+        assert!(board.snapshot(1_700_000_050_000).is_healthy_idle());
+
+        // 2. Farm status older than STALE_FARM_STATUS_MS must NOT show as "running" — marks "No answer".
+        let stale_t = 1_700_000_000_000u64;
+        fs::write(
+            &farm_file,
+            format!(
+                r#"{{"schema":"rendom.farm.status/1","updated_at_ms":{stale_t},"store_kind":"dir","machines":[{{"name":"second-pc","local":false,"connected":true,"state":"busy","reason":"","card":null,"job_id":"f1","disk_free_gb":100,"farm_dir_gb":1,"farm_cap_gb":50,"user_idle_s":10,"last_seen_s":1,"done_total":2}}],"jobs":[{{"id":"f1","kind":"farm_render","by":"anna","what":"shot1","object":null,"scene":"a.scene.json","quality":"film","command":"render","state":"running","machines":["second-pc"],"done":3,"total":20,"frames_done":3,"frames_total":20,"rate_fps":1.0,"seconds_left":17.0,"priority":0,"last_good_kept":true,"started_at_ms":{stale_t},"updated_at_ms":{stale_t},"error":null}}]}}"#
+            ),
+        )
+        .unwrap();
+        let snap = board.snapshot(stale_t + 3_600_000); // 1 hour later!
+        assert_eq!(snap.active_count, 0, "stale farm job must NOT appear as running");
+        assert_eq!(snap.failed_count, 1);
+        assert_eq!(snap.machines[0].state, "no answer");
+        assert!(matches!(
+            &snap.jobs[0].state,
+            JobState::Failed { message, last_good_kept: true } if message.contains("No answer")
+        ));
+
+        // 3. Crashed local .job.json with a dead PID is automatically removed from disk.
+        let dead_file = jobs_dir.join("crashed_bake.job.json");
+        fs::write(
+            &dead_file,
+            format!(
+                r#"{{"schema":"rendom.job/1","id":"bake:dead","what":"pillar","object":"pillar","kind":"form_bake","stage":"full","where":"local","local":true,"is_farm":false,"machines":[],"by":"owner","state":"running","done":2,"total":10,"priority":0,"started_at_ms":{stale_t},"updated_at_ms":{stale_t},"pid":99999999,"pid_start_time":12345}}"#
+            ),
+        )
+        .unwrap();
+        let snap2 = board.snapshot(stale_t + 1_000);
+        assert!(
+            !snap2.jobs.iter().any(|j| j.id == "bake:dead"),
+            "dead-PID local job must be discarded"
+        );
+        assert!(!dead_file.exists(), "dead-PID .job.json must be cleaned up from disk");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

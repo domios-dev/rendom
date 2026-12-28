@@ -1,6 +1,6 @@
 //! Native Play-family UI for the quiet background work line ([`WorkBar`], panel 19),
 //! the unified local+farm Jobs popover ([`JobsPopover`], panel 20), and its action tooltip
-//! (panel 21), following Iris's `iris-background` and `iris-jobs` specs.
+//! (panel 21).
 
 use super::jobs_feed::{JobsView, format_duration_short};
 use super::style::look::*;
@@ -77,7 +77,7 @@ impl WorkBar {
             }
         }
 
-        // 32 px hit height without moving the 30 px ink surface (exact Iris spec).
+        // 32 px hit height without moving the 30 px ink surface.
         let hit_y = (y - layout.px(1.0)).max(0);
         let hit_h = height + layout.px(2.0);
         let chev_x = x + pill_w + gap;
