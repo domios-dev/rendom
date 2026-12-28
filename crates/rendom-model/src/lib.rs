@@ -18,6 +18,7 @@ mod regions;
 mod relax;
 mod repair;
 mod round;
+mod round_preview;
 mod view;
 
 pub use atlas::{Atlas, unwrap};
@@ -38,6 +39,7 @@ pub use regions::{Border, Region, RegionKind, Regions, region_picture, regions};
 pub use relax::{Relaxed, relax};
 pub use repair::{Repair, separate};
 pub use round::{History, Round, Settings, read_round, restore};
+pub use round_preview::{BACKGROUND, PANEL, RoundMetrics, RoundPreview, RoundReference};
 pub use view::{Silhouette, compare};
 
 use rendom_core::{Error, Failure};

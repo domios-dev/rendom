@@ -41,7 +41,7 @@ const SHARP: Arg = Arg {
     default: "off",
     about: "Accept intentionally sharp edges and suppress the bevel suggestion.",
 };
-const ERRORS: &[ErrorDoc] = &[
+pub(super) const ERRORS: &[ErrorDoc] = &[
     ErrorDoc {
         code: "model.round",
         failure: Failure::Engine,

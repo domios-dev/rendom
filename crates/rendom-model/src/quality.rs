@@ -17,7 +17,7 @@ pub struct TriangleQuality {
     pub triangles_at_least_15_degrees_pct: f32,
 }
 
-fn key(p: Vec3) -> [u32; 3] {
+pub(crate) fn key(p: Vec3) -> [u32; 3] {
     p.map(|x| if x == 0.0 { 0 } else { x.to_bits() })
 }
 
@@ -30,7 +30,7 @@ struct Vertex {
     flat: bool,
 }
 
-fn audit(mesh: &Mesh) -> (TriangleQuality, HashSet<[u32; 3]>, Vec<f32>) {
+pub(crate) fn audit(mesh: &Mesh) -> (TriangleQuality, HashSet<[u32; 3]>, Vec<f32>) {
     let mut vertices = BTreeMap::<[u32; 3], Vertex>::new();
     for edge in topology(mesh).values() {
         for p in edge.endpoints {
