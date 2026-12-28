@@ -27,6 +27,10 @@ StructuredBuffer<ShaftColumn> shaft_columns;
 #if WATER_REFLECTION
 #include "water_reflection.slang"
 #endif
+#if SURFACE_BOUNCE
+#include "bounce_samples.slang"
+StructuredBuffer<BounceSample> bounce_columns;
+#endif
 #if COLD_COLUMNS
 #include "cold_columns.slang"
 StructuredBuffer<ColdColumn> cold_columns;
@@ -204,6 +208,9 @@ float3 drawnLight(Far l, Skin k, float3 view, float3 way, float3 col_in, inout f
 float3 edgeLight(Far l, Hit h, Skin k, float3 view, float pixel)
 {
     if (l.edges <= 0.0 || l.strength <= 0.0 || h.row == NO_PIECE) return float3(0.0);
+    // Final's shape table gives smooth meshes and letters two disjoint faces.
+    // They have no block edge to paint across the surface.
+    if (shape_at(h.row).y == 2u) return float3(0.0);
     PieceRest r = restOf(h.row);
     float3 p = r.anchor_place + rotate(r.anchor_turn, h.pattern_point);
     float3 half_size = 0.5 * r.full_size;
@@ -490,6 +497,49 @@ void applyFog(LookStage st, Ray ray, float hit_dist, uint object, uint2 pixel, i
     colour = sum + left * colour;
 }
 
+float3 skyProbe(LookStage st, Hit h, Skin k, uint2 pixel, uint packed_face)
+{
+    float3 t_a, t_b;
+    frame_of(k.normal, t_a, t_b);
+    float2 u = even(pixel, RANDOM_LOOK + PAIR_NEXT);
+    float r = sqrt(u.x);
+    float ang = TURN * u.y;
+    float3 bdir = normalize(t_a * (r * cos(ang)) + t_b * (r * sin(ang)) + k.normal * sqrt(max(0.0, 1.0 - u.x)));
+    float sky_vis;
+#if MESHES
+    if (packed_face == LOD_RECEIVER_FACE)
+        sky_vis = lodShadow(h, bdir, 30.0, min(0.02, 0.5 * frame.pixel * h.distance));
+    else
+#endif
+    sky_vis = traceShadow(off_surface(h, 0.0, bdir), bdir, 30.0);
+    float3 amb_sky = sky_light(st.sky, bdir) + moon_glow(st.moon, bdir) + st.sky.fill * lerp(1.0, 0.5 + 0.5 * bdir.z, st.sky.fill_up);
+    float3 bounce_spill = st.sky.fill * 0.25 + far_light(st.key, h.place) * 0.04;
+    return lerp(bounce_spill, amb_sky, sky_vis);
+}
+
+#if SURFACE_BOUNCE
+float4 surfaceBounceAt(uint2 pixel, Hit h)
+{
+    uint2 size = bounceSize();
+    float2 at = (float2(pixel) + 0.5) * 0.25 - 0.5;
+    int2 base = int2(floor(at));
+    float2 frac = at - floor(at);
+    float4 sum = float4(0.0);
+    [unroll]
+    for (int dy = 0; dy <= 1; dy++)
+        [unroll]
+        for (int dx = 0; dx <= 1; dx++)
+        {
+            uint2 p = uint2(clamp(base + int2(dx, dy), int2(0), int2(size) - 1));
+            BounceSample sample = bounce_columns[p.y * size.x + p.x];
+            float w = bounceWeight(sample, h.object, h.distance, h.normal)
+                * (dx == 0 ? 1.0 - frac.x : frac.x) * (dy == 0 ? 1.0 - frac.y : frac.y);
+            sum += w * float4(sample.colour, 1.0);
+        }
+    return float4(sum.rgb / max(sum.w, 1e-6), smoothstep(0.03, 0.24, sum.w));
+}
+#endif
+
 [shader("compute")] [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -529,11 +579,15 @@ void main(uint3 id : SV_DispatchThreadID)
     float dim_scale = 1.0 - float(s.is_lamp >> DIM_AT) / 255.0;
     float3 sum = k.glow;
     float arrives = 0.0;
+#if SURFACE_BOUNCE
+    float key_facing = 0.0;
+#endif
 
     bool has_albedo = any(k.colour > 1e-5) || any(k.mirror > 1e-5);
     Far far_lights[2] = { st.key, st.rim };
+    uint packed_face = 0u;
 #if MESHES
-    uint packed_face = face_normals[at];
+    packed_face = face_normals[at];
 #endif
 
     // Edge light on box/stone edges.
@@ -562,6 +616,9 @@ void main(uint3 id : SV_DispatchThreadID)
             lit = traceShadow(off_surface(h, 0.0, way), way, FARTHEST);
         }
         float3 col = far_light(l, h.place);
+#if SURFACE_BOUNCE
+        if (i == 0u) key_facing = lit * saturate(dot(k.normal, way));
+#endif
         arrives += lit * saturate(dot(k.normal, way)) * brightness(col);
         float3 line = drawnLight(l, k, view, way, col, col);
         float3 all = leavesLight(h, s, k, view, lit, way, i, col);
@@ -677,22 +734,23 @@ void main(uint3 id : SV_DispatchThreadID)
     // 1-ray lightweight bounce / colored sky-fill probe for non-flat diffuse surfaces.
     if (any(k.colour > 1e-3) && (frame.bounces > 0u || any(st.sky.fill > 1e-5) || any(st.sky.low > 1e-5)))
     {
-        float3 t_a, t_b;
-        frame_of(k.normal, t_a, t_b);
-        float2 u = even(pixel, RANDOM_LOOK + PAIR_NEXT);
-        float r = sqrt(u.x);
-        float ang = TURN * u.y;
-        float3 bdir = normalize(t_a * (r * cos(ang)) + t_b * (r * sin(ang)) + k.normal * sqrt(max(0.0, 1.0 - u.x)));
-        float sky_vis;
-#if MESHES
-        if (packed_face == LOD_RECEIVER_FACE)
-            sky_vis = lodShadow(h, bdir, 30.0, min(0.02, 0.5 * frame.pixel * h.distance));
-        else
+        float4 indirect = float4(0.0);
+#if SURFACE_BOUNCE
+        // Keep painted highlights and strongly lit faces on their original
+        // path. The sampled return fills the dark sides of those forms.
+        float brightest = max(sum.r, max(sum.g, sum.b));
+        if (sparams.surface_bounce != 0u && key_facing < 0.12 && brightest < 0.20 && k.normal.z < 0.84 &&
+            (s.is_lamp & FAST_WATER) == 0u)
+        {
+            indirect = surfaceBounceAt(pixel, h);
+            indirect.w *= (1.0 - smoothstep(0.02, 0.12, key_facing))
+                * (1.0 - smoothstep(0.08, 0.20, brightest));
+        }
 #endif
-        sky_vis = traceShadow(off_surface(h, 0.0, bdir), bdir, 30.0);
-        float3 amb_sky = sky_light(st.sky, bdir) + moon_glow(st.moon, bdir) + st.sky.fill * lerp(1.0, 0.5 + 0.5 * bdir.z, st.sky.fill_up);
-        float3 bounce_spill = st.sky.fill * 0.25 + far_light(st.key, h.place) * 0.04;
-        sum += k.colour * lerp(bounce_spill, amb_sky, sky_vis);
+        float3 environment = indirect.rgb;
+        if (indirect.w < 1.0)
+            environment = lerp(skyProbe(st, h, k, pixel, packed_face), environment, indirect.w);
+        sum += k.colour * environment;
     }
 
 #if REFLECTED_LAYER_FOG

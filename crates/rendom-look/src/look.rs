@@ -2823,6 +2823,20 @@ impl<'a> Look<'a> {
         uses_cold_fog(self.film.scene)
     }
 
+    /// Can an active key light contribute a diffuse bounce in Fast?
+    pub fn fast_surface_bounce(&self) -> bool {
+        let scene = self.film.scene;
+        scene.looks.values().any(|look| look.kind.as_str() == "light.key")
+            && scene.looks.iter()
+                .find(|(_, look)| look.kind.as_str() == "picture.finish")
+                .is_none_or(|(name, look)| {
+                    let bounces = look.values.iter().find(|(key, _)| key.as_str() == "bounces");
+                    let track = format!("{name}.bounces");
+                    bounces.is_none_or(|(_, value)| value[0] > 0.0)
+                        || scene.tracks.keys().any(|key| key.as_str() == track)
+                })
+    }
+
     /// Can this scene use the Fast key shaft columns at any moment?
     pub fn fast_key_shafts(&self) -> bool {
         let scene = self.film.scene;
@@ -2911,6 +2925,14 @@ impl<'a> Look<'a> {
             foggy,
             key_shafts,
             cold_fog: v.set.fog.cold > 0.0 && v.set.fog.dense > 0.0,
+            bounce_objects: if frame.bounces > 0
+                && v.set.key.strength > 0.0
+                && v.set.key.colour.iter().any(|&value| value > 0.0)
+            {
+                frame.objects
+            } else {
+                0
+            },
         })
     }
 
@@ -3038,6 +3060,7 @@ pub struct FastStage {
     pub foggy: bool,
     pub key_shafts: bool,
     pub cold_fog: bool,
+    pub bounce_objects: u32,
 }
 
 pub(crate) fn finish_values(

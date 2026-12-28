@@ -22,7 +22,7 @@ use crate::values::{COPY_ROWS, Values, buffer_name};
 use rayon::prelude::*;
 use rendom_core::math::Vec3;
 use rendom_core::{Digest, Error, PieceNow, PieceRest, Ray};
-use rendom_geometry::{HIT_BYTES, Now};
+use rendom_geometry::{HIT_BYTES, Now, RasterData};
 use rendom_gpu::{
     ClearColor, CompareOp, Device, Format, GraphicsPipeline, GraphicsPipelineDesc, ImageDesc, Kernel,
 };
@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 
 const SHOWN_BYTES: u64 = 56;
 const SHAFT_COLUMN_BYTES: u64 = 32;
+const BOUNCE_SAMPLE_BYTES: u64 = 24;
 const EDGE_STRIDE: u32 = 512;
 const KIND_MESH: u32 = 1;
 const DEFAULT_MAX_PIXEL_ERROR: f32 = 0.5;
@@ -142,6 +143,7 @@ struct FastShadeParams {
     max_edges: u32,
     shaft_grid: u32,
     has_unlit: u32,
+    surface_bounce: u32,
 }
 
 #[repr(C)]
@@ -196,6 +198,26 @@ impl<'g, 'k> Bind<'g, 'k> {
         }
         self
     }
+    fn reflection_geometry(mut self, raster: &RasterData, stage: &FastStage, with_unlit: bool) -> Self {
+        self = self
+            .read("refl_unlit", if with_unlit { raster.unlit } else { raster.landed })
+            .read("refl_now", raster.now)
+            .read("refl_named", stage.named)
+            .read("refl_plain", stage.slots[0])
+            .read("refl_stone", stage.slots[1])
+            .read("refl_pane", stage.slots[3])
+            .read("refl_metal", stage.slots[4])
+            .read("refl_mesh_look", stage.mesh_looks);
+        if let Some([mesh_of, meshes, triangles, corners, _, colours]) = raster.meshes {
+            self = self
+                .read("mesh_of", mesh_of)
+                .read("meshes", meshes)
+                .read("refl_triangles", triangles)
+                .read("refl_corners", corners)
+                .read("refl_colours", colours);
+        }
+        self
+    }
     fn write(mut self, name: &str, id: impl Into<Id>) -> Self {
         if self.wants(name) {
             self.pass = self.pass.write(name, id);
@@ -242,6 +264,7 @@ pub(crate) struct Fast<'a> {
     shaft_grid: Option<[Kernel; 2]>,
     cold_columns: Option<[Kernel; 2]>,
     water_reflection: bool,
+    surface_bounce: Option<[Kernel; 3]>,
     composite: Kernel,
     points: Option<FastPoints>,
     finish_u8: Kernel,
@@ -453,13 +476,15 @@ impl<'a> Fast<'a> {
         let key_shafts = look.fast_key_shafts();
         let cold_columns = look.fast_cold_fog();
         let water_reflection = surf_specs.iter().any(|spec| spec.pass == "surface.water");
+        let surface_bounce = look.fast_surface_bounce();
         let shade_template = shaders
             .engine("fast/shade.slang")
             .define("MESHES", u32::from(has_meshes))
             .define("SKINS", u32::from(has_skins))
             .define("KEY_SHAFT_GRID", u32::from(key_shafts))
             .define("COLD_COLUMNS", u32::from(cold_columns))
-            .define("WATER_REFLECTION", u32::from(water_reflection));
+            .define("WATER_REFLECTION", u32::from(water_reflection))
+            .define("SURFACE_BOUNCE", u32::from(surface_bounce));
         let shade_srcs = look.fast_shade_sources(shade_template)?;
         let comp_base = with_library(shaders.engine("fast/composite.slang"));
         let mut comp_src = comp_base
@@ -492,6 +517,20 @@ impl<'a> Fast<'a> {
                 batch.push(sources[0].clone());
             }
         }
+        if surface_bounce {
+            batch.push(with_library(
+                shaders.engine("fast/bounce_tints.slang").define("BUILD_BOUNCE_TINTS", 1),
+            ));
+            let bounce = shaders.engine("fast/bounce_columns.slang");
+            let sources = look.fast_shade_sources(
+                bounce.clone()
+                    .define("MESHES", u32::from(has_meshes))
+                    .define("TRACE_SURFACE_BOUNCE", 1)
+                    .define("BOUNCE_FILTER", 0),
+            )?;
+            batch.push(sources[0].clone());
+            batch.push(with_library(bounce.define("BOUNCE_FILTER", 1)));
+        }
         for spec in &surf_specs {
             batch.push(spec.primary.clone());
             batch.push(spec.edge.clone());
@@ -514,6 +553,13 @@ impl<'a> Fast<'a> {
             [
                 compiled.next().expect("fast cold bounds"),
                 compiled.next().expect("fast cold march"),
+            ]
+        });
+        let surface_bounce = surface_bounce.then(|| {
+            [
+                compiled.next().expect("fast bounce tints"),
+                compiled.next().expect("fast bounce columns"),
+                compiled.next().expect("fast bounce filter"),
             ]
         });
         let mut surfaces = Vec::with_capacity(surf_specs.len());
@@ -567,6 +613,7 @@ impl<'a> Fast<'a> {
             shaft_grid,
             cold_columns,
             water_reflection,
+            surface_bounce,
             composite,
             points,
             finish_u8,
@@ -1362,6 +1409,11 @@ impl<'a> Fast<'a> {
         let key_shafts = self.shaft_grid.as_ref().filter(|_| {
             stage.key_shafts && (raster.has_landed || raster.has_flying || raster.plane_count > 0)
         });
+        let surface_bounce = self.surface_bounce.as_ref().filter(|_| {
+            stage.bounce_objects > 0
+                && (raster.has_landed || raster.has_flying || raster.plane_count > 0)
+        });
+        let has_unlit = self.water_reflection && raster.has_unlit;
         let sparams_primary = FastShadeParams {
             has_landed: u32::from(raster.has_landed),
             has_flying: u32::from(raster.has_flying),
@@ -1370,7 +1422,8 @@ impl<'a> Fast<'a> {
             edge_mode: 0,
             max_edges,
             shaft_grid: u32::from(key_shafts.is_some()),
-            has_unlit: u32::from(self.water_reflection && raster.has_unlit),
+            has_unlit: u32::from(has_unlit),
+            surface_bounce: u32::from(surface_bounce.is_some()),
         };
         let shaft_columns = if let Some([march, filter]) = key_shafts {
             let size = size.map(|n| n.div_ceil(4));
@@ -1426,6 +1479,47 @@ impl<'a> Fast<'a> {
             hits
         };
         let reflection_view = (hits, shown);
+        let bounce_columns = if let Some([collect, trace, filter]) = surface_bounce {
+            let tints = passes.temp_buffer("bounce tints", 32 * u64::from(stage.bounce_objects));
+            passes.fill(tints, 0);
+            Bind::new(&mut passes, "fast bounce tints", collect)
+                .constants("frame", &stage.frame)
+                .read("hits", hits)
+                .read("shown", shown)
+                .read("names", stage.named)
+                .update("bounce_tints", tints)
+                .threads(size.map(|n| n.div_ceil(16)));
+            let grid = size.map(|n| n.div_ceil(4));
+            let bytes = u64::from(grid[0]) * u64::from(grid[1]) * BOUNCE_SAMPLE_BYTES;
+            let sampled = passes.temp_buffer("bounce samples", bytes);
+            let filtered = passes.temp_buffer("filtered bounce", bytes);
+            Bind::new(&mut passes, "fast bounce trace", trace)
+                .constants("frame", &stage.frame)
+                .constants("sparams", &sparams_primary)
+                .fog_wind(stage.fog_wind)
+                .read("hits", hits)
+                .read("shown", shown)
+                .read("stage", stage.stage)
+                .read("rest", rest)
+                .read("copy_rest", stage.copies)
+                .read("planes", raster.planes)
+                .read("landed", raster.landed)
+                .read("flying", raster.flying)
+                .read("bounce_tints", tints)
+                .read("refl_view_hits", hits)
+                .read("refl_view_surfaces", shown)
+                .reflection_geometry(&raster, &stage, has_unlit)
+                .write("bounce_out", sampled)
+                .threads(grid);
+            Bind::new(&mut passes, "fast bounce filter", filter)
+                .constants("frame", &stage.frame)
+                .read("bounce_in", sampled)
+                .write("bounce_out", filtered)
+                .threads(grid);
+            filtered
+        } else {
+            stage.named
+        };
         let shade_passes = [
             ("fast shade", hits, rays, shown, skins, primary_light, size),
             (
@@ -1455,6 +1549,7 @@ impl<'a> Fast<'a> {
                 .read("stage", stage.stage)
                 .read("shaft_columns", shaft_columns)
                 .read("cold_columns", cold_columns)
+                .read("bounce_columns", bounce_columns)
                 .read("lamps", stage.lamps)
                 .read("briefs", stage.briefs)
                 .read("clusters", stage.clusters)
@@ -1473,24 +1568,9 @@ impl<'a> Fast<'a> {
                 .write("out_share", share);
             if self.water_reflection {
                 shade = shade
-                    .read("refl_unlit", if raster.has_unlit { raster.unlit } else { raster.landed })
-                    .read("refl_now", raster.now)
-                    .read("refl_named", stage.named)
+                    .reflection_geometry(&raster, &stage, has_unlit)
                     .read("refl_view_hits", reflection_view.0)
-                    .read("refl_view_surfaces", reflection_view.1)
-                    .read("refl_plain", stage.slots[0])
-                    .read("refl_stone", stage.slots[1])
-                    .read("refl_pane", stage.slots[3])
-                    .read("refl_metal", stage.slots[4])
-                    .read("refl_mesh_look", stage.mesh_looks);
-                if let Some([mesh_of, meshes, triangles, corners, _, colours]) = raster.meshes {
-                    shade = shade
-                        .read("mesh_of", mesh_of)
-                        .read("meshes", meshes)
-                        .read("refl_triangles", triangles)
-                        .read("refl_corners", corners)
-                        .read("refl_colours", colours);
-                }
+                    .read("refl_view_surfaces", reflection_view.1);
             }
             if let Some(faces) = mesh_faces {
                 shade = shade.read("face_normals", faces[i]);
