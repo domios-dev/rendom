@@ -60,7 +60,7 @@ pub use cache::{GeometryCache, GeometryCacheStats, load_prepared, save_prepared}
 pub use geometry::WireCamera;
 pub use geometry::{
     Compile, Counts, EVERYWHERE, Geometry, HIT_BYTES, Moment, Now, PIECE_BYTES, RAY_BYTES,
-    RasterData, RasterMeshDraw, RasterMeshletData, with_field,
+    RasterData, RasterInstancedMeshDraw, RasterMeshDraw, RasterMeshletData, with_field,
 };
 pub use forms::FormKind;
 pub use layers::{Layers, Next, View, Wanted};

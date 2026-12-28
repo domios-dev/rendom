@@ -12,7 +12,7 @@ static const uint SEEN_CAMERA   = 1u;
 #include "raster_camera.slang"
 #endif
 
-#if MODE == 0
+#if MODE == 0 || MODE == 5
 struct DrawPush
 {
     uint row;
@@ -47,11 +47,24 @@ struct PlaneRest
 };
 #endif
 
-#if MODE == 0 || MODE == 1 || MODE == 4
+#if MODE == 0 || MODE == 1 || MODE == 4 || MODE == 5
 StructuredBuffer<PieceRest> rest;
 StructuredBuffer<PieceNow> now;
 #endif
 #if MODE == 0
+StructuredBuffer<float3> mesh_corners;
+#elif MODE == 5
+struct CopyRest
+{
+    uint first;
+    uint model;
+    float scale;
+    float2 lean;
+    uint number;
+    uint row_of;
+};
+StructuredBuffer<CopyRest> copy_rest;
+StructuredBuffer<uint> copy_mesh_rows;
 StructuredBuffer<float3> mesh_corners;
 #elif MODE == 4
 StructuredBuffer<float3> mesh_corners;
@@ -125,6 +138,34 @@ VSOut vs_mesh_lod(uint vid : SV_VertexID, uint draw_id : SV_DrawIndex)
     PieceRest r = rest[row];
     float3 u = mesh_corners[meta.first_corner + vid];
     float3 w = pieceMiddle(r, n) + rotate(n.turn, u * (0.5 * n.size));
+    o.pos = projectWorld(w);
+    return o;
+}
+#endif
+
+#if MODE == 5
+[shader("vertex")]
+VSOut vs_mesh_instanced(uint vid : SV_VertexID, uint iid : SV_InstanceID)
+{
+    VSOut o;
+    uint row = copy_mesh_rows[draw.row + iid];
+    o.packed = (draw.kind << 28u) | row;
+    o.first_tri = draw.first_tri;
+    PieceNow n = now[row];
+    if (any(n.size <= 0.0))
+    {
+        o.pos = float4(0.0, 0.0, -1.0, 1.0);
+        return o;
+    }
+    PieceRest r = rest[row];
+    CopyRest k = copy_rest[row];
+    PieceRest body = rest[k.first];
+    float3 u = mesh_corners[draw.first_corner + vid];
+    float3 local = u * (0.5 * body.full_size * k.scale);
+    float3 in_model = rotate(body.rest_turn, local) + body.rest_place * k.scale;
+    float3 grown = n.size / max(r.full_size, float3(1e-8));
+    float3 p = rotate(n.turn, in_model * grown);
+    float3 w = n.place + float3(p.xy + k.lean * p.z, p.z);
     o.pos = projectWorld(w);
     return o;
 }

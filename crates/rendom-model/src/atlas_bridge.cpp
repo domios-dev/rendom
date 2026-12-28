@@ -4,7 +4,8 @@
 
 extern "C" xatlas::Atlas* model_atlas(const float* places, const float* normals,
     uint32_t vertices, const uint32_t* indices, uint32_t count, const uint32_t* materials,
-    uint32_t size, uint32_t padding, uint32_t* info)
+    uint32_t size, uint32_t padding, float normal_dev, float normal_seam, float max_cost,
+    float roundness, float straightness, float max_chart_area, uint32_t* info)
 {
     auto* atlas = xatlas::Create();
     xatlas::MeshDecl mesh;
@@ -22,12 +23,22 @@ extern "C" xatlas::Atlas* model_atlas(const float* places, const float* normals,
         return nullptr;
     }
     xatlas::ChartOptions charts;
-    charts.normalSeamWeight = 1001.0f;
-    charts.fixWinding = true;
+    // Allow xatlas to merge adjacent curved triangles by angle rather than
+    // cutting a seam along every smooth normal step (>1000 forces hard splits).
+    charts.normalDeviationWeight = normal_dev;
+    charts.normalSeamWeight = normal_seam;
+    charts.maxCost = max_cost;
+    charts.roundnessWeight = roundness;
+    charts.straightnessWeight = straightness;
+    charts.maxChartArea = max_chart_area;
+    charts.maxIterations = 2;
+    charts.fixWinding = false;
+    xatlas::ComputeCharts(atlas, charts);
+
     xatlas::PackOptions pack;
     pack.resolution = size;
     pack.padding = padding;
-    xatlas::Generate(atlas, charts, pack);
+    xatlas::PackCharts(atlas, pack);
     if (atlas->meshCount != 1 || atlas->atlasCount != 1 || atlas->meshes[0].indexCount != count
         || !atlas->width || !atlas->height) {
         xatlas::Destroy(atlas);

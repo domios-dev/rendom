@@ -388,6 +388,17 @@ void meshFace(OwnRay own, uint row, uint triangle, float2 shares, out float3 nor
         float3 n = side * normals[k];
         shift -= share[k] * min(dot(place - places[k], n), 0.0) * n;
     }
+    // C0-continuous tangent-plane clearance across shared edges (handles saddle
+    // and concave creases as well as convex domes without seams on large meshes).
+    // Active only where the smooth normal bends noticeably from the flat face;
+    // zero on flat triangles and nearly-flat multi-km terrain.
+    float face_len2 = dot(face, face);
+    float bend = face_len2 > 0.0 ? smoothstep(0.998, 0.985, dot(face * rsqrt(face_len2), normal)) : 0.0;
+    float3 lifted = place + shift;
+    float rem = 2.5 * bend * (share.x * max(dot(places[0] - lifted, normal), 0.0)
+                            + share.y * max(dot(places[1] - lifted, normal), 0.0)
+                            + share.z * max(dot(places[2] - lifted, normal), 0.0));
+    shift += rem * normal;
 }
 
 // The colour that the corners of a mesh give this place. It multiplies that of the look, as the tone of a piece does.

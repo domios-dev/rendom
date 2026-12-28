@@ -684,7 +684,94 @@ fn to_add_in_words(words: &[String]) -> Result<Vec<SceneOp>, Error> {
         let pair = pair.split_once('=').ok_or_else(|| usage_error(format!("\"{pair}\" is not KEY=VALUE"), &whole()))?;
         put(&mut item, pair.0, Some(value_of(pair.0, pair.1)?))?;
     }
+    if item.get("class").and_then(Value::as_str) == Some("air") {
+        return air_volume_add_ops(name, item);
+    }
     Ok(vec![SceneOp::Add { collection: list_of(&item).to_owned(), item }])
+}
+
+/// Expands `rendom scene add NAME class=air [preset=...] [shape=...] [dense=...] ...` into an
+/// air volume object plus its matching `air.volume` / `air.cloud` / `air.smoke` look.
+fn air_volume_add_ops(name: &str, mut item: Value) -> Result<Vec<SceneOp>, Error> {
+    let obj = item.as_object_mut().expect("object");
+    let preset_name = obj.remove("preset").and_then(|v| v.as_str().map(str::to_owned));
+    let look_kind = obj.remove("kind").and_then(|v| v.as_str().map(str::to_owned));
+
+    let mut build = obj
+        .remove("build")
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    build.entry("kind".to_owned()).or_insert_with(|| json!("volume"));
+    for key in ["shape", "path", "radius", "outline", "mould", "map", "grid", "seed"] {
+        if let Some(val) = obj.remove(key) {
+            build.insert(key.to_owned(), val);
+        }
+    }
+    obj.insert("build".to_owned(), Value::Object(build));
+
+    // Inline volume look knobs passed right on `scene add` (e.g. `dense=0.12 embers=5`).
+    let vol_knobs: Vec<String> = rendom_look::knobs("air.volume")
+        .into_iter()
+        .map(|k| k.name.into_owned())
+        .collect();
+    let mut inline_values = Map::new();
+    for knob in &vol_knobs {
+        if let Some(val) = obj.remove(knob.as_str()) {
+            let arr = match val {
+                Value::Array(a) => Value::Array(a),
+                other => Value::Array(vec![other]),
+            };
+            inline_values.insert(knob.clone(), arr);
+        }
+    }
+
+    let mut ops = Vec::new();
+    let explicit_look = obj.get("look").and_then(Value::as_str).map(str::to_owned);
+    if preset_name.is_some() || look_kind.is_some() || !inline_values.is_empty() || explicit_look.is_none() {
+        let look_name = explicit_look.unwrap_or_else(|| name.to_owned());
+        let mut look_map = Map::new();
+        if let Some(preset) = &preset_name {
+            let found = rendom_shading::presets::find(preset).ok_or_else(|| {
+                Error::new(
+                    Failure::NotFound,
+                    "preset.unknown",
+                    format!("unknown air preset \"{preset}\""),
+                    "try: hall_mist, thick_fog, valley_fog, cumulus, stratus, storm_front, sea_of_clouds, stylised_cloud, chimney_smoke, ember_smoke, steam, falling_dust",
+                )
+            })?;
+            look_map.insert("kind".to_owned(), json!(found.kind));
+            let mut vals = Map::new();
+            for (k, v) in found.values {
+                let arr = match v {
+                    rendom_shading::presets::PresetValue::Number(n) => json!([n]),
+                    rendom_shading::presets::PresetValue::Three(t) => json!(t),
+                };
+                vals.insert((*k).to_owned(), arr);
+            }
+            for (k, v) in inline_values {
+                vals.insert(k, v);
+            }
+            if !vals.is_empty() {
+                look_map.insert("values".to_owned(), Value::Object(vals));
+            }
+        } else {
+            let kind = look_kind.unwrap_or_else(|| "air.volume".to_owned());
+            look_map.insert("kind".to_owned(), json!(kind));
+            if !inline_values.is_empty() {
+                look_map.insert("values".to_owned(), Value::Object(inline_values));
+            }
+        }
+        obj.insert("look".to_owned(), json!(look_name));
+        ops.push(SceneOp::Set {
+            path: format!("looks.{look_name}"),
+            value: Value::Object(look_map),
+        });
+    }
+    ops.push(SceneOp::Add {
+        collection: "objects".to_owned(),
+        item,
+    });
+    Ok(ops)
 }
 
 /// The keys of a new or changed thing out of `KEY=VALUE` words, its name among them.

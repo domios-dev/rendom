@@ -30,6 +30,7 @@ struct WaterReflectionHit
 {
     float distance;
     uint object;
+    uint fallback_object;
     uint seed;
     float3 colour;
     float3 normal;
@@ -59,6 +60,11 @@ void reflect_accel_hit(uint row, uint triangle, uint geom_idx, float ray_t, floa
     }
     hit.distance = ray_t;
     hit.object = r.object;
+#if COPY_BITS
+    hit.fallback_object = isInCopy(row) ? rest[pieceRow(row)].object : 0u;
+#else
+    hit.fallback_object = 0u;
+#endif
     hit.seed = r.seed;
     hit.colour = r.colour;
     float3 normal = float3(0.0);
@@ -104,7 +110,8 @@ void reflect_accel(RaytracingAccelerationStructure accel, RayDesc ray, bool at_r
     q.Proceed();
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return;
 #if MESHES
-    if (local > 0.0 && q.CommittedInstanceID() == receiver && !q.CommittedTriangleFrontFace() &&
+    uint inst = receiver != NO_PIECE ? pieceRow(receiver) : NO_PIECE;
+    if (local > 0.0 && q.CommittedInstanceID() == inst && !q.CommittedTriangleFrontFace() &&
         q.CommittedRayT() < local)
     {
         RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> retry;
@@ -112,7 +119,7 @@ void reflect_accel(RaytracingAccelerationStructure accel, RayDesc ray, bool at_r
         while (retry.Proceed())
         {
             if (retry.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
-            if (retry.CandidateInstanceID() != receiver || retry.CandidateTriangleFrontFace() ||
+            if (retry.CandidateInstanceID() != inst || retry.CandidateTriangleFrontFace() ||
                 retry.CandidateTriangleRayT() >= local)
                 retry.CommitNonOpaqueTriangleHit();
         }
@@ -130,7 +137,7 @@ void reflect_accel(RaytracingAccelerationStructure accel, RayDesc ray, bool at_r
 
 WaterReflectionHit reflect_scene_filtered(RayDesc ray, uint mask, uint receiver, float local)
 {
-    WaterReflectionHit hit = {ray.TMax, 0u, 0u, float3(1.0), float3(0.0, 0.0, 1.0)};
+    WaterReflectionHit hit = {ray.TMax, 0u, 0u, 0u, float3(1.0), float3(0.0, 0.0, 1.0)};
     if (sparams.has_landed != 0u) reflect_accel(landed, ray, true, mask, receiver, local, hit);
     if (sparams.has_flying != 0u) reflect_accel(flying, ray, false, mask, receiver, local, hit);
     if (mask == MIRROR_MASK && sparams.has_unlit != 0u) reflect_accel(refl_unlit, ray, false, mask, receiver, local, hit);
@@ -143,7 +150,7 @@ WaterReflectionHit reflect_scene_filtered(RayDesc ray, uint mask, uint receiver,
         if (abs(way.z) < 1e-8) continue;
         float t = (0.5 * plane.size.z - origin.z) / way.z;
         if (t <= ray.TMin || t >= hit.distance || any(abs(origin.xy + way.xy * t) > 0.5 * plane.size.xy)) continue;
-        hit = {t, plane.object, plane.object, float3(1.0), rotate(plane.turn, float3(0.0, 0.0, 1.0))};
+        hit = {t, plane.object, 0u, plane.object, float3(1.0), rotate(plane.turn, float3(0.0, 0.0, 1.0))};
     }
     return hit;
 }
@@ -297,6 +304,16 @@ float3 bounceSky(LookStage st, float3 direction)
 float3 bounceReturn(LookStage st, Hit h, float3 from, float3 way, WaterReflectionHit hit)
 {
     uint object = bounceObject(refl_named, hit.object);
+    uint4 sampled = object < frame.objects ? bounce_tints[2u * object] : uint4(0u);
+    if (sampled.w == 0u && hit.fallback_object != 0u)
+    {
+        uint fb = bounceObject(refl_named, hit.fallback_object);
+        if (fb < frame.objects)
+        {
+            object = fb;
+            sampled = bounce_tints[2u * object];
+        }
+    }
     float3 returned = st.sky.fill * 0.25;
     if (object < frame.objects)
     {
@@ -304,7 +321,6 @@ float3 bounceReturn(LookStage st, Hit h, float3 from, float3 way, WaterReflectio
         float3 colour = float3(0.0);
         float3 glow = float3(0.0);
         bool have_colour = false;
-        uint4 sampled = bounce_tints[2u * object];
         if (reflected_film(place, hit.object, colour, glow))
         {
             have_colour = true;
@@ -346,7 +362,9 @@ float3 bounceReturn(LookStage st, Hit h, float3 from, float3 way, WaterReflectio
             if (any(sparams.shadow_carriers == hit.object)) glow = float3(0.0);
             float3 normal = dot(hit.normal, way) > 0.0 ? -hit.normal : hit.normal;
             float3 light = bounceSky(st, normal);
-            float gap = max(0.001, 0.1 * frame.pixel * (h.distance + hit.distance));
+            float3 place_abs = abs(place);
+            float gap = max(0.001 + 2e-6 * max(place_abs.x, max(place_abs.y, place_abs.z)),
+                            0.1 * frame.pixel * (h.distance + hit.distance));
             float3 origin = place + gap * normal;
             bool lit_albedo = any(colour > 1e-5);
             if (lit_albedo && st.key.strength > 0.0)

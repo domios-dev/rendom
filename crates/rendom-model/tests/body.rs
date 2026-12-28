@@ -259,6 +259,7 @@ fn cat_sit_and_walk_paws_do_not_slide() {
         rest_normals: Vec::new(),
         weights: Vec::new(),
         clips: vec![sit.clone(), walk.clone()],
+        skin_mode: Default::default(),
     };
 
     let joint_world = |clip_i: usize, t: f32, jname: &str| -> [f32; 3] {

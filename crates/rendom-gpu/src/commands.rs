@@ -10,11 +10,22 @@ use std::borrow::Cow;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// How a `SamplerState` reads a texture. Outside the picture the edge goes on.
+/// How a `SamplerState` reads a texture. Outside the picture the edge goes on unless wrapping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Filter {
     Nearest,
     Linear,
+    LinearWrap,
+}
+
+impl Filter {
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Filter::Nearest => 0,
+            Filter::Linear => 1,
+            Filter::LinearWrap => 2,
+        }
+    }
 }
 
 /// What is handed to one name of a shader.
@@ -627,7 +638,7 @@ impl Commands {
             .image_extent(vk::Extent3D {
                 width: d.width,
                 height: d.height,
-                depth: 1,
+                depth: d.depth.max(1),
             })
             .image_subresource(vk::ImageSubresourceLayers {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -982,6 +993,63 @@ impl Commands {
         if count.contains(&0) {
             return Ok(());
         }
+        let (pipe, sets) = self.prepare_compute(k, bindings, None)?;
+        let core = self.core.clone();
+        unsafe {
+            let point = vk::PipelineBindPoint::COMPUTE;
+            core.dev.cmd_bind_pipeline(self.cb, point, pipe);
+            if !sets.is_empty() {
+                core.dev
+                    .cmd_bind_descriptor_sets(self.cb, point, k.0.pipe_layout, 0, &sets, &[]);
+            }
+            core.dev.cmd_dispatch_base(
+                self.cb, from[0], from[1], from[2], count[0], count[1], count[2],
+            );
+        }
+        Ok(())
+    }
+
+    /// Runs a compute kernel whose `[x, y, z]` workgroup counts live in `indirect_buffer` at byte `offset`
+    /// (`VkDispatchIndirectCommand`, 12 bytes, 4-byte aligned).
+    pub fn dispatch_indirect(
+        &mut self,
+        k: &Kernel,
+        bindings: &[(&str, Binding)],
+        indirect_buffer: &Buffer,
+        offset: u64,
+    ) -> Result<()> {
+        if !offset.is_multiple_of(4) || !indirect_buffer.holds(offset, 12) {
+            return Err(Error::new(
+                "gpu.buffer_size",
+                format!(
+                    "Indirect dispatch at {offset} does not fit in '{}' ({} bytes)",
+                    indirect_buffer.name(),
+                    indirect_buffer.size()
+                ),
+                "Use a 4-byte aligned offset and an indirect buffer of at least 12 bytes.",
+            ));
+        }
+        let (pipe, sets) = self.prepare_compute(k, bindings, Some(indirect_buffer))?;
+        let core = self.core.clone();
+        unsafe {
+            let point = vk::PipelineBindPoint::COMPUTE;
+            core.dev.cmd_bind_pipeline(self.cb, point, pipe);
+            if !sets.is_empty() {
+                core.dev
+                    .cmd_bind_descriptor_sets(self.cb, point, k.0.pipe_layout, 0, &sets, &[]);
+            }
+            core.dev
+                .cmd_dispatch_indirect(self.cb, indirect_buffer.0.buf, offset);
+        }
+        Ok(())
+    }
+
+    fn prepare_compute(
+        &mut self,
+        k: &Kernel,
+        bindings: &[(&str, Binding)],
+        indirect_buffer: Option<&Buffer>,
+    ) -> Result<(vk::Pipeline, Vec<vk::DescriptorSet>)> {
         // First everything that can fail, then everything that changes what later commands count on.
         let mut matched = vec![];
         for p in &k.layout().params {
@@ -1050,6 +1118,9 @@ impl Commands {
         }
         if let Some((.., tables)) = &k.0.tables {
             self.hold(tables, false)?;
+        }
+        if let Some(ind) = indirect_buffer {
+            self.hold(ind, false)?;
         }
 
         let stage = S::COMPUTE_SHADER;
@@ -1130,7 +1201,7 @@ impl Commands {
                 }
                 (ParamKind::Sampler, Binding::Sampler(f)) => {
                     done(write.image_info(&[vk::DescriptorImageInfo {
-                        sampler: core.samplers[(*f == Filter::Linear) as usize],
+                        sampler: core.samplers[f.index()],
                         ..Default::default()
                     }]))
                 }
@@ -1154,21 +1225,13 @@ impl Commands {
                 .buffer_info(&info);
             unsafe { core.dev.update_descriptor_sets(&[write], &[]) };
         }
+        if let Some(ind) = indirect_buffer {
+            self.touch_buffer(ind, S::DRAW_INDIRECT, A::INDIRECT_COMMAND_READ, false);
+        }
         let pipe = k.0.pipe()?;
         self.keep.push(Held::Kernel(k.0.clone()));
         self.flush();
-        unsafe {
-            let point = vk::PipelineBindPoint::COMPUTE;
-            core.dev.cmd_bind_pipeline(self.cb, point, pipe);
-            if !sets.is_empty() {
-                core.dev
-                    .cmd_bind_descriptor_sets(self.cb, point, k.0.pipe_layout, 0, &sets, &[]);
-            }
-            core.dev.cmd_dispatch_base(
-                self.cb, from[0], from[1], from[2], count[0], count[1], count[2],
-            );
-        }
-        Ok(())
+        Ok((pipe, sets))
     }
 }
 
