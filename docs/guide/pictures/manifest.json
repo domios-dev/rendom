@@ -83,6 +83,12 @@
     "height": 347,
     "width": 195
   },
+  "from-pictures": {
+    "bytes": 24114,
+    "example_sha256": "6e7b635668b456d64bf792400d6fdb9287ec74f175aa2c46b31ba66b5b77e38c",
+    "height": 540,
+    "width": 540
+  },
   "joints": {
     "bytes": 22166,
     "example_sha256": "6423112ac66fb064ba7e6140c7dd37efbc608da61448f62f8e42904cd267b601",
