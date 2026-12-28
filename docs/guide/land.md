@@ -22,7 +22,7 @@ rendom frame --at 0f
 
 ## Five values
 
-- `layers`: stack landforms, GPU erosion, 16-bit heightmaps, `slang` height functions, flat pads, paths, cliff rock and basalt columns.
+- `layers`: stack landforms, drawn `ridges`, GPU erosion, heightmaps, `slang` functions, flat pads, paths, cliff rock and basalt columns.
 - `size` & `focus`: spans `100` m yards to `40000` m ranges with exact 2:1 edge stitching (zero cracks, zero stars).
 - `rings`: concentric parts (`near`, `mid`, `far`) bake albedo, tangent-space normal maps, roughness and horizon AO into the `.glb`.
 - `--maps DIR`: writes `height16.png`, `mask_{slope,height,wetness,wind}.png`, `masks_rgba.png` and per-ring maps.

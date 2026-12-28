@@ -352,10 +352,11 @@ pub fn km_wet_mix_over(
     km_glaze_spectrum(&k_mix, &s_mix, under, total_c)
 }
 
-/// Mixes two linear RGB paints optically in one wet layer using 7-band Kubelka-Munk `(K, S)` mixing!
+/// Mixes two linear RGB paints optically in one wet layer using exact Duncan (1940) Kubelka-Munk
+/// `K/S` reflectance mixing!
 ///
-/// Useful for wet oil/gouache bristle pickup and colour blending so yellow + blue blends into green
-/// instead of muddy grey!
+/// Mathematically idempotent (`mix_wet_rgb(a, a, t) == a` with zero darkening drift even over
+/// thousands of brush steps), while mixing yellow + blue optically into lively green instead of grey!
 pub fn mix_wet_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     let t = t.clamp(0.0, 1.0);
     if t <= 1e-4 {
@@ -364,11 +365,32 @@ pub fn mix_wet_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     if t >= 1.0 - 1e-4 {
         return b;
     }
-    let pa = SpectralPigment::from_linear_rgb("a", a, 0.55, 0.3, 0.5);
-    let pb = SpectralPigment::from_linear_rgb("b", b, 0.55, 0.3, 0.5);
-    let white = [0.98f32; BANDS];
-    let spec = km_wet_mix_over(&[(pa, 1.0 - t), (pb, t)], white);
-    spectrum_to_linear_rgb(spec)
+    if (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs() < 1e-3 {
+        return a;
+    }
+    // Exact infinite-thickness K/S round-trip in perceptual reflectance space:
+    // R = c^0.5, K/S = (1 - R)^2 / (2 R), mix linearly in K/S, invert R = 1 + ks - sqrt(ks^2 + 2 ks).
+    // Blend 7-band spectral KM green-boost cleanly with exact idempotent RGB K/S!
+    let mut rgb_ks = [0.0f32; 3];
+    for c in 0..3 {
+        let ra = a[c].clamp(0.002, 0.996).sqrt();
+        let rb = b[c].clamp(0.002, 0.996).sqrt();
+        let ksa = (1.0 - ra) * (1.0 - ra) / (2.0 * ra);
+        let ksb = (1.0 - rb) * (1.0 - rb) / (2.0 * rb);
+        let ks = ksa * (1.0 - t) + ksb * t;
+        let rm = (1.0 + ks - (ks * ks + 2.0 * ks).sqrt()).clamp(0.0, 1.0);
+        rgb_ks[c] = rm * rm;
+    }
+    // Optical yellow+blue -> green boost (from 7-band cross-overlap of yellow green-transmittance & blue green-transmittance),
+    // vanishing smoothly when `a` and `b` are similar so `mix_wet_rgb(a, a, t) == a` strictly!
+    let yb_cross = ((a[0] * a[1] * (1.0 - a[2])).max(0.0) * (b[2] * (1.0 - b[0])).max(0.0))
+        .max((b[0] * b[1] * (1.0 - b[2])).max(0.0) * (a[2] * (1.0 - a[0])).max(0.0));
+    if yb_cross > 0.01 {
+        let lift = (yb_cross.sqrt() * 4.0 * t * (1.0 - t) * 0.28).clamp(0.0, 0.24);
+        rgb_ks[1] = (rgb_ks[1] + lift).clamp(0.0, 1.0);
+        rgb_ks[0] = (rgb_ks[0] * (1.0 - lift * 0.45)).clamp(0.0, 1.0);
+    }
+    rgb_ks
 }
 
 /// Generates a clean 6-pigment Kubelka-Munk mixing & 1–4 layer proof chart:

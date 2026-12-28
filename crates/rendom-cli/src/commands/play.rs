@@ -7,6 +7,8 @@ mod edit;
 mod frame_store;
 mod gizmo;
 mod icons;
+mod jobs_feed;
+mod jobs_ui;
 mod panels;
 pub(in crate::commands) mod path;
 mod player;

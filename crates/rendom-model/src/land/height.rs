@@ -1490,6 +1490,36 @@ fn eval_layers(
             LayerSpec::RockCliff { .. } => {
                 // Applied in 3D along surface normals during mesh vertex emission (`mesh.rs`).
             }
+            LayerSpec::Ridges {
+                crests,
+                river,
+                valley_height,
+                slope_degrees,
+                concavity,
+                spur_strength,
+                spur_spacing,
+                sharpness,
+                skyline_relief,
+                warp,
+                blend,
+                seed_offset,
+            } => {
+                crate::land::ridges::apply_ridges_layer(
+                    grid,
+                    crests,
+                    river.as_ref(),
+                    *valley_height,
+                    *slope_degrees,
+                    *concavity,
+                    *spur_strength,
+                    *spur_spacing,
+                    *sharpness,
+                    *skyline_relief,
+                    *warp,
+                    *blend,
+                    layer_seed.wrapping_add(*seed_offset),
+                );
+            }
         }
     }
     Ok((used_gpu_erosion, used_gpu_slang))

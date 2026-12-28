@@ -250,6 +250,13 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/meshes.png"),
     },
     Topic {
+        name: "foliage",
+        section: "models",
+        summary: "Wind maps, sway, grass brush, voxels",
+        markdown: include_str!("../../../docs/guide/foliage.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/foliage.png"),
+    },
+    Topic {
         name: "rig",
         section: "models",
         summary: "Bind any mesh with geodesic weights, edit joints and weights, judge bends",

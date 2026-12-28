@@ -8,6 +8,11 @@ use super::draw::resolve_quality;
 use super::{load_time, moment, read_scene_revision, shown, total_frames, usage_error};
 use crate::load;
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
+use rendom_brush::hand::{
+    Manner, OverpaintBuffers, OverpaintConfig, plan_overpaint_by_error, render_overpaint_material,
+    render_overpaint_plan_map,
+};
+use rendom_brush::write_rgba_png;
 use rendom_core::{Digest, Envelope, Error, Failure, FilmTime, Tick};
 use rendom_gpu::Device;
 use rendom_image::{Image, PixelBuffer};
@@ -290,6 +295,127 @@ pub const COMMANDS: &[Command] = &[
         next: "Check interior_mean_255 <= 1.0 and interior_max_255 <= 4.",
         needs_gpu: true,
         run: Action::Json(run_zero),
+    },
+    Command {
+        path: &["shot", "paint", "auto"],
+        topic: "textures",
+        summary: "Overpaint a look frame by error.",
+        usage: "rendom shot paint auto LOOK.png --out OUT.png [--from DIR] [--loose F] [--strokes N] [--focus X,Y] [--manner NAME] [--wind-sand N] [--tips DIR] [--plan FILE] [--plan-map PNG] [--seed N] [--json]",
+        args: &[
+            Arg {
+                name: "<look>",
+                value: "",
+                required: true,
+                unit: "PNG path",
+                default: "none (required)",
+                about: "Input rendered look frame PNG to overpaint.",
+            },
+            Arg {
+                name: "--out",
+                value: "PNG",
+                required: true,
+                unit: "PNG path",
+                default: "none (required)",
+                about: "Output overpainted PNG path.",
+            },
+            Arg {
+                name: "--from",
+                value: "DIR",
+                required: false,
+                unit: "session folder",
+                default: "none (image-only mode)",
+                about: "Optional shot paint start folder supplying ids.bin, depth.png, and normals.png.",
+            },
+            Arg {
+                name: "--loose",
+                value: "F",
+                required: false,
+                unit: "0..1",
+                default: "0.36",
+                about: "Looseness knob from exact (0) to bold and expressive (1).",
+            },
+            Arg {
+                name: "--strokes",
+                value: "N",
+                required: false,
+                unit: "count",
+                default: "700",
+                about: "Target stroke count (e.g. 300-900 for open dunes, 1000-2200 for complex shots).",
+            },
+            Arg {
+                name: "--focus",
+                value: "X,Y",
+                required: false,
+                unit: "normalized 0..1",
+                default: "none",
+                about: "Optional normalized focal anchor x,y concentrating fine brushwork and accents.",
+            },
+            Arg {
+                name: "--manner",
+                value: "NAME",
+                required: false,
+                unit: "gouache | ink",
+                default: "gouache",
+                about: "Brush manner for the overpaint.",
+            },
+            Arg {
+                name: "--wind-sand",
+                value: "N",
+                required: false,
+                unit: "count",
+                default: "0",
+                about: "Optional soft torn blown-sand veils in sand colour off sharp sunlit/shadow ridges (off by default).",
+            },
+            Arg {
+                name: "--tips",
+                value: "DIR",
+                required: false,
+                unit: "directory path",
+                default: "none",
+                about: "Optional folder of scanned real brush tip PNGs for dry-brush material stamping.",
+            },
+            Arg {
+                name: "--plan",
+                value: "FILE",
+                required: false,
+                unit: "JSON path",
+                default: "none",
+                about: "Optional path to write the editable rendom.stone.plan/1 stroke plan JSON.",
+            },
+            Arg {
+                name: "--plan-map",
+                value: "PNG",
+                required: false,
+                unit: "PNG path",
+                default: "none",
+                about: "Optional colour-coded stroke-size map PNG (amber=big, blue=middle, red=fine).",
+            },
+            Arg {
+                name: "--seed",
+                value: "N",
+                required: false,
+                unit: "integer",
+                default: "901",
+                about: "Deterministic seed.",
+            },
+            Arg {
+                name: "--json",
+                value: "",
+                required: false,
+                unit: "switch",
+                default: "always on",
+                about: "Print JSON envelope.",
+            },
+        ],
+        example: Example {
+            command: "rendom shot paint auto look.png --out overpainted.png --loose 0.36 --strokes 620 --focus 0.72,0.70",
+            needs_gpu: false,
+            expect: "overpainted PNG with coarse-to-fine by-error brushwork and JSON summary",
+        },
+        errors: ERRORS,
+        next: "Inspect the overpainted frame beside the look frame, or tweak --loose, --strokes, and --focus.",
+        needs_gpu: false,
+        run: Action::Json(run_auto),
     },
 ];
 
@@ -1341,5 +1467,208 @@ fn exec_zero(rest: &[String], usage: &str) -> Result<(Value, Vec<String>), Error
     Ok((
         data,
         vec![format!("Inspect results in {}", shown(&out_dir))],
+    ))
+}
+
+fn run_auto(args: &[String]) -> Envelope {
+    let cmd = COMMANDS
+        .iter()
+        .find(|c| c.path == ["shot", "paint", "auto"])
+        .expect("shot paint auto registered");
+    Envelope {
+        command: cmd.name(),
+        result: exec_auto(args, cmd.usage),
+    }
+}
+
+fn exec_auto(args: &[String], usage: &str) -> Result<(Value, Vec<String>), Error> {
+    let mut look_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut from_dir: Option<PathBuf> = None;
+    let mut tips_dir: Option<PathBuf> = None;
+    let mut loose = 0.36f32;
+    let mut strokes = 700usize;
+    let mut focus_norm: Option<[f32; 2]> = None;
+    let mut manner = Manner::Gouache;
+    let mut wind_sand = 0usize;
+    let mut plan_path: Option<PathBuf> = None;
+    let mut plan_map_path: Option<PathBuf> = None;
+    let mut seed = 901u64;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                out_path = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| usage_error("--out needs a path", usage))?,
+                ));
+            }
+            "--from" => {
+                i += 1;
+                from_dir = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| usage_error("--from needs a directory", usage))?,
+                ));
+            }
+            "--tips" => {
+                i += 1;
+                tips_dir = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| usage_error("--tips needs a directory", usage))?,
+                ));
+            }
+            "--loose" => {
+                i += 1;
+                let s = args.get(i).ok_or_else(|| usage_error("--loose needs a number", usage))?;
+                loose = s
+                    .parse::<f32>()
+                    .map_err(|_| usage_error(format!("bad --loose \"{s}\""), usage))?;
+            }
+            "--strokes" => {
+                i += 1;
+                let s = args.get(i).ok_or_else(|| usage_error("--strokes needs an integer", usage))?;
+                strokes = s
+                    .parse::<usize>()
+                    .map_err(|_| usage_error(format!("bad --strokes \"{s}\""), usage))?;
+            }
+            "--focus" => {
+                i += 1;
+                let s = args.get(i).ok_or_else(|| usage_error("--focus needs X,Y", usage))?;
+                let mut sp = s.split(',');
+                let fx = sp
+                    .next()
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+                    .ok_or_else(|| usage_error(format!("bad --focus \"{s}\""), usage))?;
+                let fy = sp
+                    .next()
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+                    .ok_or_else(|| usage_error(format!("bad --focus \"{s}\""), usage))?;
+                focus_norm = Some([fx.clamp(0.0, 1.0), fy.clamp(0.0, 1.0)]);
+            }
+            "--manner" => {
+                i += 1;
+                let s = args.get(i).ok_or_else(|| usage_error("--manner needs a name", usage))?;
+                manner = Manner::parse(s)
+                    .ok_or_else(|| usage_error(format!("unknown --manner \"{s}\""), usage))?;
+            }
+            "--wind-sand" => {
+                i += 1;
+                let s = args.get(i).ok_or_else(|| usage_error("--wind-sand needs an integer", usage))?;
+                wind_sand = s
+                    .parse::<usize>()
+                    .map_err(|_| usage_error(format!("bad --wind-sand \"{s}\""), usage))?;
+            }
+            "--plan" => {
+                i += 1;
+                plan_path = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| usage_error("--plan needs a path", usage))?,
+                ));
+            }
+            "--plan-map" => {
+                i += 1;
+                plan_map_path = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| usage_error("--plan-map needs a path", usage))?,
+                ));
+            }
+            "--seed" => {
+                i += 1;
+                let s = args.get(i).ok_or_else(|| usage_error("--seed needs an integer", usage))?;
+                seed = s
+                    .parse::<u64>()
+                    .map_err(|_| usage_error(format!("bad --seed \"{s}\""), usage))?;
+            }
+            "--json" => {}
+            other if other.starts_with("--") => {
+                return Err(usage_error(format!("unknown flag {other}"), usage));
+            }
+            other => {
+                if look_path.is_some() {
+                    return Err(usage_error(format!("unexpected extra argument \"{other}\""), usage));
+                }
+                look_path = Some(PathBuf::from(other));
+            }
+        }
+        i += 1;
+    }
+
+    let look_png = look_path.ok_or_else(|| usage_error("pass a LOOK.png frame to overpaint", usage))?;
+    let out_png = out_path.ok_or_else(|| usage_error("pass --out OUT.png", usage))?;
+
+    let buf = OverpaintBuffers::load(&look_png, from_dir.as_deref())?;
+    let cfg = OverpaintConfig::from_knobs(manner, strokes, loose, focus_norm, wind_sand, seed);
+    let plan = plan_overpaint_by_error(&buf, &cfg);
+
+    if let Some(parent) = out_png.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                Error::new(
+                    Failure::Engine,
+                    "shot_paint.mkdir",
+                    format!("cannot create {}: {e}", shown(parent)),
+                    "check output path permissions",
+                )
+            })?;
+        }
+    }
+
+    let over_rgba = render_overpaint_material(&buf, &plan, tips_dir.as_deref(), seed);
+    write_rgba_png(&out_png, buf.width, buf.height, &over_rgba)?;
+
+    if let Some(ref p) = plan_path {
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let text = serde_json::to_string(&plan.shared).map_err(|e| {
+            Error::new(
+                Failure::Engine,
+                "shot_paint.plan_json",
+                format!("failed to serialize stroke plan: {e}"),
+                "report this engine bug",
+            )
+        })?;
+        std::fs::write(p, text).map_err(|e| {
+            Error::new(
+                Failure::Engine,
+                "shot_paint.plan_write",
+                format!("cannot write {}: {e}", shown(p)),
+                "check disk space",
+            )
+        })?;
+    }
+
+    if let Some(ref mp) = plan_map_path {
+        if let Some(parent) = mp.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let map_rgba = render_overpaint_plan_map(&buf, &plan);
+        write_rgba_png(mp, buf.width, buf.height, &map_rgba)?;
+    }
+
+    let data = json!({
+        "look": shown(&look_png),
+        "out": shown(&out_png),
+        "plan": plan_path.as_ref().map(|p| shown(p)),
+        "plan_map": plan_map_path.as_ref().map(|p| shown(p)),
+        "size": [buf.width, buf.height],
+        "manner": manner.name(),
+        "loose": loose,
+        "seed": seed,
+        "strokes": plan.stats.total,
+        "by_round": plan.stats.by_round,
+        "accents": plan.stats.accents,
+        "error_before": plan.stats.mean_error_before,
+        "error_after": plan.stats.mean_error_after,
+    });
+
+    Ok((
+        data,
+        vec![format!(
+            "Overpainted {} strokes -> {}",
+            plan.stats.total,
+            shown(&out_png)
+        )],
     ))
 }

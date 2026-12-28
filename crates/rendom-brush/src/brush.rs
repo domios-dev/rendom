@@ -127,6 +127,44 @@ pub struct StrokePoint {
     pub y: f32,
     /// Pen/brush pressure in `[0, 1]`.
     pub pressure: f32,
+    /// Optional explicit kinematic speed (e.g. from sigma-lognormal + 2/3 power law; `None` uses arc-progress speed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f32>,
+    /// Optional explicit ferrule/nib orientation angle in radians (`None` follows stroke tangent + `slant_rad`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle_rad: Option<f32>,
+}
+
+impl StrokePoint {
+    /// Creates a standard stroke point with default arc-length speed and tangent-following angle.
+    #[inline]
+    pub const fn new(x: f32, y: f32, pressure: f32) -> Self {
+        Self {
+            x,
+            y,
+            pressure,
+            speed: None,
+            angle_rad: None,
+        }
+    }
+
+    /// Creates a stroke point carrying explicit kinematic speed and ferrule orientation angle.
+    #[inline]
+    pub const fn with_kinematics(
+        x: f32,
+        y: f32,
+        pressure: f32,
+        speed: Option<f32>,
+        angle_rad: Option<f32>,
+    ) -> Self {
+        Self {
+            x,
+            y,
+            pressure,
+            speed,
+            angle_rad,
+        }
+    }
 }
 
 /// Parameters governing one physical brush stroke.
@@ -151,6 +189,99 @@ pub struct BrushStroke {
     pub points: Vec<StrokePoint>,
 }
 
+/// Physical dynamics of a bristle / calligraphic brush head — exposed so gesture engines (`hand`)
+/// and agents can shape landing, turning, uneven loading, wet starts, and dry splitting tails.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct BrushDynamics {
+    /// Oblique ferrule / nib slant angle in radians relative to the stroke direction.
+    pub slant_rad: f32,
+    /// How strongly the ferrule rotates to follow the stroke tangent `[0, 1]` (1.0 = full turn-follow).
+    pub turn_follow: f32,
+    /// Extra juicy wet dark pooling at initial brush touchdown `[0, 1]`.
+    pub wet_start: f32,
+    /// Asymmetric pigment loading across ferrule width `[0, 1]` (creates tonal bands & internal gaps).
+    pub uneven_load: f32,
+    /// Dry bristle clump splitting & bare-paper channel opening as paint depletes toward the tail `[0, 1]`.
+    pub split: f32,
+    /// Staggered oblique bristle landing & lift-off `[0, 1]` (eliminates blunt cut-tube ends).
+    pub slant_lift: f32,
+    /// Starting ink/paint load `[0.05, 1.5]` (allows a phrase of strokes to run wet -> dry without re-dipping).
+    pub ink_load: f32,
+}
+
+impl BrushDynamics {
+    /// Returns physically calibrated dynamics for a built-in brush medium.
+    pub fn for_kind(kind: BrushKind, wet: f32, wild: f32) -> Self {
+        let w = wet.clamp(0.0, 1.0);
+        let wd = wild.clamp(0.0, 1.0);
+        match kind {
+            BrushKind::Ink => Self {
+                slant_rad: 0.44,
+                turn_follow: 1.0,
+                wet_start: (0.65 + 0.30 * w).clamp(0.0, 1.0),
+                uneven_load: (0.48 + 0.32 * wd).clamp(0.0, 1.0),
+                split: (0.78 + 0.22 * wd - 0.25 * w).clamp(0.25, 1.0),
+                slant_lift: 0.92,
+                ink_load: 1.0,
+            },
+            BrushKind::Dry => Self {
+                slant_rad: 0.36,
+                turn_follow: 1.0,
+                wet_start: (0.28 + 0.20 * w).clamp(0.0, 1.0),
+                uneven_load: (0.58 + 0.30 * wd).clamp(0.0, 1.0),
+                split: (0.86 + 0.14 * wd).clamp(0.40, 1.0),
+                slant_lift: 0.94,
+                ink_load: 1.0,
+            },
+            BrushKind::Bristle => Self {
+                slant_rad: 0.30,
+                turn_follow: 1.0,
+                wet_start: (0.42 + 0.28 * w).clamp(0.0, 1.0),
+                uneven_load: (0.34 + 0.28 * wd).clamp(0.0, 1.0),
+                split: (0.52 + 0.30 * wd - 0.20 * w).clamp(0.15, 0.95),
+                slant_lift: 0.80,
+                ink_load: 1.0,
+            },
+            BrushKind::Gouache => Self {
+                slant_rad: 0.32,
+                turn_follow: 1.0,
+                wet_start: 0.14,
+                uneven_load: (0.06 + 0.14 * wd).clamp(0.0, 0.45),
+                split: (0.08 + 0.28 * wd - 0.12 * w).clamp(0.02, 0.55),
+                slant_lift: (0.20 + 0.25 * wd).clamp(0.12, 0.55),
+                ink_load: 1.0,
+            },
+            BrushKind::Oil => Self {
+                slant_rad: 0.28,
+                turn_follow: 1.0,
+                wet_start: 0.32,
+                uneven_load: (0.24 + 0.26 * wd).clamp(0.0, 0.85),
+                split: (0.32 + 0.28 * wd).clamp(0.10, 0.85),
+                slant_lift: 0.72,
+                ink_load: 1.0,
+            },
+            BrushKind::Smear => Self {
+                slant_rad: 0.22,
+                turn_follow: 1.0,
+                wet_start: 0.0,
+                uneven_load: 0.15,
+                split: 0.25,
+                slant_lift: 0.60,
+                ink_load: 1.0,
+            },
+            _ => Self {
+                slant_rad: 0.0,
+                turn_follow: 1.0,
+                wet_start: 0.0,
+                uneven_load: 0.0,
+                split: 0.0,
+                slant_lift: 0.0,
+                ink_load: 1.0,
+            },
+        }
+    }
+}
+
 /// One filament in a multi-bristle tuft.
 #[derive(Debug, Clone)]
 struct Bristle {
@@ -162,6 +293,12 @@ struct Bristle {
     radius: f32,
     /// Pressure threshold below which this bristle lifts off the paper.
     lift_threshold: f32,
+    /// Arc-progress `t` at which this bristle lands on the paper (oblique staggered touchdown).
+    t_land: f32,
+    /// Arc-progress `t` at which this bristle lifts off the paper (oblique staggered dry-tail exit).
+    t_lift: f32,
+    /// Lateral separation vector of this bristle's clump when the brush runs dry and splits.
+    clump_splay: f32,
     /// Current pigment load `[0, 1]`.
     load: f32,
     /// Rate at which this bristle loses paint per brush-diameter travelled.
@@ -187,8 +324,10 @@ struct ResampledStep {
     t: f32,
     /// Distance since previous step in pixels.
     ds: f32,
-    /// Local speed proxy (higher = faster).
+    /// Local speed (explicit kinematic speed when provided, otherwise natural arc-progress speed).
     speed: f32,
+    /// Optional explicit ferrule orientation angle in radians.
+    angle_rad: Option<f32>,
 }
 
 /// Builds a natural tapered stroke polyline from 2D points `(x, y)` in pixel coordinates,
@@ -198,11 +337,7 @@ pub fn build_natural_path(pts: &[[f32; 2]], base_pressure: f32) -> Vec<StrokePoi
         return Vec::new();
     }
     if pts.len() == 1 {
-        return vec![StrokePoint {
-            x: pts[0][0],
-            y: pts[0][1],
-            pressure: base_pressure.clamp(0.1, 1.0),
-        }];
+        return vec![StrokePoint::new(pts[0][0], pts[0][1], base_pressure.clamp(0.1, 1.0))];
     }
     let mut cum = vec![0.0f32; pts.len()];
     for i in 1..pts.len() {
@@ -215,20 +350,33 @@ pub fn build_natural_path(pts: &[[f32; 2]], base_pressure: f32) -> Vec<StrokePoi
         .enumerate()
         .map(|(i, p)| {
             let u = cum[i] / total;
-            // Realistic painter stroke envelope: crisp entry ramp (0..0.10), full body, graceful taper tail (0.72..1.0).
             let entry = (u / 0.10).clamp(0.0, 1.0);
             let entry_curve = 0.42 + 0.58 * (entry * entry * (3.0 - 2.0 * entry));
             let tail = ((1.0 - u) / 0.28).clamp(0.0, 1.0);
             let tail_curve = tail.powf(0.75);
             let swell = 1.0 + 0.08 * (u * std::f32::consts::PI).sin();
             let p_val = (base_pressure * entry_curve * tail_curve * swell).clamp(0.05, 1.0);
-            StrokePoint {
-                x: p[0],
-                y: p[1],
-                pressure: p_val,
-            }
+            StrokePoint::new(p[0], p[1], p_val)
         })
         .collect()
+}
+
+#[inline]
+fn lerp_opt_angle(a: Option<f32>, b: Option<f32>, f: f32) -> Option<f32> {
+    match (a, b) {
+        (Some(aa), Some(bb)) => {
+            let mut d = (bb - aa) % std::f32::consts::TAU;
+            if d > std::f32::consts::PI {
+                d -= std::f32::consts::TAU;
+            } else if d < -std::f32::consts::PI {
+                d += std::f32::consts::TAU;
+            }
+            Some(aa + d * f)
+        }
+        (Some(aa), None) => Some(aa),
+        (None, Some(bb)) => Some(bb),
+        (None, None) => None,
+    }
 }
 
 /// Evaluates a smooth Catmull-Rom curve and resamples it at uniform arc-length `step_px`.
@@ -245,7 +393,8 @@ fn resample_stroke(points: &[StrokePoint], step_px: f32) -> Vec<ResampledStep> {
             pressure: points[0].pressure.clamp(0.05, 1.0),
             t: 0.5,
             ds: step_px,
-            speed: 0.5,
+            speed: points[0].speed.unwrap_or(0.5).clamp(0.05, 2.5),
+            angle_rad: points[0].angle_rad,
         }];
     }
 
@@ -262,7 +411,14 @@ fn resample_stroke(points: &[StrokePoint], step_px: f32) -> Vec<ResampledStep> {
         for k in 0..subs {
             let u = k as f32 / subs as f32;
             let (x, y, pr) = catmull_rom(p0, p1, p2, p3, u);
-            dense.push(StrokePoint { x, y, pressure: pr });
+            let sp = match (p1.speed, p2.speed) {
+                (Some(s1), Some(s2)) => Some(s1 + (s2 - s1) * u),
+                (Some(s1), None) => Some(s1),
+                (None, Some(s2)) => Some(s2),
+                (None, None) => None,
+            };
+            let ang = lerp_opt_angle(p1.angle_rad, p2.angle_rad, u);
+            dense.push(StrokePoint::with_kinematics(x, y, pr, sp, ang));
         }
     }
     dense.push(*points.last().unwrap());
@@ -284,7 +440,8 @@ fn resample_stroke(points: &[StrokePoint], step_px: f32) -> Vec<ResampledStep> {
             pressure: points[0].pressure.clamp(0.05, 1.0),
             t: 0.5,
             ds: step_px,
-            speed: 0.5,
+            speed: points[0].speed.unwrap_or(0.5).clamp(0.05, 2.5),
+            angle_rad: points[0].angle_rad,
         }];
     }
 
@@ -307,8 +464,13 @@ fn resample_stroke(points: &[StrokePoint], step_px: f32) -> Vec<ResampledStep> {
         let y = a.y + (b.y - a.y) * f;
         let pressure = (a.pressure + (b.pressure - a.pressure) * f).clamp(0.02, 1.0);
         let t = dist / total;
-        // Speed rises cleanly in the middle and slows at entry/exit.
-        let speed = (0.35 + 0.65 * (t * std::f32::consts::PI).sin()).clamp(0.2, 1.2);
+        let speed = match (a.speed, b.speed) {
+            (Some(sa), Some(sb)) => (sa + (sb - sa) * f).clamp(0.05, 2.5),
+            (Some(sa), None) => sa.clamp(0.05, 2.5),
+            (None, Some(sb)) => sb.clamp(0.05, 2.5),
+            (None, None) => (0.35 + 0.65 * (t * std::f32::consts::PI).sin()).clamp(0.2, 1.2),
+        };
+        let angle_rad = lerp_opt_angle(a.angle_rad, b.angle_rad, f);
         steps.push(ResampledStep {
             x,
             y,
@@ -318,6 +480,7 @@ fn resample_stroke(points: &[StrokePoint], step_px: f32) -> Vec<ResampledStep> {
             t,
             ds,
             speed,
+            angle_rad,
         });
     }
 
@@ -356,8 +519,20 @@ fn catmull_rom(p0: StrokePoint, p1: StrokePoint, p2: StrokePoint, p3: StrokePoin
     )
 }
 
-/// Paints a brush stroke onto `layer_name` of `canvas`.
+/// Paints a brush stroke onto `layer_name` of `canvas` using medium-calibrated physical dynamics.
 pub fn paint_stroke(canvas: &mut PaintCanvas, layer_name: &str, stroke: &BrushStroke) {
+    let dyn_cfg = BrushDynamics::for_kind(stroke.kind, stroke.wet, stroke.wild);
+    paint_stroke_with_dynamics(canvas, layer_name, stroke, dyn_cfg);
+}
+
+/// Paints a brush stroke with explicit physical `BrushDynamics` (oblique slant, turn-follow,
+/// wet dark start, uneven cross-width load, staggered landing/lift, and dry bristle splitting).
+pub fn paint_stroke_with_dynamics(
+    canvas: &mut PaintCanvas,
+    layer_name: &str,
+    stroke: &BrushStroke,
+    dyn_cfg: BrushDynamics,
+) {
     if stroke.points.is_empty() || stroke.size_px <= 0.25 {
         return;
     }
@@ -365,12 +540,12 @@ pub fn paint_stroke(canvas: &mut PaintCanvas, layer_name: &str, stroke: &BrushSt
         BrushKind::Chalk => paint_chalk(canvas, layer_name, stroke),
         BrushKind::Airbrush => paint_airbrush(canvas, layer_name, stroke),
         BrushKind::Eraser => paint_eraser(canvas, layer_name, stroke),
-        BrushKind::Ink => paint_ink(canvas, layer_name, stroke),
-        BrushKind::Bristle
+        BrushKind::Ink
+        | BrushKind::Bristle
         | BrushKind::Dry
         | BrushKind::Gouache
         | BrushKind::Oil
-        | BrushKind::Smear => paint_bristle_media(canvas, layer_name, stroke),
+        | BrushKind::Smear => paint_bristle_media(canvas, layer_name, stroke, dyn_cfg),
         BrushKind::Watercolour | BrushKind::Lift => {
             // Dispatched to the full shallow-water simulator in watercolour.rs (Slice 2);
             // fall back cleanly to translucent wash here if called through brush directly.
@@ -379,13 +554,25 @@ pub fn paint_stroke(canvas: &mut PaintCanvas, layer_name: &str, stroke: &BrushSt
     }
 }
 
-/// Multi-bristle physical simulation for Bristle, Dry, Gouache, Oil (Impasto), and Smear.
-fn paint_bristle_media(canvas: &mut PaintCanvas, layer_name: &str, stroke: &BrushStroke) {
+/// Multi-clump physical bristle simulation for Ink, Bristle, Dry, Gouache, Oil (Impasto), and Smear.
+///
+/// Every stroke turns with its direction, lands and lifts at an oblique slant (never blunt cut tubes!),
+/// pools wet & dark at touchdown, carries uneven ink/paint across its width (leaving natural light
+/// streaks inside dark strokes), and splits into separated bristle clumps with bare paper between
+/// them as pigment depletes toward the tail.
+fn paint_bristle_media(
+    canvas: &mut PaintCanvas,
+    layer_name: &str,
+    stroke: &BrushStroke,
+    dyn_cfg: BrushDynamics,
+) {
     let mut rng = Rng::new(stroke.seed);
     let size = stroke.size_px.max(2.0);
     let step_px = match stroke.kind {
-        BrushKind::Oil | BrushKind::Gouache => (size * 0.042).clamp(0.55, 2.4),
-        _ => (size * 0.068).clamp(0.70, 3.8),
+        BrushKind::Gouache => (size * 0.032).clamp(0.55, 1.45),
+        BrushKind::Oil => (size * 0.048).clamp(0.60, 2.2),
+        BrushKind::Ink => (size * 0.048).clamp(0.55, 2.2),
+        _ => (size * 0.064).clamp(0.70, 3.2),
     };
     let steps = resample_stroke(&stroke.points, step_px);
     if steps.is_empty() {
@@ -394,43 +581,57 @@ fn paint_bristle_media(canvas: &mut PaintCanvas, layer_name: &str, stroke: &Brus
 
     let layer_idx = canvas.ensure_layer(layer_name);
     let rough = stroke.kind.dry_roughness(stroke.wet);
+    let is_ink = stroke.kind == BrushKind::Ink;
+    let is_dry = stroke.kind == BrushKind::Dry;
+    let is_smear = stroke.kind == BrushKind::Smear;
+    let is_oil = stroke.kind == BrushKind::Oil;
+    let is_gouache = stroke.kind == BrushKind::Gouache;
 
     // Choose bristle tuft geometry and physics per medium.
     let (bristle_count, flat_aspect, base_depletion, pickup_rate, relief_scale_m, tooth_sens, load_init) =
         match stroke.kind {
+            BrushKind::Ink => (
+                ((size * 1.15) as usize).clamp(30, 110),
+                0.26f32,
+                0.048f32,
+                0.0f32,
+                0.0f32,
+                0.62f32,
+                0.98f32,
+            ),
             BrushKind::Bristle => (
-                ((size * 0.95) as usize).clamp(24, 96),
-                0.34f32,
-                0.085f32,
-                0.18 * stroke.wet,
-                0.000_25f32,
+                ((size * 0.95) as usize).clamp(26, 96),
+                0.32f32,
+                0.068f32,
+                0.16 * stroke.wet,
+                0.000_22f32,
                 0.55f32,
                 0.96f32,
             ),
             BrushKind::Dry => (
-                ((size * 1.10) as usize).clamp(36, 120),
-                0.28,
-                0.042,
-                0.04,
-                0.000_14,
-                0.76,
+                ((size * 1.25) as usize).clamp(36, 128),
+                0.20,
+                0.036,
+                0.02,
+                0.000_10,
+                0.70,
                 0.86,
             ),
             BrushKind::Gouache => (
                 ((size * 0.85) as usize).clamp(28, 84),
-                0.22, // flat chisel gouache brush
-                0.042,
-                0.14 * stroke.wet,
-                0.000_32,
-                0.25,
+                0.14, // crisp thin flat-chisel ferrule (square chisel corners, never round felt-pen pills!)
+                0.022,
+                if stroke.wet > 0.40 { 0.12 * (stroke.wet - 0.35) } else { 0.0 },
+                0.000_18,
+                0.34, // dry-tail bristle tooth break on lift-off
                 1.0,
             ),
             BrushKind::Oil => (
                 ((size * 0.90) as usize).clamp(26, 88),
-                0.24, // hog-bristle flat/filbert
-                0.055,
-                0.38 + 0.35 * stroke.wet, // strong wet pickup & chromatic streaking
-                0.002_60,                 // rich 2-3 mm impasto ridges catching light!
+                0.24,
+                0.052,
+                0.38 + 0.35 * stroke.wet,
+                0.002_60,
                 0.35,
                 1.0,
             ),
@@ -446,26 +647,111 @@ fn paint_bristle_media(canvas: &mut PaintCanvas, layer_name: &str, stroke: &Brus
             _ => unreachable!(),
         };
 
-    // Initialize individual bristles across the ferrule footprint.
+    // Build coherent bristle clumps across the ferrule width so dry brushes split into
+    // real bundled hairs with clean bare-paper channels between them (never uniform static!).
+    let num_clumps = ((bristle_count / 7).clamp(5, 13)) as usize;
+    let load_side_tilt = rng.signed() * dyn_cfg.uneven_load * 0.65;
+    let slant_sign = if (stroke.seed & 1) == 0 { 1.0f32 } else { -1.0 };
+    let slant_rad = dyn_cfg.slant_rad * slant_sign;
+    let mut clump_load = Vec::with_capacity(num_clumps);
+    let mut clump_splay = Vec::with_capacity(num_clumps);
+    let mut clump_t_lift = Vec::with_capacity(num_clumps);
+    // Pick 1-2 starved internal gaps when uneven_load is strong (leaves crisp paper streaks inside black ink!).
+    let starved_a = if dyn_cfg.uneven_load > 0.30 {
+        Some((rng.next_u64() as usize) % num_clumps)
+    } else {
+        None
+    };
+    let starved_b = if dyn_cfg.uneven_load > 0.55 && num_clumps >= 7 {
+        Some(((rng.next_u64() as usize) % (num_clumps - 2)) + 1)
+    } else {
+        None
+    };
+    for c in 0..num_clumps {
+        let cu = (c as f32 + 0.5) / num_clumps as f32 * 2.0 - 1.0;
+        let mut cl = 1.0 + cu * load_side_tilt + rng.signed() * dyn_cfg.uneven_load * 0.48;
+        if starved_a == Some(c) || starved_b == Some(c) {
+            cl *= (1.0 - dyn_cfg.uneven_load * 0.78).clamp(0.14, 0.75);
+        }
+        clump_load.push(cl.clamp(0.12, 1.35));
+        // Alternating outward clump splay creates real crisp white channels when splitting!
+        let dir = if c % 2 == 0 { 1.0f32 } else { -1.0 };
+        clump_splay.push((cu * 0.55 + dir * 0.45) * rng.range(0.55, 1.25));
+        // Staggered clump lift-off: some clumps peel off early (0.58), a few trail all the way to 1.0!
+        let lift_v = if c == num_clumps / 2 || c == 0 {
+            rng.range(0.86, 1.00)
+        } else {
+            rng.range(0.54, 0.96)
+        };
+        clump_t_lift.push(lift_v);
+    }
+
+    // Initialize individual bristles grouped into their clumps.
     let mut bristles = Vec::with_capacity(bristle_count);
     for b in 0..bristle_count {
+        let clump = (b * num_clumps) / bristle_count;
         let frac = (b as f32 + 0.5) / bristle_count as f32;
-        // Stratified across ferrule width so striations are rich and evenly distributed without clumps.
-        let u = (frac * 2.0 - 1.0 + rng.signed() * (0.9 / bristle_count as f32)).clamp(-1.0, 1.0);
-        // Oval/filbert thickness profile: thicker in the middle, tapered toward the side edges.
+        let clump_center = (clump as f32 + 0.5) / num_clumps as f32 * 2.0 - 1.0;
+        let raw_u = frac * 2.0 - 1.0;
+        // Pull hairs slightly toward their clump spine so gaps open cleanly between clumps when dry!
+        let clump_pull = (0.30 * dyn_cfg.split).clamp(0.0, 0.36);
+        let u = (raw_u * (1.0 - clump_pull) + clump_center * clump_pull
+            + rng.signed() * (0.7 / bristle_count as f32))
+            .clamp(-1.0, 1.0);
         let max_v = (1.0 - u * u * 0.72).max(0.18).sqrt() * flat_aspect;
         let v = rng.signed() * max_v;
         let edge_dist = u.abs();
-        let max_r = (size * 0.16).max(0.95);
-        let radius = (size / (bristle_count as f32).powf(0.62) * rng.range(0.75, 1.38)).clamp(0.65, max_r);
-        let lift_threshold = match stroke.kind {
-            BrushKind::Gouache => edge_dist * 0.28 + rng.range(0.0, 0.16),
-            BrushKind::Dry => edge_dist * 0.34 + rng.range(0.0, 0.32),
-            _ => edge_dist * 0.36 + rng.range(0.0, 0.28),
+    // Keep flat-chisel gouache width bold on oblique landing and let speed+pressure taper
+    // smoothly into a dry splitting chisel tail (zero round felt-pen pills!).
+    let max_r = if is_dry {
+        (size * 0.062).clamp(0.90, 2.35)
+    } else if is_ink {
+        (size * 0.135).clamp(1.2, 6.2)
+    } else if is_gouache {
+        (size * 0.085).clamp(0.90, 3.6)
+    } else {
+        (size * 0.16).max(0.95)
+    };
+        let radius = if is_dry {
+            (size / (bristle_count as f32).powf(0.75) * rng.range(0.62, 1.28)).clamp(0.52, max_r)
+        } else if is_ink {
+            (size / (bristle_count as f32).powf(0.58) * rng.range(0.72, 1.35)).clamp(0.85, max_r)
+        } else {
+            (size / (bristle_count as f32).powf(0.62) * rng.range(0.75, 1.38)).clamp(0.65, max_r)
         };
-        let load = (load_init * rng.range(0.68, 1.15) * (1.0 - edge_dist * 0.28)).clamp(0.0, 1.0);
-        let depletion_rate = base_depletion * rng.range(0.55, 1.65) * (1.0 + edge_dist * 0.55);
-        // Outer bristles pile up impasto paint at the sides; interior bristles alternate ridge & furrow!
+        let lift_threshold = match stroke.kind {
+            BrushKind::Gouache => edge_dist * 0.24 + rng.range(0.0, 0.14),
+            BrushKind::Dry | BrushKind::Ink => edge_dist * 0.28 + rng.range(0.0, 0.42),
+            _ => edge_dist * 0.34 + rng.range(0.0, 0.26),
+        };
+        let load = (load_init
+            * dyn_cfg.ink_load.clamp(0.05, 1.5)
+            * clump_load[clump]
+            * rng.range(0.76, 1.16)
+            * (1.0 - edge_dist * 0.18))
+            .clamp(0.04, 1.35);
+        let depletion_rate = base_depletion
+            * rng.range(0.55, 1.65)
+            * (1.0 + edge_dist * 0.55)
+            * (1.35 - clump_load[clump].min(1.0) * 0.55);
+
+        // Oblique slanted landing (`t_land`): leading corner touches first at t=0, trailing side lands over 0..0.14!
+        let slant_order = 0.5 - 0.5 * u * slant_sign;
+        let t_land = if dyn_cfg.slant_lift > 0.01 {
+            (dyn_cfg.slant_lift * (slant_order * 0.11 + rng.range(0.0, 0.055))).clamp(0.0, 0.22)
+        } else {
+            0.0
+        };
+        // Oblique staggered dry-tail lift-off (`t_lift`): ZERO blunt cut tubes at the end!
+        let t_lift = if dyn_cfg.slant_lift > 0.01 {
+            let base_l = clump_t_lift[clump];
+            let slant_bias = (0.5 + 0.5 * u * slant_sign) * 0.12;
+            let raw_l = 1.0 - dyn_cfg.slant_lift * ((1.0 - base_l) * 0.78 + slant_bias + rng.range(0.0, 0.15));
+            raw_l.clamp(t_land + 0.12, 1.0)
+        } else {
+            1.0
+        };
+
         let ridge = if edge_dist > 0.78 {
             rng.range(0.65, 1.25)
         } else if b % 2 == 0 {
@@ -475,63 +761,127 @@ fn paint_bristle_media(canvas: &mut PaintCanvas, layer_name: &str, stroke: &Brus
         };
         let bristle_rgb = jitter_colour(
             stroke.colour,
-            rng.signed() * (0.04 + 0.08 * stroke.wild),
-            rng.signed() * (0.025 + 0.05 * stroke.wild),
-            rng.signed() * (0.015 + 0.03 * stroke.wild),
+            rng.signed() * (0.03 + 0.07 * stroke.wild),
+            rng.signed() * (0.02 + 0.04 * stroke.wild),
+            rng.signed() * (0.015 + 0.025 * stroke.wild),
         );
         bristles.push(Bristle {
             u,
             v,
             radius,
             lift_threshold,
+            t_land,
+            t_lift,
+            clump_splay: clump_splay[clump],
             load,
             depletion_rate,
             ridge,
             carried_rgb: bristle_rgb,
-            carried_alpha: if stroke.kind == BrushKind::Smear { 0.0 } else { 1.0 },
+            carried_alpha: if is_smear { 0.0 } else { 1.0 },
             phase: rng.range(0.0, std::f32::consts::TAU),
         });
     }
 
     let w = canvas.width as i32;
     let h = canvas.height as i32;
-    let is_smear = stroke.kind == BrushKind::Smear;
-    let is_oil = stroke.kind == BrushKind::Oil;
-    let is_gouache = stroke.kind == BrushKind::Gouache;
+    let init_tx = steps[0].tx;
+    let init_ty = steps[0].ty;
+    let cos_s = slant_rad.cos();
+    let sin_s = slant_rad.sin();
 
     for (step_idx, step) in steps.iter().enumerate() {
         let p = (step.pressure * stroke.pressure).clamp(0.03, 1.25);
-        let nx = -step.ty;
-        let ny = step.tx;
+        // Smooth turn-following tangent, or explicit wrist/nib angle when provided by `hand`.
+        let (f_tx, f_ty, f_nx, f_ny, use_slant) = if let Some(ang) = step.angle_rad {
+            let (s, c) = ang.sin_cos();
+            (c, s, -s, c, false)
+        } else {
+            let raw_tx = init_tx * (1.0 - dyn_cfg.turn_follow) + step.tx * dyn_cfg.turn_follow;
+            let raw_ty = init_ty * (1.0 - dyn_cfg.turn_follow) + step.ty * dyn_cfg.turn_follow;
+            let t_len = (raw_tx * raw_tx + raw_ty * raw_ty).sqrt().max(1e-5);
+            let tx = raw_tx / t_len;
+            let ty = raw_ty / t_len;
+            (tx, ty, -ty, tx, true)
+        };
+
+        // Wet dark touchdown boost during initial 26% of stroke!
+        let start_wet = if step.t < 0.26 {
+            dyn_cfg.wet_start * (1.0 - step.t / 0.26).powi(2)
+        } else {
+            0.0
+        };
+        // Tail progress ramps up in the final 45% of the stroke so bristles dry out and split apart!
+        let tail_frac = ((step.t - 0.52) / 0.48).clamp(0.0, 1.0);
 
         // Subtle organic wrist drift controlled by `wild`.
-        let wobble = (step.t * 14.0 + stroke.seed as f32 * 0.01).sin() * stroke.wild * size * 0.04;
-        // Splay widens under heavier pressure and narrows smoothly at entry/tail.
-        let half_w = size * 0.5 * (0.38 + 0.62 * p.powf(0.75)) * (1.0 + stroke.wild * 0.14);
+        let wobble = (step.t * 13.0 + stroke.seed as f32 * 0.01).sin() * stroke.wild * size * 0.045;
+        let speed_narrow = if is_ink {
+            (1.16 - 0.36 * step.speed).clamp(0.62, 1.16)
+        } else {
+            1.0
+        };
+        let half_w = size * 0.5 * (0.36 + 0.64 * p.powf(0.75)) * (1.0 + stroke.wild * 0.14) * speed_narrow;
         let half_l = size * 0.5 * (0.65 + 0.35 * p);
         let dist_diam = step.ds / size.max(1.0);
 
         for br in &mut bristles {
-            // Skip lifted bristles on light pressure / tapered tails.
-            if p < br.lift_threshold * 0.72 {
+            // Staggered oblique landing & staggered dry-tail lift-off (ZERO blunt cut tubes!)
+            if step.t < br.t_land || step.t > br.t_lift {
                 continue;
             }
-            let contact = ((p - br.lift_threshold * 0.60) / 0.40).clamp(0.0, 1.0);
-            if !is_smear && br.load <= 0.015 {
+            if p < br.lift_threshold * 0.68 {
+                continue;
+            }
+            let land_ramp = ((step.t - br.t_land) / 0.045).clamp(0.0, 1.0);
+            let lift_ramp = ((br.t_lift - step.t) / 0.12).clamp(0.0, 1.0);
+            let contact = ((p - br.lift_threshold * 0.58) / 0.42).clamp(0.0, 1.0)
+                * land_ramp
+                * lift_ramp.sqrt();
+            if contact <= 0.01 || (!is_smear && br.load <= 0.015) {
                 continue;
             }
 
-            // Slight per-bristle organic separation as it runs drier.
-            let dry_splay = (1.0 - br.load) * stroke.wild * 0.12 * (step.t * 19.0 + br.phase).sin();
-            let bx = step.x + nx * (br.u * half_w + wobble + dry_splay * size) + step.tx * (br.v * half_l);
-            let by = step.y + ny * (br.u * half_w + wobble + dry_splay * size) + step.ty * (br.v * half_l);
+            // As bristles run dry, move fast, or approach their lift-off tail, clumps separate laterally
+            // and individual hairs narrow so crisp bare-paper channels open ALONG the bristles as streaks!
+            let speed_dry = ((step.speed - 0.85) * 0.36).clamp(0.0, 0.40);
+            let dryness = ((1.0 - br.load.min(1.0)) * 0.72
+                + tail_frac * (1.0 - lift_ramp * 0.45) * 0.72
+                + speed_dry)
+                .clamp(0.0, 1.0);
+            let split_amt = dyn_cfg.split * dryness;
+            // Longitudinal dry-brush starvation: when a bristle dries out, it skips for a continuous
+            // stretch ALONG its path (carving a clean white streak parallel to the stroke, NOT snow dots!).
+            let streak_gate = if (is_ink || is_dry) && split_amt > 0.24 {
+                let wave = 0.5
+                    + 0.34 * (step.t * 4.2 + br.phase).sin()
+                    + 0.16 * (step.t * 8.7 + br.phase * 1.7).cos();
+                let cut = ((split_amt - 0.24) * 0.92 * (0.45 + 0.55 * br.u.abs())).clamp(0.0, 0.82);
+                if wave < cut * 0.85 {
+                    continue;
+                }
+                ((wave - cut * 0.72) / 0.18).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let dry_splay = split_amt * br.clump_splay * 0.42
+                + dryness * stroke.wild * 0.09 * (step.t * 17.0 + br.phase).sin();
+
+            // Rotate ferrule coordinates by oblique slant angle (or use explicit wrist angle from `hand`).
+            let u_splayed = br.u + dry_splay;
+            let (ru, rv) = if use_slant {
+                (u_splayed * cos_s - br.v * sin_s, u_splayed * sin_s + br.v * cos_s)
+            } else {
+                (u_splayed, br.v)
+            };
+            let bx = step.x + f_nx * (ru * half_w + wobble) + f_tx * (rv * half_l);
+            let by = step.y + f_ny * (ru * half_w + wobble) + f_ty * (rv * half_l);
 
             let cx = bx.round() as i32;
             let cy = by.round() as i32;
-            if cx < -((br.radius + 2.0) as i32)
-                || cx >= w + (br.radius + 2.0) as i32
-                || cy < -((br.radius + 2.0) as i32)
-                || cy >= h + (br.radius + 2.0) as i32
+            if cx < -((br.radius * 2.0 + 3.0) as i32)
+                || cx >= w + (br.radius * 2.0 + 3.0) as i32
+                || cy < -((br.radius * 2.0 + 3.0) as i32)
+                || cy >= h + (br.radius * 2.0 + 3.0) as i32
             {
                 continue;
             }
@@ -543,7 +893,6 @@ fn paint_bristle_media(canvas: &mut PaintCanvas, layer_name: &str, stroke: &Brus
                 let under_a = layer_ref.alpha[sample_idx];
                 if under_a > 0.04 {
                     let under_rgb = layer_ref.colour[sample_idx];
-                    // On step 0 of smear, load directly from underlying paint!
                     let mix_t = if is_smear && br.carried_alpha < 0.05 {
                         0.92
                     } else {
@@ -553,8 +902,6 @@ fn paint_bristle_media(canvas: &mut PaintCanvas, layer_name: &str, stroke: &Brus
                         br.carried_rgb = under_rgb;
                         br.carried_alpha = under_a;
                     } else {
-                        // True 7-band Kubelka-Munk wet mixing when bristles pick up wet colour on the canvas!
-                        // Yellow oil dragged over blue oil mixes optically into lively green instead of muddy grey.
                         br.carried_rgb = crate::pigment::mix_wet_rgb(br.carried_rgb, under_rgb, mix_t);
                         br.carried_alpha = (br.carried_alpha * (1.0 - mix_t * 0.35) + under_a * mix_t * 0.35)
                             .clamp(0.0, 1.0);
@@ -568,7 +915,19 @@ fn paint_bristle_media(canvas: &mut PaintCanvas, layer_name: &str, stroke: &Brus
                 continue;
             }
 
-            let rad = (br.radius * (0.65 + 0.45 * contact)).max(0.75);
+            // Wet start merges adjacent hairs into juicy solid ink; dry tail narrows each hair
+            // to a razor-sharp whisker so bare paper shines cleanly between split bristles!
+            let wet_bridge = if is_ink {
+                (1.12 + start_wet * 0.92 + stroke.wet * 0.35 * (1.0 - dryness)).clamp(0.65, 2.35)
+            } else {
+                (1.0 + start_wet * 0.42).clamp(0.8, 1.55)
+            };
+            let split_narrow = if is_ink {
+                (1.0 - split_amt * 0.74).clamp(0.22, 1.0)
+            } else {
+                (1.0 - split_amt * 0.56).clamp(0.38, 1.0)
+            };
+            let rad = (br.radius * (0.62 + 0.44 * contact) * wet_bridge * split_narrow).max(0.62);
             let r_ceil = rad.ceil() as i32 + 1;
             let x0 = (cx - r_ceil).max(0);
             let x1 = (cx + r_ceil).min(w - 1);
@@ -578,10 +937,37 @@ fn paint_bristle_media(canvas: &mut PaintCanvas, layer_name: &str, stroke: &Brus
             let eff_load = if is_smear {
                 br.carried_alpha * stroke.amount
             } else {
-                br.load * stroke.amount
+                (br.load.min(1.0) * (1.0 + start_wet * 0.48) * stroke.amount).clamp(0.0, 1.15)
             };
-            // Dryness threshold against paper tooth: loaded wet brush fills valleys; dry brush only grazes peaks!
-            let tooth_cut = (1.0 - eff_load * (0.82 + 0.35 * contact) - stroke.wet * 0.25) * tooth_sens;
+            // Dryness threshold against paper tooth: loaded wet start fills valleys; dry split tail
+            // opens continuous LONGITUDINAL streaks along the bristle path (never isotropic snow specks!).
+            let tooth_cut = ((1.0 - eff_load * (0.82 + 0.28 * contact) - stroke.wet * 0.24 - start_wet * 0.38)
+                + split_amt * 0.30)
+                .max(0.0)
+                * tooth_sens;
+
+            // Longitudinal per-bristle skip: when a dry bristle skates over a paper valley along its path,
+            // it skips cleanly as a continuous streak instead of breaking into round snow-like pixel dots,
+            // while still preserving 45-65% visible dry-bristle streaks even at high dryness!
+            let bristle_skip = if (is_ink || is_dry || (is_gouache && tail_frac > 0.25)) && dryness > 0.26 {
+                let path_wave = ((step.t * 11.0 + br.phase * 1.7).sin() * 0.5 + 0.5)
+                    * 0.60
+                    + ((step.t * 23.0 + br.phase * 3.1).cos() * 0.5 + 0.5) * 0.40;
+                let px_c = bx.round().clamp(0.0, (w - 1) as f32) as u32;
+                let py_c = by.round().clamp(0.0, (h - 1) as f32) as u32;
+                let px_b = (bx - f_tx * 3.5).round().clamp(0.0, (w - 1) as f32) as u32;
+                let py_b = (by - f_ty * 3.5).round().clamp(0.0, (h - 1) as f32) as u32;
+                let drag_h = 0.55 * canvas.paper.elevation_at(px_c, py_c)
+                    + 0.45 * canvas.paper.elevation_at(px_b, py_b);
+                let skate_gate = (dryness - 0.26) * (if is_dry { 0.56 } else if is_gouache { 0.42 } else { 0.48 });
+                let signal = drag_h * 0.48 + path_wave * 0.52;
+                ((signal - skate_gate) / 0.26).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            if bristle_skip <= 0.02 {
+                continue;
+            }
 
             // Terminal paint dollop on the very last steps of thick oil paint!
             let end_dollop = if is_oil && step.t > 0.91 {
@@ -601,34 +987,55 @@ fn paint_bristle_media(canvas: &mut PaintCanvas, layer_name: &str, stroke: &Brus
                     if d2 >= 1.0 {
                         continue;
                     }
-                    // Smooth bristle cross-section profile (harder edge for gouache/oil, softer for bristle).
-                    let core = (1.0 - d2).powf(if is_gouache || is_oil { 0.85 } else { 1.35 });
-                    let paper_h = canvas.paper.elevation_at(px as u32, py as u32);
-
-                    // Paper tooth interaction: dry paint skips valleys and clings to peaks.
-                    let tooth_transfer = if tooth_cut <= 0.02 {
-                        (0.84 + 0.16 * paper_h).clamp(0.0, 1.0)
+                    // Crisp razor edge for ink/gouache/oil, softer filament for bristle.
+                    let core = if is_ink {
+                        (1.0 - d2).powf(0.45)
+                    } else if is_gouache || is_oil {
+                        (1.0 - d2).powf(0.85)
                     } else {
-                        ((paper_h - tooth_cut) / (0.48 - 0.18 * stroke.wet).max(0.12)).clamp(0.0, 1.0)
+                        (1.0 - d2).powf(1.30)
+                    };
+                    // Anisotropically average paper height along the brush drag tangent so paper grain
+                    // reads as directional bristle drag streaks instead of isotropic white snow specks!
+                    let p0 = canvas.paper.elevation_at(px as u32, py as u32);
+                    let paper_h = if is_ink || is_dry || is_gouache {
+                        let ax1 = (px as f32 - f_tx * 2.5).round().clamp(0.0, (w - 1) as f32) as u32;
+                        let ay1 = (py as f32 - f_ty * 2.5).round().clamp(0.0, (h - 1) as f32) as u32;
+                        let ax2 = (px as f32 - f_tx * 5.0).round().clamp(0.0, (w - 1) as f32) as u32;
+                        let ay2 = (py as f32 - f_ty * 5.0).round().clamp(0.0, (h - 1) as f32) as u32;
+                        0.46 * p0
+                            + 0.34 * canvas.paper.elevation_at(ax1, ay1)
+                            + 0.20 * canvas.paper.elevation_at(ax2, ay2)
+                    } else {
+                        p0
+                    };
+
+                    let tooth_transfer = if tooth_cut <= 0.02 {
+                        (0.88 + 0.12 * paper_h).clamp(0.0, 1.0)
+                    } else {
+                        let sharpness = if is_ink { 0.26 } else { (0.48 - 0.14 * stroke.wet).max(0.18) };
+                        let raw_tr = ((paper_h - tooth_cut * 0.72) / sharpness).clamp(0.0, 1.0);
+                        // Combine longitudinal bristle skate with directional tooth transfer (no snow dots!).
+                        (raw_tr * bristle_skip).clamp(0.0, 1.0)
                     };
                     if tooth_transfer <= 1e-4 {
                         continue;
                     }
 
-                    let alpha_step = if is_gouache {
-                        (core * tooth_transfer * contact * eff_load * 0.68).clamp(0.0, 0.96)
+                    let alpha_step = if is_ink {
+                        (core * tooth_transfer * streak_gate * contact * eff_load * (0.82 + 0.35 * start_wet)).clamp(0.0, 0.98)
+                    } else if is_gouache {
+                        (core * tooth_transfer * contact * eff_load * 0.72).clamp(0.0, 0.96)
                     } else if is_oil {
                         (core * tooth_transfer * contact * eff_load * 0.54).clamp(0.0, 0.92)
                     } else if is_smear {
                         (core * tooth_transfer * contact * eff_load * 0.28).clamp(0.0, 0.60)
                     } else {
-                        (core * tooth_transfer * contact * eff_load * 0.42).clamp(0.0, 0.85)
+                        (core * tooth_transfer * streak_gate * contact * eff_load * 0.44).clamp(0.0, 0.86)
                     };
 
-                    // Impasto relief height: raised bristle ridges and slight furrow plowing in thick oil/gouache.
                     let delta_h = if relief_scale_m > 0.0 {
                         let ridge_sign = br.ridge * end_dollop;
-                        // Dampen relief slightly on repeated steps so it plateaus at realistic paint thickness.
                         let existing = canvas.layers[layer_idx].relief
                             [(py as usize) * (canvas.width as usize) + (px as usize)];
                         let headroom = (1.0 - (existing.abs() / (relief_scale_m * 1.45)).clamp(0.0, 1.0)).max(0.05);
@@ -649,130 +1056,13 @@ fn paint_bristle_media(canvas: &mut PaintCanvas, layer_name: &str, stroke: &Brus
                 }
             }
 
-            // Deplete paint along the stroke (outer & drier bristles run out first!).
+            // Deplete paint along the stroke (outer & under-loaded clumps run dry and split first!).
             if !is_smear && step_idx > 0 {
-                let wet_hold = (1.0 - stroke.wet * 0.45).clamp(0.35, 1.0);
+                let wet_hold = (1.0 - stroke.wet * 0.42).clamp(0.35, 1.0);
                 br.load = (br.load - br.depletion_rate * dist_diam * wet_hold * (0.7 + 0.5 * contact))
                     .max(0.0);
             }
         }
-    }
-}
-
-/// Pointed sumi-e / calligraphy ink brush: crisp angled entry, speed-sensitive weight,
-/// subtle fibrous capillary bleed, and flying-white (*kasure*) dry hair splitting at the tail.
-fn paint_ink(canvas: &mut PaintCanvas, layer_name: &str, stroke: &BrushStroke) {
-    let mut rng = Rng::new(stroke.seed);
-    let size = stroke.size_px.max(1.5);
-    let step_px = (size * 0.06).clamp(0.5, 3.0);
-    let steps = resample_stroke(&stroke.points, step_px);
-    if steps.is_empty() {
-        return;
-    }
-
-    let layer_idx = canvas.ensure_layer(layer_name);
-    let rough = stroke.kind.dry_roughness(stroke.wet);
-    let w = canvas.width as i32;
-    let h = canvas.height as i32;
-
-    // Fine pointed hair bundle: dense calligraphic core + splitting filaments for flying-white (*kasure*) tails.
-    let hair_count = ((size * 0.85) as usize).clamp(18, 64);
-    let mut hairs: Vec<(f32, f32, f32)> = Vec::with_capacity(hair_count);
-    for i in 0..hair_count {
-        let u = (i as f32 + 0.5) / hair_count as f32 * 2.0 - 1.0;
-        let load = (1.0 - u.abs() * 0.42) * rng.range(0.55, 1.15);
-        let phase = rng.range(0.0, std::f32::consts::TAU);
-        hairs.push((u, load.clamp(0.12, 1.0), phase));
-    }
-
-    let mut ink_load = (0.92 + 0.08 * stroke.wet).clamp(0.35, 1.0);
-
-    for step in &steps {
-        let p = (step.pressure * stroke.pressure).clamp(0.04, 1.2);
-        // Calligraphic speed & pressure dynamics: crisp swelling body, slender fast arcs, razor-pointed exit.
-        let speed_narrow = (1.22 - 0.48 * step.speed).clamp(0.52, 1.22);
-        let half_w = (size * 0.55 * (0.10 + 0.90 * p.powf(1.08)) * speed_narrow).max(0.75);
-        let nx = -step.ty;
-        let ny = step.tx;
-
-        // Flying-white (*kasure*) splits the brush hairs naturally on fast curves and as ink depletes!
-        let split_factor = (((1.0 - ink_load) * 1.45) + (step.t.powi(2) * 0.45) + step.speed * 0.28 * stroke.wild)
-            .clamp(0.0, 1.0);
-        let r_ceil = (half_w + 3.0).ceil() as i32;
-        let cx = step.x.round() as i32;
-        let cy = step.y.round() as i32;
-        let x0 = (cx - r_ceil).max(0);
-        let x1 = (cx + r_ceil).min(w - 1);
-        let y0 = (cy - r_ceil).max(0);
-        let y1 = (cy + r_ceil).min(h - 1);
-
-        for py in y0..=y1 {
-            let dy = py as f32 - step.y;
-            for px in x0..=x1 {
-                let dx = px as f32 - step.x;
-                // Slightly oblique calligraphic nib / pointed brush footprint.
-                let along = dx * step.tx + dy * step.ty;
-                let across = dx * nx + dy * ny;
-                let norm_u = across / half_w.max(0.5);
-                let norm_v = along / (half_w * 0.52).max(0.5);
-                let r2 = norm_u * norm_u + norm_v * norm_v;
-                if r2 >= 1.45 {
-                    continue;
-                }
-
-                let paper_h = canvas.paper.elevation_at(px as u32, py as u32);
-                let paper_cap = canvas.paper.capacity_at(px as u32, py as u32);
-                let fib = canvas.paper.fibre[(py as usize) * (canvas.width as usize) + (px as usize)];
-
-                // Crisp sumi-e edge: ink stays razor-sharp (never blurry airbrush!) with tiny fibre hairs!
-                let fib_align = (dx * fib[0] + dy * fib[1]).abs() / half_w.max(1.0);
-                let bleed_reach = 0.96 + (0.04 + stroke.wet * 0.14) * paper_cap * fib_align * fib_align;
-                if r2 >= bleed_reach * bleed_reach {
-                    continue;
-                }
-
-                let edge_alpha = if r2 <= 0.88 {
-                    1.0
-                } else {
-                    let t = ((r2.sqrt() - 0.93) / (bleed_reach - 0.93).max(0.03)).clamp(0.0, 1.0);
-                    1.0 - t * t * (3.0 - 2.0 * t)
-                };
-
-                // Sharp high-contrast flying-white (*kasure*) dry-hair streaks on fast curves & tail!
-                let kasure = if split_factor > 0.22 {
-                    let hair_pos = ((norm_u * 0.5 + 0.5) * hair_count as f32).clamp(0.0, (hair_count - 1) as f32);
-                    let hair_idx = hair_pos as usize;
-                    let (_, h_load, phase) = hairs[hair_idx];
-                    let hair_rib = (0.5 + 0.5 * (norm_u * hair_count as f32 * 1.15 + phase).sin()).powf(0.8);
-                    let dry_cut = (split_factor - 0.18) * (1.20 - h_load * 0.60);
-                    let tooth_gate = ((paper_h - dry_cut * 0.78) / 0.14).clamp(0.0, 1.0);
-                    let crisp_hair = ((hair_rib * tooth_gate - 0.28) / 0.22).clamp(0.0, 1.0);
-                    let split_w = (split_factor * (0.45 + 0.55 * norm_u.abs())).clamp(0.0, 0.96);
-                    ((1.0 - split_w) + split_w * crisp_hair).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-
-                let a = (edge_alpha * kasure * stroke.amount * (0.82 + 0.18 * ink_load)).clamp(0.0, 0.98);
-                if a <= 1e-4 {
-                    continue;
-                }
-                canvas.layers[layer_idx].deposit(
-                    px as u32,
-                    py as u32,
-                    stroke.colour,
-                    a,
-                    a,
-                    rough,
-                    0.0,
-                );
-            }
-        }
-
-        // Ink depletes along long strokes so fast tails naturally show expressive dry-hair *kasure*!
-        let dist_diam = step.ds / size.max(1.0);
-        let dry_rate = 0.058 * (1.42 - stroke.wet * 0.72);
-        ink_load = (ink_load - dry_rate * dist_diam).max(0.14);
     }
 }
 

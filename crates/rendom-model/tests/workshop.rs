@@ -28,6 +28,7 @@ fn sphere() -> Mesh {
         moments: Vec::new(),
         patterns: Vec::new(),
         skeleton: None,
+        foliage: None,
         ignored: Vec::new(),
     }
 }
