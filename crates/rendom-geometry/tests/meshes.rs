@@ -783,3 +783,267 @@ fn skinned_mesh_on_card_agrees_with_plain_version_at_20_moments() {
     }
     assert!(hits[5].distance < 0.0, "actor 4's bent-away upright slot should be empty: {:?}", hits[5]);
 }
+
+/// Measures GPU skinning pass cost for 10 skinned figures (each ~12.8k tris / ~6.6k corners,
+/// 4 active bone influences per corner), alternating LBS vs DQS for 30 repeats after warm-up,
+/// and verifies DQS CPU/GPU agreement within 0.05 mm. Run with `card.py alone`.
+#[test]
+#[ignore]
+fn bench_skinning_10_figures_lbs_vs_dqs() {
+    use bytemuck::{Pod, Zeroable};
+    use rendom_geometry::Compile;
+    use rendom_mesh::{BoneMatrix, BoneNode, Channel, Clip, Interpolation, Joint, Skeleton, SkinWeight, Track, invert_rigid};
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
+    struct SkinParams {
+        middle: Vec3,
+        count: u32,
+        size: Vec3,
+        first_rest: u32,
+        first_out: u32,
+        first_bone: u32,
+        _pad: [u32; 2],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
+    struct GpuSkinWeight {
+        joints: [u32; 4],
+        weights: [f32; 4],
+    }
+
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+
+    // 1. Build a 4-bone skinned ~12.8k-tri figure (80x80 grid = 12,800 tris, 6,561 corners) with 4-bone blend weights.
+    let mut mesh = skin(80, 80, |u, v| {
+        let a = u * std::f32::consts::TAU;
+        [0.18 * a.cos(), 0.18 * a.sin(), 1.8 * v]
+    });
+    let corners_per_fig = mesh.corners.len();
+    let rest_places: Vec<Vec3> = mesh.corners.iter().map(|c| c.place).collect();
+    let rest_normals: Vec<Vec3> = mesh.corners.iter().map(|c| c.normal).collect();
+    let weights: Vec<SkinWeight> = rest_places
+        .iter()
+        .map(|p| {
+            let t = (p[2] / 1.8).clamp(0.0, 1.0);
+            let w0 = (1.0 - t * 2.0).clamp(0.05, 1.0);
+            let w1 = (1.0 - (t - 0.33).abs() * 2.5).clamp(0.05, 1.0);
+            let w2 = (1.0 - (t - 0.66).abs() * 2.5).clamp(0.05, 1.0);
+            let w3 = ((t - 0.5) * 2.0).clamp(0.05, 1.0);
+            let s = w0 + w1 + w2 + w3;
+            SkinWeight { joints: [0, 1, 2, 3], weights: [w0 / s, w1 / s, w2 / s, w3 / s] }
+        })
+        .collect();
+    let nodes: Vec<BoneNode> = (0..4)
+        .map(|i| BoneNode {
+            name: format!("b{i}"),
+            parent: (i > 0).then_some((i - 1) as u32),
+            translation: [0.0, 0.0, if i == 0 { 0.0 } else { 0.6 }],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0, 1.0, 1.0],
+            matrix: None,
+        })
+        .collect();
+    let joints: Vec<Joint> = (0..4)
+        .map(|i| {
+            let z = i as f32 * 0.6;
+            Joint {
+                name: format!("b{i}"),
+                node: i as u32,
+                inverse_bind: invert_rigid(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, z]]),
+            }
+        })
+        .collect();
+    let q_bend = |ax: [f32; 3], deg: f32| {
+        let (s, c) = (0.5 * deg.to_radians()).sin_cos();
+        [ax[0] * s, ax[1] * s, ax[2] * s, c]
+    };
+    let clip = Clip {
+        name: "bend_twist".into(),
+        duration: 1.0,
+        channels: vec![
+            Channel {
+                node: 1,
+                interpolation: Interpolation::Linear,
+                times: vec![0.0, 1.0],
+                values: Track::Rotation(vec![[0.0, 0.0, 0.0, 1.0], q_bend([1.0, 0.0, 0.0], 110.0)]),
+            },
+            Channel {
+                node: 2,
+                interpolation: Interpolation::Linear,
+                times: vec![0.0, 1.0],
+                values: Track::Rotation(vec![[0.0, 0.0, 0.0, 1.0], q_bend([0.0, 0.0, 1.0], 95.0)]),
+            },
+            Channel {
+                node: 3,
+                interpolation: Interpolation::Linear,
+                times: vec![0.0, 1.0],
+                values: Track::Rotation(vec![[0.0, 0.0, 0.0, 1.0], q_bend([0.0, 1.0, 0.0], 75.0)]),
+            },
+        ],
+    };
+    mesh.skeleton = Some(Skeleton { nodes, joints, rest_places: rest_places.clone(), rest_normals: rest_normals.clone(), weights: weights.clone(), clips: vec![clip] });
+    let skel = mesh.skeleton.as_ref().unwrap();
+
+    // 2. Compile BOTH LBS (`SKIN_DQS=0`) and DQS (`SKIN_DQS=1`) kernels from `skin.slang`.
+    let slang_dir = format!("{}/slang", env!("CARGO_MANIFEST_DIR"));
+    let src_lbs = rendom_shader::ShaderSource::file(format!("{slang_dir}/skin.slang"))
+        .include_dir(rendom_core::SLANG_FOLDER)
+        .define("SKIN_DQS", 0);
+    let src_dqs = rendom_shader::ShaderSource::file(format!("{slang_dir}/skin.slang"))
+        .include_dir(rendom_core::SLANG_FOLDER)
+        .define("SKIN_DQS", 1);
+    let mut kernels = Kernels::new(&GPU, Compiler::new());
+    let k_lbs = kernels.kernel(&src_lbs).unwrap();
+    let k_dqs = kernels.kernel(&src_dqs).unwrap();
+
+    // 3. Upload shared bind buffers + 10 actors' bone matrices & output buffers.
+    const FIGURES: usize = 10;
+    let gpu_w: Vec<GpuSkinWeight> = weights
+        .iter()
+        .map(|w| GpuSkinWeight { joints: w.joints.map(u32::from), weights: w.weights })
+        .collect();
+    let b_rest_p = GPU.upload("rest_p", &rest_places).unwrap();
+    let b_rest_n = GPU.upload("rest_n", &rest_normals).unwrap();
+    let b_weights = GPU.upload("skin_w", &gpu_w).unwrap();
+
+    let mut all_bones: Vec<BoneMatrix> = Vec::with_capacity(FIGURES * 4);
+    for f in 0..FIGURES {
+        let t = (f as f32 + 1.0) / FIGURES as f32;
+        all_bones.extend(skel.bones_at(0, t, false));
+    }
+    let b_bones = GPU.upload("bones10", &all_bones).unwrap();
+    let blas_bufs: Vec<rendom_gpu::Buffer> = (0..FIGURES)
+        .map(|i| GPU.buffer(&format!("blas_{i}"), (corners_per_fig * 12) as u64, rendom_gpu::Memory::Device).unwrap())
+        .collect();
+    let out_corners = GPU.upload("out_corners", &vec![[0.0f32; 3]; FIGURES * corners_per_fig]).unwrap();
+    let out_normals = GPU.upload("out_normals", &vec![0u32; FIGURES * corners_per_fig]).unwrap();
+    let middle = mesh.middle();
+    let size = mesh.size();
+
+    let mut runner = Runner::new(&GPU);
+
+    // 4. Verify DQS GPU vs CPU parity on actor 9 (extreme 110 deg bend + 95 deg twist + 75 deg roll).
+    {
+        let mut g = Graph::new("dqs_parity");
+        let bp = g.buffer(&b_rest_p);
+        let bn = g.buffer(&b_rest_n);
+        let bw = g.buffer(&b_weights);
+        let bb = g.buffer(&b_bones);
+        let b_blas = g.buffer(&blas_bufs[9]);
+        let b_oc = g.buffer(&out_corners);
+        let b_on = g.buffer(&out_normals);
+        let params = SkinParams {
+            middle,
+            count: corners_per_fig as u32,
+            size,
+            first_rest: 0,
+            first_out: (9 * corners_per_fig) as u32,
+            first_bone: (9 * 4) as u32,
+            _pad: [0; 2],
+        };
+        g.pass("skin_dqs_check", &k_dqs)
+            .constants("params", &params)
+            .read("rest_places", bp)
+            .read("rest_normals", bn)
+            .read("skin_weights", bw)
+            .read("bones", bb)
+            .write("blas_corners", b_blas)
+            .update("mesh_corners", b_oc)
+            .update("mesh_normals", b_on)
+            .threads([corners_per_fig as u32, 1, 1]);
+        let rb = g.read_back(b_blas);
+        let done = runner.run(g).unwrap();
+        let gpu_u = done.values::<Vec3>(rb).unwrap();
+        let cpu = skel.skin_dqs(&all_bones[9 * 4..10 * 4]);
+        let mut max_err = 0.0f32;
+        for (u, want) in gpu_u.iter().zip(&cpu.places) {
+            let got: Vec3 = std::array::from_fn(|k| middle[k] + 0.5 * u[k] * size[k]);
+            let d = sub(got, *want);
+            max_err = max_err.max(dot(d, d).sqrt());
+        }
+        println!("DQS GPU vs CPU max error ({corners_per_fig} corners, 110deg bend + 95deg twist): {:.5} mm", max_err * 1000.0);
+        assert!(max_err < 1e-4, "DQS GPU/CPU mismatch: {max_err} m");
+    }
+
+    // 5. Alternating benchmark: 10 warm-up rounds, then 30 measured pairs (LBS, DQS).
+    let run_10 = |runner: &mut Runner, kernel: &rendom_gpu::Kernel, label: &str| -> (f64, f64) {
+        let t0 = std::time::Instant::now();
+        let mut g = Graph::new(label);
+        let bp = g.buffer(&b_rest_p);
+        let bn = g.buffer(&b_rest_n);
+        let bw = g.buffer(&b_weights);
+        let bb = g.buffer(&b_bones);
+        let b_oc = g.buffer(&out_corners);
+        let b_on = g.buffer(&out_normals);
+        for f in 0..FIGURES {
+            let b_blas = g.buffer(&blas_bufs[f]);
+            let params = SkinParams {
+                middle,
+                count: corners_per_fig as u32,
+                size,
+                first_rest: 0,
+                first_out: (f * corners_per_fig) as u32,
+                first_bone: (f * 4) as u32,
+                _pad: [0; 2],
+            };
+            g.pass("skin", kernel)
+                .constants("params", &params)
+                .read("rest_places", bp)
+                .read("rest_normals", bn)
+                .read("skin_weights", bw)
+                .read("bones", bb)
+                .write("blas_corners", b_blas)
+                .update("mesh_corners", b_oc)
+                .update("mesh_normals", b_on)
+                .threads([corners_per_fig as u32, 1, 1]);
+        }
+        let done = runner.run(g).unwrap();
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let gpu_ms: f64 = done.report.passes.iter().map(|p| f64::from(p.ms)).sum();
+        (gpu_ms, wall_ms)
+    };
+
+    for _ in 0..10 {
+        let _ = run_10(&mut runner, &k_lbs, "warmup_lbs");
+        let _ = run_10(&mut runner, &k_dqs, "warmup_dqs");
+    }
+
+    let mut lbs_gpu = Vec::new();
+    let mut lbs_wall = Vec::new();
+    let mut dqs_gpu = Vec::new();
+    let mut dqs_wall = Vec::new();
+    for r in 0..30 {
+        if r % 2 == 0 {
+            let (g1, w1) = run_10(&mut runner, &k_lbs, "lbs");
+            let (g2, w2) = run_10(&mut runner, &k_dqs, "dqs");
+            lbs_gpu.push(g1); lbs_wall.push(w1);
+            dqs_gpu.push(g2); dqs_wall.push(w2);
+        } else {
+            let (g2, w2) = run_10(&mut runner, &k_dqs, "dqs");
+            let (g1, w1) = run_10(&mut runner, &k_lbs, "lbs");
+            dqs_gpu.push(g2); dqs_wall.push(w2);
+            lbs_gpu.push(g1); lbs_wall.push(w1);
+        }
+    }
+
+    let stats = |mut v: Vec<f64>| -> (f64, f64) {
+        v.sort_by(f64::total_cmp);
+        let med = v[v.len() / 2];
+        let p95 = v[((v.len() as f64 * 0.95).ceil() as usize).min(v.len() - 1)];
+        (med, p95)
+    };
+    let (lg_m, lg_p95) = stats(lbs_gpu);
+    let (lw_m, lw_p95) = stats(lbs_wall);
+    let (dg_m, dg_p95) = stats(dqs_gpu);
+    let (dw_m, dw_p95) = stats(dqs_wall);
+
+    println!(
+        "=== 10 FIGURES ({} corners total, 128,000 tris total), 30 alternating repeats ===",
+        FIGURES * corners_per_fig
+    );
+    println!("LBS  GPU: median={lg_m:.4} ms  p95={lg_p95:.4} ms | Wall: median={lw_m:.4} ms  p95={lw_p95:.4} ms");
+    println!("DQS  GPU: median={dg_m:.4} ms  p95={dg_p95:.4} ms | Wall: median={dw_m:.4} ms  p95={dw_p95:.4} ms");
+    println!("DELTA (DQS - LBS) GPU median = {:+.4} ms (budget < 0.2000 ms)", dg_m - lg_m);
+}

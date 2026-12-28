@@ -508,9 +508,9 @@ impl Skeleton {
 
     /// Plain (CPU) linear-blend skinning of all corners by `bones`.
     ///
-    /// Matches the GPU skinning pass formula: 4-bone affine blend for positions and cofactor of the blended 3x3
+    /// Matches the GPU LBS skinning formula: 4-bone affine blend for positions and cofactor of the blended 3x3
     /// for normals (exact under non-uniform scale and reflection).
-    pub fn skin(&self, bones: &[BoneMatrix]) -> Skinned {
+    pub fn skin_lbs(&self, bones: &[BoneMatrix]) -> Skinned {
         let n = self.rest_places.len();
         let mut places = Vec::with_capacity(n);
         let mut normals = Vec::with_capacity(n);
@@ -522,43 +522,133 @@ impl Skeleton {
                 normals.push(self.rest_normals[i]);
                 continue;
             }
-            let mut m = [[0.0f32; 4]; 3];
+            let (place, normal) = lbs_one(self.rest_places[i], self.rest_normals[i], w, bones);
+            places.push(place);
+            normals.push(normal);
+        }
+        Skinned { places, normals }
+    }
+
+    /// Plain (CPU) Dual-Quaternion Skinning (Kavan et al. 2008) for rigid bone transforms,
+    /// seamlessly falling back to affine LBS + cofactor on any vertex influenced by a scaled or
+    /// reflected bone. Preserves joint volume at large bends (hip, elbow, shoulder) with zero
+    /// candy-wrapper twist collapse.
+    pub fn skin_dqs(&self, bones: &[BoneMatrix]) -> Skinned {
+        let n = self.rest_places.len();
+        let mut places = Vec::with_capacity(n);
+        let mut normals = Vec::with_capacity(n);
+
+        // Precompute per-bone rigid flag and unit dual quaternion `(qr, qd)` once per frame.
+        let dq_bones: Vec<Option<([f32; 4], [f32; 4])>> = bones.iter().map(bone_to_dual_quat).collect();
+
+        for i in 0..n {
+            let w = self.weights[i];
+            let sum = w.weights[0] + w.weights[1] + w.weights[2] + w.weights[3];
+            if sum <= 0.0 {
+                places.push(self.rest_places[i]);
+                normals.push(self.rest_normals[i]);
+                continue;
+            }
+            let mut all_rigid = true;
+            let mut has_first = false;
+            let mut q0 = [0.0f32, 0.0, 0.0, 1.0];
+            let mut br = [0.0f32; 4];
+            let mut bd = [0.0f32; 4];
+
             for k in 0..4 {
                 let wk = w.weights[k];
-                if wk != 0.0 {
-                    let b = bones.get(usize::from(w.joints[k])).copied().unwrap_or(IDENTITY_BONE);
-                    for r in 0..3 {
-                        for c in 0..4 {
-                            m[r][c] += b[r][c] * wk;
-                        }
+                if wk == 0.0 {
+                    continue;
+                }
+                let idx = usize::from(w.joints[k]);
+                let Some(Some((qr, qd))) = dq_bones.get(idx) else {
+                    if idx < dq_bones.len() {
+                        all_rigid = false;
+                        break;
                     }
+                    // Out-of-range fallback = identity dual quat ([0,0,0,1], [0,0,0,0]).
+                    let qr = [0.0f32, 0.0, 0.0, 1.0];
+                    if !has_first {
+                        q0 = qr;
+                        has_first = true;
+                    }
+                    let sgn = if dot4(q0, qr) < 0.0 { -wk } else { wk };
+                    for c in 0..4 {
+                        br[c] += qr[c] * sgn;
+                    }
+                    continue;
+                };
+                if !has_first {
+                    q0 = *qr;
+                    has_first = true;
+                }
+                let sgn = if dot4(q0, *qr) < 0.0 { -wk } else { wk };
+                for c in 0..4 {
+                    br[c] += qr[c] * sgn;
+                    bd[c] += qd[c] * sgn;
                 }
             }
-            let p = self.rest_places[i];
-            let place = [
-                m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2] + m[0][3],
-                m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2] + m[1][3],
-                m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2] + m[2][3],
+
+            if !all_rigid {
+                let (place, normal) = lbs_one(self.rest_places[i], self.rest_normals[i], w, bones);
+                places.push(place);
+                normals.push(normal);
+                continue;
+            }
+
+            let len = dot4(br, br).sqrt();
+            if len <= 1e-12 || !len.is_finite() {
+                places.push(self.rest_places[i]);
+                normals.push(self.rest_normals[i]);
+                continue;
+            }
+            let inv = 1.0 / len;
+            let r = br.map(|v| v * inv);
+            let mut d = bd.map(|v| v * inv);
+            // Enforce strict dual orthogonality `dot(r, d) == 0`.
+            let rd = dot4(r, d);
+            for c in 0..4 {
+                d[c] -= rd * r[c];
+            }
+            let rv = [r[0], r[1], r[2]];
+            let dv = [d[0], d[1], d[2]];
+            let c_rd = cross(rv, dv);
+            let t = [
+                2.0 * (dv[0] * r[3] - rv[0] * d[3] + c_rd[0]),
+                2.0 * (dv[1] * r[3] - rv[1] * d[3] + c_rd[1]),
+                2.0 * (dv[2] * r[3] - rv[2] * d[3] + c_rd[2]),
             ];
-            let r0 = [m[0][0], m[0][1], m[0][2]];
-            let r1 = [m[1][0], m[1][1], m[1][2]];
-            let r2 = [m[2][0], m[2][1], m[2][2]];
-            let c0 = cross(r1, r2);
-            let c1 = cross(r2, r0);
-            let c2 = cross(r0, r1);
-            let sign = if dot(r0, c0) < 0.0 { -1.0 } else { 1.0 };
+            let p = self.rest_places[i];
+            let cp = cross(rv, p);
+            let cp2 = cross(rv, [cp[0] + r[3] * p[0], cp[1] + r[3] * p[1], cp[2] + r[3] * p[2]]);
+            let place = [
+                p[0] + 2.0 * cp2[0] + t[0],
+                p[1] + 2.0 * cp2[1] + t[1],
+                p[2] + 2.0 * cp2[2] + t[2],
+            ];
             let rn = self.rest_normals[i];
-            let raw_n = [sign * dot(c0, rn), sign * dot(c1, rn), sign * dot(c2, rn)];
-            let len = dot(raw_n, raw_n).sqrt();
-            let normal = if len > 1e-20 && len.is_finite() {
-                [raw_n[0] / len, raw_n[1] / len, raw_n[2] / len]
+            let cn = cross(rv, rn);
+            let cn2 = cross(rv, [cn[0] + r[3] * rn[0], cn[1] + r[3] * rn[1], cn[2] + r[3] * rn[2]]);
+            let raw_n = [rn[0] + 2.0 * cn2[0], rn[1] + 2.0 * cn2[1], rn[2] + 2.0 * cn2[2]];
+            let nlen = dot(raw_n, raw_n).sqrt();
+            let normal = if nlen > 1e-20 && nlen.is_finite() {
+                [raw_n[0] / nlen, raw_n[1] / nlen, raw_n[2] / nlen]
             } else {
-                self.rest_normals[i]
+                rn
             };
             places.push(place);
             normals.push(normal);
         }
         Skinned { places, normals }
+    }
+
+    /// Plain (CPU) skinning of all corners by `bones`.
+    ///
+    /// Matches the GPU skinning pass (`skin.slang`): rigid dual-quaternion skinning (Kavan et al.)
+    /// preserving volume at sharp bends, with automatic affine LBS + cofactor fallback on non-rigid
+    /// (scaled or reflected) bones.
+    pub fn skin(&self, bones: &[BoneMatrix]) -> Skinned {
+        self.skin_dqs(bones)
     }
 
     /// Finds a clip by exact name (case-sensitive, then case-insensitive fallback).
@@ -568,4 +658,73 @@ impl Skeleton {
             .position(|clip| clip.name == name)
             .or_else(|| self.clips.iter().position(|clip| clip.name.eq_ignore_ascii_case(name)))
     }
+}
+
+#[inline]
+fn dot4(a: [f32; 4], b: [f32; 4]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+}
+
+fn bone_to_dual_quat(b: &BoneMatrix) -> Option<([f32; 4], [f32; 4])> {
+    let c0 = [b[0][0], b[1][0], b[2][0]];
+    let c1 = [b[0][1], b[1][1], b[2][1]];
+    let c2 = [b[0][2], b[1][2], b[2][2]];
+    let n0 = dot(c0, c0);
+    let n1 = dot(c1, c1);
+    let n2 = dot(c2, c2);
+    let det = dot(c0, cross(c1, c2));
+    if (n0 - 1.0).abs() > 1e-2
+        || (n1 - 1.0).abs() > 1e-2
+        || (n2 - 1.0).abs() > 1e-2
+        || dot(c0, c1).abs() > 1e-2
+        || dot(c0, c2).abs() > 1e-2
+        || dot(c1, c2).abs() > 1e-2
+        || det < 0.98
+    {
+        return None;
+    }
+    let qr = bone_rotation(b);
+    let t = [b[0][3], b[1][3], b[2][3]];
+    let qd = [
+        0.5 * (t[0] * qr[3] + t[1] * qr[2] - t[2] * qr[1]),
+        0.5 * (-t[0] * qr[2] + t[1] * qr[3] + t[2] * qr[0]),
+        0.5 * (t[0] * qr[1] - t[1] * qr[0] + t[2] * qr[3]),
+        0.5 * (-t[0] * qr[0] - t[1] * qr[1] - t[2] * qr[2]),
+    ];
+    Some((qr, qd))
+}
+
+fn lbs_one(p: Vec3, rn: Vec3, w: SkinWeight, bones: &[BoneMatrix]) -> (Vec3, Vec3) {
+    let mut m = [[0.0f32; 4]; 3];
+    for k in 0..4 {
+        let wk = w.weights[k];
+        if wk != 0.0 {
+            let b = bones.get(usize::from(w.joints[k])).copied().unwrap_or(IDENTITY_BONE);
+            for r in 0..3 {
+                for c in 0..4 {
+                    m[r][c] += b[r][c] * wk;
+                }
+            }
+        }
+    }
+    let place = [
+        m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2] + m[0][3],
+        m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2] + m[1][3],
+        m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2] + m[2][3],
+    ];
+    let r0 = [m[0][0], m[0][1], m[0][2]];
+    let r1 = [m[1][0], m[1][1], m[1][2]];
+    let r2 = [m[2][0], m[2][1], m[2][2]];
+    let c0 = cross(r1, r2);
+    let c1 = cross(r2, r0);
+    let c2 = cross(r0, r1);
+    let sign = if dot(r0, c0) < 0.0 { -1.0 } else { 1.0 };
+    let raw_n = [sign * dot(c0, rn), sign * dot(c1, rn), sign * dot(c2, rn)];
+    let len = dot(raw_n, raw_n).sqrt();
+    let normal = if len > 1e-20 && len.is_finite() {
+        [raw_n[0] / len, raw_n[1] / len, raw_n[2] / len]
+    } else {
+        rn
+    };
+    (place, normal)
 }

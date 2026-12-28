@@ -173,6 +173,12 @@
     "height": 295,
     "width": 166
   },
+  "rig": {
+    "bytes": 52641,
+    "example_sha256": "1f8946bf8c68d8dba49ea2c51064746f065ad92582deef0e48bdb78b0871c0d1",
+    "height": 221,
+    "width": 332
+  },
   "rim": {
     "bytes": 60629,
     "example_sha256": "27e9ecb6bc8ccaabd949cb826bb2bbce9d44213c9efa6150c65f48e4deb561e1",
