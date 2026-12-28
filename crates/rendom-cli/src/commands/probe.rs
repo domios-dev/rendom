@@ -157,7 +157,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["camera", "solve"],
-        topic: "changing",
+        topic: "camera",
         summary: "Where the wishes of a shot put the camera; changes nothing.",
         usage: "rendom camera solve [SHOT] [--at T] [--scene FILE] [--time FILE]",
         args: &[

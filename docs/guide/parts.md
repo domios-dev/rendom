@@ -33,7 +33,7 @@ rendom frame --scene scene.json --at 0f
 - `scene split NAME`: first split turns a repeat into separate objects (`row_1`, `row_2`); a second split opens the part.
 - Member paths: reference parts or copies as `main/wall`, `row/2`, or `row/2_cap` in relations or `camera.want`.
 
-What is there already: `rendom scene show`. All values: `rendom guide list presets`, `rendom help scene repeat`, `rendom help scene split`, `rendom guide tables`.
+More: `rendom guide list presets`, `rendom help scene repeat`, `rendom help scene split`, `rendom guide tables`.
 
 ## Picture
 

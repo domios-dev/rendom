@@ -74,7 +74,7 @@ const ERRORS: &[ErrorDoc] = &[
 pub const COMMANDS: &[Command] = &[
     Command {
         path: &["cache", "show"],
-        topic: "play",
+        topic: "cache",
         summary: "Show playback frames and previews kept on disk.",
         usage: "rendom cache show [--scene FILE] [--older DAYS]",
         args: FILTERS,
@@ -90,7 +90,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["cache", "clear"],
-        topic: "play",
+        topic: "cache",
         summary: "Clear finished playback frames and previews from disk.",
         usage: "rendom cache clear [--scene FILE] [--older DAYS]",
         args: FILTERS,
@@ -106,7 +106,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["cache", "limit"],
-        topic: "play",
+        topic: "cache",
         summary: "Read or set playback cache limits and path.",
         usage: "rendom cache limit [--disk GB] [--memory GB] [--path DIR]",
         args: LIMITS,

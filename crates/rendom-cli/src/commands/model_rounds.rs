@@ -138,7 +138,7 @@ pub const COMMANDS: &[Command] = &[
 
 const TRY: Command = Command {
     path: &["model", "try"],
-    topic: "meshes",
+    topic: "rounds",
     summary: "Compare modelling methods on one sheet under engine grazing light.",
     usage: "rendom model try IN.glb|SPEC.parts.json [--ways LIST] [--against HEAVY.glb] [--function NAME=FILE.slang] [--origin X,Y,Z] [--map-size N] [--error MM] [--name ID=NAME]... [--cpu] [--out NEW_FOLDER] [--json]",
     args: &[
