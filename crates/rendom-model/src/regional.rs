@@ -107,6 +107,7 @@ pub fn remesh_regions(
                 let region = Region {
                     faces: faces.clone(),
                     axis: info.normal,
+                    flat: true,
                 };
                 let faces = triangulate(input, &canonical, &region, &BTreeSet::new(), &|_| true)
                     .ok_or_else(|| {

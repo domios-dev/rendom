@@ -79,7 +79,7 @@ pub fn regions(mesh: &Mesh, error_mm: f32) -> Result<Regions, Error> {
             normal: axis,
         });
     };
-    for patch in patches.iter().filter(|p| p.faces.len() >= 12) {
+    for patch in patches.iter().filter(|p| p.flat && p.faces.len() >= 6) {
         add(&patch.faces, patch.axis, RegionKind::Flat);
     }
     let mut links = vec![Vec::<usize>::new(); mesh.triangles.len()];
@@ -90,21 +90,24 @@ pub fn regions(mesh: &Mesh, error_mm: f32) -> Result<Regions, Error> {
         };
         let [a, b] = [*a, *b];
         let [p, q] = [partition[a], partition[b]];
-        if patches[p].faces.len() < 12 && patches[q].faces.len() < 12 && edge.winding == 0 {
+        if (!patches[p].flat || patches[p].faces.len() < 6)
+            && (!patches[q].flat || patches[q].faces.len() < 6)
+            && edge.winding == 0
+        {
             links[a].push(b);
             links[b].push(a);
         } else {
-            if patches[p].faces.len() >= 12 {
+            if patches[p].flat && patches[p].faces.len() >= 6 {
                 neighbours[b].insert(p);
             }
-            if patches[q].faces.len() >= 12 {
+            if patches[q].flat && patches[q].faces.len() >= 6 {
                 neighbours[a].insert(q);
             }
         }
     }
     let mut seen: Vec<_> = partition
         .iter()
-        .map(|&p| patches[p].faces.len() >= 12)
+        .map(|&p| patches[p].flat && patches[p].faces.len() >= 6)
         .collect();
     for seed in 0..seen.len() {
         if seen[seed] {
