@@ -44,6 +44,7 @@ pub(super) struct Request {
     pub resolution: Option<[u32; 2]>,
     pub pixels: Option<bool>,
     pub visible: Option<String>,
+    pub cache: Option<bool>,
     pub fullscreen: Option<bool>,
     pub view: Option<rendom_render::View>,
     pub camera: Option<CameraRequest>,
@@ -150,6 +151,13 @@ impl Request {
                 }
                 "fullscreen" => request.fullscreen = Some(boolean()?),
                 "visible" => request.visible = Some(text()?),
+                "cache" => {
+                    request.cache = Some(match text()?.as_str() {
+                        "start" => true,
+                        "stop" => false,
+                        _ => return Err(usage("cache needs start or stop")),
+                    })
+                }
                 "view" => request.view = Some(text()?.parse()?),
                 "camera" => request.camera = Some(pose(value)?),
                 "focus" => request.focus = Some((!value.is_null()).then(text).transpose()?),
@@ -318,7 +326,7 @@ pub(super) fn plain(words: &[String]) -> Result<Value, Error> {
                 serde_json::from_str(value).map_err(|error| usage(error.to_string()))?
             }
             "at" | "loop" | "once" | "quality" | "resolution" | "scale" | "view" | "camera"
-            | "focus" | "note" | "visible" => Value::String(value.clone()),
+            | "focus" | "note" | "visible" | "cache" => Value::String(value.clone()),
             _ => return Err(usage(format!("unknown flag {flag}"))),
         };
         if fields.insert(name.into(), data).is_some() {

@@ -172,6 +172,7 @@ pub(super) fn tell_position(
     mark: Option<&str>,
     note: Option<&Note>,
     input: &Input,
+    cache: &Prefetch,
 ) -> Value {
     let frame = displayed.picture.job.frame;
     let lens = displayed
@@ -187,6 +188,7 @@ pub(super) fn tell_position(
         "shot": scene.span.cut_at(frame).map(|cut| cut.name.as_str()),
         "paused": clock.is_paused(), "playing": !clock.is_paused(),
         "visible": input.visible_range(&scene.span).frames(),
+        "cache": cache.store.state(),
         "quality": displayed.quality_name, "size": [image.width, image.height],
         "resolution": [image.width, image.height], "view": displayed.picture.job.view.name(),
         "range": clock.full_range(), "loop": clock.has_loop().then(|| clock.range()),
@@ -305,7 +307,10 @@ impl Snapshot {
     }
 }
 
-fn read_picture(gpu: &Device, image: &Image) -> Result<Vec<u8>, Error> {
+pub(in crate::commands::play) fn read_picture(
+    gpu: &Device,
+    image: &Image,
+) -> Result<Vec<u8>, Error> {
     let card = rendom_render::error::of_card;
     let read = gpu
         .buffer(

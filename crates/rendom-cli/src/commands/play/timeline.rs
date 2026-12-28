@@ -4,6 +4,7 @@ use rendom_render::Quality;
 use rendom_sheet::canvas::Canvas;
 use rendom_sheet::font::Typeface;
 
+use super::frame_store::{Band, HoverImage, Readiness, Thumbnail};
 use super::range::Range;
 use super::style::iris::*;
 use std::sync::Arc;
@@ -84,6 +85,7 @@ pub(super) struct Timeline {
     top: Surface,
     camera: Surface,
     badge: Surface,
+    preview: Surface,
     marker: [Surface; 5],
     font: Typeface,
 }
@@ -102,6 +104,7 @@ impl Default for Timeline {
             top: Surface::default(),
             camera: Surface::default(),
             badge: Surface::default(),
+            preview: Surface::default(),
             marker: std::array::from_fn(|_| Surface::default()),
             font: Typeface::from_bytes(font),
         }
@@ -121,6 +124,8 @@ pub(super) struct View<'a> {
     pub range: Range,
     pub loop_drag: Option<bool>,
     pub pointer: Option<(f32, f32)>,
+    pub render_bands: &'a [Band],
+    pub preview: Option<Preview>,
     pub loop_range: Option<(u32, u32)>,
     pub help: Option<&'a str>,
     pub status: Option<&'a str>,
@@ -128,6 +133,12 @@ pub(super) struct View<'a> {
     pub outline: Option<([i32; 4], &'a str)>,
     pub free_badge: Option<&'a str>,
     pub controls: Controls<'a>,
+}
+
+pub(super) struct Preview {
+    pub frame: u32,
+    pub x: f32,
+    pub image: HoverImage,
 }
 
 pub(super) struct Controls<'a> {
@@ -313,6 +324,13 @@ impl Layout {
             }
         }
         menu.map(|_| Choice::Dismiss)
+    }
+
+    pub fn over_render_lane(self, x: f32, y: f32) -> bool {
+        self.over_timeline(x, y)
+            && ((self.top + self.px(RENDER_LANE_TOP)) as f32
+                ..(self.top + self.px(RENDER_LANE_TOP + RENDER_LANE_HEIGHT)) as f32)
+                .contains(&y)
     }
 
     pub fn hit(&self, x: f32, y: f32) -> bool {
@@ -535,7 +553,7 @@ fn paint_ruler(
         let left_label = (a + px(3.0), font.measure("A", label_size).0 as i32);
         let bw = font.measure("B", label_size).0 as i32;
         let right_label = (b - bw - px(3.0), bw);
-        let mut hover_range = (a - px(LOOP_EDGE_CATCH), b + px(LOOP_EDGE_CATCH));
+        let mut label_hit = None;
         for (x, is_last) in [(a, false), (b, true)] {
             if !overlaps_handle(x, thin) {
                 let edge = if view.loop_drag == Some(is_last) {
@@ -569,7 +587,7 @@ fn paint_ruler(
                     label_size,
                     SECONDARY_TEXT,
                 );
-                hover_range = (hover_range.0.min(x), hover_range.1.max(x + width));
+                label_hit = Some(x..=x + width);
             }
         } else {
             for ((x, _width), text) in [(left_label, "A"), (right_label, "B")] {
@@ -585,12 +603,18 @@ fn paint_ruler(
         }
         if view.loop_drag.is_some()
             || view.pointer.is_some_and(|(x, y)| {
-                layout.hit(x, y) && (hover_range.0 as f32..=hover_range.1 as f32).contains(&x)
+                let x_pixel = x.round() as i32;
+                let catch = px(LOOP_EDGE_CATCH);
+                layout.hit(x, y)
+                    && ((x_pixel - a).abs() <= catch
+                        || (x_pixel - b).abs() <= catch
+                        || label_hit.is_some_and(|hit| hit.contains(&x_pixel)))
             })
         {
             hint = Some(format!("A  F {first:05}  ·  B  F {last:05}"));
         }
     }
+    paint_render_bands(canvas, layout, range, view.render_bands);
     let per_frame = f64::from(right - left) / range.extent().max(1.0);
     let per_second = per_frame * span.fps;
     let minimum_label = f64::from(px(TICK_LABEL_SPACING));
@@ -598,7 +622,13 @@ fn paint_ruler(
     if frame_ticks {
         let every = (minimum_label / per_frame).ceil().max(1.0) as u32;
         for frame in range.first.ceil() as u32..=range.last.floor() as u32 {
-            canvas.fill_rect(x_at(frame), px(22.0), thin, px(2.0), BASE_TRACK);
+            canvas.fill_rect(
+                x_at(frame),
+                px(RENDER_LANE_TOP + RENDER_LANE_HEIGHT),
+                thin,
+                px(2.0),
+                BASE_TRACK,
+            );
             if frame % every == 0 {
                 let label = frame.to_string();
                 let x = x_at(frame);
@@ -632,7 +662,13 @@ fn paint_ruler(
             .step_by(tick_every as usize)
         {
             let x = x_at((second as f64 * span.fps).round() as u32);
-            canvas.fill_rect(x, px(20.0), thin, px(4.0), BASE_TRACK);
+            canvas.fill_rect(
+                x,
+                px(RENDER_LANE_TOP + RENDER_LANE_HEIGHT),
+                thin,
+                px(2.0),
+                BASE_TRACK,
+            );
             if second % every == 0 {
                 let label = if second >= 60 {
                     format!("{}:{:02}", second / 60, second % 60)
@@ -759,6 +795,139 @@ fn paint_ruler(
         );
     }
     hint
+}
+
+fn paint_render_bands(canvas: &mut Canvas, layout: Layout, range: Range, bands: &[Band]) {
+    let px = |measure| layout.px(measure).max(1);
+    let top = px(RENDER_LANE_TOP);
+    let height = px(RENDER_LANE_HEIGHT);
+    let stroke = px(QUICK_STROKE);
+    let dash = px(QUICK_DASH);
+    let period = dash + px(QUICK_GAP);
+    let pitch = px(OLD_HATCH_PITCH);
+    for state in [Readiness::Old, Readiness::Quick, Readiness::Final] {
+        for band in bands.iter().filter(|band| band.state == state) {
+            let from = layout.x_at(f64::from(band.first) - 0.5, range);
+            let until = layout
+                .x_at(f64::from(band.last) + 0.5, range)
+                .max(from + 1)
+                .min(layout.right);
+            match state {
+                Readiness::Final => canvas.fill_rect(from, top, until - from, height, RENDER_FINAL),
+                Readiness::Quick => {
+                    for x in from..until {
+                        if (x - layout.left) % period < dash {
+                            canvas.fill_rect(
+                                x,
+                                top + (height - stroke) / 2,
+                                1,
+                                stroke,
+                                RENDER_QUICK,
+                            );
+                        }
+                    }
+                }
+                Readiness::Old => {
+                    for y in 0..height {
+                        for x in from..until {
+                            if (x - layout.left + y) % pitch < px(PANEL_EDGE_WIDTH) {
+                                canvas.set_pixel(x, top + y, RENDER_OLD);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn paint_preview(
+    canvas: &mut Canvas,
+    layout: Layout,
+    font: &Typeface,
+    preview: &Preview,
+    fps: f64,
+    details: bool,
+) {
+    let px = |measure| layout.px(measure);
+    let border = px(PANEL_EDGE_WIDTH).max(1);
+    let image_w = px(PREVIEW_IMAGE_WIDTH);
+    let image_h = px(PREVIEW_IMAGE_HEIGHT);
+    canvas.fill_rect(border, border, image_w, image_h, BACKGROUND);
+    let blit = |canvas: &mut Canvas, thumb: &Thumbnail| {
+        let [w, h] = thumb.size;
+        let fit = (image_w as f64 / f64::from(w)).min(image_h as f64 / f64::from(h));
+        let dw = (f64::from(w) * fit).round() as u32;
+        let dh = (f64::from(h) * fit).round() as u32;
+        canvas.blit_rgb8_resized(
+            &thumb.rgb,
+            w,
+            h,
+            border + (image_w - dw as i32) / 2,
+            border + (image_h - dh as i32) / 2,
+            dw,
+            dh,
+        );
+    };
+    let (status, source) = match &preview.image {
+        HoverImage::Ready(thumb) => {
+            blit(canvas, thumb);
+            (None, None)
+        }
+        HoverImage::Drawing(nearest) => {
+            if let Some(thumb) = nearest {
+                blit(canvas, thumb);
+            }
+            (Some("Drawing…"), nearest.as_ref().map(|thumb| thumb.frame))
+        }
+        HoverImage::Old(thumb) => {
+            blit(canvas, thumb);
+            (Some("Previous scene · updating…"), Some(thumb.frame))
+        }
+        HoverImage::Failed => (Some("Preview unavailable"), None),
+    };
+    if let Some(status) = status {
+        canvas.fill_rect_alpha(border, border, image_w, image_h, BACKGROUND, PREVIEW_DIM);
+        let mut label = status.to_owned();
+        if details && let Some(source) = source {
+            label.push_str(&format!("  F {source:05}"));
+        }
+        let size = HELP_LABEL * layout.scale;
+        let pad = px(BADGE_PAD);
+        let width = (font.measure(&label, size).0 as i32 + pad * 2).min(image_w - 2 * pad);
+        rounded(
+            canvas,
+            border + pad,
+            border + pad,
+            width,
+            px(22.0),
+            px(BUTTON_RADIUS),
+            MENU,
+        );
+        font.draw(
+            canvas,
+            border + pad * 2,
+            border + pad + px(4.0),
+            &label,
+            size,
+            MAIN_TEXT,
+        );
+    }
+    let baseline = border + image_h + px((PREVIEW_FOOTER_HEIGHT - 16.0) / 2.0);
+    let text_size = TIME_LABEL * layout.scale;
+    let moment = format!("{:.3} s", f64::from(preview.frame) / fps);
+    let frame = format!("F {:05}", preview.frame);
+    font.draw(
+        canvas,
+        border + px(BADGE_PAD),
+        baseline,
+        &moment,
+        text_size,
+        MAIN_TEXT,
+    );
+    let right =
+        canvas.width() as i32 - border - px(BADGE_PAD) - font.measure(&frame, text_size).0 as i32;
+    font.draw(canvas, right, baseline, &frame, text_size, SECONDARY_TEXT);
 }
 
 fn quality_label(name: &str) -> &str {
@@ -974,6 +1143,13 @@ impl Timeline {
             .or(view.status)
             .map(str::to_owned)
             .or(loop_hint)
+            .or_else(|| {
+                (!view.render_bands.is_empty()
+                    && view
+                        .pointer
+                        .is_some_and(|(x, y)| layout.over_render_lane(x, y)))
+                .then(|| "Final ready · Quick only · Out of date · Not ready".to_owned())
+            })
             .or_else(|| view.details.then(detail))
             .or_else(|| view.refining.then(|| "Drawing…".to_owned()));
         if let Some(message) = message {
@@ -1149,6 +1325,39 @@ impl Timeline {
                 self.badge
                     .finish(4, (inset, inset), canvas, px(BUTTON_RADIUS), 255)?,
             );
+        }
+
+        if view.opacity != 0
+            && let Some(preview) = &view.preview
+        {
+            let width = px(PREVIEW_WIDTH);
+            let height = px(PREVIEW_HEIGHT);
+            let inset = px(MENU_EDGE_INSET);
+            let x = (preview.x.round() as i32 - width / 2)
+                .clamp(inset, (layout.width - width - inset).max(inset));
+            let y = (layout.top - height - px(PREVIEW_GAP)).max(0);
+            let mut canvas = panel(
+                width,
+                height,
+                px(PREVIEW_RADIUS),
+                px(PANEL_EDGE_WIDTH),
+                MENU,
+            )?;
+            paint_preview(
+                &mut canvas,
+                layout,
+                font,
+                preview,
+                view.span.fps,
+                view.details,
+            );
+            panels.push(self.preview.finish(
+                11,
+                (x as u32, y as u32),
+                canvas,
+                px(PREVIEW_RADIUS),
+                view.opacity,
+            )?);
         }
 
         if let Some(menu) = view.controls.menu {
