@@ -130,6 +130,10 @@ pub struct Material {
     pub rough_picture: Option<Paint>,
     /// Multiplies `glow`; sRGB.
     pub glow_picture: Option<Paint>,
+    /// Tangent-space normal, with glTF's scale applied to its X and Y.
+    pub normal_picture: Option<(Paint, f32)>,
+    /// Ambient occlusion, with its glTF strength. Scene lighting traces its own occlusion.
+    pub occlusion_picture: Option<(Paint, f32)>,
     /// Where less than this is there, there is nothing: leaves cut out of a card. `None`: it is solid.
     pub cut: Option<f32>,
 }
@@ -145,6 +149,8 @@ impl Default for Material {
             colour_picture: None,
             rough_picture: None,
             glow_picture: None,
+            normal_picture: None,
+            occlusion_picture: None,
             cut: None,
         }
     }

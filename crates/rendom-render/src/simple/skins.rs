@@ -47,6 +47,8 @@ struct Material {
     colours: PaintAt,
     roughs: PaintAt,
     glows: PaintAt,
+    normals: PaintAt,
+    normal_scale: f32,
 }
 
 /// The dots of all pictures. One picture may stand there twice: as colours and as plain numbers its smaller versions differ.
@@ -111,6 +113,8 @@ pub fn skins(gpu: &Device, meshes: &[&Mesh], asked: bool) -> Result<Vec<(&'stati
                 colours: texels.paint(number, mesh, own.colour_picture, 1),
                 roughs: texels.paint(number, mesh, own.rough_picture, 0),
                 glows: texels.paint(number, mesh, own.glow_picture, 1),
+                normals: texels.paint(number, mesh, own.normal_picture.map(|(paint, _)| paint), 0),
+                normal_scale: own.normal_picture.map_or(1.0, |(_, scale)| scale),
             }
         }));
         let has_uv = || mesh.corners.iter().any(|corner| corner.uv != [0.0; 2]);

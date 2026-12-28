@@ -51,8 +51,8 @@ a previous frame when its render identity matches again.
 
 Memory defaults to a quarter of available physical RAM and evicts distant full forms before any
 showing form. Disk defaults to 20 GB (keeping showing forms of the whole shot always and full forms
-while space lasts) and stops writing before free space falls below 40 GB. The disk path uses
-`B:/rendom-cache` when B: is available on Windows. Set an absolute path with
+while space lasts) and stops writing before free space falls below 40 GB. The frames lie in
+the user's own settings folder. Put them on a roomier drive with an absolute path:
 `rendom cache limit --path` or `RENDOM_FRAME_CACHE_DIR`. `RENDOM_FRAME_CACHE_MEMORY_BYTES` and
 `RENDOM_FRAME_CACHE_DISK_BYTES` override the saved limits.
 

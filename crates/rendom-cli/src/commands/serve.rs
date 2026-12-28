@@ -4,6 +4,7 @@
 //! startup, then serves one checked still per JSON line (or simple flag line) on stdin/stdout.
 //! Unchanged GPU meshes, BLASes, pictures, and shaders stay resident across scene edits.
 
+use crate::commands::model_rounds;
 use crate::commands::usage_error;
 use crate::still::{self, Asked, Kept};
 use crate::table::{Action, Arg, Command, Example, FRAME_ERRORS};
@@ -18,15 +19,55 @@ pub const COMMANDS: &[Command] = &[Command {
     path: &["serve"],
     topic: "looking",
     summary: "Warm GPU still server (JSON lines).",
-    usage: "rendom serve [--scene FILE] [--time FILE] [--quality NAME] [--view NAME] [--samples N] [--json]",
+    usage: "rendom serve [--scene FILE] [--time FILE] [--quality NAME] [--view NAME] [--samples N] [--model FILE] [--function NAME=FILE.slang] [--origin X,Y,Z] [--error MM] [--cpu] [--json]",
     args: &[
         Arg {
             name: "--scene",
             value: "FILE",
             required: false,
             unit: "path",
-            default: "scene.json in this folder",
+            default: "scene.json in this folder (when --model is not given)",
             about: "Default scene JSON warmed at startup and reused across requests.",
+        },
+        Arg {
+            name: "--model",
+            value: "FILE",
+            required: false,
+            unit: "path",
+            default: "none",
+            about: "Heavy reference GLB kept warm in memory for fast model try/mix/edit/tune/turn requests.",
+        },
+        Arg {
+            name: "--function",
+            value: "NAME=FILE.slang",
+            required: false,
+            unit: "formula",
+            default: "none",
+            about: "Optional distance formula kept compiled in memory for --model rounds.",
+        },
+        Arg {
+            name: "--origin",
+            value: "X,Y,Z",
+            required: false,
+            unit: "metres",
+            default: "0,0,0",
+            about: "Origin offset for --function.",
+        },
+        Arg {
+            name: "--error",
+            value: "MM",
+            required: false,
+            unit: "millimetres",
+            default: "3",
+            about: "Plane fitting error for --model regions.",
+        },
+        Arg {
+            name: "--cpu",
+            value: "",
+            required: false,
+            unit: "switch",
+            default: "off",
+            about: "Use CPU shading for --model rounds instead of opening the GPU.",
         },
         Arg {
             name: "--time",
@@ -139,10 +180,16 @@ fn stop_requested() -> bool {
 #[derive(Debug, Clone)]
 struct Defaults {
     scene: PathBuf,
+    has_scene: bool,
     time: Option<PathBuf>,
     quality: String,
     view: View,
     samples: Option<u32>,
+    model: Option<PathBuf>,
+    function: Option<String>,
+    origin: Option<String>,
+    error_mm: f32,
+    cpu: bool,
 }
 
 impl Defaults {
@@ -153,10 +200,19 @@ impl Defaults {
         let mut quality: Option<String> = None;
         let mut view = None;
         let mut samples_str: Option<String> = None;
+        let mut model: Option<String> = None;
+        let mut function: Option<String> = None;
+        let mut origin: Option<String> = None;
+        let mut error_str: Option<String> = None;
+        let mut cpu = false;
 
         let mut iter = words.iter();
         while let Some(word) = iter.next() {
             if word == "--json" {
+                continue;
+            }
+            if word == "--cpu" {
+                cpu = true;
                 continue;
             }
             let slot = match word.as_str() {
@@ -165,6 +221,10 @@ impl Defaults {
                 "--quality" => &mut quality,
                 "--view" => &mut view,
                 "--samples" => &mut samples_str,
+                "--model" => &mut model,
+                "--function" => &mut function,
+                "--origin" => &mut origin,
+                "--error" => &mut error_str,
                 _ => return Err(usage_error(format!("unknown flag \"{word}\""), usage)),
             };
             let value = iter
@@ -187,15 +247,32 @@ impl Defaults {
                     })?,
             ),
         };
+        let error_mm = match error_str {
+            None => 3.0,
+            Some(raw) => raw
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .ok_or_else(|| {
+                    usage_error(format!("--error \"{raw}\" must be a positive number in mm"), usage)
+                })?,
+        };
         let quality = quality.unwrap_or_else(|| Quality::DEFAULT.to_owned());
         Quality::named(&quality)?;
+        let has_scene = scene.is_some() || model.is_none();
 
         Ok(Self {
             scene: PathBuf::from(scene.unwrap_or_else(|| "scene.json".to_owned())),
+            has_scene,
             time: time.map(PathBuf::from),
             quality,
             view: view.as_deref().map(str::parse).transpose()?.unwrap_or_default(),
             samples,
+            model: model.map(PathBuf::from),
+            function,
+            origin,
+            error_mm,
+            cpu,
         })
     }
 }
@@ -203,6 +280,7 @@ impl Defaults {
 enum LineAction {
     Quit,
     Draw { asked: Asked, reload: bool },
+    Model(Vec<String>),
 }
 
 fn envelope(result: Result<(Value, Vec<String>), Error>) -> Envelope {
@@ -290,7 +368,7 @@ fn parse_json_request(line: &str, defaults: &Defaults) -> Result<LineAction, Err
     for key in map.keys() {
         if !matches!(
             key.as_str(),
-            "at" | "out" | "scene" | "time" | "quality" | "view" | "samples" | "linear" | "reload" | "quit"
+            "at" | "out" | "scene" | "time" | "quality" | "view" | "samples" | "linear" | "reload" | "quit" | "model"
         ) {
             return Err(req_usage(format!("unknown request field \"{key}\"")));
         }
@@ -301,6 +379,21 @@ fn parse_json_request(line: &str, defaults: &Defaults) -> Result<LineAction, Err
             Some(false) => {}
             None => return Err(req_usage("\"quit\" must be a boolean")),
         }
+    }
+    if let Some(model_val) = map.get("model") {
+        let words = match model_val {
+            Value::Array(items) if !items.is_empty() => items
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| req_usage("\"model\" array items must be strings"))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            Value::String(s) if !s.trim().is_empty() => split_simple_words(s)?,
+            _ => return Err(req_usage("\"model\" must be a non-empty string or array of strings")),
+        };
+        return Ok(LineAction::Model(words));
     }
     let at_val = map
         .get("at")
@@ -419,6 +512,9 @@ fn parse_line(line: &str, defaults: &Defaults) -> Result<LineAction, Error> {
         return Ok(LineAction::Quit);
     }
     let words = split_simple_words(trimmed)?;
+    if words.first().is_some_and(|w| w == "model") {
+        return Ok(LineAction::Model(words[1..].to_vec()));
+    }
     let mut reload = true;
     let mut filtered = Vec::with_capacity(words.len() + 6);
     let mut has_scene = false;
@@ -487,25 +583,89 @@ fn run(words: &[String]) -> i32 {
     };
 
     rendom_scene::keep_tables();
+    let started = std::time::Instant::now();
     let mut kept = Kept::default();
-    let warm = match still::warm_scene(
-        &defaults.scene,
-        defaults.time.as_deref(),
-        &defaults.quality,
-        defaults.samples,
-        &mut kept,
-    ) {
-        Ok(w) => w,
-        Err(err) => {
-            let env = envelope(Err(err));
-            let code = env.exit_code();
-            let _ = write_envelope(&env);
-            return code;
+    let mut model_session = if let Some(ref model_path) = defaults.model {
+        let formula = if let Some(ref spec) = defaults.function {
+            let (name, file) = match spec
+                .split_once('=')
+                .ok_or_else(|| usage_error("give --function NAME=FILE.slang", COMMANDS[0].usage))
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let env = envelope(Err(err));
+                    let code = env.exit_code();
+                    let _ = write_envelope(&env);
+                    return code;
+                }
+            };
+            let origin = if let Some(ref text) = defaults.origin {
+                let coords: Vec<f32> = text
+                    .split(',')
+                    .filter_map(|s| s.parse::<f32>().ok().filter(|v| v.is_finite()))
+                    .collect();
+                if coords.len() != 3 || text.split(',').count() != 3 {
+                    let env = envelope(Err(usage_error(
+                        "--origin must be X,Y,Z in metres",
+                        COMMANDS[0].usage,
+                    )));
+                    let code = env.exit_code();
+                    let _ = write_envelope(&env);
+                    return code;
+                }
+                [coords[0], coords[1], coords[2]]
+            } else {
+                [0.0, 0.0, 0.0]
+            };
+            let canonical = match std::fs::canonicalize(file) {
+                Ok(p) => p,
+                Err(why) => {
+                    let env = envelope(Err(Error::new(
+                        Failure::NotFound,
+                        "model.function",
+                        format!("cannot open formula file: {why}"),
+                        "check --function NAME=FILE.slang",
+                    )));
+                    let code = env.exit_code();
+                    let _ = write_envelope(&env);
+                    return code;
+                }
+            };
+            Some((name.to_owned(), canonical, origin))
+        } else {
+            None
+        };
+        let cpu = defaults.cpu || std::env::var_os("RENDOM_MODEL_CPU").is_some();
+        match model_rounds::Session::open(model_path, defaults.error_mm, formula, cpu) {
+            Ok(session) => Some(session),
+            Err(err) => {
+                let env = envelope(Err(err));
+                let code = env.exit_code();
+                let _ = write_envelope(&env);
+                return code;
+            }
         }
+    } else {
+        None
     };
 
-    let ready_env = envelope(Ok((
-        json!({
+    let ready_data = if defaults.has_scene {
+        let warm = match still::warm_scene(
+            &defaults.scene,
+            defaults.time.as_deref(),
+            &defaults.quality,
+            defaults.samples,
+            &mut kept,
+        ) {
+            Ok(w) => w,
+            Err(err) => {
+                let env = envelope(Err(err));
+                let code = env.exit_code();
+                let _ = write_envelope(&env);
+                return code;
+            }
+        };
+        let mut data = json!({
             "ready": true,
             "scene": warm.scene,
             "time": warm.time,
@@ -528,9 +688,21 @@ fn run(words: &[String]) -> i32 {
                 "pictures_loaded": warm.stats.pictures_loaded,
                 "pictures_cached": warm.stats.pictures_cached,
             }
-        }),
-        Vec::new(),
-    )));
+        });
+        if let Some(ref session) = model_session {
+            data["model"] = session.summary();
+        }
+        data
+    } else {
+        let session = model_session.as_ref().expect("model session opened");
+        json!({
+            "ready": true,
+            "model": session.summary(),
+            "wall_ms": started.elapsed().as_secs_f64() * 1e3,
+        })
+    };
+
+    let ready_env = envelope(Ok((ready_data, Vec::new())));
     if !write_envelope(&ready_env) {
         return 0;
     }
@@ -566,6 +738,24 @@ fn run(words: &[String]) -> i32 {
                 )));
                 let _ = write_envelope(&quit_env);
                 return 0;
+            }
+            Ok(LineAction::Model(words)) => {
+                request_num += 1;
+                let t0 = std::time::Instant::now();
+                let mut env = match model_session.as_mut() {
+                    Some(session) => session.serve(&words),
+                    None => envelope(Err(req_usage(
+                        "start rendom serve with --model HEAVY.glb to handle model requests",
+                    ))),
+                };
+                if let Ok((ref mut data, _)) = env.result {
+                    data["warm"] = json!(true);
+                    data["request"] = json!(request_num);
+                    data["wall_ms"] = json!(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                if !write_envelope(&env) {
+                    return 0;
+                }
             }
             Ok(LineAction::Draw { asked, reload }) => {
                 request_num += 1;
@@ -614,10 +804,16 @@ mod tests {
     fn defaults() -> Defaults {
         Defaults {
             scene: PathBuf::from("scene.json"),
+            has_scene: true,
             time: None,
             quality: Quality::FILM.into(),
             view: View::Film,
             samples: Some(16),
+            model: None,
+            function: None,
+            origin: None,
+            error_mm: 3.0,
+            cpu: false,
         }
     }
 

@@ -34,6 +34,8 @@ struct MeshMaterial
     MeshPaint colours;      // multiplies the colour
     MeshPaint roughs;       // green: roughness, blue: metal
     MeshPaint glows;
+    MeshPaint normals;
+    float normal_scale;
 };
 StructuredBuffer<MeshSkin> mesh_skins;  // one for each mesh, as `meshes`
 StructuredBuffer<MeshPart> mesh_parts;
@@ -139,5 +141,38 @@ float3 mesh_paint(MeshPaint p, MeshUv uv)
         sum += c;
     }
     return sum / float(count);
+}
+
+// Derive the tangent from the fitted triangle and its UVs. Transform the
+// tangent into the same world frame as Hit.normal, including placed copies.
+float3 meshMappedNormal(Hit hit, uint3 t, MeshUv uv, MeshMaterial material)
+{
+    if (material.normals.levels == 0) return hit.normal;
+    MeshSkin skin = mesh_skins[mesh_of[storedRow(hit.row)] - 1];
+    if (skin.first_uv == NO_UV) return hit.normal;
+    MeshRest mesh = meshOf(hit.row);
+    PieceRest rest = restOf(hit.row);
+    float2 a = mesh_uv[skin.first_uv + t.x];
+    float2 ub = mesh_uv[skin.first_uv + t.y] - a;
+    float2 uc = mesh_uv[skin.first_uv + t.z] - a;
+    float det = ub.x * uc.y - ub.y * uc.x;
+    if (abs(det) < 1e-14) return hit.normal;
+    float3 p = mesh_corners[mesh.first_corner + t.x];
+    float3 b = (mesh_corners[mesh.first_corner + t.y] - p) * rest.full_size;
+    float3 c = (mesh_corners[mesh.first_corner + t.z] - p) * rest.full_size;
+    float3 local_t = (b * uc.y - c * ub.y) * sign(det);
+    float3 local_b = (c * ub.x - b * uc.x) * sign(det);
+    float3 tangent = rotate(hit.turn, rotateBack(rest.anchor_turn, local_t));
+    float3 bitangent = rotate(hit.turn, rotateBack(rest.anchor_turn, local_b));
+    float3 normal = hit.normal;
+    tangent -= normal * dot(normal, tangent);
+    if (dot(tangent, tangent) < 1e-24) return normal;
+    tangent = normalize(tangent);
+    float3 perpendicular = cross(normal, tangent);
+    perpendicular *= dot(perpendicular, bitangent) < 0.0 ? -1.0 : 1.0;
+    float3 map = 2.0 * mesh_paint(material.normals, uv) - 1.0;
+    map.xy *= material.normal_scale;
+    float3 bumped = tangent * map.x + perpendicular * map.y + normal * map.z;
+    return dot(bumped, bumped) > 1e-10 ? normalize(bumped) : normal;
 }
 #endif

@@ -24,6 +24,7 @@ rendom-image = { path = "../rendom-image" }
 rendom-layout = { path = "../rendom-layout" }
 rendom-letters = { path = "../rendom-letters" }
 rendom-mesh = { path = "../rendom-mesh" }
+rendom-model = { path = "../rendom-model" }
 rendom-look = { path = "../rendom-look" }
 rendom-jobs = { path = "../rendom-jobs" }
 rendom-motion = { path = "../rendom-motion" }
@@ -40,7 +41,6 @@ rendom-store = { path = "../rendom-store" }
 crc32fast = "1"
 fs2 = "0.4"
 minifb = "0.29"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-
-[dev-dependencies]
 tempfile = "3"

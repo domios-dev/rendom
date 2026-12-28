@@ -946,7 +946,7 @@ mod tests {
 
         let bench_root = std::env::var_os("RENDOM_BENCH_CACHE_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("B:/rendom-lane-results/cache/rust-two-forms-4k"));
+            .unwrap_or_else(|| std::env::temp_dir().join("rendom-two-forms-4k"));
         let _ = std::fs::remove_dir_all(&bench_root);
         std::fs::create_dir_all(&bench_root).unwrap();
 

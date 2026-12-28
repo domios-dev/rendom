@@ -243,6 +243,25 @@ pub const TOPICS: &[Topic] = &[
     },
 ];
 
+struct Section {
+    name: &'static str,
+    title: &'static str,
+    topics: &'static [&'static str],
+    page: &'static str,
+}
+
+const SECTIONS: &[Section] = &[
+    Section { name: "begin", title: "Begin", topics: &["start", "film"], page: "" },
+    Section { name: "scene", title: "Scene", topics: &["scene", "sizes", "places", "changing", "together", "camera"], page: "" },
+    Section { name: "models", title: "Models", topics: &["meshes", "shapes", "parts", "tables", "letters"], page: include_str!("../../../docs/model-workshop.md") },
+    Section { name: "motion", title: "Motion", topics: &["time", "clock", "motions", "breaking", "simulate", "wind"], page: "" },
+    Section { name: "light-and-air", title: "Light and air", topics: &["lights", "sky", "fog", "dust", "puffs", "backlight"], page: "" },
+    Section { name: "looks", title: "Looks", topics: &["materials", "finish", "shaders"], page: "" },
+    Section { name: "picture-and-output", title: "Picture and output", topics: &["pictures", "sheets", "rendering"], page: "" },
+    Section { name: "window", title: "Window", topics: &["looking", "screens", "speed"], page: "# Window\n\nOpen the scene in the live window with `rendom play`. Run `rendom play --help` for the available controls.\n" },
+    Section { name: "reference", title: "Reference", topics: &["errors"], page: "" },
+];
+
 /// One live list kind for `rendom guide list <kind>`.
 pub struct ListKind {
     pub name: &'static str,
@@ -414,9 +433,9 @@ pub fn overview(json_mode: bool) -> Output {
     )
     .ok();
     writeln!(text).ok();
-    writeln!(text, "TOPICS (run `rendom guide <topic>`, add `--picture` for its image)").ok();
-    for topic in TOPICS {
-        writeln!(text, "  {:<12} {}", topic.name, topic.summary).ok();
+    writeln!(text, "TOPICS BY SECTION (run `rendom guide <topic>`, or search: rendom guide find WORDS)").ok();
+    for section in SECTIONS {
+        writeln!(text, "  {:<19} {}", section.name, section.topics.join(", ")).ok();
     }
     let list_names: Vec<&str> = LIST_KINDS.iter().map(|k| k.name).collect();
     writeln!(
@@ -459,6 +478,7 @@ pub fn overview(json_mode: bool) -> Output {
         "topic": "overview",
         "commands": cmd_json,
         "topics": topics_json,
+        "sections": SECTIONS.iter().map(|section| json!({"name": section.name, "title": section.title, "topics": section.topics})).collect::<Vec<_>>(),
         "lists": lists_json,
         "text": text,
     });
@@ -477,6 +497,18 @@ pub fn overview(json_mode: bool) -> Output {
 pub fn run_guide(args: &[String], json_mode: bool) -> Output {
     if args.is_empty() {
         return overview(json_mode);
+    }
+
+    if args[0] == "find" {
+        return find_topics(&args[1..], json_mode);
+    }
+
+    let section_name = args.join("-").replace(' ', "-").to_ascii_lowercase();
+    if args.len() == 1
+        && !TOPICS.iter().any(|t| t.name == section_name)
+        && let Some(section) = SECTIONS.iter().find(|section| section.name == section_name)
+    {
+        return section_output(section, json_mode);
     }
 
     let mut topic_arg: Option<&str> = None;
@@ -550,7 +582,7 @@ pub fn run_guide(args: &[String], json_mode: bool) -> Output {
     };
 
     let Some(topic) = TOPICS.iter().find(|t| t.name == asked) else {
-        let near = nearest_from(asked, TOPICS.iter().map(|t| t.name), 3);
+        let near = nearest_from(asked, TOPICS.iter().map(|t| t.name).chain(SECTIONS.iter().map(|s| s.name)), 3);
         return error_output(
             "guide",
             Error::new(
@@ -594,6 +626,75 @@ pub fn run_guide(args: &[String], json_mode: bool) -> Output {
     Output::Json(Envelope {
         command: "guide".into(),
         result: Ok((data, vec!["rendom guide".into()])),
+    })
+}
+
+fn section_output(section: &Section, json_mode: bool) -> Output {
+    let topics: Vec<_> = section.topics.iter().filter_map(|name| TOPICS.iter().find(|topic| topic.name == *name)).collect();
+    let mut text = if !section.page.is_empty() {
+        render_markdown(section.page)
+    } else if section.name == "scene" {
+        render_markdown(TOPICS.iter().find(|topic| topic.name == "scene").expect("scene guide").markdown)
+    } else {
+        format!("{}\n", section.title)
+    };
+    text.push_str("\nTopics\n");
+    for topic in &topics {
+        writeln!(text, "  rendom guide {:<12} {}", topic.name, topic.summary).ok();
+    }
+    if !json_mode {
+        return Output::Text { text, exit: 0 };
+    }
+    let commands = table::all().into_iter()
+        .filter(|command| section.topics.contains(&command.topic)).map(Command::name).collect::<Vec<_>>();
+    Output::Json(Envelope {
+        command: "guide".into(),
+        result: Ok((json!({
+            "section": section.name, "topic": section.name, "title": section.title,
+            "topics": section.topics, "commands": commands, "has_picture": section.name == "scene", "text": text,
+        }), vec!["rendom guide".into()])),
+    })
+}
+
+pub fn find_topics(args: &[String], json_mode: bool) -> Output {
+    let query = args.join(" ");
+    let lower = query.to_lowercase();
+    let words: Vec<_> = lower.split_whitespace().collect();
+    if words.is_empty() || args.iter().any(|arg| arg.starts_with('-')) {
+        return error_output("guide find", Error::new(Failure::Usage, "cli.usage",
+            "give words to search for", "rendom guide find WORDS"), json_mode);
+    }
+    let mut matches = Vec::new();
+    for topic in TOPICS {
+        let header = format!("{} {}", topic.name, topic.summary).to_lowercase();
+        let body = topic.markdown.to_lowercase();
+        if words.iter().all(|word| header.contains(word) || body.contains(word)) {
+            matches.push((words.iter().filter(|word| header.contains(**word)).count(), topic.name, topic.summary));
+        }
+    }
+    for section in SECTIONS.iter().filter(|section| !section.page.is_empty()) {
+        let header = format!("{} {}", section.name, section.title).to_lowercase();
+        let body = section.page.to_lowercase();
+        if words.iter().all(|word| header.contains(word) || body.contains(word)) {
+            matches.push((words.iter().filter(|word| header.contains(**word)).count(), section.name, section.title));
+        }
+    }
+    matches.sort_by_key(|&(rank, name, _)| (std::cmp::Reverse(rank), name));
+    let mut text = String::new();
+    for (_, name, summary) in &matches {
+        writeln!(text, "  rendom guide {name:<19} {summary}").ok();
+    }
+    if matches.is_empty() {
+        text = format!("No guide topics match {query:?}.\n");
+    }
+    if !json_mode {
+        return Output::Text { text, exit: 0 };
+    }
+    Output::Json(Envelope {
+        command: "guide find".into(),
+        result: Ok((json!({"query": query, "matches": matches.iter().map(|&(_, name, summary)| {
+            json!({"name": name, "summary": summary})
+        }).collect::<Vec<_>>(), "text": text}), vec!["rendom guide".into()])),
     })
 }
 
@@ -1050,14 +1151,35 @@ fn list_all_help(json_mode: bool) -> Output {
     let mut text = String::new();
     writeln!(text, "RENDOM COMMANDS — run `rendom <command>`").ok();
     writeln!(text).ok();
-    for cmd in &commands {
-        let gpu = if cmd.needs_gpu { " [GPU]" } else { "" };
-        writeln!(text, "  {:<14} {}{}", cmd.name(), cmd.summary, gpu).ok();
+    let mut grouped: BTreeMap<&str, Vec<&'static Command>> = BTreeMap::new();
+    for &cmd in &commands {
+        grouped.entry(cmd.path[0]).or_default().push(cmd);
+    }
+    for (noun, group) in &grouped {
+        if group.len() <= 3 {
+            for &cmd in group {
+                let gpu = if cmd.needs_gpu { " [GPU]" } else { "" };
+                writeln!(text, "  {:<18} {}{}", cmd.name(), cmd.summary, gpu).ok();
+            }
+        } else {
+            let verbs: Vec<String> = group
+                .iter()
+                .map(|c| {
+                    let tail = if c.path.len() > 1 {
+                        c.path[1..].join(" ")
+                    } else {
+                        "(run)".into()
+                    };
+                    if c.needs_gpu { format!("{tail}*") } else { tail }
+                })
+                .collect();
+            writeln!(text, "  {noun:<18} {}  (`rendom help {noun}`)", verbs.join(" | ")).ok();
+        }
     }
     writeln!(text).ok();
     writeln!(
         text,
-        "Run `rendom help <command>` or `rendom <command> --help` for its usage, arguments, example and errors."
+        "* = uses GPU. Run `rendom help <command>` or `rendom <command> --help` for usage, arguments, example and errors."
     )
     .ok();
 
@@ -1090,18 +1212,32 @@ fn list_commands() -> (String, Value, Vec<String>) {
     let mut text = String::new();
     writeln!(text, "COMMANDS ({}) — run `rendom <command>`", commands.len()).ok();
     writeln!(text).ok();
-    for cmd in &commands {
-        let gpu = if cmd.needs_gpu { " [GPU]" } else { "" };
-        writeln!(
-            text,
-            "{} [{}] {}{}",
-            cmd.name(),
-            cmd.topic,
-            cmd.summary,
-            gpu
-        )
-        .ok();
+    let mut grouped: BTreeMap<&str, Vec<&'static Command>> = BTreeMap::new();
+    for &cmd in &commands {
+        grouped.entry(cmd.path[0]).or_default().push(cmd);
     }
+    for (noun, group) in &grouped {
+        if group.len() <= 3 {
+            for &cmd in group {
+                let gpu = if cmd.needs_gpu { " [GPU]" } else { "" };
+                writeln!(text, "{} [{}] {}{}", cmd.name(), cmd.topic, cmd.summary, gpu).ok();
+            }
+        } else {
+            let verbs: Vec<String> = group
+                .iter()
+                .map(|c| {
+                    let tail = if c.path.len() > 1 {
+                        c.path[1..].join(" ")
+                    } else {
+                        "(run)".into()
+                    };
+                    if c.needs_gpu { format!("{tail}*") } else { tail }
+                })
+                .collect();
+            writeln!(text, "{noun}: {}  (`rendom help {noun}`)", verbs.join(" | ")).ok();
+        }
+    }
+    writeln!(text, "\n* = uses GPU.").ok();
     let items: Vec<Value> = commands
         .iter()
         .map(|c| {
@@ -1890,7 +2026,8 @@ fn list_errors() -> (String, Value, Vec<String>) {
                 _ => format!("{family}.{}", rest.join("|")),
             })
             .collect();
-        writeln!(text, "{}: {}", names.join(", "), families.join(" ")).ok();
+        let compact_names = compact_command_names(names);
+        writeln!(text, "{}: {}", compact_names, families.join(" ")).ok();
     }
 
     let mut items = Vec::with_capacity(by_code.len());
@@ -1910,6 +2047,61 @@ fn list_errors() -> (String, Value, Vec<String>) {
         Value::Array(items),
         vec!["rendom guide errors".into()],
     )
+}
+
+fn compact_command_names(names: &[String]) -> String {
+    let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
+    for name in names {
+        if let Some((head, tail)) = name.split_once(' ') {
+            if let Some((_, list)) = grouped.iter_mut().find(|(k, _)| k == head) {
+                list.push(tail.to_owned());
+            } else {
+                grouped.push((head.to_owned(), vec![tail.to_owned()]));
+            }
+        } else {
+            grouped.push((name.clone(), Vec::new()));
+        }
+    }
+    grouped
+        .into_iter()
+        .map(|(head, tails)| {
+            if tails.is_empty() {
+                head
+            } else if tails.len() == 1 {
+                format!("{head} {}", tails[0])
+            } else if tails.len() >= 6 {
+                format!("{head} *")
+            } else {
+                // Also fold repeated two-word sub-prefixes (e.g. `scene motion add|list|remove`).
+                let mut sub: Vec<(String, Vec<String>)> = Vec::new();
+                for tail in tails {
+                    if let Some((a, b)) = tail.split_once(' ') {
+                        if let Some((_, rest)) = sub.iter_mut().find(|(k, _)| k == a) {
+                            rest.push(b.to_owned());
+                        } else {
+                            sub.push((a.to_owned(), vec![b.to_owned()]));
+                        }
+                    } else {
+                        sub.push((tail, Vec::new()));
+                    }
+                }
+                let joined: Vec<String> = sub
+                    .into_iter()
+                    .map(|(a, rest)| {
+                        if rest.is_empty() {
+                            a
+                        } else if rest.len() == 1 {
+                            format!("{a} {}", rest[0])
+                        } else {
+                            format!("{a} {}", rest.join("|"))
+                        }
+                    })
+                    .collect();
+                format!("{head} {}", joined.join("|"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn detail_error(code: &str) -> Result<(String, Value, Vec<String>), Error> {
