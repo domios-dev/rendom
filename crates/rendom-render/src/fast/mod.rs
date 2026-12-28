@@ -28,7 +28,8 @@ use rendom_core::math::Vec3;
 use rendom_core::{Digest, Error, PieceNow, PieceRest, Ray};
 use rendom_geometry::{HIT_BYTES, Now, RasterData};
 use rendom_gpu::{
-    ClearColor, CompareOp, Device, Format, GraphicsPipeline, GraphicsPipelineDesc, ImageDesc, Kernel,
+    BlendMode, ClearColor, CompareOp, Device, Format, GraphicsPipeline, GraphicsPipelineDesc,
+    ImageDesc, Kernel,
 };
 use rendom_graph::{
     BufferId, DrawBuilder, Graph as Passes, Id, PassBuilder, Readback, Runner,
@@ -463,6 +464,7 @@ impl<'a> Fast<'a> {
                 depth_test: true,
                 depth_write: true,
                 depth_compare: CompareOp::GreaterOrEqual,
+                blend: BlendMode::None,
             })
             .map_err(of_card)
         };
@@ -587,7 +589,7 @@ impl<'a> Fast<'a> {
             ]
         });
         let froxel_air = if volumetric_air {
-            Some(air::FroxelAir::init(gpu, scene, film.folder, &mut compiled)?)
+            Some(air::FroxelAir::init(gpu, &mut shaders, &look, scene, film.folder, &mut compiled)?)
         } else {
             None
         };
@@ -1811,6 +1813,7 @@ impl<'a> Fast<'a> {
                 state,
                 size,
                 cam.forward,
+                &cam,
                 &stage,
                 &raster,
                 hits,

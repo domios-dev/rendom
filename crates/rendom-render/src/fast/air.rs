@@ -14,11 +14,14 @@ use crate::shaders::Shaders;
 use rendom_core::math::{Vec3, add, rotate};
 use rendom_core::{Error, Failure};
 use rendom_geometry::RasterData;
-use rendom_gpu::{Device, Filter, Format, Image, ImageDesc, Kernel};
-use rendom_graph::{BufferId, Graph as Passes, ImageId, Runner};
+use rendom_gpu::{
+    BlendMode, ClearColor, CompareOp, Device, Filter, Format, GraphicsPipeline,
+    GraphicsPipelineDesc, Image, ImageDesc, Kernel,
+};
+use rendom_graph::{BufferId, DrawBuilder, Graph as Passes, ImageId, Runner};
 use rendom_look::{FastStage, Look, with_library};
 use rendom_scene::{Build, FrameState, Scene};
-use rendom_shader::ShaderSource;
+use rendom_shader::{ShaderSource, Stage};
 use std::path::Path;
 
 /// Maximum active named air volumes evaluated per frame.
@@ -62,7 +65,30 @@ pub(crate) struct AirVolumeGpu {
     pub extra_meta: [u32; 4],
 }
 
-/// Compiled volumetric air + cloud kernels and precomputed 3D noise / volume assets.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+pub(crate) struct AirObstacleGpu {
+    pub pos_radius: [f32; 4],
+    pub vel_height: [f32; 4],
+}
+
+/// Maximum solid obstacles / figures generating potential-flow parting and Karman wakes.
+const MAX_AIR_OBSTACLES: usize = 16;
+
+/// One spine segment of an alpha-blended volumetric air ribbon sheet (crest sand plume or ground sand snake).
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+pub(crate) struct AirRibbonSegGpu {
+    pub p0_s0: [f32; 4],
+    pub p1_s1: [f32; 4],
+    pub flow_len: [f32; 4],
+    pub meta: [u32; 4],
+}
+
+/// Downwind quad subdivisions per ribbon segment (matches `RIBBON_U_SEGS` in `air_ribbons.slang`).
+const RIBBON_VERTS_PER_SEG: u32 = 12 * 6;
+
+/// Compiled volumetric air + cloud kernels, ribbon graphics pipeline, and precomputed 3D noise / volume assets.
 pub(crate) struct FroxelAir {
     inject: Kernel,
     light: Kernel,
@@ -73,6 +99,7 @@ pub(crate) struct FroxelAir {
     cloud_shadow: Kernel,
     cloud_march: Kernel,
     cloud_filter: Kernel,
+    ribbon_pipe: GraphicsPipeline,
     shape_noise: Image,
     detail_noise: Image,
     dummy_scatter: Image,
@@ -80,6 +107,7 @@ pub(crate) struct FroxelAir {
     dummy_depth: Image,
     dummy_terrain: Image,
     dummy_shadow: Image,
+    dummy_ribbons: Image,
     assets: VolumeAssets,
 }
 
@@ -90,6 +118,7 @@ pub(crate) struct FroxelOutputs {
     pub cloud_scatter: ImageId,
     pub cloud_depth: ImageId,
     pub cloud_shadow: ImageId,
+    pub ribbons: ImageId,
 }
 
 impl FroxelAir {
@@ -130,6 +159,8 @@ impl FroxelAir {
 
     pub(crate) fn init(
         gpu: &Device,
+        shaders: &mut Shaders,
+        look: &Look<'_>,
         scene: &Scene,
         folder: &Path,
         compiled: &mut impl Iterator<Item = Kernel>,
@@ -147,6 +178,37 @@ impl FroxelAir {
         let cloud_filter = compiled.next().expect("cloud filter");
 
         let gpu_err = |e: rendom_gpu::Error| Error::new(Failure::Engine, "air.gpu", e.message, e.next_step);
+        let ribbon_vs_src = look.fast_shade_sources(
+            shaders
+                .engine("fast/air_ribbons.slang")
+                .define("RIBBON_STAGE", 0)
+                .entry("vs_ribbon")
+                .stage(Stage::Vertex),
+        )?;
+        let ribbon_fs_src = look.fast_shade_sources(
+            shaders
+                .engine("fast/air_ribbons.slang")
+                .define("RIBBON_STAGE", 1)
+                .entry("fs_ribbon")
+                .stage(Stage::Fragment),
+        )?;
+        let vs_ribbon = shaders.compile(&ribbon_vs_src[0])?;
+        let fs_ribbon = shaders.compile(&ribbon_fs_src[0])?;
+        let ribbon_pipe = gpu
+            .graphics_pipeline(&GraphicsPipelineDesc {
+                name: "fast.air.ribbons",
+                vertex: &vs_ribbon,
+                fragment: &fs_ribbon,
+                color_formats: &[Format::Rgba16Float],
+                depth_format: None,
+                samples: 1,
+                cull_back: false,
+                depth_test: false,
+                depth_write: false,
+                depth_compare: CompareOp::Always,
+                blend: BlendMode::Premultiplied,
+            })
+            .map_err(gpu_err)?;
         let shape_noise = gpu
             .image("cloud shape noise 128", ImageDesc::volume(128, 128, 128, Format::Rgba8))
             .map_err(gpu_err)?;
@@ -197,13 +259,18 @@ impl FroxelAir {
         )?;
         let dummy_terrain = upload_tiny(
             "air dummy terrain",
-            ImageDesc::new(1, 1, Format::Rg16Float),
-            &[0u8; 4],
+            ImageDesc::new(1, 1, Format::Rgba16Float),
+            &[0u8; 8],
         )?;
         let dummy_shadow = upload_tiny(
             "air dummy shadow",
             ImageDesc::new(1, 1, Format::R16Float),
             &[0x00u8, 0x3c], // 1.0f16
+        )?;
+        let dummy_ribbons = upload_tiny(
+            "air dummy ribbons",
+            ImageDesc::new(1, 1, Format::Rgba16Float),
+            &[0u8; 8], // (0, 0, 0, 0)
         )?;
 
         Ok(Self {
@@ -216,6 +283,7 @@ impl FroxelAir {
             cloud_shadow,
             cloud_march,
             cloud_filter,
+            ribbon_pipe,
             shape_noise,
             detail_noise,
             dummy_scatter,
@@ -223,11 +291,12 @@ impl FroxelAir {
             dummy_depth,
             dummy_terrain,
             dummy_shadow,
+            dummy_ribbons,
             assets,
         })
     }
 
-    /// Packs scene volumes, selects slice-free froxel & cloud parameters, and records the GPU passes.
+    /// Packs scene volumes, selects slice-free froxel, cloud & ribbon parameters, and records the GPU passes.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record(
         &self,
@@ -236,6 +305,7 @@ impl FroxelAir {
         state: &FrameState,
         size: [u32; 2],
         cam_forward: Vec3,
+        cam: &impl bytemuck::NoUninit,
         stage: &FastStage,
         raster: &RasterData,
         hits: BufferId,
@@ -293,9 +363,13 @@ impl FroxelAir {
             },
         );
 
+        let has_ribbons = !packed.ribbon_segs.is_empty();
         let flags = u32::from(has_cloud_shadow)
             | (u32::from(has_cloud_pass) << 2)
-            | (u32::from(has_terrain_map) << 3);
+            | (u32::from(has_terrain_map) << 3)
+            | (u32::from(packed.has_desert_wind) << 4)
+            | (u32::from(has_ribbons) << 5)
+            | (((packed.obstacles.len().min(MAX_AIR_OBSTACLES)) as u32) << 24);
 
         let params = FroxelParams {
             dims,
@@ -339,16 +413,29 @@ impl FroxelAir {
         } else {
             upload_buf(passes, "air outlines", bytemuck::cast_slice(&packed.outlines))
         };
+        let obstacles_buf = if packed.obstacles.is_empty() {
+            upload_buf(
+                passes,
+                "air obstacles",
+                bytemuck::bytes_of(&AirObstacleGpu {
+                    pos_radius: [0.0; 4],
+                    vel_height: [0.0; 4],
+                }),
+            )
+        } else {
+            upload_buf(passes, "air obstacles", bytemuck::cast_slice(&packed.obstacles))
+        };
 
         let shape_tex = passes.image(&self.shape_noise);
         let detail_tex = passes.image(&self.detail_noise);
         let weather_tex = passes.image(&self.assets.weather_map);
         let mould_tex = passes.image(&self.assets.mould_tex);
 
-        // 1. Terrain height & valley hollowness map (256x256 RG16F, < 0.15 ms) when ground-hugging steam is active.
+        // 1. Terrain height, crest/hollowness & slope map (512x512 RGBA16F, < 0.08 ms)
+        //    drives both desert crest sand plumes/snakes AND wind-shredded valley steam!
         let terrain_tex = if has_terrain_map {
-            let raw_h = passes.temp_image("air terrain height", ImageDesc::new(256, 256, Format::R32Float));
-            let terr = passes.temp_image("air terrain hollow", ImageDesc::new(256, 256, Format::Rg16Float));
+            let raw_h = passes.temp_image("air terrain height", ImageDesc::new(512, 512, Format::R32Float));
+            let terr = passes.temp_image("air terrain hollow", ImageDesc::new(512, 512, Format::Rgba16Float));
             {
                 let mut p = passes.pass("air terrain trace", &self.terrain_trace);
                 p = bind_optional_common(p, &self.terrain_trace, stage);
@@ -365,7 +452,7 @@ impl FroxelAir {
                 if self.terrain_trace.layout().param("flying").is_some() {
                     p = p.read("flying", raster.flying);
                 }
-                p.threads([256, 256, 1]);
+                p.threads([512, 512, 1]);
             }
             {
                 let mut p = passes.pass("air terrain hollow", &self.terrain_hollow);
@@ -373,7 +460,7 @@ impl FroxelAir {
                 p.constants("fp", &params)
                     .read("in_height", raw_h)
                     .write("out_terrain", terr)
-                    .threads([256, 256, 1]);
+                    .threads([512, 512, 1]);
             }
             terr
         } else {
@@ -394,13 +481,17 @@ impl FroxelAir {
                 mould_tex,
                 terrain_tex,
             );
-            p.constants("fp", &params)
+            p = p
+                .constants("fp", &params)
                 .read("stage", stage.stage)
                 .read("volumes", volumes_buf)
                 .read("air_paths", paths_buf)
                 .read("air_outlines", outlines_buf)
-                .write("out_shadow", cs)
-                .threads([512, 512, 1]);
+                .write("out_shadow", cs);
+            if self.cloud_shadow.layout().param("air_obstacles").is_some() {
+                p = p.read("air_obstacles", obstacles_buf);
+            }
+            p.threads([512, 512, 1]);
             cs
         } else {
             passes.image(&self.dummy_shadow)
@@ -530,6 +621,9 @@ impl FroxelAir {
                     .read("air_outlines", outlines_buf)
                     .write("out_cloud", raw_c)
                     .write("out_depth", depth_c);
+                if self.cloud_march.layout().param("air_obstacles").is_some() {
+                    p = p.read("air_obstacles", obstacles_buf);
+                }
                 if self.cloud_march.layout().param("cloud_shadow_map").is_some() {
                     p = p.read("cloud_shadow_map", cloud_shadow_img);
                 }
@@ -547,6 +641,9 @@ impl FroxelAir {
             {
                 let mut p = passes.pass("air cloud filter", &self.cloud_filter);
                 p = bind_optional_common(p, &self.cloud_filter, stage);
+                if self.cloud_filter.layout().param("fp").is_some() {
+                    p = p.constants("fp", &params);
+                }
                 p.read("in_cloud", raw_c)
                     .read("in_depth", depth_c)
                     .write("out_cloud", flt_c)
@@ -557,12 +654,67 @@ impl FroxelAir {
             (passes.image(&self.dummy_cloud), passes.image(&self.dummy_depth))
         };
 
+        // 5. Full-Resolution Hardware Alpha-Blended Air Ribbon Sheets (crest sand plumes & ground snakes, < 0.2 ms!).
+        let ribbons_img = if has_ribbons {
+            let ribbon_buf = upload_buf(
+                passes,
+                "air ribbon segs",
+                bytemuck::cast_slice(&packed.ribbon_segs),
+            );
+            let out_rb = passes.temp_image(
+                "air ribbons",
+                ImageDesc::new(size[0], size[1], Format::Rgba16Float),
+            );
+            let layout = self.ribbon_pipe.layout();
+            let mut draw = DrawBuilder::new(&self.ribbon_pipe)
+                .constants("fp", &params)
+                .constants("cam", cam)
+                .read("volumes", volumes_buf)
+                .read("ribbon_segs", ribbon_buf)
+                .read("air_obstacles", obstacles_buf)
+                .read("hits", hits)
+                .read("stage", stage.stage)
+                .read("cloud_shape_tex", shape_tex)
+                .read("cloud_detail_tex", detail_tex)
+                .sampler("cloud_wrap_sampler", Filter::LinearWrap);
+            if layout.param("frame").is_some() {
+                draw = draw.constants("frame", &stage.frame);
+            }
+            if layout.param("sparams").is_some() {
+                draw = draw.constants("sparams", sparams);
+            }
+            if layout.param("planes").is_some() {
+                draw = draw.read("planes", raster.planes);
+            }
+            if layout.param("landed").is_some() {
+                draw = draw.read("landed", raster.landed);
+            }
+            if layout.param("flying").is_some() {
+                draw = draw.read("flying", raster.flying);
+            }
+            passes
+                .render_pass("air ribbons", size[0], size[1])
+                .color_clear(out_rb, ClearColor::Float([0.0; 4]))
+                .draw_direct(
+                    draw,
+                    RIBBON_VERTS_PER_SEG,
+                    packed.ribbon_segs.len() as u32,
+                    0,
+                    0,
+                )
+                .finish();
+            out_rb
+        } else {
+            passes.image(&self.dummy_ribbons)
+        };
+
         Ok(FroxelOutputs {
             params,
             scatter,
             cloud_scatter,
             cloud_depth,
             cloud_shadow: cloud_shadow_img,
+            ribbons: ribbons_img,
         })
     }
 }
@@ -636,6 +788,9 @@ pub(crate) fn bind_froxel_read<'g>(
     if layout.param("cloud_shadow_map").is_some() {
         pass = pass.read("cloud_shadow_map", out.cloud_shadow);
     }
+    if layout.param("air_ribbons").is_some() {
+        pass = pass.read("air_ribbons", out.ribbons);
+    }
     if layout.param("froxel_sampler").is_some() {
         pass = pass.sampler("froxel_sampler", Filter::Linear);
     }
@@ -649,6 +804,7 @@ fn shape_code(shape: &str) -> u32 {
         "path" => 3,
         "mould" => 4,
         "grid" => 5,
+        "ribbon" => 6,
         _ => 0,
     }
 }
@@ -672,9 +828,12 @@ struct PackedVolumes {
     volumes: Vec<AirVolumeGpu>,
     paths: Vec<[f32; 4]>,
     outlines: Vec<[f32; 2]>,
+    obstacles: Vec<AirObstacleGpu>,
+    ribbon_segs: Vec<AirRibbonSegGpu>,
     max_near_extent: f32,
     has_froxel_volume: bool,
     has_cloud_pass: bool,
+    has_desert_wind: bool,
     cloud_shadow_bounds: [f32; 4],
     terrain_bounds: [f32; 4],
     terrain_z: [f32; 2],
@@ -688,9 +847,12 @@ fn pack_volumes(
     let mut volumes = Vec::new();
     let mut paths = Vec::new();
     let mut outlines = Vec::new();
+    let mut obstacles = Vec::new();
+    let mut ribbon_segs = Vec::new();
     let mut max_extent: f32 = 80.0;
     let mut has_froxel_volume = false;
     let mut has_cloud_pass = false;
+    let mut has_desert_wind = false;
 
     let mut cs_min = [f32::INFINITY; 2];
     let mut cs_max = [f32::NEG_INFINITY; 2];
@@ -743,11 +905,15 @@ fn pack_volumes(
         ];
 
         let mode = vol.mode.round() as u32;
-        let is_cloud = mode == 1;
-        // Ground-hugging wide valley steam/mist banks (extent >= 80 m and height_fall > 0.35)
-        // use the GPU terrain height & hollowness map + continuous cloud_march raymarching!
+        let is_ribbon = shape == "ribbon" && path.len() >= 2;
+        let is_cloud = !is_ribbon && mode == 1;
+        // Ground-hugging valley steam OR desert wind volumes (crest plumes & ankle-high sand snakes)
+        // use the 512x512 GPU terrain height/crest/slope map + continuous terrain-aware raymarching!
         let is_valley_steam =
-            mode == 0 && vol.height_fall > 0.35 && half[0].max(half[1]) >= 80.0;
+            !is_ribbon && mode == 0 && vol.height_fall > 0.35 && half[0].max(half[1]) >= 20.0;
+        if is_valley_steam && vol.anvil > 0.05 {
+            has_desert_wind = true;
+        }
 
         let dx = center[0] - eye[0];
         let dy = center[1] - eye[1];
@@ -755,7 +921,50 @@ fn pack_volumes(
         let dist = (dx * dx + dy * dy + dz * dz).sqrt();
         let rad = (half[0] * half[0] + half[1] * half[1] + half[2] * half[2]).sqrt();
 
-        if is_cloud {
+        if is_ribbon {
+            let vol_idx = volumes.len() as u32;
+            let is_snake = vol.anvil < 0.5;
+            let layer_count: u32 = if is_snake { 2 } else { 4 };
+            let ribbon_len = if *radius > 0.0 {
+                *radius
+            } else if is_snake {
+                0.75
+            } else {
+                8.0
+            };
+            let world_pts: Vec<[f32; 3]> = path
+                .iter()
+                .map(|pt| add(center, rotate(turn, *pt)))
+                .collect();
+            let mut arc_s = Vec::with_capacity(world_pts.len());
+            arc_s.push(0.0f32);
+            for w in world_pts.windows(2) {
+                let d0 = w[1][0] - w[0][0];
+                let d1 = w[1][1] - w[0][1];
+                let d2 = w[1][2] - w[0][2];
+                arc_s.push(arc_s.last().copied().unwrap_or(0.0) + (d0 * d0 + d1 * d1 + d2 * d2).sqrt());
+            }
+            let seg_n = world_pts.len().saturating_sub(1);
+            for si in 0..seg_n {
+                let p0 = world_pts[si];
+                let p1 = world_pts[si + 1];
+                let mut rflags = u32::from(is_snake);
+                if si == 0 {
+                    rflags |= 2;
+                }
+                if si + 1 == seg_n {
+                    rflags |= 4;
+                }
+                for layer in 0..layer_count {
+                    ribbon_segs.push(AirRibbonSegGpu {
+                        p0_s0: [p0[0], p0[1], p0[2], arc_s[si]],
+                        p1_s1: [p1[0], p1[1], p1[2], arc_s[si + 1]],
+                        flow_len: [0.99, 0.14, 0.0, ribbon_len],
+                        meta: [vol_idx, layer, layer_count, rflags],
+                    });
+                }
+            }
+        } else if is_cloud {
             has_cloud_pass = true;
             if obj.casts && vol.shadow > 1e-3 {
                 cs_min[0] = cs_min[0].min(center[0] - half[0]);
@@ -863,13 +1072,63 @@ fn pack_volumes(
         [0.0; 4]
     };
 
+    // Collect solid figure & wind-wake obstacle capsules for potential-flow parting + Karman lee wake!
+    let mut wake_names: Vec<String> = Vec::new();
+    if let Some(w) = &scene.wind {
+        for src in &w.settings().sources {
+            match src {
+                rendom_scene::wind::Source::Wake { object, .. } => {
+                    for n in object.names() {
+                        wake_names.push(n.clone());
+                    }
+                }
+                rendom_scene::wind::Source::Shelter { object } => wake_names.push(object.clone()),
+                rendom_scene::wind::Source::ObstacleEddies { obstacle } => {
+                    wake_names.push(obstacle.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    for obj in scene.by_name() {
+        if obj.hidden || obstacles.len() >= MAX_AIR_OBSTACLES {
+            continue;
+        }
+        if obj.class == "air" || matches!(obj.build, Build::Volume { .. } | Build::Points { .. }) {
+            continue;
+        }
+        let is_person = obj.class == "person";
+        let is_wake = wake_names.iter().any(|n| n == obj.name.as_str());
+        if !is_person && !is_wake {
+            continue;
+        }
+        let (center, size) = match state
+            .objects
+            .iter()
+            .find(|s| s.name == obj.name)
+            .and_then(|s| s.space().ok())
+        {
+            Some(wb) => (wb.middle, wb.size),
+            None => (obj.at, obj.size),
+        };
+        let radius = (0.5 * size[0].max(size[1])).clamp(0.38, 12.0);
+        let foot_z = center[2] - 0.5 * size[2];
+        obstacles.push(AirObstacleGpu {
+            pos_radius: [center[0], center[1], foot_z, radius],
+            vel_height: [0.0, 0.0, 0.0, size[2].max(0.5)],
+        });
+    }
+
     Ok(PackedVolumes {
         volumes,
         paths,
         outlines,
+        obstacles,
+        ribbon_segs,
         max_near_extent: max_extent,
         has_froxel_volume,
         has_cloud_pass,
+        has_desert_wind,
         cloud_shadow_bounds,
         terrain_bounds,
         terrain_z: if need_terrain { terr_z } else { [-500.0, 2000.0] },

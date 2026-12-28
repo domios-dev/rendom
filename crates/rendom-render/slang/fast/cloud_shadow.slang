@@ -8,6 +8,7 @@ StructuredBuffer<LookStage> stage;
 StructuredBuffer<AirVolumeGpu> volumes;
 StructuredBuffer<float4> air_paths;
 StructuredBuffer<float2> air_outlines;
+StructuredBuffer<AirObstacleGpu> air_obstacles;
 
 RWTexture2D<float> out_shadow;
 
@@ -76,7 +77,7 @@ void main(uint3 id : SV_DispatchThreadID)
         float t = t_lo + (float(s) + 0.5) * ds;
         float3 p = ro + sun_dir * t;
         float hn;
-        AirSample samp = eval_cloud_field(st, fp, p, volumes, air_paths, air_outlines, 1u, false, hn);
+        AirSample samp = eval_cloud_field(st, fp, p, volumes, air_paths, air_outlines, air_obstacles, 1u, false, hn);
         tau += samp.sigma_t * samp.shadow_weight * ds;
     }
 

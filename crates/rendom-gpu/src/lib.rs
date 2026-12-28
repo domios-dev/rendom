@@ -35,7 +35,7 @@ pub use accel::{Accel, Instance, Mesh, UNIT_BOX_SIDES};
 pub use commands::{Binding, Commands, Filter, Submission};
 pub use device::{Device, DeviceInfo, DeviceOptions, Fault, Speed};
 pub use graphics::{
-    ClearColor, ColorAttachment, CompareOp, DepthAttachment, DrawCall, DrawGeometry,
+    BlendMode, ClearColor, ColorAttachment, CompareOp, DepthAttachment, DrawCall, DrawGeometry,
     GraphicsPipeline, GraphicsPipelineDesc,
 };
 pub use kernel::Kernel;

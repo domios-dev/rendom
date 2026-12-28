@@ -12,6 +12,7 @@ StructuredBuffer<Ray> rays;
 StructuredBuffer<AirVolumeGpu> volumes;
 StructuredBuffer<float4> air_paths;
 StructuredBuffer<float2> air_outlines;
+StructuredBuffer<AirObstacleGpu> air_obstacles;
 Texture2D<float> cloud_shadow_map;
 
 RWTexture2D<float4> out_cloud; // rgb: in-scattered radiance, a: transmittance
@@ -65,6 +66,7 @@ void main(uint3 id : SV_DispatchThreadID)
     for (uint i = 0u; i < fp.volume_count; ++i)
     {
         AirVolumeGpu v = volumes[i];
+        if (uint(round(v.center_shape.w)) == AIR_SHAPE_RIBBON) continue;
         uint mode = uint(round(v.ember_params.w));
         bool is_ground_steam = (mode == AIR_MODE_FOG && fp.terrain_bounds.z > 0.0 && v.vertical_params.x > 0.35);
         float seg_min = (mode == AIR_MODE_CLOUD || is_ground_steam) ? 0.25 : froxel_end_s;
@@ -119,8 +121,11 @@ void main(uint3 id : SV_DispatchThreadID)
     float  cached_geo_vis = 1.0;
     uint   hit_steps     = 0u;
 
+    bool has_desert_wind = (fp.flags & 16u) != 0u;
+    uint max_steps = has_desert_wind ? 64u : 44u;
+
     [loop]
-    for (uint step_i = 0u; step_i < 44u && t < t_hi && accum_trans > 0.018; ++step_i)
+    for (uint step_i = 0u; step_i < max_steps && t < t_hi && accum_trans > 0.018; ++step_i)
     {
         // Check if `t` is inside any hit volume interval; if not, jump directly to the next interval!
         bool inside = false;
@@ -150,9 +155,45 @@ void main(uint3 id : SV_DispatchThreadID)
             continue;
         }
 
-        // Exponential distance-proportional step size bounded by the active volume's feature scale:
-        // crisp 5-28 m steps in near valley steam, 150-320 m steps across 12 km high cloud decks!
-        float fine_step = clamp(max(t * 0.055, local_scale * 0.038), 0.45, min(local_scale * 0.32, 320.0));
+        // Adaptive distance-proportional step size:
+        // - Desert wind (crest plumes + ankle-high sand snakes): fast empty-space skip above dunes,
+        //   smooth distance-scaled steps through crest plumes across 0..500 m, and tight steps in the
+        //   final 10 m before ground impact where ankle-high sand snakes hug the sand!
+        // - Clouds & valley steam: crisp 5..28 m steps near valley, 150..320 m across 12 km cloud decks!
+        float fine_step;
+        if (has_desert_wind && !any_cloud)
+        {
+            float3 probe_p = ray.from + ray.way * t;
+            float2 tuv = saturate((probe_p.xy - fp.terrain_bounds.xy) * fp.terrain_bounds.zw);
+            float gz = terrain_map.SampleLevel(cloud_clamp_sampler, tuv, 0.0).x;
+            float above_g = probe_p.z - gz;
+            float to_hit = max(limit - t, 0.0);
+            if (to_hit < 10.0 && above_g < 3.5)
+            {
+                // Final 10 m right onto the sand: crisp ankle-high sand snakes!
+                fine_step = clamp(max(to_hit * 0.12, t * 0.014), 0.25, 1.5);
+            }
+            else if (above_g > 13.0)
+            {
+                // High empty air above dunes: leap rapidly toward the distant crests or sky!
+                fine_step = clamp(max(t * 0.075, (above_g - 9.0) * 0.72), 2.5, 45.0);
+            }
+            else if (above_g < 1.8 && to_hit >= 10.0)
+            {
+                // Grazing close to foreground sand while heading toward far dunes: scale with t so we never stall!
+                fine_step = clamp(t * 0.045, 0.85, 6.0);
+            }
+            else
+            {
+                // Active crest plume zone (1.8..13 m above crests): smooth continuous banners across 20..500 m!
+                fine_step = clamp(t * 0.036, 0.75, 5.5);
+            }
+        }
+        else
+        {
+            fine_step = clamp(max(t * 0.055, local_scale * 0.038), 0.45, min(local_scale * 0.32, 320.0));
+        }
+
         if (first_in_seg)
         {
             t += ign * fine_step;
@@ -169,7 +210,7 @@ void main(uint3 id : SV_DispatchThreadID)
         uint filter_mode = (t < froxel_end_s) ? 2u : 0u;
 
         float height_norm = 0.5;
-        AirSample samp = eval_cloud_field(st, fp, p, volumes, air_paths, air_outlines, filter_mode, !cheap_probe, height_norm);
+        AirSample samp = eval_cloud_field(st, fp, p, volumes, air_paths, air_outlines, air_obstacles, filter_mode, !cheap_probe, height_norm);
 
         if (samp.sigma_t > 1e-5 || any(samp.emission > 1e-5))
         {
@@ -192,7 +233,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 {
                     float3 lp = p + sun_dir * lt;
                     float lhn;
-                    AirSample ls = eval_cloud_field(st, fp, lp, volumes, air_paths, air_outlines, filter_mode, false, lhn);
+                    AirSample ls = eval_cloud_field(st, fp, lp, volumes, air_paths, air_outlines, air_obstacles, filter_mode, false, lhn);
                     tau_sun += ls.sigma_t * l_step;
                     lt += l_step;
                     l_step *= 1.95;

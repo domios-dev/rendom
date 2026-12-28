@@ -12,6 +12,7 @@ static const uint AIR_SHAPE_SLAB   = 2u;
 static const uint AIR_SHAPE_PATH   = 3u;
 static const uint AIR_SHAPE_MOULD  = 4u;
 static const uint AIR_SHAPE_GRID   = 5u;
+static const uint AIR_SHAPE_RIBBON = 6u;
 
 static const uint AIR_MODE_FOG   = 0u;
 static const uint AIR_MODE_CLOUD = 1u;
@@ -55,6 +56,13 @@ struct AirSample
     float  shadow_weight; // self-shadow strength
     float  ambient_scale; // sky / probe-grid multiplier
     float  stylise;       // 0 naturalistic .. 1 carved/painted
+};
+
+// Sub-metre solid obstacle / person capsule for potential-flow parting and Karman lee wake!
+struct AirObstacleGpu
+{
+    float4 pos_radius; // xyz: foot center (world), w: radius (m)
+    float4 vel_height; // xyz: velocity (m/s), w: height (m)
 };
 
 // --- Froxel depth curve: continuous from 0 at camera lens to z_far, fine near / coarse far ---
@@ -501,6 +509,8 @@ AirSample eval_all_air(
 
     for (uint i = 0u; i < fp.volume_count; ++i)
     {
+        // Ribbons draw in the dedicated full-res hardware alpha-blended ribbon pass.
+        if (uint(round(volumes[i].center_shape.w)) == AIR_SHAPE_RIBBON) continue;
         // Cloud volumes and terrain-hugging valley steam march continuously in cloud_march.slang
         // (zero double-counting between froxel grid and cloud/steam pass).
         uint mode = uint(round(volumes[i].ember_params.w));

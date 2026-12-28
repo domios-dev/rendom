@@ -11,6 +11,7 @@ Texture3D<float4> froxel_scatter;
 Texture2D<float4> cloud_scatter;
 Texture2D<float>  cloud_depth;
 Texture2D<float>  cloud_shadow_map;
+Texture2D<float4> air_ribbons;
 SamplerState froxel_sampler;
 
 float airCloudShadow(float3 p, float3 sun_dir)
@@ -105,6 +106,14 @@ void applyFroxelAir(LookStage st, Ray ray, float hit_dist, uint2 pixel, inout fl
 
         if (all(isfinite(sc)))
             colour = sc.rgb + saturate(sc.a) * colour;
+    }
+
+    // 3. Full-resolution alpha-blended air ribbon sheets (crest sand plumes, ground sand snakes, torn wisps).
+    if ((froxel_params.flags & 32u) != 0u)
+    {
+        float4 rb = air_ribbons.Load(int3(pixel, 0));
+        if (all(isfinite(rb)) && rb.a > 1e-5)
+            colour = rb.rgb + saturate(1.0 - rb.a) * colour;
     }
 }
 
