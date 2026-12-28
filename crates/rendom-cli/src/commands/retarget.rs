@@ -186,7 +186,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["retarget", "joints"],
-        topic: "meshes",
+        topic: "joints",
         summary: "Fit a rig to named joint positions and bake a .glb clip.",
         usage: "rendom retarget joints TABLE --to TARGET.glb --out OUT.glb [--map FILE] [--person N] [--fps N] [--lock-feet] [--ground SCENE.json] [--ground-object NAMES] [--ground-align] [--name NAME]",
         args: &[
@@ -196,14 +196,14 @@ pub const COMMANDS: &[Command] = &[
             Arg { name: "--map", value: "FILE", required: false, unit: "path to JSON", default: "match names", about: "Map observation names to different target bone names or to local markers." },
             Arg { name: "--person", value: "N", required: false, unit: "zero-based index", default: "0", about: "Person in the table." },
             Arg { name: "--fps", value: "N", required: false, unit: "samples per second", default: "source times", about: "Add interpolated keys at this rate while retaining source keys." },
-            Arg { name: "--lock-feet", value: "", required: false, unit: "", default: "off", about: "Pin detected support to ground heights and turn weight-bearing ground slides into lifted steps." },
+            Arg { name: "--lock-feet", value: "", required: false, unit: "switch", default: "off", about: "Pin detected support to ground heights and turn weight-bearing ground slides into lifted steps." },
             Arg { name: "--ground", value: "SCENE.json", required: false, unit: "path to scene JSON", default: "table ground", about: "Sample real tread and floor heights from the scene so soles never dip below a surface." },
             Arg { name: "--ground-object", value: "NAMES", required: false, unit: "comma-separated object names", default: "all solid, piece and plane objects", about: "Restrict --ground height queries to specific scene objects (e.g. st_st)." },
-            Arg { name: "--ground-align", value: "", required: false, unit: "", default: "off", about: "Rotate tilted ground pieces into their own Z-up gravity frame to match gravity-space joint tables." },
+            Arg { name: "--ground-align", value: "", required: false, unit: "switch", default: "off", about: "Rotate tilted ground pieces into their own Z-up gravity frame to match gravity-space joint tables." },
             Arg { name: "--name", value: "NAME", required: false, unit: "clip name", default: "joints", about: "Name for the new clip. Choose a name unused in the target." },
         ],
         example: Example {
-            command: "rendom retarget joints motion.json --to actor.glb --out actor_motion.glb --lock-feet --ground scene.json",
+            command: "rendom retarget joints motion.json --to actor.glb --out actor_motion.glb",
             needs_gpu: false,
             expect: "data.out, data.digest, data.clip, data.metrics.",
         },
@@ -533,7 +533,7 @@ fn joints_cmd(words: &Words) -> Answer {
     let person = words.number::<usize>("--person")?.unwrap_or(0);
     let clip = words.get("--name").unwrap_or("joints");
     let bad_json = |error: serde_json::Error| {
-        Error::new(Failure::Refused, "retarget.invalid", error.to_string(), "see rendom guide meshes for the joint table and map format")
+        Error::new(Failure::Refused, "retarget.invalid", error.to_string(), "see rendom guide joints for the joint table and map format")
     };
     let table = serde_json::from_str(&crate::commands::read_text(Path::new(table), words.usage)?).map_err(bad_json)?;
     let map = match words.get("--map") {

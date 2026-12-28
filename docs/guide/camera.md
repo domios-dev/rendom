@@ -24,7 +24,7 @@ rendom frame --scene scene.json --at 0f
 - `s1.camera.vfov`: vertical lens angle in degrees (required on wish cameras; `24` telephoto, `34` natural, `55` wide).
 - `s1.shutter` (default `0`): motion-blur share per frame (`0` sharp freeze, `0.5` filmic blur).
 
-What is there already: `rendom scene show`. Check where wishes land (read-only): `rendom camera solve s1`. Keyframes (`pos`, `target`, `ease`, `focus`, `aperture`, `shift`, `from`, `to`): `rendom help camera solve`.
+Check where wishes land (read-only): `rendom camera solve s1`. Keyframes (`pos`, `target`, `ease`, `focus`, `aperture`, `shift`, `from`, `to`): `rendom help camera solve`.
 
 ## Picture
 

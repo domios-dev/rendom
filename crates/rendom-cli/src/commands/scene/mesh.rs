@@ -40,6 +40,8 @@ fn about(file: &str, bytes: &Bytes, mesh: &Mesh) -> Value {
             ("cut_out", own.cut.map(|cut| json!(round(cut)))),
             ("colour_picture", picture(&own.colour_picture)),
             ("roughness_picture", picture(&own.rough_picture)),
+            ("normal_picture", picture(&own.normal_picture.map(|(paint, _)| paint))),
+            ("occlusion_picture", picture(&own.occlusion_picture.map(|(paint, _)| paint))),
             ("glow_picture", picture(&own.glow_picture)),
         ];
         for (name, value) in pictures {
@@ -267,7 +269,12 @@ pub fn add(words: &Words) -> Answer {
         item.entry("size_reason").or_insert_with(|| json!("the size of its mesh"));
     }
     item.insert("size".into(), json!(size(words, &mesh, asked)?));
-    let about = about(&file, &bytes, &mesh);
+    let mut about = about(&file, &bytes, &mesh);
+    if mesh.moments.is_empty() && mesh.skeleton.is_none()
+        && let Some(warning) = rendom_model::hard_edges(&mesh).warning()
+    {
+        about["edge_warning"] = json!(warning);
+    }
     let mut build = json!({"kind": "mesh", "file": file, "digest": about["digest"]});
     if let Some(ticks) = about.get("ticks") {
         build["ticks"] = ticks.clone();

@@ -27,13 +27,14 @@ rendom play --scene scene.json --at 15f --seconds 1
 “Play this moment in a loop” → `rendom play show --at 15s --loop 14s..16s --play`\
 “Go one frame back” → `rendom play show --step -1`\
 “Show the lantern” → `rendom play show --focus lantern --note "coat slips here"`\
+“Switch view mode” → `rendom play show --view wire` (`film`, `clay`, `wire`, `depth`, `normals`, `light`)\
 “Back to the film camera” → `rendom play show --camera film`\
 “Zoom in on that moment” → `rendom play show --visible 14s..16s`\
 “Save this picture” → `rendom play picture --out seen.png`
 
-Ctrl+C copies the camera key. Match `--port` for another window.
-While paused, hover over the ruler for a preview. Use `rendom play show --cache stop` or `--cache start`.
-`--tell` takes the same actions as one JSON object. The socket stays on this machine.
+Click an object to pick it; 1 moves, 2 rotates around Z, 3 scales (Shift fine, Ctrl snap). Ctrl+Z undoes, Ctrl+Shift+Z redoes, Ctrl+S saves `NAME.edits.json` beside the scene (`rendom scene apply` applies it).
+Edit flags on `rendom play show`: `--choose NAME`, `--tool MODE`, `--move X,Y,Z`, `--turn DEG[:x|y|z]` (default `z`), `--size FACTOR[:AXIS]`, `--undo`, `--redo`, `--save`.
+Ctrl+C copies the camera; hover the paused ruler for a preview (`--cache stop|start`); match `--port` for another window; `--tell` takes JSON locally. Kept frames and cache limits: `rendom guide cache`.
 
 ## Picture
 

@@ -163,7 +163,7 @@ fn invalid(message: impl Into<String>) -> Error {
         Failure::Refused,
         "retarget.invalid",
         message,
-        "see the joint table format in rendom guide meshes",
+        "see the joint table format in rendom guide joints",
     )
 }
 
@@ -663,9 +663,249 @@ fn legs(
         .collect::<Result<Vec<_>, _>>()?;
 
     // Convert weight-bearing ground slides (foot skidding flush along a tread without lifting)
-    // into clean steps: hold weight until the other foot shifts support, lift heel, step round, place.
+    // into clean steps: hold weight briefly until support transfers, lift gently, step round, place.
     convert_ground_slides(table, person, &mut built);
+    // Shorten spare mid-air toe-down hovers on a flat tread into decisive brief steps.
+    shorten_airborne_stalls(table, person, &mut built);
     Ok(built)
+}
+
+fn quintic_unit(u: f64) -> f64 {
+    let t = u.clamp(0.0, 1.0);
+    t * t * t * (10.0 + t * (-15.0 + 6.0 * t))
+}
+
+/// Smooth horizontal pelvis shift onto the supporting foot on flat-tread single-leg stands and turns,
+/// leading lifts by ~0.14 s so hips move onto support before the free knee rises.
+fn compute_pelvis_support_shift(
+    table: &JointTable,
+    person: &Person,
+    legs: &[Leg],
+) -> Vec<[f64; 2]> {
+    let n_frames = table.times.len();
+    let mut raw = vec![[0.0_f64; 2]; n_frames];
+    if legs.len() < 2 || n_frames < 3 {
+        return raw;
+    }
+    let inv_scale = person.scale.recip();
+    let max_shift_w = 0.095 * person.scale;
+    // Mark frames where leg j is lifted or about to lift into a converted step (lead by 0.14 s).
+    let mut lifting = vec![vec![false; n_frames]; legs.len()];
+    for (j, leg) in legs.iter().enumerate() {
+        for f in 0..n_frames {
+            let p = person.positions[f][leg.contact_obs];
+            let dz = p[2] - leg.ground_z[f] - leg.contact_height;
+            if dz > 0.045 || leg.slide_steps[f].is_some() {
+                lifting[j][f] = true;
+                // Lead the lift so pelvis shifts onto the supporting foot before liftoff.
+                let t_f = table.times[f];
+                let mut k = f;
+                while k > 0 && (t_f - table.times[k - 1]) <= 0.14 {
+                    k -= 1;
+                    lifting[j][k] = true;
+                }
+            }
+        }
+    }
+    for f in 0..n_frames {
+        // Only apply on flat-tread balance/turns where both feet share the same tread height.
+        let g0 = legs[0].ground_z[f];
+        if legs.iter().any(|l| (l.ground_z[f] - g0).abs() > 0.025) {
+            continue;
+        }
+        // Identify the single supporting foot (not lifting, and either planted or lowest).
+        let mut support_leg: Option<usize> = None;
+        let mut active_lift = false;
+        for j in 0..legs.len() {
+            if lifting[j][f] && legs[j].plants[f].is_none() {
+                active_lift = true;
+            }
+        }
+        if !active_lift {
+            // Also check imminent lift (foot about to enter slide_step while other foot is planted/low).
+            for j in 0..legs.len() {
+                if lifting[j][f] && legs[j].slide_steps[f].is_none() {
+                    let other_low = (0..legs.len()).any(|k| {
+                        k != j
+                            && (person.positions[f][legs[k].contact_obs][2]
+                                - legs[k].ground_z[f]
+                                - legs[k].contact_height)
+                                <= 0.045
+                    });
+                    if other_low {
+                        active_lift = true;
+                    }
+                }
+            }
+        }
+        if !active_lift {
+            continue;
+        }
+        // Pick the non-lifting planted (or lowest) foot as support.
+        let mut best_dz = f64::INFINITY;
+        for j in 0..legs.len() {
+            if legs[j].slide_steps[f].is_some() {
+                continue;
+            }
+            let dz = person.positions[f][legs[j].contact_obs][2]
+                - legs[j].ground_z[f]
+                - legs[j].contact_height;
+            let is_planted = legs[j].plants[f].is_some();
+            if (is_planted || dz <= 0.045) && !lifting[j][f] && dz < best_dz {
+                best_dz = dz;
+                support_leg = Some(j);
+            }
+        }
+        // Fallback: if both marked lifting due to lookahead, support is the currently planted foot.
+        if support_leg.is_none() {
+            for j in 0..legs.len() {
+                if legs[j].plants[f].is_some() && legs[j].slide_steps[f].is_none() {
+                    support_leg = Some(j);
+                    break;
+                }
+            }
+        }
+        let Some(sup) = support_leg else { continue };
+        let sup_w = legs[sup].plants[f]
+            .map(|p| v_scale(p.anchor, person.scale))
+            .unwrap_or(person.positions[f][legs[sup].contact_obs]);
+        let pelv_w = person.positions[f][0];
+        let dx = sup_w[0] - pelv_w[0];
+        let dy = sup_w[1] - pelv_w[1];
+        let d = dx.hypot(dy);
+        if d > 0.03 {
+            let mag = (0.42 * d).min(max_shift_w);
+            raw[f] = [(dx / d) * mag * inv_scale, (dy / d) * mag * inv_scale];
+        }
+    }
+    // Smooth temporally with a 0.14 s triangular window so hips glide without hitches.
+    let radius = 0.14_f32;
+    let mut out = vec![[0.0_f64; 2]; n_frames];
+    for f in 0..n_frames {
+        let tf = table.times[f];
+        let mut sx = 0.0_f64;
+        let mut sy = 0.0_f64;
+        let mut wsum = 0.0_f64;
+        for k in 0..n_frames {
+            let dt = (table.times[k] - tf).abs();
+            if dt > radius {
+                if table.times[k] > tf {
+                    break;
+                }
+                continue;
+            }
+            let w = f64::from(1.0 - dt / radius);
+            sx += raw[k][0] * w;
+            sy += raw[k][1] * w;
+            wsum += w;
+        }
+        if wsum > 1e-9 {
+            out[f] = [sx / wsum, sy / wsum];
+        }
+    }
+    out
+}
+
+/// Shortens spare mid-air foot hovers (foot lifts, stalls motionless toe-down for >= 0.12 s,
+/// then returns near the same place on the same tread) into a brief, lower weight-shift step.
+fn shorten_airborne_stalls(table: &JointTable, person: &Person, legs: &mut [Leg]) {
+    let n_frames = table.times.len();
+    if legs.len() < 2 || n_frames < 8 {
+        return;
+    }
+    let inv_scale = person.scale.recip();
+    for i in 0..legs.len() {
+        let mut next_id = legs[i]
+            .plants
+            .iter()
+            .flatten()
+            .map(|p| p.id + 1)
+            .max()
+            .unwrap_or(0);
+        let mut f = 0;
+        while f < n_frames {
+            if legs[i].plants[f].is_some() || legs[i].slide_steps[f].is_some() {
+                f += 1;
+                continue;
+            }
+            let s0 = f;
+            let g0 = legs[i].ground_z[s0];
+            let mut s1 = s0;
+            while s1 + 1 < n_frames
+                && legs[i].plants[s1 + 1].is_none()
+                && legs[i].slide_steps[s1 + 1].is_none()
+                && (legs[i].ground_z[s1 + 1] - g0).abs() <= 0.02
+            {
+                s1 += 1;
+            }
+            let plant_before = s0 > 0
+                && legs[i].plants[s0 - 1].is_some()
+                && (legs[i].ground_z[s0 - 1] - g0).abs() <= 0.02;
+            let plant_after = s1 + 1 < n_frames
+                && legs[i].plants[s1 + 1].is_some()
+                && (legs[i].ground_z[s1 + 1] - g0).abs() <= 0.02;
+            let span_sec = f64::from(table.times[s1] - table.times[s0]);
+            if !plant_before || !plant_after || span_sec < 0.28 {
+                f = s1 + 1;
+                continue;
+            }
+            let p_start_w = v_scale(legs[i].plants[s0 - 1].unwrap().anchor, person.scale);
+            let p_end_w = v_scale(legs[i].plants[s1 + 1].unwrap().anchor, person.scale);
+            let dist = (p_end_w[0] - p_start_w[0]).hypot(p_end_w[1] - p_start_w[1]);
+            // Measure how long the foot stalls nearly stationary in mid-air (dz > 0.06 m, speed < 0.14 m/s).
+            let mut stall_sec = 0.0_f64;
+            let mut peak_dz = 0.0_f64;
+            for k in s0..=s1 {
+                let p = person.positions[k][legs[i].contact_obs];
+                let dz = p[2] - g0 - legs[i].contact_height;
+                peak_dz = peak_dz.max(dz);
+                if k > s0 && dz > 0.06 {
+                    let prev = person.positions[k - 1][legs[i].contact_obs];
+                    let dt = f64::from((table.times[k] - table.times[k - 1]).max(1e-5));
+                    let spd = (p[0] - prev[0]).hypot(p[1] - prev[1]) / dt;
+                    if spd < 0.14 {
+                        stall_sec += dt;
+                    }
+                }
+            }
+            if dist <= 0.26 && peak_dz >= 0.065 && stall_sec >= 0.12 {
+                // Hold the start plant for the first ~40% of the spare gesture, then execute a
+                // crisp, low step (~4.5 cm lift) directly into the end plant with no frozen hover.
+                let hold_end = s0 + ((s1 - s0) * 40) / 100;
+                let hold_id = legs[i].plants[s0 - 1].map(|p| p.id).unwrap_or_else(|| {
+                    let id = next_id;
+                    next_id += 1;
+                    id
+                });
+                let start_anchor = v_scale([p_start_w[0], p_start_w[1], g0], inv_scale);
+                for k in s0..hold_end {
+                    legs[i].plants[k] = Some(Plant {
+                        id: hold_id,
+                        anchor: start_anchor,
+                    });
+                }
+                let step_start = hold_end.saturating_sub(1).max(s0);
+                let t0 = f64::from(table.times[step_start]);
+                let t_end = f64::from(table.times[(s1 + 1).min(n_frames - 1)]);
+                let denom = (t_end - t0).max(1e-5);
+                let lift_h = (0.032 + 0.10 * dist).clamp(0.032, 0.050);
+                for k in hold_end..=s1 {
+                    let u = ((f64::from(table.times[k]) - t0) / denom).clamp(0.0, 1.0);
+                    let hu = quintic_unit(u);
+                    let x = p_start_w[0] + hu * (p_end_w[0] - p_start_w[0]);
+                    let y = p_start_w[1] + hu * (p_end_w[1] - p_start_w[1]);
+                    let s_u = (std::f64::consts::PI * u).sin().max(0.0);
+                    let z = g0 + (s_u * s_u) * lift_h;
+                    let heel_pitch_rad = 0.18 * s_u * (1.0 - 0.5 * u);
+                    legs[i].slide_steps[k] = Some(SlideStep {
+                        contact: v_scale([x, y, z], inv_scale),
+                        heel_pitch_rad,
+                    });
+                }
+            }
+            f = s1 + 1;
+        }
+    }
 }
 
 fn convert_ground_slides(table: &JointTable, person: &Person, legs: &mut [Leg]) {
@@ -737,10 +977,11 @@ fn convert_ground_slides(table: &JointTable, person: &Person, legs: &mut [Leg]) 
             let peak_dz = (s0..=s1).map(dz_at).fold(f64::NEG_INFINITY, f64::max);
             let span_sec = f64::from(table.times[s1] - table.times[s0]);
             if s1 > s0 && dist >= 0.055 && peak_dz < 0.045 && span_sec >= 0.06 {
-                // While every other foot is airborne, hold this foot planted so it never skids under load.
+                // While every other foot is airborne, hold this foot planted briefly so it never skids under load,
+                // capped at 25% of the turn so the step lift spreads smoothly without a one-frame knee hitch.
                 let mut hold_end = s0;
                 if legs.len() > 1 {
-                    let max_hold = s0 + ((s1 - s0) * 45) / 100;
+                    let max_hold = s0 + ((s1 - s0) * 25) / 100;
                     while hold_end < max_hold {
                         let any_other_support =
                             (0..legs.len()).any(|j| j != i && other_low[j][hold_end]);
@@ -767,22 +1008,41 @@ fn convert_ground_slides(table: &JointTable, person: &Person, legs: &mut [Leg]) 
                         legs[i].plants[k] = Some(Plant { id: hold_id, anchor });
                     }
                 }
-                // Step smoothly from hold_end..=s1: lift heel, arc horizontally, place cleanly.
+                // Step smoothly from hold_end..=s1: gentle boot lift spread across the full turn
+                // (never more than ~28% of lift height per 24 fps frame) so knee lift stays fluid.
                 let step_start = hold_end.saturating_sub(1).max(s0);
                 let t0 = f64::from(table.times[step_start]);
                 let t_end = f64::from(table.times[(s1 + 1).min(n_frames - 1)]);
                 let denom = (t_end - t0).max(1e-5);
-                let lift_h = (0.045 + 0.30 * dist).clamp(0.055, 0.11);
-                for k in hold_end..=s1 {
+                let lift_h = (0.026 + 0.14 * dist).clamp(0.032, 0.052);
+                let mut step_z: Vec<f64> = (hold_end..=s1)
+                    .map(|k| {
+                        let u = ((f64::from(table.times[k]) - t0) / denom).clamp(0.0, 1.0);
+                        let s_u = (std::f64::consts::PI * u).sin().max(0.0);
+                        (s_u * s_u) * lift_h
+                    })
+                    .collect();
+                // Enforce per-frame knee/foot lift speed limit (<= 0.30 * lift_h per 1/24s frame).
+                let max_rate = 0.30 * lift_h * 24.0;
+                for idx in 1..step_z.len() {
+                    let dt = f64::from((table.times[hold_end + idx] - table.times[hold_end + idx - 1]).max(1e-5));
+                    let cap = max_rate * dt;
+                    step_z[idx] = step_z[idx].clamp(step_z[idx - 1] - cap, step_z[idx - 1] + cap);
+                }
+                for idx in (0..step_z.len().saturating_sub(1)).rev() {
+                    let dt = f64::from((table.times[hold_end + idx + 1] - table.times[hold_end + idx]).max(1e-5));
+                    let cap = max_rate * dt;
+                    step_z[idx] = step_z[idx].clamp(step_z[idx + 1] - cap, step_z[idx + 1] + cap);
+                }
+                for (idx, k) in (hold_end..=s1).enumerate() {
                     let u = ((f64::from(table.times[k]) - t0) / denom).clamp(0.0, 1.0);
-                    let hu = smooth_unit(u);
+                    let hu = quintic_unit(u);
                     let x = p_start_w[0] + hu * (p_end_w[0] - p_start_w[0]);
                     let y = p_start_w[1] + hu * (p_end_w[1] - p_start_w[1]);
-                    let arc = (std::f64::consts::PI * u).sin().max(0.0).powf(1.25) * lift_h;
-                    let z = g0 + arc;
-                    // Lift heel first (toe down ~18 deg on liftoff), level by touchdown.
-                    let heel_pitch_rad =
-                        0.32 * (std::f64::consts::PI * u).sin().max(0.0) * (1.0 - 0.55 * u);
+                    let z = g0 + step_z[idx];
+                    // Gentle heel-first pitch (toe down ~11 deg on liftoff), level by touchdown.
+                    let s_u = (std::f64::consts::PI * u).sin().max(0.0);
+                    let heel_pitch_rad = 0.20 * s_u * (1.0 - 0.50 * u);
                     legs[i].slide_steps[k] = Some(SlideStep {
                         contact: v_scale([x, y, z], inv_scale),
                         heel_pitch_rad,
@@ -1130,6 +1390,7 @@ pub fn bake_with_ground(
     let mut previous_residual = vec![[0.0; 3]; rest.len()];
     let mut previous_sole: Vec<Option<(usize, V3)>> = vec![None; legs.len()];
     let mut limb_poles = vec![None::<V3>; limbs.len()];
+    let pelvis_shift_xy = compute_pelvis_support_shift(table, person, &legs);
     let mut prev_pelvis_drop = 0.0_f64;
     let mut prev_pelvis_lift = 0.0_f64;
 
@@ -1260,8 +1521,11 @@ pub fn bake_with_ground(
         };
         prev_pelvis_lift = smooth_lift;
         let net_pelvis_dz = smooth_lift - smooth_drop;
-        if net_pelvis_dz.abs() > 1e-7 {
+        let shift_xy = pelvis_shift_xy[frame];
+        if net_pelvis_dz.abs() > 1e-7 || shift_xy[0].abs() > 1e-7 || shift_xy[1].abs() > 1e-7 {
             let mut pelvis = pos_of(&worlds[root]);
+            pelvis[0] += shift_xy[0];
+            pelvis[1] += shift_xy[1];
             pelvis[2] += net_pelvis_dz;
             let rotation = world_rot(&worlds[root]);
             set_node_world_tr(

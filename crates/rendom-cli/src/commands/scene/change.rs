@@ -1069,7 +1069,9 @@ fn lines_of(words: &Words) -> Result<String, Error> {
 /// One change per line, all or none. The store knows most of the words; the others become words
 /// that it knows, on the same line, so that its errors name the right one.
 pub fn apply(words: &Words) -> Answer {
-    let text = lines_of(words)?;
+    let raw = lines_of(words)?;
+    let expanded = rendom_store::sidecar_commands(&raw).map_err(of_store)?;
+    let text = expanded.map_or(raw, |commands| commands.join("\n"));
     let path = words.scene();
     let store = words.store(path.clone())?;
     let options = words.options()?;

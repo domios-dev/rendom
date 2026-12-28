@@ -5,6 +5,7 @@
 //! tests all read the single table in `crate::table`.
 
 mod bake;
+mod cache;
 mod clock;
 mod compare;
 mod doctor;
@@ -14,6 +15,10 @@ mod export;
 mod film;
 pub(crate) mod form;
 mod job;
+mod model;
+mod model_rounds;
+mod model_formula;
+mod model_parts;
 pub(crate) mod knobs;
 mod play;
 mod probe;
@@ -44,6 +49,9 @@ pub const GROUPS: &[&[Command]] = &[
     retarget::COMMANDS,
     bake::COMMANDS,
     form::COMMANDS,
+    model::COMMANDS,
+    model_rounds::COMMANDS,
+    model_parts::COMMANDS,
     film::COMMANDS,
     export::COMMANDS,
     job::COMMANDS,
@@ -61,6 +69,7 @@ pub const GROUPS: &[&[Command]] = &[
     watch::COMMANDS,
     serve::COMMANDS,
     play::COMMANDS,
+    cache::COMMANDS,
 ];
 
 /// Film time from `--time FILE`, or from `clock.json` beside the scene, or from `time.json` there

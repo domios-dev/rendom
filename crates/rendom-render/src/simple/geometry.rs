@@ -520,6 +520,7 @@ fn read_layer(shaders: &Shaders, object: &Object, layer: &LayerFile) -> Result<D
 
 thread_local! {
     static MOMENT_TICK_INTERVALS: RefCell<Option<Vec<(Tick, Tick)>>> = const { RefCell::new(None) };
+    static SIMULATION_REFERENCE: RefCell<Option<Arc<Scene>>> = const { RefCell::new(None) };
 }
 
 /// Runs `f` while restricting multi-frame baked mesh loading on the current thread to the moments
@@ -536,6 +537,22 @@ pub fn with_moment_ticks<R>(intervals: &[(Tick, Tick)], f: impl FnOnce() -> R) -
         }
     }
     let previous = MOMENT_TICK_INTERVALS.with(|cell| cell.borrow_mut().replace(intervals.to_vec()));
+    let _guard = Guard(previous);
+    f()
+}
+
+/// During an interactive pose preview, use the unedited shot's simulation histories.
+/// Discard this scope before drawing a committed edit so its new histories are solved normally.
+pub fn with_simulation_reference<R>(reference: Option<Arc<Scene>>, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<Arc<Scene>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SIMULATION_REFERENCE.with(|cell| {
+                cell.replace(self.0.take());
+            });
+        }
+    }
+    let previous = SIMULATION_REFERENCE.with(|cell| cell.replace(reference));
     let _guard = Guard(previous);
     f()
 }
@@ -1514,8 +1531,19 @@ impl parts::Geometry for Geometry {
             now.form_values(upload(passes, "values of shapes", &forms));
         }
         self.hanging_lights.clear();
+        let previous = SIMULATION_REFERENCE.with(|cell| cell.borrow().clone());
+        let simulation = previous.as_deref().map_or(moment.film, |scene| Film { scene, ..moment.film });
+        let previous_state = if previous.is_some() && (!self.lines.is_empty()
+            || self.skinned.iter().any(|actor| actor.cloth || actor.free.is_some() || actor.hang.is_some())) {
+            Some(rendom_scene::state_at(simulation.scene, &simulation.time.strikes, moment.state.tick)?)
+        } else {
+            None
+        };
+        let simulation_state = previous_state.as_ref().unwrap_or(moment.state);
         for line in &mut self.lines {
-            line.record(passes, pieces.now, moment, &mut self.hanging_lights)?;
+            line.record(passes, pieces.now, moment,
+                previous_state.as_ref().map(|state| (simulation, state)),
+                &mut self.hanging_lights)?;
         }
         if !self.skinned.is_empty() {
             // Pre-solve any active two-rig links (such as holding hands) in world space.
@@ -1617,12 +1645,12 @@ impl parts::Geometry for Geometry {
                 if let Some(sheet) = &actor.free {
                     let mut resident = actor.cloth_history.borrow_mut();
                     if resident.as_ref().is_none_or(|(shot, _)| *shot != moment.state.shot) {
-                        let object = moment.film.scene.object(&actor.name).expect("free sheet");
-                        let (history, _) = sheet.history(moment.film, moment.state, object, &actor.mesh,
+                        let object = simulation.scene.object(&actor.name).expect("free sheet");
+                        let (history, _) = sheet.history(simulation, simulation_state, object, &actor.mesh,
                             &self.cloth_meshes, |name, tick, t| self.lines.iter().find_map(|line| line.cloth_point(name, tick, t)))?;
                         *resident = Some((moment.state.shot.clone(), Arc::new(history)));
                     }
-                    let space = moment.state.object(&actor.name).expect("free sheet pose").space()?;
+                    let space = simulation_state.object(&actor.name).expect("free sheet pose").space()?;
                     sheet.draw_at(&resident.as_ref().expect("loaded shot").1, moment.state.tick,
                         &actor.mesh, space, self.sheet_floor, &mut all_bones);
                     continue;
@@ -1640,10 +1668,10 @@ impl parts::Geometry for Geometry {
                 if actor.cloth || actor.hang.is_some() {
                     let mut resident = actor.cloth_history.borrow_mut();
                     if resident.as_ref().is_none_or(|(shot, _)| *shot != moment.state.shot) {
-                        let object = moment.film.scene.objects.iter().find(|o| o.name.as_str() == actor.name)
+                        let object = simulation.scene.objects.iter().find(|o| o.name.as_str() == actor.name)
                             .expect("cloth actor is an object");
                         let history = cloth::history(
-                            &self.cloth_history, moment.film, object, moment.state, &actor.mesh,
+                            &self.cloth_history, simulation, object, simulation_state, &actor.mesh,
                             actor.retarget_assets, &self.cloth_meshes, actor.sheet.as_deref(),
                             |state, space| actor_sample(actor, state, space),
                         )?;
@@ -1915,7 +1943,7 @@ mod tests {
             parts: vec![Part { node: "m".into(), material: 0, first: 0, count: 1, cut: false }],
             materials: vec![Material {
                 name: "m".into(), colour: [1.0; 4], rough: 1.0, metal: 0.0, glow: [0.0; 3],
-                colour_picture: None, rough_picture: None, glow_picture: None, cut: None,
+                colour_picture: None, rough_picture: None, glow_picture: None, normal_picture: None, occlusion_picture: None, cut: None,
             }],
             pictures: Vec::new(),
             bounds: [[0.0; 3], [1.0, 1.0, 1.0]],

@@ -720,6 +720,8 @@ impl Plan {
                 size_reason: None,
                 at: [0.0; 3],
                 yaw: 0.0,
+                pitch: 0.0,
+                roll: 0.0,
                 look,
                 seen: object.seen,
                 casts: object.casts,

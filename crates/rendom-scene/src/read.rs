@@ -28,6 +28,8 @@ const OBJECT_KEYS: &[&str] = &[
     "size_reason",
     "at",
     "yaw",
+    "pitch",
+    "roll",
     "seen",
     "casts",
     "look",

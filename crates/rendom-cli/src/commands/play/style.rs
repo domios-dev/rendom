@@ -25,12 +25,18 @@ pub(super) mod look {
     pub const ROW_HEIGHT: f32 = 56.0;
     pub const ROW_INSET: (f32, f32) = (12.0, 16.0);
     pub const ROW_GROUP_GAP: (f32, f32) = (8.0, 12.0);
+    pub const ROW_INSET_TINY: f32 = 8.0;
+    pub const ROW_GROUP_GAP_TINY: f32 = 6.0;
+    pub const ROW_TINY_WIDTH: f32 = 240.0;
+    pub const ROW_HYSTERESIS: f32 = 16.0;
     pub const TRANSPORT_TARGET: f32 = 32.0;
     pub const TRANSPORT_GAP: f32 = 2.0;
     pub const BUTTON_RADIUS: f32 = 4.0;
     pub const CONTROL_HEIGHT: f32 = 32.0;
     pub const CONTROL_WIDTHS: [f32; 4] = [72.0, 88.0, 36.0, 32.0];
+    pub const MORE_WIDTH: f32 = 32.0;
     pub const TIME_GROUP: f32 = 136.0;
+    pub const TIME_FRAME_ONLY: f32 = 64.0;
     pub const TIME_SEPARATOR_WIDTH: f32 = 1.0;
     pub const TIME_SEPARATOR_HEIGHT: f32 = 18.0;
     pub const RAIL_CENTER: f32 = 12.0;
@@ -106,5 +112,23 @@ pub(super) mod look {
     pub const CHEVRON_SIZE: f32 = 12.0;
     pub const FULLSCREEN_IDLE_MS: u64 = 2000;
     pub const FADE_MS: u64 = 180;
+    pub const GIZMO_ARM: f32 = 64.0;
+    pub const GIZMO_END: f32 = 8.0;
+    pub const GIZMO_STROKE: f32 = 1.5;
+    pub const GIZMO_ACTIVE_STROKE: f32 = 2.0;
+    pub const GIZMO_ENDPOINT_HIT: f32 = 28.0;
+    pub const GIZMO_AXIS_HIT: f32 = 14.0;
+    pub const GIZMO_AXIS_COLOUR: [[u8; 3]; 3] =
+        [[0xdb, 0xe4, 0xea], [0xa8, 0xb7, 0xc2], [0x82, 0x97, 0xa5]];
+    pub const GIZMO_AXIS_PATTERN: [Option<(f32, f32)>; 3] =
+        [None, Some((5.0, 3.0)), Some((2.0, 3.0))];
+    pub const INSPECTOR_WIDTH: f32 = 210.0;
+    pub const INSPECTOR_PADDING: f32 = 12.0;
+    pub const INSPECTOR_INSET: f32 = 20.0;
+    pub const INSPECTOR_CLEARANCE: f32 = 12.0;
+    pub const INSPECTOR_MODE_HEIGHT: f32 = 28.0;
+    pub const INSPECTOR_UNDO_WIDTH: f32 = 44.0;
+    pub const INSPECTOR_SAVE_WIDTH: f32 = 48.0;
+    pub const ACTIVE_TEXT: [u8; 3] = [0x17, 0x1c, 0x20];
     pub const INFORMATION_MS: u64 = 4000;
 }

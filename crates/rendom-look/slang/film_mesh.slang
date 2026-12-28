@@ -39,6 +39,11 @@ Surface meshSurface(Hit hit)
     MeshMaterial own = mesh_materials[mesh_parts[skin.first_part + meshPartOf(hit.row, mesh_skin_here.x)].material];
     float3 rough = mesh_paint(own.roughs, uv);
     Surface s = plainSurface(own.colour * mesh_paint(own.colours, uv) * hit.colour, clamp(own.roughness * rough.g, 0.03, 1.0), hit.normal);
+    if (own.normals.levels != 0)
+    {
+        uint3 triangle = mesh_triangles[meshOf(hit.row).first_triangle + mesh_skin_here.x];
+        s.normal = meshMappedNormal(hit, triangle, uv, own);
+    }
     s.metal = saturate(own.metal * rough.b);
     s.glow = own.glow * mesh_paint(own.glows, uv);
     return s;
