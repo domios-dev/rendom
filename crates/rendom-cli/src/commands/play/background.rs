@@ -1,6 +1,6 @@
 use super::frame_store::{Location, Picture, THUMB_WIDTH, Thumbnail};
 use crate::commands::cache::disk::{Inventory, Kind as DiskKind};
-use crate::commands::cache::raster::{Pixels, Raster, for_view};
+use crate::commands::cache::raster::{Form, Pixels, Raster, for_view, showing_size};
 use crate::commands::cache::settings::{Settings, disk_for_scene};
 use crate::commands::cache::writer::Writer;
 use rendom_core::{Digest, Error, Failure, FilmTime};
@@ -63,19 +63,36 @@ impl Inputs {
 
 pub(super) enum Work {
     Thumbnail,
-    Keep,
-    Capture(Image),
-    Stage,
-    Load { raster: Option<Raster>, ahead: bool },
+    Keep {
+        showing_size: [u32; 2],
+    },
+    Capture {
+        image: Image,
+        showing_size: [u32; 2],
+    },
+    Stage {
+        form: Form,
+    },
+    RebuildShowing {
+        full: Option<Raster>,
+        showing_size: [u32; 2],
+    },
+    Load {
+        form: Form,
+        raster: Option<Raster>,
+        ahead: bool,
+        showing_size: [u32; 2],
+    },
 }
 
 impl Work {
     fn kind(&self) -> Kind {
         match self {
             Self::Thumbnail => Kind::Thumbnail,
-            Self::Keep => Kind::Keep,
-            Self::Capture(_) => Kind::Capture,
-            Self::Stage => Kind::Stage,
+            Self::Keep { .. } => Kind::Keep,
+            Self::Capture { .. } => Kind::Capture,
+            Self::Stage { .. } => Kind::Stage,
+            Self::RebuildShowing { .. } => Kind::RebuildShowing,
             Self::Load { ahead: true, .. } => Kind::Ahead,
             Self::Load { ahead: false, .. } => Kind::Upload,
         }
@@ -88,6 +105,7 @@ pub(super) enum Kind {
     Keep,
     Capture,
     Stage,
+    RebuildShowing,
     Ahead,
     Upload,
 }
@@ -95,13 +113,18 @@ pub(super) enum Kind {
 pub(super) enum Ready {
     Thumbnail(Thumbnail),
     Kept {
-        picture: Picture,
-        card: Option<Picture>,
+        full: Picture,
+        showing: Picture,
+        card_full: Option<Picture>,
+        card_showing: Option<Picture>,
         preview: Thumbnail,
     },
     Staged {
         picture: Picture,
         preview: Option<Thumbnail>,
+    },
+    RebuiltShowing {
+        picture: Picture,
     },
     Uploaded {
         picture: Picture,
@@ -185,7 +208,8 @@ impl Background {
                 let mut keep_renderer = None;
                 let mut render_keys = None;
                 let mut upload_staging: Option<Buffer> = None;
-                let mut readback_staging: Option<Buffer> = None;
+                let mut readback_full: Option<Buffer> = None;
+                let mut readback_showing: Option<Buffer> = None;
                 // The engine override can affect the packing shader outside the resume shader list.
                 let keys = if std::env::var_os("RENDOM_SHADERS").is_some() {
                     BTreeMap::new()
@@ -204,11 +228,8 @@ impl Background {
                     .and_then(|(disk, scene)| disk.inventory(*scene).ok())
                     .unwrap_or_default();
                 let final_ready = setup.quality_name == Quality::FILM;
-                let disk_kind = if final_ready {
-                    DiskKind::Final
-                } else {
-                    DiskKind::Quick
-                };
+                let full_disk_kind = DiskKind::full(final_ready);
+                let showing_disk_kind = DiskKind::showing(final_ready);
                 let writer = disk
                     .as_ref()
                     .and_then(|(disk, scene)| Writer::start(disk.clone(), *scene, memory_limit));
@@ -224,6 +245,13 @@ impl Background {
                 {
                     return;
                 }
+                let expected_full_pixels = if setup.quality.way == Way::Full
+                    && setup.quality.file == rendom_render::FileFormat::Png16Small
+                {
+                    Pixels::Rgba16
+                } else {
+                    Pixels::Rgba8
+                };
                 loop {
                     if let Some(latest) = writer.as_ref().and_then(Writer::inventory) {
                         inventory = latest;
@@ -244,31 +272,53 @@ impl Background {
                         disk.as_ref()
                             .and_then(|(disk, scene)| disk.read(*scene, key, kind))
                     };
-                    let as_picture = |image| Picture {
-                        image,
-                        quality: setup.quality_name.clone(),
-                        final_ready,
+                    let quality_label = |form: Form| match form {
+                        Form::Full => setup.quality_name.clone(),
+                        // Never label a Showing form as bare Final.
+                        Form::Showing => format!("{} (showing)", setup.quality_name),
                     };
-                    let keep = |key, image: Image, readback_staging: &mut Option<Buffer>| {
-                        let raster = read_native(&gpu, &image, readback_staging)?;
-                        let preview = raster.preview(THUMB_WIDTH);
+                    let as_picture = |image, form| Picture {
+                        image,
+                        quality: quality_label(form),
+                        final_ready,
+                        form,
+                    };
+                    let keep = |key,
+                                full_image: Image,
+                                target_show: [u32; 2],
+                                rb_full: &mut Option<Buffer>,
+                                rb_show: &mut Option<Buffer>| {
+                        let target = showing_size(setup.quality.size, target_show);
+                        let (full_raster, showing_raster, showing_image) = read_full_and_showing(
+                            &gpu,
+                            &full_image,
+                            target,
+                            rb_full,
+                            rb_show,
+                        )?;
+                        let preview = showing_raster.preview(THUMB_WIDTH);
                         if let Some(writer) = &writer {
-                            writer.push(key, disk_kind, raster.clone(), preview.clone());
+                            writer.push(
+                                key,
+                                full_disk_kind,
+                                full_raster.clone(),
+                                showing_disk_kind,
+                                showing_raster.clone(),
+                                preview.clone(),
+                            );
                         }
                         let card = card_limit(&gpu);
+                        let card_showing = (showing_image.desc().bytes() <= card)
+                            .then(|| as_picture(Location::Card(showing_image), Form::Showing));
+                        let card_full = (full_image.desc().bytes() <= card)
+                            .then(|| as_picture(Location::Card(full_image), Form::Full));
                         Ok(Ready::Kept {
-                            picture: as_picture(Location::Memory(raster)),
-                            card: (image.desc().bytes() <= card)
-                                .then(|| as_picture(Location::Card(image))),
+                            full: as_picture(Location::Memory(full_raster), Form::Full),
+                            showing: as_picture(Location::Memory(showing_raster), Form::Showing),
+                            card_full,
+                            card_showing,
                             preview: thumbnail(request.frame, preview),
                         })
-                    };
-                    let expected_pixels = if setup.quality.way == Way::Full
-                        && setup.quality.file == rendom_render::FileFormat::Png16Small
-                    {
-                        Pixels::Rgba16
-                    } else {
-                        Pixels::Rgba8
                     };
                     let result = (|| {
                         if cancelled(&request.stop) {
@@ -298,7 +348,7 @@ impl Background {
                                 }
                                 Ok(Ready::Thumbnail(thumbnail(request.frame, preview)))
                             }
-                            Work::Keep => {
+                            Work::Keep { showing_size } => {
                                 let Some(key) = key else {
                                     return Ok(Ready::Miss);
                                 };
@@ -320,27 +370,43 @@ impl Background {
                                     &request.stop,
                                     setup.quality.way,
                                 )?;
-                                keep(key, image, &mut readback_staging)
+                                keep(key, image, showing_size, &mut readback_full, &mut readback_showing)
                             }
-                            Work::Capture(image) => {
+                            Work::Capture {
+                                image,
+                                showing_size,
+                            } => {
                                 let Some(key) = key.filter(|_| setup.foreground.is_some()) else {
                                     return Ok(Ready::Miss);
                                 };
-                                keep(key, image, &mut readback_staging)
+                                keep(key, image, showing_size, &mut readback_full, &mut readback_showing)
                             }
-                            Work::Stage => {
+                            Work::Stage { form } => {
                                 let Some(key) = key else {
                                     return Ok(Ready::Miss);
                                 };
-                                let Some(raster) = read(key, disk_kind) else {
-                                    inventory.remove(key, disk_kind);
+                                let dkind = match form {
+                                    Form::Full => full_disk_kind,
+                                    Form::Showing => showing_disk_kind,
+                                };
+                                let Some(raster) = read(key, dkind) else {
+                                    inventory.remove(key, dkind);
                                     let _ = update.send(Update::Disk(inventory.clone()));
                                     return Ok(Ready::Miss);
                                 };
-                                if raster.size != setup.quality.size
-                                    || raster.pixels != expected_pixels
-                                {
-                                    inventory.remove(key, disk_kind);
+                                let valid = match form {
+                                    Form::Full => {
+                                        raster.size == setup.quality.size
+                                            && raster.pixels == expected_full_pixels
+                                    }
+                                    Form::Showing => {
+                                        raster.pixels == Pixels::Rgba8
+                                            && raster.size[0] <= setup.quality.size[0]
+                                            && raster.size[1] <= setup.quality.size[1]
+                                    }
+                                };
+                                if !valid {
+                                    inventory.remove(key, dkind);
                                     let _ = update.send(Update::Disk(inventory.clone()));
                                     return Ok(Ready::Miss);
                                 }
@@ -349,32 +415,125 @@ impl Background {
                                     raster.preview(THUMB_WIDTH),
                                 ));
                                 Ok(Ready::Staged {
-                                    picture: as_picture(Location::Memory(raster)),
+                                    picture: as_picture(Location::Memory(raster), form),
                                     preview,
                                 })
                             }
-                            Work::Load { raster, .. } => {
+                            Work::RebuildShowing {
+                                full,
+                                showing_size: target_show,
+                            } => {
                                 let Some(key) = key else {
                                     return Ok(Ready::Miss);
                                 };
-                                let on_disk = raster.is_none();
-                                let Some(raster) = raster.or_else(|| read(key, disk_kind)) else {
-                                    inventory.remove(key, disk_kind);
-                                    let _ = update.send(Update::Disk(inventory.clone()));
+                                let Some(full_raster) =
+                                    full.or_else(|| read(key, full_disk_kind))
+                                else {
                                     return Ok(Ready::Miss);
                                 };
-                                if raster.size != setup.quality.size
-                                    || raster.pixels != expected_pixels
+                                if full_raster.size != setup.quality.size
+                                    || full_raster.pixels != expected_full_pixels
                                 {
-                                    inventory.remove(key, disk_kind);
-                                    let _ = update.send(Update::Disk(inventory.clone()));
                                     return Ok(Ready::Miss);
                                 }
-                                let image = upload(&gpu, &raster, &mut upload_staging)?;
+                                let target = showing_size(setup.quality.size, target_show);
+                                let full_img = upload(&gpu, &full_raster, &mut upload_staging)?;
+                                let (showing_raster, _) = make_showing(
+                                    &gpu,
+                                    &full_img,
+                                    target,
+                                    &mut readback_showing,
+                                )?;
+                                if let Some(writer) = &writer {
+                                    writer.showing(key, showing_disk_kind, showing_raster.clone());
+                                }
+                                Ok(Ready::RebuiltShowing {
+                                    picture: as_picture(
+                                        Location::Memory(showing_raster),
+                                        Form::Showing,
+                                    ),
+                                })
+                            }
+                            Work::Load {
+                                form,
+                                raster,
+                                showing_size: target_show,
+                                ..
+                            } => {
+                                let Some(key) = key else {
+                                    return Ok(Ready::Miss);
+                                };
+                                let dkind = match form {
+                                    Form::Full => full_disk_kind,
+                                    Form::Showing => showing_disk_kind,
+                                };
+                                let on_disk = raster.is_none();
+                                let loaded = raster.or_else(|| read(key, dkind));
+                                // If Showing is requested and only Full exists on disk (e.g. from
+                                // `rendom render final`), derive Showing on the GPU via the window's
+                                // exact blit path and persist it.
+                                let (actual_form, raster, image) = match loaded {
+                                    Some(raster) => {
+                                        let valid = match form {
+                                            Form::Full => {
+                                                raster.size == setup.quality.size
+                                                    && raster.pixels == expected_full_pixels
+                                            }
+                                            Form::Showing => {
+                                                raster.pixels == Pixels::Rgba8
+                                                    && raster.size[0] <= setup.quality.size[0]
+                                                    && raster.size[1] <= setup.quality.size[1]
+                                            }
+                                        };
+                                        if !valid {
+                                            inventory.remove(key, dkind);
+                                            let _ = update.send(Update::Disk(inventory.clone()));
+                                            return Ok(Ready::Miss);
+                                        }
+                                        let image = upload(&gpu, &raster, &mut upload_staging)?;
+                                        (form, raster, image)
+                                    }
+                                    None if form == Form::Showing => {
+                                        let Some(full_raster) = read(key, full_disk_kind) else {
+                                            inventory.remove(key, showing_disk_kind);
+                                            let _ = update.send(Update::Disk(inventory.clone()));
+                                            return Ok(Ready::Miss);
+                                        };
+                                        if full_raster.size != setup.quality.size
+                                            || full_raster.pixels != expected_full_pixels
+                                        {
+                                            inventory.remove(key, full_disk_kind);
+                                            let _ = update.send(Update::Disk(inventory.clone()));
+                                            return Ok(Ready::Miss);
+                                        }
+                                        let target = showing_size(setup.quality.size, target_show);
+                                        let full_img =
+                                            upload(&gpu, &full_raster, &mut upload_staging)?;
+                                        let (showing_raster, showing_img) = make_showing(
+                                            &gpu,
+                                            &full_img,
+                                            target,
+                                            &mut readback_showing,
+                                        )?;
+                                        if let Some(writer) = &writer {
+                                            writer.showing(
+                                                key,
+                                                showing_disk_kind,
+                                                showing_raster.clone(),
+                                            );
+                                        }
+                                        (Form::Showing, showing_raster, showing_img)
+                                    }
+                                    None => {
+                                        inventory.remove(key, dkind);
+                                        let _ = update.send(Update::Disk(inventory.clone()));
+                                        return Ok(Ready::Miss);
+                                    }
+                                };
                                 let preview = on_disk
                                     .then(|| thumbnail(request.frame, raster.preview(THUMB_WIDTH)));
                                 Ok(Ready::Uploaded {
-                                    picture: as_picture(Location::Card(image)),
+                                    picture: as_picture(Location::Card(image), actual_form),
                                     raster,
                                     preview,
                                 })
@@ -594,13 +753,53 @@ fn staging_buffer<'a>(
     Ok(slot.as_ref().expect("staging buffer"))
 }
 
-fn read_native(
+/// Derives the 8-bit Showing image on the card using the exact same linear blit as the window
+/// swapchain, returning both the host raster and the card image.
+fn make_showing(
     gpu: &Device,
-    image: &Image,
-    staging: &mut Option<Buffer>,
-) -> Result<Raster, Error> {
+    full: &Image,
+    target: [u32; 2],
+    rb_show: &mut Option<Buffer>,
+) -> Result<(Raster, Image), Error> {
     let card = rendom_render::error::of_card;
-    let desc = image.desc();
+    let desc = full.desc();
+    let showing_img = if desc.format == Format::Rgba8 && [desc.width, desc.height] == target {
+        full.clone()
+    } else {
+        gpu.image(
+            "kept showing picture",
+            ImageDesc::new(target[0], target[1], Format::Rgba8),
+        )
+        .map_err(card)?
+    };
+    let show_bytes = showing_img.desc().bytes();
+    let show_buf = staging_buffer(rb_show, gpu, "play showing pixels", show_bytes, Memory::Readback)?;
+    let mut commands = gpu.commands().map_err(card)?;
+    if desc.format != Format::Rgba8 || [desc.width, desc.height] != target {
+        commands.blit_image(full, &showing_img).map_err(card)?;
+    }
+    commands
+        .copy_image_to_buffer(&showing_img, show_buf)
+        .map_err(card)?;
+    let ticket = gpu.submit(commands).map_err(card)?;
+    gpu.wait(&ticket, "play showing pixels").map_err(card)?;
+    let bytes = show_buf.read().map_err(card)?;
+    let raster = Raster::new(target, Pixels::Rgba8, bytes[..show_bytes as usize].to_vec())
+        .map_err(crate::commands::cache::of_io)?;
+    Ok((raster, showing_img))
+}
+
+/// Reads back native Full pixels and derives the 8-bit Showing image on the card in a single
+/// GPU submission using the same hardware linear blit as the window swapchain.
+fn read_full_and_showing(
+    gpu: &Device,
+    full: &Image,
+    target: [u32; 2],
+    rb_full: &mut Option<Buffer>,
+    rb_show: &mut Option<Buffer>,
+) -> Result<(Raster, Raster, Image), Error> {
+    let card = rendom_render::error::of_card;
+    let desc = full.desc();
     let pixels = match desc.format {
         Format::Rgba8 => Pixels::Rgba8,
         Format::Rgba16Unorm => Pixels::Rgba16,
@@ -610,17 +809,53 @@ fn read_native(
             )));
         }
     };
-    let len = desc.bytes() as usize;
-    let buffer = staging_buffer(staging, gpu, "play kept pixels", desc.bytes(), Memory::Readback)?;
+    let same_as_showing = pixels == Pixels::Rgba8 && [desc.width, desc.height] == target;
+    let full_len = desc.bytes() as usize;
+    let full_buf = staging_buffer(rb_full, gpu, "play kept pixels", desc.bytes(), Memory::Readback)?;
     let mut commands = gpu.commands().map_err(card)?;
     commands
-        .copy_image_to_buffer(image, buffer)
+        .copy_image_to_buffer(full, full_buf)
+        .map_err(card)?;
+    if same_as_showing {
+        let ticket = gpu.submit(commands).map_err(card)?;
+        gpu.wait(&ticket, "play kept pixels").map_err(card)?;
+        let bytes = full_buf.read().map_err(card)?;
+        let raster = Raster::new([desc.width, desc.height], pixels, bytes[..full_len].to_vec())
+            .map_err(crate::commands::cache::of_io)?;
+        return Ok((raster.clone(), raster, full.clone()));
+    }
+    let showing_img = gpu
+        .image(
+            "kept showing picture",
+            ImageDesc::new(target[0], target[1], Format::Rgba8),
+        )
+        .map_err(card)?;
+    let show_len = showing_img.desc().bytes() as usize;
+    let show_buf = staging_buffer(
+        rb_show,
+        gpu,
+        "play showing pixels",
+        showing_img.desc().bytes(),
+        Memory::Readback,
+    )?;
+    commands.blit_image(full, &showing_img).map_err(card)?;
+    commands
+        .copy_image_to_buffer(&showing_img, show_buf)
         .map_err(card)?;
     let ticket = gpu.submit(commands).map_err(card)?;
-    gpu.wait(&ticket, "play kept pixels").map_err(card)?;
-    let bytes = buffer.read().map_err(card)?;
-    Raster::new([desc.width, desc.height], pixels, bytes[..len].to_vec())
-        .map_err(crate::commands::cache::of_io)
+    gpu.wait(&ticket, "play kept + showing pixels")
+        .map_err(card)?;
+    let full_bytes = full_buf.read().map_err(card)?;
+    let show_bytes = show_buf.read().map_err(card)?;
+    let full_raster = Raster::new(
+        [desc.width, desc.height],
+        pixels,
+        full_bytes[..full_len].to_vec(),
+    )
+    .map_err(crate::commands::cache::of_io)?;
+    let show_raster = Raster::new(target, Pixels::Rgba8, show_bytes[..show_len].to_vec())
+        .map_err(crate::commands::cache::of_io)?;
+    Ok((full_raster, show_raster, showing_img))
 }
 
 fn upload(gpu: &Device, raster: &Raster, staging: &mut Option<Buffer>) -> Result<Image, Error> {

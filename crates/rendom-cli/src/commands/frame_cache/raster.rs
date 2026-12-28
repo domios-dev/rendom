@@ -3,11 +3,48 @@ use rendom_gpu::Format;
 use std::io;
 use std::sync::Arc;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Whether a kept frame is the exact full-resolution picture or the 8-bit display-sized
+/// showing form used for playing and scrubbing.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Form {
+    Full,
+    Showing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Pixels {
     Rgba8,
     Rgba16,
     Rgb8,
+}
+
+/// Fitted 8-bit showing size for `full` inside a window picture area `viewport`,
+/// matching the swapchain's Fit aspect ratio and never upscaling past `full`.
+pub(crate) fn showing_size(full: [u32; 2], viewport: [u32; 2]) -> [u32; 2] {
+    let [fw, fh] = [full[0].max(1), full[1].max(1)];
+    let [vw, vh] = if viewport[0] == 0 || viewport[1] == 0 {
+        [fw.min(1920), fh.min(1080)]
+    } else {
+        viewport
+    };
+    let bw = vw.min(fw).max(1);
+    let bh = vh.min(fh).max(1);
+    if u64::from(fw) * u64::from(bh) >= u64::from(bw) * u64::from(fh) {
+        let h = ((u64::from(bw) * u64::from(fh) + u64::from(fw) / 2) / u64::from(fw))
+            .clamp(1, u64::from(bh)) as u32;
+        [bw, h]
+    } else {
+        let w = ((u64::from(bh) * u64::from(fw) + u64::from(fh) / 2) / u64::from(fh))
+            .clamp(1, u64::from(bw)) as u32;
+        [w, bh]
+    }
+}
+
+/// Returns true when the window grew enough that existing Showing frames should be
+/// regenerated from Full (at least 20% larger on either axis).
+pub(crate) fn showing_needs_rebuild(current: [u32; 2], desired: [u32; 2]) -> bool {
+    (desired[0] > current[0] && u64::from(desired[0]) * 100 >= u64::from(current[0]) * 120)
+        || (desired[1] > current[1] && u64::from(desired[1]) * 100 >= u64::from(current[1]) * 120)
 }
 
 impl Pixels {

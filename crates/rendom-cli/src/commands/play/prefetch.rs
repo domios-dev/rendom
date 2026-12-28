@@ -3,9 +3,10 @@ use super::background::{Background, Kind, Ready, Setup, Update, Work};
 use super::frame_store::{Hover, Location, Picture, Store};
 use super::range::Range;
 use super::timeline::Preview;
+use crate::commands::cache::raster::{Form, showing_needs_rebuild, showing_size};
 use rendom_core::{Error, Failure};
 use rendom_gpu::{Device, Image};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 const QUIET: Duration = Duration::from_millis(220);
@@ -26,8 +27,11 @@ pub(super) struct Prefetch {
     pub hover_ms: Vec<f64>,
     hover_reported: bool,
     warmed_failed: bool,
-    attempted: std::collections::BTreeSet<u32>,
-    staged_attempted: std::collections::BTreeSet<u32>,
+    showing_size: [u32; 2],
+    attempted: BTreeSet<u32>,
+    staged_showing_attempted: BTreeSet<u32>,
+    staged_full_attempted: BTreeSet<u32>,
+    rebuild_attempted: BTreeSet<u32>,
     pending_captures: VecDeque<(u32, Image)>,
 }
 
@@ -47,21 +51,41 @@ impl Prefetch {
             hover_ms: Vec::new(),
             hover_reported: false,
             warmed_failed: false,
-            attempted: Default::default(),
-            staged_attempted: Default::default(),
+            showing_size: [0, 0],
+            attempted: BTreeSet::new(),
+            staged_showing_attempted: BTreeSet::new(),
+            staged_full_attempted: BTreeSet::new(),
+            rebuild_attempted: BTreeSet::new(),
             pending_captures: VecDeque::new(),
         }
     }
 
     pub fn setup(&mut self, setup: Setup, keep_old: bool, now: Instant) {
         self.worker.take();
+        if self.showing_size == [0, 0] {
+            self.showing_size = showing_size(setup.quality.size, [0, 0]);
+        } else {
+            self.showing_size = showing_size(setup.quality.size, self.showing_size);
+        }
+        self.store.showing_target = self.showing_size;
         self.setup = Some(setup);
         self.store.invalidate(keep_old);
         self.next_work = now;
         self.warmed_failed = false;
         self.attempted.clear();
-        self.staged_attempted.clear();
+        self.staged_showing_attempted.clear();
+        self.staged_full_attempted.clear();
+        self.rebuild_attempted.clear();
         self.pending_captures.clear();
+    }
+
+    pub fn set_showing_size(&mut self, full_size: [u32; 2], viewport: [u32; 2]) {
+        let desired = showing_size(full_size, viewport);
+        if showing_needs_rebuild(self.showing_size, desired) {
+            self.rebuild_attempted.clear();
+        }
+        self.showing_size = desired;
+        self.store.showing_target = desired;
     }
 
     pub fn same_scene_setup_active(&self) -> bool {
@@ -73,7 +97,9 @@ impl Prefetch {
         self.setup = None;
         self.store.invalidate(true);
         self.quiet_since = now;
-        self.staged_attempted.clear();
+        self.staged_showing_attempted.clear();
+        self.staged_full_attempted.clear();
+        self.rebuild_attempted.clear();
         self.pending_captures.clear();
     }
 
@@ -81,10 +107,12 @@ impl Prefetch {
         self.quiet_since = now;
         if let Some(worker) = &self.worker
             && let Some((frame, kind)) = worker.current()
-            && matches!(kind, Kind::Keep | Kind::Thumbnail | Kind::Stage)
+            && matches!(
+                kind,
+                Kind::Keep | Kind::Thumbnail | Kind::Stage | Kind::RebuildShowing
+            )
             && (priority
-                || kind == Kind::Keep
-                || kind == Kind::Stage
+                || matches!(kind, Kind::Keep | Kind::Stage | Kind::RebuildShowing)
                 || self.hover.as_ref().is_none_or(|hover| hover.frame != frame))
         {
             worker.cancel();
@@ -108,7 +136,11 @@ impl Prefetch {
             self.hover_reported = false;
             if let Some(worker) = &self.worker
                 && worker.current().is_some_and(|(active, kind)| {
-                    active != frame && matches!(kind, Kind::Keep | Kind::Thumbnail)
+                    active != frame
+                        && matches!(
+                            kind,
+                            Kind::Keep | Kind::Thumbnail | Kind::Stage | Kind::RebuildShowing
+                        )
                 })
             {
                 worker.cancel();
@@ -145,9 +177,12 @@ impl Prefetch {
         self.enabled_since = now;
         if !enabled
             && let Some(worker) = &self.worker
-            && worker
-                .current()
-                .is_some_and(|(_, kind)| matches!(kind, Kind::Keep | Kind::Thumbnail | Kind::Stage))
+            && worker.current().is_some_and(|(_, kind)| {
+                matches!(
+                    kind,
+                    Kind::Keep | Kind::Thumbnail | Kind::Stage | Kind::RebuildShowing
+                )
+            })
         {
             worker.cancel();
         }
@@ -194,13 +229,22 @@ impl Prefetch {
                 (true, None)
             }
             Ok(Ready::Kept {
-                picture,
-                card,
+                full,
+                showing,
+                card_full,
+                card_showing,
                 preview,
             }) => {
-                self.store.insert_picture(revision, frame, picture, centre);
-                if let Some(card) = card {
-                    self.store.insert_picture(revision, frame, card, centre);
+                // Insert Showing first so even under tight memory it stays ahead of Full.
+                self.store.insert_picture(revision, frame, showing, centre);
+                self.store.insert_picture(revision, frame, full, centre);
+                if let Some(card_showing) = card_showing {
+                    self.store
+                        .insert_picture(revision, frame, card_showing, centre);
+                }
+                if let Some(card_full) = card_full {
+                    self.store
+                        .insert_picture(revision, frame, card_full, centre);
                 }
                 self.store.insert_thumb(revision, preview, centre);
                 (true, None)
@@ -210,6 +254,10 @@ impl Prefetch {
                 if let Some(preview) = preview {
                     self.store.insert_thumb(revision, preview, centre);
                 }
+                (true, None)
+            }
+            Ok(Ready::RebuiltShowing { picture }) => {
+                self.store.insert_picture(revision, frame, picture, centre);
                 (true, None)
             }
             Ok(Ready::Uploaded {
@@ -224,6 +272,7 @@ impl Prefetch {
                         image: Location::Memory(raster),
                         quality: picture.quality.clone(),
                         final_ready: picture.final_ready,
+                        form: picture.form,
                     },
                     centre,
                 );
@@ -238,6 +287,7 @@ impl Prefetch {
                             image: Location::Card(image.clone()),
                             quality: picture.quality.clone(),
                             final_ready: picture.final_ready,
+                            form: picture.form,
                         },
                         centre,
                     );
@@ -261,7 +311,11 @@ impl Prefetch {
                     self.attempted.remove(&frame);
                 }
                 if done.kind == Kind::Stage {
-                    self.staged_attempted.remove(&frame);
+                    self.staged_showing_attempted.remove(&frame);
+                    self.staged_full_attempted.remove(&frame);
+                }
+                if done.kind == Kind::RebuildShowing {
+                    self.rebuild_attempted.remove(&frame);
                 }
                 (changed, None)
             }
@@ -276,6 +330,7 @@ impl Prefetch {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn warm(
         &mut self,
         gpu: &Device,
@@ -285,6 +340,7 @@ impl Prefetch {
         centre: u32,
         now: Instant,
         paused: bool,
+        pixels: bool,
         foreground_clear: bool,
     ) {
         let Some(setup) = self.setup.as_ref() else {
@@ -305,7 +361,7 @@ impl Prefetch {
 
         let playback_range = loop_range.unwrap_or((span.start_frame, span.end_frame - 1));
         self.store.play_range = (!paused).then_some(playback_range);
-        let frame_bytes = u64::from(setup.quality.size[0])
+        let full_bytes = u64::from(setup.quality.size[0])
             * u64::from(setup.quality.size[1])
             * if setup.quality.way == rendom_render::Way::Full
                 && setup.quality.file == rendom_render::FileFormat::Png16Small
@@ -314,28 +370,40 @@ impl Prefetch {
             } else {
                 4
             };
+        let show_target = showing_size(setup.quality.size, self.showing_size);
+        let showing_bytes = u64::from(show_target[0]) * u64::from(show_target[1]) * 4;
+        let ahead_form = if pixels { Form::Full } else { Form::Showing };
+        let ahead_bytes = match ahead_form {
+            Form::Full => full_bytes,
+            Form::Showing => showing_bytes,
+        };
 
-        // Get the next display images ahead of the clock. A short forward window keeps
-        // staging and device allocations bounded, with wrapping at the active loop.
+        // Get the next display images ahead of the clock. Showing forms are ~8 MB at 1080p
+        // so the card holds a generous forward window without pushing the scene out.
         if self.store.enabled && self.store.card_limit > 0 {
             let (first, last) = playback_range;
             let count = u64::from(last - first) + 1;
             let position = u64::from(centre.clamp(first, last) - first);
-            let ahead = (self.store.card_limit / frame_bytes.max(1))
+            let ahead = (self.store.card_limit / ahead_bytes.max(1))
                 .saturating_sub(1)
-                .min(if paused { 2 } else { 6 });
+                .min(if paused { 2 } else { 8 });
             for step in 1..=count.saturating_sub(1).min(ahead) {
                 let frame = first + ((position + step) % count) as u32;
-                if self.store.has_card(frame) {
+                if self.store.has_card_form(frame, ahead_form) {
                     continue;
                 }
-                let raster = self.store.raster(frame);
-                if raster.is_some() || self.store.has_disk(frame) {
+                let raster = self.store.raster_form(frame, ahead_form);
+                let available = raster.is_some()
+                    || self.store.has_disk_form(frame, ahead_form)
+                    || (ahead_form == Form::Showing && self.store.has_disk_form(frame, Form::Full));
+                if available {
                     worker.try_start(
                         frame,
                         Work::Load {
+                            form: ahead_form,
                             raster,
                             ahead: true,
+                            showing_size: show_target,
                         },
                     );
                     return;
@@ -350,14 +418,40 @@ impl Prefetch {
                     break;
                 }
                 let (_, image) = self.pending_captures.pop_front().expect("queued capture");
-                if self.store.raster(frame).is_some() && self.store.has_disk(frame) {
+                if self.store.raster_form(frame, Form::Showing).is_some()
+                    && self.store.has_disk_form(frame, Form::Showing)
+                    && self.store.has_disk_form(frame, Form::Full)
+                {
                     continue;
                 }
-                if worker.try_start(frame, Work::Capture(image)) {
+                if worker.try_start(
+                    frame,
+                    Work::Capture {
+                        image,
+                        showing_size: show_target,
+                    },
+                ) {
                     return;
                 }
                 break;
             }
+        }
+        // Background cold-start staging of Showing forms from disk (playhead first) runs
+        // even while paused or once the playhead read-ahead window is full.
+        if self.store.enabled
+            && !paused
+            && self.store.memory_room_for_showing(showing_bytes)
+            && let Some(frame) = self.store.disk_warm_candidate(
+                span,
+                loop_range,
+                centre,
+                Form::Showing,
+                &self.staged_showing_attempted,
+            )
+            && worker.try_start(frame, Work::Stage { form: Form::Showing })
+        {
+            self.staged_showing_attempted.insert(frame);
+            return;
         }
         if !paused || now < self.next_work || !foreground_clear {
             return;
@@ -376,17 +470,53 @@ impl Prefetch {
             return;
         }
         self.next_work = now + SCHEDULE;
-        if exact.is_none() && self.store.enabled && self.store.memory_room(frame_bytes) {
-            if let Some(frame) = self.store.disk_warm_candidate(
+        if exact.is_none() && self.store.enabled {
+            // 1. Stage all Showing forms from disk into RAM first (playhead first, ~1.9 GB total).
+            if self.store.memory_room_for_showing(showing_bytes)
+                && let Some(frame) = self.store.disk_warm_candidate(
+                    span,
+                    loop_range,
+                    centre,
+                    Form::Showing,
+                    &self.staged_showing_attempted,
+                )
+                && worker.try_start(frame, Work::Stage { form: Form::Showing })
+            {
+                self.staged_showing_attempted.insert(frame);
+                return;
+            }
+            // 2. If the window grew significantly, rebuild Showing forms from Full on the card.
+            if let Some(frame) = self.store.showing_rebuild_candidate(
                 span,
                 loop_range,
                 centre,
-                &self.staged_attempted,
+                &self.rebuild_attempted,
             ) {
-                if worker.try_start(frame, Work::Stage) {
-                    self.staged_attempted.insert(frame);
+                let full = self.store.raster_form(frame, Form::Full);
+                if worker.try_start(
+                    frame,
+                    Work::RebuildShowing {
+                        full,
+                        showing_size: show_target,
+                    },
+                ) {
+                    self.rebuild_attempted.insert(frame);
                     return;
                 }
+            }
+            // 3. Stage nearby Full forms from disk into remaining RAM headroom.
+            if self.store.memory_room(full_bytes)
+                && let Some(frame) = self.store.disk_warm_candidate(
+                    span,
+                    loop_range,
+                    centre,
+                    Form::Full,
+                    &self.staged_full_attempted,
+                )
+                && worker.try_start(frame, Work::Stage { form: Form::Full })
+            {
+                self.staged_full_attempted.insert(frame);
+                return;
             }
         }
         let coarse = exact.or_else(|| self.store.thumbnail_candidate(span, visible, centre, true));
@@ -413,10 +543,17 @@ impl Prefetch {
             None
         };
         let job = kept
-            .map(|frame| (frame, Work::Keep))
+            .map(|frame| {
+                (
+                    frame,
+                    Work::Keep {
+                        showing_size: show_target,
+                    },
+                )
+            })
             .or_else(|| thumb.map(|frame| (frame, Work::Thumbnail)));
         if let Some((frame, work)) = job {
-            self.thumb_turn = matches!(work, Work::Keep);
+            self.thumb_turn = matches!(work, Work::Keep { .. });
             if worker.try_start(frame, work) && self.thumb_turn {
                 self.attempted.insert(frame);
             }
@@ -442,15 +579,28 @@ impl Prefetch {
             return;
         }
         if self.store.key(frame).is_some()
-            && self.store.raster(frame).is_some()
-            && self.store.has_disk(frame)
+            && self.store.raster_form(frame, Form::Showing).is_some()
+            && self.store.has_disk_form(frame, Form::Showing)
+            && self.store.has_disk_form(frame, Form::Full)
         {
             return;
         }
+        let target = self
+            .setup
+            .as_ref()
+            .map_or(self.showing_size, |setup| {
+                showing_size(setup.quality.size, self.showing_size)
+            });
         if self.store.key(frame).is_some()
             && self.pending_captures.is_empty()
             && let Some(worker) = &mut self.worker
-            && worker.try_start(frame, Work::Capture(image.clone()))
+            && worker.try_start(
+                frame,
+                Work::Capture {
+                    image: image.clone(),
+                    showing_size: target,
+                },
+            )
         {
             return;
         }
@@ -470,23 +620,40 @@ impl Prefetch {
             })
     }
 
+    #[allow(dead_code)]
     pub fn upload(&mut self, frame: u32) -> bool {
+        self.upload_form(frame, true)
+    }
+
+    pub fn upload_form(&mut self, frame: u32, need_full: bool) -> bool {
         if !self.store.enabled {
             return false;
         }
         if self.uploading(frame) {
             return true;
         }
-        let raster = self.store.raster(frame);
-        if raster.is_none() && !self.store.has_disk(frame) {
+        let form = if need_full { Form::Full } else { Form::Showing };
+        let raster = self.store.raster_form(frame, form);
+        let available = raster.is_some()
+            || self.store.has_disk_form(frame, form)
+            || (form == Form::Showing && self.store.has_disk_form(frame, Form::Full));
+        if !available {
             return false;
         }
+        let target = self
+            .setup
+            .as_ref()
+            .map_or(self.showing_size, |setup| {
+                showing_size(setup.quality.size, self.showing_size)
+            });
         self.worker.as_mut().is_some_and(|worker| {
             worker.try_start(
                 frame,
                 Work::Load {
+                    form,
                     raster,
                     ahead: false,
+                    showing_size: target,
                 },
             )
         })

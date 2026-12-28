@@ -8,7 +8,15 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
 enum Job {
-    Native(Digest, Kind, Raster, Raster),
+    Native {
+        key: Digest,
+        full_kind: Kind,
+        full: Raster,
+        showing_kind: Kind,
+        showing: Raster,
+        preview: Raster,
+    },
+    Showing(Digest, Kind, Raster),
     Film(Digest, [u32; 2], Vec<u16>),
     Preview(Digest, Raster),
     Close,
@@ -90,9 +98,23 @@ impl Writer {
                 while let Ok(Queued { bytes, job }) = jobs.recv() {
                     match job {
                         Job::Close => break,
-                        Job::Native(key, kind, picture, preview) => {
-                            let _ = disk.write(scene, key, kind, &picture);
+                        Job::Native {
+                            key,
+                            full_kind,
+                            full,
+                            showing_kind,
+                            showing,
+                            preview,
+                        } => {
+                            // Persist the compact showing form and tiny preview first so the
+                            // whole shot stays fast after reopen, then keep full forms while
+                            // the disk budget lasts.
+                            let _ = disk.write(scene, key, showing_kind, &showing);
                             let _ = disk.write(scene, key, Kind::Preview, &preview);
+                            let _ = disk.write(scene, key, full_kind, &full);
+                        }
+                        Job::Showing(key, showing_kind, showing) => {
+                            let _ = disk.write(scene, key, showing_kind, &showing);
                         }
                         Job::Preview(key, preview) => {
                             let _ = disk.write(scene, key, Kind::Preview, &preview);
@@ -141,10 +163,33 @@ impl Writer {
         self.send.as_ref().expect("open writer").clone()
     }
 
-    pub fn push(&self, key: Digest, kind: Kind, picture: Raster, preview: Raster) {
+    pub fn push(
+        &self,
+        key: Digest,
+        full_kind: Kind,
+        full: Raster,
+        showing_kind: Kind,
+        showing: Raster,
+        preview: Raster,
+    ) {
         if let Some(send) = &self.send {
-            let bytes = (picture.data.len() + preview.data.len()) as u64;
-            send.push(bytes, || Job::Native(key, kind, picture, preview));
+            let bytes = (full.data.len() + showing.data.len() + preview.data.len()) as u64;
+            send.push(bytes, || Job::Native {
+                key,
+                full_kind,
+                full,
+                showing_kind,
+                showing,
+                preview,
+            });
+        }
+    }
+
+    pub fn showing(&self, key: Digest, showing_kind: Kind, showing: Raster) {
+        if let Some(send) = &self.send {
+            send.push(showing.data.len() as u64, || {
+                Job::Showing(key, showing_kind, showing)
+            });
         }
     }
 

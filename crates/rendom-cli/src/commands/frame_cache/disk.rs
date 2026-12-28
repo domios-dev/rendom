@@ -14,18 +14,49 @@ pub const MIN_FREE: u64 = 40_000_000_000;
 pub const DEFAULT_DISK: u64 = 20_000_000_000;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+/// Eviction order on disk: lowest variants are evicted first.
+/// Full quick frames go first, then full final frames (while the 20 GB limit lasts),
+/// while showing forms of the whole shot and tiny previews stay kept.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Kind {
     Quick,
     Final,
+    ShowingQuick,
+    ShowingFinal,
     Preview,
 }
 
 impl Kind {
+    pub fn full(final_ready: bool) -> Self {
+        if final_ready {
+            Self::Final
+        } else {
+            Self::Quick
+        }
+    }
+
+    pub fn showing(final_ready: bool) -> Self {
+        if final_ready {
+            Self::ShowingFinal
+        } else {
+            Self::ShowingQuick
+        }
+    }
+
+    pub fn is_showing(self) -> bool {
+        matches!(self, Self::ShowingQuick | Self::ShowingFinal)
+    }
+
+    pub fn is_full(self) -> bool {
+        matches!(self, Self::Quick | Self::Final)
+    }
+
     fn extension(self) -> &'static str {
         match self {
             Self::Quick => "quick",
             Self::Final => rendom_render::Quality::FILM,
+            Self::ShowingQuick => "show",
+            Self::ShowingFinal => "showf",
             Self::Preview => "preview",
         }
     }
@@ -33,9 +64,19 @@ impl Kind {
     fn from_extension(name: &str) -> Option<Self> {
         match name {
             "quick" => Some(Self::Quick),
+            "show" => Some(Self::ShowingQuick),
+            "showf" => Some(Self::ShowingFinal),
             "preview" => Some(Self::Preview),
             other if other == rendom_render::Quality::FILM => Some(Self::Final),
             _ => None,
+        }
+    }
+
+    fn accepts_pixels(self, pixels: Pixels) -> bool {
+        match self {
+            Self::Preview => pixels == Pixels::Rgb8,
+            Self::ShowingQuick | Self::ShowingFinal => pixels == Pixels::Rgba8,
+            Self::Quick | Self::Final => matches!(pixels, Pixels::Rgba8 | Pixels::Rgba16),
         }
     }
 }
@@ -55,12 +96,39 @@ impl Inventory {
     }
 
     pub fn level(&self, preview: bool, limit: u64) -> Value {
-        let (frames, bytes) = self
-            .files
-            .iter()
-            .filter(|((_, kind), _)| (*kind == Kind::Preview) == preview)
-            .fold((0, 0), |(n, bytes), (_, len)| (n + 1, bytes + len));
-        json!({"frames": frames, "bytes": bytes, "limit_bytes": limit})
+        if preview {
+            let (frames, bytes) = self
+                .files
+                .iter()
+                .filter(|((_, kind), _)| *kind == Kind::Preview)
+                .fold((0u64, 0u64), |(n, bytes), (_, len)| (n + 1, bytes + len));
+            return json!({"frames": frames, "bytes": bytes, "limit_bytes": limit});
+        }
+        let mut full_frames = 0u64;
+        let mut full_bytes = 0u64;
+        let mut showing_frames = 0u64;
+        let mut showing_bytes = 0u64;
+        let mut unique = std::collections::BTreeSet::new();
+        for ((key, kind), len) in &self.files {
+            if kind.is_full() {
+                full_frames += 1;
+                full_bytes += len;
+                unique.insert(*key);
+            } else if kind.is_showing() {
+                showing_frames += 1;
+                showing_bytes += len;
+                unique.insert(*key);
+            }
+        }
+        json!({
+            "frames": unique.len(),
+            "bytes": full_bytes + showing_bytes,
+            "limit_bytes": limit,
+            "showing_frames": showing_frames,
+            "showing_bytes": showing_bytes,
+            "full_frames": full_frames,
+            "full_bytes": full_bytes,
+        })
     }
 }
 
@@ -152,9 +220,11 @@ impl Disk {
     ) -> io::Result<Value> {
         let _guard = if clear { Some(self.lock_wait()?) } else { None };
         let now = SystemTime::now();
-        let mut frames = 0;
-        let mut previews = 0;
-        let mut bytes = 0;
+        let mut frames = 0u64;
+        let mut showing_frames = 0u64;
+        let mut full_frames = 0u64;
+        let mut previews = 0u64;
+        let mut bytes = 0u64;
         for entry in self.entries(scene)? {
             if older.is_some_and(|age| now.duration_since(entry.modified).unwrap_or_default() < age)
             {
@@ -170,11 +240,17 @@ impl Disk {
                 previews += 1;
             } else {
                 frames += 1;
+                if entry.kind.is_showing() {
+                    showing_frames += 1;
+                } else {
+                    full_frames += 1;
+                }
             }
             bytes += entry.bytes;
         }
         Ok(json!({
-            "path": self.root, "frames": frames, "previews": previews, "bytes": bytes,
+            "path": self.root, "frames": frames, "full_frames": full_frames,
+            "showing_frames": showing_frames, "previews": previews, "bytes": bytes,
             "limit_bytes": self.limit, "minimum_free_bytes": MIN_FREE,
             "free_bytes": available_space_near(&self.root),
         }))
@@ -242,24 +318,36 @@ impl Disk {
         free_space: impl Fn(&Path) -> io::Result<u64>,
     ) -> io::Result<()> {
         let bytes = (HEADER_BYTES + raster.data.len()) as u64;
-        if bytes > self.limit || (kind == Kind::Preview) != (raster.pixels == Pixels::Rgb8) {
+        if bytes > self.limit || !kind.accepts_pixels(raster.pixels) {
             return Ok(());
         }
         let _guard = self.lock_wait()?;
         let path = self.file(scene, key, kind);
-        if path.exists() || free_space(&self.root)? < MIN_FREE + bytes {
+        let existing_bytes = fs::metadata(&path).ok().map(|meta| meta.len());
+        if let Some(old_len) = existing_bytes {
+            // Full frames and previews for a digest are immutable; showing forms are replaced
+            // when the window grows and requests a larger showing size.
+            if !kind.is_showing() || old_len >= bytes {
+                return Ok(());
+            }
+        }
+        let extra = bytes.saturating_sub(existing_bytes.unwrap_or(0));
+        if free_space(&self.root)? < MIN_FREE + bytes {
             return Ok(());
         }
         let mut entries = self.entries(None)?;
         let mut used: u64 = entries.iter().map(|entry| entry.bytes).sum();
         entries.sort_by_key(|entry| (entry.kind, entry.modified));
         for victim in entries {
-            if used <= self.limit - bytes {
+            if used <= self.limit - extra {
                 break;
             }
-            // Prefer keeping Final pictures and tiny previews over quick pictures,
-            // and never let a preview push out a Final frame.
-            if victim.kind > kind || (kind == Kind::Preview && victim.kind == Kind::Final) {
+            if victim.path == path {
+                continue;
+            }
+            // Prefer keeping showing forms and tiny previews over full forms, and
+            // never let a preview push out a full Final or showing frame.
+            if victim.kind > kind || (kind == Kind::Preview && victim.kind != Kind::Quick) {
                 return Ok(());
             }
             fs::remove_file(&victim.path)?;
@@ -362,9 +450,7 @@ fn read_raster(mut file: File, key: Digest, kind: Kind) -> io::Result<Raster> {
         u32::from_le_bytes(header[45..49].try_into().unwrap()),
     ];
     let len = pixels.length(size).ok_or_else(invalid)?;
-    if (kind == Kind::Preview) != (pixels == Pixels::Rgb8)
-        || file.metadata()?.len() != (HEADER_BYTES + len) as u64
-    {
+    if !kind.accepts_pixels(pixels) || file.metadata()?.len() != (HEADER_BYTES + len) as u64 {
         return Err(invalid());
     }
     let mut data = Vec::with_capacity(len);
@@ -456,5 +542,48 @@ mod tests {
         assert_eq!(shown["bytes"], disk.limit);
         assert_eq!(disk.show(Some(scene), None, true).unwrap()["frames"], 2);
         assert_eq!(disk.show(Some(scene), None, false).unwrap()["bytes"], 0);
+    }
+
+    #[test]
+    fn cache_disk_keeps_showing_forms_over_full_and_replaces_when_window_grows() {
+        let root = tempfile::tempdir().unwrap();
+        let full = Raster::new([2, 2], Pixels::Rgba16, vec![7u8; 32]).unwrap();
+        let small_show = Raster::new([1, 1], Pixels::Rgba8, vec![1, 2, 3, 255]).unwrap();
+        let bigger_show = Raster::new([2, 1], Pixels::Rgba8, vec![1, 2, 3, 255, 4, 5, 6, 255]).unwrap();
+        let full_len = HEADER_BYTES as u64 + 32;
+        let small_len = HEADER_BYTES as u64 + 4;
+        let bigger_len = HEADER_BYTES as u64 + 8;
+        let disk = Disk {
+            root: root.path().to_path_buf(),
+            limit: full_len + bigger_len,
+        };
+        let scene = key(9);
+        // Write a Full Final frame and a Showing frame.
+        disk.write_with_space(scene, key(1), Kind::Final, &full, ample)
+            .unwrap();
+        disk.write_with_space(scene, key(1), Kind::ShowingFinal, &small_show, ample)
+            .unwrap();
+        // A second Full Final frame must NOT evict the Showing form!
+        disk.write_with_space(scene, key(2), Kind::Final, &full, ample)
+            .unwrap();
+        assert!(disk.read(scene, key(1), Kind::ShowingFinal).is_some());
+        assert_eq!(disk.read(scene, key(1), Kind::ShowingFinal).unwrap().size, [1, 1]);
+        assert!(disk.read(scene, key(1), Kind::Final).is_none());
+        assert!(disk.read(scene, key(2), Kind::Final).is_some());
+        // Growing the window replaces the smaller Showing form atomically.
+        disk.write_with_space(scene, key(1), Kind::ShowingFinal, &bigger_show, ample)
+            .unwrap();
+        assert_eq!(disk.read(scene, key(1), Kind::ShowingFinal).unwrap().size, [2, 1]);
+        // Adding a Showing form evicts Full forms when disk is tight.
+        let tight = Disk {
+            root: root.path().to_path_buf(),
+            limit: bigger_len + small_len,
+        };
+        tight
+            .write_with_space(scene, key(2), Kind::ShowingFinal, &small_show, ample)
+            .unwrap();
+        assert!(tight.read(scene, key(2), Kind::Final).is_none());
+        assert!(tight.read(scene, key(1), Kind::ShowingFinal).is_some());
+        assert!(tight.read(scene, key(2), Kind::ShowingFinal).is_some());
     }
 }

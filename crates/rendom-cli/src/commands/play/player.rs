@@ -12,6 +12,7 @@ use super::camera::{self, FreeCamera};
 use super::control::{self, Server};
 use super::frame_store::Location;
 use super::prefetch::Prefetch;
+use crate::commands::cache::raster::Form;
 
 use super::panels::Panels;
 use super::present::{Present, Presenter};
@@ -64,6 +65,7 @@ pub(super) struct Picture {
     draw_ms: f64,
     gpu_ms: f64,
     marker: Option<Marker>,
+    showing: bool,
 }
 
 #[derive(Clone)]
@@ -259,6 +261,7 @@ impl Worker {
                                                     draw_ms: now.elapsed().as_secs_f64() * 1e3,
                                                     gpu_ms: 0.0,
                                                     marker: marker.clone(),
+                                                    showing: false,
                                                 }))
                                                 .is_ok();
                                         }
@@ -396,6 +399,7 @@ fn finish(
         draw_ms: now.elapsed().as_secs_f64() * 1e3,
         gpu_ms: report.gpu_ms,
         marker: None,
+        showing: false,
     })
 }
 
@@ -681,13 +685,14 @@ fn cache_setup(scene: &SceneInfo, selection: &Selection, asked: &Asked) -> backg
     }
 }
 
-fn from_kept(image: Image, job: Job) -> Picture {
+fn from_kept(image: Image, job: Job, form: Form) -> Picture {
     Picture {
         image,
         job,
         draw_ms: 0.0,
         gpu_ms: 0.0,
         marker: None,
+        showing: form == Form::Showing,
     }
 }
 
@@ -936,6 +941,13 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         }
         let mut repaint = change.redraw || picture_changed;
         let layout = Layout::new(client, window::scale(&window));
+        prefetch.set_showing_size(
+            scene.quality.size,
+            [
+                client.0 as u32,
+                (client.1 as u32).saturating_sub(displayed.bottom_space).max(1),
+            ],
+        );
         if change.owner || change.seek {
             prefetch.activity(now, change.scrubbing || change.seek || !clock.is_paused());
         }
@@ -960,7 +972,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 wait.result = Some(result.and_then(|picture| {
                     wait.cached_quality = Some(picture.quality);
                     match picture.image {
-                        Location::Card(image) => Ok(from_kept(image, wait.job)),
+                        Location::Card(image) => Ok(from_kept(image, wait.job, picture.form)),
                         Location::Memory(_) => Err(stopped()),
                     }
                 }));
@@ -1549,6 +1561,14 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             let job = if seek && status.is_none() {
                 seek = false;
                 Some((picture_job(clock.current_frame(), None), None))
+            } else if ((clock.is_paused() && !scrubbing) || input.pixels())
+                && displayed.latest.showing
+                && displayed.latest.job.frame == clock.current_frame()
+                && candidate.is_none()
+                && status.is_none()
+            {
+                // Replace the playing/scrubbing Showing form with the exact Full form without a jump.
+                Some((picture_job(clock.current_frame(), None), None))
             } else if clock.is_paused() && candidate.is_none() && status.is_none() && clean {
                 Some((
                     picture_job(clock.current_frame(), Some(scene.final_samples)),
@@ -1597,22 +1617,25 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     && mark.is_none()
                     && prefetch.allows_samples(job.samples)
                     && (candidate.is_none() || prefetch.same_scene_setup_active());
+                let need_full =
+                    (clock.is_paused() && !scrubbing) || input.pixels() || job.samples.is_some();
                 let mut cached_quality = None;
                 let cached = if eligible {
                     prefetch
                         .store
-                        .picture(job.frame)
+                        .picture_for(job.frame, need_full)
                         .and_then(|picture| match &picture.image {
                             Location::Card(image) => {
                                 cached_quality = Some(picture.quality.clone());
-                                Some(Ok(from_kept(image.clone(), job)))
+                                Some(Ok(from_kept(image.clone(), job, picture.form)))
                             }
                             Location::Memory(_) => None,
                         })
                 } else {
                     None
                 };
-                let uploading = cached.is_none() && eligible && prefetch.upload(job.frame);
+                let uploading =
+                    cached.is_none() && eligible && prefetch.upload_form(job.frame, need_full);
                 if waiting_for_preview && cached.is_none() && !uploading {
                     seek |= scheduled.is_none();
                 } else {
@@ -1650,6 +1673,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             clock.current_frame(),
             now,
             clock.is_paused(),
+            input.pixels(),
             pending.is_none() && candidate.is_none() && status.is_none(),
         );
 
