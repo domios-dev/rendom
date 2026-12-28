@@ -321,6 +321,23 @@ float3 shade_part(int2 p, Part part, float3 way)
         ? lerp(col_shd, col_mid, q * 2.0)
         : lerp(col_mid, col_lit, (q - 0.5) * 2.0);
 
+    // 2-3 near tones along sunlit slopes (never one flat orange!) + cooler second sky-fill tone in shadows:
+    float lit_plane = smoothstep(0.55, 0.92, q) * (1.0 - dark_mat);
+    if (lit_plane > 0.01)
+    {
+        float slope_tone = gouache_step(saturate(0.50 + 0.44 * stroke_med + 0.35 * (mid_side - key_side)), 2.0, 0.14) - 0.5;
+        float3 lit_hi = lerp(col, saturate(col * 1.10 + pal_light_tint * 0.08), 0.72);
+        float3 lit_lo = lerp(col, col * 0.88, 0.72);
+        col = lerp(col, slope_tone >= 0.0 ? lerp(col, lit_hi, slope_tone * 2.0) : lerp(col, lit_lo, -slope_tone * 2.0), lit_plane * lerp(0.45, 1.0, brush_active));
+    }
+    float shd_plane = 1.0 - smoothstep(0.08, 0.42, q);
+    if (shd_plane > 0.01)
+    {
+        float cool_fill = gouache_step(saturate(0.32 + 0.36 * up_hemi + 0.36 * stroke_varied), 2.0, 0.15);
+        float3 shd_cool = lerp(col, lerp(col, pal_shadow_tint * max(bright_of(col) * 1.45, 0.24), 0.55), 0.65);
+        col = lerp(col, shd_cool, shd_plane * cool_fill * 0.52);
+    }
+
     // Foreground framing anchor ONLY deepens dark/shadowed framing silhouettes (never turns sunlit sand black!).
     float anchor_w = near_anchor * saturate(dark_mat + (1.0 - lit_macro) * 0.55) * (1.0 - 0.85 * (1.0 - dark_mat) * lit_macro);
     if (anchor_w > 0.001)
@@ -331,26 +348,34 @@ float3 shade_part(int2 p, Part part, float3 way)
 
     if (far_air > 0.001)
     {
+        float3 sky_low = filmValue3(LOOK_SKY_LOW);
         float far_lit = saturate((key_side - 0.12) * 1.45 + 0.14 * shadow_vis + 0.08 * up_hemi);
         float q_far = gouache_step(saturate(far_lit + dry_jitter * 0.75), 2.0, 0.034);
         q_far = saturate(q_far + q_mid_split * 0.15 * (1.0 - abs(2.0 * q_far - 1.0)));
 
+        // Dark neutral stone (`dark_mat` -> 1) shifts into the palette's cool aerial mass (`pal_air_shd`..`pal_air_lit`).
+        // Coloured/light surfaces (`dark_mat` -> 0, e.g. desert sand, snow) KEEP their own colour family:
+        // lighter, less saturated, veiled gently toward the sky's horizon colour rather than swapping hue!
         float3 indoor_shd = lerp(pal_dark_shd * 2.2, pal_shadow_tint * 0.52, 0.5);
         float3 indoor_lit = lerp(pal_shadow_tint * 0.95, pal_light_tint * 0.76, 0.5);
         float3 air_shd = lerp(indoor_shd, pal_air_shd, outdoor_air);
         float3 air_mid = lerp(lerp(indoor_shd, indoor_lit, 0.5), pal_air_mid, outdoor_air);
         float3 air_lit = lerp(indoor_lit, pal_air_lit, outdoor_air);
-
-        float3 far_col = q_far < 0.5
+        float3 dark_far_col = q_far < 0.5
             ? lerp(air_shd, air_mid, q_far * 2.0)
             : lerp(air_mid, air_lit, (q_far - 0.5) * 2.0);
-        far_col = lerp(far_col, lerp(far_col, mat_lit, 0.42), (1.0 - dark_mat) * q_far * 0.65);
 
-        float air_strength = lerp(0.24, 0.94, outdoor_air) * far_air;
+        float col_luma = bright_of(col);
+        float3 desat = lerp(col, float3(col_luma), 0.38);
+        float3 own_far_col = lerp(desat * 0.86 + sky_low * 0.14, sky_low, 0.42 * outdoor_air);
+
+        float3 far_col = lerp(own_far_col, dark_far_col, dark_mat);
+        float air_strength = lerp(0.24, lerp(0.74, 0.94, dark_mat), outdoor_air) * far_air;
         col = lerp(col, far_col, air_strength);
 
-        float horizon_veil = smoothstep(3.4, 5.2, d_rel) * outdoor_air * 0.46;
-        col = lerp(col, lerp(pal_air_lit, filmValue3(LOOK_SKY_LOW), 0.15), horizon_veil);
+        float horizon_veil = smoothstep(3.4, 5.2, d_rel) * outdoor_air * 0.42;
+        float3 horizon_col = lerp(sky_low, pal_air_lit, dark_mat * 0.75);
+        col = lerp(col, horizon_col, horizon_veil);
     }
 
     float brush_step = gouache_step(0.5 + 0.45 * stroke_varied, 2.0, 0.18) - 0.5;
