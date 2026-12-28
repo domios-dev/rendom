@@ -90,6 +90,8 @@ pub struct Group {
     pub mesh: bool,
     /// Is it a skinned mesh whose triangles deform over time?
     pub skinned: bool,
+    /// Does this object have explicit keyframes over time?
+    pub keyed: bool,
     /// Where its pieces are once they are simulated.
     pub stored: Option<Arc<dyn Stored>>,
     /// From this tick on they stand still, because their fall is not baked and nobody waits for it: in clay only.
@@ -99,7 +101,7 @@ pub struct Group {
 impl Group {
     /// Will its triangles become others after this tick?
     pub fn changes_after(&self, tick: Tick) -> bool {
-        self.hanging.is_some() || self.changes.last().is_some_and(|last| *last > tick)
+        self.hanging.is_some() || self.keyed || self.changes.last().is_some_and(|last| *last > tick)
     }
 }
 
@@ -146,7 +148,7 @@ impl World {
                             object: part.id(), table, graph: Graph::default(), first,
                             casts: object.casts && part.casts, copies: false, hanging: Some(object.id()),
                             changes: Vec::new(), mesh: matches!(part.build, rendom_scene::Build::Mesh { .. }),
-                            skinned: false, stored: None, still: None,
+                            skinned: false, keyed: false, stored: None, still: None,
                         });
                     }
                 }
@@ -170,6 +172,7 @@ impl World {
                     changes: scene.changes(object),
                     mesh: matches!(object.build, rendom_scene::Build::Mesh { .. }),
                     skinned: false,
+                    keyed: !object.keys.is_empty(),
                     stored: None,
                     still: None,
                 });

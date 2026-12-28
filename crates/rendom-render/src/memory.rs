@@ -409,6 +409,7 @@ mod tests {
                 changes: Vec::new(),
                 mesh: false,
                 skinned: false,
+                keyed: !object.keys.is_empty(),
                 copies: false,
                 hanging: None,
                 stored: None,
