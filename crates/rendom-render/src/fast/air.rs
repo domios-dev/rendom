@@ -315,7 +315,6 @@ impl FroxelAir {
         stage: &FastStage,
         raster: &RasterData,
         hits: BufferId,
-        rays: BufferId,
         sparams: &impl bytemuck::NoUninit,
     ) -> Result<FroxelOutputs, Error> {
         let packed = pack_volumes(scene, strikes, geometry, state, &self.assets)?;
@@ -625,7 +624,6 @@ impl FroxelAir {
                     .constants("fp", &params)
                     .read("stage", stage.stage)
                     .read("hits", hits)
-                    .read("rays", rays)
                     .read("volumes", volumes_buf)
                     .read("air_paths", paths_buf)
                     .read("air_outlines", outlines_buf)

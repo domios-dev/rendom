@@ -4,11 +4,11 @@
 // - Zero cross-frame temporal history: 100% deterministic (single frame == sequence frame).
 #include "cloud_common.slang"
 #include "fast_shadows.slang"
+#include "fast_gbuf.slang"
 
 ConstantBuffer<FroxelParams> fp;
 StructuredBuffer<LookStage> stage;
-StructuredBuffer<Hit> hits;
-StructuredBuffer<Ray> rays;
+StructuredBuffer<FastHit> hits;
 StructuredBuffer<AirVolumeGpu> volumes;
 StructuredBuffer<float4> air_paths;
 StructuredBuffer<float2> air_outlines;
@@ -29,7 +29,7 @@ void main(uint3 id : SV_DispatchThreadID)
     // Sample the step x step full-res tile conservatively (step=2 at 1080p, step=4 at 4K -> <= 3 ms at 4K!).
     uint tile_step = max(uint(round(fp.terrain_z_range.z)), 2u);
     uint2 base_px = min(id.xy * tile_step, frame.size - 1u);
-    uint far_at = index_of(base_px);
+    uint2 far_px = base_px;
     float max_far = max(stage[0].fog.far, 28000.0);
     float far_d = -1.0;
     [unroll]
@@ -43,11 +43,11 @@ void main(uint3 id : SV_DispatchThreadID)
             uint at = index_of(px);
             float d = hits[at].distance;
             float lim = d >= 0.0 ? min(d, max_far) : max_far;
-            if (lim > far_d) { far_d = lim; far_at = at; }
+            if (lim > far_d) { far_d = lim; far_px = px; }
         }
     }
 
-    Ray ray = rays[far_at];
+    Ray ray = fastCameraRay(far_px, float2(0.5, 0.5));
     LookStage st = stage[0];
     float cos_fwd = max(dot(ray.way, fp.cam_forward), 1e-4);
     float froxel_end_s = fp.z_far / cos_fwd;

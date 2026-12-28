@@ -1,6 +1,9 @@
 // Diagnostic views of the same primary and edge hits used by film shading.
 import hit;
 #include "shown.slang"
+#if RASTER_VIEW
+#include "fast/fast_gbuf.slang"
+#endif
 
 struct ViewParams
 {
@@ -17,14 +20,19 @@ struct ViewParams
 };
 ConstantBuffer<ViewParams> view_params;
 
+#if RASTER_VIEW
+StructuredBuffer<FastHit> hits;
+StructuredBuffer<FastShown> shown;
+StructuredBuffer<float> wire_coverage;
+StructuredBuffer<uint> ground_ids;
+StructuredBuffer<FastHit> edge_hits;
+StructuredBuffer<FastShown> edge_shown;
+StructuredBuffer<uint> msaa_meta;
+#else
 StructuredBuffer<Hit> hits;
 StructuredBuffer<Shown> shown;
 StructuredBuffer<float> wire_coverage;
 StructuredBuffer<uint> ground_ids;
-#if RASTER_VIEW
-StructuredBuffer<Hit> edge_hits;
-StructuredBuffer<Shown> edge_shown;
-StructuredBuffer<uint4> msaa_meta;
 #endif
 RWStructuredBuffer<float3> picture;
 RWStructuredBuffer<float3> colour;
@@ -50,7 +58,11 @@ float contact(Hit receiver, uint2 pixel)
     for (uint i = 0u; i < 8u; ++i)
     {
         int2 at = clamp(int2(pixel) + offsets[i], int2(0), int2(view_params.size) - 1);
+#if RASTER_VIEW
+        FastHit near = hits[uint(at.y) * view_params.size.x + uint(at.x)];
+#else
         Hit near = hits[uint(at.y) * view_params.size.x + uint(at.x)];
+#endif
         float3 delta = near.place - receiver.place;
         float reach = length(delta);
         if (near.distance < 0.0 || reach > radius) continue;
@@ -64,7 +76,7 @@ float contact(Hit receiver, uint2 pixel)
 float3 sample_view(uint index, bool edge, uint2 pixel)
 {
 #if RASTER_VIEW
-    Hit hit = edge ? edge_hits[index] : hits[index];
+    Hit hit = fastUnpackHitBasic(edge ? edge_hits[index] : hits[index]);
 #else
     Hit hit = hits[index];
 #endif
@@ -74,7 +86,7 @@ float3 sample_view(uint index, bool edge, uint2 pixel)
     if (view_params.view == VIEW_ALBEDO)
     {
 #if RASTER_VIEW
-        return max(edge ? edge_shown[index].surface.colour : shown[index].surface.colour, 0.0);
+        return max(fastUnpackShown(edge ? edge_shown[index] : shown[index]).surface.colour, 0.0);
 #else
         return max(shown[index].surface.colour, 0.0);
 #endif
@@ -89,7 +101,7 @@ float3 sample_view(uint index, bool edge, uint2 pixel)
     if (view_params.view == VIEW_NORMALS)
     {
 #if RASTER_VIEW
-        float3 n = edge ? edge_shown[index].surface.normal : shown[index].surface.normal;
+        float3 n = fastUnpackShown(edge ? edge_shown[index] : shown[index]).surface.normal;
 #else
         float3 n = shown[index].surface.normal;
 #endif
@@ -110,13 +122,15 @@ void main(uint3 id : SV_DispatchThreadID)
     uint at = id.y * view_params.size.x + id.x;
     float3 result = sample_view(at, false, id.xy);
 #if RASTER_VIEW
-    uint4 meta = msaa_meta[at];
-    uint count = meta.x >> 16u;
+    uint meta = msaa_meta[at];
+    uint count = fastMsaaUniqueCount(meta);
     if (count > 1u)
     {
-        result *= float(meta.x & 15u);
-        for (uint i = 1u; i < count; ++i)
-            result += sample_view(meta[i], true, id.xy) * float((meta.x >> (4u * i)) & 15u);
+        uint base = fastMsaaEdgeBase(meta);
+        result *= float(fastMsaaWt0(meta));
+        result += sample_view(base, true, id.xy) * float(fastMsaaWt1(meta));
+        if (count > 2u) result += sample_view(base + 1u, true, id.xy) * float(fastMsaaWt2(meta));
+        if (count > 3u) result += sample_view(base + 2u, true, id.xy) * float(fastMsaaWt3(meta));
         result *= 0.25;
     }
 #endif

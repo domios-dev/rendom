@@ -27,8 +27,8 @@ use crate::simple::mover;
 use crate::values::{COPY_ROWS, Values, buffer_name};
 use rayon::prelude::*;
 use rendom_core::math::Vec3;
-use rendom_core::{Digest, Error, PieceNow, PieceRest, Ray};
-use rendom_geometry::{HIT_BYTES, Now, RasterData};
+use rendom_core::{Digest, Error, PieceNow, PieceRest};
+use rendom_geometry::{Now, RasterData};
 use rendom_gpu::{
     BlendMode, ClearColor, CompareOp, Device, Format, GraphicsPipeline, GraphicsPipelineDesc,
     ImageDesc, Kernel,
@@ -46,11 +46,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const SHOWN_BYTES: u64 = 56;
+const FAST_HIT_BYTES: u64 = 32;
+const FAST_SHOWN_BYTES: u64 = 24;
+const MAX_SURFACE_SLOTS: usize = 64;
 const SHAFT_COLUMN_BYTES: u64 = 32;
 const BOUNCE_SAMPLE_BYTES: u64 = 28;
 const SOFT_SHADOW_SAMPLE_BYTES: u64 = 40;
-const EDGE_STRIDE: u32 = 512;
 const KIND_MESH: u32 = 1;
 const DEFAULT_MAX_PIXEL_ERROR: f32 = 0.5;
 const MESH_BUFFER_NAMES: [&str; 6] = [
@@ -137,6 +138,27 @@ struct ResolveParams {
     max_edges: u32,
     write_layers: u32,
     tiles_x: u32,
+    total_tiles: u32,
+    surface_count: u32,
+    _pad: [u32; 3],
+    surface_families: [[u32; 4]; 16],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+struct EdgeIndirectParams {
+    max_edges: u32,
+    surface_count: u32,
+    _pad: [u32; 2],
+    surface_families: [[u32; 4]; 16],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+struct SurfaceParams {
+    tile_offset: u32,
+    max_edges: u32,
+    plane_count: u32,
     _pad: u32,
 }
 
@@ -258,6 +280,9 @@ impl<'g, 'k> Bind<'g, 'k> {
     fn threads(self, size: [u32; 2]) {
         self.pass.threads([size[0], size[1], 1]);
     }
+    fn dispatch_indirect(self, indirect: BufferId, offset: u64) {
+        self.pass.dispatch_indirect(indirect, offset);
+    }
 }
 
 struct FastSurfacePass {
@@ -288,6 +313,7 @@ pub(crate) struct Fast<'a> {
     pipe_boxes: GraphicsPipeline,
     pipe_planes: GraphicsPipeline,
     resolve_hits: Kernel,
+    fast_indirect: Kernel,
     surfaces: Vec<FastSurfacePass>,
     shade: [Kernel; 2],
     shaft_grid: Option<[Kernel; 2]>,
@@ -301,6 +327,7 @@ pub(crate) struct Fast<'a> {
     foliage: Option<FastFoliage>,
     finish_u8: Kernel,
     has_skins: bool,
+    has_patterns: bool,
     has_lod_parts: bool,
     shaders: Vec<(String, Digest)>,
     costs: Vec<Cost>,
@@ -426,8 +453,10 @@ impl<'a> Fast<'a> {
             .with_copies(geometry.copies())
             .with_meshes(geometry.mesh_skins());
         let foliage = FastFoliage::new(gpu, &mut shaders, film, &world, geometry.loaded_meshes())?;
-        let last = rendom_look::styles::Last::new(look_film, &mut |sources| shaders.kernels_of(sources))?
-            .map(|last| last.with_copies(geometry.copies()));
+        let last = match rendom_look::styles::Last::new_fast(look_film, &mut |sources| shaders.kernels_of(sources))? {
+            Some(last) => Some(last.with_copies(geometry.copies()).with_gpu(gpu)?),
+            None => None,
+        };
         world.at_hand = Vec::new();
         let values = Values::new(gpu, film, &world, &look.piece_values())?;
         let points = FastPoints::new(&mut shaders, film)?;
@@ -535,16 +564,30 @@ impl<'a> Fast<'a> {
             (None, None)
         };
         let has_skins = has_meshes && asks_for_skins(scene);
+        let has_patterns = has_meshes && geometry.has_mesh_patterns();
         let has_lod_meshlets = geometry.has_lod_meshlets();
         let has_lod_parts = geometry.has_lod_parts();
 
         let resolve_src = resolve_source(&shaders, look.fast_copy_bits(), &geometry, has_skins);
+        let indirect_src = shaders.engine("fast/fast_indirect.slang");
 
         let surf_template = shaders
             .engine("fast/surface_fast.slang")
+            .define("PATTERNS", u32::from(has_patterns))
             .define("LOD_MESHLETS", u32::from(has_lod_meshlets))
             .define("LOD_PARTS", u32::from(has_lod_parts));
         let surf_specs = look.fast_surface_sources(surf_template)?;
+        if surf_specs.len() > MAX_SURFACE_SLOTS {
+            return Err(Error::new(
+                rendom_core::Failure::Refused,
+                "render.fast_surface_slots",
+                format!(
+                    "Fast supports at most {MAX_SURFACE_SLOTS} distinct material families per scene (got {})",
+                    surf_specs.len()
+                ),
+                "reduce distinct material families or use --quality draft",
+            ));
+        }
         let key_shafts = look.fast_key_shafts();
         let cold_columns = look.fast_cold_fog();
         let volumetric_air = rendom_look::uses_volumetric_air(scene);
@@ -568,8 +611,9 @@ impl<'a> Fast<'a> {
             .define("COMPOSITE", 0)
             .define("FINISH_U8", 1);
 
-        let mut batch: Vec<ShaderSource> = Vec::with_capacity(4 + surf_specs.len() * 2);
+        let mut batch: Vec<ShaderSource> = Vec::with_capacity(5 + surf_specs.len() * 2);
         batch.push(resolve_src);
+        batch.push(indirect_src);
         batch.push(shade_srcs[0].clone());
         batch.push(shade_srcs[1].clone());
         batch.push(finish_u8_src);
@@ -628,6 +672,7 @@ impl<'a> Fast<'a> {
         }
         let mut compiled = shaders.kernels_of(&batch)?.into_iter();
         let resolve_hits = compiled.next().expect("resolve_hits");
+        let fast_indirect = compiled.next().expect("fast_indirect");
         let shade = [
             compiled.next().expect("shade primary"),
             compiled.next().expect("shade edge"),
@@ -711,6 +756,7 @@ impl<'a> Fast<'a> {
             pipe_boxes,
             pipe_planes,
             resolve_hits,
+            fast_indirect,
             surfaces,
             shade,
             shaft_grid,
@@ -724,6 +770,7 @@ impl<'a> Fast<'a> {
             foliage,
             finish_u8,
             has_skins,
+            has_patterns,
             has_lod_parts,
             shaders: shaders.files(),
             costs,
@@ -871,19 +918,23 @@ impl<'a> Fast<'a> {
         passes: &mut Passes,
         stage: &FastStage,
         rest: BufferId,
+        now: BufferId,
+        planes: BufferId,
+        plane_count: u32,
         hits: BufferId,
-        rays: BufferId,
         skins: Option<BufferId>,
         mesh_buffers: &[(&'static str, BufferId)],
         lod_buffers: Option<(BufferId, BufferId, Option<BufferId>)>,
+        patterns: Option<[BufferId; 2]>,
         pieces: &[(String, BufferId)],
         shown: BufferId,
-        tile_masks: Option<BufferId>,
-        edge_counter: Option<BufferId>,
-        dispatch: [u32; 2],
+        total_tiles: u32,
+        max_edges: u32,
+        tile_lists: Option<(BufferId, BufferId, BufferId)>,
+        edge_args: Option<(BufferId, BufferId, BufferId)>,
     ) {
-        for surf in &self.surfaces {
-            let kernel = if edge_counter.is_some() {
+        for (slot, surf) in self.surfaces.iter().enumerate() {
+            let kernel = if edge_args.is_some() {
                 &surf.edge
             } else {
                 &surf.primary
@@ -892,12 +943,20 @@ impl<'a> Fast<'a> {
                 .film_index
                 .and_then(|i| stage.film.get(&i).copied())
                 .unwrap_or(stage.film_light);
+            let sparams = SurfaceParams {
+                tile_offset: (slot as u32) * total_tiles,
+                max_edges,
+                plane_count,
+                _pad: 0,
+            };
             let mut pass = Bind::new(passes, surf.pass, kernel)
                 .constants("frame", &stage.frame)
+                .constants("surf_params", &sparams)
                 .read("hits", hits)
-                .read("rays", rays)
                 .read("named", stage.named)
                 .read("rest", rest)
+                .read("now", now)
+                .read("planes", planes)
                 .read("copy_rest", stage.copies)
                 .read("shape_rows", stage.shape_rows)
                 .read("shape_faces", stage.shape_faces)
@@ -907,19 +966,25 @@ impl<'a> Fast<'a> {
                 .read("part_named", stage.part_named)
                 .read("mesh_looks", stage.mesh_looks)
                 .read("film_values", values);
-            if let Some(mask) = tile_masks {
-                pass = pass.read("tile_masks", mask);
+            if let Some((lists, msaa_meta, _)) = tile_lists {
+                pass = pass
+                    .read("tile_lists", lists)
+                    .read("msaa_meta", msaa_meta);
             }
-            if let Some(counter) = edge_counter {
-                pass = pass.read("edge_counter", counter);
+            if let Some((counter, edge_pixels, _)) = edge_args {
+                pass = pass
+                    .read("edge_counter", counter)
+                    .read("edge_pixels", edge_pixels);
             }
             if let Some(skins) = skins {
                 pass = pass.read("skins", skins);
                 for &(name, buf) in mesh_buffers {
                     pass = pass.read(name, buf);
                 }
-                for &(name, buf) in &stage.mesh_skin_buffers {
-                    pass = pass.read(name, buf);
+                if self.has_skins {
+                    for &(name, buf) in &stage.mesh_skin_buffers {
+                        pass = pass.read(name, buf);
+                    }
                 }
                 if let Some((lod_tris, lod_first_tri, lod_parts)) = lod_buffers {
                     pass = pass
@@ -928,6 +993,11 @@ impl<'a> Fast<'a> {
                     if let Some(parts) = lod_parts {
                         pass = pass.read("lod_meshlet_parts", parts);
                     }
+                }
+                if let Some(p) = patterns {
+                    pass = pass
+                        .read("mesh_pattern_first", p[0])
+                        .read("mesh_patterns", p[1]);
                 }
             }
             for (i, name) in ["plains", "stones", "waters", "panes", "metals"]
@@ -942,12 +1012,16 @@ impl<'a> Fast<'a> {
                     pass = pass.read(name, *buf);
                 }
             }
-            if surf.is_plain {
+            let pass = if surf.is_plain {
                 pass.write("shown", shown)
             } else {
                 pass.update("shown", shown)
+            };
+            if let Some((_, _, tile_indirect)) = tile_lists {
+                pass.dispatch_indirect(tile_indirect, (slot as u64) * 12);
+            } else if let Some((_, _, edge_indirect)) = edge_args {
+                pass.dispatch_indirect(edge_indirect, ((slot + 1) as u64) * 12);
             }
-            .threads(dispatch);
         }
     }
 
@@ -1588,7 +1662,7 @@ impl<'a> Fast<'a> {
         }
         rp.finish();
 
-        // 2. Resolve 4x MSAA visibility into 1x Hits/Rays + compact edge list + 8x8 tile family bitmasks.
+        // 2. Resolve 4x MSAA visibility into packed 32 B FastHit + compact edge list + indirect tile lists.
         let out_mode = self.pack_out.mode();
         let use_u8 = match out_mode {
             PictureOut::GpuImage => false,
@@ -1603,24 +1677,31 @@ impl<'a> Fast<'a> {
         let write_layers = (out_mode == PictureOut::Default && (diagnostic || !use_u8)) || has_style;
         let tiles_x = size[0].div_ceil(8);
         let tiles_y = size[1].div_ceil(8);
+        let total_tiles = tiles_x * tiles_y;
         let max_edges = ((pixels as u32) / 8).max(8192).next_multiple_of(4096);
-        let edge_rows = max_edges / EDGE_STRIDE;
+        let surf_count = self.surfaces.len();
+        let mut surface_families = [[0u32; 4]; 16];
+        for (slot, surf) in self.surfaces.iter().enumerate() {
+            surface_families[slot >> 2][slot & 3] = surf.family;
+        }
 
-        let hits = passes.temp_buffer("hits", HIT_BYTES * pixels);
-        let rays = passes.temp_buffer("rays", size_of::<Ray>() as u64 * pixels);
-        let msaa_meta = passes.temp_buffer("msaa meta", 16 * pixels);
-        let tile_masks = passes.temp_buffer("tile masks", 8 * u64::from(tiles_x * tiles_y));
-        let edge_hits = passes.temp_buffer("edge hits", HIT_BYTES * u64::from(max_edges));
-        let edge_rays = passes.temp_buffer("edge rays", size_of::<Ray>() as u64 * u64::from(max_edges));
+        let hits = passes.temp_buffer("hits", FAST_HIT_BYTES * pixels);
+        let msaa_meta = passes.temp_buffer("msaa meta", 4 * pixels);
+        let tile_lists = passes.temp_buffer(
+            "tile lists",
+            4 * u64::from(total_tiles) * surf_count.max(1) as u64,
+        );
+        let tile_indirect_init = vec![[0u32, 1u32, 1u32]; surf_count.max(1)];
+        let tile_indirect = passes.temp_buffer("tile indirect", 12 * surf_count.max(1) as u64);
+        passes.upload(tile_indirect, &tile_indirect_init);
+        let edge_hits = passes.temp_buffer("edge hits", FAST_HIT_BYTES * u64::from(max_edges));
         let edge_pixels = passes.temp_buffer("edge image pixels", 4 * u64::from(max_edges));
         let edge_counter = passes.temp_buffer("edge counter", 16);
         passes.fill(edge_counter, 0);
-        let skins = self
-            .has_skins
-            .then(|| passes.temp_buffer("skins", 8 * pixels));
-        let edge_skins = self
-            .has_skins
-            .then(|| passes.temp_buffer("edge skins", 8 * u64::from(max_edges)));
+        let edge_indirect = passes.temp_buffer("edge indirect", 12 * (1 + surf_count) as u64);
+        let need_skins = self.has_skins || self.has_patterns;
+        let skins = need_skins.then(|| passes.temp_buffer("skins", 8 * pixels));
+        let edge_skins = need_skins.then(|| passes.temp_buffer("edge skins", 8 * u64::from(max_edges)));
         let mesh_faces = raster.meshes.map(|_| {
             [
                 passes.temp_buffer("face normals", 4 * pixels),
@@ -1634,7 +1715,10 @@ impl<'a> Fast<'a> {
             max_edges,
             write_layers: u32::from(write_layers),
             tiles_x,
-            _pad: 0,
+            total_tiles,
+            surface_count: surf_count as u32,
+            _pad: [0; 3],
+            surface_families,
         };
         let resolve = if wire.is_some() {
             self.wire_resolve.as_ref().expect("wire view kernel initialized")
@@ -1651,11 +1735,10 @@ impl<'a> Fast<'a> {
             .read("planes", raster.planes)
             .read("named", stage.named)
             .write("hits", hits)
-            .write("rays", rays)
             .write("msaa_meta", msaa_meta)
-            .write("tile_masks", tile_masks)
+            .write("tile_lists", tile_lists)
+            .update("tile_indirect", tile_indirect)
             .write("edge_hits", edge_hits)
-            .write("edge_rays", edge_rays)
             .write("edge_pixels", edge_pixels)
             .update("edge_counter", edge_counter)
             .write("out_ids", ids)
@@ -1685,11 +1768,13 @@ impl<'a> Fast<'a> {
         }
         if let (Some(sk), Some(esk)) = (skins, edge_skins) {
             res = res
-                .read("part_named", stage.part_named)
                 .write("skins", sk)
                 .write("edge_skins", esk);
-            for &(name, buf) in &stage.mesh_skin_buffers {
-                res = res.read(name, buf);
+            if self.has_skins {
+                res = res.read("part_named", stage.part_named);
+                for &(name, buf) in &stage.mesh_skin_buffers {
+                    res = res.read(name, buf);
+                }
             }
         }
         if let Some(wire) = wire {
@@ -1697,23 +1782,43 @@ impl<'a> Fast<'a> {
         }
         res.threads(size);
 
-        // 3. Tile-masked primary surface passes + compact edge surface passes.
-        let mesh_buffers = self.geometry.meshes();
+        let eparams = EdgeIndirectParams {
+            max_edges,
+            surface_count: surf_count as u32,
+            _pad: [0; 2],
+            surface_families,
+        };
+        Bind::new(&mut passes, "fast indirect", &self.fast_indirect)
+            .constants("eparams", &eparams)
+            .read("edge_counter", edge_counter)
+            .write("edge_indirect", edge_indirect)
+            .threads([1, 1]);
+
+        // 3. Indirect tile-compacted primary surface passes + indirect edge surface passes.
+        let mut mesh_buffers = self.geometry.meshes();
+        if mesh_buffers.is_empty()
+            && let Some(m) = raster.meshes
+        {
+            mesh_buffers.extend(MESH_BUFFER_NAMES.into_iter().zip(m));
+        }
         let (shown, edge_shown) = if !diagnostic || self.view == View::Normals || self.albedo_view {
-            let shown = passes.temp_buffer("shown", SHOWN_BYTES * pixels);
-            let edge_shown = passes.temp_buffer("edge shown", SHOWN_BYTES * u64::from(max_edges));
+            let shown = passes.temp_buffer("shown", FAST_SHOWN_BYTES * pixels);
+            let edge_shown = passes.temp_buffer("edge shown", FAST_SHOWN_BYTES * u64::from(max_edges));
             if diagnostic {
                 passes.fill(shown, 0);
                 passes.fill(edge_shown, 0);
             }
             self.record_surfaces(
-                &mut passes, &stage, rest, hits, rays, skins, &mesh_buffers, lod_buffers,
-                &piece_values, shown, Some(tile_masks), None, size,
+                &mut passes, &stage, rest, raster.now, raster.planes, raster.plane_count,
+                hits, skins, &mesh_buffers, lod_buffers, raster.patterns,
+                &piece_values, shown, total_tiles, max_edges,
+                Some((tile_lists, msaa_meta, tile_indirect)), None,
             );
             self.record_surfaces(
-                &mut passes, &stage, rest, edge_hits, edge_rays, edge_skins, &mesh_buffers,
-                lod_buffers, &piece_values, edge_shown, None, Some(edge_counter),
-                [EDGE_STRIDE, edge_rows],
+                &mut passes, &stage, rest, raster.now, raster.planes, raster.plane_count,
+                edge_hits, edge_skins, &mesh_buffers, lod_buffers, raster.patterns,
+                &piece_values, edge_shown, total_tiles, max_edges,
+                None, Some((edge_counter, edge_pixels, edge_indirect)),
             );
             (shown, edge_shown)
         } else {
@@ -1836,7 +1941,6 @@ impl<'a> Fast<'a> {
                 .constants("sparams", &sparams_primary)
                 .fog_wind(stage.fog_wind)
                 .read("hits", hits)
-                .read("rays", rays)
                 .read("stage", stage.stage)
                 .read("rest", rest)
                 .read("copy_rest", stage.copies)
@@ -1874,7 +1978,6 @@ impl<'a> Fast<'a> {
                 .fog_wind(stage.fog_wind)
                 .read("stage", stage.stage)
                 .read("hits", hits)
-                .read("rays", rays)
                 .read("coarse_in", ground)
                 .write("cold_output", columns)
                 .threads(size);
@@ -2002,7 +2105,6 @@ impl<'a> Fast<'a> {
                 &stage,
                 &raster,
                 hits,
-                rays,
                 &sparams_primary,
             )?),
             None => None,
@@ -2012,21 +2114,19 @@ impl<'a> Fast<'a> {
         } else {
             &self.shade
         };
-        // Run edge shading first so primary shading fuses 4x MSAA composite + dust directly into Rgba16Float mean_image.
+        // Run edge shading first (indirectly) so primary shading fuses 4x MSAA composite + dust directly into Rgba16Float mean_image.
         let shade_passes = [
             (
                 1usize,
                 "fast shade edge",
                 edge_hits,
-                edge_rays,
                 edge_shown,
                 edge_skins,
-                [EDGE_STRIDE, edge_rows],
             ),
-            (0usize, "fast shade", hits, rays, shown, skins, size),
+            (0usize, "fast shade", hits, shown, skins),
         ];
         let primary_hits = hits;
-        for (i, name, hits, rays, shown, skins, threads) in shade_passes {
+        for (i, name, hits, shown, skins) in shade_passes {
             let params = FastShadeParams {
                 edge_mode: if i == 1 { 1 } else { u32::from(write_layers) },
                 ..sparams_primary
@@ -2038,8 +2138,8 @@ impl<'a> Fast<'a> {
                 .read("hits", hits)
                 .read("primary_hits", primary_hits)
                 .read("named", stage.named)
-                .read("rays", rays)
                 .read("shown", shown)
+                .read("now", raster.now)
                 .read("stage", stage.stage)
                 .read("shaft_columns", shaft_columns)
                 .read("cold_columns", cold_columns)
@@ -2094,7 +2194,11 @@ impl<'a> Fast<'a> {
             if let Some(froxel) = &froxel_out {
                 shade.pass = air::bind_froxel_read(shade.pass, shade.kernel, froxel);
             }
-            shade.threads(threads);
+            if i == 1 {
+                shade.dispatch_indirect(edge_indirect, 0);
+            } else {
+                shade.threads(size);
+            }
         }
 
         if let Some(ref foliage) = self.foliage {
@@ -2116,6 +2220,7 @@ impl<'a> Fast<'a> {
                 size,
                 hits,
                 shown,
+                raster.now,
                 stage.named,
                 stage.frame.objects,
                 linear,

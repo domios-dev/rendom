@@ -3,10 +3,12 @@
 // onto ground/terrain pixels (zero square texel blocks up close, soft penumbra everywhere).
 import hit;
 #include "foliage_common.slang"
+#define FAST_HIT_ONLY 1
+#include "fast_gbuf.slang"
 
 ConstantBuffer<FoliageCam> cam;
 ConstantBuffer<FoliageLight> light;
-StructuredBuffer<Hit> hits;
+StructuredBuffer<FastHit> hits;
 Texture2D<float4> foliage_color;
 Texture2D<float> foliage_depth;
 Texture2D<float> foliage_shadow;
@@ -38,8 +40,8 @@ void main(uint3 id : SV_DispatchThreadID)
     int2 px = int2(id.xy);
     uint at = id.y * cam.width + id.x;
 
-    Hit h = hits[at];
-    float scene_d = h.distance >= 0.0 ? dot(h.place - cam.eye, cam.forward) : 1e30;
+    FastHit fh = hits[at];
+    float scene_d = fh.distance >= 0.0 ? dot(fh.place - cam.eye, cam.forward) : 1e30;
     float fz = foliage_depth.Load(int3(px, 0));
     bool has_fol = fz > 1e-7;
     float fol_d = has_fol ? (cam.z_near / fz) : 1e30;
@@ -52,12 +54,13 @@ void main(uint3 id : SV_DispatchThreadID)
     }
 
     // Cast fine, soft-edged moving bent-forest shadows onto visible ground/rocks/terrain!
-    if (h.distance >= 0.0 && light.shadow_enabled > 0.5 && light.shadow_ground > 0.5)
+    if (fh.distance >= 0.0 && light.shadow_enabled > 0.5 && light.shadow_ground > 0.5)
     {
-        float nl = dot(h.normal, normalize(light.sun_dir));
+        float3 normal = fastUnpackOct16(fh.normal_oct);
+        float nl = dot(normal, normalize(light.sun_dir));
         if (nl > 0.02)
         {
-            float3 p = h.place + h.normal * (light.shadow_bias * 1.25);
+            float3 p = fh.place + normal * (light.shadow_bias * 1.25);
             float4 sc = projectSunShadow(p);
             float2 uv = sc.xy * 0.5 + 0.5;
             if (all(uv > 0.004) && all(uv < 0.996))

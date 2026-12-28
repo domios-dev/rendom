@@ -2,14 +2,29 @@
 // Evaluates exact material.film and engine looks (Plain, Stone, Water, Pane, Metal, Screen, Mesh)
 // while skipping 90%+ of empty 8x8 tiles via the per-tile family bitmask from resolve_hits.
 #include "named.slang"
+#include "fast_gbuf.slang"
 #if MESHES
 #include "mesh_skin.slang"
 StructuredBuffer<Named> part_named;
+#elif PATTERNS && FAMILY != 0 && FAMILY != 7
+#include "rest.slang"
+#include "mesh.slang"
+StructuredBuffer<uint2> skins;
+StructuredBuffer<uint3> mesh_triangles;
+#endif
+#if MESHES || (PATTERNS && FAMILY != 0 && FAMILY != 7)
+#if PATTERNS
+StructuredBuffer<uint> mesh_pattern_first;
+StructuredBuffer<float3> mesh_patterns;
+static const uint NO_PATTERNS = 0xffffffffu;
+#endif
 #if LOD_MESHLETS
 StructuredBuffer<uint3> lod_triangles;
 #if LOD_PARTS
 StructuredBuffer<uint> lod_meshlet_first_tri;
+#if MESHES
 StructuredBuffer<uint> lod_meshlet_parts;
+#endif
 #endif
 static const uint LOD_SKIN_BIT = 0x80000000u;
 
@@ -24,6 +39,7 @@ uint3 lodTriangleOf(uint raw)
 #endif
 }
 
+#if MESHES
 uint lodPartOf(uint raw)
 {
 #if LOD_PARTS
@@ -34,14 +50,126 @@ uint lodPartOf(uint raw)
 }
 #endif
 #endif
-StructuredBuffer<Hit> hits;
-StructuredBuffer<Ray> rays;
-RWStructuredBuffer<Shown> shown;
+#endif
+StructuredBuffer<FastHit> hits;
+RWStructuredBuffer<FastShown> shown;
+
+struct SurfaceParams
+{
+    uint tile_offset;
+    uint max_edges;
+    uint plane_count;
+    uint _pad;
+};
+ConstantBuffer<SurfaceParams> surf_params;
 
 #if EDGE_PASS
 StructuredBuffer<uint> edge_counter;
+StructuredBuffer<uint> edge_pixels;
 #else
-StructuredBuffer<uint2> tile_masks;
+StructuredBuffer<uint> tile_lists;
+StructuredBuffer<uint> msaa_meta;
+#endif
+
+#if FAMILY != 0 && FAMILY != 7
+#include "rest.slang"
+struct PlaneRest
+{
+    float3 middle;
+    uint object;
+    float4 turn;
+    float3 size;
+    uint seen;
+};
+StructuredBuffer<PieceNow> now;
+StructuredBuffer<PlaneRest> planes;
+
+float4 fastTurnAfter(float4 a, float4 b)
+{
+    return float4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
+}
+
+float3 fastPatternPoint(PieceRest r, PieceNow n, float3 place)
+{
+    float3 p = rotateBack(n.turn, place - pieceMiddle(r, n));
+    float3 grown = n.size / max(r.full_size, float3(1e-8));
+    return rotateBack(r.anchor_turn, p / max(grown, float3(1e-8)) - r.anchor_place);
+}
+
+#if PATTERNS
+bool fastMeshPatternFromTri(uint row, uint3 tri, float2 shares, out float3 pattern)
+{
+    uint first = mesh_pattern_first[mesh_of[storedRow(row)] - 1];
+    if (first == NO_PATTERNS) { pattern = float3(0.0); return false; }
+    uint3 corners = tri + first;
+    float3 share = float3(1.0 - shares.x - shares.y, shares);
+    float3 a = mesh_patterns[corners.x];
+    precise float3 value = a + share.y * (mesh_patterns[corners.y] - a)
+                            + share.z * (mesh_patterns[corners.z] - a);
+    pattern = value;
+    return true;
+}
+#endif
+
+Hit unpackFullHit(FastHit fh, uint at)
+{
+    Hit h = fastUnpackHitBasic(fh);
+    if (h.row != NO_PIECE)
+    {
+        PieceRest r = restOf(h.row);
+        PieceNow n = now[pieceRow(h.row)];
+        h.piece = r.id;
+        h.seed = r.seed;
+        h.pattern_offset = r.pattern_offset;
+#if COPY_BITS
+        if (isInCopy(h.row))
+        {
+            CopyRest k = copy_rest[pieceRow(h.row)];
+            PieceRest body = rest[storedRow(h.row)];
+            float4 m_turn = turnOf(n.turn, body.rest_turn);
+            h.turn = fastTurnAfter(m_turn, r.anchor_turn);
+            float3 m_grown = n.size / max(rest[pieceRow(h.row)].full_size, float3(1e-8));
+            float3 local_p = rotateBack(body.rest_turn, rotateBack(n.turn, leanBy(-k.lean, h.place - n.place)) / max(m_grown, float3(1e-8)) - body.rest_place * k.scale);
+            h.pattern_point = rotateBack(r.anchor_turn, local_p - r.anchor_place);
+        }
+        else
+#endif
+        {
+            h.turn = fastTurnAfter(n.turn, r.anchor_turn);
+            h.pattern_point = fastPatternPoint(r, n, h.place);
+        }
+#if PATTERNS
+        if (isMesh(h.row))
+        {
+            uint2 sk = skins[at];
+            float2 shares = float2(uint2(sk.y, sk.y >> 16u) & 0xffffu) / 65535.0;
+#if LOD_MESHLETS
+            uint3 tri = (sk.x & LOD_SKIN_BIT) != 0u ? lodTriangleOf(sk.x & ~LOD_SKIN_BIT) : mesh_triangles[meshOf(h.row).first_triangle + sk.x];
+#else
+            uint3 tri = mesh_triangles[meshOf(h.row).first_triangle + sk.x];
+#endif
+            float3 baked_pat;
+            if (fastMeshPatternFromTri(h.row, tri, shares, baked_pat))
+                h.pattern_point = baked_pat;
+        }
+#endif
+    }
+    else
+    {
+        for (uint pi = 0u; pi < surf_params.plane_count; ++pi)
+        {
+            PlaneRest p = planes[pi];
+            if (p.object == h.object)
+            {
+                h.turn = p.turn;
+                h.seed = p.object;
+                h.pattern_point = rotateBack(p.turn, h.place - p.middle);
+                break;
+            }
+        }
+    }
+    return h;
+}
 #endif
 
 #if FAMILY == 0
@@ -174,52 +302,63 @@ Surface meshSurfaceLod(Hit hit, uint2 skin_val, float3 view, float pixel)
 }
 #endif
 
-[shader("compute")] [numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID)
+#if EDGE_PASS
+[shader("compute")] [numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
 {
 #if FAMILY == 5
     uint want_family = film_pass.family;
 #else
     uint want_family = FAMILY_NUMBER;
 #endif
-    uint bit_idx = min(want_family, 63u);
-
-#if EDGE_PASS
-    if (id.x >= 512u) return;
-    uint at = id.y * 512u + id.x;
-    if (at >= edge_counter[0]) return;
-    uint word = bit_idx < 32u ? edge_counter[2] : edge_counter[3];
-    if ((word & (1u << (bit_idx & 31u))) == 0u) return;
+    uint at = id.x;
+    if (at >= min(edge_counter[0], surf_params.max_edges)) return;
 #else
-    if (any(id.xy >= frame.size)) return;
-    uint tiles_x = (frame.size.x + 7u) / 8u;
-    uint2 mask = tile_masks[gid.y * tiles_x + gid.x];
-    uint word = bit_idx < 32u ? mask.x : mask.y;
-    if ((word & (1u << (bit_idx & 31u))) == 0u) return;
-    uint at = id.y * frame.size.x + id.x;
+[shader("compute")] [numthreads(8, 8, 1)]
+void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
+{
+#if FAMILY == 5
+    uint want_family = film_pass.family;
+#else
+    uint want_family = FAMILY_NUMBER;
+#endif
+    uint tile_coord = tile_lists[surf_params.tile_offset + gid.x];
+    uint2 pixel_xy = uint2(tile_coord & 0xffffu, tile_coord >> 16u) * 8u + gtid.xy;
+    if (any(pixel_xy >= frame.size)) return;
+    uint at = pixel_xy.y * frame.size.x + pixel_xy.x;
 #endif
 
-    if (hits[at].distance < 0.0) return;
+    FastHit fh = hits[at];
+    if (fh.distance < 0.0) return;
     Named n;
 #if MESHES
-    if (!find(hits[at].object, n)) return;
+    if (!find(fh.object, n)) return;
     if (n.parts != 0)
     {
         uint sx = skins[at].x;
 #if LOD_MESHLETS
-        uint part = (sx & LOD_SKIN_BIT) != 0u ? lodPartOf(sx & ~LOD_SKIN_BIT) : meshPartOf(hits[at].row, sx);
+        uint part = (sx & LOD_SKIN_BIT) != 0u ? lodPartOf(sx & ~LOD_SKIN_BIT) : meshPartOf(fh.row, sx);
 #else
-        uint part = meshPartOf(hits[at].row, sx);
+        uint part = meshPartOf(fh.row, sx);
 #endif
         n = part_named[n.parts - 1 + part];
     }
     if (n.family != want_family) return;
 #else
-    if (!find(hits[at].object, n) || n.family != want_family) return;
+    if (!find(fh.object, n) || n.family != want_family) return;
 #endif
 
-    Hit h = hits[at];
-    Ray ray = rays[at];
+#if FAMILY != 0 && FAMILY != 7
+    Hit h = unpackFullHit(fh, at);
+#else
+    Hit h = fastUnpackHitBasic(fh);
+#endif
+#if EDGE_PASS
+    uint2 edge_px;
+    Ray ray = fastEdgeRay(edge_pixels[at], edge_px);
+#else
+    Ray ray = fastPrimaryRay(pixel_xy, msaa_meta[at]);
+#endif
     float path = abs(ray.travelled) + h.distance;
     float3 view = -ray.way;
     float flat_pixel = frame.pixel * path;
@@ -299,5 +438,5 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID)
 #endif
     s.surface.normal = face_eye(s.surface.normal, view);
     if (frame.unlit != 0u && (n.unlit != 0u || s.surface.roughness < A_MIRROR)) s.is_lamp |= RUNS;
-    shown[at] = s;
+    shown[at] = fastPackShown(s);
 }
