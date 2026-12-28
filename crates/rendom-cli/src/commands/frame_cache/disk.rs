@@ -25,7 +25,7 @@ impl Kind {
     fn extension(self) -> &'static str {
         match self {
             Self::Quick => "quick",
-            Self::Final => "final",
+            Self::Final => rendom_render::Quality::FILM,
             Self::Preview => "preview",
         }
     }
@@ -33,8 +33,8 @@ impl Kind {
     fn from_extension(name: &str) -> Option<Self> {
         match name {
             "quick" => Some(Self::Quick),
-            "final" => Some(Self::Final),
             "preview" => Some(Self::Preview),
+            other if other == rendom_render::Quality::FILM => Some(Self::Final),
             _ => None,
         }
     }
@@ -150,7 +150,7 @@ impl Disk {
         older: Option<Duration>,
         clear: bool,
     ) -> io::Result<Value> {
-        let _guard = if clear { Some(self.lock()?) } else { None };
+        let _guard = if clear { Some(self.lock_wait()?) } else { None };
         let now = SystemTime::now();
         let mut frames = 0;
         let mut previews = 0;
@@ -162,6 +162,9 @@ impl Disk {
             }
             if clear {
                 fs::remove_file(&entry.path)?;
+                if let Some(parent) = entry.path.parent() {
+                    let _ = fs::remove_dir(parent);
+                }
             }
             if entry.kind == Kind::Preview {
                 previews += 1;
@@ -173,19 +176,29 @@ impl Disk {
         Ok(json!({
             "path": self.root, "frames": frames, "previews": previews, "bytes": bytes,
             "limit_bytes": self.limit, "minimum_free_bytes": MIN_FREE,
-            "free_bytes": fs2::available_space(&self.root).ok(),
+            "free_bytes": available_space_near(&self.root),
         }))
     }
 
-    fn lock(&self) -> io::Result<File> {
+    fn lock_file(&self) -> io::Result<File> {
         fs::create_dir_all(&self.root)?;
-        let lock = OpenOptions::new()
+        OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(self.root.join("cache.lock"))?;
+            .open(self.root.join("cache.lock"))
+    }
+
+    fn lock(&self) -> io::Result<File> {
+        let lock = self.lock_file()?;
         lock.try_lock()
             .map_err(|error| io::Error::new(io::ErrorKind::WouldBlock, error))?;
+        Ok(lock)
+    }
+
+    fn lock_wait(&self) -> io::Result<File> {
+        let lock = self.lock_file()?;
+        lock.lock()?;
         Ok(lock)
     }
 
@@ -232,7 +245,7 @@ impl Disk {
         if bytes > self.limit || (kind == Kind::Preview) != (raster.pixels == Pixels::Rgb8) {
             return Ok(());
         }
-        let _guard = self.lock()?;
+        let _guard = self.lock_wait()?;
         let path = self.file(scene, key, kind);
         if path.exists() || free_space(&self.root)? < MIN_FREE + bytes {
             return Ok(());
@@ -244,8 +257,9 @@ impl Disk {
             if used <= self.limit - bytes {
                 break;
             }
-            // Prefer keeping Final pictures and tiny previews when adding a quick picture.
-            if victim.kind > kind {
+            // Prefer keeping Final pictures and tiny previews over quick pictures,
+            // and never let a preview push out a Final frame.
+            if victim.kind > kind || (kind == Kind::Preview && victim.kind == Kind::Final) {
                 return Ok(());
             }
             fs::remove_file(&victim.path)?;
@@ -291,6 +305,17 @@ impl Disk {
         }
         result
     }
+}
+
+fn available_space_near(path: &Path) -> Option<u64> {
+    let mut probe = Some(path);
+    while let Some(dir) = probe {
+        if dir.exists() {
+            return fs2::available_space(dir).ok();
+        }
+        probe = dir.parent();
+    }
+    None
 }
 
 fn children(path: &Path) -> io::Result<impl Iterator<Item = io::Result<fs::DirEntry>>> {

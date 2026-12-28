@@ -11,6 +11,7 @@ enum Job {
     Native(Digest, Kind, Raster, Raster),
     Film(Digest, [u32; 2], Vec<u16>),
     Preview(Digest, Raster),
+    Close,
 }
 
 struct Queued {
@@ -88,6 +89,7 @@ impl Writer {
             .spawn(move || {
                 while let Ok(Queued { bytes, job }) = jobs.recv() {
                     match job {
+                        Job::Close => break,
                         Job::Native(key, kind, picture, preview) => {
                             let _ = disk.write(scene, key, kind, &picture);
                             let _ = disk.write(scene, key, Kind::Preview, &preview);
@@ -157,7 +159,12 @@ impl Writer {
     }
 
     pub fn finish(mut self) {
-        self.send.take();
+        if let Some(send) = self.send.take() {
+            let _ = send.send.send(Queued {
+                bytes: 0,
+                job: Job::Close,
+            });
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

@@ -355,6 +355,27 @@ impl Store {
             })
     }
 
+    pub fn memory_room(&self, bytes: u64) -> bool {
+        bytes <= self.memory_limit && self.host_bytes.saturating_add(bytes) <= self.memory_limit
+    }
+
+    pub fn disk_warm_candidate(
+        &self,
+        span: &ShotSpan,
+        range: Option<(u32, u32)>,
+        centre: u32,
+        attempted: &std::collections::BTreeSet<u32>,
+    ) -> Option<u32> {
+        let skip = |frame| {
+            attempted.contains(&frame)
+                || !self.has_disk(frame)
+                || self.raster(frame).is_some()
+        };
+        range
+            .and_then(|(first, last)| nearest_missing(first, last, centre, skip))
+            .or_else(|| nearest_missing(span.start_frame, span.end_frame - 1, centre, skip))
+    }
+
     pub fn picture_candidate(
         &self,
         span: &ShotSpan,
@@ -450,6 +471,7 @@ impl Store {
     }
 
     pub fn trim_memory(&mut self, centre: u32) {
+        let play_range = self.play_range;
         while self.host_bytes > self.memory_limit {
             let key = self
                 .memory
@@ -458,7 +480,7 @@ impl Store {
                     (
                         self.keys.get(&resident.frame) != Some(*key),
                         !resident.picture.final_ready,
-                        resident.frame.abs_diff(centre),
+                        distance(resident.frame, centre, play_range),
                         u64::MAX - resident.touched,
                     )
                 })
@@ -642,7 +664,7 @@ mod tests {
                     .unwrap(),
                 ),
                 final_ready: true,
-                quality: "final".into(),
+                quality: rendom_render::Quality::FILM.into(),
             },
             300,
         );
@@ -669,5 +691,194 @@ mod tests {
         store.invalidate(true);
         store.activate(BTreeMap::from([(300, key)]), Inventory::default(), true);
         assert_eq!(&*store.raster(300).unwrap().data, &[1, 2, 3, 255]);
+    }
+
+    #[test]
+    #[ignore]
+    fn cache_bench_227_4k_levels() {
+        use crate::commands::cache::disk::Disk;
+        use crate::commands::cache::raster::Pixels;
+        use std::path::PathBuf;
+
+        const COUNT: u32 = 227;
+        const SIZE: [u32; 2] = [3840, 2160];
+        let bench_root = std::env::var_os("RENDOM_BENCH_CACHE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("B:/rendom-lane-results/cache/rust-levels-bench"));
+        let _ = std::fs::remove_dir_all(&bench_root);
+        std::fs::create_dir_all(&bench_root).unwrap();
+
+        let frame_bytes = Pixels::Rgba8.length(SIZE).unwrap();
+        let mut patterns = Vec::with_capacity(4);
+        for p in 0..4u8 {
+            let mut buf = vec![0u8; frame_bytes];
+            for (i, byte) in buf.iter_mut().enumerate() {
+                *byte = ((i as u32).wrapping_mul(31).wrapping_add(u32::from(p) * 53) & 0xFF) as u8;
+            }
+            patterns.push(buf);
+        }
+
+        let keys: BTreeMap<u32, Digest> = (0..COUNT)
+            .map(|f| (f, Digest::of(&f.to_le_bytes())))
+            .collect();
+        let mut store = Store::default();
+        store.memory_limit = (COUNT as u64 + 1) * frame_bytes as u64;
+        store.activate(keys.clone(), Inventory::default(), false);
+
+        let report = |name: &str, mut times_ms: Vec<f64>, total_s: f64, bytes: u64| {
+            times_ms.sort_by(f64::total_cmp);
+            let n = times_ms.len();
+            let med = times_ms[n / 2];
+            let p95 = times_ms[(n * 95 - 1) / 100];
+            println!(
+                "{name}: {n} frames, {bytes} bytes, {total_s:.3} s, {:.2} fps, median {med:.2} ms, p95 {p95:.2} ms",
+                n as f64 / total_s
+            );
+        };
+
+        // Level 2 (Memory): 227 independent 4K RGBA8 frames in.
+        let mut times = Vec::with_capacity(COUNT as usize);
+        let t0 = Instant::now();
+        for f in 0..COUNT {
+            let step = Instant::now();
+            let raster =
+                Raster::new(SIZE, Pixels::Rgba8, patterns[(f as usize) % 4].clone()).unwrap();
+            store.insert_picture(
+                store.revision,
+                f,
+                Picture {
+                    image: Location::Memory(raster),
+                    quality: rendom_render::Quality::FAST.into(),
+                    final_ready: false,
+                },
+                f,
+            );
+            times.push(step.elapsed().as_secs_f64() * 1000.0);
+        }
+        report(
+            "L2 Memory insert (Store)",
+            times,
+            t0.elapsed().as_secs_f64(),
+            store.host_bytes,
+        );
+        assert_eq!(store.host_bytes, COUNT as u64 * frame_bytes as u64);
+
+        // Level 2 (Memory): 227 frames out in order (lookup + host buffer copy as upload staging does).
+        let mut staging = vec![0u8; frame_bytes];
+        let mut times = Vec::with_capacity(COUNT as usize);
+        let t0 = Instant::now();
+        let mut read_bytes = 0u64;
+        for f in 0..COUNT {
+            let step = Instant::now();
+            let raster = store.raster(f).expect("resident in memory");
+            staging.copy_from_slice(&raster.data);
+            assert_eq!(staging[0], patterns[(f as usize) % 4][0]);
+            read_bytes += raster.data.len() as u64;
+            times.push(step.elapsed().as_secs_f64() * 1000.0);
+        }
+        report(
+            "L2 Memory ordered read (Store + staging copy)",
+            times,
+            t0.elapsed().as_secs_f64(),
+            read_bytes,
+        );
+
+        // Level 4 (Previews): 227 previews built and inserted into Store + Disk.
+        let disk = Disk {
+            root: bench_root.clone(),
+            limit: 20_000_000_000,
+        };
+        let scene = Digest::of(b"bench-scene-4k");
+        let mut preview_bytes = 0u64;
+        let mut times = Vec::with_capacity(COUNT as usize);
+        let t0 = Instant::now();
+        for f in 0..COUNT {
+            let step = Instant::now();
+            let raster = store.raster(f).unwrap();
+            let preview = raster.preview(THUMB_WIDTH);
+            preview_bytes += preview.data.len() as u64;
+            store.insert_thumb(
+                store.revision,
+                Thumbnail {
+                    frame: f,
+                    size: preview.size,
+                    rgb: preview.data.as_slice().into(),
+                },
+                f,
+            );
+            disk.write(scene, keys[&f], Kind::Preview, &preview)
+                .unwrap();
+            times.push(step.elapsed().as_secs_f64() * 1000.0);
+        }
+        report(
+            "L4 Previews build + memory + disk",
+            times,
+            t0.elapsed().as_secs_f64(),
+            preview_bytes,
+        );
+
+        let mut times = Vec::with_capacity(COUNT as usize);
+        let t0 = Instant::now();
+        let mut p_read = 0u64;
+        for f in 0..COUNT {
+            let step = Instant::now();
+            let preview = disk
+                .read(scene, keys[&f], Kind::Preview)
+                .expect("preview on disk");
+            p_read += preview.data.len() as u64;
+            times.push(step.elapsed().as_secs_f64() * 1000.0);
+        }
+        report(
+            "L4 Previews ordered disk read + CRC",
+            times,
+            t0.elapsed().as_secs_f64(),
+            p_read,
+        );
+
+        // Level 3 (Disk): 227 4K RGBA8 frames written atomically, then read in order with CRC verification.
+        let mut times = Vec::with_capacity(COUNT as usize);
+        let mut disk_bytes = 0u64;
+        let t0 = Instant::now();
+        for f in 0..COUNT {
+            let step = Instant::now();
+            let raster = store.raster(f).unwrap();
+            disk.write(scene, keys[&f], Kind::Quick, &raster).unwrap();
+            disk_bytes += raster.data.len() as u64 + 53;
+            times.push(step.elapsed().as_secs_f64() * 1000.0);
+        }
+        report(
+            "L3 Disk write (CRC32 + sync + rename)",
+            times,
+            t0.elapsed().as_secs_f64(),
+            disk_bytes,
+        );
+
+        // Drop memory copy so reads test cold/OS-buffered disk path into fresh Raster allocations.
+        drop(store);
+        let mut times = Vec::with_capacity(COUNT as usize);
+        let mut verify_bytes = 0u64;
+        let t0 = Instant::now();
+        for f in 0..COUNT {
+            let step = Instant::now();
+            let raster = disk
+                .read(scene, keys[&f], Kind::Quick)
+                .expect("frame on disk");
+            assert_eq!(raster.size, SIZE);
+            assert_eq!(raster.data[0], patterns[(f as usize) % 4][0]);
+            assert_eq!(
+                raster.data[frame_bytes - 1],
+                patterns[(f as usize) % 4][frame_bytes - 1]
+            );
+            verify_bytes += raster.data.len() as u64;
+            times.push(step.elapsed().as_secs_f64() * 1000.0);
+        }
+        report(
+            "L3 Disk ordered read + CRC32 + verify",
+            times,
+            t0.elapsed().as_secs_f64(),
+            verify_bytes,
+        );
+
+        let _ = std::fs::remove_dir_all(&bench_root);
     }
 }

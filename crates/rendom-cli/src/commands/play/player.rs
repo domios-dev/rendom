@@ -832,6 +832,15 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let mut timeline = Timeline::default();
     let mut prefetch = Prefetch::new(now);
     prefetch.setup(cache_setup(&scene, &selection, &asked), false, now);
+    if displayed.picture.job.camera.is_none()
+        && displayed.picture.draw_ms > 0.0
+        && prefetch.allows_samples(displayed.picture.job.samples)
+    {
+        prefetch.capture(
+            displayed.picture.job.frame,
+            displayed.picture.image.clone(),
+        );
+    }
     let mut cache_hits = 0u64;
     let mut native = Panels::default();
     let mut stats = Stats::default();
@@ -1439,7 +1448,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             if picture.job.camera.is_none()
                                 && picture.job.view == selection.view
                                 && !picture.job.moving
-                                && picture.job.samples.is_none()
+                                && prefetch.allows_samples(picture.job.samples)
                                 && picture.marker.is_none()
                                 && candidate.is_none()
                                 && picture.draw_ms > 0.0

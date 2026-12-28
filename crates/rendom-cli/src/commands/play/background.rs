@@ -4,7 +4,7 @@ use crate::commands::cache::raster::{Pixels, Raster, for_view};
 use crate::commands::cache::settings::{Settings, disk_for_scene};
 use crate::commands::cache::writer::Writer;
 use rendom_core::{Digest, Error, Failure, FilmTime};
-use rendom_gpu::{Device, Format, Image, ImageDesc};
+use rendom_gpu::{Buffer, Device, Format, Image, ImageDesc, Memory};
 use rendom_render::{Film, PictureOut, Quality, Renderer, View, Way};
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -65,6 +65,7 @@ pub(super) enum Work {
     Thumbnail,
     Keep,
     Capture(Image),
+    Stage,
     Load { raster: Option<Raster>, ahead: bool },
 }
 
@@ -74,6 +75,7 @@ impl Work {
             Self::Thumbnail => Kind::Thumbnail,
             Self::Keep => Kind::Keep,
             Self::Capture(_) => Kind::Capture,
+            Self::Stage => Kind::Stage,
             Self::Load { ahead: true, .. } => Kind::Ahead,
             Self::Load { ahead: false, .. } => Kind::Upload,
         }
@@ -85,6 +87,7 @@ pub(super) enum Kind {
     Thumbnail,
     Keep,
     Capture,
+    Stage,
     Ahead,
     Upload,
 }
@@ -95,6 +98,10 @@ pub(super) enum Ready {
         picture: Picture,
         card: Option<Picture>,
         preview: Thumbnail,
+    },
+    Staged {
+        picture: Picture,
+        preview: Option<Thumbnail>,
     },
     Uploaded {
         picture: Picture,
@@ -177,6 +184,8 @@ impl Background {
                 let mut thumb_renderer = None;
                 let mut keep_renderer = None;
                 let mut render_keys = None;
+                let mut upload_staging: Option<Buffer> = None;
+                let mut readback_staging: Option<Buffer> = None;
                 // The engine override can affect the packing shader outside the resume shader list.
                 let keys = if std::env::var_os("RENDOM_SHADERS").is_some() {
                     BTreeMap::new()
@@ -240,8 +249,8 @@ impl Background {
                         quality: setup.quality_name.clone(),
                         final_ready,
                     };
-                    let keep = |key, image: Image| {
-                        let raster = read_native(&gpu, &image)?;
+                    let keep = |key, image: Image, readback_staging: &mut Option<Buffer>| {
+                        let raster = read_native(&gpu, &image, readback_staging)?;
                         let preview = raster.preview(THUMB_WIDTH);
                         if let Some(writer) = &writer {
                             writer.push(key, disk_kind, raster.clone(), preview.clone());
@@ -253,6 +262,13 @@ impl Background {
                                 .then(|| as_picture(Location::Card(image))),
                             preview: thumbnail(request.frame, preview),
                         })
+                    };
+                    let expected_pixels = if setup.quality.way == Way::Full
+                        && setup.quality.file == rendom_render::FileFormat::Png16Small
+                    {
+                        Pixels::Rgba16
+                    } else {
+                        Pixels::Rgba8
                     };
                     let result = (|| {
                         if cancelled(&request.stop) {
@@ -304,13 +320,38 @@ impl Background {
                                     &request.stop,
                                     setup.quality.way,
                                 )?;
-                                keep(key, image)
+                                keep(key, image, &mut readback_staging)
                             }
                             Work::Capture(image) => {
                                 let Some(key) = key.filter(|_| setup.foreground.is_some()) else {
                                     return Ok(Ready::Miss);
                                 };
-                                keep(key, image)
+                                keep(key, image, &mut readback_staging)
+                            }
+                            Work::Stage => {
+                                let Some(key) = key else {
+                                    return Ok(Ready::Miss);
+                                };
+                                let Some(raster) = read(key, disk_kind) else {
+                                    inventory.remove(key, disk_kind);
+                                    let _ = update.send(Update::Disk(inventory.clone()));
+                                    return Ok(Ready::Miss);
+                                };
+                                if raster.size != setup.quality.size
+                                    || raster.pixels != expected_pixels
+                                {
+                                    inventory.remove(key, disk_kind);
+                                    let _ = update.send(Update::Disk(inventory.clone()));
+                                    return Ok(Ready::Miss);
+                                }
+                                let preview = Some(thumbnail(
+                                    request.frame,
+                                    raster.preview(THUMB_WIDTH),
+                                ));
+                                Ok(Ready::Staged {
+                                    picture: as_picture(Location::Memory(raster)),
+                                    preview,
+                                })
                             }
                             Work::Load { raster, .. } => {
                                 let Some(key) = key else {
@@ -322,19 +363,14 @@ impl Background {
                                     let _ = update.send(Update::Disk(inventory.clone()));
                                     return Ok(Ready::Miss);
                                 };
-                                let expected = if setup.quality.way == Way::Full
-                                    && setup.quality.file == rendom_render::FileFormat::Png16Small
+                                if raster.size != setup.quality.size
+                                    || raster.pixels != expected_pixels
                                 {
-                                    Pixels::Rgba16
-                                } else {
-                                    Pixels::Rgba8
-                                };
-                                if raster.size != setup.quality.size || raster.pixels != expected {
                                     inventory.remove(key, disk_kind);
                                     let _ = update.send(Update::Disk(inventory.clone()));
                                     return Ok(Ready::Miss);
                                 }
-                                let image = upload(&gpu, &raster)?;
+                                let image = upload(&gpu, &raster, &mut upload_staging)?;
                                 let preview = on_disk
                                     .then(|| thumbnail(request.frame, raster.preview(THUMB_WIDTH)));
                                 Ok(Ready::Uploaded {
@@ -541,7 +577,28 @@ fn thumbnail(frame: u32, raster: Raster) -> Thumbnail {
     }
 }
 
-fn read_native(gpu: &Device, image: &Image) -> Result<Raster, Error> {
+fn staging_buffer<'a>(
+    slot: &'a mut Option<Buffer>,
+    gpu: &Device,
+    name: &str,
+    bytes: u64,
+    memory: Memory,
+) -> Result<&'a Buffer, Error> {
+    let card = rendom_render::error::of_card;
+    let reuse = slot
+        .as_ref()
+        .is_some_and(|buf| buf.size() >= bytes && !buf.is_shared());
+    if !reuse {
+        *slot = Some(gpu.buffer(name, bytes, memory).map_err(card)?);
+    }
+    Ok(slot.as_ref().expect("staging buffer"))
+}
+
+fn read_native(
+    gpu: &Device,
+    image: &Image,
+    staging: &mut Option<Buffer>,
+) -> Result<Raster, Error> {
     let card = rendom_render::error::of_card;
     let desc = image.desc();
     let pixels = match desc.format {
@@ -553,37 +610,32 @@ fn read_native(gpu: &Device, image: &Image) -> Result<Raster, Error> {
             )));
         }
     };
-    let buffer = gpu
-        .buffer(
-            "play kept pixels",
-            desc.bytes(),
-            rendom_gpu::Memory::Readback,
-        )
-        .map_err(card)?;
+    let len = desc.bytes() as usize;
+    let buffer = staging_buffer(staging, gpu, "play kept pixels", desc.bytes(), Memory::Readback)?;
     let mut commands = gpu.commands().map_err(card)?;
     commands
-        .copy_image_to_buffer(image, &buffer)
+        .copy_image_to_buffer(image, buffer)
         .map_err(card)?;
     let ticket = gpu.submit(commands).map_err(card)?;
     gpu.wait(&ticket, "play kept pixels").map_err(card)?;
     let bytes = buffer.read().map_err(card)?;
-    Raster::new([desc.width, desc.height], pixels, bytes.to_vec())
+    Raster::new([desc.width, desc.height], pixels, bytes[..len].to_vec())
         .map_err(crate::commands::cache::of_io)
 }
 
-fn upload(gpu: &Device, raster: &Raster) -> Result<Image, Error> {
+fn upload(gpu: &Device, raster: &Raster, staging: &mut Option<Buffer>) -> Result<Image, Error> {
     let card = rendom_render::error::of_card;
     let [w, h] = raster.size;
     let format = raster.pixels.image_format().expect("full cache raster");
     let image = gpu
         .image("kept play picture", ImageDesc::new(w, h, format))
         .map_err(card)?;
-    let pixels = gpu
-        .upload("kept play pixels", raster.data.as_slice())
-        .map_err(card)?;
+    let bytes = raster.data.len() as u64;
+    let pixels = staging_buffer(staging, gpu, "kept play pixels", bytes, Memory::Upload)?;
+    pixels.write(0, raster.data.as_slice()).map_err(card)?;
     let mut commands = gpu.commands().map_err(card)?;
     commands
-        .copy_buffer_to_image(&pixels, &image)
+        .copy_buffer_to_image(pixels, &image)
         .map_err(card)?;
     let ticket = gpu.submit(commands).map_err(card)?;
     gpu.wait(&ticket, "kept play picture").map_err(card)?;

@@ -5,10 +5,12 @@ use super::range::Range;
 use super::timeline::Preview;
 use rendom_core::{Error, Failure};
 use rendom_gpu::{Device, Image};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 const QUIET: Duration = Duration::from_millis(220);
 const SCHEDULE: Duration = Duration::from_millis(48);
+const MAX_PENDING_CAPTURES: usize = 4;
 
 pub(super) struct Prefetch {
     pub store: Store,
@@ -25,6 +27,8 @@ pub(super) struct Prefetch {
     hover_reported: bool,
     warmed_failed: bool,
     attempted: std::collections::BTreeSet<u32>,
+    staged_attempted: std::collections::BTreeSet<u32>,
+    pending_captures: VecDeque<(u32, Image)>,
 }
 
 impl Prefetch {
@@ -44,6 +48,8 @@ impl Prefetch {
             hover_reported: false,
             warmed_failed: false,
             attempted: Default::default(),
+            staged_attempted: Default::default(),
+            pending_captures: VecDeque::new(),
         }
     }
 
@@ -54,6 +60,8 @@ impl Prefetch {
         self.next_work = now;
         self.warmed_failed = false;
         self.attempted.clear();
+        self.staged_attempted.clear();
+        self.pending_captures.clear();
     }
 
     pub fn same_scene_setup_active(&self) -> bool {
@@ -65,15 +73,18 @@ impl Prefetch {
         self.setup = None;
         self.store.invalidate(true);
         self.quiet_since = now;
+        self.staged_attempted.clear();
+        self.pending_captures.clear();
     }
 
     pub fn activity(&mut self, now: Instant, priority: bool) {
         self.quiet_since = now;
         if let Some(worker) = &self.worker
             && let Some((frame, kind)) = worker.current()
-            && matches!(kind, Kind::Keep | Kind::Thumbnail)
+            && matches!(kind, Kind::Keep | Kind::Thumbnail | Kind::Stage)
             && (priority
                 || kind == Kind::Keep
+                || kind == Kind::Stage
                 || self.hover.as_ref().is_none_or(|hover| hover.frame != frame))
         {
             worker.cancel();
@@ -136,7 +147,7 @@ impl Prefetch {
             && let Some(worker) = &self.worker
             && worker
                 .current()
-                .is_some_and(|(_, kind)| matches!(kind, Kind::Keep | Kind::Thumbnail))
+                .is_some_and(|(_, kind)| matches!(kind, Kind::Keep | Kind::Thumbnail | Kind::Stage))
         {
             worker.cancel();
         }
@@ -194,6 +205,13 @@ impl Prefetch {
                 self.store.insert_thumb(revision, preview, centre);
                 (true, None)
             }
+            Ok(Ready::Staged { picture, preview }) => {
+                self.store.insert_picture(revision, frame, picture, centre);
+                if let Some(preview) = preview {
+                    self.store.insert_thumb(revision, preview, centre);
+                }
+                (true, None)
+            }
             Ok(Ready::Uploaded {
                 picture,
                 raster,
@@ -242,6 +260,9 @@ impl Prefetch {
                 if done.kind == Kind::Keep {
                     self.attempted.remove(&frame);
                 }
+                if done.kind == Kind::Stage {
+                    self.staged_attempted.remove(&frame);
+                }
                 (changed, None)
             }
             Err(_) if done.kind == Kind::Thumbnail => {
@@ -284,6 +305,15 @@ impl Prefetch {
 
         let playback_range = loop_range.unwrap_or((span.start_frame, span.end_frame - 1));
         self.store.play_range = (!paused).then_some(playback_range);
+        let frame_bytes = u64::from(setup.quality.size[0])
+            * u64::from(setup.quality.size[1])
+            * if setup.quality.way == rendom_render::Way::Full
+                && setup.quality.file == rendom_render::FileFormat::Png16Small
+            {
+                8
+            } else {
+                4
+            };
 
         // Get the next display images ahead of the clock. A short forward window keeps
         // staging and device allocations bounded, with wrapping at the active loop.
@@ -291,14 +321,7 @@ impl Prefetch {
             let (first, last) = playback_range;
             let count = u64::from(last - first) + 1;
             let position = u64::from(centre.clamp(first, last) - first);
-            let bytes = u64::from(setup.quality.size[0])
-                * u64::from(setup.quality.size[1])
-                * if setup.quality.file == rendom_render::FileFormat::Png16Small {
-                    8
-                } else {
-                    4
-                };
-            let ahead = (self.store.card_limit / bytes.max(1))
+            let ahead = (self.store.card_limit / frame_bytes.max(1))
                 .saturating_sub(1)
                 .min(if paused { 2 } else { 6 });
             for step in 1..=count.saturating_sub(1).min(ahead) {
@@ -319,6 +342,23 @@ impl Prefetch {
                 }
             }
         }
+        if self.store.enabled {
+            while let Some((frame, _)) = self.pending_captures.front() {
+                let frame = *frame;
+                if self.store.key(frame).is_none() {
+                    // Keys arrive with Update::Initialized shortly after worker start.
+                    break;
+                }
+                let (_, image) = self.pending_captures.pop_front().expect("queued capture");
+                if self.store.raster(frame).is_some() && self.store.has_disk(frame) {
+                    continue;
+                }
+                if worker.try_start(frame, Work::Capture(image)) {
+                    return;
+                }
+                break;
+            }
+        }
         if !paused || now < self.next_work || !foreground_clear {
             return;
         }
@@ -336,6 +376,19 @@ impl Prefetch {
             return;
         }
         self.next_work = now + SCHEDULE;
+        if exact.is_none() && self.store.enabled && self.store.memory_room(frame_bytes) {
+            if let Some(frame) = self.store.disk_warm_candidate(
+                span,
+                loop_range,
+                centre,
+                &self.staged_attempted,
+            ) {
+                if worker.try_start(frame, Work::Stage) {
+                    self.staged_attempted.insert(frame);
+                    return;
+                }
+            }
+        }
         let coarse = exact.or_else(|| self.store.thumbnail_candidate(span, visible, centre, true));
         let thumb = coarse
             .or_else(|| self.store.thumbnail_candidate(span, visible, centre, false))
@@ -380,19 +433,32 @@ impl Prefetch {
     }
 
     pub fn capture(&mut self, frame: u32, image: Image) {
-        if self.store.enabled
-            && self
+        if !self.store.enabled
+            || !self
                 .setup
                 .as_ref()
                 .is_some_and(|setup| setup.foreground.is_some())
-            && self.store.key(frame).is_some()
-            && !self.store.has_card(frame)
-            && !self.store.has_disk(frame)
-            && self.store.raster(frame).is_none()
-            && let Some(worker) = &mut self.worker
         {
-            worker.try_start(frame, Work::Capture(image));
+            return;
         }
+        if self.store.key(frame).is_some()
+            && self.store.raster(frame).is_some()
+            && self.store.has_disk(frame)
+        {
+            return;
+        }
+        if self.store.key(frame).is_some()
+            && self.pending_captures.is_empty()
+            && let Some(worker) = &mut self.worker
+            && worker.try_start(frame, Work::Capture(image.clone()))
+        {
+            return;
+        }
+        self.pending_captures.retain(|(queued, _)| *queued != frame);
+        while self.pending_captures.len() >= MAX_PENDING_CAPTURES {
+            self.pending_captures.pop_front();
+        }
+        self.pending_captures.push_back((frame, image));
     }
 
     pub fn uploading(&self, frame: u32) -> bool {
