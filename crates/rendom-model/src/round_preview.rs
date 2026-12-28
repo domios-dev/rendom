@@ -43,6 +43,13 @@ pub struct RegionTag {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct BevelSpotCheck {
+    pub spot: String,
+    pub at_m: Vec3,
+    pub shading_rms: f32,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct Verdict {
     pub accepted: bool,
     pub reasons: Vec<String>,
@@ -130,8 +137,13 @@ pub fn judge_model(
     }
     let span = mesh.size().into_iter().fold(0.0_f32, f32::max);
     let is_faceted = report.hard_edges.hard_m > 0.25 * span || quality.flat_stars > 0;
-    let max_tris = if is_faceted {
+    let has_clean_bevels = report.closed
+        && quality.flat_stars == 0
+        && report.hard_edges.razor_percent < 5.0;
+    let max_tris = if is_faceted && !has_clean_bevels {
         ((span * 2500.0).round() as usize).clamp(2000, 12000)
+    } else if is_faceted {
+        ((span * 4000.0).round() as usize).clamp(2500, 16000)
     } else {
         ((span * 6000.0).round() as usize).clamp(6000, 24000)
     };
@@ -172,6 +184,7 @@ pub struct RoundPreview {
     pub verdict: Verdict,
     pub face_fights: Vec<FaceFight>,
     pub conflict_points: Vec<Vec3>,
+    pub bevel_checks: Vec<BevelSpotCheck>,
     pub shaded: Vec<Pixel>,
     pub wire: Vec<Pixel>,
     pub quality: Vec<Pixel>,
@@ -419,6 +432,7 @@ impl RoundReference {
             verdict,
             face_fights: check_report.face_fights,
             conflict_points: conflict_points.clone(),
+            bevel_checks: Vec::new(),
             shaded: Vec::with_capacity(faces.len()),
             wire: Vec::with_capacity(faces.len()),
             quality: Vec::with_capacity(faces.len()),

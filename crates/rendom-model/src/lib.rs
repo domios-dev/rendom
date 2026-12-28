@@ -48,8 +48,8 @@ pub use relax::{Relaxed, relax};
 pub use repair::{Repair, separate};
 pub use round::{History, Round, Settings, read_round, restore};
 pub use round_preview::{
-    BACKGROUND, PANEL, RegionTag, RoundMetrics, RoundPreview, RoundReference, SHADED_PANEL,
-    Verdict, judge_model,
+    BACKGROUND, BevelSpotCheck, PANEL, RegionTag, RoundMetrics, RoundPreview, RoundReference,
+    SHADED_PANEL, Verdict, judge_model,
 };
 pub use view::{Silhouette, compare};
 
