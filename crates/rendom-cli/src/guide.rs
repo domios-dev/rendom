@@ -15,251 +15,413 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+/// One section of the manual, grouping related topics in reading order.
+pub struct Section {
+    pub name: &'static str,
+    pub summary: &'static str,
+}
+
+/// All manual sections, in reading order.
+pub const SECTIONS: &[Section] = &[
+    Section {
+        name: "begin",
+        summary: "First still and full shot walkthrough",
+    },
+    Section {
+        name: "recipes",
+        summary: "Five \"he says -> you do\" task recipes",
+    },
+    Section {
+        name: "scenes",
+        summary: "Schema, sizes, places, parts, tables, edits, teams",
+    },
+    Section {
+        name: "timing",
+        summary: "Camera shots, ticks, tracks, and voice clock",
+    },
+    Section {
+        name: "models",
+        summary: "Model paths, meshes, named shapes, and 3D text",
+    },
+    Section {
+        name: "motion",
+        summary: "Motions, joint tables, wind, cloth, breaking, falls",
+    },
+    Section {
+        name: "lighting",
+        summary: "Key/rim lights, sky, moon, fog, backlight, dust",
+    },
+    Section {
+        name: "looks",
+        summary: "Materials, screens, finish, styles, and shaders",
+    },
+    Section {
+        name: "watching",
+        summary: "Stills, live play window, cache, sheets, variants",
+    },
+    Section {
+        name: "output",
+        summary: "Qualities, rendering, export, speed, and errors",
+    },
+];
+
 /// One manual topic compiled into the binary from `docs/guide/<name>.md`.
 pub struct Topic {
     pub name: &'static str,
+    pub section: &'static str,
     pub summary: &'static str,
     pub markdown: &'static str,
     pub picture: &'static [u8],
 }
 
-/// All manual topics, in reading order.
+/// All manual topics, in section reading order.
 pub const TOPICS: &[Topic] = &[
+    // begin
     Topic {
         name: "start",
-        summary: "Your first film: begin by a command, first still, first clip",
+        section: "begin",
+        summary: "Your first film: begin by command, first still, first clip",
         markdown: include_str!("../../../docs/guide/start.md"),
         picture: include_bytes!("../../../docs/guide/pictures/start.png"),
     },
     Topic {
         name: "film",
-        summary: "One-page Film Builder's Guide: character, set, motion, flat look, preview, final",
+        section: "begin",
+        summary: "End-to-end shot: character, baked set, motion, flat look, preview, final",
         markdown: include_str!("../../../docs/guide/film.md"),
         picture: include_bytes!("../../../docs/guide/pictures/film.png"),
     },
+    // recipes
+    Topic {
+        name: "chair",
+        section: "recipes",
+        summary: "Recipe: build a chair from parts, check scale, place a row",
+        markdown: include_str!("../../../docs/guide/chair.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/chair.png"),
+    },
+    Topic {
+        name: "walk",
+        section: "recipes",
+        summary: "Recipe: move a rigged person across a scene and inspect frames",
+        markdown: include_str!("../../../docs/guide/walk.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/walk.png"),
+    },
+    Topic {
+        name: "window",
+        section: "recipes",
+        summary: "Recipe: open and steer a moment in the owner's play window",
+        markdown: include_str!("../../../docs/guide/window.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/window.png"),
+    },
+    Topic {
+        name: "faster",
+        section: "recipes",
+        summary: "Recipe: measure a slow scene, bake forms, apply verified wins",
+        markdown: include_str!("../../../docs/guide/faster.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/faster.png"),
+    },
+    Topic {
+        name: "clip",
+        section: "recipes",
+        summary: "Recipe: render frames, check the sequence, export a verified MP4",
+        markdown: include_str!("../../../docs/guide/clip.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/clip.png"),
+    },
+    // scenes
     Topic {
         name: "scene",
+        section: "scenes",
         summary: "Scene JSON schema (rendom.scene/1), build kinds, external tables",
         markdown: include_str!("../../../docs/guide/scene.md"),
         picture: include_bytes!("../../../docs/guide/pictures/scene.png"),
     },
     Topic {
         name: "sizes",
+        section: "scenes",
         summary: "Metres, full box sizes, size classes, model scale",
         markdown: include_str!("../../../docs/guide/sizes.md"),
         picture: include_bytes!("../../../docs/guide/pictures/sizes.png"),
     },
     Topic {
         name: "places",
+        section: "scenes",
         summary: "Relations (on, left_of, front_of), screen placement, yaw, at",
         markdown: include_str!("../../../docs/guide/places.md"),
         picture: include_bytes!("../../../docs/guide/pictures/places.png"),
     },
     Topic {
         name: "parts",
+        section: "scenes",
         summary: "Reusable parts with knobs, rows and rings (repeat), split",
         markdown: include_str!("../../../docs/guide/parts.md"),
         picture: include_bytes!("../../../docs/guide/pictures/parts.png"),
     },
     Topic {
         name: "tables",
-        summary: "Built-in stone walls and snow scatter, Python scripts, table edits",
+        section: "scenes",
+        summary: "Built-in stone walls and snow scatter, Python scripts, hanging lines",
         markdown: include_str!("../../../docs/guide/tables.md"),
         picture: include_bytes!("../../../docs/guide/pictures/tables.png"),
     },
     Topic {
-        name: "camera",
-        summary: "Framing by wishes or keyframes, lens, round, shutter",
-        markdown: include_str!("../../../docs/guide/camera.md"),
-        picture: include_bytes!("../../../docs/guide/pictures/camera.png"),
-    },
-    Topic {
-        name: "time",
-        summary: "Ticks (48,000/s), time.json, strikes, --at forms, tracks",
-        markdown: include_str!("../../../docs/guide/time.md"),
-        picture: include_bytes!("../../../docs/guide/pictures/time.png"),
-    },
-    Topic {
         name: "changing",
+        section: "scenes",
         summary: "Read and change a scene by commands: show, set, scale, apply, dry-run",
         markdown: include_str!("../../../docs/guide/changing.md"),
         picture: include_bytes!("../../../docs/guide/pictures/changing.png"),
     },
     Topic {
         name: "together",
+        section: "scenes",
         summary: "Several at once in one scene: names, conflicts, holds, log, undo",
         markdown: include_str!("../../../docs/guide/together.md"),
         picture: include_bytes!("../../../docs/guide/pictures/together.png"),
     },
+    // timing
+    Topic {
+        name: "camera",
+        section: "timing",
+        summary: "Framing by wishes or keyframes, lens, round, shutter",
+        markdown: include_str!("../../../docs/guide/camera.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/camera.png"),
+    },
+    Topic {
+        name: "time",
+        section: "timing",
+        summary: "Ticks (48,000/s), time.json, strikes, --at forms, tracks",
+        markdown: include_str!("../../../docs/guide/time.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/time.png"),
+    },
     Topic {
         name: "clock",
-        summary: "clock.json: lines, words, strikes on words, a new take, subtitles",
+        section: "timing",
+        summary: "clock.json: lines, words, strikes on words, retakes, subtitles",
         markdown: include_str!("../../../docs/guide/clock.md"),
         picture: include_bytes!("../../../docs/guide/pictures/clock.png"),
     },
+    // models
+    Topic {
+        name: "making",
+        section: "models",
+        summary: "Which way for which thing: parts, formula, or .glb; bevel and star rules",
+        markdown: include_str!("../../../docs/guide/making.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/making.png"),
+    },
+    Topic {
+        name: "workshop",
+        section: "models",
+        summary: "Build bevelled multi-part models, simplify skins, fit parts, and check meshes",
+        markdown: include_str!("../../../docs/guide/workshop.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/workshop.png"),
+    },
+    Topic {
+        name: "textures",
+        section: "models",
+        summary: "Unwrap UV atlases, bake normal and grain maps, export views, and paint",
+        markdown: include_str!("../../../docs/guide/textures.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/textures.png"),
+    },
+    Topic {
+        name: "rounds",
+        section: "models",
+        summary: "Compare methods, mix/edit regions or parts, tune, recall, and turn light",
+        markdown: include_str!("../../../docs/guide/rounds.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/rounds.png"),
+    },
+    Topic {
+        name: "meshes",
+        section: "models",
+        summary: "Triangle models from .glb/.gltf, copies, shaders, IK, and retargeting",
+        markdown: include_str!("../../../docs/guide/meshes.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/meshes.png"),
+    },
+    Topic {
+        name: "shapes",
+        section: "models",
+        summary: "Named shapes (tower, rock, arch, column, dome); bake solid ones to models",
+        markdown: include_str!("../../../docs/guide/shapes.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/shapes.png"),
+    },
+    Topic {
+        name: "letters",
+        section: "models",
+        summary: "Words as solid 3D text or flat signs, with readability warnings",
+        markdown: include_str!("../../../docs/guide/letters.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/letters.png"),
+    },
+    // motion
     Topic {
         name: "motions",
+        section: "motion",
         summary: "Move boxes, groups, parts, and stones by command (scene motion)",
         markdown: include_str!("../../../docs/guide/motions.md"),
         picture: include_bytes!("../../../docs/guide/pictures/motions.png"),
     },
     Topic {
-        name: "materials",
-        summary: "Surface materials, presets, wetness, snow, glowing panes",
-        markdown: include_str!("../../../docs/guide/materials.md"),
-        picture: include_bytes!("../../../docs/guide/pictures/materials.png"),
+        name: "joints",
+        section: "motion",
+        summary: "Fit a rig to world-space joint tables, lock feet, and bake a clip",
+        markdown: include_str!("../../../docs/guide/joints.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/joints.png"),
     },
     Topic {
-        name: "screens",
-        summary: "A picture, numbered frames or a video on the front of a thing",
-        markdown: include_str!("../../../docs/guide/screens.md"),
-        picture: include_bytes!("../../../docs/guide/pictures/screens.png"),
+        name: "wind",
+        section: "motion",
+        summary: "Scene wind, gusts, cloth on skinned meshes, and held lamps",
+        markdown: include_str!("../../../docs/guide/wind.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/wind.png"),
     },
     Topic {
         name: "breaking",
-        summary: "Break a thing, lead its parts round a shape, draw them together; strew things on a surface",
+        section: "motion",
+        summary: "Break a thing, flow round shapes, attract parts, strew on surfaces",
         markdown: include_str!("../../../docs/guide/breaking.md"),
         picture: include_bytes!("../../../docs/guide/pictures/breaking.png"),
     },
     Topic {
         name: "simulate",
-        summary: "Stones that come loose, collide and pile up; baked once",
+        section: "motion",
+        summary: "Stones that come loose, collide, and pile up; baked once",
         markdown: include_str!("../../../docs/guide/simulate.md"),
         picture: include_bytes!("../../../docs/guide/pictures/simulate.png"),
     },
     Topic {
+        name: "puffs",
+        section: "motion",
+        summary: "Dust that rises where stones of a baked fall strike",
+        markdown: include_str!("../../../docs/guide/puffs.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/puffs.png"),
+    },
+    // lighting
+    Topic {
         name: "lights",
-        summary: "Key light, rim outline, spotlight cones, small lamps",
+        section: "lighting",
+        summary: "Key light, curved rim, spotlight cones, small lamps, area shadows",
         markdown: include_str!("../../../docs/guide/lights.md"),
         picture: include_bytes!("../../../docs/guide/pictures/lights.png"),
     },
     Topic {
+        name: "rim",
+        section: "lighting",
+        summary: "Thin pixel-width rim line inside a mesh's lit silhouette",
+        markdown: include_str!("../../../docs/guide/rim.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/rim.png"),
+    },
+    Topic {
         name: "sky",
+        section: "lighting",
         summary: "Sky backdrop, moon disc, and night-to-dawn transition",
         markdown: include_str!("../../../docs/guide/sky.md"),
         picture: include_bytes!("../../../docs/guide/pictures/sky.png"),
     },
     Topic {
         name: "fog",
+        section: "lighting",
         summary: "Ground mist, distance haze, cloud bands, backlit air",
         markdown: include_str!("../../../docs/guide/fog.md"),
         picture: include_bytes!("../../../docs/guide/pictures/fog.png"),
     },
     Topic {
-        name: "wind",
-        summary: "Scene wind, gusts and cloth on skinned meshes",
-        markdown: include_str!("../../../docs/guide/wind.md"),
-        picture: include_bytes!("../../../docs/guide/pictures/wind.png"),
-    },
-    Topic {
-        name: "shapes",
-        summary: "Named shapes (tower, rock, arch, column, dome); bake solid ones to models",
-        markdown: include_str!("../../../docs/guide/shapes.md"),
-        picture: include_bytes!("../../../docs/guide/pictures/shapes.png"),
-    },
-    Topic {
-        name: "meshes",
-        summary: "Things of triangles from .glb files, with their own colours or a look of the scene",
-        markdown: include_str!("../../../docs/guide/meshes.md"),
-        picture: include_bytes!("../../../docs/guide/pictures/meshes.png"),
-    },
-    Topic {
-        name: "letters",
-        summary: "Words as solid things or flat signs, and warnings when nobody can read them",
-        markdown: include_str!("../../../docs/guide/letters.md"),
-        picture: include_bytes!("../../../docs/guide/pictures/letters.png"),
-    },
-    Topic {
-        name: "dust",
-        summary: "Millions of lit points in the air: dust, snow, sparks, embers, spray",
-        markdown: include_str!("../../../docs/guide/dust.md"),
-        picture: include_bytes!("../../../docs/guide/pictures/dust.png"),
-    },
-    Topic {
-        name: "puffs",
-        summary: "Dust that rises where the stones of a baked fall strike",
-        markdown: include_str!("../../../docs/guide/puffs.md"),
-        picture: include_bytes!("../../../docs/guide/pictures/puffs.png"),
-    },
-    Topic {
         name: "backlight",
+        section: "lighting",
         summary: "Moon behind a tower, shafts in fog, edges, lights that find a thing",
         markdown: include_str!("../../../docs/guide/backlight.md"),
         picture: include_bytes!("../../../docs/guide/pictures/backlight.png"),
     },
     Topic {
+        name: "dust",
+        section: "lighting",
+        summary: "Millions of lit points in air: dust, snow, sparks, embers, spray",
+        markdown: include_str!("../../../docs/guide/dust.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/dust.png"),
+    },
+    // looks
+    Topic {
+        name: "materials",
+        section: "looks",
+        summary: "Surface materials, presets, wetness, snow, glowing panes",
+        markdown: include_str!("../../../docs/guide/materials.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/materials.png"),
+    },
+    Topic {
+        name: "screens",
+        section: "looks",
+        summary: "A picture, numbered frames, or a video on the front of a thing",
+        markdown: include_str!("../../../docs/guide/screens.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/screens.png"),
+    },
+    Topic {
         name: "finish",
+        section: "looks",
         summary: "Tone curve, exposure, contrast, bloom, grain, calm sampling",
         markdown: include_str!("../../../docs/guide/finish.md"),
         picture: include_bytes!("../../../docs/guide/pictures/finish.png"),
     },
     Topic {
         name: "pictures",
-        summary: "The same film as ink and wash, pencil or two-ink print; a last pass of your own",
+        section: "looks",
+        summary: "Ink and wash, pencil, or two-ink print; custom last pass",
         markdown: include_str!("../../../docs/guide/pictures.md"),
         picture: include_bytes!("../../../docs/guide/pictures/pictures.png"),
     },
     Topic {
         name: "shaders",
-        summary: "Film Slang shaders (surface, light, air, distance for flow or baking) and operators",
+        section: "looks",
+        summary: "Film Slang shaders (surface, light, air, distance, post) and operators",
         markdown: include_str!("../../../docs/guide/shaders.md"),
         picture: include_bytes!("../../../docs/guide/pictures/shaders.png"),
     },
+    // watching
     Topic {
         name: "looking",
-        summary: "Checked stills, pass timings, stderr logs, and judging clips with sound",
+        section: "watching",
+        summary: "Checked stills, view modes, pass timings, watch, serve, film check",
         markdown: include_str!("../../../docs/guide/looking.md"),
         picture: include_bytes!("../../../docs/guide/pictures/looking.png"),
     },
     Topic {
         name: "play",
-        summary: "Scrub the timeline and watch scene saves in a live window",
+        section: "watching",
+        summary: "Scrub the timeline, view modes, and live controls in a window",
         markdown: include_str!("../../../docs/guide/play.md"),
         picture: include_bytes!("../../../docs/guide/pictures/play.png"),
     },
     Topic {
+        name: "cache",
+        section: "watching",
+        summary: "Kept showing and full playback frames, disk and memory limits",
+        markdown: include_str!("../../../docs/guide/cache.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/cache.png"),
+    },
+    Topic {
         name: "sheets",
-        summary: "Choosing with the eyes: knob sheets, presets, contact sheets, compare, variants",
+        section: "watching",
+        summary: "Choosing with the eyes: knob sheets, contact strips, compare, variants",
         markdown: include_str!("../../../docs/guide/sheets.md"),
         picture: include_bytes!("../../../docs/guide/pictures/sheets.png"),
     },
+    // output
     Topic {
         name: "rendering",
-        summary: "Qualities, output formats, atomic checks, and judging exported clips",
+        section: "output",
+        summary: "Qualities, Fast raster, resuming jobs, and exporting checked MP4s",
         markdown: include_str!("../../../docs/guide/rendering.md"),
         picture: include_bytes!("../../../docs/guide/pictures/rendering.png"),
     },
     Topic {
         name: "speed",
-        summary: "One word, auto or exact, and what gains most (rendom speed)",
+        section: "output",
+        summary: "One word (auto/exact), frame budgets, and what gains most (rendom speed)",
         markdown: include_str!("../../../docs/guide/speed.md"),
         picture: include_bytes!("../../../docs/guide/pictures/speed.png"),
     },
     Topic {
         name: "errors",
-        summary: "JSON envelopes, exit codes (0, 2..6), error structure",
+        section: "output",
+        summary: "JSON envelopes, exit codes (0, 2..6), and error lookup",
         markdown: include_str!("../../../docs/guide/errors.md"),
         picture: include_bytes!("../../../docs/guide/pictures/errors.png"),
     },
-];
-
-struct Section {
-    name: &'static str,
-    title: &'static str,
-    topics: &'static [&'static str],
-    page: &'static str,
-}
-
-const SECTIONS: &[Section] = &[
-    Section { name: "begin", title: "Begin", topics: &["start", "film"], page: "" },
-    Section { name: "scene", title: "Scene", topics: &["scene", "sizes", "places", "changing", "together", "camera"], page: "" },
-    Section { name: "models", title: "Models", topics: &["meshes", "shapes", "parts", "tables", "letters"], page: include_str!("../../../docs/model-workshop.md") },
-    Section { name: "motion", title: "Motion", topics: &["time", "clock", "motions", "breaking", "simulate", "wind"], page: "" },
-    Section { name: "light-and-air", title: "Light and air", topics: &["lights", "sky", "fog", "dust", "puffs", "backlight"], page: "" },
-    Section { name: "looks", title: "Looks", topics: &["materials", "finish", "shaders"], page: "" },
-    Section { name: "picture-and-output", title: "Picture and output", topics: &["pictures", "sheets", "rendering"], page: "" },
-    Section { name: "window", title: "Window", topics: &["looking", "screens", "speed"], page: "# Window\n\nOpen the scene in the live window with `rendom play`. Run `rendom play --help` for the available controls.\n" },
-    Section { name: "reference", title: "Reference", topics: &["errors"], page: "" },
 ];
 
 /// One live list kind for `rendom guide list <kind>`.
@@ -317,7 +479,7 @@ pub const LIST_KINDS: &[ListKind] = &[
 ];
 
 /// Built-in CLI errors from dispatch and the guide itself (included in `guide list errors`).
-const EXTRA_ERRORS: &[(&str, Failure, &str, &str)] = &[
+pub(crate) const EXTRA_ERRORS: &[(&str, Failure, &str, &str)] = &[
     (
         "cli.unknown_command",
         Failure::Usage,
@@ -362,7 +524,35 @@ const EXTRA_ERRORS: &[(&str, Failure, &str, &str)] = &[
     ),
 ];
 
-/// Renders the one-screen overview for `rendom`, `rendom --help`, and `rendom guide`.
+/// Returns the section name owning a topic.
+pub fn section_of_topic(topic_name: &str) -> Option<&'static str> {
+    TOPICS
+        .iter()
+        .find(|t| t.name == topic_name)
+        .map(|t| t.section)
+}
+
+/// Returns all topics belonging to a section, in reading order.
+pub fn topics_in_section(section: &str) -> Vec<&'static Topic> {
+    TOPICS.iter().filter(|t| t.section == section).collect()
+}
+
+/// Returns all registered commands belonging to a section, ordered by topic then command order.
+pub fn commands_in_section(section: &str) -> Vec<&'static Command> {
+    let topic_names: Vec<&str> = topics_in_section(section).iter().map(|t| t.name).collect();
+    let all = table::all();
+    let mut out = Vec::new();
+    for topic in topic_names {
+        for &cmd in &all {
+            if cmd.topic == topic {
+                out.push(cmd);
+            }
+        }
+    }
+    out
+}
+
+/// Renders the one-screen section contents for `rendom`, `rendom --help`, and `rendom guide`.
 pub fn overview(json_mode: bool) -> Output {
     let commands = table::all();
     let mut text = String::new();
@@ -372,81 +562,64 @@ pub fn overview(json_mode: bool) -> Output {
     )
     .ok();
     writeln!(text).ok();
-    writeln!(text, "AVAILABLE TODAY").ok();
-    if commands.len() <= 10 {
-        for cmd in &commands {
-            let gpu = if cmd.needs_gpu { " [GPU]" } else { "" };
-            writeln!(text, "  rendom {:<12} {}{}", cmd.name(), cmd.summary, gpu).ok();
-        }
-    } else {
-        let mut grouped: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-        for cmd in &commands {
-            let noun = cmd.path[0];
-            let rest = if cmd.path.len() > 1 {
-                cmd.path[1..].join(" ")
-            } else {
-                "(run)".to_owned()
-            };
-            grouped.entry(noun).or_default().push(rest);
-        }
-        // what has no verbs or only one shares a line, so that the screen has room for the next command and topic
-        let (alone, with_verbs): (Vec<_>, Vec<_>) = grouped.into_iter().partition(|(_, verbs)| *verbs == ["(run)"]);
-        let (single_verb, multi_verb): (Vec<_>, Vec<_>) = with_verbs.into_iter().partition(|(_, verbs)| verbs.len() == 1);
-        let alone: Vec<&str> = alone.into_iter().map(|(noun, _)| noun).collect();
-        writeln!(text, "  rendom {}", alone.join(" | ")).ok();
-        if !single_verb.is_empty() {
-            let pairs: Vec<String> = single_verb
-                .into_iter()
-                .map(|(noun, verbs)| format!("{noun} {}", verbs[0]))
-                .collect();
-            writeln!(text, "  rendom {}", pairs.join(" | ")).ok();
-        }
-        for (noun, verbs) in multi_verb {
-            writeln!(text, "  rendom {:<12} {}", noun, verbs.join(", ")).ok();
-        }
+    writeln!(
+        text,
+        "SECTIONS (run `rendom guide <section>` for reading order, or `rendom guide <topic>`)"
+    )
+    .ok();
+    let mut sections_json = Vec::with_capacity(SECTIONS.len());
+    for sec in SECTIONS {
+        let names: Vec<&str> = topics_in_section(sec.name)
+            .iter()
+            .map(|t| t.name)
+            .collect();
+        writeln!(
+            text,
+            "  {:<9} {} — {}",
+            sec.name,
+            sec.summary,
+            names.join(", ")
+        )
+        .ok();
+        sections_json.push(json!({
+            "name": sec.name,
+            "summary": sec.summary,
+            "topics": names,
+        }));
     }
     writeln!(text).ok();
     writeln!(text, "STEPS OF WORK").ok();
     writeln!(
         text,
-        "  1. Check GPU, ffmpeg, and disk (`rendom doctor`), then begin a film: `rendom scene new --name castle --by anna` (`rendom guide start`)."
+        "  1. Check GPU and disk (`rendom doctor`), start a film (`rendom scene new --name castle --by anna`)."
     )
     .ok();
     writeln!(
         text,
-        "  2. Build and change it by commands, never by hand (`rendom guide changing`; several at once: `together`; voice: `clock`)."
+        "  2. Edit by commands (`rendom guide changing`), frame stills (`rendom frame --at 0f`), or watch live (`rendom play`)."
     )
     .ok();
     writeln!(
         text,
-        "  3. Ask for numbers with `rendom probe`, then look: `rendom frame --scene scene.json --at 0f --out out/a.png`."
-    )
-    .ok();
-    writeln!(
-        text,
-        "  4. Render or resume sequences (`rendom render draft` / `rendom render final`, check with `rendom job status`)."
-    )
-    .ok();
-    writeln!(
-        text,
-        "  5. Verify, export, and judge (`rendom film check`, `rendom export clip`; watch with sound if you can, else `rendom sheet`; `rendom guide rendering`)."
+        "  3. Render and export (`rendom render draft`, `rendom render final`, `rendom film check`, `rendom export clip`)."
     )
     .ok();
     writeln!(text).ok();
-    writeln!(text, "TOPICS BY SECTION (run `rendom guide <topic>`, or search: rendom guide find WORDS)").ok();
-    for section in SECTIONS {
-        writeln!(text, "  {:<19} {}", section.name, section.topics.join(", ")).ok();
-    }
+    writeln!(
+        text,
+        "FIND:  `rendom guide find <words>` (pages, commands, keys, errors)"
+    )
+    .ok();
     let list_names: Vec<&str> = LIST_KINDS.iter().map(|k| k.name).collect();
     writeln!(
         text,
-        "LIVE LISTS (run `rendom guide list <kind> [name]`): {}",
+        "LISTS: `rendom guide list <kind> [name]`: {}",
         list_names.join(", ")
     )
     .ok();
     writeln!(
         text,
-        "HELP: `rendom help <command>` or `rendom <command> --help` (add `--json` for JSON)."
+        "HELP:  `rendom help [section|command]` or `rendom <command> --help` (add `--json` for JSON)"
     )
     .ok();
 
@@ -460,6 +633,7 @@ pub fn overview(json_mode: bool) -> Output {
             json!({
                 "name": c.name(),
                 "topic": c.topic,
+                "section": section_of_topic(c.topic).unwrap_or("begin"),
                 "summary": c.summary,
                 "usage": c.usage,
                 "needs_gpu": c.needs_gpu,
@@ -468,7 +642,7 @@ pub fn overview(json_mode: bool) -> Output {
         .collect();
     let topics_json: Vec<Value> = TOPICS
         .iter()
-        .map(|t| json!({"name": t.name, "summary": t.summary}))
+        .map(|t| json!({"name": t.name, "section": t.section, "summary": t.summary}))
         .collect();
     let lists_json: Vec<Value> = LIST_KINDS
         .iter()
@@ -476,16 +650,16 @@ pub fn overview(json_mode: bool) -> Output {
         .collect();
     let data = json!({
         "topic": "overview",
+        "sections": sections_json,
         "commands": cmd_json,
         "topics": topics_json,
-        "sections": SECTIONS.iter().map(|section| json!({"name": section.name, "title": section.title, "topics": section.topics})).collect::<Vec<_>>(),
         "lists": lists_json,
         "text": text,
     });
     let next = vec![
-        "rendom guide start".into(),
-        "rendom help frame".into(),
-        "rendom guide list materials".into(),
+        "rendom guide begin".into(),
+        "rendom guide recipes".into(),
+        "rendom guide find bevel".into(),
     ];
     Output::Json(Envelope {
         command: "guide".into(),
@@ -493,22 +667,56 @@ pub fn overview(json_mode: bool) -> Output {
     })
 }
 
-/// Entry point for `rendom guide [topic] [--picture [FILE]]`.
+/// Renders one section's topics in reading order (`rendom guide <section>`).
+fn section_view(sec: &Section, json_mode: bool) -> Output {
+    let topics = topics_in_section(sec.name);
+    let mut text = String::new();
+    writeln!(text, "SECTION: {} — {}", sec.name, sec.summary).ok();
+    writeln!(text).ok();
+    writeln!(text, "READ IN ORDER").ok();
+    let mut topics_json = Vec::with_capacity(topics.len());
+    for (idx, t) in topics.iter().enumerate() {
+        writeln!(text, "  {}. {:<12} {}", idx + 1, t.name, t.summary).ok();
+        topics_json.push(json!({
+            "order": idx + 1,
+            "name": t.name,
+            "summary": t.summary,
+        }));
+    }
+    writeln!(text).ok();
+    writeln!(
+        text,
+        "Read a page: `rendom guide <topic>` (add `--picture` for its image)."
+    )
+    .ok();
+    writeln!(text, "Section commands: `rendom help {}`", sec.name).ok();
+
+    if !json_mode {
+        return Output::Text { text, exit: 0 };
+    }
+    let mut next = Vec::new();
+    if let Some(first) = topics.first() {
+        next.push(format!("rendom guide {}", first.name));
+    }
+    next.push(format!("rendom help {}", sec.name));
+    Output::Json(Envelope {
+        command: "guide".into(),
+        result: Ok((
+            json!({
+                "section": sec.name,
+                "summary": sec.summary,
+                "topics": topics_json,
+                "text": text,
+            }),
+            next,
+        )),
+    })
+}
+
+/// Entry point for `rendom guide [section|topic] [--picture [FILE]]`.
 pub fn run_guide(args: &[String], json_mode: bool) -> Output {
     if args.is_empty() {
         return overview(json_mode);
-    }
-
-    if args[0] == "find" {
-        return find_topics(&args[1..], json_mode);
-    }
-
-    let section_name = args.join("-").replace(' ', "-").to_ascii_lowercase();
-    if args.len() == 1
-        && !TOPICS.iter().any(|t| t.name == section_name)
-        && let Some(section) = SECTIONS.iter().find(|section| section.name == section_name)
-    {
-        return section_output(section, json_mode);
     }
 
     let mut topic_arg: Option<&str> = None;
@@ -545,7 +753,7 @@ pub fn run_guide(args: &[String], json_mode: bool) -> Output {
                     Failure::Usage,
                     "cli.usage",
                     format!("unknown flag \"{arg}\" for rendom guide"),
-                    "use `rendom guide [topic] [--picture [FILE]] [--json]`",
+                    "use `rendom guide [section|topic] [--picture [FILE]] [--json]`",
                 ),
                 json_mode,
             );
@@ -559,8 +767,8 @@ pub fn run_guide(args: &[String], json_mode: bool) -> Output {
                 Error::new(
                     Failure::Usage,
                     "cli.usage",
-                    format!("expected one topic name, got \"{}\"", args.join(" ")),
-                    "use `rendom guide <topic> [--picture [FILE]]` or `rendom guide list <kind> [name]`",
+                    format!("expected one section or topic name, got \"{}\"", args.join(" ")),
+                    "use `rendom guide <section|topic>` or `rendom guide find <words>`",
                 ),
                 json_mode,
             );
@@ -581,16 +789,39 @@ pub fn run_guide(args: &[String], json_mode: bool) -> Output {
         );
     };
 
+    if let Some(sec) = SECTIONS.iter().find(|s| s.name == asked) {
+        if want_picture {
+            return error_output(
+                "guide",
+                Error::new(
+                    Failure::Usage,
+                    "cli.usage",
+                    format!("\"{asked}\" is a section, not a topic; --picture requires a topic name"),
+                    format!("run `rendom guide {asked}` to list its topics"),
+                ),
+                json_mode,
+            );
+        }
+        return section_view(sec, json_mode);
+    }
+
     let Some(topic) = TOPICS.iter().find(|t| t.name == asked) else {
-        let near = nearest_from(asked, TOPICS.iter().map(|t| t.name).chain(SECTIONS.iter().map(|s| s.name)), 3);
+        let near = nearest_from(
+            asked,
+            SECTIONS
+                .iter()
+                .map(|s| s.name)
+                .chain(TOPICS.iter().map(|t| t.name)),
+            3,
+        );
         return error_output(
             "guide",
             Error::new(
                 Failure::NotFound,
                 "cli.unknown_topic",
-                format!("no guide topic \"{asked}\""),
+                format!("no guide section or topic \"{asked}\""),
                 format!(
-                    "nearest topics: {}; run `rendom guide` for all topics",
+                    "nearest names: {}; run `rendom guide` for sections or `rendom guide find {asked}`",
                     near.join(", ")
                 ),
             ),
@@ -618,6 +849,7 @@ pub fn run_guide(args: &[String], json_mode: bool) -> Output {
     let commands_json: Vec<String> = related.iter().map(|c| c.name()).collect();
     let data = json!({
         "topic": topic.name,
+        "section": topic.section,
         "summary": topic.summary,
         "commands": commands_json,
         "has_picture": !topic.picture.is_empty(),
@@ -625,76 +857,7 @@ pub fn run_guide(args: &[String], json_mode: bool) -> Output {
     });
     Output::Json(Envelope {
         command: "guide".into(),
-        result: Ok((data, vec!["rendom guide".into()])),
-    })
-}
-
-fn section_output(section: &Section, json_mode: bool) -> Output {
-    let topics: Vec<_> = section.topics.iter().filter_map(|name| TOPICS.iter().find(|topic| topic.name == *name)).collect();
-    let mut text = if !section.page.is_empty() {
-        render_markdown(section.page)
-    } else if section.name == "scene" {
-        render_markdown(TOPICS.iter().find(|topic| topic.name == "scene").expect("scene guide").markdown)
-    } else {
-        format!("{}\n", section.title)
-    };
-    text.push_str("\nTopics\n");
-    for topic in &topics {
-        writeln!(text, "  rendom guide {:<12} {}", topic.name, topic.summary).ok();
-    }
-    if !json_mode {
-        return Output::Text { text, exit: 0 };
-    }
-    let commands = table::all().into_iter()
-        .filter(|command| section.topics.contains(&command.topic)).map(Command::name).collect::<Vec<_>>();
-    Output::Json(Envelope {
-        command: "guide".into(),
-        result: Ok((json!({
-            "section": section.name, "topic": section.name, "title": section.title,
-            "topics": section.topics, "commands": commands, "has_picture": section.name == "scene", "text": text,
-        }), vec!["rendom guide".into()])),
-    })
-}
-
-pub fn find_topics(args: &[String], json_mode: bool) -> Output {
-    let query = args.join(" ");
-    let lower = query.to_lowercase();
-    let words: Vec<_> = lower.split_whitespace().collect();
-    if words.is_empty() || args.iter().any(|arg| arg.starts_with('-')) {
-        return error_output("guide find", Error::new(Failure::Usage, "cli.usage",
-            "give words to search for", "rendom guide find WORDS"), json_mode);
-    }
-    let mut matches = Vec::new();
-    for topic in TOPICS {
-        let header = format!("{} {}", topic.name, topic.summary).to_lowercase();
-        let body = topic.markdown.to_lowercase();
-        if words.iter().all(|word| header.contains(word) || body.contains(word)) {
-            matches.push((words.iter().filter(|word| header.contains(**word)).count(), topic.name, topic.summary));
-        }
-    }
-    for section in SECTIONS.iter().filter(|section| !section.page.is_empty()) {
-        let header = format!("{} {}", section.name, section.title).to_lowercase();
-        let body = section.page.to_lowercase();
-        if words.iter().all(|word| header.contains(word) || body.contains(word)) {
-            matches.push((words.iter().filter(|word| header.contains(**word)).count(), section.name, section.title));
-        }
-    }
-    matches.sort_by_key(|&(rank, name, _)| (std::cmp::Reverse(rank), name));
-    let mut text = String::new();
-    for (_, name, summary) in &matches {
-        writeln!(text, "  rendom guide {name:<19} {summary}").ok();
-    }
-    if matches.is_empty() {
-        text = format!("No guide topics match {query:?}.\n");
-    }
-    if !json_mode {
-        return Output::Text { text, exit: 0 };
-    }
-    Output::Json(Envelope {
-        command: "guide find".into(),
-        result: Ok((json!({"query": query, "matches": matches.iter().map(|&(_, name, summary)| {
-            json!({"name": name, "summary": summary})
-        }).collect::<Vec<_>>(), "text": text}), vec!["rendom guide".into()])),
+        result: Ok((data, vec![format!("rendom guide {}", topic.section)])),
     })
 }
 
@@ -919,7 +1082,7 @@ pub fn run_help(args: &[String], json_mode: bool) -> Output {
     help_by_words(args, json_mode)
 }
 
-/// Renders help for a word sequence (exact command, subcommand group, or unknown -> exit 3).
+/// Renders help for a word sequence (exact command, subcommand group, section, or unknown -> exit 3).
 pub fn help_by_words(words: &[String], json_mode: bool) -> Output {
     // `help "scene set"` means the same as `help scene set`.
     let refs: Vec<&str> = words.iter().flat_map(|word| word.split_whitespace()).collect();
@@ -962,21 +1125,88 @@ pub fn help_by_words(words: &[String], json_mode: bool) -> Output {
         });
     }
 
+    if refs.len() == 1
+        && let Some(sec) = SECTIONS.iter().find(|s| s.name == refs[0])
+    {
+        return section_help(sec, json_mode);
+    }
+
     let asked = refs.join(" ");
-    let near = table::nearest(&asked, 3);
+    let mut candidates: Vec<String> = table::all().into_iter().map(|c| c.name()).collect();
+    candidates.extend(SECTIONS.iter().map(|s| s.name.to_owned()));
+    let near = nearest_from(&asked, candidates.iter().map(String::as_str), 3);
     error_output(
         "help",
         Error::new(
             Failure::NotFound,
             "cli.unknown_command",
-            format!("no command \"{asked}\""),
+            format!("no command or section \"{asked}\""),
             format!(
-                "nearest commands: {}; run `rendom help` to list all commands",
+                "nearest: {}; run `rendom help` to list commands by section",
                 near.join(", ")
             ),
         ),
         json_mode,
     )
+}
+
+fn section_help(sec: &Section, json_mode: bool) -> Output {
+    let cmds = commands_in_section(sec.name);
+    let mut text = String::new();
+    writeln!(text, "HELP: {} — {}", sec.name, sec.summary).ok();
+    writeln!(text).ok();
+    if cmds.is_empty() {
+        writeln!(
+            text,
+            "  No dedicated commands in this section; configure via `rendom scene set` and `rendom table make`."
+        )
+        .ok();
+        writeln!(text, "  Read the guide: `rendom guide {}`", sec.name).ok();
+    } else {
+        for cmd in &cmds {
+            let gpu = if cmd.needs_gpu { " [GPU]" } else { "" };
+            writeln!(text, "  {:<20} {}{}", cmd.name(), cmd.summary, gpu).ok();
+        }
+        writeln!(text).ok();
+        writeln!(
+            text,
+            "Run `rendom help <command>` for flags and examples, or `rendom guide {}` for topics.",
+            sec.name
+        )
+        .ok();
+    }
+
+    if !json_mode {
+        return Output::Text { text, exit: 0 };
+    }
+    let items: Vec<Value> = cmds
+        .iter()
+        .map(|c| {
+            json!({
+                "name": c.name(),
+                "topic": c.topic,
+                "summary": c.summary,
+                "usage": c.usage,
+                "needs_gpu": c.needs_gpu,
+            })
+        })
+        .collect();
+    let mut next = vec![format!("rendom guide {}", sec.name)];
+    if let Some(first) = cmds.first() {
+        next.insert(0, format!("rendom help {}", first.name()));
+    }
+    Output::Json(Envelope {
+        command: "help".into(),
+        result: Ok((
+            json!({
+                "section": sec.name,
+                "summary": sec.summary,
+                "commands": items,
+                "text": text,
+            }),
+            next,
+        )),
+    })
 }
 
 /// Renders full help for one registered command (arguments with unit & default, example, errors, next).
@@ -1146,40 +1376,78 @@ pub fn command_help(cmd: &Command, json_mode: bool) -> Output {
     })
 }
 
+fn format_command_names(cmds: &[&'static Command]) -> String {
+    let mut order: Vec<&str> = Vec::new();
+    let mut by_noun: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for &cmd in cmds {
+        let noun = cmd.path[0];
+        if !by_noun.contains_key(noun) {
+            order.push(noun);
+        }
+        let rest = if cmd.path.len() > 1 {
+            cmd.path[1..].join(" ")
+        } else {
+            String::new()
+        };
+        by_noun.entry(noun).or_default().push(rest);
+    }
+    let mut parts = Vec::with_capacity(order.len());
+    for noun in order {
+        let verbs = &by_noun[noun];
+        if verbs.len() == 1 {
+            if verbs[0].is_empty() {
+                parts.push(noun.to_owned());
+            } else {
+                parts.push(format!("{noun} {}", verbs[0]));
+            }
+        } else {
+            let clean: Vec<&str> = verbs
+                .iter()
+                .map(|v| if v.is_empty() { "(run)" } else { v.as_str() })
+                .collect();
+            parts.push(format!("{noun} ({})", clean.join(", ")));
+        }
+    }
+    parts.join(", ")
+}
+
 fn list_all_help(json_mode: bool) -> Output {
     let commands = table::all();
     let mut text = String::new();
-    writeln!(text, "RENDOM COMMANDS — run `rendom <command>`").ok();
+    writeln!(
+        text,
+        "RENDOM COMMANDS BY SECTION — run `rendom help <section>` or `rendom help <command>`"
+    )
+    .ok();
     writeln!(text).ok();
-    let mut grouped: BTreeMap<&str, Vec<&'static Command>> = BTreeMap::new();
-    for &cmd in &commands {
-        grouped.entry(cmd.path[0]).or_default().push(cmd);
-    }
-    for (noun, group) in &grouped {
-        if group.len() <= 3 {
-            for &cmd in group {
-                let gpu = if cmd.needs_gpu { " [GPU]" } else { "" };
-                writeln!(text, "  {:<18} {}{}", cmd.name(), cmd.summary, gpu).ok();
-            }
+    let mut sections_json = Vec::new();
+    let mut config_only = Vec::new();
+    for sec in SECTIONS {
+        let cmds = commands_in_section(sec.name);
+        let cmd_names: Vec<String> = cmds.iter().map(|c| c.name()).collect();
+        sections_json.push(json!({
+            "name": sec.name,
+            "summary": sec.summary,
+            "commands": cmd_names,
+        }));
+        if cmds.is_empty() {
+            config_only.push(sec.name);
         } else {
-            let verbs: Vec<String> = group
-                .iter()
-                .map(|c| {
-                    let tail = if c.path.len() > 1 {
-                        c.path[1..].join(" ")
-                    } else {
-                        "(run)".into()
-                    };
-                    if c.needs_gpu { format!("{tail}*") } else { tail }
-                })
-                .collect();
-            writeln!(text, "  {noun:<18} {}  (`rendom help {noun}`)", verbs.join(" | ")).ok();
+            writeln!(text, "  {:<9} {}", sec.name, format_command_names(&cmds)).ok();
         }
     }
     writeln!(text).ok();
+    if !config_only.is_empty() {
+        writeln!(
+            text,
+            "Config/recipe sections ({}): see `rendom guide <section>`.",
+            config_only.join(", ")
+        )
+        .ok();
+    }
     writeln!(
         text,
-        "* = uses GPU. Run `rendom help <command>` or `rendom <command> --help` for usage, arguments, example and errors."
+        "Run `rendom help <section>` for one-line descriptions, or `rendom help <command>` for flags and examples."
     )
     .ok();
 
@@ -1192,6 +1460,7 @@ fn list_all_help(json_mode: bool) -> Output {
             json!({
                 "name": c.name(),
                 "topic": c.topic,
+                "section": section_of_topic(c.topic).unwrap_or("begin"),
                 "summary": c.summary,
                 "usage": c.usage,
                 "needs_gpu": c.needs_gpu,
@@ -1201,8 +1470,12 @@ fn list_all_help(json_mode: bool) -> Output {
     Output::Json(Envelope {
         command: "help".into(),
         result: Ok((
-            json!({"commands": items, "text": text}),
-            vec!["rendom help frame".into(), "rendom guide".into()],
+            json!({"sections": sections_json, "commands": items, "text": text}),
+            vec![
+                "rendom help watching".into(),
+                "rendom help frame".into(),
+                "rendom guide".into(),
+            ],
         )),
     })
 }
@@ -1658,7 +1931,7 @@ fn list_tables() -> (String, Value, Vec<String>) {
 }
 
 /// Makers that need another thing: name, what they do, and their knobs.
-fn makers() -> [(&'static str, &'static str, Vec<Knob>); 2] {
+pub(crate) fn makers() -> [(&'static str, &'static str, Vec<Knob>); 2] {
     [
         (
             "lie",
@@ -1961,9 +2234,6 @@ fn detail_quality(name: &str) -> Result<(String, Value, Vec<String>), Error> {
     Ok((text, item, vec!["rendom guide rendering".into()]))
 }
 
-/// How every command ends that writes a revision of a scene: said once in the list, for it stands in twenty lines.
-const WRITERS: [&str; 5] = ["conflict", "held", "locked", "not_found", "rev_conflict"];
-
 fn list_errors() -> (String, Value, Vec<String>) {
     let mut by_code: BTreeMap<&'static str, (BTreeSet<i32>, BTreeSet<String>, &'static str)> =
         BTreeMap::new();
@@ -1985,50 +2255,31 @@ fn list_errors() -> (String, Value, Vec<String>) {
         entry.1.insert(who.to_owned());
     }
 
-    let mut text = format!(
-        "ERRORS ({})  `rendom guide list errors CODE`\n* = scene.{}\n",
-        by_code.len(),
-        WRITERS.join("|"),
-    );
-    // Commands that end in the same ways share a line, and codes of one family their first word.
-    let mut lines: Vec<(Vec<String>, BTreeSet<&str>)> = Vec::new();
-    let of_commands = table::all().into_iter().map(|cmd| (cmd.name(), cmd.errors.iter().map(|error| error.code).collect()));
-    let mut extra: Vec<(String, BTreeSet<&str>)> = Vec::new();
-    for (code, _, who, _) in EXTRA_ERRORS {
-        match extra.iter_mut().find(|(name, _)| name == who) {
-            Some((_, codes)) => _ = codes.insert(code),
-            None => extra.push(((*who).to_owned(), BTreeSet::from([*code]))),
-        }
-    }
-    for (name, codes) in of_commands.chain(extra) {
-        match lines.iter_mut().find(|(_, known)| *known == codes) {
-            Some((names, _)) if !names.contains(&name) => names.push(name),
-            Some(_) => {}
-            None => lines.push((vec![name], codes)),
-        }
-    }
-    for (names, codes) in &lines {
-        let mut families: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for (family, rest) in codes.iter().filter_map(|code| code.split_once('.')) {
+    let mut families: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for code in by_code.keys() {
+        if let Some((family, rest)) = code.split_once('.') {
             families.entry(family).or_default().push(rest);
         }
-        if let Some(scene) = families.get_mut("scene")
-            && WRITERS.iter().all(|one| scene.contains(one))
-        {
-            scene.retain(|one| !WRITERS.contains(one));
-            scene.insert(0, "*");
-        }
-        let families: Vec<String> = families
-            .iter()
-            .map(|(family, rest)| match *family {
-                // written out, for these stand in no other line
-                "operator" if names[0].contains(" / ") => format!("operator.{}", rest.join(" operator.")),
-                _ => format!("{family}.{}", rest.join("|")),
-            })
-            .collect();
-        let compact_names = compact_command_names(names);
-        writeln!(text, "{}: {}", compact_names, families.join(" ")).ok();
     }
+
+    let mut text = format!(
+        "ERRORS ({}) — run `rendom guide list errors <code|command>` for details\n\n",
+        by_code.len(),
+    );
+    for (family, rest) in &families {
+        if *family == "operator" {
+            // Spelled out so engine-only operator errors remain directly searchable.
+            let full: Vec<String> = rest.iter().map(|r| format!("operator.{r}")).collect();
+            writeln!(text, "  {}", full.join(" ")).ok();
+        } else {
+            writeln!(text, "  {family}.{}", rest.join("|")).ok();
+        }
+    }
+    writeln!(
+        text,
+        "\nInspect one command's errors: `rendom guide list errors <command>` (e.g. `scene set`)."
+    )
+    .ok();
 
     let mut items = Vec::with_capacity(by_code.len());
     for (code, (exits, cmds, when)) in &by_code {
@@ -2047,61 +2298,6 @@ fn list_errors() -> (String, Value, Vec<String>) {
         Value::Array(items),
         vec!["rendom guide errors".into()],
     )
-}
-
-fn compact_command_names(names: &[String]) -> String {
-    let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
-    for name in names {
-        if let Some((head, tail)) = name.split_once(' ') {
-            if let Some((_, list)) = grouped.iter_mut().find(|(k, _)| k == head) {
-                list.push(tail.to_owned());
-            } else {
-                grouped.push((head.to_owned(), vec![tail.to_owned()]));
-            }
-        } else {
-            grouped.push((name.clone(), Vec::new()));
-        }
-    }
-    grouped
-        .into_iter()
-        .map(|(head, tails)| {
-            if tails.is_empty() {
-                head
-            } else if tails.len() == 1 {
-                format!("{head} {}", tails[0])
-            } else if tails.len() >= 6 {
-                format!("{head} *")
-            } else {
-                // Also fold repeated two-word sub-prefixes (e.g. `scene motion add|list|remove`).
-                let mut sub: Vec<(String, Vec<String>)> = Vec::new();
-                for tail in tails {
-                    if let Some((a, b)) = tail.split_once(' ') {
-                        if let Some((_, rest)) = sub.iter_mut().find(|(k, _)| k == a) {
-                            rest.push(b.to_owned());
-                        } else {
-                            sub.push((a.to_owned(), vec![b.to_owned()]));
-                        }
-                    } else {
-                        sub.push((tail, Vec::new()));
-                    }
-                }
-                let joined: Vec<String> = sub
-                    .into_iter()
-                    .map(|(a, rest)| {
-                        if rest.is_empty() {
-                            a
-                        } else if rest.len() == 1 {
-                            format!("{a} {}", rest[0])
-                        } else {
-                            format!("{a} {}", rest.join("|"))
-                        }
-                    })
-                    .collect();
-                format!("{head} {}", joined.join("|"))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 fn detail_error(code: &str) -> Result<(String, Value, Vec<String>), Error> {
@@ -2151,7 +2347,7 @@ fn detail_error(code: &str) -> Result<(String, Value, Vec<String>), Error> {
     Ok((text, found.clone(), vec!["rendom guide errors".into()]))
 }
 
-fn error_output(command: &str, error: Error, json_mode: bool) -> Output {
+pub(crate) fn error_output(command: &str, error: Error, json_mode: bool) -> Output {
     let exit = error.failure.exit_code();
     if json_mode {
         return Output::Json(Envelope {
@@ -2208,7 +2404,7 @@ fn format_range(range: Option<(f64, f64)>) -> String {
 }
 
 /// Cleans test-only fence tags (`gpu`, `expect`, `scene`, `time`, `fail=N`) to standard Markdown.
-fn render_markdown(raw: &str) -> String {
+pub(crate) fn render_markdown(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for line in raw.lines() {
         if let Some(rest) = line.strip_prefix("```") {

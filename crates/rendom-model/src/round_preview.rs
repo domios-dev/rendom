@@ -1,7 +1,8 @@
 use crate::check::{Check, check};
 use crate::maps::{corners, place, source_picture, tangent};
+use crate::part_conflicts::{FaceFight, FightKind, fighting_face_mask};
 use crate::planar::make_tree;
-use crate::quality::{TriangleQuality, audit, key};
+use crate::quality::{TriangleQuality, audit, bad_slivers, key};
 use crate::regions::{RegionKind, Regions};
 use crate::view::{AXES, Sample, View, raster_view};
 use parry3d::{math::Vector, query::PointQuery, shape::TriMesh};
@@ -42,9 +43,18 @@ pub struct RegionTag {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct BevelSpotCheck {
+    pub spot: String,
+    pub at_m: Vec3,
+    pub shading_rms: f32,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct Verdict {
     pub accepted: bool,
     pub reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cures: Vec<String>,
     pub next: Option<String>,
 }
 
@@ -68,11 +78,48 @@ pub fn judge_model(
     accept_sharp: bool,
 ) -> Verdict {
     let mut reasons = Vec::new();
+    let mut cures = Vec::new();
     if !report.closed {
         reasons.push(format!(
             "not closed ({} boundary, {} non-manifold edges)",
             report.boundary_edges, report.non_manifold_edges
         ));
+    }
+    let total_fights = report.face_fights.len();
+    for fight in report.face_fights.iter().take(3) {
+        let [x, y, z] = fight.at_m;
+        match fight.kind {
+            FightKind::Coplanar => {
+                let area = if fight.area_cm2 >= 1.0 {
+                    format!("{:.1} cm2", fight.area_cm2)
+                } else {
+                    format!("{:.2} cm2", fight.area_cm2)
+                };
+                reasons.push(format!(
+                    "faces of {} and {} fight at ({x:.3},{y:.3},{z:.3}) ({area})",
+                    fight.part_a, fight.part_b
+                ));
+            }
+            FightKind::ShallowPoke => {
+                let over = fight.overhang_mm.unwrap_or(fight.gap_mm);
+                let bev = fight.bevel_mm.unwrap_or(0.0);
+                reasons.push(format!(
+                    "{} sticks out through {} by {:.1} mm (bevel {:.0} mm) at ({x:.3},{y:.3},{z:.3})",
+                    fight.part_a, fight.part_b, over, bev
+                ));
+            }
+        }
+    }
+    if total_fights > 3 {
+        reasons.push(format!("+{} more part conflicts", total_fights - 3));
+    }
+    for fight in &report.face_fights {
+        if cures.len() >= 3 {
+            break;
+        }
+        if !cures.contains(&fight.cure) {
+            cures.push(fight.cure.clone());
+        }
     }
     if quality.flat_stars > 0 {
         reasons.push(format!("{} stars on flat faces", quality.flat_stars));
@@ -110,12 +157,17 @@ pub fn judge_model(
     }
     let span = mesh.size().into_iter().fold(0.0_f32, f32::max);
     let is_faceted = !is_living && (report.hard_edges.hard_m > 0.25 * span || quality.flat_stars > 0);
+    let has_clean_bevels = report.closed
+        && quality.flat_stars == 0
+        && report.hard_edges.razor_percent < 5.0;
     // Living rigged animals (e.g. a 0.5 m cat with face, ears, paws, eyes, whiskers, and bending
     // joint loops) need up to 16,000 triangles at near hero distance regardless of small physical span.
     let max_tris = if is_living {
         ((span * 24000.0).round() as usize).clamp(16000, 28000)
-    } else if is_faceted {
+    } else if is_faceted && !has_clean_bevels {
         ((span * 2500.0).round() as usize).clamp(2000, 12000)
+    } else if is_faceted {
+        ((span * 4000.0).round() as usize).clamp(2500, 16000)
     } else {
         ((span * 6000.0).round() as usize).clamp(6000, 24000)
     };
@@ -130,6 +182,8 @@ pub fn judge_model(
     let accepted = reasons.is_empty();
     let next = if accepted {
         None
+    } else if let Some(first_cure) = cures.first() {
+        Some(first_cure.clone())
     } else if is_faceted {
         Some(
             "For boards, stones and hard-edged props: build it from parts with direct bevels (rendom model make / parts.json) and bake surface grain into a normal map."
@@ -144,6 +198,7 @@ pub fn judge_model(
     Verdict {
         accepted,
         reasons,
+        cures,
         next,
     }
 }
@@ -151,6 +206,9 @@ pub fn judge_model(
 pub struct RoundPreview {
     pub metrics: RoundMetrics,
     pub verdict: Verdict,
+    pub face_fights: Vec<FaceFight>,
+    pub conflict_points: Vec<Vec3>,
+    pub bevel_checks: Vec<BevelSpotCheck>,
     pub shaded: Vec<Pixel>,
     pub wire: Vec<Pixel>,
     pub quality: Vec<Pixel>,
@@ -373,8 +431,19 @@ impl RoundReference {
         let same = std::ptr::eq(heavy, mesh);
         let target = if same { None } else { Some(make_tree(mesh)?) };
         let (quality, marks, angles) = audit(mesh);
+        let bad_sliver = bad_slivers(mesh, &marks, &angles);
         let check_report = check(mesh, 2048);
         let verdict = judge_model(mesh, &check_report, &quality, false);
+        let fight_mask = fighting_face_mask(mesh, &check_report.face_fights);
+        let conflict_points: Vec<Vec3> = check_report.face_fights.iter().map(|f| f.at_m).collect();
+        let conflict_px: Vec<[f32; 2]> = conflict_points
+            .iter()
+            .take(6)
+            .map(|&p| {
+                let q = self.view.project(p);
+                [q[0], q[1]]
+            })
+            .collect();
         let heavy_mats = face_materials(heavy);
         let mesh_mats = face_materials(mesh);
         let mut result = RoundPreview {
@@ -385,6 +454,9 @@ impl RoundReference {
                 shading_rms: 0.0,
             },
             verdict,
+            face_fights: check_report.face_fights,
+            conflict_points: conflict_points.clone(),
+            bevel_checks: Vec::new(),
             shaded: Vec::with_capacity(faces.len()),
             wire: Vec::with_capacity(faces.len()),
             quality: Vec::with_capacity(faces.len()),
@@ -455,23 +527,34 @@ impl RoundReference {
             let projected = vertices.map(|c| self.view.project(c.place));
             let x = (i % PANEL as usize) as f32 + 0.5;
             let y = (i / PANEL as usize) as f32 + 0.5;
+            let on_fight_ring = conflict_px.iter().any(|c| {
+                let r = (c[0] - x).hypot(c[1] - y);
+                (6.0..=8.2).contains(&r)
+            });
             let mark = (0..3).any(|j| {
                 (projected[j][0] - x).hypot(projected[j][1] - y) < 2.4
                     && marks.contains(&key(vertices[j].place))
             });
-            result.quality.push(if mark {
+            result.quality.push(if on_fight_ring {
+                [255, 72, 132]
+            } else if fight_mask.get(b.face as usize).copied().unwrap_or(false) {
+                [235, 58, 108]
+            } else if mark {
                 [255, 213, 100]
-            } else if angles[b.face as usize] < 15.0 {
+            } else if bad_sliver[b.face as usize] {
                 [216, 79, 74]
             } else {
                 tone.map(|c| c / 2 + 25)
             });
         }
 
-        // Render a 2.8x close-up wire crop centred on the worst visible place (or mesh centre).
-        let focus = main_worst_point
-            .filter(|_| main_worst_mm > 0.01)
+        // Render a 2.8x close-up wire crop centred on the worst face fight (if any),
+        // otherwise the worst visible error place, or mesh centre.
+        let focus_fight = conflict_points.first().copied();
+        let focus = focus_fight
+            .or_else(|| main_worst_point.filter(|_| main_worst_mm > 0.01))
             .unwrap_or_else(|| mesh.middle());
+        let has_crosshair = focus_fight.is_some() || main_worst_mm > 0.01;
         let crop_view = View {
             axes: self.view.axes,
             middle: focus,
@@ -485,7 +568,7 @@ impl RoundReference {
             let y = (i / PANEL as usize) as f32 + 0.5;
             let dx = (x - focus_px[0]).abs();
             let dy = (y - focus_px[1]).abs();
-            let on_crosshair = main_worst_mm > 0.01
+            let on_crosshair = has_crosshair
                 && ((dx < 1.0 && (4.0..=11.0).contains(&dy))
                     || (dy < 1.0 && (4.0..=11.0).contains(&dx)));
             if on_crosshair {

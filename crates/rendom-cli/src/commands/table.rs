@@ -747,7 +747,7 @@ const TABLE_ERRORS: &[ErrorDoc] = &[
 pub const COMMANDS: &[Command] = &[
     Command {
         path: &["table", "make"],
-        topic: "scene",
+        topic: "tables",
         summary: "Make the tables anew that are out of date, as one revision.",
         usage: MAKE_USAGE,
         args: MAKE_ARGS,
@@ -795,7 +795,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["table", "clean"],
-        topic: "scene",
+        topic: "tables",
         summary: "Show table files no longer in use; --yes removes them.",
         usage: CLEAN_USAGE,
         args: CLEAN_ARGS,
@@ -811,7 +811,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["table", "show"],
-        topic: "scene",
+        topic: "tables",
         summary: "Show columns and rows of a table as text and JSON.",
         usage: SHOW_USAGE,
         args: SHOW_ARGS,
@@ -827,7 +827,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["table", "filter"],
-        topic: "scene",
+        topic: "tables",
         summary: "Filter rows of a table by column or component.",
         usage: FILTER_USAGE,
         args: FILTER_ARGS,
@@ -843,7 +843,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["table", "set"],
-        topic: "scene",
+        topic: "tables",
         summary: "Change selected rows of an object's table as one revision.",
         usage: SET_USAGE,
         args: SET_ARGS,
@@ -859,7 +859,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["table", "convert"],
-        topic: "scene",
+        topic: "tables",
         summary: "Convert a JSON table, a scene or a film folder to .rtab; old files stay.",
         usage: CONVERT_USAGE,
         args: CONVERT_ARGS,

@@ -605,13 +605,13 @@ impl Displayed {
         let mut chosen_pose = None;
         self.gizmo = marker_ref.and_then(|marker| {
             (chosen == Some(marker.name.as_ref())).then_some(())?;
-            let yaw = scene
+            let object = scene
                 .source
                 .objects
                 .iter()
-                .find(|object| object.name.as_str() == marker.name.as_ref())?
-                .yaw;
-            chosen_pose = Some((marker.bounds.middle, yaw));
+                .find(|object| object.name.as_str() == marker.name.as_ref())?;
+            let angles = [object.pitch, object.roll, object.yaw];
+            chosen_pose = Some((marker.bounds.middle, angles));
             let area = (
                 self.size.0,
                 self.size.1.saturating_sub(bottom_space as usize),
@@ -624,9 +624,11 @@ impl Displayed {
                 desc.width as f32 / desc.height as f32,
                 scale,
                 input.gizmo_mode(),
-                yaw,
+                angles,
             )
         });
+        let show_three_axes = input.gizmo_mode() == super::gizmo::Mode::Rotate
+            || chosen_pose.is_some_and(|(_, [pitch, roll, _])| pitch != 0.0 || roll != 0.0);
         self.inspector = chosen.and_then(|_| {
             layout.map(|layout| {
                 Inspector::new(
@@ -634,6 +636,7 @@ impl Displayed {
                     self.gizmo.as_ref().map(|gizmo| gizmo.centre),
                     dirty,
                     can_undo,
+                    show_three_axes,
                 )
             })
         });
@@ -1691,7 +1694,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         selection.edits = history.current.clone();
                         selection.required_edit = match request.edit {
                             Some(
-                                EditAction::Move(_) | EditAction::Turn(_) | EditAction::Size { .. },
+                                EditAction::Move(_)
+                                | EditAction::Turn { .. }
+                                | EditAction::Size { .. },
                             ) => next_chosen.as_deref().map(str::to_owned),
                             _ => None,
                         };

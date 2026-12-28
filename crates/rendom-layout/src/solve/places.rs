@@ -109,13 +109,15 @@ pub(crate) fn validate_object_relations(
             format!("give two finite numbers in metres for {name}.aside"),
         ));
     }
-    if !o.yaw.is_finite() {
-        errors.push(Error::new(
-            Failure::Refused,
-            "place.invalid",
-            format!("{name}: yaw is not finite"),
-            format!("give a finite angle in degrees for {name}.yaw"),
-        ));
+    for (angle_name, value) in [("yaw", o.yaw), ("pitch", o.pitch), ("roll", o.roll)] {
+        if !value.is_finite() {
+            errors.push(Error::new(
+                Failure::Refused,
+                "place.invalid",
+                format!("{name}: {angle_name} is not finite"),
+                format!("give a finite angle in degrees for {name}.{angle_name}"),
+            ));
+        }
     }
     if let Some(ref inside) = o.inside {
         if o.on.is_none() {
@@ -375,7 +377,8 @@ fn entity_bounds_phase1_inner(
                 stack,
                 centres,
             )?;
-            let he = world_half_extents(sizes[m], obj_map[m].yaw);
+            let om = obj_map[m];
+            let he = world_half_extents(sizes[m], om.yaw, om.pitch, om.roll);
             for i in 0..3 {
                 lo[i] = lo[i].min(c[i] - he[i]);
                 hi[i] = hi[i].max(c[i] + he[i]);
@@ -394,7 +397,8 @@ fn entity_bounds_phase1_inner(
             stack,
             centres,
         )?;
-        let he = world_half_extents(sizes[name], obj_map[name].yaw);
+        let on = obj_map[name];
+        let he = world_half_extents(sizes[name], on.yaw, on.pitch, on.roll);
         Ok((
             [c[0] - he[0], c[1] - he[1], c[2] - he[2]],
             [c[0] + he[0], c[1] + he[1], c[2] + he[2]],
@@ -430,7 +434,7 @@ pub(crate) fn solve_object_phase1(
     }
     stack.push(name.clone());
     let o = obj_map[name];
-    let he = world_half_extents(sizes[name], o.yaw);
+    let he = world_half_extents(sizes[name], o.yaw, o.pitch, o.roll);
     let mut c = [f64::NAN; 3];
 
     if let Some(ref at) = o.at {

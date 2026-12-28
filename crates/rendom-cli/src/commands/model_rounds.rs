@@ -15,8 +15,8 @@ use rendom_core::math::Vec3;
 use rendom_core::{Envelope, Error, Failure};
 use rendom_mesh::Mesh;
 use rendom_model::{
-    BACKGROUND, EvenOptions, Limit, PANEL, RegionTag, Regions, RoundMetrics, RoundPreview,
-    RoundReference, SHADED_PANEL,
+    BACKGROUND, BevelSpotCheck, EvenOptions, Limit, PANEL, RegionTag, Regions, RoundMetrics,
+    RoundPreview, RoundReference, SHADED_PANEL,
 };
 use rendom_sheet::{
     Canvas,
@@ -102,6 +102,14 @@ const CPU_ARG: Arg = Arg {
     default: "off",
     about: "Draw shaded views on CPU instead of the GPU studio path tracer.",
 };
+const JSON_ARG: Arg = Arg {
+    name: "--json",
+    value: "",
+    required: false,
+    unit: "switch",
+    default: "off",
+    about: "Print one JSON envelope instead of text.",
+};
 const NAME_ARG: Arg = Arg {
     name: "--name",
     value: "ID=NAME",
@@ -138,10 +146,11 @@ pub const COMMANDS: &[Command] = &[
 
 const TRY: Command = Command {
     path: &["model", "try"],
-    topic: "meshes",
+    topic: "rounds",
     summary: "Compare modelling methods on one sheet under engine grazing light.",
     usage: "rendom model try IN.glb|SPEC.parts.json [--ways LIST] [--against HEAVY.glb] [--function NAME=FILE.slang] [--origin X,Y,Z] [--map-size N] [--error MM] [--name ID=NAME]... [--cpu] [--out NEW_FOLDER] [--json]",
     args: &[
+        JSON_ARG,
         INPUT,
         WAYS,
         AGAINST_ARG,
@@ -780,6 +789,85 @@ fn render_column_shaded(
         candidate.preview.metrics.shading_rms =
             (sq_sum / (1 + studio::PROBE_LIGHTS.len()) as f64).sqrt() as f32;
     }
+
+    // Cheap 4x bevel close-up shading check for mapped candidates against an external heavy mesh:
+    // measures per-spot shading difference around foot/upper/mid bevels and flags severe breaks.
+    let has_mapped_candidate = columns.iter().enumerate().any(|(i, c)| {
+        Some(i) != source_col
+            && c.result.as_ref().is_ok_and(|cand| {
+                cand.mesh
+                    .materials
+                    .iter()
+                    .any(|m| m.normal_picture.is_some())
+            })
+    });
+    if has_mapped_candidate && has_external_glb_ref {
+        const CROP_SIZE: u32 = 128;
+        const CROP_SAMPLES: u32 = 16;
+        const CROP_VFOV: f64 = 9.0;
+        const BEVEL_BREAK_LIMIT: f32 = 0.18;
+        let spots = studio::auto_bevel_spots(&reference.mesh);
+        let mut ref_crops = Vec::with_capacity(spots.len());
+        for &(_, _, tw, cw) in &spots {
+            ref_crops.push(studio.render_bevel_crop(
+                &ref_glb_path,
+                &reference.mesh,
+                [CROP_SIZE, CROP_SIZE],
+                studio::GRAZING_LIGHT,
+                cw,
+                tw,
+                CROP_VFOV,
+                CROP_SAMPLES,
+            )?);
+        }
+        for (i, (column, glb_path)) in columns.iter_mut().zip(glb_paths).enumerate() {
+            if Some(i) == source_col || glb_path.as_os_str().is_empty() {
+                continue;
+            }
+            let Ok(candidate) = column.result.as_mut() else {
+                continue;
+            };
+            if !candidate
+                .mesh
+                .materials
+                .iter()
+                .any(|m| m.normal_picture.is_some())
+            {
+                continue;
+            }
+            let mut checks = Vec::with_capacity(spots.len());
+            for (&(name, at_m, tw, cw), ref_img) in spots.iter().zip(&ref_crops) {
+                let img = studio.render_bevel_crop(
+                    glb_path,
+                    &candidate.mesh,
+                    [CROP_SIZE, CROP_SIZE],
+                    studio::GRAZING_LIGHT,
+                    cw,
+                    tw,
+                    CROP_VFOV,
+                    CROP_SAMPLES,
+                )?;
+                checks.push(BevelSpotCheck {
+                    spot: name.to_owned(),
+                    at_m,
+                    shading_rms: studio::rms_luma_diff(ref_img, &img),
+                });
+            }
+            if let Some(worst) = checks
+                .iter()
+                .max_by(|a, b| a.shading_rms.total_cmp(&b.shading_rms))
+                && worst.shading_rms > BEVEL_BREAK_LIMIT
+            {
+                candidate.preview.verdict.accepted = false;
+                candidate.preview.verdict.reasons.push(format!(
+                    "bevel shading breaks at {} (4x Δ {:.3})",
+                    worst.spot, worst.shading_rms
+                ));
+                candidate.preview.conflict_points.push(worst.at_m);
+            }
+            candidate.preview.bevel_checks = checks;
+        }
+    }
     Ok(())
 }
 
@@ -852,6 +940,25 @@ fn draw_pill(canvas: &mut Canvas, x: i32, y: i32, text: &str, color: [u8; 3]) {
     let ph = th as i32 + 4;
     canvas.fill_rect(x, y, pw, ph, PILL_BG);
     draw_text(canvas, x + 5, y + 2, text, 11.5, color, true);
+}
+
+fn draw_target_ring(canvas: &mut Canvas, cx: i32, cy: i32, radius: i32, color: [u8; 3]) {
+    let r_out = (radius + 1) * (radius + 1);
+    let r_in = (radius - 2).max(1) * (radius - 2).max(1);
+    for dy in -(radius + 1)..=(radius + 1) {
+        for dx in -(radius + 1)..=(radius + 1) {
+            let d2 = dx * dx + dy * dy;
+            if d2 >= r_in && d2 <= r_out {
+                canvas.set_pixel(cx + dx, cy + dy, color);
+            }
+        }
+    }
+    for d in (radius + 3)..=(radius + 8) {
+        canvas.set_pixel(cx + d, cy, color);
+        canvas.set_pixel(cx - d, cy, color);
+        canvas.set_pixel(cx, cy + d, color);
+        canvas.set_pixel(cx, cy - d, color);
+    }
 }
 
 fn draw_grid_ticks(canvas: &mut Canvas, left: i32, top: i32, size: i32) {
@@ -1049,8 +1156,30 @@ pub(super) fn sheet(
         draw_text(&mut canvas, left + 4, 32, &numbers, 13.5, MUTED, false);
         let is_source = column.label == "source" || column.label.starts_with("before");
         if !is_source && !p.verdict.accepted {
-            let note = truncate_chars(&p.verdict.summary(), 58);
-            draw_text(&mut canvas, left + 4, 52, &note, 12.0, RED, true);
+            let note = truncate_chars(&p.verdict.summary(), 68);
+            draw_text(&mut canvas, left + 4, 52, &note, 11.5, RED, true);
+        } else if let Some(worst_bevel) = p
+            .bevel_checks
+            .iter()
+            .max_by(|a, b| a.shading_rms.total_cmp(&b.shading_rms))
+        {
+            let prefix = column
+                .diff_note
+                .as_deref()
+                .map(|d| format!("{d}  ·  "))
+                .unwrap_or_default();
+            draw_text(
+                &mut canvas,
+                left + 4,
+                52,
+                &format!(
+                    "{prefix}bevel 4x Δ {:.3} (worst: {})",
+                    worst_bevel.shading_rms, worst_bevel.spot
+                ),
+                11.5,
+                ACCENT,
+                false,
+            );
         } else if let Some(ref note) = column.diff_note {
             draw_text(&mut canvas, left + 4, 52, note, 12.5, ACCENT, false);
         } else if let Some(pt) = p.worst_point
@@ -1072,17 +1201,47 @@ pub(super) fn sheet(
         // Row 1: Large 480x480 shaded panel (engine GPU grazing light or CPU fallback)
         if let Some(ref pixels) = candidate.shaded_gpu {
             draw_panel_sized(&mut canvas, left, shaded_top, SHADED_PANEL, SHADED_PANEL, pixels);
+            for &pt in p.conflict_points.iter().take(4) {
+                if let Some([px, py]) =
+                    studio::project_studio_point(&candidate.mesh, pt, SHADED_PANEL)
+                {
+                    let cx = left + (px.round() as i32).clamp(12, SHADED_PANEL as i32 - 12);
+                    let cy = shaded_top + (py.round() as i32).clamp(12, SHADED_PANEL as i32 - 12);
+                    draw_target_ring(&mut canvas, cx, cy, 13, [255, 72, 132]);
+                }
+            }
         } else {
             let cpu = reference
                 .preview
                 .shaded_cpu(&reference.mesh, &candidate.mesh, SHADED_PANEL);
             draw_panel_sized(&mut canvas, left, shaded_top, SHADED_PANEL, SHADED_PANEL, &cpu);
+            for &pt in p.conflict_points.iter().take(4) {
+                let pct = reference.preview.project_percent(pt);
+                let cx = left
+                    + ((pct[0] * SHADED_PANEL as f32 / 100.0).round() as i32)
+                        .clamp(12, SHADED_PANEL as i32 - 12);
+                let cy = shaded_top
+                    + ((pct[1] * SHADED_PANEL as f32 / 100.0).round() as i32)
+                        .clamp(12, SHADED_PANEL as i32 - 12);
+                draw_target_ring(&mut canvas, cx, cy, 13, [255, 72, 132]);
+            }
         }
         draw_grid_ticks(&mut canvas, left, shaded_top, SHADED_PANEL as i32);
 
-        // Row 2 (2x2 diagnostic tiles): Wire (worst zoom), Stars/slivers, Surface/Formula error, Regions
+        // Row 2 (2x2 diagnostic tiles): Wire (worst/fight zoom), Stars/slivers, Surface/Formula error, Regions
         draw_panel(&mut canvas, left, diag_top, &p.wire);
-        draw_pill(&mut canvas, left + 4, diag_top + 4, "Wire (worst zoom)", LABEL);
+        let wire_title = if p.conflict_points.is_empty() {
+            "Wire (worst zoom)"
+        } else {
+            "Wire (fight zoom)"
+        };
+        draw_pill(
+            &mut canvas,
+            left + 4,
+            diag_top + 4,
+            wire_title,
+            if p.conflict_points.is_empty() { LABEL } else { RED },
+        );
 
         draw_panel(&mut canvas, left + tile, diag_top, &p.quality);
         draw_pill(
@@ -1118,7 +1277,7 @@ pub(super) fn sheet(
         SIDE,
         diag_row2_top + tile + 10,
         &format!(
-            "{error_label}: blue 0 mm to red {scale:.2} mm  |  yellow stars, red angles < 15 deg  |  box select: {}:x0,y0,x1,y1 (%)",
+            "{error_label}: blue 0 mm to red {scale:.2} mm  |  yellow stars, red bent slivers & face fights  |  box select: {}:x0,y0,x1,y1 (%)",
             letter(0)
         ),
         13.0,
@@ -1220,7 +1379,14 @@ fn publish(
                     "accepted": candidate.preview.verdict.accepted,
                     "summary": candidate.preview.verdict.summary(),
                     "reasons": candidate.preview.verdict.reasons,
+                    "cures": candidate.preview.verdict.cures,
                 });
+                if !candidate.preview.face_fights.is_empty() {
+                    row["face_fights"] = json!(candidate.preview.face_fights);
+                }
+                if !candidate.preview.bevel_checks.is_empty() {
+                    row["bevel_checks"] = json!(candidate.preview.bevel_checks);
+                }
                 if let Some(pt) = candidate.preview.worst_point
                     && let Some(rname) =
                         regions::nearest_region_name(&reference.regions, region_names, pt)

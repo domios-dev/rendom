@@ -23,7 +23,7 @@ rendom frame --scene scene.json --at 0f
 - `looks.finish.values.grain` (default `0.014`): film grain — `0` clean digital, `0.014` fine film default, `0.05` heavy stock.
 - `looks.finish.values.focus` / `still` / `bake` (defaults `0`): set `1` to aim samples at noisy mirrors, freeze resting noise, or calm bounce.
 
-At most one `picture.finish` per scene. One-word speed control: `rendom guide speed`. Existing looks: `rendom scene show`. All values: `rendom guide list materials finish`, `rendom guide list presets`.
+At most one `picture.finish` per scene. One-word speed control: `rendom guide speed`. All values: `rendom guide list materials finish`, `rendom guide list presets`.
 
 ## Picture
 

@@ -19,9 +19,9 @@ use crate::camera::{CameraSolveReport, solve_camera_intent, with_ways_out};
 use crate::spec::{
     CameraSpec, LayoutGroup, LayoutObject, LayoutScene, ParsedCamera, ShotCamera, SizeValue,
 };
-use rendom_core::math::turn_around;
+use rendom_core::math::rotate;
 use rendom_core::{Error, Failure, Name, Strikes, When};
-use rendom_scene::{CameraKey, Ease, Group, Look, Object, SCHEMA, Scene, Shot, WorldBox};
+use rendom_scene::{CameraKey, Ease, Group, Look, Object, SCHEMA, Scene, Shot, WorldBox, turn_from_angles};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A solved scene together with layout metadata needed by `check`, `probe`, `diff` and `show`.
@@ -99,16 +99,32 @@ pub(crate) fn unknown_name_error<'a>(
     )
 }
 
-/// Half-extents of a Z-rotated box along world X, Y, Z.
-pub(crate) fn world_half_extents(size: [f64; 3], yaw_deg: f32) -> [f64; 3] {
-    let r = f64::from(yaw_deg).to_radians();
-    let c = r.cos().abs();
-    let s = r.sin().abs();
-    [
-        0.5 * (size[0] * c + size[1] * s),
-        0.5 * (size[0] * s + size[1] * c),
-        0.5 * size[2],
-    ]
+/// Half-extents of a turned box along world X, Y, Z.
+pub(crate) fn world_half_extents(
+    size: [f64; 3],
+    yaw_deg: f32,
+    pitch_deg: f32,
+    roll_deg: f32,
+) -> [f64; 3] {
+    if pitch_deg == 0.0 && roll_deg == 0.0 {
+        let r = f64::from(yaw_deg).to_radians();
+        let c = r.cos().abs();
+        let s = r.sin().abs();
+        return [
+            0.5 * (size[0] * c + size[1] * s),
+            0.5 * (size[0] * s + size[1] * c),
+            0.5 * size[2],
+        ];
+    }
+    let q = turn_from_angles(yaw_deg, pitch_deg, roll_deg);
+    let ex = rotate(q, [1.0, 0.0, 0.0]);
+    let ey = rotate(q, [0.0, 1.0, 0.0]);
+    let ez = rotate(q, [0.0, 0.0, 1.0]);
+    [0, 1, 2].map(|k| {
+        0.5 * (size[0] * f64::from(ex[k]).abs()
+            + size[1] * f64::from(ey[k]).abs()
+            + size[2] * f64::from(ez[k]).abs())
+    })
 }
 
 /// Scales the written sizes of an object or all objects in a group once by `factor`, matching
@@ -341,6 +357,8 @@ pub fn solve(layout: &LayoutScene, strikes: &Strikes) -> Result<SolvedLayout, Er
             size_reason: o.size_reason.clone(),
             at: [c[0] as f32, c[1] as f32, c[2] as f32],
             yaw: o.yaw,
+            pitch: o.pitch,
+            roll: o.roll,
             look: look_name,
             seen: o.seen,
             casts: o.casts,
@@ -371,6 +389,7 @@ pub fn solve(layout: &LayoutScene, strikes: &Strikes) -> Result<SolvedLayout, Er
         groups: plain_groups,
         looks,
         tracks: layout.tracks.clone(),
+        links: layout.links.clone(),
         shots: solved_shots,
     };
     scene.settle();
@@ -544,10 +563,10 @@ fn world_boxes_for_entity(
     let make = |n: &Name| {
         let c = centres[n];
         let s = sizes[n];
-        let yaw = obj_map[n].yaw;
+        let o = obj_map[n];
         WorldBox {
             middle: [c[0] as f32, c[1] as f32, c[2] as f32],
-            turn: turn_around([0.0, 0.0, 1.0], yaw.to_radians()),
+            turn: turn_from_angles(o.yaw, o.pitch, o.roll),
             size: [s[0] as f32, s[1] as f32, s[2] as f32],
         }
     };

@@ -37,13 +37,17 @@ struct Arm {
     px_per_metre: f32,
 }
 
+const RING_STEPS: usize = 36;
+
 #[derive(Clone)]
 pub(super) struct Gizmo {
     pub centre: Point,
     arms: [Option<Arm>; 3],
+    rings: [Option<[Point; RING_STEPS]>; 3],
+    ring_signs: [f32; 3],
     pub mode: Mode,
     pub scale: f32,
-    yaw: f32,
+    angles: [f32; 3],
 }
 
 #[derive(Clone)]
@@ -84,6 +88,7 @@ fn project_onto(point: Point, start: Point, end: Point) -> f32 {
 }
 
 impl Gizmo {
+    /// `angles` are `[pitch, roll, yaw]` in degrees (axes `[X, Y, Z]`).
     pub fn project(
         lens: Camera,
         bounds: WorldBox,
@@ -91,7 +96,7 @@ impl Gizmo {
         aspect: f32,
         scale: f32,
         mode: Mode,
-        yaw: f32,
+        angles: [f32; 3],
     ) -> Option<Self> {
         let [x, y, w, h] = rect;
         let width = GIZMO_ARM * scale;
@@ -115,13 +120,56 @@ impl Gizmo {
                 px_per_metre: size / sample,
             })
         });
+        let px_per_metre = {
+            let mut sum = 0.0_f32;
+            let mut count = 0_u32;
+            for arm in arms.iter().flatten() {
+                sum += arm.px_per_metre;
+                count += 1;
+            }
+            if count > 0 {
+                sum / count as f32
+            } else {
+                width / sample
+            }
+        };
+        let world_r = (width / px_per_metre.max(1e-3)).max(1e-4);
+        let plane_axes: [([f32; 3], [f32; 3]); 3] = [
+            ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]), // X / pitch: YZ plane
+            ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]), // Y / roll:  XZ plane
+            ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), // Z / yaw:   XY plane
+        ];
+        let rings = std::array::from_fn(|axis| {
+            let (u3, v3) = plane_axes[axis];
+            let mut pts = [[0.0; 2]; RING_STEPS];
+            for (i, slot) in pts.iter_mut().enumerate() {
+                let t = i as f32 * (std::f32::consts::TAU / RING_STEPS as f32);
+                let (st, ct) = t.sin_cos();
+                let world = [
+                    bounds.middle[0] + world_r * (u3[0] * ct + v3[0] * st),
+                    bounds.middle[1] + world_r * (u3[1] * ct + v3[1] * st),
+                    bounds.middle[2] + world_r * (u3[2] * ct + v3[2] * st),
+                ];
+                let (screen, _) = lens.screen(world, aspect)?;
+                *slot = to_pixels(screen);
+            }
+            Some(pts)
+        });
+        let to_cam = [
+            lens.pos[0] - bounds.middle[0],
+            lens.pos[1] - bounds.middle[1],
+            lens.pos[2] - bounds.middle[2],
+        ];
+        let ring_signs = [0, 1, 2].map(|axis| if to_cam[axis] >= 0.0 { 1.0 } else { -1.0 });
         (centre[0] >= x && centre[0] < x + w && centre[1] >= y && centre[1] < y + h).then_some(
             Self {
                 centre,
                 arms,
+                rings,
+                ring_signs,
                 mode,
                 scale,
-                yaw,
+                angles,
             },
         )
     }
@@ -144,40 +192,40 @@ impl Gizmo {
         ])
     }
 
-    fn ring_axes(&self) -> (Point, Point) {
-        let radius = self.scale * GIZMO_ARM;
-        if let [Some(x), Some(y), _] = self.arms {
-            let perp = [-x.unit[1], x.unit[0]];
-            let cross = dot(y.unit, perp);
-            let along = dot(y.unit, x.unit);
-            let minor = cross.abs().max(0.35) * if cross < 0.0 { -1.0 } else { 1.0 };
-            let v = plus(times(x.unit, along * 0.5), times(perp, minor));
-            let v_len = distance(v).max(0.35);
-            let clamped_v = if v_len > 1.0 { times(v, v_len.recip()) } else { v };
-            return (times(x.unit, radius), times(clamped_v, radius));
+    fn ring_point_on(&self, axis: usize, angle: f32) -> Point {
+        if let Some(pts) = self.rings[axis] {
+            let scaled = angle.rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU
+                * RING_STEPS as f32;
+            let i0 = (scaled.floor() as usize) % RING_STEPS;
+            let i1 = (i0 + 1) % RING_STEPS;
+            let f = scaled - scaled.floor();
+            return plus(pts[i0], times(minus(pts[i1], pts[i0]), f));
         }
-        ([radius, 0.0], [0.0, radius])
-    }
-
-    fn ring_point(&self, angle: f32) -> Point {
-        let (u, v) = self.ring_axes();
-        plus(self.centre, plus(times(u, angle.cos()), times(v, angle.sin())))
+        let radius = self.scale * GIZMO_ARM;
+        plus(self.centre, [radius * angle.cos(), radius * angle.sin()])
     }
 
     pub fn hit(&self, point: Point) -> Option<Handle> {
         if self.mode == Mode::Rotate {
             let catch = self.scale * GIZMO_AXIS_HIT * 0.5;
-            let count = 36;
-            let step = std::f32::consts::TAU / count as f32;
-            let nearest = (0..count)
-                .map(|index| {
-                    let a = self.ring_point(index as f32 * step);
-                    let b = self.ring_point((index + 1) as f32 * step);
-                    let on = plus(a, times(minus(b, a), project_onto(point, a, b)));
-                    distance(minus(point, on))
-                })
-                .fold(f32::INFINITY, f32::min);
-            return (nearest <= catch).then_some(Handle::Axis(2));
+            let mut best: Option<(f32, usize)> = None;
+            for axis in 0..3 {
+                let Some(pts) = self.rings[axis] else {
+                    continue;
+                };
+                let nearest = (0..RING_STEPS)
+                    .map(|i| {
+                        let a = pts[i];
+                        let b = pts[(i + 1) % RING_STEPS];
+                        let on = plus(a, times(minus(b, a), project_onto(point, a, b)));
+                        distance(minus(point, on))
+                    })
+                    .fold(f32::INFINITY, f32::min);
+                if nearest <= catch && best.is_none_or(|(d, _)| nearest < d) {
+                    best = Some((nearest, axis));
+                }
+            }
+            return best.map(|(_, axis)| Handle::Axis(axis));
         }
         let arm = self
             .arms
@@ -255,25 +303,73 @@ impl Gizmo {
             font.draw(canvas, px, py, text, size, colour);
         };
         if self.mode == Mode::Rotate {
-            let held = active == Some(Handle::Axis(2));
-            let (dash, gap) = GIZMO_AXIS_PATTERN[2].expect("Z has dashes");
-            let pitch = if held { 5.0 } else { dash + gap };
-            let count = (std::f32::consts::TAU * GIZMO_ARM / pitch).ceil() as usize;
-            let step = std::f32::consts::TAU / count as f32;
-            for index in 0..count {
-                let at = index as f32 * step;
-                let end = at + if held { step } else { step * dash / pitch };
-                segment(canvas, self.ring_point(at), self.ring_point(end), 2, held);
+            // Paint inactive rings first so an active 2px orange ring always reads cleanly on top.
+            let mut order = [0usize, 1, 2];
+            if let Some(Handle::Axis(active_axis)) = active
+                && active_axis < 3
+            {
+                let mut rest = [0usize; 3];
+                let mut k = 0;
+                for axis in 0..3 {
+                    if axis != active_axis {
+                        rest[k] = axis;
+                        k += 1;
+                    }
+                }
+                rest[2] = active_axis;
+                order = rest;
             }
-            let (u, _) = self.ring_axes();
-            let u_len = distance(u).max(1.0);
-            let out = times(u, u_len.recip());
-            label(
-                canvas,
-                plus(self.ring_point(0.0), times(out, self.scale * (GIZMO_END + 4.0))),
-                2,
-                held,
-            );
+            let label_angles = [
+                std::f32::consts::FRAC_PI_4,
+                3.0 * std::f32::consts::FRAC_PI_4,
+                -std::f32::consts::FRAC_PI_4,
+            ];
+            for axis in order {
+                if self.rings[axis].is_none() {
+                    continue;
+                }
+                let held = active == Some(Handle::Axis(axis));
+                if let Some((dash, gap)) = GIZMO_AXIS_PATTERN[axis].filter(|_| !held) {
+                    let pitch = dash + gap;
+                    let count = (std::f32::consts::TAU * GIZMO_ARM / pitch).ceil() as usize;
+                    let step = std::f32::consts::TAU / count as f32;
+                    for index in 0..count {
+                        let at = index as f32 * step;
+                        let end = at + step * dash / pitch;
+                        segment(
+                            canvas,
+                            self.ring_point_on(axis, at),
+                            self.ring_point_on(axis, end),
+                            axis,
+                            false,
+                        );
+                    }
+                } else {
+                    let count = RING_STEPS;
+                    let step = std::f32::consts::TAU / count as f32;
+                    for index in 0..count {
+                        let at = index as f32 * step;
+                        let end = (index + 1) as f32 * step;
+                        segment(
+                            canvas,
+                            self.ring_point_on(axis, at),
+                            self.ring_point_on(axis, end),
+                            axis,
+                            held,
+                        );
+                    }
+                }
+                let pt = self.ring_point_on(axis, label_angles[axis]);
+                let dir = minus(pt, self.centre);
+                let dlen = distance(dir).max(1.0);
+                let out = times(dir, dlen.recip());
+                label(
+                    canvas,
+                    plus(pt, times(out, self.scale * (GIZMO_END + 4.0))),
+                    axis,
+                    held,
+                );
+            }
             return;
         }
         for (index, arm) in self.arms.iter().enumerate() {
@@ -377,13 +473,15 @@ impl Drag {
                     0.0,
                 ]))
             }
-            (Mode::Rotate, Handle::Axis(2)) => {
+            (Mode::Rotate, Handle::Axis(axis)) if axis < 3 => {
                 let a = minus(self.start, self.gizmo.centre);
                 let b = minus(end, self.gizmo.centre);
-                let angle = (b[0] * a[1] - b[1] * a[0]).atan2(dot(a, b)).to_degrees();
-                Some(Action::Turn(
-                    f64::from(self.gizmo.yaw) + round(gain * angle, 15.0),
-                ))
+                let angle = (b[0] * a[1] - b[1] * a[0]).atan2(dot(a, b)).to_degrees()
+                    * self.gizmo.ring_signs[axis];
+                Some(Action::Turn {
+                    degrees: f64::from(self.gizmo.angles[axis]) + round(gain * angle, 15.0),
+                    axis,
+                })
             }
             (Mode::Scale, Handle::Axis(axis)) => {
                 let arm = self.gizmo.arms[axis]?;
@@ -442,7 +540,7 @@ mod tests {
             16.0 / 9.0,
             1.0,
             mode,
-            10.0,
+            [5.0, -3.0, 10.0],
         )
         .expect("projected gizmo")
     }
@@ -470,18 +568,37 @@ mod tests {
         assert!(dx > 0.0 && dy == 0.0 && dz == 0.0);
 
         let rot = test_gizmo(Mode::Rotate);
-        let ring = rot.ring_point(0.0);
-        assert_eq!(rot.hit(ring), Some(Handle::Axis(2)));
+        let z_ring = rot.ring_point_on(2, -std::f32::consts::FRAC_PI_4);
+        assert_eq!(rot.hit(z_ring), Some(Handle::Axis(2)));
         let rot_drag = Drag {
             gizmo: rot.clone(),
             handle: Handle::Axis(2),
-            start: ring,
+            start: z_ring,
         };
-        let Some(Action::Turn(snapped)) = rot_drag.action(rot.ring_point(0.45), false, true)
+        let Some(Action::Turn { degrees: snapped, axis: 2 }) =
+            rot_drag.action(rot.ring_point_on(2, -std::f32::consts::FRAC_PI_4 + 0.45), false, true)
         else {
-            panic!("expected turn action");
+            panic!("expected Z turn action");
         };
         assert_eq!((snapped - 10.0).rem_euclid(15.0), 0.0);
+
+        // X (pitch) and Y (roll) rings are also hittable and emit pitch/roll turn actions.
+        let x_ring = rot.ring_point_on(0, std::f32::consts::FRAC_PI_4);
+        assert_eq!(rot.hit(x_ring), Some(Handle::Axis(0)));
+        let pitch_drag = Drag {
+            gizmo: rot.clone(),
+            handle: Handle::Axis(0),
+            start: x_ring,
+        };
+        let Some(Action::Turn { degrees: pitch_deg, axis: 0 }) =
+            pitch_drag.action(rot.ring_point_on(0, std::f32::consts::FRAC_PI_2), false, false)
+        else {
+            panic!("expected X pitch turn action");
+        };
+        assert!((pitch_deg - 5.0).abs() > 1.0);
+
+        let y_ring = rot.ring_point_on(1, 3.0 * std::f32::consts::FRAC_PI_4);
+        assert_eq!(rot.hit(y_ring), Some(Handle::Axis(1)));
 
         let scale = test_gizmo(Mode::Scale);
         let z_end = scale.arms[2].expect("Z arm").end;

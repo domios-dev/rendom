@@ -548,3 +548,123 @@ fn parts_try_edit_and_recall_work_with_zero_stars() {
     assert_eq!(c, 0);
     assert_eq!(std::fs::read(&recalled).unwrap(), r1_bytes);
 }
+
+#[test]
+fn face_fights_and_shallow_pokes_are_rejected_and_cured() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Two parts sharing the exact same +X plane (coplanar z-fighting).
+    let fight_spec = tmp.path().join("fight.parts.json");
+    std::fs::write(
+        &fight_spec,
+        r#"{
+          "name": "fight_demo",
+          "uv_size": 512,
+          "parts": [
+            {"name": "block_a", "primitive": {"kind": "board", "size_m": [0.40, 0.40, 0.20]}, "at_m": [0.0, 0.0, 0.10], "bevel_mm": 10.0, "bevel_segments": 2},
+            {"name": "block_b", "primitive": {"kind": "board", "size_m": [0.20, 0.20, 0.40]}, "at_m": [0.10, 0.0, 0.30], "bevel_mm": 10.0, "bevel_segments": 2}
+          ]
+        }"#,
+    )
+    .unwrap();
+
+    // Verify `try` rejects the coplanar fight and reports part names, spot, area and cure.
+    let try_dir = tmp.path().join("fight_try");
+    let (c, v, _) = run_json(&[
+        "model",
+        "try",
+        fight_spec.to_str().unwrap(),
+        "--ways",
+        "base",
+        "--cpu",
+        "--out",
+        try_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c, 0, "fight try failed: {v}");
+    let way = &v["data"]["ways"][0];
+    assert_eq!(way["verdict"]["accepted"], false, "coplanar faces must be rejected: {way}");
+    let summary = way["verdict"]["summary"].as_str().unwrap_or("");
+    assert!(
+        summary.contains("faces of block_a and block_b fight at"),
+        "expected coplanar fight summary, got: {summary}"
+    );
+    assert!(
+        way["face_fights"][0]["area_cm2"].as_f64().unwrap_or(0.0) > 10.0,
+        "expected positive overlap area: {}",
+        way["face_fights"]
+    );
+
+    // Verify `check` also rejects the GLB with the same rule and cure.
+    let (c, chk, _) = run_json(&[
+        "model",
+        "check",
+        try_dir.join("A.glb").to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c, 0, "check failed: {chk}");
+    assert_eq!(chk["data"]["verdict"]["accepted"], false);
+    assert!(!chk["data"]["face_fights"].as_array().unwrap().is_empty());
+
+    // 2. Move block_b by 4 mm inward -> triggers shallow poke (block_a overhangs block_b by 4 mm < 10 mm bevel).
+    let poke_dir = tmp.path().join("poke_edit");
+    let (c, v, _) = run_json(&[
+        "model",
+        "edit",
+        fight_spec.to_str().unwrap(),
+        "--do",
+        "block_b move -0.004,0,0",
+        "--cpu",
+        "--out",
+        poke_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c, 0, "poke edit failed: {v}");
+    assert_eq!(
+        v["data"]["verdict"]["accepted"], false,
+        "shallow bevel protrusion must be rejected: {v}"
+    );
+    let poke_summary = v["data"]["verdict"]["summary"].as_str().unwrap_or("");
+    assert!(
+        poke_summary.contains("sticks out through"),
+        "expected shallow poke reason, got: {poke_summary}"
+    );
+    assert!(
+        !v["data"]["verdict"]["cures"].as_array().unwrap().is_empty(),
+        "edit must return a concrete cure: {v}"
+    );
+
+    // 3. Center block_b cleanly inside block_a (100 mm shelf >> 10 mm bevel) -> accepted & zero red slivers!
+    let clean_dir = tmp.path().join("clean_edit");
+    let (c, v, _) = run_json(&[
+        "model",
+        "edit",
+        fight_spec.to_str().unwrap(),
+        "--do",
+        "block_b at 0,0,0.30",
+        "--cpu",
+        "--out",
+        clean_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c, 0, "clean edit failed: {v}");
+    assert_eq!(
+        v["data"]["verdict"]["accepted"], true,
+        "cleanly seated parts must be accepted: {v}"
+    );
+    assert!(v["data"]["face_fights"].as_array().unwrap().is_empty());
+
+    // Verify clean flat + bevelled parts have ZERO red bad-sliver pixels in the quality panel.
+    let clean_mesh = rendom_model::read(&clean_dir.join("current.glb")).unwrap();
+    let reference = rendom_model::RoundReference::new(&clean_mesh).unwrap();
+    let preview = reference.inspect(&clean_mesh, &clean_mesh).unwrap();
+    let red_slivers = preview
+        .quality
+        .iter()
+        .filter(|&&p| p == [216, 79, 74])
+        .count();
+    assert_eq!(
+        red_slivers, 0,
+        "clean bevelled boards must have zero red sliver pixels on the quality panel"
+    );
+}

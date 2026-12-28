@@ -107,7 +107,8 @@ fn entity_bounds_phase3(
                 stack,
                 centres,
             )?;
-            let he = world_half_extents(sizes[m], obj_map[m].yaw);
+            let om = obj_map[m];
+            let he = world_half_extents(sizes[m], om.yaw, om.pitch, om.roll);
             for i in 0..3 {
                 lo[i] = lo[i].min(c[i] - he[i]);
                 hi[i] = hi[i].max(c[i] + he[i]);
@@ -128,7 +129,8 @@ fn entity_bounds_phase3(
             stack,
             centres,
         )?;
-        let he = world_half_extents(sizes[name], obj_map[name].yaw);
+        let on = obj_map[name];
+        let he = world_half_extents(sizes[name], on.yaw, on.pitch, on.roll);
         Ok((
             [c[0] - he[0], c[1] - he[1], c[2] - he[2]],
             [c[0] + he[0], c[1] + he[1], c[2] + he[2]],
@@ -167,7 +169,7 @@ pub(crate) fn solve_object_phase3(
     stack.push(name.clone());
     let o = obj_map[name];
     let s = sizes[name];
-    let he = world_half_extents(s, o.yaw);
+    let he = world_half_extents(s, o.yaw, o.pitch, o.roll);
     let mut c = [f64::NAN; 3];
 
     if let Some(ref at) = o.at {
@@ -279,7 +281,16 @@ pub(crate) fn solve_object_phase3(
     if let Some(ref screen) = o.screen {
         let tick = screen.at.resolve(strikes)?;
         let cam = camera_at_tick(shots, strikes, tick)?;
-        c[0] = solve_screen_x(name.as_str(), c[1], c[2], s, o.yaw, screen.x, &cam, aspect)?;
+        c[0] = solve_screen_x(
+            name.as_str(),
+            c[1],
+            c[2],
+            s,
+            rendom_scene::turn_from_angles(o.yaw, o.pitch, o.roll),
+            screen.x,
+            &cam,
+            aspect,
+        )?;
     } else if c[0].is_nan()
         && let Some(r) = fallback_neighbour.as_ref().or(fallback_on.as_ref())
     {

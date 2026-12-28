@@ -53,7 +53,7 @@ rendom render final --range 12f..14f --out out
 - Set: place static `.glb` models with `rendom scene mesh add`, or bake a distance form via `rendom bake form NAME --for scene.json`.
 - Moving part: attach rigid operators (`rendom scene motion add`) or scalar tracks; bake deforming forms with `rendom bake form NAME --frames 0..48`.
 - Flat hero look: share one `material.film` shader; keep `colour`, `rim`, `rim_width` in `looks.<name>.values` so colour edits compile zero shaders.
-- Preview loop: `rendom play --quality draft` plays 24 fps live; `rendom serve --quality final` redraws still edits in < 0.3 s.
+- Preview loop: `rendom play` (default `fast`) plays 24 fps live; `rendom serve --quality final` redraws still edits in < 0.3 s.
 
 Reuse one rigged `.glb` across actors with distinct `build.parts` looks and `pace`/`phase` tracks without duplicating triangles. After `rendom bake form`, replace the field with the returned `build`, `size`, and `at`; multi-frame `--frames` meshes load only the frames requested.
 
