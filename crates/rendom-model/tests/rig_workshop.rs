@@ -492,3 +492,53 @@ fn weights_cloth_detects_arm_bleed_and_heals_with_zero_bleed_and_under_3x_stretc
     assert_eq!(drape_rep.left_right_bleed_corners, 0);
     assert!(drape_rep.accepted, "draped rig must pass audit: {drape_rep:?}");
 }
+
+#[test]
+fn gait_table_drives_quadruped_walk_tempo_and_footfall_timing() {
+    let mut spec = template_for_kind(RigKind::Quadruped);
+    spec.motions = vec![rendom_model::body::spec::MotionSpec {
+        name: "walk_from_video".into(),
+        kind: rendom_model::body::spec::MotionKind::WalkForward,
+        duration_s: Some(3.0),
+        stride_m: Some(0.42),
+        step_height_m: Some(0.055),
+        gait: Some(rendom_model::body::spec::GaitTable {
+            cycle_s: 3.0,
+            stride_m: Some(0.42),
+            step_height_m: Some(0.055),
+            source: Some("synthetic test gait table".into()),
+            limbs: vec![
+                rendom_model::body::spec::LimbGait { paw: "paw_B_R".into(), touchdown: 0.03, duty: 0.67 },
+                rendom_model::body::spec::LimbGait { paw: "paw_F_R".into(), touchdown: 0.25, duty: 0.65 },
+                rendom_model::body::spec::LimbGait { paw: "paw_B_L".into(), touchdown: 0.55, duty: 0.67 },
+                rendom_model::body::spec::LimbGait { paw: "paw_F_L".into(), touchdown: 0.78, duty: 0.65 },
+            ],
+        }),
+    }];
+    let built = build_body(
+        &spec,
+        &BodyOptions {
+            cell_m: Some(0.015),
+            target_triangles: Some(1200),
+            far_triangles: None,
+            include_parts: false,
+            include_coat: false,
+            include_motions: true,
+            ..BodyOptions::default()
+        },
+    )
+    .unwrap()
+    .near;
+    let skel = built.skeleton.as_ref().unwrap();
+    let ci = skel.clip_index("walk_from_video").expect("walk_from_video clip");
+    assert!((skel.clips[ci].duration - 3.0).abs() < 0.05);
+    // Pelvis should travel ~0.42 m in one 3.0 s cycle!
+    let w0 = skel.node_worlds_with_ik(Some(ci), 0.0, false, &[]);
+    let w1 = skel.node_worlds_with_ik(Some(ci), 3.0, false, &[]);
+    let pi = skel.joints.iter().find(|j| j.name == "pelvis").unwrap().node as usize;
+    let travel = (w1[pi][1][3] - w0[pi][1][3]).abs();
+    assert!(
+        (travel - 0.42).abs() < 0.03,
+        "expected ~0.42 m pelvis travel over 1 gait cycle, got {travel:.3} m"
+    );
+}

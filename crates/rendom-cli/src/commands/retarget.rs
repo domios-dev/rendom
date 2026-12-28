@@ -616,6 +616,7 @@ fn joints_cmd(words: &Words) -> Answer {
             max_foot_slide_mm: metrics.max_foot_slide_mm,
             min_knee_bend_l_deg: None,
             min_knee_bend_r_deg: None,
+            max_trunk_roll_error_deg: None,
             issues: vec![],
         });
     write_atomic(out, &glb)?;

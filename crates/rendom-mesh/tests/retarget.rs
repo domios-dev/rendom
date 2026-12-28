@@ -2003,3 +2003,106 @@ fn hand_palm_frame_alignment_and_relax_hands_curl_unmapped_fingers() {
         dist(tip_flat, tip_relax)
     );
 }
+
+#[test]
+fn trunk_roll_verdict_refuses_sideways_lean_and_standing_feet_never_hook_above_30_deg() {
+    use rendom_mesh::audit_clip_motion;
+    // 1. Standalone `retarget check` (`audit_clip_motion`) MUST refuse a walk whose pelvis->neck
+    //    trunk leans sideways by 8 deg toward the end!
+    let mut leaning = build_skeleton_from_nodes(
+        vec![
+            node("pelvis", None, [0.0, 0.0, 0.90], UPRIGHT),
+            node("spine_lower", Some(0), [0.0, 0.0, 0.25], UPRIGHT),
+            node("neck", Some(1), [0.0, 0.0, 0.35], UPRIGHT),
+            node("thigh_L", Some(0), [0.10, 0.0, 0.0], UPRIGHT),
+            node("shin_L", Some(3), [0.0, 0.0, -0.45], UPRIGHT),
+            node("foot_L", Some(4), [0.0, 0.0, -0.40], UPRIGHT),
+            node("toe_L", Some(5), [0.0, -0.14, -0.05], UPRIGHT),
+            node("thigh_R", Some(0), [-0.10, 0.0, 0.0], UPRIGHT),
+            node("shin_R", Some(7), [0.0, 0.0, -0.45], UPRIGHT),
+            node("foot_R", Some(8), [0.0, 0.0, -0.40], UPRIGHT),
+            node("toe_R", Some(9), [0.0, -0.14, -0.05], UPRIGHT),
+        ],
+        vec![],
+    );
+    let times: Vec<f32> = (0..=24).map(|i| i as f32 / 24.0).collect();
+    // Roll spine_lower from 0 deg to 8 deg sideways around forward (-Y) axis.
+    let rolls: Vec<Turn> = times
+        .iter()
+        .map(|&t| turn_around([0.0, -1.0, 0.0], (8.0 * t).to_radians()))
+        .collect();
+    leaning.clips.push(Clip {
+        name: "lean_walk".into(),
+        duration: 1.0,
+        channels: vec![Channel {
+            node: 1,
+            interpolation: Interpolation::Linear,
+            times: times.clone(),
+            values: Track::Rotation(rolls),
+        }],
+    });
+    let verdict = audit_clip_motion(&leaning, 0, 24.0, None);
+    assert!(
+        !verdict.accepted && verdict.issues.iter().any(|i| i.kind == "trunk_lean"),
+        "retarget check must refuse trunk sideways lean > 2 deg: {verdict:?}"
+    );
+    assert!(
+        verdict.max_trunk_roll_error_deg.unwrap_or(0.0) > 2.5,
+        "expected trunk roll drift > 2.5 deg, got {:?}",
+        verdict.max_trunk_roll_error_deg
+    );
+
+    // 2. High-ankle standing target (foot->toe at -52 deg) retargeted from low-ankle source
+    //    (foot->toe at -10 deg) MUST calibrate foot_pitch cleanly so flat stance stays flat
+    //    (never pitching the shoe +42 deg up like a hook even without plants!).
+    let mut src = build_skeleton_from_nodes(
+        vec![
+            node("pelvis", None, [0.0, 0.0, 0.90], UPRIGHT),
+            node("spine_lower", Some(0), [0.0, 0.0, 0.25], UPRIGHT),
+            node("neck", Some(1), [0.0, 0.0, 0.35], UPRIGHT),
+            node("thigh_L", Some(0), [0.10, 0.0, 0.0], UPRIGHT),
+            node("shin_L", Some(3), [0.0, 0.0, -0.45], UPRIGHT),
+            node("foot_L", Some(4), [0.0, 0.0, -0.42], UPRIGHT),
+            node("toe_L", Some(5), [0.0, -0.14, -0.025], UPRIGHT),
+            node("thigh_R", Some(0), [-0.10, 0.0, 0.0], UPRIGHT),
+            node("shin_R", Some(7), [0.0, 0.0, -0.45], UPRIGHT),
+            node("foot_R", Some(8), [0.0, 0.0, -0.42], UPRIGHT),
+            node("toe_R", Some(9), [0.0, -0.14, -0.025], UPRIGHT),
+        ],
+        vec![],
+    );
+    src.clips.push(Clip {
+        name: "stand".into(),
+        duration: 0.5,
+        channels: vec![Channel {
+            node: 0,
+            interpolation: Interpolation::Linear,
+            times: vec![0.0, 0.5],
+            values: Track::Translation(vec![[0.0, 0.0, 0.90], [0.0, 0.0, 0.90]]),
+        }],
+    });
+    let tgt = build_skeleton_from_nodes(
+        vec![
+            node("pelvis", None, [0.0, 0.0, 0.90], UPRIGHT),
+            node("spine_lower", Some(0), [0.0, 0.0, 0.25], UPRIGHT),
+            node("neck", Some(1), [0.0, 0.0, 0.35], UPRIGHT),
+            node("thigh_L", Some(0), [0.10, 0.0, 0.0], UPRIGHT),
+            node("shin_L", Some(3), [0.0, 0.0, -0.40], UPRIGHT),
+            node("foot_L", Some(4), [0.0, 0.0, -0.38], UPRIGHT),
+            node("toe_L", Some(5), [0.0, -0.09, -0.115], UPRIGHT),
+            node("thigh_R", Some(0), [-0.10, 0.0, 0.0], UPRIGHT),
+            node("shin_R", Some(7), [0.0, 0.0, -0.40], UPRIGHT),
+            node("foot_R", Some(8), [0.0, 0.0, -0.38], UPRIGHT),
+            node("toe_R", Some(9), [0.0, -0.09, -0.115], UPRIGHT),
+        ],
+        vec![],
+    );
+    let map = RetargetMap::build(&src, &tgt, None).unwrap();
+    let sess = RetargetSession::new(src, tgt, &map, 0).unwrap();
+    let m = sess.measure(&map, 24.0);
+    let pitch = m.left_leg.unwrap().foot_pitch_degrees;
+    assert!(
+        pitch < -35.0,
+        "high-ankle standing target must auto-calibrate negative foot_pitch to cancel rest offset, got {pitch:.2} deg"
+    );
+}
