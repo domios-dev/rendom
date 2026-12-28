@@ -219,7 +219,7 @@ fn answer(words: &Words) -> Answer {
             "source_mesh": ext_mesh_path,
             "bytes": bytes,
             "silhouettes": silhouettes_out.map(shown),
-            "clay": clay_out.map(shown),
+            "clay_sheet": clay_out.map(shown),
             "wire_bends": wire_out.map(shown),
             "report": report,
         });
@@ -271,7 +271,7 @@ fn answer(words: &Words) -> Answer {
         "bytes": bytes,
         "far": far_path.map(shown),
         "silhouettes": silhouettes_out.map(shown),
-        "clay": clay_out.map(shown),
+        "clay_sheet": clay_out.map(shown),
         "wire_bends": wire_out.map(shown),
         "report": built.report,
     });
