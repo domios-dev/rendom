@@ -11,6 +11,7 @@
 //! - **Simple loop layer** ([`JobQueue::run`], [`JobQueue::run_with_observer`]):
 //!   built on top of the ticket layer for straightforward one-frame-at-a-time callers.
 
+mod board;
 #[cfg(test)]
 mod crash_tests;
 mod crc;
@@ -21,6 +22,12 @@ mod state;
 mod sys;
 mod types;
 
+pub use crate::board::{
+    BoardSnapshot, FARM_STATUS_SCHEMA, FarmCard, FarmMachine, FarmStatusSnapshot, FirstAction,
+    JOB_ENTRY_SCHEMA, JobBoard, JobEntry, JobKind, JobStage, JobState, JobWhere,
+    STALE_FARM_STATUS_MS, STALE_LOCAL_JOB_MS, StopAction, default_farm_status_path, now_unix_ms,
+    parse_farm_status_json, remove_external_job_file, scene_jobs_dir, write_external_job_file,
+};
 pub use crate::record::recorded_frames;
 pub use crate::queue::{ClaimStatus, FrameTicket, JobQueue};
 pub use crate::types::{
