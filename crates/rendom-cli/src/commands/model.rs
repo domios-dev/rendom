@@ -552,6 +552,33 @@ pub const COMMANDS: &[Command] = &[
         needs_gpu: false,
         run: Action::Json(run_even),
     },
+    Command {
+        path: &["model", "regions"],
+        topic: "meshes",
+        summary: "Fit and label flat and curved regions and show their shared borders.",
+        usage: "rendom model regions IN.glb --out REGIONS.png [--error MM]",
+        args: &[
+            INPUT,
+            OUT,
+            Arg {
+                name: "--error",
+                value: "MM",
+                required: false,
+                unit: "millimetres",
+                default: "6",
+                about: "Tolerance used to fit flat regions.",
+            },
+        ],
+        example: Example {
+            command: "rendom model regions meshes/stone.glb --out regions.png",
+            needs_gpu: false,
+            expect: "labeled region image, extents and shared border counts",
+        },
+        errors: ERRORS,
+        next: "rendom model light meshes/stone.glb --mixed --error 6 --out light.glb",
+        needs_gpu: false,
+        run: Action::Json(run_regions),
+    },
 ];
 
 fn run(index: usize, rest: &[String], answer: impl FnOnce(&Words) -> Answer) -> Envelope {
@@ -1039,6 +1066,23 @@ fn run_even(rest: &[String]) -> Envelope {
             vec![format!(
                 "rendom model check {:?} --against {input:?}",
                 shown(path)
+            )],
+        ))
+    })
+}
+
+fn run_regions(rest: &[String]) -> Envelope {
+    run(11, rest, |words| {
+        let [input] = words.exactly("one input model")?;
+        let path = output(words, "png")?;
+        let error = words.number("--error")?.unwrap_or(6.0);
+        let mesh = rendom_model::read(Path::new(input))?;
+        let regions = rendom_model::regions(&mesh, error)?;
+        rendom_model::region_picture(&mesh, &regions, path)?;
+        Ok((
+            json!({"file": shown(path), "regions": regions.regions, "borders": regions.borders.len(), "fit_mm": error}),
+            vec![format!(
+                "rendom model light {input:?} --mixed --error {error} --out light.glb"
             )],
         ))
     })

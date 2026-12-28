@@ -122,10 +122,20 @@ fn welded(input: &Mesh) -> Mesh {
 pub fn even(
     input: &Mesh,
     settings: EvenOptions,
+    project: Option<&mut Project<'_>>,
+) -> Result<(Mesh, Even), Error> {
+    remesh(input, settings, project, false)
+}
+
+pub(crate) fn remesh(
+    input: &Mesh,
+    settings: EvenOptions,
     mut project: Option<&mut Project<'_>>,
+    open_patch: bool,
 ) -> Result<(Mesh, Even), Error> {
     let original = shape(input);
-    if !original.closed
+    if (!original.closed
+        && (!open_patch || original.non_manifold_edges > 0 || original.turned_edges > 0))
         || input.parts.len() != 1
         || !input.pictures.is_empty()
         || !input.patterns.is_empty()
@@ -151,6 +161,13 @@ pub fn even(
     let mut mesh = welded(input);
     let initial = graph(&mesh);
     let cosine = settings.feature_angle_degrees.to_radians().cos();
+    let boundary: BTreeSet<_> = initial
+        .edges
+        .iter()
+        .filter(|(_, faces)| faces.len() == 1)
+        .map(|(&edge, _)| edge)
+        .collect();
+    let boundary_vertices = feature_vertices(&boundary, mesh.corners.len());
     let mut features: BTreeSet<_> = initial
         .edges
         .iter()
@@ -181,8 +198,15 @@ pub fn even(
         let prior_features = features.clone();
         let now = graph(&mesh);
         let lengths = desired(&mesh, &now, target, error, settings.adaptive);
-        let splits = split(&mut mesh, &now, &lengths, &mut features);
-        let collapses = collapse(&mut mesh, &lengths, &mut features);
+        let splits = split(&mut mesh, &now, &lengths, &mut features, &boundary);
+        let mut collapses = 0;
+        for _ in 0..3 {
+            let removed = collapse(&mut mesh, &lengths, &mut features, &boundary_vertices);
+            collapses += removed;
+            if removed == 0 {
+                break;
+            }
+        }
         let graph = graph(&mesh);
         let fixed = feature_vertices(&features, mesh.corners.len());
         let points: Vec<_> = mesh.corners.iter().map(|c| c.place).collect();
@@ -242,7 +266,11 @@ pub fn even(
         }
         let flips = crate::relax::flip_constrained(&mut mesh, 2, &features, 0.94);
         let audit = shape(&mesh);
-        if !audit.closed
+        if (!audit.closed && !open_patch)
+            || audit.boundary_edges != original.boundary_edges
+            || audit.non_manifold_edges > original.non_manifold_edges
+            || audit.turned_edges > original.turned_edges
+            || audit.non_manifold_vertices > original.non_manifold_vertices
             || audit.components != original.components
             || audit.euler_characteristic != original.euler_characteristic
         {
@@ -292,9 +320,18 @@ fn desired(mesh: &Mesh, g: &Graph, target: f32, error: f32, adaptive: bool) -> V
     result
 }
 
-fn split(mesh: &mut Mesh, g: &Graph, lengths: &[f32], features: &mut BTreeSet<Edge>) -> usize {
+fn split(
+    mesh: &mut Mesh,
+    g: &Graph,
+    lengths: &[f32],
+    features: &mut BTreeSet<Edge>,
+    fixed: &BTreeSet<Edge>,
+) -> usize {
     let mut cut = BTreeMap::new();
     for &[a, b] in g.edges.keys() {
+        if fixed.contains(&[a, b]) {
+            continue;
+        }
         let [x, y] = [a, b].map(|i| mesh.corners[i as usize].place);
         if length(sub(y, x)) <= 1.33333 * lengths[a as usize].min(lengths[b as usize]) {
             continue;
@@ -347,7 +384,12 @@ fn feature_vertices(features: &BTreeSet<Edge>, count: usize) -> Vec<usize> {
     result
 }
 
-fn collapse(mesh: &mut Mesh, lengths: &[f32], features: &mut BTreeSet<Edge>) -> usize {
+fn collapse(
+    mesh: &mut Mesh,
+    lengths: &[f32],
+    features: &mut BTreeSet<Edge>,
+    boundary: &[usize],
+) -> usize {
     let g = graph(mesh);
     let vertices = feature_vertices(features, mesh.corners.len());
     let mut candidates: Vec<_> = g
@@ -380,6 +422,9 @@ fn collapse(mesh: &mut Mesh, lengths: &[f32], features: &mut BTreeSet<Edge>) -> 
         } else {
             [a, b]
         };
+        if boundary.get(drop).is_some_and(|&n| n > 0) {
+            continue;
+        }
         if vertices[drop] != 0 {
             if vertices[drop] != 2 || !features.contains(&key) {
                 continue;

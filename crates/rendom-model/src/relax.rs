@@ -83,7 +83,10 @@ pub(crate) fn flip_constrained(
             }
             let [first, second] = [mesh.triangles[f], mesh.triangles[g]];
             let [n, m] = [face_normal(mesh, first), face_normal(mesh, second)];
-            if dot(n, n) == 0.0 || dot(m, m) == 0.0 || dot(normalize(n), normalize(m)) < 0.9945219 {
+            if dot(n, n) == 0.0
+                || dot(m, m) == 0.0
+                || dot(normalize(n), normalize(m)) < normal_cosine
+            {
                 continue;
             }
             let Some(i) = (0..3).find(|&i| {

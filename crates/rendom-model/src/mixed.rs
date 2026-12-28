@@ -22,9 +22,9 @@ pub struct Mixed {
     pub reduction: Light,
 }
 
-struct Region {
-    faces: Vec<usize>,
-    axis: Vec3,
+pub(crate) struct Region {
+    pub(crate) faces: Vec<usize>,
+    pub(crate) axis: Vec3,
 }
 
 pub fn mixed(input: &Mesh, mm: f32) -> Result<(Mesh, Mixed), Error> {
@@ -35,123 +35,7 @@ pub fn mixed(input: &Mesh, mm: f32) -> Result<(Mesh, Mixed), Error> {
         ));
     }
     let tolerance = 0.001 * mm;
-    let mut weld = HashMap::new();
-    let canonical: Vec<u32> = input
-        .corners
-        .iter()
-        .map(|p| {
-            let i = weld.len() as u32;
-            *weld
-                .entry(p.place.map(|v| if v == 0.0 { 0 } else { v.to_bits() }))
-                .or_insert(i)
-        })
-        .collect();
-    let mut region = vec![NONE; input.triangles.len()];
-    let mut neighbours = vec![Vec::new(); input.triangles.len()];
-    let mut part_of = vec![0; input.triangles.len()];
-    for (i, p) in input.parts.iter().enumerate() {
-        let first = p.first as usize;
-        part_of[first..first + p.count as usize].fill(i);
-    }
-    for edge in topology(input).values() {
-        if let [a, b] = edge.faces.as_slice()
-            && edge.winding == 0
-            && part_of[*a] == part_of[*b]
-        {
-            neighbours[*a].push(*b);
-            neighbours[*b].push(*a);
-        }
-    }
-    for n in &mut neighbours {
-        n.sort_unstable();
-    }
-    let faces: Vec<_> = input
-        .triangles
-        .iter()
-        .map(|t| t.map(|i| input.corners[i as usize]))
-        .collect();
-    let flat: Vec<_> = faces
-        .iter()
-        .map(|f| {
-            let [a, b, c] = f.map(|p| p.place);
-            let n = cross(sub(b, a), sub(c, a));
-            let area = dot(n, n).sqrt();
-            let normal = if area > 0.0 {
-                scale(n, 1.0 / area)
-            } else {
-                [0.0; 3]
-            };
-            let smooth = add(f[0].normal, add(f[1].normal, f[2].normal));
-            let direction = if dot(smooth, smooth) > 0.0 && dot(normal, smooth) > 0.0 {
-                normalize(smooth)
-            } else {
-                normal
-            };
-            (direction, area)
-        })
-        .collect();
-    let mut large: Vec<_> = (0..faces.len()).collect();
-    large.sort_unstable_by(|&a, &b| flat[b].1.total_cmp(&flat[a].1).then(a.cmp(&b)));
-    // Find dominant directions across the source before fitting local offsets.
-    // The global average suppresses short-wave normal noise on a large plane.
-    let mut directions: Vec<(Vec3, f32)> = Vec::new();
-    for &face in &large {
-        let (axis, area) = flat[face];
-        if area == 0.0 {
-            continue;
-        }
-        let best = directions
-            .iter()
-            .enumerate()
-            .map(|(i, (sum, _))| (i, dot(axis, normalize(*sum))))
-            .filter(|&(_, cosine)| cosine > 0.975)
-            .max_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some((i, _)) = best {
-            directions[i].0 = add(directions[i].0, scale(axis, area));
-            directions[i].1 += area;
-        } else if directions.len() < 128 {
-            directions.push((scale(axis, area), area));
-        }
-    }
-    let modes: Vec<_> = directions
-        .into_iter()
-        .map(|(normal, area)| (normalize(normal), area))
-        .collect();
-    let mut patches = Vec::new();
-    for seed in large {
-        if region[seed] != NONE {
-            continue;
-        }
-        let (seed_axis, _) = flat[seed];
-        let axis = modes
-            .iter()
-            .filter(|(other, _)| dot(seed_axis, *other) > 0.965)
-            .max_by(|(a, wa), (b, wb)| {
-                (dot(seed_axis, *a) + 0.01 * wa.sqrt())
-                    .total_cmp(&(dot(seed_axis, *b) + 0.01 * wb.sqrt()))
-            })
-            .map_or(seed_axis, |&(n, _)| n);
-        let place = faces[seed][0].place;
-        let mut queue = VecDeque::from([seed]);
-        let id = patches.len();
-        region[seed] = id;
-        let mut patch = Vec::new();
-        while let Some(face) = queue.pop_front() {
-            patch.push(face);
-            for &next in &neighbours[face] {
-                if region[next] == NONE
-                    && dot(axis, flat[next].0) > 0.97
-                    && faces[next]
-                        .iter()
-                        .all(|p| dot(axis, sub(p.place, place)).abs() < 0.36 * tolerance)
-                {
-                    region[next] = id;
-                    queue.push_back(next);
-                }
-            }
-        }
-        patches.push(Region { faces: patch, axis });
-    }
+    let (canonical, region, patches) = fitted_patches(input, tolerance);
     let mut candidate = input.clone();
     candidate.triangles.clear();
     let fitted_regions = patches.iter().filter(|r| r.faces.len() >= 12).count();
@@ -281,6 +165,143 @@ pub fn mixed(input: &Mesh, mm: f32) -> Result<(Mesh, Mixed), Error> {
         ),
         "try a higher error budget or conventional model light",
     ))
+}
+
+pub(crate) fn fitted_patches(input: &Mesh, tolerance: f32) -> (Vec<u32>, Vec<usize>, Vec<Region>) {
+    let mut weld = HashMap::new();
+    let canonical: Vec<u32> = input
+        .corners
+        .iter()
+        .map(|p| {
+            let i = weld.len() as u32;
+            *weld
+                .entry(p.place.map(|v| if v == 0.0 { 0 } else { v.to_bits() }))
+                .or_insert(i)
+        })
+        .collect();
+    let mut region = vec![NONE; input.triangles.len()];
+    let mut neighbours = vec![Vec::new(); input.triangles.len()];
+    let mut part_of = vec![0; input.triangles.len()];
+    for (i, p) in input.parts.iter().enumerate() {
+        let first = p.first as usize;
+        part_of[first..first + p.count as usize].fill(i);
+    }
+    for edge in topology(input).values() {
+        if let [a, b] = edge.faces.as_slice()
+            && edge.winding == 0
+            && part_of[*a] == part_of[*b]
+        {
+            neighbours[*a].push(*b);
+            neighbours[*b].push(*a);
+        }
+    }
+    for n in &mut neighbours {
+        n.sort_unstable();
+    }
+    let faces: Vec<_> = input
+        .triangles
+        .iter()
+        .map(|t| t.map(|i| input.corners[i as usize]))
+        .collect();
+    let flat: Vec<_> = faces
+        .iter()
+        .map(|f| {
+            let [a, b, c] = f.map(|p| p.place);
+            let n = cross(sub(b, a), sub(c, a));
+            let area = dot(n, n).sqrt();
+            let normal = if area > 0.0 {
+                scale(n, 1.0 / area)
+            } else {
+                [0.0; 3]
+            };
+            let smooth = add(f[0].normal, add(f[1].normal, f[2].normal));
+            let direction = if dot(smooth, smooth) > 0.0 && dot(normal, smooth) > 0.0 {
+                normalize(smooth)
+            } else {
+                normal
+            };
+            (direction, area)
+        })
+        .collect();
+    let mut large: Vec<_> = (0..faces.len()).collect();
+    large.sort_unstable_by(|&a, &b| flat[b].1.total_cmp(&flat[a].1).then(a.cmp(&b)));
+    // Find dominant directions across the source before fitting local offsets.
+    // The global average suppresses short-wave normal noise on a large plane.
+    let mut directions: Vec<(Vec3, f32)> = Vec::new();
+    for &face in &large {
+        let (axis, area) = flat[face];
+        if area == 0.0 {
+            continue;
+        }
+        let best = directions
+            .iter()
+            .enumerate()
+            .map(|(i, (sum, _))| (i, dot(axis, normalize(*sum))))
+            .filter(|&(_, cosine)| cosine > 0.9988)
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((i, _)) = best {
+            directions[i].0 = add(directions[i].0, scale(axis, area));
+            directions[i].1 += area;
+        } else if directions.len() < 128 {
+            directions.push((scale(axis, area), area));
+        }
+    }
+    let modes: Vec<_> = directions
+        .into_iter()
+        .map(|(normal, area)| (normalize(normal), area))
+        .collect();
+    let mut patches = Vec::new();
+    for seed in large {
+        if region[seed] != NONE {
+            continue;
+        }
+        let (seed_axis, _) = flat[seed];
+        let axis = modes
+            .iter()
+            .filter(|(other, _)| dot(seed_axis, *other) > 0.997)
+            .max_by(|(a, wa), (b, wb)| {
+                (dot(seed_axis, *a) + 0.001 * wa.sqrt())
+                    .total_cmp(&(dot(seed_axis, *b) + 0.001 * wb.sqrt()))
+            })
+            .map_or(seed_axis, |&(n, _)| n);
+        let place = faces[seed][0].place;
+        let mut queue = VecDeque::from([seed]);
+        let id = patches.len();
+        region[seed] = id;
+        let mut patch = Vec::new();
+        while let Some(face) = queue.pop_front() {
+            patch.push(face);
+            for &next in &neighbours[face] {
+                if region[next] == NONE
+                    && dot(axis, flat[next].0) > 0.97
+                    && faces[next]
+                        .iter()
+                        .all(|p| dot(axis, sub(p.place, place)).abs() < 0.36 * tolerance)
+                {
+                    region[next] = id;
+                    queue.push_back(next);
+                }
+            }
+        }
+        patches.push(Region { faces: patch, axis });
+    }
+    (canonical, region, patches)
+}
+
+fn patch_euler(triangles: impl Iterator<Item = [u32; 3]>, canonical: &[u32]) -> isize {
+    let mut vertices = BTreeSet::new();
+    let mut edges = BTreeSet::new();
+    let mut count = 0_isize;
+    for face in triangles {
+        let t = face.map(|i| canonical[i as usize]);
+        vertices.extend(t);
+        edges.extend((0..3).map(|i| {
+            let [a, b] = [t[i], t[(i + 1) % 3]];
+            [a.min(b), a.max(b)]
+        }));
+        count += 1;
+    }
+    vertices.len() as isize - edges.len() as isize + count
 }
 
 fn internal_edges(triangles: &[[u32; 3]], canonical: &[u32]) -> BTreeSet<[u32; 2]> {
@@ -431,7 +452,7 @@ fn shared_border(
     removed
 }
 
-fn triangulate(
+pub(crate) fn triangulate(
     input: &Mesh,
     canonical: &[u32],
     region: &Region,
@@ -568,6 +589,13 @@ fn triangulate(
         return None;
     }
     if !internal_edges(&result, canonical).into_iter().all(allowed) {
+        return None;
+    }
+    if patch_euler(
+        region.faces.iter().map(|&face| input.triangles[face]),
+        canonical,
+    ) != patch_euler(result.iter().copied(), canonical)
+    {
         return None;
     }
     Some(result)
