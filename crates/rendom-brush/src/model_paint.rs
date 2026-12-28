@@ -2,14 +2,17 @@
 //! multi-channel PBR output (`colour`, `roughness`, `normal` from physical `height`),
 //! weathering/painterly recipes, non-destructive model stroke history/undo, and shaded 3D before/after previews.
 
-use crate::brush::{BrushKind, BrushStroke, build_natural_path, paint_stroke};
+use crate::brush::BrushKind;
 use crate::canvas::{BlendMode, PaintCanvas, write_before_after_png};
 use crate::colour::{jitter_colour, linear_to_srgb, parse_colour, srgb_to_linear};
 use crate::paper::PaperKind;
-use crate::rng::Rng;
-use crate::stamp::{StampPlacement, load_stamp_pack, stamp_scatter};
+use crate::pigment::{
+    km_glaze_spectrum, linear_rgb_to_spectrum, mix_wet_rgb, resolve_spectral,
+    spectrum_to_linear_rgb,
+};
+use crate::rng::{Rng, mix64};
+use crate::stamp::{Stamp, load_stamp_pack};
 use crate::tile::read_rgba_png;
-use crate::watercolour::{WashCharge, simulate_wash};
 use parry3d::math::Vector;
 use parry3d::query::{Ray, RayCast};
 use parry3d::shape::TriMesh;
@@ -202,6 +205,7 @@ pub struct ModelSurface {
     pub rain: Vec<f32>,
     pub height_norm: Vec<f32>,
     pub flow_uv: Vec<[f32; 2]>,
+    pub texel_area_m2: Vec<f32>,
     pub base_colour: Vec<[f32; 3]>,
     pub base_roughness: Vec<f32>,
     pub base_metal: Vec<f32>,
@@ -305,11 +309,13 @@ impl ModelSurface {
             size as f32 / diameter_m
         };
 
-        // Rasterize every triangle into the UV atlas.
+        // Rasterize every triangle into the UV atlas and track physical world area per texel
+        // so stroke/stamp density and sizing stay strictly uniform in metres regardless of UV distortion!
         let len = (size as usize) * (size as usize);
         let mut face = vec![EMPTY_FACE; len];
         let mut bary = vec![[0.0f32; 3]; len];
         let mut tri_flow = vec![[1.0f32, 0.0]; mesh.triangles.len()];
+        let mut tri_area_per_px = vec![0.0f32; mesh.triangles.len()];
 
         for (ti, tri) in mesh.triangles.iter().enumerate() {
             let c = tri.map(|i| mesh.corners[i as usize]);
@@ -322,11 +328,26 @@ impl ModelSurface {
             };
             tri_flow[ti] = project_3d_dir_to_uv(c, contour_3d);
 
+            let e1 = sub(c[1].place, c[0].place);
+            let e2 = sub(c[2].place, c[0].place);
+            let cr = cross(e1, e2);
+            let area_3d = 0.5 * dot(cr, cr).sqrt();
+
             let uv_pts = c.map(|corner| [corner.uv[0] * size as f32, corner.uv[1] * size as f32]);
+            let mut tri_px = 0u32;
             raster_uv_tri(size, uv_pts, |idx, w| {
                 face[idx] = ti as u32;
                 bary[idx] = w;
+                tri_px += 1;
             });
+            tri_area_per_px[ti] = area_3d / (tri_px.max(1) as f32);
+        }
+        let mut texel_area_m2 = vec![0.0f32; len];
+        for i in 0..len {
+            let f = face[i];
+            if f != EMPTY_FACE {
+                texel_area_m2[i] = tri_area_per_px[f as usize];
+            }
         }
 
         // Build parry3d TriMesh BVH for fast parallel ambient cavity & under-ledge raycasts.
@@ -477,6 +498,7 @@ impl ModelSurface {
             rain,
             height_norm,
             flow_uv,
+            texel_area_m2,
             base_colour,
             base_roughness,
             base_metal,
@@ -841,14 +863,18 @@ impl ModelSurface {
         }
         canvas.layers.clear();
 
-        for rec in &doc.strokes {
-            let mask = self.evaluate_place(&rec.where_expr, rec.light_dir)?;
-            self.execute_model_stroke(&mut canvas, rec, &mask)?;
-        }
-
-        if canvas.layers.is_empty() {
+        if doc.strokes.is_empty() {
             // Unpainted model stays bit-identical!
             return Ok((canvas, self.mesh.clone()));
+        }
+
+        // Build one 3D spatial hash grid over valid atlas texels so every brush stroke, stamp, and
+        // Kubelka-Munk wash paints seamlessly across UV island seams at exact world-space size in metres!
+        let grid = SpatialGrid::build(&self.face, &self.pos, self.mesh.bounds, self.diameter_m);
+
+        for rec in &doc.strokes {
+            let mask = self.evaluate_place(&rec.where_expr, rec.light_dir)?;
+            self.execute_model_stroke(&mut canvas, rec, &mask, &grid)?;
         }
 
         let painted_mesh = self.bake_to_mesh(&canvas)?;
@@ -860,6 +886,7 @@ impl ModelSurface {
         canvas: &mut PaintCanvas,
         rec: &ModelStrokeRecord,
         mask: &[f32],
+        grid: &SpatialGrid,
     ) -> Result<(), Error> {
         // Every stroke gets its own isolated masked layer so paint NEVER leaks outside `--where`!
         let layer_name = format!("{}_{}", rec.layer, rec.name);
@@ -867,123 +894,116 @@ impl ModelSurface {
         canvas.layers[li].blend = rec.blend;
         canvas.layers[li].mask = Some(mask.to_vec());
 
-        let size_px = (rec.size_m * self.px_per_m).clamp(6.0, self.size as f32 * 0.35);
+        let size_m = rec.size_m.clamp(self.diameter_m * 0.006, self.diameter_m * 0.55);
         let mut rng = Rng::new(rec.seed);
 
-        // Collect candidate masked texels (stride 4 for speed while staying dense!).
-        let stride = (self.size / 256).clamp(2, 8);
-        let mut candidates: Vec<(u32, u32, f32)> = Vec::new();
-        for y in (0..self.size).step_by(stride as usize) {
-            for x in (0..self.size).step_by(stride as usize) {
-                let m = mask[(y * self.size + x) as usize];
-                if m > 0.12 {
-                    candidates.push((x, y, m));
+        // Build area-weighted candidate CDF so every cm² of the 3D mesh receives uniform stroke/stamp
+        // density regardless of UV chart scale or distortion!
+        let stride = (self.size / 256).clamp(2, 6) as usize;
+        let mut candidates: Vec<(usize, f32)> = Vec::new();
+        let mut total_area_m2 = 0.0f32;
+        for y in (0..self.size as usize).step_by(stride) {
+            for x in (0..self.size as usize).step_by(stride) {
+                let i = y * self.size as usize + x;
+                let m = mask[i];
+                if self.face[i] != EMPTY_FACE && m > 0.10 {
+                    let w_area = self.texel_area_m2[i] * (stride * stride) as f32 * m;
+                    if w_area > 1e-10 {
+                        total_area_m2 += w_area;
+                        candidates.push((i, total_area_m2));
+                    }
                 }
             }
         }
-        if candidates.is_empty() {
+        if candidates.is_empty() || total_area_m2 <= 1e-9 {
             return Ok(());
         }
 
-        // Stamp mode (e.g. moss, mud, rust, scratch, crack, stain, leaf, drop).
+        let pick_candidate = |rng: &mut Rng| -> usize {
+            let target = rng.next_f32() * total_area_m2;
+            let pos = candidates.partition_point(|&(_, cdf)| cdf < target);
+            candidates[pos.min(candidates.len() - 1)].0
+        };
+
+        // 1. Seamless 3D world-space Stamp scatter (tangent-plane projected across UV seams!).
         if let Some(pack_spec) = &rec.stamp {
             let pack = load_stamp_pack(pack_spec, rec.seed)?;
+            if pack.stamps.is_empty() {
+                return Ok(());
+            }
             let tint = match &rec.colour {
                 Some(c) => Some(parse_colour(c)?),
                 None => None,
             };
-            // Scale scatter count proportionally to covered area so sparse cracks & wide walls both look right.
-            let covered_area = candidates.len() as f32 * (stride * stride) as f32;
-            let count = ((covered_area / (size_px * size_px * 0.72)) * (0.45 + 0.85 * rec.amount))
+            let count = ((total_area_m2 / (size_m * size_m * 0.62)) * (0.45 + 0.90 * rec.amount))
                 .round()
                 .clamp(6.0, 900.0) as usize;
-            stamp_scatter(
+            self.stamp_world_scatter(
                 canvas,
-                &layer_name,
-                &pack,
-                [0, 0, self.size, self.size],
-                Some(mask),
+                li,
+                &pack.stamps,
+                tint,
+                size_m,
+                rec.amount,
+                rec.wild,
+                rec.seed,
                 count,
-                &StampPlacement {
-                    tint,
-                    size_px,
-                    amount: rec.amount,
-                    wild: rec.wild,
-                    spacing: 0.46,
-                    seed: rec.seed,
-                    ..Default::default()
-                },
+                mask,
+                grid,
+                &pick_candidate,
+                &mut rng,
             );
             return Ok(());
         }
 
-        // Brush / Wash mode: generate form-following strokes across the masked surface!
         let brush = rec.brush.unwrap_or(BrushKind::Bristle);
         let fixed_colour = match &rec.colour {
             Some(c) => Some(parse_colour(c)?),
             None => None,
         };
-        let is_rain = rec.where_expr.to_ascii_lowercase().contains("rain");
 
-        let covered_area = candidates.len() as f32 * (stride * stride) as f32;
-        let stroke_len = if rec.follow_base_colour {
-            (size_px * 2.4).clamp(18.0, self.size as f32 * 0.14)
-        } else if is_rain {
-            (size_px * 3.8).clamp(24.0, self.size as f32 * 0.22)
-        } else {
-            (size_px * 2.1).clamp(16.0, self.size as f32 * 0.16)
-        };
-        let density_div = if rec.follow_base_colour { 0.42 } else { 0.85 };
-        let stroke_count = ((covered_area / (size_px * stroke_len * density_div))
-            * (0.40 + 0.90 * rec.amount))
-            .round()
-            .clamp(12.0, 950.0) as usize;
-
+        // 2. Seamless 3D world-space Kubelka-Munk Watercolour wash (zero UV seams, pools in real 3D hollows!).
         if brush == BrushKind::Watercolour {
-            // Batch several simulated wash paths into a cohesive translucent wash pass!
-            let wash_n = stroke_count.clamp(6, 28);
-            let mut charges = Vec::with_capacity(wash_n);
             let col = fixed_colour.unwrap_or_else(|| parse_colour("grime").unwrap());
-            for s in 0..wash_n {
-                let (cx, cy, _) = candidates[rng.index(candidates.len())];
-                let dir = self.pick_stroke_dir(cx, cy, is_rain, rec.wild, &mut rng);
-                let pts = build_natural_path(
-                    &[
-                        [cx as f32 - dir[0] * stroke_len * 0.5, cy as f32 - dir[1] * stroke_len * 0.5],
-                        [cx as f32 + dir[0] * stroke_len * 0.5, cy as f32 + dir[1] * stroke_len * 0.5],
-                    ],
-                    0.92,
-                );
-                let _ = s;
-                charges.push(WashCharge::from_stroke(
-                    col,
-                    rec.colour.as_deref(),
-                    size_px,
-                    rec.amount,
-                    rec.wet,
-                    pts,
-                ));
-            }
-            simulate_wash(canvas, &layer_name, &charges, rec.seed, Some(34));
+            self.simulate_world_wash(canvas, li, rec, col, size_m, mask);
             return Ok(());
         }
 
-        for s in 0..stroke_count {
-            let (cx, cy, m_here) = candidates[rng.index(candidates.len())];
-            let dir = self.pick_stroke_dir(cx, cy, is_rain, rec.wild, &mut rng);
-            let len_s = stroke_len * rng.range(0.65, 1.35);
-            let bend = rng.signed() * len_s * 0.14 * rec.wild;
-            let perp = [-dir[1], dir[0]];
-            let p0 = [cx as f32 - dir[0] * len_s * 0.5, cy as f32 - dir[1] * len_s * 0.5];
-            let pm = [cx as f32 + perp[0] * bend, cy as f32 + perp[1] * bend];
-            let p1 = [cx as f32 + dir[0] * len_s * 0.5, cy as f32 + dir[1] * len_s * 0.5];
+        // 3. Seamless 3D world-space Brush strokes along true 3D surface contours (or gravity for rain)!
+        let is_rain = rec.where_expr.to_ascii_lowercase().contains("rain");
+        let len_m = if rec.follow_base_colour {
+            (size_m * 2.5).clamp(self.diameter_m * 0.03, self.diameter_m * 0.24)
+        } else if is_rain {
+            (size_m * 4.2).clamp(self.diameter_m * 0.05, self.diameter_m * 0.34)
+        } else {
+            (size_m * 2.2).clamp(self.diameter_m * 0.03, self.diameter_m * 0.24)
+        };
+        let density_div = if rec.follow_base_colour { 0.36 } else { 0.72 };
+        let stroke_count = ((total_area_m2 / (size_m * len_m * density_div))
+            * (0.42 + 0.92 * rec.amount))
+            .round()
+            .clamp(14.0, 1100.0) as usize;
 
-            let col = if rec.follow_base_colour {
-                // Hand-painted gouache: sample current visible surface colour (including earlier base coats!)
-                // and add subtle warm-lit / cool-shadow artistic life!
-                let idx = (cy * self.size + cx) as usize;
-                let base = canvas.sample_display_pixel(cx, cy);
-                let n = self.normal[idx];
+        // Snapshot underlying display RGB once when `follow_base_colour` is enabled so strokes read current base coat!
+        let snapshot_rgb = if rec.follow_base_colour {
+            Some(canvas.composite().display_rgb)
+        } else {
+            None
+        };
+
+        for s in 0..stroke_count {
+            let ci = pick_candidate(&mut rng);
+            let center = self.pos[ci];
+            let n = self.normal[ci];
+            let m_here = mask[ci];
+
+            let (t_dir, b_dir) = pick_3d_tangent_frame(n, is_rain, rec.wild, &mut rng);
+            let s_len = len_m * rng.range(0.68, 1.32);
+            let s_rad = size_m * 0.5 * rng.range(0.75, 1.25);
+            let bend_m = rng.signed() * s_len * 0.13 * rec.wild;
+
+            let col = if let Some(ref snap) = snapshot_rgb {
+                let base = snap[ci];
                 let warm_light = dot(n, normalize([0.5, -0.5, 0.7])) * 0.14;
                 let lifted = [
                     (base[0] * (1.0 + warm_light * 0.9 + 0.03)).clamp(0.03, 0.96),
@@ -1000,55 +1020,400 @@ impl ModelSurface {
                 let c = fixed_colour.unwrap_or_else(|| parse_colour("raw-umber").unwrap());
                 jitter_colour(
                     c,
-                    rng.signed() * 0.12 * rec.wild,
+                    rng.signed() * 0.11 * rec.wild,
                     rng.signed() * 0.08 * rec.wild,
                     rng.signed() * 0.05 * rec.wild,
                 )
             };
 
-            let sz = size_px * rng.range(0.72, 1.28);
-            paint_stroke(
+            let stroke_seed = rec.seed ^ (s as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            self.paint_world_stroke(
                 canvas,
-                &layer_name,
-                &BrushStroke {
-                    kind: brush,
-                    colour: col,
-                    size_px: sz,
-                    amount: (rec.amount * (0.65 + 0.35 * m_here)).clamp(0.08, 1.0),
-                    wild: rec.wild,
-                    wet: rec.wet,
-                    pressure: rng.range(0.78, 1.05),
-                    seed: rec.seed ^ (s as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15),
-                    points: build_natural_path(&[p0, pm, p1], 0.92),
-                },
+                li,
+                brush,
+                col,
+                center,
+                n,
+                t_dir,
+                b_dir,
+                s_len,
+                s_rad,
+                bend_m,
+                (rec.amount * (0.68 + 0.32 * m_here)).clamp(0.08, 1.0),
+                rec.wet,
+                rec.wild,
+                stroke_seed,
+                mask,
+                grid,
             );
         }
 
         Ok(())
     }
 
-    fn pick_stroke_dir(&self, x: u32, y: u32, is_rain: bool, wild: f32, rng: &mut Rng) -> [f32; 2] {
-        let i = (y * self.size + x) as usize;
-        let base_dir = if is_rain {
-            // Project gravity (-Z) into UV of this triangle!
-            let fi = self.face[i];
-            if fi != EMPTY_FACE {
-                let c = self.mesh.triangles[fi as usize].map(|ci| self.mesh.corners[ci as usize]);
-                let n = self.normal[i];
-                let down = sub([0.0, 0.0, -1.0], scale(n, dot([0.0, 0.0, -1.0], n)));
-                if dot(down, down) > 1e-4 {
-                    project_3d_dir_to_uv(c, normalize(down))
-                } else {
-                    [0.0, 1.0]
-                }
-            } else {
-                [0.0, 1.0]
+    #[allow(clippy::too_many_arguments)]
+    fn stamp_world_scatter<F: Fn(&mut Rng) -> usize>(
+        &self,
+        canvas: &mut PaintCanvas,
+        li: usize,
+        stamps: &[Stamp],
+        tint: Option<[f32; 3]>,
+        size_m: f32,
+        amount: f32,
+        wild: f32,
+        seed: u64,
+        count: usize,
+        mask: &[f32],
+        grid: &SpatialGrid,
+        pick_candidate: &F,
+        rng: &mut Rng,
+    ) {
+        let min_dist = (size_m * 0.44).max(1e-4);
+        let min_dist_sq = min_dist * min_dist;
+        let mut placed: Vec<([f32; 3], usize)> = Vec::with_capacity(count);
+        let max_tries = (count * 5).max(32);
+
+        for _ in 0..max_tries {
+            if placed.len() >= count {
+                break;
             }
-        } else {
-            self.flow_uv[i]
+            let ci = pick_candidate(rng);
+            let p = self.pos[ci];
+            let n = self.normal[ci];
+            let m_here = mask[ci];
+
+            // Poisson 3D spacing + anti-repeat: reject too-close placements and never repeat same variant next door!
+            let mut too_close = false;
+            let mut forbid_var: Option<usize> = None;
+            let near_sq = (size_m * 1.45) * (size_m * 1.45);
+            for &(q, qv) in &placed {
+                let d = sub(p, q);
+                let d2 = dot(d, d);
+                if d2 < min_dist_sq {
+                    too_close = true;
+                    break;
+                }
+                if d2 < near_sq {
+                    forbid_var = Some(qv);
+                }
+            }
+            if too_close {
+                continue;
+            }
+
+            let mut var = rng.index(stamps.len());
+            if stamps.len() > 1 && forbid_var == Some(var) {
+                var = (var + 1 + rng.index(stamps.len() - 1)) % stamps.len();
+            }
+            placed.push((p, var));
+
+            let stamp = &stamps[var];
+            let rad_m = size_m * 0.5 * rng.range(1.0 - 0.35 * wild, 1.0 + 0.38 * wild);
+            let (t0, b0) = ortho_basis(n);
+            let ang = rng.range(0.0, std::f32::consts::TAU);
+            let (sa, ca) = ang.sin_cos();
+            let t_dir = add(scale(t0, ca), scale(b0, sa));
+            let b_dir = add(scale(t0, -sa), scale(b0, ca));
+            let flip_x = if rng.next_f32() < 0.5 { -1.0f32 } else { 1.0f32 };
+            let flip_y = if rng.next_f32() < 0.5 { -1.0f32 } else { 1.0f32 };
+            let tint_here = tint.map(|t| {
+                jitter_colour(
+                    t,
+                    rng.signed() * 0.10 * wild,
+                    rng.signed() * 0.08 * wild,
+                    rng.signed() * 0.04 * wild,
+                )
+            });
+            let val_scale = rng.range(1.0 - 0.14 * wild, 1.0 + 0.14 * wild);
+            let alpha_scale = (amount * (0.68 + 0.32 * m_here)).clamp(0.05, 1.0);
+            let _ = seed;
+
+            let bound = rad_m * 1.15;
+            let min_p = [p[0] - bound, p[1] - bound, p[2] - bound];
+            let max_p = [p[0] + bound, p[1] + bound, p[2] + bound];
+            let layer = &mut canvas.layers[li];
+
+            grid.query_aabb(min_p, max_p, |idx| {
+                let m = mask[idx];
+                if m <= 0.01 {
+                    return;
+                }
+                let nt = self.normal[idx];
+                let ndot = dot(nt, n);
+                if ndot < 0.25 {
+                    return;
+                }
+                let d = sub(self.pos[idx], p);
+                let h_n = dot(d, n).abs();
+                if h_n > rad_m * 0.85 {
+                    return;
+                }
+                let u = 0.5 + (dot(d, t_dir) / (rad_m * 2.0)) * flip_x;
+                let v = 0.5 + (dot(d, b_dir) / (rad_m * 2.0)) * flip_y;
+                if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+                    return;
+                }
+                let (mut sc, sa, sr) = sample_stamp_bilinear(stamp, u, v);
+                if sa <= 1e-4 {
+                    return;
+                }
+                if let Some(t) = tint_here {
+                    let lum = (0.2126 * sc[0] + 0.7152 * sc[1] + 0.0722 * sc[2]).clamp(0.15, 1.2);
+                    sc = [
+                        (t[0] * (0.55 + 0.65 * lum)).clamp(0.0, 1.0),
+                        (t[1] * (0.55 + 0.65 * lum)).clamp(0.0, 1.0),
+                        (t[2] * (0.55 + 0.65 * lum)).clamp(0.0, 1.0),
+                    ];
+                } else {
+                    sc = [
+                        (sc[0] * val_scale).clamp(0.0, 1.0),
+                        (sc[1] * val_scale).clamp(0.0, 1.0),
+                        (sc[2] * val_scale).clamp(0.0, 1.0),
+                    ];
+                }
+                let norm_fade = ((ndot - 0.25) / 0.35).clamp(0.0, 1.0);
+                let a = (sa * alpha_scale * norm_fade * m).clamp(0.0, 1.0);
+                if a <= 1e-4 {
+                    return;
+                }
+                let prev_a = layer.cover[idx];
+                let out_a = (a + prev_a * (1.0 - a)).clamp(0.0, 1.0);
+                if out_a > 1e-5 {
+                    let prev_c = layer.colour[idx];
+                    layer.colour[idx] = [
+                        (sc[0] * a + prev_c[0] * prev_a * (1.0 - a)) / out_a,
+                        (sc[1] * a + prev_c[1] * prev_a * (1.0 - a)) / out_a,
+                        (sc[2] * a + prev_c[2] * prev_a * (1.0 - a)) / out_a,
+                    ];
+                    layer.alpha[idx] = out_a;
+                    layer.cover[idx] = out_a;
+                    layer.roughness[idx] = layer.roughness[idx] * (1.0 - a) + stamp.roughness * a;
+                    layer.relief[idx] = (layer.relief[idx] + sr * a).clamp(-0.005, 0.005);
+                }
+            });
+        }
+    }
+
+    /// Seamless 3D world-space Kubelka-Munk pigment wash over a 3D model surface!
+    ///
+    /// Evaluates pooling, hollow settling (`cavity`, `-curvature`), 3D mineral granulation, and soft
+    /// drying-edge darkening purely in 3D world coordinates so UV island seams are mathematically invisible!
+    fn simulate_world_wash(
+        &self,
+        canvas: &mut PaintCanvas,
+        li: usize,
+        rec: &ModelStrokeRecord,
+        col: [f32; 3],
+        size_m: f32,
+        mask: &[f32],
+    ) {
+        let pigment = resolve_spectral(rec.colour.as_deref(), col, 0.34, 0.70, 0.52);
+        let under_rgb = canvas.composite().display_rgb;
+        let len = (self.size as usize) * (self.size as usize);
+
+        let cloud_freq = 1.0 / (size_m * 1.35).max(0.02);
+        let gran_freq = 1.0 / (self.diameter_m * 0.011).max(0.002);
+        let fine_freq = 1.0 / (self.diameter_m * 0.0045).max(0.001);
+        let seed_cloud = rec.seed ^ 0xA17C_1001;
+        let seed_gran = rec.seed ^ 0x55AA_3917;
+
+        // Watercolour washes compose via exact 7-band spectral KM over `under_rgb`, so we store the
+        // optically glazed result directly with `BlendMode::Over` (exact spectral optical glaze!).
+        canvas.layers[li].blend = BlendMode::Over;
+        let layer = &mut canvas.layers[li];
+
+        for i in 0..len {
+            let m = mask[i];
+            if self.face[i] == EMPTY_FACE || m <= 0.01 {
+                continue;
+            }
+            let p = self.pos[i];
+
+            // 3D world-space pooled wash variation (continuous across every UV seam!).
+            let cloud = fbm_3d(scale(p, cloud_freq), 3, seed_cloud);
+            // Physical settling into real 3D hollows & concave crevices, lighter over exposed convex ridges!
+            let hollow = (self.cavity[i] * 0.85 + (-self.curvature[i]).max(0.0) * 0.72).clamp(0.0, 1.25);
+            let ridge_lift = (self.curvature[i].max(0.0) * 0.45).clamp(0.0, 0.55);
+
+            // Mineral granulation in fine 3D stone/rag micro-pores tied directly to pigment granulation!
+            let pore = fbm_3d(scale(p, gran_freq), 2, seed_gran) * 0.65
+                + fbm_3d(scale(p, fine_freq), 2, seed_gran ^ 0x77) * 0.35;
+            let gran_mod = 1.0 + pigment.granulation * (0.55 - pore) * 0.92;
+
+            // Gentle organic tide-edge darkening where the wash thins near the edge of the masked zone!
+            let edge_ring = (4.0 * m * (1.0 - m)).powf(1.3) * (0.28 + 0.35 * rec.wet);
+
+            let pool = (0.58 + 0.72 * cloud + 0.68 * hollow - 0.38 * ridge_lift + edge_ring).max(0.08);
+            let thickness = (rec.amount * m * pool * gran_mod * 1.15).clamp(0.0, 3.2);
+            if thickness <= 1e-4 {
+                continue;
+            }
+
+            let under_spec = linear_rgb_to_spectrum(under_rgb[i]);
+            let glazed_spec = km_glaze_spectrum(&pigment.k, &pigment.s, under_spec, thickness);
+            let glazed_rgb = spectrum_to_linear_rgb(glazed_spec);
+
+            let cov = (m * (0.45 + 0.55 * (1.0 - (-thickness * 1.6).exp()))).clamp(0.0, 1.0);
+            layer.colour[i] = glazed_rgb;
+            layer.alpha[i] = cov;
+            layer.cover[i] = cov;
+            // Watercolour dries matte-velvety (unless painted very wet as a damp sheen).
+            let dry_rough = (pigment.roughness * (1.0 - 0.25 * rec.wet) + 0.08 * pore).clamp(0.28, 0.96);
+            layer.roughness[i] = dry_rough;
+            // Subtle tactile granulation micro-height in metres.
+            layer.relief[i] = ((0.5 - pore) * 0.00028 * cov * pigment.granulation).clamp(-0.001, 0.001);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_world_stroke(
+        &self,
+        canvas: &mut PaintCanvas,
+        li: usize,
+        kind: BrushKind,
+        col: [f32; 3],
+        center: [f32; 3],
+        n: [f32; 3],
+        t_dir: [f32; 3],
+        b_dir: [f32; 3],
+        len_m: f32,
+        rad_m: f32,
+        bend_m: f32,
+        amount: f32,
+        wet: f32,
+        wild: f32,
+        seed: u64,
+        mask: &[f32],
+        grid: &SpatialGrid,
+    ) {
+        let half_len = len_m * 0.5;
+        let reach = half_len + rad_m * 1.35 + bend_m.abs();
+        let min_p = [center[0] - reach, center[1] - reach, center[2] - reach];
+        let max_p = [center[0] + reach, center[1] + reach, center[2] + reach];
+
+        let grain_freq = 1.0 / (self.diameter_m * 0.014).max(0.002);
+        let bristle_count = match kind {
+            BrushKind::Dry | BrushKind::Bristle => 9.0 + (seed % 7) as f32,
+            BrushKind::Gouache | BrushKind::Oil => 7.0 + (seed % 5) as f32,
+            BrushKind::Chalk => 12.0,
+            _ => 5.0,
         };
-        let ang = base_dir[1].atan2(base_dir[0]) + rng.signed() * (if is_rain { 0.14 } else { 0.32 * wild + 0.08 });
-        [ang.cos(), ang.sin()]
+        let bristle_phase = ((mix64(seed) & 0xFFFF) as f32 / 65535.0) * std::f32::consts::TAU;
+
+        let (rough_target, relief_m, wet_mix_k) = match kind {
+            BrushKind::Oil => ((0.26 - 0.08 * wet).clamp(0.14, 0.42), 0.0014, 0.52 * wet),
+            BrushKind::Gouache => (0.68, 0.00075, 0.30 * wet),
+            BrushKind::Dry => (0.86, 0.00032, 0.08),
+            BrushKind::Chalk => (0.94, 0.00025, 0.04),
+            BrushKind::Ink => (0.34, 0.00010, 0.15),
+            BrushKind::Airbrush => (0.72, 0.0, 0.0),
+            BrushKind::Bristle => ((0.64 - 0.28 * wet).clamp(0.20, 0.84), 0.00055, 0.35 * wet),
+            _ => (0.72, 0.00020, 0.15),
+        };
+
+        let layer = &mut canvas.layers[li];
+
+        grid.query_aabb(min_p, max_p, |idx| {
+            let m = mask[idx];
+            if m <= 0.01 {
+                return;
+            }
+            let nt = self.normal[idx];
+            let ndot = dot(nt, n);
+            if ndot < 0.22 {
+                return;
+            }
+            let d = sub(self.pos[idx], center);
+            let h_n = dot(d, n).abs();
+            if h_n > rad_m * 1.15 + len_m * 0.18 {
+                return;
+            }
+
+            let s_m = dot(d, t_dir);
+            let u = s_m / half_len;
+            if !(-1.0..=1.0).contains(&u) {
+                return;
+            }
+            let w_m = dot(d, b_dir) - bend_m * (1.0 - u * u);
+            // Natural entry/exit pressure taper (pointed/feathered tips, full belly in middle!).
+            let taper = (1.0 - u * u).max(0.0).powf(0.42);
+            let w_rad = (rad_m * (0.28 + 0.72 * taper)).max(1e-5);
+            let v = w_m / w_rad;
+            if v.abs() > 1.0 {
+                return;
+            }
+
+            // Cross-section profile & multi-bristle striations!
+            let radial = (1.0 - v * v).max(0.0);
+            let bristle_wave = 0.5 + 0.5 * (v * bristle_count * std::f32::consts::PI + bristle_phase + u * 1.8 * wild).sin();
+            let bristle_noise = fbm_3d(scale(self.pos[idx], grain_freq), 2, seed ^ 0x3311);
+            // Physical 3D tooth combines fine world-space grain + real mesh curvature/cavity!
+            let tooth3 = (0.50 * bristle_noise
+                + 0.50 * (0.5 + self.curvature[idx] * 0.65 - self.cavity[idx] * 0.55))
+                .clamp(0.0, 1.0);
+
+            // Paint depletion along the stroke (stronger at start, breaking up near the tail!).
+            let along_load = (1.0 - (u * 0.5 + 0.5) * (0.35 + 0.35 * (1.0 - wet))).clamp(0.18, 1.0);
+
+            let profile = match kind {
+                BrushKind::Airbrush => radial.powf(1.8) * taper,
+                BrushKind::Dry => {
+                    let threshold = 0.42 + 0.24 * (1.0 - along_load) - 0.16 * amount;
+                    let tooth_hit = ((tooth3 - threshold) / 0.24).clamp(0.0, 1.0);
+                    radial.powf(0.55) * (0.35 + 0.65 * bristle_wave) * tooth_hit
+                }
+                BrushKind::Chalk => {
+                    let threshold = 0.36 + 0.20 * (1.0 - amount);
+                    let tooth_hit = ((tooth3 - threshold) / 0.20).clamp(0.0, 1.0);
+                    radial.powf(0.45) * (0.55 + 0.45 * bristle_noise) * tooth_hit
+                }
+                BrushKind::Gouache | BrushKind::Oil => {
+                    // Opaque painterly dab with crisp bevelled edges and visible bristle grooves!
+                    let body = (radial * 2.2).clamp(0.0, 1.0).powf(0.40);
+                    body * (0.72 + 0.28 * bristle_wave) * (0.85 + 0.15 * along_load)
+                }
+                BrushKind::Ink => {
+                    let body = (radial * 2.6).clamp(0.0, 1.0).powf(0.35);
+                    let dry_tail = if u > 0.45 {
+                        ((bristle_wave * 0.6 + tooth3 * 0.4 - 0.32) / 0.35).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    body * dry_tail
+                }
+                _ => radial.powf(0.60) * (0.52 + 0.48 * bristle_wave) * along_load,
+            };
+
+            let norm_fade = ((ndot - 0.22) / 0.35).clamp(0.0, 1.0);
+            let a = (profile * amount * norm_fade * m).clamp(0.0, 1.0);
+            if a <= 1e-4 {
+                return;
+            }
+
+            let prev_a = layer.cover[idx];
+            // Wet Kubelka-Munk bristle mixing when overlapping existing paint in the same layer!
+            let stroke_col = if prev_a > 0.08 && wet_mix_k > 0.02 {
+                mix_wet_rgb(col, layer.colour[idx], (wet_mix_k * prev_a * 0.55).clamp(0.0, 0.55))
+            } else {
+                col
+            };
+
+            let out_a = (a + prev_a * (1.0 - a)).clamp(0.0, 1.0);
+            if out_a > 1e-5 {
+                let prev_c = layer.colour[idx];
+                layer.colour[idx] = [
+                    (stroke_col[0] * a + prev_c[0] * prev_a * (1.0 - a)) / out_a,
+                    (stroke_col[1] * a + prev_c[1] * prev_a * (1.0 - a)) / out_a,
+                    (stroke_col[2] * a + prev_c[2] * prev_a * (1.0 - a)) / out_a,
+                ];
+                layer.alpha[idx] = out_a;
+                layer.cover[idx] = out_a;
+                layer.roughness[idx] = layer.roughness[idx] * (1.0 - a) + rough_target * a;
+                // Impasto ridge: slightly thicker along stroke shoulders & bristle peaks!
+                let shoulder = 0.55 + 0.45 * (v * v) + 0.35 * bristle_wave;
+                layer.relief[idx] = (layer.relief[idx] + relief_m * a * shoulder).clamp(-0.005, 0.005);
+            }
+        });
     }
 
     /// Bakes the composited `PaintCanvas` (`colour`, `roughness`, derived `normal` from `relief`)
@@ -2014,4 +2379,194 @@ fn parse_height_range(spec: &str, bounds: [Vec3; 2]) -> Result<(f32, f32), Error
         }
     };
     Ok((parse_val(a)?, parse_val(b)?))
+}
+
+/// Lightweight 3D spatial hash grid indexing valid UV atlas texels by their 3D world coordinates.
+///
+/// Enables fast O(local texels) seamless 3D brush strokes and stamps across arbitrary UV island seams
+/// at exact world-space sizes in metres.
+struct SpatialGrid {
+    origin: [f32; 3],
+    inv_cell: f32,
+    dims: [i32; 3],
+    cells: Vec<Vec<u32>>,
+}
+
+impl SpatialGrid {
+    fn build(face: &[u32], pos: &[[f32; 3]], bounds: [Vec3; 2], diameter_m: f32) -> Self {
+        let pad = (diameter_m * 0.02).max(0.005);
+        let origin = [bounds[0][0] - pad, bounds[0][1] - pad, bounds[0][2] - pad];
+        let span = [
+            (bounds[1][0] - bounds[0][0] + 2.0 * pad).max(0.01),
+            (bounds[1][1] - bounds[0][1] + 2.0 * pad).max(0.01),
+            (bounds[1][2] - bounds[0][2] + 2.0 * pad).max(0.01),
+        ];
+        let cell_m = (diameter_m / 24.0).max(0.008);
+        let inv_cell = 1.0 / cell_m;
+        let dims = [
+            ((span[0] * inv_cell).ceil() as i32).clamp(1, 48),
+            ((span[1] * inv_cell).ceil() as i32).clamp(1, 48),
+            ((span[2] * inv_cell).ceil() as i32).clamp(1, 48),
+        ];
+        let mut cells = vec![Vec::new(); (dims[0] * dims[1] * dims[2]) as usize];
+        for (i, &f) in face.iter().enumerate() {
+            if f == EMPTY_FACE {
+                continue;
+            }
+            let p = pos[i];
+            let ix = (((p[0] - origin[0]) * inv_cell).floor() as i32).clamp(0, dims[0] - 1);
+            let iy = (((p[1] - origin[1]) * inv_cell).floor() as i32).clamp(0, dims[1] - 1);
+            let iz = (((p[2] - origin[2]) * inv_cell).floor() as i32).clamp(0, dims[2] - 1);
+            let ci = ((iz * dims[1] + iy) * dims[0] + ix) as usize;
+            cells[ci].push(i as u32);
+        }
+        Self {
+            origin,
+            inv_cell,
+            dims,
+            cells,
+        }
+    }
+
+    #[inline]
+    fn query_aabb<F: FnMut(usize)>(&self, min_p: [f32; 3], max_p: [f32; 3], mut visit: F) {
+        let x0 = (((min_p[0] - self.origin[0]) * self.inv_cell).floor() as i32).clamp(0, self.dims[0] - 1);
+        let y0 = (((min_p[1] - self.origin[1]) * self.inv_cell).floor() as i32).clamp(0, self.dims[1] - 1);
+        let z0 = (((min_p[2] - self.origin[2]) * self.inv_cell).floor() as i32).clamp(0, self.dims[2] - 1);
+        let x1 = (((max_p[0] - self.origin[0]) * self.inv_cell).floor() as i32).clamp(0, self.dims[0] - 1);
+        let y1 = (((max_p[1] - self.origin[1]) * self.inv_cell).floor() as i32).clamp(0, self.dims[1] - 1);
+        let z1 = (((max_p[2] - self.origin[2]) * self.inv_cell).floor() as i32).clamp(0, self.dims[2] - 1);
+        for iz in z0..=z1 {
+            let z_off = iz * self.dims[1];
+            for iy in y0..=y1 {
+                let y_off = (z_off + iy) * self.dims[0];
+                for ix in x0..=x1 {
+                    for &idx in &self.cells[(y_off + ix) as usize] {
+                        visit(idx as usize);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Constructs an orthonormal tangent basis `(T, B)` perpendicular to unit normal `n`.
+#[inline]
+fn ortho_basis(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let ref_v = if n[2].abs() < 0.88 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let t = normalize(cross(ref_v, n));
+    let b = normalize(cross(n, t));
+    (t, b)
+}
+
+/// Picks a form-following 3D tangent frame `(T, B)` along horizontal form contours (or gravity `-Z` for rain).
+#[inline]
+fn pick_3d_tangent_frame(n: [f32; 3], is_rain: bool, wild: f32, rng: &mut Rng) -> ([f32; 3], [f32; 3]) {
+    let base_t = if is_rain {
+        let down = sub([0.0, 0.0, -1.0], scale(n, dot([0.0, 0.0, -1.0], n)));
+        if dot(down, down) > 1e-4 {
+            normalize(down)
+        } else {
+            ortho_basis(n).0
+        }
+    } else {
+        ortho_basis(n).0
+    };
+    let base_b = normalize(cross(n, base_t));
+    let jitter = rng.signed() * if is_rain { 0.14 } else { 0.30 * wild + 0.08 };
+    let (sj, cj) = jitter.sin_cos();
+    let t = normalize(add(scale(base_t, cj), scale(base_b, sj)));
+    let b = normalize(cross(n, t));
+    (t, b)
+}
+
+/// Bilinearly samples a `Stamp` at normalized coordinates `(u, v) in [0, 1)^2`.
+#[inline]
+fn sample_stamp_bilinear(stamp: &Stamp, u: f32, v: f32) -> ([f32; 3], f32, f32) {
+    let fx = (u * stamp.width as f32 - 0.5).clamp(0.0, (stamp.width - 1) as f32);
+    let fy = (v * stamp.height as f32 - 0.5).clamp(0.0, (stamp.height - 1) as f32);
+    let x0 = fx.floor() as u32;
+    let y0 = fy.floor() as u32;
+    let x1 = (x0 + 1).min(stamp.width - 1);
+    let y1 = (y0 + 1).min(stamp.height - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let w = stamp.width as usize;
+    let i00 = y0 as usize * w + x0 as usize;
+    let i10 = y0 as usize * w + x1 as usize;
+    let i01 = y1 as usize * w + x0 as usize;
+    let i11 = y1 as usize * w + x1 as usize;
+    let w00 = (1.0 - tx) * (1.0 - ty);
+    let w10 = tx * (1.0 - ty);
+    let w01 = (1.0 - tx) * ty;
+    let w11 = tx * ty;
+    let c = [
+        stamp.colour[i00][0] * w00 + stamp.colour[i10][0] * w10 + stamp.colour[i01][0] * w01 + stamp.colour[i11][0] * w11,
+        stamp.colour[i00][1] * w00 + stamp.colour[i10][1] * w10 + stamp.colour[i01][1] * w01 + stamp.colour[i11][1] * w11,
+        stamp.colour[i00][2] * w00 + stamp.colour[i10][2] * w10 + stamp.colour[i01][2] * w01 + stamp.colour[i11][2] * w11,
+    ];
+    let a = stamp.alpha[i00] * w00 + stamp.alpha[i10] * w10 + stamp.alpha[i01] * w01 + stamp.alpha[i11] * w11;
+    let r = stamp.relief[i00] * w00 + stamp.relief[i10] * w10 + stamp.relief[i01] * w01 + stamp.relief[i11] * w11;
+    (c, a, r)
+}
+
+#[inline]
+fn hash3(x: i32, y: i32, z: i32, seed: u64) -> f32 {
+    let h = mix64(
+        seed ^ (x as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (y as i64 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ (z as i64 as u64).wrapping_mul(0x94D0_49BB_1331_11EB),
+    );
+    ((h >> 40) as u32) as f32 * (1.0 / (1u32 << 24) as f32)
+}
+
+#[inline]
+fn fade3(t: f32) -> f32 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+#[inline]
+fn value_noise_3d(p: [f32; 3], seed: u64) -> f32 {
+    let ix = p[0].floor() as i32;
+    let iy = p[1].floor() as i32;
+    let iz = p[2].floor() as i32;
+    let fx = fade3(p[0] - ix as f32);
+    let fy = fade3(p[1] - iy as f32);
+    let fz = fade3(p[2] - iz as f32);
+
+    let c000 = hash3(ix, iy, iz, seed);
+    let c100 = hash3(ix + 1, iy, iz, seed);
+    let c010 = hash3(ix, iy + 1, iz, seed);
+    let c110 = hash3(ix + 1, iy + 1, iz, seed);
+    let c001 = hash3(ix, iy, iz + 1, seed);
+    let c101 = hash3(ix + 1, iy, iz + 1, seed);
+    let c011 = hash3(ix, iy + 1, iz + 1, seed);
+    let c111 = hash3(ix + 1, iy + 1, iz + 1, seed);
+
+    let x00 = c000 + (c100 - c000) * fx;
+    let x10 = c010 + (c110 - c010) * fx;
+    let x01 = c001 + (c101 - c001) * fx;
+    let x11 = c011 + (c111 - c011) * fx;
+    let y0 = x00 + (x10 - x00) * fy;
+    let y1 = x01 + (x11 - x01) * fy;
+    y0 + (y1 - y0) * fz
+}
+
+/// Deterministic 3D world-space fBm in `[0, 1]` (zero UV seams by construction!).
+fn fbm_3d(p: [f32; 3], octaves: u32, seed: u64) -> f32 {
+    let mut sum = 0.0f32;
+    let mut amp = 0.5f32;
+    let mut freq = 1.0f32;
+    let mut norm = 0.0f32;
+    for o in 0..octaves {
+        sum += amp * value_noise_3d(scale(p, freq), seed ^ (o as u64 + 1).wrapping_mul(0x517C_C1B7));
+        norm += amp;
+        amp *= 0.5;
+        freq *= 2.03;
+    }
+    if norm > 0.0 { sum / norm } else { 0.5 }
 }

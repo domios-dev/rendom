@@ -92,10 +92,13 @@ impl PaperField {
         let mut capacity = vec![0.5f32; len];
         let mut fibre = vec![[1.0f32, 0.0]; len];
 
-        // Scale tooth relative to canvas size so a 4K sheet has crisp tactile cotton tooth
-        // and a 512px preview keeps coherent structure rather than aliasing into white noise.
+        // Scale tooth so tactile cotton rag pebbles stay crisp (~5-8px at 1:1) across both
+        // 420px study swatches and 2K/4K full sheets without turning blurry on large sheets.
         let min_dim = width.min(height).max(64) as f32;
-        let grain_scale = (min_dim / 1024.0).clamp(0.45, 2.6);
+        let grain_scale = match kind {
+            PaperKind::Rough => (min_dim / 2200.0).clamp(0.45, 1.05),
+            _ => (min_dim / 1400.0).clamp(0.45, 1.85),
+        };
 
         let w = width as usize;
         elevation

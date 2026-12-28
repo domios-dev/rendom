@@ -350,7 +350,7 @@ pub const COMMANDS: &[Command] = &[
             },
         ],
         example: Example {
-            command: "rendom paint list --kind recipes",
+            command: "rendom paint recipe rock.glb mossy --amount 0.6 --seed 7",
             needs_gpu: false,
             expect: "lists all 7 recipes (old, dusty, wet, mossy, rusty, sunbleached, hand-painted)",
         },
@@ -581,7 +581,7 @@ pub const COMMANDS: &[Command] = &[
             },
         ],
         example: Example {
-            command: "rendom paint list --kind stamps",
+            command: "rendom paint cut-sheet leaves.png --out stamps/leaves --prefix leaf",
             needs_gpu: false,
             expect: "shows built-in stamp packs; cut-sheet turns any PNG sheet into a stamp folder",
         },
