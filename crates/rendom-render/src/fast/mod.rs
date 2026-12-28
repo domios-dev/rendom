@@ -6,6 +6,7 @@
 //! hardware RT shadows, light spill/bounce, sky, `air.fog`, and 3-ring bloom at >= 100 fps (1080p).
 
 mod air;
+mod mould;
 
 use crate::{View, views::Views};
 use crate::cache::{Cache, CacheStats};
@@ -27,7 +28,8 @@ use rendom_core::math::Vec3;
 use rendom_core::{Digest, Error, PieceNow, PieceRest};
 use rendom_geometry::{Now, RasterData};
 use rendom_gpu::{
-    ClearColor, CompareOp, Device, Format, GraphicsPipeline, GraphicsPipelineDesc, ImageDesc, Kernel,
+    BlendMode, ClearColor, CompareOp, Device, Format, GraphicsPipeline, GraphicsPipelineDesc,
+    ImageDesc, Kernel,
 };
 use rendom_graph::{
     BufferId, DrawBuilder, Graph as Passes, Id, PassBuilder, Readback, Runner,
@@ -512,6 +514,7 @@ impl<'a> Fast<'a> {
                     depth_test: true,
                     depth_write: true,
                     depth_compare: CompareOp::GreaterOrEqual,
+                    blend: BlendMode::None,
                 })
                 .map_err(of_card)
             };
@@ -691,7 +694,11 @@ impl<'a> Fast<'a> {
                 compiled.next().expect("fast area shadow filter"),
             ]
         });
-        let froxel_air = volumetric_air.then(|| air::FroxelAir::take_kernels(&mut compiled));
+        let froxel_air = if volumetric_air {
+            Some(air::FroxelAir::init(gpu, &mut shaders, &look, scene, film.folder, &mut compiled)?)
+        } else {
+            None
+        };
         let mut surfaces = Vec::with_capacity(surf_specs.len());
         for spec in surf_specs {
             surfaces.push(FastSurfacePass {
@@ -2079,8 +2086,10 @@ impl<'a> Fast<'a> {
                 state,
                 size,
                 cam.forward,
+                &cam,
                 &stage,
                 &raster,
+                hits,
                 &sparams_primary,
             )?),
             None => None,
