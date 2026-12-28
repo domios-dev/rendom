@@ -21,6 +21,7 @@ mod model;
 mod model_body;
 mod model_rounds;
 mod model_formula;
+mod model_land;
 mod model_parts;
 mod model_rig;
 mod model_relief;
@@ -60,6 +61,7 @@ pub const GROUPS: &[&[Command]] = &[
     model::COMMANDS,
     model_body::COMMANDS,
     model_rounds::COMMANDS,
+    model_land::COMMANDS,
     model_parts::COMMANDS,
     model_rig::COMMANDS,
     model_relief::COMMANDS,

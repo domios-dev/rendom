@@ -107,6 +107,12 @@
     "height": 192,
     "width": 459
   },
+  "land": {
+    "bytes": 45248,
+    "example_sha256": "806d6b47260c8e5412a8012ca711f1c179b34a876d35a0c40c0e98b4a19690e7",
+    "height": 347,
+    "width": 195
+  },
   "letters": {
     "bytes": 54273,
     "example_sha256": "769f1463e9001419f76a52ffd11af7acd50efb020b1f5f171b3d21da02612e60",

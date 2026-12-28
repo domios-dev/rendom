@@ -156,14 +156,6 @@ struct FastShadeParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::NoUninit)]
-struct CompParams {
-    size: [u32; 2],
-    write_linear: u32,
-    _pad: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::NoUninit)]
 struct FinishU8Params {
     size: [u32; 2],
     small_size: [u32; 2],
@@ -238,6 +230,12 @@ impl<'g, 'k> Bind<'g, 'k> {
         }
         self
     }
+    fn sampler(mut self, name: &str, f: rendom_gpu::Filter) -> Self {
+        if self.wants(name) {
+            self.pass = self.pass.sampler(name, f);
+        }
+        self
+    }
     fn threads(self, size: [u32; 2]) {
         self.pass.threads([size[0], size[1], 1]);
     }
@@ -277,7 +275,6 @@ pub(crate) struct Fast<'a> {
     bounce_tints: Option<Kernel>,
     bounce_columns: [Kernel; 2],
     soft_shadows: Option<[Kernel; 2]>,
-    composite: Kernel,
     points: Option<FastPoints>,
     finish_u8: Kernel,
     has_skins: bool,
@@ -500,26 +497,18 @@ impl<'a> Fast<'a> {
             has_meshes,
             has_skins,
             water_reflection,
+            points.is_some(),
             volumetric_air,
         );
         let shade_srcs = look.fast_shade_sources(shade_template)?;
-        let comp_base = with_library(shaders.engine("fast/composite.slang"));
-        let mut comp_src = comp_base
-            .clone()
-            .define("COMPOSITE", 1)
-            .define("FINISH_U8", 0);
-        if points.is_some() {
-            comp_src = comp_src
-                .include_dir(rendom_dust::SLANG_FOLDER)
-                .define("POINTS", 1);
-        }
-        let finish_u8_src = comp_base.define("COMPOSITE", 0).define("FINISH_U8", 1);
+        let finish_u8_src = with_library(shaders.engine("fast/composite.slang"))
+            .define("COMPOSITE", 0)
+            .define("FINISH_U8", 1);
 
-        let mut batch: Vec<ShaderSource> = Vec::with_capacity(5 + surf_specs.len() * 2);
+        let mut batch: Vec<ShaderSource> = Vec::with_capacity(4 + surf_specs.len() * 2);
         batch.push(resolve_src);
         batch.push(shade_srcs[0].clone());
         batch.push(shade_srcs[1].clone());
-        batch.push(comp_src);
         batch.push(finish_u8_src);
         if key_shafts {
             let shaft_src = shaders.engine("fast/shafts.slang");
@@ -573,7 +562,6 @@ impl<'a> Fast<'a> {
             compiled.next().expect("shade primary"),
             compiled.next().expect("shade edge"),
         ];
-        let composite = compiled.next().expect("composite");
         let finish_u8 = compiled.next().expect("finish_u8");
         let shaft_grid = key_shafts.then(|| {
             [
@@ -659,7 +647,6 @@ impl<'a> Fast<'a> {
             bounce_tints,
             bounce_columns,
             soft_shadows,
-            composite,
             points,
             finish_u8,
             has_skins,
@@ -724,7 +711,8 @@ impl<'a> Fast<'a> {
                     let mut shaders = Shaders::new(gpu, self.film.folder);
                     let source = shade_source(
                         &shaders, &self.look, self.geometry.has_meshes(),
-                        self.has_skins, self.water_reflection, self.froxel_air.is_some(),
+                        self.has_skins, self.water_reflection, self.points.is_some(),
+                        self.froxel_air.is_some(),
                     ).define("LIGHT_VIEW", 1);
                     let sources = self.look.fast_shade_sources(source)?;
                     let mut kernels = shaders.kernels_of(&sources)?.into_iter();
@@ -1601,10 +1589,32 @@ impl<'a> Fast<'a> {
             });
         }
 
-        // 4. Fused stylized shading, hardware RT shadows, bounce, sky and air.fog.
-        let primary_light = passes.temp_buffer("primary light", 12 * pixels);
+        // 4. Fused stylized shading + 4x MSAA composite, hardware RT shadows, bounce, sky and air.fog.
         let edge_light = passes.temp_buffer("edge light", 12 * u64::from(max_edges));
-        let share = passes.temp_buffer("share", 4 * pixels);
+        let mean_image = passes.temp_image(
+            "mean",
+            ImageDesc::new(size[0], size[1], Format::Rgba16Float),
+        );
+        let linear = passes.temp_buffer("linear", if write_layers { 12 * pixels } else { 16 });
+        let dust = self
+            .points
+            .as_ref()
+            .map(|points| {
+                let depth = rendom_dust::RasterDepth {
+                    hits,
+                    edge_hits,
+                    msaa_meta,
+                };
+                points.draw(
+                    &mut passes,
+                    &moment,
+                    &self.geometry,
+                    &self.look,
+                    &stage,
+                    &depth,
+                )
+            })
+            .transpose()?;
         let film_shade_values = if scene.film.light.is_some() {
             stage.film_light
         } else {
@@ -1814,24 +1824,23 @@ impl<'a> Fast<'a> {
         } else {
             &self.shade
         };
+        // Run edge shading first so primary shading fuses 4x MSAA composite + dust directly into Rgba16Float mean_image.
         let shade_passes = [
-            ("fast shade", hits, rays, shown, skins, primary_light, size),
             (
+                1usize,
                 "fast shade edge",
                 edge_hits,
                 edge_rays,
                 edge_shown,
                 edge_skins,
-                edge_light,
                 [EDGE_STRIDE, edge_rows],
             ),
+            (0usize, "fast shade", hits, rays, shown, skins, size),
         ];
         let primary_hits = hits;
-        for (i, (name, hits, rays, shown, skins, light, threads)) in
-            shade_passes.into_iter().enumerate()
-        {
+        for (i, name, hits, rays, shown, skins, threads) in shade_passes {
             let params = FastShadeParams {
-                edge_mode: i as u32,
+                edge_mode: if i == 1 { 1 } else { u32::from(write_layers) },
                 ..sparams_primary
             };
             let mut shade = Bind::new(&mut passes, name, &shade_kernels[i])
@@ -1859,11 +1868,22 @@ impl<'a> Fast<'a> {
                 .read("copy_rest", stage.copies)
                 .read("shape_rows", stage.shape_rows)
                 .read("shape_faces", stage.shape_faces)
-                .read("film_values", film_shade_values)
-                .read("edge_counter", edge_counter)
-                .read("edge_pixels", edge_pixels)
-                .write("out_light", light)
-                .write("out_share", share);
+                .read("film_values", film_shade_values);
+            if i == 1 {
+                shade = shade
+                    .read("edge_counter", edge_counter)
+                    .read("edge_pixels", edge_pixels)
+                    .write("out_light", edge_light);
+            } else {
+                shade = shade
+                    .read("msaa_meta", msaa_meta)
+                    .read("edge_light", edge_light)
+                    .write("mean_image", mean_image)
+                    .write("linear_out", linear);
+                if let Some([low, high]) = dust {
+                    shade = shade.read("dust_low", low).read("dust_high", high);
+                }
+            }
             if self.water_reflection {
                 shade = shade
                     .reflection_geometry(&raster, &stage, has_unlit)
@@ -1885,58 +1905,17 @@ impl<'a> Fast<'a> {
             shade.threads(threads);
         }
 
-        // 5. 4x MSAA Weighted Composite -> 3-Ring Bloom -> Fast Finish.
-        let dust = self
-            .points
-            .as_ref()
-            .map(|points| {
-                let depth = rendom_dust::RasterDepth {
-                    hits,
-                    edge_hits,
-                    msaa_meta,
-                };
-                points.draw(
-                    &mut passes,
-                    &moment,
-                    &self.geometry,
-                    &self.look,
-                    &stage,
-                    &depth,
-                )
-            })
-            .transpose()?;
-        let mean_image = passes.temp_image(
-            "mean",
-            ImageDesc::new(size[0], size[1], Format::Rgba32Float),
-        );
-        let linear = passes.temp_buffer("linear", if write_layers { 12 * pixels } else { 16 });
-        let cparams = CompParams {
-            size,
-            write_linear: u32::from(write_layers),
-            _pad: 0,
-        };
-        let mut composite = Bind::new(&mut passes, "composite", &self.composite)
-            .constants("cparams", &cparams)
-            .read("msaa_meta", msaa_meta)
-            .read("primary_light", primary_light)
-            .read("edge_light", edge_light)
-            .write("mean_image", mean_image)
-            .write("linear_out", linear);
-        if let Some([low, high]) = dust {
-            composite = composite.read("dust_low", low).read("dust_high", high);
-        }
-        composite.threads(size);
-
-        let (glows, small) = self
+        // 5. 3-Ring Rgba16Float Combined Bloom -> Hardware-Sampled Fast Finish.
+        let (glow, small) = self
             .look
-            .fast_bloom(&mut passes, mean_image, stage.post, size, frame);
+            .fast_bloom_combined(&mut passes, mean_image, stage.post, size, frame);
 
         let asked = self.geometry.end(&mut passes);
         let output = if out_mode == PictureOut::GpuImage {
-            let picture = self.look.fast_finish_rgb32f(
+            let picture = self.look.fast_finish_rgb32f_combined(
                 &mut passes,
                 mean_image,
-                glows,
+                glow,
                 stage.post,
                 size,
                 small,
@@ -1956,17 +1935,16 @@ impl<'a> Fast<'a> {
                 .constants("finish", &f)
                 .read("post", stage.post)
                 .read("picture", mean_image)
-                .read("glow0", glows[0])
-                .read("glow1", glows[1])
-                .read("glow2", glows[2])
+                .read("glow", glow)
+                .sampler("linear_sampler", rendom_gpu::Filter::Linear)
                 .write("result_rgba8", rgba8)
                 .threads(size);
             FastOutput::Rgba8(passes.read_back(rgba8))
         } else {
-            let picture = self.look.fast_finish_rgb32f(
+            let picture = self.look.fast_finish_rgb32f_combined(
                 &mut passes,
                 mean_image,
-                glows,
+                glow,
                 stage.post,
                 size,
                 small,
@@ -2096,14 +2074,19 @@ fn resolve_source(shaders: &Shaders, copy_bits: u32, geometry: &Geometry, skins:
 }
 
 fn shade_source(
-    shaders: &Shaders, look: &Look<'_>, meshes: bool, skins: bool, water: bool, froxel_air: bool,
+    shaders: &Shaders, look: &Look<'_>, meshes: bool, skins: bool, water: bool, points: bool, froxel_air: bool,
 ) -> ShaderSource {
-    shaders.engine("fast/shade.slang")
+    let mut src = shaders.engine("fast/shade.slang")
         .define("MESHES", u32::from(meshes))
         .define("SKINS", u32::from(skins))
         .define("KEY_SHAFT_GRID", u32::from(look.fast_key_shafts()))
         .define("COLD_COLUMNS", u32::from(look.fast_cold_fog()))
         .define("WATER_REFLECTION", u32::from(water))
         .define("SOFT_SHADOWS", u32::from(look.fast_soft_shadows()))
-        .define("FROXEL_AIR", u32::from(froxel_air))
+        .define("POINTS", u32::from(points))
+        .define("FROXEL_AIR", u32::from(froxel_air));
+    if points {
+        src = src.include_dir(rendom_dust::SLANG_FOLDER);
+    }
+    src
 }
