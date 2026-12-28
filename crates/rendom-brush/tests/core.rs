@@ -635,3 +635,47 @@ fn stone_plan_renderer_is_deterministic_across_wash_gouache_and_ink() {
     let diff = a.chunks_exact(4).filter(|p| p[0] < 210 || p[1] < 210 || p[2] < 210).count();
     assert!(diff > 1500, "expected wash + gouache + ink coverage, got {diff} painted pixels");
 }
+#[test]
+fn painted_foliage_and_bark_are_deterministic_dilated_and_seamless() {
+    use rendom_brush::foliage::{FoliageKind, paint_bark_strip, paint_pine_pad, paint_spruce_bough};
+
+    let s1 = paint_spruce_bough(256, 170, 0, 42);
+    let s2 = paint_spruce_bough(256, 170, 0, 42);
+    assert_eq!(s1.rgba, s2.rgba, "spruce bough must be bit-identical for same seed");
+    assert_eq!(s1.normal_rgba, s2.normal_rgba);
+
+    let pine = paint_pine_pad(256, 170, 1, 99);
+    // Outward RGB dilation must leave non-black RGB in transparent border pixels adjacent to opaque strokes.
+    let mut opaque_count = 0usize;
+    let mut transparent_nonblack = 0usize;
+    for px in pine.rgba.chunks_exact(4) {
+        if px[3] >= 128 {
+            opaque_count += 1;
+        } else if px[0] > 8 || px[1] > 8 || px[2] > 8 {
+            transparent_nonblack += 1;
+        }
+    }
+    assert!(opaque_count > 5000, "pine pad must cover substantial painted area, got {opaque_count}");
+    assert!(
+        transparent_nonblack > 2000,
+        "RGB dilation must paint outward past alpha=0 to avoid mipmap halos, got {transparent_nonblack}"
+    );
+
+    // Bark strip must be 100% opaque and wrap cleanly across left/right and top/bottom edges.
+    let bark = paint_bark_strip(128, 256, FoliageKind::Pine, 77);
+    assert!(bark.rgba.chunks_exact(4).all(|px| px[3] == 255), "bark strip must be fully opaque");
+    let mut edge_diff_u = 0f32;
+    for y in 0..256usize {
+        let a = &bark.rgba[(y * 128) * 4..][..3];
+        let b = &bark.rgba[(y * 128 + 127) * 4..][..3];
+        edge_diff_u += ((a[0] as f32 - b[0] as f32).abs()
+            + (a[1] as f32 - b[1] as f32).abs()
+            + (a[2] as f32 - b[2] as f32).abs())
+            / 3.0;
+    }
+    edge_diff_u /= 256.0;
+    assert!(
+        edge_diff_u < 16.0,
+        "toroidal U bark wrap must not create a hard seam (mean edge diff {edge_diff_u:.1})"
+    );
+}

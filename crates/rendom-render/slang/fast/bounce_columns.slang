@@ -79,7 +79,7 @@ float3 ambientProbe(LookStage st, Hit h, Skin skin, uint packed_face, uint2 cell
             }
             else
             {
-                float3 returned = bounceReturn(st, h, from, way, hit);
+                float3 returned = bounceReturn(st, h, from, way, hit, (bayer << 2u) | i);
                 float3 transport = skin.colour * returned;
                 float peak = max(transport.r, max(transport.g, transport.b));
                 returned *= min(1.0, st.sampling.dots / max(peak, 1e-6));
@@ -92,8 +92,6 @@ float3 ambientProbe(LookStage st, Hit h, Skin skin, uint packed_face, uint2 cell
             float distance = skyBlockerDistance(h, way, reach, local);
             if (distance >= reach)
                 sky += ambientSky(st, way);
-            else
-                sky += st.sky.fill * 0.25 * smoothstep(0.0, 0.6, distance);
         }
     }
     return sky * (1.0 / float(count));
