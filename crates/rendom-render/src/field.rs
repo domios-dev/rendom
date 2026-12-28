@@ -222,8 +222,13 @@ impl Field {
         for (moment, _) in questions {
             if !self.known.contains(&moment.tick) {
                 self.known.push(moment.tick);
-                // another moment may cost more
-                self.cost.first = 1;
+                // Once calibrated on the first moment, keep a safe moderate starting portion instead
+                // of ramping up from 1 point per new moment (saves ~7 serial submissions per moment).
+                self.cost.first = if self.cost.first == 0 {
+                    1
+                } else {
+                    self.cost.first.clamp(64, 8192)
+                };
             }
         }
         let mut starts = vec![0];
@@ -307,42 +312,101 @@ impl Field {
 
     /// `pattern_point` from `film_distance` at each place of `moment`. Only when opened with [`Field::new_with_pattern`].
     pub fn pattern_at(&mut self, moment: &Moment, places: &[Vec3]) -> Result<Vec<Vec3>, Error> {
+        Ok(self.pattern_at_many(&[(moment, places)])?.remove(0))
+    }
+
+    /// Batched `pattern_point` lookup across several moments in shared GPU submissions.
+    pub fn pattern_at_many(&mut self, questions: &[(&Moment, &[Vec3])]) -> Result<Vec<Vec<Vec3>>, Error> {
         let kernel = self.pattern.as_ref().expect("Field was opened with new_with_pattern").clone();
-        if !self.known.contains(&moment.tick) {
-            self.known.push(moment.tick);
-            self.cost.first = 1;
+        for (moment, _) in questions {
+            if !self.known.contains(&moment.tick) {
+                self.known.push(moment.tick);
+                self.cost.first = if self.cost.first == 0 {
+                    1
+                } else {
+                    self.cost.first.clamp(64, 8192)
+                };
+            }
         }
-        let all = in_portions(places.len(), &mut self.cost, |some| {
-            let wide: Vec<[f32; 4]> = some
-                .iter()
-                .flat_map(|range| range.clone())
-                .map(|i| {
-                    let [x, y, z] = places[i];
-                    [x, y, z, 0.0]
-                })
-                .collect();
-            let held = wide.len();
+        let mut starts = vec![0];
+        for (_, places) in questions {
+            starts.push(starts[starts.len() - 1] + places.len());
+        }
+        let count = starts[questions.len()];
+        let all = in_portions(count, &mut self.cost, |some| {
+            let mut parts: Vec<(usize, Range<usize>, usize)> = Vec::new();
+            let mut held = 0;
+            for range in some {
+                let mut from = range.start;
+                while from < range.end {
+                    let q = starts.partition_point(|start| *start <= from) - 1;
+                    let to = range.end.min(starts[q + 1]);
+                    parts.push((q, from - starts[q]..to - starts[q], held));
+                    held += to - from;
+                    from = to;
+                }
+            }
+            let in_order = parts.is_sorted_by_key(|part| part.0);
+            if !in_order {
+                parts.sort_by_key(|part| part.0);
+            }
+            let mut wide = vec![[0.0f32; 4]; held];
+            let mut rest = &mut wide[..];
+            let mut pieces = Vec::new();
+            for (q, range, _) in &parts {
+                for places in questions[*q].1[range.clone()].chunks(1 << 14) {
+                    let (own, left) = rest.split_at_mut(places.len());
+                    pieces.push((own, places));
+                    rest = left;
+                }
+            }
+            pieces.into_par_iter().with_min_len(32).for_each(|(own, places)| {
+                own.iter_mut().zip(places).for_each(|(wide, [x, y, z])| *wide = [*x, *y, *z, 0.0]);
+            });
+
             let mut passes = Passes::new("patterns");
             let from = upload(&mut passes, "places", &wide);
             let to = passes.temp_buffer("answers", 16 * held as u64);
-            let params = Params { tick: moment.tick, frame: moment.frame, count: held as u32, first: 0 };
-            let values = upload(&mut passes, "values", &moment.values);
-            let mut pass = passes
-                .pass("ask pattern", &kernel)
-                .constants("params", &params)
-                .read("places", from)
-                .write("answers", to);
-            if kernel.layout().param("film_values").is_some() {
-                pass = pass.read("film_values", values);
+            let mut first = 0;
+            for of in parts.chunk_by(|a, b| a.0 == b.0) {
+                let moment = questions[of[0].0].0;
+                let count = of.iter().map(|part| part.1.len()).sum::<usize>() as u32;
+                let params = Params { tick: moment.tick, frame: moment.frame, count, first };
+                let values = upload(&mut passes, "values", &moment.values);
+                let mut pass = passes
+                    .pass("ask pattern", &kernel)
+                    .constants("params", &params)
+                    .read("places", from);
+                pass = if first == 0 { pass.write("answers", to) } else { pass.update("answers", to) };
+                if kernel.layout().param("film_values").is_some() {
+                    pass = pass.read("film_values", values);
+                }
+                pass.threads([count, 1, 1]);
+                first += count;
             }
-            pass.threads([held as u32, 1, 1]);
             let back = passes.read_back(to);
             let done = self.runner.run(passes).map_err(of_card)?;
             let mut found: Vec<[f32; 4]> = done.values(back).map_err(of_card)?;
             found.truncate(held);
+            if !in_order {
+                let mut sorted = vec![[0.0f32; 4]; held];
+                let mut rest = &found[..];
+                for (_, range, at) in &parts {
+                    let (own, left) = rest.split_at(range.len());
+                    sorted[*at..at + range.len()].copy_from_slice(own);
+                    rest = left;
+                }
+                found = sorted;
+            }
             Ok((found, 1e-3 * done.report.gpu_ms))
         })?;
-        Ok(all.into_iter().map(|[x, y, z, _]| [x, y, z].map(|v| if v.is_finite() { v } else { 0.0 })).collect())
+        let own = starts.par_windows(2).map(|ends| {
+            all[ends[0]..ends[1]]
+                .iter()
+                .map(|&[x, y, z, _]| [x, y, z].map(|v| if v.is_finite() { v } else { 0.0 }))
+                .collect()
+        });
+        Ok(own.collect())
     }
 }
 

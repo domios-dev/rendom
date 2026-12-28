@@ -17,6 +17,9 @@ StructuredBuffer<uint> face_normals;
 #endif
 
 #include "fast_shadows.slang"
+#if POINTS && !EDGE_PASS
+#include "grain.slang"
+#endif
 #include "sky_probe.slang"
 #ifndef KEY_SHAFT_GRID
 #define KEY_SHAFT_GRID 0
@@ -27,6 +30,12 @@ StructuredBuffer<ShaftColumn> shaft_columns;
 #endif
 #if WATER_REFLECTION
 #include "water_reflection.slang"
+#endif
+#ifndef FROXEL_AIR
+#define FROXEL_AIR 0
+#endif
+#if FROXEL_AIR
+#include "froxel_read.slang"
 #endif
 #include "bounce_samples.slang"
 StructuredBuffer<BounceSample> bounce_columns;
@@ -220,10 +229,40 @@ StructuredBuffer<Spot> spots;
 #if EDGE_PASS
 StructuredBuffer<uint> edge_counter;
 StructuredBuffer<uint> edge_pixels;
-#endif
 RWStructuredBuffer<float3> out_light;
-#if !EDGE_PASS
+#else
+StructuredBuffer<uint4> msaa_meta;
+StructuredBuffer<float3> edge_light;
+#if POINTS
+StructuredBuffer<uint> dust_low;
+StructuredBuffer<uint> dust_high;
+#endif
+RWTexture2D<float4> mean_image;
+RWStructuredBuffer<float3> linear_out;
+#if STYLE_SHARE
 RWStructuredBuffer<float> out_share;
+#endif
+
+void writePrimaryPixel(uint2 pixel, uint at, float3 c)
+{
+    c = all(isfinite(c)) ? c : float3(0.0);
+    uint4 meta = msaa_meta[at];
+    uint unique_count = meta.x >> 16u;
+    if (unique_count > 1u)
+    {
+        float3 acc = c * float(meta.x & 0xfu);
+        if (unique_count > 1u) acc += edge_light[meta.y] * float((meta.x >> 4u) & 0xfu);
+        if (unique_count > 2u) acc += edge_light[meta.z] * float((meta.x >> 8u) & 0xfu);
+        if (unique_count > 3u) acc += edge_light[meta.w] * float((meta.x >> 12u) & 0xfu);
+        c = acc * 0.25;
+    }
+#if POINTS
+    for (uint i = 0u; i < 3u; i++)
+        c[i] += light_of(dust_low[3 * at + i], dust_high[3 * at + i]);
+#endif
+    mean_image[pixel] = float4(c, 1.0);
+    if (sparams.edge_mode != 0u) linear_out[at] = c;
+}
 #endif
 
 #if MESHES
@@ -231,12 +270,24 @@ RWStructuredBuffer<float> out_share;
 float sunBlocker(RaytracingAccelerationStructure accel, float3 origin, float3 way, uint row, uint at, float reach)
 {
     RayDesc desc = {origin, 0.0, way, FARTHEST};
+#if CUTS
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+    q.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, desc);
+    while (q.Proceed())
+    {
+        if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+        if (cutThereRay(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateGeometryIndex(),
+                        q.CandidateTriangleBarycentrics(), origin, way, q.CandidateTriangleRayT(), frame.pixel))
+            q.CommitNonOpaqueTriangleHit();
+    }
+#else
     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
     q.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, desc);
     q.Proceed();
+#endif
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return 1.0;
     float distance = q.CommittedRayT();
-    if (q.CommittedInstanceID() != row || distance >= reach) return 0.0;
+    if (q.CommittedInstanceID() != pieceRow(row) || distance >= reach) return 0.0;
 #if SKINS
     // A front-face hit on another part is a caster. A back-face hit can be
     // the ray exiting the receiving shell through its lining.
@@ -649,13 +700,14 @@ void indirectAt(uint2 pixel, Hit h, out float3 sky, out float coverage)
         {
             uint2 p = uint2(clamp(base + int2(dx, dy), int2(0), int2(size) - 1));
             uint slot = p.y * size.x + p.x;
+            uint rkey = receiverKey(h);
             BounceSample sample = bounce_columns[slot];
             float bilinear = (dx == 0 ? 1.0 - share.x : share.x) * (dy == 0 ? 1.0 - share.y : share.y);
-            float w = bounceWeight(sample.guide, h.object, h.distance, h.normal, packed, point, plane)
+            float w = bounceWeight(sample.guide, rkey, h.distance, h.normal, packed, point, plane)
                 * bilinear;
             sky += w * sample.sky;
             weights += w;
-            if (sample.guide.object == h.object)
+            if (sample.guide.object == rkey)
             {
                 float3 neighbour = unpack_normal(sample.guide.normal);
                 float ndot = dot(neighbour, h.normal);
@@ -715,9 +767,13 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         float3 c = sky_light(st.sky, ray.way) + moon_glow(st.moon, ray.way) + moon_disc(st.moon, ray.way);
         if (sparams.foggy != 0u) applyFog(st, ray, -1.0, h.object, pixel, c);
+#if EDGE_PASS
         out_light[at] = all(isfinite(c)) ? c : float3(0.0);
-#if !EDGE_PASS
+#else
+        writePrimaryPixel(pixel, at, c);
+#if STYLE_SHARE
         out_share[at] = 0.0;
+#endif
 #endif
         return;
     }
@@ -1005,11 +1061,19 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
     sum *= dim_scale;
 
+#if FROXEL_AIR
+    if (sparams.foggy != 0u && froxel_params.global_fog == 0u) applyFog(st, ray, h.distance, h.object, pixel, sum);
+    applyFroxelAir(st, ray, h.distance, pixel, sum);
+#else
     if (sparams.foggy != 0u) applyFog(st, ray, h.distance, h.object, pixel, sum);
+#endif
 
+#if EDGE_PASS
     out_light[at] = all(isfinite(sum)) ? sum : float3(0.0);
-#if !EDGE_PASS
-    float share = saturate(arrives / frame.strongest);
-    out_share[at] = isfinite(share) ? share : 0.0;
+#else
+    writePrimaryPixel(pixel, at, sum);
+#if STYLE_SHARE
+    out_share[at] = frame.strongest > 0.0 ? saturate(arrives / frame.strongest) : 0.0;
+#endif
 #endif
 }

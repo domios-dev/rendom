@@ -237,6 +237,34 @@ pub enum CoatPattern {
     Solid,
 }
 
+/// General gait timing table traced from a reference video ("gait from a video").
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GaitTable {
+    /// Full stride cycle duration in seconds.
+    pub cycle_s: f32,
+    /// Optional override stride length per cycle in metres.
+    #[serde(default)]
+    pub stride_m: Option<f32>,
+    /// Optional override paw lift height during swing in metres.
+    #[serde(default)]
+    pub step_height_m: Option<f32>,
+    /// Optional provenance note (e.g., reference video & traced frames).
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Per-limb traced touchdown phase (`0..1`) and ground duty fraction (`0..1`).
+    pub limbs: Vec<LimbGait>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LimbGait {
+    /// Paw joint name (`paw_B_L`, `paw_B_R`, `paw_F_L`, `paw_F_R`).
+    pub paw: String,
+    /// Normalized touchdown phase within `[0, 1)`.
+    pub touchdown: f32,
+    /// Fraction of the stride cycle spent planted on the ground (`0.2..0.95`).
+    pub duty: f32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MotionSpec {
     pub name: String,
@@ -247,6 +275,9 @@ pub struct MotionSpec {
     pub stride_m: Option<f32>,
     #[serde(default)]
     pub step_height_m: Option<f32>,
+    /// Optional gait timing table traced from a reference video.
+    #[serde(default)]
+    pub gait: Option<GaitTable>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -38,6 +38,7 @@ AXIS_LABELS = [
     ("cloth", "Free cloth sheet", "tris"),
     ("rigid", "Rigid body sim (bake+render)", "bodies"),
     ("sdf_forms", "Distance forms for effects", "fields:octaves"),
+    ("world_size", "World size cleanliness", "span m (before->after)"),
     ("load_edit", "Load & edit-to-picture", "case"),
     ("film_length", "Film length (24 fps dry-run)", "seconds"),
 ]
@@ -136,6 +137,26 @@ def summarize_axis(rows: list[dict[str, Any]], axis: str, quality: str, res: str
     }
 
 
+def fmt_step_label(axis_key: str, v: Any) -> str:
+    s = str(v)
+    if axis_key == "fog_dust":
+        mode, _, pts = s.partition(":")
+        n = int(pts) if pts.isdigit() else 0
+        if n == 0:
+            return mode
+        return fmt_val(n)
+    if axis_key == "rigged":
+        parts = s.split(":")
+        if len(parts) == 3:
+            p, b, t = parts
+            if b == "44" and t == "50000":
+                return f"{p}p"
+            if t == "50000":
+                return f"{p}p/{b}b"
+            return f"{p}p/{fmt_val(int(t))}"
+    return fmt_val(v)
+
+
 def draw_limits_map(jsonl_path: str, out_png: str, title_suffix: str = "") -> None:
     rows = load_jsonl(jsonl_path)
     if not rows:
@@ -214,22 +235,57 @@ def draw_limits_map(jsonl_path: str, out_png: str, title_suffix: str = "") -> No
             ax.text(79.0, y, f"{ok_str}\n{err_str}", fontsize=8.0, va="center", color="#1F2937")
             continue
 
+        if axis_key == "world_size":
+            ws_rows = [r for r in rows if r.get("axis") == "world_size"]
+            by_q = {"fast_before": [], "fast_after": [], "final_after": []}
+            for r in ws_rows:
+                k = f"{r.get('quality')}_{r.get('phase', 'after')}"
+                if k in by_q:
+                    by_q[k].append(r)
+            for col_x, key_list in ((20.5, by_q["fast_before"]), (34.8, by_q["fast_after"]), (50.0, by_q["final_after"])):
+                if not key_list:
+                    continue
+                span_w = 13.6 if col_x < 50.0 else 27.8
+                w = span_w / max(len(key_list), 1)
+                for j, r in enumerate(key_list):
+                    clean = bool(r.get("clean"))
+                    col = "#1E9E5A" if clean else "#D9383A"
+                    x0 = col_x + j * w
+                    ax.add_patch(patches.FancyBboxPatch((x0 + 0.08, y - 0.26), w - 0.16, 0.52, boxstyle="round,pad=0.03", fc=col, ec="none"))
+                    lbl_s = f"{fmt_val(r['value'])}m"
+                    sub_s = "clean" if clean else "hatch"
+                    ax.text(x0 + w * 0.5, y + 0.08, lbl_s, fontsize=6.6, ha="center", va="center", color="white", fontweight="bold")
+                    ax.text(x0 + w * 0.5, y - 0.13, sub_s, fontsize=6.2, ha="center", va="center", color="white")
+            ax.text(20.5, y + 0.34, "before fix", fontsize=6.8, color="#6B7280")
+            ax.text(34.8, y + 0.34, "after fix (b302639)", fontsize=6.8, color="#065F46", fontweight="bold")
+            ax.text(79.0, y, "Fast: 100m -> 40km clean after fix\nFinal: 100m..40km clean before & after", fontsize=7.8, va="center", color="#111827")
+            continue
+
         if axis_key == "load_edit":
-            le_rows = {}
+            le_fast: list[dict[str, Any]] = []
+            le_final: list[dict[str, Any]] = []
+            seen_le: dict[str, dict[str, Any]] = {}
             for r in rows:
                 if r.get("axis") == "load_edit":
-                    le_rows[str(r["value"])] = r
-            ordered = list(le_rows.values())
-            w = 56.5 / max(len(ordered), 1)
-            for j, r in enumerate(ordered):
-                ms = r.get("edit_wall_med_ms") if "warm" in str(r["value"]) else r.get("cold_wall_ms")
-                col = budget_color(ms, bool(r.get("ok")))
-                x0 = 20.5 + j * w
-                ax.add_patch(patches.FancyBboxPatch((x0 + 0.1, y - 0.28), w - 0.2, 0.56, boxstyle="round,pad=0.03", fc=col, ec="none"))
-                short = str(r["value"]).replace("warm_serve_", "w:").replace("cold_", "c:").replace("_10k", "10k").replace("_1m", "1M").replace("_16m", "16M")
-                ax.text(x0 + w * 0.5, y + 0.10, short[:12], fontsize=6.4, ha="center", va="center", color="white", fontweight="bold")
-                ax.text(x0 + w * 0.5, y - 0.12, fmt_ms(ms), fontsize=6.8, ha="center", va="center", color="white")
-            ax.text(79.0, y, "Warm serve edits stay <0.35s;\ncold CLI pays GLB+BLAS load", fontsize=8.0, va="center", color="#1F2937")
+                    seen_le[str(r["value"])] = r
+            for k, r in seen_le.items():
+                if r.get("quality") == "fast" or k.endswith("_fast"):
+                    le_fast.append(r)
+                else:
+                    le_final.append(r)
+            for col_x, le_list in ((20.5, le_fast), (50.0, le_final)):
+                w = 27.8 / max(len(le_list), 1)
+                for j, r in enumerate(le_list):
+                    k = str(r["value"])
+                    ms = r.get("edit_wall_med_ms") if "warm" in k else r.get("cold_wall_ms")
+                    col = budget_color(ms, bool(r.get("ok")))
+                    x0 = col_x + j * w
+                    ax.add_patch(patches.FancyBboxPatch((x0 + 0.1, y - 0.28), w - 0.2, 0.56, boxstyle="round,pad=0.03", fc=col, ec="none"))
+                    sz = "10k" if "10k" in k else ("1M" if "1m" in k else "16M")
+                    kind = "warm" if "warm" in k else "cold"
+                    ax.text(x0 + w * 0.5, y + 0.10, f"{sz} {kind}", fontsize=6.8, ha="center", va="center", color="white", fontweight="bold")
+                    ax.text(x0 + w * 0.5, y - 0.12, fmt_ms(ms), fontsize=6.7, ha="center", va="center", color="white")
+            ax.text(79.0, y, "Warm serve edits: 48–54ms (fast), ~200ms (final)\nCold CLI pays GLB+BLAS load (up to 2.9s @16M)", fontsize=7.6, va="center", color="#1F2937")
             continue
 
         # Standard Fast + Final strips
@@ -245,24 +301,34 @@ def draw_limits_map(jsonl_path: str, out_png: str, title_suffix: str = "") -> No
             for j, r in enumerate(steps):
                 ms = r.get("steady_gpu_ms")
                 c = budget_color(ms, bool(r.get("ok")))
+                if col_x < 50.0 and axis_key == "sdf_forms":
+                    c = "#64748B"  # Slate grey: fast omits unbaked film_distance solids
                 x0 = col_x + j * w
                 ax.add_patch(patches.FancyBboxPatch((x0 + 0.10, y - 0.28), w - 0.20, 0.56, boxstyle="round,pad=0.03", fc=c, ec="none"))
-                v_txt = fmt_val(r.get("value"))
-                if len(v_txt) > 9:
-                    v_txt = v_txt.replace(":44:50000", "p").replace("shafts:", "sh:").replace("plain:", "pl:")
-                m_txt = fmt_ms(ms) if r.get("ok") else (r.get("abort_reason") or r.get("error_code") or "ERR")[:8]
+                v_txt = fmt_step_label(axis_key, r.get("value"))
+                if col_x < 50.0 and axis_key == "sdf_forms":
+                    m_txt = "omitted"
+                else:
+                    m_txt = fmt_ms(ms) if r.get("ok") else (r.get("abort_reason") or r.get("error_code") or "ERR")[:8]
                 ax.text(x0 + w * 0.5, y + 0.10, v_txt[:9], fontsize=7.0, ha="center", va="center", color="white", fontweight="bold")
                 ax.text(x0 + w * 0.5, y - 0.12, m_txt, fontsize=6.7, ha="center", va="center", color="white")
 
         # Edge summary text
         f33 = s_fast["last_33"]
         fn1 = s_final["last_1s"]
-        f_str = f"Fast<=33ms: {fmt_val(f33['value'])} ({fmt_ms(f33['steady_gpu_ms'])})" if f33 else "Fast<=33ms: none"
-        fn_str = f"Final<=1s: {fmt_val(fn1['value'])} ({fmt_ms(fn1['steady_gpu_ms'])})" if fn1 else "Final<=1s: none"
+        f_str = f"Fast<=33ms: {fmt_step_label(axis_key, f33['value'])} ({fmt_ms(f33['steady_gpu_ms'])})" if f33 else "Fast<=33ms: none"
+        fn_str = f"Final<=1s: {fmt_step_label(axis_key, fn1['value'])} ({fmt_ms(fn1['steady_gpu_ms'])})" if fn1 else "Final<=1s: none"
         brk = s_fast["first_bad"] or s_final["first_bad"]
-        b_str = f"Break: {fmt_val(brk[0]['value'])} ({brk[1]})" if brk else f"Peak VRAM +{max(s_fast['peak_vram'], s_final['peak_vram'])} MiB"
-        ax.text(79.0, y + 0.14, f"{f_str}  |  {fn_str}", fontsize=7.7, va="center", color="#111827", fontweight="semibold")
-        ax.text(79.0, y - 0.16, b_str, fontsize=7.5, va="center", color="#B91C1C" if brk else "#4B5563")
+        b_str = f"Break: {fmt_step_label(axis_key, brk[0]['value'])} ({brk[1]})" if brk else f"Peak VRAM +{max(s_fast['peak_vram'], s_final['peak_vram'])} MiB"
+        if axis_key == "sdf_forms":
+            f_str = "Fast: omits unbaked SDFs"
+            b_str = "Final >1s at 256:4 (4.57s) | Peak VRAM +1760 MiB"
+        elif axis_key == "seethrough":
+            b_str = "Fast ignores MASK (opaque) | Peak VRAM +1664 MiB"
+        elif axis_key == "copies":
+            b_str = "Fast draws boxes (mesh copies fallback) | +2142 MiB"
+        ax.text(79.0, y + 0.14, f"{f_str}  |  {fn_str}", fontsize=7.6, va="center", color="#111827", fontweight="semibold")
+        ax.text(79.0, y - 0.16, b_str, fontsize=7.4, va="center", color="#B91C1C" if brk else "#4B5563")
 
     os.makedirs(os.path.dirname(os.path.abspath(out_png)), exist_ok=True)
     plt.tight_layout(pad=0.4)

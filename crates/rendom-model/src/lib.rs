@@ -7,8 +7,11 @@ mod check;
 mod deviation;
 mod even;
 mod formula;
+pub mod front_door;
 mod from_views;
 mod glb;
+pub mod grow;
+pub mod land;
 mod light;
 mod maps;
 mod mixed;
@@ -19,12 +22,14 @@ mod parts_ball;
 mod parts_flute;
 mod parts_leaf;
 mod planar;
+pub mod plant;
 mod quality;
 mod regional;
 mod regions;
 mod relax;
 mod relief;
 mod repair;
+pub mod rig_workshop;
 mod round;
 mod round_preview;
 mod structured;
@@ -41,7 +46,10 @@ pub use body::{
     render_silhouettes_sheet, render_wire_bend_sheet, rig_external_mesh, write_body_spec,
     write_skinned_glb,
 };
-pub use check::{Check, HardEdges, OpenedEdges, RazorPlace, check, check_opened_edges, hard_edges};
+pub use check::{
+    Check, HardEdges, OpenedEdges, RazorPlace, check, check_opened_edges, detect_flat_fill_blocks,
+    hard_edges,
+};
 pub use deviation::{ErrorPicture, ErrorRegion, error_picture};
 pub use even::{Even, EvenOptions, Project, even};
 pub use formula::{Formula, FormulaMaps, VectorSampler, formula_maps, project_formula};
@@ -51,6 +59,20 @@ pub use from_views::{
     from_views_skeleton,
 };
 pub use glb::write;
+pub use grow::{
+    BudKind, EndSpec, GROW_SCHEMA, GrowNode, GrowReport, GrowSkeleton, GrowSpec, RootSeed,
+    RuleSpan, SKELETON_SCHEMA, SkinProfile, SkinSpec, SurfaceField, ThicknessMode, ThicknessSpec,
+    bark_repeat_score, grow_on, grow_skeleton, outline_similarity_4views, preset_spec,
+    skin_skeleton_to_glb, write_bones_json,
+};
+pub use land::{
+    BakedRingTextures, BaseForm, BlendMode, CpuOnlyHooks, DualHeightField, DuneStyle,
+    ErosionParams, FocusZone, HeightGrid, HeightPicture, LAND_SCHEMA, LandGpuHooks, LandOutput,
+    LandReport, LandSpec, LayerSpec, LodConfig, MaterialPreset, MaterialSpec, MeshBuild, NoiseMode,
+    ResolvedMaterial, RingConfig, RingReport, ScatterOutput, ScatterSpec, TerrainIntegrity,
+    build_land, build_land_with_hooks, export_maps_dir, read_land_spec, verify_terrain_integrity,
+    write_height16_png,
+};
 pub use light::{Light, Limit, auto_light, light};
 pub use maps::{Maps, maps};
 pub use mixed::{Mixed, mixed};
@@ -69,12 +91,29 @@ pub use relief::{
     ReliefReport, ReliefSurface, apply_relief_to_mesh, bake_relief_maps, bake_relief_maps_at,
     build_relief_mesh, compress_bas_relief, models_to_relief_height, normal_map_to_height,
 };
+pub use front_door::{
+    ChangeOptions, ChangeReport, FinishOptions, FinishReport, HistoryEntry, LinkedScene,
+    MANIFEST_SCHEMA, ModelManifest, NewOptions, NewReport, Provenance, PutOptions, PutReport,
+    ShowReport, model_change, model_finish, model_new, model_put, model_show, recommend_way,
+};
 pub use planar::{Planar, planar};
+pub use plant::{PlantKind, PlantOptions, PlantReport, SHEET_PROMPT_TEMPLATE, build_plant};
 pub use quality::{TriangleQuality, triangle_quality};
 pub use regional::{RegionMethod, RegionalChange, remesh_regions};
 pub use regions::{Border, Region, RegionKind, Regions, region_picture, regions};
 pub use relax::{Relaxed, relax};
 pub use repair::{Repair, separate};
+pub use rig_workshop::{
+    AssignSelection, BendAudit, BendPreset, BendReport, ClothSelection, JointDeleteReport,
+    JointInfo, JointMirrorReport, JointMoveReport, JointRenameReport, JointsShowReport,
+    OutsideJoint, PoseOverride, RigCheck, RigKind, RigOptions, RigReport, SmoothRegion,
+    WeightsClothReport, WeightsEditReport, WeightsSkinReport, WeightsTransferReport,
+    audit_bend_poses, auto_fit_body_spec, auto_fit_skeleton, bind_skeleton_geodesic, check_rig,
+    discover_sibling_draft, joints_delete, joints_mirror, joints_move, joints_rename, joints_show,
+    render_bend_sheet, render_weights_heatmap, rig_mesh, skeleton_from_body_spec,
+    template_for_kind, weights_assign, weights_cloth, weights_limit, weights_mirror, weights_skin,
+    weights_smooth, weights_transfer,
+};
 pub use round::{History, Round, Settings, read_round, restore};
 pub use round_preview::{
     BACKGROUND, BevelSpotCheck, PANEL, RegionTag, RoundMetrics, RoundPreview, RoundReference,

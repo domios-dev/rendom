@@ -878,9 +878,6 @@ fn tell_fast_limits(data: &mut Value, scene: &rendom_scene::Scene, quality: &Qua
     if rendom_look::has_shafts(scene) {
         limits.push("Fast can show bands in high-contrast fog beams and mottling on foreground silhouettes. Use Final for those shots.");
     }
-    if scene.film.picture.is_some() {
-        limits.push("Fast skips the film.picture shader.");
-    }
     let fields = scene
         .objects
         .iter()
@@ -902,7 +899,18 @@ fn tell_fast_limits(data: &mut Value, scene: &rendom_scene::Scene, quality: &Qua
     let copies = scene
         .objects
         .iter()
-        .filter(|o| matches!(o.build, rendom_scene::Build::Copies { hang: None, .. }))
+        .filter(|o| {
+            let rendom_scene::Build::Copies { of, hang: None, .. } = &o.build else {
+                return false;
+            };
+            !of.iter().all(|name| {
+                scene.models.get(name).is_some_and(|parts| {
+                    parts
+                        .first()
+                        .is_some_and(|p| matches!(p.build, rendom_scene::Build::Mesh { .. }))
+                })
+            })
+        })
         .map(|o| o.name.as_str())
         .collect::<Vec<_>>();
     let mirror_only = scene

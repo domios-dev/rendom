@@ -958,21 +958,29 @@ fn run_check(rest: &[String]) -> Envelope {
             next.push("Inspect the model in a scene under the intended lighting.".into());
         }
         let mut data = json!(report);
-        if let Some(skel) = &model.skeleton {
-            let max_weight_err = skel
-                .weights
-                .iter()
-                .map(|w| (w.weights.iter().sum::<f32>() - 1.0).abs())
-                .fold(0.0f32, f32::max);
-            data["skeleton"] = json!({
-                "joints": skel.joints.len(),
-                "clips": skel.clips.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
-                "max_weight_sum_error": max_weight_err,
-            });
+        let rig_audit = rendom_model::check_rig(&model);
+        if let Some(ref rig) = rig_audit {
+            let (_, rig_cures) = rig.fault_messages_and_cures(input);
+            next.extend(rig_cures);
+            if rig.hanging_cloth_detected {
+                next.push(
+                    "Hanging coat/skirt detected: for film motion, simulate this cloth with `rendom scene cloth` (see `rendom guide wind`) instead of rigid leg skinning."
+                        .into(),
+                );
+            }
+            data["skeleton"] = json!(rig);
         }
         let picture = words.get("--quality-picture").map(Path::new);
         let quality = rendom_model::triangle_quality(&model, picture)?;
         let mut verdict = rendom_model::judge_model(&model, &report, &quality, words.has("--sharp"));
+        if let Some(ref rig) = rig_audit
+            && rig.has_faults()
+        {
+            verdict.accepted = false;
+            let (rig_reasons, rig_cures) = rig.fault_messages_and_cures(input);
+            verdict.reasons.extend(rig_reasons);
+            verdict.cures.extend(rig_cures);
+        }
         if let Some(reference) = words.get("--against") {
             let heavy = rendom_model::read(Path::new(reference))?;
             let sil = rendom_model::compare(

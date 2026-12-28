@@ -1,6 +1,7 @@
 //! `rendom scene ...`: a scene is read and changed by commands, by one or by several at once.
 
 mod change;
+pub(crate) mod faster;
 mod hook;
 mod ik;
 mod keys;
@@ -13,7 +14,7 @@ mod read;
 mod retarget;
 mod together;
 
-pub use change::{TRIES, let_others_pass, checked, keys_and_values, logged, made_already, refused, told_already};
+pub use change::{TRIES, let_others_pass, checked, checked_or_idle, keys_and_values, logged, made_already, refused, told_already};
 pub use read::short;
 
 use crate::commands::probe::{SCENE, TIME};
@@ -2022,6 +2023,7 @@ pub const COMMANDS: &[Command] = &[
         needs_gpu: false,
         run: Action::Json(|rest| run_path(&["scene", "motion", "rm"], rest, motion::rm)),
     },
+    faster::COMMAND,
     Command {
         path: &["scene", "motion", "keys"],
         topic: "keys",

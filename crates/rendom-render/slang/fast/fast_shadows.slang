@@ -18,6 +18,13 @@ struct FastShadeParams
 ConstantBuffer<FastShadeParams> sparams;
 
 #if !SHADOW_PARAMS_ONLY
+#ifndef CUTS
+#define CUTS 0
+#endif
+#if CUTS
+#define CUT_RAYS 1
+#include "fast_cuts.slang"
+#endif
 struct PlaneRest
 {
     float3 middle;
@@ -33,9 +40,21 @@ RaytracingAccelerationStructure flying;
 bool anyAccelHit(RaytracingAccelerationStructure accel, float3 origin, float3 dir, float tmax)
 {
     RayDesc desc = { origin, 0.0, dir, tmax };
+#if CUTS
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+    q.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, desc);
+    while (q.Proceed())
+    {
+        if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+        if (cutThereRay(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateGeometryIndex(),
+                        q.CandidateTriangleBarycentrics(), origin, dir, q.CandidateTriangleRayT(), frame.pixel))
+            q.CommitNonOpaqueTriangleHit();
+    }
+#else
     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
     q.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, desc);
     q.Proceed();
+#endif
     return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
 }
 
@@ -71,9 +90,21 @@ float traceShadow(float3 origin, float3 dir, float tmax)
 float closestAccelBlocker(RaytracingAccelerationStructure accel, float3 origin, float3 dir, float limit)
 {
     RayDesc desc = {origin, 0.0, dir, limit};
+#if CUTS
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, desc);
+    while (q.Proceed())
+    {
+        if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+        if (cutThereRay(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateGeometryIndex(),
+                        q.CandidateTriangleBarycentrics(), origin, dir, q.CandidateTriangleRayT(), frame.pixel))
+            q.CommitNonOpaqueTriangleHit();
+    }
+#else
     RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
     q.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, desc);
     q.Proceed();
+#endif
     return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? q.CommittedRayT() : limit;
 }
 

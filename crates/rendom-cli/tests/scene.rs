@@ -425,6 +425,7 @@ const CHANGES: &[(&str, bool)] = &[
     ("clock retake a1 takes/a1_t2", false),
     ("variant keep alt", false),
     ("screen ground still.png", false),
+    ("compose choose 1 --from views.png", false),
 ];
 
 /// All files of the film with their bytes, histories included.
@@ -486,6 +487,24 @@ fn every_change_needs_a_name_has_a_dry_run_and_changes_nothing_when_said_twice()
         }
         if ["move", "stretch", "copy", "delete"].into_iter().any(of_keys) {
             film.ok("scene motion keys cube \"0s at=1,0,0.5 ; 1s at=2,0,0.5 ; 2s at=1,0,0.5\" --by anna");
+        }
+        if line.starts_with("compose ") {
+            // What `compose find` leaves beside its sheet.
+            let view = json!({"number": 1, "mode": "camera", "is_outsider": false, "warnings": [], "summary_line": "low, to the left",
+                "camera": {"pos": [5.0, -70.0, 2.2], "target": [0.0, 0.0, 6.0], "vfov": 32.0, "focus": 70.0, "aperture": 0.0, "shift": [0.0, 0.0]},
+                "light": {"name": "scene", "rel_azimuth_deg": 0.0, "elevation_deg": 35.0, "direction": [-0.5, -0.6, 0.62], "colour": [1.0, 0.93, 0.84],
+                    "strength_scale": 1.0, "rim_strength": null, "sky_tint": null, "side_score": 0.5, "warmth": 0.16},
+                "features": {"subject_x": 38.0, "subject_y": 48.0, "subject_height": 54.0, "subject_area": 0.12, "horizon_y": 62.0,
+                    "dark_share": 0.35, "mid_share": 0.4, "light_share": 0.25, "luma_range": 0.62, "focus_luma_delta": 0.18,
+                    "focus_contrast_ratio": 1.2, "rim_contrast": 0.15, "silhouette_contrast": 0.28, "colour_delta": 0.08,
+                    "balance_x": 46.0, "balance_y": 54.0, "rest_share": 0.72, "sky_share": 0.45, "near_to_far_luma_step": 0.2,
+                    "depth_layers": 3, "overlap_edges": 0.05, "leading_convergence": 0.4, "frame_in_frame_sides": 0, "warnings": 0,
+                    "hard_warnings": 0, "eye_z_rel": 0.25, "vfov": 32.0, "round_deg": 24.0, "light_preset": "scene", "light_side": 0.5,
+                    "light_elevation": 35.0, "light_warmth": 0.16}});
+            let shot = film.ok("scene show")["data"]["shots"][0]["name"].as_str().unwrap_or("s1").to_owned();
+            let session = json!({"schema": "rendom.compose_session/1", "scene": "scene.json", "shot": shot, "subject": "main", "mood": "any",
+                "mode": "camera", "seed": 42, "frame": 0, "light_search": false, "sheet_png": "views.png", "candidates": [view]});
+            film.write("views.compose.json", &session.to_string());
         }
         if line.starts_with("scene mesh ") {
             std::fs::write(film.path("stone.glb"), include_bytes!("../../../tests/fixtures/mesh/stone.glb")).unwrap();
@@ -797,6 +816,7 @@ const CASES: &[Case] = &[
     (Film::model, &[], "scene set model_shot.camera.want.castle.height 4000 --by anna", 6, "camera.no_answer"),
     (Film::model, &[], "scene set model_shot.camera.want.hall '{\"height\":20,\"x\":40}' --by anna", 6, "camera.too_many"),
     (Film::model, &[], "scene set model_shot.camera.want '{\"person\":{\"height\":20,\"x\":40}}' --by anna", 6, "place.circle"),
+    (Film::boxes, &[], "scene faster --undo", 3, "faster.nothing_to_undo"),
     (Film::boxes, &[], "scene set cube.yaw 1", 2, "cli.no_name"),
     (Film::boxes, &[], "scene set parts.tower {with:{see:how tall it is}} --by anna", 2, "cli.broken_json"),
     (Film::boxes, &[], "scene find --near cube", 2, "cli.usage"),

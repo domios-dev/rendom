@@ -731,6 +731,31 @@ impl Runner {
         };
         match work {
             Work::Dispatch { .. } => {}
+            Work::DispatchIndirect {
+                kernel,
+                inputs,
+                indirect_buffer,
+                offset,
+            } => {
+                let bindings: Vec<(&str, Binding)> = inputs
+                    .iter()
+                    .map(|(n, i)| {
+                        Ok((
+                            n.as_str(),
+                            match i {
+                                Input::Value(v) => v.clone(),
+                                Input::Resource(id) => match &real[id.index as usize] {
+                                    Real::Buffer(b) => Binding::Buffer(b.clone()),
+                                    Real::Image(i) => Binding::Image(i.clone()),
+                                    Real::Accel(a) => Binding::Accel(a.clone()),
+                                    Real::None => return Err(kind_error(g, *id)),
+                                },
+                            },
+                        ))
+                    })
+                    .collect::<Result<_>>()?;
+                c.dispatch_indirect(kernel, &bindings, buffer(*indirect_buffer)?, *offset)?;
+            }
             Work::Render {
                 width,
                 height,

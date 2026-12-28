@@ -29,10 +29,11 @@ StructuredBuffer<uint4> msaa_meta;
 RWStructuredBuffer<float3> picture;
 RWStructuredBuffer<float3> colour;
 
-// Matches rendom_render::View.
+// Matches rendom_render::View, plus internal VIEW_ALBEDO (6) for shot-paint capture.
 static const uint VIEW_WIRE = 2u;
 static const uint VIEW_DEPTH = 3u;
 static const uint VIEW_NORMALS = 4u;
+static const uint VIEW_ALBEDO = 6u;
 
 // Deterministic near-field probe from visible neighbours. Only samples
 // above the receiver's tangent plane contribute, so flat faces stay flat.
@@ -68,7 +69,16 @@ float3 sample_view(uint index, bool edge, uint2 pixel)
     Hit hit = hits[index];
 #endif
     if (hit.distance < 0.0)
-        return view_params.view == VIEW_DEPTH ? float3(0.0) : float3(0.19);
+        return (view_params.view == VIEW_DEPTH || view_params.view == VIEW_ALBEDO) ? float3(0.0) : float3(0.19);
+
+    if (view_params.view == VIEW_ALBEDO)
+    {
+#if RASTER_VIEW
+        return max(edge ? edge_shown[index].surface.colour : shown[index].surface.colour, 0.0);
+#else
+        return max(shown[index].surface.colour, 0.0);
+#endif
+    }
 
     if (view_params.view == VIEW_DEPTH)
     {
@@ -112,11 +122,21 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
     if (view_params.view == VIEW_WIRE)
         result = lerp(result, float3(0.16), wire_coverage[at]);
-    picture[at] = result;
-    if (view_params.write_linear != 0u)
+    if (view_params.view == VIEW_ALBEDO)
     {
-        // Keep the floating point colour layer consistent with the displayed view.
-        float3 c = max(result, 0.0);
-        colour[at] = select(c > 0.04045, pow((c + 0.055) / 1.055, 2.4), c / 12.92);
+        float3 lin = max(result, 0.0);
+        float3 enc = select(lin <= 0.0031308, lin * 12.92, 1.055 * pow(max(lin, 0.0031308), 1.0 / 2.4) - 0.055);
+        picture[at] = saturate(enc);
+        if (view_params.write_linear != 0u) colour[at] = lin;
+    }
+    else
+    {
+        picture[at] = result;
+        if (view_params.write_linear != 0u)
+        {
+            // Keep the floating point colour layer consistent with the displayed view.
+            float3 c = max(result, 0.0);
+            colour[at] = select(c > 0.04045, pow((c + 0.055) / 1.055, 2.4), c / 12.92);
+        }
     }
 }
