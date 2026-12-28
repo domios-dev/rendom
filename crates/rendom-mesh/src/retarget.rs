@@ -6,6 +6,9 @@
 #[path = "retarget_clearance.rs"]
 mod clearance;
 
+#[path = "retarget_joints.rs"]
+pub mod joints;
+
 use crate::ik::{
     DEFAULT_LOOK_AT_AIM_AXIS, DEFAULT_LOOK_AT_MAX_ANGLE_DEG, IkKind, ResolvedIk, nearest_bones,
     solve_two_bone_with_reach,
@@ -4767,6 +4770,40 @@ pub fn bake_clip_to_glb(
     fps: f32,
     clip_name: Option<&str>,
 ) -> Result<Vec<u8>, Error> {
+    // Sample retargeted local TRS across the clip duration at `fps`.
+    let times = sample_times(session.duration().max(0.0), fps);
+    let frame_count = times.len();
+    let node_count = session.target.nodes.len();
+    let mut trans_tracks: Vec<Vec<[f32; 3]>> = vec![Vec::with_capacity(frame_count); node_count];
+    let mut rot_tracks: Vec<Vec<[f32; 4]>> = vec![Vec::with_capacity(frame_count); node_count];
+
+    for &t in &times {
+        let (locals, _) = session.eval_locals_and_worlds(t, false, &[]);
+        for ni in 0..node_count {
+            let (lt, lr, _) = decompose_trs(&locals[ni]);
+            trans_tracks[ni].push(lt);
+            rot_tracks[ni].push(lr);
+        }
+    }
+
+    append_baked_clip(
+        &session.target, target_glb_bytes, &times, &trans_tracks, &rot_tracks,
+        clip_name.unwrap_or_else(|| session.clip_name()), true,
+    )
+}
+
+fn append_baked_clip(
+    target: &Skeleton,
+    target_glb_bytes: &[u8],
+    times: &[f32],
+    trans_tracks: &[Vec<Vec3>],
+    rot_tracks: &[Vec<Turn>],
+    out_name: &str,
+    replace: bool,
+) -> Result<Vec<u8>, Error> {
+    let node_count = target.nodes.len();
+    let trans_tracks: Vec<Vec<_>> = trans_tracks.iter().map(|track| track.iter().copied().map(vec_to_gltf).collect()).collect();
+    let rot_tracks: Vec<Vec<_>> = rot_tracks.iter().map(|track| track.iter().copied().map(quat_to_gltf).collect()).collect();
     if target_glb_bytes.len() < 20 || &target_glb_bytes[0..4] != b"glTF" {
         return Err(Error::new(
             Failure::Refused,
@@ -4820,28 +4857,19 @@ pub fn bake_clip_to_glb(
             "re-export the target .glb with a skeleton",
         )
     })?;
-    let mut skel_to_gltf: Vec<Option<usize>> = Vec::with_capacity(session.target.nodes.len());
-    for node in &session.target.nodes {
-        let gidx = gltf_nodes
+    let mut skel_to_gltf = Vec::with_capacity(target.nodes.len());
+    for node in &target.nodes {
+        let mut matches = gltf_nodes
             .iter()
-            .position(|gn| gn.get("name").and_then(Value::as_str) == Some(node.name.as_str()));
-        skel_to_gltf.push(gidx);
-    }
-
-    // Sample retargeted local TRS across the clip duration at `fps`.
-    let times = sample_times(session.duration().max(0.0), fps);
-    let frame_count = times.len();
-    let node_count = session.target.nodes.len();
-    let mut trans_tracks: Vec<Vec<[f32; 3]>> = vec![Vec::with_capacity(frame_count); node_count];
-    let mut rot_tracks: Vec<Vec<[f32; 4]>> = vec![Vec::with_capacity(frame_count); node_count];
-
-    for &t in &times {
-        let (locals, _) = session.eval_locals_and_worlds(t, false, &[]);
-        for ni in 0..node_count {
-            let (lt, lr, _) = decompose_trs(&locals[ni]);
-            trans_tracks[ni].push(vec_to_gltf(lt));
-            rot_tracks[ni].push(quat_to_gltf(lr));
-        }
+            .enumerate()
+            .filter(|(index, gn)| {
+                match gn.get("name").and_then(Value::as_str) {
+                    Some(name) => name == node.name,
+                    None => node.name.strip_prefix("node_").and_then(|i| i.parse().ok()) == Some(*index),
+                }
+            })
+            .map(|(index, _)| index);
+        skel_to_gltf.push((matches.next(), matches.next().is_some()));
     }
 
     // Ensure arrays exist in glTF JSON.
@@ -4910,15 +4938,14 @@ pub fn bake_clip_to_glb(
 
     let mut samplers = Vec::new();
     let mut channels = Vec::new();
+    let mut animated_matrices = Vec::new();
 
     for ni in 0..node_count {
-        let Some(gltf_node) = skel_to_gltf[ni] else {
-            continue;
-        };
-        let rest_t_gltf = vec_to_gltf(session.target.nodes[ni].translation);
-        let rest_r_gltf = quat_to_gltf(session.target.nodes[ni].rotation);
+        let bone = &target.nodes[ni];
+        let rest_t_gltf = vec_to_gltf(bone.translation);
+        let rest_r_gltf = quat_to_gltf(bone.rotation);
 
-        let trans_changed = trans_tracks[ni].iter().any(|v| {
+        let trans_changed = (!replace && ni == 0) || trans_tracks[ni].iter().any(|v| {
             (v[0] - rest_t_gltf[0]).abs() > 1e-6
                 || (v[1] - rest_t_gltf[1]).abs() > 1e-6
                 || (v[2] - rest_t_gltf[2]).abs() > 1e-6
@@ -4931,6 +4958,22 @@ pub fn bake_clip_to_glb(
                 .abs();
             dot < 1.0 - 1e-7
         });
+        if !trans_changed && !rot_changed {
+            continue;
+        }
+        let (gltf_node, ambiguous) = skel_to_gltf[ni];
+        if !replace && (gltf_node.is_none() || ambiguous) {
+            return Err(Error::new(
+                Failure::Refused, "retarget.invalid",
+                format!("cannot identify a unique GLB node for {:?}", bone.name),
+                "export the driven nodes with unique names",
+            ));
+        }
+        let Some(gltf_node) = gltf_node else { continue };
+        if !replace && bone.matrix.is_some() {
+            // glTF animation channels require TRS on the node. Its bind pose is identical.
+            animated_matrices.push((gltf_node, ni));
+        }
 
         if trans_changed {
             let t_bytes: Vec<u8> = trans_tracks[ni]
@@ -4969,14 +5012,20 @@ pub fn bake_clip_to_glb(
         }
     }
 
-    let out_name = clip_name.unwrap_or_else(|| session.clip_name());
     let new_anim = json!({
         "name": out_name,
         "samplers": samplers,
         "channels": channels
     });
     let anims = doc_obj["animations"].as_array_mut().unwrap();
-    let replaced_animation = anims.iter().position(|a| a.get("name").and_then(Value::as_str) == Some(out_name));
+    let existing = anims.iter().position(|a| a.get("name").and_then(Value::as_str) == Some(out_name));
+    if existing.is_some() && !replace {
+        return Err(Error::new(
+            Failure::Refused, "retarget.invalid", format!("target already has a clip named {out_name:?}"),
+            "use an unused clip name or a fresh target",
+        ));
+    }
+    let replaced_animation = existing;
     if let Some(index) = replaced_animation {
         anims[index] = new_anim;
     } else {
@@ -4985,6 +5034,20 @@ pub fn bake_clip_to_glb(
 
     // Reuse original JSON for retained fields and array entries, preserving exact numeric literals.
     let mut original: GlbFields = serde_json::from_slice(original_json).map_err(glb_json_error)?;
+    if !animated_matrices.is_empty() {
+        let mut entries = original_array(&original, "nodes")?;
+        for (index, bone) in animated_matrices {
+            let node = &target.nodes[bone];
+            let mut fields: GlbFields = serde_json::from_str(entries[index].get()).map_err(glb_json_error)?;
+            fields.remove("matrix");
+            fields.insert("translation".into(), to_raw_value(&vec_to_gltf(node.translation)).expect("finite translation"));
+            fields.insert("rotation".into(), to_raw_value(&quat_to_gltf(node.rotation)).expect("finite rotation"));
+            let [x, y, z] = node.scale;
+            fields.insert("scale".into(), to_raw_value(&[x, z, y]).expect("finite scale"));
+            entries[index] = to_raw_value(&fields).expect("valid node");
+        }
+        original.insert("nodes".into(), to_raw_value(&entries).expect("valid nodes"));
+    }
     for name in ["bufferViews", "accessors", "animations"] {
         let mut entries = original_array(&original, name)?;
         let updated = doc_obj[name].as_array().expect("output array");

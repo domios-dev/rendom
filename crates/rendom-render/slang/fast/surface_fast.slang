@@ -229,7 +229,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID)
 #if FAMILY == 0
     Plain p = plains[n.slot];
     s.surface = { p.colour * h.colour, p.roughness, h.normal, p.metal, p.glow, p.mirror, p.chalk };
-    s.is_lamp = 0;
+    s.is_lamp = p.rim_receiver >= 0.5 ? RIM_MARKED : 0u;
 #elif FAMILY == 1
     Inside o = own_of(h);
     if (h.row != NO_PIECE && shape_at(h.row).y != 0) o.edge = max(o.edge - stones[n.slot].bevel, 0.0);
