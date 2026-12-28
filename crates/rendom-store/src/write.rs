@@ -16,7 +16,7 @@ fn is_opened(path: &[&str]) -> bool {
     match path {
         [] => true,
         ["parts", _, "with" | "objects"] | ["parts"] | ["parts", _] => true,
-        [list] => ["objects", "groups", "looks", "tracks", "shots", "tables"].contains(list),
+        [list] => ["objects", "groups", "looks", "tracks", "links", "shots", "tables"].contains(list),
         _ => false,
     }
 }

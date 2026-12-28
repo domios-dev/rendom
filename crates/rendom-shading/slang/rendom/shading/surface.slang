@@ -53,6 +53,7 @@ float mirror_share(float facing, float r)
 // What share is mirrored in total when looking at this angle: more from the side, less so on a rough surface.
 float3 mirrored(float3 mirror, float facing, float r)
 {
+    if (all(mirror <= 0.0)) return float3(0.0);
     float q = saturate(1.0 - facing + r * (-0.368 + 0.756 * facing - r * (0.135 + 0.058 * facing)));
     float q2 = q * q;
     return mirror + (1.0 - mirror) * (q2 * q2 * q);

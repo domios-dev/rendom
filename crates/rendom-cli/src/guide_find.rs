@@ -47,7 +47,7 @@ const SYNONYM_GROUPS: &[&[&str]] = &[
     &["material", "surface", "shader", "slang", "texture", "pbr", "wet", "roughness"],
     &["chair", "furniture", "prop", "part", "repeat", "row", "ring"],
     &["cache", "disk", "memory", "ram", "kept", "clear", "limit"],
-    &["view", "clay", "wire", "wireframe", "depth", "normal"],
+    &["view", "wire", "wireframe", "depth", "normal"],
     &["compare", "diff", "sheet", "contact", "variant", "knob"],
     &["person", "character", "actor", "human", "walk"],
     &["light", "lamp", "sun", "key", "spot", "shadow", "moon", "sky"],

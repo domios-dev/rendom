@@ -683,7 +683,9 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 view = -ray.way;
     float dim_scale = 1.0 - float(s.is_lamp >> DIM_AT) / 255.0;
     float3 sum = k.glow;
-    if (st.rim.screen_width > 0.0 && st.rim.strength > 0.0)
+    bool need_rim_light = st.rim.screen_width > 0.0 && st.rim.strength > 0.0 && st.rim.screen_light > 0.0
+        && (st.rim.screen_marked < 0.5 || (s.is_lamp & RIM_MARKED) != 0u);
+    if (st.rim.screen_width > 0.0 && st.rim.strength > 0.0 && st.rim.screen_light <= 0.0)
     {
 #if EDGE_PASS
         sum += screenRim(st.rim, h, pixel, primary_hits, s.is_lamp);
@@ -692,6 +694,7 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
     }
     float arrives = 0.0;
+    float rim_arrives = 0.0;
 
     bool has_albedo = any(k.colour > 1e-5) || any(k.mirror > 1e-5);
     Far far_lights[2] = { st.key, st.rim };
@@ -714,8 +717,9 @@ void main(uint3 id : SV_DispatchThreadID)
         if (l.strength <= 0.0) continue;
         float3 way = way_of(l);
         bool facing = dot(h.normal, way) > 0.0 && pool_of(l, h.place) > 0.0;
-        if (!facing && !FILM_LIGHT) continue;
-        if (!has_albedo && l.draw <= 0.0 && !FILM_LIGHT) continue;
+        bool rim_facing = need_rim_light && i == 0u && dot(h.normal, way) > -0.85 && pool_of(l, h.place) > 0.0;
+        if (!facing && !rim_facing && !FILM_LIGHT) continue;
+        if (!has_albedo && l.draw <= 0.0 && !rim_facing && !FILM_LIGHT) continue;
 
         float lit = 0.0;
 #if SOFT_SHADOWS
@@ -736,9 +740,16 @@ void main(uint3 id : SV_DispatchThreadID)
                 lit = traceShadow(off_surface(h, 0.0, way), way, FARTHEST);
             }
         }
+        else if (rim_facing)
+        {
+            lit = traceShadow(off_surface(h, 0.0, h.normal), way, FARTHEST);
+        }
         float3 source = far_light(l, h.place);
         float3 col = source;
-        arrives += lit * saturate(dot(k.normal, way)) * brightness(col);
+        float far_b = brightness(col);
+        arrives += lit * saturate(dot(k.normal, way)) * far_b;
+        if (i == 0u) rim_arrives += lit * far_b * lerp(0.55, 1.0, saturate(dot(h.normal, way)));
+        if (!facing && !FILM_LIGHT) continue;
         float3 line = drawnLight(l, k, view, way, col, col);
         float3 all = leavesLight(h, s, k, view, lit, way, i, col);
 #if !FILM_LIGHT
@@ -780,7 +791,7 @@ void main(uint3 id : SV_DispatchThreadID)
     }
 
     // Spot lights: deterministic evaluation with 1 RT shadow ray per facing active spot.
-    if (frame.spots > 0u && (has_albedo || FILM_LIGHT))
+    if (frame.spots > 0u && (has_albedo || need_rim_light || FILM_LIGHT))
     {
         for (uint i = 0; i < frame.spots; i++)
         {
@@ -793,15 +804,19 @@ void main(uint3 id : SV_DispatchThreadID)
             float d = length(to);
             if (d < 1e-3) continue;
             float3 way = to / d;
-            if (dot(h.normal, way) <= 0.0 && !FILM_LIGHT) continue;
-            float lit = dot(h.normal, way) > 0.0 ? traceShadow(from, way, max(d - sp.size, 1e-3)) : 0.0;
-            arrives += lit * saturate(dot(k.normal, way)) * brightness(col);
-            sum += leavesLight(h, s, k, view, lit, way, 2u + i, col);
+            float nl = dot(h.normal, way);
+            if (nl <= 0.0 && !(need_rim_light && nl > -0.85) && !FILM_LIGHT) continue;
+            float lit = (nl > 0.0 || (need_rim_light && nl > -0.85)) ? traceShadow(from, way, max(d - sp.size, 1e-3)) : 0.0;
+            float spot_b = brightness(col);
+            arrives += lit * saturate(dot(k.normal, way)) * spot_b;
+            rim_arrives += lit * spot_b * lerp(0.55, 1.0, saturate(nl));
+            if (has_albedo || FILM_LIGHT)
+                sum += leavesLight(h, s, k, view, lit, way, 2u + i, col);
         }
     }
 
     // Active small lamps and glowing panes.
-    if (frame.lamps > 0u && (has_albedo || FILM_LIGHT))
+    if (frame.lamps > 0u && (has_albedo || need_rim_light || FILM_LIGHT))
     {
         uint max_direct = min(frame.lamps, 32u);
         uint best_idx = NONE;
@@ -821,33 +836,39 @@ void main(uint3 id : SV_DispatchThreadID)
                 float d = sqrt(max(d2, 1e-6));
                 float3 way = to / d;
                 float nl = dot(h.normal, way);
-                if (nl <= 0.0 && !FILM_LIGHT) continue;
+                bool rim_nl = need_rim_light && nl > -0.85;
+                if (nl <= 0.0 && !rim_nl && !FILM_LIGHT) continue;
                 float3 col = l.power / (PI * max(d2, l.radius * l.radius + 1e-4));
                 if (any(l.across != 0.0))
                 {
                     float3 pn = normalize(cross(l.across, l.along));
                     col *= abs(dot(pn, way));
                 }
-                if (brightness(col) * max(nl, 0.0) < 1e-4) continue;
+                float lamp_b = brightness(col);
+                if (lamp_b * (rim_nl ? 1.0 : max(nl, 0.0)) < 1e-4) continue;
 #if SOFT_SHADOWS
                 uint slot = areaSlot(i);
 #endif
                 float lit = 0.0;
-                if (nl > 0.0)
+                if (nl > 0.0 || rim_nl)
                 {
 #if SOFT_SHADOWS
-                    if (slot != NONE)
+                    if (slot != NONE && nl > 0.0)
                         lit = areaShadow(h, pixel, slot, from, way, d, l.radius / d);
                     else
 #endif
                         lit = lampShadow(from, to, way, d, l);
                 }
-                arrives += lit * saturate(dot(k.normal, way)) * brightness(col);
-                float3 all = leavesLight(h, s, k, view, lit, way, l.index, col);
+                arrives += lit * saturate(dot(k.normal, way)) * lamp_b;
+                rim_arrives += lit * lamp_b * lerp(0.55, 1.0, saturate(nl));
+                if (has_albedo || FILM_LIGHT)
+                {
+                    float3 all = leavesLight(h, s, k, view, lit, way, l.index, col);
 #if SOFT_SHADOWS && !FILM_LIGHT
-                if (slot != NONE) all *= lit;
+                    if (slot != NONE && nl > 0.0) all *= lit;
 #endif
-                sum += max(all, 0.0);
+                    sum += max(all, 0.0);
+                }
             }
         }
         else
@@ -860,8 +881,8 @@ void main(uint3 id : SV_DispatchThreadID)
                 float d2 = dot(to, to);
                 float d = sqrt(max(d2, 1e-6));
                 float nl = dot(h.normal, to / d);
-                if (nl <= 0.0) continue;
-                float sc = brightness(l.power) * nl / max(d2, l.radius * l.radius + 1e-4);
+                if (nl <= 0.0 && !(need_rim_light && nl > -0.85)) continue;
+                float sc = brightness(l.power) * max(nl, 0.1) / max(d2, l.radius * l.radius + 1e-4);
                 if (sc > best_score) { best_score = sc; best_idx = i; }
             }
             for (uint i = 0; i < max_direct; i++)
@@ -873,7 +894,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 float d = sqrt(max(d2, 1e-6));
                 float3 way = to / d;
                 float nl = dot(h.normal, way);
-                if (nl <= 0.0) continue;
+                if (nl <= 0.0 && !(need_rim_light && nl > -0.85)) continue;
                 float3 col = l.power / (PI * max(d2, l.radius * l.radius + 1e-4));
                 if (any(l.across != 0.0))
                 {
@@ -881,9 +902,25 @@ void main(uint3 id : SV_DispatchThreadID)
                     col *= abs(dot(pn, way));
                 }
                 float lit = (i == best_idx) ? lampShadow(from, to, way, d, l) : 1.0;
-                arrives += lit * saturate(dot(k.normal, way)) * brightness(col);
-                sum += max(leavesLight(h, s, k, view, lit, way, l.index, col), 0.0);
+                float lamp_b = brightness(col);
+                arrives += lit * saturate(dot(k.normal, way)) * lamp_b;
+                rim_arrives += lit * lamp_b * lerp(0.55, 1.0, saturate(nl));
+                if (has_albedo || FILM_LIGHT)
+                    sum += max(leavesLight(h, s, k, view, lit, way, l.index, col), 0.0);
             }
+        }
+    }
+
+    if (need_rim_light)
+    {
+        float rim_scale = screenRimScale(st.rim, rim_arrives, screenRimRef(st, spots, lamps));
+        if (rim_scale > 0.0)
+        {
+#if EDGE_PASS
+            sum += screenRim(st.rim, h, pixel, primary_hits, s.is_lamp) * rim_scale;
+#else
+            sum += screenRim(st.rim, h, pixel, hits, s.is_lamp) * rim_scale;
+#endif
         }
     }
 

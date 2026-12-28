@@ -424,6 +424,71 @@ impl Skeleton {
         }
     }
 
+    /// Evaluates per-node local and world transforms after FK and IK constraints.
+    pub fn eval_locals_and_worlds_with_ik(
+        &self,
+        clip: Option<usize>,
+        time: f32,
+        looping: bool,
+        constraints: &[ResolvedIk],
+    ) -> (Vec<Mat4d>, Vec<Mat4d>) {
+        let mut locals = self.eval_locals(clip, time, looping);
+        let mut worlds = vec![ONE_D; self.nodes.len()];
+        recompute_worlds_from(&self.nodes, &locals, &mut worlds, 0);
+        self.apply_ik_to_locals(&mut locals, &mut worlds, constraints);
+        (locals, worlds)
+    }
+
+    /// Converts solved node world transforms into joint skinning matrices.
+    pub fn worlds_to_skin_bones(&self, worlds: &[Mat4d]) -> Vec<crate::BoneMatrix> {
+        self.joints
+            .iter()
+            .map(|joint| {
+                let inv = bone_to_mat4d(&joint.inverse_bind);
+                mat4d_to_bone(&mul_d(&worlds[joint.node as usize], &inv))
+            })
+            .collect()
+    }
+
+    /// Resolves an arm chain (`[upper_arm, forearm, hand]`) plus optional clavicle and chest
+    /// for a two-rig hand-holding link.
+    pub fn resolve_hand_link(&self, bone: &str) -> Result<HandLinkChain, Error> {
+        let hand = self.find_bone_node(bone)?;
+        let forearm = self.nodes[hand as usize].parent.ok_or_else(|| {
+            Error::new(
+                Failure::Refused,
+                "ik.short_chain",
+                format!("hand link bone \"{bone}\" requires at least 2 ancestors (upper_arm -> forearm -> hand)"),
+                "choose a hand or wrist bone at the end of a two-bone limb",
+            )
+        })?;
+        let upper_arm = self.nodes[forearm as usize].parent.ok_or_else(|| {
+            Error::new(
+                Failure::Refused,
+                "ik.short_chain",
+                format!("hand link bone \"{bone}\" requires at least 2 ancestors (upper_arm -> forearm -> hand)"),
+                "choose a hand or wrist bone at the end of a two-bone limb",
+            )
+        })?;
+        let above_upper = self.nodes[upper_arm as usize].parent;
+        let (clavicle, chest) = match above_upper {
+            Some(p) => {
+                let pname = self.nodes[p as usize].name.to_ascii_lowercase();
+                if pname.contains("clav") || pname.contains("shoulder") || pname.contains("collar") {
+                    (Some(p), self.nodes[p as usize].parent)
+                } else {
+                    (None, Some(p))
+                }
+            }
+            None => (None, None),
+        };
+        Ok(HandLinkChain {
+            arm: [upper_arm, forearm, hand],
+            clavicle,
+            chest,
+        })
+    }
+
     fn eval_worlds_with_ik(
         &self,
         clip: Option<usize>,
@@ -431,11 +496,82 @@ impl Skeleton {
         looping: bool,
         constraints: &[ResolvedIk],
     ) -> Vec<Mat4d> {
-        let mut locals = self.eval_locals(clip, time, looping);
-        let mut worlds = vec![ONE_D; self.nodes.len()];
-        recompute_worlds_from(&self.nodes, &locals, &mut worlds, 0);
-        self.apply_ik_to_locals(&mut locals, &mut worlds, constraints);
-        worlds
+        self.eval_locals_and_worlds_with_ik(clip, time, looping, constraints)
+            .1
+    }
+}
+
+/// Resolved bone indices for one side of a two-rig hand-holding link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandLinkChain {
+    /// `[upper_arm, forearm, hand]` node indices.
+    pub arm: [u32; 3],
+    /// Optional clavicle/shoulder node above `upper_arm`.
+    pub clavicle: Option<u32>,
+    /// Optional chest/torso node above the shoulder.
+    pub chest: Option<u32>,
+}
+
+/// Placement of a skinned mesh instance in world space (matching `world_to_mesh_point`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RigTransform {
+    pub actor_middle: Vec3,
+    pub actor_turn: Turn,
+    pub actor_size: Vec3,
+    pub mesh_middle: Vec3,
+    pub mesh_size: Vec3,
+}
+
+impl RigTransform {
+    pub fn to_world(&self, mesh_pt: V3) -> V3 {
+        let p = mesh_to_world_point(
+            [mesh_pt[0] as f32, mesh_pt[1] as f32, mesh_pt[2] as f32],
+            self.actor_middle,
+            self.actor_turn,
+            self.actor_size,
+            self.mesh_middle,
+            self.mesh_size,
+        );
+        to_v3(p)
+    }
+
+    pub fn to_mesh(&self, world_pt: V3) -> V3 {
+        let p = world_to_mesh_point(
+            [world_pt[0] as f32, world_pt[1] as f32, world_pt[2] as f32],
+            self.actor_middle,
+            self.actor_turn,
+            self.actor_size,
+            self.mesh_middle,
+            self.mesh_size,
+        );
+        to_v3(p)
+    }
+
+    fn world_dir_to_mesh(&self, dir_w: V3) -> V3 {
+        let o = self.to_mesh([0.0, 0.0, 0.0]);
+        let d = self.to_mesh(dir_w);
+        v_norm(v_sub(d, o)).unwrap_or(dir_w)
+    }
+}
+
+/// Parameters controlling a two-rig hand-holding solve.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HandLinkParams {
+    /// Blend weight in `0..=1`. Values `<= 0` leave both rigs bit-identical.
+    pub weight: f32,
+    /// Meeting point bias (`0` = A leads, `0.5` = midpoint, `1` = B leads).
+    pub bias: f32,
+    /// Shoulder/clavicle pull share in `0..=1`.
+    pub pull: f32,
+}
+
+impl Default for HandLinkParams {
+    fn default() -> Self {
+        Self {
+            weight: 1.0,
+            bias: 0.5,
+            pull: 0.75,
+        }
     }
 }
 
@@ -1109,4 +1245,394 @@ fn solve_look_at(
         dq_full
     };
     apply_world_rotation(nodes, locals, worlds, idx, dq);
+}
+
+// ---------------------------------------------------------------------------
+// Solver 4: Two-Rig Hand-Holding Constraint (with shoulder pull)
+// ---------------------------------------------------------------------------
+
+fn clamp_point_to_two_balls(mut p: V3, ca: V3, ra: f64, cb: V3, rb: f64) -> V3 {
+    let ab = v_sub(cb, ca);
+    let d = v_len(ab);
+    if d > ra + rb && d > 1e-9 {
+        let frac = ra / (ra + rb).max(1e-9);
+        return v_add(ca, v_scale(ab, frac));
+    }
+    for _ in 0..4 {
+        let va = v_sub(p, ca);
+        let da = v_len(va);
+        if da > ra && da > 1e-9 {
+            p = v_add(ca, v_scale(va, ra / da));
+        }
+        let vb = v_sub(p, cb);
+        let db = v_len(vb);
+        if db > rb && db > 1e-9 {
+            p = v_add(cb, v_scale(vb, rb / db));
+        }
+    }
+    p
+}
+
+fn rotate_bone_toward_world(
+    nodes: &[crate::BoneNode],
+    locals: &mut [Mat4d],
+    worlds: &mut [Mat4d],
+    xf: &RigTransform,
+    bone: usize,
+    child_ref: usize,
+    target_w: V3,
+    fraction: f64,
+    max_rad: f64,
+) {
+    if fraction <= 1e-6 || max_rad <= 1e-6 {
+        return;
+    }
+    let pivot_m = pos_of(&worlds[bone]);
+    let child_m = pos_of(&worlds[child_ref]);
+    let target_m = xf.to_mesh(target_w);
+    let Some(cur_dir) = v_norm(v_sub(child_m, pivot_m)) else {
+        return;
+    };
+    let Some(des_dir) = v_norm(v_sub(target_m, pivot_m)) else {
+        return;
+    };
+    let cos_a = v_dot(cur_dir, des_dir).clamp(-1.0, 1.0);
+    let ang = cos_a.acos();
+    if ang < 1e-5 {
+        return;
+    }
+    let step = (ang * fraction).min(max_rad);
+    let q_full = q_from_two_vecs(cur_dir, des_dir, None);
+    let dq = q_slerp(Q_ID, q_full, (step / ang).clamp(0.0, 1.0));
+    apply_world_rotation(nodes, locals, worlds, bone, dq);
+}
+
+fn body_up_world(nodes: &[crate::BoneNode], worlds: &[Mat4d], xf: &RigTransform, chest: Option<u32>) -> V3 {
+    if let Some(ch) = chest {
+        if let Some(parent) = nodes[ch as usize].parent {
+            let p0 = xf.to_world(pos_of(&worlds[parent as usize]));
+            let p1 = xf.to_world(pos_of(&worlds[ch as usize]));
+            if let Some(u) = v_norm(v_sub(p1, p0)) {
+                return u;
+            }
+        }
+    }
+    [0.0, 0.0, 1.0]
+}
+
+fn hand_pole_world(
+    shoulder_w: V3,
+    elbow_w: V3,
+    target_w: V3,
+    chest_w: V3,
+    up_w: V3,
+) -> V3 {
+    let chord = v_sub(target_w, shoulder_w);
+    let chord_dir = v_norm(chord).unwrap_or(v_scale(up_w, -1.0));
+    let down_w = v_scale(up_w, -1.0);
+    // Outward horizontal direction from chest toward this shoulder (removing any upward component).
+    let sh_rel = v_sub(shoulder_w, chest_w);
+    let sh_horiz = v_sub(sh_rel, v_scale(up_w, v_dot(sh_rel, up_w)));
+    let outward = v_norm(sh_horiz).unwrap_or([1.0, 0.0, 0.0]);
+    // Natural hanging elbow bends downward and slightly outward, NEVER arching upward.
+    let raw_hint = v_add(v_scale(down_w, 0.85), v_scale(outward, 0.28));
+    let fk_vec = v_sub(elbow_w, shoulder_w);
+    let fk_perp = v_sub(fk_vec, v_scale(chord_dir, v_dot(fk_vec, chord_dir)));
+    let hint_perp = v_sub(raw_hint, v_scale(chord_dir, v_dot(raw_hint, chord_dir)));
+    let mut chosen = match (v_norm(fk_perp), v_norm(hint_perp)) {
+        (Some(fk_u), Some(h_u)) => {
+            let fk_up = v_dot(fk_u, up_w);
+            let fk_out = v_dot(fk_u, outward);
+            // If FK elbow was lifted upward or folded inward across the chest, guide it smoothly downward/outward.
+            let w_hint = if fk_up > 0.15 || fk_out < -0.20 { 0.85 } else { 0.25 };
+            v_norm(v_add(v_scale(fk_u, 1.0 - w_hint), v_scale(h_u, w_hint))).unwrap_or(h_u)
+        }
+        (Some(fk_u), None) => fk_u,
+        (None, Some(h_u)) => h_u,
+        (None, None) => any_perp(chord_dir),
+    };
+    // Hard guard: never let the elbow pole point upward above the shoulder-to-hand line.
+    let up_comp = v_dot(chosen, up_w);
+    if up_comp > 0.05 {
+        let clamped = v_sub(chosen, v_scale(up_w, up_comp - 0.05));
+        let perp = v_sub(clamped, v_scale(chord_dir, v_dot(clamped, chord_dir)));
+        if let Some(u) = v_norm(perp) {
+            chosen = u;
+        }
+    }
+    let mid = v_add(shoulder_w, v_scale(chord, 0.5));
+    v_add(mid, v_scale(chosen, 0.45))
+}
+
+/// Couples two skinned rigs' hands together in world space, propagating pull through both shoulders.
+/// Leaves both skeletons bit-identical when `params.weight <= 0.0`.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_two_rig_hand_link_locals(
+    skel_a: &Skeleton,
+    locals_a: &mut [Mat4d],
+    worlds_a: &mut [Mat4d],
+    xf_a: &RigTransform,
+    chain_a: HandLinkChain,
+    skel_b: &Skeleton,
+    locals_b: &mut [Mat4d],
+    worlds_b: &mut [Mat4d],
+    xf_b: &RigTransform,
+    chain_b: HandLinkChain,
+    params: HandLinkParams,
+) {
+    let weight = if params.weight.is_finite() {
+        f64::from(params.weight.clamp(0.0, 1.0))
+    } else {
+        0.0
+    };
+    if weight <= 0.0 {
+        return;
+    }
+    let bias = f64::from(params.bias.clamp(0.0, 1.0));
+    let pull = f64::from(params.pull.clamp(0.0, 1.0));
+
+    let [ua_a, fa_a, ha_a] = chain_a.arm.map(|i| i as usize);
+    let [ua_b, fa_b, ha_b] = chain_b.arm.map(|i| i as usize);
+    if ua_a >= skel_a.nodes.len()
+        || fa_a >= skel_a.nodes.len()
+        || ha_a >= skel_a.nodes.len()
+        || ua_b >= skel_b.nodes.len()
+        || fa_b >= skel_b.nodes.len()
+        || ha_b >= skel_b.nodes.len()
+    {
+        return;
+    }
+
+    let snapshot = |chain: HandLinkChain, locals: &[Mat4d]| -> Vec<(usize, Mat4d)> {
+        let mut s = Vec::with_capacity(5);
+        if let Some(c) = chain.chest {
+            s.push((c as usize, locals[c as usize]));
+        }
+        if let Some(cl) = chain.clavicle {
+            s.push((cl as usize, locals[cl as usize]));
+        }
+        for b in chain.arm {
+            s.push((b as usize, locals[b as usize]));
+        }
+        s
+    };
+    let fk_a = if weight < 1.0 - 1e-7 {
+        snapshot(chain_a, locals_a)
+    } else {
+        Vec::new()
+    };
+    let fk_b = if weight < 1.0 - 1e-7 {
+        snapshot(chain_b, locals_b)
+    } else {
+        Vec::new()
+    };
+
+    let sh_a = xf_a.to_world(pos_of(&worlds_a[ua_a]));
+    let el_a = xf_a.to_world(pos_of(&worlds_a[fa_a]));
+    let hd_a = xf_a.to_world(pos_of(&worlds_a[ha_a]));
+    let ch_a = chain_a
+        .chest
+        .map_or(sh_a, |c| xf_a.to_world(pos_of(&worlds_a[c as usize])));
+    let up_a = body_up_world(&skel_a.nodes, worlds_a, xf_a, chain_a.chest);
+
+    let sh_b = xf_b.to_world(pos_of(&worlds_b[ua_b]));
+    let el_b = xf_b.to_world(pos_of(&worlds_b[fa_b]));
+    let hd_b = xf_b.to_world(pos_of(&worlds_b[ha_b]));
+    let ch_b = chain_b
+        .chest
+        .map_or(sh_b, |c| xf_b.to_world(pos_of(&worlds_b[c as usize])));
+    let up_b = body_up_world(&skel_b.nodes, worlds_b, xf_b, chain_b.chest);
+
+    let len_a = v_len(v_sub(el_a, sh_a)) + v_len(v_sub(hd_a, el_a));
+    let len_b = v_len(v_sub(el_b, sh_b)) + v_len(v_sub(hd_b, el_b));
+    if len_a < 1e-5 || len_b < 1e-5 {
+        return;
+    }
+
+    let dir_ab = v_norm(v_sub(sh_b, sh_a)).unwrap_or([1.0, 0.0, 0.0]);
+    let dir_ba = v_scale(dir_ab, -1.0);
+    let fk_gap = v_len(v_sub(hd_b, hd_a));
+
+    // When the two FK hands are separated (e.g., one character turned away so her hand came in front),
+    // guide the stray hand back to the corridor facing the partner at natural hip height.
+    // When hands already meet cleanly in FK, keep their natural hanging height untouched.
+    let smooth = |x: f64| {
+        let t = x.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let gap_need = smooth((fk_gap - 0.06) / 0.16);
+    let down_a = v_scale(up_a, -1.0);
+    let down_b = v_scale(up_b, -1.0);
+    let corridor_a = v_add(v_add(sh_a, v_scale(dir_ab, 0.28 * len_a)), v_scale(down_a, 0.72 * len_a));
+    let side_a = v_dot(v_sub(hd_a, ch_a), dir_ab);
+    let fix_a = gap_need * smooth((0.06 * len_a - side_a) / (0.20 * len_a).max(1e-5));
+    let cand_a = v_add(v_scale(hd_a, 1.0 - fix_a), v_scale(corridor_a, fix_a));
+
+    let corridor_b = v_add(v_add(sh_b, v_scale(dir_ba, 0.28 * len_b)), v_scale(down_b, 0.72 * len_b));
+    let side_b = v_dot(v_sub(hd_b, ch_b), dir_ba);
+    let fix_b = gap_need * smooth((0.06 * len_b - side_b) / (0.20 * len_b).max(1e-5));
+    let cand_b = v_add(v_scale(hd_b, 1.0 - fix_b), v_scale(corridor_b, fix_b));
+
+    let mut meet = v_add(v_scale(cand_a, 1.0 - bias), v_scale(cand_b, bias));
+
+    // Keep the meeting point clear of both torsos only if it actually penetrates a torso cylinder.
+    if gap_need > 1e-4 {
+        for (chest, up, arm_len, toward_partner) in [
+            (ch_a, up_a, len_a, dir_ab),
+            (ch_b, up_b, len_b, dir_ba),
+        ] {
+            let rel = v_sub(meet, chest);
+            let rel_horiz = v_sub(rel, v_scale(up, v_dot(rel, up)));
+            let tp_horiz = v_sub(toward_partner, v_scale(up, v_dot(toward_partner, up)));
+            let push_dir = v_norm(tp_horiz).unwrap_or([1.0, 0.0, 0.0]);
+            let min_clear = 0.16 * arm_len;
+            let d_h = v_len(rel_horiz);
+            let along = v_dot(rel_horiz, push_dir);
+            if d_h < min_clear || along < 0.04 * arm_len {
+                let need = gap_need * (min_clear - along).max(0.0);
+                meet = v_add(meet, v_scale(push_dir, need));
+            }
+        }
+    }
+
+    meet = clamp_point_to_two_balls(meet, sh_a, 0.955 * len_a, sh_b, 0.955 * len_b);
+
+    // Pull goes through both shoulders proportionally to actual pull/extension (no distortion when already hanging comfortably).
+    if pull > 1e-4 {
+        let ext_a = (v_len(v_sub(meet, sh_a)) / len_a).clamp(0.0, 1.2);
+        let ext_b = (v_len(v_sub(meet, sh_b)) / len_b).clamp(0.0, 1.2);
+        let shift_a = v_len(v_sub(meet, hd_a));
+        let shift_b = v_len(v_sub(meet, hd_b));
+        let active_a = smooth((ext_a - 0.72) / 0.25).max(smooth((shift_a - 0.06) / 0.22));
+        let active_b = smooth((ext_b - 0.72) / 0.25).max(smooth((shift_b - 0.06) / 0.22));
+        let active = active_a.max(active_b);
+
+        if active > 1e-4 {
+            if let Some(ch) = chain_a.chest {
+                rotate_bone_toward_world(
+                    &skel_a.nodes,
+                    locals_a,
+                    worlds_a,
+                    xf_a,
+                    ch as usize,
+                    ua_a,
+                    meet,
+                    pull * active * 0.12,
+                    (8.0_f64 * pull * active).to_radians(),
+                );
+            }
+            if let Some(cl) = chain_a.clavicle {
+                rotate_bone_toward_world(
+                    &skel_a.nodes,
+                    locals_a,
+                    worlds_a,
+                    xf_a,
+                    cl as usize,
+                    ua_a,
+                    meet,
+                    pull * active * 0.35,
+                    (16.0_f64 * pull * active).to_radians(),
+                );
+            }
+            if let Some(ch) = chain_b.chest {
+                rotate_bone_toward_world(
+                    &skel_b.nodes,
+                    locals_b,
+                    worlds_b,
+                    xf_b,
+                    ch as usize,
+                    ua_b,
+                    meet,
+                    pull * active * 0.16,
+                    (11.0_f64 * pull * active).to_radians(),
+                );
+            }
+            if let Some(cl) = chain_b.clavicle {
+                rotate_bone_toward_world(
+                    &skel_b.nodes,
+                    locals_b,
+                    worlds_b,
+                    xf_b,
+                    cl as usize,
+                    ua_b,
+                    meet,
+                    pull * active * 0.42,
+                    (20.0_f64 * pull * active).to_radians(),
+                );
+            }
+        }
+    }
+
+    // Recompute shoulders after pull and clamp meeting point strictly inside both updated reach spheres.
+    let sh_a2 = xf_a.to_world(pos_of(&worlds_a[ua_a]));
+    let el_a2 = xf_a.to_world(pos_of(&worlds_a[fa_a]));
+    let ch_a2 = chain_a
+        .chest
+        .map_or(sh_a2, |c| xf_a.to_world(pos_of(&worlds_a[c as usize])));
+    let sh_b2 = xf_b.to_world(pos_of(&worlds_b[ua_b]));
+    let el_b2 = xf_b.to_world(pos_of(&worlds_b[fa_b]));
+    let ch_b2 = chain_b
+        .chest
+        .map_or(sh_b2, |c| xf_b.to_world(pos_of(&worlds_b[c as usize])));
+
+    meet = clamp_point_to_two_balls(meet, sh_a2, 0.965 * len_a, sh_b2, 0.965 * len_b);
+    let grip_axis = v_norm(v_sub(sh_b2, sh_a2)).unwrap_or(dir_ab);
+    // Offset by half-palm thickness (1 cm) so palms press cleanly together instead of wrists overlapping.
+    let palm_half = v_scale(grip_axis, 0.010);
+    let target_a_w = v_sub(meet, palm_half);
+    let target_b_w = v_add(meet, palm_half);
+
+    let pole_a_w = hand_pole_world(sh_a2, el_a2, target_a_w, ch_a2, up_a);
+    let pole_b_w = hand_pole_world(sh_b2, el_b2, target_b_w, ch_b2, up_b);
+
+    solve_two_bone_with_reach(
+        &skel_a.nodes,
+        locals_a,
+        worlds_a,
+        &chain_a.arm,
+        xf_a.to_mesh(target_a_w),
+        Some(xf_a.to_mesh(pole_a_w)),
+        1.0,
+        0.995,
+    );
+    solve_two_bone_with_reach(
+        &skel_b.nodes,
+        locals_b,
+        worlds_b,
+        &chain_b.arm,
+        xf_b.to_mesh(target_b_w),
+        Some(xf_b.to_mesh(pole_b_w)),
+        1.0,
+        0.995,
+    );
+
+    // Align each hand along its forearm-to-grip axis so palms meet naturally without wrist overlap.
+    for (nodes, locals, worlds, xf, fa, ha, toward_w) in [
+        (&skel_a.nodes, &mut *locals_a, &mut *worlds_a, xf_a, fa_a, ha_a, target_b_w),
+        (&skel_b.nodes, &mut *locals_b, &mut *worlds_b, xf_b, fa_b, ha_b, target_a_w),
+    ] {
+        // Use a child finger node if present, else local -Z axis, as the hand's forward direction.
+        let child_dir_m = nodes
+            .iter()
+            .enumerate()
+            .find(|(_, n)| n.parent == Some(ha as u32))
+            .and_then(|(ci, _)| v_norm(v_sub(pos_of(&worlds[ci]), pos_of(&worlds[ha]))));
+        if let Some(cur_h) = child_dir_m {
+            let forearm_axis_m = v_norm(v_sub(pos_of(&worlds[ha]), pos_of(&worlds[fa])));
+            let grip_dir_m = xf.world_dir_to_mesh(v_sub(toward_w, xf.to_world(pos_of(&worlds[ha]))));
+            let des = match forearm_axis_m {
+                Some(fa_u) => v_norm(v_add(v_scale(fa_u, 0.7), v_scale(grip_dir_m, 0.3))).unwrap_or(fa_u),
+                None => grip_dir_m,
+            };
+            let dq = q_from_two_vecs(cur_h, des, None);
+            apply_world_rotation(nodes, locals, worlds, ha, q_slerp(Q_ID, dq, 0.85));
+        }
+    }
+
+    if !fk_a.is_empty() {
+        blend_chain_locals(&skel_a.nodes, &fk_a, locals_a, worlds_a, weight);
+    }
+    if !fk_b.is_empty() {
+        blend_chain_locals(&skel_b.nodes, &fk_b, locals_b, worlds_b, weight);
+    }
 }

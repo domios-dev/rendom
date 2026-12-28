@@ -208,6 +208,20 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/making.png"),
     },
     Topic {
+        name: "workshop",
+        section: "models",
+        summary: "Build bevelled multi-part models, simplify skins, fit parts, and check meshes",
+        markdown: include_str!("../../../docs/guide/workshop.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/workshop.png"),
+    },
+    Topic {
+        name: "textures",
+        section: "models",
+        summary: "Unwrap UV atlases, bake normal and grain maps, export views, and paint",
+        markdown: include_str!("../../../docs/guide/textures.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/textures.png"),
+    },
+    Topic {
         name: "rounds",
         section: "models",
         summary: "Compare methods, mix/edit regions or parts, tune, recall, and turn light",

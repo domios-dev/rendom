@@ -33,7 +33,7 @@ rendom frame --at 0f
 - `looks.rim.values.screen_falloff` (default `0`): `0`–`1` tapers the line as the silhouette turns away from the light.
 - `looks.rim.values.screen_aim` (default `0`): `0`–`1` aims the lit side toward `aim` instead of far `direction`.
 - `looks.rim.values.screen_depth_gap` (default `0` m): minimum depth behind the silhouette so touching pairs stay clean.
-- `looks.rim.values.screen_marked` & `rim_receiver` (defaults `0`): `1` restricts the rim to `material.plain` parts setting `rim_receiver: 1`.
+- `looks.rim.values.screen_marked` & `screen_light` (defaults `0`): limit to `rim_receiver: 1` parts; `screen_light` (`0`–`1`) scales rim by shadowed light.
 
 For near-black rimmed figures across Fast, Look, and Final, set `colour: [0,0,0]`, `mirror: 0`, `chalk: 0`, and `rim_receiver: 1` on their material, with `draw: 0` on `light.rim`. This mode takes one sample across the picture each round. Key and curved-edge rims: `rendom guide lights`. All knobs: `rendom guide list materials rim`.
 

@@ -102,6 +102,62 @@ impl Studio {
         light_dir: Vec3,
         samples: u32,
     ) -> Result<Vec<[u8; 3]>, Error> {
+        let own = mesh.size().map(|v| f64::from(v).max(1e-4));
+        let scale = own[2].max(own[0].max(own[1]) * 1.15) / 1.9878;
+        let target_z = 0.51 * own[2];
+        let cam_pos = [
+            1.828767228126526 * scale,
+            -4.253871595859528 * scale,
+            target_z + 1.033651042 * scale,
+        ];
+        self.render_camera(
+            glb_path,
+            mesh,
+            size,
+            light_dir,
+            cam_pos,
+            [0.0, 0.0, target_z],
+            34.0,
+            samples,
+        )
+    }
+
+    /// Render a close-up 4x crop around one bevel/joint spot using the same cached GPU pipeline.
+    pub(super) fn render_bevel_crop(
+        &mut self,
+        glb_path: &Path,
+        mesh: &Mesh,
+        size: [u32; 2],
+        light_dir: Vec3,
+        cam_world: Vec3,
+        target_world: Vec3,
+        vfov_deg: f64,
+        samples: u32,
+    ) -> Result<Vec<[u8; 3]>, Error> {
+        self.render_camera(
+            glb_path,
+            mesh,
+            size,
+            light_dir,
+            cam_world.map(f64::from),
+            target_world.map(f64::from),
+            vfov_deg,
+            samples,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_camera(
+        &mut self,
+        glb_path: &Path,
+        mesh: &Mesh,
+        size: [u32; 2],
+        light_dir: Vec3,
+        cam_pos: [f64; 3],
+        target: [f64; 3],
+        vfov_deg: f64,
+        samples: u32,
+    ) -> Result<Vec<[u8; 3]>, Error> {
         let gpu = self.gpu()?;
         let folder = glb_path
             .parent()
@@ -121,13 +177,6 @@ impl Studio {
         let bytes = Bytes::read(glb_path)?;
         let digest = rendom_mesh::digest(&bytes);
         let own = mesh.size().map(|v| f64::from(v).max(1e-4));
-        let scale = own[2].max(own[0].max(own[1]) * 1.15) / 1.9878;
-        let target_z = 0.51 * own[2];
-        let cam_pos = [
-            1.828767228126526 * scale,
-            -4.253871595859528 * scale,
-            target_z + 1.033651042 * scale,
-        ];
         let scene_json = json!({
             "schema": "rendom.scene/1",
             "name": "model_round_studio",
@@ -174,8 +223,8 @@ impl Studio {
                     "camera": [{
                         "at": 0,
                         "pos": cam_pos,
-                        "target": [0.0, 0.0, target_z],
-                        "vfov": 34
+                        "target": target,
+                        "vfov": vfov_deg
                     }],
                     "from": 0,
                     "to": 2
@@ -260,6 +309,31 @@ pub(super) fn project_studio_point(mesh: &Mesh, point: Vec3, size: u32) -> Optio
     let ny = dot(rel, up) / (z * tan_half);
     let s = size as f32;
     Some([(0.5 + 0.5 * nx) * s, (0.5 - 0.5 * ny) * s])
+}
+
+/// Pick three automatic visible bevel/joint inspection spots for 4x close-up checking.
+/// Returns `(spot_name, mesh_point, target_world, cam_world)`.
+pub(super) fn auto_bevel_spots(mesh: &Mesh) -> Vec<(&'static str, Vec3, Vec3, Vec3)> {
+    let own = mesh.size().map(|v| v.max(1e-4));
+    let mid = mesh.middle();
+    let z0 = mesh.bounds[0][2];
+    let z_shift = 0.5 * own[2] - mid[2];
+    let to_world = |p: Vec3| [p[0] - mid[0], p[1] - mid[1], p[2] + z_shift];
+    let scale = own[2].max(own[0].max(own[1]) * 1.15) / 1.9878;
+    let offset = [1.8287672 * scale, -4.2538716 * scale, 1.033651 * scale];
+    let spots = [
+        ("foot", [mid[0] + 0.20 * own[0], mid[1] - 0.20 * own[1], z0 + 0.22 * own[2]]),
+        ("upper bevel", [mid[0] + 0.25 * own[0], mid[1] - 0.25 * own[1], z0 + 0.72 * own[2]]),
+        ("mid bevel", [mid[0] + 0.14 * own[0], mid[1] - 0.30 * own[1], z0 + 0.58 * own[2]]),
+    ];
+    spots
+        .into_iter()
+        .map(|(name, p)| {
+            let tw = to_world(p);
+            let cw = [tw[0] + offset[0], tw[1] + offset[1], tw[2] + offset[2]];
+            (name, p, tw, cw)
+        })
+        .collect()
 }
 
 /// True when the caller explicitly asked for CPU-only shading (for headless unit tests).
