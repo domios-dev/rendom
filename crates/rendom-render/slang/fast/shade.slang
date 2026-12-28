@@ -239,6 +239,9 @@ StructuredBuffer<uint> dust_high;
 #endif
 RWTexture2D<float4> mean_image;
 RWStructuredBuffer<float3> linear_out;
+#if STYLE_SHARE
+RWStructuredBuffer<float> out_share;
+#endif
 
 void writePrimaryPixel(uint2 pixel, uint at, float3 c)
 {
@@ -768,6 +771,9 @@ void main(uint3 id : SV_DispatchThreadID)
         out_light[at] = all(isfinite(c)) ? c : float3(0.0);
 #else
         writePrimaryPixel(pixel, at, c);
+#if STYLE_SHARE
+        out_share[at] = 0.0;
+#endif
 #endif
         return;
     }
@@ -1066,5 +1072,8 @@ void main(uint3 id : SV_DispatchThreadID)
     out_light[at] = all(isfinite(sum)) ? sum : float3(0.0);
 #else
     writePrimaryPixel(pixel, at, sum);
+#if STYLE_SHARE
+    out_share[at] = frame.strongest > 0.0 ? saturate(arrives / frame.strongest) : 0.0;
+#endif
 #endif
 }
