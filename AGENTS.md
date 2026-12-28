@@ -25,6 +25,8 @@ If it slows the scene down it goes, however handy it was to write. As a tool tha
 What follows from it:
 
 - Things that keep their form are baked. Things that stand many times are copies.
+- Every hard edge of a model has a bevel: in the form, as a strip on the mesh, or in the normal map. Razor edges catch no light
+  and look like plastic. No stars either (fans of thin triangles round one point): light spreads badly over them.
 - Editing a scene compiles nothing, unless somebody writes a shader. Baking happens on command only; until then clay and
   raw show the scene at once.
 - A change for speed keeps the picture, pixel for pixel, or a person has looked at both and said yes.
