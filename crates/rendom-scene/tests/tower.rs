@@ -1163,4 +1163,68 @@ fn shot_path_spline_is_c1_no_overshoot_honors_corner_and_per_stretch_ease_and_pr
     // At u = 0.5, smoothstep(0.5) == 0.5 so eased sits on the exact same spline point as even!
     let half_eased = camera_at(&eased, &strikes, Tick::from_seconds(0.5)).unwrap();
     assert!((half_eased.pos[1] - mid_spline.pos[1]).abs() < 1e-4);
+
+    // Object keyframes: smooth spline by default, corner per key, per-stretch ease, legacy untouched.
+    let mut animated = legacy.clone();
+    assert!(!serialized.contains("\"keys\""), "legacy scene must omit keys");
+    animated.objects.push(rendom_scene::Object {
+        name: Name::new("mover").unwrap(),
+        class: "block".into(),
+        size: [0.5, 0.5, 1.0],
+        size_reason: None,
+        at: [0.0, 0.0, 0.5],
+        yaw: 0.0,
+        pitch: 0.0,
+        roll: 0.0,
+        look: Name::new("g").unwrap(),
+        seen: Default::default(),
+        casts: true,
+        hidden: false,
+        keys: vec![
+            rendom_scene::ObjectKey {
+                at: When::tick(Tick::from_seconds(0.0)),
+                ease: Ease::Line,
+                corner: false,
+                pos: Some([-2.0, 0.0, 0.5]),
+                yaw: Some(0.0),
+                pitch: None,
+                roll: None,
+                scale: Some([1.0, 1.0, 1.0]),
+            },
+            rendom_scene::ObjectKey {
+                at: When::tick(Tick::from_seconds(1.0)),
+                ease: Ease::Line,
+                corner: false,
+                pos: Some([0.0, 1.5, 1.0]),
+                yaw: Some(45.0),
+                pitch: Some(15.0),
+                roll: None,
+                scale: Some([1.2, 1.2, 1.2]),
+            },
+            rendom_scene::ObjectKey {
+                at: When::tick(Tick::from_seconds(2.0)),
+                ease: Ease::Line,
+                corner: false,
+                pos: Some([2.0, 0.0, 0.5]),
+                yaw: Some(90.0),
+                pitch: Some(0.0),
+                roll: None,
+                scale: Some([1.0, 1.0, 1.0]),
+            },
+        ],
+        build: Default::default(),
+    });
+    let obj = &animated.objects[1];
+    let p_mid = rendom_scene::object_pose_at(obj, &strikes, Tick::from_seconds(0.5))
+        .unwrap()
+        .unwrap();
+    assert!(
+        p_mid.pos[1] > 0.85 && p_mid.pos[1] < 1.5,
+        "object spline should arch smoothly above straight chord (0.75) without overshoot, got {}",
+        p_mid.pos[1]
+    );
+    let st = rendom_scene::state_at(&animated, &strikes, Tick::from_seconds(1.0)).unwrap();
+    let box_at_1 = st.object("mover").unwrap().space().unwrap();
+    assert!((box_at_1.middle[1] - 1.5).abs() < 1e-4);
+    assert!((box_at_1.size[2] - 1.2).abs() < 1e-4);
 }

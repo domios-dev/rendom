@@ -1,14 +1,16 @@
 use super::camera::{self, Motion};
 use super::control::ObjectEditRequest;
 use super::gizmo::{Drag as GizmoDrag, Event as GizmoEvent, Gizmo, Handle, Mode};
-use super::path::{CameraPath, KeyPart, focal_mm, vfov_from_mm};
+use super::path::{CameraPath, KeyPart, ObjectPath, focal_mm, vfov_from_mm};
 use super::range::Range;
 use super::timeline::{
-    Choice, DirtyBar, Inspector, InspectorAction, KeyInspector, KeyInspectorAction, Layout, Menu,
-    MorePage, RowMetrics, Transport,
+    Choice, DirtyBar, Inspector, InspectorAction, KeyInspector, KeyInspectorAction, KeyMenuAction,
+    Layout, Menu, MorePage, RowMetrics, Transport,
 };
+use super::track::{BoxSelect, KeyTrack, KeyTrackData, StretchState, TrackHit, TrackTarget};
 use super::{PlayClock, ShotSpan};
 use minifb::{CursorStyle, Key, KeyRepeat, MouseButton, MouseMode, Window};
+use rendom_core::{FilmTime, TICKS_PER_SECOND};
 use rendom_gpu::Viewport;
 use std::time::{Duration, Instant};
 
@@ -36,6 +38,19 @@ pub(super) struct Input {
     path_visible: bool,
     key_part: KeyPart,
     hovered_path_key: Option<usize>,
+    auto_key: bool,
+    inspector_expanded: bool,
+    track_focus: bool,
+    selected_track_keys: Vec<usize>,
+    selected_object_key: Option<usize>,
+    hovered_object_key: Option<usize>,
+    track_box: Option<BoxSelect>,
+    track_key_drag: Option<TrackKeyDrag>,
+    track_stretch: Option<StretchState>,
+    track_snap_x: Option<i32>,
+    track_drag_status: Option<String>,
+    last_track_click: Option<(usize, Instant)>,
+    track_pressed: bool,
     lens_drag: Option<LensDrag>,
     repeat_at: Option<Instant>,
     row_stage: Option<u8>,
@@ -87,6 +102,24 @@ struct LensDrag {
     aspect: f32,
 }
 
+#[derive(Clone)]
+struct TrackKeyDrag {
+    indices: Vec<usize>,
+    anchor_tick: i64,
+    delta_ticks: i64,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum TrackAction {
+    MoveKeys { indices: Vec<usize>, delta_ticks: i64 },
+    CopyKeys(Vec<usize>),
+    DeleteKeys(Vec<usize>),
+    StretchKeys { from: usize, to: usize, factor: f64 },
+    ToggleCorner(usize),
+    CycleEase(usize),
+    JumpToKey(usize),
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum LensEvent {
     Preview(f64),
@@ -106,6 +139,7 @@ pub(super) struct Change {
     pub select_key: Option<Option<usize>>,
     pub edit: Option<super::edit::Action>,
     pub object_edit: Option<ObjectEditRequest>,
+    pub track_action: Option<TrackAction>,
     pub gizmo: Option<GizmoEvent>,
     pub lens_edit: Option<LensEvent>,
     pub key_toggle_corner: bool,
@@ -136,6 +170,19 @@ impl Input {
             path_visible: false,
             key_part: KeyPart::Pos,
             hovered_path_key: None,
+            auto_key: false,
+            inspector_expanded: false,
+            track_focus: false,
+            selected_track_keys: Vec::new(),
+            selected_object_key: None,
+            hovered_object_key: None,
+            track_box: None,
+            track_key_drag: None,
+            track_stretch: None,
+            track_snap_x: None,
+            track_drag_status: None,
+            last_track_click: None,
+            track_pressed: false,
             lens_drag: None,
             repeat_at: None,
             row_stage: None,
@@ -289,6 +336,70 @@ impl Input {
         self.hovered_path_key
     }
 
+    pub fn auto_key(&self) -> bool {
+        self.auto_key
+    }
+
+    pub fn set_auto_key(&mut self, on: bool) {
+        self.auto_key = on;
+    }
+
+    pub fn inspector_expanded(&self) -> bool {
+        self.inspector_expanded
+    }
+
+    pub fn set_inspector_expanded(&mut self, expanded: bool) {
+        self.inspector_expanded = expanded;
+    }
+
+    pub fn selected_track_keys(&self) -> &[usize] {
+        &self.selected_track_keys
+    }
+
+    pub fn set_selected_track_keys(&mut self, keys: Vec<usize>) {
+        self.selected_track_keys = keys;
+    }
+
+    pub fn selected_object_key(&self) -> Option<usize> {
+        self.selected_object_key
+    }
+
+    pub fn set_selected_object_key(&mut self, idx: Option<usize>) {
+        self.selected_object_key = idx;
+    }
+
+    pub fn hovered_object_key(&self) -> Option<usize> {
+        self.hovered_object_key
+    }
+
+    pub fn track_box(&self) -> Option<BoxSelect> {
+        self.track_box
+    }
+
+    pub fn track_stretch(&self) -> Option<&StretchState> {
+        self.track_stretch.as_ref()
+    }
+
+    pub fn track_snap_x(&self) -> Option<i32> {
+        self.track_snap_x
+    }
+
+    pub fn track_drag_status(&self) -> Option<&str> {
+        self.track_drag_status.as_deref()
+    }
+
+    pub fn track_pressed(&self) -> bool {
+        self.track_pressed
+    }
+
+    pub fn track_busy(&self) -> bool {
+        self.auto_key
+            || self.track_box.is_some()
+            || self.track_key_drag.is_some()
+            || self.track_stretch.is_some()
+            || self.menu == Some(Menu::KeyMore)
+    }
+
     pub fn layout(&self) -> Option<Layout> {
         self.last_layout
     }
@@ -342,10 +453,13 @@ impl Input {
         gizmo: Option<&Gizmo>,
         inspector: Option<Inspector>,
         camera_path: Option<&CameraPath>,
+        object_path: Option<&ObjectPath>,
+        key_track: Option<(&KeyTrack, &KeyTrackData)>,
         key_inspector: Option<KeyInspector>,
         dirty_bar: Option<DirtyBar>,
         selected_key_vfov: Option<f32>,
         row_metrics: RowMetrics,
+        time: &FilmTime,
         free: bool,
         now: Instant,
     ) -> Change {
@@ -364,6 +478,7 @@ impl Input {
             select_key: None,
             edit: None,
             object_edit: None,
+            track_action: None,
             gizmo: None,
             lens_edit: None,
             key_toggle_corner: false,
@@ -396,11 +511,21 @@ impl Input {
             change.edit = Some(super::edit::Action::Save);
         }
         if once(Key::C) {
-            change.camera = Some(if ctrl {
-                CameraAction::Copy
+            if ctrl && self.track_focus && key_track.is_some() && !self.selected_track_keys.is_empty()
+            {
+                change.track_action =
+                    Some(TrackAction::CopyKeys(self.selected_track_keys.clone()));
             } else {
-                CameraAction::Toggle
-            });
+                change.camera = Some(if ctrl {
+                    CameraAction::Copy
+                } else {
+                    CameraAction::Toggle
+                });
+            }
+        }
+        if !ctrl && !alt && once(Key::K) {
+            self.auto_key = !self.auto_key;
+            change.redraw = true;
         }
         if !ctrl && !alt && once(Key::P) {
             self.set_path_visible(!self.path_visible);
@@ -410,7 +535,18 @@ impl Input {
             change.redraw = true;
         }
         if once(Key::Escape) {
-            if self.menu.take().is_none() {
+            let cancelled_track = self.track_box.take().is_some()
+                || self.track_key_drag.take().is_some()
+                || self.track_stretch.take().is_some();
+            if cancelled_track {
+                self.track_snap_x = None;
+                self.track_drag_status = None;
+                native::capture(window, false);
+                change.redraw = true;
+            } else if self.inspector_expanded {
+                self.inspector_expanded = false;
+                change.redraw = true;
+            } else if self.menu.take().is_none() {
                 if self.fullscreen() {
                     self.full(window, false);
                 } else if free {
@@ -427,9 +563,13 @@ impl Input {
             change.object_edit = Some(ObjectEditRequest::Hide);
         } else if alt && !ctrl && once(Key::H) {
             change.object_edit = Some(ObjectEditRequest::UnhideAll);
-        } else if !ctrl && !alt && (once(Key::Delete) || once(Key::Backspace)) && inspector.is_some()
-        {
-            change.object_edit = Some(ObjectEditRequest::Delete);
+        } else if !ctrl && !alt && (once(Key::Delete) || once(Key::Backspace)) {
+            if self.track_focus && key_track.is_some() && !self.selected_track_keys.is_empty() {
+                change.track_action =
+                    Some(TrackAction::DeleteKeys(self.selected_track_keys.clone()));
+            } else if inspector.is_some() {
+                change.object_edit = Some(ObjectEditRequest::Delete);
+            }
         }
         if !shift && !alt && !ctrl && once(Key::H) {
             self.hidden = !self.hidden;
@@ -747,26 +887,53 @@ impl Input {
         };
         change.redraw |= hovered_key != self.hovered_path_key;
         self.hovered_path_key = hovered_key;
+        let hovered_obj_key = mouse.and_then(|(x, y)| object_path.and_then(|p| p.hit([x, y])));
+        change.redraw |= hovered_obj_key != self.hovered_object_key;
+        self.hovered_object_key = hovered_obj_key;
+        let track_hit_hover = mouse.and_then(|(x, y)| {
+            visible
+                .then_some(())
+                .and_then(|()| key_track.and_then(|(t, _)| t.hit(x, y)))
+        });
         let over_lens = self.lens_drag.is_some()
             || mouse.is_some_and(|(x, y)| key_inspector.is_some_and(|panel| panel.over_lens(x, y)));
-        window.set_cursor_style(if ruler || over_lens {
-            CursorStyle::ResizeLeftRight
-        } else if self.panning {
-            CursorStyle::ClosedHand
-        } else if self.gizmo_drag.is_some() {
-            CursorStyle::ClosedHand
-        } else if hover.is_some()
-            || hovered_key.is_some()
-            || mouse.is_some_and(|(x, y)| {
-                gizmo.is_some_and(|item| item.hit([x, y]).is_some())
-                    || inspector.is_some_and(|panel| panel.hit(x, y).is_some())
-                    || key_inspector.is_some_and(|panel| panel.hit(x, y).is_some())
-            })
-        {
-            CursorStyle::OpenHand
-        } else {
-            CursorStyle::Arrow
-        });
+        window.set_cursor_style(
+            if ruler
+                || over_lens
+                || self.track_stretch.is_some()
+                || self.track_key_drag.is_some()
+                || matches!(
+                    track_hit_hover,
+                    Some(TrackHit::StretchLeft | TrackHit::StretchRight)
+                )
+            {
+                CursorStyle::ResizeLeftRight
+            } else if self.panning || self.gizmo_drag.is_some() {
+                CursorStyle::ClosedHand
+            } else if hover.is_some()
+                || hovered_key.is_some()
+                || hovered_obj_key.is_some()
+                || matches!(
+                    track_hit_hover,
+                    Some(
+                        TrackHit::AutoKey
+                            | TrackHit::Key(_)
+                            | TrackHit::Copy
+                            | TrackHit::Delete
+                            | TrackHit::More
+                    )
+                )
+                || mouse.is_some_and(|(x, y)| {
+                    gizmo.is_some_and(|item| item.hit([x, y]).is_some())
+                        || inspector.is_some_and(|panel| panel.hit(x, y).is_some())
+                        || key_inspector.is_some_and(|panel| panel.hit(x, y).is_some())
+                })
+            {
+                CursorStyle::OpenHand
+            } else {
+                CursorStyle::Arrow
+            },
+        );
         change.redraw |= hover != self.hovered;
         if clock.has_loop()
             && mouse != self.mouse
@@ -814,6 +981,106 @@ impl Input {
                 native::capture(window, false);
             }
         }
+        if let Some(drag) = &mut self.track_key_drag {
+            change.redraw |= mouse != self.mouse;
+            if let Some(((mx, _), layout)) = mouse.zip(layout) {
+                let frac = layout.fraction_at(mx);
+                let frame_f = range.at(frac);
+                let raw_tick = (frame_f * TICKS_PER_SECOND as f64 / span.fps.max(1.0)).round() as i64;
+                let mut target_tick = raw_tick;
+                let mut snap_x = None;
+                if !alt {
+                    let catch_px = 4.0 * scale;
+                    let rl = layout.left as f32;
+                    let rr = layout.right as f32;
+                    let x_of = |f: f64| rl + (rr - rl) * range.fraction(f) as f32;
+                    let mut best_dist = f32::MAX;
+                    for (_, sf) in &span.strikes {
+                        let sx = x_of(f64::from(*sf));
+                        let d = (mx - sx).abs();
+                        if d <= catch_px && d < best_dist {
+                            best_dist = d;
+                            target_tick = time.rate.frame_to_tick(i64::from(*sf)).0;
+                            snap_x = Some(sx.round() as i32);
+                        }
+                    }
+                    if snap_x.is_none() {
+                        let nf = frame_f.round().max(0.0) as i64;
+                        let fx = x_of(nf as f64);
+                        if (mx - fx).abs() <= catch_px * 2.0 {
+                            target_tick = time.rate.frame_to_tick(nf).0;
+                            snap_x = Some(fx.round() as i32);
+                        }
+                    }
+                }
+                drag.delta_ticks = target_tick - drag.anchor_tick;
+                self.track_snap_x = snap_x;
+                let secs = target_tick as f64 / TICKS_PER_SECOND as f64;
+                let fnum = time.rate.tick_to_frame(rendom_core::Tick(target_tick)).max(0);
+                self.track_drag_status = Some(if alt {
+                    format!("{secs:.6} s · F {fnum:05} · Alt free")
+                } else {
+                    format!("F {fnum:05} · {secs:.3} s")
+                });
+            }
+            if !down {
+                let finished = self.track_key_drag.take().expect("track drag");
+                self.track_snap_x = None;
+                self.track_drag_status = None;
+                native::capture(window, false);
+                if finished.delta_ticks != 0 {
+                    change.track_action = Some(TrackAction::MoveKeys {
+                        indices: finished.indices,
+                        delta_ticks: finished.delta_ticks,
+                    });
+                }
+            }
+        }
+        if let Some(bx) = &mut self.track_box {
+            change.redraw |= mouse != self.mouse;
+            if let Some((mx, my)) = mouse {
+                bx.end = [mx, my];
+                if let Some((track, _)) = key_track {
+                    self.selected_track_keys = track.keys_in_box(*bx);
+                }
+            }
+            if !down {
+                if let Some((track, _)) = key_track
+                    && let Some(finished) = self.track_box.take()
+                {
+                    self.selected_track_keys = track.keys_in_box(finished);
+                } else {
+                    self.track_box = None;
+                }
+                native::capture(window, false);
+                change.redraw = true;
+            }
+        }
+        if let Some(st) = &mut self.track_stretch {
+            change.redraw |= mouse != self.mouse;
+            if let Some(((mx, _), layout)) = mouse.zip(layout) {
+                let frame_f = range.at(layout.fraction_at(mx));
+                let cur_tick = (frame_f * TICKS_PER_SECOND as f64 / span.fps.max(1.0)).round() as i64;
+                let span_now = if st.dragging_right {
+                    (cur_tick - st.anchor_tick).max(1)
+                } else {
+                    (st.anchor_tick - cur_tick).max(1)
+                };
+                st.factor = (span_now as f64 / st.start_span.max(1) as f64).clamp(0.1, 10.0);
+            }
+            if !down {
+                let finished = self.track_stretch.take().expect("track stretch");
+                native::capture(window, false);
+                if (finished.factor - 1.0).abs() > 0.005 {
+                    change.track_action = Some(TrackAction::StretchKeys {
+                        from: finished.from_idx,
+                        to: finished.to_idx,
+                        factor: finished.factor,
+                    });
+                }
+                change.redraw = true;
+            }
+        }
         if let Some((x, y)) = mouse {
             if down && !self.mouse_down && !orbiting {
                 let click = layout
@@ -823,6 +1090,41 @@ impl Input {
                 change.redraw = true;
                 change.cancel_clean = true;
                 match click {
+                    Some(Choice::KeyMenu(act)) => {
+                        self.menu = None;
+                        self.menu_scroll = 0;
+                        let sel = self.selected_track_keys.clone();
+                        let first = sel.first().copied();
+                        let key_count = key_track.map_or(0, |(_, d)| d.keys.len());
+                        change.track_action = match act {
+                            KeyMenuAction::Copy => {
+                                (!sel.is_empty()).then_some(TrackAction::CopyKeys(sel))
+                            }
+                            KeyMenuAction::Delete => {
+                                (!sel.is_empty()).then_some(TrackAction::DeleteKeys(sel))
+                            }
+                            KeyMenuAction::ToggleCorner => first.map(TrackAction::ToggleCorner),
+                            KeyMenuAction::CycleEase => first.map(TrackAction::CycleEase),
+                            KeyMenuAction::StretchUp | KeyMenuAction::StretchDown => {
+                                let factor = if act == KeyMenuAction::StretchUp {
+                                    1.25
+                                } else {
+                                    0.75
+                                };
+                                let (from, to) = if sel.len() >= 2 {
+                                    (
+                                        *sel.iter().min().unwrap_or(&0),
+                                        *sel.iter().max().unwrap_or(&0),
+                                    )
+                                } else if key_count >= 2 {
+                                    (0, key_count - 1)
+                                } else {
+                                    (0, 0)
+                                };
+                                (to > from).then_some(TrackAction::StretchKeys { from, to, factor })
+                            }
+                        };
+                    }
                     Some(Choice::Transport(button)) => {
                         transport = Some(button);
                         self.menu = None;
@@ -877,7 +1179,112 @@ impl Input {
                         self.menu_scroll = 0;
                         change.selection = Some(selection);
                     }
+                    None if visible
+                        && key_track.is_some_and(|(track, _)| track.contains(x, y)) =>
+                    {
+                        let (track, data) = key_track.expect("key track");
+                        self.track_focus = true;
+                        self.track_pressed = true;
+                        match track.hit(x, y) {
+                            Some(TrackHit::AutoKey) => {
+                                self.auto_key = !self.auto_key;
+                                change.redraw = true;
+                            }
+                            Some(TrackHit::Copy) => {
+                                if !self.selected_track_keys.is_empty() {
+                                    change.track_action = Some(TrackAction::CopyKeys(
+                                        self.selected_track_keys.clone(),
+                                    ));
+                                }
+                            }
+                            Some(TrackHit::Delete) => {
+                                if !self.selected_track_keys.is_empty() {
+                                    change.track_action = Some(TrackAction::DeleteKeys(
+                                        self.selected_track_keys.clone(),
+                                    ));
+                                }
+                            }
+                            Some(TrackHit::More) => {
+                                self.menu = if self.menu == Some(Menu::KeyMore) {
+                                    None
+                                } else {
+                                    Some(Menu::KeyMore)
+                                };
+                                self.menu_scroll = 0;
+                            }
+                            Some(TrackHit::Key(idx)) => {
+                                let is_double =
+                                    self.last_track_click.take().is_some_and(|(prev, at)| {
+                                        prev == idx && now - at <= Duration::from_millis(400)
+                                    });
+                                if is_double {
+                                    change.track_action = Some(TrackAction::JumpToKey(idx));
+                                } else {
+                                    self.last_track_click = Some((idx, now));
+                                    if shift {
+                                        if let Some(pos) =
+                                            self.selected_track_keys.iter().position(|&k| k == idx)
+                                        {
+                                            self.selected_track_keys.remove(pos);
+                                        } else {
+                                            self.selected_track_keys.push(idx);
+                                            self.selected_track_keys.sort_unstable();
+                                        }
+                                    } else if !self.selected_track_keys.contains(&idx) {
+                                        self.selected_track_keys = vec![idx];
+                                    }
+                                    if data.target == TrackTarget::Object {
+                                        self.selected_object_key = Some(idx);
+                                    }
+                                    if let Some(k) = data.keys.get(idx) {
+                                        self.track_key_drag = Some(TrackKeyDrag {
+                                            indices: self.selected_track_keys.clone(),
+                                            anchor_tick: k.tick.0,
+                                            delta_ticks: 0,
+                                        });
+                                        native::capture(window, true);
+                                    }
+                                }
+                                change.redraw = true;
+                            }
+                            Some(TrackHit::StretchLeft | TrackHit::StretchRight) => {
+                                let dragging_right =
+                                    track.hit(x, y) == Some(TrackHit::StretchRight);
+                                if self.selected_track_keys.len() >= 2 {
+                                    let from_idx = *self.selected_track_keys.iter().min().unwrap();
+                                    let to_idx = *self.selected_track_keys.iter().max().unwrap();
+                                    if let (Some(k0), Some(k1)) =
+                                        (data.keys.get(from_idx), data.keys.get(to_idx))
+                                        && k1.tick.0 > k0.tick.0
+                                    {
+                                        self.track_stretch = Some(StretchState {
+                                            from_idx,
+                                            to_idx,
+                                            dragging_right,
+                                            anchor_tick: if dragging_right {
+                                                k0.tick.0
+                                            } else {
+                                                k1.tick.0
+                                            },
+                                            start_span: k1.tick.0 - k0.tick.0,
+                                            factor: 1.0,
+                                        });
+                                        native::capture(window, true);
+                                    }
+                                }
+                            }
+                            Some(TrackHit::Rail) => {
+                                self.track_box = Some(BoxSelect {
+                                    start: [x, y],
+                                    end: [x, y],
+                                });
+                                native::capture(window, true);
+                            }
+                            None => (),
+                        }
+                    }
                     None if layout.is_some_and(|layout| layout.over_navigator(x, y)) => {
+                        self.track_focus = false;
                         let layout = layout.expect("navigator layout");
                         let range = self.visible_range(span);
                         if self.last_navigation_click.take().is_some_and(|(last, at)| {
@@ -940,31 +1347,54 @@ impl Input {
                         }
                     }
                     None if inspector.is_some_and(|panel| panel.contains(x, y)) => {
+                        self.track_focus = false;
                         match inspector.and_then(|panel| panel.hit(x, y)) {
+                            Some(InspectorAction::ToggleAutoKey) => {
+                                self.auto_key = !self.auto_key;
+                                change.redraw = true;
+                            }
+                            Some(InspectorAction::ToggleExpand) => {
+                                self.inspector_expanded = !self.inspector_expanded;
+                                change.redraw = true;
+                            }
                             Some(InspectorAction::Mode(mode)) => {
                                 self.set_gizmo_mode(mode);
+                                self.inspector_expanded = false;
                                 change.redraw = true;
                             }
                             Some(InspectorAction::Drop) => {
+                                self.inspector_expanded = false;
                                 change.object_edit = Some(ObjectEditRequest::Drop);
                             }
                             Some(InspectorAction::Copy) => {
+                                self.inspector_expanded = false;
                                 change.object_edit = Some(ObjectEditRequest::Duplicate(None));
                             }
                             Some(InspectorAction::Hide) => {
+                                self.inspector_expanded = false;
                                 change.object_edit = Some(ObjectEditRequest::Hide);
                             }
                             Some(InspectorAction::Delete) => {
+                                self.inspector_expanded = false;
                                 change.object_edit = Some(ObjectEditRequest::Delete);
                             }
-                            Some(InspectorAction::Edit(action)) => change.edit = Some(action),
+                            Some(InspectorAction::Edit(action)) => {
+                                self.inspector_expanded = false;
+                                change.edit = Some(action);
+                            }
                             None => (),
                         }
                     }
                     None if dirty_bar.is_some_and(|panel| panel.contains(x, y)) => {
+                        self.inspector_expanded = false;
                         if let Some(action) = dirty_bar.and_then(|panel| panel.hit(x, y)) {
                             change.edit = Some(action);
                         }
+                    }
+                    None if self.inspector_expanded => {
+                        // Clicking outside the explicitly expanded transient Inspector closes it cleanly.
+                        self.inspector_expanded = false;
+                        change.redraw = true;
                     }
                     None if !self.pixels
                         && gizmo.is_some_and(|item| item.hit([x, y]).is_some()) =>
@@ -980,17 +1410,31 @@ impl Input {
                         native::capture(window, true);
                     }
                     None if !self.pixels
+                        && object_path.is_some_and(|p| p.hit([x, y]).is_some()) =>
+                    {
+                        self.track_focus = false;
+                        let key_index = object_path.and_then(|p| p.hit([x, y]));
+                        self.selected_object_key = key_index;
+                        if let Some(idx) = key_index {
+                            self.selected_track_keys = vec![idx];
+                        }
+                        change.redraw = true;
+                    }
+                    None if !self.pixels
                         && self.path_visible
                         && camera_path.is_some_and(|p| p.hit([x, y]).is_some()) =>
                     {
+                        self.track_focus = false;
                         let key_index = camera_path.and_then(|p| p.hit([x, y]));
                         change.select_key = Some(key_index);
                     }
                     None if self.pixels && y < size.1.saturating_sub(reserve) as f32 => {
+                        self.track_focus = false;
                         self.panning = true;
                         native::capture(window, true);
                     }
                     None => {
+                        self.track_focus = false;
                         let point = picture_point((x, y));
                         if over_picture && point.iter().all(|side| (0.0..1.0).contains(side)) {
                             change.pick = Some(point);
@@ -1125,6 +1569,7 @@ impl Input {
             self.panning = false;
             self.repeat_at = None;
             self.pressed = None;
+            self.track_pressed = false;
             change.redraw = true;
         }
 

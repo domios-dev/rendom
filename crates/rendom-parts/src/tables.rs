@@ -726,6 +726,7 @@ impl Plan {
                 seen: object.seen,
                 casts: object.casts,
                 hidden: false,
+                keys: Vec::new(),
                 build: object.build,
             });
         }

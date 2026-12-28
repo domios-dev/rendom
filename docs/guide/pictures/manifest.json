@@ -95,6 +95,12 @@
     "height": 320,
     "width": 540
   },
+  "keys": {
+    "bytes": 44740,
+    "example_sha256": "0e67b4aff91567bc45d662b55244eb4e370ac0d7d8274305108a708044cccd50",
+    "height": 192,
+    "width": 459
+  },
   "letters": {
     "bytes": 54273,
     "example_sha256": "769f1463e9001419f76a52ffd11af7acd50efb020b1f5f171b3d21da02612e60",
