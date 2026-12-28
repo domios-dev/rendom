@@ -273,6 +273,7 @@ fn parts<'a>(
         distance,
         light,
         air,
+        fog_ground: _,
         picture,
         picture_values,
         picture_spared,
@@ -335,7 +336,13 @@ fn parts<'a>(
         matches!(&object.build, Build::Points { .. })
             && table.as_ref().is_some_and(|(table, graph)| table.rows() > 0 && inherits_air(table, graph))
     }));
-    let wind = wind.map(|wind| json(wind));
+    let ground = scene.film.fog_ground.as_ref()
+        .and_then(|name| scene.objects.iter().find(|object| object.name == *name))
+        .map(json);
+    let wind = wind.map(|wind| {
+        let wakes = rendom_scene::wake_objects(scene).collect::<Vec<_>>();
+        if wakes.is_empty() { json(wind) } else { json(&(wind, wakes)) }
+    });
     Ok(Parts {
         common: Digest::of_parts([
             (
@@ -349,7 +356,8 @@ fn parts<'a>(
                 "unlit",
                 &[u8::from(tables.iter().any(|(object, _)| !object.casts))],
             ),
-        ].into_iter().chain(wind.as_deref().map(|wind| ("point and fog wind", wind)))),
+        ].into_iter().chain(wind.as_deref().map(|wind| ("point and fog wind", wind)))
+            .chain(ground.as_deref().map(|ground| ("fog ground", ground)))),
         all: Digest::of(&json(&(
             looks,
             tables

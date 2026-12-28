@@ -12,6 +12,7 @@ bytemuck = { version = "1", features = ["derive"] }
 rendom-core = { path = "../rendom-core" }
 rendom-gpu = { path = "../rendom-gpu" }
 rendom-graph = { path = "../rendom-graph" }
+rendom-mesh = { path = "../rendom-mesh" }
 rendom-motion = { path = "../rendom-motion", features = ["gpu"] }
 rendom-scene = { path = "../rendom-scene" }
 rendom-shader = { path = "../rendom-shader" }

@@ -4,6 +4,7 @@ use crate::SLANG_FOLDER;
 use crate::clusters::{Cluster, clusters};
 use crate::kinds::{self, Block, LookStage, Own};
 use crate::screen::{Pictures, Screen, screens};
+use crate::ground::ground_of;
 use bytemuck::{NoUninit, Pod, Zeroable};
 use rendom_core::math::{Turn, Vec3, add, dot, mix, rotate};
 use rendom_core::{
@@ -828,10 +829,21 @@ pub struct Look<'a> {
     meshes: MeshSkins,
 }
 
+pub(crate) fn is_fog(kind: &str) -> bool {
+    matches!(kind, "air.fog" | "air.cold_fog")
+}
+
+pub fn uses_fog_grid(scene: &Scene) -> bool {
+    inherits_fog_wind(scene) || (scene.film.fog_ground.is_some() && scene.looks.values().any(|look| is_fog(look.kind.as_str())))
+        || scene.looks.values().rev()
+        .find(|look| is_fog(look.kind.as_str()))
+        .is_some_and(|look| look.kind.as_str() == "air.cold_fog")
+}
+
 /// May things throw shafts through the fog in this film? The scene says so, not the moment, so that all samples of a
 /// frame agree.
 fn has_shafts(scene: &Scene) -> bool {
-    let fog = scene.looks.iter().find(|l| l.1.kind.as_str() == "air.fog");
+    let fog = scene.looks.iter().find(|l| is_fog(l.1.kind.as_str()));
     fog.is_some_and(|(name, look)| {
         let value = look.values.iter().find(|v| v.0.as_str() == "shafts");
         let track = format!("{name}.shafts");
@@ -843,7 +855,7 @@ fn has_shafts(scene: &Scene) -> bool {
 /// An explicit fog drift or direction is an override of the scene field.
 pub fn inherits_fog_wind(scene: &Scene) -> bool {
     scene.wind.is_some() && scene.looks.iter().rev()
-        .find(|(_, look)| look.kind.as_str() == "air.fog")
+        .find(|(_, look)| is_fog(look.kind.as_str()))
         .is_some_and(|(name, look)| {
             let speed = format!("{name}.drift");
             let way = format!("{name}.drift_way");
@@ -1014,7 +1026,7 @@ impl<'a> Look<'a> {
             s
         });
         let copy_bits = film.scene.copy_bits();
-        let inherit_fog = inherits_fog_wind(film.scene);
+        let inherit_fog = uses_fog_grid(film.scene);
         let source = |file: &str| {
             let mut s = template
                 .clone()
@@ -1132,9 +1144,18 @@ impl<'a> Look<'a> {
             i
         });
         let made = compile(&sources)?;
-        let fog_wind = fog_index.zip(film.scene.wind.as_ref())
-            .map(|(i, wind)| Ok::<_, Error>((FogAir::new(wind)?, made[i].clone())))
-            .transpose()?;
+        let fog_wind = if let Some(i) = fog_index {
+            use rendom_motion::wind::{Field, Settings};
+            let field = if inherits_fog_wind(film.scene) {
+                rendom_scene::wind_field(film.scene, film.strikes)?.expect("scene wind")
+            } else {
+                Field::new(Settings::default()).expect("still air")
+            };
+            let ground = ground_of(film.scene, film.folder)?;
+            Some((FogAir::with_field(field, ground), made[i].clone()))
+        } else {
+            None
+        };
         let surfaces = surfaces
             .into_iter()
             .enumerate()
@@ -1277,7 +1298,7 @@ impl<'a> Look<'a> {
         let Some((air, kernel)) = &self.fog_wind else { return Ok(None) };
         let blocks = self.blocks(state)?;
         let fog = blocks.iter().rev()
-            .find(|(name, _)| self.film.scene.looks[**name].kind.as_str() == "air.fog")
+            .find(|(name, _)| is_fog(self.film.scene.looks[**name].kind.as_str()))
             .expect("scene fog wind requires an air.fog look").1.own.fog;
         Ok(Some(air.record(g, kernel, tick, state.camera.target, fog.floor, fog.height, fog.patch_size)))
     }
@@ -1331,7 +1352,7 @@ impl<'a> Look<'a> {
                 "light.rim" => set.rim = own.rim,
                 "light.sky" => set.sky = own.sky,
                 "light.moon" => set.moon = own.moon,
-                "air.fog" => set.fog = own.fog,
+                "air.fog" | "air.cold_fog" => set.fog = own.fog,
                 "light.spot" => {
                     spots.push(own.spot);
                     lights += 1;
@@ -2241,7 +2262,7 @@ impl<'a> Look<'a> {
     /// How strong the shafts are at this moment.
     fn shafts_at(&self, state: &FrameState) -> Result<f32, Error> {
         let looks = &self.film.scene.looks;
-        let fog = looks.iter().find(|l| l.1.kind.as_str() == "air.fog");
+        let fog = looks.iter().find(|l| is_fog(l.1.kind.as_str()));
         let block = fog.map(|(name, look)| kinds::block(name, look, &state.values));
         Ok(block.transpose()?.map_or(0.0, |b| b.own.fog.shafts))
     }
