@@ -15,11 +15,15 @@ mod mixed;
 mod paint;
 mod part_conflicts;
 mod parts;
+mod parts_ball;
+mod parts_flute;
+mod parts_leaf;
 mod planar;
 mod quality;
 mod regional;
 mod regions;
 mod relax;
+mod relief;
 mod repair;
 mod round;
 mod round_preview;
@@ -37,13 +41,14 @@ pub use body::{
     render_silhouettes_sheet, render_wire_bend_sheet, rig_external_mesh, write_body_spec,
     write_skinned_glb,
 };
-pub use check::{Check, HardEdges, RazorPlace, check, hard_edges};
+pub use check::{Check, HardEdges, OpenedEdges, RazorPlace, check, check_opened_edges, hard_edges};
 pub use deviation::{ErrorPicture, ErrorRegion, error_picture};
 pub use even::{Even, EvenOptions, Project, even};
 pub use formula::{Formula, FormulaMaps, VectorSampler, formula_maps, project_formula};
 pub use from_views::{
     BodyJoint, BodySpec, BodyVolume, CleanHeavyReport, FromViewsMethod, FromViewsOptions,
-    FromViewsReport, clean_heavy, fit_skeleton_to_views, from_views_hull, from_views_skeleton,
+    FromViewsReport, clean_heavy, clean_heavy_refined, fit_skeleton_to_views, from_views_hull,
+    from_views_skeleton,
 };
 pub use glb::write;
 pub use light::{Light, Limit, auto_light, light};
@@ -52,8 +57,17 @@ pub use mixed::{Mixed, mixed};
 pub use paint::{Painted, paint_atlas, paint_views, views};
 pub use part_conflicts::{FaceFight, FightKind, face_fights};
 pub use parts::{
-    Axis, BuiltPart, FittedPart, ModelSpec, PartSpec, PartsReport, Placement, Primitive, Relation,
-    Repeat, Wear, build_parts, fit_part_mesh, parts_slang, read_parts_spec, write_parts_spec,
+    Axis, BuiltPart, FittedPart, ModelMaterialSpec, ModelSpec, PartSpec, PartsReport, Placement,
+    Primitive, Relation, Repeat, Wear, build_parts, fit_part_mesh, parts_slang, read_parts_spec,
+    write_parts_spec,
+};
+pub use parts_ball::{BallParams, BallPolyhedron, bake_ball_leather_maps};
+pub use parts_flute::FlutedShaftParams;
+pub use parts_leaf::{LeafParams, VoluteParams};
+pub use relief::{
+    HeightImage, NormalImage, ReliefApplyOptions, ReliefCompressOptions, ReliefModelInput,
+    ReliefReport, ReliefSurface, apply_relief_to_mesh, bake_relief_maps, bake_relief_maps_at,
+    build_relief_mesh, compress_bas_relief, models_to_relief_height, normal_map_to_height,
 };
 pub use planar::{Planar, planar};
 pub use quality::{TriangleQuality, triangle_quality};
@@ -68,8 +82,9 @@ pub use round_preview::{
 };
 pub use view::{Silhouette, compare};
 pub use view_maps::{
-    ViewMapsOptions, ViewMapsReport, extract_hf_detail, project_views_to_maps, raking_light_sheet,
-    render_views,
+    DetailViewInput, ViewMapsOptions, ViewMapsReport, extract_hf_detail, project_views_to_maps,
+    project_views_to_maps_with_details, raking_light_sheet, read_views_manifest, render_views,
+    render_views_in_box,
 };
 pub use views_in::{
     CalibratedView, Consistency, OutlineAgreement, RgbaImage, VIEWS_IN_SCHEMA, ViewsInManifest,

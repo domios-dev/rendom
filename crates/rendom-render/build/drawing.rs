@@ -31,7 +31,8 @@ pub const DRAWING: [&str; 20] = [
 
 /// A change in one of these costs nobody a film; with the reason.
 #[allow(dead_code)] // for the test
-pub const NOT_DRAWING: [(&str, &str); 9] = [
+pub const NOT_DRAWING: [(&str, &str); 10] = [
+    ("rendom-brush", "paints strokes, stamps and washes into files; their digests are in the identity"),
     ("rendom-check", "looks at finished frames"),
     ("rendom-cli", "commands and guide; a frame is drawn by rendom-render"),
     ("rendom-clock", "makes the times, and these are in the identity themselves"),

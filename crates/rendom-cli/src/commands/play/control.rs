@@ -64,6 +64,9 @@ pub(super) struct Request {
     pub edit: Option<EditAction>,
     pub object_edit: Option<ObjectEditRequest>,
     pub camera_key_edit: Option<CameraKeyEditRequest>,
+    pub reclaim: Option<Option<String>>,
+    pub dismiss_superseded: Option<Option<String>>,
+    pub apply_legacy: bool,
     pub tool: Option<EditMode>,
     pub copy_camera: bool,
     pub picture: Option<(std::path::PathBuf, bool)>,
@@ -634,6 +637,30 @@ impl Request {
                         request.edit = Some(edit_action(value)?);
                     }
                 }
+                "reclaim" => {
+                    request.reclaim = Some(if value.is_null() || value.as_bool() == Some(true) {
+                        None
+                    } else if let Some(field) = value.as_str().filter(|s| !s.is_empty()) {
+                        Some(field.to_owned())
+                    } else {
+                        return Err(usage("reclaim needs true, null, or a field name"));
+                    });
+                }
+                "dismiss_superseded" => {
+                    request.dismiss_superseded =
+                        Some(if value.is_null() || value.as_bool() == Some(true) {
+                            None
+                        } else if let Some(field) = value.as_str().filter(|s| !s.is_empty()) {
+                            Some(field.to_owned())
+                        } else {
+                            return Err(usage(
+                                "dismiss_superseded needs true, null, or a field name",
+                            ));
+                        });
+                }
+                "apply_legacy" => {
+                    request.apply_legacy = boolean()?;
+                }
                 "tool" => {
                     request.tool = Some(match text()?.as_str() {
                         "move" => EditMode::Move,
@@ -736,10 +763,34 @@ pub(super) fn plain(words: &[String]) -> Result<Value, Error> {
     let mut fields = serde_json::Map::new();
     let mut picture = serde_json::Map::new();
     let mut port = DEFAULT_PORT;
-    let mut args = words[1..].iter();
+    let mut args = words[1..].iter().peekable();
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--json" => continue,
+            "--apply-legacy" if verb == "show" => {
+                fields.insert("apply_legacy".into(), Value::Bool(true));
+                continue;
+            }
+            "--mine-again" | "--reclaim" if verb == "show" => {
+                let target = if args.peek().is_some_and(|next| !next.starts_with("--")) {
+                    Value::String(args.next().unwrap().clone())
+                } else {
+                    Value::Bool(true)
+                };
+                if fields.insert("reclaim".into(), target).is_some() {
+                    return Err(usage("--mine-again was given twice"));
+                }
+                continue;
+            }
+            "--dismiss-superseded" if verb == "show" => {
+                let target = if args.peek().is_some_and(|next| !next.starts_with("--")) {
+                    Value::String(args.next().unwrap().clone())
+                } else {
+                    Value::Bool(true)
+                };
+                fields.insert("dismiss_superseded".into(), target);
+                continue;
+            }
             "--key-set" if verb == "show" => {
                 if fields
                     .insert("key_edit".into(), Value::String("set".into()))
