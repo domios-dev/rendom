@@ -28,6 +28,12 @@ pub struct Check {
     pub hard_edges: HardEdges,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub face_fights: Vec<FaceFight>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub flat_fill_blocks: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Default)]
@@ -285,6 +291,7 @@ pub(crate) fn shape(mesh: &Mesh) -> Check {
         atlas_size: 0,
         hard_edges: HardEdges::default(),
         face_fights: Vec::new(),
+        flat_fill_blocks: 0,
     };
     for triangle in &mesh.triangles {
         let [a, b, c] = triangle.map(|i| mesh.corners[i as usize]);
@@ -416,6 +423,7 @@ pub fn check(mesh: &Mesh, atlas_size: u32) -> Check {
     report.atlas_size = atlas_size;
     report.hard_edges = hard_edges(mesh);
     report.face_fights = face_fights(mesh);
+    report.flat_fill_blocks = detect_flat_fill_blocks(mesh);
     let mut surface_area = 0.0;
     let mut uv_area = 0.0;
     let mut bounds = Vec::new();
@@ -474,4 +482,80 @@ fn overlap(a: [[f64; 2]; 3], b: [[f64; 2]; 3]) -> bool {
         })
     };
     !separated(a, b) && !separated(b, a)
+}
+
+/// Detect unintended flat-fill / background patches (32x32 opaque blocks with near-zero luminance
+/// variance) inside textured colour maps that otherwise contain real surface detail.
+pub fn detect_flat_fill_blocks(mesh: &Mesh) -> usize {
+    let mut bad = 0usize;
+    let mut seen = HashSet::new();
+    for mat in &mesh.materials {
+        let Some(paint) = mat.colour_picture else {
+            continue;
+        };
+        if !seen.insert(paint.picture) {
+            continue;
+        }
+        let Some(pic) = mesh.pictures.get(paint.picture as usize) else {
+            continue;
+        };
+        let [w, h] = pic.size;
+        if w < 64 || h < 64 || pic.pixels.len() < (w as usize) * (h as usize) * 4 {
+            continue;
+        }
+        let (w, h) = (w as usize, h as usize);
+        // Compute overall opaque luminance std-dev; skip intentionally uniform/solid colour maps.
+        let (mut sum, mut sum2, mut count) = (0.0f64, 0.0f64, 0usize);
+        for px in pic.pixels.chunks_exact(4) {
+            if px[3] < 245 {
+                continue;
+            }
+            let lum = 0.299 * f64::from(px[0]) + 0.587 * f64::from(px[1]) + 0.114 * f64::from(px[2]);
+            sum += lum;
+            sum2 += lum * lum;
+            count += 1;
+        }
+        if count < 1024 {
+            continue;
+        }
+        let mean = sum / count as f64;
+        let global_std = (sum2 / count as f64 - mean * mean).max(0.0).sqrt();
+        if global_std < 12.0 {
+            continue;
+        }
+        // Check each full opaque 32x32 tile inside the colour map for leaked plain fill.
+        let step = 32usize;
+        for by in (0..h.saturating_sub(step - 1)).step_by(step) {
+            for bx in (0..w.saturating_sub(step - 1)).step_by(step) {
+                let (mut bs, mut bs2, mut bc) = (0.0f64, 0.0f64, 0usize);
+                for y in by..by + step {
+                    let row = y * w;
+                    for x in bx..bx + step {
+                        let i = (row + x) * 4;
+                        if pic.pixels[i + 3] < 250 {
+                            bc = 0;
+                            break;
+                        }
+                        let lum = 0.299 * f64::from(pic.pixels[i])
+                            + 0.587 * f64::from(pic.pixels[i + 1])
+                            + 0.114 * f64::from(pic.pixels[i + 2]);
+                        bs += lum;
+                        bs2 += lum * lum;
+                        bc += 1;
+                    }
+                    if bc == 0 {
+                        break;
+                    }
+                }
+                if bc == step * step {
+                    let bm = bs / bc as f64;
+                    let bstd = (bs2 / bc as f64 - bm * bm).max(0.0).sqrt();
+                    if bstd < 2.2 {
+                        bad += 1;
+                    }
+                }
+            }
+        }
+    }
+    bad
 }

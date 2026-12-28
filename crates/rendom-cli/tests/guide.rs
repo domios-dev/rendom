@@ -1470,6 +1470,9 @@ fn seed_voice_and_history(film: &Path, name: &str) {
             std::fs::copy(film.join("meshes/stone.glb"), film.join(fig)).unwrap();
         }
     }
+    if matches!(name, "model show" | "model change" | "model finish" | "model put") {
+        run("rendom model new stool --brief \"wooden stool\"");
+    }
     if name == "scene cloth" {
         std::fs::create_dir_all(film.join("meshes")).unwrap();
         std::fs::write(film.join("meshes/rig.glb"), minimal_rigged_retarget_glb()).unwrap();

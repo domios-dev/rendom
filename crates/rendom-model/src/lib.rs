@@ -7,8 +7,10 @@ mod check;
 mod deviation;
 mod even;
 mod formula;
+pub mod front_door;
 mod from_views;
 mod glb;
+pub mod grow;
 mod light;
 mod maps;
 mod mixed;
@@ -19,6 +21,7 @@ mod parts_ball;
 mod parts_flute;
 mod parts_leaf;
 mod planar;
+pub mod plant;
 mod quality;
 mod regional;
 mod regions;
@@ -41,7 +44,7 @@ pub use body::{
     render_silhouettes_sheet, render_wire_bend_sheet, rig_external_mesh, write_body_spec,
     write_skinned_glb,
 };
-pub use check::{Check, HardEdges, RazorPlace, check, hard_edges};
+pub use check::{Check, HardEdges, RazorPlace, check, detect_flat_fill_blocks, hard_edges};
 pub use deviation::{ErrorPicture, ErrorRegion, error_picture};
 pub use even::{Even, EvenOptions, Project, even};
 pub use formula::{Formula, FormulaMaps, VectorSampler, formula_maps, project_formula};
@@ -50,6 +53,12 @@ pub use from_views::{
     FromViewsReport, clean_heavy, fit_skeleton_to_views, from_views_hull, from_views_skeleton,
 };
 pub use glb::write;
+pub use grow::{
+    BudKind, EndSpec, GROW_SCHEMA, GrowNode, GrowReport, GrowSkeleton, GrowSpec, RootSeed,
+    RuleSpan, SKELETON_SCHEMA, SkinProfile, SkinSpec, SurfaceField, ThicknessMode, ThicknessSpec,
+    grow_on, grow_skeleton, outline_similarity_4views, preset_spec, skin_skeleton_to_glb,
+    write_bones_json,
+};
 pub use light::{Light, Limit, auto_light, light};
 pub use maps::{Maps, maps};
 pub use mixed::{Mixed, mixed};
@@ -68,7 +77,13 @@ pub use relief::{
     ReliefReport, ReliefSurface, apply_relief_to_mesh, bake_relief_maps, bake_relief_maps_at,
     build_relief_mesh, compress_bas_relief, models_to_relief_height, normal_map_to_height,
 };
+pub use front_door::{
+    ChangeOptions, ChangeReport, FinishOptions, FinishReport, HistoryEntry, LinkedScene,
+    MANIFEST_SCHEMA, ModelManifest, NewOptions, NewReport, Provenance, PutOptions, PutReport,
+    ShowReport, model_change, model_finish, model_new, model_put, model_show, recommend_way,
+};
 pub use planar::{Planar, planar};
+pub use plant::{PlantKind, PlantOptions, PlantReport, SHEET_PROMPT_TEMPLATE, build_plant};
 pub use quality::{TriangleQuality, triangle_quality};
 pub use regional::{RegionMethod, RegionalChange, remesh_regions};
 pub use regions::{Border, Region, RegionKind, Regions, region_picture, regions};

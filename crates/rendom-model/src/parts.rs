@@ -2313,6 +2313,30 @@ pub fn build_parts(spec: &ModelSpec) -> Result<(Mesh, PartsReport), Error> {
         }
     }
 
+    // Orient every UV chart so its longer metric axis runs along U (horizontal grain).
+    // That way wood/stone grain naturally follows the length of legs, posts, rails, and boards.
+    for part in &mut expanded {
+        for ch in &mut part.charts {
+            let w = ch
+                .uvs
+                .iter()
+                .map(|uv| uv[0])
+                .fold(0.0_f32, f32::max)
+                .max(1e-4);
+            let h = ch
+                .uvs
+                .iter()
+                .map(|uv| uv[1])
+                .fold(0.0_f32, f32::max)
+                .max(1e-4);
+            if h > w * 1.01 {
+                for uv in &mut ch.uvs {
+                    *uv = [uv[1], uv[0]];
+                }
+            }
+        }
+    }
+
     // Shelf-pack all UV charts across all parts into [0, 1]^2 with padding!
     let mut rects: Vec<(usize, usize, f32, f32)> = Vec::new(); // (part_idx, chart_idx, w_m, h_m)
     for (pi, part) in expanded.iter().enumerate() {
