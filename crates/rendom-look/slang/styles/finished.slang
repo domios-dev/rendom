@@ -42,9 +42,43 @@ StructuredBuffer<float> finished_share;
 #include "rest.slang"
 
 #if FAST_STYLE
+struct FastHit
+{
+    float3 place;
+    float distance;
+    uint normal_oct;
+    uint object;
+    uint row;
+    uint colour_packed;
+};
+struct FastShown
+{
+    uint2 colour_rough;
+    uint2 glow_metal;
+    uint normal_oct;
+    uint mirror_chalk_lamp;
+};
+float3 fastStyleUnpackOct16(uint packed)
+{
+    float2 p = max(float2(int2(int(packed) << 16, int(packed)) >> 16) / 32767.0, -1.0);
+    float3 n = float3(p, 1.0 - abs(p.x) - abs(p.y));
+    float back = max(-n.z, 0.0);
+    n.xy -= select(n.xy >= 0.0, float2(back), float2(-back));
+    return normalize(n);
+}
+float4 fastStyleUnpackHalf4(uint2 p)
+{
+    return float4(
+        f16tof32(p.x & 0xffffu),
+        f16tof32(p.x >> 16u),
+        f16tof32(p.y & 0xffffu),
+        f16tof32(p.y >> 16u)
+    );
+}
 struct StyleNamed { uint object; uint family; uint slot; float snow; uint unlit; uint parts; uint mesh; };
-StructuredBuffer<Hit> fast_hits;
-StructuredBuffer<Shown> fast_shown;
+StructuredBuffer<FastHit> fast_hits;
+StructuredBuffer<FastShown> fast_shown;
+StructuredBuffer<PieceNow> fast_now;
 StructuredBuffer<StyleNamed> fast_named;
 StructuredBuffer<FastEdges> fast_edges;
 StructuredBuffer<MacroSample> fast_macro;
@@ -63,11 +97,24 @@ uint fast_style_family(uint object)
     return n.object == object ? n.family : 0xffffffffu;
 }
 
-float3 fast_home_of(Hit h)
+float3 fast_home_of(FastHit h)
 {
-    if (h.row == NO_PIECE) return h.pattern_point;
+    if (h.row == NO_PIECE) return h.place;
     PieceRest r = restOf(h.row);
-    return r.rest_place + rotate(r.rest_turn, r.anchor_place + rotate(r.anchor_turn, h.pattern_point));
+    PieceNow n = fast_now[pieceRow(h.row)];
+#if COPY_BITS
+    if (isInCopy(h.row))
+    {
+        CopyRest k = copy_rest[pieceRow(h.row)];
+        PieceRest body = rest[storedRow(h.row)];
+        float3 m_grown = n.size / max(rest[pieceRow(h.row)].full_size, float3(1e-8));
+        float3 local_p = rotateBack(body.rest_turn, rotateBack(n.turn, leanBy(-k.lean, h.place - n.place)) / max(m_grown, float3(1e-8)) - body.rest_place * k.scale);
+        return r.rest_place + rotate(r.rest_turn, local_p);
+    }
+#endif
+    float3 p = rotateBack(n.turn, h.place - pieceMiddle(r, n));
+    float3 grown = n.size / max(r.full_size, float3(1e-8));
+    return r.rest_place + rotate(r.rest_turn, p / max(grown, float3(1e-8)));
 }
 #else
 StructuredBuffer<Air2> fog_sum;
@@ -129,7 +176,7 @@ public Part picturePart(int2 p, uint which)
     if (which != 0) return { 0, 0, NO_PIECE, 0, NO_PIECE, false, 0, float3(0), float3(0), 1, 0, float3(0), float3(0), false, false, false };
     int2 cp = clamp(p, int2(0), int2(picture.size) - 1);
     uint at = uint(cp.y) * picture.size.x + uint(cp.x);
-    Hit h = fast_hits[at];
+    FastHit h = fast_hits[at];
     bool sky = h.distance < 0.0;
     if (sky)
     {
@@ -138,13 +185,18 @@ public Part picturePart(int2 p, uint which)
     }
     float3 home = fast_home_of(h);
     float away = (h.row != NO_PIECE && distance(home, h.place) > 0.05) ? 1.0 : 0.0;
-    Surface s = fast_shown[at].surface;
+    FastShown fs = fast_shown[at];
+    float4 cr = fastStyleUnpackHalf4(fs.colour_rough);
+    float4 gm = fastStyleUnpackHalf4(fs.glow_metal);
+    float mir_q = float(fs.mirror_chalk_lamp & 0xffu) / 255.0;
+    float mirror = mir_q * mir_q;
     bool is_water = fast_style_family(h.object) == 2u;
-    bool is_mirror = s.roughness < 0.18 && s.mirror > 0.30;
-    bool is_emissive = dot(s.glow, float3(0.333, 0.333, 0.334)) > 0.08;
-    return { 1.0, h.object, h.row == NO_PIECE ? NO_PIECE : restOf(h.row).id, h.seed, h.row, pictureSpared(h.object),
-             away, home, normalize(h.normal + 1e-6), h.distance, finished_share[at], finished_linear[at],
-             s.colour, is_water, is_mirror, is_emissive };
+    bool is_mirror = cr.w < 0.18 && mirror > 0.30;
+    bool is_emissive = dot(gm.xyz, float3(0.333, 0.333, 0.334)) > 0.08;
+    uint seed = h.row != NO_PIECE ? restOf(h.row).seed : h.object;
+    return { 1.0, h.object, h.row == NO_PIECE ? NO_PIECE : restOf(h.row).id, seed, h.row, pictureSpared(h.object),
+             away, home, fastStyleUnpackOct16(h.normal_oct), h.distance, finished_share[at], finished_linear[at],
+             cr.xyz, is_water, is_mirror, is_emissive };
 }
 #else
 public static const uint PICTURE_PARTS = PARTS;
@@ -177,13 +229,13 @@ public float3 picturePattern(Part part)
 #if FAST_STYLE
 public uint pictureObject(int2 p)
 {
-    Hit h = fast_hits[pictureIndex(p)];
+    FastHit h = fast_hits[pictureIndex(p)];
     return h.distance < 0.0 ? 0u : h.object;
 }
 public bool pictureFlat(int2 p) { return fast_hits[pictureIndex(p)].row == NO_PIECE; }
 public float pictureAway(int2 p)
 {
-    Hit h = fast_hits[pictureIndex(p)];
+    FastHit h = fast_hits[pictureIndex(p)];
     if (h.distance < 0.0 || h.row == NO_PIECE) return 0.0;
     return distance(fast_home_of(h), h.place) > 0.05 ? 1.0 : 0.0;
 }
@@ -327,10 +379,10 @@ public MacroInfo pictureMacro(int2 p, Part part)
     for (uint ci = 0; ci < 4; ++ci)
     {
         uint qat = pictureIndex(p + CROSS4[ci]);
-        Hit qh = fast_hits[qat];
+        FastHit qh = fast_hits[qat];
         if (qh.distance < 0.0 || qh.object != part.object) continue;
         if (abs(qh.distance - part.depth) > depth_tol) continue;
-        float w_f = 0.65 * smoothstep(0.65, 0.92, dot(n0, normalize(qh.normal + 1e-6)));
+        float w_f = 0.65 * smoothstep(0.65, 0.92, dot(n0, fastStyleUnpackOct16(qh.normal_oct)));
         if (w_f <= 0.001) continue;
         s_full += w_f * finished_share[qat];
         l_full += w_f * finished_linear[qat];

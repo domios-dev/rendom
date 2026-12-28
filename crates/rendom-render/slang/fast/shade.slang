@@ -3,6 +3,7 @@
 #include "fog.slang"
 #include "edges.slang"
 #include "screen_rim.slang"
+#include "fast_gbuf.slang"
 #if MESHES
 StructuredBuffer<uint> face_normals;
 #if SKINS
@@ -77,14 +78,64 @@ ColdColumn cold_for(uint2 pixel, float depth)
 
 static const float HALO_SIZES = 4.0;
 
-StructuredBuffer<Hit> hits;
+StructuredBuffer<FastHit> hits;
 #if EDGE_PASS
-StructuredBuffer<Hit> primary_hits;
+StructuredBuffer<FastHit> primary_hits;
 #endif
-StructuredBuffer<Ray> rays;
-StructuredBuffer<Shown> shown;
+StructuredBuffer<FastShown> shown;
+StructuredBuffer<PieceNow> now;
 StructuredBuffer<LookStage> stage;
 StructuredBuffer<Lamp> lamps;
+
+float3 screenRimFast(Far rim, Hit h, uint2 pixel, StructuredBuffer<FastHit> image_hits, uint surface_flags)
+{
+    Named receiver;
+    if (frame.objects == 0 || !find(h.object, receiver) || receiver.mesh == 0) return float3(0.0);
+    if (rim.screen_marked >= 0.5 && (surface_flags & RIM_MARKED) == 0u) return float3(0.0);
+    float3 way = way_of(rim);
+    if (rim.screen_aim > 0.0)
+    {
+        float3 to_aim = rim.aim - h.place;
+        if (dot(to_aim, to_aim) > 1e-6)
+            way = lerp(way, normalize(to_aim), rim.screen_aim);
+    }
+    float2 toward = float2(dot(way, normalize(frame.right)), -dot(way, normalize(frame.up)));
+    if (dot(toward, toward) < 1e-4) return float3(0.0);
+    toward = normalize(toward);
+    float taper = 1.0;
+    if (rim.screen_falloff > 0.0)
+    {
+        float2 normal = float2(dot(h.normal, normalize(frame.right)), -dot(h.normal, normalize(frame.up)));
+        float facing = dot(normal, toward);
+        taper = smoothstep(0.1 * rim.screen_falloff, 0.1 + 0.65 * rim.screen_falloff, facing);
+        if (taper <= 0.0) return float3(0.0);
+    }
+    float limit = rim.screen_width + 1.0;
+    int reach = int(ceil(limit));
+    float coverage = 0.0;
+    float3 forward = normalize(frame.middle);
+    float depth = dot(h.place - frame.eye, forward);
+    float clearance = max(rim.screen_depth_gap, 1.5 * frame.pixel * depth);
+    for (int dy = -reach; dy <= reach; dy++)
+    {
+        for (int dx = -reach; dx <= reach; dx++)
+        {
+            int2 p = int2(pixel) + int2(dx, dy);
+            float radius2 = float(dx * dx + dy * dy);
+            if (radius2 == 0.0 || radius2 >= limit * limit || any(p < 0) || any(p >= int2(frame.size))) continue;
+            FastHit other = image_hits[uint(p.y) * frame.size.x + uint(p.x)];
+            bool background = other.distance < 0.0
+                || (other.object != h.object && dot(other.place - frame.eye, forward) > depth + clearance);
+            if (!background) continue;
+            float side = smoothstep(0.2 * rim.screen_falloff, 0.4 + 0.35 * rim.screen_falloff,
+                                    dot(float2(dx, dy) * rsqrt(radius2), toward));
+            float dist = sqrt(radius2) - 0.5;
+            float line = 1.0 - smoothstep(rim.screen_width - 0.5, rim.screen_width + 0.5, dist);
+            coverage = max(coverage, side * line);
+        }
+    }
+    return far_light(rim, h.place) * (coverage * taper);
+}
 
 #if SOFT_SHADOWS
 #include "area_visibility.slang"
@@ -231,7 +282,7 @@ StructuredBuffer<uint> edge_counter;
 StructuredBuffer<uint> edge_pixels;
 RWStructuredBuffer<float3> out_light;
 #else
-StructuredBuffer<uint4> msaa_meta;
+StructuredBuffer<uint> msaa_meta;
 StructuredBuffer<float3> edge_light;
 #if POINTS
 StructuredBuffer<uint> dust_low;
@@ -244,17 +295,17 @@ RWStructuredBuffer<float> out_share;
 RWStructuredBuffer<float4> out_air;
 #endif
 
-void writePrimaryPixel(uint2 pixel, uint at, float3 c)
+void writePrimaryPixel(uint2 pixel, uint at, uint meta, float3 c)
 {
     c = all(isfinite(c)) ? c : float3(0.0);
-    uint4 meta = msaa_meta[at];
-    uint unique_count = meta.x >> 16u;
+    uint unique_count = fastMsaaUniqueCount(meta);
     if (unique_count > 1u)
     {
-        float3 acc = c * float(meta.x & 0xfu);
-        if (unique_count > 1u) acc += edge_light[meta.y] * float((meta.x >> 4u) & 0xfu);
-        if (unique_count > 2u) acc += edge_light[meta.z] * float((meta.x >> 8u) & 0xfu);
-        if (unique_count > 3u) acc += edge_light[meta.w] * float((meta.x >> 12u) & 0xfu);
+        uint base = fastMsaaEdgeBase(meta);
+        float3 acc = c * float(fastMsaaWt0(meta));
+        acc += edge_light[base] * float(fastMsaaWt1(meta));
+        if (unique_count > 2u) acc += edge_light[base + 1u] * float(fastMsaaWt2(meta));
+        if (unique_count > 3u) acc += edge_light[base + 2u] * float(fastMsaaWt3(meta));
         c = acc * 0.25;
     }
 #if POINTS
@@ -379,6 +430,29 @@ float3 edgeLight(Far l, Hit h, Skin k, float3 view, float pixel)
     // They have no block edge to paint across the surface.
     if (shape_at(h.row).y == 2u) return float3(0.0);
     PieceRest r = restOf(h.row);
+    PieceNow pn = now[pieceRow(h.row)];
+    h.pattern_offset = r.pattern_offset;
+    {
+        float4 t_a = pn.turn;
+#if COPY_BITS
+        if (isInCopy(h.row))
+        {
+            CopyRest ck = copy_rest[pieceRow(h.row)];
+            PieceRest body = rest[storedRow(h.row)];
+            t_a = turnOf(pn.turn, body.rest_turn);
+            float3 m_grown = pn.size / max(rest[pieceRow(h.row)].full_size, float3(1e-8));
+            float3 lp = rotateBack(body.rest_turn, rotateBack(pn.turn, leanBy(-ck.lean, h.place - pn.place)) / max(m_grown, float3(1e-8)) - body.rest_place * ck.scale);
+            h.pattern_point = rotateBack(r.anchor_turn, lp - r.anchor_place);
+        }
+        else
+#endif
+        {
+            float3 lp = rotateBack(pn.turn, h.place - pieceMiddle(r, pn)) / max(pn.size / max(r.full_size, float3(1e-8)), float3(1e-8));
+            h.pattern_point = rotateBack(r.anchor_turn, lp - r.anchor_place);
+        }
+        h.turn = float4(t_a.w * r.anchor_turn.xyz + r.anchor_turn.w * t_a.xyz + cross(t_a.xyz, r.anchor_turn.xyz),
+                        t_a.w * r.anchor_turn.w - dot(t_a.xyz, r.anchor_turn.xyz));
+    }
     float3 p = r.anchor_place + rotate(r.anchor_turn, h.pattern_point);
     float3 half_size = 0.5 * r.full_size;
     float3 q = half_size - abs(p);
@@ -743,46 +817,47 @@ void indirectAt(uint2 pixel, Hit h, out float3 sky, out float coverage)
     }
 }
 
+#if EDGE_PASS
+[shader("compute")] [numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint count = min(edge_counter[0], sparams.max_edges);
+    uint at = id.x;
+    if (at >= count) return;
+    uint2 pixel;
+    Ray ray = fastEdgeRay(edge_pixels[at], pixel);
+#else
 [shader("compute")] [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
-#if EDGE_PASS
-    if (id.x >= 512u) return;
-    uint count = min(edge_counter[0], sparams.max_edges);
-    uint at = id.y * 512u + id.x;
-    if (at >= count) return;
-    // The slot comes from an atomic append. Probe the image pixel, independent of append order.
-    uint image_at = edge_pixels[at];
-    uint y = image_at / frame.size.x;
-    uint2 pixel = uint2(image_at - y * frame.size.x, y);
-#else
     if (any(id.xy >= frame.size)) return;
     uint at = id.y * frame.size.x + id.x;
     uint2 pixel = id.xy;
+    uint meta = msaa_meta[at];
+    Ray ray = fastPrimaryRay(pixel, meta);
 #endif
     running = true;
-    Ray ray = rays[at];
-    Hit h = hits[at];
     LookStage st = stage[0];
+    float hit_dist = hits[at].distance;
 
-    if (h.distance < 0.0)
+    if (hit_dist < 0.0)
     {
         float3 c = sky_light(st.sky, ray.way) + moon_glow(st.moon, ray.way) + moon_disc(st.moon, ray.way);
         float4 air_sky = float4(0.0, 0.0, 0.0, 1.0);
 #if FROXEL_AIR
         if (sparams.foggy != 0u && froxel_params.global_fog == 0u)
-            applyFog(st, ray, -1.0, h.object, pixel, c);
+            applyFog(st, ray, -1.0, 0u, pixel, c);
         // On sky pixels, painted styles paint discrete clouds, valley steam, and plumes from applyFroxelAir
         // while keeping their own painted sky gradient (not washed out by legacy global horizon haze).
         air_sky = applyFroxelAir(st, ray, -1.0, pixel, c);
 #else
         if (sparams.foggy != 0u)
-            applyFog(st, ray, -1.0, h.object, pixel, c);
+            applyFog(st, ray, -1.0, 0u, pixel, c);
 #endif
 #if EDGE_PASS
         out_light[at] = all(isfinite(c)) ? c : float3(0.0);
 #else
-        writePrimaryPixel(pixel, at, c);
+        writePrimaryPixel(pixel, at, meta, c);
 #if STYLE_SHARE
         out_share[at] = 0.0;
         out_air[at] = air_sky;
@@ -791,7 +866,8 @@ void main(uint3 id : SV_DispatchThreadID)
         return;
     }
 
-    Shown s = shown[at];
+    Hit h = fastUnpackHitBasic(hits[at]);
+    Shown s = fastUnpackShown(shown[at]);
 #if LIGHT_VIEW
     // Keep the receiver's relief and the film's light transport; display it on matte grey.
     s.surface = { float3(0.18), 1.0, s.surface.normal, 0.0, float3(0.0), 0.0, 0.0 };
@@ -807,9 +883,9 @@ void main(uint3 id : SV_DispatchThreadID)
     if (st.rim.screen_width > 0.0 && st.rim.strength > 0.0 && st.rim.screen_light <= 0.0)
     {
 #if EDGE_PASS
-        sum += screenRim(st.rim, h, pixel, primary_hits, s.is_lamp);
+        sum += screenRimFast(st.rim, h, pixel, primary_hits, s.is_lamp);
 #else
-        sum += screenRim(st.rim, h, pixel, hits, s.is_lamp);
+        sum += screenRimFast(st.rim, h, pixel, hits, s.is_lamp);
 #endif
     }
     float arrives = 0.0;
@@ -1042,9 +1118,9 @@ void main(uint3 id : SV_DispatchThreadID)
         if (rim_scale > 0.0)
         {
 #if EDGE_PASS
-            sum += screenRim(st.rim, h, pixel, primary_hits, s.is_lamp) * rim_scale;
+            sum += screenRimFast(st.rim, h, pixel, primary_hits, s.is_lamp) * rim_scale;
 #else
-            sum += screenRim(st.rim, h, pixel, hits, s.is_lamp) * rim_scale;
+            sum += screenRimFast(st.rim, h, pixel, hits, s.is_lamp) * rim_scale;
 #endif
         }
     }
@@ -1104,7 +1180,7 @@ void main(uint3 id : SV_DispatchThreadID)
 #if EDGE_PASS
     out_light[at] = all(isfinite(sum)) ? sum : float3(0.0);
 #else
-    writePrimaryPixel(pixel, at, sum);
+    writePrimaryPixel(pixel, at, meta, sum);
 #if STYLE_SHARE
     out_share[at] = frame.strongest > 0.0 ? saturate(arrives / frame.strongest) : 0.0;
     out_air[at] = air_total;

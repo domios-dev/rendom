@@ -802,6 +802,15 @@ impl Style {
 impl<'a> Last<'a> {
     /// Checks the values and compiles the pass. `None`: the film has none, and nothing is done for it.
     pub fn new(film: Film<'a>, compile: Compile) -> Result<Option<Self>, Error> {
+        Self::new_inner(film, compile, false)
+    }
+
+    /// Variant for `Way::Fast` that reads packed 32 B `FastHit` and 24 B `FastShown` buffers.
+    pub fn new_fast(film: Film<'a>, compile: Compile) -> Result<Option<Self>, Error> {
+        Self::new_inner(film, compile, true)
+    }
+
+    fn new_inner(film: Film<'a>, compile: Compile, fast_gbuf: bool) -> Result<Option<Self>, Error> {
         if let Some(error) = Error::all(check(film.scene)) {
             return Err(error);
         }
@@ -855,7 +864,12 @@ impl<'a> Last<'a> {
                 (last, names(Path::new(&format!("{SLANG_FOLDER}/styles/{file}.slang")))?)
             }
         };
-        let both = [source("gather"), last.with_file("names.slang", names.text)];
+        let gather = if fast_gbuf {
+            source("gather").define("FAST_GBUF", 1)
+        } else {
+            source("gather")
+        };
+        let both = [gather, last.with_file("names.slang", names.text)];
         let mut made = compile(&both)?.into_iter();
         let mut take = || made.next().expect("one kernel for each source");
         Ok(Some(Self {
@@ -1054,7 +1068,7 @@ impl<'a> Last<'a> {
         pass.threads(m.size);
     }
 
-    /// Runs half-res borders + quarter-res bilateral macro prepasses for `Way::Fast`.
+    /// Runs half-res borders + quarter-res bilateral macro prepasses for `Way::Fast` (reads packed `FastHit` / `FastShown`).
     #[allow(clippy::too_many_arguments)]
     fn record_fast_prep(
         &self,
@@ -1064,6 +1078,7 @@ impl<'a> Last<'a> {
         size: [u32; 2],
         hits: BufferId,
         shown: BufferId,
+        now: BufferId,
         objects: u32,
         linear: BufferId,
         share: BufferId,
@@ -1100,6 +1115,7 @@ impl<'a> Last<'a> {
             .constants("prep", &prep)
             .read("hits", hits)
             .read("rest", rest)
+            .read("now", now)
             .read("copy_rest", copies)
             .read("shown", shown)
             .read("light", linear)
@@ -1158,6 +1174,7 @@ impl<'a> Last<'a> {
         g: &mut Graph,
         hits: BufferId,
         shown: BufferId,
+        now: BufferId,
         named: BufferId,
         objects: u32,
         finished_colour: Option<BufferId>,
@@ -1175,7 +1192,7 @@ impl<'a> Last<'a> {
         let need_edges = fk.uses_edges;
         let need_macro = fk.uses_macro;
         let (half_size, qtr_size, fast_edges, fast_macro) = self.record_fast_prep(
-            g, fk, state, size, hits, shown, objects, linear, share, rest, copies, need_edges, need_macro,
+            g, fk, state, size, hits, shown, now, objects, linear, share, rest, copies, need_edges, need_macro,
         );
         let look =
             settings(self.film.scene, &Self::tracks(state, held))?.expect("Last::new_fast has seen it");
@@ -1214,6 +1231,7 @@ impl<'a> Last<'a> {
             .read("finished_share", share)
             .read("fast_hits", hits)
             .read("fast_shown", shown)
+            .read("fast_now", now)
             .read("fast_named", named)
             .read("fast_edges", fast_edges)
             .read("fast_macro", fast_macro)
@@ -1236,6 +1254,7 @@ impl<'a> Last<'a> {
         g: &mut Graph,
         hits: BufferId,
         shown: BufferId,
+        now: BufferId,
         named: BufferId,
         objects: u32,
         finished_colour: Option<BufferId>,
@@ -1253,7 +1272,7 @@ impl<'a> Last<'a> {
         let need_edges = fk.uses_edges;
         let need_macro = fk.uses_macro;
         let (half_size, qtr_size, fast_edges, fast_macro) = self.record_fast_prep(
-            g, fk, state, size, hits, shown, objects, linear, share, rest, copies, need_edges, need_macro,
+            g, fk, state, size, hits, shown, now, objects, linear, share, rest, copies, need_edges, need_macro,
         );
         let look =
             settings(self.film.scene, &Self::tracks(state, held))?.expect("Last::new_fast has seen it");
@@ -1294,6 +1313,7 @@ impl<'a> Last<'a> {
             .read("finished_share", share)
             .read("fast_hits", hits)
             .read("fast_shown", shown)
+            .read("fast_now", now)
             .read("fast_named", named)
             .read("fast_edges", fast_edges)
             .read("fast_macro", fast_macro)

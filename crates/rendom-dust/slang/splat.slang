@@ -25,19 +25,34 @@ StructuredBuffer<PointRest> rest;
 StructuredBuffer<Mirrored> kept;
 float far_at(uint at) { return kept[at].far; }
 #elif RASTER_DEPTH
-StructuredBuffer<Hit> depth_hits;
-StructuredBuffer<Hit> depth_edges;
-StructuredBuffer<uint4> depth_meta;
+// Matches 32-byte FastHit and 4-byte packed msaa_meta in rendom-render/slang/fast/fast_gbuf.slang.
+struct FastHitDepth
+{
+    float3 place;
+    float distance;
+    uint4 _rest;
+};
+StructuredBuffer<FastHitDepth> depth_hits;
+StructuredBuffer<FastHitDepth> depth_edges;
+StructuredBuffer<uint> depth_meta;
 
 bool in_front(float far, float hit) { return hit < 0.0 || far <= hit; }
 
 float coverage(uint at, float far)
 {
-    uint4 meta = depth_meta[at];
-    uint count = meta.x >> 16u;
-    uint samples = in_front(far, depth_hits[at].distance) ? meta.x & 15u : 0u;
-    for (uint i = 1u; i < count; i++)
-        if (in_front(far, depth_edges[meta[i]].distance)) samples += (meta.x >> (4u * i)) & 15u;
+    uint meta = depth_meta[at];
+    uint count = ((meta >> 22u) & 3u) + 1u;
+    if (count <= 1u)
+        return in_front(far, depth_hits[at].distance) ? 1.0 : 0.0;
+    uint base = meta & 0x3fffffu;
+    uint w1 = (meta >> 26u) & 3u;
+    uint w2 = (meta >> 28u) & 3u;
+    uint w3 = (meta >> 30u) & 3u;
+    uint w0 = 4u - w1 - w2 - w3;
+    uint samples = in_front(far, depth_hits[at].distance) ? w0 : 0u;
+    if (in_front(far, depth_edges[base].distance)) samples += w1;
+    if (count > 2u && in_front(far, depth_edges[base + 1u].distance)) samples += w2;
+    if (count > 3u && in_front(far, depth_edges[base + 2u].distance)) samples += w3;
     return float(samples) * 0.25;
 }
 #else

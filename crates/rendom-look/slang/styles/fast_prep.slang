@@ -24,28 +24,78 @@ struct FastPrep
 ConstantBuffer<FastPrep> prep;
 
 #if GATHER_HALF
-StructuredBuffer<Hit> hits;
+struct FastHit
+{
+    float3 place;
+    float distance;
+    uint normal_oct;
+    uint object;
+    uint row;
+    uint colour_packed;
+};
+struct FastShown
+{
+    uint2 colour_rough;
+    uint2 glow_metal;
+    uint normal_oct;
+    uint mirror_chalk_lamp;
+};
+float3 fastPrepUnpackOct16(uint packed)
+{
+    float2 p = max(float2(int2(int(packed) << 16, int(packed)) >> 16) / 32767.0, -1.0);
+    float3 n = float3(p, 1.0 - abs(p.x) - abs(p.y));
+    float back = max(-n.z, 0.0);
+    n.xy -= select(n.xy >= 0.0, float2(back), float2(-back));
+    return normalize(n);
+}
+float4 fastPrepUnpackHalf4(uint2 p)
+{
+    return float4(
+        f16tof32(p.x & 0xffffu),
+        f16tof32(p.x >> 16u),
+        f16tof32(p.y & 0xffffu),
+        f16tof32(p.y >> 16u)
+    );
+}
+StructuredBuffer<FastHit> hits;
 #include "rest.slang"
-StructuredBuffer<Shown> shown;
+StructuredBuffer<PieceNow> now;
+StructuredBuffer<FastShown> shown;
 StructuredBuffer<float3> light;
 StructuredBuffer<float> share;
 RWStructuredBuffer<Border> half_borders;
 RWStructuredBuffer<MacroSample> half_macro;
 
-float3 home_of(Hit h)
+float3 home_of_at(uint at)
 {
-    if (h.row == NO_PIECE) return h.pattern_point;
+    FastHit h = hits[at];
+    if (h.row == NO_PIECE) return h.place;
     PieceRest r = restOf(h.row);
-    return r.rest_place + rotate(r.rest_turn, r.anchor_place + rotate(r.anchor_turn, h.pattern_point));
+    PieceNow n = now[pieceRow(h.row)];
+#if COPY_BITS
+    if (isInCopy(h.row))
+    {
+        CopyRest k = copy_rest[pieceRow(h.row)];
+        PieceRest body = rest[storedRow(h.row)];
+        float3 m_grown = n.size / max(rest[pieceRow(h.row)].full_size, float3(1e-8));
+        float3 local_p = rotateBack(body.rest_turn, rotateBack(n.turn, leanBy(-k.lean, h.place - n.place)) / max(m_grown, float3(1e-8)) - body.rest_place * k.scale);
+        return r.rest_place + rotate(r.rest_turn, local_p);
+    }
+#endif
+    float3 p = rotateBack(n.turn, h.place - pieceMiddle(r, n));
+    float3 grown = n.size / max(r.full_size, float3(1e-8));
+    return r.rest_place + rotate(r.rest_turn, p / max(grown, float3(1e-8)));
 }
 
 struct Side { float3 place; float distance; float3 normal; uint object; uint row; uint at; };
 Side side_of(uint at)
 {
-    return { hits[at].place, hits[at].distance, hits[at].normal, hits[at].object, hits[at].row, at };
+    FastHit fh = hits[at];
+    float3 n = fh.distance >= 0.0 ? fastPrepUnpackOct16(fh.normal_oct) : float3(0.0, 0.0, 1.0);
+    return { fh.place, fh.distance, n, fh.object, fh.row, at };
 }
 
-bool is_away(uint at) { return hits[at].row != NO_PIECE && distance(home_of(hits[at]), hits[at].place) > 0.05; }
+bool is_away(uint at) { return hits[at].row != NO_PIECE && distance(home_of_at(at), hits[at].place) > 0.05; }
 
 void check_border(Side a, uint2 to, uint way, inout Border sum)
 {
@@ -93,7 +143,7 @@ void check_border(Side a, uint2 to, uint way, inout Border sum)
     sum.crease[way] += crease;
     sum.jump += weight * log2(1.0 + jump);
     sum.depth += weight * near.distance;
-    sum.home += weight * home_of(hits[near.at]);
+    sum.home += weight * home_of_at(near.at);
     sum.weight += weight;
 }
 
@@ -120,7 +170,8 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     else
     {
-        float3 alb = pow(saturate(max(shown[full_at].surface.colour, float3(0.0))), 1.0 / 2.2);
+        float3 alb_lin = max(fastPrepUnpackHalf4(shown[full_at].colour_rough).xyz, float3(0.0));
+        float3 alb = pow(saturate(alb_lin), 1.0 / 2.2);
         m = { normalize(h.normal + 1e-6), h.distance, alb, share[full_at], light[full_at], h.object };
     }
     half_macro[half_at] = m;
