@@ -1425,6 +1425,7 @@ impl<'a> Fast<'a> {
         } else {
             hits
         };
+        let reflection_view = (hits, shown);
         let shade_passes = [
             ("fast shade", hits, rays, shown, skins, primary_light, size),
             (
@@ -1475,6 +1476,8 @@ impl<'a> Fast<'a> {
                     .read("refl_unlit", if raster.has_unlit { raster.unlit } else { raster.landed })
                     .read("refl_now", raster.now)
                     .read("refl_named", stage.named)
+                    .read("refl_view_hits", reflection_view.0)
+                    .read("refl_view_surfaces", reflection_view.1)
                     .read("refl_plain", stage.slots[0])
                     .read("refl_stone", stage.slots[1])
                     .read("refl_pane", stage.slots[3])

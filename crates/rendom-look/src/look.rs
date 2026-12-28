@@ -849,7 +849,7 @@ fn uses_cold_fog(scene: &Scene) -> bool {
 
 /// May things throw shafts through the fog in this film? The scene says so, not the moment, so that all samples of a
 /// frame agree.
-fn has_shafts(scene: &Scene) -> bool {
+pub fn has_shafts(scene: &Scene) -> bool {
     let fog = scene.looks.iter().find(|l| is_fog(l.1.kind.as_str()));
     fog.is_some_and(|(name, look)| {
         let value = look.values.iter().find(|v| v.0.as_str() == "shafts");
