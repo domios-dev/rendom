@@ -866,7 +866,7 @@ def cmd_refs(args: argparse.Namespace) -> int:
     else:
         raise RuntimeError(
             f"{rendom_exe} supports neither --samples nor a 1024-sample quality preset. "
-            "Ask Lovelace to add --samples / --linear (or a reference quality) before generating 1,024-sample references."
+            "Add --samples / --linear (or a reference quality) before generating 1,024-sample references."
         )
 
     smi_before = capture_nvidia_smi()
@@ -1331,7 +1331,7 @@ def cmd_break_test(args: argparse.Namespace) -> int:
 def cmd_measure_memory(args: argparse.Namespace) -> int:
     """Measure a memory round (REMEMBER side): first frame (cold) vs later frames (reading memory).
 
-    Follows Lovelace's rule: never flatter a memory by repeating the same frame 5 times.
+    Never flatter a memory by repeating the same frame 5 times.
     Instead measures:
       1. First frame alone (`--range Nf..=Nf --memory on`, nothing to read, writes memory).
       2. A consecutive run (`--range Nf..=(N+K)f --memory on`, 1 cold + K later frames),

@@ -274,12 +274,12 @@ fn main() {
     write_png(&out_dir.join("points_return_sheet.png"), &points_sheet, png_opts).unwrap();
     println!("Wrote points_return_sheet.png");
 
-    // 5. 7-Knob LOW / DEFAULT / HIGH calibration sheet for Lovelace
+    // 5. 7-Knob LOW / DEFAULT / HIGH calibration sheet 
     let knob_sheet = build_knob_sheet();
     write_png(&out_dir.join("knob_sheet.png"), &knob_sheet, png_opts).unwrap();
     println!("Wrote knob_sheet.png");
 
-    // 6. 8-Mix Brightness & Ground Contrast calibration sheet for Lovelace
+    // 6. 8-Mix Brightness & Ground Contrast calibration sheet 
     let contrast_sheet = build_contrast_sheet(&layer);
     write_png(&out_dir.join("contrast_sheet.png"), &contrast_sheet, png_opts).unwrap();
     println!("Wrote contrast_sheet.png");

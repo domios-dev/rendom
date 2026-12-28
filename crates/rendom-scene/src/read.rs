@@ -36,9 +36,9 @@ const OBJECT_KEYS: &[&str] = &[
     "build",
 ];
 const GROUP_KEYS: &[&str] = &["name", "members", "scale"];
-const SHOT_KEYS: &[&str] = &["name", "from", "to", "shutter", "camera"];
+const SHOT_KEYS: &[&str] = &["name", "from", "to", "shutter", "path", "camera"];
 const CAMERA_KEY_KEYS: &[&str] = &[
-    "at", "ease", "pos", "target", "vfov", "focus", "aperture", "shift",
+    "at", "ease", "corner", "pos", "target", "vfov", "focus", "aperture", "shift",
 ];
 const TRACK_KEY_KEYS: &[&str] = &["at", "value", "ease"];
 const LOOK_KEYS: &[&str] = &["kind", "surface", "lights", "behind", "picture", "values"];

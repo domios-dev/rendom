@@ -271,6 +271,7 @@ impl Gizmo {
         font: &Typeface,
         origin: Point,
         active: Option<Handle>,
+        avoid: Option<[f32; 4]>,
     ) {
         let segment = |canvas: &mut Canvas, a, b, axis: usize, active: bool| {
             let [stroke, handle_stroke] = [GIZMO_STROKE, GIZMO_ACTIVE_STROKE];
@@ -285,11 +286,25 @@ impl Gizmo {
             line_alpha(canvas, from, to, width + self.scale * 1.5, BACKGROUND, 120);
             line_alpha(canvas, from, to, width, colour, 255);
         };
-        let label = |canvas: &mut Canvas, at: Point, index: usize, active| {
+        let label = |canvas: &mut Canvas, at: Point, axis_dir: Point, index: usize, active| {
             let text = ["X", "Y", "Z"][index];
             let size = HELP_LABEL * self.scale;
             let (w, h) = font.measure(text, size);
-            let [x, y] = minus(at, origin);
+            let placed = place_label_avoiding(
+                at,
+                axis_dir,
+                [w as f32, h as f32],
+                avoid,
+                4.0 * self.scale,
+                self.scale,
+                [
+                    origin[0] + 1.0,
+                    origin[1] + 1.0,
+                    origin[0] + canvas.width() as f32 - 1.0,
+                    origin[1] + canvas.height() as f32 - 1.0,
+                ],
+            );
+            let [x, y] = minus(placed, origin);
             let px = (x - w as f32 * 0.5).round() as i32;
             let py = (y - h as f32 * 0.5).round() as i32;
             let colour = if active {
@@ -366,6 +381,7 @@ impl Gizmo {
                 label(
                     canvas,
                     plus(pt, times(out, self.scale * (GIZMO_END + 4.0))),
+                    out,
                     axis,
                     held,
                 );
@@ -423,7 +439,7 @@ impl Gizmo {
                     },
                 );
             }
-            label(canvas, at(GIZMO_ARM + GIZMO_END + 6.0), index, held);
+            label(canvas, at(GIZMO_ARM + GIZMO_END + 6.0), arm.unit, index, held);
         }
         if self.mode == Mode::Move
             && let Some(points) = self.ground()
@@ -515,6 +531,72 @@ fn line_alpha(canvas: &mut Canvas, a: Point, b: Point, stroke: f32, colour: [u8;
     }
 }
 
+fn place_label_avoiding(
+    anchor: Point,
+    axis_dir: Point,
+    glyph_size: [f32; 2],
+    avoid: Option<[f32; 4]>,
+    clearance: f32,
+    scale: f32,
+    canvas_bounds: [f32; 4],
+) -> Point {
+    let Some(excl) = avoid else {
+        return anchor;
+    };
+    let hw = glyph_size[0] * 0.5 + 1.0;
+    let hh = glyph_size[1] * 0.5 + 1.0;
+    let overlaps = |c: Point| {
+        c[0] + hw > excl[0] - clearance
+            && c[0] - hw < excl[2] + clearance
+            && c[1] + hh > excl[1] - clearance
+            && c[1] - hh < excl[3] + clearance
+    };
+    if !overlaps(anchor) {
+        return anchor;
+    }
+    let in_bounds = |c: Point| {
+        c[0] - hw >= canvas_bounds[0]
+            && c[0] + hw <= canvas_bounds[2]
+            && c[1] - hh >= canvas_bounds[1]
+            && c[1] + hh <= canvas_bounds[3]
+    };
+    let dir_len = distance(axis_dir).max(1e-4);
+    let u = times(axis_dir, dir_len.recip());
+    let perp = [-u[1], u[0]];
+    // Candidate directions around the arrow tip: perpendicular flips first (cleanest visually),
+    // then slightly back along the arm + perpendicular, then further out along the arm.
+    let mut best: Option<(f32, Point)> = None;
+    let dirs = [
+        perp,
+        [-perp[0], -perp[1]],
+        [0.0, -1.0],
+        [0.0, 1.0],
+        minus(perp, times(u, 0.7)),
+        minus([-perp[0], -perp[1]], times(u, 0.7)),
+        plus(perp, times(u, 0.5)),
+        plus([-perp[0], -perp[1]], times(u, 0.5)),
+        u,
+        [-u[0], -u[1]],
+    ];
+    for step_px in [10.0, 14.0, 18.0, 22.0, 26.0, 32.0, 38.0, 46.0] {
+        let dist = step_px * scale;
+        for d in dirs {
+            let dl = distance(d).max(1e-4);
+            let cand = plus(anchor, times(d, dist / dl));
+            if !overlaps(cand) && in_bounds(cand) {
+                let cost = distance(minus(cand, anchor));
+                if best.is_none_or(|(bc, _)| cost < bc) {
+                    best = Some((cost, cand));
+                }
+            }
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+    best.map_or(anchor, |(_, pt)| pt)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -603,5 +685,30 @@ mod tests {
         let scale = test_gizmo(Mode::Scale);
         let z_end = scale.arms[2].expect("Z arm").end;
         assert_eq!(scale.hit(z_end), Some(Handle::Axis(2)));
+    }
+
+    #[test]
+    fn gizmo_label_avoids_selected_key_by_at_least_4_logical_px() {
+        let scale = 1.5_f32;
+        let anchor = [500.0, 300.0];
+        let glyph = [10.0, 16.0];
+        let excl = [492.0, 290.0, 520.0, 330.0];
+        let clearance = 4.0 * scale;
+        let placed = place_label_avoiding(
+            anchor,
+            [1.0, 0.0],
+            glyph,
+            Some(excl),
+            clearance,
+            scale,
+            [400.0, 200.0, 600.0, 400.0],
+        );
+        let hw = glyph[0] * 0.5 + 1.0;
+        let hh = glyph[1] * 0.5 + 1.0;
+        let separated = placed[0] + hw <= excl[0] - clearance + 1e-3
+            || placed[0] - hw >= excl[2] + clearance - 1e-3
+            || placed[1] + hh <= excl[1] - clearance + 1e-3
+            || placed[1] - hh >= excl[3] + clearance - 1e-3;
+        assert!(separated, "placed={placed:?} still collided with excl={excl:?}");
     }
 }

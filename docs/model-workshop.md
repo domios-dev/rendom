@@ -32,7 +32,7 @@ rendom render fast --range 0f..1f --out fast
 
 Each round updates `light.model.json` and archives its predecessor. Use `rendom model restore light.model.json 1 --out earlier.glb` to retrieve it. Blue in the error picture means less surface displacement; red means more.
 
-For views, run `rendom model views baked.glb --out views --size 768`, paint the images, then run `rendom model paint baked.glb --view front=front.png --view right=right.png --size 1024 --out painted.glb`. Add more views for undercuts, hidden faces and backs. Remaining patches use nearby paint within the atlas or the input colour.
+For views, run `rendom model views baked.glb --out views --size 768 --cameras 8`, paint the images, then run `rendom model paint baked.glb --view front=front.png --view right=right.png --size 1024 --maps maps --min-iou 0.97 --warp --delight --out painted.glb`. Add more views for undercuts, hidden faces and backs. Remaining patches use smooth diffusion hole fill within the atlas. See `docs/model-from-pictures.md` for the full turnaround-to-model-and-maps recipe (`views-in`, `from-views`, `clean`, `paint`, `raking`).
 
 ## Write a form that bakes well
 

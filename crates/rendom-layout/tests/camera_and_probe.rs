@@ -338,6 +338,7 @@ fn range_probe_catches_mid_shot_out_of_frame_on_castle_draft() {
         cam_keys.push(CameraKey {
             at: When::tick(Tick::from_seconds(t)),
             ease: Ease::Line,
+            corner: false,
             camera: Camera {
                 pos,
                 target,
@@ -410,6 +411,7 @@ fn range_probe_catches_mid_shot_out_of_frame_on_castle_draft() {
             from: When::tick(Tick::from_seconds(0.8)),
             to: When::tick(Tick::from_seconds(3.25)),
             shutter: 0.0,
+            path: rendom_scene::ShotPath::Line,
             camera: cam_keys,
         }],
     };
