@@ -1928,3 +1928,78 @@ fn opposite_facing_and_centered_origin_target_retargets_and_verdict_refuses_bad_
         bad_verdict.issues
     );
 }
+
+#[test]
+fn hand_palm_frame_alignment_and_relax_hands_curl_unmapped_fingers() {
+    // Source: T-pose arm (+X left, -X right) without finger bones, lowered to sides in clip.
+    let src_nodes = vec![
+        node("pelvis", None, [0.0, 0.0, 0.90], UPRIGHT),
+        node("chest", Some(0), [0.0, 0.0, 0.45], UPRIGHT),
+        node("upper_arm_L", Some(1), [0.18, 0.0, 0.0], UPRIGHT),
+        node("forearm_L", Some(2), [0.28, 0.0, 0.0], UPRIGHT),
+        node("hand_L", Some(3), [0.24, 0.0, 0.0], UPRIGHT),
+        node("upper_arm_R", Some(1), [-0.18, 0.0, 0.0], UPRIGHT),
+        node("forearm_R", Some(5), [-0.28, 0.0, 0.0], UPRIGHT),
+        node("hand_R", Some(6), [-0.24, 0.0, 0.0], UPRIGHT),
+    ];
+    // Lower left arm 85 deg downward around Y (facing -Y -> left = +X, arm drops toward -Z with palm inward -X).
+    let q_drop_l = turn_around([0.0, 1.0, 0.0], 85.0_f32.to_radians());
+    let src = build_skeleton_from_nodes(
+        src_nodes,
+        vec![Clip {
+            name: "walk".into(),
+            duration: 0.5,
+            channels: vec![Channel {
+                node: 2,
+                interpolation: Interpolation::Linear,
+                times: vec![0.0, 0.5],
+                values: Track::Rotation(vec![q_drop_l, q_drop_l]),
+            }],
+        }],
+    );
+
+    // Target: hanging arms (-Z) with a supinated (palm-forward) twisted left hand AND finger bones!
+    let tgt_nodes = vec![
+        node("pelvis", None, [0.0, 0.0, 0.90], UPRIGHT),
+        node("chest", Some(0), [0.0, 0.0, 0.45], UPRIGHT),
+        node("upper_arm_L", Some(1), [0.18, 0.0, 0.0], UPRIGHT),
+        node("forearm_L", Some(2), [0.0, 0.0, -0.28], UPRIGHT),
+        node("hand_L", Some(3), [0.0, 0.0, -0.24], UPRIGHT),
+        // Supinated rest pose: index is +X (outward), pinky is -X (inward) -> palm faces forward (-Y) instead of inward (-X).
+        node("index_01_L", Some(4), [0.025, 0.0, -0.09], UPRIGHT),
+        node("index_02_L", Some(5), [0.0, 0.0, -0.03], UPRIGHT),
+        node("middle_01_L", Some(4), [0.0, 0.0, -0.095], UPRIGHT),
+        node("middle_02_L", Some(7), [0.0, 0.0, -0.032], UPRIGHT),
+        node("pinky_01_L", Some(4), [-0.025, 0.0, -0.085], UPRIGHT),
+        node("pinky_02_L", Some(9), [0.0, 0.0, -0.025], UPRIGHT),
+        node("upper_arm_R", Some(1), [-0.18, 0.0, 0.0], UPRIGHT),
+        node("forearm_R", Some(11), [0.0, 0.0, -0.28], UPRIGHT),
+        node("hand_R", Some(12), [0.0, 0.0, -0.24], UPRIGHT),
+    ];
+    let tgt = build_skeleton_from_nodes(tgt_nodes, vec![]);
+
+    let mut map = RetargetMap::build(&src, &tgt, None).unwrap();
+    // 1. Default: unmapped fingers stay strictly at bind; palm aligns inward toward thigh!
+    let sess_flat = RetargetSession::new(src.clone(), tgt.clone(), &map, 0).unwrap();
+    let w_flat = sess_flat.node_worlds_at(0.25, false);
+    let p_idx = pos(&w_flat[5]);
+    let p_pnk = pos(&w_flat[9]);
+    let rad = sub(p_idx, p_pnk);
+    // Facing -Y: index should be ahead of pinky (`rad.y < 0`) -> palm faces inward toward thigh (-X)!
+    assert!(
+        rad[1] < -0.02,
+        "palm-frame alignment should orient index forward (-Y) so palm faces thigh, got index-pinky={rad:?}"
+    );
+
+    // 2. With `relax_hands: true`: unmapped fingers curl cleanly inward toward the palm!
+    map.ik.relax_hands = true;
+    let sess_relax = RetargetSession::new(src, tgt, &map, 0).unwrap();
+    let w_relax = sess_relax.node_worlds_at(0.25, false);
+    let tip_flat = pos(&w_flat[8]);
+    let tip_relax = pos(&w_relax[8]);
+    assert!(
+        dist(tip_flat, tip_relax) > 0.008,
+        "relax_hands should curl middle_02_L noticeably inward (delta={:.4} m)",
+        dist(tip_flat, tip_relax)
+    );
+}

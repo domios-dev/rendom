@@ -448,6 +448,7 @@ fn weights_cloth_detects_arm_bleed_and_heals_with_zero_bleed_and_under_3x_stretc
             part_name: None,
             box_aabb: None,
             cloth_bones: false,
+            drape: false,
         },
         8,
     )
@@ -462,4 +463,32 @@ fn weights_cloth_detects_arm_bleed_and_heals_with_zero_bleed_and_under_3x_stretc
         rep.bend_max_stretch
     );
     assert!(rep.accepted, "healed rig must pass audit: {rep:?}");
+
+    // Verify `--drape --cloth-bones` relaxes an asymmetric sculpted back-left coat sail into a
+    // symmetric vertical heavy-wool drape and builds all 6 symmetric vertical coat chains.
+    for c in &mut mesh.corners {
+        if c.place[0] > 0.02 && c.place[0] < 0.15 && c.place[1] > 0.05 && c.place[2] > 0.55 && c.place[2] < 0.92 {
+            c.place[0] += 0.20;
+            c.place[1] += 0.26;
+        }
+    }
+    if let Some(sk) = &mut mesh.skeleton {
+        sk.rest_places = mesh.corners.iter().map(|c| c.place).collect();
+    }
+    let drape_rep = weights_cloth(
+        &mut mesh,
+        ClothSelection {
+            part_name: None,
+            box_aabb: None,
+            cloth_bones: true,
+            drape: true,
+        },
+        8,
+    )
+    .unwrap();
+    assert!(drape_rep.draped_vertices > 0, "drape should relax the blown-out sail: {drape_rep:?}");
+    assert_eq!(drape_rep.cloth_chains.len(), 6, "expected 6 symmetric coat chains: {:?}", drape_rep.cloth_chains);
+    assert_eq!(drape_rep.arm_cloth_bleed_corners, 0);
+    assert_eq!(drape_rep.left_right_bleed_corners, 0);
+    assert!(drape_rep.accepted, "draped rig must pass audit: {drape_rep:?}");
 }

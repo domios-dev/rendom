@@ -154,6 +154,9 @@ pub struct RetargetIkConfig {
     /// Fraction of recorded side roll retained in contact (0 levels the sole across).
     #[serde(default)]
     pub planted_side_roll: f32,
+    /// Gently curl unmapped target fingers into a half-closed resting hand (palm facing thigh).
+    #[serde(default)]
+    pub relax_hands: bool,
     /// Optional hand contact IK settings.
     #[serde(default)]
     pub hands: HandIkConfig,
@@ -192,6 +195,7 @@ impl Default for RetargetIkConfig {
             foot_pitch_degrees: [None; 2],
             toe_bend_max_degrees: ToeBendLimit::default(),
             planted_side_roll: 0.0,
+            relax_hands: false,
             hands: HandIkConfig::default(),
         }
     }
@@ -1319,6 +1323,131 @@ fn align_chain_bones(chain_name: &str, src: &[String], tgt: &[String]) -> (Vec<S
     (src.to_vec(), tgt.to_vec())
 }
 
+/// Returns the anatomical radial-to-ulnar unit vector (`pinky -> index`, or `pinky -> thumb`)
+/// perpendicular to `hand_dir` for a hand node when finger bones exist on `skel`.
+fn hand_radial_dir(
+    skel: &Skeleton,
+    rest_worlds: &[Mat4d],
+    is_left: bool,
+    hand_dir: V3,
+) -> Option<V3> {
+    let suffix = if is_left { "_L" } else { "_R" };
+    let find_any = |prefixes: &[&str]| -> Option<V3> {
+        for p in prefixes {
+            let name = format!("{p}{suffix}");
+            if let Some(idx) = find_node(skel, &name) {
+                return Some(pos_of(&rest_worlds[idx]));
+            }
+        }
+        None
+    };
+    let pinky = find_any(&["pinky_01", "pinky1", "little_01"])?;
+    let radial_pt = find_any(&["index_01", "index1", "thumb_01", "thumb1"])?;
+    let raw = v_sub(radial_pt, pinky);
+    let perp = v_sub(raw, v_scale(hand_dir, v_dot(raw, hand_dir)));
+    v_norm(perp)
+}
+
+/// Computes the hand's distal finger direction (`hand -> middle_01` or mean finger MCP) if present.
+fn hand_distal_dir(skel: &Skeleton, rest_worlds: &[Mat4d], hand_node: usize, is_left: bool) -> Option<V3> {
+    let suffix = if is_left { "_L" } else { "_R" };
+    let hp = pos_of(&rest_worlds[hand_node]);
+    for p in ["middle_01", "middle1", "index_01", "ring_01"] {
+        if let Some(idx) = find_node(skel, &format!("{p}{suffix}")) {
+            if let Some(d) = v_norm(v_sub(pos_of(&rest_worlds[idx]), hp)) {
+                return Some(d);
+            }
+        }
+    }
+    None
+}
+
+fn compile_relaxed_fingers(
+    tgt: &Skeleton,
+    tgt_rest_w: &[Mat4d],
+    tgt_rest_rot: &[Q4],
+    map: &RetargetMap,
+) -> Vec<(usize, Q4)> {
+    let mapped_chains: BTreeSet<&str> = map.chains.iter().map(|c| c.name.as_str()).collect();
+    let (_, tgt_chains) = detect_chains(tgt);
+    let mut out = Vec::new();
+
+    for &(is_left, suffix) in &[(true, "L"), (false, "R")] {
+        let Some(hand_idx) = find_node(tgt, &format!("hand_{suffix}")) else {
+            continue;
+        };
+        let Some(fdir) = hand_distal_dir(tgt, tgt_rest_w, hand_idx, is_left) else {
+            continue;
+        };
+        let Some(rad) = hand_radial_dir(tgt, tgt_rest_w, is_left, fdir) else {
+            continue;
+        };
+        let Some(palm_n) = v_norm(if is_left {
+            v_cross(fdir, rad)
+        } else {
+            v_cross(rad, fdir)
+        }) else {
+            continue;
+        };
+        let index_pos = find_node(tgt, &format!("index_01_{suffix}"))
+            .map(|i| pos_of(&tgt_rest_w[i]));
+
+        let finger_specs: &[(&str, [f64; 3], bool)] = &[
+            ("index", [18.0, 28.0, 18.0], false),
+            ("middle", [22.0, 34.0, 22.0], false),
+            ("ring", [26.0, 38.0, 24.0], false),
+            ("pinky", [30.0, 42.0, 26.0], false),
+            ("thumb", [16.0, 18.0, 14.0], true),
+        ];
+
+        for &(base, degs, is_thumb) in finger_specs {
+            let cname = format!("{base}_{suffix}");
+            if mapped_chains.contains(cname.as_str()) {
+                continue;
+            }
+            let Some(bones) = tgt_chains.get(&cname) else {
+                continue;
+            };
+            let nodes: Vec<usize> = bones
+                .iter()
+                .filter_map(|b| find_node(tgt, b))
+                .collect();
+            if nodes.is_empty() {
+                continue;
+            }
+            let dirs = chain_rest_directions(tgt, tgt_rest_w, &nodes);
+            for (k, &node_idx) in nodes.iter().enumerate() {
+                let deg = degs[k.min(2)];
+                let bdir = dirs[k].unwrap_or(fdir);
+                let target_in = if is_thumb {
+                    if let Some(ip) = index_pos
+                        && let Some(to_idx) = v_norm(v_sub(ip, pos_of(&tgt_rest_w[node_idx])))
+                    {
+                        v_norm(v_add(v_scale(palm_n, 0.65), v_scale(to_idx, 0.35)))
+                            .unwrap_or(palm_n)
+                    } else {
+                        palm_n
+                    }
+                } else {
+                    palm_n
+                };
+                // Rotating `bdir` by `+deg` around `bdir × target_in` curls the finger toward `target_in` (into the palm!).
+                let Some(curl_axis_w) = v_norm(v_cross(bdir, target_in)) else {
+                    continue;
+                };
+                let parent_rot = tgt.nodes[node_idx]
+                    .parent
+                    .map_or(Q_ID, |p| tgt_rest_rot[p as usize]);
+                let axis_local = q_rot(q_inv(parent_rot), curl_axis_w);
+                out.push((node_idx, axis_turn(axis_local, deg.to_radians())));
+            }
+        }
+    }
+    // Sort in topological node order so parent curls update worlds before child curls.
+    out.sort_by_key(|(idx, _)| *idx);
+    out
+}
+
 /// Computes per-target-bone rest alignment quaternions for one paired chain.
 fn compute_chain_rest_offsets(
     chain_name: &str,
@@ -1329,6 +1458,7 @@ fn compute_chain_rest_offsets(
     tgt_rest_w: &[Mat4d],
     tgt_bones: &[String],
     facing_q: Q4,
+    tgt_fwd_xy: Option<[f64; 2]>,
 ) -> Result<Vec<RestOffset>, Error> {
     let src_nodes: Vec<usize> = src_bones
         .iter()
@@ -1344,15 +1474,13 @@ fn compute_chain_rest_offsets(
     let src_arcs = chain_arc_intervals(src_rest_w, &src_nodes);
     let tgt_arcs = chain_arc_intervals(tgt_rest_w, &tgt_nodes);
 
-    let mut offsets = Vec::with_capacity(tgt_bones.len());
+    let mut quats: Vec<Q4> = Vec::with_capacity(tgt_bones.len());
+    let mut matched_src_dirs: Vec<Option<V3>> = Vec::with_capacity(tgt_bones.len());
     for (ti, tname) in tgt_bones.iter().enumerate() {
         // Root and pelvis always keep identity alignment so upright characters stay upright.
         if chain_name == "root" || (chain_name == "spine" && ti == 0 && is_pelvis_name(tname)) {
-            offsets.push(RestOffset {
-                bone: tname.clone(),
-                rotation: [0.0, 0.0, 0.0, 1.0],
-                angle_deg: 0.0,
-            });
+            quats.push(Q_ID);
+            matched_src_dirs.push(None);
             continue;
         }
         // Find the corresponding source bone at the midpoint of target's arc interval.
@@ -1365,7 +1493,7 @@ fn compute_chain_rest_offsets(
                 .position(|&(a, b)| t_mid >= a - 1e-9 && t_mid <= b + 1e-9)
                 .unwrap_or(src_bones.len() - 1)
         };
-        let q = match (tgt_dirs[ti], src_dirs[si]) {
+        let (q, sd_al) = match (tgt_dirs[ti], src_dirs[si]) {
             (Some(td), Some(sd)) => {
                 let sd_aligned = q_rot(facing_q, sd);
                 // Preserve natural anatomical posture on upright spine/neck S-curves and
@@ -1375,19 +1503,71 @@ fn compute_chain_rest_offsets(
                     || (matches!(chain_name, "arm_L" | "arm_R")
                         && classify_arm_slot(tname) == Some(ArmSlot::Clavicle));
                 if preserve_posture && v_dot(td, sd_aligned) > 0.55 {
-                    Q_ID
+                    (Q_ID, Some(sd_aligned))
                 } else {
-                    q_from_two_vecs(td, sd_aligned)
+                    (q_from_two_vecs(td, sd_aligned), Some(sd_aligned))
                 }
             }
-            _ => Q_ID,
+            _ => (Q_ID, None),
         };
-        offsets.push(RestOffset {
+        quats.push(q);
+        matched_src_dirs.push(sd_al);
+    }
+
+    // 2-axis palm-frame alignment for hands: aligns axial twist so a twisted or hanging-arm scan's
+    // palm matches the source T-pose palm orientation (palm facing inward toward the thigh during
+    // walking rather than supinated palm-up). Splits 45% of axial twist onto forearm to avoid wrist pinch.
+    if matches!(chain_name, "arm_L" | "arm_R") {
+        let is_left = chain_name == "arm_L";
+        if let Some(hi) = tgt_bones.iter().position(|b| classify_arm_slot(b) == Some(ArmSlot::Hand))
+            && let Some(sd_hand) = matched_src_dirs[hi]
+        {
+            let td_hand = hand_distal_dir(tgt_skel, tgt_rest_w, tgt_nodes[hi], is_left)
+                .or(tgt_dirs[hi]);
+            if let Some(td) = td_hand
+                && let Some(tgt_rad) = hand_radial_dir(tgt_skel, tgt_rest_w, is_left, td)
+            {
+                let src_rad = hand_radial_dir(src_skel, src_rest_w, is_left, q_rot(q_inv(facing_q), sd_hand))
+                    .and_then(|r| {
+                        let rr = q_rot(facing_q, r);
+                        v_norm(v_sub(rr, v_scale(sd_hand, v_dot(rr, sd_hand))))
+                    })
+                    .or_else(|| {
+                        if sd_hand[2].abs() < 0.45 {
+                            let fwd = tgt_fwd_xy.map_or([0.0, 1.0, 0.0], |[x, y]| [x, y, 0.0]);
+                            v_norm(v_sub(fwd, v_scale(sd_hand, v_dot(fwd, sd_hand))))
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(sr) = src_rad {
+                    let q_swing = q_from_two_vecs(td, sd_hand);
+                    let r_swung = q_rot(q_swing, tgt_rad);
+                    let twist = v_dot(v_cross(r_swung, sr), sd_hand)
+                        .atan2(v_dot(r_swung, sr));
+                    if twist.abs() > 2.0_f64.to_radians() {
+                        quats[hi] = q_mul(axis_turn(sd_hand, twist), q_swing);
+                        if hi > 0
+                            && classify_arm_slot(&tgt_bones[hi - 1]) == Some(ArmSlot::Lower)
+                            && let Some(sd_fore) = matched_src_dirs[hi - 1]
+                        {
+                            quats[hi - 1] = q_mul(axis_turn(sd_fore, 0.45 * twist), quats[hi - 1]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let offsets = tgt_bones
+        .iter()
+        .zip(quats)
+        .map(|(tname, q)| RestOffset {
             bone: tname.clone(),
             rotation: q_to_turn(q),
             angle_deg: (q_angle_deg(q) * 100.0).round() / 100.0,
-        });
-    }
+        })
+        .collect();
     Ok(offsets)
 }
 
@@ -1456,6 +1636,7 @@ impl RetargetMap {
         let yaw_rad = facing_yaw_rad(src, &src_rest_w, &src_chains, tgt, &tgt_rest_w, &tgt_chains);
         let facing_yaw_deg = (yaw_rad.to_degrees() * 100.0).round() as f32 / 100.0;
         let facing_q = facing_quat(facing_yaw_deg);
+        let tgt_fwd_xy = detect_facing_xy(tgt, &tgt_rest_w, &tgt_chains);
 
         // Order chains canonically first, then any custom renamed chains alphabetically.
         let mut chain_order: Vec<String> = CANONICAL_CHAINS
@@ -1489,6 +1670,7 @@ impl RetargetMap {
                 &tgt_rest_w,
                 &aligned_t,
                 facing_q,
+                tgt_fwd_xy,
             )?;
             for b in &aligned_s {
                 mapped_src.insert(b.clone());
@@ -1720,6 +1902,8 @@ pub struct RetargetSession {
     chains: Vec<CompiledChain>,
     legs: Vec<CompiledLeg>,
     arms: Vec<CompiledArm>,
+    /// Precomputed local-space resting finger curl `(node_idx, q_local_delta)` when `ik.relax_hands` is enabled.
+    relaxed_fingers: Vec<(usize, Q4)>,
 }
 
 impl RetargetSession {
@@ -2007,6 +2191,12 @@ impl RetargetSession {
                 "use 0 for level across or 1 to keep recorded side roll",
             ));
         }
+        let relaxed_fingers = if map.ik.relax_hands {
+            compile_relaxed_fingers(&target, &tgt_rest_w, &tgt_rest_rot, map)
+        } else {
+            Vec::new()
+        };
+
         let mut session = Self {
             source,
             target,
@@ -2039,6 +2229,7 @@ impl RetargetSession {
             chains,
             legs,
             arms,
+            relaxed_fingers,
         };
         if map
             .ik
@@ -2227,6 +2418,18 @@ impl RetargetSession {
             }
         }
 
+        // 4. Optional half-closed resting fingers for unmapped target finger chains (`--relax-hands`).
+        if !self.relaxed_fingers.is_empty() {
+            for &(node_idx, q_delta_local) in &self.relaxed_fingers {
+                let parent_w = self.target.nodes[node_idx]
+                    .parent
+                    .map_or(Q_ID, |p| world_rot(&worlds[p as usize]));
+                let rest_local_r = world_rot(&self.tgt_rest_l[node_idx]);
+                let new_world_r = q_mul(parent_w, q_mul(q_delta_local, rest_local_r));
+                set_node_world_tr(&self.target, &mut locals, &mut worlds, node_idx, None, new_world_r);
+            }
+        }
+
         (locals, worlds)
     }
 
@@ -2318,6 +2521,18 @@ impl RetargetSession {
                     locals[toe] = self.tgt_rest_l[toe];
                     recompute_worlds_from(&self.target, &locals, &mut worlds, toe);
                 }
+            }
+        }
+
+        // 4. Optional half-closed resting fingers for unmapped target finger chains (`--relax-hands`).
+        if !self.relaxed_fingers.is_empty() {
+            for &(node_idx, q_delta_local) in &self.relaxed_fingers {
+                let parent_w = self.target.nodes[node_idx]
+                    .parent
+                    .map_or(Q_ID, |p| world_rot(&worlds[p as usize]));
+                let rest_local_r = world_rot(&self.tgt_rest_l[node_idx]);
+                let new_world_r = q_mul(parent_w, q_mul(q_delta_local, rest_local_r));
+                set_node_world_tr(&self.target, &mut locals, &mut worlds, node_idx, None, new_world_r);
             }
         }
 
