@@ -19,6 +19,10 @@ fn is_zero(value: &f32) -> bool {
     *value == 0.0
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// A scene as written by an agent, before relations and camera wishes are solved into plain
 /// coordinates.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -229,6 +233,9 @@ pub struct LayoutObject {
     /// Does light notice it? Carried into the scene.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub casts: bool,
+    /// When `true`, the object stays in the scene and layout relations but is omitted from rendering.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
     /// What the object is made of.
     #[serde(default)]
     pub build: Build,
@@ -318,6 +325,9 @@ pub struct LayoutCameraKey {
     /// Interpolation mode to the next key.
     #[serde(default)]
     pub ease: LayoutEase,
+    /// Break a spline camera path into a deliberate corner at this key.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub corner: bool,
     /// Plain camera position.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pos: Option<[f32; 3]>,
@@ -641,6 +651,9 @@ pub struct LayoutShot {
     /// Open share of the frame's time (0..=1).
     #[serde(default)]
     pub shutter: f32,
+    /// Curve shape through the camera keys (`"line"` legacy default, `"spline"` smooth curve).
+    #[serde(default, skip_serializing_if = "rendom_scene::ShotPath::is_line")]
+    pub path: rendom_scene::ShotPath,
     /// Static camera or timed list of camera keys.
     pub camera: ShotCamera,
     /// Optional scale overrides for displaying a model group at another scale in this shot.

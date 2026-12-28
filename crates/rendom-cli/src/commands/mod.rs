@@ -16,9 +16,11 @@ mod film;
 pub(crate) mod form;
 mod job;
 mod model;
+mod model_body;
 mod model_rounds;
 mod model_formula;
 mod model_parts;
+mod model_views;
 pub(crate) mod knobs;
 mod play;
 mod probe;
@@ -50,8 +52,10 @@ pub const GROUPS: &[&[Command]] = &[
     bake::COMMANDS,
     form::COMMANDS,
     model::COMMANDS,
+    model_body::COMMANDS,
     model_rounds::COMMANDS,
     model_parts::COMMANDS,
+    model_views::COMMANDS,
     film::COMMANDS,
     export::COMMANDS,
     job::COMMANDS,

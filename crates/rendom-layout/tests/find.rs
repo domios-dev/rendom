@@ -352,6 +352,7 @@ fn find_on_200_object_scene() {
         roll: 0.0,
         seen: Default::default(),
         casts: true,
+        hidden: false,
         look: Some(Name::new("dark").unwrap()),
         build: Default::default(),
         land: None,
@@ -430,6 +431,7 @@ fn find_on_200_object_scene() {
                 roll: 0.0,
                 seen: Default::default(),
                 casts: true,
+                hidden: false,
                 look: Some(Name::new(look).unwrap()),
                 build: Default::default(),
                 land: None,
@@ -471,6 +473,7 @@ fn find_on_200_object_scene() {
             from: When::tick(Tick(0)),
             to: When::tick(Tick(48_000)),
             shutter: 0.0,
+            path: Default::default(),
             camera: ShotCamera::Single(Box::new(CameraSpec {
                 pos: Some([0.0, 120.0, 8.0]),
                 target: Some([0.0, 190.0, 4.0]),

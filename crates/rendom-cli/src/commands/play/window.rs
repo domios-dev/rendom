@@ -1,8 +1,11 @@
 use super::camera::{self, Motion};
+use super::control::ObjectEditRequest;
 use super::gizmo::{Drag as GizmoDrag, Event as GizmoEvent, Gizmo, Handle, Mode};
+use super::path::{CameraPath, KeyPart, focal_mm, vfov_from_mm};
 use super::range::Range;
 use super::timeline::{
-    Choice, Inspector, InspectorAction, Layout, Menu, MorePage, RowMetrics, Transport,
+    Choice, DirtyBar, Inspector, InspectorAction, KeyInspector, KeyInspectorAction, Layout, Menu,
+    MorePage, RowMetrics, Transport,
 };
 use super::{PlayClock, ShotSpan};
 use minifb::{CursorStyle, Key, KeyRepeat, MouseButton, MouseMode, Window};
@@ -30,6 +33,10 @@ pub(super) struct Input {
     orbiting: bool,
     gizmo_drag: Option<GizmoDrag>,
     gizmo_mode: Mode,
+    path_visible: bool,
+    key_part: KeyPart,
+    hovered_path_key: Option<usize>,
+    lens_drag: Option<LensDrag>,
     repeat_at: Option<Instant>,
     row_stage: Option<u8>,
     last_layout: Option<Layout>,
@@ -73,6 +80,19 @@ pub(super) enum CameraAction {
     Copy,
 }
 
+#[derive(Clone, Copy)]
+struct LensDrag {
+    start_x: f32,
+    start_mm: f32,
+    aspect: f32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum LensEvent {
+    Preview(f64),
+    Commit(f64),
+}
+
 pub(super) struct Change {
     pub quit: bool,
     pub seek: bool,
@@ -83,8 +103,13 @@ pub(super) struct Change {
     pub camera: Option<CameraAction>,
     pub motion: Motion,
     pub pick: Option<[f32; 2]>,
+    pub select_key: Option<Option<usize>>,
     pub edit: Option<super::edit::Action>,
+    pub object_edit: Option<ObjectEditRequest>,
     pub gizmo: Option<GizmoEvent>,
+    pub lens_edit: Option<LensEvent>,
+    pub key_toggle_corner: bool,
+    pub key_cycle_ease: bool,
     pub owner: bool,
 }
 
@@ -108,6 +133,10 @@ impl Input {
             orbiting: false,
             gizmo_drag: None,
             gizmo_mode: Mode::Move,
+            path_visible: false,
+            key_part: KeyPart::Pos,
+            hovered_path_key: None,
+            lens_drag: None,
             repeat_at: None,
             row_stage: None,
             last_layout: None,
@@ -236,6 +265,30 @@ impl Input {
         }
     }
 
+    pub fn path_visible(&self) -> bool {
+        self.path_visible
+    }
+
+    pub fn set_path_visible(&mut self, visible: bool) {
+        self.path_visible = visible;
+        if !visible {
+            self.hovered_path_key = None;
+            self.lens_drag = None;
+        }
+    }
+
+    pub fn key_part(&self) -> KeyPart {
+        self.key_part
+    }
+
+    pub fn set_key_part(&mut self, part: KeyPart) {
+        self.key_part = part;
+    }
+
+    pub fn hovered_path_key(&self) -> Option<usize> {
+        self.hovered_path_key
+    }
+
     pub fn layout(&self) -> Option<Layout> {
         self.last_layout
     }
@@ -288,6 +341,10 @@ impl Input {
         picture_size: [u32; 2],
         gizmo: Option<&Gizmo>,
         inspector: Option<Inspector>,
+        camera_path: Option<&CameraPath>,
+        key_inspector: Option<KeyInspector>,
+        dirty_bar: Option<DirtyBar>,
+        selected_key_vfov: Option<f32>,
         row_metrics: RowMetrics,
         free: bool,
         now: Instant,
@@ -304,8 +361,13 @@ impl Input {
             camera: None,
             motion: Motion::default(),
             pick: None,
+            select_key: None,
             edit: None,
+            object_edit: None,
             gizmo: None,
+            lens_edit: None,
+            key_toggle_corner: false,
+            key_cycle_ease: false,
             owner: !keys.is_empty(),
         };
         if change.quit {
@@ -340,6 +402,13 @@ impl Input {
                 CameraAction::Toggle
             });
         }
+        if !ctrl && !alt && once(Key::P) {
+            self.set_path_visible(!self.path_visible);
+            if !self.path_visible {
+                change.select_key = Some(None);
+            }
+            change.redraw = true;
+        }
         if once(Key::Escape) {
             if self.menu.take().is_none() {
                 if self.fullscreen() {
@@ -350,7 +419,19 @@ impl Input {
             }
             self.help = false;
         }
-        if once(Key::H) {
+        if !ctrl && !alt && !shift && once(Key::G) && inspector.is_some() {
+            change.object_edit = Some(ObjectEditRequest::Drop);
+        } else if ctrl && !alt && once(Key::D) && inspector.is_some() {
+            change.object_edit = Some(ObjectEditRequest::Duplicate(None));
+        } else if shift && !alt && !ctrl && once(Key::H) && inspector.is_some() {
+            change.object_edit = Some(ObjectEditRequest::Hide);
+        } else if alt && !ctrl && once(Key::H) {
+            change.object_edit = Some(ObjectEditRequest::UnhideAll);
+        } else if !ctrl && !alt && (once(Key::Delete) || once(Key::Backspace)) && inspector.is_some()
+        {
+            change.object_edit = Some(ObjectEditRequest::Delete);
+        }
+        if !shift && !alt && !ctrl && once(Key::H) {
             self.hidden = !self.hidden;
             self.help = false;
             self.menu = None;
@@ -541,6 +622,8 @@ impl Input {
                     - i8::from(window.is_key_down(negative)) as f32
             };
             let wheel = if over_picture
+                && !key_inspector
+                    .is_some_and(|panel| mouse.is_some_and(|(x, y)| panel.over_lens(x, y)))
                 && !layout.is_some_and(|layout| {
                     mouse.is_some_and(|(x, y)| {
                         layout.over_timeline(x, y) || layout.over_popup(x, y, self.menu, fluid)
@@ -595,6 +678,21 @@ impl Input {
                 change.redraw = true;
             }
         }
+        if scroll != 0.0
+            && let Some((x, y)) = mouse
+            && let Some(panel) = key_inspector
+            && panel.over_lens(x, y)
+            && let Some(vfov) = selected_key_vfov
+        {
+            let aspect_ratio = camera_path.map_or(16.0 / 9.0, |p| p.aspect);
+            let step = if shift { 0.5 } else { 2.0 };
+            let next_mm = (focal_mm(vfov, aspect_ratio) + scroll * step).clamp(12.0, 200.0);
+            change.lens_edit = Some(LensEvent::Commit(f64::from(vfov_from_mm(
+                next_mm,
+                aspect_ratio,
+            ))));
+            change.redraw = true;
+        }
         let full = Range::all(span);
         let range = self.visible_range(span);
         if let Some(((x, y), layout)) = mouse.zip(layout)
@@ -642,16 +740,27 @@ impl Input {
                 && mouse
                     .zip(layout)
                     .is_some_and(|((x, y), layout)| layout.hit(x, y)));
-        window.set_cursor_style(if ruler {
+        let hovered_key = if self.path_visible {
+            mouse.and_then(|(x, y)| camera_path.and_then(|p| p.hit([x, y])))
+        } else {
+            None
+        };
+        change.redraw |= hovered_key != self.hovered_path_key;
+        self.hovered_path_key = hovered_key;
+        let over_lens = self.lens_drag.is_some()
+            || mouse.is_some_and(|(x, y)| key_inspector.is_some_and(|panel| panel.over_lens(x, y)));
+        window.set_cursor_style(if ruler || over_lens {
             CursorStyle::ResizeLeftRight
         } else if self.panning {
             CursorStyle::ClosedHand
         } else if self.gizmo_drag.is_some() {
             CursorStyle::ClosedHand
         } else if hover.is_some()
+            || hovered_key.is_some()
             || mouse.is_some_and(|(x, y)| {
                 gizmo.is_some_and(|item| item.hit([x, y]).is_some())
                     || inspector.is_some_and(|panel| panel.hit(x, y).is_some())
+                    || key_inspector.is_some_and(|panel| panel.hit(x, y).is_some())
             })
         {
             CursorStyle::OpenHand
@@ -672,6 +781,25 @@ impl Input {
             change.redraw = true;
         }
 
+        if let Some(drag) = self.lens_drag {
+            change.redraw |= mouse != self.mouse;
+            let cur_x = mouse.or(self.mouse).map_or(drag.start_x, |(x, _)| x);
+            let gain = if shift { 0.05 } else { 0.25 } / scale.max(0.5);
+            let mut mm = (drag.start_mm + (cur_x - drag.start_x) * gain).clamp(12.0, 200.0);
+            if ctrl {
+                mm = (mm / 5.0).round() * 5.0;
+            }
+            let vfov = f64::from(vfov_from_mm(mm, drag.aspect));
+            if down {
+                if mouse != self.mouse {
+                    change.lens_edit = Some(LensEvent::Preview(vfov));
+                }
+            } else {
+                change.lens_edit = Some(LensEvent::Commit(vfov));
+                self.lens_drag = None;
+                native::capture(window, false);
+            }
+        }
         if let Some(drag) = &self.gizmo_drag {
             change.redraw |= mouse != self.mouse;
             let position = mouse.or(self.mouse).map(|(x, y)| [x, y]);
@@ -727,6 +855,14 @@ impl Input {
                             CameraAction::Film
                         });
                     }
+                    Some(Choice::Path) => {
+                        self.set_path_visible(!self.path_visible);
+                        if !self.path_visible {
+                            change.select_key = Some(None);
+                        }
+                        self.menu = None;
+                        self.menu_scroll = 0;
+                    }
                     Some(Choice::Fullscreen) => {
                         self.full(window, !self.fullscreen());
                         self.menu = None;
@@ -772,14 +908,62 @@ impl Input {
                         }
                         native::capture(window, true);
                     }
+                    None if key_inspector.is_some_and(|panel| panel.contains(x, y)) => {
+                        match key_inspector.and_then(|panel| panel.hit(x, y)) {
+                            Some(KeyInspectorAction::Part(part)) => {
+                                self.set_key_part(part);
+                                change.redraw = true;
+                            }
+                            Some(KeyInspectorAction::Lens) => {
+                                if let Some(vfov) = selected_key_vfov {
+                                    let aspect_ratio = camera_path.map_or(16.0 / 9.0, |p| p.aspect);
+                                    self.lens_drag = Some(LensDrag {
+                                        start_x: x,
+                                        start_mm: focal_mm(vfov, aspect_ratio),
+                                        aspect: aspect_ratio,
+                                    });
+                                    clock.seek(displayed_frame, now);
+                                    clock.set_paused(true, now);
+                                    native::capture(window, true);
+                                }
+                            }
+                            Some(KeyInspectorAction::ToggleCorner) => {
+                                change.key_toggle_corner = true;
+                                change.redraw = true;
+                            }
+                            Some(KeyInspectorAction::CycleEase) => {
+                                change.key_cycle_ease = true;
+                                change.redraw = true;
+                            }
+                            Some(KeyInspectorAction::Edit(action)) => change.edit = Some(action),
+                            None => (),
+                        }
+                    }
                     None if inspector.is_some_and(|panel| panel.contains(x, y)) => {
                         match inspector.and_then(|panel| panel.hit(x, y)) {
                             Some(InspectorAction::Mode(mode)) => {
                                 self.set_gizmo_mode(mode);
                                 change.redraw = true;
                             }
+                            Some(InspectorAction::Drop) => {
+                                change.object_edit = Some(ObjectEditRequest::Drop);
+                            }
+                            Some(InspectorAction::Copy) => {
+                                change.object_edit = Some(ObjectEditRequest::Duplicate(None));
+                            }
+                            Some(InspectorAction::Hide) => {
+                                change.object_edit = Some(ObjectEditRequest::Hide);
+                            }
+                            Some(InspectorAction::Delete) => {
+                                change.object_edit = Some(ObjectEditRequest::Delete);
+                            }
                             Some(InspectorAction::Edit(action)) => change.edit = Some(action),
                             None => (),
+                        }
+                    }
+                    None if dirty_bar.is_some_and(|panel| panel.contains(x, y)) => {
+                        if let Some(action) = dirty_bar.and_then(|panel| panel.hit(x, y)) {
+                            change.edit = Some(action);
                         }
                     }
                     None if !self.pixels
@@ -794,6 +978,13 @@ impl Input {
                         clock.seek(displayed_frame, now);
                         clock.set_paused(true, now);
                         native::capture(window, true);
+                    }
+                    None if !self.pixels
+                        && self.path_visible
+                        && camera_path.is_some_and(|p| p.hit([x, y]).is_some()) =>
+                    {
+                        let key_index = camera_path.and_then(|p| p.hit([x, y]));
+                        change.select_key = Some(key_index);
                     }
                     None if self.pixels && y < size.1.saturating_sub(reserve) as f32 => {
                         self.panning = true;

@@ -124,6 +124,9 @@ impl World {
         let mut joined: Vec<PieceRest> = Vec::new();
         let mut groups = Vec::new();
         for object in scene.by_name() {
+            if object.hidden {
+                continue;
+            }
             if let rendom_scene::Build::Copies { of, hang: Some(line), .. } = &object.build {
                 let variants = std::iter::repeat_n(&of[0], usize::from(line.links))
                     .chain(line.bodies.iter().map(|body| &body.model));

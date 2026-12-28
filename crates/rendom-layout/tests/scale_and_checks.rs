@@ -296,6 +296,7 @@ fn each_of_the_seven_scale_codes_is_caught() {
             roll: 0.0,
             seen: Default::default(),
             casts: true,
+            hidden: false,
             look: Some(Name::new("coat").unwrap()),
             build: Default::default(),
             land: None,
@@ -359,6 +360,7 @@ fn each_of_the_seven_scale_codes_is_caught() {
             roll: 0.0,
             seen: Default::default(),
             casts: true,
+            hidden: false,
             look: None,
             build: Default::default(),
             land: None,
@@ -371,6 +373,7 @@ fn each_of_the_seven_scale_codes_is_caught() {
             from: When::tick(Tick(0)),
             to: When::tick(Tick(48_000)),
             shutter: 0.0,
+            path: Default::default(),
             camera: ShotCamera::Single(Box::new(CameraSpec {
                 pos: Some([0.0, -5.0, 2.0]),
                 target: Some([0.0, 200.0, 2.0]),

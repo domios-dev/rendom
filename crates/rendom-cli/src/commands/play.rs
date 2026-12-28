@@ -8,6 +8,7 @@ mod frame_store;
 mod gizmo;
 mod icons;
 mod panels;
+mod path;
 mod player;
 mod prefetch;
 mod present;

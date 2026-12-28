@@ -1,7 +1,7 @@
 //! The state of the film at one tick: a pure function, no graphics card.
 
 use crate::check::{camera_of, check_camera, key_order, track_of};
-use crate::scene::{Build, CameraKey, Ease, Object, Scene, Shot};
+use crate::scene::{Build, CameraKey, Ease, Object, Scene, Shot, ShotPath};
 use rendom_core::math::{Turn, Vec3, add, rotate};
 use rendom_core::{Camera, Error, Failure, FilmTime, Name, ObjectId, Strikes, Tick, When};
 use rendom_motion::evaluate::known_operators;
@@ -105,9 +105,17 @@ pub fn camera_at(scene: &Scene, strikes: &Strikes, tick: Tick) -> Result<Camera,
 
 fn evaluate_camera(shot: &Shot, strikes: &Strikes, tick: Tick) -> Result<Camera, Error> {
     let of = camera_of(&shot.name);
-    let keys = shot.camera.iter();
-    let keys = keys.map(|key| (&key.at, key.ease, camera_to_array(&key.camera)));
-    let camera = array_to_camera(eval_keys(&in_order(&of, keys, strikes)?, tick)?);
+    let mut keys: Vec<(Tick, Ease, bool, [f64; 11])> = Vec::with_capacity(shot.camera.len());
+    for key in &shot.camera {
+        let at = key.at.resolve(strikes)?;
+        if let Some((before, ..)) = keys.last()
+            && at <= *before
+        {
+            return Err(key_order(&of, at, *before));
+        }
+        keys.push((at, key.ease, key.corner, camera_to_array(&key.camera)));
+    }
+    let camera = array_to_camera(eval_camera_keys(shot.path, &keys, tick)?);
     // Each key is good, and still the way between two may lead through the target.
     if let Some(fault) = check_camera(&camera) {
         return Err(Error::new(
@@ -472,6 +480,144 @@ fn array_to_camera(a: [f64; 11]) -> Camera {
         aperture: a[8] as f32,
         shift: [a[9] as f32, a[10] as f32],
     }
+}
+
+/// Evaluates camera keys with shot-level path shape (`Line` or `Spline`), per-key `corner`, and
+/// per-stretch speed `ease`.
+fn eval_camera_keys<const N: usize>(
+    path: ShotPath,
+    keys: &[(Tick, Ease, bool, [f64; N])],
+    tick: Tick,
+) -> Result<[f64; N], Error> {
+    if keys.is_empty() {
+        return Err(Error::new(
+            Failure::Refused,
+            "scene.no_keys",
+            "a track or camera has no keys",
+            "give it at least one key",
+        ));
+    }
+    if keys.len() == 1 || tick < keys[0].0 {
+        return Ok(keys[0].3);
+    }
+    let mut i = 0usize;
+    while i + 1 < keys.len() && keys[i + 1].0 <= tick {
+        i += 1;
+    }
+    if i + 1 == keys.len() || keys[i].0 == tick {
+        return Ok(keys[i].3);
+    }
+
+    let (t0, ease, _, v0) = keys[i];
+    let (t1, _, _, v1) = keys[i + 1];
+    let u = (tick - t0).0 as f64 / (t1 - t0).0 as f64;
+    if ease == Ease::Hold {
+        return Ok(v0);
+    }
+    let shaped = match ease {
+        Ease::Line | Ease::Spline => u,
+        Ease::Smooth => u * u * (3.0 - 2.0 * u),
+        Ease::In => u * u,
+        Ease::Out => {
+            let r = 1.0 - u;
+            1.0 - r * r
+        }
+        Ease::Hold => unreachable!(),
+    };
+
+    let use_spline = path == ShotPath::Spline || ease == Ease::Spline;
+    if !use_spline {
+        return Ok(std::array::from_fn(|c| v0[c] + (v1[c] - v0[c]) * shaped));
+    }
+    Ok(eval_pchip_camera_segment(keys, i, shaped, path == ShotPath::Spline))
+}
+
+/// Evaluates camera segment `(i, i + 1)` at parameter `u in (0, 1)` using monotone cubic Hermite
+/// interpolation (Fritsch-Carlson / Fritsch-Butland PCHIP) over the maximal contiguous spline run
+/// containing `i`, breaking at `Ease::Hold` stretches or any interior key with `corner == true`.
+fn eval_pchip_camera_segment<const N: usize>(
+    keys: &[(Tick, Ease, bool, [f64; N])],
+    i: usize,
+    u: f64,
+    shot_spline: bool,
+) -> [f64; N] {
+    let seg_is_spline = |seg: usize| {
+        if shot_spline {
+            keys[seg].1 != Ease::Hold
+        } else {
+            keys[seg].1 == Ease::Spline
+        }
+    };
+    let mut start = i;
+    while start > 0
+        && !keys[start].2
+        && seg_is_spline(start - 1)
+        && keys[start - 1].0 < keys[start].0
+    {
+        start -= 1;
+    }
+    let mut end = i + 1;
+    while end + 1 < keys.len()
+        && !keys[end].2
+        && seg_is_spline(end)
+        && keys[end].0 < keys[end + 1].0
+    {
+        end += 1;
+    }
+
+    let run_len = end - start + 1;
+    let h_i = (keys[i + 1].0 - keys[i].0).seconds();
+    let u2 = u * u;
+    let u3 = u2 * u;
+    let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+    let h10 = u3 - 2.0 * u2 + u;
+    let h01 = -2.0 * u3 + 3.0 * u2;
+    let h11 = u3 - u2;
+
+    let seg_h = |k: usize| (keys[k + 1].0 - keys[k].0).seconds();
+    let seg_d = |k: usize, c: usize| (keys[k + 1].3[c] - keys[k].3[c]) / seg_h(k);
+
+    let slope = |k: usize, c: usize| -> f64 {
+        if run_len == 2 {
+            return seg_d(start, c);
+        }
+        if k == start {
+            let h0 = seg_h(start);
+            let h1 = seg_h(start + 1);
+            let d0 = seg_d(start, c);
+            let d1 = seg_d(start + 1, c);
+            let m = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
+            clamp_endpoint_slope(m, d0)
+        } else if k == end {
+            let h0 = seg_h(end - 1);
+            let h1 = seg_h(end - 2);
+            let d0 = seg_d(end - 1, c);
+            let d1 = seg_d(end - 2, c);
+            let m = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
+            clamp_endpoint_slope(m, d0)
+        } else {
+            let h_prev = seg_h(k - 1);
+            let h_next = seg_h(k);
+            let d_prev = seg_d(k - 1, c);
+            let d_next = seg_d(k, c);
+            if d_prev * d_next <= 0.0 {
+                0.0
+            } else {
+                let w1 = 2.0 * h_next + h_prev;
+                let w2 = h_next + 2.0 * h_prev;
+                (w1 + w2) / (w1 / d_prev + w2 / d_next)
+            }
+        }
+    };
+
+    std::array::from_fn(|c| {
+        let y0 = keys[i].3[c];
+        let y1 = keys[i + 1].3[c];
+        let m0 = slope(i, c);
+        let m1 = slope(i + 1, c);
+        let y = h00 * y0 + h10 * h_i * m0 + h01 * y1 + h11 * h_i * m1;
+        y.clamp(y0.min(y1), y0.max(y1))
+    })
 }
 
 /// Evaluates a list of time-ordered keys at `tick`.

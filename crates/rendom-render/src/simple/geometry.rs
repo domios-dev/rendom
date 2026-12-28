@@ -1240,7 +1240,7 @@ impl Geometry {
             });
         }
         let planes = scene.by_name().into_iter();
-        let planes = planes.filter(|object| matches!(object.build, Build::Plane));
+        let planes = planes.filter(|object| !object.hidden && matches!(object.build, Build::Plane));
         let live_objects = field_ids(scene);
         let (field, numbers) = match &scene.film.distance {
             _ if !whole => (None, None),
@@ -1481,7 +1481,12 @@ impl Geometry {
 
 /// The object IDs that a rendered shared field can hit.
 pub(crate) fn field_ids(scene: &Scene) -> Vec<u32> {
-    let mut ids: Vec<_> = scene.objects.iter().filter(|o| o.is_film_field()).map(|o| o.id().0).collect();
+    let mut ids: Vec<_> = scene
+        .objects
+        .iter()
+        .filter(|o| !o.hidden && o.is_film_field())
+        .map(|o| o.id().0)
+        .collect();
     ids.sort_unstable();
     ids
 }

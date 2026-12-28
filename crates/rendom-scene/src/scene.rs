@@ -193,6 +193,9 @@ pub struct Object {
     /// sparks, birds.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub casts: bool,
+    /// When `true`, the object stays in the scene and layout relations but is omitted from rendering.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
     /// What it is made of.
     #[serde(default)]
     pub build: Build,
@@ -850,14 +853,40 @@ pub struct Track {
     pub keys: Vec<TrackKey>,
 }
 
+/// Curve shape through a shot's camera keys.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShotPath {
+    /// Straight segments between keys unless a key sets `ease: "spline"` (legacy default).
+    #[default]
+    Line,
+    /// Monotone cubic Hermite (PCHIP) spline through keys: continuous place and speed, never
+    /// overshoots; breaks into a deliberate corner only at keys with `corner: true`.
+    Spline,
+}
+
+impl ShotPath {
+    /// The legacy default, which is omitted when serialising.
+    pub fn is_line(&self) -> bool {
+        *self == Self::Line
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// The camera at one time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CameraKey {
     /// When.
     pub at: When,
-    /// The way to the next key.
+    /// Speed along the stretch to the next key.
     #[serde(default)]
     pub ease: Ease,
+    /// Break a spline camera path into a deliberate corner at this key.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub corner: bool,
     /// Place, target and lens.
     #[serde(flatten)]
     pub camera: Camera,
@@ -876,6 +905,9 @@ pub struct Shot {
     /// How much of each frame's time the shutter is open, 0 to 1. 0: no motion blur.
     #[serde(default)]
     pub shutter: f32,
+    /// Curve shape through the camera keys (`"line"` default for old scenes, `"spline"` for smooth paths).
+    #[serde(default, skip_serializing_if = "ShotPath::is_line")]
+    pub path: ShotPath,
     /// The camera, in the order of time.
     pub camera: Vec<CameraKey>,
 }

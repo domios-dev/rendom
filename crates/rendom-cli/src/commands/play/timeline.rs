@@ -6,6 +6,7 @@ use rendom_sheet::font::Typeface;
 
 use super::frame_store::{Band, HoverImage, Readiness, Thumbnail};
 use super::gizmo::{Gizmo, Handle, Mode};
+use super::path::{CameraPath, KeyPart, PathKey, focal_mm};
 use super::range::Range;
 use super::style::look::*;
 use std::sync::Arc;
@@ -56,6 +57,7 @@ pub(super) enum Choice {
     Pixels,
     Fullscreen,
     Camera(bool),
+    Path,
     View(rendom_render::View),
     Dismiss,
 }
@@ -124,6 +126,8 @@ pub(super) struct Timeline {
     popup: Surface,
     top: Surface,
     camera: Surface,
+    path_button: Surface,
+    path_overlay: Surface,
     badge: Surface,
     preview: Surface,
     marker: [Surface; 5],
@@ -145,6 +149,8 @@ impl Default for Timeline {
             popup: Surface::default(),
             top: Surface::default(),
             camera: Surface::default(),
+            path_button: Surface::default(),
+            path_overlay: Surface::default(),
             badge: Surface::default(),
             preview: Surface::default(),
             marker: std::array::from_fn(|_| Surface::default()),
@@ -175,8 +181,14 @@ pub(super) struct View<'a> {
     pub status: Option<&'a str>,
     pub details: bool,
     pub outline: Option<([i32; 4], &'a str)>,
+    pub camera_path: Option<(&'a CameraPath, Option<usize>, Option<usize>)>,
     pub gizmo: Option<(&'a Gizmo, Option<Handle>)>,
     pub inspector: Option<Inspector>,
+    pub key_inspector: Option<KeyInspector>,
+    pub dirty_bar: Option<DirtyBar>,
+    pub selected_key: Option<&'a PathKey>,
+    pub key_part: KeyPart,
+    pub path_visible: bool,
     pub chosen: Option<&'a str>,
     pub chosen_pose: Option<([f32; 3], [f32; 3])>,
     pub edit_mode: Mode,
@@ -189,6 +201,10 @@ pub(super) struct View<'a> {
 #[derive(Clone)]
 pub(super) enum InspectorAction {
     Mode(Mode),
+    Drop,
+    Copy,
+    Hide,
+    Delete,
     Edit(super::edit::Action),
 }
 
@@ -197,6 +213,7 @@ pub(super) enum InspectorAction {
 pub(super) struct Inspector {
     bounds: [i32; 4],
     modes: [[i32; 4]; 3],
+    actions: [[i32; 4]; 4],
     undo: [i32; 4],
     save: [i32; 4],
     dirty: bool,
@@ -219,8 +236,9 @@ impl Inspector {
         let mode_y = pad + layout.px(24.0);
         let mode_h = layout.px(INSPECTOR_MODE_HEIGHT);
         let values_y = mode_y + mode_h + layout.px(10.0);
-        let buttons_y = values_y + layout.px(if three_axes { 70.0 } else { 36.0 });
+        let actions_y = values_y + layout.px(if three_axes { 70.0 } else { 36.0 });
         let btn_h = layout.px(CONTROL_HEIGHT);
+        let buttons_y = actions_y + btn_h + layout.px(8.0);
         let height = buttons_y + btn_h + pad;
         let y = inset + layout.px(TOP_CONTROL_HEIGHT + TOP_CONTROL_GAP);
         let clear = layout.px(INSPECTOR_CLEARANCE + GIZMO_ARM) as f32;
@@ -249,6 +267,18 @@ impl Inspector {
                 mode_h,
             ],
         ];
+        let act_w = (inner - 3 * gap) / 4;
+        let actions = [
+            [x + pad, y + actions_y, act_w, btn_h],
+            [x + pad + act_w + gap, y + actions_y, act_w, btn_h],
+            [x + pad + 2 * (act_w + gap), y + actions_y, act_w, btn_h],
+            [
+                x + pad + 3 * (act_w + gap),
+                y + actions_y,
+                inner - 3 * (act_w + gap),
+                btn_h,
+            ],
+        ];
         let save_w = layout.px(INSPECTOR_SAVE_WIDTH);
         let undo_w = layout.px(INSPECTOR_UNDO_WIDTH);
         let action_gap = layout.px(6.0);
@@ -257,6 +287,7 @@ impl Inspector {
         Self {
             bounds: [x, y, width, height],
             modes,
+            actions,
             undo: [undo_x, y + buttons_y, undo_w, btn_h],
             save: [save_x, y + buttons_y, save_w, btn_h],
             dirty,
@@ -275,10 +306,194 @@ impl Inspector {
                 return Some(InspectorAction::Mode(mode));
             }
         }
+        for (rect, act) in self.actions.into_iter().zip([
+            InspectorAction::Drop,
+            InspectorAction::Copy,
+            InspectorAction::Hide,
+            InspectorAction::Delete,
+        ]) {
+            if contains_rect(rect, x, y) {
+                return Some(act);
+            }
+        }
         if self.dirty && contains_rect(self.save, x, y) {
             Some(InspectorAction::Edit(super::edit::Action::Save))
         } else if self.can_undo && contains_rect(self.undo, x, y) {
             Some(InspectorAction::Edit(super::edit::Action::Undo))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum KeyInspectorAction {
+    Part(KeyPart),
+    Lens,
+    ToggleCorner,
+    CycleEase,
+    Edit(super::edit::Action),
+}
+
+/// Physical rectangles for the selected camera key inspector (210 px card).
+#[derive(Clone, Copy)]
+pub(super) struct KeyInspector {
+    pub bounds: [i32; 4],
+    parts: [[i32; 4]; 2],
+    pub lens: [i32; 4],
+    curve: [i32; 4],
+    speed: [i32; 4],
+    undo: [i32; 4],
+    save: [i32; 4],
+    dirty: bool,
+    can_undo: bool,
+}
+
+impl KeyInspector {
+    pub fn new(
+        layout: Layout,
+        path: &CameraPath,
+        gizmo_centre: Option<[f32; 2]>,
+        dirty: bool,
+        can_undo: bool,
+    ) -> Self {
+        let inset = layout.px(INSPECTOR_INSET);
+        let pad = layout.px(INSPECTOR_PADDING);
+        let width = layout.px(INSPECTOR_WIDTH);
+        let inner = width - 2 * pad;
+        let mode_y = pad + layout.px(24.0);
+        let mode_h = layout.px(INSPECTOR_MODE_HEIGHT);
+        let values_y = mode_y + mode_h + layout.px(10.0);
+        let curve_y = values_y + layout.px(36.0);
+        let btn_h = layout.px(CONTROL_HEIGHT);
+        let buttons_y = curve_y + btn_h + layout.px(8.0);
+        let height = buttons_y + btn_h + pad;
+        let top_y = inset + layout.px(TOP_CONTROL_HEIGHT + TOP_CONTROL_GAP);
+        let bottom_y = (layout.top - inset - height).max(top_y);
+        let left_x = inset;
+        let right_x = (layout.width - inset - width).max(inset);
+        let path_clear = layout.px(INSPECTOR_CLEARANCE) as f32;
+        let gizmo_clear = layout.px(INSPECTOR_CLEARANCE + GIZMO_ARM) as f32;
+        let candidates = [
+            (right_x, top_y),
+            (left_x, top_y),
+            (right_x, bottom_y),
+            (left_x, bottom_y),
+        ];
+        let (x, y) = candidates
+            .into_iter()
+            .find(|&(cx, cy)| {
+                let rect = [cx, cy, width, height];
+                let hits_path = path.collides(rect, path_clear);
+                let hits_gizmo = gizmo_centre.is_some_and(|[gx, gy]| {
+                    gx >= cx as f32 - gizmo_clear
+                        && gx <= (cx + width) as f32 + gizmo_clear
+                        && gy >= cy as f32 - gizmo_clear
+                        && gy <= (cy + height) as f32 + gizmo_clear
+                });
+                !hits_path && !hits_gizmo
+            })
+            .unwrap_or((right_x, top_y));
+        let gap = layout.px(CAMERA_SEGMENT_GAP);
+        let pill = (inner - gap) / 2;
+        let parts = [
+            [x + pad, y + mode_y, pill, mode_h],
+            [x + pad + pill + gap, y + mode_y, inner - pill - gap, mode_h],
+        ];
+        let lens = [x + pad, y + values_y, layout.px(66.0), layout.px(32.0)];
+        let curve = [x + pad, y + curve_y, pill, btn_h];
+        let speed = [x + pad + pill + gap, y + curve_y, inner - pill - gap, btn_h];
+        let save_w = layout.px(INSPECTOR_SAVE_WIDTH);
+        let undo_w = layout.px(INSPECTOR_UNDO_WIDTH);
+        let action_gap = layout.px(6.0);
+        let save_x = x + width - pad - save_w;
+        let undo_x = save_x - action_gap - undo_w;
+        Self {
+            bounds: [x, y, width, height],
+            parts,
+            lens,
+            curve,
+            speed,
+            undo: [undo_x, y + buttons_y, undo_w, btn_h],
+            save: [save_x, y + buttons_y, save_w, btn_h],
+            dirty,
+            can_undo,
+        }
+    }
+
+    pub fn contains(self, x: f32, y: f32) -> bool {
+        contains_rect(self.bounds, x, y)
+    }
+
+    pub fn over_lens(self, x: f32, y: f32) -> bool {
+        contains_rect(self.lens, x, y)
+    }
+
+    pub fn hit(self, x: f32, y: f32) -> Option<KeyInspectorAction> {
+        for (rect, part) in self.parts.into_iter().zip([KeyPart::Pos, KeyPart::Target]) {
+            if contains_rect(rect, x, y) {
+                return Some(KeyInspectorAction::Part(part));
+            }
+        }
+        if contains_rect(self.lens, x, y) {
+            return Some(KeyInspectorAction::Lens);
+        }
+        if contains_rect(self.curve, x, y) {
+            return Some(KeyInspectorAction::ToggleCorner);
+        }
+        if contains_rect(self.speed, x, y) {
+            return Some(KeyInspectorAction::CycleEase);
+        }
+        if self.dirty && contains_rect(self.save, x, y) {
+            Some(KeyInspectorAction::Edit(super::edit::Action::Save))
+        } else if self.can_undo && contains_rect(self.undo, x, y) {
+            Some(KeyInspectorAction::Edit(super::edit::Action::Undo))
+        } else {
+            None
+        }
+    }
+}
+
+/// Compact 210×56 bottom-right edit-action panel shown only while dirty and no inspector is open.
+#[derive(Clone, Copy)]
+pub(super) struct DirtyBar {
+    pub bounds: [i32; 4],
+    undo: [i32; 4],
+    save: [i32; 4],
+    can_undo: bool,
+}
+
+impl DirtyBar {
+    pub fn new(layout: Layout, can_undo: bool) -> Self {
+        let inset = layout.px(INSPECTOR_INSET);
+        let pad = layout.px(INSPECTOR_PADDING);
+        let width = layout.px(INSPECTOR_WIDTH);
+        let btn_h = layout.px(CONTROL_HEIGHT);
+        let height = btn_h + 2 * pad; // 56 logical px
+        let x = (layout.width - inset - width).max(inset);
+        let y = (layout.top - inset - height).max(inset);
+        let save_w = layout.px(48.0);
+        let undo_w = layout.px(40.0);
+        let gap = layout.px(6.0);
+        let save_x = x + width - pad - save_w;
+        let undo_x = save_x - gap - undo_w;
+        Self {
+            bounds: [x, y, width, height],
+            undo: [undo_x, y + pad, undo_w, btn_h],
+            save: [save_x, y + pad, save_w, btn_h],
+            can_undo,
+        }
+    }
+
+    pub fn contains(self, x: f32, y: f32) -> bool {
+        contains_rect(self.bounds, x, y)
+    }
+
+    pub fn hit(self, x: f32, y: f32) -> Option<super::edit::Action> {
+        if contains_rect(self.save, x, y) {
+            Some(super::edit::Action::Save)
+        } else if self.can_undo && contains_rect(self.undo, x, y) {
+            Some(super::edit::Action::Undo)
         } else {
             None
         }
@@ -693,6 +908,10 @@ impl Layout {
                 if contains((left, half * 2)) {
                     return Some(Choice::Camera(x >= left + half));
                 }
+                let path_x = left + self.px(CAMERA_SEGMENTS_WIDTH + TOP_CONTROL_GAP);
+                if contains((path_x, self.px(PATH_SLOT_WIDTH))) {
+                    return Some(Choice::Path);
+                }
             }
         }
         let button_top = self.top + (self.height - self.px(CONTROL_HEIGHT)) / 2;
@@ -882,6 +1101,69 @@ fn paint_ellipsis(canvas: &mut Canvas, cx: i32, cy: i32, scale: f32, colour: [u8
     let step = (5.0 * scale).round().max(4.0) as i32;
     for dx in [-step, 0, step] {
         rounded(canvas, cx + dx - d / 2, cy - d / 2, d, d, r, colour);
+    }
+}
+
+/// Renders the 16x16 `path.svg` glyph (cubic S-curve with two 1.5px endpoint rings).
+fn paint_path_icon(canvas: &mut Canvas, cx: i32, cy: i32, scale: f32, colour: [u8; 3]) {
+    let s = scale;
+    let ox = cx as f32 - 8.0 * s;
+    let oy = cy as f32 - 8.0 * s;
+    let pt = |x: f32, y: f32| [ox + x * s, oy + y * s];
+    let p0 = pt(4.5, 12.0);
+    let c1 = pt(14.0, 12.0);
+    let c2 = pt(1.0, 4.0);
+    let p3 = pt(11.5, 4.0);
+    let eval = |t: f32| {
+        let u = 1.0 - t;
+        [
+            u * u * u * p0[0] + 3.0 * u * u * t * c1[0] + 3.0 * u * t * t * c2[0] + t * t * t * p3[0],
+            u * u * u * p0[1] + 3.0 * u * u * t * c1[1] + 3.0 * u * t * t * c2[1] + t * t * t * p3[1],
+        ]
+    };
+    let stroke = 1.4 * s;
+    let radius = stroke * 0.5 + 0.5;
+    let segs = 16usize;
+    let mut prev = eval(0.0);
+    for i in 1..=segs {
+        let next = eval(i as f32 / segs as f32);
+        let span = [next[0] - prev[0], next[1] - prev[1]];
+        let denom = (span[0] * span[0] + span[1] * span[1]).max(0.001);
+        let x0 = (prev[0].min(next[0]) - radius).floor() as i32;
+        let x1 = (prev[0].max(next[0]) + radius).ceil() as i32;
+        let y0 = (prev[1].min(next[1]) - radius).floor() as i32;
+        let y1 = (prev[1].max(next[1]) + radius).ceil() as i32;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let px = x as f32 + 0.5;
+                let py = y as f32 + 0.5;
+                let t = (((px - prev[0]) * span[0] + (py - prev[1]) * span[1]) / denom)
+                    .clamp(0.0, 1.0);
+                let d = (px - (prev[0] + span[0] * t)).hypot(py - (prev[1] + span[1] * t));
+                let a = ((radius - d).clamp(0.0, 1.0) * 255.0).round() as u8;
+                if a > 0 {
+                    canvas.blend_pixel(x, y, colour, a);
+                }
+            }
+        }
+        prev = next;
+    }
+    for [ex, ey] in [pt(3.0, 12.0), pt(13.0, 4.0)] {
+        let r = 1.6 * s;
+        let x0 = (ex - r - 1.0).floor() as i32;
+        let x1 = (ex + r + 1.0).ceil() as i32;
+        let y0 = (ey - r - 1.0).floor() as i32;
+        let y1 = (ey + r + 1.0).ceil() as i32;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let d = (x as f32 + 0.5 - ex).hypot(y as f32 + 0.5 - ey);
+                let ring = ((r + 0.5 - d).clamp(0.0, 1.0)) * ((d - (r - 1.3 * s)).clamp(0.0, 1.0));
+                let a = (ring * 255.0).round() as u8;
+                if a > 0 {
+                    canvas.blend_pixel(x, y, colour, a);
+                }
+            }
+        }
     }
 }
 
@@ -1516,8 +1798,23 @@ impl Timeline {
                 }
             }
         }
+        if let Some((camera_path, selected, hovered)) = view.camera_path
+            && let Some([x0, y0, x1, y1]) = camera_path.bounds
+        {
+            let w = x1 - x0;
+            let h = y1 - y0;
+            if w > 0 && h > 0 {
+                let mut canvas =
+                    Canvas::new(w as u32, h as u32, BACKGROUND)?.with_background_alpha(0);
+                camera_path.paint(&mut canvas, font, [x0 as f32, y0 as f32], selected, hovered);
+                panels.push(
+                    self.path_overlay
+                        .finish(12, (x0 as u32, y0 as u32), canvas, 0, 255)?,
+                );
+            }
+        }
         if let Some((gizmo, active)) = view.gizmo {
-            let margin = px(GIZMO_ARM + GIZMO_END + 2.0 * HELP_LABEL);
+            let margin = px(GIZMO_ARM + GIZMO_END + 4.0 * HELP_LABEL);
             let [cx, cy] = gizmo.centre.map(|v| v.round() as i32);
             let x = (cx - margin).max(0);
             let y = (cy - margin).max(0);
@@ -1530,7 +1827,10 @@ impl Timeline {
             if right > x && bottom > y {
                 let mut canvas = Canvas::new((right - x) as u32, (bottom - y) as u32, BACKGROUND)?
                     .with_background_alpha(0);
-                gizmo.paint(&mut canvas, font, [x as f32, y as f32], active);
+                let avoid = view
+                    .camera_path
+                    .and_then(|(p, sel, _)| p.selected_avoid_rect(sel, font));
+                gizmo.paint(&mut canvas, font, [x as f32, y as f32], active, avoid);
                 panels.push(
                     self.gizmo
                         .finish(13, (x as u32, y as u32), canvas, 0, 255)?,
@@ -1673,6 +1973,45 @@ impl Timeline {
                     );
                 }
             }
+            for (act_i, (rect, label)) in place
+                .actions
+                .into_iter()
+                .zip(["Drop", "Copy", "Hide", "Del"])
+                .enumerate()
+            {
+                let [left, top, w, h] = rect;
+                let [left, top] = [left - x, top - y];
+                let hovered = view
+                    .pointer
+                    .is_some_and(|(px, py)| contains_rect(rect, px, py));
+                let pressed = hovered && view.controls.pressed.is_some();
+                if pressed || hovered {
+                    rounded(
+                        &mut canvas,
+                        left,
+                        top,
+                        w,
+                        h,
+                        px(BUTTON_RADIUS),
+                        if pressed { PRESSED_FILL } else { HOVER_FILL },
+                    );
+                }
+                let size = TIME_LABEL * scale;
+                let text_x = left + (w - font.measure(label, size).0 as i32) / 2;
+                let ink = if act_i == 3 && hovered {
+                    ERROR
+                } else {
+                    MAIN_TEXT
+                };
+                font.draw(
+                    &mut canvas,
+                    text_x,
+                    top + px((CONTROL_HEIGHT - 16.0) / 2.0),
+                    label,
+                    size,
+                    ink,
+                );
+            }
             if view.dirty {
                 let label = "Not saved";
                 let size = HELP_LABEL * scale;
@@ -1719,6 +2058,292 @@ impl Timeline {
                     top + px((CONTROL_HEIGHT - 16.0) / 2.0),
                     label,
                     size,
+                    ink,
+                );
+            }
+            panels.push(
+                self.inspector
+                    .finish(14, (x as u32, y as u32), canvas, radius, 255)?,
+            );
+        } else if let Some((place, key)) = view.key_inspector.zip(view.selected_key) {
+            let [x, y, width, height] = place.bounds;
+            let pad = px(INSPECTOR_PADDING);
+            let edge = px(PANEL_EDGE_WIDTH).max(1);
+            let radius = px(PANEL_RADIUS);
+            let mut canvas = panel(width, height, radius, edge, OVERLAY_PANEL)?;
+            let title = format!("Key {:02}", key.index + 1);
+            font.draw(&mut canvas, pad, pad, &title, MAIN_LABEL * scale, MAIN_TEXT);
+            let frame_lbl = format!("F {:05}", key.frame);
+            let fw = font.measure(&frame_lbl, HELP_LABEL * scale).0 as i32;
+            font.draw(
+                &mut canvas,
+                width - pad - fw,
+                pad + px(2.0),
+                &frame_lbl,
+                HELP_LABEL * scale,
+                SECONDARY_TEXT,
+            );
+            for (rect, part, label) in [
+                (place.parts[0], KeyPart::Pos, "Pos"),
+                (place.parts[1], KeyPart::Target, "Target"),
+            ] {
+                let [left, top, w, h] = rect;
+                let [left, top] = [left - x, top - y];
+                let selected = view.key_part == part;
+                let hovered = view.pointer.is_some_and(|(px, py)| contains_rect(rect, px, py));
+                if selected || hovered {
+                    rounded(
+                        &mut canvas,
+                        left,
+                        top,
+                        w,
+                        h,
+                        px(BUTTON_RADIUS),
+                        if selected {
+                            ACTIVE_DARK_FILL
+                        } else {
+                            HOVER_FILL
+                        },
+                    );
+                }
+                let size = TIME_LABEL * scale;
+                let text_x = left + (w - font.measure(label, size).0 as i32) / 2;
+                let ink = if selected {
+                    ACTIVE_ORANGE
+                } else if hovered {
+                    MAIN_TEXT
+                } else {
+                    SECONDARY_TEXT
+                };
+                font.draw(
+                    &mut canvas,
+                    text_x,
+                    top + px((INSPECTOR_MODE_HEIGHT - 16.0) / 2.0),
+                    label,
+                    size,
+                    ink,
+                );
+            }
+            let values_y = place.lens[1] - y;
+            let label_size = HELP_LABEL * scale;
+            let value_size = TIME_LABEL * scale;
+            let lens_hovered = view
+                .pointer
+                .is_some_and(|(px, py)| contains_rect(place.lens, px, py));
+            if lens_hovered {
+                rounded(
+                    &mut canvas,
+                    place.lens[0] - x - px(3.0),
+                    values_y - px(2.0),
+                    place.lens[2] + px(6.0),
+                    place.lens[3] + px(2.0),
+                    px(BUTTON_RADIUS),
+                    HOVER_FILL,
+                );
+            }
+            font.draw(&mut canvas, pad, values_y, "Lens", label_size, SECONDARY_TEXT);
+            let aspect = view
+                .camera_path
+                .map_or(16.0 / 9.0, |(p, _, _)| p.aspect);
+            let mm = focal_mm(key.vfov, aspect);
+            tabular(
+                font,
+                &mut canvas,
+                pad,
+                values_y + px(14.0),
+                &format!("{mm:.0} mm"),
+                value_size,
+                if lens_hovered { ACTIVE_ORANGE } else { MAIN_TEXT },
+            );
+            let right_col = pad + px(72.0);
+            let (coord_lbl, [cx, cy, cz]) = match view.key_part {
+                KeyPart::Pos => ("Pos", key.pos),
+                KeyPart::Target => ("Target", key.target),
+            };
+            font.draw(
+                &mut canvas,
+                right_col,
+                values_y,
+                coord_lbl,
+                label_size,
+                SECONDARY_TEXT,
+            );
+            let coord_text = fit_label(
+                font,
+                &format!("{cx:.1}, {cy:.1}, {cz:.1}"),
+                value_size,
+                (width - pad - right_col).max(24) as usize,
+            );
+            tabular(
+                font,
+                &mut canvas,
+                right_col,
+                values_y + px(14.0),
+                &coord_text,
+                value_size,
+                MAIN_TEXT,
+            );
+            let spline_shot = view.camera_path.is_some_and(|(p, _, _)| p.spline);
+            let curve_label = if !spline_shot {
+                "Line"
+            } else if key.corner {
+                "Corner"
+            } else {
+                "Smooth"
+            };
+            let speed_label = match key.ease {
+                rendom_scene::Ease::Line | rendom_scene::Ease::Spline => "Even",
+                rendom_scene::Ease::Smooth => "Ease",
+                rendom_scene::Ease::In => "Ease in",
+                rendom_scene::Ease::Out => "Ease out",
+                rendom_scene::Ease::Hold => "Hold",
+            };
+            for (rect, label, highlighted) in [
+                (place.curve, curve_label, spline_shot && key.corner),
+                (
+                    place.speed,
+                    speed_label,
+                    !matches!(
+                        key.ease,
+                        rendom_scene::Ease::Line | rendom_scene::Ease::Spline
+                    ),
+                ),
+            ] {
+                let [left, top, w, h] = rect;
+                let [left, top] = [left - x, top - y];
+                let hovered = view
+                    .pointer
+                    .is_some_and(|(px, py)| contains_rect(rect, px, py));
+                let pressed = hovered && view.controls.pressed.is_some();
+                let fill = if pressed {
+                    Some(PRESSED_FILL)
+                } else if highlighted {
+                    Some(ACTIVE_DARK_FILL)
+                } else if hovered {
+                    Some(HOVER_FILL)
+                } else {
+                    None
+                };
+                if let Some(colour) = fill {
+                    rounded(&mut canvas, left, top, w, h, px(BUTTON_RADIUS), colour);
+                }
+                let text_x = left + (w - font.measure(label, value_size).0 as i32) / 2;
+                let ink = if highlighted {
+                    ACTIVE_ORANGE
+                } else {
+                    MAIN_TEXT
+                };
+                font.draw(
+                    &mut canvas,
+                    text_x,
+                    top + px((CONTROL_HEIGHT - 16.0) / 2.0),
+                    label,
+                    value_size,
+                    ink,
+                );
+            }
+            if view.dirty {
+                let top = place.save[1] - y + px((CONTROL_HEIGHT - 14.0) / 2.0);
+                font.draw(&mut canvas, pad, top, "Not saved", label_size, SECONDARY_TEXT);
+            }
+            for (index, (rect, label, enabled)) in [
+                (place.undo, "Undo", view.can_undo),
+                (place.save, "Save", view.dirty),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let [left, top, w, h] = rect;
+                let [left, top] = [left - x, top - y];
+                let hovered = enabled
+                    && view
+                        .pointer
+                        .is_some_and(|(px, py)| contains_rect(rect, px, py));
+                let filled = index == 1 && view.dirty;
+                if filled || hovered {
+                    rounded(
+                        &mut canvas,
+                        left,
+                        top,
+                        w,
+                        h,
+                        px(BUTTON_RADIUS),
+                        if filled { ACTIVE_ORANGE } else { HOVER_FILL },
+                    );
+                }
+                let ink = if filled {
+                    ACTIVE_TEXT
+                } else if enabled {
+                    MAIN_TEXT
+                } else {
+                    DISABLED_TEXT
+                };
+                let text_x = left + (w - font.measure(label, value_size).0 as i32) / 2;
+                font.draw(
+                    &mut canvas,
+                    text_x,
+                    top + px((CONTROL_HEIGHT - 16.0) / 2.0),
+                    label,
+                    value_size,
+                    ink,
+                );
+            }
+            panels.push(
+                self.inspector
+                    .finish(14, (x as u32, y as u32), canvas, radius, 255)?,
+            );
+        } else if let Some(bar) = view.dirty_bar {
+            let [x, y, width, height] = bar.bounds;
+            let pad = px(INSPECTOR_PADDING);
+            let edge = px(PANEL_EDGE_WIDTH).max(1);
+            let radius = px(PANEL_RADIUS);
+            let mut canvas = panel(width, height, radius, edge, OVERLAY_PANEL)?;
+            let label_size = TIME_LABEL * scale;
+            font.draw(
+                &mut canvas,
+                pad,
+                pad + px((CONTROL_HEIGHT - 16.0) / 2.0),
+                "Not saved",
+                label_size,
+                SECONDARY_TEXT,
+            );
+            for (index, (rect, label, enabled)) in
+                [(bar.undo, "Undo", bar.can_undo), (bar.save, "Save", true)]
+                    .into_iter()
+                    .enumerate()
+            {
+                let [left, top, w, h] = rect;
+                let [left, top] = [left - x, top - y];
+                let hovered = enabled
+                    && view
+                        .pointer
+                        .is_some_and(|(px, py)| contains_rect(rect, px, py));
+                let filled = index == 1;
+                if filled || hovered {
+                    rounded(
+                        &mut canvas,
+                        left,
+                        top,
+                        w,
+                        h,
+                        px(BUTTON_RADIUS),
+                        if filled { ACTIVE_ORANGE } else { HOVER_FILL },
+                    );
+                }
+                let ink = if filled {
+                    ACTIVE_TEXT
+                } else if enabled {
+                    MAIN_TEXT
+                } else {
+                    DISABLED_TEXT
+                };
+                let text_x = left + (w - font.measure(label, label_size).0 as i32) / 2;
+                font.draw(
+                    &mut canvas,
+                    text_x,
+                    top + px((CONTROL_HEIGHT - 16.0) / 2.0),
+                    label,
+                    label_size,
                     ink,
                 );
             }
@@ -2044,6 +2669,58 @@ impl Timeline {
             panels.push(
                 self.camera
                     .finish(3, at, canvas, px(PANEL_RADIUS), view.opacity)?,
+            );
+
+            // Top-right Path toggle button (reserved 74x34 slot).
+            let path_w = px(PATH_SLOT_WIDTH);
+            let mut pcanvas = panel(
+                path_w,
+                top_height,
+                px(PANEL_RADIUS),
+                px(PANEL_EDGE_WIDTH),
+                OVERLAY_PANEL,
+            )?;
+            let path_active = view.path_visible;
+            if let Some(color) = state_fill(&view, Some(Choice::Path), path_active) {
+                rounded(
+                    &mut pcanvas,
+                    px(1.0),
+                    px(1.0),
+                    path_w - px(2.0),
+                    top_height - px(2.0),
+                    px(PANEL_RADIUS - 1.0),
+                    color,
+                );
+            }
+            let path_ink = if path_active {
+                ACTIVE_ORANGE
+            } else if view.controls.hovered == Some(Choice::Path) {
+                MAIN_TEXT
+            } else {
+                SECONDARY_TEXT
+            };
+            paint_path_icon(
+                &mut pcanvas,
+                px(TOP_CONTROL_PAD + 7.0),
+                top_height / 2,
+                scale,
+                path_ink,
+            );
+            font.draw(
+                &mut pcanvas,
+                px(TOP_CONTROL_PAD + 19.0),
+                px((TOP_CONTROL_HEIGHT - 18.0) / 2.0),
+                "Path",
+                MAIN_LABEL * scale,
+                path_ink,
+            );
+            let path_at = (
+                (x + px(VIEW_WIDTH + CAMERA_SEGMENTS_WIDTH + 2.0 * TOP_CONTROL_GAP)).max(0) as u32,
+                y as u32,
+            );
+            panels.push(
+                self.path_button
+                    .finish(15, path_at, pcanvas, px(PANEL_RADIUS), view.opacity)?,
             );
         }
         if let Some(speed) = view.free_badge {
