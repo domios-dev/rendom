@@ -1,13 +1,13 @@
 //! Meshes of triangles on the card, each different one once (and each skinned instance with its own posed corners and BLAS).
 
-use crate::cache::{CachedMeshlets, GeometryCache, GeometryCacheStats, MeshesLayoutKey, StaticBlasKey};
+use crate::cache::{CachedMeshlets, GeometryCache, GeometryCacheStats, MeshFormsKey, MeshesLayoutKey};
 use crate::world::{World, refused};
 use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
 use rendom_core::{Digest, Tick};
 use rendom_core::math::Vec3;
 use rendom_gpu::{Accel, Buffer, Device, Memory, Mesh as Triangles, Result};
-use rendom_mesh::{Beyond, BoneMatrix, Mesh, MeshletConfig, MeshletHierarchy, Picture, Skeleton};
+use rendom_mesh::{Beyond, BoneMatrix, Mesh, MeshletHierarchy, Picture, Skeleton};
 use std::sync::Arc;
 
 /// Minimum triangle count for a static non-skinned mesh to build a Cluster-LOD [`MeshletHierarchy`].
@@ -468,7 +468,7 @@ impl Meshes {
         // Build or reuse static compacted BLASes (bit-identical to cold path; unchanged meshes skip GPU pack).
         enum StaticEntry {
             Cached(Vec<Accel>),
-            Built { count: usize, key: Option<StaticBlasKey> },
+            Built { count: usize, key: Option<MeshFormsKey> },
         }
         let mut static_entries: Vec<StaticEntry> = Vec::new();
         let mut static_to_pack = Vec::new();
@@ -478,7 +478,7 @@ impl Meshes {
             if mesh.skeleton.is_some() {
                 continue;
             }
-            let blas_key = key.map(|digest| StaticBlasKey {
+            let blas_key = key.map(|digest| MeshFormsKey {
                 digest,
                 ticks: mesh.ticks(),
             });
@@ -699,7 +699,7 @@ impl Meshes {
         let mut meshlets_reused = 0usize;
         let mut meshlets_built = 0usize;
         if world.meshlets {
-            let mut to_build: Vec<(usize, &Mesh, Option<Digest>)> = Vec::new();
+            let mut to_build = Vec::new();
             for (idx, (mesh, key)) in entries.iter().zip(&entry_keys).enumerate() {
                 if mesh.skeleton.is_some()
                     || mesh.moments.len() > 1
@@ -707,35 +707,26 @@ impl Meshes {
                 {
                     continue;
                 }
-                if let (Some(c), Some(digest)) = (cache.as_deref(), key)
-                    && let Some(cached) = c.get_meshlets(digest)
+                let key = key.map(|digest| MeshFormsKey { digest, ticks: mesh.ticks() });
+                if let (Some(c), Some(key)) = (cache.as_deref(), &key)
+                    && let Some(cached) = c.get_meshlets(key)
                 {
                     cached_meshlets[idx] = Some(cached);
                     meshlets_reused += 1;
                     continue;
                 }
-                to_build.push((idx, *mesh, *key));
+                to_build.push((idx, *mesh, key));
             }
-            let built_raw: Vec<(usize, Option<Digest>, Arc<MeshletHierarchy>, Vec<[u32; 3]>, Vec<u32>, Vec<u32>, Vec<u32>)> =
-                if to_build.len() > 1 {
-                    to_build
-                        .into_par_iter()
-                        .map(|(idx, mesh, key)| {
-                            let hier = Arc::new(MeshletHierarchy::build(mesh, MeshletConfig::default()));
-                            let (tris, first_tri, tri_counts, parts) = hier.flatten_all_triangles();
-                            (idx, key, hier, tris, first_tri, tri_counts, parts)
-                        })
-                        .collect()
-                } else {
-                    to_build
-                        .into_iter()
-                        .map(|(idx, mesh, key)| {
-                            let hier = Arc::new(MeshletHierarchy::build(mesh, MeshletConfig::default()));
-                            let (tris, first_tri, tri_counts, parts) = hier.flatten_all_triangles();
-                            (idx, key, hier, tris, first_tri, tri_counts, parts)
-                        })
-                        .collect()
-                };
+            let prepare = |(idx, mesh, key): (usize, &Mesh, Option<MeshFormsKey>)| {
+                let hier = Arc::new(crate::cache::prepare_meshlets(mesh, key.as_ref(), world.meshlet_cache));
+                let (tris, first_tri, tri_counts, parts) = hier.flatten_all_triangles();
+                (idx, key, hier, tris, first_tri, tri_counts, parts)
+            };
+            let built_raw: Vec<_> = if to_build.len() > 1 {
+                to_build.into_par_iter().map(prepare).collect()
+            } else {
+                to_build.into_iter().map(prepare).collect()
+            };
             for (idx, key, hier, mut tris, first_tri, tri_counts, parts) in built_raw {
                 let total_triangles = tris.len() as u32;
                 let multi_part = hier.has_multiple_parts();
@@ -757,8 +748,8 @@ impl Meshes {
                     total_triangles,
                     multi_part,
                 });
-                if let (Some(c), Some(digest)) = (cache.as_deref_mut(), key) {
-                    c.insert_meshlets(digest, entry.clone());
+                if let (Some(c), Some(key)) = (cache.as_deref_mut(), key) {
+                    c.insert_meshlets(key, entry.clone());
                 }
                 cached_meshlets[idx] = Some(entry);
                 meshlets_built += 1;

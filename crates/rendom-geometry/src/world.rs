@@ -27,6 +27,8 @@ pub struct World<'a> {
     /// Build and cache Cluster-LOD meshlet hierarchies for heavy static meshes (`>= 16,384` tris)
     /// used by `Way::Fast` hardware rasterization. Leave `false` for `Way::Full` / `Way::Clay`.
     pub meshlets: bool,
+    /// Optional engine-versioned directory for prepared meshlet hierarchies.
+    pub meshlet_cache: Option<&'a Path>,
     /// The records of all pieces, joined in this order, and behind them those of all bodies of the models in theirs, if
     /// they lie on the card already.
     pub joined: Option<Buffer>,

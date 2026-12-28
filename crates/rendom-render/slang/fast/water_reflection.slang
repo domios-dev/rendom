@@ -12,11 +12,17 @@ StructuredBuffer<PieceNow> refl_now;
 StructuredBuffer<Named> refl_named;
 StructuredBuffer<Hit> refl_view_hits;
 StructuredBuffer<Shown> refl_view_surfaces;
+#if WATER_REFLECTION
 StructuredBuffer<Plain> refl_plain;
 StructuredBuffer<Stone> refl_stone;
 StructuredBuffer<Pane> refl_pane;
 StructuredBuffer<Metal> refl_metal;
 StructuredBuffer<Mesh> refl_mesh_look;
+#endif
+#if TRACE_SURFACE_BOUNCE
+#include "bounce_tints.slang"
+StructuredBuffer<uint4> bounce_tints;
+#endif
 
 static const uint MIRROR_MASK = 2u | (2u << 4u); // mirror bit of boxes and meshes
 
@@ -158,6 +164,7 @@ bool reflected_film(float3 place, uint object, out float3 tint, out float3 emiss
     return true;
 }
 
+#if WATER_REFLECTION
 float3 reflected_surface(LookStage st, WaterReflectionHit hit, float3 place, float3 direction, float footprint)
 {
     float3 colour = hit.colour;
@@ -242,3 +249,70 @@ float3 water_reflection(LookStage st, Ray camera, Hit water_hit, Skin water_skin
     float3 sample = light * lerp(water_skin.mirror, float3(1.0), fresnel);
     return sample * min(1.0, st.sampling.dots / max(max(sample.r, max(sample.g, sample.b)), 1e-6));
 }
+#endif
+
+#if TRACE_SURFACE_BOUNCE
+float3 bounceSky(LookStage st, float3 direction)
+{
+    return sky_light(st.sky, direction) + moon_glow(st.moon, direction)
+        + st.sky.fill * lerp(1.0, 0.5 + 0.5 * direction.z, st.sky.fill_up);
+}
+
+bool surfaceBounce(LookStage st, Hit h, Skin k, float2 pattern, out float3 bounce)
+{
+    bounce = float3(0.0);
+    float lower = 0.5 * (1.0 - k.normal.z);
+    if (lower <= 0.08) return false;
+    float2 tangent = normalize(float2(k.normal.y, -k.normal.x) + 1e-5);
+    float across = 2.0 * pattern.x - 1.0;
+    float sideways = sign(across) * lerp(0.28, 0.95, abs(across));
+    float3 way = normalize(0.45 * k.normal + float3(sideways * tangent, -lerp(0.50, 0.95, pattern.y)));
+    if (way.z >= 0.0 || dot(way, h.normal) <= 0.0) return false;
+    float3 from = off_surface(h, 0.0, way);
+    RayDesc ray = {from, 0.0, way, FARTHEST};
+    WaterReflectionHit hit = reflect_scene(ray);
+    float3 sky = bounceSky(st, normalize(float3(k.normal.xy, 0.5)));
+    if (hit.object == 0u)
+    {
+        bounce = lerp(sky, bounceSky(st, way), lower);
+        return true;
+    }
+
+    uint object = bounceObject(refl_named, hit.object);
+    float3 returned = st.sky.fill * 0.25;
+    if (object < frame.objects)
+    {
+        uint4 sampled = bounce_tints[2u * object];
+        if (sampled.w != 0u)
+        {
+            float scale = rcp(BOUNCE_TINT_SCALE * float(sampled.w));
+            float3 place = from + way * hit.distance;
+            float3 colour, glow;
+            if (!reflected_film(place, hit.object, colour, glow))
+            {
+                colour = float3(sampled.xyz) * scale;
+                glow = float3(bounce_tints[2u * object + 1u].xyz) * scale;
+            }
+            float3 normal = dot(hit.normal, way) > 0.0 ? -hit.normal : hit.normal;
+            float3 key_way = way_of(st.key);
+            float nl = dot(normal, key_way);
+            float3 light = bounceSky(st, normal);
+            if (nl > 0.0 && any(colour > 1e-5))
+            {
+                float gap = max(0.001, 0.1 * frame.pixel * (h.distance + hit.distance));
+                float lit = traceShadow(place + gap * normal, key_way, FARTHEST);
+                float angle = lerp(nl, 0.8 * smoothstep(0.08, 0.42, nl), st.key.shape);
+                light += far_light(st.key, place) * (lit * angle);
+            }
+            returned = colour * light + glow;
+        }
+    }
+    if (sparams.foggy != 0u)
+    {
+        float depth = fog_even(st.fog, from.z, way.z, min(hit.distance, st.fog.far));
+        returned = lerp(st.fog.colour, returned, exp(-depth));
+    }
+    bounce = lerp(sky, returned, lower);
+    return true;
+}
+#endif

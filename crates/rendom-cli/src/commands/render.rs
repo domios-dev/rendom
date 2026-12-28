@@ -859,7 +859,7 @@ fn tell_fast_limits(data: &mut Value, scene: &rendom_scene::Scene, quality: &Qua
     }
     let mut limits = vec![
         "Fast samples the camera and solid geometry at shutter open. Moving grains can still streak.",
-        "Fast uses local highlights, a sky bounce, and one reflected ray on water. It omits transmission, surface depth of field, and multi-bounce lighting.",
+        "Fast uses local highlights, one approximate diffuse bounce, and one reflected ray on water. It omits transmission, surface depth of field, and multi-bounce lighting.",
     ];
     if scene
         .objects

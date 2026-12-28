@@ -6,11 +6,17 @@
 //! transforms, or look values does zero mesh uploads and zero static BLAS rebuilds.
 
 use crate::meshes::Meshes;
+use bincode::Options;
+use rayon::prelude::*;
 use rendom_core::{Digest, Tick};
 use rendom_gpu::{Accel, Buffer};
-use rendom_mesh::MeshletHierarchy;
+use rendom_mesh::{Mesh, MeshletConfig, MeshletHierarchy, MeshletVertex};
 use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 /// Cached Cluster-LOD meshlet hierarchy and its GPU-resident flat triangle index buffer in VRAM,
 /// shared across all instances of one static mesh.
@@ -37,12 +43,199 @@ const MAX_STATIC_BLAS: usize = 128;
 const MAX_MESHLET_HIERARCHIES: usize = 64;
 /// Maximum number of assembled `Meshes` GPU bundles kept resident (e.g. clay + final, or A/B scenes).
 const MAX_MESHES_BUNDLES: usize = 4;
+// Bump when the clusterizer, its settings, or the on-disk layout change.
+const MESHLET_PREPARATION_VERSION: u32 = 1;
+const DEFAULT_MESHLET_CACHE_BYTES: u64 = 2_000_000_000;
 
-/// Key identifying one static mesh's compacted bottom-level acceleration structures.
+fn meshlet_codec() -> impl Options + Copy {
+    bincode::DefaultOptions::new().with_fixint_encoding()
+}
+
+fn build_meshlets(mesh: &Mesh) -> MeshletHierarchy {
+    MeshletHierarchy::build(mesh, MeshletConfig::default())
+}
+
+/// Key identifying the geometry of the mesh moments loaded for this request.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct StaticBlasKey {
+pub(crate) struct MeshFormsKey {
     pub digest: Digest,
     pub ticks: Vec<Tick>,
+}
+
+/// Load CPU meshlet data from the shared cache, or build it
+/// from the already-verified source mesh. No GPU handles go on disk.
+pub(crate) fn prepare_meshlets(
+    mesh: &Mesh,
+    forms: Option<&MeshFormsKey>,
+    directory: Option<&Path>,
+) -> MeshletHierarchy {
+    let (Some(forms), Some(directory)) = (forms, directory) else {
+        return build_meshlets(mesh);
+    };
+    // A one-frame render can load a single moment of a baked sequence.
+    // Its hierarchy depends on which moment was loaded.
+    let ticks: Vec<_> = forms.ticks.iter().flat_map(|tick| tick.0.to_le_bytes()).collect();
+    let version = MESHLET_PREPARATION_VERSION.to_le_bytes();
+    let key = Digest::of_parts([
+        ("preparation", version.as_slice()),
+        ("meshopt", rendom_mesh::meshlet::MESHOPT_VERSION.as_bytes()),
+        ("mesh", forms.digest.0.as_slice()),
+        ("ticks", ticks.as_slice()),
+    ]);
+    let path = directory.join(format!("{key}.bin"));
+    let checksum = |payload: &[u8]| Digest::of_parts([("key", key.0.as_slice()), ("data", payload)]);
+    let codec = meshlet_codec();
+    let limit = std::env::var("RENDOM_MESHLET_CACHE_BYTES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(DEFAULT_MESHLET_CACHE_BYTES);
+    if limit > 0
+        && let Ok(bytes) = fs::read(&path)
+        && let Some((saved, payload)) = bytes.split_at_checked(key.0.len())
+        && checksum(payload).0 == saved
+        && let Ok(mut hierarchy) = codec.with_limit(payload.len() as u64).deserialize::<MeshletHierarchy>(payload)
+        && hierarchy.bounds == mesh.bounds
+    {
+        hierarchy.buffers.vertices = mesh.corners.par_iter().map(MeshletVertex::from).collect();
+        return hierarchy;
+    }
+
+    let hierarchy = build_meshlets(mesh);
+    let mut bytes = vec![0; key.0.len()];
+    if codec.serialize_into(&mut bytes, &hierarchy).is_ok() {
+        let sum = checksum(&bytes[key.0.len()..]);
+        bytes[..key.0.len()].copy_from_slice(&sum.0);
+        let _ = store_meshlets(directory, &path, &bytes, limit);
+    }
+    hierarchy
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rendom_mesh::Corner;
+    use std::time::Duration;
+
+    #[test]
+    fn prepared_meshlet_format_matches_its_version() {
+        let width = 17u32;
+        let corners = (0..width * width)
+            .map(|i| Corner {
+                place: [(i % width) as f32, (i / width) as f32, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                ..Corner::default()
+            })
+            .collect();
+        let triangles = (0..width - 1)
+            .flat_map(|y| (0..width - 1).flat_map(move |x| {
+                let i = y * width + x;
+                [[i, i + 1, i + width], [i + 1, i + width + 1, i + width]]
+            }))
+            .collect();
+        let mesh = Mesh {
+            corners,
+            triangles,
+            parts: Vec::new(),
+            materials: Vec::new(),
+            pictures: Vec::new(),
+            bounds: [[0.0; 3], [16.0, 16.0, 0.0]],
+            moments: Vec::new(),
+            patterns: Vec::new(),
+            skeleton: None,
+            ignored: Vec::new(),
+        };
+        let mut hierarchy = build_meshlets(&mesh);
+        assert!(hierarchy.levels.len() > 1);
+        hierarchy.build_seconds = 0.0;
+        let bytes = meshlet_codec().serialize(&hierarchy).unwrap();
+        let signature = Digest::of(&bytes).to_string();
+        assert_eq!(
+            (MESHLET_PREPARATION_VERSION, signature.as_str()),
+            (1, "ec40db63f0995a8e4f286688b7ac18818eb9c70150e20ea464bdab48105bb17e"),
+            "If the meshlet result or file format intentionally changed, bump the preparation version and record its new fingerprint."
+        );
+    }
+
+    #[test]
+    fn disk_budget_removes_oldest_entries_including_legacy_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("a".repeat(64));
+        fs::create_dir(&legacy).unwrap();
+        let oldest = legacy.join(format!("{}.bin", "b".repeat(64)));
+        let newest = dir.path().join(format!("{}.bin", "c".repeat(64)));
+        let incoming = dir.path().join(format!("{}.bin", "d".repeat(64)));
+        let other = dir.path().join("other.bin");
+        for (i, path) in [&oldest, &newest, &other].into_iter().enumerate() {
+            fs::write(path, [0; 8]).unwrap();
+            fs::OpenOptions::new().write(true).open(path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(i as u64))
+                .unwrap();
+        }
+        store_meshlets(dir.path(), &incoming, &[1; 8], 16).unwrap();
+        assert!(!oldest.exists());
+        assert!(newest.exists() && other.exists());
+        assert_eq!(fs::read(&incoming).unwrap(), [1; 8]);
+    }
+}
+
+fn cache_digest_name(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+fn cache_entries(directory: &Path) -> io::Result<Vec<(SystemTime, PathBuf, u64)>> {
+    let mut entries = Vec::new();
+    let mut folders = vec![directory.to_path_buf()];
+    // Include files written in the earlier engine-versioned layout.
+    for entry in fs::read_dir(directory)?.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && entry.file_name().to_str().is_some_and(cache_digest_name)
+        {
+            folders.push(entry.path());
+        }
+    }
+    for folder in folders {
+        for entry in fs::read_dir(folder)?.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_file())
+                && path.extension().is_some_and(|ext| ext == "bin")
+                && path.file_stem().and_then(|stem| stem.to_str()).is_some_and(cache_digest_name)
+                && let Ok(meta) = entry.metadata()
+            {
+                entries.push((meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), path, meta.len()));
+            }
+        }
+    }
+    Ok(entries)
+}
+
+fn store_meshlets(directory: &Path, path: &Path, bytes: &[u8], limit: u64) -> io::Result<()> {
+    fs::create_dir_all(directory)?;
+    let lock = fs::OpenOptions::new().create(true).truncate(false)
+        .read(true).write(true).open(directory.join("writes.lock"))?;
+    lock.lock()?;
+    let incoming = bytes.len() as u64;
+    let mut entries = cache_entries(directory)?;
+    if incoming <= limit {
+        entries.retain(|(_, file, _)| file != path);
+    }
+    let mut size = entries.iter().map(|(_, _, bytes)| *bytes).sum::<u64>();
+    let available = if incoming <= limit { limit - incoming } else { limit };
+    entries.sort_unstable();
+    for (_, file, bytes) in entries {
+        if size <= available {
+            break;
+        }
+        match fs::remove_file(file) {
+            Ok(()) => size -= bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => size -= bytes,
+            Err(_) => {}
+        }
+    }
+    if incoming <= limit && size <= available {
+        rendom_shader::write_atomic(path, bytes)?;
+    }
+    Ok(())
 }
 
 /// Key identifying an assembled [`Meshes`] GPU buffer + BLAS bundle across all objects and models.
@@ -75,10 +268,10 @@ pub struct GeometryCacheStats {
 pub struct GeometryCache {
     pub(crate) unit_box: Option<Accel>,
     pub(crate) empty: Option<Accel>,
-    static_blas: HashMap<StaticBlasKey, Vec<Accel>>,
-    static_order: Vec<StaticBlasKey>,
-    meshlets: HashMap<Digest, Arc<CachedMeshlets>>,
-    meshlet_order: Vec<Digest>,
+    static_blas: HashMap<MeshFormsKey, Vec<Accel>>,
+    static_order: Vec<MeshFormsKey>,
+    meshlets: HashMap<MeshFormsKey, Arc<CachedMeshlets>>,
+    meshlet_order: Vec<MeshFormsKey>,
     meshes_bundles: Vec<(MeshesLayoutKey, Arc<Meshes>)>,
     pub(crate) last_stats: GeometryCacheStats,
 }
@@ -98,8 +291,8 @@ impl GeometryCache {
     pub fn invalidate_mesh(&mut self, digest: Digest) {
         self.static_blas.retain(|k, _| k.digest != digest);
         self.static_order.retain(|k| k.digest != digest);
-        self.meshlets.remove(&digest);
-        self.meshlet_order.retain(|d| *d != digest);
+        self.meshlets.retain(|key, _| key.digest != digest);
+        self.meshlet_order.retain(|key| key.digest != digest);
         self.meshes_bundles
             .retain(|(k, _)| !k.groups.iter().any(|(_, m)| m.as_ref().is_some_and(|(d, _, _)| *d == digest)));
     }
@@ -116,28 +309,28 @@ impl GeometryCache {
         self.last_stats = GeometryCacheStats::default();
     }
 
-    pub(crate) fn get_meshlets(&self, digest: &Digest) -> Option<Arc<CachedMeshlets>> {
-        self.meshlets.get(digest).cloned()
+    pub(crate) fn get_meshlets(&self, key: &MeshFormsKey) -> Option<Arc<CachedMeshlets>> {
+        self.meshlets.get(key).cloned()
     }
 
-    pub(crate) fn insert_meshlets(&mut self, digest: Digest, meshlets: Arc<CachedMeshlets>) {
-        if self.meshlets.contains_key(&digest) {
-            self.meshlets.insert(digest, meshlets);
+    pub(crate) fn insert_meshlets(&mut self, key: MeshFormsKey, meshlets: Arc<CachedMeshlets>) {
+        if self.meshlets.contains_key(&key) {
+            self.meshlets.insert(key, meshlets);
             return;
         }
         while self.meshlet_order.len() >= MAX_MESHLET_HIERARCHIES {
             let evicted = self.meshlet_order.remove(0);
             self.meshlets.remove(&evicted);
         }
-        self.meshlet_order.push(digest);
-        self.meshlets.insert(digest, meshlets);
+        self.meshlet_order.push(key.clone());
+        self.meshlets.insert(key, meshlets);
     }
 
-    pub(crate) fn get_static_blas(&self, key: &StaticBlasKey) -> Option<&[Accel]> {
+    pub(crate) fn get_static_blas(&self, key: &MeshFormsKey) -> Option<&[Accel]> {
         self.static_blas.get(key).map(Vec::as_slice)
     }
 
-    pub(crate) fn insert_static_blas(&mut self, key: StaticBlasKey, shapes: Vec<Accel>) {
+    pub(crate) fn insert_static_blas(&mut self, key: MeshFormsKey, shapes: Vec<Accel>) {
         if self.static_blas.contains_key(&key) {
             self.static_blas.insert(key, shapes);
             return;

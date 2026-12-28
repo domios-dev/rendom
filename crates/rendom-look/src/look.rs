@@ -2756,9 +2756,19 @@ impl<'a> Look<'a> {
         let scene = self.film.scene;
         let copy_bits = scene.copy_bits();
         let shapes = u32::from(!self.faces.all.is_empty());
+        let reflected_layer_fog = scene.looks.iter().any(|(name, look)| {
+            if look.kind.as_str() != "air.fog" {
+                return false;
+            }
+            let dense = look.values.iter().find(|(key, _)| key.as_str() == "dense");
+            let track = format!("{name}.dense");
+            dense.is_none_or(|(_, value)| value[0] > 0.0)
+                || scene.tracks.keys().any(|key| key.as_str() == track)
+        });
         let mut s = with_library(template)
             .define("SHAFTS", u32::from(has_shafts(scene)))
             .define("SHAPES", shapes)
+            .define("REFLECTED_LAYER_FOG", u32::from(reflected_layer_fog))
             .define("FILM_LIGHT", u32::from(scene.film.light.is_some()))
             .define("FILM_AIR", u32::from(scene.film.air.is_some()));
         if self.fog_wind.is_some() {
@@ -2811,6 +2821,20 @@ impl<'a> Look<'a> {
     /// Does the active fog look use the terrain layer?
     pub fn fast_cold_fog(&self) -> bool {
         uses_cold_fog(self.film.scene)
+    }
+
+    /// Can an active key light contribute a diffuse bounce in Fast?
+    pub fn fast_surface_bounce(&self) -> bool {
+        let scene = self.film.scene;
+        scene.looks.values().any(|look| look.kind.as_str() == "light.key")
+            && scene.looks.iter()
+                .find(|(_, look)| look.kind.as_str() == "picture.finish")
+                .is_none_or(|(name, look)| {
+                    let bounces = look.values.iter().find(|(key, _)| key.as_str() == "bounces");
+                    let track = format!("{name}.bounces");
+                    bounces.is_none_or(|(_, value)| value[0] > 0.0)
+                        || scene.tracks.keys().any(|key| key.as_str() == track)
+                })
     }
 
     /// Can this scene use the Fast key shaft columns at any moment?
@@ -2901,6 +2925,14 @@ impl<'a> Look<'a> {
             foggy,
             key_shafts,
             cold_fog: v.set.fog.cold > 0.0 && v.set.fog.dense > 0.0,
+            bounce_objects: if frame.bounces > 0
+                && v.set.key.strength > 0.0
+                && v.set.key.colour.iter().any(|&value| value > 0.0)
+            {
+                frame.objects
+            } else {
+                0
+            },
         })
     }
 
@@ -3028,6 +3060,7 @@ pub struct FastStage {
     pub foggy: bool,
     pub key_shafts: bool,
     pub cold_fog: bool,
+    pub bounce_objects: u32,
 }
 
 pub(crate) fn finish_values(
