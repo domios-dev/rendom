@@ -82,8 +82,8 @@ pub(super) const COMMAND: Command = Command {
         TIME,
     ],
     example: Example {
-        command: "rendom bake scene --for-size 3840x2160",
-        needs_gpu: false,
+        command: "rendom bake scene --for-size 640x360 --cell 0.08 --still ball",
+        needs_gpu: true,
         expect: "A new scene beside the source, with mesh sizes, geometric error and remaining distance forms.",
     },
     errors: &[
