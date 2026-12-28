@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 type Answer = Result<(Value, Vec<String>), Error>;
 
-const GROW_USAGE: &str = "rendom scene plant [--spec SPEC.json | --preset taiga] --out DIR \
+const GROW_USAGE: &str = "rendom scene plant --spec SPEC.json --out DIR \
                           [--heightmap HEIGHT.png] [--bounds X0,Y0,X1,Y1] [--elevation Z0,Z1] \
                           [--masks MASKS.png] [--compose PLAN.json] [--compose-mask MASK.png] \
                           [--seed N] [--origin X,Y,Z] [--dry-run] [--json]";
@@ -28,18 +28,10 @@ const GROW_ARGS: &[Arg] = &[
     Arg {
         name: "--spec",
         value: "FILE",
-        required: false,
+        required: true,
         unit: "path (.json)",
-        default: "none (or use --preset)",
+        default: "none (required)",
         about: "Ecological growing rules JSON (rendom.grow/1) listing species, rivers, paths, masks, and hero plants.",
-    },
-    Arg {
-        name: "--preset",
-        value: "NAME",
-        required: false,
-        unit: "preset (taiga)",
-        default: "none",
-        about: "Built-in ecological forest preset (`taiga`) when no --spec file is passed.",
     },
     Arg {
         name: "--out",
@@ -166,12 +158,12 @@ const GROW_ERRORS: &[ErrorDoc] = &[
 
 pub const COMMANDS: &[Command] = &[Command {
     path: &["scene", "plant"],
-    topic: "plant",
+    topic: "tables",
     summary: "Plant trees and undergrowth on terrain by ecological rules and composition overrides.",
     usage: GROW_USAGE,
     args: GROW_ARGS,
     example: Example {
-        command: "rendom scene plant --preset taiga --out out/taiga_demo --dry-run",
+        command: "rendom scene plant --spec forest.grow.json --out out/forest --dry-run",
         needs_gpu: false,
         expect: "JSON envelope with per-species placed counts and rejection stats",
     },
@@ -211,8 +203,6 @@ fn run_grow(rest: &[String]) -> Envelope {
     }
 }
 
-const TAIGA_PRESET_JSON: &str = include_str!("../../../../examples/grow_forest.grow.json");
-
 fn exec_grow(rest: &[String]) -> Answer {
     let words = Words::read(&COMMANDS[0], rest)?;
     let out_dir = words.get("--out").ok_or_else(|| {
@@ -224,55 +214,35 @@ fn exec_grow(rest: &[String]) -> Answer {
         )
     })?;
 
-    let (spec_dir, mut parsed): (PathBuf, SpecFile) = if let Some(spec_path) = words.get("--spec") {
-        let spec_file_path = PathBuf::from(spec_path);
-        let dir = spec_file_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
-        let spec_text = std::fs::read_to_string(&spec_file_path).map_err(|e| {
-            Error::new(
-                Failure::NotFound,
-                "cli.no_file",
-                format!("cannot read spec {}: {e}", shown(&spec_file_path)),
-                "pass a readable rendom.grow/1 JSON file with --spec",
-            )
-        })?;
-        let p: SpecFile = serde_json::from_str(&spec_text).map_err(|e| {
-            Error::new(
-                Failure::Refused,
-                "grow.spec",
-                format!("invalid grow spec {}: {e}", shown(&spec_file_path)),
-                "check JSON syntax against `rendom guide plant`",
-            )
-        })?;
-        (dir, p)
-    } else if let Some(preset) = words.get("--preset") {
-        if preset != "taiga" {
-            return Err(Error::new(
-                Failure::Usage,
-                "cli.usage",
-                format!("unknown --preset \"{preset}\" (expected \"taiga\")"),
-                GROW_USAGE,
-            ));
-        }
-        let p: SpecFile = serde_json::from_str(TAIGA_PRESET_JSON).map_err(|e| {
-            Error::new(
-                Failure::Refused,
-                "grow.spec",
-                format!("built-in taiga preset invalid: {e}"),
-                "pass a custom --spec JSON file",
-            )
-        })?;
-        (PathBuf::from("."), p)
-    } else {
-        return Err(Error::new(
+    let spec_path = words.get("--spec").ok_or_else(|| {
+        Error::new(
             Failure::Usage,
             "cli.usage",
-            "missing --spec FILE or --preset taiga",
+            "missing required --spec FILE",
             GROW_USAGE,
-        ));
-    };
+        )
+    })?;
+    let spec_file_path = PathBuf::from(spec_path);
+    let spec_dir = spec_file_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let spec_text = std::fs::read_to_string(&spec_file_path).map_err(|e| {
+        Error::new(
+            Failure::NotFound,
+            "cli.no_file",
+            format!("cannot read spec {}: {e}", shown(&spec_file_path)),
+            "pass a readable rendom.grow/1 JSON file with --spec",
+        )
+    })?;
+    let mut parsed: SpecFile = serde_json::from_str(&spec_text).map_err(|e| {
+        Error::new(
+            Failure::Refused,
+            "grow.spec",
+            format!("invalid grow spec {}: {e}", shown(&spec_file_path)),
+            "check JSON syntax with `rendom scene plant --help`",
+        )
+    })?;
     let spec_dir = spec_dir.as_path();
 
     if let Some(seed_str) = words.get("--seed") {

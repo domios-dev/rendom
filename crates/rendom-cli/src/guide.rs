@@ -164,13 +164,6 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/tables.png"),
     },
     Topic {
-        name: "plant",
-        section: "scenes",
-        summary: "Plant forests and undergrowth on terrain by ecological rules and composition overrides",
-        markdown: include_str!("../../../docs/guide/plant.md"),
-        picture: include_bytes!("../../../docs/guide/pictures/plant.png"),
-    },
-    Topic {
         name: "changing",
         section: "scenes",
         summary: "Read and change a scene by commands: show, set, scale, apply, dry-run",
