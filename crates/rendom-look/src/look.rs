@@ -686,6 +686,8 @@ struct OurKernels<K = Kernel> {
     small: K,
     blur: K,
     last: K,
+    combine_glow: K,
+    last_combined: K,
 }
 
 impl<K> OurKernels<K> {
@@ -700,7 +702,7 @@ impl<K> OurKernels<K> {
     ) -> Self {
         let finish = |part: &str| {
             let mut s = source("finish");
-            for p in ["DIVIDE", "SMALL", "BLUR", "LAST"] {
+            for p in ["DIVIDE", "SMALL", "BLUR", "LAST", "COMBINE_GLOW", "LAST_COMBINED"] {
                 s = s.define(p, u32::from(p == part));
             }
             s
@@ -768,6 +770,8 @@ impl<K> OurKernels<K> {
             small: add(finish("SMALL")),
             blur: add(finish("BLUR")),
             last: add(finish("LAST")),
+            combine_glow: add(finish("COMBINE_GLOW")),
+            last_combined: add(finish("LAST_COMBINED")),
         }
     }
 
@@ -801,6 +805,8 @@ impl<K> OurKernels<K> {
             small: f(self.small),
             blur: f(self.blur),
             last: f(self.last),
+            combine_glow: f(self.combine_glow),
+            last_combined: f(self.last_combined),
         }
     }
 }
@@ -841,8 +847,27 @@ pub(crate) fn is_fog(kind: &str) -> bool {
 }
 
 pub fn uses_fog_grid(scene: &Scene) -> bool {
-    inherits_fog_wind(scene) || (scene.film.fog_ground.is_some() && scene.looks.values().any(|look| is_fog(look.kind.as_str())))
+    inherits_fog_wind(scene)
+        || (scene.wind.is_some() && scene.objects.iter().any(|o| !o.hidden && o.is_volume()))
+        || (scene.film.fog_ground.is_some() && scene.looks.values().any(|look| is_fog(look.kind.as_str())))
         || uses_cold_fog(scene)
+}
+
+/// True when the scene opts into the unified volumetric froxel / cloud pipeline.
+/// Existing scenes without `Build::Volume` objects or `fog.froxel > 0` return `false`
+/// and stay bit-for-bit identical on the legacy path.
+pub fn uses_volumetric_air(scene: &Scene) -> bool {
+    if scene.objects.iter().any(|o| !o.hidden && o.is_volume()) {
+        return true;
+    }
+    scene.looks.iter().any(|(name, look)| {
+        is_fog(look.kind.as_str())
+            && (look
+                .values
+                .iter()
+                .any(|(k, v)| k.as_str() == "froxel" && v.iter().any(|x| *x > 0.5))
+                || scene.tracks.keys().any(|t| t.as_str() == format!("{name}.froxel")))
+    })
 }
 
 fn uses_cold_fog(scene: &Scene) -> bool {
@@ -971,6 +996,12 @@ impl<'g, 'k> Bind<'g, 'k> {
     pub(crate) fn update(mut self, name: &str, id: impl Into<Id>) -> Self {
         if self.wants(name) {
             self.pass = self.pass.update(name, id);
+        }
+        self
+    }
+    pub(crate) fn sampler(mut self, name: &str, f: rendom_gpu::Filter) -> Self {
+        if self.wants(name) {
+            self.pass = self.pass.sampler(name, f);
         }
         self
     }
@@ -1349,9 +1380,12 @@ impl<'a> Look<'a> {
     pub fn fog_grid(&self, g: &mut Graph, state: &FrameState, tick: Tick) -> Result<Option<FogGrid>, Error> {
         let Some((air, kernel, carrier)) = &self.fog_wind else { return Ok(None) };
         let blocks = self.blocks(state)?;
-        let fog = blocks.iter().rev()
+        let fog = blocks
+            .iter()
+            .rev()
             .find(|(name, _)| is_fog(self.film.scene.looks[**name].kind.as_str()))
-            .expect("scene fog wind requires an air.fog look").1.own.fog;
+            .map(|(_, b)| b.own.fog)
+            .unwrap_or_else(|| kinds::Own::default().fog);
         Ok(Some(air.record(g, kernel, tick, state.camera.target, fog.floor, fog.height, fog.patch_size, carrier.offset(state)?)))
     }
 
@@ -3182,6 +3216,95 @@ impl<'a> Look<'a> {
             glows.push(full);
         }
         ([glows[0], glows[1], glows[2]], small)
+    }
+
+    /// Runs the 3-ring bloom pyramid in `Rgba16Float` and merges all 3 weighted rings into one
+    /// `Rgba16Float` image at `small` resolution so full-resolution finish does a single hardware bilinear sample.
+    pub fn fast_bloom_combined(
+        &self,
+        g: &mut Graph,
+        mean: ImageId,
+        post: BufferId,
+        size: [u32; 2],
+        frame: u32,
+    ) -> (ImageId, [u32; 2]) {
+        let rows = 480.min(size[1]);
+        let small = [
+            ((size[0] * rows) as f32 / size[1] as f32).round().max(1.0) as u32,
+            rows,
+        ];
+        let f = Finish {
+            size,
+            small,
+            frame,
+            share: 1.0,
+            way: 0,
+        };
+        let tiny = ImageDesc::new(small[0], small[1], Format::Rgba16Float);
+        let start = g.temp_image("small", tiny);
+        Bind::new(g, "bloom", &self.ours.small)
+            .constants("finish", &f)
+            .read("picture", mean)
+            .write("result", start)
+            .threads(small);
+        let mut glows = Vec::with_capacity(3);
+        for ring in 0..3 {
+            let (half, full) = (g.temp_image("blur", tiny), g.temp_image("glow", tiny));
+            for (way, from, to) in [(0, start, half), (1, half, full)] {
+                let f = Finish {
+                    way: ring * 2 + way,
+                    ..f
+                };
+                Bind::new(g, "bloom", &self.ours.blur)
+                    .constants("finish", &f)
+                    .read("post", post)
+                    .read("picture", from)
+                    .write("result", to)
+                    .threads(small);
+            }
+            glows.push(full);
+        }
+        let combined = g.temp_image("glow combined", tiny);
+        Bind::new(g, "bloom", &self.ours.combine_glow)
+            .constants("finish", &f)
+            .read("post", post)
+            .read("glow0", glows[0])
+            .read("glow1", glows[1])
+            .read("glow2", glows[2])
+            .write("result", combined)
+            .threads(small);
+        (combined, small)
+    }
+
+    /// Runs the engine's float3 sRGB finish pass using a pre-combined bloom image + hardware linear sampler.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fast_finish_rgb32f_combined(
+        &self,
+        g: &mut Graph,
+        mean: ImageId,
+        glow: ImageId,
+        post: BufferId,
+        size: [u32; 2],
+        small: [u32; 2],
+        frame: u32,
+    ) -> BufferId {
+        let f = Finish {
+            size,
+            small,
+            frame,
+            share: 1.0,
+            way: 0,
+        };
+        let out = g.temp_buffer("picture", 12 * u64::from(size[0] * size[1]));
+        Bind::new(g, "finish", &self.ours.last_combined)
+            .constants("finish", &f)
+            .read("post", post)
+            .read("picture", mean)
+            .read("glow", glow)
+            .sampler("linear_sampler", rendom_gpu::Filter::Linear)
+            .write("result", out)
+            .threads(size);
+        out
     }
 
     /// Runs the engine's float3 sRGB finish pass (`bloom + tone_curve + grain`) for 16-bit PNG / EXR output.

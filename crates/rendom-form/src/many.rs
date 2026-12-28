@@ -30,6 +30,11 @@ pub trait Forms {
     fn pattern(&mut self, _moment: usize, _places: &[Vec3]) -> Result<Vec<Vec3>, Error> {
         unreachable!("asked only when --pattern is requested")
     }
+
+    /// Batched `pattern_point` across several moments; defaults to calling [`Forms::pattern`] one by one.
+    fn pattern_many(&mut self, questions: &[(usize, &[Vec3])]) -> Result<Vec<Vec<Vec3>>, Error> {
+        questions.iter().map(|&(moment, places)| self.pattern(moment, places)).collect()
+    }
 }
 
 enum Word {
@@ -122,8 +127,13 @@ pub fn bake_all(
         }
         drop(to);
         let mut waiting: Vec<(usize, usize, Vec<Vec3>)> = Vec::new();
+        let mut waiting_pat: Vec<(usize, usize, Vec<Vec3>)> = Vec::new();
         loop {
-            let word = if waiting.is_empty() { words.recv().map_err(RecvTimeoutError::from) } else { words.recv_timeout(PATIENCE) };
+            let word = if waiting.is_empty() && waiting_pat.is_empty() {
+                words.recv().map_err(RecvTimeoutError::from)
+            } else {
+                words.recv_timeout(PATIENCE)
+            };
             let gone = match word {
                 Ok(Word::Ask { who, moment, places }) => {
                     waiting.push((who, moment, places));
@@ -143,16 +153,7 @@ pub fn bake_all(
                     false
                 }
                 Ok(Word::Pattern { who, moment, places }) => {
-                    match forms.pattern(moment, &places) {
-                        Ok(patterns) => {
-                            if let Some(to) = &answers[who] {
-                                let _ = to.send(Answer::Patterns(patterns));
-                            }
-                        }
-                        Err(error) => {
-                            wrong.get_or_insert(error);
-                        }
-                    }
+                    waiting_pat.push((who, moment, places));
                     false
                 }
                 Ok(Word::Step { moment, text }) => {
@@ -176,10 +177,12 @@ pub fn bake_all(
                 // who waits for an answer hears that none comes, and all threads end
                 answers.iter_mut().for_each(|to| *to = None);
                 waiting.clear();
+                waiting_pat.clear();
                 next.store(spaces.len(), Ordering::Relaxed);
                 continue;
             }
-            if gone || waiting.len() == answers.len() {
+            let total_waiting = waiting.len() + waiting_pat.len();
+            if !waiting.is_empty() && (gone || total_waiting >= answers.len()) {
                 let questions: Vec<(usize, &[Vec3])> = waiting.iter().map(|(_, moment, places)| (*moment, &places[..])).collect();
                 match forms.ask(&questions) {
                     Ok(said) => {
@@ -195,6 +198,23 @@ pub fn bake_all(
                     }
                 }
                 waiting.clear();
+            }
+            if wrong.is_none() && !waiting_pat.is_empty() && (gone || total_waiting >= answers.len()) {
+                let questions: Vec<(usize, &[Vec3])> = waiting_pat.iter().map(|(_, moment, places)| (*moment, &places[..])).collect();
+                match forms.pattern_many(&questions) {
+                    Ok(pats) => {
+                        for ((who, ..), pat) in waiting_pat.iter().zip(pats) {
+                            if let Some(to) = &answers[*who] {
+                                let _ = to.send(Answer::Patterns(pat));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        wrong.get_or_insert(error);
+                        answers.iter_mut().for_each(|to| *to = None);
+                    }
+                }
+                waiting_pat.clear();
             }
         }
     });

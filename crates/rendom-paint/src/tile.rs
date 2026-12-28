@@ -1,4 +1,4 @@
-//! Shared paint-tile contract (`rendom.paint.tile/1`) agreed with Hokusai (`432da084`)
+//! Shared paint-tile contract (`rendom.paint.tile/1`)
 //! plus PNG read/write helpers so `rendom shot paint put` seamlessly consumes both plain
 //! PNG paintings and multi-channel brush/wash tiles.
 
@@ -592,7 +592,7 @@ mod tests {
             height_scale_m: 0.01,
             thing: None,
             session: None,
-            meta: Some(serde_json::json!({"by": "hokusai"})),
+            meta: Some(serde_json::json!({"by": "anna"})),
         };
         std::fs::write(
             dir.path().join("tile.json"),

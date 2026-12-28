@@ -5,8 +5,8 @@ Paint strokes, cutout stamps, and watercolour washes onto models, scene objects,
 ## Example
 
 ```sh
-rendom paint stroke art.paint.json --canvas 256x256 --where line:0.1,0.6;0.9,0.5 --brush gouache --colour vermilion
-rendom paint stroke art.paint.json --where line:0.2,0.2;0.8,0.8 --brush oil --colour ultramarine --name second
+rendom paint stroke art.paint.json --canvas 256x256 --where "line:0.1,0.6;0.9,0.5" --brush gouache --colour vermilion
+rendom paint stroke art.paint.json --where "line:0.2,0.2;0.8,0.8" --brush oil --colour ultramarine --name second
 rendom paint undo art.paint.json --name second
 ```
 

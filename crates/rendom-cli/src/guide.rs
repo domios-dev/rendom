@@ -186,6 +186,13 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/camera.png"),
     },
     Topic {
+        name: "composition",
+        section: "timing",
+        summary: "Search diverse views, check rules without a beauty score, learn taste, and build from a picture",
+        markdown: include_str!("../../../docs/guide/composition.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/composition.png"),
+    },
+    Topic {
         name: "time",
         section: "timing",
         summary: "Ticks (48,000/s), time.json, strikes, --at forms, tracks",
@@ -241,6 +248,20 @@ pub const TOPICS: &[Topic] = &[
         summary: "Triangle models from .glb/.gltf, copies, shaders, IK, and retargeting",
         markdown: include_str!("../../../docs/guide/meshes.md"),
         picture: include_bytes!("../../../docs/guide/pictures/meshes.png"),
+    },
+    Topic {
+        name: "rig",
+        section: "models",
+        summary: "Bind any mesh with geodesic weights, edit joints and weights, judge bends",
+        markdown: include_str!("../../../docs/guide/rig.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/rig.png"),
+    },
+    Topic {
+        name: "land",
+        section: "models",
+        summary: "Procedural landscapes: dunes, mountains, erosion, masks, maps and scatter",
+        markdown: include_str!("../../../docs/guide/land.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/land.png"),
     },
     Topic {
         name: "shapes",

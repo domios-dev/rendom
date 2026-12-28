@@ -71,6 +71,7 @@ fn humanoid_skeleton() -> Skeleton {
         rest_normals: Vec::new(),
         weights: Vec::new(),
         clips: Vec::new(),
+        skin_mode: Default::default(),
     };
     let rest_worlds = skel.node_worlds_with_ik(None, 0.0, true, &[]);
     skel.joints = nodes
@@ -127,6 +128,7 @@ fn four_bone_chain_skeleton() -> Skeleton {
         rest_normals: Vec::new(),
         weights: Vec::new(),
         clips: Vec::new(),
+        skin_mode: Default::default(),
     };
     let rest_worlds = skel.node_worlds_with_ik(None, 0.0, true, &[]);
     skel.joints = nodes
@@ -384,6 +386,7 @@ fn arm_link_skeleton(side: &str, scale: f32) -> Skeleton {
         rest_normals: Vec::new(),
         weights: Vec::new(),
         clips: Vec::new(),
+        skin_mode: Default::default(),
     };
     let rest_w = skel.node_worlds_with_ik(None, 0.0, false, &[]);
     skel.joints = nodes.iter().enumerate().map(|(i, n)| Joint {

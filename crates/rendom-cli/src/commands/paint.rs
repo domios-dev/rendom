@@ -260,7 +260,7 @@ pub const COMMANDS: &[Command] = &[
             },
         ],
         example: Example {
-            command: "rendom paint stroke canvas.paint.json --canvas 256x256 --where line:0.1,0.5;0.9,0.5 --brush gouache --colour vermilion --size 0.12 --seed 7",
+            command: "rendom paint stroke canvas.paint.json --canvas 256x256 --where \"line:0.1,0.5;0.9,0.5\" --brush gouache --colour vermilion --size 0.12 --seed 7",
             needs_gpu: false,
             expect: "paints one gouache stroke onto canvas.paint.json and returns canvas PNG + before/after preview",
         },

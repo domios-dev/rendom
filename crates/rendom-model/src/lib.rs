@@ -9,6 +9,7 @@ mod even;
 mod formula;
 mod from_views;
 mod glb;
+pub mod land;
 mod light;
 mod maps;
 mod mixed;
@@ -25,6 +26,7 @@ mod regions;
 mod relax;
 mod relief;
 mod repair;
+pub mod rig_workshop;
 mod round;
 mod round_preview;
 mod structured;
@@ -51,6 +53,14 @@ pub use from_views::{
     from_views_skeleton,
 };
 pub use glb::write;
+pub use land::{
+    BakedRingTextures, BaseForm, BlendMode, CpuOnlyHooks, DualHeightField, DuneStyle,
+    ErosionParams, FocusZone, HeightGrid, HeightPicture, LAND_SCHEMA, LandGpuHooks, LandOutput,
+    LandReport, LandSpec, LayerSpec, LodConfig, MaterialPreset, MaterialSpec, MeshBuild, NoiseMode,
+    ResolvedMaterial, RingConfig, RingReport, ScatterOutput, ScatterSpec, TerrainIntegrity,
+    build_land, build_land_with_hooks, export_maps_dir, read_land_spec, verify_terrain_integrity,
+    write_height16_png,
+};
 pub use light::{Light, Limit, auto_light, light};
 pub use maps::{Maps, maps};
 pub use mixed::{Mixed, mixed};
@@ -75,6 +85,17 @@ pub use regional::{RegionMethod, RegionalChange, remesh_regions};
 pub use regions::{Border, Region, RegionKind, Regions, region_picture, regions};
 pub use relax::{Relaxed, relax};
 pub use repair::{Repair, separate};
+pub use rig_workshop::{
+    AssignSelection, BendAudit, BendPreset, BendReport, ClothSelection, JointDeleteReport,
+    JointInfo, JointMirrorReport, JointMoveReport, JointRenameReport, JointsShowReport,
+    OutsideJoint, PoseOverride, RigCheck, RigKind, RigOptions, RigReport, SmoothRegion,
+    WeightsClothReport, WeightsEditReport, WeightsSkinReport, WeightsTransferReport,
+    audit_bend_poses, auto_fit_body_spec, auto_fit_skeleton, bind_skeleton_geodesic, check_rig,
+    discover_sibling_draft, joints_delete, joints_mirror, joints_move, joints_rename, joints_show,
+    render_bend_sheet, render_weights_heatmap, rig_mesh, skeleton_from_body_spec,
+    template_for_kind, weights_assign, weights_cloth, weights_limit, weights_mirror, weights_skin,
+    weights_smooth, weights_transfer,
+};
 pub use round::{History, Round, Settings, read_round, restore};
 pub use round_preview::{
     BACKGROUND, BevelSpotCheck, PANEL, RegionTag, RoundMetrics, RoundPreview, RoundReference,

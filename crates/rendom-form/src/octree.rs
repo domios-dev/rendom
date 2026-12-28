@@ -693,11 +693,16 @@ fn pieces_adaptive(
 }
 
 /// Camera-adaptive coarse-to-fine octree dual contouring.
+///
+/// Normal thick crossing cells stop at `want_of(views, .., min_cell, max_cell)`.
+/// When `fine_cell < min_cell`, thin sheets/strands that hide between a cell's 8 corners (`faint`)
+/// refine locally down to `fine_cell` (quantized to a power-of-2 fraction of `min_cell`, down to `1/4`).
 pub(crate) fn contour_adaptive(
     form: &mut dyn Form,
     space: [Vec3; 2],
     views: &[View],
     min_cell: f32,
+    fine_cell: f32,
     max_cell: f32,
     tell: &mut dyn FnMut(&str),
 ) -> Result<Surface, Error> {
@@ -709,21 +714,28 @@ pub(crate) fn contour_adaptive(
     if !good {
         return refused("form.space", format!("a form cannot be baked in the box {low:?} to {high:?} with cells of {min_cell} m"), "give a box with room and a cell above 0");
     }
+    let fine_ratio = if fine_cell.is_finite() && fine_cell > 0.0 && fine_cell < min_cell {
+        let shift = (min_cell / fine_cell).log2().round().clamp(0.0, 2.0) as u32;
+        1i32 << shift
+    } else {
+        1i32
+    };
+    let h = min_cell / fine_ratio as f32;
     let longest = (0..3).map(|i| high[i] - low[i]).fold(0.0f32, f32::max);
     let cap_max = max_cell.min((longest * 0.5).max(2.0 * min_cell)).max(min_cell);
-    let max_level = ((cap_max / min_cell).log2().floor() as i32).clamp(0, 10) as u32;
+    let max_level = ((cap_max / h).log2().floor() as i32).clamp(0, 12) as u32;
     let max_steps = 1i32 << max_level;
-    let wide_max = max_steps as f32 * min_cell;
+    let wide_max = max_steps as f32 * h;
     let origin: Vec3 = std::array::from_fn(|i| low[i] - 1.37 * min_cell);
     let top_count: Cell = std::array::from_fn(|i| ((high[i] - origin[i]) / wide_max).ceil() as i32 + 1);
     let grid = OctGrid {
         origin,
-        h: min_cell,
+        h,
         max_steps,
         limit: top_count.map(|n| n * max_steps),
     };
     if grid.limit.iter().any(|&n| n <= 0 || n > 10_000_000) {
-        return refused("form.too_fine", format!("{:?} cells of {min_cell} m are more than a bake can take", grid.limit), "take a larger --cell, or a smaller --box");
+        return refused("form.too_fine", format!("{:?} cells of {h} m are more than a bake can take", grid.limit), "take a larger --cell, or a smaller --box");
     }
 
     // 1. Seed coarsest active cells
@@ -791,7 +803,7 @@ pub(crate) fn contour_adaptive(
         for (low, center_said) in surviving {
             let c_low = grid.place(low);
             let c_high = add(c_low, [wide; 3]);
-            let w = want_of(views, c_low, c_high, grid.h, wide_max);
+            let w = want_of(views, c_low, c_high, min_cell, wide_max);
             if size > 1 && wide > 8.0 * w {
                 if !center_said.ours && wide <= 32.0 * w {
                     // On a shared field, verify whether another object owns all 8 corners too before
@@ -1036,7 +1048,7 @@ pub(crate) fn contour_adaptive(
         .collect();
 
     let mut first = Vec::with_capacity(made.len());
-    let mut surface = Surface { fine: min_cell, ..Surface::default() };
+    let mut surface = Surface { fine: grid.h, ..Surface::default() };
     let mut smooth = Vec::new();
     let mut v_normals = Vec::new();
     let mut sizes = Vec::new();
@@ -1272,7 +1284,7 @@ mod tests {
         };
         let view = View::new([0.0, -3.0, 0.0], center, 45.0, 1.0, [0.0, 0.0], 1080).unwrap();
         let mut quiet = |_: &str| {};
-        let surf = contour_adaptive(&mut form, [[-0.8, -0.8, -0.8], [0.8, 0.8, 0.8]], &[view], 0.016, 0.512, &mut quiet)
+        let surf = contour_adaptive(&mut form, [[-0.8, -0.8, -0.8], [0.8, 0.8, 0.8]], &[view], 0.016, 0.016, 0.512, &mut quiet)
             .expect("non-unit SDF sphere must not be pruned as empty");
         assert!(!surf.corners.is_empty(), "sphere was pruned");
     }
@@ -1290,7 +1302,7 @@ mod tests {
         };
         let view = View::new([0.0, -4.0, 0.0], [0.0, 0.0, 0.0], 45.0, 1.0, [0.0, 0.0], 1080).unwrap();
         let mut quiet = |_: &str| {};
-        let surf = contour_adaptive(&mut form, [[-0.8, -0.8, -0.8], [0.8, 0.8, 0.8]], &[view], 0.016, 0.512, &mut quiet).unwrap();
+        let surf = contour_adaptive(&mut form, [[-0.8, -0.8, -0.8], [0.8, 0.8, 0.8]], &[view], 0.016, 0.016, 0.512, &mut quiet).unwrap();
         assert!(!surf.corners.is_empty());
         // With tight 1.3 reach on this small sphere, asked stays far below 3.0 reach (which asks > 2x as many cells).
         println!("unit sphere tight pruning asked={asked} tris={}", surf.corners.len());
