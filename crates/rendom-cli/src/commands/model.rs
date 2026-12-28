@@ -215,7 +215,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["model", "unwrap"],
         topic: "textures",
         summary: "Pack unique UV islands and write a layout picture.",
-        usage: "rendom model unwrap IN.glb --out OUT.glb --layout LAYOUT.png [--size N] [--padding N]",
+        usage: "rendom model unwrap IN.glb --out OUT.glb --layout LAYOUT.png [--size N] [--padding N] [--focus MINX,MINY,MINZ,MAXX,MAXY,MAXZ[:SCALE]] [--downweight-underside]",
         args: &[
             INPUT,
             OUT,
@@ -235,6 +235,22 @@ pub const COMMANDS: &[Command] = &[
                 unit: "pixels",
                 default: "8",
                 about: "Island padding at packing resolution.",
+            },
+            Arg {
+                name: "--focus",
+                value: "BOX[:SCALE]",
+                required: false,
+                unit: "metres",
+                default: "none",
+                about: "Repeatable 3D box (6 numbers, optional :SCALE, default 2.0) given higher texel density.",
+            },
+            Arg {
+                name: "--downweight-underside",
+                value: "",
+                required: false,
+                unit: "switch",
+                default: "off",
+                about: "Give downward-facing underside/belly surfaces fewer texels to save atlas area for visible parts.",
             },
         ],
         example: Example {
@@ -702,6 +718,8 @@ fn run(index: usize, rest: &[String], answer: impl FnOnce(&Words) -> Answer) -> 
                 "--roughness-view",
                 "--height-view",
             ]
+        } else if command.path == ["model", "unwrap"] {
+            &["--focus"]
         } else {
             &[]
         },
@@ -1051,7 +1069,28 @@ fn run_unwrap(rest: &[String]) -> Envelope {
         let source = rendom_model::read(Path::new(input))?;
         let size = words.number("--size")?.unwrap_or(2048);
         let padding = words.number("--padding")?.unwrap_or(8);
-        let (mesh, atlas) = rendom_model::unwrap(&source, size, padding, layout)?;
+        let mut focus = Vec::new();
+        for (_, raw) in words.given().filter(|(f, _)| *f == "--focus") {
+            let (box_str, scale) = match raw.rsplit_once(':') {
+                Some((b, s)) => (
+                    b,
+                    s.parse::<f32>()
+                        .map_err(|_| words.wrong("bad --focus scale number"))?,
+                ),
+                None => (raw, 2.0_f32),
+            };
+            let bounds_m = parse_box6(words, box_str)?;
+            focus.push(rendom_model::FocusBox {
+                bounds_m,
+                weight: scale,
+            });
+        }
+        let weights = rendom_model::UnwrapWeights {
+            focus,
+            downweight_underside: words.has("--downweight-underside"),
+        };
+        let (mesh, atlas) =
+            rendom_model::unwrap_weighted(&source, size, padding, layout, &weights)?;
         rendom_model::write(path, &mesh)?;
         Ok((
             json!({"file": shown(path), "layout": shown(layout), "atlas": atlas}),

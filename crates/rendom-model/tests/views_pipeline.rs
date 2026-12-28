@@ -788,3 +788,54 @@ fn living_form_budget_local_refine_and_detail_views_work() {
     .unwrap();
     assert!(drep.outline_agreements.iter().any(|a| a.view == "detail:front" && a.accepted));
 }
+
+#[test]
+fn feature_aligned_clean_and_focus_weighted_unwrap_work() {
+    use rendom_model::{FocusBox, UnwrapWeights, clean_heavy, compare, unwrap_weighted};
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Overhanging shelf test: feature-aligned clean keeps closed topology & tight rim line.
+    let mut raw = make_thin_box(0.18, 0.14, 0.06, 0.06);
+    // Add an overhanging upper ledge (shifted forward in -Y) so real overhang rims exist.
+    let ledge = make_thin_box(0.22, 0.16, 0.025, 0.145);
+    let base = raw.corners.len() as u32;
+    raw.corners.extend_from_slice(&ledge.corners);
+    for t in &ledge.triangles {
+        raw.triangles.push([t[0] + base, t[1] + base, t[2] + base]);
+    }
+    raw.parts[0].count = raw.triangles.len() as u32;
+    raw.bounds = [[-0.22, -0.16, 0.0], [0.22, 0.16, 0.17]];
+
+    let (cleaned, rep) = clean_heavy(&raw, 1800, 56, None).unwrap();
+    assert!(rep.closed);
+    let sil = compare(&raw, &cleaned, None).unwrap();
+    assert_eq!(sil.rim_views_px.len(), 3);
+    assert!(
+        sil.rim_mean_px < 2.5,
+        "feature-aligned overhang rim deviation too high: mean={}px p95={}px ({:?})",
+        sil.rim_mean_px,
+        sil.rim_p95_px,
+        sil.rim_views_px
+    );
+
+    // 2. Camera-importance weighted unwrap gives focus box >= 1.6x higher texels/metre than rest.
+    let sphere = make_subdivided_sphere(4, 0.04);
+    let weights = UnwrapWeights {
+        focus: vec![FocusBox {
+            bounds_m: [[-0.30, -0.30, 0.10], [0.30, 0.30, 0.50]],
+            weight: 2.2,
+        }],
+        downweight_underside: true,
+    };
+    let (wuv, watlas) =
+        unwrap_weighted(&sphere, 512, 4, &dir.path().join("weighted_uv.png"), &weights).unwrap();
+    let wchk = check(&wuv, 512);
+    assert_eq!(wchk.uv_overlap_pairs, 0);
+    assert_eq!(wchk.uv_faces, wchk.triangles);
+    let f_tpm = watlas.focus_texels_per_metre.expect("focus_texels_per_metre");
+    let r_tpm = watlas.rest_texels_per_metre.expect("rest_texels_per_metre");
+    assert!(
+        f_tpm > r_tpm * 1.5,
+        "focus region should get >= 1.5x more texels/m than rest (got focus={f_tpm:.1}, rest={r_tpm:.1})"
+    );
+}

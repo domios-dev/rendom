@@ -608,7 +608,7 @@ fn surface_nets(grid: &VoxelGrid) -> Mesh {
 
 /// Keep largest connected component, split any pinched non-manifold vertices,
 /// compute smooth normals and exact bounds.
-fn build_clean_mesh(mut positions: Vec<Vec3>, mut triangles: Vec<[u32; 3]>) -> Mesh {
+pub(crate) fn build_clean_mesh(mut positions: Vec<Vec3>, mut triangles: Vec<[u32; 3]>) -> Mesh {
     // 1. Keep only the largest connected component (drops isolated voxel specks).
     if !triangles.is_empty() {
         let mut edge_faces: HashMap<[u32; 2], Vec<usize>> = HashMap::new();
@@ -740,7 +740,7 @@ fn build_clean_mesh(mut positions: Vec<Vec3>, mut triangles: Vec<[u32; 3]>) -> M
     mesh_from_pos_tris(compact_pos, triangles)
 }
 
-fn mesh_from_pos_tris(positions: Vec<Vec3>, triangles: Vec<[u32; 3]>) -> Mesh {
+pub(crate) fn mesh_from_pos_tris(positions: Vec<Vec3>, triangles: Vec<[u32; 3]>) -> Mesh {
     let mut normals = vec![[0.0_f32; 3]; positions.len()];
     for t in &triangles {
         let [a, b, c] = t.map(|i| positions[i as usize]);
@@ -1504,151 +1504,6 @@ pub struct CleanHeavyReport {
     pub mean_error_mm: f32,
 }
 
-/// One staged meshopt QEM step with surgical locking of any vertex that caused
-/// a non-manifold edge or degenerate face on the previous attempt (never locks
-/// smooth sculptural ridges).
-fn simplify_organic_stage(input: &Mesh, target_triangles: usize) -> Option<Mesh> {
-    use meshopt::{SimplifyOptions, VertexDataAdapter};
-
-    let original = shape(input);
-    if original.triangles <= target_triangles {
-        return Some(input.clone());
-    }
-    let places: Vec<Vec3> = input.corners.iter().map(|c| c.place).collect();
-    let normals: Vec<Vec3> = input.corners.iter().map(|c| c.normal).collect();
-    let adapter = VertexDataAdapter::new(bytemuck::cast_slice(&places), 12, 0).ok()?;
-    let longest = original.size_m.into_iter().fold(0.0_f32, f32::max).max(1e-4);
-    let source: Vec<u32> = input.triangles.as_flattened().to_vec();
-    let target_indices = target_triangles.max(100) * 3;
-    let normal_w = [0.025 * longest; 3];
-    let mut locks = vec![false; places.len()];
-
-    for attempt in 0..6 {
-        let err_frac = match attempt {
-            0..=1 => 0.025_f32,
-            2..=3 => 0.045,
-            _ => 0.075,
-        };
-        let mut out_err = 0.0_f32;
-        let result = meshopt::simplify_with_attributes_and_locks(
-            &source,
-            &adapter,
-            normals.as_flattened(),
-            &normal_w,
-            12,
-            &locks,
-            target_indices,
-            longest * err_frac,
-            SimplifyOptions::ErrorAbsolute
-                | SimplifyOptions::LockBorder
-                | SimplifyOptions::PreserveFolds
-                | SimplifyOptions::Regularize,
-            Some(&mut out_err),
-        );
-        if result.len() < 12 {
-            continue;
-        }
-        // Check raw result for non-manifold/boundary edges and folded hairpin faces
-        // before compaction so we can lock exact offending vertices.
-        let mut edge_normals: HashMap<[u32; 2], Vec<Vec3>> = HashMap::new();
-        let mut clean_tris = Vec::with_capacity(result.len() / 3);
-        let mut bad_verts = Vec::new();
-        for tri in result.chunks_exact(3) {
-            if tri[0] == tri[1] || tri[1] == tri[2] || tri[2] == tri[0] {
-                bad_verts.extend_from_slice(tri);
-                continue;
-            }
-            let [a, b, c] = [places[tri[0] as usize], places[tri[1] as usize], places[tri[2] as usize]];
-            let n = cross(sub(b, a), sub(c, a));
-            let n2 = dot(n, n);
-            if n2 <= 1e-22 {
-                bad_verts.extend_from_slice(tri);
-                continue;
-            }
-            let unit_n = scale(n, 1.0 / n2.sqrt());
-            for [u, v] in [[tri[0], tri[1]], [tri[1], tri[2]], [tri[2], tri[0]]] {
-                edge_normals.entry([u.min(v), u.max(v)]).or_default().push(unit_n);
-            }
-            clean_tris.push([tri[0], tri[1], tri[2]]);
-        }
-        let fold_dot = if attempt < 3 { -0.55_f32 } else { -0.88_f32 };
-        let mut topology_bad = false;
-        for ([u, v], fns) in &edge_normals {
-            if fns.len() != 2 {
-                topology_bad = true;
-                bad_verts.push(*u);
-                bad_verts.push(*v);
-            } else if dot(fns[0], fns[1]) < fold_dot {
-                bad_verts.push(*u);
-                bad_verts.push(*v);
-            }
-        }
-        if !topology_bad && (bad_verts.is_empty() || attempt >= 4) && !clean_tris.is_empty() {
-            let candidate = build_clean_mesh(places.clone(), clean_tris);
-            let st = shape(&candidate);
-            if st.closed
-                && st.boundary_edges == 0
-                && st.non_manifold_edges == 0
-                && st.degenerate_faces == 0
-            {
-                return Some(candidate);
-            }
-        }
-        // Lock only the offending vertices (and their 1-ring neighbours in input) for the next attempt.
-        let mut newly_locked = 0usize;
-        let mut bad_set = std::collections::HashSet::with_capacity(bad_verts.len());
-        for v in bad_verts {
-            bad_set.insert(v);
-            if !locks[v as usize] {
-                locks[v as usize] = true;
-                newly_locked += 1;
-            }
-        }
-        for tri in &input.triangles {
-            if tri.iter().any(|v| bad_set.contains(v)) {
-                for &v in tri {
-                    if !locks[v as usize] {
-                        locks[v as usize] = true;
-                        newly_locked += 1;
-                    }
-                }
-            }
-        }
-        if newly_locked == 0 && attempt >= 2 {
-            break;
-        }
-    }
-    None
-}
-
-/// Simplify a closed organic/sculpted mesh down to `target_triangles` in progressive
-/// stages (at most 2.5x reduction per stage) so thin leaves, scrolls, and ear tips
-/// collapse smoothly without introducing open or non-manifold edges.
-fn simplify_organic(input: &Mesh, target_triangles: usize) -> Option<Mesh> {
-    let mut current = input.clone();
-    if current.triangles.len() <= target_triangles {
-        return None;
-    }
-    for _stage in 0..8 {
-        let cur = current.triangles.len();
-        if cur <= target_triangles * 105 / 100 {
-            break;
-        }
-        let step_target = target_triangles.max((cur as f32 * 0.42).round() as usize);
-        match simplify_organic_stage(&current, step_target) {
-            Some(next) if next.triangles.len() < cur => {
-                current = next;
-            }
-            _ => break,
-        }
-    }
-    if current.triangles.len() < input.triangles.len() {
-        Some(current)
-    } else {
-        None
-    }
-}
-
 /// Re-surface a messy or non-manifold heavy mesh into a strictly closed,
 /// manifold, star-free surface near `target_triangles`, then project vertices
 /// back onto the heavy source surface for sub-millimetre fidelity.
@@ -1912,13 +1767,31 @@ pub fn clean_heavy_refined(
         }
     }
     let clean_raw = mesh_from_pos_tris(pos, tris);
-    // One gentle volume-preserving Taubin pass smooths micro-facets while keeping thin ear tips pointed.
-    let high_clean = taubin_smooth(&clean_raw, 1, 0.18, -0.19);
+    // One gentle volume-preserving Taubin pass smooths calm micro-facets, THEN snap
+    // vertices onto raw overhang rims / strong-bend lines and flip diagonal edges to run
+    // along them (curing saw-tooth zigzags on scrolls, leaf lips, cornices, and rock shelves).
+    let smoothed = taubin_smooth(&clean_raw, 1, 0.18, -0.19);
+    let features = crate::feature_align::FeatureCloud::from_mesh(&src, 0.75 * voxel_step);
+    let high_clean = {
+        let mut fp: Vec<Vec3> = smoothed.corners.iter().map(|c| c.place).collect();
+        let mut ft = smoothed.triangles.clone();
+        crate::feature_align::align_mesh_to_features(&mut fp, &mut ft, &features, voxel_step);
+        let aligned = mesh_from_pos_tris(fp, ft);
+        let sa = shape(&aligned);
+        if sa.closed && sa.boundary_edges == 0 && sa.non_manifold_edges == 0 {
+            aligned
+        } else {
+            smoothed
+        }
+    };
     let clean = if use_qem_simplify {
-        // Simplify the crisp high-res watertight mesh along geometric ridges without
-        // locking >45-degree sculptural creases (preserves pointed ear tips and deep
-        // carved acanthus scrolls while staying strictly closed with 0 open edges).
-        match simplify_organic(&high_clean, target_triangles) {
+        // Rim-protected simplification: spend triangles along overhang rims & strong bends
+        // while saving triangles on calm faces, then run final edge-flip & rim snap.
+        match crate::feature_align::simplify_organic_with_features(
+            &high_clean,
+            &features,
+            target_triangles,
+        ) {
             Some(simplified) => {
                 let sp: Vec<Vec3> = simplified.corners.iter().map(|c| c.place).collect();
                 let mut tris_copy = simplified.triangles.clone();

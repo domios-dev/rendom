@@ -1136,22 +1136,23 @@ pub fn project_views_to_maps_with_details(
                 let height = sample_scalar_at(&pv.height_val, pv.view.size as usize, fx, fy);
 
                 if pv.is_detail {
-                    // Wide 3D ellipsoidal form-following mask centered on the close-up box
-                    // (fades smoothly from r = 0.25 out to r = 0.96, never a hard square edge).
+                    // Keep 100% sharp detail across the entire central head/muzzle/nose/whisker pads
+                    // (r_ellip <= 0.72), fading smoothly only in the outer border ring (0.72..0.97)
+                    // so there is never a hard box step across chest/neck/shoulder.
                     let half_span = 0.50 * pv.view.step * pv.view.size as f32;
                     let d3 = sub(p, pv.view.middle);
                     let rx = d3[0] / (1.02 * half_span);
                     let ry = d3[1] / (1.02 * half_span);
                     let rz = d3[2] / (1.02 * half_span);
                     let r_ellip = (rx * rx + ry * ry + rz * rz).sqrt();
-                    if r_ellip >= 0.96 {
+                    if r_ellip >= 0.97 {
                         continue;
                     }
-                    let t_rad = ((0.96 - r_ellip) / (0.96 - 0.28)).clamp(0.0, 1.0);
+                    let t_rad = ((0.97 - r_ellip) / (0.97 - 0.72)).clamp(0.0, 1.0);
                     let smooth_rad = t_rad * t_rad * (3.0 - 2.0 * t_rad);
                     let s = pv.view.size as f32;
                     let margin = fx.min(fy).min(s - fx).min(s - fy);
-                    let frame_t = (margin / (0.22 * s)).clamp(0.0, 1.0);
+                    let frame_t = (margin / (0.06 * s)).clamp(0.0, 1.0);
                     let frame_w = frame_t * frame_t * (3.0 - 2.0 * frame_t);
                     let local_alpha = smooth_rad * frame_w;
                     if local_alpha <= 1e-4 {

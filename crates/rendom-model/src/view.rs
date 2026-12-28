@@ -130,6 +130,13 @@ pub(crate) fn raster_view(mesh: &Mesh, view: View) -> Vec<Sample> {
 }
 
 #[derive(Debug, Serialize)]
+pub struct RimView {
+    pub view: String,
+    pub mean_px: f32,
+    pub p95_px: f32,
+}
+
+#[derive(Debug, Serialize)]
 pub struct Silhouette {
     pub max_sampled_mm: f32,
     pub pixel_mm: f32,
@@ -139,6 +146,9 @@ pub struct Silhouette {
     pub exposed_backface_pct: f32,
     pub depth_p95_mm: f32,
     pub depth_recess_pct: f32,
+    pub rim_mean_px: f32,
+    pub rim_p95_px: f32,
+    pub rim_views_px: Vec<RimView>,
     pub worst_view: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worst_place_m: Option<[f32; 3]>,
@@ -316,6 +326,7 @@ pub fn compare(heavy: &Mesh, light: &Mesh, preview: Option<&Path>) -> Result<Sil
             .min(all_depth_diffs_mm.len() - 1);
         all_depth_diffs_mm[idx]
     };
+    let (rim_mean_px, rim_p95_px, rim_views_px) = measure_rim_deviation(heavy, light, span);
     Ok(Silhouette {
         max_sampled_mm: max_pixels * pixel_mm,
         pixel_mm,
@@ -325,9 +336,138 @@ pub fn compare(heavy: &Mesh, light: &Mesh, preview: Option<&Path>) -> Result<Sil
         exposed_backface_pct: backface_pct_max,
         depth_p95_mm,
         depth_recess_pct: recess_pct_max,
+        rim_mean_px,
+        rim_p95_px,
+        rim_views_px,
         worst_view,
         worst_place_m,
     })
+}
+
+/// Extract outer silhouette and internal overhang rim pixels (foreground pixels
+/// adjacent to background or to a depth drop > `drop_m`).
+fn overhang_rim(samples: &[Sample], size: usize, drop_m: f32) -> Vec<bool> {
+    samples
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            if s.face == u32::MAX {
+                return false;
+            }
+            let x = i % size;
+            let y = i / size;
+            if x == 0 || y == 0 || x + 1 == size || y + 1 == size {
+                return true;
+            }
+            [i - 1, i + 1, i - size, i + size].iter().any(|&j| {
+                let nb = samples[j];
+                nb.face == u32::MAX || (s.depth - nb.depth) > drop_m
+            })
+        })
+        .collect()
+}
+
+fn chamfer_distance_grid(mask: &[bool], size: usize) -> Vec<f32> {
+    let mut d: Vec<f32> = mask
+        .iter()
+        .map(|&m| if m { 0.0 } else { (2 * size) as f32 })
+        .collect();
+    let diag = std::f32::consts::SQRT_2;
+    for i in 0..d.len() {
+        let x = i % size;
+        if x > 0 {
+            d[i] = d[i].min(d[i - 1] + 1.0);
+        }
+        if i >= size {
+            d[i] = d[i].min(d[i - size] + 1.0);
+            if x > 0 {
+                d[i] = d[i].min(d[i - size - 1] + diag);
+            }
+            if x + 1 < size {
+                d[i] = d[i].min(d[i - size + 1] + diag);
+            }
+        }
+    }
+    for i in (0..d.len()).rev() {
+        let x = i % size;
+        if x + 1 < size {
+            d[i] = d[i].min(d[i + 1] + 1.0);
+        }
+        if i + size < d.len() {
+            d[i] = d[i].min(d[i + size] + 1.0);
+            if x > 0 {
+                d[i] = d[i].min(d[i + size - 1] + diag);
+            }
+            if x + 1 < size {
+                d[i] = d[i].min(d[i + size + 1] + diag);
+            }
+        }
+    }
+    d
+}
+
+/// Measure bidirectional overhang & silhouette rim-line deviation (in pixels at 512x512)
+/// across three views (front, right, three-quarter front-left).
+fn measure_rim_deviation(heavy: &Mesh, light: &Mesh, span: f32) -> (f32, f32, Vec<RimView>) {
+    const RIM_SIZE: u32 = 512;
+    let views: [(&str, [Vec3; 3]); 3] = [
+        ("front", [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, -1.0, 0.0]]),
+        ("right", [[0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]]),
+        (
+            "three_quarter",
+            [
+                [0.70710677, -0.70710677, 0.0],
+                [0.0, 0.0, -1.0],
+                [-0.70710677, -0.70710677, 0.0],
+            ],
+        ),
+    ];
+    let drop_m = 0.015 * span;
+    let sz = RIM_SIZE as usize;
+    let mut all_dists: Vec<f32> = Vec::new();
+    let mut per_view = Vec::with_capacity(3);
+    for (name, axes) in views {
+        let v = View::new(heavy, axes, RIM_SIZE);
+        let a = raster_view(heavy, v);
+        let b = raster_view(light, v);
+        let ra = overhang_rim(&a, sz, drop_m);
+        let rb = overhang_rim(&b, sz, drop_m);
+        let da = chamfer_distance_grid(&ra, sz);
+        let db = chamfer_distance_grid(&rb, sz);
+        let mut vd: Vec<f32> = Vec::new();
+        for i in 0..sz * sz {
+            if ra[i] {
+                vd.push(db[i]);
+            }
+            if rb[i] {
+                vd.push(da[i]);
+            }
+        }
+        if vd.is_empty() {
+            per_view.push(RimView {
+                view: name.to_string(),
+                mean_px: 0.0,
+                p95_px: 0.0,
+            });
+            continue;
+        }
+        let mean = vd.iter().sum::<f32>() / vd.len() as f32;
+        vd.sort_by(|x, y| x.total_cmp(y));
+        let p95 = vd[((vd.len() as f32 * 0.95) as usize).min(vd.len() - 1)];
+        all_dists.extend_from_slice(&vd);
+        per_view.push(RimView {
+            view: name.to_string(),
+            mean_px: mean,
+            p95_px: p95,
+        });
+    }
+    if all_dists.is_empty() {
+        return (0.0, 0.0, per_view);
+    }
+    let mean_all = all_dists.iter().sum::<f32>() / all_dists.len() as f32;
+    all_dists.sort_by(|x, y| x.total_cmp(y));
+    let p95_all = all_dists[((all_dists.len() as f32 * 0.95) as usize).min(all_dists.len() - 1)];
+    (mean_all, p95_all, per_view)
 }
 
 fn outline(samples: &[Sample]) -> Vec<bool> {
