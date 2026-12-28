@@ -247,9 +247,10 @@ fn once(mesh: &Mesh, keep: f32, stay: &[bool]) -> Mesh {
             let normal_of = |i: u32| mesh.normals[i as usize];
             let like = |a: &u32, b: &u32| dot(normal_of(*a), flat).total_cmp(&dot(normal_of(*b), flat));
             // Resolve unambiguous (non-seam) corners first so split seam corners on the same
-            // simplified triangle always choose the side matching the triangle's interior.
+            // simplified triangle have a tie-breaker when geometric wedge containment is ambiguous.
             let mut split_flag = [false; 3];
             let mut anchor_sum = [0.0f32; 3];
+            let mut anchor_pos_sum = [0.0f32; 3];
             let mut anchor_count = 0usize;
             for (k, &old) in three.iter().enumerate() {
                 let place = mesh.places[old as usize];
@@ -264,12 +265,20 @@ fn once(mesh: &Mesh, keep: f32, stay: &[bool]) -> Mesh {
                     best_from[k] = from;
                     best_n[k] = normal_of(from);
                     anchor_sum = add(anchor_sum, mesh.patterns[from as usize]);
+                    anchor_pos_sum = add(anchor_pos_sum, place);
                     anchor_count += 1;
                 }
             }
-            let anchor = (anchor_count > 0).then(|| scale(anchor_sum, 1.0 / anchor_count as f32));
+            let anchor = (anchor_count > 0).then(|| {
+                (
+                    scale(anchor_sum, 1.0 / anchor_count as f32),
+                    scale(anchor_pos_sum, 1.0 / anchor_count as f32),
+                )
+            });
+            let mut strict_hit = [false; 3];
             for (k, &old) in three.iter().enumerate() {
                 if !split_flag[k] {
+                    strict_hit[k] = true;
                     continue;
                 }
                 let place = mesh.places[old as usize];
@@ -278,45 +287,100 @@ fn once(mesh: &Mesh, keep: f32, stay: &[bool]) -> Mesh {
                 let on_face = |c: &u32| dot(normal_of(*c), flat) > 0.906;
                 let any_face = cands.iter().any(on_face);
                 let face_cands: Vec<u32> = cands.iter().copied().filter(|c| !any_face || on_face(c)).collect();
-                let pool: Vec<u32> = if let Some(anchor_pat) = anchor {
-                    let best_d = face_cands
-                        .iter()
-                        .map(|&c| pat_dist(mesh.patterns[c as usize], anchor_pat))
-                        .fold(f32::INFINITY, f32::min);
-                    // Prefer the pattern side closest to the triangle's unambiguous interior corner(s).
-                    let matching: Vec<u32> = face_cands
+                let scored: Vec<(u32, bool, f32)> = face_cands
+                    .iter()
+                    .copied()
+                    .map(|c| {
+                        let (inside_cone, s) = wedge_fit(to_mid, c);
+                        (c, inside_cone, s)
+                    })
+                    .collect();
+                let any_strict = scored.iter().any(|&(_, inside_cone, _)| inside_cone);
+                // Geometric wedge containment is invariant to triangle span and aligned pattern jumps:
+                // prefer strict interior cone hits first, and fall back to anchor proximity only when
+                // wedge containment is ambiguous (e.g., curved seam where both sides tie on the shared edge).
+                let wedge_pool: Vec<(u32, bool, f32)> = if any_strict {
+                    scored.into_iter().filter(|&(_, inside_cone, _)| inside_cone).collect()
+                } else {
+                    scored
+                };
+                let best_s = wedge_pool.iter().map(|&(_, _, s)| s).fold(f32::NEG_INFINITY, f32::max);
+                let top_wedge: Vec<(u32, bool, f32)> = wedge_pool
+                    .iter()
+                    .copied()
+                    .filter(|&(_, _, s)| best_s - s <= 0.05)
+                    .collect();
+                let top_has_split = top_wedge.len() > 1
+                    && top_wedge[1..].iter().any(|&(c, _, _)| {
+                        pat_dist(mesh.patterns[top_wedge[0].0 as usize], mesh.patterns[c as usize]) > 0.05
+                    });
+                let chosen = if top_has_split
+                    && let Some((anchor_pat, anchor_pos)) = anchor
+                {
+                    let world_span = pat_dist(place, anchor_pos);
+                    // Only let raw anchor_pat break a tie when the jump exceeds world_span drift
+                    // or when the non-jumping candidate is unique.
+                    let non_jump: Vec<(u32, bool, f32)> = top_wedge
                         .iter()
                         .copied()
-                        .filter(|&c| pat_dist(mesh.patterns[c as usize], anchor_pat) <= best_d + 0.05)
+                        .filter(|&(c, _, _)| !pat_jumps(mesh.patterns[c as usize], anchor_pat, place, anchor_pos))
                         .collect();
-                    if matching.is_empty() { face_cands } else { matching }
-                } else {
-                    face_cands
-                };
-                let from = pool
-                    .into_iter()
-                    .max_by(|a, b| {
-                        let (ia, sa) = wedge_fit(to_mid, *a);
-                        let (ib, sb) = wedge_fit(to_mid, *b);
-                        ia.cmp(&ib).then_with(|| {
-                            if (sa - sb).abs() > 1e-6 { sa.total_cmp(&sb) } else { like(a, b) }
+                    let tie_pool = if !non_jump.is_empty() {
+                        non_jump
+                    } else if world_span < 0.25 {
+                        let best_d = top_wedge
+                            .iter()
+                            .map(|&(c, _, _)| pat_dist(mesh.patterns[c as usize], anchor_pat))
+                            .fold(f32::INFINITY, f32::min);
+                        top_wedge
+                            .iter()
+                            .copied()
+                            .filter(|&(c, _, _)| pat_dist(mesh.patterns[c as usize], anchor_pat) <= best_d + 0.05)
+                            .collect()
+                    } else {
+                        top_wedge
+                    };
+                    tie_pool
+                        .into_iter()
+                        .max_by(|a, b| {
+                            a.1.cmp(&b.1).then_with(|| {
+                                if (a.2 - b.2).abs() > 1e-6 { a.2.total_cmp(&b.2) } else { like(&a.0, &b.0) }
+                            })
                         })
-                    })
-                    .unwrap_or(old);
-                best_from[k] = from;
-                best_n[k] = normal_of(from);
+                        .map(|(c, i, _)| (c, i))
+                        .unwrap_or((old, false))
+                } else {
+                    wedge_pool
+                        .into_iter()
+                        .max_by(|a, b| {
+                            a.1.cmp(&b.1).then_with(|| {
+                                if (a.2 - b.2).abs() > 1e-6 { a.2.total_cmp(&b.2) } else { like(&a.0, &b.0) }
+                            })
+                        })
+                        .map(|(c, i, _)| (c, i))
+                        .unwrap_or((old, false))
+                };
+                best_from[k] = chosen.0;
+                strict_hit[k] = chosen.1;
+                best_n[k] = normal_of(chosen.0);
             }
-            // If all three corners are split seam vertices and one picked the opposite side,
+            // If all three corners are split seam vertices and one ambiguous corner picked the opposite side,
             // align the odd corner to the matching side of the other two when available.
             if anchor.is_none() {
-                let d01 = pat_dist(mesh.patterns[best_from[0] as usize], mesh.patterns[best_from[1] as usize]);
-                let d12 = pat_dist(mesh.patterns[best_from[1] as usize], mesh.patterns[best_from[2] as usize]);
-                let d20 = pat_dist(mesh.patterns[best_from[2] as usize], mesh.patterns[best_from[0] as usize]);
-                let odd = if d01 <= d12.min(d20) && d12.min(d20) > d01 + 0.25 {
+                let edge_jumps = |a: usize, b: usize| {
+                    pat_jumps(
+                        mesh.patterns[best_from[a] as usize],
+                        mesh.patterns[best_from[b] as usize],
+                        mesh.places[three[a] as usize],
+                        mesh.places[three[b] as usize],
+                    )
+                };
+                let (j01, j12, j20) = (edge_jumps(0, 1), edge_jumps(1, 2), edge_jumps(2, 0));
+                let odd = if !j01 && j12 && j20 && !strict_hit[2] {
                     Some((2usize, scale(add(mesh.patterns[best_from[0] as usize], mesh.patterns[best_from[1] as usize]), 0.5)))
-                } else if d12 <= d01.min(d20) && d01.min(d20) > d12 + 0.25 {
+                } else if !j12 && j01 && j20 && !strict_hit[0] {
                     Some((0usize, scale(add(mesh.patterns[best_from[1] as usize], mesh.patterns[best_from[2] as usize]), 0.5)))
-                } else if d20 <= d01.min(d12) && d01.min(d12) > d20 + 0.25 {
+                } else if !j20 && j01 && j12 && !strict_hit[1] {
                     Some((1usize, scale(add(mesh.patterns[best_from[2] as usize], mesh.patterns[best_from[0] as usize]), 0.5)))
                 } else {
                     None
