@@ -530,26 +530,52 @@ struct PreparedView {
     is_detail: bool,
 }
 
-/// Suppress chroma-key green anti-aliasing spill within 6 px of the silhouette and
-/// bleed clean interior surface colour outward across the outermost 3.5 px rim so no
-/// green-grey background fringe can ever project onto ear tips, paws, or outlines.
-fn despill_and_bleed_edges(rgba: &mut [u8], mask: &[bool], edge_dist: &[f32], size: usize) {
-    // 1. Chroma-key green-spill suppression on the outer 6-pixel silhouette rim (never touches interior eyes).
+/// Suppress chroma-key green anti-aliasing spill & olive rags near silhouette and
+/// self-occlusion boundaries, then bleed clean interior surface colour outward across
+/// the outermost anti-aliased rim and any despilled green-rag pixels so no background
+/// fringe or white tip speck can ever project onto ear tips, ridges, or paws.
+fn despill_and_bleed_edges(
+    rgba: &mut [u8],
+    mask: &[bool],
+    edge_dist: &[f32],
+    occ_dist: &[f32],
+    size: usize,
+) {
+    let rim_despill = (size as f32 * 0.018).clamp(6.0, 20.0);
+    let occ_despill = (size as f32 * 0.012).clamp(4.0, 14.0);
+    let rim_bleed = (size as f32 * 0.0055).clamp(2.5, 6.0);
+    let mut green_rag = vec![false; size * size];
+    // 1. Chroma-key green-spill suppression on silhouette & occlusion rims (never touches interior eyes).
     for i in 0..size * size {
-        if mask[i] && edge_dist[i] <= 6.0 {
+        if !mask[i] {
+            continue;
+        }
+        let near_rim = edge_dist[i] <= rim_despill || occ_dist[i] <= occ_despill;
+        if near_rim {
             let p = &mut rgba[4 * i..4 * i + 4];
-            let rb_avg = ((p[0] as u16 + p[2] as u16) / 2) as u8;
-            let cap = p[0].min(rb_avg.saturating_add(16)).max(rb_avg);
-            if p[1] > cap {
-                p[1] = cap;
+            let r = p[0];
+            let g = p[1];
+            let b = p[2];
+            // Strictly green-dominant rag (chroma green or olive halo near edge/occlusion):
+            // mark for clean neighbour replacement AND clamp green channel immediately.
+            if g > r.saturating_add(4) && g > b.saturating_add(12) {
+                green_rag[i] = true;
+                let warm_cap = ((u16::from(r) * 3 + u16::from(b)) / 4) as u8;
+                p[1] = g.min(warm_cap);
+            } else if edge_dist[i] <= 6.0 {
+                let rb_avg = ((u16::from(r) + u16::from(b)) / 2) as u8;
+                let cap = r.min(rb_avg.saturating_add(12)).max(rb_avg);
+                if g > cap {
+                    p[1] = cap;
+                }
             }
         }
     }
-    // 2. Replace outermost 3.5 px anti-aliased rim pixels with nearest clean interior colour.
+    // 2. Replace outermost anti-aliased rim pixels and green-rag edge pixels with nearest clean interior colour.
     let mut clean: Vec<bool> = (0..size * size)
-        .map(|i| mask[i] && edge_dist[i] > 3.5)
+        .map(|i| mask[i] && edge_dist[i] > rim_bleed && !green_rag[i])
         .collect();
-    for _pass in 0..6 {
+    for _pass in 0..16 {
         let prev_rgba = rgba.to_vec();
         let prev_clean = clean.clone();
         let mut changed = 0usize;
@@ -863,7 +889,7 @@ pub fn project_views_to_maps_with_details(
         let bg_mask: Vec<bool> = geom_mask.iter().map(|&m| !m).collect();
         let edge_dist = euclidean_distance_2d(&bg_mask, v_size as usize, v_size as usize);
         let occ_dist = occlusion_edge_distance(&depth, view.step, v_size as usize);
-        despill_and_bleed_edges(&mut aligned_rgba, &geom_mask, &edge_dist, v_size as usize);
+        despill_and_bleed_edges(&mut aligned_rgba, &geom_mask, &edge_dist, &occ_dist, v_size as usize);
 
         prepared.push(PreparedView {
             view,
@@ -948,7 +974,7 @@ pub fn project_views_to_maps_with_details(
         let bg_mask: Vec<bool> = geom_mask.iter().map(|&m| !m).collect();
         let edge_dist = euclidean_distance_2d(&bg_mask, v_size as usize, v_size as usize);
         let occ_dist = occlusion_edge_distance(&depth, view.step, v_size as usize);
-        despill_and_bleed_edges(&mut aligned_rgba, &geom_mask, &edge_dist, v_size as usize);
+        despill_and_bleed_edges(&mut aligned_rgba, &geom_mask, &edge_dist, &occ_dist, v_size as usize);
 
         prepared.push(PreparedView {
             view,

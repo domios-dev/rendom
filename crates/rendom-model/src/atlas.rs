@@ -155,7 +155,10 @@ pub fn unwrap_weighted(
         u32::try_from(places.len()).map_err(|_| atlas_error("too many vertices or indices"))?;
     let count = u32::try_from(input.triangles.as_flattened().len())
         .map_err(|_| atlas_error("too many vertices or indices"))?;
-    let max_charts = (input.triangles.len() / 50).max(64);
+    let input_topo = check::shape(input);
+    let genus = ((2 - input_topo.euler_characteristic).max(0) / 2) as usize;
+    let max_charts = ((input.triangles.len() / 50).max(64) + genus * 9)
+        .min((input.triangles.len() / 8).max(64));
 
     // Try smooth angle-merged settings first; if folded overhangs cause UV overlaps,
     // surgically detach only the overlapping triangles (via temporary xatlas face IDs)
@@ -279,42 +282,69 @@ pub fn unwrap_weighted(
         }
     }
     // 1b. If crisp >75-deg carved rims still split xatlas above max_charts, chart on a
-    //     topologically identical Taubin-smoothed proxy and apply the resulting UVs back
-    //     verbatim onto the untouched crisp 3D vertices (zero geometry change, 2-3x fewer charts).
+    //     topologically identical Taubin-smoothed proxy (4 passes, then 14 passes for
+    //     very sharp geological/carved overhangs) and apply the resulting UVs back
+    //     verbatim onto the untouched crisp 3D vertices (zero geometry change).
     if audit.uv_charts > max_charts {
-        let smoothed = crate::from_views::taubin_smooth(input, 4, 0.35, -0.36);
-        proxy_places = smoothed
-            .corners
-            .iter()
-            .map(|c| std::array::from_fn::<_, 3, _>(|i| (c.place[i] - middle[i]) * (1000.0 / span)))
-            .collect();
-        proxy_normals = smoothed.corners.iter().map(|c| c.normal).collect();
-        for &(nd, ns, mc, rnd, strw, mca) in &[
-            (1.0_f32, 1.5_f32, 6.0_f32, 0.03_f32, 0.5_f32, 0.0_f32),
-            (0.35, 0.8, 16.0, 0.01, 0.1, 0.0),
-            (0.10, 0.3, 32.0, 0.005, 0.0, 0.0),
+        for &(passes, lmb, mu, combos) in &[
+            (
+                4u32,
+                0.35_f32,
+                -0.36_f32,
+                &[
+                    (1.0_f32, 1.5_f32, 6.0_f32, 0.03_f32, 0.5_f32, 0.0_f32),
+                    (0.35, 0.8, 16.0, 0.01, 0.1, 0.0),
+                    (0.10, 0.3, 32.0, 0.005, 0.0, 0.0),
+                ][..],
+            ),
+            (
+                14u32,
+                0.45_f32,
+                -0.46_f32,
+                &[
+                    (0.20_f32, 0.45_f32, 24.0_f32, 0.008_f32, 0.05_f32, 0.0_f32),
+                    (0.06, 0.18, 48.0, 0.003, 0.0, 0.0),
+                    (0.02, 0.06, 96.0, 0.001, 0.0, 0.0),
+                ][..],
+            ),
         ] {
-            if let Ok((m2, c2, ch2, ex2, a2)) = run_once(
-                &proxy_places,
-                &proxy_normals,
-                nd,
-                ns,
-                mc,
-                rnd,
-                strw,
-                mca,
-                &materials,
-            ) && a2.uv_charts < audit.uv_charts
-            {
-                mesh = m2;
-                charts = c2;
-                chart = ch2;
-                extent = ex2;
-                audit = a2;
-                best_params = (nd, ns, mc, rnd, strw, mca);
-                use_smooth_proxy = true;
-                if audit.uv_charts <= max_charts {
-                    break;
+            if audit.uv_charts <= max_charts {
+                break;
+            }
+            let smoothed = crate::from_views::taubin_smooth(input, passes, lmb, mu);
+            let cand_places: Vec<[f32; 3]> = smoothed
+                .corners
+                .iter()
+                .map(|c| {
+                    std::array::from_fn::<_, 3, _>(|i| (c.place[i] - middle[i]) * (1000.0 / span))
+                })
+                .collect();
+            let cand_normals: Vec<[f32; 3]> = smoothed.corners.iter().map(|c| c.normal).collect();
+            for &(nd, ns, mc, rnd, strw, mca) in combos {
+                if let Ok((m2, c2, ch2, ex2, a2)) = run_once(
+                    &cand_places,
+                    &cand_normals,
+                    nd,
+                    ns,
+                    mc,
+                    rnd,
+                    strw,
+                    mca,
+                    &materials,
+                ) && a2.uv_charts < audit.uv_charts
+                {
+                    mesh = m2;
+                    charts = c2;
+                    chart = ch2;
+                    extent = ex2;
+                    audit = a2;
+                    best_params = (nd, ns, mc, rnd, strw, mca);
+                    proxy_places = cand_places.clone();
+                    proxy_normals = cand_normals.clone();
+                    use_smooth_proxy = true;
+                    if audit.uv_charts <= max_charts {
+                        break;
+                    }
                 }
             }
         }
@@ -323,8 +353,8 @@ pub fn unwrap_weighted(
     let active_normals: &[[f32; 3]] = if use_smooth_proxy { &proxy_normals } else { &normals };
     // 2. If LSCM folded a small set of undercut triangles, detach ONLY those faces
     //    into separate xatlas face-material groups (leaving output materials untouched).
-    //    If folds persist after 4 passes, also relax chart merging on remaining faces so
-    //    carved capitals, vases, and rocks unwrap cleanly in one go.
+    //    Group edge-adjacent folded faces into connected patches first (passes 0..4)
+    //    so a small pinched handle becomes 1 patch instead of N single-triangle charts.
     if audit.uv_overlap_pairs > 0 {
         let mut split_mats = materials.clone();
         let mut next_mat = split_mats.iter().copied().max().unwrap_or(0) + 1;
@@ -341,9 +371,43 @@ pub fn unwrap_weighted(
                 rnd = rnd.min(0.01);
                 strw = strw.min(0.1);
             }
-            for fi in bad {
-                split_mats[fi] = next_mat;
-                next_mat += 1;
+            if pass < 4 {
+                let bad_set: std::collections::HashSet<usize> = bad.iter().copied().collect();
+                let mut e2f: std::collections::HashMap<[u32; 2], Vec<usize>> =
+                    std::collections::HashMap::with_capacity(bad.len() * 3);
+                for &fi in &bad {
+                    let t = input.triangles[fi];
+                    for [a, b] in [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]] {
+                        e2f.entry([a.min(b), a.max(b)]).or_default().push(fi);
+                    }
+                }
+                let mut vis = std::collections::HashSet::with_capacity(bad.len());
+                for &seed in &bad {
+                    if !vis.insert(seed) {
+                        continue;
+                    }
+                    let mat_id = next_mat;
+                    next_mat += 1;
+                    let mut q = std::collections::VecDeque::from([seed]);
+                    while let Some(f) = q.pop_front() {
+                        split_mats[f] = mat_id;
+                        let t = input.triangles[f];
+                        for [a, b] in [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]] {
+                            if let Some(nbrs) = e2f.get(&[a.min(b), a.max(b)]) {
+                                for &nf in nbrs {
+                                    if bad_set.contains(&nf) && vis.insert(nf) {
+                                        q.push_back(nf);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for fi in bad {
+                    split_mats[fi] = next_mat;
+                    next_mat += 1;
+                }
             }
             let (m2, c2, ch2, ex2, a2) = run_once(
                 active_places,

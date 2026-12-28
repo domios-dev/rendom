@@ -6,7 +6,6 @@ pub mod body;
 mod check;
 mod deviation;
 mod even;
-mod feature_align;
 mod formula;
 mod from_views;
 mod glb;
