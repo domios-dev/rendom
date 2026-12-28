@@ -222,6 +222,13 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/textures.png"),
     },
     Topic {
+        name: "from-pictures",
+        section: "models",
+        summary: "Turnaround views to closed mesh, de-lit maps, high-frequency normals, raking check",
+        markdown: include_str!("../../../docs/guide/from-pictures.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/from-pictures.png"),
+    },
+    Topic {
         name: "rounds",
         section: "models",
         summary: "Compare methods, mix/edit regions or parts, tune, recall, and turn light",
