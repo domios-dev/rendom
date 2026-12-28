@@ -29,12 +29,13 @@ rendom-sheet: rendom-core rendom-image rendom-output
 rendom-parts: rendom-core rendom-files rendom-scene rendom-layout
 rendom-letters: rendom-core rendom-files rendom-image
 rendom-mesh: rendom-core
+rendom-model: rendom-core rendom-files rendom-mesh
 rendom-geometry: rendom-core rendom-gpu rendom-shader rendom-graph rendom-shading rendom-kit rendom-mesh
 rendom-look: rendom-core rendom-motion rendom-scene rendom-mesh rendom-gpu rendom-shader rendom-graph rendom-shading
 rendom-dust: rendom-core rendom-gpu rendom-shader rendom-graph
 rendom-sim: rendom-core rendom-scene rendom-motion rendom-cache rendom-gpu rendom-shader rendom-graph
 rendom-render: rendom-core rendom-kit rendom-scene rendom-motion rendom-cache rendom-sim rendom-geometry rendom-letters rendom-mesh rendom-look rendom-dust rendom-gpu rendom-shader rendom-graph rendom-image rendom-output
-rendom-cli: rendom-core rendom-files rendom-form rendom-scene rendom-motion rendom-cache rendom-sim rendom-layout rendom-parts rendom-kit rendom-letters rendom-mesh rendom-clock rendom-store rendom-sheet rendom-render rendom-gpu rendom-shader rendom-shading rendom-look rendom-graph rendom-image rendom-output rendom-check rendom-jobs
+rendom-cli: rendom-core rendom-files rendom-form rendom-model rendom-scene rendom-motion rendom-cache rendom-sim rendom-layout rendom-parts rendom-kit rendom-letters rendom-mesh rendom-clock rendom-store rendom-sheet rendom-render rendom-gpu rendom-shader rendom-shading rendom-look rendom-graph rendom-image rendom-output rendom-check rendom-jobs
 ```
 
 | Crate | Owns | Does not own | Error prefixes |
@@ -56,6 +57,7 @@ rendom-cli: rendom-core rendom-files rendom-form rendom-scene rendom-motion rend
 | `parts` | parts, repeats, stale-table checks, unfolding to plain objects | layout solver | `part.` `table.` |
 | `letters` | fonts/text -> distance layer, paths, points, framing & contrast checks | tracing | `letters.` |
 | `mesh` | glTF/glb loading into engine axes, alpha-cut classification, digest | tracing, look assignment | `mesh.` |
+| `model` | Static model simplification, UV charts, texture baking and projection | distance fields, scene rendering | `model.` |
 | `store` | JSON revisions, undo, dry run, variants, `SceneHook` | scene semantics | `scene.` `store.` `variant.` |
 | `sheet` | contact, strike, scale and variant sheets, image comparison, `clip.json` | rendering | `sheet.` `compare.` |
 | `cli` | CLI parsing, JSON envelopes, command dispatch | computation | `cli.` |

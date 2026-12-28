@@ -444,7 +444,7 @@ const CORE_COMMANDS: &[Command] = &[
         path: &["guide"],
         topic: "start",
         summary: "Show the overview, read a topic, or write its picture.",
-        usage: "rendom guide [topic] [--picture [FILE]] [--json]",
+        usage: "rendom guide [SECTION | TOPIC] [--picture [FILE]] [--json]",
         args: GUIDE_ARGS,
         example: Example {
             command: "rendom guide start",
@@ -455,6 +455,21 @@ const CORE_COMMANDS: &[Command] = &[
         next: "Follow the topic instructions or inspect live lists with `rendom guide list`.",
         needs_gpu: false,
         run: Action::TextOrJson(crate::guide::run_guide),
+    },
+    Command {
+        path: &["guide", "find"],
+        topic: "start",
+        summary: "Find bundled guide pages by words in their titles or text.",
+        usage: "rendom guide find WORDS [--json]",
+        args: &[Arg {
+            name: "<words>", value: "", required: true, unit: "search words", default: "none (required)",
+            about: "Words to look for together, independent of case.",
+        }],
+        example: Example { command: "rendom guide find ultraviolet", needs_gpu: false, expect: "matching guide pages" },
+        errors: GUIDE_ERRORS,
+        next: "rendom guide",
+        needs_gpu: false,
+        run: Action::TextOrJson(crate::guide::find_topics),
     },
     Command {
         path: &["guide", "list"],

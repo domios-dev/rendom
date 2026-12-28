@@ -20,6 +20,10 @@ impl Words {
     /// Reads the words after the name of the command by its own list of arguments. A flag may
     /// have one value, several if its name in the table ends so (`X Y`), or none.
     pub fn read(command: &table::Command, rest: &[String]) -> Result<Self, Error> {
+        Self::read_repeating(command, rest, &[])
+    }
+
+    pub fn read_repeating(command: &table::Command, rest: &[String], repeat: &[&str]) -> Result<Self, Error> {
         let usage = command.usage;
         let mut found = Self {
             usage,
@@ -44,7 +48,7 @@ impl Words {
                 found.plain.push(word.clone());
                 continue;
             };
-            if found.has(flag.name) {
+            if found.has(flag.name) && !repeat.contains(&flag.name) {
                 return Err(usage_error(format!("{word} was given twice"), usage));
             }
             let mut value = Vec::new();

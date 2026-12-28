@@ -1206,10 +1206,32 @@ fn seed_voice_and_history(film: &Path, name: &str) {
             "size": [12, 2, 4], "at": [0, 60, 2], "look": look, "build": {"kind": "copies", "of": ["tower"], "table": table}}));
         std::fs::write(&file, scene.to_string()).unwrap();
     }
-    if name.starts_with("scene mesh") {
+    if name.starts_with("scene mesh") || name.starts_with("model ") {
         std::fs::create_dir(film.join("meshes")).unwrap();
         let stone = include_bytes!("../../../tests/fixtures/mesh/stone.glb");
         std::fs::write(film.join("meshes/stone.glb"), stone).unwrap();
+    }
+    if matches!(name, "model maps" | "model paint") {
+        run("rendom model unwrap meshes/stone.glb --out uv.glb --layout layout.png --size 256");
+    }
+    if name == "model restore" {
+        run("rendom model light meshes/stone.glb --triangles 400 --out light.glb");
+    }
+    if name == "model paint" {
+        run("rendom model views uv.glb --out views --size 256");
+    }
+    if matches!(name, "model mix" | "model edit" | "model recall") {
+        run("rendom model try meshes/stone.glb --ways source,light:400 --cpu --out round-one");
+    }
+    if matches!(name, "model edit" | "model recall") {
+        run("rendom model mix round-one --take A --region r1=relax:1 --cpu --out mixed-one");
+    }
+    if matches!(name, "model make" | "model part list" | "model part remove") {
+        std::fs::write(
+            film.join("chair.parts.json"),
+            r#"{"name":"chair","uv_size":512,"parts":[{"name":"seat","primitive":{"kind":"board","size_m":[0.5,0.5,0.06]},"bevel_mm":6.0,"bevel_segments":2},{"name":"rail","primitive":{"kind":"board","size_m":[0.4,0.04,0.08]},"at_m":[0,0.2,0.3],"bevel_mm":4.0,"bevel_segments":2}]}"#,
+        )
+        .unwrap();
     }
     if name == "scene cloth" {
         std::fs::create_dir_all(film.join("meshes")).unwrap();
