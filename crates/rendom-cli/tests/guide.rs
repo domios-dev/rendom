@@ -1384,6 +1384,13 @@ fn seed_voice_and_history(film: &Path, name: &str) {
  "looks": {"stone": {"kind": "material.slate"}, "tile": {"kind": "material.honey"}, "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "strength": 2.5}}},
  "shots": [{"name": "s1", "from": 0, "to": 2, "camera": {"eye_z": 12, "vfov": 34, "want": {"main": {"height": 40, "x": 50}}}}]}"#;
     std::fs::write(film.join("towers.json"), towers).unwrap();
+    let body = r#"{"name": "cat", "symmetry": "x", "cell_m": 0.014, "ground_z": 0.0, "joints": [
+      {"name": "pelvis", "at": [0, 0.1, 0.2], "radius": 0.05},
+      {"name": "chest", "parent": "pelvis", "at": [0, -0.1, 0.2], "radius": 0.055},
+      {"name": "head", "parent": "chest", "at": [0, -0.2, 0.28], "radius": 0.045},
+      {"name": "front_paw", "parent": "chest", "at": [0.04, -0.1, 0.02], "radius": 0.018, "mirror": true},
+      {"name": "hind_paw", "parent": "pelvis", "at": [0.04, 0.1, 0.02], "radius": 0.02, "mirror": true}]}"#;
+    std::fs::write(film.join("cat.body.json"), body).unwrap();
     let run = |line: &str| {
         let words = split_cmd(line);
         let words: Vec<&str> = words.iter().map(String::as_str).collect();

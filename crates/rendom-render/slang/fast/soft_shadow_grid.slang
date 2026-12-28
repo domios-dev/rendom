@@ -94,7 +94,13 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         int2 axis = sparams.edge_mode == 0u ? int2(1, 0) : int2(0, 1);
         float3 point = h.place - frame.eye;
+        float3 view = normalize(-point);
+        float3 cam_axis = normalize(sparams.edge_mode == 0u ? frame.right : frame.up);
+        float foreshorten = screenForeshorten(h.normal, view, cam_axis);
         float2 total = sample.lit, weights = 1.0;
+        float2 pen_total = sample.penumbra;
+        float2 pen_weights = float2(sample.penumbra.x > 0.0 ? 1.0 : 0.0,
+                                    sample.penumbra.y > 0.0 ? 1.0 : 0.0);
         for (int i = -5; i <= 5; i++)
         {
             if (i == 0) continue;
@@ -102,15 +108,20 @@ void main(uint3 id : SV_DispatchThreadID)
             if (any(cell < 0) || any(cell >= int2(size))) continue;
             AreaVisibility other = area_in[uint(cell.y) * size.x + uint(cell.x)];
             float same = areaReceiverWeight(other.guide, h, point, sample.guide.normal, sample.guide.plane);
-            float2 penumbra = max(sample.penumbra, other.penumbra);
+            float2 penumbra = max(sample.penumbra, other.penumbra) * foreshorten;
             float2 width = clamp(1.25 + 0.65 * sqrt(penumbra), 1.25, 3.6);
             float2 spread = float(i) / width;
             float2 w = same * exp2(-spread * spread);
             total += w * other.lit;
             weights += w;
+            float2 has_pen = float2(other.penumbra.x > 0.0 ? 1.0 : 0.0,
+                                    other.penumbra.y > 0.0 ? 1.0 : 0.0);
+            pen_total += w * has_pen * other.penumbra;
+            pen_weights += w * has_pen;
             if (abs(i) <= 1 && same > 0.2) sample.near_blocker = max(sample.near_blocker, other.near_blocker);
         }
         sample.lit = total / weights;
+        sample.penumbra = pen_total / max(pen_weights, 1e-6);
     }
 #else
     if (h.distance >= 0.0)
