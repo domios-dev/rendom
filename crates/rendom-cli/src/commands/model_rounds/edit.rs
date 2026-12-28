@@ -5,7 +5,7 @@ use rendom_model::Bevel;
 
 pub(super) const EDIT_COMMAND: Command = Command {
     path: &["model", "edit"],
-    topic: "meshes",
+    topic: "rounds",
     summary: "Apply a list of regional edits in one command with before/after view and history.",
     usage: "rendom model edit ROUND_OR_GLB|SPEC.parts.json --do \"OPS\" [--from N] [--against HEAVY.glb] [--function NAME=FILE.slang] [--origin X,Y,Z] [--map] [--map-size N] [--name ID=NAME]... [--error MM] [--cpu] [--out NEW_FOLDER] [--json]",
     args: &[
@@ -56,7 +56,7 @@ pub(super) const EDIT_COMMAND: Command = Command {
 
 pub(super) const RECALL_COMMAND: Command = Command {
     path: &["model", "recall"],
-    topic: "meshes",
+    topic: "rounds",
     summary: "Restore an older round GLB byte for byte from round history.",
     usage: "rendom model recall ROUND_DIR --round N --out OUT.glb [--json]",
     args: &[

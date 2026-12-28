@@ -23,7 +23,7 @@ rendom frame --scene scene.json --at 0f
 - `<name>.align` & `inside`: `align.back=keep` matches faces; `inside.left=2` steps inward from the edge of what it stands on.
 - `<name>.at` & `into`: `[right, away from the camera, up]` box **middle** in metres; `into` lists neighbours allowed to cut into.
 
-What is there already: `rendom scene show`. All values: `rendom guide parts`, `rendom guide changing`, `rendom help scene move`.
+More: `rendom guide parts`, `rendom guide changing`, `rendom help scene move`.
 
 ## Picture
 

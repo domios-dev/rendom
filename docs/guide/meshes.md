@@ -27,46 +27,13 @@ rendom frame --at 0f
 - `build.parts`: `{"leaves": "leaf"}` gives one part its own look, by the name of a node or a material.
 - `looks.mesh_colours`: of the kind `material.mesh`; its `tint`, `roughness`, `glow` and `snow` change the colours of all files.
 
-Up and front of the file are turned to those of the scene. Many of one kind are copies: write the mesh as the only thing of one of `models`, and an object of `copies` that names it (`rendom guide tables`); its triangles are stored once. A shader of yours (`rendom guide shaders`) starts from the file with `Surface s = meshSurface(hit);` and finds its place in the pictures with `meshUv(hit).at`. Leaves cut out of cards by a picture work, near and far. A film of forms, one mesh for each moment, needs `asset.extras.rendom.ticks` in the file. Skeletons and their bone animations move on the card by time; optional tracks `<object>.pace`, `<object>.phase` (cycles), `<object>.time` (seconds) and `<object>.clip` drive each object independently without duplicating triangles. Shape keys and non-skeleton animations stay at rest.
-Runtime IK (`build.ik`: `two_bone`, `fabrik`, `look_at`, managed with `rendom scene ik`) solves in world or local space across full and fast renderers with zero shader recompiles.
-Animate IK targets, poles, and blend weights with `rendom scene ik pin` or spline tracks `<object>.ik.<name>.{x,y,z,weight,pole.x,pole.y,pole.z}`.
-Retargeting shares clips across rigs of different proportions and bone counts: build a chain map with `rendom retarget map SRC.glb TGT.glb --out map.json` (optional `--override FILE`; lists unmapped bones), bake a `.glb` with `rendom retarget clip SRC.glb CLIP --to TGT.glb --map map.json --out OUT.glb --fps 24`, or play live with `rendom scene retarget set OBJ from=SRC.glb clip=CLIP map=map.json --by anna` (`fast` and `final`, zero shader recompiles; inspect with `show`, clear with `rm`).
+Up and front of the file turn to match the scene. Repeat one mesh via `models` + `copies` (`rendom guide tables`); triangles are stored once. Custom shaders (`rendom guide shaders`) start with `meshSurface(hit)` and `meshUv(hit).at`. Alpha-cutout leaves work near and far. Per-frame mesh films need `asset.extras.rendom.ticks`. Skeleton clips play on GPU; optional tracks `<object>.pace`, `phase` (cycles), `time` (s), and `clip` drive each instance independently. Shape keys and non-skeleton animations stay at rest.
 
-For an in-place walk, `{"ik":{"source_velocity":[0,0.9]}}` restores ground travel in engine XY metres per second. It scales horizontal travel by leg length and vertical travel by hip height. The lock holds each plant and fits the pelvis to the soles and recorded knees. Use `"plant_lock":false` for floor clearance alone or `"feet":false` for the copied pose. `"leg_reach":1.0` allows full extension and is the default for older maps.
+Runtime IK (`build.ik`: `two_bone`, `fabrik`, `look_at`; `rendom scene ik`) solves in world or local space with zero shader recompiles; animate via `rendom scene ik pin` or tracks `<object>.ik.<name>.{x,y,z,weight,pole.x,pole.y,pole.z}`. Retarget clips across rigs with `rendom retarget map SRC.glb TGT.glb --out map.json` (optional `--override FILE`), bake with `rendom retarget clip SRC.glb CLIP --to TGT.glb --map map.json --out OUT.glb --fps 24`, or play live with `rendom scene retarget set OBJ from=SRC.glb clip=CLIP map=map.json --by anna` (`show`, `rm`).
 
-Clip metrics report source plants, knee error and steps in degrees, ankle and toe drift, sole gaps, pelvis offsets and speed changes, and unreachable frames. Frame indices start at zero. Set `"foot_pitch_degrees":[null,0]` in `ik` to estimate the left pitch from the plants and keep the copied right pitch. Apply artistic pose or travel edits before solving the lock.
+Override `ik` options: `source_velocity` (`[x,y]` m/s restores in-place travel scaled by leg/hip), `plant_lock` (`false` for floor clearance only), `feet` (`false` for copied pose), `leg_reach` (`1.0` default), `foot_pitch_degrees` (`[null,0]` estimates left, keeps right), `toe_bend_max_degrees` (`0` stiff boot, `[30,8]` default flexible shoe), `planted_side_roll` (`0` level default to `1`), and `leg_gap_mm` (`5` clears boots/shins, `0` original solve). Metrics report plants, knee error, ankle/toe drift, sole gaps, pelvis offset, and unreachable frames (zero-based).
 
-Set `"toe_bend_max_degrees":0` for a stiff boot. The toe stays at bind relative to the foot, including with `"feet":false`. A flexible shoe uses `[30,8]` degrees up and down by default, with a soft limit. The source plants set its neutral toe angle. Stiff boots roll around the heel or forefoot edge and hold the toe through the opposite heel strike. Set `"planted_side_roll"` from 0 (level, the default) to 1 (all recorded side roll). The clip reports the largest sole angle and step when both pads can be measured.
-
-Set `"leg_gap_mm":5` in the IK override to make room for the target boots and shins. The foot holds its shifted patch through heel and toe support, then blends through swing. Use 0 for the original foot solve.
-
-## Joint positions
-
-`rendom retarget joints motion.json --to actor.glb --out actor_motion.glb --person 0 --lock-feet` adds a clip named `joints`. Use `--name` to choose another unused name. Keep the same instance scale in the scene as in the table when positioning the baked actor.
-
-Convert world-space position arrays to a joint table. Positions and ground heights are in metres with Z up, and times are seconds from the clip origin. `parents` uses zero-based indices, with the pelvis or movement root first. Put a joint's main direction child before its other children.
-
-```python
-import json
-
-# names and parents describe the columns of positions, in parent-first order.
-# positions has shape [person, sample, joint, xyz].
-table = {
-    "names": names, "parents": parents, "times": times.tolist(),
-    "people": [{"positions": person.tolist()} for person in positions],
-}
-with open("motion.json", "w", encoding="utf-8") as file:
-    json.dump(table, file)
-```
-
-By default, observation names match target bone names. A `--map` JSON file may contain `"bones":{"hip":"pelvis","duplicate":null}`, where `null` skips a column. For a gaze or hand aim, add a child point in the table and declare it in `"markers":{"gaze_tip":{"bone":"head","offset":[0,0.2,0]}}`. The offset is measured in the target bone's local coordinates.
-
-- Set `people[N].scale` to source height divided by target stature for different-sized actors. The GLB keeps the bind lengths, and the scene instance supplies the uniform scale.
-- To drive a separate motion root, give `people[N].root` one `[x,y,z,yaw]` row per time. Yaw is in radians about +Z. Set `"root":"root"` in the map to name the target node above the first mapped bone.
-- Unmapped bones take their bind rotation. With `"pose":{"clip":"grip","time":0}` in the map, they take rotations from the named clip sample. This can carry a hand pose into the new clip.
-- Optional `"limbs":[["upper_arm_L","forearm_L","hand_L"]]` in the table fits an end joint to its recorded position, using the middle joint as a bend guide. The three observations must map to consecutive target bones.
-- To detect plants, add `"feet":[{"chain":["thigh_L","shin_L","foot_L"],"contact":"toe_L","contact_height":0.03}]` to the table. The chain names refer to observations mapped to consecutive target bones. `contact_height` is the source contact point's height above its sole. A contact mapped to the ankle's toe child pins the ball and lets the heel lift. Optional `people[N].ground` has one row per sample and one height per foot, in foot-list order. It defaults to zero.
-- `--fps` adds interpolated keys while retaining the source sample instants. Error metrics use the source instants and report the mean and worst error over mapped joints, the worst horizontal contact movement between consecutive fully planted samples and the worst vertical sole miss at a plant. Jump frames are zero-based source rows where an error vector changes faster than 2.4 m/s.
+From world-space joint tables: `rendom guide joints`. Choosing a model path: `rendom guide making`.
 
 ## Picture
 

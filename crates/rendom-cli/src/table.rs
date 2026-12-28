@@ -307,12 +307,12 @@ pub(crate) const FRAME_ERRORS: &[ErrorDoc] = &[
 
 const GUIDE_ARGS: &[Arg] = &[
     Arg {
-        name: "[topic]",
+        name: "[section|topic]",
         value: "",
         required: false,
-        unit: "topic name",
-        default: "overview",
-        about: "Topic to read (run `rendom guide` to list all topics).",
+        unit: "section or topic name",
+        default: "section contents",
+        about: "Section to list in reading order, or topic to read (run `rendom guide` for sections).",
     },
     Arg {
         name: "--picture",
@@ -336,12 +336,47 @@ const GUIDE_ERRORS: &[ErrorDoc] = &[
     ErrorDoc {
         code: "cli.usage",
         failure: Failure::Usage,
-        when: "Unknown flag or more than one topic argument.",
+        when: "Unknown flag, --picture on a section, or more than one section/topic argument.",
     },
     ErrorDoc {
         code: "cli.unknown_topic",
         failure: Failure::NotFound,
-        when: "Topic name does not exist; answer suggests the nearest topic names.",
+        when: "Section or topic name does not exist; answer suggests the nearest names.",
+    },
+];
+
+const GUIDE_FIND_ARGS: &[Arg] = &[
+    Arg {
+        name: "<words...>",
+        value: "",
+        required: true,
+        unit: "search words",
+        default: "none (required)",
+        about: "Words to search across guide pages, commands, keys, and error codes.",
+    },
+    Arg {
+        name: "--limit",
+        value: "N",
+        required: false,
+        unit: "count (1..20)",
+        default: "8",
+        about: "Maximum number of matches to return.",
+    },
+    Arg {
+        name: "--json",
+        value: "",
+        required: false,
+        unit: "switch",
+        default: "off (plain text)",
+        about: "Return one JSON envelope on stdout instead of plain text.",
+    },
+];
+
+const GUIDE_FIND_ERRORS: &[ErrorDoc] = &[
+    ErrorDoc {
+        code: "cli.usage",
+        failure: Failure::Usage,
+        when: "Missing search words, invalid --limit, or unknown flag.",
     },
 ];
 
@@ -392,12 +427,12 @@ const GUIDE_LIST_ERRORS: &[ErrorDoc] = &[
 
 const HELP_ARGS: &[Arg] = &[
     Arg {
-        name: "[command]",
+        name: "[section|command]",
         value: "",
         required: false,
-        unit: "command name (one or more words)",
-        default: "all commands",
-        about: "Command to inspect (for example `frame` or `guide list`).",
+        unit: "section or command name",
+        default: "commands grouped by section",
+        about: "Section to list (`watching`, `output`) or command to inspect (`frame`, `scene set`).",
     },
     Arg {
         name: "--json",
@@ -443,8 +478,8 @@ const CORE_COMMANDS: &[Command] = &[
     Command {
         path: &["guide"],
         topic: "start",
-        summary: "Show the overview, read a topic, or write its picture.",
-        usage: "rendom guide [SECTION | TOPIC] [--picture [FILE]] [--json]",
+        summary: "Show section contents, list a section, read a topic, or write its picture.",
+        usage: "rendom guide [section|topic] [--picture [FILE]] [--json]",
         args: GUIDE_ARGS,
         example: Example {
             command: "rendom guide start",
@@ -452,24 +487,25 @@ const CORE_COMMANDS: &[Command] = &[
             expect: "Plain text guide showing how to create a film folder, add a tower, and draw a still.",
         },
         errors: GUIDE_ERRORS,
-        next: "Follow the topic instructions or inspect live lists with `rendom guide list`.",
+        next: "Follow the topic instructions, search with `rendom guide find`, or inspect `rendom guide list`.",
         needs_gpu: false,
         run: Action::TextOrJson(crate::guide::run_guide),
     },
     Command {
         path: &["guide", "find"],
         topic: "start",
-        summary: "Find bundled guide pages by words in their titles or text.",
-        usage: "rendom guide find WORDS [--json]",
-        args: &[Arg {
-            name: "<words>", value: "", required: true, unit: "search words", default: "none (required)",
-            about: "Words to look for together, independent of case.",
-        }],
-        example: Example { command: "rendom guide find ultraviolet", needs_gpu: false, expect: "matching guide pages" },
-        errors: GUIDE_ERRORS,
-        next: "rendom guide",
+        summary: "Search guide pages, commands, engine keys, and error codes.",
+        usage: "rendom guide find <words...> [--limit N] [--json]",
+        args: GUIDE_FIND_ARGS,
+        example: Example {
+            command: "rendom guide find bevel",
+            needs_gpu: false,
+            expect: "Ranked matches with topic, one-line summary, and read-on command.",
+        },
+        errors: GUIDE_FIND_ERRORS,
+        next: "Run the read-on command printed after `->`.",
         needs_gpu: false,
-        run: Action::TextOrJson(crate::guide::find_topics),
+        run: Action::TextOrJson(crate::guide_find::run_find),
     },
     Command {
         path: &["guide", "list"],
@@ -490,8 +526,8 @@ const CORE_COMMANDS: &[Command] = &[
     Command {
         path: &["help"],
         topic: "start",
-        summary: "Show arguments (with units and defaults), example, and errors for a command.",
-        usage: "rendom help [command] [--json]",
+        summary: "List commands by section, or show arguments, example, and errors for one command.",
+        usage: "rendom help [section|command] [--json]",
         args: HELP_ARGS,
         example: Example {
             command: "rendom help frame",
