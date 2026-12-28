@@ -118,10 +118,79 @@ fn with_fields<T>(
         return Err(words.wrong("the function path must not contain a quote or a line break"));
     }
     let folder = file.parent().unwrap_or(Path::new("."));
-    let scene = Scene::read("model-formula.json",&json!({
-        "schema":"rendom.scene/1", "name":"model_formula", "frame":[256,256], "seed":1, "objects":[], "looks":{},
-        "shots":[{"name":"s1","from":0,"to":1,"camera":[{"at":0,"pos":[0,-5,0],"target":[0,0,0],"vfov":30}]}]
-    }).to_string())?;
+    let card = open_gpu()?;
+    let open = |expression: &str| open_field_with_device(&card, &source, folder, expression);
+    run(function, origin, &open)
+}
+
+/// Parse `--function NAME=FILE.slang` and optional `--origin X,Y,Z` (defaults to `0,0,0` when absent).
+pub(super) fn parse_formula(words: &Words) -> Result<Option<(String, std::path::PathBuf, Vec3)>, Error> {
+    let Some(spec) = words.get("--function") else {
+        return Ok(None);
+    };
+    let (function, file) = spec
+        .split_once('=')
+        .ok_or_else(|| words.wrong("give a function as --function NAME=FILE.slang"))?;
+    identifier(function, words)?;
+    let origin = if let Some(text) = words.get("--origin") {
+        let coords: Vec<_> = text
+            .split(',')
+            .filter_map(|s| s.parse::<f32>().ok().filter(|x| x.is_finite()))
+            .collect();
+        if coords.len() != 3 || text.split(',').count() != 3 {
+            return Err(words.wrong("--origin must be three finite metre coordinates X,Y,Z"));
+        }
+        [coords[0], coords[1], coords[2]]
+    } else {
+        [0.0, 0.0, 0.0]
+    };
+    let canonical = std::fs::canonicalize(file).map_err(|why| {
+        Error::new(
+            Failure::NotFound,
+            "model.function",
+            format!("the Slang function file could not be opened: {why}"),
+            "give --function NAME=FILE.slang",
+        )
+    })?;
+    Ok(Some((function.to_owned(), canonical, origin)))
+}
+
+/// Open a distance `Field` on an existing GPU device so callers share one GPU start.
+pub(super) fn open_distance_field(
+    card: &rendom_gpu::Device,
+    function: &str,
+    file: &Path,
+) -> Result<Field, Error> {
+    let source = file
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .replace('\\', "/");
+    if source.contains(['\n', '\r', '"']) {
+        return Err(Error::new(
+            Failure::Usage,
+            "cli.usage",
+            "the function path must not contain a quote or a line break",
+            "pass a clean path in --function NAME=FILE.slang",
+        ));
+    }
+    let folder = file.parent().unwrap_or(Path::new("."));
+    open_field_with_device(card, &source, folder, &format!("{function}(place)"))
+}
+
+fn open_field_with_device(
+    card: &rendom_gpu::Device,
+    source: &str,
+    folder: &Path,
+    expression: &str,
+) -> Result<Field, Error> {
+    let scene = Scene::read(
+        "model-formula.json",
+        &json!({
+            "schema":"rendom.scene/1", "name":"model_formula", "frame":[256,256], "seed":1, "objects":[], "looks":{},
+            "shots":[{"name":"s1","from":0,"to":1,"camera":[{"at":0,"pos":[0,-5,0],"target":[0,0,0],"vfov":30}]}]
+        })
+        .to_string(),
+    )?;
     let time = FilmTime {
         rate: FrameRate::new(24, 1)?,
         end: Tick(48000),
@@ -132,19 +201,15 @@ fn with_fields<T>(
         time: &time,
         folder,
     };
-    let card = open_gpu()?;
-    let open = |expression: &str| {
-        let mut file = tempfile::Builder::new()
-            .prefix("rendom_model_")
-            .suffix(".slang")
-            .tempfile()
-            .map_err(wrapper_error)?;
-        write!(file, "import film;\n#include \"{source}\"\nFieldPoint film_distance(float3 place, FilmMoment moment) {{ FieldPoint found; found.object = 1; found.pattern_point = place; found.distance = {expression}; return found; }}\n")
-            .map_err(wrapper_error)?;
-        file.flush().map_err(wrapper_error)?;
-        Field::of_file(&card, film, file.path(), Tick(0))
-    };
-    run(function, origin, &open)
+    let mut file = tempfile::Builder::new()
+        .prefix("rendom_model_")
+        .suffix(".slang")
+        .tempfile()
+        .map_err(wrapper_error)?;
+    write!(file, "import film;\n#include \"{source}\"\nFieldPoint film_distance(float3 place, FilmMoment moment) {{ FieldPoint found; found.object = 1; found.pattern_point = place; found.distance = {expression}; return found; }}\n")
+        .map_err(wrapper_error)?;
+    file.flush().map_err(wrapper_error)?;
+    Field::of_file(card, film, file.path(), Tick(0))
 }
 
 fn vector_at(fields: &mut [Field; 3], points: &[Vec3]) -> Result<Vec<Vec3>, Error> {

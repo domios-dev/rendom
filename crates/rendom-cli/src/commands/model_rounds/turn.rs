@@ -1,15 +1,19 @@
+use super::studio::{Studio, turning_light_dir, use_cpu};
 use super::*;
 use rendom_mesh::Skeleton;
 use rendom_output::{VideoConfig, VideoEncoder};
+
+const TURN_SAMPLES: u32 = 8;
 
 pub(super) const COMMAND: Command = Command {
     path: &["model", "turn"],
     topic: "meshes",
     summary: "Sweep grazing light over the reference and candidate together.",
-    usage: "rendom model turn HEAVY.glb LIGHT.glb [--clip NAME] [--out NEW_FOLDER] [--json]",
+    usage: "rendom model turn HEAVY.glb LIGHT.glb [--clip NAME] [--cpu] [--out NEW_FOLDER] [--json]",
     args: &[
         INPUT,
         OUT,
+        CPU_ARG,
         Arg {
             name: "<light>",
             value: "",
@@ -29,19 +33,22 @@ pub(super) const COMMAND: Command = Command {
     ],
     example: Example {
         command: "rendom model turn heavy.glb round-one/A.glb --out turning",
-        needs_gpu: false,
+        needs_gpu: true,
         expect: "An eight-position light strip, short clip, and maximum sampled luminance difference.",
     },
     errors: ERRORS,
     next: "Check the candidate GLB after viewing the light sweep.",
-    needs_gpu: false,
+    needs_gpu: true,
     run: Action::TextOrJson(run),
 };
 
 type Frame = [Vec<[u8; 3]>; 2];
 
 fn run(rest: &[String], json: bool) -> Output {
-    answer(&COMMAND, rest, json, |words| execute(words, None))
+    answer(&COMMAND, rest, json, |words| {
+        let mut studio = Studio::new();
+        execute(words, None, &mut studio)
+    })
 }
 
 fn skeleton_clip(
@@ -82,12 +89,29 @@ fn posed(mesh: &Mesh, clip: Option<usize>, fraction: f32) -> Mesh {
     posed
 }
 
-pub(super) fn execute(words: &Words, cached: Option<&Arc<Reference>>) -> Answer {
+fn pixel_luminance(rgb: [u8; 3]) -> f32 {
+    (0.2126 * f32::from(rgb[0]) + 0.7152 * f32::from(rgb[1]) + 0.0722 * f32::from(rgb[2])) / 255.0
+}
+
+fn max_luma_diff(a: &[[u8; 3]], b: &[[u8; 3]]) -> f32 {
+    a.iter()
+        .zip(b)
+        .map(|(&p, &q)| (pixel_luminance(p) - pixel_luminance(q)).abs())
+        .fold(0.0_f32, f32::max)
+}
+
+pub(super) fn execute(
+    words: &Words,
+    cached: Option<&Arc<Reference>>,
+    studio: &mut Studio,
+) -> Answer {
     let [input, candidate] = words.exactly("heavy and light GLB paths")?;
     let source = Path::new(input);
-    let light = Mesh::read(Path::new(candidate))?;
+    let candidate_path = Path::new(candidate);
+    let light = Mesh::read(candidate_path)?;
     let fresh;
-    let heavy = if let Some(cache) = cached.filter(|r| r.source == source) {
+    let canonical_source = std::fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
+    let heavy = if let Some(cache) = cached.filter(|r| r.source == canonical_source) {
         &cache.mesh
     } else {
         fresh = Mesh::read(source)?;
@@ -105,10 +129,33 @@ pub(super) fn execute(words: &Words, cached: Option<&Arc<Reference>>) -> Answer 
         _ if words.has("--clip") => return Err(words.wrong("--clip needs two rigged GLBs")),
         _ => None,
     };
+
+    let cpu_only = use_cpu(words);
     let bind = posed(heavy, None, 0.0);
     let light_bind = posed(&light, None, 0.0);
-    let reference = RoundReference::new(&bind)?;
-    let (frames, maximum) = reference.turn(&bind, &light_bind);
+
+    let (frames, maximum) = if cpu_only || heavy.skeleton.is_some() || light.skeleton.is_some() {
+        let reference = RoundReference::new(&bind)?;
+        reference.turn(&bind, &light_bind)
+    } else {
+        let mut frames = Vec::with_capacity(8);
+        let mut maximum = 0.0_f32;
+        for step in 0..8 {
+            let dir = turning_light_dir(step);
+            let a = studio.render_grazing(source, &bind, [PANEL, PANEL], dir, TURN_SAMPLES)?;
+            let b = studio.render_grazing(
+                candidate_path,
+                &light_bind,
+                [PANEL, PANEL],
+                dir,
+                TURN_SAMPLES,
+            )?;
+            maximum = maximum.max(max_luma_diff(&a, &b));
+            frames.push([a, b]);
+        }
+        (frames, maximum)
+    };
+
     let mut poses = Vec::new();
     if let Some((a, b)) = clip {
         for fraction in [0.25, 0.5, 0.75] {
@@ -119,31 +166,32 @@ pub(super) fn execute(words: &Words, cached: Option<&Arc<Reference>>) -> Answer 
             poses.push((fraction, pair.swap_remove(0), difference));
         }
     }
-    let folder = out(words, Path::new(candidate), "turn");
+
+    let folder = out(words, candidate_path, "turn");
     let stage = stage(&folder)?;
     let picture = stage.path().join("sheet.png");
     let video = stage.path().join("turn.mp4");
     let mut canvas = Canvas::new(
-        73 + (PANEL + 6) * 8,
-        44 + 2 * PANEL + if poses.is_empty() { 0 } else { 2 * PANEL + 36 },
+        78 + (PANEL + 8) * 8,
+        46 + 2 * PANEL + if poses.is_empty() { 0 } else { 2 * PANEL + 38 },
         [15, 20, 28],
     )?;
-    draw_text(&mut canvas, 8, 11, "Heavy", 15.0, MUTED, true);
+    draw_text(&mut canvas, 8, 28, "Heavy", 15.0, MUTED, true);
     draw_text(
         &mut canvas,
         8,
-        29 + PANEL as i32,
+        36 + PANEL as i32,
         "Light",
         15.0,
         MUTED,
         true,
     );
     for (i, pixels) in frames.iter().enumerate() {
-        let left = 73 + i as i32 * (PANEL as i32 + 6);
+        let left = 78 + i as i32 * (PANEL as i32 + 8);
         draw_text(
             &mut canvas,
             left + 6,
-            3,
+            4,
             &format!("{} deg", i * 45),
             14.0,
             LABEL,
@@ -155,8 +203,8 @@ pub(super) fn execute(words: &Words, cached: Option<&Arc<Reference>>) -> Answer 
     if let Some((a, _)) = clip {
         let name = &heavy.skeleton.as_ref().unwrap().clips[a].name;
         for (i, (time, pixels, difference)) in poses.iter().enumerate() {
-            let left = 73 + i as i32 * (PANEL as i32 + 6);
-            let top = 43 + 2 * PANEL as i32;
+            let left = 78 + i as i32 * (PANEL as i32 + 8);
+            let top = 46 + 2 * PANEL as i32;
             draw_text(
                 &mut canvas,
                 left + 6,
@@ -176,7 +224,7 @@ pub(super) fn execute(words: &Words, cached: Option<&Arc<Reference>>) -> Answer 
     let data = json!({
         "picture": shown(&folder.join("sheet.png")),
         "clip": shown(&folder.join("turn.mp4")),
-        "stop": format!("Largest luminance difference {:.1}%", maximum * 100.0),
+        "stop": format!("Largest shading difference {:.1}%", maximum * 100.0),
         "max_shading_difference": maximum,
         "poses": poses.iter().map(|(fraction, _, difference)| json!({"fraction": fraction, "max_shading_difference": difference})).collect::<Vec<_>>(),
     });

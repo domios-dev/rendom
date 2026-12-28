@@ -1190,6 +1190,7 @@ dependencies = [
  "rendom-sheet",
  "rendom-sim",
  "rendom-store",
+ "serde",
  "serde_json",
  "tempfile",
 ]

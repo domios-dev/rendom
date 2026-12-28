@@ -1,15 +1,21 @@
+use super::studio::{Studio, use_cpu};
 use super::*;
 use rendom_model::RoundMetrics;
+use std::cmp::Ordering;
 use std::time::{Duration, Instant};
 
 pub(super) const COMMAND: Command = Command {
     path: &["model", "tune"],
     topic: "meshes",
     summary: "Search for a light model within visual and topology goals.",
-    usage: "rendom model tune IN.glb --goal GOAL [--seconds S] [--out NEW_FOLDER] [--json]",
+    usage: "rendom model tune IN.glb --goal GOAL [--seconds S] [--function NAME=FILE.slang] [--origin X,Y,Z] [--error MM] [--cpu] [--out NEW_FOLDER] [--json]",
     args: &[
         INPUT,
         OUT,
+        FUNCTION_ARG,
+        ORIGIN_ARG,
+        ERROR_ARG,
+        CPU_ARG,
         Arg {
             name: "--goal",
             value: "GOAL",
@@ -29,12 +35,12 @@ pub(super) const COMMAND: Command = Command {
     ],
     example: Example {
         command: "rendom model tune heavy.glb --goal \"triangles<5000, error<3mm, no stars\"",
-        needs_gpu: false,
-        expect: "The best measured candidates on one sheet with the stop reason.",
+        needs_gpu: true,
+        expect: "The best measured candidates on one sheet with what differs and the stop reason.",
     },
     errors: ERRORS,
     next: "Look at the turning light for the best candidate.",
-    needs_gpu: false,
+    needs_gpu: true,
     run: Action::TextOrJson(run),
 };
 
@@ -95,23 +101,40 @@ impl Goal {
             + u8::from(self.error.is_some_and(|mm| m.max_sampled_mm >= mm))
             + u8::from(self.no_stars && m.stars > 0)
     }
+
+    fn cmp(&self, a: RoundMetrics, b: RoundMetrics) -> Ordering {
+        self.misses(a)
+            .cmp(&self.misses(b))
+            .then_with(|| a.shading_rms.total_cmp(&b.shading_rms))
+            .then_with(|| a.stars.cmp(&b.stars))
+            .then_with(|| a.triangles.cmp(&b.triangles))
+    }
 }
 
 fn run(rest: &[String], json: bool) -> Output {
-    answer(&COMMAND, rest, json, |words| execute(words, None))
+    answer(&COMMAND, rest, json, |words| {
+        let mut studio = Studio::new();
+        execute(words, None, &mut studio)
+    })
 }
 
-pub(super) fn execute(words: &Words, cached: Option<&Arc<Reference>>) -> Answer {
+pub(super) fn execute(
+    words: &Words,
+    cached: Option<&Arc<Reference>>,
+    studio: &mut Studio,
+) -> Answer {
     let [input] = words.exactly("one heavy GLB")?;
     let source = Path::new(input);
     let goal = Goal::read(words)?;
+    let error_mm = words.number::<f32>("--error")?.unwrap_or(3.0);
+    let formula = parse_formula(words)?;
     let seconds = words.number::<f64>("--seconds")?.unwrap_or(60.0);
     if !seconds.is_finite() || !(0.0..=3600.0).contains(&seconds) {
         return Err(words.wrong("--seconds must be between 0 and 3600"));
     }
     let started = Instant::now();
     let budget = Duration::from_secs_f64(seconds);
-    let reference = reference(source, cached)?;
+    let reference = reference(source, error_mm, cached)?;
     let heavy = &reference.mesh;
     let n = heavy.triangles.len();
     let target = goal.triangles.map_or(n / 5, |n| n.saturating_sub(1)).max(1);
@@ -139,25 +162,24 @@ pub(super) fn execute(words: &Words, cached: Option<&Arc<Reference>>) -> Answer 
             continue;
         }
         let column = make_candidate(&reference, way);
-        if started.elapsed() >= budget {
-            break "time";
-        }
         let candidate = match &column.result {
             Ok(candidate) => candidate,
             Err(error) => {
                 failures.push(json!({"way": label, "error": error}));
+                if started.elapsed() >= budget {
+                    break "time";
+                }
                 continue;
             }
         };
         let m = candidate.preview.metrics;
-        let rank = |m: RoundMetrics| (goal.misses(m), m.shading_rms, m.stars, m.triangles);
         let at = best.partition_point(|previous| {
-            rank(previous.result.as_ref().unwrap().preview.metrics) <= rank(m)
+            goal.cmp(previous.result.as_ref().unwrap().preview.metrics, m) != Ordering::Greater
         });
         if at == 0 {
             stale = 0;
             match way {
-                Way::Light(n) => {
+                Way::Light(n) | Way::Mapped(n) => {
                     pending.push_back(Way::Light(n.saturating_mul(9).div_ceil(10).max(1)));
                     if goal.triangles.is_none() && n < heavy.triangles.len() / 2 {
                         pending.push_back(Way::Light(n.saturating_mul(5).div_ceil(4)));
@@ -183,13 +205,46 @@ pub(super) fn execute(words: &Words, cached: Option<&Arc<Reference>>) -> Answer 
         if goal.misses(m) == 0 {
             break "goal";
         }
+        if started.elapsed() >= budget {
+            break "time";
+        }
         if stale >= 4 {
             break "no improvement";
         }
     };
     let elapsed = started.elapsed();
+
+    // Annotate what differs across the top three so the agent can choose at a glance.
+    if let Some(top_metrics) = best
+        .first()
+        .and_then(|c| c.result.as_ref().ok())
+        .map(|c| c.preview.metrics)
+    {
+        best[0].diff_note = Some(format!(
+            "best match · shading Δ {:.3}",
+            top_metrics.shading_rms
+        ));
+        for col in best.iter_mut().skip(1) {
+            if let Ok(cand) = &col.result {
+                col.diff_note = Some(format_delta(top_metrics, cand.preview.metrics));
+            }
+        }
+    }
+
     let folder = out(words, source, "tune");
-    let mut data = publish(&folder, source, &best, Some(stop))?;
+    let cpu_only = use_cpu(words);
+    let empty_names = BTreeMap::new();
+    let mut data = publish(
+        &folder,
+        source,
+        &reference,
+        &mut best,
+        &empty_names,
+        formula.as_ref(),
+        studio,
+        cpu_only,
+        Some(stop),
+    )?;
     data["failures"] = json!(failures);
     data["attempted"] = json!(tried.len());
     data["search_ms"] = json!(elapsed.as_millis());

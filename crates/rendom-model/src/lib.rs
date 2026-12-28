@@ -39,7 +39,9 @@ pub use regions::{Border, Region, RegionKind, Regions, region_picture, regions};
 pub use relax::{Relaxed, relax};
 pub use repair::{Repair, separate};
 pub use round::{History, Round, Settings, read_round, restore};
-pub use round_preview::{BACKGROUND, PANEL, RoundMetrics, RoundPreview, RoundReference};
+pub use round_preview::{
+    BACKGROUND, PANEL, RegionTag, RoundMetrics, RoundPreview, RoundReference, SHADED_PANEL,
+};
 pub use view::{Silhouette, compare};
 
 use rendom_core::{Error, Failure};
