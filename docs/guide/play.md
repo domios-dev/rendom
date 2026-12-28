@@ -35,6 +35,29 @@ Ctrl+C copies the camera key. Match `--port` for another window.
 While paused, hover over the ruler for a preview. Use `rendom play show --cache stop` or `--cache start`.
 `--tell` takes the same actions as one JSON object. The socket stays on this machine.
 
+## Kept frames
+
+`rendom play state` reports frames, bytes and limits for card images, memory, disk and previews,
+separating compact 8-bit showing forms from exact full forms. During playback and scrubbing in Fit,
+the window plays 8-bit display-sized showing forms (~8 MB at 1080p, ~1.9 GB for 227 frames) built
+with the card's own linear display blit. Standing still or 1:1 replaces the showing form with the
+exact full form without a jump. Saves dim old frames until matching work arrives, and undo reuses
+a previous frame when its render identity matches again.
+
+- `rendom cache show [--scene FILE] [--older DAYS]` counts entries kept on disk.
+- `rendom cache clear [--scene FILE] [--older DAYS]` clears those disk entries.
+- `rendom cache limit [--disk GB] [--memory GB] [--path DIR]` shows limits or saves settings for the next launch.
+
+Memory defaults to a quarter of available physical RAM and evicts distant full forms before any
+showing form. Disk defaults to 20 GB (keeping showing forms of the whole shot always and full forms
+while space lasts) and stops writing before free space falls below 40 GB. The disk path uses
+`B:/rendom-cache` when B: is available on Windows. Set an absolute path with
+`rendom cache limit --path` or `RENDOM_FRAME_CACHE_DIR`. `RENDOM_FRAME_CACHE_MEMORY_BYTES` and
+`RENDOM_FRAME_CACHE_DISK_BYTES` override the saved limits.
+
+A PNG16 sequence rendered with `rendom render final` can populate the film-view cache.
+The render command still runs its sequence and output checks when producing final files.
+
 ## Picture
 
 Run `rendom guide play --picture` to write the timeline picture.

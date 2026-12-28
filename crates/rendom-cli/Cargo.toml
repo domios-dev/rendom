@@ -37,6 +37,8 @@ rendom-shading = { path = "../rendom-shading" }
 rendom-sim = { path = "../rendom-sim", features = ["solver"] }
 rendom-sheet = { path = "../rendom-sheet" }
 rendom-store = { path = "../rendom-store" }
+crc32fast = "1"
+fs2 = "0.4"
 minifb = "0.29"
 serde_json = "1"
 
