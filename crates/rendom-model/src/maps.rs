@@ -83,15 +83,32 @@ pub(crate) fn normal(corners: [Corner; 3], weight: Vec3) -> Vec3 {
 pub(crate) fn tangent([a, b, c]: [Corner; 3], normal: Vec3) -> (Vec3, Vec3) {
     let b_uv = [b.uv[0] - a.uv[0], b.uv[1] - a.uv[1]];
     let c_uv = [c.uv[0] - a.uv[0], c.uv[1] - a.uv[1]];
-    let sign = (b_uv[0] * c_uv[1] - b_uv[1] * c_uv[0]).signum();
+    let det = b_uv[0] * c_uv[1] - b_uv[1] * c_uv[0];
+    let fallback = || {
+        let axis = if normal[2].abs() < 0.85 {
+            [0.0, 0.0, 1.0]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        let t = normalize(cross(axis, normal));
+        (t, cross(normal, t))
+    };
+    if det.abs() < 1e-14 {
+        return fallback();
+    }
+    let sign = det.signum();
     let b = sub(b.place, a.place);
     let c = sub(c.place, a.place);
     let u = scale(sub(scale(b, c_uv[1]), scale(c, b_uv[1])), sign);
     let v = scale(sub(scale(c, b_uv[0]), scale(b, c_uv[0])), sign);
-    let t = normalize(sub(u, scale(normal, dot(normal, u))));
+    let ortho = sub(u, scale(normal, dot(normal, u)));
+    if dot(ortho, ortho) < 1e-24 {
+        return fallback();
+    }
+    let t = normalize(ortho);
     let clockwise = cross(normal, t);
-    let sign = if dot(clockwise, v) < 0.0 { -1.0 } else { 1.0 };
-    (t, scale(clockwise, sign))
+    let hand = if dot(clockwise, v) < 0.0 { -1.0 } else { 1.0 };
+    (t, scale(clockwise, hand))
 }
 
 pub(crate) fn source_picture(picture: &Picture, paint: Paint, uv: [f32; 2], linear: bool) -> Vec3 {
@@ -265,7 +282,9 @@ pub fn maps(
     }
     let [low, _] = heavy.bounds;
     let extent = heavy.size();
-    let radius = 0.08 * extent.into_iter().fold(0.0, f32::max);
+    let max_extent = extent.into_iter().fold(0.0, f32::max).max(1e-4);
+    let radius = 0.08 * max_extent;
+    let cage = 0.04 * max_extent;
     let baked: Vec<Option<Baked>> = texels
         .par_iter()
         .map(|texel| {
@@ -273,13 +292,50 @@ pub fn maps(
                 return None;
             }
             let target = corners(light, texel.face);
-            let point = Vector::from_array(place(target, texel.weight));
+            let point_arr = place(target, texel.weight);
+            let point = Vector::from_array(point_arr);
             let n = normal(target, texel.weight);
-            let (projection, (face, location)) =
-                tree.project_local_point_and_get_location(point, false);
-            let weights = location
-                .barycentric_coordinates()
-                .unwrap_or([1.0, 0.0, 0.0]);
+            // Match mesh_skin.slang's exact per-triangle UV tangent basis so reconstructed
+            // world normals match identically on both sides of every UV seam.
+            let (t, b) = tangent(target, n);
+            let face_flat = cross(
+                sub(target[1].place, target[0].place),
+                sub(target[2].place, target[0].place),
+            );
+            let face_n = if dot(face_flat, face_flat) > 1e-20 {
+                normalize(face_flat)
+            } else {
+                n
+            };
+
+            // Find the closest front-facing heavy surface point: check nearest point and
+            // bidirectional short cage rays so thin undercut leaves never snap to back faces.
+            let hit = front_facing_heavy_hit(heavy, &tree, point, n, face_n, cage);
+            let (hit_point, face, weights, mut high_normal) = match hit {
+                Some(found) => found,
+                None => {
+                    // Fallback cleanly to the light surface's own smooth normal instead of an inverted flake.
+                    let shadow = byte(ambient(&tree, point, n, radius));
+                    let position = std::array::from_fn::<_, 3, _>(|i| {
+                        byte((point_arr[i] - low[i]) / extent[i].max(1e-8))
+                    });
+                    let rgb = |[r, g, b]: [u8; 3]| [r, g, b, 255];
+                    return Some(Baked {
+                        pixels: [
+                            rgb([204, 204, 204]),
+                            rgb([128, 128, 255]),
+                            rgb([shadow; 3]),
+                            rgb(position),
+                            rgb([1, 0, 0]),
+                            rgb([255, 255, 0]),
+                        ],
+                        distance: 0.0,
+                        height: 0.0,
+                        curvature: 0.0,
+                        pattern: None,
+                    });
+                }
+            };
             let source = corners(heavy, face);
             let own = &heavy.materials[material[face as usize]];
             let uv = std::array::from_fn(|i| dot(source.map(|v| v.uv[i]), weights));
@@ -293,31 +349,27 @@ pub fn maps(
                 encode(colour[i] * own.colour[i] * dot(source.map(|v| v.colour[i]), weights))
             });
             let rough = paint(own.rough_picture, true);
-            let mut high_normal = normal(source, weights);
             if let Some((p, strength)) = own.normal_picture {
                 let map = paint(Some(p), true).map(|v| 2.0 * v - 1.0);
-                let (t, b) = tangent(source, high_normal);
+                let (st, sb) = tangent(source, high_normal);
                 high_normal = normalize(add(
                     scale(high_normal, map[2]),
-                    add(scale(t, strength * map[0]), scale(b, strength * map[1])),
+                    add(scale(st, strength * map[0]), scale(sb, strength * map[1])),
                 ));
             }
-            let (t, b) = tangent(target, n);
-            let encoded_normal = [
-                dot(t, high_normal),
-                dot(b, high_normal),
-                dot(n, high_normal),
-            ]
-            .map(|v| byte(0.5 * (v + 1.0)));
+            // Enforce positive hemisphere consistency against the target surface normal.
+            let mut tz = dot(n, high_normal);
+            let tx = dot(t, high_normal);
+            let ty = dot(b, high_normal);
+            if tz < 0.12 {
+                tz = 0.12;
+            }
+            let nlen = (tx * tx + ty * ty + tz * tz).sqrt().max(1e-6);
+            let encoded_normal = [tx / nlen, ty / nlen, tz / nlen].map(|v| byte(0.5 * (v + 1.0)));
             let position = std::array::from_fn::<_, 3, _>(|i| {
-                byte((projection.point[i] - low[i]) / extent[i].max(1e-8))
+                byte((hit_point[i] - low[i]) / extent[i].max(1e-8))
             });
-            let shadow = byte(ambient(
-                &tree,
-                projection.point,
-                normal(source, weights),
-                radius,
-            ));
+            let shadow = byte(ambient(&tree, hit_point, high_normal, radius));
             let id = (material[face as usize] + 1) as u32;
             let rgb = |[r, g, b]: [u8; 3]| [r, g, b, 255];
             Some(Baked {
@@ -329,8 +381,8 @@ pub fn maps(
                     rgb([id as u8, (id >> 8) as u8, (id >> 16) as u8]),
                     rgb([255, byte(own.rough * rough[1]), byte(own.metal * rough[2])]),
                 ],
-                distance: point.distance(projection.point),
-                height: dot((projection.point - point).to_array(), n),
+                distance: point.distance(hit_point),
+                height: dot((hit_point - point).to_array(), n),
                 curvature: 0.0,
                 pattern: None,
             })
@@ -542,4 +594,61 @@ fn ambient(tree: &TriMesh, point: Vector, normal: Vec3, radius: f32) -> f32 {
         visible += u32::from(tree.cast_local_ray(&ray, radius, false).is_none());
     }
     visible as f32 / RAYS as f32
+}
+
+/// Find the closest heavy-mesh point whose normal agrees with both the interpolated
+/// vertex normal `n` (`dot >= 0.15`) and the light triangle's geometric normal `face_n`
+/// (`dot >= -0.05`), preventing thin undercut leaves from snapping onto back-facing walls.
+fn front_facing_heavy_hit(
+    heavy: &Mesh,
+    tree: &TriMesh,
+    point: Vector,
+    n: Vec3,
+    face_n: Vec3,
+    cage: f32,
+) -> Option<(Vector, u32, Vec3, Vec3)> {
+    let mut best: Option<(f32, Vector, u32, Vec3, Vec3)> = None;
+    let nv = Vector::from_array(n);
+    let agrees = |hn: Vec3| dot(hn, n) >= 0.15 && dot(hn, face_n) >= -0.05;
+
+    // 1. Check nearest local point first.
+    let (proj, (p_face, p_loc)) = tree.project_local_point_and_get_location(point, false);
+    let p_w = p_loc.barycentric_coordinates().unwrap_or([1.0, 0.0, 0.0]);
+    let p_n = normal(corners(heavy, p_face), p_w);
+    let p_dist = point.distance(proj.point);
+    if agrees(p_n) && p_dist <= cage * 2.5 {
+        best = Some((p_dist, proj.point, p_face, p_w, p_n));
+    }
+
+    // 2. Cast short rays outward (+n) and inward (-n) to catch front-facing leaves
+    //    whenever nearest-point snapped onto an opposite back-facing wall.
+    for sign in [1.0_f32, -1.0_f32] {
+        let origin = point + nv * (sign * cage);
+        let dir = nv * (-sign);
+        let max_t = 2.0 * cage;
+        let mut t_cur = 0.0_f32;
+        for _step in 0..4 {
+            let ray = Ray::new(origin + dir * t_cur, dir);
+            let Some(hit) = tree.cast_local_ray_and_get_normal(&ray, max_t - t_cur, false) else {
+                break;
+            };
+            let hit_p = origin + dir * (t_cur + hit.time_of_impact);
+            let (hp, (h_face, h_loc)) = tree.project_local_point_and_get_location(hit_p, false);
+            let h_w = h_loc.barycentric_coordinates().unwrap_or([1.0, 0.0, 0.0]);
+            let h_n = normal(corners(heavy, h_face), h_w);
+            if agrees(h_n) {
+                let d = point.distance(hp.point);
+                if best.is_none_or(|(bd, _, _, _, _)| d < bd) {
+                    best = Some((d, hp.point, h_face, h_w, h_n));
+                }
+                break;
+            }
+            t_cur += hit.time_of_impact + cage * 0.002;
+            if t_cur >= max_t {
+                break;
+            }
+        }
+    }
+
+    best.map(|(_, pt, f, w, hn)| (pt, f, w, hn))
 }

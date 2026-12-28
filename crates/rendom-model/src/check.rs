@@ -21,6 +21,7 @@ pub struct Check {
     pub degenerate_faces: usize,
     pub slivers: usize,
     pub uv_faces: usize,
+    pub uv_charts: usize,
     pub uv_outside_faces: usize,
     pub uv_overlap_pairs: usize,
     pub texels_per_metre: Option<f64>,
@@ -279,6 +280,7 @@ pub(crate) fn shape(mesh: &Mesh) -> Check {
         degenerate_faces: 0,
         slivers: 0,
         uv_faces: 0,
+        uv_charts: 0,
         uv_outside_faces: 0,
         uv_overlap_pairs: 0,
         texels_per_metre: None,
@@ -444,6 +446,7 @@ pub fn check(mesh: &Mesh, atlas_size: u32) -> Check {
         bounds.push((low, high, uv));
     }
     report.uv_faces = bounds.len();
+    report.uv_charts = count_uv_charts(mesh);
     report.texels_per_metre =
         (surface_area > 0.0).then(|| (uv_area / surface_area).sqrt() * f64::from(atlas_size));
     bounds.sort_unstable_by(|a, b| a.0[0].total_cmp(&b.0[0]));
@@ -460,8 +463,92 @@ pub fn check(mesh: &Mesh, atlas_size: u32) -> Check {
     report
 }
 
+/// Return triangle indices participating in any 2D UV interior overlap so `unwrap`
+/// can surgically detach only folded faces without shattering smooth angle-merged charts.
+pub(crate) fn overlapping_uv_faces(mesh: &Mesh) -> Vec<usize> {
+    let mut bounds = Vec::with_capacity(mesh.triangles.len());
+    for (fi, triangle) in mesh.triangles.iter().enumerate() {
+        let uv = triangle.map(|i| mesh.corners[i as usize].uv.map(f64::from));
+        if orient(uv[0], uv[1], uv[2]).abs() == 0.0 {
+            continue;
+        }
+        let (low, high) = uv.iter().fold(
+            ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]),
+            |(lo, hi), p| {
+                (
+                    [lo[0].min(p[0]), lo[1].min(p[1])],
+                    [hi[0].max(p[0]), hi[1].max(p[1])],
+                )
+            },
+        );
+        bounds.push((low, high, uv, fi));
+    }
+    bounds.sort_unstable_by(|a, b| a.0[0].total_cmp(&b.0[0]));
+    let mut flagged = HashSet::new();
+    for (i, (low, high, uv, fi)) in bounds.iter().enumerate() {
+        for (other_low, other_high, other_uv, fj) in &bounds[i + 1..] {
+            if other_low[0] >= high[0] {
+                break;
+            }
+            if other_low[1] < high[1] && other_high[1] > low[1] && overlap(*uv, *other_uv) {
+                flagged.insert(*fi);
+                flagged.insert(*fj);
+            }
+        }
+    }
+    let mut out: Vec<usize> = flagged.into_iter().collect();
+    out.sort_unstable();
+    out
+}
+
 fn orient(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
     (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+}
+
+/// Count connected UV islands (triangles sharing an edge in UV space).
+fn count_uv_charts(mesh: &Mesh) -> usize {
+    let mut uv_map: HashMap<[u32; 2], u32> = HashMap::new();
+    let mut valid_faces = Vec::new();
+    let mut edge_faces: HashMap<[u32; 2], Vec<usize>> = HashMap::new();
+    for (fi, tri) in mesh.triangles.iter().enumerate() {
+        let uv = tri.map(|i| mesh.corners[i as usize].uv.map(f64::from));
+        if orient(uv[0], uv[1], uv[2]).abs() == 0.0 {
+            continue;
+        }
+        let local_id = valid_faces.len();
+        valid_faces.push(fi);
+        let vid = tri.map(|i| {
+            let p = mesh.corners[i as usize].uv;
+            // Quantize to 1e-5 UV units so welded chart edges always match.
+            let key = [
+                (p[0] * 100_000.0).round() as i32 as u32,
+                (p[1] * 100_000.0).round() as i32 as u32,
+            ];
+            let next = uv_map.len() as u32;
+            *uv_map.entry(key).or_insert(next)
+        });
+        for [a, b] in [[vid[0], vid[1]], [vid[1], vid[2]], [vid[2], vid[0]]] {
+            edge_faces
+                .entry([a.min(b), a.max(b)])
+                .or_default()
+                .push(local_id);
+        }
+    }
+    let n = valid_faces.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut parent: Vec<usize> = (0..n).collect();
+    for faces in edge_faces.values() {
+        if faces.len() >= 2 {
+            let r0 = root(&mut parent, faces[0]);
+            for &f in &faces[1..] {
+                let rf = root(&mut parent, f);
+                parent[rf] = r0;
+            }
+        }
+    }
+    (0..n).filter(|&i| root(&mut parent, i) == i).count()
 }
 
 fn overlap(a: [[f64; 2]; 3], b: [[f64; 2]; 3]) -> bool {

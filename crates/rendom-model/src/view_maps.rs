@@ -26,6 +26,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+pub const CAMERAS_3: [&str; 3] = ["front", "right", "left"];
 pub const CAMERAS_6: [&str; 6] = ["front", "right", "back", "left", "top", "bottom"];
 pub const CAMERAS_8: [&str; 8] = [
     "front",
@@ -38,7 +39,7 @@ pub const CAMERAS_8: [&str; 8] = [
     "bottom",
 ];
 
-/// Render 6 or 8 fixed orthographic views with clay, depth, camera-space normal,
+/// Render 3, 6, or 8 fixed orthographic views with clay, depth, camera-space normal,
 /// outline, and binary foreground mask images, plus `views.json`.
 pub fn render_views(
     mesh: &Mesh,
@@ -46,21 +47,37 @@ pub fn render_views(
     cameras: usize,
     folder: &Path,
 ) -> Result<Vec<&'static str>, Error> {
+    render_views_in_box(mesh, size, cameras, None, folder)
+}
+
+/// Like [`render_views`], optionally framing a tight 3D sub-box (`[lo, hi]` in metres)
+/// such as a close-up head region so detail views can be painted at full resolution.
+pub fn render_views_in_box(
+    mesh: &Mesh,
+    size: u32,
+    cameras: usize,
+    crop_box: Option<[Vec3; 2]>,
+    folder: &Path,
+) -> Result<Vec<&'static str>, Error> {
     atlas_size(size)?;
     let list: &[&str] = match cameras {
+        3 => &CAMERAS_3,
         6 => &CAMERAS_6,
         8 => &CAMERAS_8,
         _ => {
             return Err(refused(
                 format!("unsupported camera count {cameras}"),
-                "use 6 or 8 fixed cameras",
+                "use 3, 6, or 8 fixed cameras",
             ));
         }
     };
     let mut entries = Vec::with_capacity(list.len());
     for &name in list {
         let [across, down, toward] = camera_axes(name)?;
-        let view = View::new(mesh, [across, down, toward], size);
+        let view = match crop_box {
+            Some(bounds) => View::from_box(bounds, [across, down, toward], size),
+            None => View::new(mesh, [across, down, toward], size),
+        };
         let samples = raster_view(mesh, view);
         let near = samples
             .iter()
@@ -509,6 +526,60 @@ struct PreparedView {
     hf_slope: Vec<[f32; 2]>,
     height_val: Vec<f32>,
     rough_val: Vec<f32>,
+    is_detail: bool,
+    res_boost: f32,
+}
+
+/// High-resolution sub-region painted view (e.g. a 1024px close-up head view)
+/// whose orthographic framing `(centre_m, metres_per_pixel)` comes from `views.json`.
+#[derive(Clone, Debug)]
+pub struct DetailViewInput<'a> {
+    pub name: String,
+    pub path: &'a Path,
+    pub centre_m: Vec3,
+    pub metres_per_pixel: f32,
+}
+
+/// Read `(centre_m, metres_per_pixel)` per view name from a `views.json` manifest.
+pub fn read_views_manifest(manifest_path: &Path) -> Result<BTreeMap<String, (Vec3, f32)>, Error> {
+    let text = std::fs::read_to_string(manifest_path).map_err(|e| {
+        refused(
+            format!("{}: {e}", manifest_path.display()),
+            "pass a valid views.json from rendom model views",
+        )
+    })?;
+    let val: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+        refused(
+            format!("{}: invalid json: {e}", manifest_path.display()),
+            "regenerate views.json with rendom model views",
+        )
+    })?;
+    let arr = val
+        .get("views")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| refused("views.json missing views array", "regenerate views.json"))?;
+    let mut map = BTreeMap::new();
+    for entry in arr {
+        let Some(name) = entry.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(mpp) = entry.get("metres_per_pixel").and_then(|v| v.as_f64()) else {
+            continue;
+        };
+        let Some(c) = entry.get("centre_m").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        if c.len() != 3 {
+            continue;
+        }
+        let centre = [
+            c[0].as_f64().unwrap_or(0.0) as f32,
+            c[1].as_f64().unwrap_or(0.0) as f32,
+            c[2].as_f64().unwrap_or(0.0) as f32,
+        ];
+        map.insert(name.to_owned(), (centre, mpp as f32));
+    }
+    Ok(map)
 }
 
 /// Project painted views (with optional normal/roughness/height views) onto a UV-mapped
@@ -524,7 +595,33 @@ pub fn project_views_to_maps(
     maps_dir: &Path,
     options: &ViewMapsOptions,
 ) -> Result<(Mesh, ViewMapsReport), Error> {
-    if colour_views.is_empty() {
+    project_views_to_maps_with_details(
+        mesh,
+        colour_views,
+        &[],
+        normal_views,
+        rough_views,
+        height_views,
+        maps_dir,
+        options,
+    )
+}
+
+/// Like [`project_views_to_maps`], plus optional higher-resolution close-up detail
+/// views (`detail_views`) that blend seamlessly over their sub-region using
+/// resolution-density weighting and smooth crop-border fade.
+#[allow(clippy::too_many_arguments)]
+pub fn project_views_to_maps_with_details(
+    mesh: &Mesh,
+    colour_views: &BTreeMap<String, &Path>,
+    detail_views: &[DetailViewInput<'_>],
+    normal_views: &BTreeMap<String, &Path>,
+    rough_views: &BTreeMap<String, &Path>,
+    height_views: &BTreeMap<String, &Path>,
+    maps_dir: &Path,
+    options: &ViewMapsOptions,
+) -> Result<(Mesh, ViewMapsReport), Error> {
+    if colour_views.is_empty() && detail_views.is_empty() {
         return Err(refused(
             "at least one painted view is required",
             "pass --view NAME=FILE.png",
@@ -539,8 +636,9 @@ pub fn project_views_to_maps(
     }
     let texels = atlas_texels(mesh, options.atlas_size)?;
 
-    let mut prepared = Vec::with_capacity(colour_views.len());
-    let mut agreements = Vec::with_capacity(colour_views.len());
+    let mut prepared = Vec::with_capacity(colour_views.len() + detail_views.len());
+    let mut agreements = Vec::with_capacity(colour_views.len() + detail_views.len());
+    let mut base_step = 0.0_f32;
     for (raw_name, path) in colour_views {
         let name = canonical_view_name(raw_name)?;
         let [across, down, toward] = camera_axes(name)?;
@@ -554,6 +652,7 @@ pub fn project_views_to_maps(
         let v_size = img.width;
         atlas_size(v_size)?;
         let view = View::new(mesh, [across, down, toward], v_size);
+        base_step = base_step.max(view.step);
         let depth = raster_view(mesh, view);
         let geom_mask: Vec<bool> = depth.iter().map(|s| s.face != EMPTY).collect();
 
@@ -683,6 +782,91 @@ pub fn project_views_to_maps(
             hf_slope,
             height_val,
             rough_val,
+            is_detail: false,
+            res_boost: 1.0,
+        });
+    }
+
+    // Prepare high-resolution close-up detail views (e.g. 1024px head front/left/right).
+    for dv in detail_views {
+        let name = canonical_view_name(&dv.name)?;
+        let [across, down, toward] = camera_axes(name)?;
+        let img = read_rgba_png(dv.path)?;
+        if img.width != img.height {
+            return Err(refused(
+                format!("{}: detail view must be square", dv.path.display()),
+                "keep the square framing from rendom model views --box",
+            ));
+        }
+        let v_size = img.width;
+        atlas_size(v_size)?;
+        let view = View::from_params([across, down, toward], dv.centre_m, dv.metres_per_pixel, v_size);
+        let res_boost = if base_step > 1e-8 {
+            (base_step / view.step).clamp(1.2, 4.5)
+        } else {
+            1.0
+        };
+        let depth = raster_view(mesh, view);
+        let geom_mask: Vec<bool> = depth.iter().map(|s| s.face != EMPTY).collect();
+        let label = format!("detail:{name}");
+        let (mut aligned_rgba, report) = align_view_to_mask(
+            &label,
+            &geom_mask,
+            &img,
+            options.min_iou,
+            options.allow_warp,
+            options.max_warp_frac,
+        )?;
+        agreements.push(report.clone());
+        if !report.accepted {
+            return Err(refused(
+                format!(
+                    "detail view {name:?} outline agreement IoU {:.4} (raw {:.4}) is below required {:.3}",
+                    report.warped_iou, report.raw_iou, options.min_iou
+                ),
+                "regenerate this close-up view keeping the clay outline and framing",
+            ));
+        }
+        let view_normals: Vec<Vec3> = depth
+            .iter()
+            .map(|s| {
+                if s.face == EMPTY {
+                    [0.0; 3]
+                } else {
+                    normal(corners(mesh, s.face), s.bary)
+                }
+            })
+            .collect();
+        if options.delight {
+            delight_rgb(&mut aligned_rgba, &view_normals, &geom_mask);
+        }
+        let detail_hf_r = ((options.hf_radius_px as f32 * res_boost).round() as usize).clamp(4, 32);
+        let (hf_slope, lum_hf) = extract_hf_detail(
+            &aligned_rgba,
+            None,
+            &geom_mask,
+            v_size as usize,
+            detail_hf_r,
+            options.detail_normal_strength,
+            0.0,
+        );
+        let rough_val: Vec<f32> = lum_hf
+            .iter()
+            .map(|&h| (options.default_roughness - 0.35 * h).clamp(0.35, 0.96))
+            .collect();
+        let bg_mask: Vec<bool> = geom_mask.iter().map(|&m| !m).collect();
+        let edge_dist = euclidean_distance_2d(&bg_mask, v_size as usize, v_size as usize);
+
+        prepared.push(PreparedView {
+            view,
+            depth,
+            edge_dist,
+            colour_rgba: aligned_rgba,
+            hf_slope,
+            height_val: lum_hf,
+            rough_val,
+            is_detail: true,
+            res_boost,
         });
     }
 
@@ -757,7 +941,14 @@ pub fn project_views_to_maps(
                 };
                 let ed = pv.edge_dist[at];
                 let edge_w = ((ed - 0.5) / 3.5).clamp(0.05, 1.0);
-                let w = facing.powi(6) * edge_w;
+                let border_w = if pv.is_detail {
+                    let s = pv.view.size as f32;
+                    let margin = fx.min(fy).min(s - fx).min(s - fy);
+                    (margin / (0.10 * s)).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let w = facing.powi(6) * edge_w * border_w * pv.res_boost * pv.res_boost;
                 if w <= 1e-6 {
                     continue;
                 }

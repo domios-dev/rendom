@@ -318,8 +318,8 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["model", "views"],
         topic: "textures",
-        summary: "Write six or eight orthographic templates with depth, normal, outline and mask images.",
-        usage: "rendom model views IN.glb --out DIR [--size N] [--cameras 6|8]",
+        summary: "Write three, six, or eight orthographic templates with depth, normal, outline and mask images.",
+        usage: "rendom model views IN.glb --out DIR [--size N] [--cameras 3|6|8] [--box X0,Y0,Z0,X1,Y1,Z1]",
         args: &[
             INPUT,
             OUT,
@@ -328,9 +328,17 @@ pub const COMMANDS: &[Command] = &[
                 name: "--cameras",
                 value: "N",
                 required: false,
-                unit: "6 or 8",
+                unit: "3, 6, or 8",
                 default: "6",
-                about: "Fixed orthographic camera set (6 cardinal or 8 adding front_right and front_left).",
+                about: "Fixed orthographic camera set (3 head front/right/left, 6 cardinal, or 8 adding diagonals).",
+            },
+            Arg {
+                name: "--box",
+                value: "X0,Y0,Z0,X1,Y1,Z1",
+                required: false,
+                unit: "metres",
+                default: "full mesh bounds",
+                about: "Optional tight 3D sub-box in metres for close-up detail templates (e.g. head).",
             },
         ],
         example: Example {
@@ -367,6 +375,22 @@ pub const COMMANDS: &[Command] = &[
                 unit: "view and path",
                 default: "none",
                 about: "Painted orthographic view. Repeat for up to eight named views.",
+            },
+            Arg {
+                name: "--detail-manifest",
+                value: "views.json",
+                required: false,
+                unit: "path",
+                default: "none",
+                about: "Manifest from rendom model views --box for high-resolution close-up --detail-view images.",
+            },
+            Arg {
+                name: "--detail-view",
+                value: "NAME=PNG",
+                required: false,
+                unit: "view and path",
+                default: "none",
+                about: "High-resolution close-up painted view matching --detail-manifest (repeatable).",
             },
             Arg {
                 name: "--normal-view",
@@ -671,7 +695,13 @@ fn run(index: usize, rest: &[String], answer: impl FnOnce(&Words) -> Answer) -> 
         command,
         rest,
         if command.path == ["model", "paint"] {
-            &["--view", "--normal-view", "--roughness-view", "--height-view"]
+            &[
+                "--view",
+                "--detail-view",
+                "--normal-view",
+                "--roughness-view",
+                "--height-view",
+            ]
         } else {
             &[]
         },
@@ -1016,6 +1046,21 @@ fn run_maps(rest: &[String]) -> Envelope {
     })
 }
 
+fn parse_box6(words: &Words, raw: &str) -> Result<[[f32; 3]; 2], Error> {
+    let vals: Vec<f32> = raw
+        .split(',')
+        .map(|s| s.trim().parse::<f32>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| words.wrong(format!("invalid --box {raw:?}; use X0,Y0,Z0,X1,Y1,Z1")))?;
+    if vals.len() != 6 || vals.iter().any(|v| !v.is_finite()) {
+        return Err(words.wrong(format!("invalid --box {raw:?}; use X0,Y0,Z0,X1,Y1,Z1")));
+    }
+    Ok([
+        [vals[0].min(vals[3]), vals[1].min(vals[4]), vals[2].min(vals[5])],
+        [vals[0].max(vals[3]), vals[1].max(vals[4]), vals[2].max(vals[5])],
+    ])
+}
+
 fn run_views(rest: &[String]) -> Envelope {
     run(4, rest, |words| {
         let [input] = words.exactly("one input model")?;
@@ -1027,8 +1072,12 @@ fn run_views(rest: &[String]) -> Envelope {
         let mesh = rendom_model::read(Path::new(input))?;
         let size = words.number("--size")?.unwrap_or(2048_u32);
         let cameras = words.number("--cameras")?.unwrap_or(6_usize);
-        let views = rendom_model::render_views(&mesh, size, cameras, path)?;
-        Ok((json!({"views": views, "manifest": shown(&path.join("views.json")), "size": size, "cameras": cameras}),
+        let crop_box = match words.get("--box") {
+            Some(raw) => Some(parse_box6(words, raw)?),
+            None => None,
+        };
+        let views = rendom_model::render_views_in_box(&mesh, size, cameras, crop_box, path)?;
+        Ok((json!({"views": views, "manifest": shown(&path.join("views.json")), "size": size, "cameras": cameras, "box": crop_box}),
             vec!["Paint the views without cropping or moving their silhouettes, then run rendom model paint.".into()]))
     })
 }
@@ -1056,6 +1105,7 @@ fn run_paint(rest: &[String]) -> Envelope {
         let path = output(words, "glb")?;
         let mesh = rendom_model::read(Path::new(input))?;
         let views = parse_named_views(words, "--view")?;
+        let detail_raw = parse_named_views(words, "--detail-view")?;
         let normal_views = parse_named_views(words, "--normal-view")?;
         let rough_views = parse_named_views(words, "--roughness-view")?;
         let height_views = parse_named_views(words, "--height-view")?;
@@ -1065,6 +1115,7 @@ fn run_paint(rest: &[String]) -> Envelope {
             || words.has("--delight")
             || words.has("--min-iou")
             || words.has("--displace-mm")
+            || !detail_raw.is_empty()
             || !normal_views.is_empty()
             || !rough_views.is_empty()
             || !height_views.is_empty();
@@ -1100,9 +1151,28 @@ fn run_paint(rest: &[String]) -> Envelope {
             opts.allow_warp = words.has("--warp");
             opts.delight = words.has("--delight");
             opts.displace_mm = words.number("--displace-mm")?.unwrap_or(0.0);
-            let (painted, report) = rendom_model::project_views_to_maps(
+            let mut detail_inputs = Vec::new();
+            if !detail_raw.is_empty() {
+                let manifest_path = words.get("--detail-manifest").ok_or_else(|| {
+                    words.wrong("--detail-view requires --detail-manifest DIR/views.json")
+                })?;
+                let manifest = rendom_model::read_views_manifest(Path::new(manifest_path))?;
+                for (name, img_path) in &detail_raw {
+                    let (centre_m, metres_per_pixel) = manifest.get(name).copied().ok_or_else(|| {
+                        words.wrong(format!("detail view {name:?} not found in {manifest_path}"))
+                    })?;
+                    detail_inputs.push(rendom_model::DetailViewInput {
+                        name: name.clone(),
+                        path: img_path,
+                        centre_m,
+                        metres_per_pixel,
+                    });
+                }
+            }
+            let (painted, report) = rendom_model::project_views_to_maps_with_details(
                 &mesh,
                 &views,
+                &detail_inputs,
                 &normal_views,
                 &rough_views,
                 &height_views,

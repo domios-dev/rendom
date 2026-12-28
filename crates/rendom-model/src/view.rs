@@ -24,11 +24,34 @@ pub(crate) struct View {
 
 impl View {
     pub fn new(mesh: &Mesh, axes: [Vec3; 3], size: u32) -> Self {
-        let span = mesh.size().into_iter().fold(0.0, f32::max).max(0.000001);
+        Self::from_box(mesh.bounds, axes, size)
+    }
+
+    pub fn from_box(bounds: [Vec3; 2], axes: [Vec3; 3], size: u32) -> Self {
+        let sz = [
+            bounds[1][0] - bounds[0][0],
+            bounds[1][1] - bounds[0][1],
+            bounds[1][2] - bounds[0][2],
+        ];
+        let span = sz.into_iter().fold(0.0, f32::max).max(0.000001);
+        let middle = [
+            0.5 * (bounds[0][0] + bounds[1][0]),
+            0.5 * (bounds[0][1] + bounds[1][1]),
+            0.5 * (bounds[0][2] + bounds[1][2]),
+        ];
         Self {
             axes,
-            middle: mesh.middle(),
+            middle,
             step: 1.1 * span / size as f32,
+            size,
+        }
+    }
+
+    pub fn from_params(axes: [Vec3; 3], middle: Vec3, step: f32, size: u32) -> Self {
+        Self {
+            axes,
+            middle,
+            step,
             size,
         }
     }

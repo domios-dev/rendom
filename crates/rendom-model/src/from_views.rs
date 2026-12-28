@@ -1513,6 +1513,20 @@ pub fn clean_heavy(
     initial_resolution: usize,
     height_m: Option<f32>,
 ) -> Result<(Mesh, CleanHeavyReport), Error> {
+    clean_heavy_refined(heavy, target_triangles, initial_resolution, height_m, &[])
+}
+
+/// Like [`clean_heavy`], plus optional 3D bounding boxes (`[lo, hi]` in metres,
+/// post-scaling) where triangles receive watertight 1-to-4 local subdivision
+/// (with 1-to-2 / 1-to-3 transition faces on borders) before projecting back
+/// onto the heavy surface so high-detail features (head, ears, paws) stay sharp.
+pub fn clean_heavy_refined(
+    heavy: &Mesh,
+    target_triangles: usize,
+    initial_resolution: usize,
+    height_m: Option<f32>,
+    refine_boxes: &[[Vec3; 2]],
+) -> Result<(Mesh, CleanHeavyReport), Error> {
     let mut src = heavy.clone();
     if let Some(target_h) = height_m {
         if !target_h.is_finite() || target_h <= 0.0 {
@@ -1633,29 +1647,55 @@ pub fn clean_heavy(
         (raw, grid.dims, grid.step)
     };
 
-    let (raw, dims, step) = build_from_grid(initial_resolution);
-    let raw_tris = raw.triangles.len();
-    let (chosen, grid_dims, voxel_step) = if target_triangles >= 800 && raw_tris > 0 {
-        let ratio = (target_triangles as f32 / raw_tris as f32).sqrt();
-        if !(0.85..=1.15).contains(&ratio) {
-            let adapted = ((initial_resolution as f32 * ratio).round() as usize).clamp(36, 160);
+    let (mut chosen, mut grid_dims, mut voxel_step) = build_from_grid(initial_resolution);
+    let mut cur_res = initial_resolution;
+    if target_triangles >= 800 {
+        for _step in 0..2 {
+            let cur_tris = chosen.triangles.len();
+            if cur_tris == 0 {
+                break;
+            }
+            let ratio = (target_triangles as f32 / cur_tris as f32).sqrt();
+            if (0.86..=1.14).contains(&ratio) {
+                break;
+            }
+            let adapted = ((cur_res as f32 * ratio).round() as usize).clamp(36, 260);
+            if adapted == cur_res {
+                break;
+            }
             let (m2, d2, s2) = build_from_grid(adapted);
             if shape(&m2).closed {
-                (m2, d2, s2)
+                chosen = m2;
+                grid_dims = d2;
+                voxel_step = s2;
+                cur_res = adapted;
             } else {
-                (raw, dims, step)
+                break;
             }
-        } else {
-            (raw, dims, step)
         }
-    } else {
-        (raw, dims, step)
-    };
+    }
 
-    // Project Surface Nets vertices cleanly back onto the exact heavy TriMesh surface,
+    // Optional watertight local subdivision inside refine_boxes (2x edge density, 0 T-junctions).
+    let (mut pos, mut tris) = if refine_boxes.is_empty() {
+        (
+            chosen.corners.iter().map(|c| c.place).collect::<Vec<Vec3>>(),
+            chosen.triangles.clone(),
+        )
+    } else {
+        subdivide_in_boxes(
+            chosen.corners.iter().map(|c| c.place).collect(),
+            &chosen.triangles,
+            refine_boxes,
+        )
+    };
+    if !refine_boxes.is_empty() {
+        reduce_high_valence_stars(&pos, &mut tris);
+    }
+
+    // Project vertices cleanly back onto the exact heavy TriMesh surface,
     // clamping each move so thin ears/leaves never collapse or self-invert.
-    let mut adj: Vec<Vec<u32>> = vec![Vec::new(); chosen.corners.len()];
-    for t in &chosen.triangles {
+    let mut adj: Vec<Vec<u32>> = vec![Vec::new(); pos.len()];
+    for t in &tris {
         for [a, b] in [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]] {
             adj[a as usize].push(b);
             adj[b as usize].push(a);
@@ -1666,7 +1706,6 @@ pub fn clean_heavy(
         list.dedup();
     }
     let max_snap = 0.85 * voxel_step;
-    let mut pos: Vec<Vec3> = chosen.corners.iter().map(|c| c.place).collect();
     for pass in 0..4 {
         pos.par_iter_mut().for_each(|p| {
             let v = Vector::from_array(*p);
@@ -1694,7 +1733,9 @@ pub fn clean_heavy(
             }
         }
     }
-    let clean = mesh_from_pos_tris(pos, chosen.triangles.clone());
+    let clean_raw = mesh_from_pos_tris(pos, tris);
+    // One gentle volume-preserving Taubin pass smooths any micro-facets on thin ear tips / rims.
+    let clean = taubin_smooth(&clean_raw, 2, 0.30, -0.31);
 
     let errs: Vec<f32> = clean
         .corners
@@ -1720,4 +1761,168 @@ pub fn clean_heavy(
             mean_error_mm,
         },
     ))
+}
+
+/// Watertight 1-to-4 local triangle subdivision inside `boxes` with exact 1-to-2
+/// and 1-to-3 conforming border transitions (zero T-junctions, preserves 2-manifold).
+fn subdivide_in_boxes(
+    mut pos: Vec<Vec3>,
+    triangles: &[[u32; 3]],
+    boxes: &[[Vec3; 2]],
+) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+    let in_any = |p: Vec3| {
+        boxes.iter().any(|[lo, hi]| {
+            p[0] >= lo[0]
+                && p[0] <= hi[0]
+                && p[1] >= lo[1]
+                && p[1] <= hi[1]
+                && p[2] >= lo[2]
+                && p[2] <= hi[2]
+        })
+    };
+    let mut edge_mid: HashMap<[u32; 2], u32> = HashMap::new();
+    for &[a, b, c] in triangles {
+        let cent = scale(add(add(pos[a as usize], pos[b as usize]), pos[c as usize]), 1.0 / 3.0);
+        if in_any(cent) || in_any(pos[a as usize]) || in_any(pos[b as usize]) || in_any(pos[c as usize]) {
+            for [u, v] in [[a, b], [b, c], [c, a]] {
+                let key = [u.min(v), u.max(v)];
+                edge_mid.entry(key).or_insert_with(|| {
+                    let mid = scale(add(pos[u as usize], pos[v as usize]), 0.5);
+                    let id = pos.len() as u32;
+                    pos.push(mid);
+                    id
+                });
+            }
+        }
+    }
+    if edge_mid.is_empty() {
+        return (pos, triangles.to_vec());
+    }
+    let get_mid = |u: u32, v: u32| edge_mid.get(&[u.min(v), u.max(v)]).copied();
+    let mut out = Vec::with_capacity(triangles.len() + edge_mid.len() * 2);
+    for &[a, b, c] in triangles {
+        let m0 = get_mid(a, b);
+        let m1 = get_mid(b, c);
+        let m2 = get_mid(c, a);
+        match (m0, m1, m2) {
+            (None, None, None) => out.push([a, b, c]),
+            (Some(mab), Some(mbc), Some(mca)) => {
+                out.push([a, mab, mca]);
+                out.push([mab, b, mbc]);
+                out.push([mca, mbc, c]);
+                out.push([mab, mbc, mca]);
+            }
+            (Some(m), None, None) => {
+                out.push([a, m, c]);
+                out.push([m, b, c]);
+            }
+            (None, Some(m), None) => {
+                out.push([b, m, a]);
+                out.push([m, c, a]);
+            }
+            (None, None, Some(m)) => {
+                out.push([c, m, b]);
+                out.push([m, a, b]);
+            }
+            // Two split edges: rotate so the unsplit edge is (q1, q2), split apex + shorter quad diag.
+            (Some(m01), None, Some(m20)) => emit_two_split(&pos, &mut out, a, b, c, m01, m20),
+            (Some(m01), Some(m12), None) => emit_two_split(&pos, &mut out, b, c, a, m12, m01),
+            (None, Some(m12), Some(m20)) => emit_two_split(&pos, &mut out, c, a, b, m20, m12),
+        }
+    }
+    (pos, out)
+}
+
+fn emit_two_split(
+    pos: &[Vec3],
+    out: &mut Vec<[u32; 3]>,
+    apex: u32,
+    v1: u32,
+    v2: u32,
+    m_apex_v1: u32,
+    m_v2_apex: u32,
+) {
+    out.push([apex, m_apex_v1, m_v2_apex]);
+    let d1 = sub(pos[m_apex_v1 as usize], pos[v2 as usize]);
+    let d2 = sub(pos[v1 as usize], pos[m_v2_apex as usize]);
+    if dot(d1, d1) <= dot(d2, d2) {
+        out.push([m_apex_v1, v1, v2]);
+        out.push([m_apex_v1, v2, m_v2_apex]);
+    } else {
+        out.push([m_apex_v1, v1, m_v2_apex]);
+        out.push([v1, v2, m_v2_apex]);
+    }
+}
+
+/// Flip interior diagonals adjacent to high-valence (> 8) transition vertices so
+/// local refine-box borders stay star-free while preserving closed 2-manifold topology.
+fn reduce_high_valence_stars(pos: &[Vec3], tris: &mut [[u32; 3]]) {
+    for _pass in 0..4 {
+        let mut deg = vec![0usize; pos.len()];
+        let mut edge_map: HashMap<[u32; 2], Vec<usize>> = HashMap::new();
+        for (fi, t) in tris.iter().enumerate() {
+            for &v in t {
+                deg[v as usize] += 1;
+            }
+            for [a, b] in [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]] {
+                edge_map.entry([a.min(b), a.max(b)]).or_default().push(fi);
+            }
+        }
+        let mut flipped = 0usize;
+        let mut touched = vec![false; tris.len()];
+        for (&[u, v], faces) in &edge_map {
+            if faces.len() != 2 || deg[u as usize] <= 8 && deg[v as usize] <= 8 {
+                continue;
+            }
+            let (f0, f1) = (faces[0], faces[1]);
+            if touched[f0] || touched[f1] {
+                continue;
+            }
+            let t0 = tris[f0];
+            let t1 = tris[f1];
+            // Find oriented edge (a -> b) in t0 and opposite vertices c0, c1.
+            let Some((a, b, c0)) = (0..3).find_map(|k| {
+                let x = t0[k];
+                let y = t0[(k + 1) % 3];
+                let z = t0[(k + 2) % 3];
+                ((x == u && y == v) || (x == v && y == u)).then_some((x, y, z))
+            }) else {
+                continue;
+            };
+            let Some(&c1) = t1.iter().find(|&&w| w != a && w != b) else {
+                continue;
+            };
+            if c0 == c1 || edge_map.contains_key(&[c0.min(c1), c0.max(c1)]) {
+                continue;
+            }
+            let before_max = deg[a as usize].max(deg[b as usize]);
+            let after_max = (deg[c0 as usize] + 1).max(deg[c1 as usize] + 1);
+            if after_max >= before_max {
+                continue;
+            }
+            // Check geometric fold safety (flipped face normals must agree with original normals).
+            let n0 = cross(sub(pos[b as usize], pos[a as usize]), sub(pos[c0 as usize], pos[a as usize]));
+            let n1 = cross(sub(pos[a as usize], pos[b as usize]), sub(pos[c1 as usize], pos[b as usize]));
+            let nf0 = cross(sub(pos[c1 as usize], pos[a as usize]), sub(pos[c0 as usize], pos[a as usize]));
+            let nf1 = cross(sub(pos[b as usize], pos[c1 as usize]), sub(pos[c0 as usize], pos[c1 as usize]));
+            if dot(nf0, nf0) < 1e-18 || dot(nf1, nf1) < 1e-18 {
+                continue;
+            }
+            if dot(normalize(nf0), normalize(n0)) < 0.35 || dot(normalize(nf1), normalize(n1)) < 0.35 {
+                continue;
+            }
+            tris[f0] = [a, c1, c0];
+            tris[f1] = [c1, b, c0];
+            deg[a as usize] -= 1;
+            deg[b as usize] -= 1;
+            deg[c0 as usize] += 1;
+            deg[c1 as usize] += 1;
+            touched[f0] = true;
+            touched[f1] = true;
+            flipped += 1;
+        }
+        if flipped == 0 {
+            break;
+        }
+    }
 }
