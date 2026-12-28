@@ -26,81 +26,34 @@ float localSelfSkip(Hit hit, float3 way, bool is_lod)
 }
 #endif
 
+// Broad sky/bounce probe: always hardware-opaque so diffuse sky occlusion stays fast
+// while direct key shadows keep near-by alpha-tested leaf edges.
 float skyBlocker(RaytracingAccelerationStructure accel, RayDesc ray, uint receiver, float local, bool closest)
 {
     uint flags = closest ? RAY_FLAG_NONE : RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH;
-    bool has_hit = false;
-    uint hit_inst = 0u;
-    bool hit_front = false;
-    float hit_t = ray.TMax;
-#if CUTS
-    if (length(ray.Origin - frame.eye) > CUT_SHADOW_CAM_DIST)
-    {
-        RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
-        q.TraceRayInline(accel, flags, SHADOW_MASK, ray);
-        q.Proceed();
-        has_hit = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-        if (has_hit) { hit_inst = q.CommittedInstanceID(); hit_front = q.CommittedTriangleFrontFace(); hit_t = q.CommittedRayT(); }
-    }
-    else
-    {
-        RayQuery<RAY_FLAG_NONE> q;
-        q.TraceRayInline(accel, flags, SHADOW_MASK, ray);
-        uint steps = 0u;
-        while (q.Proceed())
-        {
-            if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
-            float rt = q.CandidateTriangleRayT();
-            if (rt > CUT_SHADOW_RAY_DIST || steps >= CUT_SHADOW_MAX_STEPS ||
-                cutThereRay(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateGeometryIndex(),
-                            q.CandidateTriangleBarycentrics(), ray.Origin, ray.Direction, rt, frame.pixel))
-                q.CommitNonOpaqueTriangleHit();
-            steps++;
-        }
-        has_hit = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-        if (has_hit) { hit_inst = q.CommittedInstanceID(); hit_front = q.CommittedTriangleFrontFace(); hit_t = q.CommittedRayT(); }
-    }
-#else
     RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
     q.TraceRayInline(accel, flags, SHADOW_MASK, ray);
     q.Proceed();
-    has_hit = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-    if (has_hit) { hit_inst = q.CommittedInstanceID(); hit_front = q.CommittedTriangleFrontFace(); hit_t = q.CommittedRayT(); }
-#endif
-    if (!has_hit) return ray.TMax;
+    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return ray.TMax;
 #if MESHES
     uint inst = pieceRow(receiver);
-    if (local <= 0.0 || hit_inst != inst || hit_front || hit_t >= local)
-        return hit_t;
+    if (local <= 0.0 || q.CommittedInstanceID() != inst || q.CommittedTriangleFrontFace() || q.CommittedRayT() >= local)
+        return q.CommittedRayT();
 
     // The simplified or distant mesh started just inside the original BLAS. Keep
     // looking from the original ray origin so another caster still counts.
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> retry;
     retry.TraceRayInline(accel, flags, SHADOW_MASK, ray);
-    uint rsteps = 0u;
     while (retry.Proceed())
     {
         if (retry.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
-        float rt = retry.CandidateTriangleRayT();
         if (retry.CandidateInstanceID() != inst || retry.CandidateTriangleFrontFace() ||
-            rt >= local)
-        {
-#if CUTS
-            if (retry.CandidateGeometryIndex() != 0u && rt <= CUT_SHADOW_RAY_DIST && rsteps < CUT_SHADOW_MAX_STEPS &&
-                length(ray.Origin - frame.eye) <= CUT_SHADOW_CAM_DIST &&
-                !cutThereRay(retry.CandidateInstanceID(), retry.CandidatePrimitiveIndex(), retry.CandidateGeometryIndex(),
-                             retry.CandidateTriangleBarycentrics(), ray.Origin, ray.Direction, rt, frame.pixel))
-            {
-                rsteps++;
-                continue;
-            }
-#endif
+            retry.CandidateTriangleRayT() >= local)
             retry.CommitNonOpaqueTriangleHit();
-        }
     }
     return retry.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? retry.CommittedRayT() : ray.TMax;
 #else
-    return hit_t;
+    return q.CommittedRayT();
 #endif
 }
 

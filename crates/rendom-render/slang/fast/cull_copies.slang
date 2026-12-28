@@ -236,7 +236,7 @@ void cull_cells(uint3 dtid : SV_DispatchThreadID)
         if (max_px < params.large_cull_px) return;
     }
 
-    // Far-cell voxel handoff hook (Levitan's FoliageVoxel / foliage_voxel.slang).
+    // Far-cell micro-voxel handoff hook (foliage_voxel.slang).
     if ((meta.flags & CELL_HAS_VOXELS) != 0u && max_px < params.voxel_hi_px)
     {
         uint fslot;
