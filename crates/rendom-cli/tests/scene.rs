@@ -778,6 +778,7 @@ const CASES: &[Case] = &[
     (Film::model, &[], "scene set model_shot.camera.want.castle.height 4000 --by anna", 6, "camera.no_answer"),
     (Film::model, &[], "scene set model_shot.camera.want.hall '{\"height\":20,\"x\":40}' --by anna", 6, "camera.too_many"),
     (Film::model, &[], "scene set model_shot.camera.want '{\"person\":{\"height\":20,\"x\":40}}' --by anna", 6, "place.circle"),
+    (Film::boxes, &[], "scene faster --undo", 3, "faster.nothing_to_undo"),
     (Film::boxes, &[], "scene set cube.yaw 1", 2, "cli.no_name"),
     (Film::boxes, &[], "scene set parts.tower {with:{see:how tall it is}} --by anna", 2, "cli.broken_json"),
     (Film::boxes, &[], "scene find --near cube", 2, "cli.usage"),

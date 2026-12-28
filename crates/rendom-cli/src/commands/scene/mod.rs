@@ -1,6 +1,7 @@
 //! `rendom scene ...`: a scene is read and changed by commands, by one or by several at once.
 
 mod change;
+pub(crate) mod faster;
 mod hook;
 mod ik;
 mod cloth;
@@ -2015,6 +2016,7 @@ pub const COMMANDS: &[Command] = &[
         needs_gpu: false,
         run: Action::Json(|rest| run_path(&["scene", "motion", "rm"], rest, motion::rm)),
     },
+    faster::COMMAND,
 ];
 
 /// The command `scene <verb>`.

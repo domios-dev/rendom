@@ -60,10 +60,10 @@
     "width": 540
   },
   "faster": {
-    "bytes": 55143,
-    "example_sha256": "6aceb9df1eb014e0686a4717d49ab18d1575bc6cdb89c86fe9d5b079d7c8aa03",
-    "height": 408,
-    "width": 230
+    "bytes": 56779,
+    "example_sha256": "935e8b040c15c32b96f41704e9b004ab33810e9d119d1fd7c6a0f215bd4db5f0",
+    "height": 258,
+    "width": 459
   },
   "film": {
     "bytes": 45027,
