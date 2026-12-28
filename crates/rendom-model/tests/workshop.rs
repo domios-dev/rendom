@@ -225,3 +225,161 @@ fn freeform_regions_are_capped_and_numbered_one_based_by_size() {
         assert_eq!(w[1].id, w[0].id + 1);
     }
 }
+
+#[test]
+fn direct_part_primitives_are_closed_zero_star_and_uv_clean() {
+    use rendom_model::{
+        Axis, ModelSpec, PartSpec, Primitive, Wear, build_parts, parts_slang, triangle_quality,
+    };
+
+    // 1-segment chamfered board is exactly 44 triangles, 2-segment rounded board is 108.
+    let mut b1 = PartSpec::board("chamfer", [0.4, 0.3, 0.08]);
+    b1.bevel_mm = 10.0;
+    b1.bevel_segments = 1;
+    let (m1, r1) = build_parts(&ModelSpec {
+        name: "b1".into(),
+        uv_size: Some(1024),
+        uv_texels_per_metre: None,
+        grain: None,
+        parts: vec![b1],
+    })
+    .unwrap();
+    assert_eq!(r1.triangles, 44);
+    let c1 = check(&m1, 1024);
+    assert!(c1.closed && c1.uv_overlap_pairs == 0 && c1.uv_outside_faces == 0);
+    assert_eq!(triangle_quality(&m1, None).unwrap().stars, 0);
+
+    // Multi-part suite covering Board, Post, Cone, Turned, Swept, Plate, Roof, Knob, Hewn + mirror/lean/wear.
+    let mut board = PartSpec::board("seat", [0.59, 0.538, 0.096]);
+    board.bevel_mm = 12.0;
+    board.bevel_segments = 2;
+
+    let mut leg = PartSpec::board("rear_leg", [0.078, 0.078, 1.004]);
+    leg.at_m = [0.225, 0.216, -0.013];
+    leg.bevel_mm = 12.0;
+    leg.lean = [0.0, 0.095];
+    leg.mirror = vec![Axis::X];
+
+    let mut post = PartSpec::board("post", [0.1; 3]);
+    post.primitive = Primitive::Post {
+        radius_m: 0.05,
+        height_m: 0.4,
+        sides: 16,
+    };
+    post.at_m = [0.8, 0.0, 0.0];
+    post.bevel_mm = 6.0;
+
+    let mut cone = PartSpec::board("cone", [0.1; 3]);
+    cone.primitive = Primitive::Cone {
+        bottom_radius_m: 0.08,
+        top_radius_m: 0.03,
+        height_m: 0.3,
+        sides: 16,
+    };
+    cone.at_m = [1.2, 0.0, 0.0];
+    cone.bevel_mm = 4.0;
+
+    let mut turned = PartSpec::board("turned", [0.1; 3]);
+    turned.primitive = Primitive::Turned {
+        profile_rz: vec![[0.04, -0.2], [0.06, -0.05], [0.03, 0.1], [0.05, 0.2]],
+        sides: 16,
+    };
+    turned.at_m = [1.6, 0.0, 0.0];
+
+    let mut swept = PartSpec::board("swept", [0.1; 3]);
+    swept.primitive = Primitive::Swept {
+        path_m: vec![[0.0, 0.0, 0.0], [0.0, 0.05, 0.15], [0.0, 0.0, 0.3]],
+        radius_m: 0.025,
+        sides: 10,
+    };
+    swept.at_m = [2.0, 0.0, 0.0];
+    swept.bevel_mm = 4.0;
+
+    let mut plate = PartSpec::board("plate", [0.1; 3]);
+    plate.primitive = Primitive::Plate {
+        outline_m: vec![
+            [-0.1, -0.1],
+            [0.1, -0.1],
+            [0.12, 0.08],
+            [0.0, 0.14],
+            [-0.12, 0.06],
+        ],
+        thickness_m: 0.04,
+    };
+    plate.at_m = [2.4, 0.0, 0.0];
+    plate.bevel_mm = 4.0;
+
+    let mut roof = PartSpec::board("roof", [0.1; 3]);
+    roof.primitive = Primitive::Roof {
+        bottom_m: [0.68, 0.68],
+        top_m: [0.32, 0.32],
+        height_m: 0.28,
+    };
+    roof.at_m = [3.2, 0.0, 0.0];
+    roof.bevel_mm = 14.0;
+
+    let mut knob = PartSpec::board("knob", [0.1; 3]);
+    knob.primitive = Primitive::Knob {
+        radius_m: [0.083, 0.083, 0.075],
+        segments: 4,
+    };
+    knob.at_m = [3.2, 0.0, 0.22];
+
+    let mut hewn = PartSpec::board("hewn", [0.1; 3]);
+    hewn.primitive = Primitive::Hewn {
+        size_m: [0.3, 0.25, 0.18],
+        seed: 7,
+        chip_mm: 4.0,
+    };
+    hewn.at_m = [4.0, 0.0, 0.0];
+    hewn.wear = Some(Wear {
+        seed: 7,
+        amount_mm: 4.0,
+        frequency: 24.0,
+    });
+
+    let mut frame = PartSpec::board("frame", [0.1; 3]);
+    frame.primitive = Primitive::Frame {
+        outer_m: [0.49, 0.64],
+        inner_m: [0.264, 0.392],
+        thickness_m: 0.061,
+        outer_corner_mm: 0.0,
+        inner_corner_mm: 46.0,
+        corner_segments: 3,
+        opening_offset_m: [0.0, 0.02],
+    };
+    frame.at_m = [4.8, 0.0, 0.0];
+    frame.bevel_mm = 12.0;
+    frame.bevel_segments = 2;
+
+    let spec = ModelSpec {
+        name: "suite".into(),
+        uv_size: Some(2048),
+        uv_texels_per_metre: None,
+        grain: Some("wood".into()),
+        parts: vec![
+            board, leg, post, cone, turned, swept, plate, frame, roof, knob, hewn,
+        ],
+    };
+    let (mesh, report) = build_parts(&spec).unwrap();
+    assert_eq!(report.part_count, 12); // rear_leg mirrors into 2
+    let audit = check(&mesh, 2048);
+    assert!(audit.closed, "expected closed parts: {audit:?}");
+    assert!(
+        audit.open_parts.is_empty(),
+        "open parts: {:?}",
+        audit.open_parts
+    );
+    assert_eq!(audit.components, 12);
+    assert_eq!(audit.non_manifold_edges, 0);
+    assert_eq!(audit.turned_faces, 0);
+    assert_eq!(audit.uv_faces, audit.triangles);
+    assert_eq!(audit.uv_overlap_pairs, 0);
+    assert_eq!(audit.uv_outside_faces, 0);
+    let q = triangle_quality(&mesh, None).unwrap();
+    assert_eq!(q.stars, 0, "expected 0 stars: {q:?}");
+    assert_eq!(q.flat_stars, 0);
+    let slang = parts_slang(&spec, "suite");
+    assert!(slang.contains("float suite(float3 p)"));
+    assert!(slang.contains("float3 suite_colour(float3 p)"));
+}

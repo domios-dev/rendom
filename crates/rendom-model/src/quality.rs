@@ -1,4 +1,4 @@
-use crate::check::topology;
+use crate::check::{all_parts_closed, topology, topology_range};
 use crate::view::{View, raster_view};
 use crate::{png, save};
 use rendom_core::Error;
@@ -31,21 +31,45 @@ struct Vertex {
 }
 
 fn audit(mesh: &Mesh) -> (TriangleQuality, HashSet<[u32; 3]>, Vec<f32>) {
-    let mut vertices = BTreeMap::<[u32; 3], Vertex>::new();
-    for edge in topology(mesh).values() {
-        for p in edge.endpoints {
-            let at = vertices.entry(key(p)).or_insert_with(|| Vertex {
-                flat: true,
-                ..Vertex::default()
-            });
-            at.degree += 1;
-            at.boundary |= edge.faces.len() != 2;
+    let by_part = all_parts_closed(mesh);
+    let mut vertices = BTreeMap::<(usize, [u32; 3]), Vertex>::new();
+    let mut face_part = vec![0usize; mesh.triangles.len()];
+    if by_part {
+        for (pi, p) in mesh.parts.iter().enumerate() {
+            let start = p.first as usize;
+            let end = (start + p.count as usize).min(mesh.triangles.len());
+            for slot in &mut face_part[start..end] {
+                *slot = pi;
+            }
+            for edge in topology_range(mesh, start, p.count as usize).values() {
+                for pt in edge.endpoints {
+                    let at = vertices.entry((pi, key(pt))).or_insert_with(|| Vertex {
+                        flat: true,
+                        ..Vertex::default()
+                    });
+                    at.degree += 1;
+                    at.boundary |= edge.faces.len() != 2;
+                }
+            }
+        }
+    } else {
+        for edge in topology(mesh).values() {
+            for p in edge.endpoints {
+                let at = vertices.entry((0, key(p))).or_insert_with(|| Vertex {
+                    flat: true,
+                    ..Vertex::default()
+                });
+                at.degree += 1;
+                at.boundary |= edge.faces.len() != 2;
+            }
         }
     }
     let angles: Vec<_> = mesh
         .triangles
         .iter()
-        .map(|t| {
+        .enumerate()
+        .map(|(fi, t)| {
+            let pid = face_part[fi];
             let p = t.map(|i| mesh.corners[i as usize].place);
             let flat = cross(sub(p[1], p[0]), sub(p[2], p[0]));
             let area = dot(flat, flat).sqrt();
@@ -61,7 +85,7 @@ fn audit(mesh: &Mesh) -> (TriangleQuality, HashSet<[u32; 3]>, Vec<f32>) {
                     .to_degrees();
                 least = least.min(angle);
                 let spoke = vertices
-                    .get_mut(&key(p[i]))
+                    .get_mut(&(pid, key(p[i])))
                     .expect("triangle vertices have edges");
                 spoke.slender += usize::from(angle < 15.0);
                 let first = *spoke.normal.get_or_insert(normal);
@@ -78,7 +102,7 @@ fn audit(mesh: &Mesh) -> (TriangleQuality, HashSet<[u32; 3]>, Vec<f32>) {
         ..TriangleQuality::default()
     };
     let mut marks = HashSet::new();
-    for (&key, at) in &vertices {
+    for (&(_, k), at) in &vertices {
         if at.boundary {
             continue;
         }
@@ -88,7 +112,7 @@ fn audit(mesh: &Mesh) -> (TriangleQuality, HashSet<[u32; 3]>, Vec<f32>) {
         result.flat_stars += usize::from(star && at.flat);
         result.sliver_fans += usize::from(fan);
         if star || fan {
-            marks.insert(key);
+            marks.insert(k);
         }
     }
     (result, marks, angles)

@@ -67,7 +67,7 @@ pub fn regions(mesh: &Mesh, error_mm: f32) -> Result<Regions, Error> {
         .sum();
 
     let mut grouped: Vec<(RegionKind, Vec3, Vec<usize>)> = if flat_tris * 4 >= total_tris {
-        decomp
+        let mut raw: Vec<(RegionKind, Vec3, Vec<usize>)> = decomp
             .patches
             .into_iter()
             .map(|p| {
@@ -78,7 +78,11 @@ pub fn regions(mesh: &Mesh, error_mm: f32) -> Result<Regions, Error> {
                 };
                 (kind, p.normal, p.faces)
             })
-            .collect()
+            .collect();
+        if raw.len() > FREEFORM_CAP {
+            raw = merge_grouped_to_cap(mesh, raw, FREEFORM_CAP);
+        }
+        raw
     } else {
         freeform_regions(mesh, FREEFORM_CAP)
     };
@@ -199,6 +203,187 @@ fn unit(v: Vec3) -> Vec3 {
     } else {
         [0.0; 3]
     }
+}
+
+/// Merge an over-segmented faceted region list down to at most `cap` regions
+/// by collapsing smallest / most-coplanar adjacent neighbours first.
+fn merge_grouped_to_cap(
+    mesh: &Mesh,
+    mut grouped: Vec<(RegionKind, Vec3, Vec<usize>)>,
+    cap: usize,
+) -> Vec<(RegionKind, Vec3, Vec<usize>)> {
+    let n = mesh.triangles.len();
+    let m = grouped.len();
+    if m <= cap || n == 0 {
+        return grouped;
+    }
+    let mut label = vec![0usize; n];
+    let mut reg_faces: Vec<Vec<usize>> = Vec::with_capacity(m);
+    let mut reg_kind: Vec<RegionKind> = Vec::with_capacity(m);
+    let mut reg_nsum: Vec<Vec3> = vec![[0.0; 3]; m];
+    let mut reg_area: Vec<f32> = vec![0.0; m];
+    let mut total_area = 0.0_f32;
+    for (r, (kind, _, faces)) in grouped.drain(..).enumerate() {
+        reg_kind.push(kind);
+        for &fi in &faces {
+            label[fi] = r;
+            let [a, b, c] = mesh.triangles[fi].map(|i| mesh.corners[i as usize].place);
+            let cr = cross(sub(b, a), sub(c, a));
+            let area = 0.5 * dot(cr, cr).sqrt();
+            reg_nsum[r] = add(reg_nsum[r], scale(unit(cr), area));
+            reg_area[r] += area;
+            total_area += area;
+        }
+        reg_faces.push(faces);
+    }
+    let total_area = total_area.max(1e-12);
+
+    let mut adj: Vec<HashMap<usize, usize>> = vec![HashMap::new(); m];
+    for edge in topology(mesh).values() {
+        let [f1, f2] = edge.faces.as_slice() else {
+            continue;
+        };
+        let (l1, l2) = (label[*f1], label[*f2]);
+        if l1 != l2 {
+            *adj[l1].entry(l2).or_default() += 1;
+            *adj[l2].entry(l1).or_default() += 1;
+        }
+    }
+
+    let mut parent: Vec<usize> = (0..m).collect();
+    let mut alive = vec![true; m];
+    let mut alive_count = m;
+    let cost_of = |a: usize, b: usize, nsum: &[Vec3], area: &[f32]| -> f32 {
+        let ndiff = 1.0 - dot(unit(nsum[a]), unit(nsum[b])).clamp(-1.0, 1.0);
+        let min_frac = (area[a].min(area[b]) / total_area).max(1e-6);
+        (0.15 + ndiff) * min_frac.powf(0.45)
+    };
+    let mut heap = BinaryHeap::new();
+    for a in 0..m {
+        for &b in adj[a].keys() {
+            if a < b {
+                heap.push(MergeItem {
+                    cost: cost_of(a, b, &reg_nsum, &reg_area),
+                    a,
+                    b,
+                });
+            }
+        }
+    }
+    let find = |parent: &mut [usize], mut x: usize| -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    };
+    while alive_count > cap {
+        let Some(item) = heap.pop() else {
+            break;
+        };
+        let mut ra = find(&mut parent, item.a);
+        let mut rb = find(&mut parent, item.b);
+        if ra == rb || !alive[ra] || !alive[rb] || !adj[ra].contains_key(&rb) {
+            continue;
+        }
+        let cur = cost_of(ra, rb, &reg_nsum, &reg_area);
+        if (cur - item.cost).abs() > 1e-5 {
+            heap.push(MergeItem {
+                cost: cur,
+                a: ra.min(rb),
+                b: ra.max(rb),
+            });
+            continue;
+        }
+        if reg_faces[ra].len() < reg_faces[rb].len() {
+            std::mem::swap(&mut ra, &mut rb);
+        }
+        parent[rb] = ra;
+        alive[rb] = false;
+        alive_count -= 1;
+        let moved = std::mem::take(&mut reg_faces[rb]);
+        reg_faces[ra].extend(moved);
+        reg_nsum[ra] = add(reg_nsum[ra], reg_nsum[rb]);
+        reg_area[ra] += reg_area[rb];
+        adj[ra].remove(&rb);
+        let rb_nbs: Vec<(usize, usize)> = adj[rb].drain().collect();
+        for (nb, cnt) in rb_nbs {
+            adj[nb].remove(&rb);
+            if nb == ra || !alive[nb] {
+                continue;
+            }
+            *adj[ra].entry(nb).or_default() += cnt;
+            *adj[nb].entry(ra).or_default() += cnt;
+            heap.push(MergeItem {
+                cost: cost_of(ra, nb, &reg_nsum, &reg_area),
+                a: ra.min(nb),
+                b: ra.max(nb),
+            });
+        }
+    }
+    // Absorb tiny disconnected noise islands (< 16 tris) or excess disconnected components
+    // into their nearest remaining region by centroid so r1..r16 stay meaningful.
+    let mut alive_ids: Vec<usize> = (0..m).filter(|&r| alive[r]).collect();
+    if alive_ids.len() > 1 {
+        let centroid = |faces: &[usize]| -> Vec3 {
+            let mut sum = [0.0_f32; 3];
+            for &fi in faces {
+                let [a, b, c] = mesh.triangles[fi].map(|i| mesh.corners[i as usize].place);
+                sum = add(sum, scale(add(add(a, b), c), 1.0 / 3.0));
+            }
+            scale(sum, 1.0 / faces.len().max(1) as f32)
+        };
+        let mut cents: Vec<Vec3> = vec![[0.0; 3]; m];
+        for &r in &alive_ids {
+            cents[r] = centroid(&reg_faces[r]);
+        }
+        loop {
+            alive_ids.retain(|&r| alive[r]);
+            if alive_ids.len() <= 1 {
+                break;
+            }
+            let &smallest = alive_ids
+                .iter()
+                .min_by_key(|&&r| reg_faces[r].len())
+                .unwrap();
+            let tiny_isolated = reg_faces[smallest].len() < 16 && adj[smallest].is_empty();
+            if alive_ids.len() <= cap && !tiny_isolated {
+                break;
+            }
+            let Some(&nearest) = alive_ids
+                .iter()
+                .filter(|&&r| r != smallest)
+                .min_by(|&&a, &&b| {
+                    let da = {
+                        let d = sub(cents[a], cents[smallest]);
+                        dot(d, d)
+                    };
+                    let db = {
+                        let d = sub(cents[b], cents[smallest]);
+                        dot(d, d)
+                    };
+                    da.total_cmp(&db)
+                })
+            else {
+                break;
+            };
+            alive[smallest] = false;
+            let moved = std::mem::take(&mut reg_faces[smallest]);
+            reg_faces[nearest].extend(moved);
+            reg_nsum[nearest] = add(reg_nsum[nearest], reg_nsum[smallest]);
+            reg_area[nearest] += reg_area[smallest];
+        }
+    }
+    (0..m)
+        .filter(|&r| alive[r])
+        .map(|r| {
+            (
+                reg_kind[r],
+                unit(reg_nsum[r]),
+                std::mem::take(&mut reg_faces[r]),
+            )
+        })
+        .collect()
 }
 
 /// Segment an organic/free-form surface by watershed on curvature creases and
