@@ -187,6 +187,9 @@ pub struct Seen {
     pub lights: Lights,
     /// What the fog did before these hits; only when the film has a last pass of its own.
     pub(crate) fog: Option<BufferId>,
+    pub(crate) shown: BufferId,
+    pub(crate) named: BufferId,
+    pub(crate) objects: u32,
     bounced: BufferId,
     dull: BufferId,
     front: BufferId,
@@ -309,7 +312,7 @@ pub struct LookFrame {
     time: f32,
     bounce: u32,
     bounces: u32,
-    objects: u32,
+    pub objects: u32,
     lamps: u32,
     spots: u32,
     places: u32,
@@ -404,6 +407,8 @@ struct Walk {
 struct Met {
     /// For the first rays and for each reflection.
     hits: Vec<BufferId>,
+    /// Primary hit surfaces (bounce 0).
+    shown: BufferId,
     /// The answers of the first shadow rays.
     free: BufferId,
     fog: Option<BufferId>,
@@ -1806,6 +1811,9 @@ impl<'a> Look<'a> {
                 clusters: w.clusters,
             },
             fog: met.fog,
+            shown: met.shown,
+            named: v.named,
+            objects: frame.objects,
             bounced: w.bounced,
             dull: w.dull,
             front: w.front,
@@ -2188,7 +2196,7 @@ impl<'a> Look<'a> {
         let per_pixel =
             |g: &mut Graph, name: &str, bytes: u64| g.temp_buffer(name, bytes * u64::from(pixels));
         let air = v.foggy() || self.film.scene.film.air.is_some();
-        let (mut all_hits, mut fog, mut first_free) = (Vec::new(), None, None);
+        let (mut all_hits, mut first_shown, mut fog, mut first_free) = (Vec::new(), None, None, None);
         for bounce in 0..=frame.bounces {
             frame.bounce = bounce;
             let frame = &*frame;
@@ -2221,6 +2229,9 @@ impl<'a> Look<'a> {
             }
 
             let shown = made.map_or_else(|| per_pixel(g, "shown", SHOWN), |[_, shown]| shown);
+            if bounce == 0 {
+                first_shown = Some(shown);
+            }
             if made.is_none() {
                 self.materials(
                     g, v, frame, geometry.skins(hits), &meshes, pieces,
@@ -2391,6 +2402,7 @@ impl<'a> Look<'a> {
         }
         Met {
             hits: all_hits,
+            shown: first_shown.expect("bounce 0"),
             free: first_free.expect("a path has at least one thing to meet"),
             fog,
         }

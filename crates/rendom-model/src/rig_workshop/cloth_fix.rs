@@ -26,7 +26,7 @@ use super::weights::{RigCheck, check_rig};
 use rayon::prelude::*;
 use rendom_core::math::{Vec3, add, cross, dot, normalize, scale, sub};
 use rendom_core::{Error, Failure};
-use rendom_mesh::{Corner, Mesh, Part, Skeleton, SkinWeight};
+use rendom_mesh::{BoneNode, Corner, Joint, Mesh, Part, Skeleton, SkinWeight};
 use serde::Serialize;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
@@ -527,6 +527,14 @@ fn detect_hanging_cloth(
 pub struct ClothSelection {
     pub part_name: Option<String>,
     pub box_aabb: Option<[f32; 6]>,
+    pub cloth_bones: bool,
+    pub drape: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CoatClothChain {
+    pub name: String,
+    pub bones: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -536,6 +544,7 @@ pub struct WeightsClothReport {
     pub removed_bridge_triangles: usize,
     pub capped_loops: usize,
     pub added_cap_triangles: usize,
+    pub draped_vertices: usize,
     pub reweighted_corners: usize,
     pub total_corners: usize,
     pub arm_cloth_bleed_corners: usize,
@@ -544,6 +553,7 @@ pub struct WeightsClothReport {
     pub max_weight_sum_error: f32,
     pub bend_max_stretch: f32,
     pub bend_stretch_over_3_faces: usize,
+    pub cloth_chains: Vec<CoatClothChain>,
     pub accepted: bool,
     pub note: String,
     pub todo: Vec<String>,
@@ -622,10 +632,21 @@ fn point_in_tri_2d(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
 /// Input `kept_loop` follows the kept-mesh boundary half-edges `u_0 -> u_1 -> ... -> u_{m-1}`.
 /// We reverse it so every emitted triangle `(a, b, c)` shares the opposite half-edge direction
 /// and keeps consistent outward manifold winding with zero central star vertex.
-fn triangulate_loop_star_free(kept_loop: &[usize], unique_pos: &[Vec3]) -> (Vec<[usize; 3]>, Vec3) {
+/// When `outward_hint` is non-zero, the loop projection plane and every emitted triangle are
+/// checked against `outward_hint` so curved or U-shaped seam caps never face inward.
+fn triangulate_loop_star_free(
+    kept_loop: &[usize],
+    unique_pos: &[Vec3],
+    outward_hint: Vec3,
+) -> (Vec<[usize; 3]>, Vec3) {
     let mut poly: Vec<usize> = kept_loop.iter().rev().copied().collect();
     let pts: Vec<Vec3> = poly.iter().map(|&u| unique_pos[u]).collect();
-    let normal = polygon_newell_normal(&pts);
+    let mut normal = polygon_newell_normal(&pts);
+    let has_hint = dot(outward_hint, outward_hint) > 1e-8;
+    if has_hint && dot(normal, outward_hint) < 0.0 {
+        normal = scale(normal, -1.0);
+        poly.reverse();
+    }
 
     // Orthonormal 2D projection basis in the loop plane.
     let hint = if normal[0].abs() < 0.8 {
@@ -876,9 +897,7 @@ pub fn weights_cloth(
 
     let span = mesh.size();
     let height = span[2].max(1e-4);
-    let max_span = span[0].max(span[1]).max(span[2]).max(1e-4);
     let mid_x = skeleton_midline_x(&skel_orig, mesh);
-    let midline_guard = (span[0] * 0.015).max(0.008);
     let left_x_sign = detect_bilateral_left_x_sign(&skel_orig, mesh);
     let pelv_pos = pelvis_anchor_pos(&skel_orig, mesh);
 
@@ -1044,15 +1063,54 @@ pub fn weights_cloth(
             .collect();
         let raw_loops = trace_boundary_loops(&new_boundary);
 
+        let unique_rep_normals: Vec<Vec3> = (0..nu)
+            .map(|u| mesh.corners[unique_rep_corner[u]].normal)
+            .collect();
+        let loop_outward_hint = |loop_verts: &[usize]| -> Vec3 {
+            let mut acc = [0.0f32; 3];
+            for &u in loop_verts {
+                let n = unique_rep_normals[u];
+                acc[0] += n[0];
+                acc[1] += n[1];
+                acc[2] += n[2];
+            }
+            let len = dot(acc, acc).sqrt();
+            if len > 1e-6 {
+                scale(acc, 1.0 / len)
+            } else {
+                [0.0, 0.0, 0.0]
+            }
+        };
+
         let max_part_idx = per_part_tris.len() - 1;
         let mut added_here = 0usize;
-        let mut emit_cap_tri = |part_idx: usize, ua: usize, ub: usize, uc: usize, cap_n: Vec3| {
+        let mut emit_cap_tri = |part_idx: usize, ua: usize, ub: usize, uc: usize, outward_ref: Vec3| {
+            let pa = graph.unique_pos[ua];
+            let pb = graph.unique_pos[ub];
+            let pc = graph.unique_pos[uc];
+            let raw_n = cross(sub(pb, pa), sub(pc, pa));
+            let raw_len = dot(raw_n, raw_n).sqrt();
+            let (v0, v1, v2, tri_n) = if raw_len > 1e-10 {
+                let gn = scale(raw_n, 1.0 / raw_len);
+                if dot(outward_ref, outward_ref) > 1e-8 && dot(gn, outward_ref) < 0.0 {
+                    (ua, uc, ub, scale(gn, -1.0))
+                } else {
+                    (ua, ub, uc, gn)
+                }
+            } else {
+                let fallback = if dot(outward_ref, outward_ref) > 1e-8 {
+                    normalize(outward_ref)
+                } else {
+                    [0.0, 0.0, 1.0]
+                };
+                (ua, ub, uc, fallback)
+            };
             let mut new_tri = [0u32; 3];
-            for (slot, u) in [ua, ub, uc].into_iter().enumerate() {
+            for (slot, u) in [v0, v1, v2].into_iter().enumerate() {
                 let rep = mesh.corners[unique_rep_corner[u]];
                 let c = Corner {
                     place: graph.unique_pos[u],
-                    normal: cap_n,
+                    normal: tri_n,
                     uv: rep.uv,
                     colour: rep.colour,
                 };
@@ -1086,10 +1144,12 @@ pub fn weights_cloth(
             let m = lp.len();
             let arm_cnt = lp.iter().filter(|&&u| is_arm[u]).count();
             if arm_cnt == 0 || arm_cnt == m {
-                // Pure arm-only or pure body-only loop: cap directly!
-                let (cap_tris, cap_n) = triangulate_loop_star_free(lp, &graph.unique_pos);
+                // Pure arm-only or pure body-only loop: cap directly with outward normal orientation!
+                let hint = loop_outward_hint(lp);
+                let (cap_tris, cap_n) = triangulate_loop_star_free(lp, &graph.unique_pos, hint);
+                let ref_n = if dot(hint, hint) > 1e-8 { hint } else { cap_n };
                 for [ua, ub, uc] in cap_tris {
-                    emit_cap_tri(part_idx, ua, ub, uc, cap_n);
+                    emit_cap_tri(part_idx, ua, ub, uc, ref_n);
                 }
                 capped_loops += 1;
             } else {
@@ -1123,28 +1183,32 @@ pub fn weights_cloth(
                     // Cap each pure side loop separately (zero cross-edges below armpit!).
                     for seg in [&seg_a, &seg_b] {
                         if seg.len() >= 3 {
+                            let hint = loop_outward_hint(seg);
                             let (cap_tris, cap_n) =
-                                triangulate_loop_star_free(seg, &graph.unique_pos);
+                                triangulate_loop_star_free(seg, &graph.unique_pos, hint);
+                            let ref_n = if dot(hint, hint) > 1e-8 { hint } else { cap_n };
                             for [ua, ub, uc] in cap_tris {
-                                emit_cap_tri(part_idx, ua, ub, uc, cap_n);
+                                emit_cap_tri(part_idx, ua, ub, uc, ref_n);
                             }
                             capped_loops += 1;
                         }
                     }
                     // Close the tiny armpit-crease transition quad at the top of the slit:
-                    // kept boundary had edges `lp[t0] -> lp[t0+1]` and `lp[t1] -> lp[t1+1]`,
-                    // and our two caps added chords `seg_a.last -> seg_a.first` and `seg_b.last -> seg_b.first`.
-                    // Quad vertices in reversed boundary order: [lp[t0+1], lp[t0], lp[t1+1], lp[t1]].
                     let q0 = lp[(t0 + 1) % m];
                     let q1 = lp[t0];
                     let q2 = lp[(t1 + 1) % m];
                     let q3 = lp[t1];
-                    let qn = polygon_newell_normal(&[
-                        graph.unique_pos[q0],
-                        graph.unique_pos[q1],
-                        graph.unique_pos[q2],
-                        graph.unique_pos[q3],
-                    ]);
+                    let q_hint = loop_outward_hint(&[q0, q1, q2, q3]);
+                    let qn = if dot(q_hint, q_hint) > 1e-8 {
+                        q_hint
+                    } else {
+                        polygon_newell_normal(&[
+                            graph.unique_pos[q0],
+                            graph.unique_pos[q1],
+                            graph.unique_pos[q2],
+                            graph.unique_pos[q3],
+                        ])
+                    };
                     if q0 != q1 && q1 != q2 && q2 != q0 {
                         emit_cap_tri(part_idx, q0, q1, q2, qn);
                     }
@@ -1184,10 +1248,27 @@ pub fn weights_cloth(
     }
 
     // -----------------------------------------------------------------------
+    // Step 1.5 (optional `--drape`): Relax wind-blown / asymmetrically flared hanging coats,
+    // capes, or skirts into a natural, left-right symmetric gravity-draped heavy-wool silhouette
+    // (preserving vertical arc length and smooth normals) BEFORE re-weighting and placing chains.
+    // -----------------------------------------------------------------------
+    let draped_vertices = if sel.drape {
+        drape_hanging_cloth(mesh, &skel_orig, &arms, &b_segs, mid_x, left_x_sign, active_cut_z)
+    } else {
+        0
+    };
+
+    // -----------------------------------------------------------------------
     // Step 2: Re-weight hanging cloth strictly from pelvis, spine, chest, and thighs
     // (never from arm/hand/finger bones), with soft armpit border, and clean detached arms.
     // -----------------------------------------------------------------------
     let skel = mesh.skeleton.as_ref().unwrap().clone();
+    let span = mesh.size();
+    let height = span[2].max(1e-4);
+    let max_span = span[0].max(span[1]).max(span[2]).max(1e-4);
+    let mid_x = skeleton_midline_x(&skel, mesh);
+    let midline_guard = (span[0] * 0.015).max(0.008);
+    let left_x_sign = detect_bilateral_left_x_sign(&skel, mesh);
     let n_joints = skel.joints.len();
     let graph = WeldedGraph::build(mesh);
     let nu = graph.unique_pos.len();
@@ -1826,6 +1907,14 @@ pub fn weights_cloth(
         write_dense_to_mesh(mesh, &mut dense);
     }
 
+    // Optional: append hanging coat-skirt cloth chains (`coat_*`) parented to `pelvis` so
+    // `rendom scene cloth` can simulate the coat physically with leg-capsule collision and wind.
+    let cloth_chains = if sel.cloth_bones {
+        add_coat_cloth_chains(mesh, &cloth_mask, &graph, mid_x, midline_guard, left_x_sign)
+    } else {
+        Vec::new()
+    };
+
     let reweighted_corners = graph
         .corner_to_unique
         .iter()
@@ -1838,11 +1927,21 @@ pub fn weights_cloth(
     let cut_welds = !cut_sides.is_empty();
     let note = if cut_welds {
         format!(
-            "Arm(s) [{}] were physically welded to the coat in the raw mesh; cut {} bridge triangle(s) along the narrow seam, closed {} loop(s) with {} star-free cap triangle(s), and weighted hanging cloth strictly to torso/hips/thighs.",
+            "Arm(s) [{}] were physically welded to the coat in the raw mesh; cut {} bridge triangle(s) along the narrow seam, closed {} loop(s) with {} star-free cap triangle(s), and weighted hanging cloth strictly to torso/hips/thighs{}.",
             cut_sides.join(", "),
             removed_bridge_triangles,
             capped_loops,
-            added_cap_triangles
+            added_cap_triangles,
+            if cloth_chains.is_empty() {
+                ""
+            } else {
+                " plus coat cloth chains for `rendom scene cloth`"
+            }
+        )
+    } else if !cloth_chains.is_empty() {
+        format!(
+            "Hanging cloth weighted and fitted with {} cloth bone chain(s) for `rendom scene cloth`.",
+            cloth_chains.len()
         )
     } else {
         "Hanging cloth weighted strictly to hips, spine, chest (soft armpit border), and thighs with zero arm or hand influence.".into()
@@ -1851,9 +1950,17 @@ pub fn weights_cloth(
     let mut todo = Vec::new();
     let (_, cures) = audit.fault_messages_and_cures("OUT.glb");
     todo.extend(cures);
-    if audit.hanging_cloth_detected {
+    if !cloth_chains.is_empty() {
+        for ch in &cloth_chains {
+            todo.push(format!(
+                "rendom scene cloth add OBJ {} bones={} kind=heavy_wool --by NAME",
+                ch.name,
+                ch.bones.join(",")
+            ));
+        }
+    } else if audit.hanging_cloth_detected {
         todo.push(
-            "Hanging coat/skirt detected: for film motion, simulate this cloth with `rendom scene cloth` (see `rendom guide wind`) instead of rigid leg skinning."
+            "Hanging coat/skirt detected: for film motion, run `--cloth-bones` and simulate with `rendom scene cloth` (see `rendom guide wind`) instead of rigid leg skinning."
                 .into(),
         );
     }
@@ -1867,6 +1974,7 @@ pub fn weights_cloth(
         removed_bridge_triangles,
         capped_loops,
         added_cap_triangles,
+        draped_vertices,
         reweighted_corners,
         total_corners: mesh.corners.len(),
         arm_cloth_bleed_corners: audit.arm_cloth_bleed_corners,
@@ -1875,10 +1983,762 @@ pub fn weights_cloth(
         max_weight_sum_error: audit.max_weight_sum_error,
         bend_max_stretch: audit.bend_max_stretch,
         bend_stretch_over_3_faces: audit.bend_stretch_over_3_faces,
+        cloth_chains,
         accepted: !audit.has_faults(),
         note,
         todo,
     })
+}
+
+/// Appends hanging coat-skirt cloth chains (`coat_front_L/R`, `coat_flank_L/R`, `coat_back_L/R`,
+/// 3 joints each: `_up -> _mid -> _hem`) parented to `pelvis`, and smoothly transfers the flaring
+/// coat skirt vertices onto them while leaving trousers/shins/boots weighted to the leg bones.
+fn add_coat_cloth_chains(
+    mesh: &mut Mesh,
+    cloth_mask: &[bool],
+    graph: &WeldedGraph,
+    mid_x: f32,
+    midline_guard: f32,
+    left_x_sign: f32,
+) -> Vec<CoatClothChain> {
+    let Some(skel_snap) = mesh.skeleton.as_ref().cloned() else {
+        return Vec::new();
+    };
+    let Some(pelvis_ji) = skel_snap.joints.iter().position(|j| is_pelvis_bone(&j.name)) else {
+        return Vec::new();
+    };
+    let pelvis_node = skel_snap.joints[pelvis_ji].node;
+    let worlds = rest_world_matrices(&skel_snap);
+    let pw = &worlds[pelvis_node as usize];
+    let pelv_pos = [pw[3][0] as f32, pw[3][1] as f32, pw[3][2] as f32];
+    let segs = build_bone_segments(&skel_snap, mesh);
+    let span = mesh.size();
+    let height = span[2].max(1e-4);
+
+    // Collect leg bone segments (thighs and shins) and knee/ankle heights.
+    let mut leg_segs: Vec<(Vec3, Vec3)> = Vec::new();
+    let mut knee_z = pelv_pos[2] - 0.22 * height;
+    let mut knee_sum = 0.0f32;
+    let mut knee_cnt = 0usize;
+    for (bi, j) in skel_snap.joints.iter().enumerate() {
+        if is_thigh_bone(&j.name) || is_shin_bone(&j.name) {
+            leg_segs.push((segs[bi].start, segs[bi].end));
+            if is_shin_bone(&j.name) {
+                let w = &worlds[j.node as usize];
+                knee_sum += w[3][2] as f32;
+                knee_cnt += 1;
+            }
+        }
+    }
+    if knee_cnt > 0 {
+        knee_z = knee_sum / knee_cnt as f32;
+    }
+    if leg_segs.is_empty() {
+        return Vec::new();
+    }
+
+    // Character forward XY from left_x_sign (Z-up right-handed: left = +X -> fwd = -Y; left = -X -> fwd = +Y).
+    let fwd_y: f32 = if left_x_sign < 0.0 { 1.0 } else { -1.0 };
+    let left_x: f32 = if left_x_sign < 0.0 { -1.0 } else { 1.0 };
+
+    // Identify flaring hanging coat-skirt vertices: below waist, above mid-calf, clearly outside
+    // the tight leg-bone tubes (`d_leg > 0.055 * height`).
+    let z_waist = pelv_pos[2] + 0.015 * height;
+    let z_min_skirt = knee_z - 0.04 * height;
+    let leg_core_r = (0.058 * height).clamp(0.085, 0.125);
+    let nu = graph.unique_pos.len();
+
+    let mut skirt_verts: Vec<usize> = Vec::new();
+    let mut d_leg_all = vec![0.0f32; nu];
+    for u in 0..nu {
+        if !cloth_mask[u] {
+            continue;
+        }
+        let p = graph.unique_pos[u];
+        if p[2] > z_waist || p[2] < z_min_skirt {
+            continue;
+        }
+        let dl = min_dist_to_segs(p, &leg_segs);
+        d_leg_all[u] = dl;
+        if dl > leg_core_r {
+            skirt_verts.push(u);
+        }
+    }
+    if skirt_verts.len() < 40 {
+        return Vec::new();
+    }
+
+    // Six symmetric azimuth sectors around pelvis: angle 0 = forward, +90 = left, ±180 = back, -90 = right.
+    struct SectorPair {
+        base: &'static str,
+        abs_deg: f32,
+        default_r_frac: f32,
+    }
+    let pairs = [
+        SectorPair { base: "coat_front", abs_deg: 32.0, default_r_frac: 0.105 },
+        SectorPair { base: "coat_flank", abs_deg: 92.0, default_r_frac: 0.112 },
+        SectorPair { base: "coat_back",  abs_deg: 148.0, default_r_frac: 0.112 },
+    ];
+
+    let vert_az_deg = |p: Vec3| -> f32 {
+        let lf = (p[0] - mid_x) * left_x;
+        let fw = (p[1] - pelv_pos[1]) * fwd_y;
+        lf.atan2(fw).to_degrees()
+    };
+    let ang_diff = |a: f32, b: f32| -> f32 {
+        let mut d = (a - b) % 360.0;
+        if d > 180.0 {
+            d -= 360.0;
+        }
+        if d < -180.0 {
+            d += 360.0;
+        }
+        d.abs()
+    };
+
+    // Estimate symmetric leg centerline Y at hip and knee so vertical chains hang naturally
+    // behind the seat/calves and in front of the thighs without ballooning out sideways.
+    let mut leg_y_sum = 0.0f32;
+    let mut leg_y_cnt = 0usize;
+    for j in &skel_snap.joints {
+        if is_thigh_bone(&j.name) || is_shin_bone(&j.name) {
+            leg_y_sum += worlds[j.node as usize][3][1] as f32;
+            leg_y_cnt += 1;
+        }
+    }
+    let center_y = if leg_y_cnt > 0 {
+        0.55 * pelv_pos[1] + 0.45 * (leg_y_sum / leg_y_cnt as f32)
+    } else {
+        pelv_pos[1]
+    };
+    let skirt_z_hi = skirt_verts
+        .iter()
+        .map(|&u| graph.unique_pos[u][2])
+        .fold(f32::NEG_INFINITY, f32::max)
+        .min(pelv_pos[2]);
+    let skirt_z_lo = skirt_verts
+        .iter()
+        .map(|&u| graph.unique_pos[u][2])
+        .fold(f32::INFINITY, f32::min);
+    if skirt_z_hi - skirt_z_lo < 0.08 * height {
+        return Vec::new();
+    }
+    let z_up = skirt_z_hi - 0.06 * (skirt_z_hi - skirt_z_lo);
+    let z_hem = skirt_z_lo + 0.06 * (skirt_z_hi - skirt_z_lo);
+    let z_mid = 0.5 * (z_up + z_hem);
+
+    // Build all 6 symmetric vertical `-Z` coat chains so gravity and rest-spring agree on both sides!
+    struct BuiltChain {
+        name: String,
+        side: i8,
+        center_deg: f32,
+        joint_indices: [usize; 3],
+        positions: [Vec3; 3],
+        bone_names: Vec<String>,
+    }
+
+    // Helper: pelvis world -> pelvis local translation (pelvis rest rotation may be non-identity).
+    let world_to_pelvis_local = |wp: Vec3| -> Vec3 {
+        let rel = [
+            f64::from(wp[0]) - pw[3][0],
+            f64::from(wp[1]) - pw[3][1],
+            f64::from(wp[2]) - pw[3][2],
+        ];
+        let c0 = [pw[0][0], pw[0][1], pw[0][2]];
+        let c1 = [pw[1][0], pw[1][1], pw[1][2]];
+        let c2 = [pw[2][0], pw[2][1], pw[2][2]];
+        let d0 = c0[0] * c0[0] + c0[1] * c0[1] + c0[2] * c0[2];
+        let d1 = c1[0] * c1[0] + c1[1] * c1[1] + c1[2] * c1[2];
+        let d2 = c2[0] * c2[0] + c2[1] * c2[1] + c2[2] * c2[2];
+        let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        [
+            if d0 > 1e-12 { (dot3(c0, rel) / d0) as f32 } else { rel[0] as f32 },
+            if d1 > 1e-12 { (dot3(c1, rel) / d1) as f32 } else { rel[1] as f32 },
+            if d2 > 1e-12 { (dot3(c2, rel) / d2) as f32 } else { rel[2] as f32 },
+        ]
+    };
+
+    let mut built: Vec<BuiltChain> = Vec::new();
+    let skel_mut = mesh.skeleton.as_mut().unwrap();
+
+    for pair in &pairs {
+        // Measure symmetric pair radius from skirt vertices in both L and R sectors (median,
+        // clamped snugly to natural heavy-wool coat envelope so chains never stick out as a sail).
+        let mut radii: Vec<f32> = skirt_verts
+            .iter()
+            .map(|&u| graph.unique_pos[u])
+            .filter(|&p| ang_diff(vert_az_deg(p).abs(), pair.abs_deg) <= 34.0)
+            .map(|p| ((p[0] - mid_x).powi(2) + (p[1] - center_y).powi(2)).sqrt())
+            .collect();
+        let r_up = if radii.len() >= 8 {
+            radii.sort_by(f32::total_cmp);
+            radii[radii.len() / 2].clamp(0.092 * height, 0.132 * height)
+        } else {
+            pair.default_r_frac * height
+        };
+        let r_mid = r_up + 0.004 * height;
+        let r_hem = r_up + 0.008 * height;
+
+        for &(side, suffix) in &[(1i8, "L"), (-1i8, "R")] {
+            let center_deg = if side > 0 { pair.abs_deg } else { -pair.abs_deg };
+            let rad = center_deg.to_radians();
+            let dir_x = left_x * rad.sin();
+            let dir_y = fwd_y * rad.cos();
+            let p_up = [mid_x + dir_x * r_up, center_y + dir_y * r_up, z_up];
+            let p_mid = [mid_x + dir_x * r_mid, center_y + dir_y * r_mid, z_mid];
+            let p_hem = [mid_x + dir_x * r_hem, center_y + dir_y * r_hem, z_hem];
+
+            let sec_name = format!("{}_{}", pair.base, suffix);
+            let suffixes = ["up", "mid", "hem"];
+            let positions = [p_up, p_mid, p_hem];
+            let mut joint_indices = [0usize; 3];
+            let mut bone_names = Vec::with_capacity(3);
+            let mut parent_node = pelvis_node;
+
+            for k in 0..3 {
+                let bname = format!("{}_{}", sec_name, suffixes[k]);
+                let local_t = if k == 0 {
+                    world_to_pelvis_local(positions[0])
+                } else {
+                    sub(
+                        world_to_pelvis_local(positions[k]),
+                        world_to_pelvis_local(positions[k - 1]),
+                    )
+                };
+                let node_idx = skel_mut.nodes.len() as u32;
+                skel_mut.nodes.push(BoneNode {
+                    name: bname.clone(),
+                    parent: Some(parent_node),
+                    translation: local_t,
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    scale: [1.0, 1.0, 1.0],
+                    matrix: None,
+                });
+                let r0 = [pw[0][0] as f32, pw[0][1] as f32, pw[0][2] as f32];
+                let r1 = [pw[1][0] as f32, pw[1][1] as f32, pw[1][2] as f32];
+                let r2 = [pw[2][0] as f32, pw[2][1] as f32, pw[2][2] as f32];
+                let wp = positions[k];
+                let inv_bind = [
+                    [r0[0], r0[1], r0[2], -dot(r0, wp)],
+                    [r1[0], r1[1], r1[2], -dot(r1, wp)],
+                    [r2[0], r2[1], r2[2], -dot(r2, wp)],
+                ];
+                let ji = skel_mut.joints.len();
+                skel_mut.joints.push(Joint {
+                    name: bname.clone(),
+                    node: node_idx,
+                    inverse_bind: inv_bind,
+                });
+                joint_indices[k] = ji;
+                bone_names.push(bname);
+                parent_node = node_idx;
+            }
+
+            built.push(BuiltChain {
+                name: sec_name.to_ascii_lowercase(),
+                side,
+                center_deg,
+                joint_indices,
+                positions,
+                bone_names,
+            });
+        }
+    }
+
+    if built.is_empty() {
+        return Vec::new();
+    }
+
+    // Reweight flaring skirt vertices smoothly from their existing body weights onto the new coat
+    // chains, strictly respecting L/R midline symmetry so zero L/R bleed is ever introduced.
+    let total_joints = skel_mut.joints.len();
+    let mut dense = vec![vec![0.0f32; total_joints]; nu];
+    for (ci, sw) in skel_mut.weights.iter().enumerate() {
+        let u = graph.corner_to_unique[ci];
+        for k in 0..4 {
+            let w = sw.weights[k];
+            let ji = sw.joints[k] as usize;
+            if w > 0.0 && ji < total_joints {
+                dense[u][ji] += w;
+            }
+        }
+    }
+    for row in &mut dense {
+        let s: f32 = row.iter().sum();
+        if s > 1e-12 {
+            for v in row.iter_mut() {
+                *v /= s;
+            }
+        }
+    }
+
+    let z_skirt_hi = built
+        .iter()
+        .map(|c| c.positions[0][2])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let z_skirt_lo = built
+        .iter()
+        .map(|c| c.positions[2][2])
+        .fold(f32::INFINITY, f32::min);
+    let z_span = (z_skirt_hi - z_skirt_lo).max(0.05);
+    let smoothstep = |x: f32| {
+        let t = x.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+
+    let mut skirt_mask = vec![false; nu];
+    for &u in &skirt_verts {
+        let p = graph.unique_pos[u];
+        let sdx = (p[0] - mid_x) * left_x_sign;
+        // Wide soft radial & vertical grading so coat-to-leg transitions stay well under 3x stretch
+        // in static bend poses while the free coat hem is 90%+ driven by `rendom scene cloth`.
+        let radial_t = smoothstep((d_leg_all[u] - leg_core_r) / (0.085 * height));
+        let vert_t = smoothstep((z_waist - p[2]) / (0.095 * height));
+        // Keep a soft pelvis bridge right along the midline so left/right coat chains never bleed across mid_x!
+        let mid_fade = smoothstep((sdx.abs() - midline_guard * 0.6) / (0.030 * height));
+        let cloth_alpha = (radial_t * vert_t * mid_fade).clamp(0.0, 0.95);
+        if cloth_alpha < 0.02 {
+            continue;
+        }
+        let az = vert_az_deg(p);
+        let mut cands: Vec<(usize, f32)> = built
+            .iter()
+            .enumerate()
+            .filter(|(_, ch)| {
+                if left_x_sign == 0.0 {
+                    true
+                } else if sdx > midline_guard {
+                    ch.side > 0
+                } else if sdx < -midline_guard {
+                    ch.side < 0
+                } else {
+                    true
+                }
+            })
+            .map(|(ci, ch)| (ci, ang_diff(az, ch.center_deg)))
+            .collect();
+        if cands.is_empty() {
+            continue;
+        }
+        cands.sort_by(|a, b| a.1.total_cmp(&b.1));
+        cands.truncate(2);
+
+        let mut coat_row = vec![0.0f32; total_joints];
+        let mut w_tot = 0.0f32;
+        for &(ci, dang) in &cands {
+            let cw = (-((dang / 48.0).powi(2))).exp();
+            let ch = &built[ci];
+            let frac = ((ch.positions[0][2] - p[2]) / z_span).clamp(0.0, 1.0);
+            // Piecewise linear along `_up (0.0) -> _mid (0.5) -> _hem (1.0)`
+            let (w0, w1, w2) = if frac <= 0.5 {
+                let f = frac * 2.0;
+                (1.0 - f, f, 0.0)
+            } else {
+                let f = (frac - 0.5) * 2.0;
+                (0.0, 1.0 - f, f)
+            };
+            coat_row[ch.joint_indices[0]] += cw * w0;
+            coat_row[ch.joint_indices[1]] += cw * w1;
+            coat_row[ch.joint_indices[2]] += cw * w2;
+            w_tot += cw;
+        }
+        if w_tot <= 1e-8 {
+            continue;
+        }
+        for v in &mut coat_row {
+            *v /= w_tot;
+        }
+        for bi in 0..total_joints {
+            dense[u][bi] = dense[u][bi] * (1.0 - cloth_alpha) + coat_row[bi] * cloth_alpha;
+        }
+        skirt_mask[u] = true;
+    }
+
+    // Smooth across the skirt + transition ring (respecting L/R midline & zero arm bleed).
+    let is_arm_all: Vec<bool> = skel_mut.joints.iter().map(|j| is_arm_bone(&j.name)).collect();
+    let skel_after = skel_mut.clone();
+    let sides_all: Vec<i8> = build_bone_segments(&skel_after, mesh)
+        .into_iter()
+        .map(|s| s.side)
+        .collect();
+    let strict_guard = (midline_guard * 0.5).min(0.004);
+    let mut smooth_mask = skirt_mask.clone();
+    for _ in 0..3 {
+        let prev = smooth_mask.clone();
+        for u in 0..nu {
+            if prev[u] {
+                for &(nb, _) in &graph.adj[u] {
+                    if cloth_mask[nb] {
+                        smooth_mask[nb] = true;
+                    }
+                }
+            }
+        }
+    }
+    laplacian_smooth_dense(
+        &mut dense,
+        graph,
+        &sides_all,
+        mid_x,
+        midline_guard,
+        left_x_sign,
+        14,
+        Some(&smooth_mask),
+    );
+
+    let write_back = |mesh: &mut Mesh, dense: &mut [Vec<f32>]| {
+        for u in 0..nu {
+            if cloth_mask[u] {
+                for bi in 0..total_joints {
+                    if is_arm_all[bi] {
+                        dense[u][bi] = 0.0;
+                    }
+                }
+            }
+            if left_x_sign != 0.0 {
+                let sdx = (graph.unique_pos[u][0] - mid_x) * left_x_sign;
+                if sdx > strict_guard {
+                    for bi in 0..total_joints {
+                        if sides_all[bi] < 0 {
+                            dense[u][bi] = 0.0;
+                        }
+                    }
+                } else if sdx < -strict_guard {
+                    for bi in 0..total_joints {
+                        if sides_all[bi] > 0 {
+                            dense[u][bi] = 0.0;
+                        }
+                    }
+                }
+            }
+            let s: f32 = dense[u].iter().sum();
+            if s > 1e-12 {
+                for v in &mut dense[u] {
+                    *v /= s;
+                }
+            } else {
+                dense[u][pelvis_ji] = 1.0;
+            }
+        }
+        let unique_skin: Vec<SkinWeight> = dense
+            .iter()
+            .map(|row| top_k_normalized(row, 4, 1e-4))
+            .collect();
+        for (u, sw) in unique_skin.iter().enumerate() {
+            dense[u].fill(0.0);
+            for k in 0..4 {
+                let w = sw.weights[k];
+                let ji = sw.joints[k] as usize;
+                if w > 0.0 && ji < total_joints {
+                    dense[u][ji] = w;
+                }
+            }
+        }
+        if let Some(sk) = &mut mesh.skeleton {
+            sk.weights = (0..mesh.corners.len())
+                .map(|ci| unique_skin[graph.corner_to_unique[ci]])
+                .collect();
+        }
+    };
+    write_back(mesh, &mut dense);
+
+    // Targeted edge-stretch relaxation along the coat-to-leg border so bend stretch stays < 3x.
+    for round in 0..40 {
+        let (max_s, bad_edges) = stretched_edges_in_bends(mesh, BendPreset::Auto, 2.45);
+        if max_s <= 2.80 || bad_edges.is_empty() {
+            break;
+        }
+        let mut accum = vec![vec![0.0f32; total_joints]; nu];
+        let mut w_tot = vec![0.0f32; nu];
+        for (ca, cb, stretch) in bad_edges {
+            let ua = graph.corner_to_unique[ca];
+            let ub = graph.corner_to_unique[cb];
+            if ua == ub {
+                continue;
+            }
+            let mut sum_ab: Vec<(usize, f32)> = (0..total_joints)
+                .filter_map(|bi| {
+                    let s = dense[ua][bi] + dense[ub][bi];
+                    (s > 1e-5).then_some((bi, s))
+                })
+                .collect();
+            sum_ab.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+            sum_ab.truncate(4);
+            let mut target = vec![0.0f32; total_joints];
+            let mut t_sum = 0.0f32;
+            for &(bi, s) in &sum_ab {
+                target[bi] = 0.5 * s;
+                t_sum += target[bi];
+            }
+            if t_sum > 1e-6 {
+                for v in &mut target {
+                    *v /= t_sum;
+                }
+            }
+            let strength = ((stretch - 2.0) * 0.7).clamp(0.45, 2.0);
+            for bi in 0..total_joints {
+                accum[ua][bi] += target[bi] * strength;
+                accum[ub][bi] += target[bi] * strength;
+            }
+            w_tot[ua] += strength;
+            w_tot[ub] += strength;
+        }
+        let alpha = if round < 20 { 0.55f32 } else { 0.72f32 };
+        for u in 0..nu {
+            if w_tot[u] > 1e-6 {
+                for bi in 0..total_joints {
+                    dense[u][bi] = dense[u][bi] * (1.0 - alpha) + (accum[u][bi] / w_tot[u]) * alpha;
+                }
+            }
+        }
+        write_back(mesh, &mut dense);
+    }
+
+    built
+        .into_iter()
+        .map(|c| CoatClothChain {
+            name: c.name,
+            bones: c.bone_names,
+        })
+        .collect()
+}
+
+/// Symmetrically relaxes wind-blown or asymmetrically flared hanging coats, capes, or skirts
+/// into a natural gravity-draped heavy-wool silhouette around the hips, seat, and thighs.
+/// Keeps detached arms untouched, preserves fabric arc length by swinging lifted flaps downward,
+/// smooths displaced vertices with zero-shrinkage Taubin passes, and recomputes smooth normals.
+fn drape_hanging_cloth(
+    mesh: &mut Mesh,
+    skel: &Skeleton,
+    arms: &[ArmChainInfo],
+    b_segs: &[(Vec3, Vec3)],
+    mid_x: f32,
+    left_x_sign: f32,
+    active_cut_z: f32,
+) -> usize {
+    let graph = WeldedGraph::build(mesh);
+    let nu = graph.unique_pos.len();
+    if nu == 0 {
+        return 0;
+    }
+    let span = mesh.size();
+    let height = span[2].max(1e-4);
+    let worlds = rest_world_matrices(skel);
+    let pelv_pos = pelvis_anchor_pos(skel, mesh);
+
+    // Find knee/chest heights and spine/leg Y centerline.
+    let mut chest_pos = [pelv_pos[0], pelv_pos[1], pelv_pos[2] + 0.24 * height];
+    let mut knee_z = pelv_pos[2] - 0.22 * height;
+    let mut knee_y = pelv_pos[1];
+    let mut knee_cnt = 0usize;
+    for j in &skel.joints {
+        let p = [
+            worlds[j.node as usize][3][0] as f32,
+            worlds[j.node as usize][3][1] as f32,
+            worlds[j.node as usize][3][2] as f32,
+        ];
+        let nl = j.name.to_ascii_lowercase();
+        if nl.contains("chest") {
+            chest_pos = p;
+        } else if is_shin_bone(&j.name) {
+            if knee_cnt == 0 {
+                knee_z = p[2];
+                knee_y = p[1];
+            } else {
+                knee_z = 0.5 * (knee_z + p[2]);
+                knee_y = 0.5 * (knee_y + p[1]);
+            }
+            knee_cnt += 1;
+        }
+    }
+
+    let fwd_y: f32 = if left_x_sign < 0.0 { 1.0 } else { -1.0 };
+    let all_arm_segs: Vec<(Vec3, Vec3)> = arms.iter().flat_map(|a| a.segments.iter().copied()).collect();
+    let global_armpit_z = active_cut_z.min(
+        arms.iter()
+            .map(|a| a.armpit_z)
+            .fold(f32::INFINITY, f32::min),
+    );
+
+    // Identify body/coat surface vertices (excluding detached arms below armpit).
+    let mut seeds = Vec::new();
+    if let Some(pv) = nearest_unique_vertex(&graph, pelv_pos) {
+        seeds.push(pv);
+    }
+    for (u, &p) in graph.unique_pos.iter().enumerate() {
+        if p[2] < global_armpit_z - 0.02 * height {
+            let db = min_dist_to_segs(p, b_segs);
+            let da = min_dist_to_segs(p, &all_arm_segs);
+            if db < height * 0.08 && db < da * 0.75 {
+                seeds.push(u);
+            }
+        }
+    }
+    let body_below = bfs_below_z(&graph, &seeds, global_armpit_z);
+
+    // Drape band: from just below the knee hem up to mid-upper-back (catches back cape sails
+    // starting below the shoulder blades while leaving shoulders, collar, and boots untouched).
+    let z_hem_lo = knee_z - 0.06 * height;
+    let z_top_hi = (chest_pos[2] + 0.08 * height).min(global_armpit_z - 0.005 * height);
+    if z_top_hi <= z_hem_lo + 0.05 * height {
+        return 0;
+    }
+
+    let center_y_at = |z: f32| -> f32 {
+        if z >= pelv_pos[2] {
+            let t = ((z - pelv_pos[2]) / (chest_pos[2] - pelv_pos[2]).max(0.05)).clamp(0.0, 1.0);
+            pelv_pos[1] + t * (chest_pos[1] - pelv_pos[1])
+        } else {
+            let t = ((pelv_pos[2] - z) / (pelv_pos[2] - knee_z).max(0.05)).clamp(0.0, 1.0);
+            pelv_pos[1] + t * (knee_y - pelv_pos[1])
+        }
+    };
+
+    let smoothstep = |x: f32| {
+        let t = x.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+
+    let mut pos = graph.unique_pos.clone();
+    let mut moved = vec![false; nu];
+    let mut draped_count = 0usize;
+
+    for u in 0..nu {
+        if !body_below[u] {
+            continue;
+        }
+        let p = pos[u];
+        if p[2] < z_hem_lo || p[2] > z_top_hi {
+            continue;
+        }
+        let cy = center_y_at(p[2]);
+        let dx = p[0] - mid_x;
+        let dy = (p[1] - cy) * fwd_y; // + = front, - = back
+
+        // Smooth top fade so upper torso transitions invisibly into the draped coat.
+        let top_fade = smoothstep((z_top_hi - p[2]) / (0.09 * height));
+        // Normalized vertical progress from waist (0) to hem (1).
+        let hem_t = ((pelv_pos[2] - p[2]) / (pelv_pos[2] - z_hem_lo).max(0.05)).clamp(0.0, 1.0);
+        let back_t = smoothstep(-dy / (0.05 * height)); // 1 on back, 0 on front
+
+        // Symmetric heavy-wool coat envelope (tailored at waist, gentle natural drape at hem).
+        let rx = (0.098 + 0.018 * hem_t) * height;
+        let ry_front = (0.084 + 0.022 * hem_t) * height;
+        let ry_back = (0.082 + 0.030 * hem_t) * height;
+        let ry = if dy >= 0.0 { ry_front } else { ry_back };
+
+        let e = ((dx / rx).powi(2) + (dy / ry).powi(2)).sqrt();
+        if e <= 1.0 {
+            continue;
+        }
+        // Soft fold-preserving relaxation back onto the symmetric heavy-wool silhouette.
+        let e_target = 1.0 + 0.06 * (e - 1.0).tanh();
+        let e_new = e + top_fade * (e_target - e);
+        let scale_xy = e_new / e;
+        let new_dx = dx * scale_xy;
+        let new_dy = dy * scale_xy;
+        let dr = ((dx - new_dx).powi(2) + (dy - new_dy).powi(2)).sqrt();
+        // Swing wind-lifted back flaps smoothly downward to preserve vertical fabric arc length.
+        let drop_z = -0.28 * dr * top_fade * (0.35 + 0.65 * back_t) * (1.0 - 0.55 * hem_t);
+
+        pos[u] = [
+            mid_x + new_dx,
+            cy + new_dy * fwd_y,
+            (p[2] + drop_z).max(z_hem_lo),
+        ];
+        moved[u] = true;
+        draped_count += 1;
+    }
+
+    if draped_count == 0 {
+        return 0;
+    }
+
+    // Expand smooth mask by 2 rings for crease-free transition, then run zero-shrinkage Taubin smoothing.
+    let mut smooth_mask = moved.clone();
+    for _ in 0..2 {
+        let prev = smooth_mask.clone();
+        for u in 0..nu {
+            if prev[u] {
+                for &(nb, _) in &graph.adj[u] {
+                    if body_below[nb] && pos[nb][2] < z_top_hi {
+                        smooth_mask[nb] = true;
+                    }
+                }
+            }
+        }
+    }
+    for _ in 0..5 {
+        for &coeff in &[0.45f32, -0.47f32] {
+            let snap = pos.clone();
+            for u in 0..nu {
+                if !smooth_mask[u] || graph.adj[u].is_empty() {
+                    continue;
+                }
+                let mut avg = [0.0f32; 3];
+                for &(nb, _) in &graph.adj[u] {
+                    avg[0] += snap[nb][0];
+                    avg[1] += snap[nb][1];
+                    avg[2] += snap[nb][2];
+                }
+                let inv = 1.0 / graph.adj[u].len() as f32;
+                let w = if moved[u] { coeff } else { coeff * 0.45 };
+                for k in 0..3 {
+                    pos[u][k] = snap[u][k] + w * (avg[k] * inv - snap[u][k]);
+                }
+            }
+        }
+    }
+
+    // Write draped positions back to corners and recompute smooth normals on affected vertices.
+    for (ci, c) in mesh.corners.iter_mut().enumerate() {
+        let u = graph.corner_to_unique[ci];
+        if smooth_mask[u] {
+            c.place = pos[u];
+        }
+    }
+    let mut n_acc = vec![[0.0f32; 3]; nu];
+    for tri in &mesh.triangles {
+        let us = tri.map(|ci| graph.corner_to_unique[ci as usize]);
+        if !smooth_mask[us[0]] && !smooth_mask[us[1]] && !smooth_mask[us[2]] {
+            continue;
+        }
+        let pa = pos[us[0]];
+        let pb = pos[us[1]];
+        let pc = pos[us[2]];
+        let fnrm = cross(sub(pb, pa), sub(pc, pa));
+        for &u in &us {
+            n_acc[u][0] += fnrm[0];
+            n_acc[u][1] += fnrm[1];
+            n_acc[u][2] += fnrm[2];
+        }
+    }
+    for (ci, c) in mesh.corners.iter_mut().enumerate() {
+        let u = graph.corner_to_unique[ci];
+        if smooth_mask[u] {
+            let n = n_acc[u];
+            let l = dot(n, n).sqrt();
+            if l > 1e-9 {
+                c.normal = scale(n, 1.0 / l);
+            }
+        }
+    }
+    if let Some(sk) = &mut mesh.skeleton {
+        sk.rest_places = mesh.corners.iter().map(|c| c.place).collect();
+        sk.rest_normals = mesh.corners.iter().map(|c| c.normal).collect();
+    }
+    if !mesh.corners.is_empty() {
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for c in &mesh.corners {
+            for k in 0..3 {
+                lo[k] = lo[k].min(c.place[k]);
+                hi[k] = hi[k].max(c.place[k]);
+            }
+        }
+        mesh.bounds = [lo, hi];
+    }
+    draped_count
 }
 
 /// Remove corners no longer referenced by any triangle and keep skeleton rest arrays + patterns synced.

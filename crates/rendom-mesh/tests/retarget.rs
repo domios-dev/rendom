@@ -1785,3 +1785,324 @@ fn real_rigs_retarget_bench_when_env_set() {
     }
     assert!(failures.is_empty(), "{failures:?}");
 }
+
+#[test]
+fn opposite_facing_and_centered_origin_target_retargets_and_verdict_refuses_bad_clips() {
+    use rendom_mesh::audit_clip_motion;
+
+    // Build a simple canonical source biped facing -Y (left = +X, right = -X) with feet at Z = 0.
+    let make_biped = |facing_plus_y: bool, z_offset: f32, with_root: bool| -> Skeleton {
+        let sx = if facing_plus_y { -1.0_f32 } else { 1.0_f32 };
+        let sy = if facing_plus_y { 1.0_f32 } else { -1.0_f32 };
+        let mut nodes = Vec::new();
+        let pelvis_parent = if with_root {
+            nodes.push(node("root", None, [0.0, 0.0, z_offset], UPRIGHT));
+            Some(0u32)
+        } else {
+            None
+        };
+        let p_idx = nodes.len() as u32;
+        let pelvis_t = if with_root {
+            [0.0, 0.0, 0.90]
+        } else {
+            [0.0, 0.0, 0.90 + z_offset]
+        };
+        nodes.push(node("pelvis", pelvis_parent, pelvis_t, UPRIGHT));
+        let sp = nodes.len() as u32;
+        nodes.push(node("spine_mid", Some(p_idx), [0.0, 0.0, 0.22], UPRIGHT));
+        let ch = nodes.len() as u32;
+        nodes.push(node("chest", Some(sp), [0.0, 0.0, 0.22], UPRIGHT));
+        nodes.push(node("neck", Some(ch), [0.0, 0.0, 0.14], UPRIGHT));
+        let nk = nodes.len() as u32 - 1;
+        nodes.push(node("head", Some(nk), [0.0, 0.0, 0.10], UPRIGHT));
+
+        let mut foot_joints = Vec::new();
+        for (side, sign) in [("L", 1.0_f32), ("R", -1.0_f32)] {
+            let th = nodes.len() as u32;
+            nodes.push(node(&format!("thigh_{side}"), Some(p_idx), [sx * sign * 0.10, 0.0, -0.04], UPRIGHT));
+            let sh = nodes.len() as u32;
+            nodes.push(node(&format!("shin_{side}"), Some(th), [0.0, 0.0, -0.40], UPRIGHT));
+            let ft = nodes.len() as u32;
+            nodes.push(node(&format!("foot_{side}"), Some(sh), [0.0, 0.0, -0.40], UPRIGHT));
+            let to = nodes.len() as u32;
+            nodes.push(node(&format!("toe_{side}"), Some(ft), [0.0, sy * 0.12, -0.05], UPRIGHT));
+            foot_joints.push((ft, to, sx * sign * 0.10));
+        }
+
+        let mut skel = build_skeleton_from_nodes(nodes, vec![]);
+        for (ft, to, x) in foot_joints {
+            for &(j, dy) in &[(ft as u16, -0.04 * sy), (ft as u16, 0.04 * sy), (to as u16, 0.14 * sy)] {
+                skel.rest_places.push([x, dy, z_offset]);
+                skel.rest_normals.push([0.0, 0.0, -1.0]);
+                skel.weights.push(rendom_mesh::SkinWeight {
+                    joints: [j, 0, 0, 0],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                });
+            }
+        }
+        skel
+    };
+
+    // 1. Source walks forward along -Y with grounded stance and straight knees.
+    let mut src = make_biped(false, 0.0, true);
+    let p_node = node_index(&src, "pelvis") as u32;
+    let times: Vec<f32> = (0..=24).map(|i| i as f32 / 24.0).collect();
+    let p_trans: Vec<Vec3> = times.iter().map(|&t| [0.0, -0.40 * t, 0.90]).collect();
+    src.clips.push(Clip {
+        name: "walk".into(),
+        duration: 1.0,
+        channels: vec![Channel {
+            node: p_node,
+            interpolation: Interpolation::Linear,
+            times: times.clone(),
+            values: Track::Translation(p_trans),
+        }],
+    });
+
+    // 2. Opposite-facing target (+Y forward, no root bone, centered origin with feet at Z = -0.88).
+    let tgt = make_biped(true, -0.88, false);
+    let map = RetargetMap::build(&src, &tgt, None).unwrap();
+    assert!(
+        (map.facing_yaw_deg.abs() - 180.0).abs() < 2.0,
+        "expected ~180 deg facing yaw alignment, got {}",
+        map.facing_yaw_deg
+    );
+    assert!(
+        (map.target_hip_height - 0.90).abs() < 0.02,
+        "expected target hip height ~0.90 m (not 0.02 m from origin!), got {}",
+        map.target_hip_height
+    );
+    assert!(
+        (map.hip_height_ratio - 1.0).abs() < 0.03,
+        "expected hip height ratio ~1.0, got {}",
+        map.hip_height_ratio
+    );
+
+    let session = RetargetSession::new(src.clone(), tgt.clone(), &map, 0).unwrap();
+    let metrics = session.measure(&map, 24.0);
+    let verdict = session.judge(&metrics, 24.0);
+    assert!(verdict.accepted, "opposite-facing target should pass cleanly: {verdict:?}");
+    // Verify target walked FORWARD in its own +Y facing direction!
+    let w0 = session.node_worlds_at(0.0, false);
+    let w1 = session.node_worlds_at(1.0, false);
+    let tp = node_index(&tgt, "pelvis");
+    let dy = pos(&w1[tp])[1] - pos(&w0[tp])[1];
+    assert!(dy > 0.25, "opposite-facing target must walk forward (+Y), got dy={dy:.3}");
+
+    // 3. Self-judging refusal: floating + permanently crouched walk MUST be refused!
+    let mut bad = make_biped(false, 0.0, false);
+    let bp = node_index(&bad, "pelvis") as u32;
+    let b_tl = node_index(&bad, "thigh_L") as u32;
+    let b_sl = node_index(&bad, "shin_L") as u32;
+    let b_tr = node_index(&bad, "thigh_R") as u32;
+    let b_sr = node_index(&bad, "shin_R") as u32;
+    // Lift pelvis +0.18 m off ground AND bend both knees permanently by 45 deg while translating 0.6 m.
+    let q_thigh = turn_around([1.0, 0.0, 0.0], 22.5_f32.to_radians());
+    let q_shin = turn_around([1.0, 0.0, 0.0], -45.0_f32.to_radians());
+    bad.clips.push(Clip {
+        name: "bad_walk".into(),
+        duration: 1.0,
+        channels: vec![
+            Channel {
+                node: bp,
+                interpolation: Interpolation::Linear,
+                times: times.clone(),
+                values: Track::Translation(times.iter().map(|&t| [0.0, -0.60 * t, 1.08]).collect()),
+            },
+            Channel { node: b_tl, interpolation: Interpolation::Linear, times: vec![0.0, 1.0], values: Track::Rotation(vec![q_thigh; 2]) },
+            Channel { node: b_sl, interpolation: Interpolation::Linear, times: vec![0.0, 1.0], values: Track::Rotation(vec![q_shin; 2]) },
+            Channel { node: b_tr, interpolation: Interpolation::Linear, times: vec![0.0, 1.0], values: Track::Rotation(vec![q_thigh; 2]) },
+            Channel { node: b_sr, interpolation: Interpolation::Linear, times: vec![0.0, 1.0], values: Track::Rotation(vec![q_shin; 2]) },
+        ],
+    });
+    let bad_verdict = audit_clip_motion(&bad, 0, 24.0, None);
+    assert!(!bad_verdict.accepted, "floating crouched walk must be refused: {bad_verdict:?}");
+    assert!(
+        bad_verdict.issues.iter().any(|i| i.kind == "floating"),
+        "must catch floating: {:?}",
+        bad_verdict.issues
+    );
+    assert!(
+        bad_verdict.issues.iter().any(|i| i.kind == "crouching_knees"),
+        "must catch crouching knees: {:?}",
+        bad_verdict.issues
+    );
+}
+
+#[test]
+fn hand_palm_frame_alignment_and_relax_hands_curl_unmapped_fingers() {
+    // Source: T-pose arm (+X left, -X right) without finger bones, lowered to sides in clip.
+    let src_nodes = vec![
+        node("pelvis", None, [0.0, 0.0, 0.90], UPRIGHT),
+        node("chest", Some(0), [0.0, 0.0, 0.45], UPRIGHT),
+        node("upper_arm_L", Some(1), [0.18, 0.0, 0.0], UPRIGHT),
+        node("forearm_L", Some(2), [0.28, 0.0, 0.0], UPRIGHT),
+        node("hand_L", Some(3), [0.24, 0.0, 0.0], UPRIGHT),
+        node("upper_arm_R", Some(1), [-0.18, 0.0, 0.0], UPRIGHT),
+        node("forearm_R", Some(5), [-0.28, 0.0, 0.0], UPRIGHT),
+        node("hand_R", Some(6), [-0.24, 0.0, 0.0], UPRIGHT),
+    ];
+    // Lower left arm 85 deg downward around Y (facing -Y -> left = +X, arm drops toward -Z with palm inward -X).
+    let q_drop_l = turn_around([0.0, 1.0, 0.0], 85.0_f32.to_radians());
+    let src = build_skeleton_from_nodes(
+        src_nodes,
+        vec![Clip {
+            name: "walk".into(),
+            duration: 0.5,
+            channels: vec![Channel {
+                node: 2,
+                interpolation: Interpolation::Linear,
+                times: vec![0.0, 0.5],
+                values: Track::Rotation(vec![q_drop_l, q_drop_l]),
+            }],
+        }],
+    );
+
+    // Target: hanging arms (-Z) with a supinated (palm-forward) twisted left hand AND finger bones!
+    let tgt_nodes = vec![
+        node("pelvis", None, [0.0, 0.0, 0.90], UPRIGHT),
+        node("chest", Some(0), [0.0, 0.0, 0.45], UPRIGHT),
+        node("upper_arm_L", Some(1), [0.18, 0.0, 0.0], UPRIGHT),
+        node("forearm_L", Some(2), [0.0, 0.0, -0.28], UPRIGHT),
+        node("hand_L", Some(3), [0.0, 0.0, -0.24], UPRIGHT),
+        // Supinated rest pose: index is +X (outward), pinky is -X (inward) -> palm faces forward (-Y) instead of inward (-X).
+        node("index_01_L", Some(4), [0.025, 0.0, -0.09], UPRIGHT),
+        node("index_02_L", Some(5), [0.0, 0.0, -0.03], UPRIGHT),
+        node("middle_01_L", Some(4), [0.0, 0.0, -0.095], UPRIGHT),
+        node("middle_02_L", Some(7), [0.0, 0.0, -0.032], UPRIGHT),
+        node("pinky_01_L", Some(4), [-0.025, 0.0, -0.085], UPRIGHT),
+        node("pinky_02_L", Some(9), [0.0, 0.0, -0.025], UPRIGHT),
+        node("upper_arm_R", Some(1), [-0.18, 0.0, 0.0], UPRIGHT),
+        node("forearm_R", Some(11), [0.0, 0.0, -0.28], UPRIGHT),
+        node("hand_R", Some(12), [0.0, 0.0, -0.24], UPRIGHT),
+    ];
+    let tgt = build_skeleton_from_nodes(tgt_nodes, vec![]);
+
+    let mut map = RetargetMap::build(&src, &tgt, None).unwrap();
+    // 1. Default: unmapped fingers stay strictly at bind; palm aligns inward toward thigh!
+    let sess_flat = RetargetSession::new(src.clone(), tgt.clone(), &map, 0).unwrap();
+    let w_flat = sess_flat.node_worlds_at(0.25, false);
+    let p_idx = pos(&w_flat[5]);
+    let p_pnk = pos(&w_flat[9]);
+    let rad = sub(p_idx, p_pnk);
+    // Facing -Y: index should be ahead of pinky (`rad.y < 0`) -> palm faces inward toward thigh (-X)!
+    assert!(
+        rad[1] < -0.02,
+        "palm-frame alignment should orient index forward (-Y) so palm faces thigh, got index-pinky={rad:?}"
+    );
+
+    // 2. With `relax_hands: true`: unmapped fingers curl cleanly inward toward the palm!
+    map.ik.relax_hands = true;
+    let sess_relax = RetargetSession::new(src, tgt, &map, 0).unwrap();
+    let w_relax = sess_relax.node_worlds_at(0.25, false);
+    let tip_flat = pos(&w_flat[8]);
+    let tip_relax = pos(&w_relax[8]);
+    assert!(
+        dist(tip_flat, tip_relax) > 0.008,
+        "relax_hands should curl middle_02_L noticeably inward (delta={:.4} m)",
+        dist(tip_flat, tip_relax)
+    );
+}
+
+#[test]
+fn trunk_roll_verdict_refuses_sideways_lean_and_standing_feet_never_hook_above_30_deg() {
+    use rendom_mesh::audit_clip_motion;
+    // 1. Standalone `retarget check` (`audit_clip_motion`) MUST refuse a walk whose pelvis->neck
+    //    trunk leans sideways by 8 deg toward the end!
+    let mut leaning = build_skeleton_from_nodes(
+        vec![
+            node("pelvis", None, [0.0, 0.0, 0.90], UPRIGHT),
+            node("spine_lower", Some(0), [0.0, 0.0, 0.25], UPRIGHT),
+            node("neck", Some(1), [0.0, 0.0, 0.35], UPRIGHT),
+            node("thigh_L", Some(0), [0.10, 0.0, 0.0], UPRIGHT),
+            node("shin_L", Some(3), [0.0, 0.0, -0.45], UPRIGHT),
+            node("foot_L", Some(4), [0.0, 0.0, -0.40], UPRIGHT),
+            node("toe_L", Some(5), [0.0, -0.14, -0.05], UPRIGHT),
+            node("thigh_R", Some(0), [-0.10, 0.0, 0.0], UPRIGHT),
+            node("shin_R", Some(7), [0.0, 0.0, -0.45], UPRIGHT),
+            node("foot_R", Some(8), [0.0, 0.0, -0.40], UPRIGHT),
+            node("toe_R", Some(9), [0.0, -0.14, -0.05], UPRIGHT),
+        ],
+        vec![],
+    );
+    let times: Vec<f32> = (0..=24).map(|i| i as f32 / 24.0).collect();
+    // Roll spine_lower from 0 deg to 8 deg sideways around forward (-Y) axis.
+    let rolls: Vec<Turn> = times
+        .iter()
+        .map(|&t| turn_around([0.0, -1.0, 0.0], (8.0 * t).to_radians()))
+        .collect();
+    leaning.clips.push(Clip {
+        name: "lean_walk".into(),
+        duration: 1.0,
+        channels: vec![Channel {
+            node: 1,
+            interpolation: Interpolation::Linear,
+            times: times.clone(),
+            values: Track::Rotation(rolls),
+        }],
+    });
+    let verdict = audit_clip_motion(&leaning, 0, 24.0, None);
+    assert!(
+        !verdict.accepted && verdict.issues.iter().any(|i| i.kind == "trunk_lean"),
+        "retarget check must refuse trunk sideways lean > 2 deg: {verdict:?}"
+    );
+    assert!(
+        verdict.max_trunk_roll_error_deg.unwrap_or(0.0) > 2.5,
+        "expected trunk roll drift > 2.5 deg, got {:?}",
+        verdict.max_trunk_roll_error_deg
+    );
+
+    // 2. High-ankle standing target (foot->toe at -52 deg) retargeted from low-ankle source
+    //    (foot->toe at -10 deg) MUST calibrate foot_pitch cleanly so flat stance stays flat
+    //    (never pitching the shoe +42 deg up like a hook even without plants!).
+    let mut src = build_skeleton_from_nodes(
+        vec![
+            node("pelvis", None, [0.0, 0.0, 0.90], UPRIGHT),
+            node("spine_lower", Some(0), [0.0, 0.0, 0.25], UPRIGHT),
+            node("neck", Some(1), [0.0, 0.0, 0.35], UPRIGHT),
+            node("thigh_L", Some(0), [0.10, 0.0, 0.0], UPRIGHT),
+            node("shin_L", Some(3), [0.0, 0.0, -0.45], UPRIGHT),
+            node("foot_L", Some(4), [0.0, 0.0, -0.42], UPRIGHT),
+            node("toe_L", Some(5), [0.0, -0.14, -0.025], UPRIGHT),
+            node("thigh_R", Some(0), [-0.10, 0.0, 0.0], UPRIGHT),
+            node("shin_R", Some(7), [0.0, 0.0, -0.45], UPRIGHT),
+            node("foot_R", Some(8), [0.0, 0.0, -0.42], UPRIGHT),
+            node("toe_R", Some(9), [0.0, -0.14, -0.025], UPRIGHT),
+        ],
+        vec![],
+    );
+    src.clips.push(Clip {
+        name: "stand".into(),
+        duration: 0.5,
+        channels: vec![Channel {
+            node: 0,
+            interpolation: Interpolation::Linear,
+            times: vec![0.0, 0.5],
+            values: Track::Translation(vec![[0.0, 0.0, 0.90], [0.0, 0.0, 0.90]]),
+        }],
+    });
+    let tgt = build_skeleton_from_nodes(
+        vec![
+            node("pelvis", None, [0.0, 0.0, 0.90], UPRIGHT),
+            node("spine_lower", Some(0), [0.0, 0.0, 0.25], UPRIGHT),
+            node("neck", Some(1), [0.0, 0.0, 0.35], UPRIGHT),
+            node("thigh_L", Some(0), [0.10, 0.0, 0.0], UPRIGHT),
+            node("shin_L", Some(3), [0.0, 0.0, -0.40], UPRIGHT),
+            node("foot_L", Some(4), [0.0, 0.0, -0.38], UPRIGHT),
+            node("toe_L", Some(5), [0.0, -0.09, -0.115], UPRIGHT),
+            node("thigh_R", Some(0), [-0.10, 0.0, 0.0], UPRIGHT),
+            node("shin_R", Some(7), [0.0, 0.0, -0.40], UPRIGHT),
+            node("foot_R", Some(8), [0.0, 0.0, -0.38], UPRIGHT),
+            node("toe_R", Some(9), [0.0, -0.09, -0.115], UPRIGHT),
+        ],
+        vec![],
+    );
+    let map = RetargetMap::build(&src, &tgt, None).unwrap();
+    let sess = RetargetSession::new(src, tgt, &map, 0).unwrap();
+    let m = sess.measure(&map, 24.0);
+    let pitch = m.left_leg.unwrap().foot_pitch_degrees;
+    assert!(
+        pitch < -35.0,
+        "high-ankle standing target must auto-calibrate negative foot_pitch to cancel rest offset, got {pitch:.2} deg"
+    );
+}

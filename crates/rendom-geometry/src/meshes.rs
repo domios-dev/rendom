@@ -945,9 +945,10 @@ impl Meshes {
         Some(bytemuck::cast_slice(&all).to_vec())
     }
 
-    /// Raster draw info `(first_triangle, triangle_count, first_corner)` for `row` at `tick`,
-    /// or `None` if `row` is not a mesh.
-    pub fn draw_for_row(&self, row: u32, tick: Tick) -> Option<(u32, u32, u32)> {
+    /// Raster draw info `(first_triangle, solid_count, triangle_count, first_corner)` for `row` at `tick`,
+    /// or `None` if `row` is not a mesh. Triangles `0..solid_count` are opaque; `solid_count..triangle_count`
+    /// are `alphaMode: MASK` cut-outs.
+    pub fn draw_for_row(&self, row: u32, tick: Tick) -> Option<(u32, u32, u32, u32)> {
         let entry = *self.of_cpu.get(row as usize)?;
         if entry == 0 {
             return None;
@@ -956,10 +957,10 @@ impl Meshes {
         if let Some((_, forms)) = self.changing.iter().find(|(n, _)| *n == idx) {
             let before = forms.partition_point(|(from, ..)| *from <= tick);
             let (_, rest, count) = forms[before.saturating_sub(1)];
-            return Some((rest.first_triangle, count, rest.first_corner));
+            return Some((rest.first_triangle, rest.solid, count, rest.first_corner));
         }
         let rest = self.last[idx];
-        Some((rest.first_triangle, self.last_counts[idx], rest.first_corner))
+        Some((rest.first_triangle, rest.solid, self.last_counts[idx], rest.first_corner))
     }
 
     /// GPU-resident static Cluster-LOD buffers, if any heavy static mesh has a meshlet hierarchy.
