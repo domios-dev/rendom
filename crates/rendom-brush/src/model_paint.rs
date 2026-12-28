@@ -213,44 +213,56 @@ pub struct ModelSurface {
     pub part_centres: Vec<(String, [f32; 3])>,
 }
 
-const EMPTY_FACE: u32 = u32::MAX;
+pub(crate) const EMPTY_FACE: u32 = u32::MAX;
 
 impl ModelSurface {
     /// Loads a static `.glb`, ensures valid unique UVs (unwrapping automatically if needed),
     /// and computes per-texel normals, curvature, ambient cavity, overhangs, rain runs, and form flow!
     pub fn analyze(mesh_in: &Mesh, atlas_size: u32, seed: u64) -> Result<Self, Error> {
         let size = atlas_size.clamp(256, 4096);
-        let audit = rendom_model::check(mesh_in, size);
-        let mesh = if audit.uv_faces != audit.triangles
-            || (audit.uv_overlap_pairs != 0 && mesh_in.pictures.is_empty())
-            || audit.uv_outside_faces != 0
-        {
-            let tmp_dir = tempfile::tempdir().map_err(|e| {
-                Error::new(
-                    Failure::Engine,
-                    "brush.unwrap_tmp",
-                    format!("tempdir failed: {e}"),
-                    "check temp folder permissions",
-                )
-            })?;
-            let mut bare = mesh_in.clone();
-            bare.pictures.clear();
-            for m in &mut bare.materials {
-                m.colour_picture = None;
-                m.rough_picture = None;
-                m.normal_picture = None;
-                m.occlusion_picture = None;
-                m.glow_picture = None;
-            }
-            let (unwrapped, _) = rendom_model::unwrap(
-                &bare,
-                size,
-                (size / 128).clamp(4, 16),
-                &tmp_dir.path().join("uv.png"),
-            )?;
-            unwrapped
-        } else {
+        let uvs_already_valid = !mesh_in.pictures.is_empty()
+            && !mesh_in.corners.is_empty()
+            && mesh_in.corners.iter().all(|c| {
+                c.uv[0].is_finite()
+                    && c.uv[1].is_finite()
+                    && (-0.02..=1.02).contains(&c.uv[0])
+                    && (-0.02..=1.02).contains(&c.uv[1])
+            });
+        let mesh = if uvs_already_valid {
             mesh_in.clone()
+        } else {
+            let audit = rendom_model::check(mesh_in, size);
+            if audit.uv_faces != audit.triangles
+                || (audit.uv_overlap_pairs != 0 && mesh_in.pictures.is_empty())
+                || audit.uv_outside_faces != 0
+            {
+                let tmp_dir = tempfile::tempdir().map_err(|e| {
+                    Error::new(
+                        Failure::Engine,
+                        "brush.unwrap_tmp",
+                        format!("tempdir failed: {e}"),
+                        "check temp folder permissions",
+                    )
+                })?;
+                let mut bare = mesh_in.clone();
+                bare.pictures.clear();
+                for m in &mut bare.materials {
+                    m.colour_picture = None;
+                    m.rough_picture = None;
+                    m.normal_picture = None;
+                    m.occlusion_picture = None;
+                    m.glow_picture = None;
+                }
+                let (unwrapped, _) = rendom_model::unwrap(
+                    &bare,
+                    size,
+                    (size / 128).clamp(4, 16),
+                    &tmp_dir.path().join("uv.png"),
+                )?;
+                unwrapped
+            } else {
+                mesh_in.clone()
+            }
         };
 
         let [b_min, b_max] = mesh.bounds;
@@ -448,8 +460,12 @@ impl ModelSurface {
                         normalize([nx, ny, nz])
                     });
 
-                    // Fast 6-ray hemisphere cavity + 2-ray upward overhang check (skip raycast on odd pixels? No, 6 rays is super fast!).
-                    let (cav, ledge) = probe_cavity_and_ledge(&trimesh, p, n, ao_radius, ledge_radius);
+                    // Fast hemisphere cavity + overhang check (subsampled 2x2 on heavy meshes > 15k tris).
+                    let (cav, ledge) = if mesh.triangles.len() > 15_000 && ((x & 1) != 0 || (y & 1) != 0) {
+                        ((-curv).max(0.0) * 0.55, 0.0)
+                    } else {
+                        probe_cavity_and_ledge(&trimesh, p, n, ao_radius, ledge_radius)
+                    };
 
                     r_part[x] = tri_part[fi];
                     r_pos[x] = p;
@@ -2307,7 +2323,7 @@ fn sample_mesh_pic(pic: &Picture, paint: Paint, uv: [f32; 2], linear: bool) -> [
     add(scale(top, 1.0 - fy), scale(bot, fy))
 }
 
-fn compute_gutter(face: &[u32], size: u32, padding: u32) -> Vec<u32> {
+pub(crate) fn compute_gutter(face: &[u32], size: u32, padding: u32) -> Vec<u32> {
     let len = (size as usize) * (size as usize);
     let mut owners: Vec<u32> = (0..len)
         .map(|i| if face[i] != EMPTY_FACE { i as u32 } else { EMPTY_FACE })
@@ -2385,7 +2401,7 @@ fn parse_height_range(spec: &str, bounds: [Vec3; 2]) -> Result<(f32, f32), Error
 ///
 /// Enables fast O(local texels) seamless 3D brush strokes and stamps across arbitrary UV island seams
 /// at exact world-space sizes in metres.
-struct SpatialGrid {
+pub(crate) struct SpatialGrid {
     origin: [f32; 3],
     inv_cell: f32,
     dims: [i32; 3],
@@ -2393,7 +2409,7 @@ struct SpatialGrid {
 }
 
 impl SpatialGrid {
-    fn build(face: &[u32], pos: &[[f32; 3]], bounds: [Vec3; 2], diameter_m: f32) -> Self {
+    pub(crate) fn build(face: &[u32], pos: &[[f32; 3]], bounds: [Vec3; 2], diameter_m: f32) -> Self {
         let pad = (diameter_m * 0.02).max(0.005);
         let origin = [bounds[0][0] - pad, bounds[0][1] - pad, bounds[0][2] - pad];
         let span = [
@@ -2429,7 +2445,7 @@ impl SpatialGrid {
     }
 
     #[inline]
-    fn query_aabb<F: FnMut(usize)>(&self, min_p: [f32; 3], max_p: [f32; 3], mut visit: F) {
+    pub(crate) fn query_aabb<F: FnMut(usize)>(&self, min_p: [f32; 3], max_p: [f32; 3], mut visit: F) {
         let x0 = (((min_p[0] - self.origin[0]) * self.inv_cell).floor() as i32).clamp(0, self.dims[0] - 1);
         let y0 = (((min_p[1] - self.origin[1]) * self.inv_cell).floor() as i32).clamp(0, self.dims[1] - 1);
         let z0 = (((min_p[2] - self.origin[2]) * self.inv_cell).floor() as i32).clamp(0, self.dims[2] - 1);

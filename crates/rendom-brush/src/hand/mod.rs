@@ -1,9 +1,14 @@
-//! Human brush kinematics and coarse-to-fine by-error shot overpainting.
+//! Human brush kinematics, shot overpainting, and planned surface strokes on 3D models.
 
 pub mod kinematics;
+pub mod model_strokes;
 pub mod overpaint;
 
 pub use kinematics::{GestureScale, GestureSpec, HandPoint, synthesize_gesture};
+pub use model_strokes::{
+    ModelFocus, ModelPaintResult, ModelStrokeConfig, PaintedMaterialMaps, SurfaceFlow,
+    paint_model_strokes, write_model_before_after_90_png,
+};
 pub use overpaint::{
     OverpaintBuffers, OverpaintConfig, OverpaintPlan, OverpaintRound, OverpaintStats,
     plan_overpaint_by_error, render_overpaint_material, render_overpaint_plan_map,
