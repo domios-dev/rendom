@@ -188,25 +188,42 @@ pub fn judge_model(
         && quality.flat_stars == 0
         && report.hard_edges.razor_percent < 5.0;
     // Living / organic curved forms (e.g. a 0.5 m cat with face, ears, paws, eyes, and bending
-    // joint loops) need up to 16,000..28,000 triangles at near hero distance regardless of small span.
-    let max_tris = if is_organic {
-        ((span * 24000.0).round() as usize).clamp(16000, 28000)
-    } else if is_faceted && !has_clean_bevels {
-        ((span * 2500.0).round() as usize).clamp(2000, 12000)
-    } else if is_faceted {
-        ((span * 4000.0).round() as usize).clamp(2500, 16000)
-    } else {
-        ((span * 6000.0).round() as usize).clamp(6000, 24000)
-    };
-    if mesh.triangles.len() > max_tris {
-        if is_living {
+    // joint loops) need up to 16,000..28,000 triangles at near hero distance regardless of small
+    // physical span. For static/architectural models, count flat-interior triangles (all incident
+    // edges coplanar within 2 degrees) so flat bloat on boxes/planks stays strictly capped while
+    // cleanly bevelled curved, fluted, domed, or sculpted hero forms earn the unified hero budget.
+    if is_living {
+        let max_tris = ((span * 24000.0).round() as usize).clamp(16000, 28000);
+        if mesh.triangles.len() > max_tris {
             reasons.push(format!(
                 "too many triangles ({} for a {:.2} m living/organic form; aim under {} — keep dense detail on head, ears, eyes and paws)",
                 mesh.triangles.len(),
                 span,
                 max_tris
             ));
+        }
+    } else {
+        let flat_interior = flat_interior_triangles(mesh);
+        let max_flat_tris = if has_clean_bevels {
+            ((span * 4000.0).round() as usize).clamp(2500, 16000)
         } else {
+            ((span * 2500.0).round() as usize).clamp(2000, 12000)
+        };
+        let max_tris = if !(has_clean_bevels || is_organic) || flat_interior > max_flat_tris {
+            max_flat_tris
+        } else {
+            // Unified smooth-organic & curved/fluted/sculpted hero budget:
+            // 16k at 0.2..0.5 m (football / organic cat), 24k at 1 m, up to 60k at 4 m.
+            let organic = ((span * 24000.0).round() as usize).clamp(16000, 28000);
+            let sculpted = ((span * 15000.0).round() as usize).clamp(12000, 60000);
+            organic.max(sculpted)
+        };
+        if flat_interior > max_flat_tris {
+            reasons.push(format!(
+                "too many flat interior triangles ({} for a {:.2} m model; aim under {})",
+                flat_interior, span, max_flat_tris
+            ));
+        } else if mesh.triangles.len() > max_tris {
             reasons.push(format!(
                 "too many triangles ({} for a {:.2} m model; aim under {})",
                 mesh.triangles.len(),
@@ -237,6 +254,38 @@ pub fn judge_model(
         cures,
         next,
     }
+}
+
+fn flat_interior_triangles(mesh: &Mesh) -> usize {
+    let normals: Vec<Vec3> = mesh
+        .triangles
+        .iter()
+        .map(|t| {
+            let [a, b, c] = t.map(|i| mesh.corners[i as usize].place);
+            let n = rendom_core::math::cross(sub(b, a), sub(c, a));
+            let l = dot(n, n).sqrt();
+            if l > 1e-12 {
+                n.map(|v| v / l)
+            } else {
+                [0.0; 3]
+            }
+        })
+        .collect();
+    let cos_flat = 2.0_f32.to_radians().cos();
+    let mut is_flat = vec![true; mesh.triangles.len()];
+    for edge in crate::check::topology(mesh).values() {
+        if let [a, b] = edge.faces.as_slice() {
+            if dot(normals[*a], normals[*b]) < cos_flat {
+                is_flat[*a] = false;
+                is_flat[*b] = false;
+            }
+        } else {
+            for &f in &edge.faces {
+                is_flat[f] = false;
+            }
+        }
+    }
+    is_flat.into_iter().filter(|&f| f).count()
 }
 
 pub struct RoundPreview {

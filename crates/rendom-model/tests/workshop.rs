@@ -241,6 +241,7 @@ fn direct_part_primitives_are_closed_zero_star_and_uv_clean() {
         uv_size: Some(1024),
         uv_texels_per_metre: None,
         grain: None,
+        materials: Vec::new(),
         parts: vec![b1],
     })
     .unwrap();
@@ -357,6 +358,7 @@ fn direct_part_primitives_are_closed_zero_star_and_uv_clean() {
         uv_size: Some(2048),
         uv_texels_per_metre: None,
         grain: Some("wood".into()),
+        materials: Vec::new(),
         parts: vec![
             board, leg, post, cone, turned, swept, plate, frame, roof, knob, hewn,
         ],

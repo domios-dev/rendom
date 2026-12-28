@@ -15,11 +15,15 @@ mod mixed;
 mod paint;
 mod part_conflicts;
 mod parts;
+mod parts_ball;
+mod parts_flute;
+mod parts_leaf;
 mod planar;
 mod quality;
 mod regional;
 mod regions;
 mod relax;
+mod relief;
 mod repair;
 mod round;
 mod round_preview;
@@ -53,8 +57,17 @@ pub use mixed::{Mixed, mixed};
 pub use paint::{Painted, paint_atlas, paint_views, views};
 pub use part_conflicts::{FaceFight, FightKind, face_fights};
 pub use parts::{
-    Axis, BuiltPart, FittedPart, ModelSpec, PartSpec, PartsReport, Placement, Primitive, Relation,
-    Repeat, Wear, build_parts, fit_part_mesh, parts_slang, read_parts_spec, write_parts_spec,
+    Axis, BuiltPart, FittedPart, ModelMaterialSpec, ModelSpec, PartSpec, PartsReport, Placement,
+    Primitive, Relation, Repeat, Wear, build_parts, fit_part_mesh, parts_slang, read_parts_spec,
+    write_parts_spec,
+};
+pub use parts_ball::{BallParams, BallPolyhedron, bake_ball_leather_maps};
+pub use parts_flute::FlutedShaftParams;
+pub use parts_leaf::{LeafParams, VoluteParams};
+pub use relief::{
+    HeightImage, NormalImage, ReliefApplyOptions, ReliefCompressOptions, ReliefModelInput,
+    ReliefReport, ReliefSurface, apply_relief_to_mesh, bake_relief_maps, bake_relief_maps_at,
+    build_relief_mesh, compress_bas_relief, models_to_relief_height, normal_map_to_height,
 };
 pub use planar::{Planar, planar};
 pub use quality::{TriangleQuality, triangle_quality};
