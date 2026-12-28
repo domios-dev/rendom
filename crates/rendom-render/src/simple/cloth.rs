@@ -390,10 +390,34 @@ impl Rig {
             );
             let middle = scale(add(bounds.0, bounds.1), 0.5);
             let half = scale(sub(bounds.1, bounds.0), 0.5);
-            let radius = half[0].max(half[1]);
-            let extent = (half[2] - radius).max(0.0);
-            let point_a = sub(middle, [0.0, 0.0, extent]);
-            let point_b = add(middle, [0.0, 0.0, extent]);
+            let (point_a, point_b, radius) = if prop == Some(joint) {
+                // Fit the caps to the actual rim and handle. Shortening a
+                // bounding box by the full radius leaves a wide rim outside.
+                let radial = |p: Vec3| (p[0] - middle[0]).hypot(p[1] - middle[1]);
+                let radius = weighted[joint].iter().copied().map(radial).fold(0.0, f32::max);
+                let (low, high) = weighted[joint].iter().fold(
+                    (f32::INFINITY, f32::NEG_INFINITY),
+                    |(low, high), &p| {
+                        let r = radial(p);
+                        let cap = (radius * radius - r * r).max(0.0).sqrt();
+                        (low.min(p[2] + cap), high.max(p[2] - cap))
+                    },
+                );
+                let centre = (low + high) * 0.5;
+                (
+                    [middle[0], middle[1], low.min(centre)],
+                    [middle[0], middle[1], high.max(centre)],
+                    radius,
+                )
+            } else {
+                let radius = half[0].max(half[1]);
+                let extent = (half[2] - radius).max(0.0);
+                (
+                    sub(middle, [0.0, 0.0, extent]),
+                    add(middle, [0.0, 0.0, extent]),
+                    radius,
+                )
+            };
             body.push(Body {
                 joint_a: joint,
                 joint_b: joint,
