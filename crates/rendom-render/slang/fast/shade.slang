@@ -241,6 +241,7 @@ RWTexture2D<float4> mean_image;
 RWStructuredBuffer<float3> linear_out;
 #if STYLE_SHARE
 RWStructuredBuffer<float> out_share;
+RWStructuredBuffer<float4> out_air;
 #endif
 
 void writePrimaryPixel(uint2 pixel, uint at, float3 c)
@@ -509,7 +510,7 @@ float shaft_hidden(uint2 pixel, float depth, uint owner)
 }
 #endif
 
-void applyFog(LookStage st, Ray ray, float hit_dist, uint object, uint2 pixel, inout float3 colour)
+float4 applyFog(LookStage st, Ray ray, float hit_dist, uint object, uint2 pixel, inout float3 colour)
 {
     Fog f = st.fog;
     float limit = hit_dist >= 0.0 ? min(hit_dist, f.far) : f.far;
@@ -677,6 +678,7 @@ void applyFog(LookStage st, Ray ray, float hit_dist, uint object, uint2 pixel, i
 
     float left = exp(-taken);
     colour = sum + left * colour;
+    return (all(isfinite(sum)) && isfinite(left)) ? float4(sum, left) : float4(0.0, 0.0, 0.0, 1.0);
 }
 
 void indirectAt(uint2 pixel, Hit h, out float3 sky, out float coverage)
@@ -766,13 +768,23 @@ void main(uint3 id : SV_DispatchThreadID)
     if (h.distance < 0.0)
     {
         float3 c = sky_light(st.sky, ray.way) + moon_glow(st.moon, ray.way) + moon_disc(st.moon, ray.way);
-        if (sparams.foggy != 0u) applyFog(st, ray, -1.0, h.object, pixel, c);
+        float4 air_sky = float4(0.0, 0.0, 0.0, 1.0);
+#if FROXEL_AIR
+        if (sparams.foggy != 0u && froxel_params.global_fog == 0u)
+            air_sky = applyFog(st, ray, -1.0, h.object, pixel, c);
+        float4 a1_sky = applyFroxelAir(st, ray, -1.0, pixel, c);
+        air_sky = float4(air_sky.rgb * a1_sky.a + a1_sky.rgb, air_sky.a * a1_sky.a);
+#else
+        if (sparams.foggy != 0u)
+            air_sky = applyFog(st, ray, -1.0, h.object, pixel, c);
+#endif
 #if EDGE_PASS
         out_light[at] = all(isfinite(c)) ? c : float3(0.0);
 #else
         writePrimaryPixel(pixel, at, c);
 #if STYLE_SHARE
         out_share[at] = 0.0;
+        out_air[at] = air_sky;
 #endif
 #endif
         return;
@@ -1061,11 +1073,15 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
     sum *= dim_scale;
 
+    float4 air_total = float4(0.0, 0.0, 0.0, 1.0);
 #if FROXEL_AIR
-    if (sparams.foggy != 0u && froxel_params.global_fog == 0u) applyFog(st, ray, h.distance, h.object, pixel, sum);
-    applyFroxelAir(st, ray, h.distance, pixel, sum);
+    if (sparams.foggy != 0u && froxel_params.global_fog == 0u)
+        air_total = applyFog(st, ray, h.distance, h.object, pixel, sum);
+    float4 a1 = applyFroxelAir(st, ray, h.distance, pixel, sum);
+    air_total = float4(air_total.rgb * a1.a + a1.rgb, air_total.a * a1.a);
 #else
-    if (sparams.foggy != 0u) applyFog(st, ray, h.distance, h.object, pixel, sum);
+    if (sparams.foggy != 0u)
+        air_total = applyFog(st, ray, h.distance, h.object, pixel, sum);
 #endif
 
 #if EDGE_PASS
@@ -1074,6 +1090,7 @@ void main(uint3 id : SV_DispatchThreadID)
     writePrimaryPixel(pixel, at, sum);
 #if STYLE_SHARE
     out_share[at] = frame.strongest > 0.0 ? saturate(arrives / frame.strongest) : 0.0;
+    out_air[at] = air_total;
 #endif
 #endif
 }

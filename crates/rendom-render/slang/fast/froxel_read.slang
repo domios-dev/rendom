@@ -14,7 +14,8 @@ StructuredBuffer<float2> air_outlines;
 
 // Applies unified froxel air (0..z_far) + continuous far-air raymarch (z_far..limit)
 // so near beams have crisp froxel shadows and kilometre-scale valleys have zero slices.
-void applyFroxelAir(LookStage st, Ray ray, float hit_dist, uint2 pixel, inout float3 colour)
+// Returns float4(in_scatter_rgb, transmittance) for painted styles.
+float4 applyFroxelAir(LookStage st, Ray ray, float hit_dist, uint2 pixel, inout float3 colour)
 {
     float far_limit = hit_dist >= 0.0 ? hit_dist : max(st.fog.far, 25000.0);
     float cos_fwd = max(dot(ray.way, froxel_params.cam_forward), 1e-4);
@@ -125,7 +126,11 @@ void applyFroxelAir(LookStage st, Ray ray, float hit_dist, uint2 pixel, inout fl
     }
 
     if (all(isfinite(total_scatter)) && isfinite(total_trans))
+    {
         colour = total_scatter + total_trans * colour;
+        return float4(total_scatter, total_trans);
+    }
+    return float4(0.0, 0.0, 0.0, 1.0);
 }
 
 #endif

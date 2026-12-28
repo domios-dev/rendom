@@ -26,4 +26,20 @@ float width_of(float3 size) { return max(min(size.x, size.y), min(max(size.x, si
 float drawn_alone(float pixels) { return smoothstep(3.0, 8.0, pixels); }
 
 struct Air2 { float clear; float light; };
+
+// Compact pre-filtered surface sample for fast bilateral macro smoothing (48 bytes).
+struct MacroSample
+{
+    float3 normal;    float depth;
+    float3 albedo;    float share;   // albedo stored in sRGB
+    float3 light;     uint  object;
+};
+
+// Precomputed separable edge distances for fast half-res style pass (48 bytes, matches Edges).
+struct FastEdges
+{
+    float outline;    float joint;    float crease;   float crowd;
+    float grid;       float jump;     float depth;    float _pad;
+    float3 home;      float _pad2;
+};
 #endif

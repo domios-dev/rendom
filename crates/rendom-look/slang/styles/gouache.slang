@@ -1,4 +1,4 @@
-// Bold opaque gouache: bilateral macro planes, directional form-locked brushwork with quiet areas,
+// Bold opaque gouache: bilateral macro planes, broad curved form-locked brushwork with quiet areas,
 // relative shot depth, jagged water glare, and swappable palette colours from film.picture_values.
 import film;
 import hit;
@@ -15,16 +15,48 @@ float gouache_step(float x, float steps, float edge_soft)
     return saturate((idx + k) / steps);
 }
 
-// World-locked directional brush strokes aligned with form tangent or slope (steady screen size).
-float strokes_along(Part part, float3 n_ref, float3 way, float px_width, float stretch, bool down_slope, uint salt)
+// Fast 2D paper tooth (sheet-locked, 2-octave value noise -> ~3x faster than 3D gradient noise at 4K).
+float tooth_hash2(int2 p, uint salt)
+{
+    uint h = uint(p.x) * 374761393u ^ uint(p.y) * 668265263u ^ salt * 1442695041u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    return float((h ^ (h >> 16u)) & 0x00ffffffu) * (2.0 / 16777215.0) - 1.0;
+}
+float tooth_noise2(float2 p, uint salt)
+{
+    int2 i = int2(floor(p));
+    float2 f = p - float2(i);
+    float2 u = f * f * (3.0 - 2.0 * f);
+    float a = tooth_hash2(i, salt);
+    float b = tooth_hash2(i + int2(1, 0), salt);
+    float c = tooth_hash2(i + int2(0, 1), salt);
+    float d = tooth_hash2(i + int2(1, 1), salt);
+    return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
+}
+float paper_tooth_2d(float2 pixel)
+{
+    float2 p = pixel / picture.unit;
+    return 0.72 * tooth_noise2(p * (1.0 / 4.8), 7001u)
+         + 0.48 * tooth_noise2(p * (1.0 / 2.2) + float2(13.7, 5.1), 7002u)
+         + 0.34 * tooth_noise2(float2(p.x * (1.0 / 36.0), p.y * (1.0 / 28.0)), 7003u);
+}
+
+// Broad, gently curved world-locked brush strokes (no thin ruled parallel lines, steady screen size!).
+float strokes_curved(Part part, float3 n_ref, float px_width, float stretch, bool down_slope, uint salt, bool single_octave)
 {
     float size = max(px_width * picture.pixel * part.depth, 1e-4);
     float3 up_ref = abs(n_ref.z) < 0.92 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
     float3 t_u = normalize(cross(up_ref, n_ref));
     float3 t_v = normalize(cross(n_ref, t_u));
+    float u = dot(part.home, t_u);
+    float v = dot(part.home, t_v);
+    float w_n = dot(part.home, n_ref);
+    // Gentle organic bend breaks any straight/ruled parallelism across broad slopes & walls.
+    float bend = sin(u * (0.35 / max(size, 0.05)) + v * (0.22 / max(size, 0.05))) * 0.35 * size;
     float3 p = down_slope
-        ? float3(dot(part.home, t_u), dot(part.home, t_v) / stretch, dot(part.home, n_ref) * 1.4)
-        : float3(dot(part.home, t_u) / stretch, dot(part.home, t_v), dot(part.home, n_ref) * 1.4);
+        ? float3(u + bend, v / stretch, w_n * 1.4)
+        : float3(u / stretch, v + bend, w_n * 1.4);
+
     float octave = log2(size);
     float low = floor(octave);
     float frac_o = smoothstep(0.0, 1.0, octave - low);
@@ -37,72 +69,17 @@ float strokes_along(Part part, float3 n_ref, float3 way, float px_width, float s
         uint own = salt + 17u * uint(int(low) + int(i) + 64);
         float3 q = p / s;
         float n1 = smooth_noise(q, own).height;
-        float n2 = smooth_noise(q * float3(2.4, 2.8, 1.5) + float3(3.1, 7.3, 1.9), own + 1u).height;
-        sum += w * (1.25 * n1 + 0.55 * n2);
+        if (single_octave)
+        {
+            sum += w * (1.45 * n1);
+        }
+        else
+        {
+            float n2 = smooth_noise(q * float3(2.1, 2.3, 1.4) + float3(3.1, 7.3, 1.9), own + 1u).height;
+            sum += w * (1.22 * n1 + 0.45 * n2);
+        }
     }
     return sum / sqrt(frac_o * frac_o + (1.0 - frac_o) * (1.0 - frac_o));
-}
-
-// Bilateral macro surface filter (~2.6% picture height, same-object + depth + dihedral + high-contrast albedo):
-// Flattens sub-stroke bumps and texture grain into broad planes while preserving crisp corners and graphic seams.
-struct MacroSurface
-{
-    float3 normal;
-    float share;
-    float3 light;
-    float3 albedo_srgb;
-};
-
-MacroSurface macro_surface(int2 p, Part part)
-{
-    float3 n0 = normalize(part.normal + 1e-6);
-    float3 a0 = pow(saturate(max(part.albedo, float3(0.0))), 1.0 / 2.2);
-
-    float3 n_sum = n0;
-    float  s_sum = part.share;
-    float3 l_sum = part.light;
-    float  w_all = 1.0;
-
-    float3 a_sum = a0;
-    float  wa_all = 1.0;
-
-    float radius = clamp(0.026 * float(picture.size.y), 6.0, 50.0);
-    float depth_tol = max(0.14 * part.depth, 0.05 * picture.focus);
-
-    for (uint i = 0; i < 16; ++i)
-    {
-        int2 q = p + int2(round(DISC[i] * radius));
-        Part other = picturePart(q, 0);
-        if (other.cover <= 0.0 || other.object != part.object) continue;
-        if (part.away > 0.5 && other.row != part.row) continue;
-        if (abs(other.depth - part.depth) > depth_tol) continue;
-
-        float3 nq = normalize(other.normal + 1e-6);
-        // Preserve sharp corners (90 deg) AND knife-edge dune crests (~33 deg, dot ~0.65) while smoothing lumpy bumps!
-        float w_ang = smoothstep(0.58, 0.86, dot(n0, nq));
-        if (w_ang <= 0.001) continue;
-
-        float r2 = dot(DISC[i], DISC[i]);
-        float w = other.cover * w_ang * exp(-1.4 * r2);
-        n_sum += w * nq;
-        s_sum += w * other.share;
-        l_sum += w * other.light;
-        w_all += w;
-
-        float3 aq = pow(saturate(max(other.albedo, float3(0.0))), 1.0 / 2.2);
-        float w_col = smoothstep(0.72, 0.25, length(aq - a0));
-        float wa = w * w_col;
-        a_sum += wa * aq;
-        wa_all += wa;
-    }
-
-    float n_len = length(n_sum);
-    return {
-        n_len > 1e-5 ? n_sum / n_len : n0,
-        s_sum / w_all,
-        l_sum / w_all,
-        a_sum / wa_all
-    };
 }
 
 // Quiet direction-locked sky bands using swappable palette stops (`sky_low`, `sky_mid`, `sky_high`).
@@ -113,13 +90,13 @@ float3 gouache_sky(float3 dir)
     float3 s3 = filmValue3(LOOK_SKY_HIGH);
     float3 s1 = lerp(s0, s2, 0.52);
 
-    float broad = strokes_sky(dir, 185.0, 41);
-    float wisps = strokes_sky(float3(dir.x * 0.55, dir.y * 0.55, dir.z * 2.2), 76.0, 59);
+    float broad = strokes_sky(dir, 195.0, 41);
+    float wisps = strokes_sky(float3(dir.x * 0.55, dir.y * 0.55, dir.z * 2.2), 82.0, 59);
     float h = saturate((dir.z + 0.015) / 0.48 + broad * 0.024);
 
     float hs_base = gouache_step(h, 4.0, 0.22);
     float band_edge = 1.0 - abs(2.0 * frac(h * 4.0) - 1.0);
-    float broken = smoothstep(0.22, 0.74, wisps) * band_edge * 0.085;
+    float broken = smoothstep(0.24, 0.74, wisps) * band_edge * 0.08;
     float hs = saturate(hs_base + (wisps > 0.0 ? broken : -broken * 0.55));
 
     float3 col;
@@ -127,7 +104,7 @@ float3 gouache_sky(float3 dir)
     else if (hs < 0.667) col = lerp(s1, s2, (hs - 0.333) * 3.0);
     else col = lerp(s2, s3, (hs - 0.667) * 3.0);
 
-    float quiet_brush = smoothstep(-0.35, 0.55, broad) * 0.020 - 0.010;
+    float quiet_brush = smoothstep(-0.35, 0.55, broad) * 0.018 - 0.009;
     return saturate(col + quiet_brush * lerp(float3(1.0), s0, 0.5));
 }
 
@@ -138,11 +115,11 @@ float3 gouache_water(int2 p, Part part, float3 way)
 
     float3 light_sum = float3(0.0);
     float w_sum = 0.0;
-    for (int dx = -4; dx <= 4; ++dx)
+    for (int dx = -2; dx <= 2; ++dx)
     {
-        int2 q = p + int2(dx * 2, 0);
+        int2 q = p + int2(dx * 3, 0);
         if (pictureObject(q) != part.object) continue;
-        float w = exp(-float(dx * dx) / 6.5);
+        float w = exp(-float(dx * dx) / 3.2);
         light_sum += w * pictureLight(q);
         w_sum += w;
     }
@@ -190,10 +167,94 @@ float3 gouache_water(int2 p, Part part, float3 way)
     return saturate(col);
 }
 
+// World-drifting painted fog, clouds, and wind plumes (3-4 painterly coverage steps, torn brushy edges,
+// palette far-air / sky tones or warm sand-plume hues, anchored in 3D world space moving with wind — zero screen swim!).
+float fog_brush_wisp(float3 pos_m, float scale_m, float stretch, float2 wdir, uint salt)
+{
+    float2 perp = float2(-wdir.y, wdir.x);
+    float along = dot(pos_m.xy, wdir);
+    float across = dot(pos_m.xy, perp);
+    float bend = sin(along * (0.28 / max(scale_m, 0.2)) + pos_m.z * (0.45 / max(scale_m, 0.2))) * 0.42 * scale_m;
+    float3 p = float3(along / stretch, across + bend, pos_m.z * 1.35 + bend * 0.45);
+
+    float octave = log2(max(scale_m, 0.05));
+    float low = floor(octave);
+    float frac_o = smoothstep(0.0, 1.0, octave - low);
+    float sum = 0.0;
+    for (uint i = 0; i < 2; ++i)
+    {
+        float s = exp2(low + float(i));
+        float w = i == 0 ? 1.0 - frac_o : frac_o;
+        if (w < 0.001) continue;
+        uint own = salt + 19u * uint(int(low) + int(i) + 64);
+        sum += w * (1.42 * smooth_noise(p / s, own).height);
+    }
+    return sum / sqrt(frac_o * frac_o + (1.0 - frac_o) * (1.0 - frac_o));
+}
+
+float3 paint_air_gouache(int2 p, Part part, float3 way, float3 col)
+{
+    float4 air = pictureAir(p);
+    float raw_cov = saturate(1.0 - air.a);
+    if (raw_cov <= 0.015) return col;
+
+    bool is_sky = part.object == 0;
+    float focus_m = max(picture.focus, 8.0);
+    // Anchor fog brushwork in 3D world space along the camera ray and drift it with the scene wind.
+    float fog_d = is_sky
+        ? clamp(240.0 / max(abs(way.z), 0.14), 160.0, 1200.0)
+        : clamp(part.depth * 0.60, 14.0, max(focus_m * 1.4, 320.0));
+    float3 fog_pos = picture.cam_pos.xyz + way * fog_d - picture.wind.xyz * picture.time;
+    float2 wdir = length(picture.wind.xy) > 0.05 ? normalize(picture.wind.xy) : float2(1.0, 0.0);
+
+    float px_m = max(picture.pixel * fog_d, 0.05);
+    float wisp_broad = fog_brush_wisp(fog_pos, px_m * (is_sky ? 165.0 : 120.0), is_sky ? 2.4 : 3.2, wdir, 311u);
+    float wisp_tear  = fog_brush_wisp(fog_pos + float3(7.1, -3.4, 2.2), px_m * (is_sky ? 68.0 : 48.0), is_sky ? 2.8 : 3.8, wdir, 337u);
+
+    // Torn ragged brush edges in the transition zone; solid cores stay calm and opaque.
+    float edge_band = smoothstep(0.015, 0.28, raw_cov) * (1.0 - smoothstep(0.76, 0.98, raw_cov));
+    float torn = (0.16 * wisp_broad + 0.10 * wisp_tear) * edge_band;
+    float cov_shaped = saturate(raw_cov + torn);
+    float cov_paint = gouache_step(cov_shaped, 4.0, 0.13) * smoothstep(0.025, 0.095, cov_shaped);
+    if (cov_paint <= 0.001) return col;
+
+    // 3 painterly light values inside the fog/cloud/plume from real in-scattered light.
+    float3 fog_rad = max(air.rgb, float3(0.0)) / max(raw_cov, 0.04);
+    float3 fog_srgb = pow(saturate(fog_rad / (1.0 + fog_rad * 0.45)), 1.0 / 2.2);
+    float fog_lum = gouache_step(saturate(as_seen(bright_of(fog_rad)) * 0.90 + 0.09 * wisp_broad), 3.0, 0.14);
+
+    float3 sky_low    = filmValue3(LOOK_SKY_LOW);
+    float3 sky_mid    = filmValue3(LOOK_SKY_MID);
+    float3 pal_air_s  = filmValue3(LOOK_AIR_SHD);
+    float3 pal_air_l  = filmValue3(LOOK_AIR_LIT);
+    float3 pal_lit_t  = filmValue3(LOOK_LIGHT_TINT);
+
+    float3 mist_shd = is_sky ? lerp(pal_air_s, sky_mid, 0.45) : pal_air_s;
+    float3 mist_mid = is_sky ? lerp(pal_air_l, sky_low, 0.55) : pal_air_l;
+    float3 mist_lit = is_sky ? lerp(sky_low, pal_lit_t, 0.52) : lerp(pal_air_l, sky_low, 0.78);
+    float3 pal_fog = fog_lum < 0.5
+        ? lerp(mist_shd, mist_mid, fog_lum * 2.0)
+        : lerp(mist_mid, mist_lit, (fog_lum - 0.5) * 2.0);
+
+    // Warm/coloured plumes (desert sand plumes, sunlit dust, coloured lamps) keep their own painted hue family.
+    float fmax = max(fog_srgb.r, max(fog_srgb.g, fog_srgb.b));
+    float fmin = min(fog_srgb.r, min(fog_srgb.g, fog_srgb.b));
+    float fsat = (fmax - fmin) / max(fmax, 1e-3);
+    float warm_mix = smoothstep(0.18, 0.44, fsat) * 0.80;
+    float3 warm_fog = saturate(lerp(fog_srgb * pal_lit_t, sky_low, 0.18 + 0.18 * fog_lum));
+    float3 fog_col = lerp(pal_fog, warm_fog, warm_mix);
+
+    // Subtle broad brush life inside thick fog banks.
+    float bank_step = gouache_step(saturate(0.5 + 0.42 * wisp_broad), 2.0, 0.24) - 0.5;
+    fog_col = saturate(fog_col + bank_step * (mist_lit - mist_shd) * 0.08);
+
+    return lerp(col, fog_col, cov_paint);
+}
+
 float3 shade_part(int2 p, Part part, float3 way)
 {
-    if (part.object == 0) return gouache_sky(part.home);
-    if (part.water) return gouache_water(p, part, way);
+    if (part.object == 0) return paint_air_gouache(p, part, way, gouache_sky(part.home));
+    if (part.water) return paint_air_gouache(p, part, way, gouache_water(p, part, way));
 
     float3 pal_light_tint  = filmValue3(LOOK_LIGHT_TINT);
     float3 pal_shadow_tint = filmValue3(LOOK_SHADOW_TINT);
@@ -204,23 +265,25 @@ float3 shade_part(int2 p, Part part, float3 way)
     float3 pal_air_lit     = filmValue3(LOOK_AIR_LIT);
     float3 pal_air_mid     = lerp(pal_air_shd, pal_air_lit, 0.48);
 
-    MacroSurface ms = macro_surface(p, part);
+    // Precomputed bilateral macro surface (4-tap quarter-res upsample in Fast, 16-tap disc in Full).
+    MacroInfo ms   = pictureMacro(p, part);
     float3 n_raw   = normalize(part.normal + 1e-6);
     float3 n_macro = ms.normal;
-    float3 n_mid   = normalize(lerp(n_macro, n_raw, 0.22));
 
     float focus_m = max(picture.focus, 0.05);
     float d_rel   = max(part.depth, 0.01) / focus_m;
     float outdoor_air = smoothstep(8.0, 45.0, focus_m);
+    float3 n_mid   = normalize(lerp(n_macro, n_raw, outdoor_air > 0.5 ? 0.05 : 0.16));
     float near_anchor = (1.0 - smoothstep(0.15, 0.30, d_rel)) * smoothstep(4.0, 25.0, focus_m);
     float far_air = smoothstep(1.50, 2.45, d_rel);
 
+    // Broad curved painterly washes (2 single-octave organic scales, low stretch -> zero ruled parallel hatches or flecks!).
     bool is_slope = outdoor_air > 0.5 && abs(n_macro.z) > 0.25 && abs(n_macro.z) < 0.88;
-    float stroke_huge  = strokes_along(part, n_macro, way, 220.0, 2.8, is_slope, 53);
-    float stroke_med   = strokes_along(part, n_macro, way, 92.0,  4.2, is_slope, 11);
-    float stroke_dry   = strokes_along(part, n_macro, way, 36.0,  8.5, is_slope, 29);
-    float brush_active = smoothstep(-0.08, 0.52, stroke_huge);
-    float stroke_varied = lerp(stroke_huge * 0.42, stroke_med, brush_active);
+    float stroke_huge = strokes_curved(part, n_macro, 290.0, 2.2, is_slope, 53, true);
+    float stroke_med  = strokes_curved(part, n_macro, 165.0, 2.4, is_slope, 11, true);
+    // Calm/active envelope leaves ~65% of flat walls & shadow ridges serene and unbroken, breaking unevenly in pockets!
+    float brush_active = smoothstep(0.12, 0.66, stroke_huge);
+    float stroke_varied = lerp(stroke_huge * 0.45, stroke_med, brush_active);
 
     float3 sun_dir = picture.sun.w > 0.5 ? normalize(picture.sun.xyz) : normalize(float3(0.62, -0.31, 0.72));
     float ndl_macro = dot(n_macro, sun_dir);
@@ -228,8 +291,6 @@ float3 shade_part(int2 p, Part part, float3 way)
     float up_hemi   = n_macro.z * 0.5 + 0.5;
     float live_lum  = as_seen(bright_of(ms.light));
 
-    // Recover approximate surface irradiance (light / albedo) so low-angle strong suns (5-15 deg sunrise)
-    // still read as crisp sunlit planes vs shadowed slip faces without squaring cos(theta)!
     float3 alb_lin_safe = max(part.albedo, float3(0.05));
     float irrad_lum = as_seen(bright_of(ms.light / alb_lin_safe));
 
@@ -238,9 +299,7 @@ float3 shade_part(int2 p, Part part, float3 way)
     float cross_lit  = dot(n_macro, cross_dir) * 0.5 + 0.5;
     float cross_mid  = dot(n_mid, cross_dir) * 0.5 + 0.5;
 
-    // Extract cast-shadow visibility from `ms.share` without double-multiplying by `ndl`:
     float shadow_vis = smoothstep(0.015, 0.22, ms.share);
-    // Remap low-angle sun dot cleanly so 5-15 deg sunrise slopes reach bright sunlit planes!
     float sun_face_macro = smoothstep(-0.04, 0.46, ndl_macro);
     float sun_face_mid   = smoothstep(-0.04, 0.46, ndl_mid);
     float direct_macro = sun_face_macro * lerp(0.10, 1.0, shadow_vis);
@@ -278,16 +337,19 @@ float3 shade_part(int2 p, Part part, float3 way)
     float raw_s = dark_mat > 0.5
         ? saturate(lit_macro * 0.58 + rim_turn * 0.62 * (1.0 - near_anchor) * (1.0 - far_air))
         : saturate(lit_macro);
-    float term_zone = 1.0 - abs(2.0 * frac(raw_s * steps_main) - 1.0);
-    float dry_jitter = stroke_dry * (0.018 * term_zone) + stroke_varied * 0.012;
 
-    float step_soft = dark_mat > 0.5 ? 0.028 : 0.044;
-    float q_macro = gouache_step(raw_s + dry_jitter, steps_main, step_soft);
+    // Uneven organic edge break strictly along shadow terminators (long calm swooping stretches between uneven breaks!).
+    float shadow_term_gate = smoothstep(0.06, 0.24, raw_s) * (1.0 - smoothstep(0.50, 0.70, raw_s));
+    float calm_env = smoothstep(0.32, 0.78, stroke_huge);
+    float edge_break = stroke_med * (0.018 * shadow_term_gate * calm_env) + stroke_huge * 0.007 * shadow_term_gate;
 
-    float slope_diff = clamp(mid_side - key_side, -0.32, 0.32);
-    float slope_stroke = is_slope ? stroke_med * 0.24 : stroke_varied * 0.10;
-    float q_mid_split = gouache_step(saturate(0.5 + slope_diff * 1.45 + slope_stroke), 2.0, 0.09) - 0.5;
-    float q = saturate(q_macro + q_mid_split * (is_slope ? 0.18 : 0.09) * (1.0 - abs(2.0 * q_macro - 1.0)));
+    float step_soft = dark_mat > 0.5 ? 0.028 : 0.048;
+    float q_macro = gouache_step(raw_s + edge_break, steps_main, step_soft);
+
+    float slope_diff = clamp(mid_side - key_side, -0.28, 0.28);
+    float slope_stroke = is_slope ? stroke_huge * 0.14 : stroke_varied * 0.08;
+    float q_mid_split = gouache_step(saturate(0.5 + slope_diff * 1.35 + slope_stroke), 2.0, 0.12) - 0.5;
+    float q = saturate(q_macro + q_mid_split * (is_slope ? 0.14 : 0.08) * (1.0 - abs(2.0 * q_macro - 1.0)));
 
     float3 neutral_lit = lerp(pal_light_tint * 0.92, alb_srgb * pal_light_tint, 0.72);
     float3 mat_lit     = lerp(neutral_lit, alb_srgb * pal_light_tint, smoothstep(0.08, 0.35, alb_sat));
@@ -321,24 +383,26 @@ float3 shade_part(int2 p, Part part, float3 way)
         ? lerp(col_shd, col_mid, q * 2.0)
         : lerp(col_mid, col_lit, (q - 0.5) * 2.0);
 
-    // 2-3 near tones along sunlit slopes (never one flat orange!) + cooler second sky-fill tone in shadows:
-    float lit_plane = smoothstep(0.55, 0.92, q) * (1.0 - dark_mat);
+    // Broad, soft, curved near-tone sweeps on lit slopes (few and large, close to own tone — zero pale flecks or hatch!).
+    float lit_plane = smoothstep(0.58, 0.92, q) * (1.0 - dark_mat);
     if (lit_plane > 0.01)
     {
-        float slope_tone = gouache_step(saturate(0.50 + 0.44 * stroke_med + 0.35 * (mid_side - key_side)), 2.0, 0.14) - 0.5;
-        float3 lit_hi = lerp(col, saturate(col * 1.10 + pal_light_tint * 0.08), 0.72);
-        float3 lit_lo = lerp(col, col * 0.88, 0.72);
-        col = lerp(col, slope_tone >= 0.0 ? lerp(col, lit_hi, slope_tone * 2.0) : lerp(col, lit_lo, -slope_tone * 2.0), lit_plane * lerp(0.45, 1.0, brush_active));
+        float broad_wave = gouache_step(saturate(0.50 + 0.48 * stroke_huge + 0.24 * stroke_med), 2.0, 0.28) - 0.5;
+        float3 lit_hi = lerp(col, saturate(col * 1.08 + pal_light_tint * 0.045), 0.78);
+        float3 lit_lo = lerp(col, col * 0.915, 0.78);
+        float3 swept = broad_wave >= 0.0 ? lerp(col, lit_hi, broad_wave * 2.0) : lerp(col, lit_lo, -broad_wave * 2.0);
+        col = lerp(col, swept, lit_plane * 0.88);
     }
+    // Cooler second sky-fill tone inside shadow planes.
     float shd_plane = 1.0 - smoothstep(0.08, 0.42, q);
     if (shd_plane > 0.01)
     {
-        float cool_fill = gouache_step(saturate(0.32 + 0.36 * up_hemi + 0.36 * stroke_varied), 2.0, 0.15);
+        float cool_fill = gouache_step(saturate(0.32 + 0.36 * up_hemi + 0.34 * stroke_huge), 2.0, 0.22);
         float3 shd_cool = lerp(col, lerp(col, pal_shadow_tint * max(bright_of(col) * 1.45, 0.24), 0.55), 0.65);
         col = lerp(col, shd_cool, shd_plane * cool_fill * 0.52);
     }
 
-    // Foreground framing anchor ONLY deepens dark/shadowed framing silhouettes (never turns sunlit sand black!).
+    // Foreground framing anchor deepens dark/shadowed framing silhouettes only (never darkens sunlit sand!).
     float anchor_w = near_anchor * saturate(dark_mat + (1.0 - lit_macro) * 0.55) * (1.0 - 0.85 * (1.0 - dark_mat) * lit_macro);
     if (anchor_w > 0.001)
     {
@@ -350,12 +414,9 @@ float3 shade_part(int2 p, Part part, float3 way)
     {
         float3 sky_low = filmValue3(LOOK_SKY_LOW);
         float far_lit = saturate((key_side - 0.12) * 1.45 + 0.14 * shadow_vis + 0.08 * up_hemi);
-        float q_far = gouache_step(saturate(far_lit + dry_jitter * 0.75), 2.0, 0.034);
-        q_far = saturate(q_far + q_mid_split * 0.15 * (1.0 - abs(2.0 * q_far - 1.0)));
+        float q_far = gouache_step(saturate(far_lit + edge_break * 0.75), 2.0, 0.036);
+        q_far = saturate(q_far + q_mid_split * 0.14 * (1.0 - abs(2.0 * q_far - 1.0)));
 
-        // Dark neutral stone (`dark_mat` -> 1) shifts into the palette's cool aerial mass (`pal_air_shd`..`pal_air_lit`).
-        // Coloured/light surfaces (`dark_mat` -> 0, e.g. desert sand, snow) KEEP their own colour family:
-        // lighter, less saturated, veiled gently toward the sky's horizon colour rather than swapping hue!
         float3 indoor_shd = lerp(pal_dark_shd * 2.2, pal_shadow_tint * 0.52, 0.5);
         float3 indoor_lit = lerp(pal_shadow_tint * 0.95, pal_light_tint * 0.76, 0.5);
         float3 air_shd = lerp(indoor_shd, pal_air_shd, outdoor_air);
@@ -378,13 +439,12 @@ float3 shade_part(int2 p, Part part, float3 way)
         col = lerp(col, horizon_col, horizon_veil);
     }
 
-    float brush_step = gouache_step(0.5 + 0.45 * stroke_varied, 2.0, 0.18) - 0.5;
-    float brush_amp  = lerp(0.32, 1.10, brush_active);
-    // Keep fine bristle subtle & long along transitions only (eliminates dark scratch clumps on quiet walls!).
-    float bristle    = clamp(stroke_dry, -1.0, 1.0) * 0.004 * brush_active;
-    float3 warm_lift = (pal_light_tint - 0.5) * 0.062;
-    float3 cool_dip  = (pal_shadow_tint - 1.0) * 0.048;
-    col += brush_step * brush_amp * (brush_step > 0.0 ? warm_lift : cool_dip) + bristle * pal_light_tint;
+    // Subtle broad tonal brush life inside planes with calm quiet areas (no thin scratches!).
+    float brush_step = gouache_step(0.5 + 0.42 * stroke_varied, 2.0, 0.24) - 0.5;
+    float brush_amp  = lerp(0.25, 0.85, brush_active);
+    float3 warm_lift = (pal_light_tint - 0.5) * 0.048;
+    float3 cool_dip  = (pal_shadow_tint - 1.0) * 0.036;
+    col += brush_step * brush_amp * (brush_step > 0.0 ? warm_lift : cool_dip);
 
     if (part.emissive)
     {
@@ -393,15 +453,17 @@ float3 shade_part(int2 p, Part part, float3 way)
         col = lerp(col, glow_col, 0.90);
     }
 
-    return saturate(col);
+    return saturate(paint_air_gouache(p, part, way, col));
 }
 
 float3 film_picture(uint2 pixel, FilmMoment moment)
 {
     int2 p = int2(pixel);
     float3 way = pictureWay(float2(pixel));
-    Edges e = pictureEdges(p);
 
+#if FAST_STYLE
+    float3 col = shade_part(p, picturePart(p, 0), way);
+#else
     float3 col = float3(0.0);
     float w_all = 0.0;
     for (uint i = 0; i < PICTURE_PARTS; ++i)
@@ -412,10 +474,12 @@ float3 film_picture(uint2 pixel, FilmMoment moment)
         w_all += part.cover;
     }
     if (w_all > 0.0) col /= w_all;
+#endif
 
     float line_px = filmValue(LOOK_LINE);
     if (line_px > 0.0)
     {
+        Edges e = pictureEdges(p);
         float far_line = max(picture.focus * 2.5, 6.0);
         float major = smoothstep(1.2, 2.8, e.jump);
         float line_w = pen(e, line_px, far_line, 0.0, 0.0, 0.35) * major;
@@ -423,7 +487,7 @@ float3 film_picture(uint2 pixel, FilmMoment moment)
         col = lerp(col, filmValue3(LOOK_DARK_SHD) * 0.85, edge_ink * 0.42);
     }
 
-    float tooth = paper_tooth(float2(pixel));
+    float tooth = paper_tooth_2d(float2(pixel));
     col *= 1.0 + 0.044 * filmValue(LOOK_GRAIN) * tooth;
     float2 uv = (float2(pixel) + 0.5) / float2(picture.size);
     float2 qv = uv - 0.5;
