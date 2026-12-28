@@ -1982,6 +1982,8 @@ impl<'a> Fast<'a> {
             Some(froxel) => Some(froxel.record(
                 &mut passes,
                 self.film.scene,
+                &self.film.time.strikes,
+                &self.geometry,
                 state,
                 size,
                 cam.forward,

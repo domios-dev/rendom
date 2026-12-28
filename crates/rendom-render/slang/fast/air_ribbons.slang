@@ -83,6 +83,7 @@ float3 ribbon_obstacle_bend(float3 p, float2 wdir, float2 wperp, out float clear
     for (uint i = 0u; i < count; ++i)
     {
         AirObstacleGpu ob = air_obstacles[i];
+        if (ob.vel_height.z > 1e-4) continue;
         float r = max(ob.pos_radius.w, 0.45);
         float h = max(ob.vel_height.w, 1.0);
         float dz = p.z - ob.pos_radius.z;
@@ -223,29 +224,19 @@ VSOut vs_ribbon(uint vid : SV_VertexID, uint iid : SV_InstanceID)
     }
     else
     {
-        // --- 2. ANKLE-HIGH GROUND SAND SNAKE SHEETS ---
-        // Sinuous ribbons hugging the sunlit windward slope (0.03..0.55 m above sand),
-        // slithering laterally with curl waves and bending around standing figures!
-        float width_m = max(seg.flow_len.w, 0.45);
+        // --- 2. LOW, SOFT, WIDE GROUND SAND DRIFTS FOLLOWING SLOPE RELIEF ---
+        // Ground-hugging soft sheets (no tall vertical fins, no parallel dashes),
+        // gently meandering over the sunlit dune relief and bending smoothly around figures!
+        float width_m = max(seg.flow_len.w, 2.0);
         dist_down = crest_s;
-        float slither = sin(crest_s * 0.32 - fp.time * speed * 0.55 + layer_t * 6.283) * (0.45 * max(curl_k, 0.3));
-        float3 cross_axis;
-        if ((seg.meta.y & 1u) == 0u)
-        {
-            // Ground-hugging horizontal-tilted veil sheet (catches overhead/angled views cleanly!)
-            cross_axis = normalize(float3(wperp.x, wperp.y, 0.28));
-        }
-        else
-        {
-            // Crossed low vertical fin sheet (gives rich ankle-high thickness from low grazing angles!)
-            cross_axis = normalize(float3(wperp.x * 0.25, wperp.y * 0.25, 0.96));
-        }
+        float slither = sin(crest_s * 0.11 - fp.time * speed * 0.28 + layer_t * 3.14159) * (1.15 * max(curl_k, 0.3));
+        float3 cross_axis = normalize(float3(wperp.x, wperp.y, 0.08));
         float offset_u = (u - 0.5) * width_m;
-        float base_lift = ((seg.meta.y & 1u) == 0u) ? 0.14 : (width_m * 0.42);
+        float base_lift = 0.05 + 0.07 * layer_t;
         world_pos = base_p
             + cross_axis * offset_u
             + float3(wperp.x, wperp.y, 0.0) * slither
-            + float3(0.0, 0.0, base_lift + 0.08 * gust);
+            + float3(0.0, 0.0, base_lift + 0.03 * gust);
 
         float dummy_clear;
         world_pos += ribbon_obstacle_bend(world_pos, wdir, wperp, dummy_clear);
@@ -385,25 +376,26 @@ float4 fs_ribbon(VSOut inp) : SV_Target0
     }
     else
     {
-        // --- ANKLE-HIGH GROUND SAND SNAKE ALPHA ---
-        float scroll_s = crest_s - fp.time * speed * 1.15;
-        float cross_edge = pow(1.0 - smoothstep(0.10, 0.50, abs(u - 0.5)), 1.35);
-        float3 uv_snake = float3(
-            scroll_s / (scale * 3.2),
-            (u * 1.6 + layer_t * 1.9),
-            fp.time * 0.05 + layer_t
+        // --- LOW, SOFT, WIDE GROUND SAND DRIFTS (BROAD BILLOWING SHEETS, NO PARALLEL DASHES) ---
+        float scroll_s = crest_s - fp.time * speed * 0.95;
+        float cross_edge = pow(1.0 - smoothstep(0.04, 0.50, abs(u - 0.5)), 1.65);
+        float3 uv_drift = float3(
+            scroll_s / (scale * 4.5),
+            (u * 0.85 + layer_t * 1.15),
+            fp.time * 0.025 + layer_t * 0.7
         ) + seed_off;
-        float s0 = cloud_shape_tex.SampleLevel(cloud_wrap_sampler, uv_snake, 0.0).r;
-        float s1 = cloud_detail_tex.SampleLevel(cloud_wrap_sampler, uv_snake * float3(2.0, 2.2, 1.4) + float3(0.23, 0.57, 0.41), 0.0).r;
-        float strand = saturate(s0 * lerp(1.0, 0.45 + 0.95 * s1, detail_amt));
-        float ribbon = smoothstep(0.25 * (1.2 - 0.5 * coverage), 0.92, strand);
+        float d0 = cloud_shape_tex.SampleLevel(cloud_wrap_sampler, uv_drift, 0.0).r;
+        float d1 = cloud_shape_tex.SampleLevel(cloud_wrap_sampler, uv_drift * float3(0.55, 0.75, 0.8) + float3(0.31, 0.47, 0.19), 0.0).r;
+        float broad_drift = d0 * 0.62 + d1 * 0.38;
+        float lo = lerp(0.38, 0.24, coverage);
+        float veil = smoothstep(lo, min(lo + 0.46, 0.96), broad_drift);
         float obs_clear;
         ribbon_obstacle_bend(inp.world_pos, wdir, wperp, obs_clear);
-        alpha = ribbon * cross_edge * pow(gust, 0.95) * end_fade * obs_clear;
+        alpha = veil * cross_edge * (0.28 + 0.72 * gust) * end_fade * obs_clear;
     }
 
-    // Luminous broad translucent mist veil (80%+ of visual read) + subtle sparse clumps near crest!
-    float base_op = saturate(v.albedo_dense.w * 0.40);
+    // Luminous broad translucent mist veil for crest plumes; subtle ground-hugging opacity for lit-slope drifts!
+    float base_op = saturate(v.albedo_dense.w * (kind > 0.5 && kind < 1.5 ? 0.22 : 0.40));
     alpha = saturate((alpha * base_op + clump_boost * 0.32) * depth_fade);
     if (alpha <= 1e-4) discard;
 
@@ -412,9 +404,11 @@ float4 fs_ribbon(VSOut inp) : SV_Target0
     float3 view_dir = normalize(inp.world_pos - cam.eye);
     float3 sun_dir = way_of(st.key);
     float3 raw_sun = st.key.strength > 0.0 ? st.key.colour * st.key.strength : float3(0.0);
-    // Keep airborne quartz sand in warm golden-sand tones (prevent deep orange+blue sky -> salmon pink!).
+    // Ground drifts keep the exact lit sand sun colour (hardly lighter than the dune surface);
+    // airborne crest plumes shift slightly golden so they never turn pink over blue sky!
     float sun_luma = max(raw_sun.r, max(raw_sun.g, raw_sun.b));
-    float3 sun_col = lerp(raw_sun, float3(1.0, 0.72, 0.36) * sun_luma, 0.45);
+    float is_drift = (kind > 0.5 && kind < 1.5) ? 1.0 : 0.0;
+    float3 sun_col = lerp(lerp(raw_sun, float3(1.0, 0.72, 0.36) * sun_luma, 0.45), raw_sun, is_drift);
     float cos_sun = dot(view_dir, sun_dir);
 
     // Hardware RayQuery shadow: lift origin slightly at launch (u < 0.2) so ridge vertex never draws a dark seam!
@@ -427,9 +421,10 @@ float4 fs_ribbon(VSOut inp) : SV_Target0
 
     float fwd_g = clamp(v.scatter_params.y, 0.0, 0.88);
     float back_g = clamp(v.scatter_params.z, -0.6, 0.0);
-    float phase = 0.28 + 0.78 * PI * (0.55 * air_dual_hg(cos_sun, fwd_g, back_g, 0.75) + 0.45 * air_hg(cos_sun, 0.35));
-    // Brightest right at the sunlit crest lip where low sunlight punches through the lifting sand, fading downwind!
-    float crest_glow = 1.0 + 0.90 * exp(-u * 4.2) * v.scatter_params.w + 0.65 * clump_boost;
+    float phase_plume = 0.28 + 0.78 * PI * (0.55 * air_dual_hg(cos_sun, fwd_g, back_g, 0.75) + 0.45 * air_hg(cos_sun, 0.35));
+    // Lit-slope ground drifts stay close to the sunlit dune's own luminance (hardly lighter than ground!).
+    float phase = lerp(phase_plume, 0.30, is_drift);
+    float crest_glow = lerp(1.0 + 0.90 * exp(-u * 4.2) * v.scatter_params.w + 0.65 * clump_boost, 1.0, is_drift);
 
     float3 sky_env = sky_light(st.sky, float3(0.0, 0.0, 1.0)) * 0.20
                    + sky_light(st.sky, normalize(float3(view_dir.xy, 0.15))) * 0.14;

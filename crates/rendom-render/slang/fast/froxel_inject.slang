@@ -8,6 +8,7 @@ StructuredBuffer<LookStage> stage;
 StructuredBuffer<AirVolumeGpu> volumes;
 StructuredBuffer<float4> air_paths;
 StructuredBuffer<float2> air_outlines;
+StructuredBuffer<AirObstacleGpu> air_obstacles;
 
 RWTexture3D<float4> out_media;  // rgb: albedo * sigma_s, a: sigma_t
 RWTexture3D<float4> out_emit;   // rgb: emission, a: packed phase_g
@@ -47,7 +48,7 @@ void main(uint3 id : SV_DispatchThreadID)
         float2 sub_uv = uv + (frac(jitter.xy + float2(float(t) * 0.75487766, float(t) * 0.56984029)) - 0.5) / float2(fp.dims.xy);
         float3 p = frame.eye + froxel_ray_unnorm(sub_uv) * lerp(z0, z1, frac_z);
 
-        AirSample s = eval_all_air(st, fp, p, cell_step, volumes, air_paths, air_outlines);
+        AirSample s = eval_all_air_with_wake(st, fp, p, cell_step, volumes, air_paths, air_outlines, air_obstacles);
         scatter_sum += s.scatter_coeff;
         sigma_sum   += s.sigma_t;
         emit_sum    += s.emission;
