@@ -1,13 +1,15 @@
 use super::ShotSpan;
 use super::range::Range;
+use crate::commands::cache::disk::{Inventory, Kind};
+use crate::commands::cache::raster::Raster;
+use rendom_core::Digest;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(super) const THUMB_WIDTH: u32 = 192;
 pub(super) const THUMB_BYTES: usize = 96 * 1024 * 1024;
-pub(super) const GPU_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-pub(super) const SYSTEM_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+pub(super) const MAX_CARD_BYTES: u64 = 512 * 1024 * 1024;
 const HOVER_DELAY: Duration = Duration::from_millis(180);
 const NEAR_SECONDS: f64 = 2.0;
 
@@ -65,21 +67,21 @@ pub(super) struct Band {
 struct Entry {
     thumb: Option<(u64, Thumbnail)>,
     failed_thumb: Option<u64>,
-    picture: Option<Picture>,
+    card: Option<Picture>,
     old: bool,
     touched: u64,
 }
 
 pub(super) enum Location {
     Card(rendom_gpu::Image),
-    Memory { size: [u32; 2], rgba: Arc<[u8]> },
+    Memory(Raster),
 }
 
 impl Location {
     fn bytes(&self) -> (u64, u64) {
         match self {
             Self::Card(image) => (image.desc().bytes(), 0),
-            Self::Memory { rgba, .. } => (0, rgba.len() as u64),
+            Self::Memory(raster) => (0, raster.data.len() as u64),
         }
     }
 }
@@ -90,7 +92,21 @@ pub(super) struct Picture {
     pub final_ready: bool,
 }
 
+struct Resident {
+    frame: u32,
+    picture: Picture,
+    touched: u64,
+}
+
 pub(super) struct Store {
+    keys: BTreeMap<u32, Digest>,
+    memory: BTreeMap<Digest, Resident>,
+    pub disk: Inventory,
+    pub disk_limit: u64,
+    pub card_limit: u64,
+    pub memory_limit: u64,
+    pub final_ready: bool,
+    pub play_range: Option<(u32, u32)>,
     entries: BTreeMap<u32, Entry>,
     pub revision: u64,
     pub enabled: bool,
@@ -104,6 +120,14 @@ impl Default for Store {
     fn default() -> Self {
         Self {
             entries: BTreeMap::new(),
+            keys: BTreeMap::new(),
+            memory: BTreeMap::new(),
+            disk: Inventory::default(),
+            disk_limit: 0,
+            card_limit: 0,
+            memory_limit: 0,
+            final_ready: false,
+            play_range: None,
             revision: 1,
             enabled: true,
             touched: 0,
@@ -118,26 +142,107 @@ impl Store {
     pub fn invalidate(&mut self, keep_old: bool) {
         self.revision += 1;
         if keep_old {
-            self.entries.retain(|_, entry| {
-                entry.old |= entry.picture.take().is_some();
+            let keys = &self.keys;
+            let memory = &self.memory;
+            let disk = &self.disk;
+            let kind = if self.final_ready {
+                Kind::Final
+            } else {
+                Kind::Quick
+            };
+            self.entries.retain(|frame, entry| {
+                let present = keys
+                    .get(frame)
+                    .is_some_and(|key| memory.contains_key(key) || disk.contains(*key, kind));
+                entry.old |= entry.card.take().is_some() || present;
                 entry.old || entry.thumb.is_some()
             });
         } else {
             self.entries.clear();
             self.thumb_bytes = 0;
         }
+        self.keys.clear();
+        self.disk = Inventory::default();
         self.card_bytes = 0;
-        self.host_bytes = 0;
+    }
+
+    pub fn activate(&mut self, keys: BTreeMap<u32, Digest>, disk: Inventory, final_ready: bool) {
+        self.keys = keys;
+        self.disk = disk;
+        self.final_ready = final_ready;
+        for &frame in self.keys.keys() {
+            self.entries.entry(frame).or_default();
+        }
+    }
+
+    pub fn key(&self, frame: u32) -> Option<Digest> {
+        self.keys.get(&frame).copied()
+    }
+
+    pub fn kind(&self) -> Kind {
+        if self.final_ready {
+            Kind::Final
+        } else {
+            Kind::Quick
+        }
+    }
+
+    pub fn has_disk(&self, frame: u32) -> bool {
+        self.key(frame)
+            .is_some_and(|key| self.disk.contains(key, self.kind()))
+    }
+
+    pub fn has_card(&self, frame: u32) -> bool {
+        self.entries
+            .get(&frame)
+            .is_some_and(|entry| entry.card.is_some())
+    }
+
+    pub fn raster(&self, frame: u32) -> Option<Raster> {
+        let resident = self.memory.get(&self.key(frame)?)?;
+        match &resident.picture.image {
+            Location::Memory(raster) => Some(raster.clone()),
+            Location::Card(_) => None,
+        }
     }
 
     pub fn state(&self) -> serde_json::Value {
+        let cards = self
+            .entries
+            .values()
+            .filter(|entry| entry.card.is_some())
+            .count();
+        let thumbnails = self
+            .entries
+            .values()
+            .filter(|e| {
+                e.thumb
+                    .as_ref()
+                    .is_some_and(|(rev, _)| *rev == self.revision)
+            })
+            .count();
+        let pictures = self
+            .entries
+            .iter()
+            .filter(|&(&frame, entry)| {
+                self.readiness(frame, entry)
+                    .is_some_and(|state| state != Readiness::Old)
+            })
+            .count();
         serde_json::json!({
             "enabled": self.enabled,
-            "thumbnails": self.entries.values().filter(|e| e.thumb.as_ref()
-                .is_some_and(|(rev, _)| *rev == self.revision)).count(),
-            "pictures": self.entries.values().filter(|entry| entry.picture.is_some()).count(),
+            "thumbnails": thumbnails,
+            "pictures": pictures,
             "graphics_bytes": self.card_bytes,
             "memory_bytes": self.host_bytes + self.thumb_bytes as u64,
+            "card": {"frames": cards, "bytes": self.card_bytes, "limit_bytes": self.card_limit},
+            "memory": {"frames": self.memory.len(), "bytes": self.host_bytes, "limit_bytes": self.memory_limit},
+            "disk": self.disk.level(false, self.disk_limit),
+            "previews": {
+                "memory": {"frames": self.entries.values().filter(|entry| entry.thumb.is_some()).count(),
+                    "bytes": self.thumb_bytes, "limit_bytes": THUMB_BYTES},
+                "disk": self.disk.level(true, self.disk_limit),
+            },
         })
     }
 
@@ -181,14 +286,19 @@ impl Store {
                 .entries
                 .iter()
                 .filter(|(_, e)| e.thumb.is_some())
-                .max_by_key(|(frame, e)| (frame.abs_diff(centre), u64::MAX - e.touched))
+                .max_by_key(|(frame, e)| {
+                    (
+                        e.thumb
+                            .as_ref()
+                            .is_some_and(|(rev, _)| *rev != self.revision),
+                        frame.abs_diff(centre),
+                        u64::MAX - e.touched,
+                    )
+                })
                 .map(|(&frame, _)| frame)
                 .expect("thumb memory has a thumbnail");
             let entry = self.entries.get_mut(&victim).expect("indexed thumbnail");
             self.thumb_bytes -= entry.thumb.take().expect("marked thumbnail").1.rgb.len();
-            if entry.picture.is_none() && !entry.old {
-                self.entries.remove(&victim);
-            }
         }
     }
 
@@ -251,12 +361,17 @@ impl Store {
         range: Option<(u32, u32)>,
         centre: u32,
         final_ready: bool,
+        attempted: &std::collections::BTreeSet<u32>,
     ) -> Option<u32> {
         let done = |frame| {
-            self.entries
-                .get(&frame)
-                .and_then(|entry| entry.picture.as_ref())
-                .is_some_and(|picture| !final_ready || picture.final_ready)
+            attempted.contains(&frame)
+                || self
+                    .entries
+                    .get(&frame)
+                    .and_then(|entry| self.readiness(frame, entry))
+                    .is_some_and(|ready| {
+                        ready == Readiness::Final || !final_ready && ready == Readiness::Quick
+                    })
         };
         range
             .and_then(|(first, last)| nearest_missing(first, last, centre, done))
@@ -267,7 +382,7 @@ impl Store {
         let entry = self.entries.get_mut(&frame)?;
         self.touched += 1;
         entry.touched = self.touched;
-        entry.picture.as_ref()
+        entry.card.as_ref()
     }
 
     pub fn insert_picture(&mut self, revision: u64, frame: u32, picture: Picture, centre: u32) {
@@ -276,47 +391,110 @@ impl Store {
         }
         self.touched += 1;
         let entry = self.entries.entry(frame).or_default();
-        if entry
-            .picture
-            .as_ref()
-            .is_some_and(|prior| prior.final_ready && !picture.final_ready)
-        {
-            return;
-        }
         entry.touched = self.touched;
-        entry.old = false;
         let (card, host) = picture.image.bytes();
-        self.card_bytes += card;
-        self.host_bytes += host;
-        if let Some(prior) = entry.picture.replace(picture) {
-            let (card, host) = prior.image.bytes();
-            self.card_bytes -= card;
-            self.host_bytes -= host;
-        }
-        while self.card_bytes > GPU_BYTES
-            || self.host_bytes > SYSTEM_BYTES.saturating_sub(THUMB_BYTES as u64)
-        {
-            let need_card = self.card_bytes > GPU_BYTES;
-            let victim = self
-                .entries
-                .iter()
-                .filter(|(_, entry)| {
-                    entry
-                        .picture
-                        .as_ref()
-                        .is_some_and(|p| matches!(p.image, Location::Card(_)) == need_card)
-                })
-                .max_by_key(|(frame, entry)| (frame.abs_diff(centre), u64::MAX - entry.touched))
-                .map(|(&frame, _)| frame)
-                .expect("picture memory has a picture");
-            let entry = self.entries.get_mut(&victim).expect("indexed picture");
-            let (card, host) = entry.picture.take().expect("marked picture").image.bytes();
-            self.card_bytes -= card;
-            self.host_bytes -= host;
-            if entry.thumb.is_none() && !entry.old {
-                self.entries.remove(&victim);
+        match &picture.image {
+            Location::Card(_) => {
+                if card > self.card_limit {
+                    return;
+                }
+                entry.old = false;
+                self.card_bytes += card;
+                if let Some(prior) = entry.card.replace(picture) {
+                    self.card_bytes -= prior.image.bytes().0;
+                }
+                self.trim_card(centre);
+            }
+            Location::Memory(_) => {
+                if host > self.memory_limit {
+                    return;
+                }
+                let Some(&key) = self.keys.get(&frame) else {
+                    return;
+                };
+                entry.old = false;
+                self.host_bytes += host;
+                if let Some(prior) = self.memory.insert(
+                    key,
+                    Resident {
+                        frame,
+                        picture,
+                        touched: self.touched,
+                    },
+                ) {
+                    self.host_bytes -= prior.picture.image.bytes().1;
+                }
+                self.trim_memory(centre);
             }
         }
+    }
+
+    pub fn trim_card(&mut self, centre: u32) {
+        let play_range = self.play_range;
+        while self.card_bytes > self.card_limit {
+            let entry = self
+                .entries
+                .iter_mut()
+                .filter(|(_, entry)| entry.card.is_some())
+                .max_by_key(|(frame, entry)| {
+                    (
+                        entry.card.as_ref().is_some_and(|p| !p.final_ready),
+                        distance(**frame, centre, play_range),
+                        u64::MAX - entry.touched,
+                    )
+                })
+                .map(|(_, entry)| entry)
+                .expect("accounted card bytes");
+            self.card_bytes -= entry.card.take().expect("card image").image.bytes().0;
+        }
+    }
+
+    pub fn trim_memory(&mut self, centre: u32) {
+        while self.host_bytes > self.memory_limit {
+            let key = self
+                .memory
+                .iter()
+                .max_by_key(|(key, resident)| {
+                    (
+                        self.keys.get(&resident.frame) != Some(*key),
+                        !resident.picture.final_ready,
+                        resident.frame.abs_diff(centre),
+                        u64::MAX - resident.touched,
+                    )
+                })
+                .map(|(key, _)| *key)
+                .expect("accounted memory bytes");
+            self.host_bytes -= self
+                .memory
+                .remove(&key)
+                .expect("memory picture")
+                .picture
+                .image
+                .bytes()
+                .1;
+        }
+    }
+
+    fn readiness(&self, frame: u32, entry: &Entry) -> Option<Readiness> {
+        if let Some(picture) = &entry.card {
+            return Some(if picture.final_ready {
+                Readiness::Final
+            } else {
+                Readiness::Quick
+            });
+        }
+        if self
+            .key(frame)
+            .is_some_and(|key| self.memory.contains_key(&key))
+            || self.has_disk(frame)
+        {
+            return Some(if self.final_ready {
+                Readiness::Final
+            } else {
+                Readiness::Quick
+            });
+        }
+        entry.old.then_some(Readiness::Old)
     }
 
     pub fn bands(&self, range: Range) -> Vec<Band> {
@@ -325,11 +503,8 @@ impl Store {
             .entries
             .range(range.first.floor() as u32..=range.last.ceil() as u32)
         {
-            let state = match &entry.picture {
-                Some(picture) if picture.final_ready => Readiness::Final,
-                Some(_) => Readiness::Quick,
-                None if entry.old => Readiness::Old,
-                _ => continue,
+            let Some(state) = self.readiness(frame, entry) else {
+                continue;
             };
             if let Some(previous) = bands.last_mut()
                 && previous.last.checked_add(1) == Some(frame)
@@ -345,6 +520,22 @@ impl Store {
             }
         }
         bands
+    }
+}
+
+fn distance(frame: u32, centre: u32, range: Option<(u32, u32)>) -> u64 {
+    match range {
+        Some((first, last))
+            if (first..=last).contains(&frame) && (first..=last).contains(&centre) =>
+        {
+            if frame >= centre {
+                u64::from(frame - centre)
+            } else {
+                u64::from(last - centre) + 1 + u64::from(frame - first)
+            }
+        }
+        Some(_) => u64::from(u32::MAX) + u64::from(frame.abs_diff(centre)),
+        None => u64::from(frame.abs_diff(centre)),
     }
 }
 
@@ -382,18 +573,74 @@ mod tests {
     }
 
     #[test]
-    fn a_save_keeps_dimmable_thumbnails_and_rejects_late_work() {
+    fn cache_evicts_old_then_quick_then_far_and_prefers_forward_loop_frames() {
+        let mut store = Store::default();
+        store.memory_limit = 12;
+        let keys = BTreeMap::from([
+            (10, Digest::of(b"10")),
+            (11, Digest::of(b"11")),
+            (12, Digest::of(b"12")),
+            (18, Digest::of(b"18")),
+        ]);
+        store.activate(keys.clone(), Inventory::default(), true);
+        let insert = |store: &mut Store, frame, final_ready| {
+            let raster = Raster::new(
+                [1, 1],
+                crate::commands::cache::raster::Pixels::Rgba8,
+                vec![1, 2, 3, 255],
+            )
+            .unwrap();
+            store.insert_picture(
+                store.revision,
+                frame,
+                Picture {
+                    image: Location::Memory(raster),
+                    final_ready,
+                    quality: String::new(),
+                },
+                10,
+            );
+        };
+        insert(&mut store, 10, true);
+        insert(&mut store, 11, false);
+        insert(&mut store, 12, true);
+        insert(&mut store, 18, true);
+        assert!(store.raster(11).is_none());
+        let mut current = keys;
+        current.insert(10, Digest::of(b"edit"));
+        store.invalidate(true);
+        store.activate(current, Inventory::default(), true);
+        insert(&mut store, 11, false);
+        assert!(!store.memory.contains_key(&Digest::of(b"10")));
+        insert(&mut store, 10, true);
+        assert!(store.raster(11).is_none());
+        store.memory_limit = 8;
+        store.trim_memory(10);
+        assert!(store.raster(18).is_none());
+        assert_eq!(store.host_bytes, 8);
+        assert!(distance(10, 18, Some((10, 18))) < distance(17, 18, Some((10, 18))));
+    }
+
+    #[test]
+    fn cache_save_keeps_old_previews_and_undo_recovers_native_pixels() {
         let mut store = Store::default();
         let original = store.revision;
+        let key = Digest::of(b"first render");
+        store.memory_limit = 4;
+        store.activate(BTreeMap::from([(300, key)]), Inventory::default(), true);
         store.insert_thumb(original, thumb(300), 300);
         store.insert_picture(
             original,
             300,
             Picture {
-                image: Location::Memory {
-                    size: [1, 1],
-                    rgba: Arc::from([1, 2, 3, 255]),
-                },
+                image: Location::Memory(
+                    Raster::new(
+                        [1, 1],
+                        crate::commands::cache::raster::Pixels::Rgba8,
+                        vec![1, 2, 3, 255],
+                    )
+                    .unwrap(),
+                ),
                 final_ready: true,
                 quality: "final".into(),
             },
@@ -403,7 +650,7 @@ mod tests {
         assert!(store.bands(Range::new(288.0, 330.0))[0].state == Readiness::Final);
         store.invalidate(true);
         assert!(matches!(store.hover(300,24.0),HoverImage::Old(t) if t.frame==300));
-        assert!(store.picture(300).is_none());
+        assert!(store.raster(300).is_none());
         assert!(store.bands(Range::new(288.0, 330.0))[0].state == Readiness::Old);
         store.fail_thumb(store.revision, 300);
         assert!(matches!(store.hover(300, 24.0), HoverImage::Failed));
@@ -413,5 +660,14 @@ mod tests {
         assert!(!store.has_thumb(301));
         store.insert_thumb(store.revision, thumb(301), 300);
         assert!(matches!(store.hover(301,24.0),HoverImage::Ready(t) if t.frame==301));
+        store.activate(
+            BTreeMap::from([(300, Digest::of(b"edit"))]),
+            Inventory::default(),
+            true,
+        );
+        assert!(store.raster(300).is_none());
+        store.invalidate(true);
+        store.activate(BTreeMap::from([(300, key)]), Inventory::default(), true);
+        assert_eq!(&*store.raster(300).unwrap().data, &[1, 2, 3, 255]);
     }
 }

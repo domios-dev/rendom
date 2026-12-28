@@ -10,7 +10,7 @@ pub(super) fn available_view(view: RenderView, way: Way) -> bool {
 use super::background;
 use super::camera::{self, FreeCamera};
 use super::control::{self, Server};
-use super::frame_store::{Location, Picture as KeptPicture};
+use super::frame_store::Location;
 use super::prefetch::Prefetch;
 
 use super::panels::Panels;
@@ -43,6 +43,7 @@ struct SceneInfo {
     quality_name: String,
     has_distance: bool,
     shaders: Vec<PathBuf>,
+    cache_inputs: background::Inputs,
     final_samples: u32,
     has_cloth: bool,
 }
@@ -198,6 +199,7 @@ impl Worker {
                                 quality_name: live.quality_name,
                                 has_distance: live.has_distance,
                                 shaders,
+                                cache_inputs: background::Inputs::from_renderer(&renderer),
                                 final_samples: final_quality.samples,
                                 has_cloth: film.scene.objects.iter().any(|object| {
                                     matches!(
@@ -663,6 +665,9 @@ fn cache_setup(scene: &SceneInfo, selection: &Selection, asked: &Asked) -> backg
         (scene.quality.clone(), scene.quality_name.clone())
     };
     background::Setup {
+        scene_file: asked.scene.clone(),
+        frames: scene.span.start_frame..scene.span.end_frame,
+        foreground: (quality == scene.quality).then(|| scene.cache_inputs.clone()),
         source: scene.source.clone(),
         time: scene.time.clone(),
         folder: asked
@@ -934,13 +939,23 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             && wait.job.frame == frame
         {
             wait.uploading = false;
-            wait.result = Some(result.and_then(|picture| {
-                wait.cached_quality = Some(picture.quality);
-                match picture.image {
-                    Location::Card(image) => Ok(from_kept(image, wait.job)),
-                    Location::Memory { .. } => Err(stopped()),
-                }
-            }));
+            if result.is_err() && !wait.cancelled {
+                // A stale inventory, corrupt file, or failed upload falls back to the renderer.
+                cache_hits = cache_hits.saturating_sub(1);
+                worker.work.send(Request {
+                    job: wait.job,
+                    cancel: wait.cancel.clone(),
+                    mark: mark.clone(),
+                }).map_err(|_| stopped())?;
+            } else {
+                wait.result = Some(result.and_then(|picture| {
+                    wait.cached_quality = Some(picture.quality);
+                    match picture.image {
+                        Location::Card(image) => Ok(from_kept(image, wait.job)),
+                        Location::Memory(_) => Err(stopped()),
+                    }
+                }));
+            }
         }
         if picture_changed && !clock.is_paused() {
             repaint |= input.ruler_action(
@@ -1424,22 +1439,12 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             if picture.job.camera.is_none()
                                 && picture.job.view == selection.view
                                 && !picture.job.moving
+                                && picture.job.samples.is_none()
+                                && picture.marker.is_none()
                                 && candidate.is_none()
-                                && prefetch.store.enabled
+                                && picture.draw_ms > 0.0
                             {
-                                let desc = picture.image.desc();
-                                if [desc.width, desc.height] == scene.quality.size {
-                                    prefetch.store.insert_picture(
-                                        prefetch.store.revision,
-                                        picture.job.frame,
-                                        KeptPicture {
-                                            image: Location::Card(picture.image.clone()),
-                                            quality: displayed.latest_quality.clone(),
-                                            final_ready: displayed.latest_quality == Quality::FILM,
-                                        },
-                                        clock.current_frame(),
-                                    );
-                                }
+                                prefetch.capture(picture.job.frame, picture.image.clone());
                             }
                             displayed.latest = picture;
                             repaint = true;
@@ -1578,9 +1583,10 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             };
             if let Some((job, scheduled)) = job {
                 let cancel = job.samples.map(|_| Arc::new(AtomicBool::new(false)));
-                let eligible = job.camera.is_none()
+                let eligible = prefetch.store.enabled
+                    && job.camera.is_none() && !job.moving
                     && mark.is_none()
-                    && job.samples.is_none()
+                    && prefetch.allows_samples(job.samples)
                     && (candidate.is_none() || prefetch.same_scene_setup_active());
                 let mut cached_quality = None;
                 let cached = if eligible {
@@ -1592,7 +1598,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                 cached_quality = Some(picture.quality.clone());
                                 Some(Ok(from_kept(image.clone(), job)))
                             }
-                            Location::Memory { .. } => None,
+                            Location::Memory(_) => None,
                         })
                 } else {
                     None
@@ -1702,12 +1708,11 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         candidate.worker.shutdown();
     }
     worker.shutdown();
-    let cache_state = prefetch.store.state();
     let thumb_ms = prefetch.thumbnail_ms.clone();
     let hover_ms = prefetch.hover_ms.clone();
-    prefetch.shutdown();
     drop(presenter);
     drop(window);
+    let cache_state = prefetch.shutdown();
     gpu.check().map_err(rendom_render::error::of_card)?;
     let wall_s = clock.elapsed(Instant::now()).as_secs_f64();
     let shown_count = clock.shown();

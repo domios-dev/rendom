@@ -1,10 +1,10 @@
 use super::ShotSpan;
-use super::background::{Background, Kind, Ready, Setup, Work};
-use super::frame_store::{GPU_BYTES, Hover, Location, Picture, SYSTEM_BYTES, Store, THUMB_BYTES};
+use super::background::{Background, Kind, Ready, Setup, Update, Work};
+use super::frame_store::{Hover, Location, Picture, Store};
 use super::range::Range;
 use super::timeline::Preview;
-use rendom_core::Error;
-use rendom_gpu::Device;
+use rendom_core::{Error, Failure};
+use rendom_gpu::{Device, Image};
 use std::time::{Duration, Instant};
 
 const QUIET: Duration = Duration::from_millis(220);
@@ -24,6 +24,7 @@ pub(super) struct Prefetch {
     pub hover_ms: Vec<f64>,
     hover_reported: bool,
     warmed_failed: bool,
+    attempted: std::collections::BTreeSet<u32>,
 }
 
 impl Prefetch {
@@ -42,6 +43,7 @@ impl Prefetch {
             hover_ms: Vec::new(),
             hover_reported: false,
             warmed_failed: false,
+            attempted: Default::default(),
         }
     }
 
@@ -51,6 +53,7 @@ impl Prefetch {
         self.store.invalidate(keep_old);
         self.next_work = now;
         self.warmed_failed = false;
+        self.attempted.clear();
     }
 
     pub fn same_scene_setup_active(&self) -> bool {
@@ -68,7 +71,7 @@ impl Prefetch {
         self.quiet_since = now;
         if let Some(worker) = &self.worker
             && let Some((frame, kind)) = worker.current()
-            && kind != Kind::Upload
+            && matches!(kind, Kind::Keep | Kind::Thumbnail)
             && (priority
                 || kind == Kind::Keep
                 || self.hover.as_ref().is_none_or(|hover| hover.frame != frame))
@@ -93,9 +96,9 @@ impl Prefetch {
             self.hover = Some(Hover::new(frame, x, now));
             self.hover_reported = false;
             if let Some(worker) = &self.worker
-                && worker
-                    .current()
-                    .is_some_and(|(active, kind)| active != frame && kind != Kind::Upload)
+                && worker.current().is_some_and(|(active, kind)| {
+                    active != frame && matches!(kind, Kind::Keep | Kind::Thumbnail)
+                })
             {
                 worker.cancel();
             }
@@ -133,39 +136,121 @@ impl Prefetch {
             && let Some(worker) = &self.worker
             && worker
                 .current()
-                .is_some_and(|(_, kind)| kind != Kind::Upload)
+                .is_some_and(|(_, kind)| matches!(kind, Kind::Keep | Kind::Thumbnail))
         {
             worker.cancel();
         }
     }
 
     pub fn poll(&mut self, centre: u32) -> (bool, Option<(u32, Result<Picture, Error>)>) {
-        let Some(done) = self.worker.as_mut().and_then(Background::poll) else {
+        let Some(worker) = &mut self.worker else {
             return (false, None);
         };
+        let mut changed = false;
+        for update in worker.updates() {
+            changed = true;
+            match update {
+                Update::Initialized {
+                    keys,
+                    disk,
+                    disk_limit,
+                    memory_limit,
+                    final_ready,
+                } => {
+                    self.store.activate(keys, disk, final_ready);
+                    self.store.disk_limit = disk_limit;
+                    self.store.memory_limit = memory_limit;
+                    self.store.trim_memory(centre);
+                }
+                Update::Disk(disk) => self.store.disk = disk,
+                Update::Card(limit) => {
+                    self.store.card_limit = limit;
+                    self.store.trim_card(centre);
+                }
+            }
+        }
+        let Some(done) = worker.poll() else {
+            return (changed, None);
+        };
+        let revision = self.store.revision;
+        let frame = done.frame;
         match done.result {
             Ok(Ready::Thumbnail(thumb)) => {
                 if self.thumbnail_ms.len() < 512 {
                     self.thumbnail_ms.push(done.elapsed_ms);
                 }
-                self.store.insert_thumb(self.store.revision, thumb, centre);
+                self.store.insert_thumb(revision, thumb, centre);
                 (true, None)
             }
-            Ok(Ready::Kept(picture)) => {
-                self.store
-                    .insert_picture(self.store.revision, done.frame, picture, centre);
+            Ok(Ready::Kept {
+                picture,
+                card,
+                preview,
+            }) => {
+                self.store.insert_picture(revision, frame, picture, centre);
+                if let Some(card) = card {
+                    self.store.insert_picture(revision, frame, card, centre);
+                }
+                self.store.insert_thumb(revision, preview, centre);
                 (true, None)
             }
-            Ok(Ready::Uploaded(picture)) => (false, Some((done.frame, Ok(picture)))),
-            Err(error) if done.kind == Kind::Upload => (false, Some((done.frame, Err(error)))),
-            Err(error) if error.code == "render.cancelled" => (false, None),
+            Ok(Ready::Uploaded {
+                picture,
+                raster,
+                preview,
+            }) => {
+                self.store.insert_picture(
+                    revision,
+                    frame,
+                    Picture {
+                        image: Location::Memory(raster),
+                        quality: picture.quality.clone(),
+                        final_ready: picture.final_ready,
+                    },
+                    centre,
+                );
+                if let Some(preview) = preview {
+                    self.store.insert_thumb(revision, preview, centre);
+                }
+                if let Location::Card(image) = &picture.image {
+                    self.store.insert_picture(
+                        revision,
+                        frame,
+                        Picture {
+                            image: Location::Card(image.clone()),
+                            quality: picture.quality.clone(),
+                            final_ready: picture.final_ready,
+                        },
+                        centre,
+                    );
+                }
+                (true, Some((frame, Ok(picture))))
+            }
+            Ok(Ready::Miss) if matches!(done.kind, Kind::Upload | Kind::Ahead) => {
+                let miss = Error::new(
+                    Failure::NotFound,
+                    "play.cache_miss",
+                    "Frame cache miss",
+                    "draw the frame",
+                );
+                (true, Some((frame, Err(miss))))
+            }
+            Err(error) if matches!(done.kind, Kind::Upload | Kind::Ahead) => {
+                (changed, Some((frame, Err(error))))
+            }
+            Err(error) if error.code == "render.cancelled" => {
+                if done.kind == Kind::Keep {
+                    self.attempted.remove(&frame);
+                }
+                (changed, None)
+            }
             Err(_) if done.kind == Kind::Thumbnail => {
-                self.store.fail_thumb(self.store.revision, done.frame);
+                self.store.fail_thumb(revision, frame);
                 (true, None)
             }
-            Err(_) => {
-                self.warmed_failed = true;
-                (false, None)
+            Ok(Ready::Miss) | Err(_) => {
+                self.warmed_failed |= done.kind == Kind::Keep;
+                (changed, None)
             }
         }
     }
@@ -181,25 +266,68 @@ impl Prefetch {
         paused: bool,
         foreground_clear: bool,
     ) {
-        if !paused
-            || now < self.next_work
-            || !foreground_clear
-            || self
-                .worker
-                .as_ref()
-                .is_some_and(|worker| worker.current().is_some())
-        {
-            return;
-        }
         let Some(setup) = self.setup.as_ref() else {
             return;
         };
-        let hover = self
+        if !self.store.enabled && !self.hover_visible {
+            return;
+        }
+        if self.worker.is_none() {
+            self.worker = Background::new(gpu.clone(), setup.clone()).ok();
+        }
+        let Some(worker) = &mut self.worker else {
+            return;
+        };
+        if worker.current().is_some() {
+            return;
+        }
+
+        let playback_range = loop_range.unwrap_or((span.start_frame, span.end_frame - 1));
+        self.store.play_range = (!paused).then_some(playback_range);
+
+        // Get the next display images ahead of the clock. A short forward window keeps
+        // staging and device allocations bounded, with wrapping at the active loop.
+        if self.store.enabled && self.store.card_limit > 0 {
+            let (first, last) = playback_range;
+            let count = u64::from(last - first) + 1;
+            let position = u64::from(centre.clamp(first, last) - first);
+            let bytes = u64::from(setup.quality.size[0])
+                * u64::from(setup.quality.size[1])
+                * if setup.quality.file == rendom_render::FileFormat::Png16Small {
+                    8
+                } else {
+                    4
+                };
+            let ahead = (self.store.card_limit / bytes.max(1))
+                .saturating_sub(1)
+                .min(if paused { 2 } else { 6 });
+            for step in 1..=count.saturating_sub(1).min(ahead) {
+                let frame = first + ((position + step) % count) as u32;
+                if self.store.has_card(frame) {
+                    continue;
+                }
+                let raster = self.store.raster(frame);
+                if raster.is_some() || self.store.has_disk(frame) {
+                    worker.try_start(
+                        frame,
+                        Work::Load {
+                            raster,
+                            ahead: true,
+                        },
+                    );
+                    return;
+                }
+            }
+        }
+        if !paused || now < self.next_work || !foreground_clear {
+            return;
+        }
+        let exact = self
             .hover
             .as_ref()
             .filter(|_| self.hover_visible)
-            .map(|h| h.frame);
-        let exact = hover.filter(|&frame| !self.store.has_thumb(frame));
+            .map(|hover| hover.frame)
+            .filter(|&frame| !self.store.has_thumb(frame));
         if exact.is_none()
             && (!self.store.enabled
                 || now - self.quiet_since < QUIET
@@ -209,69 +337,101 @@ impl Prefetch {
         }
         self.next_work = now + SCHEDULE;
         let coarse = exact.or_else(|| self.store.thumbnail_candidate(span, visible, centre, true));
-        let thumb = coarse.or_else(|| self.store.thumbnail_candidate(span, visible, centre, false));
-        let frame_bytes = setup
-            .quality
-            .size
-            .map(u64::from)
-            .into_iter()
-            .product::<u64>()
-            * 8;
-        let in_memory = self.store.card_bytes + frame_bytes > GPU_BYTES;
+        let thumb = coarse
+            .or_else(|| self.store.thumbnail_candidate(span, visible, centre, false))
+            .or_else(|| {
+                let whole_shot =
+                    Range::new(f64::from(span.start_frame), f64::from(span.end_frame - 1));
+                self.store
+                    .thumbnail_candidate(span, whole_shot, centre, false)
+            });
         let can_keep = !self.warmed_failed
-            && (!in_memory
-                || self.store.host_bytes + frame_bytes <= SYSTEM_BYTES - THUMB_BYTES as u64);
-        let final_ready = setup.quality_name == rendom_render::Quality::FILM;
+            && self.store.key(centre).is_some()
+            && (self.store.memory_limit > 0 || self.store.disk_limit > 0);
         let kept = if can_keep && (thumb.is_none() || coarse.is_none() && !self.thumb_turn) {
-            self.store
-                .picture_candidate(span, loop_range, centre, final_ready)
+            self.store.picture_candidate(
+                span,
+                loop_range,
+                centre,
+                self.store.final_ready,
+                &self.attempted,
+            )
         } else {
             None
         };
         let job = kept
-            .map(|frame| (frame, Work::Keep { in_memory }))
+            .map(|frame| (frame, Work::Keep))
             .or_else(|| thumb.map(|frame| (frame, Work::Thumbnail)));
         if let Some((frame, work)) = job {
-            self.thumb_turn = matches!(work, Work::Keep { .. });
-            if self.worker.is_none()
-                && let Some(setup) = self.setup.clone()
-            {
-                self.worker = Background::new(gpu.clone(), setup).ok();
+            self.thumb_turn = matches!(work, Work::Keep);
+            if worker.try_start(frame, work) && self.thumb_turn {
+                self.attempted.insert(frame);
             }
-            if let Some(worker) = &mut self.worker {
-                worker.try_start(frame, work);
-            }
+        }
+    }
+
+    pub fn allows_samples(&self, samples: Option<u32>) -> bool {
+        samples.is_none_or(|samples| {
+            self.setup.as_ref().is_some_and(|setup| {
+                setup.quality_name == rendom_render::Quality::FILM
+                    && setup.quality.samples == samples
+            })
+        })
+    }
+
+    pub fn capture(&mut self, frame: u32, image: Image) {
+        if self.store.enabled
+            && self
+                .setup
+                .as_ref()
+                .is_some_and(|setup| setup.foreground.is_some())
+            && self.store.key(frame).is_some()
+            && !self.store.has_card(frame)
+            && !self.store.has_disk(frame)
+            && self.store.raster(frame).is_none()
+            && let Some(worker) = &mut self.worker
+        {
+            worker.try_start(frame, Work::Capture(image));
         }
     }
 
     pub fn uploading(&self, frame: u32) -> bool {
-        self.worker.as_ref().and_then(Background::current) == Some((frame, Kind::Upload))
+        self.worker
+            .as_ref()
+            .and_then(Background::current)
+            .is_some_and(|(active, kind)| {
+                active == frame && matches!(kind, Kind::Ahead | Kind::Upload)
+            })
     }
 
     pub fn upload(&mut self, frame: u32) -> bool {
-        let Some(picture) = self.store.picture(frame) else {
+        if !self.store.enabled {
             return false;
-        };
-        let Location::Memory { size, rgba } = &picture.image else {
+        }
+        if self.uploading(frame) {
+            return true;
+        }
+        let raster = self.store.raster(frame);
+        if raster.is_none() && !self.store.has_disk(frame) {
             return false;
-        };
-        let Some(worker) = &mut self.worker else {
-            return false;
-        };
-        worker.try_start(
-            frame,
-            Work::Upload {
-                size: *size,
-                rgba: rgba.clone(),
-                quality: picture.quality.clone(),
-                final_ready: picture.final_ready,
-            },
-        )
+        }
+        self.worker.as_mut().is_some_and(|worker| {
+            worker.try_start(
+                frame,
+                Work::Load {
+                    raster,
+                    ahead: false,
+                },
+            )
+        })
     }
 
-    pub fn shutdown(mut self) {
+    pub fn shutdown(mut self) -> serde_json::Value {
         if let Some(worker) = self.worker.take() {
-            worker.shutdown();
+            if let Some(disk) = worker.shutdown() {
+                self.store.disk = disk;
+            }
         }
+        self.store.state()
     }
 }
