@@ -16,7 +16,7 @@ use crate::pigment::{
     SpectralPigment, km_wet_mix_over, linear_rgb_to_spectrum, resolve_spectral,
     spectrum_to_linear_rgb,
 };
-use crate::rng::{Rng, fbm_2d, fibre_noise_2d};
+use crate::rng::{Rng, fbm_2d};
 use rayon::prelude::*;
 
 /// One pigment charge or clean-water bloom deposited into a wet watercolour puddle.
@@ -33,6 +33,10 @@ pub struct WashCharge {
     pub points: Vec<StrokePoint>,
     pub fill_polygon: bool,
     pub is_bloom: bool,
+    /// Optional explicit plane mask `(width, height, values in [0, 1])` for 3D scene wash planes.
+    pub plane_mask: Option<(u32, u32, Vec<f32>)>,
+    /// Optional directional wash flow `(vx, vy)` for brush-dragged plane washes.
+    pub flow_dir: [f32; 2],
 }
 
 impl WashCharge {
@@ -57,6 +61,8 @@ impl WashCharge {
             points,
             fill_polygon: false,
             is_bloom: false,
+            plane_mask: None,
+            flow_dir: [0.0, 0.0],
         }
     }
 
@@ -70,7 +76,7 @@ impl WashCharge {
         let named = pigment_name.and_then(lookup_named);
         let points = poly_pts
             .iter()
-            .map(|&[x, y]| StrokePoint { x, y, pressure: 1.0 })
+            .map(|&[x, y]| StrokePoint::new(x, y, 1.0))
             .collect();
         Self {
             colour,
@@ -84,7 +90,45 @@ impl WashCharge {
             points,
             fill_polygon: true,
             is_bloom: false,
+            plane_mask: None,
+            flow_dir: [0.14, 0.22],
         }
+    }
+
+    /// Creates a wash charge from an arbitrary 3D/2D plane mask `(width, height, weights in 0..1)`
+    /// with directional brush-drag flow `(flow_x, flow_y)`.
+    pub fn from_mask(
+        colour: [f32; 3],
+        pigment_name: Option<&str>,
+        amount: f32,
+        wet: f32,
+        width: u32,
+        height: u32,
+        mask: Vec<f32>,
+        flow_dir: [f32; 2],
+    ) -> Self {
+        let named = pigment_name.and_then(lookup_named);
+        Self {
+            colour,
+            pigment_name: pigment_name.map(str::to_owned),
+            granulation: named.map_or(0.46, |n| n.granulation),
+            staining: named.map_or(0.46, |n| n.staining),
+            opacity: named.map_or(0.26, |n| n.opacity),
+            amount: amount.clamp(0.02, 2.8),
+            wet: wet.clamp(0.05, 1.0),
+            size_px: 24.0,
+            points: Vec::new(),
+            fill_polygon: false,
+            is_bloom: false,
+            plane_mask: Some((width, height, mask)),
+            flow_dir,
+        }
+    }
+
+    /// Overrides pigment granulation `[0, 1]` (set `0.0` for silky non-granulating sumi ink washes).
+    pub fn with_granulation(mut self, g: f32) -> Self {
+        self.granulation = g.clamp(0.0, 1.0);
+        self
     }
 
     pub fn bloom(x: f32, y: f32, radius_px: f32, strength: f32) -> Self {
@@ -97,9 +141,11 @@ impl WashCharge {
             amount: strength.clamp(0.1, 2.0),
             wet: 1.0,
             size_px: radius_px * 2.0,
-            points: vec![StrokePoint { x, y, pressure: 1.0 }],
+            points: vec![StrokePoint::new(x, y, 1.0)],
             fill_polygon: false,
             is_bloom: true,
+            plane_mask: None,
+            flow_dir: [0.0, 0.0],
         }
     }
 }
@@ -129,6 +175,21 @@ pub fn simulate_wash(
         let r = ch.size_px * 0.85;
         max_rad = max_rad.max(r);
         avg_wet += ch.wet;
+        if let Some((mw, mh, ref mvals)) = ch.plane_mask {
+            let mwu = mw as usize;
+            let mhu = mh as usize;
+            for my in 0..mhu {
+                let row = my * mwu;
+                for mx in 0..mwu {
+                    if mvals[row + mx] > 0.015 {
+                        min_x = min_x.min(mx as f32);
+                        min_y = min_y.min(my as f32);
+                        max_x = max_x.max(mx as f32);
+                        max_y = max_y.max(my as f32);
+                    }
+                }
+            }
+        }
         for pt in &ch.points {
             min_x = min_x.min(pt.x - r);
             min_y = min_y.min(pt.y - r);
@@ -226,49 +287,71 @@ pub fn simulate_wash(
         return;
     }
 
-    // For multi-pigment wet-in-wet, create an irregular damp halo connecting overlapping washes
-    // while leaving outer edges crisp against dry paper (mixed wet-in-wet + hard dry edge!).
-    if is_multi_wet {
-        let wide_wet = box_blur_2d_clamped(&wet_mask, gw, gh, (gw.min(gh) / 16).clamp(3, 12));
-        for gy in 0..gh {
-            for gx in 0..gw {
-                let i = gy * gw + gx;
-                if wide_wet[i] > 0.24 {
-                    // Anisotropic paper-fibre bridge: fingers reach out into damp paper, not uniform blur!
-                    let finger = fbm_2d(gx as f32 * 0.11, gy as f32 * 0.11, 3, seed ^ 0xBEEF);
-                    let bridge = ((wide_wet[i] - 0.22) * 2.4 * (0.45 + 0.95 * finger)).clamp(0.0, 0.92);
-                    wet_mask[i] = wet_mask[i].max(bridge);
-                }
-            }
-        }
-    }
-
-    // 4. Spatially varying capillary evaporation rim using CLAMPED boundary blur
-    //    so canvas edges NEVER produce fake border stripes or dashes!
+    // 4. Crisp capillary evaporation rim directly from local 3x3 wet-to-dry contact gradient
+    //    (ZERO box/Gaussian blur anywhere in the watercolour chain!).
     let mut rim_evap = vec![0.0f32; g_len];
-    let blur_thin = box_blur_2d_clamped(&wet_mask, gw, gh, 2);
-    let blur_med = box_blur_2d_clamped(&wet_mask, gw, gh, 4);
     for gy in 0..gh {
+        let ym = gy.saturating_sub(1);
+        let yp = (gy + 1).min(gh - 1);
         for gx in 0..gw {
             let i = gy * gw + gx;
             let m = wet_mask[i];
             if m > 0.08 {
-                let edge_raw = ((m - blur_thin[i]).max(0.0) * 1.95 + (m - blur_med[i]).max(0.0) * 1.05).clamp(0.0, 1.0);
-                let dryness = fbm_2d(gx as f32 * 0.030 + 5.1, gy as f32 * 0.030 - 3.7, 3, seed ^ 0xE1E1);
-                let edge_mod = ((dryness - 0.30) / 0.44).clamp(0.0, 1.0).powf(1.3);
+                let xm = gx.saturating_sub(1);
+                let xp = (gx + 1).min(gw - 1);
+                let mut min_n = m;
+                let mut dry_count = 0.0f32;
+                for ny in [ym, gy, yp] {
+                    for nx in [xm, gx, xp] {
+                        let nm = wet_mask[ny * gw + nx];
+                        if nm < min_n {
+                            min_n = nm;
+                        }
+                        if nm < 0.08 {
+                            dry_count += 1.0;
+                        }
+                    }
+                }
+                let step_drop = (m - min_n).max(0.0);
+                // Subtle organic 3-5px capillary evaporation rim ONLY where wet meets truly dry paper
+                // (never a harsh 1px black comic-book outline!).
+                let xm2 = gx.saturating_sub(2);
+                let xp2 = (gx + 2).min(gw - 1);
+                let ym2 = gy.saturating_sub(2);
+                let yp2 = (gy + 2).min(gh - 1);
+                let xm4 = gx.saturating_sub(4);
+                let xp4 = (gx + 4).min(gw - 1);
+                let ym4 = gy.saturating_sub(4);
+                let yp4 = (gy + 4).min(gh - 1);
+                let ring2 = wet_mask[gy * gw + xm2]
+                    .min(wet_mask[gy * gw + xp2])
+                    .min(wet_mask[ym2 * gw + gx])
+                    .min(wet_mask[yp2 * gw + gx]);
+                let ring4 = wet_mask[gy * gw + xm4]
+                    .min(wet_mask[gy * gw + xp4])
+                    .min(wet_mask[ym4 * gw + gx])
+                    .min(wet_mask[yp4 * gw + gx]);
+                let edge_raw = (step_drop * 0.45 + (m - ring2).max(0.0) * 0.55 + (m - ring4).max(0.0) * 0.42
+                    + (dry_count / 8.0) * 0.18)
+                    .clamp(0.0, 1.0);
+                let dryness = fbm_2d(gx as f32 * 0.045 + 5.1, gy as f32 * 0.045 - 3.7, 3, seed ^ 0xE1E1);
+                let edge_mod = ((dryness - 0.34) / 0.44).clamp(0.0, 1.0).powf(1.35);
                 rim_evap[i] = edge_raw * edge_mod;
             }
         }
     }
 
-    // 5. Shallow-water fluid simulation with directional fibrous fingering in wet-in-wet zones!
-    let base_steps = if is_multi_wet { 86 } else { 52 };
-    let num_steps = steps_override.unwrap_or_else(|| (base_steps as f32 * (0.75 + 0.48 * avg_wet)).round() as u32);
-    let dt = 0.25f32;
-    let viscosity = 0.09f32;
-    let drag = 0.065f32;
-    let slope_strength = 0.38f32;
-    let edge_pull = 0.34 + 0.28 * avg_wet;
+    // 5. Shallow-water fluid simulation with unequal-weight pigment transport (heavy mineral settles fast;
+    //    light staining pigment runs in irregular capillary fingers into wetter paper — zero Gaussian blur!).
+    let base_steps = if is_multi_wet { 46 } else { 32 };
+    let num_steps = steps_override
+        .unwrap_or_else(|| (base_steps as f32 * (0.70 + 0.45 * avg_wet)).round() as u32)
+        .min(64);
+    let dt = 0.24f32;
+    let viscosity = 0.06f32;
+    let drag = 0.075f32;
+    let slope_strength = 0.44f32;
+    let edge_pull = 0.40 + 0.30 * avg_wet;
 
     let mut next_u = vec![0.0f32; g_len];
     let mut next_v = vec![0.0f32; g_len];
@@ -396,16 +479,16 @@ pub fn simulate_wash(
         });
         std::mem::swap(&mut pressure, &mut next_p);
 
-        // 5c. Advect + anisotropic wet-in-wet fibrous fingering diffusion + paper-valley settling!
+        // 5c. Unequal-weight pigment transport: heavy mineral pigments settle fast in hollows;
+        //     light staining pigments flow farther along high-capacity capillary fingers!
         for p_idx in 0..pigment_charges.len() {
             let ch = pigment_charges[p_idx];
             let gran = ch.granulation;
             let stain = ch.staining;
-            let diff_rate = if is_multi_wet {
-                (0.24 * (0.55 + 0.45 * ch.wet)).clamp(0.08, 0.25)
-            } else {
-                (0.11 * (0.45 + 0.55 * ch.wet)).clamp(0.04, 0.16)
-            };
+            let mobility = (1.15 - gran * 0.85).clamp(0.22, 1.15);
+            let weight = (0.35 + gran * 0.95).clamp(0.35, 1.30);
+            let adv_mult = (0.65 + 1.15 * mobility) * (0.45 + 0.55 * ch.wet);
+            let diff_rate = (0.14 * mobility * ch.wet).clamp(0.018, 0.14);
             let susp = &pigment_susp[p_idx];
             let dep = &mut pigment_dep[p_idx];
 
@@ -425,11 +508,12 @@ pub fn simulate_wash(
                     let iu = ym * gw + x;
                     let id = yp * gw + x;
 
-                    let sx = (x as f32 - vel_u[i] * dt * 1.65).clamp(0.0, (gw - 1) as f32);
-                    let sy = (y as f32 - vel_v[i] * dt * 1.65).clamp(0.0, (gh - 1) as f32);
+                    let sx = (x as f32 - vel_u[i] * dt * adv_mult).clamp(0.0, (gw - 1) as f32);
+                    let sy = (y as f32 - vel_v[i] * dt * adv_mult).clamp(0.0, (gh - 1) as f32);
                     let adv = sample_grid_bilinear(susp, gw, gh, sx, sy);
 
-                    // Anisotropic diffusion along paper pores & cellulose fibre channels -> feathery wet fingers!
+                    // Strict capillary-channel fingering: only transport along wet, high-porosity paper valleys
+                    // aligned with local cellulose fibres (never uniform Gaussian blur!).
                     let fd = fib_dir[i];
                     let mut n_sum = 0.0f32;
                     let mut n_w = 0.0f32;
@@ -438,17 +522,16 @@ pub fn simulate_wash(
                         (ir, 1.0, 0.0, 1.0),
                         (iu, 0.0, -1.0, 1.0),
                         (id, 0.0, 1.0, 1.0),
-                        (ym * gw + xm, -0.707, -0.707, 0.55),
-                        (ym * gw + xp, 0.707, -0.707, 0.55),
-                        (yp * gw + xm, -0.707, 0.707, 0.55),
-                        (yp * gw + xp, 0.707, 0.707, 0.55),
+                        (ym * gw + xm, -0.707, -0.707, 0.50),
+                        (ym * gw + xp, 0.707, -0.707, 0.50),
+                        (yp * gw + xm, -0.707, 0.707, 0.50),
+                        (yp * gw + xp, 0.707, 0.707, 0.50),
                     ];
                     for (ni, dx_n, dy_n, base_w) in neighs {
-                        if wet_mask[ni] >= 0.06 {
+                        if wet_mask[ni] >= 0.10 {
                             let align = (dx_n * fd[0] + dy_n * fd[1]).abs();
-                            // Strong porosity & fibre bias makes pigment run in feathered fingers into wet paper!
-                            let pore = c_paper[ni].powf(1.4);
-                            let w_eff = base_w * (0.25 + 1.35 * pore) * (0.60 + 0.85 * align);
+                            let pore = ((c_paper[ni] - 0.25) / 0.75).clamp(0.0, 1.0).powf(1.8);
+                            let w_eff = base_w * (0.06 + 1.55 * pore) * (0.35 + 1.15 * align);
                             n_sum += susp[ni] * w_eff;
                             n_w += w_eff;
                         }
@@ -459,7 +542,7 @@ pub fn simulate_wash(
                         adv
                     };
                     let div = 0.5 * ((vel_u[ir] - vel_u[il]) + (vel_v[id] - vel_v[iu]));
-                    let compress = (1.0 - div * dt * 0.55).clamp(0.82, 1.24);
+                    let compress = (1.0 - div * dt * 0.62).clamp(0.80, 1.28);
                     ns_row[x] = (diffused * compress).clamp(0.0, 4.5);
                 }
             });
@@ -477,11 +560,12 @@ pub fn simulate_wash(
                             continue;
                         }
                         let valley = 1.0 - h_paper[i];
-                        let deposit_rate = (0.012 + 0.042 * progress)
-                            * (1.0 - gran * 0.25 + gran * 0.70 * valley)
-                            * (1.0 + rim_evap[i] * 0.55);
+                        let deposit_rate = (0.016 + 0.055 * progress)
+                            * weight
+                            * (0.55 + gran * 1.15 * valley)
+                            * (1.0 + rim_evap[i] * 0.75);
                         let delta_down = (s_row[x] * deposit_rate).min(s_row[x]);
-                        let lift_rate = 0.010 * (1.0 - stain * 0.78) * (1.0 - progress * 0.75);
+                        let lift_rate = 0.012 * mobility * (1.0 - stain * 0.78) * (1.0 - progress * 0.75);
                         let delta_up = (d_row[x] * lift_rate).min(d_row[x]);
                         s_row[x] = (s_row[x] - delta_down + delta_up).max(0.0);
                         d_row[x] = (d_row[x] + delta_down - delta_up).max(0.0);
@@ -500,7 +584,7 @@ pub fn simulate_wash(
             if bloom_ridge[i] > 0.01 && wet_mask[i] > 0.06 {
                 total *= 1.0 + bloom_ridge[i] * 1.15;
             }
-            let rim_boost = 1.0 + rim_evap[i] * (0.30 + 0.36 * avg_wet);
+            let rim_boost = 1.0 + rim_evap[i] * (0.28 + 0.34 * avg_wet);
             pigment_dep[p_idx][i] = total * rim_boost;
         }
     }
@@ -548,7 +632,7 @@ pub fn simulate_wash(
         })
         .collect();
 
-    let fine_scale = (canvas.width.min(canvas.height) as f32 / 1400.0).clamp(0.45, 2.4);
+    let _ = canvas.width;
 
     let results: Vec<(f32, [f32; 3], f32)> = (0..bh)
         .into_par_iter()
@@ -564,21 +648,29 @@ pub fn simulate_wash(
                         return (0.0, [0.0; 3], 0.0);
                     }
 
-                    // Paper-tied cotton tooth: uses the actual canvas `paper.elevation` + fine cotton pores!
-                    let fx = px as f32 / fine_scale;
-                    let fy = py as f32 / fine_scale;
-                    let micro_pore = fbm_2d(fx * 0.34, fy * 0.34, 3, seed ^ 0x3141);
-                    let micro_fib = fibre_noise_2d(fx * 0.20, fy * 0.20, 0.08, 4.8, seed ^ 0x2718);
-                    let paper_h = canvas.paper.elevation_at(px, py);
-                    // On Rough paper, lean strongly on tactile cotton pebble tooth so peaks breathe through
-                    // dark layered washes and valleys pool mineral pigment cleanly!
-                    let rough_w = if canvas.paper.kind == crate::paper::PaperKind::Rough { 0.72 } else { 0.50 };
-                    let valley = (rough_w * (1.0 - paper_h) + (0.86 - rough_w) * (1.0 - micro_pore) + 0.14 * micro_fib)
-                        .clamp(0.0, 1.0);
+                    // Multi-scale real-scan paper tooth: combine fine 1px cotton specks with softer 2-3px
+                    // paper-fibre dimples so granulation feels like real cotton rag instead of 1px salt!
+                    let h_fine = canvas.paper.elevation_at(px, py);
+                    let h_med = 0.25
+                        * (canvas.paper.elevation_at(px.saturating_sub(1), py)
+                            + canvas.paper.elevation_at((px + 1).min(canvas.width - 1), py)
+                            + canvas.paper.elevation_at(px, py.saturating_sub(1))
+                            + canvas.paper.elevation_at(px, (py + 1).min(canvas.height - 1)));
+                    let paper_h = (h_fine * 0.52 + h_med * 0.48).clamp(0.0, 1.0);
+                    let valley = (1.0 - paper_h).clamp(0.0, 1.0);
 
                     let rim = sample_grid_bilinear(&rim_evap, gw, gh, gx_f, gy_f);
 
                     // Collect all wet pigments present at this pixel for true Duncan-1940 spectral KM wet mixing!
+                    // Keep dark multi-pigment washes softly velvety (low-contrast light+dark specks, NEVER harsh
+                    // white salt on black!) while pale luminous washes show crisp warm cotton tooth!
+                    let mut pixel_raw_sum = 0.0f32;
+                    for p_idx in 0..spectral_pigs.len() {
+                        pixel_raw_sum += sample_grid_bilinear(&pigment_dep[p_idx], gw, gh, gx_f, gy_f);
+                    }
+                    let thin_boost = 1.0 + 0.52 * (-pixel_raw_sum * 1.45).exp();
+                    let dark_damp = (0.95 / (1.0 + (pixel_raw_sum - 0.50).max(0.0) * 1.95)).clamp(0.18, 0.95);
+
                     let mut mix_terms: Vec<(SpectralPigment, f32)> = Vec::with_capacity(spectral_pigs.len());
                     let mut total_thick = 0.0f32;
                     let mut weighted_col = [0.0f32; 3];
@@ -587,14 +679,44 @@ pub fn simulate_wash(
                         if raw_d <= 1e-4 {
                             continue;
                         }
-                        let load_coupling = (raw_d / (raw_d + 0.24)).clamp(0.0, 1.0);
+                        let ch_wet = pigment_charges[p_idx].wet;
+                        let load_coupling = (raw_d / (raw_d + 0.20)).clamp(0.0, 1.0);
                         let g = pig.granulation * load_coupling;
-                        // Strong tactile peak-to-valley pigment settling on granulating pigments:
-                        // raised cotton peaks stay bright & warm while valleys pool rich saturated pigment!
-                        let valley_curve = valley.powf(1.35);
-                        let gran_mod = (1.0 - g * 0.82 + g * 2.15 * valley_curve).clamp(0.10, 2.75);
-                        let rim_mod = 0.85 + rim * (0.45 + 0.35 * pigment_charges[p_idx].wet);
-                        let thick = (raw_d * gran_mod * rim_mod * 0.56).clamp(0.0, 4.5);
+                        // Wetness-driven paper-height selectivity (optical speck mixing!):
+                        // - Wet wash (`wet >= 0.65`) pools in cotton hollows (`paper_h < 0.55`), leaving peaks airy.
+                        // - Drier broken wash (`wet < 0.55`) skims over cotton peaks (`paper_h > 0.44`), skipping
+                        //   deep hollows so earlier layers' hues shine up beside the new layer as fine specks!
+                        let dry_skim = ((0.58 - ch_wet) / 0.42).clamp(0.0, 1.0);
+                        let wet_pool = ((ch_wet - 0.48) / 0.44).clamp(0.0, 1.0);
+                        // Smooth cotton-tooth peak catch so drier layers catch raised 3-5px cotton peaks
+                        // while wet hollows keep earlier hues shining through (optical speck mixing!).
+                        let peak_catch = if dry_skim > 0.01 {
+                            let hit = ((paper_h - (0.30 + 0.20 * dry_skim)) / 0.34).clamp(0.0, 1.0);
+                            let smooth_hit = hit * hit * (3.0 - 2.0 * hit);
+                            (1.0 - dry_skim * 0.92) + dry_skim * smooth_hit * 1.55
+                        } else {
+                            1.0
+                        };
+                        // Tactile cotton-pit pooling ONLY for granulating pigments (non-granulating sumi ink washes
+                        // with `granulation <= 0.05` stay silky smooth with crisp pooled edges & zero TV noise!).
+                        let paper_bonus = if pig.granulation > 0.05 {
+                            if canvas.paper.kind == crate::paper::PaperKind::Rough {
+                                0.32 * load_coupling * pig.granulation.min(1.0)
+                            } else {
+                                0.14 * load_coupling * pig.granulation.min(1.0)
+                            }
+                        } else {
+                            0.0
+                        };
+                        let eff_gran = (g + paper_bonus).min(1.0);
+                        let pit_bias = (0.50 - paper_h) * 2.85;
+                        let gran_mod = (1.0 + eff_gran * dark_damp * thin_boost * (0.48 + 0.52 * wet_pool) * pit_bias)
+                            .clamp(0.32, 2.55);
+                        let rim_mod = 0.90 + rim * (0.24 + 0.24 * ch_wet);
+                        let thick = (raw_d * gran_mod * peak_catch * rim_mod * 0.56).clamp(0.0, 4.5);
+                        if thick <= 1e-4 {
+                            continue;
+                        }
                         mix_terms.push((pig, thick));
                         total_thick += thick;
                         for c in 0..3 {
@@ -607,10 +729,10 @@ pub fn simulate_wash(
                     let base_spec = linear_rgb_to_spectrum(under_rgb[ly * bw + lx]);
                     let out_spec = km_wet_mix_over(&mix_terms, base_spec);
                     let out_rgb = spectrum_to_linear_rgb(out_spec);
-                    // Mixed hard-dry / soft-wet border driven by paper tooth & capillary rim!
-                    let soft_width = (0.24 - 0.16 * rim).clamp(0.05, 0.26);
-                    let tooth_edge = (valley - 0.5) * 0.06;
-                    let edge_a = ((m_val + tooth_edge - 0.03) / soft_width).clamp(0.0, 1.0);
+                    // Organic tooth-broken wash border (breaks naturally across cotton specks — zero ink outline!).
+                    let soft_width = (0.14 - 0.07 * rim).clamp(0.04, 0.16);
+                    let tooth_edge = (valley - 0.5) * 0.16;
+                    let edge_a = ((m_val + tooth_edge - 0.06) / soft_width).clamp(0.0, 1.0);
                     let edge_smooth = edge_a * edge_a * (3.0 - 2.0 * edge_a);
 
                     if is_dark_ground {
@@ -770,12 +892,43 @@ fn rasterize_organic_brush(
     let mut u_init = vec![0.0f32; g_len];
     let mut v_init = vec![0.0f32; g_len];
     let mut bead_w = vec![1.0f32; g_len];
-    if ch.points.is_empty() {
-        return (field, u_init, v_init, bead_w);
-    }
 
     let inv_stride = 1.0 / stride as f32;
     let wobble_seed = rng.next_u64();
+
+    if let Some((mw, mh, ref mvals)) = ch.plane_mask {
+        let mwu = mw as usize;
+        let mhu = mh as usize;
+        let fx_base = ch.flow_dir[0];
+        let fy_base = ch.flow_dir[1];
+        for gy in 0..gh {
+            let py = by0 as f32 + gy as f32 * stride as f32;
+            for gx in 0..gw {
+                let px = bx0 as f32 + gx as f32 * stride as f32;
+                let gi = gy * gw + gx;
+                // Subtle organic wet-edge paper-tooth & fibre warp so plane washes feel hand-brushed!
+                let tooth_jit = (h_paper[gi] - 0.5) * (1.8 + 2.4 * ch.wet);
+                let wx = (px + (fbm_2d(px * 0.025, py * 0.025, 2, wobble_seed) - 0.5) * 4.5 + tooth_jit)
+                    .clamp(0.0, (mwu - 1) as f32);
+                let wy = (py + (fbm_2d(px * 0.025 + 11.3, py * 0.025 - 6.7, 2, wobble_seed ^ 0x5555) - 0.5) * 4.5 + tooth_jit)
+                    .clamp(0.0, (mhu - 1) as f32);
+                let m = sample_grid_bilinear(mvals, mwu, mhu, wx, wy);
+                if m > 0.015 {
+                    field[gi] = m.clamp(0.0, 1.0);
+                    u_init[gi] = fx_base;
+                    v_init[gi] = fy_base;
+                    // Subtle uneven brush-load pooling along flow direction (more pigment gathered at wash belly/end)
+                    let streak = 0.78 + 0.44 * fbm_2d(px * 0.004, py * 0.022, 3, wobble_seed ^ 0x9933);
+                    bead_w[gi] = streak;
+                }
+            }
+        }
+        return (field, u_init, v_init, bead_w);
+    }
+
+    if ch.points.is_empty() {
+        return (field, u_init, v_init, bead_w);
+    }
 
     if ch.fill_polygon && ch.points.len() >= 3 {
         let poly: Vec<(f32, f32)> = ch
@@ -783,17 +936,18 @@ fn rasterize_organic_brush(
             .iter()
             .map(|p| ((p.x - bx0 as f32) * inv_stride, (p.y - by0 as f32) * inv_stride))
             .collect();
-        let wobble_amp = ((gw.min(gh) as f32) * 0.055).clamp(3.0, 18.0);
+        let wobble_amp = ((gw.min(gh) as f32) * 0.012).clamp(1.0, 4.5);
         for gy in 0..gh {
             let y = gy as f32 + 0.5;
             let yn = y / gh.max(1) as f32;
             for gx in 0..gw {
                 let x = gx as f32 + 0.5;
                 let xn = x / gw.max(1) as f32;
-                let wx = x + (fbm_2d(x * 0.032, y * 0.032, 3, wobble_seed) - 0.5) * wobble_amp * 2.0;
-                let wy = y + (fbm_2d(x * 0.032 + 13.7, y * 0.032 - 8.3, 3, wobble_seed ^ 0x5555) - 0.5) * wobble_amp * 2.0;
+                let gi = gy * gw + gx;
+                let tooth_jit = (h_paper[gi] - 0.5) * 2.2;
+                let wx = x + (fbm_2d(x * 0.06, y * 0.06, 2, wobble_seed) - 0.5) * wobble_amp * 2.0 + tooth_jit;
+                let wy = y + (fbm_2d(x * 0.06 + 13.7, y * 0.06 - 8.3, 2, wobble_seed ^ 0x5555) - 0.5) * wobble_amp * 2.0 + tooth_jit;
                 if point_in_poly(wx, wy, &poly) {
-                    let gi = gy * gw + gx;
                     field[gi] = 0.88;
                     u_init[gi] = 0.14;
                     v_init[gi] = 0.22;
@@ -988,33 +1142,4 @@ fn sample_grid_bilinear(grid: &[f32], w: usize, h: usize, x: f32, y: f32) -> f32
     let top = v00 + (v10 - v00) * fx;
     let bot = v01 + (v11 - v01) * fx;
     top + (bot - top) * fy
-}
-
-/// Box blur with edge-clamped borders so canvas boundaries never create artificial rim stripes.
-fn box_blur_2d_clamped(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
-    let mut tmp = vec![0.0f32; w * h];
-    let mut dst = vec![0.0f32; w * h];
-    let r = radius as i32;
-    let inv = 1.0 / (2 * r + 1) as f32;
-    for y in 0..h {
-        for x in 0..w {
-            let mut sum = 0.0f32;
-            for dx in -r..=r {
-                let nx = (x as i32 + dx).clamp(0, w as i32 - 1) as usize;
-                sum += src[y * w + nx];
-            }
-            tmp[y * w + x] = sum * inv;
-        }
-    }
-    for y in 0..h {
-        for x in 0..w {
-            let mut sum = 0.0f32;
-            for dy in -r..=r {
-                let ny = (y as i32 + dy).clamp(0, h as i32 - 1) as usize;
-                sum += tmp[ny * w + x];
-            }
-            dst[y * w + x] = sum * inv;
-        }
-    }
-    dst
 }

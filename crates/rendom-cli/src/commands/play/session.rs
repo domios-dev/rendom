@@ -176,6 +176,7 @@ pub(super) fn tell_position(
     chosen: Option<&str>,
     selected_key: Option<usize>,
     owner: &super::super::together::OwnerView,
+    jobs: &super::super::jobs_feed::JobsView,
 ) -> Value {
     let frame = displayed.picture.job.frame;
     let lens = displayed
@@ -288,6 +289,7 @@ pub(super) fn tell_position(
                 .map(|o| o.name.as_str())
                 .collect::<Vec<_>>(),
         },
+        "jobs": jobs.json,
         "camera": lens.map(|lens| camera::describe(lens, displayed.picture.job.camera.is_some())),
     })
 }

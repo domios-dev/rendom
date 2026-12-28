@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 pub(super) const DEFAULT_PORT: u16 = 47841;
 const LIMIT: usize = 4096;
+const REPLY_LIMIT: u64 = 256 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(3);
 
 fn usage(message: impl Into<String>) -> Error {
@@ -67,6 +68,9 @@ pub(super) struct Request {
     pub reclaim: Option<Option<String>>,
     pub dismiss_superseded: Option<Option<String>>,
     pub apply_legacy: bool,
+    pub jobs_open: Option<bool>,
+    pub job_stop: Option<String>,
+    pub job_first: Option<String>,
     pub tool: Option<EditMode>,
     pub copy_camera: bool,
     pub picture: Option<(std::path::PathBuf, bool)>,
@@ -661,6 +665,31 @@ impl Request {
                 "apply_legacy" => {
                     request.apply_legacy = boolean()?;
                 }
+                "jobs" => {
+                    request.jobs_open = Some(if let Some(b) = value.as_bool() {
+                        b
+                    } else {
+                        match text()?.as_str() {
+                            "on" | "open" | "true" => true,
+                            "off" | "close" | "false" => false,
+                            _ => return Err(usage("jobs needs on or off")),
+                        }
+                    });
+                }
+                "job_stop" => {
+                    let id = text()?;
+                    if id.is_empty() {
+                        return Err(usage("job_stop needs a job id or all"));
+                    }
+                    request.job_stop = Some(id);
+                }
+                "job_first" => {
+                    let id = text()?;
+                    if id.is_empty() {
+                        return Err(usage("job_first needs a job id"));
+                    }
+                    request.job_first = Some(id);
+                }
                 "tool" => {
                     request.tool = Some(match text()?.as_str() {
                         "move" => EditMode::Move,
@@ -789,6 +818,33 @@ pub(super) fn plain(words: &[String]) -> Result<Value, Error> {
                     Value::Bool(true)
                 };
                 fields.insert("dismiss_superseded".into(), target);
+                continue;
+            }
+            "--jobs" if verb == "show" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| usage("--jobs needs on or off"))?;
+                if fields.insert("jobs".into(), Value::String(value.clone())).is_some() {
+                    return Err(usage("--jobs was given twice"));
+                }
+                continue;
+            }
+            "--job-stop" if verb == "show" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| usage("--job-stop needs a job id or all"))?;
+                if fields.insert("job_stop".into(), Value::String(value.clone())).is_some() {
+                    return Err(usage("--job-stop was given twice"));
+                }
+                continue;
+            }
+            "--job-first" if verb == "show" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| usage("--job-first needs a job id"))?;
+                if fields.insert("job_first".into(), Value::String(value.clone())).is_some() {
+                    return Err(usage("--job-first was given twice"));
+                }
                 continue;
             }
             "--key-set" if verb == "show" => {
@@ -1160,7 +1216,7 @@ pub(super) fn tell(port: u16, raw: &str) -> Result<Value, Error> {
         writeln!(stream, "{payload}")?;
         let mut answer = String::new();
         BufReader::new(stream)
-            .take(LIMIT as u64)
+            .take(REPLY_LIMIT)
             .read_line(&mut answer)?;
         Ok(answer)
     };

@@ -63,6 +63,7 @@ fn subdivided_box(sub: usize) -> Mesh {
         moments: Vec::new(),
         patterns: Vec::new(),
         skeleton: None,
+        foliage: None,
         ignored: Vec::new(),
     }
 }
@@ -130,6 +131,7 @@ fn subdivided_sphere(seg_u: usize, seg_v: usize, radius: f32) -> Mesh {
         moments: Vec::new(),
         patterns: Vec::new(),
         skeleton: None,
+        foliage: None,
         ignored: Vec::new(),
     }
 }

@@ -52,6 +52,7 @@ fn skin(across: u32, down: u32, at: impl Fn(f32, f32) -> Vec3) -> Mesh {
         moments: Vec::new(),
         patterns: Vec::new(),
         skeleton: None,
+        foliage: None,
         ignored: Vec::new(),
     };
     for (row, column) in (0..=down).flat_map(|row| (0..=across).map(move |column| (row, column))) {
@@ -583,12 +584,31 @@ fn what_a_picture_cuts_out_lets_rays_through() {
     println!("near: {on_card} on the card, {other} other");
     assert!(on_card > 10_000 && other < 20, "{other}");
 
-    // so far that the whole picture is smaller than a pixel
-    let (hits, free) = ask(world(), &[1, 1], &now, &close(900.0));
-    let upper: Vec<bool> = rays.iter().zip(&hits).filter(|(ray, _)| !is_solid(ray_at(ray)[2])).map(|(_, hit)| hit.piece == 1).collect();
+    // so far that the whole picture is smaller than a pixel:
+    // the 16-dot mip floor conserves total coverage over the full card while keeping empty outer corners clear!
+    let far_rays: Vec<Ray> = (0..20_000)
+        .map(|_| {
+            let to = [2.0 * dice.next() - 1.0, 0.0, dice.next()];
+            let from = [2.0 * dice.next() - 1.0, -4.0, 2.0 * dice.next() - 1.0];
+            Ray { from, farthest: 5.0, way: normalize(sub(to, from)), travelled: 900.0 }
+        })
+        .collect();
+    let (hits, free) = ask(world(), &[1, 1], &now, &far_rays);
+    let upper: Vec<bool> = far_rays.iter().zip(&hits).filter(|(ray, _)| !is_solid(ray_at(ray)[2])).map(|(_, hit)| hit.piece == 1).collect();
     let held = upper.iter().filter(|held| **held).count() as f32 / upper.len() as f32;
     println!("far: {held} of {share}");
     assert!((held - share).abs() < 0.02, "{held} {share}");
+    // Empty outer corner (x in [0.94, 0.99], z in [0.94, 0.99]) must stay empty — never smeared into a box!
+    let corner_hits = far_rays
+        .iter()
+        .zip(&hits)
+        .filter(|(ray, _)| {
+            let [x, _, z] = ray_at(ray);
+            x > 0.94 && z > 0.94
+        })
+        .filter(|(_, hit)| hit.piece == 1)
+        .count();
+    assert_eq!(corner_hits, 0, "16-dot mip floor must keep empty card corners transparent at 900 m");
     assert!(hits.iter().zip(&free).all(|(hit, free)| (*free == 0) == (hit.distance >= 0.0)));
 }
 
