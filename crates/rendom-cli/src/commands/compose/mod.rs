@@ -202,7 +202,7 @@ pub const COMMANDS: &[Command] = &[
             TIME,
         ],
         example: Example {
-            command: "rendom compose find --subject ball --mood heroic --scene scene.json --out out/views.png",
+            command: "rendom compose find --subject pillar --mood heroic --scene scene.json --out out/views.png",
             needs_gpu: true,
             expect: "Numbered sheet PNG, .compose.json session, and data.views with wishes, light preset, and outsider flags.",
         },
