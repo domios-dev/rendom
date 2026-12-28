@@ -1578,7 +1578,12 @@ impl<'a> Look<'a> {
                     snow: snow.get(&o.look).copied().unwrap_or(0.0),
                     unlit: u32::from(unlit),
                     parts: parts.get(&o.name).copied().unwrap_or(0),
-                    mesh: u32::from(matches!(&o.build, rendom_scene::Build::Mesh { .. })),
+                    mesh: if matches!(&o.build, rendom_scene::Build::Mesh { .. }) {
+                        1 | (u32::from(self.families.get(&o.look) == Some(&Family::Plain)
+                            && blocks[&o.look].own.plain.rim_receiver >= 0.5) << 1)
+                    } else {
+                        0
+                    },
                 })
             })
             .collect();

@@ -14,6 +14,7 @@ param_block! {
         metal:     number "share", 0.0 to 1.0, [0.0], "0 is stone or paint, 1 is bare metal whose reflections carry its colour";
         mirror:    number "share", 0.0 to 0.2, [0.04], "how much it mirrors, seen from straight above";
         chalk:     number "share", 0.0 to 1.0, [0.3], "how flat and dusty the colour looks from the side";
+        rim_receiver: number "switch", 0.0 to 1.0, [0.0], "1 marks this material for a restricted screen-space rim";
         glow:      colour "linear", 0.0 to 25.0, [[0.0, 0.0, 0.0]], "light of its own";
         snow:      number "share", 0.0 to 1.0, [0.0], "snow on what looks up: 0 none, 0.5 on flat places, 1 on roofs as well";
     }
@@ -47,6 +48,10 @@ param_block! {
         edge_wide: number "m", 0.005 to 0.2, [0.03, 0.03], "width of these lines on the stone";
         draw_wide: number "share", 0.02 to 1.0, [0.30, 0.30], "how far this line reaches into the form";
         screen_width: number "pixels", 0.0 to 6.0, [0.0, 0.0], "width inside the lit silhouette of a mesh; 0 switches the screen-space line off";
+        screen_falloff: number "share", 0.0 to 1.0, [0.0, 0.0], "taper the line as the silhouette turns away from the light";
+        screen_aim: number "share", 0.0 to 1.0, [0.0, 0.0], "for the screen-space line, blend from the light direction to a point at aim";
+        screen_depth_gap: number "m", 0.0 to 5.0, [0.0, 0.0], "minimum separation behind the line, so close neighbors do not receive a line between them";
+        screen_marked: number "switch", 0.0 to 1.0, [0.0, 0.0], "1 draws the screen-space line only on meshes with rim_receiver enabled";
         aside: number "degrees", -180.0 to 180.0, [0.0, 0.0], "turns a light that names a thing (`lights`, `behind`) to the right of it, seen by the camera";
         above: number "degrees", -90.0 to 90.0, [0.0, 0.0], "the same upwards";
     }
@@ -388,6 +393,10 @@ pub const KINDS: [LookKind; 20] = [
             "edges",
             "draw_wide",
             "screen_width",
+            "screen_falloff",
+            "screen_aim",
+            "screen_depth_gap",
+            "screen_marked",
             "colour",
         ],
     ),
