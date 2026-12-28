@@ -54,18 +54,9 @@ ConstantBuffer<Finish> finish;
 
 Texture2D<float4> picture;
 StructuredBuffer<Post> post;
-Texture2D<float4> glow0;
-Texture2D<float4> glow1;
-Texture2D<float4> glow2;
+Texture2D<float4> glow;
+SamplerState linear_sampler;
 RWStructuredBuffer<uint> result_rgba8;
-
-float3 between(Texture2D<float4> t, float2 at)
-{
-    float2 q = clamp(at * float2(finish.small_size) - 0.5, float2(0.0), float2(finish.small_size) - 1.0);
-    uint2 a = uint2(q), b = min(a + 1, finish.small_size - 1);
-    float2 f = q - float2(a);
-    return lerp(lerp(t[a].rgb, t[uint2(b.x, a.y)].rgb, f.x), lerp(t[uint2(a.x, b.y)].rgb, t[b].rgb, f.x), f.y);
-}
 
 [shader("compute")] [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -73,11 +64,15 @@ void main(uint3 id : SV_DispatchThreadID)
     if (any(id.xy >= finish.size)) return;
     Post p = post[0];
     float3 c = picture[id.xy].rgb;
-    float2 at = (float2(id.xy) + 0.5) / float2(finish.size);
-    float3 w = bloom_weights(p);
-    c = with_bloom(c, w.x * between(glow0, at) + w.y * between(glow1, at) + w.z * between(glow2, at), p);
+    if (p.bloom > 0.0)
+    {
+        float2 at = (float2(id.xy) + 0.5) / float2(finish.size);
+        c = with_bloom(c, glow.SampleLevel(linear_sampler, at, 0.0).rgb, p);
+    }
     c = encode(tone_curve(c, p));
-    c = saturate(with_grain(c, grain(id.xy, float(finish.size.y), finish.frame, p), p));
+    if (p.grain > 0.0)
+        c = with_grain(c, grain(id.xy, float(finish.size.y), finish.frame, p), p);
+    c = saturate(c);
     uint3 q = uint3(round(c * 255.0));
     result_rgba8[id.y * finish.size.x + id.x] = q.x | (q.y << 8u) | (q.z << 16u) | 0xff000000u;
 }

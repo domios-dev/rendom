@@ -77,3 +77,43 @@ void main(uint3 id : SV_DispatchThreadID)
     result[id.y * finish.size.x + id.x] = saturate(with_grain(c, grain(id.xy, float(finish.size.y), finish.frame, p), p));
 }
 #endif
+
+#if COMBINE_GLOW
+StructuredBuffer<Post> post;
+Texture2D<float4> glow0;
+Texture2D<float4> glow1;
+Texture2D<float4> glow2;
+RWTexture2D<float4> result;
+[shader("compute")] [numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= finish.small_size)) return;
+    float3 w = bloom_weights(post[0]);
+    float3 g = w.x * glow0[id.xy].rgb + w.y * glow1[id.xy].rgb + w.z * glow2[id.xy].rgb;
+    result[id.xy] = float4(g, 1.0);
+}
+#endif
+
+#if LAST_COMBINED
+Texture2D<float4> picture;
+StructuredBuffer<Post> post;
+Texture2D<float4> glow;
+SamplerState linear_sampler;
+RWStructuredBuffer<float3> result;
+[shader("compute")] [numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= finish.size)) return;
+    Post p = post[0];
+    float3 c = picture[id.xy].rgb;
+    if (p.bloom > 0.0)
+    {
+        float2 at = (float2(id.xy) + 0.5) / float2(finish.size);
+        c = with_bloom(c, glow.SampleLevel(linear_sampler, at, 0.0).rgb, p);
+    }
+    c = encode(tone_curve(c, p));
+    if (p.grain > 0.0)
+        c = with_grain(c, grain(id.xy, float(finish.size.y), finish.frame, p), p);
+    result[id.y * finish.size.x + id.x] = saturate(c);
+}
+#endif
