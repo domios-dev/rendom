@@ -1,9 +1,9 @@
 use super::control::{self, Server};
-use super::timeline::{Timeline, View};
+use super::timeline::{Choice, Controls, Layout, Timeline, View, same_shape};
 use super::window::{self, Input};
 use super::{
-    Asked, LiveScene, NextAction, PlayClock, PlayStopGuard, SAVE_POLL, ShotSpan, WAIT_STEP,
-    initial_window_size, load_live, log, resolve_moment, shown,
+    Asked, LiveScene, NextAction, PlayClock, PlayStopGuard, SAVE_POLL, Selection, ShotSpan,
+    WAIT_STEP, initial_window_size, load_live, log, resolve_moment, shown,
 };
 use crate::commands::watch::Files;
 use minifb::{ScaleMode, Window, WindowOptions};
@@ -76,6 +76,7 @@ impl Worker {
         gpu: Arc<Device>,
         cache: Arc<Mutex<Cache>>,
         asked: Arc<Asked>,
+        selection: Selection,
         placement: StartAt,
         loaded: Option<LiveScene>,
     ) -> Result<Self, Error> {
@@ -86,7 +87,7 @@ impl Worker {
             .name("rendom play render".into())
             .spawn(move || {
                 let beginning = || -> Result<(), Error> {
-                    let live = loaded.map_or_else(|| load_live(&asked), Ok)?;
+                    let live = loaded.map_or_else(|| load_live(&asked, &selection), Ok)?;
                     let folder = asked
                         .scene
                         .parent()
@@ -98,7 +99,9 @@ impl Worker {
                         folder,
                     };
                     let quality = &live.quality;
-                    let final_quality = Quality::named(Quality::FILM)?.for_frame(film.scene.frame);
+                    let mut final_quality =
+                        Quality::named(Quality::FILM)?.for_frame(film.scene.frame);
+                    final_quality.size = quality.size;
                     let mut renderer = open(&gpu, &cache, film, quality)?;
                     let frame = match placement {
                         StartAt::Initial => asked
@@ -263,6 +266,7 @@ fn finish(
 }
 
 struct Candidate {
+    settings: bool,
     worker: Worker,
     changed: Vec<String>,
     stale: bool,
@@ -301,6 +305,7 @@ struct Displayed {
     size: (usize, usize),
     visible: bool,
     status: Option<String>,
+    quality_name: String,
 }
 
 impl Displayed {
@@ -313,6 +318,7 @@ impl Displayed {
         scene: &SceneInfo,
         clock: &PlayClock,
         input: &Input,
+        selection: &Selection,
         status: Option<&str>,
         refining: bool,
         now: Instant,
@@ -339,13 +345,23 @@ impl Displayed {
                 format!("final {samples}/{}", scene.final_samples)
             }
             Some(_) => Quality::FILM.into(),
-            None => scene.quality_name.clone(),
+            None => self.quality_name.clone(),
         };
         let start = Instant::now();
+        let scale = window::scale(window);
+        let selected = if selection.manual_quality || selection.quality == Quality::FILM {
+            selection.quality.as_str()
+        } else {
+            &scene.quality_name
+        };
+        let resolution = selection
+            .size
+            .filter(|&size| same_shape(size, scene.quality.size))
+            .unwrap_or(scene.quality.size);
         let band = timeline.draw(
             gpu,
             self.size,
-            window::scale(window),
+            scale,
             View {
                 span: &scene.span,
                 frame,
@@ -357,13 +373,21 @@ impl Displayed {
                 loop_range: clock.has_loop().then(|| clock.range()),
                 help: input.help.then_some(window::HELP),
                 status,
+                controls: Controls {
+                    selected,
+                    resolution,
+                    pixels: input.pixels(),
+                    menu: input.menu,
+                },
             },
         )?;
         swapchain
-            .present_with_band(
+            .present_view(
                 &self.picture.image,
                 (self.size.0 as u32, self.size.1 as u32),
                 band,
+                input.viewport(),
+                Layout::reserved(self.size, scale),
             )
             .map_err(rendom_render::error::of_card)?;
         Ok(start.elapsed().as_secs_f64() * 1e3)
@@ -391,6 +415,8 @@ fn tell_position(clock: &PlayClock, displayed: &Displayed, scene: &SceneInfo) ->
         "seconds": f64::from(frame) / scene.span.fps,
         "cut": scene.span.cut_at(frame).map(|cut| cut.name.as_str()),
         "paused": clock.is_paused(),
+        "quality": displayed.quality_name,
+        "size": [displayed.picture.image.desc().width, displayed.picture.image.desc().height],
         "range": clock.full_range(),
         "loop": clock.has_loop().then(|| clock.range()),
     })
@@ -399,7 +425,13 @@ fn tell_position(clock: &PlayClock, displayed: &Displayed, scene: &SceneInfo) ->
 pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let _stop = PlayStopGuard::install();
     rendom_scene::keep_tables();
-    let live = load_live(&asked)?;
+    let mut selection = Selection {
+        quality: asked.quality.clone(),
+        size: None,
+        manual_quality: false,
+        paused: asked.paused,
+    };
+    let live = load_live(&asked, &selection)?;
     if let Some(at) = &asked.at {
         resolve_moment(at, &live.time.time)?;
     }
@@ -429,7 +461,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let mut window = Window::new(
         "RENDOM play",
         win_w,
-        win_h,
+        win_h + 110,
         WindowOptions {
             resize: true,
             scale_mode: ScaleMode::AspectRatioStretch,
@@ -457,6 +489,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         gpu.clone(),
         cache.clone(),
         asked.clone(),
+        selection.clone(),
         StartAt::Initial,
         Some(live),
     )?;
@@ -485,6 +518,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         size: (w, h),
         visible: false,
         status: None,
+        quality_name: scene.quality_name.clone(),
     };
     let now = Instant::now();
     let mut clock = PlayClock::new(
@@ -502,6 +536,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let mut stats = Stats::default();
     let mut candidate: Option<Candidate> = None;
     let mut reload_names = Vec::new();
+    let mut settings_pending = false;
     let mut status = None;
     let mut pending: Option<Pending> = None;
     let mut seek = false;
@@ -517,6 +552,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         &scene,
         &clock,
         &input,
+        &selection,
         scene.quality_note,
         false,
         now,
@@ -541,7 +577,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     loop {
         window.update();
         let now = Instant::now();
-        let change = input.poll(&window, &mut clock, &scene.span, status.is_some(), now);
+        let was_paused = clock.is_paused();
+        let change = input.poll(&window, &mut clock, &scene.span, scene.quality.size, now);
         if change.quit {
             break;
         }
@@ -561,6 +598,29 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 }
                 Ok(false) => control::reply(socket, Ok(tell_position(&clock, &displayed, &scene))),
                 Err(error) => control::reply(socket, Err(error)),
+            }
+        }
+
+        let selection_changed = match change.selection {
+            Some(Choice::Quality(quality)) => {
+                selection.quality = quality.into();
+                selection.manual_quality = true;
+                true
+            }
+            Some(Choice::Resolution(size)) => {
+                selection.size = Some(size);
+                true
+            }
+            _ => false,
+        };
+        if selection_changed
+            || (selection.quality == Quality::FILM && was_paused != clock.is_paused())
+        {
+            selection.paused = clock.is_paused();
+            settings_pending = true;
+            cancel = true;
+            if let Some(candidate) = &mut candidate {
+                candidate.stale = true;
             }
         }
 
@@ -587,7 +647,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 if !opening.stale {
                     match result {
                         Ok(opened) => {
-                            stats.reloads += 1;
+                            stats.reloads += u64::from(!opening.changed.is_empty());
                             status = None;
                             scene = opened.scene;
                             files.follow_shaders(&scene.shaders);
@@ -602,25 +662,39 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             clock.seek(scene.span.playable(clock.current_frame(), true), now);
                             if opened.picture.job.frame == clock.current_frame() {
                                 displayed.picture = opened.picture;
+                                displayed.quality_name = scene.quality_name.clone();
                                 repaint = true;
                                 seek = false;
                             } else {
                                 seek = true;
                             }
-                            if clock.is_paused() && scene.quality_note.is_none() {
+                            if !opening.settings
+                                && clock.is_paused()
+                                && scene.quality_note.is_none()
+                                && scene.quality_name != Quality::FILM
+                            {
                                 clean = true;
                             }
                             log(
                                 "play",
                                 format!(
-                                    "reload {} ready in {:.1} ms",
-                                    opening.changed.join(", "),
+                                    "{} ready in {:.1} ms",
+                                    if opening.changed.is_empty() {
+                                        format!(
+                                            "{} at {}×{}",
+                                            scene.quality_name,
+                                            scene.quality.size[0],
+                                            scene.quality.size[1]
+                                        )
+                                    } else {
+                                        format!("reload {}", opening.changed.join(", "))
+                                    },
                                     opening.window_started.elapsed().as_secs_f64() * 1e3
                                 ),
                             );
                         }
                         Err(error) => {
-                            stats.reload_errors += 1;
+                            stats.reload_errors += u64::from(!opening.changed.is_empty());
                             let line = save_error(
                                 &error,
                                 opening.changed.first().map_or("scene", String::as_str),
@@ -633,12 +707,15 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 }
             }
         }
-        if candidate.is_none() && !reload_names.is_empty() {
+        if candidate.is_none() && (settings_pending || !reload_names.is_empty()) {
+            selection.paused = clock.is_paused();
             candidate = Some(Candidate {
+                settings: std::mem::take(&mut settings_pending),
                 worker: Worker::start(
                     gpu.clone(),
                     cache.clone(),
                     asked.clone(),
+                    selection.clone(),
                     StartAt::Reload(clock.current_frame()),
                     None,
                 )?,
@@ -662,6 +739,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 match worker.pictures.try_recv() {
                     Ok(Message::Preview(picture)) if !wait.cancelled => {
                         displayed.picture = picture;
+                        displayed.quality_name = Quality::FILM.into();
                         repaint = true;
                     }
                     Ok(Message::Preview(_)) | Err(mpsc::TryRecvError::Empty) => (),
@@ -685,6 +763,11 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             if picture.job.samples == Some(scene.final_samples) {
                                 clean = false;
                             }
+                            displayed.quality_name = if picture.job.samples.is_some() {
+                                Quality::FILM.into()
+                            } else {
+                                scene.quality_name.clone()
+                            };
                             displayed.picture = picture;
                             repaint = true;
                         }
@@ -706,8 +789,14 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             }) || pending
                 .as_ref()
                 .is_some_and(|pending| now - pending.began >= Duration::from_millis(100)));
+        let setting_wait = candidate
+            .as_ref()
+            .is_some_and(|candidate| candidate.settings);
         let line = status
             .as_deref()
+            .or(setting_wait.then_some("Drawing the selected picture"))
+            .or((!clock.is_paused() && selection.quality == Quality::FILM)
+                .then_some("Playing a preview of final"))
             .or(cloth_wait.then_some("Updating the cloth scene in the background"))
             .or(scene
                 .quality_note
@@ -725,15 +814,20 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 &scene,
                 &clock,
                 &input,
+                &selection,
                 line,
-                clean,
+                clean || setting_wait,
                 now,
             )?;
             stats.present_ms += present;
             stats.presented += 1;
         }
         if pending.is_none() {
-            let job = if seek && status.is_none() {
+            let waiting_for_preview =
+                setting_wait && !clock.is_paused() && scene.quality_name == Quality::FILM;
+            let job = if waiting_for_preview {
+                None
+            } else if seek && status.is_none() {
                 seek = false;
                 Some((
                     Job {

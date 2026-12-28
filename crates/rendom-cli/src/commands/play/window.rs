@@ -1,8 +1,10 @@
+use super::timeline::{Choice, Menu};
 use super::{PlayClock, ShotSpan, timeline};
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window};
+use rendom_gpu::Viewport;
 use std::time::{Duration, Instant};
 
-pub(super) const HELP: &str = "Space play/pause   ←/→ frame   ↑/↓ second   Home/End range   I/O loop (Shift clear)   [/] cuts   F full   H hide   Q/Esc close";
+pub(super) const HELP: &str = "Space play/pause · ←/→ frame · ↑/↓ sec · Home/End · I/O loop · Shift clears · [/] cuts · F full · H hide · Q/Esc";
 
 pub(super) struct Input {
     mouse: Option<(f32, f32)>,
@@ -10,6 +12,10 @@ pub(super) struct Input {
     mouse_down: bool,
     dragging: bool,
     hidden: bool,
+    pixels: bool,
+    pan: (i32, i32),
+    panning: bool,
+    pub menu: Option<Menu>,
     pub help: bool,
     display: native::Display,
 }
@@ -19,6 +25,7 @@ pub(super) struct Change {
     pub seek: bool,
     pub cancel_clean: bool,
     pub redraw: bool,
+    pub selection: Option<Choice>,
 }
 
 impl Input {
@@ -29,6 +36,10 @@ impl Input {
             mouse_down: false,
             dragging: false,
             hidden: false,
+            pixels: false,
+            pan: (0, 0),
+            panning: false,
+            menu: None,
             help: false,
             display: native::Display::default(),
         }
@@ -37,9 +48,23 @@ impl Input {
     pub fn visible(&self, paused: bool, now: Instant) -> bool {
         !self.hidden
             && (self.help
+                || self.menu.is_some()
                 || paused
+                || self.panning
                 || self.dragging
                 || now - self.last_move < Duration::from_secs(2))
+    }
+
+    pub fn viewport(&self) -> Viewport {
+        if self.pixels {
+            Viewport::Pixels { pan: self.pan }
+        } else {
+            Viewport::Fit
+        }
+    }
+
+    pub fn pixels(&self) -> bool {
+        self.pixels
     }
 
     pub fn poll(
@@ -47,7 +72,7 @@ impl Input {
         window: &Window,
         clock: &mut PlayClock,
         span: &ShotSpan,
-        has_status: bool,
+        aspect: [u32; 2],
         now: Instant,
     ) -> Change {
         let keys = window.get_keys_pressed(KeyRepeat::Yes);
@@ -60,6 +85,7 @@ impl Input {
             seek: false,
             cancel_clean: !keys.is_empty(),
             redraw: !keys.is_empty(),
+            selection: None,
         };
         if change.quit {
             return change;
@@ -73,6 +99,7 @@ impl Input {
         if once(Key::H) {
             self.hidden = !self.hidden;
             self.help = false;
+            self.menu = None;
             self.last_move = now;
         }
         if once(Key::Slash) && shift {
@@ -190,15 +217,67 @@ impl Input {
         let size = window.get_size();
         let scale = scale(window);
         if let Some((x, y)) = mouse {
-            let layout = timeline::Layout::new(size, scale, self.help || has_status);
-            if down
-                && !self.mouse_down
-                && visible
-                && layout.as_ref().is_some_and(|layout| layout.hit(x, y))
+            let layout = timeline::Layout::new(size, scale, self.menu);
+            if down && !self.mouse_down {
+                let click = layout.and_then(|layout| {
+                    visible
+                        .then(|| layout.click(x, y, self.menu, aspect))
+                        .flatten()
+                });
+                match click {
+                    Some(Choice::Menu(menu)) => {
+                        self.menu = (self.menu != Some(menu)).then_some(menu);
+                        change.redraw = true;
+                        change.cancel_clean = true;
+                    }
+                    Some(Choice::Pixels) => {
+                        self.pixels = !self.pixels;
+                        self.pan = (0, 0);
+                        self.menu = None;
+                        change.redraw = true;
+                    }
+                    Some(Choice::Dismiss) => {
+                        self.menu = None;
+                        change.redraw = true;
+                    }
+                    Some(selection) => {
+                        self.menu = None;
+                        change.redraw = true;
+                        change.cancel_clean = true;
+                        change.selection = Some(selection);
+                    }
+                    None if visible && layout.is_some_and(|layout| layout.hit(x, y)) => {
+                        self.dragging = true;
+                        clock.set_paused(true, now);
+                        change.redraw = true;
+                    }
+                    None if self.pixels
+                        && y < size
+                            .1
+                            .saturating_sub(timeline::Layout::reserved(size, scale) as usize)
+                            as f32 =>
+                    {
+                        self.panning = true;
+                        change.redraw = true;
+                    }
+                    None => (),
+                }
+            }
+            if self.panning
+                && down
+                && let Some((prev_x, prev_y)) = self.mouse
             {
-                self.dragging = true;
-                clock.set_paused(true, now);
-                change.redraw = true;
+                let delta = ((x - prev_x).round() as i32, (y - prev_y).round() as i32);
+                if delta != (0, 0) {
+                    let [w, h] = aspect.map(|side| side as i32);
+                    let x_limit = ((w - size.0 as i32).max(0) + 1) / 2;
+                    let area_h = size.1 as i32 - timeline::Layout::reserved(size, scale) as i32;
+                    let y_limit = ((h - area_h).max(0) + 1) / 2;
+                    self.pan.0 = self.pan.0.saturating_add(delta.0).clamp(-x_limit, x_limit);
+                    self.pan.1 = self.pan.1.saturating_add(delta.1).clamp(-y_limit, y_limit);
+                    change.redraw = true;
+                    change.cancel_clean = true;
+                }
             }
             if self.dragging
                 && down
@@ -213,6 +292,7 @@ impl Input {
         }
         if !down {
             self.dragging = false;
+            self.panning = false;
         }
         self.mouse = mouse;
         self.mouse_down = down;

@@ -47,6 +47,15 @@ pub struct Swapchain {
     render_finished: Vec<vk::Semaphore>,
 }
 
+/// How the picture is placed within the client area.
+#[derive(Clone, Copy, Default)]
+pub enum Viewport {
+    #[default]
+    Fit,
+    /// One output pixel per image pixel, with an offset from the centred picture.
+    Pixels { pan: (i32, i32) },
+}
+
 impl Device {
     /// Creates a Vulkan swapchain attached to `window`.
     ///
@@ -383,6 +392,18 @@ impl Swapchain {
         window_size: (u32, u32),
         band: Option<&Image>,
     ) -> Result<bool> {
+        self.present_view(src, window_size, band, Viewport::Fit, 0)
+    }
+
+    /// Presents a film picture at the selected scale and places the optional UI above it.
+    pub fn present_view(
+        &mut self,
+        src: &Image,
+        window_size: (u32, u32),
+        band: Option<&Image>,
+        viewport: Viewport,
+        bottom_space: u32,
+    ) -> Result<bool> {
         let core = self.core.clone();
         core.alive()?;
         if window_size.0 == 0 || window_size.1 == 0 {
@@ -448,19 +469,31 @@ impl Swapchain {
         let swap_img = self.images[image_index as usize];
         let render_done = self.render_finished[image_index as usize];
         let src_desc = src.desc();
-        let (dst_x0, dst_y0, dst_x1, dst_y1) = fit_aspect(
-            src_desc.width,
-            src_desc.height,
-            self.extent.width,
-            self.extent.height,
-        );
-        let need_clear = dst_x0 > 0
-            || dst_y0 > 0
-            || dst_x1 < self.extent.width as i32
-            || dst_y1 < self.extent.height as i32;
-        let exact_1to1 = !need_clear
-            && src_desc.width == self.extent.width
-            && src_desc.height == self.extent.height;
+        let picture_height = self.extent.height.saturating_sub(bottom_space).max(1);
+        let (src_x, src_y, dst_x, dst_y, exact_1to1) = match viewport {
+            Viewport::Fit => {
+                let (x0, y0, x1, y1) = fit_aspect(
+                    src_desc.width,
+                    src_desc.height,
+                    self.extent.width,
+                    picture_height,
+                );
+                (
+                    [0, src_desc.width as i32],
+                    [0, src_desc.height as i32],
+                    [x0, x1],
+                    [y0, y1],
+                    x1 - x0 == src_desc.width as i32 && y1 - y0 == src_desc.height as i32,
+                )
+            }
+            Viewport::Pixels { pan } => {
+                let (src_x, dst_x) = pixel_axis(src_desc.width, self.extent.width, pan.0);
+                let (src_y, dst_y) = pixel_axis(src_desc.height, picture_height, pan.1);
+                (src_x, src_y, dst_x, dst_y, true)
+            }
+        };
+        let need_clear =
+            dst_x != [0, self.extent.width as i32] || dst_y != [0, self.extent.height as i32];
 
         let pool = self.frames[slot].pool;
         let cb = self.frames[slot].cb;
@@ -569,23 +602,27 @@ impl Swapchain {
             let region = [vk::ImageBlit {
                 src_subresource: subresource,
                 src_offsets: [
-                    vk::Offset3D { x: 0, y: 0, z: 0 },
                     vk::Offset3D {
-                        x: src_desc.width as i32,
-                        y: src_desc.height as i32,
+                        x: src_x[0],
+                        y: src_y[0],
+                        z: 0,
+                    },
+                    vk::Offset3D {
+                        x: src_x[1],
+                        y: src_y[1],
                         z: 1,
                     },
                 ],
                 dst_subresource: subresource,
                 dst_offsets: [
                     vk::Offset3D {
-                        x: dst_x0,
-                        y: dst_y0,
+                        x: dst_x[0],
+                        y: dst_y[0],
                         z: 0,
                     },
                     vk::Offset3D {
-                        x: dst_x1,
-                        y: dst_y1,
+                        x: dst_x[1],
+                        y: dst_y[1],
                         z: 1,
                     },
                 ],
@@ -802,6 +839,20 @@ fn choose_composite_alpha(supported: vk::CompositeAlphaFlagsKHR) -> vk::Composit
         }
     }
     vk::CompositeAlphaFlagsKHR::OPAQUE
+}
+
+fn pixel_axis(source: u32, client: u32, pan: i32) -> ([i32; 2], [i32; 2]) {
+    let source = source as i32;
+    let client = client as i32;
+    if source <= client {
+        let start = (client - source) / 2;
+        ([0, source], [start, start + source])
+    } else {
+        let crop = ((source - client) / 2)
+            .saturating_sub(pan)
+            .clamp(0, source - client);
+        ([crop, crop + client], [0, client])
+    }
 }
 
 /// Computes centered aspect-ratio-preserving blit destination bounds inside `(dst_w, dst_h)`.

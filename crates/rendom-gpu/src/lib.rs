@@ -41,4 +41,4 @@ pub use graphics::{
 pub use kernel::Kernel;
 pub use memory::{Buffer, Bytes, Format, Image, ImageDesc, Memory};
 pub use rendom_shader::{Error, Place, Result};
-pub use swapchain::Swapchain;
+pub use swapchain::{Swapchain, Viewport};

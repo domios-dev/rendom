@@ -806,6 +806,14 @@ fn initial_window_size([w, h]: [u32; 2]) -> (usize, usize) {
     )
 }
 
+#[derive(Clone)]
+struct Selection {
+    quality: String,
+    size: Option<[u32; 2]>,
+    manual_quality: bool,
+    paused: bool,
+}
+
 struct LiveScene {
     loaded: Loaded,
     time: LoadedTime,
@@ -815,7 +823,7 @@ struct LiveScene {
     quality_note: Option<&'static str>,
 }
 
-fn load_live(asked: &Asked) -> Result<LiveScene, Error> {
+fn load_live(asked: &Asked, selection: &Selection) -> Result<LiveScene, Error> {
     let usage = COMMANDS[0].usage;
     let read_time = || load_time(Some(&asked.scene), asked.time.as_deref(), usage);
     let mut time = None;
@@ -827,20 +835,38 @@ fn load_live(asked: &Asked) -> Result<LiveScene, Error> {
     })?;
     let time = time.map_or_else(read_time, Ok)?;
     let scene = &loaded.scene;
-    let fallback = matches!(asked.quality.as_str(), Quality::FAST | Quality::FAST_HALF)
-        && scene.film.distance.is_some()
-        && scene.objects.iter().any(|object| object.is_film_field());
+    let has_distance =
+        scene.film.distance.is_some() && scene.objects.iter().any(|object| object.is_film_field());
+    let playing_final = selection.quality == Quality::FILM && !selection.paused;
+    let requested = if playing_final {
+        Quality::FAST
+    } else {
+        &selection.quality
+    };
+    let fallback = matches!(requested, Quality::FAST | Quality::FAST_HALF)
+        && has_distance
+        && (!selection.manual_quality || playing_final);
     let quality_name = if fallback {
         Quality::DEFAULT
     } else {
-        &asked.quality
+        requested
     };
-    let samples = if fallback && !asked.samples_explicit {
-        1
+    let samples = if asked.samples_explicit {
+        Some(asked.samples)
+    } else if fallback {
+        Some(1)
+    } else if quality_name == Quality::FILM {
+        None
     } else {
-        asked.samples
+        Some(asked.samples)
     };
-    let quality = resolve_quality(Some(quality_name), Some(samples))?.for_frame(scene.frame);
+    let mut quality = resolve_quality(Some(quality_name), samples)?.for_frame(scene.frame);
+    if let Some(size) = selection
+        .size
+        .filter(|&size| timeline::same_shape(size, scene.frame))
+    {
+        quality.size = size;
+    }
     let quality_note = fallback.then_some("Draft draws this scene's film distance forms");
     if let Some(err) = Error::all(loaded.scene.check_time(&time.time))
         .or_else(|| Error::all(quality.check(&loaded.scene)))
