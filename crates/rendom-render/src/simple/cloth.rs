@@ -2,7 +2,7 @@
 
 pub(super) mod sheet;
 
-use super::cloth_support::{CLEARANCE, Support};
+use super::cloth_support::Support;
 use crate::identity::json;
 use crate::parts::Film;
 use rendom_core::math::{
@@ -49,7 +49,6 @@ struct LinkList {
     bind: Vec<Vec3>,
     across: Vec3,
     material: Material,
-    relax_at_rest: bool,
 }
 
 /// A surface sample retains the same four influences as the rendered corner.
@@ -277,7 +276,6 @@ impl Rig {
                 bind,
                 across,
                 material,
-                relax_at_rest: chain.kind == ClothKind::HeavyWool && chain.stiffness.is_none(),
             });
         }
         let mut body = Vec::new();
@@ -511,7 +509,7 @@ impl Rig {
                 let behind = dot(relative, back);
                 let offset = sub(relative, scale(back, behind));
                 let side = offset[0].hypot(offset[1]);
-                let clearance = CLEARANCE - 0.12 * side;
+                let clearance = list.material.width * 0.62 - 0.12 * side;
                 if behind < clearance {
                     *point = add(*point, scale(back, (clearance - behind) * 0.32));
                     *n = back;
@@ -528,9 +526,6 @@ impl Rig {
         to_world: impl Fn(Vec3) -> Vec3,
         center: Option<Vec3>,
         back: Option<Vec3>,
-        seated: bool,
-        ground: f32,
-        supports: &[(Support, WorldBox)],
         corrections: &mut [Vec<(Vec3, f32)>],
     ) {
         // Reuse the expanded bounds for all skinned probes in this pass.
@@ -588,14 +583,7 @@ impl Rig {
                 }
             }
             let point = to_world(point);
-            let mut support_push = [0.0, 0.0, (ground + CLEARANCE - point[2]).max(0.0)];
-            for (support, space) in supports {
-                let delta = support.correction(space, point);
-                if dot(delta, delta) > dot(support_push, support_push) {
-                    support_push = delta;
-                }
-            }
-            let mut push = scale(support_push, 2.0);
+            let mut push = [0.0; 3];
             let scarf = probe.free;
             let side = center.map(|center| {
                 let mut normal = [0.; 3];
@@ -640,14 +628,6 @@ impl Rig {
                 if !scarf && role == Region::Trunk && axial < 0.0 {
                     continue;
                 }
-                // The torso and head capsules meet at the collar. Their
-                // rounded ends would otherwise create a solid ledge there.
-                if scarf
-                    && ((role == Region::Trunk && axial > 1.0)
-                        || (role == Region::Head && axial < 0.0))
-                {
-                    continue;
-                }
                 let part = axial.clamp(0.0, 1.0);
                 let nearest = add(capsule.a, scale(axis, part));
                 let away = sub(point, nearest);
@@ -667,29 +647,13 @@ impl Rig {
                     // The joint bulges beyond the shaft when the limb bends.
                     // Taper that clearance to zero at the middle of the span.
                     let end = (part * 2. - 1.).powi(4);
-                    if seated {
-                        capsule.radius + 0.018 + lead
-                    } else {
-                        flank + front_clearance * opening + 0.006 * end * (1. - opening) + lead
-                    }
+                    flank + front_clearance * opening + 0.006 * end * (1. - opening) + lead
                 } else {
                     reach
                 };
                 if distance < reach && distance > 1e-7 {
                     let mut normal = scale(away, 1.0 / distance);
                     let outward = match role {
-                        Region::Leg
-                            if seated
-                                && !scarf
-                                && opening > 0.15
-                                && normal[2] > 0.0
-                                && axis[2].abs() < 0.65 * axis[0].hypot(axis[1]) =>
-                        {
-                            Some(unit(
-                                add([0.0, 0.0, 1.0], scale(side.unwrap_or_default(), 0.4)),
-                                [0.0, 0.0, 1.0],
-                            ))
-                        }
                         Region::Head | Region::Trunk if scarf => back,
                         Region::Leg | Region::Trunk => side,
                         _ => None,
@@ -699,6 +663,9 @@ impl Rig {
                         if along < 0.4 {
                             normal = unit(add(normal, scale(outward, 1.0 - along)), outward);
                         }
+                    }
+                    if scarf && matches!(role, Region::Head | Region::Trunk | Region::Arm) {
+                        normal = unit([normal[0], normal[1], normal[2].min(0.0)], normal);
                     }
                     // Give priority to external rigid obstacles, where
                     // the cloth has to slide between two bodies.
@@ -742,7 +709,6 @@ impl Rig {
         mesh: &Mesh,
         offset: Vec3,
         ground: f32,
-        supports: &[(Support, WorldBox)],
         wind: impl Fn(Vec3) -> Vec3,
     ) {
         let mut projected = Sample {
@@ -786,26 +752,6 @@ impl Rig {
                 );
                 unit([facing[0], facing[1], 0.], [0., -1., 0.])
             });
-        // A single forward leg is part of a stride. Both thighs flattening
-        // together indicate the change of posture that requires a fold.
-        let seated = back.is_some_and(|back| {
-            self.body
-                .iter()
-                .zip(&pose.capsules)
-                .filter(|(body, cap)| {
-                    let axis = sub(cap.b, cap.a);
-                    body.role == Region::Leg
-                        && body.point_a[2] > body.point_b[2]
-                        && -dot(axis, back) > 0.65 * dot(axis, axis).sqrt()
-                })
-                .take(2)
-                .count()
-                == 2
-        });
-        for ((chain, list), authored) in chains.iter_mut().zip(&self.chains).zip(&pose.authored) {
-            let hangs_below_floor = authored.last().is_some_and(|p| p[2] < ground - 0.02);
-            chain.set_drape(!list.material.free_root && (seated || hangs_below_floor));
-        }
         cloth::step(
             chains,
             &pose.authored,
@@ -827,9 +773,6 @@ impl Rig {
                     to_world,
                     center,
                     back,
-                    seated,
-                    ground,
-                    supports,
                     &mut corrections,
                 );
                 for ((chain, changes), normal) in
@@ -1041,7 +984,11 @@ pub(super) fn history(
         .iter()
         .filter(|(name, _)| is_pose_track(&object.name, name.as_str()))
         .collect();
-    let touches = touched(object);
+    let touches = if sheet.is_some() {
+        touched(object)
+    } else {
+        &[]
+    };
     let targets: Vec<_> = touches
         .iter()
         .map(|name| {
@@ -1202,8 +1149,8 @@ pub(super) fn history(
         return Ok(history);
     }
     let rig = links.expect("links prepared without a sheet");
-    let ahead = read(Tick((start.0 + STEP).min(end.0 - 1)), &mut supports)?;
     let first = read(start, &mut supports)?;
+    let ahead = read(Tick((start.0 + STEP).min(end.0 - 1)), &mut supports)?;
     let pose = rig.pose(&first, mesh);
     let next = rig.pose(&ahead, mesh);
     let velocities: Vec<_> = pose
@@ -1226,17 +1173,13 @@ pub(super) fn history(
         .zip(&rig.chains)
         .zip(&velocities)
         .map(|((p, chain), &v)| {
-            let mut simulation = Chain::new(
+            Chain::new(
                 p.iter()
                     .map(|&p| sub(p, scale(v, pre as f32 * cloth::DT)))
                     .collect(),
                 chain.material,
                 v,
-            );
-            if chain.relax_at_rest {
-                simulation.relax_at_rest();
-            }
-            simulation
+            )
         })
         .collect();
     let entry = if first.space.middle != ahead.space.middle {
@@ -1280,7 +1223,6 @@ pub(super) fn history(
             mesh,
             scale(entry, t),
             ground,
-            &supports,
             |p| wind_at(Tick(start.0 - (step - 1) * STEP), p),
         );
     }
@@ -1353,16 +1295,9 @@ pub(super) fn history(
             }
         }
         if i != 0 || pre == 0 {
-            rig.advance(
-                &mut chains,
-                &pose,
-                &sample,
-                mesh,
-                [0.0; 3],
-                ground,
-                &supports,
-                |p| wind_at(tick, p),
-            );
+            rig.advance(&mut chains, &pose, &sample, mesh, [0.0; 3], ground, |p| {
+                wind_at(tick, p)
+            });
         }
         previous = Some((sample.clock, sample.space.turn, pose));
         rig.skin(&chains, &mut sample, mesh);
@@ -1372,7 +1307,14 @@ pub(super) fn history(
         history.jumps.push(jump);
     }
     let history = Arc::new(history);
-    remember(&mut cache, key, &history);
+    // Keep recently used shots, subject to a memory budget. A single long shot still fits as a unit.
+    while cache.iter().map(|(_, h)| h.bones.len()).sum::<usize>() + history.bones.len() > 2_500_000
+    {
+        if cache.pop_front().is_none() {
+            break;
+        }
+    }
+    cache.push_back((key, Arc::clone(&history)));
     Ok(history)
 }
 
@@ -1866,7 +1808,8 @@ mod tests {
         let Build::Mesh { cloth_setup, .. } = &mut scene.objects[0].build else {
             unreachable!()
         };
-        *cloth_setup = Some(serde_json::from_value(json!({"touch": ["bench"]})).unwrap());
+        *cloth_setup =
+            Some(serde_json::from_value(json!({"kind": "sheet", "touch": ["bench"]})).unwrap());
         scene.objects.push(
             serde_json::from_value(json!({
                 "name": "bench", "class": "free", "at": [0,0,1.5], "size": [1,1,1],
@@ -1956,9 +1899,7 @@ mod tests {
                     .map(|(list, points)| Chain::new(points.clone(), list.material, [0.; 3]))
                     .collect();
                 for _ in 0..360 {
-                    rig.advance(&mut chains, &pose, &body, &mesh, [0.; 3], 0., &[], |_| {
-                        [0.; 3]
-                    });
+                    rig.advance(&mut chains, &pose, &body, &mesh, [0.; 3], 0., |_| [0.; 3]);
                 }
                 for (list, chain) in rig
                     .chains

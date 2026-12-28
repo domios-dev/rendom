@@ -54,7 +54,7 @@ The default `links` solver moves the cloth chains at 120 Hz. Override its body c
 
 Set `build.cloth_setup.kind` to `"sheet"` for cloth that bends across its surface at 60 Hz. The sewn edge follows the rig. The sheet uses the posed mesh for contact and takes wind pressure and drag along its faces. Its history is reused from disk for matching inputs. Set `RENDOM_CLOTH_CACHE_BYTES=0` to disable this cache.
 
-Cloth rests on the floor at Z = 0 by default, or at the scene wind's `ground` height. Set `build.cloth_setup.touch` to a list of object names to add solid boxes and rigid meshes, for example `["bench"]`. Use closed meshes with outward-facing triangles for contact inside a solid.
+Cloth rests on the floor at Z = 0 by default, or at the wind's `ground` height. For sheets, set `build.cloth_setup.touch` to named solid boxes and rigid meshes, for example `["bench"]`. Use closed meshes with outward-facing triangles.
 
 ## Picture
 

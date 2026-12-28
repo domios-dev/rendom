@@ -2,6 +2,7 @@
 //! to ordinary skin matrices and uses the same drawing path as the body.
 
 use super::*;
+use crate::simple::cloth_support::CLEARANCE;
 mod lead;
 mod surface;
 

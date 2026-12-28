@@ -46,9 +46,6 @@ pub struct Chain {
     pub lengths: Vec<f32>,
     velocities: Vec<Vec3>,
     material: Material,
-    drape: f32,
-    relax: bool,
-    still_time: f32,
 }
 
 fn length(v: Vec3) -> f32 {
@@ -95,30 +92,6 @@ impl Chain {
             lengths,
             velocities,
             material,
-            drape: 0.0,
-            relax: false,
-            still_time: 0.0,
-        }
-    }
-
-    /// Let a supported panel turn enough to follow the supporting surface.
-    pub fn set_drape(&mut self, drape: bool) {
-        let target = if drape { 1.0 } else { 0.0 };
-        let step = 10.0 * DT;
-        self.drape += (target - self.drape).clamp(-step, step);
-    }
-
-    /// Once the wearer and the air settle, let gravity take over from the
-    /// spring toward the rig's authored folds.
-    pub fn relax_at_rest(&mut self) {
-        self.relax = true;
-    }
-
-    fn update_rest(&mut self, travel: Vec3, wind: Vec3) {
-        if dot(travel, travel) < (0.10 * DT).powi(2) && dot(wind, wind) < 0.25 {
-            self.still_time = (self.still_time + DT).min(1.0);
-        } else {
-            self.still_time = (self.still_time - 4.0 * DT).max(0.0);
         }
     }
 
@@ -136,7 +109,6 @@ impl Chain {
     }
 
     fn predict(&mut self, authored: &[Vec3], crosswise: Vec3, wind: &impl Fn(Vec3) -> Vec3) {
-        let travel = sub(authored[0], self.points[0]);
         self.points[0] = authored[0];
         let m = self.material;
         let damping = (-m.damping * DT).exp();
@@ -144,11 +116,7 @@ impl Chain {
             let at = self.points[i];
             let tangent = direction(sub(at, self.points[i - 1]), [0.0, 0.0, -1.0]);
             let normal = direction(cross(tangent, crosswise), [0.0; 3]);
-            let air = wind(at);
-            if self.relax && i == 1 {
-                self.update_rest(travel, air);
-            }
-            let relative = sub(air, self.velocities[i]);
+            let relative = sub(wind(at), self.velocities[i]);
             let speed = length(relative);
             let incidence = dot(relative, normal) / speed.max(1e-6);
             // Area and mass both scale with a link's length and width. A small
@@ -167,10 +135,7 @@ impl Chain {
             } else {
                 [0.0; 3]
             };
-            let memory = scale(
-                sub(authored[i], at),
-                m.stiffness * (1.0 - 0.85 * self.still_time),
-            );
+            let memory = scale(sub(authored[i], at), m.stiffness);
             let force = add(add(add(drag, lift), add(memory, bend)), [0.0, 0.0, -9.81]);
 
             // Integrate quadratic drag implicitly along the current relative flow.
@@ -194,8 +159,7 @@ impl Chain {
         if i == 1 && self.material.free_root {
             way
         } else {
-            let cone = self.material.cone + (-0.18 - self.material.cone) * self.drape;
-            inside_cone(way, axis, cone, previous)
+            inside_cone(way, axis, self.material.cone, previous)
         }
     }
 
