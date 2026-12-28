@@ -136,7 +136,12 @@ where
     let mut renderer = render::with_moment_ticks(&intervals, || {
         Renderer::new_with_cache(&gpu, film, &quality, &mut engine.cache)
     })?;
-    if !memory {
+    let gpu_total_mb = super::guard::query_gpu().vram_total_mb;
+    let pixels = u64::from(quality.size[0]) * u64::from(quality.size[1]);
+    // Keep <= 12 GB cards comfortably under the 80 % VRAM cap on 4K frames without changing pixels.
+    let low_vram_4k = gpu_total_mb > 0 && gpu_total_mb <= 13_500 && pixels >= 3840 * 2160;
+    let in_flight_limit = if low_vram_4k { 1 } else { GPU_IN_FLIGHT_LIMIT };
+    if !memory || low_vram_4k {
         renderer.remember(0);
     }
 
@@ -180,6 +185,7 @@ where
             &cur_out_dir,
             quality.file,
             expected_integrity,
+            in_flight_limit,
             finishers_count,
             writers_count,
             stop_flag,
@@ -227,6 +233,7 @@ fn draw_block_with_renderer(
     out_dir: &Path,
     format: FileFormat,
     expected: IntegrityConfig,
+    in_flight_limit: usize,
     finishers_count: usize,
     writers_count: usize,
     stop_flag: &Arc<AtomicBool>,
@@ -300,14 +307,14 @@ fn draw_block_with_renderer(
         fin_threads.push(h);
     }
 
-    let mut gpu_q: VecDeque<InFlightGpu> = VecDeque::with_capacity(GPU_IN_FLIGHT_LIMIT);
+    let mut gpu_q: VecDeque<InFlightGpu> = VecDeque::with_capacity(in_flight_limit);
     let mut next_idx = 0usize;
     let mut gpu_ms = 0.0f64;
     let mut stopped_early = false;
     let mut first_err: Option<Error> = None;
 
     while next_idx < frames.len() || !gpu_q.is_empty() {
-        while gpu_q.len() < GPU_IN_FLIGHT_LIMIT && next_idx < frames.len() {
+        while gpu_q.len() < in_flight_limit && next_idx < frames.len() {
             if stop_flag.load(Ordering::Acquire) {
                 stopped_early = true;
                 break;

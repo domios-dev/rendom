@@ -887,7 +887,8 @@ pub fn cmd_start(store: &Arc<dyn FarmStore>, opts: &SingleJobOptions) -> Result<
 
     // Rewrite command args with contained placeholders for remote execution
     let mut remote_args = rewrite_remote_args(&opts.cmd_args, rel_scene.as_deref(), rel_time.as_deref());
-    let (quality, samples, frames) = extract_warm_hints(&opts.cmd_args, opts.scene.as_deref(), opts.time.as_deref());
+    let (quality, samples, frames, memory) =
+        extract_warm_hints(&opts.cmd_args, opts.scene.as_deref(), opts.time.as_deref());
     let cmd_word = opts.cmd_args.first().map(String::as_str).unwrap_or("");
     if (cmd_word == "frame" || cmd_word == "render")
         && !remote_args.iter().any(|a| a == "--out")
@@ -916,7 +917,7 @@ pub fn cmd_start(store: &Arc<dyn FarmStore>, opts: &SingleJobOptions) -> Result<
         quality,
         samples,
         frames: frames.clone(),
-        memory: true,
+        memory,
         timeout_s: opts.timeout_s,
         wait_idle_s: opts.wait_s.min(600),
         min_vram_mb: 2500,
@@ -1033,7 +1034,8 @@ fn run_single_local(opts: &SingleJobOptions) -> Result<Value, Error> {
         .out_dir
         .clone()
         .unwrap_or_else(|| PathBuf::from("out/farm"));
-    let (quality, samples, frames) = extract_warm_hints(&opts.cmd_args, Some(scene), opts.time.as_deref());
+    let (quality, samples, frames, memory) =
+        extract_warm_hints(&opts.cmd_args, Some(scene), opts.time.as_deref());
     let qname = quality.unwrap_or_else(|| "fast".into());
     let draw_frames = if frames.is_empty() { vec![0] } else { frames };
     let t0 = Instant::now();
@@ -1048,7 +1050,7 @@ fn run_single_local(opts: &SingleJobOptions) -> Result<Value, Error> {
         opts.time.as_deref(),
         &qname,
         samples,
-        true,
+        memory,
         draw_frames,
         out_dir,
         &stop,
@@ -1124,12 +1126,13 @@ fn extract_warm_hints(
     args: &[String],
     scene: Option<&Path>,
     time: Option<&Path>,
-) -> (Option<String>, Option<u32>, Vec<u32>) {
+) -> (Option<String>, Option<u32>, Vec<u32>, bool) {
     let cmd = args.first().map(String::as_str).unwrap_or("");
     let mut quality = None;
     let mut samples = None;
     let mut range_str = None;
     let mut at_list = Vec::new();
+    let mut memory = true;
     let mut i = 1usize;
     if cmd == "render" && i < args.len() && !args[i].starts_with('-') {
         quality = Some(args[i].clone());
@@ -1143,6 +1146,10 @@ fn extract_warm_hints(
             }
             "--samples" if i + 1 < args.len() => {
                 samples = args[i + 1].parse::<u32>().ok();
+                i += 2;
+            }
+            "--memory" if i + 1 < args.len() => {
+                memory = !args[i + 1].eq_ignore_ascii_case("off");
                 i += 2;
             }
             "--range" if i + 1 < args.len() => {
@@ -1175,7 +1182,7 @@ fn extract_warm_hints(
     } else {
         Vec::new()
     };
-    (quality, samples, frames)
+    (quality, samples, frames, memory)
 }
 
 // ============================================================================

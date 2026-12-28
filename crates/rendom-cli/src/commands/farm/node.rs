@@ -958,12 +958,22 @@ fn run_warm_session_chain(
         ctx.in_flight_slips.lock().unwrap().remove(&skey);
         ctx.finish_error(&skey, &slip_now.job_id, "failed", e.message, 0.0);
     } else {
-        let mut s = ctx.state.lock().unwrap();
-        s.state = "free".into();
-        s.reason.clear();
-        s.job.clear();
-        s.job_detail = None;
+        let last_jid = {
+            let mut s = ctx.state.lock().unwrap();
+            let prev = s.job_detail.as_ref().map(|j| j.id.clone());
+            s.state = "free".into();
+            s.reason.clear();
+            s.job.clear();
+            s.job_detail = None;
+            prev
+        };
+        if let Some(jid) = last_jid {
+            let _ = ctx.store.delete(&format!("progress/{jid}.json"));
+        }
     }
+    // Release GPU device and shader/mesh caches immediately when a warm session ends so idle
+    // peer machines hold zero farm VRAM.
+    warm_engine.clear_gpu();
     ctx.publish_state(None);
 }
 
