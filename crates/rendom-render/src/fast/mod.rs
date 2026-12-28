@@ -6,6 +6,7 @@
 //! hardware RT shadows, light spill/bounce, sky, `air.fog`, and 3-ring bloom at >= 100 fps (1080p).
 
 mod air;
+mod instances;
 
 use crate::{View, views::Views};
 use crate::cache::{Cache, CacheStats};
@@ -90,26 +91,26 @@ impl FastLodStats {
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::NoUninit)]
-struct RasterCam {
-    eye: Vec3,
-    z_near: f32,
-    right: Vec3,
-    inv_half_x: f32,
-    forward: Vec3,
-    inv_half_y: f32,
-    up: Vec3,
-    shift_x: f32,
-    shift_y: f32,
-    _pad: [u32; 3],
+pub(super) struct RasterCam {
+    pub eye: Vec3,
+    pub z_near: f32,
+    pub right: Vec3,
+    pub inv_half_x: f32,
+    pub forward: Vec3,
+    pub inv_half_y: f32,
+    pub up: Vec3,
+    pub shift_x: f32,
+    pub shift_y: f32,
+    pub _pad: [u32; 3],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::NoUninit)]
-struct DrawPush {
-    row: u32,
-    first_corner: u32,
-    kind: u32,
-    first_tri: u32,
+pub(super) struct DrawPush {
+    pub row: u32,
+    pub first_corner: u32,
+    pub kind: u32,
+    pub first_tri: u32,
 }
 
 #[repr(C)]
@@ -164,13 +165,13 @@ struct FinishU8Params {
 }
 
 /// Optional-binding wrapper for compute passes (skips bindings dropped by Slang DCE).
-struct Bind<'g, 'k> {
-    pass: PassBuilder<'g>,
+pub(super) struct Bind<'g, 'k> {
+    pub(super) pass: PassBuilder<'g>,
     kernel: &'k Kernel,
 }
 
 impl<'g, 'k> Bind<'g, 'k> {
-    fn new(g: &'g mut Passes, name: &str, kernel: &'k Kernel) -> Self {
+    pub(super) fn new(g: &'g mut Passes, name: &str, kernel: &'k Kernel) -> Self {
         Self {
             pass: g.pass(name, kernel),
             kernel,
@@ -179,13 +180,13 @@ impl<'g, 'k> Bind<'g, 'k> {
     fn wants(&self, name: &str) -> bool {
         self.kernel.layout().param(name).is_some()
     }
-    fn constants<T: bytemuck::NoUninit>(mut self, name: &str, value: &T) -> Self {
+    pub(super) fn constants<T: bytemuck::NoUninit>(mut self, name: &str, value: &T) -> Self {
         if self.wants(name) {
             self.pass = self.pass.constants(name, value);
         }
         self
     }
-    fn read(mut self, name: &str, id: impl Into<Id>) -> Self {
+    pub(super) fn read(mut self, name: &str, id: impl Into<Id>) -> Self {
         if self.wants(name) {
             self.pass = self.pass.read(name, id);
         }
@@ -233,13 +234,13 @@ impl<'g, 'k> Bind<'g, 'k> {
         }
         self
     }
-    fn write(mut self, name: &str, id: impl Into<Id>) -> Self {
+    pub(super) fn write(mut self, name: &str, id: impl Into<Id>) -> Self {
         if self.wants(name) {
             self.pass = self.pass.write(name, id);
         }
         self
     }
-    fn update(mut self, name: &str, id: impl Into<Id>) -> Self {
+    pub(super) fn update(mut self, name: &str, id: impl Into<Id>) -> Self {
         if self.wants(name) {
             self.pass = self.pass.update(name, id);
         }
@@ -251,7 +252,7 @@ impl<'g, 'k> Bind<'g, 'k> {
         }
         self
     }
-    fn threads(self, size: [u32; 2]) {
+    pub(super) fn threads(self, size: [u32; 2]) {
         self.pass.threads([size[0], size[1], 1]);
     }
 }
@@ -288,6 +289,7 @@ pub(crate) struct Fast<'a> {
     shaft_grid: Option<[Kernel; 2]>,
     cold_columns: Option<[Kernel; 2]>,
     froxel_air: Option<air::FroxelAir>,
+    instances: Option<instances::FastInstances>,
     water_reflection: bool,
     bounce_tints: Option<Kernel>,
     bounce_columns: [Kernel; 2],
@@ -419,6 +421,7 @@ impl<'a> Fast<'a> {
         let look = Look::new(look_film, &mut |sources| shaders.kernels_of(sources))?
             .with_copies(geometry.copies())
             .with_meshes(geometry.mesh_skins());
+        let built_instances = instances::BuiltInstances::build(gpu, film, &world, &geometry)?;
         world.at_hand = Vec::new();
         let values = Values::new(gpu, film, &world, &look.piece_values())?;
         let points = FastPoints::new(&mut shaders, film)?;
@@ -610,6 +613,9 @@ impl<'a> Fast<'a> {
         if volumetric_air {
             air::FroxelAir::push_sources(&shaders, &look, &mut batch)?;
         }
+        if built_instances.is_some() {
+            instances::BuiltInstances::push_sources(&shaders, &mut batch);
+        }
         for spec in &surf_specs {
             batch.push(spec.primary.clone());
             batch.push(spec.edge.clone());
@@ -645,6 +651,7 @@ impl<'a> Fast<'a> {
             ]
         });
         let froxel_air = volumetric_air.then(|| air::FroxelAir::take_kernels(&mut compiled));
+        let instances = built_instances.map(|b| b.finish(&mut compiled));
         let mut surfaces = Vec::with_capacity(surf_specs.len());
         for spec in surf_specs {
             surfaces.push(FastSurfacePass {
@@ -699,6 +706,7 @@ impl<'a> Fast<'a> {
             shaft_grid,
             cold_columns,
             froxel_air,
+            instances,
             water_reflection,
             bounce_tints,
             bounce_columns,
@@ -975,7 +983,11 @@ impl<'a> Fast<'a> {
         self.geometry.begin(&mut passes, self.film, open, open)?;
         self.geometry.set_fast_mode(true, self.water_reflection);
         self.geometry.build(&mut passes, pieces, &moment)?;
-        let raster = self.geometry.raster_data(&mut passes);
+        let skip_objects = self
+            .instances
+            .as_ref()
+            .map_or(&[][..], |inst| inst.skip_objects());
+        let raster = self.geometry.raster_data_skip(&mut passes, skip_objects);
 
         let piece_values: Vec<(String, BufferId)> = values_now
             .iter()
@@ -1343,6 +1355,11 @@ impl<'a> Fast<'a> {
         let copy_mesh_rows_buf = (!copy_mesh_rows_all.is_empty())
             .then(|| upload(&mut passes, "copy mesh rows", &copy_mesh_rows_all));
 
+        let culled_instances = self
+            .instances
+            .as_ref()
+            .map(|inst| inst.record_cull(&mut passes, camera, &cam, raster.now));
+
         let vis_ms = passes.temp_image(
             "vis msaa",
             ImageDesc::msaa(size[0], size[1], Format::Rg32Uint, 4),
@@ -1364,8 +1381,25 @@ impl<'a> Fast<'a> {
                 .read("box_rows", near_box_buf);
             rp = rp.draw_direct(draw, 36, near_box_rows.len() as u32, 0, 0);
         }
+        if raster.plane_count > 0 {
+            let draw = DrawBuilder::new(&self.pipe_planes)
+                .constants("cam", &cam)
+                .read("planes", raster.planes);
+            rp = rp.draw_direct(draw, 6, raster.plane_count, 0, 0);
+        }
         if let Some(m) = raster.meshes {
             // 1. Opaque mesh draws (Early-Z enabled, zero alpha-test overhead).
+            if let (Some(inst), Some(culled)) = (&self.instances, &culled_instances) {
+                rp = inst.record_opaque_meshes(
+                    rp,
+                    &self.pipe_mesh_instanced,
+                    &cam,
+                    &raster,
+                    stage.copies,
+                    m,
+                    culled,
+                );
+            }
             if let Some(rows_buf) = copy_mesh_rows_buf {
                 for &(base_inst, count, first_triangle, solid_count, _triangle_count, first_corner) in
                     &copy_mesh_batches
@@ -1464,6 +1498,22 @@ impl<'a> Fast<'a> {
             }
             // 2. Alpha-tested `MASK` cut-out draws (ONLY for meshes with `solid_count < triangle_count`).
             if let Some([cm, cp, cuv, cd]) = raster.cuts {
+                if let (Some(inst), Some(culled), Some(pipe_inst_cut)) = (
+                    &self.instances,
+                    &culled_instances,
+                    &self.pipe_mesh_instanced_cutout,
+                ) {
+                    rp = inst.record_cutout_meshes(
+                        rp,
+                        pipe_inst_cut,
+                        &cam,
+                        &raster,
+                        stage.copies,
+                        m,
+                        [cm, cp, cuv, cd],
+                        culled,
+                    );
+                }
                 if let (Some(pipe_inst_cut), Some(rows_buf)) =
                     (&self.pipe_mesh_instanced_cutout, copy_mesh_rows_buf)
                 {
@@ -1549,11 +1599,8 @@ impl<'a> Fast<'a> {
                 }
             }
         }
-        if raster.plane_count > 0 {
-            let draw = DrawBuilder::new(&self.pipe_planes)
-                .constants("cam", &cam)
-                .read("planes", raster.planes);
-            rp = rp.draw_direct(draw, 6, raster.plane_count, 0, 0);
+        if let (Some(inst), Some(culled)) = (&self.instances, &culled_instances) {
+            rp = inst.record_boxes(rp, &self.pipe_boxes, &cam, &raster, culled);
         }
         if let Some(far_box_buf) = far_box_buf {
             let draw = DrawBuilder::new(&self.pipe_boxes)

@@ -3,6 +3,7 @@
 use crate::bodies::Bodies;
 use crate::cache::GeometryCache;
 use crate::copies::{self, Copies};
+pub use crate::copies::CopyRowInfo;
 use crate::meshes::{self, Meshes};
 use crate::world::{CAMERA, Field, LIGHT, MIRROR, SHADOW, Seen, World, refused};
 use crate::forms::with_forms;
@@ -324,8 +325,8 @@ pub struct Now {
     pub(crate) copies: Option<([BufferId; 3], u32)>,
     /// `copy_rest` with the lean of the tables; the first of `copies` is that of the moment.
     copy_rest: Option<BufferId>,
-    /// CPU table of each row's copy model `first` body row (`u32::MAX` when not a copy).
-    copies_row_first: Vec<u32>,
+    /// CPU copy of each piece row's copy info (`first == u32::MAX` when not a copy).
+    copies_row_info: Option<Arc<Vec<CopyRowInfo>>>,
     planes: BufferId,
     plane_count: u32,
     counts: BufferId,
@@ -727,6 +728,16 @@ impl Geometry {
         self.copies.as_ref().map_or(0, Copies::bytes)
     }
 
+    /// Static per-row copy transform info (`first == u32::MAX` when not a copy).
+    pub fn copy_row_info(&self) -> Option<&[CopyRowInfo]> {
+        self.copies.as_ref().map(|c| c.row_info.as_slice())
+    }
+
+    /// Static mesh triangle range `(first_triangle, solid_count, triangle_count, first_corner)` for a mesh row at rest.
+    pub fn mesh_draw_for_row(&self, row: u32) -> Option<(u32, u32, u32, u32)> {
+        self.meshes.as_ref()?.draw_for_row(row, Tick(0))
+    }
+
     /// For passes that read hits through `rest.slang`: the value of `COPY_BITS` they are compiled with, and the buffer
     /// `copy_rest`. `None`: the film has no copies.
     pub fn copies(&self) -> Option<(u32, &Buffer)> {
@@ -947,11 +958,7 @@ impl Geometry {
             skin_bones: None,
             copies,
             copy_rest: copies.map(|(buffers, _)| buffers[0]),
-            copies_row_first: self
-                .copies
-                .as_ref()
-                .map(|c| c.row_first.clone())
-                .unwrap_or_default(),
+            copies_row_info: self.copies.as_ref().map(|c| Arc::clone(&c.row_info)),
             planes: g.buffer(&self.planes),
             plane_count: self.plane_count,
             counts,
@@ -1263,6 +1270,12 @@ impl Now {
     /// Zero-copy view of the current sample's GPU buffers, TLASes, and per-row draw lists
     /// for Vulkan 1.3 dynamic-rendering hardware rasterization + inline `VK_KHR_ray_query`.
     pub fn raster_data(&self, g: &mut Graph) -> RasterData {
+        self.raster_data_skip(g, &[])
+    }
+
+    /// Like [`Now::raster_data`], but skips expanding rows of objects whose index in `skip_objects` is `true`
+    /// (already handled by GPU-resident spatial cell culling & indirect draws).
+    pub fn raster_data_skip(&self, g: &mut Graph, skip_objects: &[bool]) -> RasterData {
         let moment = self.moment.expect("Now::sample comes before raster_data");
         let now = self.now.unwrap_or_else(|| g.buffer(&self.unused_now));
         let mut mesh_draws = Vec::new();
@@ -1270,6 +1283,7 @@ impl Now {
         let mut instanced_map: std::collections::HashMap<(u32, u32, u32, u32), usize> =
             std::collections::HashMap::new();
         let mut box_rows = Vec::new();
+        let copy_info = self.copies_row_info.as_deref();
         for range in self
             .landed_ranges
             .iter()
@@ -1281,6 +1295,9 @@ impl Now {
                 continue;
             }
             let obj_idx = range.object as usize;
+            if skip_objects.get(obj_idx).copied().unwrap_or(false) {
+                continue;
+            }
             let obj_first = self.objects.get(obj_idx).map_or(range.first_row, |o| o[0]);
             let obj_static = self.static_rows.get(obj_idx).copied().unwrap_or(0);
             for r in range.first_row..range.first_row + range.rows {
@@ -1311,12 +1328,12 @@ impl Now {
                         is_static,
                         meshlets,
                     });
-                } else if let Some(&first_body) = self.copies_row_first.get(r as usize)
-                    && first_body != u32::MAX
+                } else if let Some(info) = copy_info.and_then(|v| v.get(r as usize))
+                    && info.first != u32::MAX
                     && let Some((first_triangle, solid_count, triangle_count, first_corner)) = self
                         .forms_of
                         .as_ref()
-                        .and_then(|m| m.draw_for_row(first_body, moment.tick))
+                        .and_then(|m| m.draw_for_row(info.first, moment.tick))
                 {
                     let key = (first_triangle, solid_count, triangle_count, first_corner);
                     if let Some(&idx) = instanced_map.get(&key) {

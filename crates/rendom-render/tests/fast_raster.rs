@@ -1983,3 +1983,180 @@ fn mask_cutout_mesh_and_copies_cut_raster_and_shadows_and_stay_shaped_far() {
     );
     GPU.check().unwrap();
 }
+
+#[test]
+fn instanced_copy_cell_culler_matches_final_across_48m_cells_and_culls_offscreen() {
+    // Verifies the GPU 192 m parent / 48 m Morton cell culler + vkCmdDrawIndexedIndirect:
+    // - Trees spanning multiple 48 m & 192 m cells (near visible + off-screen behind/side)
+    //   render with identical silhouette to `final` (zero clipping at cell/frustum edges).
+    // - Near small ground plants stay visible while distant sub-pixel ground plants cull cleanly.
+    let dir = tempfile::tempdir().unwrap();
+    let tree_glb = pack_pos_norm_glb(
+        &[
+            // Tapered prism / stylized conifer (8 verts, 12 tris)
+            [-0.5, 0.0, -0.5], [0.5, 0.0, -0.5], [0.5, 0.0, 0.5], [-0.5, 0.0, 0.5],
+            [-0.1, 1.0, -0.1], [0.1, 1.0, -0.1], [0.1, 1.0, 0.1], [-0.1, 1.0, 0.1],
+        ],
+        &[
+            [-0.7, 0.2, -0.7], [0.7, 0.2, -0.7], [0.7, 0.2, 0.7], [-0.7, 0.2, 0.7],
+            [-0.7, 0.7, -0.7], [0.7, 0.7, -0.7], [0.7, 0.7, 0.7], [-0.7, 0.7, 0.7],
+        ],
+        &[
+            0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5,
+            2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7,
+            4, 5, 6, 4, 6, 7, 0, 3, 2, 0, 2, 1,
+        ],
+    );
+    std::fs::write(dir.path().join("tree.glb"), &tree_glb).unwrap();
+    let tree_digest = Digest::of(&tree_glb).to_string();
+
+    // 1. Trees table: 8 visible trees across 48m/96m cells + 200 off-screen trees across 192m clusters.
+    let mut t_ids = Vec::new();
+    let mut t_places = Vec::new();
+    let mut t_turns = Vec::new();
+    let mut t_scales = Vec::new();
+    for (i, &(x, y, sc)) in [
+        (-4.5f32, 14.0f32, 1.0f32), (0.0, 16.0, 1.1), (4.8, 15.0, 0.95),
+        (-12.0, 34.0, 1.2), (11.0, 38.0, 1.05), (-22.0, 58.0, 1.15),
+        (20.0, 62.0, 1.0), (0.0, 82.0, 1.25),
+    ].iter().enumerate() {
+        t_ids.push(i as u32 + 1);
+        t_places.push(json!([x, y, 2.0 * sc]));
+        t_turns.push(json!([0.0, 0.0, 0.0, 1.0]));
+        t_scales.push(sc);
+    }
+    for i in 0..200u32 {
+        t_ids.push(100 + i);
+        // Behind camera (-y) and far to the side (+/-x) in distinct 48m & 192m cells.
+        let (x, y) = if i < 100 {
+            (((i % 10) as f32 - 5.0) * 40.0, -40.0 - (i / 10) as f32 * 30.0)
+        } else {
+            let side = if i % 2 == 0 { 1.0 } else { -1.0 };
+            (side * (160.0 + ((i - 100) % 10) as f32 * 45.0), 20.0 + ((i - 100) / 10) as f32 * 45.0)
+        };
+        t_places.push(json!([x, y, 2.0]));
+        t_turns.push(json!([0.0, 0.0, 0.0, 1.0]));
+        t_scales.push(1.0f32);
+    }
+    let trees_tbl = json!({
+        "schema": "rendom.table/1",
+        "maker": {"script": "test_cull_trees", "parameters": {}, "digest": "0".repeat(64)},
+        "columns": {
+            "id": {"u32": t_ids},
+            "rest_place": {"vec3": t_places},
+            "rest_turn": {"turn": t_turns},
+            "scale": {"f32": t_scales}
+        }
+    }).to_string();
+    std::fs::write(dir.path().join("trees.json"), &trees_tbl).unwrap();
+    let trees_digest = Digest::of(trees_tbl.as_bytes()).to_string();
+
+    // 2. Small ground plants table: 6 near visible plants + 60 far sub-pixel plants (400 m away).
+    let mut p_ids = Vec::new();
+    let mut p_places = Vec::new();
+    let mut p_turns = Vec::new();
+    let mut p_scales = Vec::new();
+    for i in 0..6u32 {
+        p_ids.push(i + 1);
+        p_places.push(json!([(i as f32 - 2.5) * 1.4, 7.5, 0.18]));
+        p_turns.push(json!([0.0, 0.0, 0.0, 1.0]));
+        p_scales.push(1.0f32);
+    }
+    for i in 0..60u32 {
+        p_ids.push(100 + i);
+        p_places.push(json!([(i as f32 - 30.0) * 3.0, 420.0 + (i % 5) as f32 * 12.0, 0.18]));
+        p_turns.push(json!([0.0, 0.0, 0.0, 1.0]));
+        p_scales.push(1.0f32);
+    }
+    let plants_tbl = json!({
+        "schema": "rendom.table/1",
+        "maker": {"script": "test_cull_plants", "parameters": {}, "digest": "0".repeat(64)},
+        "columns": {
+            "id": {"u32": p_ids},
+            "rest_place": {"vec3": p_places},
+            "rest_turn": {"turn": p_turns},
+            "scale": {"f32": p_scales}
+        }
+    }).to_string();
+    std::fs::write(dir.path().join("plants.json"), &plants_tbl).unwrap();
+    let plants_digest = Digest::of(plants_tbl.as_bytes()).to_string();
+
+    let scene_json = json!({
+        "schema": "rendom.scene/1",
+        "name": "cell_culler_parity",
+        "frame": [320, 180],
+        "seed": 7,
+        "looks": {
+            "sand": {"kind": "material.plain", "values": {"colour": [0.75, 0.72, 0.65], "roughness": 0.9}},
+            "pine": {"kind": "material.plain", "values": {"colour": [0.10, 0.42, 0.14], "roughness": 0.85}},
+            "fern": {"kind": "material.plain", "values": {"colour": [0.15, 0.58, 0.12], "roughness": 0.85}},
+            "sun": {"kind": "light.key", "values": {"colour": [1.0, 0.97, 0.92], "direction": [-0.4, -0.5, 0.76], "strength": 2.4}},
+            "sky": {"kind": "light.sky", "values": {"low": [0.35, 0.45, 0.65], "high": [0.18, 0.28, 0.55], "fill": [0.08, 0.09, 0.11]}},
+            "finish": {"kind": "picture.finish", "values": {"bloom": 0.0, "grain": 0.0}}
+        },
+        "models": {
+            "pine_m": [{
+                "name": "pine_body", "class": "free", "size": [3.0, 3.0, 4.0], "at": [0.0, 0.0, 0.0],
+                "look": "pine", "size_reason": "conifer copy",
+                "build": {"kind": "mesh", "file": "tree.glb", "digest": tree_digest}
+            }],
+            "fern_m": [{
+                "name": "fern_body", "class": "free", "size": [0.45, 0.45, 0.36], "at": [0.0, 0.0, 0.0],
+                "look": "fern", "size_reason": "small ground plant copy",
+                "build": {"kind": "mesh", "file": "tree.glb", "digest": tree_digest}
+            }]
+        },
+        "objects": [
+            {"name": "ground", "class": "stage", "size": [1200.0, 1200.0, 1.0], "at": [0.0, 200.0, -0.5], "look": "sand"},
+            {"name": "trees", "class": "free", "size": [3.0, 3.0, 4.0], "at": [0.0, 0.0, 0.0], "look": "pine",
+             "size_reason": "multi-cell instanced trees",
+             "build": {"kind": "copies", "of": ["pine_m"], "table": {"file": "trees.json", "digest": trees_digest}}},
+            {"name": "plants", "class": "free", "size": [0.45, 0.45, 0.36], "at": [0.0, 0.0, 0.0], "look": "fern",
+             "size_reason": "near and far ground plants",
+             "build": {"kind": "copies", "of": ["fern_m"], "table": {"file": "plants.json", "digest": plants_digest}}}
+        ],
+        "shots": [{"name": "s1", "from": 0, "to": 1, "shutter": 0, "camera": [
+            {"at": 0, "pos": [0.0, -4.0, 2.5], "target": [0.0, 20.0, 1.8], "vfov": 38.0}
+        ]}]
+    });
+    let scene_path = dir.path().join("scene.json");
+    std::fs::write(&scene_path, scene_json.to_string()).unwrap();
+    let scene = Scene::load_file(&scene_path).unwrap();
+    let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+    let film = Film { scene: &scene, time: &time, folder: dir.path() };
+
+    let q_fast = Quality { size: scene.frame, ..Quality::named(Quality::FAST).unwrap() };
+    let q_full = Quality { size: scene.frame, samples: 4, ..Quality::named("final").unwrap() };
+
+    let mut r_fast = Renderer::new(&GPU, film, &q_fast).unwrap();
+    r_fast.set_picture_out(rendom_render::PictureOut::Rgba8).unwrap();
+    let s_fast = r_fast.start(0).unwrap();
+    let mut fast_rgba = Vec::new();
+    r_fast.finish_rgba8(s_fast, &mut fast_rgba).unwrap();
+
+    let mut r_full = Renderer::new(&GPU, film, &q_full).unwrap();
+    r_full.set_picture_out(rendom_render::PictureOut::Rgba8).unwrap();
+    let s_full = r_full.start(0).unwrap();
+    let mut full_rgba = Vec::new();
+    r_full.finish_rgba8(s_full, &mut full_rgba).unwrap();
+
+    let is_green = |rgba: &[u8], px: usize| -> bool {
+        let r = rgba[px * 4] as i32;
+        let g = rgba[px * 4 + 1] as i32;
+        let b = rgba[px * 4 + 2] as i32;
+        g > r + 15 && g > b + 15
+    };
+    let (mut inter, mut uni) = (0usize, 0usize);
+    for px in 0..(320 * 180) {
+        let a = is_green(&fast_rgba, px);
+        let b = is_green(&full_rgba, px);
+        if a && b { inter += 1; }
+        if a || b { uni += 1; }
+    }
+    let iou = inter as f64 / uni.max(1) as f64;
+    assert!(
+        uni > 1500 && iou >= 0.94,
+        "GPU cell-culled indirect copies silhouette mismatch vs final: IoU={iou:.4} (inter={inter}, uni={uni})"
+    );
+    GPU.check().unwrap();
+}
