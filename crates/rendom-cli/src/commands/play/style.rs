@@ -62,6 +62,13 @@ pub(super) mod iris {
     pub const PREVIEW_RADIUS: f32 = 5.0;
     pub const PREVIEW_GAP: f32 = 10.0;
     pub const PREVIEW_DIM: u8 = 148;
+    pub const PREVIEW_STATUS_INSET: f32 = 8.0;
+    pub const PREVIEW_STATUS_HEIGHT: f32 = 22.0;
+    pub const PREVIEW_STATUS_PAD_X: f32 = 7.0;
+    pub const PREVIEW_STATUS_PAD_Y: f32 = 4.0;
+    pub const PREVIEW_STATUS_RADIUS: f32 = 3.0;
+    pub const PREVIEW_INDICATOR_SIZE: f32 = 12.0;
+    pub const PREVIEW_INDICATOR_GAP: f32 = 6.0;
     pub const TICK_LABEL_TOP: f32 = 25.0;
     pub const TICK_LABEL_SPACING: f32 = 48.0;
     pub const NAVIGATOR_TOP: f32 = 44.0;

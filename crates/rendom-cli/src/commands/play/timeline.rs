@@ -869,49 +869,87 @@ fn paint_preview(
             dh,
         );
     };
-    let (status, source) = match &preview.image {
+    let status = match &preview.image {
         HoverImage::Ready(thumb) => {
             blit(canvas, thumb);
-            (None, None)
+            None
         }
-        HoverImage::Drawing(nearest) => {
-            if let Some(thumb) = nearest {
-                blit(canvas, thumb);
-            }
-            (Some("Drawing…"), nearest.as_ref().map(|thumb| thumb.frame))
+        HoverImage::Drawing(Some(thumb)) => {
+            blit(canvas, thumb);
+            Some(("Drawing…", Some(thumb.frame), false))
         }
+        HoverImage::Drawing(None) => Some(("Drawing…", None, true)),
         HoverImage::Old(thumb) => {
             blit(canvas, thumb);
-            (Some("Previous scene · updating…"), Some(thumb.frame))
+            Some(("Previous scene · updating…", Some(thumb.frame), false))
         }
-        HoverImage::Failed => (Some("Preview unavailable"), None),
+        HoverImage::Failed => Some(("Preview unavailable", None, false)),
     };
-    if let Some(status) = status {
-        canvas.fill_rect_alpha(border, border, image_w, image_h, BACKGROUND, PREVIEW_DIM);
-        let mut label = status.to_owned();
-        if details && let Some(source) = source {
-            label.push_str(&format!("  F {source:05}"));
-        }
+    if let Some((status, source, empty)) = status {
         let size = HELP_LABEL * layout.scale;
-        let pad = px(BADGE_PAD);
-        let width = (font.measure(&label, size).0 as i32 + pad * 2).min(image_w - 2 * pad);
-        rounded(
-            canvas,
-            border + pad,
-            border + pad,
-            width,
-            px(22.0),
-            px(BUTTON_RADIUS),
-            MENU,
-        );
-        font.draw(
-            canvas,
-            border + pad * 2,
-            border + pad + px(4.0),
-            &label,
-            size,
-            MAIN_TEXT,
-        );
+        if let Some(source) = source {
+            canvas.fill_rect_alpha(border, border, image_w, image_h, BACKGROUND, PREVIEW_DIM);
+            let inset = px(PREVIEW_STATUS_INSET);
+            let pad = px(PREVIEW_STATUS_PAD_X);
+            let height = px(PREVIEW_STATUS_HEIGHT);
+            let x = border + inset;
+            let y = border + image_h - inset - height;
+            let mut label = status.to_owned();
+            if details {
+                label.push_str(&format!("  F {source:05}"));
+            }
+            let label = fit_text(font, &label, size, image_w - 2 * (inset + pad));
+            let width = font.measure(&label, size).0 as i32 + 2 * pad;
+            let radius = px(PREVIEW_STATUS_RADIUS);
+            for row in 0..height {
+                for col in 0..width {
+                    let alpha = (f32::from(OVERLAY_ALPHA)
+                        * coverage(col, row, width, height, radius))
+                    .round() as u8;
+                    canvas.blend_pixel(x + col, y + row, OVERLAY_PANEL, alpha);
+                }
+            }
+            font.draw(
+                canvas,
+                x + pad,
+                y + px(PREVIEW_STATUS_PAD_Y),
+                &label,
+                size,
+                SECONDARY_TEXT,
+            );
+        } else {
+            let text_width = font.measure(status, size).0 as i32;
+            let indicator = if empty { px(PREVIEW_INDICATOR_SIZE) } else { 0 };
+            let gap = if empty { px(PREVIEW_INDICATOR_GAP) } else { 0 };
+            let x = border + (image_w - indicator - gap - text_width) / 2;
+            let y = border + (image_h - px(14.0)) / 2;
+            let edge = px(PANEL_EDGE_WIDTH).max(1);
+            let top = border + (image_h - indicator) / 2;
+            for dy in 0..indicator {
+                for dx in 0..indicator {
+                    let r = indicator / 2;
+                    let outside = coverage(dx, dy, indicator, indicator, r);
+                    let inside = if dx >= edge
+                        && dy >= edge
+                        && dx < indicator - edge
+                        && dy < indicator - edge
+                    {
+                        coverage(
+                            dx - edge,
+                            dy - edge,
+                            indicator - 2 * edge,
+                            indicator - 2 * edge,
+                            r - edge,
+                        )
+                    } else {
+                        0.0
+                    };
+                    let alpha = ((outside - inside).max(0.0) * 255.0).round() as u8;
+                    canvas.blend_pixel(x + dx, top + dy, SECONDARY_TEXT, alpha);
+                }
+            }
+            font.draw(canvas, x + indicator + gap, y, status, size, SECONDARY_TEXT);
+        }
     }
     let baseline = border + image_h + px((PREVIEW_FOOTER_HEIGHT - 16.0) / 2.0);
     let text_size = TIME_LABEL * layout.scale;
