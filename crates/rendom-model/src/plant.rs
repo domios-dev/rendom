@@ -1401,7 +1401,7 @@ fn build_tree_geometry(opts: &PlantOptions, rng: &mut Rng) -> (PrimBuf, Vec<Prim
     let lean_dir = V3(lean_yaw.cos(), lean_yaw.sin(), 0.0);
 
     if opts.kind.is_conifer() {
-        // Monopodial continuous tapered leader + whorled tiers (Shishkin's spruce / fir / larch / stone pine!)
+        // Monopodial continuous tapered leader + whorled tiers (spruce, fir, larch, stone pine)
         let steps = 18usize;
         let base_r = match opts.kind {
             PlantKind::Pine => target_h * (0.042 + 0.020 * age),

@@ -1796,7 +1796,7 @@ mod tests {
             yaw: Some(15.0),
             height: None,
             lod: "near".into(),
-            by: "vasari".into(),
+            by: "anna".into(),
         })
         .unwrap();
         assert!(!pr.updated_existing);

@@ -902,7 +902,7 @@ pub fn grow_on(skel: &mut GrowSkeleton, spec: &GrowSpec, extra_steps: usize) {
                         cdir = cdir.add(V3(0.0, 0.0, 0.55)).norm();
                     }
 
-                    // Natural unequal bough lengths inside a whorl (Lovelace's spruce note!)
+                    // Natural unequal bough lengths inside a whorl
                     let unequal = 1.0 + rng.range(-ru.bud_unequal, ru.bud_unequal);
                     // Taper child length smoothly from longest at bottom of live crown -> pointed spire apex!
                     let span_len = (ru.stretch_t[1] - ru.stretch_t[0]).max(0.1);
@@ -1966,7 +1966,7 @@ pub fn skin_skeleton_to_glb(
         }),
     )?;
 
-    // Shishkin's physical leaf-scale check!
+    // Leaves keep the size they have in nature.
     let mut warnings = Vec::new();
     for end in &spec.ends {
         if let Some(max_m) = end.species_max_m {
