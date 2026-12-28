@@ -53,13 +53,7 @@ impl Settings {
             .map(PathBuf::from)
             .or_else(|| self.path.clone())
             .filter(|path| path.is_absolute())
-            .unwrap_or_else(|| {
-                if cfg!(windows) && Path::new("B:/").is_dir() {
-                    PathBuf::from("B:/rendom-cache")
-                } else {
-                    Self::file().with_file_name("cache")
-                }
-            });
+            .unwrap_or_else(|| Self::file().with_file_name("cache"));
         Disk {
             root: base.join("frames-v1"),
             limit: env_bytes("RENDOM_FRAME_CACHE_DISK_BYTES")
