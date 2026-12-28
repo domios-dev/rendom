@@ -11,7 +11,7 @@ pub(super) type Commands = Arc<Vec<String>>;
 #[derive(Clone, Debug)]
 pub(super) enum Action {
     Move([f64; 3]),
-    Turn(f64),
+    Turn { degrees: f64, axis: usize },
     Size { factor: f64, axis: Option<usize> },
     Undo,
     Redo,
@@ -23,7 +23,10 @@ impl Action {
         let quoted = |name| Value::String(name).to_string();
         Some(match *self {
             Self::Move([x, y, z]) => format!("move {} --by {x} {y} {z}", quoted(name.into())),
-            Self::Turn(yaw) => format!("set {} {yaw}", quoted(format!("{name}.yaw"))),
+            Self::Turn { degrees, axis } => {
+                let field = ["pitch", "roll", "yaw"][axis.min(2)];
+                format!("set {} {degrees}", quoted(format!("{name}.{field}")))
+            }
             Self::Size { factor, axis } => {
                 let one = format!("scale {} {factor}", quoted(name.into()));
                 axis.map_or_else(
@@ -153,8 +156,14 @@ pub(super) fn overlay(path: &Path, commands: &[String]) -> Result<(Value, Vec<St
             SceneOp::Move { name, .. } | SceneOp::Scale { name, .. } => name,
             SceneOp::Set { path, value } if value.as_f64().is_some_and(f64::is_finite) => path
                 .strip_suffix(".yaw")
-                .ok_or_else(|| refused("An edits file may only set object yaw"))?,
-            _ => return Err(refused("Expected move, scale, or yaw in the edits file")),
+                .or_else(|| path.strip_suffix(".pitch"))
+                .or_else(|| path.strip_suffix(".roll"))
+                .ok_or_else(|| refused("An edits file may only set object yaw, pitch, or roll"))?,
+            _ => {
+                return Err(refused(
+                    "Expected move, scale, or turn angles in the edits file",
+                ));
+            }
         };
         if !names.iter().any(|entry| entry == name) {
             if !missing.iter().any(|entry| entry == name) {
@@ -191,8 +200,21 @@ mod tests {
         assert!(history.can_undo());
         assert_eq!(history.current.as_slice(), &["move \"box\" --by 0.5 0 0"]);
 
-        assert!(history.apply(Some("box"), &Action::Turn(30.0)).unwrap());
+        assert!(
+            history
+                .apply(Some("box"), &Action::Turn { degrees: 30.0, axis: 2 })
+                .unwrap()
+        );
         assert_eq!(history.current.len(), 2);
+        assert_eq!(history.current[1], "set \"box.yaw\" 30");
+
+        assert!(
+            history
+                .apply(Some("box"), &Action::Turn { degrees: 20.0, axis: 0 })
+                .unwrap()
+        );
+        assert_eq!(history.current[2], "set \"box.pitch\" 20");
+        assert!(history.apply(None, &Action::Undo).unwrap());
 
         assert!(history.apply(None, &Action::Undo).unwrap());
         assert_eq!(history.current.len(), 1);
@@ -240,6 +262,12 @@ mod tests {
             .apply(Some("box"), &Action::Size { factor: 2.0, axis: Some(2) })
             .unwrap();
         history
+            .apply(Some("box"), &Action::Turn { degrees: 25.0, axis: 0 })
+            .unwrap();
+        history
+            .apply(Some("box"), &Action::Turn { degrees: -15.0, axis: 1 })
+            .unwrap();
+        history
             .apply(Some("gone"), &Action::Move([0.5, 0.0, 0.0]))
             .unwrap();
         let saved = history.save(&scene_path).unwrap();
@@ -254,6 +282,8 @@ mod tests {
         let box_obj = &updated["objects"][0];
         assert_eq!(box_obj["at"][0].as_f64().unwrap(), 1.25);
         assert_eq!(box_obj["size"][2].as_f64().unwrap(), 2.0);
+        assert_eq!(box_obj["pitch"].as_f64().unwrap(), 25.0);
+        assert_eq!(box_obj["roll"].as_f64().unwrap(), -15.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

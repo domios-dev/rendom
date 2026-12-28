@@ -84,7 +84,31 @@ fn edit_action(value: &Value) -> Result<EditAction, Error> {
             };
             Ok(EditAction::Move([number(x)?, number(y)?, number(z)?]))
         }
-        "turn" => Ok(EditAction::Turn(number(data)?)),
+        "turn" => {
+            if let Some(turn) = data.as_object() {
+                let degrees = turn
+                    .get("degrees")
+                    .ok_or_else(|| usage("turn needs degrees"))?;
+                let axis = match turn.get("axis") {
+                    None => 2,
+                    Some(axis) => match axis.as_str() {
+                        Some("x" | "pitch") => 0,
+                        Some("y" | "roll") => 1,
+                        Some("z" | "yaw") => 2,
+                        _ => return Err(usage("turn axis needs x, y, z, pitch, roll or yaw")),
+                    },
+                };
+                Ok(EditAction::Turn {
+                    degrees: number(degrees)?,
+                    axis,
+                })
+            } else {
+                Ok(EditAction::Turn {
+                    degrees: number(data)?,
+                    axis: 2,
+                })
+            }
+        }
         "size" => {
             let (factor, axis) = if let Some(size) = data.as_object() {
                 let factor = size
@@ -411,6 +435,12 @@ pub(super) fn plain(words: &[String]) -> Result<Value, Error> {
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(|_| usage("move needs X,Y,Z"))?;
                     json!(numbers)
+                } else if name == "turn" && value.contains(':') {
+                    let (degrees, axis) = value.split_once(':').expect("axis separator");
+                    let degrees = degrees
+                        .parse::<f64>()
+                        .map_err(|_| usage("turn needs DEG[:x|y|z|pitch|roll|yaw]"))?;
+                    json!({"degrees": degrees, "axis": axis})
                 } else if name == "size" && value.contains(':') {
                     let (factor, axis) = value.split_once(':').expect("axis separator");
                     let factor = factor
@@ -614,6 +644,26 @@ mod tests {
         assert!(matches!(
             sized.edit,
             Some(EditAction::Size { factor: 1.5, axis: Some(2) })
+        ));
+
+        let yaw_turn = Request::parse(br#"{"edit":{"turn":45}}"#).unwrap();
+        assert!(matches!(
+            yaw_turn.edit,
+            Some(EditAction::Turn { degrees: 45.0, axis: 2 })
+        ));
+
+        let pitch_turn =
+            Request::parse(br#"{"edit":{"turn":{"degrees":30,"axis":"x"}}}"#).unwrap();
+        assert!(matches!(
+            pitch_turn.edit,
+            Some(EditAction::Turn { degrees: 30.0, axis: 0 })
+        ));
+
+        let roll_turn =
+            Request::parse(br#"{"edit":{"turn":{"degrees":-15,"axis":"roll"}}}"#).unwrap();
+        assert!(matches!(
+            roll_turn.edit,
+            Some(EditAction::Turn { degrees: -15.0, axis: 1 })
         ));
 
         let tool = Request::parse(br#"{"choose":null,"tool":"rotate"}"#).unwrap();
