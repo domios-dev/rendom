@@ -16,7 +16,7 @@ type Answer = Result<(Value, Vec<String>), Error>;
 pub const COMMANDS: &[Command] = &[Command {
     path: &["model", "foliage"],
     topic: "foliage",
-    summary: "Bake wind map and voxel LODs into a plant GLB.",
+    summary: "Bake wind map and voxel LODs.",
     usage: "rendom model foliage IN.glb --out OUT.glb [--kind KIND] [--wood NAME] [--stiffness F] [--trunk-stiffness F] [--bough-stiffness F] [--twig-stiffness F] [--damping F] [--flutter-hz F] [--voxel-grid N] [--middle-ratio F] [--impostor]",
     args: &[
         Arg {

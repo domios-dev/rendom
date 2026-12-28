@@ -252,7 +252,7 @@ pub const TOPICS: &[Topic] = &[
     Topic {
         name: "foliage",
         section: "models",
-        summary: "Wind maps, branch sway, grass brush, voxel LODs",
+        summary: "Wind maps, sway, grass brush, voxels",
         markdown: include_str!("../../../docs/guide/foliage.md"),
         picture: include_bytes!("../../../docs/guide/pictures/foliage.png"),
     },

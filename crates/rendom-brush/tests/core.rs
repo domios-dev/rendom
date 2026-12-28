@@ -425,6 +425,7 @@ fn model_paint_seamless_across_uv_island_seam_with_mismatched_uv_scale() {
         moments: Vec::new(),
         patterns: Vec::new(),
         skeleton: None,
+        foliage: None,
         ignored: Vec::new(),
     };
 

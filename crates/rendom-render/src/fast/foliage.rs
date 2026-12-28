@@ -1165,6 +1165,7 @@ impl FastFoliage {
                 depth_test: true,
                 depth_write: true,
                 depth_compare: CompareOp::GreaterOrEqual,
+                blend: rendom_gpu::BlendMode::None,
             })
             .map_err(of_card)
         };
@@ -1180,6 +1181,7 @@ impl FastFoliage {
                 depth_test: true,
                 depth_write: true,
                 depth_compare: CompareOp::GreaterOrEqual,
+                blend: rendom_gpu::BlendMode::None,
             })
             .map_err(of_card)
         };

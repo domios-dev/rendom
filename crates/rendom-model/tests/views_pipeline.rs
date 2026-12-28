@@ -468,6 +468,7 @@ fn make_subdivided_sphere(subdivisions: usize, bump_amp: f32) -> Mesh {
         moments: Vec::new(),
         patterns: Vec::new(),
         skeleton: None,
+        foliage: None,
         ignored: Vec::new(),
     }
 }
@@ -526,6 +527,7 @@ fn make_thin_box(hx: f32, hy: f32, hz: f32, z_shift: f32) -> Mesh {
         moments: Vec::new(),
         patterns: Vec::new(),
         skeleton: None,
+        foliage: None,
         ignored: Vec::new(),
     }
 }
