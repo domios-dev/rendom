@@ -10,13 +10,15 @@ pub(super) fn available_view(view: RenderView, way: Way) -> bool {
 use super::background;
 use super::camera::{self, FreeCamera};
 use super::control::{self, Server};
+use super::edit::{self, Action as EditAction, History};
 use super::frame_store::{Location, Picture as KeptPicture};
+use super::gizmo::{Event as GizmoEvent, Gizmo};
 use super::prefetch::Prefetch;
 
 use super::panels::Panels;
 use super::present::{Present, Presenter};
 use super::style::look::INFORMATION_MS;
-use super::timeline::{Choice, Controls, Layout, Panel, Timeline, View, same_shape};
+use super::timeline::{Choice, Controls, Inspector, Layout, Panel, Timeline, View, same_shape};
 
 use super::window::{self, CameraAction, Input, RulerAction};
 use super::{
@@ -45,6 +47,8 @@ struct SceneInfo {
     shaders: Vec<PathBuf>,
     final_samples: u32,
     has_cloth: bool,
+    pose_preview: bool,
+    missing_edits: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -112,6 +116,8 @@ impl Worker {
         selection: Selection,
         placement: StartAt,
         camera: Option<Camera>,
+        initial_mark: Option<Arc<str>>,
+        simulation_reference: Option<Arc<rendom_scene::Scene>>,
         loaded: Option<LiveScene>,
     ) -> Result<Self, Error> {
         let (work, requests) = mpsc::sync_channel::<Request>(1);
@@ -171,7 +177,7 @@ impl Worker {
                         StartAt::Reload(frame) => frame,
                     };
                     let frame = live.span.playable(frame, true);
-                    let picture = draw(
+                    let mut picture = draw(
                         &mut renderer,
                         Job {
                             frame,
@@ -181,6 +187,8 @@ impl Worker {
                             view: selection.view,
                         },
                     )?;
+                    picture.marker =
+                        initial_mark.and_then(|name| locate_marker(film, picture.job, name));
                     let shaders = renderer
                         .shaders()
                         .iter()
@@ -199,13 +207,18 @@ impl Worker {
                                 has_distance: live.has_distance,
                                 shaders,
                                 final_samples: final_quality.samples,
+                                pose_preview: selection.pose_preview,
+                                missing_edits: (!live.missing_edits.is_empty()).then(|| {
+                                    format!("not applied: {}", live.missing_edits.join(", "))
+                                }),
                                 has_cloth: film.scene.objects.iter().any(|object| {
                                     matches!(
                                         &object.build,
                                         rendom_scene::Build::Mesh {
                                             cloth_setup: Some(_),
                                             ..
-                                        }
+                                        } | rendom_scene::Build::Mesh { hang: Some(_), .. }
+                                            | rendom_scene::Build::Copies { hang: Some(_), .. }
                                     )
                                 }),
                             },
@@ -216,16 +229,7 @@ impl Worker {
                         return Ok(());
                     }
                     while let Ok(Request { job, cancel, mark }) = requests.recv() {
-                        let marker = mark.and_then(|name| {
-                            let state =
-                                camera::frame_state(film.scene, film.time, job.frame).ok()?;
-                            let bounds = camera::named_box(&state, &name).ok()?;
-                            Some(Marker {
-                                name,
-                                bounds,
-                                camera: job.camera.unwrap_or(state.camera),
-                            })
-                        });
+                        let marker = mark.and_then(|name| locate_marker(film, job, name));
                         let result = if let Some(cancel) = cancel {
                             (|| {
                                 let intervals = crate::load::frame_tick_intervals(
@@ -316,7 +320,9 @@ impl Worker {
                     }
                     Ok(())
                 };
-                if let Err(error) = beginning() {
+                if let Err(error) =
+                    rendom_render::with_simulation_reference(simulation_reference, beginning)
+                {
                     let _ = opening.send(Err(error));
                 }
             })
@@ -370,6 +376,16 @@ fn open<'a>(
     Ok(renderer)
 }
 
+fn locate_marker(film: Film, job: Job, name: Arc<str>) -> Option<Marker> {
+    let state = camera::frame_state(film.scene, film.time, job.frame).ok()?;
+    let bounds = camera::named_box(&state, &name).ok()?;
+    Some(Marker {
+        name,
+        bounds,
+        camera: job.camera.unwrap_or(state.camera),
+    })
+}
+
 fn draw(renderer: &mut Renderer, job: Job) -> Result<Picture, Error> {
     let now = Instant::now();
     let started = if let Some(camera) = job.camera {
@@ -403,6 +419,8 @@ struct Candidate {
     changed: Vec<String>,
     stale: bool,
     window_started: Instant,
+    edits: edit::Commands,
+    pose_preview: bool,
 }
 
 struct Pending {
@@ -445,6 +463,8 @@ struct Displayed {
     scene_path: String,
     size: (usize, usize),
     layers: Vec<Panel>,
+    gizmo: Option<Gizmo>,
+    inspector: Option<Inspector>,
     viewport: rendom_gpu::Viewport,
     bottom_space: u32,
     opacity: u8,
@@ -464,6 +484,8 @@ impl Displayed {
         clock: &PlayClock,
         input: &Input,
         selection: &Selection,
+        chosen: Option<&str>,
+        dirty: bool,
         free_badge: Option<&str>,
         mark: Option<&str>,
         status: Option<&str>,
@@ -530,6 +552,34 @@ impl Displayed {
                 )
                 .map(|bounds| (bounds, marker.name.as_ref()))
             });
+        self.gizmo = self.picture.marker.as_ref().and_then(|marker| {
+            (chosen == Some(marker.name.as_ref())).then_some(())?;
+            let yaw = scene
+                .source
+                .objects
+                .iter()
+                .find(|object| object.name.as_str() == marker.name.as_ref())?
+                .yaw;
+            let area = (
+                self.size.0,
+                self.size.1.saturating_sub(bottom_space as usize),
+            );
+            let rect = camera::image_rect([desc.width, desc.height], area, viewport);
+            Gizmo::project(
+                marker.camera,
+                marker.bounds,
+                rect,
+                desc.width as f32 / desc.height as f32,
+                scale,
+                input.gizmo_mode(),
+                yaw,
+            )
+        });
+        self.inspector = chosen.and_then(|_| {
+            Layout::new(self.size, scale).map(|layout| {
+                Inspector::new(layout, self.gizmo.as_ref().map(|gizmo| gizmo.centre), dirty)
+            })
+        });
         let bands = cache.store.bands(input.visible_range(&scene.span));
         let preview = cache.preview(scene.span.fps, now);
         let overlays = timeline.draw(
@@ -564,6 +614,14 @@ impl Displayed {
                 details: input.details,
                 free_badge,
                 outline,
+                gizmo: self
+                    .gizmo
+                    .as_ref()
+                    .map(|gizmo| (gizmo, input.gizmo_active(gizmo))),
+                inspector: self.inspector,
+                chosen,
+                edit_mode: input.gizmo_mode(),
+                dirty,
                 controls: Controls {
                     selected,
                     resolution,
@@ -676,6 +734,81 @@ fn cache_setup(scene: &SceneInfo, selection: &Selection, asked: &Asked) -> backg
     }
 }
 
+fn selected_name(scene: &SceneInfo, name: &str) -> Result<Arc<str>, Error> {
+    scene
+        .source
+        .objects
+        .iter()
+        .any(|object| object.name.as_str() == name)
+        .then(|| Arc::from(name))
+        .ok_or_else(|| edit::refused(format!("No object named {name}")))
+}
+
+fn pick_on_card(
+    gpu: &Device,
+    cache: &Mutex<Cache>,
+    scene: &rendom_scene::Scene,
+    time: &FilmTime,
+    path: &Path,
+    job: Job,
+    point: [f32; 2],
+) -> Result<Option<Arc<str>>, Error> {
+    let quality = Quality {
+        size: crate::commands::probe::size_of(scene.frame),
+        samples: 1,
+        ..Quality::named(Quality::DEFAULT)?
+    };
+    let folder = path.parent().unwrap_or(Path::new("."));
+    let mut renderer = open(
+        gpu,
+        cache,
+        Film {
+            scene,
+            time,
+            folder,
+        },
+        &quality,
+    )?;
+    let started = if let Some(camera) = job.camera {
+        rendom_scene::with_view_camera(camera, || renderer.start(job.frame))
+    } else {
+        renderer.start(job.frame)
+    }?;
+    let drawn = renderer.finish(started)?;
+    let cell = |value: f32, size: u32| ((value * size as f32) as u32).min(size - 1);
+    let [width, height] = quality.size;
+    let index = (cell(point[1], height) * width + cell(point[0], width)) as usize;
+    let [id, _] = crate::commands::probe::pick_id(&drawn.frame, index)?;
+    if id == 0 {
+        return Ok(None);
+    }
+    let Some(object) = scene.objects.iter().find(|object| object.id().0 == id) else {
+        return Ok(None);
+    };
+    let laid = crate::load::Laid::read(path, &time.strikes)?;
+    Ok(Some(Arc::from(laid.owner(object.name.as_str()))))
+}
+
+fn stage_edit(
+    history: &History,
+    confirmed: &History,
+    scene_path: &Path,
+    name: Option<&str>,
+    action: &EditAction,
+) -> Result<(History, bool, Option<PathBuf>), Error> {
+    if history.current != confirmed.current {
+        return Err(edit::refused("Wait for the current edit to finish"));
+    }
+    let mut next = history.clone();
+    if matches!(action, EditAction::Save) {
+        let path = next.save(scene_path)?;
+        Ok((next, false, Some(path)))
+    } else {
+        let edited = next.apply(name, action)?;
+        Ok((next, edited, None))
+    }
+}
+
 fn from_kept(image: Image, job: Job) -> Picture {
     Picture {
         image,
@@ -694,7 +827,15 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         size: None,
         paused: asked.paused,
         view: RenderView::Film,
+        edits: edit::open(&asked.scene)?,
+        required_edit: None,
+        pose_preview: false,
     };
+    let mut history = History::new(selection.edits.clone());
+    let mut confirmed_edits = history.clone();
+    let mut chosen: Option<Arc<str>> = None;
+    let mut deferred_choice = None;
+    let mut pick = None;
     let live = load_live(&asked, &selection)?;
     if let Some(at) = &asked.at {
         resolve_moment(at, &live.time.time)?;
@@ -774,6 +915,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         selection.clone(),
         StartAt::Initial,
         None,
+        None,
+        None,
         Some(live),
     )?;
     let opened = loop {
@@ -804,6 +947,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         queued_at: None,
         scene_path: shown(&asked.scene),
         layers: Vec::new(),
+        gizmo: None,
+        inspector: None,
         viewport: rendom_gpu::Viewport::Fit,
         bottom_space: 0,
         size: (w, h),
@@ -846,6 +991,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let mut last_input = now;
     let mut was_moving = false;
     let mut scrub_until = None;
+    let mut drag_edit = false;
+    let mut simulation_reference = None;
     let fast_note = (asked_for_fast && scene.has_distance).then_some(FAST_NEEDS_MODELS);
     let mut camera_notice =
         fast_note.map(|note| (note.to_owned(), now + Duration::from_millis(INFORMATION_MS)));
@@ -860,6 +1007,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         &clock,
         &input,
         &selection,
+        chosen.as_deref(),
+        history.dirty(),
         None,
         None,
         fast_note,
@@ -910,6 +1059,12 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             scene.has_distance,
             status.is_some() || port_note.is_some(),
             displayed.picture.job.frame,
+            [
+                displayed.picture.image.desc().width,
+                displayed.picture.image.desc().height,
+            ],
+            displayed.gizmo.as_ref(),
+            displayed.inspector,
             free.is_some(),
             now,
         );
@@ -971,6 +1126,115 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     reply.socket,
                     Err(request_error("The window owner took control")),
                 );
+            }
+        }
+        if change.owner {
+            pick = None;
+        }
+        if let Some(point) = change.pick {
+            let path = asked.scene.clone();
+            let source = scene.source.clone();
+            let time = scene.time.clone();
+            let gpu = gpu.clone();
+            let cache = cache.clone();
+            let job = displayed.picture.job;
+            let (send, receive) = mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                let _ = send.send(pick_on_card(
+                    &gpu, &cache, &source, &time, &path, job, point,
+                ));
+            });
+            pick = Some(receive);
+        }
+        if let Some(result) = pick.as_ref().and_then(|pending| pending.try_recv().ok()) {
+            pick = None;
+            match result {
+                Ok(name) => {
+                    chosen = name.clone();
+                    mark = name;
+                    seek = true;
+                    supersede = true;
+                    cancel = true;
+                    repaint = true;
+                }
+                Err(error) => {
+                    camera_notice =
+                        Some((error.message, now + Duration::from_millis(INFORMATION_MS)));
+                }
+            }
+        }
+        if let Some(event) = change.gizmo {
+            let (preview, action) = match event {
+                GizmoEvent::Preview(action) => (true, action),
+                GizmoEvent::Commit(action) => (false, action),
+            };
+            let mut next = history.clone();
+            let edited = action
+                .as_ref()
+                .map(|action| next.apply(chosen.as_deref(), action));
+            match edited.transpose() {
+                Ok(changes) => {
+                    let changed =
+                        next.current != selection.edits || selection.pose_preview != preview;
+                    if changed && (changes == Some(true) || drag_edit) {
+                        if !drag_edit {
+                            simulation_reference = Some(scene.source.clone());
+                            prefetch.stale(now);
+                        }
+                        drag_edit = preview;
+                        selection.edits = next.current.clone();
+                        selection.required_edit = chosen.as_deref().map(str::to_owned);
+                        selection.pose_preview = preview;
+                        if !preview {
+                            history = next;
+                            simulation_reference = None;
+                        }
+                        settings_pending = true;
+                        repaint = true;
+                        cancel = true;
+                    }
+                }
+                Err(error) => {
+                    camera_notice =
+                        Some((error.message, now + Duration::from_millis(INFORMATION_MS)));
+                }
+            }
+        }
+        if let Some(action) = &change.edit
+            && !drag_edit
+        {
+            match stage_edit(
+                &history,
+                &confirmed_edits,
+                &asked.scene,
+                chosen.as_deref(),
+                action,
+            ) {
+                Ok((next, edited, saved)) => {
+                    history = next;
+                    if edited {
+                        selection.edits = history.current.clone();
+                        selection.required_edit = None;
+                        settings_pending = true;
+                        prefetch.stale(now);
+                        cancel = true;
+                        if let Some(candidate) = &mut candidate {
+                            candidate.stale = true;
+                        }
+                    }
+                    if let Some(path) = saved {
+                        confirmed_edits = history.clone();
+                        camera_notice = Some((
+                            format!("Saved {}", shown(&path)),
+                            now + Duration::from_millis(INFORMATION_MS),
+                        ));
+                    }
+                    repaint = true;
+                }
+                Err(error) => {
+                    camera_notice =
+                        Some((error.message, now + Duration::from_millis(INFORMATION_MS)));
+                }
             }
         }
         let mut visual_change = false;
@@ -1052,7 +1316,24 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         let mut settings_from_agent = false;
         if let Some((socket, request)) = control.as_mut().and_then(|server| server.poll(now)) {
             let result = request.and_then(|request| {
-                prepare_request(
+                if drag_edit
+                    && (request.edit.is_some()
+                        || request.choose.is_some()
+                        || request.tool.is_some())
+                {
+                    return Err(edit::refused("The window owner is dragging a handle"));
+                }
+                let next_chosen = request
+                    .choose
+                    .as_ref()
+                    .map(|name| {
+                        name.as_deref()
+                            .map(|name| selected_name(&scene, name))
+                            .transpose()
+                    })
+                    .transpose()?
+                    .unwrap_or_else(|| chosen.clone());
+                let prepared = prepare_request(
                     request,
                     &scene,
                     &displayed,
@@ -1061,10 +1342,21 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     free.as_ref(),
                     mark.as_deref(),
                     now,
-                )
+                )?;
+                let (next_history, edited, saved) = match &prepared.request.edit {
+                    Some(action) => stage_edit(
+                        &history,
+                        &confirmed_edits,
+                        &asked.scene,
+                        next_chosen.as_deref(),
+                        action,
+                    )?,
+                    None => (history.clone(), false, None),
+                };
+                Ok((prepared, next_chosen, next_history, edited, saved))
             });
             match result {
-                Ok(prepared) => {
+                Ok((prepared, next_chosen, next_history, edited, saved)) => {
                     let Prepared {
                         request,
                         selected,
@@ -1090,6 +1382,43 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         seek = true;
                         supersede = true;
                         cancel = true;
+                        repaint = true;
+                    }
+                    if request.choose.is_some() {
+                        if edited {
+                            deferred_choice = Some(next_chosen.clone());
+                        } else {
+                            chosen = next_chosen.clone();
+                            mark = next_chosen.clone();
+                            seek = true;
+                            supersede = true;
+                            cancel = true;
+                            repaint = true;
+                        }
+                    }
+                    history = next_history;
+                    if edited {
+                        selection.edits = history.current.clone();
+                        selection.required_edit = match request.edit {
+                            Some(
+                                EditAction::Move(_) | EditAction::Turn(_) | EditAction::Size { .. },
+                            ) => next_chosen.as_deref().map(str::to_owned),
+                            _ => None,
+                        };
+                        settings_pending = true;
+                        prefetch.stale(now);
+                        cancel = true;
+                        repaint = true;
+                        if let Some(candidate) = &mut candidate {
+                            candidate.stale = true;
+                        }
+                    }
+                    if let Some(path) = saved {
+                        confirmed_edits = history.clone();
+                        camera_notice = Some((
+                            format!("Saved {}", shown(&path)),
+                            now + Duration::from_millis(INFORMATION_MS),
+                        ));
                         repaint = true;
                     }
                     if temporal && ruler.is_none() {
@@ -1121,6 +1450,10 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     if once.is_some() {
                         play_end = once;
                     }
+                    if let Some(mode) = request.tool {
+                        input.set_gizmo_mode(mode);
+                        repaint = true;
+                    }
                     if let Some(full) = request.fullscreen {
                         input.full(&window, full);
                         repaint = true;
@@ -1142,6 +1475,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         || request.focus.is_some()
                         || request.picture.is_some()
                         || request.copy_camera
+                        || request.choose.is_some()
+                        || edited
                         || view_changed
                     {
                         replies.push(Reply {
@@ -1163,6 +1498,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                 note.as_ref(),
                                 &input,
                                 &prefetch,
+                                chosen.as_deref(),
+                                &history,
                             )),
                         );
                     }
@@ -1260,10 +1597,22 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             stats.reloads += u64::from(!opening.changed.is_empty());
                             status = None;
                             scene = opened.scene;
-                            if !prefetch.same_scene_setup_active() {
+                            let edited = opening.edits != confirmed_edits.current;
+                            if !opening.pose_preview && opening.edits == history.current {
+                                confirmed_edits = history.clone();
+                                selection.required_edit = None;
+                                if let Some(name) = deferred_choice.take() {
+                                    chosen = name.clone();
+                                    mark = name;
+                                }
+                            }
+                            if !opening.pose_preview
+                                && !selection.pose_preview
+                                && (edited || !prefetch.same_scene_setup_active())
+                            {
                                 prefetch.setup(
                                     cache_setup(&scene, &selection, &asked),
-                                    !opening.changed.is_empty(),
+                                    edited || !opening.changed.is_empty(),
                                     now,
                                 );
                             }
@@ -1281,7 +1630,12 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                 displayed.latest = opened.picture;
                                 displayed.latest_quality = scene.quality_name.clone();
                                 repaint = true;
-                                seek = false;
+                                seek = mark.as_deref()
+                                    != displayed
+                                        .latest
+                                        .marker
+                                        .as_ref()
+                                        .map(|marker| marker.name.as_ref());
                             } else {
                                 seek = true;
                             }
@@ -1310,16 +1664,36 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             );
                         }
                         Err(error) => {
-                            for reply in replies.drain(..) {
-                                control::reply(reply.socket, Err(error.clone()));
+                            let preview = opening.pose_preview;
+                            let edited = history.current != confirmed_edits.current;
+                            if !preview && edited {
+                                deferred_choice = None;
+                                history = confirmed_edits.clone();
+                                selection.edits = history.current.clone();
+                                selection.required_edit = None;
+                                if scene.pose_preview {
+                                    settings_pending = true;
+                                }
                             }
-                            stats.reload_errors += u64::from(!opening.changed.is_empty());
-                            let line = save_error(
-                                &error,
-                                opening.changed.first().map_or("scene", String::as_str),
-                            );
-                            log("play", format!("save error [{}]: {line}", error.code));
-                            status = Some(line);
+                            if !preview {
+                                for reply in replies.drain(..) {
+                                    control::reply(reply.socket, Err(error.clone()));
+                                }
+                            }
+                            if preview || edited {
+                                camera_notice = Some((
+                                    error.message,
+                                    now + Duration::from_millis(INFORMATION_MS),
+                                ));
+                            } else {
+                                stats.reload_errors += u64::from(!opening.changed.is_empty());
+                                let line = save_error(
+                                    &error,
+                                    opening.changed.first().map_or("scene", String::as_str),
+                                );
+                                log("play", format!("save error [{}]: {line}", error.code));
+                                status = Some(line);
+                            }
                             repaint = true;
                         }
                     }
@@ -1337,8 +1711,15 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     selection.clone(),
                     StartAt::Reload(clock.current_frame()),
                     free.as_ref().map(FreeCamera::view),
+                    deferred_choice.clone().unwrap_or_else(|| mark.clone()),
+                    selection
+                        .pose_preview
+                        .then(|| simulation_reference.clone())
+                        .flatten(),
                     None,
                 )?,
+                edits: selection.edits.clone(),
+                pose_preview: selection.pose_preview,
                 changed: std::mem::take(&mut reload_names),
                 stale: false,
                 window_started: now,
@@ -1425,6 +1806,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                 && picture.job.view == selection.view
                                 && !picture.job.moving
                                 && candidate.is_none()
+                                && !scene.pose_preview
+                                && !drag_edit
                                 && prefetch.store.enabled
                             {
                                 let desc = picture.image.desc();
@@ -1485,13 +1868,15 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             .as_deref()
             .or(port_note.as_deref())
             .or(camera_line)
+            .or(scene.missing_edits.as_deref())
             .or(note.as_ref().map(|note| note.text.as_str()))
+            .or((setting_wait && scene.has_cloth && !drag_edit).then_some("Catching up…"))
             .or((setting_wait
                 || (clock.is_paused() && displayed.picture.job.frame != clock.current_frame()))
             .then_some("Drawing…"))
             .or((!clock.is_paused() && selection.quality == Quality::FILM)
                 .then_some("Playing a preview of final"))
-            .or(cloth_wait.then_some("Updating the cloth scene in the background"));
+            .or(cloth_wait.then_some("Catching up…"));
         if repaint
             || displayed.status.as_deref() != line
             || displayed.size != window.get_size()
@@ -1512,6 +1897,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 &clock,
                 &input,
                 &selection,
+                chosen.as_deref(),
+                history.dirty(),
                 free_badge.as_deref(),
                 mark.as_deref(),
                 line,
@@ -1580,6 +1967,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 let cancel = job.samples.map(|_| Arc::new(AtomicBool::new(false)));
                 let eligible = job.camera.is_none()
                     && mark.is_none()
+                    && !drag_edit
+                    && !scene.pose_preview
                     && job.samples.is_none()
                     && (candidate.is_none() || prefetch.same_scene_setup_active());
                 let mut cached_quality = None;
@@ -1635,11 +2024,16 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             clock.current_frame(),
             now,
             clock.is_paused(),
-            pending.is_none() && candidate.is_none() && status.is_none(),
+            pending.is_none()
+                && candidate.is_none()
+                && status.is_none()
+                && !drag_edit
+                && !scene.pose_preview,
         );
 
         if !replies.is_empty()
             && candidate.is_none()
+            && !scene.pose_preview
             && !seek
             && displayed.picture.image.is(&displayed.latest.image)
             && status.is_none()
@@ -1664,6 +2058,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     note.as_ref(),
                     &input,
                     &prefetch,
+                    chosen.as_deref(),
+                    &history,
                 );
                 let result = (|| {
                     if reply.copy {

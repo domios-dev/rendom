@@ -32,6 +32,11 @@ rendom play --scene scene.json --at 15f --seconds 1
 “Save this picture” → `rendom play picture --out seen.png`
 
 Ctrl+C copies the camera key. Match `--port` for another window.
+Click an object to select it. Press 1 to move, 2 to rotate around Z, or 3 to scale. Shift makes a finer drag and Ctrl snaps it.
+Ctrl+Z undoes and Ctrl+Shift+Z redoes. Ctrl+S writes the edits next to the scene and Play reapplies them on reopen.
+Use `rendom play show --choose lantern --move 0.1,0,0` to move it 10 cm along X.
+Other edit flags are `--turn DEGREES`, `--size FACTOR[:AXIS]`, `--undo`, `--redo` and `--save`.
+Use `rendom scene apply NAME.edits.json --scene COPY` to apply the edits to a scene copy.
 While paused, hover over the ruler for a preview. Use `rendom play show --cache stop` or `--cache start`.
 `--tell` takes the same actions as one JSON object. The socket stays on this machine.
 

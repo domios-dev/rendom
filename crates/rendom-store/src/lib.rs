@@ -53,7 +53,7 @@ pub use arrange::{
     ShaderReference, default_element_seed, object_id_for_name, scan_shader_references,
 };
 pub use atomic::{AtomicWriteObserver, WRITE_CHUNK_BYTES, atomic_write, atomic_write_observed};
-pub use batch::{BatchCommand, parse_batch_text};
+pub use batch::{BatchCommand, parse_batch_text, sidecar_commands};
 pub use error::{ExitCode, StoreError, VariantConflict};
 pub use lock::DEFAULT_LOCK_TIMEOUT;
 pub use log::{LogEntry, Renamed};

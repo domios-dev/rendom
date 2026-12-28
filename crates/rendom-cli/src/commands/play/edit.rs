@@ -1,0 +1,168 @@
+use crate::commands::words::of_store;
+use rendom_core::{Error, Failure};
+use rendom_store::{SceneOp, SceneStore};
+use serde_json::{Value, json};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+pub(super) type Commands = Arc<Vec<String>>;
+
+#[derive(Clone, Debug)]
+pub(super) enum Action {
+    Move([f64; 3]),
+    Turn(f64),
+    Size { factor: f64, axis: Option<usize> },
+    Undo,
+    Redo,
+    Save,
+}
+
+impl Action {
+    pub fn command(&self, name: &str) -> Option<String> {
+        let quoted = |name| Value::String(name).to_string();
+        Some(match *self {
+            Self::Move([x, y, z]) => format!("move {} --by {x} {y} {z}", quoted(name.into())),
+            Self::Turn(yaw) => format!("set {} {yaw}", quoted(format!("{name}.yaw"))),
+            Self::Size { factor, axis } => {
+                let one = format!("scale {} {factor}", quoted(name.into()));
+                axis.map_or_else(
+                    || one.clone(),
+                    |index| format!("{one} --axis {}", ["x", "y", "z"][index]),
+                )
+            }
+            Self::Undo | Self::Redo | Self::Save => return None,
+        })
+    }
+}
+
+/// Each committed drag is one undo item. The persisted revision is independent of undo and redo.
+#[derive(Clone, Default)]
+pub(super) struct History {
+    pub current: Commands,
+    persisted: Commands,
+    undo: Vec<Commands>,
+    redo: Vec<Commands>,
+}
+
+impl History {
+    pub fn new(current: Commands) -> Self {
+        Self {
+            persisted: current.clone(),
+            current,
+            ..Self::default()
+        }
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.current != self.persisted
+    }
+
+    pub fn apply(&mut self, name: Option<&str>, action: &Action) -> Result<bool, Error> {
+        match action {
+            Action::Undo => {
+                let Some(previous) = self.undo.pop() else {
+                    return Ok(false);
+                };
+                self.redo
+                    .push(std::mem::replace(&mut self.current, previous));
+            }
+            Action::Redo => {
+                let Some(next) = self.redo.pop() else {
+                    return Ok(false);
+                };
+                self.undo.push(std::mem::replace(&mut self.current, next));
+            }
+            Action::Save => return Ok(false),
+            action => {
+                let name = name.ok_or_else(|| refused("Choose a thing first"))?;
+                let command = action.command(name).expect("pose action");
+                self.undo.push(self.current.clone());
+                Arc::make_mut(&mut self.current).push(command);
+                self.redo.clear();
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn save(&mut self, scene: &Path) -> Result<PathBuf, Error> {
+        let path = sidecar_path(scene);
+        let mut contents = serde_json::to_vec_pretty(&json!({
+            "schema": "rendom.edits/1",
+            "commands": &*self.current,
+        }))
+        .map_err(|error| bad_sidecar(&path, error))?;
+        contents.push(b'\n');
+        rendom_store::atomic_write(&path, &contents).map_err(of_store)?;
+        self.persisted = self.current.clone();
+        Ok(path)
+    }
+}
+
+pub(super) fn refused(message: impl Into<String>) -> Error {
+    Error::new(
+        Failure::Refused,
+        "play.edit",
+        message,
+        "Choose an editable scene object by name.",
+    )
+}
+
+fn bad_sidecar(path: &Path, error: impl std::fmt::Display) -> Error {
+    Error::new(
+        Failure::Refused,
+        "play.edits",
+        format!("{} · {error}", crate::commands::shown(path)),
+        "Check the edits file and save it again.",
+    )
+}
+
+fn sidecar_path(scene: &Path) -> PathBuf {
+    let stem = scene.file_stem().unwrap_or_default().to_string_lossy();
+    let name = stem.strip_suffix(".scene").unwrap_or(&stem);
+    scene.with_file_name(format!("{name}.edits.json"))
+}
+
+pub(super) fn open(scene: &Path) -> Result<Commands, Error> {
+    let path = sidecar_path(scene);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Commands::default()),
+        Err(error) => return Err(bad_sidecar(&path, error)),
+    };
+    let commands =
+        rendom_store::sidecar_commands(text.trim_start_matches('\u{feff}')).map_err(of_store)?;
+    commands
+        .map(Arc::new)
+        .ok_or_else(|| bad_sidecar(&path, "Expected rendom.edits/1"))
+}
+
+pub(super) fn overlay(path: &Path, commands: &[String]) -> Result<(Value, Vec<String>), Error> {
+    let text = std::fs::read_to_string(path).map_err(|error| bad_sidecar(path, error))?;
+    let source: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|error| bad_sidecar(path, error))?;
+    let names = rendom_store::known_names(&source);
+    let mut ops = Vec::new();
+    let mut missing = Vec::new();
+    for command in rendom_store::parse_batch_text(&commands.join("\n")).map_err(of_store)? {
+        let name = match &command.op {
+            SceneOp::Move { name, .. } | SceneOp::Scale { name, .. } => name,
+            SceneOp::Set { path, value } if value.as_f64().is_some_and(f64::is_finite) => path
+                .strip_suffix(".yaw")
+                .ok_or_else(|| refused("An edits file may only set object yaw"))?,
+            _ => return Err(refused("Expected move, scale, or yaw in the edits file")),
+        };
+        if !names.iter().any(|entry| entry == name) {
+            if !missing.iter().any(|entry| entry == name) {
+                missing.push(name.to_owned());
+            }
+            continue;
+        }
+        rendom_parts::guard(&source, name)?;
+        ops.push(command.op);
+    }
+    let scene = SceneStore::open(path)
+        .preview_transforms(&source, &ops)
+        .map_err(of_store)?;
+    Ok((scene, missing))
+}

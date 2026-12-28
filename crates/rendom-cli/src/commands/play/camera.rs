@@ -276,13 +276,11 @@ pub(super) fn hit(state: &FrameState, lens: Camera, direction: Vec3) -> Vec3 {
     )
 }
 
-pub(super) fn box_on_screen(
-    lens: Camera,
-    bounds: WorldBox,
+pub(super) fn image_rect(
     picture: [u32; 2],
     area: (usize, usize),
     viewport: rendom_gpu::Viewport,
-) -> Option<[i32; 4]> {
+) -> [f32; 4] {
     let [pw, ph] = picture.map(|v| v as f32);
     let [width, height] = [area.0 as f32, area.1 as f32];
     let (x, y, w, h) = match viewport {
@@ -308,10 +306,22 @@ pub(super) fn box_on_screen(
             (offset(width, pw, pan.0), offset(height, ph, pan.1), pw, ph)
         }
     };
+    [x, y, w, h]
+}
+
+pub(super) fn box_on_screen(
+    lens: Camera,
+    bounds: WorldBox,
+    picture: [u32; 2],
+    area: (usize, usize),
+    viewport: rendom_gpu::Viewport,
+) -> Option<[i32; 4]> {
+    let [x, y, w, h] = image_rect(picture, area, viewport);
+    let [width, height] = [area.0 as f32, area.1 as f32];
     let mut first = [f32::INFINITY; 2];
     let mut last = [f32::NEG_INFINITY; 2];
     for point in bounds.corners() {
-        let (screen, _) = lens.screen(point, pw / ph)?;
+        let (screen, _) = lens.screen(point, picture[0] as f32 / picture[1] as f32)?;
         for axis in 0..2 {
             first[axis] = first[axis].min(screen[axis]);
             last[axis] = last[axis].max(screen[axis]);

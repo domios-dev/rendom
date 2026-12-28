@@ -1,5 +1,7 @@
-use super::camera::Motion;
+use super::camera::{self, Motion};
+use super::gizmo::{Drag as GizmoDrag, Event as GizmoEvent, Gizmo, Handle, Mode};
 use super::range::Range;
+use super::timeline::Inspector;
 use super::timeline::Layout;
 use super::timeline::{Choice, Menu, Transport};
 use super::{PlayClock, ShotSpan};
@@ -26,6 +28,8 @@ pub(super) struct Input {
     panning: bool,
     looking: bool,
     orbiting: bool,
+    gizmo_drag: Option<GizmoDrag>,
+    gizmo_mode: Mode,
     repeat_at: Option<Instant>,
     pub menu: Option<Menu>,
     pub help: bool,
@@ -75,6 +79,9 @@ pub(super) struct Change {
     pub selection: Option<Choice>,
     pub camera: Option<CameraAction>,
     pub motion: Motion,
+    pub pick: Option<[f32; 2]>,
+    pub edit: Option<super::edit::Action>,
+    pub gizmo: Option<GizmoEvent>,
     pub owner: bool,
 }
 
@@ -96,6 +103,8 @@ impl Input {
             panning: false,
             looking: false,
             orbiting: false,
+            gizmo_drag: None,
+            gizmo_mode: Mode::Move,
             repeat_at: None,
             menu: None,
             help: false,
@@ -211,6 +220,23 @@ impl Input {
         }
     }
 
+    pub fn gizmo_mode(&self) -> Mode {
+        self.gizmo_mode
+    }
+
+    pub fn set_gizmo_mode(&mut self, mode: Mode) {
+        if self.gizmo_drag.is_none() {
+            self.gizmo_mode = mode;
+        }
+    }
+
+    pub fn gizmo_active(&self, gizmo: &Gizmo) -> Option<Handle> {
+        self.gizmo_drag
+            .as_ref()
+            .map(|drag| drag.handle)
+            .or_else(|| self.mouse.and_then(|(x, y)| gizmo.hit([x, y])))
+    }
+
     pub fn poll(
         &mut self,
         window: &mut Window,
@@ -220,6 +246,9 @@ impl Input {
         fluid: bool,
         pinned: bool,
         displayed_frame: u32,
+        picture_size: [u32; 2],
+        gizmo: Option<&Gizmo>,
+        inspector: Option<Inspector>,
         free: bool,
         now: Instant,
     ) -> Change {
@@ -234,6 +263,9 @@ impl Input {
             selection: None,
             camera: None,
             motion: Motion::default(),
+            pick: None,
+            edit: None,
+            gizmo: None,
             owner: !keys.is_empty(),
         };
         if change.quit {
@@ -243,6 +275,24 @@ impl Input {
         let shift = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
         let ctrl = window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl);
         let alt = window.is_key_down(Key::LeftAlt) || window.is_key_down(Key::RightAlt);
+        if self.gizmo_drag.is_none() {
+            if let Some((_, mode)) = [Key::Key1, Key::Key2, Key::Key3]
+                .into_iter()
+                .zip([Mode::Move, Mode::Rotate, Mode::Scale])
+                .find(|(key, _)| once(*key))
+            {
+                self.set_gizmo_mode(mode);
+            }
+        }
+        if ctrl && once(Key::Z) {
+            change.edit = Some(if shift {
+                super::edit::Action::Redo
+            } else {
+                super::edit::Action::Undo
+            });
+        } else if ctrl && once(Key::S) {
+            change.edit = Some(super::edit::Action::Save);
+        }
         if once(Key::C) {
             change.camera = Some(if ctrl {
                 CameraAction::Copy
@@ -341,7 +391,7 @@ impl Input {
                 .or_else(|| span.cuts.first())
                 .map(|cut| cut.first);
         }
-        if (!free && once(Key::S))
+        if (!free && !ctrl && once(Key::S))
             || once(Key::PageUp)
             || once(Key::PageDown)
             || once(Key::Tab)
@@ -367,7 +417,8 @@ impl Input {
             Key::Key9,
         ]
         .into_iter()
-        .position(once)
+        .enumerate()
+        .position(|(index, key)| (gizmo.is_none() || index >= 3) && once(key))
         {
             target = span.strikes.get(idx).map(|(_, frame)| *frame);
         }
@@ -401,21 +452,14 @@ impl Input {
         let inside_picture = |(x, y): (f32, f32)| {
             x >= 0.0 && y >= 0.0 && x < size.0 as f32 && y < size.1.saturating_sub(reserve) as f32
         };
-        let screen = |(x, y): (f32, f32)| {
-            let client_w = size.0.max(1) as f32;
-            let client_h = size.1.saturating_sub(reserve).max(1) as f32;
-            let [w, h] = aspect.map(|side| side as f32);
-            let scale = if self.pixels {
-                1.0
-            } else {
-                (client_w / w).min(client_h / h)
-            };
-            let pan = if self.pixels { self.pan } else { (0, 0) };
-            [
-                ((x - client_w * 0.5 - pan.0 as f32) / (w * scale) + 0.5).clamp(0.0, 1.0),
-                ((y - client_h * 0.5 - pan.1 as f32) / (h * scale) + 0.5).clamp(0.0, 1.0),
-            ]
-        };
+        let [left, top, width, height] = camera::image_rect(
+            picture_size,
+            (size.0, size.1.saturating_sub(reserve)),
+            self.viewport(),
+        );
+        let picture_point =
+            |(x, y): (f32, f32)| [(x - left) / width.max(1.0), (y - top) / height.max(1.0)];
+        let screen = |point| picture_point(point).map(|side| side.clamp(0.0, 1.0));
         let over_picture = mouse.is_some_and(inside_picture);
         if once(Key::F) {
             change.camera = Some(CameraAction::Focus(
@@ -539,7 +583,11 @@ impl Input {
             CursorStyle::ResizeLeftRight
         } else if self.panning {
             CursorStyle::ClosedHand
-        } else if hover.is_some() {
+        } else if self.gizmo_drag.is_some() {
+            CursorStyle::ClosedHand
+        } else if hover.is_some()
+            || mouse.is_some_and(|(x, y)| gizmo.is_some_and(|item| item.hit([x, y]).is_some()))
+        {
             CursorStyle::OpenHand
         } else {
             CursorStyle::Arrow
@@ -554,7 +602,24 @@ impl Input {
             change.redraw |= on_ruler(mouse) || on_ruler(self.mouse);
         }
         self.hovered = hover;
+        if gizmo.is_some() && self.mouse != mouse {
+            change.redraw = true;
+        }
 
+        if let Some(drag) = &self.gizmo_drag {
+            change.redraw |= mouse != self.mouse;
+            let position = mouse.or(self.mouse).map(|(x, y)| [x, y]);
+            let action = position.and_then(|point| drag.action(point, shift, ctrl));
+            if down {
+                if mouse != self.mouse {
+                    change.gizmo = Some(GizmoEvent::Preview(action));
+                }
+            } else {
+                change.gizmo = Some(GizmoEvent::Commit(action));
+                self.gizmo_drag = None;
+                native::capture(window, false);
+            }
+        }
         if let Some((x, y)) = mouse {
             if down && !self.mouse_down && !orbiting {
                 let click = layout
@@ -625,11 +690,32 @@ impl Input {
                         }
                         native::capture(window, true);
                     }
+                    None if inspector.is_some_and(|panel| panel.contains(x, y)) => {
+                        change.edit = inspector.and_then(|panel| panel.action(x, y));
+                    }
+                    None if !self.pixels
+                        && gizmo.is_some_and(|item| item.hit([x, y]).is_some()) =>
+                    {
+                        let item = gizmo.expect("gizmo hit");
+                        self.gizmo_drag = item.hit([x, y]).map(|handle| GizmoDrag {
+                            gizmo: item.clone(),
+                            handle,
+                            start: [x, y],
+                        });
+                        clock.seek(displayed_frame, now);
+                        clock.set_paused(true, now);
+                        native::capture(window, true);
+                    }
                     None if self.pixels && y < size.1.saturating_sub(reserve) as f32 => {
                         self.panning = true;
                         native::capture(window, true);
                     }
-                    None => (),
+                    None => {
+                        let point = picture_point((x, y));
+                        if over_picture && point.iter().all(|side| (0.0..1.0).contains(side)) {
+                            change.pick = Some(point);
+                        }
+                    }
                 }
             }
             if down

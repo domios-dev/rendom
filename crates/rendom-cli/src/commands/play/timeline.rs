@@ -5,6 +5,7 @@ use rendom_sheet::canvas::Canvas;
 use rendom_sheet::font::Typeface;
 
 use super::frame_store::{Band, HoverImage, Readiness, Thumbnail};
+use super::gizmo::{Gizmo, Handle, Mode};
 use super::range::Range;
 use super::style::look::*;
 use std::sync::Arc;
@@ -87,6 +88,8 @@ pub(super) struct Timeline {
     badge: Surface,
     preview: Surface,
     marker: [Surface; 5],
+    gizmo: Surface,
+    inspector: Surface,
     font: Typeface,
 }
 
@@ -106,6 +109,8 @@ impl Default for Timeline {
             badge: Surface::default(),
             preview: Surface::default(),
             marker: std::array::from_fn(|_| Surface::default()),
+            gizmo: Surface::default(),
+            inspector: Surface::default(),
             font: Typeface::from_bytes(font),
         }
     }
@@ -131,8 +136,78 @@ pub(super) struct View<'a> {
     pub status: Option<&'a str>,
     pub details: bool,
     pub outline: Option<([i32; 4], &'a str)>,
+    pub gizmo: Option<(&'a Gizmo, Option<Handle>)>,
+    pub inspector: Option<Inspector>,
+    pub chosen: Option<&'a str>,
+    pub edit_mode: Mode,
+    pub dirty: bool,
     pub free_badge: Option<&'a str>,
     pub controls: Controls<'a>,
+}
+
+/// The same physical rectangles drive the inspector painter and hit testing.
+#[derive(Clone, Copy)]
+pub(super) struct Inspector {
+    bounds: [i32; 4],
+    buttons: [[i32; 4]; 2],
+    dirty: bool,
+}
+
+impl Inspector {
+    pub fn new(layout: Layout, centre: Option<[f32; 2]>, dirty: bool) -> Self {
+        let inset = layout.px(INSPECTOR_INSET);
+        let pad = layout.px(INSPECTOR_PADDING);
+        let width = layout.px(INSPECTOR_WIDTH);
+        let buttons_y = layout.px(2.0 * INSPECTOR_PADDING + 34.0);
+        let height = buttons_y + layout.px(CONTROL_HEIGHT) + pad;
+        let y = inset + layout.px(TOP_CONTROL_HEIGHT + TOP_CONTROL_GAP);
+        let clear = layout.px(INSPECTOR_CLEARANCE + GIZMO_ARM) as f32;
+        let collides = centre.is_some_and(|[x, cy]| {
+            x <= (inset + width) as f32 + clear
+                && cy >= y as f32 - clear
+                && cy <= (y + height) as f32 + clear
+        });
+        let (x, y) = if collides {
+            (
+                layout.width - inset - width,
+                (layout.top - inset - height).max(y),
+            )
+        } else {
+            (inset, y)
+        };
+        let button = layout.px(INSPECTOR_BUTTON);
+        Self {
+            bounds: [x, y, width, height],
+            buttons: [
+                [x + pad, y + buttons_y, button, layout.px(CONTROL_HEIGHT)],
+                [
+                    x + 2 * pad + button,
+                    y + buttons_y,
+                    button,
+                    layout.px(CONTROL_HEIGHT),
+                ],
+            ],
+            dirty,
+        }
+    }
+
+    pub fn contains(self, x: f32, y: f32) -> bool {
+        contains_rect(self.bounds, x, y)
+    }
+
+    pub fn action(self, x: f32, y: f32) -> Option<super::edit::Action> {
+        if self.dirty && contains_rect(self.buttons[0], x, y) {
+            Some(super::edit::Action::Save)
+        } else if contains_rect(self.buttons[1], x, y) {
+            Some(super::edit::Action::Undo)
+        } else {
+            None
+        }
+    }
+}
+
+fn contains_rect([x, y, width, height]: [i32; 4], px: f32, py: f32) -> bool {
+    (x..x + width).contains(&(px as i32)) && (y..y + height).contains(&(py as i32))
 }
 
 pub(super) struct Preview {
@@ -968,6 +1043,20 @@ fn paint_preview(
     font.draw(canvas, right, baseline, &frame, text_size, SECONDARY_TEXT);
 }
 
+fn fit_label(font: &Typeface, label: &str, size: f32, width: usize) -> String {
+    if font.measure(label, size).0 as usize <= width {
+        return label.to_owned();
+    }
+    let mut name = label.to_owned();
+    while name.pop().is_some() {
+        let short = format!("{name}…");
+        if font.measure(&short, size).0 as usize <= width {
+            return short;
+        }
+    }
+    "…".into()
+}
+
 fn quality_label(name: &str) -> &str {
     match name {
         Quality::DEFAULT => "Draft",
@@ -1049,6 +1138,97 @@ impl Timeline {
                 );
                 panels.push(self.marker[4].finish(10, at, canvas, px(BUTTON_RADIUS), 255)?);
             }
+        }
+        if let Some((gizmo, active)) = view.gizmo {
+            let margin = px(GIZMO_ARM + GIZMO_END + 2.0 * HELP_LABEL);
+            let [cx, cy] = gizmo.centre.map(|v| v.round() as i32);
+            let x = (cx - margin).max(0);
+            let y = (cy - margin).max(0);
+            let right = (cx + margin).min(layout.width);
+            let bottom = (cy + margin).min(if view.controls.fullscreen {
+                size.1 as i32
+            } else {
+                layout.top
+            });
+            if right > x && bottom > y {
+                let mut canvas = Canvas::new((right - x) as u32, (bottom - y) as u32, BACKGROUND)?
+                    .with_background_alpha(0);
+                gizmo.paint(&mut canvas, font, [x as f32, y as f32], active);
+                panels.push(
+                    self.gizmo
+                        .finish(13, (x as u32, y as u32), canvas, 0, 255)?,
+                );
+            }
+        }
+        if let Some((place, name)) = view.inspector.zip(view.chosen) {
+            let [x, y, width, height] = place.bounds;
+            let pad = px(INSPECTOR_PADDING);
+            let edge = px(PANEL_EDGE_WIDTH).max(1);
+            let radius = px(PANEL_RADIUS);
+            let mut canvas = panel(width, height, radius, edge, OVERLAY_PANEL)?;
+            let name = fit_label(font, name, MAIN_LABEL * scale, (width - 2 * pad) as usize);
+            font.draw(&mut canvas, pad, pad, &name, MAIN_LABEL * scale, MAIN_TEXT);
+            font.draw(
+                &mut canvas,
+                pad,
+                pad + px(18.0),
+                view.edit_mode.label(),
+                TIME_LABEL * scale,
+                ACTIVE_ORANGE,
+            );
+            if view.dirty {
+                let label = "Not saved";
+                let size = HELP_LABEL * scale;
+                let label_x = width - pad - font.measure(label, size).0 as i32;
+                font.draw(
+                    &mut canvas,
+                    label_x,
+                    pad + px(18.0),
+                    label,
+                    size,
+                    SECONDARY_TEXT,
+                );
+            }
+            for (index, (rect, label)) in
+                place.buttons.into_iter().zip(["Save", "Undo"]).enumerate()
+            {
+                let [left, top, w, h] = rect;
+                let [left, top] = [left - x, top - y];
+                let hovered = view.pointer.is_some_and(|(x, y)| contains_rect(rect, x, y));
+                let filled = index == 0 && view.dirty;
+                if filled || (hovered && index == 1) {
+                    rounded(
+                        &mut canvas,
+                        left,
+                        top,
+                        w,
+                        h,
+                        px(BUTTON_RADIUS),
+                        if filled { ACTIVE_ORANGE } else { HOVER_FILL },
+                    );
+                }
+                let size = TIME_LABEL * scale;
+                let ink = if filled {
+                    ACTIVE_TEXT
+                } else if index == 0 {
+                    DISABLED_TEXT
+                } else {
+                    MAIN_TEXT
+                };
+                let text_x = left + (w - font.measure(label, size).0 as i32) / 2;
+                font.draw(
+                    &mut canvas,
+                    text_x,
+                    top + px((CONTROL_HEIGHT - 16.0) / 2.0),
+                    label,
+                    size,
+                    ink,
+                );
+            }
+            panels.push(
+                self.inspector
+                    .finish(14, (x as u32, y as u32), canvas, radius, 255)?,
+            );
         }
         let mut loop_hint = None;
         if view.opacity != 0 {

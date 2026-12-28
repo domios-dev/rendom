@@ -1,3 +1,5 @@
+use super::edit::Action as EditAction;
+use super::gizmo::Mode as EditMode;
 use super::{COMMANDS, PlayClock, ShotSpan, resolve_moment, usage_error};
 use rendom_core::{Error, Failure, FilmTime};
 use serde_json::{Value, json};
@@ -50,8 +52,64 @@ pub(super) struct Request {
     pub camera: Option<CameraRequest>,
     pub focus: Option<Option<String>>,
     pub note: Option<Option<(String, Option<Duration>)>>,
+    pub choose: Option<Option<String>>,
+    pub edit: Option<EditAction>,
+    pub tool: Option<EditMode>,
     pub copy_camera: bool,
     pub picture: Option<(std::path::PathBuf, bool)>,
+}
+
+fn edit_action(value: &Value) -> Result<EditAction, Error> {
+    let number = |value: &Value| {
+        value
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .ok_or_else(|| usage("edit values must be finite numbers"))
+    };
+    match value.as_str() {
+        Some("undo") => return Ok(EditAction::Undo),
+        Some("redo") => return Ok(EditAction::Redo),
+        Some("save") => return Ok(EditAction::Save),
+        _ => (),
+    }
+    let object = value
+        .as_object()
+        .filter(|obj| obj.len() == 1)
+        .ok_or_else(|| usage("edit needs move, turn, size, undo, redo or save"))?;
+    let (verb, data) = object.iter().next().expect("one edit");
+    match verb.as_str() {
+        "move" => {
+            let Some([x, y, z]) = data.as_array().map(Vec::as_slice) else {
+                return Err(usage("move needs [x,y,z] offsets in metres"));
+            };
+            Ok(EditAction::Move([number(x)?, number(y)?, number(z)?]))
+        }
+        "turn" => Ok(EditAction::Turn(number(data)?)),
+        "size" => {
+            let (factor, axis) = if let Some(size) = data.as_object() {
+                let factor = size
+                    .get("factor")
+                    .ok_or_else(|| usage("size needs a factor"))?;
+                let axis = match size.get("axis") {
+                    None => None,
+                    Some(axis) => Some(match axis.as_str() {
+                        Some("x") => 0,
+                        Some("y") => 1,
+                        Some("z") => 2,
+                        _ => return Err(usage("size axis needs x, y or z")),
+                    }),
+                };
+                (number(factor)?, axis)
+            } else {
+                (number(data)?, None)
+            };
+            if factor <= 0.0 {
+                return Err(usage("size factor must be positive"));
+            }
+            Ok(EditAction::Size { factor, axis })
+        }
+        _ => Err(usage("unknown edit")),
+    }
 }
 
 fn duration(value: &Value) -> Result<Duration, Error> {
@@ -110,6 +168,13 @@ impl Request {
         let object = value
             .as_object()
             .ok_or_else(|| usage("--tell needs a JSON object"))?;
+        if object.contains_key("edit")
+            && object
+                .keys()
+                .any(|key| !matches!(key.as_str(), "choose" | "edit"))
+        {
+            return Err(usage("send an edit with its selection in one request"));
+        }
         let mut request = Self::default();
         for (name, value) in object {
             let text = || {
@@ -174,6 +239,16 @@ impl Request {
                             .to_owned();
                         let time = value.get("seconds").map(duration).transpose()?;
                         Some((line, time))
+                    })
+                }
+                "choose" => request.choose = Some((!value.is_null()).then(text).transpose()?),
+                "edit" => request.edit = Some(edit_action(value)?),
+                "tool" => {
+                    request.tool = Some(match text()?.as_str() {
+                        "move" => EditMode::Move,
+                        "rotate" => EditMode::Rotate,
+                        "scale" => EditMode::Scale,
+                        _ => return Err(usage("tool needs move, rotate or scale")),
                     })
                 }
                 "copy_camera" => request.copy_camera = boolean()?,
@@ -289,6 +364,12 @@ pub(super) fn plain(words: &[String]) -> Result<Value, Error> {
             }
             _ => (),
         }
+        if verb == "show" && matches!(flag.as_str(), "--undo" | "--redo" | "--save") {
+            if fields.insert("edit".into(), json!(&flag[2..])).is_some() {
+                return Err(usage("choose one edit action"));
+            }
+            continue;
+        }
         let value = args
             .next()
             .filter(|s| !s.starts_with("--"))
@@ -322,11 +403,43 @@ pub(super) fn plain(words: &[String]) -> Result<Value, Error> {
                     .parse::<bool>()
                     .map_err(|_| usage("fullscreen needs true or false"))?
             ),
+            "move" | "turn" | "size" => {
+                let data: Value = if name == "move" {
+                    let numbers = value
+                        .split(',')
+                        .map(str::parse::<f64>)
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|_| usage("move needs X,Y,Z"))?;
+                    json!(numbers)
+                } else if name == "size" && value.contains(':') {
+                    let (factor, axis) = value.split_once(':').expect("axis separator");
+                    let factor = factor
+                        .parse::<f64>()
+                        .map_err(|_| usage("size needs FACTOR[:AXIS]"))?;
+                    json!({"factor": factor, "axis": axis})
+                } else {
+                    json!(
+                        value
+                            .parse::<f64>()
+                            .map_err(|_| usage("edit needs a number"))?
+                    )
+                };
+                if fields
+                    .insert("edit".into(), json!({ (name): data }))
+                    .is_some()
+                {
+                    return Err(usage("choose one edit action"));
+                }
+                continue;
+            }
+            "choose" if value == "none" => Value::Null,
             "camera" if value.starts_with('{') => {
                 serde_json::from_str(value).map_err(|error| usage(error.to_string()))?
             }
             "at" | "loop" | "once" | "quality" | "resolution" | "scale" | "view" | "camera"
-            | "focus" | "note" | "visible" | "cache" => Value::String(value.clone()),
+            | "focus" | "note" | "visible" | "cache" | "choose" | "tool" => {
+                Value::String(value.clone())
+            }
             _ => return Err(usage(format!("unknown flag {flag}"))),
         };
         if fields.insert(name.into(), data).is_some() {
