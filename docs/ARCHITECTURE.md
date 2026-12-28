@@ -292,6 +292,14 @@ Do not compare across columns (higher counts occlude more view). Exceeding 2x bu
 
 ## 9. Core runtime entry points and open gaps
 
+### Free cloth
+
+A static mesh can set `build.cloth_setup.kind` to `"sheet"` and give it a `free` object with `pins`, surface `weight` in kg/m², and `drag`. Use a consistently wound, triangulated surface. Coincident drawing vertices are joined in the simulation. The renderer refines only the free sheet's drawing surface, keeping its pins, boundary and authored creases. The two sides retain the mesh's materials and UVs.
+
+Each pin selects a `point` or a straight boundary `edge` in the imported mesh's engine axes, before scene placement. The section must have vertices within 2 mm. With no target, the pin holds the authored point. `from` sets the target of a point. `from` and `to` set the ends of a pinned edge. Targets can be world points or `{"object":"pole","at":[0.08,0,1.3]}` with an offset in the rigid object's local axes. An edge can instead specify `"line":{"object":"wash_line","span":[0.2,0.5]}` to follow that part of a solved two-ended rope, measured as fractions of its length. Match the rest edge length to the span along the rope. A pin's `release` accepts a time or named strike.
+
+The sheet runs at 60 Hz with the coat's edge constraints, face drag and contact projections. It receives the shared wind and the solved rope positions. It separates nearby layers and shortens unresolved crossing sweeps when a layer hits the floor. `cloth_setup.touch` names solid or rigid-mesh contacts in addition to the floor. Set `cloth_setup.preroll` for the cut's run-up. The poses use the same disk cache and skinning path in Fast, Final and serve.
+
 - **GPU & graph:** `rendom_gpu::Device` (one per process), `rendom_graph::Graph` + `Runner` (`start`/`finish`), `Kernels::reload` between frames. Open gap: off-thread shader compilation in `rendom-graph`.
 - **Rendering:** `rendom_render::Renderer::new(gpu, film, quality)`, `start`/`finish`, `for_file`, `Parts::simple` (`parts.rs` plugs in `Mover`, `Geometry`, `Look`).
 - **Queue & checks:** `JobQueue::open_with_verify` commits a `FrameTicket` only after atomic file rename (`rendom-output`). Open gap: finer damaged-region checks in `rendom-check`.

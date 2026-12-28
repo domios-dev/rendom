@@ -5,6 +5,7 @@ use super::*;
 use crate::simple::cloth_support::CLEARANCE;
 mod lead;
 mod surface;
+pub(crate) mod free;
 
 use rayon::prelude::*;
 use rendom_core::math::{mix, slerp};
@@ -1232,17 +1233,9 @@ impl Sheet {
                 }
                 for (edge, length) in self.edges.iter().zip(&lengths) {
                     let [a, b] = edge.ends;
-                    let delta = sub(places[b], places[a]);
-                    let distance = dot(delta, delta).sqrt();
                     let wa: f32 = if self.points[a].pinned { 0.0 } else { 1.0 };
                     let wb: f32 = if self.points[b].pinned { 0.0 } else { 1.0 };
-                    let correction = scale(
-                        delta,
-                        edge.stiffness * (distance - length)
-                            / (distance.max(1e-8) * (wa + wb).max(1.0_f32)),
-                    );
-                    places[a] = add(places[a], scale(correction, wa));
-                    places[b] = sub(places[b], scale(correction, wb));
+                    project_edge(&mut places, [a, b], *length, edge.stiffness, [wa, wb]);
                 }
                 for (j, &(a, reach)) in tethers.iter().enumerate() {
                     if j == a {
@@ -1273,7 +1266,7 @@ impl Sheet {
                     &mut contacts,
                     &mut places,
                     &before,
-                    &body,
+                    Some(&body),
                     ground,
                     &supports,
                     &mut response,
@@ -1309,7 +1302,7 @@ impl Sheet {
                     &mut contacts,
                     &mut places,
                     &before,
-                    &body,
+                    Some(&body),
                     ground,
                     &supports,
                     &mut response,
@@ -1549,42 +1542,8 @@ impl Sheet {
         body: &Posed<'_>,
         output: &mut [Vec3],
     ) {
-        for &face in &self.faces {
-            let [a, b, c] = face.map(|i| places[i]);
-            let normal = cross(sub(b, a), sub(c, a));
-            let area = dot(normal, normal).sqrt();
-            if area <= 1e-10 {
-                continue;
-            }
-            let normal = scale(normal, area.recip());
-            let relative = face.iter().copied().fold([0.0; 3], |sum, i| {
-                add(sum, sub(air[i], scale(velocity[i], DT.recip())))
-            });
-            let relative = scale(relative, 1.0 / 3.0);
-            let speed = dot(relative, relative).sqrt();
-            let relative = scale(relative, 25.0 / speed.max(25.0));
-            let across = dot(relative, normal);
-            let tangent = sub(relative, scale(normal, across));
-            let skirt = !self.points[face[0]].scarf;
-            let source = if across > 0.0 {
-                scale(normal, -1.0)
-            } else {
-                normal
-            };
-            let center = scale(add(a, add(b, c)), 1.0 / 3.0);
-            let across = if skirt && across.abs() > 0.05 && body.shades(center, source) {
-                0.0
-            } else {
-                across
-            };
-            let force = add(
-                scale(normal, across * across.abs()),
-                scale(tangent, 0.1 * dot(tangent, tangent).sqrt()),
-            );
-            for i in face {
-                output[i] = add(output[i], scale(force, area * air_mass[i]));
-            }
-        }
+        air_forces(&self.faces, places, velocity, air, air_mass, output,
+            |i, center, source| !self.points[i].scarf && body.shades(center, source));
     }
 
     fn matrix(&self, j: usize, points: &[Vec3]) -> BoneMatrix {
@@ -2196,11 +2155,48 @@ impl Response {
     }
 }
 
+fn project_edge(points: &mut [Vec3], [a, b]: [usize; 2], length: f32, stiffness: f32, [wa, wb]: [f32; 2]) {
+    let delta = sub(points[b], points[a]);
+    let distance = dot(delta, delta).sqrt();
+    let correction = scale(delta,
+        stiffness * (distance - length) / (distance.max(1e-8) * (wa + wb).max(1.0)));
+    points[a] = add(points[a], scale(correction, wa));
+    points[b] = sub(points[b], scale(correction, wb));
+}
+
+fn air_forces(
+    faces: &[[usize; 3]], places: &[Vec3], velocity: &[Vec3], air: &[Vec3],
+    air_mass: &[f32], output: &mut [Vec3], shaded: impl Fn(usize, Vec3, Vec3) -> bool,
+) {
+    for &face in faces {
+        let [a, b, c] = face.map(|i| places[i]);
+        let normal = cross(sub(b, a), sub(c, a));
+        let area = dot(normal, normal).sqrt();
+        if area <= 1e-10 { continue; }
+        let normal = scale(normal, area.recip());
+        let relative = face.iter().copied().fold([0.0; 3], |sum, i| {
+            add(sum, sub(air[i], scale(velocity[i], DT.recip())))
+        });
+        let relative = scale(relative, 1.0 / 3.0);
+        let speed = dot(relative, relative).sqrt();
+        let relative = scale(relative, 25.0 / speed.max(25.0));
+        let across = dot(relative, normal);
+        let tangent = sub(relative, scale(normal, across));
+        let source = if across > 0.0 { scale(normal, -1.0) } else { normal };
+        let center = scale(add(a, add(b, c)), 1.0 / 3.0);
+        let across = if across.abs() > 0.05 && shaded(face[0], center, source) { 0.0 } else { across };
+        let force = add(scale(normal, across * across.abs()), scale(tangent, 0.1 * dot(tangent, tangent).sqrt()));
+        for i in face {
+            output[i] = add(output[i], scale(force, area * air_mass[i]));
+        }
+    }
+}
+
 fn solve_contact(
     contacts: &mut [Contact],
     points: &mut [Vec3],
     before: &[Vec3],
-    body: &Posed<'_>,
+    body: Option<&Posed<'_>>,
     ground: f32,
     supports: &[(Support, WorldBox)],
     response: &mut Response,
@@ -2214,6 +2210,10 @@ fn solve_contact(
     let (cells, vertices) = contacts.split_at_mut(samples);
     for batch in [cells, vertices] {
         let query = |contact: &mut Contact| {
+            if contact.movable == 0 {
+                contact.push = [0.0; 3];
+                return;
+            }
             let refresh = refresh_all || (refresh_scarf && contact.scarf);
             let ids = &contact.ids[..contact.len];
             let over_lap = !contact.scarf && ids.iter().any(|&i| lap[i].is_some());
@@ -2240,7 +2240,7 @@ fn solve_contact(
             };
             let target = center(points);
             let mut resolved = None;
-            if refresh {
+            if refresh && let Some(body) = body {
                 let old = center(before);
                 let hit = body
                     .push(old, target, body_margin, contact.scarf)
@@ -2287,6 +2287,9 @@ fn solve_contact(
             if refresh {
                 let from = outside;
                 for ((support, space), safe) in supports.iter().zip(&mut contact.safe) {
+                    if body.is_none() && safe.is_none() {
+                        outside = add(outside, support.correction_for(space, outside, contact.margin));
+                    }
                     outside = keep_out(support, space, safe, outside, contact.margin);
                 }
                 let push = sub(outside, from);

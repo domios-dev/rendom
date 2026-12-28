@@ -31,7 +31,7 @@ impl Anchor {
         }
     }
 
-    fn valid(&self, scene: &Scene, own: &Name) -> bool {
+    pub(crate) fn valid(&self, scene: &Scene, own: &Name) -> bool {
         let at = match self {
             Self::World(at) => at,
             Self::Object { object, at } => {
