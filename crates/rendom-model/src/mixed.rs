@@ -12,7 +12,11 @@ const NONE: usize = usize::MAX;
 
 #[derive(Serialize)]
 pub struct Mixed {
+    pub structured: bool,
     pub flat_regions: usize,
+    pub bevel_strips: usize,
+    pub corner_patches: usize,
+    pub border_curves: usize,
     pub fitted_regions: usize,
     pub region_rejection: Option<String>,
     pub flat_triangles_removed: usize,
@@ -35,6 +39,43 @@ pub fn mixed(input: &Mesh, mm: f32) -> Result<(Mesh, Mixed), Error> {
             "pass --mixed --error MM",
         ));
     }
+    let structured_note = match crate::structured::remesh_structured(input, mm)? {
+        crate::structured::StructuredOutcome::Done(mesh, report) => {
+            let before = shape(input);
+            let after = shape(&mesh);
+            let removed = input.triangles.len().saturating_sub(mesh.triangles.len());
+            return Ok((
+                mesh,
+                Mixed {
+                    structured: true,
+                    flat_regions: report.flat_regions,
+                    bevel_strips: report.bevel_strips,
+                    corner_patches: report.corner_patches,
+                    border_curves: report.border_curves,
+                    fitted_regions: report.flat_regions,
+                    region_rejection: None,
+                    flat_triangles_removed: removed,
+                    shared_border_vertices_removed: 0,
+                    sampled_error_mm: report.sampled_error_mm,
+                    angle_flips: 0,
+                    reduction: Light {
+                        input_triangles: before.triangles,
+                        output_triangles: after.triangles,
+                        requested_triangles: None,
+                        requested_error_mm: Some(mm),
+                        meshopt_error_mm: report.sampled_error_mm,
+                        protected_corners: 0,
+                        input_slivers: before.slivers,
+                        output_slivers: after.slivers,
+                        output_turned_faces: after.turned_faces,
+                        retained_for_topology: false,
+                        attempts_rejected: Vec::new(),
+                    },
+                },
+            ));
+        }
+        crate::structured::StructuredOutcome::Skipped(why) => Some(why),
+    };
     let tolerance = 0.001 * mm;
     let (canonical, region, patches) = fitted_patches(input, tolerance);
     let mut candidate = input.clone();
@@ -146,12 +187,23 @@ pub fn mixed(input: &Mesh, mm: f32) -> Result<(Mesh, Mixed), Error> {
             return Ok((
                 mesh,
                 Mixed {
+                    structured: false,
                     flat_regions: regions,
-                fitted_regions,
-                region_rejection: (!topology_ok).then(|| format!(
-                    "retriangulation changed topology ({} pinched vertices, {} non-manifold edges, Euler {})",
-                    revised.non_manifold_vertices,revised.non_manifold_edges,revised.euler_characteristic,
-                )),
+                    bevel_strips: 0,
+                    corner_patches: 0,
+                    border_curves: 0,
+                    fitted_regions,
+                    region_rejection: (!topology_ok)
+                        .then(|| {
+                            format!(
+                                "retriangulation changed topology ({} pinched vertices, {} non-manifold edges, Euler {}); structured: {}",
+                                revised.non_manifold_vertices,
+                                revised.non_manifold_edges,
+                                revised.euler_characteristic,
+                                structured_note.as_deref().unwrap_or("none"),
+                            )
+                        })
+                        .or(structured_note.clone()),
                     flat_triangles_removed: removed,
                 shared_border_vertices_removed: if topology_ok {borders.len()} else {0},
                     sampled_error_mm: sampled * 1000.0,

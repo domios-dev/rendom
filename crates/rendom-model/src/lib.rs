@@ -18,6 +18,7 @@ mod regions;
 mod relax;
 mod repair;
 mod round;
+mod structured;
 mod view;
 
 pub use atlas::{Atlas, unwrap};

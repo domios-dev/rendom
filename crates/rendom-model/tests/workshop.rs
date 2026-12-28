@@ -211,3 +211,17 @@ fn locally_retriangulated_plane_keeps_the_shared_border_closed() {
     assert!(changes[0].after_triangles < changes[0].before_triangles);
     assert!(new.triangles.len() < mesh.triangles.len());
 }
+
+#[test]
+fn freeform_regions_are_capped_and_numbered_one_based_by_size() {
+    let ball = sphere();
+    let catalog = rendom_model::regions(&ball, 2.0).unwrap();
+    assert!(!catalog.regions.is_empty());
+    assert!(catalog.regions.len() <= 16);
+    assert_eq!(catalog.regions[0].id, 1);
+    assert_eq!(catalog.regions[0].name, "r1");
+    for w in catalog.regions.windows(2) {
+        assert!(w[0].triangles >= w[1].triangles);
+        assert_eq!(w[1].id, w[0].id + 1);
+    }
+}
