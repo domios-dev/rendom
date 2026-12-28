@@ -116,27 +116,22 @@ def prepare_scenes(out_root: str) -> dict[str, dict[str, str]]:
     sc2 = scenes._base_scene("floor_world_4k", [3840, 2160], [0.0, -95.0, 28.0], [0.0, 15.0, 6.0], seconds=1.5)
     sc2["looks"]["sun"]["values"]["direction"] = [-0.60, -0.35, 0.72]
     sc2["looks"]["sun"]["values"]["size"] = 2.0
+    sc2["looks"]["finish"] = {"kind": "picture.finish", "values": {"bounces": 1}}
     sc2["looks"]["lamp_warm"] = {
-        "kind": "light.point",
-        "values": {"colour": [1.0, 0.85, 0.65], "strength": 180.0, "radius": 1.2},
+        "kind": "light.small",
+        "values": {"place": [-10.0, -20.0, 12.0], "colour": [1.0, 0.85, 0.65], "strength": 180.0, "size": 1.2},
     }
-    sc2["looks"]["slate_mat"] = {
-        "kind": "material.slate",
-        "values": {"colour": [0.36, 0.38, 0.42], "roughness": 0.68},
-    }
-    sc2["lights"] = sc2.get("lights", []) + [
-        {"name": "warm_lamp", "look": "lamp_warm", "at": [-10.0, -20.0, 12.0]}
-    ]
+    sc2["looks"]["slate_mat"] = {"preset": "wet_slate", "values": {"soaked": 0.25}}
     sc2["objects"].append({
         "name": "valley_terrain", "class": "free", "size_reason": "64k-tri textured terrain",
-        "size": [400.0, 400.0, 36.0], "at": [0.0, 20.0, 10.0],
+        "size": [400.0, 400.0, 36.0], "at": [0.0, 20.0, 18.0],
         "build": {"kind": "mesh", "file": glb_rel, "digest": dig},
     })
     for i in range(12):
         ang = i * (2.0 * math.pi / 12.0)
         sc2["objects"].append({
             "name": f"pillar_{i:02d}", "class": "free", "size_reason": "foreground stone pillar",
-            "size": [2.4, 2.4, 7.0], "at": [float(22.0 * math.cos(ang)), float(-15.0 + 18.0 * math.sin(ang)), 8.5],
+            "size": [2.4, 2.4, 7.0], "at": [float(22.0 * math.cos(ang)), float(-15.0 + 18.0 * math.sin(ang)), 3.5],
             "into": ["valley_terrain"],
             "look": "slate_mat" if (i % 2 == 0) else "obj_mat",
         })
