@@ -141,7 +141,7 @@ pub(super) struct Panel {
 }
 
 #[derive(Default)]
-struct Surface {
+pub(super) struct Surface {
     pixels: Arc<[u8]>,
 }
 
@@ -162,6 +162,7 @@ pub(super) struct Timeline {
     inspector: Surface,
     dirty_bar: Surface,
     superseded_bar: Surface,
+    jobs: super::jobs_ui::JobsSurfaces,
     font: Typeface,
 }
 
@@ -189,6 +190,7 @@ impl Default for Timeline {
             inspector: Surface::default(),
             dirty_bar: Surface::default(),
             superseded_bar: Surface::default(),
+            jobs: super::jobs_ui::JobsSurfaces::default(),
             font: Typeface::from_bytes(font),
         }
     }
@@ -232,6 +234,10 @@ pub(super) struct View<'a> {
     pub key_inspector: Option<KeyInspector>,
     pub dirty_bar: Option<DirtyBar>,
     pub superseded_bar: Option<(SupersededBar, &'a str)>,
+    pub work_bar: Option<(super::jobs_ui::WorkBar, Option<&'a str>, Option<&'a str>, u8)>,
+    pub jobs_popover: Option<&'a super::jobs_ui::JobsPopover>,
+    pub jobs_focused: Option<&'a str>,
+    pub jobs_pressed: bool,
     pub selected_key: Option<&'a PathKey>,
     pub key_part: KeyPart,
     pub path_visible: bool,
@@ -638,7 +644,7 @@ pub(super) enum SupersededAction {
     Dismiss,
 }
 
-/// Persistent 30px bottom-left bar (the dock tokens of the play window, panel id 18) shown whenever another
+/// Persistent 30px bottom-left bar (panel id 18) shown whenever another
 /// author's later write superseded an owner value, staying visible until answered.
 #[derive(Clone, Copy)]
 pub(super) struct SupersededBar {
@@ -1258,7 +1264,7 @@ fn coverage(x: i32, y: i32, w: i32, h: i32, radius: i32) -> f32 {
     (r + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0)
 }
 
-fn rounded(canvas: &mut Canvas, x: i32, y: i32, w: i32, h: i32, r: i32, colour: [u8; 3]) {
+pub(super) fn rounded(canvas: &mut Canvas, x: i32, y: i32, w: i32, h: i32, r: i32, colour: [u8; 3]) {
     for dy in 0..h {
         if dy >= r && dy < h - r {
             canvas.fill_rect(x, y + dy, w, 1, colour);
@@ -3011,6 +3017,18 @@ impl Timeline {
             );
         }
 
+        self.jobs.paint(
+            &mut panels,
+            font,
+            size,
+            scale,
+            view.work_bar,
+            view.jobs_popover,
+            view.jobs_focused,
+            view.pointer,
+            view.jobs_pressed,
+        )?;
+
         if view.opacity != 0 && layout.top_group_fits() {
             let (x, y) = layout.top_group();
             let top_height = px(TOP_CONTROL_HEIGHT);
@@ -3503,7 +3521,7 @@ impl Timeline {
     }
 }
 
-fn fit_text(font: &Typeface, text: &str, size: f32, width: i32) -> String {
+pub(super) fn fit_text(font: &Typeface, text: &str, size: f32, width: i32) -> String {
     if font.measure(text, size).0 as i32 <= width {
         return text.to_owned();
     }
@@ -3516,7 +3534,7 @@ fn fit_text(font: &Typeface, text: &str, size: f32, width: i32) -> String {
     text
 }
 
-fn panel(width: i32, height: i32, radius: i32, edge: i32, fill: [u8; 3]) -> Result<Canvas, Error> {
+pub(super) fn panel(width: i32, height: i32, radius: i32, edge: i32, fill: [u8; 3]) -> Result<Canvas, Error> {
     let base = if fill == MENU { 255 } else { OVERLAY_ALPHA };
     let mut canvas = Canvas::new(width as u32, height as u32, fill)?.with_background_alpha(base);
     let r = (radius - edge).max(0);
@@ -3537,7 +3555,7 @@ fn panel(width: i32, height: i32, radius: i32, edge: i32, fill: [u8; 3]) -> Resu
 }
 
 impl Surface {
-    fn finish(
+    pub(super) fn finish(
         &mut self,
         id: usize,
         at: (u32, u32),
