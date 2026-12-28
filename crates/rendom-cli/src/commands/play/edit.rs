@@ -58,6 +58,10 @@ impl History {
         self.current != self.persisted
     }
 
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
     pub fn apply(&mut self, name: Option<&str>, action: &Action) -> Result<bool, Error> {
         match action {
             Action::Undo => {
@@ -165,4 +169,91 @@ pub(super) fn overlay(path: &Path, commands: &[String]) -> Result<(Value, Vec<St
         .preview_transforms(&source, &ops)
         .map_err(of_store)?;
     Ok((scene, missing))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_tracks_undo_redo_and_dirty_round_trip() {
+        let mut history = History::default();
+        assert!(!history.dirty());
+        assert!(!history.can_undo());
+        assert!(history.apply(None, &Action::Move([1.0, 0.0, 0.0])).is_err());
+
+        assert!(
+            history
+                .apply(Some("box"), &Action::Move([0.5, 0.0, 0.0]))
+                .unwrap()
+        );
+        assert!(history.dirty());
+        assert!(history.can_undo());
+        assert_eq!(history.current.as_slice(), &["move \"box\" --by 0.5 0 0"]);
+
+        assert!(history.apply(Some("box"), &Action::Turn(30.0)).unwrap());
+        assert_eq!(history.current.len(), 2);
+
+        assert!(history.apply(None, &Action::Undo).unwrap());
+        assert_eq!(history.current.len(), 1);
+        assert!(history.dirty());
+
+        assert!(history.apply(None, &Action::Undo).unwrap());
+        assert!(history.current.is_empty());
+        assert!(!history.dirty());
+        assert!(!history.can_undo());
+
+        assert!(history.apply(None, &Action::Redo).unwrap());
+        assert_eq!(history.current.len(), 1);
+        assert!(history.dirty());
+    }
+
+    #[test]
+    fn sidecar_save_open_and_overlay_report_missing_names() {
+        let dir = std::env::temp_dir().join(format!(
+            "rendom-play-edit-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let scene_path = dir.join("test.scene.json");
+        let scene = json!({
+            "schema": "rendom.scene/1",
+            "name": "edit_test",
+            "frame": [16, 9],
+            "seed": 1,
+            "objects": [
+                {"name": "box", "class": "block", "size": [1, 1, 1], "at": [0, 0, 0.5], "look": "paint"}
+            ],
+            "looks": {
+                "paint": {"kind": "material.plain", "values": {"colour": [0.5, 0.5, 0.5]}}
+            },
+            "shots": [{"name": "main", "from": 0, "to": 1, "camera": [{"at": 0, "pos": [0, -5, 1], "target": [0, 0, 0.5], "vfov": 40}]}]
+        });
+        std::fs::write(&scene_path, serde_json::to_vec_pretty(&scene).unwrap()).unwrap();
+
+        let mut history = History::default();
+        history
+            .apply(Some("box"), &Action::Move([1.25, 0.0, 0.0]))
+            .unwrap();
+        history
+            .apply(Some("box"), &Action::Size { factor: 2.0, axis: Some(2) })
+            .unwrap();
+        history
+            .apply(Some("gone"), &Action::Move([0.5, 0.0, 0.0]))
+            .unwrap();
+        let saved = history.save(&scene_path).unwrap();
+        assert!(saved.ends_with("test.edits.json"));
+        assert!(!history.dirty());
+
+        let reopened = open(&scene_path).unwrap();
+        assert_eq!(reopened, history.current);
+
+        let (updated, missing) = overlay(&scene_path, &reopened).unwrap();
+        assert_eq!(missing, vec!["gone".to_owned()]);
+        let box_obj = &updated["objects"][0];
+        assert_eq!(box_obj["at"][0].as_f64().unwrap(), 1.25);
+        assert_eq!(box_obj["size"][2].as_f64().unwrap(), 2.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

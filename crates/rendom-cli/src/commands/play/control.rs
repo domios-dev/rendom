@@ -603,4 +603,24 @@ mod tests {
         );
         assert!(Request::parse(br#"{"position":12}"#).is_err());
     }
+
+    #[test]
+    fn tell_parses_choose_tool_and_pose_edits() {
+        let moved = Request::parse(br#"{"choose":"box","edit":{"move":[0.5,0.0,-0.2]}}"#).unwrap();
+        assert_eq!(moved.choose, Some(Some("box".into())));
+        assert!(matches!(moved.edit, Some(EditAction::Move([0.5, 0.0, -0.2]))));
+
+        let sized = Request::parse(br#"{"edit":{"size":{"factor":1.5,"axis":"z"}}}"#).unwrap();
+        assert!(matches!(
+            sized.edit,
+            Some(EditAction::Size { factor: 1.5, axis: Some(2) })
+        ));
+
+        let tool = Request::parse(br#"{"choose":null,"tool":"rotate"}"#).unwrap();
+        assert_eq!(tool.choose, Some(None));
+        assert!(matches!(tool.tool, Some(EditMode::Rotate)));
+
+        assert!(Request::parse(br#"{"edit":{"size":0}}"#).is_err());
+        assert!(Request::parse(br#"{"edit":"save","at":"0f"}"#).is_err());
+    }
 }

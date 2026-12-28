@@ -1,9 +1,7 @@
 use super::camera::{self, Motion};
 use super::gizmo::{Drag as GizmoDrag, Event as GizmoEvent, Gizmo, Handle, Mode};
 use super::range::Range;
-use super::timeline::Inspector;
-use super::timeline::Layout;
-use super::timeline::{Choice, Menu, Transport};
+use super::timeline::{Choice, Inspector, InspectorAction, Layout, Menu, Transport};
 use super::{PlayClock, ShotSpan};
 use minifb::{CursorStyle, Key, KeyRepeat, MouseButton, MouseMode, Window};
 use rendom_gpu::Viewport;
@@ -586,7 +584,10 @@ impl Input {
         } else if self.gizmo_drag.is_some() {
             CursorStyle::ClosedHand
         } else if hover.is_some()
-            || mouse.is_some_and(|(x, y)| gizmo.is_some_and(|item| item.hit([x, y]).is_some()))
+            || mouse.is_some_and(|(x, y)| {
+                gizmo.is_some_and(|item| item.hit([x, y]).is_some())
+                    || inspector.is_some_and(|panel| panel.hit(x, y).is_some())
+            })
         {
             CursorStyle::OpenHand
         } else {
@@ -691,7 +692,14 @@ impl Input {
                         native::capture(window, true);
                     }
                     None if inspector.is_some_and(|panel| panel.contains(x, y)) => {
-                        change.edit = inspector.and_then(|panel| panel.action(x, y));
+                        match inspector.and_then(|panel| panel.hit(x, y)) {
+                            Some(InspectorAction::Mode(mode)) => {
+                                self.set_gizmo_mode(mode);
+                                change.redraw = true;
+                            }
+                            Some(InspectorAction::Edit(action)) => change.edit = Some(action),
+                            None => (),
+                        }
                     }
                     None if !self.pixels
                         && gizmo.is_some_and(|item| item.hit([x, y]).is_some()) =>

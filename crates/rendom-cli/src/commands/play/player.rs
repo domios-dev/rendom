@@ -219,6 +219,10 @@ impl Worker {
                                             ..
                                         } | rendom_scene::Build::Mesh { hang: Some(_), .. }
                                             | rendom_scene::Build::Copies { hang: Some(_), .. }
+                                    ) || matches!(
+                                        &object.build,
+                                        rendom_scene::Build::Mesh { cloth, .. }
+                                            if !cloth.is_empty()
                                     )
                                 }),
                             },
@@ -486,6 +490,7 @@ impl Displayed {
         selection: &Selection,
         chosen: Option<&str>,
         dirty: bool,
+        can_undo: bool,
         free_badge: Option<&str>,
         mark: Option<&str>,
         status: Option<&str>,
@@ -534,10 +539,27 @@ impl Displayed {
             Layout::reserved(self.size, scale)
         };
         let desc = self.picture.image.desc();
-        let outline = self
-            .picture
-            .marker
-            .as_ref()
+        let active_mark = mark.or(chosen);
+        let computed_marker = active_mark
+            .filter(|name| {
+                self.picture
+                    .marker
+                    .as_ref()
+                    .is_none_or(|marker| marker.name.as_ref() != *name)
+            })
+            .and_then(|name| {
+                locate_marker(
+                    Film {
+                        scene: &scene.source,
+                        time: &scene.time,
+                        folder: Path::new("."),
+                    },
+                    self.picture.job,
+                    Arc::from(name),
+                )
+            });
+        let marker_ref = computed_marker.as_ref().or(self.picture.marker.as_ref());
+        let outline = marker_ref
             .filter(|marker| mark == Some(marker.name.as_ref()))
             .and_then(|marker| {
                 camera::box_on_screen(
@@ -552,7 +574,8 @@ impl Displayed {
                 )
                 .map(|bounds| (bounds, marker.name.as_ref()))
             });
-        self.gizmo = self.picture.marker.as_ref().and_then(|marker| {
+        let mut chosen_pose = None;
+        self.gizmo = marker_ref.and_then(|marker| {
             (chosen == Some(marker.name.as_ref())).then_some(())?;
             let yaw = scene
                 .source
@@ -560,6 +583,7 @@ impl Displayed {
                 .iter()
                 .find(|object| object.name.as_str() == marker.name.as_ref())?
                 .yaw;
+            chosen_pose = Some((marker.bounds.middle, yaw));
             let area = (
                 self.size.0,
                 self.size.1.saturating_sub(bottom_space as usize),
@@ -577,7 +601,12 @@ impl Displayed {
         });
         self.inspector = chosen.and_then(|_| {
             Layout::new(self.size, scale).map(|layout| {
-                Inspector::new(layout, self.gizmo.as_ref().map(|gizmo| gizmo.centre), dirty)
+                Inspector::new(
+                    layout,
+                    self.gizmo.as_ref().map(|gizmo| gizmo.centre),
+                    dirty,
+                    can_undo,
+                )
             })
         });
         let bands = cache.store.bands(input.visible_range(&scene.span));
@@ -620,8 +649,10 @@ impl Displayed {
                     .map(|gizmo| (gizmo, input.gizmo_active(gizmo))),
                 inspector: self.inspector,
                 chosen,
+                chosen_pose,
                 edit_mode: input.gizmo_mode(),
                 dirty,
+                can_undo,
                 controls: Controls {
                     selected,
                     resolution,
@@ -979,6 +1010,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let mut reload_names = Vec::new();
     let mut settings_pending = false;
     let mut status = None;
+    let mut save_failed: Option<String> = None;
     let mut pending: Option<Pending> = None;
     let mut seek = false;
     let mut clean = false;
@@ -1009,6 +1041,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         &selection,
         chosen.as_deref(),
         history.dirty(),
+        history.can_undo(),
         None,
         None,
         fast_note,
@@ -1057,7 +1090,11 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             &scene.span,
             scene.quality.size,
             scene.has_distance,
-            status.is_some() || port_note.is_some(),
+            status.is_some()
+                || save_failed.is_some()
+                || port_note.is_some()
+                || history.dirty()
+                || drag_edit,
             displayed.picture.job.frame,
             [
                 displayed.picture.image.desc().width,
@@ -1152,9 +1189,6 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 Ok(name) => {
                     chosen = name.clone();
                     mark = name;
-                    seek = true;
-                    supersede = true;
-                    cancel = true;
                     repaint = true;
                 }
                 Err(error) => {
@@ -1188,6 +1222,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         if !preview {
                             history = next;
                             simulation_reference = None;
+                            save_failed = None;
                         }
                         settings_pending = true;
                         repaint = true;
@@ -1212,6 +1247,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             ) {
                 Ok((next, edited, saved)) => {
                     history = next;
+                    save_failed = None;
                     if edited {
                         selection.edits = history.current.clone();
                         selection.required_edit = None;
@@ -1224,16 +1260,25 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     }
                     if let Some(path) = saved {
                         confirmed_edits = history.clone();
+                        let label = path
+                            .file_name()
+                            .unwrap_or(path.as_os_str())
+                            .to_string_lossy();
                         camera_notice = Some((
-                            format!("Saved {}", shown(&path)),
+                            format!("Saved {label}"),
                             now + Duration::from_millis(INFORMATION_MS),
                         ));
                     }
                     repaint = true;
                 }
                 Err(error) => {
-                    camera_notice =
-                        Some((error.message, now + Duration::from_millis(INFORMATION_MS)));
+                    if matches!(action, EditAction::Save) {
+                        save_failed = Some(error.message);
+                    } else {
+                        camera_notice =
+                            Some((error.message, now + Duration::from_millis(INFORMATION_MS)));
+                    }
+                    repaint = true;
                 }
             }
         }
@@ -1390,14 +1435,12 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         } else {
                             chosen = next_chosen.clone();
                             mark = next_chosen.clone();
-                            seek = true;
-                            supersede = true;
-                            cancel = true;
                             repaint = true;
                         }
                     }
                     history = next_history;
                     if edited {
+                        save_failed = None;
                         selection.edits = history.current.clone();
                         selection.required_edit = match request.edit {
                             Some(
@@ -1414,9 +1457,14 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         }
                     }
                     if let Some(path) = saved {
+                        save_failed = None;
                         confirmed_edits = history.clone();
+                        let label = path
+                            .file_name()
+                            .unwrap_or(path.as_os_str())
+                            .to_string_lossy();
                         camera_notice = Some((
-                            format!("Saved {}", shown(&path)),
+                            format!("Saved {label}"),
                             now + Duration::from_millis(INFORMATION_MS),
                         ));
                         repaint = true;
@@ -1866,6 +1914,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             .is_some_and(|candidate| candidate.settings);
         let line = status
             .as_deref()
+            .or(save_failed.as_deref())
             .or(port_note.as_deref())
             .or(camera_line)
             .or(scene.missing_edits.as_deref())
@@ -1877,15 +1926,16 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             .or((!clock.is_paused() && selection.quality == Quality::FILM)
                 .then_some("Playing a preview of final"))
             .or(cloth_wait.then_some("Catching up…"));
+        let pinned = status.is_some()
+            || save_failed.is_some()
+            || port_note.is_some()
+            || free.is_some()
+            || history.dirty()
+            || drag_edit;
         if repaint
             || displayed.status.as_deref() != line
             || displayed.size != window.get_size()
-            || displayed.opacity
-                != input.opacity(
-                    clock.is_paused(),
-                    status.is_some() || port_note.is_some() || free.is_some(),
-                    now,
-                )
+            || displayed.opacity != input.opacity(clock.is_paused(), pinned, now)
         {
             displayed.show(
                 &mut window,
@@ -1899,11 +1949,12 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 &selection,
                 chosen.as_deref(),
                 history.dirty(),
+                history.can_undo(),
                 free_badge.as_deref(),
                 mark.as_deref(),
                 line,
                 clean || setting_wait,
-                status.is_some() || port_note.is_some(),
+                status.is_some() || save_failed.is_some() || port_note.is_some(),
                 now,
             )?;
         }
@@ -2118,8 +2169,6 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         "effective_fps": (shown_count + dropped_count) as f64 / wall_s, "wall_ms": wall_s * 1e3,
         "first_frame_ms": stats.first_frame_ms, "avg_draw_ms": stats.draw_ms / frames,
         "avg_gpu_ms": stats.gpu_ms / frames, "avg_present_ms": stats.present_ms / stats.presented.max(1) as f64,
-        "max_present_gap_ms": stats.max_present_gap_ms,
-        "cache": cache_state, "cache_hits": cache_hits, "thumbnail_draw_ms": thumb_ms, "hover_to_exact_ms": hover_ms,
         "max_present_gap_ms": stats.max_present_gap_ms,
         "cache": cache_state, "cache_hits": cache_hits, "thumbnail_draw_ms": thumb_ms, "hover_to_exact_ms": hover_ms,
         "reloads": stats.reloads, "reload_errors": stats.reload_errors,

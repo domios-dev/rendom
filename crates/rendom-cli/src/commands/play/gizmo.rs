@@ -24,7 +24,7 @@ impl Mode {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Handle {
     Axis(usize),
     Ground,
@@ -144,18 +144,40 @@ impl Gizmo {
         ])
     }
 
+    fn ring_axes(&self) -> (Point, Point) {
+        let radius = self.scale * GIZMO_ARM;
+        if let [Some(x), Some(y), _] = self.arms {
+            let perp = [-x.unit[1], x.unit[0]];
+            let cross = dot(y.unit, perp);
+            let along = dot(y.unit, x.unit);
+            let minor = cross.abs().max(0.35) * if cross < 0.0 { -1.0 } else { 1.0 };
+            let v = plus(times(x.unit, along * 0.5), times(perp, minor));
+            let v_len = distance(v).max(0.35);
+            let clamped_v = if v_len > 1.0 { times(v, v_len.recip()) } else { v };
+            return (times(x.unit, radius), times(clamped_v, radius));
+        }
+        ([radius, 0.0], [0.0, radius])
+    }
+
     fn ring_point(&self, angle: f32) -> Point {
-        plus(
-            self.centre,
-            times([angle.cos(), angle.sin()], self.scale * GIZMO_ARM),
-        )
+        let (u, v) = self.ring_axes();
+        plus(self.centre, plus(times(u, angle.cos()), times(v, angle.sin())))
     }
 
     pub fn hit(&self, point: Point) -> Option<Handle> {
         if self.mode == Mode::Rotate {
-            return ((distance(minus(point, self.centre)) - self.scale * GIZMO_ARM).abs()
-                <= self.scale * GIZMO_AXIS_HIT * 0.5)
-                .then_some(Handle::Axis(2));
+            let catch = self.scale * GIZMO_AXIS_HIT * 0.5;
+            let count = 36;
+            let step = std::f32::consts::TAU / count as f32;
+            let nearest = (0..count)
+                .map(|index| {
+                    let a = self.ring_point(index as f32 * step);
+                    let b = self.ring_point((index + 1) as f32 * step);
+                    let on = plus(a, times(minus(b, a), project_onto(point, a, b)));
+                    distance(minus(point, on))
+                })
+                .fold(f32::INFINITY, f32::min);
+            return (nearest <= catch).then_some(Handle::Axis(2));
         }
         let arm = self
             .arms
@@ -210,22 +232,27 @@ impl Gizmo {
                 GIZMO_AXIS_COLOUR[axis]
             };
             let width = self.scale * if active { handle_stroke } else { stroke };
-            line(canvas, minus(a, origin), minus(b, origin), width, colour);
+            let from = minus(a, origin);
+            let to = minus(b, origin);
+            line_alpha(canvas, from, to, width + self.scale * 1.5, BACKGROUND, 120);
+            line_alpha(canvas, from, to, width, colour, 255);
         };
         let label = |canvas: &mut Canvas, at: Point, index: usize, active| {
+            let text = ["X", "Y", "Z"][index];
+            let size = HELP_LABEL * self.scale;
+            let (w, h) = font.measure(text, size);
             let [x, y] = minus(at, origin);
-            font.draw(
-                canvas,
-                x.round() as i32,
-                y.round() as i32,
-                ["X", "Y", "Z"][index],
-                HELP_LABEL * self.scale,
-                if active {
-                    ACTIVE_ORANGE
-                } else {
-                    GIZMO_AXIS_COLOUR[index]
-                },
-            );
+            let px = (x - w as f32 * 0.5).round() as i32;
+            let py = (y - h as f32 * 0.5).round() as i32;
+            let colour = if active {
+                ACTIVE_ORANGE
+            } else {
+                GIZMO_AXIS_COLOUR[index]
+            };
+            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                font.draw(canvas, px + dx, py + dy, text, size, BACKGROUND);
+            }
+            font.draw(canvas, px, py, text, size, colour);
         };
         if self.mode == Mode::Rotate {
             let held = active == Some(Handle::Axis(2));
@@ -238,12 +265,12 @@ impl Gizmo {
                 let end = at + if held { step } else { step * dash / pitch };
                 segment(canvas, self.ring_point(at), self.ring_point(end), 2, held);
             }
+            let (u, _) = self.ring_axes();
+            let u_len = distance(u).max(1.0);
+            let out = times(u, u_len.recip());
             label(
                 canvas,
-                plus(
-                    self.ring_point(0.0),
-                    [self.scale * GIZMO_END, -self.scale * HELP_LABEL],
-                ),
+                plus(self.ring_point(0.0), times(out, self.scale * (GIZMO_END + 4.0))),
                 2,
                 held,
             );
@@ -277,13 +304,22 @@ impl Gizmo {
                 segment(canvas, plus(base, wing), arm.end, index, held);
                 segment(canvas, minus(base, wing), arm.end, index, held);
             } else {
-                let at = minus(minus(arm.end, origin), [end_size * 0.5; 2])
-                    .map(|value| value.round() as i32);
+                let half = end_size * 0.5;
+                let at = minus(minus(arm.end, origin), [half; 2]).map(|value| value.round() as i32);
+                let side = end_size.round() as i32;
+                let halo = self.scale.round().max(1.0) as i32;
+                canvas.fill_rect(
+                    at[0] - halo,
+                    at[1] - halo,
+                    side + 2 * halo,
+                    side + 2 * halo,
+                    BACKGROUND,
+                );
                 canvas.fill_rect(
                     at[0],
                     at[1],
-                    end_size.round() as i32,
-                    end_size.round() as i32,
+                    side,
+                    side,
                     if held {
                         ACTIVE_ORANGE
                     } else {
@@ -291,7 +327,7 @@ impl Gizmo {
                     },
                 );
             }
-            label(canvas, at(GIZMO_ARM + GIZMO_END), index, held);
+            label(canvas, at(GIZMO_ARM + GIZMO_END + 6.0), index, held);
         }
         if self.mode == Mode::Move
             && let Some(points) = self.ground()
@@ -364,7 +400,7 @@ impl Drag {
 }
 
 /// Rasterize a round-ended segment with one physical pixel of edge coverage.
-fn line(canvas: &mut Canvas, a: Point, b: Point, stroke: f32, colour: [u8; 3]) {
+fn line_alpha(canvas: &mut Canvas, a: Point, b: Point, stroke: f32, colour: [u8; 3], max_alpha: u8) {
     let radius = stroke * 0.5 + 0.5;
     let low = std::array::from_fn::<_, 2, _>(|i| (a[i].min(b[i]) - radius).floor() as i32);
     let high = std::array::from_fn::<_, 2, _>(|i| (a[i].max(b[i]) + radius).ceil() as i32);
@@ -373,10 +409,82 @@ fn line(canvas: &mut Canvas, a: Point, b: Point, stroke: f32, colour: [u8; 3]) {
         for x in low[0]..high[0] {
             let p = [x as f32 + 0.5, y as f32 + 0.5];
             let d = distance(minus(p, plus(a, times(span, project_onto(p, a, b)))));
-            let coverage = ((radius - d).clamp(0.0, 1.0) * 255.0).round() as u8;
+            let coverage = ((radius - d).clamp(0.0, 1.0) * f32::from(max_alpha)).round() as u8;
             if coverage > 0 {
                 canvas.blend_pixel(x, y, colour, coverage);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_gizmo(mode: Mode) -> Gizmo {
+        let lens = Camera {
+            pos: [-3.5, -6.5, 2.6],
+            target: [0.0, 0.5, 0.8],
+            vfov: 36.0,
+            focus: 1.0,
+            aperture: 0.0,
+            shift: [0.0, 0.0],
+        };
+        let bounds = WorldBox {
+            middle: [0.0, 0.5, 0.8],
+            size: [1.2, 1.2, 1.6],
+            turn: [0.0, 0.0, 0.0, 1.0],
+        };
+        Gizmo::project(
+            lens,
+            bounds,
+            [0.0, 0.0, 1280.0, 664.0],
+            16.0 / 9.0,
+            1.0,
+            mode,
+            10.0,
+        )
+        .expect("projected gizmo")
+    }
+
+    #[test]
+    fn gizmo_projects_z_up_and_hits_handles_and_drag_actions() {
+        let move_gizmo = test_gizmo(Mode::Move);
+        let x_arm = move_gizmo.arms[0].expect("X arm");
+        let z_arm = move_gizmo.arms[2].expect("Z arm");
+        assert!(x_arm.unit[0] > 0.8, "X goes right on screen");
+        assert!(z_arm.unit[1] < -0.8, "Z goes up on screen");
+        assert_eq!(move_gizmo.hit(x_arm.end), Some(Handle::Axis(0)));
+        assert_eq!(move_gizmo.hit(z_arm.end), Some(Handle::Axis(2)));
+
+        let drag = Drag {
+            gizmo: move_gizmo.clone(),
+            handle: Handle::Axis(0),
+            start: x_arm.end,
+        };
+        let Some(Action::Move([dx, dy, dz])) =
+            drag.action(plus(x_arm.end, [40.0, 0.0]), false, false)
+        else {
+            panic!("expected move action");
+        };
+        assert!(dx > 0.0 && dy == 0.0 && dz == 0.0);
+
+        let rot = test_gizmo(Mode::Rotate);
+        let ring = rot.ring_point(0.0);
+        assert_eq!(rot.hit(ring), Some(Handle::Axis(2)));
+        let rot_drag = Drag {
+            gizmo: rot.clone(),
+            handle: Handle::Axis(2),
+            start: ring,
+        };
+        let Some(Action::Turn(snapped)) = rot_drag.action(rot.ring_point(0.45), false, true)
+        else {
+            panic!("expected turn action");
+        };
+        assert_eq!((snapped - 10.0).rem_euclid(15.0), 0.0);
+
+        let scale = test_gizmo(Mode::Scale);
+        let z_end = scale.arms[2].expect("Z arm").end;
+        assert_eq!(scale.hit(z_end), Some(Handle::Axis(2)));
     }
 }
