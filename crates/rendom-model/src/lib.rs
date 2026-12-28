@@ -19,6 +19,7 @@ mod relax;
 mod repair;
 mod round;
 mod round_preview;
+mod structured;
 mod view;
 
 pub use atlas::{Atlas, unwrap};

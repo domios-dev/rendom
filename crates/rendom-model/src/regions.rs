@@ -1,13 +1,16 @@
 use crate::check::topology;
-use crate::mixed::fitted_patches;
+use crate::structured::{PatchKind, decompose};
 use crate::view::{View, raster_view};
 use crate::{png, refused, save};
-use rendom_core::math::{Vec3, cross, dot, sub};
+use rendom_core::math::{Vec3, add, cross, dot, scale, sub};
 use rendom_core::{Digest, Error};
 use rendom_mesh::Mesh;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::path::Path;
+
+const FREEFORM_CAP: usize = 16;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -42,7 +45,10 @@ pub struct Regions {
     pub borders: Vec<Border>,
 }
 
-/// Report the groups the mixed remesher sees in the original triangle order.
+/// Report the semantic regions of a surface in original triangle order.
+/// Boards and faceted stone use plane/strip/corner decomposition; organic
+/// free-form shapes cut along curvature creases and valleys, merge small
+/// patches into neighbours up to 16 regions, and number `r1..rN` by size.
 /// IDs depend on the input geometry and fitting error, so persist both with edits.
 pub fn regions(mesh: &Mesh, error_mm: f32) -> Result<Regions, Error> {
     if !error_mm.is_finite() || error_mm <= 0.0 {
@@ -51,15 +57,43 @@ pub fn regions(mesh: &Mesh, error_mm: f32) -> Result<Regions, Error> {
             "pass --error MM",
         ));
     }
-    let (_, partition, patches) = fitted_patches(mesh, error_mm * 0.001);
+    let decomp = decompose(mesh, error_mm);
+    let total_tris = mesh.triangles.len().max(1);
+    let flat_tris: usize = decomp
+        .patches
+        .iter()
+        .filter(|p| matches!(p.kind, PatchKind::Flat { .. }))
+        .map(|p| p.faces.len())
+        .sum();
+
+    let mut grouped: Vec<(RegionKind, Vec3, Vec<usize>)> = if flat_tris * 4 >= total_tris {
+        decomp
+            .patches
+            .into_iter()
+            .map(|p| {
+                let kind = match p.kind {
+                    PatchKind::Flat { .. } => RegionKind::Flat,
+                    PatchKind::Strip { .. } => RegionKind::Strip,
+                    PatchKind::Corner | PatchKind::Free => RegionKind::Free,
+                };
+                (kind, p.normal, p.faces)
+            })
+            .collect()
+    } else {
+        freeform_regions(mesh, FREEFORM_CAP)
+    };
+
+    // Order largest-first and number 1-based (`r1..rN`).
+    grouped.sort_by(|a, b| b.2.len().cmp(&a.2.len()));
+
     let edges = topology(mesh);
-    let mut ids = vec![u32::MAX; mesh.triangles.len()];
-    let mut regions = Vec::new();
-    let mut add = |id_faces: &[usize], axis: Vec3, kind| {
-        let id = regions.len() as u32;
+    let mut ids = vec![0u32; mesh.triangles.len()];
+    let mut regions = Vec::with_capacity(grouped.len());
+    for (idx, (kind, normal, faces)) in grouped.into_iter().enumerate() {
+        let id = (idx + 1) as u32;
         let mut low = [f32::INFINITY; 3];
         let mut high = [f32::NEG_INFINITY; 3];
-        for &face in id_faces {
+        for &face in &faces {
             ids[face] = id;
             for i in mesh.triangles[face] {
                 let p = mesh.corners[i as usize].place;
@@ -75,70 +109,9 @@ pub fn regions(mesh: &Mesh, error_mm: f32) -> Result<Regions, Error> {
             kind,
             centre_m: std::array::from_fn(|i| 0.5 * (low[i] + high[i])),
             size_m: sub(high, low),
-            triangles: id_faces.len(),
-            normal: axis,
+            triangles: faces.len(),
+            normal,
         });
-    };
-    for patch in patches.iter().filter(|p| p.faces.len() >= 12) {
-        add(&patch.faces, patch.axis, RegionKind::Flat);
-    }
-    let mut links = vec![Vec::<usize>::new(); mesh.triangles.len()];
-    let mut neighbours = vec![BTreeSet::<usize>::new(); mesh.triangles.len()];
-    for edge in edges.values() {
-        let [a, b] = edge.faces.as_slice() else {
-            continue;
-        };
-        let [a, b] = [*a, *b];
-        let [p, q] = [partition[a], partition[b]];
-        if patches[p].faces.len() < 12 && patches[q].faces.len() < 12 && edge.winding == 0 {
-            links[a].push(b);
-            links[b].push(a);
-        } else {
-            if patches[p].faces.len() >= 12 {
-                neighbours[b].insert(p);
-            }
-            if patches[q].faces.len() >= 12 {
-                neighbours[a].insert(q);
-            }
-        }
-    }
-    let mut seen: Vec<_> = partition
-        .iter()
-        .map(|&p| patches[p].faces.len() >= 12)
-        .collect();
-    for seed in 0..seen.len() {
-        if seen[seed] {
-            continue;
-        }
-        seen[seed] = true;
-        let mut faces = Vec::new();
-        let mut queue = VecDeque::from([seed]);
-        let mut anchors = BTreeSet::new();
-        let mut area = 0.0_f32;
-        let mut seam = 0;
-        while let Some(face) = queue.pop_front() {
-            faces.push(face);
-            anchors.extend(neighbours[face].iter().copied());
-            seam += neighbours[face].len();
-            let [a, b, c] = mesh.triangles[face].map(|i| mesh.corners[i as usize].place);
-            let area_normal = cross(sub(b, a), sub(c, a));
-            area += 0.5 * dot(area_normal, area_normal).sqrt();
-            for &next in &links[face] {
-                if !seen[next] {
-                    seen[next] = true;
-                    queue.push_back(next);
-                }
-            }
-        }
-        let kind = if anchors.len() == 2
-            && seam * 2 >= faces.len()
-            && area < 0.03 * mesh.size().into_iter().fold(0.0_f32, f32::max).powi(2)
-        {
-            RegionKind::Strip
-        } else {
-            RegionKind::Free
-        };
-        add(&faces, [0.0; 3], kind);
     }
     let mut curves = BTreeMap::<[u32; 2], Vec<[Vec3; 2]>>::new();
     let mut edges: Vec<_> = edges.into_iter().collect();
@@ -165,6 +138,307 @@ pub fn regions(mesh: &Mesh, error_mm: f32) -> Result<Regions, Error> {
         regions,
         borders,
     })
+}
+
+#[derive(Clone, Copy)]
+struct BasinItem {
+    height: f32,
+    face: usize,
+}
+impl PartialEq for BasinItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.height.to_bits() == other.height.to_bits() && self.face == other.face
+    }
+}
+impl Eq for BasinItem {}
+impl PartialOrd for BasinItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for BasinItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .height
+            .total_cmp(&self.height)
+            .then_with(|| other.face.cmp(&self.face))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MergeItem {
+    cost: f32,
+    a: usize,
+    b: usize,
+}
+impl PartialEq for MergeItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.cost.to_bits() == other.cost.to_bits() && self.a == other.a && self.b == other.b
+    }
+}
+impl Eq for MergeItem {}
+impl PartialOrd for MergeItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for MergeItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .cost
+            .total_cmp(&self.cost)
+            .then_with(|| other.a.cmp(&self.a))
+            .then_with(|| other.b.cmp(&self.b))
+    }
+}
+
+fn unit(v: Vec3) -> Vec3 {
+    let l = dot(v, v).sqrt();
+    if l > 1e-12 {
+        scale(v, 1.0 / l)
+    } else {
+        [0.0; 3]
+    }
+}
+
+/// Segment an organic/free-form surface by watershed on curvature creases and
+/// concave valleys, then merge smallest / weakest-crease neighbours until at
+/// most `cap` usable regions remain.
+fn freeform_regions(mesh: &Mesh, cap: usize) -> Vec<(RegionKind, Vec3, Vec<usize>)> {
+    let n = mesh.triangles.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut fnorm = Vec::with_capacity(n);
+    let mut farea = Vec::with_capacity(n);
+    let mut fcen = Vec::with_capacity(n);
+    for t in &mesh.triangles {
+        let [a, b, c] = t.map(|i| mesh.corners[i as usize].place);
+        let cr = cross(sub(b, a), sub(c, a));
+        let mag = dot(cr, cr).sqrt();
+        fnorm.push(if mag > 1e-12 {
+            scale(cr, 1.0 / mag)
+        } else {
+            [0.0; 3]
+        });
+        farea.push(0.5 * mag);
+        fcen.push(scale(add(a, add(b, c)), 1.0 / 3.0));
+    }
+
+    let mut nbrs: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n];
+    let mut edge_weights: Vec<(usize, usize, f32)> = Vec::new();
+    for edge in topology(mesh).values() {
+        let [f1, f2] = edge.faces.as_slice() else {
+            continue;
+        };
+        let [f1, f2] = [*f1, *f2];
+        let ang = dot(fnorm[f1], fnorm[f2]).clamp(-1.0, 1.0).acos();
+        // Weight concave valleys higher so cavities (eye sockets, mouth, folds) cut cleanly.
+        let concave = dot(fnorm[f1], sub(fcen[f2], fcen[f1])) > 0.0;
+        let w = ang * if concave { 1.8 } else { 1.0 };
+        nbrs[f1].push((f2, w));
+        nbrs[f2].push((f1, w));
+        edge_weights.push((f1.min(f2), f1.max(f2), w));
+    }
+    for list in &mut nbrs {
+        list.sort_unstable_by_key(|&(nb, _)| nb);
+    }
+
+    // Per-face crease/valley height, lightly smoothed so noisy triangles don't shatter basins.
+    let mut height: Vec<f32> = (0..n)
+        .map(|i| nbrs[i].iter().map(|&(_, w)| w).fold(0.0_f32, f32::max))
+        .collect();
+    for _ in 0..3 {
+        let prev = height.clone();
+        for i in 0..n {
+            if nbrs[i].is_empty() {
+                continue;
+            }
+            let avg = nbrs[i].iter().map(|&(nb, _)| prev[nb]).sum::<f32>() / nbrs[i].len() as f32;
+            height[i] = 0.5 * prev[i] + 0.5 * avg;
+        }
+    }
+
+    // Watershed priority-flood from local minima of crease/valley height.
+    let mut label = vec![usize::MAX; n];
+    let mut pq = BinaryHeap::new();
+    let mut basins = 0usize;
+    for i in 0..n {
+        if nbrs[i]
+            .iter()
+            .all(|&(nb, _)| height[i] <= height[nb] + 1e-7)
+        {
+            label[i] = basins;
+            basins += 1;
+            pq.push(BasinItem {
+                height: height[i],
+                face: i,
+            });
+        }
+    }
+    if basins == 0 {
+        label[0] = 0;
+        basins = 1;
+        pq.push(BasinItem {
+            height: height[0],
+            face: 0,
+        });
+    }
+    while let Some(item) = pq.pop() {
+        let lbl = label[item.face];
+        for &(nb, _) in &nbrs[item.face] {
+            if label[nb] == usize::MAX {
+                label[nb] = lbl;
+                pq.push(BasinItem {
+                    height: item.height.max(height[nb]),
+                    face: nb,
+                });
+            }
+        }
+    }
+    // Catch any disconnected faces.
+    for i in 0..n {
+        if label[i] == usize::MAX {
+            label[i] = basins;
+            basins += 1;
+        }
+    }
+
+    // Build region adjacency graph and merge weakest-border / smallest pairs until <= cap.
+    let mut reg_faces: Vec<Vec<usize>> = vec![Vec::new(); basins];
+    let mut reg_nsum: Vec<Vec3> = vec![[0.0; 3]; basins];
+    let mut reg_area: Vec<f32> = vec![0.0; basins];
+    let mut total_area = 0.0_f32;
+    for i in 0..n {
+        let r = label[i];
+        reg_faces[r].push(i);
+        reg_nsum[r] = add(reg_nsum[r], scale(fnorm[i], farea[i]));
+        reg_area[r] += farea[i];
+        total_area += farea[i];
+    }
+    let total_area = total_area.max(1e-12);
+
+    let mut adj: Vec<HashMap<usize, (f32, usize)>> = vec![HashMap::new(); basins];
+    for &(f1, f2, w) in &edge_weights {
+        let l1 = label[f1];
+        let l2 = label[f2];
+        if l1 != l2 {
+            let e1 = adj[l1].entry(l2).or_default();
+            e1.0 += w;
+            e1.1 += 1;
+            let e2 = adj[l2].entry(l1).or_default();
+            e2.0 += w;
+            e2.1 += 1;
+        }
+    }
+
+    let mut parent: Vec<usize> = (0..basins).collect();
+    let mut alive = vec![false; basins];
+    let mut alive_count = 0usize;
+    for r in 0..basins {
+        if !reg_faces[r].is_empty() {
+            alive[r] = true;
+            alive_count += 1;
+        }
+    }
+
+    let pair_cost = |a: usize,
+                     b: usize,
+                     adj: &[HashMap<usize, (f32, usize)>],
+                     nsum: &[Vec3],
+                     area: &[f32]|
+     -> f32 {
+        let &(sw, cnt) = &adj[a][&b];
+        let avg_w = sw / cnt.max(1) as f32;
+        let ndiff = 1.0 - dot(unit(nsum[a]), unit(nsum[b])).clamp(-1.0, 1.0);
+        let min_frac = (area[a].min(area[b]) / total_area).max(1e-6);
+        (avg_w + 0.6 * ndiff) * min_frac.powf(0.35)
+    };
+
+    let mut heap = BinaryHeap::new();
+    for a in 0..basins {
+        if !alive[a] {
+            continue;
+        }
+        for &b in adj[a].keys() {
+            if a < b && alive[b] {
+                heap.push(MergeItem {
+                    cost: pair_cost(a, b, &adj, &reg_nsum, &reg_area),
+                    a,
+                    b,
+                });
+            }
+        }
+    }
+
+    let find = |parent: &mut [usize], mut x: usize| -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    };
+
+    while alive_count > cap {
+        let Some(item) = heap.pop() else {
+            break;
+        };
+        let mut ra = find(&mut parent, item.a);
+        let mut rb = find(&mut parent, item.b);
+        if ra == rb || !alive[ra] || !alive[rb] || !adj[ra].contains_key(&rb) {
+            continue;
+        }
+        let cur = pair_cost(ra, rb, &adj, &reg_nsum, &reg_area);
+        if (cur - item.cost).abs() > 1e-5 {
+            heap.push(MergeItem {
+                cost: cur,
+                a: ra.min(rb),
+                b: ra.max(rb),
+            });
+            continue;
+        }
+        if reg_faces[ra].len() < reg_faces[rb].len() {
+            std::mem::swap(&mut ra, &mut rb);
+        }
+        parent[rb] = ra;
+        alive[rb] = false;
+        alive_count -= 1;
+        let moved = std::mem::take(&mut reg_faces[rb]);
+        reg_faces[ra].extend(moved);
+        reg_nsum[ra] = add(reg_nsum[ra], reg_nsum[rb]);
+        reg_area[ra] += reg_area[rb];
+        adj[ra].remove(&rb);
+        let rb_nbs: Vec<(usize, (f32, usize))> = adj[rb].drain().collect();
+        for (nb, (sw, cnt)) in rb_nbs {
+            adj[nb].remove(&rb);
+            if nb == ra || !alive[nb] {
+                continue;
+            }
+            let e1 = adj[ra].entry(nb).or_default();
+            e1.0 += sw;
+            e1.1 += cnt;
+            let e2 = adj[nb].entry(ra).or_default();
+            e2.0 += sw;
+            e2.1 += cnt;
+            let c = pair_cost(ra, nb, &adj, &reg_nsum, &reg_area);
+            heap.push(MergeItem {
+                cost: c,
+                a: ra.min(nb),
+                b: ra.max(nb),
+            });
+        }
+    }
+
+    (0..basins)
+        .filter(|&r| alive[r])
+        .map(|r| {
+            (
+                RegionKind::Free,
+                unit(reg_nsum[r]),
+                std::mem::take(&mut reg_faces[r]),
+            )
+        })
+        .collect()
 }
 
 pub fn region_picture(mesh: &Mesh, model: &Regions, path: &Path) -> Result<(), Error> {

@@ -12,7 +12,11 @@ const NONE: usize = usize::MAX;
 
 #[derive(Serialize)]
 pub struct Mixed {
+    pub structured: bool,
     pub flat_regions: usize,
+    pub bevel_strips: usize,
+    pub corner_patches: usize,
+    pub border_curves: usize,
     pub fitted_regions: usize,
     pub region_rejection: Option<String>,
     pub flat_triangles_removed: usize,
@@ -25,6 +29,7 @@ pub struct Mixed {
 pub(crate) struct Region {
     pub(crate) faces: Vec<usize>,
     pub(crate) axis: Vec3,
+    pub(crate) flat: bool,
 }
 
 pub fn mixed(input: &Mesh, mm: f32) -> Result<(Mesh, Mixed), Error> {
@@ -34,11 +39,51 @@ pub fn mixed(input: &Mesh, mm: f32) -> Result<(Mesh, Mixed), Error> {
             "pass --mixed --error MM",
         ));
     }
+    let structured_note = match crate::structured::remesh_structured(input, mm)? {
+        crate::structured::StructuredOutcome::Done(mesh, report) => {
+            let before = shape(input);
+            let after = shape(&mesh);
+            let removed = input.triangles.len().saturating_sub(mesh.triangles.len());
+            return Ok((
+                mesh,
+                Mixed {
+                    structured: true,
+                    flat_regions: report.flat_regions,
+                    bevel_strips: report.bevel_strips,
+                    corner_patches: report.corner_patches,
+                    border_curves: report.border_curves,
+                    fitted_regions: report.flat_regions,
+                    region_rejection: None,
+                    flat_triangles_removed: removed,
+                    shared_border_vertices_removed: 0,
+                    sampled_error_mm: report.sampled_error_mm,
+                    angle_flips: 0,
+                    reduction: Light {
+                        input_triangles: before.triangles,
+                        output_triangles: after.triangles,
+                        requested_triangles: None,
+                        requested_error_mm: Some(mm),
+                        meshopt_error_mm: report.sampled_error_mm,
+                        protected_corners: 0,
+                        input_slivers: before.slivers,
+                        output_slivers: after.slivers,
+                        output_turned_faces: after.turned_faces,
+                        retained_for_topology: false,
+                        attempts_rejected: Vec::new(),
+                    },
+                },
+            ));
+        }
+        crate::structured::StructuredOutcome::Skipped(why) => Some(why),
+    };
     let tolerance = 0.001 * mm;
     let (canonical, region, patches) = fitted_patches(input, tolerance);
     let mut candidate = input.clone();
     candidate.triangles.clear();
-    let fitted_regions = patches.iter().filter(|r| r.faces.len() >= 12).count();
+    let fitted_regions = patches
+        .iter()
+        .filter(|r| r.flat && r.faces.len() >= 6)
+        .count();
     let retopologize = input.pictures.is_empty()
         && input.patterns.is_empty()
         && input.corners.iter().all(|c| c.colour == [1.0; 4]);
@@ -54,7 +99,7 @@ pub fn mixed(input: &Mesh, mm: f32) -> Result<(Mesh, Mixed), Error> {
             for (id, patch) in patches
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| r.faces.len() >= 12)
+                .filter(|(_, r)| r.flat && r.faces.len() >= 6)
             {
                 let allowed = |key| {
                     !used.contains(&key)
@@ -142,12 +187,23 @@ pub fn mixed(input: &Mesh, mm: f32) -> Result<(Mesh, Mixed), Error> {
             return Ok((
                 mesh,
                 Mixed {
+                    structured: false,
                     flat_regions: regions,
-                fitted_regions,
-                region_rejection: (!topology_ok).then(|| format!(
-                    "retriangulation changed topology ({} pinched vertices, {} non-manifold edges, Euler {})",
-                    revised.non_manifold_vertices,revised.non_manifold_edges,revised.euler_characteristic,
-                )),
+                    bevel_strips: 0,
+                    corner_patches: 0,
+                    border_curves: 0,
+                    fitted_regions,
+                    region_rejection: (!topology_ok)
+                        .then(|| {
+                            format!(
+                                "retriangulation changed topology ({} pinched vertices, {} non-manifold edges, Euler {}); structured: {}",
+                                revised.non_manifold_vertices,
+                                revised.non_manifold_edges,
+                                revised.euler_characteristic,
+                                structured_note.as_deref().unwrap_or("none"),
+                            )
+                        })
+                        .or(structured_note.clone()),
                     flat_triangles_removed: removed,
                 shared_border_vertices_removed: if topology_ok {borders.len()} else {0},
                     sampled_error_mm: sampled * 1000.0,
@@ -246,44 +302,100 @@ pub(crate) fn fitted_patches(input: &Mesh, tolerance: f32) -> (Vec<u32>, Vec<usi
             directions.push((scale(axis, area), area));
         }
     }
+    let area: f32 = flat.iter().map(|(_, a)| a).sum();
     let modes: Vec<_> = directions
         .into_iter()
-        .map(|(normal, area)| (normalize(normal), area))
+        .filter(|(_, support)| *support >= area * 0.001)
+        .map(|(n, _)| {
+            let axis = normalize(n);
+            let aligned = (0..3).find(|&i| axis[i].abs() > 0.9998);
+            aligned.map_or(axis, |i| {
+                std::array::from_fn(|j| if i == j { axis[i].signum() } else { 0.0 })
+            })
+        })
+        .collect();
+
+    // Vote for offsets separately from orientation. A bowed or noisy flank can
+    // have many similar local normals yet no consistently supported plane.
+    let centres: Vec<_> = faces
+        .iter()
+        .map(|c| scale(add(c[0].place, add(c[1].place, c[2].place)), 1.0 / 3.0))
+        .collect();
+    let mut planes: Vec<(Vec3, f32, f32)> = Vec::new();
+    for axis in modes {
+        let mut offsets: Vec<_> = flat
+            .iter()
+            .enumerate()
+            .filter(|(_, (n, _))| dot(*n, axis) > 0.994)
+            .map(|(i, (_, support))| (dot(axis, centres[i]), *support))
+            .collect();
+        offsets.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut first = 0;
+        while first < offsets.len() {
+            let end = first
+                + offsets[first..]
+                    .partition_point(|&(d, _)| d <= offsets[first].0 + 0.6 * tolerance);
+            let samples = &offsets[first..end];
+            let support = samples.iter().map(|&(_, a)| a).sum::<f32>();
+            if support >= area * 0.0007 {
+                let offset = samples.iter().map(|&(d, a)| d * a).sum::<f32>() / support;
+                planes.push((axis, offset, support));
+            }
+            first = end;
+        }
+    }
+
+    let class: Vec<_> = faces
+        .iter()
+        .enumerate()
+        .map(|(i, face)| {
+            planes
+                .iter()
+                .enumerate()
+                .filter_map(|(j, &(axis, offset, support))| {
+                    let facing = dot(axis, flat[i].0);
+                    let d = face
+                        .iter()
+                        .map(|p| (dot(axis, p.place) - offset).abs())
+                        .fold(0.0, f32::max);
+                    (facing > 0.976 && d <= 0.38 * tolerance).then_some((
+                        j,
+                        d / tolerance + 9.0 * (1.0 - facing) - 0.02 * (support / area).sqrt(),
+                    ))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(j, _)| j)
+        })
         .collect();
     let mut patches = Vec::new();
     for seed in large {
         if region[seed] != NONE {
             continue;
         }
-        let (seed_axis, _) = flat[seed];
-        let axis = modes
-            .iter()
-            .filter(|(other, _)| dot(seed_axis, *other) > 0.997)
-            .max_by(|(a, wa), (b, wb)| {
-                (dot(seed_axis, *a) + 0.001 * wa.sqrt())
-                    .total_cmp(&(dot(seed_axis, *b) + 0.001 * wb.sqrt()))
-            })
-            .map_or(seed_axis, |&(n, _)| n);
-        let place = faces[seed][0].place;
-        let mut queue = VecDeque::from([seed]);
+        let kind = class[seed];
+        let axis = kind.map_or(flat[seed].0, |i| planes[i].0);
         let id = patches.len();
-        region[seed] = id;
+        let mut queue = VecDeque::from([seed]);
         let mut patch = Vec::new();
+        region[seed] = id;
         while let Some(face) = queue.pop_front() {
             patch.push(face);
             for &next in &neighbours[face] {
                 if region[next] == NONE
-                    && dot(axis, flat[next].0) > 0.97
-                    && faces[next]
-                        .iter()
-                        .all(|p| dot(axis, sub(p.place, place)).abs() < 0.36 * tolerance)
+                    && class[next] == kind
+                    && (kind.is_some() || dot(flat[face].0, flat[next].0) > 0.985)
                 {
                     region[next] = id;
                     queue.push_back(next);
                 }
             }
         }
-        patches.push(Region { faces: patch, axis });
+        let support = patch.iter().map(|&i| flat[i].1).sum::<f32>();
+        patches.push(Region {
+            faces: patch,
+            axis,
+            flat: kind.is_some() && support >= area * 0.0005,
+        });
     }
     (canonical, region, patches)
 }
@@ -384,7 +496,7 @@ fn shared_border(
             continue;
         };
         let [p, q] = [region[*f], region[*g]];
-        if p == q || patches[p].faces.len() < 12 || patches[q].faces.len() < 12 {
+        if p == q || !patches[p].flat || !patches[q].flat {
             continue;
         }
         let curve = curves.entry([p.min(q), p.max(q)]).or_default();
