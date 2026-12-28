@@ -17,13 +17,16 @@ StructuredBuffer<LookStage> stage;
 StructuredBuffer<uint> face_normals;
 #endif
 
-// Cosine-weighted hemisphere quadrature in the surface frame. A gentle
-// rotation in material space spreads the directions across nearby samples.
-float3 ambientProbe(LookStage st, Hit h, float3 normal, uint packed_face)
+// Cosine-weighted hemisphere quadrature. Rotate the strata across neighbouring
+// grid cells with a fixed pattern so a still never changes its lighting.
+float3 ambientProbe(LookStage st, Hit h, Skin skin, uint packed_face, uint2 cell, bool painted)
 {
     float3 tangent, bitangent;
+    float3 normal = skin.normal;
     frame_of(normal, tangent, bitangent);
     float angle = 1.5 * sin(dot(h.pattern_point, float3(1.7, 2.3, 2.9)));
+    if (painted)
+        angle = TURN * frac(dot(float2(cell), float2(0.75487766, 0.56984029)));
     float2 axis = float2(cos(angle), sin(angle));
     float3 sky = 0.0;
     float local = 0.0;
@@ -32,10 +35,10 @@ float3 ambientProbe(LookStage st, Hit h, float3 normal, uint packed_face)
         local = min(0.02, 0.5 * frame.pixel * h.distance);
 #endif
     float reach = 30.0;
-    [unroll]
-    for (uint i = 0u; i < 2u; i++)
+    uint count = painted ? 4u : 2u;
+    for (uint i = 0u; i < count; i++)
     {
-        float r2 = 0.25 + 0.5 * float(i);
+        float r2 = (float(i) + 0.5) / float(count);
         float3 way = sqrt(r2) * (axis.x * tangent + axis.y * bitangent) + sqrt(1.0 - r2) * normal;
         float distance = skyBlockerDistance(h, way, reach, local);
         if (distance >= reach)
@@ -54,14 +57,26 @@ float3 ambientProbe(LookStage st, Hit h, float3 normal, uint packed_face)
                 float3 from = off_surface(h, 0.0, way);
                 RayDesc ray = {from, max(0.0, distance - gap), way, distance + gap};
                 WaterReflectionHit hit = reflect_scene(ray, SHADOW_MASK);
-                if (hit.object != 0u) returned = bounceReturn(st, h, from, way, hit);
+                if (hit.object != 0u)
+                {
+                    returned = bounceReturn(st, h, from, way, hit);
+                    if (painted)
+                    {
+                        // Final caps the contribution after the receiving
+                        // material's throughput, separately for each path.
+                        float3 transport = skin.colour * returned;
+                        float peak = max(transport.r, max(transport.g, transport.b));
+                        returned *= min(1.0, st.sampling.dots / max(peak, 1e-6));
+                    }
+                }
             }
 #endif
-            sky += returned * smoothstep(0.0, 0.6, distance);
+            // Radiance from a visible face does not fall off with distance.
+            sky += painted ? returned : returned * smoothstep(0.0, 0.6, distance);
         }
-        axis = -axis;
+        axis = painted ? float2(-axis.y, axis.x) : -axis;
     }
-    return sky * 0.5;
+    return sky / float(count);
 }
 #endif
 
@@ -118,20 +133,36 @@ void main(uint3 id : SV_DispatchThreadID)
 #if MESHES
             face = face_normals[slot];
 #endif
-            sample.sky = ambientProbe(stage[0], hit, skin.normal, face);
+            LookStage st = stage[0];
+            bool painted = false;
+#if TRACE_SURFACE_BOUNCE
+            // A sub-white path limit asks Final to suppress concentrated
+            // returns. For painted looks, apply it before averaging the
+            // hemisphere and skip the separate approximation of ground spill.
+            if (sparams.surface_bounce != 0u && st.sampling.dots < 1.0)
+            {
+                uint object = bounceObject(refl_named, hit.object);
+                if (object < frame.objects)
+                {
+                    uint family = refl_named[object].family;
+                    painted = family >= 5u && family < 1000u;
+                }
+            }
+#endif
+            sample.sky = ambientProbe(st, hit, skin, face, id.xy, painted);
             sample.guide.distance = hit.distance;
             sample.guide.normal = pack_normal(hit.normal);
             sample.guide.plane = dot(unpack_normal(sample.guide.normal), hit.place - frame.eye);
             sample.guide.object = hit.object;
 #if TRACE_SURFACE_BOUNCE
-            if (sparams.surface_bounce != 0u && (surface.is_lamp & FAST_WATER) == 0u)
+            if (!painted && sparams.surface_bounce != 0u && (surface.is_lamp & FAST_WATER) == 0u)
             {
                 // This distribution stays on the material as the camera moves.
                 float2 pattern = frac(float2(
                     dot(hit.pattern_point, float3(2.1, 3.7, 5.3)),
                     dot(hit.pattern_point, float3(4.7, -2.3, 3.1))) + 0.5);
                 float3 colour;
-                if (surfaceBounce(stage[0], hit, skin, pattern, colour))
+                if (surfaceBounce(st, hit, skin, pattern, colour))
                     sample.bounce = float4(colour, 1.0);
             }
 #endif

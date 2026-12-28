@@ -347,6 +347,7 @@ fn parts<'a>(
         let wakes = rendom_scene::wake_objects(scene).collect::<Vec<_>>();
         if wakes.is_empty() { json(wind) } else { json(&(wind, wakes)) }
     });
+    let lines = crate::simple::rope::inputs(scene).map(|lines| json(&(lines, strikes)));
     Ok(Parts {
         common: Digest::of_parts([
             (
@@ -361,7 +362,8 @@ fn parts<'a>(
                 &[u8::from(tables.iter().any(|(object, _)| !object.casts))],
             ),
         ].into_iter().chain(wind.as_deref().map(|wind| ("point and fog wind", wind)))
-            .chain(ground.as_deref().map(|ground| ("fog ground", ground)))),
+            .chain(ground.as_deref().map(|ground| ("fog ground", ground)))
+            .chain(lines.as_deref().map(|lines| ("line history", lines)))),
         all: Digest::of(&json(&(
             looks,
             tables
@@ -492,6 +494,7 @@ fn thing<'a>(
             retarget,
             cloth: _,
             cloth_setup: _,
+            hang,
             extra: _,
             operators: _,
         } => {
@@ -504,6 +507,7 @@ fn thing<'a>(
                 (true, Some(rt)) => json(&("mesh", digest, parts, rt)),
                 (false, Some(rt)) => json(&("mesh", digest, parts, ik, rt)),
             };
+            let desc = if let Some(hang) = hang { json(&(&desc, hang)) } else { desc };
             ("pieces", json(&rest), desc)
         }
         Build::Copies {
@@ -511,6 +515,11 @@ fn thing<'a>(
             table: _,
             operators: _,
             sizes: _, // from the models
+            hang: Some(hang),
+            cloth_setup,
+        } => ("hanging line", json(&(hang, cloth_setup)), bodies),
+        Build::Copies {
+            hang: None, ..
         } => {
             let (table, _) = table.expect("copies are pieces");
             let rest = table.pieces(object.id())?;

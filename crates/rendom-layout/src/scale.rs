@@ -455,6 +455,8 @@ fn check_internal(
     // Build resting world boxes for all objects with positive finite size.
     let valid_boxes: Vec<(&Object, WorldBox, [f64; 3], [f64; 3])> = objs
         .iter()
+        // A simulated line is placed by its pins and history, rather than its authored box.
+        .filter(|o| !matches!(o.build, Build::Copies { hang: Some(_), .. }))
         .filter(|o| o.body().iter().all(|&v| v.is_finite() && v > 0.0))
         .map(|o| {
             let wb = object_world_box(o);

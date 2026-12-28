@@ -72,6 +72,32 @@ StructuredBuffer<Ray> rays;
 StructuredBuffer<Shown> shown;
 StructuredBuffer<LookStage> stage;
 StructuredBuffer<Lamp> lamps;
+
+float lampShadow(float3 from, float3 to, float3 way, float distance, Lamp lamp)
+{
+    if (lamp.thick <= 0.0 || any(lamp.across != 0.0))
+        return traceShadow(from, way, max(distance - lamp.radius, 1e-3));
+
+    // Fixed samples on a carried ball give a stable penumbra as it swings.
+    // Test only up to the near surface, where the light begins.
+    float visibility = traceShadow(from, way, max(distance - lamp.radius, 1e-3));
+    for (uint i = 0u; i < 12u; ++i)
+    {
+        uint axis = i / 4u;
+        // Vertices of an icosahedron inscribed in the emitter.
+        float3 offset = float3(0.0);
+        offset[(axis + 1u) % 3u] = ((i & 1u) == 0u ? -0.4732 : 0.4732) * lamp.thick;
+        offset[(axis + 2u) % 3u] = ((i & 2u) == 0u ? -0.7656 : 0.7656) * lamp.thick;
+        float3 sample = to + offset;
+        float3 ray = dot(sample, sample) > 1e-8 ? normalize(sample) : way;
+        float along = dot(to, ray);
+        float3 across = cross(to, ray);
+        float across2 = dot(across, across);
+        float end = along - sqrt(max(lamp.radius * lamp.radius - across2, 0.0));
+        visibility += traceShadow(from, ray, max(end, 1e-3));
+    }
+    return visibility / 13.0;
+}
 StructuredBuffer<Brief> briefs;
 StructuredBuffer<Cluster> clusters;
 StructuredBuffer<Spot> spots;
@@ -659,8 +685,7 @@ void main(uint3 id : SV_DispatchThreadID)
     }
 
     // Active small lamps (lanterns & glowing panes): deterministic noise-free evaluation!
-    // Trace 1 RT shadow ray for the strongest contributing lamp (or up to 2 strongest lamps)
-    // so lantern shadows over stairs stay crisp with zero Monte Carlo speckle.
+    // Ordinary lamps use a single ray. A carried ball samples its area at fixed positions.
     if (frame.lamps > 0u && (has_albedo || FILM_LIGHT))
     {
         uint max_direct = min(frame.lamps, 32u);
@@ -688,7 +713,7 @@ void main(uint3 id : SV_DispatchThreadID)
                     col *= abs(dot(pn, way));
                 }
                 if (brightness(col) * max(nl, 0.0) < 1e-4) continue;
-                float lit = nl > 0.0 ? traceShadow(from, way, max(d - l.radius, 1e-3)) : 0.0;
+                float lit = nl > 0.0 ? lampShadow(from, to, way, d, l) : 0.0;
                 arrives += lit * saturate(dot(k.normal, way)) * brightness(col);
                 float3 all = leavesLight(h, s, k, view, lit, way, l.index, col);
                 sum += max(all, 0.0);
@@ -724,7 +749,7 @@ void main(uint3 id : SV_DispatchThreadID)
                     float3 pn = normalize(cross(l.across, l.along));
                     col *= abs(dot(pn, way));
                 }
-                float lit = (i == best_idx) ? traceShadow(from, way, max(d - l.radius, 1e-3)) : 1.0;
+                float lit = (i == best_idx) ? lampShadow(from, to, way, d, l) : 1.0;
                 arrives += lit * saturate(dot(k.normal, way)) * brightness(col);
                 sum += max(leavesLight(h, s, k, view, lit, way, l.index, col), 0.0);
             }

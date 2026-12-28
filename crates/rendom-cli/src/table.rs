@@ -141,6 +141,14 @@ const FRAME_ARGS: &[Arg] = &[
         about: "Quality preset (see `rendom guide list qualities`).",
     },
     Arg {
+        name: "--view",
+        value: "NAME",
+        required: false,
+        unit: "view name",
+        default: "film",
+        about: "Film, clay, wire, depth, normals or light.",
+    },
+    Arg {
         name: "--samples",
         value: "N",
         required: false,
@@ -420,7 +428,7 @@ const CORE_COMMANDS: &[Command] = &[
         path: &["frame"],
         topic: "looking",
         summary: "Render checked PNGs, one or several.",
-        usage: "rendom frame [--scene FILE]... --at 20f|1.5|box.hit+0.2[,...] [--time FILE] [--quality NAME] [--samples N] [--out FILE] [--linear FILE]",
+        usage: "rendom frame [--scene FILE]... --at 20f|1.5|box.hit+0.2[,...] [--time FILE] [--quality NAME] [--view NAME] [--samples N] [--out FILE] [--linear FILE]",
         args: FRAME_ARGS,
         example: Example {
             command: "rendom frame --scene scene.json --at 0f --out out/still.png",

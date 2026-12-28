@@ -1,6 +1,6 @@
 //! The geometry of `rendom-geometry` behind the border of a frame.
 
-use super::cloth::{self, AnimationClock, Histories, History, Sample};
+use super::cloth::{self, AnimationClock, Histories, History, Sample, hang};
 use super::cloth::sheet::Sheet as ClothSheet;
 use crate::cache::{Cache, CachedMesh, canonical_key, file_stamp};
 use crate::error::of_card;
@@ -58,6 +58,7 @@ struct SkinnedActor {
     /// Fallback world transform when CPU object space is unavailable.
     rest_box: WorldBox,
     cloth: bool,
+    hang: Option<hang::Binding>,
     sheet: Option<Arc<ClothSheet>>,
     cloth_history: RefCell<Option<(Name, Arc<History>)>>,
     retarget_assets: Option<Digest>,
@@ -130,6 +131,7 @@ fn actor_sample(actor: &SkinnedActor, state: &FrameState, world_box: WorldBox) -
         }
         resolved
     };
+    let looping = actor.hang.is_none();
     let (bones, clock) = if let Some(rt) = &actor.retarget {
         let dur = rt.duration();
         let anim_t = match val(actor, "time") {
@@ -141,8 +143,8 @@ fn actor_sample(actor: &SkinnedActor, state: &FrameState, world_box: WorldBox) -
             }
         };
         let resolved = resolve_scene_ik();
-        let clock = AnimationClock { clip: None, time: anim_t, duration: dur };
-        (rt.bones_at_with_ik(anim_t, true, &resolved), clock)
+        let clock = AnimationClock { clip: None, time: anim_t, duration: if looping { dur } else { 0.0 } };
+        (rt.bones_at_with_ik(anim_t, looping, &resolved), clock)
     } else {
         let (clip_opt, anim_t, duration) = if skeleton.clips.is_empty() {
             (None, 0.0, 0.0)
@@ -161,14 +163,14 @@ fn actor_sample(actor: &SkinnedActor, state: &FrameState, world_box: WorldBox) -
         };
         let bones = if actor.ik.is_empty() {
             match clip_opt {
-                Some(clip) => skeleton.bones_at(clip, anim_t, true),
+                Some(clip) => skeleton.bones_at(clip, anim_t, looping),
                 None => skeleton.rest_bones(),
             }
         } else {
             let resolved = resolve_scene_ik();
-            skeleton.pose_with_ik_looping(clip_opt, anim_t, true, &resolved)
+            skeleton.pose_with_ik_looping(clip_opt, anim_t, looping, &resolved)
         };
-        (bones, AnimationClock { clip: clip_opt, time: anim_t, duration })
+        (bones, AnimationClock { clip: clip_opt, time: anim_t, duration: if looping { duration } else { 0.0 } })
     };
     Sample { bones, clock, space: world_box }
 }
@@ -298,6 +300,8 @@ pub struct Geometry {
     skinned: Vec<SkinnedActor>,
     cloth_history: Histories,
     cloth_meshes: BTreeMap<Digest, Arc<Mesh>>,
+    hanging_lights: BTreeMap<Name, Vec3>,
+    lines: Vec<super::rope::Actor>,
     /// The values behind the names of the film's field, if it has one.
     numbers: Option<Track>,
     /// The frame whose passes are being written.
@@ -786,6 +790,11 @@ impl Geometry {
         };
         let (mut meshes, mut meshes_cached, mut meshes_loaded) = read_meshes(shaders, scene, cache.as_deref_mut())?;
         check_model_skeletons(scene, &meshes)?;
+        let lines = scene.objects.iter().filter(|object| matches!(object.build, Build::Copies { hang: Some(_), .. })).map(|object| {
+            let mut matching = world.groups.iter().filter(|group| group.hanging == Some(object.id()));
+            let first = matching.next().expect("a line has links").first;
+            super::rope::Actor::new(shaders, scene, object, first, &meshes)
+        }).collect::<Result<_, Error>>()?;
         let clay_coloured = if !whole {
             colour_corners(scene, &mut meshes, cache.as_deref_mut())
         } else {
@@ -794,14 +803,16 @@ impl Geometry {
         let mut cloth_sheets = BTreeMap::new();
         if scene.wind.is_some() {
             for object in &scene.objects {
-                let Build::Mesh { digest, cloth, cloth_setup: Some(setup), .. } = &object.build else {
+                let Build::Mesh { digest, cloth, cloth_setup: Some(setup), hang, .. } = &object.build else {
                     continue;
                 };
                 if setup.kind != rendom_scene::cloth::ClothSolver::Sheet || cloth.is_empty() {
                     continue;
                 }
                 let source = &meshes[digest];
-                let (sheet, drawing) = ClothSheet::bind(source, cloth, setup)?;
+                let prop = hang.as_ref().and_then(|hang| source.skeleton.as_ref()
+                    .and_then(|skel| skel.joints.iter().position(|joint| joint.name == hang.joint)));
+                let (sheet, drawing) = ClothSheet::bind(source, cloth, setup, prop)?;
                 let key = Digest::of(&crate::identity::json(&("sheet", digest, cloth, setup)));
                 meshes.insert(key, Arc::new(drawing));
                 cloth_sheets.insert(object.name.clone(), (key, Arc::new(sheet)));
@@ -918,7 +929,12 @@ impl Geometry {
         for (group_index, (((rest, group), of), form)) in
             rest.iter().copied().zip(&world.groups).zip(&of).zip(forms).enumerate()
         {
-            let object = scene.objects.iter().find(|o| o.id() == group.object);
+            let parent = group.hanging.and_then(|id| scene.objects.iter().find(|object| object.id() == id));
+            let object = if parent.is_some() {
+                scene.model_objects().find(|o| o.id() == group.object)
+            } else {
+                scene.objects.iter().find(|o| o.id() == group.object)
+            };
             let look = object.and_then(|object| scene.looks.get(&object.look));
             let copies = group.copies.then(|| Copies {
                 of,
@@ -935,10 +951,10 @@ impl Geometry {
                     _ => None,
                 }),
             ) {
-                let (ik_targets, retarget_spec, cloth) = match &object.build {
-                    Build::Mesh { ik, retarget, cloth, .. } =>
-                        (ik.as_slice(), retarget.as_ref(), cloth.as_slice()),
-                    _ => (&[][..], None, &[][..]),
+                let (ik_targets, retarget_spec, cloth, hang) = match &object.build {
+                    Build::Mesh { ik, retarget, cloth, hang, .. } =>
+                        (ik.as_slice(), retarget.as_ref(), cloth.as_slice(), hang.as_ref()),
+                    _ => (&[][..], None, &[][..], None),
                 };
                 if let Some(skel) = m_arc.skeleton.as_ref() {
                     let mut actor_ik = Vec::with_capacity(ik_targets.len());
@@ -974,6 +990,7 @@ impl Geometry {
                         retarget,
                         retarget_assets,
                         cloth,
+                        hang: hang.map(|spec| hang::Binding::bind(spec, skel)).transpose()?,
                         sheet: sheet.map(|(_, sheet)| Arc::clone(sheet)),
                         cloth_history: RefCell::default(),
                         rest_box: WorldBox {
@@ -982,6 +999,12 @@ impl Geometry {
                             size: object.body(),
                         },
                     });
+                } else if hang.is_some() {
+                    return Err(Error::new(
+                        Failure::Refused, "hang.no_skeleton",
+                        format!("object {:?} defines a hanging prop but its mesh has no skeleton", object.name),
+                        "use build.hang on a skinned mesh",
+                    ));
                 } else if !cloth.is_empty() {
                     return Err(Error::new(
                         Failure::Refused, "cloth.no_skeleton",
@@ -1014,7 +1037,7 @@ impl Geometry {
             pieces.push(Stones {
                 copies,
                 rest,
-                seen: object.map_or(Seen::Both, |object| seen(object.seen)),
+                seen: parent.or(object).map_or(Seen::Both, |object| seen(object.seen)),
                 casts: group.casts,
                 shapes: object.map_or(Shapes::default(), |object| {
                     let (of, list) = object.shapes();
@@ -1129,6 +1152,8 @@ impl Geometry {
             skinned,
             cloth_history: cache.as_ref().map(|c| Arc::clone(&c.cloth)).unwrap_or_default(),
             cloth_meshes,
+            hanging_lights: BTreeMap::new(),
+            lines,
             numbers,
             now: None,
             colours,
@@ -1265,16 +1290,20 @@ impl parts::Geometry for Geometry {
         if !forms.is_empty() {
             now.form_values(upload(passes, "values of shapes", &forms));
         }
+        self.hanging_lights.clear();
+        for line in &mut self.lines {
+            line.record(passes, pieces.now, moment, &mut self.hanging_lights)?;
+        }
         if !self.skinned.is_empty() {
             let mut all_bones = Vec::new();
             for actor in &self.skinned {
-                let space = if actor.ik.is_empty() && !actor.cloth {
+                let space = if actor.ik.is_empty() && !actor.cloth && actor.hang.is_none() {
                     actor.rest_box
                 } else {
                     moment.state.object(&actor.name).and_then(|o| o.space().ok()).unwrap_or(actor.rest_box)
                 };
                 let mut sample = actor_sample(actor, moment.state, space);
-                if actor.cloth {
+                if actor.cloth || actor.hang.is_some() {
                     let mut resident = actor.cloth_history.borrow_mut();
                     if resident.as_ref().is_none_or(|(shot, _)| *shot != moment.state.shot) {
                         let object = moment.film.scene.objects.iter().find(|o| o.name.as_str() == actor.name)
@@ -1289,13 +1318,23 @@ impl parts::Geometry for Geometry {
                     if let Some(sheet) = &actor.sheet {
                         sample.bones.resize(sample.bones.len() + sheet.joints, rendom_mesh::IDENTITY_BONE);
                     }
+                    let authored = actor.hang.as_ref().map(|lamp| sample.bones[lamp.joint]);
                     resident.as_ref().expect("loaded shot").1.write_at(moment.state.tick, &mut sample.bones);
+                    if let Some((lamp, authored)) = actor.hang.as_ref().zip(authored) {
+                        let solved = std::mem::replace(&mut sample.bones[lamp.joint], authored);
+                        lamp.apply(&mut sample, &actor.mesh, solved);
+                        self.hanging_lights.extend(lamp.light(&sample, &actor.mesh));
+                    }
                 }
                 all_bones.extend(sample.bones);
             }
             now.skin_bones(passes, &all_bones).map_err(of_card)?;
         }
         now.sample(passes, Some(pieces.now), at).map_err(of_card)
+    }
+
+    fn hanging_lights(&self) -> Option<&BTreeMap<Name, Vec3>> {
+        (!self.hanging_lights.is_empty()).then_some(&self.hanging_lights)
     }
 
     fn trace(

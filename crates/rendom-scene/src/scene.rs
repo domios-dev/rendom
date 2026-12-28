@@ -270,6 +270,12 @@ pub enum Build {
         /// writes it.
         #[serde(skip)]
         sizes: Vec<Vec3>,
+        /// A line that places its link and body copies from a cut history.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hang: Option<crate::rope::Line>,
+        /// Run-up and collision objects, in the same form as skinned cloth.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cloth_setup: Option<crate::cloth::ClothSetup>,
     },
     /// Many points, with places relative to the object's middle, unturned.
     Points {
@@ -320,6 +326,9 @@ pub enum Build {
         cloth: Vec<crate::cloth::ClothChain>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cloth_setup: Option<crate::cloth::ClothSetup>,
+        /// A rigid prop hung from another joint in this skin.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hang: Option<crate::cloth::Hang>,
         /// As for [`Build::Solid`].
         #[serde(default, skip_serializing_if = "no_columns")]
         extra: Table,
@@ -841,6 +850,18 @@ impl Scene {
 }
 
 impl Object {
+    /// Small lights carried by a hanging prop or line.
+    pub fn hanging_lights(&self) -> impl Iterator<Item = &crate::cloth::HangLight> {
+        let (held, line) = match &self.build {
+            Build::Mesh { hang, .. } => (hang.as_ref().and_then(|hang| hang.light.as_ref()), None),
+            Build::Copies { hang, .. } => (None, hang.as_ref()),
+            _ => (None, None),
+        };
+        held.into_iter().chain(line.into_iter().flat_map(|line| {
+            line.bodies.iter().filter_map(|body| body.light.as_ref())
+        }))
+    }
+
     /// The looks it is made of: its own, and those of the parts of a mesh.
     pub fn looks(&self) -> impl Iterator<Item = &Name> {
         let parts = match &self.build {
@@ -897,8 +918,10 @@ impl Object {
                 table,
                 operators,
                 sizes,
+                hang: None,
                 ..
             } => Some((self.copies(table, sizes), operators)),
+            Build::Copies { hang: Some(_), .. } => None,
             _ => None,
         }
     }
@@ -1113,6 +1136,7 @@ impl Scene {
                 sizes: found,
                 table,
                 operators,
+                ..
             } = &mut object.build
             {
                 // wind leans what stands upright, without a word in the table
@@ -1135,7 +1159,7 @@ impl Scene {
         object: &Object,
         which: impl Fn(u32) -> bool,
     ) -> Result<Vec<(&Object, Table)>, Error> {
-        let Build::Copies { of, table, .. } = &object.build else {
+        let Build::Copies { of, table, hang: None, .. } = &object.build else {
             return Ok(Vec::new());
         };
         let own = Object {

@@ -379,6 +379,7 @@ impl<'a> Player<'a> {
             met.sample(&mut g, Some(now), moment)?;
             let moment = Moment {
                 state: &state,
+                hanging_lights: None,
                 tick: tick.0 as i32,
                 frame,
                 sample,
