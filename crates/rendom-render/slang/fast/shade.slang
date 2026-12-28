@@ -1060,7 +1060,12 @@ void main(uint3 id : SV_DispatchThreadID)
             // estimate sky fill, with a conservative share in a scene with casters.
             bool casters = sparams.has_landed != 0u || sparams.has_flying != 0u || sparams.planes != 0u;
             float3 fill = ambientSky(st, k.normal);
-            if (casters) fill = 0.5 * fill + 0.125 * st.sky.fill;
+            if (casters)
+            {
+                float3 sky_dir = normalize(k.normal + float3(0.0, 0.0, 0.35));
+                float sky_open = traceShadow(off_surface(h, 0.0, sky_dir), sky_dir, 30.0);
+                fill = (0.5 * fill + 0.125 * st.sky.fill) * sky_open;
+            }
             environment = lerp(fill, environment, coverage);
         }
         sum += k.colour * environment;

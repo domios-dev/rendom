@@ -19,7 +19,7 @@ pub const COMMANDS: &[Command] = &[Command {
     path: &["serve"],
     topic: "looking",
     summary: "Warm GPU still server (JSON lines).",
-    usage: "rendom serve [--scene FILE] [--time FILE] [--quality NAME] [--view NAME] [--samples N] [--model FILE] [--function NAME=FILE.slang] [--origin X,Y,Z] [--error MM] [--cpu] [--json]",
+    usage: "rendom serve [--scene FILE] [--time FILE] [--quality NAME] [--view NAME] [--samples N] [--model FILE] [--function NAME=FILE.slang] [--origin X,Y,Z] [--error MM] [--cpu] [--verbose] [--json]",
     args: &[
         Arg {
             name: "--scene",
@@ -100,6 +100,14 @@ pub const COMMANDS: &[Command] = &[Command {
             unit: "count (>= 1)",
             default: "from --quality",
             about: "Default samples per pixel override.",
+        },
+        Arg {
+            name: "--verbose",
+            value: "",
+            required: false,
+            unit: "switch",
+            default: "off",
+            about: "Print per-frame progress lines on stderr (by default only one startup line and errors are written).",
         },
         Arg {
             name: "--json",
@@ -190,6 +198,7 @@ struct Defaults {
     origin: Option<String>,
     error_mm: f32,
     cpu: bool,
+    verbose: bool,
 }
 
 impl Defaults {
@@ -205,6 +214,7 @@ impl Defaults {
         let mut origin: Option<String> = None;
         let mut error_str: Option<String> = None;
         let mut cpu = false;
+        let mut verbose = false;
 
         let mut iter = words.iter();
         while let Some(word) = iter.next() {
@@ -213,6 +223,10 @@ impl Defaults {
             }
             if word == "--cpu" {
                 cpu = true;
+                continue;
+            }
+            if word == "--verbose" {
+                verbose = true;
                 continue;
             }
             let slot = match word.as_str() {
@@ -273,6 +287,7 @@ impl Defaults {
             origin,
             error_mm,
             cpu,
+            verbose,
         })
     }
 }
@@ -585,6 +600,7 @@ fn run(words: &[String]) -> i32 {
     rendom_scene::keep_tables();
     let started = std::time::Instant::now();
     let mut kept = Kept::default();
+    kept.quiet = !defaults.verbose;
     let mut model_session = if let Some(ref model_path) = defaults.model {
         let formula = if let Some(ref spec) = defaults.function {
             let (name, file) = match spec
@@ -692,9 +708,16 @@ fn run(words: &[String]) -> i32 {
         if let Some(ref session) = model_session {
             data["model"] = session.summary();
         }
+        if !defaults.verbose {
+            let card = warm.card["name"].as_str().unwrap_or("gpu");
+            eprintln!("serve   ready: {} on {card} ({})", warm.scene, warm.quality);
+        }
         data
     } else {
         let session = model_session.as_ref().expect("model session opened");
+        if !defaults.verbose {
+            eprintln!("serve   ready: model");
+        }
         json!({
             "ready": true,
             "model": session.summary(),
@@ -753,6 +776,9 @@ fn run(words: &[String]) -> i32 {
                     data["request"] = json!(request_num);
                     data["wall_ms"] = json!(t0.elapsed().as_secs_f64() * 1e3);
                 }
+                if let Err(ref err) = env.result {
+                    eprintln!("error   {}: {}", err.code, err.message);
+                }
                 if !write_envelope(&env) {
                     return 0;
                 }
@@ -776,6 +802,7 @@ fn run(words: &[String]) -> i32 {
                                 err.next
                             );
                         }
+                        eprintln!("error   {}: {}", err.code, err.message);
                         envelope(Err(err))
                     }
                 };
@@ -788,6 +815,7 @@ fn run(words: &[String]) -> i32 {
                 }
             }
             Err(err) => {
+                eprintln!("error   {}: {}", err.code, err.message);
                 let env = envelope(Err(err));
                 if !write_envelope(&env) {
                     return 0;
@@ -814,6 +842,7 @@ mod tests {
             origin: None,
             error_mm: 3.0,
             cpu: false,
+            verbose: false,
         }
     }
 
