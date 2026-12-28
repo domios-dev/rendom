@@ -36,9 +36,9 @@ rendom model bend clean.glb --out bend.png
 
 - `model rig`: one command fits a template or sibling draft skeleton, binds geodesic weights, names joints, checks faults, and draws a bend sheet.
 - `model joints`: `show`, `move`, `rename --canonical`, `mirror`, and `delete` keep the rest-pose skin untorn and name unnamed chains for retargeting.
-- `model weights`: `show`, `smooth`, `limit`, `assign`, `mirror`, and `transfer` fix coat-hem bleed, mirror sides, and copy weights to far meshes.
+- `model weights`: `show`, `smooth`, `limit`, `assign`, `cloth`, `skin`, `mirror`, and `transfer` fix coat bleed, cut welds, switch linear/dual skinning, and transfer weights.
 - `model bend`: renders rest, skeleton, weight zones, three bent poses, and a zoomed worst-tear close-up on one sheet.
-- `model check`: flags unweighted corners, wrong weight sums, joints outside the body, nameless chains, and left-right bleeding.
+- `model check`: flags unweighted corners, wrong sums, outside joints, nameless chains, left-right or arm-to-cloth bleed, and faces stretching over 3x.
 
 ## Picture
 

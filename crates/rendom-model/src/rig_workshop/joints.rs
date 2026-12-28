@@ -260,12 +260,102 @@ pub(crate) fn detect_bilateral_left_x_sign(skel: &Skeleton, mesh: &Mesh) -> f32 
     }
 }
 
+/// True for named midline/trunk bones that always belong to the center (`side == 0`) even on
+/// asymmetric poses where an outstretched arm or flaring coat shifts the mesh bounding box.
+pub(crate) fn is_centerline_bone_name(name: &str) -> bool {
+    if explicit_bone_side(name) != 0 {
+        return false;
+    }
+    let low = name.to_ascii_lowercase();
+    low == "root"
+        || low == "armature"
+        || low.contains("pelvis")
+        || low == "hips"
+        || low.ends_with(":hips")
+        || low.contains("spine")
+        || low.contains("chest")
+        || low.contains("waist")
+        || low.contains("torso")
+        || low.contains("neck")
+        || low.contains("head")
+        || low.contains("jaw")
+        || low.contains("chin")
+        || low.contains("tail")
+        || low.contains("beak")
+}
+
+/// Anatomical X midline of `skel`: median midpoint of bilateral L/R joint pairs (thighs, shins,
+/// feet, shoulders, clavicles), falling back to trunk centerline X or mesh bounding-box center.
+/// Immune to both asymmetric posed arms AND contrapposto hip shifts!
+pub(crate) fn skeleton_midline_x(skel: &Skeleton, mesh: &Mesh) -> f32 {
+    let worlds = rest_world_matrices(skel);
+    let mut pair_mids: Vec<f32> = Vec::new();
+    for (i, j) in skel.joints.iter().enumerate() {
+        if explicit_bone_side(&j.name) != 1 {
+            continue;
+        }
+        // Prefer structural limb/girdle pairs (avoid far-flung hands/fingers that may be posed asymmetrically).
+        let low = j.name.to_ascii_lowercase();
+        let structural = low.contains("thigh")
+            || low.contains("hip")
+            || low.contains("shin")
+            || low.contains("knee")
+            || low.contains("leg")
+            || low.contains("foot")
+            || low.contains("ankle")
+            || low.contains("paw")
+            || low.contains("clavicle")
+            || low.contains("upper_arm")
+            || low.contains("upperarm")
+            || low.contains("shoulder")
+            || low.ends_with("arm");
+        if !structural {
+            continue;
+        }
+        if let Some(opp_name) = opposite_side_name(&j.name, true)
+            && let Some(oi) = find_joint(skel, &opp_name)
+        {
+            let lx = worlds[j.node as usize][3][0] as f32;
+            let rx = worlds[skel.joints[oi].node as usize][3][0] as f32;
+            pair_mids.push(0.5 * (lx + rx));
+        }
+        let _ = i;
+    }
+    if !pair_mids.is_empty() {
+        pair_mids.sort_unstable_by(f32::total_cmp);
+        return pair_mids[pair_mids.len() / 2];
+    }
+    let mut trunk_xs: Vec<f32> = Vec::new();
+    for j in &skel.joints {
+        let low = j.name.to_ascii_lowercase();
+        if explicit_bone_side(&j.name) == 0
+            && (low.contains("pelvis")
+                || low == "hips"
+                || low.ends_with(":hips")
+                || low.contains("spine")
+                || low.contains("chest")
+                || low.contains("torso")
+                || low.contains("neck"))
+        {
+            trunk_xs.push(worlds[j.node as usize][3][0] as f32);
+        }
+    }
+    if !trunk_xs.is_empty() {
+        trunk_xs.sort_unstable_by(f32::total_cmp);
+        return trunk_xs[trunk_xs.len() / 2];
+    }
+    0.5 * (mesh.bounds[0][0] + mesh.bounds[1][0])
+}
+
 /// Determine bone side (`+1` Left, `-1` Right, `0` Center) from name first, then X offset
 /// oriented by `left_x_sign` (`0.0` disables spatial side classification for asymmetric rigs like a hand).
 pub(crate) fn bone_side_from_name_and_x(name: &str, x_from_mid: f32, span_x: f32) -> i8 {
     let explicit = explicit_bone_side(name);
     if explicit != 0 {
         return explicit;
+    }
+    if is_centerline_bone_name(name) {
+        return 0;
     }
     let thresh = (span_x * 0.04).max(0.012);
     if x_from_mid > thresh {
@@ -284,6 +374,9 @@ pub(crate) fn bone_side_oriented(name: &str, x_from_mid: f32, span_x: f32, left_
     let explicit = explicit_bone_side(name);
     if explicit != 0 {
         return explicit;
+    }
+    if is_centerline_bone_name(name) {
+        return 0;
     }
     let thresh = (span_x * 0.04).max(0.012);
     let sx = x_from_mid * left_x_sign;

@@ -54,10 +54,149 @@ pub struct BendReport {
     pub poses_tested: Vec<String>,
     pub worst_stretch_ratio: f32,
     pub worst_compress_ratio: f32,
+    pub faces_over_3x: usize,
     pub worst_tear_at_m: Vec3,
     pub worst_tear_pose: String,
     pub worst_tear_bone: Option<String>,
     pub inverted_tris: usize,
+}
+
+/// Fast headless bend-stretch audit (no PNG rasterization) used by `check_rig` / `model check` /
+/// `model rig` to detect faces that stretch > 3.0x in any preset bend pose.
+#[derive(Debug, Clone, Default)]
+pub struct BendAudit {
+    pub max_stretch: f32,
+    pub faces_over_3x: usize,
+    pub worst_pose: Option<String>,
+    pub worst_at_m: Option<Vec3>,
+    pub worst_bone: Option<String>,
+}
+
+pub fn audit_bend_poses(mesh: &Mesh, preset: BendPreset) -> Option<BendAudit> {
+    let skel = mesh.skeleton.as_ref()?;
+    if skel.joints.is_empty() || mesh.triangles.is_empty() {
+        return None;
+    }
+    let kind = match preset {
+        BendPreset::Auto => infer_rig_kind(skel, mesh),
+        BendPreset::Human => RigKind::Human,
+        BendPreset::Quadruped => RigKind::Quadruped,
+        BendPreset::Bird => RigKind::Bird,
+        BendPreset::Hand => RigKind::Hand,
+    };
+    let facing = detect_bilateral_left_x_sign(skel, mesh);
+    let poses = preset_poses(skel, kind, facing);
+
+    let mut max_stretch = 1.0f32;
+    let mut worst_pose: Option<String> = None;
+    let mut worst_at_m: Option<Vec3> = None;
+    let mut worst_corner = 0usize;
+    let mut over_3x_flags = vec![false; mesh.triangles.len()];
+
+    for (label, rots) in poses.iter().take(3) {
+        let rot_refs: Vec<(&str, Turn)> = rots.iter().map(|(n, q)| (n.as_str(), *q)).collect();
+        let posed = pose_mesh(mesh, &rot_refs, None);
+        for (ti, tri) in mesh.triangles.iter().enumerate() {
+            let rp = tri.map(|i| mesh.corners[i as usize].place);
+            let pp = tri.map(|i| posed.corners[i as usize].place);
+            let mut tri_max = 1.0f32;
+            for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                let rd = sub(rp[b], rp[a]);
+                let pd = sub(pp[b], pp[a]);
+                let rlen = dot(rd, rd).sqrt();
+                let plen = dot(pd, pd).sqrt();
+                if rlen < 1e-5 {
+                    continue;
+                }
+                let stretch = plen / rlen;
+                if stretch > tri_max {
+                    tri_max = stretch;
+                }
+                if stretch > max_stretch {
+                    max_stretch = stretch;
+                    worst_pose = Some((*label).to_owned());
+                    worst_at_m = Some(scale(add(rp[a], rp[b]), 0.5));
+                    worst_corner = tri[a] as usize;
+                }
+            }
+            if tri_max > 3.0 {
+                over_3x_flags[ti] = true;
+            }
+        }
+    }
+
+    let faces_over_3x = over_3x_flags.iter().filter(|&&f| f).count();
+    let worst_bone = skel.weights.get(worst_corner).and_then(|sw| {
+        let mut best_k = 0;
+        for k in 1..4 {
+            if sw.weights[k] > sw.weights[best_k] {
+                best_k = k;
+            }
+        }
+        skel.joints
+            .get(sw.joints[best_k] as usize)
+            .map(|j| j.name.clone())
+    });
+
+    Some(BendAudit {
+        max_stretch,
+        faces_over_3x,
+        worst_pose,
+        worst_at_m,
+        worst_bone,
+    })
+}
+
+/// Returns `(max_stretch, stretched_corner_pairs)` across the preset bend poses for every edge
+/// whose stretch ratio exceeds `threshold`.
+pub(crate) fn stretched_edges_in_bends(
+    mesh: &Mesh,
+    preset: BendPreset,
+    threshold: f32,
+) -> (f32, Vec<(usize, usize, f32)>) {
+    let Some(skel) = mesh.skeleton.as_ref() else {
+        return (1.0, Vec::new());
+    };
+    if skel.joints.is_empty() || mesh.triangles.is_empty() {
+        return (1.0, Vec::new());
+    }
+    let kind = match preset {
+        BendPreset::Auto => infer_rig_kind(skel, mesh),
+        BendPreset::Human => RigKind::Human,
+        BendPreset::Quadruped => RigKind::Quadruped,
+        BendPreset::Bird => RigKind::Bird,
+        BendPreset::Hand => RigKind::Hand,
+    };
+    let facing = detect_bilateral_left_x_sign(skel, mesh);
+    let poses = preset_poses(skel, kind, facing);
+
+    let mut max_stretch = 1.0f32;
+    let mut edges: Vec<(usize, usize, f32)> = Vec::new();
+    for (_, rots) in poses.iter().take(3) {
+        let rot_refs: Vec<(&str, Turn)> = rots.iter().map(|(n, q)| (n.as_str(), *q)).collect();
+        let posed = pose_mesh(mesh, &rot_refs, None);
+        for tri in &mesh.triangles {
+            let rp = tri.map(|i| mesh.corners[i as usize].place);
+            let pp = tri.map(|i| posed.corners[i as usize].place);
+            for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                let rd = sub(rp[b], rp[a]);
+                let pd = sub(pp[b], pp[a]);
+                let rlen = dot(rd, rd).sqrt();
+                let plen = dot(pd, pd).sqrt();
+                if rlen < 1e-5 {
+                    continue;
+                }
+                let stretch = plen / rlen;
+                if stretch > max_stretch {
+                    max_stretch = stretch;
+                }
+                if stretch > threshold {
+                    edges.push((tri[a] as usize, tri[b] as usize, stretch));
+                }
+            }
+        }
+    }
+    (max_stretch, edges)
 }
 
 fn find_bone_any(skel: &Skeleton, candidates: &[&str]) -> Option<String> {
@@ -356,6 +495,7 @@ fn eval_posed_skeleton_world_positions(
 struct TearStats {
     max_stretch: f32,
     max_compress: f32,
+    over_3x_tris: Vec<usize>,
     worst_corner: usize,
     worst_pos: Vec3,
     inverted_tris: usize,
@@ -364,11 +504,12 @@ struct TearStats {
 fn measure_mesh_tear(rest: &Mesh, posed: &Mesh) -> TearStats {
     let mut max_stretch = 1.0f32;
     let mut max_compress = 1.0f32;
+    let mut over_3x_tris = Vec::new();
     let mut worst_corner = 0usize;
     let mut worst_pos = posed.middle();
     let mut inverted_tris = 0usize;
 
-    for tri in &rest.triangles {
+    for (ti, tri) in rest.triangles.iter().enumerate() {
         let rp = tri.map(|i| rest.corners[i as usize].place);
         let pp = tri.map(|i| posed.corners[i as usize].place);
         let rn = rendom_core::math::cross(sub(rp[1], rp[0]), sub(rp[2], rp[0]));
@@ -378,6 +519,7 @@ fn measure_mesh_tear(rest: &Mesh, posed: &Mesh) -> TearStats {
         if r_area2 > 1e-12 && p_area2 < r_area2 * 0.02 {
             inverted_tris += 1;
         }
+        let mut tri_over_3 = false;
         for (a, b) in [(0, 1), (1, 2), (2, 0)] {
             let rd = sub(rp[b], rp[a]);
             let pd = sub(pp[b], pp[a]);
@@ -388,6 +530,9 @@ fn measure_mesh_tear(rest: &Mesh, posed: &Mesh) -> TearStats {
             }
             let stretch = plen / rlen;
             let compress = if plen > 1e-6 { rlen / plen } else { 10.0 };
+            if stretch > 3.0 {
+                tri_over_3 = true;
+            }
             if stretch > max_stretch {
                 max_stretch = stretch;
                 worst_corner = tri[a] as usize;
@@ -397,11 +542,15 @@ fn measure_mesh_tear(rest: &Mesh, posed: &Mesh) -> TearStats {
                 max_compress = compress;
             }
         }
+        if tri_over_3 {
+            over_3x_tris.push(ti);
+        }
     }
 
     TearStats {
         max_stretch,
         max_compress,
+        over_3x_tris,
         worst_corner,
         worst_pos,
         inverted_tris,
@@ -526,6 +675,7 @@ pub fn render_bend_sheet(
     let mut worst_posed_mesh = mesh.clone();
     let mut worst_axes = q34_axes;
     let mut total_inverted = 0usize;
+    let mut over_3x_flags = vec![false; mesh.triangles.len()];
     let mut poses_tested = Vec::new();
 
     for (idx, (label, rots)) in poses.iter().take(3).enumerate() {
@@ -533,6 +683,9 @@ pub fn render_bend_sheet(
         let posed = pose_mesh(mesh, &rot_refs, None);
         let stats = measure_mesh_tear(mesh, &posed);
         total_inverted += stats.inverted_tris;
+        for ti in stats.over_3x_tris {
+            over_3x_flags[ti] = true;
+        }
         poses_tested.push((*label).to_owned());
 
         let (ox, oy, axes) = panel_slots[idx];
@@ -594,11 +747,13 @@ pub fn render_bend_sheet(
 
     save(out_path, &png([w, h], bytemuck::cast_slice(&canvas))?)?;
 
+    let faces_over_3x = over_3x_flags.iter().filter(|&&f| f).count();
     Ok(BendReport {
         preset: kind.as_str().to_owned(),
         poses_tested,
         worst_stretch_ratio: worst_stretch,
         worst_compress_ratio: worst_compress,
+        faces_over_3x,
         worst_tear_at_m: worst_pos,
         worst_tear_pose: worst_pose_name,
         worst_tear_bone,

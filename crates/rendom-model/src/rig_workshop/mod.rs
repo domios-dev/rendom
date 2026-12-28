@@ -3,12 +3,14 @@
 
 pub mod bend;
 pub mod bind;
+pub mod cloth_fix;
 pub mod joints;
 pub mod templates;
 pub mod weights;
 
-pub use bend::{BendPreset, BendReport, PoseOverride, render_bend_sheet};
+pub use bend::{BendAudit, BendPreset, BendReport, PoseOverride, audit_bend_poses, render_bend_sheet};
 pub use bind::bind_skeleton_geodesic;
+pub use cloth_fix::{ClothSelection, WeightsClothReport, weights_cloth};
 pub use joints::{
     JointDeleteReport, JointInfo, JointMirrorReport, JointMoveReport, JointRenameReport,
     JointsShowReport, joints_delete, joints_mirror, joints_move, joints_rename, joints_show,
@@ -17,9 +19,9 @@ pub use templates::{
     RigKind, auto_fit_body_spec, auto_fit_skeleton, skeleton_from_body_spec, template_for_kind,
 };
 pub use weights::{
-    AssignSelection, OutsideJoint, RigCheck, SmoothRegion, WeightsEditReport,
+    AssignSelection, OutsideJoint, RigCheck, SmoothRegion, WeightsEditReport, WeightsSkinReport,
     WeightsTransferReport, check_rig, render_weights_heatmap, weights_assign, weights_limit,
-    weights_mirror, weights_smooth, weights_transfer,
+    weights_mirror, weights_skin, weights_smooth, weights_transfer,
 };
 
 use crate::body::read_body_spec;
@@ -55,12 +57,15 @@ impl Default for RigOptions {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RigReport {
+    pub accepted: bool,
     pub skeleton_source: String,
     pub kind: Option<String>,
     pub auto_fitted: bool,
     pub renamed_joints: usize,
     pub seconds: f64,
     pub check: RigCheck,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub faults: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bend: Option<BendReport>,
     pub todo: Vec<String>,
@@ -192,15 +197,20 @@ pub fn rig_mesh(
         ));
     };
 
+    // Canonicalize names BEFORE geodesic binding so anatomical midline & side guards see clean names.
+    let mut renamed_joints = 0usize;
+    let skel = if opts.canonical_rename {
+        let mut tmp = out.clone();
+        tmp.skeleton = Some(skel);
+        let rep = joints_rename(&mut tmp, &[], true, opts.kind)?;
+        renamed_joints = rep.renamed;
+        tmp.skeleton.unwrap()
+    } else {
+        skel
+    };
+
     // Bind mesh to skeleton with surface-geodesic Laplacian skinning (replaces any bad/rigid/NaN weights).
     bind_skeleton_geodesic(&mut out, &skel, opts.smooth_passes);
-
-    // Canonicalize names (Mixamo, body.json, or nameless UniRig `bone_*` chains).
-    let mut renamed_joints = 0usize;
-    if opts.canonical_rename {
-        let rep = joints_rename(&mut out, &[], true, opts.kind)?;
-        renamed_joints = rep.renamed;
-    }
 
     let check = check_rig(&out).ok_or_else(|| {
         Error::new(
@@ -225,48 +235,21 @@ pub fn rig_mesh(
         None => None,
     };
 
-    // Actionable "what is left to do" list.
-    let mut todo = Vec::new();
-    if check.unweighted_corners > 0 || check.bad_weight_sum_corners > 0 {
-        todo.push(format!(
-            "Fix {} unweighted / {} bad-sum corners with `rendom model weights limit OUT.glb --out OUT.glb`.",
-            check.unweighted_corners, check.bad_weight_sum_corners
-        ));
-    }
-    if !check.joints_outside_body.is_empty() {
-        let first = &check.joints_outside_body[0];
-        todo.push(format!(
-            "{} joint(s) lie outside the body (e.g. `{}`); pull inside with `rendom model joints move OUT.glb {} --by DX,DY,DZ --out OUT.glb`.",
-            check.joints_outside_body.len(),
-            first.name,
-            first.name
-        ));
-    }
-    if !check.nameless_chains.is_empty() {
-        todo.push(format!(
-            "{} unnamed joint(s) remain; rename with `rendom model joints rename OUT.glb --map OLD=NEW --out OUT.glb`.",
-            check.nameless_chains.len()
-        ));
-    }
-    if check.left_right_bleed_corners > 0 {
-        todo.push(format!(
-            "{} corner(s) bleed across the L/R midline; clean with `rendom model weights mirror OUT.glb --from L --out OUT.glb`.",
-            check.left_right_bleed_corners
-        ));
-    }
-    if check.far_assigned_corners > 0
-        && let (Some(bone), Some(b)) = (&check.worst_far_bone, check.worst_far_box)
-    {
-        todo.push(format!(
-            "{} far-assigned corner(s) pulled by `{bone}`; reassign with `rendom model weights assign OUT.glb --bone TARGET --from-bone {bone} --box {:.3},{:.3},{:.3},{:.3},{:.3},{:.3} --out OUT.glb`.",
-            check.far_assigned_corners, b[0], b[1], b[2], b[3], b[4], b[5]
-        ));
+    // Actionable faults & "what is left to do" list (`accepted` is refused while any fault stands).
+    let (faults, mut todo) = check.fault_messages_and_cures("OUT.glb");
+    let accepted = !check.has_faults();
+    if check.hanging_cloth_detected {
+        todo.push(
+            "Hanging coat/skirt detected: for film motion, simulate this cloth with `rendom scene cloth` (see `rendom guide wind`) instead of rigid leg skinning."
+                .into(),
+        );
     }
     if let Some(ref br) = bend
         && br.worst_stretch_ratio > 2.2
+        && br.worst_stretch_ratio <= 3.0
     {
         todo.push(format!(
-            "Bend sheet shows {:.2}x stretch near `{}` during {}; inspect sheet and smooth or reassign weights there.",
+            "Bend sheet shows {:.2}x stretch near `{}` during {}; inspect sheet and smooth or reassign weights if needed.",
             br.worst_stretch_ratio,
             br.worst_tear_bone.as_deref().unwrap_or("joint"),
             br.worst_tear_pose
@@ -279,12 +262,14 @@ pub fn rig_mesh(
     Ok((
         out,
         RigReport {
+            accepted,
             skeleton_source: source_label,
             kind: opts.kind.map(|k| k.as_str().to_owned()),
             auto_fitted,
             renamed_joints,
             seconds: t0.elapsed().as_secs_f64(),
             check,
+            faults,
             bend,
             todo,
         },

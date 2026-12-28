@@ -9,11 +9,13 @@ use super::words::Words;
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_core::math::Vec3;
 use rendom_core::{Envelope, Error, Failure};
+use rendom_mesh::SkinMode;
 use rendom_model::{
-    AssignSelection, BendPreset, PoseOverride, RigKind, RigOptions, SmoothRegion, check_rig,
-    joints_delete, joints_mirror, joints_move, joints_rename, joints_show, read_any,
-    render_bend_sheet, render_weights_heatmap, rig_mesh, weights_assign, weights_limit,
-    weights_mirror, weights_smooth, weights_transfer, write_skinned_glb,
+    AssignSelection, BendPreset, ClothSelection, PoseOverride, RigKind, RigOptions, SmoothRegion,
+    check_rig, joints_delete, joints_mirror, joints_move, joints_rename, joints_show, read_any,
+    render_bend_sheet, render_weights_heatmap, rig_mesh, weights_assign, weights_cloth,
+    weights_limit, weights_mirror, weights_skin, weights_smooth, weights_transfer,
+    write_skinned_glb,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -576,6 +578,76 @@ pub const COMMANDS: &[Command] = &[
         needs_gpu: false,
         run: Action::Json(run_bend),
     },
+    Command {
+        path: &["model", "weights", "skin"],
+        topic: "rig",
+        summary: "Switch a rigged model between linear-blend (`linear`) and dual-quaternion (`dual`) skinning.",
+        usage: "rendom model weights skin IN.glb linear|dual --out OUT.glb",
+        args: &[
+            IN_ARG,
+            Arg {
+                name: "<mode>",
+                value: "",
+                required: true,
+                unit: "linear|dual",
+                default: "none (required)",
+                about: "Skinning formula stored in the model file (`linear` stays bit-for-bit LBS; `dual` uses rigid dual quaternions).",
+            },
+            OUT_GLB,
+        ],
+        example: Example {
+            command: "rendom model weights skin actor.glb dual --out dual.glb",
+            needs_gpu: false,
+            expect: "previous and new skinning mode written to the model file",
+        },
+        errors: ERRORS,
+        next: "rendom model bend dual.glb --out bend.png",
+        needs_gpu: false,
+        run: Action::Json(run_weights_skin),
+    },
+    Command {
+        path: &["model", "weights", "cloth"],
+        topic: "rig",
+        summary: "Weight hanging cloth strictly to hips, spine, chest, and thighs (never arms/hands), cutting welded arm-to-coat seams if present.",
+        usage: "rendom model weights cloth IN.glb [--part NAME] [--box X0,Y0,Z0,X1,Y1,Z1] [--passes N] --out OUT.glb",
+        args: &[
+            IN_ARG,
+            Arg {
+                name: "--part",
+                value: "NAME",
+                required: false,
+                unit: "part name",
+                default: "auto-detected hanging cloth",
+                about: "Restrict cloth weighting to one named part or material.",
+            },
+            Arg {
+                name: "--box",
+                value: "X0,Y0,Z0,X1,Y1,Z1",
+                required: false,
+                unit: "metres",
+                default: "auto-detected hanging cloth",
+                about: "Restrict cloth weighting to vertices inside this 3D box.",
+            },
+            Arg {
+                name: "--passes",
+                value: "N",
+                required: false,
+                unit: "iterations",
+                default: "8",
+                about: "Edge-only geodesic smoothing passes across the cloth surface.",
+            },
+            OUT_GLB,
+        ],
+        example: Example {
+            command: "rendom model weights cloth actor.glb --out clean.glb",
+            needs_gpu: false,
+            expect: "weld-cut summary if arm touched coat, zero arm-cloth bleed, bend stretch under 3x, and film cloth-sim note",
+        },
+        errors: ERRORS,
+        next: "rendom model bend clean.glb --out bend.png",
+        needs_gpu: false,
+        run: Action::Json(run_weights_cloth),
+    },
 ];
 
 fn run(index: usize, rest: &[String], repeat: &[&str], answer: impl FnOnce(&Words) -> Answer) -> Envelope {
@@ -1024,5 +1096,58 @@ fn run_bend(rest: &[String]) -> Envelope {
             json!({"file": shown(out_path), "bend": report}),
             vec![format!("rendom model check {input:?}")],
         ))
+    })
+}
+
+fn run_weights_skin(rest: &[String]) -> Envelope {
+    run(13, rest, &[], |words| {
+        let [input, mode_str] = words.exactly("an input GLB and a mode (linear or dual)")?;
+        let mode = SkinMode::parse(mode_str).ok_or_else(|| {
+            words.wrong(format!(
+                "unknown skin mode {mode_str:?}; choose `linear` or `dual`"
+            ))
+        })?;
+        let out_path = Path::new(
+            words
+                .get("--out")
+                .ok_or_else(|| words.wrong("give an output path with --out OUT.glb"))?,
+        );
+        let mut mesh = read_any(Path::new(input))?;
+        let report = weights_skin(&mut mesh, mode)?;
+        write_skinned_glb(out_path, &mesh)?;
+        Ok((
+            json!({"file": shown(out_path), "skin": report}),
+            vec![format!("rendom model check {:?}", shown(out_path))],
+        ))
+    })
+}
+
+fn run_weights_cloth(rest: &[String]) -> Envelope {
+    run(14, rest, &[], |words| {
+        let [input] = words.exactly("one rigged GLB")?;
+        let out_path = Path::new(
+            words
+                .get("--out")
+                .ok_or_else(|| words.wrong("give an output path with --out OUT.glb"))?,
+        );
+        let part_name = words.get("--part").map(str::to_owned);
+        let box_aabb = words
+            .get("--box")
+            .map(|s| parse_box6(words, "--box", s))
+            .transpose()?;
+        let passes = words.number::<u32>("--passes")?.unwrap_or(8);
+        let mut mesh = read_any(Path::new(input))?;
+        let report = weights_cloth(
+            &mut mesh,
+            ClothSelection {
+                part_name,
+                box_aabb,
+            },
+            passes,
+        )?;
+        write_skinned_glb(out_path, &mesh)?;
+        let mut next = report.todo.clone();
+        next.push(format!("rendom model bend {:?} --out bend.png", shown(out_path)));
+        Ok((json!({"file": shown(out_path), "cloth": report}), next))
     })
 }

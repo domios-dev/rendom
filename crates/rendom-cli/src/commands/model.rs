@@ -910,45 +910,29 @@ fn run_check(rest: &[String]) -> Envelope {
             next.push("Inspect the model in a scene under the intended lighting.".into());
         }
         let mut data = json!(report);
-        if let Some(rig) = rendom_model::check_rig(&model) {
-            if rig.unweighted_corners > 0 || rig.bad_weight_sum_corners > 0 {
-                next.push(format!(
-                    "Fix {} unweighted / {} bad-sum corners: rendom model weights limit {input:?} --out fixed.glb",
-                    rig.unweighted_corners, rig.bad_weight_sum_corners
-                ));
-            }
-            if !rig.joints_outside_body.is_empty() {
-                next.push(format!(
-                    "{} joint(s) lie outside the body ({}); pull inside with `rendom model joints move`.",
-                    rig.joints_outside_body.len(),
-                    rig.joints_outside_body[0].name
-                ));
-            }
-            if !rig.nameless_chains.is_empty() {
-                next.push(format!(
-                    "{} unnamed bone(s) block retargeting: rendom model joints rename {input:?} --canonical --out named.glb",
-                    rig.nameless_chains.len()
-                ));
-            }
-            if rig.left_right_bleed_corners > 0 {
-                next.push(format!(
-                    "{} corner(s) bleed across the L/R midline: rendom model weights mirror {input:?} --from L --out clean.glb",
-                    rig.left_right_bleed_corners
-                ));
-            }
-            if rig.far_assigned_corners > 0
-                && let (Some(bone), Some(b)) = (&rig.worst_far_bone, rig.worst_far_box)
-            {
-                next.push(format!(
-                    "{} far-assigned corner(s) pulled by `{bone}`: rendom model weights assign {input:?} --bone TARGET --from-bone {bone} --box {:.3},{:.3},{:.3},{:.3},{:.3},{:.3} --out clean.glb",
-                    rig.far_assigned_corners, b[0], b[1], b[2], b[3], b[4], b[5]
-                ));
+        let rig_audit = rendom_model::check_rig(&model);
+        if let Some(ref rig) = rig_audit {
+            let (_, rig_cures) = rig.fault_messages_and_cures(input);
+            next.extend(rig_cures);
+            if rig.hanging_cloth_detected {
+                next.push(
+                    "Hanging coat/skirt detected: for film motion, simulate this cloth with `rendom scene cloth` (see `rendom guide wind`) instead of rigid leg skinning."
+                        .into(),
+                );
             }
             data["skeleton"] = json!(rig);
         }
         let picture = words.get("--quality-picture").map(Path::new);
         let quality = rendom_model::triangle_quality(&model, picture)?;
-        let verdict = rendom_model::judge_model(&model, &report, &quality, words.has("--sharp"));
+        let mut verdict = rendom_model::judge_model(&model, &report, &quality, words.has("--sharp"));
+        if let Some(ref rig) = rig_audit
+            && rig.has_faults()
+        {
+            verdict.accepted = false;
+            let (rig_reasons, rig_cures) = rig.fault_messages_and_cures(input);
+            verdict.reasons.extend(rig_reasons);
+            verdict.cures.extend(rig_cures);
+        }
         data["triangle_quality"] = json!(quality);
         data["verdict"] = json!({
             "accepted": verdict.accepted,

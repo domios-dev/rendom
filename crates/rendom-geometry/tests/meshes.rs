@@ -647,7 +647,15 @@ fn two_bone_skinned_mesh() -> Mesh {
             values: Track::Rotation(vec![[0.0, 0.0, 0.0, 1.0], [s45, 0.0, 0.0, c45], [s90, 0.0, 0.0, c90]]),
         }],
     };
-    mesh.skeleton = Some(Skeleton { nodes, joints, rest_places, rest_normals, weights, clips: vec![clip] });
+    mesh.skeleton = Some(Skeleton {
+        nodes,
+        joints,
+        rest_places,
+        rest_normals,
+        weights,
+        clips: vec![clip],
+        skin_mode: rendom_mesh::SkinMode::Linear,
+    });
     mesh
 }
 
@@ -703,8 +711,41 @@ fn skinned_mesh_on_card_agrees_with_plain_version_at_20_moments() {
             worst_err = worst_err.max(err);
         }
     }
-    println!("GPU vs CPU skinning worst corner error across 20 moments: {:.6} m ({:.4} mm)", worst_err, worst_err * 1000.0);
-    assert!(worst_err < 2.5e-4, "worst error {worst_err} m exceeds 0.25 mm");
+    println!("GPU vs CPU skinning worst corner error across 20 moments (Linear): {:.6} m ({:.4} mm)", worst_err, worst_err * 1000.0);
+    assert!(worst_err < 2.5e-4, "worst linear error {worst_err} m exceeds 0.25 mm");
+
+    // Also verify Dual-Quaternion mode agrees with CPU `Skeleton::skin_dqs` on the card!
+    {
+        let mut mesh_dual = mesh.clone();
+        mesh_dual.skeleton.as_mut().unwrap().skin_mode = rendom_mesh::SkinMode::Dual;
+        let skel_dual = mesh_dual.skeleton.as_ref().unwrap();
+        let world_d = World { pieces: vec![of_mesh(&rest, &mesh_dual)], ..World::default() };
+        let mut geo_d = Geometry::new(&GPU, &mut kernels, &world_d).unwrap();
+        let bones = skel_dual.bones_at(0, 1.0, false);
+        let cpu_d = skel_dual.skin(&bones);
+        let mut g = Graph::new("skin_dual_check");
+        let mut frame = geo_d.frame(&mut g, &[0]).unwrap();
+        let places = g.temp_buffer("places", PIECE_BYTES);
+        g.upload(places, &now);
+        frame.skin_bones(&mut g, &bones).unwrap();
+        let moment = Moment { tick: Tick(48_000), frame: 0, field: [[0.0; 3]; 2], pixel: 1e-3, values: None, lean: None };
+        frame.sample(&mut g, Some(places), moment).unwrap();
+        let corners_buf = frame.skinned_corners_buffer(0).expect("actor 0 dual corners");
+        let corners_id = g.buffer(&corners_buf);
+        let read_corners = g.read_back(corners_id);
+        frame.end(&mut g);
+        let done = runner.run(g).unwrap();
+        geo_d.finish(&done, frame).unwrap();
+        let gpu_norm = done.values::<Vec3>(read_corners).unwrap();
+        let mut dual_err = 0.0f32;
+        for (u, want) in gpu_norm.iter().zip(&cpu_d.places) {
+            let got: Vec3 = std::array::from_fn(|i| middle[i] + 0.5 * u[i] * size[i]);
+            let d = sub(got, *want);
+            dual_err = dual_err.max(dot(d, d).sqrt());
+        }
+        println!("GPU vs CPU skinning worst corner error (Dual, 90deg): {:.6} m ({:.4} mm)", dual_err, dual_err * 1000.0);
+        assert!(dual_err < 2.5e-4, "worst dual error {dual_err} m exceeds 0.25 mm");
+    }
 
     // 5 actors sharing one model in 5 distinct poses
     let mut pieces_vec = Vec::new();
@@ -803,7 +844,8 @@ fn bench_skinning_10_figures_lbs_vs_dqs() {
         first_rest: u32,
         first_out: u32,
         first_bone: u32,
-        _pad: [u32; 2],
+        skin_mode: u32,
+        _pad: u32,
     }
 
     #[repr(C)]
@@ -883,20 +925,23 @@ fn bench_skinning_10_figures_lbs_vs_dqs() {
             },
         ],
     };
-    mesh.skeleton = Some(Skeleton { nodes, joints, rest_places: rest_places.clone(), rest_normals: rest_normals.clone(), weights: weights.clone(), clips: vec![clip] });
+    mesh.skeleton = Some(Skeleton {
+        nodes,
+        joints,
+        rest_places: rest_places.clone(),
+        rest_normals: rest_normals.clone(),
+        weights: weights.clone(),
+        clips: vec![clip],
+        skin_mode: rendom_mesh::SkinMode::Dual,
+    });
     let skel = mesh.skeleton.as_ref().unwrap();
 
-    // 2. Compile BOTH LBS (`SKIN_DQS=0`) and DQS (`SKIN_DQS=1`) kernels from `skin.slang`.
+    // 2. Compile the production `skin.slang` kernel once and switch runtime `skin_mode` (`0` = LBS, `1` = DQS).
     let slang_dir = format!("{}/slang", env!("CARGO_MANIFEST_DIR"));
-    let src_lbs = rendom_shader::ShaderSource::file(format!("{slang_dir}/skin.slang"))
-        .include_dir(rendom_core::SLANG_FOLDER)
-        .define("SKIN_DQS", 0);
-    let src_dqs = rendom_shader::ShaderSource::file(format!("{slang_dir}/skin.slang"))
-        .include_dir(rendom_core::SLANG_FOLDER)
-        .define("SKIN_DQS", 1);
+    let src_skin = rendom_shader::ShaderSource::file(format!("{slang_dir}/skin.slang"))
+        .include_dir(rendom_core::SLANG_FOLDER);
     let mut kernels = Kernels::new(&GPU, Compiler::new());
-    let k_lbs = kernels.kernel(&src_lbs).unwrap();
-    let k_dqs = kernels.kernel(&src_dqs).unwrap();
+    let k_skin = kernels.kernel(&src_skin).unwrap();
 
     // 3. Upload shared bind buffers + 10 actors' bone matrices & output buffers.
     const FIGURES: usize = 10;
@@ -941,9 +986,10 @@ fn bench_skinning_10_figures_lbs_vs_dqs() {
             first_rest: 0,
             first_out: (9 * corners_per_fig) as u32,
             first_bone: (9 * 4) as u32,
-            _pad: [0; 2],
+            skin_mode: 1,
+            _pad: 0,
         };
-        g.pass("skin_dqs_check", &k_dqs)
+        g.pass("skin_dqs_check", &k_skin)
             .constants("params", &params)
             .read("rest_places", bp)
             .read("rest_normals", bn)
@@ -968,7 +1014,7 @@ fn bench_skinning_10_figures_lbs_vs_dqs() {
     }
 
     // 5. Alternating benchmark: 10 warm-up rounds, then 30 measured pairs (LBS, DQS).
-    let run_10 = |runner: &mut Runner, kernel: &rendom_gpu::Kernel, label: &str| -> (f64, f64) {
+    let run_10 = |runner: &mut Runner, mode: u32, label: &str| -> (f64, f64) {
         let t0 = std::time::Instant::now();
         let mut g = Graph::new(label);
         let bp = g.buffer(&b_rest_p);
@@ -986,9 +1032,10 @@ fn bench_skinning_10_figures_lbs_vs_dqs() {
                 first_rest: 0,
                 first_out: (f * corners_per_fig) as u32,
                 first_bone: (f * 4) as u32,
-                _pad: [0; 2],
+                skin_mode: mode,
+                _pad: 0,
             };
-            g.pass("skin", kernel)
+            g.pass("skin", &k_skin)
                 .constants("params", &params)
                 .read("rest_places", bp)
                 .read("rest_normals", bn)
@@ -1006,8 +1053,8 @@ fn bench_skinning_10_figures_lbs_vs_dqs() {
     };
 
     for _ in 0..10 {
-        let _ = run_10(&mut runner, &k_lbs, "warmup_lbs");
-        let _ = run_10(&mut runner, &k_dqs, "warmup_dqs");
+        let _ = run_10(&mut runner, 0, "warmup_lbs");
+        let _ = run_10(&mut runner, 1, "warmup_dqs");
     }
 
     let mut lbs_gpu = Vec::new();
@@ -1016,13 +1063,13 @@ fn bench_skinning_10_figures_lbs_vs_dqs() {
     let mut dqs_wall = Vec::new();
     for r in 0..30 {
         if r % 2 == 0 {
-            let (g1, w1) = run_10(&mut runner, &k_lbs, "lbs");
-            let (g2, w2) = run_10(&mut runner, &k_dqs, "dqs");
+            let (g1, w1) = run_10(&mut runner, 0, "lbs");
+            let (g2, w2) = run_10(&mut runner, 1, "dqs");
             lbs_gpu.push(g1); lbs_wall.push(w1);
             dqs_gpu.push(g2); dqs_wall.push(w2);
         } else {
-            let (g2, w2) = run_10(&mut runner, &k_dqs, "dqs");
-            let (g1, w1) = run_10(&mut runner, &k_lbs, "lbs");
+            let (g2, w2) = run_10(&mut runner, 1, "dqs");
+            let (g1, w1) = run_10(&mut runner, 0, "lbs");
             dqs_gpu.push(g2); dqs_wall.push(w2);
             lbs_gpu.push(g1); lbs_wall.push(w1);
         }

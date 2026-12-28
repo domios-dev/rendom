@@ -1,10 +1,7 @@
 // Skinning of one skinned mesh instance on the card.
-// Supports both linear-blend skinning (`SKIN_DQS == 0`) and rigid dual-quaternion skinning
-// with automatic affine LBS fallback (`SKIN_DQS == 1`).
-
-#ifndef SKIN_DQS
-#define SKIN_DQS 1
-#endif
+// Matches `rendom_mesh::Skeleton::skin` on CPU:
+// - `params.skin_mode == 0u`: exact 4-bone affine LBS + cofactor normals (default for existing files).
+// - `params.skin_mode != 0u`: rigid dual-quaternion skinning (Kavan et al.) with automatic LBS fallback.
 
 struct BoneMatrix
 {
@@ -27,7 +24,8 @@ struct SkinParams
     uint first_rest;   // start of this mesh's bind-pose data in shared rest buffers
     uint first_out;    // start of this actor's posed slice in mesh_corners / mesh_normals
     uint first_bone;   // start of this actor's bones in `bones`
-    uint2 _pad;
+    uint skin_mode;    // 0 = Linear (LBS), 1 = Dual (DQS with rigid fallback)
+    uint _pad;
 };
 [[vk::push_constant]] ConstantBuffer<SkinParams> params;
 
@@ -49,7 +47,6 @@ uint foldNormal(float3 n)
     return (uint(q.x) & 0xffffu) | ((uint(q.y) & 0xffffu) << 16);
 }
 
-#if SKIN_DQS
 bool boneToDualQuat(BoneMatrix b, out float4 qr, out float4 qd)
 {
     float3 c0 = float3(b.r0.x, b.r1.x, b.r2.x);
@@ -94,7 +91,6 @@ bool boneToDualQuat(BoneMatrix b, out float4 qr, out float4 qd)
     );
     return true;
 }
-#endif
 
 [shader("compute")] [numthreads(256, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -113,49 +109,50 @@ void main(uint3 id : SV_DispatchThreadID)
         uint j[4] = { sw.joints.x, sw.joints.y, sw.joints.z, sw.joints.w };
         float w[4] = { sw.weights.x, sw.weights.y, sw.weights.z, sw.weights.w };
         bool did_dqs = false;
-#if SKIN_DQS
-        bool all_rigid = true;
-        bool has_first = false;
-        float4 q0 = float4(0.0, 0.0, 0.0, 1.0);
-        float4 br = float4(0.0);
-        float4 bd = float4(0.0);
-        [unroll]
-        for (uint k = 0; k < 4; k++)
+        if (params.skin_mode != 0u)
         {
-            if (w[k] != 0.0)
+            bool all_rigid = true;
+            bool has_first = false;
+            float4 q0 = float4(0.0, 0.0, 0.0, 1.0);
+            float4 br = float4(0.0);
+            float4 bd = float4(0.0);
+            [unroll]
+            for (uint k = 0; k < 4; k++)
             {
-                float4 qr, qd;
-                if (!boneToDualQuat(bones[params.first_bone + j[k]], qr, qd))
+                if (w[k] != 0.0)
                 {
-                    all_rigid = false;
+                    float4 qr, qd;
+                    if (!boneToDualQuat(bones[params.first_bone + j[k]], qr, qd))
+                    {
+                        all_rigid = false;
+                    }
+                    else
+                    {
+                        if (!has_first) { q0 = qr; has_first = true; }
+                        float sgn = dot(q0, qr) < 0.0 ? -w[k] : w[k];
+                        br += qr * sgn;
+                        bd += qd * sgn;
+                    }
                 }
-                else
+            }
+            if (all_rigid)
+            {
+                float len2 = dot(br, br);
+                if (len2 > 1e-20 && isfinite(len2))
                 {
-                    if (!has_first) { q0 = qr; has_first = true; }
-                    float sgn = dot(q0, qr) < 0.0 ? -w[k] : w[k];
-                    br += qr * sgn;
-                    bd += qd * sgn;
+                    float inv = rsqrt(len2);
+                    float4 r = br * inv;
+                    float4 d = bd * inv;
+                    d -= dot(r, d) * r;
+                    float3 t = 2.0 * (d.xyz * r.w - r.xyz * d.w + cross(r.xyz, d.xyz));
+                    place = p + 2.0 * cross(r.xyz, cross(r.xyz, p) + r.w * p) + t;
+                    float3 raw_n = rn + 2.0 * cross(r.xyz, cross(r.xyz, rn) + r.w * rn);
+                    float nlen2 = dot(raw_n, raw_n);
+                    normal = (nlen2 > 1e-20 && isfinite(nlen2)) ? raw_n * rsqrt(nlen2) : rn;
+                    did_dqs = true;
                 }
             }
         }
-        if (all_rigid)
-        {
-            float len2 = dot(br, br);
-            if (len2 > 1e-20 && isfinite(len2))
-            {
-                float inv = rsqrt(len2);
-                float4 r = br * inv;
-                float4 d = bd * inv;
-                d -= dot(r, d) * r;
-                float3 t = 2.0 * (d.xyz * r.w - r.xyz * d.w + cross(r.xyz, d.xyz));
-                place = p + 2.0 * cross(r.xyz, cross(r.xyz, p) + r.w * p) + t;
-                float3 raw_n = rn + 2.0 * cross(r.xyz, cross(r.xyz, rn) + r.w * rn);
-                float nlen2 = dot(raw_n, raw_n);
-                normal = (nlen2 > 1e-20 && isfinite(nlen2)) ? raw_n * rsqrt(nlen2) : rn;
-                did_dqs = true;
-            }
-        }
-#endif
         if (!did_dqs)
         {
             float4 r0 = float4(0.0), r1 = float4(0.0), r2 = float4(0.0);

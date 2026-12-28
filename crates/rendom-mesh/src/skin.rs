@@ -94,6 +94,34 @@ pub struct Clip {
     pub channels: Vec<Channel>,
 }
 
+/// Skinning blend formula stored on a skeleton.
+///
+/// Files that do not declare a skin mode default to [`SkinMode::Linear`] so existing scenes
+/// stay bit-for-bit unchanged on CPU and GPU. Newly rigged files opt into [`SkinMode::Dual`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SkinMode {
+    #[default]
+    Linear,
+    Dual,
+}
+
+impl SkinMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Linear => "linear",
+            Self::Dual => "dual",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "linear" | "lbs" => Some(Self::Linear),
+            "dual" | "dqs" | "dual_quaternion" => Some(Self::Dual),
+            _ => None,
+        }
+    }
+}
+
 /// A skeleton kept after reading a glTF file, ready for plain (CPU) or card (GPU) skinning.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Skeleton {
@@ -109,6 +137,8 @@ pub struct Skeleton {
     pub weights: Vec<SkinWeight>,
     /// Animation clips targeting nodes of this skeleton.
     pub clips: Vec<Clip>,
+    /// Skinning blend formula (`Linear` by default for files without a `rendom.skin` marker).
+    pub skin_mode: SkinMode,
 }
 
 /// Corner places and unit normals after skinning.
@@ -644,11 +674,14 @@ impl Skeleton {
 
     /// Plain (CPU) skinning of all corners by `bones`.
     ///
-    /// Matches the GPU skinning pass (`skin.slang`): rigid dual-quaternion skinning (Kavan et al.)
-    /// preserving volume at sharp bends, with automatic affine LBS + cofactor fallback on non-rigid
-    /// (scaled or reflected) bones.
+    /// Matches the GPU skinning pass (`skin.slang`), dispatching on [`Skeleton::skin_mode`]:
+    /// [`SkinMode::Linear`] uses 4-bone affine LBS + cofactor normals (exact match for existing
+    /// files); [`SkinMode::Dual`] uses rigid dual-quaternion skinning with affine LBS fallback.
     pub fn skin(&self, bones: &[BoneMatrix]) -> Skinned {
-        self.skin_dqs(bones)
+        match self.skin_mode {
+            SkinMode::Linear => self.skin_lbs(bones),
+            SkinMode::Dual => self.skin_dqs(bones),
+        }
     }
 
     /// Finds a clip by exact name (case-sensitive, then case-insensitive fallback).

@@ -5,7 +5,9 @@
 //! Because distances travel *along the surface*, flaring coats never bleed onto forearms and inner
 //! thighs/fingers never bleed across air gaps.
 
-use super::joints::{bone_side_oriented, detect_bilateral_left_x_sign, rest_world_matrices};
+use super::joints::{
+    bone_side_oriented, detect_bilateral_left_x_sign, rest_world_matrices, skeleton_midline_x,
+};
 use rayon::prelude::*;
 use rendom_core::math::{Vec3, add, dot, scale, sub};
 use rendom_mesh::{Mesh, Skeleton, SkinWeight};
@@ -168,7 +170,7 @@ pub(crate) fn build_bone_segments(skel: &Skeleton, mesh: &Mesh) -> Vec<BoneSeg> 
     let n_joints = skel.joints.len();
     let span = mesh.size();
     let max_span = span[0].max(span[1]).max(span[2]).max(1e-4);
-    let mid_x = 0.5 * (mesh.bounds[0][0] + mesh.bounds[1][0]);
+    let mid_x = skeleton_midline_x(skel, mesh);
 
     let mut node_to_joint: HashMap<u32, usize> = HashMap::new();
     for (ji, j) in skel.joints.iter().enumerate() {
@@ -247,7 +249,7 @@ pub fn bind_skeleton_geodesic(mesh: &mut Mesh, skel: &Skeleton, smooth_passes: u
     let segs = build_bone_segments(skel, mesh);
     let span = mesh.size();
     let max_span = span[0].max(span[1]).max(span[2]).max(1e-4);
-    let mid_x = 0.5 * (mesh.bounds[0][0] + mesh.bounds[1][0]);
+    let mid_x = skeleton_midline_x(skel, mesh);
     let midline_guard = (span[0] * 0.015).max(0.006);
     let left_x_sign = detect_bilateral_left_x_sign(skel, mesh);
 
@@ -480,6 +482,7 @@ pub fn bind_skeleton_geodesic(mesh: &mut Mesh, skel: &Skeleton, smooth_passes: u
     out_skel.rest_places = rest_places;
     out_skel.rest_normals = rest_normals;
     out_skel.weights = weights;
+    out_skel.skin_mode = rendom_mesh::SkinMode::Dual;
     mesh.skeleton = Some(out_skel);
 }
 

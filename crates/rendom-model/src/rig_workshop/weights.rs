@@ -1,12 +1,14 @@
 //! Skin weight diagnostics (`check_rig`, `weights show`), editing (`smooth`, `limit`, `assign`,
 //! `mirror`), cross-mesh LOD `transfer`, and heatmap rendering.
 
+use super::bend::{BendPreset, audit_bend_poses};
 use super::bind::{
     WeldedGraph, build_bone_segments, laplacian_smooth_dense, point_segment_dist, top_k_normalized,
 };
+use super::cloth_fix::audit_arm_cloth;
 use super::joints::{
     bone_side_oriented, detect_bilateral_left_x_sign, find_joint, is_nameless_bone,
-    matched_retarget_chains, opposite_side_name, rest_world_matrices,
+    matched_retarget_chains, opposite_side_name, rest_world_matrices, skeleton_midline_x,
 };
 use crate::view::{View, raster_view};
 use crate::{png, save};
@@ -14,7 +16,7 @@ use rayon::prelude::*;
 use rendom_core::math::{Vec3, add, cross, dot, normalize, scale, sub};
 use rendom_core::{Error, Failure};
 use rendom_mesh::retarget::matches_canonical_contract;
-use rendom_mesh::{Mesh, Skeleton, SkinWeight};
+use rendom_mesh::{Mesh, Skeleton, SkinMode, SkinWeight};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
@@ -33,6 +35,7 @@ pub struct OutsideJoint {
 #[derive(Debug, Clone, Serialize)]
 pub struct RigCheck {
     pub joints: usize,
+    pub skin_mode: String,
     pub clips: Vec<String>,
     pub unweighted_corners: usize,
     pub bad_weight_sum_corners: usize,
@@ -46,6 +49,22 @@ pub struct RigCheck {
     pub worst_far_bone: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worst_far_box: Option<[f32; 6]>,
+    pub arm_cloth_bleed_corners: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub welded_arm_sides: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worst_arm_cloth_bone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worst_arm_cloth_at_m: Option<Vec3>,
+    pub bend_max_stretch: f32,
+    pub bend_stretch_over_3_faces: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bend_worst_pose: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bend_worst_at_m: Option<Vec3>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bend_worst_bone: Option<String>,
+    pub hanging_cloth_detected: bool,
     pub avg_influences: f32,
     pub canonical_human: bool,
     pub retarget_chains_matched: Vec<String>,
@@ -60,6 +79,121 @@ impl RigCheck {
             || !self.nameless_chains.is_empty()
             || self.left_right_bleed_corners > 0
             || self.far_assigned_corners > 0
+            || self.arm_cloth_bleed_corners > 0
+            || !self.welded_arm_sides.is_empty()
+            || self.bend_stretch_over_3_faces > 0
+            || self.bend_max_stretch > 3.0
+    }
+
+    /// Concrete fault reasons (with exact places) and matching single-command cures.
+    pub fn fault_messages_and_cures(&self, input_label: &str) -> (Vec<String>, Vec<String>) {
+        let mut reasons = Vec::new();
+        let mut cures = Vec::new();
+        if self.unweighted_corners > 0 || self.bad_weight_sum_corners > 0 || self.oob_joint_refs > 0
+        {
+            reasons.push(format!(
+                "{} unweighted, {} bad-sum, {} out-of-range bone corner(s)",
+                self.unweighted_corners, self.bad_weight_sum_corners, self.oob_joint_refs
+            ));
+            cures.push(format!(
+                "rendom model weights limit {input_label} --out fixed.glb"
+            ));
+        }
+        if let Some(first) = self.joints_outside_body.first() {
+            reasons.push(format!(
+                "{} joint(s) lie outside the body (e.g. `{}` at [{:.3}, {:.3}, {:.3}])",
+                self.joints_outside_body.len(),
+                first.name,
+                first.at_m[0],
+                first.at_m[1],
+                first.at_m[2]
+            ));
+            cures.push(format!(
+                "rendom model joints move {input_label} {} --by DX,DY,DZ --out fixed.glb",
+                first.name
+            ));
+        }
+        if !self.nameless_chains.is_empty() {
+            reasons.push(format!(
+                "{} unnamed bone(s) block retargeting (e.g. `{}`)",
+                self.nameless_chains.len(),
+                self.nameless_chains[0]
+            ));
+            cures.push(format!(
+                "rendom model joints rename {input_label} --canonical --out named.glb"
+            ));
+        }
+        if self.left_right_bleed_corners > 0 {
+            reasons.push(format!(
+                "{} corner(s) bleed across the left/right midline",
+                self.left_right_bleed_corners
+            ));
+            cures.push(format!(
+                "rendom model weights mirror {input_label} --from L --out clean.glb"
+            ));
+        }
+        if self.arm_cloth_bleed_corners > 0 || !self.welded_arm_sides.is_empty() {
+            let bone = self
+                .worst_arm_cloth_bone
+                .as_deref()
+                .unwrap_or("arm/hand");
+            let place = self
+                .worst_arm_cloth_at_m
+                .map(|p| format!(" at [{:.3}, {:.3}, {:.3}]", p[0], p[1], p[2]))
+                .unwrap_or_default();
+            let weld_note = if self.welded_arm_sides.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " (arm side(s) [{}] welded to coat below armpit)",
+                    self.welded_arm_sides.join(", ")
+                )
+            };
+            reasons.push(format!(
+                "{} corner(s) on torso/coat follow `{bone}`{place}{weld_note}",
+                self.arm_cloth_bleed_corners
+            ));
+            cures.push(format!(
+                "rendom model weights cloth {input_label} --out clean.glb"
+            ));
+        }
+        if self.bend_stretch_over_3_faces > 0 || self.bend_max_stretch > 3.0 {
+            let pose = self.bend_worst_pose.as_deref().unwrap_or("bend pose");
+            let bone = self.bend_worst_bone.as_deref().unwrap_or("joint");
+            let place = self
+                .bend_worst_at_m
+                .map(|p| format!(" at [{:.3}, {:.3}, {:.3}]", p[0], p[1], p[2]))
+                .unwrap_or_default();
+            reasons.push(format!(
+                "{} face(s) stretch over 3x (worst {:.2}x near `{bone}`{place} during {pose})",
+                self.bend_stretch_over_3_faces, self.bend_max_stretch
+            ));
+            let cloth_cure = format!("rendom model weights cloth {input_label} --out clean.glb");
+            if (self.arm_cloth_bleed_corners > 0
+                || !self.welded_arm_sides.is_empty()
+                || self.hanging_cloth_detected)
+                && !cures.contains(&cloth_cure)
+            {
+                cures.push(cloth_cure);
+            } else if !cures.iter().any(|c| c.contains("weights smooth")) {
+                cures.push(format!(
+                    "rendom model weights smooth {input_label} --passes 6 --out clean.glb"
+                ));
+            }
+        }
+        if self.far_assigned_corners > 0
+            && let (Some(bone), Some(b)) = (&self.worst_far_bone, self.worst_far_box)
+        {
+            reasons.push(format!(
+                "{} far-assigned corner(s) pulled by `{bone}`",
+                self.far_assigned_corners
+            ));
+            cures.push(format!(
+                "rendom model weights assign {input_label} --bone TARGET --from-bone {bone} --box {:.3},{:.3},{:.3},{:.3},{:.3},{:.3} --out clean.glb",
+                b[0], b[1], b[2], b[3], b[4], b[5]
+            ));
+        }
+        (reasons, cures)
     }
 }
 
@@ -73,7 +207,7 @@ pub fn check_rig(mesh: &Mesh) -> Option<RigCheck> {
     let m_hi = mesh.bounds[1];
     let span = mesh.size();
     let max_span = span[0].max(span[1]).max(span[2]).max(1e-4);
-    let mid_x = 0.5 * (m_lo[0] + m_hi[0]);
+    let mid_x = skeleton_midline_x(skel, mesh);
     let midline_guard = (span[0] * 0.015).max(0.008);
     let left_x_sign = detect_bilateral_left_x_sign(skel, mesh);
     let pad = [
@@ -203,15 +337,29 @@ pub fn check_rig(mesh: &Mesh) -> Option<RigCheck> {
         if bi >= n_joints {
             continue;
         }
-        let is_far = d > abs_far_thresh || (d > rel_min_thresh && d > bone_median[bi] * 2.8);
-        if is_far {
-            far_assigned_corners += 1;
+        let is_far_dist = d > abs_far_thresh || (d > rel_min_thresh && d > bone_median[bi] * 2.8);
+        if is_far_dist {
             let p = skel
                 .rest_places
                 .get(ci)
                 .copied()
                 .unwrap_or_else(|| mesh.corners[ci].place);
-            far_by_bone.entry(bi).or_default().push(p);
+            // Only flag as mis-assigned when a DIFFERENT valid non-root bone is clearly closer
+            // (so the outer tip of a flaring coat tail genuinely closest to pelvis is not a fault).
+            let mut nearest_d = d;
+            for (obi, oseg) in segs.iter().enumerate() {
+                if obi == bi || oseg.is_origin_root {
+                    continue;
+                }
+                let (od, _) = point_segment_dist(p, oseg.start, oseg.end);
+                if od < nearest_d {
+                    nearest_d = od;
+                }
+            }
+            if d > nearest_d * 1.55 {
+                far_assigned_corners += 1;
+                far_by_bone.entry(bi).or_default().push(p);
+            }
         }
     }
 
@@ -248,8 +396,12 @@ pub fn check_rig(mesh: &Mesh) -> Option<RigCheck> {
         total_active_infl as f32 / skel.weights.len() as f32
     };
 
+    let cloth_audit = audit_arm_cloth(mesh);
+    let bend_audit = audit_bend_poses(mesh, BendPreset::Auto).unwrap_or_default();
+
     Some(RigCheck {
         joints: n_joints,
+        skin_mode: skel.skin_mode.as_str().to_owned(),
         clips: skel.clips.iter().map(|c| c.name.clone()).collect(),
         unweighted_corners,
         bad_weight_sum_corners,
@@ -261,9 +413,42 @@ pub fn check_rig(mesh: &Mesh) -> Option<RigCheck> {
         far_assigned_corners,
         worst_far_bone,
         worst_far_box,
+        arm_cloth_bleed_corners: cloth_audit.bleed_corners,
+        welded_arm_sides: cloth_audit.welded_arm_sides,
+        worst_arm_cloth_bone: cloth_audit.worst_bone,
+        worst_arm_cloth_at_m: cloth_audit.worst_at_m,
+        bend_max_stretch: bend_audit.max_stretch,
+        bend_stretch_over_3_faces: bend_audit.faces_over_3x,
+        bend_worst_pose: bend_audit.worst_pose,
+        bend_worst_at_m: bend_audit.worst_at_m,
+        bend_worst_bone: bend_audit.worst_bone,
+        hanging_cloth_detected: cloth_audit.hanging_cloth_detected,
         avg_influences,
         canonical_human: matches_canonical_contract(skel),
         retarget_chains_matched: matched_retarget_chains(skel),
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WeightsSkinReport {
+    pub previous_mode: String,
+    pub skin_mode: String,
+    pub joints: usize,
+}
+
+/// Switch a rigged model between linear-blend skinning (`linear`) and dual-quaternion skinning
+/// (`dual`), stored in the GLB skin extras so existing unmarked files stay linear bit-for-bit.
+pub fn weights_skin(mesh: &mut Mesh, mode: SkinMode) -> Result<WeightsSkinReport, Error> {
+    let skel = mesh
+        .skeleton
+        .as_mut()
+        .ok_or_else(|| rig_err("this model has no skeleton", "rig the model first"))?;
+    let previous_mode = skel.skin_mode.as_str().to_owned();
+    skel.skin_mode = mode;
+    Ok(WeightsSkinReport {
+        previous_mode,
+        skin_mode: mode.as_str().to_owned(),
+        joints: skel.joints.len(),
     })
 }
 
@@ -358,7 +543,7 @@ pub fn weights_smooth(
     let segs = build_bone_segments(&skel, mesh);
     let sides: Vec<i8> = segs.iter().map(|s| s.side).collect();
     let span = mesh.size();
-    let mid_x = 0.5 * (mesh.bounds[0][0] + mesh.bounds[1][0]);
+    let mid_x = skeleton_midline_x(&skel, mesh);
     let midline_guard = (span[0] * 0.015).max(0.008);
 
     let mask: Option<Vec<bool>> = match region {
@@ -598,7 +783,7 @@ pub fn weights_assign(
         let segs = build_bone_segments(&skel, mesh);
         let sides: Vec<i8> = segs.iter().map(|s| s.side).collect();
         let span = mesh.size();
-        let mid_x = 0.5 * (mesh.bounds[0][0] + mesh.bounds[1][0]);
+        let mid_x = skeleton_midline_x(&skel, mesh);
         let midline_guard = (span[0] * 0.015).max(0.008);
         let left_x_sign = detect_bilateral_left_x_sign(&skel, mesh);
         laplacian_smooth_dense(
@@ -639,7 +824,7 @@ pub fn weights_mirror(mesh: &mut Mesh, from_left: bool) -> Result<WeightsEditRep
             [w[3][0] as f32, w[3][1] as f32, w[3][2] as f32]
         })
         .collect();
-    let mid_x = 0.5 * (mesh.bounds[0][0] + mesh.bounds[1][0]);
+    let mid_x = skeleton_midline_x(&skel, mesh);
     let span = mesh.size();
     let midline_guard = (span[0] * 0.015).max(0.008);
 

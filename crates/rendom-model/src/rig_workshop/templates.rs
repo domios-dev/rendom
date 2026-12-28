@@ -285,6 +285,7 @@ pub fn skeleton_from_body_spec(spec: &BodySpec) -> Result<Skeleton, Error> {
         rest_normals: Vec::new(),
         weights: Vec::new(),
         clips: Vec::new(),
+        skin_mode: rendom_mesh::SkinMode::Dual,
     })
 }
 
@@ -397,6 +398,7 @@ pub fn auto_fit_body_spec(spec: &BodySpec, mesh: &Mesh) -> Result<Skeleton, Erro
         rest_normals: Vec::new(),
         weights: Vec::new(),
         clips: Vec::new(),
+        skin_mode: rendom_mesh::SkinMode::Dual,
     })
 }
 

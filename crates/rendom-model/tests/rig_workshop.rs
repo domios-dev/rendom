@@ -1,10 +1,11 @@
 use rendom_model::{
-    AssignSelection, BendPreset, BodyOptions, RigKind, RigOptions, SmoothRegion, build_body,
-    check_rig, joints_delete, joints_mirror, joints_move, joints_rename, joints_show,
-    read_body_spec, render_bend_sheet, rig_mesh, template_for_kind, weights_assign, weights_limit,
-    weights_mirror, weights_smooth, weights_transfer,
+    AssignSelection, BendPreset, BodyOptions, ClothSelection, RigKind, RigOptions, SmoothRegion,
+    build_body, check_rig, joints_delete, joints_mirror, joints_move, joints_rename, joints_show,
+    read_any, read_body_spec, render_bend_sheet, rig_mesh, template_for_kind, weights_assign,
+    weights_cloth, weights_limit, weights_mirror, weights_skin, weights_smooth, weights_transfer,
+    write_skinned_glb,
 };
-use rendom_mesh::{Mesh, SkinWeight};
+use rendom_mesh::{Mesh, SkinMode, SkinWeight};
 use std::path::Path;
 
 fn make_small_quadruped() -> Mesh {
@@ -328,4 +329,136 @@ fn canonical_rename_handles_mixamo_and_nameless_bones() {
     assert!(bend.worst_stretch_ratio >= 1.0 && bend.worst_stretch_ratio.is_finite());
     assert!(sheet.is_file());
     let _ = (read_body_spec, template_for_kind);
+}
+
+#[test]
+fn skin_mode_opt_in_round_trip_and_linear_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut raw = make_small_human();
+    raw.skeleton = None;
+
+    // 1. Newly rigged GLB opts into `Dual` and persists across GLB write/read.
+    let (mut rigged, _) = rig_mesh(
+        Path::new("raw.glb"),
+        &raw,
+        &RigOptions {
+            kind: Some(RigKind::Human),
+            ..RigOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rigged.skeleton.as_ref().unwrap().skin_mode, SkinMode::Dual);
+
+    let dual_path = dir.path().join("dual.glb");
+    write_skinned_glb(&dual_path, &rigged).unwrap();
+    let dual_back = read_any(&dual_path).unwrap();
+    assert_eq!(dual_back.skeleton.as_ref().unwrap().skin_mode, SkinMode::Dual);
+    assert_eq!(check_rig(&dual_back).unwrap().skin_mode, "dual");
+
+    // 2. Switching to `Linear` writes a standard unmarked skin that reads back as `Linear`
+    //    and produces bit-for-bit identical CPU skinning to `skin_lbs`.
+    let sw = weights_skin(&mut rigged, SkinMode::Linear).unwrap();
+    assert_eq!(sw.previous_mode, "dual");
+    assert_eq!(sw.skin_mode, "linear");
+    let lin_path = dir.path().join("linear.glb");
+    write_skinned_glb(&lin_path, &rigged).unwrap();
+    let lin_back = read_any(&lin_path).unwrap();
+    let skel_lin = lin_back.skeleton.as_ref().unwrap();
+    assert_eq!(skel_lin.skin_mode, SkinMode::Linear);
+    assert_eq!(check_rig(&lin_back).unwrap().skin_mode, "linear");
+    let bones = skel_lin.rest_bones();
+    assert_eq!(skel_lin.skin(&bones).places, skel_lin.skin_lbs(&bones).places);
+
+    // 3. Switching back to `Dual` via `weights_skin`.
+    let mut lin_back = lin_back;
+    let sw2 = weights_skin(&mut lin_back, SkinMode::Dual).unwrap();
+    assert_eq!(sw2.previous_mode, "linear");
+    assert_eq!(sw2.skin_mode, "dual");
+}
+
+#[test]
+fn weights_cloth_detects_arm_bleed_and_heals_with_zero_bleed_and_under_3x_stretch() {
+    // Build a small humanoid with hanging arms close to a flaring coat skirt so the left hand
+    // is welded directly into the coat (reproducing raw-scan arm-to-coat welding).
+    let spec_json = r#"{
+      "name": "coated_human",
+      "symmetry": "x",
+      "cell_m": 0.045,
+      "ground_z": 0.0,
+      "joints": [
+        { "name": "pelvis",    "at": [0.00, 0.00, 0.90], "radius": 0.14 },
+        { "name": "spine_mid", "parent": "pelvis",    "at": [0.00, 0.00, 1.12], "radius": 0.13 },
+        { "name": "chest",     "parent": "spine_mid", "at": [0.00, 0.00, 1.32], "radius": 0.14 },
+        { "name": "neck",      "parent": "chest",     "at": [0.00, 0.00, 1.48], "radius": 0.06 },
+        { "name": "head",      "parent": "neck",      "at": [0.00, 0.00, 1.64], "radius": 0.10 },
+        { "name": "upper_arm", "parent": "chest",     "at": [0.20, 0.00, 1.34], "radius": 0.055, "mirror": true },
+        { "name": "forearm",   "parent": "upper_arm", "at": [0.22, 0.00, 1.10], "radius": 0.048, "mirror": true },
+        { "name": "hand",      "parent": "forearm",   "at": [0.22, 0.00, 0.86], "radius": 0.045, "mirror": true },
+        { "name": "thigh",     "parent": "pelvis",    "at": [0.10, 0.00, 0.82], "radius": 0.125, "mirror": true },
+        { "name": "shin",      "parent": "thigh",     "at": [0.10, 0.00, 0.44], "radius": 0.065, "mirror": true },
+        { "name": "foot",      "parent": "shin",      "at": [0.10, -0.04, 0.08], "radius": 0.050, "mirror": true }
+      ]
+    }"#;
+    let spec: rendom_model::SkeletonBodySpec = serde_json::from_str(spec_json).unwrap();
+    let opts = BodyOptions {
+        cell_m: Some(0.045),
+        target_triangles: None,
+        far_triangles: None,
+        include_parts: false,
+        include_coat: false,
+        include_motions: false,
+        ..BodyOptions::default()
+    };
+    let mut mesh = build_body(&spec, &opts).unwrap().near;
+
+    // Deliberately bleed forearm_L + hand_L onto the left coat skirt to verify audit refusal.
+    {
+        let skel = mesh.skeleton.as_mut().unwrap();
+        let hand_l = skel.joints.iter().position(|j| j.name == "hand_L").unwrap() as u16;
+        for (ci, p) in skel.rest_places.iter().enumerate() {
+            if p[0] > 0.02 && p[0] < 0.22 && p[2] > 0.55 && p[2] < 0.95 {
+                skel.weights[ci] = SkinWeight {
+                    joints: [hand_l, 0, 0, 0],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                };
+            }
+        }
+    }
+
+    let bad = check_rig(&mesh).unwrap();
+    assert!(
+        bad.arm_cloth_bleed_corners > 0,
+        "audit must catch arm/hand bleed on torso/coat"
+    );
+    assert!(
+        bad.has_faults(),
+        "audit must refuse acceptance while arm-cloth bleed or >3x bend stretch exists"
+    );
+    let (reasons, cures) = bad.fault_messages_and_cures("coated.glb");
+    assert!(!reasons.is_empty());
+    assert!(
+        cures.iter().any(|c| c.contains("model weights cloth")),
+        "cure should suggest `model weights cloth`, got {cures:?}"
+    );
+
+    // Heal in ONE command (`weights_cloth`).
+    let rep = weights_cloth(
+        &mut mesh,
+        ClothSelection {
+            part_name: None,
+            box_aabb: None,
+        },
+        8,
+    )
+    .unwrap();
+    assert_eq!(rep.arm_cloth_bleed_corners, 0, "bleed must drop to 0: {rep:?}");
+    assert_eq!(rep.unweighted_corners, 0);
+    assert_eq!(rep.left_right_bleed_corners, 0);
+    assert!(rep.max_weight_sum_error < 1e-5);
+    assert!(
+        rep.bend_max_stretch <= 3.0,
+        "healed mesh must stay under 3.0x stretch, got {:.2}x ({rep:?})",
+        rep.bend_max_stretch
+    );
+    assert!(rep.accepted, "healed rig must pass audit: {rep:?}");
 }

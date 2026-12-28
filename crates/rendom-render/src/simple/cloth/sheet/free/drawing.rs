@@ -280,6 +280,7 @@ impl Drawing {
             rest_normals: drawing.corners.iter().map(|c| c.normal).collect(),
             weights,
             clips: Vec::new(),
+            skin_mode: Default::default(),
         });
         Ok((
             Self {
