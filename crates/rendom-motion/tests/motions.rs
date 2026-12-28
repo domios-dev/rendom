@@ -719,7 +719,7 @@ fn operators_and_graphs_survive_text_and_back() {
         names,
         [
             "arrival", "hang", "strike", "stop", "fall", "swap", "grow", "noise",
-            "follow", "attract", "shatter", "simulate", "drift", "puff", "sway"
+            "follow", "attract", "shatter", "simulate", "drift", "puff", "sway", "slide"
         ]
     );
     assert_eq!(serde_json::to_string(&Kind::Turn).unwrap(), "\"turn\"");

@@ -15,7 +15,6 @@ use std::sync::Arc;
 pub fn engine_operators() -> Vec<Operator> {
     vec![
         arrival::operator(),
-        motions::slide_operator(),
         motions::hang_operator(),
         motions::strike_operator(),
         motions::stop_operator(),
@@ -30,6 +29,7 @@ pub fn engine_operators() -> Vec<Operator> {
         drift::operator(),
         puff::operator(),
         sway::operator(),
+        motions::slide_operator(),
     ]
 }
 
