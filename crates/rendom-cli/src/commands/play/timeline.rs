@@ -178,7 +178,7 @@ pub(super) struct View<'a> {
     pub gizmo: Option<(&'a Gizmo, Option<Handle>)>,
     pub inspector: Option<Inspector>,
     pub chosen: Option<&'a str>,
-    pub chosen_pose: Option<([f32; 3], f32)>,
+    pub chosen_pose: Option<([f32; 3], [f32; 3])>,
     pub edit_mode: Mode,
     pub dirty: bool,
     pub can_undo: bool,
@@ -201,10 +201,17 @@ pub(super) struct Inspector {
     save: [i32; 4],
     dirty: bool,
     can_undo: bool,
+    three_axes: bool,
 }
 
 impl Inspector {
-    pub fn new(layout: Layout, centre: Option<[f32; 2]>, dirty: bool, can_undo: bool) -> Self {
+    pub fn new(
+        layout: Layout,
+        centre: Option<[f32; 2]>,
+        dirty: bool,
+        can_undo: bool,
+        three_axes: bool,
+    ) -> Self {
         let inset = layout.px(INSPECTOR_INSET);
         let pad = layout.px(INSPECTOR_PADDING);
         let width = layout.px(INSPECTOR_WIDTH);
@@ -212,7 +219,7 @@ impl Inspector {
         let mode_y = pad + layout.px(24.0);
         let mode_h = layout.px(INSPECTOR_MODE_HEIGHT);
         let values_y = mode_y + mode_h + layout.px(10.0);
-        let buttons_y = values_y + layout.px(36.0);
+        let buttons_y = values_y + layout.px(if three_axes { 70.0 } else { 36.0 });
         let btn_h = layout.px(CONTROL_HEIGHT);
         let height = buttons_y + btn_h + pad;
         let y = inset + layout.px(TOP_CONTROL_HEIGHT + TOP_CONTROL_GAP);
@@ -254,6 +261,7 @@ impl Inspector {
             save: [save_x, y + buttons_y, save_w, btn_h],
             dirty,
             can_undo,
+            three_axes,
         }
     }
 
@@ -1580,45 +1588,90 @@ impl Timeline {
                     ink,
                 );
             }
-            if let Some(([px_at, py_at, pz_at], yaw)) = view.chosen_pose {
+            if let Some(([px_at, py_at, pz_at], [pitch, roll, yaw])) = view.chosen_pose {
                 let values_y = place.modes[0][1] - y + place.modes[0][3] + px(10.0);
                 let label_size = HELP_LABEL * scale;
                 let value_size = TIME_LABEL * scale;
-                let yaw_col = width - pad - px(46.0);
-                font.draw(&mut canvas, pad, values_y, "At", label_size, SECONDARY_TEXT);
-                font.draw(
-                    &mut canvas,
-                    yaw_col,
-                    values_y,
-                    "Yaw",
-                    label_size,
-                    SECONDARY_TEXT,
-                );
                 let pos_text = format!("{px_at:.2}, {py_at:.2}, {pz_at:.2}");
-                let pos_text = fit_label(
-                    font,
-                    &pos_text,
-                    value_size,
-                    (yaw_col - pad - px(8.0)).max(24) as usize,
-                );
-                tabular(
-                    font,
-                    &mut canvas,
-                    pad,
-                    values_y + px(14.0),
-                    &pos_text,
-                    value_size,
-                    MAIN_TEXT,
-                );
-                tabular(
-                    font,
-                    &mut canvas,
-                    yaw_col,
-                    values_y + px(14.0),
-                    &format!("{yaw:.0}°"),
-                    value_size,
-                    MAIN_TEXT,
-                );
+                if place.three_axes {
+                    font.draw(&mut canvas, pad, values_y, "At", label_size, SECONDARY_TEXT);
+                    let pos_text = fit_label(
+                        font,
+                        &pos_text,
+                        value_size,
+                        (width - 2 * pad).max(24) as usize,
+                    );
+                    tabular(
+                        font,
+                        &mut canvas,
+                        pad,
+                        values_y + px(14.0),
+                        &pos_text,
+                        value_size,
+                        MAIN_TEXT,
+                    );
+                    let rot_y = values_y + px(34.0);
+                    font.draw(&mut canvas, pad, rot_y, "Rot", label_size, SECONDARY_TEXT);
+                    let col = (width - 2 * pad) / 3;
+                    for (axis_i, (axis_lbl, deg)) in
+                        [("X", pitch), ("Y", roll), ("Z", yaw)].into_iter().enumerate()
+                    {
+                        let cx = pad + axis_i as i32 * col;
+                        font.draw(
+                            &mut canvas,
+                            cx,
+                            rot_y + px(14.0),
+                            axis_lbl,
+                            value_size,
+                            GIZMO_AXIS_COLOUR[axis_i],
+                        );
+                        let end = cx + font.measure(axis_lbl, value_size).0 as i32;
+                        tabular(
+                            font,
+                            &mut canvas,
+                            end + px(3.0),
+                            rot_y + px(14.0),
+                            &format!("{deg:.0}°"),
+                            value_size,
+                            MAIN_TEXT,
+                        );
+                    }
+                } else {
+                    let yaw_col = width - pad - px(46.0);
+                    font.draw(&mut canvas, pad, values_y, "At", label_size, SECONDARY_TEXT);
+                    font.draw(
+                        &mut canvas,
+                        yaw_col,
+                        values_y,
+                        "Yaw",
+                        label_size,
+                        SECONDARY_TEXT,
+                    );
+                    let pos_text = fit_label(
+                        font,
+                        &pos_text,
+                        value_size,
+                        (yaw_col - pad - px(8.0)).max(24) as usize,
+                    );
+                    tabular(
+                        font,
+                        &mut canvas,
+                        pad,
+                        values_y + px(14.0),
+                        &pos_text,
+                        value_size,
+                        MAIN_TEXT,
+                    );
+                    tabular(
+                        font,
+                        &mut canvas,
+                        yaw_col,
+                        values_y + px(14.0),
+                        &format!("{yaw:.0}°"),
+                        value_size,
+                        MAIN_TEXT,
+                    );
+                }
             }
             if view.dirty {
                 let label = "Not saved";

@@ -1700,15 +1700,15 @@ pub const COMMANDS: &[Command] = &[
         path: &["scene", "ik"],
         topic: "meshes",
         summary: "Inspect bones or edit IK.",
-        usage: "rendom scene ik (show OBJ | add OBJ NAME kind=... bone=... target=[x,y,z] ... | pin OBJ NAME at=T ... | rm OBJ NAME) [--by NAME] [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        usage: "rendom scene ik (show OBJ | add OBJ NAME kind=... bone=... target=[x,y,z] ... | pin OBJ NAME at=T ... | rm OBJ NAME | link NAME a=OBJ:BONE b=OBJ:BONE [from=T] [to=T] ... | unlink NAME) [--by NAME] [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg {
                 name: "<verb>",
                 value: "",
                 required: true,
-                unit: "show, add, pin, or rm",
+                unit: "show, add, pin, rm, link, or unlink",
                 default: "none (required)",
-                about: "show lists bones and IK; add defines two_bone|fabrik|look_at; pin sets spline keyframes at TIME; rm deletes the constraint and its tracks.",
+                about: "show lists bones, IK and links; add defines two_bone|fabrik|look_at; pin sets spline keyframes; rm deletes one; link couples two rigs' hands with shoulder pull over a time range; unlink removes a link.",
             },
             Arg {
                 name: "<args...>",

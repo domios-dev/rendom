@@ -20,12 +20,12 @@ rendom frame --scene scene.json --at 0f --out out/still.png
 - `--by NAME`: author name saved on every revision; keep one name so `rendom scene undo` reverts your edits.
 - `size` & `on`: `[right, away from the camera, up]` metres; `on=ground` rests on the floor; `keep.look stone` changes a look.
 - `--at TIME`: frame (`0f`, zero-based) or bare seconds (`1.5`, no `s`); named moments live in `rendom guide time`.
-- `--quality NAME` (default `draft`): `clay` (forms and flat colours, at once, while you build), `draft` (540x960 fast still), `look` (1080x1920 clean still), `final` (1080x1920 film).
+- `--quality NAME` (default `draft`): `clay` (forms at once), `fast` (realtime raster), `draft` (540x960), `look`, `final` (1080x1920).
 - `--out FILE` (default `out/f_NNNNN.png`): PNG written only after checks pass; pick a new name to compare edits.
 
-Solid things are 3D models (`rendom guide meshes`); keep `film.distance` only where it measures faster or for things that flow, else bake it (`rendom bake form`).
+Solid things are 3D models (`rendom guide making`, `rendom guide meshes`); keep `film.distance` only where measured faster or for flowing forms, else bake (`rendom bake form`).
 
-What is there already: `rendom scene show`. All values: `rendom help frame`, `rendom guide changing`, `rendom guide materials`, `rendom guide rendering`.
+Inspect what exists with `rendom scene show`. Next: `rendom help frame`, `rendom guide changing`, `rendom guide materials`, `rendom guide rendering`.
 
 ## Picture
 

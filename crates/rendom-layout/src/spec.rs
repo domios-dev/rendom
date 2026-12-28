@@ -15,6 +15,10 @@ fn is_yes(value: &bool) -> bool {
     *value
 }
 
+fn is_zero(value: &f32) -> bool {
+    *value == 0.0
+}
+
 /// A scene as written by an agent, before relations and camera wishes are solved into plain
 /// coordinates.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -53,6 +57,9 @@ pub struct LayoutScene {
     /// Tracks that change with film time.
     #[serde(default)]
     pub tracks: BTreeMap<Name, Track>,
+    /// Contact constraints between two skinned rigs (such as holding hands).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<rendom_scene::RigLink>,
     /// Shots in the order of the film.
     pub shots: Vec<LayoutShot>,
 }
@@ -207,6 +214,12 @@ pub struct LayoutObject {
     /// Turn around Z in degrees, counterclockwise seen from above.
     #[serde(default)]
     pub yaw: f32,
+    /// Tilt around X in degrees (right-hand rule around +X).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pitch: f32,
+    /// Tilt around Y in degrees (right-hand rule around +Y).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub roll: f32,
     /// Material name. Defaults to `"default"` if omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look: Option<Name>,

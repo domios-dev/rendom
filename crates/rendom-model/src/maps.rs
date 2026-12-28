@@ -360,24 +360,33 @@ pub(crate) fn finish(
 ) -> Result<(Mesh, Maps), Error> {
     let count = baked.iter().flatten().count();
     let height_range = range(baked.iter().flatten().map(|sample| sample.height));
-    let owners = gutter(baked.iter().map(Option::is_some), size, padding);
+    let owners = gutter(baked.iter().map(Option::is_some), size, padding.max(32));
     let mut mesh = light.clone();
     mesh.pictures.clear();
     for corner in &mut mesh.corners {
         corner.colour = [1.0; 4];
     }
     let mut paints = Vec::new();
+    let neutral: [[u8; 4]; 6] = [
+        [255, 255, 255, 255], // colour
+        [128, 128, 255, 255], // normal (+Z neutral tangent normal, never (-1,-1,-1))
+        [255, 255, 255, 255], // ao (unoccluded, never pitch black)
+        [0, 0, 0, 255],       // position
+        [0, 0, 0, 255],       // id
+        [255, 230, 0, 255],   // roughness
+    ];
     for (channel, name) in ["colour", "normal", "ao", "position", "id", "roughness"]
         .into_iter()
         .enumerate()
     {
+        let fallback = neutral[channel];
         let pixels: Vec<u8> = owners
             .iter()
             .flat_map(|&i| {
                 baked
                     .get(i as usize)
                     .and_then(|sample| *sample)
-                    .map_or([0; 4], |sample| sample.pixels[channel])
+                    .map_or(fallback, |sample| sample.pixels[channel])
             })
             .collect();
         save(

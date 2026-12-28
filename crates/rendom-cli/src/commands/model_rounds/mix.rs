@@ -5,10 +5,11 @@ use std::collections::BTreeMap;
 
 pub(super) const COMMAND: Command = Command {
     path: &["model", "mix"],
-    topic: "meshes",
+    topic: "rounds",
     summary: "Combine methods across regions from a try sheet, keeping shared borders closed.",
     usage: "rendom model mix ROUND --take COL [--region SPEC=TARGET]... [--name ID=NAME]... [--error MM] [--cpu] [--out NEW_FOLDER] [--json]",
     args: &[
+        super::JSON_ARG,
         Arg {
             name: "<round>",
             value: "",

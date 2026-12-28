@@ -7,10 +7,11 @@ const TURN_SAMPLES: u32 = 8;
 
 pub(super) const COMMAND: Command = Command {
     path: &["model", "turn"],
-    topic: "meshes",
+    topic: "rounds",
     summary: "Sweep grazing light over the reference and candidate together.",
     usage: "rendom model turn HEAVY.glb LIGHT.glb [--clip NAME] [--cpu] [--out NEW_FOLDER] [--json]",
     args: &[
+        super::JSON_ARG,
         INPUT,
         OUT,
         CPU_ARG,

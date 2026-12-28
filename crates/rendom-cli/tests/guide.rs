@@ -273,55 +273,37 @@ fn is_dotted_error_code(s: &str) -> bool {
 
 #[test]
 fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
+    let expected_sections = [
+        "begin", "recipes", "scenes", "timing", "models",
+        "motion", "lighting", "looks", "watching", "output",
+    ];
     for args in [&[][..], &["--help"], &["-h"], &["guide"]] {
         let out = run_rendom(args, None);
         assert_eq!(out.code, 0, "args={args:?} stderr={}", out.stderr);
         assert_plain_no_ansi(&out);
         let lines = out.stdout.lines().count();
         assert!(
-            lines <= 60,
-            "overview for {args:?} is {lines} lines (limit 60):\n{}",
+            lines <= 40,
+            "overview for {args:?} is {lines} lines (limit 40):\n{}",
             out.stdout
         );
-        assert!(out.stdout.contains("AVAILABLE TODAY"), "{args:?}");
+        assert!(out.stdout.contains("SECTIONS"), "{args:?}");
         assert!(out.stdout.contains("STEPS OF WORK"), "{args:?}");
-        assert!(out.stdout.contains("TOPICS"), "{args:?}");
+        assert!(out.stdout.contains("FIND:"), "{args:?}");
         assert!(out.stdout.contains("rendom frame"), "{args:?}");
+        for sec in expected_sections {
+            assert!(out.stdout.contains(sec), "overview missing section {sec}");
+        }
         for topic in [
-            "start",
-            "film",
-            "scene",
-            "sizes",
-            "places",
-            "parts",
-            "tables",
-            "camera",
-            "time",
-            "changing",
-            "together",
-            "clock",
-            "motions",
-            "breaking",
-            "screens",
-            "simulate",
-            "materials",
-            "lights",
-            "sky",
-            "fog",
-            "shapes",
-            "meshes",
-            "letters",
-            "dust",
-            "puffs",
-            "backlight",
-            "finish",
-            "pictures",
-            "shaders",
-            "looking",
-            "sheets",
-            "rendering",
-            "speed",
-            "errors",
+            "start", "film", "chair", "walk", "window", "faster", "clip",
+            "scene", "sizes", "places", "parts", "tables", "changing", "together",
+            "camera", "time", "clock",
+            "making", "rounds", "meshes", "shapes", "letters",
+            "motions", "joints", "wind", "breaking", "simulate", "puffs",
+            "lights", "rim", "sky", "fog", "backlight", "dust",
+            "materials", "screens", "finish", "pictures", "shaders",
+            "looking", "play", "cache", "sheets",
+            "rendering", "speed", "errors",
         ] {
             assert!(
                 out.stdout.contains(topic),
@@ -337,10 +319,202 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
         assert_eq!(env["ok"], true);
         assert_eq!(env["command"], "guide");
         assert_eq!(env["data"]["topic"], "overview");
+        let secs = env["data"]["sections"].as_array().unwrap();
+        assert!((8..=10).contains(&secs.len()), "expected 8..=10 sections, got {}", secs.len());
         assert!(env["data"]["commands"].as_array().is_some_and(|a| !a.is_empty()));
         let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/guide");
         let pages = std::fs::read_dir(folder).unwrap().filter(|f| f.as_ref().unwrap().path().extension().is_some_and(|e| e == "md"));
         assert_eq!(env["data"]["topics"].as_array().unwrap().len(), pages.count(), "a page of docs/guide is not listed");
+    }
+}
+
+#[test]
+fn sections_are_valid_disjoint_and_readable_in_guide_and_help() {
+    let overview_env = parse_envelope(&run_rendom(&["guide", "--json"], None));
+    let sections = overview_env["data"]["sections"].as_array().unwrap();
+    let topics: BTreeSet<&str> = overview_env["data"]["topics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    let cmd_nouns: BTreeSet<&str> = overview_env["data"]["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap().split_whitespace().next().unwrap())
+        .collect();
+
+    // `rendom help` fits one screen (<= 40 lines, <= 6 KB) grouped by the same sections.
+    let help_out = run_rendom(&["help"], None);
+    assert_eq!(help_out.code, 0);
+    assert_plain_no_ansi(&help_out);
+    assert!(
+        help_out.stdout.lines().count() <= 40,
+        "`rendom help` is {} lines (limit 40):\n{}",
+        help_out.stdout.lines().count(),
+        help_out.stdout
+    );
+    assert!(
+        help_out.stdout.len() <= 6144,
+        "`rendom help` is {} bytes (limit 6144)",
+        help_out.stdout.len()
+    );
+    let help_env = parse_envelope(&run_rendom(&["help", "--json"], None));
+    assert_eq!(
+        help_env["data"]["sections"].as_array().unwrap().len(),
+        sections.len(),
+        "rendom help and rendom guide must share the exact same sections"
+    );
+
+    let mut covered_topics = BTreeSet::new();
+    for sec in sections {
+        let name = sec["name"].as_str().unwrap();
+        assert!(!topics.contains(name), "section {name} collides with a topic name");
+        assert!(!cmd_nouns.contains(name), "section {name} collides with a command noun");
+        let sec_topics = sec["topics"].as_array().unwrap();
+        assert!(!sec_topics.is_empty(), "section {name} has no topics");
+
+        // `rendom guide <section>` lists topics in reading order with 1 line each.
+        let g_text = run_rendom(&["guide", name], None);
+        assert_eq!(g_text.code, 0, "guide {name} failed: {}", g_text.stdout);
+        assert_plain_no_ansi(&g_text);
+        assert!(g_text.stdout.lines().count() <= 40, "guide {name} too long:\n{}", g_text.stdout);
+        assert!(g_text.stdout.contains("READ IN ORDER"), "guide {name} missing reading order");
+        for (i, t) in sec_topics.iter().enumerate() {
+            let tname = t.as_str().unwrap();
+            covered_topics.insert(tname);
+            assert!(
+                g_text.stdout.contains(&format!("{}. {tname}", i + 1)),
+                "guide {name} missing numbered topic {tname}:\n{}",
+                g_text.stdout
+            );
+        }
+        let g_json = parse_envelope(&run_rendom(&["guide", name, "--json"], None));
+        assert_eq!(g_json["data"]["section"], name);
+        assert_eq!(g_json["data"]["topics"].as_array().unwrap().len(), sec_topics.len());
+
+        // `--picture` on a section is refused with exit 2 (`cli.usage`).
+        let bad_pic = run_rendom(&["guide", name, "--picture", "--json"], None);
+        assert_eq!(bad_pic.code, 2);
+        assert_eq!(parse_envelope(&bad_pic)["error"]["code"], "cli.usage");
+
+        // `rendom help <section>` succeeds and stays under 6 KB per section.
+        let h_text = run_rendom(&["help", name], None);
+        assert_eq!(h_text.code, 0, "help {name} failed: {}", h_text.stdout);
+        assert_plain_no_ansi(&h_text);
+        assert!(
+            h_text.stdout.len() <= 6144,
+            "help {name} is {} bytes (limit 6144)",
+            h_text.stdout.len()
+        );
+        let h_json = parse_envelope(&run_rendom(&["help", name, "--json"], None));
+        assert_eq!(h_json["data"]["section"], name);
+    }
+    assert_eq!(covered_topics, topics, "every topic must appear in exactly one section");
+
+    // Model workshop commands from main must appear in `rendom help models`.
+    let help_models = run_rendom(&["help", "models"], None);
+    assert_eq!(help_models.code, 0);
+    for cmd in [
+        "model make",
+        "model try",
+        "model edit",
+        "model tune",
+        "model recall",
+        "model turn",
+        "model check",
+    ] {
+        assert!(
+            help_models.stdout.contains(cmd),
+            "`rendom help models` missing `{cmd}`:\n{}",
+            help_models.stdout
+        );
+    }
+}
+
+#[test]
+fn guide_find_answers_ten_sample_questions_with_synonyms_and_stems() {
+    let cases: &[(&[&str], &[&str])] = &[
+        (&["chamfer", "hard", "edge"], &["making"]),
+        (&["skeleton", "bones", "motion"], &["joints", "meshes"]),
+        (&["convert", "distance", "formula"], &["making", "shapes"]),
+        (&["thin", "pixel", "outline", "silhouette"], &["rim"]),
+        (&["person", "walking", "through", "scene"], &["walk"]),
+        (&["scene", "is", "too", "slow"], &["faster", "speed"]),
+        (&["export", "mp4", "video", "clip"], &["clip", "rendering"]),
+        (&["play", "window", "cache", "disk", "full"], &["cache", "play"]),
+        (&["scene.conflict", "undo", "another", "author"], &["together"]),
+        (&["cloth", "scarf", "blowing", "wind"], &["wind"]),
+    ];
+
+    for (words, expected_any) in cases {
+        let mut args = vec!["guide", "find"];
+        args.extend_from_slice(words);
+        let plain = run_rendom(&args, None);
+        assert_eq!(plain.code, 0, "find {words:?} failed: {}", plain.stdout);
+        assert_plain_no_ansi(&plain);
+        assert!(plain.stdout.len() <= 6144, "find {words:?} too large");
+        assert!(plain.stdout.contains("-> rendom "), "find {words:?} missing read-on command");
+
+        args.push("--json");
+        let j = run_rendom(&args, None);
+        assert_eq!(j.code, 0);
+        let env = parse_envelope(&j);
+        assert_eq!(env["ok"], true);
+        assert_eq!(env["command"], "guide find");
+        let matches = env["data"]["matches"].as_array().unwrap();
+        assert!(!matches.is_empty(), "find {words:?} returned 0 matches");
+        let top_topics: Vec<&str> = matches
+            .iter()
+            .take(3)
+            .map(|m| m["topic"].as_str().unwrap())
+            .collect();
+        assert!(
+            top_topics.iter().any(|t| expected_any.contains(t)),
+            "find {words:?}: expected one of {expected_any:?} in top 3, got {top_topics:?}\n{}",
+            plain.stdout
+        );
+        for m in matches {
+            assert!(!m["topic"].as_str().unwrap().is_empty());
+            assert!(!m["line"].as_str().unwrap().is_empty());
+            assert!(m["read"].as_str().unwrap().starts_with("rendom "));
+        }
+    }
+
+    // Usage checks for `guide find`.
+    let empty = run_rendom(&["guide", "find", "--json"], None);
+    assert_eq!(empty.code, 2);
+    assert_eq!(parse_envelope(&empty)["error"]["code"], "cli.usage");
+
+    let bad_lim = run_rendom(&["guide", "find", "bevel", "--limit", "0", "--json"], None);
+    assert_eq!(bad_lim.code, 2);
+    assert_eq!(parse_envelope(&bad_lim)["error"]["code"], "cli.usage");
+
+    let lim3 = parse_envelope(&run_rendom(&["guide", "find", "light", "--limit", "3", "--json"], None));
+    assert!(lim3["data"]["matches"].as_array().unwrap().len() <= 3);
+
+    // Model workshop commands must be discoverable through `rendom guide find`.
+    for (q, want_read) in [
+        (&["model", "try"][..], "rendom help model try"),
+        (&["model", "tune"], "rendom help model tune"),
+        (&["model", "make"], "rendom help model make"),
+        (&["model", "check"], "rendom help model check"),
+    ] {
+        let mut args = vec!["guide", "find"];
+        args.extend_from_slice(q);
+        args.push("--json");
+        let env = parse_envelope(&run_rendom(&args, None));
+        let reads: Vec<&str> = env["data"]["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["read"].as_str().unwrap())
+            .collect();
+        assert!(
+            reads.contains(&want_read),
+            "find {q:?} missing `{want_read}`; got {reads:?}"
+        );
     }
 }
 
@@ -771,6 +945,7 @@ fn unknown_topic_list_and_command_give_nearest_names_and_documented_exit_code() 
 
 struct KnownNames {
     commands: BTreeSet<String>,
+    sections: BTreeSet<String>,
     topics: BTreeSet<String>,
     lists: BTreeSet<String>,
     operators: BTreeSet<String>,
@@ -893,8 +1068,10 @@ fn validate_guide_text(source: &str, text: &str, known: &KnownNames) -> Vec<Stri
                             if words.len() >= 3 && !known.lists.contains(words[2]) {
                                 issues.push(format!("{source}: unknown list kind in `{trimmed}`"));
                             }
-                        } else if !known.topics.contains(words[1]) {
-                            issues.push(format!("{source}: unknown topic in `{trimmed}`"));
+                        } else if words[1] == "find" {
+                            // `rendom guide find <words>` takes arbitrary search words.
+                        } else if !known.topics.contains(words[1]) && !known.sections.contains(words[1]) {
+                            issues.push(format!("{source}: unknown section or topic in `{trimmed}`"));
                         }
                     } else if first == "help" && words.len() >= 2 {
                         let target_two = if words.len() >= 3 {
@@ -905,6 +1082,7 @@ fn validate_guide_text(source: &str, text: &str, known: &KnownNames) -> Vec<Stri
                         let prefix_match = format!("{} ", words[1]);
                         if !known.commands.contains(&target_two)
                             && !known.commands.contains(words[1])
+                            && !known.sections.contains(words[1])
                             && !known.commands.iter().any(|c| c.starts_with(&prefix_match))
                         {
                             issues.push(format!("{source}: unknown help target in `{trimmed}`"));
@@ -944,6 +1122,12 @@ fn known_names() -> (KnownNames, Value) {
             .unwrap()
             .iter()
             .map(|c| c["name"].as_str().unwrap().to_owned())
+            .collect(),
+        sections: overview_env["data"]["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap().to_owned())
             .collect(),
         topics: overview_env["data"]["topics"]
             .as_array()
@@ -1071,6 +1255,12 @@ fn every_guide_output_is_under_6kb_and_has_no_repo_paths_or_rust_jargon() {
     ];
 
     let overview_env = parse_envelope(&run_rendom(&["guide", "--json"], None));
+    let sections: Vec<String> = overview_env["data"]["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap().to_owned())
+        .collect();
     let topics: Vec<String> = overview_env["data"]["topics"]
         .as_array()
         .unwrap()
@@ -1094,8 +1284,13 @@ fn every_guide_output_is_under_6kb_and_has_no_repo_paths_or_rust_jargon() {
         vec![],
         vec!["guide".into()],
         vec!["guide".into(), "list".into()],
+        vec!["guide".into(), "find".into(), "bevel".into()],
         vec!["help".into()],
     ];
+    for s in &sections {
+        invocations.push(vec!["guide".into(), s.clone()]);
+        invocations.push(vec!["help".into(), s.clone()]);
+    }
     for t in &topics {
         invocations.push(vec!["guide".into(), t.clone()]);
     }
@@ -1394,6 +1589,9 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
                     std::fs::write(temp.path().join(filename.trim()), &aux.body).unwrap();
                 }
             }
+            if all_lines.iter().any(|l| l.contains("actor.glb")) && !temp.path().join("actor.glb").exists() {
+                std::fs::write(temp.path().join("actor.glb"), minimal_rigged_retarget_glb()).unwrap();
+            }
             for line in lines {
                 let args = split_cmd(line);
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1504,6 +1702,9 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
                     std::fs::write(temp.path().join(filename.trim()), &aux.body).unwrap();
                 }
             }
+            if all_lines.iter().any(|l| l.contains("actor.glb")) && !temp.path().join("actor.glb").exists() {
+                std::fs::write(temp.path().join("actor.glb"), minimal_rigged_retarget_glb()).unwrap();
+            }
             for line in lines {
                 let step = split_cmd(line);
                 let step_refs: Vec<&str> = step.iter().map(String::as_str).collect();
@@ -1532,6 +1733,12 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
                 assert_eq!(actual["data"]["swapchain"], true);
                 assert!(actual["data"]["shown"].as_u64().unwrap_or_default() > 0);
                 assert!(find_generated_png(temp.path()).is_none());
+                None
+            } else if actual["command"] == "export clip" {
+                let clip_path = temp.path().join(actual["data"]["clip"].as_str().expect("export clip must report data.clip"));
+                let sidecar_path = temp.path().join(actual["data"]["clip_json"].as_str().expect("export clip must report data.clip_json"));
+                assert!(clip_path.is_file() && std::fs::metadata(&clip_path).unwrap().len() > 0, "clip missing: {}", clip_path.display());
+                assert!(sidecar_path.is_file() && std::fs::metadata(&sidecar_path).unwrap().len() > 0, "clip.json missing: {}", sidecar_path.display());
                 None
             } else {
                 let rendered_file = if let Some(file) = actual["data"]["file"].as_str() {
@@ -1584,6 +1791,15 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
     // `film check`, and `export clip` to verify and encode end-to-end.
     let pipeline_dir = tempfile::tempdir().unwrap();
     seed_start_scene(pipeline_dir.path());
+    let chair_parts_slang = r#"float sdBox(float3 p, float3 b) {
+    float3 q = abs(p) - b;
+    return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
+}
+float seat(float3 p) { return sdBox(p - float3(0.0, 0.0, 0.0), float3(0.24, 0.24, 0.03)); }
+float front_leg_l(float3 p) { return sdBox(p - float3(-0.18, -0.18, -0.24), float3(0.03, 0.03, 0.22)); }
+float front_leg_r(float3 p) { return sdBox(p - float3(0.18, -0.18, -0.24), float3(0.03, 0.03, 0.22)); }
+"#;
+    std::fs::write(pipeline_dir.path().join("chair-parts.slang"), chair_parts_slang).unwrap();
     let cmds_env = parse_envelope(&run_rendom(&["guide", "list", "commands", "--json"], None));
     let items = cmds_env["data"]["items"].as_array().unwrap();
 
@@ -2384,7 +2600,13 @@ fn compress_guide_picture(img: &Image) -> (Vec<u8>, u32, u32) {
 /// Finds the newest PNG created inside `dir` (searching `out/`, `out/draft/`, and `dir`).
 fn find_generated_png(dir: &Path) -> Option<PathBuf> {
     let mut candidates = Vec::new();
-    for folder in [dir.join("out/draft"), dir.join("out"), dir.to_path_buf()] {
+    for folder in [
+        dir.join("out/draft"),
+        dir.join("out"),
+        dir.join("round2"),
+        dir.join("round1"),
+        dir.to_path_buf(),
+    ] {
         if let Ok(entries) = std::fs::read_dir(folder) {
             for entry in entries.flatten() {
                 let p = entry.path();
@@ -2560,6 +2782,29 @@ fn render_clock_card(envelope: &Value) -> Image {
     canvas.into_image().unwrap()
 }
 
+/// Renders a clean dark-slate summary card from a CPU-only command's real JSON envelope.
+fn render_json_card(title: &str, cmd: &str, envelope: &Value) -> Image {
+    let mut canvas = Canvas::new(540, 320, [18, 22, 30]).unwrap();
+    canvas.fill_rect(0, 0, 540, 44, [26, 33, 46]);
+    draw_text(&mut canvas, 16, 14, title, 16.0, [235, 240, 248], true);
+    draw_text(&mut canvas, 16, 58, "$", 13.0, [130, 170, 220], true);
+    draw_text(&mut canvas, 30, 58, cmd, 12.0, [215, 226, 242], false);
+    canvas.fill_rect(14, 82, 512, 222, [12, 16, 22]);
+    canvas.stroke_rect_inside(14, 82, 512, 222, 1, [60, 74, 96]);
+    let pretty = serde_json::to_string_pretty(&envelope["data"]).unwrap();
+    let mut y = 92;
+    for raw_line in pretty.lines() {
+        for wrapped in wrap_text(raw_line, 492, 12.0, false) {
+            if y > 286 {
+                break;
+            }
+            draw_text(&mut canvas, 24, y, &wrapped, 12.0, [210, 220, 232], false);
+            y += 15;
+        }
+    }
+    canvas.into_image().unwrap()
+}
+
 /// Generates `docs/guide/pictures/<topic>.png` directly from each page's `## Example` section
 /// and writes `docs/guide/pictures/manifest.json`.
 ///
@@ -2620,6 +2865,9 @@ fn make_guide_pictures() {
                 {
                     seed_start_scene(temp.path());
                 }
+                if lines.iter().any(|l| l.contains("actor.glb")) && !temp.path().join("actor.glb").exists() {
+                    std::fs::write(temp.path().join("actor.glb"), minimal_rigged_retarget_glb()).unwrap();
+                }
                 ran_sh = true;
                 for line in lines {
                     let args = split_cmd(line);
@@ -2654,6 +2902,16 @@ fn make_guide_pictures() {
         } else if topic == "clock" {
             let env: Value = serde_json::from_str(last_stdout.as_deref().unwrap().trim()).unwrap();
             render_clock_card(&env)
+        } else if topic == "joints" {
+            let env: Value = serde_json::from_str(last_stdout.as_deref().unwrap().trim()).unwrap();
+            render_json_card(
+                "RETARGET JOINTS TO SKELETON",
+                "rendom retarget joints motion.json --to actor.glb --out actor_motion.glb --lock-feet",
+                &env,
+            )
+        } else if topic == "cache" {
+            let env: Value = serde_json::from_str(last_stdout.as_deref().unwrap().trim()).unwrap();
+            render_json_card("PLAYBACK FRAME CACHE LIMITS", "rendom cache limit", &env)
         } else {
             // the example may draw several pictures; the last command tells which one it is about
             let told = last_stdout.as_deref().and_then(|out| serde_json::from_str::<Value>(out.trim()).ok());
@@ -2894,6 +3152,9 @@ fn every_sh_example_runs_in_powershell_and_sh() {
                     } else if let Some(filename) = aux.tag.strip_prefix("slang ") {
                         std::fs::write(dir.join(filename.trim()), &aux.body).unwrap();
                     }
+                }
+                if lines.iter().any(|l| l.contains("actor.glb")) && !dir.join("actor.glb").exists() {
+                    std::fs::write(dir.join("actor.glb"), minimal_rigged_retarget_glb()).unwrap();
                 }
             };
 
@@ -3185,6 +3446,7 @@ fn topic_default_scopes(topic: &str) -> &'static [&'static str] {
     match topic {
         "materials" => &["slate", "pane", "plain", "water", "metal"],
         "lights" => &["key", "rim", "spot", "small"],
+        "rim" => &["rim", "plain"],
         "sky" => &["sky", "moon"],
         "fog" => &["fog"],
         "dust" => &["dust", "drift"],

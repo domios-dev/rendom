@@ -16,13 +16,13 @@ rendom frame --scene scene.json --at 0f --out out/look_0.png
 
 ## Five values
 
-- `--at TIME`: start (`0f`), mid-motion (`20f`), strike (`hit-0.15`), or list (`1.2,4.8`); use `--out` (default `out/f_NNNNN.png`, `{frame}`, `{scene}`) to avoid overwriting.
-- `data.check`, `data.file`, `data.gpu_ms`, `data.passes`: PNG writes only on `verdict: "pass"`; logs go to stderr; `--quality` defaults to `draft`.
-- `rendom film check --scene scene.json --dir out/draft`: checks a rendered sequence for missing frames, exposure and jumps; one `--scene` per scene.
-- `rendom watch --at 1.2 --out out/now.png` redraws on save (clay by default); `rendom serve --quality final` keeps the GPU warm for JSON-line still requests (`{"at":"20f","out":"out/f.png"}`).
-- `rendom play --shot main --samples 2`: plays a shot in a window in film time, dropping late frames and following saves; Space pauses.
+- `--at TIME`: start (`0f`), mid-motion (`20f`), strike (`hit-0.15`), or list (`1.2,4.8`); use `--out` (default `out/f_NNNNN.png`, `{frame}`, `{scene}`).
+- `--view NAME` (default `film`): `film`, `clay`, `wire`, `depth`, `normals`, or `light`; `--quality` defaults to `draft` (`samples`, `passes`).
+- `data.check`, `data.file`, `data.gpu_ms`: PNG writes only on `verdict: "pass"` (`--check-regions` checks boxes); logs go to stderr.
+- `rendom film check --scene scene.json --dir out/draft`: checks sequences for missing frames, exposure, and jumps (`film.no_scene`, `film.other_time`).
+- `watch`, `serve`, `play`: `watch` redraws on save (clay); `serve --quality final` answers warm JSON-line stills; `rendom play` scrubs live (`rendom guide play`).
 
-Watch the exported clip with its sound if you can (`rendom guide rendering`); else read it as a series (`rendom guide sheets`). What is there: `rendom scene show`. More: `rendom help frame`, `rendom help serve`, `rendom help play`, `rendom help film check`.
+Watch exported clips with sound if you can (`rendom guide rendering`), else use strips (`rendom guide sheets`). More: `rendom help frame`, `rendom help serve`, `rendom help film check`.
 
 ## Picture
 
