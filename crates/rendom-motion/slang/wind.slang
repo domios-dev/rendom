@@ -99,8 +99,15 @@ float3 windVortex(float3 place, float aboveGround, WindVortex source)
         float envelope = max(1.0 - offset * offset, 0.0) *
             max(1.0 - (across * across + high * high) * 0.25, 0.0);
         float3 roll = wakeRoll(side, up, across + 0.78, high) - wakeRoll(side, up, across - 0.78, high);
-        float3 draw = axis * 0.68 - (side * across + up * high) * 0.18;
-        return (draw + roll * 2.3) * (source.speeds.x * envelope * envelope);
+        float3 radial = side * across + up * high;
+        float3 draw = axis * 0.68 - radial * 0.18;
+        float3 axialFlow = (draw + roll * 2.3) * (envelope * envelope);
+        float vertical = axis.z * axis.z;
+        float collarOffset = sqrt(across * across + high * high) - 0.76;
+        float collar = max(1.0 - 2.7 * collarOffset * collarOffset, 0.0);
+        float underneath = clamp(-axial / length, 0.0, 0.65);
+        float3 entrained = axis * (2.15 * collar) - radial * (1.72 * underneath);
+        return (axialFlow + entrained * (vertical * envelope)) * source.speeds.x;
     }
     float3 radial = (delta - axis * axial) * (1.0 / radius);
     float radiusFade = max(1.0 - dot(radial, radial), 0.0);

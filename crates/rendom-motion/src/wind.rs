@@ -383,7 +383,18 @@ fn wake_velocity(place: Vec3, source: VortexSample) -> Vec3 {
     let roll = sub(spin(-0.78), spin(0.78));
     let radial = add(scale(side, across), scale(up, high));
     let draw = add(scale(axis, 0.68), scale(radial, -0.18));
-    scale(add(draw, scale(roll, 2.3)), source.speeds[0] * envelope * envelope)
+    let axial_flow = scale(add(draw, scale(roll, 2.3)), envelope * envelope);
+    // A rising broad face pulls air from below and entrains a collar along
+    // its walls. Horizontal wakes retain the paired vortices above.
+    let vertical = c * c;
+    let collar_offset = (across * across + high * high).sqrt() - 0.76;
+    let collar = (1.0 - 2.7 * collar_offset * collar_offset).max(0.0);
+    let underneath = (-axial / length).clamp(0.0, 0.65);
+    let entrained = add(
+        scale(axis, 2.15 * collar),
+        scale(radial, -1.72 * underneath),
+    );
+    scale(add(axial_flow, scale(entrained, vertical * envelope)), source.speeds[0])
 }
 
 fn way(degrees: f32) -> Vec3 {
