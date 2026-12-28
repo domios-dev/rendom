@@ -1,19 +1,35 @@
 #include "look.slang"
 #include "tiles.slang"
 
-struct BounceSample
+struct BounceGuide
 {
-    float3 colour;
     float distance;
+    float plane;
     uint object;
     uint normal;
 };
 
+struct BounceSample
+{
+    float4 sky;
+    float4 bounce;
+    BounceGuide guide;
+};
+
 uint2 bounceSize() { return (frame.size + 3u) / 4u; }
 
-float bounceWeight(BounceSample sample, uint object, float distance, float3 normal)
+float bounceWeight(BounceGuide sample, uint object, float distance, float3 normal, uint packed, float3 point, float plane)
 {
     if (sample.object == 0u || sample.object != object) return 0.0;
     float depth = abs(sample.distance - distance) / max(0.10, 0.025 * distance);
-    return (1.0 - smoothstep(0.28, 1.0, depth)) * smoothstep(0.90, 0.98, dot(unpack_normal(sample.normal), normal));
+    float aligned = 1.0;
+    if (sample.normal != packed)
+    {
+        float3 neighbour = unpack_normal(sample.normal);
+        aligned = smoothstep(0.90, 0.98, dot(neighbour, normal));
+        plane = dot(neighbour, point);
+    }
+    // Reject parallel steps and ledges even when they share an object and face normal.
+    float above = abs(sample.plane - plane) / (0.012 + 0.5 * frame.pixel * distance);
+    return (1.0 - smoothstep(0.28, 1.0, max(depth, above))) * aligned;
 }

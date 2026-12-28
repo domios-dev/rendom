@@ -2899,6 +2899,13 @@ impl<'a> Look<'a> {
             && v.set.fog.shafts > 0.0
             && v.set.key.strength * v.set.fog.key > 0.0
             && v.set.key.colour.iter().any(|&value| value > 0.0);
+        let sky = &v.set.sky;
+        let moon = &v.set.moon;
+        let key = v.set.key.strength > 0.0 && v.set.key.colour.iter().any(|&value| value > 0.0);
+        let indirect = (frame.bounces > 0 || sky.fill.into_iter().chain(sky.low).any(|v| v > 1e-5))
+            && (key
+                || sky.fill.into_iter().chain(sky.low).chain(sky.high).chain(sky.glow).any(|v| v > 0.0)
+                || (moon.bright > 0.0 && moon.halo > 0.0 && moon.colour.iter().any(|&v| v > 0.0)));
         Ok(FastStage {
             frame,
             fog_wind,
@@ -2925,10 +2932,8 @@ impl<'a> Look<'a> {
             foggy,
             key_shafts,
             cold_fog: v.set.fog.cold > 0.0 && v.set.fog.dense > 0.0,
-            bounce_objects: if frame.bounces > 0
-                && v.set.key.strength > 0.0
-                && v.set.key.colour.iter().any(|&value| value > 0.0)
-            {
+            indirect,
+            bounce_objects: if frame.bounces > 0 && key {
                 frame.objects
             } else {
                 0
@@ -3060,6 +3065,7 @@ pub struct FastStage {
     pub foggy: bool,
     pub key_shafts: bool,
     pub cold_fog: bool,
+    pub indirect: bool,
     pub bounce_objects: u32,
 }
 

@@ -1,9 +1,8 @@
 // Single-pass fused stylized shading + 1-ray hardware VK_KHR_ray_query shadows +
-// deterministic active lamps + 1-ray bounce/spill probe + sky + drifting air.fog.
+// deterministic active lamps + filtered indirect light + sky + drifting air.fog.
 #include "fog.slang"
 #include "edges.slang"
 #if MESHES
-#include "receiver_faces.slang"
 StructuredBuffer<uint> face_normals;
 #if SKINS
 #include "mesh_skin.slang"
@@ -17,6 +16,7 @@ StructuredBuffer<uint> face_normals;
 #endif
 
 #include "fast_shadows.slang"
+#include "sky_probe.slang"
 #ifndef KEY_SHAFT_GRID
 #define KEY_SHAFT_GRID 0
 #endif
@@ -27,10 +27,8 @@ StructuredBuffer<ShaftColumn> shaft_columns;
 #if WATER_REFLECTION
 #include "water_reflection.slang"
 #endif
-#if SURFACE_BOUNCE
 #include "bounce_samples.slang"
 StructuredBuffer<BounceSample> bounce_columns;
-#endif
 #if COLD_COLUMNS
 #include "cold_columns.slang"
 StructuredBuffer<ColdColumn> cold_columns;
@@ -87,39 +85,6 @@ RWStructuredBuffer<float> out_share;
 #endif
 
 #if MESHES
-bool lodAccelHit(RaytracingAccelerationStructure accel, RayDesc ray, uint receiver, float local)
-{
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
-    q.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, ray);
-    q.Proceed();
-    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
-    if (q.CommittedInstanceID() != receiver || q.CommittedTriangleFrontFace() || q.CommittedRayT() >= local)
-        return true;
-
-    // The simplified surface started just inside the original mesh. Keep
-    // looking from the original ray origin so another caster still counts.
-    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> retry;
-    retry.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, ray);
-    while (retry.Proceed())
-    {
-        if (retry.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
-        if (retry.CandidateInstanceID() != receiver || retry.CandidateTriangleFrontFace() ||
-            retry.CandidateTriangleRayT() >= local)
-            retry.CommitNonOpaqueTriangleHit();
-    }
-    return retry.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-}
-
-float lodShadow(Hit hit, float3 way, float far, float local)
-{
-    float3 from = off_surface(hit, 0.0, way);
-    RayDesc ray = {from, 0.0, way, far};
-    if (sparams.has_flying != 0u && lodAccelHit(flying, ray, hit.row, local)) return 0.0;
-    if (sparams.has_landed != 0u && lodAccelHit(landed, ray, hit.row, local)) return 0.0;
-    if (sparams.planes != 0u && anyPlaneHit(from, way, far)) return 0.0;
-    return 1.0;
-}
-
 // One for clear, zero for a cast shadow, or minus the distance to a local self-hit.
 float sunBlocker(RaytracingAccelerationStructure accel, float3 origin, float3 way, uint row, uint at, float reach)
 {
@@ -507,48 +472,41 @@ void applyFog(LookStage st, Ray ray, float hit_dist, uint object, uint2 pixel, i
     colour = sum + left * colour;
 }
 
-float3 skyProbe(LookStage st, Hit h, Skin k, uint2 pixel, uint packed_face)
-{
-    float3 t_a, t_b;
-    frame_of(k.normal, t_a, t_b);
-    float2 u = even(pixel, RANDOM_LOOK + PAIR_NEXT);
-    float r = sqrt(u.x);
-    float ang = TURN * u.y;
-    float3 bdir = normalize(t_a * (r * cos(ang)) + t_b * (r * sin(ang)) + k.normal * sqrt(max(0.0, 1.0 - u.x)));
-    float sky_vis;
-#if MESHES
-    if (packed_face == LOD_RECEIVER_FACE)
-        sky_vis = lodShadow(h, bdir, 30.0, min(0.02, 0.5 * frame.pixel * h.distance));
-    else
-#endif
-    sky_vis = traceShadow(off_surface(h, 0.0, bdir), bdir, 30.0);
-    float3 amb_sky = sky_light(st.sky, bdir) + moon_glow(st.moon, bdir) + st.sky.fill * lerp(1.0, 0.5 + 0.5 * bdir.z, st.sky.fill_up);
-    float3 bounce_spill = st.sky.fill * 0.25 + far_light(st.key, h.place) * 0.04;
-    return lerp(bounce_spill, amb_sky, sky_vis);
-}
-
-#if SURFACE_BOUNCE
-float4 surfaceBounceAt(uint2 pixel, Hit h)
+void indirectAt(uint2 pixel, Hit h, float bounce_share, out float4 sky, out float4 bounce, out float coverage)
 {
     uint2 size = bounceSize();
     float2 at = (float2(pixel) + 0.5) * 0.25 - 0.5;
     int2 base = int2(floor(at));
-    float2 frac = at - floor(at);
-    float4 sum = float4(0.0);
+    float2 share = frac(at);
+    sky = float4(0.0);
+    bounce = float4(0.0);
+    float weights = 0.0;
+    uint packed = pack_normal(h.normal);
+    float3 point = h.place - frame.eye;
+    float plane = dot(unpack_normal(packed), point);
     [unroll]
     for (int dy = 0; dy <= 1; dy++)
         [unroll]
         for (int dx = 0; dx <= 1; dx++)
         {
             uint2 p = uint2(clamp(base + int2(dx, dy), int2(0), int2(size) - 1));
-            BounceSample sample = bounce_columns[p.y * size.x + p.x];
-            float w = bounceWeight(sample, h.object, h.distance, h.normal)
-                * (dx == 0 ? 1.0 - frac.x : frac.x) * (dy == 0 ? 1.0 - frac.y : frac.y);
-            sum += w * float4(sample.colour, 1.0);
-        }
-    return float4(sum.rgb / max(sum.w, 1e-6), smoothstep(0.03, 0.24, sum.w));
-}
+            uint slot = p.y * size.x + p.x;
+            float w = bounceWeight(bounce_columns[slot].guide, h.object, h.distance, h.normal, packed, point, plane)
+                * (dx == 0 ? 1.0 - share.x : share.x) * (dy == 0 ? 1.0 - share.y : share.y);
+            sky += w * bounce_columns[slot].sky;
+            weights += w;
+#if SURFACE_BOUNCE
+            if (bounce_share > 0.0) bounce += w * bounce_columns[slot].bounce;
 #endif
+        }
+    sky /= max(weights, 1e-6);
+    coverage = smoothstep(0.03, 0.24, weights);
+    if (bounce_share > 0.0)
+    {
+        bounce.rgb /= max(bounce.w, 1e-6);
+        bounce.w = bounce_share * smoothstep(0.03, 0.24, bounce.w);
+    }
+}
 
 [shader("compute")] [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -741,26 +699,30 @@ void main(uint3 id : SV_DispatchThreadID)
         }
     }
 
-    // 1-ray lightweight bounce / colored sky-fill probe for non-flat diffuse surfaces.
-    if (any(k.colour > 1e-3) && (frame.bounces > 0u || any(st.sky.fill > 1e-5) || any(st.sky.low > 1e-5)))
+    if (sparams.indirect != 0u && any(k.colour > 1e-3))
     {
-        float4 indirect = float4(0.0);
+        float bounce_share = 0.0;
 #if SURFACE_BOUNCE
-        // Keep painted highlights and strongly lit faces on their original
-        // path. The sampled return fills the dark sides of those forms.
+        // The sampled surface return fills the dark sides of forms.
         float brightest = max(sum.r, max(sum.g, sum.b));
-        if (sparams.surface_bounce != 0u && key_facing < 0.12 && brightest < 0.20 && k.normal.z < 0.84 &&
-            (s.is_lamp & FAST_WATER) == 0u)
-        {
-            indirect = surfaceBounceAt(pixel, h);
-            indirect.w *= (1.0 - smoothstep(0.02, 0.12, key_facing))
+        if (sparams.surface_bounce != 0u && (s.is_lamp & FAST_WATER) == 0u && k.normal.z < 0.84)
+            bounce_share = (1.0 - smoothstep(0.02, 0.12, key_facing))
                 * (1.0 - smoothstep(0.08, 0.20, brightest));
-        }
 #endif
-        float3 environment = indirect.rgb;
-        if (indirect.w < 1.0)
-            environment = lerp(skyProbe(st, h, k, pixel, packed_face), environment, indirect.w);
-        sum += k.colour * environment;
+        float4 sky, bounce;
+        float coverage;
+        indirectAt(pixel, h, bounce_share, sky, bounce, coverage);
+        float3 environment = sky.rgb + sky.w * (far_light(st.key, h.place) * 0.04);
+        if (coverage < 1.0 && bounce.w < 1.0)
+        {
+            // Thin surfaces can miss the quarter grid. Use the normal to
+            // estimate sky fill, with a conservative share in a scene with casters.
+            bool casters = sparams.has_landed != 0u || sparams.has_flying != 0u || sparams.planes != 0u;
+            float3 fill = ambientSky(st, k.normal);
+            if (casters) fill = 0.5 * fill + 0.125 * st.sky.fill;
+            environment = lerp(fill, environment, coverage);
+        }
+        sum += k.colour * lerp(environment, bounce.rgb, bounce.w);
     }
 
 #if REFLECTED_LAYER_FOG
