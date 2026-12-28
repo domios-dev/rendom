@@ -18,7 +18,7 @@ struct FastShadeParams
     uint edge_mode;
     uint max_edges;
     uint shaft_grid;
-    uint _pad1;
+    uint has_unlit;
 };
 ConstantBuffer<FastShadeParams> sparams;
 

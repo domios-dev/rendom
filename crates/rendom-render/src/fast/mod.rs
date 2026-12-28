@@ -141,7 +141,7 @@ struct FastShadeParams {
     edge_mode: u32,
     max_edges: u32,
     shaft_grid: u32,
-    _pad1: u32,
+    has_unlit: u32,
 }
 
 #[repr(C)]
@@ -240,6 +240,8 @@ pub(crate) struct Fast<'a> {
     surfaces: Vec<FastSurfacePass>,
     shade: [Kernel; 2],
     shaft_grid: Option<[Kernel; 2]>,
+    cold_columns: Option<[Kernel; 2]>,
+    water_reflection: bool,
     composite: Kernel,
     points: Option<FastPoints>,
     finish_u8: Kernel,
@@ -449,11 +451,15 @@ impl<'a> Fast<'a> {
             .define("LOD_PARTS", u32::from(has_lod_parts));
         let surf_specs = look.fast_surface_sources(surf_template)?;
         let key_shafts = look.fast_key_shafts();
+        let cold_columns = look.fast_cold_fog();
+        let water_reflection = surf_specs.iter().any(|spec| spec.pass == "surface.water");
         let shade_template = shaders
             .engine("fast/shade.slang")
             .define("MESHES", u32::from(has_meshes))
             .define("SKINS", u32::from(has_skins))
-            .define("KEY_SHAFT_GRID", u32::from(key_shafts));
+            .define("KEY_SHAFT_GRID", u32::from(key_shafts))
+            .define("COLD_COLUMNS", u32::from(cold_columns))
+            .define("WATER_REFLECTION", u32::from(water_reflection));
         let shade_srcs = look.fast_shade_sources(shade_template)?;
         let comp_base = with_library(shaders.engine("fast/composite.slang"));
         let mut comp_src = comp_base
@@ -479,6 +485,13 @@ impl<'a> Fast<'a> {
             batch.push(march[0].clone());
             batch.push(with_library(shaft_src.define("SHAFT_FILTER", 1)));
         }
+        if cold_columns {
+            let cold = shaders.engine("fast/cold_fog.slang");
+            for bounds in [1, 0] {
+                let sources = look.fast_shade_sources(cold.clone().define("COLD_BOUNDS", bounds))?;
+                batch.push(sources[0].clone());
+            }
+        }
         for spec in &surf_specs {
             batch.push(spec.primary.clone());
             batch.push(spec.edge.clone());
@@ -495,6 +508,12 @@ impl<'a> Fast<'a> {
             [
                 compiled.next().expect("fast shaft march"),
                 compiled.next().expect("fast shaft filter"),
+            ]
+        });
+        let cold_columns = cold_columns.then(|| {
+            [
+                compiled.next().expect("fast cold bounds"),
+                compiled.next().expect("fast cold march"),
             ]
         });
         let mut surfaces = Vec::with_capacity(surf_specs.len());
@@ -546,6 +565,8 @@ impl<'a> Fast<'a> {
             surfaces,
             shade,
             shaft_grid,
+            cold_columns,
+            water_reflection,
             composite,
             points,
             finish_u8,
@@ -752,7 +773,7 @@ impl<'a> Fast<'a> {
             mover.record(&mut passes, pieces, &moment)?;
         }
         self.geometry.begin(&mut passes, self.film, open, open)?;
-        self.geometry.set_fast_mode(true);
+        self.geometry.set_fast_mode(true, self.water_reflection);
         self.geometry.build(&mut passes, pieces, &moment)?;
         let raster = self.geometry.raster_data(&mut passes);
 
@@ -1349,7 +1370,7 @@ impl<'a> Fast<'a> {
             edge_mode: 0,
             max_edges,
             shaft_grid: u32::from(key_shafts.is_some()),
-            _pad1: 0,
+            has_unlit: u32::from(self.water_reflection && raster.has_unlit),
         };
         let shaft_columns = if let Some([march, filter]) = key_shafts {
             let size = size.map(|n| n.div_ceil(4));
@@ -1377,6 +1398,32 @@ impl<'a> Fast<'a> {
             filtered
         } else {
             hits // No reads of the shaft binding when the grid is inactive.
+        };
+        let cold_columns = if let Some([bounds, march]) =
+            self.cold_columns.as_ref().filter(|_| stage.cold_fog)
+        {
+            let size = size.map(|n| n.div_ceil(4));
+            let ground = passes.temp_buffer("cold fog ground bounds", 12 * 12 * 8);
+            let columns =
+                passes.temp_buffer("cold fog columns", u64::from(size[0]) * u64::from(size[1]) * 32);
+            Bind::new(&mut passes, "fast cold bounds", bounds)
+                .constants("frame", &stage.frame)
+                .fog_wind(stage.fog_wind)
+                .read("stage", stage.stage)
+                .write("coarse_out", ground)
+                .threads([12, 12]);
+            Bind::new(&mut passes, "fast cold march", march)
+                .constants("frame", &stage.frame)
+                .fog_wind(stage.fog_wind)
+                .read("stage", stage.stage)
+                .read("hits", hits)
+                .read("rays", rays)
+                .read("coarse_in", ground)
+                .write("cold_output", columns)
+                .threads(size);
+            columns
+        } else {
+            hits
         };
         let shade_passes = [
             ("fast shade", hits, rays, shown, skins, primary_light, size),
@@ -1406,6 +1453,7 @@ impl<'a> Fast<'a> {
                 .read("shown", shown)
                 .read("stage", stage.stage)
                 .read("shaft_columns", shaft_columns)
+                .read("cold_columns", cold_columns)
                 .read("lamps", stage.lamps)
                 .read("briefs", stage.briefs)
                 .read("clusters", stage.clusters)
@@ -1422,6 +1470,25 @@ impl<'a> Fast<'a> {
                 .read("edge_pixels", edge_pixels)
                 .write("out_light", light)
                 .write("out_share", share);
+            if self.water_reflection {
+                shade = shade
+                    .read("refl_unlit", if raster.has_unlit { raster.unlit } else { raster.landed })
+                    .read("refl_now", raster.now)
+                    .read("refl_named", stage.named)
+                    .read("refl_plain", stage.slots[0])
+                    .read("refl_stone", stage.slots[1])
+                    .read("refl_pane", stage.slots[3])
+                    .read("refl_metal", stage.slots[4])
+                    .read("refl_mesh_look", stage.mesh_looks);
+                if let Some([mesh_of, meshes, triangles, corners, _, colours]) = raster.meshes {
+                    shade = shade
+                        .read("mesh_of", mesh_of)
+                        .read("meshes", meshes)
+                        .read("refl_triangles", triangles)
+                        .read("refl_corners", corners)
+                        .read("refl_colours", colours);
+                }
+            }
             if let Some(faces) = mesh_faces {
                 shade = shade.read("face_normals", faces[i]);
             }
