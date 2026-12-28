@@ -432,10 +432,16 @@ impl Input {
         } else {
             None
         };
-        let mouse = window
-            .get_unscaled_mouse_pos(MouseMode::Pass)
-            .filter(|_| window.is_active());
-        let down = window.get_mouse_down(MouseButton::Left) && window.is_active();
+        let (mouse, down) = if let Some((pt, pressed)) = native::posted_mouse() {
+            (Some(pt), pressed)
+        } else {
+            (
+                window
+                    .get_unscaled_mouse_pos(MouseMode::Pass)
+                    .filter(|_| window.is_active()),
+                window.get_mouse_down(MouseButton::Left) && window.is_active(),
+            )
+        };
         if mouse != self.mouse {
             self.last_move = now;
         }
@@ -918,11 +924,16 @@ mod native {
     const OVERLAPPED: i32 = 0x00cf0000;
     const UPDATE: u32 = 0x0020 | 0x0004 | 0x0010;
     const WM_SIZE: u32 = 0x0005;
+    const WM_ACTIVATE: u32 = 0x0006;
     const WM_ERASEBKGND: u32 = 0x0014;
     const WM_TIMER: u32 = 0x0113;
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONUP: u32 = 0x0202;
     const WM_ENTERSIZEMOVE: u32 = 0x0231;
     const WM_EXITSIZEMOVE: u32 = 0x0232;
     const WM_DPICHANGED: u32 = 0x02e0;
+    const MK_LBUTTON: usize = 0x0001;
     const SIZE_MINIMIZED: usize = 1;
     const LIVE_TIMER_ID: usize = 0x5245_4e44;
     const SWP_NOZORDER: u32 = 0x0004;
@@ -939,6 +950,13 @@ mod native {
 
     pub(in crate::commands::play) fn hwnd(window: &Window) -> Hwnd {
         Hwnd(window.get_window_handle())
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Point {
+        x: i32,
+        y: i32,
     }
 
     #[repr(C)]
@@ -967,6 +985,8 @@ mod native {
         fn GetSystemMetrics(index: i32) -> i32;
         fn SetCapture(window: Handle) -> Handle;
         fn ReleaseCapture() -> i32;
+        fn GetCursorPos(point: *mut Point) -> i32;
+        fn ScreenToClient(window: Handle, point: *mut Point) -> i32;
         fn GetClientRect(window: Handle, rect: *mut Rect) -> i32;
         fn GetWindowRect(window: Handle, rect: *mut Rect) -> i32;
         fn GetWindowLongW(window: Handle, index: i32) -> i32;
@@ -1008,7 +1028,31 @@ mod native {
         bg_brush: Handle,
         in_modal: bool,
         busy: bool,
+        posted_active: bool,
+        posted_mouse: Option<(f32, f32)>,
+        posted_down: bool,
         callback: *mut dyn FnMut(bool),
+    }
+
+    fn is_posted_mouse(window: Handle, x: i32, y: i32) -> bool {
+        let mut cursor = Point::default();
+        if unsafe { GetCursorPos(&mut cursor) != 0 && ScreenToClient(window, &mut cursor) != 0 } {
+            (cursor.x - x).abs() > 2 || (cursor.y - y).abs() > 2
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn posted_mouse() -> Option<((f32, f32), bool)> {
+        let state_ptr = SUBCLASS.with(Cell::get);
+        if state_ptr.is_null() {
+            return None;
+        }
+        let state = unsafe { &*state_ptr };
+        state
+            .posted_active
+            .then_some(state.posted_mouse.map(|pt| (pt, state.posted_down)))
+            .flatten()
     }
 
     thread_local! {
@@ -1038,6 +1082,26 @@ mod native {
             state.busy = false;
         };
         match msg {
+            WM_ACTIVATE if (wparam & 0xffff) != 0 => {
+                state.posted_active = false;
+                state.posted_mouse = None;
+                state.posted_down = false;
+                unsafe { CallWindowProcW(state.prev_proc, window, msg, wparam, lparam) }
+            }
+            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
+                let x = (lparam & 0xffff) as i16 as i32;
+                let y = ((lparam >> 16) & 0xffff) as i16 as i32;
+                if state.posted_active || is_posted_mouse(window, x, y) {
+                    state.posted_active = true;
+                    state.posted_mouse = Some((x as f32, y as f32));
+                    state.posted_down = match msg {
+                        WM_LBUTTONDOWN => true,
+                        WM_LBUTTONUP => false,
+                        _ => (wparam & MK_LBUTTON) != 0,
+                    };
+                }
+                unsafe { CallWindowProcW(state.prev_proc, window, msg, wparam, lparam) }
+            }
             WM_ERASEBKGND => {
                 let mut rect = Rect::default();
                 unsafe {
@@ -1112,6 +1176,9 @@ mod native {
                 bg_brush,
                 in_modal: false,
                 busy: false,
+                posted_active: false,
+                posted_mouse: None,
+                posted_down: false,
                 callback: ptr::null_mut::<fn(bool)>() as *mut dyn FnMut(bool),
             });
             let prev = unsafe {
@@ -1337,6 +1404,9 @@ mod native {
 mod native {
     pub(super) fn animations_enabled() -> bool {
         true
+    }
+    pub(super) fn posted_mouse() -> Option<((f32, f32), bool)> {
+        None
     }
 
     use minifb::Window;
