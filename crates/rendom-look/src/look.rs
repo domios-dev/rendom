@@ -2948,18 +2948,24 @@ impl<'a> Look<'a> {
         uses_cold_fog(self.film.scene)
     }
 
-    /// Can an active key light contribute a diffuse bounce in Fast?
+    /// Can an active light contribute a diffuse bounce in Fast?
     pub fn fast_surface_bounce(&self) -> bool {
         let scene = self.film.scene;
-        scene.looks.values().any(|look| look.kind.as_str() == "light.key")
-            && scene.looks.iter()
-                .find(|(_, look)| look.kind.as_str() == "picture.finish")
-                .is_none_or(|(name, look)| {
-                    let bounces = look.values.iter().find(|(key, _)| key.as_str() == "bounces");
-                    let track = format!("{name}.bounces");
-                    bounces.is_none_or(|(_, value)| value[0] > 0.0)
-                        || scene.tracks.keys().any(|key| key.as_str() == track)
-                })
+        scene.looks.values().any(|look| {
+            matches!(
+                look.kind.as_str(),
+                "light.key" | "light.small" | "light.spot"
+            )
+        }) && scene
+            .looks
+            .iter()
+            .find(|(_, look)| look.kind.as_str() == "picture.finish")
+            .is_none_or(|(name, look)| {
+                let bounces = look.values.iter().find(|(key, _)| key.as_str() == "bounces");
+                let track = format!("{name}.bounces");
+                bounces.is_none_or(|(_, value)| value[0] > 0.0)
+                    || scene.tracks.keys().any(|key| key.as_str() == track)
+            })
     }
 
     /// Can this scene use the Fast key shaft columns at any moment?
@@ -2979,9 +2985,8 @@ impl<'a> Look<'a> {
         scene.looks.iter().any(|(name, look)| match look.kind.as_str() {
             "light.small" => true,
             "light.key" => {
-                look.values
-                    .iter()
-                    .any(|(key, value)| key.as_str() == "size" && value[0] > 3.0)
+                crate::kinds::block(name, look, &BTreeMap::new())
+                    .is_ok_and(|b| b.own.key.size > 1.0)
                     || {
                         let track = format!("{name}.size");
                         scene.tracks.keys().any(|key| key.as_str() == track)
@@ -3045,8 +3050,9 @@ impl<'a> Look<'a> {
         let sky = &v.set.sky;
         let moon = &v.set.moon;
         let key = v.set.key.strength > 0.0 && v.set.key.colour.iter().any(|&value| value > 0.0);
+        let has_bounce_light = key || frame.lamps > 0 || frame.spots > 0;
         let indirect = (frame.bounces > 0 || sky.fill.into_iter().chain(sky.low).any(|v| v > 1e-5))
-            && (key
+            && (has_bounce_light
                 || sky.fill.into_iter().chain(sky.low).chain(sky.high).chain(sky.glow).any(|v| v > 0.0)
                 || (moon.bright > 0.0 && moon.halo > 0.0 && moon.colour.iter().any(|&v| v > 0.0)));
         // Rank emitters independently of the camera and receiver so a moving
@@ -3054,7 +3060,7 @@ impl<'a> Look<'a> {
         let mut soft_shadows = [NONE; 2];
         let mut strength = [0.0; 2];
         let luma = [0.2126, 0.7152, 0.0722];
-        if key && v.set.key.size > 3.0 {
+        if key && v.set.key.size > 1.0 {
             soft_shadows[0] = NONE - 1;
             strength[0] = f32::INFINITY;
         }
@@ -3122,7 +3128,7 @@ impl<'a> Look<'a> {
             indirect,
             soft_shadows,
             shadow_carriers: soft_shadows.map(|i| v.places.get(i as usize).map_or(0, |l| l.carrier)),
-            bounce_objects: if frame.bounces > 0 && key {
+            bounce_objects: if frame.bounces > 0 && has_bounce_light {
                 frame.objects
             } else {
                 0
