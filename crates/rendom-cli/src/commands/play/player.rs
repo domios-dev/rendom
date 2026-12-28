@@ -1,15 +1,24 @@
+#[path = "session.rs"]
+mod session;
+
+use session::*;
+
+pub(super) fn available_view(view: RenderView, fast: bool) -> bool {
+    view_enabled(view, fast)
+}
+use super::camera::{self, FreeCamera};
 use super::control::{self, Server};
 use super::timeline::{Choice, Controls, Layout, Timeline, View, same_shape};
-use super::window::{self, Input};
+use super::window::{self, CameraAction, Input};
 use super::{
     Asked, LiveScene, NextAction, PlayClock, PlayStopGuard, SAVE_POLL, Selection, ShotSpan,
     WAIT_STEP, initial_window_size, load_live, log, resolve_moment, shown,
 };
 use crate::commands::watch::Files;
 use minifb::{ScaleMode, Window, WindowOptions};
-use rendom_core::{Error, Failure, FilmTime};
+use rendom_core::{Camera, Error, Failure, FilmTime};
 use rendom_gpu::{Device, DeviceOptions, Image, Swapchain};
-use rendom_render::{Cache, Film, PictureOut, Quality, Renderer};
+use rendom_render::{Cache, Film, PictureOut, Quality, Renderer, View as RenderView, Way};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +26,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 struct SceneInfo {
+    source: Arc<rendom_scene::Scene>,
     span: ShotSpan,
     time: FilmTime,
     time_path: PathBuf,
@@ -32,6 +42,9 @@ struct SceneInfo {
 struct Job {
     frame: u32,
     samples: Option<u32>,
+    camera: Option<Camera>,
+    moving: bool,
+    view: RenderView,
 }
 
 struct Picture {
@@ -78,6 +91,7 @@ impl Worker {
         asked: Arc<Asked>,
         selection: Selection,
         placement: StartAt,
+        camera: Option<Camera>,
         loaded: Option<LiveScene>,
     ) -> Result<Self, Error> {
         let (work, requests) = mpsc::sync_channel::<Request>(1);
@@ -93,8 +107,9 @@ impl Worker {
                         .parent()
                         .filter(|p| !p.as_os_str().is_empty())
                         .unwrap_or(Path::new("."));
+                    let source = Arc::new(live.loaded.scene);
                     let film = Film {
-                        scene: &live.loaded.scene,
+                        scene: &source,
                         time: &live.time.time,
                         folder,
                     };
@@ -108,6 +123,24 @@ impl Worker {
                         final_quality.size = size;
                     }
                     let mut renderer = open(&gpu, &cache, film, quality)?;
+                    renderer.set_view(selection.view)?;
+                    let mut actual_view = selection.view;
+                    let moving_quality = {
+                        let name = if live.has_distance {
+                            Quality::DEFAULT
+                        } else {
+                            Quality::FAST_HALF
+                        };
+                        let mut q = Quality::named(name)?.for_frame(film.scene.frame);
+                        if live.has_distance {
+                            q.size = q.size.map(|side| side / 2);
+                            q.samples = 1;
+                        }
+                        q
+                    };
+                    let mut moving_renderer = None;
+                    let mut moving_view = RenderView::Film;
+
                     let frame = match placement {
                         StartAt::Initial => asked
                             .at
@@ -123,6 +156,9 @@ impl Worker {
                         Job {
                             frame,
                             samples: None,
+                            camera,
+                            moving: false,
+                            view: selection.view,
                         },
                     )?;
                     let shaders = renderer
@@ -134,6 +170,7 @@ impl Worker {
                     if opening
                         .send(Ok(Opened {
                             scene: SceneInfo {
+                                source: source.clone(),
                                 span: live.span,
                                 time: live.time.time.clone(),
                                 time_path: live.time.path,
@@ -171,26 +208,35 @@ impl Worker {
                                         open(&gpu, &cache, film, &final_quality)
                                     })?;
                                 renderer.remember(0);
+                                renderer.set_view(job.view)?;
                                 let now = Instant::now();
-                                let started = renderer.start_progressive(job.frame, |preview| {
-                                    if cancel.load(Ordering::Acquire) {
-                                        return false;
-                                    }
-                                    if let Some((samples, image)) = preview {
-                                        return send
-                                            .send(Message::Preview(Picture {
-                                                image,
-                                                job: Job {
-                                                    frame: job.frame,
-                                                    samples: Some(samples),
-                                                },
-                                                draw_ms: now.elapsed().as_secs_f64() * 1e3,
-                                                gpu_ms: 0.0,
-                                            }))
-                                            .is_ok();
-                                    }
-                                    true
-                                });
+                                let mut start = || {
+                                    renderer.start_progressive(job.frame, |preview| {
+                                        if cancel.load(Ordering::Acquire) {
+                                            return false;
+                                        }
+                                        if let Some((samples, image)) = preview {
+                                            return send
+                                                .send(Message::Preview(Picture {
+                                                    image,
+                                                    job: Job {
+                                                        frame: job.frame,
+                                                        samples: Some(samples),
+                                                        ..job
+                                                    },
+                                                    draw_ms: now.elapsed().as_secs_f64() * 1e3,
+                                                    gpu_ms: 0.0,
+                                                }))
+                                                .is_ok();
+                                        }
+                                        true
+                                    })
+                                };
+                                let started = if let Some(camera) = job.camera {
+                                    rendom_scene::with_view_camera(camera, start)
+                                } else {
+                                    start()
+                                };
                                 let result = started
                                     .and_then(|started| finish(&mut renderer, started, job, now));
                                 if let Ok(mut kept) = cache.lock() {
@@ -198,8 +244,33 @@ impl Worker {
                                 }
                                 result
                             })()
+                        } else if job.moving {
+                            (|| {
+                                if moving_renderer.is_none() {
+                                    moving_renderer =
+                                        Some(open(&gpu, &cache, film, &moving_quality)?);
+                                }
+                                let renderer =
+                                    moving_renderer.as_mut().expect("camera preview renderer");
+                                if job.view != moving_view && renderer.set_view(job.view).is_ok() {
+                                    moving_view = job.view;
+                                }
+                                draw(
+                                    renderer,
+                                    Job {
+                                        view: moving_view,
+                                        ..job
+                                    },
+                                )
+                            })()
                         } else {
-                            draw(&mut renderer, job)
+                            (|| {
+                                if job.view != actual_view {
+                                    renderer.set_view(job.view)?;
+                                    actual_view = job.view;
+                                }
+                                draw(&mut renderer, job)
+                            })()
                         };
                         if send.send(Message::Done(result)).is_err() {
                             break;
@@ -246,12 +317,18 @@ fn open<'a>(
         Renderer::new_with_cache(gpu, film, quality, &mut cache)?
     };
     renderer.set_picture_out(PictureOut::GpuImage)?;
+    renderer.set_live_pace();
     Ok(renderer)
 }
 
 fn draw(renderer: &mut Renderer, job: Job) -> Result<Picture, Error> {
     let now = Instant::now();
-    let started = renderer.start(job.frame)?;
+    let started = if let Some(camera) = job.camera {
+        renderer.remember(0);
+        rendom_scene::with_view_camera(camera, || renderer.start(job.frame))
+    } else {
+        renderer.start(job.frame)
+    }?;
     finish(renderer, started, job, now)
 }
 
@@ -307,7 +384,11 @@ struct Stats {
 
 struct Displayed {
     picture: Picture,
+    scene_path: String,
     size: (usize, usize),
+    layers: Vec<(Image, (u32, u32))>,
+    viewport: rendom_gpu::Viewport,
+    bottom_space: u32,
     visible: bool,
     status: Option<String>,
     quality_name: String,
@@ -324,6 +405,7 @@ impl Displayed {
         clock: &PlayClock,
         input: &Input,
         selection: &Selection,
+        free_badge: Option<&str>,
         status: Option<&str>,
         refining: bool,
         now: Instant,
@@ -384,24 +466,35 @@ impl Displayed {
                 help: input.help.then_some(window::HELP),
                 status,
                 details: input.details,
+                free_badge,
                 controls: Controls {
                     selected,
                     resolution,
                     pixels: input.pixels(),
                     fullscreen: input.fullscreen(),
+                    view: selection.view,
+                    fast: scene.quality.way == Way::Fast,
                     menu: input.menu,
                     hovered: input.hovered,
                     pressed: input.pressed,
                 },
             },
         )?;
+        self.layers.clear();
+        self.layers.extend(
+            overlays
+                .iter()
+                .map(|overlay| (overlay.image.clone(), overlay.at)),
+        );
+        self.viewport = input.viewport();
+        self.bottom_space = Layout::reserved(self.size, scale);
         swapchain
             .present_view(
                 &self.picture.image,
                 (self.size.0 as u32, self.size.1 as u32),
                 &overlays,
-                input.viewport(),
-                Layout::reserved(self.size, scale),
+                self.viewport,
+                self.bottom_space,
             )
             .map_err(rendom_render::error::of_card)?;
         Ok(start.elapsed().as_secs_f64() * 1e3)
@@ -419,21 +512,6 @@ fn save_error(error: &Error, path: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     format!("{place} · {message}")
-}
-
-fn tell_position(clock: &PlayClock, displayed: &Displayed, scene: &SceneInfo) -> Value {
-    let frame = displayed.picture.job.frame;
-    json!({
-        "frame": frame,
-        "requested_frame": clock.current_frame(),
-        "seconds": f64::from(frame) / scene.span.fps,
-        "cut": scene.span.cut_at(frame).map(|cut| cut.name.as_str()),
-        "paused": clock.is_paused(),
-        "quality": displayed.quality_name,
-        "size": [displayed.picture.image.desc().width, displayed.picture.image.desc().height],
-        "range": clock.full_range(),
-        "loop": clock.has_loop().then(|| clock.range()),
-    })
 }
 
 fn placement_path() -> Option<PathBuf> {
@@ -467,16 +545,26 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         size: None,
         manual_quality: asked.quality_explicit,
         paused: asked.paused,
+        view: RenderView::Film,
     };
     let live = load_live(&asked, &selection)?;
     if let Some(at) = &asked.at {
         resolve_moment(at, &live.time.time)?;
     }
+    let mut port_note = None;
     let mut control = match Server::bind(asked.port) {
         Ok(server) => Some(server),
-        Err(error) if asked.port_explicit => return Err(error),
         Err(error) => {
             log("play", error.message);
+            port_note = Some(format!(
+                "Port {} is unavailable · open with rendom play --port {}",
+                asked.port,
+                if asked.port == u16::MAX {
+                    super::control::DEFAULT_PORT
+                } else {
+                    asked.port + 1
+                }
+            ));
             None
         }
     };
@@ -536,6 +624,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         asked.clone(),
         selection.clone(),
         StartAt::Initial,
+        None,
         Some(live),
     )?;
     let opened = loop {
@@ -556,6 +645,10 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     files.follow_shaders(&scene.shaders);
     let mut displayed = Displayed {
         picture: opened.picture,
+        scene_path: shown(&asked.scene),
+        layers: Vec::new(),
+        viewport: rendom_gpu::Viewport::Fit,
+        bottom_space: 0,
         size: (w, h),
         visible: false,
         status: None,
@@ -584,7 +677,14 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let mut seek = false;
     let mut clean = false;
     let mut last_poll = now;
-    let mut replies = Vec::new();
+    let mut replies: Vec<Reply> = Vec::new();
+    let mut free: Option<FreeCamera> = None;
+    let mut mark: Option<String> = None;
+    let mut note: Option<Note> = None;
+    let mut play_end = None;
+    let mut last_input = now;
+    let mut was_moving = false;
+    let mut camera_notice: Option<(String, Instant)> = None;
 
     let present = displayed.show(
         &mut window,
@@ -595,6 +695,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         &clock,
         &input,
         &selection,
+        None,
         scene.quality_note,
         false,
         now,
@@ -626,6 +727,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             &scene.span,
             scene.quality.size,
             displayed.picture.job.frame,
+            free.is_some(),
             now,
         );
         let client = window.get_size();
@@ -639,22 +741,184 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         let mut cancel = change.cancel_clean;
         let mut supersede = change.seek && !change.scrubbing;
         seek |= change.seek;
-        if let Some((socket, request)) = control.as_mut().and_then(|server| server.poll(now)) {
-            match request
-                .and_then(|request| request.apply(&mut clock, &scene.span, &scene.time, now))
-            {
-                Ok(true) => {
-                    cancel = true;
-                    supersede = true;
+        if change.owner {
+            if let Some(camera) = &mut free {
+                camera.interrupt();
+            }
+            note = None;
+            for reply in replies.drain(..) {
+                control::reply(
+                    reply.socket,
+                    Err(request_error("The window owner took control")),
+                );
+            }
+        }
+        let mut visual_change = false;
+        match change.camera {
+            Some(CameraAction::Film) => {
+                if free.take().is_some() {
                     seek = true;
-                    repaint = true;
-                    // Reply after presentation so a client can use the returned frame as proof.
-                    replies.push(socket);
+                    supersede = true;
                 }
-                Ok(false) => control::reply(socket, Ok(tell_position(&clock, &displayed, &scene))),
+            }
+            Some(CameraAction::Toggle) => {
+                if free.take().is_none() {
+                    if let Ok(lens) =
+                        camera::film_camera(&scene.source, &scene.time, displayed.picture.job.frame)
+                    {
+                        free = Some(FreeCamera::new(lens, now));
+                    }
+                }
+                seek = true;
+                supersede = true;
+            }
+            Some(CameraAction::Focus(screen)) | Some(CameraAction::Orbit(screen)) => {
+                let frame = displayed.picture.job.frame;
+                let hunt = || -> Result<(Camera, [f32; 3]), Error> {
+                    let state = camera::frame_state(&scene.source, &scene.time, frame)?;
+                    let lens = free.as_ref().map_or(state.camera, FreeCamera::view);
+                    let point = camera::hit(
+                        &state,
+                        lens,
+                        lens.direction(screen, aspect_of(scene.quality.size)),
+                    );
+                    Ok((lens, point))
+                };
+                match hunt() {
+                    Ok((lens, point)) => {
+                        let camera = free.get_or_insert_with(|| FreeCamera::new(lens, now));
+                        if matches!(change.camera, Some(CameraAction::Orbit(_))) {
+                            camera.set_pivot(point);
+                        } else if let Err(error) = camera.look_at(point, now) {
+                            camera_notice = Some((error.message, now + Duration::from_secs(3)));
+                        }
+                        seek = true;
+                    }
+                    Err(error) => {
+                        camera_notice = Some((error.message, now + Duration::from_secs(3)))
+                    }
+                }
+            }
+            Some(CameraAction::Copy) => match copy_camera(&window, &scene, &displayed) {
+                Ok((path, _)) => {
+                    camera_notice = Some((
+                        format!("Camera copied · {}", shown(&path)),
+                        now + Duration::from_secs(3),
+                    ))
+                }
+                Err(error) => camera_notice = Some((error.message, now + Duration::from_secs(3))),
+            },
+            None => (),
+        }
+        let interval = now - last_input;
+        last_input = now;
+        if let Some(camera) = &mut free {
+            let motion = camera.tick(change.motion, interval, now);
+            let moving = camera.flying(now);
+            if clock.is_paused() && (motion || moving != was_moving) {
+                seek = true;
+            }
+            visual_change |= motion || moving != was_moving;
+            was_moving = moving;
+        } else {
+            was_moving = false;
+        }
+
+        let mut settings_from_agent = false;
+        if let Some((socket, request)) = control.as_mut().and_then(|server| server.poll(now)) {
+            let result = request.and_then(|request| {
+                prepare_request(
+                    request,
+                    &scene,
+                    &displayed,
+                    &clock,
+                    &selection,
+                    free.as_ref(),
+                    mark.as_deref(),
+                    now,
+                )
+            });
+            match result {
+                Ok(prepared) => {
+                    let Prepared {
+                        request,
+                        selected,
+                        new_clock,
+                        camera,
+                        next_mark,
+                        temporal,
+                        settings,
+                        once,
+                        view_changed,
+                    } = prepared;
+                    if temporal
+                        || settings
+                        || request.camera.is_some()
+                        || request.focus.is_some()
+                        || view_changed
+                    {
+                        clock = new_clock;
+                        selection = selected;
+                        free = camera;
+                        mark = next_mark;
+                        seek = true;
+                        supersede = true;
+                        cancel = true;
+                        repaint = true;
+                    }
+                    settings_from_agent = settings;
+                    if once.is_some() {
+                        play_end = once;
+                    }
+                    if let Some(full) = request.fullscreen {
+                        input.full(&window, full);
+                        repaint = true;
+                    }
+                    if let Some(pixels) = request.pixels {
+                        input.set_pixels(pixels);
+                        repaint = true;
+                    }
+                    if let Some(message) = request.note {
+                        note = message.map(|(text, expires)| Note {
+                            text,
+                            until: expires.map(|t| now + t),
+                        });
+                        repaint = true;
+                    }
+                    if temporal
+                        || settings
+                        || request.camera.is_some()
+                        || request.focus.is_some()
+                        || request.picture.is_some()
+                        || request.copy_camera
+                        || view_changed
+                    {
+                        replies.push(Reply {
+                            socket,
+                            frame: clock.is_paused().then(|| clock.current_frame()),
+                            camera: free.as_ref().map(FreeCamera::view),
+                            picture: request.picture,
+                            copy: request.copy_camera,
+                            view: selection.view,
+                        });
+                    } else {
+                        control::reply(
+                            socket,
+                            Ok(tell_position(
+                                &clock,
+                                &displayed,
+                                &scene,
+                                mark.as_deref(),
+                                note.as_ref(),
+                                &input,
+                            )),
+                        );
+                    }
+                }
                 Err(error) => control::reply(socket, Err(error)),
             }
         }
+        repaint |= visual_change;
 
         let selection_changed = match change.selection {
             Some(Choice::Quality(quality)) => {
@@ -666,9 +930,23 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 selection.size = Some(size);
                 true
             }
+            Some(Choice::View(view)) => {
+                if view_enabled(view, scene.quality.way == Way::Fast) {
+                    selection.view = view;
+                    seek = true;
+                    supersede = true;
+                } else {
+                    camera_notice = Some((
+                        format!("{} is unavailable at this quality", view.name()),
+                        now + Duration::from_secs(3),
+                    ));
+                }
+                false
+            }
             _ => false,
         };
-        if selection_changed
+        if settings_from_agent
+            || selection_changed
             || (selection.quality == Quality::FILM && was_paused != clock.is_paused())
         {
             selection.paused = clock.is_paused();
@@ -771,6 +1049,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     asked.clone(),
                     selection.clone(),
                     StartAt::Reload(clock.current_frame()),
+                    free.as_ref().map(FreeCamera::view),
                     None,
                 )?,
                 changed: std::mem::take(&mut reload_names),
@@ -781,6 +1060,13 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         if cancel {
             repaint |= clean;
             clean = false;
+        }
+        if play_end.is_some_and(|last| !clock.is_paused() && clock.current_frame() >= last) {
+            let last = play_end.take().expect("range end");
+            clock.set_paused(true, now);
+            clock.seek(last, now);
+            seek = true;
+            supersede = true;
         }
         if let Some(wait) = &mut pending {
             // A scrub may be faster than drawing. Show completed scrub pictures in
@@ -824,6 +1110,12 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             }
                             displayed.quality_name = if picture.job.samples.is_some() {
                                 Quality::FILM.into()
+                            } else if picture.job.moving {
+                                if scene.source.film.distance.is_some() {
+                                    "draft preview".into()
+                                } else {
+                                    "fast preview".into()
+                                }
                             } else {
                                 scene.quality_name.clone()
                             };
@@ -848,11 +1140,33 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             }) || pending
                 .as_ref()
                 .is_some_and(|pending| now - pending.began >= Duration::from_millis(100)));
+        if note
+            .as_ref()
+            .is_some_and(|note| note.until.is_some_and(|until| now >= until))
+        {
+            note = None;
+            repaint = true;
+        }
+        let free_badge = free.as_ref().map(|camera| {
+            camera.speed_feedback(now).map_or_else(
+                || "Free camera · depth of field off".to_owned(),
+                |speed| format!("Free camera · {speed}"),
+            )
+        });
+        let camera_line = camera_notice
+            .as_ref()
+            .filter(|(_, deadline)| now < *deadline)
+            .map(|(message, _)| message.as_str());
+        let mark_info = mark.as_deref().map(|name| format!("Selected  {name}"));
         let setting_wait = candidate
             .as_ref()
             .is_some_and(|candidate| candidate.settings);
         let line = status
             .as_deref()
+            .or(port_note.as_deref())
+            .or(camera_line)
+            .or(note.as_ref().map(|note| note.text.as_str()))
+            .or(mark_info.as_deref())
             .or(setting_wait.then_some("Drawing the selected picture"))
             .or((!clock.is_paused() && selection.quality == Quality::FILM)
                 .then_some("Playing a preview of final"))
@@ -874,6 +1188,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 &clock,
                 &input,
                 &selection,
+                free_badge.as_deref(),
                 line,
                 clean || setting_wait,
                 now,
@@ -882,25 +1197,24 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             stats.presented += 1;
         }
         if pending.is_none() {
+            let picture_job = |frame, samples| Job {
+                frame,
+                samples,
+                camera: free.as_ref().map(FreeCamera::view),
+                moving: samples.is_none()
+                    && (change.scrubbing || free.as_ref().is_some_and(|camera| camera.flying(now))),
+                view: selection.view,
+            };
             let waiting_for_preview =
                 setting_wait && !clock.is_paused() && scene.quality_name == Quality::FILM;
             let job = if waiting_for_preview {
                 None
             } else if seek && status.is_none() {
                 seek = false;
-                Some((
-                    Job {
-                        frame: clock.current_frame(),
-                        samples: None,
-                    },
-                    None,
-                ))
+                Some((picture_job(clock.current_frame(), None), None))
             } else if clock.is_paused() && candidate.is_none() && status.is_none() && clean {
                 Some((
-                    Job {
-                        frame: clock.current_frame(),
-                        samples: Some(scene.final_samples),
-                    },
+                    picture_job(clock.current_frame(), Some(scene.final_samples)),
                     None,
                 ))
             } else if !clock.is_paused() && status.is_none() {
@@ -933,13 +1247,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         ..
                     } => {
                         let frame = scene.span.playable(frame, false);
-                        Some((
-                            Job {
-                                frame,
-                                samples: None,
-                            },
-                            Some((slot, present_at)),
-                        ))
+                        Some((picture_job(frame, None), Some((slot, present_at))))
                     }
                 }
             } else {
@@ -965,15 +1273,54 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         }
 
         if !replies.is_empty()
-            && ((!seek
-                && displayed.picture.job.frame == clock.current_frame()
-                && pending.as_ref().is_none_or(|wait| wait.scheduled.is_some()))
-                || status.is_some())
+            && candidate.is_none()
+            && !seek
+            && status.is_none()
+            && !free.as_ref().is_some_and(|camera| camera.flying(now))
         {
-            let answer = tell_position(&clock, &displayed, &scene);
-            for socket in replies.drain(..) {
-                control::reply(socket, Ok(answer.clone()));
+            let mut retained = Vec::new();
+            for reply in replies.drain(..) {
+                if reply
+                    .frame
+                    .is_some_and(|frame| frame != displayed.picture.job.frame)
+                    || reply.view != displayed.picture.job.view
+                    || reply.camera.is_some() != displayed.picture.job.camera.is_some()
+                {
+                    retained.push(reply);
+                    continue;
+                }
+                let mut answer = tell_position(
+                    &clock,
+                    &displayed,
+                    &scene,
+                    mark.as_deref(),
+                    note.as_ref(),
+                    &input,
+                );
+                let result = (|| {
+                    if reply.copy {
+                        let (path, key) = copy_camera(&window, &scene, &displayed)?;
+                        answer["camera_key"] = key;
+                        answer["camera_file"] = json!(shown(&path));
+                    }
+                    Ok(answer)
+                })();
+                match (result, reply.picture) {
+                    (Ok(mut answer), Some((path, controls))) => {
+                        let snapshot = Snapshot::from(&displayed);
+                        let gpu = gpu.clone();
+                        std::thread::spawn(move || {
+                            let result = snapshot.save(&gpu, &path, controls).map(|()| {
+                                answer["file"] = json!(shown(&path));
+                                answer
+                            });
+                            control::reply(reply.socket, result);
+                        });
+                    }
+                    (result, _) => control::reply(reply.socket, result),
+                }
             }
+            replies = retained;
         }
         std::thread::sleep(WAIT_STEP);
     }

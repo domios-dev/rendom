@@ -1,5 +1,6 @@
 //! `rendom play`: scrub and play a live scene in film time.
 
+mod camera;
 mod control;
 mod player;
 mod timeline;
@@ -256,7 +257,6 @@ struct Asked {
     at: Option<String>,
     paused: bool,
     port: u16,
-    port_explicit: bool,
     tell: Option<String>,
 }
 
@@ -373,7 +373,6 @@ impl Asked {
             at,
             paused,
             port: port_number,
-            port_explicit: port.is_some(),
             tell,
         })
     }
@@ -812,6 +811,7 @@ struct Selection {
     size: Option<[u32; 2]>,
     manual_quality: bool,
     paused: bool,
+    view: rendom_render::View,
 }
 
 struct LiveScene {
@@ -821,6 +821,7 @@ struct LiveScene {
     quality: Quality,
     quality_name: String,
     quality_note: Option<&'static str>,
+    has_distance: bool,
 }
 
 fn load_live(asked: &Asked, selection: &Selection) -> Result<LiveScene, Error> {
@@ -881,18 +882,26 @@ fn load_live(asked: &Asked, selection: &Selection) -> Result<LiveScene, Error> {
         quality,
         quality_name: quality_name.to_owned(),
         quality_note,
+        has_distance,
     })
 }
 
 fn run(words: &[String]) -> Envelope {
     Envelope {
         command: "play".into(),
-        result: Asked::read(words).and_then(|asked| {
-            if let Some(tell) = &asked.tell {
-                return control::tell(asked.port, tell).map(|data| (data, vec![]));
-            }
-            player::execute(asked)
-        }),
+        result: if words
+            .first()
+            .is_some_and(|word| matches!(word.as_str(), "show" | "state" | "picture" | "--ask"))
+        {
+            control::plain(words).map(|data| (data, vec![]))
+        } else {
+            Asked::read(words).and_then(|asked| {
+                if let Some(tell) = &asked.tell {
+                    return control::tell(asked.port, tell).map(|data| (data, vec![]));
+                }
+                player::execute(asked)
+            })
+        },
     }
 }
 

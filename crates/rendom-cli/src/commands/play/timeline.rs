@@ -22,6 +22,7 @@ const RESOLUTIONS: [[u32; 2]; 4] = [[960, 540], [1920, 1080], [3840, 2160], [108
 pub(super) enum Menu {
     Quality,
     Resolution,
+    View,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,6 +50,8 @@ pub(super) enum Choice {
     Resolution([u32; 2]),
     Pixels,
     Fullscreen,
+    Camera,
+    View(rendom_render::View),
     Dismiss,
 }
 
@@ -56,6 +59,7 @@ fn options(menu: Menu) -> usize {
     match menu {
         Menu::Quality => QUALITIES.len(),
         Menu::Resolution => RESOLUTIONS.len(),
+        Menu::View => rendom_render::View::ALL.len(),
     }
 }
 
@@ -73,6 +77,8 @@ pub(super) struct Timeline {
     row: Surface,
     note: Surface,
     popup: Surface,
+    top: Surface,
+    badge: Surface,
     font: Typeface,
 }
 
@@ -87,6 +93,8 @@ impl Default for Timeline {
             row: Surface::default(),
             note: Surface::default(),
             popup: Surface::default(),
+            top: Surface::default(),
+            badge: Surface::default(),
             font: Typeface::from_bytes(font),
         }
     }
@@ -105,6 +113,7 @@ pub(super) struct View<'a> {
     pub help: Option<&'a str>,
     pub status: Option<&'a str>,
     pub details: bool,
+    pub free_badge: Option<&'a str>,
     pub controls: Controls<'a>,
 }
 
@@ -113,6 +122,8 @@ pub(super) struct Controls<'a> {
     pub resolution: [u32; 2],
     pub pixels: bool,
     pub fullscreen: bool,
+    pub view: rendom_render::View,
+    pub fast: bool,
     pub menu: Option<Menu>,
     pub hovered: Option<Choice>,
     pub pressed: Option<Choice>,
@@ -193,21 +204,61 @@ impl Layout {
         })
     }
 
+    fn top_group(self) -> (i32, i32, i32, i32) {
+        let w = self.px(174.0);
+        (
+            self.width - w - self.px(12.0),
+            self.px(12.0),
+            w,
+            self.px(28.0),
+        )
+    }
+
     fn box_for(self, menu: Menu) -> (i32, i32) {
+        if menu == Menu::View {
+            return (self.top_group().0, self.px(66.0));
+        }
         self.controls()[match menu {
             Menu::Quality => 0,
             Menu::Resolution => 1,
+            Menu::View => unreachable!(),
         }]
     }
 
     fn popup_shape(self, menu: Menu) -> (i32, i32, i32, i32) {
         let (x, width) = self.box_for(menu);
+        if menu == Menu::View {
+            return (
+                x,
+                self.px(44.0),
+                self.px(140.0),
+                self.px(30.0) * options(menu) as i32,
+            );
+        }
         let height = (self.px(ROW_HEIGHT) * options(menu) as i32).min(self.top);
         (x, self.top - height, width.max(self.px(80.0)), height)
     }
 
     pub fn click(self, x: f32, y: f32, menu: Option<Menu>, aspect: [u32; 2]) -> Option<Choice> {
         let (x, y) = (x as i32, y as i32);
+        let (tx, ty, tw, th) = self.top_group();
+        if (ty..ty + th).contains(&y) && (tx..tx + tw).contains(&x) {
+            return Some(if x < tx + self.px(66.0) {
+                Choice::Menu(Menu::View)
+            } else {
+                Choice::Camera
+            });
+        }
+        if menu == Some(Menu::View) {
+            let (left, top, width, height) = self.popup_shape(Menu::View);
+            if (top..top + height).contains(&y) && (left..left + width).contains(&x) {
+                let item = ((y - top) / self.px(30.0)) as usize;
+                return rendom_render::View::ALL
+                    .get(item)
+                    .copied()
+                    .map(Choice::View);
+            }
+        }
         let contains = |(left, width)| (left..left + width).contains(&x);
         if (self.top..self.top + self.height).contains(&y) {
             for (bounds, button) in self.transport().into_iter().zip(TRANSPORT) {
@@ -233,6 +284,7 @@ impl Layout {
             let index = ((y - top) / self.px(ROW_HEIGHT)) as usize;
             return match menu {
                 Menu::Quality => QUALITIES.get(index).map(|name| Choice::Quality(name)),
+                Menu::View => None,
                 Menu::Resolution => RESOLUTIONS
                     .get(index)
                     .copied()
@@ -462,7 +514,7 @@ impl Timeline {
         };
         let px = |value| layout.px(value);
         let font = &self.font;
-        let mut overlays = Vec::with_capacity(3);
+        let mut overlays = Vec::with_capacity(5);
         if view.visible {
             let mut canvas = Canvas::new(size.0 as u32, layout.height as u32, BG)?;
             paint_transport(&mut canvas, layout, &view);
@@ -520,8 +572,8 @@ impl Timeline {
                     let font_size = if layout.compact() { 10.0 } else { 12.0 } * scale;
                     font.draw(&mut canvas, x + px(5.0), px(13.0), &text, font_size, colour);
                     if index < 2 {
-                        let caret = x + width - px(10.0);
-                        for (row, len) in [5, 3, 1].into_iter().enumerate() {
+                        let caret = x + width - px(12.0);
+                        for (row, len) in [9, 7, 5, 3, 1].into_iter().enumerate() {
                             canvas.fill_rect(
                                 caret + row as i32,
                                 px(21.0) + row as i32,
@@ -608,20 +660,60 @@ impl Timeline {
             });
         }
 
+        if view.visible || view.free_badge.is_some() {
+            let (x, y, width, height) = layout.top_group();
+            let mut canvas = Canvas::new(width as u32, height as u32, BG)?;
+            let mode = view.controls.view.name();
+            font.draw(&mut canvas, px(8.0), px(6.0), mode, 13.0 * scale, TEXT);
+            for (row, len) in [7, 5, 3, 1].into_iter().enumerate() {
+                canvas.fill_rect(px(50.0) + row as i32, px(13.0) + row as i32, len, 1, DIM);
+            }
+            font.draw(
+                &mut canvas,
+                px(70.0),
+                px(6.0),
+                if view.free_badge.is_some() {
+                    "Free camera"
+                } else {
+                    "Film camera"
+                },
+                13.0 * scale,
+                if view.free_badge.is_some() {
+                    ACCENT
+                } else {
+                    TEXT
+                },
+            );
+            overlays.push(Overlay {
+                image: self.top.upload(gpu, canvas)?,
+                at: (x.max(0) as u32, y as u32),
+            });
+        }
+        if let Some(badge) = view.free_badge {
+            let w = font.measure(badge, 12.0 * scale).0 + px(18.0) as u32;
+            let mut canvas = Canvas::new(w, px(26.0) as u32, BG)?;
+            font.draw(&mut canvas, px(9.0), px(5.0), badge, 12.0 * scale, TEXT);
+            overlays.push(Overlay {
+                image: self.badge.upload(gpu, canvas)?,
+                at: (px(12.0) as u32, px(12.0) as u32),
+            });
+        }
+
         if let Some(menu) = view.controls.menu {
             let (x, top, width, height) = layout.popup_shape(menu);
             if height > 0 {
                 let mut canvas = Canvas::new(width as u32, height as u32, BG)?;
                 let mut row =
                     |index: usize, label: &str, action: Choice, selected: bool, enabled: bool| {
-                        let y = px(ROW_HEIGHT) * index as i32;
+                        let height = if menu == Menu::View { 30.0 } else { ROW_HEIGHT };
+                        let y = px(height) * index as i32;
                         if view.controls.hovered == Some(action) {
                             rounded(
                                 &mut canvas,
                                 px(2.0),
                                 y + px(3.0),
                                 width - px(4.0),
-                                px(38.0),
+                                px(height - 6.0),
                                 px(4.0),
                                 HOT,
                             );
@@ -636,7 +728,7 @@ impl Timeline {
                         font.draw(
                             &mut canvas,
                             px(8.0),
-                            y + px(13.0),
+                            y + px(if menu == Menu::View { 6.0 } else { 13.0 }),
                             label,
                             13.0 * scale,
                             color,
@@ -651,6 +743,24 @@ impl Timeline {
                                 Choice::Quality(name),
                                 name == view.controls.selected,
                                 true,
+                            );
+                        }
+                    }
+                    Menu::View => {
+                        for (i, view_mode) in rendom_render::View::ALL.into_iter().enumerate() {
+                            let available =
+                                super::player::available_view(view_mode, view.controls.fast);
+                            let name = if available {
+                                view_mode.name().to_owned()
+                            } else {
+                                format!("{} · unavailable", view_mode.name())
+                            };
+                            row(
+                                i,
+                                &name,
+                                Choice::View(view_mode),
+                                view_mode == view.controls.view,
+                                available,
                             );
                         }
                     }
@@ -680,7 +790,7 @@ impl Surface {
     fn upload(&mut self, gpu: &Device, canvas: Canvas) -> Result<&Image, Error> {
         let desc = ImageDesc::new(canvas.width(), canvas.height(), Format::Rgba8);
         let pixels = canvas.into_image()?;
-        self.rgba.clear();
+        let mut next = Vec::with_capacity(desc.bytes() as usize);
         for &[r, g, b] in pixels
             .pixels()
             .as_u8()
@@ -688,8 +798,17 @@ impl Surface {
             .as_chunks::<3>()
             .0
         {
-            self.rgba.extend_from_slice(&[r, g, b, 255]);
+            next.extend_from_slice(&[r, g, b, 255]);
         }
+        if self.rgba == next
+            && self
+                .image
+                .as_ref()
+                .is_some_and(|(image, _)| image.desc() == desc)
+        {
+            return Ok(&self.image.as_ref().expect("unchanged panel").0);
+        }
+        self.rgba = next;
         let card_error = rendom_render::error::of_card;
         if self
             .image

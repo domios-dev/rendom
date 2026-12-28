@@ -26,10 +26,79 @@ fn address(port: u16) -> SocketAddrV4 {
     SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum CameraRequest {
+    Film,
+    Free,
+    Pose(rendom_core::Camera, Duration),
+}
+
+#[derive(Default)]
 pub(super) struct Request {
     at: Option<String>,
     paused: Option<bool>,
     loop_points: Option<String>,
+    pub step: Option<i32>,
+    pub once: Option<String>,
+    pub quality: Option<String>,
+    pub resolution: Option<[u32; 2]>,
+    pub pixels: Option<bool>,
+    pub fullscreen: Option<bool>,
+    pub view: Option<rendom_render::View>,
+    pub camera: Option<CameraRequest>,
+    pub focus: Option<Option<String>>,
+    pub note: Option<Option<(String, Option<Duration>)>>,
+    pub copy_camera: bool,
+    pub picture: Option<(std::path::PathBuf, bool)>,
+}
+
+fn duration(value: &Value) -> Result<Duration, Error> {
+    let seconds = value
+        .as_f64()
+        .filter(|s| s.is_finite() && (0.0..=3600.0).contains(s))
+        .ok_or_else(|| usage("seconds must be between 0 and 3600"))?;
+    Ok(Duration::from_secs_f64(seconds))
+}
+
+fn pose(value: &Value) -> Result<CameraRequest, Error> {
+    match value.as_str() {
+        Some("film") => return Ok(CameraRequest::Film),
+        Some("free") => return Ok(CameraRequest::Free),
+        Some(_) => {
+            return Err(usage(
+                "choose film, free, or a camera with pos, target and vfov",
+            ));
+        }
+        _ => (),
+    }
+    let mut object = value
+        .as_object()
+        .cloned()
+        .ok_or_else(|| usage("camera must be an object"))?;
+    let time = object
+        .remove("seconds")
+        .as_ref()
+        .map(duration)
+        .transpose()?
+        .unwrap_or_default();
+    let lens: rendom_core::Camera = serde_json::from_value(Value::Object(object))
+        .map_err(|error| usage(format!("invalid camera: {error}")))?;
+    rendom_scene::check_view_camera(&lens)?;
+    Ok(CameraRequest::Pose(lens, time))
+}
+
+fn resolution(raw: &str) -> Result<[u32; 2], Error> {
+    let (a, b) = raw
+        .split_once(['x', '×'])
+        .ok_or_else(|| usage("resolution needs WIDTHxHEIGHT"))?;
+    match (a.parse(), b.parse()) {
+        (Ok(w), Ok(h))
+            if [[960, 540], [1920, 1080], [3840, 2160], [1080, 1920]].contains(&[w, h]) =>
+        {
+            Ok([w, h])
+        }
+        _ => Err(usage("use 960x540, 1920x1080, 3840x2160 or 1080x1920")),
+    }
 }
 
 impl Request {
@@ -39,11 +108,7 @@ impl Request {
         let object = value
             .as_object()
             .ok_or_else(|| usage("--tell needs a JSON object"))?;
-        let mut request = Self {
-            at: None,
-            paused: None,
-            loop_points: None,
-        };
+        let mut request = Self::default();
         for (name, value) in object {
             let text = || {
                 value
@@ -51,15 +116,68 @@ impl Request {
                     .map(str::to_owned)
                     .ok_or_else(|| usage(format!("{name} needs a string")))
             };
+            let boolean = || {
+                value
+                    .as_bool()
+                    .ok_or_else(|| usage(format!("{name} needs true or false")))
+            };
             match name.as_str() {
                 "at" => request.at = Some(text()?),
                 "loop" => request.loop_points = Some(text()?),
-                "paused" => {
-                    request.paused = Some(
+                "paused" => request.paused = Some(boolean()?),
+                "step" => {
+                    request.step = Some(
                         value
-                            .as_bool()
-                            .ok_or_else(|| usage("paused needs true or false"))?,
+                            .as_i64()
+                            .and_then(|n| i32::try_from(n).ok())
+                            .ok_or_else(|| usage("step needs an integer"))?,
                     )
+                }
+                "once" => request.once = Some(text()?),
+                "quality" => {
+                    let quality = text()?;
+                    rendom_render::Quality::named(&quality)?;
+                    request.quality = Some(quality);
+                }
+                "resolution" => request.resolution = Some(resolution(&text()?)?),
+                "scale" => {
+                    request.pixels = Some(match text()?.as_str() {
+                        "fit" => false,
+                        "1:1" => true,
+                        _ => return Err(usage("scale needs fit or 1:1")),
+                    })
+                }
+                "fullscreen" => request.fullscreen = Some(boolean()?),
+                "view" => request.view = Some(text()?.parse()?),
+                "camera" => request.camera = Some(pose(value)?),
+                "focus" => request.focus = Some((!value.is_null()).then(text).transpose()?),
+                "note" => {
+                    request.note = Some(if value.is_null() {
+                        None
+                    } else if let Some(line) = value.as_str() {
+                        Some((line.to_owned(), None))
+                    } else {
+                        let line = value
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| usage("note needs text"))?
+                            .to_owned();
+                        let time = value.get("seconds").map(duration).transpose()?;
+                        Some((line, time))
+                    })
+                }
+                "copy_camera" => request.copy_camera = boolean()?,
+                "picture" => {
+                    let path = value
+                        .get("out")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| usage("picture needs out"))?;
+                    let controls = value
+                        .get("controls")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    request.picture = Some((path.into(), controls));
                 }
                 _ => return Err(usage(format!("unknown --tell field {name}"))),
             }
@@ -72,6 +190,7 @@ impl Request {
         clock: &mut PlayClock,
         span: &ShotSpan,
         time: &FilmTime,
+        shown: u32,
         now: Instant,
     ) -> Result<bool, Error> {
         let seek = self
@@ -108,11 +227,106 @@ impl Request {
         if let Some(frame) = seek {
             clock.seek(span.playable(frame, true), now);
         }
+        if let Some(step) = self.step {
+            let start = if seek.is_some() {
+                clock.current_frame()
+            } else {
+                shown
+            };
+            let next = clock.step_from(start, step, now);
+            clock.seek(span.playable(next, step >= 0), now);
+        }
         if let Some(paused) = self.paused {
             clock.set_paused(paused, now);
         }
-        Ok(seek.is_some() || self.paused.is_some() || points.is_some())
+        Ok(seek.is_some() || self.paused.is_some() || points.is_some() || self.step.is_some())
     }
+}
+
+pub(super) fn range(text: &str, span: &ShotSpan, time: &FilmTime) -> Result<(u32, u32), Error> {
+    let (a, b) = text
+        .split_once("..")
+        .ok_or_else(|| usage("range needs A..B"))?;
+    let a = span.playable(resolve_moment(a, time)?, true);
+    let b = span.playable(resolve_moment(b, time)?, false);
+    if b < a {
+        return Err(usage("range must contain a playable frame"));
+    }
+    Ok((a, b))
+}
+
+pub(super) fn plain(words: &[String]) -> Result<Value, Error> {
+    let verb = words[0].as_str();
+    let mut fields = serde_json::Map::new();
+    let mut picture = serde_json::Map::new();
+    let mut port = DEFAULT_PORT;
+    let mut args = words[1..].iter();
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--json" => continue,
+            "--paused" | "--play" if verb == "show" => {
+                if fields
+                    .insert("paused".into(), Value::Bool(flag == "--paused"))
+                    .is_some()
+                {
+                    return Err(usage("choose --paused or --play once"));
+                }
+                continue;
+            }
+            "--with-controls" if verb == "picture" => {
+                picture.insert("controls".into(), Value::Bool(true));
+                continue;
+            }
+            _ => (),
+        }
+        let value = args
+            .next()
+            .filter(|s| !s.starts_with("--"))
+            .ok_or_else(|| usage(format!("{flag} needs a value")))?;
+        if flag == "--port" {
+            port = value
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p > 0)
+                .ok_or_else(|| usage("invalid port"))?;
+            continue;
+        }
+        if verb == "picture" && flag == "--out" {
+            picture.insert("out".into(), Value::String(value.clone()));
+            continue;
+        }
+        if verb != "show" {
+            return Err(usage(format!("unknown flag {flag}")));
+        }
+        let name = flag
+            .strip_prefix("--")
+            .ok_or_else(|| usage("expected a flag"))?;
+        let data = match name {
+            "step" => json!(
+                value
+                    .parse::<i32>()
+                    .map_err(|_| usage("step needs an integer"))?
+            ),
+            "fullscreen" => json!(
+                value
+                    .parse::<bool>()
+                    .map_err(|_| usage("fullscreen needs true or false"))?
+            ),
+            "camera" if value.starts_with('{') => {
+                serde_json::from_str(value).map_err(|error| usage(error.to_string()))?
+            }
+            "at" | "loop" | "once" | "quality" | "resolution" | "scale" | "view" | "camera"
+            | "focus" | "note" => Value::String(value.clone()),
+            _ => return Err(usage(format!("unknown flag {flag}"))),
+        };
+        if fields.insert(name.into(), data).is_some() {
+            return Err(usage(format!("{flag} was given twice")));
+        }
+    }
+    if verb == "picture" {
+        fields.insert("picture".into(), Value::Object(picture));
+    }
+    tell(port, &Value::Object(fields).to_string())
 }
 
 pub(super) fn tell(port: u16, raw: &str) -> Result<Value, Error> {
@@ -244,13 +458,13 @@ mod tests {
             strikes: Strikes::default(),
         };
         let request = Request::parse(br#"{"at":"1.5s","paused":true,"loop":"24f..48f"}"#).unwrap();
-        assert!(request.apply(&mut clock, &span, &time, now).unwrap());
+        assert!(request.apply(&mut clock, &span, &time, 0, now).unwrap());
         assert_eq!(
             (clock.current_frame(), clock.is_paused(), clock.range()),
             (36, true, (24, 48))
         );
         let reversed = Request::parse(br#"{"at":"2f","paused":false,"loop":"48f..24f"}"#).unwrap();
-        assert!(reversed.apply(&mut clock, &span, &time, now).is_err());
+        assert!(reversed.apply(&mut clock, &span, &time, 36, now).is_err());
         assert_eq!(
             (clock.current_frame(), clock.is_paused(), clock.range()),
             (36, true, (24, 48))

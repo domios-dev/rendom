@@ -135,6 +135,12 @@ impl<'a> Renderer<'a> {
         Experience { costs: runner.experience(), _kernels: kernels.to_vec() }
     }
 
+    /// Keeps interactive frame submits short so viewport work can use the card between them.
+    pub fn set_live_pace(&mut self) {
+        let runner = self.learned().0;
+        runner.set_pace(rendom_graph::Pace { target_ms: 4.0, depth: 1, share: 1.0, frames: 1 });
+    }
+
     /// Takes over what the renderer before this one has learned. No picture changes by it, only the time. Whoever holds the
     /// experience until then spares the new renderer the making of all shaders that have stayed the same.
     pub fn know(&mut self, experience: Experience) {

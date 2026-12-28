@@ -1,3 +1,4 @@
+use super::camera::Motion;
 use super::timeline::{self, Choice, Menu, Transport};
 use super::{PlayClock, ShotSpan};
 use minifb::{CursorStyle, Key, KeyRepeat, MouseButton, MouseMode, Window};
@@ -15,6 +16,8 @@ pub(super) struct Input {
     pixels: bool,
     pan: (i32, i32),
     panning: bool,
+    looking: bool,
+    orbiting: bool,
     repeat_at: Option<Instant>,
     pub menu: Option<Menu>,
     pub help: bool,
@@ -24,6 +27,15 @@ pub(super) struct Input {
     display: native::Display,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum CameraAction {
+    Toggle,
+    Film,
+    Focus([f32; 2]),
+    Orbit([f32; 2]),
+    Copy,
+}
+
 pub(super) struct Change {
     pub quit: bool,
     pub seek: bool,
@@ -31,6 +43,9 @@ pub(super) struct Change {
     pub cancel_clean: bool,
     pub redraw: bool,
     pub selection: Option<Choice>,
+    pub camera: Option<CameraAction>,
+    pub motion: Motion,
+    pub owner: bool,
 }
 
 impl Input {
@@ -44,6 +59,8 @@ impl Input {
             pixels: false,
             pan: (0, 0),
             panning: false,
+            looking: false,
+            orbiting: false,
             repeat_at: None,
             menu: None,
             help: false,
@@ -81,6 +98,19 @@ impl Input {
         self.display.is_fullscreen()
     }
 
+    pub fn full(&mut self, window: &Window, enabled: bool) {
+        if enabled != self.fullscreen() {
+            self.display.toggle(window);
+        }
+    }
+
+    pub fn set_pixels(&mut self, enabled: bool) {
+        if enabled != self.pixels {
+            self.pixels = enabled;
+            self.pan = (0, 0);
+        }
+    }
+
     pub fn poll(
         &mut self,
         window: &mut Window,
@@ -88,6 +118,7 @@ impl Input {
         span: &ShotSpan,
         aspect: [u32; 2],
         displayed_frame: u32,
+        free: bool,
         now: Instant,
     ) -> Change {
         let keys = window.get_keys_pressed(KeyRepeat::Yes);
@@ -99,15 +130,31 @@ impl Input {
             cancel_clean: !keys.is_empty(),
             redraw: !keys.is_empty(),
             selection: None,
+            camera: None,
+            motion: Motion::default(),
+            owner: !keys.is_empty(),
         };
         if change.quit {
             return change;
         }
 
         let shift = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
+        let ctrl = window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl);
+        let alt = window.is_key_down(Key::LeftAlt) || window.is_key_down(Key::RightAlt);
+        if once(Key::C) {
+            change.camera = Some(if ctrl {
+                CameraAction::Copy
+            } else {
+                CameraAction::Toggle
+            });
+        }
         if once(Key::Escape) {
-            if self.menu.take().is_none() && self.fullscreen() {
-                self.display.toggle(window);
+            if self.menu.take().is_none() {
+                if self.fullscreen() {
+                    self.full(window, false);
+                } else if free {
+                    change.camera = Some(CameraAction::Film);
+                }
             }
             self.help = false;
         }
@@ -126,7 +173,7 @@ impl Input {
             self.details = !self.details;
         }
         if once(Key::F11) {
-            self.display.toggle(window);
+            self.full(window, !self.fullscreen());
             self.last_move = now;
         }
 
@@ -136,7 +183,11 @@ impl Input {
             transport = Some(Transport::Play);
         }
         if once(Key::Home) || once(Key::R) {
-            transport = Some(Transport::Start);
+            if free {
+                change.camera = Some(CameraAction::Film);
+            } else {
+                transport = Some(Transport::Start);
+            }
         }
         if once(Key::End) {
             transport = Some(Transport::End);
@@ -188,7 +239,7 @@ impl Input {
                 .or_else(|| span.cuts.first())
                 .map(|cut| cut.first);
         }
-        if once(Key::S)
+        if (!free && once(Key::S))
             || once(Key::PageUp)
             || once(Key::PageDown)
             || once(Key::Tab)
@@ -229,6 +280,90 @@ impl Input {
         let visible = self.visible(clock.is_paused(), now);
         let size = window.get_size();
         let scale = scale(window);
+        let reserve = timeline::Layout::reserved(size, scale) as usize;
+        let inside_picture = |(x, y): (f32, f32)| {
+            x >= 0.0 && y >= 0.0 && x < size.0 as f32 && y < size.1.saturating_sub(reserve) as f32
+        };
+        let screen = |(x, y): (f32, f32)| {
+            let client_w = size.0.max(1) as f32;
+            let client_h = size.1.saturating_sub(reserve).max(1) as f32;
+            let [w, h] = aspect.map(|side| side as f32);
+            let scale = if self.pixels {
+                1.0
+            } else {
+                (client_w / w).min(client_h / h)
+            };
+            let pan = if self.pixels { self.pan } else { (0, 0) };
+            [
+                ((x - client_w * 0.5 - pan.0 as f32) / (w * scale) + 0.5).clamp(0.0, 1.0),
+                ((y - client_h * 0.5 - pan.1 as f32) / (h * scale) + 0.5).clamp(0.0, 1.0),
+            ]
+        };
+        let over_picture = mouse.is_some_and(inside_picture);
+        if once(Key::F) {
+            change.camera = Some(CameraAction::Focus(
+                mouse.filter(|_| over_picture).map_or([0.5, 0.5], screen),
+            ));
+        }
+        let looking = free && window.is_active() && window.get_mouse_down(MouseButton::Right);
+        let orbiting = free && window.is_active() && down && alt && (self.orbiting || over_picture);
+        let camera_drag = looking || orbiting;
+        if camera_drag && !(self.looking || self.orbiting) {
+            native::capture(window, true);
+            window.set_cursor_visibility(false);
+            if orbiting && let Some(point) = mouse {
+                change.camera = Some(CameraAction::Orbit(screen(point)));
+            }
+        } else if !camera_drag && (self.looking || self.orbiting) {
+            native::capture(window, false);
+            window.set_cursor_visibility(true);
+        }
+        let look = if camera_drag && (self.looking || self.orbiting) {
+            self.mouse
+                .zip(mouse)
+                .map_or([0.0; 2], |((x, y), (a, b))| [a - x, b - y])
+        } else {
+            [0.0; 2]
+        };
+        self.looking = looking;
+        self.orbiting = orbiting;
+        if free && window.is_active() {
+            let axis = |positive, negative| {
+                i8::from(window.is_key_down(positive)) as f32
+                    - i8::from(window.is_key_down(negative)) as f32
+            };
+            let wheel = if over_picture {
+                window.get_scroll_wheel().map_or(0.0, |(_, y)| y.signum())
+            } else {
+                0.0
+            };
+            change.motion = Motion {
+                axes: [
+                    axis(Key::D, Key::A),
+                    axis(Key::W, Key::S),
+                    axis(Key::E, Key::Q),
+                ],
+                look,
+                orbit: orbiting,
+                boost: shift,
+                wheel: if alt { 0.0 } else { wheel },
+                lens: if alt {
+                    wheel
+                } else if window.get_mouse_down(MouseButton::Middle) && over_picture {
+                    self.mouse
+                        .zip(mouse)
+                        .map_or(0.0, |((_, y), (_, b))| (y - b) * 0.1)
+                } else {
+                    0.0
+                },
+            };
+        }
+        change.owner |= (mouse != self.mouse
+            && mouse.is_some_and(|(x, y)| {
+                x >= 0.0 && y >= 0.0 && x < size.0 as f32 && y < size.1 as f32
+            }))
+            || (down && !self.mouse_down)
+            || camera_drag;
         let layout = timeline::Layout::new(size, scale);
         let hover = mouse
             .and_then(|(x, y)| {
@@ -255,7 +390,7 @@ impl Input {
         self.hovered = hover;
 
         if let Some((x, y)) = mouse {
-            if down && !self.mouse_down {
+            if down && !self.mouse_down && !orbiting {
                 let click = layout
                     .filter(|_| visible)
                     .and_then(|layout| layout.click(x, y, self.menu, aspect));
@@ -274,12 +409,12 @@ impl Input {
                         self.menu = (self.menu != Some(menu)).then_some(menu)
                     }
                     Some(Choice::Pixels) => {
-                        self.pixels = !self.pixels;
-                        self.pan = (0, 0);
+                        self.set_pixels(!self.pixels());
                         self.menu = None;
                     }
+                    Some(Choice::Camera) => change.camera = Some(CameraAction::Toggle),
                     Some(Choice::Fullscreen) => {
-                        self.display.toggle(window);
+                        self.full(window, !self.fullscreen());
                         self.menu = None;
                     }
                     Some(Choice::Dismiss) => self.menu = None,
@@ -394,7 +529,7 @@ impl Input {
     }
 }
 
-pub(super) use native::{prepare, scale, screen};
+pub(super) use native::{clipboard, prepare, scale, screen};
 
 #[cfg(windows)]
 mod native {
@@ -478,6 +613,48 @@ mod native {
         }
     }
 
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(window: Handle) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(kind: u32, storage: Handle) -> Handle;
+        fn CloseClipboard() -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalAlloc(flags: u32, bytes: usize) -> Handle;
+        fn GlobalLock(storage: Handle) -> Handle;
+        fn GlobalUnlock(storage: Handle) -> i32;
+        fn GlobalFree(storage: Handle) -> Handle;
+    }
+
+    pub(in crate::commands::play) fn clipboard(window: &Window, text: &str) -> bool {
+        let data: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        unsafe {
+            if OpenClipboard(window.get_window_handle()) == 0 {
+                return false;
+            }
+            let storage = GlobalAlloc(2, data.len() * size_of::<u16>());
+            let address = if storage.is_null() {
+                storage
+            } else {
+                GlobalLock(storage)
+            };
+            let mut done = false;
+            if !address.is_null() {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), address.cast(), data.len());
+                GlobalUnlock(storage);
+                done = EmptyClipboard() != 0 && !SetClipboardData(13, storage).is_null();
+            }
+            if !done && !storage.is_null() {
+                GlobalFree(storage);
+            }
+            CloseClipboard();
+            done
+        }
+    }
+
     #[derive(Default)]
     pub(super) struct Display(Option<(i32, Rect)>);
 
@@ -537,6 +714,9 @@ mod native {
         (1920, 1080, 1.0)
     }
     pub(super) fn capture(_: &Window, _: bool) {}
+    pub(in crate::commands::play) fn clipboard(_: &Window, _: &str) -> bool {
+        false
+    }
     impl Display {
         pub fn is_fullscreen(&self) -> bool {
             false
