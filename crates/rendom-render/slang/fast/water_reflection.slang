@@ -10,6 +10,8 @@ StructuredBuffer<uint> refl_colours;
 RaytracingAccelerationStructure refl_unlit;
 StructuredBuffer<PieceNow> refl_now;
 StructuredBuffer<Named> refl_named;
+StructuredBuffer<Hit> refl_view_hits;
+StructuredBuffer<Shown> refl_view_surfaces;
 StructuredBuffer<Plain> refl_plain;
 StructuredBuffer<Stone> refl_stone;
 StructuredBuffer<Pane> refl_pane;
@@ -115,10 +117,52 @@ WaterReflectionHit reflect_scene(RayDesc ray)
     return hit;
 }
 
-float3 reflected_surface(LookStage st, WaterReflectionHit hit, float3 place, float3 direction)
+// Custom surfaces have already run their own shader for the camera. When
+// the reflected hit is also visible there, reuse its painted tint and emission.
+bool reflected_film(float3 place, uint object, out float3 tint, out float3 emission)
+{
+    tint = float3(0.0);
+    emission = float3(0.0);
+    float3 forward = normalize(cross(frame.up, frame.right));
+    float3 view = place - frame.eye;
+    float depth = dot(view, forward);
+    if (depth <= 1e-4) return false;
+    float3 basis = view * (dot(frame.middle, forward) / depth) - frame.middle;
+    float2 ndc = float2(dot(basis, frame.right) / dot(frame.right, frame.right),
+                        dot(basis, frame.up) / dot(frame.up, frame.up));
+    float2 at = (0.5 + 0.5 * float2(ndc.x, -ndc.y)) * float2(frame.size) - 0.5;
+    if (any(at < -0.5) || any(at >= float2(frame.size) - 0.5)) return false;
+    int2 base = int2(floor(at));
+    float2 share = frac(at);
+    float total = 0.0;
+    [unroll]
+    for (int dy = 0; dy <= 1; dy++)
+        [unroll]
+        for (int dx = 0; dx <= 1; dx++)
+        {
+            uint2 pixel = uint2(clamp(base + int2(dx, dy), int2(0), int2(frame.size) - 1));
+            uint at = index_of(pixel);
+            Hit seen = refl_view_hits[at];
+            if (seen.distance < 0.0 || seen.object != object) continue;
+            // Do not read another face of the object well in front of this one.
+            if (abs(dot(seen.place - place, forward)) > max(0.15, 0.04 * depth)) continue;
+            Surface surface = refl_view_surfaces[at].surface;
+            float w = (dx == 0 ? 1.0 - share.x : share.x) * (dy == 0 ? 1.0 - share.y : share.y);
+            tint += w * surface.colour;
+            emission += w * surface.glow;
+            total += w;
+        }
+    if (total <= 0.0) return false;
+    tint /= total;
+    emission /= total;
+    return true;
+}
+
+float3 reflected_surface(LookStage st, WaterReflectionHit hit, float3 place, float3 direction, float footprint)
 {
     float3 colour = hit.colour;
     float3 glow = float3(0.0);
+    float detail = 1.0;
     uint low = 0u, high = frame.objects;
     while (low < high)
     {
@@ -145,8 +189,18 @@ float3 reflected_surface(LookStage st, WaterReflectionHit hit, float3 place, flo
                 Pane p = refl_pane[n.slot];
                 colour *= 0.01;
                 glow = hit.colour * glowing(p.warmth) * pane_light(hit.seed, p);
+                detail = saturate(p.flame_size / max(footprint, 1e-6));
             }
-            else if (n.family == 7u) colour *= refl_mesh_look[n.slot].tint;
+            else if (n.family == 1001u) colour *= refl_mesh_look[n.slot].tint;
+            else if (n.family >= 5u)
+            {
+                float3 tint, emission;
+                if (reflected_film(place, hit.object, tint, emission))
+                {
+                    colour = tint;
+                    glow = emission;
+                }
+            }
             break;
         }
     }
@@ -158,7 +212,10 @@ float3 reflected_surface(LookStage st, WaterReflectionHit hit, float3 place, flo
     light += rim * facing_rim / PI;
     float side = 1.0 - saturate(dot(n, -direction));
     float drawn = st.rim.draw * smoothstep(1.0 - st.rim.draw_wide, 1.0, side) * saturate(3.0 * facing_rim);
-    return colour * light + glow + (0.25 + colour) * rim * drawn;
+    // A one-ray reflection cannot integrate the stylized edge light over a
+    // pixel. Fade it over the reflected footprint to avoid isolated sparks.
+    float narrow_rim = drawn / (1.0 + footprint / max(st.rim.edge_wide, 0.04));
+    return colour * light + glow * detail + (0.25 + colour) * rim * narrow_rim;
 }
 
 float3 water_reflection(LookStage st, Ray camera, Hit water_hit, Skin water_skin)
@@ -170,7 +227,9 @@ float3 water_reflection(LookStage st, Ray camera, Hit water_hit, Skin water_skin
     WaterReflectionHit hit = reflect_scene(ray);
     float sky_share = smoothstep(0.06, 0.43, water_skin.roughness);
     float3 sky = sky_light(st.sky, way) + moon_glow(st.moon, way) + (1.0 - sky_share) * moon_disc(st.moon, way);
-    float3 light = hit.object == 0u ? sky : lerp(reflected_surface(st, hit, from + hit.distance * way, way), sky, sky_share);
+    float footprint = frame.pixel * (water_hit.distance + hit.distance)
+        + water_skin.roughness * water_skin.roughness * hit.distance;
+    float3 light = hit.object == 0u ? sky : lerp(reflected_surface(st, hit, from + hit.distance * way, way, footprint), sky, sky_share);
     if (sparams.foggy != 0u)
     {
         float span = min(hit.distance, st.fog.far);
@@ -180,5 +239,6 @@ float3 water_reflection(LookStage st, Ray camera, Hit water_hit, Skin water_skin
         light = lerp(air, light, exp(-depth));
     }
     float fresnel = pow(1.0 - saturate(dot(-camera.way, water_skin.normal)), 5.0);
-    return light * lerp(water_skin.mirror, float3(1.0), fresnel);
+    float3 sample = light * lerp(water_skin.mirror, float3(1.0), fresnel);
+    return sample * min(1.0, st.sampling.dots / max(max(sample.r, max(sample.g, sample.b)), 1e-6));
 }

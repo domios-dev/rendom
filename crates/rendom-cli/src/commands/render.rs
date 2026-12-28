@@ -868,6 +868,9 @@ fn tell_fast_limits(data: &mut Value, scene: &rendom_scene::Scene, quality: &Qua
     {
         limits.push("Grains appear directly and are absent from water, mirrors, and glass.");
     }
+    if rendom_look::has_shafts(scene) {
+        limits.push("Fast can show bands in high-contrast fog beams and mottling on foreground silhouettes. Use Final for those shots.");
+    }
     if scene.film.picture.is_some() {
         limits.push("Fast skips the film.picture shader.");
     }
@@ -922,7 +925,7 @@ fn tell_fast_limits(data: &mut Value, scene: &rendom_scene::Scene, quality: &Qua
     }
     if !mirror_only.is_empty() {
         limits.push(format!(
-            "Fast skips mirror-only objects. {}",
+            "Water reflections can show these mirror-only objects. {}",
             mirror_only.join(", ")
         ));
     }
