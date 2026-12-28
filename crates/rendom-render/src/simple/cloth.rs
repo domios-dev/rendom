@@ -1140,8 +1140,21 @@ pub(super) fn history(
     };
     if let Some(sheet) = sheet {
         let first = read(start, &mut supports)?;
-        let history =
-            Arc::new(sheet.history(start, end, first, mesh, ground, supports, read, wind_at)?);
+        let history = Arc::new(sheet.history(
+            start,
+            end,
+            first,
+            mesh,
+            ground,
+            supports,
+            read,
+            wind_at,
+            field.as_ref().is_some_and(|field| {
+                !field.has_sources()
+                    && field.settings.gust_size >= 2.0
+                    && (field.settings.speed != 0.0 || !field.settings.keys.is_empty())
+            }),
+        )?);
         if let Some((directory, disk_key, _)) = prepared {
             rendom_geometry::save_prepared("CLOTH", &directory, disk_key, history.as_ref());
         }
