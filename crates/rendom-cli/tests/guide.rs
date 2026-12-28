@@ -686,7 +686,8 @@ fn guide_lists_are_generated_directly_from_engine_crates() {
         );
     }
     // The list names every code in a page, and a command or a code has its full text.
-    assert!(err_text.stdout.len() <= 6144, "{}", err_text.stdout.len());
+    // One line for each code: it grows with the commands and is still one short read.
+    assert!(err_text.stdout.len() <= 8192, "{}", err_text.stdout.len());
     for code in &err_codes {
         let (family, rest) = code.split_once('.').unwrap();
         let named = err_text.stdout.split_whitespace().any(|word| {
@@ -1226,6 +1227,17 @@ fn seed_voice_and_history(film: &Path, name: &str) {
         let glb = minimal_rigged_retarget_glb();
         std::fs::write(film.join("meshes/src.glb"), &glb).unwrap();
         std::fs::write(film.join("meshes/tgt.glb"), &glb).unwrap();
+    }
+    if name == "retarget joints" {
+        std::fs::write(film.join("actor.glb"), minimal_rigged_retarget_glb()).unwrap();
+        let table = serde_json::json!({
+            "names": ["pelvis", "torso", "head"], "parents": [null, 0, 1], "times": [0.0, 0.5],
+            "people": [{"positions": [
+                [[0.0, 0.0, 0.9], [0.0, 0.0, 1.2], [0.0, 0.0, 1.5]],
+                [[0.0, 0.1, 0.9], [0.0, 0.1, 1.2], [0.0, 0.1, 1.5]],
+            ]}],
+        });
+        std::fs::write(film.join("motion.json"), table.to_string()).unwrap();
     }
     if name.starts_with("scene ") {
         run("rendom scene set still_box.yaw 24 --by ben");
