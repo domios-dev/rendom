@@ -591,3 +591,133 @@ fn mountain_smooth_slope_has_no_level_strata_bands() {
         "steep 50 deg rock wall with snow must not have periodic level contour bands (max_d2={s_max_d2:.4}, sign_flips={s_flips})"
     );
 }
+
+#[test]
+fn drawn_ridges_layer_builds_concave_valley_with_river_and_spurs() {
+    use rendom_model::land::{RidgeCrest, RidgeRiver};
+    let tmp = tempfile::tempdir().unwrap();
+    let spec = LandSpec {
+        schema: LAND_SCHEMA.to_owned(),
+        seed: 11,
+        size: [800.0, 800.0],
+        origin: [0.0, 400.0],
+        grid: 128,
+        detail_grid: None,
+        wind_degrees: 0.0,
+        focus: vec![FocusZone { at: [0.0, 200.0], radius: 150.0, cell: 4.0 }],
+        lod: LodConfig {
+            min_cell: 4.0,
+            max_cell: 32.0,
+            tile_cells: 8,
+            ridge_threshold: 1.5,
+            max_triangles: 60_000,
+            distance_ratio: 0.04,
+        },
+        rings: vec![RingConfig {
+            name: "valley".to_owned(),
+            radius: 600.0,
+            texture_size: 64,
+            ripple_wavelength: None,
+            ripple_strength: None,
+        }],
+        layers: vec![LayerSpec::Ridges {
+            crests: vec![
+                RidgeCrest {
+                    points: vec![[-200.0, 320.0, -80.0], [-100.0, 320.0, -105.0], [-10.0, 320.0, -145.0]],
+                    slope_degrees: Some(36.0),
+                    concavity: Some(2.2),
+                    width: Some(180.0),
+                    spur_strength: Some(0.75),
+                    sharpness: Some(1.0),
+                    skyline_relief: Some(0.22),
+                },
+                RidgeCrest {
+                    points: vec![[30.0, 380.0, -145.0], [140.0, 380.0, -95.0], [240.0, 380.0, -85.0]],
+                    slope_degrees: Some(36.0),
+                    concavity: Some(2.2),
+                    width: Some(180.0),
+                    spur_strength: Some(0.75),
+                    sharpness: Some(1.0),
+                    skyline_relief: Some(0.22),
+                },
+            ],
+            river: Some(RidgeRiver {
+                points: vec![[10.0, 120.0], [20.0, 340.0], [50.0, 620.0]],
+                height: -145.0,
+                width: 32.0,
+                far_width: Some(16.0),
+                depth: 3.0,
+                bank: 28.0,
+            }),
+            valley_height: -142.5,
+            slope_degrees: 36.0,
+            concavity: 2.2,
+            spur_strength: 0.75,
+            spur_spacing: 28.0,
+            sharpness: 1.0,
+            skyline_relief: 0.22,
+            warp: 4.5,
+            blend: BlendMode::Replace,
+            seed_offset: 0,
+        }],
+        material: MaterialSpec {
+            preset: MaterialPreset::Mountain,
+            snow_line: None,
+            ..MaterialSpec::default()
+        },
+        scatter: Vec::new(),
+    };
+    let out = build_land(&spec, tmp.path()).expect("drawn ridges build");
+    assert_eq!(out.report.interior_cracks, 0, "ridges mesh must have zero cracks");
+    assert_eq!(out.report.star_vertices, 0, "ridges mesh must have zero stars");
+    // Verify ZERO folded/flipped triangles across the entire snapped terrain mesh!
+    let mut flipped = 0usize;
+    for &[a, b, c] in &out.mesh.triangles {
+        let pa = out.mesh.corners[a as usize].place;
+        let pb = out.mesh.corners[b as usize].place;
+        let pc = out.mesh.corners[c as usize].place;
+        let area2 = (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0]);
+        if area2 <= 0.0 {
+            flipped += 1;
+        }
+    }
+    assert_eq!(flipped, 0, "ridges mesh must have zero flipped/folded triangles");
+    // Crest control point (-200, 320) stays pinned near drawn height -80 m.
+    let z_crest = out.heightfield.height_at(-200.0, 320.0);
+    assert!(
+        (z_crest - (-80.0)).abs() < 4.0,
+        "crest at (-200,320) expected ~-80 m, got {z_crest:.2}"
+    );
+    // Average elevation across the concave foot (135 m downhill from crest) must sit below the
+    // straight gable midpoint (-126.9 m) while staying dry above the river water plane (-145 m).
+    let foot_xs = [-225.0f32, -210.0, -195.0, -180.0, -165.0];
+    let avg_foot: f32 = foot_xs
+        .iter()
+        .map(|&x| out.heightfield.height_at(x, 185.0))
+        .sum::<f32>()
+        / foot_xs.len() as f32;
+    assert!(
+        avg_foot < -127.0 && avg_foot > -145.0,
+        "average concave foot expected between -145 and -127 m, got {avg_foot:.2}"
+    );
+    // Bold two-faced downhill ribs must carve clear cross-slope relief along the mid-flank.
+    let mut rib_min = f32::INFINITY;
+    let mut rib_max = f32::NEG_INFINITY;
+    for k in 0..25 {
+        let x = -220.0 + k as f32 * 3.5;
+        let z = out.heightfield.height_at(x, 250.0);
+        rib_min = rib_min.min(z);
+        rib_max = rib_max.max(z);
+    }
+    assert!(
+        rib_max - rib_min > 3.5,
+        "downhill ribs must create distinct relief across the slope, got {:.2} m",
+        rib_max - rib_min
+    );
+    // River centreline (20, 340) must sit below water plane -145 m!
+    let z_river = out.heightfield.height_at(20.0, 340.0);
+    assert!(
+        z_river <= -145.5,
+        "river channel at (20,340) expected <= -145.5 m, got {z_river:.2}"
+    );
+}
