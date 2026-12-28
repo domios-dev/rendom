@@ -426,8 +426,10 @@ impl<'a> Fast<'a> {
             .with_copies(geometry.copies())
             .with_meshes(geometry.mesh_skins());
         let foliage = FastFoliage::new(gpu, &mut shaders, film, &world, geometry.loaded_meshes())?;
-        let last = rendom_look::styles::Last::new(look_film, &mut |sources| shaders.kernels_of(sources))?
-            .map(|last| last.with_copies(geometry.copies()));
+        let last = match rendom_look::styles::Last::new(look_film, &mut |sources| shaders.kernels_of(sources))? {
+            Some(last) => Some(last.with_copies(geometry.copies()).with_gpu(gpu)?),
+            None => None,
+        };
         world.at_hand = Vec::new();
         let values = Values::new(gpu, film, &world, &look.piece_values())?;
         let points = FastPoints::new(&mut shaders, film)?;
