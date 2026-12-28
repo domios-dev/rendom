@@ -1435,6 +1435,13 @@ fn seed_voice_and_history(film: &Path, name: &str) {
         )
         .unwrap();
     }
+    if name == "model land" {
+        std::fs::write(
+            film.join("valley.land.json"),
+            r#"{"schema":"rendom.land/1","seed":42,"size":[160,160],"grid":64,"wind_degrees":25,"focus":[{"at":[0,0],"radius":40,"cell":4}],"lod":{"min_cell":4,"max_cell":16,"tile_cells":8},"rings":[{"name":"land","radius":120,"texture_size":64}],"layers":[{"kind":"base","form":"dunes","height":14,"wavelength":60,"style":"mixed","slip_degrees":33}],"material":{"preset":"dunes"}}"#,
+        )
+        .unwrap();
+    }
     if matches!(name, "model views-in" | "model from-views") {
         let (w, h) = (320u32, 80u32);
         let mut rgb = vec![0u8; (w * h * 3) as usize];

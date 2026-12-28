@@ -19,6 +19,7 @@ mod model;
 mod model_body;
 mod model_rounds;
 mod model_formula;
+mod model_land;
 mod model_parts;
 mod model_views;
 pub(crate) mod knobs;
@@ -54,6 +55,7 @@ pub const GROUPS: &[&[Command]] = &[
     model::COMMANDS,
     model_body::COMMANDS,
     model_rounds::COMMANDS,
+    model_land::COMMANDS,
     model_parts::COMMANDS,
     model_views::COMMANDS,
     film::COMMANDS,
