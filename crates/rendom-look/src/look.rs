@@ -2539,6 +2539,22 @@ impl<'a> Look<'a> {
             .threads(size);
     }
 
+    /// Finishes an intermediate picture without changing the light sum used by later samples.
+    pub fn preview(
+        &self,
+        g: &mut Graph,
+        mut sums: Sums,
+        state: &FrameState,
+        size: [u32; 2],
+        samples: u32,
+        frame: u32,
+    ) -> Result<Finished, Error> {
+        let copy = g.temp_buffer("preview light sum", 12 * u64::from(size[0] * size[1]));
+        g.copy(sums.light, copy);
+        sums.light = copy;
+        self.finish(g, sums, state, size, samples, frame)
+    }
+
     /// From the sum of `samples` samples to the picture. `state` is that at the frame's own tick.
     #[allow(clippy::too_many_arguments)]
     pub fn finish(

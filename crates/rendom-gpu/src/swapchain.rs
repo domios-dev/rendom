@@ -24,6 +24,7 @@ struct FrameSync {
     in_flight: vk::Fence,
     /// Keeps the presented GPU image alive until `in_flight` completes on the card.
     kept_src: Option<Image>,
+    kept_band: Option<Image>,
 }
 
 /// Native Vulkan swapchain attached to a window handle.
@@ -105,7 +106,10 @@ impl Device {
             images: Vec::new(),
             format: vk::SurfaceFormatKHR::default(),
             present_mode: vk::PresentModeKHR::FIFO,
-            extent: vk::Extent2D { width: 0, height: 0 },
+            extent: vk::Extent2D {
+                width: 0,
+                height: 0,
+            },
             uncapped,
             frames: Vec::with_capacity(MAX_FRAMES),
             frame_slot: 0,
@@ -202,6 +206,7 @@ fn create_frame_sync(core: &Core) -> Result<FrameSync> {
             image_available,
             in_flight,
             kept_src: None,
+            kept_band: None,
         })
     }
 }
@@ -312,6 +317,7 @@ impl Swapchain {
         }
         for f in &mut self.frames {
             f.kept_src = None;
+            f.kept_band = None;
         }
 
         let old = self.swapchain;
@@ -367,6 +373,16 @@ impl Swapchain {
     ///
     /// Returns `Ok(true)` if a frame was presented, or `Ok(false)` if the window is minimized.
     pub fn present(&mut self, src: &Image, window_size: (u32, u32)) -> Result<bool> {
+        self.present_with_band(src, window_size, None)
+    }
+
+    /// Presents the picture and an optional opaque UI band, anchored to the client bottom.
+    pub fn present_with_band(
+        &mut self,
+        src: &Image,
+        window_size: (u32, u32),
+        band: Option<&Image>,
+    ) -> Result<bool> {
         let core = self.core.clone();
         core.alive()?;
         if window_size.0 == 0 || window_size.1 == 0 {
@@ -390,6 +406,7 @@ impl Swapchain {
         }
         // Previous blit in this slot has finished on the card; release its image handle.
         self.frames[slot].kept_src = None;
+        self.frames[slot].kept_band = None;
 
         let image_available = self.frames[slot].image_available;
         let (image_index, acquire_suboptimal) = match unsafe {
@@ -463,7 +480,7 @@ impl Swapchain {
             // so future frames reusing `src` automatically emit a WAR barrier before overwriting it.
             let mut mem_barriers = Vec::with_capacity(1);
             let mut img_barriers = Vec::with_capacity(2);
-            {
+            for src in std::iter::once(src).chain(band) {
                 let mut t = lock(&src.0.touched);
                 if !t.ready {
                     t.ready = true;
@@ -481,7 +498,8 @@ impl Swapchain {
                     );
                     t.arrived(S::BLIT);
                 }
-                if let Some((src_s, src_a, dst_s, dst_a)) = t.touch(S::BLIT, A::TRANSFER_READ, false)
+                if let Some((src_s, src_a, dst_s, dst_a)) =
+                    t.touch(S::BLIT, A::TRANSFER_READ, false)
                 {
                     mem_barriers.push(
                         vk::MemoryBarrier2::default()
@@ -587,6 +605,54 @@ impl Swapchain {
                 filter,
             );
 
+            if let Some(band) = band {
+                let overlay_barrier = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(S::BLIT)
+                    .src_access_mask(A::TRANSFER_WRITE)
+                    .dst_stage_mask(S::BLIT)
+                    .dst_access_mask(A::TRANSFER_WRITE)];
+                core.dev.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().memory_barriers(&overlay_barrier),
+                );
+                let width = self.extent.width as i32;
+                let height = self.extent.height as i32;
+                let desc = band.desc();
+                let overlay = [vk::ImageBlit {
+                    src_subresource: subresource,
+                    src_offsets: [
+                        vk::Offset3D::default(),
+                        vk::Offset3D {
+                            x: desc.width as i32,
+                            y: desc.height as i32,
+                            z: 1,
+                        },
+                    ],
+                    dst_subresource: subresource,
+                    dst_offsets: [
+                        vk::Offset3D {
+                            x: 0,
+                            y: (height - desc.height as i32).max(0),
+                            z: 0,
+                        },
+                        vk::Offset3D {
+                            x: width,
+                            y: height,
+                            z: 1,
+                        },
+                    ],
+                }];
+                core.dev.cmd_blit_image(
+                    cb,
+                    band.0.image,
+                    vk::ImageLayout::GENERAL,
+                    swap_img,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &overlay,
+                    vk::Filter::NEAREST,
+                );
+            }
+
             // Transition swapchain image TRANSFER_DST_OPTIMAL -> PRESENT_SRC_KHR.
             let to_present = [vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(S::BLIT)
@@ -610,6 +676,7 @@ impl Swapchain {
         }
 
         self.frames[slot].kept_src = Some(src.clone());
+        self.frames[slot].kept_band = band.cloned();
 
         let present_res = unsafe {
             let queue = lock(&core.queue);
@@ -657,6 +724,7 @@ impl Drop for Swapchain {
             let _ = self.core.dev.device_wait_idle();
             for f in &mut self.frames {
                 f.kept_src = None;
+                f.kept_band = None;
             }
             for sem in self.render_finished.drain(..) {
                 self.core.dev.destroy_semaphore(sem, None);
@@ -667,7 +735,8 @@ impl Drop for Swapchain {
                 self.core.dev.destroy_command_pool(f.pool, None);
             }
             if self.swapchain != vk::SwapchainKHR::null() {
-                self.swapchain_loader.destroy_swapchain(self.swapchain, None);
+                self.swapchain_loader
+                    .destroy_swapchain(self.swapchain, None);
             }
             if self.surface != vk::SurfaceKHR::null() {
                 self.surface_loader.destroy_surface(self.surface, None);

@@ -229,3 +229,54 @@ fn the_identities_of_a_long_film_take_less_than_a_second() {
     };
     assert_ne!(inputs.film(), film);
 }
+
+#[test]
+fn progressive_final_matches_the_still_and_stops_at_a_cancelled_checkpoint() {
+    use rendom_gpu::{Device, DeviceOptions, Memory};
+    use rendom_render::{Film, PictureOut, Renderer, for_file};
+    use std::path::Path;
+
+    let (scene, time) = fixture();
+    let film = Film { scene: &scene, time: &time, folder: Path::new(FOLDER) };
+    let gpu = Device::new(DeviceOptions::default()).unwrap();
+    let mut quality = Quality::named(Quality::FILM).unwrap();
+    quality.size = [90, 160];
+    let mut still = Renderer::new(&gpu, film, &quality).unwrap();
+    still.remember(0);
+    let frame = still.start(8).unwrap();
+    let drawn = still.finish(frame).unwrap();
+    let png = for_file(&drawn, quality.file).unwrap();
+    let expected: Vec<u8> = png.color().unwrap().image().pixels().as_u16().unwrap()
+        .iter().map(|&channel| ((u32::from(channel) + 128) / 257) as u8).collect();
+
+    let mut play = Renderer::new(&gpu, film, &quality).unwrap();
+    play.remember(0);
+    play.set_picture_out(PictureOut::GpuImage).unwrap();
+    let mut seen = Vec::new();
+    let cancelled = play.start_progressive(8, |preview| {
+        if let Some((samples, _)) = preview {
+            seen.push(samples);
+            return false;
+        }
+        true
+    });
+    assert!(matches!(cancelled, Err(error) if error.code == "render.cancelled"));
+    assert_eq!(seen, [1]);
+    let frame = play.start_progressive(8, |preview| {
+        if let Some((samples, _)) = preview {
+            seen.push(samples);
+        }
+        true
+    }).unwrap();
+    let (picture, _) = play.finish_gpu_image(frame).unwrap();
+    assert!(seen.ends_with(&[1, 2, 4, 8, 16, 24]), "{seen:?}");
+    let read = gpu.buffer("progressive parity", picture.desc().bytes(), Memory::Readback).unwrap();
+    let mut commands = gpu.commands().unwrap();
+    commands.copy_image_to_buffer(&picture, &read).unwrap();
+    let flight = gpu.submit(commands).unwrap();
+    gpu.wait(&flight, "progressive parity").unwrap();
+    let rgba = read.read().unwrap();
+    let rgb: Vec<u8> = rgba.chunks_exact(4).flat_map(|pixel| pixel[..3].iter().copied()).collect();
+    assert!(rgb == expected, "first mismatch at {:?}",
+        rgb.iter().zip(&expected).position(|(render, still)| render != still));
+}

@@ -198,6 +198,7 @@ pub struct Graph {
     pub(crate) resources: Vec<Resource>,
     pub(crate) passes: Vec<Pass>,
     pub(crate) readbacks: u32,
+    pub(crate) checkpoints: Vec<usize>,
     pub(crate) error: Option<Error>,
 }
 
@@ -451,7 +452,15 @@ impl Graph {
             resources: vec![],
             passes: vec![],
             readbacks: 0,
+            checkpoints: Vec::new(),
             error: None,
+        }
+    }
+
+    /// A boundary where an incremental draw can observe completed work or stop.
+    pub fn checkpoint(&mut self) {
+        if let Some(last) = self.passes.len().checked_sub(1) {
+            self.checkpoints.push(last);
         }
     }
 

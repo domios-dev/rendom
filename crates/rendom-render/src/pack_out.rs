@@ -106,6 +106,29 @@ impl PackOutput {
         Ok(())
     }
 
+    /// A distinct checkpoint image keeps the graph from discarding its write as overwritten.
+    pub fn preview(
+        &self, passes: &mut Passes, picture: BufferId, size: [u32; 2],
+    ) -> Result<Image, Error> {
+        let kernel = self.to_image.as_ref().ok_or_else(|| Error::new(
+            Failure::Usage, "render.picture_out", "progressive preview needs GPU image output",
+            "set PictureOut::GpuImage before drawing",
+        ))?;
+        let image = self.gpu.image("progressive picture", ImageDesc::new(size[0], size[1], Format::Rgba8))
+            .map_err(of_card)?;
+        Self::pack_image(passes, kernel, picture, &image, size);
+        Ok(image)
+    }
+
+    fn pack_image(passes: &mut Passes, kernel: &Kernel, picture: BufferId, image: &Image, size: [u32; 2]) {
+        let dst = passes.image(image);
+        passes.pass("pack_rgba8", kernel)
+            .constants("params", &PackParams { size })
+            .read("picture", picture)
+            .write("out_image", dst)
+            .threads([size[0], size[1], 1]);
+    }
+
     /// Appends the configured picture output operation to `passes`.
     pub fn emit(
         &mut self,
@@ -136,14 +159,7 @@ impl PackOutput {
                     .expect("pack_rgba8 image kernel compiled");
                 let img = self.ring[self.ring_next].clone();
                 self.ring_next = (self.ring_next + 1) % self.ring.len();
-                let dst = passes.image(&img);
-                let params = PackParams { size };
-                passes
-                    .pass("pack_rgba8", kernel)
-                    .constants("params", &params)
-                    .read("picture", picture)
-                    .write("out_image", dst)
-                    .threads([size[0], size[1], 1]);
+                Self::pack_image(passes, kernel, picture, &img, size);
                 Ok(PackedTarget::GpuImage(img))
             }
         }

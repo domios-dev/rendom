@@ -113,6 +113,12 @@
     "height": 347,
     "width": 195
   },
+  "play": {
+    "bytes": 49885,
+    "example_sha256": "3016d187bbb0e9d5fb74cb36956dcb9e9e4977dfa71ac2108c665d4736a9716f",
+    "height": 376,
+    "width": 640
+  },
   "puffs": {
     "bytes": 52883,
     "example_sha256": "52ae08b85263e1a822abe15deec77543a459ecc641e0240e553b91a63b923d97",

@@ -258,6 +258,21 @@ impl<'a> Renderer<'a> {
         }))
     }
 
+    /// Draws a full-quality frame with intermediate GPU pictures, using the same sample sums
+    /// as the normal frame path. The observer returns false to cancel the remaining work.
+    pub fn start_progressive(
+        &mut self,
+        frame: u32,
+        mut observe: impl FnMut(Option<(u32, rendom_gpu::Image)>) -> bool,
+    ) -> Result<Started, Error> {
+        match &mut self.0 {
+            Own::Full(own) => Ok(Started(OwnStarted::Full(Box::new(
+                own.start_progressive(frame, &mut observe)?,
+            )))),
+            _ => self.start(frame),
+        }
+    }
+
     /// Waits for a frame rendered with [`PictureOut::GpuImage`]; zero GPU->CPU pixel readback.
     pub fn finish_gpu_image(
         &mut self,

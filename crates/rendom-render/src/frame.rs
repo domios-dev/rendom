@@ -278,7 +278,7 @@ impl<'a> Full<'a> {
     /// Hands a frame to the card and returns. The next one may be started before this one is
     /// finished.
     pub fn start(&mut self, frame: u32) -> Result<FullStarted, Error> {
-        let started = self.begin(frame);
+        let started = self.begin(frame, None);
         let Err(error) = &started else {
             return started;
         };
@@ -290,10 +290,31 @@ impl<'a> Full<'a> {
         }
         // the memory may have taken the room; without it the frame is as good, only slower
         self.keeper.keep(0);
-        self.begin(frame)
+        self.begin(frame, None)
     }
 
-    fn begin(&mut self, frame: u32) -> Result<FullStarted, Error> {
+    pub(crate) fn start_progressive(
+        &mut self,
+        frame: u32,
+        observe: &mut dyn FnMut(Option<(u32, rendom_gpu::Image)>) -> bool,
+    ) -> Result<FullStarted, Error> {
+        let result = self.begin(frame, Some(observe));
+        if result.is_err() {
+            self.keeper.release();
+            self.baker.forget();
+        }
+        result
+    }
+
+    fn begin(
+        &mut self,
+        frame: u32,
+        mut observe: Option<&mut dyn FnMut(Option<(u32, rendom_gpu::Image)>) -> bool>,
+    ) -> Result<FullStarted, Error> {
+        let cancelled = || Error::new(
+            rendom_core::Failure::Refused, "render.cancelled",
+            "the preview was cancelled", "draw another frame",
+        );
         let Film { scene, time, .. } = self.film;
         let open = time.rate.frame_to_tick(i64::from(frame));
         if open >= time.end {
@@ -403,7 +424,11 @@ impl<'a> Full<'a> {
             None
         };
         let fog_wind = self.parts.look.fog_grid(&mut passes, &first, open)?;
+        let mut previews = Vec::new();
         for sample in 0..rounds {
+            if observe.as_mut().is_some_and(|observe| !observe(None)) {
+                return Err(cancelled());
+            }
             let (tick, state) = if closed {
                 (open, &first)
             } else {
@@ -431,6 +456,18 @@ impl<'a> Full<'a> {
             )?;
             if sample == 0 && !self.picture_only {
                 layers = Some(self.layers(&mut passes, hits, &moment));
+            }
+            if observe.is_some() && sample + 1 < rounds {
+                let taken = sample + 1;
+                // The samples are accumulated once. Show early progress more often.
+                let picture = if taken.is_power_of_two() || taken % 8 == 0 {
+                    let preview = self.parts.look.preview(&mut passes, sums, &first, size, taken, frame)?;
+                    Some((taken, self.pack_out.preview(&mut passes, preview.picture, size)?))
+                } else {
+                    None
+                };
+                previews.push(picture);
+                passes.checkpoint();
             }
         }
         let (ids, depth) = match layers {
@@ -477,7 +514,13 @@ impl<'a> Full<'a> {
         metadata.seed = Some(scene.seed);
         metadata.samples = Some(self.quality.samples);
         metadata.shot = Some(first.shot.to_string());
-        let frame = self.runner.start(passes).map_err(of_card)?;
+        let frame = if let Some(observe) = observe {
+            self.runner.start_with_checkpoints(passes, |index| observe(previews[index].take()))
+                .map_err(of_card)?
+                .ok_or_else(cancelled)?
+        } else {
+            self.runner.start(passes).map_err(of_card)?
+        };
         Ok(FullStarted {
             frame,
             taken: self.keeper.started(&plan),
