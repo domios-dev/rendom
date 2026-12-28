@@ -144,7 +144,7 @@ pub fn build_land_with_hooks(
     {
         let ring = &rings[ring_idx];
         let first_pic = pictures.len() as u32;
-        let baked = bake_ring_textures(spec, &hf, ring, uv_bounds, mat, first_pic);
+        let baked = bake_ring_textures(spec, base_dir, &hf, ring, uv_bounds, mat, first_pic);
         materials.push(baked.material.clone());
         pictures.push(baked.albedo.clone());
         pictures.push(baked.normal.clone());

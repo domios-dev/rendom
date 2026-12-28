@@ -187,6 +187,9 @@ pub struct Seen {
     pub lights: Lights,
     /// What the fog did before these hits; only when the film has a last pass of its own.
     pub(crate) fog: Option<BufferId>,
+    pub(crate) shown: BufferId,
+    pub(crate) named: BufferId,
+    pub(crate) objects: u32,
     bounced: BufferId,
     dull: BufferId,
     front: BufferId,
@@ -309,7 +312,7 @@ pub struct LookFrame {
     time: f32,
     bounce: u32,
     bounces: u32,
-    objects: u32,
+    pub objects: u32,
     lamps: u32,
     spots: u32,
     places: u32,
@@ -404,6 +407,8 @@ struct Walk {
 struct Met {
     /// For the first rays and for each reflection.
     hits: Vec<BufferId>,
+    /// Primary hit surfaces (bounce 0).
+    shown: BufferId,
     /// The answers of the first shadow rays.
     free: BufferId,
     fog: Option<BufferId>,
@@ -686,6 +691,8 @@ struct OurKernels<K = Kernel> {
     small: K,
     blur: K,
     last: K,
+    combine_glow: K,
+    last_combined: K,
 }
 
 impl<K> OurKernels<K> {
@@ -700,7 +707,7 @@ impl<K> OurKernels<K> {
     ) -> Self {
         let finish = |part: &str| {
             let mut s = source("finish");
-            for p in ["DIVIDE", "SMALL", "BLUR", "LAST"] {
+            for p in ["DIVIDE", "SMALL", "BLUR", "LAST", "COMBINE_GLOW", "LAST_COMBINED"] {
                 s = s.define(p, u32::from(p == part));
             }
             s
@@ -768,6 +775,8 @@ impl<K> OurKernels<K> {
             small: add(finish("SMALL")),
             blur: add(finish("BLUR")),
             last: add(finish("LAST")),
+            combine_glow: add(finish("COMBINE_GLOW")),
+            last_combined: add(finish("LAST_COMBINED")),
         }
     }
 
@@ -801,6 +810,8 @@ impl<K> OurKernels<K> {
             small: f(self.small),
             blur: f(self.blur),
             last: f(self.last),
+            combine_glow: f(self.combine_glow),
+            last_combined: f(self.last_combined),
         }
     }
 }
@@ -990,6 +1001,12 @@ impl<'g, 'k> Bind<'g, 'k> {
     pub(crate) fn update(mut self, name: &str, id: impl Into<Id>) -> Self {
         if self.wants(name) {
             self.pass = self.pass.update(name, id);
+        }
+        self
+    }
+    pub(crate) fn sampler(mut self, name: &str, f: rendom_gpu::Filter) -> Self {
+        if self.wants(name) {
+            self.pass = self.pass.sampler(name, f);
         }
         self
     }
@@ -1794,6 +1811,9 @@ impl<'a> Look<'a> {
                 clusters: w.clusters,
             },
             fog: met.fog,
+            shown: met.shown,
+            named: v.named,
+            objects: frame.objects,
             bounced: w.bounced,
             dull: w.dull,
             front: w.front,
@@ -2176,7 +2196,7 @@ impl<'a> Look<'a> {
         let per_pixel =
             |g: &mut Graph, name: &str, bytes: u64| g.temp_buffer(name, bytes * u64::from(pixels));
         let air = v.foggy() || self.film.scene.film.air.is_some();
-        let (mut all_hits, mut fog, mut first_free) = (Vec::new(), None, None);
+        let (mut all_hits, mut first_shown, mut fog, mut first_free) = (Vec::new(), None, None, None);
         for bounce in 0..=frame.bounces {
             frame.bounce = bounce;
             let frame = &*frame;
@@ -2209,6 +2229,9 @@ impl<'a> Look<'a> {
             }
 
             let shown = made.map_or_else(|| per_pixel(g, "shown", SHOWN), |[_, shown]| shown);
+            if bounce == 0 {
+                first_shown = Some(shown);
+            }
             if made.is_none() {
                 self.materials(
                     g, v, frame, geometry.skins(hits), &meshes, pieces,
@@ -2379,6 +2402,7 @@ impl<'a> Look<'a> {
         }
         Met {
             hits: all_hits,
+            shown: first_shown.expect("bounce 0"),
             free: first_free.expect("a path has at least one thing to meet"),
             fog,
         }
@@ -3204,6 +3228,95 @@ impl<'a> Look<'a> {
             glows.push(full);
         }
         ([glows[0], glows[1], glows[2]], small)
+    }
+
+    /// Runs the 3-ring bloom pyramid in `Rgba16Float` and merges all 3 weighted rings into one
+    /// `Rgba16Float` image at `small` resolution so full-resolution finish does a single hardware bilinear sample.
+    pub fn fast_bloom_combined(
+        &self,
+        g: &mut Graph,
+        mean: ImageId,
+        post: BufferId,
+        size: [u32; 2],
+        frame: u32,
+    ) -> (ImageId, [u32; 2]) {
+        let rows = 480.min(size[1]);
+        let small = [
+            ((size[0] * rows) as f32 / size[1] as f32).round().max(1.0) as u32,
+            rows,
+        ];
+        let f = Finish {
+            size,
+            small,
+            frame,
+            share: 1.0,
+            way: 0,
+        };
+        let tiny = ImageDesc::new(small[0], small[1], Format::Rgba16Float);
+        let start = g.temp_image("small", tiny);
+        Bind::new(g, "bloom", &self.ours.small)
+            .constants("finish", &f)
+            .read("picture", mean)
+            .write("result", start)
+            .threads(small);
+        let mut glows = Vec::with_capacity(3);
+        for ring in 0..3 {
+            let (half, full) = (g.temp_image("blur", tiny), g.temp_image("glow", tiny));
+            for (way, from, to) in [(0, start, half), (1, half, full)] {
+                let f = Finish {
+                    way: ring * 2 + way,
+                    ..f
+                };
+                Bind::new(g, "bloom", &self.ours.blur)
+                    .constants("finish", &f)
+                    .read("post", post)
+                    .read("picture", from)
+                    .write("result", to)
+                    .threads(small);
+            }
+            glows.push(full);
+        }
+        let combined = g.temp_image("glow combined", tiny);
+        Bind::new(g, "bloom", &self.ours.combine_glow)
+            .constants("finish", &f)
+            .read("post", post)
+            .read("glow0", glows[0])
+            .read("glow1", glows[1])
+            .read("glow2", glows[2])
+            .write("result", combined)
+            .threads(small);
+        (combined, small)
+    }
+
+    /// Runs the engine's float3 sRGB finish pass using a pre-combined bloom image + hardware linear sampler.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fast_finish_rgb32f_combined(
+        &self,
+        g: &mut Graph,
+        mean: ImageId,
+        glow: ImageId,
+        post: BufferId,
+        size: [u32; 2],
+        small: [u32; 2],
+        frame: u32,
+    ) -> BufferId {
+        let f = Finish {
+            size,
+            small,
+            frame,
+            share: 1.0,
+            way: 0,
+        };
+        let out = g.temp_buffer("picture", 12 * u64::from(size[0] * size[1]));
+        Bind::new(g, "finish", &self.ours.last_combined)
+            .constants("finish", &f)
+            .read("post", post)
+            .read("picture", mean)
+            .read("glow", glow)
+            .sampler("linear_sampler", rendom_gpu::Filter::Linear)
+            .write("result", out)
+            .threads(size);
+        out
     }
 
     /// Runs the engine's float3 sRGB finish pass (`bloom + tone_curve + grain`) for 16-bit PNG / EXR output.

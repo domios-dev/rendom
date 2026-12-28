@@ -146,6 +146,12 @@ pub(crate) enum Work {
         groups: [u32; 3],
         whole: bool,
     },
+    DispatchIndirect {
+        kernel: Kernel,
+        inputs: Vec<(String, Input)>,
+        indirect_buffer: Id,
+        offset: u64,
+    },
     Render {
         width: u32,
         height: u32,
@@ -777,37 +783,21 @@ impl<'g> PassBuilder<'g> {
         self
     }
 
-    /// How many threads to run, normally the size of the image; ends the declaration. Rounded up to whole groups, so
-    /// the shader must check that it is inside.
-    pub fn threads(self, threads: [u32; 3]) {
-        let PassBuilder {
-            graph,
-            name,
-            kernel,
-            inputs,
-            uses,
-            whole,
-            place,
-        } = self;
+    fn validate_bindings(&mut self) {
         let mut wrong = |code, m: String, next: String| {
-            graph.fail(Error::new(code, format!("Pass '{name}': {m}"), next), place)
+            self.graph
+                .fail(Error::new(code, format!("Pass '{}': {m}", self.name), next), self.place)
         };
-        if threads.contains(&0) {
-            wrong(
-                "graph.no_threads",
-                format!("it would run {threads:?} threads, that is nothing"),
-                "Leave the pass out when there is nothing to do.".into(),
-            );
-        }
-        let mut n = uses.iter();
-        for (param, input) in &inputs {
+        let mut n = self.uses.iter();
+        for (param, input) in &self.inputs {
             let used = if let Input::Resource(_) = input {
                 n.next().map(|u| u.1)
             } else {
                 None
             };
-            let Some(p) = kernel.layout().param(param) else {
-                let names: Vec<_> = kernel
+            let Some(p) = self.kernel.layout().param(param) else {
+                let names: Vec<_> = self
+                    .kernel
                     .layout()
                     .params
                     .iter()
@@ -815,7 +805,7 @@ impl<'g> PassBuilder<'g> {
                     .collect();
                 wrong(
                     "graph.binding",
-                    format!("{} has no input '{param}'", kernel.name()),
+                    format!("{} has no input '{param}'", self.kernel.name()),
                     format!("Its inputs are: {}.", names.join(", ")),
                 );
                 continue;
@@ -842,24 +832,32 @@ impl<'g> PassBuilder<'g> {
                 _ => {}
             }
         }
-        for (param, input) in &inputs {
-            let size = match kernel.layout().param(param).map(|p| p.kind) {
+        for (param, input) in &self.inputs {
+            let size = match self.kernel.layout().param(param).map(|p| p.kind) {
                 Some(ParamKind::Push { size } | ParamKind::Constants { size }) => size as usize,
                 _ => continue,
             };
             if let Input::Value(Binding::Constants(b)) = input
                 && b.len() != size
             {
-                wrong("graph.constants_size", format!("{} wants {size} bytes for '{param}' and got {}", kernel.name(), b.len()), "Give the Rust struct #[repr(C)] and the same fields in the same order as the Slang struct.".into());
+                wrong(
+                    "graph.constants_size",
+                    format!(
+                        "{} wants {size} bytes for '{param}' and got {}",
+                        self.kernel.name(),
+                        b.len()
+                    ),
+                    "Give the Rust struct #[repr(C)] and the same fields in the same order as the Slang struct.".into(),
+                );
             }
         }
-        for p in &kernel.layout().params {
-            if !inputs.iter().any(|(n, _)| *n == p.name) {
+        for p in &self.kernel.layout().params {
+            if !self.inputs.iter().any(|(n, _)| *n == p.name) {
                 wrong(
                     "graph.binding",
                     format!(
                         "{} wants '{}' ({:?}) and got nothing",
-                        kernel.name(),
+                        self.kernel.name(),
                         p.name,
                         p.kind
                     ),
@@ -870,6 +868,31 @@ impl<'g> PassBuilder<'g> {
                 );
             }
         }
+    }
+
+    /// How many threads to run, normally the size of the image; ends the declaration. Rounded up to whole groups, so
+    /// the shader must check that it is inside.
+    pub fn threads(mut self, threads: [u32; 3]) {
+        if threads.contains(&0) {
+            self.graph.fail(
+                Error::new(
+                    "graph.no_threads",
+                    format!("Pass '{}': it would run {threads:?} threads, that is nothing", self.name),
+                    "Leave the pass out when there is nothing to do.",
+                ),
+                self.place,
+            );
+        }
+        self.validate_bindings();
+        let PassBuilder {
+            graph,
+            name,
+            kernel,
+            inputs,
+            uses,
+            whole,
+            place,
+        } = self;
         let t = kernel.layout().threads;
         let groups = [0, 1, 2].map(|i| threads[i].div_ceil(t[i]));
         graph.push(
@@ -879,6 +902,32 @@ impl<'g> PassBuilder<'g> {
                 inputs,
                 groups,
                 whole,
+            },
+            uses,
+            place,
+        );
+    }
+
+    /// Dispatches the compute kernel using `[x, y, z]` group counts stored in `indirect_buffer` at byte `offset`.
+    pub fn dispatch_indirect(mut self, indirect_buffer: BufferId, offset: u64) {
+        self.validate_bindings();
+        self.uses.push((indirect_buffer.0, Use::Read));
+        let PassBuilder {
+            graph,
+            name,
+            kernel,
+            inputs,
+            uses,
+            place,
+            ..
+        } = self;
+        graph.push(
+            &name,
+            Work::DispatchIndirect {
+                kernel,
+                inputs,
+                indirect_buffer: indirect_buffer.0,
+                offset,
             },
             uses,
             place,

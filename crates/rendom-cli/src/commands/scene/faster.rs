@@ -2864,9 +2864,10 @@ fn answer(words: &Words) -> Answer {
         }
 
         // Keep-only-if-improved gate: never keep a step that neither speeds up drawing nor saves memory
-        // (except explicit single-step `--take` on tiny scenes where timing noise is sub-0.1ms and structural work was requested).
+        // (except steps asked for by name with `--take`: the picture is equal, the measured times are told, and a busy
+        // card must not decide in place of the person who asked).
         let improved = saved_ms > 0.05 || saved_mb > 0.5;
-        let explicitly_requested = take_filter.is_some() && saved_ms >= -0.25 && saved_mb >= -0.5;
+        let explicitly_requested = take_filter.is_some();
         if !improved && !explicitly_requested {
             log(
                 "faster",

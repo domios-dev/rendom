@@ -1198,7 +1198,7 @@ pub fn bake_overhang_layer(
 
 /// Loads an 8-bit or 16-bit PNG relief picture into a grayscale height field `[0, 1]`
 /// and de-lit RGB buffer, seamlessly mirrored-tiled to `out_size x out_size` so photo-real
-/// rock striations and fractures wrap cleanly without seams (Vasari's rule).
+/// rock striations and fractures wrap cleanly without seams.
 fn load_relief_picture(path: &std::path::Path, out_size: usize) -> Option<(Vec<[f32; 3]>, Vec<f32>)> {
     let file = std::fs::File::open(path).ok()?;
     let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
@@ -1300,7 +1300,7 @@ fn load_relief_picture(path: &std::path::Path, out_size: usize) -> Option<(Vec<[
 
 /// Builds a PBR material + tangent-space normal map for overhang parts.
 /// When `relief_path` is provided, bakes de-lit albedo and sharp Sobel normal relief directly
-/// from the picture (Vasari's rule); otherwise uses deterministic procedural stone grain.
+/// from the picture; otherwise uses deterministic procedural stone grain.
 pub fn bake_overhang_material(
     seed: u32,
     first_picture_idx: u32,

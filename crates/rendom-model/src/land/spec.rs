@@ -462,7 +462,7 @@ pub enum LayerSpec {
         #[serde(default)]
         fracture_joints: bool,
     },
-    /// Stream-power tectonic uplift vs. fluvial river incision (Cordonnier et al. 2016):
+    /// Stream-power tectonic uplift vs. fluvial river incision:
     /// leaf-vein branching valleys and sharp divides obeying optional skyline constraints.
     Uplift {
         #[serde(default = "default_uplift_iters")]
@@ -604,7 +604,7 @@ pub enum LayerSpec {
         #[serde(default)]
         seed_offset: u32,
     },
-    /// Additive growth morphogenesis: DLA dendritic ridges, Gray-Scott reaction-diffusion
+    /// Additive growth morphogenesis: dendritic ridges, reaction-diffusion
     /// plateaus, logarithmic shell spirals, and faceted crystal clusters.
     Growth {
         #[serde(default)]
@@ -681,7 +681,7 @@ pub enum LayerSpec {
         #[serde(default)]
         seed_offset: u32,
         /// Optional path to a rock/stone relief picture PNG used to bake de-lit albedo
-        /// and high-frequency tangent-space normals onto the overhang surface (Vasari's rule).
+        /// and high-frequency tangent-space normals onto the overhang surface.
         #[serde(default)]
         relief_picture: Option<String>,
         #[serde(default = "default_relief_strength")]
@@ -1010,6 +1010,15 @@ pub struct MaterialSpec {
     /// Snowline elevation (metres); above this gentle slopes receive snow.
     #[serde(default)]
     pub snow_line: Option<f32>,
+    /// Optional tileable photo-like rock normal map PNG blended onto steep bare rock walls (>34 deg).
+    #[serde(default)]
+    pub rock_normal_file: Option<String>,
+    /// Tile repeat size in metres for `rock_normal_file` (default 28.0 m).
+    #[serde(default)]
+    pub rock_normal_scale: Option<f32>,
+    /// Strength of `rock_normal_file` blend on steep rock (0..2, default 0.85).
+    #[serde(default)]
+    pub rock_normal_strength: Option<f32>,
 }
 
 fn default_ao_strength() -> f32 {
@@ -1032,6 +1041,9 @@ impl Default for MaterialSpec {
             strata_scale: None,
             strata_strength: None,
             snow_line: None,
+            rock_normal_file: None,
+            rock_normal_scale: None,
+            rock_normal_strength: None,
         }
     }
 }
@@ -1071,17 +1083,17 @@ impl MaterialSpec {
                 snow_line: None,
             },
             MaterialPreset::Mountain => ResolvedMaterial {
-                colour_low: [0.16, 0.22, 0.12],
-                colour_high: [0.34, 0.33, 0.31],
-                colour_steep: [0.21, 0.20, 0.21],
-                colour_wet: [0.10, 0.15, 0.08],
-                colour_wind: [0.42, 0.41, 0.40],
-                roughness: 0.85,
-                ao_strength: 0.42,
+                colour_low: [0.10, 0.14, 0.08],
+                colour_high: [0.28, 0.25, 0.22],
+                colour_steep: [0.16, 0.14, 0.13],
+                colour_wet: [0.09, 0.11, 0.08],
+                colour_wind: [0.24, 0.22, 0.20],
+                roughness: 0.90,
+                ao_strength: 0.48,
                 ripple_wavelength: 0.0,
                 ripple_strength: 0.0,
-                strata_scale: 28.0,
-                strata_strength: 0.28,
+                strata_scale: 0.0,
+                strata_strength: 0.0,
                 snow_line: Some(1200.0),
             },
             MaterialPreset::Canyon => ResolvedMaterial {
@@ -1509,23 +1521,19 @@ impl LandSpec {
             bounds: None,
         }];
         if matches!(preset, MaterialPreset::Mountain | MaterialPreset::Canyon) && relief >= 80.0 {
-            layers.push(LayerSpec::RockCliff {
-                min_slope_degrees: 40.0,
-                amplitude: (relief * 0.011).clamp(4.0, 28.0),
-                strata_scale: (relief * 0.017).clamp(12.0, 48.0),
-                crack_scale: (relief * 0.022).clamp(16.0, 62.0),
-                min_height: Some(min_height + relief * 0.14),
-                seed_offset: 19,
-                fracture_joints: false,
-            });
-            layers.push(LayerSpec::RockCliff {
-                min_slope_degrees: 45.0,
-                amplitude: (relief * 0.0045).clamp(2.0, 12.0),
-                strata_scale: (relief * 0.007).clamp(6.0, 20.0),
-                crack_scale: (relief * 0.009).clamp(8.0, 24.0),
-                min_height: Some(min_height + relief * 0.16),
-                seed_offset: 73,
-                fracture_joints: false,
+            // Let the real elevation speak: gentle fall-line hydraulic erosion carves crisp
+            // couloirs, drainage ribs, and talus gullies without adding artificial pebble-like lumps.
+            layers.push(LayerSpec::Erosion {
+                iterations: 55,
+                rain: 0.008,
+                evaporation: 0.035,
+                capacity: 2.2,
+                dissolve: 0.14,
+                deposit: 0.22,
+                talus_degrees: 44.0,
+                thermal_iterations: 6,
+                thermal_rate: 0.12,
+                gpu: true,
             });
         }
         if let Some([fx, fy, fw, fd]) = flatten {
@@ -1543,16 +1551,17 @@ impl LandSpec {
             ..MaterialSpec::default()
         };
         if preset == MaterialPreset::Mountain {
-            material.colour_low = Some([0.16, 0.21, 0.11]);
-            material.colour_high = Some([0.34, 0.29, 0.25]);
-            material.colour_steep = Some([0.17, 0.14, 0.12]);
-            material.colour_wet = Some([0.12, 0.15, 0.10]);
-            material.colour_wind = Some([0.28, 0.24, 0.21]);
-            material.roughness = Some(0.88);
-            material.ao_strength = 0.56;
-            material.strata_scale = Some((relief * 0.018).clamp(12.0, 48.0));
-            material.strata_strength = Some(0.46);
-            material.snow_line = Some(min_height + relief * 0.35);
+            material.colour_low = Some([0.10, 0.14, 0.08]);
+            material.colour_high = Some([0.28, 0.25, 0.22]);
+            material.colour_steep = Some([0.16, 0.14, 0.13]);
+            material.colour_wet = Some([0.09, 0.11, 0.08]);
+            material.colour_wind = Some([0.24, 0.22, 0.20]);
+            material.roughness = Some(0.90);
+            material.ao_strength = 0.50;
+            // Zero level strata by default; steep rock detail comes from erosion + fine fracture normal!
+            material.strata_scale = Some(0.0);
+            material.strata_strength = Some(0.0);
+            material.snow_line = Some(min_height + relief * 0.42);
         }
 
         let rings = if span >= 8000.0 {

@@ -1,8 +1,8 @@
 //! Per-ring texture baking (albedo, tangent-space normal with micro-ripples/grain,
 //! roughness, horizon-angle AO) and standalone mask + 16-bit heightmap PNG export.
 
-use crate::land::height::{DualHeightField, perlin2, smoothstep};
-use crate::land::spec::{LandSpec, ResolvedMaterial, RingConfig};
+use crate::land::height::{DualHeightField, multi_noise, perlin2, smoothstep};
+use crate::land::spec::{LandSpec, MaterialPreset, NoiseMode, ResolvedMaterial, RingConfig};
 use crate::{png, save};
 use rayon::prelude::*;
 use rendom_core::{Error, Failure};
@@ -123,15 +123,87 @@ pub struct BakedRingTextures {
     pub ao: Picture,
 }
 
+/// Decoded RGB normal picture used to blend photo-like rock micro-normals onto steep cliffs.
+struct NormalTile {
+    width: usize,
+    height: usize,
+    /// Packed tangent-space `[nx, ny, nz]` in `[-1, 1]`.
+    normals: Vec<[f32; 3]>,
+}
+
+impl NormalTile {
+    fn load(path: &Path) -> Option<Self> {
+        let bytes = std::fs::read(path).ok()?;
+        let dec = png::Decoder::new(std::io::Cursor::new(&bytes));
+        let mut reader = dec.read_info().ok()?;
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).ok()?;
+        let w = info.width as usize;
+        let h = info.height as usize;
+        let ch = match info.color_type {
+            png::ColorType::Rgb => 3,
+            png::ColorType::Rgba => 4,
+            _ => return None,
+        };
+        if info.bit_depth != png::BitDepth::Eight {
+            return None;
+        }
+        let mut normals = Vec::with_capacity(w * h);
+        for i in 0..w * h {
+            let o = i * ch;
+            let nx = (buf[o] as f32 / 255.0) * 2.0 - 1.0;
+            let ny = (buf[o + 1] as f32 / 255.0) * 2.0 - 1.0;
+            let nz = ((buf[o + 2] as f32 / 255.0) * 2.0 - 1.0).max(0.05);
+            normals.push([nx, ny, nz]);
+        }
+        Some(Self { width: w, height: h, normals })
+    }
+
+    fn sample(&self, u: f32, v: f32) -> [f32; 3] {
+        let u = u.rem_euclid(1.0);
+        let v = v.rem_euclid(1.0);
+        let fx = u * self.width as f32;
+        let fy = v * self.height as f32;
+        let x0 = (fx.floor() as usize) % self.width;
+        let y0 = (fy.floor() as usize) % self.height;
+        let x1 = (x0 + 1) % self.width;
+        let y1 = (y0 + 1) % self.height;
+        let tx = fx - fx.floor();
+        let ty = fy - fy.floor();
+        let a = self.normals[y0 * self.width + x0];
+        let b = self.normals[y0 * self.width + x1];
+        let c = self.normals[y1 * self.width + x0];
+        let d = self.normals[y1 * self.width + x1];
+        let lerp = |p: f32, q: f32, t: f32| p + (q - p) * t;
+        [
+            lerp(lerp(a[0], b[0], tx), lerp(c[0], d[0], tx), ty),
+            lerp(lerp(a[1], b[1], tx), lerp(c[1], d[1], tx), ty),
+            lerp(lerp(a[2], b[2], tx), lerp(c[2], d[2], tx), ty),
+        ]
+    }
+}
+
 /// Bakes albedo, tangent-space normal, metallicRoughness, and horizon AO textures for one ring.
 pub fn bake_ring_textures(
     spec: &LandSpec,
+    base_dir: &Path,
     hf: &DualHeightField,
     ring: &RingConfig,
     uv_bounds: [f32; 4],
     mat: ResolvedMaterial,
     first_picture_idx: u32,
 ) -> BakedRingTextures {
+    let rock_tile = spec.material.rock_normal_file.as_ref().and_then(|f| {
+        let p = if Path::new(f).is_absolute() {
+            std::path::PathBuf::from(f)
+        } else {
+            base_dir.join(f)
+        };
+        NormalTile::load(&p)
+    });
+    let rock_tile_scale = spec.material.rock_normal_scale.unwrap_or(28.0).max(1.0);
+    let rock_tile_strength = spec.material.rock_normal_strength.unwrap_or(0.85).clamp(0.0, 2.0);
+    let is_mountain = spec.material.preset == MaterialPreset::Mountain;
     let size = ring.texture_size as usize;
     let bw = (uv_bounds[2] - uv_bounds[0]).max(1e-3);
     let bh = (uv_bounds[3] - uv_bounds[1]).max(1e-3);
@@ -187,19 +259,118 @@ pub fn bake_ring_textures(
                 );
                 let grain_scale = (texel_m * 6.0).max(0.8);
                 let grain = perlin2(x / grain_scale, y / grain_scale, spec.seed + 503);
-                // Gate strata micro-relief strictly to steep exposed rock faces (> 34 deg)
-                // so lower grassy/scree slopes never show faint horizontal contour steps!
-                let micro_rock = if mat.strata_strength > 0.0 && mat.strata_scale > 0.1 {
-                    let dip = 0.14 * x - 0.06 * y;
-                    let st = (((z + dip) / mat.strata_scale) * std::f32::consts::TAU
-                        + 0.65 * perlin2(x / (mat.strata_scale * 12.0), y / (mat.strata_scale * 12.0), spec.seed + 613))
-                        .cos();
-                    st * mat.strata_strength * 0.28 * smoothstep(34.0, 52.0, slope_deg)
+                let ao = horizon_ao(hf, x, y, z, ao_step);
+
+                // Compute snow amount first so rock strata and micro-fractures NEVER paint over snow or grass!
+                let snow_amt = if let Some(snow_z) = mat.snow_line {
+                    let macro_var = perlin2(x / 680.0, y / 680.0, spec.seed + 751) * 190.0
+                        + perlin2(x / 180.0, y / 180.0, spec.seed + 757) * 95.0;
+                    let gully_bonus = wet_m * 480.0 + (1.0 - ao).max(0.0) * 280.0;
+                    let shade_bonus = (-0.52 * n_macro[0] + 0.58 * n_macro[1]) * 310.0;
+                    let wind_scour = smoothstep(0.42, 0.90, wind_m) * 360.0;
+                    let effective_z = z + macro_var + gully_bonus + shade_bonus - wind_scour + grain * 55.0;
+                    let snow_alt = smoothstep(snow_z - 160.0, snow_z + 240.0, effective_z);
+                    let snow_slope = 1.0 - smoothstep(28.0, 46.0, slope_deg);
+                    (snow_alt * snow_slope).clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
-                let dgx = rgx + micro_rock * gx_base.signum();
-                let dgy = rgy + micro_rock * gy_base.signum();
+                let bare_rock_mask = smoothstep(34.0, 50.0, slope_deg) * (1.0 - snow_amt);
+
+                // Broken, strongly tilted & warped geological strata ONLY on bare steep rock (>48 deg),
+                // NEVER level across a whole mountain and NEVER on grass, scree, or snow!
+                let (micro_rock, strata_tint) = if mat.strata_strength > 0.0 && mat.strata_scale > 0.1 {
+                    let steep_bare = smoothstep(46.0, 62.0, slope_deg) * (1.0 - snow_amt);
+                    if steep_bare > 0.01 {
+                        let dip = 0.24 * x - 0.16 * y;
+                        let warp = perlin2(x / (mat.strata_scale * 7.0), y / (mat.strata_scale * 7.0), spec.seed + 613)
+                            * mat.strata_scale
+                            * 2.2;
+                        let break_m = smoothstep(0.15, 0.75, 0.5 + 0.5 * perlin2(x / 160.0, y / 160.0, spec.seed + 619));
+                        let ph = ((z + dip + warp) / mat.strata_scale) * std::f32::consts::TAU;
+                        let st = ph.cos() * mat.strata_strength * 0.24 * steep_bare * break_m;
+                        let band = 0.5 + 0.5 * ph.sin();
+                        let bt = 1.0 - mat.strata_strength * (0.28 - 0.42 * band) * steep_bare * break_m;
+                        (st, bt)
+                    } else {
+                        (0.0, 1.0)
+                    }
+                } else {
+                    (0.0, 1.0)
+                };
+
+                // Fine + macro fractured alpine granite detail along the fall line & cross-joints on bare steep rock:
+                // long couloirs, granite ribs, fractured ledges, and photo-like stone normal (zero periodic bands on smooth slopes!).
+                let mut f_dgx = 0.0f32;
+                let mut f_dgy = 0.0f32;
+                let mut rock_crevice = 0.0f32;
+                let mut ledge_snow = 0.0f32;
+                if is_mountain && bare_rock_mask > 0.01 {
+                    let g_len = (gx_base * gx_base + gy_base * gy_base).sqrt().max(1e-4);
+                    let fx = gx_base / g_len;
+                    let fy = gy_base / g_len;
+                    let sx_c = -fy;
+                    let sy_c = fx;
+                    let u_fall = x * fx + y * fy;
+                    let u_across = x * sx_c + y * sy_c;
+                    // Two-scale fall-line couloirs & granite ribs (macro 75 m + fine 22 m, stretched 4.2x along fall line!)
+                    let mut rib_total = 0.0f32;
+                    for &(r_scale, r_amp, s_off) in &[(72.0f32, 1.85f32, 941u32), ((texel_m * 4.5).max(18.0), 1.35f32, 967u32)] {
+                        let ra = multi_noise(u_across / r_scale, u_fall / (r_scale * 4.2), NoiseMode::Ridged, 4, 1.0, 0.54, 2.1, 0.18, 2.4, spec.seed + s_off);
+                        let rb = multi_noise((u_across + r_scale * 0.22) / r_scale, u_fall / (r_scale * 4.2), NoiseMode::Ridged, 4, 1.0, 0.54, 2.1, 0.18, 2.4, spec.seed + s_off);
+                        let rc = multi_noise(u_across / r_scale, (u_fall + r_scale * 0.45) / (r_scale * 4.2), NoiseMode::Ridged, 4, 1.0, 0.54, 2.1, 0.18, 2.4, spec.seed + s_off);
+                        let d_ac = (rb - ra) * r_amp;
+                        let d_fl = (rc - ra) * (r_amp * 0.65);
+                        f_dgx += (d_ac * sx_c + d_fl * fx) * bare_rock_mask;
+                        f_dgy += (d_ac * sy_c + d_fl * fy) * bare_rock_mask;
+                        rib_total += (1.0 - ra).clamp(0.0, 1.0) * 0.55;
+                    }
+                    rock_crevice = rib_total.clamp(0.0, 1.0) * bare_rock_mask;
+
+                    // High steep rock walls above snowline: snow collects ONLY inside down-slope couloirs
+                    // and irregular slope/shade/wind pockets (NEVER horizontal contour bands!).
+                    if let Some(snow_z) = mat.snow_line {
+                        let shade_b = (-0.52 * n_macro[0] + 0.58 * n_macro[1]).max(-0.4);
+                        let wind_p = 1.0 - smoothstep(0.45, 0.92, wind_m);
+                        let high_wall = smoothstep(snow_z - 160.0, snow_z + 320.0, z + shade_b * 260.0)
+                            * smoothstep(34.0, 48.0, slope_deg)
+                            * (1.0 - smoothstep(64.0, 76.0, slope_deg));
+                        if high_wall > 0.01 {
+                            let pocket_n = 0.5
+                                + 0.5 * perlin2(x / 210.0, y / 210.0, spec.seed + 1009) * 0.65
+                                + 0.5 * perlin2(x / 68.0, y / 68.0, spec.seed + 1013) * 0.35;
+                            let couloir_vein = smoothstep(0.38, 0.74, rock_crevice)
+                                * smoothstep(0.32, 0.72, pocket_n);
+                            let slope_hold = 1.0 - smoothstep(42.0, 58.0, slope_deg);
+                            let patch_snow = smoothstep(0.56, 0.80, pocket_n + 0.22 * shade_b)
+                                * slope_hold
+                                * (0.35 + 0.65 * wind_p);
+                            ledge_snow = (couloir_vein.max(patch_snow) * high_wall).clamp(0.0, 0.88);
+                        }
+                    }
+                }
+                if let Some(ref tile) = rock_tile {
+                    if bare_rock_mask > 0.01 {
+                        // Two-scale triplanar photo rock normal (macro cliff blocks + crisp fine stone fractures)
+                        let s_w = rock_tile_strength * bare_rock_mask;
+                        let tu1 = (x * 0.72 + y * 0.69) / rock_tile_scale;
+                        let tv1 = (z * 0.88 + (y * 0.72 - x * 0.69) * 0.32) / rock_tile_scale;
+                        let tn1 = tile.sample(tu1, tv1);
+                        let tu2 = (x * 0.65 - y * 0.76) / (rock_tile_scale * 2.9);
+                        let tv2 = (z * 0.85 + (x * 0.76 + y * 0.65) * 0.28) / (rock_tile_scale * 2.9);
+                        let tn2 = tile.sample(tu2, tv2);
+                        let nx_c = tn1[0] * 0.65 + tn2[0] * 0.85;
+                        let ny_c = tn1[1] * 0.65 + tn2[1] * 0.85;
+                        f_dgx += nx_c * s_w * 1.35;
+                        f_dgy += ny_c * s_w * 1.35;
+                        // Subtle stone fracture shadow from photo normal map concavity
+                        let photo_crev = (1.0 - (0.5 * (tn1[2] + tn2[2])).clamp(0.0, 1.0)) * 1.8;
+                        rock_crevice = (rock_crevice + photo_crev * bare_rock_mask).clamp(0.0, 1.0);
+                    }
+                }
+
+                let dgx = rgx + micro_rock * gx_base.signum() + f_dgx;
+                let dgy = rgy + micro_rock * gy_base.signum() + f_dgy;
 
                 // Project micro-perturbation into tangent space relative to vertex/macro normal:
                 // Mesh UV tangent aligns with +X, bitangent with -Y (since v increases southward).
@@ -237,45 +408,26 @@ pub fn bake_ring_textures(
                     + n_world[2] * n_macro[2])
                     .max(0.05);
 
-                let ao = horizon_ao(hf, x, y, z, ao_step);
-
-                // Biome colour blending from masks (height, slope, wind side, wetness, strata, snow).
-                let mut col = lerp3(mat.colour_low, mat.colour_high, smoothstep(0.08, 0.88, height_m));
-                col = lerp3(col, mat.colour_wind, 0.55 * smoothstep(0.52, 0.92, wind_m));
-                col = lerp3(col, mat.colour_steep, smoothstep(0.24, 0.62, slope_m));
-                col = lerp3(col, mat.colour_wet, 0.72 * smoothstep(0.15, 0.85, wet_m));
-
-                if mat.strata_strength > 0.0 && mat.strata_scale > 0.1 {
-                    let dip = 0.14 * x - 0.06 * y;
-                    let band = 0.5
-                        + 0.5
-                            * (((z + dip) / mat.strata_scale) * std::f32::consts::TAU
-                                + 0.65
-                                    * perlin2(
-                                        x / (mat.strata_scale * 12.0),
-                                        y / (mat.strata_scale * 12.0),
-                                        spec.seed + 709,
-                                    ))
-                                .sin();
-                    let band_tint = 1.0 - mat.strata_strength * (0.35 - 0.55 * band) * smoothstep(34.0, 52.0, slope_deg);
-                    col = [col[0] * band_tint, col[1] * band_tint, col[2] * band_tint];
+                // Biome colour blending from masks (height, slope, wind side, wetness, scree, rock crevices, snow).
+                let mut col = lerp3(mat.colour_low, mat.colour_high, smoothstep(0.18, 0.72, height_m));
+                if is_mountain {
+                    // Alpine elevation belt transition: dark conifer-forest floor below timberline,
+                    // warm grey-umber scree & talus above timberline on 16..38 deg aprons, bare dark granite on cliffs!
+                    let scree_band = smoothstep(0.16, 0.36, height_m) * smoothstep(14.0, 32.0, slope_deg) * (1.0 - smoothstep(38.0, 52.0, slope_deg));
+                    let scree_col = [0.23, 0.21, 0.19];
+                    col = lerp3(col, scree_col, scree_band * 0.78);
                 }
-
-                if let Some(snow_z) = mat.snow_line {
-                    // Geologically natural snow distribution:
-                    // - Gullies & couloirs (wet_m + concave AO) collect deep snow tongues well below snow_z.
-                    // - Shaded north/east slopes hold snow lower; sun-facing slopes melt higher.
-                    // - Wind-exposed ridges (high wind_m + convex ridges) blow bare dark rock!
-                    let macro_var = perlin2(x / 680.0, y / 680.0, spec.seed + 751) * 190.0
-                        + perlin2(x / 180.0, y / 180.0, spec.seed + 757) * 95.0;
-                    let gully_bonus = wet_m * 460.0 + (1.0 - ao).max(0.0) * 260.0;
-                    let shade_bonus = (-0.52 * n_macro[0] + 0.58 * n_macro[1]) * 310.0;
-                    let wind_scour = smoothstep(0.45, 0.92, wind_m) * 340.0;
-                    let effective_z = z + macro_var + gully_bonus + shade_bonus - wind_scour + grain * 65.0;
-                    let snow_alt = smoothstep(snow_z - 160.0, snow_z + 240.0, effective_z);
-                    let snow_slope = 1.0 - smoothstep(30.0, 48.0, slope_deg);
-                    let snow_amt = (snow_alt * snow_slope).clamp(0.0, 1.0);
-                    col = lerp3(col, [0.85, 0.89, 0.96], snow_amt);
+                col = lerp3(col, mat.colour_wind, 0.35 * smoothstep(0.55, 0.94, wind_m));
+                col = lerp3(col, mat.colour_steep, smoothstep(0.30, 0.64, slope_m));
+                col = lerp3(col, mat.colour_wet, 0.55 * smoothstep(0.18, 0.85, wet_m));
+                col = [col[0] * strata_tint, col[1] * strata_tint, col[2] * strata_tint];
+                if rock_crevice > 0.01 {
+                    let cr_dark = 1.0 - 0.42 * rock_crevice;
+                    col = [col[0] * cr_dark, col[1] * cr_dark, col[2] * cr_dark];
+                }
+                let total_snow = snow_amt.max(ledge_snow);
+                if total_snow > 0.001 {
+                    col = lerp3(col, [0.85, 0.89, 0.95], total_snow);
                 }
 
                 // When a `SunWeather` layer ran, visibly separate sun-baked weathered ochre scree
@@ -488,7 +640,7 @@ pub fn bake_basalt_column_textures(seed: u32, first_picture_idx: u32) -> BakedRi
         }
     }
 
-    let wrap = [Beyond::Repeat, Beyond::Hold];
+    let hold = [Beyond::Hold, Beyond::Hold];
     let s32 = [size as u32, size as u32];
     let albedo = Picture { name: "basalt_col_albedo".to_owned(), size: s32, pixels: albedo_px };
     let normal = Picture { name: "basalt_col_normal".to_owned(), size: s32, pixels: normal_px };
@@ -500,11 +652,11 @@ pub fn bake_basalt_column_textures(seed: u32, first_picture_idx: u32) -> BakedRi
         rough: 1.0,
         metal: 0.0,
         glow: [0.0; 3],
-        colour_picture: Some(Paint { picture: first_picture_idx, beyond: wrap }),
-        normal_picture: Some((Paint { picture: first_picture_idx + 1, beyond: wrap }, 1.0)),
-        rough_picture: Some(Paint { picture: first_picture_idx + 2, beyond: wrap }),
-        occlusion_picture: Some((Paint { picture: first_picture_idx + 3, beyond: wrap }, 1.0)),
+        colour_picture: Some(Paint { picture: first_picture_idx, beyond: hold }),
+        rough_picture: Some(Paint { picture: first_picture_idx + 2, beyond: hold }),
         glow_picture: None,
+        normal_picture: Some((Paint { picture: first_picture_idx + 1, beyond: hold }, 1.0)),
+        occlusion_picture: Some((Paint { picture: first_picture_idx + 3, beyond: hold }, 0.65)),
         cut: None,
     };
     BakedRingTextures { material, albedo, normal, rough, ao }

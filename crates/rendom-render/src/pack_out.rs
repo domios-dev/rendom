@@ -166,6 +166,32 @@ impl PackOutput {
             .threads([size[0], size[1], 1]);
     }
 
+    /// Packs an RGB32F picture buffer straight to 8-bit `Rgba8` on the GPU and returns its readback.
+    pub fn emit_u8(
+        &mut self,
+        passes: &mut Passes,
+        picture: BufferId,
+        size: [u32; 2],
+    ) -> Result<Readback, Error> {
+        if self.to_u8.is_none() {
+            let shader = Compiler::new()
+                .compile(&ShaderSource::file(PACK_SHADER).define("TO_IMAGE", 0))
+                .map_err(of_card)?;
+            self.to_u8 = Some(self.gpu.kernel(&shader).map_err(of_card)?);
+        }
+        let kernel = self.to_u8.as_ref().expect("pack_rgba8 u8 kernel compiled");
+        let pixels = u64::from(size[0]) * u64::from(size[1]);
+        let out_u8 = passes.temp_buffer("picture_rgba8", 4 * pixels);
+        let params = PackParams { size };
+        passes
+            .pass("pack_rgba8", kernel)
+            .constants("params", &params)
+            .read("picture", picture)
+            .write("out_u8", out_u8)
+            .threads([size[0], size[1], 1]);
+        Ok(passes.read_back(out_u8))
+    }
+
     /// Appends the configured picture output operation to `passes`.
     pub fn emit(
         &mut self,

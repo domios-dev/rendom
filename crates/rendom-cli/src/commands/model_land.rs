@@ -1,6 +1,6 @@
 //! `rendom model land`: procedural landscape mesh, maps, masks, and scatter generator.
 //!
-//! Runs GPU-accelerated Mei-Decaudin-Hu (2007) shallow-water hydraulic + thermal erosion
+//! Runs GPU-accelerated shallow-water hydraulic + thermal erosion
 //! and user Slang height functions on Vulkan compute via `rendom-gpu` / `rendom-shader` /
 //! `rendom-graph` (with automatic CPU fallback for erosion when `--no-gpu` is set).
 
@@ -1196,7 +1196,7 @@ struct ErosionParams {
 [[vk::push_constant]] ConstantBuffer<ErosionParams> p;
 "#;
 
-/// Pass 1: rainfall + hydrostatic outflow flux update (Mei-Decaudin-Hu 2007).
+/// Pass 1: rainfall + hydrostatic outflow flux update.
 const EROSION_FLUX_SLANG: &str = r#"
 StructuredBuffer<float> terrain_in;
 RWStructuredBuffer<float> water;

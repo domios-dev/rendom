@@ -154,6 +154,9 @@ pub struct RetargetIkConfig {
     /// Fraction of recorded side roll retained in contact (0 levels the sole across).
     #[serde(default)]
     pub planted_side_roll: f32,
+    /// Gently curl unmapped target fingers into a half-closed resting hand (palm facing thigh).
+    #[serde(default)]
+    pub relax_hands: bool,
     /// Optional hand contact IK settings.
     #[serde(default)]
     pub hands: HandIkConfig,
@@ -192,6 +195,7 @@ impl Default for RetargetIkConfig {
             foot_pitch_degrees: [None; 2],
             toe_bend_max_degrees: ToeBendLimit::default(),
             planted_side_roll: 0.0,
+            relax_hands: false,
             hands: HandIkConfig::default(),
         }
     }
@@ -385,6 +389,10 @@ pub struct RetargetVerdict {
     pub max_foot_slide_mm: f64,
     pub min_knee_bend_l_deg: Option<f64>,
     pub min_knee_bend_r_deg: Option<f64>,
+    /// Maximum lateral roll error (degrees) of the `pelvis -> neck` trunk line against the
+    /// recording (or lateral lean drift in standalone `retarget check`). Limit: 2.0 deg.
+    #[serde(default)]
+    pub max_trunk_roll_error_deg: Option<f64>,
     pub issues: Vec<RetargetIssue>,
 }
 
@@ -1319,6 +1327,131 @@ fn align_chain_bones(chain_name: &str, src: &[String], tgt: &[String]) -> (Vec<S
     (src.to_vec(), tgt.to_vec())
 }
 
+/// Returns the anatomical radial-to-ulnar unit vector (`pinky -> index`, or `pinky -> thumb`)
+/// perpendicular to `hand_dir` for a hand node when finger bones exist on `skel`.
+fn hand_radial_dir(
+    skel: &Skeleton,
+    rest_worlds: &[Mat4d],
+    is_left: bool,
+    hand_dir: V3,
+) -> Option<V3> {
+    let suffix = if is_left { "_L" } else { "_R" };
+    let find_any = |prefixes: &[&str]| -> Option<V3> {
+        for p in prefixes {
+            let name = format!("{p}{suffix}");
+            if let Some(idx) = find_node(skel, &name) {
+                return Some(pos_of(&rest_worlds[idx]));
+            }
+        }
+        None
+    };
+    let pinky = find_any(&["pinky_01", "pinky1", "little_01"])?;
+    let radial_pt = find_any(&["index_01", "index1", "thumb_01", "thumb1"])?;
+    let raw = v_sub(radial_pt, pinky);
+    let perp = v_sub(raw, v_scale(hand_dir, v_dot(raw, hand_dir)));
+    v_norm(perp)
+}
+
+/// Computes the hand's distal finger direction (`hand -> middle_01` or mean finger MCP) if present.
+fn hand_distal_dir(skel: &Skeleton, rest_worlds: &[Mat4d], hand_node: usize, is_left: bool) -> Option<V3> {
+    let suffix = if is_left { "_L" } else { "_R" };
+    let hp = pos_of(&rest_worlds[hand_node]);
+    for p in ["middle_01", "middle1", "index_01", "ring_01"] {
+        if let Some(idx) = find_node(skel, &format!("{p}{suffix}")) {
+            if let Some(d) = v_norm(v_sub(pos_of(&rest_worlds[idx]), hp)) {
+                return Some(d);
+            }
+        }
+    }
+    None
+}
+
+fn compile_relaxed_fingers(
+    tgt: &Skeleton,
+    tgt_rest_w: &[Mat4d],
+    tgt_rest_rot: &[Q4],
+    map: &RetargetMap,
+) -> Vec<(usize, Q4)> {
+    let mapped_chains: BTreeSet<&str> = map.chains.iter().map(|c| c.name.as_str()).collect();
+    let (_, tgt_chains) = detect_chains(tgt);
+    let mut out = Vec::new();
+
+    for &(is_left, suffix) in &[(true, "L"), (false, "R")] {
+        let Some(hand_idx) = find_node(tgt, &format!("hand_{suffix}")) else {
+            continue;
+        };
+        let Some(fdir) = hand_distal_dir(tgt, tgt_rest_w, hand_idx, is_left) else {
+            continue;
+        };
+        let Some(rad) = hand_radial_dir(tgt, tgt_rest_w, is_left, fdir) else {
+            continue;
+        };
+        let Some(palm_n) = v_norm(if is_left {
+            v_cross(fdir, rad)
+        } else {
+            v_cross(rad, fdir)
+        }) else {
+            continue;
+        };
+        let index_pos = find_node(tgt, &format!("index_01_{suffix}"))
+            .map(|i| pos_of(&tgt_rest_w[i]));
+
+        let finger_specs: &[(&str, [f64; 3], bool)] = &[
+            ("index", [18.0, 28.0, 18.0], false),
+            ("middle", [22.0, 34.0, 22.0], false),
+            ("ring", [26.0, 38.0, 24.0], false),
+            ("pinky", [30.0, 42.0, 26.0], false),
+            ("thumb", [16.0, 18.0, 14.0], true),
+        ];
+
+        for &(base, degs, is_thumb) in finger_specs {
+            let cname = format!("{base}_{suffix}");
+            if mapped_chains.contains(cname.as_str()) {
+                continue;
+            }
+            let Some(bones) = tgt_chains.get(&cname) else {
+                continue;
+            };
+            let nodes: Vec<usize> = bones
+                .iter()
+                .filter_map(|b| find_node(tgt, b))
+                .collect();
+            if nodes.is_empty() {
+                continue;
+            }
+            let dirs = chain_rest_directions(tgt, tgt_rest_w, &nodes);
+            for (k, &node_idx) in nodes.iter().enumerate() {
+                let deg = degs[k.min(2)];
+                let bdir = dirs[k].unwrap_or(fdir);
+                let target_in = if is_thumb {
+                    if let Some(ip) = index_pos
+                        && let Some(to_idx) = v_norm(v_sub(ip, pos_of(&tgt_rest_w[node_idx])))
+                    {
+                        v_norm(v_add(v_scale(palm_n, 0.65), v_scale(to_idx, 0.35)))
+                            .unwrap_or(palm_n)
+                    } else {
+                        palm_n
+                    }
+                } else {
+                    palm_n
+                };
+                // Rotating `bdir` by `+deg` around `bdir × target_in` curls the finger toward `target_in` (into the palm!).
+                let Some(curl_axis_w) = v_norm(v_cross(bdir, target_in)) else {
+                    continue;
+                };
+                let parent_rot = tgt.nodes[node_idx]
+                    .parent
+                    .map_or(Q_ID, |p| tgt_rest_rot[p as usize]);
+                let axis_local = q_rot(q_inv(parent_rot), curl_axis_w);
+                out.push((node_idx, axis_turn(axis_local, deg.to_radians())));
+            }
+        }
+    }
+    // Sort in topological node order so parent curls update worlds before child curls.
+    out.sort_by_key(|(idx, _)| *idx);
+    out
+}
+
 /// Computes per-target-bone rest alignment quaternions for one paired chain.
 fn compute_chain_rest_offsets(
     chain_name: &str,
@@ -1329,6 +1462,7 @@ fn compute_chain_rest_offsets(
     tgt_rest_w: &[Mat4d],
     tgt_bones: &[String],
     facing_q: Q4,
+    tgt_fwd_xy: Option<[f64; 2]>,
 ) -> Result<Vec<RestOffset>, Error> {
     let src_nodes: Vec<usize> = src_bones
         .iter()
@@ -1344,15 +1478,13 @@ fn compute_chain_rest_offsets(
     let src_arcs = chain_arc_intervals(src_rest_w, &src_nodes);
     let tgt_arcs = chain_arc_intervals(tgt_rest_w, &tgt_nodes);
 
-    let mut offsets = Vec::with_capacity(tgt_bones.len());
+    let mut quats: Vec<Q4> = Vec::with_capacity(tgt_bones.len());
+    let mut matched_src_dirs: Vec<Option<V3>> = Vec::with_capacity(tgt_bones.len());
     for (ti, tname) in tgt_bones.iter().enumerate() {
         // Root and pelvis always keep identity alignment so upright characters stay upright.
         if chain_name == "root" || (chain_name == "spine" && ti == 0 && is_pelvis_name(tname)) {
-            offsets.push(RestOffset {
-                bone: tname.clone(),
-                rotation: [0.0, 0.0, 0.0, 1.0],
-                angle_deg: 0.0,
-            });
+            quats.push(Q_ID);
+            matched_src_dirs.push(None);
             continue;
         }
         // Find the corresponding source bone at the midpoint of target's arc interval.
@@ -1365,7 +1497,7 @@ fn compute_chain_rest_offsets(
                 .position(|&(a, b)| t_mid >= a - 1e-9 && t_mid <= b + 1e-9)
                 .unwrap_or(src_bones.len() - 1)
         };
-        let q = match (tgt_dirs[ti], src_dirs[si]) {
+        let (q, sd_al) = match (tgt_dirs[ti], src_dirs[si]) {
             (Some(td), Some(sd)) => {
                 let sd_aligned = q_rot(facing_q, sd);
                 // Preserve natural anatomical posture on upright spine/neck S-curves and
@@ -1375,19 +1507,100 @@ fn compute_chain_rest_offsets(
                     || (matches!(chain_name, "arm_L" | "arm_R")
                         && classify_arm_slot(tname) == Some(ArmSlot::Clavicle));
                 if preserve_posture && v_dot(td, sd_aligned) > 0.55 {
-                    Q_ID
+                    (Q_ID, Some(sd_aligned))
                 } else {
-                    q_from_two_vecs(td, sd_aligned)
+                    (q_from_two_vecs(td, sd_aligned), Some(sd_aligned))
                 }
             }
-            _ => Q_ID,
+            _ => (Q_ID, None),
         };
-        offsets.push(RestOffset {
+        quats.push(q);
+        matched_src_dirs.push(sd_al);
+    }
+
+    // 2-axis palm-frame alignment for hands: aligns axial twist so a twisted or hanging-arm scan's
+    // palm matches the source T-pose palm orientation (palm facing inward toward the thigh during
+    // walking rather than supinated palm-up). Splits 45% of axial twist onto forearm to avoid wrist pinch.
+    if matches!(chain_name, "arm_L" | "arm_R") {
+        let is_left = chain_name == "arm_L";
+        if let Some(hi) = tgt_bones.iter().position(|b| classify_arm_slot(b) == Some(ArmSlot::Hand))
+            && let Some(sd_hand) = matched_src_dirs[hi]
+        {
+            let td_hand = hand_distal_dir(tgt_skel, tgt_rest_w, tgt_nodes[hi], is_left)
+                .or(tgt_dirs[hi]);
+            if let Some(td) = td_hand
+                && let Some(tgt_rad) = hand_radial_dir(tgt_skel, tgt_rest_w, is_left, td)
+            {
+                let src_rad = hand_radial_dir(src_skel, src_rest_w, is_left, q_rot(q_inv(facing_q), sd_hand))
+                    .and_then(|r| {
+                        let rr = q_rot(facing_q, r);
+                        v_norm(v_sub(rr, v_scale(sd_hand, v_dot(rr, sd_hand))))
+                    })
+                    .or_else(|| {
+                        if sd_hand[2].abs() < 0.45 {
+                            let fwd = tgt_fwd_xy.map_or([0.0, 1.0, 0.0], |[x, y]| [x, y, 0.0]);
+                            v_norm(v_sub(fwd, v_scale(sd_hand, v_dot(fwd, sd_hand))))
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(sr) = src_rad {
+                    let q_swing = q_from_two_vecs(td, sd_hand);
+                    let r_swung = q_rot(q_swing, tgt_rad);
+                    let twist = v_dot(v_cross(r_swung, sr), sd_hand)
+                        .atan2(v_dot(r_swung, sr));
+                    if twist.abs() > 2.0_f64.to_radians() {
+                        quats[hi] = q_mul(axis_turn(sd_hand, twist), q_swing);
+                        if hi > 0
+                            && classify_arm_slot(&tgt_bones[hi - 1]) == Some(ArmSlot::Lower)
+                            && let Some(sd_fore) = matched_src_dirs[hi - 1]
+                        {
+                            quats[hi - 1] = q_mul(axis_turn(sd_fore, 0.45 * twist), quats[hi - 1]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Align any slight rest-pose lateral trunk roll skew (e.g. a scan whose neck sits 1-2 deg off
+    // pelvis midline) around the character forward axis so retargeted trunk roll matches the
+    // recording within 2 degrees while keeping sagittal S-curve posture untouched.
+    if chain_name == "spine" && tgt_nodes.len() >= 2 && src_nodes.len() >= 2 {
+        let tgt_top = find_node(tgt_skel, "neck")
+            .or_else(|| tgt_nodes.last().copied())
+            .unwrap_or(tgt_nodes[tgt_nodes.len() - 1]);
+        let src_top = find_node(src_skel, "neck")
+            .or_else(|| find_node(src_skel, "neck1"))
+            .or_else(|| src_nodes.last().copied())
+            .unwrap_or(src_nodes[src_nodes.len() - 1]);
+        let tv = v_sub(pos_of(&tgt_rest_w[tgt_top]), pos_of(&tgt_rest_w[tgt_nodes[0]]));
+        let sv = q_rot(facing_q, v_sub(pos_of(&src_rest_w[src_top]), pos_of(&src_rest_w[src_nodes[0]])));
+        if tv[2] > 0.10 && sv[2] > 0.10 {
+            let fwd = tgt_fwd_xy.map_or([0.0, 1.0, 0.0], |[x, y]| [x, y, 0.0]);
+            let left = v_norm(v_cross([0.0, 0.0, 1.0], fwd)).unwrap_or([-1.0, 0.0, 0.0]);
+            let tgt_roll = v_dot(tv, left).atan2(tv[2]);
+            let src_roll = v_dot(sv, left).atan2(sv[2]);
+            let roll_fix = src_roll - tgt_roll;
+            if roll_fix.abs() > 0.3_f64.to_radians() && roll_fix.abs() < 15.0_f64.to_radians() {
+                // Positive roll around `fwd` tilts `+Z` toward `-left`, so rotate by `-roll_fix` around `fwd`.
+                let q_fix = axis_turn(fwd, -roll_fix);
+                for q in quats.iter_mut().skip(1) {
+                    *q = q_mul(q_fix, *q);
+                }
+            }
+        }
+    }
+
+    let offsets = tgt_bones
+        .iter()
+        .zip(quats)
+        .map(|(tname, q)| RestOffset {
             bone: tname.clone(),
             rotation: q_to_turn(q),
             angle_deg: (q_angle_deg(q) * 100.0).round() / 100.0,
-        });
-    }
+        })
+        .collect();
     Ok(offsets)
 }
 
@@ -1456,6 +1669,7 @@ impl RetargetMap {
         let yaw_rad = facing_yaw_rad(src, &src_rest_w, &src_chains, tgt, &tgt_rest_w, &tgt_chains);
         let facing_yaw_deg = (yaw_rad.to_degrees() * 100.0).round() as f32 / 100.0;
         let facing_q = facing_quat(facing_yaw_deg);
+        let tgt_fwd_xy = detect_facing_xy(tgt, &tgt_rest_w, &tgt_chains);
 
         // Order chains canonically first, then any custom renamed chains alphabetically.
         let mut chain_order: Vec<String> = CANONICAL_CHAINS
@@ -1489,6 +1703,7 @@ impl RetargetMap {
                 &tgt_rest_w,
                 &aligned_t,
                 facing_q,
+                tgt_fwd_xy,
             )?;
             for b in &aligned_s {
                 mapped_src.insert(b.clone());
@@ -1720,6 +1935,8 @@ pub struct RetargetSession {
     chains: Vec<CompiledChain>,
     legs: Vec<CompiledLeg>,
     arms: Vec<CompiledArm>,
+    /// Precomputed local-space resting finger curl `(node_idx, q_local_delta)` when `ik.relax_hands` is enabled.
+    relaxed_fingers: Vec<(usize, Q4)>,
 }
 
 impl RetargetSession {
@@ -2007,6 +2224,12 @@ impl RetargetSession {
                 "use 0 for level across or 1 to keep recorded side roll",
             ));
         }
+        let relaxed_fingers = if map.ik.relax_hands {
+            compile_relaxed_fingers(&target, &tgt_rest_w, &tgt_rest_rot, map)
+        } else {
+            Vec::new()
+        };
+
         let mut session = Self {
             source,
             target,
@@ -2039,6 +2262,7 @@ impl RetargetSession {
             chains,
             legs,
             arms,
+            relaxed_fingers,
         };
         if map
             .ik
@@ -2227,6 +2451,18 @@ impl RetargetSession {
             }
         }
 
+        // 4. Optional half-closed resting fingers for unmapped target finger chains (`--relax-hands`).
+        if !self.relaxed_fingers.is_empty() {
+            for &(node_idx, q_delta_local) in &self.relaxed_fingers {
+                let parent_w = self.target.nodes[node_idx]
+                    .parent
+                    .map_or(Q_ID, |p| world_rot(&worlds[p as usize]));
+                let rest_local_r = world_rot(&self.tgt_rest_l[node_idx]);
+                let new_world_r = q_mul(parent_w, q_mul(q_delta_local, rest_local_r));
+                set_node_world_tr(&self.target, &mut locals, &mut worlds, node_idx, None, new_world_r);
+            }
+        }
+
         (locals, worlds)
     }
 
@@ -2262,6 +2498,7 @@ impl RetargetSession {
         if self.feet {
             self.apply_foot_locks(t, &mut locals, &mut worlds);
         }
+        self.align_trunk_roll(&src_worlds, &mut locals, &mut worlds);
 
         // 5. Optional hand contact IK via `ik.rs` TwoBone or FABRIK with source elbow pole.
         if !self.arms.is_empty() {
@@ -2321,6 +2558,18 @@ impl RetargetSession {
             }
         }
 
+        // 4. Optional half-closed resting fingers for unmapped target finger chains (`--relax-hands`).
+        if !self.relaxed_fingers.is_empty() {
+            for &(node_idx, q_delta_local) in &self.relaxed_fingers {
+                let parent_w = self.target.nodes[node_idx]
+                    .parent
+                    .map_or(Q_ID, |p| world_rot(&worlds[p as usize]));
+                let rest_local_r = world_rot(&self.tgt_rest_l[node_idx]);
+                let new_world_r = q_mul(parent_w, q_mul(q_delta_local, rest_local_r));
+                set_node_world_tr(&self.target, &mut locals, &mut worlds, node_idx, None, new_world_r);
+            }
+        }
+
         (locals, worlds)
     }
 
@@ -2364,6 +2613,12 @@ impl RetargetSession {
                 if let Some(&mid) = pitches.get(pitches.len() / 2) {
                     let median = (mid + pitches[(pitches.len() - 1) / 2]) * 0.5;
                     degrees = Some(boot_pitch(toe_dir) - median);
+                } else {
+                    let src_rest_toe = v_sub(
+                        pos_of(&self.src_rest_w[src_toe]),
+                        pos_of(&self.src_rest_w[leg.src_foot]),
+                    );
+                    degrees = Some(boot_pitch(toe_dir) - boot_pitch(src_rest_toe));
                 }
             }
             leg.pitch_degrees = degrees.unwrap_or(0.0);
@@ -3597,6 +3852,17 @@ impl RetargetSession {
                 _ => (Q_ID, [0.0; 3]),
             };
             if offset != [0.0; 3] || turn != Q_ID {
+                // Save upper-spine world rotation before applying `pelvis_roll` so hip-leveling roll
+                // NEVER leans the trunk, shoulders, neck, or head sideways.
+                let spine_child = (turn != Q_ID)
+                    .then(|| {
+                        self.chains
+                            .iter()
+                            .find(|c| c.name == "spine" && c.tgt_nodes.len() >= 2)
+                            .map(|c| c.tgt_nodes[1])
+                    })
+                    .flatten();
+                let pre_spine_rot = spine_child.map(|sc| world_rot(&worlds[sc]));
                 let old = &worlds[pelvis];
                 let target = v_add(
                     v_add(centre, q_rot(turn, v_sub(pos_of(old), centre))),
@@ -3610,6 +3876,9 @@ impl RetargetSession {
                     Some(target),
                     q_mul(turn, world_rot(old)),
                 );
+                if let (Some(sc), Some(saved_r)) = (spine_child, pre_spine_rot) {
+                    set_node_world_tr(&self.target, locals, worlds, sc, None, saved_r);
+                }
             }
         }
         for (leg, goal) in self.legs.iter().zip(goals) {
@@ -3637,6 +3906,80 @@ impl RetargetSession {
                 None,
                 goal.rotation,
             );
+        }
+    }
+
+    /// Smoothly distributes any remaining `pelvis -> neck` lateral roll discrepancy (from rest-pose
+    /// contrapposto, zero-offset source spine helpers, or `pelvis_roll`) across the upper spine
+    /// bones so the target trunk matches the recording's lateral roll within < 0.5 deg while
+    /// keeping sagittal pitch and axial twist untouched.
+    fn align_trunk_roll(&self, src_worlds: &[Mat4d], locals: &mut [Mat4d], worlds: &mut [Mat4d]) {
+        let Some(tp) = self.tgt_pelvis else { return };
+        let Some(sp) = self.src_pelvis else { return };
+        let Some(spine_chain) = self.chains.iter().find(|c| c.name == "spine" && c.tgt_nodes.len() >= 2) else {
+            return;
+        };
+        let Some(tn) = find_node(&self.target, "neck").or_else(|| {
+            self.chains
+                .iter()
+                .find(|c| c.name == "neck_head")
+                .and_then(|c| c.tgt_nodes.first().copied())
+        }) else {
+            return;
+        };
+        let Some(sn) = find_node(&self.source, "neck").or_else(|| {
+            self.chains
+                .iter()
+                .find(|c| c.name == "neck_head")
+                .and_then(|c| c.src_nodes.first().copied())
+        }) else {
+            return;
+        };
+
+        let (_, tgt_chains_map) = detect_chains(&self.target);
+        let tgt_rest_fwd = detect_facing_xy(&self.target, &self.tgt_rest_w, &tgt_chains_map)
+            .map_or([0.0, -1.0, 0.0], |[fx, fy]| [fx, fy, 0.0]);
+        let tgt_p_delta = q_mul(world_rot(&worlds[tp]), q_inv(self.tgt_rest_rot[tp]));
+        let src_p_delta = self.align_delta_rot(q_mul(world_rot(&src_worlds[sp]), q_inv(self.src_rest_rot[sp])));
+        let cur_fwd = q_rot(tgt_p_delta, tgt_rest_fwd);
+        let src_fwd = q_rot(src_p_delta, tgt_rest_fwd);
+        let Some(fwd_h) = v_norm([cur_fwd[0], cur_fwd[1], 0.0]) else { return };
+        let Some(tgt_left) = v_norm(v_cross([0.0, 0.0, 1.0], fwd_h)) else { return };
+        let Some(src_left) = v_norm(v_cross([0.0, 0.0, 1.0], [src_fwd[0], src_fwd[1], 0.0])) else { return };
+
+        let sv = self.align_vec(v_sub(pos_of(&src_worlds[sn]), pos_of(&src_worlds[sp])));
+        if sv[2] <= 0.10 {
+            return;
+        }
+        let src_roll = v_dot(sv, src_left).atan2(sv[2]);
+        let upper_spine = &spine_chain.tgt_nodes[1..];
+        if upper_spine.is_empty() {
+            return;
+        }
+        // Two fast iterations converge `pelvis -> neck` lateral roll to < 0.05 deg.
+        for _ in 0..2 {
+            let tv = v_sub(pos_of(&worlds[tn]), pos_of(&worlds[tp]));
+            if tv[2] <= 0.10 {
+                break;
+            }
+            let tgt_roll = v_dot(tv, tgt_left).atan2(tv[2]);
+            let err = src_roll - tgt_roll;
+            if err.abs() < 0.5_f64.to_radians() {
+                break;
+            }
+            let clamped = err.clamp(-18.0_f64.to_radians(), 18.0_f64.to_radians());
+            // Positive roll around `fwd_h` tilts `+Z` toward `-tgt_left`, so rotate by `-clamped` around `fwd_h`.
+            // Account for lever arm (`pelvis -> spine_lower` doesn't move when `spine_lower` rotates).
+            let span_z = (pos_of(&worlds[tn])[2] - pos_of(&worlds[upper_spine[0]])[2]).max(0.10);
+            let lever = (tv[2] / span_z).clamp(1.0, 1.5);
+            let step = -(clamped * lever) / upper_spine.len() as f64;
+            let q_step = axis_turn(fwd_h, step);
+            let mut acc_q = Q_ID;
+            for &ni in upper_spine {
+                acc_q = q_mul(q_step, acc_q);
+                let new_r = q_mul(acc_q, world_rot(&worlds[ni]));
+                set_node_world_tr(&self.target, locals, worlds, ni, None, new_r);
+            }
         }
     }
 
@@ -4130,7 +4473,9 @@ impl RetargetSession {
         let mut worst_elbow_flex: Option<(String, usize, f32, f64)> = None;
         let mut worst_spine_bend: Option<(String, usize, f32, f64)> = None;
 
-        // Detect forward direction of target in rest pose for knee hyperextension sign.
+        // Detect forward direction of target and source in rest pose for knee hyperextension and
+        // trunk lateral roll comparison (`pelvis -> neck` line against recording, limit 2.0 deg).
+        const MAX_TRUNK_ROLL_DIFF_DEG: f64 = 2.0;
         let (_, tgt_chains_map) = detect_chains(&self.target);
         let tgt_rest_fwd = detect_facing_xy(&self.target, &self.tgt_rest_w, &tgt_chains_map)
             .map_or([0.0, -1.0, 0.0], |[fx, fy]| [fx, fy, 0.0]);
@@ -4138,6 +4483,26 @@ impl RetargetSession {
             .tgt_pelvis
             .map(|p| q_inv(self.tgt_rest_rot[p]))
             .unwrap_or(Q_ID);
+        let src_pelvis_rest_rot_inv = self
+            .src_pelvis
+            .map(|p| q_inv(self.src_rest_rot[p]))
+            .unwrap_or(Q_ID);
+        let tgt_neck_node = find_node(&self.target, "neck")
+            .or_else(|| {
+                self.chains
+                    .iter()
+                    .find(|c| c.name == "neck_head")
+                    .and_then(|c| c.tgt_nodes.first().copied())
+            });
+        let src_neck_node = find_node(&self.source, "neck")
+            .or_else(|| {
+                self.chains
+                    .iter()
+                    .find(|c| c.name == "neck_head")
+                    .and_then(|c| c.src_nodes.first().copied())
+            });
+        let mut worst_trunk_roll: Option<(usize, f32, f64, f64, f64)> = None;
+        let mut max_trunk_roll_error_deg: Option<f64> = None;
 
         let arm_triples: Vec<(&str, usize, usize, usize)> = ["arm_L", "arm_R"]
             .into_iter()
@@ -4173,6 +4538,32 @@ impl RetargetSession {
                 .map(|p| q_mul(world_rot(&worlds[p]), pelvis_rest_rot_inv))
                 .unwrap_or(Q_ID);
             let cur_fwd = q_rot(pelvis_delta, tgt_rest_fwd);
+            // Measure trunk lateral roll (`pelvis -> neck`) against source recording on every frame.
+            if let (Some(tp), Some(tn), Some(sp), Some(sn)) =
+                (self.tgt_pelvis, tgt_neck_node, self.src_pelvis, src_neck_node)
+            {
+                let src_w = source_worlds(&self.source, self.clip_index, t, false, self.source_velocity);
+                let src_p_delta = self.align_delta_rot(q_mul(world_rot(&src_w[sp]), src_pelvis_rest_rot_inv));
+                let src_fwd = q_rot(src_p_delta, tgt_rest_fwd);
+                let tgt_left = v_norm(v_cross([0.0, 0.0, 1.0], [cur_fwd[0], cur_fwd[1], 0.0]));
+                let src_left = v_norm(v_cross([0.0, 0.0, 1.0], [src_fwd[0], src_fwd[1], 0.0]));
+                let tv = v_sub(pos_of(&worlds[tn]), pos_of(&worlds[tp]));
+                let sv = self.align_vec(v_sub(pos_of(&src_w[sn]), pos_of(&src_w[sp])));
+                if let (Some(tl), Some(sl)) = (tgt_left, src_left)
+                    && tv[2] > 0.10
+                    && sv[2] > 0.10
+                {
+                    let tgt_roll = v_dot(tv, tl).atan2(tv[2]).to_degrees();
+                    let src_roll = v_dot(sv, sl).atan2(sv[2]).to_degrees();
+                    let diff = (tgt_roll - src_roll).abs();
+                    max_trunk_roll_error_deg = Some(max_trunk_roll_error_deg.map_or(diff, |m| m.max(diff)));
+                    if diff > MAX_TRUNK_ROLL_DIFF_DEG
+                        && worst_trunk_roll.as_ref().is_none_or(|w| diff > w.2)
+                    {
+                        worst_trunk_roll = Some((frame, t, diff, tgt_roll, src_roll));
+                    }
+                }
+            }
             let skinned = self
                 .legs
                 .iter()
@@ -4321,6 +4712,20 @@ impl RetargetSession {
             });
         }
 
+        if let Some((frame, t, diff, tgt_r, src_r)) = worst_trunk_roll {
+            issues.push(RetargetIssue {
+                kind: "trunk_lean".into(),
+                place: format!("pelvis->neck frame {frame} ({t:.2}s)"),
+                measured: round2(diff),
+                limit: MAX_TRUNK_ROLL_DIFF_DEG,
+                unit: "deg".into(),
+                detail: format!(
+                    "trunk sideways roll is {tgt_r:+.1} deg vs recording {src_r:+.1} deg (error {diff:.1} deg > {MAX_TRUNK_ROLL_DIFF_DEG:.1} deg)"
+                ),
+                cure: "counter-rotate upper spine against pelvis_roll and align rest spine lateral roll".into(),
+            });
+        }
+
         let accepted = issues.is_empty();
         let summary = if accepted {
             format!(
@@ -4347,6 +4752,7 @@ impl RetargetSession {
             max_foot_slide_mm: round2(max_foot_slide_mm),
             min_knee_bend_l_deg: min_knee_l.map(round2),
             min_knee_bend_r_deg: min_knee_r.map(round2),
+            max_trunk_roll_error_deg: max_trunk_roll_error_deg.map(round2),
             issues,
         }
     }
@@ -4381,6 +4787,7 @@ pub fn audit_clip_motion(
             max_foot_slide_mm: 0.0,
             min_knee_bend_l_deg: None,
             min_knee_bend_r_deg: None,
+            max_trunk_roll_error_deg: None,
             issues: vec![RetargetIssue {
                 kind: "missing_clip".into(),
                 place: format!("clip {clip_index}"),
@@ -4473,6 +4880,19 @@ pub fn audit_clip_motion(
         .and_then(|v| v.first())
         .and_then(|n| find_node(skel, n))
         .or(Some(0));
+    let neck_node = find_node(skel, "neck")
+        .or_else(|| {
+            chains
+                .get("neck_head")
+                .and_then(|v| v.first())
+                .and_then(|n| find_node(skel, n))
+        });
+    let rest_fwd_check = detect_facing_xy(skel, &rest_w, &chains)
+        .map_or([0.0, -1.0, 0.0], |[fx, fy]| [fx, fy, 0.0]);
+    let pelvis_rest_inv_check = pelvis_node
+        .map(|p| q_inv(world_rot(&rest_w[p])))
+        .unwrap_or(Q_ID);
+    let mut trunk_rolls: Vec<f64> = Vec::with_capacity(times.len());
 
     let mut min_frame_floor_gap = f64::INFINITY;
     let mut max_frame_floor_gap = f64::NEG_INFINITY;
@@ -4504,6 +4924,16 @@ pub fn audit_clip_motion(
                 pelvis_travel_m = pelvis_travel_m.max((p[0] - s[0]).hypot(p[1] - s[1]));
             } else {
                 pelvis_start = Some(p);
+            }
+            if let Some(nn) = neck_node {
+                let p_delta = q_mul(world_rot(&worlds[pn]), pelvis_rest_inv_check);
+                let cf = q_rot(p_delta, rest_fwd_check);
+                if let Some(cl) = v_norm(v_cross([0.0, 0.0, 1.0], [cf[0], cf[1], 0.0])) {
+                    let tv = v_sub(pos_of(&worlds[nn]), p);
+                    if tv[2] > 0.10 {
+                        trunk_rolls.push(v_dot(tv, cl).atan2(tv[2]).to_degrees());
+                    }
+                }
             }
         }
         let bones: Vec<BoneMatrix> = skel
@@ -4620,6 +5050,38 @@ pub fn audit_clip_motion(
         }
     }
 
+    let max_trunk_roll_error_deg = if trunk_rolls.len() >= 4 && !human_legs.is_empty() {
+        let q = (trunk_rolls.len() / 4).max(1);
+        let first_mean = trunk_rolls[..q].iter().sum::<f64>() / q as f64;
+        let last_mean = trunk_rolls[trunk_rolls.len() - q..].iter().sum::<f64>() / q as f64;
+        let drift = (last_mean - first_mean).abs();
+        let mean_abs = (trunk_rolls.iter().sum::<f64>() / trunk_rolls.len() as f64).abs();
+        if drift > 2.0 {
+            issues.push(RetargetIssue {
+                kind: "trunk_lean".into(),
+                place: "pelvis->neck across clip".into(),
+                measured: round2(drift),
+                limit: 2.0,
+                unit: "deg".into(),
+                detail: format!("trunk lateral roll drifts by {drift:.1} deg (start {first_mean:+.1} deg -> end {last_mean:+.1} deg)"),
+                cure: "counter-rotate upper spine against pelvis_roll so the trunk stays upright".into(),
+            });
+        } else if mean_abs > 4.5 {
+            issues.push(RetargetIssue {
+                kind: "trunk_lean".into(),
+                place: "pelvis->neck across clip".into(),
+                measured: round2(mean_abs),
+                limit: 4.5,
+                unit: "deg".into(),
+                detail: format!("trunk leans sideways by {mean_abs:.1} deg on average across clip"),
+                cure: "align rest spine lateral roll and keep pelvis_roll from tilting the upper body".into(),
+            });
+        }
+        Some(round2(drift.max(mean_abs)))
+    } else {
+        None
+    };
+
     let accepted = issues.is_empty();
     let summary = if accepted {
         format!(
@@ -4646,6 +5108,7 @@ pub fn audit_clip_motion(
         max_foot_slide_mm: round2(max_foot_slide_mm),
         min_knee_bend_l_deg: min_knee_l.map(round2),
         min_knee_bend_r_deg: min_knee_r.map(round2),
+        max_trunk_roll_error_deg,
         issues,
     }
 }
@@ -4785,11 +5248,12 @@ impl BootSwing {
             let delta = b - a;
             a + blend * delta.sin().atan2(delta.cos())
         };
+        let max_up = 28.0_f64.to_radians();
         if self.leading {
             let weight = smooth_unit(u);
             return basis.rotation(BootAngles {
                 yaw: mix_angle(recording.yaw, to.yaw, weight),
-                pitch: recording.pitch + weight * (to.pitch - recording.pitch),
+                pitch: (recording.pitch + weight * (to.pitch - recording.pitch)).min(max_up),
                 roll: mix_angle(recording.roll, to.roll, weight),
             });
         }
@@ -4799,7 +5263,7 @@ impl BootSwing {
         let deepest = self.deepest.min(from.pitch);
         basis.rotation(BootAngles {
             yaw: mix_angle(boundary.yaw, recording.yaw, weight),
-            pitch: boundary.pitch + weight * (deepest - boundary.pitch),
+            pitch: (boundary.pitch + weight * (deepest - boundary.pitch)).min(max_up),
             roll: mix_angle(boundary.roll, recording.roll, weight),
         })
     }
@@ -4915,10 +5379,10 @@ impl ContactPose {
         let mut pitch_weight = 8_000.0;
         let wanted = match phase {
             BootPhase::Heel { load } => {
-                // Keep the forefoot clear on a recorded heel strike, even
-                // when the knee compromise would make a flat touchdown.
+                // Keep the forefoot clear on a recorded heel strike, clamped to <= 30 deg
+                // so the front toe never stands up like a hook at landing.
                 pitch_weight += 32_000.0 * load;
-                recorded_pitch.max(5.0_f64.to_radians() * load)
+                recorded_pitch.clamp(5.0_f64.to_radians() * load, 30.0_f64.to_radians())
             }
             BootPhase::Flat => 0.0,
             BootPhase::Toe { rise } => {
@@ -5469,17 +5933,29 @@ fn analyze_foot_plants(
     let mut times = Vec::with_capacity(n + 1);
     let mut pos = Vec::with_capacity(n + 1);
     let mut min_z = rest_ankle_height;
+    let mut clip_min_z = f64::INFINITY;
 
     for i in 0..=n {
         let t = (i as f32 * dt).min(dur);
         let worlds = source_worlds(source, clip_index, t, false, source_velocity);
         let p = pos_of(&worlds[src_foot]);
         min_z = min_z.min(p[2]);
+        clip_min_z = clip_min_z.min(p[2]);
         times.push(t);
         pos.push(p);
     }
 
-    let z_thresh = min_z + plant_height;
+    // If the rest pose ankle sits slightly lower than every stance frame in the clip (e.g. a
+    // T-pose with straightened legs vs walking frames), anchor plant detection to `clip_min_z`.
+    let base_z = if clip_min_z.is_finite()
+        && clip_min_z > min_z
+        && clip_min_z - min_z < 0.08
+    {
+        clip_min_z
+    } else {
+        min_z
+    };
+    let z_thresh = base_z + plant_height;
     let v_thresh = f64::from(ik.plant_speed.max(0.0));
     let mut planted = vec![false; n + 1];
     for i in 0..=n {

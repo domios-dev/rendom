@@ -1,15 +1,15 @@
 //! Stylised geomorphological & non-Euclidean terrain formulas for `rendom model land`.
 //!
-//! Written fresh from geomorphology and graphics papers (zero foreign code copied):
-//! - Stream-power tectonic uplift vs. fluvial incision (Cordonnier et al. 2016)
+//! Implemented directly from standard geomorphological equations:
+//! - Stream-power tectonic uplift vs. fluvial incision
 //! - Changed gravity (scaled 1/3g..3g, tilted/sideways, radial vortex, upward-bending world)
 //! - Directional sun / insolation weathering (aspect + horizon shadow differential talus)
-//! - Differential lithology / hard caprock over soft strata (Beneš & Forsbach 2001 / Paris 2019)
-//! - Karst fracture dissolution towers, sinkholes & travertine terrace pools (Paris et al. 2021)
+//! - Differential lithology / hard caprock over soft strata
+//! - Karst fracture dissolution towers, sinkholes & travertine terrace pools
 //! - Glacial U-valleys, cirques & pyramidal horns
-//! - Aeolian Werner-style saltation star dunes, yardangs & frozen stone waves (Werner 1995)
-//! - Additive growth: DLA dendritic mountain ridges, Gray-Scott reaction-diffusion plateaus,
-//!   logarithmic spiral ridges, and faceted crystal spires.
+//! - Aeolian saltation star dunes, yardangs & frozen stone waves
+//! - Additive growth: diffusion-limited aggregation dendritic mountain ridges, reaction-diffusion
+//!   plateaus, logarithmic spiral ridges, and faceted crystal spires.
 //!
 //! Every algorithm is strictly deterministic for a given `(seed, grid)` across thread counts.
 
@@ -56,7 +56,7 @@ impl Rng32 {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Stream-Power Uplift vs. Rivers (Cordonnier et al. 2016)
+// 1. Stream-Power Uplift vs. Rivers
 // ---------------------------------------------------------------------------
 
 /// Coupled tectonic uplift against fluvial stream-power incision (`U - K * A^m * S^n`)
@@ -232,7 +232,7 @@ pub fn apply_uplift(
             }
         }
 
-        // 4. Implicit/semi-implicit stream power incision (Braun & Willett 2013 / Cordonnier 2016)
+        // 4. Implicit/semi-implicit stream power incision
         // sweeping bottom-up (lowest -> highest) so updates are unconditionally stable!
         next_z.copy_from_slice(&grid.z);
         for &i in order.iter().rev() {
@@ -1025,12 +1025,12 @@ pub fn apply_glacier(
 }
 
 // ---------------------------------------------------------------------------
-// 7. Aeolian Wind: Werner Saltation, Star Dunes, Yardangs & Stone Waves
+// 7. Aeolian Wind: Saltation Star Dunes, Yardangs & Stone Waves
 // ---------------------------------------------------------------------------
 
 /// Models wind-sculpted landforms:
 /// - `StarDunes`: multi-directional shifting winds intersecting into towering radial star crests
-///   refined with Werner-style cellular leeward avalanche relaxation.
+///   refined with cellular leeward avalanche relaxation.
 /// - `Yardangs`: streamlined aerodynamic rock fins carved parallel to fierce prevailing wind.
 /// - `StoneWaves`: petrified asymmetric breaking wind-waves with sharp sweeping crests.
 #[allow(clippy::too_many_arguments)]
@@ -1144,7 +1144,7 @@ pub fn apply_aeolian(
         }
     }
 
-    // Werner-style cellular saltation + 33 deg leeward slip-face sharpening passes.
+    // Cellular saltation + 33 deg leeward slip-face sharpening passes.
     if iterations > 0 && mode == AeolianMode::StarDunes {
         let [cx, cy] = grid.cell_size();
         let step_m = 0.5 * (cx + cy).max(0.25);
@@ -1181,7 +1181,7 @@ pub fn apply_aeolian(
 
 /// Builds landscapes by additive growth rather than erosion:
 /// - `DlaRidges`: Diffusion-Limited Aggregation branching dendritic spine skeletons lifted into ridges.
-/// - `ReactionDiffusion`: Gray-Scott PDE labyrinthine coral mesas & stepped plateaus.
+/// - `ReactionDiffusion`: two-species reaction-diffusion PDE labyrinthine coral mesas & stepped plateaus.
 /// - `Spiral`: logarithmic nautilus/shell mountain amphitheatre spiraling around `at`.
 /// - `Crystals`: faceted polygonal crystal spire clusters rising at geological cleavage angles.
 #[allow(clippy::too_many_arguments)]
@@ -1300,7 +1300,7 @@ pub fn apply_growth(
             upsample_bilinear(&ridge, gw, gh, w, h)
         }
         GrowthKind::ReactionDiffusion => {
-            // Gray-Scott reaction-diffusion PDE on a 160x160 lattice (fast, crisp coral/labyrinth plateaus).
+            // Two-species reaction-diffusion PDE on a 160x160 lattice (fast, crisp coral/labyrinth plateaus).
             let gw = 160usize;
             let gh = 160usize;
             let gn = gw * gh;

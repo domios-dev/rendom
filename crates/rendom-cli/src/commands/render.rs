@@ -878,9 +878,6 @@ fn tell_fast_limits(data: &mut Value, scene: &rendom_scene::Scene, quality: &Qua
     if rendom_look::has_shafts(scene) {
         limits.push("Fast can show bands in high-contrast fog beams and mottling on foreground silhouettes. Use Final for those shots.");
     }
-    if scene.film.picture.is_some() {
-        limits.push("Fast skips the film.picture shader.");
-    }
     let fields = scene
         .objects
         .iter()

@@ -1,4 +1,4 @@
-//! Composition constraints for procedural landscapes (Gain et al. 2009 / Génevaux et al. 2013):
+//! Composition constraints for procedural landscapes:
 //!
 //! Lets geomorphological formulas OBEY the author's silhouette, focus, path of the eye, and
 //! calm resting spaces:

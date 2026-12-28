@@ -17,6 +17,9 @@ StructuredBuffer<uint> face_normals;
 #endif
 
 #include "fast_shadows.slang"
+#if POINTS && !EDGE_PASS
+#include "grain.slang"
+#endif
 #include "sky_probe.slang"
 #ifndef KEY_SHAFT_GRID
 #define KEY_SHAFT_GRID 0
@@ -226,10 +229,40 @@ StructuredBuffer<Spot> spots;
 #if EDGE_PASS
 StructuredBuffer<uint> edge_counter;
 StructuredBuffer<uint> edge_pixels;
-#endif
 RWStructuredBuffer<float3> out_light;
-#if !EDGE_PASS
+#else
+StructuredBuffer<uint4> msaa_meta;
+StructuredBuffer<float3> edge_light;
+#if POINTS
+StructuredBuffer<uint> dust_low;
+StructuredBuffer<uint> dust_high;
+#endif
+RWTexture2D<float4> mean_image;
+RWStructuredBuffer<float3> linear_out;
+#if STYLE_SHARE
 RWStructuredBuffer<float> out_share;
+#endif
+
+void writePrimaryPixel(uint2 pixel, uint at, float3 c)
+{
+    c = all(isfinite(c)) ? c : float3(0.0);
+    uint4 meta = msaa_meta[at];
+    uint unique_count = meta.x >> 16u;
+    if (unique_count > 1u)
+    {
+        float3 acc = c * float(meta.x & 0xfu);
+        if (unique_count > 1u) acc += edge_light[meta.y] * float((meta.x >> 4u) & 0xfu);
+        if (unique_count > 2u) acc += edge_light[meta.z] * float((meta.x >> 8u) & 0xfu);
+        if (unique_count > 3u) acc += edge_light[meta.w] * float((meta.x >> 12u) & 0xfu);
+        c = acc * 0.25;
+    }
+#if POINTS
+    for (uint i = 0u; i < 3u; i++)
+        c[i] += light_of(dust_low[3 * at + i], dust_high[3 * at + i]);
+#endif
+    mean_image[pixel] = float4(c, 1.0);
+    if (sparams.edge_mode != 0u) linear_out[at] = c;
+}
 #endif
 
 #if MESHES
@@ -237,9 +270,21 @@ RWStructuredBuffer<float> out_share;
 float sunBlocker(RaytracingAccelerationStructure accel, float3 origin, float3 way, uint row, uint at, float reach)
 {
     RayDesc desc = {origin, 0.0, way, FARTHEST};
+#if CUTS
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+    q.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, desc);
+    while (q.Proceed())
+    {
+        if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+        if (cutThereRay(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateGeometryIndex(),
+                        q.CandidateTriangleBarycentrics(), origin, way, q.CandidateTriangleRayT(), frame.pixel))
+            q.CommitNonOpaqueTriangleHit();
+    }
+#else
     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
     q.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, desc);
     q.Proceed();
+#endif
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return 1.0;
     float distance = q.CommittedRayT();
     if (q.CommittedInstanceID() != pieceRow(row) || distance >= reach) return 0.0;
@@ -721,10 +766,19 @@ void main(uint3 id : SV_DispatchThreadID)
     if (h.distance < 0.0)
     {
         float3 c = sky_light(st.sky, ray.way) + moon_glow(st.moon, ray.way) + moon_disc(st.moon, ray.way);
+#if FROXEL_AIR
+        if (sparams.foggy != 0u && froxel_params.global_fog == 0u) applyFog(st, ray, -1.0, h.object, pixel, c);
+        applyFroxelAir(st, ray, -1.0, pixel, c);
+#else
         if (sparams.foggy != 0u) applyFog(st, ray, -1.0, h.object, pixel, c);
+#endif
+#if EDGE_PASS
         out_light[at] = all(isfinite(c)) ? c : float3(0.0);
-#if !EDGE_PASS
+#else
+        writePrimaryPixel(pixel, at, c);
+#if STYLE_SHARE
         out_share[at] = 0.0;
+#endif
 #endif
         return;
     }
@@ -801,6 +855,10 @@ void main(uint3 id : SV_DispatchThreadID)
         {
             lit = traceShadow(off_surface(h, 0.0, h.normal), way, FARTHEST);
         }
+#if FROXEL_AIR
+        if (i == 0u && lit > 0.0)
+            lit *= airCloudShadow(h.place, way);
+#endif
         float3 source = far_light(l, h.place);
         float3 col = source;
         float far_b = brightness(col);
@@ -1019,9 +1077,12 @@ void main(uint3 id : SV_DispatchThreadID)
     if (sparams.foggy != 0u) applyFog(st, ray, h.distance, h.object, pixel, sum);
 #endif
 
+#if EDGE_PASS
     out_light[at] = all(isfinite(sum)) ? sum : float3(0.0);
-#if !EDGE_PASS
-    float share = saturate(arrives / frame.strongest);
-    out_share[at] = isfinite(share) ? share : 0.0;
+#else
+    writePrimaryPixel(pixel, at, sum);
+#if STYLE_SHARE
+    out_share[at] = frame.strongest > 0.0 ? saturate(arrives / frame.strongest) : 0.0;
+#endif
 #endif
 }

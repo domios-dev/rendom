@@ -250,18 +250,18 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/meshes.png"),
     },
     Topic {
-        name: "land",
-        section: "models",
-        summary: "Procedural landscapes: dunes, mountains, erosion, masks, maps and scatter",
-        markdown: include_str!("../../../docs/guide/land.md"),
-        picture: include_bytes!("../../../docs/guide/pictures/land.png"),
-    },
-    Topic {
         name: "rig",
         section: "models",
         summary: "Bind any mesh with geodesic weights, edit joints and weights, judge bends",
         markdown: include_str!("../../../docs/guide/rig.md"),
         picture: include_bytes!("../../../docs/guide/pictures/rig.png"),
+    },
+    Topic {
+        name: "land",
+        section: "models",
+        summary: "Procedural landscapes: dunes, mountains, erosion, masks, maps and scatter",
+        markdown: include_str!("../../../docs/guide/land.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/land.png"),
     },
     Topic {
         name: "shapes",
