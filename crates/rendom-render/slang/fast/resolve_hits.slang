@@ -192,7 +192,11 @@ bool meshPatternFromTri(uint row, uint3 tri, float2 shares, out float3 pattern)
     if (first == NO_PATTERNS) { pattern = float3(0.0); return false; }
     uint3 corners = tri + first;
     float3 share = float3(1.0 - shares.x - shares.y, shares);
-    pattern = share.x * mesh_patterns[corners.x] + share.y * mesh_patterns[corners.y] + share.z * mesh_patterns[corners.z];
+    float3 a = mesh_patterns[corners.x];
+    // Pattern components can encode integer labels. Preserve a constant component exactly.
+    precise float3 value = a + share.y * (mesh_patterns[corners.y] - a)
+                            + share.z * (mesh_patterns[corners.z] - a);
+    pattern = value;
     return true;
 }
 #endif

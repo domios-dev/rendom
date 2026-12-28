@@ -59,10 +59,21 @@ pub(super) struct Request {
     pub key_part: Option<KeyPart>,
     pub path_curve: Option<bool>,
     pub edit: Option<EditAction>,
+    pub object_edit: Option<ObjectEditRequest>,
     pub camera_key_edit: Option<CameraKeyEditRequest>,
     pub tool: Option<EditMode>,
     pub copy_camera: bool,
     pub picture: Option<(std::path::PathBuf, bool)>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum ObjectEditRequest {
+    Drop,
+    Duplicate(Option<String>),
+    Hide,
+    Unhide(String),
+    UnhideAll,
+    Delete,
 }
 
 #[derive(Clone, Debug)]
@@ -402,11 +413,49 @@ impl Request {
                     })
                 }
                 "edit" => {
-                    if let Some(obj) = value.as_object()
+                    if let Some(word) = value.as_str() {
+                        match word {
+                            "drop" => request.object_edit = Some(ObjectEditRequest::Drop),
+                            "duplicate" | "copy" => {
+                                request.object_edit = Some(ObjectEditRequest::Duplicate(None));
+                            }
+                            "hide" => request.object_edit = Some(ObjectEditRequest::Hide),
+                            "unhide_all" => {
+                                request.object_edit = Some(ObjectEditRequest::UnhideAll);
+                            }
+                            "delete" => request.object_edit = Some(ObjectEditRequest::Delete),
+                            _ => request.edit = Some(edit_action(value)?),
+                        }
+                    } else if let Some(obj) = value.as_object()
                         && let Some(ck) = obj.get("camera_key")
                         && obj.len() == 1
                     {
                         request.camera_key_edit = Some(camera_key_edit(ck)?);
+                    } else if let Some(obj) = value.as_object()
+                        && let Some(dup) = obj.get("duplicate").or_else(|| obj.get("copy"))
+                        && obj.len() == 1
+                    {
+                        let custom = if dup.is_null() {
+                            None
+                        } else {
+                            Some(
+                                dup.as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .ok_or_else(|| usage("duplicate needs a name or null"))?
+                                    .to_owned(),
+                            )
+                        };
+                        request.object_edit = Some(ObjectEditRequest::Duplicate(custom));
+                    } else if let Some(obj) = value.as_object()
+                        && let Some(unhide) = obj.get("unhide")
+                        && obj.len() == 1
+                    {
+                        let name = unhide
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| usage("unhide needs an object name"))?
+                            .to_owned();
+                        request.object_edit = Some(ObjectEditRequest::Unhide(name));
                     } else {
                         request.edit = Some(edit_action(value)?);
                     }
@@ -517,6 +566,25 @@ pub(super) fn plain(words: &[String]) -> Result<Value, Error> {
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--json" => continue,
+            "--drop" | "--hide" | "--unhide-all" | "--delete" | "--duplicate" | "--copy"
+                if verb == "show" =>
+            {
+                let action = match flag.as_str() {
+                    "--drop" => "drop",
+                    "--hide" => "hide",
+                    "--unhide-all" => "unhide_all",
+                    "--delete" => "delete",
+                    "--duplicate" | "--copy" => "duplicate",
+                    _ => unreachable!(),
+                };
+                if fields
+                    .insert("edit".into(), Value::String(action.into()))
+                    .is_some()
+                {
+                    return Err(usage("choose one edit action"));
+                }
+                continue;
+            }
             "--paused" | "--play" if verb == "show" => {
                 if fields
                     .insert("paused".into(), Value::Bool(flag == "--paused"))
@@ -645,6 +713,24 @@ pub(super) fn plain(words: &[String]) -> Result<Value, Error> {
                     .is_some()
                 {
                     return Err(usage("--path-curve was given twice"));
+                }
+                continue;
+            }
+            "unhide" => {
+                if fields
+                    .insert("edit".into(), json!({"unhide": value}))
+                    .is_some()
+                {
+                    return Err(usage("choose one edit action"));
+                }
+                continue;
+            }
+            "copy-as" | "duplicate-as" => {
+                if fields
+                    .insert("edit".into(), json!({"duplicate": value}))
+                    .is_some()
+                {
+                    return Err(usage("choose one edit action"));
                 }
                 continue;
             }

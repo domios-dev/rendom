@@ -494,55 +494,25 @@ fn draw_with_options(
         log("cli", format!("{wall_ms:.0} ms in all"));
         json!({"frames": frames, "wall_ms": wall_ms})
     };
-    let field_acc = {
-        let items: &[Value] = if many {
-            data["frames"].as_array().map_or(&[], Vec::as_slice)
-        } else {
-            std::slice::from_ref(&data)
-        };
-        let mut acc: Option<(&Read, f64, f64, u64)> = None;
-        let mut offset = 0usize;
-        for read in &reads {
-            let len = read.shots.len();
-            let slice = items.get(offset..offset + len).unwrap_or(&[]);
-            offset += len;
-            if crate::commands::speed::has_distance_field(&read.loaded.scene) {
-                let mut ts_ms = 0.0;
-                let mut gpu_ms = 0.0;
-                let mut count = 0u64;
-                for item in slice {
-                    gpu_ms += item["gpu_ms"].as_f64().unwrap_or(0.0);
-                    if let Some(passes) = item["passes"].as_array() {
-                        for p in passes {
-                            if matches!(p["name"].as_str(), Some("trace" | "shadow")) {
-                                ts_ms += p["ms"].as_f64().unwrap_or(0.0);
-                            }
-                        }
-                    }
-                    count += 1;
-                }
-                match &mut acc {
-                    Some((_, acc_ts, acc_gpu, acc_n)) => {
-                        *acc_ts += ts_ms;
-                        *acc_gpu += gpu_ms;
-                        *acc_n += count;
-                    }
-                    None => acc = Some((read, ts_ms, gpu_ms, count)),
-                }
-            }
+    let items = data["frames"].as_array().map_or_else(|| std::slice::from_ref(&data), Vec::as_slice);
+    let mut notes = Vec::new();
+    let mut offset = 0;
+    for read in &reads {
+        let count = read.shots.len();
+        let frames = items.get(offset..offset + count).unwrap_or_default();
+        offset += count;
+        let total = frames.iter().filter_map(|row| row["gpu_ms"].as_f64()).sum();
+        let trace_shadow = frames.iter().flat_map(|row| row["passes"].as_array().into_iter().flatten())
+            .filter(|pass| matches!(pass["name"].as_str(), Some("trace" | "shadow")))
+            .filter_map(|pass| pass["ms"].as_f64()).sum();
+        if let Some(note) = crate::commands::speed::field_note(
+            &read.loaded.scene, read.path, trace_shadow, total, frames.len() as u64,
+        ) {
+            notes.push(note);
         }
-        acc
-    };
-    if let Some((first_read, ts_ms, gpu_ms, count)) = field_acc
-        && let Some(note) = crate::commands::speed::field_note(
-            &asked.quality,
-            &first_read.loaded.scene,
-            first_read.path,
-            ts_ms,
-            gpu_ms,
-            count,
-        )
-    {
+    }
+    if !notes.is_empty() {
+        let note = notes.join(" | ");
         log("speed", note.clone());
         data["note"] = json!(note);
     }

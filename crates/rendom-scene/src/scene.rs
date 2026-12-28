@@ -193,6 +193,9 @@ pub struct Object {
     /// sparks, birds.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub casts: bool,
+    /// When `true`, the object stays in the scene and layout relations but is omitted from rendering.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
     /// What it is made of.
     #[serde(default)]
     pub build: Build,

@@ -786,17 +786,35 @@ pub(crate) fn contour_adaptive(
         let half = size / 2;
         let mut next_active: Vec<Cell> = Vec::new();
         let mut eval_cells: Vec<(Cell, Said, f32, bool)> = Vec::new();
+        let mut coarse_other: Vec<Cell> = Vec::new();
 
         for (low, center_said) in surviving {
             let c_low = grid.place(low);
             let c_high = add(c_low, [wide; 3]);
             let w = want_of(views, c_low, c_high, grid.h, wide_max);
             if size > 1 && wide > 8.0 * w {
-                split_nodes.insert((low, size));
-                next_active.extend(children_of(low, half, &grid));
+                if !center_said.ours && wide <= 32.0 * w {
+                    // On a shared field, verify whether another object owns all 8 corners too before
+                    // subdividing foreign surfaces (such as a coat or stair) down to 3 mm cells.
+                    coarse_other.push(low);
+                } else {
+                    split_nodes.insert((low, size));
+                    next_active.extend(children_of(low, half, &grid));
+                }
             } else {
                 let stop_here = size == 1 || wide <= w;
                 eval_cells.push((low, center_said, w, stop_here));
+            }
+        }
+
+        if !coarse_other.is_empty() {
+            let other_corners = eval_level_corners(form, &grid, &coarse_other, size)?;
+            for low in coarse_other {
+                let any_ours = (0..8).any(|k| other_corners[&corner_of(low, size, k)].ours);
+                if any_ours {
+                    split_nodes.insert((low, size));
+                    next_active.extend(children_of(low, half, &grid));
+                }
             }
         }
 

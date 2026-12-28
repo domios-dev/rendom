@@ -234,7 +234,17 @@ pub(super) fn tell_position(
                 super::super::path::KeyPart::Target => "target",
             },
         },
-        "edits": {"dirty": history.dirty(), "not_applied": scene.missing_edits},
+        "edits": {
+            "dirty": history.dirty(),
+            "not_applied": scene.missing_edits,
+            "hidden": scene
+                .source
+                .objects
+                .iter()
+                .filter(|o| o.hidden)
+                .map(|o| o.name.as_str())
+                .collect::<Vec<_>>(),
+        },
         "camera": lens.map(|lens| camera::describe(lens, displayed.picture.job.camera.is_some())),
     })
 }

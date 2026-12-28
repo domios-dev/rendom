@@ -881,7 +881,7 @@ fn run_check(rest: &[String]) -> Envelope {
         if size == 0 {
             return Err(words.wrong("--size must be positive"));
         }
-        let model = rendom_model::read(Path::new(input))?;
+        let model = rendom_model::read_any(Path::new(input))?;
         let report = rendom_model::check(&model, size);
         let mut next = Vec::new();
         if !report.closed || report.turned_faces > 0 {
@@ -910,6 +910,18 @@ fn run_check(rest: &[String]) -> Envelope {
             next.push("Inspect the model in a scene under the intended lighting.".into());
         }
         let mut data = json!(report);
+        if let Some(skel) = &model.skeleton {
+            let max_weight_err = skel
+                .weights
+                .iter()
+                .map(|w| (w.weights.iter().sum::<f32>() - 1.0).abs())
+                .fold(0.0f32, f32::max);
+            data["skeleton"] = json!({
+                "joints": skel.joints.len(),
+                "clips": skel.clips.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
+                "max_weight_sum_error": max_weight_err,
+            });
+        }
         let picture = words.get("--quality-picture").map(Path::new);
         let quality = rendom_model::triangle_quality(&model, picture)?;
         let verdict = rendom_model::judge_model(&model, &report, &quality, words.has("--sharp"));
@@ -1156,7 +1168,7 @@ fn run_relax(rest: &[String]) -> Envelope {
             .number("--error")?
             .ok_or_else(|| words.wrong("give an error limit with --error MM"))?;
         let iterations = words.number("--passes")?.unwrap_or(3);
-        let model = rendom_model::read(Path::new(input))?;
+        let model = rendom_model::read_any(Path::new(input))?;
         let source = rendom_model::read(Path::new(reference))?;
         let (mesh, report) = rendom_model::relax(&model, &source, error, iterations)?;
         rendom_model::write(path, &mesh)?;

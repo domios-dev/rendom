@@ -12,7 +12,7 @@ type Answer = Result<(Value, Vec<String>), Error>;
 pub const COMMANDS: &[Command] = &[
     Command {
         path: &["model", "views-in"],
-        topic: "meshes",
+        topic: "from-pictures",
         summary: "Cut a turnaround sheet on a plain background into calibrated orthographic views.",
         usage: "rendom model views-in SHEET.png --out DIR [--layout front,right,back,front_right,top] [--size N] [--height-m H] [--top-rot DEG] [--threshold F] [--no-fit-heights]",
         args: &[
@@ -82,7 +82,7 @@ pub const COMMANDS: &[Command] = &[
             },
         ],
         example: Example {
-            command: "rendom model views-in turnaround.png --out views_in --size 512 --height-m 0.375",
+            command: "rendom model views-in turnaround.png --out views_in --size 128 --height-m 0.375",
             needs_gpu: false,
             expect: "calibrated views, masks and cross-view consistency report",
         },
@@ -93,7 +93,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "from-views"],
-        topic: "meshes",
+        topic: "from-pictures",
         summary: "Build a closed, star-free static model from calibrated turnaround views.",
         usage: "rendom model from-views VIEWS_DIR --out OUT.glb [--method hull|skeleton] [--skeleton BODY.json] [--body-out FITTED.body.json] [--triangles N] [--resolution N] [--smooth N] [--roundness-mm MM] [--no-symmetric]",
         args: &[
@@ -179,7 +179,7 @@ pub const COMMANDS: &[Command] = &[
             },
         ],
         example: Example {
-            command: "rendom model from-views views_in --out hull.glb --method hull --triangles 12000",
+            command: "rendom model from-views views_in --out hull.glb --method hull --triangles 1200 --resolution 40",
             needs_gpu: false,
             expect: "closed mesh metrics and per-view silhouette IoU",
         },
@@ -190,7 +190,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "raking"],
-        topic: "meshes",
+        topic: "from-pictures",
         summary: "Render a 2x2 diagnostic sheet under 4-side grazing raking light to verify normal direction.",
         usage: "rendom model raking IN.glb --out SHEET.png [--camera front|right|front_right|...] [--size N]",
         args: &[
@@ -228,7 +228,7 @@ pub const COMMANDS: &[Command] = &[
             },
         ],
         example: Example {
-            command: "rendom model raking painted.glb --out raking.png --camera front_right --size 512",
+            command: "rendom model raking painted.glb --out raking.png --camera front_right --size 256",
             needs_gpu: false,
             expect: "2x2 Left/Right/Top/Bottom grazing light sheet",
         },
@@ -239,7 +239,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "clean"],
-        topic: "meshes",
+        topic: "from-pictures",
         summary: "Clean and retopologize a raw heavy mesh into a closed, star-free surface near a triangle budget.",
         usage: "rendom model clean HEAVY.glb --out OUT.glb [--triangles N] [--resolution N] [--height-m H]",
         args: &[
@@ -285,7 +285,7 @@ pub const COMMANDS: &[Command] = &[
             },
         ],
         example: Example {
-            command: "rendom model clean heavy.glb --out clean.glb --triangles 12000 --height-m 0.44",
+            command: "rendom model clean heavy.glb --out clean.glb --triangles 1200 --resolution 40 --height-m 0.44",
             needs_gpu: false,
             expect: "closed manifold mesh metrics and surface projection error",
         },
