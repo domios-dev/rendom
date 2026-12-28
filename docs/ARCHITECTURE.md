@@ -29,7 +29,7 @@ rendom-sheet: rendom-core rendom-image rendom-output
 rendom-parts: rendom-core rendom-files rendom-scene rendom-layout
 rendom-letters: rendom-core rendom-files rendom-image
 rendom-mesh: rendom-core
-rendom-model: rendom-core rendom-files rendom-mesh
+rendom-model: rendom-core rendom-files rendom-form rendom-mesh
 rendom-geometry: rendom-core rendom-gpu rendom-shader rendom-graph rendom-shading rendom-kit rendom-mesh
 rendom-look: rendom-core rendom-motion rendom-scene rendom-mesh rendom-gpu rendom-shader rendom-graph rendom-shading
 rendom-dust: rendom-core rendom-gpu rendom-shader rendom-graph

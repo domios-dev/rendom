@@ -179,6 +179,9 @@ impl Clouds {
         let (mut middle, mut always) = ([0.0_f64; 3], 0);
         let mut first: Option<(i64, [f32; 3])> = None;
         for object in scene.by_name() {
+            if object.hidden {
+                continue;
+            }
             let Some((table, mut graph)) = object.points() else {
                 continue;
             };
@@ -443,7 +446,9 @@ impl Points {
         // The largest water. A plane is the flat top of its box.
         let kind = |look: &Name| scene.looks.get(look).map(|look| look.kind.as_str());
         let waters = scene.by_name().into_iter().filter(|object| {
-            matches!(object.build, Build::Plane) && kind(&object.look) == Some("material.water")
+            !object.hidden
+                && matches!(object.build, Build::Plane)
+                && kind(&object.look) == Some("material.water")
         });
         let water = waters
             .max_by(|a, b| (a.size[0] * a.size[1]).total_cmp(&(b.size[0] * b.size[1])))

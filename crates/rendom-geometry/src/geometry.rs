@@ -131,6 +131,17 @@ pub struct Counts {
     pub carved: u64,
     /// Those of them that had no steps left.
     pub carved_ran_out: u64,
+    /// One camera hit reported by the marcher while still outside the field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field_limit: Option<FieldLimitHit>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct FieldLimitHit {
+    pub object: u32,
+    pub tick: i32,
+    pub place: Vec3,
+    pub distance_m: f32,
 }
 
 impl Counts {
@@ -421,13 +432,20 @@ pub fn with_field(source: ShaderSource, field: Option<&Field>) -> Result<ShaderS
         return Ok(source.define("FIELD", 0));
     };
     let file = full(&field.file)?;
+    let mask = field.live_objects.as_ref().map_or_else(String::new, |ids| {
+        let accepted = ids.iter().map(|id| format!("p.object == {id}u")).collect::<Vec<_>>().join(" || ");
+        let accepted = if accepted.is_empty() { "false" } else { &accepted };
+        // Keep a conservative positive step when the closest label is masked.
+        format!("if (!({accepted})) {{ p.object = 0u; p.distance = abs(p.distance); }}")
+    });
     let text = format!(
         "module film_field;\nimport film;\n#include \"{file}\"\n\
-         public FieldPoint fieldAt(float3 place, FilmMoment moment) {{ return film_distance(place, moment); }}\n"
+         public FieldPoint fieldAt(float3 place, FilmMoment moment) {{ FieldPoint p = film_distance(place, moment); {mask} return p; }}\n"
     );
     let folder = Path::new(&file).parent().unwrap_or(Path::new("."));
     let mut source = source
         .define("FIELD", 1)
+        .define("FIELD_MASK", u32::from(field.live_objects.is_some()))
         .with_file("film_field.slang", text)
         .include_dir(folder);
     for folder in &field.folders {
@@ -872,7 +890,7 @@ impl Geometry {
             }
             g.fill(stamp, l.version);
         }
-        let counts = g.temp_buffer("ray counts", 48);
+        let counts = g.temp_buffer("ray counts", 80);
         g.fill(counts, 0);
         Ok(Now {
             kernels,
@@ -948,6 +966,7 @@ impl Geometry {
             self.landed.sure = true;
         }
         let words = done.values::<u64>(counts)?;
+        let hit: &[u32] = bytemuck::cast_slice(&words[6..]);
         Ok(Counts {
             rays: words[0],
             marched: words[1],
@@ -955,6 +974,12 @@ impl Geometry {
             refused: words[3],
             carved: words[4],
             carved_ran_out: words[5],
+            field_limit: (hit[0] != 0).then(|| FieldLimitHit {
+                object: hit[1],
+                tick: hit[2] as i32,
+                place: [hit[3], hit[4], hit[5]].map(f32::from_bits),
+                distance_m: f32::from_bits(hit[6]),
+            }),
         })
     }
 }

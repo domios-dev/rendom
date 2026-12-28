@@ -5,16 +5,20 @@ use crate::arrange::{
 use crate::atomic::{AtomicWriteObserver, atomic_write, atomic_write_if};
 use crate::batch::parse_batch_text;
 use crate::error::{ExitCode, StoreError, VariantConflict};
+use crate::keys_merge::{KeyConflict, is_object_keys_path, merge_key_arrays};
 use crate::lock::{DEFAULT_LOCK_TIMEOUT, lock_exclusive, lock_shared_if_exists};
 use crate::log::{LogEntry, Renamed, append, tail};
 use crate::path::{
-    FieldChange, add_item, diff_scenes, get_path, remove_item, set_path,
-    validate_scene_names,
+    ChangeOp, FieldChange, add_item, apply_field_change, diff_scenes, get_path, infer_collection,
+    remove_item, set_path, unset_path, validate_scene_names,
 };
 use crate::scene_lock::{
     LockFile, SceneLock, check_locks, path_overlaps, put_lock, rename_locks, take_lock,
 };
-use crate::writers::{Base, FieldConflict, OUTSIDE, Origins, UNNAMED};
+use crate::writers::{
+    Base, EntityStatus, FieldConflict, KeptRemoved, OUTSIDE, Origins, Superseded,
+    SupersededNotice, UNNAMED,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -228,6 +232,13 @@ pub struct MutationResult {
     /// The scene file was no JSON: what stood in it is kept in this file beside it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broken_kept: Option<PathBuf>,
+    /// Earlier authors' values overwritten by this change (each is one undo away).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded: Vec<Superseded>,
+    /// Edits kept against entities that were deleted since `base_rev`, so undoing the delete
+    /// brings them back with these edits applied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_removed: Vec<KeptRemoved>,
 }
 
 /// Result of `SceneStore::diff(rev_a, rev_b)`.
@@ -307,6 +318,7 @@ pub struct SceneStore {
     lock_timeout: Duration,
     by: String,
     base_rev: Option<u64>,
+    later_wins: bool,
 }
 
 /// The operation in the log for a scene that was there before its history.
@@ -332,6 +344,9 @@ struct Draft<'a> {
     changed: &'a [FieldChange],
     renamed: Vec<Renamed>,
     undone_to: Option<u64>,
+    undone_rev: Option<u64>,
+    superseded: Vec<Superseded>,
+    kept_removed: Vec<KeptRemoved>,
     /// The locks after the change, if they are different.
     locks: Option<Vec<SceneLock>>,
     /// The variants that follow the change.
@@ -354,8 +369,14 @@ fn transform_in_scene(scene: &mut Value, operation: &SceneOp) -> Result<(), Stor
         SceneOp::Set { path, value } => set_path(scene, path, value.clone()),
         SceneOp::Move { name, by } => move_in_scene(scene, name, *by),
         SceneOp::Scale { name, factor, axis } => crate::scale::scale_in_scene(scene, name, *factor, *axis),
-        _ => Err(StoreError::invalid_value("edit", "This operation is not a pose edit",
-            "Use move, scale, or set a pose field.")),
+        SceneOp::Copy {
+            source,
+            new_name,
+            overrides,
+        } => copy_in_scene(scene, source, new_name, overrides),
+        SceneOp::Rm { name } => remove_item(scene, name),
+        _ => Err(StoreError::invalid_value("edit", "This operation is not an interactive scene edit",
+            "Use move, scale, copy, rm, or set.")),
     }
 }
 
@@ -375,6 +396,7 @@ impl SceneStore {
             lock_timeout: DEFAULT_LOCK_TIMEOUT,
             by: UNNAMED.to_string(),
             base_rev: None,
+            later_wins: false,
         }
     }
 
@@ -389,10 +411,25 @@ impl SceneStore {
 
     /// The same store for changes that were thought out on revision `rev`: they go on top of what
     /// the others have done since, and are refused with `scene.conflict` where both touch the
-    /// same field. [`MutateOptions::expect_rev`] is the strict form.
+    /// same field (unless [`SceneStore::later_wins`] is set). [`MutateOptions::expect_rev`] is
+    /// always the strict form.
     pub fn based_on(&self, rev: u64) -> Self {
         Self {
             base_rev: Some(rev),
+            ..self.clone()
+        }
+    }
+
+    /// Enable later-wins merge semantics on top of `base_rev`:
+    /// - Different values: both stay, always.
+    /// - Same value: later wins, and the overwritten value is recorded in `superseded` (one undo
+    ///   away and reported to its earlier author).
+    /// - Delete against move: the delete wins, and the move is kept with it (`kept_removed`) so
+    ///   undoing the delete restores the entity at its new place.
+    /// - `expect_rev`, `lock`, and `hold` keep their hard refusals.
+    pub fn later_wins(&self) -> Self {
+        Self {
+            later_wins: true,
             ..self.clone()
         }
     }
@@ -748,6 +785,8 @@ impl SceneStore {
                         moved: Vec::new(),
                         check: CheckSummary::ok(),
                         broken_kept: None,
+                        superseded: Vec::new(),
+                        kept_removed: Vec::new(),
                     },
                     written_seed: None,
                     seed_lost: None,
@@ -798,6 +837,8 @@ impl SceneStore {
                         moved: outcome.moved,
                         check: outcome.check,
                         broken_kept: None,
+                        superseded: Vec::new(),
+                        kept_removed: Vec::new(),
                     },
                     written_seed,
                     seed_lost,
@@ -835,6 +876,8 @@ impl SceneStore {
                     moved: outcome.moved,
                     check: outcome.check,
                     broken_kept: None,
+                    superseded: Vec::new(),
+                    kept_removed: Vec::new(),
                 },
                 written_seed,
                 seed_lost,
@@ -1007,6 +1050,10 @@ impl SceneStore {
             let mut origins = Origins::default();
             let mut renamed: Vec<Renamed> = Vec::new();
             let mut conflicts: Vec<FieldConflict> = Vec::new();
+            let mut superseded: Vec<Superseded> = Vec::new();
+            let mut kept_removed: Vec<KeptRemoved> = Vec::new();
+            let mut key_merged_paths: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
             let mut conflict_line = None;
 
             for &(line_opt, op) in entries {
@@ -1014,12 +1061,104 @@ impl SceneStore {
                     Some(l) => e.at_line(l),
                     None => e,
                 };
+                let mut effective_op = op.clone();
+                let mut routed_to_removed: Option<(String, String, String, u64, Value)> = None;
                 if let Some(base) = &present.base {
-                    for name in op.names() {
-                        base.still_there(origins.of(name)).map_err(tag)?;
+                    if self.later_wins {
+                        for name in op.names() {
+                            match base.entity_status(origins.of(name)) {
+                                EntityStatus::Present => {}
+                                EntityStatus::Renamed { to, .. } => {
+                                    effective_op = retarget_op(&effective_op, name, &to);
+                                }
+                                EntityStatus::Removed {
+                                    by,
+                                    rev,
+                                    collection,
+                                    snapshot,
+                                } => {
+                                    if matches!(effective_op, SceneOp::Rm { .. }) {
+                                        // Already deleted; nothing more to do.
+                                        routed_to_removed = Some((
+                                            name.to_string(),
+                                            collection,
+                                            by,
+                                            rev,
+                                            snapshot,
+                                        ));
+                                    } else if matches!(
+                                        effective_op,
+                                        SceneOp::Set { .. }
+                                            | SceneOp::Move { .. }
+                                            | SceneOp::Scale { .. }
+                                    ) {
+                                        routed_to_removed = Some((
+                                            name.to_string(),
+                                            collection,
+                                            by,
+                                            rev,
+                                            snapshot,
+                                        ));
+                                    } else {
+                                        return Err(tag(StoreError::gone(name, None, &by, rev)));
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        for name in op.names() {
+                            base.still_there(origins.of(name)).map_err(tag)?;
+                        }
                     }
                 }
-                match op {
+                if let Some((entity, collection, removed_by, removed_rev, initial_snap)) =
+                    routed_to_removed
+                {
+                    if !matches!(effective_op, SceneOp::Rm { .. }) {
+                        // Delete wins in the live scene; keep the move/edit with the deleted
+                        // snapshot so undoing the delete restores it at its updated pose.
+                        let existing_snap = kept_removed
+                            .iter()
+                            .rev()
+                            .find(|k| k.name == entity)
+                            .map(|k| k.snapshot.clone())
+                            .unwrap_or(initial_snap);
+                        let mut scratch = serde_json::json!({ &collection: [existing_snap] });
+                        let scratch_before = scratch.clone();
+                        transform_in_scene(&mut scratch, &effective_op).map_err(tag)?;
+                        let delta = diff_scenes(&scratch_before, &scratch);
+                        if !delta.is_empty()
+                            && let Some(updated_snap) = scratch
+                                .get(&collection)
+                                .and_then(Value::as_array)
+                                .and_then(|arr| arr.first())
+                                .cloned()
+                        {
+                            let fields: Vec<String> =
+                                delta.iter().map(|c| c.what.clone()).collect();
+                            if let Some(slot) = kept_removed.iter_mut().find(|k| k.name == entity) {
+                                slot.snapshot = updated_snap;
+                                for f in fields {
+                                    if !slot.fields.contains(&f) {
+                                        slot.fields.push(f);
+                                    }
+                                }
+                            } else {
+                                kept_removed.push(KeptRemoved {
+                                    name: entity,
+                                    collection,
+                                    removed_by,
+                                    removed_rev,
+                                    snapshot: updated_snap,
+                                    fields,
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
+                match &effective_op {
                     SceneOp::Lock { target, why } => {
                         put_lock(&mut staged_locks, &after, target, why, false, &self.by)
                             .map_err(tag)?;
@@ -1034,7 +1173,33 @@ impl SceneStore {
                     other => {
                         let step_before = after.clone();
                         let mut rename_pair: Option<(&str, &str)> = None;
+                        let mut key_merge_conflicts: Option<(String, Vec<KeyConflict>)> = None;
                         match other {
+                            SceneOp::Set { path, value }
+                                if is_object_keys_path(path) && present.base.is_some() =>
+                            {
+                                let base = present.base.as_ref().expect("base");
+                                let base_path = origins.path(path);
+                                let base_keys = get_path(&base.scene, &base_path)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|v| v.as_array().cloned())
+                                    .unwrap_or_default();
+                                let current_keys = get_path(&after, path)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|v| v.as_array().cloned())
+                                    .unwrap_or_default();
+                                let ours_keys = value.as_array().cloned().unwrap_or_default();
+                                let km = merge_key_arrays(&base_keys, &current_keys, &ours_keys, true);
+                                if km.merged.is_empty() && value.is_null() {
+                                    unset_path(&mut after, path).map_err(tag)?;
+                                } else {
+                                    set_path(&mut after, path, Value::Array(km.merged))
+                                        .map_err(tag)?;
+                                }
+                                key_merge_conflicts = Some((path.clone(), km.conflicts));
+                            }
                             SceneOp::Set { .. } | SceneOp::Move { .. } | SceneOp::Scale { .. } => {
                                 transform_in_scene(&mut after, other).map_err(tag)?;
                             }
@@ -1113,10 +1278,48 @@ impl SceneStore {
                         if let Some(base) = &present.base
                             && rename_pair.is_none()
                         {
-                            for new in base.conflicts(&step_changed, &origins) {
-                                conflict_line = conflict_line.or(line_opt);
-                                conflicts.retain(|c| c.field != new.field);
-                                conflicts.push(new);
+                            if let Some((keys_path, km_conflicts)) = key_merge_conflicts {
+                                key_merged_paths.insert(keys_path.clone());
+                                let base_path = origins.path(&keys_path);
+                                let (their_name, their_rev) = base.latest_writer_for(&base_path);
+                                for kc in km_conflicts {
+                                    let field = kc.field_path(&keys_path);
+                                    if self.later_wins {
+                                        if their_name != self.by {
+                                            superseded.retain(|s| s.field != field);
+                                            superseded.push(Superseded {
+                                                field,
+                                                previous_by: their_name.clone(),
+                                                previous_rev: their_rev,
+                                                previous_value: kc.their_value.unwrap_or(Value::Null),
+                                                new_value: kc.our_value.unwrap_or(Value::Null),
+                                            });
+                                        }
+                                    } else {
+                                        conflict_line = conflict_line.or(line_opt);
+                                        conflicts.retain(|c| c.field != field);
+                                        conflicts.push(FieldConflict {
+                                            field,
+                                            base_value: kc.base_value.unwrap_or(Value::Null),
+                                            their_value: kc.their_value.unwrap_or(Value::Null),
+                                            their_name: their_name.clone(),
+                                            their_rev,
+                                            your_value: kc.our_value.unwrap_or(Value::Null),
+                                        });
+                                    }
+                                }
+                            } else if self.later_wins {
+                                for sup in base.superseded_against(&step_changed, &origins, &self.by)
+                                {
+                                    superseded.retain(|s| s.field != sup.field);
+                                    superseded.push(sup);
+                                }
+                            } else {
+                                for new in base.conflicts(&step_changed, &origins) {
+                                    conflict_line = conflict_line.or(line_opt);
+                                    conflicts.retain(|c| c.field != new.field);
+                                    conflicts.push(new);
+                                }
                             }
                         }
                         if let Some((old_n, new_n)) = rename_pair
@@ -1150,7 +1353,11 @@ impl SceneStore {
             let lock_changed = diff_locks(&initial_locks, &staged_locks);
             let any_variant_dirty = staged_variants.iter().any(|(_, d)| *d);
 
-            if scene_changed.is_empty() && lock_changed.is_empty() && !any_variant_dirty {
+            if scene_changed.is_empty()
+                && lock_changed.is_empty()
+                && !any_variant_dirty
+                && kept_removed.is_empty()
+            {
                 return Ok(MutationResult {
                     dry_run: options.dry_run,
                     noop: true,
@@ -1160,7 +1367,17 @@ impl SceneStore {
                     moved: Vec::new(),
                     check: CheckSummary::ok(),
                     broken_kept: None,
+                    superseded: Vec::new(),
+                    kept_removed: Vec::new(),
                 });
+            }
+
+            if !scene_changed.is_empty() {
+                self.collect_history_superseded(
+                    &scene_changed,
+                    &key_merged_paths,
+                    &mut superseded,
+                )?;
             }
 
             let outcome = if !scene_changed.is_empty() {
@@ -1196,18 +1413,29 @@ impl SceneStore {
                     moved: outcome.moved,
                     check: outcome.check,
                     broken_kept: None,
+                    superseded,
+                    kept_removed,
                 });
             }
 
             let new_locks = (staged_locks != initial_locks).then_some(staged_locks);
-            let next_rev = if !scene_changed.is_empty() {
+            let next_rev = if !scene_changed.is_empty() || !kept_removed.is_empty() {
+                let summary = if scene_changed.is_empty() && !kept_removed.is_empty() {
+                    let names: Vec<&str> = kept_removed.iter().map(|k| k.name.as_str()).collect();
+                    format!("kept edits for removed {}", names.join(", "))
+                } else {
+                    String::new()
+                };
                 self.commit(
                     &present,
                     &after,
                     Draft {
                         op: op_name,
+                        summary,
                         changed: &scene_changed,
                         renamed,
+                        superseded: superseded.clone(),
+                        kept_removed: kept_removed.clone(),
                         locks: new_locks,
                         variants: staged_variants
                             .into_iter()
@@ -1234,6 +1462,8 @@ impl SceneStore {
                 moved: outcome.moved,
                 check: outcome.check,
                 broken_kept: None,
+                superseded,
+                kept_removed,
             })
         };
 
@@ -1294,6 +1524,8 @@ impl SceneStore {
                         moved: Vec::new(),
                         check: CheckSummary::ok(),
                         broken_kept: kept,
+                        superseded: Vec::new(),
+                        kept_removed: Vec::new(),
                     });
                 }
                 atomic_write(&file, bytes)?;
@@ -1360,6 +1592,700 @@ impl SceneStore {
         };
 
         self.with_lock(options.dry_run, work)
+    }
+
+    /// Merge a whole scene document value-by-value against `self.base_rev` (or the current
+    /// revision if `base_rev` was not set), applying ONLY keys that actually changed relative
+    /// to that base. Untouched keys changed by other authors in the meantime are preserved.
+    pub fn merge_document(
+        &self,
+        proposed: &Value,
+        options: &MutateOptions,
+        hook: &dyn SceneHook,
+    ) -> Result<MutationResult, StoreError> {
+        let work = || {
+            let present = self.begin(options)?;
+            let base_scene = match &present.base {
+                Some(base) => base.scene.clone(),
+                None => present.scene.clone(),
+            };
+            self.merge_against_unlocked(&present, &base_scene, proposed, options, hook)
+        };
+        self.with_lock(options.dry_run, work)
+    }
+
+    /// Merge a whole scene document value-by-value against an explicit `base_scene` snapshot,
+    /// applying ONLY keys that actually changed relative to `base_scene` onto the newest scene.
+    pub fn merge_from_base(
+        &self,
+        base_scene: &Value,
+        proposed: &Value,
+        options: &MutateOptions,
+        hook: &dyn SceneHook,
+    ) -> Result<MutationResult, StoreError> {
+        let work = || {
+            let present = self.begin(options)?;
+            self.merge_against_unlocked(&present, base_scene, proposed, options, hook)
+        };
+        self.with_lock(options.dry_run, work)
+    }
+
+    fn merge_against_unlocked(
+        &self,
+        present: &Present,
+        base_scene: &Value,
+        proposed: &Value,
+        options: &MutateOptions,
+        hook: &dyn SceneHook,
+    ) -> Result<MutationResult, StoreError> {
+        if !proposed.is_object() {
+            return Err(StoreError::new(
+                "scene.invalid_json",
+                "scene root must be a JSON object",
+                "provide a JSON object as the scene document",
+                ExitCode::Usage,
+            ));
+        }
+        validate_scene_names(proposed)?;
+        let raw_changes = diff_scenes(base_scene, proposed);
+        if raw_changes.is_empty() {
+            return Ok(MutationResult {
+                dry_run: options.dry_run,
+                noop: true,
+                rev: present.rev,
+                previous_rev: present.rev,
+                changed: Vec::new(),
+                moved: Vec::new(),
+                check: CheckSummary::ok(),
+                broken_kept: None,
+                superseded: Vec::new(),
+                kept_removed: Vec::new(),
+            });
+        }
+
+        let before = &present.scene;
+        let mut after = before.clone();
+        let locks = self.read_locks_unlocked()?;
+        let origins = Origins::default();
+        let mut conflicts: Vec<FieldConflict> = Vec::new();
+        let mut superseded: Vec<Superseded> = Vec::new();
+        let mut kept_removed: Vec<KeptRemoved> = Vec::new();
+        let mut key_merged_paths: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+
+        for mut change in raw_changes {
+            let entity = change.what.split('.').next().unwrap_or(&change.what).to_string();
+            let mut routed_to_removed: Option<(String, String, u64, Value)> = None;
+            if let Some(base) = &present.base {
+                match base.entity_status(&entity) {
+                    EntityStatus::Present => {}
+                    EntityStatus::Renamed { to, by, rev } => {
+                        if self.later_wins {
+                            change.what = rewrite_path_root(&change.what, &entity, &to);
+                        } else {
+                            return Err(StoreError::gone(&entity, Some(&to), &by, rev));
+                        }
+                    }
+                    EntityStatus::Removed {
+                        by,
+                        rev,
+                        collection,
+                        snapshot,
+                    } => {
+                        if self.later_wins {
+                            if change.op != ChangeOp::Removed {
+                                routed_to_removed = Some((collection, by, rev, snapshot));
+                            } else {
+                                // Already deleted in present scene.
+                                continue;
+                            }
+                        } else {
+                            return Err(StoreError::gone(&entity, None, &by, rev));
+                        }
+                    }
+                }
+            }
+
+            if let Some((collection, removed_by, removed_rev, initial_snap)) = routed_to_removed {
+                let existing_snap = kept_removed
+                    .iter()
+                    .rev()
+                    .find(|k| k.name == entity)
+                    .map(|k| k.snapshot.clone())
+                    .unwrap_or(initial_snap);
+                let mut scratch = serde_json::json!({ &collection: [existing_snap] });
+                let scratch_before = scratch.clone();
+                apply_field_change(&mut scratch, &change, Some(&collection))?;
+                let delta = diff_scenes(&scratch_before, &scratch);
+                if !delta.is_empty()
+                    && let Some(updated_snap) = scratch
+                        .get(&collection)
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .cloned()
+                {
+                    let fields: Vec<String> = delta.iter().map(|c| c.what.clone()).collect();
+                    if let Some(slot) = kept_removed.iter_mut().find(|k| k.name == entity) {
+                        slot.snapshot = updated_snap;
+                        for f in fields {
+                            if !slot.fields.contains(&f) {
+                                slot.fields.push(f);
+                            }
+                        }
+                    } else {
+                        kept_removed.push(KeptRemoved {
+                            name: entity,
+                            collection,
+                            removed_by,
+                            removed_rev,
+                            snapshot: updated_snap,
+                            fields,
+                        });
+                    }
+                }
+                continue;
+            }
+
+            let step_before = after.clone();
+            let mut key_merge_conflicts: Option<(String, Vec<KeyConflict>)> = None;
+            if is_object_keys_path(&change.what) {
+                let base_keys = change
+                    .from
+                    .as_ref()
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let current_keys = get_path(&after, &change.what)
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+                let ours_keys = change
+                    .to
+                    .as_ref()
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let km = merge_key_arrays(&base_keys, &current_keys, &ours_keys, true);
+                if km.merged.is_empty() && change.to.is_none() {
+                    unset_path(&mut after, &change.what)?;
+                } else {
+                    set_path(&mut after, &change.what, Value::Array(km.merged))?;
+                }
+                key_merge_conflicts = Some((change.what.clone(), km.conflicts));
+            } else {
+                let hint = infer_collection(base_scene, &entity)
+                    .or_else(|| infer_collection(proposed, &entity));
+                apply_field_change(&mut after, &change, hint)?;
+            }
+            let step_changed = diff_scenes(&step_before, &after);
+            if !step_changed.is_empty() {
+                check_locks(
+                    &locks,
+                    &step_before,
+                    &after,
+                    &step_changed,
+                    &[],
+                    None,
+                    false,
+                    &self.by,
+                )?;
+                if let Some(base) = &present.base {
+                    if let Some((keys_path, km_conflicts)) = key_merge_conflicts {
+                        key_merged_paths.insert(keys_path.clone());
+                        let base_path = origins.path(&keys_path);
+                        let (their_name, their_rev) = base.latest_writer_for(&base_path);
+                        for kc in km_conflicts {
+                            let field = kc.field_path(&keys_path);
+                            if self.later_wins {
+                                if their_name != self.by {
+                                    superseded.retain(|s| s.field != field);
+                                    superseded.push(Superseded {
+                                        field,
+                                        previous_by: their_name.clone(),
+                                        previous_rev: their_rev,
+                                        previous_value: kc.their_value.unwrap_or(Value::Null),
+                                        new_value: kc.our_value.unwrap_or(Value::Null),
+                                    });
+                                }
+                            } else {
+                                conflicts.retain(|c| c.field != field);
+                                conflicts.push(FieldConflict {
+                                    field,
+                                    base_value: kc.base_value.unwrap_or(Value::Null),
+                                    their_value: kc.their_value.unwrap_or(Value::Null),
+                                    their_name: their_name.clone(),
+                                    their_rev,
+                                    your_value: kc.our_value.unwrap_or(Value::Null),
+                                });
+                            }
+                        }
+                    } else if self.later_wins {
+                        for sup in base.superseded_against(&step_changed, &origins, &self.by) {
+                            superseded.retain(|s| s.field != sup.field);
+                            superseded.push(sup);
+                        }
+                    } else {
+                        for new in base.conflicts(&step_changed, &origins) {
+                            conflicts.retain(|c| c.field != new.field);
+                            conflicts.push(new);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !conflicts.is_empty() {
+            return Err(StoreError::conflict(&conflicts));
+        }
+
+        let scene_changed = diff_scenes(before, &after);
+        if scene_changed.is_empty() && kept_removed.is_empty() {
+            return Ok(MutationResult {
+                dry_run: options.dry_run,
+                noop: true,
+                rev: present.rev,
+                previous_rev: present.rev,
+                changed: Vec::new(),
+                moved: Vec::new(),
+                check: CheckSummary::ok(),
+                broken_kept: None,
+                superseded: Vec::new(),
+                kept_removed: Vec::new(),
+            });
+        }
+
+        if !scene_changed.is_empty() {
+            self.collect_history_superseded(
+                &scene_changed,
+                &key_merged_paths,
+                &mut superseded,
+            )?;
+        }
+
+        let outcome = if !scene_changed.is_empty() {
+            let out = hook.inspect(before, &after, &scene_changed);
+            if out.check.failed > 0 {
+                return Err(check_failed_error(&out.check));
+            }
+            check_locks(
+                &locks,
+                before,
+                &after,
+                &[],
+                &out.moved,
+                None,
+                false,
+                &self.by,
+            )?;
+            out
+        } else {
+            HookOutcome::default()
+        };
+
+        if options.dry_run {
+            return Ok(MutationResult {
+                dry_run: true,
+                noop: false,
+                rev: present.rev,
+                previous_rev: present.rev,
+                changed: scene_changed,
+                moved: outcome.moved,
+                check: outcome.check,
+                broken_kept: None,
+                superseded,
+                kept_removed,
+            });
+        }
+
+        let summary = if scene_changed.is_empty() && !kept_removed.is_empty() {
+            let names: Vec<&str> = kept_removed.iter().map(|k| k.name.as_str()).collect();
+            format!("kept edits for removed {}", names.join(", "))
+        } else {
+            String::new()
+        };
+        let next_rev = self.commit(
+            present,
+            &after,
+            Draft {
+                op: "merge",
+                summary,
+                changed: &scene_changed,
+                superseded: superseded.clone(),
+                kept_removed: kept_removed.clone(),
+                ..Draft::default()
+            },
+            None,
+        )?;
+
+        Ok(MutationResult {
+            dry_run: false,
+            noop: false,
+            rev: next_rev,
+            previous_rev: present.rev,
+            changed: scene_changed,
+            moved: outcome.moved,
+            check: outcome.check,
+            broken_kept: None,
+            superseded,
+            kept_removed,
+        })
+    }
+
+    /// Selectively undo ONLY this writer's latest non-undone revision, leaving every key
+    /// edited by other authors completely untouched.
+    ///
+    /// If undoing a delete, any later moves/edits kept with that deleted entity (`kept_removed`)
+    /// are folded back in so the entity returns at its updated place.
+    pub fn undo_own(
+        &self,
+        options: &MutateOptions,
+        hook: &dyn SceneHook,
+    ) -> Result<MutationResult, StoreError> {
+        let work = || {
+            let present = self.begin(options)?;
+            let all = self.since_unlocked(0)?;
+            let mut already_undone: std::collections::BTreeSet<u64> =
+                std::collections::BTreeSet::new();
+            for entry in &all {
+                if let Some(r) = entry.undone_rev {
+                    already_undone.insert(r);
+                }
+            }
+            let target = all
+                .iter()
+                .rev()
+                .find(|entry| {
+                    entry.by == self.by
+                        && entry.undone_rev.is_none()
+                        && entry.op != "new"
+                        && entry.op != FOUND
+                        && !already_undone.contains(&entry.rev)
+                })
+                .map(|entry| entry.rev);
+            let Some(target_rev) = target else {
+                return Ok(MutationResult {
+                    dry_run: options.dry_run,
+                    noop: true,
+                    rev: present.rev,
+                    previous_rev: present.rev,
+                    changed: Vec::new(),
+                    moved: Vec::new(),
+                    check: CheckSummary::ok(),
+                    broken_kept: None,
+                    superseded: Vec::new(),
+                    kept_removed: Vec::new(),
+                });
+            };
+            self.undo_rev_unlocked(&present, target_rev, options, hook)
+        };
+        self.with_lock(options.dry_run, work)
+    }
+
+    /// Selectively undo a single revision `target_rev`, reverting ONLY the keys that still hold
+    /// what `target_rev` wrote (so later changes by other authors on other keys â€” or even on a
+    /// subset of keys â€” are never clobbered).
+    ///
+    /// When `target_rev` removed an entity, any later [`KeptRemoved`] moves/edits recorded
+    /// against that deletion are restored along with the entity.
+    pub fn undo_rev(
+        &self,
+        target_rev: u64,
+        options: &MutateOptions,
+        hook: &dyn SceneHook,
+    ) -> Result<MutationResult, StoreError> {
+        let work = || {
+            let present = self.begin(options)?;
+            if target_rev == 0 || target_rev > present.rev {
+                return Err(self.no_revision(target_rev)?);
+            }
+            self.undo_rev_unlocked(&present, target_rev, options, hook)
+        };
+        self.with_lock(options.dry_run, work)
+    }
+
+    fn undo_rev_unlocked(
+        &self,
+        present: &Present,
+        target_rev: u64,
+        options: &MutateOptions,
+        hook: &dyn SceneHook,
+    ) -> Result<MutationResult, StoreError> {
+        let all_from_target = self.since_unlocked(target_rev.saturating_sub(1))?;
+        let Some(target_entry) = all_from_target.first().filter(|e| e.rev == target_rev) else {
+            return Err(self.no_revision(target_rev)?);
+        };
+        let after_entries = &all_from_target[1..];
+        let undone_after: std::collections::BTreeSet<u64> = after_entries
+            .iter()
+            .filter_map(|e| e.undone_rev)
+            .collect();
+
+        let before = &present.scene;
+        let mut after = before.clone();
+        let before_target_scene = if target_rev > 1 {
+            self.at_unlocked(target_rev - 1).ok()
+        } else {
+            None
+        };
+
+        for change in target_entry.changed.iter().rev() {
+            let resolved_what = resolve_renamed_path(&change.what, after_entries);
+            let is_root = !resolved_what.contains('.');
+            match change.op {
+                ChangeOp::Changed => {
+                    if let (Some(old_val), Some(new_val)) = (&change.from, &change.to)
+                        && get_path(&after, &resolved_what).ok().flatten().as_ref() == Some(new_val)
+                    {
+                        set_path(&mut after, &resolved_what, old_val.clone())?;
+                    }
+                }
+                ChangeOp::Added => {
+                    if is_root {
+                        if let Some(loc) = crate::path::locate_root(&after, &resolved_what)
+                            && !matches!(loc, crate::path::TargetLocation::TopLevel { .. })
+                        {
+                            let _ = remove_item(&mut after, &resolved_what);
+                        } else if let Some(root) = after.as_object_mut() {
+                            root.remove(&resolved_what);
+                        }
+                    } else if let Some(new_val) = &change.to
+                        && get_path(&after, &resolved_what).ok().flatten().as_ref() == Some(new_val)
+                    {
+                        let _ = unset_path(&mut after, &resolved_what)?;
+                    }
+                }
+                ChangeOp::Removed => {
+                    if let Some(old_val) = &change.from {
+                        if is_root && old_val.is_object() {
+                            // Check if any later move/edit was kept with this deleted entity!
+                            let kept = after_entries
+                                .iter()
+                                .rev()
+                                .filter(|e| !undone_after.contains(&e.rev))
+                                .flat_map(|e| e.kept_removed.iter().rev())
+                                .find(|k| k.name == change.what && k.removed_rev == target_rev);
+                            let restored = kept.map_or_else(
+                                || old_val.clone(),
+                                |k| k.snapshot.clone(),
+                            );
+                            let coll = kept
+                                .map(|k| k.collection.as_str())
+                                .or_else(|| {
+                                    before_target_scene
+                                        .as_ref()
+                                        .and_then(|s| infer_collection(s, &change.what))
+                                })
+                                .unwrap_or("objects");
+                            if crate::path::locate_root(&after, &change.what).is_none() {
+                                let _ = add_item(&mut after, coll, restored)?;
+                            }
+                        } else if get_path(&after, &resolved_what).ok().flatten().is_none() {
+                            set_path(&mut after, &resolved_what, old_val.clone())?;
+                        }
+                    }
+                }
+            }
+        }
+
+        let scene_changed = diff_scenes(before, &after);
+        let locks = self.read_locks_unlocked()?;
+        if !scene_changed.is_empty() {
+            check_locks(
+                &locks,
+                before,
+                &after,
+                &scene_changed,
+                &[],
+                None,
+                true,
+                &self.by,
+            )?;
+        }
+
+        let outcome = if !scene_changed.is_empty() {
+            let out = hook.inspect(before, &after, &scene_changed);
+            if out.check.failed > 0 {
+                return Err(check_failed_error(&out.check));
+            }
+            check_locks(
+                &locks,
+                before,
+                &after,
+                &[],
+                &out.moved,
+                None,
+                true,
+                &self.by,
+            )?;
+            out
+        } else {
+            HookOutcome::default()
+        };
+
+        // Even if all fields of target_rev had already been overwritten by others (so
+        // scene_changed is empty), record undone_rev so a subsequent undo_own moves on to
+        // this author's earlier step instead of getting stuck.
+        let nothing_to_record = scene_changed.is_empty() && target_entry.kept_removed.is_empty() && target_entry.changed.is_empty();
+        if nothing_to_record {
+            return Ok(MutationResult {
+                dry_run: options.dry_run,
+                noop: true,
+                rev: present.rev,
+                previous_rev: present.rev,
+                changed: Vec::new(),
+                moved: Vec::new(),
+                check: CheckSummary::ok(),
+                broken_kept: None,
+                superseded: Vec::new(),
+                kept_removed: Vec::new(),
+            });
+        }
+
+        if options.dry_run {
+            return Ok(MutationResult {
+                dry_run: true,
+                noop: scene_changed.is_empty(),
+                rev: present.rev,
+                previous_rev: present.rev,
+                changed: scene_changed,
+                moved: outcome.moved,
+                check: outcome.check,
+                broken_kept: None,
+                superseded: Vec::new(),
+                kept_removed: Vec::new(),
+            });
+        }
+
+        let next_rev = self.commit(
+            present,
+            &after,
+            Draft {
+                op: "undo_own",
+                summary: format!("undo rev {target_rev}"),
+                changed: &scene_changed,
+                undone_rev: Some(target_rev),
+                ..Draft::default()
+            },
+            None,
+        )?;
+
+        Ok(MutationResult {
+            dry_run: false,
+            noop: scene_changed.is_empty() && target_entry.kept_removed.is_empty(),
+            rev: next_rev,
+            previous_rev: present.rev,
+            changed: scene_changed,
+            moved: outcome.moved,
+            check: outcome.check,
+            broken_kept: None,
+            superseded: Vec::new(),
+            kept_removed: Vec::new(),
+        })
+    }
+
+    /// Return every revision after `since_rev` where another author overwrote a value
+    /// previously written by `author`.
+    pub fn superseded_for(
+        &self,
+        author: &str,
+        since_rev: u64,
+    ) -> Result<Vec<SupersededNotice>, StoreError> {
+        let changes = self.changes_since(since_rev)?;
+        let mut out = Vec::new();
+        for entry in changes.revisions {
+            if entry.by == author {
+                continue;
+            }
+            for sup in entry.superseded {
+                if sup.previous_by == author {
+                    out.push(SupersededNotice {
+                        rev: entry.rev,
+                        by: entry.by.clone(),
+                        superseded: sup,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Populate `superseded` for fields in `scene_changed` whose last writer in recent history
+    /// (after rev 1) was a different author.
+    fn collect_history_superseded(
+        &self,
+        scene_changed: &[FieldChange],
+        already_key_merged: &std::collections::BTreeSet<String>,
+        superseded: &mut Vec<Superseded>,
+    ) -> Result<(), StoreError> {
+        let recent = tail(&self.log_path(), |_| true)?;
+        if !recent
+            .iter()
+            .any(|e| e.rev > 1 && e.op != "new" && e.op != FOUND && e.by != self.by)
+        {
+            return Ok(());
+        }
+        for ch in scene_changed {
+            if already_key_merged.contains(&ch.what)
+                || superseded.iter().any(|s| path_overlaps(&s.field, &ch.what))
+            {
+                continue;
+            }
+            let prev = recent.iter().rev().find(|e| {
+                e.rev > 1
+                    && e.op != "new"
+                    && e.op != FOUND
+                    && e.changed.iter().any(|c| path_overlaps(&c.what, &ch.what))
+            });
+            if let Some(prev) = prev
+                && prev.by != self.by
+            {
+                if is_object_keys_path(&ch.what) {
+                    if let Some(prev_ch) = prev.changed.iter().find(|c| c.what == ch.what) {
+                        let prev_base = prev_ch
+                            .from
+                            .as_ref()
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        let prev_to = prev_ch
+                            .to
+                            .as_ref()
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        let our_to = ch
+                            .to
+                            .as_ref()
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        let km = merge_key_arrays(&prev_base, &prev_to, &our_to, true);
+                        for kc in km.conflicts {
+                            let field = kc.field_path(&ch.what);
+                            if !superseded.iter().any(|s| s.field == field) {
+                                superseded.push(Superseded {
+                                    field,
+                                    previous_by: prev.by.clone(),
+                                    previous_rev: prev.rev,
+                                    previous_value: kc.their_value.unwrap_or(Value::Null),
+                                    new_value: kc.our_value.unwrap_or(Value::Null),
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
+                superseded.push(Superseded {
+                    field: ch.what.clone(),
+                    previous_by: prev.by.clone(),
+                    previous_rev: prev.rev,
+                    previous_value: ch.from.clone().unwrap_or(Value::Null),
+                    new_value: ch.to.clone().unwrap_or(Value::Null),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// What stands in the scene file if that is no JSON, with the last good revision.
@@ -1665,6 +2591,7 @@ impl SceneStore {
         Ok(Some(LogEntry {
             rev,
             timestamp_utc: now_utc_iso8601(),
+            timestamp_ms: Some(now_utc_ms()),
             by: OUTSIDE.to_string(),
             base_rev: None,
             op: op.to_string(),
@@ -1677,6 +2604,9 @@ impl SceneStore {
             changed_in_snapshots: false,
             renamed: Vec::new(),
             undone_to: None,
+            undone_rev: None,
+            superseded: Vec::new(),
+            kept_removed: Vec::new(),
         }))
     }
 
@@ -1824,6 +2754,8 @@ impl SceneStore {
             moved: Vec::new(),
             check: CheckSummary::ok(),
             broken_kept: None,
+            superseded: Vec::new(),
+            kept_removed: Vec::new(),
         };
         if result.noop {
             return Ok(result);
@@ -1897,6 +2829,7 @@ impl SceneStore {
         let mut entry = LogEntry {
             rev: present.rev + 1,
             timestamp_utc: now_utc_iso8601(),
+            timestamp_ms: Some(now_utc_ms()),
             by: self.by.clone(),
             base_rev: self.base_rev,
             op: draft.op.to_string(),
@@ -1910,6 +2843,9 @@ impl SceneStore {
             changed_in_snapshots: false,
             renamed: draft.renamed,
             undone_to: draft.undone_to,
+            undone_rev: draft.undone_rev,
+            superseded: draft.superseded,
+            kept_removed: draft.kept_removed,
         };
         entry.shorten()?;
         let pending = Pending {
@@ -2166,6 +3102,96 @@ fn sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
+}
+
+fn now_utc_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn rewrite_path_root(path: &str, from: &str, to: &str) -> String {
+    if path == from {
+        to.to_string()
+    } else if let Some(rest) = path.strip_prefix(from).and_then(|r| r.strip_prefix('.')) {
+        format!("{to}.{rest}")
+    } else {
+        path.to_string()
+    }
+}
+
+fn retarget_op(op: &SceneOp, from: &str, to: &str) -> SceneOp {
+    match op {
+        SceneOp::Set { path, value } => SceneOp::Set {
+            path: rewrite_path_root(path, from, to),
+            value: value.clone(),
+        },
+        SceneOp::Move { name, by } if name == from => SceneOp::Move {
+            name: to.to_string(),
+            by: *by,
+        },
+        SceneOp::Scale { name, factor, axis } if name == from => SceneOp::Scale {
+            name: to.to_string(),
+            factor: *factor,
+            axis: *axis,
+        },
+        SceneOp::Rm { name } if name == from => SceneOp::Rm {
+            name: to.to_string(),
+        },
+        SceneOp::Copy {
+            source,
+            new_name,
+            overrides,
+        } if source == from => SceneOp::Copy {
+            source: to.to_string(),
+            new_name: new_name.clone(),
+            overrides: overrides.clone(),
+        },
+        SceneOp::Swap { a, b } => SceneOp::Swap {
+            a: if a == from { to.to_string() } else { a.clone() },
+            b: if b == from { to.to_string() } else { b.clone() },
+        },
+        SceneOp::Rename {
+            old_name,
+            new_name,
+            confirm_shaders,
+        } if old_name == from => SceneOp::Rename {
+            old_name: to.to_string(),
+            new_name: new_name.clone(),
+            confirm_shaders: *confirm_shaders,
+        },
+        SceneOp::Lock { target, why } => SceneOp::Lock {
+            target: rewrite_path_root(target, from, to),
+            why: why.clone(),
+        },
+        SceneOp::Hold { target, why } => SceneOp::Hold {
+            target: rewrite_path_root(target, from, to),
+            why: why.clone(),
+        },
+        SceneOp::Unlock { target } => SceneOp::Unlock {
+            target: rewrite_path_root(target, from, to),
+        },
+        other => other.clone(),
+    }
+}
+
+fn resolve_renamed_path(path: &str, entries: &[LogEntry]) -> String {
+    let (mut root, rest) = match path.split_once('.') {
+        Some((r, rest)) => (r.to_string(), Some(rest)),
+        None => (path.to_string(), None),
+    };
+    for entry in entries {
+        for step in &entry.renamed {
+            if step.from == root {
+                root.clone_from(&step.to);
+            }
+        }
+    }
+    match rest {
+        Some(rest) => format!("{root}.{rest}"),
+        None => root,
+    }
 }
 
 /// Format current UTC wall-clock time as ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`) without extra crates.

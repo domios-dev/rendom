@@ -15,7 +15,7 @@ use crate::points::{self, Clouds};
 use crate::quality::{Quality, Way};
 use crate::names::names;
 use crate::shaders::{Cost, Shaders};
-use crate::simple::geometry::{Geometry, field_box, upload};
+use crate::simple::geometry::{Geometry, field_box, field_ids, upload};
 use crate::simple::mover;
 use crate::values::Values;
 use rendom_core::math::{Vec3, add, dot, normalize, scale};
@@ -219,7 +219,9 @@ impl<'a> Clay<'a> {
         let mut world = World::new(&shaders, scene)?;
         world.attach(scene, &baked);
         let mut numbers = None;
+        let live_objects = field_ids(scene);
         let field = match &scene.film.distance {
+            _ if live_objects.is_empty() => None,
             None => None,
             Some(file) => {
                 let path = shaders.film_file(file)?;
@@ -227,6 +229,7 @@ impl<'a> Clay<'a> {
                 numbers = Some(names.numbers);
                 let field = Field {
                     files: vec![("names.slang".into(), names.text.to_string())],
+                    live_objects: Some(live_objects),
                     ..Field::new(path)
                 };
                 let source = with_field(shaders.engine("clay_field.slang"), Some(&field));

@@ -1240,15 +1240,18 @@ impl Geometry {
             });
         }
         let planes = scene.by_name().into_iter();
-        let planes = planes.filter(|object| matches!(object.build, Build::Plane));
+        let planes = planes.filter(|object| !object.hidden && matches!(object.build, Build::Plane));
+        let live_objects = field_ids(scene);
         let (field, numbers) = match &scene.film.distance {
             _ if !whole => (None, None),
+            _ if live_objects.is_empty() => (None, None),
             None => (None, None),
             Some(file) => {
                 let path = shaders.film_file(file)?;
                 let names = names(scene, None, &path, film.folder)?;
                 let field = Field {
                     files: vec![("names.slang".into(), names.text.to_string())],
+                    live_objects: Some(live_objects),
                     ..Field::new(path)
                 };
                 (Some(field), Some(names.numbers))
@@ -1474,6 +1477,18 @@ impl Geometry {
     pub fn has_lod_parts(&self) -> bool {
         self.own.has_lod_parts()
     }
+}
+
+/// The object IDs that a rendered shared field can hit.
+pub(crate) fn field_ids(scene: &Scene) -> Vec<u32> {
+    let mut ids: Vec<_> = scene
+        .objects
+        .iter()
+        .filter(|o| !o.hidden && o.is_film_field())
+        .map(|o| o.id().0)
+        .collect();
+    ids.sort_unstable();
+    ids
 }
 
 /// The box around all objects that are parts of the field.

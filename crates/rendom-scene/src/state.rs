@@ -99,6 +99,72 @@ pub fn check_view_camera(camera: &Camera) -> Result<(), Error> {
     Ok(())
 }
 
+/// World pose of a keyframed object at one moment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObjectPose {
+    pub pos: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub roll: f32,
+    pub scale: Vec3,
+}
+
+/// Evaluates an object's keyframe motion at `tick`, returning `None` if it has no `keys`.
+/// Uses the same smooth monotone PCHIP spline as camera paths, with per-key `corner` and
+/// per-stretch `ease`.
+pub fn object_pose_at(
+    object: &Object,
+    strikes: &Strikes,
+    tick: Tick,
+) -> Result<Option<ObjectPose>, Error> {
+    if object.keys.is_empty() {
+        return Ok(None);
+    }
+    let of = format!("{}.keys", object.name);
+    let mut keys: Vec<(Tick, Ease, bool, [f64; 9])> = Vec::with_capacity(object.keys.len());
+    for key in &object.keys {
+        let at = key.at.resolve(strikes)?;
+        if let Some((before, ..)) = keys.last()
+            && at <= *before
+        {
+            return Err(key_order(&of, at, *before));
+        }
+        let pos = key.pos.unwrap_or(object.at);
+        let yaw = key.yaw.unwrap_or(object.yaw);
+        let pitch = key.pitch.unwrap_or(object.pitch);
+        let roll = key.roll.unwrap_or(object.roll);
+        let scale = key.scale.unwrap_or([1.0, 1.0, 1.0]);
+        keys.push((
+            at,
+            key.ease,
+            key.corner,
+            [
+                f64::from(pos[0]),
+                f64::from(pos[1]),
+                f64::from(pos[2]),
+                f64::from(yaw),
+                f64::from(pitch),
+                f64::from(roll),
+                f64::from(scale[0]),
+                f64::from(scale[1]),
+                f64::from(scale[2]),
+            ],
+        ));
+    }
+    let v = eval_camera_keys(ShotPath::Spline, &keys, tick)?;
+    Ok(Some(ObjectPose {
+        pos: [v[0] as f32, v[1] as f32, v[2] as f32],
+        yaw: v[3] as f32,
+        pitch: v[4] as f32,
+        roll: v[5] as f32,
+        scale: [
+            (v[6] as f32).max(1e-4),
+            (v[7] as f32).max(1e-4),
+            (v[8] as f32).max(1e-4),
+        ],
+    }))
+}
+
 pub fn camera_at(scene: &Scene, strikes: &Strikes, tick: Tick) -> Result<Camera, Error> {
     evaluate_camera(shot_at(scene, strikes, tick)?.0, strikes, tick)
 }
@@ -218,6 +284,9 @@ pub fn update_state_at(
 
 /// `true` when `space_at` is guaranteed constant (`Ok(own)`) for every tick.
 fn is_static_rest_object(object: &Object) -> bool {
+    if !object.keys.is_empty() {
+        return false;
+    }
     match &object.build {
         Build::Solid { extra, operators }
         | Build::Letters { extra, operators, .. }
@@ -280,6 +349,16 @@ pub fn event_ticks(scene: &Scene, time: &FilmTime) -> Result<Vec<i64>, Error> {
     for track in scene.tracks.values() {
         for pair in track.keys.windows(2) {
             if pair[0].ease == Ease::Hold && pair[0].value != pair[1].value {
+                let at = pair[1].at.resolve(&time.strikes)?;
+                if at.0 > 0 && at.0 < time.end.0 {
+                    ticks.insert(at.0);
+                }
+            }
+        }
+    }
+    for object in &scene.objects {
+        for pair in object.keys.windows(2) {
+            if pair[0].ease == Ease::Hold && pair[0] != pair[1] {
                 let at = pair[1].at.resolve(&time.strikes)?;
                 if at.0 > 0 && at.0 < time.end.0 {
                     ticks.insert(at.0);
@@ -393,6 +472,18 @@ fn space_at(
     strikes: &Strikes,
     tick: Tick,
 ) -> Result<Result<WorldBox, Error>, Error> {
+    if let Some(pose) = object_pose_at(object, strikes, tick)? {
+        let body = object.body();
+        return Ok(Ok(WorldBox {
+            middle: pose.pos,
+            turn: crate::scene::turn_from_angles(pose.yaw, pose.pitch, pose.roll),
+            size: [
+                body[0] * pose.scale[0],
+                body[1] * pose.scale[1],
+                body[2] * pose.scale[2],
+            ],
+        }));
+    }
     let own = WorldBox {
         middle: object.at,
         turn: object.turn(),

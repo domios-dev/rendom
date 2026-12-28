@@ -85,47 +85,72 @@ pub fn judge_model(
             report.boundary_edges, report.non_manifold_edges
         ));
     }
-    let total_fights = report.face_fights.len();
-    for fight in report.face_fights.iter().take(3) {
-        let [x, y, z] = fight.at_m;
-        match fight.kind {
-            FightKind::Coplanar => {
-                let area = if fight.area_cm2 >= 1.0 {
-                    format!("{:.1} cm2", fight.area_cm2)
-                } else {
-                    format!("{:.2} cm2", fight.area_cm2)
-                };
-                reasons.push(format!(
-                    "faces of {} and {} fight at ({x:.3},{y:.3},{z:.3}) ({area})",
-                    fight.part_a, fight.part_b
-                ));
-            }
-            FightKind::ShallowPoke => {
-                let over = fight.overhang_mm.unwrap_or(fight.gap_mm);
-                let bev = fight.bevel_mm.unwrap_or(0.0);
-                reasons.push(format!(
-                    "{} sticks out through {} by {:.1} mm (bevel {:.0} mm) at ({x:.3},{y:.3},{z:.3})",
-                    fight.part_a, fight.part_b, over, bev
-                ));
+    let is_living = mesh.skeleton.is_some();
+    // Coplanar / shallow-poke face_fights checks architectural hard-part joins (boards, stones);
+    // living skinned forms intentionally nest eyeballs, concentric eyelid collars, and whisker roots
+    // into the head surface.
+    if !is_living {
+        let total_fights = report.face_fights.len();
+        for fight in report.face_fights.iter().take(3) {
+            let [x, y, z] = fight.at_m;
+            match fight.kind {
+                FightKind::Coplanar => {
+                    let area = if fight.area_cm2 >= 1.0 {
+                        format!("{:.1} cm2", fight.area_cm2)
+                    } else {
+                        format!("{:.2} cm2", fight.area_cm2)
+                    };
+                    reasons.push(format!(
+                        "faces of {} and {} fight at ({x:.3},{y:.3},{z:.3}) ({area})",
+                        fight.part_a, fight.part_b
+                    ));
+                }
+                FightKind::ShallowPoke => {
+                    let over = fight.overhang_mm.unwrap_or(fight.gap_mm);
+                    let bev = fight.bevel_mm.unwrap_or(0.0);
+                    reasons.push(format!(
+                        "{} sticks out through {} by {:.1} mm (bevel {:.0} mm) at ({x:.3},{y:.3},{z:.3})",
+                        fight.part_a, fight.part_b, over, bev
+                    ));
+                }
             }
         }
-    }
-    if total_fights > 3 {
-        reasons.push(format!("+{} more part conflicts", total_fights - 3));
-    }
-    for fight in &report.face_fights {
-        if cures.len() >= 3 {
-            break;
+        if total_fights > 3 {
+            reasons.push(format!("+{} more part conflicts", total_fights - 3));
         }
-        if !cures.contains(&fight.cure) {
-            cures.push(fight.cure.clone());
+        for fight in &report.face_fights {
+            if cures.len() >= 3 {
+                break;
+            }
+            if !cures.contains(&fight.cure) {
+                cures.push(fight.cure.clone());
+            }
         }
     }
     if quality.flat_stars > 0 {
         reasons.push(format!("{} stars on flat faces", quality.flat_stars));
     }
+    if is_living && quality.stars > 0 {
+        reasons.push(format!("{} stars on deformable skin", quality.stars));
+    }
+    if let Some(skel) = &mesh.skeleton {
+        let bad_weights = skel
+            .weights
+            .iter()
+            .filter(|w| (w.weights.iter().sum::<f32>() - 1.0).abs() > 1e-3)
+            .count();
+        if bad_weights > 0 {
+            reasons.push(format!(
+                "{bad_weights} vertices have skin weights not summing to 1.0"
+            ));
+        }
+    }
     let has_normal_map = mesh.materials.iter().any(|m| m.normal_picture.is_some());
-    if !accept_sharp
+    // Smooth-shaded skinned living forms (ear rims, beaks, claws, tail tips, far LOD limbs)
+    // naturally have >55 deg face dihedrals with smooth shared vertex normals; architectural
+    // bevel warnings apply to hard-edged static props, not living skins.
+    if !is_living
+        && !accept_sharp
         && !has_normal_map
         && report.hard_edges.razor_percent >= 5.0
         && report.hard_edges.razor_m > 0.05
@@ -135,25 +160,77 @@ pub fn judge_model(
             report.hard_edges.razor_percent
         ));
     }
+    let max_charts = (report.triangles / 50).max(64);
+    if report.uv_faces > 0 && report.uv_charts > max_charts {
+        reasons.push(format!(
+            "fragmented UV unwrap ({} charts for {} triangles; keep under {}, ~1 chart per 50 triangles)",
+            report.uv_charts, report.triangles, max_charts
+        ));
+    }
     let span = mesh.size().into_iter().fold(0.0_f32, f32::max);
-    let is_faceted = report.hard_edges.hard_m > 0.25 * span || quality.flat_stars > 0;
+    let total_edge_m: f32 = mesh
+        .triangles
+        .iter()
+        .map(|t| {
+            let p = t.map(|i| mesh.corners[i as usize].place);
+            let e0 = sub(p[1], p[0]);
+            let e1 = sub(p[2], p[1]);
+            let e2 = sub(p[0], p[2]);
+            0.5 * (dot(e0, e0).sqrt() + dot(e1, e1).sqrt() + dot(e2, e2).sqrt())
+        })
+        .sum();
+    let sharp_edge_fraction = report.hard_edges.razor_m / total_edge_m.max(1e-6);
+    let is_organic = is_living
+        || (report.closed && report.triangles >= 4000 && sharp_edge_fraction < 0.03);
+    let is_faceted =
+        !is_organic && (report.hard_edges.hard_m > 0.25 * span || quality.flat_stars > 0);
     let has_clean_bevels = report.closed
         && quality.flat_stars == 0
         && report.hard_edges.razor_percent < 5.0;
-    let max_tris = if is_faceted && !has_clean_bevels {
-        ((span * 2500.0).round() as usize).clamp(2000, 12000)
-    } else if is_faceted {
-        ((span * 4000.0).round() as usize).clamp(2500, 16000)
+    // Living / organic curved forms (e.g. a 0.5 m cat with face, ears, paws, eyes, and bending
+    // joint loops) need up to 16,000..28,000 triangles at near hero distance regardless of small
+    // physical span. For static/architectural models, count flat-interior triangles (all incident
+    // edges coplanar within 2 degrees) so flat bloat on boxes/planks stays strictly capped while
+    // cleanly bevelled curved, fluted, domed, or sculpted hero forms earn the unified hero budget.
+    if is_living {
+        let max_tris = ((span * 24000.0).round() as usize).clamp(16000, 28000);
+        if mesh.triangles.len() > max_tris {
+            reasons.push(format!(
+                "too many triangles ({} for a {:.2} m living/organic form; aim under {} — keep dense detail on head, ears, eyes and paws)",
+                mesh.triangles.len(),
+                span,
+                max_tris
+            ));
+        }
     } else {
-        ((span * 6000.0).round() as usize).clamp(6000, 24000)
-    };
-    if mesh.triangles.len() > max_tris {
-        reasons.push(format!(
-            "too many triangles ({} for a {:.2} m model; aim under {})",
-            mesh.triangles.len(),
-            span,
-            max_tris
-        ));
+        let flat_interior = flat_interior_triangles(mesh);
+        let max_flat_tris = if has_clean_bevels {
+            ((span * 4000.0).round() as usize).clamp(2500, 16000)
+        } else {
+            ((span * 2500.0).round() as usize).clamp(2000, 12000)
+        };
+        let max_tris = if !(has_clean_bevels || is_organic) || flat_interior > max_flat_tris {
+            max_flat_tris
+        } else {
+            // Unified smooth-organic & curved/fluted/sculpted hero budget:
+            // 16k at 0.2..0.5 m (football / organic cat), 24k at 1 m, up to 60k at 4 m.
+            let organic = ((span * 24000.0).round() as usize).clamp(16000, 28000);
+            let sculpted = ((span * 15000.0).round() as usize).clamp(12000, 60000);
+            organic.max(sculpted)
+        };
+        if flat_interior > max_flat_tris {
+            reasons.push(format!(
+                "too many flat interior triangles ({} for a {:.2} m model; aim under {})",
+                flat_interior, span, max_flat_tris
+            ));
+        } else if mesh.triangles.len() > max_tris {
+            reasons.push(format!(
+                "too many triangles ({} for a {:.2} m model; aim under {})",
+                mesh.triangles.len(),
+                span,
+                max_tris
+            ));
+        }
     }
     let accepted = reasons.is_empty();
     let next = if accepted {
@@ -177,6 +254,38 @@ pub fn judge_model(
         cures,
         next,
     }
+}
+
+fn flat_interior_triangles(mesh: &Mesh) -> usize {
+    let normals: Vec<Vec3> = mesh
+        .triangles
+        .iter()
+        .map(|t| {
+            let [a, b, c] = t.map(|i| mesh.corners[i as usize].place);
+            let n = rendom_core::math::cross(sub(b, a), sub(c, a));
+            let l = dot(n, n).sqrt();
+            if l > 1e-12 {
+                n.map(|v| v / l)
+            } else {
+                [0.0; 3]
+            }
+        })
+        .collect();
+    let cos_flat = 2.0_f32.to_radians().cos();
+    let mut is_flat = vec![true; mesh.triangles.len()];
+    for edge in crate::check::topology(mesh).values() {
+        if let [a, b] = edge.faces.as_slice() {
+            if dot(normals[*a], normals[*b]) < cos_flat {
+                is_flat[*a] = false;
+                is_flat[*b] = false;
+            }
+        } else {
+            for &f in &edge.faces {
+                is_flat[f] = false;
+            }
+        }
+    }
+    is_flat.into_iter().filter(|&f| f).count()
 }
 
 pub struct RoundPreview {

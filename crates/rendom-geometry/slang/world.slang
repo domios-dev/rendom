@@ -388,6 +388,17 @@ void meshFace(OwnRay own, uint row, uint triangle, float2 shares, out float3 nor
         float3 n = side * normals[k];
         shift -= share[k] * min(dot(place - places[k], n), 0.0) * n;
     }
+    // C0-continuous tangent-plane clearance across shared edges (handles saddle
+    // and concave creases as well as convex domes without seams on large meshes).
+    // Active only where the smooth normal bends noticeably from the flat face;
+    // zero on flat triangles and nearly-flat multi-km terrain.
+    float face_len2 = dot(face, face);
+    float bend = face_len2 > 0.0 ? smoothstep(0.998, 0.985, dot(face * rsqrt(face_len2), normal)) : 0.0;
+    float3 lifted = place + shift;
+    float rem = 2.5 * bend * (share.x * max(dot(places[0] - lifted, normal), 0.0)
+                            + share.y * max(dot(places[1] - lifted, normal), 0.0)
+                            + share.z * max(dot(places[2] - lifted, normal), 0.0));
+    shift += rem * normal;
 }
 
 // The colour that the corners of a mesh give this place. It multiplies that of the look, as the tone of a piece does.
@@ -418,8 +429,11 @@ bool meshPattern(uint row, uint triangle, float2 shares, out float3 pattern)
     if (first == NO_PATTERNS) { pattern = float3(0.0); return false; }
     MeshRest m = meshOf(row);
     uint3 corners = mesh_triangles[m.first_triangle + triangle] + first;
-    float3 share = float3(1.0 - shares.x - shares.y, shares);
-    pattern = share.x * mesh_patterns[corners.x] + share.y * mesh_patterns[corners.y] + share.z * mesh_patterns[corners.z];
+    float3 a = mesh_patterns[corners.x];
+    // Pattern components can encode integer labels. Preserve a constant component exactly.
+    precise float3 value = a + shares.x * (mesh_patterns[corners.y] - a)
+                            + shares.y * (mesh_patterns[corners.z] - a);
+    pattern = value;
     return true;
 }
 #endif
@@ -1183,11 +1197,16 @@ Marched march(Ray ray, float most)
     // The function of the film stands here once, though it is asked for three reasons: the driver writes out every place
     // where it stands, and that took most of the time a film needed to start.
     uint asks = 0;                      // 0: the start, 1: a step, 2: a closer look
+    bool live = true;
     float ask = t, side = 1.0, d = 0.0, last = 0.0, shortest = 0.0, before = t;
     uint i = 0, k = 0;
     [loop] while (true)
     {
-        float there = fieldAt(ray.from + ray.way * ask, moment).distance;
+        FieldPoint field_sample = fieldAt(ray.from + ray.way * ask, moment);
+        float there = field_sample.distance;
+#if FIELD_MASK
+        live = field_sample.object != 0u;
+#endif
         if (asks == 0)
         {
             if (there < 0.0 && t > 0.0)      // the field sticks out of its box: show it cut, not hollow
@@ -1238,7 +1257,7 @@ Marched march(Ray ray, float most)
     // Out of steps. Within some pixels of the surface it counts as met: a wrong hit there is
     // less bad than a hole.
     m.ran_out = true;
-    m.hit = d < 0.001 + 0.002 * (ray.travelled + t);
+    m.hit = live && d < 0.001 + 0.002 * (ray.travelled + t);
     m.t = t;
     return m;
 }

@@ -10,10 +10,14 @@ RWStructuredBuffer<AreaVisibility> area_out;
 #if FILTER_GRID
 StructuredBuffer<AreaVisibility> area_in;
 #else
+#include "sky_probe.slang"
 StructuredBuffer<LookStage> stage;
 StructuredBuffer<Lamp> lamps;
+#if MESHES
+StructuredBuffer<uint> face_normals;
+#endif
 
-float3 visibilitySample(Hit h, uint2 cell, uint light)
+float3 visibilitySample(Hit h, uint2 cell, uint light, uint packed_face)
 {
     const bool key = light == AREA_KEY;
     float3 from = off_surface(h, 0.0, h.normal);
@@ -61,7 +65,12 @@ float3 visibilitySample(Hit h, uint2 cell, uint light)
         float end = key ? FARTHEST : length(sample);
         float3 dir = key ? normalize(sample) : sample / end;
         if (dot(h.normal, dir) <= 0.0) continue;
+#if MESHES
+        float local = localSelfSkip(h, dir, packed_face == LOD_RECEIVER_FACE);
+        float t = local > 0.0 ? lodClosestBlocker(h, from, dir, end, local) : closestBlocker(from, dir, end);
+#else
         float t = closestBlocker(from, dir, end);
+#endif
         if (t == end)
         {
             visible += 1.0;
@@ -94,7 +103,13 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         int2 axis = sparams.edge_mode == 0u ? int2(1, 0) : int2(0, 1);
         float3 point = h.place - frame.eye;
+        float3 view = normalize(-point);
+        float3 cam_axis = normalize(sparams.edge_mode == 0u ? frame.right : frame.up);
+        float foreshorten = screenForeshorten(h.normal, view, cam_axis);
         float2 total = sample.lit, weights = 1.0;
+        float2 pen_total = sample.penumbra;
+        float2 pen_weights = float2(sample.penumbra.x > 0.0 ? 1.0 : 0.0,
+                                    sample.penumbra.y > 0.0 ? 1.0 : 0.0);
         for (int i = -5; i <= 5; i++)
         {
             if (i == 0) continue;
@@ -102,26 +117,35 @@ void main(uint3 id : SV_DispatchThreadID)
             if (any(cell < 0) || any(cell >= int2(size))) continue;
             AreaVisibility other = area_in[uint(cell.y) * size.x + uint(cell.x)];
             float same = areaReceiverWeight(other.guide, h, point, sample.guide.normal, sample.guide.plane);
-            float2 penumbra = max(sample.penumbra, other.penumbra);
+            float2 penumbra = max(sample.penumbra, other.penumbra) * foreshorten;
             float2 width = clamp(1.25 + 0.65 * sqrt(penumbra), 1.25, 3.6);
             float2 spread = float(i) / width;
             float2 w = same * exp2(-spread * spread);
             total += w * other.lit;
             weights += w;
+            float2 has_pen = float2(other.penumbra.x > 0.0 ? 1.0 : 0.0,
+                                    other.penumbra.y > 0.0 ? 1.0 : 0.0);
+            pen_total += w * has_pen * other.penumbra;
+            pen_weights += w * has_pen;
             if (abs(i) <= 1 && same > 0.2) sample.near_blocker = max(sample.near_blocker, other.near_blocker);
         }
         sample.lit = total / weights;
+        sample.penumbra = pen_total / max(pen_weights, 1e-6);
     }
 #else
     if (h.distance >= 0.0)
     {
         uint packed = pack_normal(h.normal);
         sample.guide = {h.distance, dot(unpack_normal(packed), h.place - frame.eye), h.object, packed};
+        uint packed_face = 0u;
+#if MESHES
+        packed_face = face_normals[index_of(areaPixel(id.xy))];
+#endif
         for (uint i = 0u; i < 2u; ++i)
         {
             uint light = sparams.soft_shadows[i];
             if (light == NONE) break;
-            float3 result = visibilitySample(h, id.xy, light);
+            float3 result = visibilitySample(h, id.xy, light, packed_face);
             sample.lit[i] = result.x;
             sample.penumbra[i] = result.y;
             sample.near_blocker[i] = result.z;

@@ -158,6 +158,35 @@ pub struct Scene {
     pub shots: Vec<Shot>,
 }
 
+/// One authored keyframe of an object's world pose over film time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectKey {
+    /// When this key holds (seconds, frame `24f`, or strike name).
+    pub at: When,
+    /// Speed along the stretch to the next key (`line` even, `smooth`, `in`, `out`, `hold`).
+    #[serde(default)]
+    pub ease: Ease,
+    /// Break the smooth spline into a deliberate corner at this key.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub corner: bool,
+    /// World centre `[x, y, z]` in metres (defaults to the object's rest `at`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pos: Option<Vec3>,
+    /// Turn around Z in degrees (defaults to the object's rest `yaw`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yaw: Option<f32>,
+    /// Tilt around X in degrees (defaults to the object's rest `pitch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch: Option<f32>,
+    /// Tilt around Y in degrees (defaults to the object's rest `roll`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roll: Option<f32>,
+    /// Size multiplier `[sx, sy, sz]` relative to the object's rest `size` (defaults to `[1, 1, 1]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<Vec3>,
+}
+
 /// One named thing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -193,6 +222,12 @@ pub struct Object {
     /// sparks, birds.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub casts: bool,
+    /// When `true`, the object stays in the scene and layout relations but is omitted from rendering.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
+    /// Keyframes moving this object over film time (smooth PCHIP spline by default; corner per key).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<ObjectKey>,
     /// What it is made of.
     #[serde(default)]
     pub build: Build,
