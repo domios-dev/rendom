@@ -69,7 +69,7 @@ fn compact_val(v: &Value) -> String {
 }
 
 /// Sections of a scene that hold things by name and may be missing.
-const MAPS: [&str; 4] = ["parts", "looks", "tracks", "tables"];
+const MAPS: [&str; 5] = ["parts", "looks", "tracks", "tables", "models"];
 
 /// Other keys at the top of a file that may be missing: of a scene, and the mix of a clock.
 const MAY_BE_MISSING: [&str; 6] = ["film", "clock", "mix", "speed", "wind", "links"];

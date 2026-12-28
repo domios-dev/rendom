@@ -47,6 +47,12 @@
     "height": 290,
     "width": 540
   },
+  "composition": {
+    "bytes": 56309,
+    "example_sha256": "f081decce598eee60502bf50ad6b9a7f75d920fe48d0547ea95dbd68a5a9fcfb",
+    "height": 390,
+    "width": 274
+  },
   "dust": {
     "bytes": 60659,
     "example_sha256": "f18e18bd3e9a5a1d0940539be5ef58ce7127ca93d0295579f1b4ee99f9e562b3",
@@ -60,10 +66,10 @@
     "width": 540
   },
   "faster": {
-    "bytes": 55143,
-    "example_sha256": "6aceb9df1eb014e0686a4717d49ab18d1575bc6cdb89c86fe9d5b079d7c8aa03",
-    "height": 408,
-    "width": 230
+    "bytes": 56779,
+    "example_sha256": "935e8b040c15c32b96f41704e9b004ab33810e9d119d1fd7c6a0f215bd4db5f0",
+    "height": 258,
+    "width": 459
   },
   "film": {
     "bytes": 45027,
@@ -145,7 +151,7 @@
   },
   "paint": {
     "bytes": 54805,
-    "example_sha256": "11dcbd2985689886d547135691f9579f7d24e389441c366fb74fe0a3953f368a",
+    "example_sha256": "fb41af3656cb4b177d9233d35a9b6b07765a69f07bdd4744c22fd665e14f3b6e",
     "height": 220,
     "width": 240
   },

@@ -8,6 +8,7 @@ mod bake;
 mod cache;
 mod clock;
 mod compare;
+mod compose;
 mod doctor;
 mod draw;
 mod drawn;
@@ -77,6 +78,7 @@ pub const GROUPS: &[&[Command]] = &[
     sheet::COMMANDS,
     shot_paint::COMMANDS,
     compare::COMMANDS,
+    compose::COMMANDS,
     variant::COMMANDS,
     watch::COMMANDS,
     serve::COMMANDS,

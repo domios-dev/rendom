@@ -6,7 +6,7 @@
 use crate::commands::Held;
 use crate::device::Core;
 use crate::kernel::descriptor;
-use crate::{Binding, Buffer, Commands, Device, Error, Filter, Format, Image, Result};
+use crate::{Binding, Buffer, Commands, Device, Error, Format, Image, Result};
 use ash::vk;
 use rendom_shader::{Layout, Param, ParamKind, Shader, hash, write_atomic};
 use std::borrow::Cow;
@@ -604,7 +604,7 @@ impl Commands {
                     }
                     (ParamKind::Sampler, Binding::Sampler(f)) => {
                         done(write.image_info(&[vk::DescriptorImageInfo {
-                            sampler: core.samplers[(*f == Filter::Linear) as usize],
+                            sampler: core.samplers[f.index()],
                             ..Default::default()
                         }]));
                     }

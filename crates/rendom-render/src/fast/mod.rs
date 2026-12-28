@@ -5,6 +5,8 @@
 //! materials (`material.film`, `looks.<name>.values`, `material.plain/slate/honey/rock/water/pane/metal/screen/mesh`),
 //! hardware RT shadows, light spill/bounce, sky, `air.fog`, and 3-ring bloom at >= 100 fps (1080p).
 
+mod air;
+
 use crate::{View, views::Views};
 use crate::cache::{Cache, CacheStats};
 use crate::error::{of_card, of_image};
@@ -258,6 +260,7 @@ pub(crate) struct Fast<'a> {
     geometry: Geometry,
     look: Look<'a>,
     pipe_mesh: GraphicsPipeline,
+    pipe_mesh_instanced: GraphicsPipeline,
     pipe_mesh_lod: GraphicsPipeline,
     pipe_boxes: GraphicsPipeline,
     pipe_planes: GraphicsPipeline,
@@ -266,6 +269,7 @@ pub(crate) struct Fast<'a> {
     shade: [Kernel; 2],
     shaft_grid: Option<[Kernel; 2]>,
     cold_columns: Option<[Kernel; 2]>,
+    froxel_air: Option<air::FroxelAir>,
     water_reflection: bool,
     bounce_tints: Option<Kernel>,
     bounce_columns: [Kernel; 2],
@@ -412,6 +416,13 @@ impl<'a> Fast<'a> {
                 .entry("vs_mesh")
                 .stage(Stage::Vertex),
         )?;
+        let vs_mesh_instanced = shaders.compile(
+            &raster_base
+                .clone()
+                .define("MODE", 5)
+                .entry("vs_mesh_instanced")
+                .stage(Stage::Vertex),
+        )?;
         let vs_mesh_lod = shaders.compile(
             &raster_base
                 .clone()
@@ -455,6 +466,7 @@ impl<'a> Fast<'a> {
             .map_err(of_card)
         };
         let pipe_mesh = make_pipe("fast.raster.mesh", &vs_mesh)?;
+        let pipe_mesh_instanced = make_pipe("fast.raster.mesh_instanced", &vs_mesh_instanced)?;
         let pipe_mesh_lod = make_pipe("fast.raster.mesh_lod", &vs_mesh_lod)?;
         let pipe_boxes = make_pipe("fast.raster.boxes", &vs_boxes)?;
         let pipe_planes = make_pipe("fast.raster.planes", &vs_planes)?;
@@ -474,6 +486,7 @@ impl<'a> Fast<'a> {
         let surf_specs = look.fast_surface_sources(surf_template)?;
         let key_shafts = look.fast_key_shafts();
         let cold_columns = look.fast_cold_fog();
+        let volumetric_air = rendom_look::uses_volumetric_air(scene);
         let water_reflection = surf_specs.iter().any(|spec| spec.pass == "surface.water");
         let surface_bounce = look.fast_surface_bounce();
         let soft_shadows = look.fast_soft_shadows();
@@ -484,6 +497,7 @@ impl<'a> Fast<'a> {
             has_skins,
             water_reflection,
             points.is_some(),
+            volumetric_air,
         );
         let shade_srcs = look.fast_shade_sources(shade_template)?;
         let finish_u8_src = with_library(shaders.engine("fast/composite.slang"))
@@ -529,9 +543,13 @@ impl<'a> Fast<'a> {
                 visibility
                     .clone()
                     .define("MESHES", u32::from(has_meshes))
+                    .define("COPY_BITS", look.fast_copy_bits())
                     .define("FILTER_GRID", 0),
             );
             batch.push(visibility.define("FILTER_GRID", 1));
+        }
+        if volumetric_air {
+            air::FroxelAir::push_sources(&shaders, &look, &mut batch)?;
         }
         for spec in &surf_specs {
             batch.push(spec.primary.clone());
@@ -567,6 +585,7 @@ impl<'a> Fast<'a> {
                 compiled.next().expect("fast area shadow filter"),
             ]
         });
+        let froxel_air = volumetric_air.then(|| air::FroxelAir::take_kernels(&mut compiled));
         let mut surfaces = Vec::with_capacity(surf_specs.len());
         for spec in surf_specs {
             surfaces.push(FastSurfacePass {
@@ -609,6 +628,7 @@ impl<'a> Fast<'a> {
             geometry,
             look,
             pipe_mesh,
+            pipe_mesh_instanced,
             pipe_mesh_lod,
             pipe_boxes,
             pipe_planes,
@@ -617,6 +637,7 @@ impl<'a> Fast<'a> {
             shade,
             shaft_grid,
             cold_columns,
+            froxel_air,
             water_reflection,
             bounce_tints,
             bounce_columns,
@@ -686,6 +707,7 @@ impl<'a> Fast<'a> {
                     let source = shade_source(
                         &shaders, &self.look, self.geometry.has_meshes(),
                         self.has_skins, self.water_reflection, self.points.is_some(),
+                        self.froxel_air.is_some(),
                     ).define("LIGHT_VIEW", 1);
                     let sources = self.look.fast_shade_sources(source)?;
                     let mut kernels = shaders.kernels_of(&sources)?.into_iter();
@@ -1238,6 +1260,25 @@ impl<'a> Fast<'a> {
         let far_box_buf = (!far_box_rows.is_empty())
             .then(|| upload(&mut passes, "far box rows", &far_box_rows));
 
+        let mut copy_mesh_rows_all: Vec<u32> = Vec::new();
+        let mut copy_mesh_batches: Vec<(u32, u32, u32, u32, u32)> = Vec::new();
+        for batch in &raster.instanced_mesh_draws {
+            if batch.rows.is_empty() {
+                continue;
+            }
+            let base = copy_mesh_rows_all.len() as u32;
+            copy_mesh_rows_all.extend_from_slice(&batch.rows);
+            copy_mesh_batches.push((
+                base,
+                batch.rows.len() as u32,
+                batch.first_triangle,
+                batch.triangle_count,
+                batch.first_corner,
+            ));
+        }
+        let copy_mesh_rows_buf = (!copy_mesh_rows_all.is_empty())
+            .then(|| upload(&mut passes, "copy mesh rows", &copy_mesh_rows_all));
+
         let vis_ms = passes.temp_image(
             "vis msaa",
             ImageDesc::msaa(size[0], size[1], Format::Rg32Uint, 4),
@@ -1260,6 +1301,33 @@ impl<'a> Fast<'a> {
             rp = rp.draw_direct(draw, 36, near_box_rows.len() as u32, 0, 0);
         }
         if let Some(m) = raster.meshes {
+            if let Some(rows_buf) = copy_mesh_rows_buf {
+                for &(base_inst, count, first_triangle, triangle_count, first_corner) in &copy_mesh_batches {
+                    let push = DrawPush {
+                        row: base_inst,
+                        first_corner,
+                        kind: KIND_MESH,
+                        first_tri: 0,
+                    };
+                    let draw = DrawBuilder::new(&self.pipe_mesh_instanced)
+                        .constants("cam", &cam)
+                        .constants("draw", &push)
+                        .read("rest", raster.rest)
+                        .read("now", raster.now)
+                        .read("copy_rest", stage.copies)
+                        .read("copy_mesh_rows", rows_buf)
+                        .read("mesh_corners", m[3]);
+                    rp = rp.draw_indexed(
+                        draw,
+                        m[2],
+                        first_triangle * 3,
+                        triangle_count * 3,
+                        0,
+                        count,
+                        0,
+                    );
+                }
+            }
             let cmd_stride = size_of::<DrawIndexedIndirectCommand>() as u32;
             for plan in &mesh_plan {
                 match *plan {
@@ -1636,7 +1704,7 @@ impl<'a> Fast<'a> {
                 .read("shown", shown)
                 .read("names", stage.named)
                 .update("bounce_tints", tints)
-                .threads(size.map(|n| n.div_ceil(16)));
+                .threads(size.map(|n| n.div_ceil(4)));
             tints
         } else {
             stage.named
@@ -1703,6 +1771,8 @@ impl<'a> Fast<'a> {
                 .read("hits", hits)
                 .read("stage", stage.stage)
                 .read("lamps", stage.lamps)
+                .read("rest", rest)
+                .read("copy_rest", stage.copies)
                 .read("planes", raster.planes)
                 .read("landed", raster.landed)
                 .read("flying", raster.flying);
@@ -1728,6 +1798,19 @@ impl<'a> Fast<'a> {
             filtered
         } else {
             hits
+        };
+        let froxel_out = match &self.froxel_air {
+            Some(froxel) => Some(froxel.record(
+                &mut passes,
+                self.film.scene,
+                state,
+                size,
+                cam.forward,
+                &stage,
+                &raster,
+                &sparams_primary,
+            )?),
+            None => None,
         };
         let shade_kernels = if self.view == View::Light {
             self.light_shade.as_ref().expect("light view kernels initialized")
@@ -1808,6 +1891,9 @@ impl<'a> Fast<'a> {
                 for &(name, buf) in mesh_buffers.iter().chain(&stage.mesh_skin_buffers) {
                     shade = shade.read(name, buf);
                 }
+            }
+            if let Some(froxel) = &froxel_out {
+                shade.pass = air::bind_froxel_read(shade.pass, shade.kernel, froxel);
             }
             shade.threads(threads);
         }
@@ -1981,7 +2067,7 @@ fn resolve_source(shaders: &Shaders, copy_bits: u32, geometry: &Geometry, skins:
 }
 
 fn shade_source(
-    shaders: &Shaders, look: &Look<'_>, meshes: bool, skins: bool, water: bool, points: bool,
+    shaders: &Shaders, look: &Look<'_>, meshes: bool, skins: bool, water: bool, points: bool, froxel_air: bool,
 ) -> ShaderSource {
     let mut src = shaders.engine("fast/shade.slang")
         .define("MESHES", u32::from(meshes))
@@ -1990,7 +2076,8 @@ fn shade_source(
         .define("COLD_COLUMNS", u32::from(look.fast_cold_fog()))
         .define("WATER_REFLECTION", u32::from(water))
         .define("SOFT_SHADOWS", u32::from(look.fast_soft_shadows()))
-        .define("POINTS", u32::from(points));
+        .define("POINTS", u32::from(points))
+        .define("FROXEL_AIR", u32::from(froxel_air));
     if points {
         src = src.include_dir(rendom_dust::SLANG_FOLDER);
     }

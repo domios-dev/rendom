@@ -19,7 +19,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-mod scene_bake;
+pub(crate) mod rigid;
+pub(crate) mod scene_bake;
 
 type Answer = Result<(Value, Vec<String>), Error>;
 
@@ -329,6 +330,14 @@ impl Forms for Moments<'_> {
             unreachable!("asked only for a part of film.distance");
         };
         card.pattern_at(&moments[moment], places)
+    }
+
+    fn pattern_many(&mut self, questions: &[(usize, &[Vec3])]) -> Result<Vec<Vec<Vec3>>, Error> {
+        let Of::Card(card, moments, _) = &mut self.of else {
+            unreachable!("asked only for a part of film.distance");
+        };
+        let qs: Vec<_> = questions.iter().map(|(moment, places)| (&moments[*moment], *places)).collect();
+        card.pattern_at_many(&qs)
     }
 }
 
@@ -794,7 +803,7 @@ fn has_motion(object: &Object) -> bool {
         | Build::Letters { operators, .. }
         | Build::Mesh { operators, .. }
         | Build::Field { operators, .. } => !operators.nodes.is_empty(),
-        Build::Plane => false,
+        Build::Plane | Build::Volume { .. } => false,
     }
 }
 

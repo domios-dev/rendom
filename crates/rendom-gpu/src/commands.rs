@@ -10,11 +10,22 @@ use std::borrow::Cow;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// How a `SamplerState` reads a texture. Outside the picture the edge goes on.
+/// How a `SamplerState` reads a texture. Outside the picture the edge goes on unless wrapping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Filter {
     Nearest,
     Linear,
+    LinearWrap,
+}
+
+impl Filter {
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Filter::Nearest => 0,
+            Filter::Linear => 1,
+            Filter::LinearWrap => 2,
+        }
+    }
 }
 
 /// What is handed to one name of a shader.
@@ -627,7 +638,7 @@ impl Commands {
             .image_extent(vk::Extent3D {
                 width: d.width,
                 height: d.height,
-                depth: 1,
+                depth: d.depth.max(1),
             })
             .image_subresource(vk::ImageSubresourceLayers {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -1190,7 +1201,7 @@ impl Commands {
                 }
                 (ParamKind::Sampler, Binding::Sampler(f)) => {
                     done(write.image_info(&[vk::DescriptorImageInfo {
-                        sampler: core.samplers[(*f == Filter::Linear) as usize],
+                        sampler: core.samplers[f.index()],
                         ..Default::default()
                     }]))
                 }

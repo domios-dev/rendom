@@ -186,6 +186,13 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/camera.png"),
     },
     Topic {
+        name: "composition",
+        section: "timing",
+        summary: "Search diverse views, check rules without a beauty score, learn taste, and build from a picture",
+        markdown: include_str!("../../../docs/guide/composition.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/composition.png"),
+    },
+    Topic {
         name: "time",
         section: "timing",
         summary: "Ticks (48,000/s), time.json, strikes, --at forms, tracks",
