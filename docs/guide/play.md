@@ -33,7 +33,7 @@ rendom play --scene scene.json --at 15f --seconds 1
 “Save this picture” → `rendom play picture --out seen.png`
 
 Click an object to pick it; 1 moves, 2 rotates around Z, 3 scales (Shift fine, Ctrl snap). Ctrl+Z undoes, Ctrl+Shift+Z redoes, Ctrl+S saves `NAME.edits.json` beside the scene (`rendom scene apply` applies it).
-Edit flags on `rendom play show`: `--choose NAME`, `--tool MODE`, `--move X,Y,Z`, `--turn DEG`, `--size FACTOR[:AXIS]`, `--undo`, `--redo`, `--save`.
+Edit flags on `rendom play show`: `--choose NAME`, `--tool MODE`, `--move X,Y,Z`, `--turn DEG[:x|y|z]` (default `z`), `--size FACTOR[:AXIS]`, `--undo`, `--redo`, `--save`.
 Ctrl+C copies the camera; hover the paused ruler for a preview (`--cache stop|start`); match `--port` for another window; `--tell` takes JSON locally. Kept frames and cache limits: `rendom guide cache`.
 
 ## Picture

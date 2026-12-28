@@ -19,7 +19,7 @@ rendom frame --scene scene.json --at 0f
 
 - `on`, `left_of`, `right_of`, `front_of`, `behind`: place against a neighbour (`gap` default `0` m, `lift` default `0` m, `aside` `[x,y]` nudges).
 - `<name>.screen.x` & `screen.at`: horizontal screen centre (`0` left to `100` right) at `screen.at`; `front_of`/`behind` sets depth.
-- `<name>.yaw` (default `0` deg): turn around vertical `+Z`, counterclockwise from above (`0` straight, `30` turned left).
+- `<name>.yaw` (default `0` deg): turn around vertical `+Z`, counterclockwise from above; `<name>.pitch` and `<name>.roll` tip it about X and Y.
 - `<name>.align` & `inside`: `align.back=keep` matches faces; `inside.left=2` steps inward from the edge of what it stands on.
 - `<name>.at` & `into`: `[right, away from the camera, up]` box **middle** in metres; `into` lists neighbours allowed to cut into.
 
