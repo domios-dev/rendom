@@ -57,6 +57,7 @@ pub(super) struct Request {
     pub path: Option<bool>,
     pub path_key: Option<Option<usize>>,
     pub key_part: Option<KeyPart>,
+    pub path_curve: Option<bool>,
     pub edit: Option<EditAction>,
     pub camera_key_edit: Option<CameraKeyEditRequest>,
     pub tool: Option<EditMode>,
@@ -76,6 +77,8 @@ pub(super) enum CameraKeyEditField {
     Target([f64; 3]),
     Vfov(f64),
     LensMm(f64),
+    Corner(bool),
+    Ease(rendom_scene::Ease),
 }
 
 fn edit_action(value: &Value) -> Result<EditAction, Error> {
@@ -194,8 +197,26 @@ fn camera_key_edit(value: &Value) -> Result<CameraKeyEditRequest, Error> {
             .filter(|n| n.is_finite() && (8.0..=400.0).contains(n))
             .ok_or_else(|| usage("lens must be between 8 and 400 mm"))?;
         CameraKeyEditField::LensMm(mm)
+    } else if let Some(corner) = obj.get("corner") {
+        let on = corner
+            .as_bool()
+            .ok_or_else(|| usage("corner needs true or false"))?;
+        CameraKeyEditField::Corner(on)
+    } else if let Some(ease) = obj.get("ease") {
+        let parsed = match ease.as_str() {
+            Some("line") => rendom_scene::Ease::Line,
+            Some("smooth") => rendom_scene::Ease::Smooth,
+            Some("in") => rendom_scene::Ease::In,
+            Some("out" | "stop") => rendom_scene::Ease::Out,
+            Some("hold") => rendom_scene::Ease::Hold,
+            Some("spline") => rendom_scene::Ease::Spline,
+            _ => return Err(usage("ease needs line, smooth, in, out, hold or spline")),
+        };
+        CameraKeyEditField::Ease(parsed)
     } else {
-        return Err(usage("camera_key needs pos, target, vfov or lens"));
+        return Err(usage(
+            "camera_key needs pos, target, vfov, lens, corner or ease",
+        ));
     };
     Ok(CameraKeyEditRequest { key, field })
 }
@@ -213,6 +234,8 @@ pub(super) fn resolve_camera_key_edit(
         CameraKeyEditField::LensMm(mm) => {
             CameraField::Vfov(f64::from(vfov_from_mm(mm as f32, aspect)))
         }
+        CameraKeyEditField::Corner(c) => CameraField::Corner(c),
+        CameraKeyEditField::Ease(e) => CameraField::Ease(e),
     };
     EditAction::CameraKey {
         shot: shot.to_owned(),
@@ -369,6 +392,13 @@ impl Request {
                         "pos" => KeyPart::Pos,
                         "target" => KeyPart::Target,
                         _ => return Err(usage("key_part needs pos or target")),
+                    })
+                }
+                "path_curve" => {
+                    request.path_curve = Some(match text()?.as_str() {
+                        "spline" => true,
+                        "line" => false,
+                        _ => return Err(usage("path_curve needs spline or line")),
                     })
                 }
                 "edit" => {
@@ -583,6 +613,38 @@ pub(super) fn plain(words: &[String]) -> Result<Value, Error> {
                 };
                 if fields.insert("edit".into(), payload).is_some() {
                     return Err(usage("choose one edit action"));
+                }
+                continue;
+            }
+            "corner" => {
+                let on = match value.as_str() {
+                    "on" | "true" => true,
+                    "off" | "false" => false,
+                    _ => return Err(usage("corner needs on or off")),
+                };
+                if fields
+                    .insert("edit".into(), json!({"camera_key": {"corner": on}}))
+                    .is_some()
+                {
+                    return Err(usage("choose one edit action"));
+                }
+                continue;
+            }
+            "ease" => {
+                if fields
+                    .insert("edit".into(), json!({"camera_key": {"ease": value}}))
+                    .is_some()
+                {
+                    return Err(usage("choose one edit action"));
+                }
+                continue;
+            }
+            "path-curve" => {
+                if fields
+                    .insert("path_curve".into(), Value::String(value.clone()))
+                    .is_some()
+                {
+                    return Err(usage("--path-curve was given twice"));
                 }
                 continue;
             }

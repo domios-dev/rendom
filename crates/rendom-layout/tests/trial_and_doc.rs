@@ -475,6 +475,7 @@ fn convert_trial_rel_to_final(raw_json: &str) -> LayoutScene {
             from: When::parse("light.on").unwrap(),
             to: When::parse("light.off").unwrap(),
             shutter: 0.0,
+            path: Default::default(),
             camera: ShotCamera::Single(Box::new(cam)),
             show: BTreeMap::new(),
         }],

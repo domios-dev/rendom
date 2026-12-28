@@ -200,8 +200,35 @@ pub(super) fn tell_position(
         "chosen": chosen, "tool": input.gizmo_mode().label().to_ascii_lowercase(),
         "path": {
             "visible": input.path_visible(),
+            "curve": scene
+                .source
+                .shots
+                .iter()
+                .find(|s| s.name.as_str() == scene.span.name.as_str())
+                .map_or("line", |s| match s.path {
+                    rendom_scene::ShotPath::Spline => "spline",
+                    rendom_scene::ShotPath::Line => "line",
+                }),
             "keys": scene.source.shots.iter().find(|s| s.name.as_str() == scene.span.name.as_str()).map_or(0, |s| s.camera.len()),
             "selected": selected_key,
+            "corner": selected_key.and_then(|idx| {
+                scene
+                    .source
+                    .shots
+                    .iter()
+                    .find(|s| s.name.as_str() == scene.span.name.as_str())
+                    .and_then(|s| s.camera.get(idx))
+                    .map(|k| k.corner)
+            }),
+            "ease": selected_key.and_then(|idx| {
+                scene
+                    .source
+                    .shots
+                    .iter()
+                    .find(|s| s.name.as_str() == scene.span.name.as_str())
+                    .and_then(|s| s.camera.get(idx))
+                    .map(|k| super::super::edit::ease_name(k.ease))
+            }),
             "part": match input.key_part() {
                 super::super::path::KeyPart::Pos => "pos",
                 super::super::path::KeyPart::Target => "target",

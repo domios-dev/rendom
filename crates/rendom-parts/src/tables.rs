@@ -755,9 +755,11 @@ impl Plan {
                 from: moment(0.0),
                 to: moment(1.0),
                 shutter: 0.0,
+                path: Default::default(),
                 camera: vec![CameraKey {
                     at: moment(0.0),
                     ease: Default::default(),
+                    corner: false,
                     camera,
                 }],
             }],

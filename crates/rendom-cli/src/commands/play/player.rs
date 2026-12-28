@@ -1683,7 +1683,65 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 }
             }
         }
-        if let Some(action) = &change.edit
+        let mut pending_key_action: Option<EditAction> = None;
+        if change.key_toggle_corner
+            && let Some(key_idx) = selected_key
+            && let Some(path) = displayed.path.as_ref()
+            && let Some(key) = path.keys.get(key_idx)
+        {
+            if !path.spline {
+                pending_key_action = Some(EditAction::ShotPath {
+                    shot: scene.span.name.clone(),
+                    spline: true,
+                });
+            } else {
+                match edit::shot_camera_slot(&asked.scene, &scene.span.name, key_idx) {
+                    Ok(slot) => {
+                        pending_key_action = Some(EditAction::CameraKey {
+                            shot: scene.span.name.clone(),
+                            index: slot,
+                            field: CameraField::Corner(!key.corner),
+                        });
+                    }
+                    Err(error) => {
+                        camera_notice =
+                            Some((error.message, now + Duration::from_millis(INFORMATION_MS)));
+                    }
+                }
+            }
+        } else if change.key_cycle_ease
+            && let Some(key_idx) = selected_key
+            && let Some(key) = displayed
+                .path
+                .as_ref()
+                .and_then(|p| p.keys.get(key_idx))
+        {
+            match edit::shot_camera_slot(&asked.scene, &scene.span.name, key_idx) {
+                Ok(slot) => {
+                    let next_ease = match key.ease {
+                        rendom_scene::Ease::Line | rendom_scene::Ease::Spline => {
+                            rendom_scene::Ease::Smooth
+                        }
+                        rendom_scene::Ease::Smooth => rendom_scene::Ease::In,
+                        rendom_scene::Ease::In => rendom_scene::Ease::Out,
+                        rendom_scene::Ease::Out | rendom_scene::Ease::Hold => {
+                            rendom_scene::Ease::Line
+                        }
+                    };
+                    pending_key_action = Some(EditAction::CameraKey {
+                        shot: scene.span.name.clone(),
+                        index: slot,
+                        field: CameraField::Ease(next_ease),
+                    });
+                }
+                Err(error) => {
+                    camera_notice =
+                        Some((error.message, now + Duration::from_millis(INFORMATION_MS)));
+                }
+            }
+        }
+        let ui_edit_action = change.edit.as_ref().or(pending_key_action.as_ref());
+        if let Some(action) = ui_edit_action
             && !drag_edit
         {
             match stage_edit(
@@ -1855,7 +1913,12 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     mark.as_deref(),
                     now,
                 )?;
-                let effective_edit = if let Some(ck) = &prepared.request.camera_key_edit {
+                let effective_edit = if let Some(spline) = prepared.request.path_curve {
+                    Some(EditAction::ShotPath {
+                        shot: scene.span.name.clone(),
+                        spline,
+                    })
+                } else if let Some(ck) = &prepared.request.camera_key_edit {
                     let key_idx = ck
                         .key
                         .or(next_key)

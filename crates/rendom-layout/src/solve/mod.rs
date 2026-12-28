@@ -442,8 +442,10 @@ fn solve_all_shots(
     let mut wanted_subjects = Vec::new();
 
     for shot in shots {
-        let raw_keys: Vec<(When, Ease, CameraSpec)> = match &shot.camera {
-            ShotCamera::Single(spec) => vec![(shot.from.clone(), Ease::Line, (**spec).clone())],
+        let raw_keys: Vec<(When, Ease, bool, CameraSpec)> = match &shot.camera {
+            ShotCamera::Single(spec) => {
+                vec![(shot.from.clone(), Ease::Line, false, (**spec).clone())]
+            }
             ShotCamera::Keys(keys) => {
                 if keys.is_empty() {
                     return Err(Error::new(
@@ -454,7 +456,7 @@ fn solve_all_shots(
                     ));
                 }
                 keys.iter()
-                    .map(|k| (k.at.clone(), k.ease, k.spec()))
+                    .map(|k| (k.at.clone(), k.ease, k.corner, k.spec()))
                     .collect()
             }
         };
@@ -463,7 +465,7 @@ fn solve_all_shots(
         let mut reports = Vec::with_capacity(raw_keys.len());
 
         let timed = matches!(shot.camera, ShotCamera::Keys(_));
-        for (i, (at, ease, spec)) in raw_keys.into_iter().enumerate() {
+        for (i, (at, ease, corner, spec)) in raw_keys.into_iter().enumerate() {
             let _ = at.resolve(strikes)?;
             match spec.parse()? {
                 ParsedCamera::Plain(cam) => {
@@ -477,6 +479,7 @@ fn solve_all_shots(
                     solved_keys.push(CameraKey {
                         at,
                         ease,
+                        corner,
                         camera: cam,
                     });
                 }
@@ -530,6 +533,7 @@ fn solve_all_shots(
                     solved_keys.push(CameraKey {
                         at,
                         ease,
+                        corner,
                         camera: cam,
                     });
                 }
@@ -545,6 +549,7 @@ fn solve_all_shots(
             from: shot.from.clone(),
             to: shot.to.clone(),
             shutter: shot.shutter,
+            path: shot.path,
             camera: solved_keys,
         });
     }

@@ -1,5 +1,6 @@
 use crate::commands::words::of_store;
 use rendom_core::{Error, Failure};
+use rendom_scene::Ease;
 use rendom_store::{SceneOp, SceneStore};
 use serde_json::{Value, json};
 use std::io::ErrorKind;
@@ -13,6 +14,8 @@ pub(super) enum CameraField {
     Pos([f64; 3]),
     Target([f64; 3]),
     Vfov(f64),
+    Corner(bool),
+    Ease(Ease),
 }
 
 #[derive(Clone, Debug)]
@@ -24,6 +27,10 @@ pub(super) enum Action {
         shot: String,
         index: Option<usize>,
         field: CameraField,
+    },
+    ShotPath {
+        shot: String,
+        spline: bool,
     },
     Undo,
     Redo,
@@ -65,10 +72,36 @@ impl Action {
                     CameraField::Vfov(vfov) => {
                         Some(format!("set {} {vfov}", quoted(format!("{prefix}.vfov"))))
                     }
+                    CameraField::Corner(corner) => Some(format!(
+                        "set {} {}",
+                        quoted(format!("{prefix}.corner")),
+                        if *corner { "true" } else { "false" }
+                    )),
+                    CameraField::Ease(ease) => Some(format!(
+                        "set {} {}",
+                        quoted(format!("{prefix}.ease")),
+                        quoted(ease_name(*ease).into())
+                    )),
                 }
             }
+            Self::ShotPath { shot, spline } => Some(format!(
+                "set {} {}",
+                quoted(format!("{shot}.path")),
+                quoted(if *spline { "spline" } else { "line" }.into())
+            )),
             Self::Undo | Self::Redo | Self::Save => None,
         }
+    }
+}
+
+pub(super) fn ease_name(ease: Ease) -> &'static str {
+    match ease {
+        Ease::Line => "line",
+        Ease::Hold => "hold",
+        Ease::Smooth => "smooth",
+        Ease::In => "in",
+        Ease::Out => "out",
+        Ease::Spline => "spline",
     }
 }
 
@@ -240,6 +273,10 @@ fn finite_vec3(value: &Value) -> bool {
 
 fn camera_key_shot<'a>(path: &'a str, value: &Value) -> Option<&'a str> {
     let segs: Vec<&str> = path.split('.').collect();
+    if let [shot, "path"] = segs.as_slice() {
+        let ok = matches!(value.as_str(), Some("line" | "spline"));
+        return ok.then_some(*shot);
+    }
     let (shot, field) = match segs.as_slice() {
         [shot, "camera", field] => (*shot, *field),
         [shot, "camera", idx, field] if idx.parse::<usize>().is_ok() => (*shot, *field),
@@ -250,6 +287,11 @@ fn camera_key_shot<'a>(path: &'a str, value: &Value) -> Option<&'a str> {
         "vfov" => value
             .as_f64()
             .is_some_and(|v| v.is_finite() && v > 0.0 && v < 180.0),
+        "corner" => value.is_boolean(),
+        "ease" => matches!(
+            value.as_str(),
+            Some("line" | "hold" | "smooth" | "in" | "out" | "stop" | "spline")
+        ),
         _ => false,
     };
     ok.then_some(shot)

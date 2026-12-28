@@ -300,6 +300,8 @@ impl Inspector {
 pub(super) enum KeyInspectorAction {
     Part(KeyPart),
     Lens,
+    ToggleCorner,
+    CycleEase,
     Edit(super::edit::Action),
 }
 
@@ -309,6 +311,8 @@ pub(super) struct KeyInspector {
     pub bounds: [i32; 4],
     parts: [[i32; 4]; 2],
     pub lens: [i32; 4],
+    curve: [i32; 4],
+    speed: [i32; 4],
     undo: [i32; 4],
     save: [i32; 4],
     dirty: bool,
@@ -330,7 +334,8 @@ impl KeyInspector {
         let mode_y = pad + layout.px(24.0);
         let mode_h = layout.px(INSPECTOR_MODE_HEIGHT);
         let values_y = mode_y + mode_h + layout.px(10.0);
-        let buttons_y = values_y + layout.px(36.0);
+        let curve_y = values_y + layout.px(36.0);
+        let buttons_y = curve_y + mode_h + layout.px(8.0);
         let btn_h = layout.px(CONTROL_HEIGHT);
         let height = buttons_y + btn_h + pad;
         let top_y = inset + layout.px(TOP_CONTROL_HEIGHT + TOP_CONTROL_GAP);
@@ -366,6 +371,8 @@ impl KeyInspector {
             [x + pad + pill + gap, y + mode_y, inner - pill - gap, mode_h],
         ];
         let lens = [x + pad, y + values_y, layout.px(66.0), layout.px(32.0)];
+        let curve = [x + pad, y + curve_y, pill, mode_h];
+        let speed = [x + pad + pill + gap, y + curve_y, inner - pill - gap, mode_h];
         let save_w = layout.px(INSPECTOR_SAVE_WIDTH);
         let undo_w = layout.px(INSPECTOR_UNDO_WIDTH);
         let action_gap = layout.px(6.0);
@@ -375,6 +382,8 @@ impl KeyInspector {
             bounds: [x, y, width, height],
             parts,
             lens,
+            curve,
+            speed,
             undo: [undo_x, y + buttons_y, undo_w, btn_h],
             save: [save_x, y + buttons_y, save_w, btn_h],
             dirty,
@@ -398,6 +407,12 @@ impl KeyInspector {
         }
         if contains_rect(self.lens, x, y) {
             return Some(KeyInspectorAction::Lens);
+        }
+        if contains_rect(self.curve, x, y) {
+            return Some(KeyInspectorAction::ToggleCorner);
+        }
+        if contains_rect(self.speed, x, y) {
+            return Some(KeyInspectorAction::CycleEase);
         }
         if self.dirty && contains_rect(self.save, x, y) {
             Some(KeyInspectorAction::Edit(super::edit::Action::Save))
@@ -1723,7 +1738,7 @@ impl Timeline {
             }
         }
         if let Some((gizmo, active)) = view.gizmo {
-            let margin = px(GIZMO_ARM + GIZMO_END + 2.0 * HELP_LABEL);
+            let margin = px(GIZMO_ARM + GIZMO_END + 4.0 * HELP_LABEL);
             let [cx, cy] = gizmo.centre.map(|v| v.round() as i32);
             let x = (cx - margin).max(0);
             let y = (cy - margin).max(0);
@@ -1736,7 +1751,10 @@ impl Timeline {
             if right > x && bottom > y {
                 let mut canvas = Canvas::new((right - x) as u32, (bottom - y) as u32, BACKGROUND)?
                     .with_background_alpha(0);
-                gizmo.paint(&mut canvas, font, [x as f32, y as f32], active);
+                let avoid = view
+                    .camera_path
+                    .and_then(|(p, sel, _)| p.selected_avoid_rect(sel, font));
+                gizmo.paint(&mut canvas, font, [x as f32, y as f32], active, avoid);
                 panels.push(
                     self.gizmo
                         .finish(13, (x as u32, y as u32), canvas, 0, 255)?,
@@ -2050,6 +2068,71 @@ impl Timeline {
                 value_size,
                 MAIN_TEXT,
             );
+            let spline_shot = view.camera_path.is_some_and(|(p, _, _)| p.spline);
+            let curve_label = if !spline_shot {
+                "Line"
+            } else if key.corner {
+                "Corner"
+            } else {
+                "Smooth"
+            };
+            let speed_label = match key.ease {
+                rendom_scene::Ease::Line | rendom_scene::Ease::Spline => "Even",
+                rendom_scene::Ease::Smooth => "Ease",
+                rendom_scene::Ease::In => "Ease in",
+                rendom_scene::Ease::Out => "Ease out",
+                rendom_scene::Ease::Hold => "Hold",
+            };
+            for (rect, label, highlighted) in [
+                (place.curve, curve_label, spline_shot && key.corner),
+                (
+                    place.speed,
+                    speed_label,
+                    !matches!(
+                        key.ease,
+                        rendom_scene::Ease::Line | rendom_scene::Ease::Spline
+                    ),
+                ),
+            ] {
+                let [left, top, w, h] = rect;
+                let [left, top] = [left - x, top - y];
+                let hovered = view
+                    .pointer
+                    .is_some_and(|(px, py)| contains_rect(rect, px, py));
+                if highlighted || hovered {
+                    rounded(
+                        &mut canvas,
+                        left,
+                        top,
+                        w,
+                        h,
+                        px(BUTTON_RADIUS),
+                        if highlighted {
+                            ACTIVE_DARK_FILL
+                        } else {
+                            HOVER_FILL
+                        },
+                    );
+                } else {
+                    canvas.stroke_rect_inside(left, top, w, h, edge, PANEL_EDGE);
+                }
+                let text_x = left + (w - font.measure(label, value_size).0 as i32) / 2;
+                let ink = if highlighted {
+                    ACTIVE_ORANGE
+                } else if hovered {
+                    MAIN_TEXT
+                } else {
+                    SECONDARY_TEXT
+                };
+                font.draw(
+                    &mut canvas,
+                    text_x,
+                    top + px((INSPECTOR_MODE_HEIGHT - 16.0) / 2.0),
+                    label,
+                    value_size,
+                    ink,
+                );
+            }
             if view.dirty {
                 let top = place.save[1] - y + px((CONTROL_HEIGHT - 14.0) / 2.0);
                 font.draw(&mut canvas, pad, top, "Not saved", label_size, SECONDARY_TEXT);

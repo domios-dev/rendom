@@ -106,6 +106,8 @@ pub(super) struct Change {
     pub edit: Option<super::edit::Action>,
     pub gizmo: Option<GizmoEvent>,
     pub lens_edit: Option<LensEvent>,
+    pub key_toggle_corner: bool,
+    pub key_cycle_ease: bool,
     pub owner: bool,
 }
 
@@ -360,6 +362,8 @@ impl Input {
             edit: None,
             gizmo: None,
             lens_edit: None,
+            key_toggle_corner: false,
+            key_cycle_ease: false,
             owner: !keys.is_empty(),
         };
         if change.quit {
@@ -906,6 +910,14 @@ impl Input {
                                     clock.set_paused(true, now);
                                     native::capture(window, true);
                                 }
+                            }
+                            Some(KeyInspectorAction::ToggleCorner) => {
+                                change.key_toggle_corner = true;
+                                change.redraw = true;
+                            }
+                            Some(KeyInspectorAction::CycleEase) => {
+                                change.key_cycle_ease = true;
+                                change.redraw = true;
                             }
                             Some(KeyInspectorAction::Edit(action)) => change.edit = Some(action),
                             None => (),

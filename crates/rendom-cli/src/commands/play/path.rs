@@ -1,6 +1,6 @@
 use super::style::look::*;
 use rendom_core::{Camera, FilmTime, Tick};
-use rendom_scene::{Scene, Shot, camera_at};
+use rendom_scene::{Ease, Scene, Shot, ShotPath, camera_at};
 use rendom_sheet::{canvas::Canvas, font::Typeface};
 
 type Point = [f32; 2];
@@ -19,12 +19,15 @@ pub(super) struct PathKey {
     pub pos: [f32; 3],
     pub target: [f32; 3],
     pub vfov: f32,
+    pub corner: bool,
+    pub ease: Ease,
     pub screen_pos: Option<Point>,
     pub screen_target: Option<Point>,
 }
 
 #[derive(Clone)]
 pub(super) struct CameraPath {
+    pub spline: bool,
     pub keys: Vec<PathKey>,
     /// Projected polylines of the scene-space camera trajectory (broken when a segment goes behind the viewer).
     pub segments: Vec<(Point, Point)>,
@@ -96,6 +99,8 @@ impl CameraPath {
                 pos: key.camera.pos,
                 target: key.camera.target,
                 vfov: key.camera.vfov,
+                corner: key.corner,
+                ease: key.ease,
                 screen_pos: project_pt(key.camera.pos),
                 screen_target: project_pt(key.camera.target),
             });
@@ -115,7 +120,7 @@ impl CameraPath {
                 .unwrap_or_else(|| *key_ticks.last().unwrap_or(&t0));
             let first = t0.0.min(key_ticks.iter().map(|t| t.0).min().unwrap_or(t0.0));
             let last = t1.0.max(key_ticks.iter().map(|t| t.0).max().unwrap_or(t1.0));
-            let steps = 72usize;
+            let steps = (24 * shot.camera.len().saturating_sub(1).max(1)).clamp(96, 192);
             let mut prev: Option<Point> = None;
             for step in 0..=steps {
                 let tick = Tick(first + ((last - first) * step as i64) / steps as i64);
@@ -159,6 +164,8 @@ impl CameraPath {
         });
 
         Some(Self {
+            spline: shot.path == ShotPath::Spline
+                || shot.camera.iter().any(|k| k.ease == Ease::Spline),
             keys,
             segments,
             bounds,
@@ -185,6 +192,27 @@ impl CameraPath {
             }
         }
         best.map(|(_, idx)| idx)
+    }
+
+    /// Screen-space exclusion box `[x0, y0, x1, y1]` covering the selected key's outer ring and its
+    /// `Key XX` label so gizmo axis letters never collide with it.
+    pub fn selected_avoid_rect(&self, selected: Option<usize>, font: &Typeface) -> Option<[f32; 4]> {
+        let key = self.keys.get(selected?)?;
+        let p = key.screen_pos?;
+        let ring_r = 7.5 * self.scale;
+        let text = format!("Key {:02}", key.index + 1);
+        let size = HELP_LABEL * self.scale;
+        let (tw, th) = font.measure(&text, size);
+        let lx0 = p[0] - tw as f32 * 0.5 - 1.0;
+        let lx1 = p[0] + tw as f32 * 0.5 + 1.0;
+        let ly0 = p[1] + 10.0 * self.scale - 1.0;
+        let ly1 = ly0 + th as f32 + 2.0;
+        Some([
+            (p[0] - ring_r).min(lx0),
+            (p[1] - ring_r).min(ly0),
+            (p[0] + ring_r).max(lx1),
+            (p[1] + ring_r).max(ly1),
+        ])
     }
 
     /// True if any projected curve sample or key sits within `clearance` px of `rect` `[x, y, w, h]`.
@@ -258,15 +286,26 @@ impl CameraPath {
             let is_sel = selected == Some(key.index);
             let is_hov = hovered == Some(key.index);
             if is_sel {
-                // Iris spec: 6 px radius, 2 px orange edge, warm fill.
-                circle_ring(
-                    canvas,
-                    local,
-                    6.0 * self.scale,
-                    2.0 * self.scale,
-                    ACTIVE_DARK_FILL,
-                    ACTIVE_ORANGE,
-                );
+                // Iris spec: 6 px radius, 2 px orange edge, warm fill (diamond when key is a corner).
+                if key.corner {
+                    diamond_ring(
+                        canvas,
+                        local,
+                        6.5 * self.scale,
+                        2.0 * self.scale,
+                        ACTIVE_DARK_FILL,
+                        ACTIVE_ORANGE,
+                    );
+                } else {
+                    circle_ring(
+                        canvas,
+                        local,
+                        6.0 * self.scale,
+                        2.0 * self.scale,
+                        ACTIVE_DARK_FILL,
+                        ACTIVE_ORANGE,
+                    );
+                }
                 // Quiet key label below the selected key so it stays clear of the Move gizmo above.
                 let text = format!("Key {:02}", key.index + 1);
                 let size = HELP_LABEL * self.scale;
@@ -278,16 +317,61 @@ impl CameraPath {
                 }
                 font.draw(canvas, lx, ly, &text, size, MAIN_TEXT);
             } else {
-                // Iris spec: 4 px radius circle (5 px when hovered).
+                // Iris spec: 4 px radius circle (5 px when hovered); diamond when corner.
                 let r = if is_hov { 5.0 } else { 4.0 } * self.scale;
-                circle_ring(
-                    canvas,
-                    local,
-                    r,
-                    1.5 * self.scale,
-                    OVERLAY_PANEL,
-                    ACTIVE_ORANGE,
-                );
+                if key.corner {
+                    diamond_ring(
+                        canvas,
+                        local,
+                        r + 0.5 * self.scale,
+                        1.5 * self.scale,
+                        OVERLAY_PANEL,
+                        ACTIVE_ORANGE,
+                    );
+                } else {
+                    circle_ring(
+                        canvas,
+                        local,
+                        r,
+                        1.5 * self.scale,
+                        OVERLAY_PANEL,
+                        ACTIVE_ORANGE,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn diamond_ring(
+    canvas: &mut Canvas,
+    centre: Point,
+    radius: f32,
+    edge: f32,
+    fill: [u8; 3],
+    stroke: [u8; 3],
+) {
+    let outer = radius + 0.75;
+    let halo = outer + 1.25;
+    let x0 = (centre[0] - halo).floor() as i32;
+    let x1 = (centre[0] + halo).ceil() as i32;
+    let y0 = (centre[1] - halo).floor() as i32;
+    let y1 = (centre[1] + halo).ceil() as i32;
+    let inner = (radius - edge * 1.25).max(0.0);
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let d = (x as f32 + 0.5 - centre[0]).abs() + (y as f32 + 0.5 - centre[1]).abs();
+            if d > halo {
+                continue;
+            }
+            if d > outer {
+                let a = ((halo - d) / (halo - outer)).clamp(0.0, 1.0);
+                canvas.blend_pixel(x, y, BACKGROUND, (a * 110.0).round() as u8);
+            } else if d >= inner {
+                let a = (outer - d).clamp(0.0, 1.0);
+                canvas.blend_pixel(x, y, stroke, (a * 255.0).round() as u8);
+            } else {
+                canvas.blend_pixel(x, y, fill, 255);
             }
         }
     }
