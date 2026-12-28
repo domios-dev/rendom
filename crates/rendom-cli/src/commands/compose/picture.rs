@@ -17,7 +17,7 @@ use crate::load::Laid;
 use rendom_core::{Camera, Error, Failure};
 use rendom_gpu::{Device, DeviceOptions};
 use rendom_output::read_png;
-use rendom_render::{Cache, FileFormat, Quality, Way};
+use rendom_render::{Cache, FileFormat, Quality};
 use rendom_scene::{CameraKey, Ease, Scene, state_at};
 use rendom_sheet::canvas::image_to_srgb_rgb8_bytes;
 use rendom_sheet::font::draw_text;
@@ -2270,12 +2270,7 @@ pub fn run_check(args: &CheckArgs<'_>) -> Result<(Value, Vec<String>), Error> {
         }
     };
 
-    let way = match args.quality {
-        Some("clay") => Way::Clay,
-        Some("raw") => Way::Raw,
-        Some("draft" | "look" | "final") => Way::Full,
-        _ => Way::Fast,
-    };
+    let way = Quality::named(args.quality.unwrap_or("fast"))?.way;
     let quality = Quality {
         size: exact_aspect_size(scene.frame, 512),
         samples: args.samples.unwrap_or(2),
