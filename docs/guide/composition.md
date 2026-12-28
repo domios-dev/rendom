@@ -1,6 +1,6 @@
 # Composition
 
-Search diverse camera and light views on one numbered sheet, check rules without a total beauty mark, learn taste, and build from a picture.
+Search diverse camera and light views on one numbered sheet, check rules without a total beauty mark, and learn taste.
 
 ## Example
 
