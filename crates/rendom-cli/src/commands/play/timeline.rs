@@ -335,8 +335,8 @@ impl KeyInspector {
         let mode_h = layout.px(INSPECTOR_MODE_HEIGHT);
         let values_y = mode_y + mode_h + layout.px(10.0);
         let curve_y = values_y + layout.px(36.0);
-        let buttons_y = curve_y + mode_h + layout.px(8.0);
         let btn_h = layout.px(CONTROL_HEIGHT);
+        let buttons_y = curve_y + btn_h + layout.px(8.0);
         let height = buttons_y + btn_h + pad;
         let top_y = inset + layout.px(TOP_CONTROL_HEIGHT + TOP_CONTROL_GAP);
         let bottom_y = (layout.top - inset - height).max(top_y);
@@ -371,8 +371,8 @@ impl KeyInspector {
             [x + pad + pill + gap, y + mode_y, inner - pill - gap, mode_h],
         ];
         let lens = [x + pad, y + values_y, layout.px(66.0), layout.px(32.0)];
-        let curve = [x + pad, y + curve_y, pill, mode_h];
-        let speed = [x + pad + pill + gap, y + curve_y, inner - pill - gap, mode_h];
+        let curve = [x + pad, y + curve_y, pill, btn_h];
+        let speed = [x + pad + pill + gap, y + curve_y, inner - pill - gap, btn_h];
         let save_w = layout.px(INSPECTOR_SAVE_WIDTH);
         let undo_w = layout.px(INSPECTOR_UNDO_WIDTH);
         let action_gap = layout.px(6.0);
@@ -2099,35 +2099,29 @@ impl Timeline {
                 let hovered = view
                     .pointer
                     .is_some_and(|(px, py)| contains_rect(rect, px, py));
-                if highlighted || hovered {
-                    rounded(
-                        &mut canvas,
-                        left,
-                        top,
-                        w,
-                        h,
-                        px(BUTTON_RADIUS),
-                        if highlighted {
-                            ACTIVE_DARK_FILL
-                        } else {
-                            HOVER_FILL
-                        },
-                    );
+                let pressed = hovered && view.controls.pressed.is_some();
+                let fill = if pressed {
+                    Some(PRESSED_FILL)
+                } else if highlighted {
+                    Some(ACTIVE_DARK_FILL)
+                } else if hovered {
+                    Some(HOVER_FILL)
                 } else {
-                    canvas.stroke_rect_inside(left, top, w, h, edge, PANEL_EDGE);
+                    None
+                };
+                if let Some(colour) = fill {
+                    rounded(&mut canvas, left, top, w, h, px(BUTTON_RADIUS), colour);
                 }
                 let text_x = left + (w - font.measure(label, value_size).0 as i32) / 2;
                 let ink = if highlighted {
                     ACTIVE_ORANGE
-                } else if hovered {
-                    MAIN_TEXT
                 } else {
-                    SECONDARY_TEXT
+                    MAIN_TEXT
                 };
                 font.draw(
                     &mut canvas,
                     text_x,
-                    top + px((INSPECTOR_MODE_HEIGHT - 16.0) / 2.0),
+                    top + px((CONTROL_HEIGHT - 16.0) / 2.0),
                     label,
                     value_size,
                     ink,
