@@ -1093,6 +1093,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             status.is_some()
                 || save_failed.is_some()
                 || port_note.is_some()
+                || scene.missing_edits.is_some()
                 || history.dirty()
                 || drag_edit,
             displayed.picture.job.frame,
@@ -1916,8 +1917,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             .as_deref()
             .or(save_failed.as_deref())
             .or(port_note.as_deref())
-            .or(camera_line)
             .or(scene.missing_edits.as_deref())
+            .or(camera_line)
             .or(note.as_ref().map(|note| note.text.as_str()))
             .or((setting_wait && scene.has_cloth && !drag_edit).then_some("Catching up…"))
             .or((setting_wait
@@ -1926,12 +1927,11 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             .or((!clock.is_paused() && selection.quality == Quality::FILM)
                 .then_some("Playing a preview of final"))
             .or(cloth_wait.then_some("Catching up…"));
-        let pinned = status.is_some()
+        let has_error = status.is_some()
             || save_failed.is_some()
             || port_note.is_some()
-            || free.is_some()
-            || history.dirty()
-            || drag_edit;
+            || scene.missing_edits.is_some();
+        let pinned = has_error || free.is_some() || history.dirty() || drag_edit;
         if repaint
             || displayed.status.as_deref() != line
             || displayed.size != window.get_size()
@@ -1954,7 +1954,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 mark.as_deref(),
                 line,
                 clean || setting_wait,
-                status.is_some() || save_failed.is_some() || port_note.is_some(),
+                has_error,
                 now,
             )?;
         }
