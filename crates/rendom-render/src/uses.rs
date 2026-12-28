@@ -89,6 +89,7 @@ impl FrameInputs<'_> {
             groups: _,
             looks: _,
             tracks: _, // their values, below
+            links,
             shots: _,  // the state they give, below
         } = self.scene;
         let tables: Vec<_> = self.scene.by_name();
@@ -109,6 +110,11 @@ impl FrameInputs<'_> {
             ("speed", &json(speed)),
             ("scene", &parts.common.0),
         ]);
+        let common = if links.is_empty() {
+            common
+        } else {
+            Digest::of_parts([("common", common.0.as_slice()), ("links", &json(links))])
+        };
         // Where the objects are is asked of their motion, once for each and not per sample.
         let light = Scene {
             objects: Vec::new(),
@@ -424,6 +430,8 @@ fn thing<'a>(
         size_reason: _,
         at,
         yaw,
+        pitch,
+        roll,
         look: material,
         seen,
         casts,
@@ -548,8 +556,24 @@ fn thing<'a>(
             // the water mirrors them as seen from the middle of the clouds, which follows from the places of the objects
             ("points", json(&(rest, at)), Vec::new())
         }
-        Build::Plane => ("plane", json(&(at, yaw, size)), Vec::new()),
-        Build::Field { shape: None, .. } => ("field", json(&(at, yaw, size)), Vec::new()),
+        Build::Plane => (
+            "plane",
+            if *pitch == 0.0 && *roll == 0.0 {
+                json(&(at, yaw, size))
+            } else {
+                json(&(at, yaw, pitch, roll, size))
+            },
+            Vec::new(),
+        ),
+        Build::Field { shape: None, .. } => (
+            "field",
+            if *pitch == 0.0 && *roll == 0.0 {
+                json(&(at, yaw, size))
+            } else {
+                json(&(at, yaw, pitch, roll, size))
+            },
+            Vec::new(),
+        ),
         Build::Field {
             shape: Some(_),
             set: _,  // with the defaults, below; a track that moves one is among the tracks

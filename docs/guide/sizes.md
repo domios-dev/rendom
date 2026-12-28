@@ -23,7 +23,7 @@ rendom size sheet door --out out/size_door.png
 - `scene scale NAME FACTOR`: multiplies a thing or group (`4/3` larger; `--axis z` height only) while feet stay grounded.
 - `groups[].scale` (default `1`): model-to-real ratio (`24` treats 1 scene metre as 24 real metres for class checks).
 
-What is there already: `rendom scene show`. All 20 size classes: `rendom guide list classes` and `rendom help size sheet`.
+All size classes: `rendom guide list classes` and `rendom help size sheet`.
 
 ## Picture
 

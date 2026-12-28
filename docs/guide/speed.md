@@ -23,7 +23,7 @@ rendom frame --scene scene.json --at 0f
 - `looks.<finish>.values.still` / `bake`: not part of `auto`; they make noise stand still and calm mirrors. Look before you keep them.
 - `rendom speed` (default `--quality final`): five lines on shares, costly distance functions (`rendom bake form`), and best change; `--budget 0.5s` finds samples or refuses.
 
-A gain is only promised on a quiet card, and with it whether one sees the change and where. `speed null` takes the word away. In a film with a style (`film.picture`) `focus` and `soften` do nothing: a style needs all pixels drawn alike. There `auto` only calms water. What is set now: `rendom scene show`. All values: `rendom guide list materials finish`.
+A gain is only promised on a quiet card, with whether and where the picture changed. `speed null` clears the word. Under `film.picture`, `focus` and `soften` stay off (styles need uniform pixels) and `auto` only calms water. All values: `rendom guide list materials finish`.
 
 ## Picture
 

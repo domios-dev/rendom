@@ -289,7 +289,7 @@ void main(uint3 id : SV_DispatchThreadID)
         path.shine *= 1.0 - float(dim) / 255.0;
     }
     float3 sum = ((s.is_lamp & 1) != 0 ? path.shine : path.carry) * k.glow;
-    if (frame.bounce == 0 && st.rim.screen_width > 0.0 && st.rim.strength > 0.0)
+    if (frame.bounce == 0 && st.rim.screen_width > 0.0 && st.rim.strength > 0.0 && st.rim.screen_light <= 0.0)
         sum += path.carry * screenRim(st.rim, h, pixel, hits, s.is_lamp);
     if (ends_baked(h, path.soft))
     {
@@ -307,6 +307,7 @@ void main(uint3 id : SV_DispatchThreadID)
     bool water = (s.is_lamp & RUNS) != 0 && min(st.key.glint, st.rim.glint) < 1.0;
     // how much light arrives at what the camera sees: 1 as much as the strongest lamp gives, 0 deep shadow
     float arrives = 0.0;
+    float rim_arrives = 0.0;
     uint far_places[2] = { frame.place_key, frame.place_rim };
     for (uint i = 0; i < 2; i++)
     {
@@ -319,7 +320,9 @@ void main(uint3 id : SV_DispatchThreadID)
         float mine = 1.0 / solid(cone_of(far_lights[i])), other = frame.bounce < frame.bounces ? chance_of(k, a.way, view) : 0.0;
         float share = mine * mine / (mine * mine + other * other);
         float lit = a.farthest > 0.0 ? float(free[first + far_places[i]]) : 0.0;
-        arrives += lit * saturate(dot(k.normal, a.way)) * brightness(far_light(far_lights[i], h.place));
+        float far_b = brightness(far_light(far_lights[i], h.place));
+        arrives += lit * saturate(dot(k.normal, a.way)) * far_b;
+        if (i == 0) rim_arrives += lit * far_b * lerp(0.55, 1.0, saturate(dot(h.normal, a.way)));
         float3 colour = far_light(far_lights[i], h.place), line = drawn(far_lights[i], k, view, a.way, colour, colour);
         float3 all = leaves(h, s, k, view, lit, a.way, i, colour);
 #if !FILM_LIGHT
@@ -341,7 +344,12 @@ void main(uint3 id : SV_DispatchThreadID)
         float weight;
         uint which = spot_of(spots, even_here(pixel, PAIR_FATE).y, weight);
         float lit = a.farthest > 0.0 ? float(free[first + frame.place_spot]) : 0.0;
-        if (which != NONE) arrives += lit * saturate(dot(k.normal, a.way)) * weight * brightness(spot_light(spots[which], h.place));
+        if (which != NONE)
+        {
+            float spot_b = weight * brightness(spot_light(spots[which], h.place));
+            arrives += lit * saturate(dot(k.normal, a.way)) * spot_b;
+            rim_arrives += lit * spot_b * lerp(0.55, 1.0, saturate(dot(h.normal, a.way)));
+        }
         if (which != NONE && (FILM_LIGHT || lit > 0.0))
         {
             float3 colour = spot_light(spots[which], h.place) * weight;
@@ -369,7 +377,9 @@ void main(uint3 id : SV_DispatchThreadID)
         Ray a = asked[first + frame.place_lamp];
         float lit = float(free[first + frame.place_lamp]);
         float3 colour = l.power * (picks[at].weight / l.area);
-        arrives += lit * saturate(dot(k.normal, a.way)) * brightness(colour);
+        float lamp_b = brightness(colour);
+        arrives += lit * saturate(dot(k.normal, a.way)) * lamp_b;
+        rim_arrives += lit * lamp_b * lerp(0.55, 1.0, saturate(dot(h.normal, a.way)));
         float3 all = leaves(h, s, k, view, lit, a.way, l.index, colour);
 #if !FILM_LIGHT
         if (any(l.across != 0.0) && lit > 0.0)
@@ -395,6 +405,12 @@ void main(uint3 id : SV_DispatchThreadID)
         }
 #endif
         sum += path.carry * max(all, 0.0);
+    }
+    if (frame.bounce == 0 && st.rim.screen_width > 0.0 && st.rim.strength > 0.0 && st.rim.screen_light > 0.0)
+    {
+        float rim_scale = screenRimScale(st.rim, rim_arrives, screenRimRef(st, spots, lamps));
+        if (rim_scale > 0.0)
+            sum += path.carry * screenRim(st.rim, h, pixel, hits, s.is_lamp) * rim_scale;
     }
     shine_on(at, no_dot(sum, st.sampling.dots));
     if (frame.bounce == 0) share[at] = saturate(arrives / frame.strongest);
