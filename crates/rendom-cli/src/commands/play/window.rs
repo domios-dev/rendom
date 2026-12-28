@@ -1,6 +1,7 @@
 use super::camera::{self, Motion};
 use super::control::ObjectEditRequest;
 use super::gizmo::{Drag as GizmoDrag, Event as GizmoEvent, Gizmo, Handle, Mode};
+use super::jobs_ui::{JobsPopover, JobsUiAction, WorkBar};
 use super::path::{CameraPath, KeyPart, ObjectPath, focal_mm, vfov_from_mm};
 use super::range::Range;
 use super::timeline::{
@@ -57,6 +58,9 @@ pub(super) struct Input {
     last_layout: Option<Layout>,
     pub menu: Option<Menu>,
     pub menu_scroll: i32,
+    pub jobs_scroll: i32,
+    jobs_pressed: bool,
+    jobs_frozen_order: Option<Vec<String>>,
     pub help: bool,
     pub details: bool,
     pub hovered: Option<Choice>,
@@ -140,6 +144,7 @@ pub(super) struct Change {
     pub edit: Option<super::edit::Action>,
     pub object_edit: Option<ObjectEditRequest>,
     pub superseded: Option<SupersededAction>,
+    pub jobs_action: Option<JobsUiAction>,
     pub track_action: Option<TrackAction>,
     pub gizmo: Option<GizmoEvent>,
     pub lens_edit: Option<LensEvent>,
@@ -190,6 +195,9 @@ impl Input {
             last_layout: None,
             menu: None,
             menu_scroll: 0,
+            jobs_scroll: 0,
+            jobs_pressed: false,
+            jobs_frozen_order: None,
             help: false,
             details: false,
             hovered: None,
@@ -401,6 +409,14 @@ impl Input {
             || self.menu == Some(Menu::KeyMore)
     }
 
+    pub fn jobs_pressed(&self) -> bool {
+        self.jobs_pressed
+    }
+
+    pub fn jobs_frozen_order(&self) -> Option<&[String]> {
+        self.jobs_frozen_order.as_deref()
+    }
+
     pub fn layout(&self) -> Option<Layout> {
         self.last_layout
     }
@@ -459,6 +475,8 @@ impl Input {
         key_inspector: Option<KeyInspector>,
         dirty_bar: Option<DirtyBar>,
         superseded_bar: Option<SupersededBar>,
+        work_bar: Option<WorkBar>,
+        jobs_popover: Option<&JobsPopover>,
         selected_key_vfov: Option<f32>,
         row_metrics: RowMetrics,
         time: &FilmTime,
@@ -481,6 +499,7 @@ impl Input {
             edit: None,
             object_edit: None,
             superseded: None,
+            jobs_action: None,
             track_action: None,
             gizmo: None,
             lens_edit: None,
@@ -545,6 +564,9 @@ impl Input {
                 self.track_snap_x = None;
                 self.track_drag_status = None;
                 native::capture(window, false);
+                change.redraw = true;
+            } else if jobs_popover.is_some() {
+                change.jobs_action = Some(JobsUiAction::ClosePopover);
                 change.redraw = true;
             } else if self.inspector_expanded {
                 self.inspector_expanded = false;
@@ -807,6 +829,19 @@ impl Input {
         let middle = window.get_mouse_down(MouseButton::Middle) && window.is_active();
         // minifb's Win32 backend reports one wheel notch (120 units) as 12.0.
         let scroll = window.get_scroll_wheel().map_or(0.0, |(_, y)| y / 12.0);
+        if scroll != 0.0
+            && let Some((x, y)) = mouse
+            && let Some(pop) = jobs_popover
+            && pop.contains(x, y)
+        {
+            let step = (32.0 * scale).round() as i32;
+            let next = (self.jobs_scroll - (scroll * step as f32).round() as i32)
+                .clamp(0, pop.max_scroll);
+            if next != self.jobs_scroll {
+                self.jobs_scroll = next;
+                change.redraw = true;
+            }
+        }
         if scroll != 0.0
             && let Some(((x, y), layout)) = mouse.zip(layout)
             && let Some(menu) = self.menu
@@ -1394,6 +1429,26 @@ impl Input {
                             change.edit = Some(action);
                         }
                     }
+                    None if jobs_popover.is_some_and(|pop| pop.contains(x, y)) => {
+                        let pop = jobs_popover.expect("jobs popover");
+                        self.jobs_pressed = true;
+                        self.jobs_frozen_order = Some(pop.stable_ids());
+                        if let Some(action) = pop.hit(x, y) {
+                            change.jobs_action = Some(action);
+                        }
+                        change.redraw = true;
+                    }
+                    None if work_bar.is_some_and(|bar| bar.contains(x, y)) => {
+                        self.jobs_pressed = true;
+                        if let Some(action) = work_bar.and_then(|bar| bar.hit(x, y)) {
+                            change.jobs_action = Some(action);
+                        }
+                        change.redraw = true;
+                    }
+                    None if jobs_popover.is_some() => {
+                        change.jobs_action = Some(JobsUiAction::ClosePopover);
+                        change.redraw = true;
+                    }
                     None if superseded_bar.is_some_and(|panel| panel.contains(x, y)) => {
                         self.inspector_expanded = false;
                         if let Some(action) = superseded_bar.and_then(|panel| panel.hit(x, y)) {
@@ -1576,6 +1631,11 @@ impl Input {
             self.dragging = false;
             self.loop_edge = None;
             self.panning = false;
+            if self.jobs_pressed {
+                self.jobs_pressed = false;
+                self.jobs_frozen_order = None;
+                change.redraw = true;
+            }
             self.repeat_at = None;
             self.pressed = None;
             self.track_pressed = false;
