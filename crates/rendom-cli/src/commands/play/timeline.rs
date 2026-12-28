@@ -334,7 +334,7 @@ pub(super) enum KeyInspectorAction {
     Edit(super::edit::Action),
 }
 
-/// Physical rectangles for the selected camera key inspector (210px Iris card).
+/// Physical rectangles for the selected camera key inspector (210 px card).
 #[derive(Clone, Copy)]
 pub(super) struct KeyInspector {
     pub bounds: [i32; 4],
@@ -1057,7 +1057,7 @@ fn paint_ellipsis(canvas: &mut Canvas, cx: i32, cy: i32, scale: f32, colour: [u8
     }
 }
 
-/// Renders Iris's 16x16 `path.svg` glyph (cubic S-curve with two 1.5px endpoint rings).
+/// Renders the 16x16 `path.svg` glyph (cubic S-curve with two 1.5px endpoint rings).
 fn paint_path_icon(canvas: &mut Canvas, cx: i32, cy: i32, scale: f32, colour: [u8; 3]) {
     let s = scale;
     let ox = cx as f32 - 8.0 * s;
@@ -2565,7 +2565,7 @@ impl Timeline {
                     .finish(3, at, canvas, px(PANEL_RADIUS), view.opacity)?,
             );
 
-            // Top-right Path toggle button (reserved 74x34 Iris slot).
+            // Top-right Path toggle button (reserved 74x34 slot).
             let path_w = px(PATH_SLOT_WIDTH);
             let mut pcanvas = panel(
                 path_w,

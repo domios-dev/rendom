@@ -286,7 +286,7 @@ impl CameraPath {
             let is_sel = selected == Some(key.index);
             let is_hov = hovered == Some(key.index);
             if is_sel {
-                // Iris spec: 6 px radius, 2 px orange edge, warm fill (diamond when key is a corner).
+                // Design: 6 px radius, 2 px orange edge, warm fill (diamond when key is a corner).
                 if key.corner {
                     diamond_ring(
                         canvas,
@@ -317,7 +317,7 @@ impl CameraPath {
                 }
                 font.draw(canvas, lx, ly, &text, size, MAIN_TEXT);
             } else {
-                // Iris spec: 4 px radius circle (5 px when hovered); diamond when corner.
+                // Design: 4 px radius circle (5 px when hovered); diamond when corner.
                 let r = if is_hov { 5.0 } else { 4.0 } * self.scale;
                 if key.corner {
                     diamond_ring(
