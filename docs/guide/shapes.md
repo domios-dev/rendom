@@ -2,6 +2,8 @@
 
 Build a shape by name (`round_tower`, `rock`, `arch`, `column`, `dome`), then bake solid forms to 3D models with `rendom bake form`.
 
+Every hard edge needs a bevel in the form, as a strip on the mesh, or in the normal map. Razor edges catch no light and look like plastic.
+
 ## Example
 
 ```sh gpu

@@ -1581,7 +1581,7 @@ mod tests {
             parts: vec![Part { node: "m".into(), material: 0, first: 0, count: 1, cut: false }],
             materials: vec![Material {
                 name: "m".into(), colour: [1.0; 4], rough: 1.0, metal: 0.0, glow: [0.0; 3],
-                colour_picture: None, rough_picture: None, glow_picture: None, cut: None,
+                colour_picture: None, rough_picture: None, glow_picture: None, normal_picture: None, occlusion_picture: None, cut: None,
             }],
             pictures: Vec::new(),
             bounds: [[0.0; 3], [1.0, 1.0, 1.0]],

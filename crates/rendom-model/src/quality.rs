@@ -1,0 +1,145 @@
+use crate::check::topology;
+use crate::view::{View, raster_view};
+use crate::{png, save};
+use rendom_core::Error;
+use rendom_core::math::{Vec3, cross, dot, sub};
+use rendom_mesh::Mesh;
+use serde::Serialize;
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+
+#[derive(Debug, Default, Serialize)]
+pub struct TriangleQuality {
+    pub stars: usize,
+    pub flat_stars: usize,
+    pub sliver_fans: usize,
+    pub smallest_angle_degrees: f32,
+    pub triangles_at_least_15_degrees_pct: f32,
+}
+
+fn key(p: Vec3) -> [u32; 3] {
+    p.map(|x| if x == 0.0 { 0 } else { x.to_bits() })
+}
+
+#[derive(Default)]
+struct Vertex {
+    degree: usize,
+    boundary: bool,
+    slender: usize,
+    normal: Option<Vec3>,
+    flat: bool,
+}
+
+fn audit(mesh: &Mesh) -> (TriangleQuality, HashSet<[u32; 3]>, Vec<f32>) {
+    let mut vertices = BTreeMap::<[u32; 3], Vertex>::new();
+    for edge in topology(mesh).values() {
+        for p in edge.endpoints {
+            let at = vertices.entry(key(p)).or_insert_with(|| Vertex {
+                flat: true,
+                ..Vertex::default()
+            });
+            at.degree += 1;
+            at.boundary |= edge.faces.len() != 2;
+        }
+    }
+    let angles: Vec<_> = mesh
+        .triangles
+        .iter()
+        .map(|t| {
+            let p = t.map(|i| mesh.corners[i as usize].place);
+            let flat = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+            let area = dot(flat, flat).sqrt();
+            let normal = if area > 0.0 {
+                flat.map(|v| v / area)
+            } else {
+                [0.0; 3]
+            };
+            let mut least = 180.0_f32;
+            for i in 0..3 {
+                let angle = area
+                    .atan2(dot(sub(p[(i + 1) % 3], p[i]), sub(p[(i + 2) % 3], p[i])))
+                    .to_degrees();
+                least = least.min(angle);
+                let spoke = vertices
+                    .get_mut(&key(p[i]))
+                    .expect("triangle vertices have edges");
+                spoke.slender += usize::from(angle < 15.0);
+                let first = *spoke.normal.get_or_insert(normal);
+                spoke.flat &= dot(first, normal) >= 0.98480775;
+            }
+            least
+        })
+        .collect();
+    let mut result = TriangleQuality {
+        smallest_angle_degrees: angles.iter().copied().reduce(f32::min).unwrap_or_default(),
+        triangles_at_least_15_degrees_pct: 100.0
+            * angles.iter().filter(|&&a| a >= 15.0).count() as f32
+            / angles.len().max(1) as f32,
+        ..TriangleQuality::default()
+    };
+    let mut marks = HashSet::new();
+    for (&key, at) in &vertices {
+        if at.boundary {
+            continue;
+        }
+        let star = at.degree > 8;
+        let fan = at.slender >= 3;
+        result.stars += usize::from(star);
+        result.flat_stars += usize::from(star && at.flat);
+        result.sliver_fans += usize::from(fan);
+        if star || fan {
+            marks.insert(key);
+        }
+    }
+    (result, marks, angles)
+}
+
+pub fn triangle_quality(mesh: &Mesh, picture: Option<&Path>) -> Result<TriangleQuality, Error> {
+    let (result, marks, angles) = audit(mesh);
+    if let Some(path) = picture {
+        let size = 384;
+        let axes = [
+            [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, -1.0, 0.0]],
+            [
+                [0.8660254, 0.5, 0.0],
+                [0.12940952, -0.22414386, -0.9659258],
+                [0.4829629, -0.8365163, 0.25881904],
+            ],
+            [[0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]],
+        ];
+        let views = axes.map(|axis| View::new(mesh, axis, size));
+        let images = views.map(|v| raster_view(mesh, v));
+        let mut pixels = Vec::with_capacity((size * size * 12) as usize);
+        for y in 0..size {
+            for (image, view) in images.iter().zip(views) {
+                for x in 0..size {
+                    let sample = image[(y * size + x) as usize];
+                    let colour = if sample.face == u32::MAX {
+                        [25, 31, 37, 255]
+                    } else {
+                        let t =
+                            mesh.triangles[sample.face as usize].map(|i| mesh.corners[i as usize]);
+                        let at = t.map(|p| view.project(p.place));
+                        let mark = (0..3).any(|i| {
+                            marks.contains(&key(t[i].place))
+                                && (at[i][0] - x as f32).hypot(at[i][1] - y as f32) <= 2.4
+                        });
+                        if mark {
+                            [255, 214, 99, 255]
+                        } else if angles[sample.face as usize] < 15.0 {
+                            [199, 83, 74, 255]
+                        } else {
+                            let n =
+                                std::array::from_fn(|i| dot(t.map(|p| p.normal[i]), sample.bary));
+                            let v = (120.0 + 62.0 * dot(n, view.axes[2]).max(0.0)) as u8;
+                            [v, v.saturating_add(12), v.saturating_add(22), 255]
+                        }
+                    };
+                    pixels.extend(colour);
+                }
+            }
+        }
+        save(path, &png([3 * size, size], &pixels)?)?;
+    }
+    Ok(result)
+}
