@@ -175,6 +175,7 @@ mod tests {
             moments: Vec::new(),
             patterns: Vec::new(),
             skeleton: None,
+            foliage: None,
             ignored: Vec::new(),
         };
         let mut hierarchy = build_meshlets(&mesh);

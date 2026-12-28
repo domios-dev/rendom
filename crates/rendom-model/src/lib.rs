@@ -6,6 +6,7 @@ pub mod body;
 mod check;
 mod deviation;
 mod even;
+pub mod foliage;
 mod formula;
 pub mod front_door;
 mod from_views;
@@ -52,6 +53,10 @@ pub use check::{
 };
 pub use deviation::{ErrorPicture, ErrorRegion, error_picture};
 pub use even::{Even, EvenOptions, Project, even};
+pub use foliage::{
+    FoliageOptions, FoliageReport, build_foliage, effective_surface_area,
+    measure_orthographic_coverage_mesh, measure_orthographic_coverage_voxels, oct_to_dir,
+};
 pub use formula::{Formula, FormulaMaps, VectorSampler, formula_maps, project_formula};
 pub use from_views::{
     BodyJoint, BodySpec, BodyVolume, CleanHeavyReport, FromViewsMethod, FromViewsOptions,

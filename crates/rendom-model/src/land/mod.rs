@@ -10,6 +10,7 @@ pub mod erosion;
 pub mod height;
 pub mod maps;
 pub mod mesh;
+pub mod ridges;
 pub mod scatter;
 pub mod spec;
 
@@ -23,8 +24,8 @@ pub use mesh::{MeshBuild, TerrainIntegrity, build_terrain_mesh, verify_terrain_i
 pub use scatter::{ScatterOutput, generate_scatter};
 pub use spec::{
     BaseForm, BlendMode, DuneStyle, FocusZone, LAND_SCHEMA, LandSpec, LayerSpec, LodConfig,
-    MaterialPreset, MaterialSpec, NoiseMode, ResolvedMaterial, RingConfig, ScatterSpec,
-    read_land_spec,
+    MaterialPreset, MaterialSpec, NoiseMode, ResolvedMaterial, RidgeCrest, RidgeRiver, RingConfig,
+    ScatterSpec, read_land_spec,
 };
 
 use rendom_core::Error;
@@ -195,6 +196,7 @@ pub fn build_land_with_hooks(
         moments: Vec::new(),
         patterns: Vec::new(),
         skeleton: None,
+        foliage: None,
         ignored: Vec::new(),
     };
 

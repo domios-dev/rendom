@@ -67,6 +67,7 @@ fn make_grid_mesh(nx: usize, ny: usize, width: f32, depth: f32, bump: f32) -> Me
         moments: Vec::new(),
         patterns: Vec::new(),
         skeleton: None,
+        foliage: None,
         ignored: Vec::new(),
     }
 }
@@ -184,6 +185,7 @@ fn make_chamfered_stone_mesh(subdiv: usize, size: f32, chamfer: f32) -> Mesh {
         moments: Vec::new(),
         patterns: Vec::new(),
         skeleton: None,
+        foliage: None,
         ignored: Vec::new(),
     }
 }
@@ -240,6 +242,7 @@ fn make_sphere_mesh(lat: usize, lon: usize, radius: f32, center: Vec3) -> Mesh {
         moments: Vec::new(),
         patterns: Vec::new(),
         skeleton: None,
+        foliage: None,
         ignored: Vec::new(),
     }
 }
@@ -421,6 +424,7 @@ fn multi_part_boundaries_and_material_isolation_are_preserved() {
         moments: Vec::new(),
         patterns: Vec::new(),
         skeleton: None,
+        foliage: None,
         ignored: Vec::new(),
     };
 

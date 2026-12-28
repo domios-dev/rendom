@@ -303,6 +303,7 @@ fn parts<'a>(
         picture,
         picture_values,
         picture_spared,
+        picture_strokes: _,
         operators,
         shapes: _, // what they give stands at the objects that name them, their files among the shaders
     } = film;
@@ -357,10 +358,11 @@ fn parts<'a>(
             .into_iter()
             .any(|node| operators.iter().any(|o| o.name == node.operator))
     };
-    // Puff positions can depend on the complete wind since their birth.
+    // Puff positions, swaying copies, and wind-mapped foliage meshes depend on the scene wind field.
     let wind = scene.wind.as_ref().filter(|_| rendom_look::inherits_fog_wind(scene) || tables.iter().any(|(object, table)| {
-        matches!(&object.build, Build::Points { .. })
-            && table.as_ref().is_some_and(|(table, graph)| table.rows() > 0 && inherits_air(table, graph))
+        matches!(&object.build, Build::Mesh { .. })
+            || (matches!(&object.build, Build::Points { .. })
+                && table.as_ref().is_some_and(|(table, graph)| table.rows() > 0 && inherits_air(table, graph)))
             || matches!(&object.build, Build::Copies { .. })
                 && table.as_ref().is_some_and(|(table, graph)| table.rows() > 0
                     && graph.nodes.iter().any(rendom_motion::card_air::inherits))

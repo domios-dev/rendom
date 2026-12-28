@@ -591,6 +591,7 @@ impl BodyField {
             moments: Vec::new(),
             patterns: Vec::new(),
             skeleton: None,
+            foliage: None,
             ignored: Vec::new(),
         })
     }

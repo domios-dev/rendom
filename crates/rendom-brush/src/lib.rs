@@ -5,6 +5,7 @@
 pub mod brush;
 pub mod canvas;
 pub mod colour;
+pub mod foliage;
 pub mod follow;
 pub mod hand;
 pub mod history;
@@ -23,6 +24,11 @@ pub use brush::{
 };
 pub use canvas::{BlendMode, Composite, PaintCanvas, PaintLayer, write_before_after_png};
 pub use colour::{NamedColour, PALETTE, PigmentOptical, linear3_to_srgb, lookup_named, parse_colour, srgb3_to_linear};
+pub use foliage::{
+    FoliageKind, FoliageSheetManifest, PaintedTextureSet, SheetEntry, composite_over_bg,
+    finalize_painted_textures, generate_painted_foliage_sheets, pack_sheet_grid, paint_bark_strip,
+    paint_far_tree, paint_larch_bough, paint_pine_pad, paint_spruce_bough,
+};
 pub use history::{DOC_SCHEMA, LayerMeta, PaintDocument, StrokeOp, StrokeRecord, WashChargeSpec, resolve_doc_colour};
 pub use model_paint::{
     MODEL_PAINT_SCHEMA, ModelPaintDoc, ModelStrokeRecord, ModelSurface, PLACE_WORDS, RECIPES,

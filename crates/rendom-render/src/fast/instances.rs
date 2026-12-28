@@ -147,7 +147,7 @@ pub(crate) struct MeshBatchInfo {
 
 /// Prebuilt GPU buffers before shader kernels are attached.
 pub(crate) struct BuiltInstances {
-    skip_objects: Vec<bool>,
+    owned_rows: Vec<(u32, u32)>,
     parents: Buffer,
     cells: Buffer,
     cell_meta: Buffer,
@@ -194,6 +194,7 @@ impl BuiltInstances {
         film: Film,
         world: &World,
         geometry: &Geometry,
+        already_owned_rows: &[(u32, u32)],
     ) -> Result<Option<Self>, Error> {
         if std::env::var_os("RENDOM_FAST_CULL").is_some_and(|v| v == "0") {
             return Ok(None);
@@ -203,7 +204,7 @@ impl BuiltInstances {
         };
         let scene = film.scene;
         let has_wind = scene.wind.is_some();
-        let mut skip_objects = vec![false; world.groups.len()];
+        let mut owned_rows: Vec<(u32, u32)> = Vec::new();
 
         // Collect all static, camera-visible copy instances grouped into mesh batches + 1 box batch.
         struct RawInst {
@@ -231,12 +232,20 @@ impl BuiltInstances {
         let mut box_batch_idx: Option<u32> = None;
         let mut raw_instances: Vec<RawInst> = Vec::new();
 
-        for (gi, group) in world.groups.iter().enumerate() {
+        for group in &world.groups {
             if !group.copies || group.hanging.is_some() || group.keyed || group.stored.is_some() {
                 continue;
             }
             let rows = group.table.rows();
             if rows == 0 {
+                continue;
+            }
+            let g_start = group.first;
+            let g_end = group.first + rows as u32;
+            if already_owned_rows
+                .iter()
+                .any(|&(s, e)| g_start < e && g_end > s)
+            {
                 continue;
             }
             if group.changes_after(Tick(0)) {
@@ -357,7 +366,7 @@ impl BuiltInstances {
             }
 
             if group_handled {
-                skip_objects[gi] = true;
+                owned_rows.push((g_start, g_end));
             } else {
                 // Roll back if any row wasn't a valid copy (defensive).
                 for removed in raw_instances.drain(start_raw_len..) {
@@ -577,7 +586,7 @@ impl BuiltInstances {
         let batch_count = gpu_batches.len() as u32;
 
         Ok(Some(Self {
-            skip_objects,
+            owned_rows,
             parents: gpu.upload("copy parent clusters", &parents).map_err(of_card)?,
             cells: gpu.upload("copy 48m cells", &cells).map_err(of_card)?,
             cell_meta: gpu.upload("copy cell meta", &cell_meta).map_err(of_card)?,
@@ -622,9 +631,9 @@ impl BuiltInstances {
 }
 
 impl FastInstances {
-    /// Object indices already handled by GPU culling (skipped by `Now::raster_data_skip`).
-    pub(crate) fn skip_objects(&self) -> &[bool] {
-        &self.data.skip_objects
+    /// Contiguous row ranges `(first, end)` owned by GPU culling (skipped by `Now::raster_data_skip`).
+    pub(crate) fn owned_rows(&self) -> &[(u32, u32)] {
+        &self.data.owned_rows
     }
 
     /// Instanced mesh batch descriptors (including `model_idx` for per-species wind/voxel hooks).

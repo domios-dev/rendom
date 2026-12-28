@@ -12,8 +12,9 @@ use rendom_core::math::Vec3;
 use rendom_core::attribute::Kind;
 use rendom_core::{Digest, Error, Failure, Knob, Name, PieceRest, Tick};
 use rendom_geometry::{
-    Compile, Copies, Counts, Field, Form, FormKind, HIT_BYTES, Layer, Letters, Model, Now, Numbers, Pieces as Stones, Plane,
-    Seen, Shapes, World as There, stone_of,
+    Compile, Copies, Counts, Field, FoliageWindFrame, FoliageWindSource, FoliageWindState, Form,
+    FormKind, HIT_BYTES, Layer, Letters, Model, Now, Numbers, Pieces as Stones, Plane, Seen,
+    Shapes, World as There, stone_of,
 };
 use rendom_gpu::{Buffer, Kernel};
 use rendom_graph::{BufferId, Finished, Graph as Passes};
@@ -453,6 +454,12 @@ pub struct Geometry {
     skinned: Vec<SkinnedActor>,
     /// Pre-validated two-rig contact links (holding hands) resolved to indices in `skinned`.
     links: Vec<ActorLink>,
+    /// Resolved scene wind field for GPU foliage deformation when any standalone mesh carries a wind map.
+    foliage_wind: Option<rendom_motion::wind::Field>,
+    /// Group indices of standalone foliage actors (never cached in the static `landed` TLAS).
+    foliage_groups: Vec<usize>,
+    /// Loaded meshes by digest (shared Arcs for zero-copy reuse by `FastFoliage`).
+    loaded_meshes: BTreeMap<Digest, Arc<Mesh>>,
     cloth_history: Histories,
     cloth_meshes: BTreeMap<Digest, Arc<Mesh>>,
     hanging_lights: BTreeMap<Name, Vec3>,
@@ -1135,6 +1142,7 @@ impl Geometry {
             })
             .collect();
         let mut skinned = Vec::new();
+        let mut foliage_groups = Vec::new();
         for (group_index, (((rest, group), of), form)) in
             rest.iter().copied().zip(&world.groups).zip(&of).zip(forms).enumerate()
         {
@@ -1211,39 +1219,44 @@ impl Geometry {
                             size: object.body(),
                         },
                     });
-                } else if hang.is_some() {
-                    return Err(Error::new(
-                        Failure::Refused, "hang.no_skeleton",
-                        format!("object {:?} defines a hanging prop but its mesh has no skeleton", object.name),
-                        "use build.hang on a skinned mesh",
-                    ));
-                } else if !cloth.is_empty() {
-                    return Err(Error::new(
-                        Failure::Refused, "cloth.no_skeleton",
-                        format!("object {:?} defines cloth chains but its mesh has no skeleton", object.name),
-                        "use cloth chains on a skinned mesh",
-                    ));
-                } else if !ik_targets.is_empty() {
-                    return Err(Error::new(
-                        Failure::Refused,
-                        "ik.no_skeleton",
-                        format!(
-                            "object \"{}\" defines {} IK constraint(s), but its mesh has no skeleton",
-                            object.name,
-                            ik_targets.len()
-                        ),
-                        "attach IK constraints only to a rigged .glb/.gltf mesh with a skin",
-                    ));
-                } else if retarget_spec.is_some() {
-                    return Err(Error::new(
-                        Failure::Refused,
-                        "retarget.no_skeleton",
-                        format!(
-                            "object \"{}\" defines live retargeting, but its mesh has no skeleton",
-                            object.name
-                        ),
-                        "attach retarget only to a rigged .glb/.gltf mesh with a skin",
-                    ));
+                } else {
+                    if m_arc.foliage.is_some() && parent.is_none() {
+                        foliage_groups.push(group_index);
+                    }
+                    if hang.is_some() {
+                        return Err(Error::new(
+                            Failure::Refused, "hang.no_skeleton",
+                            format!("object {:?} defines a hanging prop but its mesh has no skeleton", object.name),
+                            "use build.hang on a skinned mesh",
+                        ));
+                    } else if !cloth.is_empty() {
+                        return Err(Error::new(
+                            Failure::Refused, "cloth.no_skeleton",
+                            format!("object {:?} defines cloth chains but its mesh has no skeleton", object.name),
+                            "use cloth chains on a skinned mesh",
+                        ));
+                    } else if !ik_targets.is_empty() {
+                        return Err(Error::new(
+                            Failure::Refused,
+                            "ik.no_skeleton",
+                            format!(
+                                "object \"{}\" defines {} IK constraint(s), but its mesh has no skeleton",
+                                object.name,
+                                ik_targets.len()
+                            ),
+                            "attach IK constraints only to a rigged .glb/.gltf mesh with a skin",
+                        ));
+                    } else if retarget_spec.is_some() {
+                        return Err(Error::new(
+                            Failure::Refused,
+                            "retarget.no_skeleton",
+                            format!(
+                                "object \"{}\" defines live retargeting, but its mesh has no skeleton",
+                                object.name
+                            ),
+                            "attach retarget only to a rigged .glb/.gltf mesh with a skin",
+                        ));
+                    }
                 }
             }
             pieces.push(Stones {
@@ -1414,11 +1427,19 @@ impl Geometry {
                 weight: link.weight,
             });
         }
+        let foliage_wind = if own.has_foliage_meshes() {
+            rendom_scene::wind_field(scene, &film.time.strikes)?
+        } else {
+            None
+        };
         Ok(Self {
             own,
             groups: world.groups.clone(),
             skinned,
             links,
+            foliage_wind,
+            foliage_groups,
+            loaded_meshes: meshes,
             cloth_history: cache.as_ref().map(|c| Arc::clone(&c.cloth)).unwrap_or_default(),
             cloth_meshes,
             hanging_lights: BTreeMap::new(),
@@ -1442,6 +1463,11 @@ impl Geometry {
     /// What the looks have to know of the colours of meshes.
     pub fn mesh_skins(&self) -> MeshSkins {
         self.colours.clone()
+    }
+
+    /// Loaded meshes keyed by SHA-256 digest (shared `Arc` handles, zero extra copies).
+    pub(crate) fn loaded_meshes(&self) -> &BTreeMap<Digest, Arc<Mesh>> {
+        &self.loaded_meshes
     }
 
     /// What the looks have to know of copies, if the film has any.
@@ -1481,17 +1507,22 @@ impl Geometry {
     }
 
     /// Zero-copy GPU buffers and draw list for hardware visibility rasterization of the current frame.
+    /// Skips allocating the unused `unlit` TLAS in `Way::Fast` when no water reflections trace it.
+    pub fn set_skip_unlit(&mut self, skip: bool) {
+        self.own.set_skip_unlit(skip);
+    }
+
     pub fn raster_data(&self, passes: &mut Passes) -> rendom_geometry::RasterData {
         self.now().raster_data(passes)
     }
 
-    /// Like [`Geometry::raster_data`], skipping objects handled by GPU-resident instanced cell culling.
+    /// Like [`Geometry::raster_data`], skipping row ranges owned by GPU-resident instanced passes.
     pub fn raster_data_skip(
         &self,
         passes: &mut Passes,
-        skip_objects: &[bool],
+        skip_ranges: &[(u32, u32)],
     ) -> rendom_geometry::RasterData {
-        self.now().raster_data_skip(passes, skip_objects)
+        self.now().raster_data_skip(passes, skip_ranges)
     }
 
     /// Static per-row copy transform info (`first == u32::MAX` when not a copy).
@@ -1570,11 +1601,23 @@ impl parts::Geometry for Geometry {
     ) -> Result<(), Error> {
         let groups = self.groups.iter().enumerate();
         let landed = groups.map(|(gi, group)| {
+            let is_skinned = self.skinned.iter().any(|actor| actor.group_index == Some(gi))
+                || self.foliage_groups.contains(&gi);
+            if group.changes_after(open) || is_skinned {
+                return Ok(0);
+            }
+            // Fast path for static copy/piece tables (e.g. 50k trees + 1M grass with no motion graph):
+            // avoids rebuilding `Motion` across 1M+ rows on CPU every frame.
+            if group.graph.nodes.is_empty()
+                && group.table.column("birth").is_none()
+                && group.table.column("arrive").is_none()
+            {
+                return Ok(group.table.rows());
+            }
             let motion = Motion::new(&group.table, &group.graph, &film.time.strikes)?;
             let until = |tick: Tick| group.still.map_or(tick, |still| tick.min(still));
-            let is_skinned = self.skinned.iter().any(|actor| actor.group_index == Some(gi));
             // what lies in the structure of the landed is built once, so it keeps its form from then on
-            Ok(if group.changes_after(open) || is_skinned { 0 } else { motion.landed(until(open), until(close)) })
+            Ok(motion.landed(until(open), until(close)))
         });
         let landed = landed.collect::<Result<Vec<_>, Error>>()?;
         self.now = Some(self.own.frame(passes, &landed).map_err(of_card)?);
@@ -1757,6 +1800,74 @@ impl parts::Geometry for Geometry {
                 all_bones.extend(sample.bones);
             }
             now.skin_bones(passes, &all_bones).map_err(of_card)?;
+        }
+        if self.own.has_foliage_meshes() {
+            let t_sec = moment.tick as f32 / 48_000.0;
+            let mut obstacles = Vec::new();
+            // Any skinned actor or moving character/keyed solid brushes through grass, ferns, and low twigs.
+            for actor in &self.skinned {
+                if let Some(space) = moment.state.object(&actor.name).and_then(|o| o.space().ok()) {
+                    let r = 0.5 * space.size[0].max(space.size[1]).clamp(0.25, 2.0);
+                    obstacles.push(rendom_mesh::BrushObstacle {
+                        center_radius: [space.middle[0], space.middle[1], space.middle[2] - 0.35 * space.size[2], r],
+                        velocity_strength: [0.0, 0.0, 0.0, 1.0],
+                    });
+                }
+            }
+            for obj in &moment.film.scene.objects {
+                if obj.hidden || obj.keys.is_empty() {
+                    continue;
+                }
+                if self.skinned.iter().any(|a| a.name == obj.name.as_str()) {
+                    continue;
+                }
+                if let Some(space) = moment.state.object(obj.name.as_str()).and_then(|o| o.space().ok()) {
+                    let r = 0.5 * space.size[0].max(space.size[1]).clamp(0.2, 2.5);
+                    obstacles.push(rendom_mesh::BrushObstacle {
+                        center_radius: [space.middle[0], space.middle[1], space.middle[2], r],
+                        velocity_strength: [0.0, 0.0, 0.0, 1.0],
+                    });
+                }
+            }
+            let frame = if let Some(field) = &self.foliage_wind {
+                let (mean, travel, scalar_speed, gust_strength, _) = field.clock_packet(t_sec);
+                let s = &field.settings;
+                let sources: Vec<FoliageWindSource> = field
+                    .source_samples(t_sec)
+                    .map(|src| FoliageWindSource {
+                        position_radius: src.position_radius,
+                        axis_height: src.axis_height,
+                        speeds: src.speeds,
+                    })
+                    .collect();
+                FoliageWindFrame {
+                    state: FoliageWindState {
+                        mean_time: [mean[0], mean[1], mean[2], t_sec],
+                        travel_speed: [travel[0], travel[1], travel[2], scalar_speed],
+                        gust_params: [gust_strength, s.gust_size, s.irregularity, s.turbulence],
+                        height_params: [
+                            s.ground,
+                            s.reference_height,
+                            s.height_exponent,
+                            f32::from_bits(s.seed),
+                        ],
+                        counts: [sources.len() as u32, obstacles.len() as u32, 1, 0],
+                    },
+                    sources,
+                    obstacles,
+                }
+            } else {
+                FoliageWindFrame {
+                    state: FoliageWindState {
+                        mean_time: [0.0, 0.0, 0.0, t_sec],
+                        counts: [0, obstacles.len() as u32, 0, 0],
+                        ..FoliageWindState::default()
+                    },
+                    sources: Vec::new(),
+                    obstacles,
+                }
+            };
+            now.foliage_wind(passes, &frame);
         }
         now.sample(passes, Some(pieces.now), at).map_err(of_card)
     }
@@ -2027,6 +2138,7 @@ mod tests {
                 clips: Vec::new(),
                 skin_mode: Default::default(),
             }),
+            foliage: None,
             ignored: Vec::new(),
         };
         let mut loaded = BTreeMap::new();
