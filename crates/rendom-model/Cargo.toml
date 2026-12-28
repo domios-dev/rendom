@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 rendom-core = { path = "../rendom-core" }
+rendom-form = { path = "../rendom-form" }
 rendom-mesh = { path = "../rendom-mesh" }
 rendom-files = { path = "../rendom-files" }
 bytemuck = "1"

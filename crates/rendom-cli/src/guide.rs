@@ -222,6 +222,13 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/textures.png"),
     },
     Topic {
+        name: "from-pictures",
+        section: "models",
+        summary: "Turnaround views to closed mesh, de-lit maps, high-frequency normals, raking check",
+        markdown: include_str!("../../../docs/guide/from-pictures.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/from-pictures.png"),
+    },
+    Topic {
         name: "rounds",
         section: "models",
         summary: "Compare methods, mix/edit regions or parts, tune, recall, and turn light",
@@ -256,6 +263,13 @@ pub const TOPICS: &[Topic] = &[
         summary: "Move boxes, groups, parts, and stones by command (scene motion)",
         markdown: include_str!("../../../docs/guide/motions.md"),
         picture: include_bytes!("../../../docs/guide/pictures/motions.png"),
+    },
+    Topic {
+        name: "keys",
+        section: "motion",
+        summary: "Animate objects by keyframes, splines, and path strips",
+        markdown: include_str!("../../../docs/guide/keys.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/keys.png"),
     },
     Topic {
         name: "joints",

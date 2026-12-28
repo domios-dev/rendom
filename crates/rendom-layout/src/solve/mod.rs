@@ -362,6 +362,8 @@ pub fn solve(layout: &LayoutScene, strikes: &Strikes) -> Result<SolvedLayout, Er
             look: look_name,
             seen: o.seen,
             casts: o.casts,
+            hidden: o.hidden,
+            keys: o.keys.clone(),
             build: o.build.clone(),
         });
     }

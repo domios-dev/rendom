@@ -333,6 +333,9 @@ impl Spoken {
             if word == BAND {
                 self.words.insert(BANDS_WORD.to_owned());
             }
+            if matches!(word, "film_distance" | "fieldAt" | "film_field") {
+                self.words.insert(word.to_owned());
+            }
             at = end;
         }
     }
@@ -346,6 +349,12 @@ impl Spoken {
         let own = self.words.iter().filter(|word| word.starts_with(kind));
         own.cloned().collect()
     }
+}
+
+/// Whether a surface's source or its local dependencies refer to the shared distance field.
+pub fn surface_reads_distance(file: &Path, folder: &Path) -> bool {
+    let (_, spoken) = Spoken::of(&[file], folder);
+    ["film_distance", "fieldAt", "film_field"].iter().any(|name| spoken.words.contains(*name))
 }
 
 /// Is a place the first thing in the brackets of a call, and is nothing done with it but adding? `filmValue(VALUE_A)` and

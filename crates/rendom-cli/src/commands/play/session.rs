@@ -198,6 +198,39 @@ pub(super) fn tell_position(
         "scale": if input.pixels() { "1:1" } else { "fit" }, "fullscreen": input.fullscreen(),
         "marked": mark, "note": note.map(|note| &note.text),
         "chosen": chosen, "tool": input.gizmo_mode().label().to_ascii_lowercase(),
+        "record": input.auto_key(),
+        "keys": chosen.and_then(|name| {
+            let obj = scene.source.objects.iter().find(|o| o.name.as_str() == name)?;
+            let items: Vec<Value> = obj
+                .keys
+                .iter()
+                .enumerate()
+                .map(|(index, k)| {
+                    let tick = k.at.resolve(&scene.time.strikes).unwrap_or(rendom_core::Tick(0));
+                    let frame = scene.time.rate.tick_to_frame(tick).max(0);
+                    let seconds = tick.0 as f64 / rendom_core::TICKS_PER_SECOND as f64;
+                    json!({
+                        "index": index,
+                        "tick": tick.0,
+                        "frame": frame,
+                        "seconds": (seconds * 1e6).round() / 1e6,
+                        "pos": k.pos.unwrap_or(obj.at),
+                        "yaw": k.yaw.unwrap_or(obj.yaw),
+                        "pitch": k.pitch.unwrap_or(obj.pitch),
+                        "roll": k.roll.unwrap_or(obj.roll),
+                        "scale": k.scale.unwrap_or([1.0, 1.0, 1.0]),
+                        "corner": k.corner,
+                        "ease": super::super::edit::ease_name(k.ease),
+                    })
+                })
+                .collect();
+            Some(json!({
+                "target": "object",
+                "name": name,
+                "selected": input.selected_track_keys(),
+                "items": items,
+            }))
+        }),
         "path": {
             "visible": input.path_visible(),
             "curve": scene
@@ -234,7 +267,17 @@ pub(super) fn tell_position(
                 super::super::path::KeyPart::Target => "target",
             },
         },
-        "edits": {"dirty": history.dirty(), "not_applied": scene.missing_edits},
+        "edits": {
+            "dirty": history.dirty(),
+            "not_applied": scene.missing_edits,
+            "hidden": scene
+                .source
+                .objects
+                .iter()
+                .filter(|o| o.hidden)
+                .map(|o| o.name.as_str())
+                .collect::<Vec<_>>(),
+        },
         "camera": lens.map(|lens| camera::describe(lens, displayed.picture.job.camera.is_some())),
     })
 }

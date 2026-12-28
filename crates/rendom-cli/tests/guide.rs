@@ -264,7 +264,7 @@ fn is_dotted_error_code(s: &str) -> bool {
             | "job"
             | "clip"
     );
-    let known_prefix = known_prefix || matches!(prefix, "part" | "repeat" | "split" | "ik" | "retarget");
+    let known_prefix = known_prefix || matches!(prefix, "part" | "repeat" | "split" | "ik" | "retarget" | "keys");
     known_prefix
         && suffix
             .bytes()
@@ -299,7 +299,7 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
             "scene", "sizes", "places", "parts", "tables", "changing", "together",
             "camera", "time", "clock",
             "making", "rounds", "meshes", "shapes", "letters",
-            "motions", "joints", "wind", "breaking", "simulate", "puffs",
+            "motions", "keys", "joints", "wind", "breaking", "simulate", "puffs",
             "lights", "rim", "sky", "fog", "backlight", "dust",
             "materials", "screens", "finish", "pictures", "shaders",
             "looking", "play", "cache", "sheets",
@@ -1384,6 +1384,13 @@ fn seed_voice_and_history(film: &Path, name: &str) {
  "looks": {"stone": {"kind": "material.slate"}, "tile": {"kind": "material.honey"}, "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "strength": 2.5}}},
  "shots": [{"name": "s1", "from": 0, "to": 2, "camera": {"eye_z": 12, "vfov": 34, "want": {"main": {"height": 40, "x": 50}}}}]}"#;
     std::fs::write(film.join("towers.json"), towers).unwrap();
+    let body = r#"{"name": "cat", "symmetry": "x", "cell_m": 0.014, "ground_z": 0.0, "joints": [
+      {"name": "pelvis", "at": [0, 0.1, 0.2], "radius": 0.05},
+      {"name": "chest", "parent": "pelvis", "at": [0, -0.1, 0.2], "radius": 0.055},
+      {"name": "head", "parent": "chest", "at": [0, -0.2, 0.28], "radius": 0.045},
+      {"name": "front_paw", "parent": "chest", "at": [0.04, -0.1, 0.02], "radius": 0.018, "mirror": true},
+      {"name": "hind_paw", "parent": "pelvis", "at": [0.04, 0.1, 0.02], "radius": 0.02, "mirror": true}]}"#;
+    std::fs::write(film.join("cat.body.json"), body).unwrap();
     let run = |line: &str| {
         let words = split_cmd(line);
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
@@ -1428,6 +1435,36 @@ fn seed_voice_and_history(film: &Path, name: &str) {
         )
         .unwrap();
     }
+    if matches!(name, "model views-in" | "model from-views") {
+        let (w, h) = (320u32, 80u32);
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        for px in rgb.chunks_exact_mut(3) {
+            px.copy_from_slice(&[0, 255, 0]);
+        }
+        for (cx, rx) in [(32.0f32, 13.0f32), (96.0, 20.0), (160.0, 13.0), (224.0, 17.0), (288.0, 13.0)] {
+            for y in 0..h {
+                for x in 0..w {
+                    let dx = (x as f32 - cx) / rx;
+                    let dy = (y as f32 - 40.0) / 22.0;
+                    if dx * dx + dy * dy <= 1.0 {
+                        let i = 3 * (y * w + x) as usize;
+                        rgb[i..i + 3].copy_from_slice(&[150, 120, 95]);
+                    }
+                }
+            }
+        }
+        let img = Image::from_u8(Extent2D::new(w, h).unwrap(), PixelFormat::Rgb8, ColorSpace::Srgb, rgb).unwrap();
+        rendom_output::write_png(&film.join("turnaround.png"), &img, Default::default()).unwrap();
+    }
+    if name == "model from-views" {
+        run("rendom model views-in turnaround.png --out views_in --size 128 --height-m 0.375");
+    }
+    if name == "model clean" {
+        std::fs::copy(film.join("meshes/stone.glb"), film.join("heavy.glb")).unwrap();
+    }
+    if name == "model raking" {
+        std::fs::copy(film.join("meshes/stone.glb"), film.join("painted.glb")).unwrap();
+    }
     if name == "scene cloth" {
         std::fs::create_dir_all(film.join("meshes")).unwrap();
         std::fs::write(film.join("meshes/rig.glb"), minimal_rigged_retarget_glb()).unwrap();
@@ -1464,6 +1501,12 @@ fn seed_voice_and_history(film: &Path, name: &str) {
         let (format, colours) = (rendom_image::PixelFormat::Rgb8, rendom_image::ColorSpace::Srgb);
         let image = rendom_image::Image::from_u8(size, format, colours, vec![90; 9 * 16 * 3]).unwrap();
         rendom_output::write_png(&film.join("still.png"), &image, Default::default()).unwrap();
+    }
+    if matches!(
+        name,
+        "scene motion move" | "scene motion stretch" | "scene motion copy" | "scene motion delete"
+    ) {
+        run(r#"rendom scene motion keys still_box "0s at=0.9,0.6,0.7 ; 1.0s at=1.5,0.6,0.7" --by setup"#);
     }
     if name.starts_with("variant ") {
         run("rendom variant new alt --set still_box.yaw 30");
@@ -1791,6 +1834,19 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
     // `film check`, and `export clip` to verify and encode end-to-end.
     let pipeline_dir = tempfile::tempdir().unwrap();
     seed_start_scene(pipeline_dir.path());
+    let seed_keys = run_rendom(
+        &[
+            "scene",
+            "motion",
+            "keys",
+            "keep",
+            "0s at=0,0,8 ; 1.0s at=2,0,8 yaw=30",
+            "--by",
+            "setup",
+        ],
+        Some(pipeline_dir.path()),
+    );
+    assert_eq!(seed_keys.code, 0, "seed keys for strip failed: {}", seed_keys.stdout);
     let chair_parts_slang = r#"float sdBox(float3 p, float3 b) {
     float3 q = abs(p) - b;
     return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);

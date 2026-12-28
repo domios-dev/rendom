@@ -90,6 +90,8 @@ pub struct Group {
     pub mesh: bool,
     /// Is it a skinned mesh whose triangles deform over time?
     pub skinned: bool,
+    /// Does this object have explicit keyframes over time?
+    pub keyed: bool,
     /// Where its pieces are once they are simulated.
     pub stored: Option<Arc<dyn Stored>>,
     /// From this tick on they stand still, because their fall is not baked and nobody waits for it: in clay only.
@@ -99,7 +101,7 @@ pub struct Group {
 impl Group {
     /// Will its triangles become others after this tick?
     pub fn changes_after(&self, tick: Tick) -> bool {
-        self.hanging.is_some() || self.changes.last().is_some_and(|last| *last > tick)
+        self.hanging.is_some() || self.keyed || self.changes.last().is_some_and(|last| *last > tick)
     }
 }
 
@@ -124,6 +126,9 @@ impl World {
         let mut joined: Vec<PieceRest> = Vec::new();
         let mut groups = Vec::new();
         for object in scene.by_name() {
+            if object.hidden {
+                continue;
+            }
             if let rendom_scene::Build::Copies { of, hang: Some(line), .. } = &object.build {
                 let variants = std::iter::repeat_n(&of[0], usize::from(line.links))
                     .chain(line.bodies.iter().map(|body| &body.model));
@@ -143,7 +148,7 @@ impl World {
                             object: part.id(), table, graph: Graph::default(), first,
                             casts: object.casts && part.casts, copies: false, hanging: Some(object.id()),
                             changes: Vec::new(), mesh: matches!(part.build, rendom_scene::Build::Mesh { .. }),
-                            skinned: false, stored: None, still: None,
+                            skinned: false, keyed: false, stored: None, still: None,
                         });
                     }
                 }
@@ -167,6 +172,7 @@ impl World {
                     changes: scene.changes(object),
                     mesh: matches!(object.build, rendom_scene::Build::Mesh { .. }),
                     skinned: false,
+                    keyed: !object.keys.is_empty(),
                     stored: None,
                     still: None,
                 });

@@ -28,6 +28,15 @@ void areaBasis(float3 way, out float3 a, out float3 b)
     if (way.z < -0.99999) frame_of(way, a, b);
 }
 
+// Ratio of screen-space step to receiver-plane world step along a screen axis.
+// Prevents grazing floors and walls from over-estimating penumbra width in pixels.
+float screenForeshorten(float3 normal, float3 view, float3 axis)
+{
+    float vn = abs(dot(normal, view));
+    float an = dot(normal, axis);
+    return vn / max(sqrt(vn * vn + an * an), 1e-5);
+}
+
 float areaReceiverWeight(BounceGuide guide, Hit h, float3 point, uint packed, float plane)
 {
     if (guide.object == 0u || guide.object != h.object) return 0.0;

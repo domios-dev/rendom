@@ -54,6 +54,8 @@ struct Thing<'a> {
     pictures: Vec<&'a [Picture]>,
     /// Its surface is a shader of the film.
     films: bool,
+    /// Keyframed object, when `object.keys` is non-empty.
+    keyed_object: Option<&'a Object>,
     uses: Option<Uses<'a>>,
     /// When its triangles become others.
     changes: Vec<Tick>,
@@ -92,7 +94,12 @@ impl FrameInputs<'_> {
             links,
             shots: _,  // the state they give, below
         } = self.scene;
-        let tables: Vec<_> = self.scene.by_name();
+        let tables: Vec<_> = self
+            .scene
+            .by_name()
+            .into_iter()
+            .filter(|object| !object.hidden)
+            .collect();
         let tables: Vec<_> = tables
             .into_iter()
             .map(|object| (object, object.pieces().or_else(|| object.points())))
@@ -237,6 +244,19 @@ impl FrameInputs<'_> {
                 let within = thing.changes[form..].iter().take_while(|change| **change <= last);
                 let within: Vec<i64> = within.map(|change| change.0 - open.0).collect();
                 things.extend(json(&(form, thing.changes.len() == form, within)));
+            }
+            if let Some(obj) = thing.keyed_object {
+                let p0 = rendom_scene::object_pose_at(obj, &time.strikes, open)?;
+                let p1 = rendom_scene::object_pose_at(obj, &time.strikes, last)?;
+                for pose in [p0, p1].into_iter().flatten() {
+                    things.extend(json(&(
+                        pose.pos,
+                        pose.yaw,
+                        pose.pitch,
+                        pose.roll,
+                        pose.scale,
+                    )));
+                }
             }
             if let Some(uses) = &thing.uses {
                 // the first rows that rest lie in a structure of their own
@@ -435,6 +455,8 @@ fn thing<'a>(
         look: material,
         seen,
         casts,
+        hidden: _,
+        keys,
         build,
     } = object;
     // Columns the engine does not know: a surface of the film may read them, however still the pieces lie.
@@ -625,10 +647,16 @@ fn thing<'a>(
         ("models", &models),
         ("values", &values),
     ];
+    let base_whole = Digest::of_parts(parts.into_iter().chain(whole));
+    let whole_digest = if keys.is_empty() {
+        base_whole
+    } else {
+        Digest::of_parts([("whole", base_whole.0.as_slice()), ("keys", &json(keys))])
+    };
     Ok(Thing {
         changes: scene.changes(object),
         hidden: Digest::of_parts(parts),
-        whole: Digest::of_parts(parts.into_iter().chain(whole)),
+        whole: whole_digest,
         born: match waits {
             Some(last) => Some(last + 1),
             None => births.and_then(|births| births.iter().min().map(|tick| i64::from(*tick))),
@@ -637,6 +665,7 @@ fn thing<'a>(
         material: Digest::of(&json(&looks.iter().map(|look| look.map(without_pictures)).collect::<Vec<_>>())),
         pictures: looks.iter().flatten().map(|look| look.picture.as_slice()).filter(|p| !p.is_empty()).collect(),
         films: looks.iter().flatten().any(|look| look.surface.is_some()),
+        keyed_object: (!keys.is_empty()).then_some(object),
         uses,
         points,
     })

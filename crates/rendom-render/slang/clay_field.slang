@@ -52,7 +52,7 @@ void main(uint3 id : SV_DispatchThreadID)
         if (doing == MARCH)
         {
             met = point;
-            if (d < fine)
+            if (d < fine && (!FIELD_MASK || point.object != 0u))
             {
                 // a step that went far into the thing is halved; one that ends on its skin is good
                 if (d < -fine && t > before && closer < 12) { closer++; doing = CLOSER; t = 0.5 * (before + t); }
@@ -84,6 +84,9 @@ void main(uint3 id : SV_DispatchThreadID)
         }
     }
     // out of steps close to a surface: a rough hit is better than a hole
+#if FIELD_MASK
+    if (met.object == 0u) return;
+#endif
     if (doing == MARCH || doing == CLOSER) slope = -ray.way;
     float long = length(slope);
     Hit hit = { ray.from + ray.way * t, t, long > 0.0 ? slope / long : -ray.way, met.object, met.pattern_point, NO_PIECE, float3(0.0), met.object, float3(1.0), NO_PIECE, float4(0, 0, 0, 1) };
