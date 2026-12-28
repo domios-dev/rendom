@@ -71,9 +71,9 @@ void main(uint3 id : SV_DispatchThreadID)
     uint at = id.y * size.x + id.x;
     uint count = size.x * size.y;
     ShaftColumn far = shaft_input[at];
-    shaft_output[at] = filter_column(far, id.xy, size);
+    shaft_output[at] = shaftForStore(filter_column(far, id.xy, size));
     if (shaft_has_near(far))
-        shaft_output[at + count] = filter_column(shaft_input[at + count], id.xy, size);
+        shaft_output[at + count] = shaftForStore(filter_column(shaft_input[at + count], id.xy, size));
 }
 #else
 #include "fast_shadows.slang"
@@ -216,8 +216,8 @@ void main(uint3 id : SV_DispatchThreadID)
 
     bool split = near_owner != far_owner || shaft_depth_weight(near, limit) < 0.25;
     float2 phase = shaft_phase(id.xy);
-    shaft_output[out_at] = integrate_shaft(st, rays[at], limit, far_owner, split, phase, split ? 12u : 16u);
+    shaft_output[out_at] = shaftForStore(integrate_shaft(st, rays[at], limit, far_owner, split, phase, split ? 12u : 16u));
     if (split)
-        shaft_output[out_at + size.x * size.y] = integrate_shaft(st, rays[near_at], near, near_owner, false, phase.yx, 12u);
+        shaft_output[out_at + size.x * size.y] = shaftForStore(integrate_shaft(st, rays[near_at], near, near_owner, false, phase.yx, 12u));
 }
 #endif

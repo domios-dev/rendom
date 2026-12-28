@@ -25,6 +25,55 @@ static GPU: LazyLock<Device> = LazyLock::new(|| {
 });
 
 #[test]
+fn an_empty_copy_table_does_not_change_fast_bounce() {
+    let folder = tempfile::tempdir().unwrap();
+    let glb = build_heavy_chamfered_pattern_glb(2, 2);
+    std::fs::write(folder.path().join("pillar.glb"), &glb).unwrap();
+    let mut scene = json!({
+        "schema": "rendom.scene/1", "name": "bounce", "frame": [16, 9], "seed": 17,
+        "looks": {
+            "stone": {"kind": "material.plain", "values": {"colour": [0.35, 0.3, 0.25], "roughness": 0.9}},
+            "key": {"kind": "light.key", "values": {"direction": [0.2, -0.6, 0.8], "strength": 0.4}},
+            "finish": {"kind": "picture.finish", "values": {"bounces": 1, "bloom": 0, "grain": 0}}
+        },
+        "objects": [
+            {"name": "ground", "class": "stage", "at": [0, 0, -0.1], "size": [40, 40, 0.2],
+             "look": "stone", "build": {"kind": "plane"}},
+            {"name": "pillar", "class": "free", "at": [0.65, 0, 1.5], "size": [1.3, 1.2, 3.0],
+             "look": "stone",
+             "build": {"kind": "mesh", "file": "pillar.glb", "digest": Digest::of(&glb).to_string()}}
+        ],
+        "shots": [{"name": "main", "from": 0, "to": 1, "shutter": 0, "camera": [
+            {"at": 0, "pos": [0, -7, 2.4], "target": [0, 0, 1], "vfov": 37}
+        ]}]
+    });
+    let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+    let quality = Quality { size: [320, 180], ..Quality::named(Quality::FAST).unwrap() };
+    let render = |text: &serde_json::Value| {
+        let scene = Scene::read("scene.json", &text.to_string()).unwrap();
+        let film = Film { scene: &scene, time: &time, folder: folder.path() };
+        let mut renderer = Renderer::new(&GPU, film, &quality).unwrap();
+        let started = renderer.start(0).unwrap();
+        let drawn = renderer.finish(started).unwrap();
+        assert!(drawn.report.passes.iter().any(|pass| pass.name == "fast bounce trace"));
+        drawn.picture.pixels().as_u8().unwrap().to_vec()
+    };
+    let before = render(&scene);
+    scene["models"] = json!({
+        "stored": [{"name": "body", "class": "free", "at": [0, 0, 0], "size": [1, 1, 1],
+                    "look": "stone", "build": {"kind": "solid"}}]
+    });
+    scene["objects"].as_array_mut().unwrap().push(json!({
+        "name": "empty", "class": "free", "at": [0, 0, 0], "size": [1, 1, 1], "look": "stone",
+        "build": {"kind": "copies", "of": ["stored"],
+                  "table": {"id": {"u32": []}, "rest_place": {"vec3": []}}}
+    }));
+    let after = render(&scene);
+    assert_eq!(before.len(), after.len());
+    assert_eq!(before.iter().zip(&after).position(|(a, b)| a != b), None);
+}
+
+#[test]
 fn fast_raster_zero_validation_errors_and_matches_full_ids() {
     let film = common::film::film();
     let folder = film.folder();
@@ -94,6 +143,72 @@ fn fast_raster_zero_validation_errors_and_matches_full_ids() {
         "Fast rasterizer object IDs must agree >98% with Full ray tracer, got {:.2}%",
         agree_ratio * 100.0
     );
+}
+
+#[test]
+fn the_pixel_centre_uses_its_covering_triangle_for_shadows() {
+    // All five triangles sit on the same upright plane. The slender one
+    // above the slanted seam covers sample 0 at (160, 89), while the pixel
+    // centre lies below the seam. Clamping to the slender triangle puts the
+    // shadow origin far to the right, under a real shadow from the block.
+    // These are glTF Y-up positions, so +Y here is up in the scene.
+    let positions: [[f32; 3]; 7] = [
+        [-2.0, -0.040, 0.0], [2.0, 0.062, 0.0], [2.0, 0.0705, 0.0],
+        [-2.0, 1.0, 0.0], [2.0, 1.0, 0.0], [-2.0, -1.0, 0.0], [2.0, -1.0, 0.0],
+    ];
+    let indices: [u32; 15] = [0, 1, 2, 0, 2, 4, 0, 4, 3, 5, 6, 1, 5, 1, 0];
+    let position_bytes: &[u8] = bytemuck::cast_slice(&positions);
+    let mut buffer = position_bytes.to_vec();
+    buffer.extend_from_slice(bytemuck::cast_slice(&indices));
+    let gltf = json!({
+        "asset": {"version": "2.0"},
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+        "buffers": [{"byteLength": buffer.len()}],
+        "bufferViews": [
+            {"buffer": 0, "byteLength": position_bytes.len()},
+            {"buffer": 0, "byteOffset": position_bytes.len(), "byteLength": buffer.len() - position_bytes.len()}
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": positions.len(), "type": "VEC3",
+             "min": [-2, -1, 0], "max": [2, 1, 0]},
+            {"bufferView": 1, "componentType": 5125, "count": indices.len(), "type": "SCALAR"}
+        ]
+    });
+    let glb = pack_glb(gltf, &buffer);
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("wall.glb"), &glb).unwrap();
+    let scene = json!({
+        "schema": "rendom.scene/1", "name": "slanted_seam", "frame": [16, 9], "seed": 77,
+        "objects": [
+            {"name": "wall", "class": "free", "at": [0, 0, 0], "size": [4, 0.02, 2], "look": "white",
+             "build": {"kind": "mesh", "file": "wall.glb", "digest": Digest::of(&glb).to_string()}},
+            {"name": "block", "class": "free", "at": [1.45, -0.55, 0.23], "size": [0.85, 0.15, 0.20], "look": "white"}
+        ],
+        "looks": {
+            "white": {"kind": "material.plain", "values": {"colour": [0.65, 0.65, 0.65], "mirror": 0}},
+            "key": {"kind": "light.key", "values": {"direction": [0, -1, 0.4], "strength": 2, "size": 0.25}},
+            "finish": {"kind": "picture.finish", "values": {"still": 0, "focus": 0, "soften": 0, "grain": 0, "bounces": 0}}
+        },
+        "shots": [{"name": "main", "from": 0, "to": 1, "shutter": 0, "camera": [
+            {"at": 0, "pos": [0, -4, 0], "target": [0, 0, 0], "vfov": 40}
+        ]}]
+    });
+    let scene = Scene::read("scene.json", &scene.to_string()).unwrap();
+    let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+    let film = Film { scene: &scene, time: &time, folder: folder.path() };
+    let quality = Quality { size: [320, 180], ..Quality::named(Quality::FAST).unwrap() };
+    let mut renderer = Renderer::new(&GPU, film, &quality).unwrap();
+    let started = renderer.start(0).unwrap();
+    let drawn = renderer.finish(started).unwrap();
+    GPU.check().unwrap();
+    let pixels = drawn.picture.pixels().as_u8().unwrap();
+    let red = |x: usize, y: usize| pixels[3 * (320 * y + x)];
+    let lit = red(160, 90);
+    let shadowed = red(247, 89);
+    assert!(lit.abs_diff(shadowed) > 40 && lit > shadowed, "fixture should cast a real shadow");
+    let seam = red(160, 89);
+    assert!(seam.abs_diff(lit) < 10, "seam pixel {seam} should be lit like its neighbour {lit}");
 }
 
 #[test]
@@ -361,6 +476,10 @@ fn build_heavy_chamfered_pattern_glb(subdiv_x: usize, subdiv_z: usize) -> Vec<u8
         "bufferViews": views,
         "buffers": [{"byteLength": data.len()}]
     });
+    pack_glb(gltf, &data)
+}
+
+fn pack_glb(gltf: serde_json::Value, data: &[u8]) -> Vec<u8> {
     let mut text = serde_json::to_vec(&gltf).unwrap();
     text.resize(text.len().next_multiple_of(4), b' ');
     let mut glb = b"glTF".to_vec();
@@ -371,7 +490,7 @@ fn build_heavy_chamfered_pattern_glb(subdiv_x: usize, subdiv_z: usize) -> Vec<u8
     glb.extend_from_slice(&text);
     glb.extend_from_slice(&(data.len() as u32).to_le_bytes());
     glb.extend_from_slice(b"BIN\0");
-    glb.extend_from_slice(&data);
+    glb.extend_from_slice(data);
     glb
 }
 

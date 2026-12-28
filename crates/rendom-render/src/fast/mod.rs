@@ -458,7 +458,7 @@ impl<'a> Fast<'a> {
         let has_patterns = geometry.has_mesh_patterns();
         let has_lod_meshlets = geometry.has_lod_meshlets();
         let has_lod_parts = geometry.has_lod_parts();
-        let copy_bits = scene.copy_bits();
+        let copy_bits = look.fast_copy_bits();
 
         let mut resolve_src = with_library(shaders.engine("fast/resolve_hits.slang"))
             .define("MESHES", u32::from(has_meshes))
