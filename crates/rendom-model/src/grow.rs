@@ -72,6 +72,9 @@ pub struct RootSeed {
     pub pinned: bool,
     #[serde(default)]
     pub max_len_override_m: Option<f32>,
+    /// Optional explicit base radius in metres for independent root buttresses (tapers cleanly along stretch_t).
+    #[serde(default)]
+    pub base_radius_m: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -998,11 +1001,11 @@ pub fn grow_on(skel: &mut GrowSkeleton, spec: &GrowSpec, extra_steps: usize) {
         skel.nodes.extend(mirrored);
     }
 
-    compute_thickness(skel, &spec.thickness);
+    compute_thickness(skel, &spec.thickness, &spec.roots);
 }
 
 /// Propagate Leonardo/Murray pipe rule bottom-up (or apply custom taper curve for antlers/coral/crystals).
-fn compute_thickness(skel: &mut GrowSkeleton, spec: &ThicknessSpec) {
+fn compute_thickness(skel: &mut GrowSkeleton, spec: &ThicknessSpec, roots: &[RootSeed]) {
     let n = skel.nodes.len();
     if n == 0 {
         return;
@@ -1032,6 +1035,26 @@ fn compute_thickness(skel: &mut GrowSkeleton, spec: &ThicknessSpec) {
             }
             for i in 0..n {
                 skel.nodes[i].radius = (rad[i] * base_scale).clamp(spec.min_radius_m, spec.max_radius_m);
+            }
+            // Honour explicit `base_radius_m` on independent surface buttress roots (thick organic roots, never toothpicks!)
+            let mut root_base: Vec<Option<f32>> = vec![None; n];
+            for (ri, r) in roots.iter().enumerate() {
+                if ri < n && r.base_radius_m.is_some() {
+                    root_base[ri] = r.base_radius_m;
+                }
+            }
+            for i in 0..n {
+                if root_base[i].is_none()
+                    && let Some(p) = skel.nodes[i].parent
+                {
+                    root_base[i] = root_base[p as usize];
+                }
+                if let Some(br) = root_base[i] {
+                    let st = skel.nodes[i].stretch_t.clamp(0.0, 1.0);
+                    let ord_drop = if skel.nodes[i].order > roots[0].order + 4 { 0.55 } else { 1.0 };
+                    let r = (br * ord_drop * (1.0 - 0.78 * st.powf(0.85))).clamp(spec.min_radius_m, spec.max_radius_m);
+                    skel.nodes[i].radius = skel.nodes[i].radius.max(r);
+                }
             }
         }
         ThicknessMode::TaperCurve { base_radius_m, tip_radius_m, power, order_decay } => {
@@ -1575,6 +1598,59 @@ pub fn skin_skeleton_to_glb(
     if spec.skin.smooth_forks && !spec.skin.flat_normals && spec.skin.profile != SkinProfile::Faceted {
         skin_smooth_forks_sdf(skel, spec, &chains, &mut verts, &mut idx, &mut branches_json);
     } else {
+    // Pre-assign wind branch IDs strictly capped at <= 512 (trunk + primary order-1 boughs)
+    // so every order >= 2 hanging twig inherits its parent primary bough's exact wind branch & pivot (zero detachment in wind!).
+    let mut node_wind_bid: Vec<u16> = vec![0; skel.nodes.len()];
+    let mut node_wind_pivot: Vec<V3> = vec![V3(0.0, 0.0, 0.0); skel.nodes.len()];
+    let mut chain_wind_bid: Vec<u16> = vec![0; chains.len()];
+    let mut chain_wind_pivot: Vec<V3> = vec![V3(0.0, 0.0, 0.0); chains.len()];
+    let mut next_wind_bid: u16 = 0;
+
+    for (bi, chain) in chains.iter().enumerate() {
+        let first_n = &skel.nodes[chain[0]];
+        let ord = skel.nodes[chain[1]].order;
+        let is_root = first_n.parent.is_none();
+        if (is_root || ord <= 1) && (next_wind_bid as usize) < 512 {
+            let bid = next_wind_bid;
+            next_wind_bid += 1;
+            let piv = V3::from(skel.nodes[chain[0]].at);
+            let tip = V3::from(skel.nodes[*chain.last().unwrap()].at);
+            let role = skel.nodes[chain[1]].role as u16;
+            let stiff = skel.nodes[chain[1]].stiffness;
+            let phase = skel.nodes[chain[1]].phase;
+            let parent_bid: i32 = if is_root { -1 } else { node_wind_bid[chain[0]] as i32 };
+            branches_json.push(json!({
+                "parent": parent_bid,
+                "level": ord.min(3),
+                "role": match role { 1 => "hangs", 2 => "rigid", _ => "sways" },
+                "pivot": piv.to_gltf(),
+                "tip": tip.to_gltf(),
+                "radius": skel.nodes[chain[0]].radius,
+                "stiffness": stiff,
+                "phase": phase,
+            }));
+            chain_wind_bid[bi] = bid;
+            chain_wind_pivot[bi] = piv;
+            for &nid in &chain[1..] {
+                node_wind_bid[nid] = bid;
+                node_wind_pivot[nid] = piv;
+            }
+            if is_root {
+                node_wind_bid[chain[0]] = bid;
+                node_wind_pivot[chain[0]] = piv;
+            }
+        } else {
+            let pbid = node_wind_bid[chain[0]];
+            let ppiv = node_wind_pivot[chain[0]];
+            chain_wind_bid[bi] = pbid;
+            chain_wind_pivot[bi] = ppiv;
+            for &nid in &chain[1..] {
+                node_wind_bid[nid] = pbid;
+                node_wind_pivot[nid] = ppiv;
+            }
+        }
+    }
+
     for (bi, chain) in chains.iter().enumerate() {
         let first_n = &skel.nodes[chain[0]];
         let ord = skel.nodes[chain[1]].order;
@@ -1691,23 +1767,13 @@ pub fn skin_skeleton_to_glb(
             frames.push((u_vec, v_vec));
         }
 
-        let pivot = pts[0];
+        let pivot = chain_wind_pivot[bi];
         let phase = skel.nodes[chain[1]].phase;
         let role = skel.nodes[chain[1]].role as u16;
         let stiff = skel.nodes[chain[1]].stiffness;
-        let bid = bi.min(65534) as u16;
-        branches_json.push(json!({
-            "parent": if is_root { -1 } else { 0 },
-            "level": ord.min(3),
-            "role": match role { 1 => "hangs", 2 => "rigid", _ => "sways" },
-            "pivot": pivot.to_gltf(),
-            "tip": pts[n_pts - 1].to_gltf(),
-            "radius": rads[0],
-            "stiffness": stiff,
-            "phase": phase,
-        }));
+        let bid = chain_wind_bid[bi];
 
-        let flare_h = (base_r0 * 7.8).max(1.45);
+        let flare_h = (base_r0 * 6.0).max(1.20);
         let profile_mod = |ang: f32, frac: f32, pz: f32| -> (f32, f32) {
             let mut sx = 1.0f32;
             let mut sy = 1.0f32;
@@ -1726,12 +1792,13 @@ pub fn skin_skeleton_to_glb(
                 }
                 _ => {}
             }
-            if is_root && spec.thickness.root_flare > 0.0 {
-                // Physical-height muscular buttress root flare (reads clearly at 15 m AND 1.5 m!)
+            if is_root && spec.thickness.root_flare > 0.0 && ord == 0 {
+                // Smooth CONCAVE root flare curve (u^3.2) with uneven organic ridges — zero straight tent cone!
                 let h_above = (pz - ground_z0).max(0.0);
-                let rf = (-h_above / (flare_h * 0.42)).exp();
-                let lobe = (0.5 + 0.5 * (5.0 * ang + 0.45 * (ang * 2.0 + 1.1).sin() + spec.seed as f32).cos()).powf(1.55);
-                let add_f = spec.thickness.root_flare * rf * (0.45 + 1.25 * lobe);
+                let u_r = (1.0 - (h_above / flare_h).min(1.0)).max(0.0);
+                let rf = u_r * u_r * u_r * u_r.sqrt();
+                let lobe = (0.5 + 0.5 * (5.0 * ang + 0.65 * (ang * 2.0 + 1.3).sin() + spec.seed as f32).cos()).powf(1.8);
+                let add_f = spec.thickness.root_flare * rf * (0.35 + 1.15 * lobe);
                 sx += add_f;
                 sy += add_f;
             }
@@ -2296,7 +2363,7 @@ pub fn preset_spec(name: &str, seed: u64) -> Option<GrowSpec> {
             max_nodes: 40_000,
             roots: vec![RootSeed {
                 name: "trunk".into(), at: [0.0, 0.0, 0.0], dir: [0.0, 0.0, 1.0],
-                order: 0, role: 0, pinned: false, max_len_override_m: Some(18.0),
+                order: 0, role: 0, pinned: false, max_len_override_m: Some(18.0), base_radius_m: None,
             }],
             rules: vec![
                 // Lower trunk (0..10%): short broken bare dead stubs + bold buttress root flare
@@ -2371,7 +2438,7 @@ pub fn preset_spec(name: &str, seed: u64) -> Option<GrowSpec> {
             max_nodes: 32_000,
             roots: vec![RootSeed {
                 name: "bole".into(), at: [0.0, 0.0, 0.0], dir: [0.14, 0.04, 0.989],
-                order: 0, role: 0, pinned: false, max_len_override_m: Some(13.5),
+                order: 0, role: 0, pinned: false, max_len_override_m: Some(13.5), base_radius_m: None,
             }],
             rules: vec![
                 // Substantial trunk with real weight and buttress root flare
@@ -2437,7 +2504,7 @@ pub fn preset_spec(name: &str, seed: u64) -> Option<GrowSpec> {
             max_nodes: 32_000,
             roots: vec![RootSeed {
                 name: "trunk".into(), at: [0.0, 0.0, 0.0], dir: [0.05, -0.03, 0.998],
-                order: 0, role: 0, pinned: false, max_len_override_m: Some(16.5),
+                order: 0, role: 0, pinned: false, max_len_override_m: Some(16.5), base_radius_m: None,
             }],
             rules: vec![
                 // Lower tall bare trunk (0..38%) with sparse gnarled broken stubs & heavy buttress roots
@@ -2505,9 +2572,9 @@ pub fn preset_spec(name: &str, seed: u64) -> Option<GrowSpec> {
             symmetry_x: false,
             max_nodes: 16_000,
             roots: vec![
-                RootSeed { name: "vine_a".into(), at: [-0.95, -0.34, 0.04], dir: [0.12, 0.0, 0.99], order: 0, role: 2, pinned: false, max_len_override_m: Some(5.2) },
-                RootSeed { name: "vine_b".into(), at: [-0.72, -0.34, 0.04], dir: [0.22, 0.0, 0.97], order: 0, role: 2, pinned: false, max_len_override_m: Some(4.8) },
-                RootSeed { name: "vine_c".into(), at: [0.85, -0.34, 0.04], dir: [-0.18, 0.0, 0.98], order: 0, role: 2, pinned: false, max_len_override_m: Some(4.5) },
+                RootSeed { name: "vine_a".into(), at: [-0.95, -0.34, 0.04], dir: [0.12, 0.0, 0.99], order: 0, role: 2, pinned: false, max_len_override_m: Some(5.2), base_radius_m: None },
+                RootSeed { name: "vine_b".into(), at: [-0.72, -0.34, 0.04], dir: [0.22, 0.0, 0.97], order: 0, role: 2, pinned: false, max_len_override_m: Some(4.8), base_radius_m: None },
+                RootSeed { name: "vine_c".into(), at: [0.85, -0.34, 0.04], dir: [-0.18, 0.0, 0.98], order: 0, role: 2, pinned: false, max_len_override_m: Some(4.5), base_radius_m: None },
             ],
             rules: vec![
                 // Lower stretch: climb up clinging tightly to the stone ruin arch!
@@ -2562,14 +2629,14 @@ pub fn preset_spec(name: &str, seed: u64) -> Option<GrowSpec> {
                             name: format!("root_{i}"),
                             at: [a.cos() * 0.14, a.sin() * 0.14, 1.50],
                             dir: [a.cos() * 0.85, a.sin() * 0.85, -0.45],
-                            order: 0, role: 2, pinned: false, max_len_override_m: Some(3.2),
+                            order: 0, role: 2, pinned: false, max_len_override_m: Some(3.2), base_radius_m: None,
                         }
                     })
                     .collect();
                 // Short weathered tree stump crown sitting atop the boulder!
                 rs.push(RootSeed {
                     name: "stump".into(), at: [0.0, 0.0, 1.44], dir: [0.05, -0.04, 0.998],
-                    order: 0, role: 2, pinned: false, max_len_override_m: Some(0.45),
+                    order: 0, role: 2, pinned: false, max_len_override_m: Some(0.45), base_radius_m: None,
                 });
                 rs
             },
@@ -2619,10 +2686,10 @@ pub fn preset_spec(name: &str, seed: u64) -> Option<GrowSpec> {
             symmetry_x: false,
             max_nodes: 14_000,
             roots: vec![
-                RootSeed { name: "coral_a".into(), at: [0.0, 0.0, 0.0], dir: [0.0, 0.0, 1.0], order: 0, role: 2, pinned: false, max_len_override_m: Some(0.24) },
-                RootSeed { name: "coral_b".into(), at: [0.09, -0.05, 0.0], dir: [0.52, -0.35, 0.78], order: 0, role: 2, pinned: false, max_len_override_m: Some(0.22) },
-                RootSeed { name: "coral_c".into(), at: [-0.08, 0.06, 0.0], dir: [-0.48, 0.38, 0.79], order: 0, role: 2, pinned: false, max_len_override_m: Some(0.22) },
-                RootSeed { name: "coral_d".into(), at: [0.02, 0.09, 0.0], dir: [0.18, 0.52, 0.83], order: 0, role: 2, pinned: false, max_len_override_m: Some(0.20) },
+                RootSeed { name: "coral_a".into(), at: [0.0, 0.0, 0.0], dir: [0.0, 0.0, 1.0], order: 0, role: 2, pinned: false, max_len_override_m: Some(0.24), base_radius_m: None },
+                RootSeed { name: "coral_b".into(), at: [0.09, -0.05, 0.0], dir: [0.52, -0.35, 0.78], order: 0, role: 2, pinned: false, max_len_override_m: Some(0.22), base_radius_m: None },
+                RootSeed { name: "coral_c".into(), at: [-0.08, 0.06, 0.0], dir: [-0.48, 0.38, 0.79], order: 0, role: 2, pinned: false, max_len_override_m: Some(0.22), base_radius_m: None },
+                RootSeed { name: "coral_d".into(), at: [0.02, 0.09, 0.0], dir: [0.18, 0.52, 0.83], order: 0, role: 2, pinned: false, max_len_override_m: Some(0.20), base_radius_m: None },
             ],
             rules: vec![
                 // Rich sculptural 4-level dichotomous staghorn coral with smooth hemispherical rounded tips!
@@ -2656,7 +2723,7 @@ pub fn preset_spec(name: &str, seed: u64) -> Option<GrowSpec> {
                 name: "beam".into(),
                 at: [0.085, 0.0, 0.05],
                 dir: [0.80, 0.35, 0.48],
-                order: 0, role: 2, pinned: false, max_len_override_m: Some(1.42),
+                order: 0, role: 2, pinned: false, max_len_override_m: Some(1.42), base_radius_m: None,
             }],
             rules: vec![
                 // Lower beam: sweep wide outward & back, sprouting brow & bez tines cleanly forward!
@@ -2704,8 +2771,8 @@ pub fn preset_spec(name: &str, seed: u64) -> Option<GrowSpec> {
             symmetry_x: false,
             max_nodes: 18_000,
             roots: vec![
-                RootSeed { name: "helix_a".into(), at: [0.22, 0.0, 0.0], dir: [0.0, 0.35, 0.94], order: 0, role: 0, pinned: false, max_len_override_m: Some(8.2) },
-                RootSeed { name: "helix_b".into(), at: [-0.22, 0.0, 0.0], dir: [0.0, -0.35, 0.94], order: 0, role: 0, pinned: false, max_len_override_m: Some(7.8) },
+                RootSeed { name: "helix_a".into(), at: [0.22, 0.0, 0.0], dir: [0.0, 0.35, 0.94], order: 0, role: 0, pinned: false, max_len_override_m: Some(8.2), base_radius_m: None },
+                RootSeed { name: "helix_b".into(), at: [-0.22, 0.0, 0.0], dir: [0.0, -0.35, 0.94], order: 0, role: 0, pinned: false, max_len_override_m: Some(7.8), base_radius_m: None },
             ],
             rules: vec![
                 // Double-helix braided trunk twisting upward!
@@ -2763,6 +2830,7 @@ pub fn preset_spec(name: &str, seed: u64) -> Option<GrowSpec> {
                         dir: [a.cos() * tilt.sin(), a.sin() * tilt.sin(), tilt.cos()],
                         order: 0, role: 2, pinned: false,
                         max_len_override_m: Some(if i == 0 { 2.05 } else { 1.15 + 0.40 * ((i % 3) as f32) }),
+                        base_radius_m: None,
                     }
                 })
                 .collect(),

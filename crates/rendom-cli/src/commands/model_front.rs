@@ -34,7 +34,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["model", "new"],
         topic: "workshop",
-        summary: "Start a model folder from a file or short brief using the validated form rule.",
+        summary: "Start model.",
         usage: "rendom model new <name> [--from FILE] [--kind auto|parts|mesh|body|plant|pictures] [--brief TEXT] [--tool NAME] [--licence TEXT] [--seed N] [--dir PATH]",
         args: &[
             NAME_ARG,
@@ -101,7 +101,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["model", "show"],
         topic: "workshop",
-        summary: "Draw one big near, far, wire, and fault-marked sheet and print the next best step.",
+        summary: "Review sheet.",
         usage: "rendom model show <name> [--out PNG] [--dir PATH]",
         args: &[
             NAME_ARG,
@@ -128,7 +128,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["model", "change"],
         topic: "workshop",
-        summary: "Edit a model incrementally, keeping untouched maps or paint, with instant undo and scene sync.",
+        summary: "Edit model.",
         usage: "rendom model change <name> [EDIT...] [--from FILE] [--paint PNG] [--view NAME=PNG] [--sheet PNG] [--normal PNG] [--relief PNG] [--depth MM] [--region NAME] [--undo [N]] [--dir PATH]",
         args: &[
             NAME_ARG,
@@ -227,7 +227,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["model", "finish"],
         topic: "workshop",
-        summary: "Run all remaining checks and maps to produce film-ready near and far GLBs.",
+        summary: "Final GLBs.",
         usage: "rendom model finish <name> [--near N] [--far N] [--maps N] [--sharp] [--dir PATH]",
         args: &[
             NAME_ARG,
@@ -278,7 +278,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["model", "put"],
         topic: "workshop",
-        summary: "Place or update a model in a scene so later changes follow automatically.",
+        summary: "Place in scene.",
         usage: "rendom model put <name> --scene FILE [--as OBJ] [--at X,Y,Z] [--on NAME] [--yaw DEG] [--height M] [--lod near|far] [--by NAME] [--dir PATH]",
         args: &[
             NAME_ARG,

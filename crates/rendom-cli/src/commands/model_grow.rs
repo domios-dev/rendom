@@ -16,7 +16,7 @@ type Answer = Result<(Value, Vec<String>), Error>;
 pub const COMMANDS: &[Command] = &[Command {
     path: &["model", "grow"],
     topic: "workshop",
-    summary: "Grow any branching or creeping skeleton from composable rules (.grow.json or --like) to clay GLB and rendom.bones/1.",
+    summary: "Grow skeleton.",
     usage: "rendom model grow [--like NAME] [--spec FILE] [--seed N] [--steps N] [--max-nodes N] [--bones FILE] [--compare GLB] [--no-surface] --out OUT.glb",
     args: &[
         Arg {

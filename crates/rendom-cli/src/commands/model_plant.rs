@@ -155,7 +155,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["model", "plant"],
         topic: "workshop",
-        summary: "Build a tree, conifer, fern, grass, or shrub .glb from one #00FF00 botanical sheet with rendom.foliage/1 wind data.",
+        summary: "Plant from sheet.",
         usage: const_format_plant_usage(),
         args: PLANT_ARGS,
         example: Example {
@@ -171,7 +171,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["model", "tree"],
         topic: "workshop",
-        summary: "Build a seeded broadleaf or conifer tree .glb from one #00FF00 botanical sheet with rendom.foliage/1 wind data.",
+        summary: "Tree from sheet.",
         usage: const_format_tree_usage(),
         args: PLANT_ARGS,
         example: Example {
