@@ -14,17 +14,24 @@ rendom play --scene scene.json --at 15f --seconds 1
 
 ## Five values
 
-- Drag to scrub. Space plays or pauses. Left and Right step one frame. Up and Down step one second.
-- Home and End go to the ends of the range. I and O set inclusive loop edges. Hold Shift to clear each edge.
-- Brackets jump between cuts. F fills the screen. H hides or shows the timeline. ? shows help. Q and Esc close.
-- `--paused` holds the first frame. Use `--at 12.5s` or `--at 300f` for the start and `--shot NAME` for one cut.
-- `--tell '{}'` asks for the displayed frame. `--tell '{"at":"300f","paused":true,"loop":"290f..310f"}'` changes it. Match `--port` for an extra window.
+- Drag to scrub. Space plays or pauses. Left and Right stop and step one frame. Up and Down step one second.
+- I and O set loop edges. Shift clears the edge. Brackets jump between cuts. Home and End go to the ends.
+- C switches camera. Hold the right mouse button to look. WASD moves. Q and E change height. Wheel changes speed.
+- F focuses on the pointer. F11 fills the screen. Esc leaves the menu, fullscreen or free camera. Close with the cross or Alt+F4.
+- Quality, Resolution and 1:1 sit under the picture. H hides or shows the timeline. ? shows help. T shows details.
 
-Choose Quality and Resolution in the bar. 1:1 shows the picture's own pixels.
-Drag the picture in 1:1 to pan. Final plays with a faster preview and shows its actual quality.
-The timeline hides after two seconds without mouse movement during playback.
-A diamond marks a final-quality preview after a paused save. `"loop":"clear"` clears both loop edges.
-The control socket stays on this machine and returns one JSON line per request.
+**He says → you type**
+
+“What am I looking at?” → `rendom play state`  
+“Hold at the hit” → `rendom play show --at box.hit+0.2 --paused`  
+“Play this moment in a loop” → `rendom play show --at 15s --loop 14s..16s --play`  
+“Go one frame back” → `rendom play show --step -1`  
+“Show the lantern” → `rendom play show --focus lantern --note "coat slips here"`  
+“Back to the film camera” → `rendom play show --camera film`  
+“Save this picture” → `rendom play picture --out seen.png`
+
+Ctrl+C copies the camera key. Match `--port` for another window.
+`--tell` takes the same actions as one JSON object. The socket stays on this machine.
 
 ## Picture
 

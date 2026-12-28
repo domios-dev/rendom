@@ -89,7 +89,11 @@ impl PackOutput {
             }
             PictureOut::GpuImage => {
                 if self.to_image.is_none() {
-                    let precision = if self.image_format == Format::Rgba16Unorm { 2 } else { 1 };
+                    let precision = if self.image_format == Format::Rgba16Unorm {
+                        2
+                    } else {
+                        1
+                    };
                     let shader = Compiler::new()
                         .compile(&ShaderSource::file(PACK_SHADER).define("TO_IMAGE", precision))
                         .map_err(of_card)?;
@@ -122,21 +126,40 @@ impl PackOutput {
 
     /// A distinct checkpoint image keeps the graph from discarding its write as overwritten.
     pub fn preview(
-        &self, passes: &mut Passes, picture: BufferId, size: [u32; 2],
+        &self,
+        passes: &mut Passes,
+        picture: BufferId,
+        size: [u32; 2],
     ) -> Result<Image, Error> {
-        let kernel = self.to_image.as_ref().ok_or_else(|| Error::new(
-            Failure::Usage, "render.picture_out", "progressive preview needs GPU image output",
-            "set PictureOut::GpuImage before drawing",
-        ))?;
-        let image = self.gpu.image("progressive picture", ImageDesc::new(size[0], size[1], self.image_format))
+        let kernel = self.to_image.as_ref().ok_or_else(|| {
+            Error::new(
+                Failure::Usage,
+                "render.picture_out",
+                "progressive preview needs GPU image output",
+                "set PictureOut::GpuImage before drawing",
+            )
+        })?;
+        let image = self
+            .gpu
+            .image(
+                "progressive picture",
+                ImageDesc::new(size[0], size[1], self.image_format),
+            )
             .map_err(of_card)?;
         Self::pack_image(passes, kernel, picture, &image, size);
         Ok(image)
     }
 
-    fn pack_image(passes: &mut Passes, kernel: &Kernel, picture: BufferId, image: &Image, size: [u32; 2]) {
+    fn pack_image(
+        passes: &mut Passes,
+        kernel: &Kernel,
+        picture: BufferId,
+        image: &Image,
+        size: [u32; 2],
+    ) {
         let dst = passes.image(image);
-        passes.pass("pack_rgba8", kernel)
+        passes
+            .pass("pack_rgba8", kernel)
             .constants("params", &PackParams { size })
             .read("picture", picture)
             .write("out_image", dst)
@@ -171,8 +194,21 @@ impl PackOutput {
                     .to_image
                     .as_ref()
                     .expect("pack_rgba8 image kernel compiled");
-                let img = self.ring[self.ring_next].clone();
-                self.ring_next = (self.ring_next + 1) % self.ring.len();
+                let len = self.ring.len();
+                let ready = (0..len)
+                    .map(|offset| (self.ring_next + offset) % len)
+                    .find(|&index| !self.ring[index].is_shared());
+                let img = if let Some(index) = ready {
+                    self.ring_next = (index + 1) % len;
+                    self.ring[index].clone()
+                } else {
+                    self.gpu
+                        .image(
+                            "play_picture_in_flight",
+                            ImageDesc::new(size[0], size[1], self.image_format),
+                        )
+                        .map_err(of_card)?
+                };
                 Self::pack_image(passes, kernel, picture, &img, size);
                 Ok(PackedTarget::GpuImage(img))
             }

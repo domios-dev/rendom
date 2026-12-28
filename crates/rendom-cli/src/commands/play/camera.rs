@@ -79,14 +79,12 @@ impl FreeCamera {
         self.flight.is_some() || now - self.moved < Duration::from_millis(200)
     }
 
-    pub fn speed_feedback(&self, now: Instant) -> Option<String> {
-        (self.flying(now) || now - self.speed_changed < Duration::from_secs(1)).then(|| {
-            format!(
-                "Fly  {:.2}×  ·  {:.1} m/s",
-                self.multiplier,
-                self.speed * self.multiplier
-            )
-        })
+    pub fn speed_feedback(&self, now: Instant) -> String {
+        if self.flying(now) || now - self.speed_changed < Duration::from_millis(1500) {
+            format!("{:.1}×  Wheel to change", self.multiplier)
+        } else {
+            format!("{:.1}×", self.multiplier)
+        }
     }
 
     pub fn interrupt(&mut self) {

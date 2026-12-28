@@ -2,7 +2,11 @@
 
 mod camera;
 mod control;
+mod icons;
+mod panels;
 mod player;
+mod present;
+mod style;
 mod timeline;
 mod window;
 
@@ -28,7 +32,7 @@ pub const COMMANDS: &[Command] = &[Command {
     path: &["play"],
     topic: "play",
     summary: "Play and scrub a scene in film time.",
-    usage: "rendom play [--shot NAME] [--at MOMENT] [--paused] [--port PORT] [--tell JSON] [--scene FILE] [--time FILE] [--quality NAME] [--samples N] [--seconds S] [--once] [--uncapped] [--json]",
+    usage: "rendom play [--shot NAME] [--at MOMENT] [--paused] [--port PORT] [--tell JSON] [--scene FILE] [--time FILE] [--quality NAME] [--samples N] [--seconds S] [--once] [--uncapped] [--json]\nrendom play state|show|picture [--port PORT]",
     args: &[
         Arg {
             name: "--shot",
@@ -182,7 +186,7 @@ pub const COMMANDS: &[Command] = &[Command {
             when: "The playback window could not be opened.",
         },
     ],
-    next: "Edit and save the scene while playing, or render final frames with rendom render final.",
+    next: "Space plays or pauses; arrows stop and step; C switches camera; F focuses; F11 fills the screen. Esc backs out; close with the window cross or Alt+F4. Use rendom play state, show or picture, and rendom guide play for examples.",
     needs_gpu: true,
     run: Action::Json(run),
 }];
@@ -868,7 +872,7 @@ fn load_live(asked: &Asked, selection: &Selection) -> Result<LiveScene, Error> {
     {
         quality.size = size;
     }
-    let quality_note = fallback.then_some("Draft draws this scene's film distance forms");
+    let quality_note = fallback.then_some("Draft only: this scene has fluid shapes");
     if let Some(err) = Error::all(loaded.scene.check_time(&time.time))
         .or_else(|| Error::all(quality.check(&loaded.scene)))
     {

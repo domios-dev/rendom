@@ -31,6 +31,7 @@ pub(super) struct Input {
 pub(super) enum CameraAction {
     Toggle,
     Film,
+    Free,
     Focus([f32; 2]),
     Orbit([f32; 2]),
     Copy,
@@ -71,15 +72,29 @@ impl Input {
         }
     }
 
-    pub fn visible(&self, paused: bool, now: Instant) -> bool {
-        !self.hidden
-            && (self.help
-                || self.menu.is_some()
-                || self.dragging
-                || self.panning
-                || self.pressed.is_some()
-                || (paused && !self.fullscreen())
-                || now - self.last_move < Duration::from_secs(2))
+    pub fn opacity(&self, paused: bool, pinned: bool, now: Instant) -> u8 {
+        use super::style::iris::{FADE_MS, FULLSCREEN_IDLE_MS};
+        if self.hidden {
+            return 0;
+        }
+        if !self.fullscreen()
+            || paused
+            || pinned
+            || self.help
+            || self.menu.is_some()
+            || self.dragging
+            || self.panning
+            || self.pressed.is_some()
+        {
+            return 255;
+        }
+        let idle = now.saturating_duration_since(self.last_move);
+        let fade = idle.saturating_sub(Duration::from_millis(FULLSCREEN_IDLE_MS));
+        if !native::animations_enabled() && !fade.is_zero() {
+            return 0;
+        }
+        let remaining = (1.0 - fade.as_secs_f32() * 1000.0 / FADE_MS as f32).clamp(0.0, 1.0);
+        (255.0 * remaining.powi(3)).round() as u8
     }
 
     pub fn viewport(&self) -> Viewport {
@@ -117,6 +132,8 @@ impl Input {
         clock: &mut PlayClock,
         span: &ShotSpan,
         aspect: [u32; 2],
+        fluid: bool,
+        pinned: bool,
         displayed_frame: u32,
         free: bool,
         now: Instant,
@@ -277,7 +294,7 @@ impl Input {
         if mouse != self.mouse {
             self.last_move = now;
         }
-        let visible = self.visible(clock.is_paused(), now);
+        let visible = self.opacity(clock.is_paused(), pinned || free, now) != 0;
         let size = window.get_size();
         let scale = scale(window);
         let reserve = timeline::Layout::reserved(size, scale) as usize;
@@ -369,7 +386,7 @@ impl Input {
             .and_then(|(x, y)| {
                 layout
                     .filter(|_| visible)
-                    .and_then(|layout| layout.click(x, y, self.menu, aspect))
+                    .and_then(|layout| layout.click(x, y, self.menu, aspect, fluid))
             })
             .filter(|choice| *choice != Choice::Dismiss);
         let ruler = self.dragging
@@ -393,7 +410,7 @@ impl Input {
             if down && !self.mouse_down && !orbiting {
                 let click = layout
                     .filter(|_| visible)
-                    .and_then(|layout| layout.click(x, y, self.menu, aspect));
+                    .and_then(|layout| layout.click(x, y, self.menu, aspect, fluid));
                 self.pressed = click.filter(|choice| *choice != Choice::Dismiss);
                 change.redraw = true;
                 change.cancel_clean = true;
@@ -412,7 +429,13 @@ impl Input {
                         self.set_pixels(!self.pixels());
                         self.menu = None;
                     }
-                    Some(Choice::Camera) => change.camera = Some(CameraAction::Toggle),
+                    Some(Choice::Camera(on)) => {
+                        change.camera = Some(if on {
+                            CameraAction::Free
+                        } else {
+                            CameraAction::Film
+                        });
+                    }
                     Some(Choice::Fullscreen) => {
                         self.full(window, !self.fullscreen());
                         self.menu = None;
@@ -562,6 +585,7 @@ mod native {
     unsafe extern "system" {
         fn SetThreadDpiAwarenessContext(context: Handle) -> Handle;
         fn GetDpiForWindow(window: Handle) -> u32;
+        fn SystemParametersInfoW(action: u32, param: u32, value: *mut i32, flags: u32) -> i32;
         fn GetDpiForSystem() -> u32;
         fn GetSystemMetrics(index: i32) -> i32;
         fn SetCapture(window: Handle) -> Handle;
@@ -582,6 +606,12 @@ mod native {
         ) -> i32;
     }
 
+    pub(super) fn animations_enabled() -> bool {
+        let mut enabled = 1;
+        unsafe { SystemParametersInfoW(0x1042, 0, &mut enabled, 0) };
+        enabled != 0
+    }
+
     pub(in crate::commands::play) fn prepare() {
         // Per-monitor aware v2 gives the swapchain and mouse the same physical client pixels.
         unsafe {
@@ -590,6 +620,9 @@ mod native {
     }
 
     pub(in crate::commands::play) fn scale(window: &Window) -> f32 {
+        if option_env!("RENDOM_PLAY_IRIS_RASTER_PROOF") == Some("1") {
+            return 1.0;
+        }
         unsafe { GetDpiForWindow(window.get_window_handle()).max(96) as f32 / 96.0 }
     }
 
@@ -681,6 +714,10 @@ mod native {
                     {
                         return;
                     }
+                    if option_env!("RENDOM_PLAY_IRIS_RASTER_PROOF") == Some("1") {
+                        monitor.monitor.right = monitor.monitor.left + 1600;
+                        monitor.monitor.bottom = monitor.monitor.top + 900;
+                    }
                     let style = GetWindowLongW(handle, GWL_STYLE);
                     self.0 = Some((style, bounds));
                     (style & !OVERLAPPED, monitor.monitor)
@@ -702,6 +739,10 @@ mod native {
 
 #[cfg(not(windows))]
 mod native {
+    pub(super) fn animations_enabled() -> bool {
+        true
+    }
+
     use minifb::Window;
 
     pub(in crate::commands::play) fn prepare() {}

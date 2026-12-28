@@ -40,13 +40,8 @@ pub(super) fn aspect_of([w, h]: [u32; 2]) -> f32 {
     w as f32 / h as f32
 }
 
-pub(super) fn view_enabled(view: RenderView, fast: bool) -> bool {
-    view == RenderView::Film
-        || fast
-            && matches!(
-                view,
-                RenderView::Clay | RenderView::Depth | RenderView::Normals
-            )
+pub(super) fn view_enabled(view: RenderView, way: Way) -> bool {
+    view == RenderView::Film || matches!(way, Way::Fast | Way::Full)
 }
 
 pub(super) fn prepare_request(
@@ -94,15 +89,12 @@ pub(super) fn prepare_request(
     let settings = selected.quality != selection.quality
         || selected.size != selection.size
         || selected.manual_quality != selection.manual_quality;
-    let fast = if settings {
-        matches!(
-            selected.quality.as_str(),
-            Quality::FAST | Quality::FAST_HALF
-        )
+    let way = if settings {
+        super::super::resolve_quality(Some(&selected.quality), None)?.way
     } else {
-        scene.quality.way == Way::Fast
+        scene.quality.way
     };
-    if !view_enabled(selected.view, fast) {
+    if !view_enabled(selected.view, way) {
         return Err(request_error(format!(
             "{} is unavailable at this quality",
             selected.view.name()
@@ -212,7 +204,7 @@ pub(super) struct Snapshot {
     size: (usize, usize),
     bottom_space: u32,
     viewport: rendom_gpu::Viewport,
-    layers: Vec<(Image, (u32, u32))>,
+    layers: Vec<Panel>,
 }
 
 impl Snapshot {
@@ -233,7 +225,8 @@ impl Snapshot {
         let image = if controls {
             let (w, h) = (self.size.0 as u32, self.size.1 as u32);
             let film_h = h.saturating_sub(self.bottom_space).max(1);
-            let mut canvas = rendom_sheet::canvas::Canvas::new(w, h, [0; 3])?;
+            let mut canvas =
+                rendom_sheet::canvas::Canvas::new(w, h, super::super::style::iris::BACKGROUND)?;
             let (x, y, sw, sh) = match self.viewport {
                 rendom_gpu::Viewport::Fit => {
                     let fit =
@@ -263,18 +256,25 @@ impl Snapshot {
             if film_h < h {
                 canvas.fill_rect(0, film_h as i32, w as i32, (h - film_h) as i32, [0; 3]);
             }
-            for (layer, (x, y)) in self.layers {
-                let info = layer.desc();
-                let pixels = read_picture(gpu, &layer)?;
-                canvas.blit_rgb8_resized(
-                    &pixels,
-                    info.width,
-                    info.height,
-                    x as i32,
-                    y as i32,
-                    info.width,
-                    info.height,
-                );
+            for layer in self.layers {
+                for (i, &[b, g, r, a]) in layer.pixels.as_chunks::<4>().0.iter().enumerate() {
+                    let x = (layer.at.0 + i as u32 % layer.width) as i32;
+                    let y = (layer.at.1 + i as u32 / layer.width) as i32;
+                    let Some(below) = canvas.get_pixel(x, y) else {
+                        continue;
+                    };
+                    let opacity = u32::from(layer.opacity);
+                    let blend = |above: u8, below: u8| {
+                        let top = u32::from(above) * opacity * 255;
+                        let bottom = u32::from(below) * (65025 - u32::from(a) * opacity);
+                        ((top + bottom + 32512) / 65025).min(255) as u8
+                    };
+                    canvas.set_pixel(
+                        x,
+                        y,
+                        [blend(r, below[0]), blend(g, below[1]), blend(b, below[2])],
+                    );
+                }
             }
             canvas.into_image()?
         } else {

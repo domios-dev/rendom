@@ -618,6 +618,10 @@ impl Image {
     pub fn is(&self, other: &Image) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
+    /// Whether a presenter, readback or queued GPU operation still holds the image.
+    pub fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
+    }
     pub fn name(&self) -> &str {
         &self.0.name
     }

@@ -48,7 +48,7 @@ pub struct Swapchain {
 }
 
 /// How the picture is placed within the client area.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Viewport {
     #[default]
     Fit,
@@ -400,6 +400,26 @@ impl Swapchain {
         viewport: Viewport,
         bottom_space: u32,
     ) -> Result<bool> {
+        self.present_view_with_background(
+            src,
+            window_size,
+            overlays,
+            viewport,
+            bottom_space,
+            [0; 3],
+        )
+    }
+
+    /// Presents with the specified sRGB colour in unused client space.
+    pub fn present_view_with_background(
+        &mut self,
+        src: &Image,
+        window_size: (u32, u32),
+        overlays: &[Overlay<'_>],
+        viewport: Viewport,
+        bottom_space: u32,
+        background: [u8; 3],
+    ) -> Result<bool> {
         let core = self.core.clone();
         core.alive()?;
         if window_size.0 == 0 || window_size.1 == 0 {
@@ -562,14 +582,15 @@ impl Swapchain {
             );
 
             if need_clear {
-                let black = vk::ClearColorValue {
-                    float32: [0.0, 0.0, 0.0, 1.0],
+                let [r, g, b] = background.map(|channel| f32::from(channel) / 255.0);
+                let background = vk::ClearColorValue {
+                    float32: [r, g, b, 1.0],
                 };
                 core.dev.cmd_clear_color_image(
                     cb,
                     swap_img,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &black,
+                    &background,
                     &[WHOLE],
                 );
                 let clear_to_blit = [vk::ImageMemoryBarrier2::default()

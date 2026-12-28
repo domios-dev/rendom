@@ -1,21 +1,14 @@
 use super::ShotSpan;
 use rendom_core::Error;
-use rendom_gpu::{Buffer, Device, Format, Image, ImageDesc, Memory, Overlay};
 use rendom_render::Quality;
 use rendom_sheet::canvas::Canvas;
 use rendom_sheet::font::Typeface;
 
-const BG: [u8; 3] = [0x1b, 0x1c, 0x1f];
-const RULER: [u8; 3] = [0x23, 0x25, 0x29];
-const TICK: [u8; 3] = [0x4a, 0x4d, 0x54];
-const TEXT: [u8; 3] = [0xc9, 0xcc, 0xd1];
-const DIM: [u8; 3] = [0x7e, 0x83, 0x8c];
-const ACCENT: [u8; 3] = [0xf2, 0xa5, 0x41];
-const HOT: [u8; 3] = [0x2d, 0x30, 0x35];
-const RANGE: [u8; 3] = [0x49, 0x3c, 0x2d];
+use super::style::iris::*;
+use std::sync::Arc;
 
-pub(super) const ROW_HEIGHT: f32 = 44.0;
-const QUALITIES: [&str; 3] = [Quality::FAST, Quality::DEFAULT, Quality::FILM];
+pub(super) use super::style::iris::ROW_HEIGHT;
+const QUALITIES: [&str; 3] = [Quality::DEFAULT, Quality::FAST, Quality::FILM];
 const RESOLUTIONS: [[u32; 2]; 4] = [[960, 540], [1920, 1080], [3840, 2160], [1080, 1920]];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,7 +43,7 @@ pub(super) enum Choice {
     Resolution([u32; 2]),
     Pixels,
     Fullscreen,
-    Camera,
+    Camera(bool),
     View(rendom_render::View),
     Dismiss,
 }
@@ -67,10 +60,20 @@ pub(super) fn same_shape([w, h]: [u32; 2], [x, y]: [u32; 2]) -> bool {
     u64::from(w) * u64::from(y) == u64::from(h) * u64::from(x)
 }
 
+#[derive(Clone)]
+pub(super) struct Panel {
+    pub id: usize,
+    pub at: (u32, u32),
+    pub width: u32,
+    pub height: u32,
+    pub opacity: u8,
+    /// Premultiplied BGRA, one top-down row at a time.
+    pub pixels: Arc<[u8]>,
+}
+
 #[derive(Default)]
 struct Surface {
-    image: Option<(Image, Buffer)>,
-    rgba: Vec<u8>,
+    pixels: Arc<[u8]>,
 }
 
 pub(super) struct Timeline {
@@ -78,6 +81,7 @@ pub(super) struct Timeline {
     note: Surface,
     popup: Surface,
     top: Surface,
+    camera: Surface,
     badge: Surface,
     font: Typeface,
 }
@@ -94,6 +98,7 @@ impl Default for Timeline {
             note: Surface::default(),
             popup: Surface::default(),
             top: Surface::default(),
+            camera: Surface::default(),
             badge: Surface::default(),
             font: Typeface::from_bytes(font),
         }
@@ -108,7 +113,8 @@ pub(super) struct View<'a> {
     pub draw_ms: f64,
     pub paused: bool,
     pub refining: bool,
-    pub visible: bool,
+    pub opacity: u8,
+    pub error: bool,
     pub loop_range: Option<(u32, u32)>,
     pub help: Option<&'a str>,
     pub status: Option<&'a str>,
@@ -123,7 +129,8 @@ pub(super) struct Controls<'a> {
     pub pixels: bool,
     pub fullscreen: bool,
     pub view: rendom_render::View,
-    pub fast: bool,
+    pub way: rendom_render::Way,
+    pub fluid: bool,
     pub menu: Option<Menu>,
     pub hovered: Option<Choice>,
     pub pressed: Option<Choice>,
@@ -137,6 +144,9 @@ pub(super) struct Layout {
     scale: f32,
     left: i32,
     right: i32,
+    inset: i32,
+    gap: i32,
+    narrow: bool,
 }
 
 impl Layout {
@@ -144,16 +154,23 @@ impl Layout {
         let px = |value: f32| (value * scale).round() as i32;
         let width = size.0 as i32;
         let height = px(ROW_HEIGHT);
-        let compact = width < px(550.0);
-        let left = px(if compact { 184.0 } else { 238.0 });
-        let right = width - px(if compact { 181.0 } else { 255.0 });
-        (left + px(22.0) < right && size.1 >= height as usize).then_some(Self {
+        let narrow = width < px(1600.0);
+        let choose = |(small, large)| px(if narrow { small } else { large });
+        let inset = choose(ROW_INSET);
+        let gap = choose(ROW_GROUP_GAP);
+        let left = inset + px(5.0 * TRANSPORT_TARGET + 4.0 * TRANSPORT_GAP) + gap;
+        let controls = px(CONTROL_WIDTHS.iter().sum::<f32>()) + 3 * gap;
+        let right = width - inset - controls - 2 * gap - px(TIME_GROUP);
+        (left + px(PLAYHEAD_CATCH) < right && size.1 >= height as usize).then_some(Self {
             width,
             top: size.1 as i32 - height,
             height,
             scale,
             left,
             right,
+            inset,
+            gap,
+            narrow,
         })
     }
 
@@ -165,102 +182,112 @@ impl Layout {
         Self::new(size, scale).map_or(0, |layout| layout.height as u32)
     }
 
-    fn compact(self) -> bool {
-        self.width < self.px(550.0)
-    }
-
     fn transport(self) -> [(i32, i32); 5] {
-        let units = if self.compact() {
-            [
-                (3.0, 17.0),
-                (20.0, 17.0),
-                (37.0, 25.0),
-                (62.0, 17.0),
-                (79.0, 17.0),
-            ]
-        } else {
-            [
-                (7.0, 23.0),
-                (30.0, 23.0),
-                (53.0, 30.0),
-                (83.0, 23.0),
-                (106.0, 23.0),
-            ]
-        };
-        units.map(|(x, w)| (self.px(x), self.px(w)))
+        std::array::from_fn(|i| {
+            (
+                self.inset + self.px(i as f32 * (TRANSPORT_TARGET + TRANSPORT_GAP)),
+                self.px(TRANSPORT_TARGET),
+            )
+        })
     }
 
     fn controls(self) -> [(i32, i32); 4] {
-        let widths = if self.compact() {
-            [42.0, 63.0, 31.0, 23.0]
-        } else {
-            [64.0, 91.0, 42.0, 30.0]
-        };
-        let mut x = self.right + self.px(6.0);
-        widths.map(|width| {
+        let mut x = self.right + self.gap * 2 + self.px(TIME_GROUP);
+        CONTROL_WIDTHS.map(|width| {
             let item = (x, self.px(width));
-            x += item.1 + self.px(3.0);
+            x += item.1 + self.gap;
             item
         })
     }
 
-    fn top_group(self) -> (i32, i32, i32, i32) {
-        let w = self.px(174.0);
+    fn top_group(self) -> (i32, i32) {
+        let (small, large) = TOP_RIGHT_INSET;
+        let inset = self.px(if self.narrow { small } else { large });
+        let width = VIEW_WIDTH + CAMERA_SEGMENTS_WIDTH + PATH_SLOT_WIDTH + 2.0 * TOP_CONTROL_GAP;
+        (self.width - self.px(width) - inset, inset)
+    }
+
+    fn popup_shape(self, menu: Menu, fluid: bool) -> (i32, i32, i32, i32) {
+        let px = |u| self.px(u);
+        let width = px(MENU_WIDTH);
+        let header = if menu == Menu::Quality { px(24.0) } else { 0 };
+        let reason = if menu == Menu::Quality && fluid {
+            px(42.0)
+        } else {
+            0
+        };
+        let height =
+            px(2.0 * MENU_INSET) + header + reason + px(MENU_ITEM_HEIGHT) * options(menu) as i32;
+        let (x, y) = if menu == Menu::View {
+            let (x, y) = self.top_group();
+            (x, y + px(TOP_CONTROL_HEIGHT + MENU_GAP))
+        } else {
+            let (x, w) = self.controls()[if menu == Menu::Quality { 0 } else { 1 }];
+            (x + w - width, self.top - px(MENU_GAP) - height)
+        };
         (
-            self.width - w - self.px(12.0),
-            self.px(12.0),
-            w,
-            self.px(28.0),
+            x.clamp(
+                px(MENU_EDGE_INSET),
+                (self.width - width - px(MENU_EDGE_INSET)).max(px(MENU_EDGE_INSET)),
+            ),
+            y.max(0),
+            width,
+            height,
         )
     }
 
-    fn box_for(self, menu: Menu) -> (i32, i32) {
-        if menu == Menu::View {
-            return (self.top_group().0, self.px(66.0));
-        }
-        self.controls()[match menu {
-            Menu::Quality => 0,
-            Menu::Resolution => 1,
-            Menu::View => unreachable!(),
-        }]
-    }
-
-    fn popup_shape(self, menu: Menu) -> (i32, i32, i32, i32) {
-        let (x, width) = self.box_for(menu);
-        if menu == Menu::View {
-            return (
-                x,
-                self.px(44.0),
-                self.px(140.0),
-                self.px(30.0) * options(menu) as i32,
-            );
-        }
-        let height = (self.px(ROW_HEIGHT) * options(menu) as i32).min(self.top);
-        (x, self.top - height, width.max(self.px(80.0)), height)
-    }
-
-    pub fn click(self, x: f32, y: f32, menu: Option<Menu>, aspect: [u32; 2]) -> Option<Choice> {
+    pub fn click(
+        self,
+        x: f32,
+        y: f32,
+        menu: Option<Menu>,
+        aspect: [u32; 2],
+        fluid: bool,
+    ) -> Option<Choice> {
         let (x, y) = (x as i32, y as i32);
-        let (tx, ty, tw, th) = self.top_group();
-        if (ty..ty + th).contains(&y) && (tx..tx + tw).contains(&x) {
-            return Some(if x < tx + self.px(66.0) {
-                Choice::Menu(Menu::View)
-            } else {
-                Choice::Camera
-            });
-        }
-        if menu == Some(Menu::View) {
-            let (left, top, width, height) = self.popup_shape(Menu::View);
-            if (top..top + height).contains(&y) && (left..left + width).contains(&x) {
-                let item = ((y - top) / self.px(30.0)) as usize;
-                return rendom_render::View::ALL
-                    .get(item)
-                    .copied()
-                    .map(Choice::View);
+        let contains = |(left, width)| (left..left + width).contains(&x);
+        if let Some(menu) = menu {
+            let (left, top, width, height) = self.popup_shape(menu, fluid);
+            if (top..top + height).contains(&y) && contains((left, width)) {
+                let header = if menu == Menu::Quality {
+                    self.px(24.0)
+                } else {
+                    0
+                };
+                let content = y - top - self.px(MENU_INSET) - header;
+                if content < 0 {
+                    return Some(Choice::Dismiss);
+                }
+                let index = (content / self.px(MENU_ITEM_HEIGHT)) as usize;
+                return match menu {
+                    Menu::Quality => QUALITIES.get(index).map(|name| Choice::Quality(name)),
+                    Menu::View => rendom_render::View::ALL
+                        .get(index)
+                        .copied()
+                        .map(Choice::View),
+                    Menu::Resolution => RESOLUTIONS
+                        .get(index)
+                        .copied()
+                        .filter(|&size| same_shape(size, aspect))
+                        .map(Choice::Resolution),
+                }
+                .or(Some(Choice::Dismiss));
             }
         }
-        let contains = |(left, width)| (left..left + width).contains(&x);
-        if (self.top..self.top + self.height).contains(&y) {
+        let (tx, ty) = self.top_group();
+        if (ty..ty + self.px(TOP_CONTROL_HEIGHT)).contains(&y) {
+            let view = self.px(VIEW_WIDTH);
+            if contains((tx, view)) {
+                return Some(Choice::Menu(Menu::View));
+            }
+            let left = tx + view + self.px(TOP_CONTROL_GAP);
+            let half = self.px(CAMERA_SEGMENTS_WIDTH) / 2;
+            if contains((left, half * 2)) {
+                return Some(Choice::Camera(x >= left + half));
+            }
+        }
+        let button_top = self.top + (self.height - self.px(CONTROL_HEIGHT)) / 2;
+        if (button_top..button_top + self.px(CONTROL_HEIGHT)).contains(&y) {
             for (bounds, button) in self.transport().into_iter().zip(TRANSPORT) {
                 if contains(bounds) {
                     return Some(Choice::Transport(button));
@@ -278,28 +305,15 @@ impl Layout {
                 }
             }
         }
-        let menu = menu?;
-        let (left, top, width, _) = self.popup_shape(menu);
-        if (top..self.top).contains(&y) && contains((left, width)) {
-            let index = ((y - top) / self.px(ROW_HEIGHT)) as usize;
-            return match menu {
-                Menu::Quality => QUALITIES.get(index).map(|name| Choice::Quality(name)),
-                Menu::View => None,
-                Menu::Resolution => RESOLUTIONS
-                    .get(index)
-                    .copied()
-                    .filter(|&size| same_shape(size, aspect))
-                    .map(Choice::Resolution),
-            };
-        }
-        Some(Choice::Dismiss)
+        menu.map(|_| Choice::Dismiss)
     }
 
     pub fn hit(&self, x: f32, y: f32) -> bool {
-        x >= self.left as f32 - 4.0
-            && x <= self.right as f32 + 4.0
-            && y >= (self.top + self.px(6.0)) as f32
-            && y < (self.top + self.px(38.0)) as f32
+        let margin = self.px(PLAYHEAD_CATCH / 2.0) as f32;
+        x >= self.left as f32 - margin
+            && x <= self.right as f32 + margin
+            && y >= self.top as f32
+            && y < (self.top + self.px(SCRUB_REGION_HEIGHT)) as f32
     }
 
     pub fn frame_at(&self, x: f32, span: &ShotSpan) -> u32 {
@@ -317,24 +331,28 @@ impl Layout {
     }
 }
 
-fn rounded(canvas: &mut Canvas, x: i32, y: i32, w: i32, h: i32, r: i32, colour: [u8; 3]) {
-    let r = r.min(w / 2).min(h / 2).max(0);
-    for dy in 0..h {
-        let offset = (r - dy.min(h - dy - 1)).max(0);
-        let inset = r - ((r * r - offset * offset) as f32).sqrt().round() as i32;
-        canvas.fill_rect(x + inset, y + dy, w - inset * 2, 1, colour);
+fn coverage(x: i32, y: i32, w: i32, h: i32, radius: i32) -> f32 {
+    if radius == 0 {
+        return 1.0;
     }
+    let r = radius.min(w / 2).min(h / 2) as f32;
+    let dx = (r - (x.min(w - 1 - x) as f32 + 0.5)).max(0.0);
+    let dy = (r - (y.min(h - 1 - y) as f32 + 0.5)).max(0.0);
+    (r + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0)
 }
 
-fn triangle(canvas: &mut Canvas, x: i32, y: i32, r: i32, right: bool, colour: [u8; 3]) {
-    for dy in -r..=r {
-        let width = (r - dy.abs()).max(0) + 1;
-        let left = if right {
-            x - r / 2
+fn rounded(canvas: &mut Canvas, x: i32, y: i32, w: i32, h: i32, r: i32, colour: [u8; 3]) {
+    for dy in 0..h {
+        if dy >= r && dy < h - r {
+            canvas.fill_rect(x, y + dy, w, 1, colour);
         } else {
-            x + r / 2 - width + 1
-        };
-        canvas.fill_rect(left, y + dy, width, 1, colour);
+            for dx in 0..w {
+                let alpha = (255.0 * coverage(dx, dy, w, h, r)).round() as u8;
+                if alpha != 0 {
+                    canvas.blend_pixel(x + dx, y + dy, colour, alpha);
+                }
+            }
+        }
     }
 }
 
@@ -342,37 +360,48 @@ fn paint_transport(canvas: &mut Canvas, layout: Layout, view: &View<'_>) {
     let px = |u| layout.px(u);
     for ((x, width), button) in layout.transport().into_iter().zip(TRANSPORT) {
         let action = Some(Choice::Transport(button));
-        if view.controls.hovered == action || view.controls.pressed == action {
-            let colour = if view.controls.pressed == action {
-                TICK
+        if let Some(colour) = state_fill(view, action, false) {
+            rounded(
+                canvas,
+                x,
+                px((ROW_HEIGHT - TRANSPORT_TARGET) / 2.0),
+                width,
+                px(TRANSPORT_TARGET),
+                px(BUTTON_RADIUS),
+                colour,
+            );
+        }
+        let icon = match button {
+            Transport::Start => &super::icons::START,
+            Transport::Back => &super::icons::FRAME_BACK,
+            Transport::Play if !view.paused => &super::icons::PAUSE,
+            Transport::Play => &super::icons::PLAY,
+            Transport::Forward => &super::icons::FRAME_FORWARD,
+            Transport::End => &super::icons::END,
+        };
+        icon.paint(
+            canvas,
+            x + width / 2,
+            layout.height / 2,
+            px(ICON_SIZE),
+            if button == Transport::Play {
+                ACTIVE_ORANGE
             } else {
-                HOT
-            };
-            rounded(canvas, x, px(8.0), width, px(28.0), px(4.0), colour);
-        }
-        let centre = x + width / 2;
-        let mid = px(22.0);
-        let thin = px(1.0).max(1);
-        match button {
-            Transport::Play if !view.paused => {
-                for shift in [-4.0, 2.0] {
-                    canvas.fill_rect(centre + px(shift), mid - px(6.0), px(3.0), px(12.0), ACCENT);
-                }
-            }
-            Transport::Play => triangle(canvas, centre, mid, px(7.0), true, ACCENT),
-            other => {
-                let right = matches!(other, Transport::Forward | Transport::End);
-                triangle(canvas, centre, mid, px(5.0), right, TEXT);
-                if matches!(other, Transport::Start | Transport::End) {
-                    let x = if right {
-                        centre + px(5.0)
-                    } else {
-                        centre - px(6.0)
-                    };
-                    canvas.fill_rect(x, mid - px(5.0), thin, px(10.0), TEXT);
-                }
-            }
-        }
+                MAIN_TEXT
+            },
+        );
+    }
+}
+
+fn state_fill(view: &View<'_>, action: Option<Choice>, selected: bool) -> Option<[u8; 3]> {
+    if view.controls.pressed == action {
+        Some(PRESSED_FILL)
+    } else if view.controls.hovered == action {
+        Some(HOVER_FILL)
+    } else if selected {
+        Some(ACTIVE_DARK_FILL)
+    } else {
+        None
     }
 }
 
@@ -405,147 +434,228 @@ fn paint_ruler(font: &Typeface, canvas: &mut Canvas, layout: Layout, view: &View
     let px = |u| layout.px(u);
     let span = view.span;
     let x_at = |frame| layout.x_at(frame, span);
-    let left = layout.left;
-    let right = layout.right;
-    rounded(
-        canvas,
+    let (left, right) = (layout.left, layout.right);
+    canvas.fill_rect(
         left,
-        px(11.0),
-        right - left + 1,
-        px(22.0),
-        px(4.0),
-        RULER,
+        px(RAIL_CENTER - RAIL_HEIGHT / 2.0),
+        right - left,
+        px(RAIL_HEIGHT),
+        BASE_TRACK,
     );
+    let thin = px(PANEL_EDGE_WIDTH).max(1);
+    let label_size = HELP_LABEL * layout.scale;
+    let mut label_right = left;
     if let Some((first, last)) = view.loop_range {
         canvas.fill_rect(
             x_at(first),
-            px(12.0),
-            (x_at(last) - x_at(first) + 1).max(1),
-            px(20.0),
-            RANGE,
+            px(RAIL_CENTER - 0.5),
+            (x_at(last) - x_at(first)).max(1),
+            thin,
+            TIME_RANGE_EDGES,
         );
+        for (frame, label, align) in [(first, "A", 0), (last, "B", 1)] {
+            let x = x_at(frame);
+            canvas.fill_rect(x, px(LOOP_TOP), thin, px(LOOP_HEIGHT), TIME_RANGE_EDGES);
+            let width = font.measure(label, label_size).0 as i32;
+            font.draw(
+                canvas,
+                x + if align == 0 {
+                    px(3.0)
+                } else {
+                    -width - px(3.0)
+                },
+                px(LOOP_TOP - 1.0),
+                label,
+                label_size,
+                SECONDARY_TEXT,
+            );
+        }
     }
     let per_frame = f64::from(right - left) / f64::from((span.len() - 1).max(1));
     let per_second = per_frame * span.fps;
     if per_frame >= f64::from(px(4.0)) {
         for frame in span.start_frame..span.end_frame {
-            canvas.fill_rect(x_at(frame), px(29.0), 1, px(3.0), TICK);
+            canvas.fill_rect(x_at(frame), px(22.0), thin, px(2.0), BASE_TRACK);
         }
     }
     let second_first = (f64::from(span.start_frame) / span.fps).ceil() as u64;
     let second_last = (f64::from(span.end_frame - 1) / span.fps).floor() as u64;
-    let label_spacing = (f64::from(px(52.0)) / per_second.max(0.01)).ceil() as u64;
-    let tick_every = ((f64::from(px(6.0)) / per_second.max(0.01)).ceil() as u64).max(1);
-    let label_every = label_spacing.max(tick_every).next_power_of_two();
-    let first_tick = second_first.div_ceil(tick_every) * tick_every;
-    for second in (first_tick..=second_last).step_by(tick_every as usize) {
+    let minimum = f64::from(px(TICK_LABEL_SPACING)) / per_second.max(0.00001);
+    let every = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600]
+        .into_iter()
+        .find(|&seconds| seconds as f64 >= minimum)
+        .unwrap_or(7200);
+    let tick_every = if per_second > f64::from(px(7.0)) {
+        1
+    } else {
+        every
+    };
+    for second in
+        (second_first.div_ceil(tick_every) * tick_every..=second_last).step_by(tick_every as usize)
+    {
         let x = x_at((second as f64 * span.fps).round() as u32);
-        let label_here = second % label_every < tick_every;
-        canvas.fill_rect(
-            x,
-            px(if label_here { 25.0 } else { 28.0 }),
-            1,
-            px(6.0),
-            TICK,
-        );
-        if label_here {
+        canvas.fill_rect(x, px(20.0), thin, px(4.0), BASE_TRACK);
+        if second % every == 0 {
             let label = if second >= 60 {
                 format!("{}:{:02}", second / 60, second % 60)
             } else {
-                format!("{second}")
+                format!("{second} s")
             };
-            if x + px(30.0) < right {
+            let width = font.measure(&label, label_size).0 as i32;
+            if x >= label_right && x + width <= right + px(2.0) {
                 font.draw(
                     canvas,
-                    x + px(3.0),
-                    px(11.0),
+                    x,
+                    px(TICK_LABEL_TOP),
                     &label,
-                    10.0 * layout.scale,
-                    DIM,
+                    label_size,
+                    SECONDARY_TEXT,
                 );
+                label_right = x + width;
             }
         }
     }
     if span.cuts.len() > 1 {
-        let mut last_label = left;
+        let mut next = left;
         for cut in &span.cuts {
             let x = x_at(cut.first);
-            canvas.fill_rect(x, px(12.0), 1, px(20.0), DIM);
-            let name = &cut.name;
-            let width = font.measure(name, 10.0 * layout.scale).0 as i32;
-            if view.help.is_none() && x >= last_label && x + width + px(6.0) < right {
-                canvas.fill_rect(x + px(2.0), px(12.0), width + px(3.0), px(12.0), RULER);
+            canvas.fill_rect(x, px(7.0), thin, px(11.0), TIME_RANGE_EDGES);
+            let width = font.measure(&cut.name, label_size).0 as i32;
+            if x >= next
+                && x + width + px(8.0) < right
+                && (x - x_at(view.cursor_frame)).abs() > px(PLAYHEAD_CATCH)
+            {
                 font.draw(
                     canvas,
                     x + px(4.0),
-                    px(11.0),
-                    name,
-                    10.0 * layout.scale,
-                    TEXT,
+                    0,
+                    &cut.name,
+                    label_size,
+                    SECONDARY_TEXT,
                 );
-                last_label = x + width + px(12.0);
+                next = x + width + px(TICK_LABEL_SPACING);
             }
         }
     }
     let cursor = x_at(view.cursor_frame);
-    let handle = px(11.0);
     rounded(
         canvas,
-        cursor - handle / 2,
-        px(6.0),
-        handle,
-        px(8.0),
-        px(3.0),
-        ACCENT,
+        cursor - px(PLAYHEAD_SIZE.0) / 2,
+        px(PLAYHEAD_TOP),
+        px(PLAYHEAD_SIZE.0),
+        px(PLAYHEAD_SIZE.1),
+        px(PLAYHEAD_RADIUS),
+        ACTIVE_ORANGE,
     );
-    canvas.fill_rect(cursor, px(12.0), px(1.0).max(1), px(21.0), ACCENT);
+    canvas.fill_rect(
+        left,
+        px(NAVIGATOR_TOP),
+        right - left,
+        px(NAVIGATOR_HEIGHT),
+        NAVIGATOR_BED,
+    );
+    canvas.stroke_rect_inside(
+        left,
+        px(NAVIGATOR_TOP),
+        right - left,
+        px(NAVIGATOR_HEIGHT),
+        thin,
+        NAVIGATOR_EDGE,
+    );
+    canvas.fill_rect(
+        left + thin,
+        px(NAVIGATOR_TOP) + thin,
+        (right - left - 2 * thin).max(0),
+        (px(NAVIGATOR_HEIGHT) - 2 * thin).max(0),
+        NAVIGATOR_VISIBLE_RANGE,
+    );
+    for x in [left, right - px(NAVIGATOR_GRIP.0)] {
+        rounded(
+            canvas,
+            x,
+            px(NAVIGATOR_TOP - (NAVIGATOR_GRIP.1 - NAVIGATOR_HEIGHT) / 2.0),
+            px(NAVIGATOR_GRIP.0),
+            px(NAVIGATOR_GRIP.1),
+            thin,
+            TIME_RANGE_EDGES,
+        );
+    }
+}
+
+fn quality_label(name: &str) -> &str {
+    match name {
+        Quality::DEFAULT => "Draft",
+        Quality::FAST => "Fast",
+        Quality::FILM => "Final",
+        other => other,
+    }
+}
+
+fn view_label(mode: rendom_render::View) -> &'static str {
+    match mode {
+        rendom_render::View::Film => "Film",
+        rendom_render::View::Clay => "Clay",
+        rendom_render::View::Wire => "Wire",
+        rendom_render::View::Depth => "Depth",
+        rendom_render::View::Normals => "Normals",
+        rendom_render::View::Light => "Light",
+    }
+}
+
+fn resolution_label([w, h]: [u32; 2]) -> String {
+    if w * 9 == h * 16 {
+        format!("{h}p")
+    } else {
+        format!("{w}×{h}")
+    }
 }
 
 impl Timeline {
     pub fn draw(
         &mut self,
-        gpu: &Device,
         size: (usize, usize),
         scale: f32,
         view: View<'_>,
-    ) -> Result<Vec<Overlay<'_>>, Error> {
+    ) -> Result<Vec<Panel>, Error> {
+        use super::icons;
         let Some(layout) = Layout::new(size, scale) else {
             return Ok(Vec::new());
         };
         let px = |value| layout.px(value);
         let font = &self.font;
-        let mut overlays = Vec::with_capacity(5);
-        if view.visible {
-            let mut canvas = Canvas::new(size.0 as u32, layout.height as u32, BG)?;
+        let mut panels = Vec::with_capacity(6);
+        if view.opacity != 0 {
+            let bg = if view.controls.fullscreen {
+                OVERLAY_PANEL
+            } else {
+                ROW
+            };
+            let base = if view.controls.fullscreen {
+                OVERLAY_ALPHA
+            } else {
+                255
+            };
+            let mut canvas = Canvas::new(size.0 as u32, layout.height as u32, bg)?;
             paint_transport(&mut canvas, layout, &view);
-            let sec = (f64::from(view.frame) / view.span.fps).floor() as u64;
-            let sub = view
-                .frame
-                .saturating_sub((sec as f64 * view.span.fps).ceil() as u32);
-            let tc = format!("{:02}:{:02}:{sub:02}", sec / 60, sec % 60);
-            let x = px(if layout.compact() { 99.0 } else { 138.0 });
-            let font_size = if layout.compact() { 11.0 } else { 13.0 } * scale;
-            let end = tabular(font, &mut canvas, x, px(13.0), &tc, font_size, DIM);
+            paint_ruler(font, &mut canvas, layout, &view);
+            let y = px((ROW_HEIGHT - 16.0) / 2.0);
+            let time = format!("{:.3} s", f64::from(view.frame) / view.span.fps);
+            let x = layout.right + layout.gap;
+            let number_size = TIME_LABEL * scale;
+            let end = tabular(font, &mut canvas, x, y, &time, number_size, MAIN_TEXT);
             tabular(
                 font,
                 &mut canvas,
-                end + px(8.0),
-                px(13.0),
-                &view.frame.to_string(),
-                font_size,
-                TEXT,
+                end + px(BADGE_GAP),
+                y,
+                &format!("F {:05}", view.frame),
+                number_size,
+                SECONDARY_TEXT,
             );
-            paint_ruler(font, &mut canvas, layout, &view);
-            let [w, h] = view.controls.resolution;
-            let quality = view.controls.selected;
             let captions = [
-                quality.into(),
-                format!("{w}×{h}"),
-                if view.controls.pixels {
-                    "1:1".into()
-                } else {
-                    "Fit".into()
-                },
+                quality_label(view.controls.selected).to_owned(),
+                resolution_label(view.controls.resolution),
+                "1:1".to_owned(),
                 String::new(),
             ];
             let choices = [
@@ -554,64 +664,80 @@ impl Timeline {
                 Choice::Pixels,
                 Choice::Fullscreen,
             ];
+            let top = px((ROW_HEIGHT - CONTROL_HEIGHT) / 2.0);
             for (index, ((x, width), text)) in
                 layout.controls().into_iter().zip(captions).enumerate()
             {
-                let choice = Some(choices[index]);
-                let selected = match choices[index] {
+                let action = choices[index];
+                let selected = match action {
                     Choice::Menu(menu) => view.controls.menu == Some(menu),
                     Choice::Pixels => view.controls.pixels,
                     Choice::Fullscreen => view.controls.fullscreen,
                     _ => false,
                 };
-                if view.controls.hovered == choice || view.controls.pressed == choice || selected {
-                    rounded(&mut canvas, x, px(8.0), width, px(28.0), px(4.0), HOT);
+                if let Some(colour) = state_fill(&view, Some(action), selected) {
+                    rounded(
+                        &mut canvas,
+                        x,
+                        top,
+                        width,
+                        px(CONTROL_HEIGHT),
+                        px(BUTTON_RADIUS),
+                        colour,
+                    );
                 }
-                let colour = if selected { ACCENT } else { TEXT };
+                let colour = if selected { ACTIVE_ORANGE } else { MAIN_TEXT };
                 if index < 3 {
-                    let font_size = if layout.compact() { 10.0 } else { 12.0 } * scale;
-                    font.draw(&mut canvas, x + px(5.0), px(13.0), &text, font_size, colour);
+                    let text_x = if index == 2 {
+                        x + (width - font.measure(&text, MAIN_LABEL * scale).0 as i32) / 2
+                    } else {
+                        x + px(MENU_ITEM_PAD)
+                    };
+                    font.draw(
+                        &mut canvas,
+                        text_x,
+                        px((ROW_HEIGHT - 18.0) / 2.0),
+                        &text,
+                        MAIN_LABEL * scale,
+                        colour,
+                    );
                     if index < 2 {
-                        let caret = x + width - px(12.0);
-                        for (row, len) in [9, 7, 5, 3, 1].into_iter().enumerate() {
-                            canvas.fill_rect(
-                                caret + row as i32,
-                                px(21.0) + row as i32,
-                                len,
-                                1,
-                                DIM,
-                            );
-                        }
+                        let icon = if selected {
+                            &icons::CHEVRON_UP
+                        } else {
+                            &icons::CHEVRON_DOWN
+                        };
+                        icon.paint(
+                            &mut canvas,
+                            x + width - px(TOP_CONTROL_PAD),
+                            layout.height / 2,
+                            px(CHEVRON_SIZE),
+                            SECONDARY_TEXT,
+                        );
                     }
                 } else {
-                    let mid = x + width / 2;
-                    let arm = px(4.0);
-                    for sx in [-1, 1] {
-                        for sy in [-1, 1] {
-                            let ox = mid + sx * px(6.0);
-                            let oy = px(22.0) + sy * px(5.0);
-                            canvas.fill_rect(
-                                if sx < 0 { ox } else { ox - arm + 1 },
-                                oy,
-                                arm,
-                                1,
-                                colour,
-                            );
-                            canvas.fill_rect(
-                                ox,
-                                if sy < 0 { oy } else { oy - arm + 1 },
-                                1,
-                                arm,
-                                colour,
-                            );
-                        }
-                    }
+                    let icon = if view.controls.fullscreen {
+                        &icons::FULLSCREEN_EXIT
+                    } else {
+                        &icons::FULLSCREEN
+                    };
+                    icon.paint(
+                        &mut canvas,
+                        x + width / 2,
+                        layout.height / 2,
+                        px(ICON_SIZE),
+                        colour,
+                    );
                 }
             }
-            overlays.push(Overlay {
-                image: self.row.upload(gpu, canvas)?,
-                at: (0, layout.top as u32),
-            });
+            panels.push(self.row.finish(
+                0,
+                (0, layout.top as u32),
+                canvas,
+                0,
+                base,
+                view.opacity,
+            )?);
         }
 
         let detail = || {
@@ -625,209 +751,383 @@ impl Timeline {
             .help
             .or(view.status)
             .map(str::to_owned)
-            .or_else(|| (view.details || view.refining).then(detail));
+            .or_else(|| view.details.then(detail))
+            .or_else(|| view.refining.then(|| "Drawing…".to_owned()));
         if let Some(message) = message {
-            let height = px(25.0);
-            let fit = (size.0 as i32 - px(24.0)).max(1);
-            let width = (font.measure(&message, 12.0 * scale).0 as i32 + px(22.0)).min(fit);
-            let mut canvas = Canvas::new(width as u32, height as u32, BG)?;
-            if view.refining {
-                rounded(
-                    &mut canvas,
-                    px(8.0),
-                    px(10.0),
-                    px(5.0),
-                    px(5.0),
-                    px(2.0),
-                    ACCENT,
-                );
-            }
-            let left = px(if view.refining { 17.0 } else { 9.0 });
-            let text_width = font.measure(&message, 12.0 * scale).0 as f32;
-            let font_size = if view.help.is_some() {
-                12.0 * scale * ((width - left - 1) as f32 / text_width.max(1.0)).clamp(0.1, 1.0)
+            let height = px(BADGE_HEIGHT);
+            let fit = px(NOTE_MAX_WIDTH).min((size.0 as i32 - px(2.0 * BADGE_INSET)).max(1));
+            let left = px(BADGE_PAD + BADGE_GAP + 4.0);
+            let label = if view.help.is_some() {
+                HELP_LABEL
             } else {
-                12.0 * scale
-            };
-            font.draw(&mut canvas, left, px(5.0), &message, font_size, TEXT);
-            let at = (
-                px(8.0) as u32,
-                (layout.top - height - px(7.0)).max(0) as u32,
+                TIME_LABEL
+            } * scale;
+            let message = fit_text(font, &message, label, fit - left - px(BADGE_PAD));
+            let width = (font.measure(&message, label).0 as i32 + left + px(BADGE_PAD)).min(fit);
+            let mut canvas = Canvas::new(width as u32, height as u32, OVERLAY_PANEL)?;
+            let dot = px(4.0);
+            let color = if view.error { ERROR } else { SECONDARY_TEXT };
+            rounded(
+                &mut canvas,
+                px(BADGE_PAD),
+                (height - dot) / 2,
+                dot,
+                dot,
+                dot / 2,
+                color,
             );
-            overlays.push(Overlay {
-                image: self.note.upload(gpu, canvas)?,
-                at,
-            });
+            font.draw(
+                &mut canvas,
+                left,
+                px((BADGE_HEIGHT - 16.0) / 2.0),
+                &message,
+                label,
+                color,
+            );
+            let at = (
+                px(BADGE_INSET) as u32,
+                (layout.top - height - px(NOTE_GAP)).max(0) as u32,
+            );
+            panels.push(
+                self.note
+                    .finish(1, at, canvas, px(BUTTON_RADIUS), OVERLAY_ALPHA, 255)?,
+            );
         }
 
-        if view.visible || view.free_badge.is_some() {
-            let (x, y, width, height) = layout.top_group();
-            let mut canvas = Canvas::new(width as u32, height as u32, BG)?;
-            let mode = view.controls.view.name();
-            font.draw(&mut canvas, px(8.0), px(6.0), mode, 13.0 * scale, TEXT);
-            for (row, len) in [7, 5, 3, 1].into_iter().enumerate() {
-                canvas.fill_rect(px(50.0) + row as i32, px(13.0) + row as i32, len, 1, DIM);
+        if view.opacity != 0 {
+            let (x, y) = layout.top_group();
+            let top_height = px(TOP_CONTROL_HEIGHT);
+            let view_width = px(VIEW_WIDTH);
+            let mut canvas = panel(
+                view_width,
+                top_height,
+                px(PANEL_RADIUS),
+                px(PANEL_EDGE_WIDTH),
+                OVERLAY_PANEL,
+            )?;
+            if let Some(color) = state_fill(
+                &view,
+                Some(Choice::Menu(Menu::View)),
+                view.controls.menu == Some(Menu::View),
+            ) {
+                rounded(
+                    &mut canvas,
+                    px(1.0),
+                    px(1.0),
+                    view_width - px(2.0),
+                    top_height - px(2.0),
+                    px(PANEL_RADIUS - 1.0),
+                    color,
+                );
             }
             font.draw(
                 &mut canvas,
-                px(70.0),
-                px(6.0),
-                if view.free_badge.is_some() {
-                    "Free camera"
-                } else {
-                    "Film camera"
-                },
-                13.0 * scale,
-                if view.free_badge.is_some() {
-                    ACCENT
-                } else {
-                    TEXT
-                },
+                px(TOP_CONTROL_PAD),
+                px((TOP_CONTROL_HEIGHT - 18.0) / 2.0),
+                view_label(view.controls.view),
+                MAIN_LABEL * scale,
+                MAIN_TEXT,
             );
-            overlays.push(Overlay {
-                image: self.top.upload(gpu, canvas)?,
-                at: (x.max(0) as u32, y as u32),
-            });
+            let chevron = if view.controls.menu == Some(Menu::View) {
+                &icons::CHEVRON_UP
+            } else {
+                &icons::CHEVRON_DOWN
+            };
+            chevron.paint(
+                &mut canvas,
+                view_width - px(TOP_CONTROL_PAD + 3.0),
+                top_height / 2,
+                px(CHEVRON_SIZE),
+                SECONDARY_TEXT,
+            );
+            panels.push(self.top.finish(
+                2,
+                (x.max(0) as u32, y as u32),
+                canvas,
+                px(PANEL_RADIUS),
+                OVERLAY_ALPHA,
+                view.opacity,
+            )?);
+
+            let width = px(CAMERA_SEGMENTS_WIDTH);
+            let mut canvas = panel(
+                width,
+                top_height,
+                px(PANEL_RADIUS),
+                px(PANEL_EDGE_WIDTH),
+                OVERLAY_PANEL,
+            )?;
+            let inset = px(CAMERA_SEGMENT_INSET);
+            for (index, (is_free, text)) in [(false, "Film camera"), (true, "Free camera")]
+                .into_iter()
+                .enumerate()
+            {
+                let half = width / 2;
+                let x = index as i32 * half;
+                let active = is_free == view.free_badge.is_some();
+                if let Some(color) = state_fill(&view, Some(Choice::Camera(is_free)), active) {
+                    rounded(
+                        &mut canvas,
+                        x + inset,
+                        inset,
+                        half - inset,
+                        px(CAMERA_SEGMENT_HEIGHT),
+                        px(BUTTON_RADIUS),
+                        color,
+                    );
+                }
+                let label = MAIN_LABEL * scale;
+                font.draw(
+                    &mut canvas,
+                    x + (half - font.measure(text, label).0 as i32) / 2,
+                    px((TOP_CONTROL_HEIGHT - 18.0) / 2.0),
+                    text,
+                    label,
+                    if active {
+                        ACTIVE_ORANGE
+                    } else {
+                        SECONDARY_TEXT
+                    },
+                );
+            }
+            let at = (
+                (x + px(VIEW_WIDTH + TOP_CONTROL_GAP)).max(0) as u32,
+                y as u32,
+            );
+            panels.push(self.camera.finish(
+                3,
+                at,
+                canvas,
+                px(PANEL_RADIUS),
+                OVERLAY_ALPHA,
+                view.opacity,
+            )?);
         }
-        if let Some(badge) = view.free_badge {
-            let w = font.measure(badge, 12.0 * scale).0 + px(18.0) as u32;
-            let mut canvas = Canvas::new(w, px(26.0) as u32, BG)?;
-            font.draw(&mut canvas, px(9.0), px(5.0), badge, 12.0 * scale, TEXT);
-            overlays.push(Overlay {
-                image: self.badge.upload(gpu, canvas)?,
-                at: (px(12.0) as u32, px(12.0) as u32),
-            });
+        if let Some(speed) = view.free_badge {
+            let badge = format!("Fly  {speed}");
+            let label = TIME_LABEL * scale;
+            let text_x = px(BADGE_PAD + ICON_SIZE + BADGE_GAP);
+            let width = text_x + font.measure(&badge, label).0 as i32 + px(BADGE_PAD);
+            let height = px(BADGE_HEIGHT);
+            let mut canvas = Canvas::new(width as u32, height as u32, OVERLAY_PANEL)?;
+            icons::FLY.paint(
+                &mut canvas,
+                px(BADGE_PAD + ICON_SIZE / 2.0),
+                height / 2,
+                px(ICON_SIZE),
+                MAIN_TEXT,
+            );
+            font.draw(
+                &mut canvas,
+                text_x,
+                px((BADGE_HEIGHT - 16.0) / 2.0),
+                &badge,
+                label,
+                MAIN_TEXT,
+            );
+            let inset = px(BADGE_INSET) as u32;
+            panels.push(self.badge.finish(
+                4,
+                (inset, inset),
+                canvas,
+                px(BUTTON_RADIUS),
+                OVERLAY_ALPHA,
+                255,
+            )?);
         }
 
         if let Some(menu) = view.controls.menu {
-            let (x, top, width, height) = layout.popup_shape(menu);
-            if height > 0 {
-                let mut canvas = Canvas::new(width as u32, height as u32, BG)?;
-                let mut row =
-                    |index: usize, label: &str, action: Choice, selected: bool, enabled: bool| {
-                        let height = if menu == Menu::View { 30.0 } else { ROW_HEIGHT };
-                        let y = px(height) * index as i32;
-                        if view.controls.hovered == Some(action) {
-                            rounded(
-                                &mut canvas,
-                                px(2.0),
-                                y + px(3.0),
-                                width - px(4.0),
-                                px(height - 6.0),
-                                px(4.0),
-                                HOT,
-                            );
-                        }
-                        let color = if selected {
-                            ACCENT
-                        } else if enabled {
-                            TEXT
-                        } else {
-                            DIM
-                        };
-                        font.draw(
+            let (x, top, width, height) = layout.popup_shape(menu, view.controls.fluid);
+            let mut canvas = panel(width, height, px(PANEL_RADIUS), px(PANEL_EDGE_WIDTH), MENU)?;
+            let (caption, header) = if menu == Menu::Quality {
+                ("Quality", px(24.0))
+            } else {
+                ("", 0)
+            };
+            let pad = px(MENU_INSET);
+            let item_pad = px(MENU_ITEM_PAD);
+            font.draw(
+                &mut canvas,
+                pad + item_pad,
+                pad + px(7.0),
+                caption,
+                HELP_LABEL * scale,
+                SECONDARY_TEXT,
+            );
+            let mut row =
+                |index: usize, label: &str, action: Choice, selected: bool, enabled: bool| {
+                    let y = pad + header + px(MENU_ITEM_HEIGHT) * index as i32;
+                    if enabled && let Some(color) = state_fill(&view, Some(action), false) {
+                        rounded(
                             &mut canvas,
-                            px(8.0),
-                            y + px(if menu == Menu::View { 6.0 } else { 13.0 }),
-                            label,
-                            13.0 * scale,
+                            pad,
+                            y,
+                            width - 2 * pad,
+                            px(MENU_ITEM_HEIGHT),
+                            px(BUTTON_RADIUS),
                             color,
                         );
+                    }
+                    let color = if selected {
+                        ACTIVE_ORANGE
+                    } else if enabled {
+                        MAIN_TEXT
+                    } else {
+                        DISABLED_TEXT
                     };
-                match menu {
-                    Menu::Quality => {
-                        for (i, name) in QUALITIES.into_iter().enumerate() {
-                            row(
-                                i,
-                                name,
-                                Choice::Quality(name),
-                                name == view.controls.selected,
-                                true,
-                            );
-                        }
+                    font.draw(
+                        &mut canvas,
+                        pad + item_pad,
+                        y + px((MENU_ITEM_HEIGHT - 18.0) / 2.0),
+                        label,
+                        MAIN_LABEL * scale,
+                        color,
+                    );
+                    if selected {
+                        let d = px(4.0);
+                        rounded(
+                            &mut canvas,
+                            width - pad - item_pad - d,
+                            y + (px(MENU_ITEM_HEIGHT) - d) / 2,
+                            d,
+                            d,
+                            d / 2,
+                            ACTIVE_ORANGE,
+                        );
                     }
-                    Menu::View => {
-                        for (i, view_mode) in rendom_render::View::ALL.into_iter().enumerate() {
-                            let available =
-                                super::player::available_view(view_mode, view.controls.fast);
-                            let name = if available {
-                                view_mode.name().to_owned()
-                            } else {
-                                format!("{} · unavailable", view_mode.name())
-                            };
-                            row(
-                                i,
-                                &name,
-                                Choice::View(view_mode),
-                                view_mode == view.controls.view,
-                                available,
-                            );
-                        }
+                };
+            match menu {
+                Menu::Quality => {
+                    for (i, name) in QUALITIES.into_iter().enumerate() {
+                        row(
+                            i,
+                            quality_label(name),
+                            Choice::Quality(name),
+                            name == view.controls.selected,
+                            !view.controls.fluid || name == Quality::DEFAULT,
+                        );
                     }
-                    Menu::Resolution => {
-                        for (i, size @ [w, h]) in RESOLUTIONS.into_iter().enumerate() {
-                            row(
-                                i,
-                                &format!("{w}×{h}"),
-                                Choice::Resolution(size),
-                                size == view.controls.resolution,
-                                same_shape(size, view.controls.resolution),
-                            );
-                        }
+                    if view.controls.fluid {
+                        let y = pad + header + px(MENU_ITEM_HEIGHT) * QUALITIES.len() as i32;
+                        let left = pad + item_pad;
+                        canvas.draw_hline(left, width - left, y + px(6.0), PANEL_EDGE);
+                        font.draw(
+                            &mut canvas,
+                            left,
+                            y + px(16.0),
+                            "Draft only: this scene has fluid shapes",
+                            HELP_LABEL * scale,
+                            SECONDARY_TEXT,
+                        );
                     }
                 }
-                overlays.push(Overlay {
-                    image: self.popup.upload(gpu, canvas)?,
-                    at: (x as u32, top as u32),
-                });
+                Menu::View => {
+                    for (i, mode) in rendom_render::View::ALL.into_iter().enumerate() {
+                        let available = super::player::available_view(mode, view.controls.way);
+                        let name = if available {
+                            view_label(mode).to_owned()
+                        } else {
+                            format!("{} · {}", view_label(mode), "Use Draft")
+                        };
+                        row(
+                            i,
+                            &name,
+                            Choice::View(mode),
+                            mode == view.controls.view,
+                            available,
+                        );
+                    }
+                }
+                Menu::Resolution => {
+                    for (i, size @ [w, h]) in RESOLUTIONS.into_iter().enumerate() {
+                        let enabled = same_shape(size, view.controls.resolution);
+                        let label = if enabled {
+                            format!("{w}×{h}")
+                        } else {
+                            format!("{w}×{h} · Scene aspect")
+                        };
+                        row(
+                            i,
+                            &label,
+                            Choice::Resolution(size),
+                            size == view.controls.resolution,
+                            enabled,
+                        );
+                    }
+                }
             }
+            panels.push(self.popup.finish(
+                5,
+                (x as u32, top as u32),
+                canvas,
+                px(PANEL_RADIUS),
+                255,
+                255,
+            )?);
         }
-        Ok(overlays)
+        Ok(panels)
     }
 }
 
+fn fit_text(font: &Typeface, text: &str, size: f32, width: i32) -> String {
+    if font.measure(text, size).0 as i32 <= width {
+        return text.to_owned();
+    }
+    let mut text = text.to_owned();
+    let remaining = (width - font.measure("…", size).0 as i32).max(0);
+    while font.measure(&text, size).0 as i32 > remaining {
+        text.pop();
+    }
+    text.push('…');
+    text
+}
+
+fn panel(width: i32, height: i32, radius: i32, edge: i32, fill: [u8; 3]) -> Result<Canvas, Error> {
+    let mut canvas = Canvas::new(width as u32, height as u32, PANEL_EDGE)?;
+    rounded(
+        &mut canvas,
+        edge,
+        edge,
+        width - edge * 2,
+        height - edge * 2,
+        (radius - edge).max(0),
+        fill,
+    );
+    Ok(canvas)
+}
+
 impl Surface {
-    fn upload(&mut self, gpu: &Device, canvas: Canvas) -> Result<&Image, Error> {
-        let desc = ImageDesc::new(canvas.width(), canvas.height(), Format::Rgba8);
-        let pixels = canvas.into_image()?;
-        let mut next = Vec::with_capacity(desc.bytes() as usize);
-        for &[r, g, b] in pixels
-            .pixels()
-            .as_u8()
-            .expect("RGB8 canvas")
-            .as_chunks::<3>()
-            .0
-        {
-            next.extend_from_slice(&[r, g, b, 255]);
+    fn finish(
+        &mut self,
+        id: usize,
+        at: (u32, u32),
+        canvas: Canvas,
+        radius: i32,
+        alpha: u8,
+        opacity: u8,
+    ) -> Result<Panel, Error> {
+        let (width, height) = (canvas.width(), canvas.height());
+        let image = canvas.into_image()?;
+        let source = image.pixels().as_u8().expect("RGB8 canvas");
+        let mut next = Vec::with_capacity(width as usize * height as usize * 4);
+        for (index, &[r, g, b]) in source.as_chunks::<3>().0.iter().enumerate() {
+            let x = (index % width as usize) as i32;
+            let y = (index / width as usize) as i32;
+            let a = (f32::from(alpha) * coverage(x, y, width as i32, height as i32, radius)).round()
+                as u8;
+            let premult = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
+            next.extend_from_slice(&[premult(b), premult(g), premult(r), a]);
         }
-        if self.rgba == next
-            && self
-                .image
-                .as_ref()
-                .is_some_and(|(image, _)| image.desc() == desc)
-        {
-            return Ok(&self.image.as_ref().expect("unchanged panel").0);
+        if &*self.pixels != next.as_slice() {
+            self.pixels = next.into();
         }
-        self.rgba = next;
-        let card_error = rendom_render::error::of_card;
-        if self
-            .image
-            .as_ref()
-            .is_none_or(|(image, _)| image.desc() != desc)
-        {
-            self.image = Some((
-                gpu.image("play controls", desc).map_err(card_error)?,
-                gpu.buffer("play control pixels", desc.bytes(), Memory::Device)
-                    .map_err(card_error)?,
-            ));
-        }
-        let (image, buffer) = self.image.as_ref().expect("timeline surface");
-        let mut commands = gpu.commands().map_err(card_error)?;
-        commands.upload(buffer, 0, &self.rgba).map_err(card_error)?;
-        commands
-            .copy_buffer_to_image(buffer, image)
-            .map_err(card_error)?;
-        gpu.submit(commands).map_err(card_error)?;
-        Ok(image)
+        Ok(Panel {
+            id,
+            at,
+            width,
+            height,
+            opacity,
+            pixels: self.pixels.clone(),
+        })
     }
 }
