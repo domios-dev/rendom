@@ -32,6 +32,7 @@ rendom play --scene scene.json --at 15f --seconds 1
 “Save this picture” → `rendom play picture --out seen.png`
 
 Ctrl+C copies the camera key. Match `--port` for another window.
+While paused, hover over the ruler for a preview. Use `rendom play show --cache stop` or `--cache start`.
 `--tell` takes the same actions as one JSON object. The socket stays on this machine.
 
 ## Picture

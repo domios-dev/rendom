@@ -1,10 +1,13 @@
 //! `rendom play`: scrub and play a live scene in film time.
 
+mod background;
 mod camera;
 mod control;
+mod frame_store;
 mod icons;
 mod panels;
 mod player;
+mod prefetch;
 mod present;
 mod range;
 mod style;

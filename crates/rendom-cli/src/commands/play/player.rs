@@ -1,13 +1,17 @@
 #[path = "session.rs"]
 mod session;
 
+pub(super) use session::read_picture;
 use session::*;
 
 pub(super) fn available_view(view: RenderView, way: Way) -> bool {
     view_enabled(view, way)
 }
+use super::background;
 use super::camera::{self, FreeCamera};
 use super::control::{self, Server};
+use super::frame_store::{Location, Picture as KeptPicture};
+use super::prefetch::Prefetch;
 
 use super::panels::Panels;
 use super::present::{Present, Presenter};
@@ -406,6 +410,8 @@ struct Pending {
     scheduled: Option<(u64, Instant)>,
     job: Job,
     cancelled: bool,
+    cached_quality: Option<String>,
+    uploading: bool,
     result: Option<Result<Picture, Error>>,
     began: Instant,
 }
@@ -453,6 +459,7 @@ impl Displayed {
         native: &mut Panels,
         presenter: &Presenter,
         timeline: &mut Timeline,
+        cache: &mut Prefetch,
         scene: &SceneInfo,
         clock: &PlayClock,
         input: &Input,
@@ -523,6 +530,8 @@ impl Displayed {
                 )
                 .map(|bounds| (bounds, marker.name.as_ref()))
             });
+        let bands = cache.store.bands(input.visible_range(&scene.span));
+        let preview = cache.preview(scene.span.fps, now);
         let overlays = timeline.draw(
             self.size,
             scale,
@@ -547,6 +556,8 @@ impl Displayed {
                 range: input.visible_range(&scene.span),
                 loop_drag: input.loop_drag(),
                 pointer: input.pointer(),
+                render_bands: &bands,
+                preview,
                 loop_range: clock.has_loop().then(|| clock.range()),
                 help: input.help.then_some(window::HELP),
                 status,
@@ -630,6 +641,48 @@ fn save_size(path: &Path, size: (usize, usize)) {
         && std::fs::rename(&scratch, path).is_err()
     {
         let _ = std::fs::remove_file(scratch);
+    }
+}
+
+fn cache_setup(scene: &SceneInfo, selection: &Selection, asked: &Asked) -> background::Setup {
+    let (quality, quality_name) = if selection.quality == Quality::FILM {
+        let mut quality = Quality::named(Quality::FILM)
+            .expect("final cache quality")
+            .for_frame(scene.source.frame);
+        if asked.samples_explicit {
+            quality.samples = asked.samples;
+        }
+        if let Some(size) = selection
+            .size
+            .filter(|&size| same_shape(size, scene.source.frame))
+        {
+            quality.size = size;
+        }
+        (quality, Quality::FILM.to_owned())
+    } else {
+        (scene.quality.clone(), scene.quality_name.clone())
+    };
+    background::Setup {
+        source: scene.source.clone(),
+        time: scene.time.clone(),
+        folder: asked
+            .scene
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf(),
+        quality,
+        quality_name,
+        view: selection.view,
+    }
+}
+
+fn from_kept(image: Image, job: Job) -> Picture {
+    Picture {
+        image,
+        job,
+        draw_ms: 0.0,
+        gpu_ms: 0.0,
+        marker: None,
     }
 }
 
@@ -772,6 +825,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let mut input = Input::new(now);
     let mut windowed_size = (w, h);
     let mut timeline = Timeline::default();
+    let mut prefetch = Prefetch::new(now);
+    prefetch.setup(cache_setup(&scene, &selection, &asked), false, now);
+    let mut cache_hits = 0u64;
     let mut native = Panels::default();
     let mut stats = Stats::default();
     let mut candidate: Option<Candidate> = None;
@@ -799,6 +855,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         &mut native,
         &presenter,
         &mut timeline,
+        &mut prefetch,
         &scene,
         &clock,
         &input,
@@ -865,6 +922,26 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         }
         let mut repaint = change.redraw || picture_changed;
         let layout = Layout::new(client, window::scale(&window));
+        if change.owner || change.seek {
+            prefetch.activity(now, change.scrubbing || change.seek || !clock.is_paused());
+        }
+        repaint |= prefetch.hover(input.timeline_hover(&scene.span, layout), now);
+        let (ready, uploaded) = prefetch.poll(clock.current_frame());
+        repaint |= ready;
+        if let Some((frame, result)) = uploaded
+            && let Some(wait) = &mut pending
+            && wait.uploading
+            && wait.job.frame == frame
+        {
+            wait.uploading = false;
+            wait.result = Some(result.and_then(|picture| {
+                wait.cached_quality = Some(picture.quality);
+                match picture.image {
+                    Location::Card(image) => Ok(from_kept(image, wait.job)),
+                    Location::Memory { .. } => Err(stopped()),
+                }
+            }));
+        }
         if picture_changed && !clock.is_paused() {
             repaint |= input.ruler_action(
                 RulerAction::Follow(displayed.picture.job.frame),
@@ -1025,7 +1102,22 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     if let Some(action) = ruler {
                         repaint |= input.ruler_action(action, &scene.span, layout);
                     }
+                    if temporal
+                        || settings
+                        || view_changed
+                        || request.camera.is_some()
+                        || request.focus.is_some()
+                    {
+                        prefetch.activity(now, true);
+                    }
                     settings_from_agent = settings;
+                    if view_changed && !settings {
+                        prefetch.setup(cache_setup(&scene, &selection, &asked), false, now);
+                    }
+                    if let Some(enabled) = request.cache {
+                        prefetch.set_enabled(enabled, now);
+                        repaint = true;
+                    }
                     if once.is_some() {
                         play_end = once;
                     }
@@ -1070,6 +1162,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                 mark.as_deref(),
                                 note.as_ref(),
                                 &input,
+                                &prefetch,
                             )),
                         );
                     }
@@ -1089,8 +1182,12 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
 
         let selection_changed = match change.selection {
             Some(Choice::Quality(quality)) if !scene.has_distance || quality != Quality::FAST => {
-                selection.quality = quality.into();
-                true
+                if selection.quality == quality {
+                    false
+                } else {
+                    selection.quality = quality.into();
+                    true
+                }
             }
             Some(Choice::Quality(_)) => {
                 camera_notice = Some((
@@ -1101,11 +1198,12 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             }
             Some(Choice::Resolution(size)) => {
                 selection.size = Some(size);
-                true
+                size != scene.quality.size
             }
-            Some(Choice::View(view)) => {
+            Some(Choice::View(view)) if view != selection.view => {
                 if view_enabled(view, scene.quality.way) {
                     selection.view = view;
+                    prefetch.setup(cache_setup(&scene, &selection, &asked), false, now);
                     seek = true;
                     supersede = true;
                 } else {
@@ -1118,6 +1216,10 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             }
             _ => false,
         };
+        if settings_from_agent || selection_changed {
+            prefetch.stale(now);
+            repaint = true;
+        }
         if settings_from_agent
             || selection_changed
             || (selection.quality == Quality::FILM && was_paused != clock.is_paused())
@@ -1135,6 +1237,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             let changed = files.changed();
             if !changed.is_empty() {
                 cancel = true;
+                prefetch.stale(now);
+                repaint = true;
                 reload_names = changed.iter().map(|(path, _)| shown(path)).collect();
                 files = Files::for_film(&asked.scene, asked.time.as_deref(), &scene.shaders);
                 if let Some(candidate) = &mut candidate {
@@ -1156,6 +1260,13 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             stats.reloads += u64::from(!opening.changed.is_empty());
                             status = None;
                             scene = opened.scene;
+                            if !prefetch.same_scene_setup_active() {
+                                prefetch.setup(
+                                    cache_setup(&scene, &selection, &asked),
+                                    !opening.changed.is_empty(),
+                                    now,
+                                );
+                            }
                             files.follow_shaders(&scene.shaders);
                             worker = opening.worker;
                             pending = None;
@@ -1244,6 +1355,15 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             seek = true;
             supersede = true;
         }
+        if let Some(wait) = &mut pending
+            && wait.uploading
+            && !prefetch.uploading(wait.job.frame)
+        {
+            wait.uploading = false;
+            wait.cancelled = true;
+            wait.result = Some(Err(stopped()));
+            seek |= clock.is_paused();
+        }
         if let Some(wait) = &mut pending {
             // Keep at most the current drag target and one already running render.
             let seek_invalidates = seek
@@ -1259,7 +1379,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             {
                 stop.store(true, Ordering::Release);
             }
-            if wait.result.is_none() {
+            if wait.result.is_none() && !wait.uploading {
                 match worker.pictures.try_recv() {
                     Ok(Message::Preview(picture)) if !wait.cancelled => {
                         displayed.latest = picture;
@@ -1287,17 +1407,40 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             if picture.job.samples == Some(scene.final_samples) {
                                 clean = false;
                             }
-                            displayed.latest_quality = if picture.job.samples.is_some() {
-                                Quality::FILM.into()
-                            } else if picture.job.moving {
-                                if scene.source.film.distance.is_some() {
-                                    "draft preview".into()
+                            displayed.latest_quality =
+                                if let Some(quality) = past.cached_quality.take() {
+                                    quality
+                                } else if picture.job.samples.is_some() {
+                                    Quality::FILM.into()
+                                } else if picture.job.moving {
+                                    if scene.source.film.distance.is_some() {
+                                        "draft preview".into()
+                                    } else {
+                                        "fast preview".into()
+                                    }
                                 } else {
-                                    "fast preview".into()
+                                    scene.quality_name.clone()
+                                };
+                            if picture.job.camera.is_none()
+                                && picture.job.view == selection.view
+                                && !picture.job.moving
+                                && candidate.is_none()
+                                && prefetch.store.enabled
+                            {
+                                let desc = picture.image.desc();
+                                if [desc.width, desc.height] == scene.quality.size {
+                                    prefetch.store.insert_picture(
+                                        prefetch.store.revision,
+                                        picture.job.frame,
+                                        KeptPicture {
+                                            image: Location::Card(picture.image.clone()),
+                                            quality: displayed.latest_quality.clone(),
+                                            final_ready: displayed.latest_quality == Quality::FILM,
+                                        },
+                                        clock.current_frame(),
+                                    );
                                 }
-                            } else {
-                                scene.quality_name.clone()
-                            };
+                            }
                             displayed.latest = picture;
                             repaint = true;
                         }
@@ -1364,6 +1507,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 &mut native,
                 &presenter,
                 &mut timeline,
+                &mut prefetch,
                 &scene,
                 &clock,
                 &input,
@@ -1388,9 +1532,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             };
             let waiting_for_preview =
                 setting_wait && !clock.is_paused() && scene.quality_name == Quality::FILM;
-            let job = if waiting_for_preview {
-                None
-            } else if seek && status.is_none() {
+            let job = if seek && status.is_none() {
                 seek = false;
                 Some((picture_job(clock.current_frame(), None), None))
             } else if clock.is_paused() && candidate.is_none() && status.is_none() && clean {
@@ -1436,24 +1578,65 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             };
             if let Some((job, scheduled)) = job {
                 let cancel = job.samples.map(|_| Arc::new(AtomicBool::new(false)));
-                worker
-                    .work
-                    .send(Request {
+                let eligible = job.camera.is_none()
+                    && mark.is_none()
+                    && job.samples.is_none()
+                    && (candidate.is_none() || prefetch.same_scene_setup_active());
+                let mut cached_quality = None;
+                let cached = if eligible {
+                    prefetch
+                        .store
+                        .picture(job.frame)
+                        .and_then(|picture| match &picture.image {
+                            Location::Card(image) => {
+                                cached_quality = Some(picture.quality.clone());
+                                Some(Ok(from_kept(image.clone(), job)))
+                            }
+                            Location::Memory { .. } => None,
+                        })
+                } else {
+                    None
+                };
+                let uploading = cached.is_none() && eligible && prefetch.upload(job.frame);
+                if waiting_for_preview && cached.is_none() && !uploading {
+                    seek |= scheduled.is_none();
+                } else {
+                    if cached.is_some() || uploading {
+                        cache_hits += 1;
+                    } else {
+                        worker
+                            .work
+                            .send(Request {
+                                job,
+                                cancel: cancel.clone(),
+                                mark: mark.clone(),
+                            })
+                            .map_err(|_| stopped())?;
+                    }
+                    pending = Some(Pending {
+                        cancel,
+                        scheduled,
                         job,
-                        cancel: cancel.clone(),
-                        mark: mark.clone(),
-                    })
-                    .map_err(|_| stopped())?;
-                pending = Some(Pending {
-                    cancel,
-                    scheduled,
-                    job,
-                    cancelled: false,
-                    result: None,
-                    began: now,
-                });
+                        cancelled: false,
+                        cached_quality,
+                        uploading,
+                        result: cached,
+                        began: now,
+                    });
+                }
             }
         }
+
+        prefetch.warm(
+            &gpu,
+            &scene.span,
+            input.visible_range(&scene.span),
+            clock.has_loop().then(|| clock.range()),
+            clock.current_frame(),
+            now,
+            clock.is_paused(),
+            pending.is_none() && candidate.is_none() && status.is_none(),
+        );
 
         if !replies.is_empty()
             && candidate.is_none()
@@ -1480,6 +1663,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     mark.as_deref(),
                     note.as_ref(),
                     &input,
+                    &prefetch,
                 );
                 let result = (|| {
                     if reply.copy {
@@ -1518,6 +1702,10 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         candidate.worker.shutdown();
     }
     worker.shutdown();
+    let cache_state = prefetch.store.state();
+    let thumb_ms = prefetch.thumbnail_ms.clone();
+    let hover_ms = prefetch.hover_ms.clone();
+    prefetch.shutdown();
     drop(presenter);
     drop(window);
     gpu.check().map_err(rendom_render::error::of_card)?;
@@ -1535,7 +1723,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         "first_frame_ms": stats.first_frame_ms, "avg_draw_ms": stats.draw_ms / frames,
         "avg_gpu_ms": stats.gpu_ms / frames, "avg_present_ms": stats.present_ms / stats.presented.max(1) as f64,
         "max_present_gap_ms": stats.max_present_gap_ms,
+        "cache": cache_state, "cache_hits": cache_hits, "thumbnail_draw_ms": thumb_ms, "hover_to_exact_ms": hover_ms,
         "max_present_gap_ms": stats.max_present_gap_ms,
+        "cache": cache_state, "cache_hits": cache_hits, "thumbnail_draw_ms": thumb_ms, "hover_to_exact_ms": hover_ms,
         "reloads": stats.reloads, "reload_errors": stats.reload_errors,
         "card": {"name": card_info.name, "driver": card_info.driver},
     });

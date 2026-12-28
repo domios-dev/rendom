@@ -158,6 +158,22 @@ impl Input {
         range != next
     }
 
+    pub fn timeline_hover(&self, span: &ShotSpan, layout: Option<Layout>) -> Option<(u32, f32)> {
+        let ((x, y), layout) = self.mouse.zip(layout)?;
+        if self.hidden
+            || self.menu.is_some()
+            || self.looking
+            || self.orbiting
+            || self.panning
+            || self.navigation.is_some()
+            || !layout.hit(x, y)
+        {
+            return None;
+        }
+        let frame = layout.frame_at(x, self.visible_range(span));
+        Some((span.playable(frame, true), x))
+    }
+
     pub fn pointer(&self) -> Option<(f32, f32)> {
         self.mouse
     }
