@@ -705,6 +705,15 @@ impl Style {
 impl<'a> Last<'a> {
     /// Checks the values and compiles the pass. `None`: the film has none, and nothing is done for it.
     pub fn new(film: Film<'a>, compile: Compile) -> Result<Option<Self>, Error> {
+        Self::new_inner(film, compile, false)
+    }
+
+    /// Variant for `Way::Fast` that reads packed 32 B `FastHit` and 24 B `FastShown` buffers.
+    pub fn new_fast(film: Film<'a>, compile: Compile) -> Result<Option<Self>, Error> {
+        Self::new_inner(film, compile, true)
+    }
+
+    fn new_inner(film: Film<'a>, compile: Compile, fast_gbuf: bool) -> Result<Option<Self>, Error> {
         if let Some(error) = Error::all(check(film.scene)) {
             return Err(error);
         }
@@ -758,7 +767,12 @@ impl<'a> Last<'a> {
                 (last, names(Path::new(&format!("{SLANG_FOLDER}/styles/{file}.slang")))?)
             }
         };
-        let both = [source("gather"), last.with_file("names.slang", names.text)];
+        let gather = if fast_gbuf {
+            source("gather").define("FAST_GBUF", 1)
+        } else {
+            source("gather")
+        };
+        let both = [gather, last.with_file("names.slang", names.text)];
         let mut made = compile(&both)?.into_iter();
         let mut take = || made.next().expect("one kernel for each source");
         Ok(Some(Self {
@@ -836,7 +850,7 @@ impl<'a> Last<'a> {
         pass.threads(m.size);
     }
 
-    /// Single-sample gather for `Way::Fast` (uses `hits`, `shown`, `named`, `linear` light, `share`, and `rest`).
+    /// Single-sample gather for `Way::Fast` (uses packed `FastHit`, `FastShown`, `now`, `named`, `linear`, `share`, `rest`).
     #[allow(clippy::too_many_arguments)]
     pub fn gather_fast(
         &self,
@@ -845,6 +859,7 @@ impl<'a> Last<'a> {
         size: [u32; 2],
         hits: BufferId,
         shown: BufferId,
+        now: BufferId,
         named: BufferId,
         objects: u32,
         light: BufferId,
@@ -868,6 +883,7 @@ impl<'a> Last<'a> {
             .constants("gather", &constants)
             .read("hits", hits)
             .read("rest", rest)
+            .read("now", now)
             .read("copy_rest", copies)
             .read("shown", shown)
             .read("style_named", named)

@@ -1,4 +1,5 @@
 #include "look.slang"
+#include "fast_gbuf.slang"
 
 uint bounceObject(StructuredBuffer<Named> names, uint object)
 {
@@ -17,8 +18,8 @@ uint bounceObject(StructuredBuffer<Named> names, uint object)
 static const float BOUNCE_TINT_SCALE = 1024.0;
 
 #if BUILD_BOUNCE_TINTS
-StructuredBuffer<Hit> hits;
-StructuredBuffer<Shown> shown;
+StructuredBuffer<FastHit> hits;
+StructuredBuffer<FastShown> shown;
 StructuredBuffer<Named> names;
 RWStructuredBuffer<uint4> bounce_tints;
 
@@ -30,11 +31,11 @@ void main(uint3 id : SV_DispatchThreadID)
     uint2 pixel = id.xy * 4u + uint2((id.y * 3u + 1u) % 4u, (id.x * 3u + 2u) % 4u);
     if (any(pixel >= frame.size)) return;
     uint at = index_of(pixel);
-    Hit hit = hits[at];
+    FastHit hit = hits[at];
     if (hit.distance < 0.0) return;
     uint object = bounceObject(names, hit.object);
     if (object == frame.objects) return;
-    Skin skin = skin_of(shown[at]);
+    Skin skin = skin_of(fastUnpackShown(shown[at]));
     uint3 colour = uint3(clamp(skin.colour, 0.0, 8.0) * BOUNCE_TINT_SCALE + 0.5);
     uint3 glow = uint3(clamp(skin.glow, 0.0, 8.0) * BOUNCE_TINT_SCALE + 0.5);
     uint row = 2u * object;

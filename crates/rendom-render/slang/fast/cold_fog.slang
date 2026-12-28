@@ -1,5 +1,6 @@
 #include "fog.slang"
 #include "cold_columns.slang"
+#include "fast_gbuf.slang"
 StructuredBuffer<LookStage> stage;
 
 // Small coarse cells avoid walking each height texel on rays that clear the
@@ -27,8 +28,7 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 #else
 StructuredBuffer<float2> coarse_in;
-StructuredBuffer<Hit> hits;
-StructuredBuffer<Ray> rays;
+StructuredBuffer<FastHit> hits;
 RWStructuredBuffer<ColdColumn> cold_output;
 
 float2 cold_clip(float origin, float way, float2 span, float2 range)
@@ -133,7 +133,7 @@ void main(uint3 id : SV_DispatchThreadID)
     uint2 pixel = min(id.xy * 4u + 2u, frame.size - 1u);
     uint at = index_of(pixel);
     Fog f = stage[0].fog;
-    Ray ray = rays[at];
+    Ray ray = fastCameraRay(pixel, float2(0.5, 0.5));
     float distance = hits[at].distance;
     float limit = distance < 0.0 ? f.far : min(distance, f.far);
     ColdRanges ranges = cold_ranges(f, ray, limit);
