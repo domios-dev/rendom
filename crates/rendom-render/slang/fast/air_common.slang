@@ -22,8 +22,11 @@ struct FroxelParams
     uint3  dims;            uint volume_count;
     float  z_far;           float log_k;        float inv_log_k;    uint global_fog;
     float3 cam_forward;     float time;
-    float3 wind_drift;      uint flags;         // bit 0: has_cloud_shadow, bit 1: has_light_grid, bit 2: has_noise_tex
-    float4 cloud_shadow_bounds; // xy: world origin, z: inv_size, w: active (1/0)
+    float3 wind_drift;      uint flags;         // bit 0: has_cloud_shadow, bit 1: has_light_grid, bit 2: has_clouds, bit 3: has_terrain
+    float4 cloud_shadow_bounds; // xy: world origin, z: inv_size, w: ref_z (> 0 means active)
+    float4 wind_gust;       // x: gust_size, y: gust_strength, z: turbulence, w: irregularity
+    float4 terrain_bounds;  // xy: world origin, zw: inv_span_xy (z > 0 means active)
+    float4 terrain_z_range; // x: min_z, y: max_z, z: cloud_step (2 at 1080p, 4 at 4K), w: has_froxel_media (1 or 0)
 };
 
 // One named 3D air volume in world space (160 bytes, 10 x float4).
@@ -162,6 +165,50 @@ float3 air_fallback_ambient(LookStage st, float3 p, float3 ray_dir, float height
         env = lerp(env, cool_shadow, 0.50 * stylise);
     }
     return env * lerp(0.55, 1.15, is_cloud);
+}
+
+// --- Level 1 Flow: Divergence-free 3D curl noise + traveling wind gusts ---
+// Analytic curl of a 3D vector potential (Bridson et al. 2007): incompressible eddies with zero divergence.
+float3 air_curl_velocity(float3 p, float scale, uint seed)
+{
+    float inv_s = 1.0 / max(scale, 0.25);
+    float3 u = p * inv_s;
+    float eps = 0.08;
+    // Three decorrelated scalar potentials Psi = (px, py, pz).
+    float px_yp = smooth_noise(u + float3(0.0, eps, 0.0), seed + 71u).height;
+    float px_ym = smooth_noise(u - float3(0.0, eps, 0.0), seed + 71u).height;
+    float px_zp = smooth_noise(u + float3(0.0, 0.0, eps), seed + 71u).height;
+    float px_zm = smooth_noise(u - float3(0.0, 0.0, eps), seed + 71u).height;
+
+    float py_xp = smooth_noise(u + float3(eps, 0.0, 0.0) + float3(11.3, 4.7, 2.1), seed + 89u).height;
+    float py_xm = smooth_noise(u - float3(eps, 0.0, 0.0) + float3(11.3, 4.7, 2.1), seed + 89u).height;
+    float py_zp = smooth_noise(u + float3(0.0, 0.0, eps) + float3(11.3, 4.7, 2.1), seed + 89u).height;
+    float py_zm = smooth_noise(u - float3(0.0, 0.0, eps) + float3(11.3, 4.7, 2.1), seed + 89u).height;
+
+    float pz_xp = smooth_noise(u + float3(eps, 0.0, 0.0) + float3(3.9, 13.1, 7.7), seed + 107u).height;
+    float pz_xm = smooth_noise(u - float3(eps, 0.0, 0.0) + float3(3.9, 13.1, 7.7), seed + 107u).height;
+    float pz_yp = smooth_noise(u + float3(0.0, eps, 0.0) + float3(3.9, 13.1, 7.7), seed + 107u).height;
+    float pz_ym = smooth_noise(u - float3(0.0, eps, 0.0) + float3(3.9, 13.1, 7.7), seed + 107u).height;
+
+    float inv_2e = 0.5 / eps;
+    return float3(
+        (pz_yp - pz_ym) - (py_zp - py_zm),
+        (px_zp - px_zm) - (pz_xp - pz_xm),
+        (py_xp - py_xm) - (px_yp - px_ym)
+    ) * inv_2e;
+}
+
+// Coherent traveling gust multiplier driven by scene.wind (gust_size, gust_strength, turbulence).
+float air_gust_factor(FroxelParams fp, float3 p)
+{
+    float g_str = fp.wind_gust.y;
+    if (g_str <= 1e-4) return 1.0;
+    float g_size = max(fp.wind_gust.x, 2.0);
+    // Gust fronts travel slightly faster than mean wind so gusts visibly sweep across ridges & valleys!
+    float3 gp = (p - fp.wind_drift * (fp.time * 1.45)) / g_size;
+    float wave = 0.5 + 0.5 * smooth_noise(gp, 613u).height;
+    float pulse = smoothstep(0.25, 0.85, wave);
+    return 1.0 + g_str * (pulse * 1.4 - 0.35);
 }
 
 // --- Procedural 3D FBM + Billow noise (built on RENDOM's smooth_noise) ---
@@ -454,6 +501,11 @@ AirSample eval_all_air(
 
     for (uint i = 0u; i < fp.volume_count; ++i)
     {
+        // Cloud volumes and terrain-hugging valley steam march continuously in cloud_march.slang
+        // (zero double-counting between froxel grid and cloud/steam pass).
+        uint mode = uint(round(volumes[i].ember_params.w));
+        if (mode == AIR_MODE_CLOUD) continue;
+        if (mode == AIR_MODE_FOG && fp.terrain_bounds.z > 0.0 && volumes[i].vertical_params.x > 0.35) continue;
         eval_air_volume(volumes[i], p, fp.time, wind4.xyz, wind4.w, air_paths, air_outlines, acc, w_sum);
     }
 

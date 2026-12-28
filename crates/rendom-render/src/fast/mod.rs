@@ -6,6 +6,7 @@
 //! hardware RT shadows, light spill/bounce, sky, `air.fog`, and 3-ring bloom at >= 100 fps (1080p).
 
 mod air;
+mod mould;
 
 use crate::{View, views::Views};
 use crate::cache::{Cache, CacheStats};
@@ -597,7 +598,11 @@ impl<'a> Fast<'a> {
                 compiled.next().expect("fast area shadow filter"),
             ]
         });
-        let froxel_air = volumetric_air.then(|| air::FroxelAir::take_kernels(&mut compiled));
+        let froxel_air = if volumetric_air {
+            Some(air::FroxelAir::init(gpu, scene, film.folder, &mut compiled)?)
+        } else {
+            None
+        };
         let mut surfaces = Vec::with_capacity(surf_specs.len());
         for spec in surf_specs {
             surfaces.push(FastSurfacePass {
@@ -1798,6 +1803,8 @@ impl<'a> Fast<'a> {
                 cam.forward,
                 &stage,
                 &raster,
+                hits,
+                rays,
                 &sparams_primary,
             )?),
             None => None,

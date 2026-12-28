@@ -18,7 +18,21 @@ StructuredBuffer<Spot> spots;
 Texture3D<float4> in_media;
 Texture3D<float4> in_emit;
 Texture3D<float4> in_extra;
+Texture2D<float>  cloud_shadow_map;
+SamplerState      froxel_sampler;
 RWTexture3D<float4> out_light; // rgb: total in-scattered + emitted radiance/m, a: sigma_t
+
+float froxel_cloud_shadow(float3 p, float3 sun_dir)
+{
+    float4 bounds = fp.cloud_shadow_bounds;
+    if (bounds.z <= 0.0) return 1.0;
+    float dz = max(bounds.w - p.z, 0.0);
+    float2 proj = p.xy + sun_dir.xy * (dz / max(sun_dir.z, 0.12));
+    float2 uv = (proj - bounds.xy) * bounds.z;
+    if (any(uv <= 0.0) || any(uv >= 1.0)) return 1.0;
+    float edge = smoothstep(0.0, 0.08, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
+    return lerp(1.0, saturate(cloud_shadow_map.SampleLevel(froxel_sampler, uv, 0.0)), edge);
+}
 
 // Short volumetric optical-depth march toward the key light for thick smoke & cloud self-shadowing.
 float self_shadow_tau(LookStage st, float3 p, float3 to_light, float shadow_weight)
@@ -96,6 +110,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
         // 2-tap deterministic RT visibility inside the froxel kills beam staircasing.
         float vis = 0.5 * (traceShadow(p0, to_light, FARTHEST) + traceShadow(p1, to_light, FARTHEST));
+        if (li == 0u && vis > 0.0) vis *= froxel_cloud_shadow(p_mid, to_light);
         if (vis <= 0.0) continue;
 
         float tau_sun = (li == 0u) ? self_shadow_tau(st, p_mid, to_light, shadow_weight) : 0.0;

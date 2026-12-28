@@ -1,20 +1,32 @@
-//! Unified realtime volumetric air pipeline (froxel grid + named volumes + far air).
+//! Unified realtime volumetric air pipeline:
+//! - Unified 3D froxel grid (`froxel_inject/light/filter/march`) for local fog, hall beams, shadowed lamps & smoke
+//! - GPU terrain height & valley hollowness map (`terrain_height`) for ground-hugging steam & wind-torn valley banks
+//! - Precomputed tileable 3D Perlin-Worley + detail noise (`cloud_noise`)
+//! - 2D world-space cloud shadow map (`cloud_shadow`) casting shadows onto terrain, trees & sunbeams
+//! - Adaptive half/quarter-res cloud & valley-steam raymarcher + depth-aware bilateral resolve (`cloud_march/filter`)
+//! - Painted 2D weather maps, drawn 2D outlines, `.glb` 3D mould SDFs & `.rvol` 3D grids (`mould.rs`)
 //!
 //! Strictly opt-in: compiled and dispatched only when `rendom_look::uses_volumetric_air(scene)`
 //! is true, leaving existing scenes bit-for-bit untouched.
 
+use super::mould::VolumeAssets;
 use crate::shaders::Shaders;
-use rendom_core::Error;
 use rendom_core::math::{Vec3, add, rotate};
+use rendom_core::{Error, Failure};
 use rendom_geometry::RasterData;
-use rendom_gpu::{Filter, Format, ImageDesc, Kernel};
-use rendom_graph::{BufferId, Graph as Passes, ImageId};
+use rendom_gpu::{Device, Filter, Format, Image, ImageDesc, Kernel};
+use rendom_graph::{BufferId, Graph as Passes, ImageId, Runner};
 use rendom_look::{FastStage, Look, with_library};
 use rendom_scene::{Build, FrameState, Scene};
 use rendom_shader::ShaderSource;
+use std::path::Path;
 
 /// Maximum active named air volumes evaluated per frame.
 pub(crate) const MAX_AIR_VOLUMES: usize = 64;
+
+const EXTRA_FLAG_MAP: u32 = 1u32 << 24;
+const EXTRA_FLAG_MOULD: u32 = 1u32 << 25;
+const EXTRA_FLAG_GRID: u32 = 1u32 << 26;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::NoUninit)]
@@ -30,6 +42,9 @@ pub(crate) struct FroxelParams {
     pub wind_drift: Vec3,
     pub flags: u32,
     pub cloud_shadow_bounds: [f32; 4],
+    pub wind_gust: [f32; 4],
+    pub terrain_bounds: [f32; 4],
+    pub terrain_z_range: [f32; 4],
 }
 
 #[repr(C)]
@@ -47,21 +62,34 @@ pub(crate) struct AirVolumeGpu {
     pub extra_meta: [u32; 4],
 }
 
-/// Compiled froxel compute kernels for `Way::Fast`.
+/// Compiled volumetric air + cloud kernels and precomputed 3D noise / volume assets.
 pub(crate) struct FroxelAir {
     inject: Kernel,
     light: Kernel,
     filter: Kernel,
     march: Kernel,
+    terrain_trace: Kernel,
+    terrain_hollow: Kernel,
+    cloud_shadow: Kernel,
+    cloud_march: Kernel,
+    cloud_filter: Kernel,
+    shape_noise: Image,
+    detail_noise: Image,
+    dummy_scatter: Image,
+    dummy_cloud: Image,
+    dummy_depth: Image,
+    dummy_terrain: Image,
+    dummy_shadow: Image,
+    assets: VolumeAssets,
 }
 
 /// Per-frame GPU outputs produced by [`FroxelAir::record`] for `shade.slang`.
 pub(crate) struct FroxelOutputs {
     pub params: FroxelParams,
     pub scatter: ImageId,
-    pub volumes: BufferId,
-    pub paths: BufferId,
-    pub outlines: BufferId,
+    pub cloud_scatter: ImageId,
+    pub cloud_depth: ImageId,
+    pub cloud_shadow: ImageId,
 }
 
 impl FroxelAir {
@@ -74,23 +102,132 @@ impl FroxelAir {
         let light = look.fast_shade_sources(shaders.engine("fast/froxel_light.slang"))?;
         let filter = with_library(shaders.engine("fast/froxel_filter.slang"));
         let march = with_library(shaders.engine("fast/froxel_march.slang"));
+        let noise0 = shaders.engine("fast/cloud_noise.slang").define("NOISE_PASS", 0);
+        let noise1 = shaders.engine("fast/cloud_noise.slang").define("NOISE_PASS", 1);
+        let terr0 = look.fast_shade_sources(
+            shaders.engine("fast/terrain_height.slang").define("TERRAIN_HOLLOW", 0),
+        )?;
+        let terr1 = with_library(
+            shaders.engine("fast/terrain_height.slang").define("TERRAIN_HOLLOW", 1),
+        );
+        let cshadow = look.fast_shade_sources(shaders.engine("fast/cloud_shadow.slang"))?;
+        let cmarch = look.fast_shade_sources(shaders.engine("fast/cloud_march.slang"))?;
+        let cfilter = with_library(shaders.engine("fast/cloud_filter.slang"));
+
         batch.push(inject[0].clone());
         batch.push(light[0].clone());
         batch.push(filter);
         batch.push(march);
+        batch.push(noise0);
+        batch.push(noise1);
+        batch.push(terr0[0].clone());
+        batch.push(terr1);
+        batch.push(cshadow[0].clone());
+        batch.push(cmarch[0].clone());
+        batch.push(cfilter);
         Ok(())
     }
 
-    pub(crate) fn take_kernels(compiled: &mut impl Iterator<Item = Kernel>) -> Self {
-        Self {
-            inject: compiled.next().expect("froxel inject"),
-            light: compiled.next().expect("froxel light"),
-            filter: compiled.next().expect("froxel filter"),
-            march: compiled.next().expect("froxel march"),
-        }
+    pub(crate) fn init(
+        gpu: &Device,
+        scene: &Scene,
+        folder: &Path,
+        compiled: &mut impl Iterator<Item = Kernel>,
+    ) -> Result<Self, Error> {
+        let inject = compiled.next().expect("froxel inject");
+        let light = compiled.next().expect("froxel light");
+        let filter = compiled.next().expect("froxel filter");
+        let march = compiled.next().expect("froxel march");
+        let noise0 = compiled.next().expect("cloud noise base");
+        let noise1 = compiled.next().expect("cloud noise detail");
+        let terrain_trace = compiled.next().expect("terrain height trace");
+        let terrain_hollow = compiled.next().expect("terrain hollowness");
+        let cloud_shadow = compiled.next().expect("cloud shadow");
+        let cloud_march = compiled.next().expect("cloud march");
+        let cloud_filter = compiled.next().expect("cloud filter");
+
+        let gpu_err = |e: rendom_gpu::Error| Error::new(Failure::Engine, "air.gpu", e.message, e.next_step);
+        let shape_noise = gpu
+            .image("cloud shape noise 128", ImageDesc::volume(128, 128, 128, Format::Rgba8))
+            .map_err(gpu_err)?;
+        let detail_noise = gpu
+            .image("cloud detail noise 32", ImageDesc::volume(32, 32, 32, Format::Rgba8))
+            .map_err(gpu_err)?;
+
+        // Precompute tileable 3D Perlin-Worley + detail noise ONCE on startup (< 1.5 ms total).
+        let mut runner = Runner::new(gpu);
+        let mut g = Passes::new("cloud noise init");
+        let s_id = g.image(&shape_noise);
+        let d_id = g.image(&detail_noise);
+        g.pass("cloud noise 128", &noise0)
+            .write("out_noise", s_id)
+            .threads([128, 128, 128]);
+        g.pass("cloud noise 32", &noise1)
+            .write("out_noise", d_id)
+            .threads([32, 32, 32]);
+        let frame = runner.start(g).map_err(gpu_err)?;
+        runner.finish(frame).map_err(gpu_err)?;
+
+        let assets = VolumeAssets::load(gpu, scene, folder)?;
+
+        let upload_tiny = |name: &str, desc: ImageDesc, bytes: &[u8]| -> Result<Image, Error> {
+            let img = gpu.image(name, desc).map_err(gpu_err)?;
+            let staging = gpu.upload(&format!("{name} upload"), bytes).map_err(gpu_err)?;
+            let mut cmd = gpu.commands().map_err(gpu_err)?;
+            cmd.copy_buffer_to_image(&staging, &img).map_err(gpu_err)?;
+            gpu.submit(cmd).map_err(gpu_err)?;
+            Ok(img)
+        };
+        // Pre-initialized 1x1 / 1x1x1 neutral fallback textures (zero graph read-before-write errors
+        // when a scene uses only froxels OR only clouds/valley-steam!).
+        let dummy_scatter = upload_tiny(
+            "air dummy scatter",
+            ImageDesc::volume(1, 1, 1, Format::Rgba16Float),
+            &[0u8, 0, 0, 0, 0, 0, 0x00, 0x3c], // (0, 0, 0, 1.0f16)
+        )?;
+        let dummy_cloud = upload_tiny(
+            "air dummy cloud",
+            ImageDesc::new(1, 1, Format::Rgba16Float),
+            &[0u8, 0, 0, 0, 0, 0, 0x00, 0x3c], // (0, 0, 0, 1.0f16)
+        )?;
+        let dummy_depth = upload_tiny(
+            "air dummy depth",
+            ImageDesc::new(1, 1, Format::R32Float),
+            &1.0e5f32.to_le_bytes(),
+        )?;
+        let dummy_terrain = upload_tiny(
+            "air dummy terrain",
+            ImageDesc::new(1, 1, Format::Rg16Float),
+            &[0u8; 4],
+        )?;
+        let dummy_shadow = upload_tiny(
+            "air dummy shadow",
+            ImageDesc::new(1, 1, Format::R16Float),
+            &[0x00u8, 0x3c], // 1.0f16
+        )?;
+
+        Ok(Self {
+            inject,
+            light,
+            filter,
+            march,
+            terrain_trace,
+            terrain_hollow,
+            cloud_shadow,
+            cloud_march,
+            cloud_filter,
+            shape_noise,
+            detail_noise,
+            dummy_scatter,
+            dummy_cloud,
+            dummy_depth,
+            dummy_terrain,
+            dummy_shadow,
+            assets,
+        })
     }
 
-    /// Packs scene volumes, selects a slice-free froxel depth range, and records the 4 compute passes.
+    /// Packs scene volumes, selects slice-free froxel & cloud parameters, and records the GPU passes.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record(
         &self,
@@ -101,12 +238,12 @@ impl FroxelAir {
         cam_forward: Vec3,
         stage: &FastStage,
         raster: &RasterData,
+        hits: BufferId,
+        rays: BufferId,
         sparams: &impl bytemuck::NoUninit,
     ) -> Result<FroxelOutputs, Error> {
-        let (volumes_cpu, paths_cpu, outlines_cpu, max_near_extent) =
-            pack_volumes(scene, state)?;
+        let packed = pack_volumes(scene, state, &self.assets)?;
 
-        // Check whether global air.fog has froxel enabled at this frame.
         let global_fog = scene.looks.iter().any(|(name, look)| {
             matches!(look.kind.as_str(), "air.fog" | "air.cold_fog")
                 && state
@@ -123,29 +260,46 @@ impl FroxelAir {
                     > 0.5
         });
 
-        // Resolution-adaptive froxel dimensions: crisp near beams, <= 2 ms at 1080p / <= 5 ms at 4K.
-        let dims = if size[0] > 2048 || size[1] > 1200 {
-            [192u32, 108, 128]
+        let has_froxel_media = global_fog || packed.has_froxel_volume;
+        let has_cloud_pass = packed.has_cloud_pass;
+        let has_cloud_shadow = packed.cloud_shadow_bounds[2] > 0.0;
+        let has_terrain_map = packed.terrain_bounds[2] > 0.0;
+
+        // Resolution-adaptive budget:
+        // - Froxels: 160x90x128 at 1080p, 160x90x96 at 4K (decoupled from 4K pixel count!)
+        // - Cloud / valley steam raymarch: half-res (step=2) at 1080p, quarter-res (step=4) at 4K -> <= 3 ms at 4K!
+        let is_4k = size[0] > 2048 || size[1] > 1200;
+        let dims = if is_4k {
+            [160u32, 90, 96]
         } else {
             [160u32, 90, 128]
         };
+        let cloud_step: u32 = if is_4k { 4 } else { 2 };
+        let cloud_dims = [size[0].div_ceil(cloud_step), size[1].div_ceil(cloud_step)];
 
-        // Keep froxel z_far tight around near/mid detail (capped at 320 m so 128 exponential
-        // slices never stretch over kilometres; distant valleys & clouds use the continuous tail).
-        let z_far = max_near_extent.clamp(48.0, 320.0);
+        let z_far = packed.max_near_extent.clamp(48.0, 320.0);
         let k: f32 = 160.0;
         let log_k = k.ln();
 
-        // Fallback global wind drift when fog_wind grid isn't active.
-        let wind_drift = scene.wind.as_ref().map_or([0.0; 3], |w| {
-            let s = w.settings();
-            let rad = s.direction.to_radians();
-            [s.speed * rad.cos(), s.speed * rad.sin(), 0.0]
-        });
+        let (wind_drift, wind_gust) = scene.wind.as_ref().map_or(
+            ([0.0; 3], [20.0, 0.0, 0.0, 0.0]),
+            |w| {
+                let s = w.settings();
+                let rad = s.direction.to_radians();
+                (
+                    [s.speed * rad.cos(), s.speed * rad.sin(), 0.0],
+                    [s.gust_size, s.gust_strength, s.turbulence, s.irregularity],
+                )
+            },
+        );
+
+        let flags = u32::from(has_cloud_shadow)
+            | (u32::from(has_cloud_pass) << 2)
+            | (u32::from(has_terrain_map) << 3);
 
         let params = FroxelParams {
             dims,
-            volume_count: volumes_cpu.len() as u32,
+            volume_count: packed.volumes.len() as u32,
             z_far,
             log_k,
             inv_log_k: 1.0 / log_k,
@@ -153,135 +307,311 @@ impl FroxelAir {
             cam_forward,
             time: state.tick.seconds() as f32,
             wind_drift,
-            flags: 0,
-            cloud_shadow_bounds: [0.0, 0.0, 0.0, 0.0],
+            flags,
+            cloud_shadow_bounds: packed.cloud_shadow_bounds,
+            wind_gust,
+            terrain_bounds: packed.terrain_bounds,
+            terrain_z_range: [
+                packed.terrain_z[0],
+                packed.terrain_z[1],
+                cloud_step as f32,
+                if has_froxel_media { 1.0 } else { 0.0 },
+            ],
         };
 
-        // Ensure non-empty GPU buffers even when count == 0.
         let upload_buf = |passes: &mut Passes, name: &str, bytes: &[u8]| -> BufferId {
             let id = passes.temp_buffer(name, bytes.len() as u64);
             passes.upload(id, bytes);
             id
         };
-        let volumes_buf = if volumes_cpu.is_empty() {
+        let volumes_buf = if packed.volumes.is_empty() {
             upload_buf(passes, "air volumes", bytemuck::bytes_of(&zero_volume()))
         } else {
-            upload_buf(passes, "air volumes", bytemuck::cast_slice(&volumes_cpu))
+            upload_buf(passes, "air volumes", bytemuck::cast_slice(&packed.volumes))
         };
-        let paths_buf = if paths_cpu.is_empty() {
+        let paths_buf = if packed.paths.is_empty() {
             upload_buf(passes, "air paths", bytemuck::cast_slice(&[[0.0f32; 4]]))
         } else {
-            upload_buf(passes, "air paths", bytemuck::cast_slice(&paths_cpu))
+            upload_buf(passes, "air paths", bytemuck::cast_slice(&packed.paths))
         };
-        let outlines_buf = if outlines_cpu.is_empty() {
+        let outlines_buf = if packed.outlines.is_empty() {
             upload_buf(passes, "air outlines", bytemuck::cast_slice(&[[0.0f32; 2]]))
         } else {
-            upload_buf(passes, "air outlines", bytemuck::cast_slice(&outlines_cpu))
+            upload_buf(passes, "air outlines", bytemuck::cast_slice(&packed.outlines))
         };
 
-        let desc3d = ImageDesc::volume(dims[0], dims[1], dims[2], Format::Rgba16Float);
-        let media = passes.temp_image("froxel media", desc3d);
-        let emit = passes.temp_image("froxel emit", desc3d);
-        let extra = passes.temp_image("froxel extra", desc3d);
-        let light_raw = passes.temp_image("froxel light raw", desc3d);
-        let light_flt = passes.temp_image("froxel light filtered", desc3d);
-        let scatter = passes.temp_image("froxel scatter", desc3d);
+        let shape_tex = passes.image(&self.shape_noise);
+        let detail_tex = passes.image(&self.detail_noise);
+        let weather_tex = passes.image(&self.assets.weather_map);
+        let mould_tex = passes.image(&self.assets.mould_tex);
 
-        // Pass 1: inject density, scattering albedo, emission & phase.
-        {
-            let mut p = passes.pass("froxel inject", &self.inject);
-            if self.inject.layout().param("frame").is_some() {
-                p = p.constants("frame", &stage.frame);
-            }
-            p = p
-                .constants("fp", &params)
-                .read("stage", stage.stage)
-                .read("volumes", volumes_buf)
-                .read("air_paths", paths_buf)
-                .read("air_outlines", outlines_buf)
-                .write("out_media", media)
-                .write("out_emit", emit)
-                .write("out_extra", extra);
-            if let Some(grid) = stage.fog_wind.filter(|_| self.inject.layout().param("fogMotion").is_some()) {
-                p = grid.bind(p);
-            }
-            p.threads(dims);
-        }
-
-        // Pass 2: light every active froxel (sun + spots + lamps + RT shadows + multi-scatter + sky/bounce).
-        {
-            let mut p = passes.pass("froxel light", &self.light);
-            if self.light.layout().param("frame").is_some() {
-                p = p.constants("frame", &stage.frame);
-            }
-            if self.light.layout().param("sparams").is_some() {
-                p = p.constants("sparams", sparams);
-            }
-            p = p
-                .constants("fp", &params)
-                .read("stage", stage.stage)
-                .read("volumes", volumes_buf)
-                .read("air_paths", paths_buf)
-                .read("air_outlines", outlines_buf)
-                .read("in_media", media)
-                .read("in_emit", emit)
-                .read("in_extra", extra)
-                .write("out_light", light_raw);
-            for (name, buf) in [
-                ("lamps", stage.lamps),
-                ("briefs", stage.briefs),
-                ("clusters", stage.clusters),
-                ("spots", stage.spots),
-                ("planes", raster.planes),
-            ] {
-                if self.light.layout().param(name).is_some() {
-                    p = p.read(name, buf);
+        // 1. Terrain height & valley hollowness map (256x256 RG16F, < 0.15 ms) when ground-hugging steam is active.
+        let terrain_tex = if has_terrain_map {
+            let raw_h = passes.temp_image("air terrain height", ImageDesc::new(256, 256, Format::R32Float));
+            let terr = passes.temp_image("air terrain hollow", ImageDesc::new(256, 256, Format::Rg16Float));
+            {
+                let mut p = passes.pass("air terrain trace", &self.terrain_trace);
+                p = bind_optional_common(p, &self.terrain_trace, stage);
+                if self.terrain_trace.layout().param("sparams").is_some() {
+                    p = p.constants("sparams", sparams);
                 }
+                p = p.constants("fp", &params).write("out_height", raw_h);
+                if self.terrain_trace.layout().param("planes").is_some() {
+                    p = p.read("planes", raster.planes);
+                }
+                if self.terrain_trace.layout().param("landed").is_some() {
+                    p = p.read("landed", raster.landed);
+                }
+                if self.terrain_trace.layout().param("flying").is_some() {
+                    p = p.read("flying", raster.flying);
+                }
+                p.threads([256, 256, 1]);
             }
-            if self.light.layout().param("landed").is_some() {
-                p = p.read("landed", raster.landed);
+            {
+                let mut p = passes.pass("air terrain hollow", &self.terrain_hollow);
+                p = bind_optional_common(p, &self.terrain_hollow, stage);
+                p.constants("fp", &params)
+                    .read("in_height", raw_h)
+                    .write("out_terrain", terr)
+                    .threads([256, 256, 1]);
             }
-            if self.light.layout().param("flying").is_some() {
-                p = p.read("flying", raster.flying);
-            }
-            if let Some(grid) = stage.fog_wind.filter(|_| self.light.layout().param("fogMotion").is_some()) {
-                p = grid.bind(p);
-            }
-            p.threads(dims);
-        }
+            terr
+        } else {
+            passes.image(&self.dummy_terrain)
+        };
 
-        // Pass 3: depth-slice-preserving 3x3x1 bilateral spatial filter (zero temporal history).
-        {
-            let mut p = passes.pass("froxel filter", &self.filter);
-            if self.filter.layout().param("frame").is_some() {
-                p = p.constants("frame", &stage.frame);
-            }
+        // 2. 2D Cloud Shadow Map (512x512 R16F, < 0.15 ms) casting shadows onto terrain, trees & sunbeams!
+        let cloud_shadow_img = if has_cloud_shadow {
+            let cs = passes.temp_image("air cloud shadow", ImageDesc::new(512, 512, Format::R16Float));
+            let mut p = passes.pass("air cloud shadow", &self.cloud_shadow);
+            p = bind_optional_common(p, &self.cloud_shadow, stage);
+            p = bind_cloud_textures(
+                p,
+                &self.cloud_shadow,
+                shape_tex,
+                detail_tex,
+                weather_tex,
+                mould_tex,
+                terrain_tex,
+            );
             p.constants("fp", &params)
-                .read("in_light", light_raw)
-                .write("out_light", light_flt)
-                .threads(dims);
-        }
+                .read("stage", stage.stage)
+                .read("volumes", volumes_buf)
+                .read("air_paths", paths_buf)
+                .read("air_outlines", outlines_buf)
+                .write("out_shadow", cs)
+                .threads([512, 512, 1]);
+            cs
+        } else {
+            passes.image(&self.dummy_shadow)
+        };
 
-        // Pass 4: front-to-back exact energy-conserving integration along each frustum column.
-        {
-            let mut p = passes.pass("froxel march", &self.march);
-            if self.march.layout().param("frame").is_some() {
-                p = p.constants("frame", &stage.frame);
+        // 3. Unified Froxel Air Passes (only dispatched when near fog/smoke/global froxel fog is active!).
+        let scatter = if has_froxel_media {
+            let desc3d = ImageDesc::volume(dims[0], dims[1], dims[2], Format::Rgba16Float);
+            let media = passes.temp_image("froxel media", desc3d);
+            let emit = passes.temp_image("froxel emit", desc3d);
+            let extra = passes.temp_image("froxel extra", desc3d);
+            let light_raw = passes.temp_image("froxel light raw", desc3d);
+            let light_flt = passes.temp_image("froxel light filtered", desc3d);
+            let sc = passes.temp_image("froxel scatter", desc3d);
+
+            {
+                let mut p = passes.pass("froxel inject", &self.inject);
+                p = bind_optional_common(p, &self.inject, stage);
+                p.constants("fp", &params)
+                    .read("stage", stage.stage)
+                    .read("volumes", volumes_buf)
+                    .read("air_paths", paths_buf)
+                    .read("air_outlines", outlines_buf)
+                    .write("out_media", media)
+                    .write("out_emit", emit)
+                    .write("out_extra", extra)
+                    .threads(dims);
             }
-            p.constants("fp", &params)
-                .read("in_light", light_flt)
-                .write("out_scatter", scatter)
-                .threads([dims[0], dims[1], 1]);
-        }
+            {
+                let mut p = passes.pass("froxel light", &self.light);
+                p = bind_optional_common(p, &self.light, stage);
+                if self.light.layout().param("sparams").is_some() {
+                    p = p.constants("sparams", sparams);
+                }
+                p = p
+                    .constants("fp", &params)
+                    .read("stage", stage.stage)
+                    .read("volumes", volumes_buf)
+                    .read("air_paths", paths_buf)
+                    .read("air_outlines", outlines_buf)
+                    .read("in_media", media)
+                    .read("in_emit", emit)
+                    .read("in_extra", extra)
+                    .write("out_light", light_raw);
+                if self.light.layout().param("cloud_shadow_map").is_some() {
+                    p = p.read("cloud_shadow_map", cloud_shadow_img);
+                }
+                if self.light.layout().param("froxel_sampler").is_some() {
+                    p = p.sampler("froxel_sampler", Filter::Linear);
+                }
+                for (name, buf) in [
+                    ("lamps", stage.lamps),
+                    ("briefs", stage.briefs),
+                    ("clusters", stage.clusters),
+                    ("spots", stage.spots),
+                    ("planes", raster.planes),
+                ] {
+                    if self.light.layout().param(name).is_some() {
+                        p = p.read(name, buf);
+                    }
+                }
+                if self.light.layout().param("landed").is_some() {
+                    p = p.read("landed", raster.landed);
+                }
+                if self.light.layout().param("flying").is_some() {
+                    p = p.read("flying", raster.flying);
+                }
+                p.threads(dims);
+            }
+            {
+                let mut p = passes.pass("froxel filter", &self.filter);
+                p = bind_optional_common(p, &self.filter, stage);
+                p.constants("fp", &params)
+                    .read("in_light", light_raw)
+                    .write("out_light", light_flt)
+                    .threads(dims);
+            }
+            {
+                let mut p = passes.pass("froxel march", &self.march);
+                p = bind_optional_common(p, &self.march, stage);
+                p.constants("fp", &params)
+                    .read("in_light", light_flt)
+                    .write("out_scatter", sc)
+                    .threads([dims[0], dims[1], 1]);
+            }
+            sc
+        } else {
+            passes.image(&self.dummy_scatter)
+        };
+
+        // 4. Dedicated Half/Quarter-Res Cloud & Ground-Hugging Valley Steam Raymarcher + Bilateral Filter!
+        let (cloud_scatter, cloud_depth) = if has_cloud_pass {
+            let raw_c = passes.temp_image(
+                "air cloud raw",
+                ImageDesc::new(cloud_dims[0], cloud_dims[1], Format::Rgba16Float),
+            );
+            let flt_c = passes.temp_image(
+                "air cloud filtered",
+                ImageDesc::new(cloud_dims[0], cloud_dims[1], Format::Rgba16Float),
+            );
+            let depth_c = passes.temp_image(
+                "air cloud depth",
+                ImageDesc::new(cloud_dims[0], cloud_dims[1], Format::R32Float),
+            );
+            {
+                let mut p = passes.pass("air cloud march", &self.cloud_march);
+                p = bind_optional_common(p, &self.cloud_march, stage);
+                if self.cloud_march.layout().param("sparams").is_some() {
+                    p = p.constants("sparams", sparams);
+                }
+                p = bind_cloud_textures(
+                    p,
+                    &self.cloud_march,
+                    shape_tex,
+                    detail_tex,
+                    weather_tex,
+                    mould_tex,
+                    terrain_tex,
+                );
+                p = p
+                    .constants("fp", &params)
+                    .read("stage", stage.stage)
+                    .read("hits", hits)
+                    .read("rays", rays)
+                    .read("volumes", volumes_buf)
+                    .read("air_paths", paths_buf)
+                    .read("air_outlines", outlines_buf)
+                    .write("out_cloud", raw_c)
+                    .write("out_depth", depth_c);
+                if self.cloud_march.layout().param("cloud_shadow_map").is_some() {
+                    p = p.read("cloud_shadow_map", cloud_shadow_img);
+                }
+                if self.cloud_march.layout().param("planes").is_some() {
+                    p = p.read("planes", raster.planes);
+                }
+                if self.cloud_march.layout().param("landed").is_some() {
+                    p = p.read("landed", raster.landed);
+                }
+                if self.cloud_march.layout().param("flying").is_some() {
+                    p = p.read("flying", raster.flying);
+                }
+                p.threads([cloud_dims[0], cloud_dims[1], 1]);
+            }
+            {
+                let mut p = passes.pass("air cloud filter", &self.cloud_filter);
+                p = bind_optional_common(p, &self.cloud_filter, stage);
+                p.read("in_cloud", raw_c)
+                    .read("in_depth", depth_c)
+                    .write("out_cloud", flt_c)
+                    .threads([cloud_dims[0], cloud_dims[1], 1]);
+            }
+            (flt_c, depth_c)
+        } else {
+            (passes.image(&self.dummy_cloud), passes.image(&self.dummy_depth))
+        };
 
         Ok(FroxelOutputs {
             params,
             scatter,
-            volumes: volumes_buf,
-            paths: paths_buf,
-            outlines: outlines_buf,
+            cloud_scatter,
+            cloud_depth,
+            cloud_shadow: cloud_shadow_img,
         })
     }
+}
+
+fn bind_optional_common<'g>(
+    mut pass: rendom_graph::PassBuilder<'g>,
+    kernel: &Kernel,
+    stage: &FastStage,
+) -> rendom_graph::PassBuilder<'g> {
+    let layout = kernel.layout();
+    if layout.param("frame").is_some() {
+        pass = pass.constants("frame", &stage.frame);
+    }
+    if let Some(grid) = stage.fog_wind {
+        if layout.param("fogMotion").is_some() || layout.param("fogWindMap").is_some() {
+            pass = grid.bind(pass);
+        }
+    }
+    pass
+}
+
+fn bind_cloud_textures<'g>(
+    mut pass: rendom_graph::PassBuilder<'g>,
+    kernel: &Kernel,
+    shape_tex: ImageId,
+    detail_tex: ImageId,
+    weather_tex: ImageId,
+    mould_tex: ImageId,
+    terrain_tex: ImageId,
+) -> rendom_graph::PassBuilder<'g> {
+    let layout = kernel.layout();
+    for (name, img) in [
+        ("cloud_shape_tex", shape_tex),
+        ("cloud_detail_tex", detail_tex),
+        ("weather_map", weather_tex),
+        ("mould_tex", mould_tex),
+        ("terrain_map", terrain_tex),
+    ] {
+        if layout.param(name).is_some() {
+            pass = pass.read(name, img);
+        }
+    }
+    if layout.param("cloud_wrap_sampler").is_some() {
+        pass = pass.sampler("cloud_wrap_sampler", Filter::LinearWrap);
+    }
+    if layout.param("cloud_clamp_sampler").is_some() {
+        pass = pass.sampler("cloud_clamp_sampler", Filter::Linear);
+    }
+    pass
 }
 
 /// Binds [`FroxelOutputs`] to `shade.slang` when `FROXEL_AIR` is active.
@@ -297,17 +627,17 @@ pub(crate) fn bind_froxel_read<'g>(
     if layout.param("froxel_scatter").is_some() {
         pass = pass.read("froxel_scatter", out.scatter);
     }
+    if layout.param("cloud_scatter").is_some() {
+        pass = pass.read("cloud_scatter", out.cloud_scatter);
+    }
+    if layout.param("cloud_depth").is_some() {
+        pass = pass.read("cloud_depth", out.cloud_depth);
+    }
+    if layout.param("cloud_shadow_map").is_some() {
+        pass = pass.read("cloud_shadow_map", out.cloud_shadow);
+    }
     if layout.param("froxel_sampler").is_some() {
         pass = pass.sampler("froxel_sampler", Filter::Linear);
-    }
-    if layout.param("air_volumes").is_some() {
-        pass = pass.read("air_volumes", out.volumes);
-    }
-    if layout.param("air_paths").is_some() {
-        pass = pass.read("air_paths", out.paths);
-    }
-    if layout.param("air_outlines").is_some() {
-        pass = pass.read("air_outlines", out.outlines);
     }
     pass
 }
@@ -338,14 +668,39 @@ fn zero_volume() -> AirVolumeGpu {
     }
 }
 
+struct PackedVolumes {
+    volumes: Vec<AirVolumeGpu>,
+    paths: Vec<[f32; 4]>,
+    outlines: Vec<[f32; 2]>,
+    max_near_extent: f32,
+    has_froxel_volume: bool,
+    has_cloud_pass: bool,
+    cloud_shadow_bounds: [f32; 4],
+    terrain_bounds: [f32; 4],
+    terrain_z: [f32; 2],
+}
+
 fn pack_volumes(
     scene: &Scene,
     state: &FrameState,
-) -> Result<(Vec<AirVolumeGpu>, Vec<[f32; 4]>, Vec<[f32; 2]>, f32), Error> {
+    assets: &VolumeAssets,
+) -> Result<PackedVolumes, Error> {
     let mut volumes = Vec::new();
     let mut paths = Vec::new();
     let mut outlines = Vec::new();
     let mut max_extent: f32 = 80.0;
+    let mut has_froxel_volume = false;
+    let mut has_cloud_pass = false;
+
+    let mut cs_min = [f32::INFINITY; 2];
+    let mut cs_max = [f32::NEG_INFINITY; 2];
+    let mut cs_ref_z = f32::INFINITY;
+
+    let mut terr_min = [f32::INFINITY; 2];
+    let mut terr_max = [f32::NEG_INFINITY; 2];
+    let mut terr_z = [f32::INFINITY, f32::NEG_INFINITY];
+    let mut need_terrain = false;
+
     let eye = state.camera.pos;
 
     for obj in scene.by_name() {
@@ -357,8 +712,10 @@ fn pack_volumes(
             path,
             radius,
             outline,
+            map,
+            mould,
+            grid,
             seed,
-            ..
         } = &obj.build
         else {
             continue;
@@ -370,7 +727,6 @@ fn pack_volumes(
             continue;
         }
 
-        // Respect object keyframes (`state.objects`) when animated over time.
         let (center, size, turn) = match state
             .objects
             .iter()
@@ -386,14 +742,45 @@ fn pack_volumes(
             (size[2] * 0.5).max(0.05),
         ];
 
-        // Estimate far distance of near/mid volumes from the camera for tight froxel depth.
+        let mode = vol.mode.round() as u32;
+        let is_cloud = mode == 1;
+        // Ground-hugging wide valley steam/mist banks (extent >= 80 m and height_fall > 0.35)
+        // use the GPU terrain height & hollowness map + continuous cloud_march raymarching!
+        let is_valley_steam =
+            mode == 0 && vol.height_fall > 0.35 && half[0].max(half[1]) >= 80.0;
+
         let dx = center[0] - eye[0];
         let dy = center[1] - eye[1];
         let dz = center[2] - eye[2];
         let dist = (dx * dx + dy * dy + dz * dz).sqrt();
         let rad = (half[0] * half[0] + half[1] * half[1] + half[2] * half[2]).sqrt();
-        if dist - rad < 320.0 {
-            max_extent = max_extent.max((dist + rad).min(320.0));
+
+        if is_cloud {
+            has_cloud_pass = true;
+            if obj.casts && vol.shadow > 1e-3 {
+                cs_min[0] = cs_min[0].min(center[0] - half[0]);
+                cs_min[1] = cs_min[1].min(center[1] - half[1]);
+                cs_max[0] = cs_max[0].max(center[0] + half[0]);
+                cs_max[1] = cs_max[1].max(center[1] + half[1]);
+                cs_ref_z = cs_ref_z.min(center[2] - half[2]);
+            }
+        } else if is_valley_steam {
+            has_cloud_pass = true;
+            need_terrain = true;
+            terr_min[0] = terr_min[0].min(center[0] - half[0]);
+            terr_min[1] = terr_min[1].min(center[1] - half[1]);
+            terr_max[0] = terr_max[0].max(center[0] + half[0]);
+            terr_max[1] = terr_max[1].max(center[1] + half[1]);
+            terr_z[0] = terr_z[0].min(center[2] - half[2] - 200.0);
+            terr_z[1] = terr_z[1].max(center[2] + half[2] + 350.0);
+        } else {
+            has_froxel_volume = true;
+            if dist - rad < 320.0 {
+                max_extent = max_extent.max((dist + rad).min(320.0));
+            }
+            if dist + rad > 320.0 {
+                has_cloud_pass = true;
+            }
         }
 
         let path_offset = paths.len() as u32;
@@ -407,7 +794,6 @@ fn pack_volumes(
             let n = path.len().max(2) as f32;
             for (idx, pt) in path.iter().enumerate() {
                 let wp = add(center, rotate(turn, *pt));
-                // Natural plume expansion along the path (1.0x at nozzle -> 2.0x downstream).
                 let grow = 1.0 + (idx as f32 / (n - 1.0)) * 0.85;
                 paths.push([wp[0], wp[1], wp[2], base_r * grow]);
             }
@@ -419,7 +805,17 @@ fn pack_volumes(
             outlines.push(*pt);
         }
 
-        let vol_seed = seed.unwrap_or_else(|| obj.id().0);
+        let mut meta0 = seed.unwrap_or_else(|| obj.id().0) & 0x00ff_ffff;
+        if map.is_some() && assets.has_weather {
+            meta0 |= EXTRA_FLAG_MAP;
+        }
+        if mould.is_some() && assets.has_mould && !assets.is_grid {
+            meta0 |= EXTRA_FLAG_MOULD;
+        }
+        if grid.is_some() && assets.has_mould && assets.is_grid {
+            meta0 |= EXTRA_FLAG_GRID;
+        }
+
         volumes.push(AirVolumeGpu {
             center_shape: [center[0], center[1], center[2], shape_code(shape) as f32],
             half_size_radius: [half[0], half[1], half[2], base_r],
@@ -441,7 +837,7 @@ fn pack_volumes(
                 vol.mode,
             ],
             extra_meta: [
-                vol_seed,
+                meta0,
                 path_offset,
                 path_count,
                 (outline_offset << 16) | outline_count,
@@ -449,5 +845,33 @@ fn pack_volumes(
         });
     }
 
-    Ok((volumes, paths, outlines, max_extent))
+    let cloud_shadow_bounds = if cs_min[0].is_finite() && cs_max[0] > cs_min[0] {
+        // Clamp shadow frustum span to <= 12 km centered on the cloud box for sharp 512x512 resolution.
+        let cx = 0.5 * (cs_min[0] + cs_max[0]);
+        let cy = 0.5 * (cs_min[1] + cs_max[1]);
+        let span = (cs_max[0] - cs_min[0]).max(cs_max[1] - cs_min[1]).clamp(20.0, 12000.0);
+        [cx - 0.5 * span, cy - 0.5 * span, 1.0 / span, cs_ref_z]
+    } else {
+        [0.0; 4]
+    };
+
+    let terrain_bounds = if need_terrain && terr_min[0].is_finite() {
+        let sx = (terr_max[0] - terr_min[0]).max(50.0);
+        let sy = (terr_max[1] - terr_min[1]).max(50.0);
+        [terr_min[0], terr_min[1], 1.0 / sx, 1.0 / sy]
+    } else {
+        [0.0; 4]
+    };
+
+    Ok(PackedVolumes {
+        volumes,
+        paths,
+        outlines,
+        max_near_extent: max_extent,
+        has_froxel_volume,
+        has_cloud_pass,
+        cloud_shadow_bounds,
+        terrain_bounds,
+        terrain_z: if need_terrain { terr_z } else { [-500.0, 2000.0] },
+    })
 }
