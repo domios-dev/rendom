@@ -609,7 +609,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["model", "weights", "cloth"],
         topic: "rig",
         summary: "Weight hanging cloth strictly to hips, spine, chest, and thighs (never arms/hands), cutting welded arm-to-coat seams if present.",
-        usage: "rendom model weights cloth IN.glb [--part NAME] [--box X0,Y0,Z0,X1,Y1,Z1] [--passes N] --out OUT.glb",
+        usage: "rendom model weights cloth IN.glb [--part NAME] [--box X0,Y0,Z0,X1,Y1,Z1] [--passes N] [--cloth-bones] --out OUT.glb",
         args: &[
             IN_ARG,
             Arg {
@@ -635,6 +635,14 @@ pub const COMMANDS: &[Command] = &[
                 unit: "iterations",
                 default: "8",
                 about: "Edge-only geodesic smoothing passes across the cloth surface.",
+            },
+            Arg {
+                name: "--cloth-bones",
+                value: "",
+                required: false,
+                unit: "switch",
+                default: "off",
+                about: "Add hanging coat-skirt cloth chains parented to pelvis for `rendom scene cloth` simulation.",
             },
             OUT_GLB,
         ],
@@ -1136,12 +1144,14 @@ fn run_weights_cloth(rest: &[String]) -> Envelope {
             .map(|s| parse_box6(words, "--box", s))
             .transpose()?;
         let passes = words.number::<u32>("--passes")?.unwrap_or(8);
+        let cloth_bones = words.has("--cloth-bones");
         let mut mesh = read_any(Path::new(input))?;
         let report = weights_cloth(
             &mut mesh,
             ClothSelection {
                 part_name,
                 box_aabb,
+                cloth_bones,
             },
             passes,
         )?;
