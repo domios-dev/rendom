@@ -20,6 +20,7 @@ mod model_body;
 mod model_rounds;
 mod model_formula;
 mod model_parts;
+mod model_rig;
 mod model_relief;
 mod model_views;
 mod paint;
@@ -58,6 +59,7 @@ pub const GROUPS: &[&[Command]] = &[
     model_body::COMMANDS,
     model_rounds::COMMANDS,
     model_parts::COMMANDS,
+    model_rig::COMMANDS,
     model_relief::COMMANDS,
     model_views::COMMANDS,
     paint::COMMANDS,

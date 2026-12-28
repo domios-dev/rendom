@@ -1465,6 +1465,14 @@ fn seed_voice_and_history(film: &Path, name: &str) {
     if name == "model raking" {
         std::fs::copy(film.join("meshes/stone.glb"), film.join("painted.glb")).unwrap();
     }
+    if name.starts_with("model rig")
+        || name.starts_with("model joints")
+        || name.starts_with("model weights")
+        || name == "model bend"
+    {
+        std::fs::write(film.join("actor.glb"), minimal_rigged_retarget_glb()).unwrap();
+        std::fs::copy(film.join("meshes/stone.glb"), film.join("far.glb")).unwrap();
+    }
     if name == "model relief" {
         for fig in ["fig1.glb", "fig2.glb", "fig3.glb", "fig4.glb"] {
             std::fs::copy(film.join("meshes/stone.glb"), film.join(fig)).unwrap();
