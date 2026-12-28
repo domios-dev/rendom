@@ -475,6 +475,7 @@ fn build_kind_label(build: &Build) -> &'static str {
         Build::Mesh { .. } => "mesh",
         Build::Plane => "plane",
         Build::Field { .. } => "field",
+        Build::Volume { .. } => "volume",
     }
 }
 
