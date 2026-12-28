@@ -194,15 +194,16 @@ impl Store {
 
     pub fn hover(&self, frame: u32, fps: f64) -> HoverImage {
         if let Some(entry) = self.entries.get(&frame) {
-            if let Some((rev, thumb)) = &entry.thumb {
-                return if *rev == self.revision {
-                    HoverImage::Ready(thumb.clone())
-                } else {
-                    HoverImage::Old(thumb.clone())
-                };
+            if let Some((revision, thumb)) = &entry.thumb
+                && *revision == self.revision
+            {
+                return HoverImage::Ready(thumb.clone());
             }
             if entry.failed_thumb == Some(self.revision) {
                 return HoverImage::Failed;
+            }
+            if let Some((_, thumb)) = &entry.thumb {
+                return HoverImage::Old(thumb.clone());
             }
         }
         let distance = (fps * NEAR_SECONDS).ceil() as u32;
@@ -404,6 +405,10 @@ mod tests {
         assert!(matches!(store.hover(300,24.0),HoverImage::Old(t) if t.frame==300));
         assert!(store.picture(300).is_none());
         assert!(store.bands(Range::new(288.0, 330.0))[0].state == Readiness::Old);
+        store.fail_thumb(store.revision, 300);
+        assert!(matches!(store.hover(300, 24.0), HoverImage::Failed));
+        store.retry_hover(300);
+        assert!(matches!(store.hover(300,24.0),HoverImage::Old(t) if t.frame==300));
         store.insert_thumb(original, thumb(301), 300);
         assert!(!store.has_thumb(301));
         store.insert_thumb(store.revision, thumb(301), 300);
