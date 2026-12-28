@@ -835,7 +835,14 @@ pub(crate) fn is_fog(kind: &str) -> bool {
 
 pub fn uses_fog_grid(scene: &Scene) -> bool {
     inherits_fog_wind(scene) || (scene.film.fog_ground.is_some() && scene.looks.values().any(|look| is_fog(look.kind.as_str())))
-        || scene.looks.values().rev()
+        || uses_cold_fog(scene)
+}
+
+fn uses_cold_fog(scene: &Scene) -> bool {
+    scene
+        .looks
+        .values()
+        .rev()
         .find(|look| is_fog(look.kind.as_str()))
         .is_some_and(|look| look.kind.as_str() == "air.cold_fog")
 }
@@ -2801,6 +2808,11 @@ impl<'a> Look<'a> {
         Ok([s.clone().define("EDGE_PASS", 0), s.define("EDGE_PASS", 1)])
     }
 
+    /// Does the active fog look use the terrain layer?
+    pub fn fast_cold_fog(&self) -> bool {
+        uses_cold_fog(self.film.scene)
+    }
+
     /// Can this scene use the Fast key shaft columns at any moment?
     pub fn fast_key_shafts(&self) -> bool {
         let scene = self.film.scene;
@@ -2888,6 +2900,7 @@ impl<'a> Look<'a> {
             mesh_skin_buffers,
             foggy,
             key_shafts,
+            cold_fog: v.set.fog.cold > 0.0 && v.set.fog.dense > 0.0,
         })
     }
 
@@ -3014,6 +3027,7 @@ pub struct FastStage {
     pub mesh_skin_buffers: Vec<(&'static str, BufferId)>,
     pub foggy: bool,
     pub key_shafts: bool,
+    pub cold_fog: bool,
 }
 
 pub(crate) fn finish_values(

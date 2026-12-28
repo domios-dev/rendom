@@ -1143,9 +1143,9 @@ impl Geometry {
     }
 
     /// Enables fast-rasterizer acceleration mode (skinned BLAS refit + skip unused unlit TLAS).
-    pub fn set_fast_mode(&mut self, on: bool) {
+    pub fn set_fast_mode(&mut self, on: bool, reflections: bool) {
         let now = self.now.as_mut().expect("begin comes before set_fast_mode");
-        now.set_fast_mode(on);
+        now.set_fast_mode(on, reflections);
     }
 
     /// Zero-copy GPU buffers and draw list for hardware visibility rasterization of the current frame.
