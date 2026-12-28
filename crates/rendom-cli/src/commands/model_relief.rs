@@ -220,7 +220,7 @@ pub const COMMANDS: &[Command] = &[Command {
         },
     ],
     example: Example {
-        command: "rendom model relief --models fig1.glb,fig2.glb,fig3.glb,fig4.glb --height-out frieze.png --surface cylinder --radius 0.22 --band-height 0.72 --depth 18 --out drum.glb --maps maps",
+        command: "rendom model relief --models fig1.glb,fig2.glb,fig3.glb,fig4.glb --height-size 256x128 --height-out frieze.png --surface cylinder --radius 0.22 --band-height 0.72 --depth 18 --subdivs 40,20 --map-size 256 --out drum.glb --maps maps",
         needs_gpu: false,
         expect: "compressed 16-bit height picture and closed zero-star displaced relief GLB",
     },
