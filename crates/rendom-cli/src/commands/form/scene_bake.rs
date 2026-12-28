@@ -7,7 +7,7 @@ use crate::commands::probe::{SCENE, TIME};
 use crate::commands::words::{Words, quoted};
 use crate::commands::{log, shown};
 use crate::load;
-use crate::table::{Action, Arg, Command, Example};
+use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_core::math::{Vec3, dot, scale, sub};
 use rendom_core::{Digest, Envelope, Error, Failure, FilmTime, Name, Tick};
 use rendom_form::{Baked, Extras, GlbWriter, Mesh, Options, Said, View, bake_with};
@@ -86,7 +86,18 @@ pub(super) const COMMAND: Command = Command {
         needs_gpu: false,
         expect: "A new scene beside the source, with mesh sizes, geometric error and remaining distance forms.",
     },
-    errors: &[],
+    errors: &[
+        ErrorDoc {
+            code: "scene.missing",
+            failure: Failure::NotFound,
+            when: "Scene file not found.",
+        },
+        ErrorDoc {
+            code: "form.too_fine",
+            failure: Failure::Refused,
+            when: "Cell size too small for memory.",
+        },
+    ],
     next: "Open the new scene with rendom frame or rendom play.",
     needs_gpu: true,
     run: Action::Json(run),
