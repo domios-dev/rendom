@@ -771,12 +771,13 @@ void main(uint3 id : SV_DispatchThreadID)
         float4 air_sky = float4(0.0, 0.0, 0.0, 1.0);
 #if FROXEL_AIR
         if (sparams.foggy != 0u && froxel_params.global_fog == 0u)
-            air_sky = applyFog(st, ray, -1.0, h.object, pixel, c);
-        float4 a1_sky = applyFroxelAir(st, ray, -1.0, pixel, c);
-        air_sky = float4(air_sky.rgb * a1_sky.a + a1_sky.rgb, air_sky.a * a1_sky.a);
+            applyFog(st, ray, -1.0, h.object, pixel, c);
+        // On sky pixels, painted styles paint discrete clouds, valley steam, and plumes from applyFroxelAir
+        // while keeping their own painted sky gradient (not washed out by legacy global horizon haze).
+        air_sky = applyFroxelAir(st, ray, -1.0, pixel, c);
 #else
         if (sparams.foggy != 0u)
-            air_sky = applyFog(st, ray, -1.0, h.object, pixel, c);
+            applyFog(st, ray, -1.0, h.object, pixel, c);
 #endif
 #if EDGE_PASS
         out_light[at] = all(isfinite(c)) ? c : float3(0.0);
@@ -1078,14 +1079,21 @@ void main(uint3 id : SV_DispatchThreadID)
     sum *= dim_scale;
 
     float4 air_total = float4(0.0, 0.0, 0.0, 1.0);
+    bool dense_legacy_fog = st.fog.dense > 0.0 || st.fog.cold > 0.0;
 #if FROXEL_AIR
     if (sparams.foggy != 0u && froxel_params.global_fog == 0u)
-        air_total = applyFog(st, ray, h.distance, h.object, pixel, sum);
+    {
+        float4 a0 = applyFog(st, ray, h.distance, h.object, pixel, sum);
+        if (dense_legacy_fog) air_total = a0;
+    }
     float4 a1 = applyFroxelAir(st, ray, h.distance, pixel, sum);
     air_total = float4(air_total.rgb * a1.a + a1.rgb, air_total.a * a1.a);
 #else
     if (sparams.foggy != 0u)
-        air_total = applyFog(st, ray, h.distance, h.object, pixel, sum);
+    {
+        float4 a0 = applyFog(st, ray, h.distance, h.object, pixel, sum);
+        if (dense_legacy_fog) air_total = a0;
+    }
 #endif
 
 #if EDGE_PASS

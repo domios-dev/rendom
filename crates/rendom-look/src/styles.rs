@@ -858,8 +858,7 @@ impl<'a> Last<'a> {
                 let text = match file {
                     "wash" => include_str!("../slang/styles/wash.slang"),
                     "plates" => include_str!("../slang/styles/plates.slang"),
-                    "paper" => include_str!("../slang/styles/paper.slang"),
-                    "chalk" => include_str!("../slang/styles/chalk.slang"),
+                    "pencil" => include_str!("../slang/styles/pencil.slang"),
                     "gouache" => include_str!("../slang/styles/gouache.slang"),
                     _ => "",
                 }

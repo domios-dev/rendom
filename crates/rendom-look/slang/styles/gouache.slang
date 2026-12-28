@@ -273,7 +273,8 @@ float3 shade_part(int2 p, Part part, float3 way)
     float focus_m = max(picture.focus, 0.05);
     float d_rel   = max(part.depth, 0.01) / focus_m;
     float outdoor_air = smoothstep(8.0, 45.0, focus_m);
-    float3 n_mid   = normalize(lerp(n_macro, n_raw, outdoor_air > 0.5 ? 0.05 : 0.16));
+    // Fine ripples / normal maps never decide outdoor light steps: use broad macro normal outdoors.
+    float3 n_mid   = outdoor_air > 0.5 ? n_macro : normalize(lerp(n_macro, n_raw, 0.14));
     float near_anchor = (1.0 - smoothstep(0.15, 0.30, d_rel)) * smoothstep(4.0, 25.0, focus_m);
     float far_air = smoothstep(1.50, 2.45, d_rel);
 
@@ -291,7 +292,7 @@ float3 shade_part(int2 p, Part part, float3 way)
     float up_hemi   = n_macro.z * 0.5 + 0.5;
     float live_lum  = as_seen(bright_of(ms.light));
 
-    float3 alb_lin_safe = max(part.albedo, float3(0.05));
+    float3 alb_lin_safe = max(pow(saturate(ms.albedo_srgb), 2.2), float3(0.05));
     float irrad_lum = as_seen(bright_of(ms.light / alb_lin_safe));
 
     float sun_back = saturate(dot(sun_dir, normalize(picture.middle.xyz)));

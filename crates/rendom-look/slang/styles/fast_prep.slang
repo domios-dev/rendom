@@ -64,8 +64,11 @@ void check_border(Side a, uint2 to, uint way, inout Border sum)
         crease = smoothstep(0.15, 0.45, 1.0 - dot(a.normal, b.normal));
     }
     // Half-res spacing is 2 full pixels, so scale jump threshold accordingly.
+    // On the same mesh (`a.object == b.object`), require a genuine silhouette depth jump (6% of distance)
+    // so grazing micro-ripples never emit false dark outline smudges.
     float pixel = 2.0 * prep.pixel * near.distance;
-    float outline = smoothstep(1.5 * pixel, 5.0 * pixel, jump);
+    float min_jump = (!sky_a && !sky_b && a.object == b.object) ? max(3.0 * pixel, 0.06 * near.distance) : 1.5 * pixel;
+    float outline = smoothstep(min_jump, max(min_jump * 2.5, 5.0 * pixel), jump);
     float joint = a.row != b.row || a.object != b.object ? 1.0 - outline : 0.0;
     crease *= 1.0 - outline;
     if ((joint > 0.0 || crease > 0.0 || outline > 0.0) && !sky_a && !sky_b && is_away(near.at))
@@ -117,42 +120,8 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     else
     {
-        // 2x2 full-res pre-filter averages sub-ripple micro-bumps (e.g. 16 cm sand ripples) before quarter-res macro,
-        // eliminating Nyquist Moire dark stripes while keeping 90-deg edges and silhouettes crisp.
-        float3 n0 = normalize(h.normal + 1e-6);
-        float depth_tol = max(0.14 * h.distance, 0.05 * prep.focus);
-        float3 n_acc = n0;
-        float3 a_acc = max(shown[full_at].surface.colour, float3(0.0));
-        float3 l_acc = light[full_at];
-        float  s_acc = share[full_at];
-        float  w_acc = 1.0;
-
-        [unroll]
-        for (uint dy = 0; dy <= 1; ++dy)
-        {
-            [unroll]
-            for (uint dx = 0; dx <= 1; ++dx)
-            {
-                if (dx == 0 && dy == 0) continue;
-                uint2 qp = min(fp + uint2(dx, dy), prep.full_size - 1u);
-                uint qat = qp.y * prep.full_size.x + qp.x;
-                Hit qh = hits[qat];
-                if (qh.distance < 0.0 || qh.object != h.object) continue;
-                if (abs(qh.distance - h.distance) > depth_tol) continue;
-                float3 nq = normalize(qh.normal + 1e-6);
-                float w = smoothstep(0.25, 0.65, dot(n0, nq));
-                if (w <= 0.001) continue;
-                n_acc += w * nq;
-                a_acc += w * max(shown[qat].surface.colour, float3(0.0));
-                l_acc += w * light[qat];
-                s_acc += w * share[qat];
-                w_acc += w;
-            }
-        }
-        float inv_w = 1.0 / w_acc;
-        float3 alb = pow(saturate(a_acc * inv_w), 1.0 / 2.2);
-        float n_len = length(n_acc);
-        m = { n_len > 1e-5 ? n_acc / n_len : n0, h.distance, alb, s_acc * inv_w, l_acc * inv_w, h.object };
+        float3 alb = pow(saturate(max(shown[full_at].surface.colour, float3(0.0))), 1.0 / 2.2);
+        m = { normalize(h.normal + 1e-6), h.distance, alb, share[full_at], light[full_at], h.object };
     }
     half_macro[half_at] = m;
 }
