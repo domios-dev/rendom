@@ -15,6 +15,14 @@ fn is_yes(value: &bool) -> bool {
     *value
 }
 
+fn is_zero(value: &f32) -> bool {
+    *value == 0.0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// A scene as written by an agent, before relations and camera wishes are solved into plain
 /// coordinates.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -53,6 +61,9 @@ pub struct LayoutScene {
     /// Tracks that change with film time.
     #[serde(default)]
     pub tracks: BTreeMap<Name, Track>,
+    /// Contact constraints between two skinned rigs (such as holding hands).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<rendom_scene::RigLink>,
     /// Shots in the order of the film.
     pub shots: Vec<LayoutShot>,
 }
@@ -207,6 +218,12 @@ pub struct LayoutObject {
     /// Turn around Z in degrees, counterclockwise seen from above.
     #[serde(default)]
     pub yaw: f32,
+    /// Tilt around X in degrees (right-hand rule around +X).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pitch: f32,
+    /// Tilt around Y in degrees (right-hand rule around +Y).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub roll: f32,
     /// Material name. Defaults to `"default"` if omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look: Option<Name>,
@@ -305,6 +322,9 @@ pub struct LayoutCameraKey {
     /// Interpolation mode to the next key.
     #[serde(default)]
     pub ease: LayoutEase,
+    /// Break a spline camera path into a deliberate corner at this key.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub corner: bool,
     /// Plain camera position.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pos: Option<[f32; 3]>,
@@ -628,6 +648,9 @@ pub struct LayoutShot {
     /// Open share of the frame's time (0..=1).
     #[serde(default)]
     pub shutter: f32,
+    /// Curve shape through the camera keys (`"line"` legacy default, `"spline"` smooth curve).
+    #[serde(default, skip_serializing_if = "rendom_scene::ShotPath::is_line")]
+    pub path: rendom_scene::ShotPath,
     /// Static camera or timed list of camera keys.
     pub camera: ShotCamera,
     /// Optional scale overrides for displaying a model group at another scale in this shot.

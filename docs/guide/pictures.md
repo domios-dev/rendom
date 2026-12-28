@@ -23,7 +23,7 @@ rendom frame --scene scene.json --at 0f
 - `film.picture_values.light` & `slide_x` (`plates` defaults `0.55`, `0`): `light` widens first ink (`ink_two` colours second); `slide_x` shifts second plate on twos.
 - `film.picture_spared` & tracks: up to four objects spared from outlines (like snow); animate knobs with tracks (`picture.bare`).
 
-What is there already: `rendom scene show`. All 4 styles and knobs: `rendom guide list pictures`, `rendom guide list pictures wash`, `rendom guide list presets`.
+All styles and knobs: `rendom guide list pictures`, `rendom guide list pictures wash`, `rendom guide list presets`.
 
 ## Picture
 

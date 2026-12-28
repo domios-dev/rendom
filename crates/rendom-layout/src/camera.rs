@@ -651,7 +651,7 @@ pub(crate) fn with_ways_out(
     error
 }
 
-/// Solves world X for an object with known `y`, `z`, `size`, `yaw` so that its projected screen box
+/// Solves world X for an object with known `y`, `z`, `size`, `turn` so that its projected screen box
 /// horizontal midpoint equals `target_screen_x` (in points 0..100) under `camera`.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_screen_x(
@@ -659,7 +659,7 @@ pub fn solve_screen_x(
     y: f64,
     z: f64,
     size: [f64; 3],
-    yaw_deg: f32,
+    turn: rendom_core::math::Turn,
     target_screen_x: f64,
     camera: &Camera,
     aspect: f64,
@@ -696,7 +696,6 @@ pub fn solve_screen_x(
         + (f64::from(camera.pos[2]) - z) * n[2])
         / n[0];
 
-    let turn = rendom_core::math::turn_around([0.0, 0.0, 1.0], yaw_deg.to_radians());
     let size_f32 = [size[0] as f32, size[1] as f32, size[2] as f32];
     let aspect_f32 = aspect as f32;
 

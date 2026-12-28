@@ -511,11 +511,13 @@ fn camera_path_has_continuous_position_and_speed_and_never_overshoots_keys() {
         from: When::tick(Tick(0)),
         to: When::tick(Tick(240_000)),
         shutter: 0.0,
+        path: rendom_scene::ShotPath::Line,
         camera: stress_keys
             .iter()
             .map(|&(sec, pos)| CameraKey {
                 at: When::tick(Tick::from_seconds(sec)),
                 ease: Ease::Spline,
+                corner: false,
                 camera: Camera {
                     pos,
                     target: [10.0, 0.0, 5.0],
@@ -1079,4 +1081,86 @@ fn core_never_stands_above_built_wall_and_field_distance_never_overestimates() {
         "rock should have ledges and cracks, not a smooth cylinder (span={:.3} m)",
         max_r - min_r
     );
+}
+
+#[test]
+fn shot_path_spline_is_c1_no_overshoot_honors_corner_and_per_stretch_ease_and_preserves_legacy() {
+    use rendom_core::Strikes;
+    use rendom_scene::camera_at;
+    let strikes = Strikes::default();
+    let legacy_json = r#"{
+        "schema": "rendom.scene/1",
+        "name": "legacy_cam",
+        "frame": [16, 9],
+        "seed": 1,
+        "objects": [
+            {"name": "floor", "class": "stage", "size": [20, 20, 0.2], "at": [0, 0, -0.1], "look": "g"}
+        ],
+        "looks": {"g": {"kind": "material.plain", "values": {"colour": [0.2, 0.2, 0.2]}}},
+        "shots": [{
+            "name": "main",
+            "from": 0,
+            "to": 2,
+            "camera": [
+                {"at": 0, "pos": [-2.4, -4.6, 1.5], "target": [0, 0, 0.8], "vfov": 38},
+                {"at": 1, "pos": [0.0, -3.6, 1.9], "target": [0, 0, 0.8], "vfov": 35},
+                {"at": 2, "pos": [2.4, -4.6, 1.5], "target": [0, 0, 0.8], "vfov": 32}
+            ]
+        }]
+    }"#;
+    let legacy: Scene = serde_json::from_str(legacy_json).unwrap();
+    let serialized = serde_json::to_string(&legacy).unwrap();
+    assert!(!serialized.contains("\"path\""), "legacy scene must omit path: {serialized}");
+    assert!(!serialized.contains("\"corner\""), "legacy scene must omit corner: {serialized}");
+
+    // Legacy defaults to straight chords: at t=0.5, y is exact midpoint -4.1.
+    let mid_legacy = camera_at(&legacy, &strikes, Tick::from_seconds(0.5)).unwrap();
+    assert!((mid_legacy.pos[1] - (-4.1)).abs() < 1e-4, "got {}", mid_legacy.pos[1]);
+
+    // Smooth spline shot: smooth arch through Key 1, C1 velocity across Key 1, zero overshoot.
+    let mut spline = legacy.clone();
+    spline.shots[0].path = rendom_scene::ShotPath::Spline;
+    let mid_spline = camera_at(&spline, &strikes, Tick::from_seconds(0.5)).unwrap();
+    assert!(
+        mid_spline.pos[1] > -4.0 && mid_spline.pos[1] < -3.6,
+        "spline should arch smoothly above straight chord without overshoot, got {}",
+        mid_spline.pos[1]
+    );
+    let dt = 0.002;
+    let c_before = camera_at(&spline, &strikes, Tick::from_seconds(1.0 - dt)).unwrap();
+    let c_at = camera_at(&spline, &strikes, Tick::from_seconds(1.0)).unwrap();
+    let c_after = camera_at(&spline, &strikes, Tick::from_seconds(1.0 + dt)).unwrap();
+    for axis in 0..3 {
+        let v_left = (c_at.pos[axis] - c_before.pos[axis]) as f64 / dt;
+        let v_right = (c_after.pos[axis] - c_at.pos[axis]) as f64 / dt;
+        assert!(
+            (v_left - v_right).abs() < 0.05,
+            "axis {axis} velocity kink at smooth key: v_left={v_left}, v_right={v_right}"
+        );
+    }
+
+    // Per-key `corner: true` on Key 1 breaks the spline cleanly into a sharp corner.
+    let mut cornered = spline.clone();
+    cornered.shots[0].camera[1].corner = true;
+    let mid_corner = camera_at(&cornered, &strikes, Tick::from_seconds(0.5)).unwrap();
+    assert!(
+        (mid_corner.pos[1] - (-4.1)).abs() < 1e-4,
+        "corner key should break 3-key spline into straight chords, got {}",
+        mid_corner.pos[1]
+    );
+
+    // Per-stretch speed easing (`ease: "smooth"`) on a spline shot starts slow and stays on the curve.
+    let mut eased = spline.clone();
+    eased.shots[0].camera[0].ease = Ease::Smooth;
+    let q_even = camera_at(&spline, &strikes, Tick::from_seconds(0.25)).unwrap();
+    let q_eased = camera_at(&eased, &strikes, Tick::from_seconds(0.25)).unwrap();
+    assert!(
+        q_eased.pos[0] < q_even.pos[0] - 0.1,
+        "smooth-eased stretch should start slower than even stretch: eased={} vs even={}",
+        q_eased.pos[0],
+        q_even.pos[0]
+    );
+    // At u = 0.5, smoothstep(0.5) == 0.5 so eased sits on the exact same spline point as even!
+    let half_eased = camera_at(&eased, &strikes, Tick::from_seconds(0.5)).unwrap();
+    assert!((half_eased.pos[1] - mid_spline.pos[1]).abs() < 1e-4);
 }

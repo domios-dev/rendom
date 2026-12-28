@@ -10,18 +10,21 @@ pub(super) fn available_view(view: RenderView, way: Way) -> bool {
 use super::background;
 use super::camera::{self, FreeCamera};
 use super::control::{self, Server};
-use super::edit::{self, Action as EditAction, History};
+use super::edit::{self, Action as EditAction, CameraField, History};
 use super::frame_store::Location;
 use super::gizmo::{Event as GizmoEvent, Gizmo};
+use super::path::{CameraPath, KeyPart};
 use super::prefetch::Prefetch;
 use crate::commands::cache::raster::Form;
 
 use super::panels::Panels;
 use super::present::{Present, Presenter};
 use super::style::look::INFORMATION_MS;
-use super::timeline::{Choice, Controls, Inspector, Layout, Panel, Timeline, View, same_shape};
+use super::timeline::{
+    Choice, Controls, Inspector, KeyInspector, Layout, Panel, Timeline, View, same_shape,
+};
 
-use super::window::{self, CameraAction, Input, RulerAction};
+use super::window::{self, CameraAction, Input, LensEvent, RulerAction};
 use super::{
     Asked, FAST_NEEDS_MODELS, LiveScene, NextAction, PlayClock, PlayStopGuard, SAVE_POLL,
     Selection, ShotSpan, WAIT_STEP, initial_window_size, load_live, log, resolve_moment, shown,
@@ -475,8 +478,10 @@ struct Displayed {
     scale: f32,
     title: String,
     layers: Vec<Panel>,
+    path: Option<CameraPath>,
     gizmo: Option<Gizmo>,
     inspector: Option<Inspector>,
+    key_inspector: Option<KeyInspector>,
     viewport: rendom_gpu::Viewport,
     bottom_space: u32,
     opacity: u8,
@@ -497,6 +502,7 @@ impl Displayed {
         input: &mut Input,
         selection: &Selection,
         chosen: Option<&str>,
+        selected_key: Option<usize>,
         dirty: bool,
         can_undo: bool,
         free_badge: Option<&str>,
@@ -602,41 +608,109 @@ impl Displayed {
                 )
                 .map(|bounds| (bounds, marker.name.as_ref()))
             });
+        let area = (
+            self.size.0,
+            self.size.1.saturating_sub(bottom_space as usize),
+        );
+        let img_rect = camera::image_rect([desc.width, desc.height], area, viewport);
+        let aspect = desc.width as f32 / desc.height as f32;
+        let viewer_camera = self
+            .picture
+            .job
+            .camera
+            .or_else(|| camera::film_camera(&scene.source, &scene.time, frame).ok());
+        self.path = input
+            .path_visible()
+            .then(|| {
+                viewer_camera.and_then(|viewer| {
+                    CameraPath::project(
+                        &scene.source,
+                        &scene.time,
+                        &scene.span.name,
+                        viewer,
+                        img_rect,
+                        aspect,
+                        scale,
+                    )
+                })
+            })
+            .flatten();
         let mut chosen_pose = None;
-        self.gizmo = marker_ref.and_then(|marker| {
-            (chosen == Some(marker.name.as_ref())).then_some(())?;
-            let yaw = scene
-                .source
-                .objects
-                .iter()
-                .find(|object| object.name.as_str() == marker.name.as_ref())?
-                .yaw;
-            chosen_pose = Some((marker.bounds.middle, yaw));
-            let area = (
-                self.size.0,
-                self.size.1.saturating_sub(bottom_space as usize),
-            );
-            let rect = camera::image_rect([desc.width, desc.height], area, viewport);
-            Gizmo::project(
-                marker.camera,
-                marker.bounds,
-                rect,
-                desc.width as f32 / desc.height as f32,
-                scale,
-                input.gizmo_mode(),
-                yaw,
-            )
-        });
-        self.inspector = chosen.and_then(|_| {
-            layout.map(|layout| {
+        if chosen.is_some() {
+            self.gizmo = marker_ref.and_then(|marker| {
+                (chosen == Some(marker.name.as_ref())).then_some(())?;
+                let object = scene
+                    .source
+                    .objects
+                    .iter()
+                    .find(|object| object.name.as_str() == marker.name.as_ref())?;
+                let angles = [object.pitch, object.roll, object.yaw];
+                chosen_pose = Some((marker.bounds.middle, angles));
+                Gizmo::project(
+                    marker.camera,
+                    marker.bounds,
+                    img_rect,
+                    aspect,
+                    scale,
+                    input.gizmo_mode(),
+                    angles,
+                )
+            });
+            let show_three_axes = input.gizmo_mode() == super::gizmo::Mode::Rotate
+                || chosen_pose.is_some_and(|(_, [pitch, roll, _])| pitch != 0.0 || roll != 0.0);
+            self.inspector = layout.map(|layout| {
                 Inspector::new(
                     layout,
                     self.gizmo.as_ref().map(|gizmo| gizmo.centre),
                     dirty,
                     can_undo,
+                    show_three_axes,
                 )
-            })
-        });
+            });
+            self.key_inspector = None;
+        } else if let Some((path, key_idx)) = self.path.as_ref().zip(selected_key)
+            && let Some(key) = path.keys.get(key_idx)
+        {
+            let pivot = match input.key_part() {
+                KeyPart::Pos => key.pos,
+                KeyPart::Target => key.target,
+            };
+            let key_box = rendom_scene::WorldBox {
+                middle: pivot,
+                size: [0.3, 0.3, 0.3],
+                turn: rendom_core::math::UPRIGHT,
+            };
+            self.gizmo = viewer_camera.and_then(|viewer| {
+                Gizmo::project(
+                    viewer,
+                    key_box,
+                    img_rect,
+                    aspect,
+                    scale,
+                    super::gizmo::Mode::Move,
+                    [0.0; 3],
+                )
+            });
+            self.inspector = None;
+            self.key_inspector = layout.map(|layout| {
+                KeyInspector::new(
+                    layout,
+                    path,
+                    self.gizmo.as_ref().map(|gizmo| gizmo.centre),
+                    dirty,
+                    can_undo,
+                )
+            });
+        } else {
+            self.gizmo = None;
+            self.inspector = None;
+            self.key_inspector = None;
+        }
+        let selected_key_data = self
+            .path
+            .as_ref()
+            .zip(selected_key)
+            .and_then(|(path, idx)| path.keys.get(idx));
         let bands = cache.store.bands(input.visible_range(&scene.span));
         let preview = cache.preview(scene.span.fps, now);
         let overlays = timeline.draw(
@@ -671,11 +745,19 @@ impl Displayed {
                 details: input.details,
                 free_badge,
                 outline,
+                camera_path: self
+                    .path
+                    .as_ref()
+                    .map(|p| (p, selected_key, input.hovered_path_key())),
                 gizmo: self
                     .gizmo
                     .as_ref()
                     .map(|gizmo| (gizmo, input.gizmo_active(gizmo))),
                 inspector: self.inspector,
+                key_inspector: self.key_inspector,
+                selected_key: selected_key_data,
+                key_part: input.key_part(),
+                path_visible: input.path_visible(),
                 chosen,
                 chosen_pose,
                 edit_mode: input.gizmo_mode(),
@@ -1020,8 +1102,10 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         queued_at: None,
         scene_path: shown(&asked.scene),
         layers: Vec::new(),
+        path: None,
         gizmo: None,
         inspector: None,
+        key_inspector: None,
         viewport: rendom_gpu::Viewport::Fit,
         bottom_space: 0,
         size: (w, h),
@@ -1077,6 +1161,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let mut was_moving = false;
     let mut scrub_until = None;
     let mut drag_edit = false;
+    let mut selected_key: Option<usize> = None;
+    let mut drag_key_origin: Option<([f32; 3], [f32; 3])> = None;
     let mut simulation_reference = None;
     let fast_note = (asked_for_fast && scene.has_distance).then_some(FAST_NEEDS_MODELS);
     let mut camera_notice =
@@ -1093,6 +1179,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         &mut input,
         &selection,
         chosen.as_deref(),
+        selected_key,
         history.dirty(),
         history.can_undo(),
         None,
@@ -1245,6 +1332,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     &mut input,
                     &selection,
                     chosen.as_deref(),
+                    selected_key,
                     history.dirty(),
                     history.can_undo(),
                     free.as_ref().map(|camera| camera.speed_feedback(now)).as_deref(),
@@ -1312,6 +1400,12 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             selected_quality,
             resolution,
         );
+        let selected_key_vfov = displayed
+            .path
+            .as_ref()
+            .zip(selected_key)
+            .and_then(|(path, idx)| path.keys.get(idx))
+            .map(|k| k.vfov);
         let change = input.poll(
             &mut window,
             &mut clock,
@@ -1323,7 +1417,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 || port_note.is_some()
                 || scene.missing_edits.is_some()
                 || history.dirty()
-                || drag_edit,
+                || drag_edit
+                || selected_key.is_some(),
             displayed.picture.job.frame,
             [
                 displayed.picture.image.desc().width,
@@ -1331,6 +1426,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             ],
             displayed.gizmo.as_ref(),
             displayed.inspector,
+            displayed.path.as_ref(),
+            displayed.key_inspector,
+            selected_key_vfov,
             row_metrics,
             free.is_some(),
             now,
@@ -1430,13 +1528,66 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             });
             pick = Some(receive);
         }
+        if let Some(next_key) = change.select_key {
+            selected_key = next_key;
+            if selected_key.is_some() {
+                chosen = None;
+                mark = None;
+            }
+            repaint = true;
+        }
         if let Some(result) = pick.as_ref().and_then(|pending| pending.try_recv().ok()) {
             pick = None;
             match result {
                 Ok(name) => {
                     chosen = name.clone();
                     mark = name;
+                    selected_key = None;
                     repaint = true;
+                }
+                Err(error) => {
+                    camera_notice =
+                        Some((error.message, now + Duration::from_millis(INFORMATION_MS)));
+                }
+            }
+        }
+        if let Some(event) = change.lens_edit
+            && let Some(key_idx) = selected_key
+        {
+            let (preview, vfov) = match event {
+                LensEvent::Preview(v) => (true, v),
+                LensEvent::Commit(v) => (false, v),
+            };
+            match edit::shot_camera_slot(&asked.scene, &scene.span.name, key_idx) {
+                Ok(slot) => {
+                    let action = EditAction::CameraKey {
+                        shot: scene.span.name.clone(),
+                        index: slot,
+                        field: CameraField::Vfov(vfov),
+                    };
+                    let mut next = history.clone();
+                    if let Ok(changes) = next.apply(None, &action) {
+                        let changed =
+                            next.current != selection.edits || selection.pose_preview != preview;
+                        if changed && (changes || drag_edit) {
+                            if !drag_edit {
+                                simulation_reference = Some(scene.source.clone());
+                                prefetch.stale(now);
+                            }
+                            drag_edit = preview;
+                            selection.edits = next.current.clone();
+                            selection.required_edit = None;
+                            selection.pose_preview = preview;
+                            if !preview {
+                                history = next;
+                                simulation_reference = None;
+                                save_failed = None;
+                            }
+                            settings_pending = true;
+                            repaint = true;
+                            cancel = true;
+                        }
+                    }
                 }
                 Err(error) => {
                     camera_notice =
@@ -1449,11 +1600,61 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 GizmoEvent::Preview(action) => (true, action),
                 GizmoEvent::Commit(action) => (false, action),
             };
+            let resolved_action: Result<Option<EditAction>, Error> =
+                if chosen.is_none() && let Some(key_idx) = selected_key {
+                    match action {
+                        Some(EditAction::Move([dx, dy, dz])) => {
+                            let origin = drag_key_origin.or_else(|| {
+                                displayed
+                                    .path
+                                    .as_ref()
+                                    .and_then(|p| p.keys.get(key_idx))
+                                    .map(|k| (k.pos, k.target))
+                            });
+                            if preview && drag_key_origin.is_none() {
+                                drag_key_origin = origin;
+                            }
+                            if let Some((pos, target)) = origin {
+                                edit::shot_camera_slot(&asked.scene, &scene.span.name, key_idx).map(
+                                    |slot| {
+                                        let field = match input.key_part() {
+                                            KeyPart::Pos => CameraField::Pos([
+                                                f64::from(pos[0]) + dx,
+                                                f64::from(pos[1]) + dy,
+                                                f64::from(pos[2]) + dz,
+                                            ]),
+                                            KeyPart::Target => CameraField::Target([
+                                                f64::from(target[0]) + dx,
+                                                f64::from(target[1]) + dy,
+                                                f64::from(target[2]) + dz,
+                                            ]),
+                                        };
+                                        Some(EditAction::CameraKey {
+                                            shot: scene.span.name.clone(),
+                                            index: slot,
+                                            field,
+                                        })
+                                    },
+                                )
+                            } else {
+                                Ok(None)
+                            }
+                        }
+                        _ => Ok(None),
+                    }
+                } else {
+                    Ok(action)
+                };
+            if !preview {
+                drag_key_origin = None;
+            }
             let mut next = history.clone();
-            let edited = action
-                .as_ref()
-                .map(|action| next.apply(chosen.as_deref(), action));
-            match edited.transpose() {
+            let edited = resolved_action.and_then(|act| {
+                act.as_ref()
+                    .map(|action| next.apply(chosen.as_deref(), action))
+                    .transpose()
+            });
+            match edited {
                 Ok(changes) => {
                     let changed =
                         next.current != selection.edits || selection.pose_preview != preview;
@@ -1482,7 +1683,65 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 }
             }
         }
-        if let Some(action) = &change.edit
+        let mut pending_key_action: Option<EditAction> = None;
+        if change.key_toggle_corner
+            && let Some(key_idx) = selected_key
+            && let Some(path) = displayed.path.as_ref()
+            && let Some(key) = path.keys.get(key_idx)
+        {
+            if !path.spline {
+                pending_key_action = Some(EditAction::ShotPath {
+                    shot: scene.span.name.clone(),
+                    spline: true,
+                });
+            } else {
+                match edit::shot_camera_slot(&asked.scene, &scene.span.name, key_idx) {
+                    Ok(slot) => {
+                        pending_key_action = Some(EditAction::CameraKey {
+                            shot: scene.span.name.clone(),
+                            index: slot,
+                            field: CameraField::Corner(!key.corner),
+                        });
+                    }
+                    Err(error) => {
+                        camera_notice =
+                            Some((error.message, now + Duration::from_millis(INFORMATION_MS)));
+                    }
+                }
+            }
+        } else if change.key_cycle_ease
+            && let Some(key_idx) = selected_key
+            && let Some(key) = displayed
+                .path
+                .as_ref()
+                .and_then(|p| p.keys.get(key_idx))
+        {
+            match edit::shot_camera_slot(&asked.scene, &scene.span.name, key_idx) {
+                Ok(slot) => {
+                    let next_ease = match key.ease {
+                        rendom_scene::Ease::Line | rendom_scene::Ease::Spline => {
+                            rendom_scene::Ease::Smooth
+                        }
+                        rendom_scene::Ease::Smooth => rendom_scene::Ease::In,
+                        rendom_scene::Ease::In => rendom_scene::Ease::Out,
+                        rendom_scene::Ease::Out | rendom_scene::Ease::Hold => {
+                            rendom_scene::Ease::Line
+                        }
+                    };
+                    pending_key_action = Some(EditAction::CameraKey {
+                        shot: scene.span.name.clone(),
+                        index: slot,
+                        field: CameraField::Ease(next_ease),
+                    });
+                }
+                Err(error) => {
+                    camera_notice =
+                        Some((error.message, now + Duration::from_millis(INFORMATION_MS)));
+                }
+            }
+        }
+        let ui_edit_action = change.edit.as_ref().or(pending_key_action.as_ref());
+        if let Some(action) = ui_edit_action
             && !drag_edit
         {
             match stage_edit(
@@ -1625,6 +1884,25 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     })
                     .transpose()?
                     .unwrap_or_else(|| chosen.clone());
+                let next_key = if let Some(req_key) = request.path_key {
+                    if let Some(idx) = req_key {
+                        let count = scene
+                            .source
+                            .shots
+                            .iter()
+                            .find(|s| s.name.as_str() == scene.span.name.as_str())
+                            .map_or(0, |s| s.camera.len());
+                        if idx >= count {
+                            return Err(edit::refused(format!(
+                                "Shot {} has no camera key {idx}",
+                                scene.span.name
+                            )));
+                        }
+                    }
+                    req_key
+                } else {
+                    selected_key
+                };
                 let prepared = prepare_request(
                     request,
                     &scene,
@@ -1635,7 +1913,28 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     mark.as_deref(),
                     now,
                 )?;
-                let (next_history, edited, saved) = match &prepared.request.edit {
+                let effective_edit = if let Some(spline) = prepared.request.path_curve {
+                    Some(EditAction::ShotPath {
+                        shot: scene.span.name.clone(),
+                        spline,
+                    })
+                } else if let Some(ck) = &prepared.request.camera_key_edit {
+                    let key_idx = ck
+                        .key
+                        .or(next_key)
+                        .ok_or_else(|| edit::refused("Choose a camera key first"))?;
+                    let slot = edit::shot_camera_slot(&asked.scene, &scene.span.name, key_idx)?;
+                    let aspect = scene.source.frame[0] as f32 / scene.source.frame[1].max(1) as f32;
+                    Some(control::resolve_camera_key_edit(
+                        ck,
+                        &scene.span.name,
+                        slot,
+                        aspect,
+                    ))
+                } else {
+                    prepared.request.edit.clone()
+                };
+                let (next_history, edited, saved) = match &effective_edit {
                     Some(action) => stage_edit(
                         &history,
                         &confirmed_edits,
@@ -1645,10 +1944,10 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     )?,
                     None => (history.clone(), false, None),
                 };
-                Ok((prepared, next_chosen, next_history, edited, saved))
+                Ok((prepared, next_chosen, next_key, next_history, edited, saved))
             });
             match result {
-                Ok((prepared, next_chosen, next_history, edited, saved)) => {
+                Ok((prepared, next_chosen, next_key, next_history, edited, saved)) => {
                     let Prepared {
                         request,
                         selected,
@@ -1677,6 +1976,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         repaint = true;
                     }
                     if request.choose.is_some() {
+                        selected_key = None;
                         if edited {
                             deferred_choice = Some(next_chosen.clone());
                         } else {
@@ -1685,13 +1985,35 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             repaint = true;
                         }
                     }
+                    if let Some(show_path) = request.path {
+                        input.set_path_visible(show_path);
+                        if !show_path {
+                            selected_key = None;
+                        }
+                        repaint = true;
+                    }
+                    if request.path_key.is_some() {
+                        selected_key = next_key;
+                        if selected_key.is_some() {
+                            input.set_path_visible(true);
+                            chosen = None;
+                            mark = None;
+                        }
+                        repaint = true;
+                    }
+                    if let Some(part) = request.key_part {
+                        input.set_key_part(part);
+                        repaint = true;
+                    }
                     history = next_history;
                     if edited {
                         save_failed = None;
                         selection.edits = history.current.clone();
                         selection.required_edit = match request.edit {
                             Some(
-                                EditAction::Move(_) | EditAction::Turn(_) | EditAction::Size { .. },
+                                EditAction::Move(_)
+                                | EditAction::Turn { .. }
+                                | EditAction::Size { .. },
                             ) => next_chosen.as_deref().map(str::to_owned),
                             _ => None,
                         };
@@ -1794,6 +2116,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                 &input,
                                 &prefetch,
                                 chosen.as_deref(),
+                                selected_key,
                                 &history,
                             )),
                         );
@@ -2168,7 +2491,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             || save_failed.is_some()
             || port_note.is_some()
             || scene.missing_edits.is_some();
-        let pinned = has_error || free.is_some() || history.dirty() || drag_edit;
+        let pinned =
+            has_error || free.is_some() || history.dirty() || drag_edit || selected_key.is_some();
         if repaint
             || displayed.status.as_deref() != line
             || displayed.size != window::client_size(&window)
@@ -2186,6 +2510,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 &mut input,
                 &selection,
                 chosen.as_deref(),
+                selected_key,
                 history.dirty(),
                 history.can_undo(),
                 free_badge.as_deref(),
@@ -2361,6 +2686,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     &input,
                     &prefetch,
                     chosen.as_deref(),
+                    selected_key,
                     &history,
                 );
                 let result = (|| {

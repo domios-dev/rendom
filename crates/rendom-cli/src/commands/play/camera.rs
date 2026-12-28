@@ -339,6 +339,7 @@ pub(super) fn key(lens: Camera, time: &FilmTime, frame: u32) -> Result<Value, Er
     serde_json::to_value(rendom_scene::CameraKey {
         at,
         ease: Default::default(),
+        corner: false,
         camera: lens,
     })
     .map_err(|error| {

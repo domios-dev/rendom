@@ -15,7 +15,7 @@ type Answer = Result<(Value, Vec<String>), Error>;
 
 pub fn run(words: &Words) -> Answer {
     let Some(verb) = words.plain.first().map(String::as_str) else {
-        return Err(words.wrong("give a verb: show, add, pin, or rm"));
+        return Err(words.wrong("give a verb: show, add, pin, rm, link, or unlink"));
     };
     let rest = &words.plain[1..];
     match verb {
@@ -23,7 +23,9 @@ pub fn run(words: &Words) -> Answer {
         "add" => add(words, rest),
         "pin" => pin(words, rest),
         "rm" => rm(words, rest),
-        other => Err(words.wrong(format!("unknown ik verb \"{other}\"; expected show, add, pin, or rm"))),
+        "link" => link(words, rest),
+        "unlink" => unlink(words, rest),
+        other => Err(words.wrong(format!("unknown ik verb \"{other}\"; expected show, add, pin, rm, link, or unlink"))),
     }
 }
 
@@ -134,6 +136,17 @@ fn show(words: &Words, rest: &[String]) -> Answer {
         ),
         None => (Vec::new(), Vec::new()),
     };
+    let links: Vec<Value> = scene["links"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter(|item| {
+                    item["a"].as_str() == Some(obj_name) || item["b"].as_str() == Some(obj_name)
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
     let mut data = json!({
         "object": obj_name,
         "file": file,
@@ -142,6 +155,7 @@ fn show(words: &Words, rest: &[String]) -> Answer {
         "bones": bones,
         "clips": clips,
         "ik": ik,
+        "links": links,
         "tracks": tracks,
     });
     if mesh.skeleton.is_none() {
@@ -547,6 +561,188 @@ fn rm(words: &Words, rest: &[String]) -> Answer {
                 "tracks": removed_tracks,
             }),
         );
+        Ok(Made {
+            ops: sections(scene, &after),
+            of_present: true,
+            more,
+        })
+    })
+}
+
+fn parse_endpoint<'a>(words: &Words, key: &str, text: &'a str) -> Result<(&'a str, &'a str), Error> {
+    let Some((obj, bone)) = text.split_once(':') else {
+        return Err(words.wrong(format!("{key}={text}: expected OBJECT:BONE (e.g. woman:hand_L)")));
+    };
+    if obj.is_empty() || bone.is_empty() {
+        return Err(words.wrong(format!("{key}={text}: expected OBJECT:BONE")));
+    }
+    Ok((obj, bone))
+}
+
+fn link(words: &Words, rest: &[String]) -> Answer {
+    let [link_name, pairs @ ..] = rest else {
+        return Err(words.wrong(
+            "usage: rendom scene ik link NAME a=OBJ_A:BONE_A b=OBJ_B:BONE_B [from=TIME] [to=TIME] [fade=SEC] [bias=0..1] [pull=0..1] [weight=0..1] --by NAME",
+        ));
+    };
+    if Name::new(link_name).is_err() || link_name.contains('.') || link_name.contains('/') {
+        return Err(words.wrong(format!(
+            "invalid link name \"{link_name}\": use lowercase letters, digits, and _ without dots or slashes"
+        )));
+    }
+    let mut a_ep: Option<(String, String)> = None;
+    let mut b_ep: Option<(String, String)> = None;
+    let mut from_raw: Option<&str> = None;
+    let mut to_raw: Option<&str> = None;
+    let mut fade = 0.15_f32;
+    let mut bias = 0.5_f32;
+    let mut pull = 0.75_f32;
+    let mut weight = 1.0_f32;
+
+    for pair in pairs {
+        let Some((k, v)) = pair.split_once('=') else {
+            return Err(words.wrong(format!("\"{pair}\" is not KEY=VALUE")));
+        };
+        match k {
+            "a" => {
+                let (o, b) = parse_endpoint(words, "a", v)?;
+                a_ep = Some((o.to_owned(), b.to_owned()));
+            }
+            "b" => {
+                let (o, b) = parse_endpoint(words, "b", v)?;
+                b_ep = Some((o.to_owned(), b.to_owned()));
+            }
+            "from" => from_raw = Some(v),
+            "to" => to_raw = Some(v),
+            "fade" => fade = parse_f32_range(words, "fade", v, 0.0, 10.0)?,
+            "bias" => bias = parse_f32_range(words, "bias", v, 0.0, 1.0)?,
+            "pull" => pull = parse_f32_range(words, "pull", v, 0.0, 1.0)?,
+            "weight" => weight = parse_f32_range(words, "weight", v, 0.0, 1.0)?,
+            _ => {
+                return Err(words.wrong(format!(
+                    "unknown key \"{k}\"; allowed: a, b, from, to, fade, bias, pull, weight"
+                )));
+            }
+        }
+    }
+
+    let (obj_a, bone_a) = a_ep.ok_or_else(|| words.wrong("missing a=OBJ_A:BONE_A"))?;
+    let (obj_b, bone_b) = b_ep.ok_or_else(|| words.wrong("missing b=OBJ_B:BONE_B"))?;
+    if obj_a == obj_b {
+        return Err(words.wrong("a and b must name two different objects"));
+    }
+
+    let time = words.time()?;
+    let from_json = match from_raw {
+        Some(raw) => Some(
+            serde_json::to_value(moment(raw, time.as_ref())?)
+                .map_err(|e| words.wrong(format!("from={raw}: {e}")))?,
+        ),
+        None => None,
+    };
+    let to_json = match to_raw {
+        Some(raw) => Some(
+            serde_json::to_value(moment(raw, time.as_ref())?)
+                .map_err(|e| words.wrong(format!("to={raw}: {e}")))?,
+        ),
+        None => None,
+    };
+
+    let mut entry = Map::new();
+    entry.insert("name".into(), json!(link_name));
+    entry.insert("a".into(), json!(obj_a));
+    entry.insert("bone_a".into(), json!(bone_a));
+    entry.insert("b".into(), json!(obj_b));
+    entry.insert("bone_b".into(), json!(bone_b));
+    if let Some(f) = from_json {
+        entry.insert("from".into(), f);
+    }
+    if let Some(t) = to_json {
+        entry.insert("to".into(), t);
+    }
+    entry.insert("fade".into(), json!(fade));
+    entry.insert("bias".into(), json!(bias));
+    entry.insert("pull".into(), json!(pull));
+    if (weight - 1.0).abs() > 1e-6 {
+        entry.insert("weight".into(), json!(weight));
+    }
+    let entry_val = Value::Object(entry);
+    let scene_path = words.scene();
+
+    perform("ik", words, false, |scene| {
+        for (obj, bone) in [(&obj_a, &bone_a), (&obj_b, &bone_b)] {
+            let idx = find_object_index(scene, obj)?;
+            let (_, mesh) = load_object_mesh(&scene_path, &scene["objects"][idx], obj)?;
+            let Some(skel) = mesh.skeleton.as_ref() else {
+                return Err(Error::new(
+                    Failure::Refused,
+                    "ik.no_skeleton",
+                    format!("mesh of \"{obj}\" has no skeleton"),
+                    "link only rigged .glb/.gltf meshes with skins",
+                ));
+            };
+            skel.resolve_hand_link(bone)?;
+        }
+        let mut after = scene.clone();
+        let list = after
+            .as_object_mut()
+            .expect("scene is object")
+            .entry("links")
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .ok_or_else(|| {
+                Error::new(
+                    Failure::Refused,
+                    "scene.invalid_value",
+                    "scene.links is not an array",
+                    "repair links in scene.json",
+                )
+            })?;
+        let replaced = if let Some(pos) = list.iter().position(|item| item["name"].as_str() == Some(link_name)) {
+            list[pos] = entry_val.clone();
+            true
+        } else {
+            list.push(entry_val.clone());
+            false
+        };
+        let mut more = Map::new();
+        more.insert("link".into(), json!({"name": link_name, "replaced": replaced, "entry": entry_val}));
+        Ok(Made {
+            ops: sections(scene, &after),
+            of_present: true,
+            more,
+        })
+    })
+}
+
+fn unlink(words: &Words, rest: &[String]) -> Answer {
+    let [link_name] = rest else {
+        return Err(words.wrong("usage: rendom scene ik unlink NAME --by NAME [--scene FILE]"));
+    };
+    perform("ik", words, false, |scene| {
+        let mut after = scene.clone();
+        let root = after.as_object_mut().expect("scene is object");
+        let existed = if let Some(list) = root.get_mut("links").and_then(Value::as_array_mut) {
+            let before = list.len();
+            list.retain(|item| item["name"].as_str() != Some(link_name));
+            let removed = list.len() < before;
+            if list.is_empty() {
+                root.remove("links");
+            }
+            removed
+        } else {
+            false
+        };
+        if !existed {
+            return Err(Error::new(
+                Failure::NotFound,
+                "scene.unknown_name",
+                format!("no rig link \"{link_name}\" in scene"),
+                "inspect rig links with `rendom scene ik show OBJ`",
+            ));
+        }
+        let mut more = Map::new();
+        more.insert("removed".into(), json!({"name": link_name}));
         Ok(Made {
             ops: sections(scene, &after),
             of_present: true,

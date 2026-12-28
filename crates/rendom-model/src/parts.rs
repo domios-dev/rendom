@@ -556,29 +556,32 @@ fn build_cube_grid(
         })
     };
 
-    let faces: [(usize, bool, usize, usize, bool, Vec3); 6] = [
-        (2, true, 0, 1, false, [0.0, 0.0, 1.0]),
-        (2, false, 0, 1, true, [0.0, 0.0, -1.0]),
-        (0, true, 1, 2, false, [1.0, 0.0, 0.0]),
-        (0, false, 1, 2, true, [-1.0, 0.0, 0.0]),
-        (1, true, 2, 0, false, [0.0, 1.0, 0.0]),
-        (1, false, 2, 0, true, [0.0, -1.0, 0.0]),
+    // Orient face UVs so adjacent bevel borders share consistent tangent directions
+    // (for example, +U along +X on +Z, -Z and -Y so roof eaves share one tangent frame).
+    let faces: [(usize, bool, usize, usize, bool, bool, Vec3); 6] = [
+        (2, true, 0, 1, false, false, [0.0, 0.0, 1.0]),
+        (2, false, 0, 1, false, true, [0.0, 0.0, -1.0]),
+        (0, true, 1, 2, false, false, [1.0, 0.0, 0.0]),
+        (0, false, 1, 2, true, false, [-1.0, 0.0, 0.0]),
+        (1, true, 0, 2, true, false, [0.0, 1.0, 0.0]),
+        (1, false, 0, 2, false, false, [0.0, -1.0, 0.0]),
     ];
 
     let mut tris = Vec::new();
     let mut charts = Vec::with_capacity(6);
-    for (fa, high, ua, va, flip_u, fnrm) in faces {
+    for (fa, high, ua, va, flip_u, flip_v, fnrm) in faces {
         let fixed_i = if high { dims[fa] } else { 0 };
         let du = dims[ua];
         let dv = dims[va];
         let u_total = axis_arc[ua][du];
+        let v_total = axis_arc[va][dv];
         let mut ctris = Vec::with_capacity(du * dv * 2);
         for iv in 0..dv {
             for iu in 0..du {
                 let u0 = if flip_u { du - iu } else { iu };
                 let u1 = if flip_u { du - iu - 1 } else { iu + 1 };
-                let v0 = iv;
-                let v1 = iv + 1;
+                let v0 = if flip_v { dv - iv } else { iv };
+                let v1 = if flip_v { dv - iv - 1 } else { iv + 1 };
                 let mk = |u, v| {
                     let mut g = [0usize; 3];
                     g[fa] = fixed_i;
@@ -597,10 +600,17 @@ fn build_cube_grid(
                         axis_arc[ua][ui]
                     }
                 };
-                let uva = [uv_u(u0), axis_arc[va][v0]];
-                let uvb = [uv_u(u1), axis_arc[va][v0]];
-                let uvc = [uv_u(u1), axis_arc[va][v1]];
-                let uvd = [uv_u(u0), axis_arc[va][v1]];
+                let uv_v = |vi: usize| {
+                    if flip_v {
+                        v_total - axis_arc[va][vi]
+                    } else {
+                        axis_arc[va][vi]
+                    }
+                };
+                let uva = [uv_u(u0), uv_v(v0)];
+                let uvb = [uv_u(u1), uv_v(v0)];
+                let uvc = [uv_u(u1), uv_v(v1)];
+                let uvd = [uv_u(u0), uv_v(v1)];
                 tris.push([a, b, c]);
                 tris.push([a, c, d]);
                 ctris.push([(a, uva), (b, uvb), (c, uvc)]);
@@ -1131,7 +1141,9 @@ fn build_frame(
             "reduce inner_m or opening_offset_m so wall bars have positive width",
         ));
     }
-    let or = (outer_corner_mm.max(0.0) * 0.001).min(oh[0].min(oh[1]) * 0.95);
+    let or = (outer_corner_mm.max(0.0) * 0.001)
+        .max(bevel_m)
+        .min(oh[0].min(oh[1]) * 0.95);
     let ir = (inner_corner_mm.max(0.0) * 0.001).min(ih[0].min(ih[1]) * 0.95);
     let mut inner_pts: Vec<[f32; 2]> = Vec::new();
     if ir <= 1e-4 && or <= 1e-4 {
@@ -1140,7 +1152,12 @@ fn build_frame(
         inner_pts.push([ox - ih[0], oz - ih[1]]);
         inner_pts.push([ox + ih[0], oz - ih[1]]);
     } else {
-        let s = corner_segments.clamp(1, 8) as usize;
+        let auto_s = ((inner_corner_mm.max(outer_corner_mm) / 6.5).ceil() as u32).clamp(4, 12);
+        let s = if corner_segments == 0 {
+            auto_s
+        } else {
+            corner_segments.clamp(1, 16)
+        } as usize;
         let r_use = ir.max(1e-3);
         let corners = [
             ([ih[0] - r_use, ih[1] - r_use], 0.0_f32),
@@ -1880,7 +1897,7 @@ pub fn build_parts(spec: &ModelSpec) -> Result<(Mesh, PartsReport), Error> {
         .map(|&(_, _, w, h)| w.max(h))
         .fold(0.0_f32, f32::max)
         .max(1e-4);
-    let pad_uv = 6.0 / uv_size as f32;
+    let pad_uv = (16.0 / uv_size as f32).max(0.012);
 
     // Binary search for the largest uniform scale (UV units per metre) that packs
     // all charts cleanly inside [pad_uv, 1.0 - pad_uv]^2 with zero overlap.
@@ -2148,164 +2165,306 @@ float3 _rp_inv_rot(float3 p, float3 deg) {
     float cx = cos(a.x), sx = sin(a.x);
     return float3(p2.x, p2.y * cx - p2.z * sx, p2.y * sx + p2.z * cx);
 }
-float _rp_wood_relief(float3 p) {
-    float rings = sin(95.0 * length(p.xy) + 1.8 * sin(11.0 * p.y + 2.2 * p.z));
-    float pores = sin(291.0 * p.x + 123.0 * p.y + 4.0 * p.z);
-    return 0.00045 * (0.65 * rings + 0.35 * pores);
+float _rp_h3(float3 p) {
+    p = frac(p * float3(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yxz + 33.33);
+    return frac((p.x + p.y) * p.z);
+}
+float _rp_n3(float3 p) {
+    float3 i = floor(p);
+    float3 f = frac(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float n000 = _rp_h3(i + float3(0, 0, 0));
+    float n100 = _rp_h3(i + float3(1, 0, 0));
+    float n010 = _rp_h3(i + float3(0, 1, 0));
+    float n110 = _rp_h3(i + float3(1, 1, 0));
+    float n001 = _rp_h3(i + float3(0, 0, 1));
+    float n101 = _rp_h3(i + float3(1, 0, 1));
+    float n011 = _rp_h3(i + float3(0, 1, 1));
+    float n111 = _rp_h3(i + float3(1, 1, 1));
+    float nx00 = lerp(n000, n100, f.x);
+    float nx10 = lerp(n010, n110, f.x);
+    float nx01 = lerp(n001, n101, f.x);
+    float nx11 = lerp(n011, n111, f.x);
+    return lerp(lerp(nx00, nx10, f.y), lerp(nx01, nx11, f.y), f.z);
+}
+float _rp_fbm(float3 p) {
+    float v = 0.0;
+    float a = 0.5;
+    for (int k = 0; k < 4; ++k) {
+        v += a * _rp_n3(p);
+        p = float3(
+            0.80 * p.x + 0.60 * p.y,
+            -0.48 * p.x + 0.64 * p.y + 0.60 * p.z,
+            0.36 * p.x - 0.48 * p.y + 0.80 * p.z
+        ) * 2.07 + float3(17.3, 31.7, 11.1);
+        a *= 0.5;
+    }
+    return v;
+}
+float3 _rp_wood_sample(float3 g, float seed) {
+    // g.x is the part's long axis; add per-board offset and slight organic run-out turn.
+    float ang = (0.05 + 0.06 * frac(seed * 0.6180339)) * (frac(seed * 0.371) < 0.5 ? 1.0 : -1.0);
+    float ca = cos(ang), sa = sin(ang);
+    float3 u = float3(g.x * ca - g.y * sa, g.x * sa + g.y * ca, g.z);
+    u += float3(
+        frac(seed * 0.731) * 3.7 + 0.4,
+        0.09 + frac(seed * 0.317) * 0.23,
+        0.07 + frac(seed * 0.523) * 0.21
+    );
+    float3 wp = float3(u.x * 2.1, u.y * 8.5, u.z * 8.5);
+    float w1 = _rp_fbm(wp) - 0.5;
+    float w2 = _rp_fbm(wp * 2.3 + float3(4.1, 7.3, 2.9)) - 0.5;
+    float r = length(float2(u.y + 0.024 * w1, u.z + 0.024 * w2));
+    float ph = r * 54.0 + 1.9 * w1 + 0.55 * w2;
+    float f = frac(ph);
+    float ring = smoothstep(0.0, 0.16, f) * (1.0 - smoothstep(0.68, 1.0, f));
+    float streak = _rp_fbm(float3(u.x * 3.8, u.y * 58.0, u.z * 58.0));
+    float pore = smoothstep(0.77, 0.94, _rp_n3(float3(u.x * 22.0, u.y * 185.0, u.z * 185.0)));
+    return float3(ring, streak, pore);
+}
+float _rp_wood_relief(float3 g, float seed) {
+    float3 w = _rp_wood_sample(g, seed);
+    return 0.00038 * (w.x - 0.5) + 0.00022 * (w.y - 0.5) - 0.00045 * w.z;
+}
+float3 _rp_wood_colour(float3 g, float seed) {
+    float3 w = _rp_wood_sample(g, seed);
+    float plank = 0.90 + 0.20 * frac(seed * 0.419);
+    float3 early = float3(0.57, 0.39, 0.22) * plank;
+    float3 late = float3(0.29, 0.17, 0.09) * plank;
+    float t = saturate(0.18 + 0.56 * (1.0 - w.x) + 0.18 * (w.y - 0.5));
+    float3 col = lerp(early, late, t);
+    col *= 1.0 - 0.22 * w.z;
+    return col;
 }
 float _rp_stone_relief(float3 p) {
-    float grain = sin(p.x * 71.0 + sin(p.z * 37.0)) * sin(p.y * 83.0) * sin(p.z * 59.0);
-    float fine = sin(p.x * 163.0 + p.y * 127.0) * sin(p.z * 149.0);
-    return 0.0014 * grain + 0.0005 * fine;
+    float3 warp = float3(
+        _rp_fbm(p * 6.5 + float3(1.3, 5.7, 2.1)),
+        _rp_fbm(p * 6.5 + float3(8.2, 1.9, 6.4)),
+        _rp_fbm(p * 6.5 + float3(3.7, 9.1, 4.8))
+    ) - 0.5;
+    float macro = _rp_fbm(p * 9.5 + warp * 1.4) - 0.5;
+    float medium = _rp_fbm(p * 28.0 + warp * 0.8) - 0.5;
+    float pores = smoothstep(0.73, 0.92, _rp_n3(p * 95.0 + warp * 1.5));
+    float chips = smoothstep(0.79, 0.95, _rp_fbm(p * 14.0 + float3(12.4, 3.1, 7.9)));
+    return 0.0020 * macro + 0.0008 * medium - 0.0013 * pores - 0.0022 * chips;
+}
+float3 _rp_stone_colour(float3 p) {
+    float3 warp = float3(
+        _rp_fbm(p * 5.0 + float3(2.1, 4.3, 7.2)),
+        _rp_fbm(p * 5.0 + float3(6.8, 1.4, 3.9)),
+        _rp_fbm(p * 5.0 + float3(9.3, 5.2, 1.7))
+    ) - 0.5;
+    float lichen = _rp_fbm(p * 4.2 + warp * 1.2);
+    float mineral = _rp_fbm(p * 22.0 + warp * 0.7);
+    float pores = smoothstep(0.73, 0.92, _rp_n3(p * 95.0 + warp * 1.5));
+    float3 warm = float3(0.56, 0.54, 0.49);
+    float3 cool = float3(0.37, 0.38, 0.39);
+    float3 col = lerp(cool, warm, saturate(0.25 + 0.85 * lichen));
+    col *= 0.88 + 0.24 * mineral;
+    col *= 1.0 - 0.28 * pores;
+    return col;
 }
 "#,
     );
 
     let grain = spec.grain.as_deref().unwrap_or("");
-    writeln!(s, "float {fn_name}(float3 p) {{").ok();
-    writeln!(s, "    float d = 1e9;").ok();
+    let emit_parts_eval = |s: &mut String| {
+        writeln!(s, "    float d = 1e9;").ok();
+        writeln!(s, "    float3 best_g = p;").ok();
+        writeln!(s, "    float best_seed = 1.0;").ok();
 
-    for (idx, part) in spec.parts.iter().enumerate() {
-        let mut pexpr = String::from("p");
-        // Handle simple X/Y/Z mirroring symmetrically with abs() when at_m is on the positive side!
-        let sym_x = part.mirror.contains(&Axis::X) && part.at_m[0] >= 0.0;
-        let sym_y = part.mirror.contains(&Axis::Y) && part.at_m[1] >= 0.0;
-        let sym_z = part.mirror.contains(&Axis::Z) && part.at_m[2] >= 0.0;
-        if sym_x || sym_y || sym_z {
-            let ex = if sym_x { "abs(p.x)" } else { "p.x" };
-            let ey = if sym_y { "abs(p.y)" } else { "p.y" };
-            let ez = if sym_z { "abs(p.z)" } else { "p.z" };
-            pexpr = format!("float3({ex}, {ey}, {ez})");
-        }
-        writeln!(
-            s,
-            "    {{ float3 q = {pexpr} - float3({:.6}, {:.6}, {:.6});",
-            part.at_m[0], part.at_m[1], part.at_m[2]
-        )
-        .ok();
-        if part.rotate_deg.iter().any(|&a| a.abs() > 1e-4) {
+        for (idx, part) in spec.parts.iter().enumerate() {
+            let mut pexpr = String::from("p");
+            let sym_x = part.mirror.contains(&Axis::X) && part.at_m[0] >= 0.0;
+            let sym_y = part.mirror.contains(&Axis::Y) && part.at_m[1] >= 0.0;
+            let sym_z = part.mirror.contains(&Axis::Z) && part.at_m[2] >= 0.0;
+            if sym_x || sym_y || sym_z {
+                let ex = if sym_x { "abs(p.x)" } else { "p.x" };
+                let ey = if sym_y { "abs(p.y)" } else { "p.y" };
+                let ez = if sym_z { "abs(p.z)" } else { "p.z" };
+                pexpr = format!("float3({ex}, {ey}, {ez})");
+            }
             writeln!(
                 s,
-                "      q = _rp_inv_rot(q, float3({:.4}, {:.4}, {:.4}));",
-                part.rotate_deg[0], part.rotate_deg[1], part.rotate_deg[2]
+                "    {{ float3 q = {pexpr} - float3({:.6}, {:.6}, {:.6});",
+                part.at_m[0], part.at_m[1], part.at_m[2]
             )
             .ok();
-        }
-        if part.lean[0].abs() > 1e-6 || part.lean[1].abs() > 1e-6 {
-            writeln!(
-                s,
-                "      q.x -= {:.6} * q.z; q.y -= {:.6} * q.z;",
-                part.lean[0], part.lean[1]
-            )
-            .ok();
-        }
-        let r = part.bevel_mm.max(0.0) * 0.001;
-        match &part.primitive {
-            Primitive::Board { size_m } | Primitive::Hewn { size_m, .. } => {
+            if part.rotate_deg.iter().any(|&a| a.abs() > 1e-4) {
                 writeln!(
                     s,
-                    "      float dp = _rp_box(q, float3({:.6}, {:.6}, {:.6}), {:.6});",
-                    0.5 * size_m[0],
-                    0.5 * size_m[1],
-                    0.5 * size_m[2],
-                    r
+                    "      q = _rp_inv_rot(q, float3({:.4}, {:.4}, {:.4}));",
+                    part.rotate_deg[0], part.rotate_deg[1], part.rotate_deg[2]
                 )
                 .ok();
             }
-            Primitive::Post {
-                radius_m, height_m, ..
-            } => {
+            if part.lean[0].abs() > 1e-6 || part.lean[1].abs() > 1e-6 {
                 writeln!(
                     s,
-                    "      float dp = _rp_cyl(q, {:.6}, {:.6}, {:.6});",
-                    radius_m,
-                    0.5 * height_m,
-                    r
+                    "      q.x -= {:.6} * q.z; q.y -= {:.6} * q.z;",
+                    part.lean[0], part.lean[1]
                 )
                 .ok();
             }
-            Primitive::Cone {
-                bottom_radius_m,
-                top_radius_m,
-                height_m,
-                ..
-            } => {
-                let avg_r = 0.5 * (bottom_radius_m + top_radius_m);
-                writeln!(
-                    s,
-                    "      float dp = _rp_cyl(q, {:.6}, {:.6}, {:.6});",
-                    avg_r,
-                    0.5 * height_m,
-                    r
-                )
-                .ok();
-            }
-            Primitive::Roof {
-                bottom_m,
-                top_m,
-                height_m,
-            } => {
-                writeln!(
-                    s,
-                    "      float dp = _rp_roof(q, float2({:.6}, {:.6}), float2({:.6}, {:.6}), {:.6}, {:.6});",
-                    bottom_m[0], bottom_m[1], top_m[0], top_m[1], height_m, r
-                )
-                .ok();
-            }
-            Primitive::Knob { radius_m, .. } => {
-                writeln!(
-                    s,
-                    "      float dp = _rp_knob(q, float3({:.6}, {:.6}, {:.6}));",
-                    radius_m[0], radius_m[1], radius_m[2]
-                )
-                .ok();
-            }
-            Primitive::Frame {
-                outer_m,
-                inner_m,
-                thickness_m,
-                outer_corner_mm,
-                inner_corner_mm,
-                opening_offset_m,
-                ..
-            } => {
-                writeln!(
-                    s,
-                    "      float dp = _rp_frame(q, float2({:.6}, {:.6}), float2({:.6}, {:.6}), {:.6}, {:.6}, {:.6}, float2({:.6}, {:.6}), {:.6});",
-                    outer_m[0],
-                    outer_m[1],
-                    inner_m[0],
-                    inner_m[1],
+            let r = part.bevel_mm.max(0.0) * 0.001;
+            let long_axis: usize = match &part.primitive {
+                Primitive::Board { size_m } | Primitive::Hewn { size_m, .. } => {
+                    if size_m[0] >= size_m[1] && size_m[0] >= size_m[2] {
+                        0
+                    } else if size_m[1] >= size_m[2] {
+                        1
+                    } else {
+                        2
+                    }
+                }
+                Primitive::Frame { outer_m, .. } => {
+                    if outer_m[0] >= outer_m[1] {
+                        0
+                    } else {
+                        2
+                    }
+                }
+                Primitive::Roof {
+                    bottom_m, height_m, ..
+                } => {
+                    if bottom_m[0] >= bottom_m[1] && bottom_m[0] >= *height_m {
+                        0
+                    } else if bottom_m[1] >= *height_m {
+                        1
+                    } else {
+                        2
+                    }
+                }
+                _ => 2,
+            };
+            match &part.primitive {
+                Primitive::Board { size_m } | Primitive::Hewn { size_m, .. } => {
+                    writeln!(
+                        s,
+                        "      float dp = _rp_box(q, float3({:.6}, {:.6}, {:.6}), {:.6});",
+                        0.5 * size_m[0],
+                        0.5 * size_m[1],
+                        0.5 * size_m[2],
+                        r
+                    )
+                    .ok();
+                }
+                Primitive::Post {
+                    radius_m, height_m, ..
+                } => {
+                    writeln!(
+                        s,
+                        "      float dp = _rp_cyl(q, {:.6}, {:.6}, {:.6});",
+                        radius_m,
+                        0.5 * height_m,
+                        r
+                    )
+                    .ok();
+                }
+                Primitive::Cone {
+                    bottom_radius_m,
+                    top_radius_m,
+                    height_m,
+                    ..
+                } => {
+                    let avg_r = 0.5 * (bottom_radius_m + top_radius_m);
+                    writeln!(
+                        s,
+                        "      float dp = _rp_cyl(q, {:.6}, {:.6}, {:.6});",
+                        avg_r,
+                        0.5 * height_m,
+                        r
+                    )
+                    .ok();
+                }
+                Primitive::Roof {
+                    bottom_m,
+                    top_m,
+                    height_m,
+                } => {
+                    writeln!(
+                        s,
+                        "      float dp = _rp_roof(q, float2({:.6}, {:.6}), float2({:.6}, {:.6}), {:.6}, {:.6});",
+                        bottom_m[0], bottom_m[1], top_m[0], top_m[1], height_m, r
+                    )
+                    .ok();
+                }
+                Primitive::Knob { radius_m, .. } => {
+                    writeln!(
+                        s,
+                        "      float dp = _rp_knob(q, float3({:.6}, {:.6}, {:.6}));",
+                        radius_m[0], radius_m[1], radius_m[2]
+                    )
+                    .ok();
+                }
+                Primitive::Frame {
+                    outer_m,
+                    inner_m,
                     thickness_m,
-                    outer_corner_mm * 0.001,
-                    inner_corner_mm * 0.001,
-                    opening_offset_m[0],
-                    opening_offset_m[1],
-                    r
+                    outer_corner_mm,
+                    inner_corner_mm,
+                    opening_offset_m,
+                    ..
+                } => {
+                    let eff_or = (outer_corner_mm * 0.001).max(r);
+                    writeln!(
+                        s,
+                        "      float dp = _rp_frame(q, float2({:.6}, {:.6}), float2({:.6}, {:.6}), {:.6}, {:.6}, {:.6}, float2({:.6}, {:.6}), {:.6});",
+                        outer_m[0],
+                        outer_m[1],
+                        inner_m[0],
+                        inner_m[1],
+                        thickness_m,
+                        eff_or,
+                        inner_corner_mm * 0.001,
+                        opening_offset_m[0],
+                        opening_offset_m[1],
+                        r
+                    )
+                    .ok();
+                }
+                _ => {
+                    writeln!(s, "      float dp = length(q) - 0.1;").ok();
+                }
+            }
+            if let Some(w) = part.wear {
+                let amp = w.amount_mm * 0.001;
+                writeln!(
+                    s,
+                    "      dp += {:.6} * (_rp_fbm(q * {:.2} + float3({:.2}, {:.2}, {:.2})) - 0.5);",
+                    amp,
+                    w.frequency * 0.5,
+                    (w.seed as f32 + idx as f32) * 1.7,
+                    (w.seed as f32 + 3.0) * 2.3,
+                    (idx as f32 + 5.0) * 1.1
                 )
                 .ok();
             }
-            _ => {
-                writeln!(s, "      float dp = length(q) - 0.1;").ok();
-            }
-        }
-        if let Some(w) = part.wear {
-            let amp = w.amount_mm * 0.001;
+            let gexpr = match long_axis {
+                0 => "q",
+                1 => "float3(q.y, q.x, q.z)",
+                _ => "float3(q.z, q.x, q.y)",
+            };
+            let seed_extra = match (sym_x, sym_y) {
+                (true, true) => " + (p.x < 0.0 ? 3.1 : 0.0) + (p.y < 0.0 ? 5.7 : 0.0)",
+                (true, false) => " + (p.x < 0.0 ? 3.1 : 0.0)",
+                (false, true) => " + (p.y < 0.0 ? 5.7 : 0.0)",
+                (false, false) => "",
+            };
             writeln!(
                 s,
-                "      dp += {:.6} * sin(q.x * {:.2} + {:.2}) * cos(q.y * {:.2}) * sin(q.z * {:.2});",
-                amp * 0.5,
-                w.frequency,
-                w.seed as f32 + idx as f32,
-                w.frequency * 1.13,
-                w.frequency * 0.91
+                "      if (dp < d) {{ d = dp; best_g = {gexpr}; best_seed = {:.3}{seed_extra}; }} }}",
+                (idx as f32 + 1.0) * 1.37
             )
             .ok();
         }
-        writeln!(s, "      d = min(d, dp); }}").ok();
-    }
+    };
+
+    writeln!(s, "float {fn_name}(float3 p) {{").ok();
+    emit_parts_eval(&mut s);
     if grain == "wood" {
-        writeln!(s, "    d += _rp_wood_relief(p);").ok();
+        writeln!(s, "    d += _rp_wood_relief(best_g, best_seed);").ok();
     } else if grain == "stone" {
         writeln!(s, "    d += _rp_stone_relief(p);").ok();
     }
@@ -2314,27 +2473,10 @@ float _rp_stone_relief(float3 p) {
     // Companion colour function for rich formula baking.
     writeln!(s, "\nfloat3 {fn_name}_colour(float3 p) {{").ok();
     if grain == "wood" {
-        s.push_str(
-            r#"    float ring = sin(88.0 * length(p.xy) + 2.1 * sin(12.0 * p.y + 2.4 * p.z));
-    float pores = sin(291.0 * p.x + 123.0 * p.y + 4.0 * p.z);
-    float t = saturate(0.32 + 0.30 * ring + 0.12 * pores);
-    float3 light_wood = float3(0.56, 0.37, 0.21);
-    float3 dark_wood = float3(0.28, 0.17, 0.09);
-    return lerp(light_wood, dark_wood, t);
-}
-"#,
-        );
+        emit_parts_eval(&mut s);
+        writeln!(s, "    return _rp_wood_colour(best_g, best_seed);\n}}").ok();
     } else {
-        s.push_str(
-            r#"    float macro = sin(p.x * 19.0 + p.y * 13.0) * cos(p.z * 17.0);
-    float speck = sin(p.x * 71.0 + sin(p.z * 37.0)) * sin(p.y * 83.0) * sin(p.z * 59.0);
-    float t = saturate(0.45 + 0.18 * macro + 0.14 * speck);
-    float3 warm_stone = float3(0.58, 0.55, 0.49);
-    float3 cool_stone = float3(0.34, 0.35, 0.36);
-    return lerp(cool_stone, warm_stone, t);
-}
-"#,
-        );
+        writeln!(s, "    return _rp_stone_colour(p);\n}}").ok();
     }
     s
 }

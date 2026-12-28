@@ -338,6 +338,7 @@ fn range_probe_catches_mid_shot_out_of_frame_on_castle_draft() {
         cam_keys.push(CameraKey {
             at: When::tick(Tick::from_seconds(t)),
             ease: Ease::Line,
+            corner: false,
             camera: Camera {
                 pos,
                 target,
@@ -378,6 +379,8 @@ fn range_probe_catches_mid_shot_out_of_frame_on_castle_draft() {
                 size_reason: None,
                 at: [0.0, 0.0, -13.1],
                 yaw: 0.0,
+                pitch: 0.0,
+                roll: 0.0,
                 look: Name::new("dark").unwrap(),
                 seen: Default::default(),
                 casts: true,
@@ -390,6 +393,8 @@ fn range_probe_catches_mid_shot_out_of_frame_on_castle_draft() {
                 size_reason: Some("reproducing mock3.py draft".to_owned()),
                 at: [62.0, -34.0, -13.0 + 4.1],
                 yaw: 0.0,
+                pitch: 0.0,
+                roll: 0.0,
                 look: Name::new("dark").unwrap(),
                 seen: Default::default(),
                 casts: true,
@@ -400,11 +405,13 @@ fn range_probe_catches_mid_shot_out_of_frame_on_castle_draft() {
         groups: vec![],
         looks,
         tracks: BTreeMap::new(),
+        links: Vec::new(),
         shots: vec![Shot {
             name: Name::new("opening").unwrap(),
             from: When::tick(Tick::from_seconds(0.8)),
             to: When::tick(Tick::from_seconds(3.25)),
             shutter: 0.0,
+            path: rendom_scene::ShotPath::Line,
             camera: cam_keys,
         }],
     };

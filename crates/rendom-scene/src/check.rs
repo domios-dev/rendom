@@ -524,12 +524,19 @@ pub(crate) fn check_located(
                 obj_path,
             ));
         }
-        if object.at.iter().any(|x| !x.is_finite()) || !object.yaw.is_finite() {
+        if object.at.iter().any(|x| !x.is_finite())
+            || !object.yaw.is_finite()
+            || !object.pitch.is_finite()
+            || !object.roll.is_finite()
+        {
             errors.push(locate(
                 refused(
                     "scene.invalid_value",
-                    format!("object \"{}\" has a non-finite place or yaw", object.name),
-                    "write finite numbers for at and yaw",
+                    format!(
+                        "object \"{}\" has a non-finite place or turn angle",
+                        object.name
+                    ),
+                    "write finite numbers for at, yaw, pitch and roll",
                 ),
                 &format!("{obj_path}/at"),
                 obj_path,
@@ -1110,6 +1117,101 @@ pub(crate) fn check_located(
                     ),
                     &format!("/tracks/{name}/{k}"),
                     &format!("/tracks/{name}"),
+                ));
+            }
+        }
+    }
+
+    let mut link_names = BTreeSet::new();
+    for (idx, link) in scene.links.iter().enumerate() {
+        let lp = format!("/links/{idx}");
+        if link.name.as_str().contains('.') || link.name.is_member() {
+            errors.push(locate(
+                refused(
+                    "ik.invalid_value",
+                    format!("rig link \"{}\" must not contain dots or slashes", link.name),
+                    "use a plain lowercase name like hold_hands",
+                ),
+                &format!("{lp}/name"),
+                &lp,
+            ));
+        }
+        if !link_names.insert(&link.name) {
+            errors.push(locate(
+                refused(
+                    "ik.invalid_value",
+                    format!("rig link \"{}\" is defined twice", link.name),
+                    "give each rig link a unique name",
+                ),
+                &format!("{lp}/name"),
+                &lp,
+            ));
+        }
+        if link.a == link.b {
+            errors.push(locate(
+                refused(
+                    "ik.invalid_value",
+                    format!("rig link \"{}\" connects \"{}\" to itself", link.name, link.a),
+                    "link two different skinned mesh objects",
+                ),
+                &format!("{lp}/b"),
+                &lp,
+            ));
+        }
+        for (slot, obj_name, bone_name) in [
+            ("a", &link.a, &link.bone_a),
+            ("b", &link.b, &link.bone_b),
+        ] {
+            if !scene
+                .object(obj_name.as_str())
+                .is_some_and(|o| matches!(o.build, Build::Mesh { .. }))
+            {
+                errors.push(locate(
+                    refused(
+                        "ik.unknown_object",
+                        format!(
+                            "rig link \"{}\" references \"{obj_name}\", which is not a mesh object",
+                            link.name
+                        ),
+                        "name an existing rigged mesh object in the scene",
+                    ),
+                    &format!("{lp}/{slot}"),
+                    &lp,
+                ));
+            }
+            if bone_name.trim().is_empty() {
+                errors.push(locate(
+                    refused(
+                        "ik.invalid_value",
+                        format!("rig link \"{}\" has an empty bone name for {slot}", link.name),
+                        "give a bone name such as hand_L or hand_R",
+                    ),
+                    &format!("{lp}/bone_{slot}"),
+                    &lp,
+                ));
+            }
+        }
+        if !link.fade.is_finite() || link.fade < 0.0 {
+            errors.push(locate(
+                refused(
+                    "ik.invalid_value",
+                    format!("rig link \"{}\" has negative or non-finite fade {}", link.name, link.fade),
+                    "set fade >= 0 seconds",
+                ),
+                &format!("{lp}/fade"),
+                &lp,
+            ));
+        }
+        for (field, val) in [("bias", link.bias), ("pull", link.pull), ("weight", link.weight)] {
+            if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+                errors.push(locate(
+                    refused(
+                        "ik.invalid_value",
+                        format!("rig link \"{}\" has {field} {val} outside 0..=1", link.name),
+                        &format!("set {field} between 0 and 1"),
+                    ),
+                    &format!("{lp}/{field}"),
+                    &lp,
                 ));
             }
         }

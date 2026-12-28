@@ -19,7 +19,7 @@ const CAMERA_WISH_KEYS: &[&str] = &["want", "eye_z", "round"];
 
 const ROOT_KEYS: &[&str] = &[
     "schema", "name", "frame", "seed", "speed", "wind", "film", "objects", "models", "groups", "looks",
-    "tracks", "shots",
+    "tracks", "links", "shots",
 ];
 const OBJECT_KEYS: &[&str] = &[
     "name",
@@ -28,15 +28,17 @@ const OBJECT_KEYS: &[&str] = &[
     "size_reason",
     "at",
     "yaw",
+    "pitch",
+    "roll",
     "seen",
     "casts",
     "look",
     "build",
 ];
 const GROUP_KEYS: &[&str] = &["name", "members", "scale"];
-const SHOT_KEYS: &[&str] = &["name", "from", "to", "shutter", "camera"];
+const SHOT_KEYS: &[&str] = &["name", "from", "to", "shutter", "path", "camera"];
 const CAMERA_KEY_KEYS: &[&str] = &[
-    "at", "ease", "pos", "target", "vfov", "focus", "aperture", "shift",
+    "at", "ease", "corner", "pos", "target", "vfov", "focus", "aperture", "shift",
 ];
 const TRACK_KEY_KEYS: &[&str] = &["at", "value", "ease"];
 const LOOK_KEYS: &[&str] = &["kind", "surface", "lights", "behind", "picture", "values"];

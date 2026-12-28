@@ -6,6 +6,7 @@
 
 mod commands;
 mod guide;
+mod guide_find;
 mod letters;
 mod load;
 mod still;

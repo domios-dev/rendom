@@ -72,7 +72,7 @@ fn compact_val(v: &Value) -> String {
 const MAPS: [&str; 4] = ["parts", "looks", "tracks", "tables"];
 
 /// Other keys at the top of a file that may be missing: of a scene, and the mix of a clock.
-const MAY_BE_MISSING: [&str; 5] = ["film", "clock", "mix", "speed", "wind"];
+const MAY_BE_MISSING: [&str; 6] = ["film", "clock", "mix", "speed", "wind", "links"];
 
 /// Collect all known entity names across `objects`, `groups`, `shots`, plus top-level keys.
 pub fn known_names(scene: &Value) -> Vec<String> {
@@ -343,6 +343,15 @@ pub fn get_path(scene: &Value, path: &str) -> Result<Option<Value>, StoreError> 
                 Some(next) => cur = next,
                 None => return Ok(None),
             },
+            Value::Array(items) => {
+                let idx: usize = seg
+                    .parse()
+                    .map_err(|_| StoreError::unknown_key(path, &[]))?;
+                match items.get(idx) {
+                    Some(next) => cur = next,
+                    None => return Ok(None),
+                }
+            }
             _ => {
                 return Err(StoreError::unknown_key(path, &[]));
             }
@@ -425,6 +434,14 @@ pub fn set_path(scene: &mut Value, path: &str, value: Value) -> Result<(), Store
                     .entry(seg.to_string())
                     .or_insert_with(|| Value::Object(Map::new()));
             }
+            Value::Array(items) => {
+                let idx: usize = seg
+                    .parse()
+                    .map_err(|_| StoreError::unknown_key(path, &[]))?;
+                cur = items
+                    .get_mut(idx)
+                    .ok_or_else(|| StoreError::unknown_key(path, &[]))?;
+            }
             _ => {
                 return Err(StoreError::unknown_key(path, &[]));
             }
@@ -435,6 +452,16 @@ pub fn set_path(scene: &mut Value, path: &str, value: Value) -> Result<(), Store
     match cur {
         Value::Object(map) => {
             map.insert(last.to_string(), value);
+            Ok(())
+        }
+        Value::Array(items) => {
+            let idx: usize = last
+                .parse()
+                .map_err(|_| StoreError::unknown_key(path, &[]))?;
+            let slot = items
+                .get_mut(idx)
+                .ok_or_else(|| StoreError::unknown_key(path, &[]))?;
+            *slot = value;
             Ok(())
         }
         _ => Err(StoreError::unknown_key(path, &[])),

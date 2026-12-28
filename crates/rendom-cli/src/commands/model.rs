@@ -77,7 +77,7 @@ pub(super) const ERRORS: &[ErrorDoc] = &[
 pub const COMMANDS: &[Command] = &[
     Command {
         path: &["model", "light"],
-        topic: "meshes",
+        topic: "workshop",
         summary: "Reduce the triangles of a static model and measure sampled silhouette error.",
         usage: "rendom model light IN.glb (--triangles N | --error MM) --out OUT.glb [--preview WIRE.png] [--error-picture PNG] [--planar | --mixed] [--bevel MM|worn] [--auto] [--resume MODEL.json] [--sharp]",
         args: &[
@@ -169,7 +169,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "check"],
-        topic: "meshes",
+        topic: "workshop",
         summary: "Inspect geometry, UV overlap and texel density.",
         usage: "rendom model check IN.glb [--size N] [--against HEAVY.glb [--preview WIRE.png]] [--quality-picture PNG] [--sharp]",
         args: &[
@@ -213,7 +213,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "unwrap"],
-        topic: "meshes",
+        topic: "textures",
         summary: "Pack unique UV islands and write a layout picture.",
         usage: "rendom model unwrap IN.glb --out OUT.glb --layout LAYOUT.png [--size N] [--padding N]",
         args: &[
@@ -249,7 +249,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "maps"],
-        topic: "meshes",
+        topic: "textures",
         summary: "Bake colour, normal, height, AO and reference maps from a mesh or distance formula.",
         usage: "rendom model maps HEAVY.glb UV.glb [--size N] --out OUT.glb --maps DIR [--padding N] | rendom model maps UV.glb --function NAME=FILE --origin X,Y,Z --out OUT.glb --maps DIR [--colour-function NAME] [--pattern-function NAME] [--size N] [--padding N]",
         args: &[
@@ -317,10 +317,22 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "views"],
-        topic: "meshes",
-        summary: "Write six orthographic templates with separate depth and outline images.",
-        usage: "rendom model views IN.glb --out DIR [--size N]",
-        args: &[INPUT, OUT, SIZE],
+        topic: "textures",
+        summary: "Write six or eight orthographic templates with depth, normal, outline and mask images.",
+        usage: "rendom model views IN.glb --out DIR [--size N] [--cameras 6|8]",
+        args: &[
+            INPUT,
+            OUT,
+            SIZE,
+            Arg {
+                name: "--cameras",
+                value: "N",
+                required: false,
+                unit: "6 or 8",
+                default: "6",
+                about: "Fixed orthographic camera set (6 cardinal or 8 adding front_right and front_left).",
+            },
+        ],
         example: Example {
             command: "rendom model views meshes/stone.glb --out views --size 256",
             needs_gpu: false,
@@ -333,9 +345,9 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "paint"],
-        topic: "meshes",
-        summary: "Import a painted atlas or blend the visible parts of painted views into it.",
-        usage: "rendom model paint IN.glb (--atlas PAINT.png | --view NAME=PAINT.png ...) --out OUT.glb [--size N] [--padding N]",
+        topic: "textures",
+        summary: "Import a painted atlas or blend validated painted views into colour and PBR detail maps.",
+        usage: "rendom model paint IN.glb (--atlas PAINT.png | --view NAME=PAINT.png ...) --out OUT.glb [--size N] [--padding N] [--maps DIR] [--normal-view NAME=PNG ...] [--roughness-view NAME=PNG ...] [--height-view NAME=PNG ...] [--min-iou F] [--warp] [--delight] [--displace-mm MM] [--raking-sheet PNG]",
         args: &[
             INPUT,
             OUT,
@@ -354,7 +366,79 @@ pub const COMMANDS: &[Command] = &[
                 required: false,
                 unit: "view and path",
                 default: "none",
-                about: "Painted orthographic view. Repeat for up to six named views.",
+                about: "Painted orthographic view. Repeat for up to eight named views.",
+            },
+            Arg {
+                name: "--normal-view",
+                value: "NAME=PNG",
+                required: false,
+                unit: "view and path",
+                default: "none",
+                about: "Optional generated normal view (high-frequency detail only; broad form stays from mesh).",
+            },
+            Arg {
+                name: "--roughness-view",
+                value: "NAME=PNG",
+                required: false,
+                unit: "view and path",
+                default: "none",
+                about: "Optional grayscale roughness view.",
+            },
+            Arg {
+                name: "--height-view",
+                value: "NAME=PNG",
+                required: false,
+                unit: "view and path",
+                default: "none",
+                about: "Optional grayscale height view.",
+            },
+            Arg {
+                name: "--maps",
+                value: "DIR",
+                required: false,
+                unit: "path",
+                default: "none",
+                about: "Write full PBR maps (colour, high-frequency normal, roughness, height, geometry AO) into DIR.",
+            },
+            Arg {
+                name: "--min-iou",
+                value: "F",
+                required: false,
+                unit: "0..1",
+                default: "0.97",
+                about: "Minimum outline IoU required per view when --maps or --warp is used.",
+            },
+            Arg {
+                name: "--warp",
+                value: "",
+                required: false,
+                unit: "switch",
+                default: "off",
+                about: "Repair small outline shifts by affine + smooth SDF warping before projection.",
+            },
+            Arg {
+                name: "--delight",
+                value: "",
+                required: false,
+                unit: "switch",
+                default: "off",
+                about: "Fit and remove low-frequency directional lighting baked into painted views.",
+            },
+            Arg {
+                name: "--displace-mm",
+                value: "MM",
+                required: false,
+                unit: "millimetres",
+                default: "0",
+                about: "Push real geometry along vertex normals where projected height is strong.",
+            },
+            Arg {
+                name: "--raking-sheet",
+                value: "PNG",
+                required: false,
+                unit: "path",
+                default: "none",
+                about: "Write a 2x2 four-side raking-light check sheet beside the painted model.",
             },
             Arg {
                 name: "--padding",
@@ -377,7 +461,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "library"],
-        topic: "meshes",
+        topic: "workshop",
         summary: "Export the bundled Slang primitives for bevelled boards, stone and turned parts.",
         usage: "rendom model library --out FILE.slang",
         args: &[OUT],
@@ -393,7 +477,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "relax"],
-        topic: "meshes",
+        topic: "workshop",
         summary: "Relax triangle positions and improve diagonals on an unpainted surface.",
         usage: "rendom model relax IN.glb --against SOURCE.glb --error MM --out OUT.glb [--passes N]",
         args: &[
@@ -436,7 +520,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "restore"],
-        topic: "meshes",
+        topic: "workshop",
         summary: "Write a saved earlier light model to another GLB.",
         usage: "rendom model restore MODEL.json ROUND --out OUT.glb",
         args: &[OUT],
@@ -452,7 +536,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "separate"],
-        topic: "meshes",
+        topic: "workshop",
         summary: "Separate closed sheets that touch at coincident edges or vertices.",
         usage: "rendom model separate IN.glb --out OUT.glb [--shift MM]",
         args: &[
@@ -479,7 +563,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "even"],
-        topic: "meshes",
+        topic: "workshop",
         summary: "Split, collapse, flip and slide a closed mesh onto its source surface.",
         usage: "rendom model even IN.glb --triangles N --error MM --out OUT.glb [--adaptive] [--passes N] [--feature-angle DEG] [--function NAME=FILE --origin X,Y,Z]",
         args: &[
@@ -554,7 +638,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "regions"],
-        topic: "meshes",
+        topic: "workshop",
         summary: "Fit and label flat and curved regions and show their shared borders.",
         usage: "rendom model regions IN.glb --out REGIONS.png [--error MM]",
         args: &[
@@ -587,7 +671,7 @@ fn run(index: usize, rest: &[String], answer: impl FnOnce(&Words) -> Answer) -> 
         command,
         rest,
         if command.path == ["model", "paint"] {
-            &["--view"]
+            &["--view", "--normal-view", "--roughness-view", "--height-view"]
         } else {
             &[]
         },
@@ -834,10 +918,16 @@ fn run_check(rest: &[String]) -> Envelope {
             "accepted": verdict.accepted,
             "summary": verdict.summary(),
             "reasons": verdict.reasons,
+            "cures": verdict.cures,
         });
         if !verdict.accepted {
             let mut framed = vec![verdict.summary()];
-            if let Some(advice) = verdict.next {
+            for cure in &verdict.cures {
+                framed.push(format!("Cure: {cure}"));
+            }
+            if verdict.cures.is_empty()
+                && let Some(advice) = verdict.next
+            {
                 framed.push(advice);
             }
             framed.extend(next);
@@ -936,10 +1026,28 @@ fn run_views(rest: &[String]) -> Envelope {
         );
         let mesh = rendom_model::read(Path::new(input))?;
         let size = words.number("--size")?.unwrap_or(2048_u32);
-        let views = rendom_model::views(&mesh, size, path)?;
-        Ok((json!({"views": views, "manifest": shown(&path.join("views.json")), "size": size}),
+        let cameras = words.number("--cameras")?.unwrap_or(6_usize);
+        let views = rendom_model::render_views(&mesh, size, cameras, path)?;
+        Ok((json!({"views": views, "manifest": shown(&path.join("views.json")), "size": size, "cameras": cameras}),
             vec!["Paint the views without cropping or moving their silhouettes, then run rendom model paint.".into()]))
     })
+}
+
+fn parse_named_views<'a>(
+    words: &'a Words,
+    flag: &str,
+) -> Result<BTreeMap<String, &'a Path>, Error> {
+    let mut views = BTreeMap::new();
+    for (_, value) in words.given().filter(|(f, _)| *f == flag) {
+        let (name, image) = value
+            .split_once('=')
+            .filter(|(a, b)| !a.is_empty() && !b.is_empty())
+            .ok_or_else(|| words.wrong(format!("give views as {flag} NAME=FILE.png")))?;
+        if views.insert(name.to_owned(), Path::new(image)).is_some() {
+            return Err(words.wrong(format!("{flag} {name} was given twice")));
+        }
+    }
+    Ok(views)
 }
 
 fn run_paint(rest: &[String]) -> Envelope {
@@ -947,33 +1055,76 @@ fn run_paint(rest: &[String]) -> Envelope {
         let [input] = words.exactly("one UV-mapped input model")?;
         let path = output(words, "glb")?;
         let mesh = rendom_model::read(Path::new(input))?;
-        let mut views = BTreeMap::new();
-        for (_, value) in words.given().filter(|(flag, _)| *flag == "--view") {
-            let (name, image) = value
-                .split_once('=')
-                .filter(|(a, b)| !a.is_empty() && !b.is_empty())
-                .ok_or_else(|| words.wrong("give views as --view NAME=FILE.png"))?;
-            if views.insert(name.to_owned(), Path::new(image)).is_some() {
-                return Err(words.wrong(format!("view {name} was given twice")));
-            }
-        }
+        let views = parse_named_views(words, "--view")?;
+        let normal_views = parse_named_views(words, "--normal-view")?;
+        let rough_views = parse_named_views(words, "--roughness-view")?;
+        let height_views = parse_named_views(words, "--height-view")?;
         let padding = words.number("--padding")?.unwrap_or(8);
-        let (painted, report) = match words.get("--atlas") {
-            Some(atlas) if views.is_empty() && !words.has("--size") => {
-                rendom_model::paint_atlas(&mesh, Path::new(atlas), padding)?
-            }
-            None if !views.is_empty() => rendom_model::paint_views(
-                &mesh,
-                &views,
-                words.number("--size")?.unwrap_or(2048),
-                padding,
-            )?,
-            _ => {
+        let full_maps_mode = words.has("--maps")
+            || words.has("--warp")
+            || words.has("--delight")
+            || words.has("--min-iou")
+            || words.has("--displace-mm")
+            || !normal_views.is_empty()
+            || !rough_views.is_empty()
+            || !height_views.is_empty();
+
+        if let Some(atlas) = words.get("--atlas") {
+            if !views.is_empty() || words.has("--size") || full_maps_mode {
                 return Err(words.wrong(
-                    "choose --atlas (its PNG gives the size) or one or more --view switches",
+                    "choose --atlas (its PNG gives the size) or --view switches",
                 ));
             }
-        };
+            let (painted, report) = rendom_model::paint_atlas(&mesh, Path::new(atlas), padding)?;
+            rendom_model::write(path, &painted)?;
+            return Ok((
+                json!({"file": shown(path), "paint": report}),
+                vec![format!("rendom scene mesh show {:?}", shown(path))],
+            ));
+        }
+        if views.is_empty() {
+            return Err(words.wrong(
+                "choose --atlas (its PNG gives the size) or one or more --view switches",
+            ));
+        }
+
+        if full_maps_mode {
+            let maps_dir = words
+                .get("--maps")
+                .map(Path::new)
+                .unwrap_or_else(|| path.parent().unwrap_or(Path::new(".")));
+            let mut opts = rendom_model::ViewMapsOptions::default();
+            opts.atlas_size = words.number("--size")?.unwrap_or(1024);
+            opts.padding = padding;
+            opts.min_iou = words.number("--min-iou")?.unwrap_or(0.97);
+            opts.allow_warp = words.has("--warp");
+            opts.delight = words.has("--delight");
+            opts.displace_mm = words.number("--displace-mm")?.unwrap_or(0.0);
+            let (painted, report) = rendom_model::project_views_to_maps(
+                &mesh,
+                &views,
+                &normal_views,
+                &rough_views,
+                &height_views,
+                maps_dir,
+                &opts,
+            )?;
+            rendom_model::write(path, &painted)?;
+            if let Some(raking) = words.get("--raking-sheet") {
+                rendom_model::raking_light_sheet(&painted, "front_right", 512, Path::new(raking))?;
+            }
+            return Ok((
+                json!({"file": shown(path), "maps": shown(maps_dir), "view_maps": report}),
+                vec![format!("rendom model check {:?}", shown(path))],
+            ));
+        }
+
+        let (painted, report) = rendom_model::paint_views(
+            &mesh,
+            &views,
+            words.number("--size")?.unwrap_or(2048),
+            padding,
+        )?;
         rendom_model::write(path, &painted)?;
         Ok((
             json!({"file": shown(path), "paint": report}),

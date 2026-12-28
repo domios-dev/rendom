@@ -148,9 +148,12 @@ pub struct Scene {
     /// Materials, lights, fog and water, by name.
     #[serde(default)]
     pub looks: BTreeMap<Name, Look>,
-    /// Numbers that change with film time, by name: `tower_pane.glow`.
+    /// Tracks that change with film time, by name: `tower_pane.glow`.
     #[serde(default)]
     pub tracks: BTreeMap<Name, Track>,
+    /// Contact constraints between two skinned rigs (such as holding hands).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<RigLink>,
     /// The shots in the order of the film.
     pub shots: Vec<Shot>,
 }
@@ -173,6 +176,12 @@ pub struct Object {
     /// Turn around Z in degrees, counterclockwise seen from above.
     #[serde(default)]
     pub yaw: f32,
+    /// Tilt around X in degrees (right-hand rule around +X).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pitch: f32,
+    /// Tilt around Y in degrees (right-hand rule around +Y).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub roll: f32,
     /// Name of its material in [`Scene::looks`]. A mesh without one has the colours of its file: [`own_colours`].
     #[serde(default = "own_colours")]
     pub look: Name,
@@ -203,6 +212,19 @@ fn yes() -> bool {
 
 fn is_yes(value: &bool) -> bool {
     *value
+}
+
+/// Builds a world orientation from `yaw` (around Z), `pitch` (around X), and `roll` (around Y)
+/// in degrees. Intrinsic Z-X-Y order: `yaw` outermost, then `pitch`, then `roll`.
+/// When `pitch` and `roll` are zero, equals `turn_around([0, 0, 1], yaw.to_radians())`.
+pub fn turn_from_angles(yaw: f32, pitch: f32, roll: f32) -> Turn {
+    let qz = turn_around([0.0, 0.0, 1.0], yaw.to_radians());
+    if pitch == 0.0 && roll == 0.0 {
+        return qz;
+    }
+    let qx = turn_around([1.0, 0.0, 0.0], pitch.to_radians());
+    let qy = turn_around([0.0, 1.0, 0.0], roll.to_radians());
+    rendom_core::math::turn_after(qz, rendom_core::math::turn_after(qx, qy))
 }
 
 /// Which rays meet an object. Shadow rays, also those of light in fog, meet what the camera sees
@@ -429,6 +451,52 @@ pub struct IkTarget {
     /// For `look_at`: bone local aim axis (default `[0, -1, 0]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aim_axis: Option<Vec3>,
+}
+
+fn default_link_fade() -> f32 {
+    0.15
+}
+
+fn default_link_bias() -> f32 {
+    0.5
+}
+
+fn default_link_pull() -> f32 {
+    0.75
+}
+
+/// A contact constraint coupling two bones on two skinned rigs (for example, holding hands).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RigLink {
+    /// Stable name, without dots or slashes.
+    pub name: Name,
+    /// First skinned mesh object.
+    pub a: Name,
+    /// Effector bone on `a` (for example `hand_L`).
+    pub bone_a: String,
+    /// Second skinned mesh object.
+    pub b: Name,
+    /// Effector bone on `b` (for example `hand_R`).
+    pub bone_b: String,
+    /// Optional start time (active from shot start when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<When>,
+    /// Optional end time (active until shot end when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<When>,
+    /// Smooth ease-in and ease-out duration in seconds (default `0.15`).
+    #[serde(default = "default_link_fade")]
+    pub fade: f32,
+    /// Share of the meeting point toward `b` (`0` = `a` leads, `0.5` = midpoint, `1` = `b` leads).
+    #[serde(default = "default_link_bias")]
+    pub bias: f32,
+    /// How strongly pull propagates into both shoulders (`0..=1`, default `0.75`).
+    #[serde(default = "default_link_pull")]
+    pub pull: f32,
+    /// Blend weight in `0..=1` (default `1.0`).
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub weight: f32,
 }
 
 /// Live skeletal animation retargeting configuration on a [`Build::Mesh`].
@@ -782,14 +850,40 @@ pub struct Track {
     pub keys: Vec<TrackKey>,
 }
 
+/// Curve shape through a shot's camera keys.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShotPath {
+    /// Straight segments between keys unless a key sets `ease: "spline"` (legacy default).
+    #[default]
+    Line,
+    /// Monotone cubic Hermite (PCHIP) spline through keys: continuous place and speed, never
+    /// overshoots; breaks into a deliberate corner only at keys with `corner: true`.
+    Spline,
+}
+
+impl ShotPath {
+    /// The legacy default, which is omitted when serialising.
+    pub fn is_line(&self) -> bool {
+        *self == Self::Line
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// The camera at one time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CameraKey {
     /// When.
     pub at: When,
-    /// The way to the next key.
+    /// Speed along the stretch to the next key.
     #[serde(default)]
     pub ease: Ease,
+    /// Break a spline camera path into a deliberate corner at this key.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub corner: bool,
     /// Place, target and lens.
     #[serde(flatten)]
     pub camera: Camera,
@@ -808,6 +902,9 @@ pub struct Shot {
     /// How much of each frame's time the shutter is open, 0 to 1. 0: no motion blur.
     #[serde(default)]
     pub shutter: f32,
+    /// Curve shape through the camera keys (`"line"` default for old scenes, `"spline"` for smooth paths).
+    #[serde(default, skip_serializing_if = "ShotPath::is_line")]
+    pub path: ShotPath,
     /// The camera, in the order of time.
     pub camera: Vec<CameraKey>,
 }
@@ -876,9 +973,14 @@ impl Object {
         self.name.object_id()
     }
 
+    /// True when any of `yaw`, `pitch`, or `roll` is non-zero.
+    pub fn has_turn(&self) -> bool {
+        self.yaw != 0.0 || self.pitch != 0.0 || self.roll != 0.0
+    }
+
     /// Its turn in the world.
     pub fn turn(&self) -> Turn {
-        turn_around([0.0, 0.0, 1.0], self.yaw.to_radians())
+        turn_from_angles(self.yaw, self.pitch, self.roll)
     }
 
     /// Table and motion of its pieces, transformed into world space. A solid object is a table
@@ -953,7 +1055,7 @@ impl Object {
         let mut placed = place_table_in_world(self, table, true)
             .with("full_size", full)
             .with("anchor_place", Column::Vec3(vec![[0.0; 3]; rows]));
-        if let (Some(leans), true) = (table.vec3s("lean"), self.yaw != 0.0) {
+        if let (Some(leans), true) = (table.vec3s("lean"), self.has_turn()) {
             let turned = leans.iter().map(|lean| rotate(self.turn(), *lean));
             placed = placed.with("lean", Column::Vec3(turned.collect()));
         }
@@ -1165,6 +1267,8 @@ impl Scene {
         let own = Object {
             at: [0.0; 3],
             yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
             ..object.clone()
         };
         let (records, _) = own.pieces().expect("copies are pieces");
