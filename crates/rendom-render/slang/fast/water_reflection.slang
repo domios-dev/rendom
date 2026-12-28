@@ -10,8 +10,8 @@ StructuredBuffer<uint> refl_colours;
 RaytracingAccelerationStructure refl_unlit;
 StructuredBuffer<PieceNow> refl_now;
 StructuredBuffer<Named> refl_named;
-StructuredBuffer<Hit> refl_view_hits;
-StructuredBuffer<Shown> refl_view_surfaces;
+StructuredBuffer<FastHit> refl_view_hits;
+StructuredBuffer<FastShown> refl_view_surfaces;
 #if WATER_REFLECTION || TRACE_SURFACE_BOUNCE
 StructuredBuffer<Plain> refl_plain;
 StructuredBuffer<Stone> refl_stone;
@@ -185,11 +185,11 @@ bool reflected_film(float3 place, uint object, out float3 tint, out float3 emiss
         {
             uint2 pixel = uint2(clamp(base + int2(dx, dy), int2(0), int2(frame.size) - 1));
             uint at = index_of(pixel);
-            Hit seen = refl_view_hits[at];
+            FastHit seen = refl_view_hits[at];
             if (seen.distance < 0.0 || seen.object != object) continue;
             // Do not read another face of the object well in front of this one.
             if (abs(dot(seen.place - place, forward)) > max(0.15, 0.04 * depth)) continue;
-            Surface surface = refl_view_surfaces[at].surface;
+            Surface surface = fastUnpackShown(refl_view_surfaces[at]).surface;
             float w = (dx == 0 ? 1.0 - share.x : share.x) * (dy == 0 ? 1.0 - share.y : share.y);
             tint += w * surface.colour;
             emission += w * surface.glow;

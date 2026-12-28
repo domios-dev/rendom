@@ -13,9 +13,6 @@ static const float2 FAST_MSAA4[4] = {
     float2(0.625, 0.875)
 };
 
-// Plane row tag: high bit distinguishes plane index from piece row (`NO_PIECE` when unpacked).
-static const uint FAST_PLANE_BIT = 0x80000000u;
-
 // 32 bytes (2 x uint4 coalesced transactions) vs 96 bytes for full `Hit` + 32 bytes for `Ray`.
 struct FastHit
 {
@@ -23,8 +20,8 @@ struct FastHit
     float distance;      // < 0.0 for sky (sky pixels only write `distance = -1.0`)
     uint normal_oct;     // 16-bit signed octahedral normal
     uint object;
-    uint row;            // piece row, or (FAST_PLANE_BIT | plane_idx) for a plane, or NO_PIECE
-    uint colour_packed;  // R11G11B10F unsigned float tint
+    uint row;            // piece row (incl. COPY_BITS bit 31 when in a copy), or NO_PIECE for a plane
+    uint colour_packed;  // 10-bit rounded RGB + 2-bit range shift (1, 2, 4, 16)
 };
 
 // 24 bytes vs 56 bytes for full `Shown`.
@@ -59,22 +56,23 @@ float3 fastUnpackOct16(uint packed)
     return normalize(n);
 }
 
-// --- R11G11B10F unsigned HDR RGB packing (32 bits) via IEEE fp16 ---
-uint fastPackR11G11B10F(float3 c)
+// --- 10-bit rounded RGB + 2-bit range shift (scale = 1, 2, 4, 16) ---
+// In [0, 1], gives 1024 exact rounded levels (<0.0005 error, 4x finer than 8-bit sRGB).
+uint fastPackRgb10E2(float3 c)
 {
-    float3 v = clamp(c, 0.0, 65024.0);
-    uint r = (f32tof16(v.x) >> 4u) & 0x7ffu;
-    uint g = (f32tof16(v.y) >> 4u) & 0x7ffu;
-    uint b = (f32tof16(v.z) >> 5u) & 0x3ffu;
-    return r | (g << 11u) | (b << 22u);
+    float3 v = max(c, 0.0);
+    float mx = max(v.x, max(v.y, v.z));
+    uint e = mx <= 1.0 ? 0u : (mx <= 2.0 ? 1u : (mx <= 4.0 ? 2u : 3u));
+    float inv = e == 0u ? 1.0 : (e == 1u ? 0.5 : (e == 2u ? 0.25 : 0.0625));
+    uint3 q = uint3(round(saturate(v * inv) * 1023.0));
+    return (q.x & 0x3ffu) | ((q.y & 0x3ffu) << 10u) | ((q.z & 0x3ffu) << 20u) | (e << 30u);
 }
 
-float3 fastUnpackR11G11B10F(uint p)
+float3 fastUnpackRgb10E2(uint p)
 {
-    uint r = (p & 0x7ffu) << 4u;
-    uint g = ((p >> 11u) & 0x7ffu) << 4u;
-    uint b = ((p >> 22u) & 0x3ffu) << 5u;
-    return float3(f16tof32(r), f16tof32(g), f16tof32(b));
+    uint e = p >> 30u;
+    float scale = e == 0u ? 1.0 : (e == 1u ? 2.0 : (e == 2u ? 4.0 : 16.0));
+    return float3(p & 0x3ffu, (p >> 10u) & 0x3ffu, (p >> 20u) & 0x3ffu) * (scale / 1023.0);
 }
 
 // --- fp16x4 helpers ---
@@ -97,17 +95,20 @@ float4 fastUnpackHalf4(uint2 p)
 }
 
 // --- Packed 4-byte msaa_meta (replaces 16-byte uint4 msaa_meta) ---
-// Value 0u means single-sample pixel (unique_count == 1, offset = (0.5, 0.5), w0 = 4).
-// Non-zero layout:
+// Value 0u: single-sample pixel at pixel center (0.5, 0.5), w0 = 4.
+// Value FAST_MSAA_SINGLE_SAMPLE0 (0x04000000u): single-sample pixel that fell back to MSAA4[0], w0 = 4.
+// Multi-sample layout (bits 22..23 non-zero):
 //   bits  0..21 : edge_base (up to 4,194,303 contiguous edges at base, base+1, base+2)
 //   bits 22..23 : unique_count - 1 (1..3)
 //   bits 24..25 : rep0 (MSAA4 sample index 0..3 for primary sample of this edge pixel)
 //   bits 26..27 : wt1 (1..3)
 //   bits 28..29 : wt2 (0..2)
 //   bits 30..31 : wt3 (0..1); wt0 = 4 - wt1 - wt2 - wt3
-uint fastPackMsaaMeta(uint edge_base, uint unique_count, uint rep0, uint wt1, uint wt2, uint wt3)
+static const uint FAST_MSAA_SINGLE_SAMPLE0 = 0x04000000u;
+
+uint fastPackMsaaMeta(uint edge_base, uint unique_count, uint rep0, uint wt1, uint wt2, uint wt3, bool single_sample0)
 {
-    if (unique_count <= 1u) return 0u;
+    if (unique_count <= 1u) return single_sample0 ? FAST_MSAA_SINGLE_SAMPLE0 : 0u;
     return (edge_base & 0x3fffffu)
         | (((unique_count - 1u) & 3u) << 22u)
         | ((rep0 & 3u) << 24u)
@@ -116,13 +117,24 @@ uint fastPackMsaaMeta(uint edge_base, uint unique_count, uint rep0, uint wt1, ui
         | ((wt3 & 3u) << 30u);
 }
 
-uint fastMsaaUniqueCount(uint meta) { return meta == 0u ? 1u : (((meta >> 22u) & 3u) + 1u); }
+uint fastMsaaUniqueCount(uint meta) { return (((meta >> 22u) & 3u) + 1u); }
 uint fastMsaaEdgeBase(uint meta)    { return meta & 0x3fffffu; }
 uint fastMsaaRep0(uint meta)        { return (meta >> 24u) & 3u; }
 uint fastMsaaWt1(uint meta)         { return (meta >> 26u) & 3u; }
 uint fastMsaaWt2(uint meta)         { return (meta >> 28u) & 3u; }
 uint fastMsaaWt3(uint meta)         { return (meta >> 30u) & 3u; }
-uint fastMsaaWt0(uint meta)         { return meta == 0u ? 4u : (4u - fastMsaaWt1(meta) - fastMsaaWt2(meta) - fastMsaaWt3(meta)); }
+uint fastMsaaWt0(uint meta)
+{
+    if (fastMsaaUniqueCount(meta) <= 1u) return 4u;
+    return 4u - fastMsaaWt1(meta) - fastMsaaWt2(meta) - fastMsaaWt3(meta);
+}
+
+float2 fastPrimarySampleOffset(uint meta)
+{
+    if (meta == 0u) return float2(0.5, 0.5);
+    if (fastMsaaUniqueCount(meta) <= 1u) return FAST_MSAA4[0];
+    return FAST_MSAA4[fastMsaaRep0(meta)];
+}
 
 // Packed edge_pixels entry: bits 0..29 = pixel index (up to 1B px), bits 30..31 = MSAA4 sample index (0..3).
 uint fastPackEdgePixel(uint pixel_index, uint rep_sample)
@@ -141,7 +153,7 @@ FastHit fastPackHit(float3 place, float distance, float3 normal, uint object, ui
     fh.normal_oct = fastPackOct16(normal);
     fh.object = object;
     fh.row = row;
-    fh.colour_packed = fastPackR11G11B10F(colour);
+    fh.colour_packed = fastPackRgb10E2(colour);
     return fh;
 }
 
@@ -152,8 +164,8 @@ Hit fastUnpackHitBasic(FastHit fh)
     h.distance = fh.distance;
     h.normal = fh.distance >= 0.0 ? fastUnpackOct16(fh.normal_oct) : float3(0.0, 0.0, 1.0);
     h.object = fh.object;
-    h.row = (fh.row & FAST_PLANE_BIT) != 0u ? NO_PIECE : fh.row;
-    h.colour = fastUnpackR11G11B10F(fh.colour_packed);
+    h.row = fh.row;
+    h.colour = fastUnpackRgb10E2(fh.colour_packed);
     h.turn = float4(0.0, 0.0, 0.0, 1.0);
     return h;
 }
@@ -165,7 +177,7 @@ FastShown fastPackShown(Shown s)
     fs.colour_rough = fastPackHalf4(float4(s.surface.colour, s.surface.roughness));
     fs.glow_metal = fastPackHalf4(float4(s.surface.glow, s.surface.metal));
     fs.normal_oct = fastPackOct16(s.surface.normal);
-    uint mir = uint(round(saturate(s.surface.mirror) * 255.0)) & 0xffu;
+    uint mir = uint(round(sqrt(saturate(s.surface.mirror)) * 255.0)) & 0xffu;
     uint chk = uint(round(saturate(s.surface.chalk) * 255.0)) & 0xffu;
     fs.mirror_chalk_lamp = mir | (chk << 8u) | ((s.is_lamp & 0xffffu) << 16u);
     return fs;
@@ -181,10 +193,34 @@ Shown fastUnpackShown(FastShown fs)
     s.surface.normal = fastUnpackOct16(fs.normal_oct);
     s.surface.metal = gm.w;
     s.surface.glow = gm.xyz;
-    s.surface.mirror = float(fs.mirror_chalk_lamp & 0xffu) / 255.0;
+    float mir_q = float(fs.mirror_chalk_lamp & 0xffu) / 255.0;
+    s.surface.mirror = mir_q * mir_q;
     s.surface.chalk = float((fs.mirror_chalk_lamp >> 8u) & 0xffu) / 255.0;
     s.is_lamp = fs.mirror_chalk_lamp >> 16u;
     return s;
 }
+
+#ifdef RENDOM_LOOK
+Ray fastCameraRay(uint2 pixel, float2 offset)
+{
+    float2 screen = (float2(pixel) + offset) / float2(frame.size);
+    float3 way = frame.middle + frame.right * (2.0 * screen.x - 1.0) + frame.up * (1.0 - 2.0 * screen.y);
+    Ray r = { frame.eye, FARTHEST, normalize(way), 0.0 };
+    return r;
+}
+
+Ray fastPrimaryRay(uint2 pixel, uint meta)
+{
+    return fastCameraRay(pixel, fastPrimarySampleOffset(meta));
+}
+
+Ray fastEdgeRay(uint packed_edge_pixel, out uint2 pixel)
+{
+    uint image_at = fastEdgePixelIndex(packed_edge_pixel);
+    uint y = image_at / frame.size.x;
+    pixel = uint2(image_at - y * frame.size.x, y);
+    return fastCameraRay(pixel, FAST_MSAA4[fastEdgeSampleIdx(packed_edge_pixel)]);
+}
+#endif
 
 #endif

@@ -1,7 +1,8 @@
 #include "bounce_samples.slang"
+#include "fast_gbuf.slang"
 
 RWStructuredBuffer<BounceSample> bounce_out;
-StructuredBuffer<Hit> hits;
+StructuredBuffer<FastHit> hits;
 #if BOUNCE_FILTER
 #define SHADOW_PARAMS_ONLY 1
 #include "fast_shadows.slang"
@@ -10,7 +11,7 @@ StructuredBuffer<BounceSample> bounce_in;
 #include "fog.slang"
 #include "fast_shadows.slang"
 #include "sky_probe.slang"
-StructuredBuffer<Shown> shown;
+StructuredBuffer<FastShown> shown;
 StructuredBuffer<LookStage> stage;
 StructuredBuffer<Lamp> lamps;
 StructuredBuffer<Spot> spots;
@@ -133,11 +134,12 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     bounce_out[at] = bounceForStore(center);
 #else
-    Hit hit = hits[slot];
+    FastHit fhit = hits[slot];
     BounceSample sample = {};
-    if (hit.distance >= 0.0)
+    if (fhit.distance >= 0.0)
     {
-        Shown surface = shown[slot];
+        Hit hit = fastUnpackHitBasic(fhit);
+        Shown surface = fastUnpackShown(shown[slot]);
         Skin skin = skin_of(surface);
         if (any(skin.colour > 1e-3))
         {
