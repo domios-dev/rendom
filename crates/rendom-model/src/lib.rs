@@ -11,6 +11,7 @@ mod light;
 mod maps;
 mod mixed;
 mod paint;
+mod part_conflicts;
 mod parts;
 mod planar;
 mod quality;
@@ -34,6 +35,7 @@ pub use light::{Light, Limit, auto_light, light};
 pub use maps::{Maps, maps};
 pub use mixed::{Mixed, mixed};
 pub use paint::{Painted, paint_atlas, paint_views, views};
+pub use part_conflicts::{FaceFight, FightKind, face_fights};
 pub use parts::{
     Axis, BuiltPart, FittedPart, ModelSpec, PartSpec, PartsReport, Placement, Primitive, Relation,
     Repeat, Wear, build_parts, fit_part_mesh, parts_slang, read_parts_spec, write_parts_spec,

@@ -118,8 +118,54 @@ pub(crate) fn audit(mesh: &Mesh) -> (TriangleQuality, HashSet<[u32; 3]>, Vec<f32
     (result, marks, angles)
 }
 
+pub(crate) fn bad_slivers(mesh: &Mesh, marks: &HashSet<[u32; 3]>, angles: &[f32]) -> Vec<bool> {
+    mesh.triangles
+        .iter()
+        .enumerate()
+        .map(|(fi, t)| {
+            if angles[fi] >= 15.0 {
+                return false;
+            }
+            let c = t.map(|i| mesh.corners[i as usize]);
+            let p = c.map(|v| v.place);
+            let n = c.map(|v| v.normal);
+            // If any corner is a star or sliver fan, this narrow triangle contributes to bad shading.
+            if (0..3).any(|i| marks.contains(&key(p[i]))) {
+                return true;
+            }
+            let d01 = dot(n[0], n[1]);
+            let d12 = dot(n[1], n[2]);
+            let d20 = dot(n[2], n[0]);
+            let min_ndot = d01.min(d12).min(d20);
+            // Thin triangles on a flat face (uniform normals) harm nothing.
+            if min_ndot >= 0.996 {
+                return false;
+            }
+            // Measure the largest interior angle to distinguish clean right-angled bevel quads
+            // (~90 deg) from pinched obtuse needles (> 140 deg).
+            let flat = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+            let twice_area = dot(flat, flat).sqrt();
+            let max_angle = (0..3)
+                .map(|i| {
+                    twice_area
+                        .atan2(dot(sub(p[(i + 1) % 3], p[i]), sub(p[(i + 2) % 3], p[i])))
+                        .to_degrees()
+                })
+                .fold(0.0_f32, f32::max);
+            // Obtuse needle across curved normals pinches and crawls under grazing light.
+            if max_angle > 140.0 {
+                return true;
+            }
+            // Extreme twisted needle (< 4 deg with all 3 normals diverging > 10 deg).
+            let max_ndot = d01.max(d12).max(d20);
+            angles[fi] < 4.0 && max_ndot < 0.985
+        })
+        .collect()
+}
+
 pub fn triangle_quality(mesh: &Mesh, picture: Option<&Path>) -> Result<TriangleQuality, Error> {
     let (result, marks, angles) = audit(mesh);
+    let bad = bad_slivers(mesh, &marks, &angles);
     if let Some(path) = picture {
         let size = 384;
         let axes = [
@@ -150,7 +196,7 @@ pub fn triangle_quality(mesh: &Mesh, picture: Option<&Path>) -> Result<TriangleQ
                         });
                         if mark {
                             [255, 214, 99, 255]
-                        } else if angles[sample.face as usize] < 15.0 {
+                        } else if bad[sample.face as usize] {
                             [199, 83, 74, 255]
                         } else {
                             let n =
