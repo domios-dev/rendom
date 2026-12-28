@@ -185,6 +185,7 @@ pub(super) struct View<'a> {
     pub gizmo: Option<(&'a Gizmo, Option<Handle>)>,
     pub inspector: Option<Inspector>,
     pub key_inspector: Option<KeyInspector>,
+    pub dirty_bar: Option<DirtyBar>,
     pub selected_key: Option<&'a PathKey>,
     pub key_part: KeyPart,
     pub path_visible: bool,
@@ -447,6 +448,52 @@ impl KeyInspector {
             Some(KeyInspectorAction::Edit(super::edit::Action::Save))
         } else if self.can_undo && contains_rect(self.undo, x, y) {
             Some(KeyInspectorAction::Edit(super::edit::Action::Undo))
+        } else {
+            None
+        }
+    }
+}
+
+/// Compact 210×56 bottom-right edit-action panel shown only while dirty and no inspector is open.
+#[derive(Clone, Copy)]
+pub(super) struct DirtyBar {
+    pub bounds: [i32; 4],
+    undo: [i32; 4],
+    save: [i32; 4],
+    can_undo: bool,
+}
+
+impl DirtyBar {
+    pub fn new(layout: Layout, can_undo: bool) -> Self {
+        let inset = layout.px(INSPECTOR_INSET);
+        let pad = layout.px(INSPECTOR_PADDING);
+        let width = layout.px(INSPECTOR_WIDTH);
+        let btn_h = layout.px(CONTROL_HEIGHT);
+        let height = btn_h + 2 * pad; // 56 logical px
+        let x = (layout.width - inset - width).max(inset);
+        let y = (layout.top - inset - height).max(inset);
+        let save_w = layout.px(48.0);
+        let undo_w = layout.px(40.0);
+        let gap = layout.px(6.0);
+        let save_x = x + width - pad - save_w;
+        let undo_x = save_x - gap - undo_w;
+        Self {
+            bounds: [x, y, width, height],
+            undo: [undo_x, y + pad, undo_w, btn_h],
+            save: [save_x, y + pad, save_w, btn_h],
+            can_undo,
+        }
+    }
+
+    pub fn contains(self, x: f32, y: f32) -> bool {
+        contains_rect(self.bounds, x, y)
+    }
+
+    pub fn hit(self, x: f32, y: f32) -> Option<super::edit::Action> {
+        if contains_rect(self.save, x, y) {
+            Some(super::edit::Action::Save)
+        } else if self.can_undo && contains_rect(self.undo, x, y) {
+            Some(super::edit::Action::Undo)
         } else {
             None
         }
@@ -2238,6 +2285,65 @@ impl Timeline {
                     top + px((CONTROL_HEIGHT - 16.0) / 2.0),
                     label,
                     value_size,
+                    ink,
+                );
+            }
+            panels.push(
+                self.inspector
+                    .finish(14, (x as u32, y as u32), canvas, radius, 255)?,
+            );
+        } else if let Some(bar) = view.dirty_bar {
+            let [x, y, width, height] = bar.bounds;
+            let pad = px(INSPECTOR_PADDING);
+            let edge = px(PANEL_EDGE_WIDTH).max(1);
+            let radius = px(PANEL_RADIUS);
+            let mut canvas = panel(width, height, radius, edge, OVERLAY_PANEL)?;
+            let label_size = TIME_LABEL * scale;
+            font.draw(
+                &mut canvas,
+                pad,
+                pad + px((CONTROL_HEIGHT - 16.0) / 2.0),
+                "Not saved",
+                label_size,
+                SECONDARY_TEXT,
+            );
+            for (index, (rect, label, enabled)) in
+                [(bar.undo, "Undo", bar.can_undo), (bar.save, "Save", true)]
+                    .into_iter()
+                    .enumerate()
+            {
+                let [left, top, w, h] = rect;
+                let [left, top] = [left - x, top - y];
+                let hovered = enabled
+                    && view
+                        .pointer
+                        .is_some_and(|(px, py)| contains_rect(rect, px, py));
+                let filled = index == 1;
+                if filled || hovered {
+                    rounded(
+                        &mut canvas,
+                        left,
+                        top,
+                        w,
+                        h,
+                        px(BUTTON_RADIUS),
+                        if filled { ACTIVE_ORANGE } else { HOVER_FILL },
+                    );
+                }
+                let ink = if filled {
+                    ACTIVE_TEXT
+                } else if enabled {
+                    MAIN_TEXT
+                } else {
+                    DISABLED_TEXT
+                };
+                let text_x = left + (w - font.measure(label, label_size).0 as i32) / 2;
+                font.draw(
+                    &mut canvas,
+                    text_x,
+                    top + px((CONTROL_HEIGHT - 16.0) / 2.0),
+                    label,
+                    label_size,
                     ink,
                 );
             }

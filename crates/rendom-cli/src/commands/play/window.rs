@@ -4,8 +4,8 @@ use super::gizmo::{Drag as GizmoDrag, Event as GizmoEvent, Gizmo, Handle, Mode};
 use super::path::{CameraPath, KeyPart, focal_mm, vfov_from_mm};
 use super::range::Range;
 use super::timeline::{
-    Choice, Inspector, InspectorAction, KeyInspector, KeyInspectorAction, Layout, Menu, MorePage,
-    RowMetrics, Transport,
+    Choice, DirtyBar, Inspector, InspectorAction, KeyInspector, KeyInspectorAction, Layout, Menu,
+    MorePage, RowMetrics, Transport,
 };
 use super::{PlayClock, ShotSpan};
 use minifb::{CursorStyle, Key, KeyRepeat, MouseButton, MouseMode, Window};
@@ -343,6 +343,7 @@ impl Input {
         inspector: Option<Inspector>,
         camera_path: Option<&CameraPath>,
         key_inspector: Option<KeyInspector>,
+        dirty_bar: Option<DirtyBar>,
         selected_key_vfov: Option<f32>,
         row_metrics: RowMetrics,
         free: bool,
@@ -958,6 +959,11 @@ impl Input {
                             }
                             Some(InspectorAction::Edit(action)) => change.edit = Some(action),
                             None => (),
+                        }
+                    }
+                    None if dirty_bar.is_some_and(|panel| panel.contains(x, y)) => {
+                        if let Some(action) = dirty_bar.and_then(|panel| panel.hit(x, y)) {
+                            change.edit = Some(action);
                         }
                     }
                     None if !self.pixels

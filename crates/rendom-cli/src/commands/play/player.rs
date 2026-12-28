@@ -21,7 +21,7 @@ use super::panels::Panels;
 use super::present::{Present, Presenter};
 use super::style::look::INFORMATION_MS;
 use super::timeline::{
-    Choice, Controls, Inspector, KeyInspector, Layout, Panel, Timeline, View, same_shape,
+    Choice, Controls, DirtyBar, Inspector, KeyInspector, Layout, Panel, Timeline, View, same_shape,
 };
 
 use super::window::{self, CameraAction, Input, LensEvent, RulerAction};
@@ -482,6 +482,7 @@ struct Displayed {
     gizmo: Option<Gizmo>,
     inspector: Option<Inspector>,
     key_inspector: Option<KeyInspector>,
+    dirty_bar: Option<DirtyBar>,
     viewport: rendom_gpu::Viewport,
     bottom_space: u32,
     opacity: u8,
@@ -668,6 +669,7 @@ impl Displayed {
                 )
             });
             self.key_inspector = None;
+            self.dirty_bar = None;
         } else if let Some((path, key_idx)) = self.path.as_ref().zip(selected_key)
             && let Some(key) = path.keys.get(key_idx)
         {
@@ -701,10 +703,16 @@ impl Displayed {
                     can_undo,
                 )
             });
+            self.dirty_bar = None;
         } else {
             self.gizmo = None;
             self.inspector = None;
             self.key_inspector = None;
+            self.dirty_bar = if dirty {
+                layout.map(|layout| DirtyBar::new(layout, can_undo))
+            } else {
+                None
+            };
         }
         let selected_key_data = self
             .path
@@ -755,6 +763,7 @@ impl Displayed {
                     .map(|gizmo| (gizmo, input.gizmo_active(gizmo))),
                 inspector: self.inspector,
                 key_inspector: self.key_inspector,
+                dirty_bar: self.dirty_bar,
                 selected_key: selected_key_data,
                 key_part: input.key_part(),
                 path_visible: input.path_visible(),
@@ -1027,7 +1036,7 @@ fn resolve_object_edit(
                     hidden: false,
                 }),
                 next_choice: Some(Some(Arc::from(name.as_str()))),
-                notice: None,
+                notice: Some(format!("Showed {name}")),
             })
         }
         ObjectEditRequest::UnhideAll => {
@@ -1045,10 +1054,15 @@ fn resolve_object_edit(
                     notice: Some("No hidden objects".into()),
                 })
             } else {
+                let msg = if names.len() == 1 {
+                    format!("Showed {}", names[0])
+                } else {
+                    format!("Showed {} hidden", names.len())
+                };
                 Ok(ResolvedObjectEdit {
                     action: Some(EditAction::UnhideAll(names)),
                     next_choice: None,
-                    notice: None,
+                    notice: Some(msg),
                 })
             }
         }
@@ -1057,7 +1071,7 @@ fn resolve_object_edit(
             Ok(ResolvedObjectEdit {
                 action: Some(EditAction::Delete(name.to_owned())),
                 next_choice: Some(None),
-                notice: None,
+                notice: Some(format!("Deleted {name} · Ctrl+Z to undo")),
             })
         }
     }
@@ -1228,6 +1242,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         gizmo: None,
         inspector: None,
         key_inspector: None,
+        dirty_bar: None,
         viewport: rendom_gpu::Viewport::Fit,
         bottom_space: 0,
         size: (w, h),
@@ -1550,6 +1565,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             displayed.inspector,
             displayed.path.as_ref(),
             displayed.key_inspector,
+            displayed.dirty_bar,
             selected_key_vfov,
             row_metrics,
             free.is_some(),
