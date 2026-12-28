@@ -33,6 +33,7 @@ const OBJECT_KEYS: &[&str] = &[
     "seen",
     "casts",
     "hidden",
+    "keys",
     "look",
     "build",
 ];

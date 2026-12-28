@@ -264,7 +264,7 @@ fn is_dotted_error_code(s: &str) -> bool {
             | "job"
             | "clip"
     );
-    let known_prefix = known_prefix || matches!(prefix, "part" | "repeat" | "split" | "ik" | "retarget");
+    let known_prefix = known_prefix || matches!(prefix, "part" | "repeat" | "split" | "ik" | "retarget" | "keys");
     known_prefix
         && suffix
             .bytes()
@@ -299,7 +299,7 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
             "scene", "sizes", "places", "parts", "tables", "changing", "together",
             "camera", "time", "clock",
             "making", "rounds", "meshes", "shapes", "letters",
-            "motions", "joints", "wind", "breaking", "simulate", "puffs",
+            "motions", "keys", "joints", "wind", "breaking", "simulate", "puffs",
             "lights", "rim", "sky", "fog", "backlight", "dust",
             "materials", "screens", "finish", "pictures", "shaders",
             "looking", "play", "cache", "sheets",
@@ -1507,6 +1507,12 @@ fn seed_voice_and_history(film: &Path, name: &str) {
         let image = rendom_image::Image::from_u8(size, format, colours, vec![90; 9 * 16 * 3]).unwrap();
         rendom_output::write_png(&film.join("still.png"), &image, Default::default()).unwrap();
     }
+    if matches!(
+        name,
+        "scene motion move" | "scene motion stretch" | "scene motion copy" | "scene motion delete"
+    ) {
+        run(r#"rendom scene motion keys still_box "0s at=0.9,0.6,0.7 ; 1.0s at=1.5,0.6,0.7" --by setup"#);
+    }
     if name.starts_with("variant ") {
         run("rendom variant new alt --set still_box.yaw 30");
     }
@@ -1833,6 +1839,19 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
     // `film check`, and `export clip` to verify and encode end-to-end.
     let pipeline_dir = tempfile::tempdir().unwrap();
     seed_start_scene(pipeline_dir.path());
+    let seed_keys = run_rendom(
+        &[
+            "scene",
+            "motion",
+            "keys",
+            "keep",
+            "0s at=0,0,8 ; 1.0s at=2,0,8 yaw=30",
+            "--by",
+            "setup",
+        ],
+        Some(pipeline_dir.path()),
+    );
+    assert_eq!(seed_keys.code, 0, "seed keys for strip failed: {}", seed_keys.stdout);
     let chair_parts_slang = r#"float sdBox(float3 p, float3 b) {
     float3 q = abs(p) - b;
     return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);

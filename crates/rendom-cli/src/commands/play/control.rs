@@ -58,12 +58,53 @@ pub(super) struct Request {
     pub path_key: Option<Option<usize>>,
     pub key_part: Option<KeyPart>,
     pub path_curve: Option<bool>,
+    pub record: Option<bool>,
+    pub jump_key: Option<usize>,
+    pub key_edit: Option<KeyEditRequest>,
     pub edit: Option<EditAction>,
     pub object_edit: Option<ObjectEditRequest>,
     pub camera_key_edit: Option<CameraKeyEditRequest>,
     pub tool: Option<EditMode>,
     pub copy_camera: bool,
     pub picture: Option<(std::path::PathBuf, bool)>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum KeyEditRequest {
+    Set {
+        at: Option<String>,
+        pos: Option<[f32; 3]>,
+        yaw: Option<f32>,
+        pitch: Option<f32>,
+        roll: Option<f32>,
+        scale: Option<[f32; 3]>,
+        corner: Option<bool>,
+        ease: Option<rendom_scene::Ease>,
+    },
+    Move {
+        indices: Vec<usize>,
+        to: Option<String>,
+        delta_frames: Option<i32>,
+        delta_seconds: Option<f64>,
+    },
+    Delete(Vec<usize>),
+    Copy {
+        indices: Vec<usize>,
+        at: String,
+    },
+    Stretch {
+        from: usize,
+        to: usize,
+        factor: f64,
+    },
+    Corner {
+        index: usize,
+        on: bool,
+    },
+    Ease {
+        index: usize,
+        ease: rendom_scene::Ease,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -166,6 +207,129 @@ fn edit_action(value: &Value) -> Result<EditAction, Error> {
             Ok(EditAction::Size { factor, axis })
         }
         _ => Err(usage("unknown edit")),
+    }
+}
+
+fn parse_ease_word(word: &str) -> Result<rendom_scene::Ease, Error> {
+    match word {
+        "line" => Ok(rendom_scene::Ease::Line),
+        "smooth" => Ok(rendom_scene::Ease::Smooth),
+        "in" => Ok(rendom_scene::Ease::In),
+        "out" | "stop" => Ok(rendom_scene::Ease::Out),
+        "hold" => Ok(rendom_scene::Ease::Hold),
+        "spline" => Ok(rendom_scene::Ease::Spline),
+        _ => Err(usage("ease needs line, smooth, in, out, hold or spline")),
+    }
+}
+
+fn parse_key_edit(value: &Value) -> Result<KeyEditRequest, Error> {
+    if value.as_str() == Some("set") {
+        return Ok(KeyEditRequest::Set {
+            at: None,
+            pos: None,
+            yaw: None,
+            pitch: None,
+            roll: None,
+            scale: None,
+            corner: None,
+            ease: None,
+        });
+    }
+    let obj = value
+        .as_object()
+        .ok_or_else(|| usage("key_edit needs set, move, delete, copy, stretch, corner or ease"))?;
+    let vec3 = |v: &Value, label: &str| -> Result<[f32; 3], Error> {
+        let Some([x, y, z]) = v.as_array().map(Vec::as_slice) else {
+            return Err(usage(format!("{label} needs [x, y, z]")));
+        };
+        let n = |a: &Value| {
+            a.as_f64()
+                .filter(|f| f.is_finite())
+                .map(|f| f as f32)
+                .ok_or_else(|| usage(format!("{label} needs finite numbers")))
+        };
+        Ok([n(x)?, n(y)?, n(z)?])
+    };
+    let idx_val = |v: &Value| {
+        v.as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| usage("key index needs a non-negative integer"))
+    };
+    let idx_list = |v: &Value| -> Result<Vec<usize>, Error> {
+        if let Some(one) = v.as_u64() {
+            return Ok(vec![usize::try_from(one).map_err(|_| usage("bad key index"))?]);
+        }
+        let arr = v.as_array().ok_or_else(|| usage("indices needs an integer or array"))?;
+        arr.iter().map(idx_val).collect()
+    };
+    if let Some(set) = obj.get("set") {
+        let m = set.as_object().ok_or_else(|| usage("key_edit.set needs an object"))?;
+        Ok(KeyEditRequest::Set {
+            at: m.get("at").and_then(Value::as_str).map(str::to_owned),
+            pos: m.get("pos").map(|v| vec3(v, "pos")).transpose()?,
+            yaw: m.get("yaw").and_then(Value::as_f64).map(|v| v as f32),
+            pitch: m.get("pitch").and_then(Value::as_f64).map(|v| v as f32),
+            roll: m.get("roll").and_then(Value::as_f64).map(|v| v as f32),
+            scale: m.get("scale").map(|v| vec3(v, "scale")).transpose()?,
+            corner: m.get("corner").and_then(Value::as_bool),
+            ease: m.get("ease").and_then(Value::as_str).map(parse_ease_word).transpose()?,
+        })
+    } else if let Some(mv) = obj.get("move") {
+        let m = mv.as_object().ok_or_else(|| usage("key_edit.move needs an object"))?;
+        let indices = m
+            .get("indices")
+            .or_else(|| m.get("index"))
+            .ok_or_else(|| usage("key_edit.move needs index or indices"))?;
+        Ok(KeyEditRequest::Move {
+            indices: idx_list(indices)?,
+            to: m.get("at").and_then(Value::as_str).map(str::to_owned),
+            delta_frames: m.get("delta_frames").and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok()),
+            delta_seconds: m.get("delta_seconds").and_then(Value::as_f64),
+        })
+    } else if let Some(del) = obj.get("delete") {
+        Ok(KeyEditRequest::Delete(idx_list(del)?))
+    } else if let Some(cp) = obj.get("copy") {
+        let m = cp.as_object().ok_or_else(|| usage("key_edit.copy needs an object"))?;
+        let indices = idx_list(
+            m.get("indices")
+                .or_else(|| m.get("index"))
+                .ok_or_else(|| usage("copy needs index or indices"))?,
+        )?;
+        let at = m
+            .get("at")
+            .and_then(Value::as_str)
+            .ok_or_else(|| usage("copy needs at"))?
+            .to_owned();
+        Ok(KeyEditRequest::Copy { indices, at })
+    } else if let Some(st) = obj.get("stretch") {
+        let m = st.as_object().ok_or_else(|| usage("key_edit.stretch needs an object"))?;
+        let from = idx_val(m.get("from").ok_or_else(|| usage("stretch needs from"))?)?;
+        let to = idx_val(m.get("to").ok_or_else(|| usage("stretch needs to"))?)?;
+        let factor = m
+            .get("factor")
+            .and_then(Value::as_f64)
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .ok_or_else(|| usage("stretch needs positive factor"))?;
+        Ok(KeyEditRequest::Stretch { from, to, factor })
+    } else if let Some(c) = obj.get("corner") {
+        let m = c.as_object().ok_or_else(|| usage("key_edit.corner needs an object"))?;
+        let index = idx_val(m.get("index").ok_or_else(|| usage("corner needs index"))?)?;
+        let on = m
+            .get("on")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| usage("corner needs boolean on"))?;
+        Ok(KeyEditRequest::Corner { index, on })
+    } else if let Some(e) = obj.get("ease") {
+        let m = e.as_object().ok_or_else(|| usage("key_edit.ease needs an object"))?;
+        let index = idx_val(m.get("index").ok_or_else(|| usage("ease needs index"))?)?;
+        let ease = parse_ease_word(
+            m.get("ease")
+                .and_then(Value::as_str)
+                .ok_or_else(|| usage("ease needs ease word"))?,
+        )?;
+        Ok(KeyEditRequest::Ease { index, ease })
+    } else {
+        Err(usage("key_edit needs set, move, delete, copy, stretch, corner or ease"))
     }
 }
 
@@ -412,6 +576,16 @@ impl Request {
                         _ => return Err(usage("path_curve needs spline or line")),
                     })
                 }
+                "record" => request.record = Some(boolean()?),
+                "jump_key" => {
+                    request.jump_key = Some(
+                        value
+                            .as_u64()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .ok_or_else(|| usage("jump_key needs a non-negative integer"))?,
+                    )
+                }
+                "key_edit" => request.key_edit = Some(parse_key_edit(value)?),
                 "edit" => {
                     if let Some(word) = value.as_str() {
                         match word {
@@ -566,6 +740,15 @@ pub(super) fn plain(words: &[String]) -> Result<Value, Error> {
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--json" => continue,
+            "--key-set" if verb == "show" => {
+                if fields
+                    .insert("key_edit".into(), Value::String("set".into()))
+                    .is_some()
+                {
+                    return Err(usage("choose one key edit action"));
+                }
+                continue;
+            }
             "--drop" | "--hide" | "--unhide-all" | "--delete" | "--duplicate" | "--copy"
                 if verb == "show" =>
             {
@@ -722,6 +905,120 @@ pub(super) fn plain(words: &[String]) -> Result<Value, Error> {
                     .is_some()
                 {
                     return Err(usage("choose one edit action"));
+                }
+                continue;
+            }
+            "record" => {
+                let on = match value.as_str() {
+                    "on" | "true" => true,
+                    "off" | "false" => false,
+                    _ => return Err(usage("--record needs on or off")),
+                };
+                if fields.insert("record".into(), Value::Bool(on)).is_some() {
+                    return Err(usage("--record was given twice"));
+                }
+                continue;
+            }
+            "jump-key" => {
+                let idx = value
+                    .parse::<usize>()
+                    .map_err(|_| usage("--jump-key needs a non-negative integer"))?;
+                if fields.insert("jump_key".into(), json!(idx)).is_some() {
+                    return Err(usage("--jump-key was given twice"));
+                }
+                continue;
+            }
+            "key-move" => {
+                let (idx_s, at_s) = value
+                    .split_once(':')
+                    .ok_or_else(|| usage("--key-move needs INDEX:MOMENT (e.g. 1:36f)"))?;
+                let idx = idx_s
+                    .parse::<usize>()
+                    .map_err(|_| usage("--key-move index needs a non-negative integer"))?;
+                if fields
+                    .insert("key_edit".into(), json!({"move": {"index": idx, "at": at_s}}))
+                    .is_some()
+                {
+                    return Err(usage("choose one key edit action"));
+                }
+                continue;
+            }
+            "key-delete" => {
+                let idx = value
+                    .parse::<usize>()
+                    .map_err(|_| usage("--key-delete needs a non-negative integer"))?;
+                if fields
+                    .insert("key_edit".into(), json!({"delete": [idx]}))
+                    .is_some()
+                {
+                    return Err(usage("choose one key edit action"));
+                }
+                continue;
+            }
+            "key-copy" => {
+                let (idx_s, at_s) = value
+                    .split_once(':')
+                    .ok_or_else(|| usage("--key-copy needs INDEX:MOMENT (e.g. 1:40f)"))?;
+                let idx = idx_s
+                    .parse::<usize>()
+                    .map_err(|_| usage("--key-copy index needs a non-negative integer"))?;
+                if fields
+                    .insert("key_edit".into(), json!({"copy": {"index": idx, "at": at_s}}))
+                    .is_some()
+                {
+                    return Err(usage("choose one key edit action"));
+                }
+                continue;
+            }
+            "key-stretch" => {
+                let (span_s, fac_s) = value
+                    .split_once(':')
+                    .ok_or_else(|| usage("--key-stretch needs A..B:FACTOR (e.g. 0..2:1.5)"))?;
+                let (a_s, b_s) = span_s
+                    .split_once("..")
+                    .ok_or_else(|| usage("--key-stretch needs A..B:FACTOR"))?;
+                let from = a_s.parse::<usize>().map_err(|_| usage("bad start key index"))?;
+                let to = b_s.parse::<usize>().map_err(|_| usage("bad end key index"))?;
+                let factor = fac_s.parse::<f64>().map_err(|_| usage("bad stretch factor"))?;
+                if fields
+                    .insert(
+                        "key_edit".into(),
+                        json!({"stretch": {"from": from, "to": to, "factor": factor}}),
+                    )
+                    .is_some()
+                {
+                    return Err(usage("choose one key edit action"));
+                }
+                continue;
+            }
+            "key-corner" => {
+                let (idx_s, on_s) = value
+                    .split_once(':')
+                    .ok_or_else(|| usage("--key-corner needs INDEX:on|off"))?;
+                let idx = idx_s.parse::<usize>().map_err(|_| usage("bad key index"))?;
+                let on = match on_s {
+                    "on" | "true" => true,
+                    "off" | "false" => false,
+                    _ => return Err(usage("--key-corner needs on or off")),
+                };
+                if fields
+                    .insert("key_edit".into(), json!({"corner": {"index": idx, "on": on}}))
+                    .is_some()
+                {
+                    return Err(usage("choose one key edit action"));
+                }
+                continue;
+            }
+            "key-ease" => {
+                let (idx_s, ease_s) = value
+                    .split_once(':')
+                    .ok_or_else(|| usage("--key-ease needs INDEX:line|smooth|in|out|hold"))?;
+                let idx = idx_s.parse::<usize>().map_err(|_| usage("bad key index"))?;
+                if fields
+                    .insert("key_edit".into(), json!({"ease": {"index": idx, "ease": ease_s}}))
+                    .is_some()
+                {
+                    return Err(usage("choose one key edit action"));
                 }
                 continue;
             }
