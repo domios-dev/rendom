@@ -1174,12 +1174,7 @@ pub fn run_find(req: &FindRequest<'_>) -> Result<(ComposeSession, Value), Error>
     // Fast search quality with Png16Small so Way::Fast writes full `ids` and `depth` layers!
     // Render directly at crisp 448px long edge so selected views blit straight onto the sheet
     // without paying a second render pass.
-    let search_way = match req.quality_override {
-        Some("clay") => Way::Clay,
-        Some("raw") => Way::Raw,
-        Some("draft" | "look" | "final") => Way::Full,
-        _ => Way::Fast,
-    };
+    let search_way = Quality::named(req.quality_override.unwrap_or("fast"))?.way;
     let search_quality = Quality {
         size: exact_aspect_size(scene.frame, 448),
         samples: req.samples_override.unwrap_or(2),
