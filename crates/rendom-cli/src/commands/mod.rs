@@ -13,6 +13,7 @@ mod doctor;
 mod draw;
 mod drawn;
 mod export;
+mod farm;
 mod film;
 pub(crate) mod form;
 mod job;
@@ -66,6 +67,7 @@ pub const GROUPS: &[&[Command]] = &[
     paint::COMMANDS,
     film::COMMANDS,
     export::COMMANDS,
+    farm::COMMANDS,
     job::COMMANDS,
     doctor::COMMANDS,
     table::COMMANDS,
