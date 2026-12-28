@@ -8,7 +8,7 @@ Safety guardrails (checked before and every 0.25 s during every run):
   - Keeps >= 8 GB host RAM free
   - Keeps >= 35 GB free on C:
   - Enforces <= 175 s per `card.py alone` lock slice so other jobs get their turn
-  - Writes all scratch scenes and JSONL outputs to --out (default: B:/rendom-lane-results/limits)
+  - Writes all scratch scenes and JSONL outputs to --out (default: out/limits)
 """
 
 from __future__ import annotations
@@ -30,8 +30,8 @@ from . import scenes
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEFAULT_EXE = os.environ.get("RENDOM_EXE", os.path.join(REPO_ROOT, "target", "release", "rendom.exe"))
-CARD_PY = os.environ.get("RENDOM_CARD_PY", r"C:\Developer\art-engine-refs\card.py")
-DEFAULT_OUT = r"B:\rendom-lane-results\limits"
+CARD_PY = os.environ.get("RENDOM_CARD_PY", "")
+DEFAULT_OUT = "out/limits"
 CARD_WAIT_S = "3600"
 
 VRAM_LIMIT_FRAC = 0.85
@@ -796,8 +796,7 @@ def run_via_card_slices(args: argparse.Namespace) -> None:
         # Batch 5 Part B scenes per card slice (~60-90 s each)
         for i in range(0, len(slugs), 5):
             batch = slugs[i : i + 5]
-            cmd = [
-                "py", CARD_PY, card_mode, "--wait", CARD_WAIT_S, "--",
+            base_cmd = [
                 sys.executable, "-m", "tools.limits.runner",
                 "--direct", "--part-b",
                 "--axes", *batch,
@@ -805,6 +804,7 @@ def run_via_card_slices(args: argparse.Namespace) -> None:
                 "--out", args.out,
                 "--run-id", args.run_id,
             ]
+            cmd = (["py", CARD_PY, card_mode, "--wait", CARD_WAIT_S, "--"] + base_cmd) if CARD_PY else base_cmd
             print(f"\n>>> card.py {card_mode} slice: part_b {batch}", flush=True)
             subprocess.run(cmd, cwd=REPO_ROOT, check=False)
         return
@@ -827,8 +827,7 @@ def run_via_card_slices(args: argparse.Namespace) -> None:
                 run_axis_direct(axis, args.exe, args.out, os.path.join(args.out, "results.jsonl"), build_info, rid, quick=args.quick)
                 continue
             for slice_idx in range(1, 6):
-                cmd = [
-                    "py", CARD_PY, "alone", "--wait", CARD_WAIT_S, "--",
+                base_cmd = [
                     sys.executable, "-m", "tools.limits.runner",
                     "--direct",
                     "--axes", axis,
@@ -838,11 +837,12 @@ def run_via_card_slices(args: argparse.Namespace) -> None:
                     "--slice-sec", str(int(SLICE_LIMIT_S)),
                 ]
                 if args.qualities:
-                    cmd += ["--qualities", args.qualities]
+                    base_cmd += ["--qualities", args.qualities]
                 if args.res:
-                    cmd += ["--res", args.res]
+                    base_cmd += ["--res", args.res]
                 if args.quick:
-                    cmd += ["--quick"]
+                    base_cmd += ["--quick"]
+                cmd = (["py", CARD_PY, "alone", "--wait", CARD_WAIT_S, "--"] + base_cmd) if CARD_PY else base_cmd
                 print(f"\n>>> card.py alone slice #{slice_idx}: axis={axis} (run={rid})", flush=True)
                 p = subprocess.run(cmd, cwd=REPO_ROOT, check=False)
                 if p.returncode != 42:  # 42 = paused cleanly at 3-min slice cap, needs another slice

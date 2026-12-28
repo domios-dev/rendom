@@ -1,7 +1,7 @@
 """Scene generators for Part A (weight ladders) and Part B (hard picture probes).
 
 Every generated scene is a clean, self-contained folder under the caller's scratch directory
-(e.g. B:/rendom-lane-results/limits/scenes/<name>/), containing scene.json, time.json, and
+(e.g. out/limits/scenes/<name>/), containing scene.json, time.json, and
 any generated .glb / .rtab / .slang assets. Zero private names or paths.
 """
 

@@ -343,8 +343,8 @@ def draw_part_b_sheet(part_b_dir: str, verdicts_json: str, out_png: str) -> None
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Generate limits_map.png and part_b_sheet.png")
-    ap.add_argument("--in", dest="jsonl", default=r"B:\rendom-lane-results\limits\results.jsonl")
-    ap.add_argument("--out", default=r"B:\rendom-lane-results\limits")
+    ap.add_argument("--in", dest="jsonl", default="out/limits/results.jsonl")
+    ap.add_argument("--out", default="out/limits")
     ap.add_argument("--title-suffix", default="")
     ap.add_argument("--part-b-verdicts", help="Path to part_b_verdicts.json to also draw part_b_sheet.png")
     args = ap.parse_args()

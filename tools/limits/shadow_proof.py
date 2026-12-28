@@ -20,8 +20,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 from . import assets, runner
 
-WORK_DIR = Path("B:/rendom-lane-results/limits/shadow_work")
-CARD_PY = "C:/Developer/art-engine-refs/card.py"
+DEFAULT_WORK_DIR = Path("out/limits/shadow_work")
+CARD_PY = os.environ.get("RENDOM_CARD_PY", "")
 
 
 def _font(size: int = 18) -> ImageFont.ImageFont:
@@ -62,7 +62,7 @@ def _run_frame(
         "--out",
         out_png,
     ]
-    if use_card:
+    if use_card and CARD_PY:
         cmd = ["py", CARD_PY, "use", "--"] + cmd
     env = os.environ.copy()
     if env_extra:
@@ -300,13 +300,14 @@ def run_abba_timings(
     old_exe: str,
     new_exe: str,
     scenes: list[tuple[str, str, str]],
+    work_dir: Path = DEFAULT_WORK_DIR,
     turns: int = 6,
     out_json: Path | None = None,
 ) -> dict[str, Any]:
-    """Measure old vs new in alternating ABBA order via `rendom speed` alone on the card."""
-    # Pattern: A, B, B, A repeated
+    """Measure old vs new in alternating ABBA order via `rendom render fast`."""
     results: dict[str, Any] = {}
-    for label, sc_path, shot_args in scenes:
+    tmp_vid = str(work_dir / "_abba_tmp.mp4")
+    for label, sc_path, rng in scenes:
         old_gpu: list[float] = []
         new_gpu: list[float] = []
         old_wall: list[float] = []
@@ -314,21 +315,36 @@ def run_abba_timings(
         order = [("old" if (i % 4 in (0, 3)) else "new") for i in range(turns * 2)]
         for idx, which in enumerate(order):
             exe = old_exe if which == "old" else new_exe
-            cmd = [exe, "speed", "--scene", sc_path, "--quality", "fast"] + shot_args.split()
+            if os.path.exists(tmp_vid):
+                os.remove(tmp_vid)
+            cmd = [
+                exe, "render", "fast",
+                "--scene", sc_path,
+                "--range", rng,
+                "--video", tmp_vid,
+                "--memory", "off",
+            ]
             p = subprocess.run(cmd, capture_output=True, text=True)
+            if os.path.exists(tmp_vid):
+                try:
+                    os.remove(tmp_vid)
+                except OSError:
+                    pass
             if p.returncode != 0:
-                raise RuntimeError(f"speed failed on {label} ({which}): {p.stderr[-300:]}\n{p.stdout[-300:]}")
+                raise RuntimeError(f"render failed on {label} ({which}): {p.stderr[-300:]}\n{p.stdout[-300:]}")
             env = runner.parse_json_tail(p.stdout)
             data = env.get("data", {})
-            gpu = float(data.get("steady_gpu_ms_per_frame") or data.get("gpu_ms_per_frame") or 0.0)
-            wall = float(data.get("steady_loop_ms_per_frame") or data.get("loop_ms_per_frame") or 0.0)
+            pipe = data.get("pipeline", {})
+            n = max(1, int(data.get("frame_count", 1)))
+            gpu = float(pipe.get("steady_gpu_ms_per_frame") or (float(data.get("gpu_ms", 0.0)) / n))
+            wall = float(pipe.get("steady_wall_ms_per_frame") or (float(data.get("loop_wall_ms", 0.0)) / n))
             if which == "old":
                 old_gpu.append(gpu)
                 old_wall.append(wall)
             else:
                 new_gpu.append(gpu)
                 new_wall.append(wall)
-            print(f"  [{label}] turn {idx+1:2d}/{len(order)} {which:3s}: gpu={gpu:.3f} ms, wall={wall:.3f} ms")
+            print(f"  [{label}] turn {idx+1:2d}/{len(order)} {which:3s}: gpu={gpu:.3f} ms, wall={wall:.3f} ms", flush=True)
         results[label] = {
             "turns_each": len(old_gpu),
             "old_gpu_med": round(statistics.median(old_gpu), 3),
@@ -348,76 +364,45 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--old-exe", required=True)
     ap.add_argument("--new-exe", required=True)
-    ap.add_argument("--mode", choices=["visuals", "world", "abba"], required=True)
+    ap.add_argument("--out", default=str(DEFAULT_WORK_DIR))
+    ap.add_argument("--mode", choices=["world", "abba", "compare"], required=True)
+    ap.add_argument("--scene", action="append", default=[], help="name=scene.json@range for abba mode")
     ap.add_argument("--turns", type=int, default=6)
     args = ap.parse_args()
 
-    WORK_DIR.mkdir(parents=True, exist_ok=True)
-    if args.mode == "visuals":
-        after = WORK_DIR / "after"
-        before = WORK_DIR / "before"
-        after.mkdir(parents=True, exist_ok=True)
-        jobs = [
-            ("dunes_lod", str(WORK_DIR / "dunes" / "clay.scene.json"), "fast", "0f", "light", None),
-            ("dunes_nolod", str(WORK_DIR / "dunes" / "clay.scene.json"), "fast", "0f", "light", {"RENDOM_FAST_LOD": "0"}),
-            ("rock1_final", "B:/rendom-lane-results/model/way/edge/05_rock/sheet_work/near_1.scene.json", "final", "0f", "film", None),
-            ("rock1_fast", "B:/rendom-lane-results/model/way/edge/05_rock/sheet_work/near_1.scene.json", "fast", "0f", "film", None),
-            ("rock2_final", "B:/rendom-lane-results/model/way/edge/05_rock/sheet_work/near_2.scene.json", "final", "0f", "film", None),
-            ("rock2_fast", "B:/rendom-lane-results/model/way/edge/05_rock/sheet_work/near_2.scene.json", "fast", "0f", "film", None),
-            ("head1_final", "B:/rendom-lane-results/model/way/edge/08_head/sheet_work/near_1.scene.json", "final", "0f", "film", None),
-            ("head1_fast", "B:/rendom-lane-results/model/way/edge/08_head/sheet_work/near_1.scene.json", "fast", "0f", "film", None),
-            ("one4_fast", "B:/rendom-lane-results/fast-bounce/scenes/scene4k/one4.baked.noplate.scene.json", "fast", "366f", "film", None),
-        ]
-        metrics = {}
-        for name, sc, qual, at, view, env_x in jobs:
-            out_png = str(after / f"{name}.png")
-            _run_frame(args.new_exe, sc, out_png, quality=qual, at=at, view=view, env_extra=env_x)
-            b_png = str(before / f"{name}.png")
-            if os.path.exists(b_png):
-                metrics[name] = _diff_metrics(b_png, out_png)
-                print(f"[diff] {name:12s}: {metrics[name]}")
-        (WORK_DIR / "visual_diffs.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
-
+    work_dir = Path(args.out)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    if args.mode == "world":
+        run_world_size_ladder(args.old_exe, args.new_exe, work_dir)
+    elif args.mode == "abba":
+        scenes = []
+        for spec in args.scene:
+            name, rest = spec.split("=", 1)
+            sc_path, rng = rest.rsplit("@", 1)
+            scenes.append((name, sc_path, rng))
+        if not scenes:
+            w20k = generate_world_size_scene(work_dir / "world_scenes", 20000.0)
+            scenes = [("world_20km_fast", str(w20k), "0f..8f")]
+        res = run_abba_timings(
+            args.old_exe,
+            args.new_exe,
+            scenes,
+            work_dir=work_dir,
+            turns=args.turns,
+            out_json=work_dir / "abba_timings.json",
+        )
+        print(json.dumps(res, indent=2))
+    elif args.mode == "compare":
+        w40k = generate_world_size_scene(work_dir / "world_scenes", 40000.0)
+        before_png = str(work_dir / "world_40km_before.png")
+        after_png = str(work_dir / "world_40km_after.png")
+        _run_frame(args.old_exe, str(w40k), before_png, quality="fast", view="light")
+        _run_frame(args.new_exe, str(w40k), after_png, quality="fast", view="light")
         make_side_by_side(
-            [
-                ("Dunes 8 km (LOD ON, fast light)", str(before / "dunes_lod.png"), str(after / "dunes_lod.png"), (0.04, 0.30, 0.96, 0.96)),
-                ("Dunes 8 km (LOD OFF, fast light)", str(before / "dunes_nolod.png"), str(after / "dunes_nolod.png"), (0.04, 0.30, 0.96, 0.96)),
-            ],
-            str(WORK_DIR / "compare_dunes.png"),
+            [("40 km wavy terrain (fast light)", before_png, after_png, None)],
+            str(work_dir / "compare_world_40km.png"),
             tile_w=860,
         )
-        make_side_by_side(
-            [
-                ("Rock #1 (final)", str(before / "rock1_final.png"), str(after / "rock1_final.png"), (0.12, 0.12, 0.92, 0.92)),
-                ("Rock #1 (fast)", str(before / "rock1_fast.png"), str(after / "rock1_fast.png"), (0.12, 0.12, 0.92, 0.92)),
-                ("Rock #2 (final)", str(before / "rock2_final.png"), str(after / "rock2_final.png"), (0.10, 0.10, 0.94, 0.94)),
-                ("Rock #2 (fast)", str(before / "rock2_fast.png"), str(after / "rock2_fast.png"), (0.10, 0.10, 0.94, 0.94)),
-            ],
-            str(WORK_DIR / "compare_rocks.png"),
-            tile_w=640,
-        )
-        make_side_by_side(
-            [
-                ("Head #1 (final)", str(before / "head1_final.png"), str(after / "head1_final.png"), (0.24, 0.10, 0.78, 0.86)),
-                ("Head #1 (fast)", str(before / "head1_fast.png"), str(after / "head1_fast.png"), (0.24, 0.10, 0.78, 0.86)),
-                ("one4 f366 (4K fast)", str(before / "one4_fast.png"), str(after / "one4_fast.png"), None),
-            ],
-            str(WORK_DIR / "compare_head_one4.png"),
-            tile_w=720,
-        )
-        print("Wrote compare_dunes.png, compare_rocks.png, compare_head_one4.png")
-
-    elif args.mode == "world":
-        run_world_size_ladder(args.old_exe, args.new_exe, WORK_DIR)
-
-    elif args.mode == "abba":
-        # Must be invoked under card.py alone!
-        scenes = [
-            ("one4_4k_fast", "B:/rendom-lane-results/fast-bounce/scenes/scene4k/one4.baked.noplate.scene.json", "--from 360f --frames 8"),
-            ("copies_100k_fast", "B:/rendom-lane-results/limits/scenes/copies/100000/scene.json", "--from 0f --frames 12"),
-        ]
-        res = run_abba_timings(args.old_exe, args.new_exe, scenes, turns=args.turns, out_json=WORK_DIR / "abba_timings.json")
-        print(json.dumps(res, indent=2))
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ Tests the 5 cases where a film maker asks whether a live function still pays:
 
 Measured in fast and look (plus final) at 1080p and 4K, reporting steady GPU ms, wall ms,
 startup ms, peak VRAM delta, bake time, and disk footprint. Writes JSONL to
-B:/rendom-lane-results/limits/sdf_vs_baked.jsonl (and appends to results.jsonl).
+out/limits/sdf_vs_baked.jsonl (and appends to results.jsonl).
 """
 
 from __future__ import annotations
@@ -305,7 +305,8 @@ def main() -> None:
                 info = prepare_pair(c, v, "1080p", args.out, args.exe)
                 for q in ("fast", "look"):
                     png = os.path.join(pairs_dir, f"{c}__{v}__{q}.png")
-                    cmd = ["py", runner.CARD_PY, "use", "--", args.exe, "frame", "--scene", info["scene"], "--at", "0f", "--quality", q, "--out", png]
+                    base_cmd = [args.exe, "frame", "--scene", info["scene"], "--at", "0f", "--quality", q, "--out", png]
+                    cmd = (["py", runner.CARD_PY, "use", "--"] + base_cmd) if runner.CARD_PY else base_cmd
                     p = subprocess.run(cmd, capture_output=True, text=True)
                     if p.returncode != 0:
                         raise RuntimeError(f"pair render failed {c}/{v}/{q}: {p.stderr[-300:]}")
@@ -355,11 +356,11 @@ def main() -> None:
             print("All sdf_vs_baked scenes prepared.", flush=True)
             return
         for c, _ in selected:
-            cmd = [
-                "py", runner.CARD_PY, "alone", "--wait", runner.CARD_WAIT_S, "--",
+            base_cmd = [
                 sys.executable, "-m", "tools.limits.sdf_vs_baked",
                 "--direct", "--cases", c, "--exe", args.exe, "--out", args.out, "--run-id", args.run_id,
             ] + (["--only-live"] if args.only_live else [])
+            cmd = (["py", runner.CARD_PY, "alone", "--wait", runner.CARD_WAIT_S, "--"] + base_cmd) if runner.CARD_PY else base_cmd
             print(f"\n>>> card.py alone sdf_vs_baked case={c}", flush=True)
             subprocess.run(cmd, cwd=runner.REPO_ROOT, check=False)
         return

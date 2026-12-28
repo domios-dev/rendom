@@ -25,7 +25,7 @@ from typing import Any
 from . import runner, scenes
 
 REPO_ROOT = runner.REPO_ROOT
-DEFAULT_BLENDER = os.environ.get("RENDOM_BLENDER", r"C:\Developer\Tools\blender-4.5.9-windows-x64\blender.exe")
+DEFAULT_BLENDER = os.environ.get("RENDOM_BLENDER", "blender")
 EXPORT_PY = os.path.join(REPO_ROOT, "tools", "compare", "export_scene.py")
 BUILD_BLENDER_PY = os.path.join(REPO_ROOT, "tools", "compare", "build_blender.py")
 
@@ -212,12 +212,12 @@ def main() -> None:
 
     if not args.direct:
         for item in prepared:
-            cmd = [
-                "py", runner.CARD_PY, "alone", "--wait", runner.CARD_WAIT_S, "--",
+            base_cmd = [
                 sys.executable, "-m", "tools.limits.blender_race",
                 "--direct", "--cases", item["case_id"],
                 "--exe", args.exe, "--blender", args.blender, "--out", args.out,
             ]
+            cmd = (["py", runner.CARD_PY, "alone", "--wait", runner.CARD_WAIT_S, "--"] + base_cmd) if runner.CARD_PY else base_cmd
             print(f"\n>>> card.py alone Part D case: {item['case_id']}", flush=True)
             subprocess.run(cmd, cwd=REPO_ROOT, check=False)
         return
