@@ -1,7 +1,7 @@
 use crate::commands::draw::open_gpu;
 use crate::commands::model_formula::open_distance_field;
 use crate::commands::words::Words;
-use rendom_core::math::Vec3;
+use rendom_core::math::{Vec3, cross, dot, normalize, sub};
 use rendom_core::{Error, Failure, FilmTime, FrameRate, Strikes, Tick};
 use rendom_gpu::Device;
 use rendom_mesh::{Bytes, Mesh};
@@ -228,6 +228,38 @@ pub(super) fn turning_light_dir(step: u32) -> Vec3 {
     let horiz = (1.0 - elev * elev).sqrt();
     let (sin, cos) = angle.sin_cos();
     [horiz * cos, horiz * sin, elev]
+}
+
+/// Project a 3D mesh-space point into the square `Studio::render_grazing` image.
+pub(super) fn project_studio_point(mesh: &Mesh, point: Vec3, size: u32) -> Option<[f32; 2]> {
+    let own = mesh.size().map(|v| v.max(1e-4));
+    let mid = mesh.middle();
+    let world = [
+        point[0] - mid[0],
+        point[1] - mid[1],
+        point[2] - mid[2] + 0.5 * own[2],
+    ];
+    let scale = own[2].max(own[0].max(own[1]) * 1.15) / 1.9878;
+    let target_z = 0.51 * own[2];
+    let cam = [
+        1.8287672 * scale,
+        -4.2538716 * scale,
+        target_z + 1.033651 * scale,
+    ];
+    let target = [0.0, 0.0, target_z];
+    let fwd = normalize(sub(target, cam));
+    let right = normalize(cross(fwd, [0.0, 0.0, 1.0]));
+    let up = cross(right, fwd);
+    let rel = sub(world, cam);
+    let z = dot(rel, fwd);
+    if z <= 1e-4 {
+        return None;
+    }
+    let tan_half = (17.0_f32).to_radians().tan();
+    let nx = dot(rel, right) / (z * tan_half);
+    let ny = dot(rel, up) / (z * tan_half);
+    let s = size as f32;
+    Some([(0.5 + 0.5 * nx) * s, (0.5 - 0.5 * ny) * s])
 }
 
 /// True when the caller explicitly asked for CPU-only shading (for headless unit tests).

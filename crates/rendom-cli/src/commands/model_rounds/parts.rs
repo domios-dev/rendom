@@ -388,7 +388,11 @@ pub(super) fn try_parts(words: &Words, spec_path: &Path, studio: &mut Studio) ->
                     "accepted": cand.preview.verdict.accepted,
                     "summary": cand.preview.verdict.summary(),
                     "reasons": cand.preview.verdict.reasons,
+                    "cures": cand.preview.verdict.cures,
                 });
+                if !cand.preview.face_fights.is_empty() {
+                    row["face_fights"] = json!(cand.preview.face_fights);
+                }
             }
             Err(err) => row["error"] = json!(err),
         }
@@ -457,10 +461,22 @@ pub(super) fn try_parts(words: &Words, spec_path: &Path, studio: &mut Studio) ->
             "rendom model edit {} --do \"all bevel 6mm\"",
             quoted(&shown(&folder.join(format!("{col}.parts.json"))))
         )],
-        None => vec![format!(
-            "rendom model edit {} --do \"all bevel 4mm\"",
-            quoted(&shown(&canonical_spec))
-        )],
+        None => {
+            let mut lines = Vec::new();
+            if let Some(cure) = columns.iter().find_map(|c| {
+                c.result
+                    .as_ref()
+                    .ok()
+                    .and_then(|cand| cand.preview.verdict.cures.first().cloned())
+            }) {
+                lines.push(format!("Cure: {cure}"));
+            }
+            lines.push(format!(
+                "rendom model edit {} --do \"all bevel 4mm\"",
+                quoted(&shown(&canonical_spec))
+            ));
+            lines
+        }
     };
     let data = json!({
         "picture": shown(&folder.join("sheet.png")),
@@ -808,6 +824,14 @@ pub(super) fn edit_parts(words: &Words, input_path: &Path, studio: &mut Studio) 
                             *radius_m = 0.25 * (s[0] + s[1]);
                             *height_m = s[2];
                         }
+                        Primitive::Frame {
+                            outer_m,
+                            thickness_m,
+                            ..
+                        } => {
+                            *outer_m = [s[0], s[2]];
+                            *thickness_m = s[1];
+                        }
                         _ => {}
                     }
                 }
@@ -1053,7 +1077,8 @@ pub(super) fn edit_parts(words: &Words, input_path: &Path, studio: &mut Studio) 
 
     let before_m = columns[0].result.as_ref().unwrap().preview.metrics;
     let after_m = columns[1].result.as_ref().unwrap().preview.metrics;
-    let verdict = &columns[1].result.as_ref().unwrap().preview.verdict;
+    let after_preview_ref = &columns[1].result.as_ref().unwrap().preview;
+    let verdict = &after_preview_ref.verdict;
     let status = format!(
         "Round {next_round} · {} tris ({:+}) · {} stars · {:.2} mm · {}",
         after_m.triangles,
@@ -1073,10 +1098,12 @@ pub(super) fn edit_parts(words: &Words, input_path: &Path, studio: &mut Studio) 
         "ops": op_labels,
         "before": before_m,
         "after": after_m,
+        "face_fights": after_preview_ref.face_fights,
         "verdict": {
             "accepted": verdict.accepted,
             "summary": verdict.summary(),
             "reasons": verdict.reasons,
+            "cures": verdict.cures,
         },
         "stop": status,
     });
@@ -1086,6 +1113,18 @@ pub(super) fn edit_parts(words: &Words, input_path: &Path, studio: &mut Studio) 
             quoted(&shown(&reference.source)),
             quoted(&shown(&target_folder.join("current.glb")))
         )]
+    } else if !verdict.cures.is_empty() {
+        let mut lines: Vec<String> = verdict
+            .cures
+            .iter()
+            .take(3)
+            .map(|c| format!("Cure: {c}"))
+            .collect();
+        lines.push(format!(
+            "rendom model edit {} --do \"PART move DX,DY,DZ\"",
+            quoted(&shown(&target_folder))
+        ));
+        lines
     } else {
         vec![verdict.next.clone().unwrap_or_else(|| {
             format!(
