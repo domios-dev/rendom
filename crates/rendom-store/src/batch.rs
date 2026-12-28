@@ -15,6 +15,25 @@ struct Token {
     quoted: bool,
 }
 
+/// Decode the named scene commands in a play edits sidecar.
+pub fn sidecar_commands(text: &str) -> Result<Option<Vec<String>>, StoreError> {
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return Ok(None);
+    };
+    if value.get("schema").and_then(Value::as_str) != Some("rendom.edits/1") {
+        return Ok(None);
+    }
+    let commands = value.get("commands").and_then(Value::as_array).ok_or_else(|| {
+        StoreError::apply_syntax(1, "edits need a commands array", "Use one scene command per string.")
+    })?;
+    commands.iter().enumerate().map(|(index, command)| {
+        command.as_str().filter(|line| !line.contains(['\n', '\r'])).map(str::to_owned)
+            .ok_or_else(|| StoreError::apply_syntax(
+                index + 1, "not a single command string", "Use one scene command per string."
+            ))
+    }).collect::<Result<Vec<_>, _>>().map(Some)
+}
+
 /// Parse an `apply` batch file (one command per line, in the words of the scene commands).
 ///
 /// Blank lines and `#` comments are skipped. Every syntax error reports its exact 1-based line number.

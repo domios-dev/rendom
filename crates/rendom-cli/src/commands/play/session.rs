@@ -173,6 +173,8 @@ pub(super) fn tell_position(
     note: Option<&Note>,
     input: &Input,
     cache: &Prefetch,
+    chosen: Option<&str>,
+    history: &History,
 ) -> Value {
     let frame = displayed.picture.job.frame;
     let lens = displayed
@@ -194,6 +196,7 @@ pub(super) fn tell_position(
         "range": clock.full_range(), "loop": clock.has_loop().then(|| clock.range()),
         "scale": if input.pixels() { "1:1" } else { "fit" }, "fullscreen": input.fullscreen(),
         "marked": mark, "note": note.map(|note| &note.text),
+        "chosen": chosen, "tool": input.gizmo_mode().label().to_ascii_lowercase(), "edits": {"dirty": history.dirty(), "not_applied": scene.missing_edits},
         "camera": lens.map(|lens| camera::describe(lens, displayed.picture.job.camera.is_some())),
     })
 }

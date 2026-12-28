@@ -3,7 +3,9 @@
 mod background;
 mod camera;
 mod control;
+mod edit;
 mod frame_store;
+mod gizmo;
 mod icons;
 mod panels;
 mod player;
@@ -147,7 +149,7 @@ pub const COMMANDS: &[Command] = &[Command {
     example: Example {
         command: "rendom play --shot main --samples 2 --seconds 0.5",
         needs_gpu: true,
-        expect: "Opens a window, plays the shot in film time with no files written, and prints JSON with shown, dropped, film_fps, shown_fps, and wall_ms.",
+        expect: "Opens a window, plays the shot in film time and prints JSON with shown, dropped, film_fps, shown_fps, and wall_ms.",
     },
     errors: &[
         ErrorDoc {
@@ -820,6 +822,9 @@ struct Selection {
     size: Option<[u32; 2]>,
     paused: bool,
     view: rendom_render::View,
+    edits: edit::Commands,
+    required_edit: Option<String>,
+    pose_preview: bool,
 }
 
 struct LiveScene {
@@ -829,24 +834,47 @@ struct LiveScene {
     quality: Quality,
     quality_name: String,
     has_distance: bool,
+    missing_edits: Vec<String>,
 }
 
 fn load_live(asked: &Asked, selection: &Selection) -> Result<LiveScene, Error> {
     let usage = COMMANDS[0].usage;
     let read_time = || load_time(Some(&asked.scene), asked.time.as_deref(), usage);
     let mut time = None;
-    let loaded = load::scene(&asked.scene, || {
+    let strikes = || {
         let loaded = read_time()?;
         let strikes = loaded.time.strikes.clone();
         time = Some(loaded);
         Ok(strikes)
-    })?;
+    };
+    let (loaded, missing_edits) = if selection.edits.is_empty() {
+        (load::scene(&asked.scene, strikes)?, Vec::new())
+    } else {
+        let (source, missing) = edit::overlay(&asked.scene, &selection.edits)?;
+        if let Some(name) = &selection.required_edit {
+            if missing.contains(name) {
+                return Err(edit::refused(format!(
+                    "{name} has no editable authored pose"
+                )));
+            }
+        }
+        (
+            load::scene_from_value(&source, &asked.scene, strikes)?,
+            missing,
+        )
+    };
     let time = time.map_or_else(read_time, Ok)?;
     let scene = &loaded.scene;
     let has_distance =
         scene.film.distance.is_some() && scene.objects.iter().any(|object| object.is_film_field());
     let playing_final = selection.quality == Quality::FILM && !selection.paused;
-    let requested = if playing_final {
+    let requested = if selection.pose_preview {
+        if has_distance {
+            Quality::DEFAULT
+        } else {
+            Quality::FAST
+        }
+    } else if playing_final {
         Quality::FAST
     } else {
         &selection.quality
@@ -857,7 +885,9 @@ fn load_live(asked: &Asked, selection: &Selection) -> Result<LiveScene, Error> {
     } else {
         requested
     };
-    let samples = if asked.samples_explicit {
+    let samples = if selection.pose_preview {
+        Some(1)
+    } else if asked.samples_explicit {
         Some(asked.samples)
     } else if fallback {
         Some(1)
@@ -873,6 +903,9 @@ fn load_live(asked: &Asked, selection: &Selection) -> Result<LiveScene, Error> {
     {
         quality.size = size;
     }
+    if selection.pose_preview {
+        quality.size = quality.size.map(|side| side.div_ceil(2));
+    }
     if let Some(err) = Error::all(loaded.scene.check_time(&time.time))
         .or_else(|| Error::all(quality.check(&loaded.scene)))
     {
@@ -886,6 +919,7 @@ fn load_live(asked: &Asked, selection: &Selection) -> Result<LiveScene, Error> {
         quality,
         quality_name: quality_name.to_owned(),
         has_distance,
+        missing_edits,
     })
 }
 

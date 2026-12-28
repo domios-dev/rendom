@@ -139,7 +139,7 @@ void main(uint3 id : SV_DispatchThreadID)
 #if FAMILY == 0
     Plain p = plains[n.slot];
     s.surface = { p.colour * h.colour, p.roughness, h.normal, p.metal, p.glow, p.mirror, p.chalk };
-    s.is_lamp = 0;
+    s.is_lamp = p.rim_receiver >= 0.5 ? RIM_MARKED : 0u;
 #elif FAMILY == 1
     Inside o = own_of(h);
     // the bevel of a shape is edge from side to side; a box has none in its faces

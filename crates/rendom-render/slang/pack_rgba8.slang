@@ -31,7 +31,11 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 whole = low + select(scaled - low >= 0.5, 1.0, 0.0);
     out_image[id.xy] = float4(whole / 65535.0, 1.0);
 #elif TO_IMAGE
-    out_image[id.xy] = float4(c, 1.0);
+    float3 scaled = c * 255.0;
+    float3 low = floor(scaled);
+    // Match to_srgb_rgb8's half-up rounding so play matches rendom frame bit for bit.
+    float3 whole = low + select(scaled - low >= 0.5, 1.0, 0.0);
+    out_image[id.xy] = float4(whole / 255.0, 1.0);
 #else
     uint3 q = uint3(round(c * 255.0));
     out_u8[at] = q.x | (q.y << 8) | (q.z << 16) | (255u << 24);

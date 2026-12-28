@@ -2,6 +2,7 @@
 // deterministic active lamps + filtered indirect light + sky + drifting air.fog.
 #include "fog.slang"
 #include "edges.slang"
+#include "screen_rim.slang"
 #if MESHES
 StructuredBuffer<uint> face_normals;
 #if SKINS
@@ -68,6 +69,9 @@ ColdColumn cold_for(uint2 pixel, float depth)
 static const float HALO_SIZES = 4.0;
 
 StructuredBuffer<Hit> hits;
+#if EDGE_PASS
+StructuredBuffer<Hit> primary_hits;
+#endif
 StructuredBuffer<Ray> rays;
 StructuredBuffer<Shown> shown;
 StructuredBuffer<LookStage> stage;
@@ -310,7 +314,8 @@ float3 fogShows(LookStage s, float3 p, float3 way, float body)
 {
     float3 c = s.fog.colour + (sky_glow(s.sky, way) + moon_glow(s.moon, way)) * s.fog.glow;
     c += far_light(s.key, p) * (0.25 * body * s.fog.key * fog_phase(s.fog, dot(way, way_of(s.key))));
-    c += far_light(s.rim, p) * (0.25 * body * s.fog.key * fog_phase(s.fog, dot(way, way_of(s.rim))));
+    if (!(s.rim.screen_width > 0.0 && s.rim.screen_marked >= 0.5))
+        c += far_light(s.rim, p) * (0.25 * body * s.fog.key * fog_phase(s.fog, dot(way, way_of(s.rim))));
     return c;
 }
 
@@ -343,7 +348,8 @@ float3 reflectedLayerFog(LookStage st, Hit h, Skin k, float3 view)
 
 float3 fogShines(LookStage s, float3 p, float3 way, float body)
 {
-    return moon_glow(s.moon, way) * s.fog.glow + fog_far(s.fog, s.key, p, way, body) + fog_far(s.fog, s.rim, p, way, body);
+    float3 rim = (s.rim.screen_width > 0.0 && s.rim.screen_marked >= 0.5) ? float3(0.0) : fog_far(s.fog, s.rim, p, way, body);
+    return moon_glow(s.moon, way) * s.fog.glow + fog_far(s.fog, s.key, p, way, body) + rim;
 }
 
 float fogHalo(Brief l, Fog f, float3 from, float3 way, float limit)
@@ -660,6 +666,14 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 view = -ray.way;
     float dim_scale = 1.0 - float(s.is_lamp >> DIM_AT) / 255.0;
     float3 sum = k.glow;
+    if (st.rim.screen_width > 0.0 && st.rim.strength > 0.0)
+    {
+#if EDGE_PASS
+        sum += screenRim(st.rim, h, pixel, primary_hits, s.is_lamp);
+#else
+        sum += screenRim(st.rim, h, pixel, hits, s.is_lamp);
+#endif
+    }
     float arrives = 0.0;
 #if SURFACE_BOUNCE
     float key_facing = 0.0;
@@ -667,6 +681,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
     bool has_albedo = any(k.colour > 1e-5) || any(k.mirror > 1e-5);
     Far far_lights[2] = { st.key, st.rim };
+    if (st.rim.screen_width > 0.0 && st.rim.screen_marked >= 0.5) far_lights[1].strength = 0.0;
     uint packed_face = 0u;
 #if MESHES
     packed_face = face_normals[at];
