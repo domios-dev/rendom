@@ -321,7 +321,7 @@ float3 bounceSky(LookStage st, float3 direction)
         + st.sky.fill * lerp(1.0, 0.5 + 0.5 * direction.z, st.sky.fill_up);
 }
 
-float3 bounceReturn(LookStage st, Hit h, float3 from, float3 way, WaterReflectionHit hit)
+float3 bounceReturn(LookStage st, Hit h, float3 from, float3 way, WaterReflectionHit hit, uint sky_slot)
 {
     uint object = bounceObject(refl_named, hit.object);
     uint4 sampled = object < frame.objects ? bounce_tints[2u * object] : uint4(0u);
@@ -334,7 +334,7 @@ float3 bounceReturn(LookStage st, Hit h, float3 from, float3 way, WaterReflectio
             sampled = bounce_tints[2u * object];
         }
     }
-    float3 returned = st.sky.fill * 0.25;
+    float3 returned = float3(0.0);
     if (object < frame.objects)
     {
         float3 place = from + way * hit.distance;
@@ -347,9 +347,9 @@ float3 bounceReturn(LookStage st, Hit h, float3 from, float3 way, WaterReflectio
         }
         else if (sampled.w != 0u)
         {
-            float scale = rcp(BOUNCE_TINT_SCALE * float(sampled.w));
-            colour = float3(sampled.xyz) * scale;
-            glow = float3(bounce_tints[2u * object + 1u].xyz) * scale;
+            float count_rcp = rcp(float(sampled.w));
+            colour = float3(sampled.xyz) * (count_rcp / BOUNCE_TINT_SCALE);
+            glow = float3(bounce_tints[2u * object + 1u].xyz) * (count_rcp / BOUNCE_GLOW_SCALE);
             have_colour = true;
         }
         else
@@ -369,6 +369,13 @@ float3 bounceReturn(LookStage st, Hit h, float3 from, float3 way, WaterReflectio
                 colour = hit.colour * 0.5 * (stone.colour_dark + stone.colour_light);
                 have_colour = true;
             }
+            else if (n.family == PANE)
+            {
+                Pane p = refl_pane[n.slot];
+                colour = hit.colour * 0.01;
+                glow = hit.colour * glowing(p.warmth) * pane_light(hit.seed, p);
+                have_colour = true;
+            }
             else if (n.family == 1001u)
             {
                 colour = hit.colour * refl_mesh_look[n.slot].tint;
@@ -381,12 +388,32 @@ float3 bounceReturn(LookStage st, Hit h, float3 from, float3 way, WaterReflectio
             // lighting. Keep the fixture's reflected tint and its visible glow.
             if (any(sparams.shadow_carriers == hit.object)) glow = float3(0.0);
             float3 normal = dot(hit.normal, way) > 0.0 ? -hit.normal : hit.normal;
-            float3 light = bounceSky(st, normal);
+            float3 light = float3(0.0);
             float3 place_abs = abs(place);
             float gap = max(0.001 + 2e-6 * max(place_abs.x, max(place_abs.y, place_abs.z)),
                             0.1 * frame.pixel * (h.distance + hit.distance));
             float3 origin = place + gap * normal;
             bool lit_albedo = any(colour > 1e-5);
+            // Check sky visibility at the first bounce hit so closed rooms stay dark under a
+            // bright outdoor sky while open surfaces keep accurate second-bounce sky fill.
+            float3 sky_energy = st.sky.low + st.sky.high + st.sky.fill + st.moon.colour;
+            if (lit_albedo && any(sky_energy > 1e-5))
+            {
+                uint s_ring = sky_slot & 7u;
+                uint s_az = (sky_slot * 23u + 7u) & 63u;
+                float r2 = (float(s_ring) + 0.5) * (1.0 / 8.0);
+                float phi = TURN * (float(s_az) + 0.5) * (1.0 / 64.0);
+                float r = sqrt(r2);
+                float bk = rcp(max(1.0 + normal.z, 1e-5));
+                float3 bt = float3(1.0 - normal.x * normal.x * bk, -normal.x * normal.y * bk, -normal.x);
+                float3 bb = float3(-normal.x * normal.y * bk, 1.0 - normal.y * normal.y * bk, -normal.y);
+                if (normal.z < -0.99999) frame_of(normal, bt, bb);
+                float3 sky_way = (r * cos(phi)) * bt + (r * sin(phi)) * bb + sqrt(1.0 - r2) * normal;
+                if (traceShadow(origin, sky_way, 30.0) > 0.5)
+                {
+                    light += bounceSky(st, sky_way);
+                }
+            }
             if (lit_albedo && st.key.strength > 0.0)
             {
                 float3 key_way = way_of(st.key);

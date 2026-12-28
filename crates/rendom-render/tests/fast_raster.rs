@@ -1983,3 +1983,102 @@ fn mask_cutout_mesh_and_copies_cut_raster_and_shadows_and_stay_shaped_far() {
     );
     GPU.check().unwrap();
 }
+
+#[test]
+fn fast_bounce_closed_room_blocks_outdoor_sky_and_emissive_panel_lights_without_lamps() {
+    let folder = tempfile::tempdir().unwrap();
+    let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+    let quality = Quality {
+        size: [320, 180],
+        file: FileFormat::Png16Small,
+        ..Quality::named(Quality::FAST).unwrap()
+    };
+
+    // 1. Sealed dark room under bright outdoor sky + sun, no interior lamps: interior must stay dark.
+    let closed_room = json!({
+        "schema": "rendom.scene/1",
+        "name": "closed_room_sky",
+        "frame": [16, 9],
+        "seed": 3,
+        "looks": {
+            "wall": {"kind": "material.plain", "values": {"colour": [0.75, 0.75, 0.75], "roughness": 0.9}},
+            "sun": {"kind": "light.key", "values": {"direction": [0.2, 0.4, 0.85], "colour": [1.0, 0.95, 0.9], "strength": 4.0}},
+            "sky": {"kind": "light.sky", "values": {"low": [2.0, 2.5, 3.0], "high": [1.5, 2.0, 3.0], "fill": [0.6, 0.7, 0.8]}},
+            "finish": {"kind": "picture.finish", "values": {"bounces": 1, "bloom": 0.0, "grain": 0.0}}
+        },
+        "objects": [
+            {"name": "floor", "class": "stage", "at": [0, 0, -0.1], "size": [6.4, 6.4, 0.2], "look": "wall"},
+            {"name": "ceil",  "class": "stage", "at": [0, 0, 3.1],  "size": [6.4, 6.4, 0.2], "look": "wall"},
+            {"name": "back",  "class": "stage", "at": [0, 3.1, 1.5],"size": [6.4, 0.2, 3.4],"look": "wall"},
+            {"name": "left",  "class": "stage", "at": [-3.1, 0, 1.5],"size": [0.2, 6.4, 3.4],"look": "wall"},
+            {"name": "right", "class": "stage", "at": [3.1, 0, 1.5], "size": [0.2, 6.4, 3.4],"look": "wall"},
+            {"name": "front", "class": "stage", "at": [0, -3.1, 1.5],"size": [6.4, 0.2, 3.4],"look": "wall"}
+        ],
+        "shots": [{"name": "s1", "from": 0, "to": 1, "shutter": 0, "camera": [
+            {"at": 0, "pos": [0.0, -2.2, 1.4], "target": [0.0, 2.5, 1.4], "vfov": 50}
+        ]}]
+    });
+    let scene_closed = Scene::read("scene.json", &closed_room.to_string()).unwrap();
+    let film_closed = Film { scene: &scene_closed, time: &time, folder: folder.path() };
+    let mut r_closed = Renderer::new(&GPU, film_closed, &quality).unwrap();
+    let s_closed = r_closed.start(0).unwrap();
+    let d_closed = r_closed.finish(s_closed).unwrap();
+    let px_closed = d_closed.picture.pixels().as_f32().unwrap();
+    let mean_closed: f32 = px_closed.iter().copied().sum::<f32>() / px_closed.len() as f32;
+    assert!(
+        mean_closed < 0.005,
+        "closed room leaked outdoor sky into fast bounce: mean={mean_closed:.4}"
+    );
+
+    // 2. Sealed room with NO light.key/small/spot, only a glowing plain panel: opposite matte wall must be lit.
+    let emissive_room = json!({
+        "schema": "rendom.scene/1",
+        "name": "emissive_only_room",
+        "frame": [16, 9],
+        "seed": 5,
+        "looks": {
+            "wall": {"kind": "material.plain", "values": {"colour": [0.75, 0.74, 0.72], "roughness": 0.9}},
+            "panel": {"kind": "material.plain", "values": {"colour": [0.0, 0.0, 0.0], "glow": [12.0, 5.0, 1.5], "roughness": 0.9}},
+            "finish": {"kind": "picture.finish", "values": {"bounces": 1, "bloom": 0.0, "grain": 0.0}}
+        },
+        "objects": [
+            {"name": "floor", "class": "stage", "at": [0, 0, -0.1], "size": [6, 6, 0.2], "look": "wall"},
+            {"name": "ceil",  "class": "stage", "at": [0, 0, 3.1],  "size": [6, 6, 0.2], "look": "wall"},
+            {"name": "back",  "class": "stage", "at": [0, 3.1, 1.5],"size": [6, 0.2, 3.2],"look": "wall"},
+            {"name": "left",  "class": "stage", "at": [-3.1, 0, 1.5],"size": [0.2, 6, 3.2],"look": "wall"},
+            {"name": "right", "class": "stage", "at": [3.1, 0, 1.5], "size": [0.2, 6, 3.2],"look": "wall"},
+            {"name": "front", "class": "stage", "at": [0, -3.1, 1.5],"size": [6, 0.2, 3.2],"look": "wall"},
+            {"name": "light_panel", "class": "free", "at": [-2.92, 0.5, 1.6], "size": [0.1, 1.6, 1.2], "look": "panel"}
+        ],
+        "shots": [{"name": "s1", "from": 0, "to": 1, "shutter": 0, "camera": [
+            {"at": 0, "pos": [0.0, -2.5, 1.4], "target": [0.0, 2.5, 1.3], "vfov": 50}
+        ]}]
+    });
+    let scene_em = Scene::read("scene.json", &emissive_room.to_string()).unwrap();
+    let film_em = Film { scene: &scene_em, time: &time, folder: folder.path() };
+    let mut r_em = Renderer::new(&GPU, film_em, &quality).unwrap();
+    let s_em = r_em.start(0).unwrap();
+    let d_em = r_em.finish(s_em).unwrap();
+    assert!(
+        d_em.report.passes.iter().any(|p| p.name == "fast bounce tints"),
+        "emissive-only scene must enable fast surface bounce"
+    );
+    let px_em = d_em.picture.pixels().as_f32().unwrap();
+    // Sample centre of back wall (around x=160..220, y=70..110), far from the left glowing panel.
+    let (w, mut r_sum, mut b_sum, mut n) = (320usize, 0.0f32, 0.0f32, 0usize);
+    for y in 70..110 {
+        for x in 160..220 {
+            let i = 3 * (y * w + x);
+            r_sum += px_em[i];
+            b_sum += px_em[i + 2];
+            n += 1;
+        }
+    }
+    let back_r = r_sum / n as f32;
+    let back_b = b_sum / n as f32;
+    assert!(
+        back_r > 0.12 && back_r > back_b * 1.5,
+        "back matte wall must receive warm bounce from glowing panel: r={back_r:.4}, b={back_b:.4}"
+    );
+    GPU.check().unwrap();
+}
