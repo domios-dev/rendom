@@ -882,6 +882,90 @@ pub fn project_views_to_maps_with_details(
     let extent = mesh.size();
     let ao_radius = 0.08 * extent.into_iter().fold(0.0_f32, f32::max);
 
+    // Cross-view RGB exposure harmonization: match every view (especially high-res
+    // close-up detail views and side views) to the shared overlap mean RGB so
+    // transitions across forehead, cheeks, and neck have zero tone step.
+    let view_gains: Vec<[f32; 3]> = if prepared.len() >= 2 {
+        let mut self_sum = vec![[0.0_f64; 3]; prepared.len()];
+        let mut ref_sum = vec![[0.0_f64; 3]; prepared.len()];
+        let mut counts = vec![0usize; prepared.len()];
+        for texel in texels.iter().step_by(4) {
+            if texel.face == EMPTY {
+                continue;
+            }
+            let c = corners(mesh, texel.face);
+            let p = place(c, texel.weight);
+            let n = normal(c, texel.weight);
+            let mut hits: Vec<(usize, [f32; 3], bool)> = Vec::new();
+            for (vi, pv) in prepared.iter().enumerate() {
+                let facing = dot(n, pv.view.axes[2]);
+                if facing < 0.30 {
+                    continue;
+                }
+                let [fx, fy, z] = pv.view.project(p);
+                if pv.is_detail && z.abs() > 0.58 * pv.view.step * pv.view.size as f32 {
+                    continue;
+                }
+                let xi = fx.floor() as i32;
+                let yi = fy.floor() as i32;
+                if xi < 0 || yi < 0 || xi >= pv.view.size as i32 || yi >= pv.view.size as i32 {
+                    continue;
+                }
+                let at = (yi as u32 * pv.view.size + xi as u32) as usize;
+                if pv.depth[at].face == EMPTY
+                    || pv.depth[at].depth - z > pv.view.step * (0.9 / facing).min(2.2)
+                {
+                    continue;
+                }
+                if let Some(rgb) = sample_rgba_at(&pv.colour_rgba, pv.view.size as usize, fx, fy) {
+                    hits.push((vi, rgb, pv.is_detail));
+                }
+            }
+            if hits.len() < 2 {
+                continue;
+            }
+            // Prefer base (non-detail) views as the global brightness anchor when present.
+            let has_base = hits.iter().any(|h| !h.2);
+            let mut avg = [0.0_f64; 3];
+            let mut acnt = 0.0_f64;
+            for &(_, rgb, is_det) in &hits {
+                if !has_base || !is_det {
+                    for ch in 0..3 {
+                        avg[ch] += f64::from(rgb[ch]);
+                    }
+                    acnt += 1.0;
+                }
+            }
+            if acnt <= 0.0 {
+                continue;
+            }
+            for ch in 0..3 {
+                avg[ch] /= acnt;
+            }
+            for &(vi, rgb, _) in &hits {
+                for ch in 0..3 {
+                    self_sum[vi][ch] += f64::from(rgb[ch]);
+                    ref_sum[vi][ch] += avg[ch];
+                }
+                counts[vi] += 1;
+            }
+        }
+        (0..prepared.len())
+            .map(|vi| {
+                if counts[vi] < 32 {
+                    [1.0; 3]
+                } else {
+                    std::array::from_fn(|ch| {
+                        let ratio = (ref_sum[vi][ch] / self_sum[vi][ch].max(1e-6)) as f32;
+                        ratio.powf(0.90).clamp(0.76, 1.32)
+                    })
+                }
+            })
+            .collect()
+    } else {
+        vec![[1.0; 3]; prepared.len()]
+    };
+
     #[derive(Clone, Copy)]
     struct TexelSample {
         colour: [f32; 3],
@@ -918,12 +1002,23 @@ pub fn project_views_to_maps_with_details(
             }
             let mut contribs: Vec<Contrib> = Vec::with_capacity(prepared.len());
             let mut max_w = 0.0_f32;
-            for pv in &prepared {
+            for (vi, pv) in prepared.iter().enumerate() {
                 let facing = dot(n, pv.view.axes[2]);
                 if facing < 0.18 {
                     continue;
                 }
                 let [fx, fy, z] = pv.view.project(p);
+                let depth_w = if pv.is_detail {
+                    // Restrict close-up detail views to their 3D crop-box depth slab
+                    // so a front head view never projects onto the tail behind the head.
+                    let half_depth = 0.58 * pv.view.step * pv.view.size as f32;
+                    if z.abs() >= half_depth {
+                        continue;
+                    }
+                    ((half_depth - z.abs()) / (0.18 * half_depth)).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
                 let xi = fx.floor() as i32;
                 let yi = fy.floor() as i32;
                 if xi < 0 || yi < 0 || xi >= pv.view.size as i32 || yi >= pv.view.size as i32 {
@@ -935,20 +1030,22 @@ pub fn project_views_to_maps_with_details(
                 {
                     continue;
                 }
-                let Some(rgb) = sample_rgba_at(&pv.colour_rgba, pv.view.size as usize, fx, fy)
+                let Some(raw_rgb) = sample_rgba_at(&pv.colour_rgba, pv.view.size as usize, fx, fy)
                 else {
                     continue;
                 };
+                let gain = view_gains[vi];
+                let rgb = std::array::from_fn(|ch| (raw_rgb[ch] * gain[ch]).clamp(0.0, 1.0));
                 let ed = pv.edge_dist[at];
                 let edge_w = ((ed - 0.5) / 3.5).clamp(0.05, 1.0);
                 let border_w = if pv.is_detail {
                     let s = pv.view.size as f32;
                     let margin = fx.min(fy).min(s - fx).min(s - fy);
-                    (margin / (0.10 * s)).clamp(0.0, 1.0)
+                    (margin / (0.16 * s)).clamp(0.0, 1.0)
                 } else {
                     1.0
                 };
-                let w = facing.powi(6) * edge_w * border_w * pv.res_boost * pv.res_boost;
+                let w = facing.powi(5) * edge_w * border_w * depth_w * pv.res_boost * pv.res_boost;
                 if w <= 1e-6 {
                     continue;
                 }
@@ -983,7 +1080,7 @@ pub fn project_views_to_maps_with_details(
                 });
             }
 
-            // Dominant-view focus: keep views >= 22% of best view's weight with smooth quadratic ramp.
+            // Dominant-view focus: keep views >= 15% of best view's weight with smooth quadratic ramp.
             let mut rgb = [0.0_f32; 3];
             let mut delta_n = [0.0_f32; 3];
             let mut rough = 0.0_f32;
@@ -991,10 +1088,10 @@ pub fn project_views_to_maps_with_details(
             let mut w_total = 0.0_f32;
             for item in &contribs {
                 let rel = item.weight / max_w;
-                if rel < 0.22 {
+                if rel < 0.15 {
                     continue;
                 }
-                let f = ((rel - 0.22) / 0.78).powi(2);
+                let f = ((rel - 0.15) / 0.85).powi(2);
                 for ch in 0..3 {
                     rgb[ch] += f * item.rgb[ch];
                     delta_n[ch] += f * item.delta_n[ch];

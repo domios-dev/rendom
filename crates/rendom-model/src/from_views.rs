@@ -1734,8 +1734,8 @@ pub fn clean_heavy_refined(
         }
     }
     let clean_raw = mesh_from_pos_tris(pos, tris);
-    // One gentle volume-preserving Taubin pass smooths any micro-facets on thin ear tips / rims.
-    let clean = taubin_smooth(&clean_raw, 2, 0.30, -0.31);
+    // One gentle volume-preserving Taubin pass smooths micro-facets while keeping thin ear tips pointed.
+    let clean = taubin_smooth(&clean_raw, 1, 0.20, -0.21);
 
     let errs: Vec<f32> = clean
         .corners
