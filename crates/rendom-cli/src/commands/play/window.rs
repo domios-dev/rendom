@@ -5,7 +5,7 @@ use super::path::{CameraPath, KeyPart, ObjectPath, focal_mm, vfov_from_mm};
 use super::range::Range;
 use super::timeline::{
     Choice, DirtyBar, Inspector, InspectorAction, KeyInspector, KeyInspectorAction, KeyMenuAction,
-    Layout, Menu, MorePage, RowMetrics, Transport,
+    Layout, Menu, MorePage, RowMetrics, SupersededAction, SupersededBar, Transport,
 };
 use super::track::{BoxSelect, KeyTrack, KeyTrackData, StretchState, TrackHit, TrackTarget};
 use super::{PlayClock, ShotSpan};
@@ -139,6 +139,7 @@ pub(super) struct Change {
     pub select_key: Option<Option<usize>>,
     pub edit: Option<super::edit::Action>,
     pub object_edit: Option<ObjectEditRequest>,
+    pub superseded: Option<SupersededAction>,
     pub track_action: Option<TrackAction>,
     pub gizmo: Option<GizmoEvent>,
     pub lens_edit: Option<LensEvent>,
@@ -457,6 +458,7 @@ impl Input {
         key_track: Option<(&KeyTrack, &KeyTrackData)>,
         key_inspector: Option<KeyInspector>,
         dirty_bar: Option<DirtyBar>,
+        superseded_bar: Option<SupersededBar>,
         selected_key_vfov: Option<f32>,
         row_metrics: RowMetrics,
         time: &FilmTime,
@@ -478,6 +480,7 @@ impl Input {
             select_key: None,
             edit: None,
             object_edit: None,
+            superseded: None,
             track_action: None,
             gizmo: None,
             lens_edit: None,
@@ -1389,6 +1392,12 @@ impl Input {
                         self.inspector_expanded = false;
                         if let Some(action) = dirty_bar.and_then(|panel| panel.hit(x, y)) {
                             change.edit = Some(action);
+                        }
+                    }
+                    None if superseded_bar.is_some_and(|panel| panel.contains(x, y)) => {
+                        self.inspector_expanded = false;
+                        if let Some(action) = superseded_bar.and_then(|panel| panel.hit(x, y)) {
+                            change.superseded = Some(action);
                         }
                     }
                     None if self.inspector_expanded => {
