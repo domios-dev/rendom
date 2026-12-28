@@ -288,6 +288,12 @@ struct CutMesh
     uint first_uv;           // of its corners
     uint first_part;
     uint parts;
+    uint voxel_dot;          // byte offset into cut_dots of prefiltered 3D voxel density grid (0xffffffff if none)
+    uint3 voxel_dims;
+    float3 voxel_min;        // voxel grid bounds in normalized [-1, 1]^3 mesh_corners space
+    uint _pad0;
+    float3 voxel_max;
+    uint _pad1;
 };
 struct CutPart
 {
@@ -333,8 +339,12 @@ bool cutThere(Ray ray, uint row, uint triangle, float2 shares, float t)
     uint3 corners = mesh_triangles[m.first_triangle + triangle];
     float2 a = cut_uv[c.first_uv + corners.x], b = cut_uv[c.first_uv + corners.y] - a, d = cut_uv[c.first_uv + corners.z] - a;
     float2 at = a + shares.x * b + shares.y * d, size = float2(p.size);
-    float3 half_size = 0.5 * restOf(row).full_size, q = mesh_corners[m.first_corner + corners.x] * half_size;
-    float3 along = mesh_corners[m.first_corner + corners.y] * half_size - q, up = mesh_corners[m.first_corner + corners.z] * half_size - q;
+    float3 half_size = 0.5 * restOf(row).full_size;
+    float3 c0 = mesh_corners[m.first_corner + corners.x];
+    float3 c1 = mesh_corners[m.first_corner + corners.y];
+    float3 c2 = mesh_corners[m.first_corner + corners.z];
+    float3 q = c0 * half_size;
+    float3 along = c1 * half_size - q, up = c2 * half_size - q;
     // dots on the triangle for each square metre of it
     float dots = abs(b.x * d.y - b.y * d.x) * size.x * size.y / max(length(cross(along, up)), 1e-12);
     float pixel = params.pixel * (ray.travelled + t), level = 0.5 * log2(max(dots * pixel * pixel, 1e-12));
@@ -349,8 +359,24 @@ bool cutThere(Ray ray, uint row, uint triangle, float2 shares, float t)
     uint which = min(uint(ceil(level)), p.levels - 1), first = p.first_dot;
     for (uint i = 0; i < which; i++) { uint2 s = max(p.size >> i, 1u); first += s.x * s.y; }
     int2 less = int2(max(p.size >> which, 1u));
+    float cov = cutDot(p, first, less, int2(floor(at * float2(less))));
+    // When a foliage mesh carries prefiltered 3D voxels, cross-fade into voxel density BEFORE the card falls below ~16 dots across.
+    if (c.voxel_dot != 0xffffffffu)
+    {
+        float card_dots = float(min(p.size.x, p.size.y)) * exp2(-level);
+        if (card_dots < 18.0)
+        {
+            float3 p_norm = c0 * (1.0 - shares.x - shares.y) + c1 * shares.x + c2 * shares.y;
+            float3 u = saturate((p_norm - c.voxel_min) / max(c.voxel_max - c.voxel_min, float3(1e-5)));
+            uint3 cell = min(uint3(floor(u * float3(c.voxel_dims))), c.voxel_dims - 1u);
+            uint vdot = c.voxel_dot + (cell.z * c.voxel_dims.y + cell.y) * c.voxel_dims.x + cell.x;
+            float vcov = float((cut_dots[vdot / 4u] >> (8u * (vdot % 4u))) & 255u) / 255.0;
+            float blend = smoothstep(18.0, 14.0, card_dots);
+            cov = lerp(cov, vcov, blend);
+        }
+    }
     uint dice = randomOfElement(asuint(ray.way.x) ^ asuint(ray.way.y) * 31u ^ asuint(ray.from.x) * 131u ^ asuint(ray.from.z), row ^ triangle);
-    return cutDot(p, first, less, int2(floor(at * float2(less)))) > randomUnit(dice);
+    return cov > randomUnit(dice);
 }
 #define CUT_THERE(q, at_rest) cutThere(ray, rowMet(q.CandidateInstanceID(), q.CandidatePrimitiveIndex()), \
     q.CandidatePrimitiveIndex() + (q.CandidateGeometryIndex() != 0 ? meshOf(rowMet(q.CandidateInstanceID(), 0)).solid : 0), \

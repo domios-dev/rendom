@@ -816,6 +816,7 @@ pub(crate) fn mesh_from_pos_tris(positions: Vec<Vec3>, triangles: Vec<[u32; 3]>)
         moments: Vec::new(),
         patterns: Vec::new(),
         skeleton: None,
+        foliage: None,
         ignored: Vec::new(),
     }
 }
