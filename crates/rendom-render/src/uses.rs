@@ -303,6 +303,7 @@ fn parts<'a>(
         picture,
         picture_values,
         picture_spared,
+        picture_strokes: _,
         operators,
         shapes: _, // what they give stands at the objects that name them, their files among the shaders
     } = film;
