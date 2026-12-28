@@ -467,7 +467,8 @@ struct LampAt {
     index: u32,
     radius: f32,
     cast: f32,
-    unused: [f32; 2],
+    soft_radius: f32,
+    unused: f32,
 }
 
 #[repr(C)]
@@ -1377,8 +1378,9 @@ impl<'a> Look<'a> {
         for (name, block) in &blocks {
             if scene.looks[*name].kind.as_str() == "light.small" {
                 let s = block.own.small;
+                let carried = m.hanging_lights.and_then(|lights| lights.get(*name)).copied();
                 places.push(LampAt {
-                    place: m.hanging_lights.and_then(|lights| lights.get(*name)).copied().unwrap_or(s.place),
+                    place: carried.unwrap_or(s.place),
                     seed: 0,
                     turn: [0.0, 0.0, 0.0, 1.0],
                     size: [0.0; 3],
@@ -1387,7 +1389,8 @@ impl<'a> Look<'a> {
                     index: lights,
                     radius: s.size,
                     cast: 1.0,
-                    unused: [0.0; 2],
+                    soft_radius: carried.map_or(0.0, |_| s.size),
+                    unused: 0.0,
                 });
                 lights += 1;
             }
@@ -1425,7 +1428,8 @@ impl<'a> Look<'a> {
                     index: lights + row as u32,
                     radius: 0.0,
                     cast,
-                    unused: [0.0; 2],
+                    soft_radius: 0.0,
+                    unused: 0.0,
                 });
             }
             lights += panes.rest.len() as u32;
@@ -1462,7 +1466,8 @@ impl<'a> Look<'a> {
                     index: lights,
                     radius: 0.0,
                     cast: share * grown[0].min(1.0) * grown[2].min(1.0),
-                    unused: [0.0; 2],
+                    soft_radius: 0.0,
+                    unused: 0.0,
                 });
                 lights += 1;
             }

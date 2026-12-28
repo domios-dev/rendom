@@ -138,7 +138,7 @@ struct Lamp
 {
     float3 place;     uint index;
     float3 across;    float radius;       // half the pane along its two sides; 0 for a ball
-    float3 along;     float thick;        // half the thickness
+    float3 along;     float thick;        // half pane thickness, or Fast shadow radius for a carried ball
     float3 power;     float area;         // colour * brightness * area
 };
 

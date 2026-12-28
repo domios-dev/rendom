@@ -124,8 +124,14 @@ fn held_lamp_replay() {
             "first":part.first, "count":part.count})
     }).collect();
     let write = |name, bytes: &[u8]| std::fs::write(folder.join(name), bytes).unwrap();
-    write("triangles.bin", bytemuck::cast_slice(&drawing.triangles));
-    let mut poses = BufWriter::new(std::fs::File::create(folder.join("poses.bin")).unwrap());
+    let mut poses = if std::env::var_os("RENDOM_HANG_KINEMATICS_ONLY").is_none() {
+        write("triangles.bin", bytemuck::cast_slice(&drawing.triangles));
+        Some(BufWriter::new(
+            std::fs::File::create(folder.join("poses.bin")).unwrap(),
+        ))
+    } else {
+        None
+    };
     let mut record = Vec::new();
     for frame in 0.. {
         let tick = time.rate.frame_to_tick(frame);
@@ -159,17 +165,22 @@ fn held_lamp_replay() {
                 gap = gap.min(dot(out, out).sqrt() - leg.radius);
             }
         }
-        let mut skinned = drawing.skeleton.as_ref().unwrap().skin(&sample.bones);
-        for point in &mut skinned.places {
-            *point = to_world(&sample, &mesh, *point);
+        if let Some(poses) = &mut poses {
+            let mut skinned = drawing.skeleton.as_ref().unwrap().skin(&sample.bones);
+            for point in &mut skinned.places {
+                *point = to_world(&sample, &mesh, *point);
+            }
+            poses
+                .write_all(bytemuck::cast_slice(&skinned.places))
+                .unwrap();
         }
-        poses
-            .write_all(bytemuck::cast_slice(&skinned.places))
-            .unwrap();
         record.push(json!({"frame":frame,"seconds":tick.seconds(),"angle_degrees":dot(unit(bow, DOWN), DOWN)
-            .clamp(-1.0,1.0).acos().to_degrees(),"bow_metres":length,"leg_capsule_gap_metres":gap,"anchor":pivot,"centre":centre}));
+            .clamp(-1.0,1.0).acos().to_degrees(),"bow_metres":length,"leg_capsule_gap_metres":gap,
+            "anchor":pivot,"centre":centre,"light":lamp.light(&sample, &mesh).map(|(_, point)| point)}));
     }
-    poses.flush().unwrap();
+    if let Some(mut poses) = poses {
+        poses.flush().unwrap();
+    }
     write(
         "replay.json",
         &serde_json::to_vec_pretty(&json!({

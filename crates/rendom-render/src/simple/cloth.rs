@@ -1786,8 +1786,11 @@ mod tests {
         let after_stop = Tick(29_173);
         let row = build(Tick(0));
         let swung = query(&row, after_stop);
-        assert!(swung[0].abs() > 0.02);
         assert_eq!(swung, query(&build(after_stop), after_stop));
+        let peak = (12..36)
+            .map(|frame| query(&row, time.rate.frame_to_tick(frame))[0].abs())
+            .fold(0.0, f32::max);
+        assert!(peak > 0.02);
         for frame in 108..120 {
             assert!(query(&row, time.rate.frame_to_tick(frame))[0].abs() < 0.01);
         }

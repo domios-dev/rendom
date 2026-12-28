@@ -67,6 +67,9 @@ pub struct Hang {
     /// Drag coefficient times projected area in square metres.
     #[serde(default = "lamp_drag_area")]
     pub drag_area: f32,
+    /// Grip friction and wrist compliance. Zero is a freely hanging handle.
+    #[serde(default = "lamp_grip")]
+    pub grip: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub light: Option<HangLight>,
 }
@@ -81,6 +84,7 @@ pub struct HangLight {
 
 fn lamp_mass() -> f32 { 0.65 }
 fn lamp_drag_area() -> f32 { 0.035 }
+fn lamp_grip() -> f32 { 1.0 }
 
 impl Hang {
     pub(crate) fn valid(&self, cloth: &[ClothChain]) -> bool {
@@ -90,6 +94,7 @@ impl Hang {
             && self.at.iter().all(|v| v.is_finite())
             && (0.01..=100.0).contains(&self.mass)
             && (0.0..=10.0).contains(&self.drag_area)
+            && (0.0..=4.0).contains(&self.grip)
             && self.light.as_ref().is_none_or(|light| light.at.iter().all(|v| v.is_finite()))
             && !cloth.iter().flat_map(|chain| &chain.bones)
                 .any(|joint| joint == &self.from || joint == &self.joint)

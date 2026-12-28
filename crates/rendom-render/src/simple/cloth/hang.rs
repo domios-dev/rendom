@@ -12,16 +12,24 @@ use rendom_scene::cloth::Hang;
 const DOWN: Vec3 = [0.0, 0.0, -1.0];
 const GRAVITY: Vec3 = [0.0, 0.0, -9.81];
 const HINGE_DAMPING: f32 = 1.45;
+const WRIST_FREQUENCY: f32 = 0.765;
+const WRIST_DAMPING: f32 = 0.9;
+const DRY_GRIP: f32 = 0.024;
+const WRIST_DAMPING_AT_REST: f32 = 0.65;
+const GRIP_DRAG: f32 = 11.7;
+const CARRIER_SHARE: f32 = 0.88;
 const CLEARANCE: f32 = 0.003;
 
 pub(in crate::simple) struct Binding {
     from: usize,
+    carrier: Option<usize>,
     pub joint: usize,
     handle: Vec3,
     pivot: Vec3,
     centre: Vec3,
     probes: Vec<Vec3>,
     air: f32,
+    grip: f32,
     light: Option<(Name, Vec3)>,
 }
 
@@ -30,6 +38,11 @@ pub(super) struct Motion {
     point: Vec3,
     anchor: Vec3,
     velocity: Vec3,
+    anchor_velocity: Vec3,
+    wrist_velocity: Vec3,
+    wrist_acceleration: Vec3,
+    carrier_point: Option<Vec3>,
+    carrier_velocity: Vec3,
     length: f32,
 }
 
@@ -53,6 +66,14 @@ impl Binding {
         };
         let from = find(spec.from.as_str())?;
         let joint = find(spec.joint.as_str())?;
+        let mut ancestor = skeleton.nodes[skeleton.joints[from].node as usize].parent;
+        let mut carrier = None;
+        while let Some(node) = ancestor {
+            if let Some(index) = skeleton.joints.iter().position(|joint| joint.node == node) {
+                carrier = Some(index);
+            }
+            ancestor = skeleton.nodes[node as usize].parent;
+        }
         let node = skeleton.joints[joint].node;
         if from == joint
             || skeleton
@@ -128,6 +149,7 @@ impl Binding {
         }
         Ok(Self {
             from,
+            carrier,
             joint,
             pivot,
             centre,
@@ -135,6 +157,7 @@ impl Binding {
             handle: place(from, spec.at)?,
             // F = 1/2 air density × drag area × relative speed squared.
             air: 0.6 * spec.drag_area / spec.mass,
+            grip: spec.grip,
             light: spec
                 .light
                 .as_ref()
@@ -215,27 +238,84 @@ impl Binding {
             motion.point = add(motion.point, sub(anchor, motion.anchor));
             motion.anchor = anchor;
             motion.velocity = [0.0; 3];
+            motion.anchor_velocity = [0.0; 3];
+            motion.wrist_velocity = [0.0; 3];
+            motion.wrist_acceleration = [0.0; 3];
+            motion.carrier_point = None;
+            motion.carrier_velocity = [0.0; 3];
         }
         let relative = sub(wind(motion.point), motion.velocity);
         let air_speed = dot(relative, relative).sqrt();
         let hinge_velocity = scale(sub(anchor, motion.anchor), dt.recip());
-        let velocity = add(
+        let force = scale(
             add(
-                hinge_velocity,
-                scale(
-                    sub(motion.velocity, hinge_velocity),
-                    (-HINGE_DAMPING * dt).exp(),
-                ),
+                GRAVITY,
+                scale(relative, (self.air * air_speed).min(dt.recip())),
             ),
-            scale(
-                add(
-                    GRAVITY,
-                    scale(relative, (self.air * air_speed).min(dt.recip())),
-                ),
-                dt,
-            ),
+            dt,
         );
-        let mut direction = unit(sub(add(motion.point, scale(velocity, dt)), anchor), DOWN);
+        let mut direction = if self.grip == 0.0 {
+            let velocity = add(
+                add(
+                    hinge_velocity,
+                    scale(
+                        sub(motion.velocity, hinge_velocity),
+                        (-HINGE_DAMPING * dt).exp(),
+                    ),
+                ),
+                force,
+            );
+            unit(sub(add(motion.point, scale(velocity, dt)), anchor), DOWN)
+        } else {
+            let old = sub(motion.point, motion.anchor);
+            let radial = unit(old, DOWN);
+            let tangent = |v| sub(v, scale(radial, dot(v, radial)));
+            // Part of the carrier's motion comes through the whole arm.
+            // Above that, the wrist acts like a damped spring against hand jolts.
+            let carrier = self.carrier.map_or(sample.space.middle, |joint| {
+                to_world(sample, mesh, transform(&sample.bones[joint], self.handle))
+            });
+            let carrier_velocity = scale(
+                sub(carrier, motion.carrier_point.unwrap_or(carrier)),
+                dt.recip(),
+            );
+            let through_arm = scale(
+                sub(carrier_velocity, motion.carrier_velocity),
+                CARRIER_SHARE,
+            );
+            motion.carrier_point = Some(carrier);
+            motion.carrier_velocity = carrier_velocity;
+            let frequency = std::f32::consts::TAU * WRIST_FREQUENCY;
+            let wrist_target = sub(hinge_velocity, scale(carrier_velocity, CARRIER_SHARE));
+            let restoring = scale(
+                sub(wrist_target, motion.wrist_velocity),
+                frequency * frequency,
+            );
+            let resistance = scale(motion.wrist_acceleration, 2.0 * WRIST_DAMPING * frequency);
+            motion.wrist_acceleration = add(
+                motion.wrist_acceleration,
+                scale(sub(restoring, resistance), dt),
+            );
+            let wrist_change = scale(motion.wrist_acceleration, dt);
+            motion.wrist_velocity = add(motion.wrist_velocity, wrist_change);
+            let hand_change = sub(hinge_velocity, motion.anchor_velocity);
+            let coupled = self.grip.min(1.0);
+            let carrier_change =
+                rendom_core::math::mix(hand_change, add(through_arm, wrist_change), coupled);
+            let slip = tangent(sub(motion.velocity, motion.anchor_velocity));
+            let slip_speed = dot(slip, slip).sqrt();
+            let damping = HINGE_DAMPING * (1.0 - coupled)
+                + WRIST_DAMPING_AT_REST * coupled
+                + self.grip * GRIP_DRAG * slip_speed;
+            let slip = add(
+                scale(slip, (-damping * dt).exp()),
+                tangent(sub(force, carrier_change)),
+            );
+            // Dry friction can take up small slips without reversing them.
+            let rest =
+                (1.0 - self.grip * DRY_GRIP * dt / dot(slip, slip).sqrt().max(1e-8)).max(0.0);
+            unit(add(old, scale(slip, rest * dt)), DOWN)
+        };
         let legs: Vec<_> = rig
             .body
             .iter()
@@ -287,6 +367,7 @@ impl Binding {
         );
         motion.point = point;
         motion.anchor = anchor;
+        motion.anchor_velocity = hinge_velocity;
         sample.bones[self.joint] = self.matrix(sample, mesh, anchor, direction);
     }
 }

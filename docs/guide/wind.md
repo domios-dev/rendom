@@ -52,7 +52,7 @@ In `wind.sources` use `{"kind":"shelter","of":"wall"}` for its lee or `{"kind":"
 The floor is Z = 0 or the wind's `ground`. For sheets, list boxes and closed meshes with outward faces in `build.cloth_setup.touch`.
 
 Set `build.hang` to `{"from":"hand_R","at":[0,0,0],"joint":"lamp"}` for a held lamp. Give it a rigid leaf joint at the handle. `at` is the grip in the holding joint's local engine axes.
-Set `mass` (0.65 kg) and `drag_area` (0.035 m²). The bow reaches the lamp centre. It swings with the grip, gravity and wind. The mesh holds the end pose.
+Set `mass` (0.65 kg) and `drag_area` (0.035 m²). `grip` sets wrist filtering and friction: 0 hangs freely, 1 holds normally, up to 4 holds tighter. The mesh holds the end pose.
 Add `"light":{"look":"flame","at":[0,0,-0.12]}` inside `hang` for a `light.small` look. This offset is in the lamp joint's local engine axes.
 
 ## Picture

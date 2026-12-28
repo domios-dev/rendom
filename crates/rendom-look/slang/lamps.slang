@@ -30,7 +30,7 @@ struct LampAt
     float4 turn;
     float3 size;    uint pane;        // slot of its look among the panes; NONE: a ball
     float3 colour;  uint index;
-    float radius;   float cast; float2 unused;
+    float radius;   float cast; float soft_radius; float unused;
 };
 StructuredBuffer<LampAt> places;
 StructuredBuffer<Pane> panes;
@@ -42,7 +42,7 @@ void main(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= frame.lamps) return;
     LampAt l = places[id.x];
-    Lamp o = { l.place, l.index, float3(0.0), l.radius, float3(0.0), 0.0, l.colour * PI, PI * max(l.radius * l.radius, 1e-8) };
+    Lamp o = { l.place, l.index, float3(0.0), l.radius, float3(0.0), l.soft_radius, l.colour * PI, PI * max(l.radius * l.radius, 1e-8) };
 #if SCREENS
     if (l.pane != NONE && (l.pane & OF_SCREEN) != 0)
     {
