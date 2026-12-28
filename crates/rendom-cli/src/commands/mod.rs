@@ -30,6 +30,7 @@ mod scene;
 mod screen;
 mod serve;
 mod sheet;
+mod shot_paint;
 mod size;
 pub(crate) mod speed;
 mod table;
@@ -68,6 +69,7 @@ pub const GROUPS: &[&[Command]] = &[
     size::COMMANDS,
     speed::COMMANDS,
     sheet::COMMANDS,
+    shot_paint::COMMANDS,
     compare::COMMANDS,
     variant::COMMANDS,
     watch::COMMANDS,

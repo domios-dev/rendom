@@ -94,6 +94,17 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// Captures exact unlit surface albedo (`shown.surface.colour`, linear in `frame` colour layer)
+    /// without altering the public [`View`] set.
+    pub fn set_albedo_view(&mut self, on: bool) -> Result<(), Error> {
+        match &mut self.0 {
+            Own::Fast(own) => own.set_albedo_view(on),
+            Own::Full(own) => own.set_albedo_view(on),
+            _ if !on => Ok(()),
+            _ => Err(View::Normals.unavailable()),
+        }
+    }
+
     /// Returns reusable runner buffers back to `cache` after finishing frames.
     pub fn recycle(&mut self, gpu: &Device, cache: &mut Cache) {
         match &mut self.0 {

@@ -304,6 +304,7 @@ pub(crate) struct Fast<'a> {
     /// Cached `FrameState` updated in place per frame to avoid re-cloning constant tracks on every frame.
     cached_state: Option<FrameState>,
     view: View,
+    albedo_view: bool,
     views: Option<Views>,
     wire_resolve: Option<Kernel>,
     light_shade: Option<[Kernel; 2]>,
@@ -645,6 +646,7 @@ impl<'a> Fast<'a> {
             lod_meta_scratch: Vec::new(),
             cached_state: None,
             view: View::Film,
+            albedo_view: false,
             views: None,
             wire_resolve: None,
             light_shade: None,
@@ -697,6 +699,16 @@ impl<'a> Fast<'a> {
             }
         }
         self.view = view;
+        self.albedo_view = false;
+        Ok(())
+    }
+
+    pub(crate) fn set_albedo_view(&mut self, on: bool) -> Result<(), Error> {
+        if on && self.views.is_none() {
+            let gpu = self.pack_out.gpu();
+            self.views = Some(Views::new(gpu, self.film, &self.world, true)?);
+        }
+        self.albedo_view = on;
         Ok(())
     }
 
@@ -1334,8 +1346,10 @@ impl<'a> Fast<'a> {
             PictureOut::Rgba8 => true,
             PictureOut::Default => self.picture_only || self.quality.file == FileFormat::Png8Fast,
         };
-        let diagnostic = matches!(self.view, View::Clay | View::Wire | View::Depth | View::Normals);
-        let wire = (self.view == View::Wire).then(|| passes.temp_buffer("wire coverage", 4 * pixels));
+        let diagnostic = self.albedo_view
+            || matches!(self.view, View::Clay | View::Wire | View::Depth | View::Normals);
+        let wire = (!self.albedo_view && self.view == View::Wire)
+            .then(|| passes.temp_buffer("wire coverage", 4 * pixels));
         let write_layers = out_mode == PictureOut::Default && (diagnostic || !use_u8);
         let tiles_x = size[0].div_ceil(8);
         let tiles_y = size[1].div_ceil(8);
@@ -1435,7 +1449,7 @@ impl<'a> Fast<'a> {
 
         // 3. Tile-masked primary surface passes + compact edge surface passes.
         let mesh_buffers = self.geometry.meshes();
-        let (shown, edge_shown) = if !diagnostic || self.view == View::Normals {
+        let (shown, edge_shown) = if !diagnostic || self.view == View::Normals || self.albedo_view {
             let shown = passes.temp_buffer("shown", SHOWN_BYTES * pixels);
             let edge_shown = passes.temp_buffer("edge shown", SHOWN_BYTES * u64::from(max_edges));
             if diagnostic {
@@ -1459,15 +1473,21 @@ impl<'a> Fast<'a> {
 
         if diagnostic {
             let views = self.views.as_ref().expect("view kernel initialized");
+            let view_code = if self.albedo_view {
+                crate::views::VIEW_ALBEDO_CODE
+            } else {
+                self.view as u32
+            };
             let (picture, colour) = views.record(
                 &mut passes,
-                self.view,
+                view_code,
                 size,
                 camera,
                 crate::views::Samples {
                     hits,
                     edges: Some(crate::views::Edges { hits: edge_hits, msaa: msaa_meta }),
-                    normals: (self.view == View::Normals).then_some([shown, edge_shown]),
+                    normals: (self.view == View::Normals || self.albedo_view)
+                        .then_some([shown, edge_shown]),
                     wire,
                 },
                 write_layers,
