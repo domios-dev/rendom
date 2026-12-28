@@ -20,7 +20,7 @@ use overlay::render_diagnostic_overlay;
 use rendom_core::{Envelope, Error, Failure, FilmTime, Name};
 use rendom_gpu::{Device, DeviceOptions};
 use rendom_output::read_png;
-use rendom_render::{Cache, FileFormat, Quality, Way};
+use rendom_render::{Cache, FileFormat, Quality};
 use rendom_scene::state_at;
 use rendom_sheet::canvas::image_to_srgb_rgb8_bytes;
 use rendom_sheet::write_sheet_png;
@@ -1577,12 +1577,7 @@ fn cmd_check(words: &Words) -> Answer {
     let leading_world = parse_polyline3(words.get("--leading-line"), "--leading-line", words)?;
     let focus_world = parse_point3(words.get("--focus"), "--focus", words)?;
 
-    let check_way = match words.get("--quality") {
-        Some("clay") => Way::Clay,
-        Some("raw") => Way::Raw,
-        Some("draft" | "look" | "final") => Way::Full,
-        _ => Way::Fast,
-    };
+    let check_way = Quality::named(words.get("--quality").unwrap_or("fast"))?.way;
     let quality = Quality {
         size: exact_aspect_size(scene.frame, 640),
         samples: words.number("--samples")?.unwrap_or(4),

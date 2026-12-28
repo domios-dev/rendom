@@ -1546,6 +1546,38 @@ fn seed_voice_and_history(film: &Path, name: &str) {
     if name.starts_with("variant ") {
         run("rendom variant new alt --set still_box.yaw 30");
     }
+    if name.starts_with("farm ") {
+        let store = film.join("farm_store");
+        std::fs::create_dir_all(store.join("state")).unwrap();
+        std::fs::create_dir_all(store.join("jobs/a")).unwrap();
+        std::fs::create_dir_all(store.join("done")).unwrap();
+        std::fs::create_dir_all(film.join("farm_dir")).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let hb = json!({
+            "name": "a", "time": now, "state": "free", "reason": "", "job": "", "done": 0,
+            "card": [8192, 2, 40], "disk_free_gb": 100.0, "farm_dir_gb": 0.1, "farm_cap_gb": 15.0,
+            "exes_cached": [], "self_exe_sha256": "0".repeat(64), "warm": true
+        });
+        std::fs::write(store.join("state/a.json"), hb.to_string()).unwrap();
+        if name == "farm first" {
+            let slip = json!({
+                "job_id": "job_1", "exe_sha256": "0".repeat(64), "args": ["doctor"],
+                "files": {}, "env": {}, "priority": 0, "submitted_at": now
+            });
+            std::fs::write(store.join("jobs/a/1000-job_1.json"), slip.to_string()).unwrap();
+        }
+        if name == "farm watch" {
+            let done = json!({
+                "job_id": "job_1", "machine": "a", "status": "done", "reason": "",
+                "exit_code": 0, "wall_s": 0.2, "gpu_ms": 10.0, "upload_s": 0.01,
+                "warm_reused": true, "new_files": 0, "files": []
+            });
+            std::fs::write(store.join("done/job_1.json"), done.to_string()).unwrap();
+        }
+    }
     if name.starts_with("clock ") {
         std::fs::create_dir(film.join("takes")).unwrap();
         let take = r#"{"characters": ["T", "a", "l", "l", " ", "t", "o", "w", "e", "r"],
