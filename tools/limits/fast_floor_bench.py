@@ -138,6 +138,11 @@ def prepare_scenes(out_root: str) -> dict[str, dict[str, str]]:
     scenes._write_json(os.path.join(d2, "scene.json"), sc2)
     scenes._write_json(os.path.join(d2, "time.json"), scenes._base_time(seconds=1.5))
     out["floor_world_4k"] = {"scene": os.path.join(d2, "scene.json"), "time": os.path.join(d2, "time.json"), "dir": d2}
+
+    # 3. Forest of instanced mesh copies in 4K (10,000 real Build::Copies pine trees)
+    from . import forest_limits
+    info_f = forest_limits.prepare_case("trees_10k_4ktri", "4k", out_root)
+    out["floor_forest_4k"] = {"scene": info_f["scene"], "time": info_f["time"], "dir": info_f["sdir"]}
     return out
 
 

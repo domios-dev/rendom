@@ -64,10 +64,15 @@ void main(uint3 id : SV_DispatchThreadID)
     if (any(id.xy >= finish.size)) return;
     Post p = post[0];
     float3 c = picture[id.xy].rgb;
-    float2 at = (float2(id.xy) + 0.5) / float2(finish.size);
-    c = with_bloom(c, glow.SampleLevel(linear_sampler, at, 0.0).rgb, p);
+    if (p.bloom > 0.0)
+    {
+        float2 at = (float2(id.xy) + 0.5) / float2(finish.size);
+        c = with_bloom(c, glow.SampleLevel(linear_sampler, at, 0.0).rgb, p);
+    }
     c = encode(tone_curve(c, p));
-    c = saturate(with_grain(c, grain(id.xy, float(finish.size.y), finish.frame, p), p));
+    if (p.grain > 0.0)
+        c = with_grain(c, grain(id.xy, float(finish.size.y), finish.frame, p), p);
+    c = saturate(c);
     uint3 q = uint3(round(c * 255.0));
     result_rgba8[id.y * finish.size.x + id.x] = q.x | (q.y << 8u) | (q.z << 16u) | 0xff000000u;
 }
