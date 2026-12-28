@@ -647,54 +647,82 @@ fn process_upload_task(store: &Arc<dyn FarmStore>, task: UploadBlockTask) {
             let _ = fs::remove_dir_all(wd);
         }
     } else {
-        let kept = retain_failed_outputs(&task.retained_root, &task.job_id, &task.out_dir);
-        if manifest_ok {
-            let _ = store.delete(&task.slip_key);
-            log(
-                "farm",
-                format!(
-                    "retained unpublished outputs in {} after upload failure for {}",
-                    kept.display(),
-                    task.job_id
-                ),
-            );
-        } else {
-            log(
-                "farm",
-                format!(
-                    "retained slip {} and unpublished outputs in {} after store write failure",
-                    task.slip_key,
-                    kept.display()
-                ),
-            );
+        match retain_failed_outputs(&task.retained_root, &task.job_id, &task.out_dir) {
+            Ok(kept) => {
+                if manifest_ok {
+                    let _ = store.delete(&task.slip_key);
+                    log(
+                        "farm",
+                        format!(
+                            "retained unpublished outputs in {} after upload failure for {}",
+                            kept.display(),
+                            task.job_id
+                        ),
+                    );
+                } else {
+                    log(
+                        "farm",
+                        format!(
+                            "retained slip {} and unpublished outputs in {} after store write failure",
+                            task.slip_key,
+                            kept.display()
+                        ),
+                    );
+                }
+            }
+            Err(why) => {
+                log(
+                    "farm",
+                    format!(
+                        "retention failed for {} ({why}); preserving slip {} and {}",
+                        task.job_id,
+                        task.slip_key,
+                        task.out_dir.display()
+                    ),
+                );
+            }
         }
     }
     (task.on_complete)(if upload_ok && manifest_ok { n_sent } else { 0 });
 }
 
-/// Moves unpublished outputs out of `work/` into `<farm_root>/retained/<job_id>` so startup
-/// cleanup of `work/` never deletes them while keeping them inside farm disk accounting.
-fn retain_failed_outputs(retained_root: &Path, job_id: &str, out_dir: &Path) -> PathBuf {
-    let _ = fs::create_dir_all(retained_root);
-    let dst = retained_root.join(job_id);
-    if dst.exists() {
-        let _ = fs::remove_dir_all(&dst);
-    }
-    if fs::rename(out_dir, &dst).is_ok() {
-        return dst;
-    }
-    if fs::create_dir_all(&dst).is_ok()
-        && let Ok(rd) = fs::read_dir(out_dir)
-    {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_file() {
-                let _ = fs::copy(&p, dst.join(e.file_name()));
-            }
+/// Moves unpublished outputs out of `work/` into a unique `<farm_root>/retained/<job_id>_<seq>`
+/// directory so repeat failures never erase earlier attempts, and propagates any copy error.
+fn retain_failed_outputs(
+    retained_root: &Path,
+    job_id: &str,
+    out_dir: &Path,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(retained_root).map_err(|e| format!("mkdir retained root: {e}"))?;
+    let mut seq = 1u64;
+    let dst = loop {
+        let cand = retained_root.join(format!("{job_id}_attempt_{seq:03}"));
+        if !cand.exists() {
+            break cand;
         }
-        return dst;
+        seq += 1;
+    };
+    if fs::rename(out_dir, &dst).is_ok() {
+        return Ok(dst);
     }
-    out_dir.to_path_buf()
+    copy_dir_recursive(out_dir, &dst)?;
+    Ok(dst)
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
+    let rd = fs::read_dir(src).map_err(|e| format!("read {}: {e}", src.display()))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("dir entry: {e}"))?;
+        let p = entry.path();
+        let target = dst.join(entry.file_name());
+        if p.is_dir() {
+            copy_dir_recursive(&p, &target)?;
+        } else if p.is_file() {
+            fs::copy(&p, &target).map_err(|e| format!("copy {}: {e}", p.display()))?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -785,7 +813,7 @@ mod tests {
         // Simulate stop + restart startup cleanup of work/: retained outputs MUST survive
         // and stay accounted inside farm root disk usage.
         crate::commands::farm::node::cleanup_work_on_startup(&root);
-        let kept_frame = retained.join("job_err").join("f_00000.png");
+        let kept_frame = retained.join("job_err_attempt_001").join("f_00000.png");
         assert!(kept_frame.is_file(), "retained frame must survive node restart");
         assert!(
             crate::commands::farm::guard::dir_size_bytes(&root) >= 8,
@@ -835,12 +863,93 @@ mod tests {
         );
         crate::commands::farm::node::cleanup_work_on_startup(&root);
         assert!(
-            retained.join("job_down").join("f_00000.png").is_file(),
+            retained.join("job_down_attempt_001").join("f_00000.png").is_file(),
             "retained frame must survive manifest failure and restart"
         );
         assert!(
             store.deleted.lock().unwrap().is_empty(),
             "slip must NOT be deleted when done manifest could not be written"
+        );
+    }
+
+    #[test]
+    fn repeat_failure_with_fewer_frames_preserves_earlier_recovery_copy() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path().join("farm");
+        let retained = root.join("retained");
+        let store = Arc::new(FailingStore {
+            fail_out: false,
+            fail_done: true,
+            written: Mutex::new(Default::default()),
+            deleted: Mutex::new(Vec::new()),
+        });
+        let store_dyn: Arc<dyn FarmStore> = store.clone();
+
+        // Attempt 1: 2 frames fail manifest write
+        let out1 = root.join("work").join("out_job_rep");
+        fs::create_dir_all(&out1).unwrap();
+        let f0 = out1.join("f_00000.png");
+        let f1 = out1.join("f_00001.png");
+        fs::write(&f0, b"frame0_v1").unwrap();
+        fs::write(&f1, b"frame1_v1").unwrap();
+        process_upload_task(
+            &store_dyn,
+            UploadBlockTask {
+                job_id: "job_rep".into(),
+                slip_key: "jobs/a/slip.json".into(),
+                machine: "a".into(),
+                out_dir: out1,
+                retained_root: retained.clone(),
+                work_dir_to_remove: None,
+                files: vec![f0, f1],
+                draw_wall_s: 1.0,
+                gpu_ms: 50.0,
+                warm_reused: true,
+                new_files: 0,
+                status: "done".into(),
+                reason: String::new(),
+                on_complete: Box::new(|_| {}),
+            },
+        );
+
+        // Attempt 2: only 1 frame fails again for the exact same job_id
+        let out2 = root.join("work").join("out_job_rep");
+        fs::create_dir_all(&out2).unwrap();
+        let f0_b = out2.join("f_00000.png");
+        fs::write(&f0_b, b"frame0_v2").unwrap();
+        process_upload_task(
+            &store_dyn,
+            UploadBlockTask {
+                job_id: "job_rep".into(),
+                slip_key: "jobs/a/slip.json".into(),
+                machine: "a".into(),
+                out_dir: out2,
+                retained_root: retained.clone(),
+                work_dir_to_remove: None,
+                files: vec![f0_b],
+                draw_wall_s: 1.0,
+                gpu_ms: 50.0,
+                warm_reused: true,
+                new_files: 0,
+                status: "done".into(),
+                reason: String::new(),
+                on_complete: Box::new(|_| {}),
+            },
+        );
+
+        crate::commands::farm::node::cleanup_work_on_startup(&root);
+        // Earlier attempt's BOTH frames AND second attempt's frame MUST all survive!
+        assert_eq!(
+            fs::read(retained.join("job_rep_attempt_001/f_00000.png")).unwrap(),
+            b"frame0_v1"
+        );
+        assert_eq!(
+            fs::read(retained.join("job_rep_attempt_001/f_00001.png")).unwrap(),
+            b"frame1_v1"
+        );
+        assert_eq!(
+            fs::read(retained.join("job_rep_attempt_002/f_00000.png")).unwrap(),
+            b"frame0_v2"
         );
     }
 }
