@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 
 const SHOWN_BYTES: u64 = 56;
 const SHAFT_COLUMN_BYTES: u64 = 32;
-const BOUNCE_SAMPLE_BYTES: u64 = 44;
+const BOUNCE_SAMPLE_BYTES: u64 = 28;
 const SOFT_SHADOW_SAMPLE_BYTES: u64 = 40;
 const EDGE_STRIDE: u32 = 512;
 const KIND_MESH: u32 = 1;
@@ -305,6 +305,7 @@ pub(crate) struct Fast<'a> {
     /// Cached `FrameState` updated in place per frame to avoid re-cloning constant tracks on every frame.
     cached_state: Option<FrameState>,
     view: View,
+    albedo_view: bool,
     views: Option<Views>,
     wire_resolve: Option<Kernel>,
     light_shade: Option<[Kernel; 2]>,
@@ -538,7 +539,13 @@ impl<'a> Fast<'a> {
         batch.push(with_library(bounce.define("BOUNCE_FILTER", 1)));
         if soft_shadows {
             let visibility = with_library(shaders.engine("fast/soft_shadow_grid.slang"));
-            batch.push(visibility.clone().define("FILTER_GRID", 0));
+            batch.push(
+                visibility
+                    .clone()
+                    .define("MESHES", u32::from(has_meshes))
+                    .define("COPY_BITS", look.fast_copy_bits())
+                    .define("FILTER_GRID", 0),
+            );
             batch.push(visibility.define("FILTER_GRID", 1));
         }
         for spec in &surf_specs {
@@ -655,6 +662,7 @@ impl<'a> Fast<'a> {
             lod_meta_scratch: Vec::new(),
             cached_state: None,
             view: View::Film,
+            albedo_view: false,
             views: None,
             wire_resolve: None,
             light_shade: None,
@@ -707,6 +715,16 @@ impl<'a> Fast<'a> {
             }
         }
         self.view = view;
+        self.albedo_view = false;
+        Ok(())
+    }
+
+    pub(crate) fn set_albedo_view(&mut self, on: bool) -> Result<(), Error> {
+        if on && self.views.is_none() {
+            let gpu = self.pack_out.gpu();
+            self.views = Some(Views::new(gpu, self.film, &self.world, true)?);
+        }
+        self.albedo_view = on;
         Ok(())
     }
 
@@ -1390,8 +1408,10 @@ impl<'a> Fast<'a> {
             PictureOut::Rgba8 => true,
             PictureOut::Default => self.picture_only || self.quality.file == FileFormat::Png8Fast,
         };
-        let diagnostic = matches!(self.view, View::Clay | View::Wire | View::Depth | View::Normals);
-        let wire = (self.view == View::Wire).then(|| passes.temp_buffer("wire coverage", 4 * pixels));
+        let diagnostic = self.albedo_view
+            || matches!(self.view, View::Clay | View::Wire | View::Depth | View::Normals);
+        let wire = (!self.albedo_view && self.view == View::Wire)
+            .then(|| passes.temp_buffer("wire coverage", 4 * pixels));
         let write_layers = out_mode == PictureOut::Default && (diagnostic || !use_u8);
         let tiles_x = size[0].div_ceil(8);
         let tiles_y = size[1].div_ceil(8);
@@ -1491,7 +1511,7 @@ impl<'a> Fast<'a> {
 
         // 3. Tile-masked primary surface passes + compact edge surface passes.
         let mesh_buffers = self.geometry.meshes();
-        let (shown, edge_shown) = if !diagnostic || self.view == View::Normals {
+        let (shown, edge_shown) = if !diagnostic || self.view == View::Normals || self.albedo_view {
             let shown = passes.temp_buffer("shown", SHOWN_BYTES * pixels);
             let edge_shown = passes.temp_buffer("edge shown", SHOWN_BYTES * u64::from(max_edges));
             if diagnostic {
@@ -1515,15 +1535,21 @@ impl<'a> Fast<'a> {
 
         if diagnostic {
             let views = self.views.as_ref().expect("view kernel initialized");
+            let view_code = if self.albedo_view {
+                crate::views::VIEW_ALBEDO_CODE
+            } else {
+                self.view as u32
+            };
             let (picture, colour) = views.record(
                 &mut passes,
-                self.view,
+                view_code,
                 size,
                 camera,
                 crate::views::Samples {
                     hits,
                     edges: Some(crate::views::Edges { hits: edge_hits, msaa: msaa_meta }),
-                    normals: (self.view == View::Normals).then_some([shown, edge_shown]),
+                    normals: (self.view == View::Normals || self.albedo_view)
+                        .then_some([shown, edge_shown]),
                     wire,
                 },
                 write_layers,
@@ -1662,6 +1688,7 @@ impl<'a> Fast<'a> {
             let grid = size.map(|n| n.div_ceil(4));
             let bytes = u64::from(grid[0]) * u64::from(grid[1]) * BOUNCE_SAMPLE_BYTES;
             let sampled = passes.temp_buffer("bounce samples", bytes);
+            let across = passes.temp_buffer("bounce horizontal", bytes);
             let filtered = passes.temp_buffer("filtered bounce", bytes);
             let mut trace = Bind::new(&mut passes, "fast bounce trace", trace)
                 .constants("frame", &stage.frame)
@@ -1670,6 +1697,8 @@ impl<'a> Fast<'a> {
                 .read("hits", hits)
                 .read("shown", shown)
                 .read("stage", stage.stage)
+                .read("lamps", stage.lamps)
+                .read("spots", stage.spots)
                 .read("rest", rest)
                 .read("copy_rest", stage.copies)
                 .read("planes", raster.planes)
@@ -1685,13 +1714,21 @@ impl<'a> Fast<'a> {
             trace
                 .write("bounce_out", sampled)
                 .threads(grid);
-            Bind::new(&mut passes, "fast bounce filter", filter)
-                .constants("frame", &stage.frame)
-                .constants("sparams", &sparams_primary)
-                .read("hits", hits)
-                .read("bounce_in", sampled)
-                .write("bounce_out", filtered)
-                .threads(grid);
+            for (axis, (input, output)) in
+                [(sampled, across), (across, filtered)].into_iter().enumerate()
+            {
+                let params = FastShadeParams {
+                    edge_mode: axis as u32,
+                    ..sparams_primary
+                };
+                Bind::new(&mut passes, "fast bounce filter", filter)
+                    .constants("frame", &stage.frame)
+                    .constants("sparams", &params)
+                    .read("hits", hits)
+                    .read("bounce_in", input)
+                    .write("bounce_out", output)
+                    .threads(grid);
+            }
             filtered
         } else {
             stage.named
@@ -1702,17 +1739,21 @@ impl<'a> Fast<'a> {
             let sampled = passes.temp_buffer("area shadow samples", bytes);
             let across = passes.temp_buffer("area shadow horizontal", bytes);
             let filtered = passes.temp_buffer("area shadow filtered", bytes);
-            Bind::new(&mut passes, "fast area shadow trace", trace)
+            let mut area_trace = Bind::new(&mut passes, "fast area shadow trace", trace)
                 .constants("frame", &stage.frame)
                 .constants("sparams", &sparams_primary)
                 .read("hits", hits)
                 .read("stage", stage.stage)
                 .read("lamps", stage.lamps)
+                .read("rest", rest)
+                .read("copy_rest", stage.copies)
                 .read("planes", raster.planes)
                 .read("landed", raster.landed)
-                .read("flying", raster.flying)
-                .write("area_out", sampled)
-                .threads(grid);
+                .read("flying", raster.flying);
+            if let Some([faces, _]) = mesh_faces {
+                area_trace = area_trace.read("face_normals", faces);
+            }
+            area_trace.write("area_out", sampled).threads(grid);
             for (axis, (input, output)) in
                 [(sampled, across), (across, filtered)].into_iter().enumerate()
             {
@@ -2024,6 +2065,5 @@ fn shade_source(
         .define("KEY_SHAFT_GRID", u32::from(look.fast_key_shafts()))
         .define("COLD_COLUMNS", u32::from(look.fast_cold_fog()))
         .define("WATER_REFLECTION", u32::from(water))
-        .define("SURFACE_BOUNCE", u32::from(look.fast_surface_bounce()))
         .define("SOFT_SHADOWS", u32::from(look.fast_soft_shadows()))
 }

@@ -1148,7 +1148,8 @@ impl Now {
                     first_rest: actor.first_rest,
                     first_out: actor.first_out,
                     first_bone: actor.first_bone,
-                    _pad: [0; 2],
+                    skin_mode: u32::from(actor.skeleton.skin_mode == rendom_mesh::SkinMode::Dual),
+                    _pad: 0,
                 };
                 g.pass("skin mesh", skin_kernel)
                     .constants("params", &params)

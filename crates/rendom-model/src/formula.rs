@@ -293,8 +293,9 @@ pub fn formula_maps(
             }
         }
     }
+    let covered = baked.iter().flatten().count();
     let (mesh, maps) = finish(
-        light, size, padding, folder, &baked, ao_radius, bounds, true,
+        light, size, padding, folder, &baked, covered, missed, 0, ao_radius, bounds, true,
     )?;
     Ok((
         mesh,

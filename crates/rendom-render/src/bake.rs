@@ -290,6 +290,7 @@ mod tests {
                 changes: Vec::new(),
                 mesh: object.name.as_str() == "actor",
                 skinned: object.name.as_str() == "actor",
+                keyed: !object.keys.is_empty(),
                 stored: None,
                 still: None,
             }

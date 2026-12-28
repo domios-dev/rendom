@@ -241,7 +241,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["model", "clean"],
         topic: "from-pictures",
         summary: "Clean and retopologize a raw heavy mesh into a closed, star-free surface near a triangle budget.",
-        usage: "rendom model clean HEAVY.glb --out OUT.glb [--triangles N] [--resolution N] [--height-m H]",
+        usage: "rendom model clean HEAVY.glb --out OUT.glb [--triangles N] [--resolution N] [--height-m H] [--refine-box X0,Y0,Z0,X1,Y1,Z1 ...]",
         args: &[
             Arg {
                 name: "<heavy>",
@@ -283,6 +283,14 @@ pub const COMMANDS: &[Command] = &[
                 default: "none",
                 about: "Optional target height in metres (centers X/Y and places base on Z = 0).",
             },
+            Arg {
+                name: "--refine-box",
+                value: "X0,Y0,Z0,X1,Y1,Z1",
+                required: false,
+                unit: "metres",
+                default: "none",
+                about: "Repeatable 3D box (post-scaling) receiving watertight 2x edge-density local subdivision.",
+            },
         ],
         example: Example {
             command: "rendom model clean heavy.glb --out clean.glb --triangles 1200 --resolution 40 --height-m 0.44",
@@ -298,7 +306,12 @@ pub const COMMANDS: &[Command] = &[
 
 fn run(index: usize, rest: &[String], answer: impl FnOnce(&Words) -> Answer) -> Envelope {
     let command = &COMMANDS[index];
-    match Words::read(command, rest) {
+    let repeat: &[&str] = if command.path == ["model", "clean"] {
+        &["--refine-box"]
+    } else {
+        &[]
+    };
+    match Words::read_repeating(command, rest, repeat) {
         Ok(words) => words.envelope(command.name(), answer(&words)),
         Err(error) => Envelope {
             command: command.name(),
@@ -437,6 +450,21 @@ fn run_raking(rest: &[String]) -> Envelope {
     })
 }
 
+fn parse_box6(words: &Words, raw: &str) -> Result<[[f32; 3]; 2], Error> {
+    let vals: Vec<f32> = raw
+        .split(',')
+        .map(|s| s.trim().parse::<f32>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| words.wrong(format!("invalid box {raw:?}; use X0,Y0,Z0,X1,Y1,Z1")))?;
+    if vals.len() != 6 || vals.iter().any(|v| !v.is_finite()) {
+        return Err(words.wrong(format!("invalid box {raw:?}; use X0,Y0,Z0,X1,Y1,Z1")));
+    }
+    Ok([
+        [vals[0].min(vals[3]), vals[1].min(vals[4]), vals[2].min(vals[5])],
+        [vals[0].max(vals[3]), vals[1].max(vals[4]), vals[2].max(vals[5])],
+    ])
+}
+
 fn run_clean(rest: &[String]) -> Envelope {
     run(3, rest, |words| {
         let [input] = words.exactly("one raw heavy GLB")?;
@@ -448,8 +476,13 @@ fn run_clean(rest: &[String]) -> Envelope {
         let triangles = words.number("--triangles")?.unwrap_or(12_000_usize);
         let resolution = words.number("--resolution")?.unwrap_or(96_usize);
         let height_m = words.number("--height-m")?;
+        let mut boxes = Vec::new();
+        for (_, raw) in words.given().filter(|(f, _)| *f == "--refine-box") {
+            boxes.push(parse_box6(words, raw)?);
+        }
         let heavy = rendom_model::read(Path::new(input))?;
-        let (clean, report) = rendom_model::clean_heavy(&heavy, triangles, resolution, height_m)?;
+        let (clean, report) =
+            rendom_model::clean_heavy_refined(&heavy, triangles, resolution, height_m, &boxes)?;
         rendom_model::write(out_path, &clean)?;
         Ok((
             json!({

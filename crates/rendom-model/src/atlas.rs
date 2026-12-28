@@ -17,6 +17,12 @@ unsafe extern "C" {
         materials: *const u32,
         size: u32,
         padding: u32,
+        normal_dev: f32,
+        normal_seam: f32,
+        max_cost: f32,
+        roundness: f32,
+        straightness: f32,
+        max_chart_area: f32,
         info: *mut u32,
     ) -> *mut c_void;
     fn model_atlas_copy(
@@ -74,79 +80,186 @@ pub fn unwrap(
         u32::try_from(places.len()).map_err(|_| atlas_error("too many vertices or indices"))?;
     let count = u32::try_from(input.triangles.as_flattened().len())
         .map_err(|_| atlas_error("too many vertices or indices"))?;
-    let mut info = [0; 4];
-    // xatlas copies input, and only retains its own allocations on success.
-    let atlas = unsafe {
-        model_atlas(
-            places.as_flattened().as_ptr(),
-            normals.as_flattened().as_ptr(),
-            vertices,
-            input.triangles.as_flattened().as_ptr(),
-            count,
-            materials.as_ptr(),
-            size,
-            padding,
-            info.as_mut_ptr(),
-        )
+    let max_charts = (input.triangles.len() / 50).max(64);
+
+    // Try smooth angle-merged settings first; if folded overhangs cause UV overlaps,
+    // surgically detach only the overlapping triangles (via temporary xatlas face IDs)
+    // so the rest of the mesh keeps its large, clean, angle-merged charts.
+    let run_once = |normal_dev: f32,
+                    normal_seam: f32,
+                    max_cost: f32,
+                    roundness: f32,
+                    straightness: f32,
+                    max_chart_area: f32,
+                    face_mats: &[u32]|
+     -> Result<(Mesh, u32, Vec<i32>, f32, check::Check), Error> {
+        let mut info = [0; 4];
+        let atlas = unsafe {
+            model_atlas(
+                places.as_flattened().as_ptr(),
+                normals.as_flattened().as_ptr(),
+                vertices,
+                input.triangles.as_flattened().as_ptr(),
+                count,
+                face_mats.as_ptr(),
+                size,
+                padding,
+                normal_dev,
+                normal_seam,
+                max_cost,
+                roundness,
+                straightness,
+                max_chart_area,
+                info.as_mut_ptr(),
+            )
+        };
+        if atlas.is_null() {
+            return Err(atlas_error("packing did not return one atlas"));
+        }
+        let [width, height, verts_out, charts] = info;
+        let mut triangles = vec![[0u32; 3]; input.triangles.len()];
+        let mut source = vec![0; verts_out as usize];
+        let mut uv = vec![[0.0; 2]; verts_out as usize];
+        let mut chart = vec![-1; verts_out as usize];
+        unsafe {
+            model_atlas_copy(
+                atlas,
+                triangles.as_flattened_mut().as_mut_ptr(),
+                source.as_mut_ptr(),
+                uv.as_flattened_mut().as_mut_ptr(),
+                chart.as_mut_ptr(),
+            )
+        };
+        if chart.iter().any(|&i| i < 0)
+            || source.iter().any(|&i| i as usize >= input.corners.len())
+            || triangles.iter().flatten().any(|&i| i >= verts_out)
+        {
+            return Err(atlas_error("xatlas skipped invalid faces"));
+        }
+        if triangles
+            .iter()
+            .zip(&input.triangles)
+            .any(|(new, old)| new.map(|i| source[i as usize]) != *old)
+        {
+            return Err(atlas_error(
+                "xatlas did not preserve the input triangle corners",
+            ));
+        }
+        let extent = width.max(height) as f32 + 2.0 * padding as f32;
+        let mut mesh = input.clone();
+        mesh.triangles = triangles;
+        mesh.corners = source
+            .iter()
+            .zip(&uv)
+            .map(|(&i, &uv)| {
+                let mut c = input.corners[i as usize];
+                c.uv = uv.map(|v| (v + padding as f32) / extent);
+                c
+            })
+            .collect();
+        if !input.patterns.is_empty() {
+            mesh.patterns = source.iter().map(|&i| input.patterns[i as usize]).collect();
+        }
+        let audit = check(&mesh, size);
+        Ok((mesh, charts, chart, extent, audit))
     };
-    if atlas.is_null() {
-        return Err(atlas_error("packing did not return one atlas"));
-    }
-    let [width, height, vertices, charts] = info;
-    let mut triangles = vec![[0u32; 3]; input.triangles.len()];
-    let mut source = vec![0; vertices as usize];
-    let mut uv = vec![[0.0; 2]; vertices as usize];
-    let mut chart = vec![-1; vertices as usize];
-    // Bridge writes exactly the lengths reported in info, then releases the atlas.
-    unsafe {
-        model_atlas_copy(
-            atlas,
-            triangles.as_flattened_mut().as_mut_ptr(),
-            source.as_mut_ptr(),
-            uv.as_flattened_mut().as_mut_ptr(),
-            chart.as_mut_ptr(),
-        )
+
+    let (mut mesh, mut charts, mut chart, mut extent, mut audit) =
+        run_once(2.0, 4.0, 2.5, 0.08, 2.0, 0.0, &materials)?;
+    let is_good = |a: &check::Check| {
+        a.uv_faces == a.triangles
+            && a.uv_overlap_pairs == 0
+            && a.uv_outside_faces == 0
+            && a.uv_charts <= max_charts
     };
-    if chart.iter().any(|&i| i < 0)
-        || source.iter().any(|&i| i as usize >= input.corners.len())
-        || triangles.iter().flatten().any(|&i| i >= vertices)
-    {
-        return Err(atlas_error("xatlas skipped invalid faces"));
+    let mut best_params = (2.0_f32, 4.0_f32, 2.5_f32, 0.08_f32, 2.0_f32, 0.0_f32);
+    // 1. If chart count exceeds max_charts, relax angle/cost/straightness first to merge charts.
+    if audit.uv_charts > max_charts {
+        for &(nd, ns, mc, rnd, strw, mca) in &[
+            (1.0_f32, 1.5_f32, 4.5_f32, 0.04_f32, 0.8_f32, 0.0_f32),
+            (0.5, 1.0, 8.0, 0.02, 0.3, 0.0),
+            (0.25, 0.6, 16.0, 0.01, 0.1, 0.0),
+            (0.10, 0.3, 32.0, 0.005, 0.0, 0.0),
+        ] {
+            if let Ok((m2, c2, ch2, ex2, a2)) = run_once(nd, ns, mc, rnd, strw, mca, &materials)
+                && a2.uv_charts < audit.uv_charts
+            {
+                mesh = m2;
+                charts = c2;
+                chart = ch2;
+                extent = ex2;
+                audit = a2;
+                best_params = (nd, ns, mc, rnd, strw, mca);
+                if audit.uv_charts <= max_charts {
+                    break;
+                }
+            }
+        }
     }
-    if triangles
-        .iter()
-        .zip(&input.triangles)
-        .any(|(new, old)| new.map(|i| source[i as usize]) != *old)
-    {
-        return Err(atlas_error(
-            "xatlas did not preserve the input triangle corners",
-        ));
+    // 2. If LSCM folded a small set of undercut triangles, detach ONLY those faces
+    //    into separate xatlas face-material groups (leaving output materials untouched).
+    //    If folds persist after 4 passes, also relax chart merging on remaining faces so
+    //    carved capitals, vases, and rocks unwrap cleanly in one go.
+    if audit.uv_overlap_pairs > 0 {
+        let mut split_mats = materials.clone();
+        let mut next_mat = split_mats.iter().copied().max().unwrap_or(0) + 1;
+        let (mut nd, mut ns, mut mc, mut rnd, mut strw, mca) = best_params;
+        for pass in 0..8 {
+            let bad = check::overlapping_uv_faces(&mesh);
+            if bad.is_empty() {
+                break;
+            }
+            if pass >= 4 {
+                nd = nd.min(0.4);
+                ns = ns.min(0.8);
+                mc = mc.max(16.0);
+                rnd = rnd.min(0.01);
+                strw = strw.min(0.1);
+            }
+            for fi in bad {
+                split_mats[fi] = next_mat;
+                next_mat += 1;
+            }
+            let (m2, c2, ch2, ex2, a2) = run_once(nd, ns, mc, rnd, strw, mca, &split_mats)?;
+            mesh = m2;
+            charts = c2;
+            chart = ch2;
+            extent = ex2;
+            audit = a2;
+            if is_good(&audit) {
+                break;
+            }
+        }
+        if audit.uv_overlap_pairs == 0 && audit.uv_charts > max_charts {
+            for &(nd2, ns2, mc2, rnd2, str2) in &[
+                (0.2_f32, 0.5_f32, 20.0_f32, 0.01_f32, 0.05_f32),
+                (0.08, 0.25, 36.0, 0.005, 0.0),
+            ] {
+                if let Ok((m2, c2, ch2, ex2, a2)) =
+                    run_once(nd2, ns2, mc2, rnd2, str2, 0.0, &split_mats)
+                    && a2.uv_overlap_pairs == 0
+                    && a2.uv_charts < audit.uv_charts
+                {
+                    mesh = m2;
+                    charts = c2;
+                    chart = ch2;
+                    extent = ex2;
+                    audit = a2;
+                    if audit.uv_charts <= max_charts {
+                        break;
+                    }
+                }
+            }
+        }
     }
-    let extent = width.max(height) as f32 + 2.0 * padding as f32;
-    let mut mesh = input.clone();
-    mesh.triangles = triangles;
-    mesh.corners = source
-        .iter()
-        .zip(&uv)
-        .map(|(&i, &uv)| {
-            let mut c = input.corners[i as usize];
-            c.uv = uv.map(|v| (v + padding as f32) / extent);
-            c
-        })
-        .collect();
-    if !input.patterns.is_empty() {
-        mesh.patterns = source.iter().map(|&i| input.patterns[i as usize]).collect();
-    }
-    let audit = check(&mesh, size);
-    if audit.uv_faces != audit.triangles
-        || audit.uv_overlap_pairs != 0
-        || audit.uv_outside_faces != 0
-    {
+    if !is_good(&audit) {
         return Err(atlas_error(&format!(
-            "{} uncharted faces, {} UV overlap pairs, {} faces outside the atlas",
+            "{} uncharted faces, {} UV overlap pairs, {} faces outside the atlas, {} charts (max {})",
             audit.triangles - audit.uv_faces,
             audit.uv_overlap_pairs,
-            audit.uv_outside_faces
+            audit.uv_outside_faces,
+            audit.uv_charts,
+            max_charts
         )));
     }
 

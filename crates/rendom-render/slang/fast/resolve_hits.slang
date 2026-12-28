@@ -481,20 +481,23 @@ void reconstruct(uint2 vis, inout Ray ray, uint2 pixel, bool at_center, uint2 sa
         float3 local_norm = w.x * n0 + w.y * n1 + w.z * n2;
         float3 face = cross(e1, e2);
         if (dot(face, rd) > 0.0) face = -face;
-        if (is_lod)
-            face_normal = LOD_RECEIVER_FACE;
-        else if (dot(face, face) > 0.0)
+        float3 world_face = float3(0.0);
+        if (dot(face, face) > 0.0)
         {
 #if COPY_BITS
             float3 wf = in_copy
                 ? rotate(n.turn, rotate(body.rest_turn, normalize(face)) / m_grown)
                 : rotate(n.turn, normalize(face));
             if (in_copy) wf.z -= dot(k.lean, wf.xy);
-            face_normal = pack_normal(normalize(wf));
+            world_face = normalize(wf);
 #else
-            face_normal = pack_normal(rotate(m_turn, normalize(face)));
+            world_face = rotate(m_turn, normalize(face));
 #endif
         }
+        if (is_lod)
+            face_normal = LOD_RECEIVER_FACE;
+        else if (dot(face, face) > 0.0)
+            face_normal = pack_normal(world_face);
         if (dot(local_norm, local_norm) < 1e-8) local_norm = face;
         float side = dot(local_norm, face) < 0.0 ? -1.0 : 1.0;
         local_norm = normalize(side * local_norm);
@@ -506,6 +509,13 @@ void reconstruct(uint2 vis, inout Ray ray, uint2 pixel, bool at_center, uint2 sa
         shift -= w.x * min(dot(local_place - p0, sn0), 0.0) * sn0;
         shift -= w.y * min(dot(local_place - p1, sn1), 0.0) * sn1;
         shift -= w.z * min(dot(local_place - p2, sn2), 0.0) * sn2;
+        float face_len2 = dot(face, face);
+        float bend = face_len2 > 0.0 ? smoothstep(0.998, 0.985, dot(face * rsqrt(face_len2), local_norm)) : 0.0;
+        float3 lifted = local_place + shift;
+        float rem = 2.5 * bend * (w.x * max(dot(p0 - lifted, local_norm), 0.0)
+                                + w.y * max(dot(p1 - lifted, local_norm), 0.0)
+                                + w.z * max(dot(p2 - lifted, local_norm), 0.0));
+        shift += rem * local_norm;
 
 #if COPY_BITS
         float3 world_place = in_copy
@@ -515,6 +525,16 @@ void reconstruct(uint2 vis, inout Ray ray, uint2 pixel, bool at_center, uint2 sa
             ? rotate(n.turn, rotate(body.rest_turn, local_norm) / m_grown)
             : rotate(n.turn, local_norm);
         if (in_copy) world_norm.z -= dot(k.lean, world_norm.xy);
+        // When a multi-km mesh (or copy) sits far from the origin, mid + local_place cancels
+        // large float32 coordinates near the camera. Keep the hit past that ULP.
+        float3 wp_abs = abs(world_place);
+        float world_scale = max(wp_abs.x, max(wp_abs.y, wp_abs.z));
+        float3 ms_abs = in_copy
+            ? (abs(n.place) + abs(body.rest_place * k.scale * m_grown) + m_half * m_grown)
+            : (abs(mid) + half_size);
+        float mesh_scale = max(ms_abs.x, max(ms_abs.y, ms_abs.z));
+        if (mesh_scale > 2.0 * max(world_scale, 1.0) && dot(face, face) > 0.0)
+            world_place += world_face * (2e-6 * (mesh_scale - world_scale));
         hit.place = world_place;
         hit.distance = t;
         hit.normal = facingRay(normalize(world_norm), ray.way);
@@ -523,6 +543,12 @@ void reconstruct(uint2 vis, inout Ray ray, uint2 pixel, bool at_center, uint2 sa
             : patternPoint(mr, n, world_place);
 #else
         float3 world_place = mid + rotate(m_turn, local_place + shift);
+        float3 wp_abs = abs(world_place);
+        float world_scale = max(wp_abs.x, max(wp_abs.y, wp_abs.z));
+        float3 ms_abs = abs(mid) + half_size;
+        float mesh_scale = max(ms_abs.x, max(ms_abs.y, ms_abs.z));
+        if (mesh_scale > 2.0 * max(world_scale, 1.0) && dot(face, face) > 0.0)
+            world_place += world_face * (2e-6 * (mesh_scale - world_scale));
         hit.place = world_place;
         hit.distance = t;
         hit.normal = facingRay(rotate(m_turn, local_norm), ray.way);

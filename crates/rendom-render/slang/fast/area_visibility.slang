@@ -28,19 +28,32 @@ void areaBasis(float3 way, out float3 a, out float3 b)
     if (way.z < -0.99999) frame_of(way, a, b);
 }
 
+// Ratio of screen-space step to receiver-plane world step along a screen axis.
+// Prevents grazing floors and walls from over-estimating penumbra width in pixels.
+float screenForeshorten(float3 normal, float3 view, float3 axis)
+{
+    float vn = abs(dot(normal, view));
+    float an = dot(normal, axis);
+    return vn / max(sqrt(vn * vn + an * an), 1e-5);
+}
+
 float areaReceiverWeight(BounceGuide guide, Hit h, float3 point, uint packed, float plane)
 {
     uint key = receiverKey(h);
     if (guide.object == 0u || guide.object != key) return 0.0;
     float alignment = 1.0;
+    float ndot = 1.0;
     if (guide.normal != packed)
     {
         float3 normal = unpack_normal(guide.normal);
         plane = dot(normal, point);
-        alignment = smoothstep(0.94, 0.995, dot(normal, h.normal));
+        ndot = dot(normal, h.normal);
+        alignment = smoothstep(0.94, 0.995, ndot);
     }
     float separation = abs(guide.plane - plane);
-    float tolerance = 0.008 + 0.6 * frame.pixel * h.distance;
+    float sep = length(float2(4.0 * frame.pixel * h.distance, guide.distance - h.distance));
+    float curve = sep * (0.003 + 0.5 * sqrt(max(0.0, 1.0 - ndot * ndot)));
+    float tolerance = 0.008 + 0.6 * frame.pixel * h.distance + curve;
     return alignment * (1.0 - smoothstep(0.25, 1.0, separation / tolerance));
 }
 

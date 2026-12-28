@@ -6,9 +6,13 @@ use rendom_sheet::font::Typeface;
 
 use super::frame_store::{Band, HoverImage, Readiness, Thumbnail};
 use super::gizmo::{Gizmo, Handle, Mode};
-use super::path::{CameraPath, KeyPart, PathKey, focal_mm};
+use super::path::{CameraPath, KeyPart, ObjectPath, PathKey, focal_mm};
 use super::range::Range;
 use super::style::look::*;
+use super::track::{
+    AUTO_KEY_WIDTH, BoxSelect, KeyTrack, KeyTrackData, StretchState, TRACK_HEIGHT,
+    paint_auto_key_icon,
+};
 use std::sync::Arc;
 
 pub(super) use super::style::look::ROW_HEIGHT;
@@ -23,11 +27,31 @@ pub(super) enum MorePage {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum KeyMenuAction {
+    Copy,
+    Delete,
+    ToggleCorner,
+    CycleEase,
+    StretchUp,
+    StretchDown,
+}
+
+const KEY_MENU_ACTIONS: [(KeyMenuAction, &str); 6] = [
+    (KeyMenuAction::Copy, "Copy key"),
+    (KeyMenuAction::Delete, "Delete key"),
+    (KeyMenuAction::ToggleCorner, "Toggle Corner"),
+    (KeyMenuAction::CycleEase, "Cycle Speed"),
+    (KeyMenuAction::StretchUp, "Stretch ×1.25"),
+    (KeyMenuAction::StretchDown, "Stretch ×0.75"),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Menu {
     Quality,
     Resolution,
     View,
     More(MorePage),
+    KeyMore,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -59,6 +83,7 @@ pub(super) enum Choice {
     Camera(bool),
     Path,
     View(rendom_render::View),
+    KeyMenu(KeyMenuAction),
     Dismiss,
 }
 
@@ -128,11 +153,15 @@ pub(super) struct Timeline {
     camera: Surface,
     path_button: Surface,
     path_overlay: Surface,
+    object_path: Surface,
+    key_track: Surface,
     badge: Surface,
     preview: Surface,
     marker: [Surface; 5],
     gizmo: Surface,
     inspector: Surface,
+    dirty_bar: Surface,
+    superseded_bar: Surface,
     font: Typeface,
 }
 
@@ -151,11 +180,15 @@ impl Default for Timeline {
             camera: Surface::default(),
             path_button: Surface::default(),
             path_overlay: Surface::default(),
+            object_path: Surface::default(),
+            key_track: Surface::default(),
             badge: Surface::default(),
             preview: Surface::default(),
             marker: std::array::from_fn(|_| Surface::default()),
             gizmo: Surface::default(),
             inspector: Surface::default(),
+            dirty_bar: Surface::default(),
+            superseded_bar: Surface::default(),
             font: Typeface::from_bytes(font),
         }
     }
@@ -182,10 +215,23 @@ pub(super) struct View<'a> {
     pub details: bool,
     pub outline: Option<([i32; 4], &'a str)>,
     pub camera_path: Option<(&'a CameraPath, Option<usize>, Option<usize>)>,
+    pub object_path: Option<(&'a ObjectPath, Option<usize>, Option<usize>)>,
+    pub key_track: Option<(
+        &'a KeyTrack,
+        &'a KeyTrackData,
+        &'a [usize],
+        Option<BoxSelect>,
+        Option<&'a StretchState>,
+        Option<i32>,
+        bool,
+        &'a rendom_core::FilmTime,
+    )>,
+    pub auto_key: bool,
     pub gizmo: Option<(&'a Gizmo, Option<Handle>)>,
     pub inspector: Option<Inspector>,
     pub key_inspector: Option<KeyInspector>,
     pub dirty_bar: Option<DirtyBar>,
+    pub superseded_bar: Option<(SupersededBar, &'a str)>,
     pub selected_key: Option<&'a PathKey>,
     pub key_part: KeyPart,
     pub path_visible: bool,
@@ -200,6 +246,8 @@ pub(super) struct View<'a> {
 
 #[derive(Clone)]
 pub(super) enum InspectorAction {
+    ToggleAutoKey,
+    ToggleExpand,
     Mode(Mode),
     Drop,
     Copy,
@@ -211,7 +259,11 @@ pub(super) enum InspectorAction {
 /// The same physical rectangles drive the inspector painter and hit testing.
 #[derive(Clone, Copy)]
 pub(super) struct Inspector {
-    bounds: [i32; 4],
+    pub bounds: [i32; 4],
+    pub compact: bool,
+    pub expanded: bool,
+    pub disclosure: [i32; 4],
+    pub auto_key: [i32; 4],
     modes: [[i32; 4]; 3],
     actions: [[i32; 4]; 4],
     undo: [i32; 4],
@@ -222,39 +274,103 @@ pub(super) struct Inspector {
 }
 
 impl Inspector {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         layout: Layout,
         centre: Option<[f32; 2]>,
+        subject: Option<[i32; 4]>,
         dirty: bool,
         can_undo: bool,
         three_axes: bool,
+        track_height: i32,
+        expanded: bool,
     ) -> Self {
         let inset = layout.px(INSPECTOR_INSET);
         let pad = layout.px(INSPECTOR_PADDING);
         let width = layout.px(INSPECTOR_WIDTH);
         let inner = width - 2 * pad;
-        let mode_y = pad + layout.px(24.0);
+        let btn_h = layout.px(CONTROL_HEIGHT);
+        let mode_y = pad + btn_h + layout.px(8.0);
         let mode_h = layout.px(INSPECTOR_MODE_HEIGHT);
         let values_y = mode_y + mode_h + layout.px(10.0);
         let actions_y = values_y + layout.px(if three_axes { 70.0 } else { 36.0 });
-        let btn_h = layout.px(CONTROL_HEIGHT);
         let buttons_y = actions_y + btn_h + layout.px(8.0);
-        let height = buttons_y + btn_h + pad;
-        let y = inset + layout.px(TOP_CONTROL_HEIGHT + TOP_CONTROL_GAP);
-        let clear = layout.px(INSPECTOR_CLEARANCE + GIZMO_ARM) as f32;
-        let collides = centre.is_some_and(|[x, cy]| {
-            x <= (inset + width) as f32 + clear
-                && cy >= y as f32 - clear
-                && cy <= (y + height) as f32 + clear
-        });
-        let (x, y) = if collides {
-            (
-                layout.width - inset - width,
-                (layout.top - inset - height).max(y),
-            )
+        let full_height = buttons_y + btn_h + pad;
+        let compact_height = btn_h + 2 * pad; // 56 logical px
+
+        let top_y = if layout.top_group_fits() {
+            inset + layout.px(TOP_CONTROL_HEIGHT + TOP_CONTROL_GAP)
         } else {
-            (inset, y)
+            inset
         };
+        let ui_bottom = (layout.top - track_height).max(top_y + compact_height);
+        let left_x = inset;
+        let right_x = (layout.width - inset - width).max(inset);
+        let clear = layout.px(INSPECTOR_CLEARANCE) as f32;
+        let gizmo_clear = layout.px(INSPECTOR_CLEARANCE + GIZMO_ARM) as f32;
+
+        let overlaps_subject = |rect: [i32; 4]| -> bool {
+            let [rx, ry, rw, rh] = rect;
+            let hits_gizmo = centre.is_some_and(|[gx, gy]| {
+                gx >= rx as f32 - gizmo_clear
+                    && gx <= (rx + rw) as f32 + gizmo_clear
+                    && gy >= ry as f32 - gizmo_clear
+                    && gy <= (ry + rh) as f32 + gizmo_clear
+            });
+            let hits_box = subject.is_some_and(|[sx0, sy0, sx1, sy1]| {
+                (rx as f32) < (sx1 as f32 + clear)
+                    && ((rx + rw) as f32) > (sx0 as f32 - clear)
+                    && (ry as f32) < (sy1 as f32 + clear)
+                    && ((ry + rh) as f32) > (sy0 as f32 - clear)
+            });
+            hits_gizmo || hits_box
+        };
+
+        let full_bottom_y = ui_bottom - inset - full_height;
+        let full_fits_vert = top_y + full_height <= ui_bottom - inset;
+        let full_corners = [
+            (left_x, top_y),
+            (right_x, top_y),
+            (right_x, full_bottom_y),
+            (left_x, full_bottom_y),
+        ];
+        let clear_full = if full_fits_vert {
+            full_corners.into_iter().find(|&(cx, cy)| {
+                cy >= top_y
+                    && cy + full_height <= ui_bottom - inset
+                    && !overlaps_subject([cx, cy, width, full_height])
+            })
+        } else {
+            None
+        };
+
+        let compact = clear_full.is_none() && !expanded;
+        let height = if compact { compact_height } else { full_height };
+        let (x, y) = if let Some(pos) = clear_full {
+            pos
+        } else if compact {
+            let c_bottom = (ui_bottom - inset - compact_height).max(top_y);
+            let candidates = [
+                (left_x, top_y),
+                (right_x, top_y),
+                (left_x, c_bottom),
+                (right_x, c_bottom),
+            ];
+            candidates
+                .into_iter()
+                .find(|&(cx, cy)| !overlaps_subject([cx, cy, width, compact_height]))
+                .unwrap_or((left_x, top_y))
+        } else {
+            // Explicit transient expansion when user clicked the compact header
+            let exp_y = top_y.min((ui_bottom - inset - full_height).max(inset));
+            (left_x, exp_y)
+        };
+
+        let ak_w = layout.px(AUTO_KEY_WIDTH);
+        let auto_key = [x + width - pad - ak_w, y + pad, ak_w, btn_h];
+        // Compact header layout: pad(12) + name(70) + gap(8) + chevron(16) + gap(8) + Auto key(84) + pad(12) = 210
+        let disclosure_w = (auto_key[0] - (x + pad) - layout.px(8.0)).max(layout.px(48.0));
+        let disclosure = [x + pad, y + pad, disclosure_w, btn_h];
         let gap = layout.px(CAMERA_SEGMENT_GAP);
         let pill = (inner - 2 * gap) / 3;
         let modes = [
@@ -286,6 +402,10 @@ impl Inspector {
         let undo_x = save_x - action_gap - undo_w;
         Self {
             bounds: [x, y, width, height],
+            compact,
+            expanded: clear_full.is_none() && expanded,
+            disclosure,
+            auto_key,
             modes,
             actions,
             undo: [undo_x, y + buttons_y, undo_w, btn_h],
@@ -301,6 +421,15 @@ impl Inspector {
     }
 
     pub fn hit(self, x: f32, y: f32) -> Option<InspectorAction> {
+        if contains_rect(self.auto_key, x, y) {
+            return Some(InspectorAction::ToggleAutoKey);
+        }
+        if (self.compact || self.expanded) && contains_rect(self.disclosure, x, y) {
+            return Some(InspectorAction::ToggleExpand);
+        }
+        if self.compact {
+            return None;
+        }
         for (rect, mode) in self.modes.into_iter().zip([Mode::Move, Mode::Rotate, Mode::Scale]) {
             if contains_rect(rect, x, y) {
                 return Some(InspectorAction::Mode(mode));
@@ -356,6 +485,7 @@ impl KeyInspector {
         gizmo_centre: Option<[f32; 2]>,
         dirty: bool,
         can_undo: bool,
+        track_height: i32,
     ) -> Self {
         let inset = layout.px(INSPECTOR_INSET);
         let pad = layout.px(INSPECTOR_PADDING);
@@ -369,7 +499,7 @@ impl KeyInspector {
         let buttons_y = curve_y + btn_h + layout.px(8.0);
         let height = buttons_y + btn_h + pad;
         let top_y = inset + layout.px(TOP_CONTROL_HEIGHT + TOP_CONTROL_GAP);
-        let bottom_y = (layout.top - inset - height).max(top_y);
+        let bottom_y = (layout.top - track_height - inset - height).max(top_y);
         let left_x = inset;
         let right_x = (layout.width - inset - width).max(inset);
         let path_clear = layout.px(INSPECTOR_CLEARANCE) as f32;
@@ -464,14 +594,14 @@ pub(super) struct DirtyBar {
 }
 
 impl DirtyBar {
-    pub fn new(layout: Layout, can_undo: bool) -> Self {
+    pub fn new(layout: Layout, can_undo: bool, track_height: i32) -> Self {
         let inset = layout.px(INSPECTOR_INSET);
         let pad = layout.px(INSPECTOR_PADDING);
         let width = layout.px(INSPECTOR_WIDTH);
         let btn_h = layout.px(CONTROL_HEIGHT);
         let height = btn_h + 2 * pad; // 56 logical px
         let x = (layout.width - inset - width).max(inset);
-        let y = (layout.top - inset - height).max(inset);
+        let y = (layout.top - track_height - inset - height).max(inset);
         let save_w = layout.px(48.0);
         let undo_w = layout.px(40.0);
         let gap = layout.px(6.0);
@@ -494,6 +624,99 @@ impl DirtyBar {
             Some(super::edit::Action::Save)
         } else if self.can_undo && contains_rect(self.undo, x, y) {
             Some(super::edit::Action::Undo)
+        } else {
+            None
+        }
+    }
+}
+
+/// Click action on the persistent bottom-left "Mine again" bar when another author overwrote
+/// an owner value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum SupersededAction {
+    MineAgain,
+    Dismiss,
+}
+
+/// Persistent 30px bottom-left bar (the dock tokens of the play window, panel id 18) shown whenever another
+/// author's later write superseded an owner value, staying visible until answered.
+#[derive(Clone, Copy)]
+pub(super) struct SupersededBar {
+    pub bounds: [i32; 4],
+    pub reclaim: [i32; 4],
+    pub dismiss: [i32; 4],
+}
+
+impl SupersededBar {
+    pub fn new(
+        layout: Layout,
+        label: &str,
+        has_note_below: bool,
+        avoid_right: Option<[i32; 4]>,
+        track_height: i32,
+    ) -> Self {
+        let inset = layout.px(BADGE_INSET);
+        let height = layout.px(BADGE_HEIGHT);
+        let gap_y = layout.px(NOTE_GAP);
+        let pad = layout.px(BADGE_PAD);
+        let right_pad = layout.px(1.0);
+        let btn_h = layout.px(28.0);
+        let dismiss_w = layout.px(28.0);
+        let reclaim_w = layout.px(74.0);
+        let btn_gap = layout.px(6.0);
+        let dot_and_gaps = layout.px(6.0 + 8.0 + 10.0);
+        let label_w = layout.px((label.chars().count() as f32 * 6.8).max(48.0));
+        let ideal_w = pad + dot_and_gaps + label_w + reclaim_w + btn_gap + dismiss_w + right_pad;
+        let hard_max = layout
+            .px(NOTE_MAX_WIDTH)
+            .min((layout.width - 2 * inset).max(layout.px(180.0)));
+        let stack = if has_note_below {
+            height + layout.px(6.0)
+        } else {
+            0
+        };
+        let x = inset;
+        let mut y = (layout.top - track_height - gap_y - height - stack).max(inset);
+        let mut width = ideal_w.min(hard_max);
+        if let Some([rx, ry, _rw, rh]) = avoid_right {
+            let clearance = layout.px(12.0);
+            let overlaps_y = y < ry + rh && y + height > ry;
+            if overlaps_y && x + width + clearance > rx {
+                let avail = rx - x - clearance;
+                let min_comfortable = pad
+                    + dot_and_gaps
+                    + layout.px(72.0)
+                    + reclaim_w
+                    + btn_gap
+                    + dismiss_w
+                    + right_pad;
+                if avail >= min_comfortable {
+                    width = width.min(avail);
+                } else {
+                    // Too narrow to sit beside Inspector without overlap: place above Inspector.
+                    y = (ry - clearance - height).max(inset);
+                }
+            }
+        }
+        let btn_y = y + (height - btn_h) / 2;
+        let dismiss_x = x + width - right_pad - dismiss_w;
+        let reclaim_x = dismiss_x - btn_gap - reclaim_w;
+        Self {
+            bounds: [x, y, width, height],
+            reclaim: [reclaim_x, btn_y, reclaim_w, btn_h],
+            dismiss: [dismiss_x, btn_y, dismiss_w, btn_h],
+        }
+    }
+
+    pub fn contains(self, x: f32, y: f32) -> bool {
+        contains_rect(self.bounds, x, y)
+    }
+
+    pub fn hit(self, x: f32, y: f32) -> Option<SupersededAction> {
+        if contains_rect(self.reclaim, x, y) {
+            Some(SupersededAction::MineAgain)
+        } else if contains_rect(self.dismiss, x, y) {
+            Some(SupersededAction::Dismiss)
         } else {
             None
         }
@@ -527,12 +750,12 @@ pub(super) struct Controls<'a> {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Layout {
-    width: i32,
-    top: i32,
-    height: i32,
-    scale: f32,
-    left: i32,
-    right: i32,
+    pub(super) width: i32,
+    pub(super) top: i32,
+    pub(super) height: i32,
+    pub(super) scale: f32,
+    pub(super) left: i32,
+    pub(super) right: i32,
     inset: i32,
     gap: i32,
     narrow: bool,
@@ -633,7 +856,7 @@ impl Layout {
         (layout.left + px(PLAYHEAD_CATCH) < layout.right).then_some(layout)
     }
 
-    fn px(self, value: f32) -> i32 {
+    pub(super) fn px(self, value: f32) -> i32 {
         (value * self.scale).round() as i32
     }
 
@@ -788,6 +1011,7 @@ impl Layout {
             Menu::Resolution | Menu::More(MorePage::Resolution) => RESOLUTIONS.len(),
             Menu::View => rendom_render::View::ALL.len(),
             Menu::More(MorePage::Root) => self.more_root_items().len(),
+            Menu::KeyMore => KEY_MENU_ACTIONS.len(),
         };
         let reason = if matches!(menu, Menu::Quality | Menu::More(MorePage::Quality)) && fluid {
             px(42.0)
@@ -803,12 +1027,18 @@ impl Layout {
             let top = ty + px(TOP_CONTROL_HEIGHT + MENU_GAP);
             let avail = (self.top - top - edge).max(px(MENU_ITEM_HEIGHT) + 2 * inset);
             (tx, top, avail)
+        } else if menu == Menu::KeyMore {
+            let track_top = (self.top - px(TRACK_HEIGHT)).max(edge);
+            let avail = (track_top - px(MENU_GAP) - edge).max(px(MENU_ITEM_HEIGHT) + 2 * inset);
+            let h = full_height.min(avail);
+            let ax = self.width - self.inset;
+            (ax - width, (track_top - px(MENU_GAP) - h).max(edge), avail)
         } else {
             let target = match menu {
                 Menu::Quality => Choice::Menu(Menu::Quality),
                 Menu::Resolution => Choice::Menu(Menu::Resolution),
                 Menu::More(_) => Choice::MoreToggle,
-                Menu::View => unreachable!(),
+                Menu::View | Menu::KeyMore => unreachable!(),
             };
             let (ax, aw) = self
                 .control_bounds(target)
@@ -892,6 +1122,9 @@ impl Layout {
                             MoreItem::Transport(button) => Choice::Transport(button),
                         })
                     }
+                    Menu::KeyMore => KEY_MENU_ACTIONS
+                        .get(index)
+                        .map(|(act, _)| Choice::KeyMenu(*act)),
                 }
                 .or(Some(Choice::Dismiss));
             }
@@ -1813,6 +2046,21 @@ impl Timeline {
                 );
             }
         }
+        if let Some((object_path, selected, hovered)) = view.object_path
+            && let Some([x0, y0, x1, y1]) = object_path.bounds
+        {
+            let w = x1 - x0;
+            let h = y1 - y0;
+            if w > 0 && h > 0 {
+                let mut canvas =
+                    Canvas::new(w as u32, h as u32, BACKGROUND)?.with_background_alpha(0);
+                object_path.paint(&mut canvas, font, [x0 as f32, y0 as f32], selected, hovered);
+                panels.push(
+                    self.object_path
+                        .finish(17, (x0 as u32, y0 as u32), canvas, 0, 255)?,
+                );
+            }
+        }
         if let Some((gizmo, active)) = view.gizmo {
             let margin = px(GIZMO_ARM + GIZMO_END + 4.0 * HELP_LABEL);
             let [cx, cy] = gizmo.centre.map(|v| v.round() as i32);
@@ -1829,7 +2077,11 @@ impl Timeline {
                     .with_background_alpha(0);
                 let avoid = view
                     .camera_path
-                    .and_then(|(p, sel, _)| p.selected_avoid_rect(sel, font));
+                    .and_then(|(p, sel, _)| p.selected_avoid_rect(sel, font))
+                    .or_else(|| {
+                        view.object_path
+                            .and_then(|(p, sel, _)| p.selected_avoid_rect(sel, font))
+                    });
                 gizmo.paint(&mut canvas, font, [x as f32, y as f32], active, avoid);
                 panels.push(
                     self.gizmo
@@ -1843,8 +2095,101 @@ impl Timeline {
             let edge = px(PANEL_EDGE_WIDTH).max(1);
             let radius = px(PANEL_RADIUS);
             let mut canvas = panel(width, height, radius, edge, OVERLAY_PANEL)?;
-            let name = fit_label(font, name, MAIN_LABEL * scale, (width - 2 * pad) as usize);
-            font.draw(&mut canvas, pad, pad, &name, MAIN_LABEL * scale, MAIN_TEXT);
+            let show_disclosure = place.compact || place.expanded;
+            let disc_hov = show_disclosure
+                && view
+                    .pointer
+                    .is_some_and(|(mx, my)| contains_rect(place.disclosure, mx, my));
+            if disc_hov {
+                let [dx, dy, dw, dh] = place.disclosure;
+                rounded(
+                    &mut canvas,
+                    dx - x,
+                    dy - y,
+                    dw,
+                    dh,
+                    px(BUTTON_RADIUS),
+                    HOVER_FILL,
+                );
+            }
+            let name_max_w = if show_disclosure {
+                px(70.0).max(24) as usize
+            } else {
+                (place.auto_key[0] - (x + pad) - px(8.0)).max(24) as usize
+            };
+            let name = fit_label(font, name, MAIN_LABEL * scale, name_max_w);
+            font.draw(
+                &mut canvas,
+                pad,
+                pad + px((CONTROL_HEIGHT - 18.0) / 2.0),
+                &name,
+                MAIN_LABEL * scale,
+                MAIN_TEXT,
+            );
+            if show_disclosure {
+                let chev_icon = if place.expanded {
+                    &icons::CHEVRON_UP
+                } else {
+                    &icons::CHEVRON_DOWN
+                };
+                // 12 pad + 70 name + 8 gap + 8 half-chevron = 98 logical px center
+                chev_icon.paint(
+                    &mut canvas,
+                    pad + px(70.0 + 8.0 + 8.0),
+                    pad + px(CONTROL_HEIGHT / 2.0),
+                    px(CHEVRON_SIZE),
+                    if disc_hov { MAIN_TEXT } else { SECONDARY_TEXT },
+                );
+            }
+            // Quiet Auto key toggle in Inspector header (84x32, no red REC)
+            let [akx, aky, akw, akh] = place.auto_key;
+            let ak_hov = view
+                .pointer
+                .is_some_and(|(mx, my)| contains_rect(place.auto_key, mx, my));
+            let ak_pressed = ak_hov && view.controls.pressed.is_some();
+            let ak_fill = if ak_pressed {
+                Some(PRESSED_FILL)
+            } else if view.auto_key {
+                Some(ACTIVE_DARK_FILL)
+            } else if ak_hov {
+                Some(HOVER_FILL)
+            } else {
+                None
+            };
+            if let Some(fill) = ak_fill {
+                rounded(
+                    &mut canvas,
+                    akx - x,
+                    aky - y,
+                    akw,
+                    akh,
+                    px(BUTTON_RADIUS),
+                    fill,
+                );
+            }
+            let ak_ink = if view.auto_key {
+                ACTIVE_ORANGE
+            } else if ak_hov {
+                MAIN_TEXT
+            } else {
+                SECONDARY_TEXT
+            };
+            paint_auto_key_icon(
+                &mut canvas,
+                akx - x + px(14.0),
+                aky - y + akh / 2,
+                scale,
+                ak_ink,
+            );
+            font.draw(
+                &mut canvas,
+                akx - x + px(28.0),
+                aky - y + px((CONTROL_HEIGHT - 14.0) / 2.0),
+                "Auto key",
+                HELP_LABEL * scale,
+                ak_ink,
+            );
+            if !place.compact {
             for (rect, mode) in place
                 .modes
                 .into_iter()
@@ -2060,6 +2405,7 @@ impl Timeline {
                     size,
                     ink,
                 );
+            }
             }
             panels.push(
                 self.inspector
@@ -2292,7 +2638,8 @@ impl Timeline {
                 self.inspector
                     .finish(14, (x as u32, y as u32), canvas, radius, 255)?,
             );
-        } else if let Some(bar) = view.dirty_bar {
+        }
+        if let Some(bar) = view.dirty_bar {
             let [x, y, width, height] = bar.bounds;
             let pad = px(INSPECTOR_PADDING);
             let edge = px(PANEL_EDGE_WIDTH).max(1);
@@ -2348,8 +2695,8 @@ impl Timeline {
                 );
             }
             panels.push(
-                self.inspector
-                    .finish(14, (x as u32, y as u32), canvas, radius, 255)?,
+                self.dirty_bar
+                    .finish(18, (x as u32, y as u32), canvas, radius, 255)?,
             );
         }
         let mut loop_hint = None;
@@ -2503,7 +2850,47 @@ impl Timeline {
                 self.row
                     .finish(0, (0, layout.top as u32), canvas, 0, view.opacity)?,
             );
+            if let Some((track, data, selected, box_sel, stretch_st, snap_x, track_pressed, time)) =
+                view.key_track
+            {
+                let [tx, ty, tw, th] = track.bounds;
+                if tw > 0 && th > 0 {
+                    let mut tcanvas = Canvas::new(tw as u32, th as u32, OVERLAY_PANEL)?
+                        .with_background_alpha(OVERLAY_ALPHA);
+                    track.paint(
+                        &mut tcanvas,
+                        font,
+                        layout,
+                        view.range,
+                        view.cursor_frame,
+                        &view.span.strikes,
+                        data,
+                        selected,
+                        view.auto_key,
+                        view.pointer,
+                        track_pressed,
+                        box_sel,
+                        stretch_st,
+                        snap_x,
+                        time,
+                    );
+                    panels.push(self.key_track.finish(
+                        16,
+                        (tx.max(0) as u32, ty.max(0) as u32),
+                        tcanvas,
+                        0,
+                        view.opacity,
+                    )?);
+                }
+            }
         }
+
+        let track_h = if view.opacity != 0 && view.key_track.is_some() {
+            px(TRACK_HEIGHT)
+        } else {
+            0
+        };
+        let ui_bottom = layout.top - track_h;
 
         let detail = || {
             let cut = view
@@ -2554,13 +2941,73 @@ impl Timeline {
                 label,
                 color,
             );
+            let note_bottom = match view.dirty_bar {
+                Some(bar) if px(BADGE_INSET) + width + px(8.0) > bar.bounds[0] => bar.bounds[1],
+                _ => ui_bottom,
+            };
             let at = (
                 px(BADGE_INSET) as u32,
-                (layout.top - height - px(NOTE_GAP)).max(0) as u32,
+                (note_bottom - height - px(NOTE_GAP)).max(0) as u32,
             );
             panels.push(
                 self.note
                     .finish(1, at, canvas, px(BUTTON_RADIUS), view.opacity)?,
+            );
+        }
+
+        if let Some((bar, text)) = view.superseded_bar {
+            let [bx, by, width, height] = bar.bounds;
+            let radius = px(BUTTON_RADIUS);
+            let mut canvas = Canvas::new(width as u32, height as u32, OVERLAY_PANEL)?
+                .with_background_alpha(OVERLAY_ALPHA);
+            let dot = px(6.0);
+            rounded(
+                &mut canvas,
+                px(BADGE_PAD),
+                (height - dot) / 2,
+                dot,
+                dot,
+                dot / 2,
+                ACTIVE_ORANGE,
+            );
+            let text_left = px(BADGE_PAD + BADGE_GAP + 6.0);
+            let reclaim_local_x = bar.reclaim[0] - bx;
+            let label_size = TIME_LABEL * scale;
+            let max_text = (reclaim_local_x - text_left - px(BADGE_GAP)).max(px(40.0));
+            let fitted = fit_text(font, text, label_size, max_text);
+            font.draw(
+                &mut canvas,
+                text_left,
+                px((BADGE_HEIGHT - 16.0) / 2.0),
+                &fitted,
+                label_size,
+                MAIN_TEXT,
+            );
+            let hover_pt = view.pointer;
+            let draw_btn = |canvas: &mut Canvas, rect: [i32; 4], caption: &str, primary: bool| {
+                let rx = rect[0] - bx;
+                let ry = rect[1] - by;
+                let hovered = hover_pt.is_some_and(|(px_, py_)| contains_rect(rect, px_, py_));
+                let fill = if hovered { HOVER_FILL } else { MENU };
+                rounded(canvas, rx, ry, rect[2], rect[3], radius, fill);
+                let tw = font.measure(caption, label_size).0 as i32;
+                let tx = rx + (rect[2] - tw) / 2;
+                let ty = ry + (rect[3] - px(15.0)) / 2;
+                font.draw(
+                    canvas,
+                    tx,
+                    ty,
+                    caption,
+                    label_size,
+                    if primary { MAIN_TEXT } else { SECONDARY_TEXT },
+                );
+            };
+            draw_btn(&mut canvas, bar.reclaim, "Mine again", true);
+            draw_btn(&mut canvas, bar.dismiss, "×", false);
+            // Persistent opacity 255 independent of fullscreen transport fade until answered.
+            panels.push(
+                self.superseded_bar
+                    .finish(18, (bx as u32, by as u32), canvas, radius, 255)?,
             );
         }
 
@@ -2761,7 +3208,7 @@ impl Timeline {
             let inset = px(MENU_EDGE_INSET);
             let x = (preview.x.round() as i32 - width / 2)
                 .clamp(inset, (layout.width - width - inset).max(inset));
-            let y = (layout.top - height - px(PREVIEW_GAP)).max(0);
+            let y = (ui_bottom - height - px(PREVIEW_GAP)).max(0);
             let mut canvas = panel(
                 width,
                 height,
@@ -3004,6 +3451,11 @@ impl Timeline {
                                 row(i, label, None, Choice::Transport(button), false, true);
                             }
                         }
+                    }
+                }
+                Menu::KeyMore => {
+                    for (i, &(act, label)) in KEY_MENU_ACTIONS.iter().enumerate() {
+                        row(i, label, None, Choice::KeyMenu(act), false, true);
                     }
                 }
             }

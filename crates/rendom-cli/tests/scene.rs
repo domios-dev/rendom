@@ -414,6 +414,11 @@ const CHANGES: &[(&str, bool)] = &[
     ("scene motion add west arrival land=1.0 flight=0.6 from=[12,0,12]", false),
     ("scene motion set west.fly.flight 0.5", false),
     ("scene motion rm west", false),
+    ("scene motion keys cube \"0s at=1,0,0.5 ; 1s at=2,0,0.5\"", false),
+    ("scene motion move cube 1 +0.25s", true),
+    ("scene motion stretch cube 0..1 1.5", true),
+    ("scene motion copy cube 0 --to 3s", false),
+    ("scene motion delete cube 0", true),
     ("clock import lines2.json takes", false),
     ("clock set flash --on \"a1:tower\"", false),
     ("clock set a2 --start 2.5", false),
@@ -454,7 +459,14 @@ fn every_change_needs_a_name_has_a_dry_run_and_changes_nothing_when_said_twice()
     assert!(expected.len() >= 18, "{expected:?}");
 
     for (line, is_step) in CHANGES {
-        let film = if line.starts_with("clock") { Film::voice() } else { Film::castle() };
+        let of_keys = |verb: &str| line.starts_with(&format!("scene motion {verb} "));
+        let film = if line.starts_with("clock") {
+            Film::voice()
+        } else if ["keys", "move", "stretch", "copy", "delete"].into_iter().any(of_keys) {
+            Film::boxes()
+        } else {
+            Film::castle()
+        };
         film.write("lines2.json", r#"[[0.5, "a1", "Tall tower"]]"#);
         if line.starts_with("screen ") {
             let size = rendom_image::Extent2D::new(9, 16).unwrap();
@@ -467,6 +479,13 @@ fn every_change_needs_a_name_has_a_dry_run_and_changes_nothing_when_said_twice()
         }
         if line.starts_with("scene motion set ") || line.starts_with("scene motion rm ") {
             film.ok("scene motion add west arrival land=1.0 flight=0.6 from=[12,0,12] --by anna");
+        }
+        if of_keys("keys") {
+            // The history of this film begins with its first change.
+            film.ok("scene set cube.yaw 3 --by anna");
+        }
+        if ["move", "stretch", "copy", "delete"].into_iter().any(of_keys) {
+            film.ok("scene motion keys cube \"0s at=1,0,0.5 ; 1s at=2,0,0.5 ; 2s at=1,0,0.5\" --by anna");
         }
         if line.starts_with("scene mesh ") {
             std::fs::write(film.path("stone.glb"), include_bytes!("../../../tests/fixtures/mesh/stone.glb")).unwrap();
@@ -823,6 +842,8 @@ const CASES: &[Case] = &[
     (Film::boxes, &[], "scene letters add title text=Oak font=none.ttf height=0.5 on=floor --by anna", 3, "letters.font_not_found"),
     (Film::boxes, &[], "scene motion add cube arival land=1.0 --by anna", 3, "operator.unknown"),
     (Film::boxes, &[], "scene motion add cube arrival --by anna", 6, "operator.parameter"),
+    (Film::boxes, &[], "scene motion delete cube 0 --by anna", 6, "keys.invalid"),
+    (Film::castle, &[], "scene motion keys west \"0s at=20,0,12\" --by anna", 6, "keys.invalid"),
     (Film::boxes, &[], "scene motion add cube arrival land=1.0 fligt=0.5 --by anna", 6, "knob.unknown"),
     (Film::boxes, &[], "scene motion add cube arrival land=1.0 flight=9999 --by anna", 6, "knob.outside"),
     (

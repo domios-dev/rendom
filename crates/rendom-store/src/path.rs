@@ -468,6 +468,166 @@ pub fn set_path(scene: &mut Value, path: &str, value: Value) -> Result<(), Store
     }
 }
 
+/// Remove a key at a dot-separated `<name>.<key>[.<subkey>...]` path on `scene`.
+/// Returns `Ok(true)` if the key existed and was removed, `Ok(false)` if it was already absent.
+pub fn unset_path(scene: &mut Value, path: &str) -> Result<bool, StoreError> {
+    let segs = parse_path(path)?;
+    let Some(loc) = locate_root(scene, segs[0]) else {
+        return Ok(false);
+    };
+    if segs.len() == 1 {
+        return match loc {
+            TargetLocation::TopLevel { key } => Ok(scene
+                .as_object_mut()
+                .and_then(|root| root.remove(&key))
+                .is_some()),
+            _ => {
+                remove_item(scene, segs[0])?;
+                Ok(true)
+            }
+        };
+    }
+
+    let mut cur: &mut Value = match loc {
+        TargetLocation::ArrayItem { coll, index } => &mut scene[coll][index],
+        TargetLocation::MapItem { coll, key } => &mut scene[coll][key],
+        TargetLocation::TopLevel { key } => &mut scene[key],
+    };
+
+    for &seg in &segs[1..segs.len() - 1] {
+        match cur {
+            Value::Object(map) => match map.get_mut(seg) {
+                Some(next) => cur = next,
+                None => return Ok(false),
+            },
+            Value::Array(items) => {
+                let Ok(idx) = seg.parse::<usize>() else {
+                    return Ok(false);
+                };
+                match items.get_mut(idx) {
+                    Some(next) => cur = next,
+                    None => return Ok(false),
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+
+    let last = *segs.last().unwrap();
+    match cur {
+        Value::Object(map) => Ok(map.remove(last).is_some()),
+        _ => Ok(false),
+    }
+}
+
+/// Return which standard collection (`"objects"`, `"groups"`, `"shots"`) holds `name` in `scene`.
+pub fn infer_collection(scene: &Value, name: &str) -> Option<&'static str> {
+    match locate_root(scene, name)? {
+        TargetLocation::ArrayItem { coll, .. } | TargetLocation::MapItem { coll, .. } => Some(coll),
+        TargetLocation::TopLevel { .. } => None,
+    }
+}
+
+/// Apply one [`FieldChange`] directly onto `scene`.
+///
+/// Handles top-level keys, named entity additions/removals, nested leaf fields, and collection
+/// `.order` changes.
+pub fn apply_field_change(
+    scene: &mut Value,
+    change: &FieldChange,
+    collection_hint: Option<&str>,
+) -> Result<(), StoreError> {
+    // Handle collection ordering changes (`objects.order`, `groups.order`, `shots.order`).
+    if let Some(coll) = change.what.strip_suffix(".order")
+        && COLLECTIONS.contains(&coll)
+        && let Some(Value::Array(order)) = &change.to
+    {
+        if let Some(Value::Array(items)) = scene.get_mut(coll) {
+            let mut by_name: BTreeMap<String, Value> = BTreeMap::new();
+            let mut unnamed = Vec::new();
+            for item in items.drain(..) {
+                if let Some(n) = item.get("name").and_then(Value::as_str) {
+                    by_name.insert(n.to_string(), item);
+                } else {
+                    unnamed.push(item);
+                }
+            }
+            for wanted in order {
+                if let Some(name) = wanted.as_str()
+                    && let Some(item) = by_name.remove(name)
+                {
+                    items.push(item);
+                }
+            }
+            // Keep any concurrently added entities not present in the old order list.
+            items.extend(by_name.into_values());
+            items.extend(unnamed);
+        }
+        return Ok(());
+    }
+
+    let is_root = !change.what.contains('.');
+    match change.op {
+        ChangeOp::Added => {
+            let Some(val) = &change.to else {
+                return Ok(());
+            };
+            if is_root
+                && val.is_object()
+                && val.get("name").and_then(Value::as_str) == Some(change.what.as_str())
+                && !COLLECTIONS.contains(&change.what.as_str())
+            {
+                let coll = collection_hint.unwrap_or_else(|| infer_collection_from_item(val));
+                if let Some(loc) = locate_root(scene, &change.what) {
+                    if let Some(slot) = get_entity_mut(scene, &loc) {
+                        *slot = val.clone();
+                    }
+                } else {
+                    let _ = add_item(scene, coll, val.clone())?;
+                }
+                Ok(())
+            } else {
+                set_path(scene, &change.what, val.clone())
+            }
+        }
+        ChangeOp::Changed => {
+            let Some(val) = &change.to else {
+                return Ok(());
+            };
+            set_path(scene, &change.what, val.clone())
+        }
+        ChangeOp::Removed => {
+            if is_root && let Some(loc) = locate_root(scene, &change.what) {
+                match loc {
+                    TargetLocation::TopLevel { key } => {
+                        if let Some(root) = scene.as_object_mut() {
+                            root.remove(&key);
+                        }
+                        Ok(())
+                    }
+                    _ => remove_item(scene, &change.what),
+                }
+            } else {
+                let _ = unset_path(scene, &change.what)?;
+                Ok(())
+            }
+        }
+    }
+}
+
+fn infer_collection_from_item(item: &Value) -> &'static str {
+    let Some(map) = item.as_object() else {
+        return "objects";
+    };
+    if map.contains_key("members") {
+        "groups"
+    } else if map.contains_key("from") || map.contains_key("camera") {
+        "shots"
+    } else {
+        "objects"
+    }
+}
+
 /// Add a named JSON object into `collection` (`"objects"`, `"groups"`, or `"shots"`).
 /// Returns `Ok(true)` if added, `Ok(false)` if an identical entry already existed (idempotent noop).
 pub fn add_item(scene: &mut Value, collection: &str, item: Value) -> Result<bool, StoreError> {

@@ -2001,6 +2001,7 @@ mod tests {
                 rest_normals: vec![[0.0, 0.0, 1.0]; 3],
                 weights: vec![SkinWeight { joints: [0; 4], weights: [1.0, 0.0, 0.0, 0.0] }; 3],
                 clips: Vec::new(),
+                skin_mode: Default::default(),
             }),
             ignored: Vec::new(),
         };
