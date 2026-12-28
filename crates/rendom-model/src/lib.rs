@@ -64,9 +64,9 @@ pub use parts_ball::{BallParams, BallPolyhedron, bake_ball_leather_maps};
 pub use parts_flute::FlutedShaftParams;
 pub use parts_leaf::{LeafParams, VoluteParams};
 pub use relief::{
-    HeightImage, ReliefApplyOptions, ReliefCompressOptions, ReliefModelInput, ReliefReport,
-    ReliefSurface, apply_relief_to_mesh, bake_relief_maps, bake_relief_maps_at, build_relief_mesh,
-    compress_bas_relief, models_to_relief_height,
+    HeightImage, NormalImage, ReliefApplyOptions, ReliefCompressOptions, ReliefModelInput,
+    ReliefReport, ReliefSurface, apply_relief_to_mesh, bake_relief_maps, bake_relief_maps_at,
+    build_relief_mesh, compress_bas_relief, models_to_relief_height, normal_map_to_height,
 };
 pub use planar::{Planar, planar};
 pub use quality::{TriangleQuality, triangle_quality};

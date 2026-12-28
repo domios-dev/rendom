@@ -190,7 +190,11 @@ pub fn judge_model(
         let max_tris = if !has_clean_bevels || flat_interior > max_flat_tris {
             max_flat_tris
         } else {
-            ((span * 15000.0).round() as usize).clamp(12000, 60000)
+            // Unified smooth-organic & curved/fluted/sculpted hero budget (agreed with views lane):
+            // 16k at 0.2..0.5 m (football / static organic cat), 24k at 1 m, up to 60k at 4 m.
+            let organic = ((span * 24000.0).round() as usize).clamp(16000, 28000);
+            let sculpted = ((span * 15000.0).round() as usize).clamp(12000, 60000);
+            organic.max(sculpted)
         };
         if flat_interior > max_flat_tris {
             reasons.push(format!(

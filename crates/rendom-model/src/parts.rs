@@ -9,7 +9,7 @@ use crate::parts_leaf::{
     LeafParams, VoluteParams, build_leaf, build_volute, leaf_slang_expr, volute_slang_expr,
 };
 use crate::planar::{distance, make_tree};
-use crate::relief::{HeightImage, ReliefSurface, build_relief_geometry};
+use crate::relief::{HeightImage, NormalImage, ReliefSurface, build_relief_geometry, normal_map_to_height};
 use crate::{refused, save};
 use rendom_core::Error;
 use rendom_core::math::{Vec3, add, cross, dot, scale, sub};
@@ -213,6 +213,12 @@ pub enum Primitive {
         subdivisions_u: u32,
         #[serde(default = "default_leaf_sub_v")]
         subdivisions_v: u32,
+        /// Optional 16-bit height picture driving the leaf silhouette and carved rib relief.
+        #[serde(default)]
+        height_png: Option<String>,
+        /// Optional RGB normal map (e.g. StableNormal) baked onto every repeated leaf instance.
+        #[serde(default)]
+        normal_png: Option<String>,
     },
     /// Tapering 3D spiral scroll volute for Corinthian or Ionic capitals.
     Volute {
@@ -228,14 +234,28 @@ pub enum Primitive {
         #[serde(default = "default_volute_steps")]
         steps: u32,
     },
-    /// Displaced bas-relief part driven by a 16-bit height picture laid on a plate or cylinder.
+    /// Displaced bas-relief part driven by a 16-bit height picture (and optional normal map)
+    /// laid on a plate or cylinder.
     Relief {
         height_png: String,
+        #[serde(default)]
+        normal_png: Option<String>,
         surface: ReliefSurface,
         #[serde(default = "default_relief_depth_mm")]
         depth_mm: f32,
         #[serde(default = "default_relief_blur_px")]
         macro_blur_px: f32,
+    },
+    /// Reusable closed `.glb` mesh imported as a part primitive (works with `Repeat::Ring`,
+    /// `at_m`, `rotate_deg`, and `mirror`, e.g. one sculpted acanthus leaf repeated 16x).
+    Mesh {
+        file: String,
+        #[serde(default)]
+        scale_m: Option<Vec3>,
+        #[serde(default)]
+        center_xy: bool,
+        #[serde(default)]
+        ground_z: bool,
     },
 }
 
@@ -1976,19 +1996,29 @@ fn build_single_instance(
             cup_radius_m,
             subdivisions_u,
             subdivisions_v,
+            height_png,
+            normal_png,
         } => {
-            let built = build_leaf(&LeafParams {
-                height_m: *height_m,
-                width_m: *width_m,
-                thickness_mm: *thickness_mm,
-                curl_deg: *curl_deg,
-                outward_lean_m: *outward_lean_m,
-                lobes: *lobes,
-                vein_depth_mm: *vein_depth_mm,
-                cup_radius_m: *cup_radius_m,
-                subdivisions_u: *subdivisions_u,
-                subdivisions_v: *subdivisions_v,
-            })?;
+            let pic_h = match (height_png, normal_png) {
+                (Some(hp), _) => Some(HeightImage::read_png16(Path::new(hp))?),
+                (None, Some(np)) => Some(normal_map_to_height(&NormalImage::read_png(Path::new(np))?)),
+                (None, None) => None,
+            };
+            let built = build_leaf(
+                &LeafParams {
+                    height_m: *height_m,
+                    width_m: *width_m,
+                    thickness_mm: *thickness_mm,
+                    curl_deg: *curl_deg,
+                    outward_lean_m: *outward_lean_m,
+                    lobes: *lobes,
+                    vein_depth_mm: *vein_depth_mm,
+                    cup_radius_m: *cup_radius_m,
+                    subdivisions_u: *subdivisions_u,
+                    subdivisions_v: *subdivisions_v,
+                },
+                pic_h.as_ref(),
+            )?;
             (
                 built.positions,
                 built.edge_weight,
@@ -2032,6 +2062,7 @@ fn build_single_instance(
         }
         Primitive::Relief {
             height_png,
+            normal_png: _,
             surface,
             depth_mm,
             macro_blur_px,
@@ -2040,6 +2071,70 @@ fn build_single_instance(
             let (built, _) = build_relief_geometry(&himg, surface, *depth_mm, *macro_blur_px)?;
             let crefs = built.charts.into_iter().map(ChartRef::plain).collect();
             (built.positions, built.edge_weight, built.tris, crefs)
+        }
+        Primitive::Mesh {
+            file,
+            scale_m,
+            center_xy,
+            ground_z,
+        } => {
+            let loaded = Mesh::read(Path::new(file))?;
+            let sc = scale_m.unwrap_or([1.0, 1.0, 1.0]);
+            // Weld coincident positions into indexed vertices while preserving UV seams in charts.
+            let mut pos_map: HashMap<[u32; 3], u32> = HashMap::new();
+            let mut positions: Vec<Vec3> = Vec::new();
+            let mut corner_to_v: Vec<u32> = Vec::with_capacity(loaded.corners.len());
+            let mut lo = [f32::INFINITY; 3];
+            let mut hi = [f32::NEG_INFINITY; 3];
+            for c in &loaded.corners {
+                let p = [c.place[0] * sc[0], c.place[1] * sc[1], c.place[2] * sc[2]];
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+                let key = p.map(|v| if v == 0.0 { 0 } else { v.to_bits() });
+                let next = positions.len() as u32;
+                let vid = *pos_map.entry(key).or_insert_with(|| {
+                    positions.push(p);
+                    next
+                });
+                corner_to_v.push(vid);
+            }
+            let ox = if *center_xy { 0.5 * (lo[0] + hi[0]) } else { 0.0 };
+            let oy = if *center_xy { 0.5 * (lo[1] + hi[1]) } else { 0.0 };
+            let oz = if *ground_z { lo[2] } else { 0.0 };
+            for p in &mut positions {
+                p[0] -= ox;
+                p[1] -= oy;
+                p[2] -= oz;
+            }
+            let span = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]).max(0.05);
+            let mut tris = Vec::with_capacity(loaded.triangles.len());
+            let mut chart = Vec::with_capacity(loaded.triangles.len());
+            for &[a, b, c] in &loaded.triangles {
+                let va = corner_to_v[a as usize];
+                let vb = corner_to_v[b as usize];
+                let vc = corner_to_v[c as usize];
+                if va == vb || vb == vc || vc == va {
+                    continue;
+                }
+                tris.push([va, vb, vc]);
+                let uva = [
+                    loaded.corners[a as usize].uv[0] * span,
+                    loaded.corners[a as usize].uv[1] * span,
+                ];
+                let uvb = [
+                    loaded.corners[b as usize].uv[0] * span,
+                    loaded.corners[b as usize].uv[1] * span,
+                ];
+                let uvc = [
+                    loaded.corners[c as usize].uv[0] * span,
+                    loaded.corners[c as usize].uv[1] * span,
+                ];
+                chart.push([(va, uva), (vb, uvb), (vc, uvc)]);
+            }
+            let ew = vec![0.25_f32; positions.len()];
+            (positions, ew, tris, vec![ChartRef::plain(chart)])
         }
     };
 
@@ -2888,6 +2983,8 @@ float3 _rp_stone_colour(float3 p) {
                     cup_radius_m,
                     subdivisions_u,
                     subdivisions_v,
+                    height_png: _,
+                    normal_png: _,
                 } => {
                     leaf_slang_expr(
                         s,

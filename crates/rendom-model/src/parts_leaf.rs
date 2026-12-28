@@ -3,6 +3,7 @@
 //! Both produce closed, bevelled, zero-star quad meshes ready for `Repeat::Ring`.
 
 use crate::refused;
+use crate::relief::HeightImage;
 use rendom_core::Error;
 use rendom_core::math::{Vec3, add, cross, dot, scale, sub};
 use std::f32::consts::{PI, TAU};
@@ -122,7 +123,12 @@ fn leaf_spine(v: f32, p: &LeafParams) -> (f32, f32, f32, f32) {
 /// Build a closed, watertight, bevelled sculpted acanthus leaf with zero stars.
 /// Oriented facing `+X` with height along `+Z` (bottom at `z = 0`) and width along `Y`,
 /// so `Repeat::Ring { count: 8, radius_m: R }` places a full crown facing radially outward!
-pub(crate) fn build_leaf(p: &LeafParams) -> Result<BuiltLeaf, Error> {
+/// When `pic_height` is supplied (e.g. integrated from a StableNormal picture of one leaf),
+/// both the serrated silhouette outline and the carved rib/midrib relief follow the picture directly.
+pub(crate) fn build_leaf(
+    p: &LeafParams,
+    pic_height: Option<&HeightImage>,
+) -> Result<BuiltLeaf, Error> {
     if p.height_m <= 1e-3 || p.width_m <= 1e-3 || p.thickness_mm <= 0.2 {
         return Err(refused(
             "leaf primitive needs positive height_m, width_m, and thickness_mm",
@@ -157,6 +163,114 @@ pub(crate) fn build_leaf(p: &LeafParams) -> Result<BuiltLeaf, Error> {
         })
         .collect();
 
+    // Preserve every deep serrated acanthus lobe notch directly, keeping exact affine alignment
+    // between 3D lateral position `y` and image column `u_img` so the central midrib NEVER zig-zags!
+    let pic_rows: Option<(Vec<(f32, f32)>, f32)> = pic_height.map(|himg| {
+        let w = himg.width as usize;
+        let h = himg.height as usize;
+        let mut raw = Vec::with_capacity(nv + 1);
+        let mut max_span = 1e-4_f32;
+        let row_span = |py: usize| -> Option<(f32, f32)> {
+            let row_off = py * w;
+            let mut best: Option<(usize, usize)> = None;
+            let mut x = 0usize;
+            while x < w {
+                if himg.values[row_off + x] > 0.10 {
+                    let s = x;
+                    while x < w && himg.values[row_off + x] > 0.10 {
+                        x += 1;
+                    }
+                    let e = x - 1;
+                    let len = e + 1 - s;
+                    if len >= 4 {
+                        let covers_mid = s <= w / 2 && e >= w / 2;
+                        let better = match best {
+                            None => true,
+                            Some((bs, be)) => {
+                                let b_mid = bs <= w / 2 && be >= w / 2;
+                                (covers_mid && !b_mid) || (covers_mid == b_mid && len > (be + 1 - bs))
+                            }
+                        };
+                        if better {
+                            best = Some((s, e));
+                        }
+                    }
+                } else {
+                    x += 1;
+                }
+            }
+            best.map(|(s, e)| (s as f32 / w.max(1) as f32, (e + 1) as f32 / w.max(1) as f32))
+        };
+        for iv in 0..=nv {
+            let v = iv as f32 / nv as f32;
+            let py = (((1.0 - v) * (h.saturating_sub(1) as f32)).round() as usize)
+                .min(h.saturating_sub(1));
+            let mut picked: Option<(f32, f32)> = None;
+            let band = (h / (nv * 3).max(1)).clamp(1, 5);
+            for dy in py.saturating_sub(band)..=(py + band).min(h.saturating_sub(1)) {
+                if let Some((ul, uh)) = row_span(dy) {
+                    picked = match picked {
+                        None => Some((ul, uh)),
+                        Some((pl, ph)) => {
+                            if (uh - ul) < (ph - pl) {
+                                Some((ul, uh))
+                            } else {
+                                Some((pl, ph))
+                            }
+                        }
+                    };
+                }
+            }
+            let (ul, uh) = picked.unwrap_or((0.44, 0.56));
+            // Enforce minimum width around the midrib so the tip and base stay cleanly bevelled.
+            let mid = 0.5 * (ul + uh);
+            let half = (0.5 * (uh - ul)).max(0.06);
+            let ul_c = (mid - half).clamp(0.0, 0.94);
+            let uh_c = (mid + half).clamp(ul_c + 0.06, 1.0);
+            max_span = max_span.max(uh_c - ul_c);
+            raw.push((ul_c, uh_c));
+        }
+        (raw, max_span)
+    });
+    // Smooth the picture heightfield lightly before coarse vertex displacement so the 3D leaf
+    // mesh has silky sweeping ribs with zero diamond faceting (fine veins come from normal map!).
+    let pic_h_smooth: Option<HeightImage> = pic_height.map(|himg| {
+        let w = himg.width as usize;
+        let h = himg.height as usize;
+        let rad = ((w.max(h) as f32 / (nv as f32 * 1.4)).round() as i32).clamp(3, 12);
+        let mut tmp = vec![0.0_f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let mut sum = 0.0_f32;
+                let mut cnt = 0.0_f32;
+                for dx in -rad..=rad {
+                    let xx = (x as i32 + dx).clamp(0, w as i32 - 1) as usize;
+                    sum += himg.values[y * w + xx];
+                    cnt += 1.0;
+                }
+                tmp[y * w + x] = sum / cnt;
+            }
+        }
+        let mut out = vec![0.0_f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let mut sum = 0.0_f32;
+                let mut cnt = 0.0_f32;
+                for dy in -rad..=rad {
+                    let yy = (y as i32 + dy).clamp(0, h as i32 - 1) as usize;
+                    sum += tmp[yy * w + x];
+                    cnt += 1.0;
+                }
+                out[y * w + x] = sum / cnt;
+            }
+        }
+        HeightImage {
+            width: himg.width,
+            height: himg.height,
+            values: out,
+        }
+    });
+
     // Helper: evaluate base center-surface point and outward surface normal at (iu, iv).
     let mut base_pts = vec![vec![[0.0_f32; 3]; cols]; rows];
     let mut base_nrms = vec![vec![[1.0_f32, 0.0, 0.0]; cols]; rows];
@@ -165,12 +279,25 @@ pub(crate) fn build_leaf(p: &LeafParams) -> Result<BuiltLeaf, Error> {
     for iv in 0..=nv {
         let v = iv as f32 / nv as f32;
         let (sx, sz, nx, nz) = spines[iv];
-        let hw = acanthus_half_width(v, half_w, p.lobes);
+        let (pic_ul, pic_uh, pic_scale, hw) = match &pic_rows {
+            Some((rows, max_span)) => {
+                let (ul, uh) = rows[iv];
+                let scale_m = p.width_m / max_span.max(1e-4);
+                (ul, uh, Some(scale_m), 0.5 * (uh - ul) * scale_m)
+            }
+            None => (0.0, 1.0, None, acanthus_half_width(v, half_w, p.lobes)),
+        };
         let tip_thick = 1.0 - 0.35 * v;
         for iu in 0..=nu {
-            let u = -1.0 + 2.0 * (iu as f32 / nu as f32); // -1..+1
-            let y = u * hw;
-            uv_grid[iv][iu] = [0.5 * (u + 1.0) * p.width_m, v * p.height_m];
+            let t_u = iu as f32 / nu as f32;
+            let u = -1.0 + 2.0 * t_u; // -1..+1
+            let u_img = pic_ul + (pic_uh - pic_ul) * t_u;
+            let y = match pic_scale {
+                // Exact affine match between 3D Y and image U so the vertical midrib stays razor-straight!
+                Some(scale_m) => (u_img - 0.5) * scale_m,
+                None => u * hw,
+            };
+            uv_grid[iv][iu] = [u_img * p.width_m, v * p.height_m];
 
             // Smooth gentle parabolic arch at leaf tip and base across all u.
             let arch_dv = 0.012 * u * u * (2.0 * v - 1.0);
@@ -201,23 +328,25 @@ pub(crate) fn build_leaf(p: &LeafParams) -> Result<BuiltLeaf, Error> {
             base_nrms[iv][iu] = nrm_3;
             base_thick[iv][iu] = ht;
 
-            // Sculptural front relief: bold raised central midrib, smooth flanking shadow flutes,
-            // and fanning palmate side-ribs reaching into each rounded acanthus lobe (every crease < 45 deg).
+            // Sculptural front relief: either sampled from picture heightfield or procedural acanthus!
             let rim_mask = ((1.0 - u.abs()) * 2.2).clamp(0.0, 1.0)
                 * (v * 4.5).clamp(0.0, 1.0)
                 * ((1.0 - v) * 4.5).clamp(0.0, 1.0);
             let au = u.abs();
             let midrib = (-(au / 0.30).powi(2)).exp() * (1.0 - 0.45 * v);
-            let mid_flute = -0.26 * (-((au - 0.46) / 0.22).powi(2)).exp() * (1.0 - 0.35 * v);
-            let fan_coord = au * 1.6 - v * side_pairs * 1.05;
-            let ribs = 0.5 * (1.0 + (fan_coord * TAU).cos())
-                * (1.0 - (-(au / 0.32).powi(2)).exp())
-                * (1.0 - 0.25 * v);
-            let lobe_phase = (v - 0.09).max(0.0) / 0.82 * side_pairs * TAU;
-            let lobe_pillow = 0.35 * (0.5 + 0.5 * lobe_phase.sin()) * au.powf(1.3);
-            let front_relief = vein_m
-                * rim_mask
-                * (0.85 * midrib + mid_flute + 0.48 * ribs + lobe_pillow);
+            let front_relief = if let Some(ref himg) = pic_h_smooth {
+                let ph = himg.sample_bilinear(u_img, 1.0 - v, false);
+                vein_m * rim_mask * (0.95 * ph)
+            } else {
+                let mid_flute = -0.26 * (-((au - 0.46) / 0.22).powi(2)).exp() * (1.0 - 0.35 * v);
+                let fan_coord = au * 1.6 - v * side_pairs * 1.05;
+                let ribs = 0.5 * (1.0 + (fan_coord * TAU).cos())
+                    * (1.0 - (-(au / 0.32).powi(2)).exp())
+                    * (1.0 - 0.25 * v);
+                let lobe_phase = (v - 0.09).max(0.0) / 0.82 * side_pairs * TAU;
+                let lobe_pillow = 0.35 * (0.5 + 0.5 * lobe_phase.sin()) * au.powf(1.3);
+                vein_m * rim_mask * (0.85 * midrib + mid_flute + 0.48 * ribs + lobe_pillow)
+            };
 
             let on_rim = iu == 0 || iu == nu || iv == 0 || iv == nv;
             let ew = if on_rim { 0.85 } else { 0.20 + 0.45 * midrib };
@@ -370,8 +499,8 @@ pub(crate) fn build_volute(p: &VoluteParams) -> Result<BuiltVolute, Error> {
             "give start_radius_m, end_radius_m, and spiral_radius_m in metres",
         ));
     }
-    let sides = p.sides.clamp(10, 24) as usize;
-    let steps = p.steps.clamp(28, 72) as usize;
+    let sides = p.sides.clamp(10, 28) as usize;
+    let steps = p.steps.clamp(28, 96) as usize;
     let stem_steps = (steps / 3).max(4);
     let scroll_steps = steps - stem_steps;
 
@@ -473,10 +602,12 @@ pub(crate) fn build_volute(p: &VoluteParams) -> Result<BuiltVolute, Error> {
             push_ring(sub(path[0], scale(t, b * 0.45)), u_axis, v_axis, (rad * 0.85).max(1e-4), 0.75);
             push_ring(path[0], u_axis, v_axis, rad, 0.55);
         } else if i + 1 == n_pts {
-            let b = rad * 0.40;
+            // Smooth 4-step bevelled eye dome at the spiral centre (zero sharp corner or flat cap kink).
+            let b = rad * 0.55;
             push_ring(path[i], u_axis, v_axis, rad, 0.55);
-            push_ring(add(path[i], scale(t, b * 0.45)), u_axis, v_axis, (rad * 0.85).max(1e-4), 0.75);
-            push_ring(add(path[i], scale(t, b)), u_axis, v_axis, (rad * 0.50).max(1e-4), 0.90);
+            push_ring(add(path[i], scale(t, b * 0.30)), u_axis, v_axis, (rad * 0.92).max(1e-4), 0.70);
+            push_ring(add(path[i], scale(t, b * 0.65)), u_axis, v_axis, (rad * 0.72).max(1e-4), 0.82);
+            push_ring(add(path[i], scale(t, b * 0.92)), u_axis, v_axis, (rad * 0.42).max(1e-4), 0.92);
         } else {
             push_ring(path[i], u_axis, v_axis, rad, 0.30);
         }

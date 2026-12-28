@@ -204,6 +204,8 @@ fn fluted_shaft_acanthus_leaf_and_volute_are_closed_star_free_and_bevelled() {
         cup_radius_m: 0.20,
         subdivisions_u: 10,
         subdivisions_v: 14,
+        height_png: None,
+        normal_png: None,
     };
     leaf.at_m = [0.0, 0.0, 1.3];
     leaf.repeat = Some(Repeat::Ring {
@@ -389,4 +391,131 @@ fn relief_pipeline_works_from_3d_models_and_16bit_height_on_plate_cylinder_and_m
     let m_chk = check(&mesh_rel, 256);
     assert!(m_chk.closed, "mesh relief not closed: {m_chk:?}");
     assert!(mesh_rel.materials[0].normal_picture.is_some());
+}
+
+#[test]
+fn relief_tilted_disc_and_thin_bar_keep_sub_half_mm_outline_without_shadow_spikes() {
+    // Synthetic height image with two silhouette-aliasing stress shapes:
+    // 1. A tilted ellipse (disc) rotated 32 deg on the left half.
+    // 2. A thin bar rotated -28 deg on the right half.
+    let (w, h) = (1024u32, 512u32);
+    let mut vals = vec![0.0_f32; (w * h) as usize];
+    let plate_w = 1.40_f32;
+    let plate_h = 0.70_f32;
+    let bevel_m = 0.008_f32;
+    let iw = 0.5 * plate_w - bevel_m;
+    let ih = 0.5 * plate_h - bevel_m;
+
+    let disc_center = (-0.30_f32, 0.0_f32);
+    let (ds, dc) = 32.0_f32.to_radians().sin_cos();
+    let (ra, rb) = (0.19_f32, 0.11_f32);
+
+    let bar_center = (0.28_f32, 0.0_f32);
+    let (bs, bc) = (-28.0_f32).to_radians().sin_cos();
+    let (bar_hl, bar_hw) = (0.22_f32, 0.028_f32);
+
+    let analytic_sdf = |x: f32, z: f32| -> f32 {
+        let dx = x - disc_center.0;
+        let dz = z - disc_center.1;
+        let lx = dx * dc + dz * ds;
+        let lz = -dx * ds + dz * dc;
+        let k0 = (lx / ra).hypot(lz / rb);
+        let k1 = (lx / (ra * ra)).hypot(lz / (rb * rb)).max(1e-6);
+        let d_disc = if k0 > 1e-6 { k0 * (k0 - 1.0) / k1 } else { -rb };
+
+        let bx = x - bar_center.0;
+        let bz = z - bar_center.1;
+        let ux = (bx * bc + bz * bs).abs() - bar_hl;
+        let uz = (-bx * bs + bz * bc).abs() - bar_hw;
+        let d_bar = ux.max(0.0).hypot(uz.max(0.0)) + ux.max(uz).min(0.0);
+
+        d_disc.min(d_bar)
+    };
+
+    let ramp_m = 0.004_f32;
+    for y in 0..h {
+        let vz = 1.0 - (y as f32 + 0.5) / h as f32;
+        let z = -ih + 2.0 * ih * vz;
+        for x in 0..w {
+            let ux = (x as f32 + 0.5) / w as f32;
+            let px = -iw + 2.0 * iw * ux;
+            let sd = analytic_sdf(px, z);
+            let t = ((-sd) / ramp_m).clamp(0.0, 1.0);
+            vals[(y * w + x) as usize] = t * t * (3.0 - 2.0 * t);
+        }
+    }
+
+    let himg = HeightImage {
+        width: w,
+        height: h,
+        values: vals,
+    };
+    let surface = ReliefSurface::Plate {
+        width_m: plate_w,
+        height_m: plate_h,
+        thickness_m: 0.08,
+        bevel_mm: 8.0,
+        subdivisions_x: 112,
+        subdivisions_z: 56,
+    };
+    let opts = ReliefApplyOptions {
+        depth_mm: 16.0,
+        macro_blur_px: 2.0,
+        map_size: 512,
+        ..ReliefApplyOptions::default()
+    };
+    let (mesh, rep) = build_relief_mesh(&himg, &surface, &opts, None).expect("build test plate");
+    assert!(rep.max_displacement_mm > 8.0, "disc and bar must displace cleanly");
+
+    let c = check(&mesh, 512);
+    let q = triangle_quality(&mesh, None).expect("quality");
+    assert!(c.closed, "tilted disc+bar plate must be closed");
+    assert_eq!(q.stars, 0, "tilted disc+bar plate must have 0 stars");
+    assert_eq!(c.degenerate_faces, 0, "no degenerate faces from vertex snapping");
+
+    let ht = 0.04_f32;
+    let iso_sd = -0.195 * ramp_m;
+    let mut foot_errors_mm = Vec::new();
+    let mut spike_triangles = 0usize;
+    let low_sun = rendom_core::math::normalize([-0.92, -0.30, 0.25]);
+    for &[a, b, c_idx] in &mesh.triangles {
+        let pa = mesh.corners[a as usize].place;
+        let pb = mesh.corners[b as usize].place;
+        let pc = mesh.corners[c_idx as usize].place;
+        if pa[1] > -ht + 0.0005 || pb[1] > -ht + 0.0005 || pc[1] > -ht + 0.0005 {
+            continue;
+        }
+        let da = (-ht - pa[1]) * 1000.0;
+        let db = (-ht - pb[1]) * 1000.0;
+        let dc_m = (-ht - pc[1]) * 1000.0;
+        let n = rendom_core::math::normalize(rendom_core::math::cross(
+            rendom_core::math::sub(pb, pa),
+            rendom_core::math::sub(pc, pa),
+        ));
+        assert!(n[1] < -0.15, "no vertical/folded shadow-spike triangles on relief face: {n:?}");
+        if rendom_core::math::dot(n, low_sun) < -0.75 {
+            spike_triangles += 1;
+        }
+        for (p_lo, d_lo, d_hi) in [
+            (pa, da, db.max(dc_m)),
+            (pb, db, da.max(dc_m)),
+            (pc, dc_m, da.max(db)),
+        ] {
+            if d_lo < 0.1 && d_hi > 1.5 {
+                let err_mm = (analytic_sdf(p_lo[0], p_lo[2]) - iso_sd).abs() * 1000.0;
+                foot_errors_mm.push(err_mm);
+            }
+        }
+    }
+    assert!(!foot_errors_mm.is_empty(), "must detect silhouette foot vertices");
+    foot_errors_mm.sort_by(|a, b| a.total_cmp(b));
+    let median_err = foot_errors_mm[foot_errors_mm.len() / 2];
+    assert!(
+        median_err < 0.5,
+        "silhouette outline median deviation must be < 0.5 mm at 1.4 m plate size, got {median_err:.3} mm"
+    );
+    assert_eq!(
+        spike_triangles, 0,
+        "no extreme dark shadow-spike faces at low raking sun"
+    );
 }

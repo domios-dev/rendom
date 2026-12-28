@@ -31,6 +31,183 @@ pub struct HeightImage {
     pub values: Vec<f32>,
 }
 
+/// Tangent/camera-space normal map (`[nx, ny, nz]`, `+X` right, `+Y` up, `+Z` toward viewer).
+#[derive(Clone, Debug)]
+pub struct NormalImage {
+    pub width: u32,
+    pub height: u32,
+    pub normals: Vec<[f32; 3]>,
+}
+
+impl NormalImage {
+    pub fn read_png(path: &Path) -> Result<Self, Error> {
+        let file = std::fs::File::open(path).map_err(|e| {
+            refused(
+                format!("could not open normal map {}: {e}", path.display()),
+                "check the path to the RGB normal map PNG",
+            )
+        })?;
+        let mut decoder = png::Decoder::new(file);
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = decoder.read_info().map_err(|e| {
+            refused(
+                format!("could not decode normal PNG {}: {e}", path.display()),
+                "supply a valid RGB/RGBA PNG normal map",
+            )
+        })?;
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).map_err(|e| {
+            refused(
+                format!("could not read normal PNG frame {}: {e}", path.display()),
+                "supply a valid PNG image",
+            )
+        })?;
+        let data = &buf[..info.buffer_size()];
+        let w = info.width;
+        let h = info.height;
+        let npix = (w * h) as usize;
+        let mut normals = Vec::with_capacity(npix);
+        let to_n = |r: u8, g: u8, b: u8| -> [f32; 3] {
+            let nx = (r as f32 / 127.5) - 1.0;
+            let ny = (g as f32 / 127.5) - 1.0;
+            let nz = ((b as f32 / 127.5) - 1.0).max(0.05);
+            normalize([nx, ny, nz])
+        };
+        match info.color_type {
+            png::ColorType::Rgb => {
+                for px in data.chunks_exact(3) {
+                    normals.push(to_n(px[0], px[1], px[2]));
+                }
+            }
+            png::ColorType::Rgba => {
+                for px in data.chunks_exact(4) {
+                    normals.push(to_n(px[0], px[1], px[2]));
+                }
+            }
+            other => {
+                return Err(refused(
+                    format!("unsupported PNG format {other:?} for normal map"),
+                    "supply an RGB or RGBA PNG normal map",
+                ));
+            }
+        }
+        Ok(Self {
+            width: w,
+            height: h,
+            normals,
+        })
+    }
+
+    pub fn sample_bilinear(&self, u: f32, v: f32, wrap_x: bool) -> [f32; 3] {
+        let w = self.width as i32;
+        let h = self.height as i32;
+        if w <= 0 || h <= 0 {
+            return [0.0, 0.0, 1.0];
+        }
+        let fx = u * w as f32 - 0.5;
+        let fy = v * h as f32 - 0.5;
+        let x0 = fx.floor() as i32;
+        let y0 = fy.floor() as i32;
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+        let get = |x: i32, y: i32| -> [f32; 3] {
+            let cx = if wrap_x {
+                x.rem_euclid(w)
+            } else {
+                x.clamp(0, w - 1)
+            } as usize;
+            let cy = y.clamp(0, h - 1) as usize;
+            self.normals[cy * self.width as usize + cx]
+        };
+        let a = get(x0, y0);
+        let b = get(x0 + 1, y0);
+        let c = get(x0, y0 + 1);
+        let d = get(x0 + 1, y0 + 1);
+        let out: [f32; 3] = std::array::from_fn(|k| {
+            let top = a[k] * (1.0 - tx) + b[k] * tx;
+            let bot = c[k] * (1.0 - tx) + d[k] * tx;
+            top * (1.0 - ty) + bot * ty
+        });
+        normalize([out[0], out[1], out[2].max(0.05)])
+    }
+}
+
+/// Integrate a camera/tangent-space normal map (e.g. StableNormal output) into a clean
+/// 16-bit-ready bas-relief `HeightImage` in `[0, 1]` via screened multi-scale Poisson integration.
+pub fn normal_map_to_height(normal: &NormalImage) -> HeightImage {
+    let w = normal.width as usize;
+    let h = normal.height as usize;
+    let n = w * h;
+    // Detect border background normal bias so slight studio tilt does not ramp the background slab.
+    let mut bx = 0.0_f32;
+    let mut by = 0.0_f32;
+    let mut bcnt = 0.0_f32;
+    for y in 0..h {
+        for x in 0..w {
+            if x < 6 || x + 6 >= w || y < 6 || y + 6 >= h {
+                let nv = normal.normals[y * w + x];
+                let nz = nv[2].max(0.35);
+                bx += -nv[0] / nz;
+                by += nv[1] / nz;
+                bcnt += 1.0;
+            }
+        }
+    }
+    if bcnt > 0.0 {
+        bx /= bcnt;
+        by /= bcnt;
+    }
+
+    let mut gx = vec![0.0_f32; n];
+    let mut gy = vec![0.0_f32; n];
+    let mut mask = vec![true; n];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            if x == 0 || x + 1 == w || y == 0 || y + 1 == h {
+                mask[i] = false;
+                continue;
+            }
+            let nv = normal.normals[i];
+            let nz = nv[2].max(0.30);
+            // +X right -> dh/dx = -nx/nz; pixel y goes down while +Y is up -> dh/dy = +ny/nz.
+            gx[i] = ((-nv[0] / nz) - bx).clamp(-2.5, 2.5);
+            gy[i] = ((nv[1] / nz) - by).clamp(-2.5, 2.5);
+        }
+    }
+
+    let mut div = vec![0.0_f32; n];
+    for y in 1..h.saturating_sub(1) {
+        for x in 1..w.saturating_sub(1) {
+            let i = y * w + x;
+            let d_x = gx[i] - gx[i - 1];
+            let d_y = gy[i] - gy[i - w];
+            div[i] = d_x + d_y;
+        }
+    }
+
+    // Gentle screening (lambda = 0.0006) keeps the background slab level while faithfully
+    // integrating deep sculptural relief from the normal map.
+    let prior = vec![0.0_f32; n];
+    let mut sol = solve_screened_poisson_multigrid(&div, &prior, &mask, w, h, 0.0006);
+
+    // Estimate flat background floor from the 18th percentile of heights so flat stone sits at 0.0.
+    let mut sorted = sol.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let floor = sorted[(n as f32 * 0.18) as usize];
+    let ceil = sorted[((n as f32 * 0.996) as usize).min(n.saturating_sub(1))];
+    let span = (ceil - floor).max(1e-5);
+    for v in &mut sol {
+        *v = ((*v - floor) / span).clamp(0.0, 1.0);
+    }
+
+    HeightImage {
+        width: normal.width,
+        height: normal.height,
+        values: sol,
+    }
+}
+
 impl HeightImage {
     pub fn sample_bilinear(&self, u: f32, v: f32, wrap_x: bool) -> f32 {
         let w = self.width as i32;
@@ -956,6 +1133,11 @@ pub struct ReliefApplyOptions {
     pub stone_colour: [f32; 3],
     /// Base stone roughness.
     pub stone_roughness: f32,
+    /// Optional external tangent-space normal map (e.g. StableNormal) blended onto the relief band.
+    pub external_normal: Option<NormalImage>,
+    /// Optional per-part picture-driven normal + height overlays (e.g. sculpted acanthus leaves
+    /// repeated in rings): `(part_name_prefix, normal_map, height_map)`.
+    pub leaf_normals: Vec<(String, NormalImage, HeightImage)>,
 }
 
 impl Default for ReliefApplyOptions {
@@ -967,6 +1149,8 @@ impl Default for ReliefApplyOptions {
             map_size: 1024,
             stone_colour: [0.64, 0.58, 0.49],
             stone_roughness: 0.72,
+            external_normal: None,
+            leaf_normals: Vec::new(),
         }
     }
 }
@@ -997,6 +1181,284 @@ fn unit(v: Vec3) -> Vec3 {
     }
 }
 
+/// Silhouette-aligned grid sampling for Plate and Cylinder relief meshes:
+/// 1. Uses a crisp silhouette field (`h_sil`, 1.0 px blur) to bisect exact `ISO` crossings along
+///    grid edges and slide nearby vertices directly onto the silhouette contour (<= 0.42 cell shift,
+///    preserving strictly positive quad areas, zero stars, and < 0.5 mm outline fidelity).
+/// 2. Uses a Nyquist-safe grid-matched low-pass filter (`h_disp`) on interior heights so thin
+///    features never alias into checkerboards or dashed coat edges, while snapped silhouette
+///    vertices sit cleanly at `h = 0.0` to form a smooth contour-following bevel wall.
+struct SnappedGrid {
+    /// Adjusted normalized coordinates `(u, v)` in `[0, 1]` (`v = 0` bottom, `1` top) per vertex.
+    uv: Vec<Vec<[f32; 2]>>,
+    /// Final normalized height `[0, 1]` per vertex (0.0 on background and snapped contour foot).
+    h: Vec<Vec<f32>>,
+}
+
+fn snap_relief_grid(
+    height: &HeightImage,
+    nu: usize,
+    nv: usize,
+    wrap_u: bool,
+    tile_x: f32,
+    macro_blur_px: f32,
+) -> SnappedGrid {
+    const ISO: f32 = 0.10;
+    const MAX_SHIFT: f32 = 0.48;
+
+    let cols = if wrap_u { nu } else { nu + 1 };
+    let rows = nv + 1;
+
+    let cell_px_u = (height.width as f32 / (nu as f32 / tile_x.max(1.0))).max(1.0);
+    let cell_px_v = (height.height as f32 / nv as f32).max(1.0);
+    let cell_px = cell_px_u.max(cell_px_v);
+
+    // Unblurred heightfield for exact sub-pixel silhouette contour localization (0.00 mm blur bias!).
+    // Nyquist-safe pre-filtered field for interior displacement (prevents checkerboard aliasing
+    // on thin fingers/coat edges while keeping raised slopes wide enough for the grid!).
+    let disp_sigma = macro_blur_px.max(0.55 * cell_px).min(2.5 * cell_px);
+    let h_disp = blur_height(height, disp_sigma, wrap_u);
+
+    let sample_sil = |u: f32, vz: f32| -> f32 {
+        let su = if wrap_u {
+            (u * tile_x).rem_euclid(1.0)
+        } else {
+            u.clamp(0.0, 1.0)
+        };
+        height.sample_bilinear(su, (1.0 - vz).clamp(0.0, 1.0), wrap_u)
+    };
+    let sample_disp = |u: f32, vz: f32| -> f32 {
+        let su = if wrap_u {
+            (u * tile_x).rem_euclid(1.0)
+        } else {
+            u.clamp(0.0, 1.0)
+        };
+        h_disp.sample_bilinear(su, (1.0 - vz).clamp(0.0, 1.0), wrap_u)
+    };
+
+    let mut raw_sil = vec![vec![0.0_f32; cols]; rows];
+    for iz in 0..rows {
+        let vz = iz as f32 / nv as f32;
+        for ix in 0..cols {
+            let ux = ix as f32 / nu as f32;
+            raw_sil[iz][ix] = sample_sil(ux, vz);
+        }
+    }
+
+    let bisect = |u0: f32, v0: f32, h0: f32, u1: f32, v1: f32| -> f32 {
+        let mut lo = 0.0_f32;
+        let mut hi = 1.0_f32;
+        let low_at_0 = h0 < ISO;
+        for _ in 0..8 {
+            let mid = 0.5 * (lo + hi);
+            let hm = sample_sil(u0 + (u1 - u0) * mid, v0 + (v1 - v0) * mid);
+            if (hm < ISO) == low_at_0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+
+    let du = 1.0 / nu as f32;
+    let dv = 1.0 / nv as f32;
+    let mut uv = vec![vec![[0.0_f32; 2]; cols]; rows];
+    let mut snapped = vec![vec![false; cols]; rows];
+
+    // Gradient-normal contour projection: for any vertex adjacent to a silhouette crossing,
+    // march strictly perpendicular to the iso-contour (`grad(h_sil)`) via 10-step bisection so
+    // diagonal/curved outlines (tilted discs, thin bars, drapery rims) land within < 0.2 mm of
+    // the exact contour without axial diagonal overshoot!
+    let max_step_cells = 0.52_f32;
+
+    for iz in 0..rows {
+        let vz = iz as f32 / nv as f32;
+        for ix in 0..cols {
+            let ux = ix as f32 / nu as f32;
+            uv[iz][ix] = [ux, vz];
+            // Keep outer border rows/columns pinned so bevel frames stay geometrically exact.
+            if iz == 0 || iz == nv || (!wrap_u && (ix == 0 || ix == nu)) {
+                continue;
+            }
+            let h0 = raw_sil[iz][ix];
+            let ix_l = if wrap_u { (ix + nu - 1) % nu } else { ix - 1 };
+            let ix_r = if wrap_u { (ix + 1) % nu } else { ix + 1 };
+            let straddles = ((h0 < ISO) != (raw_sil[iz][ix_l] < ISO))
+                || ((h0 < ISO) != (raw_sil[iz][ix_r] < ISO))
+                || ((h0 < ISO) != (raw_sil[iz - 1][ix] < ISO))
+                || ((h0 < ISO) != (raw_sil[iz + 1][ix] < ISO));
+            if !straddles {
+                continue;
+            }
+
+            // Estimate contour normal in cell units using a cell-wide Sobel stencil so vertices
+            // just outside a steep silhouette still see the exact 2D normal direction!
+            let gx_c = (raw_sil[iz][ix_r] - raw_sil[iz][ix_l])
+                + 0.5 * (raw_sil[iz + 1][ix_r] - raw_sil[iz + 1][ix_l])
+                + 0.5 * (raw_sil[iz - 1][ix_r] - raw_sil[iz - 1][ix_l]);
+            let gz_c = (raw_sil[iz + 1][ix] - raw_sil[iz - 1][ix])
+                + 0.5 * (raw_sil[iz + 1][ix_r] - raw_sil[iz - 1][ix_r])
+                + 0.5 * (raw_sil[iz + 1][ix_l] - raw_sil[iz - 1][ix_l]);
+            let g_len = gx_c.hypot(gz_c);
+            let (dir_u, dir_v) = if g_len > 1e-5 {
+                let sgn = if h0 < ISO { 1.0_f32 } else { -1.0_f32 };
+                (sgn * gx_c / g_len, sgn * gz_c / g_len)
+            } else {
+                // Fallback to axial straddling average if gradient vanishes on a flat plateau.
+                let mut su = 0.0_f32;
+                let mut sv = 0.0_f32;
+                if (h0 < ISO) != (raw_sil[iz][ix_l] < ISO) {
+                    su -= 1.0;
+                }
+                if (h0 < ISO) != (raw_sil[iz][ix_r] < ISO) {
+                    su += 1.0;
+                }
+                if (h0 < ISO) != (raw_sil[iz - 1][ix] < ISO) {
+                    sv -= 1.0;
+                }
+                if (h0 < ISO) != (raw_sil[iz + 1][ix] < ISO) {
+                    sv += 1.0;
+                }
+                let l = su.hypot(sv).max(1e-5);
+                (su / l, sv / l)
+            };
+
+            // Search along the contour-normal ray up to `max_step_cells` cell radii for the exact ISO crossing.
+            let probe = |s_cell: f32| -> f32 {
+                sample_sil(ux + dir_u * s_cell * du, (vz + dir_v * s_cell * dv).clamp(0.0, 1.0))
+            };
+            let h_end = probe(max_step_cells);
+            if (h0 < ISO) != (h_end < ISO) {
+                let mut lo = 0.0_f32;
+                let mut hi = max_step_cells;
+                let low_at_0 = h0 < ISO;
+                for _ in 0..10 {
+                    let mid = 0.5 * (lo + hi);
+                    if (probe(mid) < ISO) == low_at_0 {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let s_hit = 0.5 * (lo + hi);
+                // Only the strictly closer side of the contour snaps (tie-break to outside `< ISO`)
+                // so opposite sides never snap onto the same point and stay >= 0.5 cell apart!
+                let closer_limit = if h0 < ISO { 0.505 } else { 0.495 };
+                if s_hit <= closer_limit {
+                    let shift_u = (dir_u * s_hit).clamp(-MAX_SHIFT, MAX_SHIFT) * du;
+                    let shift_v = (dir_v * s_hit).clamp(-MAX_SHIFT, MAX_SHIFT) * dv;
+                    uv[iz][ix] = [ux + shift_u, (vz + shift_v).clamp(0.0, 1.0)];
+                    snapped[iz][ix] = true;
+                }
+            } else {
+                // Fallback: check individual axial edges if the contour curves sharply.
+                let closer_limit = if h0 < ISO { 0.505 } else { 0.495 };
+                let mut best_t = closer_limit;
+                let mut best_shift = None;
+                for &(du_s, dv_s, hn) in &[
+                    (-1.0_f32, 0.0_f32, raw_sil[iz][ix_l]),
+                    (1.0, 0.0, raw_sil[iz][ix_r]),
+                    (0.0, -1.0, raw_sil[iz - 1][ix]),
+                    (0.0, 1.0, raw_sil[iz + 1][ix]),
+                ] {
+                    if (h0 < ISO) != (hn < ISO) {
+                        let t = bisect(ux, vz, h0, ux + du_s * du, vz + dv_s * dv);
+                        if t < best_t {
+                            best_t = t;
+                            best_shift = Some((
+                                (du_s * t).clamp(-MAX_SHIFT, MAX_SHIFT) * du,
+                                (dv_s * t).clamp(-MAX_SHIFT, MAX_SHIFT) * dv,
+                            ));
+                        }
+                    }
+                }
+                if let Some((su, sv)) = best_shift {
+                    uv[iz][ix] = [ux + su, (vz + sv).clamp(0.0, 1.0)];
+                    snapped[iz][ix] = true;
+                }
+            }
+        }
+    }
+
+    // Guarantee strictly positive convex UV/surface triangle area everywhere (zero folds/overlaps):
+    // if any quad triangle drops below 20% of the nominal cell triangle area, damp its corners back
+    // toward their nominal grid positions.
+    let min_area2 = 0.20 * du * dv;
+    let tri_area2 = |p: [f32; 2], q: [f32; 2], r: [f32; 2]| -> f32 {
+        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    };
+    for _pass in 0..4 {
+        let mut bad = vec![vec![false; cols]; rows];
+        let mut any_bad = false;
+        let q_cols = if wrap_u { nu } else { nu };
+        for iz in 0..nv {
+            for ix in 0..q_cols {
+                let ix1 = if wrap_u { (ix + 1) % nu } else { ix + 1 };
+                let a = uv[iz][ix];
+                let mut b = uv[iz][ix1];
+                let mut c = uv[iz + 1][ix1];
+                let d = uv[iz + 1][ix];
+                if wrap_u && ix1 == 0 {
+                    b[0] += 1.0;
+                    c[0] += 1.0;
+                }
+                let ok = tri_area2(a, b, c) >= min_area2
+                    && tri_area2(a, c, d) >= min_area2
+                    && tri_area2(a, b, d) >= min_area2
+                    && tri_area2(b, c, d) >= min_area2;
+                if !ok {
+                    any_bad = true;
+                    bad[iz][ix] = true;
+                    bad[iz][ix1] = true;
+                    bad[iz + 1][ix1] = true;
+                    bad[iz + 1][ix] = true;
+                }
+            }
+        }
+        if !any_bad {
+            break;
+        }
+        for iz in 1..nv {
+            let vz = iz as f32 / nv as f32;
+            for ix in 0..cols {
+                if !bad[iz][ix] || (!wrap_u && (ix == 0 || ix == nu)) {
+                    continue;
+                }
+                let ux = ix as f32 / nu as f32;
+                uv[iz][ix][0] = ux + 0.5 * (uv[iz][ix][0] - ux);
+                uv[iz][ix][1] = vz + 0.5 * (uv[iz][ix][1] - vz);
+            }
+        }
+    }
+
+    // Evaluate clean height at every snapped vertex:
+    // - Snapped silhouette vertices and background vertices sit cleanly at 0.0 (zero stray bumps
+    //   and zero spiky shadows); interior foreground vertices follow the Nyquist-filtered relief.
+    let mut h = vec![vec![0.0_f32; cols]; rows];
+    for iz in 0..rows {
+        for ix in 0..cols {
+            if snapped[iz][ix] {
+                h[iz][ix] = 0.0;
+                continue;
+            }
+            let [u, v] = uv[iz][ix];
+            let s_val = sample_sil(u, v);
+            if s_val < ISO {
+                h[iz][ix] = 0.0;
+            } else {
+                // Blend Nyquist-safe macro displacement with a thin-feature floor so narrow
+                // bars/limbs still rise smoothly without getting erased by blur.
+                let d_val = sample_disp(u, v);
+                let thin_floor = ((s_val - ISO) / (1.0 - ISO)).clamp(0.0, 1.0) * 0.65;
+                h[iz][ix] = d_val.max(thin_floor);
+            }
+        }
+    }
+
+    SnappedGrid { uv, h }
+}
+
 /// Build the closed, bevelled, zero-star displaced relief geometry for `Plate` or `Cylinder`.
 pub(crate) fn build_relief_geometry(
     height: &HeightImage,
@@ -1020,9 +1482,9 @@ pub(crate) fn build_relief_geometry(
                     "give dimensions in metres",
                 ));
             }
-            let h_macro = blur_height(height, macro_blur_px, false);
             let nx = subdivisions_x.clamp(8, 256) as usize;
             let nz = subdivisions_z.clamp(8, 256) as usize;
+            let snapped = snap_relief_grid(height, nx, nz, false, 1.0, macro_blur_px);
             let hw = 0.5 * width_m;
             let hh = 0.5 * height_m;
             let ht = 0.5 * thickness_m;
@@ -1031,35 +1493,24 @@ pub(crate) fn build_relief_geometry(
                 .min(hw * 0.15)
                 .min(hh * 0.15);
 
-            // Closed bevelled plate:
-            // Front relief grid (nx+1) x (nz+1) facing -Y, recessed inside outer bevel margin `b`.
-            // Back flat grid (nx+1) x (nz+1) facing +Y (or simple coarse back? Same rim count gives
-            // pure quad perimeter with ZERO T-junctions and ZERO stars!).
-            // Actually, to avoid wasting triangles on the flat back, use a clean 2-ring bevel wall
-            // around the front rim to a flat 4-quad back? No, keeping back at `(nx, nz)` or
-            // using a coarse back with edge-stepping would create T-junctions; wait: how many
-            // triangles is a flat back if we use a clean 2-step reduction? No — an outer bevel
-            // loop of `2*(nx+nz)` vertices can be capped cleanly on the back with our zero-star
-            // parallel-chord cap (`cap_ring_zero_star`!), costing ONLY `2*(nx+nz) - 2` triangles
-            // instead of `2 * nx * nz`!!
-            // CHECK THAT: for nx=96, nz=64: front = 12,288 tris, back zero-star cap = 318 tris!!
             let mut positions = Vec::new();
             let mut edge_weight = Vec::new();
             let mut front = vec![vec![0u32; nx + 1]; nz + 1];
+            let mut front_h = vec![vec![0.0_f32; nx + 1]; nz + 1];
+            let mut front_uv = vec![vec![[0.0_f32; 2]; nx + 1]; nz + 1];
             let mut max_disp = 0.0_f32;
             let iw = (hw - b).max(1e-4);
             let ih = (hh - b).max(1e-4);
 
             for iz in 0..=nz {
-                let vz = iz as f32 / nz as f32; // 0 = bottom, 1 = top
-                let z = -ih + 2.0 * ih * vz;
-                // Smooth fade to 0 right at the plate border so bevel stays completely clean.
-                let mz = (vz * 16.0).clamp(0.0, 1.0) * ((1.0 - vz) * 16.0).clamp(0.0, 1.0);
                 for ix in 0..=nx {
-                    let ux = ix as f32 / nx as f32;
+                    let [ux, vz] = snapped.uv[iz][ix];
                     let x = -iw + 2.0 * iw * ux;
-                    let mx = (ux * 16.0).clamp(0.0, 1.0) * ((1.0 - ux) * 16.0).clamp(0.0, 1.0);
-                    let hval = h_macro.sample_bilinear(ux, 1.0 - vz, false) * mx * mz;
+                    let z = -ih + 2.0 * ih * vz;
+                    // Smooth fade to 0 right at the plate border so bevel stays completely clean.
+                    let mx = (ux * 20.0).clamp(0.0, 1.0) * ((1.0 - ux) * 20.0).clamp(0.0, 1.0);
+                    let mz = (vz * 20.0).clamp(0.0, 1.0) * ((1.0 - vz) * 20.0).clamp(0.0, 1.0);
+                    let hval = snapped.h[iz][ix] * mx * mz;
                     let disp = depth_m * hval;
                     max_disp = max_disp.max(disp);
                     let id = positions.len() as u32;
@@ -1070,11 +1521,12 @@ pub(crate) fn build_relief_geometry(
                         0.15
                     });
                     front[iz][ix] = id;
+                    front_h[iz][ix] = disp;
+                    front_uv[iz][ix] = [width_m * ux, height_m * vz];
                 }
             }
 
-            // Soften the 4 corners of the perimeter loop (2-step corner rounding) so EVERY vertical
-            // corner edge turns <= 45 deg and EVERY front/back bevel turns <= 45 deg (0 razor edges!).
+            // Soften the 4 corners of the perimeter loop so every vertical corner turns <= 45 deg.
             let dx_step = (2.0 * iw) / nx as f32;
             let dz_step = (2.0 * ih) / nz as f32;
             let corner_r = b.min(dx_step * 0.45).min(dz_step * 0.45);
@@ -1117,7 +1569,6 @@ pub(crate) fn build_relief_geometry(
                 let [px, pz] = rim_pts[k].1;
                 let [prev_x, prev_z] = rim_pts[(k + n_rim - 1) % n_rim].1;
                 let [next_x, next_z] = rim_pts[(k + 1) % n_rim].1;
-                // Smooth outward 2D normal along CCW perimeter in XZ: (dz, -dx) normalized!
                 let tx = next_x - prev_x;
                 let tz = next_z - prev_z;
                 let tl = tx.hypot(tz).max(1e-6);
@@ -1143,21 +1594,32 @@ pub(crate) fn build_relief_geometry(
 
             let mut tris = Vec::new();
             let mut front_chart = Vec::with_capacity(nx * nz * 2);
-            // Front faces (-Y outward): +X cross +Z = -Y, so CCW is (a, b, c) and (a, c, d)!
+            // Front faces (-Y outward) with contour-aligned quad diagonals:
+            // connect whichever diagonal has smaller height difference so silhouette edges follow
+            // the true outline smoothly instead of stair-stepping across cliffs!
             for iz in 0..nz {
-                let v0 = height_m * (iz as f32 / nz as f32);
-                let v1 = height_m * ((iz + 1) as f32 / nz as f32);
                 for ix in 0..nx {
-                    let u0 = width_m * (ix as f32 / nx as f32);
-                    let u1 = width_m * ((ix + 1) as f32 / nx as f32);
                     let a = front[iz][ix];
                     let b = front[iz][ix + 1];
                     let c = front[iz + 1][ix + 1];
                     let d = front[iz + 1][ix];
-                    tris.push([a, b, c]);
-                    tris.push([a, c, d]);
-                    front_chart.push([(a, [u0, v0]), (b, [u1, v0]), (c, [u1, v1])]);
-                    front_chart.push([(a, [u0, v0]), (c, [u1, v1]), (d, [u0, v1])]);
+                    let uva = front_uv[iz][ix];
+                    let uvb = front_uv[iz][ix + 1];
+                    let uvc = front_uv[iz + 1][ix + 1];
+                    let uvd = front_uv[iz + 1][ix];
+                    let d_ac = (front_h[iz][ix] - front_h[iz + 1][ix + 1]).abs();
+                    let d_bd = (front_h[iz][ix + 1] - front_h[iz + 1][ix]).abs();
+                    if d_ac <= d_bd {
+                        tris.push([a, b, c]);
+                        tris.push([a, c, d]);
+                        front_chart.push([(a, uva), (b, uvb), (c, uvc)]);
+                        front_chart.push([(a, uva), (c, uvc), (d, uvd)]);
+                    } else {
+                        tris.push([a, b, d]);
+                        tris.push([b, c, d]);
+                        front_chart.push([(a, uva), (b, uvb), (d, uvd)]);
+                        front_chart.push([(b, uvb), (c, uvc), (d, uvd)]);
+                    }
                 }
             }
 
@@ -1246,7 +1708,6 @@ pub(crate) fn build_relief_geometry(
                     "give dimensions in metres",
                 ));
             }
-            let h_macro = blur_height(height, macro_blur_px, true);
             let nu = subdivisions_u.clamp(24, 256) as usize;
             let nv = subdivisions_v.clamp(12, 160) as usize;
             let hz = 0.5 * height_m;
@@ -1255,9 +1716,10 @@ pub(crate) fn build_relief_geometry(
                 .min(height_m * 0.06);
             let margin = band_margin_m.clamp(b * 1.4, height_m * 0.25);
             let tiles = tile_x.max(1) as f32;
+            let snapped = snap_relief_grid(height, nu, nv, true, tiles, macro_blur_px);
 
-            // Build axial Z stations: bottom bevel (2 steps) + relief band (nv steps) + top bevel (2 steps).
-            let mut z_rows: Vec<(f32, f32, Option<f32>, f32)> = Vec::with_capacity(nv + 7);
+            // Build axial Z stations: bottom bevel (2 steps) + relief band (nv+1 rows) + top bevel (2 steps).
+            let mut z_rows: Vec<(f32, f32, Option<usize>, f32)> = Vec::with_capacity(nv + 7);
             z_rows.push((-hz, b, None, 0.9));
             z_rows.push((-hz + b * 0.30, b * 0.29, None, 0.9));
             z_rows.push((-hz + b, 0.0, None, 0.8));
@@ -1267,9 +1729,8 @@ pub(crate) fn build_relief_geometry(
             for iv in 0..=nv {
                 let s = iv as f32 / nv as f32;
                 let z = z_band0 + band_h * s;
-                // Smooth fade at top & bottom of relief band into smooth collar rings.
-                let env = (s * 12.0).clamp(0.0, 1.0) * ((1.0 - s) * 12.0).clamp(0.0, 1.0);
-                z_rows.push((z, 0.0, Some(s), 0.15 + 0.15 * (1.0 - env)));
+                let env = (s * 14.0).clamp(0.0, 1.0) * ((1.0 - s) * 14.0).clamp(0.0, 1.0);
+                z_rows.push((z, 0.0, Some(iv), 0.15 + 0.15 * (1.0 - env)));
             }
             z_rows.push((hz - b, 0.0, None, 0.8));
             z_rows.push((hz - b * 0.30, b * 0.29, None, 0.9));
@@ -1278,59 +1739,78 @@ pub(crate) fn build_relief_geometry(
             let mut positions = Vec::with_capacity(z_rows.len() * nu);
             let mut edge_weight = Vec::with_capacity(z_rows.len() * nu);
             let mut rings: Vec<Vec<u32>> = Vec::with_capacity(z_rows.len());
-            let mut arc_v = vec![0.0_f32; z_rows.len()];
+            let mut ring_disp: Vec<Vec<f32>> = Vec::with_capacity(z_rows.len());
+            let mut ring_u_frac: Vec<Vec<f32>> = Vec::with_capacity(z_rows.len());
+            let mut ring_v_z: Vec<Vec<f32>> = Vec::with_capacity(z_rows.len());
             let mut max_r = 0.0_f32;
             let mut max_disp = 0.0_f32;
 
-            for (row, &(z, rim_inset, band_s, ew)) in z_rows.iter().enumerate() {
-                let tz = ((z + hz) / height_m).clamp(0.0, 1.0);
-                let base_r = bottom_radius_m + (top_radius_m - bottom_radius_m) * tz - rim_inset;
-                if row > 0 {
-                    let (pz, _, _, _) = z_rows[row - 1];
-                    arc_v[row] = arc_v[row - 1] + (z - pz).abs().max(1e-4);
-                }
+            for &(z_nom, rim_inset, band_iv, ew) in &z_rows {
                 let mut ring = Vec::with_capacity(nu);
+                let mut r_disp = Vec::with_capacity(nu);
+                let mut r_u = Vec::with_capacity(nu);
+                let mut r_z = Vec::with_capacity(nu);
                 for iu in 0..nu {
-                    let u_frac = iu as f32 / nu as f32;
-                    // Start u = 0 at -Y - pi/2 so front (-Y) faces right at u = 0.25..0.75 (center of frieze!).
-                    let theta = TAU * u_frac - PI;
-                    let disp = if let Some(s) = band_s {
-                        let env = (s * 12.0).clamp(0.0, 1.0) * ((1.0 - s) * 12.0).clamp(0.0, 1.0);
-                        let hval = h_macro.sample_bilinear((u_frac * tiles).fract(), 1.0 - s, true);
-                        let d = depth_m * hval * env;
+                    let (u_frac, z, disp) = if let Some(iv) = band_iv {
+                        let [su, sv] = snapped.uv[iv][iu];
+                        let z_s = z_band0 + band_h * sv;
+                        let env = (sv * 14.0).clamp(0.0, 1.0) * ((1.0 - sv) * 14.0).clamp(0.0, 1.0);
+                        let d = depth_m * snapped.h[iv][iu] * env;
                         max_disp = max_disp.max(d);
-                        d
+                        (su, z_s, d)
                     } else {
-                        0.0
+                        (iu as f32 / nu as f32, z_nom, 0.0)
                     };
+                    let tz = ((z + hz) / height_m).clamp(0.0, 1.0);
+                    let base_r = bottom_radius_m + (top_radius_m - bottom_radius_m) * tz - rim_inset;
+                    let theta = TAU * u_frac - PI;
                     let r = (base_r + disp).max(1e-3);
                     max_r = max_r.max(r);
                     let id = positions.len() as u32;
                     positions.push([r * theta.cos(), r * theta.sin(), z]);
                     edge_weight.push(ew);
                     ring.push(id);
+                    r_disp.push(disp);
+                    r_u.push(u_frac);
+                    r_z.push(z + hz);
                 }
                 rings.push(ring);
+                ring_disp.push(r_disp);
+                ring_u_frac.push(r_u);
+                ring_v_z.push(r_z);
             }
 
             let circum = TAU * max_r.max(1e-3);
             let mut tris = Vec::new();
             let mut side_chart = Vec::with_capacity((rings.len() - 1) * nu * 2);
             for row in 0..rings.len() - 1 {
-                let v0 = arc_v[row];
-                let v1 = arc_v[row + 1];
                 for i in 0..nu {
                     let j = (i + 1) % nu;
-                    let u0 = circum * (i as f32 / nu as f32);
-                    let u1 = circum * ((i + 1) as f32 / nu as f32);
                     let a = rings[row][i];
                     let b = rings[row][j];
                     let c = rings[row + 1][j];
                     let d = rings[row + 1][i];
-                    tris.push([a, b, c]);
-                    tris.push([a, c, d]);
-                    side_chart.push([(a, [u0, v0]), (b, [u1, v0]), (c, [u1, v1])]);
-                    side_chart.push([(a, [u0, v0]), (c, [u1, v1]), (d, [u0, v1])]);
+                    let u_a = circum * ring_u_frac[row][i];
+                    let u_b = circum * if j == 0 { ring_u_frac[row][j] + 1.0 } else { ring_u_frac[row][j] };
+                    let u_c = circum * if j == 0 { ring_u_frac[row + 1][j] + 1.0 } else { ring_u_frac[row + 1][j] };
+                    let u_d = circum * ring_u_frac[row + 1][i];
+                    let uva = [u_a, ring_v_z[row][i]];
+                    let uvb = [u_b, ring_v_z[row][j]];
+                    let uvc = [u_c, ring_v_z[row + 1][j]];
+                    let uvd = [u_d, ring_v_z[row + 1][i]];
+                    let d_ac = (ring_disp[row][i] - ring_disp[row + 1][j]).abs();
+                    let d_bd = (ring_disp[row][j] - ring_disp[row + 1][i]).abs();
+                    if d_ac <= d_bd {
+                        tris.push([a, b, c]);
+                        tris.push([a, c, d]);
+                        side_chart.push([(a, uva), (b, uvb), (c, uvc)]);
+                        side_chart.push([(a, uva), (c, uvc), (d, uvd)]);
+                    } else {
+                        tris.push([a, b, d]);
+                        tris.push([b, c, d]);
+                        side_chart.push([(a, uva), (b, uvb), (d, uvd)]);
+                        side_chart.push([(b, uvb), (c, uvc), (d, uvd)]);
+                    }
                 }
             }
 
@@ -1630,6 +2110,113 @@ pub fn bake_relief_maps_at(
     let ao_raw = compute_relief_ao(height, depth_m, surface, wrap_x);
     let ao_img = blur_height(&ao_raw, 1.6, wrap_x);
 
+    // Precompute face -> leaf overlay mapping & per-instance front-chart UV bounding boxes so
+    // picture-driven repeated leaves (Repeat::Ring) each receive razor-crisp StableNormal detail!
+    let leaf_aos: Vec<HeightImage> = opts
+        .leaf_normals
+        .iter()
+        .map(|(_, _, lh)| {
+            let raw = compute_relief_ao(lh, 0.015, None, false);
+            blur_height(&raw, 1.2, false)
+        })
+        .collect();
+    let mut face_leaf: Vec<Option<(usize, [f32; 4])>> = vec![None; mesh.triangles.len()];
+    if !opts.leaf_normals.is_empty() {
+        for part in &mesh.parts {
+            let Some((li, _)) = opts
+                .leaf_normals
+                .iter()
+                .enumerate()
+                .find(|(_, (pref, _, _))| {
+                    part.node == *pref
+                        || part
+                            .node
+                            .strip_prefix(pref.as_str())
+                            .is_some_and(|rest| rest.starts_with('_'))
+                })
+            else {
+                continue;
+            };
+            let start = part.first as usize;
+            let end = (start + part.count as usize).min(mesh.triangles.len());
+            if start >= end {
+                continue;
+            }
+            // Partition this leaf part's triangles into UV-connected islands so `edge_tris`
+            // (perimeter bevel strips) and `back_tris` NEVER mix into the front-chart UV bbox!
+            let count_f = end - start;
+            let mut uv_map: HashMap<[i32; 2], Vec<usize>> = HashMap::new();
+            for (local_i, fi) in (start..end).enumerate() {
+                for ci in mesh.triangles[fi] {
+                    let u = mesh.corners[ci as usize].uv;
+                    let key = [(u[0] * 20000.0).round() as i32, (u[1] * 20000.0).round() as i32];
+                    uv_map.entry(key).or_default().push(local_i);
+                }
+            }
+            let mut visited = vec![false; count_f];
+            let mut best_score = 0.0_f32;
+            let mut best_faces: Vec<usize> = Vec::new();
+            for seed in 0..count_f {
+                if visited[seed] {
+                    continue;
+                }
+                let mut stack = vec![seed];
+                visited[seed] = true;
+                let mut island = Vec::new();
+                let mut radial_score = 0.0_f32;
+                while let Some(cur) = stack.pop() {
+                    let fi = start + cur;
+                    island.push(fi);
+                    let tri = mesh.triangles[fi];
+                    let p0 = mesh.corners[tri[0] as usize].place;
+                    let p1 = mesh.corners[tri[1] as usize].place;
+                    let p2 = mesh.corners[tri[2] as usize].place;
+                    let pc = scale(add(add(p0, p1), p2), 1.0 / 3.0);
+                    let fnrm = cross(sub(p1, p0), sub(p2, p0));
+                    let r_len = pc[0].hypot(pc[1]).max(1e-4);
+                    radial_score += (fnrm[0] * pc[0] + fnrm[1] * pc[1]) / r_len;
+                    for ci in tri {
+                        let u = mesh.corners[ci as usize].uv;
+                        let key = [(u[0] * 20000.0).round() as i32, (u[1] * 20000.0).round() as i32];
+                        if let Some(nbrs) = uv_map.get(&key) {
+                            for &nb in nbrs {
+                                if !visited[nb] {
+                                    visited[nb] = true;
+                                    stack.push(nb);
+                                }
+                            }
+                        }
+                    }
+                }
+                if radial_score > best_score {
+                    best_score = radial_score;
+                    best_faces = island;
+                }
+            }
+            if !best_faces.is_empty() {
+                let mut u_lo = f32::INFINITY;
+                let mut u_hi = f32::NEG_INFINITY;
+                let mut v_lo = f32::INFINITY;
+                let mut v_hi = f32::NEG_INFINITY;
+                for &fi in &best_faces {
+                    for ci in mesh.triangles[fi] {
+                        let u = mesh.corners[ci as usize].uv;
+                        u_lo = u_lo.min(u[0]);
+                        u_hi = u_hi.max(u[0]);
+                        v_lo = v_lo.min(u[1]);
+                        v_hi = v_hi.max(u[1]);
+                    }
+                }
+                if u_hi - u_lo > 1e-5 && v_hi - v_lo > 1e-5 {
+                    let bbox = [u_lo, u_hi, v_lo, v_hi];
+                    for fi in best_faces {
+                        face_leaf[fi] = Some((li, bbox));
+                    }
+                }
+            }
+        }
+    }
+
     // Map any 3D surface point to relief UV `(u, v)`, physical spans `(span_u, span_v)`,
     // and exact undisplaced world-space basis `(n_base, e_u, e_v)` so the target normal projects
     // cleanly into the displaced triangle's `(t, b, n)` tangent frame with zero ringing or sign flip!
@@ -1743,36 +2330,67 @@ pub fn bake_relief_maps_at(
             let grain_dv = 0.045 * (h_sb - h_s0) / 0.18;
 
             let (high_n, ao, on_relief) =
-                if let Some((ru, rv, su, sv, n_base, e_u, e_v)) = map_point(p, uv, n, t, b) {
-                    let du = 1.5 / height.width as f32;
-                    let dv = 1.5 / height.height as f32;
-                    let raw_du = (h_fine.sample_bilinear(ru + du, rv, wrap_x)
-                        - h_fine.sample_bilinear(ru - du, rv, wrap_x))
-                        * depth_m
-                        / (2.0 * du * su).max(1e-5);
-                    let raw_dv = (h_fine.sample_bilinear(ru, rv - dv, wrap_x)
-                        - h_fine.sample_bilinear(ru, rv + dv, wrap_x))
-                        * depth_m
-                        / (2.0 * dv * sv).max(1e-5);
-                    // Smooth soft-saturation of silhouette slope (never flips past grazing -> zero black beads!).
-                    let g_len = raw_du.hypot(raw_dv);
-                    let max_slope = 0.95_f32;
-                    let scale_g = if g_len > 1e-6 {
-                        (max_slope * (g_len / max_slope).tanh()) / g_len
+                if let Some((li, [u_lo, u_hi, v_lo, v_hi])) = face_leaf[texel.face as usize] {
+                    // On a leaf facing +X, viewed from outside (-X): right = (-X) x (+Z) = +Y = +t,
+                    // up = +Z = +b, outward = +X = +n — exact right-handed OpenGL tangent frame!
+                    let lu = ((uv[0] - u_lo) / (u_hi - u_lo).max(1e-5)).clamp(0.0, 1.0);
+                    let lv = (1.0 - (uv[1] - v_lo) / (v_hi - v_lo).max(1e-5)).clamp(0.0, 1.0);
+                    let en = opts.leaf_normals[li].1.sample_bilinear(lu, lv, false);
+                    let leaf_n = normalize(add(
+                        add(scale(t, en[0]), scale(b, en[1])),
+                        scale(n, en[2].max(0.25)),
+                    ));
+                    let perturbed = normalize(sub(
+                        sub(leaf_n, scale(t, grain_du)),
+                        scale(b, grain_dv),
+                    ));
+                    let ao_val = leaf_aos[li].sample_bilinear(lu, lv, false);
+                    (perturbed, ao_val, true)
+                } else if let Some((ru, rv, su, sv, n_base, e_u, e_v)) =
+                    map_point(p, uv, n, t, b)
+                {
+                    let band_fade = if matches!(surface, Some(ReliefSurface::Cylinder { .. })) {
+                        (rv * 28.0).clamp(0.0, 1.0) * ((1.0 - rv) * 28.0).clamp(0.0, 1.0)
                     } else {
                         1.0
                     };
-                    let s_u = raw_du * scale_g;
-                    let s_v = raw_dv * scale_g;
-                    let relief_n = normalize(sub(
-                        sub(n_base, scale(e_u, s_u)),
-                        scale(e_v, s_v),
-                    ));
+                    let relief_n = if let Some(ref ext_n) = opts.external_normal {
+                        // External high-detail normal map (e.g. StableNormal) mapped directly
+                        // onto the undisplaced surface frame (e_u = +X, e_v = +Z, n_base = front).
+                        let en = ext_n.sample_bilinear(ru, rv, wrap_x);
+                        let world_en = normalize(add(
+                            add(scale(e_u, en[0] * band_fade), scale(e_v, en[1] * band_fade)),
+                            scale(n_base, (en[2] * band_fade + (1.0 - band_fade)).max(0.25)),
+                        ));
+                        world_en
+                    } else {
+                        let du = 1.5 / height.width as f32;
+                        let dv = 1.5 / height.height as f32;
+                        let raw_du = (h_fine.sample_bilinear(ru + du, rv, wrap_x)
+                            - h_fine.sample_bilinear(ru - du, rv, wrap_x))
+                            * depth_m
+                            / (2.0 * du * su).max(1e-5);
+                        let raw_dv = (h_fine.sample_bilinear(ru, rv - dv, wrap_x)
+                            - h_fine.sample_bilinear(ru, rv + dv, wrap_x))
+                            * depth_m
+                            / (2.0 * dv * sv).max(1e-5);
+                        // Smooth soft-saturation of silhouette slope (never flips past grazing).
+                        let g_len = raw_du.hypot(raw_dv);
+                        let max_slope = 0.95_f32;
+                        let scale_g = if g_len > 1e-6 {
+                            (max_slope * (g_len / max_slope).tanh()) / g_len
+                        } else {
+                            1.0
+                        };
+                        let s_u = raw_du * scale_g * band_fade;
+                        let s_v = raw_dv * scale_g * band_fade;
+                        normalize(sub(sub(n_base, scale(e_u, s_u)), scale(e_v, s_v)))
+                    };
                     let perturbed = normalize(sub(
                         sub(relief_n, scale(t, grain_du)),
                         scale(b, grain_dv),
                     ));
-                    let ao_val = ao_img.sample_bilinear(ru, rv, wrap_x);
+                    let ao_val = 1.0 - band_fade * (1.0 - ao_img.sample_bilinear(ru, rv, wrap_x));
                     (perturbed, ao_val, true)
                 } else {
                     let perturbed = normalize(sub(

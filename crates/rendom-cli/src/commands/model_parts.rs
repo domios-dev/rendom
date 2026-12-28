@@ -546,12 +546,17 @@ fn run_make(rest: &[String]) -> Envelope {
                 .find(|p| matches!(p.primitive, Primitive::Relief { .. }))
                 && let Primitive::Relief {
                     ref height_png,
+                    ref normal_png,
                     ref surface,
                     depth_mm,
                     macro_blur_px,
                 } = rel_part.primitive
             {
                 let himg = HeightImage::read_png16(Path::new(height_png))?;
+                let ext_normal = match normal_png {
+                    Some(np) => Some(rendom_model::NormalImage::read_png(Path::new(np))?),
+                    None => None,
+                };
                 let relief_origin = report
                     .parts
                     .iter()
@@ -564,10 +569,29 @@ fn run_make(rest: &[String]) -> Envelope {
                         ]
                     })
                     .unwrap_or(rel_part.at_m);
+                let mut leaf_normals = Vec::new();
+                for lp in &spec.parts {
+                    if let Primitive::Leaf {
+                        ref height_png,
+                        ref normal_png,
+                        ..
+                    } = lp.primitive
+                        && let Some(np) = normal_png
+                    {
+                        let nmap = rendom_model::NormalImage::read_png(Path::new(np))?;
+                        let lh = match height_png {
+                            Some(hp) => HeightImage::read_png16(Path::new(hp))?,
+                            None => rendom_model::normal_map_to_height(&nmap),
+                        };
+                        leaf_normals.push((lp.name.clone(), nmap, lh));
+                    }
+                }
                 let mut opts = ReliefApplyOptions {
                     depth_mm,
                     macro_blur_px,
                     map_size: report.uv_size,
+                    external_normal: ext_normal,
+                    leaf_normals,
                     ..ReliefApplyOptions::default()
                 };
                 if let Some(m0) = spec.materials.first() {

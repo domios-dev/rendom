@@ -9,9 +9,9 @@ use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_core::{Envelope, Error, Failure};
 use rendom_mesh::Mesh;
 use rendom_model::{
-    HeightImage, ReliefApplyOptions, ReliefCompressOptions, ReliefModelInput, ReliefSurface,
-    apply_relief_to_mesh, build_relief_mesh, check, models_to_relief_height, read,
-    triangle_quality, write,
+    HeightImage, NormalImage, ReliefApplyOptions, ReliefCompressOptions, ReliefModelInput,
+    ReliefSurface, apply_relief_to_mesh, build_relief_mesh, check, models_to_relief_height,
+    normal_map_to_height, read, triangle_quality, write,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -40,7 +40,7 @@ pub const COMMANDS: &[Command] = &[Command {
     path: &["model", "relief"],
     topic: "meshes",
     summary: "Compress 3D models into a sculptor's bas-relief height picture and lay it on a plate, cylinder, or mesh.",
-    usage: "rendom model relief (--models A.glb[,B.glb,...] | --height H.png) [--height-out OUT.png] [--height-size WxH] [--surface plate|cylinder|mesh] [--target MESH.glb] [--width M] [--radius M] [--top-radius M] [--band-height M] [--thickness M] [--margin M] [--depth MM] [--displace-share F] [--alpha A] [--detail-boost D] [--subdivs U,V] [--tile N] [--map-size N] [--maps DIR] [--out OUT.glb]",
+    usage: "rendom model relief (--models A.glb[,B.glb,...] | --height H.png | --from-normal N.png) [--normal-map N.png] [--height-out OUT.png] [--height-size WxH] [--surface plate|cylinder|mesh] [--target MESH.glb] [--width M] [--radius M] [--top-radius M] [--band-height M] [--thickness M] [--margin M] [--depth MM] [--displace-share F] [--alpha A] [--detail-boost D] [--subdivs U,V] [--tile N] [--map-size N] [--maps DIR] [--out OUT.glb]",
     args: &[
         Arg {
             name: "--models",
@@ -57,6 +57,22 @@ pub const COMMANDS: &[Command] = &[Command {
             unit: "path",
             default: "none",
             about: "Existing 16-bit (or 8-bit) grayscale height picture to lay onto a surface.",
+        },
+        Arg {
+            name: "--from-normal",
+            value: "PNG",
+            required: false,
+            unit: "path",
+            default: "none",
+            about: "Integrate a tangent/camera-space RGB normal map (e.g. StableNormal) into a 16-bit relief height picture.",
+        },
+        Arg {
+            name: "--normal-map",
+            value: "PNG",
+            required: false,
+            unit: "path",
+            default: "none",
+            about: "Optional high-detail RGB normal map blended onto the relief band during map baking.",
         },
         Arg {
             name: "--height-out",
@@ -370,13 +386,18 @@ fn run_relief(rest: &[String]) -> Envelope {
 fn execute_relief(words: &Words) -> Answer {
     let models_arg = words.get("--models");
     let height_arg = words.get("--height");
-    if models_arg.is_none() && height_arg.is_none() {
-        return Err(words.wrong("provide either --models A.glb,... or --height H.png"));
+    let from_normal_arg = words.get("--from-normal");
+    let sources = usize::from(models_arg.is_some())
+        + usize::from(height_arg.is_some())
+        + usize::from(from_normal_arg.is_some());
+    if sources == 0 {
+        return Err(words.wrong("provide --models A.glb,..., --height H.png, or --from-normal N.png"));
     }
-    if models_arg.is_some() && height_arg.is_some() {
-        return Err(words.wrong("choose either --models or --height, not both"));
+    if sources > 1 {
+        return Err(words.wrong("choose only one of --models, --height, or --from-normal"));
     }
 
+    let mut parsed_normal: Option<NormalImage> = None;
     let height_img = if let Some(csv) = models_arg {
         let (hw, hh) = match words.get("--height-size") {
             Some(s) => parse_size_pair(s, words, "--height-size")?,
@@ -395,6 +416,11 @@ fn execute_relief(words: &Words) -> Answer {
             inputs.push(parse_model_entry(tok, words)?);
         }
         models_to_relief_height(&inputs, hw, hh, gap, &comp)?
+    } else if let Some(npath) = from_normal_arg {
+        let nmap = NormalImage::read_png(Path::new(npath))?;
+        let h = normal_map_to_height(&nmap);
+        parsed_normal = Some(nmap);
+        h
     } else {
         HeightImage::read_png16(Path::new(height_arg.unwrap()))?
     };
@@ -414,6 +440,11 @@ fn execute_relief(words: &Words) -> Answer {
         let out_path = Path::new(out_str);
         let maps_dir = words.get("--maps").map(Path::new);
         let mut apply = ReliefApplyOptions::default();
+        if let Some(npath) = words.get("--normal-map") {
+            apply.external_normal = Some(NormalImage::read_png(Path::new(npath))?);
+        } else if let Some(nmap) = parsed_normal {
+            apply.external_normal = Some(nmap);
+        }
         if let Some(d) = parse_f32_opt(words, "--depth")? {
             apply.depth_mm = d;
         }
