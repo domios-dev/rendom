@@ -152,13 +152,9 @@ pub(crate) fn bad_slivers(mesh: &Mesh, marks: &HashSet<[u32; 3]>, angles: &[f32]
                         .to_degrees()
                 })
                 .fold(0.0_f32, f32::max);
-            // Obtuse needle across curved normals pinches and crawls under grazing light.
-            if max_angle > 140.0 {
-                return true;
-            }
-            // Extreme twisted needle (< 4 deg with all 3 normals diverging > 10 deg).
-            let max_ndot = d01.max(d12).max(d20);
-            angles[fi] < 4.0 && max_ndot < 0.985
+            // Obtuse needle (> 140 deg) across curved normals pinches and crawls under grazing light;
+            // clean right-angled bevel strips (~90 deg) are harmless.
+            max_angle > 140.0
         })
         .collect()
 }

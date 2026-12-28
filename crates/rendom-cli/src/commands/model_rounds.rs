@@ -15,8 +15,8 @@ use rendom_core::math::Vec3;
 use rendom_core::{Envelope, Error, Failure};
 use rendom_mesh::Mesh;
 use rendom_model::{
-    BACKGROUND, EvenOptions, Limit, PANEL, RegionTag, Regions, RoundMetrics, RoundPreview,
-    RoundReference, SHADED_PANEL,
+    BACKGROUND, BevelSpotCheck, EvenOptions, Limit, PANEL, RegionTag, Regions, RoundMetrics,
+    RoundPreview, RoundReference, SHADED_PANEL,
 };
 use rendom_sheet::{
     Canvas,
@@ -780,6 +780,85 @@ fn render_column_shaded(
         candidate.preview.metrics.shading_rms =
             (sq_sum / (1 + studio::PROBE_LIGHTS.len()) as f64).sqrt() as f32;
     }
+
+    // Cheap 4x bevel close-up shading check for mapped candidates against an external heavy mesh:
+    // measures per-spot shading difference around foot/upper/mid bevels and flags severe breaks.
+    let has_mapped_candidate = columns.iter().enumerate().any(|(i, c)| {
+        Some(i) != source_col
+            && c.result.as_ref().is_ok_and(|cand| {
+                cand.mesh
+                    .materials
+                    .iter()
+                    .any(|m| m.normal_picture.is_some())
+            })
+    });
+    if has_mapped_candidate && has_external_glb_ref {
+        const CROP_SIZE: u32 = 128;
+        const CROP_SAMPLES: u32 = 16;
+        const CROP_VFOV: f64 = 9.0;
+        const BEVEL_BREAK_LIMIT: f32 = 0.18;
+        let spots = studio::auto_bevel_spots(&reference.mesh);
+        let mut ref_crops = Vec::with_capacity(spots.len());
+        for &(_, _, tw, cw) in &spots {
+            ref_crops.push(studio.render_bevel_crop(
+                &ref_glb_path,
+                &reference.mesh,
+                [CROP_SIZE, CROP_SIZE],
+                studio::GRAZING_LIGHT,
+                cw,
+                tw,
+                CROP_VFOV,
+                CROP_SAMPLES,
+            )?);
+        }
+        for (i, (column, glb_path)) in columns.iter_mut().zip(glb_paths).enumerate() {
+            if Some(i) == source_col || glb_path.as_os_str().is_empty() {
+                continue;
+            }
+            let Ok(candidate) = column.result.as_mut() else {
+                continue;
+            };
+            if !candidate
+                .mesh
+                .materials
+                .iter()
+                .any(|m| m.normal_picture.is_some())
+            {
+                continue;
+            }
+            let mut checks = Vec::with_capacity(spots.len());
+            for (&(name, at_m, tw, cw), ref_img) in spots.iter().zip(&ref_crops) {
+                let img = studio.render_bevel_crop(
+                    glb_path,
+                    &candidate.mesh,
+                    [CROP_SIZE, CROP_SIZE],
+                    studio::GRAZING_LIGHT,
+                    cw,
+                    tw,
+                    CROP_VFOV,
+                    CROP_SAMPLES,
+                )?;
+                checks.push(BevelSpotCheck {
+                    spot: name.to_owned(),
+                    at_m,
+                    shading_rms: studio::rms_luma_diff(ref_img, &img),
+                });
+            }
+            if let Some(worst) = checks
+                .iter()
+                .max_by(|a, b| a.shading_rms.total_cmp(&b.shading_rms))
+                && worst.shading_rms > BEVEL_BREAK_LIMIT
+            {
+                candidate.preview.verdict.accepted = false;
+                candidate.preview.verdict.reasons.push(format!(
+                    "bevel shading breaks at {} (4x Δ {:.3})",
+                    worst.spot, worst.shading_rms
+                ));
+                candidate.preview.conflict_points.push(worst.at_m);
+            }
+            candidate.preview.bevel_checks = checks;
+        }
+    }
     Ok(())
 }
 
@@ -1070,6 +1149,28 @@ pub(super) fn sheet(
         if !is_source && !p.verdict.accepted {
             let note = truncate_chars(&p.verdict.summary(), 68);
             draw_text(&mut canvas, left + 4, 52, &note, 11.5, RED, true);
+        } else if let Some(worst_bevel) = p
+            .bevel_checks
+            .iter()
+            .max_by(|a, b| a.shading_rms.total_cmp(&b.shading_rms))
+        {
+            let prefix = column
+                .diff_note
+                .as_deref()
+                .map(|d| format!("{d}  ·  "))
+                .unwrap_or_default();
+            draw_text(
+                &mut canvas,
+                left + 4,
+                52,
+                &format!(
+                    "{prefix}bevel 4x Δ {:.3} (worst: {})",
+                    worst_bevel.shading_rms, worst_bevel.spot
+                ),
+                11.5,
+                ACCENT,
+                false,
+            );
         } else if let Some(ref note) = column.diff_note {
             draw_text(&mut canvas, left + 4, 52, note, 12.5, ACCENT, false);
         } else if let Some(pt) = p.worst_point
@@ -1273,6 +1374,9 @@ fn publish(
                 });
                 if !candidate.preview.face_fights.is_empty() {
                     row["face_fights"] = json!(candidate.preview.face_fights);
+                }
+                if !candidate.preview.bevel_checks.is_empty() {
+                    row["bevel_checks"] = json!(candidate.preview.bevel_checks);
                 }
                 if let Some(pt) = candidate.preview.worst_point
                     && let Some(rname) =

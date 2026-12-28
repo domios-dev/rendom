@@ -146,7 +146,7 @@ fn bake_parts_map(
 ) -> Result<Mesh, Error> {
     let scratch = tempfile::tempdir().map_err(|e| path_error(Path::new("temp"), e))?;
     let maps_dir = scratch.path().join("maps");
-    let padding = (map_size / 128).clamp(4, 8);
+    let padding = (map_size / 64).clamp(8, 16);
     if let Some((function, file, origin)) = formula {
         let cached = studio.open_formula(function, file, origin)?;
         let field = &mut cached.field;
@@ -393,6 +393,9 @@ pub(super) fn try_parts(words: &Words, spec_path: &Path, studio: &mut Studio) ->
                 if !cand.preview.face_fights.is_empty() {
                     row["face_fights"] = json!(cand.preview.face_fights);
                 }
+                if !cand.preview.bevel_checks.is_empty() {
+                    row["bevel_checks"] = json!(cand.preview.bevel_checks);
+                }
             }
             Err(err) => row["error"] = json!(err),
         }
@@ -492,6 +495,7 @@ pub(super) fn try_parts(words: &Words, spec_path: &Path, studio: &mut Studio) ->
 enum PartEditOp {
     BevelMm(String, f32),
     Segments(String, u32),
+    Corners(String, u32),
     Taper(String, [f32; 2]),
     Lean(String, [f32; 2]),
     BendDeg(String, f32),
@@ -562,6 +566,14 @@ fn parse_part_ops(raw: &str, words: &Words) -> Result<Vec<PartEditOp>, Error> {
                     .filter(|&n| (1..=6).contains(&n))
                     .ok_or_else(|| words.wrong("segments must be an integer 1..=6"))?;
                 ops.push(PartEditOp::Segments(target, n));
+            }
+            "corners" | "corner_segments" => {
+                let n = val
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&n| (1..=16).contains(&n))
+                    .ok_or_else(|| words.wrong("corners must be an integer 1..=16"))?;
+                ops.push(PartEditOp::Corners(target, n));
             }
             "taper" => ops.push(PartEditOp::Taper(target, parse_vec2(val, words)?)),
             "lean" => {
@@ -746,6 +758,17 @@ pub(super) fn edit_parts(words: &Words, input_path: &Path, studio: &mut Studio) 
                     }
                 }
                 op_labels.push(format!("{sel} segments {n}"));
+            }
+            PartEditOp::Corners(sel, n) => {
+                for part in matching_parts(&mut edited_spec, sel, words)? {
+                    if let Primitive::Frame {
+                        corner_segments, ..
+                    } = &mut part.primitive
+                    {
+                        *corner_segments = (*n).clamp(1, 16);
+                    }
+                }
+                op_labels.push(format!("{sel} corners {n}"));
             }
             PartEditOp::Taper(sel, t) => {
                 for part in matching_parts(&mut edited_spec, sel, words)? {
@@ -1099,6 +1122,7 @@ pub(super) fn edit_parts(words: &Words, input_path: &Path, studio: &mut Studio) 
         "before": before_m,
         "after": after_m,
         "face_fights": after_preview_ref.face_fights,
+        "bevel_checks": after_preview_ref.bevel_checks,
         "verdict": {
             "accepted": verdict.accepted,
             "summary": verdict.summary(),
