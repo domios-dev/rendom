@@ -120,6 +120,7 @@ pub(super) struct View<'a> {
     pub error: bool,
     pub range: Range,
     pub loop_drag: Option<bool>,
+    pub pointer: Option<(f32, f32)>,
     pub loop_range: Option<(u32, u32)>,
     pub help: Option<&'a str>,
     pub status: Option<&'a str>,
@@ -491,7 +492,12 @@ fn tabular(
     x
 }
 
-fn paint_ruler(font: &Typeface, canvas: &mut Canvas, layout: Layout, view: &View<'_>) {
+fn paint_ruler(
+    font: &Typeface,
+    canvas: &mut Canvas,
+    layout: Layout,
+    view: &View<'_>,
+) -> Option<String> {
     let px = |u| layout.px(u);
     let span = view.span;
     let range = view.range;
@@ -507,35 +513,82 @@ fn paint_ruler(font: &Typeface, canvas: &mut Canvas, layout: Layout, view: &View
     let thin = px(PANEL_EDGE_WIDTH).max(1);
     let label_size = HELP_LABEL * layout.scale;
     let mut label_right = left;
+    let cursor = range
+        .contains(view.cursor_frame)
+        .then(|| x_at(view.cursor_frame));
+    let handle = cursor.map(|x| {
+        let start = x - px(PLAYHEAD_SIZE.0) / 2;
+        (start, start + px(PLAYHEAD_SIZE.0))
+    });
+    let overlaps_handle = |x: i32, width: i32| handle.is_some_and(|(a, b)| x < b && x + width > a);
+    let mut hint = None;
     if let Some((first, last)) = view.loop_range {
+        let a = x_at(first);
+        let b = x_at(last);
         canvas.fill_rect(
-            x_at(first),
+            a,
             px(RAIL_CENTER - 0.5),
-            (x_at(last) - x_at(first)).max(1),
+            (b - a).max(1),
             thin,
             TIME_RANGE_EDGES,
         );
-        for (frame, label, align) in [(first, "A", 0), (last, "B", 1)] {
-            let x = x_at(frame);
-            let edge = if view.loop_drag == Some(align != 0) {
-                ACTIVE_ORANGE
-            } else {
-                TIME_RANGE_EDGES
-            };
-            canvas.fill_rect(x, px(LOOP_TOP), thin, px(LOOP_HEIGHT), edge);
-            let width = font.measure(label, label_size).0 as i32;
-            font.draw(
-                canvas,
-                x + if align == 0 {
-                    px(3.0)
+        let left_label = (a + px(3.0), font.measure("A", label_size).0 as i32);
+        let bw = font.measure("B", label_size).0 as i32;
+        let right_label = (b - bw - px(3.0), bw);
+        let mut hover_range = (a - px(LOOP_EDGE_CATCH), b + px(LOOP_EDGE_CATCH));
+        for (x, is_last) in [(a, false), (b, true)] {
+            if !overlaps_handle(x, thin) {
+                let edge = if view.loop_drag == Some(is_last) {
+                    ACTIVE_ORANGE
                 } else {
-                    -width - px(3.0)
-                },
-                px(LOOP_TOP - 1.0),
-                label,
-                label_size,
-                SECONDARY_TEXT,
-            );
+                    TIME_RANGE_EDGES
+                };
+                canvas.fill_rect(x, px(LOOP_TOP), thin, px(LOOP_HEIGHT), edge);
+            }
+        }
+        let compact = b - a < px(COMPACT_LOOP_SPAN)
+            || overlaps_handle(left_label.0, left_label.1)
+            || overlaps_handle(right_label.0, right_label.1)
+            || overlaps_handle(a, thin)
+            || overlaps_handle(b, thin);
+        if compact {
+            let gap = px(COMPACT_LOOP_LABEL_GAP);
+            let width = font.measure("A–B", label_size).0 as i32;
+            let (lo, hi) = handle.unwrap_or((a, b));
+            let x = if hi + gap + width <= right {
+                hi + gap
+            } else {
+                lo - gap - width
+            };
+            if x >= left {
+                font.draw(
+                    canvas,
+                    x,
+                    px(COMPACT_LOOP_LABEL_TOP),
+                    "A–B",
+                    label_size,
+                    SECONDARY_TEXT,
+                );
+                hover_range = (hover_range.0.min(x), hover_range.1.max(x + width));
+            }
+        } else {
+            for ((x, _width), text) in [(left_label, "A"), (right_label, "B")] {
+                font.draw(
+                    canvas,
+                    x,
+                    px(LOOP_TOP - 1.0),
+                    text,
+                    label_size,
+                    SECONDARY_TEXT,
+                );
+            }
+        }
+        if view.loop_drag.is_some()
+            || view.pointer.is_some_and(|(x, y)| {
+                layout.hit(x, y) && (hover_range.0 as f32..=hover_range.1 as f32).contains(&x)
+            })
+        {
+            hint = Some(format!("A  F {first:05}  ·  B  F {last:05}"));
         }
     }
     let per_frame = f64::from(right - left) / range.extent().max(1.0);
@@ -641,8 +694,7 @@ fn paint_ruler(font: &Typeface, canvas: &mut Canvas, layout: Layout, view: &View
             strike_clear = x + width + px(TICK_LABEL_SPACING);
         }
     }
-    if range.contains(view.cursor_frame) {
-        let cursor = x_at(view.cursor_frame);
+    if let Some(cursor) = cursor {
         rounded(
             canvas,
             cursor - px(PLAYHEAD_SIZE.0) / 2,
@@ -706,6 +758,7 @@ fn paint_ruler(font: &Typeface, canvas: &mut Canvas, layout: Layout, view: &View
             TIME_RANGE_EDGES,
         );
     }
+    hint
 }
 
 fn quality_label(name: &str) -> &str {
@@ -790,6 +843,7 @@ impl Timeline {
                 panels.push(self.marker[4].finish(10, at, canvas, px(BUTTON_RADIUS), 255)?);
             }
         }
+        let mut loop_hint = None;
         if view.opacity != 0 {
             let bg = if view.controls.fullscreen {
                 OVERLAY_PANEL
@@ -804,7 +858,7 @@ impl Timeline {
             let mut canvas =
                 Canvas::new(size.0 as u32, layout.height as u32, bg)?.with_background_alpha(base);
             paint_transport(&mut canvas, layout, &view);
-            paint_ruler(font, &mut canvas, layout, &view);
+            loop_hint = paint_ruler(font, &mut canvas, layout, &view);
             let y = px((ROW_HEIGHT - 16.0) / 2.0);
             let time = format!("{:.3} s", f64::from(view.frame) / view.span.fps);
             let x = layout.right + layout.gap;
@@ -919,6 +973,7 @@ impl Timeline {
             .help
             .or(view.status)
             .map(str::to_owned)
+            .or(loop_hint)
             .or_else(|| view.details.then(detail))
             .or_else(|| view.refining.then(|| "Drawing…".to_owned()));
         if let Some(message) = message {

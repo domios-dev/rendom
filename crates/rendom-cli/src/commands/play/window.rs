@@ -158,6 +158,10 @@ impl Input {
         range != next
     }
 
+    pub fn pointer(&self) -> Option<(f32, f32)> {
+        self.mouse
+    }
+
     pub fn loop_drag(&self) -> Option<bool> {
         self.loop_edge
     }
@@ -525,6 +529,14 @@ impl Input {
             CursorStyle::Arrow
         });
         change.redraw |= hover != self.hovered;
+        if clock.has_loop()
+            && mouse != self.mouse
+            && let Some(layout) = layout
+        {
+            let on_ruler =
+                |pointer: Option<(f32, f32)>| pointer.is_some_and(|(x, y)| layout.hit(x, y));
+            change.redraw |= on_ruler(mouse) || on_ruler(self.mouse);
+        }
         self.hovered = hover;
 
         if let Some((x, y)) = mouse {

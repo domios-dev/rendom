@@ -40,6 +40,9 @@ pub(super) mod iris {
     pub const PLAYHEAD_RADIUS: f32 = 3.0;
     pub const PLAYHEAD_CATCH: f32 = 24.0;
     pub const SCRUB_REGION_HEIGHT: f32 = 28.0;
+    pub const COMPACT_LOOP_SPAN: f32 = 28.0;
+    pub const COMPACT_LOOP_LABEL_TOP: f32 = 4.0;
+    pub const COMPACT_LOOP_LABEL_GAP: f32 = 6.0;
     pub const LOOP_TOP: f32 = 5.0;
     pub const LOOP_HEIGHT: f32 = 13.0;
     pub const TICK_LABEL_TOP: f32 = 25.0;

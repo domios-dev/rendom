@@ -546,6 +546,7 @@ impl Displayed {
                 error,
                 range: input.visible_range(&scene.span),
                 loop_drag: input.loop_drag(),
+                pointer: input.pointer(),
                 loop_range: clock.has_loop().then(|| clock.range()),
                 help: input.help.then_some(window::HELP),
                 status,
