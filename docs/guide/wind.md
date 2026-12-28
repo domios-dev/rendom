@@ -46,7 +46,7 @@ A wind object also accepts `seed`, `ground`, `reference_height`, `height_exponen
 
 Put `{"kind":"wake","of":"runner_1"}` in `wind.sources` to follow a named solid. The engine takes the wake width from the moving box and the strength and direction from its motion. Move the object with an engine operator such as `arrival`. Bone-only motion stays inside that object's box.
 
-For cold fog, add `"fog":{"kind":"air.cold_fog"}` to `looks`. It defaults to a layer about 34 cm deep. Set `film.fog_ground` to the name of a static walkable mesh when the layer should follow slopes and treads. Put rails and overhanging walls in another mesh so their tops do not become the ground. The fog follows the scene wind and its wakes. Its `height` and `dense` values set the bank thickness and how much it obscures.
+For cold fog, add `"fog":{"kind":"air.cold_fog"}` to `looks`. It defaults to a layer about 34 cm deep. Set `film.fog_ground` to the name of a static walkable mesh when the layer should follow slopes and treads. Put rails and overhanging walls in another mesh so their tops do not become the ground. The fog follows the scene wind and its wakes. Its `height` and `dense` values set the bank thickness and how much it obscures. Set `height: 0.38, dense: 1.9` in the look's values for a heavier bank.
 
 Use explicit `calm` to simulate cloth with still air. Each cut starts a fresh history at 120 Hz, with two seconds of run-up by default. Change it with `build.cloth_setup.preroll`. Override inferred body contact with `build.cloth_setup.capsules` entries containing `from`, `to` and `radius` in metres. Capsule and cloth contact use a strip approximation.
 

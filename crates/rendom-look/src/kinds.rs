@@ -657,7 +657,7 @@ pub fn block(name: &Name, look: &Look, tracks: &BTreeMap<Name, f32>) -> Result<B
         fog.cold = 1.0;
         fog.colour = [0.133, 0.171, 0.221];
         fog.dawn_colour = fog.colour;
-        fog.dense = 1.9;
+        fog.dense = 1.48;
         fog.height = 0.34;
         fog.patch_size = 0.83;
         fog.patches = 0.82;

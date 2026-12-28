@@ -33,6 +33,12 @@ float wakeOpening(float3 p, WindVortex s, float age)
     return (opening - 0.78 * edges) * trail * fades * speed;
 }
 
+float groundHeight(uint x, uint y, uint side, float floor)
+{
+    float z = groundHeights[y * side + x];
+    return z == -65504.0 ? floor : z;
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -42,7 +48,15 @@ void main(uint3 id : SV_DispatchThreadID)
     if (id.x >= width || id.y >= height) return;
     if (id.y >= 192)
     {
-        fogMotion[id.xy] = float4(groundHeights[(id.y - 192) * width + id.x], 0, 0, 0);
+        uint x = id.x, y = id.y - 192;
+        uint right = min(x + 1, width - 1), above = min(y + 1, width - 1);
+        float floor = asfloat(airClock.padding.y);
+        float z = groundHeight(x, y, width, floor);
+        float east = groundHeight(right, y, width, floor);
+        float north = groundHeight(x, above, width, floor);
+        float diagonal = groundHeight(right, above, width, floor);
+        fogMotion[id.xy] = float4(z, min(min(z, east), min(north, diagonal)),
+            max(max(z, east), max(north, diagonal)), 0.0);
         return;
     }
     if (id.x >= 24) return;

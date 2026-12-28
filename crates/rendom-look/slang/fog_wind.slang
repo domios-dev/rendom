@@ -46,7 +46,15 @@ float fog_ground_height(float2 p, float floor)
     if (fogWindMap.groundGrid.z == 0.0) return floor;
     float2 uv = (p - fogWindMap.groundGrid.xy) / fogWindMap.groundGrid.zw;
     if (any(uv < 0.0) || any(uv > 95.0)) return floor;
-    float height = fogMotion.SampleLevel(fogMotionSampler,
+    return fogMotion.SampleLevel(fogMotionSampler,
         (uv + float2(0.5, 192.5)) / float2(96.0, 288.0), 0.0).x;
-    return height > -10000.0 ? height : floor;
+}
+
+// Four corners of each bilinear terrain cell bound its interpolated height.
+// The grid bake keeps those bounds next to the height for ray traversal.
+float2 fog_ground_cell_bounds(int2 cell, float floor)
+{
+    if (fogWindMap.groundGrid.z == 0.0 || any(cell < 0) || any(cell > 94))
+        return float2(floor);
+    return fogMotion.Load(int3(cell + int2(0, 192), 0)).yz;
 }

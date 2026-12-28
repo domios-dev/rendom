@@ -229,8 +229,10 @@ impl FogAir {
         let heights = passes.temp_buffer("static ground heights", std::mem::size_of_val(ground) as u64);
         passes.upload(heights, ground);
         let image = passes.temp_image("fog wind grid", ImageDesc::new(width, height, Format::Rgba16Float));
+        let mut clock = self.clock;
+        clock[10] = floor.to_bits();
         passes.pass("move fog grid", kernel)
-            .constants("fogWindMap", &words).constants("airClock", &self.clock)
+            .constants("fogWindMap", &words).constants("airClock", &clock)
             .read("airSpans", air_spans).read("airSources", air_sources).read("groundHeights", heights)
             .write("fogMotion", image).threads([width, height, 1]);
         FogGrid { image, words }

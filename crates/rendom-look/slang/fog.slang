@@ -32,6 +32,18 @@ float fog_variation(float span) { return 1.0 - smoothstep(0.5, 2.0, span); }
 static const float FILTERED_PATCH_MEAN = -0.20;
 static const float FILTERED_BAND_MEAN = 0.135;
 
+static const float COLD_FOG_BELOW = 0.06;
+static const float COLD_FOG_TOP = 2.15;
+
+float2 cold_fog_cell_span(Fog f, int2 cell)
+{
+    float2 surface = float2(f.floor);
+#if FOG_WIND
+    surface = fog_ground_cell_bounds(cell, f.floor);
+#endif
+    return surface + float2(-COLD_FOG_BELOW, COLD_FOG_TOP * f.height);
+}
+
 // Ground air has a body and a soft, illuminated top. Its folds are advected in
 // the shared field. Immediately beyond a lip, part of the upstream bank hangs
 // above the lower tread, while the bank thickens where the slope levels off.
@@ -55,7 +67,7 @@ float2 cold_fog(Fog f, float3 p, float time)
     }
 #endif
     float above = p.z - base;
-    if (above <= -0.06 || above > 2.15 * f.height) return float2(0.0, 1.0);
+    if (above <= -COLD_FOG_BELOW || above > COLD_FOG_TOP * f.height) return float2(0.0, 1.0);
     float3 q = p - motion.xyz - float3(explicitDrift, 0.0);
     float2 uv = q.xy / f.patch_size;
     float big = smooth_noise(float3(uv, 1.6), 116).height;
@@ -67,11 +79,15 @@ float2 cold_fog(Fog f, float3 p, float time)
     float roll = smoothstep(0.04, 0.46, -motion.w);
     float depth = f.height * (1.0 + f.patches * fold + 0.16 * fall
         + roll * (0.32 + 0.32 * edge) - 0.54 * torn) + 0.66 * toe;
-    float settled = 1.0 - smoothstep(depth * 0.55, depth * 1.13, above);
-    float heightMask = smoothstep(-0.06, 0.02, above);
-    float front = smoothstep(0.01, 0.74, banks + 0.46 * fold);
+    float thick = smoothstep(1.45, 1.90, f.dense);
+    float settled = 1.0 - smoothstep(depth * lerp(0.40, 0.55, thick), depth * 1.08, above);
+    float wisp = smoothstep(0.45, 0.73, big + 0.80 * edge)
+        * smoothstep(depth * 0.68, depth * 0.94, above)
+        * (1.0 - smoothstep(depth * 1.07, depth * 1.36, above));
+    float heightMask = smoothstep(-COLD_FOG_BELOW, 0.02, above);
+    float front = smoothstep(0.015, lerp(1.00, 0.74, thick), banks + 0.46 * fold);
     float onTreads = smoothstep(0.05, 0.39, base - f.floor);
-    float density = f.dense * settled * heightMask * front * (1.0 - 0.99 * torn) *
+    float density = f.dense * (settled + 0.074 * wisp) * heightMask * front * (1.0 - 0.99 * torn) *
         (0.74 + 0.56 * smoothstep(-0.52, 0.54, fold) + 0.73 * roll) *
         lerp(1.0, 0.62 + 0.22 * fall, onTreads);
     float surface = smoothstep(depth * 0.37, depth * 0.92, above);
