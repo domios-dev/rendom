@@ -36,7 +36,8 @@ rendom-look: rendom-core rendom-motion rendom-scene rendom-mesh rendom-gpu rendo
 rendom-dust: rendom-core rendom-gpu rendom-shader rendom-graph
 rendom-sim: rendom-core rendom-scene rendom-motion rendom-cache rendom-gpu rendom-shader rendom-graph
 rendom-render: rendom-core rendom-kit rendom-scene rendom-motion rendom-cache rendom-sim rendom-geometry rendom-letters rendom-mesh rendom-look rendom-dust rendom-gpu rendom-shader rendom-graph rendom-image rendom-output
-rendom-cli: rendom-core rendom-files rendom-form rendom-model rendom-brush rendom-scene rendom-motion rendom-cache rendom-sim rendom-layout rendom-parts rendom-kit rendom-letters rendom-mesh rendom-clock rendom-store rendom-sheet rendom-render rendom-gpu rendom-shader rendom-shading rendom-look rendom-graph rendom-image rendom-output rendom-check rendom-jobs
+rendom-paint: rendom-core rendom-files rendom-image rendom-mesh rendom-output rendom-scene rendom-shading
+rendom-cli: rendom-core rendom-files rendom-form rendom-model rendom-brush rendom-paint rendom-scene rendom-motion rendom-cache rendom-sim rendom-layout rendom-parts rendom-kit rendom-letters rendom-mesh rendom-clock rendom-store rendom-sheet rendom-render rendom-gpu rendom-shader rendom-shading rendom-look rendom-graph rendom-image rendom-output rendom-check rendom-jobs
 ```
 
 | Crate | Owns | Does not own | Error prefixes |
@@ -60,6 +61,7 @@ rendom-cli: rendom-core rendom-files rendom-form rendom-model rendom-brush rendo
 | `mesh` | glTF/glb loading into engine axes, alpha-cut classification, digest | tracing, look assignment | `mesh.` |
 | `model` | Static model simplification, UV charts, texture baking and projection | distance fields, scene rendering | `model.` |
 | `brush` | CPU brushes, stamps, watercolour washes, layers, semantic model painting, `tile/1` | GPU rendering, shot camera projection | `brush.` |
+| `paint` | paint over a shot: capture, edge alignment, taking light out, projection onto surfaces | brushes, tracing | `paint.` |
 | `store` | JSON revisions, undo, dry run, variants, `SceneHook` | scene semantics | `scene.` `store.` `variant.` |
 | `sheet` | contact, strike, scale and variant sheets, image comparison, `clip.json` | rendering | `sheet.` `compare.` |
 | `cli` | CLI parsing, JSON envelopes, command dispatch | computation | `cli.` |
