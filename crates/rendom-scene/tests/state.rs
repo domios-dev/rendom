@@ -495,6 +495,8 @@ fn a_named_wake_tracks_the_moving_box_and_stops_with_it() {
     assert!(moving.axis_height[2] > 0.99);
     assert!((moving.speeds[0] - 3.0).abs() < 0.01);
     assert!(field.velocity([0.0, 0.0, 1.0], 1.5)[2] > 0.25);
+    let at_wall = field.velocity([1.0, 0.0, 1.0], 1.5);
+    assert!(at_wall[0] < -0.15 && at_wall[2] > 2.0, "{at_wall:?}");
     assert_eq!(sample(0.5).speeds[0], 0.0);
     assert_eq!(sample(2.5).speeds[0], 0.0);
 

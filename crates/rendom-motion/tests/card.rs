@@ -355,11 +355,11 @@ fn the_wind_of_the_card_is_that_of_the_plain_version() {
 
 #[test]
 fn keyed_scene_wind_vortex_and_front_match_slang() {
-    use rendom_motion::wind::{Field, Key, PositionKey, Preset, Settings, Source};
+    use rendom_motion::wind::{Field, Key, PositionKey, Preset, Settings, Source, WakeTrack};
     use rendom_shader::ShaderSource;
 
     let (_one, gpu) = gpu();
-    let wind = Field::new(Settings {
+    let wind = Field::with_wakes(Settings {
         seed: 9732,
         keys: vec![
             Key { at: 2.0, speed: Some(11.0), direction: Some(135.0), gust_strength: None },
@@ -373,9 +373,19 @@ fn keyed_scene_wind_vortex_and_front_match_slang() {
         }, Source::GustFront {
             position: [-2.0, 0.0, 0.0], direction: 14.0, width: 3.2,
             speed: 2.3, strength: 4.8,
-        }],
+        }, Source::Wake { object: "runner".into() },
+           Source::Wake { object: "tower".into() }],
         ..Preset::WindyRidge.settings()
-    }).unwrap();
+    }, vec![
+        WakeTrack { start: 0.0, step: 1.0, boxes: vec![
+            ([-1.0, 0.0, 0.28], [0.8, 0.55, 1.7]),
+            ([2.0, 0.0, 0.28], [0.8, 0.55, 1.7]),
+        ] },
+        WakeTrack { start: 0.0, step: 1.0, boxes: vec![
+            ([0.0, 0.0, 0.9], [3.7, 3.2, 5.0]),
+            ([0.0, 0.0, 4.1], [3.7, 3.2, 5.0]),
+        ] },
+    ]).unwrap();
     let times = [-2.0, -0.1, 0.0, 0.41, 1.9999, 2.0, 2.0001, 4.35, 5.0, 18.5];
     let places = [[0.0, 0.0, 0.0], [1.0, -0.5, 0.8], [-7.0, 12.0, 4.4], [-0.5, 0.25, 1.5]];
     let mut args = Vec::<f32>::new();
@@ -429,7 +439,7 @@ void main(uint3 id : SV_DispatchThreadID)
     s.referenceHeight = args[i + 26];
     s.heightExponent = args[i + 27];
     s.seed = asuint(args[i + 28]);
-    result[id.x] = float4(wind(place, args[i + 3], s, w, sources, id.x * 2, 2), 0);
+    result[id.x] = float4(wind(place, args[i + 3], s, w, sources, id.x * 4, 4), 0);
 }
 "#).include_dir(rendom_motion::SLANG_FOLDER).include_dir(rendom_core::SLANG_FOLDER);
     let kernel = gpu.kernel(&Compiler::new().compile(&source).unwrap()).unwrap();
