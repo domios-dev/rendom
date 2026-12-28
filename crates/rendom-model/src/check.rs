@@ -8,6 +8,8 @@ pub struct Check {
     pub triangles: usize,
     pub size_m: Vec3,
     pub closed: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub open_parts: Vec<String>,
     pub boundary_edges: usize,
     pub non_manifold_edges: usize,
     pub non_manifold_vertices: usize,
@@ -61,6 +63,99 @@ pub(crate) fn topology(mesh: &Mesh) -> HashMap<[u32; 2], Edge> {
         }
     }
     edges
+}
+
+pub(crate) fn topology_range(mesh: &Mesh, first: usize, count: usize) -> HashMap<[u32; 2], Edge> {
+    let end = (first + count).min(mesh.triangles.len());
+    let mut positions = HashMap::new();
+    let mut unique: Vec<Vec3> = Vec::new();
+    let mut edges = HashMap::new();
+    for (face, triangle) in mesh.triangles.iter().enumerate().take(end).skip(first) {
+        let [a, b, c] = triangle.map(|index| {
+            let p = mesh.corners[index as usize].place;
+            let key = p.map(|v| if v == 0.0 { 0 } else { v.to_bits() });
+            *positions.entry(key).or_insert_with(|| {
+                let id = unique.len() as u32;
+                unique.push(p);
+                id
+            })
+        });
+        for [start, end] in [[a, b], [b, c], [c, a]] {
+            let edge: &mut Edge = edges.entry([start.min(end), start.max(end)]).or_default();
+            edge.endpoints = [
+                unique[start.min(end) as usize],
+                unique[start.max(end) as usize],
+            ];
+            edge.faces.push(face);
+            edge.winding += if start < end { 1 } else { -1 };
+        }
+    }
+    edges
+}
+
+struct PartTopo {
+    closed: bool,
+    components: usize,
+    euler_characteristic: isize,
+}
+
+fn check_part_topo(mesh: &Mesh, first: usize, count: usize) -> PartTopo {
+    let end = (first + count).min(mesh.triangles.len());
+    let nfaces = end.saturating_sub(first);
+    let edges = topology_range(mesh, first, nfaces);
+    let boundary_edges = edges.values().filter(|e| e.faces.len() == 1).count();
+    let non_manifold_edges = edges.values().filter(|e| e.faces.len() > 2).count();
+    let turned_edges = edges
+        .values()
+        .filter(|e| e.faces.len() == 2 && e.winding != 0)
+        .count();
+    let vertices: HashSet<_> = edges.keys().flatten().copied().collect();
+    let slots = vertices.iter().max().map_or(0, |&i| i as usize + 1);
+    let mut local_edges = HashMap::with_capacity(edges.len());
+    for (&k, e) in &edges {
+        local_edges.insert(
+            k,
+            Edge {
+                faces: e.faces.iter().map(|&f| f - first).collect(),
+                winding: e.winding,
+                endpoints: e.endpoints,
+            },
+        );
+    }
+    let (components, non_manifold_vertices) = components_and_pinches(&local_edges, nfaces, slots);
+    let euler_characteristic = vertices.len() as isize - edges.len() as isize + nfaces as isize;
+    let mut degen = 0usize;
+    for triangle in &mesh.triangles[first..end] {
+        let [a, b, c] = triangle.map(|i| mesh.corners[i as usize]);
+        let flat = cross(sub(b.place, a.place), sub(c.place, a.place));
+        if dot(flat, flat) == 0.0 {
+            degen += 1;
+        }
+    }
+    let closed = nfaces > 0
+        && boundary_edges == 0
+        && non_manifold_edges == 0
+        && non_manifold_vertices == 0
+        && turned_edges == 0
+        && degen == 0;
+    PartTopo {
+        closed,
+        components,
+        euler_characteristic,
+    }
+}
+
+pub(crate) fn all_parts_closed(mesh: &Mesh) -> bool {
+    if mesh.parts.len() <= 1 {
+        return false;
+    }
+    let covered: usize = mesh.parts.iter().map(|p| p.count as usize).sum();
+    if covered != mesh.triangles.len() {
+        return false;
+    }
+    mesh.parts
+        .iter()
+        .all(|p| check_part_topo(mesh, p.first as usize, p.count as usize).closed)
 }
 
 fn root(nodes: &mut [usize], mut index: usize) -> usize {
@@ -122,22 +217,55 @@ fn components_and_pinches(
 
 pub(crate) fn shape(mesh: &Mesh) -> Check {
     let edges = topology(mesh);
-    let boundary_edges = edges.values().filter(|e| e.faces.len() == 1).count();
-    let non_manifold_edges = edges.values().filter(|e| e.faces.len() > 2).count();
-    let turned_edges = edges
+    let mut boundary_edges = edges.values().filter(|e| e.faces.len() == 1).count();
+    let mut non_manifold_edges = edges.values().filter(|e| e.faces.len() > 2).count();
+    let mut turned_edges = edges
         .values()
         .filter(|e| e.faces.len() == 2 && e.winding != 0)
         .count();
     let vertices: HashSet<_> = edges.keys().flatten().copied().collect();
     let slots = vertices.iter().max().map_or(0, |&i| i as usize + 1);
-    let (components, non_manifold_vertices) =
+    let (mut components, mut non_manifold_vertices) =
         components_and_pinches(&edges, mesh.triangles.len(), slots);
-    let euler_characteristic =
+    let mut euler_characteristic =
         vertices.len() as isize - edges.len() as isize + mesh.triangles.len() as isize;
+
+    let mut open_parts = Vec::new();
+    let covered: usize = mesh.parts.iter().map(|p| p.count as usize).sum();
+    if mesh.parts.len() > 1 && covered == mesh.triangles.len() {
+        let part_topos: Vec<PartTopo> = mesh
+            .parts
+            .iter()
+            .map(|p| check_part_topo(mesh, p.first as usize, p.count as usize))
+            .collect();
+        if part_topos.iter().all(|pt| pt.closed) {
+            boundary_edges = 0;
+            non_manifold_edges = 0;
+            non_manifold_vertices = 0;
+            turned_edges = 0;
+            components = part_topos.iter().map(|pt| pt.components).sum();
+            euler_characteristic = part_topos.iter().map(|pt| pt.euler_characteristic).sum();
+        } else {
+            let global_closed = mesh.triangles.len() > 0
+                && boundary_edges == 0
+                && non_manifold_edges == 0
+                && non_manifold_vertices == 0
+                && turned_edges == 0;
+            if !global_closed {
+                for (p, pt) in mesh.parts.iter().zip(&part_topos) {
+                    if !pt.closed {
+                        open_parts.push(p.node.clone());
+                    }
+                }
+            }
+        }
+    }
+
     let mut report = Check {
         triangles: mesh.triangles.len(),
         size_m: mesh.size(),
         closed: false,
+        open_parts,
         boundary_edges,
         non_manifold_edges,
         non_manifold_vertices,
@@ -207,6 +335,23 @@ impl HardEdges {
 }
 
 pub fn hard_edges(mesh: &Mesh) -> HardEdges {
+    if all_parts_closed(mesh) {
+        let mut combined = HardEdges::default();
+        let mut worst: Vec<RazorPlace> = Vec::new();
+        for p in &mesh.parts {
+            let sub_rep = edge_report(
+                mesh,
+                &topology_range(mesh, p.first as usize, p.count as usize),
+            );
+            combined.hard_m += sub_rep.hard_m;
+            combined.razor_m += sub_rep.razor_m;
+            worst.extend(sub_rep.worst);
+        }
+        combined.razor_percent = 100.0 * combined.razor_m / combined.hard_m.max(f32::MIN_POSITIVE);
+        worst.sort_unstable_by(|a, b| b.length_m.total_cmp(&a.length_m));
+        combined.worst = worst.into_iter().take(5).collect();
+        return combined;
+    }
     edge_report(mesh, &topology(mesh))
 }
 

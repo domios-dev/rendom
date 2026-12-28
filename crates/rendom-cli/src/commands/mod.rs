@@ -17,6 +17,7 @@ mod job;
 mod model;
 mod model_rounds;
 mod model_formula;
+mod model_parts;
 pub(crate) mod knobs;
 mod play;
 mod probe;
@@ -49,6 +50,7 @@ pub const GROUPS: &[&[Command]] = &[
     form::COMMANDS,
     model::COMMANDS,
     model_rounds::COMMANDS,
+    model_parts::COMMANDS,
     film::COMMANDS,
     export::COMMANDS,
     job::COMMANDS,
