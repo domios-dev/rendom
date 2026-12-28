@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 pub(super) const COMMAND: Command = Command {
     path: &["model", "tune"],
-    topic: "meshes",
+    topic: "rounds",
     summary: "Search for a light model within visual and topology goals.",
     usage: "rendom model tune IN.glb --goal GOAL [--seconds S] [--function NAME=FILE.slang] [--origin X,Y,Z] [--error MM] [--cpu] [--out NEW_FOLDER] [--json]",
     args: &[

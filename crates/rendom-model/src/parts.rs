@@ -556,29 +556,32 @@ fn build_cube_grid(
         })
     };
 
-    let faces: [(usize, bool, usize, usize, bool, Vec3); 6] = [
-        (2, true, 0, 1, false, [0.0, 0.0, 1.0]),
-        (2, false, 0, 1, true, [0.0, 0.0, -1.0]),
-        (0, true, 1, 2, false, [1.0, 0.0, 0.0]),
-        (0, false, 1, 2, true, [-1.0, 0.0, 0.0]),
-        (1, true, 2, 0, false, [0.0, 1.0, 0.0]),
-        (1, false, 2, 0, true, [0.0, -1.0, 0.0]),
+    // Orient face UVs so adjacent bevel borders share consistent tangent directions
+    // (for example, +U along +X on +Z, -Z and -Y so roof eaves share one tangent frame).
+    let faces: [(usize, bool, usize, usize, bool, bool, Vec3); 6] = [
+        (2, true, 0, 1, false, false, [0.0, 0.0, 1.0]),
+        (2, false, 0, 1, false, true, [0.0, 0.0, -1.0]),
+        (0, true, 1, 2, false, false, [1.0, 0.0, 0.0]),
+        (0, false, 1, 2, true, false, [-1.0, 0.0, 0.0]),
+        (1, true, 0, 2, true, false, [0.0, 1.0, 0.0]),
+        (1, false, 0, 2, false, false, [0.0, -1.0, 0.0]),
     ];
 
     let mut tris = Vec::new();
     let mut charts = Vec::with_capacity(6);
-    for (fa, high, ua, va, flip_u, fnrm) in faces {
+    for (fa, high, ua, va, flip_u, flip_v, fnrm) in faces {
         let fixed_i = if high { dims[fa] } else { 0 };
         let du = dims[ua];
         let dv = dims[va];
         let u_total = axis_arc[ua][du];
+        let v_total = axis_arc[va][dv];
         let mut ctris = Vec::with_capacity(du * dv * 2);
         for iv in 0..dv {
             for iu in 0..du {
                 let u0 = if flip_u { du - iu } else { iu };
                 let u1 = if flip_u { du - iu - 1 } else { iu + 1 };
-                let v0 = iv;
-                let v1 = iv + 1;
+                let v0 = if flip_v { dv - iv } else { iv };
+                let v1 = if flip_v { dv - iv - 1 } else { iv + 1 };
                 let mk = |u, v| {
                     let mut g = [0usize; 3];
                     g[fa] = fixed_i;
@@ -597,10 +600,17 @@ fn build_cube_grid(
                         axis_arc[ua][ui]
                     }
                 };
-                let uva = [uv_u(u0), axis_arc[va][v0]];
-                let uvb = [uv_u(u1), axis_arc[va][v0]];
-                let uvc = [uv_u(u1), axis_arc[va][v1]];
-                let uvd = [uv_u(u0), axis_arc[va][v1]];
+                let uv_v = |vi: usize| {
+                    if flip_v {
+                        v_total - axis_arc[va][vi]
+                    } else {
+                        axis_arc[va][vi]
+                    }
+                };
+                let uva = [uv_u(u0), uv_v(v0)];
+                let uvb = [uv_u(u1), uv_v(v0)];
+                let uvc = [uv_u(u1), uv_v(v1)];
+                let uvd = [uv_u(u0), uv_v(v1)];
                 tris.push([a, b, c]);
                 tris.push([a, c, d]);
                 ctris.push([(a, uva), (b, uvb), (c, uvc)]);
@@ -1140,7 +1150,12 @@ fn build_frame(
         inner_pts.push([ox - ih[0], oz - ih[1]]);
         inner_pts.push([ox + ih[0], oz - ih[1]]);
     } else {
-        let s = corner_segments.clamp(1, 8) as usize;
+        let auto_s = ((inner_corner_mm.max(outer_corner_mm) / 6.5).ceil() as u32).clamp(4, 12);
+        let s = if corner_segments == 0 {
+            auto_s
+        } else {
+            corner_segments.clamp(1, 16)
+        } as usize;
         let r_use = ir.max(1e-3);
         let corners = [
             ([ih[0] - r_use, ih[1] - r_use], 0.0_f32),
@@ -1880,7 +1895,7 @@ pub fn build_parts(spec: &ModelSpec) -> Result<(Mesh, PartsReport), Error> {
         .map(|&(_, _, w, h)| w.max(h))
         .fold(0.0_f32, f32::max)
         .max(1e-4);
-    let pad_uv = 6.0 / uv_size as f32;
+    let pad_uv = (16.0 / uv_size as f32).max(0.012);
 
     // Binary search for the largest uniform scale (UV units per metre) that packs
     // all charts cleanly inside [pad_uv, 1.0 - pad_uv]^2 with zero overlap.

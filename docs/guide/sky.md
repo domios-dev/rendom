@@ -24,7 +24,7 @@ rendom frame --scene scene.json --at 0f
 - `looks.moon.values.way` & `size` (`moon` defaults `[-0.25,1,0.3]`, `2.4` deg): `[right, away from the camera, up]` (`full_moon` `[-0.08,1,0.19]`) and width (`0.5` real, `5` poster).
 - `looks.moon.values.bright` & `halo` (`moon` defaults `0`, `0.06`): disc brightness (`3` bright) and glow ring (`halo_size` default `9` deg, `marks` `0.35`).
 
-Sky and moon work on the whole scene by themselves. Existing looks and active values: `rendom scene show` and `rendom scene show <look>` (e.g. `rendom scene show sun`). All values: `rendom guide list materials sky`, `rendom guide list materials moon`, `rendom guide list presets`.
+Sky and moon act scene-wide. All values: `rendom guide list materials sky`, `rendom guide list materials moon`, `rendom guide list presets`.
 
 ## Picture
 

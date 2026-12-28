@@ -5,7 +5,7 @@ use rendom_model::Bevel;
 
 pub(super) const EDIT_COMMAND: Command = Command {
     path: &["model", "edit"],
-    topic: "meshes",
+    topic: "rounds",
     summary: "Apply a list of regional edits in one command with before/after view and history.",
     usage: "rendom model edit ROUND_OR_GLB|SPEC.parts.json --do \"OPS\" [--from N] [--against HEAVY.glb] [--function NAME=FILE.slang] [--origin X,Y,Z] [--map] [--map-size N] [--name ID=NAME]... [--error MM] [--cpu] [--out NEW_FOLDER] [--json]",
     args: &[
@@ -56,7 +56,7 @@ pub(super) const EDIT_COMMAND: Command = Command {
 
 pub(super) const RECALL_COMMAND: Command = Command {
     path: &["model", "recall"],
-    topic: "meshes",
+    topic: "rounds",
     summary: "Restore an older round GLB byte for byte from round history.",
     usage: "rendom model recall ROUND_DIR --round N --out OUT.glb [--json]",
     args: &[
@@ -665,12 +665,15 @@ pub(super) fn execute_edit(
         sha
     };
 
+    let after_preview_ref = &columns[1].result.as_ref().unwrap().preview;
+    let verdict = &after_preview_ref.verdict;
     let status = format!(
-        "Round {next_round} · {} tris ({:+}) · {} stars · {:.2} mm",
+        "Round {next_round} · {} tris ({:+}) · {} stars · {:.2} mm · {}",
         after_metrics.triangles,
         after_metrics.triangles as isize - before_metrics.triangles as isize,
         after_metrics.stars,
-        after_metrics.max_sampled_mm
+        after_metrics.max_sampled_mm,
+        verdict.summary()
     );
     let data = json!({
         "picture": shown(&target_folder.join("sheet.png")),
@@ -684,13 +687,29 @@ pub(super) fn execute_edit(
         "bevel": bevel_report,
         "before": before_metrics,
         "after": after_metrics,
+        "face_fights": after_preview_ref.face_fights,
+        "verdict": {
+            "accepted": verdict.accepted,
+            "summary": verdict.summary(),
+            "reasons": verdict.reasons,
+            "cures": verdict.cures,
+        },
         "stop": status,
     });
-    let next = vec![format!(
-        "rendom model turn {} {}",
-        quoted(&shown(&manifest.source)),
-        quoted(&shown(&target_folder.join("current.glb")))
-    )];
+    let next = if !verdict.accepted && !verdict.cures.is_empty() {
+        verdict
+            .cures
+            .iter()
+            .take(3)
+            .map(|c| format!("Cure: {c}"))
+            .collect()
+    } else {
+        vec![format!(
+            "rendom model turn {} {}",
+            quoted(&shown(&manifest.source)),
+            quoted(&shown(&target_folder.join("current.glb")))
+        )]
+    };
     Ok((data, next))
 }
 

@@ -186,7 +186,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["retarget", "joints"],
-        topic: "meshes",
+        topic: "joints",
         summary: "Fit a rig to named joint positions and bake a .glb clip.",
         usage: "rendom retarget joints TABLE --to TARGET.glb --out OUT.glb [--map FILE] [--person N] [--fps N] [--lock-feet] [--name NAME]",
         args: &[
@@ -196,7 +196,7 @@ pub const COMMANDS: &[Command] = &[
             Arg { name: "--map", value: "FILE", required: false, unit: "path to JSON", default: "match names", about: "Map observation names to different target bone names or to local markers." },
             Arg { name: "--person", value: "N", required: false, unit: "zero-based index", default: "0", about: "Person in the table." },
             Arg { name: "--fps", value: "N", required: false, unit: "samples per second", default: "source times", about: "Add interpolated keys at this rate while retaining source keys." },
-            Arg { name: "--lock-feet", value: "", required: false, unit: "", default: "off", about: "Pin detected support to the supplied ground heights." },
+            Arg { name: "--lock-feet", value: "", required: false, unit: "switch", default: "off", about: "Pin detected support to the supplied ground heights." },
             Arg { name: "--name", value: "NAME", required: false, unit: "clip name", default: "joints", about: "Name for the new clip. Choose a name unused in the target." },
         ],
         example: Example {
@@ -408,7 +408,7 @@ fn joints_cmd(words: &Words) -> Answer {
     let person = words.number::<usize>("--person")?.unwrap_or(0);
     let clip = words.get("--name").unwrap_or("joints");
     let bad_json = |error: serde_json::Error| {
-        Error::new(Failure::Refused, "retarget.invalid", error.to_string(), "see rendom guide meshes for the joint table and map format")
+        Error::new(Failure::Refused, "retarget.invalid", error.to_string(), "see rendom guide joints for the joint table and map format")
     };
     let table = serde_json::from_str(&crate::commands::read_text(Path::new(table), words.usage)?).map_err(bad_json)?;
     let map = match words.get("--map") {

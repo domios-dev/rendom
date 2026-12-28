@@ -1,3 +1,4 @@
+use crate::part_conflicts::{FaceFight, face_fights};
 use rendom_core::math::{Vec3, add, cross, dot, sub};
 use rendom_mesh::Mesh;
 use serde::Serialize;
@@ -25,6 +26,8 @@ pub struct Check {
     pub texels_per_metre: Option<f64>,
     pub atlas_size: u32,
     pub hard_edges: HardEdges,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub face_fights: Vec<FaceFight>,
 }
 
 #[derive(Default)]
@@ -281,6 +284,7 @@ pub(crate) fn shape(mesh: &Mesh) -> Check {
         texels_per_metre: None,
         atlas_size: 0,
         hard_edges: HardEdges::default(),
+        face_fights: Vec::new(),
     };
     for triangle in &mesh.triangles {
         let [a, b, c] = triangle.map(|i| mesh.corners[i as usize]);
@@ -411,6 +415,7 @@ pub fn check(mesh: &Mesh, atlas_size: u32) -> Check {
     let mut report = shape(mesh);
     report.atlas_size = atlas_size;
     report.hard_edges = hard_edges(mesh);
+    report.face_fights = face_fights(mesh);
     let mut surface_area = 0.0;
     let mut uv_area = 0.0;
     let mut bounds = Vec::new();

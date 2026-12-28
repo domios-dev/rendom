@@ -23,7 +23,7 @@ rendom frame --scene scene.json --at 0f
 - `looks.fog.values.patches` & `patch_size` (defaults `0.6`, `18` m): `patches` (`0` smooth, `0.9` wispy) needs `patch_size` smaller than the subject (`6` m).
 - `looks.fog.values.key` & `forward` (defaults `1`, `0.45`): `key` sets mist brightness (`0` dark, `1.5` lit); `forward` (`0` even, `0.8` backlit glow towards the light).
 
-Fog works on the whole scene by itself (at most one `air.fog`). Patches and bands follow scene wind if present. Set `drift` or `drift_way` for their own wind. Axes: `[right, away from the camera, up]` metres. Existing looks: `rendom scene show`. All values: `rendom guide list materials fog` and `rendom guide list presets`.
+Fog acts scene-wide (at most one `air.fog`). Patches and bands follow scene wind unless `drift` or `drift_way` overrides them. Axes: `[right, away from the camera, up]` metres. All values: `rendom guide list materials fog` and `rendom guide list presets`.
 
 ## Picture
 

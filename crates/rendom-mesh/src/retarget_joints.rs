@@ -91,7 +91,7 @@ fn invalid(message: impl Into<String>) -> Error {
         Failure::Refused,
         "retarget.invalid",
         message,
-        "see the joint table format in rendom guide meshes",
+        "see the joint table format in rendom guide joints",
     )
 }
 

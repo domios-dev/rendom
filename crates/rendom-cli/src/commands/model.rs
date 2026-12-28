@@ -834,10 +834,16 @@ fn run_check(rest: &[String]) -> Envelope {
             "accepted": verdict.accepted,
             "summary": verdict.summary(),
             "reasons": verdict.reasons,
+            "cures": verdict.cures,
         });
         if !verdict.accepted {
             let mut framed = vec![verdict.summary()];
-            if let Some(advice) = verdict.next {
+            for cure in &verdict.cures {
+                framed.push(format!("Cure: {cure}"));
+            }
+            if verdict.cures.is_empty()
+                && let Some(advice) = verdict.next
+            {
                 framed.push(advice);
             }
             framed.extend(next);
