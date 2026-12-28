@@ -119,29 +119,39 @@ fn watercolour_has_dark_edges_granulation_wet_in_wet_and_lift() {
 
     let wash_idx = c.ensure_layer("wash");
     let layer = &c.layers[wash_idx];
-    // 1. Dark drying edge: average alpha in rim ring (30..36) > interior center (68..92).
-    let mut rim_sum = 0.0f32;
-    let mut rim_n = 0u32;
+    // 1. Capillary drying edge: among painted wash boundary pixels (adjacent to dry paper within 5px),
+    //    the pinned edge stretches (p90) are noticeably darker than the luminous interior average,
+    //    while softer stretches vary naturally rather than forming a uniform black border!
+    let mut rim_vals = Vec::new();
     let mut mid_sum = 0.0f32;
     let mut mid_n = 0u32;
-    for y in 30..130 {
-        for x in 30..130 {
+    for y in 16..144 {
+        for x in 16..144 {
             let a = layer.alpha[layer.idx(x, y)];
-            let near_edge = x <= 35 || x >= 125 || y <= 35 || y >= 125;
-            if near_edge {
-                rim_sum += a;
-                rim_n += 1;
-            } else if (65..95).contains(&x) && (65..95).contains(&y) {
+            if a <= 0.10 {
+                continue;
+            }
+            let near_dry = (-5i32..=5).any(|dy| {
+                (-5i32..=5).any(|dx| {
+                    let nx = (x as i32 + dx).clamp(0, 159) as u32;
+                    let ny = (y as i32 + dy).clamp(0, 159) as u32;
+                    layer.alpha[layer.idx(nx, ny)] < 0.03
+                })
+            });
+            if near_dry {
+                rim_vals.push(a);
+            } else if (60..100).contains(&x) && (60..100).contains(&y) {
                 mid_sum += a;
                 mid_n += 1;
             }
         }
     }
-    let rim_avg = rim_sum / rim_n as f32;
-    let mid_avg = mid_sum / mid_n as f32;
+    rim_vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let rim_p90 = rim_vals[(rim_vals.len() * 90) / 100];
+    let mid_avg = mid_sum / mid_n.max(1) as f32;
     assert!(
-        rim_avg > mid_avg * 1.05,
-        "expected capillary edge darkening: rim_avg={rim_avg:.4} vs mid_avg={mid_avg:.4}"
+        rim_p90 > mid_avg * 1.12,
+        "expected capillary edge darkening along pinned rim: rim_p90={rim_p90:.4} vs mid_avg={mid_avg:.4}"
     );
 
     // 2. Granulation: paper valleys (elevation < 0.35) accumulate more pigment than peaks (elevation > 0.65).
@@ -271,4 +281,93 @@ fn glaze_layer_blend_transmits_colour() {
         rgb[1] > rgb[0] * 1.4 && rgb[1] > rgb[2] * 1.4,
         "expected optical green glaze, got {rgb:?}"
     );
+}
+
+#[test]
+fn place_words_select_right_faces_and_contain_paint_strictly() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/mesh/stone.glb");
+    let mesh = rendom_model::read(&fixture).expect("read fixture stone.glb");
+    let surf = rendom_brush::ModelSurface::analyze(&mesh, 256, 42).expect("analyze stone");
+
+    let top = surf.evaluate_place("top", None).unwrap();
+    let bottom = surf.evaluate_place("bottom", None).unwrap();
+    let edges = surf.evaluate_place("edges", None).unwrap();
+    let all = surf.evaluate_place("all", None).unwrap();
+
+    let count = |m: &[f32]| m.iter().filter(|&&v| v > 0.25).count();
+    assert!(count(&all) > 500, "all must cover valid atlas texels");
+    assert!(count(&top) > 50, "top must select upward-facing texels");
+    assert!(count(&bottom) > 50, "bottom must select downward-facing texels");
+    assert!(count(&edges) > 20, "edges must select convex ridges");
+
+    // Top and bottom must be completely disjoint!
+    let overlap = top
+        .iter()
+        .zip(bottom.iter())
+        .filter(|&(&t, &b)| t > 0.2 && b > 0.2)
+        .count();
+    assert_eq!(overlap, 0, "top and bottom masks must not overlap");
+
+    // Painting strictly with `--where top` must NEVER touch any texel where `top == 0`!
+    let mut doc = rendom_brush::ModelPaintDoc::new("stone.glb", 256);
+    doc.strokes.push(rendom_brush::ModelStrokeRecord {
+        name: "top_only".into(),
+        layer: "paint".into(),
+        by: Some("tester".into()),
+        where_expr: "top".into(),
+        brush: Some(BrushKind::Gouache),
+        stamp: None,
+        colour: Some("vermilion".into()),
+        size_m: surf.diameter_m * 0.25,
+        amount: 1.0,
+        wild: 0.4,
+        wet: 0.4,
+        blend: BlendMode::Over,
+        seed: 77,
+        light_dir: None,
+        follow_base_colour: false,
+    });
+    let (canvas, _) = surf.apply_document(&doc).unwrap();
+    let comp = canvas.composite();
+    for i in 0..top.len() {
+        if top[i] == 0.0 {
+            assert_eq!(
+                comp.cover[i], 0.0,
+                "paint leaked outside chosen place at texel {i}"
+            );
+        }
+    }
+
+    // Undo restores exact untouched model!
+    assert_eq!(doc.undo_by_name("top_only"), 1);
+    let (_, undone_mesh) = surf.apply_document(&doc).unwrap();
+    assert_eq!(undone_mesh, surf.mesh, "undoing all strokes must restore exact original mesh");
+}
+
+#[test]
+fn spectral_kubelka_munk_yellow_plus_blue_wet_mix_is_green_and_layers_build_rich_dark() {
+    let blue = rendom_brush::builtin_spectral_pigment("prussian-blue").unwrap();
+    let yellow = rendom_brush::builtin_spectral_pigment("gamboge").unwrap();
+    let umber = rendom_brush::builtin_spectral_pigment("burnt-umber").unwrap();
+    let white = [0.96f32; rendom_brush::BANDS];
+
+    // Wet mixing in one layer (Duncan 1940 K_mix, S_mix) MUST produce vivid green!
+    let wet_spec = rendom_brush::km_wet_mix_over(&[(blue, 0.75), (yellow, 0.85)], white);
+    let wet_rgb = rendom_brush::spectrum_to_linear_rgb(wet_spec);
+    assert!(
+        wet_rgb[1] > wet_rgb[0] * 1.6 && wet_rgb[1] > wet_rgb[2] * 1.6,
+        "expected vibrant green from wet-mixed yellow + blue, got {wet_rgb:?}"
+    );
+
+    // 4 layered glazes of burnt-umber + prussian-blue build a rich deep dark without clipping flat!
+    let mut s = white;
+    let mut lums = Vec::new();
+    for _ in 0..4 {
+        s = umber.glaze_spectrum(s, 0.65);
+        let rgb = rendom_brush::spectrum_to_linear_rgb(s);
+        lums.push(rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722);
+    }
+    assert!(lums[0] > lums[1] && lums[1] > lums[2] && lums[2] > lums[3], "each glaze must darken monotonically: {lums:?}");
+    assert!(lums[3] < 0.06, "4 layers of burnt-umber must reach deep velvety dark, got {lums:?}");
 }

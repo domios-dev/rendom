@@ -189,14 +189,16 @@ fn sample_substrate(x: f32, y: f32, kind: PaperKind, seed: u64) -> (f32, f32, [f
             (h, cap, [ang.1, ang.0])
         }
         PaperKind::Rough => {
-            // Heavy rough paper: larger, deeper dimples with dramatic peaks and granulation pits.
-            let (f1, edge) = worley_2d(x * 0.085, y * 0.085, seed);
+            // Heavy 19th-century rough cotton rag: tactile pebble dimples (~6-9px at 1:1)
+            // with distinct raised cotton peaks and deep granulation pits where mineral pigment settles!
+            let (f1, edge) = worley_2d(x * 0.088, y * 0.088, seed);
             let (f1_s, _) = worley_2d(x * 0.21, y * 0.21, seed ^ 0x7777);
-            let broad = fbm_2d(x * 0.025, y * 0.025, 4, seed ^ 0x8888);
-            let fib = fibre_noise_2d(x * 0.14, y * 0.14, 0.65, 5.0, seed ^ 0x9999);
-            let raw = 0.42 * f1 + 0.18 * f1_s + 0.12 * edge + 0.18 * broad + 0.10 * fib;
-            let h = ((raw - 0.18) / 0.66).clamp(0.0, 1.0);
-            let cap = (0.12 + 0.82 * (1.0 - h) + 0.08 * fib).clamp(0.05, 0.99);
+            let broad = fbm_2d(x * 0.028, y * 0.028, 3, seed ^ 0x8888);
+            let micro = fbm_2d(x * 0.45, y * 0.45, 2, seed ^ 0x6543);
+            let fib_h = fibre_noise_2d(x * 0.14, y * 0.14, 0.05, 6.5, seed ^ 0x9999);
+            let raw = 0.40 * f1 + 0.22 * f1_s + 0.12 * edge + 0.12 * broad + 0.08 * micro + 0.06 * fib_h;
+            let h = ((raw - 0.24) / 0.52).clamp(0.0, 1.0);
+            let cap = (0.06 + 0.90 * (1.0 - h) + 0.06 * fib_h).clamp(0.04, 0.99);
             let ang = (broad * 6.283_185).sin_cos();
             (h, cap, [ang.1, ang.0])
         }

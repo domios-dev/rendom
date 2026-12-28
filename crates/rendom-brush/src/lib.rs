@@ -6,7 +6,9 @@ pub mod brush;
 pub mod canvas;
 pub mod colour;
 pub mod history;
+pub mod model_paint;
 pub mod paper;
+pub mod pigment;
 pub mod rng;
 pub mod sheet;
 pub mod stamp;
@@ -17,7 +19,16 @@ pub use brush::{BrushKind, BrushStroke, StrokePoint, build_natural_path, paint_s
 pub use canvas::{BlendMode, Composite, PaintCanvas, PaintLayer, write_before_after_png};
 pub use colour::{NamedColour, PALETTE, PigmentOptical, linear3_to_srgb, lookup_named, parse_colour, srgb3_to_linear};
 pub use history::{DOC_SCHEMA, LayerMeta, PaintDocument, StrokeOp, StrokeRecord, WashChargeSpec, resolve_doc_colour};
+pub use model_paint::{
+    MODEL_PAINT_SCHEMA, ModelPaintDoc, ModelStrokeRecord, ModelSurface, PLACE_WORDS, RECIPES,
+    expand_recipe, render_model_preview_rgba, write_model_before_after_png, write_model_turntable_png,
+};
 pub use paper::{PaperField, PaperKind};
+pub use pigment::{
+    BANDS, SpectralPigment, builtin_spectral_pigment, generate_mixing_chart_rgba,
+    km_glaze_spectrum, km_layer_rt, km_wet_mix_over, linear_rgb_to_spectrum, mix_wet_rgb,
+    resolve_spectral, spectrum_to_linear_rgb,
+};
 pub use sheet::{SheetReport, generate_specimen_sheets};
 pub use stamp::{
     BUILTIN_PACKS, CutSheetReport, CutStampEntry, Stamp, StampMode, StampPack, StampPlacement,

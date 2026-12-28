@@ -410,11 +410,11 @@ fn paint_bristle_media(canvas: &mut PaintCanvas, layer_name: &str, stroke: &Brus
             BrushKind::Dry => (
                 ((size * 1.10) as usize).clamp(36, 120),
                 0.28,
-                0.088,
+                0.042,
                 0.04,
                 0.000_14,
+                0.76,
                 0.86,
-                0.78,
             ),
             BrushKind::Gouache => (
                 ((size * 0.85) as usize).clamp(28, 84),
@@ -456,7 +456,8 @@ fn paint_bristle_media(canvas: &mut PaintCanvas, layer_name: &str, stroke: &Brus
         let max_v = (1.0 - u * u * 0.72).max(0.18).sqrt() * flat_aspect;
         let v = rng.signed() * max_v;
         let edge_dist = u.abs();
-        let radius = (size / (bristle_count as f32).powf(0.62) * rng.range(0.75, 1.38)).clamp(0.85, size * 0.16);
+        let max_r = (size * 0.16).max(0.95);
+        let radius = (size / (bristle_count as f32).powf(0.62) * rng.range(0.75, 1.38)).clamp(0.65, max_r);
         let lift_threshold = match stroke.kind {
             BrushKind::Gouache => edge_dist * 0.28 + rng.range(0.0, 0.16),
             BrushKind::Dry => edge_dist * 0.34 + rng.range(0.0, 0.32),
@@ -552,9 +553,9 @@ fn paint_bristle_media(canvas: &mut PaintCanvas, layer_name: &str, stroke: &Brus
                         br.carried_rgb = under_rgb;
                         br.carried_alpha = under_a;
                     } else {
-                        for c in 0..3 {
-                            br.carried_rgb[c] = br.carried_rgb[c] * (1.0 - mix_t) + under_rgb[c] * mix_t;
-                        }
+                        // True 7-band Kubelka-Munk wet mixing when bristles pick up wet colour on the canvas!
+                        // Yellow oil dragged over blue oil mixes optically into lively green instead of muddy grey.
+                        br.carried_rgb = crate::pigment::mix_wet_rgb(br.carried_rgb, under_rgb, mix_t);
                         br.carried_alpha = (br.carried_alpha * (1.0 - mix_t * 0.35) + under_a * mix_t * 0.35)
                             .clamp(0.0, 1.0);
                     }
@@ -723,36 +724,36 @@ fn paint_ink(canvas: &mut PaintCanvas, layer_name: &str, stroke: &BrushStroke) {
                 let paper_cap = canvas.paper.capacity_at(px as u32, py as u32);
                 let fib = canvas.paper.fibre[(py as usize) * (canvas.width as usize) + (px as usize)];
 
-                // Organic paper-fibre edge deckling and capillary bleed on absorbent rag paper.
+                // Crisp sumi-e edge: ink stays razor-sharp (never blurry airbrush!) with tiny fibre hairs!
                 let fib_align = (dx * fib[0] + dy * fib[1]).abs() / half_w.max(1.0);
-                let bleed_reach = 0.94 + (0.14 + stroke.wet * 0.28) * paper_cap * (0.45 + 0.55 * fib_align);
+                let bleed_reach = 0.96 + (0.04 + stroke.wet * 0.14) * paper_cap * fib_align * fib_align;
                 if r2 >= bleed_reach * bleed_reach {
                     continue;
                 }
 
-                let edge_alpha = if r2 <= 0.72 {
+                let edge_alpha = if r2 <= 0.88 {
                     1.0
                 } else {
-                    let t = ((r2.sqrt() - 0.85) / (bleed_reach - 0.85).max(0.06)).clamp(0.0, 1.0);
-                    (1.0 - t * t * (3.0 - 2.0 * t)) * (0.55 + 0.45 * paper_cap)
+                    let t = ((r2.sqrt() - 0.93) / (bleed_reach - 0.93).max(0.03)).clamp(0.0, 1.0);
+                    1.0 - t * t * (3.0 - 2.0 * t)
                 };
 
-                // Flying-white (*kasure*) fine hair streaks breaking open over paper grain peaks!
-                let kasure = if split_factor > 0.20 {
+                // Sharp high-contrast flying-white (*kasure*) dry-hair streaks on fast curves & tail!
+                let kasure = if split_factor > 0.22 {
                     let hair_pos = ((norm_u * 0.5 + 0.5) * hair_count as f32).clamp(0.0, (hair_count - 1) as f32);
                     let hair_idx = hair_pos as usize;
                     let (_, h_load, phase) = hairs[hair_idx];
-                    let hair_rib = (0.5 + 0.5 * (norm_u * hair_count as f32 * 0.95 + phase).sin()).powf(1.3);
-                    let dry_cut = (split_factor - 0.16) * (1.25 - h_load * 0.65);
-                    let tooth_gate = ((paper_h - dry_cut * 0.82) / 0.30).clamp(0.0, 1.0);
-                    let edge_split = (norm_u.abs() * 0.45 + 0.55).clamp(0.0, 1.0);
-                    let split_w = (split_factor * edge_split).clamp(0.0, 0.95);
-                    ((1.0 - split_w) + split_w * hair_rib * tooth_gate).clamp(0.0, 1.0)
+                    let hair_rib = (0.5 + 0.5 * (norm_u * hair_count as f32 * 1.15 + phase).sin()).powf(0.8);
+                    let dry_cut = (split_factor - 0.18) * (1.20 - h_load * 0.60);
+                    let tooth_gate = ((paper_h - dry_cut * 0.78) / 0.14).clamp(0.0, 1.0);
+                    let crisp_hair = ((hair_rib * tooth_gate - 0.28) / 0.22).clamp(0.0, 1.0);
+                    let split_w = (split_factor * (0.45 + 0.55 * norm_u.abs())).clamp(0.0, 0.96);
+                    ((1.0 - split_w) + split_w * crisp_hair).clamp(0.0, 1.0)
                 } else {
                     1.0
                 };
 
-                let a = (edge_alpha * kasure * stroke.amount * (0.64 + 0.36 * ink_load)).clamp(0.0, 0.96);
+                let a = (edge_alpha * kasure * stroke.amount * (0.82 + 0.18 * ink_load)).clamp(0.0, 0.98);
                 if a <= 1e-4 {
                     continue;
                 }

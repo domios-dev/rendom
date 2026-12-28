@@ -561,60 +561,60 @@ fn build_sheet_canvas(width: u32, height: u32, dark: bool, seed: u64) -> Result<
                     simulate_wash(&mut canvas, glaze_layer, &[c2], r_seed ^ 113, Some(48));
                 }
 
-                // Column 2: Organic rounded puddle with granulating pigment + clean-water bloom + dry-brush lift!
+                // Column 2: Luminous graded puddle with cauliflower clean-water back-run + thirsty dry-brush lift!
                 {
                     let (x0, y0, cw, ch) = cell(2);
-                    // Rounded organic 8-point wash pool (never a ruler rectangle).
                     let poly = [
-                        [x0 + cw * 0.16, y0 + ch * 0.20],
-                        [x0 + cw * 0.50, y0 + ch * 0.12],
-                        [x0 + cw * 0.84, y0 + ch * 0.20],
-                        [x0 + cw * 0.92, y0 + ch * 0.52],
-                        [x0 + cw * 0.82, y0 + ch * 0.84],
-                        [x0 + cw * 0.48, y0 + ch * 0.90],
-                        [x0 + cw * 0.14, y0 + ch * 0.82],
-                        [x0 + cw * 0.08, y0 + ch * 0.48],
+                        [x0 + cw * 0.12, y0 + ch * 0.18],
+                        [x0 + cw * 0.50, y0 + ch * 0.10],
+                        [x0 + cw * 0.88, y0 + ch * 0.18],
+                        [x0 + cw * 0.94, y0 + ch * 0.52],
+                        [x0 + cw * 0.86, y0 + ch * 0.86],
+                        [x0 + cw * 0.48, y0 + ch * 0.92],
+                        [x0 + cw * 0.12, y0 + ch * 0.84],
+                        [x0 + cw * 0.06, y0 + ch * 0.48],
                     ];
-                    let wash = WashCharge::from_polygon(wc_blue, Some("ultramarine"), 0.95, 0.90, &poly);
-                    let bloom = WashCharge::bloom(x0 + cw * 0.36, y0 + ch * 0.50, ch * 0.26, 1.35);
-                    simulate_wash(&mut canvas, &layer_name, &[wash, bloom], r_seed ^ 127, Some(56));
+                    let wash = WashCharge::from_polygon(wc_blue, Some("ultramarine"), 0.88, 0.92, &poly);
+                    let bloom = WashCharge::bloom(x0 + cw * 0.34, y0 + ch * 0.50, ch * 0.30, 1.45);
+                    simulate_wash(&mut canvas, &layer_name, &[wash, bloom], r_seed ^ 127, Some(62));
                     // Dry-brush lift ribbon on right half!
                     lift_wash(
                         &mut canvas,
                         &layer_name,
                         &[
-                            [x0 + cw * 0.64, y0 + ch * 0.22],
-                            [x0 + cw * 0.78, y0 + ch * 0.78],
+                            [x0 + cw * 0.66, y0 + ch * 0.20],
+                            [x0 + cw * 0.78, y0 + ch * 0.80],
                         ],
-                        stroke_w * 0.82,
-                        0.94,
-                        0.32,
+                        stroke_w * 0.88,
+                        0.96,
+                        0.28,
                         r_seed ^ 131,
                     );
                 }
 
-                // Column 3: True wet-in-wet (ultramarine + burnt sienna diffusing in one active puddle!).
+                // Column 3: Long soft wet-in-wet (ultramarine + burnt sienna overlapping in one wet pool,
+                //           showing fibrous wet fingers in the middle and crisp dry borders on the outside!).
                 {
                     let (x0, y0, cw, ch) = cell(3);
                     let p_left = build_natural_path(
                         &[
-                            [x0 + cw * 0.14, y0 + ch * 0.26],
-                            [x0 + cw * 0.46, y0 + ch * 0.50],
-                            [x0 + cw * 0.20, y0 + ch * 0.78],
+                            [x0 + cw * 0.08, y0 + ch * 0.36],
+                            [x0 + cw * 0.34, y0 + ch * 0.48],
+                            [x0 + cw * 0.58, y0 + ch * 0.52],
                         ],
-                        1.0,
+                        0.96,
                     );
                     let p_right = build_natural_path(
                         &[
-                            [x0 + cw * 0.86, y0 + ch * 0.26],
-                            [x0 + cw * 0.54, y0 + ch * 0.50],
-                            [x0 + cw * 0.82, y0 + ch * 0.78],
+                            [x0 + cw * 0.92, y0 + ch * 0.60],
+                            [x0 + cw * 0.66, y0 + ch * 0.50],
+                            [x0 + cw * 0.42, y0 + ch * 0.48],
                         ],
-                        1.0,
+                        0.96,
                     );
-                    let c_l = WashCharge::from_stroke(wc_blue, Some("ultramarine"), stroke_w * 1.55, 1.0, 0.95, p_left);
-                    let c_r = WashCharge::from_stroke(wc_warm, Some("burnt-sienna"), stroke_w * 1.55, 1.0, 0.95, p_right);
-                    simulate_wash(&mut canvas, &layer_name, &[c_l, c_r], r_seed ^ 137, Some(60));
+                    let c_l = WashCharge::from_stroke(wc_blue, Some("ultramarine"), stroke_w * 2.05, 0.80, 0.98, p_left);
+                    let c_r = WashCharge::from_stroke(wc_warm, Some("burnt-sienna"), stroke_w * 2.05, 0.80, 0.98, p_right);
+                    simulate_wash(&mut canvas, &layer_name, &[c_l, c_r], r_seed ^ 137, Some(108));
                 }
             }
             "stamps" => {

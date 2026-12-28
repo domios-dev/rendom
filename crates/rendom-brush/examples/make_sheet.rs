@@ -6,7 +6,7 @@ fn main() {
     let out = args
         .get(1)
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("B:/rendom-lane-results/brush"));
+        .unwrap_or_else(|| PathBuf::from("out/brush"));
     let width: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(4096);
     let seed: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(2026);
     let report = generate_specimen_sheets(&out, width, seed).expect("generate specimen sheets");
@@ -36,6 +36,23 @@ fn main() {
     save_crop("dry_ink", 0, 1, 2, 2);
     save_crop("oil_chalk", 0, 4, 2, 2);
     save_crop("watercolour", 0, 8, 4, 1);
+
+    // Also save a compact 480x270 guide illustration if requested via 5th arg.
+    if let Some(guide_pic) = args.get(4) {
+        let gw = 480u32;
+        let gh = 270u32;
+        let mut small = vec![0u8; (gw * gh * 4) as usize];
+        for y in 0..gh {
+            let sy = ((y as f32 + 0.5) / gh as f32 * h as f32) as u32;
+            for x in 0..gw {
+                let sx = ((x as f32 + 0.5) / gw as f32 * w as f32) as u32;
+                let si = ((sy.min(h - 1) * w + sx.min(w - 1)) as usize) * 4;
+                let di = ((y * gw + x) as usize) * 4;
+                small[di..di + 4].copy_from_slice(&px[si..si + 4]);
+            }
+        }
+        write_rgba_png(&PathBuf::from(guide_pic), gw, gh, &small).expect("write guide pic");
+    }
 
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
 }
