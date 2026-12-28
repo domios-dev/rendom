@@ -514,7 +514,12 @@ fn check_internal(
         } else {
             objs.iter()
                 .copied()
-                .filter(|cand| cand.name != o.name && cand.body().iter().all(|&v| v.is_finite() && v > 0.0))
+                .filter(|cand| {
+                    cand.name != o.name
+                        && cand.class != "air"
+                        && !matches!(cand.build, Build::Volume { .. })
+                        && cand.body().iter().all(|&v| v.is_finite() && v > 0.0)
+                })
                 .collect()
         };
 

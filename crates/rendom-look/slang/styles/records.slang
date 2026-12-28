@@ -9,6 +9,7 @@ struct Cell
     float3 home;      float share;
     float3 normal;    float depth;
     float3 light;     float count;   // 0: nothing here
+    float3 albedo;    uint flags;    // bit 0: material.water, bit 1: mirror-smooth, bit 2: emissive
 };
 static const uint PARTS = 3;
 

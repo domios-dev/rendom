@@ -239,6 +239,9 @@ StructuredBuffer<uint> dust_high;
 #endif
 RWTexture2D<float4> mean_image;
 RWStructuredBuffer<float3> linear_out;
+#if STYLE_SHARE
+RWStructuredBuffer<float> out_share;
+#endif
 
 void writePrimaryPixel(uint2 pixel, uint at, float3 c)
 {
@@ -763,11 +766,19 @@ void main(uint3 id : SV_DispatchThreadID)
     if (h.distance < 0.0)
     {
         float3 c = sky_light(st.sky, ray.way) + moon_glow(st.moon, ray.way) + moon_disc(st.moon, ray.way);
+#if FROXEL_AIR
+        if (sparams.foggy != 0u && froxel_params.global_fog == 0u) applyFog(st, ray, -1.0, h.object, pixel, c);
+        applyFroxelAir(st, ray, -1.0, pixel, c);
+#else
         if (sparams.foggy != 0u) applyFog(st, ray, -1.0, h.object, pixel, c);
+#endif
 #if EDGE_PASS
         out_light[at] = all(isfinite(c)) ? c : float3(0.0);
 #else
         writePrimaryPixel(pixel, at, c);
+#if STYLE_SHARE
+        out_share[at] = 0.0;
+#endif
 #endif
         return;
     }
@@ -844,6 +855,10 @@ void main(uint3 id : SV_DispatchThreadID)
         {
             lit = traceShadow(off_surface(h, 0.0, h.normal), way, FARTHEST);
         }
+#if FROXEL_AIR
+        if (i == 0u && lit > 0.0)
+            lit *= airCloudShadow(h.place, way);
+#endif
         float3 source = far_light(l, h.place);
         float3 col = source;
         float far_b = brightness(col);
@@ -1071,5 +1086,8 @@ void main(uint3 id : SV_DispatchThreadID)
     out_light[at] = all(isfinite(sum)) ? sum : float3(0.0);
 #else
     writePrimaryPixel(pixel, at, sum);
+#if STYLE_SHARE
+    out_share[at] = frame.strongest > 0.0 ? saturate(arrives / frame.strongest) : 0.0;
+#endif
 #endif
 }
