@@ -179,6 +179,12 @@
     "height": 347,
     "width": 195
   },
+  "plant": {
+    "bytes": 3025,
+    "example_sha256": "90bc62faa53fcaa946a2fbcaa7348c51e10200ecd7cff7b6cf5499ccf1b46ff2",
+    "height": 295,
+    "width": 166
+  },
   "play": {
     "bytes": 49885,
     "example_sha256": "3016d187bbb0e9d5fb74cb36956dcb9e9e4977dfa71ac2108c665d4736a9716f",
