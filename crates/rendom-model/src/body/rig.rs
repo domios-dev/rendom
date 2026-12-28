@@ -300,32 +300,51 @@ fn point_segment_dist(p: Vec3, a: Vec3, b: Vec3) -> f32 {
     dot(d, d).sqrt()
 }
 
-/// Append star-free separate anatomical parts (quad-sphere eyeballs and closed curved whiskers)
-/// to `mesh` and return `(part_index, bone_index)` pairs so [`attach_skeleton`] binds them rigidly.
+/// Append star-free separate anatomical parts (quad-sphere eyeballs, optional concentric almond
+/// eyelid rings, and closed curved whiskers) to `mesh` and return `(part_index, bone_index)` pairs
+/// so [`attach_skeleton`] binds them rigidly.
 pub fn append_anatomical_parts(mesh: &mut Mesh, body: &ResolvedBody) -> Vec<(usize, usize)> {
+    append_anatomical_parts_ex(mesh, body, true)
+}
+
+/// Same as [`append_anatomical_parts`], with explicit control over whether synthetic eyelid rings
+/// are appended (set `include_lids = false` when inserting glossy eyeballs into an external mesh
+/// that already has sculpted & painted eyelids).
+pub fn append_anatomical_parts_ex(
+    mesh: &mut Mesh,
+    body: &ResolvedBody,
+    include_lids: bool,
+) -> Vec<(usize, usize)> {
     let mut bindings = Vec::new();
     if !body.eyes.is_empty() {
         let eye_mat = mesh.materials.len() as u32;
         mesh.materials.push(Material {
             name: "eye".into(),
             colour: [1.0, 1.0, 1.0, 1.0],
-            rough: 0.07,
+            rough: 0.06,
             metal: 0.0,
             ..Material::default()
         });
-        let lid_mat = mesh.materials.len() as u32;
-        mesh.materials.push(Material {
-            name: "eyelid".into(),
-            colour: [0.22, 0.16, 0.12, 1.0],
-            rough: 0.78,
-            metal: 0.0,
-            ..Material::default()
-        });
+        let lid_mat = if include_lids {
+            let m = mesh.materials.len() as u32;
+            mesh.materials.push(Material {
+                name: "eyelid".into(),
+                colour: [0.38, 0.28, 0.20, 1.0],
+                rough: 0.84,
+                metal: 0.0,
+                ..Material::default()
+            });
+            Some(m)
+        } else {
+            None
+        };
         for eye in &body.eyes {
             let part_idx = append_quad_sphere_eye(mesh, eye, eye_mat);
             bindings.push((part_idx, eye.bone));
-            let lid_idx = append_almond_eyelid_ring(mesh, eye, lid_mat);
-            bindings.push((lid_idx, eye.bone));
+            if let Some(lm) = lid_mat {
+                let lid_idx = append_almond_eyelid_ring(mesh, eye, lm);
+                bindings.push((lid_idx, eye.bone));
+            }
         }
     }
     if !body.whiskers.is_empty() {
@@ -474,31 +493,32 @@ fn append_almond_eyelid_ring(mesh: &mut Mesh, eye: &ResolvedEye, material: u32) 
 
     let r_eye = eye.radius;
     // Cross-section profile of the eyelid cuff `(radial_offset_from_aperture, axial_offset_along_eye_normal)`.
-    // Hugging the eyeball tightly with a subtle inner lash bevel and smooth outer blend into the socket.
+    // Low-profile slim lash margin hugging the eyeball tightly, with a smooth outer skirt that tucks
+    // cleanly *into* the surrounding head skin so there is zero gap and zero dark trench.
     let profile: [(f32, f32); 6] = [
-        (-0.0005, 0.0003), // inner lash edge kissing the eyeball tightly
-        (0.0006, 0.0014),  // delicate lash-line rim
-        (0.0022, 0.0016),  // smooth outer lid fold
-        (0.0040, 0.0004),  // outer blend tucked smoothly into cheek/brow
-        (0.0032, -0.0018), // tucked back rim inside socket
-        (0.0002, -0.0018), // inner socket seal behind lash rim
+        (-0.0005, 0.0001), // inner lash edge kissing the eyeball tightly
+        (0.0005, 0.0010),  // slim lash-line rim (1.0 mm proud of cornea, never bulky goggles)
+        (0.0020, 0.0009),  // soft rounded outer lid fold
+        (0.0044, -0.0005), // broad outer skirt tucking seamlessly INTO head skin
+        (0.0034, -0.0022), // buried back seal inside head skin
+        (0.0002, -0.0020), // inner seal behind lash rim
     ];
 
     for iu in 0..segs_u {
         let theta = 2.0 * std::f32::consts::PI * (iu as f32 / segs_u as f32);
         let (st, ct) = theta.sin_cos();
-        // Confident, relaxed feline almond contour: upper lid rests gently lower over the top of the iris
-        // (avoiding wide-eyed shock), with an upward outer-canthus cat-eye tilt and crisp inner corner.
-        let tilt = 0.16 * side_sign * ct;
+        // Poised feline almond contour: upper lid rests gently lower across the top of the iris
+        // with a natural upward outer-canthus cat-eye slant.
+        let tilt = 0.20 * side_sign * ct;
         let upper = st.max(0.0);
-        let ax_x = ct * 0.86;
+        let ax_x = ct * 0.85;
         let ax_y = if st >= 0.0 {
-            st * 0.56 + tilt - 0.04
+            st * 0.50 + tilt - 0.05
         } else {
-            st * 0.62 + tilt - 0.02
+            st * 0.58 + tilt - 0.02
         };
         // Project aperture point onto sphere of radius `r_eye`.
-        let r2 = (ax_x * ax_x + ax_y * ax_y).min(0.90);
+        let r2 = (ax_x * ax_x + ax_y * ax_y).min(0.88);
         let ax_z = (1.0 - r2).sqrt();
         let surf_dir = normalize(add(
             add(scale(right, ax_x), scale(up, ax_y)),
@@ -507,25 +527,30 @@ fn append_almond_eyelid_ring(mesh: &mut Mesh, eye: &ResolvedEye, material: u32) 
         // Outward tangent on eyeball surface perpendicular to the almond rim.
         let radial_flat = add(scale(right, ax_x), scale(up, ax_y));
         let radial = normalize(sub(radial_flat, scale(surf_dir, dot(radial_flat, surf_dir))));
-        // Gently fuller upper lid for natural animated-film charm.
-        let thick_scale = 1.0 + 0.32 * upper;
+        // Slightly fuller upper lid for natural shadow & feline expression.
+        let thick_scale = 1.0 + 0.24 * upper;
 
         for iv in 0..segs_v {
             let (dr, dz) = profile[iv];
             let p_base = add(eye.at, scale(surf_dir, r_eye + dz * thick_scale));
             let place = add(p_base, scale(radial, dr * thick_scale));
 
-            // Outward cross-section normal from toroidal profile center.
+            // Pure outward cross-section normal around the closed torus profile -> 0 turned faces!
             let c_mid = add(
-                add(eye.at, scale(surf_dir, r_eye + 0.0002 * thick_scale)),
+                add(eye.at, scale(surf_dir, r_eye - 0.0005 * thick_scale)),
                 scale(radial, 0.0018 * thick_scale),
             );
-            let n = normalize(sub(place, c_mid));
-            // UV: u = angle around eye, v = 0 at inner lash line -> 1 at outer lid fold.
+            let n_torus = normalize(sub(place, c_mid));
+            let n = if iv == 2 {
+                normalize(add(scale(n_torus, 0.72), scale(surf_dir, 0.28)))
+            } else {
+                n_torus
+            };
+            // UV: u = angle around eye, v = 0 at inner lash line -> 1 at outer skin skirt.
             let v_uv = match iv {
                 0 => 0.0,
-                1 => 0.22,
-                2 => 0.68,
+                1 => 0.16,
+                2 => 0.52,
                 _ => 1.0,
             };
             let uv = [iu as f32 / segs_u as f32, v_uv];
