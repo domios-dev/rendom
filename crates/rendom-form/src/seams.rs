@@ -30,7 +30,18 @@ fn edges([a, b, c]: [u32; 3]) -> [Edge; 3] {
 }
 
 /// Triangulates each half of a discontinuity without a T-junction on the neighbouring face.
+/// Runs up to two passes so double-crossing edges and curved seams that cross newly created
+/// chords are bisected cleanly too.
 pub(crate) fn split(surface: &mut Surface, pattern: Patterner<'_>) -> Result<(), Error> {
+    for _ in 0..2 {
+        if !split_once(surface, pattern)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn split_once(surface: &mut Surface, pattern: Patterner<'_>) -> Result<bool, Error> {
     let labels = pattern(&surface.places)?;
     let mut keys = BTreeSet::new();
     for triangle in &surface.corners {
@@ -49,23 +60,34 @@ pub(crate) fn split(surface: &mut Surface, pattern: Patterner<'_>) -> Result<(),
         })
         .collect();
     if candidates.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
     let midpoints: Vec<_> = candidates.iter().map(|e| middle(e.place[0], e.place[1])).collect();
     let found = pattern(&midpoints)?;
-    let mut crossings: Vec<_> = candidates
-        .into_iter()
-        .zip(found)
-        .filter_map(|(edge, p)| {
-            let expected = middle(edge.pattern[0], edge.pattern[1]);
-            // A step has a jump across a small neighbourhood of the edge. A curved but
-            // continuous mapping can disagree with the midpoint too, so validate the final bracket.
-            (square(sub(p, expected)) > 0.05f32.powi(2)).then_some(edge)
-        })
-        .collect();
+    let mut crossings = Vec::new();
+    let mut double_crossings = Vec::new();
+    for (edge, p) in candidates.into_iter().zip(found) {
+        let expected = middle(edge.pattern[0], edge.pattern[1]);
+        // A step has a jump across a small neighbourhood of the edge. A curved but
+        // continuous mapping can disagree with the midpoint too, so validate the final bracket.
+        if square(sub(p, expected)) <= 0.05f32.powi(2) {
+            continue;
+        }
+        // When both endpoints sit on the same side while the midpoint sits on another (either
+        // identical endpoints or midpoint farther from both endpoints than they are from each
+        // other), split at the midpoint in this pass so the second pass bisects both crossings.
+        let end_sq = square(sub(edge.pattern[0], edge.pattern[1]));
+        let d0_sq = square(sub(p, edge.pattern[0]));
+        let d1_sq = square(sub(p, edge.pattern[1]));
+        if end_sq <= 0.05f32.powi(2) || (d0_sq > end_sq + 0.05f32.powi(2) && d1_sq > end_sq + 0.05f32.powi(2)) {
+            double_crossings.push((edge.edge, middle(edge.place[0], edge.place[1])));
+        } else {
+            crossings.push(edge);
+        }
+    }
 
-    for _ in 0..8 {
+    for _ in 0..12 {
         if crossings.is_empty() {
             break;
         }
@@ -79,25 +101,33 @@ pub(crate) fn split(surface: &mut Surface, pattern: Patterner<'_>) -> Result<(),
     }
 
     let mut inserted = HashMap::new();
-    for e in crossings {
-        let p = middle(e.place[0], e.place[1]);
-        if square(sub(e.pattern[0], e.pattern[1])) <= 0.05f32.powi(2) {
-            continue;
+    let mut insert_at = |e_edge: Edge, p: Vec3| {
+        let [a, b] = e_edge.map(|v| v as usize);
+        let span = square(sub(surface.places[a], surface.places[b]));
+        // Keep a true split rather than a sliver next to an endpoint already sitting on the seam.
+        let min_sq = (2e-3f32 * 2e-3f32 * span).max(1e-12);
+        if square(sub(p, surface.places[a])) < min_sq || square(sub(p, surface.places[b])) < min_sq {
+            return;
         }
-        let [a, b] = e.edge.map(|v| v as usize);
-        // Keep a true edge rather than a second corner with the same position.
-        if square(sub(p, surface.places[a])) < 1e-12 || square(sub(p, surface.places[b])) < 1e-12 {
-            continue;
-        }
-        inserted.insert(e.edge, surface.places.len() as u32);
+        inserted.insert(e_edge, surface.places.len() as u32);
         surface.places.push(p);
         surface.cut.push(surface.cut[a] && surface.cut[b]);
         if !surface.sizes.is_empty() {
             surface.sizes.push(surface.sizes[a].min(surface.sizes[b]));
         }
+    };
+    for (e_edge, p) in double_crossings {
+        insert_at(e_edge, p);
+    }
+    for e in crossings {
+        let p = middle(e.place[0], e.place[1]);
+        if square(sub(e.pattern[0], e.pattern[1])) <= 0.05f32.powi(2) {
+            continue;
+        }
+        insert_at(e.edge, p);
     }
     if inserted.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let old = std::mem::take(&mut surface.corners);
     surface.corners.reserve(old.len() + 2 * inserted.len());
@@ -116,7 +146,7 @@ pub(crate) fn split(surface: &mut Surface, pattern: Patterner<'_>) -> Result<(),
             (Some(x), Some(y), Some(z)) => target.extend([[a, x, z], [x, b, y], [z, y, c], [x, y, z]]),
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -151,5 +181,27 @@ mod tests {
             .unwrap() as u32;
         // The middle of the diagonal must be shared, not merely two coincident positions.
         assert_eq!(surface.corners.iter().filter(|t| t.contains(&seam)).count(), 4);
+    }
+
+    #[test]
+    fn double_crossing_edge_bisects_both_borders_in_two_passes() {
+        let mut surface = Surface {
+            places: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]],
+            corners: vec![[0, 1, 2], [0, 2, 3]],
+            cut: vec![false; 4],
+            sizes: Vec::new(),
+            found: Vec::new(),
+            near: Vec::new(),
+            fine: 0.1,
+        };
+        let mut pattern = |p: &[Vec3]| {
+            Ok(p.iter()
+                .map(|&[x, y, _]| [x, y, if (0.32..0.68).contains(&x) { 3.5 } else { 3.0 }])
+                .collect())
+        };
+        split(&mut surface, &mut pattern).unwrap();
+        let has_left = surface.places.iter().any(|p| (p[0] - 0.32).abs() < 0.002);
+        let has_right = surface.places.iter().any(|p| (p[0] - 0.68).abs() < 0.002);
+        assert!(has_left && has_right, "places: {:?}", surface.places);
     }
 }

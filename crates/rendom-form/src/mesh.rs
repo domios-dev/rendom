@@ -246,32 +246,99 @@ fn once(mesh: &Mesh, keep: f32, stay: &[bool]) -> Mesh {
         if !mesh.patterns.is_empty() {
             let normal_of = |i: u32| mesh.normals[i as usize];
             let like = |a: &u32, b: &u32| dot(normal_of(*a), flat).total_cmp(&dot(normal_of(*b), flat));
+            // Resolve unambiguous (non-seam) corners first so split seam corners on the same
+            // simplified triangle always choose the side matching the triangle's interior.
+            let mut split_flag = [false; 3];
+            let mut anchor_sum = [0.0f32; 3];
+            let mut anchor_count = 0usize;
             for (k, &old) in three.iter().enumerate() {
                 let place = mesh.places[old as usize];
                 let cands = &given[&key(place)];
                 let has_pat_split = cands.len() > 1
-                    && cands[1..].iter().any(|&c| pat_dist(mesh.patterns[cands[0] as usize], mesh.patterns[c as usize]) > 0.05);
-                let from = if has_pat_split {
-                    let to_mid = unit(sub(tri_mid, place));
-                    let on_face = |c: &u32| dot(normal_of(*c), flat) > 0.906;
-                    let any_face = cands.iter().any(on_face);
-                    cands
+                    && cands[1..]
+                        .iter()
+                        .any(|&c| pat_dist(mesh.patterns[cands[0] as usize], mesh.patterns[c as usize]) > 0.05);
+                split_flag[k] = has_pat_split;
+                if !has_pat_split {
+                    let from = cands.iter().copied().max_by(like).unwrap_or(old);
+                    best_from[k] = from;
+                    best_n[k] = normal_of(from);
+                    anchor_sum = add(anchor_sum, mesh.patterns[from as usize]);
+                    anchor_count += 1;
+                }
+            }
+            let anchor = (anchor_count > 0).then(|| scale(anchor_sum, 1.0 / anchor_count as f32));
+            for (k, &old) in three.iter().enumerate() {
+                if !split_flag[k] {
+                    continue;
+                }
+                let place = mesh.places[old as usize];
+                let cands = &given[&key(place)];
+                let to_mid = unit(sub(tri_mid, place));
+                let on_face = |c: &u32| dot(normal_of(*c), flat) > 0.906;
+                let any_face = cands.iter().any(on_face);
+                let face_cands: Vec<u32> = cands.iter().copied().filter(|c| !any_face || on_face(c)).collect();
+                let pool: Vec<u32> = if let Some(anchor_pat) = anchor {
+                    let best_d = face_cands
+                        .iter()
+                        .map(|&c| pat_dist(mesh.patterns[c as usize], anchor_pat))
+                        .fold(f32::INFINITY, f32::min);
+                    // Prefer the pattern side closest to the triangle's unambiguous interior corner(s).
+                    let matching: Vec<u32> = face_cands
                         .iter()
                         .copied()
-                        .filter(|c| !any_face || on_face(c))
-                        .max_by(|a, b| {
-                            let (ia, sa) = wedge_fit(to_mid, *a);
-                            let (ib, sb) = wedge_fit(to_mid, *b);
-                            ia.cmp(&ib).then_with(|| {
-                                if (sa - sb).abs() > 1e-6 { sa.total_cmp(&sb) } else { like(a, b) }
-                            })
-                        })
-                        .unwrap_or(old)
+                        .filter(|&c| pat_dist(mesh.patterns[c as usize], anchor_pat) <= best_d + 0.05)
+                        .collect();
+                    if matching.is_empty() { face_cands } else { matching }
                 } else {
-                    cands.iter().copied().max_by(like).unwrap_or(old)
+                    face_cands
                 };
+                let from = pool
+                    .into_iter()
+                    .max_by(|a, b| {
+                        let (ia, sa) = wedge_fit(to_mid, *a);
+                        let (ib, sb) = wedge_fit(to_mid, *b);
+                        ia.cmp(&ib).then_with(|| {
+                            if (sa - sb).abs() > 1e-6 { sa.total_cmp(&sb) } else { like(a, b) }
+                        })
+                    })
+                    .unwrap_or(old);
                 best_from[k] = from;
                 best_n[k] = normal_of(from);
+            }
+            // If all three corners are split seam vertices and one picked the opposite side,
+            // align the odd corner to the matching side of the other two when available.
+            if anchor.is_none() {
+                let d01 = pat_dist(mesh.patterns[best_from[0] as usize], mesh.patterns[best_from[1] as usize]);
+                let d12 = pat_dist(mesh.patterns[best_from[1] as usize], mesh.patterns[best_from[2] as usize]);
+                let d20 = pat_dist(mesh.patterns[best_from[2] as usize], mesh.patterns[best_from[0] as usize]);
+                let odd = if d01 <= d12.min(d20) && d12.min(d20) > d01 + 0.25 {
+                    Some((2usize, scale(add(mesh.patterns[best_from[0] as usize], mesh.patterns[best_from[1] as usize]), 0.5)))
+                } else if d12 <= d01.min(d20) && d01.min(d20) > d12 + 0.25 {
+                    Some((0usize, scale(add(mesh.patterns[best_from[1] as usize], mesh.patterns[best_from[2] as usize]), 0.5)))
+                } else if d20 <= d01.min(d12) && d01.min(d12) > d20 + 0.25 {
+                    Some((1usize, scale(add(mesh.patterns[best_from[2] as usize], mesh.patterns[best_from[0] as usize]), 0.5)))
+                } else {
+                    None
+                };
+                if let Some((k, target_pat)) = odd {
+                    let place = mesh.places[three[k] as usize];
+                    if let Some(better) = given[&key(place)]
+                        .iter()
+                        .copied()
+                        .min_by(|a, b| {
+                            pat_dist(mesh.patterns[*a as usize], target_pat)
+                                .total_cmp(&pat_dist(mesh.patterns[*b as usize], target_pat))
+                        })
+                    {
+                        if pat_dist(mesh.patterns[better as usize], target_pat) + 0.1
+                            < pat_dist(mesh.patterns[best_from[k] as usize], target_pat)
+                        {
+                            best_from[k] = better;
+                            best_n[k] = normal_of(better);
+                        }
+                    }
+                }
             }
         } else {
             for (k, &old) in three.iter().enumerate() {
@@ -340,6 +407,7 @@ pub(crate) fn with_normals(
     let (mut faces, mut areas) = (Vec::new(), Vec::new());
     let mut into = Vec::new();
     let mut into_pat = Vec::new();
+    let mut tri_mids = Vec::new();
     let want_pat = pattern.is_some();
     for corners in &surface.corners {
         let [a, b, c] = corners.map(place);
@@ -352,6 +420,9 @@ pub(crate) fn with_normals(
             corners.iter().map(|i| surface.sizes[*i as usize]).fold(f32::MAX, f32::min)
         };
         let middle = scale(add(a, add(b, c)), 1.0 / 3.0);
+        if want_pat {
+            tri_mids.push(middle);
+        }
         let pat_step = (0.05 * cell_here).min(0.002);
         for at in [a, b, c] {
             let way = sub(middle, at);
@@ -366,12 +437,15 @@ pub(crate) fn with_normals(
     let of_corners = normals(form, &into, &flat, cell, fine)?;
     let (mut pat_corners, pat_places, pat_rejected) = if let Some(ask_pat) = pattern {
         let n_into = into_pat.len();
-        let mut ask = Vec::with_capacity(n_into + surface.places.len());
+        let n_places = surface.places.len();
+        let mut ask = Vec::with_capacity(n_into + n_places + tri_mids.len());
         ask.extend_from_slice(&into_pat);
         ask.extend_from_slice(&surface.places);
+        ask.extend_from_slice(&tri_mids);
         let all = ask_pat(&ask)?;
         let mut pc = all[..n_into].to_vec();
-        let pp = all[n_into..].to_vec();
+        let pp = all[n_into..n_into + n_places].to_vec();
+        let pm = &all[n_into + n_places..];
         // For coarse edges (length > 0.02 m) whose pattern_point varies by > 0.05, query the edge midpoint
         // in one batch: a smooth linear pattern matches the midpoint mean, whereas a step jump deviates by ~0.5*|jump|.
         let mut mid_edges: Vec<(usize, usize, usize)> = Vec::new();
@@ -396,9 +470,11 @@ pub(crate) fn with_normals(
                 coarse_jump.insert((f, i, j), pat_dist(mp, linear) > 0.05);
             }
         }
-        // When a straddling triangle snaps corner `bad` to `src`, remember the rejected pattern at `bad`
-        // so vertex clustering never merges this snapped corner back with neighbors on the rejected side.
-        let mut rejected: Vec<Option<Vec3>> = vec![None; n_into];
+        // Identify every straddling triangle and test each of its corners against the triangle centroid
+        // so two seam-adjacent corners cannot outvote the triangle's true interior side.
+        let mut straddling: Vec<usize> = Vec::new();
+        let mut cent_checks: Vec<(usize, usize)> = Vec::new();
+        let mut cent_places: Vec<Vec3> = Vec::new();
         for f in 0..surface.corners.len() {
             let base = 3 * f;
             let ps = [pc[base], pc[base + 1], pc[base + 2]];
@@ -410,34 +486,55 @@ pub(crate) fn with_normals(
                     pat_dist(ps[i], ps[j]) > 4.0 * pat_dist(qs[i], qs[j]) + 0.05
                 }
             };
-            let (j01, j12, j20) = (jump(0, 1), jump(1, 2), jump(2, 0));
-            if j01 || j12 || j20 {
-                let pick = |bad: usize, a: usize, b: usize| {
-                    if pat_dist(qs[bad], qs[a]) <= pat_dist(qs[bad], qs[b]) { a } else { b }
-                };
-                if !j01 && j12 && j20 {
-                    let src = pick(2, 0, 1);
-                    rejected[base + 2] = Some(ps[2]);
-                    pc[base + 2] = ps[src];
-                    into_pat[base + 2] = qs[src];
-                } else if !j12 && j01 && j20 {
-                    let src = pick(0, 1, 2);
-                    rejected[base] = Some(ps[0]);
-                    pc[base] = ps[src];
-                    into_pat[base] = qs[src];
-                } else if !j20 && j01 && j12 {
-                    let src = pick(1, 0, 2);
-                    rejected[base + 1] = Some(ps[1]);
-                    pc[base + 1] = ps[src];
-                    into_pat[base + 1] = qs[src];
+            if jump(0, 1) || jump(1, 2) || jump(2, 0) {
+                straddling.push(f);
+                for i in 0..3 {
+                    if pat_dist(qs[i], tri_mids[f]) > 0.02 && pat_dist(ps[i], pm[f]) > 0.05 {
+                        cent_checks.push((f, i));
+                        cent_places.push(scale(add(qs[i], tri_mids[f]), 0.5));
+                    }
+                }
+            }
+        }
+        let mut cent_jump: HashMap<(usize, usize), bool> = HashMap::new();
+        if !cent_places.is_empty() {
+            let cent_pats = ask_pat(&cent_places)?;
+            for ((f, i), mp) in cent_checks.into_iter().zip(cent_pats) {
+                let base = 3 * f;
+                let linear = scale(add(pc[base + i], pm[f]), 0.5);
+                cent_jump.insert((f, i), pat_dist(mp, linear) > 0.05);
+            }
+        }
+        // When a straddling triangle snaps corner `bad` to `src`, remember the rejected pattern at `bad`
+        // so vertex clustering never merges this snapped corner back with neighbors on the rejected side.
+        let mut rejected: Vec<Option<Vec3>> = vec![None; n_into];
+        for f in straddling {
+            let base = 3 * f;
+            let ps = [pc[base], pc[base + 1], pc[base + 2]];
+            let qs = [into_pat[base], into_pat[base + 1], into_pat[base + 2]];
+            let mut agrees = [false; 3];
+            for i in 0..3 {
+                let jumps = if let Some(&j_flag) = cent_jump.get(&(f, i)) {
+                    j_flag
                 } else {
-                    // all three jumped: pin all three to the first corner so no midpoint value is invented
-                    rejected[base + 1] = Some(ps[1]);
-                    rejected[base + 2] = Some(ps[2]);
-                    pc[base + 1] = ps[0];
-                    pc[base + 2] = ps[0];
-                    into_pat[base + 1] = qs[0];
-                    into_pat[base + 2] = qs[0];
+                    pat_dist(ps[i], pm[f]) > 4.0 * pat_dist(qs[i], tri_mids[f]) + 0.05
+                };
+                agrees[i] = !jumps;
+            }
+            for bad in 0..3 {
+                if agrees[bad] {
+                    continue;
+                }
+                rejected[base + bad] = Some(ps[bad]);
+                if let Some(src) = (0..3)
+                    .filter(|&i| agrees[i])
+                    .min_by(|&a, &b| pat_dist(qs[bad], qs[a]).total_cmp(&pat_dist(qs[bad], qs[b])))
+                {
+                    pc[base + bad] = ps[src];
+                    into_pat[base + bad] = qs[src];
+                } else {
+                    pc[base + bad] = pm[f];
+                    into_pat[base + bad] = tri_mids[f];
                 }
             }
         }
@@ -483,6 +580,11 @@ pub(crate) fn with_normals(
         order.sort_by(|a, b| is_snapped(a).cmp(&is_snapped(b)).then_with(|| area(b).total_cmp(&area(a))));
         of.resize(own.len(), 0);
         let pair_jumps = |a: Vec3, pa: Vec3, rej_a: Option<Vec3>, b: Vec3, pb: Vec3, rej_b: Option<Vec3>| -> bool {
+            if let (Some(ra), Some(rb)) = (rej_a, rej_b) {
+                if pat_dist(ra, rb) > 0.08 {
+                    return true;
+                }
+            }
             if rej_a.is_some_and(|r| pat_dist(b, r) <= 0.08) || rej_b.is_some_and(|r| pat_dist(a, r) <= 0.08) {
                 return true;
             }

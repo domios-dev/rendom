@@ -9,7 +9,7 @@ use crate::commands::{log, shown};
 use crate::load;
 use crate::table::{Action, Arg, Command, Example};
 use rendom_core::math::{Vec3, dot, scale, sub};
-use rendom_core::{Digest, Envelope, Error, FilmTime, Name, Tick};
+use rendom_core::{Digest, Envelope, Error, Failure, FilmTime, Name, Tick};
 use rendom_form::{Baked, Extras, GlbWriter, Mesh, Options, Said, View, bake_with};
 use rendom_render::field::{Field, Moment};
 use rendom_render::{Film, Quality, Renderer};
@@ -17,8 +17,12 @@ use rendom_scene::{Build, Object, Scene, state_at};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::{Duration, Instant};
 
 pub(super) const COMMAND: Command = Command {
     path: &["bake", "scene"],
@@ -100,6 +104,331 @@ fn run(rest: &[String]) -> Envelope {
 
 type Space = [Vec3; 2];
 const WAY: u32 = 5;
+const CKPT_MAGIC: &[u8; 4] = b"RMOM";
+const CKPT_VERSION: u32 = 1;
+const GPU_PATIENCE: Duration = Duration::from_millis(3);
+
+/// Worker threads for parallel moment baking (leave 4 cores free for the system and card).
+fn worker_cores() -> usize {
+    std::thread::available_parallelism()
+        .map_or(4, usize::from)
+        .saturating_sub(4)
+        .max(1)
+}
+
+fn emit_progress(
+    form: &str,
+    done: usize,
+    total: usize,
+    frame: i64,
+    started: Instant,
+    newly_done: usize,
+    remaining_to_bake: usize,
+    resumed: bool,
+) {
+    let seconds_left = if newly_done > 0 {
+        let left = remaining_to_bake.saturating_sub(newly_done);
+        started.elapsed().as_secs_f64() / newly_done as f64 * left as f64
+    } else {
+        0.0
+    };
+    let rounded = (seconds_left * 10.0).round() / 10.0;
+    log(
+        "bake",
+        format!(
+            "{form}: moment {done}/{total} (frame {frame}, {rounded:.1}s left{})",
+            if resumed { ", resumed" } else { "" }
+        ),
+    );
+    eprintln!(
+        "{}",
+        json!({
+            "event": "bake.progress",
+            "form": form,
+            "moment": done,
+            "total": total,
+            "frame": frame,
+            "seconds_left": rounded,
+            "resumed": resumed,
+        })
+    );
+}
+
+struct SavedMoment {
+    tick: Tick,
+    measurement: Value,
+    seconds: f64,
+    mesh: Mesh,
+}
+
+fn measure_moment(options: &Options, baked: &Baked, tick: Tick) -> Value {
+    let [low, high] = baked.mesh.space();
+    let distance = |v: &&View| v.nearest_distance(low, high);
+    let nearest = options
+        .views
+        .iter()
+        .filter(|v| v.in_frustum(low, high))
+        .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+        .or_else(|| options.views.iter().min_by(|a, b| distance(a).total_cmp(&distance(b))));
+    let pixel = nearest.and_then(|v| {
+        let closest = std::array::from_fn(|i| if v.forward[i] < 0.0 { high[i] } else { low[i] });
+        let depth = dot(sub(closest, v.pos), v.forward);
+        (depth > 0.0).then_some(depth * v.pixel_at_one)
+    });
+    let error = baked.error.largest.max(baked.error.missed);
+    json!({
+        "tick": tick,
+        "triangles": baked.mesh.corners.len(),
+        "largest_error_px": pixel.map(|p| error / p),
+        "largest_error_mm": 1e3 * error,
+        "missed_mm": 1e3 * baked.error.missed,
+        "lost_fraction": baked.error.lost,
+        "asked": baked.asked,
+    })
+}
+
+fn saved_from_baked(options: &Options, origin: Vec3, tick: Tick, mut baked: Baked, seconds: f64) -> SavedMoment {
+    let measurement = measure_moment(options, &baked, tick);
+    baked.mesh.places.iter_mut().for_each(|p| *p = sub(*p, origin));
+    SavedMoment {
+        tick,
+        measurement,
+        seconds,
+        mesh: baked.mesh,
+    }
+}
+
+fn saved_empty(tick: Tick, seconds: f64) -> SavedMoment {
+    SavedMoment {
+        tick,
+        measurement: json!({"tick": tick, "triangles": 0, "reason": "no surface sampled in the field box"}),
+        seconds,
+        mesh: Mesh::default(),
+    }
+}
+
+fn ckpt_dir(part_path: &Path, stamp_value: &Value) -> PathBuf {
+    let key = stamp_value.as_str().unwrap_or("0");
+    let short = &key[..key.len().min(16)];
+    let stem = part_path.file_stem().and_then(|s| s.to_str()).unwrap_or("form");
+    part_path
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join(format!("{stem}.moments"))
+        .join(short)
+}
+
+fn ckpt_path(dir: &Path, index: usize) -> PathBuf {
+    dir.join(format!("m_{index:05}.ckpt"))
+}
+
+fn write_ckpt(dir: &Path, index: usize, saved: &SavedMoment) -> Result<(), Error> {
+    std::fs::create_dir_all(dir).map_err(|e| {
+        refused(
+            "form.ckpt_write",
+            format!("{}: {e}", shown(dir)),
+            "check disk space in the scene folder",
+        )
+    })?;
+    let empty = saved.mesh.corners.is_empty();
+    let meta = serde_json::to_vec(&json!({
+        "tick": saved.tick.0,
+        "measurement": saved.measurement,
+        "seconds": saved.seconds,
+        "empty": empty,
+    }))
+    .expect("checkpoint metadata JSON");
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| {
+        refused(
+            "form.ckpt_write",
+            format!("{}: {e}", shown(dir)),
+            "check disk space in the scene folder",
+        )
+    })?;
+    let write_all = |f: &mut File| -> std::io::Result<()> {
+        f.write_all(CKPT_MAGIC)?;
+        f.write_all(&CKPT_VERSION.to_le_bytes())?;
+        f.write_all(&(meta.len() as u32).to_le_bytes())?;
+        f.write_all(&meta)?;
+        if !empty {
+            let n_verts = saved.mesh.places.len() as u32;
+            let n_tris = saved.mesh.corners.len() as u32;
+            let flags = u8::from(!saved.mesh.colours.is_empty()) | (u8::from(!saved.mesh.patterns.is_empty()) << 1);
+            f.write_all(&n_verts.to_le_bytes())?;
+            f.write_all(&n_tris.to_le_bytes())?;
+            f.write_all(&[flags])?;
+            for v in &saved.mesh.places {
+                for x in v {
+                    f.write_all(&x.to_le_bytes())?;
+                }
+            }
+            for v in &saved.mesh.normals {
+                for x in v {
+                    f.write_all(&x.to_le_bytes())?;
+                }
+            }
+            if !saved.mesh.colours.is_empty() {
+                for v in &saved.mesh.colours {
+                    for x in v {
+                        f.write_all(&x.to_le_bytes())?;
+                    }
+                }
+            }
+            if !saved.mesh.patterns.is_empty() {
+                for v in &saved.mesh.patterns {
+                    for x in v {
+                        f.write_all(&x.to_le_bytes())?;
+                    }
+                }
+            }
+            for tri in &saved.mesh.corners {
+                for c in tri {
+                    f.write_all(&c.to_le_bytes())?;
+                }
+            }
+        }
+        f.flush()
+    };
+    write_all(tmp.as_file_mut()).map_err(|e| {
+        refused(
+            "form.ckpt_write",
+            format!("{}: {e}", shown(&ckpt_path(dir, index))),
+            "check disk space in the scene folder",
+        )
+    })?;
+    tmp.persist(ckpt_path(dir, index)).map_err(|e| {
+        refused(
+            "form.ckpt_write",
+            format!("{}: {}", shown(&ckpt_path(dir, index)), e.error),
+            "check disk space in the scene folder",
+        )
+    })?;
+    Ok(())
+}
+
+fn read_vec3s(r: &mut impl Read, count: usize) -> Option<Vec<Vec3>> {
+    let mut bytes = vec![0u8; count.checked_mul(12)?];
+    r.read_exact(&mut bytes).ok()?;
+    Some(
+        bytes
+            .chunks_exact(12)
+            .map(|c| {
+                [
+                    f32::from_le_bytes(c[0..4].try_into().unwrap()),
+                    f32::from_le_bytes(c[4..8].try_into().unwrap()),
+                    f32::from_le_bytes(c[8..12].try_into().unwrap()),
+                ]
+            })
+            .collect(),
+    )
+}
+
+fn read_ckpt(dir: &Path, index: usize) -> Option<SavedMoment> {
+    let mut f = File::open(ckpt_path(dir, index)).ok()?;
+    let mut head = [0u8; 12];
+    f.read_exact(&mut head).ok()?;
+    if &head[0..4] != CKPT_MAGIC || u32::from_le_bytes(head[4..8].try_into().ok()?) != CKPT_VERSION {
+        return None;
+    }
+    let meta_len = u32::from_le_bytes(head[8..12].try_into().ok()?) as usize;
+    let mut meta_bytes = vec![0u8; meta_len];
+    f.read_exact(&mut meta_bytes).ok()?;
+    let meta: Value = serde_json::from_slice(&meta_bytes).ok()?;
+    let tick = Tick(meta["tick"].as_i64()?);
+    let measurement = meta["measurement"].clone();
+    let seconds = meta["seconds"].as_f64()?;
+    let empty = meta["empty"].as_bool()?;
+    let mesh = if empty {
+        Mesh::default()
+    } else {
+        let mut counts = [0u8; 9];
+        f.read_exact(&mut counts).ok()?;
+        let n_verts = u32::from_le_bytes(counts[0..4].try_into().ok()?) as usize;
+        let n_tris = u32::from_le_bytes(counts[4..8].try_into().ok()?) as usize;
+        let flags = counts[8];
+        let places = read_vec3s(&mut f, n_verts)?;
+        let normals = read_vec3s(&mut f, n_verts)?;
+        let colours = if flags & 1 != 0 {
+            read_vec3s(&mut f, n_verts)?
+        } else {
+            Vec::new()
+        };
+        let patterns = if flags & 2 != 0 {
+            read_vec3s(&mut f, n_verts)?
+        } else {
+            Vec::new()
+        };
+        let mut tri_bytes = vec![0u8; n_tris.checked_mul(12)?];
+        f.read_exact(&mut tri_bytes).ok()?;
+        let corners = tri_bytes
+            .chunks_exact(12)
+            .map(|c| {
+                [
+                    u32::from_le_bytes(c[0..4].try_into().unwrap()),
+                    u32::from_le_bytes(c[4..8].try_into().unwrap()),
+                    u32::from_le_bytes(c[8..12].try_into().unwrap()),
+                ]
+            })
+            .collect();
+        let mut mesh = Mesh::default();
+        mesh.places = places;
+        mesh.normals = normals;
+        mesh.colours = colours;
+        mesh.patterns = patterns;
+        mesh.corners = corners;
+        mesh
+    };
+    Some(SavedMoment {
+        tick,
+        measurement,
+        seconds,
+        mesh,
+    })
+}
+
+fn write_tuned_options(dir: &Path, options: &Options, coarsened: bool) {
+    if std::fs::create_dir_all(dir).is_ok() {
+        let _ = write(
+            &dir.join("options.json"),
+            &serde_json::to_vec(&json!({
+                "cell": options.cell,
+                "fine": options.fine,
+                "keep": options.keep,
+                "max_cell": options.max_cell,
+                "coarsened": coarsened,
+            }))
+            .unwrap_or_default(),
+        );
+    }
+}
+
+fn read_tuned_options(dir: &Path, options: &mut Options, coarsened: &mut bool) {
+    let Some(bytes) = std::fs::read(dir.join("options.json")).ok() else {
+        return;
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return;
+    };
+    if let (Some(cell), Some(fine), Some(keep), Some(max_cell)) = (
+        val["cell"].as_f64(),
+        val["fine"].as_f64(),
+        val["keep"].as_f64(),
+        val["max_cell"].as_f64(),
+    ) {
+        options.cell = cell as f32;
+        options.fine = fine as f32;
+        options.keep = keep as f32;
+        options.max_cell = max_cell as f32;
+        *coarsened = val["coarsened"].as_bool().unwrap_or(false);
+    }
+}
+
+fn cleanup_ckpt_dir(dir: &Path) {
+    let _ = std::fs::remove_dir_all(dir);
+    if let Some(parent) = dir.parent() {
+        let _ = std::fs::remove_dir(parent);
+    }
+}
 
 fn output_paths(source: &Path) -> Result<(PathBuf, String), Error> {
     let name = source.file_name().and_then(|name| name.to_str()).ok_or_else(|| {
@@ -228,46 +557,6 @@ impl Part<'_> {
         data["up_to_date"] = json!(true);
         data["seconds"] = json!(0);
         Ok(Some(data))
-    }
-
-    fn keep(&mut self, tick: Tick, mut baked: Baked) -> Result<(), Error> {
-        let [low, high] = baked.mesh.space();
-        let distance = |v: &&View| v.nearest_distance(low, high);
-        let nearest = self
-            .options
-            .views
-            .iter()
-            .filter(|v| v.in_frustum(low, high))
-            .min_by(|a, b| distance(a).total_cmp(&distance(b)))
-            .or_else(|| {
-                self.options
-                    .views
-                    .iter()
-                    .min_by(|a, b| distance(a).total_cmp(&distance(b)))
-            });
-        let pixel = nearest.and_then(|v| {
-            let closest = std::array::from_fn(|i| if v.forward[i] < 0.0 { high[i] } else { low[i] });
-            let depth = dot(sub(closest, v.pos), v.forward);
-            (depth > 0.0).then_some(depth * v.pixel_at_one)
-        });
-        let error = baked.error.largest.max(baked.error.missed);
-        self.measurements.push(json!({
-            "tick": tick,
-            "triangles": baked.mesh.corners.len(),
-            "largest_error_px": pixel.map(|p| error / p),
-            "largest_error_mm": 1e3 * error,
-            "missed_mm": 1e3 * baked.error.missed,
-            "lost_fraction": baked.error.lost,
-            "asked": baked.asked,
-        }));
-        baked.mesh.places.iter_mut().for_each(|p| *p = sub(*p, self.origin));
-        self.push(tick, &baked.mesh)
-    }
-
-    fn keep_empty(&mut self, tick: Tick) -> Result<(), Error> {
-        self.measurements
-            .push(json!({"tick": tick, "triangles": 0, "reason": "no surface sampled in the field box"}));
-        self.push(tick, &Mesh::default())
     }
 
     fn spool_error(&self, error: std::io::Error) -> Error {
@@ -545,7 +834,7 @@ fn answer(words: &Words) -> Answer {
                 "add a camera to a shot",
             ));
         }
-        rendom_form::hold_to_cores(8);
+        rendom_form::hold_to_cores(worker_cores());
         for (index, object) in scene.objects.iter().enumerate() {
             let Build::Field { shape, .. } = &object.build else {
                 continue;
@@ -793,49 +1082,279 @@ fn bake_local(
     if let Some(cached) = part.cached(folder)? {
         return Ok(Ok(cached));
     }
-    let gpu = shape.file.as_ref().map(|_| open_gpu()).transpose()?;
-    let mut files = BTreeMap::new();
+    let mut steps: Vec<(usize, Tick, Vec<f32>)> = Vec::new();
     let mut previous = None;
-    for (&tick, values) in ticks.iter().zip(&settings) {
-        if previous == Some(values) {
+    for (idx, (&tick, values)) in ticks.iter().zip(&settings).enumerate() {
+        if previous.as_ref() == Some(values) {
             continue;
         }
-        previous = Some(values);
-        let start = Instant::now();
-        let baked = if let (Some(file), Some(gpu)) = (&shape.file, &gpu) {
-            let source = alone(&shape_source(&shape, &folder.join(file), values, object.size, seed))?;
-            let mut field = Field::of_file(gpu, Film { scene, time, folder }, &source.0, tick)?;
-            let mut form = |places: &[Vec3]| {
-                Ok(field
-                    .ask(places)?
-                    .into_iter()
-                    .map(|(distance, _)| Said { distance, ours: true })
-                    .collect())
-            };
-            let baked = bake_with(&mut form, None, None, part.space, &part.options, &mut |_| {});
-            files.extend(
-                rendom_sim::Distances::files(&field)
-                    .into_iter()
-                    .filter(|(name, _)| !name.contains("rendom_form_")),
-            );
-            baked
-        } else {
-            let mut form = |places: &[Vec3]| {
-                Ok(rendom_form::in_parallel(places, |p| Said {
-                    distance: shape.distance(*p, object.size, seed, values).unwrap_or(f32::MAX),
-                    ours: true,
-                }))
-            };
-            bake_with(&mut form, None, None, part.space, &part.options, &mut |_| {})
-        };
-        match baked {
-            Ok(mesh) => part.keep(tick, mesh)?,
-            Err(e) if empty(&e) => part.keep_empty(tick)?,
-            Err(e) => return Err(e),
-        }
-        part.seconds += start.elapsed().as_secs_f64();
+        previous = Some(values.clone());
+        steps.push((idx, tick, values.clone()));
     }
-    part.finish(folder, &files.into_iter().collect::<Vec<_>>()).map(Ok)
+    let total = steps.len();
+    let initial_files: Vec<(String, Digest)> = shape
+        .file
+        .as_ref()
+        .map(|f| files_now(folder, [f.clone()]))
+        .unwrap_or_default();
+    let dir = ckpt_dir(&part.path, &stamp(&part.input, &initial_files));
+    let started = Instant::now();
+    let mut pending = Vec::new();
+    let mut resumed_count = 0usize;
+    for (step_idx, &(_, tick, _)) in steps.iter().enumerate() {
+        if read_ckpt(&dir, step_idx).is_some() {
+            resumed_count += 1;
+            emit_progress(
+                name,
+                resumed_count,
+                total,
+                time.rate.tick_to_frame(tick),
+                started,
+                0,
+                total.saturating_sub(resumed_count),
+                true,
+            );
+        } else {
+            pending.push(step_idx);
+        }
+    }
+    let remaining = pending.len();
+    let mut files: BTreeMap<String, Digest> = initial_files.into_iter().collect();
+    if !pending.is_empty() {
+        let done_count = AtomicUsize::new(resumed_count);
+        let newly_done = AtomicUsize::new(0);
+        let next = AtomicUsize::new(0);
+        let progress_lock = Mutex::new(());
+        let first_err: Mutex<Option<Error>> = Mutex::new(None);
+        if let Some(file) = &shape.file {
+            // Only acquire GPU when the shape actually requires a GPU shader.
+            let gpu = open_gpu()?;
+            let mut fields = Vec::with_capacity(pending.len());
+            let mut sources = Vec::new();
+            for &step_idx in &pending {
+                let (_, tick, ref values) = steps[step_idx];
+                let source = alone(&shape_source(&shape, &folder.join(file), values, object.size, seed))?;
+                let field = Field::of_file(&gpu, Film { scene, time, folder }, &source.0, tick)?;
+                files.extend(
+                    rendom_sim::Distances::files(&field)
+                        .into_iter()
+                        .filter(|(n, _)| !n.contains("rendom_form_")),
+                );
+                fields.push((step_idx, field));
+                sources.push(source);
+            }
+            let _keep_sources = sources;
+            enum LocalWord {
+                Ask { who: usize, slot: usize, places: Vec<Vec3> },
+                Done { step_idx: usize, res: Result<(), Error> },
+            }
+            let (to, words) = channel::<LocalWord>();
+            let workers = worker_cores().min(pending.len());
+            std::thread::scope(|scope| {
+                let mut replies: Vec<Sender<Vec<Said>>> = Vec::with_capacity(workers);
+                for who in 0..workers {
+                    let (r_tx, r_rx) = channel::<Vec<Said>>();
+                    replies.push(r_tx);
+                    let to = to.clone();
+                    let next = &next;
+                    let pending = &pending;
+                    let steps = &steps;
+                    let dir = &dir;
+                    let options = &part.options;
+                    let space = part.space;
+                    let origin = part.origin;
+                    scope.spawn(move || {
+                        loop {
+                            let slot = next.fetch_add(1, Ordering::Relaxed);
+                            if slot >= pending.len() {
+                                break;
+                            }
+                            let step_idx = pending[slot];
+                            let tick = steps[step_idx].1;
+                            let t0 = Instant::now();
+                            let mut form = |places: &[Vec3]| {
+                                to.send(LocalWord::Ask {
+                                    who,
+                                    slot,
+                                    places: places.to_vec(),
+                                })
+                                .map_err(|_| {
+                                    Error::new(
+                                        Failure::Engine,
+                                        "form.stopped",
+                                        "another moment stopped",
+                                        "see the earlier error",
+                                    )
+                                })?;
+                                r_rx.recv().map_err(|_| {
+                                    Error::new(
+                                        Failure::Engine,
+                                        "form.stopped",
+                                        "another moment stopped",
+                                        "see the earlier error",
+                                    )
+                                })
+                            };
+                            let baked = bake_with(&mut form, None, None, space, options, &mut |_| {});
+                            let elapsed = t0.elapsed().as_secs_f64();
+                            let saved = match baked {
+                                Ok(b) => Ok(saved_from_baked(options, origin, tick, b, elapsed)),
+                                Err(e) if empty(&e) => Ok(saved_empty(tick, elapsed)),
+                                Err(e) => Err(e),
+                            };
+                            let res = saved.and_then(|s| write_ckpt(dir, step_idx, &s));
+                            let failed = res.is_err();
+                            let _ = to.send(LocalWord::Done { step_idx, res });
+                            if failed {
+                                break;
+                            }
+                        }
+                    });
+                }
+                drop(to);
+                let mut finished = 0usize;
+                while finished < pending.len() {
+                    let Ok(word) = words.recv() else { break };
+                    match word {
+                        LocalWord::Ask { who, slot, places } => {
+                            let res = fields[slot].1.ask(&places).map(|v| {
+                                v.into_iter()
+                                    .map(|(distance, _)| Said { distance, ours: true })
+                                    .collect()
+                            });
+                            match res {
+                                Ok(said) => {
+                                    let _ = replies[who].send(said);
+                                }
+                                Err(e) => {
+                                    let mut g = first_err.lock().unwrap();
+                                    if g.is_none() {
+                                        *g = Some(e);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        LocalWord::Done { step_idx, res } => {
+                            finished += 1;
+                            if let Err(e) = res {
+                                let mut g = first_err.lock().unwrap();
+                                if g.is_none() {
+                                    *g = Some(e);
+                                }
+                                break;
+                            }
+                            let d = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                            let n = newly_done.fetch_add(1, Ordering::Relaxed) + 1;
+                            emit_progress(
+                                name,
+                                d,
+                                total,
+                                time.rate.tick_to_frame(steps[step_idx].1),
+                                started,
+                                n,
+                                remaining,
+                                false,
+                            );
+                        }
+                    }
+                }
+            });
+            drop(fields);
+            drop(gpu);
+        } else {
+            // Pure CPU named shape: run moments in parallel across worker_cores() with no GPU.
+            let workers = worker_cores().min(pending.len());
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let next = &next;
+                    let pending = &pending;
+                    let steps = &steps;
+                    let dir = &dir;
+                    let options = &part.options;
+                    let space = part.space;
+                    let origin = part.origin;
+                    let shape = &shape;
+                    let done_count = &done_count;
+                    let newly_done = &newly_done;
+                    let progress_lock = &progress_lock;
+                    let first_err = &first_err;
+                    scope.spawn(move || {
+                        loop {
+                            if first_err.lock().unwrap().is_some() {
+                                break;
+                            }
+                            let slot = next.fetch_add(1, Ordering::Relaxed);
+                            if slot >= pending.len() {
+                                break;
+                            }
+                            let step_idx = pending[slot];
+                            let (_, tick, ref values) = steps[step_idx];
+                            let t0 = Instant::now();
+                            let mut form = |places: &[Vec3]| {
+                                Ok(places
+                                    .iter()
+                                    .map(|p| Said {
+                                        distance: shape.distance(*p, object.size, seed, values).unwrap_or(f32::MAX),
+                                        ours: true,
+                                    })
+                                    .collect())
+                            };
+                            let baked = bake_with(&mut form, None, None, space, options, &mut |_| {});
+                            let elapsed = t0.elapsed().as_secs_f64();
+                            let saved = match baked {
+                                Ok(b) => Ok(saved_from_baked(options, origin, tick, b, elapsed)),
+                                Err(e) if empty(&e) => Ok(saved_empty(tick, elapsed)),
+                                Err(e) => Err(e),
+                            };
+                            match saved.and_then(|s| write_ckpt(dir, step_idx, &s)) {
+                                Ok(()) => {
+                                    let _guard = progress_lock.lock().unwrap();
+                                    let d = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                                    let n = newly_done.fetch_add(1, Ordering::Relaxed) + 1;
+                                    emit_progress(
+                                        name,
+                                        d,
+                                        total,
+                                        time.rate.tick_to_frame(tick),
+                                        started,
+                                        n,
+                                        remaining,
+                                        false,
+                                    );
+                                }
+                                Err(e) => {
+                                    let mut g = first_err.lock().unwrap();
+                                    if g.is_none() {
+                                        *g = Some(e);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        if let Some(err) = first_err.into_inner().unwrap() {
+            return Err(err);
+        }
+    }
+    for step_idx in 0..total {
+        let saved = read_ckpt(&dir, step_idx).ok_or_else(|| {
+            refused(
+                "form.ckpt_missing",
+                format!("{name}: missing checkpoint for moment {step_idx}"),
+                "rerun rendom bake scene",
+            )
+        })?;
+        part.seconds += saved.seconds;
+        part.measurements.push(saved.measurement);
+        part.push(saved.tick, &saved.mesh)?;
+    }
+    let result = part.finish(folder, &files.into_iter().collect::<Vec<_>>())?;
+    cleanup_ckpt_dir(&dir);
+    Ok(Ok(result))
 }
 
 fn bake_shared(
@@ -846,24 +1365,65 @@ fn bake_shared(
 ) -> Result<usize, Error> {
     let gpu = open_gpu()?;
     let mut field = Field::new_with_pattern(&gpu, film, ticks[0])?;
-    let mut asked = 0;
-    for (index, &tick) in ticks.iter().enumerate() {
-        let moment = field.moment_at(film, tick)?;
+    let files = rendom_sim::Distances::files(&field);
+    let dirs: Vec<PathBuf> = parts
+        .iter()
+        .map(|p| ckpt_dir(&p.path, &stamp(&p.input, &files)))
+        .collect();
+    for (part, dir) in parts.iter_mut().zip(&dirs) {
+        read_tuned_options(dir, &mut part.options, &mut part.coarsened);
+    }
+
+    let totals: Vec<usize> = parts
+        .iter()
+        .map(|p| if p.first_only { 1 } else { ticks.len() })
+        .collect();
+    let started = Instant::now();
+    let mut done_counts = vec![0usize; parts.len()];
+    let mut newly_counts = vec![0usize; parts.len()];
+    let mut missing_by_part: Vec<Vec<usize>> = vec![Vec::new(); parts.len()];
+    for (pi, part) in parts.iter().enumerate() {
+        let total = totals[pi];
+        for ti in 0..total {
+            if read_ckpt(&dirs[pi], ti).is_some() {
+                done_counts[pi] += 1;
+                emit_progress(
+                    part.object.name.as_str(),
+                    done_counts[pi],
+                    total,
+                    film.time.rate.tick_to_frame(ticks[ti]),
+                    started,
+                    0,
+                    total.saturating_sub(done_counts[pi]),
+                    true,
+                );
+            } else {
+                missing_by_part[pi].push(ti);
+            }
+        }
+    }
+    let remaining_by_part: Vec<usize> = missing_by_part.iter().map(Vec::len).collect();
+    let mut asked = 0usize;
+
+    // 1. Frame 0 sequentially for any part needing auto-tuning or single-frame baking.
+    let need_frame0: Vec<usize> = (0..parts.len())
+        .filter(|&pi| {
+            missing_by_part[pi].first().copied() == Some(0) && (parts[pi].auto_cell || parts[pi].first_only)
+        })
+        .collect();
+    if !need_frame0.is_empty() {
+        let moment0 = field.moment_at(film, ticks[0])?;
         let mut at = FieldFrame {
             field: &mut field,
-            moment,
+            moment: moment0,
             points: HashMap::new(),
             asked: 0,
         };
-        for part in &mut parts {
-            if index > 0 && part.first_only {
-                continue;
-            }
+        for pi in need_frame0 {
+            let part = &mut parts[pi];
             let start = Instant::now();
             let mut answer = at.bake(part);
-            if index == 0 && part.auto_cell && answer.as_ref().is_err_and(|e| e.code == "form.too_fine") {
-                // A broad declared box can touch the camera even when its visible form is far away.
-                // Use the screen size at the middle for the recovery floor and report the resulting error.
+            if part.auto_cell && answer.as_ref().is_err_and(|e| e.code == "form.too_fine") {
                 let [low, high] = part.space;
                 let middle = scale(rendom_core::math::add(low, high), 0.5);
                 let floor = part.options.cell;
@@ -883,35 +1443,381 @@ fn bake_shared(
                 );
                 answer = at.bake(part);
             }
-            match answer {
-                Ok(mesh) => part.keep(tick, mesh)?,
-                Err(e) if empty(&e) => part.keep_empty(tick)?,
+            if part.auto_cell && !part.coarsened {
+                for _ in 0..2 {
+                    let Some(lost) = answer.as_ref().ok().map(|b| b.error.lost) else {
+                        break;
+                    };
+                    if lost <= 0.005 || part.options.cell <= 0.003 {
+                        break;
+                    }
+                    let finer = (0.5 * part.options.cell).max(0.003);
+                    let saved = part.options.clone();
+                    part.options.cell = finer;
+                    part.options.fine = finer;
+                    part.options.keep = 0.1 * finer;
+                    log(
+                        "bake",
+                        format!(
+                            "{} lost {:.2}% thin surface. Refining cell minimum to {finer:.4} m.",
+                            part.object.name,
+                            lost * 100.0
+                        ),
+                    );
+                    match at.bake(part) {
+                        Ok(refined) => answer = Ok(refined),
+                        Err(e) if e.code == "form.too_fine" => {
+                            part.options = saved;
+                            break;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            write_tuned_options(&dirs[pi], &part.options, part.coarsened);
+            let elapsed = start.elapsed().as_secs_f64();
+            let saved = match answer {
+                Ok(mesh) => saved_from_baked(&part.options, part.origin, ticks[0], mesh, elapsed),
+                Err(e) if empty(&e) => saved_empty(ticks[0], elapsed),
                 Err(mut e) => {
                     e.message = format!(
                         "{} at {}f: {}",
                         part.object.name,
-                        film.time.rate.tick_to_frame(tick),
+                        film.time.rate.tick_to_frame(ticks[0]),
                         e.message
                     );
                     return Err(e);
                 }
-            }
-            part.seconds += start.elapsed().as_secs_f64();
-        }
-        asked += at.asked;
-        if index == 0 || index % 20 == 19 {
-            log(
-                "bake",
-                format!("shared field: sampled frame {}", film.time.rate.tick_to_frame(tick)),
+            };
+            write_ckpt(&dirs[pi], 0, &saved)?;
+            missing_by_part[pi].retain(|&ti| ti != 0);
+            done_counts[pi] += 1;
+            newly_counts[pi] += 1;
+            emit_progress(
+                part.object.name.as_str(),
+                done_counts[pi],
+                totals[pi],
+                film.time.rate.tick_to_frame(ticks[0]),
+                started,
+                newly_counts[pi],
+                remaining_by_part[pi],
+                false,
             );
         }
-        if parts.iter().all(|p| p.first_only) {
-            break;
+        asked += at.asked;
+    }
+
+    // 2. Remaining moments in parallel across worker_cores() threads (leave 4 cores free),
+    //    coalescing GPU field queries onto the single card coordinator thread.
+    let mut by_tick: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (pi, missing) in missing_by_part.iter().enumerate() {
+        for &ti in missing {
+            by_tick.entry(ti).or_default().push(pi);
         }
     }
-    let files = rendom_sim::Distances::files(&field);
-    for part in parts {
-        baked.insert(part.object.name.clone(), part.finish(film.folder, &files)?);
+    let tick_jobs: Vec<(usize, Vec<usize>)> = by_tick.into_iter().collect();
+    if !tick_jobs.is_empty() {
+        let mut moments: HashMap<usize, Moment> = HashMap::with_capacity(tick_jobs.len());
+        for &(ti, _) in &tick_jobs {
+            moments.insert(ti, field.moment_at(film, ticks[ti])?);
+        }
+
+        enum SharedWord {
+            Ask { who: usize, ti: usize, places: Vec<Vec3> },
+            Pattern { who: usize, ti: usize, places: Vec<Vec3> },
+            StepDone { pi: usize, ti: usize, asked: usize },
+            TickDone { who: usize },
+            Failed { error: Error },
+        }
+        enum SharedReply {
+            Distance(Vec<(f32, u32)>),
+            Pattern(Vec<Vec3>),
+        }
+
+        struct WorkerFrame<'a> {
+            who: usize,
+            ti: usize,
+            to: &'a Sender<SharedWord>,
+            from: &'a Receiver<SharedReply>,
+            points: HashMap<[u32; 3], (f32, u32)>,
+            asked: usize,
+        }
+
+        impl WorkerFrame<'_> {
+            fn ask(&mut self, places: &[Vec3], id: u32) -> Result<Vec<Said>, Error> {
+                const KEEP: usize = 1 << 20;
+                let mut missing = Vec::new();
+                let samples: Vec<_> = places
+                    .iter()
+                    .map(|p| {
+                        self.points.get(&p.map(f32::to_bits)).copied().ok_or_else(|| {
+                            missing.push(*p);
+                            missing.len() - 1
+                        })
+                    })
+                    .collect();
+                self.asked += missing.len();
+                let answers = if missing.is_empty() {
+                    Vec::new()
+                } else {
+                    self.to
+                        .send(SharedWord::Ask {
+                            who: self.who,
+                            ti: self.ti,
+                            places: missing.clone(),
+                        })
+                        .map_err(|_| stopped_error())?;
+                    match self.from.recv() {
+                        Ok(SharedReply::Distance(v)) => v,
+                        _ => return Err(stopped_error()),
+                    }
+                };
+                for (&p, &answer) in missing
+                    .iter()
+                    .zip(&answers)
+                    .take(KEEP.saturating_sub(self.points.len()))
+                {
+                    self.points.insert(p.map(f32::to_bits), answer);
+                }
+                Ok(samples
+                    .into_iter()
+                    .map(|sample| {
+                        let (distance, object) = sample.unwrap_or_else(|i| answers[i]);
+                        Said {
+                            distance,
+                            ours: object == id,
+                        }
+                    })
+                    .collect())
+            }
+
+            fn pattern(&mut self, places: &[Vec3]) -> Result<Vec<Vec3>, Error> {
+                if places.is_empty() {
+                    return Ok(Vec::new());
+                }
+                self.to
+                    .send(SharedWord::Pattern {
+                        who: self.who,
+                        ti: self.ti,
+                        places: places.to_vec(),
+                    })
+                    .map_err(|_| stopped_error())?;
+                match self.from.recv() {
+                    Ok(SharedReply::Pattern(v)) => Ok(v),
+                    _ => Err(stopped_error()),
+                }
+            }
+        }
+
+        fn stopped_error() -> Error {
+            Error::new(
+                Failure::Engine,
+                "form.stopped",
+                "another moment of this scene could not be baked",
+                "look at the error of that one",
+            )
+        }
+
+        let workers = worker_cores().min(tick_jobs.len());
+        let next = AtomicUsize::new(0);
+        let mut wrong: Option<Error> = None;
+        let part_specs: Vec<(u32, String, Space, Vec3, Options, PathBuf)> = parts
+            .iter()
+            .zip(&dirs)
+            .map(|(p, d)| {
+                (
+                    p.object.id().0,
+                    p.object.name.as_str().to_owned(),
+                    p.space,
+                    p.origin,
+                    p.options.clone(),
+                    d.clone(),
+                )
+            })
+            .collect();
+
+        std::thread::scope(|scope| {
+            let (to, words) = channel::<SharedWord>();
+            let mut replies: Vec<Option<Sender<SharedReply>>> = Vec::with_capacity(workers);
+            for who in 0..workers {
+                let (r_tx, r_rx) = channel::<SharedReply>();
+                replies.push(Some(r_tx));
+                let to = to.clone();
+                let next = &next;
+                let tick_jobs = &tick_jobs;
+                let part_specs = &part_specs;
+                let ticks = ticks;
+                let rate = film.time.rate;
+                scope.spawn(move || {
+                    loop {
+                        let slot = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((ti, part_indices)) = tick_jobs.get(slot) else {
+                            break;
+                        };
+                        let ti = *ti;
+                        let tick = ticks[ti];
+                        let mut wf = WorkerFrame {
+                            who,
+                            ti,
+                            to: &to,
+                            from: &r_rx,
+                            points: HashMap::new(),
+                            asked: 0,
+                        };
+                        let mut failed = false;
+                        for &pi in part_indices {
+                            let (id, ref name, space, origin, ref options, ref dir) = part_specs[pi];
+                            let before_asked = wf.asked;
+                            let start = Instant::now();
+                            let baked = {
+                                use std::cell::RefCell;
+                                let shared = RefCell::new(&mut wf);
+                                let mut ask = |p: &[Vec3]| shared.borrow_mut().ask(p, id);
+                                let mut pat = |p: &[Vec3]| shared.borrow_mut().pattern(p);
+                                bake_with(&mut ask, None, Some(&mut pat), space, options, &mut |_| {})
+                            };
+                            let elapsed = start.elapsed().as_secs_f64();
+                            let saved = match baked {
+                                Ok(b) => Ok(saved_from_baked(options, origin, tick, b, elapsed)),
+                                Err(e) if empty(&e) => Ok(saved_empty(tick, elapsed)),
+                                Err(mut e) => {
+                                    if e.code != "form.stopped" {
+                                        e.message = format!("{name} at {}f: {}", rate.tick_to_frame(tick), e.message);
+                                    }
+                                    Err(e)
+                                }
+                            };
+                            match saved.and_then(|s| write_ckpt(dir, ti, &s)) {
+                                Ok(()) => {
+                                    let _ = to.send(SharedWord::StepDone {
+                                        pi,
+                                        ti,
+                                        asked: wf.asked - before_asked,
+                                    });
+                                }
+                                Err(e) => {
+                                    if e.code != "form.stopped" {
+                                        let _ = to.send(SharedWord::Failed { error: e });
+                                    }
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if failed {
+                            break;
+                        }
+                    }
+                    let _ = to.send(SharedWord::TickDone { who });
+                });
+            }
+            drop(to);
+
+            let mut waiting: Vec<(usize, usize, Vec<Vec3>)> = Vec::new();
+            let mut active = workers;
+            while active > 0 {
+                let word = if waiting.is_empty() {
+                    words.recv().map_err(RecvTimeoutError::from)
+                } else if waiting.len() >= active {
+                    Err(RecvTimeoutError::Timeout)
+                } else {
+                    words.recv_timeout(GPU_PATIENCE)
+                };
+                let flush = match word {
+                    Ok(SharedWord::Ask { who, ti, places }) => {
+                        waiting.push((who, ti, places));
+                        waiting.len() >= active
+                    }
+                    Ok(SharedWord::Pattern { who, ti, places }) => {
+                        match field.pattern_at(&moments[&ti], &places) {
+                            Ok(pat) => {
+                                if let Some(tx) = &replies[who] {
+                                    let _ = tx.send(SharedReply::Pattern(pat));
+                                }
+                            }
+                            Err(e) => {
+                                wrong.get_or_insert(e);
+                                replies.iter_mut().for_each(|r| *r = None);
+                            }
+                        }
+                        false
+                    }
+                    Ok(SharedWord::StepDone { pi, ti, asked: n }) => {
+                        asked += n;
+                        done_counts[pi] += 1;
+                        newly_counts[pi] += 1;
+                        emit_progress(
+                            parts[pi].object.name.as_str(),
+                            done_counts[pi],
+                            totals[pi],
+                            film.time.rate.tick_to_frame(ticks[ti]),
+                            started,
+                            newly_counts[pi],
+                            remaining_by_part[pi],
+                            false,
+                        );
+                        false
+                    }
+                    Ok(SharedWord::TickDone { who }) => {
+                        replies[who] = None;
+                        active = active.saturating_sub(1);
+                        !waiting.is_empty() && waiting.len() >= active
+                    }
+                    Ok(SharedWord::Failed { error }) => {
+                        wrong.get_or_insert(error);
+                        replies.iter_mut().for_each(|r| *r = None);
+                        false
+                    }
+                    Err(RecvTimeoutError::Timeout) => true,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                };
+                if flush && !waiting.is_empty() {
+                    let batch = std::mem::take(&mut waiting);
+                    let questions: Vec<(&Moment, &[Vec3])> = batch
+                        .iter()
+                        .map(|(_, ti, places)| (&moments[ti], places.as_slice()))
+                        .collect();
+                    match field.ask_at(&questions, |d, o| (d, o)) {
+                        Ok(answers) => {
+                            for ((who, _, _), ans) in batch.into_iter().zip(answers) {
+                                if let Some(tx) = &replies[who] {
+                                    let _ = tx.send(SharedReply::Distance(ans));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            wrong.get_or_insert(e);
+                            replies.iter_mut().for_each(|r| *r = None);
+                        }
+                    }
+                }
+            }
+        });
+        if let Some(error) = wrong {
+            return Err(error);
+        }
+    }
+
+    // Release the card before streaming checkpoints into final GLBs.
+    drop(field);
+    drop(gpu);
+
+    for ((mut part, dir), total) in parts.into_iter().zip(dirs).zip(totals) {
+        for ti in 0..total {
+            let saved = read_ckpt(&dir, ti).ok_or_else(|| {
+                refused(
+                    "form.ckpt_missing",
+                    format!("{}: missing checkpoint for moment {ti}", part.object.name),
+                    "rerun rendom bake scene",
+                )
+            })?;
+            part.seconds += saved.seconds;
+            part.measurements.push(saved.measurement);
+            part.push(saved.tick, &saved.mesh)?;
+        }
+        let name = part.object.name.clone();
+        baked.insert(name, part.finish(film.folder, &files)?);
+        cleanup_ckpt_dir(&dir);
     }
     Ok(asked)
 }
