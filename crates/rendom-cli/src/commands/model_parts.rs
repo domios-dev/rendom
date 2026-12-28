@@ -47,7 +47,7 @@ const ERRORS: &[ErrorDoc] = &[
 pub const COMMANDS: &[Command] = &[
     Command {
         path: &["model", "make"],
-        topic: "meshes",
+        topic: "workshop",
         summary: "Build a star-free multi-part GLB from a parts spec.",
         usage: "rendom model make SPEC.parts.json --out OUT.glb [--preview WIRE.png] [--against HEAVY.glb] [--slang OUT.slang] [--uv-size N]",
         args: &[
@@ -112,7 +112,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "part", "add"],
-        topic: "meshes",
+        topic: "workshop",
         summary: "Add or replace a named part in a parts spec.",
         usage: "rendom model part add SPEC.parts.json NAME KIND [--size X,Y,Z] [--radius R] [--height H] [--bevel MM] [--segments N] [--at X,Y,Z] [--lean X,Y] [--taper X,Y] [--bend DEG] [--rotate X,Y,Z] [--mirror X,Y,Z] [--wear MM] [--on TARGET] [--out OUT.glb] [--preview WIRE.png]",
         args: &[
@@ -313,7 +313,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "part", "list"],
-        topic: "meshes",
+        topic: "workshop",
         summary: "List parts in a parts spec.",
         usage: "rendom model part list SPEC.parts.json",
         args: &[Arg {
@@ -336,7 +336,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "part", "remove"],
-        topic: "meshes",
+        topic: "workshop",
         summary: "Remove a named part from a parts spec.",
         usage: "rendom model part remove SPEC.parts.json NAME [--out OUT.glb]",
         args: &[
@@ -377,7 +377,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "fit"],
-        topic: "meshes",
+        topic: "workshop",
         summary: "Bake and fit named Slang part functions into one GLB.",
         usage: "rendom model fit FILE.slang --parts A,B,... --box X0,Y0,Z0,X1,Y1,Z1 [--cell M] [--error MM] --out OUT.glb [--spec OUT.parts.json] [--preview WIRE.png] [--against HEAVY.glb]",
         args: &[
