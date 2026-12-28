@@ -2,10 +2,12 @@
 
 mod atlas;
 mod bevel;
+pub mod body;
 mod check;
 mod deviation;
 mod even;
 mod formula;
+mod from_views;
 mod glb;
 mod light;
 mod maps;
@@ -23,13 +25,26 @@ mod round;
 mod round_preview;
 mod structured;
 mod view;
+mod view_maps;
+mod views_in;
 
 pub use atlas::{Atlas, unwrap};
 pub use bevel::{Bevel, BevelReport, bevel};
+pub use body::{
+    BodyOptions, BodyReport, BodySpec as SkeletonBodySpec, BooleanMode, BuiltBody, CoatPattern,
+    CoatSpec, EyeSpec, JointSpec, MotionKind, MotionSpec, ResolvedBody, Symmetry, VolumeKind,
+    VolumeSpec, WhiskerSpec, build_body, read_body_spec, render_clay_sheet,
+    render_silhouettes_sheet, render_wire_bend_sheet, rig_external_mesh, write_body_spec,
+    write_skinned_glb,
+};
 pub use check::{Check, HardEdges, RazorPlace, check, hard_edges};
 pub use deviation::{ErrorPicture, ErrorRegion, error_picture};
 pub use even::{Even, EvenOptions, Project, even};
 pub use formula::{Formula, FormulaMaps, VectorSampler, formula_maps, project_formula};
+pub use from_views::{
+    BodyJoint, BodySpec, BodyVolume, CleanHeavyReport, FromViewsMethod, FromViewsOptions,
+    FromViewsReport, clean_heavy, fit_skeleton_to_views, from_views_hull, from_views_skeleton,
+};
 pub use glb::write;
 pub use light::{Light, Limit, auto_light, light};
 pub use maps::{Maps, maps};
@@ -52,6 +67,15 @@ pub use round_preview::{
     SHADED_PANEL, Verdict, judge_model,
 };
 pub use view::{Silhouette, compare};
+pub use view_maps::{
+    ViewMapsOptions, ViewMapsReport, extract_hf_detail, project_views_to_maps, raking_light_sheet,
+    render_views,
+};
+pub use views_in::{
+    CalibratedView, Consistency, OutlineAgreement, RgbaImage, VIEWS_IN_SCHEMA, ViewsInManifest,
+    ViewsInOptions, align_view_to_mask, camera_axes, canonical_view_name, mask_iou, read_rgba_png,
+    segment_foreground, signed_distance_2d, views_in,
+};
 
 use rendom_core::{Error, Failure};
 use rendom_mesh::Mesh;
@@ -75,6 +99,24 @@ pub fn read(path: &Path) -> Result<Mesh, Error> {
         return Err(refused(
             "the model has no triangles",
             "supply a GLB with a static triangle surface",
+        ));
+    }
+    Ok(model)
+}
+
+/// Read a static OR skinned single-moment GLB for inspection (`model check`).
+pub fn read_any(path: &Path) -> Result<Mesh, Error> {
+    let model = Mesh::read(path)?;
+    if !model.moments.is_empty() {
+        return Err(refused(
+            "the workshop checks one pose, not multi-moment baked frames",
+            "export one pose or a skeletal GLB",
+        ));
+    }
+    if model.triangles.is_empty() {
+        return Err(refused(
+            "the model has no triangles",
+            "supply a GLB with triangles",
         ));
     }
     Ok(model)

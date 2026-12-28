@@ -1081,63 +1081,56 @@ fn without_the_field(scene: &Scene, time: &FilmTime, folder: &Path) -> Option<Sc
     Some(without)
 }
 
-/// Does this scene use a distance function (either `film.distance` or an unbaked `Build::Field`)?
-pub(crate) fn has_distance_field(scene: &Scene) -> bool {
-    scene.film.distance.is_some()
-        || scene.objects.iter().any(|o| matches!(o.build, Build::Field { .. }))
+/// A diagnostic shared by scene check and rendering.
+pub(crate) fn solid_field_warning(scene: &Scene, scene_path: &Path) -> Option<Error> {
+    let names = scene.objects.iter().chain(scene.model_objects())
+        .filter(|o| matches!(o.build, Build::Field { .. }))
+        .map(|o| o.name.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    if names.is_empty() {
+        return None;
+    }
+    let scene_flag = if scene_path == Path::new("scene.json") {
+        String::new()
+    } else {
+        format!(" --scene {}", crate::commands::words::quoted(&shown(scene_path)))
+    };
+    Some(Error::new(
+        Failure::Refused,
+        "scene.solid_distance",
+        format!("Solid distance forms: {}.", names.into_iter().collect::<Vec<_>>().join(", ")),
+        format!("rendom bake scene{scene_flag}"),
+    ))
 }
 
-/// For `look` and `final`, when a scene has `film.distance` or a field without a baked mesh, returns one line with how
-/// much of the card's time went into trace and shadow ("at most") and the command that bakes it.
+/// One line with the names and the measured upper bound when trace and shadow were timed.
 pub(crate) fn field_note(
-    quality_name: &str,
     scene: &Scene,
     scene_path: &Path,
     trace_shadow_ms: f64,
     total_gpu_ms: f64,
     frame_count: u64,
 ) -> Option<String> {
-    // Only look (NAMES[3]) and final (NAMES[4]); never clay, raw, or draft.
-    if quality_name != Quality::NAMES[3] && quality_name != Quality::NAMES[4] {
-        return None;
-    }
-    if !has_distance_field(scene) || !(total_gpu_ms > 0.0 && trace_shadow_ms > 0.0) {
-        return None;
-    }
-    let share = (trace_shadow_ms / total_gpu_ms).clamp(0.0, 1.0);
-    if share < FIELD_WORTH {
-        return None;
-    }
-    let ms_text = if frame_count > 1 {
-        let frames = frame_count as f64;
-        format!(
-            "{:.0} of {:.0} ms a frame in trace and shadow",
-            trace_shadow_ms / frames,
-            total_gpu_ms / frames
-        )
+    let warning = solid_field_warning(scene, scene_path)?;
+    let timing = if total_gpu_ms > 0.0 && trace_shadow_ms > 0.0 {
+        let share = percent((trace_shadow_ms / total_gpu_ms).clamp(0.0, 1.0));
+        let ms_text = if frame_count > 1 {
+            let frames = frame_count as f64;
+            format!("{:.0} of {:.0} ms a frame in trace and shadow", trace_shadow_ms / frames, total_gpu_ms / frames)
+        } else {
+            format!("{trace_shadow_ms:.0} of {total_gpu_ms:.0} ms in trace and shadow")
+        };
+        format!(" At most {share} of card time ({ms_text}).")
     } else {
-        format!("{trace_shadow_ms:.0} of {total_gpu_ms:.0} ms in trace and shadow")
-    };
-    let target = scene
-        .objects
-        .iter()
-        .find(|o| matches!(o.build, Build::Field { .. }))
-        .map_or("NAME", |o| o.name.as_str());
-    let scene_flag = if scene_path == Path::new("scene.json") {
         String::new()
-    } else {
-        format!(" --scene {}", shown(scene_path))
     };
-    Some(format!(
-        "distance function: at most {} of card time ({ms_text}); bake solid forms to models: rendom bake form {target}{scene_flag}",
-        percent(share)
-    ))
+    Some(format!("{}{timing} {}", warning.message, warning.next))
 }
 
 fn field_words(trial: &Trial) -> String {
     format!(
         "distance function takes at most {:.0} ms ({}) ({:.0} ms with it, {:.0} ms without); \
-         bake solid forms to models (rendom bake form), keep only what is faster or flows",
+         bake solid forms to models (rendom bake scene), keep only what is faster or flows",
         trial.old - trial.new,
         percent(trial.gain()),
         trial.old,
@@ -1341,7 +1334,7 @@ mod tests {
     }
 
     #[test]
-    fn field_note_appears_only_for_look_and_final_with_unbaked_field() {
+    fn field_note_names_forms_even_when_their_time_is_unknown() {
         let with_dist = scene(json!({
             "film": {"distance": "field.slang"},
             "objects": [{"name": "statue", "class": "free", "size": [1, 1, 2], "at": [0, 0, 1], "look": "pane", "build": {"kind": "field"}}]
@@ -1351,30 +1344,17 @@ mod tests {
         }));
         let plain_solid = scene(json!({}));
 
-        // Never in clay, raw, or draft
-        for q in &Quality::NAMES[..3] {
-            assert!(field_note(q, &with_dist, Path::new("scene.json"), 800.0, 1000.0, 1).is_none(), "{q}");
-        }
-        // Never without film.distance or Build::Field
-        for q in &Quality::NAMES[3..] {
-            assert!(field_note(q, &plain_solid, Path::new("scene.json"), 800.0, 1000.0, 1).is_none(), "{q}");
-        }
-        // Never below a tenth of the picture (silent when the function costs next to nothing)
-        assert!(field_note(Quality::NAMES[4], &with_dist, Path::new("scene.json"), 99.0, 1000.0, 1).is_none());
-        assert!(field_note(Quality::NAMES[4], &with_dist, Path::new("scene.json"), 100.0, 1000.0, 1).is_some());
-
-        // Look and final with film.distance
-        let single = field_note(Quality::NAMES[4], &with_dist, Path::new("scene.json"), 780.0, 1000.0, 1).unwrap();
+        assert!(field_note(&plain_solid, Path::new("scene.json"), 800.0, 1000.0, 1).is_none());
+        let untimed = field_note(&with_dist, Path::new("scene.json"), 0.0, 0.0, 0).unwrap();
+        assert_eq!(untimed, "Solid distance forms: statue. rendom bake scene");
+        let single = field_note(&with_dist, Path::new("scene.json"), 780.0, 1000.0, 1).unwrap();
         assert!(!single.contains('\n'));
-        assert!(single.contains("at most 78 %"), "{single}");
+        assert!(single.contains("At most 78 %"), "{single}");
         assert!(single.contains("780 of 1000 ms in trace and shadow"), "{single}");
-        assert!(single.ends_with("rendom bake form statue"), "{single}");
-
-        // Multi-frame list reports per-frame ms and carries explicit --scene
-        let many = field_note(Quality::NAMES[3], &with_named_field, Path::new("shots/a.scene.json"), 1500.0, 2000.0, 3).unwrap();
-        assert!(many.contains("at most 75 %"), "{many}");
+        let many = field_note(&with_named_field, Path::new("shots/a.scene.json"), 1500.0, 2000.0, 3).unwrap();
+        assert!(many.contains("rock"), "{many}");
         assert!(many.contains("500 of 667 ms a frame in trace and shadow"), "{many}");
-        assert!(many.ends_with("rendom bake form rock --scene shots/a.scene.json"), "{many}");
+        assert!(many.ends_with("rendom bake scene --scene shots/a.scene.json"), "{many}");
 
         // `rendom speed` also stays silent about the distance function when it costs under a tenth of the picture
         let small_field = Trial { old: 1000.0, new: 920.0, unrest: 0.01 };

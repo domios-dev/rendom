@@ -840,7 +840,9 @@ void main(uint3 id : SV_DispatchThreadID)
     }
 
     // Active small lamps and glowing panes.
-    if (frame.lamps > 0u && (has_albedo || need_rim_light || FILM_LIGHT))
+    // At some angles a black surface still reflects a lamp with zero base mirror.
+    if (frame.lamps > 0u && (has_albedo || need_rim_light || FILM_LIGHT ||
+        any(mirrored(k.mirror, saturate(dot(k.normal, view)), k.roughness) > 1e-5)))
     {
         uint max_direct = min(frame.lamps, 32u);
         uint best_idx = NONE;

@@ -92,7 +92,12 @@ impl FrameInputs<'_> {
             links,
             shots: _,  // the state they give, below
         } = self.scene;
-        let tables: Vec<_> = self.scene.by_name();
+        let tables: Vec<_> = self
+            .scene
+            .by_name()
+            .into_iter()
+            .filter(|object| !object.hidden)
+            .collect();
         let tables: Vec<_> = tables
             .into_iter()
             .map(|object| (object, object.pieces().or_else(|| object.points())))
@@ -435,6 +440,7 @@ fn thing<'a>(
         look: material,
         seen,
         casts,
+        hidden: _,
         build,
     } = object;
     // Columns the engine does not know: a surface of the film may read them, however still the pieces lie.
