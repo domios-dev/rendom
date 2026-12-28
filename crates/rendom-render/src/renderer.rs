@@ -136,6 +136,12 @@ impl<'a> Renderer<'a> {
         Experience { costs: runner.experience(), _kernels: kernels.to_vec() }
     }
 
+    /// Keeps interactive frame submits short so viewport work can use the card between them.
+    pub fn set_live_pace(&mut self) {
+        let runner = self.learned().0;
+        runner.set_pace(rendom_graph::Pace { target_ms: 4.0, depth: 1, share: 1.0, frames: 1 });
+    }
+
     /// Takes over what the renderer before this one has learned. No picture changes by it, only the time. Whoever holds the
     /// experience until then spares the new renderer the making of all shaders that have stayed the same.
     pub fn know(&mut self, experience: Experience) {
@@ -269,6 +275,21 @@ impl<'a> Renderer<'a> {
             Own::Clay(own) => OwnStarted::Clay(Box::new(own.start(frame)?)),
             Own::Fast(own) => OwnStarted::Fast(Box::new(own.start(frame)?)),
         }))
+    }
+
+    /// Draws a full-quality frame with intermediate GPU pictures, using the same sample sums
+    /// as the normal frame path. The observer returns false to cancel the remaining work.
+    pub fn start_progressive(
+        &mut self,
+        frame: u32,
+        mut observe: impl FnMut(Option<(u32, rendom_gpu::Image)>) -> bool,
+    ) -> Result<Started, Error> {
+        match &mut self.0 {
+            Own::Full(own) => Ok(Started(OwnStarted::Full(Box::new(
+                own.start_progressive(frame, &mut observe)?,
+            )))),
+            _ => self.start(frame),
+        }
     }
 
     /// Waits for a frame rendered with [`PictureOut::GpuImage`]; zero GPU->CPU pixel readback.

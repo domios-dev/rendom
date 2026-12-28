@@ -133,7 +133,10 @@ pub(crate) type Stamp = Option<(SystemTime, u64)>;
 
 /// The files that a film is made of, by their folders: a folder is listed once, and that is many times quicker than to
 /// ask for each file. Names are kept in small letters, for Windows takes both spellings for one file.
-pub(crate) struct Files(HashMap<PathBuf, HashMap<OsString, (PathBuf, Stamp)>>);
+pub(crate) struct Files {
+    folders: HashMap<PathBuf, HashMap<OsString, (PathBuf, Stamp)>>,
+    shading: BTreeSet<PathBuf>,
+}
 
 /// Time and size of what lies in a folder.
 fn list(folder: &Path) -> impl Iterator<Item = (OsString, Stamp)> {
@@ -194,16 +197,34 @@ impl Files {
                 }
             }
         }
-        Self(folders)
+        Self { folders, shading }
+    }
+
+    /// Adds include paths reported by the renderer without consuming changes to
+    /// paths the existing snapshot has already observed.
+    pub(crate) fn follow_shaders(&mut self, shaders: &[PathBuf]) {
+        let added = Self::from_paths(&[], None, shaders);
+        self.shading.extend(added.shading);
+        for (folder, paths) in added.folders {
+            let existing = self.folders.entry(folder).or_default();
+            for (name, value) in paths {
+                existing.entry(name).or_insert(value);
+            }
+        }
     }
 
     /// Those that have changed since, as they are now.
     pub(crate) fn changed(&self) -> Vec<(PathBuf, Stamp)> {
         let mut changed = Vec::new();
-        for (folder, own) in &self.0 {
+        for (folder, own) in &self.folders {
             let mut there = 0;
             for (name, stamp) in list(folder) {
-                let Some((path, old)) = own.get(&name.to_ascii_lowercase()) else { continue };
+                let Some((path, old)) = own.get(&name.to_ascii_lowercase()) else {
+                    if self.shading.contains(folder) && is_slang(&name) {
+                        changed.push((folder.join(name), stamp));
+                    }
+                    continue;
+                };
                 there += usize::from(old.is_some());
                 if *old != stamp {
                     changed.push((path.clone(), stamp));

@@ -1,45 +1,80 @@
-//! `rendom play`: live window playback of one shot in film time, with no files written.
-//!
-//! Opens the GPU and compiles shaders once, plays at the film's frame rate (e.g. 24 fps),
-//! drops frames whenever drawing is slower than film time and reports how many were dropped,
-//! supports Space (pause/play), Left/Right (frame step), S/1-9 (jump to strike), and reloads
-//! automatically when the scene, clock, tables, models or shaders are saved.
+//! `rendom play`: scrub and play a live scene in film time.
 
-use crate::commands::draw::resolve_quality;
-use crate::commands::watch::{Files, PAUSE, SETTLE};
+mod camera;
+mod control;
+mod icons;
+mod panels;
+mod player;
+mod present;
+mod range;
+mod style;
+mod timeline;
+mod window;
+
+use crate::commands::draw::{resolve_frame, resolve_quality};
 use crate::commands::{LoadedTime, load_time, log, shown, total_frames, usage_error};
 use crate::load::{self, Loaded};
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
-use minifb::{Key, KeyRepeat, ScaleMode, Window, WindowOptions};
 use rendom_core::{Envelope, Error, Failure, FilmTime};
-use rendom_gpu::{Device, DeviceOptions, Swapchain};
-use rendom_render::{Experience, Film, PictureOut, Quality, Renderer};
+use rendom_render::Quality;
 use rendom_scene::Scene;
-use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Default samples per pixel for interactive window playback.
 const DEFAULT_SAMPLES: u32 = 2;
 /// How often to check files for saves during playback or pause.
-const SAVE_POLL: Duration = Duration::from_millis(50);
+const SAVE_POLL: Duration = Duration::from_millis(35);
 /// Short sleep granularity while waiting for the next frame's presentation deadline or input.
+const FAST_NEEDS_MODELS: &str = "Fast needs models: this scene has fluid shapes";
 const WAIT_STEP: Duration = Duration::from_millis(2);
 
 pub const COMMANDS: &[Command] = &[Command {
     path: &["play"],
-    topic: "looking",
-    summary: "Play a shot in film time.",
-    usage: "rendom play [--shot NAME] [--scene FILE] [--time FILE] [--quality NAME] [--samples N] [--seconds S] [--once] [--uncapped] [--json]",
+    topic: "play",
+    summary: "Play and scrub a scene in film time.",
+    usage: "rendom play [--shot NAME] [--at MOMENT] [--paused] [--port PORT] [--tell JSON] [--scene FILE] [--time FILE] [--quality NAME] [--samples N] [--seconds S] [--once] [--uncapped] [--json]\nrendom play state|show|picture [--port PORT]",
     args: &[
         Arg {
             name: "--shot",
             value: "NAME",
             required: false,
             unit: "shot name",
-            default: "first shot of the scene",
-            about: "Shot to play; must match a shot in scene.json.",
+            default: "all shots of the scene",
+            about: "Limit playback to this shot.",
+        },
+        Arg {
+            name: "--at",
+            value: "MOMENT",
+            required: false,
+            unit: "film seconds or frame",
+            default: "start of the range",
+            about: "Start at an absolute film moment, for example 12.5s or 300f.",
+        },
+        Arg {
+            name: "--paused",
+            value: "",
+            required: false,
+            unit: "switch",
+            default: "playing",
+            about: "Open the window paused.",
+        },
+        Arg {
+            name: "--port",
+            value: "PORT",
+            required: false,
+            unit: "loopback TCP port",
+            default: "47841",
+            about: "Control port for this window. Use a different port for another window.",
+        },
+        Arg {
+            name: "--tell",
+            value: "JSON",
+            required: false,
+            unit: "one JSON object",
+            default: "open a window",
+            about: "Send the actions of play show as JSON to the running window. Send {} to ask where it is.",
         },
         Arg {
             name: "--scene",
@@ -62,7 +97,7 @@ pub const COMMANDS: &[Command] = &[Command {
             value: "NAME",
             required: false,
             unit: "quality preset name",
-            default: Quality::DEFAULT,
+            default: Quality::FAST,
             about: "Render quality preset (determines resolution and way; --samples overrides samples per pixel).",
         },
         Arg {
@@ -113,9 +148,14 @@ pub const COMMANDS: &[Command] = &[Command {
     },
     errors: &[
         ErrorDoc {
+            code: "play.control",
+            failure: Failure::NotFound,
+            when: "There is no control window on the requested port, or the port is occupied.",
+        },
+        ErrorDoc {
             code: "cli.usage",
             failure: Failure::Usage,
-            when: "Unknown or duplicate flag, or invalid --samples / --seconds value.",
+            when: "Unknown or duplicate flag, or invalid argument or control request.",
         },
         ErrorDoc {
             code: "cli.no_file",
@@ -148,7 +188,7 @@ pub const COMMANDS: &[Command] = &[Command {
             when: "The playback window could not be opened.",
         },
     ],
-    next: "Edit and save the scene while playing, or render final frames with rendom render final.",
+    next: "Space plays or pauses; arrows stop and step; C switches camera; F focuses; F11 fills the screen. Esc backs out; close with the window cross or Alt+F4. Use rendom play state, show or picture, and rendom guide play for examples.",
     needs_gpu: true,
     run: Action::Json(run),
 }];
@@ -214,10 +254,16 @@ struct Asked {
     scene: PathBuf,
     time: Option<PathBuf>,
     quality: String,
+    quality_explicit: bool,
     samples: u32,
+    samples_explicit: bool,
     seconds: Option<f64>,
     once: bool,
     uncapped: bool,
+    at: Option<String>,
+    paused: bool,
+    port: u16,
+    tell: Option<String>,
 }
 
 impl Asked {
@@ -231,11 +277,19 @@ impl Asked {
         let mut seconds_str: Option<String> = None;
         let mut once = false;
         let mut uncapped = false;
+        let mut at = None;
+        let mut paused = false;
+        let mut port = None;
+        let mut tell = None;
 
         let mut iter = words.iter();
         while let Some(word) = iter.next() {
             match word.as_str() {
                 "--json" => continue,
+                "--paused" if !paused => {
+                    paused = true;
+                    continue;
+                }
                 "--once" => {
                     once = true;
                     continue;
@@ -247,6 +301,9 @@ impl Asked {
                 _ => {}
             }
             let slot = match word.as_str() {
+                "--at" => &mut at,
+                "--port" => &mut port,
+                "--tell" => &mut tell,
                 "--shot" => &mut shot,
                 "--scene" => &mut scene,
                 "--time" => &mut time,
@@ -264,15 +321,14 @@ impl Asked {
             }
         }
 
-        let samples = match samples_str {
+        let samples = match samples_str.as_deref() {
             None => DEFAULT_SAMPLES,
-            Some(raw) => raw
-                .parse::<u32>()
-                .ok()
-                .filter(|&n| n >= 1)
-                .ok_or_else(|| {
-                    usage_error(format!("--samples \"{raw}\" must be an integer >= 1"), usage)
-                })?,
+            Some(raw) => raw.parse::<u32>().ok().filter(|&n| n >= 1).ok_or_else(|| {
+                usage_error(
+                    format!("--samples \"{raw}\" must be an integer >= 1"),
+                    usage,
+                )
+            })?,
         };
 
         let seconds = match seconds_str {
@@ -287,15 +343,43 @@ impl Asked {
             ),
         };
 
+        let port_number = match port.as_deref() {
+            None => control::DEFAULT_PORT,
+            Some(raw) => raw
+                .parse::<u16>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| usage_error("--port needs a number from 1 to 65535", usage))?,
+        };
+        if tell.is_some()
+            && (shot.is_some()
+                || scene.is_some()
+                || time.is_some()
+                || quality.is_some()
+                || samples_str.is_some()
+                || seconds.is_some()
+                || once
+                || uncapped
+                || paused
+                || at.is_some())
+        {
+            return Err(usage_error("--tell takes only --port and --json", usage));
+        }
         Ok(Self {
             shot,
             scene: PathBuf::from(scene.unwrap_or_else(|| "scene.json".to_owned())),
             time: time.map(PathBuf::from),
-            quality: quality.unwrap_or_else(|| Quality::DEFAULT.to_owned()),
+            quality_explicit: quality.is_some(),
+            quality: quality.unwrap_or_else(|| Quality::FAST.to_owned()),
             samples,
+            samples_explicit: samples_str.is_some(),
             seconds,
             once,
             uncapped,
+            at,
+            paused,
+            port: port_number,
+            tell,
         })
     }
 }
@@ -308,18 +392,19 @@ struct ShotSpan {
     end_frame: u32,
     fps: f64,
     strikes: Vec<(String, u32)>,
+    cuts: Vec<Cut>,
+}
+
+#[derive(Clone, Debug)]
+struct Cut {
+    name: String,
+    first: u32,
+    end: u32,
 }
 
 impl ShotSpan {
     fn len(&self) -> u32 {
         self.end_frame - self.start_frame
-    }
-
-    fn strike_at(&self, frame: u32) -> Option<&str> {
-        self.strikes
-            .iter()
-            .find(|(_, f)| *f == frame)
-            .map(|(name, _)| name.as_str())
     }
 
     fn next_strike(&self, current_frame: u32) -> Option<(String, u32)> {
@@ -346,75 +431,105 @@ impl ShotSpan {
     }
 }
 
-/// Resolves `--shot` (or the first shot) to its frame range and ordered strikes.
+/// Resolves the selected cut, or spans all cuts in film order.
 fn resolve_shot(scene: &Scene, time: &FilmTime, wanted: Option<&str>) -> Result<ShotSpan, Error> {
-    if scene.shots.is_empty() {
+    let labels: Vec<_> = scene.shots.iter().map(|shot| shot.name.as_str()).collect();
+    if labels.is_empty() || wanted.is_some_and(|name| !labels.contains(&name)) {
         return Err(Error::new(
             Failure::NotFound,
             "scene.unknown_shot",
-            "scene has no shots",
-            "add a shot to scene.json before playing",
+            format!(
+                "no shot \"{}\"; known: {}",
+                wanted.unwrap_or_default(),
+                labels.join(", ")
+            ),
+            "pass one of the shot names with --shot NAME",
         ));
     }
-    let shot = match wanted {
-        Some(name) => scene
-            .shots
-            .iter()
-            .find(|s| s.name.as_str() == name)
-            .ok_or_else(|| {
-                let known: Vec<&str> = scene.shots.iter().map(|s| s.name.as_str()).collect();
-                Error::new(
-                    Failure::NotFound,
-                    "scene.unknown_shot",
-                    format!("no shot \"{name}\"; known: {}", known.join(", ")),
-                    "pass one of the shot names with --shot NAME",
-                )
-            })?,
-        None => &scene.shots[0],
-    };
-    let total = total_frames(time)?;
-    let from_tick = shot.from.resolve(&time.strikes)?;
-    let to_tick = shot.to.resolve(&time.strikes)?.min(time.end);
-    let start_raw = time.rate.tick_to_frame(from_tick).max(0);
-    let end_raw = time.rate.tick_to_frame(to_tick).min(i64::from(total));
-    if start_raw >= end_raw {
+    let total = i64::from(total_frames(time)?);
+    let at_or_after = |tick| time.rate.tick_to_frame(tick).clamp(0, total) as u32;
+    let mut cuts = Vec::new();
+    for shot in &scene.shots {
+        if wanted.is_some_and(|name| name != shot.name.as_str()) {
+            continue;
+        }
+        let first = at_or_after(shot.from.resolve(&time.strikes)?);
+        let end = at_or_after(shot.to.resolve(&time.strikes)?.min(time.end));
+        if first < end {
+            cuts.push(Cut {
+                name: shot.name.to_string(),
+                first,
+                end,
+            });
+        }
+    }
+    let (Some(first), Some(last)) = (cuts.first(), cuts.last()) else {
         return Err(Error::new(
             Failure::Refused,
             "clock.empty",
-            format!(
-                "shot \"{}\" resolves to an empty frame range ({start_raw}..{end_raw})",
-                shot.name
-            ),
+            "no playable frames",
             "check shot from/to and film end time",
         ));
-    }
-    let start_frame = start_raw as u32;
-    let end_frame = end_raw as u32;
+    };
+    let start_frame = first.first;
+    let end_frame = last.end;
+    let name = if cuts.len() == 1 {
+        first.name.clone()
+    } else {
+        scene.name.to_string()
+    };
     let (num, den) = time.rate.parts();
-    let fps = f64::from(num) / f64::from(den);
-
-    let mut strikes: Vec<(String, u32)> = time
+    let mut strikes: Vec<_> = time
         .strikes
         .0
         .iter()
         .filter_map(|(name, tick)| {
-            let f = time.rate.tick_to_frame(*tick);
-            if f >= i64::from(start_frame) && f < i64::from(end_frame) {
-                Some((name.to_string(), f as u32))
-            } else {
-                None
-            }
+            let frame = u32::try_from(time.rate.tick_to_frame(*tick)).ok()?;
+            (start_frame..end_frame)
+                .contains(&frame)
+                .then(|| (name.to_string(), frame))
         })
         .collect();
     strikes.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-
     Ok(ShotSpan {
-        name: shot.name.to_string(),
+        name,
         start_frame,
         end_frame,
-        fps,
+        fps: f64::from(num) / f64::from(den),
         strikes,
+        cuts,
     })
+}
+
+impl ShotSpan {
+    fn cut_at(&self, frame: u32) -> Option<&Cut> {
+        self.cuts
+            .iter()
+            .find(|cut| (cut.first..cut.end).contains(&frame))
+    }
+
+    fn playable(&self, frame: u32, forward: bool) -> u32 {
+        if self.cut_at(frame).is_some() {
+            return frame;
+        }
+        let next = self
+            .cuts
+            .iter()
+            .find(|cut| cut.first > frame)
+            .map(|cut| cut.first);
+        let prev = self
+            .cuts
+            .iter()
+            .rev()
+            .find(|cut| cut.end <= frame)
+            .map(|cut| cut.end - 1);
+        let (first, second) = if forward { (next, prev) } else { (prev, next) };
+        first.or(second).unwrap_or(frame)
+    }
+}
+
+fn resolve_moment(at: &str, time: &FilmTime) -> Result<u32, Error> {
+    resolve_frame(at.strip_suffix('s').unwrap_or(at), time)
 }
 
 /// Pure film-time playback clock with strict real-time pacing and explicit frame-drop accounting.
@@ -429,6 +544,8 @@ pub(crate) struct PlayClock {
     looping: bool,
     limit: Option<Duration>,
     paused: bool,
+    in_point: Option<u32>,
+    out_point: Option<u32>,
     play_start: Instant,
     anchor_wall: Instant,
     anchor_slot: u64,
@@ -470,6 +587,8 @@ impl PlayClock {
             looping,
             limit,
             paused: false,
+            in_point: None,
+            out_point: None,
             play_start: now,
             anchor_wall: now,
             anchor_slot: 0,
@@ -484,16 +603,64 @@ impl PlayClock {
         self.start_frame = start_frame;
         self.shot_len = shot_len.max(1);
         self.fps = fps;
-        let offset = self
-            .current_frame
-            .saturating_sub(self.start_frame)
-            .min(self.shot_len - 1);
-        self.current_frame = self.start_frame + offset;
-        if !self.paused {
-            self.anchor_wall = now;
-            self.anchor_slot = u64::from(offset);
-            self.last_shown_slot = Some(self.anchor_slot);
+        let range = self.full_range();
+        let clamp = |frame: u32| frame.clamp(range.0, range.1);
+        self.in_point = self.in_point.map(clamp);
+        self.out_point = self.out_point.map(clamp);
+        self.current_frame = clamp(self.current_frame);
+        self.reanchor(now);
+    }
+
+    fn full_range(&self) -> (u32, u32) {
+        (self.start_frame, self.start_frame + self.shot_len - 1)
+    }
+
+    fn range(&self) -> (u32, u32) {
+        let (first, last) = self.full_range();
+        (
+            self.in_point.unwrap_or(first),
+            self.out_point.unwrap_or(last),
+        )
+    }
+
+    fn has_loop(&self) -> bool {
+        self.in_point.is_some() || self.out_point.is_some()
+    }
+
+    fn reanchor(&mut self, now: Instant) {
+        let (first, last) = self.range();
+        let frame = self.current_frame;
+        self.anchor_wall = now;
+        self.anchor_slot = u64::from(if (first..=last).contains(&frame) {
+            frame - first
+        } else {
+            0
+        });
+        self.last_shown_slot = (first..=last).contains(&frame).then_some(self.anchor_slot);
+    }
+
+    fn set_paused(&mut self, paused: bool, now: Instant) {
+        if self.paused != paused {
+            self.paused = paused;
+            self.reanchor(now);
         }
+    }
+
+    fn set_loop(&mut self, first: Option<u32>, last: Option<u32>, now: Instant) {
+        let range = self.full_range();
+        let clamp = |frame: u32| frame.clamp(range.0, range.1);
+        self.in_point = first.map(clamp);
+        self.out_point = last.map(clamp);
+        self.reanchor(now);
+    }
+
+    fn playback_len(&self) -> u64 {
+        let (first, last) = self.range();
+        u64::from(last - first) + 1
+    }
+
+    fn frame_for_slot(&self, slot: u64) -> u32 {
+        self.range().0 + (slot % self.playback_len()) as u32
     }
 
     /// Wall-clock time when `slot` begins displaying.
@@ -504,17 +671,16 @@ impl PlayClock {
 
     /// Film slot that should be on screen at `now`.
     pub(crate) fn slot_at(&self, now: Instant) -> u64 {
-        let elapsed = now.saturating_duration_since(self.anchor_wall).as_secs_f64();
+        let elapsed = now
+            .saturating_duration_since(self.anchor_wall)
+            .as_secs_f64();
         self.anchor_slot + (elapsed * self.fps).floor() as u64
     }
 
     /// Records the initial warm frame (slot 0) right when it appears on screen, anchoring film time.
     pub(crate) fn mark_first_shown(&mut self, now: Instant) {
         self.play_start = now;
-        self.anchor_wall = now;
-        self.anchor_slot = 0;
-        self.last_shown_slot = Some(0);
-        self.current_frame = self.start_frame;
+        self.reanchor(now);
         self.shown = 1;
         self.dropped = 0;
     }
@@ -546,8 +712,8 @@ impl PlayClock {
             None => 0,
             Some(prev) => now_slot.max(prev + 1),
         };
-        if !self.looping && target_slot >= u64::from(self.shot_len) {
-            let shot_end_wall = self.wall_of_slot(u64::from(self.shot_len));
+        if !self.looping && target_slot >= self.playback_len() {
+            let shot_end_wall = self.wall_of_slot(self.playback_len());
             if now < shot_end_wall {
                 return NextAction::FinishAt(shot_end_wall);
             }
@@ -565,7 +731,7 @@ impl PlayClock {
             Some(prev) if target_slot > prev + 1 => target_slot - prev - 1,
             _ => 0,
         };
-        let frame = self.start_frame + (target_slot % u64::from(self.shot_len)) as u32;
+        let frame = self.frame_for_slot(target_slot);
         NextAction::Draw {
             slot: target_slot,
             frame,
@@ -581,7 +747,7 @@ impl PlayClock {
         };
         let mut end_slot = self.slot_at(end_wall);
         if !self.looping {
-            end_slot = end_slot.min(u64::from(self.shot_len));
+            end_slot = end_slot.min(self.playback_len());
         }
         if end_slot > prev + 1 {
             self.dropped += end_slot - prev - 1;
@@ -590,23 +756,16 @@ impl PlayClock {
     }
 
     pub(crate) fn toggle_pause(&mut self, now: Instant) -> bool {
-        self.paused = !self.paused;
-        if !self.paused {
-            let offset = self.current_frame.saturating_sub(self.start_frame);
-            self.anchor_wall = now;
-            self.anchor_slot = u64::from(offset);
-            self.last_shown_slot = Some(self.anchor_slot);
-        }
+        self.set_paused(!self.paused, now);
         self.paused
     }
 
-    pub(crate) fn step(&mut self, delta: i32) -> u32 {
-        self.paused = true;
-        let offset = self.current_frame.saturating_sub(self.start_frame) as i64;
-        let len = i64::from(self.shot_len);
-        let next = (offset + i64::from(delta)).rem_euclid(len) as u32;
-        self.current_frame = self.start_frame + next;
-        self.current_frame
+    fn step_from(&mut self, displayed_frame: u32, delta: i32, now: Instant) -> u32 {
+        self.set_paused(true, now);
+        let (first, last) = self.full_range();
+        displayed_frame
+            .saturating_add_signed(delta)
+            .clamp(first, last)
     }
 
     pub(crate) fn seek(&mut self, frame: u32, now: Instant) -> u32 {
@@ -614,12 +773,7 @@ impl PlayClock {
             .max(self.start_frame)
             .min(self.start_frame + self.shot_len - 1);
         self.current_frame = clamped;
-        if !self.paused {
-            let offset = clamped - self.start_frame;
-            self.anchor_wall = now;
-            self.anchor_slot = u64::from(offset);
-            self.last_shown_slot = Some(self.anchor_slot);
-        }
+        self.reanchor(now);
         clamped
     }
 
@@ -644,764 +798,111 @@ impl PlayClock {
     }
 }
 
-/// Chooses an initial window size that preserves aspect ratio and fits comfortably on screen.
+/// Fits the film and the transport row inside the initial window.
 fn initial_window_size([w, h]: [u32; 2]) -> (usize, usize) {
-    let max_h = 960u32;
-    let max_w = 1280u32;
-    if h <= max_h && w <= max_w {
-        return (w as usize, h as usize);
-    }
-    let scale = (max_h as f64 / h as f64).min(max_w as f64 / w as f64);
+    let (screen_w, screen_h, dpi) = window::screen();
+    let row = (timeline::ROW_HEIGHT * dpi).round() as usize;
+    let limit_w = (screen_w * 7 / 10).min(1280);
+    let limit_h = (screen_h * 7 / 10).saturating_sub(row).max(1);
+    let scale = (limit_h as f64 / f64::from(h)).min(limit_w as f64 / f64::from(w));
     (
-        ((w as f64 * scale).round() as usize).max(1),
-        ((h as f64 * scale).round() as usize).max(1),
+        ((f64::from(w) * scale).round() as usize).max(1),
+        ((f64::from(h) * scale).round() as usize).max(1) + row,
     )
 }
 
-fn format_title(
-    span: &ShotSpan,
-    frame: u32,
+#[derive(Clone)]
+struct Selection {
+    quality: String,
+    size: Option<[u32; 2]>,
     paused: bool,
-    dropped: u64,
-    error: Option<&str>,
-) -> String {
-    let secs = f64::from(frame) / span.fps;
-    let strike = span
-        .strike_at(frame)
-        .map(|s| format!(" [{s}]"))
-        .unwrap_or_default();
-    let state = if let Some(err) = error {
-        format!("ERROR: {err}")
-    } else if paused {
-        "PAUSED".to_owned()
-    } else if dropped > 0 {
-        format!("SLOW: dropped {dropped}")
-    } else {
-        format!("{:.1} fps", span.fps)
-    };
-    format!("RENDOM play - {} | f{frame:05} ({secs:.2}s){strike} | {state}", span.name)
+    view: rendom_render::View,
 }
 
-/// What a live session holds across reloads on the same GPU device.
 struct LiveScene {
     loaded: Loaded,
     time: LoadedTime,
     span: ShotSpan,
-    shaders: Vec<PathBuf>,
+    quality: Quality,
+    quality_name: String,
+    has_distance: bool,
 }
 
-fn load_live(asked: &Asked, base_quality: &Quality) -> Result<(LiveScene, Quality), Error> {
+fn load_live(asked: &Asked, selection: &Selection) -> Result<LiveScene, Error> {
     let usage = COMMANDS[0].usage;
     let read_time = || load_time(Some(&asked.scene), asked.time.as_deref(), usage);
-    let loaded = load::scene(&asked.scene, || Ok(read_time()?.time.strikes))?;
-    let time = read_time()?;
-    let quality = base_quality.clone().for_frame(loaded.scene.frame);
-    if let Some(err) = Error::all(loaded.scene.check_time(&time.time)) {
-        return Err(err);
+    let mut time = None;
+    let loaded = load::scene(&asked.scene, || {
+        let loaded = read_time()?;
+        let strikes = loaded.time.strikes.clone();
+        time = Some(loaded);
+        Ok(strikes)
+    })?;
+    let time = time.map_or_else(read_time, Ok)?;
+    let scene = &loaded.scene;
+    let has_distance =
+        scene.film.distance.is_some() && scene.objects.iter().any(|object| object.is_film_field());
+    let playing_final = selection.quality == Quality::FILM && !selection.paused;
+    let requested = if playing_final {
+        Quality::FAST
+    } else {
+        &selection.quality
+    };
+    let fallback = matches!(requested, Quality::FAST | Quality::FAST_HALF) && has_distance;
+    let quality_name = if fallback {
+        Quality::DEFAULT
+    } else {
+        requested
+    };
+    let samples = if asked.samples_explicit {
+        Some(asked.samples)
+    } else if fallback {
+        Some(1)
+    } else if quality_name == Quality::FILM {
+        None
+    } else {
+        Some(asked.samples)
+    };
+    let mut quality = resolve_quality(Some(quality_name), samples)?.for_frame(scene.frame);
+    if let Some(size) = selection
+        .size
+        .filter(|&size| timeline::same_shape(size, scene.frame))
+    {
+        quality.size = size;
     }
-    if let Some(err) = Error::all(quality.check(&loaded.scene)) {
+    if let Some(err) = Error::all(loaded.scene.check_time(&time.time))
+        .or_else(|| Error::all(quality.check(&loaded.scene)))
+    {
         return Err(err);
     }
     let span = resolve_shot(&loaded.scene, &time.time, asked.shot.as_deref())?;
-    Ok((
-        LiveScene {
-            loaded,
-            time,
-            span,
-            shaders: Vec::new(),
-        },
-        quality,
-    ))
-}
-
-fn open_renderer<'a>(
-    gpu: &Device,
-    scene: &'a Scene,
-    time: &'a FilmTime,
-    folder: &'a Path,
-    quality: &'a Quality,
-    experience: Option<Experience>,
-) -> Result<(Renderer<'a>, Vec<PathBuf>), Error> {
-    let film = Film {
-        scene,
+    Ok(LiveScene {
+        loaded,
         time,
-        folder,
-    };
-    let mut renderer = Renderer::new(gpu, film, quality)?;
-    if let Some(exp) = experience {
-        renderer.know(exp);
-    }
-    renderer.set_picture_out(PictureOut::GpuImage)?;
-    let own = renderer
-        .shaders()
-        .iter()
-        .filter_map(|(path, _)| path.strip_prefix("film/"))
-        .map(|path| folder.join(path))
-        .collect();
-    Ok((renderer, own))
-}
-
-#[derive(Debug, Default)]
-struct InputEvents {
-    quit: bool,
-    toggle_pause: bool,
-    step: i32,
-    next_strike: bool,
-    prev_strike: bool,
-    strike_index: Option<usize>,
-    home: bool,
-}
-
-fn poll_input(window: &Window) -> InputEvents {
-    let mut ev = InputEvents::default();
-    if !window.is_open() || window.is_key_pressed(Key::Escape, KeyRepeat::No) || play_stop_requested() {
-        ev.quit = true;
-        return ev;
-    }
-    if window.is_key_pressed(Key::Space, KeyRepeat::No) {
-        ev.toggle_pause = true;
-    }
-    if window.is_key_pressed(Key::Left, KeyRepeat::Yes) {
-        ev.step -= 1;
-    }
-    if window.is_key_pressed(Key::Right, KeyRepeat::Yes) {
-        ev.step += 1;
-    }
-    if window.is_key_pressed(Key::PageDown, KeyRepeat::No)
-        || window.is_key_pressed(Key::Tab, KeyRepeat::No)
-    {
-        ev.next_strike = true;
-    }
-    if window.is_key_pressed(Key::PageUp, KeyRepeat::No)
-        || window.is_key_pressed(Key::P, KeyRepeat::No)
-    {
-        ev.prev_strike = true;
-    }
-    if window.is_key_pressed(Key::S, KeyRepeat::No) {
-        if window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift) {
-            ev.prev_strike = true;
-        } else {
-            ev.next_strike = true;
-        }
-    }
-    if window.is_key_pressed(Key::Home, KeyRepeat::No)
-        || window.is_key_pressed(Key::R, KeyRepeat::No)
-    {
-        ev.home = true;
-    }
-    let digits = [
-        Key::Key1,
-        Key::Key2,
-        Key::Key3,
-        Key::Key4,
-        Key::Key5,
-        Key::Key6,
-        Key::Key7,
-        Key::Key8,
-        Key::Key9,
-    ];
-    for (idx, key) in digits.into_iter().enumerate() {
-        if window.is_key_pressed(key, KeyRepeat::No) {
-            ev.strike_index = Some(idx);
-            break;
-        }
-    }
-    ev
-}
-
-fn apply_input(
-    ev: &InputEvents,
-    clock: &mut PlayClock,
-    span: &ShotSpan,
-    now: Instant,
-) -> Option<u32> {
-    if ev.toggle_pause {
-        let paused = clock.toggle_pause(now);
-        log(
-            "play",
-            format!(
-                "{} at frame {}",
-                if paused { "paused" } else { "resumed" },
-                clock.current_frame()
-            ),
-        );
-        return Some(clock.current_frame());
-    }
-    if ev.step != 0 {
-        let f = clock.step(ev.step);
-        return Some(f);
-    }
-    if ev.home {
-        return Some(clock.seek(span.start_frame, now));
-    }
-    if let Some(idx) = ev.strike_index
-        && let Some((name, f)) = span.strikes.get(idx)
-    {
-        log("play", format!("jump to strike \"{name}\" (frame {f})"));
-        return Some(clock.seek(*f, now));
-    }
-    if ev.next_strike
-        && let Some((name, f)) = span.next_strike(clock.current_frame())
-    {
-        log("play", format!("jump to strike \"{name}\" (frame {f})"));
-        return Some(clock.seek(f, now));
-    }
-    if ev.prev_strike
-        && let Some((name, f)) = span.prev_strike(clock.current_frame())
-    {
-        log("play", format!("jump to strike \"{name}\" (frame {f})"));
-        return Some(clock.seek(f, now));
-    }
-    None
+        span,
+        quality,
+        quality_name: quality_name.to_owned(),
+        has_distance,
+    })
 }
 
 fn run(words: &[String]) -> Envelope {
     Envelope {
         command: "play".into(),
-        result: Asked::read(words).and_then(execute),
-    }
-}
-
-fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
-    let _stop = PlayStopGuard::install();
-    rendom_scene::keep_tables();
-
-    let base_quality = resolve_quality(Some(&asked.quality), Some(asked.samples))?;
-    let (mut live, quality) = load_live(&asked, &base_quality)?;
-    let gpu = Device::new(DeviceOptions {
-        present: true,
-        ..Default::default()
-    })
-    .map_err(rendom_render::error::of_card)?;
-    let card_info = gpu.info().clone();
-    log("gpu", format!("{}, driver {}", card_info.name, card_info.driver));
-
-    let [buf_w, buf_h] = quality.size;
-    let (win_w, win_h) = initial_window_size(quality.size);
-    let mut window = Window::new(
-        &format_title(&live.span, live.span.start_frame, false, 0, None),
-        win_w,
-        win_h,
-        WindowOptions {
-            resize: true,
-            scale_mode: ScaleMode::AspectRatioStretch,
-            ..WindowOptions::default()
-        },
-    )
-    .map_err(|err| {
-        Error::new(
-            Failure::Engine,
-            "play.window",
-            format!("could not open playback window: {err}"),
-            "run in an interactive desktop session",
-        )
-    })?;
-    window.set_target_fps(0);
-    let (actual_w, actual_h) = window.get_size();
-    let mut swapchain = gpu
-        .swapchain(&window, actual_w as u32, actual_h as u32, asked.uncapped)
-        .map_err(rendom_render::error::of_card)?;
-    let present_mode_name = swapchain.present_mode_name();
-
-    let folder = asked
-        .scene
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-        .to_path_buf();
-
-    let mut experience: Option<Experience> = None;
-    let mut last_image: Option<rendom_gpu::Image> = None;
-    let mut last_win_size = (actual_w, actual_h);
-    let mut reloads: u64 = 0;
-    let mut reload_errors: u64 = 0;
-    let mut last_error: Option<String> = None;
-    let mut total_draw_ms: f64 = 0.0;
-    let mut total_gpu_ms: f64 = 0.0;
-    let mut total_present_ms: f64 = 0.0;
-    let mut present_count: u64 = 0;
-    let mut first_frame_ms: f64 = 0.0;
-    let mut last_drop_log = Instant::now();
-    let mut last_drop_logged: u64 = 0;
-    let mut last_title_update = Instant::now();
-    let mut uncapped_slot: u64 = 0;
-
-    let mut clock = PlayClock::new(
-        live.span.start_frame,
-        live.span.len(),
-        live.span.fps,
-        !asked.once,
-        asked.seconds.map(Duration::from_secs_f64),
-        Instant::now(),
-    );
-    let mut initialized = false;
-
-    log(
-        "play",
-        format!(
-            "shot \"{}\" (frames {}..{}, {:.2} fps, {}x{}, {} samples, swapchain {}{}) | Space pause, Left/Right step, S/1-9 strike, Esc quit",
-            live.span.name,
-            live.span.start_frame,
-            live.span.end_frame,
-            live.span.fps,
-            buf_w,
-            buf_h,
-            quality.samples,
-            present_mode_name,
-            if asked.uncapped { ", uncapped" } else { "" },
-        ),
-    );
-    if !live.span.strikes.is_empty() {
-        let names: Vec<String> = live
-            .span
-            .strikes
-            .iter()
-            .enumerate()
-            .map(|(i, (n, f))| format!("{}:{n}({f}f)", i + 1))
-            .collect();
-        log("play", format!("strikes: {}", names.join(", ")));
-    }
-
-    'session: loop {
-        let (mut renderer, own_shaders) = open_renderer(
-            &gpu,
-            &live.loaded.scene,
-            &live.time.time,
-            &folder,
-            &quality,
-            experience.take(),
-        )?;
-        live.shaders = own_shaders;
-        let mut files = Files::for_film(&asked.scene, asked.time.as_deref(), &live.shaders);
-        let mut last_poll = Instant::now();
-
-        let present_gpu = |swapchain: &mut Swapchain,
-                           window: &mut Window,
-                           image: &rendom_gpu::Image,
-                           title: Option<&str>,
-                           last_win_size: &mut (usize, usize)|
-         -> Result<f64, Error> {
-            if let Some(t) = title {
-                window.set_title(t);
-            }
-            let (w, h) = window.get_size();
-            *last_win_size = (w, h);
-            let tp = Instant::now();
-            swapchain
-                .present(image, (w as u32, h as u32))
-                .map_err(rendom_render::error::of_card)?;
-            let present_ms = tp.elapsed().as_secs_f64() * 1e3;
-            window.update();
-            Ok(present_ms)
-        };
-
-        let draw_and_present = |renderer: &mut Renderer,
-                                frame: u32,
-                                swapchain: &mut Swapchain,
-                                window: &mut Window,
-                                title: Option<&str>,
-                                last_image: &mut Option<rendom_gpu::Image>,
-                                last_win_size: &mut (usize, usize)|
-         -> Result<(f64, f64, f64), Error> {
-            let t0 = Instant::now();
-            let started = renderer.start(frame)?;
-            let (gpu_img, report) = renderer.finish_gpu_image(started)?;
-            let gpu_ms = report.gpu_ms;
-            let draw_ms = t0.elapsed().as_secs_f64() * 1e3;
-            let present_ms = present_gpu(swapchain, window, &gpu_img, title, last_win_size)?;
-            *last_image = Some(gpu_img);
-            Ok((draw_ms, gpu_ms, present_ms))
-        };
-
-        if !initialized {
-            let f0 = live.span.start_frame;
-            let title = format_title(&live.span, f0, false, 0, last_error.as_deref());
-            let (draw_ms, gpu_ms, present_ms) = draw_and_present(
-                &mut renderer,
-                f0,
-                &mut swapchain,
-                &mut window,
-                Some(&title),
-                &mut last_image,
-                &mut last_win_size,
-            )?;
-            first_frame_ms = draw_ms;
-            total_draw_ms += draw_ms;
-            total_gpu_ms += gpu_ms;
-            total_present_ms += present_ms;
-            present_count += 1;
-            clock.mark_first_shown(Instant::now());
-            uncapped_slot = 1;
-            last_title_update = Instant::now();
-            initialized = true;
-            log(
-                "play",
-                format!(
-                    "first frame {f0} in {draw_ms:.1} ms (gpu {gpu_ms:.1} ms, present {present_ms:.2} ms)"
-                ),
-            );
+        result: if words
+            .first()
+            .is_some_and(|word| matches!(word.as_str(), "show" | "state" | "picture" | "--ask"))
+        {
+            control::plain(words).map(|data| (data, vec![]))
         } else {
-            // Immediately redraw the current frame after a live reload.
-            let f = clock.current_frame();
-            let title = format_title(&live.span, f, clock.is_paused(), clock.dropped(), last_error.as_deref());
-            let (draw_ms, gpu_ms, present_ms) = draw_and_present(
-                &mut renderer,
-                f,
-                &mut swapchain,
-                &mut window,
-                Some(&title),
-                &mut last_image,
-                &mut last_win_size,
-            )?;
-            total_draw_ms += draw_ms;
-            total_gpu_ms += gpu_ms;
-            total_present_ms += present_ms;
-            present_count += 1;
-        }
-
-        let check_reload = |files: &mut Files,
-                            last_poll: &mut Instant,
-                            window: &mut Window,
-                            clock: &PlayClock,
-                            last_error: &mut Option<String>,
-                            reload_errors: &mut u64|
-         -> Option<LiveScene> {
-            if last_poll.elapsed() < SAVE_POLL {
-                return None;
-            }
-            *last_poll = Instant::now();
-            let changed = files.changed();
-            if changed.is_empty() {
-                return None;
-            }
-            let names: Vec<String> = changed.iter().map(|(p, _)| shown(p)).collect();
-            let attempt = || load_live(&asked, &base_quality).map(|(new_live, _)| new_live);
-            match attempt() {
-                Ok(new_live) => {
-                    *last_error = None;
-                    log("play", format!("reloading after save: {}", names.join(", ")));
-                    Some(new_live)
+            Asked::read(words).and_then(|asked| {
+                if let Some(tell) = &asked.tell {
+                    return control::tell(asked.port, tell).map(|data| (data, vec![]));
                 }
-                Err(err) => {
-                    // Editor may still be writing; wait SETTLE before reporting.
-                    let begun = Instant::now();
-                    while begun.elapsed() < SETTLE {
-                        std::thread::sleep(PAUSE);
-                        if !files.changed().is_empty() {
-                            if let Ok(new_live) = attempt() {
-                                *last_error = None;
-                                log("play", format!("reloading after save: {}", names.join(", ")));
-                                return Some(new_live);
-                            }
-                        }
-                    }
-                    *reload_errors += 1;
-                    *last_error = Some(err.code.clone());
-                    log("play", format!("save error [{}]: {}", err.code, err.message));
-                    let title = format_title(&live.span, clock.current_frame(), clock.is_paused(), clock.dropped(), last_error.as_deref());
-                    window.set_title(&title);
-                    // Update file snapshot so we don't spam the same broken save repeatedly.
-                    *files = Files::for_film(&asked.scene, asked.time.as_deref(), &live.shaders);
-                    None
-                }
-            }
-        };
-
-        loop {
-            let ev = poll_input(&window);
-            if ev.quit {
-                break 'session;
-            }
-            if let Some(new_live) = check_reload(
-                &mut files,
-                &mut last_poll,
-                &mut window,
-                &clock,
-                &mut last_error,
-                &mut reload_errors,
-            ) {
-                experience = Some(renderer.experience());
-                drop(renderer);
-                clock.update_span(
-                    new_live.span.start_frame,
-                    new_live.span.len(),
-                    new_live.span.fps,
-                    Instant::now(),
-                );
-                live = new_live;
-                reloads += 1;
-                continue 'session;
-            }
-            if let Some(seek_frame) = apply_input(&ev, &mut clock, &live.span, Instant::now()) {
-                let title = format_title(
-                    &live.span,
-                    seek_frame,
-                    clock.is_paused(),
-                    clock.dropped(),
-                    last_error.as_deref(),
-                );
-                let (draw_ms, gpu_ms, present_ms) = draw_and_present(
-                    &mut renderer,
-                    seek_frame,
-                    &mut swapchain,
-                    &mut window,
-                    Some(&title),
-                    &mut last_image,
-                    &mut last_win_size,
-                )?;
-                total_draw_ms += draw_ms;
-                total_gpu_ms += gpu_ms;
-                total_present_ms += present_ms;
-                present_count += 1;
-                continue;
-            }
-
-            if clock.is_paused() {
-                window.update();
-                let sz = window.get_size();
-                if sz != last_win_size && sz.0 > 0 && sz.1 > 0 {
-                    if let Some(img) = last_image.as_ref() {
-                        let _ = present_gpu(&mut swapchain, &mut window, img, None, &mut last_win_size)?;
-                    }
-                }
-                std::thread::sleep(WAIT_STEP);
-                continue;
-            }
-
-            if asked.uncapped {
-                if let Some(secs) = asked.seconds
-                    && clock.elapsed(Instant::now()) >= Duration::from_secs_f64(secs)
-                {
-                    break 'session;
-                }
-                if asked.once && uncapped_slot >= u64::from(live.span.len()) {
-                    break 'session;
-                }
-                let frame =
-                    live.span.start_frame + (uncapped_slot % u64::from(live.span.len())) as u32;
-                let title = if last_title_update.elapsed() >= Duration::from_millis(100) {
-                    last_title_update = Instant::now();
-                    Some(format_title(
-                        &live.span,
-                        frame,
-                        false,
-                        0,
-                        last_error.as_deref(),
-                    ))
-                } else {
-                    None
-                };
-                let (draw_ms, gpu_ms, present_ms) = draw_and_present(
-                    &mut renderer,
-                    frame,
-                    &mut swapchain,
-                    &mut window,
-                    title.as_deref(),
-                    &mut last_image,
-                    &mut last_win_size,
-                )?;
-                clock.record_shown(uncapped_slot, frame);
-                uncapped_slot += 1;
-                total_draw_ms += draw_ms;
-                total_gpu_ms += gpu_ms;
-                total_present_ms += present_ms;
-                present_count += 1;
-                continue;
-            }
-
-            match clock.next_action(Instant::now()) {
-                NextAction::Done => break 'session,
-                NextAction::FinishAt(until) => {
-                    while Instant::now() < until {
-                        window.update();
-                        let ev = poll_input(&window);
-                        if ev.quit {
-                            break 'session;
-                        }
-                        if let Some(new_live) = check_reload(
-                            &mut files,
-                            &mut last_poll,
-                            &mut window,
-                            &clock,
-                            &mut last_error,
-                            &mut reload_errors,
-                        ) {
-                            experience = Some(renderer.experience());
-                            drop(renderer);
-                            clock.update_span(
-                                new_live.span.start_frame,
-                                new_live.span.len(),
-                                new_live.span.fps,
-                                Instant::now(),
-                            );
-                            live = new_live;
-                            reloads += 1;
-                            continue 'session;
-                        }
-                        let rem = until.saturating_duration_since(Instant::now());
-                        std::thread::sleep(rem.min(WAIT_STEP));
-                    }
-                    clock.account_tail_drops(until);
-                    break 'session;
-                }
-                NextAction::Draw {
-                    slot,
-                    frame,
-                    present_at,
-                    skipped_before,
-                } => {
-                    let t0 = Instant::now();
-                    let started = renderer.start(frame)?;
-                    let (gpu_img, report) = renderer.finish_gpu_image(started)?;
-                    let gpu_ms = report.gpu_ms;
-                    let draw_ms = t0.elapsed().as_secs_f64() * 1e3;
-                    total_draw_ms += draw_ms;
-                    total_gpu_ms += gpu_ms;
-
-                    // Wait until this frame's exact film-time presentation moment if we finished early.
-                    while Instant::now() < present_at {
-                        window.update();
-                        let ev = poll_input(&window);
-                        if ev.quit {
-                            break 'session;
-                        }
-                        if let Some(seek_frame) =
-                            apply_input(&ev, &mut clock, &live.span, Instant::now())
-                        {
-                            let title = format_title(
-                                &live.span,
-                                seek_frame,
-                                clock.is_paused(),
-                                clock.dropped(),
-                                last_error.as_deref(),
-                            );
-                            let (dms, gms, pms) = draw_and_present(
-                                &mut renderer,
-                                seek_frame,
-                                &mut swapchain,
-                                &mut window,
-                                Some(&title),
-                                &mut last_image,
-                                &mut last_win_size,
-                            )?;
-                            total_draw_ms += dms;
-                            total_gpu_ms += gms;
-                            total_present_ms += pms;
-                            present_count += 1;
-                            break;
-                        }
-                        let rem = present_at.saturating_duration_since(Instant::now());
-                        std::thread::sleep(rem.min(WAIT_STEP));
-                    }
-                    if clock.is_paused() {
-                        continue;
-                    }
-                    let _ = skipped_before;
-                    let newly_dropped = clock.record_shown(slot, frame);
-                    let dropped = clock.dropped();
-                    let title = format_title(
-                        &live.span,
-                        frame,
-                        clock.is_paused(),
-                        dropped,
-                        last_error.as_deref(),
-                    );
-                    let present_ms = present_gpu(
-                        &mut swapchain,
-                        &mut window,
-                        &gpu_img,
-                        Some(&title),
-                        &mut last_win_size,
-                    )?;
-                    last_image = Some(gpu_img);
-                    total_present_ms += present_ms;
-                    present_count += 1;
-                    if newly_dropped > 0
-                        && (last_drop_log.elapsed() >= Duration::from_secs(1)
-                            || last_drop_logged == 0)
-                    {
-                        let delta = dropped - last_drop_logged;
-                        log(
-                            "play",
-                            format!(
-                                "dropped {delta} frame(s) (total dropped: {dropped}, draw {draw_ms:.1} ms > {:.1} ms budget)",
-                                1e3 / live.span.fps
-                            ),
-                        );
-                        last_drop_log = Instant::now();
-                        last_drop_logged = dropped;
-                    }
-                }
-            }
-        }
+                player::execute(asked)
+            })
+        },
     }
-
-    drop(last_image);
-    drop(swapchain);
-    drop(window);
-    gpu.check().map_err(rendom_render::error::of_card)?;
-    let wall_s = clock.elapsed(Instant::now()).as_secs_f64();
-    let shown_count = clock.shown();
-    let dropped_count = clock.dropped();
-    let shown_fps = if wall_s > 0.0 {
-        shown_count as f64 / wall_s
-    } else {
-        0.0
-    };
-    let effective_fps = if wall_s > 0.0 {
-        (shown_count + dropped_count) as f64 / wall_s
-    } else {
-        0.0
-    };
-    let avg_draw_ms = if shown_count > 0 {
-        total_draw_ms / shown_count as f64
-    } else {
-        0.0
-    };
-    let avg_gpu_ms = if shown_count > 0 {
-        total_gpu_ms / shown_count as f64
-    } else {
-        0.0
-    };
-    let avg_present_ms = if present_count > 0 {
-        total_present_ms / present_count as f64
-    } else {
-        0.0
-    };
-    log(
-        "play",
-        format!(
-            "done: shown {shown_count}, dropped {dropped_count} in {wall_s:.2} s (shown {shown_fps:.2} fps, film {:.2} fps, avg draw {avg_draw_ms:.2} ms, avg present {avg_present_ms:.2} ms, reloads {reloads})",
-            live.span.fps
-        ),
-    );
-
-    let data = json!({
-        "shot": live.span.name,
-        "scene": shown(&asked.scene),
-        "time": shown(&live.time.path),
-        "quality": asked.quality,
-        "size": quality.size,
-        "samples": quality.samples,
-        "range": [live.span.start_frame, live.span.end_frame],
-        "film_fps": live.span.fps,
-        "uncapped": asked.uncapped,
-        "swapchain": true,
-        "present_mode": present_mode_name,
-        "shown": shown_count,
-        "dropped": dropped_count,
-        "shown_fps": shown_fps,
-        "effective_fps": effective_fps,
-        "wall_ms": wall_s * 1e3,
-        "first_frame_ms": first_frame_ms,
-        "avg_draw_ms": avg_draw_ms,
-        "avg_gpu_ms": avg_gpu_ms,
-        "avg_present_ms": avg_present_ms,
-        "reloads": reloads,
-        "reload_errors": reload_errors,
-        "card": {"name": card_info.name, "driver": card_info.driver},
-    });
-    Ok((data, vec![]))
 }
 
 #[cfg(test)]
@@ -1472,7 +973,11 @@ mod tests {
                 }
             }
         }
-        assert!(clock.dropped() > 20, "expected drops on slow scene, got {}", clock.dropped());
+        assert!(
+            clock.dropped() > 20,
+            "expected drops on slow scene, got {}",
+            clock.dropped()
+        );
         assert_eq!(clock.shown() + clock.dropped(), 48);
         let wall = clock.elapsed(now).as_secs_f64();
         assert!(
@@ -1482,14 +987,35 @@ mod tests {
     }
 
     #[test]
+    fn loop_phase_survives_reload_and_clamps_to_new_cut_length() {
+        let start = Instant::now();
+        let mut clock = PlayClock::new(10, 70, 24.0, true, None, start);
+        clock.set_paused(true, start);
+        clock.seek(37, start);
+        clock.set_loop(Some(25), Some(45), start);
+        clock.update_span(20, 20, 24.0, start);
+        assert!(clock.is_paused());
+        assert_eq!(clock.current_frame(), 37);
+        assert_eq!(clock.range(), (25, 39));
+        clock.set_paused(false, start);
+        let NextAction::Draw { slot, frame, .. } = clock.next_action(start) else {
+            panic!("expected the next frame");
+        };
+        assert_eq!(frame, 38);
+        assert_eq!(clock.frame_for_slot(slot + 2), 25);
+        clock.update_span(40, 4, 24.0, start);
+        assert_eq!((clock.current_frame(), clock.range()), (40, (40, 40)));
+    }
+
+    #[test]
     fn pause_step_and_strike_jump_work() {
         let start = Instant::now();
         let mut clock = PlayClock::new(10, 48, 24.0, true, None, start);
         clock.mark_first_shown(start);
         assert_eq!(clock.current_frame(), 10);
         assert!(clock.toggle_pause(start));
-        assert_eq!(clock.step(1), 11);
-        assert_eq!(clock.step(-2), 57); // wraps around 10..58
+        assert_eq!(clock.step_from(10, 1, start), 11);
+        assert_eq!(clock.step_from(11, -2, start), 10);
         assert_eq!(clock.seek(30, start), 30);
         assert!(!clock.toggle_pause(start));
         let span = ShotSpan {
@@ -1498,6 +1024,7 @@ mod tests {
             end_frame: 58,
             fps: 24.0,
             strikes: vec![("a".into(), 20), ("b".into(), 40)],
+            cuts: vec![],
         };
         assert_eq!(span.next_strike(10), Some(("a".into(), 20)));
         assert_eq!(span.next_strike(20), Some(("b".into(), 40)));

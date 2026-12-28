@@ -212,6 +212,12 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/looking.png"),
     },
     Topic {
+        name: "play",
+        summary: "Scrub the timeline and watch scene saves in a live window",
+        markdown: include_str!("../../../docs/guide/play.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/play.png"),
+    },
+    Topic {
         name: "sheets",
         summary: "Choosing with the eyes: knob sheets, presets, contact sheets, compare, variants",
         markdown: include_str!("../../../docs/guide/sheets.md"),

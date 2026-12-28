@@ -40,6 +40,7 @@ pub struct Canvas {
     width: u32,
     height: u32,
     data: Vec<u8>,
+    alpha: Option<Vec<u8>>,
 }
 
 impl Canvas {
@@ -73,7 +74,22 @@ impl Canvas {
             width,
             height,
             data,
+            alpha: None,
         })
+    }
+
+    /// Optional destination alpha for a UI surface composited over another image.
+    /// Existing RGB canvases remain opaque and use the same drawing operations.
+    pub fn with_background_alpha(mut self, alpha: u8) -> Self {
+        if alpha != 255 {
+            self.alpha = Some(vec![alpha; self.data.len() / 3]);
+        }
+        self
+    }
+
+    /// The RGB pixels and the optional straight alpha plane in row order.
+    pub fn into_pixels(self) -> (Vec<u8>, Option<Vec<u8>>) {
+        (self.data, self.alpha)
     }
 
     pub const fn width(&self) -> u32 {
@@ -114,6 +130,9 @@ impl Canvas {
         self.data[idx] = color[0];
         self.data[idx + 1] = color[1];
         self.data[idx + 2] = color[2];
+        if let Some(alpha) = &mut self.alpha {
+            alpha[idx / 3] = 255;
+        }
     }
 
     /// Reads one pixel if `(x, y)` lies inside the canvas.
@@ -133,6 +152,17 @@ impl Canvas {
             return;
         }
         let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 3;
+        if let Some(plane) = &mut self.alpha {
+            let a = u32::from(alpha) * 255;
+            let old = u32::from(plane[idx / 3]) * (255 - u32::from(alpha));
+            let opacity = a + old;
+            for (i, channel) in color.into_iter().enumerate() {
+                let rgb = u32::from(channel) * a + u32::from(self.data[idx + i]) * old;
+                self.data[idx + i] = ((rgb + opacity / 2) / opacity) as u8;
+            }
+            plane[idx / 3] = ((opacity + 127) / 255) as u8;
+            return;
+        }
         if alpha == 255 {
             self.data[idx] = color[0];
             self.data[idx + 1] = color[1];
@@ -160,7 +190,11 @@ impl Canvas {
             return;
         }
         for py in y0..y1 {
-            let row_start = (py as usize) * (self.width as usize) * 3;
+            let pixels = (py as usize) * (self.width as usize);
+            if let Some(plane) = &mut self.alpha {
+                plane[pixels + x0 as usize..pixels + x1 as usize].fill(255);
+            }
+            let row_start = pixels * 3;
             for px in x0..x1 {
                 let idx = row_start + (px as usize) * 3;
                 self.data[idx] = color[0];
@@ -422,13 +456,7 @@ impl Canvas {
 
         // Arms
         self.fill_rect(cx - shoulder_w / 2, torso_y, arm_w, arm_h, color);
-        self.fill_rect(
-            cx + shoulder_w / 2 - arm_w,
-            torso_y,
-            arm_w,
-            arm_h,
-            color,
-        );
+        self.fill_rect(cx + shoulder_w / 2 - arm_w, torso_y, arm_w, arm_h, color);
 
         // Legs reaching exact ground_y - 1
         let left_leg_x = cx - leg_gap / 2 - leg_w;
@@ -689,14 +717,32 @@ pub fn resize_ids_nearest(
 ) -> Vec<u32> {
     let mut out = vec![0u32; (dst_w as usize) * (dst_h as usize)];
     for dy in 0..dst_h {
-        let sy = (((dy as f64 + 0.5) * src_h as f64 / dst_h as f64).floor() as u32)
-            .min(src_h - 1);
+        let sy = (((dy as f64 + 0.5) * src_h as f64 / dst_h as f64).floor() as u32).min(src_h - 1);
         for dx in 0..dst_w {
-            let sx = (((dx as f64 + 0.5) * src_w as f64 / dst_w as f64).floor() as u32)
-                .min(src_w - 1);
+            let sx =
+                (((dx as f64 + 0.5) * src_w as f64 / dst_w as f64).floor() as u32).min(src_w - 1);
             let sidx = ((sy as usize) * (src_w as usize) + sx as usize) * channels;
             out[(dy as usize) * (dst_w as usize) + dx as usize] = src[sidx];
         }
     }
     out
+}
+
+#[cfg(test)]
+mod alpha_tests {
+    use super::Canvas;
+
+    #[test]
+    fn overlay_background_and_ink_have_independent_alpha() {
+        let mut canvas = Canvas::new(4, 1, [20, 23, 26])
+            .unwrap()
+            .with_background_alpha(240);
+        canvas.blend_pixel(1, 0, [229, 231, 233], 255);
+        canvas.blend_pixel(2, 0, [229, 231, 233], 128);
+        canvas.fill_rect(3, 0, 1, 1, [58, 62, 65]);
+        let (rgb, alpha) = canvas.into_pixels();
+        assert_eq!(alpha.unwrap(), [240, 255, 248, 255]);
+        assert_eq!(rgb[3..6], [229, 231, 233]);
+        assert_eq!(rgb[9..12], [58, 62, 65]);
+    }
 }
