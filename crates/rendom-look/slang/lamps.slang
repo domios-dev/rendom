@@ -30,7 +30,7 @@ struct LampAt
     float4 turn;
     float3 size;    uint pane;        // slot of its look among the panes; NONE: a ball
     float3 colour;  uint index;
-    float radius;   float cast; float soft_radius; float unused;
+    float radius;   float cast; float soft_radius; uint carrier;
 };
 StructuredBuffer<LampAt> places;
 StructuredBuffer<Pane> panes;

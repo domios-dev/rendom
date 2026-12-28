@@ -32,10 +32,13 @@ BounceSample bounceForStore(BounceSample sample)
 
 uint2 bounceSize() { return (frame.size + 3u) / 4u; }
 
-float bounceWeight(BounceGuide sample, uint object, float distance, float3 normal, uint packed, float3 point, float plane)
+float bounceWeight(BounceGuide sample, uint object, float distance, float3 normal, uint packed,
+                   float3 point, float plane, bool use_depth)
 {
     if (sample.object == 0u || sample.object != object) return 0.0;
-    float depth = abs(sample.distance - distance) / max(0.10, 0.025 * distance);
+    // At a grazing angle adjacent pixels on the same plane can have a large
+    // difference in range. The plane test still excludes a step in the surface.
+    float depth = use_depth ? abs(sample.distance - distance) / max(0.10, 0.025 * distance) : 0.0;
     float aligned = 1.0;
     if (sample.normal != packed)
     {
