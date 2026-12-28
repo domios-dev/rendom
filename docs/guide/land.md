@@ -12,7 +12,7 @@ Build a crack-free, star-free terrain model from a `*.land.json` stack of landfo
 rendom scene new --name land_demo --by anna
 rendom model land valley.land.json --out meshes/valley.glb --maps maps --mask-size 128 --no-gpu
 rendom scene mesh add terrain meshes/valley.glb width=240 class=free size_reason="dunes" on=ground --by anna
-rendom scene set s1.camera '[{"at":0,"pos":[0,-130,36],"target":[0,15,6],"vfov":34}]' --by anna
+rendom scene set s1.camera.0.pos "[0,-130,36]" s1.camera.0.target "[0,15,6]" s1.camera.0.vfov 34 --by anna
 rendom frame --at 0f
 ```
 
