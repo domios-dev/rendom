@@ -923,7 +923,7 @@ fn rigid_boot_sole_stays_on_the_floor_through_both_rolls() {
 
     let mut source = target.clone();
     let hip = source.nodes[0].translation[2];
-    let times: Vec<_> = (0..=48).map(|key| key as f32 / 48.0).collect();
+    let times: Vec<_> = (0..=77).map(|key| key as f32 / 48.0).collect();
     let mut positions = Vec::new();
     let mut rotations = Vec::new();
     for &t in &times {
@@ -931,23 +931,28 @@ fn rigid_boot_sole_stays_on_the_floor_through_both_rolls() {
         let toe = ((t - 0.66) / 0.22).clamp(0.0, 1.0);
         let pitch = 0.30 * heel - 0.46 * toe;
         let edge = if pitch >= 0.0 { -0.08 } else { 0.18 };
-        let swing = ((t - 0.88) / 0.12).max(0.0);
-        let side_roll =
-            0.10 * ((t - 0.2) / 0.1).clamp(0.0, 1.0) * ((0.66 - t) / 0.1).clamp(0.0, 1.0);
+        let swing = ((t - 0.88) / 0.54).clamp(0.0, 1.0);
+        let progress = swing * swing * (3.0 - 2.0 * swing);
+        let side_roll = 0.10
+            * ((t - 0.2) / 0.1).clamp(0.0, 1.0)
+            * ((0.66 - t) / 0.1).clamp(0.0, 1.0)
+            + 0.32 * (std::f32::consts::PI * swing).sin().powi(2);
         positions.push([
             0.0,
-            edge * (1.0 - pitch.cos()) - at[2] * pitch.sin() + 0.09 * swing,
-            hip - edge * pitch.sin() - at[2] * (1.0 - pitch.cos()) + 0.11 * swing,
+            (edge * (1.0 - pitch.cos()) - at[2] * pitch.sin()) * (1.0 - progress)
+                + 0.42 * progress,
+            hip + (-edge * pitch.sin() - at[2] * (1.0 - pitch.cos())) * (1.0 - progress)
+                + 0.10 * (std::f32::consts::PI * swing).sin(),
         ]);
-        rotations.push(if side_roll > 0.0 {
-            turn_around([0.0, 1.0, 0.0], side_roll)
-        } else {
-            turn_around([1.0, 0.0, 0.0], 0.30 * heel)
-        });
+        let captured_pitch = 0.30 * heel - 0.16 * toe - 0.40 * (std::f32::consts::PI * swing).sin();
+        rotations.push(rendom_core::math::turn_after(
+            turn_around([1.0, 0.0, 0.0], captured_pitch),
+            turn_around([0.0, 1.0, 0.0], side_roll),
+        ));
     }
     source.clips.push(Clip {
         name: "heel and toe".into(),
-        duration: 1.0,
+        duration: *times.last().unwrap(),
         channels: vec![
             Channel {
                 node: 0,
@@ -982,6 +987,72 @@ fn rigid_boot_sole_stays_on_the_floor_through_both_rolls() {
             assert!((shape.places[0][2] - shape.places[1][2]).abs() <= 0.002);
         }
     }
+
+    let swing: Vec<_> = (38..=77)
+        .map(|key| {
+            let time = key as f32 / 48.0;
+            let skin = target.skin(&boot.bones_at(time, false));
+            let gap = skin.places.iter().map(|p| p[2]).fold(f32::INFINITY, f32::min);
+            let aim = boot.node_worlds_at(time, false)[ankle];
+            (gap, aim[2][1].asin(), aim[2][0].asin())
+        })
+        .collect();
+    let release = swing.iter().position(|&(gap, _, _)| gap > 0.003).unwrap();
+    let landing = (release + 8..swing.len()).find(|&f| swing[f].0 < 0.002).unwrap();
+    let mid = release.midpoint(landing);
+    for pair in swing[release - 1..=mid].windows(2) {
+        assert!(pair[1].1 - pair[0].1 <= 0.002, "toe lifted back toward flat in early swing");
+    }
+    assert!(swing[release].2.abs() < 0.035, "the side roll snapped on at release");
+    assert!(swing[mid].2.abs() > 0.10, "the recorded roll never grew in swing");
+    assert!(swing[landing].2.abs() < 0.035, "the roll was still present when the heel landed");
+}
+
+#[test]
+fn rigid_boots_leave_the_floor_during_a_recorded_jump() {
+    let mut target = synthetic_45_bone_rig(0.85, false);
+    target.clips.clear();
+    let rest = target.node_worlds_with_ik(None, 0.0, false, &[]);
+    for ankle in [7, 11] {
+        let centre = pos(&rest[ankle]);
+        for x in [-0.045, 0.045] {
+            for y in [-0.08, 0.17] {
+                target.rest_places.push([centre[0] + x, y, 0.0]);
+                target.rest_normals.push([0.0, 0.0, -1.0]);
+                target.weights.push(rendom_mesh::SkinWeight {
+                    joints: [ankle as u16, 0, 0, 0],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                });
+            }
+        }
+    }
+    let mut source = target.clone();
+    let keys: Vec<_> = (0..=48).map(|key| key as f32 / 48.0).collect();
+    let hip = source.nodes[0].translation[2];
+    let trajectory = keys
+        .iter()
+        .map(|&time| {
+            let flight = (time - 0.25).clamp(0.0, 0.42);
+            [0.0, 0.0, hip + 4.9 * flight * (0.42 - flight)]
+        })
+        .collect();
+    source.clips.push(Clip {
+        name: "jump".into(),
+        duration: 1.0,
+        channels: vec![Channel {
+            node: 0,
+            times: keys,
+            values: Track::Translation(trajectory),
+            interpolation: Interpolation::Linear,
+        }],
+    });
+    let mut map = RetargetMap::build(&source, &target, None).unwrap();
+    map.ik.toe_bend_max_degrees = rendom_mesh::ToeBendLimit::Symmetric(0.0);
+    let boot = RetargetSession::new(source, target.clone(), &map, 0).unwrap();
+    let gap = |time| target.skin(&boot.bones_at(time, false)).places.iter()
+        .map(|p| p[2]).fold(f32::INFINITY, f32::min);
+    assert!(gap(0.46) > 0.12, "the jump lost both airborne soles");
+    assert!(gap(0.0).abs() <= 0.002 && gap(0.95).abs() <= 0.002);
 }
 
 #[test]
