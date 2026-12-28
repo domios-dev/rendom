@@ -1212,6 +1212,7 @@ dependencies = [
  "rendom-model",
  "rendom-motion",
  "rendom-output",
+ "rendom-paint",
  "rendom-parts",
  "rendom-render",
  "rendom-scene",
@@ -1474,6 +1475,25 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "rendom-paint"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "png 0.17.16",
+ "rayon",
+ "rendom-core",
+ "rendom-files",
+ "rendom-image",
+ "rendom-mesh",
+ "rendom-output",
+ "rendom-scene",
+ "rendom-shading",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

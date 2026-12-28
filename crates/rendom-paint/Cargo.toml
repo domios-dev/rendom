@@ -1,0 +1,25 @@
+[package]
+name = "rendom-paint"
+description = "Shot-space paint capture, alignment, de-lighting, surface skin projection, depth layers, and shape jobs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+rendom-core = { path = "../rendom-core" }
+rendom-files = { path = "../rendom-files" }
+rendom-image = { path = "../rendom-image" }
+rendom-mesh = { path = "../rendom-mesh" }
+rendom-output = { path = "../rendom-output" }
+rendom-scene = { path = "../rendom-scene" }
+rendom-shading = { path = "../rendom-shading" }
+bytemuck = "1"
+png = "0.17"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

@@ -30,6 +30,7 @@ rendom-look = { path = "../rendom-look" }
 rendom-jobs = { path = "../rendom-jobs" }
 rendom-motion = { path = "../rendom-motion" }
 rendom-output = { path = "../rendom-output" }
+rendom-paint = { path = "../rendom-paint" }
 rendom-parts = { path = "../rendom-parts" }
 rendom-kit = { path = "../rendom-kit" }
 rendom-render = { path = "../rendom-render" }
