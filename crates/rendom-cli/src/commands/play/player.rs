@@ -949,6 +949,11 @@ impl Displayed {
                     input.jobs_frozen_order(),
                 );
                 input.jobs_scroll = pop.scroll;
+                if let Some(focused) = input.jobs_focused.as_deref()
+                    && !pop.rows.iter().any(|r| r.job_id == focused)
+                {
+                    input.jobs_focused = None;
+                }
                 pop
             })
         } else {
@@ -1039,6 +1044,7 @@ impl Displayed {
                 superseded_bar: self.superseded_bar.zip(superseded_label),
                 work_bar: work_bar_view,
                 jobs_popover: self.jobs_popover.as_ref(),
+                jobs_focused: input.jobs_focused.as_deref(),
                 jobs_pressed: input.jobs_pressed(),
                 selected_key: selected_key_data,
                 key_part: input.key_part(),
@@ -1911,12 +1917,16 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 JobsUiAction::TogglePopover => {
                     jobs_open = !jobs_open;
                     input.jobs_scroll = 0;
+                    if !jobs_open {
+                        input.jobs_focused = None;
+                    }
                     repaint = true;
                 }
                 JobsUiAction::ClosePopover => {
                     if jobs_open {
                         jobs_open = false;
                         input.jobs_scroll = 0;
+                        input.jobs_focused = None;
                         repaint = true;
                     }
                 }
@@ -3064,6 +3074,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         jobs_open = open;
                         if !open {
                             input.jobs_scroll = 0;
+                            input.jobs_focused = None;
                         }
                         repaint = true;
                     }

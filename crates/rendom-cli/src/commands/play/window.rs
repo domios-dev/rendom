@@ -59,6 +59,7 @@ pub(super) struct Input {
     pub menu: Option<Menu>,
     pub menu_scroll: i32,
     pub jobs_scroll: i32,
+    pub jobs_focused: Option<String>,
     jobs_pressed: bool,
     jobs_frozen_order: Option<Vec<String>>,
     pub help: bool,
@@ -196,6 +197,7 @@ impl Input {
             menu: None,
             menu_scroll: 0,
             jobs_scroll: 0,
+            jobs_focused: None,
             jobs_pressed: false,
             jobs_frozen_order: None,
             help: false,
@@ -566,6 +568,7 @@ impl Input {
                 native::capture(window, false);
                 change.redraw = true;
             } else if jobs_popover.is_some() {
+                self.jobs_focused = None;
                 change.jobs_action = Some(JobsUiAction::ClosePopover);
                 change.redraw = true;
             } else if self.inspector_expanded {
@@ -636,7 +639,40 @@ impl Input {
         if keys.contains(&Key::Right) {
             transport = Some(Transport::Forward);
         }
-        if keys.contains(&Key::Up) || keys.contains(&Key::Down) {
+        if let Some(pop) = jobs_popover
+            && !pop.rows.is_empty()
+            && (once(Key::Down) || once(Key::Up) || once(Key::Tab))
+        {
+            let backward = once(Key::Up) || (once(Key::Tab) && shift);
+            let next_id = match self
+                .jobs_focused
+                .as_deref()
+                .and_then(|id| pop.rows.iter().position(|r| r.job_id == id))
+            {
+                Some(idx) => {
+                    let len = pop.rows.len();
+                    let next = if backward {
+                        (idx + len - 1) % len
+                    } else {
+                        (idx + 1) % len
+                    };
+                    pop.rows[next].job_id.clone()
+                }
+                None => {
+                    if backward {
+                        pop.rows.last().expect("non-empty rows").job_id.clone()
+                    } else {
+                        pop.rows[0].job_id.clone()
+                    }
+                }
+            };
+            if let Some(scroll) = pop.scroll_to_row(&next_id) {
+                self.jobs_scroll = scroll;
+            }
+            self.jobs_focused = Some(next_id);
+            change.redraw = true;
+        }
+        if jobs_popover.is_none() && (keys.contains(&Key::Up) || keys.contains(&Key::Down)) {
             let up = keys.contains(&Key::Up);
             let jump = span.fps.round() as i32 * if up { 1 } else { -1 };
             let frame = clock.step_from(displayed_frame, jump, now);
@@ -965,6 +1001,10 @@ impl Input {
                     gizmo.is_some_and(|item| item.hit([x, y]).is_some())
                         || inspector.is_some_and(|panel| panel.hit(x, y).is_some())
                         || key_inspector.is_some_and(|panel| panel.hit(x, y).is_some())
+                        || work_bar.is_some_and(|bar| bar.contains(x, y))
+                        || jobs_popover.is_some_and(|pop| {
+                            pop.hit(x, y).is_some() || pop.row_at(x, y).is_some()
+                        })
                 })
             {
                 CursorStyle::OpenHand
@@ -983,6 +1023,9 @@ impl Input {
         }
         self.hovered = hover;
         if gizmo.is_some() && self.mouse != mouse {
+            change.redraw = true;
+        }
+        if self.mouse != mouse && (jobs_popover.is_some() || work_bar.is_some()) {
             change.redraw = true;
         }
 
@@ -1434,7 +1477,16 @@ impl Input {
                         self.jobs_pressed = true;
                         self.jobs_frozen_order = Some(pop.stable_ids());
                         if let Some(action) = pop.hit(x, y) {
+                            if action == JobsUiAction::ClosePopover {
+                                self.jobs_focused = None;
+                            }
                             change.jobs_action = Some(action);
+                        } else if let Some(row_id) = pop.row_at(x, y) {
+                            if self.jobs_focused.as_deref() == Some(row_id) {
+                                self.jobs_focused = None;
+                            } else {
+                                self.jobs_focused = Some(row_id.to_owned());
+                            }
                         }
                         change.redraw = true;
                     }

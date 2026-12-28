@@ -236,6 +236,7 @@ pub(super) struct View<'a> {
     pub superseded_bar: Option<(SupersededBar, &'a str)>,
     pub work_bar: Option<(super::jobs_ui::WorkBar, Option<&'a str>, Option<&'a str>, u8)>,
     pub jobs_popover: Option<&'a super::jobs_ui::JobsPopover>,
+    pub jobs_focused: Option<&'a str>,
     pub jobs_pressed: bool,
     pub selected_key: Option<&'a PathKey>,
     pub key_part: KeyPart,
@@ -3023,6 +3024,7 @@ impl Timeline {
             scale,
             view.work_bar,
             view.jobs_popover,
+            view.jobs_focused,
             view.pointer,
             view.jobs_pressed,
         )?;

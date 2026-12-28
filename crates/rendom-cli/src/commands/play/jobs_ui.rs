@@ -114,7 +114,17 @@ pub(super) struct JobRowRects {
     pub title: String,
     pub subtitle: String,
     pub status_line: String,
+    pub reason_line: Option<String>,
+    pub detail_reason: Option<String>,
+    pub last_good_kept: Option<bool>,
     pub status_error: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum TooltipTone {
+    Main,
+    Secondary,
+    Error,
 }
 
 /// Unified local + farm Jobs popover anchored 6 px above [`WorkBar`].
@@ -145,7 +155,7 @@ impl JobsPopover {
         let btn_sz = layout.px(28.0);
         let btn_gap = layout.px(6.0);
         let row_min_h = layout.px(64.0);
-        let row_tall_h = layout.px(78.0);
+        let row_tall_h = layout.px(80.0);
         let gap_above = layout.px(6.0);
 
         // Preferred 420 px, actual min(420, client - 40); at 390 px client -> 350 px!
@@ -174,15 +184,17 @@ impl JobsPopover {
         };
 
         let mut content_h = 0i32;
-        let mut row_heights = Vec::with_capacity(ordered_jobs.len());
+        let mut row_meta = Vec::with_capacity(ordered_jobs.len());
         for job in &ordered_jobs {
-            let has_err = view.row_errors.contains_key(&job.id) || job.state.is_failed();
-            let h = if has_err && status_text_for(job, view).len() > 42 {
+            let display = row_status_display(job, view);
+            let h = if display.reason_line.is_some()
+                || (display.status_error && display.status_line.len() > 36)
+            {
                 row_tall_h
             } else {
                 row_min_h
             };
-            row_heights.push(h);
+            row_meta.push((display, h));
             content_h += h;
         }
         let empty_h = layout.px(44.0);
@@ -211,10 +223,9 @@ impl JobsPopover {
 
         let mut rows = Vec::with_capacity(ordered_jobs.len());
         let mut cur_y = list_y - clamped_scroll;
-        for (job, h) in ordered_jobs.iter().zip(row_heights) {
+        for (job, (display, h)) in ordered_jobs.iter().zip(row_meta) {
             let pending = view.pending.get(&job.id).copied();
             let is_pending = pending.is_some();
-            let (status_line, status_error) = row_status_display(job, view);
             let row_rect = [list_rect[0], cur_y, list_rect[2], h];
             let visible = cur_y + h > list_y && cur_y < list_y + list_h;
 
@@ -232,8 +243,11 @@ impl JobsPopover {
                 stop: can_stop.then_some([stop_x, btn_y, btn_sz, btn_sz]),
                 title: human_job_title(job),
                 subtitle: human_by_where(job),
-                status_line,
-                status_error,
+                status_line: display.status_line,
+                reason_line: display.reason_line,
+                detail_reason: display.detail_reason,
+                last_good_kept: display.last_good_kept,
+                status_error: display.status_error,
             });
             cur_y += h;
         }
@@ -276,6 +290,37 @@ impl JobsPopover {
         None
     }
 
+    pub fn row_at(&self, x: f32, y: f32) -> Option<&str> {
+        if !contains_rect(self.list_rect, x, y) {
+            return None;
+        }
+        for row in &self.rows {
+            if !contains_rect(row.row, x, y) {
+                continue;
+            }
+            if row.first.is_some_and(|r| contains_rect(r, x, y))
+                || row.stop.is_some_and(|r| contains_rect(r, x, y))
+            {
+                return None;
+            }
+            return Some(row.job_id.as_str());
+        }
+        None
+    }
+
+    pub fn scroll_to_row(&self, job_id: &str) -> Option<i32> {
+        let row = self.rows.iter().find(|r| r.job_id == job_id)?;
+        let list_top = self.list_rect[1];
+        let list_bottom = list_top + self.list_rect[3];
+        if row.row[1] < list_top {
+            Some((self.scroll - (list_top - row.row[1])).clamp(0, self.max_scroll))
+        } else if row.row[1] + row.row[3] > list_bottom {
+            Some((self.scroll + (row.row[1] + row.row[3] - list_bottom)).clamp(0, self.max_scroll))
+        } else {
+            Some(self.scroll)
+        }
+    }
+
     pub fn hovered_tooltip(&self, x: f32, y: f32) -> Option<([i32; 4], &'static str)> {
         if !contains_rect(self.list_rect, x, y) {
             return None;
@@ -293,6 +338,32 @@ impl JobsPopover {
             }
         }
         None
+    }
+
+    pub fn detail_lines(row: &JobRowRects) -> Vec<(String, TooltipTone)> {
+        let mut out = Vec::new();
+        out.push((row.title.clone(), TooltipTone::Main));
+        if !row.subtitle.is_empty() {
+            out.push((row.subtitle.clone(), TooltipTone::Secondary));
+        }
+        if let Some(reason) = &row.detail_reason {
+            out.push((reason.clone(), TooltipTone::Error));
+            match row.last_good_kept {
+                Some(true) => out.push(("Last good version kept.".to_string(), TooltipTone::Secondary)),
+                Some(false) => out.push(("No previous good version.".to_string(), TooltipTone::Secondary)),
+                None => {}
+            }
+        } else if row.last_good_kept == Some(true) {
+            out.push(("Could not update · last good kept".to_string(), TooltipTone::Error));
+        } else {
+            let tone = if row.status_error {
+                TooltipTone::Error
+            } else {
+                TooltipTone::Secondary
+            };
+            out.push((row.status_line.clone(), tone));
+        }
+        out
     }
 
     pub fn stable_ids(&self) -> Vec<String> {
@@ -318,6 +389,7 @@ impl JobsSurfaces {
         scale: f32,
         work_bar: Option<(WorkBar, Option<&str>, Option<&str>, u8)>,
         popover: Option<&JobsPopover>,
+        focused_job: Option<&str>,
         pointer: Option<(f32, f32)>,
         pressed: bool,
     ) -> Result<(), Error> {
@@ -481,6 +553,7 @@ impl JobsSurfaces {
             let list_bottom = list_top + pop.list_rect[3];
             canvas.fill_rect(hx, list_top, pop.header[2], px(1.0), PANEL_EDGE);
 
+            let action_slot_total = px(28.0 * 2.0 + 6.0 + 12.0 + 4.0);
             if pop.rows.is_empty() {
                 font.draw(
                     &mut canvas,
@@ -491,7 +564,6 @@ impl JobsSurfaces {
                     SECONDARY_TEXT,
                 );
             } else {
-                let action_slot_total = px(28.0 * 2.0 + 6.0 + 12.0 + 4.0);
                 for (idx, row) in pop.rows.iter().enumerate() {
                     let ry = row.row[1] - by;
                     let rh = row.row[3];
@@ -503,6 +575,16 @@ impl JobsSurfaces {
 
                     if idx > 0 && ry > list_top {
                         canvas.fill_rect(hx + px(4.0), ry, pop.header[2] - px(8.0), px(1.0), [0x26, 0x2a, 0x2e]);
+                    }
+
+                    // Subtle focus indicator for keyboard/tap-selected row (no nested box/card).
+                    if focused_job == Some(row.job_id.as_str()) {
+                        let top_c = ry.max(list_top);
+                        let bot_c = (ry + rh).min(list_bottom);
+                        if bot_c > top_c {
+                            canvas.fill_rect(hx, top_c, pop.header[2], bot_c - top_c, [0x1e, 0x23, 0x28]);
+                            canvas.fill_rect(hx, top_c + px(4.0), px(2.0), (bot_c - top_c - px(8.0)).max(px(4.0)), ACTIVE_ORANGE);
+                        }
                     }
 
                     // Line 1: What (13/18 main)
@@ -517,11 +599,36 @@ impl JobsSurfaces {
                         let t2 = fit_text(font, &row.subtitle, small_sz, text_max);
                         font.draw(&mut canvas, rx, y2, &t2, small_sz, SECONDARY_TEXT);
                     }
-                    // Line 3: progress / ETA / pending / fault (12/16 tabular)
+                    // Line 3 (& optional line 4 on 80 px error row): progress / ETA / pending / fault (12/16 tabular)
                     let y3 = y2 + px(16.0);
-                    if y3 >= list_top && y3 + px(16.0) <= list_bottom {
+                    let col = if row.status_error { ERROR } else { SECONDARY_TEXT };
+                    if let Some(reason) = &row.reason_line {
+                        if y3 >= list_top && y3 + px(16.0) <= list_bottom {
+                            let t3 = fit_text(font, &row.status_line, label_sz, text_max);
+                            font.draw(&mut canvas, rx, y3, &t3, label_sz, col);
+                        }
+                        let y4 = y3 + px(16.0);
+                        if y4 >= list_top && y4 + px(16.0) <= list_bottom {
+                            let t4 = fit_text(font, reason, label_sz, text_max);
+                            font.draw(&mut canvas, rx, y4, &t4, label_sz, col);
+                        }
+                    } else if row.status_error && rh >= px(79.0) {
+                        let lines = wrap_text(font, &row.status_line, label_sz, text_max, Some(2));
+                        if let Some(l1) = lines.first()
+                            && y3 >= list_top
+                            && y3 + px(16.0) <= list_bottom
+                        {
+                            font.draw(&mut canvas, rx, y3, l1, label_sz, col);
+                        }
+                        let y4 = y3 + px(16.0);
+                        if let Some(l2) = lines.get(1)
+                            && y4 >= list_top
+                            && y4 + px(16.0) <= list_bottom
+                        {
+                            font.draw(&mut canvas, rx, y4, l2, label_sz, col);
+                        }
+                    } else if y3 >= list_top && y3 + px(16.0) <= list_bottom {
                         let t3 = fit_text(font, &row.status_line, label_sz, text_max);
-                        let col = if row.status_error { ERROR } else { SECONDARY_TEXT };
                         font.draw(&mut canvas, rx, y3, &t3, label_sz, col);
                     }
 
@@ -589,7 +696,10 @@ impl JobsSurfaces {
                 255,
             )?);
 
-            // Action tooltip (#202428, 1px #3A3E41, r6, 8×10 pad, 8px clear of button, clamped)
+            // Action or row-detail tooltip (#202428, 1px #3A3E41, r6, 8×10 pad, 8px clear, clamped).
+            let margin = px(8.0);
+            let win_w = size.0 as i32;
+            let win_h = size.1 as i32;
             if let Some((px_, py_)) = pointer
                 && let Some((anchor, tip_text)) = pop.hovered_tooltip(px_, py_)
             {
@@ -598,9 +708,6 @@ impl JobsSurfaces {
                 let pad_y = px(8.0);
                 let tw = (font.measure(tip_text, tip_sz).0 as i32 + pad_x * 2).min(px(360.0));
                 let th = px(14.0) + pad_y * 2;
-                let margin = px(8.0);
-                let win_w = size.0 as i32;
-                let win_h = size.1 as i32;
                 // Place 8 px to the right of the action button if room, else 8 px above.
                 let tx = if anchor[0] + anchor[2] + margin + tw + margin <= win_w {
                     anchor[0] + anchor[2] + margin
@@ -622,6 +729,85 @@ impl JobsSurfaces {
                     pop_radius,
                     255,
                 )?);
+            } else {
+                // Hovering a row with truncated text or a failure, OR keyboard/tap focus on any row,
+                // opens the full multi-line detail (exact title + full failure reason + last-good statement).
+                let hovered_row = pointer.and_then(|(px_, py_)| {
+                    let id = pop.row_at(px_, py_)?;
+                    let row = pop.rows.iter().find(|r| r.job_id == id)?;
+                    let text_max = (row.row[2] - action_slot_total - px(4.0)).max(px(80.0));
+                    let truncated = font.measure(&row.title, title_sz).0 as i32 > text_max
+                        || font.measure(&row.subtitle, small_sz).0 as i32 > text_max
+                        || font.measure(&row.status_line, label_sz).0 as i32 > text_max
+                        || row
+                            .reason_line
+                            .as_deref()
+                            .is_some_and(|r| font.measure(r, label_sz).0 as i32 > text_max);
+                    (row.status_error || row.detail_reason.is_some() || truncated).then_some(row)
+                });
+                let detail_row = hovered_row.or_else(|| {
+                    focused_job.and_then(|id| pop.rows.iter().find(|r| r.job_id == id))
+                });
+                if let Some(row) = detail_row {
+                    let pad_x = px(10.0);
+                    let pad_y = px(8.0);
+                    let max_tw = px(350.0).min((win_w - 2 * margin).max(px(180.0)));
+                    let inner_max = (max_tw - 2 * pad_x).max(px(100.0));
+                    let raw = JobsPopover::detail_lines(row);
+                    let mut wrapped: Vec<(String, TooltipTone, f32, i32)> = Vec::new();
+                    let mut longest_line = 0i32;
+                    for (text, tone) in raw {
+                        let (sz, lh) = match tone {
+                            TooltipTone::Main | TooltipTone::Error => (TIME_LABEL * scale, px(16.0)),
+                            TooltipTone::Secondary => (HELP_LABEL * scale, px(14.0)),
+                        };
+                        for seg in wrap_text(font, &text, sz, inner_max, None) {
+                            let w = font.measure(&seg, sz).0 as i32;
+                            longest_line = longest_line.max(w);
+                            wrapped.push((seg, tone, sz, lh));
+                        }
+                    }
+                    let tw = (longest_line + 2 * pad_x).clamp(px(160.0).min(max_tw), max_tw);
+                    let gap_between = px(3.0);
+                    let body_h: i32 = wrapped.iter().map(|(_, _, _, lh)| *lh).sum::<i32>()
+                        + gap_between * (wrapped.len().saturating_sub(1) as i32);
+                    let th = (body_h + 2 * pad_y).min((win_h - 2 * margin).max(px(48.0)));
+
+                    // Place 8 px to the right of the popover if there is room; otherwise 8 px above
+                    // the popover so no row or First/Stop button is ever covered.
+                    let (tx, ty) = if pop.bounds[0] + pop.bounds[2] + margin + tw + margin <= win_w {
+                        let x = pop.bounds[0] + pop.bounds[2] + margin;
+                        let y = row.row[1].clamp(margin, (win_h - margin - th).max(margin));
+                        (x, y)
+                    } else {
+                        let x = pop.bounds[0].clamp(margin, (win_w - margin - tw).max(margin));
+                        let y = (pop.bounds[1] - margin - th)
+                            .clamp(margin, (win_h - margin - th).max(margin));
+                        (x, y)
+                    };
+
+                    let mut tip_canvas = panel(tw, th, pop_radius, px(PANEL_EDGE_WIDTH), MENU)?;
+                    let mut cy = pad_y;
+                    for (seg, tone, sz, lh) in wrapped {
+                        if cy + lh > th - pad_y + px(2.0) {
+                            break;
+                        }
+                        let col = match tone {
+                            TooltipTone::Main => MAIN_TEXT,
+                            TooltipTone::Secondary => SECONDARY_TEXT,
+                            TooltipTone::Error => ERROR,
+                        };
+                        font.draw(&mut tip_canvas, pad_x, cy, &seg, sz, col);
+                        cy += lh + gap_between;
+                    }
+                    panels.push(self.tooltip.finish(
+                        PANEL_JOBS_TOOLTIP,
+                        (tx as u32, ty as u32),
+                        tip_canvas,
+                        pop_radius,
+                        255,
+                    )?);
+                }
             }
         }
 
@@ -667,50 +853,176 @@ fn human_by_where(job: &JobEntry) -> String {
     }
 }
 
-fn status_text_for(job: &JobEntry, view: &JobsView) -> String {
-    row_status_display(job, view).0
+struct RowStatusDisplay {
+    status_line: String,
+    reason_line: Option<String>,
+    detail_reason: Option<String>,
+    last_good_kept: Option<bool>,
+    status_error: bool,
 }
 
-fn row_status_display(job: &JobEntry, view: &JobsView) -> (String, bool) {
+fn row_status_display(job: &JobEntry, view: &JobsView) -> RowStatusDisplay {
     if let Some(pending) = view.pending.get(&job.id) {
-        return (pending.label().to_string(), false);
+        return RowStatusDisplay {
+            status_line: pending.label().to_string(),
+            reason_line: None,
+            detail_reason: None,
+            last_good_kept: None,
+            status_error: false,
+        };
     }
     if let Some(err) = view.row_errors.get(&job.id) {
-        return (err.clone(), true);
+        return RowStatusDisplay {
+            status_line: err.clone(),
+            reason_line: None,
+            detail_reason: Some(err.clone()),
+            last_good_kept: None,
+            status_error: true,
+        };
     }
     match &job.state {
         JobState::Failed {
             message,
             last_good_kept,
         } => {
-            let line = if *last_good_kept {
-                "Could not update · last good kept".to_string()
-            } else if !message.is_empty() {
-                message.clone()
+            let trimmed = message.trim();
+            let detail_reason = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            if *last_good_kept {
+                RowStatusDisplay {
+                    status_line: "Could not update · last good kept".to_string(),
+                    reason_line: detail_reason.clone(),
+                    detail_reason,
+                    last_good_kept: Some(true),
+                    status_error: true,
+                }
             } else {
-                "Unavailable".to_string()
-            };
-            (line, true)
+                let line = detail_reason
+                    .clone()
+                    .unwrap_or_else(|| "Unavailable".to_string());
+                RowStatusDisplay {
+                    status_line: line,
+                    reason_line: None,
+                    detail_reason,
+                    last_good_kept: Some(false),
+                    status_error: true,
+                }
+            }
         }
-        JobState::Queued => ("Queued · runs after current jobs".to_string(), false),
-        JobState::Paused => ("Paused".to_string(), false),
+        JobState::Queued => RowStatusDisplay {
+            status_line: "Queued · runs after current jobs".to_string(),
+            reason_line: None,
+            detail_reason: None,
+            last_good_kept: None,
+            status_error: false,
+        },
+        JobState::Paused => RowStatusDisplay {
+            status_line: "Paused".to_string(),
+            reason_line: None,
+            detail_reason: None,
+            last_good_kept: None,
+            status_error: false,
+        },
         JobState::Running => {
             let elapsed = job.elapsed_s(view.snapshot.now_ms);
-            if job.total > 0 {
+            let status_line = if job.total > 0 {
                 if let Some(left) = job.seconds_left
                     && left.is_finite()
                     && left > 0.5
                 {
                     let eta = format_duration_short(left.round() as u64);
-                    return (format!("{}/{} · ~{eta} left", job.done, job.total), false);
+                    format!("{}/{} · ~{eta} left", job.done, job.total)
+                } else {
+                    format!("{}/{} · {elapsed} s", job.done, job.total)
                 }
-                return (format!("{}/{} · {elapsed} s", job.done, job.total), false);
+            } else {
+                format!("Running · {elapsed} s")
+            };
+            RowStatusDisplay {
+                status_line,
+                reason_line: None,
+                detail_reason: None,
+                last_good_kept: None,
+                status_error: false,
             }
-            (format!("Running · {elapsed} s"), false)
         }
-        JobState::Done => ("Done".to_string(), false),
-        JobState::Cancelled => ("Stopped".to_string(), false),
+        JobState::Done => RowStatusDisplay {
+            status_line: "Done".to_string(),
+            reason_line: None,
+            detail_reason: None,
+            last_good_kept: None,
+            status_error: false,
+        },
+        JobState::Cancelled => RowStatusDisplay {
+            status_line: "Stopped".to_string(),
+            reason_line: None,
+            detail_reason: None,
+            last_good_kept: None,
+            status_error: false,
+        },
     }
+}
+
+fn wrap_text(
+    font: &Typeface,
+    text: &str,
+    size: f32,
+    max_width: i32,
+    max_lines: Option<usize>,
+) -> Vec<String> {
+    let max_width = max_width.max(1);
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.is_empty() {
+        return lines;
+    }
+
+    let mut idx = 0;
+    while idx < words.len() {
+        let word = words[idx];
+        let candidate = if current.is_empty() {
+            word.to_string()
+        } else {
+            format!("{current} {word}")
+        };
+        if font.measure(&candidate, size).0 as i32 <= max_width {
+            current = candidate;
+            idx += 1;
+            continue;
+        }
+        if !current.is_empty() {
+            if max_lines.is_some_and(|limit| lines.len() + 1 >= limit) {
+                let remaining = std::iter::once(current.as_str())
+                    .chain(words[idx..].iter().copied())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                lines.push(fit_text(font, &remaining, size, max_width));
+                return lines;
+            }
+            lines.push(std::mem::take(&mut current));
+            continue;
+        }
+        // Single token wider than max_width: break on char boundary.
+        let mut chunk = String::new();
+        for ch in word.chars() {
+            let mut next = chunk.clone();
+            next.push(ch);
+            if !chunk.is_empty() && font.measure(&next, size).0 as i32 > max_width {
+                if max_lines.is_some_and(|limit| lines.len() + 1 >= limit) {
+                    lines.push(fit_text(font, word, size, max_width));
+                    return lines;
+                }
+                lines.push(std::mem::take(&mut chunk));
+            }
+            chunk.push(ch);
+        }
+        current = chunk;
+        idx += 1;
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
 }
 
 fn contains_rect([x, y, width, height]: [i32; 4], px: f32, py: f32) -> bool {
@@ -887,10 +1199,77 @@ mod tests {
         assert_eq!(q_row.first.unwrap()[2], 28);
         assert_eq!(q_row.stop.unwrap()[2], 28);
 
-        // Failed: NO First and NO invented Stop!
+        // Failed: NO First and NO invented Stop, 80px 2-line error row, concrete reason preserved!
         let f_row = pop.rows.iter().find(|r| r.job_id == "f1").unwrap();
         assert!(f_row.first.is_none());
         assert!(f_row.stop.is_none());
         assert!(f_row.status_error);
+        assert_eq!(f_row.row[3], 80, "failed row with concrete reason uses 80px height");
+        assert_eq!(f_row.status_line, "Could not update · last good kept");
+        assert_eq!(f_row.reason_line.as_deref(), Some("cloth diverged"));
+        assert_eq!(f_row.detail_reason.as_deref(), Some("cloth diverged"));
+        assert_eq!(f_row.last_good_kept, Some(true));
+
+        let detail = JobsPopover::detail_lines(f_row);
+        assert!(detail.iter().any(|(t, tone)| t == "Refining coat" && *tone == TooltipTone::Main));
+        assert!(detail.iter().any(|(t, tone)| t == "cloth diverged" && *tone == TooltipTone::Error));
+        assert!(detail.iter().any(|(t, tone)| t.contains("Last good") && *tone == TooltipTone::Secondary));
+    }
+
+    #[test]
+    fn long_title_and_long_failure_reason_stay_fully_reachable_in_detail() {
+        let board = JobBoard::new();
+        let t0 = 1_700_000_000_000u64;
+        let long_title = "coat-hem-cloth-simulation-with-wind-gust-solver-pass";
+        let long_reason = "cloth solver diverged at frame 18 because self-collision margin exceeded the pinned collar stiffness limit on the left shoulder";
+        let mut failed = JobEntry::new_local(
+            "f-long",
+            long_title,
+            Some("coat".into()),
+            JobKind::Simulation,
+            JobStage::Full,
+            24,
+        );
+        failed.by = "anna".into();
+        failed.state = JobState::Failed {
+            message: long_reason.into(),
+            last_good_kept: true,
+        };
+        failed.started_at_ms = t0;
+        board.upsert(failed);
+
+        let snap = board.snapshot(t0 + 5_000);
+        let view = JobsView {
+            json: std::sync::Arc::new(serde_json::Value::Null),
+            snapshot: snap,
+            pending: std::collections::BTreeMap::new(),
+            row_errors: std::collections::BTreeMap::new(),
+        };
+        let metrics = super::super::timeline::RowMetrics {
+            time_full: 120.0,
+            frame_only: 64.0,
+            quality: 72.0,
+            resolution: 72.0,
+        };
+        let layout_390 = Layout::resolve((390, 640), 1.0, metrics, None).unwrap();
+        let bar = WorkBar::new(
+            layout_390,
+            view.snapshot.summary_line.as_deref(),
+            view.snapshot.fault_line.as_deref(),
+            true,
+            0,
+            0,
+            None,
+        );
+        let pop = JobsPopover::new(layout_390, bar, &view, 0, None);
+        assert_eq!(pop.bounds[2], 350);
+        let row = &pop.rows[0];
+        assert_eq!(row.row[3], 80);
+        assert_eq!(row.status_line, "Could not update · last good kept");
+        assert_eq!(row.reason_line.as_deref(), Some(long_reason));
+        let detail = JobsPopover::detail_lines(row);
+        assert_eq!(detail[0].0, format!("Refining {long_title}"));
+        assert!(detail.iter().any(|(t, tone)| t == long_reason && *tone == TooltipTone::Error));
+        assert!(detail.iter().any(|(t, _)| t == "Last good version kept."));
     }
 }
