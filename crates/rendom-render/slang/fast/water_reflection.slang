@@ -346,7 +346,9 @@ float3 bounceReturn(LookStage st, Hit h, float3 from, float3 way, WaterReflectio
             if (any(sparams.shadow_carriers == hit.object)) glow = float3(0.0);
             float3 normal = dot(hit.normal, way) > 0.0 ? -hit.normal : hit.normal;
             float3 light = bounceSky(st, normal);
-            float gap = max(0.001, 0.1 * frame.pixel * (h.distance + hit.distance));
+            float3 place_abs = abs(place);
+            float gap = max(0.001 + 2e-6 * max(place_abs.x, max(place_abs.y, place_abs.z)),
+                            0.1 * frame.pixel * (h.distance + hit.distance));
             float3 origin = place + gap * normal;
             bool lit_albedo = any(colour > 1e-5);
             if (lit_albedo && st.key.strength > 0.0)
