@@ -466,6 +466,8 @@ struct Displayed {
     queued_at: Option<(Image, (usize, usize), rendom_gpu::Viewport, u32)>,
     scene_path: String,
     size: (usize, usize),
+    scale: f32,
+    title: String,
     layers: Vec<Panel>,
     gizmo: Option<Gizmo>,
     inspector: Option<Inspector>,
@@ -479,7 +481,7 @@ struct Displayed {
 impl Displayed {
     fn show(
         &mut self,
-        window: &mut Window,
+        hwnd: window::Hwnd,
         native: &mut Panels,
         presenter: &Presenter,
         timeline: &mut Timeline,
@@ -498,8 +500,18 @@ impl Displayed {
         error: bool,
         now: Instant,
     ) -> Result<(), Error> {
-        self.size = window.get_size();
-        self.opacity = input.opacity(clock.is_paused(), error || free_badge.is_some(), now);
+        let size = window::client_size_hwnd(hwnd);
+        if size.0 == 0 || size.1 == 0 {
+            return Ok(());
+        }
+        self.size = size;
+        let scale = window::scale_hwnd(hwnd);
+        self.scale = scale;
+        self.opacity = input.opacity(
+            clock.is_paused(),
+            error || free_badge.is_some() || dirty,
+            now,
+        );
         self.status = status.map(str::to_owned);
         let frame = self.picture.job.frame;
         let cut = scene
@@ -514,7 +526,10 @@ impl Displayed {
                 "playing"
             },
         );
-        window.set_title(&title);
+        if self.title != title {
+            window::set_title_hwnd(hwnd, &title);
+            self.title = title;
+        }
         let quality = match self.picture.job.samples {
             Some(samples) if samples < scene.final_samples => {
                 format!("final {samples}/{}", scene.final_samples)
@@ -522,7 +537,6 @@ impl Displayed {
             Some(_) => Quality::FILM.into(),
             None => self.quality_name.clone(),
         };
-        let scale = window::scale(window);
         let selected = if selection.quality == Quality::FILM {
             selection.quality.as_str()
         } else {
@@ -668,7 +682,7 @@ impl Displayed {
             },
         )?;
         self.layers = overlays;
-        native.show(window, &self.layers)?;
+        native.show(hwnd, &self.layers)?;
         self.viewport = viewport;
         self.bottom_space = bottom_space;
         let placement = (self.size, self.viewport, self.bottom_space);
@@ -930,7 +944,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     window.set_target_fps(0);
     window.set_key_repeat_delay(0.3);
     window.set_key_repeat_rate(1.0 / 24.0);
-    let (w, h) = window.get_size();
+    let _live_hook = window::LiveSubclass::install(&window);
+    let hwnd = window::hwnd(&window);
+    let (w, h) = window::client_size(&window);
     let swapchain = gpu
         .swapchain(&window, w as u32, h as u32, asked.uncapped)
         .map_err(rendom_render::error::of_card)?;
@@ -983,6 +999,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         viewport: rendom_gpu::Viewport::Fit,
         bottom_space: 0,
         size: (w, h),
+        scale: window::scale(&window),
+        title: String::new(),
         opacity: 0,
         status: None,
         quality_name: scene.quality_name.clone(),
@@ -1030,7 +1048,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         fast_note.map(|note| (note.to_owned(), now + Duration::from_millis(INFORMATION_MS)));
 
     displayed.show(
-        &mut window,
+        hwnd,
         &mut native,
         &presenter,
         &mut timeline,
@@ -1053,7 +1071,161 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     stats.draw_ms = displayed.picture.draw_ms;
     stats.gpu_ms = displayed.picture.gpu_ms;
     loop {
-        window.update();
+        let mut live_error: Option<Error> = None;
+        window::poll_events(&mut window, &mut |resized| {
+            if live_error.is_some() {
+                return;
+            }
+            let now = Instant::now();
+            let mut picture_changed = false;
+            while let Ok(result) = presenter.shown.try_recv() {
+                match result {
+                    Ok(shown) => {
+                        stats.present_ms += shown.elapsed_ms;
+                        stats.presented += 1;
+                        if let Some(last) = stats.last_present.replace(shown.at) {
+                            if !clock.is_paused() {
+                                stats.max_present_gap_ms = stats
+                                    .max_present_gap_ms
+                                    .max((shown.at - last).as_secs_f64() * 1000.0);
+                            }
+                        } else {
+                            clock.mark_first_shown(shown.at);
+                        }
+                        displayed.picture = shown.picture;
+                        displayed.quality_name = shown.quality;
+                        picture_changed = true;
+                    }
+                    Err(error) => {
+                        live_error = Some(error);
+                        return;
+                    }
+                }
+            }
+            if let Some(wait) = &mut pending {
+                if wait.result.is_none() && !wait.uploading {
+                    match worker.pictures.try_recv() {
+                        Ok(Message::Preview(picture)) if !wait.cancelled => {
+                            displayed.latest = picture;
+                            displayed.latest_quality = Quality::FILM.into();
+                        }
+                        Ok(Message::Preview(_)) | Err(mpsc::TryRecvError::Empty) => (),
+                        Ok(Message::Done(result)) => wait.result = Some(result),
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            wait.result = Some(Err(stopped()))
+                        }
+                    }
+                }
+                if wait.result.is_some()
+                    && (wait.cancelled || wait.scheduled.is_none_or(|(_, date)| now >= date))
+                {
+                    let mut past = pending.take().expect("frame request");
+                    let result = past.result.take().expect("rendered frame");
+                    if !past.cancelled {
+                        if let Ok(picture) = result {
+                            stats.draw_ms += picture.draw_ms;
+                            stats.gpu_ms += picture.gpu_ms;
+                            if let Some((slot, _)) = past.scheduled {
+                                clock.record_shown(slot, picture.job.frame);
+                            }
+                            displayed.latest_quality =
+                                past.cached_quality.take().unwrap_or_else(|| {
+                                    if picture.job.samples.is_some() {
+                                        Quality::FILM.into()
+                                    } else {
+                                        scene.quality_name.clone()
+                                    }
+                                });
+                            displayed.latest = picture;
+                            picture_changed = true;
+                        }
+                    }
+                }
+            }
+            if pending.is_none() && stats.presented != 0 && !clock.is_paused() && status.is_none() {
+                if let NextAction::Draw {
+                    slot,
+                    frame,
+                    present_at,
+                    ..
+                } = clock.next_action(now)
+                {
+                    let frame = scene.span.playable(frame, false);
+                    let job = Job {
+                        frame,
+                        samples: None,
+                        camera: free.as_ref().map(FreeCamera::view),
+                        moving: false,
+                        view: selection.view,
+                    };
+                    if worker
+                        .work
+                        .send(Request {
+                            job,
+                            cancel: None,
+                            mark: mark.clone(),
+                        })
+                        .is_ok()
+                    {
+                        pending = Some(Pending {
+                            cancel: None,
+                            scheduled: Some((slot, present_at)),
+                            job,
+                            cancelled: false,
+                            cached_quality: None,
+                            uploading: false,
+                            result: None,
+                            began: now,
+                        });
+                    }
+                }
+            }
+            let live_size = window::client_size_hwnd(hwnd);
+            let live_scale = window::scale_hwnd(hwnd);
+            if live_size.0 > 0
+                && live_size.1 > 0
+                && (resized
+                    || picture_changed
+                    || live_size != displayed.size
+                    || (live_scale - displayed.scale).abs() > 0.001)
+            {
+                let has_error = status.is_some()
+                    || save_failed.is_some()
+                    || port_note.is_some()
+                    || scene.missing_edits.is_some();
+                let line = status
+                    .as_deref()
+                    .or(save_failed.as_deref())
+                    .or(port_note.as_deref())
+                    .or(scene.missing_edits.as_deref())
+                    .or(note.as_ref().map(|note| note.text.as_str()));
+                if let Err(error) = displayed.show(
+                    hwnd,
+                    &mut native,
+                    &presenter,
+                    &mut timeline,
+                    &mut prefetch,
+                    &scene,
+                    &clock,
+                    &input,
+                    &selection,
+                    chosen.as_deref(),
+                    history.dirty(),
+                    history.can_undo(),
+                    free.as_ref().map(|camera| camera.speed_feedback(now)).as_deref(),
+                    mark.as_deref(),
+                    line,
+                    clean,
+                    has_error,
+                    now,
+                ) {
+                    live_error = Some(error);
+                }
+            }
+        });
+        if let Some(error) = live_error {
+            return Err(error);
+        }
         let now = Instant::now();
         let mut picture_changed = false;
         while let Ok(result) = presenter.shown.try_recv() {
@@ -1106,7 +1278,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             free.is_some(),
             now,
         );
-        let client = window.get_size();
+        let client = window::client_size(&window);
         if !input.fullscreen() && client.0 >= 320 && client.1 >= 180 {
             windowed_size = client;
         }
@@ -1166,7 +1338,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 );
             }
         }
-        if change.owner {
+        if change.gizmo.is_some() {
             pick = None;
         }
         if let Some(point) = change.pick {
@@ -1934,11 +2106,12 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         let pinned = has_error || free.is_some() || history.dirty() || drag_edit;
         if repaint
             || displayed.status.as_deref() != line
-            || displayed.size != window.get_size()
+            || displayed.size != window::client_size(&window)
+            || (displayed.scale - window::scale(&window)).abs() > 0.001
             || displayed.opacity != input.opacity(clock.is_paused(), pinned, now)
         {
             displayed.show(
-                &mut window,
+                hwnd,
                 &mut native,
                 &presenter,
                 &mut timeline,
@@ -1958,7 +2131,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 now,
             )?;
         }
-        native.show(&window, &displayed.layers)?;
+        native.show(hwnd, &displayed.layers)?;
         if pending.is_none() && stats.presented != 0 {
             let picture_job = |frame, samples| Job {
                 frame,

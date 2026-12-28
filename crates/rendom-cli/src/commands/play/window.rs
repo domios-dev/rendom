@@ -440,7 +440,7 @@ impl Input {
             self.last_move = now;
         }
         let visible = self.opacity(clock.is_paused(), pinned || free, now) != 0;
-        let size = window.get_size();
+        let size = client_size(window);
         let scale = scale(window);
         let reserve = if self.fullscreen() {
             0
@@ -900,17 +900,46 @@ impl Input {
     }
 }
 
-pub(super) use native::{clipboard, prepare, scale, screen};
+pub(super) use native::{
+    Hwnd, LiveSubclass, client_size, client_size_hwnd, clipboard, hwnd, poll_events, prepare,
+    scale, scale_hwnd, screen, set_title_hwnd,
+};
 
 #[cfg(windows)]
 mod native {
     use minifb::Window;
+    use std::cell::Cell;
     use std::ffi::c_void;
+    use std::ptr;
 
     type Handle = *mut c_void;
     const GWL_STYLE: i32 = -16;
+    const GWLP_WNDPROC: i32 = -4;
     const OVERLAPPED: i32 = 0x00cf0000;
     const UPDATE: u32 = 0x0020 | 0x0004 | 0x0010;
+    const WM_SIZE: u32 = 0x0005;
+    const WM_ERASEBKGND: u32 = 0x0014;
+    const WM_TIMER: u32 = 0x0113;
+    const WM_ENTERSIZEMOVE: u32 = 0x0231;
+    const WM_EXITSIZEMOVE: u32 = 0x0232;
+    const WM_DPICHANGED: u32 = 0x02e0;
+    const SIZE_MINIMIZED: usize = 1;
+    const LIVE_TIMER_ID: usize = 0x5245_4e44;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(in crate::commands::play) struct Hwnd(Handle);
+
+    impl Hwnd {
+        pub(in crate::commands::play) fn raw(self) -> Handle {
+            self.0
+        }
+    }
+
+    pub(in crate::commands::play) fn hwnd(window: &Window) -> Hwnd {
+        Hwnd(window.get_window_handle())
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -938,9 +967,22 @@ mod native {
         fn GetSystemMetrics(index: i32) -> i32;
         fn SetCapture(window: Handle) -> Handle;
         fn ReleaseCapture() -> i32;
+        fn GetClientRect(window: Handle, rect: *mut Rect) -> i32;
         fn GetWindowRect(window: Handle, rect: *mut Rect) -> i32;
         fn GetWindowLongW(window: Handle, index: i32) -> i32;
         fn SetWindowLongW(window: Handle, index: i32, value: i32) -> i32;
+        fn SetWindowLongPtrW(window: Handle, index: i32, value: isize) -> isize;
+        fn CallWindowProcW(
+            prev: isize,
+            window: Handle,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize;
+        fn SetTimer(window: Handle, id: usize, elapse_ms: u32, proc: Handle) -> usize;
+        fn KillTimer(window: Handle, id: usize) -> i32;
+        fn SetWindowTextW(window: Handle, text: *const u16) -> i32;
+        fn FillRect(dc: Handle, rect: *const Rect, brush: Handle) -> i32;
         fn MonitorFromWindow(window: Handle, flags: u32) -> Handle;
         fn GetMonitorInfoW(monitor: Handle, info: *mut Monitor) -> i32;
         fn SetWindowPos(
@@ -952,6 +994,180 @@ mod native {
             h: i32,
             flags: u32,
         ) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn CreateSolidBrush(color: u32) -> Handle;
+        fn DeleteObject(object: Handle) -> i32;
+    }
+
+    struct SubclassState {
+        hwnd: Handle,
+        prev_proc: isize,
+        bg_brush: Handle,
+        in_modal: bool,
+        busy: bool,
+        callback: *mut dyn FnMut(bool),
+    }
+
+    thread_local! {
+        static SUBCLASS: Cell<*mut SubclassState> = const { Cell::new(ptr::null_mut()) };
+    }
+
+    unsafe extern "system" fn live_wndproc(
+        window: Handle,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        let state_ptr = SUBCLASS.with(Cell::get);
+        if state_ptr.is_null() {
+            return 0;
+        }
+        let state = unsafe { &mut *state_ptr };
+        if state.hwnd != window {
+            return unsafe { CallWindowProcW(state.prev_proc, window, msg, wparam, lparam) };
+        }
+        let invoke = |state: &mut SubclassState, resized: bool| {
+            if state.busy || state.callback.is_null() {
+                return;
+            }
+            state.busy = true;
+            unsafe { (&mut *state.callback)(resized) };
+            state.busy = false;
+        };
+        match msg {
+            WM_ERASEBKGND => {
+                let mut rect = Rect::default();
+                unsafe {
+                    if GetClientRect(window, &mut rect) != 0 && !state.bg_brush.is_null() {
+                        FillRect(wparam as Handle, &rect, state.bg_brush);
+                    }
+                }
+                1
+            }
+            WM_ENTERSIZEMOVE => {
+                state.in_modal = true;
+                unsafe { SetTimer(window, LIVE_TIMER_ID, 8, ptr::null_mut()) };
+                unsafe { CallWindowProcW(state.prev_proc, window, msg, wparam, lparam) }
+            }
+            WM_EXITSIZEMOVE => {
+                state.in_modal = false;
+                unsafe { KillTimer(window, LIVE_TIMER_ID) };
+                let result =
+                    unsafe { CallWindowProcW(state.prev_proc, window, msg, wparam, lparam) };
+                invoke(state, true);
+                result
+            }
+            WM_TIMER if wparam == LIVE_TIMER_ID => {
+                invoke(state, false);
+                0
+            }
+            WM_SIZE => {
+                let result =
+                    unsafe { CallWindowProcW(state.prev_proc, window, msg, wparam, lparam) };
+                if wparam != SIZE_MINIMIZED {
+                    invoke(state, true);
+                }
+                result
+            }
+            WM_DPICHANGED => {
+                let suggested = lparam as *const Rect;
+                if !suggested.is_null() {
+                    let r = unsafe { *suggested };
+                    unsafe {
+                        SetWindowPos(
+                            window,
+                            ptr::null_mut(),
+                            r.left,
+                            r.top,
+                            r.right - r.left,
+                            r.bottom - r.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                let result =
+                    unsafe { CallWindowProcW(state.prev_proc, window, msg, wparam, lparam) };
+                invoke(state, true);
+                result
+            }
+            _ => unsafe { CallWindowProcW(state.prev_proc, window, msg, wparam, lparam) },
+        }
+    }
+
+    pub(in crate::commands::play) struct LiveSubclass {
+        state: Box<SubclassState>,
+    }
+
+    impl LiveSubclass {
+        pub(in crate::commands::play) fn install(window: &Window) -> Self {
+            let handle = window.get_window_handle();
+            // Dark window background (#0B0D0F) prevents white flash during rapid resize.
+            let bg_brush = unsafe { CreateSolidBrush(0x000f_0d0b) };
+            let mut state = Box::new(SubclassState {
+                hwnd: handle,
+                prev_proc: 0,
+                bg_brush,
+                in_modal: false,
+                busy: false,
+                callback: ptr::null_mut::<fn(bool)>() as *mut dyn FnMut(bool),
+            });
+            let prev = unsafe {
+                SetWindowLongPtrW(handle, GWLP_WNDPROC, live_wndproc as *const () as isize)
+            };
+            state.prev_proc = prev;
+            SUBCLASS.with(|cell| cell.set(&mut *state as *mut SubclassState));
+            Self { state }
+        }
+    }
+
+    impl Drop for LiveSubclass {
+        fn drop(&mut self) {
+            unsafe {
+                KillTimer(self.state.hwnd, LIVE_TIMER_ID);
+                if self.state.prev_proc != 0 {
+                    SetWindowLongPtrW(self.state.hwnd, GWLP_WNDPROC, self.state.prev_proc);
+                }
+                if !self.state.bg_brush.is_null() {
+                    DeleteObject(self.state.bg_brush);
+                }
+            }
+            SUBCLASS.with(|cell| {
+                if cell.get() == (&mut *self.state as *mut SubclassState) {
+                    cell.set(ptr::null_mut());
+                }
+            });
+        }
+    }
+
+    pub(in crate::commands::play) fn poll_events(
+        window: &mut Window,
+        on_live: &mut dyn FnMut(bool),
+    ) {
+        let state_ptr = SUBCLASS.with(Cell::get);
+        if state_ptr.is_null() {
+            window.update();
+            return;
+        }
+        struct Reset(*mut SubclassState);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                unsafe {
+                    (*self.0).callback = ptr::null_mut::<fn(bool)>() as *mut dyn FnMut(bool);
+                }
+            }
+        }
+        unsafe {
+            // Erase lifetime only for the duration of `window.update()`; Reset clears it on exit.
+            (*state_ptr).callback =
+                std::mem::transmute::<*mut dyn FnMut(bool), *mut (dyn FnMut(bool) + 'static)>(
+                    on_live as *mut dyn FnMut(bool),
+                );
+        }
+        let _reset = Reset(state_ptr);
+        window.update();
     }
 
     pub(super) fn animations_enabled() -> bool {
@@ -967,11 +1183,43 @@ mod native {
         }
     }
 
-    pub(in crate::commands::play) fn scale(window: &Window) -> f32 {
+    pub(in crate::commands::play) fn client_size_hwnd(hwnd: Hwnd) -> (usize, usize) {
+        let mut rect = Rect::default();
+        if unsafe { GetClientRect(hwnd.raw(), &mut rect) } != 0 {
+            (
+                (rect.right - rect.left).max(0) as usize,
+                (rect.bottom - rect.top).max(0) as usize,
+            )
+        } else {
+            (0, 0)
+        }
+    }
+
+    pub(in crate::commands::play) fn client_size(window: &Window) -> (usize, usize) {
+        let size = client_size_hwnd(hwnd(window));
+        if size.0 > 0 && size.1 > 0 {
+            size
+        } else {
+            window.get_size()
+        }
+    }
+
+    pub(in crate::commands::play) fn scale_hwnd(hwnd: Hwnd) -> f32 {
         if option_env!("RENDOM_PLAY_IRIS_RASTER_PROOF") == Some("1") {
             return 1.0;
         }
-        unsafe { GetDpiForWindow(window.get_window_handle()).max(96) as f32 / 96.0 }
+        unsafe { GetDpiForWindow(hwnd.raw()).max(96) as f32 / 96.0 }
+    }
+
+    pub(in crate::commands::play) fn scale(window: &Window) -> f32 {
+        scale_hwnd(hwnd(window))
+    }
+
+    pub(in crate::commands::play) fn set_title_hwnd(hwnd: Hwnd, title: &str) {
+        let wide: Vec<u16> = title.encode_utf16().chain([0]).collect();
+        unsafe {
+            SetWindowTextW(hwnd.raw(), wide.as_ptr());
+        }
     }
 
     pub(in crate::commands::play) fn screen() -> (usize, usize, f32) {
@@ -1093,10 +1341,35 @@ mod native {
 
     use minifb::Window;
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(in crate::commands::play) struct Hwnd;
+
+    pub(in crate::commands::play) struct LiveSubclass;
+    impl LiveSubclass {
+        pub(in crate::commands::play) fn install(_: &Window) -> Self {
+            Self
+        }
+    }
+    pub(in crate::commands::play) fn hwnd(_: &Window) -> Hwnd {
+        Hwnd
+    }
+    pub(in crate::commands::play) fn poll_events(window: &mut Window, _: &mut dyn FnMut(bool)) {
+        window.update();
+    }
     pub(in crate::commands::play) fn prepare() {}
+    pub(in crate::commands::play) fn client_size_hwnd(_: Hwnd) -> (usize, usize) {
+        (0, 0)
+    }
+    pub(in crate::commands::play) fn client_size(window: &Window) -> (usize, usize) {
+        window.get_size()
+    }
+    pub(in crate::commands::play) fn scale_hwnd(_: Hwnd) -> f32 {
+        1.0
+    }
     pub(in crate::commands::play) fn scale(_: &Window) -> f32 {
         1.0
     }
+    pub(in crate::commands::play) fn set_title_hwnd(_: Hwnd, _: &str) {}
     #[derive(Default)]
     pub(super) struct Display;
     pub(in crate::commands::play) fn screen() -> (usize, usize, f32) {

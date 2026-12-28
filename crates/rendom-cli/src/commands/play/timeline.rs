@@ -272,6 +272,7 @@ pub(super) struct Layout {
     inset: i32,
     gap: i32,
     narrow: bool,
+    compact: bool,
 }
 
 impl Layout {
@@ -279,6 +280,9 @@ impl Layout {
         let px = |value: f32| (value * scale).round() as i32;
         let width = size.0 as i32;
         let height = px(ROW_HEIGHT);
+        if size.1 < height as usize {
+            return None;
+        }
         let narrow = width < px(1600.0);
         let choose = |(small, large)| px(if narrow { small } else { large });
         let inset = choose(ROW_INSET);
@@ -286,16 +290,34 @@ impl Layout {
         let left = inset + px(5.0 * TRANSPORT_TARGET + 4.0 * TRANSPORT_GAP) + gap;
         let controls = px(CONTROL_WIDTHS.iter().sum::<f32>()) + 3 * gap;
         let right = width - inset - controls - 3 * gap - px(TIME_GROUP + TIME_SEPARATOR_WIDTH);
-        (left + px(PLAYHEAD_CATCH) < right && size.1 >= height as usize).then_some(Self {
+        if left + px(PLAYHEAD_CATCH) < right {
+            return Some(Self {
+                width,
+                top: size.1 as i32 - height,
+                height,
+                scale,
+                left,
+                right,
+                inset,
+                gap,
+                narrow,
+                compact: false,
+            });
+        }
+        // Compact small-window bar: Play/Pause + scrub rail + Fullscreen so small sizes stay live.
+        let compact_left = inset + px(TRANSPORT_TARGET) + gap;
+        let compact_right = width - inset - px(CONTROL_WIDTHS[3]) - gap;
+        (compact_left + px(PLAYHEAD_CATCH) < compact_right).then_some(Self {
             width,
             top: size.1 as i32 - height,
             height,
             scale,
-            left,
-            right,
+            left: compact_left,
+            right: compact_right,
             inset,
             gap,
-            narrow,
+            narrow: true,
+            compact: true,
         })
     }
 
@@ -400,7 +422,7 @@ impl Layout {
             }
         }
         let (tx, ty) = self.top_group();
-        if (ty..ty + self.px(TOP_CONTROL_HEIGHT)).contains(&y) {
+        if tx >= self.inset && (ty..ty + self.px(TOP_CONTROL_HEIGHT)).contains(&y) {
             let view = self.px(VIEW_WIDTH);
             if contains((tx, view)) {
                 return Some(Choice::Menu(Menu::View));
@@ -413,20 +435,30 @@ impl Layout {
         }
         let button_top = self.top + (self.height - self.px(CONTROL_HEIGHT)) / 2;
         if (button_top..button_top + self.px(CONTROL_HEIGHT)).contains(&y) {
-            for (bounds, button) in self.transport().into_iter().zip(TRANSPORT) {
-                if contains(bounds) {
-                    return Some(Choice::Transport(button));
+            if self.compact {
+                if contains((self.inset, self.px(TRANSPORT_TARGET))) {
+                    return Some(Choice::Transport(Transport::Play));
                 }
-            }
-            let actions = [
-                Choice::Menu(Menu::Quality),
-                Choice::Menu(Menu::Resolution),
-                Choice::Pixels,
-                Choice::Fullscreen,
-            ];
-            for (bounds, action) in self.controls().into_iter().zip(actions) {
-                if contains(bounds) {
-                    return Some(action);
+                let fs_w = self.px(CONTROL_WIDTHS[3]);
+                if contains((self.width - self.inset - fs_w, fs_w)) {
+                    return Some(Choice::Fullscreen);
+                }
+            } else {
+                for (bounds, button) in self.transport().into_iter().zip(TRANSPORT) {
+                    if contains(bounds) {
+                        return Some(Choice::Transport(button));
+                    }
+                }
+                let actions = [
+                    Choice::Menu(Menu::Quality),
+                    Choice::Menu(Menu::Resolution),
+                    Choice::Pixels,
+                    Choice::Fullscreen,
+                ];
+                for (bounds, action) in self.controls().into_iter().zip(actions) {
+                    if contains(bounds) {
+                        return Some(action);
+                    }
                 }
             }
         }
@@ -545,7 +577,7 @@ fn rounded(canvas: &mut Canvas, x: i32, y: i32, w: i32, h: i32, r: i32, colour: 
 
 fn paint_transport(canvas: &mut Canvas, layout: Layout, view: &View<'_>) {
     let px = |u| layout.px(u);
-    for ((x, width), button) in layout.transport().into_iter().zip(TRANSPORT) {
+    let draw_button = |canvas: &mut Canvas, (x, width): (i32, i32), button: Transport| {
         let action = Some(Choice::Transport(button));
         if let Some(colour) = state_fill(view, action, false) {
             rounded(
@@ -577,6 +609,13 @@ fn paint_transport(canvas: &mut Canvas, layout: Layout, view: &View<'_>) {
                 MAIN_TEXT
             },
         );
+    };
+    if layout.compact {
+        draw_button(canvas, (layout.inset, px(TRANSPORT_TARGET)), Transport::Play);
+    } else {
+        for (bounds, button) in layout.transport().into_iter().zip(TRANSPORT) {
+            draw_button(canvas, bounds, button);
+        }
     }
 }
 
@@ -1356,101 +1395,131 @@ impl Timeline {
                 Canvas::new(size.0 as u32, layout.height as u32, bg)?.with_background_alpha(base);
             paint_transport(&mut canvas, layout, &view);
             loop_hint = paint_ruler(font, &mut canvas, layout, &view);
-            let y = px((ROW_HEIGHT - 16.0) / 2.0);
-            let time = format!("{:.3} s", f64::from(view.frame) / view.span.fps);
-            let x = layout.right + layout.gap;
-            let number_size = TIME_LABEL * scale;
-            let end = tabular(font, &mut canvas, x, y, &time, number_size, MAIN_TEXT);
-            tabular(
-                font,
-                &mut canvas,
-                end + px(BADGE_GAP),
-                y,
-                &format!("F {:05}", view.frame),
-                number_size,
-                SECONDARY_TEXT,
-            );
-            let separator = x + px(TIME_GROUP) + layout.gap;
-            canvas.fill_rect(
-                separator,
-                px((ROW_HEIGHT - TIME_SEPARATOR_HEIGHT) / 2.0),
-                px(TIME_SEPARATOR_WIDTH).max(1),
-                px(TIME_SEPARATOR_HEIGHT),
-                PANEL_EDGE,
-            );
-            let captions = [
-                quality_label(view.controls.selected).to_owned(),
-                resolution_label(view.controls.resolution),
-                "1:1".to_owned(),
-                String::new(),
-            ];
-            let choices = [
-                Choice::Menu(Menu::Quality),
-                Choice::Menu(Menu::Resolution),
-                Choice::Pixels,
-                Choice::Fullscreen,
-            ];
             let top = px((ROW_HEIGHT - CONTROL_HEIGHT) / 2.0);
-            for (index, ((x, width), text)) in
-                layout.controls().into_iter().zip(captions).enumerate()
-            {
-                let action = choices[index];
-                let open = matches!(action, Choice::Menu(menu) if view.controls.menu == Some(menu));
-                let selected = action == Choice::Pixels && view.controls.pixels;
-                let fill = state_fill(&view, Some(action), selected).or(open.then_some(HOVER_FILL));
-                if let Some(colour) = fill {
+            if layout.compact {
+                let fs_w = px(CONTROL_WIDTHS[3]);
+                let fs_x = layout.width - layout.inset - fs_w;
+                if let Some(colour) = state_fill(&view, Some(Choice::Fullscreen), false) {
                     rounded(
                         &mut canvas,
-                        x,
+                        fs_x,
                         top,
-                        width,
+                        fs_w,
                         px(CONTROL_HEIGHT),
                         px(BUTTON_RADIUS),
                         colour,
                     );
                 }
-                let colour = if selected { ACTIVE_ORANGE } else { MAIN_TEXT };
-                if index < 3 {
-                    let text_x = if index == 2 {
-                        x + (width - font.measure(&text, MAIN_LABEL * scale).0 as i32) / 2
-                    } else {
-                        x + px(MENU_ITEM_PAD)
-                    };
-                    font.draw(
-                        &mut canvas,
-                        text_x,
-                        px((ROW_HEIGHT - 18.0) / 2.0),
-                        &text,
-                        MAIN_LABEL * scale,
-                        colour,
-                    );
-                    if index < 2 {
-                        let icon = if open {
-                            &icons::CHEVRON_UP
+                let icon = if view.controls.fullscreen {
+                    &icons::FULLSCREEN_EXIT
+                } else {
+                    &icons::FULLSCREEN
+                };
+                icon.paint(
+                    &mut canvas,
+                    fs_x + fs_w / 2,
+                    layout.height / 2,
+                    px(ICON_SIZE),
+                    SECONDARY_TEXT,
+                );
+            } else {
+                let y = px((ROW_HEIGHT - 16.0) / 2.0);
+                let time = format!("{:.3} s", f64::from(view.frame) / view.span.fps);
+                let x = layout.right + layout.gap;
+                let number_size = TIME_LABEL * scale;
+                let end = tabular(font, &mut canvas, x, y, &time, number_size, MAIN_TEXT);
+                tabular(
+                    font,
+                    &mut canvas,
+                    end + px(BADGE_GAP),
+                    y,
+                    &format!("F {:05}", view.frame),
+                    number_size,
+                    SECONDARY_TEXT,
+                );
+                let separator = x + px(TIME_GROUP) + layout.gap;
+                canvas.fill_rect(
+                    separator,
+                    px((ROW_HEIGHT - TIME_SEPARATOR_HEIGHT) / 2.0),
+                    px(TIME_SEPARATOR_WIDTH).max(1),
+                    px(TIME_SEPARATOR_HEIGHT),
+                    PANEL_EDGE,
+                );
+                let captions = [
+                    quality_label(view.controls.selected).to_owned(),
+                    resolution_label(view.controls.resolution),
+                    "1:1".to_owned(),
+                    String::new(),
+                ];
+                let choices = [
+                    Choice::Menu(Menu::Quality),
+                    Choice::Menu(Menu::Resolution),
+                    Choice::Pixels,
+                    Choice::Fullscreen,
+                ];
+                for (index, ((x, width), text)) in
+                    layout.controls().into_iter().zip(captions).enumerate()
+                {
+                    let action = choices[index];
+                    let open =
+                        matches!(action, Choice::Menu(menu) if view.controls.menu == Some(menu));
+                    let selected = action == Choice::Pixels && view.controls.pixels;
+                    let fill =
+                        state_fill(&view, Some(action), selected).or(open.then_some(HOVER_FILL));
+                    if let Some(colour) = fill {
+                        rounded(
+                            &mut canvas,
+                            x,
+                            top,
+                            width,
+                            px(CONTROL_HEIGHT),
+                            px(BUTTON_RADIUS),
+                            colour,
+                        );
+                    }
+                    let colour = if selected { ACTIVE_ORANGE } else { MAIN_TEXT };
+                    if index < 3 {
+                        let text_x = if index == 2 {
+                            x + (width - font.measure(&text, MAIN_LABEL * scale).0 as i32) / 2
                         } else {
-                            &icons::CHEVRON_DOWN
+                            x + px(MENU_ITEM_PAD)
+                        };
+                        font.draw(
+                            &mut canvas,
+                            text_x,
+                            px((ROW_HEIGHT - 18.0) / 2.0),
+                            &text,
+                            MAIN_LABEL * scale,
+                            colour,
+                        );
+                        if index < 2 {
+                            let icon = if open {
+                                &icons::CHEVRON_UP
+                            } else {
+                                &icons::CHEVRON_DOWN
+                            };
+                            icon.paint(
+                                &mut canvas,
+                                x + width - px(TOP_CONTROL_PAD),
+                                layout.height / 2,
+                                px(CHEVRON_SIZE),
+                                SECONDARY_TEXT,
+                            );
+                        }
+                    } else {
+                        let icon = if view.controls.fullscreen {
+                            &icons::FULLSCREEN_EXIT
+                        } else {
+                            &icons::FULLSCREEN
                         };
                         icon.paint(
                             &mut canvas,
-                            x + width - px(TOP_CONTROL_PAD),
+                            x + width / 2,
                             layout.height / 2,
-                            px(CHEVRON_SIZE),
+                            px(ICON_SIZE),
                             SECONDARY_TEXT,
                         );
                     }
-                } else {
-                    let icon = if view.controls.fullscreen {
-                        &icons::FULLSCREEN_EXIT
-                    } else {
-                        &icons::FULLSCREEN
-                    };
-                    icon.paint(
-                        &mut canvas,
-                        x + width / 2,
-                        layout.height / 2,
-                        px(ICON_SIZE),
-                        SECONDARY_TEXT,
-                    );
                 }
             }
             panels.push(
@@ -1518,7 +1587,7 @@ impl Timeline {
             );
         }
 
-        if view.opacity != 0 {
+        if view.opacity != 0 && layout.top_group().0 >= layout.inset {
             let (x, y) = layout.top_group();
             let top_height = px(TOP_CONTROL_HEIGHT);
             let view_width = px(VIEW_WIDTH);
