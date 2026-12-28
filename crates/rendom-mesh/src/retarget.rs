@@ -3,6 +3,9 @@
 //! All internal math operates in `f64` in engine axes (`+X` right, `-Y` front / `+Y` character forward,
 //! `+Z` up) and reuses [`crate::ik`] solvers directly for foot locking and optional hand contact targets.
 
+#[path = "retarget_clearance.rs"]
+mod clearance;
+
 use crate::ik::{
     DEFAULT_LOOK_AT_AIM_AXIS, DEFAULT_LOOK_AT_MAX_ANGLE_DEG, IkKind, ResolvedIk, nearest_bones,
     solve_two_bone_with_reach,
@@ -136,6 +139,9 @@ pub struct RetargetIkConfig {
     /// Maximum leg extension as a fraction of thigh plus shin length (default 1.0).
     #[serde(default = "default_leg_reach")]
     pub leg_reach: f32,
+    /// Minimum gap between lower-leg surfaces, in millimetres. Zero disables clearance.
+    #[serde(default, skip_serializing_if = "zero_gap")]
+    pub leg_gap_mm: f32,
     /// Manual sole pitch correction in degrees for left/right. Null estimates from the clip.
     #[serde(default)]
     pub foot_pitch_degrees: [Option<f32>; 2],
@@ -148,6 +154,10 @@ pub struct RetargetIkConfig {
     /// Optional hand contact IK settings.
     #[serde(default)]
     pub hands: HandIkConfig,
+}
+
+fn zero_gap(gap: &f32) -> bool {
+    *gap == 0.0
 }
 
 fn default_leg_reach() -> f32 {
@@ -175,6 +185,7 @@ impl Default for RetargetIkConfig {
             plant_speed: DEFAULT_PLANT_SPEED,
             plant_height: DEFAULT_PLANT_HEIGHT,
             leg_reach: default_leg_reach(),
+            leg_gap_mm: 0.0,
             foot_pitch_degrees: [None; 2],
             toe_bend_max_degrees: ToeBendLimit::default(),
             planted_side_roll: 0.0,
@@ -1551,6 +1562,17 @@ impl RetargetSession {
         map: &RetargetMap,
         clip_index: usize,
     ) -> Result<Self, Error> {
+        Self::with_target_triangles(source, target, map, clip_index, &[])
+    }
+
+    /// Compiles a session with target triangles for optional lower-leg clearance.
+    pub fn with_target_triangles(
+        source: Skeleton,
+        target: Skeleton,
+        map: &RetargetMap,
+        clip_index: usize,
+        triangles: &[[u32; 3]],
+    ) -> Result<Self, Error> {
         if clip_index >= source.clips.len() {
             let names: Vec<&str> = source.clips.iter().map(|c| c.name.as_str()).collect();
             return Err(Error::new(
@@ -1716,6 +1738,14 @@ impl RetargetSession {
         } else {
             legs.iter().map(|leg| leg.rest_length_ratio).sum::<f64>() / legs.len() as f64
         };
+        if !map.ik.leg_gap_mm.is_finite() || map.ik.leg_gap_mm < 0.0 {
+            return Err(Error::new(
+                Failure::Usage,
+                "retarget.leg_gap_mm",
+                "ik.leg_gap_mm must be a finite nonnegative distance",
+                "use 0 to disable lower-leg clearance",
+            ));
+        }
         let leg_reach = f64::from(map.ik.leg_reach);
         if !(0.0 < leg_reach && leg_reach <= 1.0) {
             return Err(Error::new(
@@ -1844,7 +1874,7 @@ impl RetargetSession {
         session.calibrate_foot_pitch(map.ik.foot_pitch_degrees);
         session.calibrate_toes();
         if session.feet && session.plant_lock && session.legs.iter().any(|leg| !leg.sole.is_empty()) {
-            session.prepare_contact_track();
+            session.prepare_contact_track(triangles, f64::from(map.ik.leg_gap_mm) / 1000.0);
         } else {
             session.prepare_foot_locks();
         }
@@ -2400,7 +2430,7 @@ impl RetargetSession {
         offset
     }
 
-    fn prepare_contact_track(&mut self) {
+    fn prepare_contact_track(&mut self, triangles: &[[u32; 3]], leg_gap: f64) {
         const HZ: f32 = 48.0;
         let times = sample_times(self.duration(), HZ);
         let mut frames = Vec::with_capacity(times.len());
@@ -3136,7 +3166,10 @@ impl RetargetSession {
         let mut height: Vec<_> = track.iter().map(|frame| frame[0]).collect();
         height.sort_by(f64::total_cmp);
         self.pelvis_height_constant = percentile(&height, 0.5);
-        self.contact_track = times.into_iter().zip(track).collect();
+        self.contact_track = times.iter().copied().zip(track).collect();
+        if leg_gap > 0.0 && !triangles.is_empty() {
+            clearance::prepare(self, triangles, leg_gap, &times, &frames);
+        }
     }
 
     fn bridge_walking_support(

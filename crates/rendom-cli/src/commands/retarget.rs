@@ -197,7 +197,7 @@ fn run(index: usize, rest: &[String], work: fn(&Words) -> Answer) -> Envelope {
     }
 }
 
-fn read_skeleton(path: &Path, label: &str) -> Result<(Bytes, rendom_mesh::Skeleton), Error> {
+fn read_skeleton(path: &Path, label: &str) -> Result<(Bytes, rendom_mesh::Skeleton, Vec<[u32; 3]>), Error> {
     let bytes = Bytes::read(path)?;
     let mesh = Mesh::of(&bytes)?;
     let skel = mesh.skeleton.ok_or_else(|| {
@@ -208,7 +208,7 @@ fn read_skeleton(path: &Path, label: &str) -> Result<(Bytes, rendom_mesh::Skelet
             "use a rigged .glb/.gltf mesh with a skin",
         )
     })?;
-    Ok((bytes, skel))
+    Ok((bytes, skel, mesh.triangles))
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
@@ -257,8 +257,8 @@ fn map_cmd(words: &Words) -> Answer {
     let tgt_path = Path::new(tgt_str);
     let out_path = Path::new(out_str);
 
-    let (_, src_skel) = read_skeleton(src_path, "source")?;
-    let (_, tgt_skel) = read_skeleton(tgt_path, "target")?;
+    let (_, src_skel, _) = read_skeleton(src_path, "source")?;
+    let (_, tgt_skel, _) = read_skeleton(tgt_path, "target")?;
 
     let override_cfg = match words.get("--override") {
         Some(ov_str) => {
@@ -317,8 +317,8 @@ fn clip_cmd(words: &Words) -> Answer {
     let out_path = Path::new(out_str);
 
     let start = Instant::now();
-    let (_, src_skel) = read_skeleton(src_path, "source")?;
-    let (tgt_bytes, tgt_skel) = read_skeleton(tgt_path, "target")?;
+    let (_, src_skel, _) = read_skeleton(src_path, "source")?;
+    let (tgt_bytes, tgt_skel, triangles) = read_skeleton(tgt_path, "target")?;
 
     let map = match words.get("--map") {
         Some(map_str) => {
@@ -346,7 +346,7 @@ fn clip_cmd(words: &Words) -> Answer {
         )
     })?;
 
-    let session = RetargetSession::new(src_skel, tgt_skel, &map, clip_idx)?;
+    let session = RetargetSession::with_target_triangles(src_skel, tgt_skel, &map, clip_idx, &triangles)?;
     let out_glb = bake_clip_to_glb(&session, &tgt_bytes.file, fps, out_clip_name)?;
     let bake_ms = start.elapsed().as_secs_f64() * 1e3;
     let metrics = session.measure(&map, fps);
