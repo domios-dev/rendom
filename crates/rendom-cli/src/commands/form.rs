@@ -822,6 +822,7 @@ fn sample_scene_views(
         groups: Vec::new(),
         looks: BTreeMap::new(),
         tracks: BTreeMap::new(),
+        links: Vec::new(),
         shots: scene.shots.clone(),
     };
     let cam_only = Some(light_scene);

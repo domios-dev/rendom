@@ -188,7 +188,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["retarget", "joints"],
         topic: "meshes",
         summary: "Fit a rig to named joint positions and bake a .glb clip.",
-        usage: "rendom retarget joints TABLE --to TARGET.glb --out OUT.glb [--map FILE] [--person N] [--fps N] [--lock-feet] [--name NAME]",
+        usage: "rendom retarget joints TABLE --to TARGET.glb --out OUT.glb [--map FILE] [--person N] [--fps N] [--lock-feet] [--ground SCENE.json] [--ground-object NAMES] [--ground-align] [--name NAME]",
         args: &[
             Arg { name: "<table>", value: "", required: true, unit: "path to JSON", default: "none", about: "Table of joint names, parents, times and positions." },
             Arg { name: "--to", value: "FILE", required: true, unit: "path to GLB", default: "none", about: "Target rigged GLB." },
@@ -196,11 +196,14 @@ pub const COMMANDS: &[Command] = &[
             Arg { name: "--map", value: "FILE", required: false, unit: "path to JSON", default: "match names", about: "Map observation names to different target bone names or to local markers." },
             Arg { name: "--person", value: "N", required: false, unit: "zero-based index", default: "0", about: "Person in the table." },
             Arg { name: "--fps", value: "N", required: false, unit: "samples per second", default: "source times", about: "Add interpolated keys at this rate while retaining source keys." },
-            Arg { name: "--lock-feet", value: "", required: false, unit: "", default: "off", about: "Pin detected support to the supplied ground heights." },
+            Arg { name: "--lock-feet", value: "", required: false, unit: "", default: "off", about: "Pin detected support to ground heights and turn weight-bearing ground slides into lifted steps." },
+            Arg { name: "--ground", value: "SCENE.json", required: false, unit: "path to scene JSON", default: "table ground", about: "Sample real tread and floor heights from the scene so soles never dip below a surface." },
+            Arg { name: "--ground-object", value: "NAMES", required: false, unit: "comma-separated object names", default: "all solid, piece and plane objects", about: "Restrict --ground height queries to specific scene objects (e.g. st_st)." },
+            Arg { name: "--ground-align", value: "", required: false, unit: "", default: "off", about: "Rotate tilted ground pieces into their own Z-up gravity frame to match gravity-space joint tables." },
             Arg { name: "--name", value: "NAME", required: false, unit: "clip name", default: "joints", about: "Name for the new clip. Choose a name unused in the target." },
         ],
         example: Example {
-            command: "rendom retarget joints motion.json --to actor.glb --out actor_motion.glb",
+            command: "rendom retarget joints motion.json --to actor.glb --out actor_motion.glb --lock-feet --ground scene.json",
             needs_gpu: false,
             expect: "data.out, data.digest, data.clip, data.metrics.",
         },
@@ -400,6 +403,128 @@ fn clip_cmd(words: &Words) -> Answer {
     Ok((tidy(data), next))
 }
 
+fn q_inv_d(q: [f64; 4]) -> [f64; 4] {
+    [-q[0], -q[1], -q[2], q[3]]
+}
+
+fn q_mul_d(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+fn q_rot_d(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    let tx = 2.0 * (q[1] * v[2] - q[2] * v[1]);
+    let ty = 2.0 * (q[2] * v[0] - q[0] * v[2]);
+    let tz = 2.0 * (q[0] * v[1] - q[1] * v[0]);
+    [
+        v[0] + q[3] * tx + (q[1] * tz - q[2] * ty),
+        v[1] + q[3] * ty + (q[2] * tx - q[0] * tz),
+        v[2] + q[3] * tz + (q[0] * ty - q[1] * tx),
+    ]
+}
+
+fn load_ground_surface(
+    scene_path: &Path,
+    objects_filter: Option<&str>,
+    align: bool,
+    usage: &str,
+) -> Result<rendom_mesh::retarget::joints::GroundSurface, Error> {
+    use rendom_mesh::retarget::joints::{GroundBox, GroundSurface};
+    use rendom_scene::{Build, Scene};
+
+    let text = crate::commands::read_text(scene_path, usage)?;
+    let folder = scene_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let label = shown(scene_path);
+    let scene = Scene::load_bytes(&label, &text, |rel| {
+        std::fs::read(folder.join(rel)).map_err(|e| e.to_string())
+    })?;
+    let wanted: Option<Vec<&str>> = objects_filter.map(|s| {
+        s.split(',')
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .collect()
+    });
+    if let Some(names) = &wanted {
+        for &name in names {
+            if scene.object(name).is_none() {
+                return Err(Error::new(
+                    Failure::NotFound,
+                    "retarget.invalid",
+                    format!("ground object \"{name}\" not found in \"{label}\""),
+                    "check object names with `rendom scene show`",
+                ));
+            }
+        }
+    }
+    let mut raw: Vec<([f64; 3], [f64; 4], [f64; 3])> = Vec::new();
+    for object in &scene.objects {
+        if let Some(names) = &wanted
+            && !names.contains(&object.name.as_str())
+        {
+            continue;
+        }
+        match &object.build {
+            Build::Plane { .. } => {
+                let top = f64::from(object.at[2]) + 0.5 * f64::from(object.size[2]);
+                raw.push((
+                    [f64::from(object.at[0]), f64::from(object.at[1]), top - 0.5],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [
+                        f64::from(object.size[0]).max(1e5) * 0.5,
+                        f64::from(object.size[1]).max(1e5) * 0.5,
+                        0.5,
+                    ],
+                ));
+            }
+            Build::Pieces { .. } | Build::Solid { .. } => {
+                if let Some((table, _)) = object.pieces() {
+                    for piece in table.pieces(object.id())? {
+                        raw.push((
+                            piece.rest_place.map(f64::from),
+                            piece.rest_turn.map(f64::from),
+                            piece.full_size.map(|v| 0.5 * f64::from(v).abs()),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let align_inv = if align {
+        raw.first().map(|(_, q, _)| q_inv_d(*q))
+    } else {
+        None
+    };
+    let boxes = raw
+        .into_iter()
+        .map(|(center, turn, half)| {
+            if let Some(inv) = align_inv {
+                let c = q_rot_d(inv, center);
+                let rel_turn = q_mul_d(inv, turn);
+                GroundBox {
+                    center: c,
+                    inv_turn: q_inv_d(rel_turn),
+                    half,
+                }
+            } else {
+                GroundBox {
+                    center,
+                    inv_turn: q_inv_d(turn),
+                    half,
+                }
+            }
+        })
+        .collect();
+    Ok(GroundSurface { boxes })
+}
+
 fn joints_cmd(words: &Words) -> Answer {
     let [table] = words.exactly("TABLE")?;
     let target = Path::new(words.get("--to").ok_or_else(|| words.wrong("missing required --to TARGET.glb"))?);
@@ -415,9 +540,26 @@ fn joints_cmd(words: &Words) -> Answer {
         Some(path) => serde_json::from_str(&crate::commands::read_text(Path::new(path), words.usage)?).map_err(bad_json)?,
         None => rendom_mesh::retarget::joints::JointMap::default(),
     };
+    let ground = match words.get("--ground") {
+        Some(path) => Some(load_ground_surface(
+            Path::new(path),
+            words.get("--ground-object"),
+            words.has("--ground-align"),
+            words.usage,
+        )?),
+        None => None,
+    };
     let (bytes, skeleton, _) = read_skeleton(target, "target")?;
-    let (glb, metrics) = rendom_mesh::retarget::joints::bake(
-        &table, &skeleton, &bytes.file, &map, person, fps, words.has("--lock-feet"), clip,
+    let (glb, metrics) = rendom_mesh::retarget::joints::bake_with_ground(
+        &table,
+        &skeleton,
+        &bytes.file,
+        &map,
+        person,
+        fps,
+        words.has("--lock-feet"),
+        ground.as_ref(),
+        clip,
     )?;
     write_atomic(out, &glb)?;
     Ok((json!({

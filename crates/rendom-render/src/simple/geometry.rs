@@ -20,7 +20,8 @@ use rendom_graph::{BufferId, Finished, Graph as Passes};
 use rendom_letters::DistanceLayer;
 use rendom_look::{MeshSkins, Numbers as Track, asks_for_skins};
 use rendom_mesh::{
-    Bytes, IkConstraint, Mesh, ResolvedIk, RetargetMap, RetargetSession, world_to_mesh_point,
+    Bytes, HandLinkChain, HandLinkParams, IkConstraint, Mesh, ResolvedIk, RetargetMap,
+    RetargetSession, RigTransform, solve_two_rig_hand_link_locals, world_to_mesh_point,
 };
 use rayon::prelude::*;
 use std::cell::RefCell;
@@ -42,6 +43,61 @@ struct ActorIk {
     name: String,
     space: IkSpace,
     base: ResolvedIk,
+}
+
+/// One resolved two-rig contact link (such as holding hands) coupling two [`SkinnedActor`]s.
+struct ActorLink {
+    actor_a: usize,
+    chain_a: HandLinkChain,
+    actor_b: usize,
+    chain_b: HandLinkChain,
+    from_tick: Option<i64>,
+    to_tick: Option<i64>,
+    fade_sec: f32,
+    bias: f32,
+    pull: f32,
+    weight: f32,
+}
+
+fn link_weight_at(link: &ActorLink, tick: Tick) -> f32 {
+    if link.weight <= 0.0 || !link.weight.is_finite() {
+        return 0.0;
+    }
+    let smooth = |x: f32| {
+        let t = x.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let fade_ticks = (link.fade_sec.max(0.0) * 48_000.0) as f64;
+    let t = tick.0 as f64;
+    let in_w = match link.from_tick {
+        Some(from) => {
+            let f = from as f64;
+            if t < f {
+                return 0.0;
+            }
+            if fade_ticks > 1.0 {
+                smooth(((t - f) / fade_ticks) as f32)
+            } else {
+                1.0
+            }
+        }
+        None => 1.0,
+    };
+    let out_w = match link.to_tick {
+        Some(to) => {
+            let e = to as f64;
+            if t > e {
+                return 0.0;
+            }
+            if fade_ticks > 1.0 {
+                smooth(((e - t) / fade_ticks) as f32)
+            } else {
+                1.0
+            }
+        }
+        None => 1.0,
+    };
+    link.weight * in_w.min(out_w)
 }
 
 /// One skinned mesh object in the scene, driven per sample by its glTF clip (or live retarget session),
@@ -177,6 +233,101 @@ fn actor_sample(actor: &SkinnedActor, state: &FrameState, world_box: WorldBox) -
     Sample { bones, clock, space: world_box }
 }
 
+/// Evaluates per-node locals and worlds for a clip-based [`SkinnedActor`] so two-rig links can
+/// couple its arm/shoulder hierarchy in world space before generating skinning matrices.
+fn actor_locals_and_worlds(
+    actor: &SkinnedActor,
+    state: &FrameState,
+    world_box: WorldBox,
+) -> (Vec<[[f64; 4]; 4]>, Vec<[[f64; 4]; 4]>, AnimationClock) {
+    let t_sec = state.tick.0 as f32 / 48_000.0;
+    let val_key = |key: &str| state.values.iter().find(|(k, _)| k.as_str() == key).map(|(_, v)| *v);
+    let val = |actor: &SkinnedActor, suffix: &str| val_key(&format!("{}.{suffix}", actor.name));
+    let skeleton = actor
+        .mesh
+        .skeleton
+        .as_ref()
+        .expect("SkinnedActor always carries a skeleton");
+    let looping = actor.hang.is_none();
+    let (clip_opt, anim_t, duration) = if skeleton.clips.is_empty() {
+        (None, 0.0, 0.0)
+    } else {
+        let clip = val(actor, "clip")
+            .map_or(0, |v| v.max(0.0).round() as usize)
+            .min(skeleton.clips.len() - 1);
+        let dur = skeleton.clips[clip].duration;
+        let anim_t = match val(actor, "time") {
+            Some(explicit) => explicit,
+            None => {
+                let pace = val(actor, "pace").unwrap_or(1.0);
+                let phase = val(actor, "phase").unwrap_or(0.0);
+                t_sec * pace + phase * dur
+            }
+        };
+        (Some(clip), anim_t, dur)
+    };
+    let mut resolved = Vec::with_capacity(actor.ik.len());
+    if !actor.ik.is_empty() {
+        let mesh_middle = actor.mesh.middle();
+        let mesh_size = actor.mesh.size();
+        for entry in &actor.ik {
+            let prefix = format!("{}.ik.{}", actor.name, entry.name);
+            let mut target = [
+                val_key(&format!("{prefix}.x")).unwrap_or(entry.base.target[0]),
+                val_key(&format!("{prefix}.y")).unwrap_or(entry.base.target[1]),
+                val_key(&format!("{prefix}.z")).unwrap_or(entry.base.target[2]),
+            ];
+            let weight = val_key(&format!("{prefix}.weight")).unwrap_or(entry.base.weight);
+            let px = val_key(&format!("{prefix}.pole.x"));
+            let py = val_key(&format!("{prefix}.pole.y"));
+            let pz = val_key(&format!("{prefix}.pole.z"));
+            let mut pole = if px.is_some() || py.is_some() || pz.is_some() {
+                let base_p = entry.base.pole.unwrap_or([0.0; 3]);
+                Some([
+                    px.unwrap_or(base_p[0]),
+                    py.unwrap_or(base_p[1]),
+                    pz.unwrap_or(base_p[2]),
+                ])
+            } else {
+                entry.base.pole
+            };
+            if entry.space == IkSpace::World {
+                target = world_to_mesh_point(
+                    target,
+                    world_box.middle,
+                    world_box.turn,
+                    world_box.size,
+                    mesh_middle,
+                    mesh_size,
+                );
+                pole = pole.map(|p| {
+                    world_to_mesh_point(
+                        p,
+                        world_box.middle,
+                        world_box.turn,
+                        world_box.size,
+                        mesh_middle,
+                        mesh_size,
+                    )
+                });
+            }
+            resolved.push(ResolvedIk {
+                target,
+                pole,
+                weight,
+                ..entry.base.clone()
+            });
+        }
+    }
+    let (locals, worlds) = skeleton.eval_locals_and_worlds_with_ik(clip_opt, anim_t, looping, &resolved);
+    let clock = AnimationClock {
+        clip: clip_opt,
+        time: anim_t,
+        duration: if looping { duration } else { 0.0 },
+    };
+    (locals, worlds, clock)
+}
+
 /// Loads a retarget source `.glb`/`.gltf` reusing `cache.meshes` so clip changes in `rendom serve`
 /// never re-read the source rig from disk or rebuild GPU BLASes/shaders.
 fn load_retarget_source(
@@ -300,6 +451,8 @@ pub struct Geometry {
     groups: Vec<parts::Group>,
     /// Skinned mesh actors in the exact order of `rendom_geometry`'s skinning actors.
     skinned: Vec<SkinnedActor>,
+    /// Pre-validated two-rig contact links (holding hands) resolved to indices in `skinned`.
+    links: Vec<ActorLink>,
     cloth_history: Histories,
     cloth_meshes: BTreeMap<Digest, Arc<Mesh>>,
     hanging_lights: BTreeMap<Name, Vec3>,
@@ -1161,10 +1314,64 @@ impl Geometry {
                 Some((digest, Arc::clone(meshes.get(&digest)?)))
             }).collect()
         };
+        let mut links = Vec::with_capacity(scene.links.len());
+        for link in &scene.links {
+            let find_actor = |name: &Name| {
+                skinned
+                    .iter()
+                    .position(|a| a.name.as_str() == name.as_str())
+                    .ok_or_else(|| {
+                        Error::new(
+                            Failure::Refused,
+                            "ik.no_skeleton",
+                            format!(
+                                "link \"{}\" references \"{}\" which is not a skinned mesh",
+                                link.name, name
+                            ),
+                            "link only rigged .glb/.gltf mesh objects with skins",
+                        )
+                    })
+            };
+            let actor_a = find_actor(&link.a)?;
+            let actor_b = find_actor(&link.b)?;
+            let skel_a = skinned[actor_a]
+                .mesh
+                .skeleton
+                .as_ref()
+                .expect("skinned actor has skeleton");
+            let skel_b = skinned[actor_b]
+                .mesh
+                .skeleton
+                .as_ref()
+                .expect("skinned actor has skeleton");
+            let chain_a = skel_a.resolve_hand_link(&link.bone_a)?;
+            let chain_b = skel_b.resolve_hand_link(&link.bone_b)?;
+            let from_tick = match &link.from {
+                Some(w) => Some(w.resolve(&film.time.strikes)?.0),
+                None => None,
+            };
+            let to_tick = match &link.to {
+                Some(w) => Some(w.resolve(&film.time.strikes)?.0),
+                None => None,
+            };
+            links.push(ActorLink {
+                actor_a,
+                chain_a,
+                actor_b,
+                chain_b,
+                from_tick,
+                to_tick,
+                fade_sec: link.fade,
+                bias: link.bias,
+                pull: link.pull,
+                weight: link.weight,
+            });
+        }
         Ok(Self {
             own,
             groups: world.groups.clone(),
             skinned,
+            links,
             cloth_history: cache.as_ref().map(|c| Arc::clone(&c.cloth)).unwrap_or_default(),
             cloth_meshes,
             hanging_lights: BTreeMap::new(),
@@ -1311,8 +1518,102 @@ impl parts::Geometry for Geometry {
             line.record(passes, pieces.now, moment, &mut self.hanging_lights)?;
         }
         if !self.skinned.is_empty() {
+            // Pre-solve any active two-rig links (such as holding hands) in world space.
+            let mut linked_samples: Vec<Option<Sample>> = vec![None; self.skinned.len()];
+            if !self.links.is_empty() {
+                let active_links: Vec<(&ActorLink, f32)> = self
+                    .links
+                    .iter()
+                    .filter_map(|link| {
+                        let w = link_weight_at(link, moment.state.tick);
+                        (w > 0.0).then_some((link, w))
+                    })
+                    .collect();
+                if !active_links.is_empty() {
+                    let mut states: Vec<Option<(Vec<[[f64; 4]; 4]>, Vec<[[f64; 4]; 4]>, AnimationClock, WorldBox)>> =
+                        vec![None; self.skinned.len()];
+                    for &(link, _) in &active_links {
+                        for idx in [link.actor_a, link.actor_b] {
+                            if states[idx].is_none()
+                                && self.skinned[idx].free.is_none()
+                                && self.skinned[idx].retarget.is_none()
+                            {
+                                let actor = &self.skinned[idx];
+                                let space = moment
+                                    .state
+                                    .object(&actor.name)
+                                    .and_then(|o| o.space().ok())
+                                    .unwrap_or(actor.rest_box);
+                                let (locals, worlds, clock) = actor_locals_and_worlds(actor, moment.state, space);
+                                states[idx] = Some((locals, worlds, clock, space));
+                            }
+                        }
+                    }
+                    for (link, weight) in active_links {
+                        if link.actor_a == link.actor_b {
+                            continue;
+                        }
+                        let (lo, hi, a_is_lo) = if link.actor_a < link.actor_b {
+                            (link.actor_a, link.actor_b, true)
+                        } else {
+                            (link.actor_b, link.actor_a, false)
+                        };
+                        let (left, right) = states.split_at_mut(hi);
+                        let (Some(st_lo), Some(st_hi)) = (&mut left[lo], &mut right[0]) else {
+                            continue;
+                        };
+                        let (st_a, st_b) = if a_is_lo { (st_lo, st_hi) } else { (st_hi, st_lo) };
+                        let actor_a = &self.skinned[link.actor_a];
+                        let actor_b = &self.skinned[link.actor_b];
+                        let skel_a = actor_a.mesh.skeleton.as_ref().expect("skinned actor has skeleton");
+                        let skel_b = actor_b.mesh.skeleton.as_ref().expect("skinned actor has skeleton");
+                        let xf_a = RigTransform {
+                            actor_middle: st_a.3.middle,
+                            actor_turn: st_a.3.turn,
+                            actor_size: st_a.3.size,
+                            mesh_middle: actor_a.mesh.middle(),
+                            mesh_size: actor_a.mesh.size(),
+                        };
+                        let xf_b = RigTransform {
+                            actor_middle: st_b.3.middle,
+                            actor_turn: st_b.3.turn,
+                            actor_size: st_b.3.size,
+                            mesh_middle: actor_b.mesh.middle(),
+                            mesh_size: actor_b.mesh.size(),
+                        };
+                        solve_two_rig_hand_link_locals(
+                            skel_a,
+                            &mut st_a.0,
+                            &mut st_a.1,
+                            &xf_a,
+                            link.chain_a,
+                            skel_b,
+                            &mut st_b.0,
+                            &mut st_b.1,
+                            &xf_b,
+                            link.chain_b,
+                            HandLinkParams {
+                                bias: link.bias,
+                                pull: link.pull,
+                                weight,
+                            },
+                        );
+                    }
+                    for (idx, st) in states.into_iter().enumerate() {
+                        if let Some((_, worlds, clock, space)) = st {
+                            let skel = self.skinned[idx]
+                                .mesh
+                                .skeleton
+                                .as_ref()
+                                .expect("skinned actor has skeleton");
+                            let bones = skel.worlds_to_skin_bones(&worlds);
+                            linked_samples[idx] = Some(Sample { bones, clock, space });
+                        }
+                    }
+                }
+            }
             let mut all_bones = Vec::new();
-            for actor in &self.skinned {
+            for (actor_idx, actor) in self.skinned.iter().enumerate() {
                 if let Some(sheet) = &actor.free {
                     let mut resident = actor.cloth_history.borrow_mut();
                     if resident.as_ref().is_none_or(|(shot, _)| *shot != moment.state.shot) {
@@ -1326,12 +1627,16 @@ impl parts::Geometry for Geometry {
                         &actor.mesh, space, self.sheet_floor, &mut all_bones);
                     continue;
                 }
-                let space = if actor.ik.is_empty() && !actor.cloth && actor.hang.is_none() {
-                    actor.rest_box
+                let mut sample = if let Some(linked) = linked_samples[actor_idx].take() {
+                    linked
                 } else {
-                    moment.state.object(&actor.name).and_then(|o| o.space().ok()).unwrap_or(actor.rest_box)
+                    let space = if actor.ik.is_empty() && !actor.cloth && actor.hang.is_none() {
+                        actor.rest_box
+                    } else {
+                        moment.state.object(&actor.name).and_then(|o| o.space().ok()).unwrap_or(actor.rest_box)
+                    };
+                    actor_sample(actor, moment.state, space)
                 };
-                let mut sample = actor_sample(actor, moment.state, space);
                 if actor.cloth || actor.hang.is_some() {
                     let mut resident = actor.cloth_history.borrow_mut();
                     if resident.as_ref().is_none_or(|(shot, _)| *shot != moment.state.shot) {

@@ -148,9 +148,12 @@ pub struct Scene {
     /// Materials, lights, fog and water, by name.
     #[serde(default)]
     pub looks: BTreeMap<Name, Look>,
-    /// Numbers that change with film time, by name: `tower_pane.glow`.
+    /// Tracks that change with film time, by name: `tower_pane.glow`.
     #[serde(default)]
     pub tracks: BTreeMap<Name, Track>,
+    /// Contact constraints between two skinned rigs (such as holding hands).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<RigLink>,
     /// The shots in the order of the film.
     pub shots: Vec<Shot>,
 }
@@ -429,6 +432,52 @@ pub struct IkTarget {
     /// For `look_at`: bone local aim axis (default `[0, -1, 0]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aim_axis: Option<Vec3>,
+}
+
+fn default_link_fade() -> f32 {
+    0.15
+}
+
+fn default_link_bias() -> f32 {
+    0.5
+}
+
+fn default_link_pull() -> f32 {
+    0.75
+}
+
+/// A contact constraint coupling two bones on two skinned rigs (for example, holding hands).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RigLink {
+    /// Stable name, without dots or slashes.
+    pub name: Name,
+    /// First skinned mesh object.
+    pub a: Name,
+    /// Effector bone on `a` (for example `hand_L`).
+    pub bone_a: String,
+    /// Second skinned mesh object.
+    pub b: Name,
+    /// Effector bone on `b` (for example `hand_R`).
+    pub bone_b: String,
+    /// Optional start time (active from shot start when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<When>,
+    /// Optional end time (active until shot end when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<When>,
+    /// Smooth ease-in and ease-out duration in seconds (default `0.15`).
+    #[serde(default = "default_link_fade")]
+    pub fade: f32,
+    /// Share of the meeting point toward `b` (`0` = `a` leads, `0.5` = midpoint, `1` = `b` leads).
+    #[serde(default = "default_link_bias")]
+    pub bias: f32,
+    /// How strongly pull propagates into both shoulders (`0..=1`, default `0.75`).
+    #[serde(default = "default_link_pull")]
+    pub pull: f32,
+    /// Blend weight in `0..=1` (default `1.0`).
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub weight: f32,
 }
 
 /// Live skeletal animation retargeting configuration on a [`Build::Mesh`].

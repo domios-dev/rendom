@@ -748,6 +748,7 @@ impl Plan {
             groups: Vec::new(),
             looks,
             tracks: BTreeMap::new(),
+            links: Vec::new(),
             shots: vec![Shot {
                 name: default,
                 from: moment(0.0),

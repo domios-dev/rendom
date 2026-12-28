@@ -53,6 +53,9 @@ pub struct LayoutScene {
     /// Tracks that change with film time.
     #[serde(default)]
     pub tracks: BTreeMap<Name, Track>,
+    /// Contact constraints between two skinned rigs (such as holding hands).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<rendom_scene::RigLink>,
     /// Shots in the order of the film.
     pub shots: Vec<LayoutShot>,
 }

@@ -89,6 +89,7 @@ impl FrameInputs<'_> {
             groups: _,
             looks: _,
             tracks: _, // their values, below
+            links,
             shots: _,  // the state they give, below
         } = self.scene;
         let tables: Vec<_> = self.scene.by_name();
@@ -109,6 +110,11 @@ impl FrameInputs<'_> {
             ("speed", &json(speed)),
             ("scene", &parts.common.0),
         ]);
+        let common = if links.is_empty() {
+            common
+        } else {
+            Digest::of_parts([("common", common.0.as_slice()), ("links", &json(links))])
+        };
         // Where the objects are is asked of their motion, once for each and not per sample.
         let light = Scene {
             objects: Vec::new(),

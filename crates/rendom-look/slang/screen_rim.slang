@@ -57,4 +57,36 @@ float3 screenRim(Far rim, Hit h, uint2 pixel, StructuredBuffer<Hit> image_hits, 
     }
     return far_light(rim, h.place) * (coverage * taper);
 }
+
+// Reference irradiance for screen_light modulation from active key, spots, and small lamps.
+float screenRimRef(LookStage st, StructuredBuffer<Spot> spots, StructuredBuffer<Lamp> lamps)
+{
+    float ref = st.key.strength > 0.0 ? brightness(st.key.colour) * st.key.strength : 0.0;
+    uint max_spots = min(frame.spots, 32u);
+    for (uint i = 0u; i < max_spots; i++)
+    {
+        if (spots[i].strength > 0.0)
+            ref = max(ref, brightness(spots[i].colour) * spots[i].strength);
+    }
+    uint max_lamps = min(frame.lamps, 32u);
+    float lamp_sum = 0.0;
+    for (uint i = 0u; i < max_lamps; i++)
+    {
+        if (any(lamps[i].power > 1e-5))
+            lamp_sum += brightness(lamps[i].power);
+    }
+    if (lamp_sum > 0.0)
+        ref = max(ref, lamp_sum / (PI * 7.5));
+    return max(ref, 1e-4);
+}
+
+// Scales the screen-space rim by the shadowed light arriving at the surface.
+// Default screen_light == 0 returns 1.0 identically.
+float screenRimScale(Far rim, float rim_arrives, float rim_ref)
+{
+    if (rim.screen_light <= 0.0) return 1.0;
+    float norm = rim_arrives / max(rim_ref, 1e-4);
+    float lit = smoothstep(0.09, 0.55, norm);
+    return lerp(1.0, lit, rim.screen_light);
+}
 #endif

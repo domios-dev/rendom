@@ -52,6 +52,7 @@ param_block! {
         screen_aim: number "share", 0.0 to 1.0, [0.0, 0.0], "for the screen-space line, blend from the light direction to a point at aim";
         screen_depth_gap: number "m", 0.0 to 5.0, [0.0, 0.0], "minimum separation behind the line, so close neighbors do not receive a line between them";
         screen_marked: number "switch", 0.0 to 1.0, [0.0, 0.0], "1 draws the screen-space line only on meshes with rim_receiver enabled";
+        screen_light: number "share", 0.0 to 1.0, [0.0, 0.0], "how strongly the screen-space line follows shadowed light reaching the surface; 0 uniform, 1 only where beams and lamps reach";
         aside: number "degrees", -180.0 to 180.0, [0.0, 0.0], "turns a light that names a thing (`lights`, `behind`) to the right of it, seen by the camera";
         above: number "degrees", -90.0 to 90.0, [0.0, 0.0], "the same upwards";
     }
@@ -397,6 +398,7 @@ pub const KINDS: [LookKind; 20] = [
             "screen_aim",
             "screen_depth_gap",
             "screen_marked",
+            "screen_light",
             "colour",
         ],
     ),
@@ -875,4 +877,36 @@ pub fn check(scene: &Scene) -> Vec<Error> {
         }
     }
     errors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screen_rim_defaults_screen_light_to_zero() {
+        let rim = Own::default().rim;
+        assert_eq!(rim.screen_light, 0.0);
+        let rim_knobs = knobs("light.rim");
+        assert!(rim_knobs.iter().any(|k| k.name == "screen_light"));
+        let name = Name::new("rim_light").unwrap();
+        let make_look = |values: BTreeMap<Name, Vec<f32>>| Look {
+            kind: Name::new("light.rim").unwrap(),
+            surface: None,
+            lights: None,
+            behind: None,
+            picture: Vec::new(),
+            values,
+        };
+        let default_block = block(&name, &make_look(BTreeMap::new()), &BTreeMap::new()).unwrap();
+        assert_eq!(default_block.own.rim.screen_light, 0.0);
+
+        let mut values = BTreeMap::new();
+        values.insert(Name::new("screen_light").unwrap(), vec![0.75]);
+        let scaled_block = block(&name, &make_look(values.clone()), &BTreeMap::new()).unwrap();
+        assert_eq!(scaled_block.own.rim.screen_light, 0.75);
+
+        values.insert(Name::new("screen_light").unwrap(), vec![1.5]);
+        assert!(block(&name, &make_look(values), &BTreeMap::new()).is_err());
+    }
 }
