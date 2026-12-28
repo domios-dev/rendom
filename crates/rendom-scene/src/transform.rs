@@ -16,11 +16,11 @@ use rendom_core::{Column, Table};
 /// applying `object.yaw` and `object.at`.
 pub(crate) fn place_table_in_world(object: &Object, source: &Table, with_turns: bool) -> Table {
     let obj_turn = object.turn();
-    let has_yaw = object.yaw != 0.0;
+    let has_turn = object.has_turn();
     let has_shift = object.at != [0.0, 0.0, 0.0];
     let mut table = source.clone();
 
-    if has_yaw || has_shift {
+    if has_turn || has_shift {
         for (name, column) in &source.columns {
             let key = name.as_str();
             if key == "anchor_place" || key == "anchor_turn" {
@@ -31,13 +31,13 @@ pub(crate) fn place_table_in_world(object: &Object, source: &Table, with_turns: 
                     let moved: Vec<Vec3> = places
                         .iter()
                         .map(|&p| {
-                            let rotated = if has_yaw { rotate(obj_turn, p) } else { p };
+                            let rotated = if has_turn { rotate(obj_turn, p) } else { p };
                             add(object.at, rotated)
                         })
                         .collect();
                     table = table.with(key, Column::Vec3(moved));
                 }
-                Column::Turn(turns) if with_turns && has_yaw && key.ends_with("_turn") => {
+                Column::Turn(turns) if with_turns && has_turn && key.ends_with("_turn") => {
                     let turned: Vec<Turn> =
                         turns.iter().map(|&q| turn_after(obj_turn, q)).collect();
                     table = table.with(key, Column::Turn(turned));
@@ -47,7 +47,7 @@ pub(crate) fn place_table_in_world(object: &Object, source: &Table, with_turns: 
         }
     }
 
-    if with_turns && has_yaw && source.column("rest_turn").is_none() && source.rows() > 0 {
+    if with_turns && has_turn && source.column("rest_turn").is_none() && source.rows() > 0 {
         table = table.with("rest_turn", Column::Turn(vec![obj_turn; source.rows()]));
     }
 

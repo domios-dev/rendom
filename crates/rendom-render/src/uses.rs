@@ -424,6 +424,8 @@ fn thing<'a>(
         size_reason: _,
         at,
         yaw,
+        pitch,
+        roll,
         look: material,
         seen,
         casts,
@@ -548,8 +550,24 @@ fn thing<'a>(
             // the water mirrors them as seen from the middle of the clouds, which follows from the places of the objects
             ("points", json(&(rest, at)), Vec::new())
         }
-        Build::Plane => ("plane", json(&(at, yaw, size)), Vec::new()),
-        Build::Field { shape: None, .. } => ("field", json(&(at, yaw, size)), Vec::new()),
+        Build::Plane => (
+            "plane",
+            if *pitch == 0.0 && *roll == 0.0 {
+                json(&(at, yaw, size))
+            } else {
+                json(&(at, yaw, pitch, roll, size))
+            },
+            Vec::new(),
+        ),
+        Build::Field { shape: None, .. } => (
+            "field",
+            if *pitch == 0.0 && *roll == 0.0 {
+                json(&(at, yaw, size))
+            } else {
+                json(&(at, yaw, pitch, roll, size))
+            },
+            Vec::new(),
+        ),
         Build::Field {
             shape: Some(_),
             set: _,  // with the defaults, below; a track that moves one is among the tracks

@@ -524,12 +524,19 @@ pub(crate) fn check_located(
                 obj_path,
             ));
         }
-        if object.at.iter().any(|x| !x.is_finite()) || !object.yaw.is_finite() {
+        if object.at.iter().any(|x| !x.is_finite())
+            || !object.yaw.is_finite()
+            || !object.pitch.is_finite()
+            || !object.roll.is_finite()
+        {
             errors.push(locate(
                 refused(
                     "scene.invalid_value",
-                    format!("object \"{}\" has a non-finite place or yaw", object.name),
-                    "write finite numbers for at and yaw",
+                    format!(
+                        "object \"{}\" has a non-finite place or turn angle",
+                        object.name
+                    ),
+                    "write finite numbers for at, yaw, pitch and roll",
                 ),
                 &format!("{obj_path}/at"),
                 obj_path,

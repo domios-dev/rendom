@@ -173,6 +173,12 @@ pub struct Object {
     /// Turn around Z in degrees, counterclockwise seen from above.
     #[serde(default)]
     pub yaw: f32,
+    /// Tilt around X in degrees (right-hand rule around +X).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pitch: f32,
+    /// Tilt around Y in degrees (right-hand rule around +Y).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub roll: f32,
     /// Name of its material in [`Scene::looks`]. A mesh without one has the colours of its file: [`own_colours`].
     #[serde(default = "own_colours")]
     pub look: Name,
@@ -203,6 +209,19 @@ fn yes() -> bool {
 
 fn is_yes(value: &bool) -> bool {
     *value
+}
+
+/// Builds a world orientation from `yaw` (around Z), `pitch` (around X), and `roll` (around Y)
+/// in degrees. Intrinsic Z-X-Y order: `yaw` outermost, then `pitch`, then `roll`.
+/// When `pitch` and `roll` are zero, equals `turn_around([0, 0, 1], yaw.to_radians())`.
+pub fn turn_from_angles(yaw: f32, pitch: f32, roll: f32) -> Turn {
+    let qz = turn_around([0.0, 0.0, 1.0], yaw.to_radians());
+    if pitch == 0.0 && roll == 0.0 {
+        return qz;
+    }
+    let qx = turn_around([1.0, 0.0, 0.0], pitch.to_radians());
+    let qy = turn_around([0.0, 1.0, 0.0], roll.to_radians());
+    rendom_core::math::turn_after(qz, rendom_core::math::turn_after(qx, qy))
 }
 
 /// Which rays meet an object. Shadow rays, also those of light in fog, meet what the camera sees
@@ -876,9 +895,14 @@ impl Object {
         self.name.object_id()
     }
 
+    /// True when any of `yaw`, `pitch`, or `roll` is non-zero.
+    pub fn has_turn(&self) -> bool {
+        self.yaw != 0.0 || self.pitch != 0.0 || self.roll != 0.0
+    }
+
     /// Its turn in the world.
     pub fn turn(&self) -> Turn {
-        turn_around([0.0, 0.0, 1.0], self.yaw.to_radians())
+        turn_from_angles(self.yaw, self.pitch, self.roll)
     }
 
     /// Table and motion of its pieces, transformed into world space. A solid object is a table
@@ -953,7 +977,7 @@ impl Object {
         let mut placed = place_table_in_world(self, table, true)
             .with("full_size", full)
             .with("anchor_place", Column::Vec3(vec![[0.0; 3]; rows]));
-        if let (Some(leans), true) = (table.vec3s("lean"), self.yaw != 0.0) {
+        if let (Some(leans), true) = (table.vec3s("lean"), self.has_turn()) {
             let turned = leans.iter().map(|lean| rotate(self.turn(), *lean));
             placed = placed.with("lean", Column::Vec3(turned.collect()));
         }
@@ -1165,6 +1189,8 @@ impl Scene {
         let own = Object {
             at: [0.0; 3],
             yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
             ..object.clone()
         };
         let (records, _) = own.pieces().expect("copies are pieces");

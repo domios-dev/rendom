@@ -30,6 +30,12 @@ pub struct MovedObject {
     /// `[before, after]` yaw in degrees, if changed by more than 0.01 deg.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub yaw: Option<(f32, f32)>,
+    /// `[before, after]` pitch in degrees, if changed by more than 0.01 deg.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch: Option<(f32, f32)>,
+    /// `[before, after]` roll in degrees, if changed by more than 0.01 deg.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roll: Option<(f32, f32)>,
     /// `[before, after]` screen box `[x0, y0, x1, y1]`, if changed by more than 0.05 points.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen: Option<([f64; 4], [f64; 4])>,
@@ -41,9 +47,13 @@ pub struct MovedObject {
 }
 
 impl MovedObject {
-    /// True if its 3D place, size or yaw changed in the world.
+    /// True if its 3D place, size or rotation changed in the world.
     pub fn world_moved(&self) -> bool {
-        self.place.is_some() || self.size.is_some() || self.yaw.is_some()
+        self.place.is_some()
+            || self.size.is_some()
+            || self.yaw.is_some()
+            || self.pitch.is_some()
+            || self.roll.is_some()
     }
 
     /// True if only its screen box changed (while staying still in 3D).
@@ -146,16 +156,18 @@ pub fn diff_layouts(
         let dp = vec3_changed(obj_b.at, obj_a.at);
         let ds = vec3_changed(obj_b.size, obj_a.size);
         let dy = (obj_b.yaw - obj_a.yaw).abs() > YAW_EPS;
+        let dpitch = (obj_b.pitch - obj_a.pitch).abs() > YAW_EPS;
+        let droll = (obj_b.roll - obj_a.roll).abs() > YAW_EPS;
         if dp {
             place_changed.insert(name.clone());
         }
         if ds {
             size_changed.insert(name.clone());
         }
-        if dy {
+        if dy || dpitch || droll {
             yaw_changed.insert(name.clone());
         }
-        if dp || ds || dy {
+        if dp || ds || dy || dpitch || droll {
             world_changed.insert(name.clone());
         }
     }
@@ -172,9 +184,11 @@ pub fn diff_layouts(
         let size = size_changed
             .contains(name)
             .then_some((obj_b.size, obj_a.size));
-        let yaw = yaw_changed
-            .contains(name)
-            .then_some((obj_b.yaw, obj_a.yaw));
+        let yaw = ((obj_b.yaw - obj_a.yaw).abs() > YAW_EPS).then_some((obj_b.yaw, obj_a.yaw));
+        let pitch =
+            ((obj_b.pitch - obj_a.pitch).abs() > YAW_EPS).then_some((obj_b.pitch, obj_a.pitch));
+        let roll =
+            ((obj_b.roll - obj_a.roll).abs() > YAW_EPS).then_some((obj_b.roll, obj_a.roll));
 
         let sb_b = cam_before
             .as_ref()
@@ -192,16 +206,31 @@ pub fn diff_layouts(
             _ => (None, None),
         };
 
-        if place.is_none() && size.is_none() && yaw.is_none() && screen.is_none() {
+        if place.is_none()
+            && size.is_none()
+            && yaw.is_none()
+            && pitch.is_none()
+            && roll.is_none()
+            && screen.is_none()
+        {
             continue;
         }
 
+        let turn_cause = if yaw.is_some() {
+            Some("yaw")
+        } else if pitch.is_some() {
+            Some("pitch")
+        } else if roll.is_some() {
+            Some("roll")
+        } else {
+            None
+        };
         let because = explain_cause(
             name,
             after,
             place.is_some(),
             size.is_some(),
-            yaw.is_some(),
+            turn_cause,
             camera_moved,
             &world_changed,
             &size_changed,
@@ -212,6 +241,8 @@ pub fn diff_layouts(
             place,
             size,
             yaw,
+            pitch,
+            roll,
             screen,
             screen_x,
             because,
@@ -232,12 +263,12 @@ fn explain_cause(
     after: &SolvedLayout,
     place_changed: bool,
     size_changed: bool,
-    yaw_changed: bool,
+    turn_cause: Option<&str>,
     camera_moved: bool,
     world_changed: &BTreeSet<Name>,
     all_size_changed: &BTreeSet<Name>,
 ) -> String {
-    if !place_changed && !size_changed && !yaw_changed {
+    if !place_changed && !size_changed && turn_cause.is_none() {
         return "camera".to_owned();
     }
 
@@ -279,8 +310,8 @@ fn explain_cause(
         }
     }
 
-    if yaw_changed {
-        return format!("{name}.yaw");
+    if let Some(axis) = turn_cause {
+        return format!("{name}.{axis}");
     }
     if camera_moved {
         return "camera".to_owned();
