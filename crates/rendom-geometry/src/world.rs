@@ -229,6 +229,8 @@ pub struct Field {
     pub folders: Vec<PathBuf>,
     /// Generated files it may import: name and text, such as `names.slang`.
     pub files: Vec<(String, String)>,
+    /// Object IDs that a rendered field can hit. Sampling a standalone function uses no mask.
+    pub live_objects: Option<Vec<u32>>,
 }
 
 impl Field {
@@ -238,6 +240,7 @@ impl Field {
             file: file.as_ref().into(),
             folders: Vec::new(),
             files: Vec::new(),
+            live_objects: None,
         }
     }
 }
