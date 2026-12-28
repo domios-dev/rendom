@@ -354,8 +354,14 @@ fn transform_in_scene(scene: &mut Value, operation: &SceneOp) -> Result<(), Stor
         SceneOp::Set { path, value } => set_path(scene, path, value.clone()),
         SceneOp::Move { name, by } => move_in_scene(scene, name, *by),
         SceneOp::Scale { name, factor, axis } => crate::scale::scale_in_scene(scene, name, *factor, *axis),
-        _ => Err(StoreError::invalid_value("edit", "This operation is not a pose edit",
-            "Use move, scale, or set a pose field.")),
+        SceneOp::Copy {
+            source,
+            new_name,
+            overrides,
+        } => copy_in_scene(scene, source, new_name, overrides),
+        SceneOp::Rm { name } => remove_item(scene, name),
+        _ => Err(StoreError::invalid_value("edit", "This operation is not an interactive scene edit",
+            "Use move, scale, copy, rm, or set.")),
     }
 }
 

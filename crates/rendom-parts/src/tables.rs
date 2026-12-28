@@ -725,6 +725,7 @@ impl Plan {
                 look,
                 seen: object.seen,
                 casts: object.casts,
+                hidden: false,
                 build: object.build,
             });
         }

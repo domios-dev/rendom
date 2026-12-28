@@ -1,4 +1,5 @@
 use super::camera::{self, Motion};
+use super::control::ObjectEditRequest;
 use super::gizmo::{Drag as GizmoDrag, Event as GizmoEvent, Gizmo, Handle, Mode};
 use super::path::{CameraPath, KeyPart, focal_mm, vfov_from_mm};
 use super::range::Range;
@@ -104,6 +105,7 @@ pub(super) struct Change {
     pub pick: Option<[f32; 2]>,
     pub select_key: Option<Option<usize>>,
     pub edit: Option<super::edit::Action>,
+    pub object_edit: Option<ObjectEditRequest>,
     pub gizmo: Option<GizmoEvent>,
     pub lens_edit: Option<LensEvent>,
     pub key_toggle_corner: bool,
@@ -360,6 +362,7 @@ impl Input {
             pick: None,
             select_key: None,
             edit: None,
+            object_edit: None,
             gizmo: None,
             lens_edit: None,
             key_toggle_corner: false,
@@ -415,7 +418,19 @@ impl Input {
             }
             self.help = false;
         }
-        if once(Key::H) {
+        if !ctrl && !alt && !shift && once(Key::G) && inspector.is_some() {
+            change.object_edit = Some(ObjectEditRequest::Drop);
+        } else if ctrl && !alt && once(Key::D) && inspector.is_some() {
+            change.object_edit = Some(ObjectEditRequest::Duplicate(None));
+        } else if shift && !alt && !ctrl && once(Key::H) && inspector.is_some() {
+            change.object_edit = Some(ObjectEditRequest::Hide);
+        } else if alt && !ctrl && once(Key::H) {
+            change.object_edit = Some(ObjectEditRequest::UnhideAll);
+        } else if !ctrl && !alt && (once(Key::Delete) || once(Key::Backspace)) && inspector.is_some()
+        {
+            change.object_edit = Some(ObjectEditRequest::Delete);
+        }
+        if !shift && !alt && !ctrl && once(Key::H) {
             self.hidden = !self.hidden;
             self.help = false;
             self.menu = None;
@@ -928,6 +943,18 @@ impl Input {
                             Some(InspectorAction::Mode(mode)) => {
                                 self.set_gizmo_mode(mode);
                                 change.redraw = true;
+                            }
+                            Some(InspectorAction::Drop) => {
+                                change.object_edit = Some(ObjectEditRequest::Drop);
+                            }
+                            Some(InspectorAction::Copy) => {
+                                change.object_edit = Some(ObjectEditRequest::Duplicate(None));
+                            }
+                            Some(InspectorAction::Hide) => {
+                                change.object_edit = Some(ObjectEditRequest::Hide);
+                            }
+                            Some(InspectorAction::Delete) => {
+                                change.object_edit = Some(ObjectEditRequest::Delete);
                             }
                             Some(InspectorAction::Edit(action)) => change.edit = Some(action),
                             None => (),

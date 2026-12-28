@@ -233,6 +233,9 @@ pub struct LayoutObject {
     /// Does light notice it? Carried into the scene.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub casts: bool,
+    /// When `true`, the object stays in the scene and layout relations but is omitted from rendering.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
     /// What the object is made of.
     #[serde(default)]
     pub build: Build,
