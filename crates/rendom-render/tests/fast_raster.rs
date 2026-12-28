@@ -1729,3 +1729,257 @@ fn smooth_low_poly_closed_mesh_has_no_black_terminator_triangles() {
         );
     }
 }
+
+/// Builds a double-sided quad `.glb` carrying an `alphaMode: "MASK"` leaf-shaped RGBA PNG texture
+/// (opaque pointed leaf in center ~32% of the quad, fully transparent corners).
+fn build_leaf_cutout_glb(tex_size: u32) -> Vec<u8> {
+    let mut rgba = vec![0u8; (tex_size * tex_size * 4) as usize];
+    for y in 0..tex_size {
+        for x in 0..tex_size {
+            let u = (x as f32 + 0.5) / tex_size as f32 * 2.0 - 1.0;
+            let v = (y as f32 + 0.5) / tex_size as f32 * 2.0 - 1.0;
+            // Pointed leaf silhouette well inside the quad (corners are 100% transparent).
+            let inside = (u.abs() / 0.52).powf(1.3) + (v.abs() / 0.78).powf(1.3) <= 1.0;
+            let i = ((y * tex_size + x) * 4) as usize;
+            rgba[i] = 56;
+            rgba[i + 1] = 148;
+            rgba[i + 2] = 44;
+            rgba[i + 3] = if inside { 255 } else { 0 };
+        }
+    }
+    let ext = Extent2D::new(tex_size, tex_size).unwrap();
+    let img = Image::from_u8(ext, PixelFormat::Rgba8, ColorSpace::Srgb, rgba).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let png_path = tmp.path().join("leaf.png");
+    write_png(&png_path, &img, PngWriteOptions::default()).unwrap();
+    let png_bytes = std::fs::read(&png_path).unwrap();
+
+    // Vertical quad in glTF Y-up space (maps to X-Z vertical plane in engine Z-up).
+    let positions: [[f32; 3]; 4] = [
+        [-1.0, 0.0, 0.0],
+        [ 1.0, 0.0, 0.0],
+        [ 1.0, 2.0, 0.0],
+        [-1.0, 2.0, 0.0],
+    ];
+    let normals: [[f32; 3]; 4] = [[0.0, 0.0, 1.0]; 4];
+    let uvs: [[f32; 2]; 4] = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+    let indices: [u32; 6] = [0, 1, 2, 0, 2, 3];
+
+    let mut data: Vec<u8> = Vec::new();
+    let mut views = Vec::new();
+    let mut push_view = |bytes: &[u8]| -> usize {
+        let offset = data.len();
+        data.extend_from_slice(bytes);
+        data.resize(data.len().next_multiple_of(4), 0);
+        views.push(json!({"buffer": 0, "byteOffset": offset, "byteLength": bytes.len()}));
+        views.len() - 1
+    };
+    let pos_v = push_view(bytemuck::cast_slice(&positions));
+    let nrm_v = push_view(bytemuck::cast_slice(&normals));
+    let uv_v = push_view(bytemuck::cast_slice(&uvs));
+    let idx_v = push_view(bytemuck::cast_slice(&indices));
+    let img_v = push_view(&png_bytes);
+
+    let gltf = json!({
+        "asset": {"version": "2.0"},
+        "nodes": [{"name": "LeafCard", "mesh": 0}],
+        "meshes": [{
+            "primitives": [{
+                "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
+                "indices": 3,
+                "material": 0
+            }]
+        }],
+        "materials": [{
+            "name": "LeafMask",
+            "alphaMode": "MASK",
+            "alphaCutoff": 0.5,
+            "doubleSided": true,
+            "pbrMetallicRoughness": {
+                "baseColorTexture": {"index": 0},
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.7
+            }
+        }],
+        "textures": [{"source": 0}],
+        "images": [{"bufferView": img_v, "mimeType": "image/png"}],
+        "accessors": [
+            {"bufferView": pos_v, "componentType": 5126, "count": 4, "type": "VEC3", "min": [-1.0, 0.0, 0.0], "max": [1.0, 2.0, 0.0]},
+            {"bufferView": nrm_v, "componentType": 5126, "count": 4, "type": "VEC3"},
+            {"bufferView": uv_v,  "componentType": 5126, "count": 4, "type": "VEC2"},
+            {"bufferView": idx_v, "componentType": 5125, "count": 6, "type": "SCALAR"}
+        ],
+        "bufferViews": views,
+        "buffers": [{"byteLength": data.len()}]
+    });
+    pack_glb(gltf, &data)
+}
+
+/// `alphaMode: MASK` cut-outs must cut both the rasterized card AND its cast shadow in `Way::Fast`
+/// (for both direct `Build::Mesh` and instanced `Build::Copies`), matching `Way::Full` (`final`),
+/// and keep transparent card corners empty when minified at a distance (never collapsing to a box).
+#[test]
+fn mask_cutout_mesh_and_copies_cut_raster_and_shadows_and_stay_shaped_far() {
+    let dir = tempfile::tempdir().unwrap();
+    let glb = build_leaf_cutout_glb(128);
+    let digest = Digest::of(&glb);
+    std::fs::write(dir.path().join("leaf.glb"), &glb).unwrap();
+
+    let table_json = json!({
+        "schema": "rendom.table/1",
+        "maker": {
+            "script": "test",
+            "parameters": {},
+            "digest": Digest::of(b"mask_cutout_copies").to_string(),
+        },
+        "columns": {
+            "id": {"u32": [1]},
+            "rest_place": {"vec3": [[1.4, 0.0, 1.0]]},
+            "rest_turn": {"turn": [[0.0, 0.0, 0.0, 1.0]]},
+            "scale": {"f32": [1.0]},
+        }
+    })
+    .to_string();
+    let table_digest = Digest::of(table_json.as_bytes());
+    std::fs::write(dir.path().join("leaves.json"), &table_json).unwrap();
+
+    let build_scene = |cam_y: f64, cam_z: f64| {
+        json!({
+            "schema": "rendom.scene/1",
+            "name": "mask_cutout_test",
+            "frame": [320, 180],
+            "seed": 3,
+            "models": {
+                "leaf_model": [{
+                    "name": "leaf_body",
+                    "class": "free",
+                    "size": [2.0, 0.02, 2.0],
+                    "at": [0.0, 0.0, 0.0],
+                    "build": {"kind": "mesh", "file": "leaf.glb", "digest": digest.to_string()}
+                }]
+            },
+            "objects": [
+                {"name": "ground", "class": "stage", "at": [0.0, 0.0, -0.5], "size": [60.0, 60.0, 1.0], "look": "sand"},
+                {
+                    "name": "leaf_direct",
+                    "class": "free",
+                    "at": [-1.4, 0.0, 1.0],
+                    "size": [2.0, 0.02, 2.0],
+                    "build": {"kind": "mesh", "file": "leaf.glb", "digest": digest.to_string()}
+                },
+                {
+                    "name": "leaf_copies",
+                    "class": "free",
+                    "at": [0.0, 0.0, 0.0],
+                    "size": [2.0, 0.02, 2.0],
+                    "look": "sand",
+                    "build": {
+                        "kind": "copies",
+                        "of": ["leaf_model"],
+                        "table": {"file": "leaves.json", "digest": table_digest.to_string()}
+                    }
+                }
+            ],
+            "looks": {
+                "sand": {"kind": "material.plain", "values": {"colour": [0.75, 0.72, 0.65], "roughness": 0.9}},
+                "sun": {"kind": "light.key", "values": {"direction": [0.0, 0.7, 0.714], "colour": [1.0, 0.98, 0.94], "strength": 2.6, "size": 0.25}},
+                "sky": {"kind": "light.sky", "values": {"low": [0.22, 0.28, 0.38], "high": [0.10, 0.16, 0.28], "fill": [0.04, 0.05, 0.06]}},
+                "finish": {"kind": "picture.finish", "values": {"still": 0, "focus": 0, "soften": 0, "grain": 0}}
+            },
+            "shots": [{"name": "main", "from": 0, "to": 1, "shutter": 0, "camera": [
+                {"at": 0, "pos": [0.0, cam_y, cam_z], "target": [0.0, 0.0, 0.9], "vfov": 35.0}
+            ]}]
+        })
+    };
+
+    // 1. Near view: compare raster silhouette AND cast ground shadow against `final`.
+    let scene_path = dir.path().join("scene_near.json");
+    std::fs::write(&scene_path, build_scene(-6.2, 2.4).to_string()).unwrap();
+    let scene = Scene::load_file(&scene_path).unwrap();
+    let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+    let film = Film { scene: &scene, time: &time, folder: dir.path() };
+
+    let q_fast = Quality { size: scene.frame, ..Quality::named(Quality::FAST).unwrap() };
+    let mut r_fast = Renderer::new(&GPU, film, &q_fast).unwrap();
+    r_fast.set_picture_out(rendom_render::PictureOut::Rgba8).unwrap();
+    let s_fast = r_fast.start(0).unwrap();
+    let mut fast_rgba = Vec::new();
+    r_fast.finish_rgba8(s_fast, &mut fast_rgba).unwrap();
+
+    let q_full = Quality { size: scene.frame, samples: 8, ..Quality::named("final").unwrap() };
+    let mut r_full = Renderer::new(&GPU, film, &q_full).unwrap();
+    r_full.set_picture_out(rendom_render::PictureOut::Rgba8).unwrap();
+    let s_full = r_full.start(0).unwrap();
+    let mut full_rgba = Vec::new();
+    r_full.finish_rgba8(s_full, &mut full_rgba).unwrap();
+
+    let w = scene.frame[0] as usize;
+    let h = scene.frame[1] as usize;
+    // Compare green-leaf silhouette AND dark-shadow footprint against `final`!
+    let is_leaf = |rgba: &[u8], px: usize| -> bool {
+        let r = rgba[px * 4] as i32;
+        let g = rgba[px * 4 + 1] as i32;
+        let b = rgba[px * 4 + 2] as i32;
+        g > r + 15 && g > b + 15
+    };
+    let is_shadow = |rgba: &[u8], x: usize, y: usize| -> bool {
+        let px = y * w + x;
+        let ref_px = y * w + 4; // unshadowed sand on left edge of same scanline
+        let lum = rgba[px * 4] as i32 + rgba[px * 4 + 1] as i32 + rgba[px * 4 + 2] as i32;
+        let ref_lum = rgba[ref_px * 4] as i32 + rgba[ref_px * 4 + 1] as i32 + rgba[ref_px * 4 + 2] as i32;
+        !is_leaf(rgba, px) && ref_lum - lum > 80
+    };
+    let (mut leaf_inter, mut leaf_uni) = (0usize, 0usize);
+    let (mut sh_inter, mut sh_uni) = (0usize, 0usize);
+    for y in 0..h {
+        for x in 0..w {
+            let px = y * w + x;
+            let la = is_leaf(&fast_rgba, px);
+            let lb = is_leaf(&full_rgba, px);
+            if la && lb { leaf_inter += 1; }
+            if la || lb { leaf_uni += 1; }
+            if y > h / 2 {
+                let sa = is_shadow(&fast_rgba, x, y);
+                let sb = is_shadow(&full_rgba, x, y);
+                if sa && sb { sh_inter += 1; }
+                if sa || sb { sh_uni += 1; }
+            }
+        }
+    }
+    let leaf_iou = leaf_inter as f64 / leaf_uni.max(1) as f64;
+    let shadow_iou = sh_inter as f64 / sh_uni.max(1) as f64;
+    assert!(
+        leaf_uni > 600 && leaf_iou >= 0.90,
+        "MASK cutout leaf silhouette mismatch vs final: IoU={leaf_iou:.4} (inter={leaf_inter}, uni={leaf_uni})"
+    );
+    assert!(
+        sh_uni > 300 && shadow_iou >= 0.85,
+        "MASK cutout shadow silhouette mismatch vs final: IoU={shadow_iou:.4} (inter={sh_inter}, uni={sh_uni})"
+    );
+
+    // 2. Far view (cards ~14 px tall): cards must keep leaf coverage without collapsing to full solid boxes.
+    let far_path = dir.path().join("scene_far.json");
+    std::fs::write(&far_path, build_scene(-36.0, 5.5).to_string()).unwrap();
+    let far_scene = Scene::load_file(&far_path).unwrap();
+    let far_film = Film { scene: &far_scene, time: &time, folder: dir.path() };
+    let mut r_far = Renderer::new(&GPU, far_film, &q_fast).unwrap();
+    r_far.set_picture_out(rendom_render::PictureOut::Rgba8).unwrap();
+    let s_far = r_far.start(0).unwrap();
+    let mut far_rgba = Vec::new();
+    r_far.finish_rgba8(s_far, &mut far_rgba).unwrap();
+
+    let mut r_far_full = Renderer::new(&GPU, far_film, &q_full).unwrap();
+    r_far_full.set_picture_out(rendom_render::PictureOut::Rgba8).unwrap();
+    let s_far_full = r_far_full.start(0).unwrap();
+    let mut far_full_rgba = Vec::new();
+    r_far_full.finish_rgba8(s_far_full, &mut far_full_rgba).unwrap();
+
+    let far_fast_leaves = (0..(w * h)).filter(|&px| is_leaf(&far_rgba, px)).count();
+    let far_full_leaves = (0..(w * h)).filter(|&px| is_leaf(&far_full_rgba, px)).count();
+    assert!(
+        far_fast_leaves >= (far_full_leaves / 2).max(20)
+            && far_fast_leaves <= far_full_leaves * 2 + 20,
+        "far MASK cutout coverage drifted (vanished or turned into box): fast={far_fast_leaves} px vs final={far_full_leaves} px"
+    );
+    GPU.check().unwrap();
+}
