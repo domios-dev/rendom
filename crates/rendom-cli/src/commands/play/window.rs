@@ -1,10 +1,10 @@
-use super::timeline::{Choice, Menu};
-use super::{PlayClock, ShotSpan, timeline};
-use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window};
+use super::timeline::{self, Choice, Menu, Transport};
+use super::{PlayClock, ShotSpan};
+use minifb::{CursorStyle, Key, KeyRepeat, MouseButton, MouseMode, Window};
 use rendom_gpu::Viewport;
 use std::time::{Duration, Instant};
 
-pub(super) const HELP: &str = "Space play/pause · ←/→ frame · ↑/↓ sec · Home/End · I/O loop · Shift clears · [/] cuts · F full · H hide · Q/Esc";
+pub(super) const HELP: &str = "Space play/pause · ←/→ step · ↑/↓ second · Home/End · I/O loop · Shift clears · [/] cuts · F11 full screen · H hide · T details";
 
 pub(super) struct Input {
     mouse: Option<(f32, f32)>,
@@ -15,14 +15,19 @@ pub(super) struct Input {
     pixels: bool,
     pan: (i32, i32),
     panning: bool,
+    repeat_at: Option<Instant>,
     pub menu: Option<Menu>,
     pub help: bool,
+    pub details: bool,
+    pub hovered: Option<Choice>,
+    pub pressed: Option<Choice>,
     display: native::Display,
 }
 
 pub(super) struct Change {
     pub quit: bool,
     pub seek: bool,
+    pub scrubbing: bool,
     pub cancel_clean: bool,
     pub redraw: bool,
     pub selection: Option<Choice>,
@@ -39,8 +44,12 @@ impl Input {
             pixels: false,
             pan: (0, 0),
             panning: false,
+            repeat_at: None,
             menu: None,
             help: false,
+            details: false,
+            hovered: None,
+            pressed: None,
             display: native::Display::default(),
         }
     }
@@ -49,9 +58,10 @@ impl Input {
         !self.hidden
             && (self.help
                 || self.menu.is_some()
-                || paused
-                || self.panning
                 || self.dragging
+                || self.panning
+                || self.pressed.is_some()
+                || (paused && !self.fullscreen())
                 || now - self.last_move < Duration::from_secs(2))
     }
 
@@ -67,22 +77,25 @@ impl Input {
         self.pixels
     }
 
+    pub fn fullscreen(&self) -> bool {
+        self.display.is_fullscreen()
+    }
+
     pub fn poll(
         &mut self,
-        window: &Window,
+        window: &mut Window,
         clock: &mut PlayClock,
         span: &ShotSpan,
         aspect: [u32; 2],
+        displayed_frame: u32,
         now: Instant,
     ) -> Change {
         let keys = window.get_keys_pressed(KeyRepeat::Yes);
         let once = |key| window.is_key_pressed(key, KeyRepeat::No);
         let mut change = Change {
-            quit: !window.is_open()
-                || once(Key::Escape)
-                || once(Key::Q)
-                || super::play_stop_requested(),
+            quit: !window.is_open() || super::play_stop_requested(),
             seek: false,
+            scrubbing: false,
             cancel_clean: !keys.is_empty(),
             redraw: !keys.is_empty(),
             selection: None,
@@ -90,11 +103,13 @@ impl Input {
         if change.quit {
             return change;
         }
+
         let shift = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
-        if once(Key::Space) {
-            clock.toggle_pause(now);
-            self.last_move = now;
-            change.seek = true;
+        if once(Key::Escape) {
+            if self.menu.take().is_none() && self.fullscreen() {
+                self.display.toggle(window);
+            }
+            self.help = false;
         }
         if once(Key::H) {
             self.hidden = !self.hidden;
@@ -104,67 +119,64 @@ impl Input {
         }
         if once(Key::Slash) && shift {
             self.help = !self.help;
-            if self.help {
-                self.hidden = false;
-            }
+            self.hidden &= !self.help;
             self.last_move = now;
         }
-        if once(Key::F) {
-            self.display.toggle(window);
+        if once(Key::T) {
+            self.details = !self.details;
         }
+        if once(Key::F11) {
+            self.display.toggle(window);
+            self.last_move = now;
+        }
+
         let mut target = None;
-        for key in &keys {
-            let frame = clock.current_frame();
-            let second = span.fps.round() as i32;
-            let delta = match key {
-                Key::Left => -1,
-                Key::Right => 1,
-                Key::Up => second,
-                Key::Down => -second,
-                _ => continue,
-            };
-            let next = clock.step(delta);
-            target = Some(span.playable(
-                next,
-                if delta > 0 {
-                    next >= frame
-                } else {
-                    next > frame
-                },
-            ));
+        let mut transport = None;
+        if once(Key::Space) {
+            transport = Some(Transport::Play);
         }
         if once(Key::Home) || once(Key::R) {
-            target = Some(clock.range().0);
+            transport = Some(Transport::Start);
         }
         if once(Key::End) {
-            target = Some(clock.range().1);
+            transport = Some(Transport::End);
+        }
+        if keys.contains(&Key::Left) {
+            transport = Some(Transport::Back);
+        }
+        if keys.contains(&Key::Right) {
+            transport = Some(Transport::Forward);
+        }
+        if keys.contains(&Key::Up) || keys.contains(&Key::Down) {
+            let up = keys.contains(&Key::Up);
+            let jump = span.fps.round() as i32 * if up { 1 } else { -1 };
+            let frame = clock.step_from(displayed_frame, jump, now);
+            target = Some(span.playable(frame, up));
         }
         if once(Key::I) {
-            change.seek = true;
-            let frame = clock.current_frame();
-            let last = clock.out_point.map(|out| out.max(frame));
+            let end = clock.out_point.map(|out| out.max(displayed_frame));
             clock.set_loop(
-                (!shift).then_some(frame),
-                if shift { clock.out_point } else { last },
+                (!shift).then_some(displayed_frame),
+                if shift { clock.out_point } else { end },
                 now,
             );
+            change.seek = true;
         }
         if once(Key::O) {
-            change.seek = true;
-            let frame = clock.current_frame();
-            let first = clock.in_point.map(|start| start.min(frame));
+            let start = clock.in_point.map(|start| start.min(displayed_frame));
             clock.set_loop(
-                if shift { clock.in_point } else { first },
-                (!shift).then_some(frame),
+                if shift { clock.in_point } else { start },
+                (!shift).then_some(displayed_frame),
                 now,
             );
+            change.seek = true;
         }
         if once(Key::LeftBracket) {
             target = span
                 .cuts
                 .iter()
                 .rev()
-                .find(|cut| cut.first < clock.current_frame())
+                .find(|cut| cut.first < displayed_frame)
                 .or_else(|| span.cuts.last())
                 .map(|cut| cut.first);
         }
@@ -172,7 +184,7 @@ impl Input {
             target = span
                 .cuts
                 .iter()
-                .find(|cut| cut.first > clock.current_frame())
+                .find(|cut| cut.first > displayed_frame)
                 .or_else(|| span.cuts.first())
                 .map(|cut| cut.first);
         }
@@ -184,9 +196,9 @@ impl Input {
         {
             let previous = (once(Key::S) && shift) || once(Key::PageUp) || once(Key::P);
             let hit = if previous {
-                span.prev_strike(clock.current_frame())
+                span.prev_strike(displayed_frame)
             } else {
-                span.next_strike(clock.current_frame())
+                span.next_strike(displayed_frame)
             };
             target = hit.map(|(_, frame)| frame);
         }
@@ -206,6 +218,7 @@ impl Input {
         {
             target = span.strikes.get(idx).map(|(_, frame)| *frame);
         }
+
         let mouse = window
             .get_unscaled_mouse_pos(MouseMode::Pass)
             .filter(|_| window.is_active());
@@ -216,40 +229,68 @@ impl Input {
         let visible = self.visible(clock.is_paused(), now);
         let size = window.get_size();
         let scale = scale(window);
+        let layout = timeline::Layout::new(size, scale);
+        let hover = mouse
+            .and_then(|(x, y)| {
+                layout
+                    .filter(|_| visible)
+                    .and_then(|layout| layout.click(x, y, self.menu, aspect))
+            })
+            .filter(|choice| *choice != Choice::Dismiss);
+        let ruler = self.dragging
+            || (visible
+                && mouse
+                    .zip(layout)
+                    .is_some_and(|((x, y), layout)| layout.hit(x, y)));
+        window.set_cursor_style(if ruler {
+            CursorStyle::ResizeLeftRight
+        } else if self.panning {
+            CursorStyle::ClosedHand
+        } else if hover.is_some() {
+            CursorStyle::OpenHand
+        } else {
+            CursorStyle::Arrow
+        });
+        change.redraw |= hover != self.hovered;
+        self.hovered = hover;
+
         if let Some((x, y)) = mouse {
-            let layout = timeline::Layout::new(size, scale, self.menu);
             if down && !self.mouse_down {
-                let click = layout.and_then(|layout| {
-                    visible
-                        .then(|| layout.click(x, y, self.menu, aspect))
-                        .flatten()
-                });
+                let click = layout
+                    .filter(|_| visible)
+                    .and_then(|layout| layout.click(x, y, self.menu, aspect));
+                self.pressed = click.filter(|choice| *choice != Choice::Dismiss);
+                change.redraw = true;
+                change.cancel_clean = true;
                 match click {
+                    Some(Choice::Transport(button)) => {
+                        transport = Some(button);
+                        self.menu = None;
+                        if matches!(button, Transport::Back | Transport::Forward) {
+                            self.repeat_at = Some(now + Duration::from_millis(300));
+                        }
+                    }
                     Some(Choice::Menu(menu)) => {
-                        self.menu = (self.menu != Some(menu)).then_some(menu);
-                        change.redraw = true;
-                        change.cancel_clean = true;
+                        self.menu = (self.menu != Some(menu)).then_some(menu)
                     }
                     Some(Choice::Pixels) => {
                         self.pixels = !self.pixels;
                         self.pan = (0, 0);
                         self.menu = None;
-                        change.redraw = true;
                     }
-                    Some(Choice::Dismiss) => {
+                    Some(Choice::Fullscreen) => {
+                        self.display.toggle(window);
                         self.menu = None;
-                        change.redraw = true;
                     }
+                    Some(Choice::Dismiss) => self.menu = None,
                     Some(selection) => {
                         self.menu = None;
-                        change.redraw = true;
-                        change.cancel_clean = true;
                         change.selection = Some(selection);
                     }
-                    None if visible && layout.is_some_and(|layout| layout.hit(x, y)) => {
+                    None if ruler => {
                         self.dragging = true;
+                        native::capture(window, true);
                         clock.set_paused(true, now);
-                        change.redraw = true;
                     }
                     None if self.pixels
                         && y < size
@@ -258,13 +299,23 @@ impl Input {
                             as f32 =>
                     {
                         self.panning = true;
-                        change.redraw = true;
+                        native::capture(window, true);
                     }
                     None => (),
                 }
             }
+            if down
+                && self.repeat_at.is_some_and(|due| now >= due)
+                && let Some(Choice::Transport(button)) = self.pressed
+            {
+                self.repeat_at = Some(now + Duration::from_secs_f64(1.0 / 24.0));
+                if Some(Choice::Transport(button)) == hover {
+                    transport = Some(button);
+                }
+            }
             if self.panning
                 && down
+                && self.mouse_down
                 && let Some((prev_x, prev_y)) = self.mouse
             {
                 let delta = ((x - prev_x).round() as i32, (y - prev_y).round() as i32);
@@ -284,15 +335,53 @@ impl Input {
                 && let Some(layout) = layout
             {
                 change.cancel_clean = true;
+                change.scrubbing = true;
                 let frame = layout.frame_at(x, span);
                 if frame != clock.current_frame() || !self.mouse_down {
                     target = Some(span.playable(frame, frame >= clock.current_frame()));
+                    change.redraw = true;
                 }
             }
         }
-        if !down {
+        if !down && self.mouse_down {
+            if self.panning || self.dragging {
+                native::capture(window, false);
+            }
             self.dragging = false;
             self.panning = false;
+            self.repeat_at = None;
+            self.pressed = None;
+            change.redraw = true;
+        }
+
+        if let Some(button) = transport {
+            change.cancel_clean = true;
+            match button {
+                Transport::Play => {
+                    // Resume or pause at the picture that has actually been presented.
+                    clock.seek(displayed_frame, now);
+                    clock.toggle_pause(now);
+                    change.seek = true;
+                }
+                Transport::Start | Transport::End => {
+                    clock.set_paused(true, now);
+                    target = Some(if button == Transport::Start {
+                        clock.range().0
+                    } else {
+                        clock.range().1
+                    });
+                }
+                Transport::Back | Transport::Forward => {
+                    let forward = button == Transport::Forward;
+                    let was_playing = !clock.is_paused();
+                    let delta = if forward { 1 } else { -1 };
+                    let frame =
+                        span.playable(clock.step_from(displayed_frame, delta, now), forward);
+                    if frame != clock.current_frame() || was_playing {
+                        target = Some(frame);
+                    }
+                }
+            }
         }
         self.mouse = mouse;
         self.mouse_down = down;
@@ -305,7 +394,7 @@ impl Input {
     }
 }
 
-pub(super) use native::{prepare, scale};
+pub(super) use native::{prepare, scale, screen};
 
 #[cfg(windows)]
 mod native {
@@ -338,6 +427,10 @@ mod native {
     unsafe extern "system" {
         fn SetThreadDpiAwarenessContext(context: Handle) -> Handle;
         fn GetDpiForWindow(window: Handle) -> u32;
+        fn GetDpiForSystem() -> u32;
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn SetCapture(window: Handle) -> Handle;
+        fn ReleaseCapture() -> i32;
         fn GetWindowRect(window: Handle, rect: *mut Rect) -> i32;
         fn GetWindowLongW(window: Handle, index: i32) -> i32;
         fn SetWindowLongW(window: Handle, index: i32, value: i32) -> i32;
@@ -365,10 +458,34 @@ mod native {
         unsafe { GetDpiForWindow(window.get_window_handle()).max(96) as f32 / 96.0 }
     }
 
+    pub(in crate::commands::play) fn screen() -> (usize, usize, f32) {
+        unsafe {
+            (
+                GetSystemMetrics(0).max(1) as usize,
+                GetSystemMetrics(1).max(1) as usize,
+                GetDpiForSystem().max(96) as f32 / 96.0,
+            )
+        }
+    }
+
+    pub(super) fn capture(window: &Window, on: bool) {
+        unsafe {
+            if on {
+                SetCapture(window.get_window_handle());
+            } else {
+                ReleaseCapture();
+            }
+        }
+    }
+
     #[derive(Default)]
     pub(super) struct Display(Option<(i32, Rect)>);
 
     impl Display {
+        pub fn is_fullscreen(&self) -> bool {
+            self.0.is_some()
+        }
+
         pub fn toggle(&mut self, window: &Window) {
             let handle = window.get_window_handle();
             unsafe {
@@ -416,7 +533,14 @@ mod native {
     }
     #[derive(Default)]
     pub(super) struct Display;
+    pub(in crate::commands::play) fn screen() -> (usize, usize, f32) {
+        (1920, 1080, 1.0)
+    }
+    pub(super) fn capture(_: &Window, _: bool) {}
     impl Display {
+        pub fn is_fullscreen(&self) -> bool {
+            false
+        }
         pub fn toggle(&mut self, _: &Window) {}
     }
 }

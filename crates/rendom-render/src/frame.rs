@@ -8,7 +8,7 @@ use crate::pack_out::{PackOutput, PackedTarget, PictureOut, copy_rgba8_readback,
 use crate::parts::{Asked, Film, Moment, Parts, Pieces, World, card_tick};
 use crate::pictures::Pictures;
 use crate::points::{self, Drawing, Points};
-use crate::quality::Quality;
+use crate::quality::{FileFormat, Quality};
 use crate::shaders::{Cost, Shaders};
 use crate::values::{COPY_ROWS, Values, buffer_name};
 use rendom_core::math::Vec3;
@@ -190,7 +190,7 @@ impl<'a> Full<'a> {
             last_frame: None,
             share_closed: true,
             picture_only: false,
-            pack_out: PackOutput::new(gpu),
+            pack_out: PackOutput::new(gpu).with_16_bit_image(quality.file == FileFormat::Png16Small),
             open_stats,
         })
     }

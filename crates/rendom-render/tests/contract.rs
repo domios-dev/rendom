@@ -246,8 +246,7 @@ fn progressive_final_matches_the_still_and_stops_at_a_cancelled_checkpoint() {
     let frame = still.start(8).unwrap();
     let drawn = still.finish(frame).unwrap();
     let png = for_file(&drawn, quality.file).unwrap();
-    let expected: Vec<u8> = png.color().unwrap().image().pixels().as_u16().unwrap()
-        .iter().map(|&channel| ((u32::from(channel) + 128) / 257) as u8).collect();
+    let expected = png.color().unwrap().image().pixels().as_u16().unwrap();
 
     let mut play = Renderer::new(&gpu, film, &quality).unwrap();
     play.remember(0);
@@ -270,13 +269,18 @@ fn progressive_final_matches_the_still_and_stops_at_a_cancelled_checkpoint() {
     }).unwrap();
     let (picture, _) = play.finish_gpu_image(frame).unwrap();
     assert!(seen.ends_with(&[1, 2, 4, 8, 16, 24]), "{seen:?}");
+    assert_eq!(picture.desc().format, rendom_gpu::Format::Rgba16Unorm);
     let read = gpu.buffer("progressive parity", picture.desc().bytes(), Memory::Readback).unwrap();
     let mut commands = gpu.commands().unwrap();
     commands.copy_image_to_buffer(&picture, &read).unwrap();
     let flight = gpu.submit(commands).unwrap();
     gpu.wait(&flight, "progressive parity").unwrap();
     let rgba = read.read().unwrap();
-    let rgb: Vec<u8> = rgba.chunks_exact(4).flat_map(|pixel| pixel[..3].iter().copied()).collect();
-    assert!(rgb == expected, "first mismatch at {:?}",
-        rgb.iter().zip(&expected).position(|(render, still)| render != still));
+    let rgb: Vec<u16> = rgba.chunks_exact(8).flat_map(|pixel| {
+        [0, 2, 4].map(|i| u16::from_le_bytes([pixel[i], pixel[i + 1]]))
+    }).collect();
+    let mismatch = rgb.iter().zip(expected).enumerate()
+        .find(|(_, (render, still))| render != still);
+    assert_eq!(mismatch, None);
+    assert_eq!(rgb.len(), expected.len());
 }

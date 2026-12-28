@@ -24,7 +24,7 @@ struct FrameSync {
     in_flight: vk::Fence,
     /// Keeps the presented GPU image alive until `in_flight` completes on the card.
     kept_src: Option<Image>,
-    kept_band: Option<Image>,
+    kept_overlays: Vec<Image>,
 }
 
 /// Native Vulkan swapchain attached to a window handle.
@@ -54,6 +54,12 @@ pub enum Viewport {
     Fit,
     /// One output pixel per image pixel, with an offset from the centred picture.
     Pixels { pan: (i32, i32) },
+}
+
+/// An opaque, unscaled UI image drawn at client pixel coordinates.
+pub struct Overlay<'a> {
+    pub image: &'a Image,
+    pub at: (u32, u32),
 }
 
 impl Device {
@@ -215,7 +221,7 @@ fn create_frame_sync(core: &Core) -> Result<FrameSync> {
             image_available,
             in_flight,
             kept_src: None,
-            kept_band: None,
+            kept_overlays: Vec::new(),
         })
     }
 }
@@ -326,7 +332,7 @@ impl Swapchain {
         }
         for f in &mut self.frames {
             f.kept_src = None;
-            f.kept_band = None;
+            f.kept_overlays.clear();
         }
 
         let old = self.swapchain;
@@ -382,25 +388,15 @@ impl Swapchain {
     ///
     /// Returns `Ok(true)` if a frame was presented, or `Ok(false)` if the window is minimized.
     pub fn present(&mut self, src: &Image, window_size: (u32, u32)) -> Result<bool> {
-        self.present_with_band(src, window_size, None)
+        self.present_view(src, window_size, &[], Viewport::Fit, 0)
     }
 
-    /// Presents the picture and an optional opaque UI band, anchored to the client bottom.
-    pub fn present_with_band(
-        &mut self,
-        src: &Image,
-        window_size: (u32, u32),
-        band: Option<&Image>,
-    ) -> Result<bool> {
-        self.present_view(src, window_size, band, Viewport::Fit, 0)
-    }
-
-    /// Presents a film picture at the selected scale and places the optional UI above it.
+    /// Presents a film picture at the selected scale and draws the UI panels above it.
     pub fn present_view(
         &mut self,
         src: &Image,
         window_size: (u32, u32),
-        band: Option<&Image>,
+        overlays: &[Overlay<'_>],
         viewport: Viewport,
         bottom_space: u32,
     ) -> Result<bool> {
@@ -427,7 +423,7 @@ impl Swapchain {
         }
         // Previous blit in this slot has finished on the card; release its image handle.
         self.frames[slot].kept_src = None;
-        self.frames[slot].kept_band = None;
+        self.frames[slot].kept_overlays.clear();
 
         let image_available = self.frames[slot].image_available;
         let (image_index, acquire_suboptimal) = match unsafe {
@@ -513,7 +509,7 @@ impl Swapchain {
             // so future frames reusing `src` automatically emit a WAR barrier before overwriting it.
             let mut mem_barriers = Vec::with_capacity(1);
             let mut img_barriers = Vec::with_capacity(2);
-            for src in std::iter::once(src).chain(band) {
+            for src in std::iter::once(src).chain(overlays.iter().map(|overlay| overlay.image)) {
                 let mut t = lock(&src.0.touched);
                 if !t.ready {
                     t.ready = true;
@@ -642,50 +638,54 @@ impl Swapchain {
                 filter,
             );
 
-            if let Some(band) = band {
-                let overlay_barrier = [vk::MemoryBarrier2::default()
+            for overlay in overlays {
+                let (x, y) = overlay.at;
+                let desc = overlay.image.desc();
+                let width = desc.width.min(self.extent.width.saturating_sub(x));
+                let height = desc.height.min(self.extent.height.saturating_sub(y));
+                if width == 0 || height == 0 {
+                    continue;
+                }
+                let barrier = [vk::MemoryBarrier2::default()
                     .src_stage_mask(S::BLIT)
                     .src_access_mask(A::TRANSFER_WRITE)
                     .dst_stage_mask(S::BLIT)
                     .dst_access_mask(A::TRANSFER_WRITE)];
                 core.dev.cmd_pipeline_barrier2(
                     cb,
-                    &vk::DependencyInfo::default().memory_barriers(&overlay_barrier),
+                    &vk::DependencyInfo::default().memory_barriers(&barrier),
                 );
-                let width = self.extent.width as i32;
-                let height = self.extent.height as i32;
-                let desc = band.desc();
-                let overlay = [vk::ImageBlit {
+                let region = [vk::ImageBlit {
                     src_subresource: subresource,
                     src_offsets: [
                         vk::Offset3D::default(),
                         vk::Offset3D {
-                            x: desc.width as i32,
-                            y: desc.height as i32,
+                            x: width as i32,
+                            y: height as i32,
                             z: 1,
                         },
                     ],
                     dst_subresource: subresource,
                     dst_offsets: [
                         vk::Offset3D {
-                            x: 0,
-                            y: (height - desc.height as i32).max(0),
+                            x: x as i32,
+                            y: y as i32,
                             z: 0,
                         },
                         vk::Offset3D {
-                            x: width,
-                            y: height,
+                            x: (x + width) as i32,
+                            y: (y + height) as i32,
                             z: 1,
                         },
                     ],
                 }];
                 core.dev.cmd_blit_image(
                     cb,
-                    band.0.image,
+                    overlay.image.0.image,
                     vk::ImageLayout::GENERAL,
                     swap_img,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &overlay,
+                    &region,
                     vk::Filter::NEAREST,
                 );
             }
@@ -713,7 +713,9 @@ impl Swapchain {
         }
 
         self.frames[slot].kept_src = Some(src.clone());
-        self.frames[slot].kept_band = band.cloned();
+        self.frames[slot]
+            .kept_overlays
+            .extend(overlays.iter().map(|overlay| overlay.image.clone()));
 
         let present_res = unsafe {
             let queue = lock(&core.queue);
@@ -761,7 +763,7 @@ impl Drop for Swapchain {
             let _ = self.core.dev.device_wait_idle();
             for f in &mut self.frames {
                 f.kept_src = None;
-                f.kept_band = None;
+                f.kept_overlays.clear();
             }
             for sem in self.render_finished.drain(..) {
                 self.core.dev.destroy_semaphore(sem, None);

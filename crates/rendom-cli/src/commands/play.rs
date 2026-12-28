@@ -247,6 +247,7 @@ struct Asked {
     scene: PathBuf,
     time: Option<PathBuf>,
     quality: String,
+    quality_explicit: bool,
     samples: u32,
     samples_explicit: bool,
     seconds: Option<f64>,
@@ -362,6 +363,7 @@ impl Asked {
             shot,
             scene: PathBuf::from(scene.unwrap_or_else(|| "scene.json".to_owned())),
             time: time.map(PathBuf::from),
+            quality_explicit: quality.is_some(),
             quality: quality.unwrap_or_else(|| Quality::FAST.to_owned()),
             samples,
             samples_explicit: samples_str.is_some(),
@@ -753,13 +755,12 @@ impl PlayClock {
         self.paused
     }
 
-    pub(crate) fn step(&mut self, delta: i32) -> u32 {
-        self.paused = true;
-        let offset = self.current_frame.saturating_sub(self.start_frame) as i64;
-        let len = i64::from(self.shot_len);
-        let next = (offset + i64::from(delta)).rem_euclid(len) as u32;
-        self.current_frame = self.start_frame + next;
-        self.current_frame
+    fn step_from(&mut self, displayed_frame: u32, delta: i32, now: Instant) -> u32 {
+        self.set_paused(true, now);
+        let (first, last) = self.full_range();
+        displayed_frame
+            .saturating_add_signed(delta)
+            .clamp(first, last)
     }
 
     pub(crate) fn seek(&mut self, frame: u32, now: Instant) -> u32 {
@@ -792,17 +793,16 @@ impl PlayClock {
     }
 }
 
-/// Chooses an initial window size that preserves aspect ratio and fits comfortably on screen.
+/// Fits the film and the transport row inside the initial window.
 fn initial_window_size([w, h]: [u32; 2]) -> (usize, usize) {
-    let max_h = 960u32;
-    let max_w = 1280u32;
-    if h <= max_h && w <= max_w {
-        return (w as usize, h as usize);
-    }
-    let scale = (max_h as f64 / h as f64).min(max_w as f64 / w as f64);
+    let (screen_w, screen_h, dpi) = window::screen();
+    let row = (timeline::ROW_HEIGHT * dpi).round() as usize;
+    let limit_w = (screen_w * 7 / 10).min(1280);
+    let limit_h = (screen_h * 7 / 10).saturating_sub(row).max(1);
+    let scale = (limit_h as f64 / f64::from(h)).min(limit_w as f64 / f64::from(w));
     (
-        ((w as f64 * scale).round() as usize).max(1),
-        ((h as f64 * scale).round() as usize).max(1),
+        ((f64::from(w) * scale).round() as usize).max(1),
+        ((f64::from(h) * scale).round() as usize).max(1) + row,
     )
 }
 
@@ -1005,8 +1005,8 @@ mod tests {
         clock.mark_first_shown(start);
         assert_eq!(clock.current_frame(), 10);
         assert!(clock.toggle_pause(start));
-        assert_eq!(clock.step(1), 11);
-        assert_eq!(clock.step(-2), 57); // wraps around 10..58
+        assert_eq!(clock.step_from(10, 1, start), 11);
+        assert_eq!(clock.step_from(11, -2, start), 10);
         assert_eq!(clock.seek(30, start), 30);
         assert!(!clock.toggle_pause(start));
         let span = ShotSpan {

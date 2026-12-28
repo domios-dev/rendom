@@ -101,7 +101,12 @@ impl Worker {
                     let quality = &live.quality;
                     let mut final_quality =
                         Quality::named(Quality::FILM)?.for_frame(film.scene.frame);
-                    final_quality.size = quality.size;
+                    if let Some(size) = selection
+                        .size
+                        .filter(|&size| same_shape(size, film.scene.frame))
+                    {
+                        final_quality.size = size;
+                    }
                     let mut renderer = open(&gpu, &cache, film, quality)?;
                     let frame = match placement {
                         StartAt::Initial => asked
@@ -358,13 +363,18 @@ impl Displayed {
             .size
             .filter(|&size| same_shape(size, scene.quality.size))
             .unwrap_or(scene.quality.size);
-        let band = timeline.draw(
+        let overlays = timeline.draw(
             gpu,
             self.size,
             scale,
             View {
                 span: &scene.span,
                 frame,
+                cursor_frame: if clock.is_paused() {
+                    clock.current_frame()
+                } else {
+                    frame
+                },
                 quality: &quality,
                 draw_ms: self.picture.draw_ms,
                 paused: clock.is_paused(),
@@ -373,11 +383,15 @@ impl Displayed {
                 loop_range: clock.has_loop().then(|| clock.range()),
                 help: input.help.then_some(window::HELP),
                 status,
+                details: input.details,
                 controls: Controls {
                     selected,
                     resolution,
                     pixels: input.pixels(),
+                    fullscreen: input.fullscreen(),
                     menu: input.menu,
+                    hovered: input.hovered,
+                    pressed: input.pressed,
                 },
             },
         )?;
@@ -385,7 +399,7 @@ impl Displayed {
             .present_view(
                 &self.picture.image,
                 (self.size.0 as u32, self.size.1 as u32),
-                band,
+                &overlays,
                 input.viewport(),
                 Layout::reserved(self.size, scale),
             )
@@ -422,13 +436,36 @@ fn tell_position(clock: &PlayClock, displayed: &Displayed, scene: &SceneInfo) ->
     })
 }
 
+fn placement_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|dir| PathBuf::from(dir).join("rendom").join("play-window.json"))
+}
+
+fn read_size(path: &Path) -> Option<(usize, usize)> {
+    let size: (usize, usize) = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let (w, h, _) = window::screen();
+    ((320..=w).contains(&size.0) && (180..=h).contains(&size.1)).then_some(size)
+}
+
+fn save_size(path: &Path, size: (usize, usize)) {
+    if let Some(folder) = path.parent() {
+        let _ = std::fs::create_dir_all(folder);
+    }
+    let scratch = path.with_extension(format!("{}.tmp", std::process::id()));
+    if std::fs::write(&scratch, format!("[{},{}]", size.0, size.1)).is_ok()
+        && std::fs::rename(&scratch, path).is_err()
+    {
+        let _ = std::fs::remove_file(scratch);
+    }
+}
+
 pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let _stop = PlayStopGuard::install();
     rendom_scene::keep_tables();
     let mut selection = Selection {
         quality: asked.quality.clone(),
         size: None,
-        manual_quality: false,
+        manual_quality: asked.quality_explicit,
         paused: asked.paused,
     };
     let live = load_live(&asked, &selection)?;
@@ -444,7 +481,14 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         }
     };
     let [width, height] = live.quality.size;
-    let (win_w, win_h) = initial_window_size([width, height]);
+    window::prepare();
+    let window_config = (!asked.once && asked.seconds.is_none())
+        .then(placement_path)
+        .flatten();
+    let (win_w, win_h) = window_config
+        .as_deref()
+        .and_then(read_size)
+        .unwrap_or_else(|| initial_window_size([width, height]));
     let gpu = Arc::new(
         Device::new(DeviceOptions {
             present: true,
@@ -457,11 +501,10 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         "gpu",
         format!("{}, driver {}", card_info.name, card_info.driver),
     );
-    window::prepare();
     let mut window = Window::new(
         "RENDOM play",
         win_w,
-        win_h + 110,
+        win_h,
         WindowOptions {
             resize: true,
             scale_mode: ScaleMode::AspectRatioStretch,
@@ -477,6 +520,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         )
     })?;
     window.set_target_fps(0);
+    window.set_key_repeat_delay(0.3);
+    window.set_key_repeat_rate(1.0 / 24.0);
     let (w, h) = window.get_size();
     let mut swapchain = gpu
         .swapchain(&window, w as u32, h as u32, asked.uncapped)
@@ -495,11 +540,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     )?;
     let opened = loop {
         window.update();
-        if !window.is_open()
-            || super::play_stop_requested()
-            || window.is_key_pressed(minifb::Key::Escape, minifb::KeyRepeat::No)
-            || window.is_key_pressed(minifb::Key::Q, minifb::KeyRepeat::No)
-        {
+        if !window.is_open() || super::play_stop_requested() {
             return Ok((json!({"shown": 0, "dropped": 0}), vec![]));
         }
         match worker.opened.recv_timeout(WAIT_STEP) {
@@ -532,6 +573,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     clock.seek(displayed.picture.job.frame, now);
     clock.set_paused(asked.paused, now);
     let mut input = Input::new(now);
+    let mut windowed_size = (w, h);
     let mut timeline = Timeline::default();
     let mut stats = Stats::default();
     let mut candidate: Option<Candidate> = None;
@@ -578,12 +620,24 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         window.update();
         let now = Instant::now();
         let was_paused = clock.is_paused();
-        let change = input.poll(&window, &mut clock, &scene.span, scene.quality.size, now);
+        let change = input.poll(
+            &mut window,
+            &mut clock,
+            &scene.span,
+            scene.quality.size,
+            displayed.picture.job.frame,
+            now,
+        );
+        let client = window.get_size();
+        if !input.fullscreen() && client.0 >= 320 && client.1 >= 180 {
+            windowed_size = client;
+        }
         if change.quit {
             break;
         }
         let mut repaint = change.redraw;
         let mut cancel = change.cancel_clean;
+        let mut supersede = change.seek && !change.scrubbing;
         seek |= change.seek;
         if let Some((socket, request)) = control.as_mut().and_then(|server| server.poll(now)) {
             match request
@@ -591,6 +645,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             {
                 Ok(true) => {
                     cancel = true;
+                    supersede = true;
                     seek = true;
                     repaint = true;
                     // Reply after presentation so a client can use the returned frame as proof.
@@ -670,7 +725,6 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             }
                             if !opening.settings
                                 && clock.is_paused()
-                                && scene.quality_note.is_none()
                                 && scene.quality_name != Quality::FILM
                             {
                                 clean = true;
@@ -729,7 +783,12 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             clean = false;
         }
         if let Some(wait) = &mut pending {
-            wait.cancelled |= seek || (cancel && wait.scheduled.is_none()) || status.is_some();
+            // A scrub may be faster than drawing. Show completed scrub pictures in
+            // order while keeping only the latest requested destination queued.
+            let seek_invalidates =
+                seek && (supersede || wait.scheduled.is_some() || wait.cancel.is_some());
+            wait.cancelled |=
+                seek_invalidates || (cancel && wait.cancel.is_some()) || status.is_some();
             if wait.cancelled
                 && let Some(stop) = &wait.cancel
             {
@@ -919,6 +978,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         std::thread::sleep(WAIT_STEP);
     }
 
+    if let Some(path) = window_config {
+        save_size(&path, windowed_size);
+    }
     drop(candidate);
     drop(worker);
     drop(swapchain);
