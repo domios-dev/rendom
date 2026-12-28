@@ -804,22 +804,28 @@ fn pick_on_card(
         ..Quality::named(Quality::DEFAULT)?
     };
     let folder = path.parent().unwrap_or(Path::new("."));
-    let mut renderer = open(
-        gpu,
-        cache,
-        Film {
-            scene,
-            time,
-            folder,
-        },
-        &quality,
-    )?;
+    let mut renderer = {
+        let mut kept = cache.lock().map_err(|_| stopped())?;
+        Renderer::new_with_cache(
+            gpu,
+            Film {
+                scene,
+                time,
+                folder,
+            },
+            &quality,
+            &mut kept,
+        )?
+    };
     let started = if let Some(camera) = job.camera {
         rendom_scene::with_view_camera(camera, || renderer.start(job.frame))
     } else {
         renderer.start(job.frame)
     }?;
     let drawn = renderer.finish(started)?;
+    if let Ok(mut kept) = cache.lock() {
+        renderer.recycle(gpu, &mut kept);
+    }
     let cell = |value: f32, size: u32| ((value * size as f32) as u32).min(size - 1);
     let [width, height] = quality.size;
     let index = (cell(point[1], height) * width + cell(point[0], width)) as usize;
