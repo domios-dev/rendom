@@ -44,6 +44,7 @@ const FILM_KEYS: &[&str] = &[
     "distance",
     "light",
     "air",
+    "fog_ground",
     "picture",
     "picture_values",
     "picture_spared",
@@ -1063,4 +1064,30 @@ fn scan_json_lines(text: &str) -> BTreeMap<String, u32> {
     };
     scanner.scan("", 0);
     scanner.out
+}
+
+#[cfg(test)]
+mod known_keys {
+    use super::*;
+
+    /// The lists of this file say what the types say. A new field that is missing here is refused in a film's scene.
+    #[test]
+    fn the_lists_are_the_fields_of_the_types() {
+        fn fields<T: serde::de::DeserializeOwned>() -> Vec<String> {
+            let said = serde_json::from_str::<T>(r#"{"nobody_knows_this": 0}"#).err().unwrap().to_string();
+            let (_, known) = said.split_once("expected").unwrap();
+            known.split('`').skip(1).step_by(2).map(str::to_owned).collect()
+        }
+        for (of, list, fields) in [
+            ("scene", ROOT_KEYS, fields::<Scene>()),
+            ("object", OBJECT_KEYS, fields::<crate::scene::Object>()),
+            ("group", GROUP_KEYS, fields::<crate::scene::Group>()),
+            ("look", LOOK_KEYS, fields::<crate::scene::Look>()),
+            ("film", FILM_KEYS, fields::<crate::scene::Film>()),
+            ("shot", SHOT_KEYS, fields::<crate::scene::Shot>()),
+        ] {
+            let sorted = |mut all: Vec<String>| { all.sort(); all };
+            assert_eq!(sorted(list.iter().map(|k| k.to_string()).collect()), sorted(fields), "{of}");
+        }
+    }
 }
