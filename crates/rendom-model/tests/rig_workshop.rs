@@ -447,6 +447,7 @@ fn weights_cloth_detects_arm_bleed_and_heals_with_zero_bleed_and_under_3x_stretc
         ClothSelection {
             part_name: None,
             box_aabb: None,
+            cloth_bones: false,
         },
         8,
     )

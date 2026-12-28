@@ -4,7 +4,7 @@ use crate::commands::shown;
 use crate::commands::words::{Words, tidy};
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_core::{Digest, Envelope, Error, Failure};
-use rendom_mesh::{Bytes, Mesh, RetargetMap, RetargetSession, bake_clip_to_glb};
+use rendom_mesh::{Bytes, Mesh, RetargetMap, RetargetSession, audit_clip_motion, bake_clip_to_glb};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Instant;
@@ -212,6 +212,26 @@ pub const COMMANDS: &[Command] = &[
         needs_gpu: false,
         run: Action::Json(|rest| run(2, rest, joints_cmd)),
     },
+    Command {
+        path: &["retarget", "check"],
+        topic: "meshes",
+        summary: "Audit any baked clip on a rigged .glb for floating, sliding, crouching knees, and joint range.",
+        usage: "rendom retarget check FILE.glb CLIP [--fps N]",
+        args: &[
+            Arg { name: "<file>", value: "", required: true, unit: "path to .glb/.gltf", default: "none", about: "Rigged mesh containing CLIP." },
+            Arg { name: "<clip>", value: "", required: true, unit: "clip name", default: "none", about: "Animation clip to audit." },
+            Arg { name: "--fps", value: "N", required: false, unit: "frames per second", default: "24", about: "Audit sample rate." },
+        ],
+        example: Example {
+            command: "rendom retarget check meshes/actor_walk.glb walk",
+            needs_gpu: false,
+            expect: "data.accepted, data.verdict (sole gap mm, penetration mm, slide mm, knee angles, issues and cures).",
+        },
+        errors: &[CLI, NO_FILE, MESH_FILE, NO_SKELETON, UNKNOWN_CLIP],
+        next: "Fix any refused issue listed in data.verdict.issues before rendering.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run(3, rest, check_cmd)),
+    },
 ];
 
 fn run(index: usize, rest: &[String], work: fn(&Words) -> Answer) -> Envelope {
@@ -312,6 +332,7 @@ fn map_cmd(words: &Words) -> Answer {
         "source_hip_height": map.source_hip_height,
         "target_hip_height": map.target_hip_height,
         "hip_height_ratio": map.hip_height_ratio,
+        "facing_yaw_deg": map.facing_yaw_deg,
         "chains": map.chains,
         "unmapped_source": map.unmapped_source,
         "unmapped_target": map.unmapped_target,
@@ -378,6 +399,7 @@ fn clip_cmd(words: &Words) -> Answer {
     let out_glb = bake_clip_to_glb(&session, &tgt_bytes.file, fps, out_clip_name)?;
     let bake_ms = start.elapsed().as_secs_f64() * 1e3;
     let metrics = session.measure(&map, fps);
+    let verdict = session.judge(&metrics, fps);
     let digest = Digest::of(&out_glb);
     write_atomic(out_path, &out_glb)?;
 
@@ -392,14 +414,19 @@ fn clip_cmd(words: &Words) -> Answer {
         "fps": fps,
         "frames": metrics.frames,
         "bake_ms": (bake_ms * 100.0).round() / 100.0,
+        "accepted": verdict.accepted,
+        "verdict": verdict,
         "metrics": metrics,
         "unmapped_source": map.unmapped_source,
         "unmapped_target": map.unmapped_target,
     });
-    let next = vec![format!(
-        "rendom scene mesh add actor {} on=ground --by NAME",
-        shown(out_path)
-    )];
+    let mut next: Vec<String> = verdict.issues.iter().map(|i| i.cure.clone()).collect();
+    if next.is_empty() {
+        next.push(format!(
+            "rendom scene mesh add actor {} on=ground --by NAME",
+            shown(out_path)
+        ));
+    }
     Ok((tidy(data), next))
 }
 
@@ -561,9 +588,69 @@ fn joints_cmd(words: &Words) -> Answer {
         ground.as_ref(),
         clip,
     )?;
+    let baked_mesh = Mesh::of(&Bytes {
+        name: shown(out),
+        file: glb.clone(),
+        beside: Default::default(),
+    })?;
+    let verdict = baked_mesh
+        .skeleton
+        .as_ref()
+        .and_then(|sk| sk.clip_index(clip).map(|ci| audit_clip_motion(sk, ci, fps.unwrap_or(24.0), Some(&metrics))))
+        .unwrap_or(rendom_mesh::RetargetVerdict {
+            accepted: false,
+            summary: "refused: baked clip missing from output".into(),
+            max_sole_gap_mm: metrics.max_ground_error_mm,
+            max_sole_penetration_mm: metrics.max_ground_penetration_mm,
+            max_foot_slide_mm: metrics.max_foot_slide_mm,
+            min_knee_bend_l_deg: None,
+            min_knee_bend_r_deg: None,
+            issues: vec![],
+        });
     write_atomic(out, &glb)?;
+    let next: Vec<String> = verdict.issues.iter().map(|i| i.cure.clone()).collect();
     Ok((json!({
         "out": shown(out), "digest": Digest::of(&glb), "clip": clip,
-        "person": person, "metrics": metrics,
-    }), vec![]))
+        "person": person, "accepted": verdict.accepted, "verdict": verdict, "metrics": metrics,
+    }), next))
+}
+
+fn check_cmd(words: &Words) -> Answer {
+    let [file_str, clip_name] = words.exactly("FILE.glb CLIP")?;
+    let fps = words.number::<f32>("--fps")?.unwrap_or(24.0);
+    if !fps.is_finite() || fps <= 0.0 || fps > 480.0 {
+        return Err(words.wrong(format!("--fps {fps}: expected a number in (0, 480]")));
+    }
+    let path = Path::new(file_str);
+    let (_, skel, _) = read_skeleton(path, "target")?;
+    let clip_idx = skel.clip_index(clip_name).ok_or_else(|| {
+        let available: Vec<&str> = skel.clips.iter().map(|c| c.name.as_str()).collect();
+        Error::new(
+            Failure::NotFound,
+            "retarget.unknown_clip",
+            format!(
+                "mesh \"{}\" has no clip \"{clip_name}\"; available: {}",
+                shown(path),
+                if available.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    available.join(", ")
+                }
+            ),
+            "pick one of the available clips listed above",
+        )
+    })?;
+    let verdict = audit_clip_motion(&skel, clip_idx, fps, None);
+    let next: Vec<String> = verdict.issues.iter().map(|i| i.cure.clone()).collect();
+    Ok((
+        tidy(json!({
+            "file": shown(path),
+            "clip": skel.clips[clip_idx].name,
+            "duration": skel.clips[clip_idx].duration,
+            "fps": fps,
+            "accepted": verdict.accepted,
+            "verdict": verdict,
+        })),
+        next,
+    ))
 }

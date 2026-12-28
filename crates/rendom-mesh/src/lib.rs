@@ -34,9 +34,10 @@ pub use picture::Picture;
 pub use retarget::{
     CANONICAL_CHAINS, ChainMapping, DEFAULT_PLANT_HEIGHT, DEFAULT_PLANT_SPEED, HandIkConfig,
     HandIkMode, HandSolver, RETARGET_MAP_SCHEMA, RestOffset, RetargetErrorStats, RetargetGapFrame,
-    RetargetHeightFit, RetargetIkConfig, RetargetLegMetrics, RetargetMap, RetargetMetrics,
-    RetargetOverride, RetargetSession, RetargetSoleGap, RetargetSpeedChange, RetargetStanceMiss,
-    ToeBendLimit, bake_clip_to_glb, matches_canonical_contract, max_bone_diff,
+    RetargetHeightFit, RetargetIkConfig, RetargetIssue, RetargetLegMetrics, RetargetMap,
+    RetargetMetrics, RetargetOverride, RetargetSession, RetargetSoleGap, RetargetSpeedChange,
+    RetargetStanceMiss, RetargetVerdict, ToeBendLimit, audit_clip_motion, bake_clip_to_glb,
+    matches_canonical_contract, max_bone_diff,
 };
 pub use skin::{
     BoneMatrix, BoneNode, Channel, Clip, IDENTITY_BONE, Interpolation, Joint, Skeleton, SkinMode, SkinWeight, Skinned,
