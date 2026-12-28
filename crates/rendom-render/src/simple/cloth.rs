@@ -960,6 +960,7 @@ pub(super) struct Sample {
     pub space: WorldBox,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct History {
     start: Tick,
     last: Tick,
@@ -1084,6 +1085,28 @@ pub(super) fn history(
         cache.push_back(entry);
         return Ok(history);
     }
+    let prepared = sheet.map(|sheet| {
+        let directory = rendom_shader::default_cache_dir().join("cloth");
+        let disk_key = Digest::of_parts([
+            ("engine", crate::ENGINE.as_bytes()),
+            ("sheet history", key.0.as_slice()),
+        ]);
+        if let Some(history) =
+            rendom_geometry::load_prepared::<History>("CLOTH", &directory, disk_key)
+            && history.start == start
+            && history.last == Tick(end.0 - 1)
+            && history.stride == sheet::STRIDE
+            && history.joints.len() == sheet.joints
+            && history.bones.len() == history.jumps.len().saturating_mul(sheet.joints)
+        {
+            return (directory, disk_key, Some(Arc::new(history)));
+        }
+        (directory, disk_key, None)
+    });
+    if let Some((_, _, Some(history))) = &prepared {
+        remember(&mut cache, key, history);
+        return Ok(Arc::clone(history));
+    }
     let Build::Mesh {
         cloth, cloth_setup, ..
     } = &object.build
@@ -1124,7 +1147,11 @@ pub(super) fn history(
                             target.name
                         )));
                     }
-                    Support::mesh(mesh)
+                    if sheet.is_some() {
+                        Support::sheet_mesh(mesh)
+                    } else {
+                        Support::mesh(mesh)
+                    }
                 }
                 _ => {
                     return Err(error(format!(
@@ -1168,6 +1195,9 @@ pub(super) fn history(
         let first = read(start, &mut supports)?;
         let history =
             Arc::new(sheet.history(start, end, first, mesh, ground, supports, read, wind_at)?);
+        if let Some((directory, disk_key, _)) = prepared {
+            rendom_geometry::save_prepared("CLOTH", &directory, disk_key, history.as_ref());
+        }
         remember(&mut cache, key, &history);
         return Ok(history);
     }

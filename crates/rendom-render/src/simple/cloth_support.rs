@@ -37,7 +37,7 @@ fn cell(coordinate: f32) -> usize {
 }
 
 impl Projection {
-    fn new(vertices: &[Vec3], indices: &[[u32; 3]], axis: usize) -> Self {
+    fn new(vertices: &[Vec3], indices: &[[u32; 3]], axis: usize, packed: bool) -> Self {
         let horizontal = (axis + 1) % 3;
         let vertical = (axis + 2) % 3;
         let mut triangles = Vec::new();
@@ -72,6 +72,26 @@ impl Projection {
                 }
             }
         }
+        if packed && wide.len() <= 2 * CELLS {
+            // The broad faces of a small support are cheaper to index once
+            // than to examine in every bin. Keep the wide faces after the
+            // narrow faces so equal-height hits resolve in the same order.
+            for index in wide.drain(..) {
+                let face = &triangles[index];
+                let span = |i: usize| {
+                    let a = face.origin[i];
+                    let b = a + face.u[i];
+                    let c = a + face.v[i];
+                    cell(a.min(b).min(c) - 1e-4)..=cell(a.max(b).max(c) + 1e-4)
+                };
+                let xs = span(horizontal);
+                for y in span(vertical) {
+                    for x in xs.clone() {
+                        columns[y * CELLS + x].push(index);
+                    }
+                }
+            }
+        }
         Self {
             triangles,
             columns,
@@ -79,19 +99,23 @@ impl Projection {
         }
     }
 
-    fn surrounding(&self, point: Vec3, axis: usize, size: f32) -> [Option<Hit>; 2] {
-        let x = cell(point[(axis + 1) % 3]);
-        let y = cell(point[(axis + 2) % 3]);
+    fn surrounding<const AXIS: usize>(&self, point: Vec3, size: f32) -> [Option<Hit>; 2] {
+        let u = (AXIS + 1) % 3;
+        let v = (AXIS + 2) % 3;
+        let x = cell(point[u]);
+        let y = cell(point[v]);
         let mut hits: [Option<Hit>; 2] = [None, None];
         for &index in self.columns[y * CELLS + x].iter().chain(&self.wide) {
             let face = &self.triangles[index];
-            let delta = sub(point, face.origin);
-            let s = cross(delta, face.v)[axis] * face.inverse_area;
-            let t = cross(face.u, delta)[axis] * face.inverse_area;
+            let du = point[u] - face.origin[u];
+            let dv = point[v] - face.origin[v];
+            let s = (du * face.v[v] - dv * face.v[u]) * face.inverse_area;
+            let t = (face.u[u] * dv - face.u[v] * du) * face.inverse_area;
             if s < -1e-6 || t < -1e-6 || s + t > 1.0 + 1e-6 {
                 continue;
             }
-            let offset = (face.u[axis] * s + face.v[axis] * t - delta[axis]) * size;
+            let delta = point[AXIS] - face.origin[AXIS];
+            let offset = (face.u[AXIS] * s + face.v[AXIS] * t - delta) * size;
             let candidate = Hit {
                 distance: offset.abs(),
                 outward: face.inverse_area.signum(),
@@ -113,6 +137,14 @@ impl Projection {
 
 impl Support {
     pub(super) fn mesh(mesh: &Mesh) -> Self {
+        Self::project_mesh(mesh, false)
+    }
+
+    pub(super) fn sheet_mesh(mesh: &Mesh) -> Self {
+        Self::project_mesh(mesh, true)
+    }
+
+    fn project_mesh(mesh: &Mesh, packed: bool) -> Self {
         let middle = mesh.middle();
         let size = rendom_mesh::safe_mesh_size(mesh.size());
         let vertices: Vec<_> = mesh
@@ -123,7 +155,7 @@ impl Support {
             })
             .collect();
         Self::Mesh(Box::new(std::array::from_fn(|axis| {
-            Projection::new(&vertices, &mesh.triangles, axis)
+            Projection::new(&vertices, &mesh.triangles, axis, packed)
         })))
     }
 
@@ -152,9 +184,11 @@ impl Support {
             }
             Self::Mesh(projections) => {
                 let site = std::array::from_fn(|i| own[i] / space.size[i]);
-                let hits: [[Option<Hit>; 2]; 3] = std::array::from_fn(|axis| {
-                    projections[axis].surrounding(site, axis, space.size[axis])
-                });
+                let hits = [
+                    projections[0].surrounding::<0>(site, space.size[0]),
+                    projections[1].surrounding::<1>(site, space.size[1]),
+                    projections[2].surrounding::<2>(site, space.size[2]),
+                ];
                 let enclosed = hits.iter().all(|pair| {
                     matches!(pair, [Some(lo), Some(hi)]
                     if lo.outward < 0.0 && hi.outward > 0.0)

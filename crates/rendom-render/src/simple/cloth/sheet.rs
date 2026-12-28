@@ -5,6 +5,7 @@ use super::*;
 mod lead;
 mod surface;
 
+use rayon::prelude::*;
 use rendom_core::math::slerp;
 use rendom_mesh::{
     IDENTITY_BONE, Joint, SkinWeight, bone_rotation, frame_from_axes, invert_rigid, mul_bone,
@@ -80,6 +81,15 @@ struct FineProbe {
 struct FineState {
     previous: Option<Vec3>,
     set: Vec<Option<Vec3>>,
+    correction: Option<FineCorrection>,
+}
+
+#[derive(Clone, Copy)]
+struct FineCorrection {
+    delta: Vec3,
+    weight_sq: f32,
+    thigh: Option<usize>,
+    on_set: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -107,7 +117,6 @@ pub(in crate::simple) struct Sheet {
     waist: Vec3,
     fine: Vec<FineProbe>,
     thigh_bodies: Vec<usize>,
-    thigh_joints: Vec<usize>,
     trunk_body: Option<usize>,
 }
 
@@ -565,7 +574,6 @@ impl Sheet {
                 inverse_bind: IDENTITY_BONE,
             });
         }
-        let surface = Surface::bind(mesh, &indices, &points, &facing, pelvis);
         let thigh_bodies: Vec<_> = rig
             .body
             .iter()
@@ -575,7 +583,8 @@ impl Sheet {
             })
             .map(|(i, _)| i)
             .collect();
-        let thigh_joints = thigh_bodies.iter().map(|&i| rig.body[i].joint_a).collect();
+        let thigh_joints: Vec<_> = thigh_bodies.iter().map(|&i| rig.body[i].joint_a).collect();
+        let surface = Surface::bind(mesh, &indices, &points, &facing, pelvis, &thigh_joints);
         Ok((
             Self {
                 rig,
@@ -592,7 +601,6 @@ impl Sheet {
                 waist: pelvis,
                 fine: fine.into_values().collect(),
                 thigh_bodies,
-                thigh_joints,
                 trunk_body,
             },
             drawing,
@@ -766,6 +774,7 @@ impl Sheet {
             .map(|_| FineState {
                 previous: None,
                 set: vec![None; supports.len()],
+                correction: None,
             })
             .collect();
         for i in -preroll..count {
@@ -916,7 +925,6 @@ impl Sheet {
                     &mut response,
                     pass == 0,
                     None,
-                    &self.thigh_joints,
                 );
             }
             // Stretch can pull a vertex back through an obstacle. End with
@@ -932,7 +940,6 @@ impl Sheet {
                     &mut response,
                     true,
                     (pass == 1).then_some(sample.space.turn),
-                    &self.thigh_joints,
                 );
             }
             self.protect_fine(
@@ -997,9 +1004,12 @@ impl Sheet {
                         )
                     })
                     .collect();
-                history
-                    .bones
-                    .extend((0..local.len()).map(|j| self.matrix(j, &local)));
+                history.bones.par_extend(
+                    (0..local.len())
+                        .into_par_iter()
+                        .with_min_len(48)
+                        .map(|j| self.matrix(j, &local)),
+                );
                 history.jumps.push(jump);
             }
         }
@@ -1146,52 +1156,76 @@ impl Sheet {
                 )
             })
             .collect();
-        let skin: Vec<_> = (0..local.len()).map(|i| self.matrix(i, &local)).collect();
+        let skin: Vec<_> = (0..local.len())
+            .into_par_iter()
+            .with_min_len(48)
+            .map(|i| self.matrix(i, &local))
+            .collect();
         let joints = sample.bones.len();
-        for (probe, state) in self.fine.iter().zip(state) {
-            let mut location = [0.0; 3];
-            let mut weight_sq = 0.0;
-            for (id, weight) in probe.weights.joints.into_iter().zip(probe.weights.weights) {
-                if weight == 0.0 {
-                    continue;
+        self.fine
+            .par_iter()
+            .zip(state.par_iter_mut())
+            .with_min_len(32)
+            .for_each(|(probe, state)| {
+                let mut location = [0.0; 3];
+                let mut weight_sq = 0.0;
+                for (id, weight) in probe.weights.joints.into_iter().zip(probe.weights.weights) {
+                    if weight == 0.0 {
+                        continue;
+                    }
+                    weight_sq += weight * weight;
+                    let id = id as usize;
+                    let bone = if id < joints {
+                        &sample.bones[id]
+                    } else {
+                        &skin[id - joints]
+                    };
+                    location = add(location, scale(transform(bone, probe.rest), weight));
                 }
-                weight_sq += weight * weight;
-                let id = id as usize;
-                let bone = if id < joints {
-                    &sample.bones[id]
-                } else {
-                    &skin[id - joints]
-                };
-                location = add(location, scale(transform(bone, probe.rest), weight));
-            }
-            let target = mesh_to_world_point(
-                location,
-                space.middle,
-                space.turn,
-                space.size,
-                mesh.middle(),
-                mesh.size(),
-            );
-            let before = state.previous.unwrap_or(target);
-            let guide = sub(probe.rest, self.waist);
-            let side = rotate(space.turn, unit([guide[0], guide[1], 0.0], [0., -1., 0.]));
-            let hit = body.push(before, target, 0.004, probe.scarf);
-            let thigh = hit.and_then(|hit| body.thigh(hit.face, &self.thigh_joints));
-            let push = hit.map_or_else(
-                || body.recover(target, side, 0.004, probe.scarf),
-                |hit| hit.push,
-            );
-            let mut outside = add(target, push);
-            let body_limit = outside;
-            for ((support, space), safe) in supports.iter().zip(&mut state.set) {
-                outside = keep_out(support, space, safe, outside, 0.004);
-            }
-            outside[2] = outside[2].max(ground + 0.004);
-            let delta = sub(outside, target);
-            state.previous = Some(outside);
-            if dot(delta, delta) < 1e-12 {
+                let target = mesh_to_world_point(
+                    location,
+                    space.middle,
+                    space.turn,
+                    space.size,
+                    mesh.middle(),
+                    mesh.size(),
+                );
+                let before = state.previous.unwrap_or(target);
+                let guide = sub(probe.rest, self.waist);
+                let side = rotate(space.turn, unit([guide[0], guide[1], 0.0], [0., -1., 0.]));
+                let hit = body.push(before, target, 0.004, probe.scarf);
+                let thigh = hit.and_then(|hit| body.thigh(hit.face));
+                let push = hit.map_or_else(
+                    || body.recover(target, side, 0.004, probe.scarf),
+                    |hit| hit.push,
+                );
+                let mut outside = add(target, push);
+                let body_limit = outside;
+                for ((support, space), safe) in supports.iter().zip(&mut state.set) {
+                    outside = keep_out(support, space, safe, outside, 0.004);
+                }
+                outside[2] = outside[2].max(ground + 0.004);
+                let delta = sub(outside, target);
+                state.previous = Some(outside);
+                state.correction = (dot(delta, delta) >= 1e-12).then_some(FineCorrection {
+                    delta,
+                    weight_sq,
+                    thigh,
+                    on_set: outside != body_limit,
+                });
+            });
+        // Keep the accumulation in mesh order so thread scheduling cannot
+        // change the history's floating-point sums.
+        for (probe, state) in self.fine.iter().zip(state) {
+            let Some(FineCorrection {
+                delta,
+                weight_sq,
+                thigh,
+                on_set,
+            }) = state.correction
+            else {
                 continue;
-            }
+            };
             for (id, weight) in probe.weights.joints.into_iter().zip(probe.weights.weights) {
                 let id = id as usize;
                 if weight > 0.0 && id >= joints && !self.points[id - joints].pinned {
@@ -1204,7 +1238,7 @@ impl Sheet {
                     if let Some(thigh) = thigh {
                         response.thigh[id - joints] = Some(thigh);
                     }
-                    response.on_set[id - joints] |= outside != body_limit;
+                    response.on_set[id - joints] |= on_set;
                 }
             }
         }
@@ -1332,6 +1366,8 @@ impl Sheet {
                     safe: vec![None; supports],
                     plane: None,
                     set_plane: None,
+                    push: [0.0; 3],
+                    on_set: false,
                 })
             })
             .collect()
@@ -1353,6 +1389,8 @@ struct Contact {
     safe: Vec<Option<Vec3>>,
     plane: Option<(Vec3, f32)>,
     set_plane: Option<(Vec3, f32)>,
+    push: Vec3,
+    on_set: bool,
 }
 
 fn blend_seam(body: SkinWeight, sheet: SkinWeight, share: f32) -> SkinWeight {
@@ -1416,12 +1454,11 @@ fn solve_contact(
     response: &mut Response,
     refresh: bool,
     recover: Option<Turn>,
-    thigh_joints: &[usize],
 ) {
     let samples = contacts.partition_point(|c| c.len > 1);
     let (cells, vertices) = contacts.split_at_mut(samples);
     for batch in [cells, vertices] {
-        for contact in batch {
+        let query = |contact: &mut Contact| {
             let ids = &contact.ids[..contact.len];
             let center = |p: &[Vec3]| {
                 scale(
@@ -1441,7 +1478,7 @@ fn solve_contact(
                             .and_then(|face| body.follow(face, old, target, contact.margin))
                     });
                 contact.body_face = hit.map(|hit| hit.face);
-                contact.body_thigh = hit.and_then(|hit| body.thigh(hit.face, thigh_joints));
+                contact.body_thigh = hit.and_then(|hit| body.thigh(hit.face));
                 contact.carrier = hit.map_or([0.0; 3], |hit| hit.travel);
                 let mut push = hit.map_or([0.0; 3], |hit| hit.push);
                 if dot(push, push) > 1e-12 {
@@ -1490,8 +1527,20 @@ fn solve_contact(
                 sub(outside, target),
                 ids.len() as f32 / contact.movable as f32,
             );
+            contact.push = push;
+            contact.on_set = outside != body_limit;
+        };
+        // Refresh does the triangle queries. The intervening stretch
+        // passes only project against the planes we already found.
+        if refresh {
+            batch.par_iter_mut().with_min_len(32).for_each(query);
+        } else {
+            batch.iter_mut().for_each(query);
+        }
+        for contact in batch {
+            let push = contact.push;
             if dot(push, push) > 1e-12 {
-                for (&i, &free) in ids.iter().zip(&contact.free) {
+                for (&i, &free) in contact.ids[..contact.len].iter().zip(&contact.free) {
                     if free {
                         let pending = &mut response.pending[i];
                         pending.0 = add(pending.0, push);
@@ -1504,7 +1553,7 @@ fn solve_contact(
                         if let Some(thigh) = contact.body_thigh {
                             response.thigh[i] = Some(thigh);
                         }
-                        response.on_set[i] |= outside != body_limit;
+                        response.on_set[i] |= contact.on_set;
                     }
                 }
             }

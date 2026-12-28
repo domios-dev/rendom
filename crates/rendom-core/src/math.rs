@@ -20,26 +20,31 @@ pub fn is_turn(turn: Turn) -> bool {
 }
 
 /// `a + b`
+#[inline]
 pub fn add(a: Vec3, b: Vec3) -> Vec3 {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
 /// `a - b`
+#[inline]
 pub fn sub(a: Vec3, b: Vec3) -> Vec3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
 /// `a * s`
+#[inline]
 pub fn scale(a: Vec3, s: f32) -> Vec3 {
     [a[0] * s, a[1] * s, a[2] * s]
 }
 
 /// Scalar product.
+#[inline]
 pub fn dot(a: Vec3, b: Vec3) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 /// Vector product, right-handed: `cross(X, Y) = Z`.
+#[inline]
 pub fn cross(a: Vec3, b: Vec3) -> Vec3 {
     [
         a[1] * b[2] - a[2] * b[1],
@@ -65,6 +70,7 @@ pub fn turn_around(axis: Vec3, radians: f32) -> Turn {
 }
 
 /// Turns a vector from a thing's own axes into the world.
+#[inline]
 pub fn rotate(turn: Turn, v: Vec3) -> Vec3 {
     let axis = [turn[0], turn[1], turn[2]];
     let t = scale(cross(axis, v), 2.0);
@@ -72,6 +78,7 @@ pub fn rotate(turn: Turn, v: Vec3) -> Vec3 {
 }
 
 /// Turns a vector from the world into a thing's own axes.
+#[inline]
 pub fn rotate_back(turn: Turn, v: Vec3) -> Vec3 {
     rotate([-turn[0], -turn[1], -turn[2], turn[3]], v)
 }

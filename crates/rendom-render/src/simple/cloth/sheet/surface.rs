@@ -14,6 +14,7 @@ pub(super) struct Surface {
     vertices: Vec<Vertex>,
     triangles: Vec<[usize; 3]>,
     mask: Vec<u8>,
+    thighs: Vec<Option<usize>>,
     tree: Vec<Node>,
 }
 
@@ -107,6 +108,7 @@ impl Surface {
         points: &[Point],
         skirt_facing: &[f32],
         waist: Vec3,
+        thigh_joints: &[usize],
     ) -> Self {
         let skel = mesh.skeleton.as_ref().expect("sheet rig");
         let mut vertices = Vec::new();
@@ -171,11 +173,37 @@ impl Surface {
         if !faces.is_empty() {
             Self::split(&vertices, &mut faces, &mut tree, 0);
         }
-        let (triangles, mask) = faces.into_iter().unzip();
+        let (triangles, mask): (Vec<_>, Vec<_>) = faces.into_iter().unzip();
+        let thighs = triangles
+            .iter()
+            .map(|triangle| {
+                thigh_joints
+                    .iter()
+                    .map(|&joint| {
+                        let share: f32 = triangle
+                            .iter()
+                            .flat_map(|&i| {
+                                let skin = vertices[i].weights;
+                                skin.joints
+                                    .into_iter()
+                                    .zip(skin.weights)
+                                    .filter(move |&(id, _)| id as usize == joint)
+                                    .map(|(_, weight)| weight)
+                            })
+                            .sum();
+                        (joint, share)
+                    })
+                    .filter(|&(_, share)| share >= 1.0)
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(joint, _)| joint)
+            })
+            .collect();
+
         Self {
             vertices,
             triangles,
             mask,
+            thighs,
             tree,
         }
     }
@@ -236,27 +264,8 @@ impl Surface {
 }
 
 impl Posed<'_> {
-    pub(super) fn thigh(&self, face: usize, thighs: &[usize]) -> Option<usize> {
-        let triangle = self.surface.triangles[face];
-        thighs
-            .iter()
-            .map(|&joint| {
-                let share: f32 = triangle
-                    .iter()
-                    .flat_map(|&i| {
-                        let skin = self.surface.vertices[i].weights;
-                        skin.joints
-                            .into_iter()
-                            .zip(skin.weights)
-                            .filter(move |&(id, _)| id as usize == joint)
-                            .map(|(_, weight)| weight)
-                    })
-                    .sum();
-                (joint, share)
-            })
-            .filter(|&(_, share)| share >= 1.0)
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(joint, _)| joint)
+    pub(super) fn thigh(&self, face: usize) -> Option<usize> {
+        self.surface.thighs[face]
     }
 
     pub(super) fn update(&mut self, sample: &Sample, mesh: &Mesh) {
@@ -264,35 +273,43 @@ impl Posed<'_> {
         let space = sample.space;
         let middle = mesh.middle();
         let size = mesh.size();
-        for (Vertex { position, weights }, out) in
-            self.surface.vertices.iter().zip(&mut self.vertices)
-        {
-            let mut p = [0.; 3];
-            let mut total = 0.;
-            for (id, w) in weights.joints.into_iter().zip(weights.weights) {
-                if w > 0.0 {
-                    p = add(
-                        p,
-                        scale(transform(&sample.bones[id as usize], *position), w),
-                    );
-                    total += w;
+        self.surface
+            .vertices
+            .par_iter()
+            .zip(&mut self.vertices)
+            .with_min_len(256)
+            .for_each(|(Vertex { position, weights }, out)| {
+                let mut p = [0.; 3];
+                let mut total = 0.;
+                for (id, w) in weights.joints.into_iter().zip(weights.weights) {
+                    if w > 0.0 {
+                        p = add(
+                            p,
+                            scale(transform(&sample.bones[id as usize], *position), w),
+                        );
+                        total += w;
+                    }
                 }
-            }
-            if total == 0.0 {
-                p = *position;
-            }
-            *out = mesh_to_world_point(p, space.middle, space.turn, space.size, middle, size);
-        }
+                if total == 0.0 {
+                    p = *position;
+                }
+                *out = mesh_to_world_point(p, space.middle, space.turn, space.size, middle, size);
+            });
         self.refit();
     }
 
     fn refit(&mut self) {
-        for (&vertices, face) in self.surface.triangles.iter().zip(&mut self.faces) {
-            *face = MovingFace::new(
-                vertices.map(|i| self.vertices[i]),
-                vertices.map(|i| self.previous[i]),
-            );
-        }
+        self.surface
+            .triangles
+            .par_iter()
+            .zip(&mut self.faces)
+            .with_min_len(256)
+            .for_each(|(&vertices, face)| {
+                *face = MovingFace::new(
+                    vertices.map(|i| self.vertices[i]),
+                    vertices.map(|i| self.previous[i]),
+                );
+            });
         for (node, geometry) in self.surface.tree.iter().enumerate() {
             self.bounds[node] = match geometry {
                 Node::Leaves(range) => self.faces[range.clone()]
