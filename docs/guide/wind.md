@@ -44,9 +44,9 @@ rendom frame --at 0f
 
 A wind object also accepts `seed`, `ground`, `reference_height`, `height_exponent` and `sources`. A vortex source has `kind: vortex`, `position`, `axis`, `radius`, `height`, `spin`, `pull`, `lift` and optional position `keys` with `at` in film seconds. A `gust_front` rolls over the ground from `position` at film time zero. Give it `direction` in degrees, `width` in metres from the crest to either edge, and `speed` and `strength` in m/s.
 
-Put `{"kind":"wake","of":"runner_1"}` in `wind.sources` to follow a named solid. The engine takes the wake width from the moving box and the strength and direction from its motion. Move the object with an engine operator such as `arrival`. Bone-only motion stays inside that object's box.
+Put `{"kind":"wake","of":"runner_1"}` in `wind.sources` to follow a named solid. The box sets the width, and its motion sets the speed and direction. Move the solid with an operator such as `arrival`.
 
-For cold fog, add `"fog":{"kind":"air.cold_fog"}` to `looks`. It defaults to a layer about 34 cm deep. Set `film.fog_ground` to the name of a static walkable mesh when the layer should follow slopes and treads. Put rails and overhanging walls in another mesh so their tops do not become the ground. The fog follows the scene wind and its wakes. Its `height` and `dense` values set the bank thickness and how much it obscures. Set `height: 0.38, dense: 1.9` in the look's values for a heavier bank.
+Add `"fog":{"kind":"air.cold_fog"}` to `looks` for a 34 cm bank carried by the scene wind. Set `film.fog_ground` to a static walkable mesh for slopes and treads. Model rails and overhangs separately. For a heavier bank set `height: 0.38, dense: 1.9` in the look's values.
 
 Use explicit `calm` to simulate cloth with still air. Each cut starts a fresh history at 120 Hz, with two seconds of run-up by default. Change it with `build.cloth_setup.preroll`. Override inferred body contact with `build.cloth_setup.capsules` entries containing `from`, `to` and `radius` in metres. Capsule and cloth contact use a strip approximation.
 
