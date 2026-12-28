@@ -32,6 +32,9 @@ use serde::{Deserialize, Serialize};
 use std::mem;
 use std::time::Instant;
 
+/// Version of the resolved library used to prepare meshlets.
+pub const MESHOPT_VERSION: &str = env!("RENDOM_MESHOPT_VERSION");
+
 /// Default maximum unique vertices per meshlet (fits 64-thread mesh shader workgroups).
 pub const MAX_MESHLET_VERTICES: usize = 64;
 
