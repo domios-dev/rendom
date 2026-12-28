@@ -151,7 +151,7 @@ fn describe_moves(o: &Object) -> Vec<String> {
         | Build::Copies { operators, .. }
         | Build::Points { operators, .. } => operators,
         Build::Field { operators, .. } => operators,
-        Build::Plane => return Vec::new(),
+        Build::Plane | Build::Volume { .. } => return Vec::new(),
     };
     graph
         .nodes

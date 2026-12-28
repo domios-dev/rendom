@@ -143,6 +143,33 @@ param_block! {
         halo_size:  number "m", 0.01 to 500.0, [3.0], "radius of this glow";
         far:        number "m", 1.0 to 100000.0, [4000.0], "the fog ends here";
         cold:       number "1", 0.0 to 1.0, [0.0], "terrain-following fog with a soft top; enabled by air.cold_fog";
+        froxel:     number "0 or 1", 0.0 to 1.0, [0.0], "1 evaluates this fog in the unified 3D froxel grid with shadowed lamps and multi-scattering";
+    }
+}
+param_block! {
+    /// A 3D air volume: local fog bank, cloud layer, cumulus, storm front, smoke or steam.
+    Volume {
+        dense:         number "1/m", 0.0 to 10.0, [0.08], "optical density (extinction per metre); 0 off, 0.05 mist, 0.5 thick smoke";
+        albedo:        colour "linear", 0.0 to 1.0, [[0.92, 0.94, 0.97]], "scattering colour of the air; white for clouds and steam, dark grey for soot";
+        absorb:        number "share", 0.0 to 1.0, [0.0], "extra light absorption (soot); 0 pure scatter, 0.7 dark smoke";
+        forward:       number "share", -0.9 to 0.95, [0.55], "forward scattering lobe towards lights (beams and cloud silver lining)";
+        back:          number "share", -0.9 to 0.95, [-0.25], "back scattering lobe for soft sunlit clouds";
+        multi_scatter: number "share", 0.0 to 2.0, [0.85], "internal multi-scattering glow so thick air stays luminous instead of grey";
+        detail:        number "share", 0.0 to 1.0, [0.65], "billow and cauliflower edge erosion";
+        scale:         number "m", 0.1 to 5000.0, [12.0], "base feature size of wisps and billows in metres";
+        coverage:      number "share", 0.0 to 1.0, [0.65], "how much of the volume fills with clouds or patches; 0 clear, 1 solid";
+        softness:      number "share", 0.01 to 1.0, [0.25], "edge feathering; low for carved clouds, high for gentle mist";
+        height_fall:   number "share", 0.0 to 1.0, [0.35], "vertical shaping; low for uniform fog, high for flat-bottomed clouds or ground-hugging mist";
+        anvil:         number "share", 0.0 to 1.0, [0.0], "top-spreading anvil shelf for towering storm clouds";
+        stylise:       number "share", 0.0 to 1.0, [0.0], "0 naturalistic air, 1 carved or painted storybook cumulus";
+        shadow:        number "share", 0.0 to 2.0, [1.0], "self-shadowing and shadow cast onto ground and lower air";
+        wind:          number "times", 0.0 to 5.0, [1.0], "how strongly scene wind drifts, tears and wakes this volume";
+        rise:          number "m/s", -20.0 to 20.0, [0.0], "upward buoyancy drift for smoke, steam and rising cumulus";
+        curl:          number "share", 0.0 to 2.0, [0.35], "swirling wind turbulence and curling at edges";
+        embers:        number "1", 0.0 to 20.0, [0.0], "glowing embers or firelight inside thick smoke";
+        ember_colour:  colour "linear", 0.0 to 10.0, [[1.0, 0.30, 0.04]], "colour of the embers or inner glow";
+        ambient:       number "share", 0.0 to 4.0, [1.0], "sky and probe-grid bounced light inside the volume";
+        mode:          number "0 to 2", 0.0 to 2.0, [0.0], "0 volumetric fog/mist, 1 cloud, 2 thick smoke/steam";
     }
 }
 param_block! {
@@ -215,6 +242,7 @@ param_set! {
         pane: Cast[0],
         screen: Screen[0],
         dust: Dust[0],
+        volume: Volume[0],
         finish: Sampling[0],
     }
 }
@@ -263,7 +291,7 @@ pub const SCREEN: &str = "material.screen";
 pub const DUST: &str = "material.dust";
 
 /// Every kind.
-pub const KINDS: [LookKind; 20] = [
+pub const KINDS: [LookKind; 23] = [
     kind(
         "material.slate",
         "slate",
@@ -444,6 +472,24 @@ pub const KINDS: [LookKind; 20] = [
         "fog",
         "dense cold fog that runs close to the ground",
         &["dense", "height", "key", "colour", "far"],
+    ),
+    kind(
+        "air.volume",
+        "volume",
+        "a named 3D volume of mist or fog lit by sun, lamps and bounce",
+        &["dense", "albedo", "forward", "multi_scatter", "detail", "scale", "wind"],
+    ),
+    kind(
+        "air.cloud",
+        "volume",
+        "a 3D cloud deck, storm front, cumulus or moulded cloud that hides and shades",
+        &["dense", "coverage", "detail", "scale", "stylise", "anvil", "shadow"],
+    ),
+    kind(
+        "air.smoke",
+        "volume",
+        "thick smoke, steam or dust that hides what stands behind it, with optional embers",
+        &["dense", "albedo", "absorb", "embers", "rise", "detail", "scale"],
     ),
     kind(
         "picture.finish",
@@ -677,6 +723,38 @@ pub fn block(name: &Name, look: &Look, tracks: &BTreeMap<Name, f32>) -> Result<B
         fog.forward = 0.22;
         fog.halo = 0.0;
         fog.far = 18.0;
+    } else if look.kind.as_str() == "air.cloud" {
+        let v = &mut block.own.volume;
+        v.mode = 1.0;
+        v.dense = 0.045;
+        v.albedo = [0.97, 0.98, 1.0];
+        v.absorb = 0.0;
+        v.forward = 0.68;
+        v.back = -0.25;
+        v.multi_scatter = 1.05;
+        v.detail = 0.72;
+        v.scale = 180.0;
+        v.coverage = 0.58;
+        v.softness = 0.18;
+        v.height_fall = 0.65;
+        v.shadow = 1.0;
+    } else if look.kind.as_str() == "air.smoke" {
+        let v = &mut block.own.volume;
+        v.mode = 2.0;
+        v.dense = 0.85;
+        v.albedo = [0.42, 0.43, 0.45];
+        v.absorb = 0.35;
+        v.forward = 0.38;
+        v.back = -0.15;
+        v.multi_scatter = 0.70;
+        v.detail = 0.78;
+        v.scale = 2.8;
+        v.coverage = 0.78;
+        v.softness = 0.22;
+        v.height_fall = 0.15;
+        v.rise = 1.6;
+        v.curl = 0.65;
+        v.shadow = 1.2;
     }
     if group.is_empty() {
         return Ok(block);
@@ -739,6 +817,21 @@ pub fn block(name: &Name, look: &Look, tracks: &BTreeMap<Name, f32>) -> Result<B
 pub fn dust_of(scene: &Scene, name: &Name, state: &FrameState) -> Result<Option<Dust>, Error> {
     let look = scene.looks.get(name).filter(|look| look.kind.as_str() == DUST);
     look.map(|look| Ok(block(name, look, &state.values)?.own.dust)).transpose()
+}
+
+/// True for look kinds that belong on `Build::Volume` air objects.
+pub fn is_volume_kind(kind: &str) -> bool {
+    matches!(kind, "air.volume" | "air.cloud" | "air.smoke")
+}
+
+/// The values of an `air.volume`, `air.cloud` or `air.smoke` look at one moment.
+pub fn volume_of(scene: &Scene, name: &Name, state: &FrameState) -> Result<Option<Volume>, Error> {
+    let look = scene
+        .looks
+        .get(name)
+        .filter(|look| is_volume_kind(look.kind.as_str()));
+    look.map(|look| Ok(block(name, look, &state.values)?.own.volume))
+        .transpose()
 }
 
 /// One flat colour that stands for a look, and whether it shines by itself. `None` where the look does not say one: a
@@ -858,17 +951,28 @@ pub fn check(scene: &Scene) -> Vec<Error> {
     }
     let things = scene.objects.iter().chain(scene.model_objects());
     for (object, name) in things.flat_map(|object| object.looks().map(move |look| (object, look))) {
-        if let Some(look) = scene.looks.get(name)
-            && !look.kind.as_str().starts_with("material.")
-        {
-            errors.push(refused(
-                "look.no_material",
-                format!(
-                    "\"{}\" is made of \"{}\", which is a {}",
-                    object.name, name, look.kind
-                ),
-                "give the object a look whose kind begins with material.".into(),
-            ));
+        if let Some(look) = scene.looks.get(name) {
+            if object.is_volume() {
+                if !is_volume_kind(look.kind.as_str()) {
+                    errors.push(refused(
+                        "look.no_air",
+                        format!(
+                            "air volume \"{}\" uses \"{}\", which is a {}",
+                            object.name, name, look.kind
+                        ),
+                        "give an air volume a look of kind air.volume, air.cloud or air.smoke".into(),
+                    ));
+                }
+            } else if !look.kind.as_str().starts_with("material.") {
+                errors.push(refused(
+                    "look.no_material",
+                    format!(
+                        "\"{}\" is made of \"{}\", which is a {}",
+                        object.name, name, look.kind
+                    ),
+                    "give the object a look whose kind begins with material.".into(),
+                ));
+            }
         }
     }
     errors
