@@ -198,7 +198,14 @@ float3 paint_air_gouache(int2 p, Part part, float3 way, float3 col)
 {
     float4 air = pictureAir(p);
     float raw_cov = saturate(1.0 - air.a);
-    if (raw_cov <= 0.015) return col;
+    float air_bright = bright_of(max(air.rgb, float3(0.0)));
+    if (raw_cov <= 0.010 && air_bright <= 0.006) return col;
+
+    // Convert physical linear transmittance & scattering into perceptual visual coverage so pale valley mist
+    // banks (which look bold in sRGB over dark spruces even at linear 1-T = 0.15..0.38) paint clearly!
+    float air_vis = saturate(as_seen(air_bright * 2.5));
+    float eff_cov = saturate(max(pow(raw_cov, 0.56), air_vis * 0.96 * smoothstep(0.012, 0.15, raw_cov)));
+    if (eff_cov <= 0.03) return col;
 
     bool is_sky = part.object == 0;
     float focus_m = max(picture.focus, 8.0);
@@ -213,17 +220,19 @@ float3 paint_air_gouache(int2 p, Part part, float3 way, float3 col)
     float wisp_broad = fog_brush_wisp(fog_pos, px_m * (is_sky ? 165.0 : 120.0), is_sky ? 2.4 : 3.2, wdir, 311u);
     float wisp_tear  = fog_brush_wisp(fog_pos + float3(7.1, -3.4, 2.2), px_m * (is_sky ? 68.0 : 48.0), is_sky ? 2.8 : 3.8, wdir, 337u);
 
-    // Torn ragged brush edges in the transition zone; solid cores stay calm and opaque.
-    float edge_band = smoothstep(0.015, 0.28, raw_cov) * (1.0 - smoothstep(0.76, 0.98, raw_cov));
-    float torn = (0.16 * wisp_broad + 0.10 * wisp_tear) * edge_band;
-    float cov_shaped = saturate(raw_cov + torn);
-    float cov_paint = gouache_step(cov_shaped, 4.0, 0.13) * smoothstep(0.025, 0.095, cov_shaped);
+    // Torn ragged brush edges in the transition zone; 4 clear painted coverage steps (`0.22..0.96`).
+    float edge_band = smoothstep(0.04, 0.34, eff_cov) * (1.0 - smoothstep(0.76, 0.98, eff_cov));
+    float torn = (0.18 * wisp_broad + 0.11 * wisp_tear) * edge_band;
+    float cov_shaped = saturate(eff_cov + torn);
+    float feather = smoothstep(0.06, 0.15, cov_shaped);
+    float step4 = gouache_step(saturate((cov_shaped - 0.06) / 0.90), 4.0, 0.15);
+    float cov_paint = lerp(0.22, 0.96, step4) * feather;
     if (cov_paint <= 0.001) return col;
 
     // 3 painterly light values inside the fog/cloud/plume from real in-scattered light.
-    float3 fog_rad = max(air.rgb, float3(0.0)) / max(raw_cov, 0.04);
-    float3 fog_srgb = pow(saturate(fog_rad / (1.0 + fog_rad * 0.45)), 1.0 / 2.2);
-    float fog_lum = gouache_step(saturate(as_seen(bright_of(fog_rad)) * 0.90 + 0.09 * wisp_broad), 3.0, 0.14);
+    float3 fog_rad = max(air.rgb, float3(0.0)) / max(raw_cov, 0.035);
+    float3 fog_srgb = pow(saturate(fog_rad / (1.0 + fog_rad * 0.42)), 1.0 / 2.2);
+    float fog_lum = gouache_step(saturate(as_seen(bright_of(fog_rad)) * 0.95 + 0.10 * wisp_broad), 3.0, 0.14);
 
     float3 sky_low    = filmValue3(LOOK_SKY_LOW);
     float3 sky_mid    = filmValue3(LOOK_SKY_MID);
@@ -231,19 +240,22 @@ float3 paint_air_gouache(int2 p, Part part, float3 way, float3 col)
     float3 pal_air_l  = filmValue3(LOOK_AIR_LIT);
     float3 pal_lit_t  = filmValue3(LOOK_LIGHT_TINT);
 
-    float3 mist_shd = is_sky ? lerp(pal_air_s, sky_mid, 0.45) : pal_air_s;
-    float3 mist_mid = is_sky ? lerp(pal_air_l, sky_low, 0.55) : pal_air_l;
-    float3 mist_lit = is_sky ? lerp(sky_low, pal_lit_t, 0.52) : lerp(pal_air_l, sky_low, 0.78);
+    // Pale, luminous mist & clouds from the upper palette stops (never dark slate over dark trees!).
+    float3 mist_shd = is_sky ? lerp(pal_air_s, sky_mid, 0.48) : lerp(pal_air_l, pal_air_s, 0.34);
+    float3 mist_mid = is_sky ? lerp(pal_air_l, sky_low, 0.58) : lerp(pal_air_l, sky_low, 0.64);
+    float3 mist_lit = is_sky ? lerp(sky_low, pal_lit_t, 0.52) : lerp(sky_low, pal_lit_t, 0.44);
     float3 pal_fog = fog_lum < 0.5
         ? lerp(mist_shd, mist_mid, fog_lum * 2.0)
         : lerp(mist_mid, mist_lit, (fog_lum - 0.5) * 2.0);
 
-    // Warm/coloured plumes (desert sand plumes, sunlit dust, coloured lamps) keep their own painted hue family.
+    // Warm/coloured plumes (desert sand plumes, sunlit dust, coloured lamps) keep their own warm painted hue family.
     float fmax = max(fog_srgb.r, max(fog_srgb.g, fog_srgb.b));
     float fmin = min(fog_srgb.r, min(fog_srgb.g, fog_srgb.b));
     float fsat = (fmax - fmin) / max(fmax, 1e-3);
-    float warm_mix = smoothstep(0.18, 0.44, fsat) * 0.80;
-    float3 warm_fog = saturate(lerp(fog_srgb * pal_lit_t, sky_low, 0.18 + 0.18 * fog_lum));
+    bool warm_pal = sky_low.r > sky_low.b + 0.08;
+    float warm_plume = (warm_pal && (fog_srgb.r > fog_srgb.b + 0.025)) ? 0.88 : 0.0;
+    float warm_mix = max(smoothstep(0.14, 0.38, fsat) * 0.85, warm_plume);
+    float3 warm_fog = saturate(lerp(fog_srgb * pal_lit_t, sky_low, 0.22 + 0.22 * fog_lum));
     float3 fog_col = lerp(pal_fog, warm_fog, warm_mix);
 
     // Subtle broad brush life inside thick fog banks.
@@ -278,7 +290,8 @@ float3 shade_part(int2 p, Part part, float3 way)
     // Fine ripples / normal maps never decide outdoor light steps: use broad macro normal outdoors.
     float3 n_mid   = outdoor_air > 0.5 ? n_macro : normalize(lerp(n_macro, n_raw, 0.14));
     float near_anchor = (1.0 - smoothstep(0.15, 0.30, d_rel)) * smoothstep(4.0, 25.0, focus_m);
-    float far_air = smoothstep(1.50, 2.45, d_rel);
+    float far_air_dark = smoothstep(1.50, 2.50, d_rel);
+    float far_air_warm = smoothstep(1.70, 5.40, d_rel);
 
     // Broad curved painterly washes (2 single-octave organic scales, low stretch -> zero ruled parallel hatches or flecks!).
     bool is_slope = outdoor_air > 0.5 && abs(n_macro.z) > 0.25 && abs(n_macro.z) < 0.88;
@@ -335,6 +348,7 @@ float3 shade_part(int2 p, Part part, float3 way)
     float alb_sat = (alb_max - alb_min) / max(alb_max, 1e-3);
 
     float dark_mat = 1.0 - smoothstep(0.14, 0.42, alb_val);
+    float far_air  = lerp(far_air_warm, far_air_dark, dark_mat);
 
     float steps_main = lerp(3.0, 4.0, dark_mat * (1.0 - far_air));
     float raw_s = dark_mat > 0.5
@@ -430,14 +444,14 @@ float3 shade_part(int2 p, Part part, float3 way)
             : lerp(air_mid, air_lit, (q_far - 0.5) * 2.0);
 
         float col_luma = bright_of(col);
-        float3 desat = lerp(col, float3(col_luma), 0.38);
-        float3 own_far_col = lerp(desat * 0.86 + sky_low * 0.14, sky_low, 0.42 * outdoor_air);
+        float3 desat = lerp(col, float3(col_luma), 0.22);
+        float3 own_far_col = lerp(desat * 0.88 + sky_low * 0.12, sky_low, 0.28 * outdoor_air);
 
         float3 far_col = lerp(own_far_col, dark_far_col, dark_mat);
-        float air_strength = lerp(0.24, lerp(0.74, 0.94, dark_mat), outdoor_air) * far_air;
+        float air_strength = lerp(0.24, lerp(0.58, 0.94, dark_mat), outdoor_air) * far_air;
         col = lerp(col, far_col, air_strength);
 
-        float horizon_veil = smoothstep(3.4, 5.2, d_rel) * outdoor_air * 0.42;
+        float horizon_veil = smoothstep(3.8, 6.2, d_rel) * outdoor_air * lerp(0.26, 0.42, dark_mat);
         float3 horizon_col = lerp(sky_low, pal_air_lit, dark_mat * 0.75);
         col = lerp(col, horizon_col, horizon_veil);
     }

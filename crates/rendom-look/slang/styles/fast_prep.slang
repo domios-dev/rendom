@@ -243,13 +243,61 @@ void main(uint3 id : SV_DispatchThreadID)
     int2 center = int2(id.xy);
     float radius = clamp(0.026 * float(src_size.y), 2.0, 14.0);
 #endif
-    MacroSample m0 = macro_in[uint(center.y) * src_size.x + uint(center.x)];
     uint out_at = id.y * prep.qtr_size.x + id.x;
+#if AXIS == 0
+    // Pre-average the 2x2 half-res neighborhood into m0 so quarter-res macro never point-samples
+    // a single sub-ripple trough (eliminates 4x4 dot aliasing on grazing sand ripples).
+    MacroSample m_seed = macro_in[uint(center.y) * src_size.x + uint(center.x)];
+    if (m_seed.object == 0u || m_seed.depth < 0.0)
+    {
+        macro_out[out_at] = m_seed;
+        return;
+    }
+    float3 n_seed = normalize(m_seed.normal + 1e-6);
+    float d_tol0 = max(0.14 * m_seed.depth, 0.05 * prep.focus);
+    float3 n0_acc = n_seed;
+    float3 a0_acc = m_seed.albedo;
+    float  s0_acc = m_seed.share;
+    float3 l0_acc = m_seed.light;
+    float  w0_acc = 1.0;
+    [unroll]
+    for (int dy0 = 0; dy0 <= 1; ++dy0)
+    {
+        [unroll]
+        for (int dx0 = 0; dx0 <= 1; ++dx0)
+        {
+            if (dx0 == 0 && dy0 == 0) continue;
+            int2 q0 = min(center + int2(dx0, dy0), int2(src_size) - 1);
+            MacroSample mq0 = macro_in[uint(q0.y) * src_size.x + uint(q0.x)];
+            if (mq0.object != m_seed.object || mq0.depth < 0.0) continue;
+            if (abs(mq0.depth - m_seed.depth) > d_tol0) continue;
+            float3 nq0 = normalize(mq0.normal + 1e-6);
+            float w0 = smoothstep(0.35, 0.70, dot(n_seed, nq0));
+            if (w0 <= 0.001) continue;
+            n0_acc += w0 * nq0;
+            a0_acc += w0 * mq0.albedo;
+            s0_acc += w0 * mq0.share;
+            l0_acc += w0 * mq0.light;
+            w0_acc += w0;
+        }
+    }
+    float inv_w0 = 1.0 / w0_acc;
+    MacroSample m0 = {
+        length(n0_acc) > 1e-5 ? normalize(n0_acc) : n_seed,
+        m_seed.depth,
+        a0_acc * inv_w0,
+        s0_acc * inv_w0,
+        l0_acc * inv_w0,
+        m_seed.object
+    };
+#else
+    MacroSample m0 = macro_in[uint(center.y) * src_size.x + uint(center.x)];
     if (m0.object == 0u || m0.depth < 0.0)
     {
         macro_out[out_at] = m0;
         return;
     }
+#endif
 
     float3 n0 = normalize(m0.normal + 1e-6);
     float3 a0 = m0.albedo;

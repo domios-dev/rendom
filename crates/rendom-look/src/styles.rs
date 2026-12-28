@@ -418,8 +418,29 @@ const GOUACHE: &[Knob] = &[
     Knob::three("glare", "sRGB", [0.0, 1.0], [0.996, 0.965, 0.825], "colour of sun glare on water and glowing lights").fine(),
 ];
 
+const INK: &[Knob] = &[
+    Knob::number(
+        "line",
+        "px of 1920",
+        [0.0, 6.0],
+        2.0,
+        "how wide the calligraphic ink outline is; 0 draws none",
+    ),
+    Knob::number(
+        "grain",
+        "share",
+        [0.0, 1.0],
+        0.55,
+        "how much the tooth and fibre of the rice paper show",
+    ),
+    Knob::three("paper", "sRGB", [0.0, 1.0], [0.960, 0.942, 0.895], "bare paper colour (the light of the picture)").fine(),
+    Knob::three("wash", "sRGB", [0.0, 1.0], [0.460, 0.455, 0.435], "diluted mid-grey wash colour").fine(),
+    Knob::three("ink", "sRGB", [0.0, 1.0], [0.075, 0.072, 0.068], "dark sumi ink colour").fine(),
+    Knob::three("accent", "sRGB", [0.0, 1.0], [0.820, 0.210, 0.140], "the one accent colour for warm focal subjects and lamps").fine(),
+];
+
 /// Every style of the engine.
-pub const STYLES: [Style; 7] = [
+pub const STYLES: [Style; 10] = [
     Style {
         name: "wash",
         about: "ink outline and washes on paper; bare paper is the light",
@@ -498,6 +519,37 @@ pub const STYLES: [Style; 7] = [
             ("water_near", Setting::Three([0.265, 0.405, 0.365])),
             ("water_far", Setting::Three([0.560, 0.675, 0.625])),
             ("glare", Setting::Three([0.925, 0.955, 0.895])),
+        ],
+    },
+    Style {
+        name: "ink",
+        about: "sumi ink washes on warm rice paper with one vermilion accent",
+        file: "ink",
+        knobs: INK,
+        own: &[],
+    },
+    Style {
+        name: "ink_indigo",
+        about: "the same ink wash look in deep indigo with one warm gold accent",
+        file: "ink",
+        knobs: INK,
+        own: &[
+            ("paper", Setting::Three([0.945, 0.958, 0.975])),
+            ("wash", Setting::Three([0.380, 0.465, 0.575])),
+            ("ink", Setting::Three([0.055, 0.095, 0.175])),
+            ("accent", Setting::Three([0.880, 0.630, 0.140])),
+        ],
+    },
+    Style {
+        name: "ink_sepia",
+        about: "the same ink wash look in warm sepia with one muted moss accent",
+        file: "ink",
+        knobs: INK,
+        own: &[
+            ("paper", Setting::Three([0.955, 0.925, 0.860])),
+            ("wash", Setting::Three([0.500, 0.425, 0.355])),
+            ("ink", Setting::Three([0.145, 0.095, 0.068])),
+            ("accent", Setting::Three([0.240, 0.480, 0.370])),
         ],
     },
 ];
@@ -877,6 +929,7 @@ impl<'a> Last<'a> {
                     "plates" => include_str!("../slang/styles/plates.slang"),
                     "pencil" => include_str!("../slang/styles/pencil.slang"),
                     "gouache" => include_str!("../slang/styles/gouache.slang"),
+                    "ink" => include_str!("../slang/styles/ink.slang"),
                     _ => "",
                 }
                 .to_string();

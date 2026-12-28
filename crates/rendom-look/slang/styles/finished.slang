@@ -276,6 +276,8 @@ public MacroInfo pictureMacro(int2 p, Part part)
     float2 qf = (float2(p) + 0.5) * 0.25 - 0.5;
     int2 base = int2(floor(qf));
     float2 f = saturate(qf - float2(base));
+    // Smooth cubic weights eliminate bilinear diamond/square creases during quarter-res upsampling.
+    float2 u = f * f * (3.0 - 2.0 * f);
 
     float3 n_sum = n0 * 0.02;
     float  s_sum = part.share * 0.02;
@@ -297,7 +299,7 @@ public MacroInfo pictureMacro(int2 p, Part part)
             float3 nq = normalize(ms.normal + 1e-6);
             float w_ang = smoothstep(0.42, 0.74, dot(n0, nq));
             if (w_ang <= 0.001) continue;
-            float wb = (dx == 0 ? 1.0 - f.x : f.x) * (dy == 0 ? 1.0 - f.y : f.y);
+            float wb = (dx == 0 ? 1.0 - u.x : u.x) * (dy == 0 ? 1.0 - u.y : u.y);
             float w = wb * w_ang;
             n_sum += w * nq;
             s_sum += w * ms.share;
@@ -310,7 +312,38 @@ public MacroInfo pictureMacro(int2 p, Part part)
         }
     }
     float n_len = length(n_sum);
-    return { n_len > 1e-5 ? n_sum / n_len : n0, s_sum / w_all, l_sum / w_all, a_sum / wa_all };
+    float3 n_macro = n_len > 1e-5 ? n_sum / n_len : n0;
+    float  s_macro = s_sum / w_all;
+    float3 l_macro = l_sum / w_all;
+
+    // Decide shadow/light step borders at FULL RESOLUTION (5-tap depth/normal-guided cross in L1 cache)
+    // so cast shadows on ground & walls never show 4x4 quarter-res square blocks, while fine relief
+    // ripples (where raw normal diverges from n_macro) smoothly blend toward the prefiltered macro share.
+    float  s_full = part.share;
+    float3 l_full = part.light;
+    float  wf_all = 1.0;
+    static const int2 CROSS4[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+    [unroll]
+    for (uint ci = 0; ci < 4; ++ci)
+    {
+        uint qat = pictureIndex(p + CROSS4[ci]);
+        Hit qh = fast_hits[qat];
+        if (qh.distance < 0.0 || qh.object != part.object) continue;
+        if (abs(qh.distance - part.depth) > depth_tol) continue;
+        float w_f = 0.65 * smoothstep(0.65, 0.92, dot(n0, normalize(qh.normal + 1e-6)));
+        if (w_f <= 0.001) continue;
+        s_full += w_f * finished_share[qat];
+        l_full += w_f * finished_linear[qat];
+        wf_all += w_f;
+    }
+    s_full /= wf_all;
+    l_full /= wf_all;
+
+    float relief_dev = saturate(1.0 - dot(n0, n_macro));
+    float macro_mix = smoothstep(0.012, 0.065, relief_dev);
+    float  s_out = lerp(s_full, s_macro, macro_mix);
+    float3 l_out = lerp(l_full, l_macro, macro_mix);
+    return { n_macro, s_out, l_out, a_sum / wa_all };
 #else
     static const float2 MDISC[16] = {
         float2(0.177, 0.0), float2(-0.226, 0.207), float2(0.035, -0.394), float2(0.284, 0.371), float2(-0.522, -0.093),
