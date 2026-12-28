@@ -81,15 +81,18 @@ StructuredBuffer<Lamp> lamps;
 #include "area_visibility.slang"
 StructuredBuffer<AreaVisibility> area_visibility;
 
-float unfilteredAreaShadow(float3 from, float3 way, float end, float slope)
+float unfilteredAreaShadow(uint2 pixel, float3 from, float3 way, float end, float slope)
 {
     float3 a, b;
     areaBasis(way, a, b);
+    // Interleaved gradient spin breaks up fixed-tap banding along straight penumbras
+    // while staying deterministic and static in screen space.
+    float spin = frac(52.9829189 * frac(dot(float2(pixel), float2(0.06711056, 0.00583715))));
     float visibility = 0.0;
-    const uint taps = 8u;
+    const uint taps = 12u;
     for (uint i = 0u; i < taps; ++i)
     {
-        float2 disc = on_disc(float2((float(i) + 0.5) / float(taps), frac(float(i) * 0.618034)));
+        float2 disc = on_disc(float2((float(i) + 0.5) / float(taps), frac(float(i) * 0.618034 + spin)));
         float3 ray = way + slope * (disc.x * a + disc.y * b);
         float length_scale = length(ray);
         visibility += traceShadow(from, ray / length_scale, min(end * length_scale, FARTHEST));
@@ -107,6 +110,7 @@ float areaShadow(Hit h, uint2 pixel, uint slot, float3 from, float3 way, float e
     uint packed = pack_normal(h.normal);
     float plane = dot(unpack_normal(packed), point);
     float lit = 0.0, weight = 0.0, near_blocker = 0.0;
+    float pen_sum = 0.0, pen_weight = 0.0;
     [unroll]
     for (int dy = 0; dy <= 1; dy++)
         [unroll]
@@ -119,20 +123,40 @@ float areaShadow(Hit h, uint2 pixel, uint slot, float3 from, float3 way, float e
             lit += w * sample.lit[slot];
             weight += w;
             near_blocker += w * sample.near_blocker[slot];
+            if (sample.penumbra[slot] > 0.0)
+            {
+                pen_sum += w * sample.penumbra[slot];
+                pen_weight += w;
+            }
         }
     // Thin pieces and the ground just behind a silhouette may have no
     // accepted neighbour. A centre-only fallback would flash a hard shadow there.
-    if (weight < 1e-4) return unfilteredAreaShadow(from, way, end, slope);
+    if (weight < 1e-4) return unfilteredAreaShadow(pixel, from, way, end, slope);
 
     float visibility = lit / weight;
-    if (visibility <= 0.0) return 0.0;
+    float3 view = normalize(-point);
+    float fx = screenForeshorten(h.normal, view, normalize(frame.right));
+    float fy = screenForeshorten(h.normal, view, normalize(frame.up));
+    float penumbra = (pen_weight > 0.0 ? pen_sum / pen_weight : 0.0) * min(fx, fy);
+    if (visibility <= 0.001 && near_blocker <= 1e-4) return 0.0;
     if (visibility >= 0.999 && near_blocker <= 1e-4) return visibility;
+
+    // Where the physical penumbra is narrower than the quarter-res filter footprint
+    // (contact edges and modest suns), evaluate the exact cone at full resolution
+    // along the shadow border so penumbra stays sharp at contact and grows with distance.
+    float narrow = 1.0 - smoothstep(2.2, 3.6, penumbra);
+    if (narrow > 0.0)
+    {
+        float exact = unfilteredAreaShadow(pixel, from, way, end, slope);
+        return lerp(visibility, exact, narrow);
+    }
+
+    if (near_blocker <= 1e-4) return visibility;
     float contact = min(end, 0.15);
     float t = closestBlocker(from, way, contact);
     if (t == contact && near_blocker <= 1e-4) return visibility;
 
-    // Resolve the small contact penumbra at full resolution. A centre hit
-    // alone could switch off the entire emitter when a shoe crosses that ray.
+    // Resolve the small contact penumbra for wide emitters at full resolution.
     float3 a, b;
     areaBasis(way, a, b);
     float covered = 0.0;
@@ -585,15 +609,16 @@ void applyFog(LookStage st, Ray ray, float hit_dist, uint object, uint2 pixel, i
     colour = sum + left * colour;
 }
 
-void indirectAt(uint2 pixel, Hit h, float bounce_share, out float3 sky, out float4 bounce, out float coverage)
+void indirectAt(uint2 pixel, Hit h, out float3 sky, out float coverage)
 {
     uint2 size = bounceSize();
     float2 at = (float2(pixel) + 0.5) * 0.25 - 0.5;
     int2 base = int2(floor(at));
     float2 share = frac(at);
     sky = float3(0.0);
-    bounce = float4(0.0);
+    float3 loose_sky = float3(0.0);
     float weights = 0.0;
+    float loose_weights = 0.0;
     uint packed = pack_normal(h.normal);
     float3 point = h.place - frame.eye;
     float plane = dot(unpack_normal(packed), point);
@@ -604,21 +629,37 @@ void indirectAt(uint2 pixel, Hit h, float bounce_share, out float3 sky, out floa
         {
             uint2 p = uint2(clamp(base + int2(dx, dy), int2(0), int2(size) - 1));
             uint slot = p.y * size.x + p.x;
-            float w = bounceWeight(bounce_columns[slot].guide, h.object, h.distance, h.normal,
-                                   packed, point, plane, sparams.soft_shadows.x == NONE)
-                * (dx == 0 ? 1.0 - share.x : share.x) * (dy == 0 ? 1.0 - share.y : share.y);
-            sky += w * bounce_columns[slot].sky;
+            BounceSample sample = bounce_columns[slot];
+            float bilinear = (dx == 0 ? 1.0 - share.x : share.x) * (dy == 0 ? 1.0 - share.y : share.y);
+            float w = bounceWeight(sample.guide, h.object, h.distance, h.normal, packed, point, plane)
+                * bilinear;
+            sky += w * sample.sky;
             weights += w;
-#if SURFACE_BOUNCE
-            if (bounce_share > 0.0) bounce += w * bounce_columns[slot].bounce;
-#endif
+            if (sample.guide.object == h.object)
+            {
+                float3 neighbour = unpack_normal(sample.guide.normal);
+                float nd = smoothstep(0.35, 0.90, dot(neighbour, h.normal));
+                float gap = abs(sample.guide.plane - dot(neighbour, point))
+                    / (0.04 + 2.0 * frame.pixel * h.distance);
+                float lw = nd * (1.0 - smoothstep(0.3, 1.0, gap)) * bilinear;
+                loose_sky += lw * sample.sky;
+                loose_weights += lw;
+            }
         }
-    sky /= max(weights, 1e-6);
-    coverage = smoothstep(0.03, 0.24, weights);
-    if (bounce_share > 0.0)
+    if (weights >= 0.03)
     {
-        bounce.rgb /= max(bounce.w, 1e-6);
-        bounce.w = bounce_share * smoothstep(0.03, 0.24, bounce.w);
+        sky /= weights;
+        coverage = smoothstep(0.03, 0.24, weights);
+    }
+    else if (loose_weights >= 0.03)
+    {
+        sky = loose_sky / loose_weights;
+        coverage = smoothstep(0.03, 0.24, loose_weights);
+    }
+    else
+    {
+        sky = float3(0.0);
+        coverage = 0.0;
     }
 }
 
@@ -678,9 +719,6 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     float arrives = 0.0;
     float rim_arrives = 0.0;
-#if SURFACE_BOUNCE
-    float key_facing = 0.0;
-#endif
 
     bool has_albedo = any(k.colour > 1e-5) || any(k.mirror > 1e-5);
     Far far_lights[2] = { st.key, st.rim };
@@ -732,9 +770,6 @@ void main(uint3 id : SV_DispatchThreadID)
         }
         float3 source = far_light(l, h.place);
         float3 col = source;
-#if SURFACE_BOUNCE
-        if (i == 0u) key_facing = lit * saturate(dot(k.normal, way));
-#endif
         float far_b = brightness(col);
         arrives += lit * saturate(dot(k.normal, way)) * far_b;
         if (i == 0u) rim_arrives += lit * far_b * lerp(0.55, 1.0, saturate(dot(h.normal, way)));
@@ -917,19 +952,10 @@ void main(uint3 id : SV_DispatchThreadID)
 
     if (sparams.indirect != 0u && any(k.colour > 1e-3))
     {
-        float bounce_share = 0.0;
-#if SURFACE_BOUNCE
-        // The sampled surface return fills the dark sides of forms.
-        float brightest = max(sum.r, max(sum.g, sum.b));
-        if (sparams.surface_bounce != 0u && (s.is_lamp & FAST_WATER) == 0u && k.normal.z < 0.84)
-            bounce_share = (1.0 - smoothstep(0.02, 0.12, key_facing))
-                * (1.0 - smoothstep(0.08, 0.20, brightest));
-#endif
         float3 environment;
-        float4 bounce;
         float coverage;
-        indirectAt(pixel, h, bounce_share, environment, bounce, coverage);
-        if (coverage < 1.0 && bounce.w < 1.0)
+        indirectAt(pixel, h, environment, coverage);
+        if (coverage < 1.0)
         {
             // Thin surfaces can miss the quarter grid. Use the normal to
             // estimate sky fill, with a conservative share in a scene with casters.
@@ -938,7 +964,7 @@ void main(uint3 id : SV_DispatchThreadID)
             if (casters) fill = 0.5 * fill + 0.125 * st.sky.fill;
             environment = lerp(fill, environment, coverage);
         }
-        sum += k.colour * lerp(environment, bounce.rgb, bounce.w);
+        sum += k.colour * environment;
     }
 
 #if REFLECTED_LAYER_FOG

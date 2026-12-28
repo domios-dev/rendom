@@ -40,6 +40,8 @@ mod arrange;
 mod atomic;
 mod batch;
 mod error;
+mod keys_merge;
+mod live_edits;
 mod lock;
 mod log;
 mod path;
@@ -55,11 +57,21 @@ pub use arrange::{
 pub use atomic::{AtomicWriteObserver, WRITE_CHUNK_BYTES, atomic_write, atomic_write_observed};
 pub use batch::{BatchCommand, parse_batch_text, sidecar_commands};
 pub use error::{ExitCode, StoreError, VariantConflict};
+pub use keys_merge::{
+    KeyConflict, KeyMergeResult, KeyTime, apply_key_reclaim, is_object_keys_path,
+    merge_key_arrays, parse_key_subpath,
+};
+pub use live_edits::{
+    EDITS_SCHEMA_V1, EDITS_SCHEMA_V2, EditStep, LegacySidecarNotice, LiveEdits, LoadedSidecar,
+    OWNER_AUTHOR, OverlayOutcome, SupersededEdit, changes_to_absolute_commands, current_time_ms,
+    edits_sidecar_path,
+};
 pub use lock::DEFAULT_LOCK_TIMEOUT;
 pub use log::{LogEntry, Renamed};
 pub use path::{
-    COLLECTIONS, ChangeOp, DanglingReference, FieldChange, diff_scenes, find_dangling_references,
-    find_dependents, known_names, validate_entity_name, validate_scene_names,
+    COLLECTIONS, ChangeOp, DanglingReference, FieldChange, apply_field_change, diff_scenes,
+    find_dangling_references, find_dependents, infer_collection, known_names, unset_path,
+    validate_entity_name, validate_scene_names,
 };
 pub use scale::not_scaled;
 pub use scene_lock::SceneLock;
@@ -68,4 +80,4 @@ pub use store::{
     MovedEntry, MutateOptions, MutationResult, NoopHook, RenameOptions, RenameResult, SceneHook,
     SceneOp, SceneStore, Variant, VariantDiff,
 };
-pub use writers::{FieldConflict, OUTSIDE, UNNAMED};
+pub use writers::{FieldConflict, KeptRemoved, OUTSIDE, Superseded, SupersededNotice, UNNAMED};

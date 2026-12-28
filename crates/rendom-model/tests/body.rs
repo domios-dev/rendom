@@ -212,10 +212,10 @@ fn bird_spec_builds_closed_star_free_rigged_glb() {
 
 #[test]
 fn cat_sit_and_walk_paws_do_not_slide() {
-    let spec_path = std::path::Path::new("B:/rendom-lane-results/model/cat/cat.body.json");
-    if !spec_path.exists() {
-        return;
-    }
+    let spec_path = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/cat.body.json"
+    ));
     let spec = rendom_model::read_body_spec(spec_path).expect("read cat.body.json");
     let resolved = spec.resolve().expect("resolve cat spec");
     let clips = rendom_model::body::motion::build_motions(&resolved);

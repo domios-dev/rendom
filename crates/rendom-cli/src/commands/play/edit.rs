@@ -1,6 +1,6 @@
 use crate::commands::words::of_store;
-use rendom_core::{Error, Failure};
-use rendom_scene::Ease;
+use rendom_core::{Error, Failure, Strikes, Tick, When};
+use rendom_scene::{Ease, Object, ObjectKey, ObjectPose};
 use rendom_store::{SceneOp, SceneStore};
 use serde_json::{Value, json};
 use std::io::ErrorKind;
@@ -30,6 +30,10 @@ pub(super) enum Action {
         source: String,
         new_name: String,
         offset: Option<[f64; 3]>,
+    },
+    ObjectKeys {
+        name: String,
+        keys: Vec<ObjectKey>,
     },
     CameraKey {
         shot: String,
@@ -98,6 +102,13 @@ impl Action {
                 }
                 Some(out)
             }
+            Self::ObjectKeys { name, keys } => {
+                let value = serde_json::to_string(keys).ok()?;
+                Some(vec![format!(
+                    "set {} {value}",
+                    quoted(format!("{name}.keys"))
+                )])
+            }
             Self::CameraKey { shot, index, field } => {
                 let prefix = match index {
                     Some(i) => format!("{shot}.camera.{i}"),
@@ -149,6 +160,7 @@ pub(super) fn ease_name(ease: Ease) -> &'static str {
 }
 
 /// Each committed drag is one undo item. The persisted revision is independent of undo and redo.
+#[allow(dead_code)]
 #[derive(Clone, Default)]
 pub(super) struct History {
     pub current: Commands,
@@ -157,6 +169,7 @@ pub(super) struct History {
     redo: Vec<Commands>,
 }
 
+#[allow(dead_code)]
 impl History {
     pub fn new(current: Commands) -> Self {
         Self {
@@ -234,12 +247,14 @@ fn bad_sidecar(path: &Path, error: impl std::fmt::Display) -> Error {
     )
 }
 
+#[allow(dead_code)]
 fn sidecar_path(scene: &Path) -> PathBuf {
     let stem = scene.file_stem().unwrap_or_default().to_string_lossy();
     let name = stem.strip_suffix(".scene").unwrap_or(&stem);
     scene.with_file_name(format!("{name}.edits.json"))
 }
 
+#[allow(dead_code)]
 pub(super) fn open(scene: &Path) -> Result<Commands, Error> {
     let path = sidecar_path(scene);
     let text = match std::fs::read_to_string(&path) {
@@ -279,6 +294,14 @@ pub(super) fn overlay(path: &Path, commands: &[String]) -> Result<(Value, Vec<St
                 } else if value.is_boolean()
                     && let Some(obj_name) = path.strip_suffix(".hidden")
                 {
+                    (obj_name, false, None, None)
+                } else if value.is_array()
+                    && let Some(obj_name) = path.strip_suffix(".keys")
+                {
+                    let parsed: Result<Vec<ObjectKey>, _> = serde_json::from_value(value.clone());
+                    if parsed.is_err() {
+                        return Err(refused("Invalid object keyframe array in edits file"));
+                    }
                     (obj_name, false, None, None)
                 } else if value.as_f64().is_some_and(f64::is_finite) {
                     let obj_name = path
@@ -436,57 +459,202 @@ fn camera_key_shot<'a>(path: &'a str, value: &Value) -> Option<&'a str> {
     ok.then_some(shot)
 }
 
-/// Checks whether `shot_name`'s camera in the raw scene JSON is directly editable (array of keys or
-/// explicit static camera) and returns `Some(key_index)` for keyed arrays or `None` for static object.
-pub(super) fn shot_camera_slot(
-    scene_path: &Path,
-    shot_name: &str,
-    key_index: usize,
-) -> Result<Option<usize>, Error> {
-    let text =
-        std::fs::read_to_string(scene_path).map_err(|error| bad_sidecar(scene_path, error))?;
-    let source: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
-        .map_err(|error| bad_sidecar(scene_path, error))?;
-    let shot = source
-        .get("shots")
-        .and_then(Value::as_array)
-        .and_then(|shots| {
-            shots
-                .iter()
-                .find(|s| s.get("name").and_then(Value::as_str) == Some(shot_name))
-        })
-        .ok_or_else(|| refused(format!("No shot named {shot_name}")))?;
-    match shot.get("camera") {
-        Some(Value::Array(keys)) => {
-            if key_index >= keys.len() {
-                return Err(refused(format!(
-                    "Shot {shot_name} has no camera key {key_index}"
-                )));
-            }
-            if keys[key_index].get("want").is_some() {
-                return Err(refused(
-                    "This camera key is solved from want; author pos and target to edit it",
-                ));
-            }
-            Ok(Some(key_index))
-        }
-        Some(Value::Object(obj)) => {
-            if obj.contains_key("want") {
-                return Err(refused(
-                    "This shot camera is solved from want; author camera keys to edit its path",
-                ));
-            }
-            if key_index != 0 {
-                return Err(refused(format!(
-                    "Shot {shot_name} has only one camera key"
-                )));
-            }
-            Ok(None)
-        }
-        _ => Err(refused(format!(
-            "Shot {shot_name} has no editable camera keys"
-        ))),
+/// Sets or updates an object keyframe at `at_tick`. If the object has no keys yet and
+/// `at_tick > start_tick`, automatically inserts the rest pose at `start_tick` first so the object
+/// does not jump.
+pub(super) fn upsert_object_key(
+    object: &Object,
+    strikes: &Strikes,
+    start_tick: Tick,
+    at_tick: Tick,
+    pose: ObjectPose,
+    corner: Option<bool>,
+    ease: Option<Ease>,
+) -> Result<Vec<ObjectKey>, Error> {
+    let mut keys = object.keys.clone();
+    if keys.is_empty() && at_tick > start_tick {
+        keys.push(ObjectKey {
+            at: When::tick(start_tick),
+            ease: Ease::Line,
+            corner: false,
+            pos: Some(object.at),
+            yaw: Some(object.yaw),
+            pitch: (object.pitch != 0.0).then_some(object.pitch),
+            roll: (object.roll != 0.0).then_some(object.roll),
+            scale: Some([1.0, 1.0, 1.0]),
+        });
     }
+    let mut resolved: Vec<(Tick, ObjectKey)> = keys
+        .into_iter()
+        .map(|k| Ok((k.at.resolve(strikes)?, k)))
+        .collect::<Result<_, Error>>()?;
+    if let Some((_, existing)) = resolved.iter_mut().find(|(t, _)| (t.0 - at_tick.0).abs() <= 1) {
+        existing.pos = Some(pose.pos);
+        existing.yaw = Some(pose.yaw);
+        existing.pitch = Some(pose.pitch);
+        existing.roll = Some(pose.roll);
+        existing.scale = Some(pose.scale);
+        if let Some(c) = corner {
+            existing.corner = c;
+        }
+        if let Some(e) = ease {
+            existing.ease = e;
+        }
+    } else {
+        resolved.push((
+            at_tick,
+            ObjectKey {
+                at: When::tick(at_tick),
+                ease: ease.unwrap_or(Ease::Line),
+                corner: corner.unwrap_or(false),
+                pos: Some(pose.pos),
+                yaw: Some(pose.yaw),
+                pitch: Some(pose.pitch),
+                roll: Some(pose.roll),
+                scale: Some(pose.scale),
+            },
+        ));
+    }
+    resolved.sort_by_key(|(t, _)| t.0);
+    Ok(resolved.into_iter().map(|(_, k)| k).collect())
+}
+
+/// Shifts `indices` of `keys` by `delta_ticks`, clamped to `[min_tick, max_tick]`, keeping keys
+/// strictly ordered in time.
+pub(super) fn move_object_keys(
+    keys: &[ObjectKey],
+    strikes: &Strikes,
+    indices: &[usize],
+    delta_ticks: i64,
+    range: (i64, i64),
+) -> Result<Vec<ObjectKey>, Error> {
+    let mut resolved: Vec<(i64, ObjectKey)> = keys
+        .iter()
+        .cloned()
+        .map(|k| Ok((k.at.resolve(strikes)?.0, k)))
+        .collect::<Result<_, Error>>()?;
+    for &idx in indices {
+        if let Some((t, k)) = resolved.get_mut(idx) {
+            let next = (*t + delta_ticks).clamp(range.0, range.1);
+            *t = next;
+            k.at = When::tick(Tick(next));
+        }
+    }
+    resolved.sort_by_key(|(t, _)| *t);
+    for w in resolved.windows(2) {
+        if w[0].0 == w[1].0 {
+            return Err(refused("Two keys cannot sit on the exact same tick"));
+        }
+    }
+    Ok(resolved.into_iter().map(|(_, k)| k).collect())
+}
+
+/// Copies all keys at `indices` to start at `to_tick`, preserving their exact relative `Tick`
+/// intervals and inserting them atomically in time order.
+pub(super) fn copy_object_keys(
+    keys: &[ObjectKey],
+    strikes: &Strikes,
+    indices: &[usize],
+    to_tick: Tick,
+) -> Result<Vec<ObjectKey>, Error> {
+    let mut picked: Vec<usize> = indices.to_vec();
+    picked.sort_unstable();
+    picked.dedup();
+    if picked.is_empty() {
+        return Err(refused("Select at least one key to copy"));
+    }
+    let mut resolved: Vec<(i64, ObjectKey)> = keys
+        .iter()
+        .cloned()
+        .map(|k| Ok((k.at.resolve(strikes)?.0, k)))
+        .collect::<Result<_, Error>>()?;
+    let first_src_tick = resolved
+        .get(picked[0])
+        .ok_or_else(|| refused(format!("No object key {}", picked[0])))?
+        .0;
+    let shift = to_tick.0 - first_src_tick;
+    let mut copies = Vec::with_capacity(picked.len());
+    for &idx in &picked {
+        let (src_t, src_k) = resolved
+            .get(idx)
+            .ok_or_else(|| refused(format!("No object key {idx}")))?;
+        let dest_t = (*src_t + shift).max(0);
+        if resolved.iter().any(|(t, _)| (*t - dest_t).abs() <= 1)
+            || copies.iter().any(|(t, _): &(i64, ObjectKey)| (*t - dest_t).abs() <= 1)
+        {
+            return Err(refused("A key already exists at the destination time"));
+        }
+        let mut dup = src_k.clone();
+        dup.at = When::tick(Tick(dest_t));
+        copies.push((dest_t, dup));
+    }
+    resolved.extend(copies);
+    resolved.sort_by_key(|(t, _)| *t);
+    Ok(resolved.into_iter().map(|(_, k)| k).collect())
+}
+
+/// Copies key `index` to `to_tick` (inserting in time order).
+#[cfg(test)]
+pub(super) fn copy_object_key(
+    keys: &[ObjectKey],
+    strikes: &Strikes,
+    index: usize,
+    to_tick: Tick,
+) -> Result<Vec<ObjectKey>, Error> {
+    copy_object_keys(keys, strikes, &[index], to_tick)
+}
+
+/// Removes `indices` from `keys`.
+pub(super) fn delete_object_keys(keys: &[ObjectKey], indices: &[usize]) -> Vec<ObjectKey> {
+    keys.iter()
+        .enumerate()
+        .filter(|(i, _)| !indices.contains(i))
+        .map(|(_, k)| k.clone())
+        .collect()
+}
+
+/// Scales the time intervals of keys in `[from_idx..=to_idx]` around `from_idx` by `factor`,
+/// shifting subsequent keys by the same total delta so downstream spacing stays intact.
+pub(super) fn stretch_object_keys(
+    keys: &[ObjectKey],
+    strikes: &Strikes,
+    from_idx: usize,
+    to_idx: usize,
+    factor: f64,
+    max_tick: i64,
+) -> Result<Vec<ObjectKey>, Error> {
+    if !factor.is_finite() || factor < 0.05 || factor > 20.0 {
+        return Err(refused("Stretch factor must be between 0.05 and 20"));
+    }
+    if from_idx >= to_idx || to_idx >= keys.len() {
+        return Err(refused("Stretch needs two distinct keys in order"));
+    }
+    let mut resolved: Vec<(i64, ObjectKey)> = keys
+        .iter()
+        .cloned()
+        .map(|k| Ok((k.at.resolve(strikes)?.0, k)))
+        .collect::<Result<_, Error>>()?;
+    let anchor = resolved[from_idx].0;
+    let old_end = resolved[to_idx].0;
+    let new_end = (anchor + ((old_end - anchor) as f64 * factor).round() as i64).clamp(anchor + 1, max_tick);
+    let tail_shift = new_end - old_end;
+    for (i, (t, k)) in resolved.iter_mut().enumerate() {
+        let next = if i <= from_idx {
+            *t
+        } else if i <= to_idx {
+            (anchor + ((*t - anchor) as f64 * factor).round() as i64).clamp(anchor + 1, max_tick)
+        } else {
+            (*t + tail_shift).clamp(0, max_tick)
+        };
+        *t = next;
+        k.at = When::tick(Tick(next));
+    }
+    for w in resolved.windows(2) {
+        if w[1].0 <= w[0].0 {
+            return Err(refused("Stretch collapsed two keys onto the same tick"));
+        }
+    }
+    Ok(resolved.into_iter().map(|(_, k)| k).collect())
 }
 
 #[cfg(test)]
@@ -609,6 +777,73 @@ mod tests {
         h.apply(None, &Action::Undo).unwrap();
         assert!(h.current.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn play7_object_keys_auto_anchor_move_copy_stretch_and_delete() {
+        let strikes = Strikes::default();
+        let obj = Object {
+            name: rendom_core::Name::new("stone").unwrap(),
+            class: "block".into(),
+            size: [0.5, 0.5, 1.0],
+            size_reason: None,
+            at: [0.0, 0.0, 0.5],
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            look: rendom_core::Name::new("g").unwrap(),
+            seen: Default::default(),
+            casts: true,
+            hidden: false,
+            keys: Vec::new(),
+            build: Default::default(),
+        };
+        // Setting first key at t=1.0s automatically anchors rest pose at t=0.0s so the object never jumps!
+        let k2 = upsert_object_key(
+            &obj,
+            &strikes,
+            Tick(0),
+            Tick(48_000),
+            ObjectPose {
+                pos: [2.0, 1.0, 0.5],
+                yaw: 45.0,
+                pitch: 0.0,
+                roll: 0.0,
+                scale: [1.0, 1.0, 1.0],
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(k2.len(), 2);
+        assert_eq!(k2[0].at.resolve(&strikes).unwrap(), Tick(0));
+        assert_eq!(k2[0].pos, Some([0.0, 0.0, 0.5]));
+        assert_eq!(k2[1].at.resolve(&strikes).unwrap(), Tick(48_000));
+        assert_eq!(k2[1].pos, Some([2.0, 1.0, 0.5]));
+
+        // Copy key 1 to t=2.0s, then stretch 0..2 by 1.5x (0, 1.5s, 3.0s)
+        let k3 = copy_object_key(&k2, &strikes, 1, Tick(96_000)).unwrap();
+        assert_eq!(k3.len(), 3);
+        let stretched = stretch_object_keys(&k3, &strikes, 0, 2, 1.5, 240_000).unwrap();
+        assert_eq!(stretched[0].at.resolve(&strikes).unwrap(), Tick(0));
+        assert_eq!(stretched[1].at.resolve(&strikes).unwrap(), Tick(72_000));
+        assert_eq!(stretched[2].at.resolve(&strikes).unwrap(), Tick(144_000));
+
+        // Multi-key copy preserves relative Tick intervals atomically.
+        let copied_two = copy_object_keys(&stretched, &strikes, &[1, 2], Tick(10_000)).unwrap();
+        assert_eq!(copied_two.len(), 5);
+        let ticks: Vec<i64> = copied_two
+            .iter()
+            .map(|k| k.at.resolve(&strikes).unwrap().0)
+            .collect();
+        assert!(ticks.contains(&10_000));
+        assert!(ticks.contains(&(10_000 + (144_000 - 72_000))));
+
+        // Move key 1 by +12_000 ticks, then delete key 2
+        let moved = move_object_keys(&stretched, &strikes, &[1], 12_000, (0, 240_000)).unwrap();
+        assert_eq!(moved[1].at.resolve(&strikes).unwrap(), Tick(84_000));
+        let deleted = delete_object_keys(&moved, &[2]);
+        assert_eq!(deleted.len(), 2);
     }
 
     #[test]

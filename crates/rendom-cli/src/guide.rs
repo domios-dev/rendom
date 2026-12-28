@@ -265,6 +265,13 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/motions.png"),
     },
     Topic {
+        name: "keys",
+        section: "motion",
+        summary: "Animate objects by keyframes, splines, and path strips",
+        markdown: include_str!("../../../docs/guide/keys.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/keys.png"),
+    },
+    Topic {
         name: "joints",
         section: "motion",
         summary: "Fit a rig to world-space joint tables, lock feet, and bake a clip",
