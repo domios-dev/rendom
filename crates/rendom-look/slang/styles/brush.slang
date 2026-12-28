@@ -129,7 +129,7 @@ float pen(Edges e, float line, float far, float hand, float press, float small)
 float stroke_ink(float half, float distance) { return saturate((half - distance) * picture.unit + 0.5) * smoothstep(0.0, 0.25, half); }
 Part near_side(Edges e)
 {
-    Part p = { 1.0, 1, 0, 0, NO_PIECE, false, 0.0, e.home, float3(0.0), e.depth, 0.0, float3(0.0) };
+    Part p = { 1.0, 1, 0, 0, NO_PIECE, false, 0.0, e.home, float3(0.0), e.depth, 0.0, float3(0.0), float3(0.0), false, false, false };
     return p;
 }
 

@@ -10,7 +10,7 @@ pub mod taste;
 
 use crate::commands::draw::{film_time, id_names_for_scene, resolve_frame};
 use crate::commands::probe::{SCENE, TIME};
-use crate::commands::scene::{BASE_REV, BY, DRY_RUN, EXPECT_REV, checked, logged};
+use crate::commands::scene::{BASE_REV, BY, DRY_RUN, EXPECT_REV, checked_or_idle, logged};
 use crate::commands::words::{Words, of_store};
 use crate::commands::{of_output, parse_range, shown};
 use crate::load::Laid;
@@ -202,7 +202,7 @@ pub const COMMANDS: &[Command] = &[
             TIME,
         ],
         example: Example {
-            command: "rendom compose find --subject tower --mood heroic --scene scene.json --out out/views.png",
+            command: "rendom compose find --subject pillar --mood heroic --scene scene.json --out out/views.png",
             needs_gpu: true,
             expect: "Numbered sheet PNG, .compose.json session, and data.views with wishes, light preset, and outsider flags.",
         },
@@ -1370,19 +1370,17 @@ fn cmd_choose(words: &Words) -> Answer {
     }
 
     let dry_run = words.has("--dry-run");
-    let new_rev = if dry_run {
-        rev
-    } else {
-        let op = logged("compose choose", words);
-        checked(&store, &scene_path, &strikes, &ops, &op, &options)?
-    };
+    let op = logged("compose choose", words);
+    let (new_rev, noop) = checked_or_idle(&store, &scene_path, &strikes, &ops, &op, &options)?;
+    let new_rev = if dry_run { rev } else { new_rev };
 
-    // Record choice in taste file (never in repo by default, skipped on --dry-run)
+    // Record choice in taste file (never in repo by default, skipped on --dry-run and when the
+    // view was chosen already: the same words said twice are one choice)
     let taste_path = words
         .get("--taste")
         .map(PathBuf::from)
         .unwrap_or_else(|| default_taste_path(&scene_path));
-    if !dry_run {
+    if !dry_run && !noop {
         let now_s = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -1411,6 +1409,7 @@ fn cmd_choose(words: &Words) -> Answer {
 
     let data = json!({
         "dry_run": dry_run,
+        "noop": noop,
         "rev": new_rev,
         "chosen": chosen_n,
         "shot": shot_name,

@@ -22,6 +22,9 @@ public struct PictureFrame
     public float time;         // seconds
     public uint4 spared;       // objects without a line, `film.picture_spared`; 0: none
     public float unit;         // pixels of this picture for one of a picture of 1920 rows
+    public float4 sun;         // xyz: unit key light direction, w: 1 if scene has a key light else 0
+    public float focus;        // steady per-shot depth scale in metres (initial camera target distance)
+    public float3 _pad;
 };
 public ConstantBuffer<PictureFrame> picture;
 
@@ -60,6 +63,10 @@ public struct Part
     public float depth;        // metres from the camera; 1 for the sky
     public float share;        // 1 fully lit, 0 deep shadow
     public float3 light;       // linear, with fog
+    public float3 albedo;      // linear surface albedo before lighting and fog; 0 for sky
+    public bool water;         // true when the object uses material.water
+    public bool mirror;        // true when the surface is mirror-smooth
+    public bool emissive;      // true when the surface itself emits light (`surface.glow`)
 };
 public bool pictureSpared(uint object) { return object != 0 && any(picture.spared == object); }
 public static const uint PICTURE_PARTS = PARTS;
@@ -70,11 +77,11 @@ public Part picturePart(int2 p, uint which)
     for (uint i = 0; i < PARTS; i++) all += cells[first + i].count;
     Cell c = cells[first + which];
     Part o;
-    if (c.count <= 0.0) return { 0, 0, NO_PIECE, 0, NO_PIECE, false, 0, float3(0), float3(0), 1, 0, float3(0) };
+    if (c.count <= 0.0) return { 0, 0, NO_PIECE, 0, NO_PIECE, false, 0, float3(0), float3(0), 1, 0, float3(0), float3(0), false, false, false };
     float one = 1.0 / c.count;
     float long = length(c.normal);
     o = { c.count / all, c.object, c.row == NO_PIECE ? NO_PIECE : restOf(c.row).id, c.seed, c.row, pictureSpared(c.object), c.away * one, c.home * one, long > 0.0 ? c.normal / long : float3(0.0),
-          c.depth * one, c.share * one, c.light * one };
+          c.depth * one, c.share * one, c.light * one, c.albedo * one, (c.flags & 1u) != 0u, (c.flags & 2u) != 0u, (c.flags & 4u) != 0u };
     return o;
 }
 

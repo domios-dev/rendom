@@ -105,9 +105,21 @@ void reflect_accel(RaytracingAccelerationStructure accel, RayDesc ray, bool at_r
                    uint receiver, float local, inout WaterReflectionHit hit)
 {
     ray.TMax = hit.distance;
+#if CUTS
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(accel, RAY_FLAG_NONE, mask, ray);
+    while (q.Proceed())
+    {
+        if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+        if (cutThereRay(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateGeometryIndex(),
+                        q.CandidateTriangleBarycentrics(), ray.Origin, ray.Direction, q.CandidateTriangleRayT(), frame.pixel))
+            q.CommitNonOpaqueTriangleHit();
+    }
+#else
     RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
     q.TraceRayInline(accel, RAY_FLAG_NONE, mask, ray);
     q.Proceed();
+#endif
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return;
 #if MESHES
     uint inst = receiver != NO_PIECE ? pieceRow(receiver) : NO_PIECE;
@@ -121,7 +133,15 @@ void reflect_accel(RaytracingAccelerationStructure accel, RayDesc ray, bool at_r
             if (retry.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
             if (retry.CandidateInstanceID() != inst || retry.CandidateTriangleFrontFace() ||
                 retry.CandidateTriangleRayT() >= local)
+            {
+#if CUTS
+                if (retry.CandidateGeometryIndex() != 0u &&
+                    !cutThereRay(retry.CandidateInstanceID(), retry.CandidatePrimitiveIndex(), retry.CandidateGeometryIndex(),
+                                 retry.CandidateTriangleBarycentrics(), ray.Origin, ray.Direction, retry.CandidateTriangleRayT(), frame.pixel))
+                    continue;
+#endif
                 retry.CommitNonOpaqueTriangleHit();
+            }
         }
         if (retry.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return;
         reflect_accel_hit(retry.CommittedInstanceID(), retry.CommittedPrimitiveIndex(),

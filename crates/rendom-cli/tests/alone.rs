@@ -15,8 +15,8 @@ fn root() -> PathBuf {
 /// folder, and nobody tells it where its source lies. So no such path may stand in its bytes.
 #[test]
 fn no_path_of_the_source_tree_stands_in_the_program() {
-    // `/../..` is gone in the absolute path
-    let root = root().to_string_lossy().replace('\\', "/").to_lowercase();
+    // `/../..` is gone in the absolute path; a neighbour whose name only begins alike is another tree
+    let root = format!("{}/", root().to_string_lossy().replace('\\', "/").to_lowercase().trim_end_matches('/'));
     let plain = |bytes: &[u8]| -> Vec<u8> {
         let one = |b: &u8| if *b == b'\\' { b'/' } else { b.to_ascii_lowercase() };
         bytes.iter().map(one).collect()

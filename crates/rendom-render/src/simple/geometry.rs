@@ -1490,6 +1490,11 @@ impl Geometry {
         self.own.has_meshes()
     }
 
+    /// Do any meshes carry `alphaMode: MASK` cut-out textures?
+    pub fn has_cuts(&self) -> bool {
+        self.own.has_cuts()
+    }
+
     /// Do any meshes carry baked rest pattern coordinates?
     pub fn has_mesh_patterns(&self) -> bool {
         self.own.has_mesh_patterns()
