@@ -50,6 +50,8 @@ For a bolder rise, use `{"kind":"wake","of":["sill_a","sill_b"],"strength":2.5}`
 
 `calm` runs cloth in still air. Each cut starts a fresh history at 120 Hz with two seconds of run-up. Change it with `build.cloth_setup.preroll`. Override body contact with `build.cloth_setup.capsules` entries of `from`, `to` and `radius` in metres.
 
+Cloth rests on the floor at Z = 0 by default, or at the scene wind's `ground` height. Set `build.cloth_setup.touch` to a list of object names to add solid boxes and rigid meshes, for example `["bench"]`. Use closed meshes with outward-facing triangles for contact inside a solid.
+
 ## Picture
 
 Run `rendom guide wind --picture` to see two ribbons of different materials.

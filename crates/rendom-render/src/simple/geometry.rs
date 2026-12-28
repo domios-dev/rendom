@@ -292,6 +292,7 @@ pub struct Geometry {
     /// Skinned mesh actors in the exact order of `rendom_geometry`'s skinning actors.
     skinned: Vec<SkinnedActor>,
     cloth_history: Histories,
+    cloth_meshes: BTreeMap<Digest, Arc<Mesh>>,
     /// The values behind the names of the film's field, if it has one.
     numbers: Option<Track>,
     /// The frame whose passes are being written.
@@ -1087,11 +1088,21 @@ impl Geometry {
                 }
             }
         }
+        let cloth_meshes = if scene.wind.is_none() {
+            BTreeMap::new()
+        } else {
+            scene.objects.iter().flat_map(cloth::touched).filter_map(|name| {
+                let object = scene.objects.iter().find(|object| object.name == *name)?;
+                let digest = mesh_key(object)?;
+                Some((digest, Arc::clone(meshes.get(&digest)?)))
+            }).collect()
+        };
         Ok(Self {
             own,
             groups: world.groups.clone(),
             skinned,
             cloth_history: cache.as_ref().map(|c| Arc::clone(&c.cloth)).unwrap_or_default(),
+            cloth_meshes,
             numbers,
             now: None,
             colours,
@@ -1244,7 +1255,7 @@ impl parts::Geometry for Geometry {
                             .expect("cloth actor is an object");
                         let history = cloth::history(
                             &self.cloth_history, moment.film, object, moment.state, &actor.mesh,
-                            actor.retarget_assets, |state, space| actor_sample(actor, state, space),
+                            actor.retarget_assets, &self.cloth_meshes, |state, space| actor_sample(actor, state, space),
                         )?;
                         *resident = Some((moment.state.shot.clone(), history));
                     }

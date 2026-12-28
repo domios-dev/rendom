@@ -1,11 +1,12 @@
 //! Samples cloth histories in world metres and returns mesh-space skin matrices.
 
+use super::cloth_support::{CLEARANCE, Support};
 use crate::identity::json;
 use crate::parts::Film;
 use rendom_core::math::{
     Turn, Vec3, add, cross, dot, normalize, rotate, rotate_back, scale, sub, turn_after,
 };
-use rendom_core::{Digest, Error, Failure, Tick};
+use rendom_core::{Digest, Error, Failure, Name, Tick};
 use rendom_mesh::cloth::{self, Capsule, Chain, Material};
 use rendom_mesh::{BoneMatrix, Mesh, Skeleton, mesh_to_world_point, world_to_mesh_point};
 use rendom_motion::wind;
@@ -46,6 +47,7 @@ struct LinkList {
     bind: Vec<Vec3>,
     across: Vec3,
     material: Material,
+    relax_at_rest: bool,
 }
 
 /// A surface sample retains the same four influences as the rendered corner.
@@ -273,6 +275,7 @@ impl Rig {
                 bind,
                 across,
                 material,
+                relax_at_rest: chain.kind == ClothKind::HeavyWool && chain.stiffness.is_none(),
             });
         }
         let mut body = Vec::new();
@@ -506,7 +509,7 @@ impl Rig {
                 let behind = dot(relative, back);
                 let offset = sub(relative, scale(back, behind));
                 let side = offset[0].hypot(offset[1]);
-                let clearance = list.material.width * 0.62 - 0.12 * side;
+                let clearance = CLEARANCE - 0.12 * side;
                 if behind < clearance {
                     *point = add(*point, scale(back, (clearance - behind) * 0.32));
                     *n = back;
@@ -523,6 +526,9 @@ impl Rig {
         to_world: impl Fn(Vec3) -> Vec3,
         center: Option<Vec3>,
         back: Option<Vec3>,
+        seated: bool,
+        ground: f32,
+        supports: &[(Support, WorldBox)],
         corrections: &mut [Vec<(Vec3, f32)>],
     ) {
         // Reuse the expanded bounds for all skinned probes in this pass.
@@ -580,7 +586,14 @@ impl Rig {
                 }
             }
             let point = to_world(point);
-            let mut push = [0.0; 3];
+            let mut support_push = [0.0, 0.0, (ground + CLEARANCE - point[2]).max(0.0)];
+            for (support, space) in supports {
+                let delta = support.correction(space, point);
+                if dot(delta, delta) > dot(support_push, support_push) {
+                    support_push = delta;
+                }
+            }
+            let mut push = scale(support_push, 2.0);
             let scarf = probe.free;
             let side = center.map(|center| {
                 let mut normal = [0.; 3];
@@ -625,6 +638,14 @@ impl Rig {
                 if !scarf && role == Region::Trunk && axial < 0.0 {
                     continue;
                 }
+                // The torso and head capsules meet at the collar. Their
+                // rounded ends would otherwise create a solid ledge there.
+                if scarf
+                    && ((role == Region::Trunk && axial > 1.0)
+                        || (role == Region::Head && axial < 0.0))
+                {
+                    continue;
+                }
                 let part = axial.clamp(0.0, 1.0);
                 let nearest = add(capsule.a, scale(axis, part));
                 let away = sub(point, nearest);
@@ -644,13 +665,29 @@ impl Rig {
                     // The joint bulges beyond the shaft when the limb bends.
                     // Taper that clearance to zero at the middle of the span.
                     let end = (part * 2. - 1.).powi(4);
-                    flank + front_clearance * opening + 0.006 * end * (1. - opening) + lead
+                    if seated {
+                        capsule.radius + 0.018 + lead
+                    } else {
+                        flank + front_clearance * opening + 0.006 * end * (1. - opening) + lead
+                    }
                 } else {
                     reach
                 };
                 if distance < reach && distance > 1e-7 {
                     let mut normal = scale(away, 1.0 / distance);
                     let outward = match role {
+                        Region::Leg
+                            if seated
+                                && !scarf
+                                && opening > 0.15
+                                && normal[2] > 0.0
+                                && axis[2].abs() < 0.65 * axis[0].hypot(axis[1]) =>
+                        {
+                            Some(unit(
+                                add([0.0, 0.0, 1.0], scale(side.unwrap_or_default(), 0.4)),
+                                [0.0, 0.0, 1.0],
+                            ))
+                        }
                         Region::Head | Region::Trunk if scarf => back,
                         Region::Leg | Region::Trunk => side,
                         _ => None,
@@ -660,9 +697,6 @@ impl Rig {
                         if along < 0.4 {
                             normal = unit(add(normal, scale(outward, 1.0 - along)), outward);
                         }
-                    }
-                    if scarf && matches!(role, Region::Head | Region::Trunk | Region::Arm) {
-                        normal = unit([normal[0], normal[1], normal[2].min(0.0)], normal);
                     }
                     // Give priority to external rigid obstacles, where
                     // the cloth has to slide between two bodies.
@@ -706,6 +740,7 @@ impl Rig {
         mesh: &Mesh,
         offset: Vec3,
         ground: f32,
+        supports: &[(Support, WorldBox)],
         wind: impl Fn(Vec3) -> Vec3,
     ) {
         let mut projected = Sample {
@@ -749,6 +784,26 @@ impl Rig {
                 );
                 unit([facing[0], facing[1], 0.], [0., -1., 0.])
             });
+        // A single forward leg is part of a stride. Both thighs flattening
+        // together indicate the change of posture that requires a fold.
+        let seated = back.is_some_and(|back| {
+            self.body
+                .iter()
+                .zip(&pose.capsules)
+                .filter(|(body, cap)| {
+                    let axis = sub(cap.b, cap.a);
+                    body.role == Region::Leg
+                        && body.point_a[2] > body.point_b[2]
+                        && -dot(axis, back) > 0.65 * dot(axis, axis).sqrt()
+                })
+                .take(2)
+                .count()
+                == 2
+        });
+        for ((chain, list), authored) in chains.iter_mut().zip(&self.chains).zip(&pose.authored) {
+            let hangs_below_floor = authored.last().is_some_and(|p| p[2] < ground - 0.02);
+            chain.set_drape(!list.material.free_root && (seated || hangs_below_floor));
+        }
         cloth::step(
             chains,
             &pose.authored,
@@ -770,6 +825,9 @@ impl Rig {
                     to_world,
                     center,
                     back,
+                    seated,
+                    ground,
+                    supports,
                     &mut corrections,
                 );
                 for ((chain, changes), normal) in
@@ -934,6 +992,16 @@ impl History {
 
 pub(crate) type Histories = Arc<Mutex<VecDeque<(Digest, Arc<History>)>>>;
 
+pub(super) fn touched(object: &Object) -> &[Name] {
+    match &object.build {
+        Build::Mesh {
+            cloth_setup: Some(setup),
+            ..
+        } => &setup.touch,
+        _ => &[],
+    }
+}
+
 fn keep_pose_inputs(scene: &mut rendom_scene::Scene) {
     for shot in &mut scene.shots {
         // Camera animation has no effect on a body pose. In particular, a
@@ -951,6 +1019,7 @@ pub(super) fn history(
     state: &FrameState,
     mesh: &Mesh,
     retarget_assets: Option<Digest>,
+    meshes: &BTreeMap<Digest, Arc<Mesh>>,
     sample: impl Fn(&FrameState, WorldBox) -> Sample,
 ) -> Result<Arc<History>, Error> {
     let shot = film
@@ -967,6 +1036,17 @@ pub(super) fn history(
         .iter()
         .filter(|(name, _)| is_pose_track(&object.name, name.as_str()))
         .collect();
+    let touches = touched(object);
+    let targets: Vec<_> = touches
+        .iter()
+        .map(|name| {
+            film.scene
+                .objects
+                .iter()
+                .find(|other| other.name == *name)
+                .ok_or_else(|| error(format!("unknown cloth support {name}")))
+        })
+        .collect::<Result<_, _>>()?;
     let key = Digest::of(&json(&(
         object.at,
         object.yaw,
@@ -980,8 +1060,18 @@ pub(super) fn history(
         end,
     )));
     let wake_objects = rendom_scene::wake_objects(film.scene).collect::<Vec<_>>();
-    let key = if wake_objects.is_empty() { key } else {
-        Digest::of_parts([("cloth", key.0.as_slice()), ("wake objects", &json(&wake_objects))])
+    let key = if wake_objects.is_empty() {
+        key
+    } else {
+        Digest::of_parts([
+            ("cloth", key.0.as_slice()),
+            ("wake objects", &json(&wake_objects)),
+        ])
+    };
+    let key = if targets.is_empty() {
+        key
+    } else {
+        Digest::of_parts([("cloth", key.0.as_slice()), ("supports", &json(&targets))])
     };
     let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(pos) = cache.iter().position(|(id, _)| *id == key) {
@@ -1002,23 +1092,65 @@ pub(super) fn history(
         cloth_setup.as_ref(),
     )?;
     let mut scene = film.scene.clone();
-    scene.objects.retain(|o| o.name == object.name);
+    scene
+        .objects
+        .retain(|o| o.name == object.name || touches.contains(&o.name));
     scene
         .tracks
         .retain(|name, _| is_pose_track(&object.name, name.as_str()));
     scene.shots.retain(|s| s.name == state.shot);
     keep_pose_inputs(&mut scene);
+    let mut supports = targets
+        .iter()
+        .map(|target| {
+            let support = match &target.build {
+                Build::Solid { .. } => Support::Box,
+                Build::Mesh { digest, ticks, .. } if ticks.is_empty() => {
+                    let mesh = meshes.get(digest).ok_or_else(|| {
+                        error(format!("missing cloth support mesh {}", target.name))
+                    })?;
+                    if mesh.skeleton.is_some() {
+                        return Err(error(format!(
+                            "cloth support {} needs a rigid mesh",
+                            target.name
+                        )));
+                    }
+                    Support::mesh(mesh)
+                }
+                _ => {
+                    return Err(error(format!(
+                        "cloth support {} needs a solid box or rigid mesh",
+                        target.name
+                    )));
+                }
+            };
+            Ok((
+                support,
+                WorldBox {
+                    middle: [0.0; 3],
+                    turn: rendom_core::math::UPRIGHT,
+                    size: [0.0; 3],
+                },
+            ))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let field = rendom_scene::wind_field(film.scene, &film.time.strikes)?;
-    let read = |tick| {
+    let read = |tick, supports: &mut [(Support, WorldBox)]| {
         let state = state_at(&scene, &film.time.strikes, tick)?;
+        for (name, (_, space)) in touches.iter().zip(supports) {
+            *space = state
+                .object(name.as_str())
+                .expect("support in scene")
+                .space()?;
+        }
         let space = state
             .object(object.name.as_str())
             .expect("actor in scene")
             .space()?;
         Ok::<_, Error>(sample(&state, space))
     };
-    let first = read(start)?;
-    let ahead = read(Tick((start.0 + STEP).min(end.0 - 1)))?;
+    let ahead = read(Tick((start.0 + STEP).min(end.0 - 1)), &mut supports)?;
+    let first = read(start, &mut supports)?;
     let pose = rig.pose(&first, mesh);
     let next = rig.pose(&ahead, mesh);
     let velocities: Vec<_> = pose
@@ -1041,13 +1173,17 @@ pub(super) fn history(
         .zip(&rig.chains)
         .zip(&velocities)
         .map(|((p, chain), &v)| {
-            Chain::new(
+            let mut simulation = Chain::new(
                 p.iter()
                     .map(|&p| sub(p, scale(v, pre as f32 * cloth::DT)))
                     .collect(),
                 chain.material,
                 v,
-            )
+            );
+            if chain.relax_at_rest {
+                simulation.relax_at_rest();
+            }
+            simulation
         })
         .collect();
     let ground = field.as_ref().map_or(0.0, |f| f.settings.ground);
@@ -1097,6 +1233,7 @@ pub(super) fn history(
             mesh,
             scale(entry, t),
             ground,
+            &supports,
             |p| wind_at(Tick(start.0 - (step - 1) * STEP), p),
         );
     }
@@ -1127,7 +1264,7 @@ pub(super) fn history(
         let mut sample = if let Some(first) = available.take() {
             first
         } else {
-            read(tick)?
+            read(tick, &mut supports)?
         };
         let mut pose = rig.pose(&sample, mesh);
         let mut jump = false;
@@ -1168,9 +1305,16 @@ pub(super) fn history(
             }
         }
         if i != 0 || pre == 0 {
-            rig.advance(&mut chains, &pose, &sample, mesh, [0.0; 3], ground, |p| {
-                wind_at(tick, p)
-            });
+            rig.advance(
+                &mut chains,
+                &pose,
+                &sample,
+                mesh,
+                [0.0; 3],
+                ground,
+                &supports,
+                |p| wind_at(tick, p),
+            );
         }
         previous = Some((sample.clock, sample.space.turn, pose));
         rig.skin(&chains, &mut sample, mesh);
@@ -1219,7 +1363,15 @@ pub(crate) fn frame_inputs(
         return Ok(BTreeMap::new());
     }
     let mut scene = inputs.scene.clone();
-    scene.objects.retain(has_cloth);
+    let supports: Vec<_> = scene
+        .objects
+        .iter()
+        .filter(|o| actors.iter().any(|actor| touched(actor).contains(&o.name)))
+        .map(|o| o.name.clone())
+        .collect();
+    scene
+        .objects
+        .retain(|o| has_cloth(o) || supports.contains(&o.name));
     keep_pose_inputs(&mut scene);
     scene.tracks.retain(|name, _| {
         actors
@@ -1285,6 +1437,20 @@ pub(crate) fn frame_inputs(
         )));
     }
     let seed = Digest::of(&json(&(asset_inputs, settings)));
+    let seed = if supports.is_empty() {
+        seed
+    } else {
+        let builds: Vec<_> = scene
+            .objects
+            .iter()
+            .filter(|o| supports.contains(&o.name))
+            .map(|o| (&o.name, &o.build))
+            .collect();
+        Digest::of_parts([
+            ("cloth", seed.0.as_slice()),
+            ("support shapes", &json(&builds)),
+        ])
+    };
     let pre = prerolls.into_iter().max().unwrap_or_default();
     let strikes = &inputs.time.strikes;
     let rate = inputs.time.rate;
@@ -1321,9 +1487,16 @@ pub(crate) fn frame_inputs(
         let wind_packet = |tick: Tick| {
             let at = tick.seconds() as f32;
             let clock = field.as_ref().map(|f| f.clock_packet(at));
-            let wakes: Vec<_> = field.iter().flat_map(|f| f.wake_samples(at).chain(f.shelter_samples()))
-                .map(|p| [p.position_radius, p.axis_height, p.speeds]).collect();
-            if wakes.is_empty() { json(&clock) } else { json(&(clock, wakes)) }
+            let wakes: Vec<_> = field
+                .iter()
+                .flat_map(|f| f.wake_samples(at).chain(f.shelter_samples()))
+                .map(|p| [p.position_radius, p.axis_height, p.speeds])
+                .collect();
+            if wakes.is_empty() {
+                json(&clock)
+            } else {
+                json(&(clock, wakes))
+            }
         };
         // The first velocity is taken from the first two samples, independently of the shutter.
         let first = state_at(&scene, strikes, start)?;
@@ -1468,9 +1641,16 @@ mod tests {
                 time,
                 folder: Path::new("."),
             };
-            history(&cache, film, actor, &state, &mesh, None, |s, b| {
-                sample(&mesh, s, b)
-            })
+            history(
+                &cache,
+                film,
+                actor,
+                &state,
+                &mesh,
+                None,
+                &BTreeMap::new(),
+                |s, b| sample(&mesh, s, b),
+            )
             .unwrap()
         };
         let at = Tick(32_137);
@@ -1520,6 +1700,7 @@ mod tests {
             &state,
             &mesh,
             None,
+            &BTreeMap::new(),
             |state, space| {
                 let time = state.tick.seconds() as f32;
                 let position = time.rem_euclid(1.0);
@@ -1606,6 +1787,50 @@ mod tests {
         assert_eq!(&a[..24], &b[..24]);
         assert_ne!(a[30], b[30]);
     }
+
+    #[test]
+    fn moving_a_named_support_invalidates_cloth_history() {
+        let mut scene = simple_scene();
+        let Build::Mesh { cloth_setup, .. } = &mut scene.objects[0].build else {
+            unreachable!()
+        };
+        *cloth_setup = Some(serde_json::from_value(json!({"touch": ["bench"]})).unwrap());
+        scene.objects.push(
+            serde_json::from_value(json!({
+                "name": "bench", "class": "free", "at": [0,0,1.5], "size": [1,1,1],
+                "build": {"kind": "solid"}
+            }))
+            .unwrap(),
+        );
+        let time = FilmTime {
+            rate: FrameRate::new(24, 1).unwrap(),
+            end: Tick(144_000),
+            strikes: Strikes::default(),
+        };
+        let quality = crate::Quality::named(crate::Quality::DEFAULT).unwrap();
+        let cloth_id = |scene: &rendom_scene::Scene, frames| {
+            frame_inputs(
+                &crate::FrameInputs {
+                    frame: 0,
+                    scene,
+                    time: &time,
+                    shaders: &[],
+                    quality: &quality,
+                    caches: &[],
+                    pictures: crate::Pictures::none(),
+                    engine: "test",
+                    tracing: "test",
+                },
+                frames,
+            )
+            .unwrap()
+        };
+        let row = cloth_id(&scene, 0..12);
+        let single = cloth_id(&scene, 10..11);
+        assert_eq!(row[&10], single[&10]);
+        scene.objects[1].at[2] += 0.1;
+        assert_ne!(row[&10], cloth_id(&scene, 10..11)[&10]);
+    }
     use std::time::Instant;
 
     #[test]
@@ -1659,7 +1884,9 @@ mod tests {
                     .map(|(list, points)| Chain::new(points.clone(), list.material, [0.; 3]))
                     .collect();
                 for _ in 0..360 {
-                    rig.advance(&mut chains, &pose, &body, &mesh, [0.; 3], 0., |_| [0.; 3]);
+                    rig.advance(&mut chains, &pose, &body, &mesh, [0.; 3], 0., &[], |_| {
+                        [0.; 3]
+                    });
                 }
                 for (list, chain) in rig
                     .chains
@@ -1703,9 +1930,16 @@ mod tests {
                 let at = shot.from.resolve(&clock.strikes).unwrap();
                 let state = state_at(&scene, &clock.strikes, at).unwrap();
                 let begin = Instant::now();
-                history(&cache, film, actor, &state, &mesh, None, |s, b| {
-                    sample(&mesh, s, b)
-                })
+                history(
+                    &cache,
+                    film,
+                    actor,
+                    &state,
+                    &mesh,
+                    None,
+                    &BTreeMap::new(),
+                    |s, b| sample(&mesh, s, b),
+                )
                 .unwrap();
                 built += begin.elapsed().as_secs_f64();
             }
@@ -1735,9 +1969,16 @@ mod tests {
                             .collect(),
                     );
                 }
-                let h = history(&cache, film, actor, &state, &mesh, None, |s, b| {
-                    sample(&mesh, s, b)
-                })
+                let h = history(
+                    &cache,
+                    film,
+                    actor,
+                    &state,
+                    &mesh,
+                    None,
+                    &BTreeMap::new(),
+                    |s, b| sample(&mesh, s, b),
+                )
                 .unwrap();
                 let mut bones = authored.bones.clone();
                 h.write_at(tick, &mut bones);
@@ -1831,9 +2072,16 @@ mod tests {
         let start = Instant::now();
         for _ in 0..5 {
             let cache = Histories::default();
-            history(&cache, film, actor, &state, &mesh, None, |s, b| {
-                sample(&mesh, s, b)
-            })
+            history(
+                &cache,
+                film,
+                actor,
+                &state,
+                &mesh,
+                None,
+                &BTreeMap::new(),
+                |s, b| sample(&mesh, s, b),
+            )
             .unwrap();
             past.push(start.elapsed().as_secs_f64());
         }

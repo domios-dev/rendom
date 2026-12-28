@@ -3,6 +3,7 @@
 //! [`crate::parts::Parts::simple`].
 
 pub(crate) mod cloth;
+mod cloth_support;
 pub mod geometry;
 pub mod mover;
 mod skins;

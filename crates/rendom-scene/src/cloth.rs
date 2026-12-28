@@ -48,6 +48,9 @@ pub struct ClothSetup {
     /// Replaces inferred body capsules when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capsules: Option<Vec<ClothCapsule>>,
+    /// Named solid boxes and rigid meshes that can support the cloth.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub touch: Vec<Name>,
 }
 
 fn preroll() -> f32 {
@@ -59,6 +62,7 @@ impl Default for ClothSetup {
         Self {
             preroll: preroll(),
             capsules: None,
+            touch: Vec::new(),
         }
     }
 }
