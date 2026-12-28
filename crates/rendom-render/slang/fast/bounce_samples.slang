@@ -16,6 +16,20 @@ struct BounceSample
     BounceGuide guide;
 };
 
+bool finiteBounce(BounceSample sample)
+{
+    return all(isfinite(sample.sky)) && all(isfinite(sample.bounce))
+        && all(isfinite(float2(sample.guide.distance, sample.guide.plane)));
+}
+
+BounceSample bounceForStore(BounceSample sample)
+{
+    // An empty guide gives the sample zero weight in the filter and upsampler.
+    if (finiteBounce(sample)) return sample;
+    BounceSample empty = {};
+    return empty;
+}
+
 uint2 bounceSize() { return (frame.size + 3u) / 4u; }
 
 float bounceWeight(BounceGuide sample, uint object, float distance, float3 normal, uint packed, float3 point, float plane)
