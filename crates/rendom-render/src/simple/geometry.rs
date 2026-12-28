@@ -1021,9 +1021,15 @@ impl Geometry {
                 (Some(field), Some(names.numbers))
             }
         };
+        let meshlet_cache = want_meshlets.then(|| {
+            rendom_shader::default_cache_dir()
+                .join("meshlets")
+                .join(Digest::of(crate::ENGINE.as_bytes()).to_string())
+        });
         let there = There {
             skins: whole && asks_for_skins(scene),
             meshlets: want_meshlets,
+            meshlet_cache: meshlet_cache.as_deref(),
             models,
             pieces,
             planes: planes

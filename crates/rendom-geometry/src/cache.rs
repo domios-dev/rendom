@@ -6,10 +6,13 @@
 //! transforms, or look values does zero mesh uploads and zero static BLAS rebuilds.
 
 use crate::meshes::Meshes;
+use bincode::Options;
+use rayon::prelude::*;
 use rendom_core::{Digest, Tick};
 use rendom_gpu::{Accel, Buffer};
-use rendom_mesh::MeshletHierarchy;
+use rendom_mesh::{Mesh, MeshletConfig, MeshletHierarchy, MeshletVertex};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 /// Cached Cluster-LOD meshlet hierarchy and its GPU-resident flat triangle index buffer in VRAM,
@@ -38,11 +41,49 @@ const MAX_MESHLET_HIERARCHIES: usize = 64;
 /// Maximum number of assembled `Meshes` GPU bundles kept resident (e.g. clay + final, or A/B scenes).
 const MAX_MESHES_BUNDLES: usize = 4;
 
-/// Key identifying one static mesh's compacted bottom-level acceleration structures.
+/// Key identifying the geometry of the mesh moments loaded for this request.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct StaticBlasKey {
+pub(crate) struct MeshFormsKey {
     pub digest: Digest,
     pub ticks: Vec<Tick>,
+}
+
+/// Load CPU meshlet data from the renderer's versioned directory, or build it
+/// from the already-verified source mesh. No GPU handles go on disk.
+pub(crate) fn prepare_meshlets(
+    mesh: &Mesh,
+    forms: Option<&MeshFormsKey>,
+    directory: Option<&Path>,
+) -> MeshletHierarchy {
+    let build = || MeshletHierarchy::build(mesh, MeshletConfig::default());
+    let (Some(forms), Some(directory)) = (forms, directory) else {
+        return build();
+    };
+    // A one-frame render can load a single moment of a baked sequence.
+    // Its hierarchy depends on which moment was loaded.
+    let ticks: Vec<_> = forms.ticks.iter().flat_map(|tick| tick.0.to_le_bytes()).collect();
+    let key = Digest::of_parts([("mesh", forms.digest.0.as_slice()), ("ticks", ticks.as_slice())]);
+    let path = directory.join(format!("{key}.bin"));
+    let checksum = |payload: &[u8]| Digest::of_parts([("key", key.0.as_slice()), ("data", payload)]);
+    let codec = bincode::DefaultOptions::new().with_fixint_encoding();
+    if let Ok(bytes) = std::fs::read(&path)
+        && let Some((saved, payload)) = bytes.split_at_checked(key.0.len())
+        && checksum(payload).0 == saved
+        && let Ok(mut hierarchy) = codec.with_limit(payload.len() as u64).deserialize::<MeshletHierarchy>(payload)
+        && hierarchy.bounds == mesh.bounds
+    {
+        hierarchy.buffers.vertices = mesh.corners.par_iter().map(MeshletVertex::from).collect();
+        return hierarchy;
+    }
+
+    let hierarchy = build();
+    let mut bytes = vec![0; key.0.len()];
+    if codec.serialize_into(&mut bytes, &hierarchy).is_ok() {
+        let sum = checksum(&bytes[key.0.len()..]);
+        bytes[..key.0.len()].copy_from_slice(&sum.0);
+        let _ = rendom_shader::write_atomic(&path, &bytes);
+    }
+    hierarchy
 }
 
 /// Key identifying an assembled [`Meshes`] GPU buffer + BLAS bundle across all objects and models.
@@ -75,10 +116,10 @@ pub struct GeometryCacheStats {
 pub struct GeometryCache {
     pub(crate) unit_box: Option<Accel>,
     pub(crate) empty: Option<Accel>,
-    static_blas: HashMap<StaticBlasKey, Vec<Accel>>,
-    static_order: Vec<StaticBlasKey>,
-    meshlets: HashMap<Digest, Arc<CachedMeshlets>>,
-    meshlet_order: Vec<Digest>,
+    static_blas: HashMap<MeshFormsKey, Vec<Accel>>,
+    static_order: Vec<MeshFormsKey>,
+    meshlets: HashMap<MeshFormsKey, Arc<CachedMeshlets>>,
+    meshlet_order: Vec<MeshFormsKey>,
     meshes_bundles: Vec<(MeshesLayoutKey, Arc<Meshes>)>,
     pub(crate) last_stats: GeometryCacheStats,
 }
@@ -98,8 +139,8 @@ impl GeometryCache {
     pub fn invalidate_mesh(&mut self, digest: Digest) {
         self.static_blas.retain(|k, _| k.digest != digest);
         self.static_order.retain(|k| k.digest != digest);
-        self.meshlets.remove(&digest);
-        self.meshlet_order.retain(|d| *d != digest);
+        self.meshlets.retain(|key, _| key.digest != digest);
+        self.meshlet_order.retain(|key| key.digest != digest);
         self.meshes_bundles
             .retain(|(k, _)| !k.groups.iter().any(|(_, m)| m.as_ref().is_some_and(|(d, _, _)| *d == digest)));
     }
@@ -116,28 +157,28 @@ impl GeometryCache {
         self.last_stats = GeometryCacheStats::default();
     }
 
-    pub(crate) fn get_meshlets(&self, digest: &Digest) -> Option<Arc<CachedMeshlets>> {
-        self.meshlets.get(digest).cloned()
+    pub(crate) fn get_meshlets(&self, key: &MeshFormsKey) -> Option<Arc<CachedMeshlets>> {
+        self.meshlets.get(key).cloned()
     }
 
-    pub(crate) fn insert_meshlets(&mut self, digest: Digest, meshlets: Arc<CachedMeshlets>) {
-        if self.meshlets.contains_key(&digest) {
-            self.meshlets.insert(digest, meshlets);
+    pub(crate) fn insert_meshlets(&mut self, key: MeshFormsKey, meshlets: Arc<CachedMeshlets>) {
+        if self.meshlets.contains_key(&key) {
+            self.meshlets.insert(key, meshlets);
             return;
         }
         while self.meshlet_order.len() >= MAX_MESHLET_HIERARCHIES {
             let evicted = self.meshlet_order.remove(0);
             self.meshlets.remove(&evicted);
         }
-        self.meshlet_order.push(digest);
-        self.meshlets.insert(digest, meshlets);
+        self.meshlet_order.push(key.clone());
+        self.meshlets.insert(key, meshlets);
     }
 
-    pub(crate) fn get_static_blas(&self, key: &StaticBlasKey) -> Option<&[Accel]> {
+    pub(crate) fn get_static_blas(&self, key: &MeshFormsKey) -> Option<&[Accel]> {
         self.static_blas.get(key).map(Vec::as_slice)
     }
 
-    pub(crate) fn insert_static_blas(&mut self, key: StaticBlasKey, shapes: Vec<Accel>) {
+    pub(crate) fn insert_static_blas(&mut self, key: MeshFormsKey, shapes: Vec<Accel>) {
         if self.static_blas.contains_key(&key) {
             self.static_blas.insert(key, shapes);
             return;
