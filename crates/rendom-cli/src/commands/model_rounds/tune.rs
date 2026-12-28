@@ -34,13 +34,13 @@ pub(super) const COMMAND: Command = Command {
         },
     ],
     example: Example {
-        command: "rendom model tune heavy.glb --goal \"triangles<5000, error<3mm, no stars\"",
-        needs_gpu: true,
+        command: "rendom model tune meshes/stone.glb --goal \"triangles<500, error<90mm\" --seconds 5 --cpu --out tuned-one",
+        needs_gpu: false,
         expect: "The best measured candidates on one sheet with what differs and the stop reason.",
     },
     errors: ERRORS,
-    next: "Look at the turning light for the best candidate.",
-    needs_gpu: true,
+    next: "Look at the turning light for the best accepted candidate.",
+    needs_gpu: false,
     run: Action::TextOrJson(run),
 };
 
@@ -96,15 +96,16 @@ impl Goal {
         Ok(goal)
     }
 
-    fn misses(&self, m: RoundMetrics) -> u8 {
-        u8::from(self.triangles.is_some_and(|n| m.triangles >= n))
+    fn misses(&self, m: RoundMetrics, accepted: bool) -> u8 {
+        u8::from(!accepted)
+            + u8::from(self.triangles.is_some_and(|n| m.triangles >= n))
             + u8::from(self.error.is_some_and(|mm| m.max_sampled_mm >= mm))
             + u8::from(self.no_stars && m.stars > 0)
     }
 
-    fn cmp(&self, a: RoundMetrics, b: RoundMetrics) -> Ordering {
-        self.misses(a)
-            .cmp(&self.misses(b))
+    fn cmp(&self, a: RoundMetrics, a_ok: bool, b: RoundMetrics, b_ok: bool) -> Ordering {
+        self.misses(a, a_ok)
+            .cmp(&self.misses(b, b_ok))
             .then_with(|| a.shading_rms.total_cmp(&b.shading_rms))
             .then_with(|| a.stars.cmp(&b.stars))
             .then_with(|| a.triangles.cmp(&b.triangles))
@@ -173,8 +174,11 @@ pub(super) fn execute(
             }
         };
         let m = candidate.preview.metrics;
+        let accepted = candidate.preview.verdict.accepted;
         let at = best.partition_point(|previous| {
-            goal.cmp(previous.result.as_ref().unwrap().preview.metrics, m) != Ordering::Greater
+            let prev = previous.result.as_ref().unwrap();
+            goal.cmp(prev.preview.metrics, prev.preview.verdict.accepted, m, accepted)
+                != Ordering::Greater
         });
         if at == 0 {
             stale = 0;
@@ -202,7 +206,7 @@ pub(super) fn execute(
             best.insert(at, column);
             best.truncate(3);
         }
-        if goal.misses(m) == 0 {
+        if goal.misses(m, accepted) == 0 {
             break "goal";
         }
         if started.elapsed() >= budget {
@@ -213,6 +217,16 @@ pub(super) fn execute(
         }
     };
     let elapsed = started.elapsed();
+
+    let best_accepted = best
+        .first()
+        .and_then(|c| c.result.as_ref().ok())
+        .is_some_and(|c| c.preview.verdict.accepted);
+    let final_stop = if stop != "time" && !best.is_empty() && !best_accepted {
+        "not good enough"
+    } else {
+        stop
+    };
 
     // Annotate what differs across the top three so the agent can choose at a glance.
     if let Some(top_metrics) = best
@@ -243,13 +257,23 @@ pub(super) fn execute(
         formula.as_ref(),
         studio,
         cpu_only,
-        Some(stop),
+        Some(final_stop),
     )?;
     data["failures"] = json!(failures);
     data["attempted"] = json!(tried.len());
     data["search_ms"] = json!(elapsed.as_millis());
     let next = if best.is_empty() {
         format!("rendom model try {}", quoted(input))
+    } else if !best_accepted {
+        best[0]
+            .result
+            .as_ref()
+            .ok()
+            .and_then(|c| c.preview.verdict.next.clone())
+            .unwrap_or_else(|| {
+                "No candidate met the quality rules; for boards and hard shapes, build it from parts (rendom model make)."
+                    .into()
+            })
     } else {
         format!(
             "rendom model turn {} {}",

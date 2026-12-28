@@ -32,13 +32,13 @@ pub(super) const COMMAND: Command = Command {
         },
     ],
     example: Example {
-        command: "rendom model turn heavy.glb round-one/A.glb --out turning",
-        needs_gpu: true,
+        command: "rendom model turn meshes/stone.glb meshes/stone.glb --cpu --out turning",
+        needs_gpu: false,
         expect: "An eight-position light strip, short clip, and maximum sampled luminance difference.",
     },
     errors: ERRORS,
     next: "Check the candidate GLB after viewing the light sweep.",
-    needs_gpu: true,
+    needs_gpu: false,
     run: Action::TextOrJson(run),
 };
 

@@ -1219,6 +1219,12 @@ fn seed_voice_and_history(film: &Path, name: &str) {
     if name == "model paint" {
         run("rendom model views uv.glb --out views --size 256");
     }
+    if matches!(name, "model mix" | "model edit" | "model recall") {
+        run("rendom model try meshes/stone.glb --ways source,light:400 --cpu --out round-one");
+    }
+    if matches!(name, "model edit" | "model recall") {
+        run("rendom model mix round-one --take A --region r1=relax:1 --cpu --out mixed-one");
+    }
     if name == "scene cloth" {
         std::fs::create_dir_all(film.join("meshes")).unwrap();
         std::fs::write(film.join("meshes/rig.glb"), minimal_rigged_retarget_glb()).unwrap();

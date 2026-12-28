@@ -1,6 +1,7 @@
+use crate::check::{Check, check};
 use crate::maps::{corners, place, source_picture, tangent};
 use crate::planar::make_tree;
-use crate::quality::{audit, key};
+use crate::quality::{TriangleQuality, audit, key};
 use crate::regions::{RegionKind, Regions};
 use crate::view::{AXES, Sample, View, raster_view};
 use parry3d::{math::Vector, query::PointQuery, shape::TriMesh};
@@ -40,8 +41,91 @@ pub struct RegionTag {
     pub box_pct: [f32; 4],
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct Verdict {
+    pub accepted: bool,
+    pub reasons: Vec<String>,
+    pub next: Option<String>,
+}
+
+impl Verdict {
+    pub fn summary(&self) -> String {
+        if self.accepted {
+            "accepted".into()
+        } else {
+            format!("not good enough: {}", self.reasons.join("; "))
+        }
+    }
+}
+
+/// Judge a candidate model against the project's mesh rules:
+/// closed manifold surface, no stars on flat faces, bevelled hard edges (in geometry or normal
+/// map), and reasonable triangle count for the model's size on screen.
+pub fn judge_model(
+    mesh: &Mesh,
+    report: &Check,
+    quality: &TriangleQuality,
+    accept_sharp: bool,
+) -> Verdict {
+    let mut reasons = Vec::new();
+    if !report.closed {
+        reasons.push(format!(
+            "not closed ({} boundary, {} non-manifold edges)",
+            report.boundary_edges, report.non_manifold_edges
+        ));
+    }
+    if quality.flat_stars > 0 {
+        reasons.push(format!("{} stars on flat faces", quality.flat_stars));
+    }
+    let has_normal_map = mesh.materials.iter().any(|m| m.normal_picture.is_some());
+    if !accept_sharp
+        && !has_normal_map
+        && report.hard_edges.warning().is_some()
+    {
+        reasons.push(format!(
+            "{:.0}% of hard edges are razor-sharp (no bevel)",
+            report.hard_edges.razor_percent
+        ));
+    }
+    let span = mesh.size().into_iter().fold(0.0_f32, f32::max);
+    let is_faceted = report.hard_edges.hard_m > 0.25 * span || quality.flat_stars > 0;
+    let max_tris = if is_faceted {
+        ((span * 2500.0).round() as usize).clamp(2000, 12000)
+    } else {
+        ((span * 6000.0).round() as usize).clamp(6000, 24000)
+    };
+    if mesh.triangles.len() > max_tris {
+        reasons.push(format!(
+            "too many triangles ({} for a {:.2} m model; aim under {})",
+            mesh.triangles.len(),
+            span,
+            max_tris
+        ));
+    }
+    let accepted = reasons.is_empty();
+    let next = if accepted {
+        None
+    } else if is_faceted {
+        Some(
+            "For boards, stones and hard-edged props: build it from parts with direct bevels (rendom model make / parts.json) and bake surface grain into a normal map."
+                .into(),
+        )
+    } else {
+        Some(
+            "Remesh cleanly with fewer triangles, remove flat stars, and bake relief into a formula normal map."
+                .into(),
+        )
+    };
+    Verdict {
+        accepted,
+        reasons,
+        next,
+    }
+}
+
 pub struct RoundPreview {
     pub metrics: RoundMetrics,
+    pub verdict: Verdict,
     pub shaded: Vec<Pixel>,
     pub wire: Vec<Pixel>,
     pub quality: Vec<Pixel>,
@@ -264,6 +348,8 @@ impl RoundReference {
         let same = std::ptr::eq(heavy, mesh);
         let target = if same { None } else { Some(make_tree(mesh)?) };
         let (quality, marks, angles) = audit(mesh);
+        let check_report = check(mesh, 2048);
+        let verdict = judge_model(mesh, &check_report, &quality, false);
         let heavy_mats = face_materials(heavy);
         let mesh_mats = face_materials(mesh);
         let mut result = RoundPreview {
@@ -273,6 +359,7 @@ impl RoundReference {
                 max_sampled_mm: 0.0,
                 shading_rms: 0.0,
             },
+            verdict,
             shaded: Vec::with_capacity(faces.len()),
             wire: Vec::with_capacity(faces.len()),
             quality: Vec::with_capacity(faces.len()),

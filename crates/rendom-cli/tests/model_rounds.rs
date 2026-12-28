@@ -67,6 +67,73 @@ fn subdivided_box(sub: usize) -> Mesh {
     }
 }
 
+/// Closed UV sphere with smooth normals (no hard razor edges, no flat stars).
+fn subdivided_sphere(seg_u: usize, seg_v: usize, radius: f32) -> Mesh {
+    let mut corners = Vec::new();
+    let mut triangles = Vec::new();
+    corners.push(Corner {
+        place: [0.0, 0.0, radius],
+        normal: [0.0, 0.0, 1.0],
+        colour: [1.0; 4],
+        ..Corner::default()
+    });
+    for iv in 1..seg_v {
+        let theta = std::f32::consts::PI * iv as f32 / seg_v as f32;
+        let (st, ct) = theta.sin_cos();
+        for iu in 0..seg_u {
+            let phi = 2.0 * std::f32::consts::PI * iu as f32 / seg_u as f32;
+            let (sp, cp) = phi.sin_cos();
+            let n = [st * cp, st * sp, ct];
+            corners.push(Corner {
+                place: n.map(|v| v * radius),
+                normal: n,
+                colour: [1.0; 4],
+                ..Corner::default()
+            });
+        }
+    }
+    let south = corners.len() as u32;
+    corners.push(Corner {
+        place: [0.0, 0.0, -radius],
+        normal: [0.0, 0.0, -1.0],
+        colour: [1.0; 4],
+        ..Corner::default()
+    });
+    let ring = |iv: usize, iu: usize| -> u32 { 1 + ((iv - 1) * seg_u + (iu % seg_u)) as u32 };
+    for iu in 0..seg_u {
+        triangles.push([0, ring(1, iu), ring(1, iu + 1)]);
+        triangles.push([south, ring(seg_v - 1, iu + 1), ring(seg_v - 1, iu)]);
+    }
+    for iv in 1..seg_v - 1 {
+        for iu in 0..seg_u {
+            let a = ring(iv, iu);
+            let b = ring(iv, iu + 1);
+            let c = ring(iv + 1, iu);
+            let d = ring(iv + 1, iu + 1);
+            triangles.push([a, c, d]);
+            triangles.push([a, d, b]);
+        }
+    }
+    Mesh {
+        bounds: [[-radius; 3], [radius; 3]],
+        corners,
+        triangles: triangles.clone(),
+        parts: vec![Part {
+            first: 0,
+            count: triangles.len() as u32,
+            material: 0,
+            node: "sphere".into(),
+            cut: false,
+        }],
+        materials: vec![Material::default()],
+        pictures: Vec::new(),
+        moments: Vec::new(),
+        patterns: Vec::new(),
+        skeleton: None,
+        ignored: Vec::new(),
+    }
+}
+
 fn run_json(args: &[&str]) -> (i32, Value, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_rendom"))
         .args(args)
@@ -277,9 +344,40 @@ fn tune_stops_at_goal_and_at_time() {
         "--json",
     ]);
     assert_eq!(c, 0, "tune goal failed: {v}");
-    assert_eq!(v["data"]["stop"], "goal");
+    // A razor-edged box with no bevel must never be accepted as "goal" by the built-in quality rules.
+    assert_eq!(v["data"]["stop"], "not good enough");
     assert!(goal_dir.join("sheet.png").is_file());
     assert!(goal_dir.join("A.glb").is_file());
+    assert_eq!(v["data"]["ways"][0]["verdict"]["accepted"], false);
+    assert!(
+        v["next"][0]
+            .as_str()
+            .unwrap_or_default()
+            .contains("parts"),
+        "rejected faceted tune must suggest building from parts: {v}"
+    );
+
+    // A smooth closed sphere with bevel-free curvature meets quality rules and stops at "goal".
+    let sphere_path = tmp.path().join("sphere_heavy.glb");
+    let sphere = subdivided_sphere(18, 12, 0.5);
+    rendom_model::write(&sphere_path, &sphere).unwrap();
+    let sphere_goal_dir = tmp.path().join("tune_sphere_goal");
+    let (c, v, _) = run_json(&[
+        "model",
+        "tune",
+        sphere_path.to_str().unwrap(),
+        "--goal",
+        "triangles<600, error<25mm",
+        "--seconds",
+        "30",
+        "--cpu",
+        "--out",
+        sphere_goal_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c, 0, "tune sphere goal failed: {v}");
+    assert_eq!(v["data"]["stop"], "goal");
+    assert_eq!(v["data"]["ways"][0]["verdict"]["accepted"], true);
 
     let time_dir = tmp.path().join("tune_time");
     let (c, v, _) = run_json(&[

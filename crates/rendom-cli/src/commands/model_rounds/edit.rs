@@ -39,13 +39,13 @@ pub(super) const EDIT_COMMAND: Command = Command {
         OUT,
     ],
     example: Example {
-        command: "rendom model edit mixed-one --do \"more r2 2; relax r0; flat r1\" --out edited-one",
-        needs_gpu: true,
+        command: "rendom model edit mixed-one --do \"relax r1 1\" --cpu --out edited-one",
+        needs_gpu: false,
         expect: "One before/after comparison sheet, closed updated GLB, and versioned round history.",
     },
     errors: ERRORS,
     next: "Inspect with rendom model turn or branch an older round with --from N.",
-    needs_gpu: true,
+    needs_gpu: false,
     run: Action::TextOrJson(run_edit),
 };
 
@@ -81,7 +81,7 @@ pub(super) const RECALL_COMMAND: Command = Command {
         },
     ],
     example: Example {
-        command: "rendom model recall edited-one --round 1 --out round-1.glb",
+        command: "rendom model recall mixed-one --round 1 --out round-1.glb",
         needs_gpu: false,
         expect: "The exact bytes of round 1 written to --out and verified by SHA-256.",
     },

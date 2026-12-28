@@ -827,7 +827,22 @@ fn run_check(rest: &[String]) -> Envelope {
         }
         let mut data = json!(report);
         let picture = words.get("--quality-picture").map(Path::new);
-        data["triangle_quality"] = json!(rendom_model::triangle_quality(&model, picture)?);
+        let quality = rendom_model::triangle_quality(&model, picture)?;
+        let verdict = rendom_model::judge_model(&model, &report, &quality, words.has("--sharp"));
+        data["triangle_quality"] = json!(quality);
+        data["verdict"] = json!({
+            "accepted": verdict.accepted,
+            "summary": verdict.summary(),
+            "reasons": verdict.reasons,
+        });
+        if !verdict.accepted {
+            let mut framed = vec![verdict.summary()];
+            if let Some(advice) = verdict.next {
+                framed.push(advice);
+            }
+            framed.extend(next);
+            next = framed;
+        }
         if let Some(picture) = picture {
             data["quality_picture"] = json!(shown(picture));
         }

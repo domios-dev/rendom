@@ -39,13 +39,13 @@ pub(super) const COMMAND: Command = Command {
         OUT,
     ],
     example: Example {
-        command: "rendom model mix round-one --take C --region r2=A --region B:40,55,60,70=C:x2 --out mixed-one",
-        needs_gpu: true,
+        command: "rendom model mix round-one --take A --region r1=relax:1 --cpu --out mixed-one",
+        needs_gpu: false,
         expect: "One before/after comparison sheet, a closed mixed GLB, and versioned round history.",
     },
     errors: ERRORS,
     next: "Refine regions with rendom model edit or check light movement with rendom model turn.",
-    needs_gpu: true,
+    needs_gpu: false,
     run: Action::TextOrJson(run),
 };
 

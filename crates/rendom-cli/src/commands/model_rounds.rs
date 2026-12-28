@@ -136,13 +136,13 @@ const TRY: Command = Command {
         OUT,
     ],
     example: Example {
-        command: "rendom model try heavy.glb --ways source,light:5000,mapped:5000,mixed:3 --out round-one",
-        needs_gpu: true,
-        expect: "One PNG with large shaded panels, wire/stars/error/regions, GLBs and rounds.json.",
+        command: "rendom model try meshes/stone.glb --ways source,light:400 --cpu --out round-one",
+        needs_gpu: false,
+        expect: "One PNG with every way, GLBs, quality verdicts and rounds.json.",
     },
     errors: ERRORS,
-    next: "Pick the column with the best shading, or mix regions with rendom model mix.",
-    needs_gpu: true,
+    next: "Pick an accepted column, mix regions, or build hard-edged shapes from parts.",
+    needs_gpu: false,
     run: Action::TextOrJson(run_try),
 };
 
@@ -1020,7 +1020,11 @@ pub(super) fn sheet(
             m.max_sampled_mm
         );
         draw_text(&mut canvas, left + 4, 32, &numbers, 13.5, MUTED, false);
-        if let Some(ref note) = column.diff_note {
+        let is_source = column.label == "source" || column.label.starts_with("before");
+        if !is_source && !p.verdict.accepted {
+            let note = truncate_chars(&p.verdict.summary(), 58);
+            draw_text(&mut canvas, left + 4, 52, &note, 12.0, RED, true);
+        } else if let Some(ref note) = column.diff_note {
             draw_text(&mut canvas, left + 4, 52, note, 12.5, ACCENT, false);
         } else if let Some(pt) = p.worst_point
             && m.max_sampled_mm > 0.01
@@ -1095,6 +1099,16 @@ pub(super) fn sheet(
         false,
     );
     write_sheet_png(&canvas.into_image()?, path)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}...", head.trim_end())
+    } else {
+        head
+    }
 }
 
 fn wrap(text: &str, width: usize) -> Vec<String> {
@@ -1175,6 +1189,11 @@ fn publish(
             Ok(candidate) => {
                 row["file"] = json!(format!("{id}.glb"));
                 row["metrics"] = json!(candidate.preview.metrics);
+                row["verdict"] = json!({
+                    "accepted": candidate.preview.verdict.accepted,
+                    "summary": candidate.preview.verdict.summary(),
+                    "reasons": candidate.preview.verdict.reasons,
+                });
                 if let Some(pt) = candidate.preview.worst_point
                     && let Some(rname) =
                         regions::nearest_region_name(&reference.regions, region_names, pt)
@@ -1334,6 +1353,28 @@ fn try_round(
     let mut columns = evaluate(&reference, &ways, map_size, formula.as_ref(), studio);
     let folder = out(words, source, "try");
     let cpu_only = studio::use_cpu(words);
+    let best_accepted = columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.label != "source")
+        .filter_map(|(i, c)| {
+            c.result
+                .as_ref()
+                .ok()
+                .filter(|cand| cand.preview.verdict.accepted)
+                .map(|cand| (i, cand.preview.metrics))
+        })
+        .min_by(|(_, a), (_, b)| a.shading_rms.total_cmp(&b.shading_rms))
+        .map(|(i, _)| letter(i));
+    let any_rejected = columns
+        .iter()
+        .filter(|c| c.label != "source")
+        .any(|c| c.result.as_ref().is_ok_and(|cand| !cand.preview.verdict.accepted));
+    let stop_note = if best_accepted.is_none() && any_rejected {
+        Some("No way passed quality rules")
+    } else {
+        None
+    };
     let data = publish(
         &folder,
         source,
@@ -1343,26 +1384,29 @@ fn try_round(
         formula.as_ref(),
         studio,
         cpu_only,
-        None,
+        stop_note,
     )?;
-    let best_col = columns
-        .iter()
-        .enumerate()
-        .filter_map(|(i, c)| {
-            c.result
-                .as_ref()
-                .ok()
-                .map(|candidate| (i, candidate.preview.metrics))
-        })
-        .filter(|&(_, m)| m.triangles < n)
-        .min_by(|(_, a), (_, b)| a.shading_rms.total_cmp(&b.shading_rms))
-        .map(|(i, _)| letter(i));
-    let next = match best_col {
-        Some(col) => format!(
+    let next = match best_accepted {
+        Some(col) => vec![format!(
             "rendom model mix {} --take {col}",
             quoted(&shown(&folder))
-        ),
-        None => format!("rendom model check {}", quoted(input)),
+        )],
+        None => {
+            let advice = columns
+                .iter()
+                .filter(|c| c.label != "source")
+                .find_map(|c| {
+                    c.result
+                        .as_ref()
+                        .ok()
+                        .and_then(|cand| cand.preview.verdict.next.clone())
+                })
+                .unwrap_or_else(|| {
+                    "For boards and hard-edged shapes: build it from parts (rendom model make)."
+                        .into()
+                });
+            vec![advice]
+        }
     };
-    Ok((data, vec![next]))
+    Ok((data, next))
 }
