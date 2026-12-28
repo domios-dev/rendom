@@ -76,6 +76,9 @@ impl NodeCtx {
     fn work_dir(&self) -> PathBuf {
         self.root.join("work")
     }
+    fn retained_dir(&self) -> PathBuf {
+        self.root.join("retained")
+    }
     fn shader_cache_dir(&self) -> PathBuf {
         self.root.join("shader-cache")
     }
@@ -481,15 +484,10 @@ pub fn run_node(opts: NodeOptions, store: Arc<dyn FarmStore>) -> Result<i32, Err
         }
     }
 
-    for sub in ["exes", "cache", "work", "shader-cache"] {
+    for sub in ["exes", "cache", "work", "retained", "shader-cache"] {
         let _ = fs::create_dir_all(opts.root.join(sub));
     }
-    // Clean any leftover work dirs from a prior crash.
-    if let Ok(rd) = fs::read_dir(opts.root.join("work")) {
-        for e in rd.flatten() {
-            let _ = fs::remove_dir_all(e.path());
-        }
-    }
+    cleanup_work_on_startup(&opts.root);
     // Keep RENDOM_CACHE (and optional RENDOM_TOOLS) locked inside our single farm folder.
     // SAFETY: set once at node startup before worker threads spawn.
     unsafe {
@@ -878,6 +876,7 @@ fn run_warm_session_chain(
                 slip_key: skey,
                 machine: ctx.name.clone(),
                 out_dir,
+                retained_root: ctx.retained_dir(),
                 work_dir_to_remove: None,
                 files: summary.written_files,
                 draw_wall_s: draw_s,
@@ -1201,6 +1200,7 @@ fn run_pinned_subprocess(
             slip_key,
             machine: ctx.name.clone(),
             out_dir,
+            retained_root: ctx.retained_dir(),
             work_dir_to_remove: Some(job_work),
             files: produced,
             draw_wall_s: wall_s,
@@ -1247,6 +1247,16 @@ fn run_pinned_subprocess(
         s.job_detail = None;
     }
     ctx.publish_state(None);
+}
+
+/// Cleans ephemeral `work/` scratch folders on node startup without touching `retained/`
+/// unpublished recovery outputs.
+pub(super) fn cleanup_work_on_startup(root: &Path) {
+    if let Ok(rd) = fs::read_dir(root.join("work")) {
+        for e in rd.flatten() {
+            let _ = fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 fn collect_produced_files(root: &Path, out: &mut Vec<PathBuf>) {

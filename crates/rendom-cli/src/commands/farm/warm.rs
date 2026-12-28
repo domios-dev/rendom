@@ -454,6 +454,7 @@ pub struct UploadBlockTask {
     pub slip_key: String,
     pub machine: String,
     pub out_dir: PathBuf,
+    pub retained_root: PathBuf,
     pub work_dir_to_remove: Option<PathBuf>,
     pub files: Vec<PathBuf>,
     pub draw_wall_s: f64,
@@ -645,30 +646,55 @@ fn process_upload_task(store: &Arc<dyn FarmStore>, task: UploadBlockTask) {
         if let Some(wd) = &task.work_dir_to_remove {
             let _ = fs::remove_dir_all(wd);
         }
-    } else if manifest_ok {
-        // Upload failed, but the failure manifest was durably written: remove the slip so it does
-        // not re-loop immediately, while preserving local rendered files for diagnosis/recovery.
-        let _ = store.delete(&task.slip_key);
-        log(
-            "farm",
-            format!(
-                "preserved local outputs in {} after upload failure for {}",
-                task.out_dir.display(),
-                task.job_id
-            ),
-        );
     } else {
-        // Neither upload nor manifest could reach the store: preserve both slip and local outputs.
-        log(
-            "farm",
-            format!(
-                "preserved slip {} and local outputs in {} after store write failure",
-                task.slip_key,
-                task.out_dir.display()
-            ),
-        );
+        let kept = retain_failed_outputs(&task.retained_root, &task.job_id, &task.out_dir);
+        if manifest_ok {
+            let _ = store.delete(&task.slip_key);
+            log(
+                "farm",
+                format!(
+                    "retained unpublished outputs in {} after upload failure for {}",
+                    kept.display(),
+                    task.job_id
+                ),
+            );
+        } else {
+            log(
+                "farm",
+                format!(
+                    "retained slip {} and unpublished outputs in {} after store write failure",
+                    task.slip_key,
+                    kept.display()
+                ),
+            );
+        }
     }
     (task.on_complete)(if upload_ok && manifest_ok { n_sent } else { 0 });
+}
+
+/// Moves unpublished outputs out of `work/` into `<farm_root>/retained/<job_id>` so startup
+/// cleanup of `work/` never deletes them while keeping them inside farm disk accounting.
+fn retain_failed_outputs(retained_root: &Path, job_id: &str, out_dir: &Path) -> PathBuf {
+    let _ = fs::create_dir_all(retained_root);
+    let dst = retained_root.join(job_id);
+    if dst.exists() {
+        let _ = fs::remove_dir_all(&dst);
+    }
+    if fs::rename(out_dir, &dst).is_ok() {
+        return dst;
+    }
+    if fs::create_dir_all(&dst).is_ok()
+        && let Ok(rd) = fs::read_dir(out_dir)
+    {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_file() {
+                let _ = fs::copy(&p, dst.join(e.file_name()));
+            }
+        }
+        return dst;
+    }
+    out_dir.to_path_buf()
 }
 
 #[cfg(test)]
@@ -720,9 +746,12 @@ mod tests {
     }
 
     #[test]
-    fn failed_upload_reports_nonzero_exit_and_preserves_outputs() {
+    fn failed_upload_reports_nonzero_exit_and_survives_restart_cleanup() {
         let td = tempfile::tempdir().unwrap();
-        let out_dir = td.path().join("out_job_err");
+        let root = td.path().join("farm");
+        let work = root.join("work");
+        let retained = root.join("retained");
+        let out_dir = work.join("out_job_err");
         fs::create_dir_all(&out_dir).unwrap();
         let frame = out_dir.join("f_00000.png");
         fs::write(&frame, b"pngbytes").unwrap();
@@ -741,8 +770,9 @@ mod tests {
                 slip_key: "jobs/a/slip.json".into(),
                 machine: "a".into(),
                 out_dir: out_dir.clone(),
+                retained_root: retained.clone(),
                 work_dir_to_remove: None,
-                files: vec![frame.clone()],
+                files: vec![frame],
                 draw_wall_s: 1.0,
                 gpu_ms: 50.0,
                 warm_reused: true,
@@ -752,8 +782,15 @@ mod tests {
                 on_complete: Box::new(|_| {}),
             },
         );
-        // Output file MUST be preserved on disk and manifest MUST carry exit_code != 0.
-        assert!(frame.is_file(), "local rendered frame must survive upload failure");
+        // Simulate stop + restart startup cleanup of work/: retained outputs MUST survive
+        // and stay accounted inside farm root disk usage.
+        crate::commands::farm::node::cleanup_work_on_startup(&root);
+        let kept_frame = retained.join("job_err").join("f_00000.png");
+        assert!(kept_frame.is_file(), "retained frame must survive node restart");
+        assert!(
+            crate::commands::farm::guard::dir_size_bytes(&root) >= 8,
+            "retained frame must count toward farm root disk accounting"
+        );
         let raw = store.written.lock().unwrap().get("done/job_err.json").unwrap().clone();
         let done: DoneManifest = serde_json::from_slice(&raw).unwrap();
         assert_eq!(done.status, "failed");
@@ -763,7 +800,9 @@ mod tests {
     #[test]
     fn failed_manifest_preserves_both_slip_and_outputs() {
         let td = tempfile::tempdir().unwrap();
-        let out_dir = td.path().join("out_job_down");
+        let root = td.path().join("farm");
+        let out_dir = root.join("work").join("out_job_down");
+        let retained = root.join("retained");
         fs::create_dir_all(&out_dir).unwrap();
         let frame = out_dir.join("f_00000.png");
         fs::write(&frame, b"pngbytes").unwrap();
@@ -782,8 +821,9 @@ mod tests {
                 slip_key: "jobs/a/slip.json".into(),
                 machine: "a".into(),
                 out_dir: out_dir.clone(),
+                retained_root: retained.clone(),
                 work_dir_to_remove: None,
-                files: vec![frame.clone()],
+                files: vec![frame],
                 draw_wall_s: 1.0,
                 gpu_ms: 50.0,
                 warm_reused: true,
@@ -793,7 +833,11 @@ mod tests {
                 on_complete: Box::new(|_| {}),
             },
         );
-        assert!(frame.is_file(), "local rendered frame must survive manifest failure");
+        crate::commands::farm::node::cleanup_work_on_startup(&root);
+        assert!(
+            retained.join("job_down").join("f_00000.png").is_file(),
+            "retained frame must survive manifest failure and restart"
+        );
         assert!(
             store.deleted.lock().unwrap().is_empty(),
             "slip must NOT be deleted when done manifest could not be written"
