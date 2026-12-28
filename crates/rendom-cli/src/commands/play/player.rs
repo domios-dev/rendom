@@ -14,6 +14,8 @@ use super::edit::{self, Action as EditAction, CameraField};
 use super::together::{GizmoHold, ShotCameraSlots, TogetherEvent, TogetherWorker};
 use super::frame_store::Location;
 use super::gizmo::{Event as GizmoEvent, Gizmo};
+use super::jobs_feed::{JobsEvent, JobsFeed, JobsView, local_play_job};
+use super::jobs_ui::{JobsPopover, JobsUiAction, WorkBar};
 use super::path::{CameraPath, KeyPart, ObjectPath};
 use super::prefetch::Prefetch;
 use super::track::{KeyTrack, KeyTrackData, TRACK_HEIGHT, TrackKey, TrackTarget};
@@ -520,6 +522,8 @@ struct Displayed {
     key_inspector: Option<KeyInspector>,
     dirty_bar: Option<DirtyBar>,
     superseded_bar: Option<SupersededBar>,
+    work_bar: Option<WorkBar>,
+    jobs_popover: Option<JobsPopover>,
     viewport: rendom_gpu::Viewport,
     bottom_space: u32,
     opacity: u8,
@@ -623,6 +627,9 @@ impl Displayed {
         dirty: bool,
         can_undo: bool,
         superseded_label: Option<&str>,
+        jobs_view: &JobsView,
+        jobs_open: bool,
+        work_opacity: u8,
         free_badge: Option<&str>,
         mark: Option<&str>,
         status: Option<&str>,
@@ -639,7 +646,7 @@ impl Displayed {
         self.scale = scale;
         self.opacity = input.opacity(
             clock.is_paused(),
-            error || free_badge.is_some() || dirty || input.track_busy(),
+            error || free_badge.is_some() || dirty || input.track_busy() || jobs_open,
             now,
         );
         self.status = status.map(str::to_owned);
@@ -905,6 +912,61 @@ impl Displayed {
         self.superseded_bar = superseded_label.and_then(|label| {
             layout.map(|l| SupersededBar::new(l, label, has_note_below, avoid_right, track_h))
         });
+        let show_work = work_opacity > 0 || jobs_open;
+        let work_stack_y = layout.map_or(0, |l| {
+            let line_step = l.px(30.0) + l.px(6.0);
+            let mut s = 0;
+            if has_note_below {
+                s += line_step;
+            }
+            if self.superseded_bar.is_some() {
+                s += line_step;
+            }
+            s
+        });
+        self.work_bar = if show_work {
+            layout.map(|l| {
+                WorkBar::new(
+                    l,
+                    jobs_view.snapshot.summary_line.as_deref(),
+                    jobs_view.snapshot.fault_line.as_deref(),
+                    jobs_open,
+                    work_stack_y,
+                    track_h,
+                    avoid_right,
+                )
+            })
+        } else {
+            None
+        };
+        self.jobs_popover = if jobs_open {
+            layout.zip(self.work_bar).map(|(l, wb)| {
+                let pop = JobsPopover::new(
+                    l,
+                    wb,
+                    jobs_view,
+                    input.jobs_scroll,
+                    input.jobs_frozen_order(),
+                );
+                input.jobs_scroll = pop.scroll;
+                if let Some(focused) = input.jobs_focused.as_deref()
+                    && !pop.rows.iter().any(|r| r.job_id == focused)
+                {
+                    input.jobs_focused = None;
+                }
+                pop
+            })
+        } else {
+            None
+        };
+        let work_bar_view = self.work_bar.map(|wb| {
+            (
+                wb,
+                jobs_view.snapshot.summary_line.as_deref(),
+                jobs_view.snapshot.fault_line.as_deref(),
+                if jobs_open { 255 } else { work_opacity },
+            )
+        });
         let selected_key_data = self
             .path
             .as_ref()
@@ -980,6 +1042,10 @@ impl Displayed {
                 key_inspector: self.key_inspector,
                 dirty_bar: self.dirty_bar,
                 superseded_bar: self.superseded_bar.zip(superseded_label),
+                work_bar: work_bar_view,
+                jobs_popover: self.jobs_popover.as_ref(),
+                jobs_focused: input.jobs_focused.as_deref(),
+                jobs_pressed: input.jobs_pressed(),
                 selected_key: selected_key_data,
                 key_part: input.key_part(),
                 path_visible: input.path_visible(),
@@ -1477,6 +1543,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         key_inspector: None,
         dirty_bar: None,
         superseded_bar: None,
+        work_bar: None,
+        jobs_popover: None,
         viewport: rendom_gpu::Viewport::Fit,
         bottom_space: 0,
         size: (w, h),
@@ -1537,6 +1605,12 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let mut drag_key_origin: Option<([f32; 3], [f32; 3])> = None;
     let mut drag_obj_key_origin: Option<(rendom_core::Tick, rendom_scene::ObjectPose, bool)> = None;
     let mut simulation_reference = None;
+    let mut jobs_feed = JobsFeed::start(&asked.scene);
+    let mut jobs_open = false;
+    let mut work_was_visible = !jobs_feed.view.snapshot.is_healthy_idle();
+    let mut work_idle_since: Option<Instant> = None;
+    let mut local_render_job_active = false;
+    let mut local_reload_job_active = false;
     let fast_note = (asked_for_fast && scene.has_distance).then_some(FAST_NEEDS_MODELS);
     let mut camera_notice =
         fast_note.map(|note| (note.to_owned(), now + Duration::from_millis(INFORMATION_MS)));
@@ -1556,6 +1630,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         together.view.dirty,
         together.view.can_undo,
         superseded_bar_label(&together.view.superseded).as_deref(),
+        &jobs_feed.view,
+        jobs_open,
+        if work_was_visible { 255 } else { 0 },
         None,
         None,
         fast_note,
@@ -1711,6 +1788,13 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     together.view.dirty,
                     together.view.can_undo,
                     superseded_bar_label(&together.view.superseded).as_deref(),
+                    &jobs_feed.view,
+                    jobs_open,
+                    if !jobs_feed.view.snapshot.is_healthy_idle() || jobs_open {
+                        255
+                    } else {
+                        0
+                    },
                     free.as_ref().map(|camera| camera.speed_feedback(now)).as_deref(),
                     mark.as_deref(),
                     line,
@@ -1812,6 +1896,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             displayed.key_inspector,
             displayed.dirty_bar,
             displayed.superseded_bar,
+            displayed.work_bar,
+            displayed.jobs_popover.as_ref(),
             selected_key_vfov,
             row_metrics,
             &scene.time,
@@ -1826,6 +1912,34 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             break;
         }
         let mut repaint = change.redraw || picture_changed;
+        if let Some(job_act) = change.jobs_action {
+            match job_act {
+                JobsUiAction::TogglePopover => {
+                    jobs_open = !jobs_open;
+                    input.jobs_scroll = 0;
+                    if !jobs_open {
+                        input.jobs_focused = None;
+                    }
+                    repaint = true;
+                }
+                JobsUiAction::ClosePopover => {
+                    if jobs_open {
+                        jobs_open = false;
+                        input.jobs_scroll = 0;
+                        input.jobs_focused = None;
+                        repaint = true;
+                    }
+                }
+                JobsUiAction::First(id) => {
+                    jobs_feed.first_job(id, None);
+                    repaint = true;
+                }
+                JobsUiAction::Stop(id) => {
+                    jobs_feed.stop_job(id, None);
+                    repaint = true;
+                }
+            }
+        }
         let layout = input.layout();
         prefetch.set_showing_size(
             scene.quality.size,
@@ -2956,7 +3070,36 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         });
                         repaint = true;
                     }
-                    if async_together {
+                    if let Some(open) = request.jobs_open {
+                        jobs_open = open;
+                        if !open {
+                            input.jobs_scroll = 0;
+                            input.jobs_focused = None;
+                        }
+                        repaint = true;
+                    }
+                    let async_job_ctrl = request.job_stop.is_some() || request.job_first.is_some();
+                    if async_job_ctrl {
+                        let cid = next_control_id;
+                        next_control_id += 1;
+                        pending_control.insert(
+                            cid,
+                            Reply {
+                                socket,
+                                frame: clock.is_paused().then(|| clock.current_frame()),
+                                camera: free.as_ref().map(FreeCamera::view),
+                                picture: request.picture,
+                                copy: request.copy_camera,
+                                view: selection.view,
+                            },
+                        );
+                        if let Some(id) = request.job_stop {
+                            jobs_feed.stop_job(id, Some(cid));
+                        } else if let Some(id) = request.job_first {
+                            jobs_feed.first_job(id, Some(cid));
+                        }
+                        repaint = true;
+                    } else if async_together {
                         let cid = next_control_id;
                         next_control_id += 1;
                         pending_control.insert(
@@ -3024,6 +3167,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             chosen.as_deref(),
                             selected_key,
                             &together.view,
+                            &jobs_feed.view,
                         );
                         state["max_loop_stall_ms"] = json!(stats.max_loop_stall_ms);
                         state["recent_loop_stall_ms"] = json!(stats.recent_max_loop_stall_ms(now));
@@ -3164,6 +3308,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                 chosen.as_deref(),
                                 selected_key,
                                 &together.view,
+                                &jobs_feed.view,
                             );
                             answer["max_loop_stall_ms"] = json!(stats.max_loop_stall_ms);
                             control::reply(reply.socket, Ok(answer));
@@ -3198,6 +3343,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             chosen.as_deref(),
                             selected_key,
                             &together.view,
+                            &jobs_feed.view,
                         );
                         answer["saved"] = json!({
                             "rev": rev,
@@ -3225,6 +3371,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             chosen.as_deref(),
                             selected_key,
                             &together.view,
+                            &jobs_feed.view,
                         );
                         answer["max_loop_stall_ms"] = json!(stats.max_loop_stall_ms);
                         control::reply(reply.socket, Ok(answer));
@@ -3262,6 +3409,73 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         && let Some(reply) = pending_control.remove(&cid)
                     {
                         control::reply(reply.socket, Err(error));
+                    }
+                    repaint = true;
+                }
+            }
+        }
+        // Drain off-thread unified jobs feed (local + external .job.json + farm status).
+        for event in jobs_feed.drain_events() {
+            match event {
+                JobsEvent::Snapshot(_) => {
+                    repaint = true;
+                }
+                JobsEvent::ReadyReload { what } => {
+                    // What is ready appears in the picture by itself!
+                    cancel = true;
+                    prefetch.stale(now);
+                    if !reload_names.contains(&what) {
+                        reload_names.push(what);
+                    }
+                    if let Some(candidate) = &mut candidate {
+                        candidate.stale = true;
+                    }
+                    repaint = true;
+                }
+                JobsEvent::CancelLocal(id) => {
+                    if id == "local:render" {
+                        clean = false;
+                        cancel = true;
+                        if let Some(wait) = &mut pending {
+                            wait.cancelled = true;
+                            if let Some(stop) = &wait.cancel {
+                                stop.store(true, Ordering::Release);
+                            }
+                        }
+                    } else if id == "local:frame_cache" {
+                        prefetch.set_enabled(false, now);
+                    }
+                    repaint = true;
+                }
+                JobsEvent::ControlDone {
+                    message,
+                    ok,
+                    control_id,
+                    ..
+                } => {
+                    if let Some(cid) = control_id
+                        && let Some(reply) = pending_control.remove(&cid)
+                    {
+                        if ok {
+                            let mut answer = tell_position(
+                                &clock,
+                                &displayed,
+                                &scene,
+                                mark.as_deref(),
+                                note.as_ref(),
+                                &input,
+                                &prefetch,
+                                chosen.as_deref(),
+                                selected_key,
+                                &together.view,
+                                &jobs_feed.view,
+                            );
+                            answer["job_action"] = json!({"ok": true, "message": message});
+                            answer["max_loop_stall_ms"] = json!(stats.max_loop_stall_ms);
+                            control::reply(reply.socket, Ok(answer));
+                        } else {
+                            control::reply(reply.socket, Err(edit::refused(message)));
+                        }
                     }
                     repaint = true;
                 }
@@ -3561,6 +3775,84 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             .or((!clock.is_paused() && selection.quality == Quality::FILM)
                 .then_some("Playing a preview of final"))
             .or(cloth_wait.then_some("Catching up…"));
+        // Report in-process local Play work (final progressive render + scene/shader reload) into
+        // the unified JobsFeed without blocking.
+        let render_running = pending
+            .as_ref()
+            .is_some_and(|w| w.cancel.is_some() && !w.cancelled && w.result.is_none());
+        if render_running {
+            let samples_done = displayed.latest.job.samples.unwrap_or(0) as u64;
+            let samples_total = scene.final_samples as u64;
+            if !local_render_job_active {
+                let entry = local_play_job(
+                    "local:render",
+                    "final preview",
+                    rendom_jobs::JobKind::Other("render".into()),
+                    samples_done,
+                    samples_total,
+                    rendom_jobs::now_unix_ms(),
+                    None,
+                );
+                jobs_feed.upsert_local(entry);
+                if let Some(flag) = pending.as_ref().and_then(|w| w.cancel.clone()) {
+                    jobs_feed.register_cancel("local:render", flag);
+                }
+                local_render_job_active = true;
+            } else {
+                jobs_feed.update_progress(
+                    "local:render",
+                    samples_done,
+                    samples_total,
+                    None,
+                    None,
+                );
+            }
+        } else if local_render_job_active {
+            jobs_feed.remove_local("local:render");
+            local_render_job_active = false;
+        }
+
+        let reload_running = candidate.as_ref().is_some_and(|c| !c.pose_preview);
+        if reload_running && !local_reload_job_active {
+            let entry = local_play_job(
+                "local:reload",
+                "scene update",
+                rendom_jobs::JobKind::ShaderBuild,
+                0,
+                0,
+                rendom_jobs::now_unix_ms(),
+                None,
+            );
+            jobs_feed.upsert_local(entry);
+            local_reload_job_active = true;
+        } else if !reload_running && local_reload_job_active {
+            jobs_feed.remove_local("local:reload");
+            local_reload_job_active = false;
+        }
+
+        // 180 ms healthy-idle fade-out for the quiet work line (leaves zero placeholder when idle).
+        let work_active_or_fault = !jobs_feed.view.snapshot.is_healthy_idle() || jobs_open;
+        let work_opacity: u8 = if work_active_or_fault {
+            work_was_visible = true;
+            work_idle_since = None;
+            255
+        } else if work_was_visible {
+            let began = *work_idle_since.get_or_insert(now);
+            let elapsed_ms = now.saturating_duration_since(began).as_secs_f32() * 1000.0;
+            if elapsed_ms >= 180.0 {
+                work_was_visible = false;
+                work_idle_since = None;
+                repaint = true;
+                0
+            } else {
+                repaint = true;
+                let t = (1.0 - elapsed_ms / 180.0).clamp(0.0, 1.0);
+                (255.0 * t).round() as u8
+            }
+        } else {
+            0
+        };
+
         let has_error = status.is_some()
             || save_failed.is_some()
             || port_note.is_some()
@@ -3570,7 +3862,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             || together.view.dirty
             || drag_edit
             || selected_key.is_some()
-            || input.track_busy();
+            || input.track_busy()
+            || jobs_open;
         if repaint
             || displayed.status.as_deref() != line
             || displayed.size != window::client_size(&window)
@@ -3592,6 +3885,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 together.view.dirty,
                 together.view.can_undo,
                 superseded_bar_label(&together.view.superseded).as_deref(),
+                &jobs_feed.view,
+                jobs_open,
+                work_opacity,
                 free_badge.as_deref(),
                 mark.as_deref(),
                 line,
@@ -3768,6 +4064,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     chosen.as_deref(),
                     selected_key,
                     &together.view,
+                    &jobs_feed.view,
                 );
                 answer["max_loop_stall_ms"] = json!(stats.max_loop_stall_ms);
                 let result = (|| {

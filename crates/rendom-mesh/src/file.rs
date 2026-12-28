@@ -27,6 +27,8 @@ pub(crate) struct Whole<'a> {
     /// See [`crate::Moment`].
     pub ticks: Vec<i64>,
     pub around: Option<[Vec3; 2]>,
+    /// Optional `asset.extras.rendom.foliage` JSON payload.
+    pub foliage_json: Option<Value>,
 }
 
 impl Bytes {
@@ -236,6 +238,10 @@ pub(crate) fn parse<'a>(bytes: &'a Bytes) -> Result<Whole<'a>, Error> {
         Value::Null => None,
         around => Some(serde_json::from_value(around.clone()).map_err(|_| read("box"))?),
     };
+    let foliage_json: Option<Value> = match &ours["foliage"] {
+        Value::Null => None,
+        val => Some(val.clone()),
+    };
     if !ticks.is_sorted_by(|a, b| a < b) {
         return Err(read("ticks"));
     }
@@ -349,5 +355,5 @@ pub(crate) fn parse<'a>(bytes: &'a Bytes) -> Result<Whole<'a>, Error> {
             return Err(broken(name, format_args!("the numbers of accessor {} reach beyond their data", accessor.index())));
         }
     }
-    Ok(Whole { gltf, buffers, ticks, around })
+    Ok(Whole { gltf, buffers, ticks, around, foliage_json })
 }

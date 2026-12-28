@@ -165,6 +165,32 @@ pub(crate) fn worker_cores() -> usize {
         .max(1)
 }
 
+static ACTIVE_BAKE_JOBS: Mutex<Option<(PathBuf, BTreeSet<String>, u64)>> = Mutex::new(None);
+
+struct BakeJobsGuard;
+
+impl BakeJobsGuard {
+    fn enter(scene_path: &Path) -> Self {
+        let dir = rendom_jobs::scene_jobs_dir(scene_path);
+        if let Ok(mut g) = ACTIVE_BAKE_JOBS.lock() {
+            *g = Some((dir, BTreeSet::new(), rendom_jobs::now_unix_ms()));
+        }
+        Self
+    }
+}
+
+impl Drop for BakeJobsGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = ACTIVE_BAKE_JOBS.lock()
+            && let Some((dir, ids, _)) = g.take()
+        {
+            for id in ids {
+                rendom_jobs::remove_external_job_file(&dir, &id);
+            }
+        }
+    }
+}
+
 /// Evaluates camera views for each film tick so moving forms can size each moment to the camera
 /// that actually sees that frame (instead of the closest camera position anywhere in the whole film).
 fn views_for_ticks(scene: &Scene, strikes: &Strikes, ticks: &[Tick]) -> Vec<Vec<View>> {
@@ -219,6 +245,33 @@ fn emit_progress(
         0.0
     };
     let rounded = (seconds_left * 10.0).round() / 10.0;
+    if let Ok(mut g) = ACTIVE_BAKE_JOBS.lock()
+        && let Some((dir, ids, started_ms)) = g.as_mut()
+    {
+        let id = format!("bake:{form}");
+        ids.insert(id.clone());
+        let mut entry = rendom_jobs::JobEntry::new_local(
+            id,
+            form,
+            Some(form.to_string()),
+            if total > 1 {
+                rendom_jobs::JobKind::MovingFormBake
+            } else {
+                rendom_jobs::JobKind::FormBake
+            },
+            rendom_jobs::JobStage::Full,
+            total as u64,
+        );
+        entry.state = rendom_jobs::JobState::Running;
+        entry.done = done as u64;
+        entry.started_at_ms = *started_ms;
+        entry.seconds_left = (newly_done > 0 && seconds_left > 0.0).then_some(rounded);
+        entry.detail = Some(format!(
+            "frame {frame}{}",
+            if resumed { " (resumed)" } else { "" }
+        ));
+        let _ = rendom_jobs::write_external_job_file(dir, &entry);
+    }
     log(
         "bake",
         format!(
@@ -957,6 +1010,7 @@ fn answer(words: &Words) -> Answer {
 /// Runs `bake scene` programmatically and writes the baked scene file.
 pub fn run_scene_bake(opts: &SceneBakeOptions) -> Answer {
     let source = opts.source.clone();
+    let _jobs_guard = BakeJobsGuard::enter(&source);
     let (default_output, default_asset_folder) = output_paths(&source)?;
     let output = opts.output.clone().unwrap_or(default_output);
     let asset_folder = opts.asset_folder.clone().unwrap_or(default_asset_folder);

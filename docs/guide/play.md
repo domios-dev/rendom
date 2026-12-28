@@ -34,6 +34,7 @@ rendom play --scene scene.json --at 15f --seconds 1
 
 Click an object to pick it; 1 moves, 2 rotates around Z, 3 scales (Shift fine, Ctrl snap). Unsaved steps auto-save to `NAME.edits.json` beside the scene for crash recovery; Ctrl+S writes a revision into the scene as author `owner` (merging per value with other authors) and removes the draft. Ctrl+Z undoes and Ctrl+Shift+Z redoes only this session's `owner` steps, one step at a time even across a save. If another author overwrites a value later, click **Mine again** (or run `rendom play show --mine-again`) to restore yours.
 Edit flags on `rendom play show`: `--choose NAME`, `--tool MODE`, `--move X,Y,Z`, `--turn DEG[:x|y|z]` (default `z`), `--size FACTOR[:AXIS]`, `--undo`, `--redo`, `--save`, `--mine-again [FIELD]`, `--apply-legacy`.
+Running jobs (local bakes, renders, shader builds, and farm jobs) appear in one quiet line at the bottom left and under `"jobs"` in `rendom play state`; click the chevron (or run `--jobs on|off`) to open the Jobs list, `--job-first ID` to put a queued job first in line, or `--job-stop ID|all` to stop it.
 Ctrl+C copies the camera; hover the paused ruler for a preview (`--cache stop|start`); match `--port` for another window; `--tell` takes JSON locally. Kept frames and cache limits: `rendom guide cache`.
 
 ## Picture

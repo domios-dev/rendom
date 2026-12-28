@@ -160,7 +160,9 @@ pub fn judge_model(
             report.hard_edges.razor_percent
         ));
     }
-    let max_charts = (report.triangles / 50).max(64);
+    let genus = ((2 - report.euler_characteristic).max(0) / 2) as usize;
+    let max_charts = ((report.triangles / 50).max(64) + genus * 9)
+        .min((report.triangles / 8).max(64));
     if report.uv_faces > 0 && report.uv_charts > max_charts {
         reasons.push(format!(
             "fragmented UV unwrap ({} charts for {} triangles; keep under {}, ~1 chart per 50 triangles)",

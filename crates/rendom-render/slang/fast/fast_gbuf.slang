@@ -24,6 +24,7 @@ struct FastHit
     uint colour_packed;  // 10-bit rounded RGB + 2-bit range shift (1, 2, 4, 16)
 };
 
+#ifndef FAST_HIT_ONLY
 // 24 bytes vs 56 bytes for full `Shown`.
 struct FastShown
 {
@@ -32,6 +33,7 @@ struct FastShown
     uint normal_oct;         // 16-bit signed octahedral normal
     uint mirror_chalk_lamp;  // bits 0..7: mirror unorm8; 8..15: chalk unorm8; 16..31: is_lamp
 };
+#endif
 
 // --- 16-bit octahedral normal encoding (<1.5e-4 rad error, identical to meshes.rs fold()) ---
 uint fastPackOct16(float3 n)
@@ -157,6 +159,7 @@ FastHit fastPackHit(float3 place, float distance, float3 normal, uint object, ui
     return fh;
 }
 
+#ifndef FAST_HIT_ONLY
 Hit fastUnpackHitBasic(FastHit fh)
 {
     Hit h = {};
@@ -199,6 +202,7 @@ Shown fastUnpackShown(FastShown fs)
     s.is_lamp = fs.mirror_chalk_lamp >> 16u;
     return s;
 }
+#endif
 
 #ifdef RENDOM_LOOK
 Ray fastCameraRay(uint2 pixel, float2 offset)

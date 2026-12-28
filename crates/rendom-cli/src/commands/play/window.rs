@@ -1,6 +1,7 @@
 use super::camera::{self, Motion};
 use super::control::ObjectEditRequest;
 use super::gizmo::{Drag as GizmoDrag, Event as GizmoEvent, Gizmo, Handle, Mode};
+use super::jobs_ui::{JobsPopover, JobsUiAction, WorkBar};
 use super::path::{CameraPath, KeyPart, ObjectPath, focal_mm, vfov_from_mm};
 use super::range::Range;
 use super::timeline::{
@@ -57,6 +58,10 @@ pub(super) struct Input {
     last_layout: Option<Layout>,
     pub menu: Option<Menu>,
     pub menu_scroll: i32,
+    pub jobs_scroll: i32,
+    pub jobs_focused: Option<String>,
+    jobs_pressed: bool,
+    jobs_frozen_order: Option<Vec<String>>,
     pub help: bool,
     pub details: bool,
     pub hovered: Option<Choice>,
@@ -140,6 +145,7 @@ pub(super) struct Change {
     pub edit: Option<super::edit::Action>,
     pub object_edit: Option<ObjectEditRequest>,
     pub superseded: Option<SupersededAction>,
+    pub jobs_action: Option<JobsUiAction>,
     pub track_action: Option<TrackAction>,
     pub gizmo: Option<GizmoEvent>,
     pub lens_edit: Option<LensEvent>,
@@ -190,6 +196,10 @@ impl Input {
             last_layout: None,
             menu: None,
             menu_scroll: 0,
+            jobs_scroll: 0,
+            jobs_focused: None,
+            jobs_pressed: false,
+            jobs_frozen_order: None,
             help: false,
             details: false,
             hovered: None,
@@ -401,6 +411,14 @@ impl Input {
             || self.menu == Some(Menu::KeyMore)
     }
 
+    pub fn jobs_pressed(&self) -> bool {
+        self.jobs_pressed
+    }
+
+    pub fn jobs_frozen_order(&self) -> Option<&[String]> {
+        self.jobs_frozen_order.as_deref()
+    }
+
     pub fn layout(&self) -> Option<Layout> {
         self.last_layout
     }
@@ -459,6 +477,8 @@ impl Input {
         key_inspector: Option<KeyInspector>,
         dirty_bar: Option<DirtyBar>,
         superseded_bar: Option<SupersededBar>,
+        work_bar: Option<WorkBar>,
+        jobs_popover: Option<&JobsPopover>,
         selected_key_vfov: Option<f32>,
         row_metrics: RowMetrics,
         time: &FilmTime,
@@ -481,6 +501,7 @@ impl Input {
             edit: None,
             object_edit: None,
             superseded: None,
+            jobs_action: None,
             track_action: None,
             gizmo: None,
             lens_edit: None,
@@ -545,6 +566,10 @@ impl Input {
                 self.track_snap_x = None;
                 self.track_drag_status = None;
                 native::capture(window, false);
+                change.redraw = true;
+            } else if jobs_popover.is_some() {
+                self.jobs_focused = None;
+                change.jobs_action = Some(JobsUiAction::ClosePopover);
                 change.redraw = true;
             } else if self.inspector_expanded {
                 self.inspector_expanded = false;
@@ -614,7 +639,40 @@ impl Input {
         if keys.contains(&Key::Right) {
             transport = Some(Transport::Forward);
         }
-        if keys.contains(&Key::Up) || keys.contains(&Key::Down) {
+        if let Some(pop) = jobs_popover
+            && !pop.rows.is_empty()
+            && (once(Key::Down) || once(Key::Up) || once(Key::Tab))
+        {
+            let backward = once(Key::Up) || (once(Key::Tab) && shift);
+            let next_id = match self
+                .jobs_focused
+                .as_deref()
+                .and_then(|id| pop.rows.iter().position(|r| r.job_id == id))
+            {
+                Some(idx) => {
+                    let len = pop.rows.len();
+                    let next = if backward {
+                        (idx + len - 1) % len
+                    } else {
+                        (idx + 1) % len
+                    };
+                    pop.rows[next].job_id.clone()
+                }
+                None => {
+                    if backward {
+                        pop.rows.last().expect("non-empty rows").job_id.clone()
+                    } else {
+                        pop.rows[0].job_id.clone()
+                    }
+                }
+            };
+            if let Some(scroll) = pop.scroll_to_row(&next_id) {
+                self.jobs_scroll = scroll;
+            }
+            self.jobs_focused = Some(next_id);
+            change.redraw = true;
+        }
+        if jobs_popover.is_none() && (keys.contains(&Key::Up) || keys.contains(&Key::Down)) {
             let up = keys.contains(&Key::Up);
             let jump = span.fps.round() as i32 * if up { 1 } else { -1 };
             let frame = clock.step_from(displayed_frame, jump, now);
@@ -808,6 +866,19 @@ impl Input {
         // minifb's Win32 backend reports one wheel notch (120 units) as 12.0.
         let scroll = window.get_scroll_wheel().map_or(0.0, |(_, y)| y / 12.0);
         if scroll != 0.0
+            && let Some((x, y)) = mouse
+            && let Some(pop) = jobs_popover
+            && pop.contains(x, y)
+        {
+            let step = (32.0 * scale).round() as i32;
+            let next = (self.jobs_scroll - (scroll * step as f32).round() as i32)
+                .clamp(0, pop.max_scroll);
+            if next != self.jobs_scroll {
+                self.jobs_scroll = next;
+                change.redraw = true;
+            }
+        }
+        if scroll != 0.0
             && let Some(((x, y), layout)) = mouse.zip(layout)
             && let Some(menu) = self.menu
             && layout.over_popup(x, y, Some(menu), fluid)
@@ -930,6 +1001,10 @@ impl Input {
                     gizmo.is_some_and(|item| item.hit([x, y]).is_some())
                         || inspector.is_some_and(|panel| panel.hit(x, y).is_some())
                         || key_inspector.is_some_and(|panel| panel.hit(x, y).is_some())
+                        || work_bar.is_some_and(|bar| bar.contains(x, y))
+                        || jobs_popover.is_some_and(|pop| {
+                            pop.hit(x, y).is_some() || pop.row_at(x, y).is_some()
+                        })
                 })
             {
                 CursorStyle::OpenHand
@@ -948,6 +1023,9 @@ impl Input {
         }
         self.hovered = hover;
         if gizmo.is_some() && self.mouse != mouse {
+            change.redraw = true;
+        }
+        if self.mouse != mouse && (jobs_popover.is_some() || work_bar.is_some()) {
             change.redraw = true;
         }
 
@@ -1394,6 +1472,35 @@ impl Input {
                             change.edit = Some(action);
                         }
                     }
+                    None if jobs_popover.is_some_and(|pop| pop.contains(x, y)) => {
+                        let pop = jobs_popover.expect("jobs popover");
+                        self.jobs_pressed = true;
+                        self.jobs_frozen_order = Some(pop.stable_ids());
+                        if let Some(action) = pop.hit(x, y) {
+                            if action == JobsUiAction::ClosePopover {
+                                self.jobs_focused = None;
+                            }
+                            change.jobs_action = Some(action);
+                        } else if let Some(row_id) = pop.row_at(x, y) {
+                            if self.jobs_focused.as_deref() == Some(row_id) {
+                                self.jobs_focused = None;
+                            } else {
+                                self.jobs_focused = Some(row_id.to_owned());
+                            }
+                        }
+                        change.redraw = true;
+                    }
+                    None if work_bar.is_some_and(|bar| bar.contains(x, y)) => {
+                        self.jobs_pressed = true;
+                        if let Some(action) = work_bar.and_then(|bar| bar.hit(x, y)) {
+                            change.jobs_action = Some(action);
+                        }
+                        change.redraw = true;
+                    }
+                    None if jobs_popover.is_some() => {
+                        change.jobs_action = Some(JobsUiAction::ClosePopover);
+                        change.redraw = true;
+                    }
                     None if superseded_bar.is_some_and(|panel| panel.contains(x, y)) => {
                         self.inspector_expanded = false;
                         if let Some(action) = superseded_bar.and_then(|panel| panel.hit(x, y)) {
@@ -1576,6 +1683,11 @@ impl Input {
             self.dragging = false;
             self.loop_edge = None;
             self.panning = false;
+            if self.jobs_pressed {
+                self.jobs_pressed = false;
+                self.jobs_frozen_order = None;
+                change.redraw = true;
+            }
             self.repeat_at = None;
             self.pressed = None;
             self.track_pressed = false;

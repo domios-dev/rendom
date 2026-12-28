@@ -195,6 +195,7 @@ pub fn build_land_with_hooks(
         moments: Vec::new(),
         patterns: Vec::new(),
         skeleton: None,
+        foliage: None,
         ignored: Vec::new(),
     };
 

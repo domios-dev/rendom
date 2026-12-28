@@ -20,6 +20,7 @@ mod grow;
 mod job;
 mod model;
 mod model_body;
+mod model_foliage;
 mod model_front;
 mod model_grow;
 mod model_rounds;
@@ -67,6 +68,7 @@ pub const GROUPS: &[&[Command]] = &[
     model_grow::COMMANDS,
     model_plant::COMMANDS,
     model_body::COMMANDS,
+    model_foliage::COMMANDS,
     model_rounds::COMMANDS,
     model_land::COMMANDS,
     model_parts::COMMANDS,

@@ -46,22 +46,32 @@ float4 projectRibbonWorld(float3 w)
     return float4(cx, cy, cam.z_near, d);
 }
 
-// Deterministic traveling gust wave in [0, 1] driven by scene wind (pure function of world pos & time).
-float ribbon_gust(float3 p, float2 wdir, float2 wperp, float seed_f)
+// Sparse intermittent gust/plume emitter along the crest:
+// At most ~25-35% of the crest is active at any instant (2-3 separate plumes with wide calm dark slope
+// between them), surging and lulling cleanly in time (pure deterministic function of world pos & time).
+float ribbon_gust(float3 p, float crest_s, float2 wdir, float2 wperp, float seed_f)
 {
-    float gust_sz = max(fp.wind_gust.x, 16.0);
+    float gust_sz = max(fp.wind_gust.x, 18.0);
     float gust_str = saturate(fp.wind_gust.y);
     float speed = max(length(fp.wind_drift.xy), 3.0);
-    // Gust fronts travel slightly faster than mean wind so distinct surges sweep visibly along the ridge!
-    float along = dot(p.xy, wdir) - speed * fp.time * 1.35;
-    float across = dot(p.xy, wperp) - speed * fp.time * 0.22;
-    float3 uvw0 = float3(along / (gust_sz * 1.9), across / (gust_sz * 0.95), fp.time * 0.035 + seed_f);
-    float3 uvw1 = float3(along / (gust_sz * 0.85) + 0.37, across / (gust_sz * 0.55) + 0.71, fp.time * 0.06 + seed_f * 1.7);
+
+    // 1) Localized traveling plume cells along the ridge (~36m & ~58m spacing) drifting slowly with wind!
+    float s_drift0 = crest_s - fp.time * speed * 0.24;
+    float s_drift1 = crest_s + fp.time * speed * 0.11;
+    float along = dot(p.xy, wdir) - fp.time * speed * 1.15;
+    float3 uvw0 = float3(along / (gust_sz * 2.2), s_drift0 / (gust_sz * 1.55), fp.time * 0.055 + seed_f);
+    float3 uvw1 = float3(along / (gust_sz * 1.2) + 0.41, s_drift1 / (gust_sz * 2.4) + 0.19, fp.time * 0.085 + seed_f * 1.7);
     float n0 = cloud_shape_tex.SampleLevel(cloud_wrap_sampler, uvw0, 0.0).r;
-    float n1 = cloud_detail_tex.SampleLevel(cloud_wrap_sampler, uvw1, 0.0).r;
-    // Strong contrast between gust surges (~1.0) and quiet lulls (~0.06) so sand comes in real waves!
-    float raw = smoothstep(0.24, 0.78, n0 * 0.65 + n1 * 0.35);
-    return lerp(0.55, raw, max(gust_str, 0.45));
+    float n1 = cloud_shape_tex.SampleLevel(cloud_wrap_sampler, uvw1, 0.0).g;
+    float cell = n0 * 0.62 + n1 * 0.38;
+
+    // 2) Broad breathing surge/lull wave across the whole ridge so there are real quiet pauses!
+    float lull_wave = 0.5 + 0.5 * sin(fp.time * 1.75 + crest_s * 0.032 + seed_f * 19.0);
+    float combined = cell * (0.68 + 0.42 * lull_wave);
+
+    // Sharp sparsity threshold: < 0.54 is strictly 0.0 (bare calm dark slope), leaving 2-3 separate plumes!
+    float sparse = smoothstep(0.54, 0.84, combined);
+    return lerp(smoothstep(0.40, 0.80, cell), sparse, max(gust_str, 0.70));
 }
 
 // Smooth potential-flow lateral bend around standing figures / solid obstacles for ground sand snakes.
@@ -147,7 +157,7 @@ VSOut vs_ribbon(uint vid : SV_VertexID, uint iid : SV_InstanceID)
 
     uint seed = v.extra_meta.x & 0x00ffffffu;
     float seed_f = float(seed & 255u) * 0.0137;
-    float gust = ribbon_gust(base_p, wdir, wperp, seed_f);
+    float gust = ribbon_gust(base_p, crest_s, wdir, wperp, seed_f);
 
     float rise_k = v.motion_params.y;
     float curl_k = v.motion_params.z;
@@ -156,47 +166,61 @@ VSOut vs_ribbon(uint vid : SV_VertexID, uint iid : SV_InstanceID)
     float3 world_pos;
     float3 sheet_n;
     float dist_down;
+    float out_kind = float(kind);
 
     if (kind == 0u)
     {
-        // --- 1. KNIFE-EDGE CREST SAND PLUME SHEETS ---
-        // 4 layered sheets skimming off the razor crest lip (starting 0.18m upwind on the sunlit skin),
-        // fanning vertically as they lift into the sunrise light and curl downward over the 33-deg slip face!
-        float len = base_len * (0.38 + 0.95 * gust);
+        // --- 1. LIFTED AIRBORNE CREST SAND PLUME SHEETS + SOFT GROUND SHADOW LAYER ---
+        // Active plumes stretch downwind in proportion to gust strength; calm stretches collapse cleanly.
+        float len = base_len * (0.30 + 0.95 * gust);
         dist_down = u * len;
 
-        // Asymmetric fan: bottom layer hugs & cascades down the steep 33-deg slip face;
-        // upper layers lift 1.5-3m cleanly above the knife-edge silhouette into the blue sky before curling down!
-        float layer_01 = (layer_cnt > 1u) ? (float(seg.meta.y) / float(layer_cnt - 1u)) : 0.5;
-        float lift_mul = lerp(0.22, 1.75, layer_01);
-        float drop_mul = lerp(1.50, 0.38, layer_01);
-        float layer_z = (layer_01 - 0.22) * (0.04 + 1.35 * pow(u, 0.88));
-        float lat_spread = layer_signed * 0.20 * u;
+        if (seg.meta.y == 0u && layer_cnt >= 3u)
+        {
+            // Layer 0: soft moving shadow cast by the lifted plume onto the shaded 33-deg slip face below!
+            out_kind = 2.0;
+            float shadow_drop = -0.645 * dist_down + 0.14;
+            world_pos = base_p
+                + float3(wdir.x, wdir.y, 0.0) * (dist_down + 0.35)
+                + float3(0.0, 0.0, shadow_drop);
+            sheet_n = normalize(float3(wdir.x * 0.55, wdir.y * 0.55, 0.84));
+        }
+        else
+        {
+            // Layers 1..N-1: LIFTED airborne veil leaving the crest almost level along the wind,
+            // rising gently into the light, then gently falling and thinning out — dark slope visible underneath!
+            float air_idx = (layer_cnt >= 3u) ? float(seg.meta.y - 1u) / max(float(layer_cnt - 2u), 1.0) : 0.5;
+            float air_signed = air_idx * 2.0 - 1.0;
 
-        // Parabolic lift right off the knife-edge lip, rolling smoothly over into a curling lee drop!
-        float arch_z = rise_k * lift_mul * dist_down * (1.0 - 0.42 * u)
-                     - curl_k * drop_mul * 0.30 * dist_down * u * u
-                     + layer_z;
-        // Subtle travelling wind-flutter ripples moving downwind along each veil!
-        float flutter = sin(u * 5.2 - fp.time * speed * 0.92 + crest_s * 0.16 + layer_t * 3.7)
-                      * (0.16 * u * sqrt(u) * max(curl_k, 0.2));
-        float cross_curl = cos(u * 3.6 - fp.time * speed * 0.68 + crest_s * 0.12 + layer_t * 2.9)
-                         * (0.24 * u * u * max(curl_k, 0.2));
+            float lift_mul = lerp(0.65, 1.45, air_idx);
+            float layer_z = air_signed * (0.04 + 0.48 * sqrt(u));
+            float lat_spread = air_signed * 0.28 * u;
 
-        // Start 0.06m slightly upwind & 0.05m above lip so sunlit sand launches seamlessly right off the ridge edge!
-        float upwind_skim = -0.06 * (1.0 - u);
-        world_pos = base_p
-            + float3(wdir.x, wdir.y, 0.0) * (dist_down + upwind_skim)
-            + float3(wperp.x, wperp.y, 0.0) * (lat_spread + cross_curl)
-            + float3(0.0, 0.0, arch_z + flutter + 0.05);
+            // Level launch off the sunlit crest lip, gentle rise, soft late settling (stays well ABOVE the -0.65 slip face!)
+            float arch_z = rise_k * lift_mul * dist_down * (1.0 - 0.52 * u)
+                         - curl_k * 0.14 * dist_down * u * u
+                         + layer_z;
+            // Gentle slow billowing wave along the airborne veil
+            float billow_z = sin(u * 3.2 - fp.time * speed * 0.55 + crest_s * 0.09 + layer_t * 3.1)
+                           * (0.14 * u * sqrt(u) * max(curl_k, 0.2));
+            float cross_drift = cos(u * 2.6 - fp.time * speed * 0.42 + crest_s * 0.08 + layer_t * 2.4)
+                              * (0.20 * u * u * max(curl_k, 0.2));
 
-        float dummy_clear;
-        world_pos += ribbon_obstacle_bend(world_pos, wdir, wperp, dummy_clear);
+            // Start 0.42m upwind on the sunlit ridge skin at +0.09m so there is ZERO dark hairline at launch!
+            float upwind_skim = -0.42 * (1.0 - u);
+            world_pos = base_p
+                + float3(wdir.x, wdir.y, 0.0) * (dist_down + upwind_skim)
+                + float3(wperp.x, wperp.y, 0.0) * (lat_spread + cross_drift)
+                + float3(0.0, 0.0, arch_z + billow_z + 0.09);
 
-        float3 tangent_v = normalize(seg.p1_s1.xyz - seg.p0_s0.xyz + float3(0.0, 1e-4, 0.0));
-        float dz_du = rise_k * lift_mul * (1.0 - 1.1 * u) - curl_k * drop_mul * 0.72 * u;
-        float3 tangent_u = normalize(float3(wdir.x, wdir.y, dz_du));
-        sheet_n = normalize(cross(tangent_v, tangent_u));
+            float dummy_clear;
+            world_pos += ribbon_obstacle_bend(world_pos, wdir, wperp, dummy_clear);
+
+            float3 tangent_v = normalize(seg.p1_s1.xyz - seg.p0_s0.xyz + float3(0.0, 1e-4, 0.0));
+            float dz_du = rise_k * lift_mul * (1.0 - 1.04 * u) - curl_k * 0.28 * u;
+            float3 tangent_u = normalize(float3(wdir.x, wdir.y, dz_du));
+            sheet_n = normalize(cross(tangent_v, tangent_u));
+        }
     }
     else
     {
@@ -235,7 +259,7 @@ VSOut vs_ribbon(uint vid : SV_VertexID, uint iid : SV_InstanceID)
     o.world_pos = world_pos;
     o.normal = sheet_n;
     o.uv_data = float4(u, crest_s, dist_down, gust);
-    o.extra = float4(layer_t, end_fade, base_len, float(kind));
+    o.extra = float4(layer_t, end_fade, base_len, out_kind);
     o.vol_idx = vol_idx;
     return o;
 }
@@ -247,17 +271,6 @@ float4 fs_ribbon(VSOut inp) : SV_Target0
     if (any(px >= frame.size)) discard;
     uint at = index_of(px);
 
-    // Exact pixel-level occlusion against the rasterized scene + soft depth fade against sand!
-    float scene_d = hits[at].distance;
-    float my_d = length(inp.world_pos - cam.eye);
-    if (scene_d >= 0.0 && my_d > scene_d + 0.02) discard;
-
-    AirVolumeGpu v = volumes[inp.vol_idx];
-    float softness = max(v.shape_params.w, 0.05);
-    float fade_m = max(softness * 1.8, 0.18);
-    float depth_fade = scene_d < 0.0 ? 1.0 : smoothstep(0.0, fade_m, scene_d - my_d);
-    if (depth_fade <= 1e-4) discard;
-
     float u = inp.uv_data.x;
     float crest_s = inp.uv_data.y;
     float dist_down = inp.uv_data.z;
@@ -265,6 +278,24 @@ float4 fs_ribbon(VSOut inp) : SV_Target0
     float layer_t = inp.extra.x;
     float end_fade = inp.extra.y;
     float kind = inp.extra.w;
+
+    // Sparse plumes: bare calm dark slope everywhere outside active gusts!
+    if (gust <= 0.004) discard;
+
+    // Exact pixel-level occlusion against the rasterized scene + soft depth fade against sand!
+    float scene_d = hits[at].distance;
+    float my_d = length(inp.world_pos - cam.eye);
+    if (scene_d >= 0.0 && my_d > scene_d + 0.04) discard;
+
+    // Ground shadow layer ONLY darkens the solid slope below, never the sky!
+    if (kind > 1.5 && scene_d < 0.0) discard;
+
+    AirVolumeGpu v = volumes[inp.vol_idx];
+    float softness = max(v.shape_params.w, 0.05);
+    // Keep launch root crisp across the sunlit ridge lip (no dark hairline gap), soft depth fade further out!
+    float fade_m = lerp(0.03, max(softness * 1.6, 0.22), smoothstep(0.0, 0.16, u));
+    float depth_fade = scene_d < 0.0 ? 1.0 : smoothstep(0.0, fade_m, scene_d - my_d);
+    if (depth_fade <= 1e-4) discard;
 
     float2 w2 = fp.wind_drift.xy;
     float wlen = length(w2);
@@ -281,50 +312,77 @@ float4 fs_ribbon(VSOut inp) : SV_Target0
     float curl_k = v.motion_params.z;
 
     float alpha = 0.0;
-    if (kind < 0.5)
+    float clump_boost = 0.0;
+
+    if (kind < 0.5 || kind > 1.5)
     {
-        // --- CREST PLUME: SILKY WIND-COMBED FILAMENTS THAT SURGE IN GUSTS & TEAR TO GOSSAMER ---
-        // Two independent scrolling octaves at slightly different speeds shear organically with zero contour rings!
-        float scroll_a = dist_down - fp.time * speed * (0.95 + 0.22 * layer_t);
-        float scroll_b = dist_down - fp.time * speed * (1.32 + 0.18 * layer_t);
+        // --- SOFT BROAD SAND-MIST VEIL (80% broad billowing body + 20% soft fading internal streaks) ---
+        float scroll_a = dist_down - fp.time * speed * (0.85 + 0.18 * layer_t);
+        float scroll_b = dist_down - fp.time * speed * (1.15 + 0.14 * layer_t);
 
-        // Gentle smooth cross-wind drift (small amplitude so filaments curve gracefully without marble rings!).
-        float3 warp_p = float3(scroll_a / (scale * 4.5), crest_s / (scale * 3.2), layer_t * 1.3 + fp.time * 0.04) + seed_off;
+        // Gentle smooth low-frequency drift
+        float3 warp_p = float3(scroll_a / (scale * 5.2), crest_s / (scale * 4.0), layer_t * 1.2 + fp.time * 0.035) + seed_off;
         float gentle_bend = (cloud_shape_tex.SampleLevel(cloud_wrap_sampler, warp_p, 0.0).r - 0.5)
-                          * (0.65 * u * max(curl_k, 0.2));
+                          * (0.55 * u * max(curl_k, 0.2));
 
-        // 1) Macro wind tongues (10:1 elongated along wind -> distinct separated sand banners peeling off the crest!)
-        float3 uv_macro = float3(
-            scroll_a / (scale * 4.2),
-            (crest_s + gentle_bend * scale) / (scale * 1.15),
-            layer_t * 1.9 + fp.time * 0.03
+        // 1) Broad soft low-frequency mist body (80% of visual energy — NO hair/fur texture!)
+        float3 uv_body = float3(
+            scroll_a / (scale * 4.8),
+            (crest_s + gentle_bend * scale) / (scale * 2.5),
+            layer_t * 1.5 + fp.time * 0.025 + u * 0.20
         ) + seed_off;
-        float m0 = cloud_shape_tex.SampleLevel(cloud_wrap_sampler, uv_macro, 0.0).r;
-        float m1 = cloud_shape_tex.SampleLevel(cloud_wrap_sampler, uv_macro * float3(1.7, 1.9, 1.3) + float3(0.31, 0.67, 0.19), 0.0).g;
-        float macro_tongue = saturate(m0 * 0.68 + m1 * 0.32);
+        float b0 = cloud_shape_tex.SampleLevel(cloud_wrap_sampler, uv_body, 0.0).r;
+        float b1 = cloud_shape_tex.SampleLevel(cloud_wrap_sampler, uv_body * float3(0.55, 0.65, 0.8) + float3(0.27, 0.61, 0.13), 0.0).r;
+        // Soften further downwind (u -> 1 blends toward broader smoother octave!)
+        float broad_body = lerp(b0 * 0.65 + b1 * 0.35, b1, smoothstep(0.20, 0.85, u) * 0.65);
 
-        // 2) Fine combed silky wind-streaks (16:1 elongated along wind) + micro-spray whisper!
-        float3 uv_fine = float3(
-            scroll_b / (scale * 2.3),
-            (crest_s + gentle_bend * scale * 0.7) / (scale * 0.22),
-            layer_t * 3.1 + u * 0.35
-        ) + seed_off * 1.7;
-        float f0 = cloud_detail_tex.SampleLevel(cloud_wrap_sampler, uv_fine, 0.0).r;
-        float f1 = cloud_detail_tex.SampleLevel(cloud_wrap_sampler, uv_fine * float3(1.8, 3.2, 1.5) + float3(0.41, 0.17, 0.83), 0.0).g;
-        float fine_silk = saturate(f0 * 0.58 + f1 * 0.42);
+        // 2) Subtle internal wind streaks (ONLY ~20% modulation, softening out completely as u -> 1!)
+        float3 uv_streak = float3(
+            scroll_b / (scale * 3.4),
+            (crest_s + gentle_bend * scale * 0.7) / (scale * 0.88),
+            layer_t * 2.3 + u * 0.25
+        ) + seed_off * 1.6;
+        float st0 = cloud_shape_tex.SampleLevel(cloud_wrap_sampler, uv_streak, 0.0).g;
+        float streak_weight = 0.26 * detail_amt * (1.0 - smoothstep(0.10, 0.78, u));
+        float veil_field = broad_body * (1.0 - streak_weight + streak_weight * (0.45 + 1.15 * st0));
 
-        // Soft feathered tearing (wide transition = ZERO zebra contour lines, pure airy silk!):
-        // Near crest: bright sunlit veil; mid-plume: streaming banners; tip: frays into fine wind-ripped threads!
-        float banner = smoothstep(lerp(0.16, 0.56, pow(u, 0.82)) * (1.20 - 0.50 * coverage), 0.95, macro_tongue);
-        float threads = lerp(0.50, pow(fine_silk, 1.22) * 1.62, detail_amt * (0.55 + 0.45 * u));
-        float wispy = saturate(banner * threads);
+        // 3) Torn ragged downwind ends (NO flat geometric cut line across the slope!)
+        float3 uv_tear = float3(scroll_a / (scale * 6.0) + 0.19, crest_s / (scale * 1.65) + 0.43, layer_t * 2.1 + fp.time * 0.04) + seed_off;
+        float tear_n = cloud_shape_tex.SampleLevel(cloud_wrap_sampler, uv_tear, 0.0).r;
+        float torn_end = lerp(0.28, 0.86, tear_n);
+        float tip_out = 1.0 - smoothstep(torn_end * 0.36, torn_end, u);
+        float root_in = smoothstep(0.0, 0.025, u);
 
-        // Crisp launch right off the knife-edge lip and gradual gossamer fade downwind
-        float root_in = smoothstep(0.0, 0.035, u);
-        float tip_out = pow(1.0 - smoothstep(0.18, 1.0, u), 1.30);
-        // Strong gust modulation: dramatic golden banners in surges, delicate whispers in lulls!
-        float gust_amp = 0.08 + 1.28 * pow(gust, 1.12);
-        alpha = wispy * root_in * tip_out * gust_amp * end_fade;
+        // Soft cloud-like mist envelope that dissolves organically towards the torn end
+        float body_lo = lerp(0.24, 0.56, smoothstep(0.0, torn_end, u)) * (1.18 - 0.42 * coverage);
+        float mist = smoothstep(body_lo, min(body_lo + 0.46, 0.98), veil_field);
+
+        alpha = mist * root_in * tip_out * pow(gust, 0.95) * end_fade;
+
+        // 4) Ground shadow layer (kind == 2): soft Beer-Lambert darkening on the shaded slope beneath the lifted plume!
+        if (kind > 1.5)
+        {
+            float shadow_a = saturate(alpha * 0.34 * depth_fade * smoothstep(0.04, 0.18, u));
+            if (shadow_a <= 1e-4) discard;
+            return float4(0.0, 0.0, 0.0, shadow_a);
+        }
+
+        // 5) A few sparse sunlit sand clumps / short flying grain streaks near crest, ONLY against dark slope!
+        if (scene_d >= 0.0 && u > 0.02 && u < 0.38 && gust > 0.35)
+        {
+            float scroll_g = dist_down - fp.time * speed * (1.35 + 0.18 * layer_t);
+            // Very sparse short dashes (~0.6m long x 0.09m wide) so only a handful of clumps dart off the lip!
+            float3 uv_clump = float3(
+                scroll_g / 3.4,
+                (crest_s + gentle_bend * 1.4) / 0.55,
+                layer_t * 6.3 + fp.time * 0.10
+            ) + seed_off * 2.3;
+            float c0 = cloud_detail_tex.SampleLevel(cloud_wrap_sampler, uv_clump, 0.0).r;
+            float c1 = cloud_shape_tex.SampleLevel(cloud_wrap_sampler, uv_clump * float3(1.9, 2.5, 1.4) + float3(0.47, 0.19, 0.63), 0.0).g;
+            float clump = smoothstep(0.925, 0.975, c0 * c1 * 1.52);
+            float near_crest = smoothstep(0.02, 0.07, u) * (1.0 - smoothstep(0.18, 0.38, u));
+            clump_boost = clump * near_crest * gust * end_fade;
+        }
     }
     else
     {
@@ -342,38 +400,42 @@ float4 fs_ribbon(VSOut inp) : SV_Target0
         float ribbon = smoothstep(0.25 * (1.2 - 0.5 * coverage), 0.92, strand);
         float obs_clear;
         ribbon_obstacle_bend(inp.world_pos, wdir, wperp, obs_clear);
-        alpha = ribbon * cross_edge * (0.12 + 1.25 * pow(gust, 1.1)) * end_fade * obs_clear;
+        alpha = ribbon * cross_edge * pow(gust, 0.95) * end_fade * obs_clear;
     }
 
-    // Translucent per-layer opacity so 4 overlapping sheets build luminous airy depth while dark slip face shows through!
-    float base_op = saturate(v.albedo_dense.w * 0.24);
-    alpha = saturate(alpha * base_op * depth_fade);
+    // Luminous broad translucent mist veil (80%+ of visual read) + subtle sparse clumps near crest!
+    float base_op = saturate(v.albedo_dense.w * 0.40);
+    alpha = saturate((alpha * base_op + clump_boost * 0.32) * depth_fade);
     if (alpha <= 1e-4) discard;
 
-    // --- SUNLIT FORWARD SCATTERING + REAL HARDWARE SHADOW VISIBILITY ---
+    // --- WARM SUNLIT GOLDEN SAND FORWARD SCATTERING (ZERO PINK AGAINST BLUE SKY!) ---
     LookStage st = stage[0];
     float3 view_dir = normalize(inp.world_pos - cam.eye);
     float3 sun_dir = way_of(st.key);
-    float3 sun_col = st.key.strength > 0.0 ? st.key.colour * st.key.strength : float3(0.0);
+    float3 raw_sun = st.key.strength > 0.0 ? st.key.colour * st.key.strength : float3(0.0);
+    // Keep airborne quartz sand in warm golden-sand tones (prevent deep orange+blue sky -> salmon pink!).
+    float sun_luma = max(raw_sun.r, max(raw_sun.g, raw_sun.b));
+    float3 sun_col = lerp(raw_sun, float3(1.0, 0.72, 0.36) * sun_luma, 0.45);
     float cos_sun = dot(view_dir, sun_dir);
 
-    // Hardware RayQuery shadow: crest top blazes in direct sunrise; tail curling into 33-deg slip face cools into shadow!
+    // Hardware RayQuery shadow: lift origin slightly at launch (u < 0.2) so ridge vertex never draws a dark seam!
     float sun_vis = 1.0;
     if (st.key.strength > 0.0 && v.vertical_params.w > 0.05)
-        sun_vis = traceShadow(inp.world_pos + float3(0.0, 0.0, 0.05), sun_dir, FARTHEST);
+    {
+        float z_bias = lerp(0.32, 0.06, smoothstep(0.0, 0.22, u));
+        sun_vis = traceShadow(inp.world_pos + float3(0.0, 0.0, z_bias), sun_dir, FARTHEST);
+    }
 
-    // Physically balanced quartz scatter + bright forward-scatter glow (luminous golden-amber, never clipped white!).
     float fwd_g = clamp(v.scatter_params.y, 0.0, 0.88);
     float back_g = clamp(v.scatter_params.z, -0.6, 0.0);
-    float phase = 0.30 + 0.82 * PI * (0.55 * air_dual_hg(cos_sun, fwd_g, back_g, 0.75) + 0.45 * air_hg(cos_sun, 0.35));
-    // Luminous golden sunrise rim right where airborne sand launches off the knife-edge lip!
-    float rim_glow = 1.0 + 0.75 * exp(-u * 4.5) * v.scatter_params.w;
+    float phase = 0.28 + 0.78 * PI * (0.55 * air_dual_hg(cos_sun, fwd_g, back_g, 0.75) + 0.45 * air_hg(cos_sun, 0.35));
+    // Brightest right at the sunlit crest lip where low sunlight punches through the lifting sand, fading downwind!
+    float crest_glow = 1.0 + 0.90 * exp(-u * 4.2) * v.scatter_params.w + 0.65 * clump_boost;
 
-    float3 sky_env = sky_light(st.sky, float3(0.0, 0.0, 1.0)) * 0.24
-                   + sky_light(st.sky, normalize(float3(view_dir.xy, 0.15))) * 0.18;
-    // Warm reflected sand bounce from the sunlit dune face below (keeps shadow tail warm dusky terracotta, never grey).
-    float3 sand_bounce = v.albedo_dense.rgb * (st.key.colour * (st.key.strength * 0.055));
-    float3 lit = sun_col * (sun_vis * phase * rim_glow) + (sky_env + sand_bounce) * v.motion_params.w;
+    float3 sky_env = sky_light(st.sky, float3(0.0, 0.0, 1.0)) * 0.20
+                   + sky_light(st.sky, normalize(float3(view_dir.xy, 0.15))) * 0.14;
+    float3 sand_bounce = v.albedo_dense.rgb * (sun_col * 0.05);
+    float3 lit = sun_col * (sun_vis * phase * crest_glow) + (sky_env + sand_bounce) * v.motion_params.w;
 
     float3 albedo = saturate(v.albedo_dense.rgb) * (1.0 - saturate(v.scatter_params.x));
     float3 scatter_rgb = albedo * lit;
