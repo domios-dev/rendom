@@ -348,6 +348,7 @@ fn parts<'a>(
         if wakes.is_empty() { json(wind) } else { json(&(wind, wakes)) }
     });
     let lines = crate::simple::rope::inputs(scene).map(|lines| json(&(lines, strikes)));
+    let sheets = crate::simple::cloth::free_inputs(scene).map(|sheets| json(&(sheets, strikes)));
     Ok(Parts {
         common: Digest::of_parts([
             (
@@ -363,7 +364,8 @@ fn parts<'a>(
             ),
         ].into_iter().chain(wind.as_deref().map(|wind| ("point and fog wind", wind)))
             .chain(ground.as_deref().map(|ground| ("fog ground", ground)))
-            .chain(lines.as_deref().map(|lines| ("line history", lines)))),
+            .chain(lines.as_deref().map(|lines| ("line history", lines)))
+            .chain(sheets.as_deref().map(|sheets| ("free sheet history", sheets)))),
         all: Digest::of(&json(&(
             looks,
             tables

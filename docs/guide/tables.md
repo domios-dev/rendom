@@ -38,7 +38,7 @@ A hanging line makes its own copy rows. Put this in the object's `build`:
  "cloth_setup":{"touch":["nearby_box"],"preroll":2}}
 ```
 
-Use one centred mesh link along local +Z. For `"kind":"chain"`, model its link at the chosen pitch. Adjacent links turn a quarter turn. Body models have zero at the mount. Set body `mass` in kg and `drag_area` in m². Omit `to` for a free end and `bodies` for a bare line. An anchor can also be `{"object":"moving_post","at":[0,0,0.5]}`, with the offset in local metres. Use 1–24 links, length and thickness in metres, and weight in kg/m. Lines use the scene wind and cloth cache, and contact the floor and rigid `touch` objects.
+Use one centred mesh link along local +Z. For `"kind":"chain"`, model its link at the chosen pitch. Adjacent links turn a quarter turn. Body models have zero at the mount. Set body `mass` in kg and `drag_area` in m². Omit `to` for a free end and `bodies` for a bare line. An anchor can also be `{"object":"moving_post","at":[0,0,0.5]}`, with the offset in local metres. Use 1–24 links, length and thickness in metres, and weight in kg/m. Lines use the scene wind and cloth cache, and contact the floor and rigid `touch` objects. For a free mesh sheet use `build.cloth_setup` with `"kind":"sheet"` and `"free":{"pins":[{"edge":[[-1,0,1],[1,0,1]],"line":{"object":"wash_line","span":[0.2,0.5]}}]}`. Edge coordinates are in mesh axes. A pin can have a named `release`.
 
 ## Picture
 

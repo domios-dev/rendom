@@ -457,6 +457,7 @@ fn check_internal(
         .iter()
         // A simulated line is placed by its pins and history, rather than its authored box.
         .filter(|o| !matches!(o.build, Build::Copies { hang: Some(_), .. }))
+        .filter(|o| !matches!(&o.build, Build::Mesh { cloth_setup: Some(setup), .. } if setup.free.is_some()))
         .filter(|o| o.body().iter().all(|&v| v.is_finite() && v > 0.0))
         .map(|o| {
             let wb = object_world_box(o);

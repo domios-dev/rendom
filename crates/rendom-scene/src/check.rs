@@ -640,6 +640,14 @@ pub(crate) fn check_located(
                     &format!("{obj_path}/build/cloth"), &obj_path));
             }
             if let Some(setup) = cloth_setup {
+                if let Some(free) = &setup.free
+                    && (hang.is_some() || !ik.is_empty() || retarget.is_some() || !ticks.is_empty()
+                        || free.pins.iter().any(|pin| !pin.valid(scene, &object.name)))
+                {
+                    errors.push(locate(refused("cloth.pins", "invalid free sheet or pin target".into(),
+                        "use a rigid mesh, a point or edge per pin, and a solid anchor or two-ended line"),
+                        &format!("{obj_path}/build/cloth_setup/free"), &obj_path));
+                }
                 let mut seen = BTreeSet::new();
                 for (i, name) in setup.touch.iter().enumerate() {
                     if name == &object.name || !seen.insert(name)
@@ -981,7 +989,7 @@ pub(crate) fn check_located(
                     let setup_ok = crate::cloth::validate(&[], cloth_setup.as_ref()).is_ok()
                         && cloth_setup.as_ref().is_none_or(|setup| {
                             let mut seen = BTreeSet::new();
-                            setup.capsules.is_none() && setup.touch.iter().all(|name| {
+                            setup.capsules.is_none() && setup.free.is_none() && setup.touch.iter().all(|name| {
                                 seen.insert(name) && scene.object(name.as_str()).is_some_and(|target| {
                                     matches!(&target.build, Build::Solid { .. })
                                         || matches!(&target.build, Build::Mesh { ticks, .. } if ticks.is_empty())
@@ -1176,6 +1184,14 @@ pub(crate) fn check_located(
 
 pub(crate) fn check_time(scene: &Scene, time: &FilmTime) -> Vec<Error> {
     let mut errors = Vec::new();
+    for object in &scene.objects {
+        if let Build::Mesh { cloth_setup: Some(setup), .. } = &object.build
+            && let Some(free) = &setup.free
+        {
+            errors.extend(free.pins.iter().filter_map(|pin| pin.release.as_ref())
+                .filter_map(|release| release.resolve(&time.strikes).err()));
+        }
+    }
     let mut shot_spans: Vec<(Tick, Tick, &str)> = Vec::new();
     for shot in &scene.shots {
         let from = shot.from.resolve(&time.strikes);
