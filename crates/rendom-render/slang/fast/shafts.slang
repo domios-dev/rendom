@@ -121,6 +121,8 @@ ShaftColumn integrate_shaft(LookStage st, Ray ray, float limit, uint owner, bool
     float previous = start;
     float even_before = fog_even(f, ray.from.z, ray.way.z, start);
     float taken = even_before;
+    bool deepen = f.shafts > 1.0;
+    float nominal_before = deepen ? fog_choice(f, ray.from.z, ray.way.z, start) : 0.0;
     float blocked = 0.0, available = 0.0;
     uint per_prefix = steps / 4u;
     uint prefix = 0u;
@@ -142,20 +144,33 @@ ShaftColumn integrate_shaft(LookStage st, Ray ray, float limit, uint owner, bool
         float body = saturate(1.0 - f.haze * width / max(depth, 1e-9));
         float pool = pool_of(st.key, p);
         float light = weight * body * pool;
-        if (light > 1e-6)
+        float nominal = 0.0;
+        float shadow = light;
+        if (deepen)
+        {
+            // Final chooses its shadow points from the mean layer, then
+            // scales the result by the opacity actually seen along the ray.
+            nominal = fog_choice(f, ray.from.z, ray.way.z, t);
+            float banks = p.z > f.band_low && p.z < f.band_high ? BANDS_MEAN * f.bands : 0.0;
+            float thick = fog_layer(f, p.z) + banks;
+            shadow = (exp(-nominal_before) - exp(-nominal)) * pool * thick / max(thick + f.haze, 1e-9);
+        }
+        if (light > 1e-6) available += light;
+        if (shadow > 1e-6)
         {
             float r = radius * sqrt(frac(phase.y + float(i) * 0.754877666));
             float angle = TURN * frac(phase.x + phase.y + float(i) * 0.569840296);
             float3 way = normalize(sun + r * (a * cos(angle) + b * sin(angle)));
-            available += light;
-            if (traceShadow(p, way, FARTHEST) < 0.5) blocked += light;
-        }
-        if (i + 1u == next)
-        {
-            column.blocked[prefix++] = blocked / max(available, 1e-8);
-            next += per_prefix;
+            if (traceShadow(p, way, FARTHEST) < 0.5) blocked += shadow;
         }
         taken += depth;
+        if (i + 1u == next)
+        {
+            float opacity = deepen ? (1.0 - exp(-taken)) / max(1.0 - exp(-nominal), 1e-8) : 1.0;
+            column.blocked[prefix++] = saturate(opacity * blocked / max(available, 1e-8));
+            next += per_prefix;
+        }
+        nominal_before = nominal;
         even_before = even;
         previous = t;
     }

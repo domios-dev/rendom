@@ -11,7 +11,7 @@ struct BounceGuide
 
 struct BounceSample
 {
-    float4 sky;
+    float3 sky;
     float4 bounce;
     BounceGuide guide;
 };

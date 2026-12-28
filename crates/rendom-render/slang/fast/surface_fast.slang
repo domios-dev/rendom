@@ -296,5 +296,6 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID)
     snow_over(s, h, n.snow, pixel);
 #endif
     s.surface.normal = face_eye(s.surface.normal, view);
+    if (frame.unlit != 0u && (n.unlit != 0u || s.surface.roughness < A_MIRROR)) s.is_lamp |= RUNS;
     shown[at] = s;
 }

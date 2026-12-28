@@ -159,6 +159,12 @@ float mirrorShows(Far l, float roughness)
     return lerp(l.glint * l.glint * l.glint * l.glint, 1.0, smoothstep(0.25, 0.45, roughness));
 }
 
+// Final deepens only partially shadowed air when the authored strength exceeds one.
+float shaftStrength(float part, float strong)
+{
+    return strong > 1.0 && part > 1e-4 ? 1.0 - pow(1.0 - part, strong) : part * min(strong, 1.0);
+}
+
 float fromHere(float roughness) { return smoothstep(0.25, 0.45, roughness); }
 
 float3 drawnLight(Far l, Skin k, float3 view, float3 way, float3 col_in, inout float3 colour)
@@ -422,7 +428,7 @@ void applyFog(LookStage st, Ray ray, float hit_dist, uint object, uint2 pixel, i
             // Apply the visibility fraction to the full-resolution in-scatter.
             // Fully occluded cells then stay dark at either integration rate.
             float hidden = saturate(shaft_hidden(pixel, limit, shaft_owner(hit_dist, object, f.far)));
-            sum = max(sum - shone * hidden * min(f.shafts, 1.0), 0.0);
+            sum = max(sum - shone * shaftStrength(hidden, f.shafts), 0.0);
         }
         else
 #endif
@@ -447,7 +453,11 @@ void applyFog(LookStage st, Ray ray, float hit_dist, uint object, uint2 pixel, i
                         hidden_acc += min(sh.takes * (1.0 - exp(-taken)), shone * min(f.shafts, 1.0));
                 }
             }
-            sum = max(sum - hidden_acc / float(shaft_taps), 0.0);
+            float3 hidden = hidden_acc / float(shaft_taps);
+            float part = saturate(brightness(hidden) / max(brightness(shone), 1e-9));
+            if (f.shafts > 1.0 && part > 1e-4)
+                hidden *= shaftStrength(part, f.shafts) / part;
+            sum = max(sum - hidden, 0.0);
         }
     }
 
@@ -472,13 +482,13 @@ void applyFog(LookStage st, Ray ray, float hit_dist, uint object, uint2 pixel, i
     colour = sum + left * colour;
 }
 
-void indirectAt(uint2 pixel, Hit h, float bounce_share, out float4 sky, out float4 bounce, out float coverage)
+void indirectAt(uint2 pixel, Hit h, float bounce_share, out float3 sky, out float4 bounce, out float coverage)
 {
     uint2 size = bounceSize();
     float2 at = (float2(pixel) + 0.5) * 0.25 - 0.5;
     int2 base = int2(floor(at));
     float2 share = frac(at);
-    sky = float4(0.0);
+    sky = float3(0.0);
     bounce = float4(0.0);
     float weights = 0.0;
     uint packed = pack_normal(h.normal);
@@ -583,7 +593,8 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
             lit = traceShadow(off_surface(h, 0.0, way), way, FARTHEST);
         }
-        float3 col = far_light(l, h.place);
+        float3 source = far_light(l, h.place);
+        float3 col = source;
 #if SURFACE_BOUNCE
         if (i == 0u) key_facing = lit * saturate(dot(k.normal, way));
 #endif
@@ -591,12 +602,33 @@ void main(uint3 id : SV_DispatchThreadID)
         float3 line = drawnLight(l, k, view, way, col, col);
         float3 all = leavesLight(h, s, k, view, lit, way, i, col);
 #if !FILM_LIGHT
-        float shows = mirrorShows(l, k.roughness);
-        if (shows < 1.0 && lit > 0.0)
+        float glint_roughness = (s.is_lamp & RUNS) != 0u ? min(k.roughness, 0.24) : k.roughness;
+        float shows = mirrorShows(l, glint_roughness);
+        // Final samples the authored light disc. Keep the centre estimate
+        // for narrow lights and integrate specular when the disc spans the lobe.
+        float disc = i == 0u && shows > 0.0
+            ? smoothstep(0.25, 1.0, radians(l.size) / max(k.roughness * k.roughness, 1e-4))
+            : 0.0;
+        if (lit > 0.0 && (shows < 1.0 || disc > 0.0))
         {
             Skin only = k;
             only.colour = float3(0.0);
-            all = max(all - surface_light(only, way, view) * col * (1.0 - shows), 0.0);
+            float3 centre = surface_light(only, way, view) * col;
+            all = max(all - centre * (1.0 - shows), 0.0);
+            if (disc > 0.0)
+            {
+                float3 spread = 0.0;
+                [unroll]
+                for (uint j = 0u; j < 8u; j++)
+                {
+                    float angle = frac(float(j / 2u) * 0.381966 + 0.5 * float(j & 1u));
+                    float3 tap = far_way(l, float2((float(j / 2u) + 0.5) * 0.25, angle));
+                    float3 tap_colour = source;
+                    drawnLight(l, k, view, tap, source, tap_colour);
+                    spread += surface_light(only, tap, view) * tap_colour;
+                }
+                all = max(all + shows * disc * (spread * 0.125 - centre), 0.0);
+            }
         }
 #endif
 #if MESHES && !FILM_LIGHT
@@ -709,10 +741,10 @@ void main(uint3 id : SV_DispatchThreadID)
             bounce_share = (1.0 - smoothstep(0.02, 0.12, key_facing))
                 * (1.0 - smoothstep(0.08, 0.20, brightest));
 #endif
-        float4 sky, bounce;
+        float3 environment;
+        float4 bounce;
         float coverage;
-        indirectAt(pixel, h, bounce_share, sky, bounce, coverage);
-        float3 environment = sky.rgb + sky.w * (far_light(st.key, h.place) * 0.04);
+        indirectAt(pixel, h, bounce_share, environment, bounce, coverage);
         if (coverage < 1.0 && bounce.w < 1.0)
         {
             // Thin surfaces can miss the quarter grid. Use the normal to
