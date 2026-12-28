@@ -140,6 +140,8 @@ void ask(uint3 id)
     }
     if (h.distance < 0.0 || ends_baked(h, paths[at].soft)) return;
 
+    bool rim_probe = frame.bounce == 0 && stage[0].rim.screen_width > 0.0
+        && stage[0].rim.strength > 0.0 && stage[0].rim.screen_light > 0.0;
     Far far_lights[2] = { stage[0].key, stage[0].rim };
     uint far_places[2] = { frame.place_key, frame.place_rim }, far_pairs[2] = { PAIR_KEY, PAIR_RIM };
     for (uint i = 0; i < 2; i++)
@@ -147,8 +149,12 @@ void ask(uint3 id)
         if (far_places[i] == NONE) continue;
         float3 way = far_way(far_lights[i], even_here(pixel, far_pairs[i]));
         bool screen_only = i == 1 && far_lights[i].screen_width > 0.0 && far_lights[i].screen_marked >= 0.5;
-        bool facing = !screen_only && dot(h.normal, way) > 0.0 && pool_of(far_lights[i], h.place) > 0.0;
-        asked[first + far_places[i]] = { off_surface(h, ray.travelled, way), facing ? FARTHEST : 0.0, way, path };
+        bool facing = !screen_only && (dot(h.normal, way) > 0.0 || (rim_probe && i == 0 && dot(h.normal, way) > -0.85))
+            && pool_of(far_lights[i], h.place) > 0.0;
+        float3 origin = (rim_probe && i == 0 && dot(h.normal, way) <= 0.0)
+            ? off_surface(h, ray.travelled, h.normal)
+            : off_surface(h, ray.travelled, way);
+        asked[first + far_places[i]] = { origin, facing ? FARTHEST : 0.0, way, path };
     }
     if (frame.place_spot != NONE)
     {
@@ -161,7 +167,8 @@ void ask(uint3 id)
             frame_of(axis, a, b);
             float2 d = s.size * on_disc(even_here(pixel, PAIR_SPOT));
             float3 from = off_surface(h, ray.travelled, h.normal), to = s.place + a * d.x + b * d.y - from;
-            bool facing = dot(h.normal, to) > 0.0 && any(spot_light(s, h.place) > 0.0);
+            bool facing = (dot(h.normal, to) > 0.0 || (rim_probe && dot(h.normal, normalize(to)) > -0.85))
+                && any(spot_light(s, h.place) > 0.0);
             asked[first + frame.place_spot] = { from, facing ? length(to) : 0.0, normalize(to), path };
         }
     }
@@ -179,7 +186,46 @@ void ask(uint3 id)
             if (i % part == 0) before[i / part] = sum;
             sum += guess(clusters[i], h.place, h.normal, refl, calm_pick);
         }
-        if (sum <= 0.0) return;
+        if (sum <= 0.0)
+        {
+            if (!rim_probe) return;
+            // For silhouette tops where active lamps sit below the normal, pick by inverse-square reach.
+            float gsum = 0.0;
+            uint best_l = NONE;
+            for (uint i = 0; i < frame.lamps; i++)
+            {
+                float3 to = briefs[i].place - h.place;
+                float d2 = dot(to, to);
+                float d = sqrt(max(d2, 1e-8));
+                if (dot(h.normal, to) / d <= -0.85) continue;
+                gsum += briefs[i].bright / (d2 + 0.25 * briefs[i].radius * briefs[i].radius);
+            }
+            if (gsum <= 0.0) return;
+            float pick_u = even_here(pixel, PAIR_CHOICE).x * gsum;
+            float acc = 0.0, pick_g = 0.0;
+            for (uint i = 0; i < frame.lamps; i++)
+            {
+                float3 to = briefs[i].place - h.place;
+                float d2 = dot(to, to);
+                float d = sqrt(max(d2, 1e-8));
+                if (dot(h.normal, to) / d <= -0.85) continue;
+                float g = briefs[i].bright / (d2 + 0.25 * briefs[i].radius * briefs[i].radius);
+                best_l = i;
+                pick_g = g;
+                acc += g;
+                if (acc > pick_u) break;
+            }
+            if (best_l == NONE) return;
+            Lamp l = lamps[best_l];
+            float3 from = off_surface(h, ray.travelled, h.normal);
+            float3 to = l.place - from;
+            float d = length(to);
+            if (d < 1e-3) return;
+            float share = (gsum / max(pick_g, 1e-12)) * (l.area / (PI * max(d * d, l.radius * l.radius)));
+            asked[first + frame.place_lamp] = { from, max(d - l.radius, 1e-3), to / d, path };
+            picks[at] = { best_l, share };
+            return;
+        }
         float wanted = even_here(pixel, PAIR_CHOICE).x * sum, own = 0.0;
         uint which = NONE, start = 0;
         for (uint g = 0; g * part < frame.clusters && before[g] <= wanted && before[g] < sum; g++) start = g;

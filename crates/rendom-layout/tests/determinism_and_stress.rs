@@ -319,6 +319,7 @@ fn build_200_object_scene() -> LayoutScene {
         groups,
         looks: BTreeMap::new(),
         tracks: BTreeMap::new(),
+        links: Vec::new(),
         shots: vec![LayoutShot {
             name: Name::new("wide").unwrap(),
             from: When::tick(Tick(0)),

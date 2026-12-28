@@ -20,11 +20,11 @@ rendom retarget joints motion.json --to actor.glb --out actor_motion.glb --perso
 
 - `motion.json`: `names`, zero-based `parents` (pelvis first, main child first), `times` (s), and `people[N].positions` in engine metres (Z up).
 - `--map FILE`: remaps names (`"bones":{"hip":"pelvis","dup":null}`), local `"markers"`, `"root"`, and `"pose":{"clip":"grip","time":0}` for unmapped bones.
-- `feet` & `--lock-feet`: `{"chain":["thigh_L","shin_L","foot_L"],"contact":"toe_L","contact_height":0.03}` pins support to `people[N].ground` (default `0`).
+- `feet`, `--lock-feet`, `--ground SCENE.json`: pins soles to scene treads (`--ground-object`, `--ground-align`), absorbs drops in knee/hip, and turns ground slides into lifted steps.
 - `limbs` & `scale`: `limbs` fits three-bone chains; `people[N].scale` matches stature while the scene supplies uniform instance scale.
 - `--fps N`, `--person N`, `--name NAME`: adds interpolated keys while keeping source instants; metrics report joint error, foot slide, ground miss, and jumps.
 
-Drive a separate motion root with `people[N].root` (`[x,y,z,yaw]` rows, yaw in radians about `+Z`) and `"root"` in `--map`. Jump frames flag source error changes faster than `2.4 m/s`. For rig-to-rig retargeting and live playback: `rendom guide meshes`. All flags: `rendom help retarget joints`.
+Drive a separate motion root with `people[N].root` (`[x,y,z,yaw]` rows, yaw in radians about `+Z`) and `"root"` in `--map`. Couple hands across two rigs with `rendom scene ik link NAME a=OBJ_A:hand_L b=OBJ_B:hand_R from=364f to=420f pull=0.75 --by anna` (`links` in `scene.json`; remove with `rendom scene ik unlink`). Jump frames flag source error changes faster than `2.4 m/s`. For rig-to-rig retargeting and live playback: `rendom guide meshes`. All flags: `rendom help retarget joints`.
 
 ## Picture
 
