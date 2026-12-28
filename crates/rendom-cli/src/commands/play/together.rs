@@ -370,6 +370,8 @@ pub(super) struct GizmoHold {
 enum HoldCmd {
     Acquire(String),
     Release(String),
+    #[cfg(test)]
+    Sync(mpsc::Sender<()>),
     Shutdown,
 }
 
@@ -401,6 +403,10 @@ impl GizmoHold {
                                 held = None;
                                 let _ = store.release(&target, &OPTS);
                             }
+                        }
+                        #[cfg(test)]
+                        HoldCmd::Sync(done) => {
+                            let _ = done.send(());
                         }
                         HoldCmd::Shutdown => {
                             if let Some(prev) = held.take() {
@@ -436,6 +442,14 @@ impl GizmoHold {
     pub fn end(&mut self) {
         if let Some(target) = self.active_target.take() {
             let _ = self.tx.send(HoldCmd::Release(target));
+        }
+    }
+
+    #[cfg(test)]
+    fn sync(&self) {
+        let (tx, rx) = mpsc::channel();
+        if self.tx.send(HoldCmd::Sync(tx)).is_ok() {
+            let _ = rx.recv();
         }
     }
 }
@@ -512,7 +526,6 @@ pub(super) fn summarize_changes(changes: &[FieldChange]) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::time::Duration;
 
     fn make_scene(dir: &Path) -> PathBuf {
         let path = dir.join("stage.scene.json");
@@ -600,13 +613,8 @@ mod tests {
 
         let mut hold = GizmoHold::new(path.clone());
         hold.begin("pillar");
-        // Wait briefly for background hold thread to acquire the lock file.
-        for _ in 0..40 {
-            if !store.locks().unwrap().is_empty() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+        hold.sync();
+        assert!(!store.locks().unwrap().is_empty());
         let err = store
             .by("anna")
             .later_wins()
@@ -615,12 +623,8 @@ mod tests {
         assert_eq!(err.code, "scene.held");
 
         hold.end();
-        for _ in 0..40 {
-            if store.locks().unwrap().is_empty() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+        hold.sync();
+        assert!(store.locks().unwrap().is_empty());
         store
             .by("anna")
             .later_wins()
