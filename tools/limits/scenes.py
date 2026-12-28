@@ -488,11 +488,7 @@ def build_part_a_scene(axis: str, value: Any, out_dir: str, frame: list[int] | N
         # Write a clean parametric film distance shader
         slang_path = os.path.join(out_dir, "field.slang")
         slang = f"""import film;
-float hash31(float3 p) {{
-    p = fract(p * 0.1031);
-    p += dot(p, p.yzx + 33.33);
-    return fract((p.x + p.y) * p.z);
-}}
+import names;
 float fbm(float3 p) {{
     float a = 0.0, amp = 0.12;
     for (int i = 0; i < {octaves}; i++) {{
@@ -502,7 +498,7 @@ float fbm(float3 p) {{
     }}
     return a;
 }}
-Field film_distance(float3 place, Moment moment) {{
+FieldPoint film_distance(float3 place, FilmMoment moment) {{
     float best = 1e6;
     uint best_id = 0;
     float3 best_p = place;
@@ -514,10 +510,9 @@ Field film_distance(float3 place, Moment moment) {{
         float3 c = float3(gx * 1.6, gy * 1.6, 0.7);
         float3 q = place - c;
         float d = length(q) - 0.55 + fbm(q * 3.5);
-        if (d < best) {{ best = d; best_p = q; best_id = 1; }}
+        if (d < best) {{ best = d; best_p = q; best_id = OBJECT_SDF_CLOUD; }}
     }}
-    Field f = {{ best, best_id, best_p }};
-    return f;
+    return {{ best * 0.75, best_id, best_p }};
 }}
 """
         with open(slang_path, "w", encoding="utf-8") as fh:
@@ -634,12 +629,13 @@ def build_part_b_scene(slug: str, out_dir: str, frame: list[int] | None = None) 
         sc["objects"].append({"name": "splash", "class": "free", "size_reason": "water splash spray", "size": [6.0, 1.5, 1.8], "at": [0, 1.6, 1.2], "hangs": "airborne spray", "into": ["wave_crest"], "look": "spray", "build": {"kind": "points", "table": tbl, "operators": []}})
 
     elif slug == "04_glass_refract_caustics":
-        # Attempt glass sphere + goblet using glTF BLEND + smooth shiny plain material (exposes lack of refraction/transmission/caustics)
+        # Attempt glass sphere + pane using glTF BLEND + low-roughness mesh (exposes lack of refraction/transmission/caustics;
+        # note: baseColorFactor alpha < 0.5 causes rendom-mesh cut.rs to discard all triangles with `mesh.file`!)
         png = assets.make_texture_png(256, 256, "alpha_glass_grid", seed=4)
         g_glb = "meshes/glass_pane.glb"
-        g_dig, _ = assets.write_grid_glb(os.path.join(out_dir, g_glb), 8, 8, width=1.1, height=1.2, depth=0.02, wavy=False, alpha_mode="BLEND", base_color=(0.82, 0.94, 1.0, 0.35), roughness=0.04, base_png=png)
+        g_dig, _ = assets.write_grid_glb(os.path.join(out_dir, g_glb), 8, 8, width=1.1, height=1.2, depth=0.02, wavy=False, alpha_mode="BLEND", base_color=(0.82, 0.94, 1.0, 1.0), roughness=0.04, base_png=png)
         s_glb = "meshes/glass_ball.glb"
-        s_dig, _ = assets.write_sphere_glb(os.path.join(out_dir, s_glb), 48, 36, radius=0.42, base_color=(0.85, 0.96, 1.0, 0.25), roughness=0.03)
+        s_dig, _ = assets.write_sphere_glb(os.path.join(out_dir, s_glb), 48, 36, radius=0.42, base_color=(0.85, 0.96, 1.0, 1.0), roughness=0.03)
         c_png = assets.make_texture_png(512, 512, "checker", seed=2)
         bg_glb = "meshes/checker.glb"
         bg_dig, _ = assets.write_grid_glb(os.path.join(out_dir, bg_glb), 4, 4, width=4.0, height=2.5, depth=0.02, wavy=False, base_png=c_png)
@@ -784,7 +780,7 @@ def build_part_b_scene(slug: str, out_dir: str, frame: list[int] | None = None) 
         sc["looks"]["sign_glow"] = {"kind": "material.plain", "values": {"colour": [0.95, 0.92, 0.80], "roughness": 0.4, "glow": [1.8, 1.6, 1.2]}}
         sc["objects"].append({"name": "back_board", "class": "wall", "size": [5.5, 0.25, 2.6], "at": [0, 0.6, 1.3], "look": "floor_mat"})
         extra_cli = [
-            ["scene", "letters", "add", "title_3d", "text=LIMITS\nTEST 2026", "height=0.62", "depth=0.14", "bevel=0.015", "on=floor", "at=[0,-0.4,0]", "yaw=-15", "look=obj_mat", "--by", "kelvin"],
+            ["scene", "letters", "add", "title_3d", "text=LIMITS\nTEST 2026", "height=0.62", "depth=0.14", "bevel=0.015", "on=floor", "yaw=-15", "look=obj_mat", "--by", "kelvin"],
             ["scene", "letters", "add", "sign_flat", "text=SHARP TEXT", "height=0.35", "depth=0", "at=[0,0.42,2.05]", "look=sign_glow", "hangs=mounted on board", "--by", "kelvin"],
         ]
 

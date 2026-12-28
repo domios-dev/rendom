@@ -169,11 +169,11 @@ def draw_limits_map(jsonl_path: str, out_png: str, title_suffix: str = "") -> No
         ("#E76F51", "<= 10 s"),
         ("#D9383A", "Fail / >10s / Cap"),
     ]
-    lx = 58.0
+    lx = 52.0
     for col, txt in leg_items:
-        ax.add_patch(patches.FancyBboxPatch((lx, n + 1.48), 1.4, 0.34, boxstyle="round,pad=0.05", fc=col, ec="none"))
-        ax.text(lx + 1.8, n + 1.65, txt, fontsize=8.8, va="center", color="#1F2937", fontweight="semibold")
-        lx += 8.2
+        ax.add_patch(patches.FancyBboxPatch((lx, n + 1.48), 1.3, 0.34, boxstyle="round,pad=0.05", fc=col, ec="none"))
+        ax.text(lx + 1.7, n + 1.65, txt, fontsize=8.4, va="center", color="#1F2937", fontweight="semibold")
+        lx += 9.5
 
     # Column headers
     y_hdr = n + 0.55
