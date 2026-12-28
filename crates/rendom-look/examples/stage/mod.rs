@@ -300,6 +300,7 @@ impl<'a> Player<'a> {
             field,
             joined: None,
             meshlets: false,
+            meshlet_cache: None,
         };
         let mut kernels = Kernels::new(gpu, Compiler::new());
         let geometry = Geometry::new(gpu, &mut kernels, &world)?;

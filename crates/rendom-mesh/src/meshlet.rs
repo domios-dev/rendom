@@ -28,8 +28,12 @@ use meshopt::{
 use rayon::prelude::*;
 use rendom_core::Camera;
 use rendom_core::math::{Turn, UPRIGHT, Vec3, add, cross, dot, normalize, rotate, rotate_back, scale, sub};
+use serde::{Deserialize, Serialize};
 use std::mem;
 use std::time::Instant;
+
+/// Version of the resolved library used to prepare meshlets.
+pub const MESHOPT_VERSION: &str = env!("RENDOM_MESHOPT_VERSION");
 
 /// Default maximum unique vertices per meshlet (fits 64-thread mesh shader workgroups).
 pub const MAX_MESHLET_VERTICES: usize = 64;
@@ -53,7 +57,7 @@ const CONE_CUTOFF_EPS: f32 = 1e-4;
 const SPHERE_RADIUS_EPS: f32 = 1e-6;
 
 /// Configuration for building a [`MeshletHierarchy`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MeshletConfig {
     /// Maximum unique vertices per meshlet (`3..=256`, default `64`).
     pub max_vertices: usize,
@@ -203,7 +207,7 @@ impl MeshletVertex {
 ///
 /// Layout: **80 bytes** (`5 x 16`-byte groups), matching Rust `repr(C)`, Slang scalar, and Vulkan `std430`.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable, Serialize, Deserialize)]
 pub struct MeshletDesc {
     /// Bounding sphere in object space: `[center_x, center_y, center_z, radius]` (metres).
     pub sphere: [f32; 4],
@@ -305,7 +309,7 @@ impl MeshletDesc {
 /// 2. `m.refined_group < 0` OR `projected_error(groups[m.refined_group].simplified) <= max_pixel_error`
 ///    (original geometry or finer group's simplification error is within tolerance).
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable, Serialize, Deserialize)]
 pub struct ClusterGroupDesc {
     /// Conservative merged bounding sphere of the group in object space: `[cx, cy, cz, radius]` (metres).
     pub simplified_sphere: [f32; 4],
@@ -340,7 +344,7 @@ impl ClusterGroupDesc {
 ///
 /// Layout: **32 bytes** (`2 x 16`-byte groups), matching `meshopt::ClodNode` and Vulkan `std430`.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable, Serialize, Deserialize)]
 pub struct ClusterBvhNode {
     /// Conservative bounding sphere enclosing the subtree: `[cx, cy, cz, radius]` (metres).
     pub sphere: [f32; 4],
@@ -382,9 +386,10 @@ pub struct DrawIndexedIndirectCommand {
 ///
 /// Every slice can be cast directly to `&[u8]` via `bytemuck::cast_slice` for Vulkan SSBO / vertex
 /// buffer uploads with zero layout conversion.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MeshletBuffers {
     /// Packed vertex buffer (`48 B` per vertex, 1:1 with source `Mesh::corners`).
+    #[serde(skip)]
     pub vertices: Vec<MeshletVertex>,
     /// Global vertex indices referenced by meshlets (`meshlet.vertex_offset..+vertex_count`).
     pub meshlet_vertices: Vec<u32>,
@@ -448,7 +453,7 @@ impl MeshletBuffers {
 }
 
 /// Summary statistics for one LOD level across the entire [`MeshletHierarchy`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ClusterLodLevel {
     pub level: u32,
     pub group_count: usize,
@@ -464,7 +469,7 @@ pub struct ClusterLodLevel {
 }
 
 /// Index ranges owned by one source [`Part`] inside [`MeshletHierarchy`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartMeshletRange {
     pub part_index: u32,
     pub material_index: u32,
@@ -650,7 +655,7 @@ pub struct MeshletSummary {
 }
 
 /// Complete Cluster-LOD / Meshlet hierarchy for a static [`Mesh`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeshletHierarchy {
     pub config: MeshletConfig,
     pub buffers: MeshletBuffers,
@@ -2033,9 +2038,31 @@ fn clusterize_indices(
         return Vec::new();
     }
 
+    // At higher LODs each group sees only a few of the source vertices. Give
+    // the clusterizer compact indices so its adjacency and scratch arrays
+    // scale with the group, while preserving triangle and vertex identity.
+    let compact = inherited_dag_bounds.is_some()
+        && indices.len().saturating_mul(8) < positions.len();
+    let mut group_vertices = Vec::new();
+    let mut group_positions = Vec::new();
+    let mut group_indices = Vec::new();
+    let mut group_adapter = None;
+    if compact {
+        group_vertices.extend_from_slice(indices);
+        group_vertices.sort_unstable();
+        group_vertices.dedup();
+        group_positions.extend(group_vertices.iter().map(|&v| positions[v as usize]));
+        group_indices.extend(indices.iter().map(|v| {
+            group_vertices.binary_search(v).expect("vertex in group") as u32
+        }));
+        group_adapter = Some(
+            VertexDataAdapter::new(bytemuck::cast_slice(&group_positions), 12, 0)
+                .expect("group positions have stride 12"),
+        );
+    }
     let raw = meshopt::build_meshlets_flex(
-        indices,
-        pos_adapter,
+        if compact { &group_indices } else { indices },
+        group_adapter.as_ref().unwrap_or(pos_adapter),
         config.max_vertices,
         config.min_triangles,
         config.max_triangles,
@@ -2050,6 +2077,11 @@ fn clusterize_indices(
             return None;
         }
         let mut local_verts = m.vertices.to_vec();
+        if compact {
+            for v in &mut local_verts {
+                *v = group_vertices[*v as usize];
+            }
+        }
         let mut local_tris = m.triangles.to_vec();
         if config.optimize_level > 0 {
             meshopt::optimize_meshlet_level(&mut local_verts, &mut local_tris, config.optimize_level);
@@ -2528,6 +2560,34 @@ fn scale_error(error: f32, max_scale: f32) -> f32 {
 mod tests {
     use super::*;
     use std::mem::{offset_of, size_of};
+
+    #[test]
+    fn sparse_lod_group_keeps_the_same_triangle_order() {
+        let positions: Vec<_> = (0..4096)
+            .map(|i| [(i / 64) as f32, (i % 64) as f32, (i % 7) as f32 * 0.1])
+            .collect();
+        let indices: Vec<_> = (0..7)
+            .flat_map(|x| (0..7).flat_map(move |y| {
+                let a = x * 64 + y;
+                [a, a + 1, a + 64, a + 1, a + 65, a + 64]
+            }))
+            .collect();
+        assert!(indices.len() * 8 < positions.len());
+        let adapter = VertexDataAdapter::new(bytemuck::cast_slice(&positions), 12, 0).unwrap();
+        let config = MeshletConfig::default();
+        let original = clusterize_indices(&indices, &adapter, &positions, config, -1, None);
+        let bounds = ClodBounds { center: [4.0, 4.0, 0.0], radius: 8.0, error: 1.0 };
+        let compact = clusterize_indices(&indices, &adapter, &positions, config, -1, Some(bounds));
+        assert!(!original.is_empty());
+        assert_eq!(original.len(), compact.len());
+        for (old, new) in original.iter().zip(&compact) {
+            assert_eq!(old.vertices, new.vertices);
+            assert_eq!(old.triangles, new.triangles);
+            assert_eq!(old.cull_sphere, new.cull_sphere);
+            assert_eq!(old.cone_axis, new.cone_axis);
+            assert_eq!(old.cone_cutoff, new.cone_cutoff);
+        }
+    }
 
     #[test]
     fn gpu_struct_layouts_are_16_byte_aligned() {
