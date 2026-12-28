@@ -240,6 +240,7 @@ pub(crate) struct Fast<'a> {
     surfaces: Vec<FastSurfacePass>,
     shade: [Kernel; 2],
     shaft_grid: Option<[Kernel; 2]>,
+    cold_columns: Option<[Kernel; 2]>,
     water_reflection: bool,
     composite: Kernel,
     points: Option<FastPoints>,
@@ -450,12 +451,14 @@ impl<'a> Fast<'a> {
             .define("LOD_PARTS", u32::from(has_lod_parts));
         let surf_specs = look.fast_surface_sources(surf_template)?;
         let key_shafts = look.fast_key_shafts();
+        let cold_columns = look.fast_cold_fog();
         let water_reflection = surf_specs.iter().any(|spec| spec.pass == "surface.water");
         let shade_template = shaders
             .engine("fast/shade.slang")
             .define("MESHES", u32::from(has_meshes))
             .define("SKINS", u32::from(has_skins))
             .define("KEY_SHAFT_GRID", u32::from(key_shafts))
+            .define("COLD_COLUMNS", u32::from(cold_columns))
             .define("WATER_REFLECTION", u32::from(water_reflection));
         let shade_srcs = look.fast_shade_sources(shade_template)?;
         let comp_base = with_library(shaders.engine("fast/composite.slang"));
@@ -482,6 +485,13 @@ impl<'a> Fast<'a> {
             batch.push(march[0].clone());
             batch.push(with_library(shaft_src.define("SHAFT_FILTER", 1)));
         }
+        if cold_columns {
+            let cold = shaders.engine("fast/cold_fog.slang");
+            for bounds in [1, 0] {
+                let sources = look.fast_shade_sources(cold.clone().define("COLD_BOUNDS", bounds))?;
+                batch.push(sources[0].clone());
+            }
+        }
         for spec in &surf_specs {
             batch.push(spec.primary.clone());
             batch.push(spec.edge.clone());
@@ -498,6 +508,12 @@ impl<'a> Fast<'a> {
             [
                 compiled.next().expect("fast shaft march"),
                 compiled.next().expect("fast shaft filter"),
+            ]
+        });
+        let cold_columns = cold_columns.then(|| {
+            [
+                compiled.next().expect("fast cold bounds"),
+                compiled.next().expect("fast cold march"),
             ]
         });
         let mut surfaces = Vec::with_capacity(surf_specs.len());
@@ -549,6 +565,7 @@ impl<'a> Fast<'a> {
             surfaces,
             shade,
             shaft_grid,
+            cold_columns,
             water_reflection,
             composite,
             points,
@@ -1382,6 +1399,32 @@ impl<'a> Fast<'a> {
         } else {
             hits // No reads of the shaft binding when the grid is inactive.
         };
+        let cold_columns = if let Some([bounds, march]) =
+            self.cold_columns.as_ref().filter(|_| stage.cold_fog)
+        {
+            let size = size.map(|n| n.div_ceil(4));
+            let ground = passes.temp_buffer("cold fog ground bounds", 12 * 12 * 8);
+            let columns =
+                passes.temp_buffer("cold fog columns", u64::from(size[0]) * u64::from(size[1]) * 32);
+            Bind::new(&mut passes, "fast cold bounds", bounds)
+                .constants("frame", &stage.frame)
+                .fog_wind(stage.fog_wind)
+                .read("stage", stage.stage)
+                .write("coarse_out", ground)
+                .threads([12, 12]);
+            Bind::new(&mut passes, "fast cold march", march)
+                .constants("frame", &stage.frame)
+                .fog_wind(stage.fog_wind)
+                .read("stage", stage.stage)
+                .read("hits", hits)
+                .read("rays", rays)
+                .read("coarse_in", ground)
+                .write("cold_output", columns)
+                .threads(size);
+            columns
+        } else {
+            hits
+        };
         let shade_passes = [
             ("fast shade", hits, rays, shown, skins, primary_light, size),
             (
@@ -1410,6 +1453,7 @@ impl<'a> Fast<'a> {
                 .read("shown", shown)
                 .read("stage", stage.stage)
                 .read("shaft_columns", shaft_columns)
+                .read("cold_columns", cold_columns)
                 .read("lamps", stage.lamps)
                 .read("briefs", stage.briefs)
                 .read("clusters", stage.clusters)
