@@ -349,6 +349,16 @@ struct Pending {
     variants: Vec<Variant>,
 }
 
+fn transform_in_scene(scene: &mut Value, operation: &SceneOp) -> Result<(), StoreError> {
+    match operation {
+        SceneOp::Set { path, value } => set_path(scene, path, value.clone()),
+        SceneOp::Move { name, by } => move_in_scene(scene, name, *by),
+        SceneOp::Scale { name, factor, axis } => crate::scale::scale_in_scene(scene, name, *factor, *axis),
+        _ => Err(StoreError::invalid_value("edit", "This operation is not a pose edit",
+            "Use move, scale, or set a pose field.")),
+    }
+}
+
 impl SceneStore {
     /// Bind a handle to `path` without touching disk.
     pub fn open(path: impl Into<PathBuf>) -> Self {
@@ -904,6 +914,22 @@ impl SceneStore {
         })
     }
 
+    /// Compute pose changes in memory using the same operations and held-place checks as apply.
+    /// The caller checks the resulting scene against its film and keeps the desired revisions.
+    pub fn preview_transforms(&self, before: &Value, ops: &[SceneOp]) -> Result<Value, StoreError> {
+        let locks = self.read_locks_unlocked()?;
+        let mut after = before.clone();
+        for operation in ops {
+            let previous = (!locks.is_empty()).then(|| after.clone());
+            transform_in_scene(&mut after, operation)?;
+            if let Some(previous) = previous {
+                let changed = diff_scenes(&previous, &after);
+                check_locks(&locks, &previous, &after, &changed, &[], None, false, &self.by)?;
+            }
+        }
+        Ok(after)
+    }
+
     /// Apply a command file (one command per line, in the words of the commands) as a single revision.
     ///
     /// All or nothing: a mistake on any line names that line and writes nothing.
@@ -1009,8 +1035,8 @@ impl SceneStore {
                         let step_before = after.clone();
                         let mut rename_pair: Option<(&str, &str)> = None;
                         match other {
-                            SceneOp::Set { path, value } => {
-                                set_path(&mut after, path, value.clone()).map_err(tag)?;
+                            SceneOp::Set { .. } | SceneOp::Move { .. } | SceneOp::Scale { .. } => {
+                                transform_in_scene(&mut after, other).map_err(tag)?;
                             }
                             SceneOp::Add { collection, item } => {
                                 let _ = add_item(&mut after, collection, item.clone())
@@ -1031,14 +1057,8 @@ impl SceneStore {
                                     |e| tag(present.explain_duplicate(e, new_name, None)),
                                 )?;
                             }
-                            SceneOp::Move { name, by } => {
-                                move_in_scene(&mut after, name, *by).map_err(tag)?;
-                            }
                             SceneOp::Swap { a, b } => {
                                 swap_in_scene(&mut after, a, b).map_err(tag)?;
-                            }
-                            SceneOp::Scale { name, factor, axis } => {
-                                crate::scale::scale_in_scene(&mut after, name, *factor, *axis).map_err(tag)?;
                             }
                             SceneOp::Rename {
                                 old_name,

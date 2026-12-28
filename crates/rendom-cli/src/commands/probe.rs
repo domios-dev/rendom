@@ -605,7 +605,7 @@ fn solve(words: &Words) -> Answer {
 }
 
 /// The largest picture of this shape with whole pixels, not higher than a draft.
-fn size_of(frame: [u32; 2]) -> [u32; 2] {
+pub(super) fn size_of(frame: [u32; 2]) -> [u32; 2] {
     let (mut a, mut b) = (frame[0].max(1), frame[1].max(1));
     while b > 0 {
         (a, b) = (b, a % b);
@@ -613,6 +613,19 @@ fn size_of(frame: [u32; 2]) -> [u32; 2] {
     let [across, down] = [frame[0] / a, frame[1] / a];
     let times = (960 / across.max(down).max(1)).max(1);
     [across * times, down * times]
+}
+
+/// The resolved geometry ID at a render pixel, including the part ID for a repeated mesh.
+pub(super) fn pick_id(frame: &rendom_image::Frame, index: usize) -> Result<[u32; 2], Error> {
+    frame.layer("ids")
+        .and_then(|layer| layer.image().pixels().as_u32())
+        .and_then(|ids| ids.get(2 * index..2 * index + 2)?.first_chunk().copied())
+        .ok_or_else(|| Error::new(
+            Failure::Engine,
+            "render.no_layer",
+            "the frame has no object IDs at that point",
+            "this is a fault of the engine, not of the scene",
+        ))
 }
 
 fn pick(words: &Words) -> Answer {
@@ -656,16 +669,13 @@ fn pick(words: &Words) -> Answer {
             Error::new(Failure::Engine, "render.no_layer", format!("the frame has no layer {name}"), "this is a fault of the engine, not of the scene")
         })
     };
-    let ids = layer("ids")?.pixels().as_u32();
+    let [object, stone] = pick_id(&drawn.frame, index)?;
     let depths = layer("depth")?.pixels().as_f32();
-    let (Some([object, stone]), Some(depth)) = (
-        ids.and_then(|ids| ids.get(2 * index..2 * index + 2)?.first_chunk().copied()),
-        depths.and_then(|depths| depths.get(index).copied()),
-    ) else {
+    let Some(depth) = depths.and_then(|depths| depths.get(index).copied()) else {
         return Err(Error::new(
             Failure::Engine,
             "render.no_layer",
-            "the layers of the frame have another form",
+            "the depth layer has another form",
             "this is a fault of the engine, not of the scene",
         ));
     };

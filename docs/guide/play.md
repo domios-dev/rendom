@@ -32,8 +32,9 @@ rendom play --scene scene.json --at 15f --seconds 1
 “Save this picture” → `rendom play picture --out seen.png`
 
 Ctrl+C copies the camera key. Match `--port` for another window.
-While paused, hover over the ruler for a preview. Use `rendom play show --cache stop` or `--cache start`.
-`--tell` takes the same actions as one JSON object. The socket stays on this machine.
+Click an object to pick it; 1 moves, 2 rotates around Z, 3 scales (Shift fine, Ctrl snap). Ctrl+Z undoes, Ctrl+Shift+Z redoes, Ctrl+S saves `NAME.edits.json` beside the scene (`rendom scene apply` applies it).
+Edit flags on `rendom play show`: `--choose NAME`, `--tool MODE`, `--move X,Y,Z`, `--turn DEG`, `--size FACTOR[:AXIS]`, `--undo`, `--redo`, `--save`.
+Hover the ruler while paused for a preview (`--cache stop|start`). `--tell` takes the same JSON locally.
 
 ## Kept frames
 

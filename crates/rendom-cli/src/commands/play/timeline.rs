@@ -5,6 +5,7 @@ use rendom_sheet::canvas::Canvas;
 use rendom_sheet::font::Typeface;
 
 use super::frame_store::{Band, HoverImage, Readiness, Thumbnail};
+use super::gizmo::{Gizmo, Handle, Mode};
 use super::range::Range;
 use super::style::look::*;
 use std::sync::Arc;
@@ -87,6 +88,8 @@ pub(super) struct Timeline {
     badge: Surface,
     preview: Surface,
     marker: [Surface; 5],
+    gizmo: Surface,
+    inspector: Surface,
     font: Typeface,
 }
 
@@ -106,6 +109,8 @@ impl Default for Timeline {
             badge: Surface::default(),
             preview: Surface::default(),
             marker: std::array::from_fn(|_| Surface::default()),
+            gizmo: Surface::default(),
+            inspector: Surface::default(),
             font: Typeface::from_bytes(font),
         }
     }
@@ -131,8 +136,110 @@ pub(super) struct View<'a> {
     pub status: Option<&'a str>,
     pub details: bool,
     pub outline: Option<([i32; 4], &'a str)>,
+    pub gizmo: Option<(&'a Gizmo, Option<Handle>)>,
+    pub inspector: Option<Inspector>,
+    pub chosen: Option<&'a str>,
+    pub chosen_pose: Option<([f32; 3], f32)>,
+    pub edit_mode: Mode,
+    pub dirty: bool,
+    pub can_undo: bool,
     pub free_badge: Option<&'a str>,
     pub controls: Controls<'a>,
+}
+
+#[derive(Clone)]
+pub(super) enum InspectorAction {
+    Mode(Mode),
+    Edit(super::edit::Action),
+}
+
+/// The same physical rectangles drive the inspector painter and hit testing.
+#[derive(Clone, Copy)]
+pub(super) struct Inspector {
+    bounds: [i32; 4],
+    modes: [[i32; 4]; 3],
+    undo: [i32; 4],
+    save: [i32; 4],
+    dirty: bool,
+    can_undo: bool,
+}
+
+impl Inspector {
+    pub fn new(layout: Layout, centre: Option<[f32; 2]>, dirty: bool, can_undo: bool) -> Self {
+        let inset = layout.px(INSPECTOR_INSET);
+        let pad = layout.px(INSPECTOR_PADDING);
+        let width = layout.px(INSPECTOR_WIDTH);
+        let inner = width - 2 * pad;
+        let mode_y = pad + layout.px(24.0);
+        let mode_h = layout.px(INSPECTOR_MODE_HEIGHT);
+        let values_y = mode_y + mode_h + layout.px(10.0);
+        let buttons_y = values_y + layout.px(36.0);
+        let btn_h = layout.px(CONTROL_HEIGHT);
+        let height = buttons_y + btn_h + pad;
+        let y = inset + layout.px(TOP_CONTROL_HEIGHT + TOP_CONTROL_GAP);
+        let clear = layout.px(INSPECTOR_CLEARANCE + GIZMO_ARM) as f32;
+        let collides = centre.is_some_and(|[x, cy]| {
+            x <= (inset + width) as f32 + clear
+                && cy >= y as f32 - clear
+                && cy <= (y + height) as f32 + clear
+        });
+        let (x, y) = if collides {
+            (
+                layout.width - inset - width,
+                (layout.top - inset - height).max(y),
+            )
+        } else {
+            (inset, y)
+        };
+        let gap = layout.px(CAMERA_SEGMENT_GAP);
+        let pill = (inner - 2 * gap) / 3;
+        let modes = [
+            [x + pad, y + mode_y, pill, mode_h],
+            [x + pad + pill + gap, y + mode_y, pill, mode_h],
+            [
+                x + pad + 2 * (pill + gap),
+                y + mode_y,
+                inner - 2 * (pill + gap),
+                mode_h,
+            ],
+        ];
+        let save_w = layout.px(INSPECTOR_SAVE_WIDTH);
+        let undo_w = layout.px(INSPECTOR_UNDO_WIDTH);
+        let action_gap = layout.px(6.0);
+        let save_x = x + width - pad - save_w;
+        let undo_x = save_x - action_gap - undo_w;
+        Self {
+            bounds: [x, y, width, height],
+            modes,
+            undo: [undo_x, y + buttons_y, undo_w, btn_h],
+            save: [save_x, y + buttons_y, save_w, btn_h],
+            dirty,
+            can_undo,
+        }
+    }
+
+    pub fn contains(self, x: f32, y: f32) -> bool {
+        contains_rect(self.bounds, x, y)
+    }
+
+    pub fn hit(self, x: f32, y: f32) -> Option<InspectorAction> {
+        for (rect, mode) in self.modes.into_iter().zip([Mode::Move, Mode::Rotate, Mode::Scale]) {
+            if contains_rect(rect, x, y) {
+                return Some(InspectorAction::Mode(mode));
+            }
+        }
+        if self.dirty && contains_rect(self.save, x, y) {
+            Some(InspectorAction::Edit(super::edit::Action::Save))
+        } else if self.can_undo && contains_rect(self.undo, x, y) {
+            Some(InspectorAction::Edit(super::edit::Action::Undo))
+        } else {
+            None
+        }
+    }
+}
+
+fn contains_rect([x, y, width, height]: [i32; 4], px: f32, py: f32) -> bool {
+    (x..x + width).contains(&(px as i32)) && (y..y + height).contains(&(py as i32))
 }
 
 pub(super) struct Preview {
@@ -165,6 +272,7 @@ pub(super) struct Layout {
     inset: i32,
     gap: i32,
     narrow: bool,
+    compact: bool,
 }
 
 impl Layout {
@@ -172,6 +280,9 @@ impl Layout {
         let px = |value: f32| (value * scale).round() as i32;
         let width = size.0 as i32;
         let height = px(ROW_HEIGHT);
+        if size.1 < height as usize {
+            return None;
+        }
         let narrow = width < px(1600.0);
         let choose = |(small, large)| px(if narrow { small } else { large });
         let inset = choose(ROW_INSET);
@@ -179,16 +290,34 @@ impl Layout {
         let left = inset + px(5.0 * TRANSPORT_TARGET + 4.0 * TRANSPORT_GAP) + gap;
         let controls = px(CONTROL_WIDTHS.iter().sum::<f32>()) + 3 * gap;
         let right = width - inset - controls - 3 * gap - px(TIME_GROUP + TIME_SEPARATOR_WIDTH);
-        (left + px(PLAYHEAD_CATCH) < right && size.1 >= height as usize).then_some(Self {
+        if left + px(PLAYHEAD_CATCH) < right {
+            return Some(Self {
+                width,
+                top: size.1 as i32 - height,
+                height,
+                scale,
+                left,
+                right,
+                inset,
+                gap,
+                narrow,
+                compact: false,
+            });
+        }
+        // Compact small-window bar: Play/Pause + scrub rail + Fullscreen so small sizes stay live.
+        let compact_left = inset + px(TRANSPORT_TARGET) + gap;
+        let compact_right = width - inset - px(CONTROL_WIDTHS[3]) - gap;
+        (compact_left + px(PLAYHEAD_CATCH) < compact_right).then_some(Self {
             width,
             top: size.1 as i32 - height,
             height,
             scale,
-            left,
-            right,
+            left: compact_left,
+            right: compact_right,
             inset,
             gap,
-            narrow,
+            narrow: true,
+            compact: true,
         })
     }
 
@@ -293,7 +422,7 @@ impl Layout {
             }
         }
         let (tx, ty) = self.top_group();
-        if (ty..ty + self.px(TOP_CONTROL_HEIGHT)).contains(&y) {
+        if tx >= self.inset && (ty..ty + self.px(TOP_CONTROL_HEIGHT)).contains(&y) {
             let view = self.px(VIEW_WIDTH);
             if contains((tx, view)) {
                 return Some(Choice::Menu(Menu::View));
@@ -306,20 +435,30 @@ impl Layout {
         }
         let button_top = self.top + (self.height - self.px(CONTROL_HEIGHT)) / 2;
         if (button_top..button_top + self.px(CONTROL_HEIGHT)).contains(&y) {
-            for (bounds, button) in self.transport().into_iter().zip(TRANSPORT) {
-                if contains(bounds) {
-                    return Some(Choice::Transport(button));
+            if self.compact {
+                if contains((self.inset, self.px(TRANSPORT_TARGET))) {
+                    return Some(Choice::Transport(Transport::Play));
                 }
-            }
-            let actions = [
-                Choice::Menu(Menu::Quality),
-                Choice::Menu(Menu::Resolution),
-                Choice::Pixels,
-                Choice::Fullscreen,
-            ];
-            for (bounds, action) in self.controls().into_iter().zip(actions) {
-                if contains(bounds) {
-                    return Some(action);
+                let fs_w = self.px(CONTROL_WIDTHS[3]);
+                if contains((self.width - self.inset - fs_w, fs_w)) {
+                    return Some(Choice::Fullscreen);
+                }
+            } else {
+                for (bounds, button) in self.transport().into_iter().zip(TRANSPORT) {
+                    if contains(bounds) {
+                        return Some(Choice::Transport(button));
+                    }
+                }
+                let actions = [
+                    Choice::Menu(Menu::Quality),
+                    Choice::Menu(Menu::Resolution),
+                    Choice::Pixels,
+                    Choice::Fullscreen,
+                ];
+                for (bounds, action) in self.controls().into_iter().zip(actions) {
+                    if contains(bounds) {
+                        return Some(action);
+                    }
                 }
             }
         }
@@ -438,7 +577,7 @@ fn rounded(canvas: &mut Canvas, x: i32, y: i32, w: i32, h: i32, r: i32, colour: 
 
 fn paint_transport(canvas: &mut Canvas, layout: Layout, view: &View<'_>) {
     let px = |u| layout.px(u);
-    for ((x, width), button) in layout.transport().into_iter().zip(TRANSPORT) {
+    let draw_button = |canvas: &mut Canvas, (x, width): (i32, i32), button: Transport| {
         let action = Some(Choice::Transport(button));
         if let Some(colour) = state_fill(view, action, false) {
             rounded(
@@ -470,6 +609,13 @@ fn paint_transport(canvas: &mut Canvas, layout: Layout, view: &View<'_>) {
                 MAIN_TEXT
             },
         );
+    };
+    if layout.compact {
+        draw_button(canvas, (layout.inset, px(TRANSPORT_TARGET)), Transport::Play);
+    } else {
+        for (bounds, button) in layout.transport().into_iter().zip(TRANSPORT) {
+            draw_button(canvas, bounds, button);
+        }
     }
 }
 
@@ -968,6 +1114,20 @@ fn paint_preview(
     font.draw(canvas, right, baseline, &frame, text_size, SECONDARY_TEXT);
 }
 
+fn fit_label(font: &Typeface, label: &str, size: f32, width: usize) -> String {
+    if font.measure(label, size).0 as usize <= width {
+        return label.to_owned();
+    }
+    let mut name = label.to_owned();
+    while name.pop().is_some() {
+        let short = format!("{name}…");
+        if font.measure(&short, size).0 as usize <= width {
+            return short;
+        }
+    }
+    "…".into()
+}
+
 fn quality_label(name: &str) -> &str {
     match name {
         Quality::DEFAULT => "Draft",
@@ -1031,24 +1191,193 @@ impl Timeline {
                         255,
                     )?);
                 }
-                let font_size = TIME_LABEL * scale;
-                let width = font.measure(name, font_size).0 as i32 + px(2.0 * BADGE_PAD);
-                let height = px(BADGE_HEIGHT);
-                let mut canvas = panel(width, height, px(BUTTON_RADIUS), edge, OVERLAY_PANEL)?;
+                if view.chosen != Some(name) {
+                    let font_size = TIME_LABEL * scale;
+                    let width = font.measure(name, font_size).0 as i32 + px(2.0 * BADGE_PAD);
+                    let height = px(BADGE_HEIGHT);
+                    let mut canvas =
+                        panel(width, height, px(BUTTON_RADIUS), edge, OVERLAY_PANEL)?;
+                    font.draw(
+                        &mut canvas,
+                        px(BADGE_PAD),
+                        px((BADGE_HEIGHT - 16.0) / 2.0),
+                        name,
+                        font_size,
+                        MAIN_TEXT,
+                    );
+                    let at = (
+                        x.clamp(0, (layout.width - width).max(0)) as u32,
+                        (y - height - edge).max(0) as u32,
+                    );
+                    panels.push(self.marker[4].finish(10, at, canvas, px(BUTTON_RADIUS), 255)?);
+                }
+            }
+        }
+        if let Some((gizmo, active)) = view.gizmo {
+            let margin = px(GIZMO_ARM + GIZMO_END + 2.0 * HELP_LABEL);
+            let [cx, cy] = gizmo.centre.map(|v| v.round() as i32);
+            let x = (cx - margin).max(0);
+            let y = (cy - margin).max(0);
+            let right = (cx + margin).min(layout.width);
+            let bottom = (cy + margin).min(if view.controls.fullscreen {
+                size.1 as i32
+            } else {
+                layout.top
+            });
+            if right > x && bottom > y {
+                let mut canvas = Canvas::new((right - x) as u32, (bottom - y) as u32, BACKGROUND)?
+                    .with_background_alpha(0);
+                gizmo.paint(&mut canvas, font, [x as f32, y as f32], active);
+                panels.push(
+                    self.gizmo
+                        .finish(13, (x as u32, y as u32), canvas, 0, 255)?,
+                );
+            }
+        }
+        if let Some((place, name)) = view.inspector.zip(view.chosen) {
+            let [x, y, width, height] = place.bounds;
+            let pad = px(INSPECTOR_PADDING);
+            let edge = px(PANEL_EDGE_WIDTH).max(1);
+            let radius = px(PANEL_RADIUS);
+            let mut canvas = panel(width, height, radius, edge, OVERLAY_PANEL)?;
+            let name = fit_label(font, name, MAIN_LABEL * scale, (width - 2 * pad) as usize);
+            font.draw(&mut canvas, pad, pad, &name, MAIN_LABEL * scale, MAIN_TEXT);
+            for (rect, mode) in place
+                .modes
+                .into_iter()
+                .zip([Mode::Move, Mode::Rotate, Mode::Scale])
+            {
+                let [left, top, w, h] = rect;
+                let [left, top] = [left - x, top - y];
+                let selected = view.edit_mode == mode;
+                let hovered = view.pointer.is_some_and(|(px, py)| contains_rect(rect, px, py));
+                if selected || hovered {
+                    rounded(
+                        &mut canvas,
+                        left,
+                        top,
+                        w,
+                        h,
+                        px(BUTTON_RADIUS),
+                        if selected {
+                            ACTIVE_DARK_FILL
+                        } else {
+                            HOVER_FILL
+                        },
+                    );
+                }
+                let size = TIME_LABEL * scale;
+                let label = mode.label();
+                let text_x = left + (w - font.measure(label, size).0 as i32) / 2;
+                let ink = if selected {
+                    ACTIVE_ORANGE
+                } else if hovered {
+                    MAIN_TEXT
+                } else {
+                    SECONDARY_TEXT
+                };
                 font.draw(
                     &mut canvas,
-                    px(BADGE_PAD),
-                    px((BADGE_HEIGHT - 16.0) / 2.0),
-                    name,
-                    font_size,
+                    text_x,
+                    top + px((INSPECTOR_MODE_HEIGHT - 16.0) / 2.0),
+                    label,
+                    size,
+                    ink,
+                );
+            }
+            if let Some(([px_at, py_at, pz_at], yaw)) = view.chosen_pose {
+                let values_y = place.modes[0][1] - y + place.modes[0][3] + px(10.0);
+                let label_size = HELP_LABEL * scale;
+                let value_size = TIME_LABEL * scale;
+                let yaw_col = width - pad - px(46.0);
+                font.draw(&mut canvas, pad, values_y, "At", label_size, SECONDARY_TEXT);
+                font.draw(
+                    &mut canvas,
+                    yaw_col,
+                    values_y,
+                    "Yaw",
+                    label_size,
+                    SECONDARY_TEXT,
+                );
+                let pos_text = format!("{px_at:.2}, {py_at:.2}, {pz_at:.2}");
+                let pos_text = fit_label(
+                    font,
+                    &pos_text,
+                    value_size,
+                    (yaw_col - pad - px(8.0)).max(24) as usize,
+                );
+                tabular(
+                    font,
+                    &mut canvas,
+                    pad,
+                    values_y + px(14.0),
+                    &pos_text,
+                    value_size,
                     MAIN_TEXT,
                 );
-                let at = (
-                    x.clamp(0, (layout.width - width).max(0)) as u32,
-                    (y - height - edge).max(0) as u32,
+                tabular(
+                    font,
+                    &mut canvas,
+                    yaw_col,
+                    values_y + px(14.0),
+                    &format!("{yaw:.0}°"),
+                    value_size,
+                    MAIN_TEXT,
                 );
-                panels.push(self.marker[4].finish(10, at, canvas, px(BUTTON_RADIUS), 255)?);
             }
+            if view.dirty {
+                let label = "Not saved";
+                let size = HELP_LABEL * scale;
+                let top = place.save[1] - y + px((CONTROL_HEIGHT - 14.0) / 2.0);
+                font.draw(&mut canvas, pad, top, label, size, SECONDARY_TEXT);
+            }
+            for (index, (rect, label, enabled)) in [
+                (place.undo, "Undo", view.can_undo),
+                (place.save, "Save", view.dirty),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let [left, top, w, h] = rect;
+                let [left, top] = [left - x, top - y];
+                let hovered = enabled
+                    && view
+                        .pointer
+                        .is_some_and(|(px, py)| contains_rect(rect, px, py));
+                let filled = index == 1 && view.dirty;
+                if filled || hovered {
+                    rounded(
+                        &mut canvas,
+                        left,
+                        top,
+                        w,
+                        h,
+                        px(BUTTON_RADIUS),
+                        if filled { ACTIVE_ORANGE } else { HOVER_FILL },
+                    );
+                }
+                let size = TIME_LABEL * scale;
+                let ink = if filled {
+                    ACTIVE_TEXT
+                } else if enabled {
+                    MAIN_TEXT
+                } else {
+                    DISABLED_TEXT
+                };
+                let text_x = left + (w - font.measure(label, size).0 as i32) / 2;
+                font.draw(
+                    &mut canvas,
+                    text_x,
+                    top + px((CONTROL_HEIGHT - 16.0) / 2.0),
+                    label,
+                    size,
+                    ink,
+                );
+            }
+            panels.push(
+                self.inspector
+                    .finish(14, (x as u32, y as u32), canvas, radius, 255)?,
+            );
         }
         let mut loop_hint = None;
         if view.opacity != 0 {
@@ -1066,101 +1395,131 @@ impl Timeline {
                 Canvas::new(size.0 as u32, layout.height as u32, bg)?.with_background_alpha(base);
             paint_transport(&mut canvas, layout, &view);
             loop_hint = paint_ruler(font, &mut canvas, layout, &view);
-            let y = px((ROW_HEIGHT - 16.0) / 2.0);
-            let time = format!("{:.3} s", f64::from(view.frame) / view.span.fps);
-            let x = layout.right + layout.gap;
-            let number_size = TIME_LABEL * scale;
-            let end = tabular(font, &mut canvas, x, y, &time, number_size, MAIN_TEXT);
-            tabular(
-                font,
-                &mut canvas,
-                end + px(BADGE_GAP),
-                y,
-                &format!("F {:05}", view.frame),
-                number_size,
-                SECONDARY_TEXT,
-            );
-            let separator = x + px(TIME_GROUP) + layout.gap;
-            canvas.fill_rect(
-                separator,
-                px((ROW_HEIGHT - TIME_SEPARATOR_HEIGHT) / 2.0),
-                px(TIME_SEPARATOR_WIDTH).max(1),
-                px(TIME_SEPARATOR_HEIGHT),
-                PANEL_EDGE,
-            );
-            let captions = [
-                quality_label(view.controls.selected).to_owned(),
-                resolution_label(view.controls.resolution),
-                "1:1".to_owned(),
-                String::new(),
-            ];
-            let choices = [
-                Choice::Menu(Menu::Quality),
-                Choice::Menu(Menu::Resolution),
-                Choice::Pixels,
-                Choice::Fullscreen,
-            ];
             let top = px((ROW_HEIGHT - CONTROL_HEIGHT) / 2.0);
-            for (index, ((x, width), text)) in
-                layout.controls().into_iter().zip(captions).enumerate()
-            {
-                let action = choices[index];
-                let open = matches!(action, Choice::Menu(menu) if view.controls.menu == Some(menu));
-                let selected = action == Choice::Pixels && view.controls.pixels;
-                let fill = state_fill(&view, Some(action), selected).or(open.then_some(HOVER_FILL));
-                if let Some(colour) = fill {
+            if layout.compact {
+                let fs_w = px(CONTROL_WIDTHS[3]);
+                let fs_x = layout.width - layout.inset - fs_w;
+                if let Some(colour) = state_fill(&view, Some(Choice::Fullscreen), false) {
                     rounded(
                         &mut canvas,
-                        x,
+                        fs_x,
                         top,
-                        width,
+                        fs_w,
                         px(CONTROL_HEIGHT),
                         px(BUTTON_RADIUS),
                         colour,
                     );
                 }
-                let colour = if selected { ACTIVE_ORANGE } else { MAIN_TEXT };
-                if index < 3 {
-                    let text_x = if index == 2 {
-                        x + (width - font.measure(&text, MAIN_LABEL * scale).0 as i32) / 2
-                    } else {
-                        x + px(MENU_ITEM_PAD)
-                    };
-                    font.draw(
-                        &mut canvas,
-                        text_x,
-                        px((ROW_HEIGHT - 18.0) / 2.0),
-                        &text,
-                        MAIN_LABEL * scale,
-                        colour,
-                    );
-                    if index < 2 {
-                        let icon = if open {
-                            &icons::CHEVRON_UP
+                let icon = if view.controls.fullscreen {
+                    &icons::FULLSCREEN_EXIT
+                } else {
+                    &icons::FULLSCREEN
+                };
+                icon.paint(
+                    &mut canvas,
+                    fs_x + fs_w / 2,
+                    layout.height / 2,
+                    px(ICON_SIZE),
+                    SECONDARY_TEXT,
+                );
+            } else {
+                let y = px((ROW_HEIGHT - 16.0) / 2.0);
+                let time = format!("{:.3} s", f64::from(view.frame) / view.span.fps);
+                let x = layout.right + layout.gap;
+                let number_size = TIME_LABEL * scale;
+                let end = tabular(font, &mut canvas, x, y, &time, number_size, MAIN_TEXT);
+                tabular(
+                    font,
+                    &mut canvas,
+                    end + px(BADGE_GAP),
+                    y,
+                    &format!("F {:05}", view.frame),
+                    number_size,
+                    SECONDARY_TEXT,
+                );
+                let separator = x + px(TIME_GROUP) + layout.gap;
+                canvas.fill_rect(
+                    separator,
+                    px((ROW_HEIGHT - TIME_SEPARATOR_HEIGHT) / 2.0),
+                    px(TIME_SEPARATOR_WIDTH).max(1),
+                    px(TIME_SEPARATOR_HEIGHT),
+                    PANEL_EDGE,
+                );
+                let captions = [
+                    quality_label(view.controls.selected).to_owned(),
+                    resolution_label(view.controls.resolution),
+                    "1:1".to_owned(),
+                    String::new(),
+                ];
+                let choices = [
+                    Choice::Menu(Menu::Quality),
+                    Choice::Menu(Menu::Resolution),
+                    Choice::Pixels,
+                    Choice::Fullscreen,
+                ];
+                for (index, ((x, width), text)) in
+                    layout.controls().into_iter().zip(captions).enumerate()
+                {
+                    let action = choices[index];
+                    let open =
+                        matches!(action, Choice::Menu(menu) if view.controls.menu == Some(menu));
+                    let selected = action == Choice::Pixels && view.controls.pixels;
+                    let fill =
+                        state_fill(&view, Some(action), selected).or(open.then_some(HOVER_FILL));
+                    if let Some(colour) = fill {
+                        rounded(
+                            &mut canvas,
+                            x,
+                            top,
+                            width,
+                            px(CONTROL_HEIGHT),
+                            px(BUTTON_RADIUS),
+                            colour,
+                        );
+                    }
+                    let colour = if selected { ACTIVE_ORANGE } else { MAIN_TEXT };
+                    if index < 3 {
+                        let text_x = if index == 2 {
+                            x + (width - font.measure(&text, MAIN_LABEL * scale).0 as i32) / 2
                         } else {
-                            &icons::CHEVRON_DOWN
+                            x + px(MENU_ITEM_PAD)
+                        };
+                        font.draw(
+                            &mut canvas,
+                            text_x,
+                            px((ROW_HEIGHT - 18.0) / 2.0),
+                            &text,
+                            MAIN_LABEL * scale,
+                            colour,
+                        );
+                        if index < 2 {
+                            let icon = if open {
+                                &icons::CHEVRON_UP
+                            } else {
+                                &icons::CHEVRON_DOWN
+                            };
+                            icon.paint(
+                                &mut canvas,
+                                x + width - px(TOP_CONTROL_PAD),
+                                layout.height / 2,
+                                px(CHEVRON_SIZE),
+                                SECONDARY_TEXT,
+                            );
+                        }
+                    } else {
+                        let icon = if view.controls.fullscreen {
+                            &icons::FULLSCREEN_EXIT
+                        } else {
+                            &icons::FULLSCREEN
                         };
                         icon.paint(
                             &mut canvas,
-                            x + width - px(TOP_CONTROL_PAD),
+                            x + width / 2,
                             layout.height / 2,
-                            px(CHEVRON_SIZE),
+                            px(ICON_SIZE),
                             SECONDARY_TEXT,
                         );
                     }
-                } else {
-                    let icon = if view.controls.fullscreen {
-                        &icons::FULLSCREEN_EXIT
-                    } else {
-                        &icons::FULLSCREEN
-                    };
-                    icon.paint(
-                        &mut canvas,
-                        x + width / 2,
-                        layout.height / 2,
-                        px(ICON_SIZE),
-                        SECONDARY_TEXT,
-                    );
                 }
             }
             panels.push(
@@ -1228,7 +1587,7 @@ impl Timeline {
             );
         }
 
-        if view.opacity != 0 {
+        if view.opacity != 0 && layout.top_group().0 >= layout.inset {
             let (x, y) = layout.top_group();
             let top_height = px(TOP_CONTROL_HEIGHT);
             let view_width = px(VIEW_WIDTH);

@@ -1,7 +1,7 @@
-use super::camera::Motion;
+use super::camera::{self, Motion};
+use super::gizmo::{Drag as GizmoDrag, Event as GizmoEvent, Gizmo, Handle, Mode};
 use super::range::Range;
-use super::timeline::Layout;
-use super::timeline::{Choice, Menu, Transport};
+use super::timeline::{Choice, Inspector, InspectorAction, Layout, Menu, Transport};
 use super::{PlayClock, ShotSpan};
 use minifb::{CursorStyle, Key, KeyRepeat, MouseButton, MouseMode, Window};
 use rendom_gpu::Viewport;
@@ -26,6 +26,8 @@ pub(super) struct Input {
     panning: bool,
     looking: bool,
     orbiting: bool,
+    gizmo_drag: Option<GizmoDrag>,
+    gizmo_mode: Mode,
     repeat_at: Option<Instant>,
     pub menu: Option<Menu>,
     pub help: bool,
@@ -75,6 +77,9 @@ pub(super) struct Change {
     pub selection: Option<Choice>,
     pub camera: Option<CameraAction>,
     pub motion: Motion,
+    pub pick: Option<[f32; 2]>,
+    pub edit: Option<super::edit::Action>,
+    pub gizmo: Option<GizmoEvent>,
     pub owner: bool,
 }
 
@@ -96,6 +101,8 @@ impl Input {
             panning: false,
             looking: false,
             orbiting: false,
+            gizmo_drag: None,
+            gizmo_mode: Mode::Move,
             repeat_at: None,
             menu: None,
             help: false,
@@ -211,6 +218,23 @@ impl Input {
         }
     }
 
+    pub fn gizmo_mode(&self) -> Mode {
+        self.gizmo_mode
+    }
+
+    pub fn set_gizmo_mode(&mut self, mode: Mode) {
+        if self.gizmo_drag.is_none() {
+            self.gizmo_mode = mode;
+        }
+    }
+
+    pub fn gizmo_active(&self, gizmo: &Gizmo) -> Option<Handle> {
+        self.gizmo_drag
+            .as_ref()
+            .map(|drag| drag.handle)
+            .or_else(|| self.mouse.and_then(|(x, y)| gizmo.hit([x, y])))
+    }
+
     pub fn poll(
         &mut self,
         window: &mut Window,
@@ -220,6 +244,9 @@ impl Input {
         fluid: bool,
         pinned: bool,
         displayed_frame: u32,
+        picture_size: [u32; 2],
+        gizmo: Option<&Gizmo>,
+        inspector: Option<Inspector>,
         free: bool,
         now: Instant,
     ) -> Change {
@@ -234,6 +261,9 @@ impl Input {
             selection: None,
             camera: None,
             motion: Motion::default(),
+            pick: None,
+            edit: None,
+            gizmo: None,
             owner: !keys.is_empty(),
         };
         if change.quit {
@@ -243,6 +273,24 @@ impl Input {
         let shift = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
         let ctrl = window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl);
         let alt = window.is_key_down(Key::LeftAlt) || window.is_key_down(Key::RightAlt);
+        if self.gizmo_drag.is_none() {
+            if let Some((_, mode)) = [Key::Key1, Key::Key2, Key::Key3]
+                .into_iter()
+                .zip([Mode::Move, Mode::Rotate, Mode::Scale])
+                .find(|(key, _)| once(*key))
+            {
+                self.set_gizmo_mode(mode);
+            }
+        }
+        if ctrl && once(Key::Z) {
+            change.edit = Some(if shift {
+                super::edit::Action::Redo
+            } else {
+                super::edit::Action::Undo
+            });
+        } else if ctrl && once(Key::S) {
+            change.edit = Some(super::edit::Action::Save);
+        }
         if once(Key::C) {
             change.camera = Some(if ctrl {
                 CameraAction::Copy
@@ -341,7 +389,7 @@ impl Input {
                 .or_else(|| span.cuts.first())
                 .map(|cut| cut.first);
         }
-        if (!free && once(Key::S))
+        if (!free && !ctrl && once(Key::S))
             || once(Key::PageUp)
             || once(Key::PageDown)
             || once(Key::Tab)
@@ -367,7 +415,8 @@ impl Input {
             Key::Key9,
         ]
         .into_iter()
-        .position(once)
+        .enumerate()
+        .position(|(index, key)| (gizmo.is_none() || index >= 3) && once(key))
         {
             target = span.strikes.get(idx).map(|(_, frame)| *frame);
         }
@@ -383,15 +432,21 @@ impl Input {
         } else {
             None
         };
-        let mouse = window
-            .get_unscaled_mouse_pos(MouseMode::Pass)
-            .filter(|_| window.is_active());
-        let down = window.get_mouse_down(MouseButton::Left) && window.is_active();
+        let (mouse, down) = if let Some((pt, pressed)) = native::posted_mouse() {
+            (Some(pt), pressed)
+        } else {
+            (
+                window
+                    .get_unscaled_mouse_pos(MouseMode::Pass)
+                    .filter(|_| window.is_active()),
+                window.get_mouse_down(MouseButton::Left) && window.is_active(),
+            )
+        };
         if mouse != self.mouse {
             self.last_move = now;
         }
         let visible = self.opacity(clock.is_paused(), pinned || free, now) != 0;
-        let size = window.get_size();
+        let size = client_size(window);
         let scale = scale(window);
         let reserve = if self.fullscreen() {
             0
@@ -401,21 +456,14 @@ impl Input {
         let inside_picture = |(x, y): (f32, f32)| {
             x >= 0.0 && y >= 0.0 && x < size.0 as f32 && y < size.1.saturating_sub(reserve) as f32
         };
-        let screen = |(x, y): (f32, f32)| {
-            let client_w = size.0.max(1) as f32;
-            let client_h = size.1.saturating_sub(reserve).max(1) as f32;
-            let [w, h] = aspect.map(|side| side as f32);
-            let scale = if self.pixels {
-                1.0
-            } else {
-                (client_w / w).min(client_h / h)
-            };
-            let pan = if self.pixels { self.pan } else { (0, 0) };
-            [
-                ((x - client_w * 0.5 - pan.0 as f32) / (w * scale) + 0.5).clamp(0.0, 1.0),
-                ((y - client_h * 0.5 - pan.1 as f32) / (h * scale) + 0.5).clamp(0.0, 1.0),
-            ]
-        };
+        let [left, top, width, height] = camera::image_rect(
+            picture_size,
+            (size.0, size.1.saturating_sub(reserve)),
+            self.viewport(),
+        );
+        let picture_point =
+            |(x, y): (f32, f32)| [(x - left) / width.max(1.0), (y - top) / height.max(1.0)];
+        let screen = |point| picture_point(point).map(|side| side.clamp(0.0, 1.0));
         let over_picture = mouse.is_some_and(inside_picture);
         if once(Key::F) {
             change.camera = Some(CameraAction::Focus(
@@ -539,7 +587,14 @@ impl Input {
             CursorStyle::ResizeLeftRight
         } else if self.panning {
             CursorStyle::ClosedHand
-        } else if hover.is_some() {
+        } else if self.gizmo_drag.is_some() {
+            CursorStyle::ClosedHand
+        } else if hover.is_some()
+            || mouse.is_some_and(|(x, y)| {
+                gizmo.is_some_and(|item| item.hit([x, y]).is_some())
+                    || inspector.is_some_and(|panel| panel.hit(x, y).is_some())
+            })
+        {
             CursorStyle::OpenHand
         } else {
             CursorStyle::Arrow
@@ -554,7 +609,24 @@ impl Input {
             change.redraw |= on_ruler(mouse) || on_ruler(self.mouse);
         }
         self.hovered = hover;
+        if gizmo.is_some() && self.mouse != mouse {
+            change.redraw = true;
+        }
 
+        if let Some(drag) = &self.gizmo_drag {
+            change.redraw |= mouse != self.mouse;
+            let position = mouse.or(self.mouse).map(|(x, y)| [x, y]);
+            let action = position.and_then(|point| drag.action(point, shift, ctrl));
+            if down {
+                if mouse != self.mouse {
+                    change.gizmo = Some(GizmoEvent::Preview(action));
+                }
+            } else {
+                change.gizmo = Some(GizmoEvent::Commit(action));
+                self.gizmo_drag = None;
+                native::capture(window, false);
+            }
+        }
         if let Some((x, y)) = mouse {
             if down && !self.mouse_down && !orbiting {
                 let click = layout
@@ -625,11 +697,39 @@ impl Input {
                         }
                         native::capture(window, true);
                     }
+                    None if inspector.is_some_and(|panel| panel.contains(x, y)) => {
+                        match inspector.and_then(|panel| panel.hit(x, y)) {
+                            Some(InspectorAction::Mode(mode)) => {
+                                self.set_gizmo_mode(mode);
+                                change.redraw = true;
+                            }
+                            Some(InspectorAction::Edit(action)) => change.edit = Some(action),
+                            None => (),
+                        }
+                    }
+                    None if !self.pixels
+                        && gizmo.is_some_and(|item| item.hit([x, y]).is_some()) =>
+                    {
+                        let item = gizmo.expect("gizmo hit");
+                        self.gizmo_drag = item.hit([x, y]).map(|handle| GizmoDrag {
+                            gizmo: item.clone(),
+                            handle,
+                            start: [x, y],
+                        });
+                        clock.seek(displayed_frame, now);
+                        clock.set_paused(true, now);
+                        native::capture(window, true);
+                    }
                     None if self.pixels && y < size.1.saturating_sub(reserve) as f32 => {
                         self.panning = true;
                         native::capture(window, true);
                     }
-                    None => (),
+                    None => {
+                        let point = picture_point((x, y));
+                        if over_picture && point.iter().all(|side| (0.0..1.0).contains(side)) {
+                            change.pick = Some(point);
+                        }
+                    }
                 }
             }
             if down
@@ -806,17 +906,58 @@ impl Input {
     }
 }
 
-pub(super) use native::{clipboard, prepare, scale, screen};
+pub(super) use native::{
+    Hwnd, LiveSubclass, client_size, client_size_hwnd, clipboard, hwnd, poll_events, prepare,
+    scale, scale_hwnd, screen, set_title_hwnd,
+};
 
 #[cfg(windows)]
 mod native {
     use minifb::Window;
+    use std::cell::Cell;
     use std::ffi::c_void;
+    use std::ptr;
 
     type Handle = *mut c_void;
     const GWL_STYLE: i32 = -16;
+    const GWLP_WNDPROC: i32 = -4;
     const OVERLAPPED: i32 = 0x00cf0000;
     const UPDATE: u32 = 0x0020 | 0x0004 | 0x0010;
+    const WM_SIZE: u32 = 0x0005;
+    const WM_ACTIVATE: u32 = 0x0006;
+    const WM_ERASEBKGND: u32 = 0x0014;
+    const WM_TIMER: u32 = 0x0113;
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_ENTERSIZEMOVE: u32 = 0x0231;
+    const WM_EXITSIZEMOVE: u32 = 0x0232;
+    const WM_DPICHANGED: u32 = 0x02e0;
+    const MK_LBUTTON: usize = 0x0001;
+    const SIZE_MINIMIZED: usize = 1;
+    const LIVE_TIMER_ID: usize = 0x5245_4e44;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(in crate::commands::play) struct Hwnd(Handle);
+
+    impl Hwnd {
+        pub(in crate::commands::play) fn raw(self) -> Handle {
+            self.0
+        }
+    }
+
+    pub(in crate::commands::play) fn hwnd(window: &Window) -> Hwnd {
+        Hwnd(window.get_window_handle())
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -844,9 +985,24 @@ mod native {
         fn GetSystemMetrics(index: i32) -> i32;
         fn SetCapture(window: Handle) -> Handle;
         fn ReleaseCapture() -> i32;
+        fn GetCursorPos(point: *mut Point) -> i32;
+        fn ScreenToClient(window: Handle, point: *mut Point) -> i32;
+        fn GetClientRect(window: Handle, rect: *mut Rect) -> i32;
         fn GetWindowRect(window: Handle, rect: *mut Rect) -> i32;
         fn GetWindowLongW(window: Handle, index: i32) -> i32;
         fn SetWindowLongW(window: Handle, index: i32, value: i32) -> i32;
+        fn SetWindowLongPtrW(window: Handle, index: i32, value: isize) -> isize;
+        fn CallWindowProcW(
+            prev: isize,
+            window: Handle,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize;
+        fn SetTimer(window: Handle, id: usize, elapse_ms: u32, proc: Handle) -> usize;
+        fn KillTimer(window: Handle, id: usize) -> i32;
+        fn SetWindowTextW(window: Handle, text: *const u16) -> i32;
+        fn FillRect(dc: Handle, rect: *const Rect, brush: Handle) -> i32;
         fn MonitorFromWindow(window: Handle, flags: u32) -> Handle;
         fn GetMonitorInfoW(monitor: Handle, info: *mut Monitor) -> i32;
         fn SetWindowPos(
@@ -858,6 +1014,227 @@ mod native {
             h: i32,
             flags: u32,
         ) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn CreateSolidBrush(color: u32) -> Handle;
+        fn DeleteObject(object: Handle) -> i32;
+    }
+
+    struct SubclassState {
+        hwnd: Handle,
+        prev_proc: isize,
+        bg_brush: Handle,
+        in_modal: bool,
+        busy: bool,
+        posted_active: bool,
+        posted_mouse: Option<(f32, f32)>,
+        posted_down: bool,
+        callback: *mut dyn FnMut(bool),
+    }
+
+    fn is_posted_mouse(window: Handle, x: i32, y: i32) -> bool {
+        let mut cursor = Point::default();
+        if unsafe { GetCursorPos(&mut cursor) != 0 && ScreenToClient(window, &mut cursor) != 0 } {
+            (cursor.x - x).abs() > 2 || (cursor.y - y).abs() > 2
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn posted_mouse() -> Option<((f32, f32), bool)> {
+        let state_ptr = SUBCLASS.with(Cell::get);
+        if state_ptr.is_null() {
+            return None;
+        }
+        let state = unsafe { &*state_ptr };
+        state
+            .posted_active
+            .then_some(state.posted_mouse.map(|pt| (pt, state.posted_down)))
+            .flatten()
+    }
+
+    thread_local! {
+        static SUBCLASS: Cell<*mut SubclassState> = const { Cell::new(ptr::null_mut()) };
+    }
+
+    unsafe extern "system" fn live_wndproc(
+        window: Handle,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        let state_ptr = SUBCLASS.with(Cell::get);
+        if state_ptr.is_null() {
+            return 0;
+        }
+        let state = unsafe { &mut *state_ptr };
+        if state.hwnd != window {
+            return unsafe { CallWindowProcW(state.prev_proc, window, msg, wparam, lparam) };
+        }
+        let invoke = |state: &mut SubclassState, resized: bool| {
+            if state.busy || state.callback.is_null() {
+                return;
+            }
+            state.busy = true;
+            unsafe { (&mut *state.callback)(resized) };
+            state.busy = false;
+        };
+        match msg {
+            WM_ACTIVATE if (wparam & 0xffff) != 0 => {
+                state.posted_active = false;
+                state.posted_mouse = None;
+                state.posted_down = false;
+                unsafe { CallWindowProcW(state.prev_proc, window, msg, wparam, lparam) }
+            }
+            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
+                let x = (lparam & 0xffff) as i16 as i32;
+                let y = ((lparam >> 16) & 0xffff) as i16 as i32;
+                if state.posted_active || is_posted_mouse(window, x, y) {
+                    state.posted_active = true;
+                    state.posted_mouse = Some((x as f32, y as f32));
+                    state.posted_down = match msg {
+                        WM_LBUTTONDOWN => true,
+                        WM_LBUTTONUP => false,
+                        _ => (wparam & MK_LBUTTON) != 0,
+                    };
+                }
+                unsafe { CallWindowProcW(state.prev_proc, window, msg, wparam, lparam) }
+            }
+            WM_ERASEBKGND => {
+                let mut rect = Rect::default();
+                unsafe {
+                    if GetClientRect(window, &mut rect) != 0 && !state.bg_brush.is_null() {
+                        FillRect(wparam as Handle, &rect, state.bg_brush);
+                    }
+                }
+                1
+            }
+            WM_ENTERSIZEMOVE => {
+                state.in_modal = true;
+                unsafe { SetTimer(window, LIVE_TIMER_ID, 8, ptr::null_mut()) };
+                unsafe { CallWindowProcW(state.prev_proc, window, msg, wparam, lparam) }
+            }
+            WM_EXITSIZEMOVE => {
+                state.in_modal = false;
+                unsafe { KillTimer(window, LIVE_TIMER_ID) };
+                let result =
+                    unsafe { CallWindowProcW(state.prev_proc, window, msg, wparam, lparam) };
+                invoke(state, true);
+                result
+            }
+            WM_TIMER if wparam == LIVE_TIMER_ID => {
+                invoke(state, false);
+                0
+            }
+            WM_SIZE => {
+                let result =
+                    unsafe { CallWindowProcW(state.prev_proc, window, msg, wparam, lparam) };
+                if wparam != SIZE_MINIMIZED {
+                    invoke(state, true);
+                }
+                result
+            }
+            WM_DPICHANGED => {
+                let suggested = lparam as *const Rect;
+                if !suggested.is_null() {
+                    let r = unsafe { *suggested };
+                    unsafe {
+                        SetWindowPos(
+                            window,
+                            ptr::null_mut(),
+                            r.left,
+                            r.top,
+                            r.right - r.left,
+                            r.bottom - r.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                let result =
+                    unsafe { CallWindowProcW(state.prev_proc, window, msg, wparam, lparam) };
+                invoke(state, true);
+                result
+            }
+            _ => unsafe { CallWindowProcW(state.prev_proc, window, msg, wparam, lparam) },
+        }
+    }
+
+    pub(in crate::commands::play) struct LiveSubclass {
+        state: Box<SubclassState>,
+    }
+
+    impl LiveSubclass {
+        pub(in crate::commands::play) fn install(window: &Window) -> Self {
+            let handle = window.get_window_handle();
+            // Dark window background (#0B0D0F) prevents white flash during rapid resize.
+            let bg_brush = unsafe { CreateSolidBrush(0x000f_0d0b) };
+            let mut state = Box::new(SubclassState {
+                hwnd: handle,
+                prev_proc: 0,
+                bg_brush,
+                in_modal: false,
+                busy: false,
+                posted_active: false,
+                posted_mouse: None,
+                posted_down: false,
+                callback: ptr::null_mut::<fn(bool)>() as *mut dyn FnMut(bool),
+            });
+            let prev = unsafe {
+                SetWindowLongPtrW(handle, GWLP_WNDPROC, live_wndproc as *const () as isize)
+            };
+            state.prev_proc = prev;
+            SUBCLASS.with(|cell| cell.set(&mut *state as *mut SubclassState));
+            Self { state }
+        }
+    }
+
+    impl Drop for LiveSubclass {
+        fn drop(&mut self) {
+            unsafe {
+                KillTimer(self.state.hwnd, LIVE_TIMER_ID);
+                if self.state.prev_proc != 0 {
+                    SetWindowLongPtrW(self.state.hwnd, GWLP_WNDPROC, self.state.prev_proc);
+                }
+                if !self.state.bg_brush.is_null() {
+                    DeleteObject(self.state.bg_brush);
+                }
+            }
+            SUBCLASS.with(|cell| {
+                if cell.get() == (&mut *self.state as *mut SubclassState) {
+                    cell.set(ptr::null_mut());
+                }
+            });
+        }
+    }
+
+    pub(in crate::commands::play) fn poll_events(
+        window: &mut Window,
+        on_live: &mut dyn FnMut(bool),
+    ) {
+        let state_ptr = SUBCLASS.with(Cell::get);
+        if state_ptr.is_null() {
+            window.update();
+            return;
+        }
+        struct Reset(*mut SubclassState);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                unsafe {
+                    (*self.0).callback = ptr::null_mut::<fn(bool)>() as *mut dyn FnMut(bool);
+                }
+            }
+        }
+        unsafe {
+            // Erase lifetime only for the duration of `window.update()`; Reset clears it on exit.
+            (*state_ptr).callback =
+                std::mem::transmute::<*mut dyn FnMut(bool), *mut (dyn FnMut(bool) + 'static)>(
+                    on_live as *mut dyn FnMut(bool),
+                );
+        }
+        let _reset = Reset(state_ptr);
+        window.update();
     }
 
     pub(super) fn animations_enabled() -> bool {
@@ -873,11 +1250,43 @@ mod native {
         }
     }
 
-    pub(in crate::commands::play) fn scale(window: &Window) -> f32 {
+    pub(in crate::commands::play) fn client_size_hwnd(hwnd: Hwnd) -> (usize, usize) {
+        let mut rect = Rect::default();
+        if unsafe { GetClientRect(hwnd.raw(), &mut rect) } != 0 {
+            (
+                (rect.right - rect.left).max(0) as usize,
+                (rect.bottom - rect.top).max(0) as usize,
+            )
+        } else {
+            (0, 0)
+        }
+    }
+
+    pub(in crate::commands::play) fn client_size(window: &Window) -> (usize, usize) {
+        let size = client_size_hwnd(hwnd(window));
+        if size.0 > 0 && size.1 > 0 {
+            size
+        } else {
+            window.get_size()
+        }
+    }
+
+    pub(in crate::commands::play) fn scale_hwnd(hwnd: Hwnd) -> f32 {
         if option_env!("RENDOM_PLAY_IRIS_RASTER_PROOF") == Some("1") {
             return 1.0;
         }
-        unsafe { GetDpiForWindow(window.get_window_handle()).max(96) as f32 / 96.0 }
+        unsafe { GetDpiForWindow(hwnd.raw()).max(96) as f32 / 96.0 }
+    }
+
+    pub(in crate::commands::play) fn scale(window: &Window) -> f32 {
+        scale_hwnd(hwnd(window))
+    }
+
+    pub(in crate::commands::play) fn set_title_hwnd(hwnd: Hwnd, title: &str) {
+        let wide: Vec<u16> = title.encode_utf16().chain([0]).collect();
+        unsafe {
+            SetWindowTextW(hwnd.raw(), wide.as_ptr());
+        }
     }
 
     pub(in crate::commands::play) fn screen() -> (usize, usize, f32) {
@@ -996,13 +1405,41 @@ mod native {
     pub(super) fn animations_enabled() -> bool {
         true
     }
+    pub(super) fn posted_mouse() -> Option<((f32, f32), bool)> {
+        None
+    }
 
     use minifb::Window;
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(in crate::commands::play) struct Hwnd;
+
+    pub(in crate::commands::play) struct LiveSubclass;
+    impl LiveSubclass {
+        pub(in crate::commands::play) fn install(_: &Window) -> Self {
+            Self
+        }
+    }
+    pub(in crate::commands::play) fn hwnd(_: &Window) -> Hwnd {
+        Hwnd
+    }
+    pub(in crate::commands::play) fn poll_events(window: &mut Window, _: &mut dyn FnMut(bool)) {
+        window.update();
+    }
     pub(in crate::commands::play) fn prepare() {}
+    pub(in crate::commands::play) fn client_size_hwnd(_: Hwnd) -> (usize, usize) {
+        (0, 0)
+    }
+    pub(in crate::commands::play) fn client_size(window: &Window) -> (usize, usize) {
+        window.get_size()
+    }
+    pub(in crate::commands::play) fn scale_hwnd(_: Hwnd) -> f32 {
+        1.0
+    }
     pub(in crate::commands::play) fn scale(_: &Window) -> f32 {
         1.0
     }
+    pub(in crate::commands::play) fn set_title_hwnd(_: Hwnd, _: &str) {}
     #[derive(Default)]
     pub(super) struct Display;
     pub(in crate::commands::play) fn screen() -> (usize, usize, f32) {
