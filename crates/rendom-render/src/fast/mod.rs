@@ -529,7 +529,12 @@ impl<'a> Fast<'a> {
         batch.push(with_library(bounce.define("BOUNCE_FILTER", 1)));
         if soft_shadows {
             let visibility = with_library(shaders.engine("fast/soft_shadow_grid.slang"));
-            batch.push(visibility.clone().define("FILTER_GRID", 0));
+            batch.push(
+                visibility
+                    .clone()
+                    .define("MESHES", u32::from(has_meshes))
+                    .define("FILTER_GRID", 0),
+            );
             batch.push(visibility.define("FILTER_GRID", 1));
         }
         for spec in &surf_specs {
@@ -1657,7 +1662,7 @@ impl<'a> Fast<'a> {
             let sampled = passes.temp_buffer("area shadow samples", bytes);
             let across = passes.temp_buffer("area shadow horizontal", bytes);
             let filtered = passes.temp_buffer("area shadow filtered", bytes);
-            Bind::new(&mut passes, "fast area shadow trace", trace)
+            let mut area_trace = Bind::new(&mut passes, "fast area shadow trace", trace)
                 .constants("frame", &stage.frame)
                 .constants("sparams", &sparams_primary)
                 .read("hits", hits)
@@ -1665,9 +1670,11 @@ impl<'a> Fast<'a> {
                 .read("lamps", stage.lamps)
                 .read("planes", raster.planes)
                 .read("landed", raster.landed)
-                .read("flying", raster.flying)
-                .write("area_out", sampled)
-                .threads(grid);
+                .read("flying", raster.flying);
+            if let Some([faces, _]) = mesh_faces {
+                area_trace = area_trace.read("face_normals", faces);
+            }
+            area_trace.write("area_out", sampled).threads(grid);
             for (axis, (input, output)) in
                 [(sampled, across), (across, filtered)].into_iter().enumerate()
             {

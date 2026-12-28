@@ -10,10 +10,14 @@ RWStructuredBuffer<AreaVisibility> area_out;
 #if FILTER_GRID
 StructuredBuffer<AreaVisibility> area_in;
 #else
+#include "sky_probe.slang"
 StructuredBuffer<LookStage> stage;
 StructuredBuffer<Lamp> lamps;
+#if MESHES
+StructuredBuffer<uint> face_normals;
+#endif
 
-float3 visibilitySample(Hit h, uint2 cell, uint light)
+float3 visibilitySample(Hit h, uint2 cell, uint light, uint packed_face)
 {
     const bool key = light == AREA_KEY;
     float3 from = off_surface(h, 0.0, h.normal);
@@ -61,7 +65,12 @@ float3 visibilitySample(Hit h, uint2 cell, uint light)
         float end = key ? FARTHEST : length(sample);
         float3 dir = key ? normalize(sample) : sample / end;
         if (dot(h.normal, dir) <= 0.0) continue;
+#if MESHES
+        float local = localSelfSkip(h, dir, packed_face == LOD_RECEIVER_FACE);
+        float t = local > 0.0 ? lodClosestBlocker(h, from, dir, end, local) : closestBlocker(from, dir, end);
+#else
         float t = closestBlocker(from, dir, end);
+#endif
         if (t == end)
         {
             visible += 1.0;
@@ -128,11 +137,15 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         uint packed = pack_normal(h.normal);
         sample.guide = {h.distance, dot(unpack_normal(packed), h.place - frame.eye), h.object, packed};
+        uint packed_face = 0u;
+#if MESHES
+        packed_face = face_normals[index_of(areaPixel(id.xy))];
+#endif
         for (uint i = 0u; i < 2u; ++i)
         {
             uint light = sparams.soft_shadows[i];
             if (light == NONE) break;
-            float3 result = visibilitySample(h, id.xy, light);
+            float3 result = visibilitySample(h, id.xy, light, packed_face);
             sample.lit[i] = result.x;
             sample.penumbra[i] = result.y;
             sample.near_blocker[i] = result.z;
