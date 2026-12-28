@@ -655,8 +655,8 @@ fn worley_pebble(p: Vec3, scale_inv_m: f32, seed: u32) -> f32 {
         }
     }
     let edge = (f2.sqrt() - f1.sqrt()).clamp(0.0, 1.0);
-    // Smooth domed leather pebble crown with crisp micro-crease between pebbles.
-    let t = (edge / 0.28).clamp(0.0, 1.0);
+    // Gentle domed fine-leather pebble crown (soft transitions, no harsh crumb pits).
+    let t = (edge / 0.42).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
@@ -719,12 +719,13 @@ pub fn bake_ball_leather_maps(
         let d_smooth = pg.smooth_edge_distance(dir, params.radius_m);
         let (d_edge, s_edge, _) = pg.nearest_edge_coords(dir, params.radius_m);
 
-        // 1. Two-scale pebbled leather grain wrapping all the way down into the seam crease.
-        let coarse = worley_pebble(local, 660.0, 17);
-        let fine = worley_pebble(local, 1550.0, 91);
-        let grain_fade = 0.20 + 0.80 * (d_smooth / 0.0008).clamp(0.0, 1.0);
-        let pebble = (0.72 * coarse + 0.28 * fine) * grain_fade;
-        let grain_h = 0.00016 * pebble;
+        // 1. Fine, shallow two-scale pebbled leather grain (~0.9 mm micro-pebbles, ~1/3 height so
+        // raking light reads as supple satin match-ball leather rather than coarse crumbs).
+        let coarse = worley_pebble(local, 1080.0, 17);
+        let fine = worley_pebble(local, 2350.0, 91);
+        let grain_fade = 0.25 + 0.75 * (d_smooth / 0.0008).clamp(0.0, 1.0);
+        let pebble = (0.70 * coarse + 0.30 * fine) * grain_fade;
+        let grain_h = 0.000050 * pebble;
 
         // 2. Thin dark seam groove with short, fine stitches (~3 mm pitch, ~0.5 mm thick) tucked
         // strictly inside the groove floor (no ribs across the bevel slope).
@@ -774,7 +775,7 @@ pub fn bake_ball_leather_maps(
         })
         .collect();
 
-    let eps = 0.00022_f32; // 0.22 mm finite-difference step for sharp leather & stitch normals
+    let eps = 0.00028_f32; // 0.28 mm finite-difference step for supple leather & seam normals
 
     let baked: Vec<Option<[[u8; 4]; 4]>> = texels
         .par_iter()

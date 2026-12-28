@@ -186,6 +186,14 @@ pub struct ReliefModelInput {
     pub yaw_deg: f32,
     /// Uniform scale multiplier (1.0 = native size).
     pub scale: f32,
+    /// Mirror horizontally across X (reverses facing/stride direction).
+    pub mirror_x: bool,
+    /// Depth shift in metres (positive moves figure forward toward the viewer, in front of neighbours).
+    pub depth_offset_m: f32,
+    /// Extra horizontal composition shift along X in metres.
+    pub x_offset_m: f32,
+    /// Vertical ground-line offset along Z in metres.
+    pub z_offset_m: f32,
 }
 
 /// Options for Weyrich/Kerber gradient-domain bas-relief compression.
@@ -267,8 +275,8 @@ pub fn models_to_relief_height(
         ));
     }
 
-    // Pose, yaw, scale, and lay models neatly standing in a row along X with feet at Z = 0.
-    let mut posed_meshes: Vec<(Vec<Vec3>, Vec<[u32; 3]>, [Vec3; 2])> =
+    // Pose, yaw, mirror, scale, and lay models neatly standing on Z = 0.
+    let mut posed_meshes: Vec<(Vec<Vec3>, Vec<[u32; 3]>, [Vec3; 2], f32, f32)> =
         Vec::with_capacity(models.len());
     let mut max_h = 1e-4_f32;
     for inp in models {
@@ -277,8 +285,20 @@ pub fn models_to_relief_height(
         let mut pts: Vec<Vec3> = m
             .corners
             .iter()
-            .map(|c| scale(rotate_z(c.place, inp.yaw_deg), sc))
+            .map(|c| {
+                let mut p = scale(rotate_z(c.place, inp.yaw_deg), sc);
+                if inp.mirror_x {
+                    p[0] = -p[0];
+                }
+                p
+            })
             .collect();
+        let mut tris = m.triangles;
+        if inp.mirror_x {
+            for tri in &mut tris {
+                tri.swap(1, 2);
+            }
+        }
         let mut lo = [f32::INFINITY; 3];
         let mut hi = [f32::NEG_INFINITY; 3];
         for &p in &pts {
@@ -287,27 +307,31 @@ pub fn models_to_relief_height(
                 hi[k] = hi[k].max(p[k]);
             }
         }
-        // Center X/Y on 0 and stand feet on Z = 0.
+        // Center X/Y on 0 and stand feet on Z = z_offset_m; apply depth_offset_m toward front (-Y).
         let cx = 0.5 * (lo[0] + hi[0]);
         let cy = 0.5 * (lo[1] + hi[1]);
         let z0 = lo[2];
         for p in &mut pts {
             p[0] -= cx;
-            p[1] -= cy;
-            p[2] -= z0;
+            p[1] = (p[1] - cy) - inp.depth_offset_m;
+            p[2] = (p[2] - z0) + inp.z_offset_m;
         }
         let b = [
-            [lo[0] - cx, lo[1] - cy, 0.0],
-            [hi[0] - cx, hi[1] - cy, hi[2] - z0],
+            [lo[0] - cx, lo[1] - cy - inp.depth_offset_m, inp.z_offset_m],
+            [
+                hi[0] - cx,
+                hi[1] - cy - inp.depth_offset_m,
+                hi[2] - z0 + inp.z_offset_m,
+            ],
         ];
-        max_h = max_h.max(b[1][2]);
-        posed_meshes.push((pts, m.triangles, b));
+        max_h = max_h.max(b[1][2] - b[0][2]);
+        posed_meshes.push((pts, tris, b, inp.x_offset_m, inp.depth_offset_m));
     }
 
-    // Arrange side-by-side along X with uniform sculptural spacing.
-    let gap = max_h * gap_fraction.clamp(0.02, 0.5);
+    // Arrange side-by-side along X; negative gap_fraction allows natural overlapping frieze processions.
+    let gap = max_h * gap_fraction.clamp(-0.35, 0.5);
     let mut total_w = 0.0_f32;
-    for (idx, (_, _, b)) in posed_meshes.iter().enumerate() {
+    for (idx, (_, _, b, _, _)) in posed_meshes.iter().enumerate() {
         total_w += (b[1][0] - b[0][0]).max(1e-4);
         if idx + 1 < posed_meshes.len() {
             total_w += gap;
@@ -316,9 +340,9 @@ pub fn models_to_relief_height(
     let mut cursor_x = -0.5 * total_w;
     let mut all_lo = [f32::INFINITY; 3];
     let mut all_hi = [f32::NEG_INFINITY; 3];
-    for (pts, _, b) in &mut posed_meshes {
+    for (pts, _, b, x_off, _) in &mut posed_meshes {
         let w = (b[1][0] - b[0][0]).max(1e-4);
-        let dx = cursor_x - b[0][0];
+        let dx = cursor_x - b[0][0] + *x_off;
         for p in pts.iter_mut() {
             p[0] += dx;
             for k in 0..3 {
@@ -329,35 +353,35 @@ pub fn models_to_relief_height(
         cursor_x += w + gap;
     }
 
-    // Frame the row inside [width x height] with clean top/bottom/side margins.
+    // Frame the row inside [width x height]: feet near bottom moulding, heads near upper edge.
     let span_x = (all_hi[0] - all_lo[0]).max(1e-4);
     let span_z = (all_hi[2] - all_lo[2]).max(1e-4);
-    let margin_x = 0.05 * width as f32;
-    let margin_y = 0.07 * height as f32;
+    let margin_x = 0.035 * width as f32;
+    let margin_top = 0.045 * height as f32;
+    let margin_bot = 0.030 * height as f32;
     let usable_w = (width as f32 - 2.0 * margin_x).max(1.0);
-    let usable_h = (height as f32 - 2.0 * margin_y).max(1.0);
-    // Preserve aspect ratio if single/few models, or fill frieze band cleanly horizontally.
+    let usable_h = (height as f32 - margin_top - margin_bot).max(1.0);
     let sx = usable_w / span_x;
     let sz = usable_h / span_z;
     let scale_px = sx.min(sz);
     let cx = 0.5 * (all_lo[0] + all_hi[0]);
-    let cz = 0.5 * (all_lo[2] + all_hi[2]);
     let ox = 0.5 * width as f32;
-    let oy = 0.5 * height as f32;
+    // Anchor feet at `height - margin_bot` and let tallest heads approach `margin_top`.
+    let foot_y = height as f32 - margin_bot;
 
     // Front orthographic Z-buffer: closer to camera (-Y) = larger relief depth (`-y`).
     let npix = (width * height) as usize;
     let mut depth = vec![f32::NEG_INFINITY; npix];
     let mut mask = vec![false; npix];
 
-    for (pts, tris, _) in &posed_meshes {
+    for (pts, tris, _, _, _) in &posed_meshes {
         for &[ia, ib, ic] in tris {
             let tri3 = [pts[ia as usize], pts[ib as usize], pts[ic as usize]];
             let proj = tri3.map(|p| {
                 [
                     ox + (p[0] - cx) * scale_px,
-                    oy - (p[2] - cz) * scale_px, // +Z is up -> smaller pixel y
-                    -p[1],                       // front (-Y) has larger depth value!
+                    foot_y - (p[2] - all_lo[2]) * scale_px, // +Z is up -> smaller pixel y
+                    -p[1],                                  // front (-Y) has larger depth value!
                 ]
             });
             raster_rect_triangle(width, height, proj, |idx, w| {
@@ -1596,71 +1620,98 @@ pub fn bake_relief_maps_at(
     let padding = (size / 128).clamp(4, 10);
     let texels = atlas_texels(mesh, size)?;
 
-    // Fine residual height = full height minus macro-displaced smooth height (plus full high-res
-    // gradients for razor-crisp silhouettes and carved folds!).
+    // Gently anti-aliased full-resolution heightfield (1.2 px Gaussian kills raw pixel stairsteps
+    // while keeping fingers, lapels, folds, and overlapping silhouettes razor-crisp).
     let wrap_x = matches!(surface, Some(ReliefSurface::Cylinder { .. }));
-    let h_macro = blur_height(height, opts.macro_blur_px, wrap_x);
+    let h_fine = blur_height(height, 1.2, wrap_x);
     let depth_m = opts.depth_mm.max(0.0) * 0.001;
-    let fine_scale = depth_m;
 
-    // Precompute horizon-based cavity occlusion on the height image once (8 compass directions).
-    let ao_img = compute_relief_ao(height, depth_m, surface, wrap_x);
+    // Precompute horizon-based cavity occlusion and gently smooth it (no harsh 1-px outline rings).
+    let ao_raw = compute_relief_ao(height, depth_m, surface, wrap_x);
+    let ao_img = blur_height(&ao_raw, 1.6, wrap_x);
 
-    // Map any 3D surface point to relief UV `(u, v)` + physical metre span `(span_u, span_v)`.
-    let map_point = |world_p: Vec3, uv: [f32; 2]| -> Option<(f32, f32, f32, f32)> {
-        let p = sub(world_p, relief_origin);
-        match surface {
-            Some(&ReliefSurface::Cylinder {
-                bottom_radius_m,
-                top_radius_m,
-                height_m,
-                band_margin_m,
-                tile_x,
-                ..
-            }) => {
-                let hz = 0.5 * height_m;
-                let z0 = -hz + band_margin_m;
-                let z1 = hz - band_margin_m;
-                if p[2] < z0 || p[2] > z1 {
-                    return None;
+    // Map any 3D surface point to relief UV `(u, v)`, physical spans `(span_u, span_v)`,
+    // and exact undisplaced world-space basis `(n_base, e_u, e_v)` so the target normal projects
+    // cleanly into the displaced triangle's `(t, b, n)` tangent frame with zero ringing or sign flip!
+    let map_point =
+        |world_p: Vec3, uv: [f32; 2], n: Vec3, t: Vec3, b: Vec3| -> Option<(f32, f32, f32, f32, Vec3, Vec3, Vec3)> {
+            let p = sub(world_p, relief_origin);
+            match surface {
+                Some(&ReliefSurface::Cylinder {
+                    bottom_radius_m,
+                    top_radius_m,
+                    height_m,
+                    band_margin_m,
+                    tile_x,
+                    ..
+                }) => {
+                    let hz = 0.5 * height_m;
+                    let z0 = -hz + band_margin_m;
+                    let z1 = hz - band_margin_m;
+                    if p[2] < z0 || p[2] > z1 {
+                        return None;
+                    }
+                    let s = ((p[2] - z0) / (z1 - z0).max(1e-4)).clamp(0.0, 1.0);
+                    let theta = p[1].atan2(p[0]); // -pi..pi
+                    let u_frac = ((theta + PI) / TAU).rem_euclid(1.0);
+                    let tiles = tile_x.max(1) as f32;
+                    let r_avg = 0.5 * (bottom_radius_m + top_radius_m);
+                    let (st, ct) = theta.sin_cos();
+                    let slope_r = (bottom_radius_m - top_radius_m) / height_m.max(1e-4);
+                    let n_base = normalize([ct, st, slope_r]);
+                    let e_u = [-st, ct, 0.0];
+                    let e_v = normalize(cross(n_base, e_u));
+                    Some((
+                        (u_frac * tiles).rem_euclid(1.0),
+                        1.0 - s,
+                        TAU * r_avg / tiles,
+                        (z1 - z0).max(1e-4),
+                        n_base,
+                        e_u,
+                        e_v,
+                    ))
                 }
-                let s = ((p[2] - z0) / (z1 - z0).max(1e-4)).clamp(0.0, 1.0);
-                let theta = p[1].atan2(p[0]); // -pi..pi
-                let u_frac = ((theta + PI) / TAU).rem_euclid(1.0);
-                let tiles = tile_x.max(1) as f32;
-                let r_avg = 0.5 * (bottom_radius_m + top_radius_m);
-                Some((
-                    (u_frac * tiles).rem_euclid(1.0),
-                    1.0 - s,
-                    TAU * r_avg / tiles,
-                    (z1 - z0).max(1e-4),
-                ))
-            }
-            Some(&ReliefSurface::Plate {
-                width_m,
-                height_m,
-                thickness_m,
-                bevel_mm,
-                ..
-            }) => {
-                let ht = 0.5 * thickness_m;
-                if p[1] > -ht + 0.002 {
-                    return None;
+                Some(&ReliefSurface::Plate {
+                    width_m,
+                    height_m,
+                    thickness_m,
+                    bevel_mm,
+                    ..
+                }) => {
+                    let ht = 0.5 * thickness_m;
+                    if p[1] > -ht + 0.002 {
+                        return None;
+                    }
+                    let b_m = bevel_mm.max(1.0) * 0.001;
+                    let iw = (0.5 * width_m - b_m).max(1e-4);
+                    let ih = (0.5 * height_m - b_m).max(1e-4);
+                    let u = ((p[0] + iw) / (2.0 * iw)).clamp(0.0, 1.0);
+                    let v = 1.0 - ((p[2] + ih) / (2.0 * ih)).clamp(0.0, 1.0);
+                    Some((
+                        u,
+                        v,
+                        2.0 * iw,
+                        2.0 * ih,
+                        [0.0, -1.0, 0.0],
+                        [1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0],
+                    ))
                 }
-                let b = bevel_mm.max(1.0) * 0.001;
-                let iw = (0.5 * width_m - b).max(1e-4);
-                let ih = (0.5 * height_m - b).max(1e-4);
-                let u = ((p[0] + iw) / (2.0 * iw)).clamp(0.0, 1.0);
-                let v = 1.0 - ((p[2] + ih) / (2.0 * ih)).clamp(0.0, 1.0);
-                Some((u, v, 2.0 * iw, 2.0 * ih))
+                None => {
+                    let sz = mesh.size();
+                    let span = sz[0].max(sz[1]).max(sz[2]).max(0.1);
+                    Some((
+                        uv[0].clamp(0.0, 1.0),
+                        (1.0 - uv[1]).clamp(0.0, 1.0),
+                        span,
+                        span,
+                        n,
+                        t,
+                        b,
+                    ))
+                }
             }
-            None => {
-                let sz = mesh.size();
-                let span = sz[0].max(sz[1]).max(sz[2]).max(0.1);
-                Some((uv[0].clamp(0.0, 1.0), (1.0 - uv[1]).clamp(0.0, 1.0), span, span))
-            }
-        }
-    };
+        };
 
     let baked: Vec<Option<[[u8; 4]; 4]>> = texels
         .par_iter()
@@ -1674,43 +1725,70 @@ pub fn bake_relief_maps_at(
             let (t, b) = tangent(c3, n);
             let uv = std::array::from_fn(|i| dot(c3.map(|c| c.uv[i]), texel.weight));
 
-            // Natural weathered travertine stone micro-grain (evaluated everywhere in 3D).
-            let vein = (p[2] * 38.0 + 1.4 * (p[0] * 17.0 + p[1] * 19.0).sin()).sin();
-            let pore = (p[0] * 140.0 + (p[2] * 95.0).sin()).sin()
-                * (p[1] * 155.0).cos()
-                * (p[2] * 130.0).sin();
-            let stone_tone = 0.94 + 0.05 * vein + 0.04 * pore;
+            // Natural non-periodic multi-octave 3D travertine stone micro-grain (zero waffle grid!).
+            let n_coarse = stone_fbm3(scale(p, 11.0), 17);
+            let n_mid = stone_fbm3(scale(p, 37.0), 53);
+            let n_fine = stone_fbm3(scale(p, 125.0), 97);
+            let bed = (p[2] * 26.0 + 3.2 * n_coarse).sin() * 0.5 + 0.5;
+            let stone_tone = 0.91 + 0.07 * bed + 0.05 * (n_mid - 0.5) + 0.04 * (n_fine - 0.5);
 
-            let (dh_du_m, dh_dv_m, ao, on_relief) = if let Some((ru, rv, su, sv)) = map_point(p, uv)
-            {
-                let du = 1.0 / height.width as f32;
-                let dv = 1.0 / height.height as f32;
-                // Residual fine height: full high-res relief minus macro-displaced height
-                // (so we never double-count the macro slope already in the vertex normals!).
-                let fine_at = |uu: f32, vv: f32| -> f32 {
-                    let hf = height.sample_bilinear(uu, vv, wrap_x);
-                    let hm = h_macro.sample_bilinear(uu, vv, wrap_x);
-                    // Keep 100% of fine residual + remaining undisplaced macro share!
-                    let rem = 1.0 - opts.displace_share.clamp(0.0, 1.0);
-                    fine_scale * ((hf - hm) + rem * hm)
+            // Isotropic organic micro-pitted stone normal perturbation (zero grid).
+            let eps_s = 0.0025_f32;
+            let h_s0 = 0.55 * n_mid + 0.45 * n_fine;
+            let h_st = 0.55 * stone_fbm3(scale(add(p, scale(t, eps_s)), 37.0), 53)
+                + 0.45 * stone_fbm3(scale(add(p, scale(t, eps_s)), 125.0), 97);
+            let h_sb = 0.55 * stone_fbm3(scale(add(p, scale(b, eps_s)), 37.0), 53)
+                + 0.45 * stone_fbm3(scale(add(p, scale(b, eps_s)), 125.0), 97);
+            let grain_du = 0.045 * (h_st - h_s0) / 0.18;
+            let grain_dv = 0.045 * (h_sb - h_s0) / 0.18;
+
+            let (high_n, ao, on_relief) =
+                if let Some((ru, rv, su, sv, n_base, e_u, e_v)) = map_point(p, uv, n, t, b) {
+                    let du = 1.5 / height.width as f32;
+                    let dv = 1.5 / height.height as f32;
+                    let raw_du = (h_fine.sample_bilinear(ru + du, rv, wrap_x)
+                        - h_fine.sample_bilinear(ru - du, rv, wrap_x))
+                        * depth_m
+                        / (2.0 * du * su).max(1e-5);
+                    let raw_dv = (h_fine.sample_bilinear(ru, rv - dv, wrap_x)
+                        - h_fine.sample_bilinear(ru, rv + dv, wrap_x))
+                        * depth_m
+                        / (2.0 * dv * sv).max(1e-5);
+                    // Smooth soft-saturation of silhouette slope (never flips past grazing -> zero black beads!).
+                    let g_len = raw_du.hypot(raw_dv);
+                    let max_slope = 0.95_f32;
+                    let scale_g = if g_len > 1e-6 {
+                        (max_slope * (g_len / max_slope).tanh()) / g_len
+                    } else {
+                        1.0
+                    };
+                    let s_u = raw_du * scale_g;
+                    let s_v = raw_dv * scale_g;
+                    let relief_n = normalize(sub(
+                        sub(n_base, scale(e_u, s_u)),
+                        scale(e_v, s_v),
+                    ));
+                    let perturbed = normalize(sub(
+                        sub(relief_n, scale(t, grain_du)),
+                        scale(b, grain_dv),
+                    ));
+                    let ao_val = ao_img.sample_bilinear(ru, rv, wrap_x);
+                    (perturbed, ao_val, true)
+                } else {
+                    let perturbed = normalize(sub(
+                        sub(n, scale(t, grain_du)),
+                        scale(b, grain_dv),
+                    ));
+                    (perturbed, 1.0, false)
                 };
-                let d_u = (fine_at(ru + du, rv) - fine_at(ru - du, rv)) / (2.0 * du * su).max(1e-5);
-                let d_v = (fine_at(ru, rv - dv) - fine_at(ru, rv + dv)) / (2.0 * dv * sv).max(1e-5);
-                let ao_val = ao_img.sample_bilinear(ru, rv, wrap_x);
-                (d_u, d_v, ao_val, true)
-            } else {
-                (0.0, 0.0, 1.0, false)
-            };
 
-            // Add subtle stone micro-grain normal perturbation everywhere.
-            let grain_du = 0.06 * (p[0] * 210.0 + p[1] * 170.0).cos() * (p[2] * 185.0).sin();
-            let grain_dv = 0.06 * (p[2] * 230.0 - p[0] * 160.0).sin();
-            let gx = (dh_du_m + grain_du).clamp(-1.8, 1.8);
-            let gy = (dh_dv_m + grain_dv).clamp(-1.8, 1.8);
-
-            // Tangent-space normal: T points along +u, B points along +v (upward on plate/cylinder).
-            let tn = normalize([-gx, -gy, 1.0]);
-            let _ = (t, b);
+            // Project exact world target normal into the displaced mesh's `(t, b, n)` tangent frame!
+            // This automatically cancels the displaced mesh's macro slope with zero ringing or sign flip.
+            let tn = normalize([
+                dot(t, high_n),
+                dot(b, high_n),
+                dot(n, high_n).max(0.20),
+            ]);
             let enc_n = [
                 byte(0.5 * (tn[0] + 1.0)),
                 byte(0.5 * (tn[1] + 1.0)),
@@ -1718,8 +1796,8 @@ pub fn bake_relief_maps_at(
                 255,
             ];
 
-            // Weathered limestone/travertine albedo darkened subtly in carved relief crevices!
-            let crevice = if on_relief { 0.42 + 0.58 * ao } else { 1.0 };
+            // Weathered limestone/travertine albedo subtly shaded in carved relief crevices!
+            let crevice = if on_relief { 0.64 + 0.36 * ao } else { 1.0 };
             let col = [
                 opts.stone_colour[0] * stone_tone * crevice,
                 opts.stone_colour[1] * stone_tone * crevice,
@@ -1728,7 +1806,7 @@ pub fn bake_relief_maps_at(
             let q2 = |v: u8| v & 0xFE;
             let col_px = [q2(encode(col[0])), q2(encode(col[1])), q2(encode(col[2])), 255];
 
-            let rough = (opts.stone_roughness + 0.12 * (1.0 - ao) + 0.05 * pore.abs()).clamp(0.45, 0.96);
+            let rough = (opts.stone_roughness + 0.12 * (1.0 - ao) + 0.06 * (n_fine - 0.5).abs()).clamp(0.45, 0.96);
             let q4 = |v: u8| v & 0xFC;
             let rough_px = [255, q4(byte(rough)), 0, 255];
             let ao_b = q4(byte(ao));
@@ -1861,4 +1939,41 @@ fn compute_relief_ao(
         height: height.height,
         values,
     }
+}
+
+/// Non-periodic 3D integer-lattice hash value noise in `[0, 1]` (zero Cartesian waffle artifacts).
+fn stone_hash3(ix: i32, iy: i32, iz: i32, seed: u32) -> f32 {
+    let mut h = (ix as u32).wrapping_mul(0x9E37_79B1)
+        ^ (iy as u32).wrapping_mul(0x85EB_CA77)
+        ^ (iz as u32).wrapping_mul(0xC2B2_AE3D)
+        ^ seed.wrapping_mul(0x27D4_EB2F);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297A_2D39);
+    h ^= h >> 15;
+    (h & 0x00FF_FFFF) as f32 / 16_777_215.0
+}
+
+fn stone_noise3(p: Vec3, seed: u32) -> f32 {
+    let ix = p[0].floor() as i32;
+    let iy = p[1].floor() as i32;
+    let iz = p[2].floor() as i32;
+    let fx = p[0] - ix as f32;
+    let fy = p[1] - iy as f32;
+    let fz = p[2] - iz as f32;
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uy = fy * fy * (3.0 - 2.0 * fy);
+    let uz = fz * fz * (3.0 - 2.0 * fz);
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let c00 = lerp(stone_hash3(ix, iy, iz, seed), stone_hash3(ix + 1, iy, iz, seed), ux);
+    let c10 = lerp(stone_hash3(ix, iy + 1, iz, seed), stone_hash3(ix + 1, iy + 1, iz, seed), ux);
+    let c01 = lerp(stone_hash3(ix, iy, iz + 1, seed), stone_hash3(ix + 1, iy, iz + 1, seed), ux);
+    let c11 = lerp(stone_hash3(ix, iy + 1, iz + 1, seed), stone_hash3(ix + 1, iy + 1, iz + 1, seed), ux);
+    lerp(lerp(c00, c10, uy), lerp(c01, c11, uy), uz)
+}
+
+fn stone_fbm3(p: Vec3, seed: u32) -> f32 {
+    0.65 * stone_noise3(p, seed)
+        + 0.35 * stone_noise3([p[0] * 2.13 + 7.1, p[1] * 2.17 - 3.4, p[2] * 2.09 + 5.2], seed ^ 0x55)
 }

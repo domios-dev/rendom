@@ -77,18 +77,18 @@ fn unit(v: Vec3) -> Vec3 {
 }
 
 /// Evaluate sculpted acanthus leaf half-width envelope at normalized height `v in [0, 1]`.
-/// Produces a bold classical Corinthian acanthus silhouette with symmetrical side lobes
-/// separated by carved sinuses and a tapering overhanging tip lobe.
+/// Produces a bold classical Corinthian acanthus silhouette with rounded palmate side lobes
+/// separated by deep pinched teardrop sinuses and a tapering overhanging tip lobe.
 fn acanthus_half_width(v: f32, half_w: f32, lobes: u32) -> f32 {
-    // Broad base hugging the bell, full waist, tapering gracefully to the nodding tip.
-    let base_env = (0.58 + 0.42 * (PI * v.powf(0.82)).sin()) * (1.0 - 0.68 * v.powf(2.4));
+    // Broad base hugging the bell, full classical belly, gracefully tapering to a rounded tip.
+    let base_env = (0.64 + 0.36 * (PI * v.powf(0.78)).sin()) * (1.0 - 0.62 * v.powf(2.6));
     let side_pairs = (lobes.saturating_sub(1) / 2).clamp(1, 4) as f32;
-    // Serrated lobe modulation concentrated on the middle-upper flanks (0.12..0.90).
-    let lobe_mask = ((v - 0.08) / 0.12).clamp(0.0, 1.0) * ((0.94 - v) / 0.14).clamp(0.0, 1.0);
-    let lobe_phase = (v - 0.10).max(0.0) / 0.80 * side_pairs * TAU;
-    // Bold convex lobe bulges + deep rounded acanthus eyes (sinuses) between them.
-    let serration = 1.0 + lobe_mask * (0.18 * lobe_phase.sin() + 0.04 * (2.0 * lobe_phase).cos());
-    (half_w * base_env * serration).max(half_w * 0.22)
+    let lobe_mask = ((v - 0.08) / 0.14).clamp(0.0, 1.0) * ((0.94 - v) / 0.16).clamp(0.0, 1.0);
+    let lobe_phase = (v - 0.09).max(0.0) / 0.82 * side_pairs * TAU;
+    // Rounded convex leaflet lobes with distinct classical acanthus sinuses between them.
+    let serration =
+        1.0 + lobe_mask * (0.21 * lobe_phase.sin() - 0.045 * (2.0 * lobe_phase).cos());
+    (half_w * base_env * serration).max(half_w * 0.24)
 }
 
 /// Evaluate a point on the leaf's compound S-curve spine (in local X = outward radial, Z = up)
@@ -201,16 +201,23 @@ pub(crate) fn build_leaf(p: &LeafParams) -> Result<BuiltLeaf, Error> {
             base_nrms[iv][iu] = nrm_3;
             base_thick[iv][iu] = ht;
 
-            // Sculptural front relief (vanishes cleanly at the perimeter so rim stays smooth).
-            let rim_mask = ((1.0 - u.abs()) * 2.5).clamp(0.0, 1.0)
-                * (v * 5.0).clamp(0.0, 1.0)
-                * ((1.0 - v) * 5.0).clamp(0.0, 1.0);
-            let midrib = (-(u / 0.24).powi(2)).exp() * (1.0 - 0.50 * v);
-            let fan_phase = (u.abs() * 2.6 - v * side_pairs * 1.45) * PI;
-            let ribs = 0.5 * (1.0 + fan_phase.cos()) * (1.0 - (-((u / 0.26).powi(2))).exp());
-            let lobe_scoop = 0.25 * (v * side_pairs * TAU).sin().max(0.0) * u * u;
-            let front_relief =
-                vein_m * rim_mask * (0.85 * midrib + 0.50 * ribs + 0.25 * lobe_scoop);
+            // Sculptural front relief: bold raised central midrib, smooth flanking shadow flutes,
+            // and fanning palmate side-ribs reaching into each rounded acanthus lobe (every crease < 45 deg).
+            let rim_mask = ((1.0 - u.abs()) * 2.2).clamp(0.0, 1.0)
+                * (v * 4.5).clamp(0.0, 1.0)
+                * ((1.0 - v) * 4.5).clamp(0.0, 1.0);
+            let au = u.abs();
+            let midrib = (-(au / 0.30).powi(2)).exp() * (1.0 - 0.45 * v);
+            let mid_flute = -0.26 * (-((au - 0.46) / 0.22).powi(2)).exp() * (1.0 - 0.35 * v);
+            let fan_coord = au * 1.6 - v * side_pairs * 1.05;
+            let ribs = 0.5 * (1.0 + (fan_coord * TAU).cos())
+                * (1.0 - (-(au / 0.32).powi(2)).exp())
+                * (1.0 - 0.25 * v);
+            let lobe_phase = (v - 0.09).max(0.0) / 0.82 * side_pairs * TAU;
+            let lobe_pillow = 0.35 * (0.5 + 0.5 * lobe_phase.sin()) * au.powf(1.3);
+            let front_relief = vein_m
+                * rim_mask
+                * (0.85 * midrib + mid_flute + 0.48 * ribs + lobe_pillow);
 
             let on_rim = iu == 0 || iu == nu || iv == 0 || iv == nv;
             let ew = if on_rim { 0.85 } else { 0.20 + 0.45 * midrib };

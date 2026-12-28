@@ -268,12 +268,21 @@ fn parse_size_pair(raw: &str, words: &Words, flag: &str) -> Result<(u32, u32), E
     Ok((w, h))
 }
 
-/// Parse one entry of `--models`, e.g. `path/to/fig.glb` or `path/to/fig.glb:yaw=15:time=0.25:clip=walk`.
+/// Parse one entry of `--models`, e.g. `path/to/fig.glb:yaw=65:time=0.25:clip=joints:mirror=1:depth=0.06:dx=-0.1`.
 /// Handles Windows drive letters like `C:\foo\bar.glb` cleanly!
 fn parse_model_entry(entry: &str, words: &Words) -> Result<ReliefModelInput, Error> {
-    // Split options starting at `:yaw=`, `:time=`, `:clip=`, `:scale=` (preserving drive letter `C:`).
+    // Split options starting at the first modifier tag (preserving drive letter `C:`).
     let mut path_end = entry.len();
-    for tag in [":yaw=", ":time=", ":clip=", ":scale="] {
+    for tag in [
+        ":yaw=",
+        ":time=",
+        ":clip=",
+        ":scale=",
+        ":mirror=",
+        ":depth=",
+        ":dx=",
+        ":dz=",
+    ] {
         if let Some(pos) = entry.find(tag) {
             path_end = path_end.min(pos);
         }
@@ -285,6 +294,10 @@ fn parse_model_entry(entry: &str, words: &Words) -> Result<ReliefModelInput, Err
     let mut time_fraction = 0.0_f32;
     let mut scale = 1.0_f32;
     let mut clip = None;
+    let mut mirror_x = false;
+    let mut depth_offset_m = 0.0_f32;
+    let mut x_offset_m = 0.0_f32;
+    let mut z_offset_m = 0.0_f32;
     for tok in opts_str.split(':').filter(|s| !s.is_empty()) {
         if let Some((k, v)) = tok.split_once('=') {
             match k {
@@ -304,9 +317,27 @@ fn parse_model_entry(entry: &str, words: &Words) -> Result<ReliefModelInput, Err
                         .map_err(|_| words.wrong(format!("invalid scale {v:?}")))?;
                 }
                 "clip" => clip = Some(v.to_string()),
+                "mirror" => {
+                    mirror_x = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+                }
+                "depth" => {
+                    depth_offset_m = v
+                        .parse()
+                        .map_err(|_| words.wrong(format!("invalid depth {v:?}")))?;
+                }
+                "dx" => {
+                    x_offset_m = v
+                        .parse()
+                        .map_err(|_| words.wrong(format!("invalid dx {v:?}")))?;
+                }
+                "dz" => {
+                    z_offset_m = v
+                        .parse()
+                        .map_err(|_| words.wrong(format!("invalid dz {v:?}")))?;
+                }
                 other => {
                     return Err(words.wrong(format!(
-                        "unknown model modifier {other:?} (use yaw, time, scale, clip)"
+                        "unknown model modifier {other:?} (use yaw, time, scale, clip, mirror, depth, dx, dz)"
                     )));
                 }
             }
@@ -318,6 +349,10 @@ fn parse_model_entry(entry: &str, words: &Words) -> Result<ReliefModelInput, Err
         time_fraction,
         yaw_deg,
         scale,
+        mirror_x,
+        depth_offset_m,
+        x_offset_m,
+        z_offset_m,
     })
 }
 
