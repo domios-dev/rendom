@@ -12,8 +12,10 @@ use rendom_core::{Digest, Envelope, Error, Failure};
 use rendom_gpu::Device;
 use rendom_graph::{Graph as Passes, Runner};
 use rendom_model::{
-    CpuOnlyHooks, ErosionParams, LandGpuHooks, LandSpec, LayerSpec, MaterialPreset,
-    build_land_with_hooks, export_maps_dir, read_land_spec, write,
+    AeolianMode, BaseForm, BlendMode, ComposeMaskKind, CpuOnlyHooks, DuneStyle, ErosionParams,
+    FocusZone, GravityMode, GrowthKind, LAND_SCHEMA, LandGpuHooks, LandSpec, LayerSpec, LodConfig,
+    MaterialPreset, MaterialSpec, OverhangKind, build_land_with_hooks, export_maps_dir,
+    read_land_spec, write,
 };
 use rendom_scene::table_bin::write_rtab_file;
 use rendom_scene::{TABLE_BIN_SCHEMA, TableFile, TableMaker};
@@ -51,14 +53,14 @@ pub const COMMANDS: &[Command] = &[Command {
     path: &["model", "land"],
     topic: "land",
     summary: "Build a crack-free adaptive landscape GLB, maps, masks and scatter tables from a *.land.json file or directly from an elevation picture.",
-    usage: "rendom model land [SPEC.land.json] [--from-heightmap PNG] [--size W,H] [--relief M] [--min-height M] [--camera X,Y] [--target X,Y] [--preset NAME] [--flatten X,Y,W,D] --out OUT.glb [--maps DIR] [--scatter DIR] [--mask-size N] [--seed N] [--no-gpu]",
+    usage: "rendom model land [SPEC.land.json] [--from-heightmap PNG] [--layers LIST] [--gravity SPEC] [--skyline PTS] [--leading-line PTS] [--focus SPEC] [--sun AZ,EL] [--size W,H] [--relief M] [--min-height M] [--camera X,Y] [--target X,Y] [--preset NAME] [--flatten X,Y,W,D] --out OUT.glb [--maps DIR] [--scatter DIR] [--mask-size N] [--seed N] [--no-gpu]",
     args: &[
         Arg {
             name: "<spec>",
             value: "",
             required: false,
             unit: "path",
-            default: "none (required unless --from-heightmap is set)",
+            default: "none (required unless --from-heightmap or --layers is set)",
             about: "JSON landscape specification (*.land.json, schema rendom.land/1).",
         },
         Arg {
@@ -68,6 +70,54 @@ pub const COMMANDS: &[Command] = &[Command {
             unit: "path",
             default: "none",
             about: "Build directly from a 16-bit or 8-bit elevation PNG (e.g. public-domain USGS 3DEP DEM) without writing a JSON spec.",
+        },
+        Arg {
+            name: "--layers",
+            value: "LIST",
+            required: false,
+            unit: "names",
+            default: "none",
+            about: "Comma-separated named layers to build or append: uplift, massif, ridge, dunes, canyon, gravity, sun_weather, strata, karst, glacier, yardangs, star_dunes, stone_waves, dla, rd, spiral, crystals, basalt, arch, hoodoo, floating_islands, ring_world, erosion, rock_cliff, calm.",
+        },
+        Arg {
+            name: "--gravity",
+            value: "SPEC",
+            required: false,
+            unit: "g|mode",
+            default: "none",
+            about: "Changed gravity: scale like 0.33 or 3.0, or tilted:TILT[:AZ], radial_in[:SWIRL], radial_out[:SWIRL], bend:CURVATURE (1/m).",
+        },
+        Arg {
+            name: "--skyline",
+            value: "PTS",
+            required: false,
+            unit: "x,y,z;...",
+            default: "none",
+            about: "Semicolon-separated 3D ridge/skyline control points x,y,z in metres kept by subsequent uplift and erosion.",
+        },
+        Arg {
+            name: "--leading-line",
+            value: "PTS",
+            required: false,
+            unit: "x,y[,z];...",
+            default: "none",
+            about: "Semicolon-separated valley/path polyline guiding the eye from foreground toward focus (matches `rendom compose from`).",
+        },
+        Arg {
+            name: "--focus",
+            value: "SPEC",
+            required: false,
+            unit: "x,y[,r[,cell]]",
+            default: "none",
+            about: "Semicolon-separated focus zones x,y[,radius[,cell]] concentrating mesh density and detail.",
+        },
+        Arg {
+            name: "--sun",
+            value: "AZ,EL",
+            required: false,
+            unit: "degrees",
+            default: "none",
+            about: "Append directional sun/insolation weathering with sun azimuth and elevation in degrees (e.g. 165,28).",
         },
         Arg {
             name: "--size",
@@ -115,7 +165,7 @@ pub const COMMANDS: &[Command] = &[Command {
             required: false,
             unit: "name",
             default: "mountain",
-            about: "Material & cliff preset for --from-heightmap: mountain, dunes, canyon, coast, basalt, meadow.",
+            about: "Material & cliff preset: mountain, dunes, canyon, coast, basalt, meadow, karst, coral.",
         },
         Arg {
             name: "--flatten",
@@ -235,10 +285,496 @@ fn parse_preset(words: &Words, name: &str) -> Result<MaterialPreset, Error> {
         "coast" => Ok(MaterialPreset::Coast),
         "basalt" => Ok(MaterialPreset::Basalt),
         "meadow" => Ok(MaterialPreset::Meadow),
+        "karst" => Ok(MaterialPreset::Karst),
+        "coral" => Ok(MaterialPreset::Coral),
         other => Err(words.wrong(format!(
-            "--preset {other} unknown; use mountain, dunes, canyon, coast, basalt or meadow"
+            "--preset {other} unknown; use mountain, dunes, canyon, coast, basalt, meadow, karst or coral"
         ))),
     }
+}
+
+fn parse_skyline(words: &Words, text: &str) -> Result<Vec<[f32; 3]>, Error> {
+    let mut pts = Vec::new();
+    for seg in text.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let parts: Vec<&str> = seg.split(',').collect();
+        if parts.len() != 3 {
+            return Err(words.wrong(format!(
+                "--skyline expects x,y,z points separated by ';', got {seg}"
+            )));
+        }
+        let x: f32 = parts[0]
+            .trim()
+            .parse()
+            .map_err(|_| words.wrong(format!("--skyline invalid x in {seg}")))?;
+        let y: f32 = parts[1]
+            .trim()
+            .parse()
+            .map_err(|_| words.wrong(format!("--skyline invalid y in {seg}")))?;
+        let z: f32 = parts[2]
+            .trim()
+            .parse()
+            .map_err(|_| words.wrong(format!("--skyline invalid z in {seg}")))?;
+        pts.push([x, y, z]);
+    }
+    if pts.len() < 2 {
+        return Err(words.wrong("--skyline requires at least 2 x,y,z points"));
+    }
+    Ok(pts)
+}
+
+fn parse_focus_list(words: &Words, text: &str) -> Result<Vec<FocusZone>, Error> {
+    let mut zones = Vec::new();
+    for seg in text.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let parts: Vec<&str> = seg.split(',').collect();
+        if !(2..=4).contains(&parts.len()) {
+            return Err(words.wrong(format!(
+                "--focus expects x,y[,radius[,cell]] separated by ';', got {seg}"
+            )));
+        }
+        let x: f32 = parts[0]
+            .trim()
+            .parse()
+            .map_err(|_| words.wrong(format!("--focus invalid x in {seg}")))?;
+        let y: f32 = parts[1]
+            .trim()
+            .parse()
+            .map_err(|_| words.wrong(format!("--focus invalid y in {seg}")))?;
+        let radius: f32 = if parts.len() >= 3 {
+            parts[2]
+                .trim()
+                .parse()
+                .map_err(|_| words.wrong(format!("--focus invalid radius in {seg}")))?
+        } else {
+            80.0
+        };
+        let cell: f32 = if parts.len() >= 4 {
+            parts[3]
+                .trim()
+                .parse()
+                .map_err(|_| words.wrong(format!("--focus invalid cell in {seg}")))?
+        } else {
+            1.5
+        };
+        zones.push(FocusZone {
+            at: [x, y],
+            radius,
+            cell,
+        });
+    }
+    Ok(zones)
+}
+
+fn parse_gravity(words: &Words, text: &str, focus: [f32; 2]) -> Result<LayerSpec, Error> {
+    let s = text.trim();
+    if let Ok(scale) = s.parse::<f32>() {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(words.wrong("--gravity scale must be > 0"));
+        }
+        return Ok(LayerSpec::Gravity {
+            scale,
+            mode: GravityMode::Vertical,
+            direction_degrees: 0.0,
+            tilt_degrees: 0.0,
+            center: focus,
+            swirl: 0.0,
+            bend_curvature: 0.0,
+            iterations: 42,
+            talus_degrees: 36.0,
+            strength: 1.0,
+        });
+    }
+    let parts: Vec<&str> = s.split(':').collect();
+    match parts[0] {
+        "tilted" | "sideways" => {
+            let tilt: f32 = parts
+                .get(1)
+                .map(|v| v.parse())
+                .transpose()
+                .map_err(|_| words.wrong(format!("--gravity invalid tilt in {text}")))?
+                .unwrap_or(32.0);
+            let az: f32 = parts
+                .get(2)
+                .map(|v| v.parse())
+                .transpose()
+                .map_err(|_| words.wrong(format!("--gravity invalid azimuth in {text}")))?
+                .unwrap_or(15.0);
+            Ok(LayerSpec::Gravity {
+                scale: 1.0,
+                mode: GravityMode::Tilted,
+                direction_degrees: az,
+                tilt_degrees: tilt,
+                center: focus,
+                swirl: 0.0,
+                bend_curvature: 0.0,
+                iterations: 45,
+                talus_degrees: 38.0,
+                strength: 1.0,
+            })
+        }
+        "radial" | "radial_in" | "radial_out" => {
+            let mode = if parts[0] == "radial_out" {
+                GravityMode::RadialOut
+            } else {
+                GravityMode::RadialIn
+            };
+            let swirl: f32 = parts
+                .get(1)
+                .map(|v| v.parse())
+                .transpose()
+                .map_err(|_| words.wrong(format!("--gravity invalid swirl in {text}")))?
+                .unwrap_or(0.55);
+            Ok(LayerSpec::Gravity {
+                scale: 0.85,
+                mode,
+                direction_degrees: 0.0,
+                tilt_degrees: 28.0,
+                center: focus,
+                swirl,
+                bend_curvature: 0.0,
+                iterations: 40,
+                talus_degrees: 38.0,
+                strength: 1.0,
+            })
+        }
+        "bend" | "upward_bend" => {
+            let curv: f32 = parts
+                .get(1)
+                .map(|v| v.parse())
+                .transpose()
+                .map_err(|_| words.wrong(format!("--gravity invalid curvature in {text}")))?
+                .unwrap_or(0.0022);
+            Ok(LayerSpec::Gravity {
+                scale: 1.0,
+                mode: GravityMode::UpwardBend,
+                direction_degrees: 0.0,
+                tilt_degrees: 0.0,
+                center: focus,
+                swirl: 0.0,
+                bend_curvature: curv,
+                iterations: 0,
+                talus_degrees: 36.0,
+                strength: 1.0,
+            })
+        }
+        _ => Err(words.wrong(format!(
+            "--gravity {text} unknown; use a positive scale (0.33, 3.0) or tilted:DEG[:AZ], radial_in[:SWIRL], radial_out[:SWIRL], bend:CURV"
+        ))),
+    }
+}
+
+fn parse_named_layers(
+    words: &Words,
+    list: &str,
+    size: [f32; 2],
+    relief: f32,
+    focus: [f32; 2],
+) -> Result<Vec<LayerSpec>, Error> {
+    let span = size[0].max(size[1]);
+    let mut out = Vec::new();
+    for name in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let layer = match name {
+            "uplift" => LayerSpec::Uplift {
+                iterations: 55,
+                uplift: (relief / 85.0).clamp(0.35, 6.0),
+                k_erode: 0.0045,
+                area_exp: 0.5,
+                slope_exp: 1.0,
+                diffusion: 0.07,
+                talus_degrees: 38.0,
+                gravity_scale: 1.0,
+                ridge_bias: 0.45,
+                keep_skyline: true,
+                seed_offset: 0,
+            },
+            "massif" => LayerSpec::Base {
+                form: BaseForm::Massif,
+                height: relief,
+                wavelength: span * 0.22,
+                at: focus,
+                radius: Some(span * 0.42),
+                angle_degrees: 12.0,
+                wind_degrees: None,
+                slip_degrees: 33.0,
+                style: DuneStyle::Mixed,
+                sharpness: 0.85,
+                peaks: 5,
+                width: None,
+                sea_level: 0.0,
+                blend: BlendMode::Add,
+                seed_offset: 0,
+            },
+            "ridge" => LayerSpec::Base {
+                form: BaseForm::Ridge,
+                height: relief,
+                wavelength: span * 0.24,
+                at: focus,
+                radius: Some(span * 0.45),
+                angle_degrees: 10.0,
+                wind_degrees: None,
+                slip_degrees: 33.0,
+                style: DuneStyle::Mixed,
+                sharpness: 0.9,
+                peaks: 4,
+                width: Some(span * 0.22),
+                sea_level: 0.0,
+                blend: BlendMode::Add,
+                seed_offset: 0,
+            },
+            "dunes" => LayerSpec::Base {
+                form: BaseForm::Dunes,
+                height: relief * 0.35,
+                wavelength: span * 0.16,
+                at: [0.0, 0.0],
+                radius: None,
+                angle_degrees: 0.0,
+                wind_degrees: None,
+                slip_degrees: 33.0,
+                style: DuneStyle::Mixed,
+                sharpness: 0.9,
+                peaks: 5,
+                width: None,
+                sea_level: 0.0,
+                blend: BlendMode::Add,
+                seed_offset: 0,
+            },
+            "canyon" => LayerSpec::Base {
+                form: BaseForm::Canyon,
+                height: relief * 0.65,
+                wavelength: span * 0.22,
+                at: focus,
+                radius: None,
+                angle_degrees: 0.0,
+                wind_degrees: None,
+                slip_degrees: 33.0,
+                style: DuneStyle::Mixed,
+                sharpness: 0.85,
+                peaks: 5,
+                width: Some(span * 0.14),
+                sea_level: 0.0,
+                blend: BlendMode::Add,
+                seed_offset: 0,
+            },
+            "sun_weather" | "sun" => LayerSpec::SunWeather {
+                sun_azimuth_degrees: 165.0,
+                sun_elevation_degrees: 28.0,
+                iterations: 35,
+                lit_talus_degrees: 24.0,
+                shade_talus_degrees: 64.0,
+                melt_depth: 0.55,
+                shade_crispness: 0.40,
+            },
+            "strata" => LayerSpec::Strata {
+                band_height: (relief * 0.14).clamp(4.0, 28.0),
+                cap_ratio: 0.35,
+                undercut: 0.65,
+                warp: (relief * 0.04).clamp(1.5, 10.0),
+                dip_xy: [0.035, -0.018],
+                iterations: 24,
+                seed_offset: 0,
+            },
+            "karst" => LayerSpec::Karst {
+                tower_spacing: (span * 0.085).clamp(24.0, 120.0),
+                tower_height: relief * 0.72,
+                dissolution: 0.72,
+                sinkholes: 5,
+                pool_step: 1.6,
+                pool_level: (relief * 0.18).clamp(8.0, 32.0),
+                rim_height: 0.45,
+                blend: BlendMode::Add,
+                seed_offset: 0,
+            },
+            "glacier" => LayerSpec::Glacier {
+                iterations: 28,
+                ice_depth: (relief * 0.22).clamp(8.0, 60.0),
+                u_width: (span * 0.045).clamp(12.0, 90.0),
+                horn_sharpness: 0.65,
+                snowline: relief * 0.42,
+            },
+            "yardangs" | "aeolian" => LayerSpec::Aeolian {
+                mode: AeolianMode::Yardangs,
+                wind_degrees: None,
+                secondary_wind_degrees: 145.0,
+                height: relief * 0.38,
+                wavelength: (span * 0.11).clamp(25.0, 140.0),
+                sharpness: 0.85,
+                iterations: 12,
+                blend: BlendMode::Add,
+                seed_offset: 0,
+            },
+            "star_dunes" => LayerSpec::Aeolian {
+                mode: AeolianMode::StarDunes,
+                wind_degrees: None,
+                secondary_wind_degrees: 140.0,
+                height: relief * 0.42,
+                wavelength: (span * 0.16).clamp(35.0, 180.0),
+                sharpness: 0.9,
+                iterations: 18,
+                blend: BlendMode::Add,
+                seed_offset: 0,
+            },
+            "stone_waves" => LayerSpec::Aeolian {
+                mode: AeolianMode::StoneWaves,
+                wind_degrees: None,
+                secondary_wind_degrees: 145.0,
+                height: relief * 0.36,
+                wavelength: (span * 0.14).clamp(30.0, 160.0),
+                sharpness: 0.88,
+                iterations: 8,
+                blend: BlendMode::Add,
+                seed_offset: 0,
+            },
+            "dla" => LayerSpec::Growth {
+                form: GrowthKind::DlaRidges,
+                height: relief * 0.75,
+                scale: 1.0,
+                iterations: 3600,
+                feed: 0.037,
+                kill: 0.060,
+                terrace_steps: 5,
+                arms: 3,
+                at: focus,
+                radius: None,
+                blend: BlendMode::Add,
+                seed_offset: 0,
+            },
+            "rd" | "reaction_diffusion" => LayerSpec::Growth {
+                form: GrowthKind::ReactionDiffusion,
+                height: relief * 0.45,
+                scale: 1.0,
+                iterations: 320,
+                feed: 0.037,
+                kill: 0.060,
+                terrace_steps: 5,
+                arms: 3,
+                at: focus,
+                radius: None,
+                blend: BlendMode::Add,
+                seed_offset: 0,
+            },
+            "spiral" => LayerSpec::Growth {
+                form: GrowthKind::Spiral,
+                height: relief * 0.65,
+                scale: 1.0,
+                iterations: 0,
+                feed: 0.037,
+                kill: 0.060,
+                terrace_steps: 5,
+                arms: 3,
+                at: focus,
+                radius: Some(span * 0.44),
+                blend: BlendMode::Add,
+                seed_offset: 0,
+            },
+            "crystals" => LayerSpec::Growth {
+                form: GrowthKind::Crystals,
+                height: relief * 0.72,
+                scale: 1.0,
+                iterations: 0,
+                feed: 0.037,
+                kill: 0.060,
+                terrace_steps: 5,
+                arms: 5,
+                at: focus,
+                radius: Some(span * 0.40),
+                blend: BlendMode::Add,
+                seed_offset: 0,
+            },
+            "basalt" => LayerSpec::Basalt {
+                cell_size: 2.2,
+                height: (relief * 0.25).clamp(12.0, 45.0),
+                step: 1.8,
+                bevel: 0.14,
+                at: focus,
+                radius: (span * 0.18).clamp(35.0, 120.0),
+                falloff: 20.0,
+                add_columns: true,
+            },
+            "arch" => LayerSpec::Overhang {
+                form: OverhangKind::Arch,
+                at: focus,
+                elevation: 0.0,
+                scale: (span * 0.11).clamp(18.0, 80.0),
+                count: 1,
+                yaw_degrees: 0.0,
+                cell: 0.8,
+                seed_offset: 0,
+                relief_picture: None,
+                relief_strength: 2.4,
+            },
+            "hoodoo" => LayerSpec::Overhang {
+                form: OverhangKind::Hoodoo,
+                at: focus,
+                elevation: 0.0,
+                scale: (span * 0.06).clamp(12.0, 45.0),
+                count: 5,
+                yaw_degrees: 0.0,
+                cell: 0.65,
+                seed_offset: 0,
+                relief_picture: None,
+                relief_strength: 2.4,
+            },
+            "floating_islands" => LayerSpec::Overhang {
+                form: OverhangKind::FloatingIslands,
+                at: focus,
+                elevation: (relief * 0.55).clamp(24.0, 140.0),
+                scale: (span * 0.10).clamp(18.0, 75.0),
+                count: 6,
+                yaw_degrees: 0.0,
+                cell: 0.85,
+                seed_offset: 0,
+                relief_picture: None,
+                relief_strength: 2.4,
+            },
+            "ring_world" => LayerSpec::Overhang {
+                form: OverhangKind::RingWorld,
+                at: focus,
+                elevation: (relief * 0.45).clamp(20.0, 120.0),
+                scale: (span * 0.085).clamp(16.0, 65.0),
+                count: 7,
+                yaw_degrees: 0.0,
+                cell: 0.85,
+                seed_offset: 0,
+                relief_picture: None,
+                relief_strength: 2.4,
+            },
+            "erosion" => LayerSpec::Erosion {
+                iterations: 80,
+                rain: 0.012,
+                evaporation: 0.018,
+                capacity: 4.0,
+                dissolve: 0.30,
+                deposit: 0.30,
+                talus_degrees: 36.0,
+                thermal_iterations: 20,
+                thermal_rate: 0.35,
+                gpu: true,
+            },
+            "rock_cliff" => LayerSpec::RockCliff {
+                min_slope_degrees: 38.0,
+                amplitude: (relief * 0.035).clamp(2.5, 22.0),
+                strata_scale: (relief * 0.09).clamp(6.0, 32.0),
+                crack_scale: (relief * 0.12).clamp(8.0, 42.0),
+                min_height: None,
+                seed_offset: 0,
+                fracture_joints: false,
+            },
+            "calm" => LayerSpec::ComposeMask {
+                mode: ComposeMaskKind::Calm,
+                at: [focus[0], focus[1] - span * 0.25],
+                radius: span * 0.18,
+                falloff: span * 0.10,
+                strength: 0.88,
+                target_height: Some(2.0),
+            },
+            other => {
+                return Err(words.wrong(format!(
+                    "--layers unknown layer \"{other}\"; use uplift, massif, ridge, dunes, canyon, sun_weather, strata, karst, glacier, yardangs, star_dunes, stone_waves, dla, rd, spiral, crystals, basalt, arch, hoodoo, floating_islands, ring_world, erosion, rock_cliff, or calm"
+                )));
+            }
+        };
+        out.push(layer);
+    }
+    Ok(out)
 }
 
 fn exec_land(words: &Words) -> Answer {
@@ -286,8 +822,73 @@ fn exec_land(words: &Words) -> Answer {
             seed,
         )?;
         (spec, std::path::PathBuf::from("."))
+    } else if words.plain.is_empty()
+        && (words.get("--layers").is_some()
+            || words.get("--skyline").is_some()
+            || words.get("--gravity").is_some())
+    {
+        // Spec-free dream landscape creation in one concise command!
+        let size = match words.get("--size") {
+            Some(s) => parse_pair(words, "--size", s)?,
+            None => [500.0, 500.0],
+        };
+        let relief = words.number::<f32>("--relief")?.unwrap_or(90.0);
+        let preset = match words.get("--preset") {
+            Some(s) => parse_preset(words, s)?,
+            None => MaterialPreset::Mountain,
+        };
+        let seed = words.number::<u32>("--seed")?.unwrap_or(42);
+        let span = size[0].max(size[1]);
+        let mut focus = if let Some(f_str) = words.get("--focus") {
+            parse_focus_list(words, f_str)?
+        } else {
+            vec![FocusZone {
+                at: [0.0, 0.0],
+                radius: (span * 0.22).clamp(40.0, 220.0),
+                cell: (span / 300.0).clamp(0.8, 3.0),
+            }]
+        };
+        if let Some(cam_str) = words.get("--camera") {
+            let cam = parse_pair(words, "--camera", cam_str)?;
+            focus.insert(
+                0,
+                FocusZone {
+                    at: cam,
+                    radius: (span * 0.14).clamp(30.0, 120.0),
+                    cell: (span / 350.0).clamp(0.6, 2.5),
+                },
+            );
+        }
+        let spec = LandSpec {
+            schema: LAND_SCHEMA.to_owned(),
+            seed,
+            size,
+            origin: [0.0, 0.0],
+            grid: if span >= 2000.0 { 512 } else { 256 },
+            detail_grid: None,
+            wind_degrees: 28.0,
+            focus,
+            lod: LodConfig {
+                min_cell: (span / 350.0).clamp(0.6, 4.0),
+                max_cell: (span / 24.0).clamp(12.0, 120.0),
+                tile_cells: 8,
+                ridge_threshold: (relief * 0.005).clamp(0.25, 2.5),
+                max_triangles: 260_000,
+                distance_ratio: 0.025,
+            },
+            rings: Vec::new(),
+            layers: Vec::new(),
+            material: MaterialSpec {
+                preset,
+                ..MaterialSpec::default()
+            },
+            scatter: Vec::new(),
+        };
+        (spec, std::path::PathBuf::from("."))
     } else {
-        let [spec_arg] = words.exactly::<1>("a *.land.json specification (or pass --from-heightmap PNG)")?;
+        let [spec_arg] = words.exactly::<1>(
+            "a *.land.json specification (or pass --from-heightmap PNG or --layers LIST)",
+        )?;
         let spec_path = Path::new(spec_arg);
         let mut spec = read_land_spec(spec_path)?;
         if let Some(seed_str) = words.get("--seed") {
@@ -300,7 +901,85 @@ fn exec_land(words: &Words) -> Answer {
         (spec, base_dir)
     };
     let spec_path_base = base_dir_buf.as_path();
-    let _ = &mut spec;
+
+    // Apply optional dream/composition CLI modifiers (`--focus`, `--skyline`, `--layers`, `--gravity`, `--sun`)
+    // cleanly on top of any spec, `--from-heightmap`, or spec-free invocation!
+    if let Some(f_str) = words.get("--focus") {
+        let zones = parse_focus_list(words, f_str)?;
+        if !zones.is_empty() {
+            spec.focus = zones;
+        }
+    }
+    if let Some(sky_str) = words.get("--skyline") {
+        let pts = parse_skyline(words, sky_str)?;
+        let span = spec.size[0].max(spec.size[1]);
+        spec.layers.insert(
+            0,
+            LayerSpec::Skyline {
+                points: pts,
+                width: (span * 0.12).clamp(24.0, 240.0),
+                sharpness: 0.88,
+                hold: 0.94,
+                spurs: 0.35,
+                blend: BlendMode::Max,
+            },
+        );
+    }
+    if let Some(lead_str) = words.get("--leading-line") {
+        let mut pts2 = Vec::new();
+        for seg in lead_str.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            let parts: Vec<&str> = seg.split(',').collect();
+            if !(2..=3).contains(&parts.len()) {
+                return Err(words.wrong(format!(
+                    "--leading-line expects x,y[,z] points separated by ';', got {seg}"
+                )));
+            }
+            let x: f32 = parts[0]
+                .trim()
+                .parse()
+                .map_err(|_| words.wrong(format!("--leading-line invalid x in {seg}")))?;
+            let y: f32 = parts[1]
+                .trim()
+                .parse()
+                .map_err(|_| words.wrong(format!("--leading-line invalid y in {seg}")))?;
+            pts2.push([x, y]);
+        }
+        if pts2.len() < 2 {
+            return Err(words.wrong("--leading-line requires at least 2 points"));
+        }
+        let span = spec.size[0].max(spec.size[1]);
+        spec.layers.push(LayerSpec::Path {
+            points: pts2,
+            width: (span * 0.035).clamp(8.0, 80.0),
+            falloff: (span * 0.045).clamp(10.0, 100.0),
+            depth: (span * 0.012).clamp(2.5, 25.0),
+            level: true,
+        });
+    }
+    if let Some(layers_str) = words.get("--layers") {
+        let relief = words.number::<f32>("--relief")?.unwrap_or(90.0);
+        let primary = spec.primary_focus();
+        let added = parse_named_layers(words, layers_str, spec.size, relief, primary)?;
+        spec.layers.extend(added);
+    }
+    if let Some(grav_str) = words.get("--gravity") {
+        let primary = spec.primary_focus();
+        let grav_layer = parse_gravity(words, grav_str, primary)?;
+        spec.layers.push(grav_layer);
+    }
+    if let Some(sun_str) = words.get("--sun") {
+        let [az, el] = parse_pair(words, "--sun", sun_str)?;
+        spec.layers.push(LayerSpec::SunWeather {
+            sun_azimuth_degrees: az,
+            sun_elevation_degrees: el,
+            iterations: 35,
+            lit_talus_degrees: 24.0,
+            shade_talus_degrees: 64.0,
+            melt_depth: 0.55,
+            shade_crispness: 0.40,
+        });
+    }
+    spec.validate()?;
 
     let mask_size: u32 = if let Some(ms) = words.get("--mask-size") {
         let n: u32 = ms
@@ -420,6 +1099,10 @@ fn exec_land(words: &Words) -> Answer {
         "star_vertices": r.star_vertices,
         "max_valence": r.max_valence,
         "basalt_columns": r.basalt_columns,
+        "overhang_formations": r.overhang_formations,
+        "overhang_max_error_m": r.overhang_max_error_m,
+        "skyline_max_error_m": r.skyline_max_error_m,
+        "skyline_rms_error_m": r.skyline_rms_error_m,
         "used_gpu_erosion": r.used_gpu_erosion,
         "used_gpu_slang": r.used_gpu_slang,
         "rings": r.rings,

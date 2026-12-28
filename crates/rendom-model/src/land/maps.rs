@@ -278,6 +278,20 @@ pub fn bake_ring_textures(
                     col = lerp3(col, [0.85, 0.89, 0.96], snow_amt);
                 }
 
+                // When a `SunWeather` layer ran, visibly separate sun-baked weathered ochre scree
+                // on lit faces from frost-locked cool rock & persistent snow on shaded faces!
+                if let Some(sun_exp) = hf.sun_at(x, y) {
+                    let warm_scree = [0.62, 0.42, 0.26];
+                    let cool_crag = [0.22, 0.26, 0.34];
+                    let frost_snow = [0.84, 0.89, 0.96];
+                    let lit_w = smoothstep(0.42, 0.85, sun_exp);
+                    let shade_w = 1.0 - smoothstep(0.06, 0.42, sun_exp);
+                    col = lerp3(col, warm_scree, 0.48 * lit_w);
+                    col = lerp3(col, cool_crag, 0.42 * shade_w);
+                    let shade_snow = shade_w * smoothstep(0.28, 0.72, height_m) * (1.0 - smoothstep(42.0, 68.0, slope_deg));
+                    col = lerp3(col, frost_snow, 0.85 * shade_snow);
+                }
+
                 // Subtle macro grain & baked crevice AO so troughs and gullies read richly.
                 let var = 1.0 + 0.055 * grain;
                 let ao_mul = 1.0 - mat.ao_strength * (1.0 - ao);
@@ -412,7 +426,7 @@ pub fn bake_basalt_column_textures(seed: u32, first_picture_idx: u32) -> BakedRi
             let mut col = [base_v * 1.06, base_v * 0.98, base_v * 0.90];
             let mut rough = (0.91 + 0.06 * n2).clamp(0.80, 0.98);
             let mut ao_v = (0.88 + 0.10 * n1).clamp(0.55, 1.0);
-            let mut nx = (0.18 * n2 + 0.14 * n3).clamp(-0.6, 0.6);
+            let nx = (0.18 * n2 + 0.14 * n3).clamp(-0.6, 0.6);
             let mut ny = (0.18 * perlin2(u * 38.0 + 7.1, v * 38.0, seed + 223) + 0.14 * n3).clamp(-0.6, 0.6);
 
             if v < 0.49 {
@@ -474,7 +488,7 @@ pub fn bake_basalt_column_textures(seed: u32, first_picture_idx: u32) -> BakedRi
         }
     }
 
-    let wrap = [Beyond::Again, Beyond::Hold];
+    let wrap = [Beyond::Repeat, Beyond::Hold];
     let s32 = [size as u32, size as u32];
     let albedo = Picture { name: "basalt_col_albedo".to_owned(), size: s32, pixels: albedo_px };
     let normal = Picture { name: "basalt_col_normal".to_owned(), size: s32, pixels: normal_px };
@@ -486,10 +500,10 @@ pub fn bake_basalt_column_textures(seed: u32, first_picture_idx: u32) -> BakedRi
         rough: 1.0,
         metal: 0.0,
         glow: [0.0; 3],
-        colour_picture: Some(Use { picture: first_picture_idx, beyond: wrap, strength: 1.0 }),
-        normal_picture: Some(Use { picture: first_picture_idx + 1, beyond: wrap, strength: 1.0 }),
-        rough_picture: Some(Use { picture: first_picture_idx + 2, beyond: wrap, strength: 1.0 }),
-        occlusion_picture: Some(Use { picture: first_picture_idx + 3, beyond: wrap, strength: 1.0 }),
+        colour_picture: Some(Paint { picture: first_picture_idx, beyond: wrap }),
+        normal_picture: Some((Paint { picture: first_picture_idx + 1, beyond: wrap }, 1.0)),
+        rough_picture: Some(Paint { picture: first_picture_idx + 2, beyond: wrap }),
+        occlusion_picture: Some((Paint { picture: first_picture_idx + 3, beyond: wrap }, 1.0)),
         glow_picture: None,
         cut: None,
     };
