@@ -33,6 +33,7 @@ mod ground;
 mod look;
 mod screen;
 mod shapes;
+mod world_strokes;
 pub mod speed;
 pub mod styles;
 
