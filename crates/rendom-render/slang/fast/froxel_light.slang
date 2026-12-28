@@ -185,7 +185,7 @@ void main(uint3 id : SV_DispatchThreadID)
         }
     }
 
-    // 4. Sky light & bounced light from shared 3D light grid (Turner's contract) + directional fallback.
+    // 4. Sky light & bounced light from shared 3D light grid + directional fallback.
     LightGridSample lg = sampleLightGridVolume(p_mid, ray_dir, phase_g);
     float3 fallback_env = air_fallback_ambient(st, p_mid, ray_dir, saturate((p_mid.z - st.fog.floor) / max(st.fog.height * 4.0, 8.0)), 0.0, 0.0);
     // Estimate indoor sky occlusion cheaply with 1 upward ray when light grid is not yet bound.
