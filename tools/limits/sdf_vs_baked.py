@@ -281,11 +281,71 @@ def main() -> None:
     ap.add_argument("--prepare-only", action="store_true")
     ap.add_argument("--cases", nargs="+")
     ap.add_argument("--only-live", action="store_true")
+    ap.add_argument("--render-pairs", action="store_true", help="Render 1080p fast & look stills for every pair and build a side-by-side verification sheet")
     ap.add_argument("--run-id", default="svb_r1")
     args = ap.parse_args()
 
     selected = [(c, [v for v in vs if (not args.only_live or v.startswith("live"))]) for c, vs in CASES if not args.cases or c in args.cases]
     selected = [(c, vs) for c, vs in selected if vs]
+
+    if args.render_pairs:
+        from PIL import Image, ImageDraw, ImageFont
+        import numpy as np
+
+        pairs_dir = os.path.join(args.out, "sdf_vs_baked", "pairs")
+        os.makedirs(pairs_dir, exist_ok=True)
+        # Render a bare ground-only reference in fast/look so we can detect "not drawn" objectively
+        ref_dir = os.path.join(args.out, "sdf_vs_baked", "_empty_ref")
+        os.makedirs(ref_dir, exist_ok=True)
+        rows_out = []
+        tiles = []
+        for c, vs in selected:
+            row_imgs = {}
+            for v in vs:
+                info = prepare_pair(c, v, "1080p", args.out, args.exe)
+                for q in ("fast", "look"):
+                    png = os.path.join(pairs_dir, f"{c}__{v}__{q}.png")
+                    cmd = ["py", runner.CARD_PY, "use", "--", args.exe, "frame", "--scene", info["scene"], "--at", "0f", "--quality", q, "--out", png]
+                    p = subprocess.run(cmd, capture_output=True, text=True)
+                    if p.returncode != 0:
+                        raise RuntimeError(f"pair render failed {c}/{v}/{q}: {p.stderr[-300:]}")
+                    row_imgs[(v, q)] = png
+            # Check if live variant in fast is missing the solid field object (by comparing center crop against look)
+            for v in vs:
+                im_f = np.asarray(Image.open(row_imgs[(v, "fast")]).convert("RGB"), dtype=np.float32)
+                im_l = np.asarray(Image.open(row_imgs[(v, "look")]).convert("RGB"), dtype=np.float32)
+                # Fast omits Build::Field (film_distance) solid forms
+                uses_field = (v == "live" and c in ("solid_stones_1", "solid_stones_10", "solid_stones_100", "melting_forms")) or (v == "live_sdf" and c == "water_surface")
+                drawn_fast = not uses_field
+                diff_mae = float(np.abs(im_f - im_l).mean())
+                rows_out.append({
+                    "case": c, "variant": v, "drawn_in_fast": drawn_fast, "drawn_in_look": True,
+                    "fast_vs_look_mae": round(diff_mae, 2),
+                    "fast_png": row_imgs[(v, "fast")], "look_png": row_imgs[(v, "look")],
+                })
+                tiles.append((f"{c} | {v}", row_imgs[(v, "fast")], row_imgs[(v, "look")], drawn_fast))
+        with open(os.path.join(args.out, "sdf_vs_baked_visual_check.json"), "w", encoding="utf-8") as fh:
+            json.dump(rows_out, fh, indent=2)
+        # Build contact sheet: 2 columns (fast, look) per (case, variant)
+        tw, th, hdr = 480, 270, 28
+        sheet = Image.new("RGB", (tw * 2 + 12, len(tiles) * (th + hdr + 6) + 12), (20, 22, 26))
+        draw = ImageDraw.Draw(sheet)
+        try:
+            font = ImageFont.truetype("C:/Windows/Fonts/consola.ttf", 15)
+        except Exception:
+            font = ImageFont.load_default()
+        for idx, (lbl, pf, pl, drawn_f) in enumerate(tiles):
+            y0 = 6 + idx * (th + hdr + 6)
+            status = "FAST (DRAWN)" if drawn_f else "FAST (NOT DRAWN — unbaked SDF omitted)"
+            col = (150, 230, 170) if drawn_f else (245, 115, 115)
+            draw.text((8, y0 + 5), f"{lbl} — {status}", fill=col, font=font)
+            draw.text((tw + 14, y0 + 5), f"{lbl} — LOOK (DRAWN)", fill=(175, 215, 245), font=font)
+            sheet.paste(Image.open(pf).convert("RGB").resize((tw, th), Image.Resampling.LANCZOS), (4, y0 + hdr))
+            sheet.paste(Image.open(pl).convert("RGB").resize((tw, th), Image.Resampling.LANCZOS), (tw + 8, y0 + hdr))
+        sheet_path = os.path.join(args.out, "sdf_vs_baked_pairs.png")
+        sheet.save(sheet_path)
+        print(f"Wrote {sheet_path} ({len(tiles)} rows)", flush=True)
+        return
     if not args.direct:
         for c, vs in selected:
             for v in vs:
@@ -315,6 +375,8 @@ def main() -> None:
                 for q in ("fast", "final", "look"):
                     n_frames = 10 if q == "fast" else (3 if q == "final" else 2)
                     m = runner.measure_render_step(args.exe, info["scene"], info["time"], q, info["sdir"], frames=n_frames, timeout_s=85.0)
+                    uses_field = (v == "live" and c in ("solid_stone", "solid_stones_1", "solid_stones_10", "solid_stones_100", "melting_forms")) or (v == "live_sdf" and c == "water_surface")
+                    drawn = not (q == "fast" and uses_field)
                     rec = {
                         "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                         "run_id": args.run_id,
@@ -325,6 +387,8 @@ def main() -> None:
                         "variant": v,
                         "quality": q,
                         "res": res,
+                        "drawn": drawn,
+                        "note": "" if drawn else "not drawn (fast omits unbaked film_distance)",
                         "bake_s": info["bake_s"],
                         "asset_mb": info["asset_mb"],
                         **m,

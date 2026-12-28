@@ -1162,3 +1162,418 @@ fn bench_fast_48f() {
     );
     GPU.check().unwrap();
 }
+
+/// Builds a closed smooth-normal mesh from a grid or displaced sphere for shadow scale & terminator tests.
+fn pack_pos_norm_glb(positions: &[[f32; 3]], normals: &[[f32; 3]], indices: &[u32]) -> Vec<u8> {
+    let mut mn = [f32::INFINITY; 3];
+    let mut mx = [f32::NEG_INFINITY; 3];
+    for p in positions {
+        for k in 0..3 {
+            mn[k] = mn[k].min(p[k]);
+            mx[k] = mx[k].max(p[k]);
+        }
+    }
+    let pos_bytes: &[u8] = bytemuck::cast_slice(positions);
+    let nrm_bytes: &[u8] = bytemuck::cast_slice(normals);
+    let idx_bytes: &[u8] = bytemuck::cast_slice(indices);
+    let mut data = Vec::with_capacity(pos_bytes.len() + nrm_bytes.len() + idx_bytes.len());
+    data.extend_from_slice(pos_bytes);
+    let nrm_off = data.len();
+    data.extend_from_slice(nrm_bytes);
+    let idx_off = data.len();
+    data.extend_from_slice(idx_bytes);
+    let gltf = json!({
+        "asset": {"version": "2.0"},
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1}, "indices": 2}]}],
+        "buffers": [{"byteLength": data.len()}],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": pos_bytes.len()},
+            {"buffer": 0, "byteOffset": nrm_off, "byteLength": nrm_bytes.len()},
+            {"buffer": 0, "byteOffset": idx_off, "byteLength": idx_bytes.len()}
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": positions.len(), "type": "VEC3", "min": mn, "max": mx},
+            {"bufferView": 1, "componentType": 5126, "count": normals.len(), "type": "VEC3"},
+            {"bufferView": 2, "componentType": 5125, "count": indices.len(), "type": "SCALAR"}
+        ]
+    });
+    pack_glb(gltf, &data)
+}
+
+#[test]
+fn large_wavy_mesh_has_no_shadow_hatching_and_keeps_small_contact_shadow() {
+    let folder = tempfile::tempdir().unwrap();
+
+    // 1) 20 km wide wavy terrain mesh (128x128 quads = 32,768 tris -> Cluster-LOD active),
+    //    glTF Y-up (Y is height, X and -Z are horizontal).
+    let nx = 128usize;
+    let ny = 128usize;
+    let span = 20_000.0_f32;
+    let mut pos = Vec::with_capacity((nx + 1) * (ny + 1));
+    let mut nrm = Vec::with_capacity((nx + 1) * (ny + 1));
+    let mut idx = Vec::with_capacity(nx * ny * 6);
+    let height_fn = |x: f32, z: f32| -> (f32, f32, f32) {
+        let kx = std::f32::consts::TAU / 3200.0;
+        let kz = std::f32::consts::TAU / 4600.0;
+        let a1 = 180.0_f32;
+        let a2 = 75.0_f32;
+        let h = a1 * (kx * x).sin() * (0.6 * kz * z).cos() + a2 * (1.7 * kx * x + kz * z).sin();
+        let dhdx = a1 * kx * (kx * x).cos() * (0.6 * kz * z).cos()
+            + a2 * 1.7 * kx * (1.7 * kx * x + kz * z).cos();
+        let dhdz = -a1 * 0.6 * kz * (kx * x).sin() * (0.6 * kz * z).sin()
+            + a2 * kz * (1.7 * kx * x + kz * z).cos();
+        (h, dhdx, dhdz)
+    };
+    for j in 0..=ny {
+        let v = j as f32 / ny as f32 - 0.5;
+        let z = v * span;
+        for i in 0..=nx {
+            let u = i as f32 / nx as f32 - 0.5;
+            let x = u * span;
+            let (y, dhdx, dhdz) = height_fn(x, z);
+            let inv = (dhdx * dhdx + 1.0 + dhdz * dhdz).sqrt().recip();
+            pos.push([x, y, z]);
+            nrm.push([-dhdx * inv, inv, -dhdz * inv]);
+        }
+    }
+    let stride = (nx + 1) as u32;
+    for j in 0..ny as u32 {
+        for i in 0..nx as u32 {
+            let a = j * stride + i;
+            // Counter-clockwise in glTF Y-up (+X right, +Z toward viewer -> +Y up).
+            idx.extend_from_slice(&[a, a + stride + 1, a + 1, a, a + stride, a + stride + 1]);
+        }
+    }
+    let terrain_glb = pack_pos_norm_glb(&pos, &nrm, &idx);
+    std::fs::write(folder.path().join("terrain20k.glb"), &terrain_glb).unwrap();
+
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for p in &pos {
+        min_y = min_y.min(p[1]);
+        max_y = max_y.max(p[1]);
+    }
+    let h_span = (max_y - min_y).max(1.0);
+    let terrain_scene = json!({
+        "schema": "rendom.scene/1",
+        "name": "wavy20km",
+        "frame": [16, 9],
+        "seed": 11,
+        "looks": {
+            "clay": {"kind": "material.plain", "values": {"colour": [0.35, 0.35, 0.36], "roughness": 0.85}},
+            "sun": {"kind": "light.key", "values": {"direction": [-0.94, -0.18, 0.14], "colour": [1.0, 0.94, 0.85], "strength": 3.2, "size": 1.5}},
+            "sky": {"kind": "light.sky", "values": {"low": [0.16, 0.19, 0.24], "high": [0.05, 0.08, 0.14], "fill": [0.07, 0.09, 0.12]}},
+            "finish": {"kind": "picture.finish", "values": {"bounces": 1, "bloom": 0.0, "grain": 0.0}}
+        },
+        "objects": [
+            {
+                "name": "terrain",
+                "class": "free",
+                "size_reason": "20 km wavy landscape test",
+                "size": [span, span, h_span],
+                "at": [0.0, 6000.0, 0.5 * (min_y + max_y)],
+                "look": "clay",
+                "build": {"kind": "mesh", "file": "terrain20k.glb", "digest": Digest::of(&terrain_glb).to_string()}
+            }
+        ],
+        "shots": [{"name": "wide", "from": 0, "to": 1, "shutter": 0, "camera": [
+            {"at": 0, "pos": [-900.0, -3500.0, 340.0], "target": [200.0, 4500.0, 60.0], "vfov": 34.0}
+        ]}]
+    });
+    let scene = Scene::read("scene.json", &terrain_scene.to_string()).unwrap();
+    let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+    let film = Film { scene: &scene, time: &time, folder: folder.path() };
+    let quality = Quality { size: [640, 360], ..Quality::named(Quality::FAST).unwrap() };
+    let mut renderer = Renderer::new(&GPU, film, &quality).unwrap();
+    renderer.set_meshlet_lod(true);
+    let s_lod = renderer.start(0).unwrap();
+    let d_lod = renderer.finish(s_lod).unwrap();
+    renderer.set_meshlet_lod(false);
+    let s_nolod = renderer.start(0).unwrap();
+    let d_nolod = renderer.finish(s_nolod).unwrap();
+    GPU.check().unwrap();
+
+    // Verify LOD matches non-LOD cleanly (no dark LOD self-hit blotches at 20 km)
+    // and shadowed terrain pixels have no dark 4-pixel hatching spikes.
+    let px_lod = d_lod.picture.pixels().as_u8().unwrap();
+    let px_nolod = d_nolod.picture.pixels().as_u8().unwrap();
+    let (psnr, mae, _) = rgb8_metrics(px_nolod, px_lod);
+    assert!(
+        psnr >= 35.0 && mae < 1.5,
+        "20 km wavy terrain LOD vs non-LOD diverged (LOD self-hit blotches): PSNR={psnr:.2} dB, MAE={mae:.3}"
+    );
+    let w = 640usize;
+    let h = 360usize;
+    let luma = |buf: &[u8], x: usize, y: usize| -> i32 {
+        let i = 3 * (y * w + x);
+        (i32::from(buf[i]) + i32::from(buf[i + 1]) + i32::from(buf[i + 2])) / 3
+    };
+    let mut hatch_dips = 0usize;
+    let mut shaded_terrain = 0usize;
+    for y in (h / 2)..(h - 4) {
+        for x in 4..(w - 4) {
+            let c = luma(px_lod, x, y);
+            // Shadowed terrain band: darker than sunlit (~130+), brighter than black.
+            if c > 15 && c < 80 {
+                let u = luma(px_lod, x, y - 2);
+                let d = luma(px_lod, x, y + 2);
+                let l = luma(px_lod, x - 2, y);
+                let r = luma(px_lod, x + 2, y);
+                // Only inspect interior shadow (skip real sunlit ridge boundaries).
+                if u < 85 && d < 85 && l < 85 && r < 85 {
+                    shaded_terrain += 1;
+                    let nbr = (u + d + l + r) / 4;
+                    if nbr - c >= 8 {
+                        hatch_dips += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(shaded_terrain > 2000, "expected shadowed terrain pixels, got {shaded_terrain}");
+    let dip_ratio = hatch_dips as f64 / shaded_terrain as f64;
+    assert!(
+        dip_ratio < 0.005,
+        "20 km wavy terrain shows shadow hatching: {hatch_dips}/{shaded_terrain} ({:.2}%)",
+        dip_ratio * 100.0
+    );
+
+    // 2) Small object (12 cm block) resting on flat ground: contact shadow at its foot must stay dark.
+    let contact_scene = json!({
+        "schema": "rendom.scene/1",
+        "name": "small_contact",
+        "frame": [16, 9],
+        "seed": 3,
+        "looks": {
+            "ground_mat": {"kind": "material.plain", "values": {"colour": [0.55, 0.55, 0.55], "roughness": 0.85}},
+            "pebble_mat": {"kind": "material.plain", "values": {"colour": [0.40, 0.32, 0.26], "roughness": 0.7}},
+            "sun": {"kind": "light.key", "values": {"direction": [-0.75, -0.35, 0.56], "colour": [1.0, 0.96, 0.90], "strength": 3.0, "size": 1.5}},
+            "sky": {"kind": "light.sky", "values": {"low": [0.04, 0.05, 0.07], "high": [0.02, 0.03, 0.05], "fill": [0.02, 0.02, 0.03]}},
+            "finish": {"kind": "picture.finish", "values": {"bounces": 1, "bloom": 0.0, "grain": 0.0}}
+        },
+        "objects": [
+            {"name": "ground", "class": "stage", "size": [10.0, 10.0, 0.2], "at": [0.0, 0.0, -0.1], "look": "ground_mat"},
+            {"name": "pebble", "class": "free", "size_reason": "small contact shadow test", "size": [0.12, 0.12, 0.12], "at": [0.0, 0.0, 0.06], "look": "pebble_mat"}
+        ],
+        "shots": [{"name": "close", "from": 0, "to": 1, "shutter": 0, "camera": [
+            {"at": 0, "pos": [0.0, -0.85, 0.35], "target": [0.04, 0.0, 0.04], "vfov": 30.0}
+        ]}]
+    });
+    let cscene = Scene::read("contact.json", &contact_scene.to_string()).unwrap();
+    let cfilm = Film { scene: &cscene, time: &time, folder: folder.path() };
+    let cq = Quality {
+        size: [320, 180],
+        file: FileFormat::Png16Small,
+        ..Quality::named(Quality::FAST).unwrap()
+    };
+    let mut crenderer = Renderer::new(&GPU, cfilm, &cq).unwrap();
+    let cs = crenderer.start(0).unwrap();
+    let cd = crenderer.finish(cs).unwrap();
+    GPU.check().unwrap();
+    let cf = cd.picture.pixels().as_f32().unwrap();
+    let cids = cd
+        .frame
+        .layers()
+        .iter()
+        .find(|l| l.name() == "ids")
+        .unwrap()
+        .image()
+        .pixels()
+        .as_u32()
+        .unwrap();
+    let ground_id = cscene.objects.iter().find(|o| o.name.as_str() == "ground").unwrap().id().0;
+    let pebble_id = cscene.objects.iter().find(|o| o.name.as_str() == "pebble").unwrap().id().0;
+    // Find rightmost pebble pixel near the foot and inspect ground pixels 1..6 px to its right (shadow side).
+    let cw = 320usize;
+    let mut foot_shadow = Vec::new();
+    let mut sunlit_ground = Vec::new();
+    for y in 95..145 {
+        let mut right_pebble: Option<usize> = None;
+        for x in 100..220 {
+            if cids[2 * (y * cw + x)] == pebble_id {
+                right_pebble = Some(x);
+            }
+        }
+        if let Some(rx) = right_pebble {
+            for dx in 2..=6 {
+                let gx = rx + dx;
+                if gx < cw && cids[2 * (y * cw + gx)] == ground_id {
+                    let lum = cf[3 * (y * cw + gx)];
+                    foot_shadow.push(lum);
+                }
+            }
+        }
+        for x in 20..70 {
+            if cids[2 * (y * cw + x)] == ground_id {
+                sunlit_ground.push(cf[3 * (y * cw + x)]);
+            }
+        }
+    }
+    assert!(foot_shadow.len() >= 20, "expected contact shadow pixels at foot, got {}", foot_shadow.len());
+    foot_shadow.sort_by(|a, b| a.total_cmp(b));
+    sunlit_ground.sort_by(|a, b| a.total_cmp(b));
+    let shadow_med = foot_shadow[foot_shadow.len() / 2];
+    let lit_med = sunlit_ground[sunlit_ground.len() / 2];
+    assert!(
+        shadow_med < 0.35 * lit_med,
+        "contact shadow under small object leaked light: foot shadow median {shadow_med:.3} vs sunlit ground {lit_med:.3}"
+    );
+}
+
+#[test]
+fn smooth_low_poly_closed_mesh_has_no_black_terminator_triangles() {
+    // Low-poly closed ridged sphere with smooth vertex normals (concave grooves + convex bumps).
+    let rings = 14usize;
+    let segs = 24usize;
+    let mut pos: Vec<[f32; 3]> = Vec::new();
+    let mut idx: Vec<u32> = Vec::new();
+    let displace = |theta: f32, phi: f32| -> f32 {
+        1.0 + 0.16 * (5.0 * theta).sin() + 0.08 * (3.0 * phi + 2.0 * theta).cos()
+    };
+    pos.push([0.0, displace(0.0, 0.0), 0.0]);
+    for r in 1..rings {
+        let theta = std::f32::consts::PI * r as f32 / rings as f32;
+        let st = theta.sin();
+        let ct = theta.cos();
+        for s in 0..segs {
+            let phi = std::f32::consts::TAU * s as f32 / segs as f32;
+            let rad = displace(theta, phi);
+            pos.push([rad * st * phi.cos(), rad * ct, rad * st * phi.sin()]);
+        }
+    }
+    let south = pos.len() as u32;
+    pos.push([0.0, -displace(std::f32::consts::PI, 0.0), 0.0]);
+    for s in 0..segs as u32 {
+        let s1 = (s + 1) % segs as u32;
+        idx.extend_from_slice(&[0, 1 + s1, 1 + s]);
+    }
+    for r in 0..(rings - 2) as u32 {
+        let row0 = 1 + r * segs as u32;
+        let row1 = row0 + segs as u32;
+        for s in 0..segs as u32 {
+            let s1 = (s + 1) % segs as u32;
+            idx.extend_from_slice(&[row0 + s, row0 + s1, row1 + s1, row0 + s, row1 + s1, row1 + s]);
+        }
+    }
+    let last_row = 1 + (rings - 2) as u32 * segs as u32;
+    for s in 0..segs as u32 {
+        let s1 = (s + 1) % segs as u32;
+        idx.extend_from_slice(&[last_row + s, last_row + s1, south]);
+    }
+    // Area-weighted smooth vertex normals.
+    let mut nrm = vec![[0.0_f32; 3]; pos.len()];
+    for tri in idx.chunks_exact(3) {
+        let [a, b, c] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+        let e1 = [pos[b][0] - pos[a][0], pos[b][1] - pos[a][1], pos[b][2] - pos[a][2]];
+        let e2 = [pos[c][0] - pos[a][0], pos[c][1] - pos[a][1], pos[c][2] - pos[a][2]];
+        let cr = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        for v in [a, b, c] {
+            for k in 0..3 {
+                nrm[v][k] += cr[k];
+            }
+        }
+    }
+    for n in &mut nrm {
+        let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12);
+        n[0] /= l;
+        n[1] /= l;
+        n[2] /= l;
+    }
+    let rock_glb = pack_pos_norm_glb(&pos, &nrm, &idx);
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("rock.glb"), &rock_glb).unwrap();
+
+    let scene_json = json!({
+        "schema": "rendom.scene/1",
+        "name": "smooth_rock_term",
+        "frame": [1, 1],
+        "seed": 1,
+        "looks": {
+            "earth": {"kind": "material.plain", "values": {"colour": [0.05, 0.05, 0.06], "roughness": 0.7}},
+            "rock_mat": {"kind": "material.plain", "values": {"colour": [0.65, 0.62, 0.56], "roughness": 0.8}},
+            "sun": {"kind": "light.key", "values": {"colour": [1.0, 0.93, 0.84], "direction": [-0.72, -0.45, 0.52], "strength": 2.5}},
+            "finish": {"kind": "picture.finish", "values": {"bloom": 0.0, "grain": 0.0}}
+        },
+        "objects": [
+            {"name": "ground", "class": "stage", "size": [60.0, 60.0, 1.0], "at": [0.0, 0.0, -0.5], "look": "earth"},
+            {"name": "rock", "class": "free", "size_reason": "closed smooth low-poly rock", "size": [2.0, 2.0, 2.0], "at": [0.0, 0.0, 1.0], "look": "rock_mat",
+             "build": {"kind": "mesh", "file": "rock.glb", "digest": Digest::of(&rock_glb).to_string()}}
+        ],
+        "shots": [{"name": "s1", "from": 0, "to": 1, "shutter": 0, "camera": [
+            {"at": 0, "pos": [2.2, -3.5, 2.1], "target": [0.0, 0.0, 1.0], "vfov": 34.0}
+        ]}]
+    });
+    let scene = Scene::read("rock.json", &scene_json.to_string()).unwrap();
+    let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+    let film = Film { scene: &scene, time: &time, folder: folder.path() };
+    let rock_id = scene.objects.iter().find(|o| o.name.as_str() == "rock").unwrap().id().0;
+
+    for (label, quality) in [
+        (
+            "fast",
+            Quality {
+                size: [320, 320],
+                file: FileFormat::Png16Small,
+                ..Quality::named(Quality::FAST).unwrap()
+            },
+        ),
+        (
+            "final",
+            Quality {
+                size: [320, 320],
+                samples: 16,
+                ..Quality::named(Quality::DEFAULT).unwrap()
+            },
+        ),
+    ] {
+        let mut renderer = Renderer::new(&GPU, film, &quality).unwrap();
+        let s = renderer.start(0).unwrap();
+        let d = renderer.finish(s).unwrap();
+        GPU.check().unwrap();
+        let f = d.picture.pixels().as_f32().unwrap();
+        let ids = d
+            .frame
+            .layers()
+            .iter()
+            .find(|l| l.name() == "ids")
+            .unwrap()
+            .image()
+            .pixels()
+            .as_u32()
+            .unwrap();
+        // Count isolated dark pit pixels surrounded on left and right by brightly lit rock.
+        let w = 320usize;
+        let mut isolated_pits = 0usize;
+        for y in 20..300 {
+            for x in 20..300 {
+                if ids[2 * (y * w + x)] != rock_id {
+                    continue;
+                }
+                let c = f[3 * (y * w + x)];
+                if c < 0.09
+                    && ids[2 * (y * w + x - 8)] == rock_id
+                    && ids[2 * (y * w + x + 8)] == rock_id
+                    && ids[2 * ((y - 8) * w + x)] == rock_id
+                    && ids[2 * ((y + 8) * w + x)] == rock_id
+                {
+                    let l = f[3 * (y * w + x - 8)];
+                    let r = f[3 * (y * w + x + 8)];
+                    let u = f[3 * ((y - 8) * w + x)];
+                    let dn = f[3 * ((y + 8) * w + x)];
+                    if l > 0.30 && r > 0.30 && u > 0.30 && dn > 0.30 {
+                        isolated_pits += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            isolated_pits <= 3,
+            "{label}: smooth low-poly rock has {isolated_pits} isolated black shadow-terminator pit pixels"
+        );
+    }
+}
