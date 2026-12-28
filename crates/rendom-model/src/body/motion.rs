@@ -159,6 +159,33 @@ fn solve_foreleg(
     pose.aim_bone(body, wr, paw, wr_to_paw_world);
 }
 
+/// Sink the shoulder blade just as far as a planted paw needs: a leg that is too short for its
+/// step would lift the paw off the ground instead.
+fn lower_shoulder_to_reach(
+    pose: &mut PoseState,
+    body: &ResolvedBody,
+    rig: &QuadrupedRig,
+    s: usize,
+    paw_target: Vec3,
+) {
+    let (sh, el, wr, paw) = (rig.sh[s], rig.el[s], rig.wr[s], rig.paw_f[s]);
+    let reach = 0.998
+        * (len3(sub(body.joints[el].at, body.joints[sh].at))
+            + len3(sub(body.joints[wr].at, body.joints[el].at)));
+    let wrist = sub(paw_target, sub(body.joints[paw].at, body.joints[wr].at));
+    // the blade hangs on a chest that is itself a little turned, so the second pass takes the rest
+    for _ in 0..2 {
+        let (places, _) = pose.eval_worlds(body);
+        let away = sub(places[sh], wrist);
+        let flat = away[0] * away[0] + away[1] * away[1];
+        let over = away[2] - (reach * reach - flat).max(0.0).sqrt();
+        if over <= 0.0 {
+            break;
+        }
+        pose.local_t[rig.scap[s]][2] -= over;
+    }
+}
+
 /// Solve a quadruped hindleg (`hip -> knee -> hock -> paw`) to plant `paw` at `paw_target`.
 fn solve_hindleg(
     pose: &mut PoseState,
@@ -639,6 +666,9 @@ fn build_walk_clip(
             } else {
                 0.0
             };
+            if is_sw < 0.5 {
+                lower_shoulder_to_reach(&mut pose, body, rig, s, pf);
+            }
             solve_foreleg(
                 &mut pose,
                 body,
