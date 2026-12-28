@@ -18,7 +18,7 @@ const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_STEPS: i64 = 36_000;
 
 pub fn inherits(node: &crate::Node) -> bool {
-    matches!(node.operator.as_str(), "puff" | "drift")
+    matches!(node.operator.as_str(), "puff" | "drift" | "sway")
         && !node.set.keys().any(|key| key.as_str() == "wind")
 }
 

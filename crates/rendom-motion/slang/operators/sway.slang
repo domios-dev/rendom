@@ -19,3 +19,14 @@ SwayOut sway(SwayIn my)
     float across = 0.4 * my.strength * my.gusts * gust.y;
     return { float3(my.lean.xy + along * way + across * float2(-way.y, way.x) + my.flutter * own.xy, 0.0) };
 }
+
+#ifdef POINT_AIR
+SwayOut swayInAir(SwayIn my)
+{
+    float time = float(my.tick) / TICKS_PER_SECOND;
+    WindSpan span = airSpan(airSpans, airClock.spanCount, time);
+    float3 air = airVelocity(my.rest_place, time, airClock, span, airSources, 0);
+    // strength is lean per metre of blade for a four metre per second wind.
+    return { float3(my.lean.xy + air.xy * (my.strength * 0.25), 0.0) };
+}
+#endif

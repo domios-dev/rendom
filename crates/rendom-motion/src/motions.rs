@@ -36,6 +36,32 @@ const NOW: [(&str, Kind); 3] = [
     ("size", Kind::Vec3),
 ];
 
+/// A straight move that can be added to other straight moves in a graph.
+pub fn slide_operator() -> Operator {
+    Operator::engine(
+        "slide",
+        "Slides from an offset in world metres to the incoming place. Starts and stops dead",
+        &[("place", Kind::Vec3)],
+        &[("place", Kind::Vec3)],
+        &[
+            (P::Time, Knob::moment("at", "when the slide starts")),
+            (P::Span, Knob::number("duration", "s", [0.01, 600.0], 1.0, "time spent sliding")),
+            (P::Vector, Knob::three("offset", "m", [-10_000.0, 10_000.0], [0.0, 0.0, -3.2],
+                "offset before the slide, from its final place")),
+        ],
+    )
+}
+
+pub(crate) fn slide<'a>(needs: &Needs<'a>) -> Result<Step<'a>, Error> {
+    let (at, duration, offset) = (needs.tick("at"), needs.tick("duration"), needs.vector("offset"));
+    Ok(Step::new(Window::default(), move |_, _, mut now, tick| {
+        let gone = ((i64::from(tick) - i64::from(at)) as f32 / duration as f32).clamp(0.0, 1.0);
+        now.place = std::array::from_fn(|i| now.place[i] + offset[i] * (1.0 - gone));
+        now.at_rest = u32::from(now.at_rest != 0 && gone == 1.0);
+        now
+    }))
+}
+
 /// Hang and wait: lifts the piece to its own place in the air and lets it sway there.
 pub fn hang_operator() -> Operator {
     Operator::engine(

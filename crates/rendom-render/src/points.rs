@@ -341,7 +341,7 @@ impl Clouds {
             let rows = 0..cloud.mover.rows();
             let strikes = &film.time.strikes;
             if let Some(air) = air.as_ref().filter(|_| cloud.mover.asks_wind()) {
-                cloud.mover.pass_in_air(passes, &cloud.kernel, &to, strikes, tick, air, &self.rest)?;
+                cloud.mover.pass_in_air(passes, &cloud.kernel, &to, strikes, tick, None, air, Some(&self.rest))?;
             } else {
                 cloud.mover.pass(passes, &cloud.kernel, &to, strikes, tick, rows)?;
             }

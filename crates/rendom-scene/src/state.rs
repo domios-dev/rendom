@@ -276,12 +276,20 @@ pub(crate) fn wake_solid(object: &Object) -> bool {
         Build::Field { shape: Some(_), .. })
 }
 
+pub(crate) fn shelter_solid(object: &Object) -> bool {
+    wake_solid(object) && is_static_rest_object(object)
+}
+
 /// Objects whose scene motion contributes to the wind and its render identity.
 pub fn wake_objects(scene: &Scene) -> impl Iterator<Item = &Object> {
     let wind = scene.wind.as_ref().map(|wind| wind.settings());
     scene.objects.iter().filter(move |object| {
         wind.as_ref().is_some_and(|settings| settings.sources.iter().any(|source| {
-            matches!(source, WindSource::Wake { object: names } if names.names().iter().any(|name| object.name.as_str() == name))
+            match source {
+                WindSource::Wake { object: names, .. } => names.names().iter().any(|name| object.name.as_str() == name),
+                WindSource::Shelter { object: name } => object.name.as_str() == name,
+                _ => false,
+            }
         }))
     })
 }
@@ -295,9 +303,21 @@ pub fn wind_field(scene: &Scene, strikes: &Strikes) -> Result<Option<WindField>,
         Failure::Refused, "wind.wake", message,
         "name a solid scene object moved by an engine motion operator",
     );
+    let shelters = settings.sources.iter().filter_map(|source| match source {
+        WindSource::Shelter { object } => Some(object),
+        _ => None,
+    }).map(|name| {
+        let object = scene.object(name).filter(|object| shelter_solid(object))
+            .ok_or_else(|| err(format!("wind shelter {name:?} needs a stationary solid")))?;
+        let own = space_at(object, strikes, Tick(0))??;
+        let half = own.corners().into_iter().fold([0.0_f32; 3], |half, corner| {
+            std::array::from_fn(|i| half[i].max((corner[i] - own.middle[i]).abs()))
+        });
+        Ok((own.middle, half.map(|axis| axis.max(0.01))))
+    }).collect::<Result<Vec<_>, Error>>()?;
     let mut tracks = Vec::new();
     let names = settings.sources.iter().flat_map(|source| match source {
-        WindSource::Wake { object } => object.names(),
+        WindSource::Wake { object, .. } => object.names(),
         _ => &[],
     });
     let mut end = None;
@@ -330,7 +350,7 @@ pub fn wind_field(scene: &Scene, strikes: &Strikes) -> Result<Option<WindField>,
         }
         tracks.push(WakeTrack::new(0.0, Tick(step).seconds() as f32, boxes, object.yaw));
     }
-    WindField::with_wakes(settings, tracks).map(Some).map_err(|fault| err(fault.into()))
+    WindField::with_objects(settings, tracks, shelters).map(Some).map_err(|fault| err(fault.into()))
 }
 
 /// The inner error is the answer that only the card knows the place.

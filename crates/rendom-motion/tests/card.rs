@@ -359,7 +359,7 @@ fn keyed_scene_wind_vortex_and_front_match_slang() {
     use rendom_shader::ShaderSource;
 
     let (_one, gpu) = gpu();
-    let wind = Field::with_wakes(Settings {
+    let wind = Field::with_objects(Settings {
         seed: 9732,
         keys: vec![
             Key { at: 2.0, speed: Some(11.0), direction: Some(135.0), gust_strength: None },
@@ -373,8 +373,9 @@ fn keyed_scene_wind_vortex_and_front_match_slang() {
         }, Source::GustFront {
             position: [-2.0, 0.0, 0.0], direction: 14.0, width: 3.2,
             speed: 2.3, strength: 4.8,
-        }, Source::Wake { object: "runner".into() },
-           Source::Wake { object: ObjectNames::Many(vec!["tower".into(), "sill".into()]) }],
+        }, Source::Wake { object: "runner".into(), strength: 1.0 },
+           Source::Wake { object: ObjectNames::Many(vec!["tower".into(), "sill".into()]), strength: 1.0 },
+           Source::Shelter { object: "wall".into() }],
         ..Preset::WindyRidge.settings()
     }, vec![
         WakeTrack::new(0.0, 1.0, vec![
@@ -389,8 +390,8 @@ fn keyed_scene_wind_vortex_and_front_match_slang() {
             let z = ((row as f32 * 0.05 - 1.0).clamp(0.0, 1.0)) * 3.2;
             ([0.0, -0.25, z], [2.4, 0.50, 0.14])
         }).collect(), 0.0),
-    ]).unwrap();
-    assert_eq!(wind.source_count(), 5);
+    ], vec![([-1.0, -0.5, 1.0], [0.2, 1.2, 1.0])]).unwrap();
+    assert_eq!(wind.source_count(), 6);
     let times = [-2.0, -0.1, 0.0, 0.41, 1.4, 1.9999, 2.0, 2.0001, 2.28, 2.7, 4.35, 5.0, 18.5];
     let places = [[0.0, 0.0, 0.0], [1.0, -0.5, 0.8], [-7.0, 12.0, 4.4], [-0.5, 0.25, 1.5],
         [-0.57,-0.75,2.95], [0.53, -0.66, 3.50]];
@@ -450,7 +451,7 @@ void main(uint3 id : SV_DispatchThreadID)
     s.referenceHeight = args[i + 26];
     s.heightExponent = args[i + 27];
     s.seed = asuint(args[i + 28]);
-    result[id.x] = float4(wind(place, args[i + 3], s, w, sources, id.x * 5, 5), 0);
+    result[id.x] = float4(wind(place, args[i + 3], s, w, sources, id.x * 6, 6), 0);
 }
 "#).include_dir(rendom_motion::SLANG_FOLDER).include_dir(rendom_core::SLANG_FOLDER);
     let kernel = gpu.kernel(&Compiler::new().compile(&source).unwrap()).unwrap();

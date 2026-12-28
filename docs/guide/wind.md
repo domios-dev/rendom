@@ -42,13 +42,13 @@ rendom frame --at 0f
 - Cloth bones are ordered from root to tip. Use `scene cloth show OBJ` for names and `add OBJ --auto` for named coat and scarf chains.
 - Tune `weight` (kg/m²), `width` (m), `drag`, `damping` (1/s), `stiffness` (1/s²) and `friction` using `scene cloth set OBJ NAME`.
 
-A wind object also accepts `seed`, `ground`, `reference_height`, `height_exponent` and `sources`. A vortex source has `kind: vortex`, `position`, `axis`, `radius`, `height`, `spin`, `pull`, `lift` and optional position `keys` with `at` in film seconds. A `gust_front` rolls over the ground from `position` at film time zero. Give it `direction` in degrees, `width` in metres from the crest to either edge, and `speed` and `strength` in m/s.
+A `gust_front` starts at `position`. Set `direction` in degrees, half-`width` in metres, and `speed` and `strength` in m/s. A `vortex` takes `position`, `axis`, `radius`, `height`, `spin`, `pull`, `lift` and position `keys`.
 
-Put `{"kind":"wake","of":"runner_1"}` in `wind.sources`, or list names under `of` for several sills. Each box sets its wake width. Rising ledges carry air past a hard stop.
+In `wind.sources`, `{"kind":"shelter","of":"wall"}` calms the lee of a fixed solid. `drift`, `puff` and `sway` inherit the scene wind unless they set `wind` themselves.
 
-Add `"fog":{"kind":"air.cold_fog"}` for a 34 cm bank carried by the scene wind. `film.fog_ground` names a mesh or lists meshes sharing a translation. For more fog set `height: 0.38, dense: 1.9`.
+For a bolder rise, use `{"kind":"wake","of":["sill_a","sill_b"],"strength":2.5}` and `air.cold_fog` with `height:0.6, dense:1.9`. `height` sets depth, `dense` sets density. Set `film.fog_ground` to rigid meshes sharing a translation.
 
-Use explicit `calm` to simulate cloth with still air. Each cut starts a fresh history at 120 Hz, with two seconds of run-up by default. Change it with `build.cloth_setup.preroll`. Override inferred body contact with `build.cloth_setup.capsules` entries containing `from`, `to` and `radius` in metres. Capsule and cloth contact use a strip approximation.
+`calm` runs cloth in still air. Each cut starts a fresh history at 120 Hz with two seconds of run-up. Change it with `build.cloth_setup.preroll`. Override body contact with `build.cloth_setup.capsules` entries of `from`, `to` and `radius` in metres.
 
 ## Picture
 

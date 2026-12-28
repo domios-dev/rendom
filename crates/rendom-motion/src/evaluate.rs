@@ -15,6 +15,7 @@ use std::sync::Arc;
 pub fn engine_operators() -> Vec<Operator> {
     vec![
         arrival::operator(),
+        motions::slide_operator(),
         motions::hang_operator(),
         motions::strike_operator(),
         motions::stop_operator(),
@@ -55,6 +56,7 @@ fn step<'a>(node: &Node, table: &'a Table, strikes: &Strikes) -> Result<Option<S
     };
     match operator.name.as_str() {
         "arrival" => arrival::step(&needs),
+        "slide" => motions::slide(&needs),
         "hang" => motions::hang(&needs),
         "strike" => motions::strike(&needs),
         "stop" => motions::stop(&needs),

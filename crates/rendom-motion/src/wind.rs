@@ -61,7 +61,13 @@ pub enum Source {
     ObstacleEddies {
         obstacle: String,
     },
+    Shelter {
+        #[serde(rename = "of")]
+        object: String,
+    },
     Wake {
+        #[serde(default = "one", skip_serializing_if = "is_one")]
+        strength: f32,
         #[serde(rename = "of", alias = "object")]
         object: ObjectNames,
     },
@@ -73,6 +79,9 @@ pub enum Source {
         strength: f32,
     },
 }
+
+fn one() -> f32 { 1.0 }
+fn is_one(value: &f32) -> bool { *value == 1.0 }
 
 /// One scene object name, or several objects handled individually.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -234,7 +243,12 @@ impl Settings {
                 }
                 continue;
             }
-            if let Source::Wake { object } = source {
+            if let Source::Shelter { object } = source {
+                if object.trim().is_empty() { return Err("a shelter needs the name of a stationary solid"); }
+                continue;
+            }
+            if let Source::Wake { object, strength } = source {
+                if !(0.0..=4.0).contains(strength) { return Err("wind wake strength must be from 0 to 4"); }
                 if !object.valid() {
                     return Err("a wind wake needs one to sixteen distinct object names");
                 }
@@ -344,6 +358,7 @@ pub struct Field {
     vortices: Vec<Vortex>,
     fronts: Vec<Front>,
     wakes: Vec<WakeTrack>,
+    shelters: Vec<VortexSample>,
 }
 
 /// Scene-space boxes sampled at equal intervals, including one sample past the
@@ -355,6 +370,7 @@ pub struct WakeTrack {
     boxes: Vec<(Vec3, Vec3)>,
     edge: [f32; 2],
     response: Vec<[f32; 3]>,
+    strength: f32,
 }
 
 impl WakeTrack {
@@ -384,7 +400,7 @@ impl WakeTrack {
             if up < 0.05 || sideways > 0.5 * up { response.clear(); }
             if let Some(last) = response.last().copied() { response.push(last); }
         }
-        Self { start, step, boxes, edge, response }
+        Self { start, step, boxes, edge, response, strength: 1.0 }
     }
 
     fn at(&self, time: f32) -> VortexSample {
@@ -414,7 +430,7 @@ impl WakeTrack {
             return VortexSample {
                 position_radius: [lip[0], lip[1], lip[2], (depth * 0.84).clamp(0.29, 1.8)],
                 axis_height: [ex, ey, pulse[0], (depth * 2.15 + speed * 0.23).max(0.9)],
-                speeds: [(velocity[2].abs() + kick).min(35.0), span.max(0.1), coast.clamp(-28.0, 28.0), 3.0],
+                speeds: [(velocity[2].abs() + kick).min(35.0) * self.strength, span.max(0.1), coast.clamp(-28.0, 28.0) * self.strength, 3.0],
             };
         }
         let position = sub(position, [0.0, 0.0, size[2] * 0.33]);
@@ -431,7 +447,7 @@ impl WakeTrack {
         VortexSample {
             position_radius: [position[0], position[1], position[2], radius],
             axis_height: [axis[0], axis[1], axis[2], length],
-            speeds: [speed.min(35.0), 0.0, 0.0, 2.0],
+            speeds: [speed.min(35.0) * self.strength, 0.0, 0.0, 2.0],
         }
     }
 }
@@ -509,9 +525,13 @@ impl Field {
     }
 
     pub fn with_wakes(settings: Settings, wakes: Vec<WakeTrack>) -> Result<Self, &'static str> {
+        Self::with_objects(settings, wakes, Vec::new())
+    }
+
+    pub fn with_objects(settings: Settings, wakes: Vec<WakeTrack>, shelters: Vec<(Vec3, Vec3)>) -> Result<Self, &'static str> {
         settings.validate()?;
         let named = settings.sources.iter().map(|s| match s {
-            Source::Wake { object } => object.names().len(),
+            Source::Wake { object, .. } => object.names().len(),
             _ => 0,
         }).sum::<usize>();
         if named != wakes.len() || wakes.iter().any(|w| w.boxes.len() < 2 || !(w.step > 0.0)) {
@@ -574,6 +594,21 @@ impl Field {
             gust: [gusts[0].1, 0.0],
             ..spans[0]
         };
+        let wake_strengths = settings.sources.iter().flat_map(|source| match source {
+            Source::Wake { object, strength } => std::iter::repeat_n(*strength, object.names().len()),
+            _ => std::iter::repeat_n(0.0, 0),
+        });
+        let wakes = wakes.into_iter().zip(wake_strengths).map(|(mut wake, strength)| {
+            wake.strength = strength;
+            wake
+        }).collect();
+        if settings.sources.iter().filter(|s| matches!(s, Source::Shelter { .. })).count() != shelters.len() {
+            return Err("named wind shelters must be resolved from scene boxes");
+        }
+        let shelters = shelters.into_iter().map(|([x, y, z], half)| VortexSample {
+            position_radius: [x, y, z, 0.0], axis_height: [half[0], half[1], half[2], 0.0],
+            speeds: [0.0, 0.0, 0.0, 4.0],
+        }).collect();
         let vortices = settings
             .sources
             .iter()
@@ -587,6 +622,7 @@ impl Field {
             vortices,
             fronts,
             wakes,
+            shelters,
         })
     }
 
@@ -622,10 +658,15 @@ impl Field {
         self.vortex_samples(time)
             .chain(self.fronts.iter().map(move |front| front.at(time)))
             .chain(self.wake_samples(time))
+            .chain(self.shelter_samples())
+    }
+
+    pub fn shelter_samples(&self) -> impl Iterator<Item = VortexSample> + '_ {
+        self.shelters.iter().copied()
     }
 
     pub fn source_count(&self) -> usize {
-        self.vortices.len() + self.fronts.len() + self.wakes.len()
+        self.vortices.len() + self.fronts.len() + self.wakes.len() + self.shelters.len()
     }
 
     pub fn has_sources(&self) -> bool {
@@ -680,8 +721,35 @@ impl Field {
         for wake in &self.wakes {
             velocity = add(velocity, wake_velocity(place, wake.at(time)));
         }
+        let horizontal = velocity[0].hypot(velocity[1]);
+        if !self.shelters.is_empty() && horizontal > 1e-4 {
+            let way = [velocity[0] / horizontal, velocity[1] / horizontal, 0.0];
+            for shelter in &self.shelters {
+                velocity = scale(velocity, shelter_factor(place, way, *shelter));
+            }
+        }
         velocity
     }
+}
+
+fn shelter_factor(place: Vec3, way: Vec3, shelter: VortexSample) -> f32 {
+    let [x, y, z, _] = shelter.position_radius;
+    let [hx, hy, hz, _] = shelter.axis_height;
+    let d = sub(place, [x, y, z]);
+    let side = [-way[1], way[0], 0.0];
+    let deep = hx * way[0].abs() + hy * way[1].abs();
+    let wide = hx * side[0].abs() + hy * side[1].abs();
+    let lee = dot(d, way) - deep;
+    let smooth = |lo: f32, hi: f32, x: f32| {
+        let t = ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let length = hz * 9.0;
+    let core = (wide - lee.max(0.0) * 0.085).max(0.0);
+    let edges = 1.0 - smooth(core * 0.66, core + 0.22 * hz, dot(d, side).abs());
+    let top = 1.0 - smooth(0.54 * hz, hz + 0.12 * hz, d[2]);
+    let tail = smooth(-0.2 * hz, 0.25 * hz, lee) * (1.0 - smooth(0.28 * length, length, lee));
+    1.0 - 0.95 * edges * top * tail
 }
 
 struct Front {

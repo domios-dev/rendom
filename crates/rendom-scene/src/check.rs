@@ -268,13 +268,19 @@ pub(crate) fn check_located(
             errors.push(locate(refused("wind.invalid", fault.into(), "rendom scene wind show"), "/wind", ""));
         }
         for (index, source) in settings.sources.iter().enumerate() {
-            if let rendom_motion::wind::Source::Wake { object } = source {
+            if let rendom_motion::wind::Source::Wake { object, .. } = source {
                 for name in object.names() {
                     if !scene.objects.iter().any(|o| o.name.as_str() == name && crate::state::wake_solid(o)) {
                         errors.push(locate(refused("wind.wake", format!("wind wake needs a named solid: {name:?}"),
                             "name a solid scene object"), &format!("/wind/sources/{index}/of"), "/wind"));
                     }
                 }
+            }
+            if let rendom_motion::wind::Source::Shelter { object } = source
+                && !scene.object(object).is_some_and(crate::state::shelter_solid)
+            {
+                errors.push(locate(refused("wind.shelter", format!("wind shelter needs a stationary solid: {object:?}"),
+                    "name the fixed wall or barrier"), &format!("/wind/sources/{index}/of"), "/wind"));
             }
         }
     }
