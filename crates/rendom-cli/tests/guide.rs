@@ -1442,6 +1442,13 @@ fn seed_voice_and_history(film: &Path, name: &str) {
         )
         .unwrap();
     }
+    if name == "scene plant" {
+        std::fs::write(
+            film.join("forest.grow.json"),
+            r#"{"schema":"rendom.grow/1","seed":7,"bounds":[-100,-100,100,100],"flat_height_m":100.0,"species":[{"name":"spruce","layer":"canopy","variants":2,"count":24,"min_height_m":0.0,"max_height_m":500.0,"max_slope_deg":40.0,"min_spacing_m":6.0}]}"#,
+        )
+        .unwrap();
+    }
     if matches!(name, "model views-in" | "model from-views") {
         let (w, h) = (320u32, 80u32);
         let mut rgb = vec![0u8; (w * h * 3) as usize];
@@ -1484,6 +1491,9 @@ fn seed_voice_and_history(film: &Path, name: &str) {
         for fig in ["fig1.glb", "fig2.glb", "fig3.glb", "fig4.glb"] {
             std::fs::copy(film.join("meshes/stone.glb"), film.join(fig)).unwrap();
         }
+    }
+    if matches!(name, "model show" | "model change" | "model finish" | "model put") {
+        run("rendom model new stool --brief \"wooden stool\"");
     }
     if name == "paint recipe" {
         let stone = include_bytes!("../../../tests/fixtures/mesh/stone.glb");

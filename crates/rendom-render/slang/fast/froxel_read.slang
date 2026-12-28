@@ -1,4 +1,5 @@
-// Hardware-trilinear froxel read + continuous slice-free far-air tail for distances beyond fp.z_far.
+// Hardware-trilinear froxel read + depth-aware bilateral upsample of dedicated cloud & valley-steam pass
+// + 2D world-space cloud shadow lookup for terrain, trees and buildings.
 // Included by shade.slang ONLY when FROXEL_AIR != 0 (zero overhead / bit-equal for legacy scenes).
 #ifndef RENDOM_FROXEL_READ
 #define RENDOM_FROXEL_READ
@@ -7,130 +8,133 @@
 
 ConstantBuffer<FroxelParams> froxel_params;
 Texture3D<float4> froxel_scatter;
+Texture2D<float4> cloud_scatter;
+Texture2D<float>  cloud_depth;
+Texture2D<float>  cloud_shadow_map;
+Texture2D<float4> air_ribbons;
 SamplerState froxel_sampler;
-StructuredBuffer<AirVolumeGpu> air_volumes;
-StructuredBuffer<float4> air_paths;
-StructuredBuffer<float2> air_outlines;
 
-// Applies unified froxel air (0..z_far) + continuous far-air raymarch (z_far..limit)
-// so near beams have crisp froxel shadows and kilometre-scale valleys have zero slices.
+float airCloudShadow(float3 p, float3 sun_dir)
+{
+    float4 bounds = froxel_params.cloud_shadow_bounds;
+    if (bounds.z <= 0.0) return 1.0;
+    float dz = max(bounds.w - p.z, 0.0);
+    float2 proj = p.xy + sun_dir.xy * (dz / max(sun_dir.z, 0.12));
+    float2 uv = (proj - bounds.xy) * bounds.z;
+    if (any(uv <= 0.0) || any(uv >= 1.0)) return 1.0;
+    float edge = smoothstep(0.0, 0.08, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
+    float trans = cloud_shadow_map.SampleLevel(froxel_sampler, uv, 0.0);
+    return lerp(1.0, saturate(trans), edge);
+}
+
+// Depth-aware 4-tap bilateral upsample of the half/quarter-res cloud & valley-steam buffer.
+// Keeps foreground tree trunks, branches and mountain silhouettes razor-sharp with zero haloing!
+float4 sampleCloudBilateral(uint2 pixel, float limit)
+{
+    if ((froxel_params.flags & 4u) == 0u) return float4(0.0, 0.0, 0.0, 1.0);
+    uint cw, ch;
+    cloud_scatter.GetDimensions(cw, ch);
+    float step = max(froxel_params.terrain_z_range.z, 2.0);
+    float2 cf = (float2(pixel) + 0.5) / step - 0.5;
+    int2 c0 = int2(floor(cf));
+    float2 fr = saturate(cf - float2(c0));
+    float log_me = log(max(limit, 0.25));
+
+    float4 acc = float4(0.0);
+    float w_sum = 0.0;
+    float best_wd = 0.0;
+    [unroll]
+    for (int dy = 0; dy <= 1; ++dy)
+    {
+        [unroll]
+        for (int dx = 0; dx <= 1; ++dx)
+        {
+            int2 tc = clamp(c0 + int2(dx, dy), int2(0), int2(int(cw) - 1, int(ch) - 1));
+            float td = cloud_depth.Load(int3(tc, 0));
+            float dl = abs(log(max(td, 0.25)) - log_me);
+            float wd = exp(-dl * dl * 14.0);
+            best_wd = max(best_wd, wd);
+            float ws = (dx == 0 ? 1.0 - fr.x : fr.x) * (dy == 0 ? 1.0 - fr.y : fr.y);
+            float w = max(ws, 0.05) * wd;
+            acc += cloud_scatter.Load(int3(tc, 0)) * w;
+            w_sum += w;
+        }
+    }
+    if (best_wd >= 0.12 && w_sum >= 1e-4)
+        return acc / w_sum;
+
+    // Foreground silhouette against distant cloud/sky (e.g. pine branch over valley steam):
+    // do not bleed distant steam onto the close foreground trunk!
+    if (limit < froxel_params.z_far * 0.4)
+        return float4(0.0, 0.0, 0.0, 1.0);
+
+    // Distant silhouette: pick the closest matching neighbor in a 1-ring.
+    int2 cc = clamp(int2(round(cf)), int2(0), int2(int(cw) - 1, int(ch) - 1));
+    return cloud_scatter.Load(int3(cc, 0));
+}
+
+// Applies unified froxel air (0..z_far) + bilateral cloud/valley-steam + air ribbons front-to-back.
 // Returns float4(in_scatter_rgb, transmittance) for painted styles.
 float4 applyFroxelAir(LookStage st, Ray ray, float hit_dist, uint2 pixel, inout float3 colour)
 {
-    float far_limit = hit_dist >= 0.0 ? hit_dist : max(st.fog.far, 25000.0);
-    float cos_fwd = max(dot(ray.way, froxel_params.cam_forward), 1e-4);
-    float view_z = far_limit * cos_fwd;
+    float far_limit = hit_dist >= 0.0 ? hit_dist : max(st.fog.far, 28000.0);
+    float3 air_s = float3(0.0);
+    float  air_t = 1.0;
 
-    float2 uv = (float2(pixel) + 0.5) / float2(frame.size);
-    float u_depth = froxel_z_to_u(froxel_params, min(view_z, froxel_params.z_far));
-    float half_slice = 0.5 / float(froxel_params.dims.z);
-
-    float4 sc;
-    if (u_depth <= half_slice)
+    // 1. Clouds & far ground-hugging valley steam (behind near froxels, in front of occluded terrain!).
+    float4 cl = sampleCloudBilateral(pixel, far_limit);
+    if (all(isfinite(cl)))
     {
-        float4 s0 = froxel_scatter.SampleLevel(froxel_sampler, float3(uv, half_slice), 0.0);
-        float t = saturate(u_depth / max(half_slice, 1e-6));
-        sc = float4(s0.rgb * t, lerp(1.0, s0.a, t));
-    }
-    else
-    {
-        sc = froxel_scatter.SampleLevel(froxel_sampler, float3(uv, u_depth), 0.0);
+        float t1 = saturate(cl.a);
+        colour = cl.rgb + t1 * colour;
+        air_s = cl.rgb + t1 * air_s;
+        air_t *= t1;
     }
 
-    float3 total_scatter = sc.rgb;
-    float  total_trans   = saturate(sc.a);
-
-    // Continuous slice-free far-air tail beyond froxel z_far (for mountain valleys & wide cloud decks).
-    float s_start = froxel_params.z_far / cos_fwd;
-    if (far_limit > s_start + 0.25 && total_trans > 0.002 &&
-        (froxel_params.global_fog != 0u || froxel_params.volume_count > 0u))
+    // 2. Near unified froxel air (global froxel fog, local hall mist, thick lamp fog, smoke).
+    if (froxel_params.terrain_z_range.w > 0.5)
     {
-        float s_end = min(far_limit, max(st.fog.far, 25000.0));
-        // Compute tight ray interval [t_lo, t_hi] overlapping any active far volume or fog top.
-        float t_lo = s_end;
-        float t_hi = s_start;
-        if (froxel_params.global_fog != 0u)
+        float cos_fwd = max(dot(ray.way, froxel_params.cam_forward), 1e-4);
+        float view_z = far_limit * cos_fwd;
+        float2 uv = (float2(pixel) + 0.5) / float2(frame.size);
+        float u_depth = froxel_z_to_u(froxel_params, min(view_z, froxel_params.z_far));
+        float half_slice = 0.5 / float(froxel_params.dims.z);
+
+        float4 sc;
+        if (u_depth <= half_slice)
         {
-            t_lo = s_start;
-            t_hi = s_end;
+            float4 s0 = froxel_scatter.SampleLevel(froxel_sampler, float3(uv, half_slice), 0.0);
+            float t = saturate(u_depth / max(half_slice, 1e-6));
+            sc = float4(s0.rgb * t, lerp(1.0, s0.a, t));
         }
         else
         {
-            for (uint vi = 0u; vi < froxel_params.volume_count; ++vi)
-            {
-                AirVolumeGpu v = air_volumes[vi];
-                float3 half_ext = v.half_size_radius.xyz + float3(2.0);
-                float3 ro = rotate(v.inv_turn, ray.from - v.center_shape.xyz);
-                float3 rd = rotate(v.inv_turn, ray.way);
-                float3 inv_d = select(abs(rd) > 1e-6, 1.0 / rd, float3(1e9));
-                float3 t0 = (-half_ext - ro) * inv_d;
-                float3 t1 = ( half_ext - ro) * inv_d;
-                float a = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), min(t0.z, t1.z));
-                float b = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
-                if (b > max(a, s_start) && a < s_end)
-                {
-                    t_lo = min(t_lo, max(a, s_start));
-                    t_hi = max(t_hi, min(b, s_end));
-                }
-            }
+            sc = froxel_scatter.SampleLevel(froxel_sampler, float3(uv, u_depth), 0.0);
         }
-        if (t_hi > t_lo + 0.25)
+
+        if (all(isfinite(sc)))
         {
-            // Deterministic per-pixel sub-step phase (zero temporal drift).
-            float j = frac(52.9829189 * frac(dot(float2(pixel), float2(0.06711056, 0.00583715))));
-            static const uint FAR_STEPS = 12u;
-            float prev_s = t_lo;
-            float3 sun_dir = way_of(st.key);
-            float3 sun_col = st.key.strength > 0.0 ? st.key.colour * st.key.strength : float3(0.0);
-            float cos_sun = dot(ray.way, sun_dir);
-
-            [loop]
-            for (uint i = 0u; i < FAR_STEPS && total_trans > 0.002; ++i)
-            {
-                float a = float(i + 1u) / float(FAR_STEPS);
-                float next_s = lerp(t_lo, t_hi, a * (0.4 + 0.6 * a));
-                float ds = next_s - prev_s;
-                float3 p = ray.from + ray.way * (prev_s + j * ds);
-
-                AirSample samp = eval_all_air(st, froxel_params, p, ray.way * ds, air_volumes, air_paths, air_outlines);
-                if (samp.sigma_t > 1e-6 || any(samp.emission > 1e-6))
-                {
-                    float tau_sun = 0.0;
-                    if (samp.shadow_weight > 1e-3 && st.key.strength > 0.0)
-                    {
-                        float h_step = max(ds * 0.22, 12.0);
-                        AirSample s1 = eval_all_air(st, froxel_params, p + sun_dir * h_step, sun_dir * h_step, air_volumes, air_paths, air_outlines);
-                        AirSample s2 = eval_all_air(st, froxel_params, p + sun_dir * (h_step * 3.0), sun_dir * (h_step * 2.0), air_volumes, air_paths, air_outlines);
-                        tau_sun = (s1.sigma_t * h_step + s2.sigma_t * (h_step * 2.0)) * samp.shadow_weight;
-                    }
-                    float3 lit = float3(0.0);
-                    if (st.key.strength > 0.0)
-                    {
-                        float vis = traceShadow(p, sun_dir, FARTHEST);
-                        float ms = air_multi_scatter(tau_sun, cos_sun, samp.phase_g, samp.phase_back, samp.multi_scatter);
-                        float pw = tau_sun > 0.05 ? air_powder(tau_sun, cos_sun) : 1.0;
-                        lit += sun_col * (vis * PI * ms * pw);
-                    }
-                    float3 env = air_fallback_ambient(st, p, ray.way, saturate((p.z - st.fog.floor) / max(st.fog.height * 4.0, 200.0)), samp.stylise, 0.35);
-                    lit += env * samp.ambient_scale;
-
-                    float3 S = samp.scatter_coeff * lit + samp.emission;
-                    float seg_trans = exp(-samp.sigma_t * ds);
-                    float3 seg_int = samp.sigma_t > 1e-6 ? S * ((1.0 - seg_trans) / samp.sigma_t) : S * ds;
-                    total_scatter += total_trans * seg_int;
-                    total_trans *= seg_trans;
-                }
-                prev_s = next_s;
-            }
+            float t2 = saturate(sc.a);
+            colour = sc.rgb + t2 * colour;
+            air_s = sc.rgb + t2 * air_s;
+            air_t *= t2;
         }
     }
 
-    if (all(isfinite(total_scatter)) && isfinite(total_trans))
+    // 3. Full-resolution alpha-blended air ribbon sheets (crest sand plumes, ground sand snakes, torn wisps).
+    if ((froxel_params.flags & 32u) != 0u)
     {
-        colour = total_scatter + total_trans * colour;
-        return float4(total_scatter, total_trans);
+        float4 rb = air_ribbons.Load(int3(pixel, 0));
+        if (all(isfinite(rb)) && rb.a > 1e-5)
+        {
+            float t3 = saturate(1.0 - rb.a);
+            colour = rb.rgb + t3 * colour;
+            air_s = rb.rgb + t3 * air_s;
+            air_t *= t3;
+        }
     }
-    return float4(0.0, 0.0, 0.0, 1.0);
+    return float4(air_s, air_t);
 }
 
 #endif
+

@@ -862,6 +862,10 @@ void main(uint3 id : SV_DispatchThreadID)
         {
             lit = traceShadow(off_surface(h, 0.0, h.normal), way, FARTHEST);
         }
+#if FROXEL_AIR
+        if (i == 0u && lit > 0.0)
+            lit *= airCloudShadow(h.place, way);
+#endif
         float3 source = far_light(l, h.place);
         float3 col = source;
         float far_b = brightness(col);
