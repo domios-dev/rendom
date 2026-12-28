@@ -77,8 +77,28 @@ pub fn judge_model(
     if quality.flat_stars > 0 {
         reasons.push(format!("{} stars on flat faces", quality.flat_stars));
     }
+    let is_living = mesh.skeleton.is_some();
+    if is_living && quality.stars > 0 {
+        reasons.push(format!("{} stars on deformable skin", quality.stars));
+    }
+    if let Some(skel) = &mesh.skeleton {
+        let bad_weights = skel
+            .weights
+            .iter()
+            .filter(|w| (w.weights.iter().sum::<f32>() - 1.0).abs() > 1e-3)
+            .count();
+        if bad_weights > 0 {
+            reasons.push(format!(
+                "{bad_weights} vertices have skin weights not summing to 1.0"
+            ));
+        }
+    }
     let has_normal_map = mesh.materials.iter().any(|m| m.normal_picture.is_some());
-    if !accept_sharp
+    // Smooth-shaded skinned living forms (ear rims, beaks, claws, tail tips, far LOD limbs)
+    // naturally have >55 deg face dihedrals with smooth shared vertex normals; architectural
+    // bevel warnings apply to hard-edged static props, not living skins.
+    if !is_living
+        && !accept_sharp
         && !has_normal_map
         && report.hard_edges.razor_percent >= 5.0
         && report.hard_edges.razor_m > 0.05
@@ -89,8 +109,12 @@ pub fn judge_model(
         ));
     }
     let span = mesh.size().into_iter().fold(0.0_f32, f32::max);
-    let is_faceted = report.hard_edges.hard_m > 0.25 * span || quality.flat_stars > 0;
-    let max_tris = if is_faceted {
+    let is_faceted = !is_living && (report.hard_edges.hard_m > 0.25 * span || quality.flat_stars > 0);
+    // Living rigged animals (e.g. a 0.5 m cat with face, ears, paws, eyes, whiskers, and bending
+    // joint loops) need up to 16,000 triangles at near hero distance regardless of small physical span.
+    let max_tris = if is_living {
+        ((span * 24000.0).round() as usize).clamp(16000, 28000)
+    } else if is_faceted {
         ((span * 2500.0).round() as usize).clamp(2000, 12000)
     } else {
         ((span * 6000.0).round() as usize).clamp(6000, 24000)
