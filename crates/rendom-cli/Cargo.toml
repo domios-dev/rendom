@@ -25,6 +25,7 @@ rendom-layout = { path = "../rendom-layout" }
 rendom-letters = { path = "../rendom-letters" }
 rendom-mesh = { path = "../rendom-mesh" }
 rendom-model = { path = "../rendom-model" }
+rendom-brush = { path = "../rendom-brush" }
 rendom-look = { path = "../rendom-look" }
 rendom-jobs = { path = "../rendom-jobs" }
 rendom-motion = { path = "../rendom-motion" }

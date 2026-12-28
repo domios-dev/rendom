@@ -1148,6 +1148,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "rendom-brush"
+version = "0.1.0"
+dependencies = [
+ "parry3d",
+ "png 0.17.16",
+ "rayon",
+ "rendom-core",
+ "rendom-files",
+ "rendom-image",
+ "rendom-mesh",
+ "rendom-model",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "rendom-cache"
 version = "0.1.0"
 dependencies = [
@@ -1176,6 +1193,7 @@ dependencies = [
  "crc32fast",
  "fs2",
  "minifb",
+ "rendom-brush",
  "rendom-cache",
  "rendom-check",
  "rendom-clock",

@@ -22,6 +22,7 @@ mod model_formula;
 mod model_parts;
 mod model_relief;
 mod model_views;
+mod paint;
 pub(crate) mod knobs;
 mod play;
 mod probe;
@@ -58,6 +59,7 @@ pub const GROUPS: &[&[Command]] = &[
     model_parts::COMMANDS,
     model_relief::COMMANDS,
     model_views::COMMANDS,
+    paint::COMMANDS,
     film::COMMANDS,
     export::COMMANDS,
     job::COMMANDS,
