@@ -1428,6 +1428,36 @@ fn seed_voice_and_history(film: &Path, name: &str) {
         )
         .unwrap();
     }
+    if matches!(name, "model views-in" | "model from-views") {
+        let (w, h) = (320u32, 80u32);
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        for px in rgb.chunks_exact_mut(3) {
+            px.copy_from_slice(&[0, 255, 0]);
+        }
+        for (cx, rx) in [(32.0f32, 13.0f32), (96.0, 20.0), (160.0, 13.0), (224.0, 17.0), (288.0, 13.0)] {
+            for y in 0..h {
+                for x in 0..w {
+                    let dx = (x as f32 - cx) / rx;
+                    let dy = (y as f32 - 40.0) / 22.0;
+                    if dx * dx + dy * dy <= 1.0 {
+                        let i = 3 * (y * w + x) as usize;
+                        rgb[i..i + 3].copy_from_slice(&[150, 120, 95]);
+                    }
+                }
+            }
+        }
+        let img = Image::from_u8(Extent2D::new(w, h).unwrap(), PixelFormat::Rgb8, ColorSpace::Srgb, rgb).unwrap();
+        rendom_output::write_png(&film.join("turnaround.png"), &img, Default::default()).unwrap();
+    }
+    if name == "model from-views" {
+        run("rendom model views-in turnaround.png --out views_in --size 128 --height-m 0.375");
+    }
+    if name == "model clean" {
+        std::fs::copy(film.join("meshes/stone.glb"), film.join("heavy.glb")).unwrap();
+    }
+    if name == "model raking" {
+        std::fs::copy(film.join("meshes/stone.glb"), film.join("painted.glb")).unwrap();
+    }
     if name == "scene cloth" {
         std::fs::create_dir_all(film.join("meshes")).unwrap();
         std::fs::write(film.join("meshes/rig.glb"), minimal_rigged_retarget_glb()).unwrap();
