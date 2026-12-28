@@ -162,7 +162,7 @@ fn mix_stays_closed_and_edit_recall_restores_byte_for_byte() {
         "--take",
         "A",
         "--name",
-        "r0=top_face",
+        "r1=top_face",
         "--region",
         "top_face=flat",
         "--region",
@@ -205,7 +205,7 @@ fn mix_stays_closed_and_edit_recall_restores_byte_for_byte() {
         "--from",
         "1",
         "--do",
-        "keep r0; flat r2",
+        "keep r1; flat r2",
         "--cpu",
         "--out",
         branch_dir.to_str().unwrap(),
@@ -249,7 +249,7 @@ fn mix_stays_closed_and_edit_recall_restores_byte_for_byte() {
         "edit",
         mix_dir.to_str().unwrap(),
         "--do",
-        "loops r0 12",
+        "loops r1 12",
         "--cpu",
         "--json",
     ]);
@@ -330,7 +330,7 @@ fn turn_and_warm_serve_work_end_to_end() {
             stdin,
             "{}",
             serde_json::json!({
-                "model": ["mix", serve_try.to_str().unwrap(), "--take", "A", "--region", "r0=flat", "--out", serve_mix.to_str().unwrap()]
+                "model": ["mix", serve_try.to_str().unwrap(), "--take", "A", "--region", "r1=flat", "--out", serve_mix.to_str().unwrap()]
             })
         )
         .unwrap();

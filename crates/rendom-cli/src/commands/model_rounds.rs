@@ -865,10 +865,13 @@ fn draw_regions_tile(
 ) {
     draw_panel(canvas, left, top, &reference.region_pixels);
     let mut occupied: Vec<[i32; 4]> = Vec::new();
-    for tag in &reference.region_tags {
+    let mut ordered: Vec<&RegionTag> = reference.region_tags.iter().collect();
+    ordered.sort_by_key(|t| (!region_names.contains_key(&t.id), std::cmp::Reverse(t.triangles)));
+    for tag in ordered {
+        let is_custom = region_names.contains_key(&tag.id);
         let label = region_names
             .get(&tag.id)
-            .map(|custom| format!("{custom} ({})", tag.name))
+            .cloned()
             .unwrap_or_else(|| tag.name.clone());
         let (tw, th) = measure_text(&label, 11.0, true);
         let w = tw as i32 + 6;
@@ -884,7 +887,15 @@ fn draw_regions_tile(
         }
         occupied.push(rect);
         canvas.fill_rect(rx, ry, w, h, PILL_BG);
-        draw_text(canvas, rx + 3, ry + 1, &label, 11.0, LABEL, true);
+        draw_text(
+            canvas,
+            rx + 3,
+            ry + 1,
+            &label,
+            11.0,
+            if is_custom { ACCENT } else { LABEL },
+            true,
+        );
     }
     draw_pill(canvas, left + 4, top + 4, "Regions", ACCENT);
 }

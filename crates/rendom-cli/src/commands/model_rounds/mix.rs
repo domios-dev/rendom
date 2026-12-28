@@ -229,7 +229,7 @@ pub(super) fn execute(
         "stop": status,
     });
     let next = vec![format!(
-        "rendom model edit {} --do \"relax r0\"",
+        "rendom model edit {} --do \"relax r1\"",
         quoted(&shown(&folder))
     )];
     Ok((data, next))
