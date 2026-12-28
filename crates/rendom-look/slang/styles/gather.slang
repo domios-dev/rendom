@@ -4,17 +4,34 @@
 import hit;
 import piece;
 #include "records.slang"
+#include "shown.slang"
 
-struct Gather { uint2 size; uint sample; float pixel; uint4 spared; float4 right; float4 middle; float4 up; };
+struct Gather { uint2 size; uint sample; float pixel; uint4 spared; float4 right; float4 middle; float4 up; uint objects; uint3 _pad; };
+struct StyleNamed { uint object; uint family; uint slot; float snow; uint unlit; uint parts; uint mesh; };
 ConstantBuffer<Gather> gather;
 StructuredBuffer<Hit> hits;
 #include "rest.slang"
+StructuredBuffer<Shown> shown;
+StructuredBuffer<StyleNamed> style_named;
 StructuredBuffer<float3> light;
 StructuredBuffer<float> share;
 StructuredBuffer<Air2> fog;
 RWStructuredBuffer<Cell> cells;
 RWStructuredBuffer<Border> borders;
 RWStructuredBuffer<Air2> fog_sum;
+
+uint style_family(uint object)
+{
+    if (gather.objects == 0 || object == 0) return 0xffffffffu;
+    uint low = 0, high = gather.objects;
+    while (low < high)
+    {
+        uint mid = (low + high) / 2;
+        if (style_named[mid].object < object) low = mid + 1; else high = mid;
+    }
+    StyleNamed n = style_named[min(low, gather.objects - 1)];
+    return n.object == object ? n.family : 0xffffffffu;
+}
 
 // The place in the finished building, in metres: the same for all stones of a wall, and it flies with each stone.
 float3 home_of(Hit h)
@@ -96,11 +113,12 @@ void main(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= gather.size)) return;
     uint at = id.y * gather.size.x + id.x;
-    bool first = gather.sample == 0;
+    bool fast_mode = gather.sample == 0xFFFFFFFFu;
+    bool first = fast_mode || gather.sample == 0;
     Side h = side_of(at);
     bool sky = h.distance < 0.0;
 
-    Air2 air = fog[at];
+    Air2 air = fast_mode ? Air2(sky ? 0.0 : 1.0, 0.0) : fog[at];
     if (!first) { air.clear += fog_sum[at].clear; air.light += fog_sum[at].light; }
     fog_sum[at] = air;
 
@@ -122,7 +140,7 @@ void main(uint3 id : SV_DispatchThreadID)
         float count = first ? 0.0 : cells[to].count;
         Cell c;
         if (count > 0.0) c = cells[to];
-        else c = { object, row, 0.0, sky ? 0 : hits[at].seed, float3(0), 0, float3(0), 0, float3(0), 0 };
+        else c = { object, row, 0.0, sky ? 0 : hits[at].seed, float3(0), 0, float3(0), 0, float3(0), 0, float3(0), 0 };
         c.home += sky ? way_there(id.xy) : home_of(hits[at]);
         c.away += !sky && is_away(at) ? 1.0 : 0.0;
         c.share += share[at];
@@ -130,6 +148,14 @@ void main(uint3 id : SV_DispatchThreadID)
         c.depth += sky ? 1.0 : h.distance;
         c.light += light[at];
         c.count += 1.0;
+        if (!sky)
+        {
+            Surface s = shown[at].surface;
+            c.albedo += s.colour;
+            if (style_family(object) == 2u) c.flags |= 1u;
+            if (s.roughness < 0.18 && s.mirror > 0.30) c.flags |= 2u;
+            if (dot(s.glow, float3(0.333, 0.333, 0.334)) > 0.08) c.flags |= 4u;
+        }
         cells[to] = c;
     }
     if (first) for (uint i = 1; i < PARTS; i++) cells[PARTS * at + i].count = 0.0;

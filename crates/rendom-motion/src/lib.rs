@@ -17,6 +17,7 @@ pub mod evaluate;
 pub mod field;
 pub mod follow;
 pub mod fracture;
+pub mod grow;
 pub mod motions;
 pub mod noise;
 pub mod operator;

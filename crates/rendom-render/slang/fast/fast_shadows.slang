@@ -24,9 +24,9 @@ ConstantBuffer<FastShadeParams> sparams;
 #if CUTS
 #define CUT_RAYS 1
 #include "fast_cuts.slang"
-static const float CUT_SHADOW_CAM_DIST = 90.0;
-static const float CUT_SHADOW_RAY_DIST = 35.0;
-static const uint CUT_SHADOW_MAX_STEPS = 12u;
+static const float CUT_SHADOW_CAM_DIST = 35.0;
+static const float CUT_SHADOW_RAY_DIST = 25.0;
+static const uint CUT_SHADOW_MAX_STEPS = 8u;
 #endif
 struct PlaneRest
 {
