@@ -1442,6 +1442,13 @@ fn seed_voice_and_history(film: &Path, name: &str) {
         )
         .unwrap();
     }
+    if name == "scene plant" {
+        std::fs::write(
+            film.join("forest.grow.json"),
+            r#"{"schema":"rendom.grow/1","seed":7,"bounds":[-100,-100,100,100],"flat_height_m":100.0,"species":[{"name":"spruce","layer":"canopy","variants":2,"count":24,"min_height_m":0.0,"max_height_m":500.0,"max_slope_deg":40.0,"min_spacing_m":6.0}]}"#,
+        )
+        .unwrap();
+    }
     if matches!(name, "model views-in" | "model from-views") {
         let (w, h) = (320u32, 80u32);
         let mut rgb = vec![0u8; (w * h * 3) as usize];

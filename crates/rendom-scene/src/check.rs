@@ -1038,7 +1038,7 @@ pub(crate) fn check_located(
                 grid,
                 ..
             } => {
-                let valid_shapes = ["box", "sphere", "slab", "path", "mould", "grid"];
+                let valid_shapes = ["box", "sphere", "slab", "path", "ribbon", "mould", "grid"];
                 if !valid_shapes.contains(&shape.as_str()) {
                     errors.push(locate(
                         refused(

@@ -1997,7 +1997,7 @@ pub fn skin_skeleton_to_glb(
     })
 }
 
-/// Write Vesalius's unified `rendom.bones/1` skeleton file (`*.bones.json`) from a grown skeleton
+/// Write the unified `rendom.bones/1` skeleton file (`*.bones.json`) from a grown skeleton
 /// so creatures, plants, wind, and hand-rigged bones share one exact file format.
 pub fn write_bones_json(skel: &GrowSkeleton, spec: &GrowSpec, out_path: &Path) -> Result<(), Error> {
     let chains = extract_chains(skel);
