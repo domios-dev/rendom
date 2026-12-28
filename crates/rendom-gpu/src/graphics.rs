@@ -40,6 +40,16 @@ impl CompareOp {
     }
 }
 
+/// Blending mode for a graphics pipeline's colour attachments.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BlendMode {
+    /// No blending (overwrite attachment).
+    #[default]
+    None,
+    /// Premultiplied alpha blending: `out = src + (1 - src.a) * dst`.
+    Premultiplied,
+}
+
 /// Description of a dynamic-rendering graphics pipeline (vertex-pulling, triangle list).
 pub struct GraphicsPipelineDesc<'a> {
     pub name: &'a str,
@@ -52,6 +62,7 @@ pub struct GraphicsPipelineDesc<'a> {
     pub depth_test: bool,
     pub depth_write: bool,
     pub depth_compare: CompareOp,
+    pub blend: BlendMode,
 }
 
 /// A compiled Vulkan 1.3 dynamic rendering graphics pipeline.
@@ -254,6 +265,7 @@ impl Device {
         key_parts.push(u8::from(desc.depth_test));
         key_parts.push(u8::from(desc.depth_write));
         key_parts.push(desc.depth_compare as u8);
+        key_parts.push(desc.blend as u8);
         let pipe_hash = hash([&key_parts[..]]);
         let cache_file = core
             .options
@@ -385,10 +397,19 @@ impl Device {
             let blend_attachments: Vec<_> = desc
                 .color_formats
                 .iter()
-                .map(|_| {
-                    vk::PipelineColorBlendAttachmentState::default()
+                .map(|_| match desc.blend {
+                    BlendMode::None => vk::PipelineColorBlendAttachmentState::default()
                         .color_write_mask(vk::ColorComponentFlags::RGBA)
-                        .blend_enable(false)
+                        .blend_enable(false),
+                    BlendMode::Premultiplied => vk::PipelineColorBlendAttachmentState::default()
+                        .color_write_mask(vk::ColorComponentFlags::RGBA)
+                        .blend_enable(true)
+                        .src_color_blend_factor(vk::BlendFactor::ONE)
+                        .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                        .color_blend_op(vk::BlendOp::ADD)
+                        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                        .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                        .alpha_blend_op(vk::BlendOp::ADD),
                 })
                 .collect();
             let color_blending = vk::PipelineColorBlendStateCreateInfo::default()

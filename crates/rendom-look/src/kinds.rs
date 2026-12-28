@@ -830,8 +830,22 @@ pub fn volume_of(scene: &Scene, name: &Name, state: &FrameState) -> Result<Optio
         .looks
         .get(name)
         .filter(|look| is_volume_kind(look.kind.as_str()));
-    look.map(|look| Ok(block(name, look, &state.values)?.own.volume))
-        .transpose()
+    look.map(|look| {
+        let mut v = block(name, look, &state.values)?.own.volume;
+        let track_mode = Name::new(&format!("{name}.mode"))
+            .ok()
+            .is_some_and(|t| state.values.contains_key(&t));
+        let explicit_mode = track_mode || look.values.iter().any(|(k, _)| k.as_str() == "mode");
+        if !explicit_mode {
+            v.mode = match look.kind.as_str() {
+                "air.cloud" => 1.0,
+                "air.smoke" => 2.0,
+                _ => 0.0,
+            };
+        }
+        Ok(v)
+    })
+    .transpose()
 }
 
 /// One flat colour that stands for a look, and whether it shines by itself. `None` where the look does not say one: a
