@@ -25,6 +25,7 @@ pub mod simple;
 mod uses;
 pub mod values;
 mod view;
+mod views;
 
 pub use cache::{Cache, CacheStats};
 pub use fast::FastLodStats;

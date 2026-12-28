@@ -809,6 +809,9 @@ pub struct Look<'a> {
     film: Film<'a>,
     ours: OurKernels,
     surfaces: Vec<(Family, Kernel)>,
+    light_source: ShaderSource,
+    neutral_light: Option<[Kernel; 2]>,
+    light_view: bool,
     /// Each material look with its family.
     families: BTreeMap<Name, Family>,
     film_looks: Vec<Name>,
@@ -1199,6 +1202,9 @@ impl<'a> Look<'a> {
             film,
             ours,
             surfaces,
+            light_source: light,
+            neutral_light: None,
+            light_view: false,
             families,
             film_looks,
             film_numbers,
@@ -1225,6 +1231,23 @@ impl<'a> Look<'a> {
     /// Sets the number of initial samples per pixel before adaptive stopping (at least 2).
     pub fn set_focus_first(&mut self, first: u32) {
         self.first = first.max(2);
+    }
+
+    /// Switches the camera receiver to matte grey. Paths in the light bake keep their film materials.
+    pub fn set_light_view(&mut self, on: bool, compile: Compile) -> Result<(), Error> {
+        if on && self.neutral_light.is_none() {
+            let source = self.light_source.clone().define("LIGHT_VIEW", 1);
+            let mut kernels = compile(&[
+                source.clone().define("FUSE_AIR_UP", 0),
+                source.define("FUSE_AIR_UP", 1),
+            ])?.into_iter();
+            self.neutral_light = Some([
+                kernels.next().expect("neutral light"),
+                kernels.next().expect("neutral light with air"),
+            ]);
+        }
+        self.light_view = on;
+        Ok(())
     }
 
     /// Requests half-resolution depth-aware bilateral `air.fog` + shafts (ignored under `speed: exact`).
@@ -1697,7 +1720,7 @@ impl<'a> Look<'a> {
                 .update("rays", w.rays)
                 .threads(m.size);
         }
-        let met = self.follow(g, &v, &mut frame, &w, geometry, m.pieces, None);
+        let met = self.follow(g, &v, &mut frame, &w, geometry, m.pieces, None, self.light_view);
 
         let keeps = !matches!(memory, Memory::Off);
         let join = Bind::new(g, "join", &self.ours.join[usize::from(keeps)])
@@ -1799,6 +1822,7 @@ impl<'a> Look<'a> {
                 geometry,
                 m.pieces,
                 Some([hits, shown]),
+                false,
             );
             let pass = Bind::new(g, "bake.sum", &self.ours.bake_sum)
                 .constants("frame", &frame)
@@ -1986,6 +2010,88 @@ impl<'a> Look<'a> {
         }
     }
 
+    /// Evaluates the first-hit material relief for a world-normal preview.
+    pub fn view_surfaces(
+        &self, g: &mut Graph, m: &Moment, geometry: &impl Rays,
+        rest: BufferId, rays: BufferId, hits: BufferId,
+    ) -> Result<BufferId, Error> {
+        let v = self.values(g, m, None)?;
+        let frame = self.frame_of(&v, m, false);
+        let pixels = u64::from(m.size[0]) * u64::from(m.size[1]);
+        let shown = g.temp_buffer("view surfaces", SHOWN * pixels);
+        g.fill(shown, 0);
+        let paths = g.temp_buffer("view camera paths", PATH * pixels);
+        g.fill(paths, 0);
+        let copies = self.copies.as_ref().map_or(rest, |copies| g.buffer(copies));
+        // A view evaluates every primary ray with no adaptive slots.
+        let mut meshes = geometry.meshes();
+        meshes.extend(self.meshes.buffers.iter().map(|(name, buffer)| (*name, g.buffer(buffer))));
+        self.materials(
+            g, &v, &frame, geometry.skins(hits), &meshes, m.pieces,
+            rest, copies, rays, hits, paths, paths, shown,
+        );
+        Ok(shown)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn materials(
+        &self, g: &mut Graph, v: &Buffers, frame: &LookFrame, skins: Option<BufferId>,
+        meshes: &[(&str, BufferId)], pieces: &[(String, BufferId)],
+        rest: BufferId, copies: BufferId, rays: BufferId,
+        hits: BufferId, paths: BufferId, slots: BufferId, shown: BufferId,
+    ) {
+        let size = frame.size;
+        for (family, kernel) in &self.surfaces {
+            let values = match family {
+                Family::Film(i) => v.film[i],
+                // these shaders read none
+                _ => v.film_light,
+            };
+            let mut pass = Bind::new(g, family.pass(), kernel)
+                .constants("frame", frame)
+                .read("slots", slots)
+                .read("hits", hits)
+                .read("rays", rays)
+                .read("named", v.named)
+                .read("paths", paths)
+                .read("rest", rest)
+                .read("copy_rest", copies)
+                .read("shape_rows", v.shape_rows)
+                .read("shape_faces", v.shape_faces)
+                .read("casts", v.casts)
+                .read("screens", v.screens)
+                .read("texels", v.texels)
+                .read("part_named", v.part_named)
+                .read("mesh_looks", v.mesh_looks)
+                .read("film_values", values);
+            if let Some(skins) = skins {
+                pass = pass.read("skins", skins);
+                for (name, buffer) in meshes {
+                    pass = pass.read(name, *buffer);
+                }
+            }
+            for (number, name) in ["plains", "stones", "waters", "panes", "metals"]
+                .iter()
+                .enumerate()
+            {
+                pass = pass.read(name, v.slots[&(number as u32)]);
+            }
+            if let Family::Film(_) = family {
+                pass = pass.constants("film_pass", &family.number());
+                for (name, values) in pieces {
+                    pass = pass.read(name, *values);
+                }
+            }
+            if *family == Family::Plain {
+                pass.write("shown", shown)
+            } else {
+                pass.update("shown", shown)
+            }
+            .threads(size);
+        }
+
+    }
+
     /// Follows the paths from their first rays to their end. `start`: hits and surfaces of these rays, if somebody
     /// else has made them; then there is no fog before them either.
     #[allow(clippy::too_many_arguments)]
@@ -1998,6 +2104,7 @@ impl<'a> Look<'a> {
         geometry: &impl Rays,
         pieces: &[(String, BufferId)],
         start: Option<[BufferId; 2]>,
+        light_view: bool,
     ) -> Met {
         let Walk {
             rays,
@@ -2061,58 +2168,12 @@ impl<'a> Look<'a> {
                     .threads(size);
             }
 
-            let skins = geometry.skins(hits);
             let shown = made.map_or_else(|| per_pixel(g, "shown", SHOWN), |[_, shown]| shown);
-            for (family, kernel) in &self.surfaces {
-                if made.is_some() {
-                    break;
-                }
-                let values = match family {
-                    Family::Film(i) => v.film[i],
-                    // these shaders read none
-                    _ => v.film_light,
-                };
-                let mut pass = Bind::new(g, family.pass(), kernel)
-                    .constants("frame", frame)
-                    .read("slots", slots)
-                    .read("hits", hits)
-                    .read("rays", rays)
-                    .read("named", v.named)
-                    .read("paths", paths)
-                    .read("rest", rest)
-                    .read("copy_rest", copies)
-                    .read("shape_rows", v.shape_rows)
-                    .read("shape_faces", v.shape_faces)
-                    .read("casts", v.casts)
-                    .read("screens", v.screens)
-                    .read("texels", v.texels)
-                    .read("part_named", v.part_named)
-                    .read("mesh_looks", v.mesh_looks)
-                    .read("film_values", values);
-                if let Some(skins) = skins {
-                    pass = pass.read("skins", skins);
-                    for (name, buffer) in &meshes {
-                        pass = pass.read(name, *buffer);
-                    }
-                }
-                for (number, name) in ["plains", "stones", "waters", "panes", "metals"]
-                    .iter()
-                    .enumerate()
-                {
-                    pass = pass.read(name, v.slots[&(number as u32)]);
-                }
-                if let Family::Film(_) = family {
-                    pass = pass.constants("film_pass", &family.number());
-                    for (name, values) in pieces {
-                        pass = pass.read(name, *values);
-                    }
-                }
-                if *family == Family::Plain {
-                    pass.write("shown", shown)
-                } else {
-                    pass.update("shown", shown)
-                }
-                .threads(size);
+            if made.is_none() {
+                self.materials(
+                    g, v, frame, geometry.skins(hits), &meshes, pieces,
+                    rest, copies, rays, hits, paths, slots, shown,
+                );
             }
 
             let asked = per_pixel(g, "asked", size_of::<Ray>() as u64 * u64::from(places));
@@ -2233,7 +2294,12 @@ impl<'a> Look<'a> {
                     .threads(size);
                 fog = Some(kept);
             }
-            let light_kernel = &self.ours.light[usize::from(fused_air.is_some())];
+            let light_kernels = if light_view && bounce == 0 {
+                self.neutral_light.as_ref().expect("neutral light view kernels")
+            } else {
+                &self.ours.light
+            };
+            let light_kernel = &light_kernels[usize::from(fused_air.is_some())];
             let mut light_pass = Bind::new(g, "light", light_kernel)
                 .constants("frame", frame)
                 .read("slots", slots)

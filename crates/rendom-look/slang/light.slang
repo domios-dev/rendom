@@ -271,6 +271,11 @@ void main(uint3 id : SV_DispatchThreadID)
     }
 
     Shown s = shown[at];
+#if LIGHT_VIEW
+    s.surface = { float3(0.18), 1.0, s.surface.normal, 0.0, float3(0.0), 0.0, 0.0 };
+    h.colour = float3(1.0);
+    s.is_lamp = 0u;
+#endif
     float3 view = -ray.way;
     // what is seen only in a dull surface may be dull itself
     s.surface.roughness = max(s.surface.roughness, 0.6 * path.soft);

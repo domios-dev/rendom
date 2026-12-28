@@ -47,7 +47,7 @@ impl View {
             Failure::Refused,
             "render.view_unavailable",
             format!("The {self} view is unavailable for this rendering path"),
-            "use --view film, or use --quality fast on a scene with baked distance forms",
+            "use --quality draft, or select --view film to keep this quality",
         )
     }
 }

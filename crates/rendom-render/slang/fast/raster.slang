@@ -9,15 +9,7 @@ static const uint KIND_MESH_LOD = 4u;
 static const uint SEEN_CAMERA   = 1u;
 
 #if MODE != 3
-struct RasterCam
-{
-    float3 eye;     float z_near;
-    float3 right;   float inv_half_x;
-    float3 forward; float inv_half_y;
-    float3 up;      float shift_x;
-    float shift_y;  uint _pad0; uint _pad1; uint _pad2;
-};
-ConstantBuffer<RasterCam> cam;
+#include "raster_camera.slang"
 #endif
 
 #if MODE == 0
@@ -68,6 +60,10 @@ StructuredBuffer<MeshletDrawMeta> lod_draws;
 StructuredBuffer<uint> box_rows;
 #elif MODE == 2
 StructuredBuffer<PlaneRest> planes;
+#endif
+
+#if MODE == 1 || MODE == 2
+#include "raster_faces.slang"
 #endif
 
 struct VSOut
@@ -135,15 +131,6 @@ VSOut vs_mesh_lod(uint vid : SV_VertexID, uint draw_id : SV_DrawIndex)
 #endif
 
 #if MODE == 1
-static const uint BOX_CORNERS[36] = {
-    0, 2, 6, 0, 6, 4,
-    1, 5, 7, 1, 7, 3,
-    0, 4, 5, 0, 5, 1,
-    2, 3, 7, 2, 7, 6,
-    0, 1, 3, 0, 3, 2,
-    4, 6, 7, 4, 7, 5
-};
-
 [shader("vertex")]
 VSOut vs_boxes(uint vid : SV_VertexID, uint iid : SV_InstanceID)
 {
@@ -167,11 +154,6 @@ VSOut vs_boxes(uint vid : SV_VertexID, uint iid : SV_InstanceID)
 #endif
 
 #if MODE == 2
-static const float2 QUAD_UV[6] = {
-    float2(-0.5, -0.5), float2( 0.5, -0.5), float2( 0.5,  0.5),
-    float2(-0.5, -0.5), float2( 0.5,  0.5), float2(-0.5,  0.5)
-};
-
 [shader("vertex")]
 VSOut vs_planes(uint vid : SV_VertexID, uint iid : SV_InstanceID)
 {

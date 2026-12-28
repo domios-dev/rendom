@@ -22,7 +22,12 @@ static const float2 PLACES[4] = { float2(0.375, 0.125), float2(0.875, 0.375), fl
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= params.size)) return;
-    float2 at = (float2(id.xy) + PLACES[params.sample & 3]) / float2(params.size);
+#if CENTER_SAMPLE
+    float2 offset = float2(0.5);
+#else
+    float2 offset = PLACES[params.sample & 3];
+#endif
+    float2 at = (float2(id.xy) + offset) / float2(params.size);
     float3 way = params.middle + params.right * (2.0 * at.x - 1.0) + params.up * (1.0 - 2.0 * at.y);
     rays[id.y * params.size.x + id.x] = { params.eye, params.farthest, normalize(way), 0.0 };
 }

@@ -256,6 +256,14 @@ pub trait Geometry {
     /// camera, and so they meet other objects (`"seen"` in the scene).
     fn trace(&self, passes: &mut Passes, rays: BufferId, moment: &Moment, mirror: bool)
     -> BufferId;
+    /// Prepares the optional mesh-edge output of the ray tracer.
+    fn prepare_wire(&mut self, _shaders: &mut Shaders) -> Result<(), Error> {
+        Err(crate::View::Wire.unavailable())
+    }
+    /// Returns first hits and mesh-edge coverage for the same camera rays.
+    fn trace_wire(&self, passes: &mut Passes, rays: BufferId, moment: &Moment) -> (BufferId, Option<BufferId>) {
+        (self.trace(passes, rays, moment, false), None)
+    }
     /// One `uint` for each of `count` rays: 1 free, 0 blocked. A ray of length 0 is free.
     fn shadow(&self, passes: &mut Passes, rays: BufferId, count: u32, moment: &Moment) -> BufferId;
     /// As [`Geometry::shadow`] with one ray for each pixel, but only pieces that light does not

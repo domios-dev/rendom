@@ -12,6 +12,63 @@ RWStructuredBuffer<uint2> skins;
 StructuredBuffer<Hit> before;     // where the rays come from, if `goes_on` says so
 #endif
 
+#if WIRE_VIEW
+RWStructuredBuffer<float> wire_coverage;
+#if MESHES
+import view_wire;
+
+struct WireCamera
+{
+    float3 right;
+    float pixel;
+    float3 forward;
+    float _unused;
+    float3 up;
+    float _unused2;
+};
+ConstantBuffer<WireCamera> wire_camera;
+
+// Project the actual triangle around the current ray's pixel centre.
+float3 wire_project(float3 relative, float2 slope)
+{
+    float d = dot(relative, wire_camera.forward);
+    float x = dot(relative, wire_camera.right) - slope.x * d;
+    float y = dot(relative, wire_camera.up) - slope.y * d;
+    return float3(float2(x, y) / wire_camera.pixel, d);
+}
+
+float wire_at(Ray ray, Found piece)
+{
+    OwnRay own = ownRay(ray, piece.row, piece.at_rest);
+    MeshRest m = meshOf(piece.row);
+    uint3 corners = mesh_triangles[m.first_triangle + piece.triangle] + m.first_corner;
+    float3 half_size = own.block.size * 0.5;
+    float3 relative[3];
+    PieceNow now = pieceAt(pieceRow(piece.row), piece.at_rest);
+    [unroll]
+    for (uint i = 0u; i < 3u; ++i)
+    {
+        float3 v = mesh_corners[corners[i]] * half_size - own.from;
+#if COPY_BITS
+        if (isInCopy(piece.row))
+        {
+            Copied c = copiedAt(piece.row, piece.at_rest);
+            relative[i] = leanBy(c.rest.lean, rotate(c.now.turn, rotate(c.body.rest_turn, v) * c.grown));
+        }
+        else
+#endif
+        {
+            relative[i] = rotate(now.turn, v);
+        }
+    }
+    float z = max(1e-5, dot(ray.way, wire_camera.forward));
+    float2 slope = float2(dot(ray.way, wire_camera.right), dot(ray.way, wire_camera.up)) / z;
+    return wireCoverage(wire_project(relative[0], slope), wire_project(relative[1], slope),
+                        wire_project(relative[2], slope), float2(0), 0.02);
+}
+#endif
+#endif
+
 // First `b`, then `a`.
 float4 turnAfter(float4 a, float4 b)
 {
@@ -37,6 +94,9 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
     uint kind = kindOf(ray);
     Hit hit = { float3(0.0), -1.0, float3(0.0), 0, float3(0.0), NO_PIECE, float3(0.0), 0, float3(0.0), NO_PIECE, float4(0, 0, 0, 1) };
+#if WIRE_VIEW
+    float wire = 0.0;
+#endif
     bool marched = false, ran_out = false;
     Carving carving = { false, false };
     if (kind == 1)
@@ -145,6 +205,9 @@ void main(uint3 id : SV_DispatchThreadID)
             if (inside) skins[at] = uint2(piece.triangle, shares.x | shares.y << 16);
 #endif
 #endif
+#if WIRE_VIEW && MESHES
+            if (isMesh(piece.row)) wire = wire_at(ray, piece);
+#endif
             hit.row = piece.row;
             hit.turn = turnAfter(n.turn, r.anchor_turn);
         }
@@ -159,7 +222,13 @@ void main(uint3 id : SV_DispatchThreadID)
             }
         }
     }
-    if (inside) hits[at] = hit;
+    if (inside)
+    {
+        hits[at] = hit;
+#if WIRE_VIEW
+        wire_coverage[at] = wire;
+#endif
+    }
     count(COUNT_RAYS, kind == 1);
     count(COUNT_MARCHED, marched);
     count(COUNT_RAN_OUT, ran_out);
