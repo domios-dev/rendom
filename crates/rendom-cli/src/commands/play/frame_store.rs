@@ -395,7 +395,7 @@ mod tests {
                     rgba: Arc::from([1, 2, 3, 255]),
                 },
                 final_ready: true,
-                quality: "final".into(),
+                quality: rendom_render::Quality::FILM.into(),
             },
             300,
         );
