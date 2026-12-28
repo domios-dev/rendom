@@ -1431,7 +1431,8 @@ impl Now {
         pass.constants("params", &params)
             .read("flying", self.flying)
             .read("landed", self.landed)
-            .read("unlit", self.unlit)
+            // Shadow rays never enter it, and the fast mode does not even build it.
+            .read("unlit", if seen == SHADOW { self.flying } else { self.unlit })
             .read("rest", self.graph_rest)
             .read("now", now)
             .read("depths", self.relief[0])

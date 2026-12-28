@@ -83,7 +83,10 @@ pub struct At<'a> {
 
 impl Air {
     pub fn new(device: &Device, wind: &Wind) -> Result<Self, Error> {
-        let field = Field::new(wind.settings()).map_err(refused)?;
+        Self::with_field(device, Field::new(wind.settings()).map_err(refused)?)
+    }
+
+    pub fn with_field(device: &Device, field: Field) -> Result<Self, Error> {
         let spans = spans(&field);
         let clock = clock(&field, spans.len());
         Ok(Self {
@@ -138,12 +141,24 @@ const FOG_LAYERS: u32 = 8;
 const FOG_STEPS: u32 = 7;
 const FOG_INTERVAL: f32 = 0.15;
 
+pub const GROUND_SIDE: usize = 96;
+
+/// A ground-height map built from static triangles in scene space.
+pub struct Ground {
+    pub cells: Vec<f32>,
+    pub lower: [f32; 2],
+    pub step: [f32; 2],
+    pub top: f32,
+}
+
+pub type FogWords = [[f32; 4]; 4];
+
 /// Displacement of the fog texture, in a small trilinearly sampled world grid.
 /// The layers are stacked in one image so the sampling pass only needs two filtered reads.
 #[derive(Clone, Copy)]
 pub struct FogGrid {
     pub image: ImageId,
-    pub words: [[f32; 4]; 3],
+    pub words: FogWords,
 }
 
 impl FogGrid {
@@ -157,14 +172,19 @@ pub struct FogAir {
     field: Field,
     spans: Vec<SpanWords>,
     clock: Clock,
+    ground: Option<Ground>,
 }
 
 impl FogAir {
     pub fn new(wind: &Wind) -> Result<Self, Error> {
-        let field = Field::new(wind.settings()).map_err(refused)?;
+        Ok(Self::with_field(Field::new(wind.settings()).map_err(refused)?, None))
+    }
+
+    pub fn with_field(field: Field, ground: Option<Ground>) -> Self {
         let spans = spans(&field);
-        let clock = clock(&field, spans.len());
-        Ok(Self { field, spans, clock })
+        let mut clock = clock(&field, spans.len());
+        clock[9] = u32::from(field.wake_samples(0.0).next().is_some());
+        Self { field, spans, clock, ground }
     }
 
     pub fn source() -> ShaderSource {
@@ -176,9 +196,11 @@ impl FogAir {
     pub fn record(&self, passes: &mut Passes, kernel: &Kernel, tick: Tick,
                   target: [f32; 3], floor: f32, height: f32, patch_size: f32) -> FogGrid {
         let time = seconds(tick.0);
-        let step = (patch_size * 0.6).clamp(0.7, 4.0);
+        let smallest_cell = if self.ground.is_some() { 0.43 } else { 0.7 };
+        let step = (patch_size * 0.6).clamp(smallest_cell, 4.0);
         let base = self.field.settings.ground;
-        let vertical = (height * 0.7).clamp(0.35, 18.0);
+        let ground_top = self.ground.as_ref().map_or(floor, |ground| ground.top.max(floor));
+        let vertical = (height * 0.7).max((ground_top + height - floor) / 6.0).clamp(0.35, 18.0);
         let extent = FOG_SIDE as f32 * 0.5;
         let origin = [(target[0] / step).floor() * step - extent * step,
                       (target[1] / step).floor() * step - extent * step,
@@ -188,6 +210,7 @@ impl FogAir {
             [origin[0], origin[1], origin[2], time],
             [step, step, vertical, base],
             [travel[0], travel[1], self.field.settings.height_exponent, self.field.settings.reference_height],
+            self.ground.as_ref().map_or([0.0; 4], |g| [g.lower[0], g.lower[1], g.step[0], g.step[1]]),
         ];
         let sources: Vec<_> = (0..FOG_STEPS).flat_map(|i| {
             self.field.source_samples(time - (i as f32 + 0.5) * FOG_INTERVAL)
@@ -197,11 +220,21 @@ impl FogAir {
         let air_spans = passes.temp_buffer("fog wind spans", std::mem::size_of_val(self.spans.as_slice()) as u64);
         passes.upload(air_sources, &sources);
         passes.upload(air_spans, &self.spans);
-        let image = passes.temp_image("fog wind grid", ImageDesc::new(FOG_SIDE, FOG_SIDE * FOG_LAYERS, Format::Rgba16Float));
+        let (width, height) = if self.ground.is_some() {
+            (GROUND_SIDE as u32, FOG_SIDE * FOG_LAYERS + GROUND_SIDE as u32)
+        } else {
+            (FOG_SIDE, FOG_SIDE * FOG_LAYERS)
+        };
+        let ground = self.ground.as_ref().map_or(&[0.0][..], |ground| ground.cells.as_slice());
+        let heights = passes.temp_buffer("static ground heights", std::mem::size_of_val(ground) as u64);
+        passes.upload(heights, ground);
+        let image = passes.temp_image("fog wind grid", ImageDesc::new(width, height, Format::Rgba16Float));
+        let mut clock = self.clock;
+        clock[10] = floor.to_bits();
         passes.pass("move fog grid", kernel)
-            .constants("fogWindMap", &words).constants("airClock", &self.clock)
-            .read("airSpans", air_spans).read("airSources", air_sources).write("fogMotion", image)
-            .threads([FOG_SIDE, FOG_SIDE * FOG_LAYERS, 1]);
+            .constants("fogWindMap", &words).constants("airClock", &clock)
+            .read("airSpans", air_spans).read("airSources", air_sources).read("groundHeights", heights)
+            .write("fogMotion", image).threads([width, height, 1]);
         FogGrid { image, words }
     }
 }

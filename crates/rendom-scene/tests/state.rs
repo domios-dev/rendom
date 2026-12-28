@@ -472,3 +472,33 @@ fn update_state_at_matches_state_at_across_ticks() {
         assert_eq!(cached, fresh, "mismatch at tick {tick}");
     }
 }
+
+#[test]
+fn a_named_wake_tracks_the_moving_box_and_stops_with_it() {
+    let (scene, time) = fixture();
+    let mut scene = serde_json::to_value(scene).unwrap();
+    scene["objects"][0] = serde_json::json!({
+        "name":"climber", "class":"stage",
+        "at":[0,0,4], "size":[2,2,2], "build":{
+            "kind":"solid",
+            "extra":{"start_place":{"vec3":[[0,0,-3]]}, "spin":{"vec3":[[0,0,0]]},
+                "lift":{"f32":[0]}, "arrive":{"i32":[0]}},
+            "operators":[{"name":"rise", "operator":"arrival", "set":{"land":2,"flight":1,"power":1}}]
+        }
+    });
+    scene["wind"] = serde_json::json!({"sources":[{"kind":"wake", "of":"climber"}]});
+    let scene = serde_json::from_value::<Scene>(scene).unwrap();
+    let field = rendom_scene::wind_field(&scene, &time.strikes).unwrap().unwrap();
+    let sample = |at| field.wake_samples(at).next().unwrap();
+    let moving = sample(1.50);
+    assert!((moving.position_radius[2] - 1.84).abs() < 0.001);
+    assert!(moving.axis_height[2] > 0.99);
+    assert!((moving.speeds[0] - 3.0).abs() < 0.01);
+    assert!(field.velocity([0.0, 0.0, 1.0], 1.5)[2] > 0.25);
+    assert_eq!(sample(0.5).speeds[0], 0.0);
+    assert_eq!(sample(2.5).speeds[0], 0.0);
+
+    let mut broken = scene;
+    broken.objects.remove(0);
+    assert_eq!(rendom_scene::wind_field(&broken, &time.strikes).err().unwrap().code, "wind.wake");
+}

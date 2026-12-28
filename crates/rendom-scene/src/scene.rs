@@ -710,6 +710,9 @@ pub struct Film {
     /// File with `film_air`, which is added to the engine's fog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub air: Option<String>,
+    /// Static, walkable mesh that the shared ground-height field follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fog_ground: Option<Name>,
     /// The last pass over the finished picture: a style of the engine by name, `"wash"`, or a Slang
     /// file of the film with `film_picture`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

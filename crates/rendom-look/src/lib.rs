@@ -29,6 +29,7 @@ mod aim;
 mod bake;
 mod clusters;
 mod kinds;
+mod ground;
 mod look;
 mod screen;
 mod shapes;
@@ -42,7 +43,7 @@ pub use screen::{PictureAt, Pictures};
 pub use look::{
     BAKE_SAMPLES, Baked, BakedCells, Between, Compile, DETAIL_ROWS, FastStage, FastSurfaceSpec, Film, Finished,
     Lights, Look, LookFrame, MEMORY_BYTES, Memory, MeshSkins, Module, Moment, Names, Numbers, Rays, Seen, Sums,
-    asks_for_skins, bake_size, dawn_track, inherits_fog_wind, wants_bake, with_library,
+    asks_for_skins, bake_size, dawn_track, inherits_fog_wind, uses_fog_grid, wants_bake, with_library,
 };
 
 /// The folder with this crate's shaders.

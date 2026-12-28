@@ -6,6 +6,7 @@ use rendom_core::math::{Turn, Vec3, add, rotate};
 use rendom_core::{Camera, Error, Failure, FilmTime, Name, ObjectId, Strikes, Tick, When};
 use rendom_motion::evaluate::known_operators;
 use rendom_motion::{Motion, Node, pieces_at};
+use rendom_motion::wind::{Field as WindField, Source as WindSource, WakeTrack};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A box in the world, turned.
@@ -268,6 +269,58 @@ fn shot_at<'a>(scene: &'a Scene, strikes: &Strikes, tick: Tick) -> Result<(&'a S
         format!("no shot at tick {} ({:.3} s)", tick.0, tick.seconds()),
         "rendom scene show",
     ))
+}
+
+pub(crate) fn wake_solid(object: &Object) -> bool {
+    matches!(&object.build, Build::Solid { .. } | Build::Letters { .. } | Build::Mesh { .. } |
+        Build::Field { shape: Some(_), .. })
+}
+
+/// Objects whose scene motion contributes to the wind and its render identity.
+pub fn wake_objects(scene: &Scene) -> impl Iterator<Item = &Object> {
+    let wind = scene.wind.as_ref().map(|wind| wind.settings());
+    scene.objects.iter().filter(move |object| {
+        wind.as_ref().is_some_and(|settings| settings.sources.iter().any(|source| {
+            matches!(source, WindSource::Wake { object: name } if object.name.as_str() == name)
+        }))
+    })
+}
+
+/// Resolve named wake motion using the same boxes as the scene. The resulting
+/// samples are reused by the CPU and card for arbitrary time queries.
+pub fn wind_field(scene: &Scene, strikes: &Strikes) -> Result<Option<WindField>, Error> {
+    let Some(wind) = &scene.wind else { return Ok(None) };
+    let settings = wind.settings();
+    let err = |message: String| Error::new(
+        Failure::Refused, "wind.wake", message,
+        "name a solid scene object moved by an engine motion operator",
+    );
+    let mut tracks = Vec::new();
+    for source in &settings.sources {
+        let WindSource::Wake { object: name } = source else { continue };
+        let object = scene.objects.iter().find(|object| object.name.as_str() == name)
+            .ok_or_else(|| err(format!("wind wake object {name:?} does not exist")))?;
+        if !wake_solid(object) {
+            return Err(err(format!("wind wake object {name:?} needs one moving solid")));
+        }
+        if is_static_rest_object(object) {
+            tracks.push(WakeTrack { start: 0.0, step: 1.0, boxes: vec![(object.at, object.body()); 2] });
+            continue;
+        }
+        let end = scene.shots.iter().try_fold(Tick(0), |end, shot| {
+            shot.to.resolve(strikes).map(|to| end.max(to))
+        })?;
+        let step = 800_i64.max(end.0.div_euclid(216_000) + 1);
+        let count = end.0.max(0).div_euclid(step) + 2;
+        let mut boxes = Vec::with_capacity(count as usize);
+        for row in 0..count {
+            let at = space_at(object, strikes, Tick(row * step))??;
+            let [x,y,z] = at.middle;
+            boxes.push(([x,y,z - at.size[2] * 0.33], at.size));
+        }
+        tracks.push(WakeTrack { start: 0.0, step: Tick(step).seconds() as f32, boxes });
+    }
+    WindField::with_wakes(settings, tracks).map(Some).map_err(|fault| err(fault.into()))
 }
 
 /// The inner error is the answer that only the card knows the place.

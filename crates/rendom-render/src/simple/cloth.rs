@@ -979,6 +979,10 @@ pub(super) fn history(
         start,
         end,
     )));
+    let wake_objects = rendom_scene::wake_objects(film.scene).collect::<Vec<_>>();
+    let key = if wake_objects.is_empty() { key } else {
+        Digest::of_parts([("cloth", key.0.as_slice()), ("wake objects", &json(&wake_objects))])
+    };
     let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(pos) = cache.iter().position(|(id, _)| *id == key) {
         let entry = cache.remove(pos).expect("known history");
@@ -1004,11 +1008,7 @@ pub(super) fn history(
         .retain(|name, _| is_pose_track(&object.name, name.as_str()));
     scene.shots.retain(|s| s.name == state.shot);
     keep_pose_inputs(&mut scene);
-    let field = scene
-        .wind
-        .as_ref()
-        .map(|w| wind::Field::new(w.settings()).map_err(error))
-        .transpose()?;
+    let field = rendom_scene::wind_field(film.scene, &film.time.strikes)?;
     let read = |tick| {
         let state = state_at(&scene, &film.time.strikes, tick)?;
         let space = state
@@ -1226,11 +1226,7 @@ pub(crate) fn frame_inputs(
             .iter()
             .any(|actor| is_pose_track(&actor.name, name.as_str()))
     });
-    let field = scene
-        .wind
-        .as_ref()
-        .map(|w| wind::Field::new(w.settings()).map_err(error))
-        .transpose()?;
+    let field = rendom_scene::wind_field(inputs.scene, &inputs.time.strikes)?;
     let mut settings = field.as_ref().map(|field| field.settings.clone());
     if let Some(settings) = &mut settings {
         settings.keys.clear();
@@ -1322,7 +1318,13 @@ pub(crate) fn frame_inputs(
             ("inputs", seed.0.as_slice()),
             ("cut", &start.0.to_le_bytes()),
         ]);
-        let wind_packet = |t: Tick| field.as_ref().map(|f| f.clock_packet(t.seconds() as f32));
+        let wind_packet = |tick: Tick| {
+            let at = tick.seconds() as f32;
+            let clock = field.as_ref().map(|f| f.clock_packet(at));
+            let wakes: Vec<_> = field.iter().flat_map(|f| f.wake_samples(at))
+                .map(|p| [p.position_radius, p.axis_height, p.speeds]).collect();
+            if wakes.is_empty() { json(&clock) } else { json(&(clock, wakes)) }
+        };
         // The first velocity is taken from the first two samples, independently of the shutter.
         let first = state_at(&scene, strikes, start)?;
         let ahead = state_at(&scene, strikes, Tick((start.0 + STEP).min(end.0 - 1)))?;
@@ -1343,7 +1345,7 @@ pub(crate) fn frame_inputs(
             for j in (0..pre).rev() {
                 digest = Digest::of_parts([
                     ("previous", digest.0.as_slice()),
-                    ("wind", &json(&wind_packet(Tick(start.0 - j * STEP)))),
+                    ("wind", &wind_packet(Tick(start.0 - j * STEP))),
                 ]);
             }
         }
@@ -1355,7 +1357,7 @@ pub(crate) fn frame_inputs(
                 digest = Digest::of_parts([
                     ("previous", digest.0.as_slice()),
                     ("pose", &pose),
-                    ("wind", &json(&wind_packet(tick))),
+                    ("wind", &wind_packet(tick)),
                 ]);
                 i += 1;
             }
