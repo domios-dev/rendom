@@ -1894,8 +1894,8 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
                 let img = read_png(&rendered_file).expect("rendered PNG must be readable");
                 if actual["command"] == "frame" {
                     assert_eq!(actual["data"]["check"]["verdict"], "pass");
-                    assert_eq!(img.width(), 540);
-                    assert_eq!(img.height(), 960);
+                    // upright or lying, as the frame of the scene says
+                    assert_eq!([img.width().min(img.height()), img.width().max(img.height())], [540, 960]);
                 } else {
                     assert!(img.width() > 0 && img.height() > 0);
                 }
