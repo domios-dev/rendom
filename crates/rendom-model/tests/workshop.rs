@@ -158,3 +158,56 @@ fn separates_closed_boxes_touching_at_an_edge() {
     assert_eq!(after.components, 2);
     assert_eq!(report.separated_positions, 2);
 }
+
+#[test]
+fn locally_retriangulated_plane_keeps_the_shared_border_closed() {
+    use std::collections::BTreeMap;
+    let mut mesh = sphere();
+    mesh.corners.clear();
+    mesh.triangles.clear();
+    const N: u32 = 8;
+    for axis in 0..3 {
+        for sign in [-1.0, 1.0] {
+            let start = mesh.corners.len() as u32;
+            for y in 0..=N {
+                for x in 0..=N {
+                    let mut place = [0.0; 3];
+                    let mut normal = [0.0; 3];
+                    normal[axis] = sign;
+                    place[axis] = sign;
+                    place[(axis + 1) % 3] = 2.0 * x as f32 / N as f32 - 1.0;
+                    place[(axis + 2) % 3] = 2.0 * y as f32 / N as f32 - 1.0;
+                    mesh.corners.push(Corner {
+                        place,
+                        normal,
+                        ..Corner::default()
+                    });
+                }
+            }
+            for y in 0..N {
+                for x in 0..N {
+                    let a = start + y * (N + 1) + x;
+                    let b = a + 1;
+                    let d = a + N + 1;
+                    let c = d + 1;
+                    let faces = if sign > 0.0 {
+                        [[a, b, c], [a, c, d]]
+                    } else {
+                        [[a, c, b], [a, d, c]]
+                    };
+                    mesh.triangles.extend(faces);
+                }
+            }
+        }
+    }
+    mesh.parts[0].count = mesh.triangles.len() as u32;
+    let catalog = rendom_model::regions(&mesh, 2.0).unwrap();
+    let first = &catalog.regions[0];
+    assert_eq!(catalog.regions.len(), 6);
+    let methods = BTreeMap::from([(first.id, rendom_model::RegionMethod::Flat)]);
+    let (new, changes) = rendom_model::remesh_regions(&mesh, &catalog, &methods, 2.0).unwrap();
+    assert!(check(&new, 256).closed);
+    assert_eq!(check(&new, 256).euler_characteristic, 2);
+    assert!(changes[0].after_triangles < changes[0].before_triangles);
+    assert!(new.triangles.len() < mesh.triangles.len());
+}
