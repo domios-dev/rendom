@@ -22,20 +22,13 @@ rendom play --scene scene.json --at 15f --seconds 1
 
 **He says → you type**
 
-“What am I looking at?” → `rendom play state`
-
-“Hold at the hit” → `rendom play show --at box.hit+0.2 --paused`
-
-“Play this moment in a loop” → `rendom play show --at 15s --loop 14s..16s --play`
-
-“Go one frame back” → `rendom play show --step -1`
-
-“Show the lantern” → `rendom play show --focus lantern --note "coat slips here"`
-
-“Back to the film camera” → `rendom play show --camera film`
-
-“Zoom in on that moment” → `rendom play show --visible 14s..16s`
-
+“What am I looking at?” → `rendom play state`\
+“Hold at the hit” → `rendom play show --at box.hit+0.2 --paused`\
+“Play this moment in a loop” → `rendom play show --at 15s --loop 14s..16s --play`\
+“Go one frame back” → `rendom play show --step -1`\
+“Show the lantern” → `rendom play show --focus lantern --note "coat slips here"`\
+“Back to the film camera” → `rendom play show --camera film`\
+“Zoom in on that moment” → `rendom play show --visible 14s..16s`\
 “Save this picture” → `rendom play picture --out seen.png`
 
 Ctrl+C copies the camera key. Match `--port` for another window.
