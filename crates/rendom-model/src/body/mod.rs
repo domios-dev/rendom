@@ -142,7 +142,8 @@ pub fn rig_external_mesh(
     let rigid_bindings = if include_eyes && !resolved.eyes.is_empty() {
         let mut eyes_only = resolved.clone();
         eyes_only.whiskers.clear();
-        let b = rig::append_anatomical_parts(&mut mesh, &eyes_only);
+        // External meshes already have sculpted & painted skin eyelids; nest glossy eyeballs inside them.
+        let b = rig::append_anatomical_parts_ex(&mut mesh, &eyes_only, false);
         coat::paint_eye_texture(&mut mesh, &eyes_only)?;
         b
     } else {
