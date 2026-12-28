@@ -118,16 +118,38 @@ void main(uint3 id : SV_DispatchThreadID)
         marched = m.started;
         ran_out = m.ran_out;
         field = m.hit;
+        FieldPoint point = {};
+        if (field)
+        {
+            point = fieldAt(ray.from + ray.way * m.t, momentNow());
+#if FIELD_MASK
+            field = point.object != 0u;
+#endif
+        }
         if (field) most = m.t;
 #endif
         float3 place = ray.from + ray.way * most;
         if (field)
         {
 #if FIELD
-            FieldPoint point = fieldAt(place, momentNow());
             hit.normal = fieldNormal(place, ray.travelled + most);
             hit.object = point.object;
             hit.pattern_point = point.pattern_point;
+            if (m.ran_out && point.distance > 0.0 && ray.travelled == 0.0 && counts[12] == 0u)
+            {
+                // One example per frame, from a camera ray whose fallback hit is outside.
+                uint claimed;
+                InterlockedCompareExchange(counts[12], 0u, 1u, claimed);
+                if (claimed == 0u)
+                {
+                    counts[13] = point.object;
+                    counts[14] = asuint(params.tick);
+                    counts[15] = asuint(place.x);
+                    counts[16] = asuint(place.y);
+                    counts[17] = asuint(place.z);
+                    counts[18] = asuint(point.distance);
+                }
+            }
 #endif
         }
         else if (plane != 0xffffffffu)

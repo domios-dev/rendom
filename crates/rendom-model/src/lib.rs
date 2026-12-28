@@ -2,6 +2,7 @@
 
 mod atlas;
 mod bevel;
+pub mod body;
 mod check;
 mod deviation;
 mod even;
@@ -29,6 +30,13 @@ mod views_in;
 
 pub use atlas::{Atlas, unwrap};
 pub use bevel::{Bevel, BevelReport, bevel};
+pub use body::{
+    BodyOptions, BodyReport, BodySpec as SkeletonBodySpec, BooleanMode, BuiltBody, CoatPattern,
+    CoatSpec, EyeSpec, JointSpec, MotionKind, MotionSpec, ResolvedBody, Symmetry, VolumeKind,
+    VolumeSpec, WhiskerSpec, build_body, read_body_spec, render_clay_sheet,
+    render_silhouettes_sheet, render_wire_bend_sheet, rig_external_mesh, write_body_spec,
+    write_skinned_glb,
+};
 pub use check::{Check, HardEdges, RazorPlace, check, hard_edges};
 pub use deviation::{ErrorPicture, ErrorRegion, error_picture};
 pub use even::{Even, EvenOptions, Project, even};
@@ -93,6 +101,24 @@ pub fn read(path: &Path) -> Result<Mesh, Error> {
         return Err(refused(
             "the model has no triangles",
             "supply a GLB with a static triangle surface",
+        ));
+    }
+    Ok(model)
+}
+
+/// Read a static OR skinned single-moment GLB for inspection (`model check`).
+pub fn read_any(path: &Path) -> Result<Mesh, Error> {
+    let model = Mesh::read(path)?;
+    if !model.moments.is_empty() {
+        return Err(refused(
+            "the workshop checks one pose, not multi-moment baked frames",
+            "export one pose or a skeletal GLB",
+        ));
+    }
+    if model.triangles.is_empty() {
+        return Err(refused(
+            "the model has no triangles",
+            "supply a GLB with triangles",
         ));
     }
     Ok(model)

@@ -1,10 +1,11 @@
 use super::camera::{self, Motion};
+use super::control::ObjectEditRequest;
 use super::gizmo::{Drag as GizmoDrag, Event as GizmoEvent, Gizmo, Handle, Mode};
 use super::path::{CameraPath, KeyPart, focal_mm, vfov_from_mm};
 use super::range::Range;
 use super::timeline::{
-    Choice, Inspector, InspectorAction, KeyInspector, KeyInspectorAction, Layout, Menu, MorePage,
-    RowMetrics, Transport,
+    Choice, DirtyBar, Inspector, InspectorAction, KeyInspector, KeyInspectorAction, Layout, Menu,
+    MorePage, RowMetrics, Transport,
 };
 use super::{PlayClock, ShotSpan};
 use minifb::{CursorStyle, Key, KeyRepeat, MouseButton, MouseMode, Window};
@@ -104,6 +105,7 @@ pub(super) struct Change {
     pub pick: Option<[f32; 2]>,
     pub select_key: Option<Option<usize>>,
     pub edit: Option<super::edit::Action>,
+    pub object_edit: Option<ObjectEditRequest>,
     pub gizmo: Option<GizmoEvent>,
     pub lens_edit: Option<LensEvent>,
     pub key_toggle_corner: bool,
@@ -341,6 +343,7 @@ impl Input {
         inspector: Option<Inspector>,
         camera_path: Option<&CameraPath>,
         key_inspector: Option<KeyInspector>,
+        dirty_bar: Option<DirtyBar>,
         selected_key_vfov: Option<f32>,
         row_metrics: RowMetrics,
         free: bool,
@@ -360,6 +363,7 @@ impl Input {
             pick: None,
             select_key: None,
             edit: None,
+            object_edit: None,
             gizmo: None,
             lens_edit: None,
             key_toggle_corner: false,
@@ -415,7 +419,19 @@ impl Input {
             }
             self.help = false;
         }
-        if once(Key::H) {
+        if !ctrl && !alt && !shift && once(Key::G) && inspector.is_some() {
+            change.object_edit = Some(ObjectEditRequest::Drop);
+        } else if ctrl && !alt && once(Key::D) && inspector.is_some() {
+            change.object_edit = Some(ObjectEditRequest::Duplicate(None));
+        } else if shift && !alt && !ctrl && once(Key::H) && inspector.is_some() {
+            change.object_edit = Some(ObjectEditRequest::Hide);
+        } else if alt && !ctrl && once(Key::H) {
+            change.object_edit = Some(ObjectEditRequest::UnhideAll);
+        } else if !ctrl && !alt && (once(Key::Delete) || once(Key::Backspace)) && inspector.is_some()
+        {
+            change.object_edit = Some(ObjectEditRequest::Delete);
+        }
+        if !shift && !alt && !ctrl && once(Key::H) {
             self.hidden = !self.hidden;
             self.help = false;
             self.menu = None;
@@ -929,8 +945,25 @@ impl Input {
                                 self.set_gizmo_mode(mode);
                                 change.redraw = true;
                             }
+                            Some(InspectorAction::Drop) => {
+                                change.object_edit = Some(ObjectEditRequest::Drop);
+                            }
+                            Some(InspectorAction::Copy) => {
+                                change.object_edit = Some(ObjectEditRequest::Duplicate(None));
+                            }
+                            Some(InspectorAction::Hide) => {
+                                change.object_edit = Some(ObjectEditRequest::Hide);
+                            }
+                            Some(InspectorAction::Delete) => {
+                                change.object_edit = Some(ObjectEditRequest::Delete);
+                            }
                             Some(InspectorAction::Edit(action)) => change.edit = Some(action),
                             None => (),
+                        }
+                    }
+                    None if dirty_bar.is_some_and(|panel| panel.contains(x, y)) => {
+                        if let Some(action) = dirty_bar.and_then(|panel| panel.hit(x, y)) {
+                            change.edit = Some(action);
                         }
                     }
                     None if !self.pixels
