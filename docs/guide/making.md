@@ -1,6 +1,6 @@
 # Models: Which Way for Which Thing
 
-Choose how to make a solid 3D model — from parts, a distance formula, or a foreign `.glb` — and keep every mesh clean.
+Choose the starting way by form, and always finish hero models in the workshop: no generator reaches a finished near-camera prop alone.
 
 ## Example
 
@@ -18,13 +18,13 @@ rendom frame --at 0f
 
 ## Five values
 
-- From parts: furniture, walls, modular props — build reusable `parts` (`rendom guide parts`) or masonry tables (`rendom guide tables`).
-- From a formula: organic rocks, arches, custom Slang shapes — draft as `field`, then bake once with `rendom bake form` (`rendom guide shapes`).
-- From a foreign `.glb`: characters, sculpted heroes — place via `rendom scene mesh add`, inspect via `rendom scene mesh show` (`rendom guide meshes`).
-- Bevel every hard edge: chamfer in geometry, as a mesh strip, or in a normal map — razor edges catch no light and look plastic.
-- No stars: avoid fans of thin triangles around one vertex — light shades poorly across poles; keep even triangles and clean loops.
+- Straight, bevelled, or turned form: start with parts (`rendom model make`), then `rendom model paint`; plain painted furniture works near by as-is.
+- Carved, creased, organic, or weathered form: build from pictures outside the engine, then `rendom model clean`, `rendom model maps`, or `rendom model relief`.
+- Living thing that moves: mixed — form and coat from pictures, bones, separate eyes, and motion via `rendom model body`.
+- Branching or strewn plants: procedural branches or cushions plus one chroma-key botanical sheet cut with normals, translucency, and bark (`rendom guide tables`).
+- Ground, air, and flow: mountains from elevation data (`rendom scene mesh add`), fog/smoke/water live (`rendom guide shaders`), every solid baked (`rendom bake form`).
 
-Every solid thing in a scene is a 3D model; repeat it via `models` and `copies` instead of duplicating triangles. Keep a live distance function (`film.distance`) only when measured faster or for air, fog, smoke, flowing water, or morphing forms. For moving forms, bake per frame with `rendom bake form NAME --frames A..B`. Workshop commands (`model make`, `try`, `edit`, `tune`, `check`, `light`, `unwrap`, `maps`, `paint`): `rendom help models`.
+Regular ground (dunes, basalt) uses procedural meshes; formula baked once loses near the camera and resists edits, so keep it for drafts only. Always bevel or chamfer every hard edge (razor edges look like plastic) and avoid star fans; near by, every way ends in the workshop (`rendom model check`, clean UVs, no flat bark fill). See `rendom guide workshop`, `rendom guide from-pictures`, and `rendom guide textures`.
 
 ## Picture
 
@@ -32,4 +32,4 @@ Run `rendom guide making --picture` to write `making.png` from the example above
 
 ## Usual mistake
 
-- Leaving a solid distance form unbaked in a scene or shipping razor edges and star fans: bake solid forms once (`rendom bake form`).
+- Expecting a raw generated mesh to pass near the camera without workshop repair, or leaving a solid distance form unbaked (`rendom bake form`).
