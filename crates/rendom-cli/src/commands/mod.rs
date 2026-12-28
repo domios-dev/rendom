@@ -5,6 +5,7 @@
 //! tests all read the single table in `crate::table`.
 
 mod bake;
+mod cache;
 mod clock;
 mod compare;
 mod doctor;
@@ -61,6 +62,7 @@ pub const GROUPS: &[&[Command]] = &[
     watch::COMMANDS,
     serve::COMMANDS,
     play::COMMANDS,
+    cache::COMMANDS,
 ];
 
 /// Film time from `--time FILE`, or from `clock.json` beside the scene, or from `time.json` there

@@ -692,6 +692,73 @@ impl Commands {
         Ok(())
     }
 
+    /// Scales or converts one colour image into another on the card, using the same linear blit as the swapchain.
+    pub fn blit_image(&mut self, from: &Image, to: &Image) -> Result<()> {
+        let src = from.desc();
+        let dst = to.desc();
+        if src.format.is_depth() || dst.format.is_depth() || src.samples > 1 || dst.samples > 1 {
+            return Err(Error::new(
+                "gpu.blit",
+                format!(
+                    "Cannot blit '{}' ({:?}, {}x) into '{}' ({:?}, {}x)",
+                    from.name(),
+                    src.format,
+                    src.samples,
+                    to.name(),
+                    dst.format,
+                    dst.samples,
+                ),
+                "Blit single-sampled colour images only.",
+            ));
+        }
+        self.touch_image(from, S::BLIT, A::TRANSFER_READ, false);
+        self.touch_image(to, S::BLIT, A::TRANSFER_WRITE, true);
+        self.flush();
+        let subresource = vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let region = [vk::ImageBlit {
+            src_subresource: subresource,
+            src_offsets: [
+                vk::Offset3D { x: 0, y: 0, z: 0 },
+                vk::Offset3D {
+                    x: src.width as i32,
+                    y: src.height as i32,
+                    z: 1,
+                },
+            ],
+            dst_subresource: subresource,
+            dst_offsets: [
+                vk::Offset3D { x: 0, y: 0, z: 0 },
+                vk::Offset3D {
+                    x: dst.width as i32,
+                    y: dst.height as i32,
+                    z: 1,
+                },
+            ],
+        }];
+        let filter = if src.width == dst.width && src.height == dst.height {
+            vk::Filter::NEAREST
+        } else {
+            vk::Filter::LINEAR
+        };
+        unsafe {
+            self.core.dev.cmd_blit_image(
+                self.cb,
+                from.0.image,
+                vk::ImageLayout::GENERAL,
+                to.0.image,
+                vk::ImageLayout::GENERAL,
+                &region,
+                filter,
+            )
+        };
+        Ok(())
+    }
+
     /// Builds a ray structure: a mesh without `instances`, a scene from a buffer of [`crate::Instance`] and their number.
     pub fn build(&mut self, a: &Accel, instances: Option<(&Buffer, u32)>) -> Result<()> {
         self.build_inner(a, instances, false)

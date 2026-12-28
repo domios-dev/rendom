@@ -149,7 +149,7 @@ pub const COMMANDS: &[Command] = &[Command {
     example: Example {
         command: "rendom play --shot main --samples 2 --seconds 0.5",
         needs_gpu: true,
-        expect: "Opens a window, plays the shot in film time with no files written, and prints JSON with shown, dropped, film_fps, shown_fps, and wall_ms.",
+        expect: "Opens a window, plays the shot in film time and prints JSON with shown, dropped, film_fps, shown_fps, and wall_ms.",
     },
     errors: &[
         ErrorDoc {

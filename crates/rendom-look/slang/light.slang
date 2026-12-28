@@ -2,6 +2,7 @@
 #include "slots.slang"
 #include "bake.slang"
 #include "edges.slang"
+#include "screen_rim.slang"
 #ifndef FUSE_AIR_UP
 #define FUSE_AIR_UP 0
 #endif
@@ -247,6 +248,7 @@ void main(uint3 id : SV_DispatchThreadID)
     }
 #endif
     Far far_lights[2] = { st.key, st.rim };
+    if (st.rim.screen_width > 0.0 && st.rim.screen_marked >= 0.5) far_lights[1].strength = 0.0;
 
     // a rough mirror shows a thing close to it sharply, and one far away as blurred as the sky
     if (frame.calms != 0 && frame.bounce == 1 && front[at].w > 0.0 && h.distance >= 0.0)
@@ -287,6 +289,8 @@ void main(uint3 id : SV_DispatchThreadID)
         path.shine *= 1.0 - float(dim) / 255.0;
     }
     float3 sum = ((s.is_lamp & 1) != 0 ? path.shine : path.carry) * k.glow;
+    if (frame.bounce == 0 && st.rim.screen_width > 0.0 && st.rim.strength > 0.0)
+        sum += path.carry * screenRim(st.rim, h, pixel, hits, s.is_lamp);
     if (ends_baked(h, path.soft))
     {
         PieceRest r = restOf(h.row);
@@ -306,7 +310,7 @@ void main(uint3 id : SV_DispatchThreadID)
     uint far_places[2] = { frame.place_key, frame.place_rim };
     for (uint i = 0; i < 2; i++)
     {
-        if (far_places[i] == NONE) continue;
+        if (far_places[i] == NONE || far_lights[i].strength <= 0.0) continue;
         Ray a = asked[first + far_places[i]];
 #if !FILM_LIGHT
         // a light behind the surface gives nothing here; a film decides that itself

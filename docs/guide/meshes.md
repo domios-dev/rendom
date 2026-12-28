@@ -40,6 +40,34 @@ Set `"toe_bend_max_degrees":0` for a stiff boot. The toe stays at bind relative 
 
 Set `"leg_gap_mm":5` in the IK override to make room for the target boots and shins. The foot holds its shifted patch through heel and toe support, then blends through swing. Use 0 for the original foot solve.
 
+## Joint positions
+
+`rendom retarget joints motion.json --to actor.glb --out actor_motion.glb --person 0 --lock-feet` adds a clip named `joints`. Use `--name` to choose another unused name. Keep the same instance scale in the scene as in the table when positioning the baked actor.
+
+Convert world-space position arrays to a joint table. Positions and ground heights are in metres with Z up, and times are seconds from the clip origin. `parents` uses zero-based indices, with the pelvis or movement root first. Put a joint's main direction child before its other children.
+
+```python
+import json
+
+# names and parents describe the columns of positions, in parent-first order.
+# positions has shape [person, sample, joint, xyz].
+table = {
+    "names": names, "parents": parents, "times": times.tolist(),
+    "people": [{"positions": person.tolist()} for person in positions],
+}
+with open("motion.json", "w", encoding="utf-8") as file:
+    json.dump(table, file)
+```
+
+By default, observation names match target bone names. A `--map` JSON file may contain `"bones":{"hip":"pelvis","duplicate":null}`, where `null` skips a column. For a gaze or hand aim, add a child point in the table and declare it in `"markers":{"gaze_tip":{"bone":"head","offset":[0,0.2,0]}}`. The offset is measured in the target bone's local coordinates.
+
+- Set `people[N].scale` to source height divided by target stature for different-sized actors. The GLB keeps the bind lengths, and the scene instance supplies the uniform scale.
+- To drive a separate motion root, give `people[N].root` one `[x,y,z,yaw]` row per time. Yaw is in radians about +Z. Set `"root":"root"` in the map to name the target node above the first mapped bone.
+- Unmapped bones take their bind rotation. With `"pose":{"clip":"grip","time":0}` in the map, they take rotations from the named clip sample. This can carry a hand pose into the new clip.
+- Optional `"limbs":[["upper_arm_L","forearm_L","hand_L"]]` in the table fits an end joint to its recorded position, using the middle joint as a bend guide. The three observations must map to consecutive target bones.
+- To detect plants, add `"feet":[{"chain":["thigh_L","shin_L","foot_L"],"contact":"toe_L","contact_height":0.03}]` to the table. The chain names refer to observations mapped to consecutive target bones. `contact_height` is the source contact point's height above its sole. A contact mapped to the ankle's toe child pins the ball and lets the heel lift. Optional `people[N].ground` has one row per sample and one height per foot, in foot-list order. It defaults to zero.
+- `--fps` adds interpolated keys while retaining the source sample instants. Error metrics use the source instants and report the mean and worst error over mapped joints, the worst horizontal contact movement between consecutive fully planted samples and the worst vertical sole miss at a plant. Jump frames are zero-based source rows where an error vector changes faster than 2.4 m/s.
+
 ## Picture
 
 Run `rendom guide meshes --picture` to write `meshes.png` from the example above (a crystal of 18 triangles with its shadow).

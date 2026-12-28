@@ -28,6 +28,70 @@ fn dist(a: Vec3, b: Vec3) -> f32 {
     dot(d, d).sqrt()
 }
 
+#[test]
+fn joint_table_recovers_own_pose_and_single_sample() {
+    use rendom_mesh::retarget::joints::{JointMap, JointTable, bake};
+    let mut base = node("base", None, [0.0, 0.0, 0.0], UPRIGHT);
+    base.matrix = Some([
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]);
+    let rig = build_skeleton_from_nodes(vec![
+        base,
+        node("forward", Some(0), [0.0, 1.0, 0.0], UPRIGHT),
+        node("up", Some(0), [0.0, 0.0, 1.0], UPRIGHT),
+    ], vec![]);
+    let glb = encode_skeleton_glb(&rig, Some("existing"));
+    let pose = [[1.0, 2.0, 3.0], [0.0, 2.0, 3.0], [1.0, 2.0, 4.0]];
+    let bake_row = |times: &[f64], positions: &[[[f64; 3]; 3]]| {
+        let table: JointTable = serde_json::from_value(json!({
+            "names": ["base", "forward", "up"], "parents": [null, 0, 0],
+            "times": times, "people": [{"positions": positions}],
+        })).unwrap();
+        let (baked, metrics) = bake(&table, &rig, &glb, &JointMap::default(), 0, None, false, "joint_pose").unwrap();
+        assert!(metrics.max_joint_error_mm < 0.01, "{metrics:?}");
+        let mesh = Mesh::of(&rendom_mesh::Bytes {
+            name: "joint_pose.glb".into(), file: baked, beside: BTreeMap::new(),
+        }).unwrap();
+        let skeleton = mesh.skeleton.unwrap();
+        assert!(skeleton.nodes[0].matrix.is_none(), "animated GLB nodes use TRS");
+        assert!(skeleton.clip_index("existing").is_some());
+        skeleton.bones_at(skeleton.clip_index("joint_pose").unwrap(), 0.0, false)
+    };
+    let row = bake_row(&[0.0, 0.1], &[pose, pose]);
+    let single = bake_row(&[0.0], &[pose]);
+    assert_eq!(row, single);
+    assert!(dist(pos(&single[0]), [1.0, 2.0, 3.0]) < 0.00001);
+    assert!(dist([single[0][0][1], single[0][1][1], single[0][2][1]], [-1.0, 0.0, 0.0]) < 0.00001);
+}
+
+#[test]
+fn joint_table_pins_to_supplied_step_and_refuses_unknown_joint() {
+    use rendom_mesh::retarget::joints::{JointMap, JointTable, bake};
+    let rig = build_skeleton_from_nodes(vec![
+        node("hip", None, [0.0, 0.0, 0.9], UPRIGHT),
+        node("knee", Some(0), [0.0, 0.2, -0.4], UPRIGHT),
+        node("ankle", Some(1), [0.0, -0.2, -0.4], UPRIGHT),
+        node("toe", Some(2), [0.0, 0.16, -0.05], UPRIGHT),
+    ], vec![]);
+    let glb = encode_skeleton_glb(&rig, None);
+    let pose = [[0.0, 0.0, 1.15], [0.0, 0.2, 0.75], [0.0, 0.0, 0.35], [0.0, 0.16, 0.30]];
+    let table = |joint| serde_json::from_value::<JointTable>(json!({
+        "names": ["hip", "knee", joint, "toe"], "parents": [null, 0, 1, 2],
+        "times": [0.0, 0.05, 0.10],
+        "people": [{"positions": [pose, pose, pose], "ground": [[0.25], [0.25], [0.25]]}],
+        "feet": [{"chain": ["hip", "knee", joint], "contact": "toe", "contact_height": 0.05}],
+    })).unwrap();
+    let (_, metrics) = bake(&table("ankle"), &rig, &glb, &JointMap::default(), 0, None, true, "step").unwrap();
+    assert_eq!(metrics.planted_samples, 3);
+    assert!(metrics.max_foot_slide_mm < 0.01 && metrics.max_ground_error_mm < 0.01, "{metrics:?}");
+    assert!(metrics.max_joint_error_mm < 0.01, "pinning the toe ball must not shift the ankle: {metrics:?}");
+    let failure = bake(&table("unknown"), &rig, &glb, &JointMap::default(), 0, None, true, "step").unwrap_err();
+    assert_eq!(failure.code, "retarget.unknown_bone");
+}
+
 fn build_skeleton_from_nodes(nodes: Vec<BoneNode>, clips: Vec<Clip>) -> Skeleton {
     let mut skel = Skeleton {
         nodes: nodes.clone(),
@@ -459,6 +523,16 @@ fn encode_skeleton_glb(skel: &Skeleton, extra_clip: Option<&str>) -> Vec<u8> {
             "translation": t,
             "rotation": r,
         });
+        if let Some(matrix) = n.matrix {
+            let axis = [0, 2, 1, 3];
+            let sign = [1.0, 1.0, -1.0, 1.0];
+            let gltf: Vec<_> = (0..4).flat_map(|c| (0..4).map(move |r| {
+                matrix[axis[c]][axis[r]] * sign[c] * sign[r]
+            })).collect();
+            obj.as_object_mut().unwrap().remove("translation");
+            obj.as_object_mut().unwrap().remove("rotation");
+            obj["matrix"] = json!(gltf);
+        }
         if let Some(ch) = children_map.get(&i) {
             obj["children"] = json!(ch);
         }
