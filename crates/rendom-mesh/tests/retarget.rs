@@ -899,6 +899,92 @@ fn rigid_toe_keeps_two_skinned_sole_pads_aligned_with_feet_on_or_off() {
 }
 
 #[test]
+fn rigid_boot_sole_stays_on_the_floor_through_both_rolls() {
+    // One foot lands on its heel, stands, then rolls onto its toe. Position
+    // tracks keep the active edge stationary, with a flat recorded ankle
+    // rotation during the rise onto the toe.
+    let mut target = synthetic_45_bone_rig(0.85, false);
+    target.clips.clear();
+    let ankle = 7;
+    let rest = target.node_worlds_with_ik(None, 0.0, false, &[]);
+    let at = pos(&rest[ankle]);
+    for z in [0.0, 0.06] {
+        for y in [-0.08, 0.18] {
+            for x in [-0.045, 0.045] {
+                target.rest_places.push([at[0] + x, y, z]);
+                target.rest_normals.push([0.0, 0.0, -1.0]);
+                target.weights.push(rendom_mesh::SkinWeight {
+                    joints: [ankle as u16, 0, 0, 0],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                });
+            }
+        }
+    }
+
+    let mut source = target.clone();
+    let hip = source.nodes[0].translation[2];
+    let times: Vec<_> = (0..=48).map(|key| key as f32 / 48.0).collect();
+    let mut positions = Vec::new();
+    let mut rotations = Vec::new();
+    for &t in &times {
+        let heel = (1.0 - t / 0.18).max(0.0);
+        let toe = ((t - 0.66) / 0.22).clamp(0.0, 1.0);
+        let pitch = 0.30 * heel - 0.46 * toe;
+        let edge = if pitch >= 0.0 { -0.08 } else { 0.18 };
+        let swing = ((t - 0.88) / 0.12).max(0.0);
+        let side_roll =
+            0.10 * ((t - 0.2) / 0.1).clamp(0.0, 1.0) * ((0.66 - t) / 0.1).clamp(0.0, 1.0);
+        positions.push([
+            0.0,
+            edge * (1.0 - pitch.cos()) - at[2] * pitch.sin() + 0.09 * swing,
+            hip - edge * pitch.sin() - at[2] * (1.0 - pitch.cos()) + 0.11 * swing,
+        ]);
+        rotations.push(if side_roll > 0.0 {
+            turn_around([0.0, 1.0, 0.0], side_roll)
+        } else {
+            turn_around([1.0, 0.0, 0.0], 0.30 * heel)
+        });
+    }
+    source.clips.push(Clip {
+        name: "heel and toe".into(),
+        duration: 1.0,
+        channels: vec![
+            Channel {
+                node: 0,
+                times: times.clone(),
+                values: Track::Translation(positions),
+                interpolation: Interpolation::Linear,
+            },
+            Channel {
+                node: ankle as u32,
+                times,
+                values: Track::Rotation(rotations),
+                interpolation: Interpolation::Linear,
+            },
+        ],
+    });
+    let mut map = RetargetMap::build(&source, &target, None).unwrap();
+    map.ik.toe_bend_max_degrees = rendom_mesh::ToeBendLimit::Symmetric(0.0);
+    map.ik.foot_pitch_degrees = [Some(0.0); 2];
+    let boot = RetargetSession::new(source, target.clone(), &map, 0).unwrap();
+    for key in 3..=38 {
+        let time = key as f32 / 48.0;
+        let shape = target.skin(&boot.bones_at(time, false));
+        let gap = shape.places.iter().map(|p| p[2]).fold(f32::INFINITY, f32::min);
+        assert!(gap.abs() <= 0.002, "sole gap at {time:.3}s was {gap:.4} m");
+        if key == 4 || key == 38 {
+            let heel = shape.places[0][2];
+            let toe = shape.places[2][2];
+            let lift = if key == 4 { toe - heel } else { heel - toe };
+            assert!(lift > 0.012, "boot failed to roll at {time:.3}s");
+        }
+        if key == 24 {
+            assert!((shape.places[0][2] - shape.places[1][2]).abs() <= 0.002);
+        }
+    }
+}
+
+#[test]
 fn pelvis_height_fits_longer_thighs_and_thicker_soles_to_contact() {
     let with_soles = |height, extra_thigh, sole_depth| {
         let mut nodes = synthetic_15_bone_rig(0.85).nodes;

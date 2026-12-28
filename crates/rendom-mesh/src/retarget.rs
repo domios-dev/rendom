@@ -142,6 +142,9 @@ pub struct RetargetIkConfig {
     /// Maximum toe flex in degrees, as a scalar or [up, down]. Zero keeps the bind pose.
     #[serde(default)]
     pub toe_bend_max_degrees: ToeBendLimit,
+    /// Fraction of recorded side roll retained in contact (0 levels the sole across).
+    #[serde(default)]
+    pub planted_side_roll: f32,
     /// Optional hand contact IK settings.
     #[serde(default)]
     pub hands: HandIkConfig,
@@ -174,6 +177,7 @@ impl Default for RetargetIkConfig {
             leg_reach: default_leg_reach(),
             foot_pitch_degrees: [None; 2],
             toe_bend_max_degrees: ToeBendLimit::default(),
+            planted_side_roll: 0.0,
             hands: HandIkConfig::default(),
         }
     }
@@ -1516,6 +1520,7 @@ pub struct RetargetSession {
     plant_lock: bool,
     leg_reach: f64,
     toe_limits: [f64; 2],
+    planted_side_roll: f64,
     stride_ratio: f64,
     pelvis_offsets: Vec<(f32, V3)>,
     contact_track: Vec<(f32, [f64; CONTACT_CHANNELS])>,
@@ -1782,6 +1787,15 @@ impl RetargetSession {
                 "use a scalar or [up, down]",
             ));
         }
+        let planted_side_roll = f64::from(map.ik.planted_side_roll);
+        if !(0.0..=1.0).contains(&planted_side_roll) {
+            return Err(Error::new(
+                Failure::Usage,
+                "retarget.planted_side_roll",
+                "ik.planted_side_roll must be between 0 and 1",
+                "use 0 for level across or 1 to keep recorded side roll",
+            ));
+        }
         let mut session = Self {
             source,
             target,
@@ -1792,6 +1806,7 @@ impl RetargetSession {
             plant_lock: map.ik.plant_lock,
             leg_reach,
             toe_limits,
+            planted_side_roll,
             stride_ratio,
             pelvis_offsets: Vec::new(),
             contact_track: Vec::new(),
@@ -2432,6 +2447,7 @@ impl RetargetSession {
                         ),
                         toe,
                         source_sole: source_sole_z(leg, &source),
+                        source_toe: pos_of(&source[leg.src_toe.unwrap_or(leg.src_foot)]),
                         contact: None,
                         swing_clearance: 0.0,
                     }
@@ -2440,10 +2456,21 @@ impl RetargetSession {
             frames.push(legs);
         }
 
+        let rigid = self.toe_limits == [0.0; 2];
         for (li, leg) in self.legs.iter_mut().enumerate() {
             if leg.sole.is_empty() {
                 continue;
             }
+            let rest_rotation = self.tgt_rest_rot[leg.tgt_foot];
+            let boot_forward = rigid.then(|| {
+                let delta = leg.tgt_toe.map_or([0.0, 1.0, 0.0], |toe| {
+                    v_sub(
+                        pos_of(&self.tgt_rest_w[toe]),
+                        pos_of(&self.tgt_rest_w[leg.tgt_foot]),
+                    )
+                });
+                v_norm([delta[0], delta[1], 0.0]).unwrap_or([0.0, 1.0, 0.0])
+            });
             for plant in &mut leg.plants {
                 let first = times
                     .partition_point(|&time| time < plant.start)
@@ -2476,24 +2503,83 @@ impl RetargetSession {
                     let flat_point = q_rot(plant.rotation, point);
                     let pivot = v_add(pose.ankle, v_sub(q_rot(pose.rotation, point), flat_point));
                     let clearance = if edge == 0 { 0.010 } else { 0.018 };
-                    (pivot[0] - plant.ankle[0]).hypot(pivot[1] - plant.ankle[1]) < 0.095
+                    let patch = if rigid && edge == 0 && last - first < 2 {
+                        0.045
+                    } else {
+                        0.095
+                    };
+                    (pivot[0] - plant.ankle[0]).hypot(pivot[1] - plant.ankle[1]) < patch
                         && pose.source_sole[edge] - frames[flat][li].source_sole[edge] < clearance
                         && (times[flat] - times[i]).abs() < 0.20
                 };
                 while begin > 0 && near_edge(begin - 1, 0, first) {
                     begin -= 1;
                 }
-                while end + 1 < times.len() && near_edge(end + 1, 1, last) {
+                while end + 1 < times.len() {
+                    let i = end + 1;
+                    let toe_on_patch = rigid && {
+                        // A stiff boot can keep its toe down as the tracked toe
+                        // joint rises. Check travel along the floor as well as height.
+                        let toe = frames[i][li].source_toe;
+                        let start = frames[last][li].source_toe;
+                        let step = v_sub(toe, frames[end][li].source_toe);
+                        let travel = v_sub(toe, start);
+                        let scale = self.stride_ratio;
+                        travel[0].hypot(travel[1]) * scale < 0.040
+                            && step[0].hypot(step[1]) * scale
+                                < 0.30 * f64::from(times[i] - times[end])
+                            && travel[2] * self.hip_ratio < 0.062
+                            && times[i] - times[last] < 0.30
+                    };
+                    if !near_edge(i, 1, last) && !toe_on_patch {
+                        break;
+                    }
                     end += 1;
                 }
+                let flat_exit = frames[last][li].ankle[2];
+                let heel_leads = boot_forward.is_some_and(|forward| {
+                    let approach = &frames[begin][li];
+                    let (_, point, _) = approach.lowest(&leg.sole, approach.rotation);
+                    v_dot(q_rot(rest_rotation, point), forward) < 0.0
+                });
                 for (i, frame) in frames.iter_mut().enumerate().take(end + 1).skip(begin) {
                     if frame[li].contact.is_some() && i < first {
                         continue;
                     }
-                    frame[li].contact = Some(SoleContact {
+                    let pose = &mut frame[li];
+                    let flat = (first..=last).contains(&i);
+                    let phase = if i < first {
+                        BootPhase::Heel {
+                            load: if heel_leads {
+                                smooth_unit(f64::from(
+                                    (times[first] - times[i]) / (times[first] - times[begin]),
+                                ))
+                            } else {
+                                0.0
+                            },
+                        }
+                    } else if flat {
+                        BootPhase::Flat
+                    } else {
+                        BootPhase::Toe {
+                            rise: (pose.ankle[2] - flat_exit).max(0.0),
+                        }
+                    };
+                    let orientation = boot_forward.map(|forward| {
+                        pose.boot_orientation(
+                            &leg.sole,
+                            rest_rotation,
+                            if flat { plant.rotation } else { pose.flat_rotation },
+                            forward,
+                            self.planted_side_roll,
+                            phase,
+                        )
+                    });
+                    pose.contact = Some(SoleContact {
                         ankle: plant.ankle,
                         rotation: plant.rotation,
-                        flat: (first..=last).contains(&i),
+                        flat,
+                        orientation,
                     });
                 }
             }
@@ -2522,13 +2608,23 @@ impl RetargetSession {
         }
 
         let mut track = vec![[0.0_f64; CONTACT_CHANNELS]; times.len()];
-        for iteration in 0..9 {
+        let orientation_iterations = if rigid { 18 } else { 9 };
+        let iterations = orientation_iterations + if rigid { 3 } else { 0 };
+        let grip_lags = if rigid { 2 } else { 1 };
+        for iteration in 0..iterations {
+            let settle = iteration >= orientation_iterations;
             let mut solve = ContactSystem::new(times.len() * CONTACT_CHANNELS);
             let mut knee_curves = vec![[None; 2]; times.len()];
             for (i, (poses, channels)) in frames.iter().zip(&track).enumerate() {
                 let start = i * CONTACT_CHANNELS;
                 for channel in 0..CONTACT_CHANNELS {
                     let id = start + channel;
+                    if settle && channel >= 2 && (channel - 2) % 6 >= 3 {
+                        // Settle the translations once the supporting edge has
+                        // been chosen. Reopening its orientation on the last
+                        // linearization can switch which edge is active again.
+                        solve.term(&[(id, 1.0)], channels[channel], 1_000_000_000.0);
+                    }
                     let size = if channel < 2 {
                         0.08
                     } else if (channel - 2) % 6 < 2 {
@@ -2538,7 +2634,11 @@ impl RetargetSession {
                     };
                     solve.term(&[(id, 1.0)], 0.0, size);
                     if i > 0 && i + 1 < times.len() {
-                        let curvature = if channel < 2 { 3_500_000.0 } else { 1_300.0 };
+                        let curvature = match (channel < 2, rigid) {
+                            (true, true) => 12_000_000.0,
+                            (true, false) => 3_500_000.0,
+                            (false, _) => 1_300.0,
+                        };
                         solve.term(
                             &[
                                 (id - CONTACT_CHANNELS, 1.0),
@@ -2581,7 +2681,8 @@ impl RetargetSession {
                     let correction = std::array::from_fn(|axis| channels[channel + 3 + axis]);
                     let rotation = apply_rotation_vector(pose.rotation, correction);
                     let (_, point, sole) = pose.lowest(&leg.sole, rotation);
-                    let jacobian = |axis| contact_jacobian(x, axis, sole);
+                    let turn = if rigid { correction } else { [0.0; 3] };
+                    let jacobian = |axis| contact_jacobian(x, axis, sole, turn);
                     let rotation_shift = |axis| {
                         let coeffs = jacobian(axis);
                         coeffs[1..]
@@ -2592,15 +2693,42 @@ impl RetargetSession {
                     };
                     let floor = self.tgt_floor_z - pose.ankle[2] - sole[2];
                     if let Some(contact) = pose.contact {
-                        let anchor = v_add(contact.ankle, q_rot(contact.rotation, point));
+                        // Use the reference edge for the horizontal anchor.
+                        // The lowest corner can alternate across the width of
+                        // a nearly level edge during the height solve.
+                        let pivot = contact.orientation.map_or(point, |boot| boot.pivot);
+                        let posed_pivot = if contact.orientation.is_some() {
+                            q_rot(rotation, pivot)
+                        } else {
+                            sole
+                        };
+                        let anchor = v_add(contact.ankle, q_rot(contact.rotation, pivot));
                         for axis in 0..2 {
+                            let coefficients = contact_jacobian(x, axis, posed_pivot, turn);
+                            let delta = coefficients[1..]
+                                .iter()
+                                .zip(correction)
+                                .map(|(&(_, dx), a)| dx * a)
+                                .sum::<f64>();
                             solve.term(
-                                &jacobian(axis),
-                                anchor[axis] - pose.ankle[axis] - sole[axis] + rotation_shift(axis),
-                                if contact.flat { 160_000.0 } else { 14_400.0 },
+                                &coefficients,
+                                anchor[axis] - pose.ankle[axis] - posed_pivot[axis] + delta,
+                                if contact.flat {
+                                    160_000.0
+                                } else if let Some(boot) = contact.orientation {
+                                    if boot.pitch_weight > 8_000.0 {
+                                        220_000.0
+                                    } else {
+                                        65_000.0
+                                    }
+                                } else {
+                                    14_400.0
+                                },
                             );
                         }
-                        let (height, weight) = if contact.flat {
+                        let (height, weight) = if contact.orientation.is_some() {
+                            (0.00085, 8_000_000.0)
+                        } else if contact.flat {
                             // Allow for small skin and reach differences on moving
                             // legs. A sole held for the whole clip sits flush.
                             let full_clip_hold = leg.plants.first().is_some_and(|plant| {
@@ -2611,7 +2739,51 @@ impl RetargetSession {
                             (0.0, 576_000.0)
                         };
                         solve.term(&jacobian(2), floor + rotation_shift(2) + height, weight);
-                        if contact.flat {
+                        if let Some(boot) = contact.orientation {
+                            // Include the other edges near the floor. When the
+                            // lowest corner changes, a tangent to that corner alone
+                            // can trade penetration on one side for lift on the other.
+                            let mut edges = [[0.0, 0.0, f64::INFINITY]; 4];
+                            for vertex in &leg.sole {
+                                let point = q_rot(rotation, pose.sole_point(vertex));
+                                let side = usize::from(v_dot(point, boot.axes[1]) >= 0.0);
+                                let toe = usize::from(v_dot(point, boot.axes[0]) >= 0.0);
+                                let slot = &mut edges[2 * toe + side];
+                                if point[2] < slot[2] {
+                                    *slot = point;
+                                }
+                            }
+                            for point in edges {
+                                let height = point[2] + pose.ankle[2] + shift[2] - self.tgt_floor_z;
+                                if height < 0.0002 && point != sole {
+                                    let coefficients = contact_jacobian(x, 2, point, turn);
+                                    let rotation_shift = coefficients[1..]
+                                        .iter()
+                                        .zip(correction)
+                                        .map(|(&(_, dx), a)| dx * a)
+                                        .sum::<f64>();
+                                    let current = shift[2] + rotation_shift;
+                                    solve.term(&coefficients, current - height + 0.0002, 4_000_000.0);
+                                }
+                            }
+                            let desired = v_scale(
+                                rotation_vector(q_mul(boot.rotation, q_inv(pose.rotation))),
+                                CONTACT_PITCH_SCALE,
+                            );
+                            // Roll follows the floor across the sole. Give pitch
+                            // more freedom so the knee can share the correction.
+                            let turn_term = |axis: V3| {
+                                std::array::from_fn::<_, 3, _>(|i| (x + 3 + i, axis[i]))
+                            };
+                            let weights = if contact.flat {
+                                [128_000.0, 40_000.0, 65_000.0]
+                            } else {
+                                [128_000.0, boot.pitch_weight, 900.0]
+                            };
+                            for (axis, weight) in boot.axes.into_iter().zip(weights) {
+                                solve.term(&turn_term(axis), v_dot(desired, axis), weight);
+                            }
+                        } else if contact.flat {
                             let desired = v_scale(
                                 rotation_vector(q_mul(contact.rotation, q_inv(pose.rotation))),
                                 CONTACT_PITCH_SCALE,
@@ -2626,11 +2798,17 @@ impl RetargetSession {
                         if proximity < 0.001 {
                             solve.term(&jacobian(2), minimum + rotation_shift(2), 457_600.0);
                         }
+                        if rigid && shift[2] < floor {
+                            solve.term(&jacobian(2), floor + rotation_shift(2), 4_000_000.0);
+                        }
                     }
-                    if iteration > 0 && i > 0 && shift[2] - floor < 0.006 {
-                        let previous = &frames[i - 1][li];
-                        let old_x = x - CONTACT_CHANNELS;
-                        let old = &track[i - 1];
+                    for lag in 1..=grip_lags {
+                        if iteration == 0 || i < lag || shift[2] - floor >= 0.006 {
+                            continue;
+                        }
+                        let previous = &frames[i - lag][li];
+                        let old_x = x - lag * CONTACT_CHANNELS;
+                        let old = &track[i - lag];
                         let old_shift = std::array::from_fn(|axis| old[channel + axis]);
                         let old_correction = std::array::from_fn(|axis| old[channel + 3 + axis]);
                         let old_rotation = apply_rotation_vector(previous.rotation, old_correction);
@@ -2644,11 +2822,20 @@ impl RetargetSession {
                         // the same vertex stays loaded it must have zero ground speed.
                         let near_floor = smooth_unit((0.006 - height.max(old_height)) / 0.004);
                         let supported = smooth_unit((0.014 + height.min(old_height)) / 0.009);
-                        let grip = near_floor * supported;
+                        let same_patch = pose
+                            .contact
+                            .zip(previous.contact)
+                            .is_some_and(|(a, b)| a.orientation.is_some() && a.ankle == b.ankle);
+                        let grip = if same_patch && lag == 1 {
+                            0.6 + 0.4 * near_floor
+                        } else {
+                            near_floor * supported
+                        };
                         if grip > 0.0 {
                             for axis in 0..2 {
-                                let a = contact_jacobian(x, axis, same);
-                                let b = contact_jacobian(old_x, axis, old_point)
+                                let a = contact_jacobian(x, axis, same, turn);
+                                let old_turn = if rigid { old_correction } else { [0.0; 3] };
+                                let b = contact_jacobian(old_x, axis, old_point, old_turn)
                                     .map(|(index, value)| (index, -value));
                                 let terms = std::array::from_fn::<_, 8, _>(|j| {
                                     if j < 4 { a[j] } else { b[j - 4] }
@@ -2664,7 +2851,16 @@ impl RetargetSession {
                                 solve.term(
                                     &terms,
                                     current + old_place[axis] - place[axis],
-                                    76_800.0 * grip,
+                                    if rigid {
+                                        let strength = if lag == 1 && same_patch {
+                                            360_000.0
+                                        } else {
+                                            280_000.0
+                                        };
+                                        strength * grip
+                                    } else {
+                                        76_800.0 * grip
+                                    },
                                 );
                             }
                         }
@@ -2710,7 +2906,12 @@ impl RetargetSession {
                     let stiffness = (320.0 + 16.0 / (0.008 + bend)) * 2.0;
                     solve.term(&radial, value + radius - distance, stiffness);
                     if distance > pose.max_reach {
-                        solve.term(&radial, value + pose.max_reach - distance, 24_500.0);
+                        let weight = if pose.contact.is_some_and(|c| c.orientation.is_some()) {
+                            196_000.0
+                        } else {
+                            24_500.0
+                        };
+                        solve.term(&radial, value + pose.max_reach - distance, weight);
                     }
                     let [upper, lower] = pose.lengths;
                     let knee_angle = |length: f64| {
@@ -2729,10 +2930,14 @@ impl RetargetSession {
                     let slope = -at / (upper * lower * angle.sin().max(floor_angle.sin()));
                     let corrected_angle = angle + slope * (distance - at);
                     let scale = 0.10;
-                    knee_curves[i][li] = Some(KneeCurveSample {
+                    let curve = KneeCurveSample {
                         slope: radial.map(|(id, coefficient)| (id, coefficient * slope * scale)),
                         constant: (corrected_angle - knee_angle(radius) - slope * value) * scale,
-                    });
+                    };
+                    if rigid {
+                        solve.term(&curve.slope, -curve.constant, 5_000.0);
+                    }
+                    knee_curves[i][li] = Some(curve);
                 }
             }
             for samples in knee_curves.windows(3) {
@@ -2749,7 +2954,13 @@ impl RetargetSession {
                         solve.term(
                             &terms,
                             -a.constant + 2.0 * b.constant - c.constant,
-                            if iteration < 2 { 10.0 } else { 55_000.0 },
+                            if iteration < 2 {
+                                10.0
+                            } else if rigid {
+                                600_000.0
+                            } else {
+                                55_000.0
+                            },
                         );
                     }
                 }
@@ -2758,7 +2969,11 @@ impl RetargetSession {
             for (row, values) in track.iter_mut().zip(values.chunks_exact(CONTACT_CHANNELS)) {
                 // Contact corners and the active floor penalty can change between
                 // linearizations. Damping keeps competing edges from alternating.
-                let step = if iteration == 0 { 1.0 } else { 0.55 };
+                let step = if iteration == 0 || settle {
+                    1.0
+                } else {
+                    0.55
+                };
                 for (value, &next) in row.iter_mut().zip(values) {
                     *value += step * (next - *value);
                 }
@@ -3340,6 +3555,7 @@ struct SoleContact {
     ankle: V3,
     rotation: Q4,
     flat: bool,
+    orientation: Option<BootOrientation>,
 }
 
 #[derive(Clone, Copy)]
@@ -3353,6 +3569,7 @@ struct ContactPose {
     flat_rotation: Q4,
     toe: Option<(V3, Q4)>,
     source_sole: [f64; 2],
+    source_toe: V3,
     contact: Option<SoleContact>,
     swing_clearance: f64,
 }
@@ -3363,7 +3580,96 @@ struct KneeCurveSample {
     constant: f64,
 }
 
+#[derive(Clone, Copy)]
+struct BootOrientation {
+    rotation: Q4,
+    axes: [V3; 3],
+    pivot: V3,
+    pitch_weight: f64,
+}
+
+enum BootPhase {
+    Heel { load: f64 },
+    Flat,
+    Toe { rise: f64 },
+}
+
 impl ContactPose {
+    fn boot_orientation(
+        &self,
+        sole: &[SolePoint],
+        rest: Q4,
+        flat: Q4,
+        forward: V3,
+        side_roll: f64,
+        phase: BootPhase,
+    ) -> BootOrientation {
+        let up = [0.0, 0.0, 1.0];
+        let rest_side = v_cross(forward, up);
+        let local_forward = q_rot(q_inv(rest), forward);
+        let recorded = q_rot(self.rotation, local_forward);
+        let recorded_side = q_rot(q_mul(self.rotation, q_inv(rest)), rest_side);
+        let level_side = v_norm(v_cross(recorded, up)).unwrap_or(recorded_side);
+        let roll = v_dot(v_cross(level_side, recorded_side), recorded)
+            .atan2(v_dot(level_side, recorded_side))
+            * side_roll;
+        let side = v_norm(v_cross(q_rot(flat, local_forward), up)).unwrap_or(level_side);
+        let pitched = |pitch: f64| {
+            let turn = q_mul(axis_turn(side, pitch), flat);
+            q_mul(axis_turn(q_rot(turn, local_forward), roll), turn)
+        };
+        let recorded_pitch = boot_pitch(recorded).to_radians();
+        let mut pitch_weight = 8_000.0;
+        let wanted = match phase {
+            BootPhase::Heel { load } => {
+                // Keep the forefoot clear on a recorded heel strike, even
+                // when the knee compromise would make a flat touchdown.
+                pitch_weight += 32_000.0 * load;
+                recorded_pitch.max(5.0_f64.to_radians() * load)
+            }
+            BootPhase::Flat => 0.0,
+            BootPhase::Toe { rise } => {
+                // In the flat pose the sole sits at floor height. Find the
+                // toe-down angle that keeps its lowest point there at this rise.
+                // The solve can trade against this reference to preserve the knee.
+                let (_, _, flat_sole) = self.lowest(sole, pitched(0.0));
+                let (mut low, mut high) = (0.0, 50.0_f64.to_radians());
+                for _ in 0..12 {
+                    let angle = (low + high) * 0.5;
+                    let (_, _, tilted_sole) = self.lowest(sole, pitched(-angle));
+                    if flat_sole[2] - tilted_sole[2] < rise {
+                        low = angle;
+                    } else {
+                        high = angle;
+                    }
+                }
+                recorded_pitch.min(-low)
+            }
+        };
+        let rotation = pitched(wanted);
+        let forward = q_rot(rotation, local_forward);
+        let pivot_rotation = match phase {
+            BootPhase::Heel { load } if load > 0.0 => pitched(18.0_f64.to_radians()),
+            _ => rotation,
+        };
+        let (_, _, lowest) = self.lowest(sole, pivot_rotation);
+        let mut centre = [0.0; 3];
+        let mut weight = 0.0;
+        for vertex in sole {
+            let point = self.sole_point(vertex);
+            let height = q_rot(pivot_rotation, point)[2] - lowest[2];
+            let share = smooth_unit(1.0 - height / 0.002);
+            centre = v_add(centre, v_scale(point, share));
+            weight += share;
+        }
+        BootOrientation {
+            rotation,
+            axes: [forward, side, v_cross(side, forward)],
+            pivot: v_scale(centre, 1.0 / weight),
+            pitch_weight,
+        }
+    }
+
     fn sole_point(&self, point: &SolePoint) -> V3 {
         self.toe.map_or(point.ankle, |(offset, local)| {
             let toe = v_add(offset, q_rot(local, point.toe));
@@ -3385,10 +3691,21 @@ impl ContactPose {
     }
 }
 
-fn contact_jacobian(base: usize, axis: usize, point: V3) -> [(usize, f64); 4] {
+fn contact_jacobian(base: usize, axis: usize, point: V3, turn: V3) -> [(usize, f64); 4] {
     let mut direction = [0.0; 3];
     direction[axis] = 1.0;
-    let derivative = v_scale(v_cross(point, direction), CONTACT_PITCH_SCALE.recip());
+    let mut derivative = v_scale(v_cross(point, direction), CONTACT_PITCH_SCALE.recip());
+    let omega = v_scale(turn, CONTACT_PITCH_SCALE.recip());
+    let angle = v_len(omega);
+    if angle > 1e-5 {
+        // Transpose of the SO(3) left Jacobian maps the world-space
+        // derivative to the rotation vector used by the solve.
+        let cross = v_cross(omega, derivative);
+        derivative = v_add(
+            v_sub(derivative, v_scale(cross, (1.0 - angle.cos()) / angle.powi(2))),
+            v_scale(v_cross(omega, cross), (angle - angle.sin()) / angle.powi(3)),
+        );
+    }
     [
         (base + axis, 1.0),
         (base + 3, derivative[0]),
@@ -3863,6 +4180,9 @@ fn analyze_foot_plants(
         planted[i] = pos[i][2] <= z_thresh && speed <= v_thresh;
     }
 
+    let rigid = ik.toe_bend_max_degrees.limits() == [0.0; 2];
+    let bridge_seconds = if rigid { 0.23 } else { PLANT_ROLL_BLEND_SECONDS };
+    let bridge_radius = if rigid { 0.048 } else { 0.020 };
     let mut intervals: Vec<PlantInterval> = Vec::new();
     let within_patch = |a: V3, b: V3, radius: f64| {
         (a[0] - b[0]).hypot(a[1] - b[1]) <= radius
@@ -3885,8 +4205,8 @@ fn analyze_foot_plants(
         if bridge_support
             && let Some(previous) = last_end
             && let Some(last) = intervals.last_mut()
-            && times[start_i] - times[previous] <= PLANT_ROLL_BLEND_SECONDS
-            && pos[previous..=start_i].iter().all(|&p| within_patch(p, pos[previous], 0.020))
+            && times[start_i] - times[previous] <= bridge_seconds
+            && pos[previous..=start_i].iter().all(|&p| within_patch(p, pos[previous], bridge_radius))
         {
             last.end = times[end_i];
         } else {
