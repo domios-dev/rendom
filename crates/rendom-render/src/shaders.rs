@@ -213,7 +213,12 @@ impl Shaders {
 
     /// Compiles a shader source (compute, vertex, or fragment) to SPIR-V and records its files.
     pub fn compile(&mut self, source: &ShaderSource) -> Result<Shader, Error> {
-        let shader = self.compiler.compile(source).map_err(of_card)?;
+        let ready = self.ready.iter().position(|ready| ready.0 == *source);
+        let shader = match ready {
+            Some(i) => self.ready.swap_remove(i).1,
+            None => self.compiler.compile(source),
+        }
+        .map_err(of_card)?;
         for path in &shader.files {
             let bytes = read_file(path).ok_or_else(|| {
                 let message = format!("{} cannot be read", path.display());
@@ -329,10 +334,20 @@ impl Shaders {
             return;
         }
         let next = AtomicUsize::new(0);
+        let progress = Mutex::new(CompileProgress::new(
+            asked.len(),
+            PROGRESS_INTERVAL,
+            Instant::now(),
+        ));
         let one = || {
             let mut own = Vec::new();
             while let Some(source) = asked.get(next.fetch_add(1, Ordering::Relaxed)) {
-                own.push(((*source).clone(), self.compiler.compile(source)));
+                let compiled = self.compiler.compile(source);
+                let from_cache = matches!(&compiled, Ok(shader) if shader.from_cache);
+                if let Ok(mut guard) = progress.lock() {
+                    guard.record(from_cache, Instant::now(), std::io::stderr().lock());
+                }
+                own.push(((*source).clone(), compiled));
             }
             own
         };
@@ -342,6 +357,9 @@ impl Shaders {
             let all: Vec<_> = (0..threads).map(|_| scope.spawn(one)).collect();
             all.into_iter().flat_map(|own| own.join().expect("a compiler does not panic")).collect()
         });
+        if let Ok(mut guard) = progress.lock() {
+            guard.finish(std::io::stderr().lock());
+        }
         self.ready.extend(ready);
     }
 
@@ -421,6 +439,55 @@ impl Shaders {
     }
 }
 
+/// Minimum time between progress lines on stderr during a cold shader compile.
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Throttled progress reporter for cold shader compilations. Emits nothing when every shader
+/// hits the cache (`from_cache == true`) or when a cold batch finishes inside one interval.
+struct CompileProgress {
+    total: usize,
+    done: usize,
+    cold: usize,
+    last_printed: Instant,
+    last_printed_done: usize,
+    printed_any: bool,
+    interval: Duration,
+}
+
+impl CompileProgress {
+    fn new(total: usize, interval: Duration, now: Instant) -> Self {
+        Self {
+            total,
+            done: 0,
+            cold: 0,
+            last_printed: now,
+            last_printed_done: 0,
+            printed_any: false,
+            interval,
+        }
+    }
+
+    fn record(&mut self, from_cache: bool, now: Instant, mut out: impl std::io::Write) {
+        self.done += 1;
+        if !from_cache {
+            self.cold += 1;
+        }
+        if self.cold > 0 && now.duration_since(self.last_printed) >= self.interval {
+            let _ = writeln!(out, "compiling shaders {}/{}", self.done, self.total);
+            self.last_printed = now;
+            self.last_printed_done = self.done;
+            self.printed_any = true;
+        }
+    }
+
+    fn finish(&mut self, mut out: impl std::io::Write) {
+        if self.printed_any && self.last_printed_done < self.done {
+            let _ = writeln!(out, "compiling shaders {}/{}", self.done, self.total);
+            self.last_printed_done = self.done;
+        }
+    }
+}
+
 /// The same files with their content of now, without compiling: which files a film takes follows from its scene and
 /// from these files. One that is gone is left out. `folder` holds the scene file.
 pub fn files_now(folder: &Path, names: impl IntoIterator<Item = String>) -> Vec<(String, Digest)> {
@@ -433,4 +500,51 @@ pub fn files_now(folder: &Path, names: impl IntoIterator<Item = String>) -> Vec<
         Some((name, Digest::of(&bytes)))
     };
     names.into_iter().filter_map(now).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compile_progress_is_silent_when_warm() {
+        let start = Instant::now();
+        let mut p = CompileProgress::new(97, Duration::from_secs(3), start);
+        let mut buf = Vec::new();
+        for i in 1..=97 {
+            p.record(true, start + Duration::from_secs(i), &mut buf);
+        }
+        p.finish(&mut buf);
+        assert!(buf.is_empty(), "warm cache must print nothing, got {}", String::from_utf8_lossy(&buf));
+    }
+
+    #[test]
+    fn compile_progress_throttles_cold_updates_and_finishes() {
+        let start = Instant::now();
+        let mut p = CompileProgress::new(97, Duration::from_secs(3), start);
+        let mut buf = Vec::new();
+        // Simulate 1 shader every 200 ms -> 97 shaders over 19.4 s (~6 throttled lines + final).
+        for i in 1..=97 {
+            p.record(false, start + Duration::from_millis(i * 200), &mut buf);
+        }
+        p.finish(&mut buf);
+        let text = String::from_utf8(buf).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(!lines.is_empty(), "cold multi-second compile should report progress");
+        assert!(lines.len() <= 8, "progress must be throttled, got {lines:?}");
+        assert!(lines[0].starts_with("compiling shaders ") && lines[0].ends_with("/97"), "{lines:?}");
+        assert_eq!(*lines.last().unwrap(), "compiling shaders 97/97");
+    }
+
+    #[test]
+    fn compile_progress_stays_silent_for_quick_cold_batch() {
+        let start = Instant::now();
+        let mut p = CompileProgress::new(4, Duration::from_secs(3), start);
+        let mut buf = Vec::new();
+        for i in 1..=4 {
+            p.record(false, start + Duration::from_millis(i * 200), &mut buf);
+        }
+        p.finish(&mut buf);
+        assert!(buf.is_empty(), "sub-interval compile should stay quiet");
+    }
 }

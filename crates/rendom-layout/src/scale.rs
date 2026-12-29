@@ -5,6 +5,7 @@
 //! first mistake.
 
 use crate::solve::SolvedLayout;
+use crate::surface::{SurfaceSampler, SurfaceTarget};
 use rendom_core::math::{Vec3, rotate, rotate_back, sub};
 use rendom_core::{Camera, Column, Error, Failure, Name, Strikes};
 use rendom_scene::{Build, Object, Scene, WorldBox, state_at};
@@ -244,20 +245,40 @@ pub const MAX_BLOCK_FRAME_PCT: f64 = 1.5;
 ///
 /// Always collects every failure and every warning in a single pass.
 pub fn check_layout(layout: &SolvedLayout, strikes: &Strikes) -> CheckReport {
+    check_layout_with_surfaces(layout, strikes, None)
+}
+
+/// Same as [`check_layout`], querying `surfaces` for the real elevation of mesh/copies supports.
+pub fn check_layout_with_surfaces(
+    layout: &SolvedLayout,
+    strikes: &Strikes,
+    surfaces: Option<&dyn SurfaceSampler>,
+) -> CheckReport {
     check_internal(
         &layout.scene,
         strikes,
         &layout.inherited_scales,
         &layout.stands_on,
+        &layout.sink,
         &layout.into,
         &layout.hangs,
         &layout.group_members,
         &layout.authored_missing_size,
+        surfaces,
     )
 }
 
 /// Runs all seven checks of `docs/SCALE.md` section 4 on a plain [`Scene`].
 pub fn check_scene(scene: &Scene, strikes: &Strikes) -> CheckReport {
+    check_scene_with_surfaces(scene, strikes, None)
+}
+
+/// Same as [`check_scene`], querying `surfaces` for the real elevation of mesh/copies supports.
+pub fn check_scene_with_surfaces(
+    scene: &Scene,
+    strikes: &Strikes,
+    surfaces: Option<&dyn SurfaceSampler>,
+) -> CheckReport {
     let group_members = expand_scene_groups(scene);
     let mut inherited_scales: BTreeMap<Name, Vec<(Name, f32)>> = BTreeMap::new();
     for o in &scene.objects {
@@ -280,8 +301,10 @@ pub fn check_scene(scene: &Scene, strikes: &Strikes) -> CheckReport {
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
+        &BTreeMap::new(),
         &group_members,
         &BTreeSet::new(),
+        surfaces,
     )
 }
 
@@ -322,10 +345,12 @@ fn check_internal(
     strikes: &Strikes,
     inherited_scales: &BTreeMap<Name, Vec<(Name, f32)>>,
     stands_on: &BTreeMap<Name, Name>,
+    sink: &BTreeMap<Name, f64>,
     into: &BTreeMap<Name, Vec<Name>>,
     hangs: &BTreeMap<Name, String>,
     group_members: &BTreeMap<Name, Vec<Name>>,
     authored_missing_size: &BTreeSet<Name>,
+    surfaces: Option<&dyn SurfaceSampler>,
 ) -> CheckReport {
     let mut errors: Vec<Error> = Vec::new();
     let mut warnings: Vec<Error> = Vec::new();
@@ -536,7 +561,30 @@ fn check_internal(
             }
             let share = footprint_overlap_share(wb, &cwb);
             if share > 1e-6 {
-                let gap = lo[2] - chi[2];
+                let support_top = if let Some(sampler) = surfaces {
+                    let target = SurfaceTarget::from_object(cand);
+                    if sampler.is_surface(&target) {
+                        match sampler.height_at(
+                            &target,
+                            f64::from(wb.middle[0]),
+                            f64::from(wb.middle[1]),
+                        ) {
+                            Some(z) => z,
+                            None => continue,
+                        }
+                    } else {
+                        chi[2]
+                    }
+                } else {
+                    chi[2]
+                };
+                let obj_sink = if stands_on_candidate(&o.name, &cand.name, stands_on, group_members)
+                {
+                    sink.get(&o.name).copied().unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                let gap = lo[2] - (support_top - obj_sink);
                 let score = gap.abs();
                 let better = best.is_none_or(|(bs, _, _, bsh)| {
                     score < bs - 1e-9 || ((score - bs).abs() <= 1e-9 && share > bsh)
@@ -567,12 +615,12 @@ fn check_internal(
                 };
                 let next = if gap.abs() > CONTACT_TOLERANCE_M + 1e-6 {
                     format!(
-                        "rendom scene set {}.lift 0 --dry-run (or correct on/place, or add \"hangs\": \"why\")",
+                        "rendom scene set {}.lift 0 --dry-run (or correct on/place, or add hangs=<reason>)",
                         o.name
                     )
                 } else {
                     format!(
-                        "move {} further onto \"{sup}\", or add \"hangs\": \"why\"",
+                        "move {} further onto \"{sup}\", or add hangs=<reason>",
                         o.name
                     )
                 };
@@ -584,7 +632,7 @@ fn check_internal(
                     "place.floating",
                     format!("{}: nothing below its foot", o.name),
                     format!(
-                        "place {} \"on\" a surface, or add \"hangs\": \"why\"",
+                        "place {} on=<surface>, or add hangs=<reason>",
                         o.name
                     ),
                 ));
@@ -615,8 +663,33 @@ fn check_internal(
             {
                 continue;
             }
+            if let Some(sampler) = surfaces {
+                let a_surf = sampler.is_surface(&SurfaceTarget::from_object(a));
+                let b_surf = sampler.is_surface(&SurfaceTarget::from_object(b));
+                let a_on_b = stands_on_candidate(&a.name, &b.name, stands_on, group_members);
+                let b_on_a = stands_on_candidate(&b.name, &a.name, stands_on, group_members);
+                if b_surf && (!a_surf || a_on_b) {
+                    let s = if a_on_b { sink.get(&a.name).copied().unwrap_or(0.0) } else { 0.0 };
+                    if clears_sculpted_surface(wb_a, *lo_a, b, sampler, s) {
+                        continue;
+                    }
+                }
+                if a_surf && (!b_surf || b_on_a) {
+                    let s = if b_on_a { sink.get(&b.name).copied().unwrap_or(0.0) } else { 0.0 };
+                    if clears_sculpted_surface(wb_b, *lo_b, a, sampler, s) {
+                        continue;
+                    }
+                }
+            }
             let depth = box_overlap_depth(wb_a, wb_b);
-            if depth > OVERLAP_TOLERANCE_M + 1e-6 {
+            let allowed_sink = if stands_on_candidate(&a.name, &b.name, stands_on, group_members) {
+                sink.get(&a.name).copied().unwrap_or(0.0)
+            } else if stands_on_candidate(&b.name, &a.name, stands_on, group_members) {
+                sink.get(&b.name).copied().unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            if depth > allowed_sink + OVERLAP_TOLERANCE_M + 1e-6 {
                 errors.push(Error::new(
                     Failure::Refused,
                     "place.overlap",
@@ -836,6 +909,53 @@ fn is_allowed_into(
                 .get(entry)
                 .is_some_and(|members| members.contains(b))
     })
+}
+
+fn stands_on_candidate(
+    obj: &Name,
+    cand: &Name,
+    stands_on: &BTreeMap<Name, Name>,
+    group_members: &BTreeMap<Name, Vec<Name>>,
+) -> bool {
+    let Some(on_target) = stands_on.get(obj) else {
+        return false;
+    };
+    on_target == cand
+        || group_members
+            .get(on_target)
+            .is_some_and(|members| members.contains(cand))
+}
+
+/// True when `obj` clears the actual sculpted surface of `sup` at `obj`'s centre (or foot corners
+/// if the centre lies outside `sup`'s horizontal mesh footprint), accounting for intentional `sink`.
+fn clears_sculpted_surface(
+    wb_obj: &WorldBox,
+    lo_obj: [f64; 3],
+    sup: &Object,
+    sampler: &dyn SurfaceSampler,
+    allowed_sink: f64,
+) -> bool {
+    let target = SurfaceTarget::from_object(sup);
+    let tol = allowed_sink + OVERLAP_TOLERANCE_M + 1e-6;
+    if let Some(sz) = sampler.height_at(
+        &target,
+        f64::from(wb_obj.middle[0]),
+        f64::from(wb_obj.middle[1]),
+    ) {
+        return sz - lo_obj[2] <= tol;
+    }
+    let mut any_hit = false;
+    for corner in wb_obj.corners() {
+        if let Some(sz) = sampler.height_at(&target, f64::from(corner[0]), f64::from(corner[1])) {
+            any_hit = true;
+            if sz - lo_obj[2] > tol {
+                return false;
+            }
+        }
+    }
+    // Outside the mesh footprint (no triangles hit at all) or every hit clears the foot.
+    let _ = any_hit;
+    true
 }
 
 /// Builds a resting [`WorldBox`] for a plain [`Object`].

@@ -11,7 +11,8 @@ use crate::{Entry, entries, name_of, refused, unknown};
 use rendom_core::Table;
 use rendom_core::{Error, Name, Strikes};
 use rendom_layout::{
-    CheckReport, LayoutObject, LayoutScene, SolvedLayout, check_layout, check_scene,
+    CheckReport, LayoutObject, LayoutScene, SolvedLayout, SurfaceSampler,
+    check_layout_with_surfaces, check_scene,
 };
 use rendom_scene::Build;
 use serde_json::{Value, json};
@@ -309,7 +310,18 @@ impl Unfolded {
 
     /// Solves all places, sizes and cameras.
     pub fn solve(&self, strikes: &Strikes) -> Result<SolvedLayout, Error> {
-        rendom_layout::solve(&self.layout()?, strikes).map_err(|error| self.placed(error))
+        self.solve_with_surfaces(strikes, None)
+    }
+
+    /// Same as [`Self::solve`], querying `surfaces` for the real elevation under `(x, y)` whenever
+    /// an object stands `on` a sculpted mesh or copies support.
+    pub fn solve_with_surfaces(
+        &self,
+        strikes: &Strikes,
+        surfaces: Option<&dyn SurfaceSampler>,
+    ) -> Result<SolvedLayout, Error> {
+        rendom_layout::solve_with_surfaces(&self.layout()?, strikes, surfaces)
+            .map_err(|error| self.placed(error))
     }
 
     /// Solves all places, sizes and cameras using `extra_tables` in memory for named objects.
@@ -318,14 +330,38 @@ impl Unfolded {
         strikes: &Strikes,
         extra_tables: BTreeMap<String, Table>,
     ) -> Result<SolvedLayout, Error> {
-        rendom_layout::solve(&self.layout_with_tables(extra_tables)?, strikes)
-            .map_err(|error| self.placed(error))
+        self.solve_with_tables_and_surfaces(strikes, extra_tables, None)
+    }
+
+    /// Same as [`Self::solve_with_tables`], querying `surfaces` for sculpted supports.
+    pub fn solve_with_tables_and_surfaces(
+        &self,
+        strikes: &Strikes,
+        extra_tables: BTreeMap<String, Table>,
+        surfaces: Option<&dyn SurfaceSampler>,
+    ) -> Result<SolvedLayout, Error> {
+        rendom_layout::solve_with_surfaces(
+            &self.layout_with_tables(extra_tables)?,
+            strikes,
+            surfaces,
+        )
+        .map_err(|error| self.placed(error))
     }
 
     /// The check of the layout, and in the same way the class and size of each use as a whole,
     /// which is a group by now and so has neither.
     pub fn check(&self, solved: &SolvedLayout, strikes: &Strikes) -> CheckReport {
-        let mut report = check_layout(solved, strikes);
+        self.check_with_surfaces(solved, strikes, None)
+    }
+
+    /// Same as [`Self::check`], querying `surfaces` for the real elevation of sculpted supports.
+    pub fn check_with_surfaces(
+        &self,
+        solved: &SolvedLayout,
+        strikes: &Strikes,
+        surfaces: Option<&dyn SurfaceSampler>,
+    ) -> CheckReport {
+        let mut report = check_layout_with_surfaces(solved, strikes, surfaces);
         let mut scene = solved.scene.clone();
         scene.objects.clear();
         scene.groups.clear();
