@@ -58,7 +58,10 @@ float ink_paper_grain(float2 pixel)
 // Steady screen size via log2 octave blending, 100% world-locked in camera motion.
 float ink_world_brush(float3 home, float depth, float px_width, float stretch, bool vertical, uint salt)
 {
-    float size = max(px_width * picture.pixel * depth, 1e-4);
+    // In outdoor scenes (focus > 8 m), lock brush noise scale strictly to world-fixed `picture.focus`
+    // so the rock's ink pattern sticks 100% to world rock coordinates (zero distance/screen contour rings!).
+    float ref_scale = picture.focus > 8.0 ? (0.00092 * picture.focus) : (picture.pixel * depth);
+    float size = max(px_width * ref_scale, 1e-4);
     float bend = sin(home.z * (0.24 / max(size, 0.05)) + (home.x + home.y) * (0.14 / max(size, 0.05))) * 0.22 * size;
     float3 p = vertical
         ? float3(home.x + bend, home.y - bend * 0.7, home.z / stretch)
@@ -493,32 +496,43 @@ float3 shade_part(int2 p, Part part, float3 way, float3 paper_col, out float sur
         {
             float form_val = lit_world - near_anchor * 0.12;
 
-            // Step 1: Hard torn / dry-brush border between deep shadow side and lit side.
-            // Cleanly separates shadowed left/underside & near silhouettes (black) from lit right/sky planes (dark grey).
-            float is_lit_mid = step(0.245, form_val + edge_disp);
+            // Step 1: Crisp torn / dry-brush border between deep shadow side and lit side (~1.5-2 px edge, never airbrushed).
+            float rock_soft = outdoor_air * 0.004;
+            float is_lit_mid = rock_soft > 0.001
+                ? smoothstep(0.245 - rock_soft, 0.245 + rock_soft, form_val + edge_disp)
+                : step(0.245, form_val + edge_disp);
             col = lerp(col_shadow, col_mid, is_lit_mid);
 
             // Step 2: Crisp 3rd value on sunlit / sky-catching ridges, crown ledges, and upper rock shoulders
             // so the 3D volume turns clearly in space!
             float catch_val = saturate(sun_key * 0.42 + rake_key * 0.36 + saturate(n_macro.z) * 0.44) - near_anchor * 0.18;
-            float is_catch  = is_lit_mid * step(0.47, catch_val + torn_wave * 0.016) * outdoor_air;
+            float catch_soft = outdoor_air * 0.003;
+            float is_catch  = is_lit_mid
+                * (catch_soft > 0.001
+                    ? smoothstep(0.47 - catch_soft, 0.47 + catch_soft, catch_val + torn_wave * 0.016)
+                    : step(0.47, catch_val + torn_wave * 0.016))
+                * outdoor_air;
             col = lerp(col, col_light, is_catch);
 
             // Sparse geometric cracks as accents running down lit rock planes:
-            // only deep recessed vertical crevices behind the smoothed rock envelope depth (macro-gated -> zero flicker!).
+            // require deep genuine crevices (`recess > 0.085` on outdoor rocks, gated away from near moving mounds)
+            // so shallow quarter-res depth differences never blink on/off under the man's feet.
             float recess = (part.depth - ms.depth) / max(part.depth, 0.05);
-            bool is_crack = (is_lit_mid > 0.5) && (outdoor_air > 0.5)
-                         && (recess > 0.042) && (ms.share < 0.14) && (abs(n_macro.z) < 0.55);
+            bool is_crack = (is_lit_mid > 0.5) && (outdoor_air > 0.5) && (near_anchor < 0.25)
+                         && (recess > 0.085) && (ms.share < 0.14) && (abs(n_macro.z) < 0.55);
             if (is_crack) col = col_shadow;
         }
     }
     else
     {
         // Bright / neutral walls, floors, snow, blossoms, and fresh foliage: crisp stepped washes strictly from broad form.
+        float small_distant = outdoor_air * smoothstep(0.45, 0.75, d_rel);
         float ink_load = lerp(0.58, 0.0, saturate(lit_bright * 1.15));
-        // High-albedo white/pale blossoms (`alb_val > 0.76`) stay luminous paper-white even in backlit shadow.
+        // High-albedo white/pale blossoms (`alb_val > 0.76`) stay luminous paper-white even in backlit shadow;
+        // small distant blossoms (< ~6 px) keep clean white without a shadow step or blinking outline.
         float blossom_lift = smoothstep(0.74, 0.90, alb_val);
-        ink_load *= (1.0 - 0.80 * blossom_lift);
+        ink_load *= (1.0 - lerp(0.80, 0.98, small_distant) * blossom_lift);
+        if (blossom_lift > 0.5 && small_distant > 0.5) surf_flag = 3.0;
         float br = outdoor_air > 0.5 ? edge_disp * 0.55 : 0.0;
         float wash_q = ink_step_crisp(ink_load + br, 4.0, 0.008);
         float alb_gentle = (0.55 - alb_val) * lerp(0.14, 0.48, paint_keep) * (1.0 - far_air);
@@ -532,7 +546,7 @@ float3 shade_part(int2 p, Part part, float3 way, float3 paper_col, out float sur
         float is_leaf = smoothstep(0.24, 0.45, alb_sat) * smoothstep(0.06, 0.18, green_dom);
         if (w_mask > 0.5 && is_leaf > 0.05)
         {
-            float leaf_tone = step(0.40, lit_world + torn_wave * 0.015);
+            float leaf_tone = smoothstep(0.35, 0.45, lit_world + torn_wave * 0.015);
             float3 leaf_shd = lerp(ink_col, wash_col, 0.65);
             float3 leaf_lit = lerp(bright_col, saturate(alb_srgb * 1.05), 0.35);
             col = lerp(col, lerp(leaf_shd, leaf_lit, leaf_tone), is_leaf * 0.90);
@@ -542,11 +556,16 @@ float3 shade_part(int2 p, Part part, float3 way, float3 paper_col, out float sur
     if (is_warm_accent > 0.05)
     {
         // Red stays the only warm colour even behind the paint wave!
-        // Preserve lighter coral tones on bright coral flowers while keeping deep crimson on the cloak.
+        // Preserve lighter coral tones on bright coral flowers while keeping deep crimson on the cloak;
+        // small distant coral blossoms (< ~6 px) hold a steady coral tone without a hard shadow-step jump.
         float3 base_ink = filmValue3(LOOK_INK);
         float coral_lift = smoothstep(0.48, 0.76, alb_val);
         float3 warm_hue = lerp(accent_col, saturate(alb_srgb), coral_lift * 0.55);
-        float accent_tone = step(0.56, saturate(0.28 + 0.72 * lit_world) + torn_wave * 0.015);
+        float small_blossom = outdoor_air * smoothstep(0.45, 0.75, d_rel) * smoothstep(0.20, 0.50, coral_lift);
+        float accent_tone = lerp(
+            step(0.56, saturate(0.28 + 0.72 * lit_world) + torn_wave * 0.015),
+            0.78,
+            small_blossom);
         float3 red_shd = lerp(base_ink, warm_hue, 0.62);
         float3 red_lit = lerp(warm_hue, paper_col, part.emissive ? 0.38 : lerp(0.08, 0.22, coral_lift));
         float3 red_col = lerp(red_shd, red_lit, accent_tone);

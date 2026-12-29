@@ -1006,7 +1006,7 @@ impl<'a> Last<'a> {
                 .define("FAST_STYLE", 1)
                 .with_file("names.slang", names.text);
             batch.push(last_raw);
-            batch.push(prep_copies.define("GATHER_HALF", 1));
+            batch.push(prep_copies.define("GATHER_HALF", 1).define("INK_GATHER", 1));
             batch.push(prep_plain.clone().define("INK_MACRO_SEP", 1).define("AXIS", 0));
             batch.push(prep_plain.define("INK_MACRO_SEP", 1).define("AXIS", 1));
             batch.push(post_base.clone().define("INK_CLEAN", 1));
