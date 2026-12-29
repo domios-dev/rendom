@@ -235,14 +235,11 @@ float3 ink_water(int2 p, Part part, float3 way, float3 paper_col)
     float n_torn  = smooth_noise(float3(part.home.x / max(ew * 0.95, 0.05),
                                         part.home.y / max(ew * 0.95, 0.05),
                                         part.home.z / max(ew * 1.45, 0.05)), 823u).height;
-    // p_front > 0 behind the advancing wave front, < 0 ahead of it.
-    // Any raised wave crest within 14 m of wave_r is inside the green wave (zero white/grey crest at 3.4-3.7 s!).
-    float p_front = wave_r - r + (0.42 + n_broad * 0.30 + n_torn * 0.12) * ew;
-    float wave_lift = smoothstep(0.10, 0.36, h) * (1.0 - smoothstep(wave_r + 6.0, wave_r + 16.0, r));
-    p_front = max(p_front, wave_lift * ew * 0.85);
-
-    // Ahead of the wave front: calm drifting water.
-    if (p_front < -0.05 * ew)
+    // Strict wave front `p_front = wave_radius(t) - r`: green ONLY behind wave_radius, edge running WITH the crest!
+    // Ahead of wave_radius (and before strike), sea stays calm bare paper with slow-moving grey strokes.
+    float front_ew = min(ew, max(wave_r * 0.28, 0.12));
+    float p_front = wave_r - r + (n_broad * 0.22 + n_torn * 0.10) * front_ew;
+    if (p_front < 0.0)
     {
         return saturate(calm_col);
     }
@@ -261,10 +258,11 @@ float3 ink_water(int2 p, Part part, float3 way, float3 paper_col)
     float back_slope   = saturate(dot(n.xy, -dir_r) * 2.6);
     float front_slope  = saturate(dot(n.xy,  dir_r) * 2.6);
     float active_front = exp(-max(p_front, 0.0) / 34.0);
-    // Hero crest height normalized by local wave height scale (matches tall breaking hero crest all the way to the island,
-    // so lower 2/3 stays bold jade, dark bottle-jade frames under the lip, and foam sits strictly on the upper third!).
-    float crest_scale  = lerp(1.85, 3.20, smoothstep(16.0, 58.0, r)) * lerp(1.0, 0.50, smoothstep(80.0, 125.0, r));
-    float h_rel        = saturate(h / max(crest_scale, 0.35));
+    // Hero crest height scale (grows smoothly with distance so the lower 2/3 stays bold jade wave body,
+    // one connected swelling dark bottle-jade line runs under the lip, and foam caps strictly the upper third!).
+    float r_cl         = min(r, 90.0);
+    float crest_scale  = max(1.65 + 0.098 * r_cl - 0.00030 * r_cl * r_cl, 0.50);
+    float h_rel        = saturate(h / crest_scale);
 
     // Wave-aligned flowing coordinates: stretched long across the wave lines, short in depth,
     // gently pulled up into crests and streaming back off them (never marbled soup!).
@@ -292,40 +290,43 @@ float3 ink_water(int2 p, Part part, float3 way, float3 paper_col)
     float near_origin = 1.0 - smoothstep(8.0, 115.0, r);
     float wash_v = f_big * 0.56 + f_small * 0.32 + f_torn * 0.30 + near_origin * 0.08;
     float edge_w = lerp(0.008, 0.028, smoothstep(0.8, 3.0, d_rel));
-    // On a raised wave crest (`h_rel > 0.20`), close bare-paper gaps so the crest's back is SOLID JADE (never white on white!).
-    float on_crest   = smoothstep(0.16, 0.45, h_rel);
+    // On the raised hero crest body (`h > 0.20 m`), close bare-paper gaps so the crest's back is BOLD JADE below the lip!
+    float on_crest   = smoothstep(0.14, 0.42, h_rel);
     float tone1_mask = saturate(max(smoothstep(-0.18 - edge_w, -0.18 + edge_w, wash_v), on_crest));
-    float tone2_mask = smoothstep( 0.16 - edge_w,  0.16 + edge_w, wash_v + on_crest * 0.42);
+    float tone2_mask = smoothstep( 0.16 - edge_w,  0.16 + edge_w, wash_v + on_crest * 0.48);
 
     float dist_str = lerp(1.0, 0.42, smoothstep(14.0, 250.0, r)) * (1.0 - 0.48 * smoothstep(2.0, 5.0, d_rel));
     float3 jade_light = lerp(w_paper, lerp(w_sky, w_wash, 0.32), 0.78 * dist_str);
-    float3 jade_mid   = lerp(w_paper, lerp(w_sky, w_wash, 0.66), 0.92 * dist_str);
+    float3 jade_mid   = lerp(w_paper, lerp(w_sky, w_wash, 0.68), 0.94 * dist_str);
     float3 jade_dark  = lerp(w_wash, w_ink, lerp(0.56, 0.80, dist_str));
 
     float3 col = lerp(w_paper, jade_light, tone1_mask);
     col = lerp(col, jade_mid, tone2_mask);
 
-    // THE WAVE CREST BODY: middle jade across its back + bold DARK BOTTLE-JADE band under the lip
-    // (clearly readable against the warm paper sky!) + far fewer dark blotches in the calm sea behind.
-    float under_lip   = smoothstep(0.42, 0.82, h_rel) * (0.65 + 0.35 * smoothstep(0.08, 0.32, slope));
-    float sky_grazing = smoothstep(0.30, 0.75, h_rel) * smoothstep(0.28, 0.06, abs(dot(n, way)));
-    float front_trough = smoothstep(-0.22, -0.58, h) * smoothstep(0.35, 0.85, active_front);
-    float dark_crest_v = max(max(under_lip, sky_grazing * 1.15), max(front_slope * 1.10 * smoothstep(0.15, 0.45, h_rel), front_trough));
-    float dark_mask    = smoothstep(0.48 - edge_w, 0.48 + edge_w, dark_crest_v + f_torn * 0.16);
+    // ONE CONNECTED, SWELLING DARK BOTTLE-JADE LINE UNDER THE LIP FOLLOWING THE ENTIRE HERO CREST:
+    // Swells thicker on tall humps (`h_rel ~ 0.62..0.82`) and stays continuously connected through dips
+    // (never breaks into flat dashes!), leaving the bold mid-jade wave body clearly visible below it!
+    float p_peak      = 2.5 + 0.030 * wave_r;
+    float lip_width   = lerp(1.4, 2.8, h_rel);
+    float crest_spine = smoothstep(-0.20, 0.45, p_front)
+                      * (1.0 - smoothstep(p_peak + lip_width * 0.40, p_peak + lip_width * 1.45, p_front))
+                      * smoothstep(0.32, 0.62, h_rel);
+    float sky_grazing = smoothstep(0.54, 0.80, h_rel) * smoothstep(0.28, 0.05, abs(dot(n, way)));
+    float under_lip   = smoothstep(0.58, 0.80, h_rel) * (1.0 - smoothstep(0.84, 0.96, h_rel)) * (0.76 + 0.24 * smoothstep(0.08, 0.30, slope));
+    float front_trough = smoothstep(-0.24, -0.58, h) * smoothstep(0.40, 0.88, active_front);
+    float dark_crest_v = max(max(crest_spine * 0.95, max(under_lip * 1.05, sky_grazing * 1.15)),
+                             max(front_slope * 1.15 * smoothstep(0.18, 0.48, h_rel), front_trough));
+    float dark_mask    = smoothstep(0.46 - edge_w, 0.46 + edge_w, dark_crest_v + f_torn * 0.06);
     // Crisp dark calligraphic streaks pulling down the upper back of a tall crest.
-    float dark_rib_v   = smoothstep(0.30, 0.75, h_rel) * smoothstep(0.16, 0.42, back_slope) * smoothstep(-0.18, -0.42, f_small + f_torn * 0.45);
+    float dark_rib_v   = smoothstep(0.38, 0.76, h_rel) * smoothstep(0.16, 0.42, back_slope) * smoothstep(-0.20, -0.44, f_small + f_torn * 0.40);
     float dark_rib     = smoothstep(0.35 - edge_w, 0.35 + edge_w, dark_rib_v);
     col = lerp(col, jade_dark, saturate(max(dark_mask, dark_rib * 0.85)) * front_vis);
 
     // Soft diluted reflection of the island and crags on the green sea.
     col = lerp(col, w_wash, refl_wash * 0.50);
 
-    // Crisp torn boundary right at the outer edge of the wave ring.
-    float behind_blend = smoothstep(-0.02 * ew, 0.02 * ew, p_front);
-    col = lerp(calm_col, col, behind_blend);
-
-    // FOAM: ONLY as a breaking cap on the very top lip + torn paper-white lace trails over the UPPER THIRD
-    // (with the dark jade band clearly visible beneath it against the paper sky — NEVER a solid white mass!).
+    // FOAM: ONLY as a breaking cap on the very top lip (`h_rel > 0.78`) + torn paper-white lace trails over the UPPER THIRD
+    // (with the connected dark jade line clearly visible beneath it and solid jade body below that!).
     float2 s_break = float2(max(14.0, px_m * 22.0), max(3.2, y_px_m * 2.8));
     float break_var = 0.5 + 0.5 * ink_flow_noise(w_pos, dir_t * 4.8 - dir_r * 3.0, t, 0.85, s_break, 443u);
 
@@ -338,25 +339,24 @@ float3 ink_water(int2 p, Part part, float3 way, float3 paper_col)
     float hole_raw = ink_flow_noise(foam_uv + float2(-14.2, 9.8), -dir_r * 6.4 - dir_t * 2.4, t, 0.90, s_hole, 467u);
     float web = 1.0 - abs(lace_raw);
 
-    // 1) Breaking cap strictly on the very top ridge of the crest (`h_rel > 0.74`, uneven along crest):
-    //    leaves a crisp dark-jade band immediately underneath it (`h_rel in 0.45..0.74`)!
-    float cap_zone = smoothstep(0.70, 0.94, h_rel) * smoothstep(0.10, 0.34, slope);
-    float cap_sig  = cap_zone * lerp(0.55, 1.25, break_var) + lace_raw * 0.22 - smoothstep(0.25, 0.40, hole_raw) * 0.35;
-    float cap_foam = smoothstep(0.52, 0.56, cap_sig);
+    // 1) Breaking cap strictly on the very top ridge of tall crests (`h_rel > 0.78`, uneven along crest):
+    //    leaves the connected dark-jade line clearly framing it underneath!
+    float cap_zone = smoothstep(0.76, 0.94, h_rel) * smoothstep(0.10, 0.34, slope);
+    float cap_sig  = cap_zone * lerp(0.55, 1.25, break_var) + lace_raw * 0.22 - smoothstep(0.22, 0.38, hole_raw) * 0.38;
+    float cap_foam = smoothstep(0.53, 0.57, cap_sig);
 
-    // 2) Torn lace trails strictly over the UPPER THIRD of the crest back (`h_rel > 0.52`) & 1-second dissolving wake:
-    //    holes carve >= 60% open jade so it reads as delicate torn lace, NEVER a white blanket!
-    float upper_third = smoothstep(0.50, 0.80, h_rel) * smoothstep(0.10, 0.36, back_slope);
-    float upper_hole  = smoothstep(0.06, 0.14, hole_raw);
-    float upper_lace  = upper_third * smoothstep(0.54, 0.59, web * 0.86 + break_var * 0.22 - upper_hole * 0.55);
+    // 2) Torn lace trails strictly over the UPPER THIRD of the crest back (`h_rel > 0.62`):
+    float upper_third = smoothstep(0.60, 0.84, h_rel) * smoothstep(0.10, 0.36, back_slope);
+    float upper_hole  = smoothstep(0.04, 0.12, hole_raw);
+    float upper_lace  = upper_third * smoothstep(0.55, 0.60, web * 0.86 + break_var * 0.22 - upper_hole * 0.58);
 
-    // 3) Dissolving 1-second trailing lace wisps behind the front (`wake_age 0.08 -> 0.95`) on the water behind the crest.
-    float wake_env   = smoothstep(0.04, 0.14, wake_age) * (1.0 - smoothstep(0.12, 0.96, wake_age));
+    // 3) Dissolving 1-second trailing lace wisps behind the front (`wake_age 0.08 -> 0.95`).
+    float wake_env   = smoothstep(0.05, 0.15, wake_age) * (1.0 - smoothstep(0.12, 0.96, wake_age));
     float wake_hole  = smoothstep(lerp(0.16, -0.42, wake_age) - 0.03, lerp(0.16, -0.42, wake_age) + 0.03, hole_raw);
     float wake_thr   = lerp(0.52, 0.88, wake_age);
     float wake_lace  = wake_env * smoothstep(wake_thr - 0.025, wake_thr + 0.025, web * 0.84 - wake_hole * 0.62);
 
-    float foam_mask = saturate(max(cap_foam, max(upper_lace, wake_lace))) * front_vis * behind_blend;
+    float foam_mask = saturate(max(cap_foam, max(upper_lace, wake_lace))) * front_vis;
     float3 foam_col = lerp(w_rim, paper_col, 0.78);
     col = lerp(col, foam_col, foam_mask * 0.96);
 
