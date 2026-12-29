@@ -130,17 +130,7 @@ impl Chain {
         self.points[0] = authored[0];
         let m = self.material;
         let has_stream_or_lag = m.stream > 0.0 || m.lag > 0.0;
-        let eff_weight = if m.lag > 0.0 {
-            m.weight * (1.0 + 0.45 * m.lag)
-        } else {
-            m.weight
-        };
-        let eff_damping = if m.lag > 0.0 {
-            m.damping / (1.0 + 0.20 * m.lag)
-        } else {
-            m.damping
-        };
-        let damping = (-eff_damping * DT).exp();
+        let base_damping = (-m.damping * DT).exp();
         let stream_dir = if has_stream_or_lag {
             if dot(m.stream_dir, m.stream_dir) > 1e-6 {
                 direction(m.stream_dir, [-1.0, 0.0, 0.0])
@@ -152,18 +142,37 @@ impl Chain {
             [0.0; 3]
         };
         let side_dir = [-stream_dir[1], stream_dir[0], 0.0];
-        let eff_stream = if m.stream > 0.0 {
-            m.stream / (1.0 + 0.22 * m.lag)
-        } else {
-            0.0
-        };
         let last_idx = (self.points.len().saturating_sub(1)).max(1) as f32;
         for i in 1..self.points.len() {
             let at = self.points[i];
+            let frac = i as f32 / last_idx;
+            // Keep the first ~40% of a lagged secondary tail coupled to the primary
+            // tail over the shoulder so both leave as one broad shape and divide halfway.
+            let eff_lag = if m.lag > 0.0 {
+                let split = ((frac - 0.30) / 0.36).clamp(0.0, 1.0);
+                m.lag * split
+            } else {
+                0.0
+            };
+            let eff_weight = if eff_lag > 0.0 {
+                m.weight * (1.0 + 0.42 * eff_lag)
+            } else {
+                m.weight
+            };
+            let damping = if eff_lag > 0.0 {
+                (-(m.damping / (1.0 + 0.18 * eff_lag)) * DT).exp()
+            } else {
+                base_damping
+            };
+            let eff_stream = if m.stream > 0.0 {
+                m.stream / (1.0 + 0.18 * eff_lag)
+            } else {
+                0.0
+            };
             let tangent = direction(sub(at, self.points[i - 1]), [0.0, 0.0, -1.0]);
             let normal = direction(cross(tangent, crosswise), [0.0; 3]);
-            let mut air = if m.lag > 0.0 {
-                wind(sub(at, scale(stream_dir, m.lag * 0.9)))
+            let mut air = if eff_lag > 0.0 {
+                wind(sub(at, scale(stream_dir, eff_lag * 0.9)))
             } else {
                 wind(at)
             };
@@ -194,20 +203,18 @@ impl Chain {
             let mut force = add(add(add(drag, lift), add(memory, bend)), [0.0, 0.0, -9.81]);
             let brake = pressure * (0.12 + 0.88 * incidence.abs());
             if eff_stream > 0.0 {
-                let frac = i as f32 / last_idx;
                 let flow = eff_stream.max(raw_along.max(0.0));
                 // Tapered horizontal draft: stronger near the shoulder so the scarf
-                // arches out into a long bow and sinks gracefully toward the tips in
-                // light wind, while strong wind drag lifts the full ribbon level.
-                let bow = 1.35 - 0.85 * frac;
+                // arches out into a long bow in light wind while strong wind lifts it level.
+                let bow = 1.32 - 0.82 * frac;
                 let pull = (0.38 * eff_stream * eff_stream * bow).min(30.0);
-                // Traveling aerodynamic flutter wave propagating from collar to tip,
-                // phase-lagged on secondary tails so two tails move independently.
-                let phase = 6.2 * (time_s - m.lag * 0.26) - 4.8 * frac;
-                let phase2 = 3.9 * (time_s - m.lag * 0.34) - 3.1 * frac + 1.3 * m.lag;
-                let amp = frac * frac.sqrt() * (flow / 3.8).clamp(0.30, 2.2);
-                let wave_z = 2.4 * amp * phase.sin();
-                let wave_side = 2.8 * amp * phase2.cos();
+                // Non-resonant traveling double-bend (S) aerodynamic wave from shoulder
+                // to tip, phase-lagged on the outer half of secondary tails.
+                let phase = 5.35 * (time_s - eff_lag * 0.30) - 7.1 * frac;
+                let phase2 = 3.45 * (time_s - eff_lag * 0.38) - 4.5 * frac + 1.45 * eff_lag;
+                let amp = frac.powf(0.82) * (0.55 + 0.38 * (flow / 3.0).clamp(0.0, 2.0));
+                let wave_z = 6.8 * amp * phase.sin() + 2.4 * amp * phase2.sin();
+                let wave_side = 4.2 * amp * phase2.cos();
                 force = add(
                     force,
                     add(

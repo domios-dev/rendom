@@ -153,6 +153,7 @@ pub(super) struct Rig {
     coat_width: Option<f32>,
     shoulder_width: f32,
     coat_radius: f32,
+    coat_depth: f32,
 }
 
 fn transform(bone: &BoneMatrix, point: Vec3) -> Vec3 {
@@ -282,18 +283,18 @@ impl Rig {
             let smooth_ribbon = chain.stream.is_some() || chain.max_bend.is_some();
             let calm_drape = chain.stream == Some(0.0) && chain.max_bend.is_none();
             let bend = if calm_drape && chain.kind == ClothKind::LightScarf {
-                2.0
+                0.8
             } else if smooth_ribbon && chain.kind == ClothKind::LightScarf {
-                6.5
+                1.4
             } else {
                 default_bend
             };
             let cone = if let Some(deg) = chain.max_bend {
                 deg.to_radians().cos()
             } else if calm_drape {
-                42.0_f32.to_radians().cos()
+                62.0_f32.to_radians().cos()
             } else if chain.stream.is_some() {
-                24.0_f32.to_radians().cos()
+                28.0_f32.to_radians().cos()
             } else {
                 default_cone
             };
@@ -301,10 +302,17 @@ impl Rig {
                 let (s, c) = deg.rem_euclid(360.0).to_radians().sin_cos();
                 [c, s, 0.0]
             });
-            let ribbon_up = unit(
-                sub([0.0, 0.0, 1.0], scale(tangent, tangent[2])),
-                [0.0, 1.0, 0.0],
-            );
+            let ribbon_up = if tangent[2].abs() > 0.7 {
+                unit(
+                    sub([1.0, 0.0, 0.0], scale(tangent, tangent[0])),
+                    [1.0, 0.0, 0.0],
+                )
+            } else {
+                unit(
+                    sub([0.0, 0.0, 1.0], scale(tangent, tangent[2])),
+                    [0.0, 1.0, 0.0],
+                )
+            };
             let material = Material {
                 weight: chain.weight.unwrap_or(weight),
                 width: chain.width.unwrap_or(width),
@@ -543,6 +551,7 @@ impl Rig {
             .filter(|b| b.role == Region::Trunk)
             .map(|b| b.radius)
             .fold(0.14_f32, f32::max);
+        let mut coat_depth = 0.095_f32;
         for list in &mut lists {
             if list.material.free_root {
                 continue;
@@ -564,6 +573,7 @@ impl Rig {
                     let ax = (p[0] - mid_x).abs();
                     max_abs_x = max_abs_x.max(ax);
                     coat_radius = coat_radius.max((p[0] - mid_x).hypot(p[1] - pelvis_origin[1]));
+                    coat_depth = coat_depth.max((p[1] - pelvis_origin[1]).abs());
                 }
             }
             list.hem_overhang = (max_abs_x - tip_abs_x).clamp(0.0, 0.14);
@@ -576,6 +586,7 @@ impl Rig {
             coat_width: setup.and_then(|s| s.coat_width),
             shoulder_width,
             coat_radius: coat_radius.min(0.24),
+            coat_depth: coat_depth.clamp(0.095, 0.135),
         })
     }
 
@@ -723,26 +734,39 @@ impl Rig {
                 continue;
             }
             if list.material.smooth_ribbon {
-                // Keep streaming scarves strictly outside the head, trunk, arms,
-                // props, and coat envelope on both link endpoints and interior
-                // chords so the ribbon glides around the body in any turn.
-                let extra = chain.half_thickness() + 0.016 * stretch;
-                let push_capsule = |point: Vec3, cap: Capsule, margin: f32| -> Option<(Vec3, Vec3)> {
-                    let nearest = cap.nearest(point);
-                    let away = sub(point, nearest);
-                    let dist = dot(away, away).sqrt();
-                    let need = cap.radius + margin;
-                    if dist < need {
+                // Keep streaming and calm scarves outside the head, trunk, arms,
+                // props, and coat envelope on endpoints and interior chords while
+                // respecting true front-back torso depth so a calm scarf lies on the back.
+                let is_calm = list.material.stream == 0.0;
+                let extra = chain.half_thickness() + if is_calm { 0.004 } else { 0.012 } * stretch;
+                let depth_cap = self.coat_depth * stretch;
+                let push_capsule =
+                    |point: Vec3, cap: Capsule, margin: f32, clamp_back: bool| -> Option<(Vec3, Vec3)> {
+                        let nearest = cap.nearest(point);
+                        let away = sub(point, nearest);
+                        let dist = dot(away, away).sqrt();
                         let n = if dist > 1e-5 {
                             scale(away, 1.0 / dist)
                         } else {
                             back
                         };
-                        Some((scale(n, need - dist), n))
-                    } else {
-                        None
-                    }
-                };
+                        let r_eff = if clamp_back {
+                            // Elliptical cross-section: narrow front-to-back depth along `back`,
+                            // full shoulder/coat width laterally so the scarf lies on the back.
+                            let along_back = dot(n, back).abs();
+                            let r_back = cap.radius.min(depth_cap);
+                            cap.radius * (1.0 - along_back * along_back)
+                                + r_back * (along_back * along_back)
+                        } else {
+                            cap.radius
+                        };
+                        let need = r_eff + margin;
+                        if dist < need {
+                            Some((scale(n, need - dist), n))
+                        } else {
+                            None
+                        }
+                    };
                 let last_idx = chain.points.len();
                 for i in 1..last_idx {
                     for &t in &[0.35_f32, 0.68, 1.0] {
@@ -762,12 +786,15 @@ impl Rig {
                             ) {
                                 continue;
                             }
-                            if let Some((push, n)) = push_capsule(sample_pt, cap, extra) {
+                            let clamp_back = body.role == Region::Trunk;
+                            if let Some((push, n)) = push_capsule(sample_pt, cap, extra, clamp_back) {
                                 total_push = add(total_push, push);
                                 hit_n = n;
                             }
                         }
-                        if let Some((push, n)) = push_capsule(sample_pt, coat_cap, extra * 0.85) {
+                        if let Some((push, n)) =
+                            push_capsule(sample_pt, coat_cap, extra * 0.75, true)
+                        {
                             total_push = add(total_push, push);
                             hit_n = n;
                         }
@@ -1040,6 +1067,7 @@ impl Rig {
         ground: f32,
         time_s: f32,
         live_wind_dir: Vec3,
+        supports: &[(Support, WorldBox)],
         wind: impl Fn(Vec3) -> Vec3,
     ) {
         let mut projected = Sample {
@@ -1111,6 +1139,47 @@ impl Rig {
                 if let (Some(center), Some(back)) = (center, back) {
                     self.panel_limits(chains, normals, pose, center, back, stretch);
                 }
+                if !supports.is_empty() {
+                    for (chain, normal) in chains.iter_mut().zip(normals.iter_mut()) {
+                        let margin = chain.half_thickness() + 0.012 * stretch;
+                        let n_pts = chain.points.len();
+                        let root_z = chain.points[0][2];
+                        for i in 1..n_pts {
+                            for &t in &[0.5_f32, 1.0] {
+                                let pt = add(
+                                    scale(chain.points[i - 1], 1.0 - t),
+                                    scale(chain.points[i], t),
+                                );
+                                for (support, wbox) in supports {
+                                    // When a chain root is above a support's top face (e.g. a seated
+                                    // coat over a chair seat), keep any point inside the seat's XY
+                                    // footprint on top of the seat so it lies on the seat and drapes
+                                    // cleanly past its edge instead of sinking under a thin slab.
+                                    let top_z = wbox.middle[2] + 0.5 * wbox.size[2];
+                                    let own = rotate_back(wbox.turn, sub(pt, wbox.middle));
+                                    let over_top = root_z >= top_z - 0.04
+                                        && own[0].abs() <= 0.5 * wbox.size[0] + margin
+                                        && own[1].abs() <= 0.5 * wbox.size[1] + margin
+                                        && pt[2] < top_z + margin;
+                                    let push = if over_top {
+                                        [0.0, 0.0, (top_z + margin - pt[2]).max(0.0)]
+                                    } else {
+                                        support.correction_for(wbox, pt, margin)
+                                    };
+                                    if dot(push, push) > 1e-12 {
+                                        chain.points[i] =
+                                            add(chain.points[i], scale(push, t));
+                                        if i > 1 && t < 1.0 {
+                                            chain.points[i - 1] =
+                                                add(chain.points[i - 1], scale(push, 1.0 - t));
+                                        }
+                                        normal[i] = unit(push, normal[i]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 pass += 1;
                 if pass != 1 && pass != 4 {
                     return;
@@ -1175,6 +1244,16 @@ impl Rig {
             )
         };
         let mesh_up = rotate_back(space.turn, [0.0, 0.0, 1.0]);
+        let mesh_right = self
+            .body
+            .iter()
+            .rposition(|b| b.role == Region::Trunk)
+            .map(|i| {
+                let matrix = &sample.bones[self.body[i].joint_a];
+                let back_m = sub(transform(matrix, [0., -1., 0.]), transform(matrix, [0.; 3]));
+                unit(cross(mesh_up, back_m), [1.0, 0.0, 0.0])
+            })
+            .unwrap_or([1.0, 0.0, 0.0]);
         for (chain, list) in chains.iter().zip(&self.chains) {
             let mut twist = rendom_core::math::UPRIGHT;
             for (i, (&j, link)) in list.ids.iter().zip(chain.points.windows(2)).enumerate() {
@@ -1196,21 +1275,34 @@ impl Rig {
                 twist = turn_after(swing(current, dir), twist);
                 if list.material.smooth_ribbon {
                     let dir_u = unit(dir, [0.0, 0.0, -1.0]);
-                    let vert = dot(dir_u, mesh_up).abs();
-                    if vert < 0.92 {
-                        let cur_up = rotate(twist, orig_up);
-                        let cur_p = unit(sub(cur_up, scale(dir_u, dot(cur_up, dir_u))), [0.0; 3]);
-                        let want_p =
-                            unit(sub(mesh_up, scale(dir_u, dot(mesh_up, dir_u))), [0.0; 3]);
-                        if dot(cur_p, cur_p) > 0.5 && dot(want_p, want_p) > 0.5 {
-                            let sin_a = dot(cross(cur_p, want_p), dir_u);
-                            let cos_a = dot(cur_p, want_p).clamp(-1.0, 1.0);
-                            let fade = ((0.92 - vert) / 0.25).clamp(0.0, 1.0);
-                            let half = 0.5 * sin_a.atan2(cos_a) * fade;
-                            let (s, c) = half.sin_cos();
-                            let roll = [dir_u[0] * s, dir_u[1] * s, dir_u[2] * s, c];
-                            twist = turn_after(roll, twist);
+                    // Streaming scarves always hold their broad face upright (mesh_up) so
+                    // sinking bows never twist edge-on; calm scarves (stream == 0) lie flat
+                    // across the back (mesh_right) when hanging downward.
+                    let target_up = if list.material.stream == 0.0 {
+                        let down = ((-dot(dir_u, mesh_up) - 0.25) / 0.35).clamp(0.0, 1.0);
+                        unit(
+                            add(scale(mesh_up, 1.0 - down), scale(mesh_right, down)),
+                            mesh_right,
+                        )
+                    } else {
+                        mesh_up
+                    };
+                    let cur_up = rotate(twist, orig_up);
+                    let cur_p = unit(sub(cur_up, scale(dir_u, dot(cur_up, dir_u))), [0.0; 3]);
+                    let mut want_p =
+                        unit(sub(target_up, scale(dir_u, dot(target_up, dir_u))), [0.0; 3]);
+                    if dot(cur_p, cur_p) > 0.5 && dot(want_p, want_p) > 0.5 {
+                        // For downstream links, stay in the same hemisphere as the incoming
+                        // ribbon frame so a dipping wave can never flip 180° into a bow-tie pinch.
+                        if i > 0 && dot(cur_p, want_p) < 0.0 {
+                            want_p = scale(want_p, -1.0);
                         }
+                        let sin_a = dot(cross(cur_p, want_p), dir_u);
+                        let cos_a = dot(cur_p, want_p).clamp(-1.0, 1.0);
+                        let half = 0.5 * sin_a.atan2(cos_a);
+                        let (s, c) = half.sin_cos();
+                        let roll = [dir_u[0] * s, dir_u[1] * s, dir_u[2] * s, c];
+                        twist = turn_after(roll, twist);
                     }
                 }
                 let bone = &mut sample.bones[j];
@@ -1380,11 +1472,7 @@ pub(super) fn history(
         .iter()
         .filter(|(name, _)| is_pose_track(&object.name, name.as_str()))
         .collect();
-    let touches = if sheet.is_some() {
-        touched(object)
-    } else {
-        &[]
-    };
+    let touches = touched(object);
     let targets: Vec<_> = touches
         .iter()
         .map(|name| {
@@ -1667,6 +1755,7 @@ pub(super) fn history(
             ground,
             pre_tick.seconds() as f32,
             wind_dir_at(pre_tick),
+            &supports,
             |p| wind_at(pre_tick, p),
         );
     }
@@ -1768,6 +1857,7 @@ pub(super) fn history(
                 ground,
                 tick.seconds() as f32,
                 wind_dir_at(tick),
+                &supports,
                 |p| wind_at(tick, p),
             );
         }
@@ -2446,7 +2536,7 @@ mod tests {
                     .map(|(list, points)| Chain::new(points.clone(), list.material, [0.; 3]))
                     .collect();
                 for _ in 0..360 {
-                    rig.advance(&mut chains, &pose, &body, &mesh, [0.; 3], 0., 0., [0.; 3], |_| [0.; 3]);
+                    rig.advance(&mut chains, &pose, &body, &mesh, [0.; 3], 0., 0., [0.; 3], &[], |_| [0.; 3]);
                 }
                 for (list, chain) in rig
                     .chains
@@ -2993,6 +3083,7 @@ mod tests {
                 0.0,
                 t,
                 wdir,
+                &[],
                 |_| wind_vec,
             );
             if step_i % 24 == 0 {
@@ -3163,6 +3254,7 @@ mod tests {
                 0.0,
                 step_i as f32 * cloth::DT,
                 [0.0; 3],
+                &[],
                 |_| [0.0; 3],
             );
         }
@@ -3172,5 +3264,100 @@ mod tests {
         // Must hang downward quietly and unbunched (chord > 80% of full length, tip well below root).
         assert!(tip[2] < root[2] - 0.65 * rest_len, "tip did not hang down: root={root:?} tip={tip:?}");
         assert!(chord > 0.80 * rest_len, "calm scarf bunched: chord={chord:.3} rest={rest_len:.3}");
+    }
+
+    #[test]
+    fn coat_rests_on_chair_seat_and_drapes_over_edge_with_touch() {
+        let mesh = synthetic_scarf_and_coat_mesh();
+        let skel = mesh.skeleton.as_ref().unwrap();
+        let chains_spec: Vec<ClothChain> = serde_json::from_value(json!([
+            {
+                "name": "coat_flank_l",
+                "bones": ["sk_flank_L_up", "sk_flank_L_hem"],
+                "kind": "heavy_wool",
+                "stiffness": 5.0
+            },
+            {
+                "name": "coat_flank_r",
+                "bones": ["sk_flank_R_up", "sk_flank_R_hem"],
+                "kind": "heavy_wool",
+                "stiffness": 5.0
+            }
+        ]))
+        .unwrap();
+        let setup: ClothSetup = serde_json::from_value(json!({
+            "coat_width": 0.95,
+            "touch": ["chair_seat"]
+        }))
+        .unwrap();
+        let rig = Rig::new(skel, &chains_spec, Some(&setup)).unwrap();
+        // Lower actor so coat hem starts above a 0.45 m seat box and settles onto it.
+        let space = WorldBox {
+            middle: [mesh.middle()[0], mesh.middle()[1], mesh.middle()[2] - 0.28],
+            turn: rendom_core::math::UPRIGHT,
+            size: mesh.size(),
+        };
+        let rest_sample = Sample {
+            bones: skel.rest_bones(),
+            clock: AnimationClock {
+                clip: None,
+                time: 0.0,
+                duration: 0.0,
+            },
+            space,
+        };
+        let pose = rig.pose(&rest_sample, &mesh);
+        let mut chains: Vec<_> = rig
+            .chains
+            .iter()
+            .zip(&pose.authored)
+            .map(|(list, pts)| Chain::new(pts.clone(), list.material, [0.0; 3]))
+            .collect();
+        let seat = [(
+            Support::Box,
+            WorldBox {
+                middle: [0.0, -0.05, 0.225],
+                turn: rendom_core::math::UPRIGHT,
+                size: [0.55, 0.45, 0.45],
+            },
+        )];
+        for step_i in 0..(2 * cloth::HZ) {
+            rig.advance(
+                &mut chains,
+                &pose,
+                &rest_sample,
+                &mesh,
+                [0.0; 3],
+                0.0,
+                step_i as f32 * cloth::DT,
+                [0.0; 3],
+                &seat,
+                |_| [0.0; 3],
+            );
+        }
+        // Coat link over the 0.45 m seat must stay supported on top of the seat (midpoint >= 0.45)
+        // and any tip remaining over the seat footprint must stay >= 0.45 rather than sinking through.
+        for chain in &chains {
+            let p0 = chain.points[0];
+            let tip = *chain.points.last().unwrap();
+            let mid = scale(add(p0, tip), 0.5);
+            assert!(
+                mid[2] >= 0.45,
+                "coat body sank through 0.45 m chair seat: mid={mid:?} tip={tip:?}"
+            );
+            let over_seat = (tip[0]).abs() <= 0.275 && (tip[1] - (-0.05)).abs() <= 0.225;
+            if over_seat {
+                assert!(
+                    tip[2] >= 0.44,
+                    "coat hem over seat sank through 0.45 m chair seat: tip={tip:?}"
+                );
+            } else {
+                // Draped smoothly over the seat edge (well above the 0.20 m un-supported rest height).
+                assert!(
+                    tip[2] >= 0.36,
+                    "coat hem fell far below chair edge instead of draping: tip={tip:?}"
+                );
+            }
+        }
     }
 }
