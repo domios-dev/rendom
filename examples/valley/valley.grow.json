@@ -1,0 +1,26 @@
+{
+  "schema": "rendom.grow/1",
+  "seed": 31,
+  "bounds": [-600, -200, 600, 1000],
+  "sun_azimuth_deg": 145,
+  "water_level_m": 21.0,
+  "tree_line_m": 148.0,
+  "tree_line_fade_m": 24.0,
+  "rivers": [
+    {"name": "valley_river", "points": [[-8, -100], [10, 220], [28, 480], [12, 740]], "half_width_m": 24.0, "margin_m": 8.0}
+  ],
+  "species": [
+    {
+      "name": "spruce",
+      "layer": "canopy",
+      "variants": 2,
+      "count": 1400,
+      "min_height_m": 22.0,
+      "max_height_m": 152.0,
+      "max_slope_deg": 38.0,
+      "min_spacing_m": 8.5,
+      "scale_range": [0.75, 1.4],
+      "sink_m": 0.8
+    }
+  ]
+}

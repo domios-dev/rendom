@@ -1,0 +1,66 @@
+{
+  "schema": "rendom.land/1",
+  "seed": 31,
+  "size": [1200, 1200],
+  "origin": [0, 400],
+  "grid": 256,
+  "wind_degrees": 26,
+  "focus": [{"at": [0, 180], "radius": 260, "cell": 3.5}],
+  "lod": {"min_cell": 3.5, "max_cell": 28, "tile_cells": 8},
+  "rings": [
+    {"name": "near", "radius": 320, "texture_size": 512},
+    {"name": "far", "radius": 880, "texture_size": 256}
+  ],
+  "layers": [
+    {
+      "kind": "ridges",
+      "crests": [
+        {
+          "points": [[-360, 140, 150], [-200, 260, 128], [-68, 410, 48]],
+          "slope_degrees": 35,
+          "concavity": 2.0,
+          "width": 230,
+          "spur_strength": 0.45,
+          "sharpness": 0.96,
+          "skyline_relief": 0.14
+        },
+        {
+          "points": [[72, 340, 50], [215, 430, 158], [380, 520, 195]],
+          "slope_degrees": 35,
+          "concavity": 2.0,
+          "width": 240,
+          "spur_strength": 0.45,
+          "sharpness": 0.96,
+          "skyline_relief": 0.14
+        },
+        {
+          "points": [[-360, 770, 180], [-140, 835, 240], [45, 855, 285], [220, 825, 230], [380, 780, 185]],
+          "slope_degrees": 36,
+          "concavity": 1.85,
+          "width": 320,
+          "spur_strength": 0.30,
+          "sharpness": 0.94,
+          "skyline_relief": 0.12
+        }
+      ],
+      "river": {
+        "points": [[-8, -100], [10, 220], [28, 480], [12, 740]],
+        "height": 20.0,
+        "width": 34.0,
+        "far_width": 14.0,
+        "depth": 3.5,
+        "bank": 24.0
+      },
+      "valley_height": 22.5,
+      "slope_degrees": 35,
+      "concavity": 1.95,
+      "spur_strength": 0.40,
+      "spur_spacing": 72.0,
+      "sharpness": 0.95,
+      "skyline_relief": 0.13,
+      "warp": 5.0,
+      "blend": "replace"
+    }
+  ],
+  "material": {"preset": "mountain", "snow_line": 215}
+}
