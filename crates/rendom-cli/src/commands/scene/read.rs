@@ -86,10 +86,10 @@ pub fn check(words: &Words) -> Answer {
             folder,
             &path,
         ))
+        .chain(super::hold::check_holds(&laid.solved.scene, &strikes, folder))
         .chain(field_warning)
         .map(|w| json!(w))
         .collect();
-
     let data = json!({
         "scene": file(&path),
         "rev": read_scene_revision(&path),

@@ -316,6 +316,26 @@ pub fn invert_rigid(b: &BoneMatrix) -> BoneMatrix {
     ]
 }
 
+/// Extracts `(translation, rotation, scale)` from a column-major `Mat4d`.
+pub(crate) fn decompose_mat4d(m: &Mat4d) -> (Vec3, Turn, Vec3) {
+    let t = [m[3][0] as f32, m[3][1] as f32, m[3][2] as f32];
+    let c0 = [m[0][0], m[0][1], m[0][2]];
+    let c1 = [m[1][0], m[1][1], m[1][2]];
+    let c2 = [m[2][0], m[2][1], m[2][2]];
+    let sx = (c0[0] * c0[0] + c0[1] * c0[1] + c0[2] * c0[2]).sqrt();
+    let sy = (c1[0] * c1[0] + c1[1] * c1[1] + c1[2] * c1[2]).sqrt();
+    let sz = (c2[0] * c2[0] + c2[1] * c2[1] + c2[2] * c2[2]).sqrt();
+    let nx = if sx > 1e-12 { c0.map(|v| (v / sx) as f32) } else { [1.0, 0.0, 0.0] };
+    let ny = if sy > 1e-12 { c1.map(|v| (v / sy) as f32) } else { [0.0, 1.0, 0.0] };
+    let nz = if sz > 1e-12 { c2.map(|v| (v / sz) as f32) } else { [0.0, 0.0, 1.0] };
+    let rot_bone: BoneMatrix = [
+        [nx[0], ny[0], nz[0], 0.0],
+        [nx[1], ny[1], nz[1], 0.0],
+        [nx[2], ny[2], nz[2], 0.0],
+    ];
+    (t, bone_rotation(&rot_bone), [sx as f32, sy as f32, sz as f32])
+}
+
 /// Extracts the unit quaternion `[x, y, z, w]` from the upper-left 3x3 rotation of a rigid [`BoneMatrix`].
 pub fn bone_rotation(b: &BoneMatrix) -> Turn {
     let m00 = f64::from(b[0][0]);
@@ -490,6 +510,106 @@ impl Skeleton {
                 }
             })
             .collect()
+    }
+
+    /// Applies an extra clip layer (for example, baked wrist and finger rotations) over already
+    /// evaluated `locals` and `worlds`, blended by `weight` in `[0, 1]`.
+    ///
+    /// Only nodes animated by `clip` are modified; when `weight <= 0.0` or `clip.channels` is
+    /// empty this is a bit-exact no-op.
+    pub fn apply_clip_layer(
+        &self,
+        locals: &mut [Mat4d],
+        worlds: &mut [Mat4d],
+        clip: &Clip,
+        time_seconds: f32,
+        weight: f32,
+    ) {
+        self.apply_clip_layer_if(locals, worlds, clip, time_seconds, weight, |_| true);
+    }
+
+    /// Applies an extra clip layer only to nodes accepted by `accept`.
+    pub fn apply_clip_layer_if(
+        &self,
+        locals: &mut [Mat4d],
+        worlds: &mut [Mat4d],
+        clip: &Clip,
+        time_seconds: f32,
+        weight: f32,
+        accept: impl Fn(u32) -> bool,
+    ) {
+        let w = weight.clamp(0.0, 1.0);
+        if w <= 0.0 || clip.channels.is_empty() || locals.len() != self.nodes.len() || worlds.len() != self.nodes.len() {
+            return;
+        }
+        let t = if time_seconds.is_finite() {
+            if clip.duration > 0.0 {
+                time_seconds.clamp(0.0, clip.duration)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let mut dirty = vec![false; self.nodes.len()];
+        let mut trs: Vec<Option<(Vec3, Turn, Vec3)>> = vec![None; self.nodes.len()];
+        for channel in &clip.channels {
+            if !accept(channel.node) {
+                continue;
+            }
+            let idx = channel.node as usize;
+            if idx >= self.nodes.len() {
+                continue;
+            }
+            let entry = trs[idx].get_or_insert_with(|| decompose_mat4d(&locals[idx]));
+            match &channel.values {
+                Track::Translation(vals) => {
+                    let target = Channel::sample_vec3(vals, &channel.times, channel.interpolation, t);
+                    entry.0 = [
+                        entry.0[0] + (target[0] - entry.0[0]) * w,
+                        entry.0[1] + (target[1] - entry.0[1]) * w,
+                        entry.0[2] + (target[2] - entry.0[2]) * w,
+                    ];
+                }
+                Track::Rotation(vals) => {
+                    let target = Channel::sample_quat(vals, &channel.times, channel.interpolation, t);
+                    entry.1 = if w >= 1.0 - 1e-6 {
+                        target
+                    } else {
+                        slerp(entry.1, target, w)
+                    };
+                }
+                Track::Scale(vals) => {
+                    let target = Channel::sample_vec3(vals, &channel.times, channel.interpolation, t);
+                    entry.2 = [
+                        entry.2[0] + (target[0] - entry.2[0]) * w,
+                        entry.2[1] + (target[1] - entry.2[1]) * w,
+                        entry.2[2] + (target[2] - entry.2[2]) * w,
+                    ];
+                }
+            }
+            dirty[idx] = true;
+        }
+        let mut any_dirty = false;
+        for i in 0..self.nodes.len() {
+            if let Some((tr, rot, sc)) = trs[i] {
+                locals[i] = trs_to_mat4d(tr, rot, sc);
+                any_dirty = true;
+            }
+        }
+        if !any_dirty {
+            return;
+        }
+        for i in 0..self.nodes.len() {
+            let parent_dirty = self.nodes[i].parent.is_some_and(|p| dirty[p as usize]);
+            if dirty[i] || parent_dirty {
+                dirty[i] = true;
+                worlds[i] = match self.nodes[i].parent {
+                    Some(parent) => mul_d(&worlds[parent as usize], &locals[i]),
+                    None => locals[i],
+                };
+            }
+        }
     }
 
     /// Skinning matrices (`world[joint] * inverse_bind[joint]`) for the file's default rest pose.

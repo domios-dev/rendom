@@ -439,6 +439,65 @@ impl Skeleton {
         (locals, worlds)
     }
 
+    /// Evaluates FK, applies pre-IK layer channels (such as trunk/clavicle reach help), solves IK,
+    /// and applies post-IK layer channels (wrist and finger poses).
+    ///
+    /// When `layers` is empty this is bit-identical to [`Self::eval_locals_and_worlds_with_ik`].
+    pub fn eval_locals_and_worlds_with_ik_and_layers(
+        &self,
+        clip: Option<usize>,
+        time: f32,
+        looping: bool,
+        constraints: &[ResolvedIk],
+        layers: &[(&crate::Clip, f32, f32)],
+    ) -> (Vec<Mat4d>, Vec<Mat4d>) {
+        if layers.is_empty() {
+            return self.eval_locals_and_worlds_with_ik(clip, time, looping, constraints);
+        }
+        let mut locals = self.eval_locals(clip, time, looping);
+        let mut worlds = vec![ONE_D; self.nodes.len()];
+        recompute_worlds_from(&self.nodes, &locals, &mut worlds, 0);
+
+        // Identify nodes at or below any IK effector (hand + fingers), plus the forearm
+        // immediately above the effector so baked longitudinal forearm pronation/supination twist
+        // applies cleanly after 2-bone IK without moving the wrist target position.
+        // Trunk/clavicle ancestors stay pre-IK so body reach help moves the shoulder before IK.
+        let mut post_ik = vec![false; self.nodes.len()];
+        for c in constraints {
+            if let Some(&eff) = c.chain.last()
+                && (eff as usize) < post_ik.len()
+            {
+                post_ik[eff as usize] = true;
+            }
+            if c.chain.len() >= 2 {
+                let forearm = c.chain[c.chain.len() - 2] as usize;
+                if forearm < post_ik.len() {
+                    post_ik[forearm] = true;
+                }
+            }
+        }
+        for i in 0..self.nodes.len() {
+            if !post_ik[i]
+                && self.nodes[i].parent.is_some_and(|p| post_ik[p as usize])
+            {
+                post_ik[i] = true;
+            }
+        }
+
+        for &(layer_clip, layer_t, w) in layers {
+            self.apply_clip_layer_if(&mut locals, &mut worlds, layer_clip, layer_t, w, |n| {
+                !post_ik.get(n as usize).copied().unwrap_or(false)
+            });
+        }
+        self.apply_ik_to_locals(&mut locals, &mut worlds, constraints);
+        for &(layer_clip, layer_t, w) in layers {
+            self.apply_clip_layer_if(&mut locals, &mut worlds, layer_clip, layer_t, w, |n| {
+                post_ik.get(n as usize).copied().unwrap_or(false)
+            });
+        }
+        (locals, worlds)
+    }
+
     /// Converts solved node world transforms into joint skinning matrices.
     pub fn worlds_to_skin_bones(&self, worlds: &[Mat4d]) -> Vec<crate::BoneMatrix> {
         self.joints
