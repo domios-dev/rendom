@@ -2877,6 +2877,7 @@ mod tests {
                 skin_mode: Default::default(),
             }),
             ignored: Vec::new(),
+            foliage: None,
         }
     }
 
