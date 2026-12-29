@@ -241,6 +241,11 @@ impl Device {
         Ok(target)
     }
 
+    /// Releases resources held by submissions the card has already finished.
+    pub fn collect_completed(&self) {
+        self.collect();
+    }
+
     /// Frees what finished submissions held.
     pub(crate) fn collect(&self) {
         let Ok(done) = self.0.core.done() else { return };
@@ -254,7 +259,7 @@ impl Device {
         };
         for s in finished {
             if let Some(c) = s.finish(&self.0.core) {
-                lock(&self.0.free).push(c);
+                self.recycle_commands(c);
             }
         }
     }

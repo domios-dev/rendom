@@ -258,12 +258,16 @@ struct CacheKey {
     mtime_nanos: u128,
 }
 
-fn mesh_cache() -> &'static Mutex<HashMap<CacheKey, Arc<CachedMesh>>> {
-    static CACHE: OnceLock<Mutex<HashMap<CacheKey, Arc<CachedMesh>>>> = OnceLock::new();
+/// Maximum number of decoded surface meshes kept in the process-wide layout sampler cache.
+const MAX_SURFACE_MESHES: usize = 16;
+
+fn mesh_cache() -> &'static Mutex<HashMap<CacheKey, (u64, Arc<CachedMesh>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<CacheKey, (u64, Arc<CachedMesh>)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn load_cached_mesh(path: &Path, digest: Option<Digest>) -> Option<Arc<CachedMesh>> {
+    static TOUCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let meta = std::fs::metadata(path).ok()?;
     let mtime_nanos = meta
         .modified()
@@ -276,15 +280,29 @@ fn load_cached_mesh(path: &Path, digest: Option<Digest>) -> Option<Arc<CachedMes
         len: meta.len(),
         mtime_nanos,
     };
-    if let Ok(guard) = mesh_cache().lock()
-        && let Some(found) = guard.get(&key)
+    if let Ok(mut guard) = mesh_cache().lock()
+        && let Some((stamp, found)) = guard.get_mut(&key)
     {
+        *stamp = TOUCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return Some(found.clone());
     }
     let mesh = Mesh::read(path).ok()?;
     let cached = Arc::new(CachedMesh::from_mesh(&mesh));
     if let Ok(mut guard) = mesh_cache().lock() {
-        guard.insert(key, cached.clone());
+        // Evict stale versions of the same file path first.
+        guard.retain(|k, _| k == &key || k.path != key.path);
+        while guard.len() >= MAX_SURFACE_MESHES {
+            let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, (stamp, _))| *stamp)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            guard.remove(&oldest);
+        }
+        let stamp = TOUCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        guard.insert(key, (stamp, cached.clone()));
     }
     Some(cached)
 }

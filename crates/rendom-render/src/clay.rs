@@ -315,6 +315,10 @@ impl<'a> Clay<'a> {
         cache.runner = Some(old);
     }
 
+    pub(crate) fn retain_in_cache(&self, cache: &mut Cache) {
+        self.geometry.retain_in_cache(cache);
+    }
+
     pub(crate) fn cache_stats(&self) -> CacheStats {
         let (pictures_cached, pictures_loaded) = self.pictures.cache_counts();
         CacheStats {

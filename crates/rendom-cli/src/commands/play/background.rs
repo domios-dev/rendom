@@ -5,12 +5,12 @@ use crate::commands::cache::settings::{Settings, disk_for_scene};
 use crate::commands::cache::writer::Writer;
 use rendom_core::{Digest, Error, Failure, FilmTime};
 use rendom_gpu::{Buffer, Device, Format, Image, ImageDesc, Memory};
-use rendom_render::{Film, PictureOut, Quality, Renderer, View, Way};
+use rendom_render::{Cache, Film, PictureOut, Quality, Renderer, View, Way};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -165,13 +165,16 @@ pub(super) struct Background {
     updates: mpsc::Receiver<Update>,
     thread: Option<JoinHandle<()>>,
     current: Option<(u32, Kind, Arc<AtomicBool>)>,
+    shutdown: Arc<AtomicBool>,
 }
 
 impl Background {
-    pub fn new(gpu: Device, setup: Setup) -> Result<Self, Error> {
+    pub fn new(gpu: Device, cache: Arc<Mutex<Cache>>, setup: Setup) -> Result<Self, Error> {
         let (work, requests) = mpsc::sync_channel::<Request>(1);
         let (send, complete) = mpsc::channel();
         let (update, updates) = mpsc::channel();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop_all = Arc::clone(&shutdown);
         let thread = thread::Builder::new()
             .name("play frame cache".to_owned())
             .spawn(move || {
@@ -216,7 +219,7 @@ impl Background {
                 } else if let Some(inputs) = &setup.foreground {
                     inputs.keys(&setup).unwrap_or_default()
                 } else {
-                    open_kept(&mut keep_renderer, &gpu, film, &setup)
+                    open_kept(&mut keep_renderer, &gpu, &cache, &stop_all, None, film, &setup)
                         .and_then(|renderer| Inputs::from_renderer(renderer).keys(&setup))
                         .unwrap_or_default()
                 };
@@ -334,6 +337,9 @@ impl Background {
                                 let renderer = open(
                                     &mut thumb_renderer,
                                     &gpu,
+                                    &cache,
+                                    &stop_all,
+                                    Some(&request.stop),
                                     thumbnail_film,
                                     &thumb,
                                     setup.view,
@@ -352,7 +358,15 @@ impl Background {
                                 let Some(key) = key else {
                                     return Ok(Ready::Miss);
                                 };
-                                let renderer = open_kept(&mut keep_renderer, &gpu, film, &setup)?;
+                                let renderer = open_kept(
+                                    &mut keep_renderer,
+                                    &gpu,
+                                    &cache,
+                                    &stop_all,
+                                    Some(&request.stop),
+                                    film,
+                                    &setup,
+                                )?;
                                 if render_keys.is_none() {
                                     render_keys =
                                         Some(Inputs::from_renderer(renderer).keys(&setup)?);
@@ -558,6 +572,15 @@ impl Background {
                         break;
                     }
                 }
+                // Release GPU renderers and staging buffers before flushing disk writes.
+                drop((
+                    thumb_renderer,
+                    keep_renderer,
+                    upload_staging,
+                    readback_full,
+                    readback_showing,
+                ));
+                gpu.collect_completed();
                 // On an edit the receiver can disappear. Keep completed writes unless the
                 // entire process is exiting, in which case shutdown waits off the window loop.
                 if let Some(writer) = writer {
@@ -583,6 +606,7 @@ impl Background {
             updates,
             thread: Some(thread),
             current: None,
+            shutdown,
         })
     }
 
@@ -630,6 +654,7 @@ impl Background {
     }
 
     pub fn shutdown(mut self) -> Option<Inventory> {
+        self.shutdown.store(true, Ordering::Release);
         self.cancel();
         if let Some(thread) = self.thread.take() {
             // Release the sender before waiting for a worker that is between requests.
@@ -650,19 +675,30 @@ impl Background {
 
 impl Drop for Background {
     fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
         self.cancel();
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open<'a, 'b>(
     slot: &'b mut Option<Renderer<'a>>,
     gpu: &Device,
+    cache: &Mutex<Cache>,
+    shutdown: &AtomicBool,
+    stop: Option<&AtomicBool>,
     film: Film<'a>,
     quality: &'a Quality,
     view: View,
 ) -> Result<&'b mut Renderer<'a>, Error> {
     if slot.is_none() {
-        let mut renderer = Renderer::new(gpu, film, quality)?;
+        let mut renderer = {
+            let mut kept = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if shutdown.load(Ordering::Acquire) || stop.is_some_and(cancelled) {
+                return Err(interrupted());
+            }
+            Renderer::new_with_cache(gpu, film, quality, &mut kept)?
+        };
         renderer.set_picture_out(PictureOut::GpuImage)?;
         renderer.set_view(view)?;
         renderer.set_live_pace();
@@ -704,6 +740,9 @@ fn render(
 fn open_kept<'a, 'b>(
     slot: &'b mut Option<Renderer<'a>>,
     gpu: &Device,
+    cache: &Mutex<Cache>,
+    shutdown: &AtomicBool,
+    stop: Option<&AtomicBool>,
     film: Film<'a>,
     setup: &'a Setup,
 ) -> Result<&'b mut Renderer<'a>, Error> {
@@ -711,7 +750,7 @@ fn open_kept<'a, 'b>(
         let intervals =
             crate::load::frame_tick_intervals(&setup.source, &setup.time, setup.frames.clone());
         rendom_render::with_moment_ticks(&intervals, || {
-            open(slot, gpu, film, &setup.quality, setup.view)
+            open(slot, gpu, cache, shutdown, stop, film, &setup.quality, setup.view)
         })
     } else {
         Ok(slot.as_mut().expect("opened renderer"))

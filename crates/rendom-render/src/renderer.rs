@@ -127,6 +127,17 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// Drops cached CPU meshes and GPU geometry/skins not referenced by this renderer,
+    /// freeing memory held for meshes replaced or removed across live reloads while keeping
+    /// all meshes still used by this renderer resident.
+    pub fn retain_in_cache(&self, cache: &mut Cache) {
+        match &self.0 {
+            Own::Full(own) => own.retain_in_cache(cache),
+            Own::Clay(own) => own.retain_in_cache(cache),
+            Own::Fast(own) => own.retain_in_cache(cache),
+        }
+    }
+
     /// Resident cache hit/miss counts for this renderer (including picture cache counts after frames run).
     pub fn cache_stats(&self) -> CacheStats {
         match &self.0 {

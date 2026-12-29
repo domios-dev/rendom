@@ -45,6 +45,9 @@ type A = vk::AccessFlags2;
 const QUERIES: u32 = 2048;
 const ARENA: u64 = 256 << 10;
 
+/// Maximum number of idle command lists pooled on [`Device`].
+const MAX_FREE_COMMANDS: usize = 8;
+
 /// What a list uses, kept until the card has finished it.
 pub(crate) enum Held {
     Buffer(Use),
@@ -178,14 +181,23 @@ impl Device {
         if s.ticks.get().is_none() {
             self.0.core.wait(s.value, what)?;
             if let Some(c) = s.finish(&self.0.core) {
-                lock(&self.0.free).push(c);
+                self.recycle_commands(c);
             }
+            // Monotonic timeline semaphore: any earlier submission (e.g. async uploads) is now done too.
+            self.collect();
         }
         // whoever took the list has stored the readings before letting go of its lock
         s.ticks
             .get()
             .cloned()
             .unwrap_or_else(|| Err(self.0.core.error(what, vk::Result::NOT_READY)))
+    }
+
+    pub(crate) fn recycle_commands(&self, c: Commands) {
+        let mut free = lock(&self.0.free);
+        if free.len() < MAX_FREE_COMMANDS {
+            free.push(c);
+        }
     }
 
     /// Has the card finished it?
@@ -218,6 +230,9 @@ impl Submission {
         };
         // first of all: whoever sees the readings may read and write the buffers at once
         c.keep.clear();
+        // Release oversized or burst upload arena buffers once the submission has completed.
+        c.arena.retain(|b| b.size <= ARENA);
+        c.arena.truncate(1);
         // no WAIT flag: a missing reading means the work did not run to its end
         self.ticks
             .set(

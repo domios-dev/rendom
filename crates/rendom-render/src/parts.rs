@@ -292,6 +292,8 @@ pub trait Geometry {
     fn cache_stats(&self) -> crate::cache::CacheStats {
         crate::cache::CacheStats::default()
     }
+    /// Drops cached CPU meshes and GPU geometry/skins not referenced by this geometry.
+    fn retain_in_cache(&self, _cache: &mut Cache) {}
     /// Ends a frame, after its last sample. What it gives belongs to [`Geometry::finish`].
     fn end(&mut self, passes: &mut Passes) -> Option<Now>;
     /// Proves that the finished frame saw its own pieces, and tells what its rays did.
