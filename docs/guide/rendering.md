@@ -23,7 +23,7 @@ rendom render draft --scene scene.json --range 0f..2f --out out/draft
 - `job status --out DIR` & `doctor`: `job status` reports progress and stale frames; `doctor` checks GPU, ffmpeg, disk, and `engine` version.
 - `export clip --scene scene.json --dir DIR --out clip.mp4`: encodes CFR BT.709 (`--codec` default `h264`, `--crf` default `18`), writes `clip.json`.
 
-Watch the exported clip with its sound if you can, else read it as a series (`rendom guide sheets`). More: `rendom guide list qualities`, `rendom help render draft`, `rendom help export clip`.
+The graphics card may be busy and the first render compiles shaders (later renders reuse the shader cache in seconds). Watch the exported clip with its sound if you can, else read it as a series (`rendom guide sheets`). More: `rendom guide list qualities`, `rendom help render draft`, `rendom help export clip`.
 
 `render fast` and `render fast_half` share the raster renderer of `play` and `serve`; add `--video clip.mp4` to pipe straight to MP4. Fast draws lit points in fog and adds their light before bloom; camera and solids sample at shutter open while moving grains still streak. Fast caches prepared meshlets under `RENDOM_CACHE/meshlets` (2 GB limit; set `RENDOM_MESHLET_CACHE_BYTES=0` to disable disk caching).
 

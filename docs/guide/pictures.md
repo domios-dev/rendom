@@ -1,4 +1,4 @@
-# Pictures: Gouache, Wash, and Print Looks
+# Pictures: Gouache, Ink, Wash, and Print Looks
 
 Lay a painted or printed look lightly over a scene with `film.picture` — light steps, air, and paper tooth without changing models or lights.
 
@@ -17,13 +17,13 @@ rendom frame --scene scene.json --at 0f --quality fast_half
 
 ## Five values
 
-- `film.picture` (default none): `gouache` (warm evening), `gouache_morning` (cold), `gouache_overcast` (green), `wash`, `pencil`, `plates`, `black_plate`, or custom `.slang`.
-- `film.picture_values.line` & `grain` (`gouache` defaults `1.15`, `0.5`): start `line` at `0.6`–`0.85` (`0` off) and `grain` at `0.38`–`0.48`.
-- Gouache palette (`film.picture_values`): set sRGB triples `sky_low`, `sky_mid`, `sky_high`, `light_tint`, `shadow_tint`, `dark_shd`, `dark_mid`, `dark_lit`, `air_shd`, `air_lit`, `water_near`, `water_far`, `glare`.
-- `wash` & `plates`: `bare` / `dark` (`wash` defaults `0.6`, `0.95`), `light` / `slide_x` (`plates` defaults `0.55`, `0`), `line` (`wash` default `3.2`, `plates` `2.6`).
-- `film.picture_spared` & tracks: list up to four objects spared from outlines; animate any number with tracks (`picture.line`, `picture.bare`) without recompiling.
+- `film.picture`: `gouache`, `gouache_morning`, `gouache_overcast`, `ink`, `ink_indigo`, `ink_sepia`, `wash`, `pencil`, `plates`, `black_plate`, or a `.slang` file.
+- `line`, `grain` & `paint`: `gouache` defaults `1.15`, `0.5`, `0`; `ink` defaults `2.0`, `0.55`, `0`; set `paint` to `0.85`–`1.0` on painted models.
+- Gouache palette: sRGB triples `sky_low`, `sky_mid`, `sky_high`, `light_tint`, `shadow_tint`, `dark_shd`, `dark_mid`, `dark_lit`, `air_shd`, `air_lit`, `water_near`, `water_far`, `glare`.
+- Ink palette: sRGB triples `paper`, `wash`, `ink`, `accent`; note that `ink` leaves soft grey blotches on bumpy stone indoors.
+- `film.picture_spared` & tracks: spares up to four objects from outlines only (not palette); animate knobs via tracks (`picture.line`, `picture.paint`, `picture.bare`).
 
-To make a gouache palette from a reference picture, run `rendom compose from ref.png` for light and sky, then pick the thirteen sRGB palette colours from the picture (three sky bands, light and shadow tints, three dark tones, two far-air tones, water near and far, glare) and set them in `film.picture_values` on `gouache`. Swapping colours compiles no shaders, and `gouache` also paints `air.volume` fog, `air.cloud`, and sand ribbons as drifting strokes locked to world wind. Aim camera `target` at the midground so near, mid, and far air planes separate cleanly. All styles: `rendom guide list pictures`, `rendom guide list pictures gouache`.
+To keep a red scarf or strong accent vivid under `gouache`, keep `glow` off (emissives blend toward cream `glare`) and raise `film.picture_values.paint` (`0.85`–`1.0`) so the look preserves the surface colour. `gouache` defaults to warm evening; for a cool evening use `gouache_morning` or override `sky_low`/`sky_mid`/`sky_high` and `shadow_tint` in `film.picture_values`. To build a palette from a reference picture, run `rendom compose from ref.png` and set the thirteen sRGB stops in `film.picture_values`. Both `gouache` and `ink` paint `air.volume`, `air.cloud`, and sand ribbons locked to wind; aim camera `target` at midground. All styles: `rendom guide list pictures`, `rendom guide list pictures gouache`, `rendom guide list pictures ink`.
 
 ## Picture
 
@@ -31,4 +31,4 @@ Run `rendom guide pictures --picture` to write `pictures.png` from the example a
 
 ## Usual mistake
 
-- Passing linear light or 0..255 numbers to gouache palette colours: every `film.picture_values` colour is sRGB `0..1`; list snow in `film.picture_spared`.
+- Passing linear light or 0..255 numbers to palette colours: every `film.picture_values` colour is sRGB `0..1`; list snow in `film.picture_spared`.
