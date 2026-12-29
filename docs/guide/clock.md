@@ -24,7 +24,7 @@ rendom clock show
 - `clock set end N` / `NAME --at T`: writes `clock.json` (24 fps) or places a fixed strike (`--at lamp.on+1` is not tied).
 - `clock import LINES TAKES`: loads `[[start_s, id, text]]` with `<id>_t1.wav` and `<id>_t1.json` letter timings.
 - `clock set NAME --on "id:words"`: binds a strike to spoken words (`--edge` default `start`, `--add` default `0`, `--nth N`).
-- `clock retake ID TAKE`: swaps a voice take and moves bound strikes (`--ripple` shifts later lines on `clock.overrun`).
+- `clock retake b03 takes/b03_t2` (line, file without ending): swaps a take and moves bound strikes (`--ripple` shifts later lines on `clock.overrun`).
 - `clock set mix FILE` & `clock export srt`: pins final audio (`clock.changed_file` if altered) and exports subtitles.
 
 If you can hear the audio, bind strikes to what you hear; else use word timings from the audio tool. Names after a dot must start with a letter (`bell.first`). More: `rendom clock show`, `rendom help clock`, `rendom guide time`.
