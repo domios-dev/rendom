@@ -12,7 +12,6 @@ Small scenes that show one ability of the engine. Each is a generator and a few 
 | `shapes` | a town of 60 towers, rocks, arches, columns and domes by name, without a shader; also as 1 or 300, moving, or all in one distance function to compare times |
 | `operators` | a wall that breaks, glows, flows round a ball and gathers on it: scatter, break, follow, attract, and an operator and a look of its own |
 | `desert` | ready settings: desert evening with procedural dunes, wind, crest sand ribbons, low raking sun, and gouache look |
-| `valley` | ready settings: mountain valley with terrain-hugging fog, shadowed clouds, planted spruces, and overcast gouache look |
-| `island` | ready settings: backlit rock island over calm water with dark near crags, one red accent, and wash/gouache look |
+| `island` | ready settings: backlit rock island over calm water with dark near crags, one crimson accent, and gouache look |
 
 Films and projects do not belong in this repository, nor do their tables, letters or drawings. They live in a folder of their own and call the program `rendom`. Scenes that tests need are in `tests/fixtures`.

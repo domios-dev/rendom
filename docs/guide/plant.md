@@ -4,16 +4,21 @@ Scatter trees, shrubs, and undergrowth across a landscape into deterministic .rt
 
 ## Example
 
+```text slope.land.json
+{"schema":"rendom.land/1","seed":17,"size":[280,280],"origin":[0,115],"grid":160,"wind_degrees":15,"focus":[{"at":[0,115],"radius":140,"cell":2.0}],"lod":{"min_cell":2.0,"max_cell":14,"tile_cells":8},"rings":[{"name":"land","radius":220,"texture_size":256}],"layers":[{"kind":"ridges","crests":[{"points":[[-140,215,54],[0,230,62],[140,210,50]],"slope_degrees":22,"concavity":1.15,"width":220,"spur_strength":0.10,"sharpness":0.80,"skyline_relief":0.06}],"river":{"points":[[-140,42],[0,46],[140,40]],"height":7.0,"width":20.0,"far_width":20.0,"depth":1.5,"bank":28.0},"valley_height":9.0,"slope_degrees":22,"concavity":1.15,"spur_strength":0.10,"spur_spacing":55.0,"sharpness":0.80,"skyline_relief":0.06,"warp":1.5,"blend":"replace"}],"material":{"preset":"mountain","snow_line":44}}
+```
+
 ```text forest.grow.json
-{"schema":"rendom.grow/1","seed":7,"bounds":[-60,-60,60,60],"flat_height_m":0.0,"paths":[{"name":"trail","points":[[0,-60],[0,60]],"half_width_m":5.0,"margin_m":2.0}],"species":[{"name":"spruce","layer":"canopy","variants":3,"count":40,"min_height_m":-5.0,"max_height_m":200.0,"max_slope_deg":35.0,"min_spacing_m":6.0,"scale_range":[0.8,1.25]}]}
+{"schema":"rendom.grow/1","seed":17,"bounds":[-140,-25,140,255],"water_level_m":8.5,"tree_line_m":35.0,"tree_line_fade_m":5.0,"rivers":[{"name":"river","points":[[-140,42],[0,46],[140,40]],"half_width_m":14.0,"margin_m":4.0}],"overrides":[{"kind":"clear","shape":"circle","at":[-55,0],"radius_m":55.0}],"species":[{"name":"spruce","layer":"canopy","variants":1,"count":240,"min_height_m":9.2,"max_height_m":38.0,"max_slope_deg":35.0,"min_spacing_m":6.5,"scale_range":[0.75,1.25],"sink_m":0.7}]}
 ```
 
 ```sh
-rendom scene plant --spec forest.grow.json --out out/forest --seed 7
+rendom model land slope.land.json --out slope.glb --maps maps --mask-size 160 --no-gpu
+rendom scene plant --spec forest.grow.json --heightmap maps/height16.png --elevation 5.5,62.1 --out out/forest
 ```
 
 ```json expect
-{"ok": true, "command": "scene plant", "data": {"dry_run": false, "total_placed": 40}}
+{"ok": true, "command": "scene plant", "data": {"dry_run": false}}
 ```
 
 ## Five values
@@ -28,7 +33,7 @@ Reference each written `.rtab` file and digest from a `copies` object in `scene.
 
 ## Picture
 
-Run `rendom guide plant --picture` to write `plant.png` from the example above (placed spruce counts and trail/spacing rejections from `rendom scene plant`).
+Run `rendom guide plant --picture` to write `plant.png` from the example above (spruces planted by elevation and slope above an open river, below bare rock).
 
 ## Usual mistake
 

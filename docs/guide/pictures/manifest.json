@@ -1,9 +1,9 @@
 {
   "air": {
-    "bytes": 50713,
-    "example_sha256": "8b966d966695c97f630aa6c9b070dffe90f8af3c8e2331f34f9cb26ba0001a32",
-    "height": 295,
-    "width": 166
+    "bytes": 50959,
+    "example_sha256": "c1ca9c219d4ed22d7b7fd035afc25faada2391a9661ed8d28a7e3fdf735f7a08",
+    "height": 159,
+    "width": 282
   },
   "backlight": {
     "bytes": 59908,
@@ -108,10 +108,10 @@
     "width": 540
   },
   "grow": {
-    "bytes": 51525,
-    "example_sha256": "a1ee318f72e37651912b7667828155c51275f756d15594dce6ac90bc2fe64dd3",
-    "height": 251,
-    "width": 141
+    "bytes": 50445,
+    "example_sha256": "f230ae7773871cda3c9692288c6a38fb694641b5dafca254890bcc0c1ff6f262",
+    "height": 187,
+    "width": 332
   },
   "joints": {
     "bytes": 22166,
@@ -198,10 +198,10 @@
     "width": 195
   },
   "plant": {
-    "bytes": 12989,
-    "example_sha256": "f46ab1f89ee93ee0b04dc517a33c10bcc2cc142d4ea45c0aec65d24064d0f3cb",
-    "height": 320,
-    "width": 540
+    "bytes": 56577,
+    "example_sha256": "35306285afdc72a5f8a078cfa4ee4e30d641a59308f5c2ee8793ad61beaa0b42",
+    "height": 159,
+    "width": 282
   },
   "play": {
     "bytes": 49885,
@@ -300,10 +300,10 @@
     "width": 166
   },
   "style": {
-    "bytes": 50922,
-    "example_sha256": "172bf3a74f0e17c55d130be132ce902ca1c7db02091a0ba68a309be98e8a16b8",
-    "height": 347,
-    "width": 195
+    "bytes": 52326,
+    "example_sha256": "33ed7ba0e7819b601c87d82fbdffc9c8faca3de4356191a11a20f92dd95b4569",
+    "height": 219,
+    "width": 390
   },
   "tables": {
     "bytes": 44867,

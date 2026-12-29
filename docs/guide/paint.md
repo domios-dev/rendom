@@ -16,11 +16,13 @@ rendom paint undo art.paint.json --name second
 
 ## Five values
 
-- **Brushes** (`rendom paint list --kind brushes`): `bristle`, `dry`, `ink`, `gouache`, `oil`, `chalk`, `airbrush`, `smear`, `eraser`, `watercolour`, and `lift`.
-- **Stamps** (`rendom paint list --kind stamps`): `moss`, `crack`, `rust`, `scratch`, `leaf`, `mud`, `drop`, `stain`, or PNG folders via `cut-sheet`.
+- **Paint into models (primary)**: `rendom paint model ROCK.glb --out OUT.glb --strokes 200 --flow auto --loose 0.4` bakes 3-scale directional strokes into `.glb` maps.
+- **Brushes & stamps** (`rendom paint list`): `bristle`, `dry`, `ink`, `gouache`, `oil`, `chalk`, `airbrush`, `smear`, `eraser`, `watercolour`, `lift`, and stamp packs.
 - **Places** (`--where`): `all`, `part:<name>`, `top`, `bottom`, `side`, `edges`, `upper-edges`, `cracks`, `under-ledges`, `rain-runs`, `lit`, `ground`; combine with `+`, `,`, `!`.
-- **Recipes** (`rendom paint recipe`): `old`, `dusty`, `wet`, `mossy`, `rusty`, `sunbleached`, and `hand-painted`; every recipe expands into undoable strokes.
-- **History & tiles**: strokes save in JSON with `--seed`, write `before_after` PNGs, undo cleanly, and export `rendom.paint.tile/1` via `export-tile`.
+- **Recipes & layers**: `rendom paint recipe` (`old`, `dusty`, `wet`, `mossy`, `rusty`, `hand-painted`) expands into undoable strokes; `film.picture_strokes` attaches baked land/sky paint layers under `gouache`.
+- **Still overpaint (exception)**: for one static frame only, capture via `rendom shot paint start`, then run `rendom shot paint auto LOOK.png --from DIR --out OUT.png`.
+
+Put strokes into the models (`--strokes 160`–`240`, `--part NAME` on multi-material terrain) so brushwork moves cleanly with the camera and leaves ~30% quiet surface for the look (`rendom guide pictures`). For static stills, always pass `--from DIR` on `shot paint auto` (`--strokes 400`–`700` on open dunes, `--loose 0.36`) so dark silhouettes stay razor-clean.
 
 ## Picture
 
@@ -28,4 +30,4 @@ Run `rendom guide paint --picture` to write `paint.png`.
 
 ## Usual mistake
 
-- Passing pixels instead of places on a model: use `--where cracks` with `--size 0.04m`, or `--out copy.glb` when experimenting.
+- Omitting `--part` on terrain in `paint model` or painting over moving shots: scope terrain strokes with `--part`, and reserve `shot paint auto` for stills.

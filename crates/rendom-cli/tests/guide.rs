@@ -1740,6 +1740,9 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
             if all_lines.iter().any(|l| l.contains("actor.glb")) && !temp.path().join("actor.glb").exists() {
                 std::fs::write(temp.path().join("actor.glb"), minimal_rigged_retarget_glb()).unwrap();
             }
+            if blocks.iter().any(|b| b.body.contains("traveller_far.glb")) && !temp.path().join("traveller_far.glb").exists() {
+                std::fs::copy(repo_root().join("examples/desert/traveller_far.glb"), temp.path().join("traveller_far.glb")).unwrap();
+            }
             for line in lines {
                 let args = split_cmd(line);
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1873,6 +1876,9 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
             }
             if all_lines.iter().any(|l| l.contains("actor.glb")) && !temp.path().join("actor.glb").exists() {
                 std::fs::write(temp.path().join("actor.glb"), minimal_rigged_retarget_glb()).unwrap();
+            }
+            if blocks.iter().any(|b| b.body.contains("traveller_far.glb")) && !temp.path().join("traveller_far.glb").exists() {
+                std::fs::copy(repo_root().join("examples/desert/traveller_far.glb"), temp.path().join("traveller_far.glb")).unwrap();
             }
             for line in lines {
                 let step = split_cmd(line);
@@ -3064,6 +3070,9 @@ fn make_guide_pictures() {
                 if lines.iter().any(|l| l.contains("actor.glb")) && !temp.path().join("actor.glb").exists() {
                     std::fs::write(temp.path().join("actor.glb"), minimal_rigged_retarget_glb()).unwrap();
                 }
+                if blocks.iter().any(|b| b.body.contains("traveller_far.glb")) && !temp.path().join("traveller_far.glb").exists() {
+                    std::fs::copy(repo_root().join("examples/desert/traveller_far.glb"), temp.path().join("traveller_far.glb")).unwrap();
+                }
                 ran_sh = true;
                 for line in lines {
                     let args = split_cmd(line);
@@ -3109,12 +3118,61 @@ fn make_guide_pictures() {
             let env: Value = serde_json::from_str(last_stdout.as_deref().unwrap().trim()).unwrap();
             render_json_card("PLAYBACK FRAME CACHE LIMITS", "rendom cache limit", &env)
         } else if topic == "plant" {
-            let env: Value = serde_json::from_str(last_stdout.as_deref().unwrap().trim()).unwrap();
-            render_json_card(
-                "PLANT ECOLOGICAL FOREST TABLES",
-                "rendom scene plant --spec forest.grow.json --out out/forest --seed 7",
-                &env,
-            )
+            let tree = run_rendom(
+                &["model", "tree", "--kind", "spruce", "--seed", "7", "--height", "10", "--out", "spruce.glb"],
+                Some(temp.path()),
+            );
+            assert_eq!(tree.code, 0, "plant: model tree failed: {}", tree.stdout);
+            let slope_path = temp.path().join("slope.glb");
+            let spruce_path = temp.path().join("spruce.glb");
+            let slope_bytes = std::fs::read(&slope_path).unwrap();
+            let spruce_bytes = std::fs::read(&spruce_path).unwrap();
+            let rtab_bytes = std::fs::read(temp.path().join("out/forest/spruce.rtab")).unwrap();
+            let slope_mesh = rendom_mesh::Mesh::read(&slope_path).unwrap();
+            let spruce_mesh = rendom_mesh::Mesh::read(&spruce_path).unwrap();
+            let [smin, smax] = slope_mesh.bounds;
+            let [tmin, tmax] = spruce_mesh.bounds;
+            let ssz = [smax[0] - smin[0], smax[1] - smin[1], smax[2] - smin[2]];
+            let sat = [0.5 * (smin[0] + smax[0]), 0.5 * (smin[1] + smax[1]), 0.5 * (smin[2] + smax[2])];
+            let tsz = [tmax[0] - tmin[0], tmax[1] - tmin[1], tmax[2] - tmin[2]];
+            let scene = json!({
+                "schema": "rendom.scene/1",
+                "name": "plant_demo",
+                "frame": [1920, 1080],
+                "seed": 17,
+                "models": {
+                    "spruce": [{
+                        "name": "spruce_m",
+                        "class": "tree",
+                        "size": tsz,
+                        "at": [0.0, 0.0, 0.5 * tsz[2]],
+                        "look": "tmat",
+                        "build": {"kind": "mesh", "file": "spruce.glb", "digest": Digest::of(&spruce_bytes).to_string()}
+                    }]
+                },
+                "objects": [
+                    {"name": "slope", "class": "free", "size_reason": "slope", "size": ssz, "at": sat, "hangs": "terrain", "look": "smat", "into": ["river", "forest"], "build": {"kind": "mesh", "file": "slope.glb", "digest": Digest::of(&slope_bytes).to_string()}},
+                    {"name": "river", "class": "stage", "size": [280, 280, 0.2], "at": [0, 115, 6.9], "hangs": "river", "look": "wmat", "build": {"kind": "plane"}},
+                    {"name": "forest", "class": "free", "size_reason": "forest", "size": [280, 280, 90], "at": [0, 0, 0], "hangs": "planted", "into": ["river"], "look": "fmat", "build": {"kind": "copies", "of": ["spruce"], "table": {"file": "out/forest/spruce.rtab", "digest": Digest::of(&rtab_bytes).to_string()}}}
+                ],
+                "looks": {
+                    "smat": {"kind": "material.mesh", "values": {"tint": [0.44, 0.50, 0.38], "roughness": [0.95]}},
+                    "tmat": {"kind": "material.mesh", "values": {"tint": [0.85, 0.92, 0.85], "roughness": [0.92]}},
+                    "fmat": {"kind": "material.plain", "values": {"colour": [0.1, 0.16, 0.1]}},
+                    "wmat": {"kind": "material.water", "values": {"colour": [0.14, 0.24, 0.34], "ripple_height": [0.015]}},
+                    "sun": {"kind": "light.key", "values": {"direction": [-0.82, -0.32, 0.48], "colour": [1.0, 0.90, 0.74], "strength": [2.8]}},
+                    "sky": {"kind": "light.sky", "values": {"low": [0.62, 0.72, 0.84], "high": [0.18, 0.32, 0.54], "fill": [0.16, 0.20, 0.24]}}
+                },
+                "shots": [{"name": "s1", "from": 0, "to": 2, "shutter": 0, "camera": [{"at": 0, "pos": [-55, -8, 30], "target": [15, 135, 28], "vfov": 36}]}]
+            });
+            std::fs::write(temp.path().join("scene.json"), serde_json::to_string_pretty(&scene).unwrap()).unwrap();
+            std::fs::write(temp.path().join("time.json"), r#"{"rate":[24,1],"end":96000,"strikes":{}}"#).unwrap();
+            let frame = run_rendom(
+                &["frame", "--scene", "scene.json", "--at", "0f", "--quality", "fast_half", "--out", "out/plant.png"],
+                Some(temp.path()),
+            );
+            assert_eq!(frame.code, 0, "plant: frame failed:\nstdout: {}\nstderr: {}", frame.stdout, frame.stderr);
+            read_png(&temp.path().join("out/plant.png")).unwrap()
         } else {
             // the example may draw several pictures; the last command tells which one it is about
             let told = last_stdout.as_deref().and_then(|out| serde_json::from_str::<Value>(out.trim()).ok());
@@ -3362,6 +3420,9 @@ fn every_sh_example_runs_in_powershell_and_sh() {
                 }
                 if lines.iter().any(|l| l.contains("actor.glb")) && !dir.join("actor.glb").exists() {
                     std::fs::write(dir.join("actor.glb"), minimal_rigged_retarget_glb()).unwrap();
+                }
+                if blocks.iter().any(|b| b.body.contains("traveller_far.glb")) && !dir.join("traveller_far.glb").exists() {
+                    std::fs::copy(repo_root().join("examples/desert/traveller_far.glb"), dir.join("traveller_far.glb")).unwrap();
                 }
             };
 
