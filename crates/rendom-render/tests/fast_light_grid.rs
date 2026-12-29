@@ -251,3 +251,76 @@ fn light_grid_emissive_room_smooth_and_staleness_lifecycle() {
     let _ = r_stale.finish(ss).unwrap();
     GPU.check().unwrap();
 }
+
+#[test]
+fn froxel_narrow_spot_beam_is_smooth_and_deterministic() {
+    let folder = tempfile::tempdir().unwrap();
+    let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+    let quality = Quality {
+        size: [320, 180],
+        ..Quality::named(Quality::FAST).unwrap()
+    };
+
+    // Narrow 15-degree spotlight shining right (+X) across froxel: 1 dusk fog, with a
+    // vertical wall at x = +12 blocking the right half of the beam.
+    let spec = json!({
+        "schema": "rendom.scene/1",
+        "name": "narrow_spot_froxel",
+        "frame": [16, 9],
+        "seed": 5,
+        "looks": {
+            "dark": {"kind": "material.plain", "values": {"colour": [0.02, 0.02, 0.03], "roughness": 0.9}},
+            "fog":  {"kind": "air.fog", "values": {"colour": [0.02, 0.03, 0.06], "dense": 0.03, "haze": 0.008, "height": 20.0, "floor": 0.0, "forward": 0.65, "froxel": 1}},
+            "beam": {"kind": "light.spot", "values": {"place": [-8.0, 20.0, 6.0], "target": [18.0, 20.0, 6.0], "strength": 30.0, "colour": [1.0, 0.85, 0.45], "angle": 15.0, "beam": 65.0, "edge": 0.45}},
+            "finish": {"kind": "picture.finish", "values": {"bloom": 0.0, "grain": 0.0}}
+        },
+        "objects": [
+            {"name": "ground",  "class": "stage", "at": [0.0, 20.0, -0.5], "size": [100.0, 100.0, 1.0], "look": "dark"},
+            {"name": "blocker", "class": "stage", "at": [6.0, 20.0, 6.0],  "size": [0.5, 16.0, 14.0], "look": "dark"}
+        ],
+        "shots": [{"name": "s1", "from": 0, "to": 1, "shutter": 0, "camera": [
+            {"at": 0, "pos": [0.0, -8.0, 6.0], "target": [0.0, 20.0, 6.0], "vfov": 42}
+        ]}]
+    });
+
+    let scene = Scene::read("scene.json", &spec.to_string()).unwrap();
+    let film = Film { scene: &scene, time: &time, folder: folder.path() };
+    let mut r = Renderer::new(&GPU, film, &quality).unwrap();
+    let s0 = r.start(0).unwrap();
+    let px0 = r.finish(s0).unwrap().picture.pixels().as_u8().unwrap().to_vec();
+    let s1 = r.start(0).unwrap();
+    let px1 = r.finish(s1).unwrap().picture.pixels().as_u8().unwrap().to_vec();
+    assert_eq!(px0, px1, "narrow froxel spot beam must be bit-identical across frames");
+
+    // Sample horizontal profile along beam centerline (y = 90) across the lit span x in [105..195]
+    // (strictly between the spotlight apex at x ~ 93 and the blocker wall at x ~ 210):
+    // a smooth cone has every pixel lit with small adjacent steps (no string of bright beads).
+    let (w, y) = (320usize, 90usize);
+    let mut min_r = 1.0f64;
+    let mut max_r = 0.0f64;
+    let mut max_adj = 0.0f64;
+    let mut prev = f64::from(px0[3 * (y * w + 105)]) / 255.0;
+    for x in 105..195 {
+        let rv = f64::from(px0[3 * (y * w + x)]) / 255.0;
+        min_r = min_r.min(rv);
+        max_r = max_r.max(rv);
+        max_adj = max_adj.max((rv - prev).abs());
+        prev = rv;
+    }
+    assert!(
+        min_r > 0.15 && max_adj < 0.08,
+        "narrow spot beam must be continuous without dark bead gaps: min_r={min_r:.3}, max_r={max_r:.3}, max_adj={max_adj:.3}"
+    );
+
+    // Behind the blocker wall (x in [245..290], y = 90) the beam must be shadowed cleanly.
+    let mut behind_sum = 0.0f64;
+    for x in 245..290 {
+        behind_sum += f64::from(px0[3 * (y * w + x)]) / 255.0;
+    }
+    let behind_r = behind_sum / 45.0;
+    assert!(
+        behind_r < min_r * 0.4,
+        "beam must be shadowed behind blocker wall: behind_r={behind_r:.3}, lit_min_r={min_r:.3}"
+    );
+    GPU.check().unwrap();
+}
