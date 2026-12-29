@@ -71,12 +71,13 @@ pub use grow::{
     skin_skeleton_to_glb, write_bones_json,
 };
 pub use land::{
-    BakedRingTextures, BaseForm, BlendMode, CpuOnlyHooks, DualHeightField, DuneStyle,
-    ErosionParams, FocusZone, HeightGrid, HeightPicture, LAND_SCHEMA, LandGpuHooks, LandOutput,
-    LandReport, LandSpec, LayerSpec, LodConfig, MaterialPreset, MaterialSpec, MeshBuild, NoiseMode,
+    AeolianMode, BakedRingTextures, BaseForm, BlendMode, ComposeMaskKind, CpuOnlyHooks,
+    DualHeightField, DuneStyle, ErosionParams, FocusZone, GravityMode, GrowthKind, HeightGrid,
+    HeightPicture, LAND_SCHEMA, LandGpuHooks, LandOutput, LandReport, LandSpec, LayerSpec,
+    LodConfig, MaterialPreset, MaterialSpec, MeshBuild, NoiseMode, OverhangBake, OverhangKind,
     ResolvedMaterial, RingConfig, RingReport, ScatterOutput, ScatterSpec, TerrainIntegrity,
-    build_land, build_land_with_hooks, export_maps_dir, read_land_spec, verify_terrain_integrity,
-    write_height16_png,
+    build_land, build_land_with_hooks, export_maps_dir, measure_skyline_error, read_land_spec,
+    verify_terrain_integrity, verify_terrain_integrity_with_bend, write_height16_png,
 };
 pub use light::{Light, Limit, auto_light, light};
 pub use maps::{Maps, maps};

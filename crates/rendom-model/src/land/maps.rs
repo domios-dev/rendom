@@ -471,6 +471,20 @@ pub fn bake_ring_textures(
                     col = lerp3(col, [0.85, 0.89, 0.95], total_snow);
                 }
 
+                // When a `SunWeather` layer ran, visibly separate sun-baked weathered ochre scree
+                // on lit faces from frost-locked cool rock & persistent snow on shaded faces!
+                if let Some(sun_exp) = hf.sun_at(x, y) {
+                    let warm_scree = [0.62, 0.42, 0.26];
+                    let cool_crag = [0.22, 0.26, 0.34];
+                    let frost_snow = [0.84, 0.89, 0.96];
+                    let lit_w = smoothstep(0.42, 0.85, sun_exp);
+                    let shade_w = 1.0 - smoothstep(0.06, 0.42, sun_exp);
+                    col = lerp3(col, warm_scree, 0.48 * lit_w);
+                    col = lerp3(col, cool_crag, 0.42 * shade_w);
+                    let shade_snow = shade_w * smoothstep(0.28, 0.72, height_m) * (1.0 - smoothstep(42.0, 68.0, slope_deg));
+                    col = lerp3(col, frost_snow, 0.85 * shade_snow);
+                }
+
                 // Subtle macro grain & baked crevice AO so troughs and gullies read richly.
                 let var = 1.0 + 0.055 * grain;
                 let ao_mul = 1.0 - mat.ao_strength * (1.0 - ao);

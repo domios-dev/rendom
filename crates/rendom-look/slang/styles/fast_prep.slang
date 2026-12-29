@@ -1,0 +1,402 @@
+// Fast style prepasses for Way::Fast (runs at half & quarter resolution so 4K styles stay <= 3 ms):
+//   GATHER_HALF : half-res borders + half-res MacroSample from full-res hits/shown/linear/share
+//   EDGES_SEP   : 2-pass separable 1D Gaussian border filter at half-res -> FastEdges (replaces 11x11 2D loop)
+//   MACRO_SEP   : 2-pass separable 1D bilateral macro surface filter at quarter-res -> MacroSample
+import film;
+import hit;
+import piece;
+#include "records.slang"
+#include "shown.slang"
+
+struct FastPrep
+{
+    uint2 full_size;
+    uint2 half_size;
+    uint2 qtr_size;
+    float pixel;        // camera pixel_size(1.0, full_size.y)
+    float detail_pixel; // camera pixel_size(1.0, 1920)
+    float unit;         // full_size.y / 1920.0
+    float focus;        // steady per-shot depth scale
+    uint  objects;
+    uint  _pad;
+    uint4 spared;
+};
+ConstantBuffer<FastPrep> prep;
+
+#if GATHER_HALF
+struct FastHit
+{
+    float3 place;
+    float distance;
+    uint normal_oct;
+    uint object;
+    uint row;
+    uint colour_packed;
+};
+struct FastShown
+{
+    uint2 colour_rough;
+    uint2 glow_metal;
+    uint normal_oct;
+    uint mirror_chalk_lamp;
+};
+float3 fastPrepUnpackOct16(uint packed)
+{
+    float2 p = max(float2(int2(int(packed) << 16, int(packed)) >> 16) / 32767.0, -1.0);
+    float3 n = float3(p, 1.0 - abs(p.x) - abs(p.y));
+    float back = max(-n.z, 0.0);
+    n.xy -= select(n.xy >= 0.0, float2(back), float2(-back));
+    return normalize(n);
+}
+float4 fastPrepUnpackHalf4(uint2 p)
+{
+    return float4(
+        f16tof32(p.x & 0xffffu),
+        f16tof32(p.x >> 16u),
+        f16tof32(p.y & 0xffffu),
+        f16tof32(p.y >> 16u)
+    );
+}
+StructuredBuffer<FastHit> hits;
+#include "rest.slang"
+StructuredBuffer<PieceNow> now;
+StructuredBuffer<FastShown> shown;
+StructuredBuffer<float3> light;
+StructuredBuffer<float> share;
+RWStructuredBuffer<Border> half_borders;
+RWStructuredBuffer<MacroSample> half_macro;
+
+float3 home_of_at(uint at)
+{
+    FastHit h = hits[at];
+    if (h.row == NO_PIECE) return h.place;
+    PieceRest r = restOf(h.row);
+    PieceNow n = now[pieceRow(h.row)];
+#if COPY_BITS
+    if (isInCopy(h.row))
+    {
+        CopyRest k = copy_rest[pieceRow(h.row)];
+        PieceRest body = rest[storedRow(h.row)];
+        float3 m_grown = n.size / max(rest[pieceRow(h.row)].full_size, float3(1e-8));
+        float3 local_p = rotateBack(body.rest_turn, rotateBack(n.turn, leanBy(-k.lean, h.place - n.place)) / max(m_grown, float3(1e-8)) - body.rest_place * k.scale);
+        return r.rest_place + rotate(r.rest_turn, local_p);
+    }
+#endif
+    float3 p = rotateBack(n.turn, h.place - pieceMiddle(r, n));
+    float3 grown = n.size / max(r.full_size, float3(1e-8));
+    return r.rest_place + rotate(r.rest_turn, p / max(grown, float3(1e-8)));
+}
+
+struct Side { float3 place; float distance; float3 normal; uint object; uint row; uint at; };
+Side side_of(uint at)
+{
+    FastHit fh = hits[at];
+    float3 n = fh.distance >= 0.0 ? fastPrepUnpackOct16(fh.normal_oct) : float3(0.0, 0.0, 1.0);
+    return { fh.place, fh.distance, n, fh.object, fh.row, at };
+}
+
+bool is_away(uint at) { return hits[at].row != NO_PIECE && distance(home_of_at(at), hits[at].place) > 0.05; }
+
+void check_border(Side a, uint2 to, uint way, inout Border sum)
+{
+    if (any(to >= prep.full_size)) return;
+    Side b = side_of(to.y * prep.full_size.x + to.x);
+    bool sky_a = a.distance < 0.0, sky_b = b.distance < 0.0;
+    if (sky_a && sky_b) return;
+    bool a_near = sky_b || (!sky_a && a.distance <= b.distance);
+    Side near = a_near ? a : b;
+    if (near.object != 0 && any(prep.spared == near.object)) return;
+    float jump = 1000.0, crease = 0.0;
+    if (!sky_a && !sky_b)
+    {
+        float3 d = b.place - a.place;
+        jump = min(abs(dot(a.normal, d)), abs(dot(b.normal, d)));
+        crease = smoothstep(0.15, 0.45, 1.0 - dot(a.normal, b.normal));
+    }
+    // Half-res spacing is 2 full pixels, so scale jump threshold accordingly.
+    // On the same mesh (`a.object == b.object`), require a genuine silhouette depth jump (6% of distance)
+    // so grazing micro-ripples never emit false dark outline smudges.
+    float pixel = 2.0 * prep.pixel * near.distance;
+    float min_jump = (!sky_a && !sky_b && a.object == b.object) ? max(3.0 * pixel, 0.06 * near.distance) : 1.5 * pixel;
+    float outline = smoothstep(min_jump, max(min_jump * 2.5, 5.0 * pixel), jump);
+    float joint = a.row != b.row || a.object != b.object ? 1.0 - outline : 0.0;
+    crease *= 1.0 - outline;
+    if ((joint > 0.0 || crease > 0.0 || outline > 0.0) && !sky_a && !sky_b && is_away(near.at))
+    {
+        joint = crease = 0.0;
+        outline *= smoothstep(0.6, 2.5, jump);
+    }
+    if (outline > 0.0 && near.row != NO_PIECE && is_away(near.at))
+    {
+        float3 size = restOf(near.row).full_size;
+        outline *= lerp(0.30, 1.0, smoothstep(6.0, 22.0, max(size.x, max(size.y, size.z)) / pixel));
+    }
+    if (near.row != NO_PIECE && !sky_a && !sky_b && a.object == b.object)
+    {
+        float alone = drawn_alone(width_of(restOf(near.row).full_size) / pixel);
+        outline *= alone; joint *= alone; crease *= alone;
+    }
+    float weight = outline + 0.05 * (joint + crease);
+    if (weight <= 0.0) return;
+    sum.outline[way] += outline;
+    sum.joint[way] += joint;
+    sum.crease[way] += crease;
+    sum.jump += weight * log2(1.0 + jump);
+    sum.depth += weight * near.distance;
+    sum.home += weight * home_of_at(near.at);
+    sum.weight += weight;
+}
+
+[shader("compute")] [numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= prep.half_size)) return;
+    uint2 fp = min(id.xy * 2u, prep.full_size - 1u);
+    uint full_at = fp.y * prep.full_size.x + fp.x;
+    uint half_at = id.y * prep.half_size.x + id.x;
+
+    Side h = side_of(full_at);
+    bool sky = h.distance < 0.0;
+
+    Border b = { float2(0), float2(0), float2(0), 0, 0, float3(0), 0 };
+    check_border(h, fp + uint2(2, 0), 0, b);
+    check_border(h, fp + uint2(0, 2), 1, b);
+    half_borders[half_at] = b;
+
+    MacroSample m;
+    if (sky)
+    {
+        m = { float3(0), -1.0, float3(0), 0.0, light[full_at], 0u };
+    }
+    else
+    {
+        float3 alb_lin = max(fastPrepUnpackHalf4(shown[full_at].colour_rough).xyz, float3(0.0));
+        float3 alb = pow(saturate(alb_lin), 1.0 / 2.2);
+        m = { normalize(h.normal + 1e-6), h.distance, alb, share[full_at], light[full_at], h.object };
+    }
+    half_macro[half_at] = m;
+}
+#endif
+
+#if EDGES_SEP
+// Separable 1D Gaussian blur on half-res borders (replaces 11x11=121-tap 2D loop with 7+7=14 half-res taps!).
+static const float NO_EDGE_VAL = 1000.0;
+
+float from_line_fast(float2 found, float width)
+{
+    float g = length(found);
+    if (g < 0.02) return NO_EDGE_VAL;
+    return width * sqrt(2.0 * max(0.0, -log(g)));
+}
+float from_fine_line_fast(float2 found, float width)
+{
+    return from_line_fast(found * (1.0 - smoothstep(1.15, 1.7, length(found))), width);
+}
+
+StructuredBuffer<Border> borders_in;
+#if AXIS == 0
+RWStructuredBuffer<Border> borders_out;
+#else
+RWStructuredBuffer<FastEdges> edges_out;
+#endif
+
+[shader("compute")] [numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= prep.half_size)) return;
+    // Half-res width matches full-res `max(1.6 * unit, 0.8)` divided by 2.
+    float width = max(0.8 * prep.unit, 0.55);
+    int reach = clamp(int(ceil(2.4 * width)), 2, 4);
+    float inv_2w2 = 0.5 / (width * width);
+
+    float2 outline = float2(0.0), joint = float2(0.0), crease = float2(0.0);
+    float jump = 0.0, depth = 0.0, sum = 0.0, crowd = 0.0, grid = 0.0, all_n = 0.0;
+    float3 home = float3(0.0);
+
+    for (int d = -reach; d <= reach; ++d)
+    {
+        int2 q = int2(id.xy) + (AXIS == 0 ? int2(d, 0) : int2(0, d));
+        if (any(q < 0) || any(q >= int2(prep.half_size))) continue;
+        all_n += 1.0;
+        Border b = borders_in[uint(q.y) * prep.half_size.x + uint(q.x)];
+        if (b.weight <= 0.0 && b.jump <= 0.0 && all(b.outline == 0.0) && all(b.joint == 0.0) && all(b.crease == 0.0)) continue;
+
+        float fd = float(d);
+        float k0 = exp(-fd * fd * inv_2w2);
+        float k1 = exp(-(fd + 0.5) * (fd + 0.5) * inv_2w2);
+        float2 k = AXIS == 0 ? float2(k1, k0) : float2(k0, k1);
+        float w = 0.5 * (k0 + k1);
+
+        outline += k * b.outline;
+        joint   += k * b.joint;
+        crease  += k * b.crease;
+        jump    += w * b.jump;
+        depth   += w * b.depth;
+        home    += w * b.home;
+        sum     += w * b.weight;
+#if AXIS == 0
+        // Stash 1D crowd/grid densities into unused sign-free accumulators? Better: compute crowd from outline/joint lengths in AXIS 1.
+        crowd += length(b.outline);
+        grid  += length(b.joint + b.crease);
+#endif
+    }
+
+    uint out_at = id.y * prep.half_size.x + id.x;
+#if AXIS == 0
+    // Pack horizontal crowd/grid into nothing extra — approximate crowd/grid cleanly on vertical pass from blurred magnitudes.
+    Border out_b = { outline, joint, crease, jump, depth, home, sum };
+    borders_out[out_at] = out_b;
+#else
+    if (sum <= 0.0)
+    {
+        edges_out[out_at] = { NO_EDGE_VAL, NO_EDGE_VAL, NO_EDGE_VAL, 0, 0, 0, 1, 0, float3(0), 0 };
+        return;
+    }
+    // Separable Gaussian normalization matches 2D `even = 1 / (2.50663 * width)` per axis, scaled back to 1920-row pixels.
+    float norm = 1.0 / (2.50663 * width);
+    float back = 2.0 / max(prep.unit, 1e-3);
+    float2 o_n = outline * norm;
+    float2 j_n = joint * norm;
+    float2 c_n = crease * norm;
+    float crowd_est = saturate(length(o_n) * 0.25);
+    float grid_est  = saturate(length(j_n + c_n) * 0.25);
+    edges_out[out_at] = {
+        back * from_line_fast(o_n, width),
+        back * from_fine_line_fast(j_n, width),
+        back * from_fine_line_fast(c_n, width),
+        crowd_est,
+        grid_est,
+        jump / sum,
+        depth / sum,
+        0.0,
+        home / sum,
+        0.0
+    };
+#endif
+}
+#endif
+
+#if MACRO_SEP
+// Separable 1D bilateral macro surface filter at quarter-res (~2.6% picture height, preserves 33-deg crests & 90-deg corners!).
+StructuredBuffer<MacroSample> macro_in;
+RWStructuredBuffer<MacroSample> macro_out;
+
+[shader("compute")] [numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= prep.qtr_size)) return;
+#if AXIS == 0
+    uint2 src_size = prep.half_size;
+    int2 center = min(int2(id.xy * 2u), int2(src_size) - 1);
+    float radius = clamp(0.026 * float(src_size.y), 3.0, 28.0);
+#else
+    uint2 src_size = prep.qtr_size;
+    int2 center = int2(id.xy);
+    float radius = clamp(0.026 * float(src_size.y), 2.0, 14.0);
+#endif
+    uint out_at = id.y * prep.qtr_size.x + id.x;
+#if AXIS == 0
+    // Pre-average the 2x2 half-res neighborhood into m0 so quarter-res macro never point-samples
+    // a single sub-ripple trough (eliminates 4x4 dot aliasing on grazing sand ripples).
+    MacroSample m_seed = macro_in[uint(center.y) * src_size.x + uint(center.x)];
+    if (m_seed.object == 0u || m_seed.depth < 0.0)
+    {
+        macro_out[out_at] = m_seed;
+        return;
+    }
+    float3 n_seed = normalize(m_seed.normal + 1e-6);
+    float d_tol0 = max(0.14 * m_seed.depth, 0.05 * prep.focus);
+    float3 n0_acc = n_seed;
+    float3 a0_acc = m_seed.albedo;
+    float  s0_acc = m_seed.share;
+    float3 l0_acc = m_seed.light;
+    float  w0_acc = 1.0;
+    [unroll]
+    for (int dy0 = 0; dy0 <= 1; ++dy0)
+    {
+        [unroll]
+        for (int dx0 = 0; dx0 <= 1; ++dx0)
+        {
+            if (dx0 == 0 && dy0 == 0) continue;
+            int2 q0 = min(center + int2(dx0, dy0), int2(src_size) - 1);
+            MacroSample mq0 = macro_in[uint(q0.y) * src_size.x + uint(q0.x)];
+            if (mq0.object != m_seed.object || mq0.depth < 0.0) continue;
+            if (abs(mq0.depth - m_seed.depth) > d_tol0) continue;
+            float3 nq0 = normalize(mq0.normal + 1e-6);
+            float w0 = smoothstep(0.35, 0.70, dot(n_seed, nq0));
+            if (w0 <= 0.001) continue;
+            n0_acc += w0 * nq0;
+            a0_acc += w0 * mq0.albedo;
+            s0_acc += w0 * mq0.share;
+            l0_acc += w0 * mq0.light;
+            w0_acc += w0;
+        }
+    }
+    float inv_w0 = 1.0 / w0_acc;
+    MacroSample m0 = {
+        length(n0_acc) > 1e-5 ? normalize(n0_acc) : n_seed,
+        m_seed.depth,
+        a0_acc * inv_w0,
+        s0_acc * inv_w0,
+        l0_acc * inv_w0,
+        m_seed.object
+    };
+#else
+    MacroSample m0 = macro_in[uint(center.y) * src_size.x + uint(center.x)];
+    if (m0.object == 0u || m0.depth < 0.0)
+    {
+        macro_out[out_at] = m0;
+        return;
+    }
+#endif
+
+    float3 n0 = normalize(m0.normal + 1e-6);
+    float3 a0 = m0.albedo;
+    float depth_tol = max(0.14 * m0.depth, 0.05 * prep.focus);
+
+    float3 n_sum = n0;
+    float  s_sum = m0.share;
+    float3 l_sum = m0.light;
+    float  w_all = 1.0;
+
+    float3 a_sum = a0;
+    float  wa_all = 1.0;
+
+    float step_px = max(radius * 0.25, 1.0);
+    for (int k = -4; k <= 4; ++k)
+    {
+        if (k == 0) continue;
+        int off = int(round(float(k) * step_px));
+        int2 q = clamp(center + (AXIS == 0 ? int2(off, 0) : int2(0, off)), int2(0), int2(src_size) - 1);
+        MacroSample mq = macro_in[uint(q.y) * src_size.x + uint(q.x)];
+        if (mq.object != m0.object || mq.depth < 0.0) continue;
+        if (abs(mq.depth - m0.depth) > depth_tol) continue;
+
+        float3 nq = normalize(mq.normal + 1e-6);
+        float w_ang = smoothstep(0.42, 0.74, dot(n0, nq));
+        if (w_ang <= 0.001) continue;
+
+        float t = float(k) * 0.25;
+        float w = w_ang * exp(-1.4 * t * t);
+        n_sum += w * nq;
+        s_sum += w * mq.share;
+        l_sum += w * mq.light;
+        w_all += w;
+
+        float w_col = smoothstep(1.15, 0.48, length(mq.albedo - a0));
+        float wa = w * w_col;
+        a_sum += wa * mq.albedo;
+        wa_all += wa;
+    }
+
+    float n_len = length(n_sum);
+    macro_out[out_at] = {
+        n_len > 1e-5 ? n_sum / n_len : n0,
+        m0.depth,
+        a_sum / wa_all,
+        s_sum / w_all,
+        l_sum / w_all,
+        m0.object
+    };
+}
+#endif
