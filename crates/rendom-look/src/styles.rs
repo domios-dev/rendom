@@ -466,6 +466,7 @@ const INK: &[Knob] = &[
     Knob::three("wave_bright", "sRGB", [0.0, 1.0], [0.490, 0.625, 0.310], "lighter sky-catching highlight colour behind the paint wave").fine(),
     Knob::three("wave_rim", "sRGB", [0.0, 1.0], [0.955, 0.975, 0.905], "thin light crest rim running just ahead of the torn paint wave front").fine(),
     Knob::three("wave_sky", "sRGB", [0.0, 1.0], [0.865, 0.935, 0.875], "horizon air tint behind the paint wave while upper sky stays paper").fine(),
+    Knob::number("freeze_time", "s", [0.0, 100000.0], 0.0, "when > 0, pins ink shader time to this second (for frozen camera turns)").fine(),
 ];
 
 /// Every style of the engine.

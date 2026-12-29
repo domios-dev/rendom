@@ -175,7 +175,8 @@ float ink_flow_noise(float2 uv, float2 vel, float t, float period, float2 scale,
 //   born on steep crests that stretches backward, opens holes, and dissolves within ~1 second.
 float3 ink_water(int2 p, Part part, float3 way, float3 paper_col)
 {
-    float t = picture.time;
+    float freeze_t = filmValue(LOOK_FREEZE_TIME);
+    float t = freeze_t > 0.0 ? freeze_t : picture.time;
     float wave_r = filmValue(LOOK_WAVE_RADIUS);
     float d_rel = part.depth / max(picture.focus, 0.05);
     float3 light_sum = float3(0.0);
@@ -654,7 +655,8 @@ float4 film_picture_ink_raw(uint2 pixel, FilmMoment moment)
             float fog_d = is_sky
                 ? clamp(240.0 / max(abs(way.z), 0.14), 160.0, 1200.0)
                 : clamp(d_rel * max(picture.focus, 8.0) * 0.60, 14.0, 320.0);
-            float3 fog_pos = picture.cam_pos.xyz + way * fog_d - picture.wind.xyz * picture.time;
+            float fog_t = filmValue(LOOK_FREEZE_TIME) > 0.0 ? filmValue(LOOK_FREEZE_TIME) : picture.time;
+            float3 fog_pos = picture.cam_pos.xyz + way * fog_d - picture.wind.xyz * fog_t;
             float scale_m = max(picture.pixel * fog_d * 110.0, 0.5);
             float wisp = smooth_noise(float3(fog_pos.x / (scale_m * 3.0), fog_pos.y / scale_m, fog_pos.z / (scale_m * 0.7)), 541u).height;
             float cov_s = saturate(eff_cov + 0.16 * wisp * smoothstep(0.04, 0.32, eff_cov));
