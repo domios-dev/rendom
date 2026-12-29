@@ -320,6 +320,7 @@ pub(crate) struct Fast<'a> {
     cold_columns: Option<[Kernel; 2]>,
     froxel_air: Option<air::FroxelAir>,
     water_reflection: bool,
+    clear_screen: bool,
     bounce_tints: Option<Kernel>,
     bounce_columns: [Kernel; 2],
     soft_shadows: Option<[Kernel; 2]>,
@@ -592,7 +593,9 @@ impl<'a> Fast<'a> {
         let cold_columns = look.fast_cold_fog();
         let volumetric_air = rendom_look::uses_volumetric_air(scene);
         let water_reflection = surf_specs.iter().any(|spec| spec.pass == "surface.water");
-        geometry.set_skip_unlit(!water_reflection);
+        let clear_screen = look.fast_clear_screen();
+        let need_refl = water_reflection || clear_screen;
+        geometry.set_skip_unlit(!need_refl);
         let surface_bounce = look.fast_surface_bounce();
         let soft_shadows = look.fast_soft_shadows();
         let shade_template = shade_source(
@@ -602,6 +605,7 @@ impl<'a> Fast<'a> {
             has_skins,
             has_cuts,
             water_reflection,
+            clear_screen,
             points.is_some(),
             volumetric_air,
             last.is_some(),
@@ -763,6 +767,7 @@ impl<'a> Fast<'a> {
             cold_columns,
             froxel_air,
             water_reflection,
+            clear_screen,
             bounce_tints,
             bounce_columns,
             soft_shadows,
@@ -832,8 +837,8 @@ impl<'a> Fast<'a> {
                     let mut shaders = Shaders::new(gpu, self.film.folder);
                     let source = shade_source(
                         &shaders, &self.look, self.geometry.has_meshes(),
-                        self.has_skins, self.geometry.has_cuts(), self.water_reflection, self.points.is_some(),
-                        self.froxel_air.is_some(), false,
+                        self.has_skins, self.geometry.has_cuts(), self.water_reflection, self.clear_screen,
+                        self.points.is_some(), self.froxel_air.is_some(), false,
                     ).define("LIGHT_VIEW", 1);
                     let sources = self.look.fast_shade_sources(source)?;
                     let mut kernels = shaders.kernels_of(&sources)?.into_iter();
@@ -1065,7 +1070,7 @@ impl<'a> Fast<'a> {
             mover.record(&mut passes, pieces, &moment)?;
         }
         self.geometry.begin(&mut passes, self.film, open, open)?;
-        self.geometry.set_fast_mode(true, self.water_reflection);
+        self.geometry.set_fast_mode(true, self.water_reflection || self.clear_screen);
         self.geometry.build(&mut passes, pieces, &moment)?;
         let skip_rows: &[(u32, u32)] = self.foliage.as_ref().map_or(&[], FastFoliage::owned_rows);
         let raster = self.geometry.raster_data_skip(&mut passes, skip_rows);
@@ -1912,7 +1917,7 @@ impl<'a> Fast<'a> {
             stage.bounce_objects > 0
                 && (raster.has_landed || raster.has_flying || raster.plane_count > 0)
         });
-        let has_unlit = self.water_reflection && raster.has_unlit;
+        let has_unlit = (self.water_reflection || self.clear_screen) && raster.has_unlit;
         let soft_shadows = self.soft_shadows.as_ref().filter(|_| {
             stage.soft_shadows[0] != u32::MAX
                 && (raster.has_landed || raster.has_flying || raster.plane_count > 0)
@@ -2174,7 +2179,7 @@ impl<'a> Fast<'a> {
                     shade = shade.read("dust_low", low).read("dust_high", high);
                 }
             }
-            if self.water_reflection {
+            if self.water_reflection || self.clear_screen {
                 shade = shade
                     .reflection_geometry(&raster, &stage, has_unlit)
                     .read("refl_view_hits", reflection_view.0)
@@ -2425,7 +2430,7 @@ fn resolve_source(shaders: &Shaders, copy_bits: u32, geometry: &Geometry, skins:
 }
 
 fn shade_source(
-    shaders: &Shaders, look: &Look<'_>, meshes: bool, skins: bool, cuts: bool, water: bool, points: bool, froxel_air: bool, style_share: bool,
+    shaders: &Shaders, look: &Look<'_>, meshes: bool, skins: bool, cuts: bool, water: bool, clear_screen: bool, points: bool, froxel_air: bool, style_share: bool,
 ) -> ShaderSource {
     let mut src = shaders.engine("fast/shade.slang")
         .define("MESHES", u32::from(meshes))
@@ -2434,6 +2439,7 @@ fn shade_source(
         .define("KEY_SHAFT_GRID", u32::from(look.fast_key_shafts()))
         .define("COLD_COLUMNS", u32::from(look.fast_cold_fog()))
         .define("WATER_REFLECTION", u32::from(water))
+        .define("CLEAR_SCREEN_TRACE", u32::from(clear_screen))
         .define("SOFT_SHADOWS", u32::from(look.fast_soft_shadows()))
         .define("POINTS", u32::from(points))
         .define("FROXEL_AIR", u32::from(froxel_air))

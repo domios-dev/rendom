@@ -187,6 +187,7 @@ param_block! {
         frame:  colour "linear", 0.0 to 1.0, [[0.012, 0.012, 0.013]], "colour of its back and its sides";
         offset_x: number "screens", -100.0 to 100.0, [0.0], "shifts the picture horizontally across the face; a track slides it like a scroll";
         offset_y: number "screens", -100.0 to 100.0, [0.0], "shifts the picture vertically along the face; a track slides it like a scroll";
+        clear:  number "share", 0.0 to 1.0, [0.0], "0 opaque screen, 1 clear glass showing the room behind where the picture is dark, with glowing edges";
     }
 }
 param_block! {

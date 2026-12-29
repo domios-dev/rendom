@@ -62,7 +62,7 @@ void main(uint3 id : SV_DispatchThreadID)
         o.radius = length(o.across + o.along);
         o.area = cell.x * cell.y;
         o.power = sum / 36.0 * (s.cast * l.cast * o.area);
-        o.thick = ONE_SIDE;
+        o.thick = s.clear > 0.0 ? (s.lies != 0 ? 0.0 : 0.5 * s.size.y) : ONE_SIDE;
     }
     else
 #endif

@@ -54,7 +54,8 @@ pub(crate) struct ScreenAt {
     cast: f32,
     offset_x: f32,
     offset_y: f32,
-    _pad: [f32; 3],
+    clear: f32,
+    _pad: [f32; 2],
 }
 
 const _: () = {
@@ -66,10 +67,10 @@ const _: () = {
 pub(crate) struct Screen {
     pub object: Name,
     pub look: Name,
-    lies: bool,
+    pub lies: bool,
     place: Vec3,
     turn: Turn,
-    size: Vec3,
+    pub size: Vec3,
     /// The pieces whose front it is, and how they move, if they do.
     pub rest: Vec<PieceRest>,
     pub moves: bool,
@@ -112,7 +113,15 @@ pub(crate) fn screens(scene: &Scene, strikes: &Strikes) -> Result<Vec<Screen>, E
         let Some(look) = look.filter(|look| look.kind.as_str() == kinds::SCREEN) else {
             continue;
         };
-        let mut screen = screen(object, shines)?;
+        let clear_glass = look
+            .values
+            .iter()
+            .any(|(name, v)| name.as_str() == "clear" && v.iter().any(|x| *x > 0.0))
+            || scene
+                .tracks
+                .keys()
+                .any(|k| k.as_str() == format!("{}.clear", object.look));
+        let mut screen = screen(object, shines, clear_glass)?;
         // A lamp has to be known here and not only on the card. A screen that an operator of the film moves is seen all the
         // same; only who asks for its light by name hears that there is none.
         if screen.moves
@@ -142,7 +151,7 @@ pub(crate) fn screens(scene: &Scene, strikes: &Strikes) -> Result<Vec<Screen>, E
     Ok(all)
 }
 
-fn screen(object: &Object, shines: bool) -> Result<Screen, Error> {
+fn screen(object: &Object, shines: bool, clear_glass: bool) -> Result<Screen, Error> {
     let rest = match object.pieces() {
         Some((table, _)) => table.pieces(object.id())?,
         None => Vec::new(),
@@ -160,7 +169,7 @@ fn screen(object: &Object, shines: bool) -> Result<Screen, Error> {
         rest,
         cells: Vec::new(),
     };
-    if shines && object.casts && object.seen != Seen::Mirror {
+    if shines && (object.casts || clear_glass) && object.seen != Seen::Mirror {
         screen.cells = cells(&screen, object)?;
     }
     Ok(screen)
@@ -302,7 +311,8 @@ impl Screen {
             cast: if self.cells.is_empty() { 0.0 } else { values.cast },
             offset_x: values.offset_x,
             offset_y: values.offset_y,
-            _pad: [0.0; 3],
+            clear: values.clear,
+            _pad: [0.0; 2],
         }
     }
 }

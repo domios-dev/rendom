@@ -26,7 +26,8 @@ struct ScreenAt
     float cast;         // light on what is around it; 0: none of its cells is a lamp
     float offset_x;     // scroll shift across the face, in whole screens
     float offset_y;     // scroll shift down the face, in whole screens
-    float3 _pad_s;
+    float clear;        // 0 opaque screen, 1 clear glass showing the room behind where dark
+    float2 _pad_s;
 };
 StructuredBuffer<ScreenAt> screens;
 
@@ -91,17 +92,59 @@ Surface screen(ScreenAt s, float3 place, float3 normal, float3 view, float pixel
     float3 p = rotateBack(s.turn, place - s.place), n = rotateBack(s.turn, normal), v = rotateBack(s.turn, view);
     // what the crack of a broken screen shows also looks forward, but it lies deeper
     bool front = s.lies != 0 ? n.z > 0.7 : n.y < -0.7 && p.y < -0.5 * s.size.y + max(0.02 * s.size.y, 0.002);
-    if (!front) return o;
-    o.colour = float3(0.004);
-    o.roughness = lerp(0.5, 0.04, sqrt(s.gloss));
-    o.mirror = 0.04 * s.gloss;
-    o.chalk = 0.0;
+    if (s.clear <= 0.0)
+    {
+        if (!front) return o;
+        o.colour = float3(0.004);
+        o.roughness = lerp(0.5, 0.04, sqrt(s.gloss));
+        o.mirror = 0.04 * s.gloss;
+        o.chalk = 0.0;
+        float2 at = s.lies != 0 ? float2(p.x, -p.y) : float2(p.x, -p.z);
+        // what a pixel covers here: as wide as it is, and longer the more it is seen from the side
+        float2 aside = s.lies != 0 ? float2(v.x, -v.y) : float2(v.x, -v.z);
+        float facing = max(abs(s.lies != 0 ? v.z : v.y), 0.01), far = length(aside);
+        aside = far > 1e-4 ? aside / far : float2(1.0, 0.0);
+        o.glow = screen_glow(s, at, aside * pixel / facing, float2(-aside.y, aside.x) * pixel);
+        return o;
+    }
+
+    float2 face_sz = s.lies != 0 ? s.size.xy : s.size.xz;
     float2 at = s.lies != 0 ? float2(p.x, -p.y) : float2(p.x, -p.z);
-    // what a pixel covers here: as wide as it is, and longer the more it is seen from the side
+    bool back = s.lies != 0 ? n.z < -0.7 : n.y > 0.7 && p.y > 0.5 * s.size.y - max(0.02 * s.size.y, 0.002);
+    if (!front && !back)
+    {
+        // Cut glass edge: catches external specular light and glows with trapped picture light.
+        o.colour = lerp(s.frame, float3(0.08, 0.14, 0.16), s.clear);
+        o.roughness = lerp(0.45, 0.06, s.clear);
+        o.mirror = lerp(0.04, 0.18, s.clear);
+        o.chalk = 0.0;
+        float2 border_at = clamp(at, -0.495 * face_sz, 0.495 * face_sz);
+        float2 blur_w = max(0.06 * face_sz, float2(pixel));
+        float3 edge_pic = screen_glow(s, border_at, float2(blur_w.x, 0.0), float2(0.0, blur_w.y));
+        float grazing = pow(1.0 - saturate(abs(dot(n, v))), 2.0);
+        o.glow = s.clear * (float3(0.72, 0.88, 0.96) * (0.45 + 0.55 * grazing) * max(s.bright, 0.35) + 0.85 * edge_pic);
+        return o;
+    }
+
+    o.colour = float3(0.004);
+    o.roughness = lerp(lerp(0.5, 0.04, sqrt(s.gloss)), 0.04, s.clear);
+    o.mirror = lerp(0.04 * s.gloss, max(0.04 * s.gloss, 0.055), s.clear);
+    o.chalk = 0.0;
     float2 aside = s.lies != 0 ? float2(v.x, -v.y) : float2(v.x, -v.z);
     float facing = max(abs(s.lies != 0 ? v.z : v.y), 0.01), far = length(aside);
     aside = far > 1e-4 ? aside / far : float2(1.0, 0.0);
-    o.glow = screen_glow(s, at, aside * pixel / facing, float2(-aside.y, aside.x) * pixel);
+    float3 pic_glow = screen_glow(s, at, aside * pixel / facing, float2(-aside.y, aside.x) * pixel);
+    if (back) pic_glow *= 0.8;
+
+    // Beveled glass perimeter catches light around the outer edge of the pane.
+    float2 edge_d = max(0.5 * face_sz - abs(at), 0.0);
+    float min_edge = min(edge_d.x, edge_d.y);
+    float rim_w = max(min(face_sz.x, face_sz.y) * 0.012, 2.0 * pixel);
+    float edge_rim = 1.0 - smoothstep(0.0, rim_w, min_edge);
+    float grazing = pow(1.0 - saturate(facing), 3.0);
+    float3 edge_tint = float3(0.72, 0.89, 0.98) * (0.35 + 0.65 * grazing) * max(s.bright, 0.35) + 0.55 * pic_glow;
+    o.glow = pic_glow + s.clear * edge_rim * edge_tint;
+    o.mirror = lerp(o.mirror, 0.24, s.clear * edge_rim);
     return o;
 }
 #endif
