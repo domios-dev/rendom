@@ -2031,3 +2031,116 @@ fn fast_bounce_closed_room_blocks_outdoor_sky() {
     );
     GPU.check().unwrap();
 }
+
+#[test]
+fn clear_screen_shows_room_behind_in_fast_and_look() {
+    let folder = tempfile::tempdir().unwrap();
+    let pics = folder.path().join("pictures");
+    std::fs::create_dir_all(&pics).unwrap();
+    // Left half black (shows the warm room behind), right half bright cyan (picture stays visible).
+    let (pw, ph) = (64_u32, 64_u32);
+    let mut raw = vec![0_u8; (pw * ph * 4) as usize];
+    for y in 0..ph {
+        for x in 0..pw {
+            let i = ((y * pw + x) * 4) as usize;
+            if x >= pw / 2 {
+                raw[i] = 20;
+                raw[i + 1] = 210;
+                raw[i + 2] = 240;
+            }
+            raw[i + 3] = 255;
+        }
+    }
+    let img = Image::from_u8(
+        Extent2D { width: pw, height: ph },
+        PixelFormat::Rgba8,
+        ColorSpace::Srgb,
+        raw,
+    )
+    .unwrap();
+    write_png(&pics.join("split.png"), &img, PngWriteOptions::default()).unwrap();
+
+    let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+    let make_scene = |clear: f32| {
+        json!({
+            "schema": "rendom.scene/1",
+            "name": "clear_screen_test",
+            "frame": [16, 9],
+            "seed": 7,
+            "looks": {
+                "warm_wall": {"kind": "material.plain", "values": {"colour": [0.85, 0.25, 0.08], "roughness": 0.8}},
+                "pane_screen": {
+                    "kind": "material.screen",
+                    "picture": {"source": "pictures/split.png"},
+                    "values": {"bright": 1.6, "gloss": 0.2, "cast": 2.0, "clear": clear}
+                },
+                "sun": {"kind": "light.key", "values": {"direction": [0.15, -0.8, 0.55], "colour": [1.0, 0.96, 0.9], "strength": 2.2}},
+                "sky": {"kind": "light.sky", "values": {"low": [0.15, 0.18, 0.22], "high": [0.1, 0.14, 0.2], "fill": [0.05, 0.05, 0.06]}},
+                "finish": {"kind": "picture.finish", "values": {"bounces": 2, "bloom": 0.0, "grain": 0.0}}
+            },
+            "objects": [
+                {"name": "back_wall", "class": "stage", "at": [0, 2.0, 1.2], "size": [6.0, 0.2, 4.0], "look": "warm_wall"},
+                {"name": "glass_plate", "class": "free", "at": [0, 0.0, 1.2], "size": [1.8, 0.03, 1.0], "casts": false, "look": "pane_screen"}
+            ],
+            "shots": [{"name": "s1", "from": 0, "to": 1, "shutter": 0, "camera": [
+                {"at": 0, "pos": [0.0, -2.0, 1.2], "target": [0.0, 0.0, 1.2], "vfov": 42}
+            ]}]
+        })
+    };
+
+    let sample_patch = |rgba: &[u8], w: u32, h: u32, fx: f32, fy: f32| -> [f32; 3] {
+        let cx = (fx * w as f32) as u32;
+        let cy = (fy * h as f32) as u32;
+        let mut acc = [0.0_f32; 3];
+        let mut n = 0.0_f32;
+        for dy in -2_i32..=2 {
+            for dx in -2_i32..=2 {
+                let x = (cx as i32 + dx).clamp(0, w as i32 - 1) as u32;
+                let y = (cy as i32 + dy).clamp(0, h as i32 - 1) as u32;
+                let i = ((y * w + x) * 4) as usize;
+                for c in 0..3 {
+                    acc[c] += rgba[i + c] as f32 / 255.0;
+                }
+                n += 1.0;
+            }
+        }
+        acc.map(|v| v / n)
+    };
+
+    for (label, quality) in [
+        ("fast", Quality { size: [320, 180], ..Quality::named(Quality::FAST).unwrap() }),
+        ("look", Quality { size: [320, 180], samples: 16, ..Quality::named("look").unwrap() }),
+    ] {
+        let draw = |clear: f32| {
+            let scene = Scene::read("scene.json", &make_scene(clear).to_string()).unwrap();
+            let film = Film { scene: &scene, time: &time, folder: folder.path() };
+            let mut r = Renderer::new(&GPU, film, &quality).unwrap();
+            r.set_picture_out(rendom_render::PictureOut::Rgba8).unwrap();
+            let s = r.start(0).unwrap();
+            let mut px = Vec::new();
+            r.finish_rgba8(s, &mut px).unwrap();
+            px
+        };
+        let opaque = draw(0.0);
+        let clear = draw(0.95);
+        let (w, h) = (320_u32, 180_u32);
+        // Left half of the plate (black in picture): opaque stays dark, clear reveals warm red wall behind!
+        let opq_left = sample_patch(&opaque, w, h, 0.38, 0.50);
+        let clr_left = sample_patch(&clear, w, h, 0.38, 0.50);
+        assert!(
+            opq_left[0] < 0.15,
+            "{label} opaque left should stay dark: {opq_left:?}"
+        );
+        assert!(
+            clr_left[0] > 0.35 && clr_left[0] > clr_left[2] * 1.6,
+            "{label} clear left must show warm red wall behind black picture pixels: {clr_left:?}"
+        );
+        // Right half of the plate (bright cyan in picture): cyan film remains clearly visible on clear glass!
+        let clr_right = sample_patch(&clear, w, h, 0.62, 0.50);
+        assert!(
+            clr_right[2] > 0.45 && clr_right[1] > 0.45,
+            "{label} clear right must keep bright cyan picture visible: {clr_right:?}"
+        );
+    }
+    GPU.check().unwrap();
+}

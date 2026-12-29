@@ -1538,7 +1538,12 @@ impl<'a> Look<'a> {
                 }
                 // a piece that grows shows more and more of its picture; its lamps grow with it
                 let grown: Vec3 = std::array::from_fn(|i| now.size[i] / rest.full_size[i]);
-                let own = std::array::from_fn(|i| cell.own[i] * grown[i]);
+                let shifted = if own.clear > 0.0 && !screen.lies {
+                    add(cell.own, rotate(cell.turn, [0.0, 0.5 * screen.size[1], 0.0]))
+                } else {
+                    cell.own
+                };
+                let own = std::array::from_fn(|i| shifted[i] * grown[i]);
                 let share = cell.share * dot(rest.colour, [0.2126, 0.7152, 0.0722]);
                 places.push(LampAt {
                     place: add(rest.middle(&now), rotate(now.turn, own)),
@@ -3023,6 +3028,22 @@ impl<'a> Look<'a> {
                 .objects
                 .iter()
                 .any(|object| object.casts && object.seen != rendom_scene::Seen::Mirror)
+    }
+
+    /// Whether any `material.screen` look in the scene uses clear glass (`clear > 0` or tracked).
+    pub fn fast_clear_screen(&self) -> bool {
+        let scene = self.film.scene;
+        scene.looks.iter().any(|(name, look)| {
+            look.kind.as_str() == kinds::SCREEN
+                && (look
+                    .values
+                    .iter()
+                    .any(|(k, v)| k.as_str() == "clear" && v.iter().any(|x| *x > 0.0))
+                    || {
+                        let track = format!("{name}.clear");
+                        scene.tracks.keys().any(|k| k.as_str() == track)
+                    })
+        })
     }
 
     /// Whether this scene can use the fast area visibility pass.
