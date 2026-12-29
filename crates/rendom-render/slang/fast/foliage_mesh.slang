@@ -2,9 +2,15 @@
 // Evaluates hierarchical length-preserving vertex wind + character brushing + mip-coverage-preserving
 // alphaMode: MASK cutout + pale-underside + backlit leaf translucency + aerial fog.
 #include "foliage_common.slang"
-
 #ifndef SHADOW_PASS
 #define SHADOW_PASS 0
+#endif
+#ifndef WRITE_STYLE
+#define WRITE_STYLE 0
+#endif
+#if !SHADOW_PASS && WRITE_STYLE
+#define FAST_HIT_ONLY
+#include "fast_gbuf.slang"
 #endif
 
 struct MeshDrawPush
@@ -53,6 +59,7 @@ struct VSOut
     nointerpolation float fade : TEXCOORD4;
     nointerpolation uint fade_mode : TEXCOORD5;
     float pale_lift : TEXCOORD6;
+    nointerpolation uint object_id : TEXCOORD7;
 };
 
 float4 projectSunShadow(float3 world_p)
@@ -279,6 +286,7 @@ VSOut vs_foliage_mesh(uint vid : SV_VertexID, uint iid : SV_InstanceID)
     o.fade = vis.fade;
     o.fade_mode = vis.mode;
     o.pale_lift = pale_lift;
+    o.object_id = inst.colour_meta.w;
     o.pos = dpush.shadow_pass != 0u ? projectSunShadow(world_p) : folProjectWorld(cam, world_p);
     return o;
 }
@@ -314,9 +322,20 @@ float sampleShadowPCF(float3 world_p, float3 world_n, float2 screen_xy)
 }
 #endif
 
+#if !SHADOW_PASS && WRITE_STYLE
+struct FSOut
+{
+    float4 color : SV_Target0;
+    float4 albedo_rough : SV_Target1;
+    uint2 meta : SV_Target2;
+};
+#endif
+
 [shader("fragment")]
 #if SHADOW_PASS
 void fs_foliage_mesh(VSOut inp)
+#elif WRITE_STYLE
+FSOut fs_foliage_mesh(VSOut inp)
 #else
 float4 fs_foliage_mesh(VSOut inp) : SV_Target0
 #endif
@@ -355,6 +374,14 @@ float4 fs_foliage_mesh(VSOut inp) : SV_Target0
     float eff_trans = dpush.translucency * (1.0 - 0.55 * mid_soft);
     float shadow_vis = sampleShadowPCF(inp.world_p, inp.world_n, inp.pos.xy);
     float3 col = folShade(light, inp.world_p, cam.eye, albedo, inp.world_n, eff_rough, eff_trans, 1.0, shadow_vis);
+#if WRITE_STYLE
+    FSOut o;
+    o.color = float4(col, 1.0);
+    o.albedo_rough = float4(albedo, eff_rough);
+    o.meta = uint2(fastPackOct16(normalize(inp.world_n)), inp.object_id);
+    return o;
+#else
     return float4(col, 1.0);
+#endif
 #endif
 }

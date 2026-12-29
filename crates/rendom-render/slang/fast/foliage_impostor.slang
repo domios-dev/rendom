@@ -2,9 +2,15 @@
 // Each far tree is 1 billboard quad (2 triangles) blending the 3 nearest hemi-octahedral views
 // with live directional sun lighting, sky hemisphere, aerial fog, and wind-gust lean.
 #include "foliage_common.slang"
-
 #ifndef SHADOW_PASS
 #define SHADOW_PASS 0
+#endif
+#ifndef WRITE_STYLE
+#define WRITE_STYLE 0
+#endif
+#if !SHADOW_PASS && WRITE_STYLE
+#define FAST_HIT_ONLY
+#include "fast_gbuf.slang"
 #endif
 
 struct ImpostorDrawPush
@@ -44,6 +50,7 @@ struct VSOut
     nointerpolation float4 turn : TEXCOORD3;
     nointerpolation float3 view_local : TEXCOORD4;
     nointerpolation float4 grid_fade : TEXCOORD5; // [grid, hemi, fade, mode]
+    nointerpolation uint object_id : TEXCOORD6;
 };
 
 float2 dirToHemiOct(float3 d)
@@ -111,6 +118,7 @@ VSOut vs_foliage_impostor(uint vid : SV_VertexID, uint iid : SV_InstanceID)
     o.turn = inst.turn;
     o.view_local = normalize(folQuatRotateBack(inst.turn, view_dir));
     o.grid_fade = float4(float(sp.impostor_grid.x), float(sp.impostor_grid.z), vis.fade, float(vis.mode));
+    o.object_id = inst.colour_meta.w;
     return o;
 }
 
@@ -122,9 +130,20 @@ void sampleTile(float2 grid_coord, float grid, float2 uv, out float4 aa, out flo
     nd = imp_normal_atlas.Sample(fol_sampler, atlas_uv);
 }
 
+#if !SHADOW_PASS && WRITE_STYLE
+struct FSOut
+{
+    float4 color : SV_Target0;
+    float4 albedo_rough : SV_Target1;
+    uint2 meta : SV_Target2;
+};
+#endif
+
 [shader("fragment")]
 #if SHADOW_PASS
 void fs_foliage_impostor(VSOut inp)
+#elif WRITE_STYLE
+FSOut fs_foliage_impostor(VSOut inp)
 #else
 float4 fs_foliage_impostor(VSOut inp) : SV_Target0
 #endif
@@ -172,6 +191,14 @@ float4 fs_foliage_impostor(VSOut inp) : SV_Target0
     }
 
     float3 col = folShade(light, inp.world_p, cam.eye, albedo, world_n, 0.78, 0.35, 0.90, shadow_vis);
+#if WRITE_STYLE
+    FSOut o;
+    o.color = float4(col, 1.0);
+    o.albedo_rough = float4(albedo, 0.78);
+    o.meta = uint2(fastPackOct16(world_n), inp.object_id);
+    return o;
+#else
     return float4(col, 1.0);
+#endif
 #endif
 }

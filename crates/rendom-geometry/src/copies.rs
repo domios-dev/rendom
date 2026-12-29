@@ -11,6 +11,7 @@ use rendom_core::PieceRest;
 use rendom_core::math::{Vec3, add, rotate};
 use crate::meshes::Meshes;
 use rendom_gpu::{Accel, Buffer, Device, Mesh, Result};
+use std::sync::Arc;
 
 const NO_COPY: u32 = u32::MAX;
 
@@ -26,6 +27,15 @@ struct CopyRest {
     row_of: u32,
 }
 
+/// Static per-row copy transform info at rest (`first == u32::MAX` when the row is not a copy).
+#[derive(Clone, Copy, Debug)]
+pub struct CopyRowInfo {
+    pub first: u32,
+    pub model: u32,
+    pub scale: f32,
+    pub lean: [f32; 2],
+}
+
 pub(crate) struct Copies {
     /// Each row of a hit keeps so many bits for the number of a body.
     pub bits: u32,
@@ -35,8 +45,8 @@ pub(crate) struct Copies {
     pub models: Vec<Accel>,
     /// The row of the first body in the buffer at rest: the number of all pieces.
     pub first_body: u32,
-    /// CPU copy of each piece row's model `first` body row (`u32::MAX` when not a copy).
-    pub row_first: Vec<u32>,
+    /// CPU copy of each piece row's copy info (`first == u32::MAX` when not a copy).
+    pub row_info: Arc<Vec<CopyRowInfo>>,
 }
 
 /// The bodies of all models in the order in which they lie behind the pieces.
@@ -196,7 +206,15 @@ impl Copies {
         for (entry, row) in rest.iter_mut().zip(&numbers) {
             entry.row_of = *row;
         }
-        let row_first: Vec<u32> = rest.iter().map(|entry| entry.first).collect();
+        let row_info: Vec<CopyRowInfo> = rest
+            .iter()
+            .map(|entry| CopyRowInfo {
+                first: entry.first,
+                model: entry.model,
+                scale: entry.scale,
+                lean: entry.lean,
+            })
+            .collect();
         let addresses: Vec<u64> = models.iter().map(Accel::address).collect();
         Ok(Some(Self {
             bits,
@@ -207,7 +225,7 @@ impl Copies {
             ],
             models,
             first_body: rows as u32,
-            row_first,
+            row_info: Arc::new(row_info),
         }))
     }
 

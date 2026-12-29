@@ -2,8 +2,9 @@
 // against `hits`, and casts 12-tap IGN-rotated Poisson-disk soft PCF swaying forest shadows
 // onto ground/terrain pixels (zero square texel blocks up close, soft penumbra everywhere).
 // When `WRITE_STYLE` is enabled (a `film.picture` look is active), also updates `hits`, `shown`,
-// `linear_out`, `share_out`, and `air_out` so instanced foliage and its ground shadows appear in
-// every painted look (`gouache`, `ink`, `wash`, etc.).
+// `linear_out`, `share_out`, and `air_out` using true per-pixel albedo, roughness, normal, and
+// object ID from the foliage render targets so instanced foliage and its ground shadows appear
+// accurately in every painted look (`gouache`, `ink`, `wash`, etc.).
 import hit;
 #include "foliage_common.slang"
 #ifndef WRITE_STYLE
@@ -11,15 +12,6 @@ import hit;
 #endif
 #define FAST_HIT_ONLY 1
 #include "fast_gbuf.slang"
-#if WRITE_STYLE
-struct FastShown
-{
-    uint2 colour_rough;
-    uint2 glow_metal;
-    uint normal_oct;
-    uint mirror_chalk_lamp;
-};
-#endif
 
 ConstantBuffer<FoliageCam> cam;
 ConstantBuffer<FoliageLight> light;
@@ -29,6 +21,8 @@ RWStructuredBuffer<FastShown> shown;
 RWStructuredBuffer<float3> linear_out;
 RWStructuredBuffer<float> share_out;
 RWStructuredBuffer<float4> air_out;
+Texture2D<float4> foliage_albedo;
+Texture2D<uint2> foliage_meta;
 #else
 StructuredBuffer<FastHit> hits;
 #endif
@@ -57,20 +51,15 @@ float4 projectSunShadow(float3 world_p)
 }
 
 #if WRITE_STYLE
-float3 folCameraRay(int2 px)
+float3 folWorldAt(int2 px, float view_d, out float hit_dist)
 {
+    // Exact inverse of folProjectWorld().
     float2 uv = (float2(px) + 0.5) / float2(cam.width, cam.height);
-    float sx = (uv.x * 2.0 - 1.0 - cam.shift_x) / max(cam.inv_half_x, 1e-6);
-    float sy = (1.0 - uv.y * 2.0 - cam.shift_y) / max(cam.inv_half_y, 1e-6);
-    return normalize(cam.forward + cam.right * sx + cam.up * sy);
-}
-
-float3 folWorldAt(int2 px, float fz, out float hit_dist)
-{
-    float3 ray = folCameraRay(px);
-    float view_d = cam.z_near / max(fz, 1e-7);
-    hit_dist = view_d / max(dot(ray, cam.forward), 1e-4);
-    return cam.eye + ray * hit_dist;
+    float rx = (uv.x * 2.0 - 1.0) / max(cam.inv_half_x, 1e-6) + cam.shift_x;
+    float ry = (1.0 - uv.y * 2.0) / max(cam.inv_half_y, 1e-6) + cam.shift_y;
+    float3 offset = (cam.forward + cam.right * rx + cam.up * ry) * view_d;
+    hit_dist = length(offset);
+    return cam.eye + offset;
 }
 
 float sampleFoliageShadowQuick(float3 world_p, float3 normal, int2 px)
@@ -116,66 +105,29 @@ void main(uint3 id : SV_DispatchThreadID)
         mean_image[px] = float4(fc.rgb, 1.0);
 #if WRITE_STYLE
         float hit_dist;
-        float3 world_p = folWorldAt(px, fz, hit_dist);
-
-        // Estimate smooth crown normal from screen-space depth gradient, gently blended with a
-        // calm upward/camera-facing dome so needle edges never produce noisy normals.
-        float3 base_n = normalize(float3(0.0, 0.0, 0.55) - cam.forward * 0.45 + normalize(light.sun_dir) * 0.25);
-        int2 px_r = int2(min(px.x + 1, int(cam.width) - 1), px.y);
-        int2 px_u = int2(px.x, max(px.y - 1, 0));
-        float fz_r = foliage_depth.Load(int3(px_r, 0));
-        float fz_u = foliage_depth.Load(int3(px_u, 0));
-        float3 fol_n = base_n;
-        if (fz_r > 1e-7 && fz_u > 1e-7)
-        {
-            float dr, du;
-            float3 pr = folWorldAt(px_r, fz_r, dr);
-            float3 pu = folWorldAt(px_u, fz_u, du);
-            float max_step = max(hit_dist * 0.06, 0.25);
-            if (abs(dr - hit_dist) < max_step && abs(du - hit_dist) < max_step)
-            {
-                float3 gn = cross(pr - world_p, pu - world_p);
-                float glen = length(gn);
-                if (glen > 1e-5)
-                {
-                    gn /= glen;
-                    if (dot(gn, -cam.forward) < 0.0) gn = -gn;
-                    fol_n = normalize(lerp(base_n, gn, 0.48));
-                }
-            }
-        }
-
+        float3 world_p = folWorldAt(px, fol_d, hit_dist);
+        float4 ar = foliage_albedo.Load(int3(px, 0));
+        uint2 meta = foliage_meta.Load(int3(px, 0));
+        float3 fol_n = fastUnpackOct16(meta.x);
         float fol_vis = sampleFoliageShadowQuick(world_p, fol_n, px);
-        float3 sun = normalize(light.sun_dir);
-        float wrap_nl = saturate((dot(fol_n, sun) + 0.35) / 1.35);
-        float up_fac = saturate(fol_n.z * 0.5 + 0.5);
-        float3 sky = lerp(light.sky_horizon * 0.45, lerp(light.sky_horizon, light.sky_zenith, up_fac), up_fac);
-        float3 irr = max(light.sun_colour * (light.sun_strength * 0.78 * wrap_nl * fol_vis) + sky * light.sky_strength, float3(0.14));
 
-        // Undo exponential foliage fog before estimating albedo so painted foliage retains true hue.
-        float3 unlit_fc = max(fc.rgb, float3(0.0));
         float exp_fog_t = 0.0;
         if (light.fog_density > 1e-6 && hit_dist > light.fog_start)
-        {
             exp_fog_t = saturate(1.0 - exp(-(hit_dist - light.fog_start) * light.fog_density));
-            unlit_fc = max((unlit_fc - light.fog_colour * exp_fog_t) / max(1.0 - exp_fog_t, 0.08), float3(0.0));
-        }
-        float3 fol_albedo = clamp(unlit_fc / irr, float3(0.015), float3(0.92));
 
-        uint oct_n = fastPackOct16(fol_n);
         FastHit out_h;
         out_h.place = world_p;
         out_h.distance = hit_dist;
-        out_h.normal_oct = oct_n;
-        out_h.object = 0x7fff0001u;
-        out_h.row = 0xffffffffu; // NO_PIECE -> world-locked home == place
-        out_h.colour_packed = 0u;
+        out_h.normal_oct = meta.x;
+        out_h.object = meta.y != 0u ? meta.y : 0x7fff0001u;
+        out_h.row = NO_PIECE; // world-locked home == place
+        out_h.colour_packed = fastPackRgb10E2(ar.xyz);
         hits[at] = out_h;
 
         FastShown out_s;
-        out_s.colour_rough = fastPackHalf4(float4(fol_albedo, 0.90));
-        out_s.glow_metal = fastPackHalf4(float4(0.0, 0.0, 0.0, 0.0));
-        out_s.normal_oct = oct_n;
+        out_s.colour_rough = fastPackHalf4(ar);
+        out_s.glow_metal = uint2(0u, 0u);
+        out_s.normal_oct = meta.x;
         out_s.mirror_chalk_lamp = 0u;
         shown[at] = out_s;
 
