@@ -436,6 +436,13 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
     s.surface.normal = h.normal;
     s.surface.glow *= h.colour;
     s.is_lamp = screens[n.slot].cast > 0.0 ? 1 : 0;
+    if (screens[n.slot].clear > 0.0)
+    {
+        float pic_luma = brightness(s.surface.glow);
+        float opacity = saturate(pic_luma / (0.35 + pic_luma));
+        float transmit = screens[n.slot].clear * (1.0 - 0.85 * opacity);
+        s.is_lamp |= CLEAR_SCREEN | (uint(round(saturate(transmit) * 255.0)) << DIM_AT);
+    }
 #else
 #if MESHES
     mesh_is_here(skins[at], view, flat_pixel);

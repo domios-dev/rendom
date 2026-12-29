@@ -1,4 +1,10 @@
 {
+  "air": {
+    "bytes": 50959,
+    "example_sha256": "c1ca9c219d4ed22d7b7fd035afc25faada2391a9661ed8d28a7e3fdf735f7a08",
+    "height": 159,
+    "width": 282
+  },
   "backlight": {
     "bytes": 59908,
     "example_sha256": "f428c24c8c8658f505d77dd9c12827c92a34d48763628e279eb29ef8c93ebcd0",
@@ -101,6 +107,12 @@
     "height": 540,
     "width": 540
   },
+  "grow": {
+    "bytes": 50445,
+    "example_sha256": "f230ae7773871cda3c9692288c6a38fb694641b5dafca254890bcc0c1ff6f262",
+    "height": 187,
+    "width": 332
+  },
   "joints": {
     "bytes": 22166,
     "example_sha256": "6423112ac66fb064ba7e6140c7dd37efbc608da61448f62f8e42904cd267b601",
@@ -174,16 +186,22 @@
     "width": 195
   },
   "pictures": {
-    "bytes": 49058,
-    "example_sha256": "f84df4c0377318f99b040d3f17a57c369b863523d44b378a3cf0cfe31dce559c",
-    "height": 295,
-    "width": 166
+    "bytes": 51100,
+    "example_sha256": "a9ecfffc68298eca19c9ad2492cf189aa273f8b11fbc3173e06baa49712358b3",
+    "height": 347,
+    "width": 195
   },
   "places": {
     "bytes": 46584,
     "example_sha256": "3c3cfb5b45800e535df7bdcb409a6d85ae50ec5318be14bfd8c5dc4bd4f8a4c7",
     "height": 347,
     "width": 195
+  },
+  "plant": {
+    "bytes": 56577,
+    "example_sha256": "35306285afdc72a5f8a078cfa4ee4e30d641a59308f5c2ee8793ad61beaa0b42",
+    "height": 159,
+    "width": 282
   },
   "play": {
     "bytes": 49885,
@@ -280,6 +298,12 @@
     "example_sha256": "e055620f83b0137be04f7112705e9571dbc27f177e7ff0eff1269a9b9451cb79",
     "height": 295,
     "width": 166
+  },
+  "style": {
+    "bytes": 52326,
+    "example_sha256": "33ed7ba0e7819b601c87d82fbdffc9c8faca3de4356191a11a20f92dd95b4569",
+    "height": 219,
+    "width": 390
   },
   "tables": {
     "bytes": 44867,

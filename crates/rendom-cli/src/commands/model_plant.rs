@@ -154,7 +154,7 @@ const USAGE_SUFFIX: &str = "[--kind KIND] [--species TEXT] [--sheet FILE] [--nor
 pub const COMMANDS: &[Command] = &[
     Command {
         path: &["model", "plant"],
-        topic: "workshop",
+        topic: "grow",
         summary: "Plant from sheet.",
         usage: const_format_plant_usage(),
         args: PLANT_ARGS,
@@ -170,7 +170,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["model", "tree"],
-        topic: "workshop",
+        topic: "grow",
         summary: "Tree from sheet.",
         usage: const_format_tree_usage(),
         args: PLANT_ARGS,

@@ -282,7 +282,8 @@ void main(uint3 id : SV_DispatchThreadID)
     // what is seen only in a dull surface may be dull itself
     s.surface.roughness = max(s.surface.roughness, 0.6 * path.soft);
     Skin k = skin_of(s);
-    uint dim = s.is_lamp >> DIM_AT;
+    bool clear_screen = (s.is_lamp & CLEAR_SCREEN) != 0;
+    uint dim = clear_screen ? 0 : (s.is_lamp >> DIM_AT);
     if (dim != 0)
     {
         path.carry *= 1.0 - float(dim) / 255.0;
@@ -422,7 +423,7 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     // On a dry path water stands still at `kept_time`: what a stone mirrors of it is kept too. Only water that the
     // camera sees runs, and all that is seen in it.
-    if (frame.bounce == 0 && (s.is_lamp & RUNS) != 0)
+    if (frame.bounce == 0 && (s.is_lamp & (RUNS | CLEAR_SCREEN)) != 0)
     {
         running = true;
         paths[at].soft = running_soft(path.soft);
@@ -433,14 +434,47 @@ void main(uint3 id : SV_DispatchThreadID)
     if (frame.bounce >= frame.bounces) return;
 
     float2 fate = even_here(pixel, PAIR_FATE);
+    float refl_scale = 1.0;
+    if (clear_screen)
+    {
+        float transmit = float((s.is_lamp >> DIM_AT) & 0xffu) / 255.0;
+        float fres = mirrored(k.mirror, saturate(dot(k.normal, view)), k.roughness).x;
+        float t_w = transmit * (1.0 - fres);
+        float p_trans = t_w > 1e-5 ? clamp(t_w / max(t_w + fres, 1e-5), 0.0, 0.95) : 0.0;
+        if (fate.x < p_trans)
+        {
+            float exit_dist = 0.002;
+            if (h.row != NO_PIECE)
+            {
+                PieceRest r = restOf(h.row);
+                float3 local_o = r.anchor_place + rotate(r.anchor_turn, h.pattern_point);
+                float3 local_d = rotate(r.anchor_turn, rotateBack(h.turn, ray.way));
+                float3 half_sz = 0.5 * r.full_size;
+                float3 inv_d = 1.0 / select(abs(local_d) < 1e-6, float3(1e-6), local_d);
+                float3 t1 = (-half_sz - local_o) * inv_d;
+                float3 t2 = (half_sz - local_o) * inv_d;
+                float3 tfar = max(t1, t2);
+                float t_exit = min(tfar.x, min(tfar.y, tfar.z));
+                exit_dist = max(t_exit, 0.0) + max(0.003, 2e-5 * h.distance);
+            }
+            float3 carried = path.carry * (t_w / p_trans);
+            Path next = { carried, 0.0, carried, running_soft(path.soft) };
+            paths[at] = next;
+            float travelled = ray.travelled + h.distance + exit_dist;
+            rays[at] = { h.place + ray.way * exit_dist, FARTHEST, ray.way, travelled };
+            return;
+        }
+        fate.x = (fate.x - p_trans) / max(1.0 - p_trans, 1e-5);
+        refl_scale = 1.0 / max(1.0 - p_trans, 1e-5);
+    }
     float3 way = chosen_way(k, view, fate.x, even_here(pixel, PAIR_NEXT));
     float chance = chance_of(k, way, view);
     if (chance <= 0.0) return;
-    float3 whole = surface_light(k, way, view), all = whole / (PI * chance);
+    float3 whole = surface_light(k, way, view), all = whole / (PI * chance) * refl_scale;
     Skin only = k;
     only.colour = float3(0.0);
     float soft = water ? min(k.roughness, SMOOTH) : k.roughness;
-    float3 thrown = surface_light(only, way, view), shine = thrown * ((1.0 - from_here(soft)) / (PI * chance));
+    float3 thrown = surface_light(only, way, view), shine = thrown * ((1.0 - from_here(soft)) / (PI * chance) * refl_scale);
     if (frame.softens != 0 && frame.bounce == 0 && k.roughness > 0.3 && no_glow)
     {
         float diff_w = saturate(1.0 - brightness(thrown) / max(brightness(whole), 1e-9));

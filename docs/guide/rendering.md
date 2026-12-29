@@ -27,7 +27,7 @@ Watch the exported clip with its sound if you can, else read it as a series (`re
 
 `render fast` and `render fast_half` share the raster renderer of `play` and `serve`; add `--video clip.mp4` to pipe straight to MP4. Fast draws lit points in fog and adds their light before bloom; camera and solids sample at shutter open while moving grains still streak. Fast caches prepared meshlets under `RENDOM_CACHE/meshlets` (2 GB limit; set `RENDOM_MESHLET_CACHE_BYTES=0` to disable disk caching).
 
-Fast omits mirror reflections, glass transmission, surface depth of field, multi-bounce light, and `film.picture`; mirror-only objects and film distance fields are hidden, and unmeshed bounded forms draw as bounds. Use `final` for their full treatment.
+Fast runs `film.picture` looks (including `gouache`) and volumetric air, and omits mirror reflections, glass transmission, surface depth of field, and multi-bounce light; mirror-only objects and film distance fields are hidden, and unmeshed bounded forms draw as bounds. Use `final` for their full treatment.
 
 ## Picture
 
