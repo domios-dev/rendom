@@ -79,45 +79,47 @@ float ink_world_brush(float3 home, float depth, float px_width, float stretch, b
 }
 
 // World-space second-palette paint wave (off by default when `wave_radius <= 0` -> bit-for-bit identical!).
-// Returns `float2(behind_mask, rim_mask)`:
-//   x = 1.0 behind the torn world-fixed brush front (or inside sparse splashes ahead of it), 0.0 outside.
-//   y = thin light crest rim running just ahead of the advancing torn front (0.0 elsewhere).
+// Uses a purely angular broad surge + Lipschitz-bounded world-fixed torn edge so the front is ALWAYS ONE
+// single connected torn living brush edge with ONE thin light crest line (zero detached loops or worms),
+// plus sparse paint splashes strictly close to the advancing front.
 float2 ink_wave_field(float3 world_pos)
 {
     float wave_r = filmValue(LOOK_WAVE_RADIUS);
     if (wave_r <= 0.0) return float2(0.0, 0.0);
 
     float3 origin = filmValue3(LOOK_WAVE_ORIGIN);
-    float d_orig  = length(world_pos - origin);
+    float3 delta  = world_pos - origin;
+    float d_orig  = length(delta);
     float base_ew = max(filmValue(LOOK_WAVE_EDGE), 0.1);
-    // Keep the torn front readable both near the origin and on distant stacks, purely as a function of world distance.
-    float ew = base_ew * (0.45 + 0.55 * clamp(d_orig / max(picture.focus, 1.0), 0.25, 3.0));
+    float ew = base_ew * (0.45 + 0.55 * clamp(d_orig / max(picture.focus, 1.0), 0.25, 1.8));
 
     // Fast world-space early outs.
-    if (d_orig > wave_r + ew * 3.2) return float2(0.0, 0.0);
-    if (d_orig < wave_r - ew * 1.4) return float2(1.0, 0.0);
+    if (d_orig > wave_r + ew * 1.8) return float2(0.0, 0.0);
+    if (d_orig < wave_r - ew * 1.0) return float2(1.0, 0.0);
 
-    // Torn world-fixed brush front (anisotropic along vertical form + broad organic surge).
-    float n_broad = smooth_noise(world_pos / max(ew * 1.35, 0.05), 811u).height;
-    float n_torn  = smooth_noise(float3(world_pos.x / max(ew * 0.42, 0.05),
-                                        world_pos.y / max(ew * 0.42, 0.05),
-                                        world_pos.z / max(ew * 1.05, 0.05)), 823u).height;
-    float sdf = d_orig - wave_r + (n_broad * 0.65 + n_torn * 0.45) * ew;
+    // Purely angular broad organic surge (zero radial derivative -> cannot fold back into detached loops).
+    float3 dir_w  = delta / max(d_orig, 1e-4);
+    float n_broad = smooth_noise(dir_w * 4.2, 811u).height;
+    // World-fixed torn brush edge with strictly bounded slope (|grad| < 0.20 -> connected & monotonic).
+    float n_torn  = smooth_noise(float3(world_pos.x / max(ew * 0.95, 0.05),
+                                        world_pos.y / max(ew * 0.95, 0.05),
+                                        world_pos.z / max(ew * 1.45, 0.05)), 823u).height;
+    float sdf = d_orig - wave_r + (n_broad * 0.48 + n_torn * 0.18) * ew;
     if (sdf <= 0.0) return float2(1.0, 0.0);
 
-    // Thin light crest rim right ahead of the torn brush edge (delicate calligraphic crest broken by brush grain).
-    float rim_w = ew * (0.09 + 0.08 * saturate(n_torn + 0.5));
-    float rim = (sdf < rim_w) ? 1.0 : 0.0;
+    // ONE crisp, continuous thin light line right along the leading edge of the torn brush front.
+    float rim_w = ew * (0.065 + 0.03 * saturate(n_torn + 0.5));
+    if (sdf < rim_w) return float2(0.0, 1.0);
 
-    // Sparse world-fixed paint splashes leaping just ahead of the advancing brush front.
-    if (sdf < ew * 1.85)
+    // Sparse clean paint splashes strictly close to the advancing front (painted ink, never a pale loop or crumb).
+    if (sdf > rim_w * 1.4 && sdf < ew * 0.65)
     {
-        float ahead = sdf / (ew * 1.85);
-        float spl_env  = smooth_noise(world_pos / max(ew * 0.85, 0.05), 857u).height;
-        float spl_drop = smooth_noise(world_pos / max(ew * 0.25, 0.03) + float3(3.1, 7.4, 1.9), 863u).height;
-        if (spl_env > 0.24 && spl_drop > (0.38 + 0.28 * ahead)) return float2(1.0, 0.0);
+        float ahead = (sdf - rim_w * 1.4) / max(ew * 0.65 - rim_w * 1.4, 0.05);
+        float spl_env  = smooth_noise(dir_w * 13.0 + float3(1.7, 4.3, 2.1), 857u).height;
+        float spl_drop = smooth_noise(world_pos / max(ew * 0.30, 0.03) + float3(3.1, 7.4, 1.9), 863u).height;
+        if (spl_env > 0.24 && spl_drop > (0.42 + 0.30 * ahead)) return float2(1.0, 0.0);
     }
-    return float2(0.0, rim);
+    return float2(0.0, 0.0);
 }
 
 // Quiet bare paper sky with 3-5 broad, soft diluted pale-grey ink sweeps (world-ray locked).
@@ -148,14 +150,12 @@ float3 ink_sky(float3 dir, float3 paper_col, float3 wash_col)
 }
 
 // Calm bare-paper water (`part.water` ONLY): long uneven dry sweeps + soft island reflection.
+// Behind the paint wave (`wave_radius > 0`), the sea becomes broad world-fixed pale jade ink washes
+// (two flat tones, torn dry-brush edges, ~1/3 bare paper left free in between, flatter/finer toward
+// the horizon, strongest near wave origin) with a darker green wave line and pale torn foam edge.
 float3 ink_water(int2 p, Part part, float3 way, float3 paper_col)
 {
-    float2 wf       = ink_wave_field(part.home);
-    float w_mask    = wf.x;
-    float3 pap_c    = w_mask > 0.5 ? filmValue3(LOOK_WAVE_PAPER) : paper_col;
-    float3 ink_col  = w_mask > 0.5 ? filmValue3(LOOK_WAVE_INK)   : filmValue3(LOOK_INK);
-    float3 wash_col = w_mask > 0.5 ? filmValue3(LOOK_WAVE_WASH)  : filmValue3(LOOK_WASH);
-
+    float wave_r = filmValue(LOOK_WAVE_RADIUS);
     float d_rel = part.depth / max(picture.focus, 0.05);
     float3 light_sum = float3(0.0);
     float w_sum = 0.0;
@@ -179,16 +179,102 @@ float3 ink_water(int2 p, Part part, float3 way, float3 paper_col)
     float refl_dark = (1.0 - smoothstep(0.18, 0.84, raw_lum)) * (1.0 - smoothstep(1.8, 5.2, d_rel));
     float soft_wave = strokes_flat(w_uv, float2(px_m * 240.0, px_m * 26.0 * lean), 91);
     float refl_wash = saturate(refl_dark * lerp(0.28, 0.54, smoothstep(-0.25, 0.55, soft_wave)));
-    float3 col = lerp(pap_c, wash_col, refl_wash);
 
-    float sweep_env  = smoothstep(0.24, 0.76, strokes_flat(w_uv, float2(px_m * 420.0, px_m * 62.0 * lean), 73));
-    float long_sweep = strokes_flat(w_uv, float2(px_m * 310.0, px_m * 16.0 * lean), 83);
-    float dry_grey   = smoothstep(0.22, 0.68, long_sweep) * sweep_env * (1.0 - smoothstep(1.6, 4.8, d_rel));
-    col = lerp(col, lerp(wash_col, ink_col, 0.35), dry_grey * 0.42);
-    if (wf.y > 0.5)
+    // Plain ink (wave off): exact bit-for-bit bare-paper water.
+    if (wave_r <= 0.0)
     {
-        // Thin luminous ripple rim right at the advancing wave front on the water.
-        col = lerp(col, filmValue3(LOOK_WAVE_RIM), 0.72 * (1.0 - smoothstep(1.8, 5.0, d_rel)));
+        float3 ink_col  = filmValue3(LOOK_INK);
+        float3 wash_col = filmValue3(LOOK_WASH);
+        float3 col = lerp(paper_col, wash_col, refl_wash);
+
+        float sweep_env  = smoothstep(0.24, 0.76, strokes_flat(w_uv, float2(px_m * 420.0, px_m * 62.0 * lean), 73));
+        float long_sweep = strokes_flat(w_uv, float2(px_m * 310.0, px_m * 16.0 * lean), 83);
+        float dry_grey   = smoothstep(0.22, 0.68, long_sweep) * sweep_env * (1.0 - smoothstep(1.6, 4.8, d_rel));
+        col = lerp(col, lerp(wash_col, ink_col, 0.35), dry_grey * 0.42);
+        return saturate(col);
+    }
+
+    // Shared wave front geometry (same radius, origin, and torn edge as rocks).
+    float3 origin = filmValue3(LOOK_WAVE_ORIGIN);
+    float3 delta  = part.home - origin;
+    float d_orig  = length(delta);
+    float base_ew = max(filmValue(LOOK_WAVE_EDGE), 0.1);
+    float ew = base_ew * (0.45 + 0.55 * clamp(d_orig / max(picture.focus, 1.0), 0.25, 1.8));
+    float3 dir_w  = delta / max(d_orig, 1e-4);
+    float n_broad = smooth_noise(dir_w * 4.2, 811u).height;
+    float n_torn  = smooth_noise(float3(part.home.x / max(ew * 0.95, 0.05),
+                                        part.home.y / max(ew * 0.95, 0.05),
+                                        part.home.z / max(ew * 1.45, 0.05)), 823u).height;
+    float sdf = d_orig - wave_r + (n_broad * 0.48 + n_torn * 0.18) * ew;
+
+    // Ahead of the wave front (except pale torn foam right at the leading edge): plain bare-paper water.
+    float foam_w = ew * (0.11 + 0.05 * saturate(n_torn + 0.5));
+    if (sdf > foam_w)
+    {
+        float3 ink_col  = filmValue3(LOOK_INK);
+        float3 wash_col = filmValue3(LOOK_WASH);
+        float3 col = lerp(paper_col, wash_col, refl_wash);
+        float sweep_env  = smoothstep(0.24, 0.76, strokes_flat(w_uv, float2(px_m * 420.0, px_m * 62.0 * lean), 73));
+        float long_sweep = strokes_flat(w_uv, float2(px_m * 310.0, px_m * 16.0 * lean), 83);
+        float dry_grey   = smoothstep(0.22, 0.68, long_sweep) * sweep_env * (1.0 - smoothstep(1.6, 4.8, d_rel));
+        col = lerp(col, lerp(wash_col, ink_col, 0.35), dry_grey * 0.42);
+        return saturate(col);
+    }
+
+    float3 w_paper = filmValue3(LOOK_WAVE_PAPER);
+    float3 w_sky   = filmValue3(LOOK_WAVE_SKY);
+    float3 w_wash  = filmValue3(LOOK_WAVE_WASH);
+    float3 w_ink   = filmValue3(LOOK_WAVE_INK);
+    float3 w_rim   = filmValue3(LOOK_WAVE_RIM);
+    float front_vis = 1.0 - smoothstep(2.0, 4.6, d_rel);
+
+    // Pale torn foam edge right ahead of the advancing dark-green wave line.
+    if (sdf > 0.0)
+    {
+        float3 base_col = lerp(paper_col, filmValue3(LOOK_WASH), refl_wash);
+        float foam_torn = smoothstep(-0.28, 0.25, n_torn + 0.32 * (1.0 - sdf / max(foam_w, 0.05)));
+        float3 foam_col = lerp(w_rim, float3(0.975, 0.985, 0.965), 0.55);
+        return saturate(lerp(base_col, foam_col, foam_torn * 0.90 * front_vis));
+    }
+
+    // Behind the wave front: world-fixed broad flat pale jade washes (two tones, ~1/3 bare paper free,
+    // long horizontal strokes that foreshorten flatter & finer toward the horizon, band-limited so zero dots/flicker).
+    float2 w_pos = part.home.xy;
+    float view_z = max(abs(way.z), 0.025);
+    float y_px_m = px_m / view_z;
+    float2 s_broad = float2(max(36.0, px_m * 58.0), max(4.4, y_px_m * 4.2));
+    float2 s_mid   = float2(max(18.0, px_m * 30.0), max(2.2, y_px_m * 3.0));
+    float2 s_torn  = float2(max(7.5,  px_m * 14.0), max(0.85, y_px_m * 2.2));
+
+    float f_broad = strokes_flat(w_pos, s_broad, 401u);
+    float f_mid   = strokes_flat(w_pos + float2(17.3, -9.1), s_mid, 419u);
+    float f_torn  = strokes_flat(w_pos + float2(-11.4, 6.8), s_torn, 433u);
+    float near_origin = 1.0 - smoothstep(8.0, 110.0, d_orig);
+    float wash_v = f_broad * 0.60 + f_mid * 0.34 + f_torn * 0.32 + near_origin * 0.08;
+
+    // Two flat pale jade wash tones with crisp torn dry-brush borders; ~1/3 bare paper stays free in between.
+    float edge_w = lerp(0.022, 0.075, smoothstep(0.6, 2.8, d_rel));
+    float tone1_mask = smoothstep(-0.17 - edge_w, -0.17 + edge_w, wash_v);
+    float tone2_mask = smoothstep( 0.16 - edge_w,  0.16 + edge_w, wash_v);
+
+    // Strongest near the wave origin, paler with distance toward the horizon (red traveller & dark island stay crisp!).
+    float dist_str = lerp(1.0, 0.38, smoothstep(10.0, 240.0, d_orig)) * (1.0 - 0.52 * smoothstep(2.0, 5.0, d_rel));
+    float3 jade_light = lerp(w_paper, lerp(w_sky, w_wash, 0.32), 0.78 * dist_str);
+    float3 jade_deep  = lerp(w_paper, lerp(w_sky, w_wash, 0.60), 0.88 * dist_str);
+
+    float3 col = lerp(w_paper, jade_light, tone1_mask);
+    col = lerp(col, jade_deep, tone2_mask);
+
+    // Preserve soft diluted green reflection under the island and crags.
+    col = lerp(col, w_wash, refl_wash * 0.62);
+
+    // Darker green brush line right along the leading edge of the wave on the water.
+    float line_w = ew * (0.20 + 0.06 * saturate(n_torn + 0.5));
+    if (sdf > -line_w)
+    {
+        float line_edge = smoothstep(-line_w, -line_w * 0.72, sdf);
+        float3 front_green = lerp(w_wash, w_ink, 0.48);
+        col = lerp(col, front_green, line_edge * 0.82 * front_vis);
     }
 
     return saturate(col);
@@ -375,8 +461,10 @@ float3 shade_part(int2 p, Part part, float3 way, float3 paper_col, out float sur
     }
     else if (w_rim > 0.5)
     {
-        // Thin luminous paper-celadon crest rim racing just ahead of the torn paint front!
-        col = lerp(col, filmValue3(LOOK_WAVE_RIM), 0.82);
+        // Thin luminous paper-celadon crest rim racing just ahead of the torn paint front
+        // (fades softly away on distant misty sea stacks so far horizons never get a harsh white outline).
+        float rim_amt = 0.78 * (1.0 - smoothstep(1.30, 1.95, d_rel));
+        if (rim_amt > 0.01) col = lerp(col, filmValue3(LOOK_WAVE_RIM), rim_amt);
     }
 
     return saturate(col);
