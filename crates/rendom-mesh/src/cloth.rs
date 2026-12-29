@@ -155,17 +155,17 @@ impl Chain {
                 0.0
             };
             let eff_weight = if eff_lag > 0.0 {
-                m.weight * (1.0 + 0.42 * eff_lag)
+                m.weight * (1.0 + 0.16 * eff_lag)
             } else {
                 m.weight
             };
             let damping = if eff_lag > 0.0 {
-                (-(m.damping / (1.0 + 0.18 * eff_lag)) * DT).exp()
+                (-(m.damping / (1.0 + 0.15 * eff_lag)) * DT).exp()
             } else {
                 base_damping
             };
             let eff_stream = if m.stream > 0.0 {
-                m.stream / (1.0 + 0.18 * eff_lag)
+                m.stream / (1.0 + 0.06 * eff_lag)
             } else {
                 0.0
             };
@@ -313,6 +313,27 @@ impl Chain {
             let sagittal = sub(raw, scale(right, dot(raw, right)));
             let sag_dir = direction(sagittal, [0.0, 0.0, -1.0]);
             self.points[i] = add(prev, add(scale(right, d_lat), scale(sag_dir, rem)));
+        }
+    }
+
+    /// Keep every chain point on the positive side of a plane (`dot(p - origin, normal) >= 0`)
+    /// while preserving exact link lengths.
+    pub fn clamp_halfspace(&mut self, origin: Vec3, normal: Vec3, fallback_tangent: Vec3) {
+        let normal = direction(normal, [0.0, 1.0, 0.0]);
+        for i in 1..self.points.len() {
+            let prev = self.points[i - 1];
+            let p = self.points[i];
+            if dot(sub(p, origin), normal) >= 0.0 {
+                continue;
+            }
+            let link_len = self.lengths[i - 1];
+            let prev_d = dot(sub(prev, origin), normal);
+            let d_n = (-prev_d).clamp(-0.98 * link_len, 0.98 * link_len);
+            let rem = (link_len * link_len - d_n * d_n).max(0.0).sqrt();
+            let raw = sub(p, prev);
+            let tang = sub(raw, scale(normal, dot(raw, normal)));
+            let t_dir = direction(tang, fallback_tangent);
+            self.points[i] = add(prev, add(scale(normal, d_n), scale(t_dir, rem)));
         }
     }
 }
