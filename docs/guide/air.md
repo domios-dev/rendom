@@ -42,7 +42,7 @@ rendom frame --scene scene.json --at 0f --quality fast_half --out out/air.png
 - Blown sand (`air.volume`, `shape: "ribbon"`): give crest `path` points, `radius` `12`–`18` m and `anvil` `1` for plumes (`1.3` m, `0` for snakes).
 - One scene `wind` moves all air: set `direction`, `speed`, `gust_size`, `gust_strength`, `turbulence`; frames stay stateless, so stills match clips.
 
-Set `air.fog` with `froxel` `1` to evaluate scene-wide fog in the same 3D grid with shadowed lamps. Place clouds inside the upper camera frustum so they stay visible; `air.smoke` uses the same volume knobs with `absorb` and `rise`. All knobs: `rendom guide list materials volume`, `rendom guide list materials cloud`, `rendom guide fog`, `rendom guide wind`.
+Set `air.fog` with `froxel` `1` to evaluate scene-wide fog in the same 3D grid with shadowed lamps. Narrow `light.spot` beams (`angle` `15`, `beam` `20`–`65`) draw as smooth turning cones in froxel fog (`+2.3 ms` at 1080p, `0 ms` without; place the lamp outside any `casts: true` glass or railing). Place clouds inside the upper camera frustum so they stay visible; `air.smoke` uses the same volume knobs with `absorb` and `rise`. All knobs: `rendom guide list materials volume`, `rendom guide list materials cloud`, `rendom guide fog`, `rendom guide wind`.
 
 ## Picture
 

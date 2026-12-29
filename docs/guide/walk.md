@@ -42,7 +42,7 @@ rendom sheet --at 0,0.35,0.7 --out out/walk.png
 - **Parts & body**: `model make` splits `coat` and `scarf` materials; `model body --mesh` rigs them (`mirror: true` makes `_L`/`_R`; `scarf_*` for scarf).
 - **Walk & arms**: swing `arm_L`/`arm_R` opposite the legs and pass `feet` + `--lock-feet` on `retarget joints`.
 - **Cloth & clip**: `scene cloth dress hero clip=walk direction=90 stream=0.35` binds `scarf_*`, starts the clip, and sets wind.
-- **Check**: `rendom sheet --at 0,0.35,0.7` checks stride and scarf flow (`rendom guide joints`, `rendom guide wind`).
+- **Check & hold**: `rendom sheet --at 0,0.35,0.7` checks stride (`rendom guide joints`, `rendom guide wind`, `rendom guide hold`).
 
 ## Picture
 
