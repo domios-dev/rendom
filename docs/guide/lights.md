@@ -25,7 +25,7 @@ rendom frame --scene scene.json --at 0f
 
 A light may name a thing: `looks.<name>.lights keep` or `looks.<name>.behind keep` finds place and direction automatically (`rendom guide backlight`, unknown names fail with `scene.unknown_name`). For a thin pixel-width rim line on mesh silhouettes, see `rendom guide rim`.
 
-Fast gives area shadows to a key wider than 1° and to the two strongest small lamps with radii above 1 mm (two lights total; dense arrays keep per-surface shadow choice). Lights act scene-wide. All values: `rendom guide list materials key` and `rendom guide list presets`.
+Fast gives area shadows to a key wider than 1° and to the two strongest small lamps with radii above 1 mm (two lights total; dense arrays keep per-surface shadow choice). For cut-out leaves in fast, `film.leaf_shadows` is `exact` by default (47 ms on a dense forest) or `near` (17 ms: direct leaf shadows stay cut out within 30 m while crowns past 30 m and sky probes use opaque cards, making far crowns slightly darker inside). Lights act scene-wide. All values: `rendom guide list materials key` and `rendom guide list presets`.
 
 ## Picture
 

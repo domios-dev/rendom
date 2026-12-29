@@ -1,29 +1,32 @@
-// Composites HDR instanced foliage onto `mean_image` AND updates `hits`/`shown`/`linear_out`/`out_share`
-// using exact view-axis depth comparison so film.picture styles (gouache, ink, etc.) see every foliage pixel
-// with full world position, normal, albedo, roughness, object ID, and swaying canopy shadows.
+// Composites HDR instanced foliage onto `mean_image` using exact view-axis depth comparison
+// against `hits`, and casts 12-tap IGN-rotated Poisson-disk soft PCF swaying forest shadows
+// onto ground/terrain pixels (zero square texel blocks up close, soft penumbra everywhere).
+// When `WRITE_STYLE` is enabled (a `film.picture` look is active), also updates `hits`, `shown`,
+// `linear_out`, `share_out`, and `air_out` using true per-pixel albedo, roughness, normal, and
+// object ID from the foliage render targets so instanced foliage and its ground shadows appear
+// accurately in every painted look (`gouache`, `ink`, `wash`, etc.).
 import hit;
 #include "foliage_common.slang"
-#define FAST_HIT_ONLY
+#ifndef WRITE_STYLE
+#define WRITE_STYLE 0
+#endif
+#define FAST_HIT_ONLY 1
 #include "fast_gbuf.slang"
-
-struct CompositePush
-{
-    uint write_style;
-    uint _pad0;
-    uint _pad1;
-    uint _pad2;
-};
-[[vk::push_constant]] ConstantBuffer<CompositePush> cpush;
 
 ConstantBuffer<FoliageCam> cam;
 ConstantBuffer<FoliageLight> light;
+#if WRITE_STYLE
 RWStructuredBuffer<FastHit> hits;
 RWStructuredBuffer<FastShown> shown;
 RWStructuredBuffer<float3> linear_out;
-RWStructuredBuffer<float> out_share;
-Texture2D<float4> foliage_color;
+RWStructuredBuffer<float> share_out;
+RWStructuredBuffer<float4> air_out;
 Texture2D<float4> foliage_albedo;
 Texture2D<uint2> foliage_meta;
+#else
+StructuredBuffer<FastHit> hits;
+#endif
+Texture2D<float4> foliage_color;
 Texture2D<float> foliage_depth;
 Texture2D<float> foliage_shadow;
 SamplerState fol_sampler;
@@ -47,6 +50,42 @@ float4 projectSunShadow(float3 world_p)
     return float4(x, y, z, 1.0);
 }
 
+#if WRITE_STYLE
+float3 folWorldAt(int2 px, float view_d, out float hit_dist)
+{
+    // Exact inverse of folProjectWorld().
+    float2 uv = (float2(px) + 0.5) / float2(cam.width, cam.height);
+    float rx = (uv.x * 2.0 - 1.0) / max(cam.inv_half_x, 1e-6) + cam.shift_x;
+    float ry = (1.0 - uv.y * 2.0) / max(cam.inv_half_y, 1e-6) + cam.shift_y;
+    float3 offset = (cam.forward + cam.right * rx + cam.up * ry) * view_d;
+    hit_dist = length(offset);
+    return cam.eye + offset;
+}
+
+float sampleFoliageShadowQuick(float3 world_p, float3 normal, int2 px)
+{
+    if (light.shadow_enabled < 0.5) return 1.0;
+    float3 p = world_p + normal * (light.shadow_bias * 1.5);
+    float4 sc = projectSunShadow(p);
+    float2 uv = sc.xy * 0.5 + 0.5;
+    if (any(uv <= 0.004) || any(uv >= 0.996)) return 1.0;
+    float ang = ignDither(float2(px)) * FOLIAGE_TAU;
+    float sn = sin(ang), cs = cos(ang);
+    float2 radius = float2(2.2 / 2048.0, 2.2 / 2048.0);
+    float vis = 0.0;
+    [unroll]
+    for (uint k = 0u; k < 4u; ++k)
+    {
+        float2 o = POISSON_12[k * 3u];
+        float2 rot = float2(o.x * cs - o.y * sn, o.x * sn + o.y * cs) * radius;
+        vis += foliage_shadow.SampleLevel(fol_sampler, uv + rot, 0.0) <= sc.z ? 1.0 : 0.0;
+    }
+    vis *= 0.25;
+    float edge = max(abs(uv.x - 0.5), abs(uv.y - 0.5));
+    return lerp(1.0, vis, 1.0 - smoothstep(0.42, 0.495, edge));
+}
+#endif
+
 [shader("compute")] [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -63,37 +102,52 @@ void main(uint3 id : SV_DispatchThreadID)
     if (has_fol && fol_d < scene_d)
     {
         float4 fc = foliage_color.Load(int3(px, 0));
+        mean_image[px] = float4(fc.rgb, 1.0);
+#if WRITE_STYLE
+        float hit_dist;
+        float3 world_p = folWorldAt(px, fol_d, hit_dist);
         float4 ar = foliage_albedo.Load(int3(px, 0));
         uint2 meta = foliage_meta.Load(int3(px, 0));
-        mean_image[px] = float4(fc.rgb, 1.0);
+        float3 fol_n = fastUnpackOct16(meta.x);
+        float fol_vis = sampleFoliageShadowQuick(world_p, fol_n, px);
 
-        // Reconstruct exact world-space hit matching folProjectWorld().
-        float2 uv = (float2(px) + 0.5) / float2(float(cam.width), float(cam.height));
-        float rx = (2.0 * uv.x - 1.0) / cam.inv_half_x + cam.shift_x;
-        float ry = (1.0 - 2.0 * uv.y) / cam.inv_half_y + cam.shift_y;
-        float3 place = cam.eye + (cam.forward + cam.right * rx + cam.up * ry) * fol_d;
+        float exp_fog_t = 0.0;
+        if (light.fog_density > 1e-6 && hit_dist > light.fog_start)
+            exp_fog_t = saturate(1.0 - exp(-(hit_dist - light.fog_start) * light.fog_density));
 
-        FastHit nh;
-        nh.place = place;
-        nh.distance = length(place - cam.eye);
-        nh.normal_oct = meta.x;
-        nh.object = meta.y;
-        nh.row = NO_PIECE;
-        nh.colour_packed = fastPackRgb10E2(ar.xyz);
-        hits[at] = nh;
+        FastHit out_h;
+        out_h.place = world_p;
+        out_h.distance = hit_dist;
+        out_h.normal_oct = meta.x;
+        out_h.object = meta.y != 0u ? meta.y : 0x7fff0001u;
+        out_h.row = NO_PIECE; // world-locked home == place
+        out_h.colour_packed = fastPackRgb10E2(ar.xyz);
+        hits[at] = out_h;
 
-        FastShown ns;
-        ns.colour_rough = fastPackHalf4(ar);
-        ns.glow_metal = uint2(0u, 0u);
-        ns.normal_oct = meta.x;
-        ns.mirror_chalk_lamp = 0u;
-        shown[at] = ns;
+        FastShown out_s;
+        out_s.colour_rough = fastPackHalf4(ar);
+        out_s.glow_metal = uint2(0u, 0u);
+        out_s.normal_oct = meta.x;
+        out_s.mirror_chalk_lamp = 0u;
+        shown[at] = out_s;
 
-        if (cpush.write_style != 0u)
+        linear_out[at] = fc.rgb;
+        share_out[at] = fol_vis;
+
+        // Keep volumetric valley fog on trees standing IN the hollow while preventing background
+        // valley fog behind a near tree from painting over a foreground spruce!
+        if (fh.distance >= 0.0)
         {
-            linear_out[at] = fc.rgb;
-            out_share[at] = 1.0;
+            float4 bg_air = air_out[at];
+            float ratio = saturate(hit_dist / max(fh.distance, 1.0));
+            float trans = lerp(1.0, bg_air.a, ratio);
+            air_out[at] = float4(bg_air.rgb * ratio, trans);
         }
+        else
+        {
+            air_out[at] = float4(light.fog_colour * exp_fog_t, 1.0 - exp_fog_t);
+        }
+#endif
         return;
     }
 
@@ -130,10 +184,10 @@ void main(uint3 id : SV_DispatchThreadID)
                     float4 cur = mean_image[px];
                     float shade = lerp(0.32, 1.0, vis);
                     mean_image[px] = float4(cur.rgb * shade, cur.a);
-                    if (cpush.write_style != 0u)
-                    {
-                        linear_out[at] *= shade;
-                    }
+#if WRITE_STYLE
+                    linear_out[at] = linear_out[at] * shade;
+                    share_out[at] = share_out[at] * vis;
+#endif
                 }
             }
         }

@@ -459,7 +459,9 @@ impl<'a> Fast<'a> {
         let foliage_rows = foliage.as_ref().map_or(&[][..], FastFoliage::owned_rows);
         let built_instances =
             instances::BuiltInstances::build(gpu, film, &world, &geometry, foliage_rows)?;
-        let last = match rendom_look::styles::Last::new_fast(look_film, &mut |sources| shaders.kernels_of(sources))? {
+        let last = match rendom_look::styles::Last::new_fast(look_film, &mut |sources| {
+            shaders.kernels_of(sources)
+        })? {
             Some(last) => Some(last.with_copies(geometry.copies()).with_gpu(gpu)?),
             None => None,
         };
@@ -601,12 +603,14 @@ impl<'a> Fast<'a> {
         geometry.set_skip_unlit(!water_reflection);
         let surface_bounce = look.fast_surface_bounce();
         let soft_shadows = look.fast_soft_shadows();
+        let cheap_leaf_shadows = matches!(scene.film.leaf_shadows, rendom_scene::LeafShadows::Near);
         let shade_template = shade_source(
             &shaders,
             &look,
             has_meshes,
             has_skins,
             has_cuts,
+            cheap_leaf_shadows,
             water_reflection,
             points.is_some(),
             volumetric_air,
@@ -664,6 +668,7 @@ impl<'a> Fast<'a> {
                     .clone()
                     .define("MESHES", u32::from(has_meshes))
                     .define("CUTS", u32::from(has_cuts))
+                    .define("CUT_SHADOW_CHEAP", u32::from(cheap_leaf_shadows))
                     .define("COPY_BITS", look.fast_copy_bits())
                     .define("FILTER_GRID", 0),
             );
@@ -851,7 +856,9 @@ impl<'a> Fast<'a> {
                     let mut shaders = Shaders::new(gpu, self.film.folder);
                     let source = shade_source(
                         &shaders, &self.look, self.geometry.has_meshes(),
-                        self.has_skins, self.geometry.has_cuts(), self.water_reflection, self.points.is_some(),
+                        self.has_skins, self.geometry.has_cuts(),
+                        matches!(self.film.scene.film.leaf_shadows, rendom_scene::LeafShadows::Near),
+                        self.water_reflection, self.points.is_some(),
                         self.froxel_air.is_some(), false,
                     ).define("LIGHT_VIEW", 1);
                     let sources = self.look.fast_shade_sources(source)?;
@@ -1934,6 +1941,7 @@ impl<'a> Fast<'a> {
         );
         let linear = passes.temp_buffer("linear", if write_layers { 12 * pixels } else { 16 });
         let share = has_style.then(|| passes.temp_buffer("share", 4 * pixels));
+        let air = has_style.then(|| passes.temp_buffer("style air", 16 * pixels));
         let dust = self
             .points
             .as_ref()
@@ -2225,6 +2233,9 @@ impl<'a> Fast<'a> {
                 if let Some(share_buf) = share {
                     shade = shade.write("out_share", share_buf);
                 }
+                if let Some(air_buf) = air {
+                    shade = shade.write("out_air", air_buf);
+                }
                 if let Some([low, high]) = dust {
                     shade = shade.read("dust_low", low).read("dust_high", high);
                 }
@@ -2255,41 +2266,37 @@ impl<'a> Fast<'a> {
         }
 
         if let Some(ref foliage) = self.foliage {
-            foliage.record(&mut passes, &moment, size, hits, shown, linear, share, mean_image);
+            let style_targets = self.last.as_ref().map(|_| {
+                (
+                    shown,
+                    linear,
+                    share.expect("share allocated when style is active"),
+                    air.expect("air allocated when style is active"),
+                )
+            });
+            foliage.record(&mut passes, &moment, size, hits, mean_image, style_targets);
         }
 
-        // 5. 3-Ring Rgba16Float Combined Bloom -> Hardware-Sampled Fast Finish.
-        let (glow, small) = self
-            .look
-            .fast_bloom_combined(&mut passes, mean_image, stage.post, size, frame);
+        // 5. 3-Ring Rgba16Float Combined Bloom -> Hardware-Sampled Fast Finish (skipped when style doesn't read finished_colour).
+        let need_base_finish = self.last.as_ref().map_or(true, |last| last.wants_colour());
+        let bloom_res = need_base_finish
+            .then(|| self.look.fast_bloom_combined(&mut passes, mean_image, stage.post, size, frame));
 
         let asked = self.geometry.end(&mut passes);
         let output = if let Some(last) = &self.last {
             let share_buf = share.expect("share allocated when style is active");
-            let kept = last.keep(&mut passes, size);
-            last.gather_fast(
-                &mut passes,
-                state,
-                size,
-                hits,
-                shown,
-                raster.now,
-                stage.named,
-                stage.frame.objects,
-                linear,
-                share_buf,
-                rest,
-                kept,
-            );
-            let picture = self.look.fast_finish_rgb32f_combined(
-                &mut passes,
-                mean_image,
-                glow,
-                stage.post,
-                size,
-                small,
-                frame,
-            );
+            let air_buf = air.expect("air allocated when style is active");
+            let finished_colour = bloom_res.map(|(glow, small)| {
+                self.look.fast_finish_rgb32f_combined(
+                    &mut passes,
+                    mean_image,
+                    glow,
+                    stage.post,
+                    size,
+                    small,
+                    frame,
+                )
+            });
             let even = time.rate.frame_to_tick(i64::from(frame & !1));
             let held = match state_at(scene, &time.strikes, even) {
                 Ok(s) if s.shot == state.shot => s,
@@ -2297,15 +2304,43 @@ impl<'a> Fast<'a> {
                 Err(error) if error.code == "clock.outside" => state.clone(),
                 Err(error) => return Err(error),
             };
-            let done = rendom_look::Finished {
-                linear,
-                picture,
-                share: share_buf,
-            };
-            let styled = last.finish(&mut passes, done, kept, rest, state, &held, size, 1, frame)?;
-            if use_u8 && out_mode == PictureOut::Default {
-                FastOutput::Rgba8(self.pack_out.emit_u8(&mut passes, styled.picture, size)?)
+            if use_u8 && out_mode != PictureOut::GpuImage {
+                let rgba8 = last.finish_fast_u8(
+                    &mut passes,
+                    hits,
+                    shown,
+                    raster.now,
+                    stage.named,
+                    stage.frame.objects,
+                    finished_colour,
+                    linear,
+                    share_buf,
+                    air_buf,
+                    rest,
+                    state,
+                    &held,
+                    size,
+                    frame,
+                )?;
+                FastOutput::Rgba8(passes.read_back(rgba8))
             } else {
+                let styled = last.finish_fast(
+                    &mut passes,
+                    hits,
+                    shown,
+                    raster.now,
+                    stage.named,
+                    stage.frame.objects,
+                    finished_colour,
+                    linear,
+                    share_buf,
+                    air_buf,
+                    rest,
+                    state,
+                    &held,
+                    size,
+                    frame,
+                )?;
                 match self.pack_out.emit(&mut passes, styled.picture, size)? {
                     PackedTarget::Default(picture) => FastOutput::FullLayers(Layers {
                         colour: Some(passes.read_back(styled.linear)),
@@ -2317,51 +2352,54 @@ impl<'a> Fast<'a> {
                     target @ PackedTarget::GpuImage(_) => FastOutput::Packed(target),
                 }
             }
-        } else if out_mode == PictureOut::GpuImage {
-            let picture = self.look.fast_finish_rgb32f_combined(
-                &mut passes,
-                mean_image,
-                glow,
-                stage.post,
-                size,
-                small,
-                frame,
-            );
-            FastOutput::Packed(self.pack_out.emit(&mut passes, picture, size)?)
-        } else if use_u8 {
-            let rgba8 = passes.temp_buffer("picture rgba8", 4 * pixels);
-            let f = FinishU8Params {
-                size,
-                small_size: small,
-                frame,
-                share: 1.0,
-                way: 0,
-            };
-            Bind::new(&mut passes, "finish u8", &self.finish_u8)
-                .constants("finish", &f)
-                .read("post", stage.post)
-                .read("picture", mean_image)
-                .read("glow", glow)
-                .sampler("linear_sampler", rendom_gpu::Filter::Linear)
-                .write("result_rgba8", rgba8)
-                .threads(size);
-            FastOutput::Rgba8(passes.read_back(rgba8))
         } else {
-            let picture = self.look.fast_finish_rgb32f_combined(
-                &mut passes,
-                mean_image,
-                glow,
-                stage.post,
-                size,
-                small,
-                frame,
-            );
-            FastOutput::FullLayers(Layers {
-                colour: Some(passes.read_back(linear)),
-                picture: PackedTarget::Default(passes.read_back(picture)),
-                ids: Some(passes.read_back(ids)),
-                depth: Some(passes.read_back(depth)),
-            })
+            let (glow, small) = bloom_res.expect("bloom computed when no style is active");
+            if out_mode == PictureOut::GpuImage {
+                let picture = self.look.fast_finish_rgb32f_combined(
+                    &mut passes,
+                    mean_image,
+                    glow,
+                    stage.post,
+                    size,
+                    small,
+                    frame,
+                );
+                FastOutput::Packed(self.pack_out.emit(&mut passes, picture, size)?)
+            } else if use_u8 {
+                let rgba8 = passes.temp_buffer("picture rgba8", 4 * pixels);
+                let f = FinishU8Params {
+                    size,
+                    small_size: small,
+                    frame,
+                    share: 1.0,
+                    way: 0,
+                };
+                Bind::new(&mut passes, "finish u8", &self.finish_u8)
+                    .constants("finish", &f)
+                    .read("post", stage.post)
+                    .read("picture", mean_image)
+                    .read("glow", glow)
+                    .sampler("linear_sampler", rendom_gpu::Filter::Linear)
+                    .write("result_rgba8", rgba8)
+                    .threads(size);
+                FastOutput::Rgba8(passes.read_back(rgba8))
+            } else {
+                let picture = self.look.fast_finish_rgb32f_combined(
+                    &mut passes,
+                    mean_image,
+                    glow,
+                    stage.post,
+                    size,
+                    small,
+                    frame,
+                );
+                FastOutput::FullLayers(Layers {
+                    colour: Some(passes.read_back(linear)),
+                    picture: PackedTarget::Default(passes.read_back(picture)),
+                    ids: Some(passes.read_back(ids)),
+                    depth: Some(passes.read_back(depth)),
+                })
+            }
         };
 
         let mut metadata = FrameMetadata::new(frame);
@@ -2480,12 +2518,13 @@ fn resolve_source(shaders: &Shaders, copy_bits: u32, geometry: &Geometry, skins:
 }
 
 fn shade_source(
-    shaders: &Shaders, look: &Look<'_>, meshes: bool, skins: bool, cuts: bool, water: bool, points: bool, froxel_air: bool, style_share: bool,
+    shaders: &Shaders, look: &Look<'_>, meshes: bool, skins: bool, cuts: bool, cheap_leaf_shadows: bool, water: bool, points: bool, froxel_air: bool, style_share: bool,
 ) -> ShaderSource {
     let mut src = shaders.engine("fast/shade.slang")
         .define("MESHES", u32::from(meshes))
         .define("SKINS", u32::from(skins))
         .define("CUTS", u32::from(cuts))
+        .define("CUT_SHADOW_CHEAP", u32::from(cheap_leaf_shadows))
         .define("KEY_SHAFT_GRID", u32::from(look.fast_key_shafts()))
         .define("COLD_COLUMNS", u32::from(look.fast_cold_fog()))
         .define("WATER_REFLECTION", u32::from(water))

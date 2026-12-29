@@ -2,13 +2,15 @@
 // Evaluates hierarchical length-preserving vertex wind + character brushing + mip-coverage-preserving
 // alphaMode: MASK cutout + pale-underside + backlit leaf translucency + aerial fog.
 #include "foliage_common.slang"
-#if !SHADOW_PASS
-#define FAST_HIT_ONLY
-#include "fast_gbuf.slang"
-#endif
-
 #ifndef SHADOW_PASS
 #define SHADOW_PASS 0
+#endif
+#ifndef WRITE_STYLE
+#define WRITE_STYLE 0
+#endif
+#if !SHADOW_PASS && WRITE_STYLE
+#define FAST_HIT_ONLY
+#include "fast_gbuf.slang"
 #endif
 
 struct MeshDrawPush
@@ -320,7 +322,7 @@ float sampleShadowPCF(float3 world_p, float3 world_n, float2 screen_xy)
 }
 #endif
 
-#if !SHADOW_PASS
+#if !SHADOW_PASS && WRITE_STYLE
 struct FSOut
 {
     float4 color : SV_Target0;
@@ -332,8 +334,10 @@ struct FSOut
 [shader("fragment")]
 #if SHADOW_PASS
 void fs_foliage_mesh(VSOut inp)
-#else
+#elif WRITE_STYLE
 FSOut fs_foliage_mesh(VSOut inp)
+#else
+float4 fs_foliage_mesh(VSOut inp) : SV_Target0
 #endif
 {
     if (!passFadeDither(inp.pos.xy, inp.fade, inp.fade_mode))
@@ -370,10 +374,14 @@ FSOut fs_foliage_mesh(VSOut inp)
     float eff_trans = dpush.translucency * (1.0 - 0.55 * mid_soft);
     float shadow_vis = sampleShadowPCF(inp.world_p, inp.world_n, inp.pos.xy);
     float3 col = folShade(light, inp.world_p, cam.eye, albedo, inp.world_n, eff_rough, eff_trans, 1.0, shadow_vis);
+#if WRITE_STYLE
     FSOut o;
     o.color = float4(col, 1.0);
     o.albedo_rough = float4(albedo, eff_rough);
     o.meta = uint2(fastPackOct16(normalize(inp.world_n)), inp.object_id);
     return o;
+#else
+    return float4(col, 1.0);
+#endif
 #endif
 }

@@ -73,15 +73,23 @@ float4 sampleCloudBilateral(uint2 pixel, float limit)
     return cloud_scatter.Load(int3(cc, 0));
 }
 
-// Applies unified froxel air (0..z_far) + bilateral cloud/valley-steam layer front-to-back.
-void applyFroxelAir(LookStage st, Ray ray, float hit_dist, uint2 pixel, inout float3 colour)
+// Applies unified froxel air (0..z_far) + bilateral cloud/valley-steam + air ribbons front-to-back.
+// Returns float4(in_scatter_rgb, transmittance) for painted styles.
+float4 applyFroxelAir(LookStage st, Ray ray, float hit_dist, uint2 pixel, inout float3 colour)
 {
     float far_limit = hit_dist >= 0.0 ? hit_dist : max(st.fog.far, 28000.0);
+    float3 air_s = float3(0.0);
+    float  air_t = 1.0;
 
     // 1. Clouds & far ground-hugging valley steam (behind near froxels, in front of occluded terrain!).
     float4 cl = sampleCloudBilateral(pixel, far_limit);
     if (all(isfinite(cl)))
-        colour = cl.rgb + saturate(cl.a) * colour;
+    {
+        float t1 = saturate(cl.a);
+        colour = cl.rgb + t1 * colour;
+        air_s = cl.rgb + t1 * air_s;
+        air_t *= t1;
+    }
 
     // 2. Near unified froxel air (global froxel fog, local hall mist, thick lamp fog, smoke).
     if (froxel_params.terrain_z_range.w > 0.5)
@@ -105,7 +113,12 @@ void applyFroxelAir(LookStage st, Ray ray, float hit_dist, uint2 pixel, inout fl
         }
 
         if (all(isfinite(sc)))
-            colour = sc.rgb + saturate(sc.a) * colour;
+        {
+            float t2 = saturate(sc.a);
+            colour = sc.rgb + t2 * colour;
+            air_s = sc.rgb + t2 * air_s;
+            air_t *= t2;
+        }
     }
 
     // 3. Full-resolution alpha-blended air ribbon sheets (crest sand plumes, ground sand snakes, torn wisps).
@@ -113,8 +126,14 @@ void applyFroxelAir(LookStage st, Ray ray, float hit_dist, uint2 pixel, inout fl
     {
         float4 rb = air_ribbons.Load(int3(pixel, 0));
         if (all(isfinite(rb)) && rb.a > 1e-5)
-            colour = rb.rgb + saturate(1.0 - rb.a) * colour;
+        {
+            float t3 = saturate(1.0 - rb.a);
+            colour = rb.rgb + t3 * colour;
+            air_s = rb.rgb + t3 * air_s;
+            air_t *= t3;
+        }
     }
+    return float4(air_s, air_t);
 }
 
 #endif

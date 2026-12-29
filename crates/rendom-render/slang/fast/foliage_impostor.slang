@@ -2,13 +2,15 @@
 // Each far tree is 1 billboard quad (2 triangles) blending the 3 nearest hemi-octahedral views
 // with live directional sun lighting, sky hemisphere, aerial fog, and wind-gust lean.
 #include "foliage_common.slang"
-#if !SHADOW_PASS
-#define FAST_HIT_ONLY
-#include "fast_gbuf.slang"
-#endif
-
 #ifndef SHADOW_PASS
 #define SHADOW_PASS 0
+#endif
+#ifndef WRITE_STYLE
+#define WRITE_STYLE 0
+#endif
+#if !SHADOW_PASS && WRITE_STYLE
+#define FAST_HIT_ONLY
+#include "fast_gbuf.slang"
 #endif
 
 struct ImpostorDrawPush
@@ -128,7 +130,7 @@ void sampleTile(float2 grid_coord, float grid, float2 uv, out float4 aa, out flo
     nd = imp_normal_atlas.Sample(fol_sampler, atlas_uv);
 }
 
-#if !SHADOW_PASS
+#if !SHADOW_PASS && WRITE_STYLE
 struct FSOut
 {
     float4 color : SV_Target0;
@@ -140,8 +142,10 @@ struct FSOut
 [shader("fragment")]
 #if SHADOW_PASS
 void fs_foliage_impostor(VSOut inp)
-#else
+#elif WRITE_STYLE
 FSOut fs_foliage_impostor(VSOut inp)
+#else
+float4 fs_foliage_impostor(VSOut inp) : SV_Target0
 #endif
 {
     float fade = inp.grid_fade.z;
@@ -187,10 +191,14 @@ FSOut fs_foliage_impostor(VSOut inp)
     }
 
     float3 col = folShade(light, inp.world_p, cam.eye, albedo, world_n, 0.78, 0.35, 0.90, shadow_vis);
+#if WRITE_STYLE
     FSOut o;
     o.color = float4(col, 1.0);
     o.albedo_rough = float4(albedo, 0.78);
     o.meta = uint2(fastPackOct16(world_n), inp.object_id);
     return o;
+#else
+    return float4(col, 1.0);
+#endif
 #endif
 }

@@ -2397,3 +2397,119 @@ fn foliage_copies_high_above_ground_stay_visible_in_plain_fast_and_gouache() {
     }
     GPU.check().unwrap();
 }
+
+#[test]
+fn leaf_shadows_default_exact_and_near_differs_on_far_cutout_cards() {
+    let dir = tempfile::tempdir().unwrap();
+    let glb = build_leaf_cutout_glb(128);
+    let glb_digest = Digest::of(&glb).to_string();
+    std::fs::write(dir.path().join("leaf.glb"), &glb).unwrap();
+
+    // Place a dense cluster of cutout cards 42 m from the camera (past the 30 m near threshold),
+    // casting sun shadows onto a bright matte receiver at y = 46 m.
+    let mut ids = Vec::new();
+    let mut places = Vec::new();
+    let mut turns = Vec::new();
+    let mut scales = Vec::new();
+    for layer in 0..10u32 {
+        for col in -2..=2i32 {
+            ids.push(layer * 5 + (col + 2) as u32 + 1);
+            places.push([col as f32 * 2.2, 41.0 + layer as f32 * 0.25, 4.0]);
+            turns.push([0.0f32, 0.0, 0.0, 1.0]);
+            scales.push(1.0f32);
+        }
+    }
+    let table = json!({
+        "schema": "rendom.table/1",
+        "maker": {"script": "test", "parameters": {}, "digest": Digest::of(b"leaf_shadow_tbl").to_string()},
+        "columns": {
+            "id": {"u32": ids},
+            "rest_place": {"vec3": places},
+            "rest_turn": {"turn": turns},
+            "scale": {"f32": scales}
+        }
+    });
+    let table_bytes = serde_json::to_vec(&table).unwrap();
+    let tbl_digest = Digest::of(&table_bytes).to_string();
+    std::fs::write(dir.path().join("leaves.json"), &table_bytes).unwrap();
+
+    let build_scene = |mode: Option<&str>| {
+        let mut sc = json!({
+            "schema": "rendom.scene/1",
+            "name": "leaf_shadows_mode_test",
+            "frame": [320, 180],
+            "seed": 7,
+            "models": {
+                "leaf": [{
+                    "name": "leaf_m", "class": "free", "size_reason": "cutout card",
+                    "size": [2.2, 0.1, 2.2], "at": [0.0, 0.0, 0.0],
+                    "look": "leaf_mat",
+                    "build": {"kind": "mesh", "file": "leaf.glb", "digest": glb_digest}
+                }]
+            },
+            "looks": {
+                "leaf_mat": {"kind": "material.mesh"},
+                "ground_mat": {"kind": "material.plain", "values": {"colour": [0.75, 0.75, 0.75], "roughness": 0.9}},
+                "sun": {"kind": "light.key", "values": {"direction": [0.0, -0.55, 0.835], "strength": 3.5, "size": 0.4}},
+                "sky": {"kind": "light.sky", "values": {"low": [0.1, 0.12, 0.15], "high": [0.04, 0.05, 0.08]}}
+            },
+            "objects": [
+                {"name": "ground", "class": "stage", "size": [120.0, 120.0, 1.0], "at": [0.0, 50.0, -0.5], "look": "ground_mat"},
+                {"name": "cards", "class": "free", "size": [20.0, 6.0, 6.0], "at": [0.0, 0.0, 0.0],
+                 "look": "ground_mat", "size_reason": "far cutout cards",
+                 "build": {"kind": "copies", "of": ["leaf"], "table": {"file": "leaves.json", "digest": tbl_digest}}}
+            ],
+            "shots": [{"name": "s1", "from": 0, "to": 1, "shutter": 0, "camera": [
+                {"at": 0, "pos": [0.0, 0.0, 6.5], "target": [0.0, 46.0, 0.5], "vfov": 28.0}
+            ]}]
+        });
+        if let Some(word) = mode {
+            sc["film"] = json!({"leaf_shadows": word});
+        }
+        sc
+    };
+
+    let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+    let render = |tag: &str, mode: Option<&str>| -> Vec<u8> {
+        let path = dir.path().join(format!("{tag}.json"));
+        std::fs::write(&path, build_scene(mode).to_string()).unwrap();
+        let scene = Scene::load_file(&path).unwrap();
+        let film = Film { scene: &scene, time: &time, folder: dir.path() };
+        let q = Quality { size: scene.frame, ..Quality::named(Quality::FAST).unwrap() };
+        let mut r = Renderer::new(&GPU, film, &q).unwrap();
+        r.set_picture_out(rendom_render::PictureOut::Rgba8).unwrap();
+        let s = r.start(0).unwrap();
+        let mut rgba = Vec::new();
+        r.finish_rgba8(s, &mut rgba).unwrap();
+        rgba
+    };
+
+    let rgba_default = render("default", None);
+    let rgba_exact = render("exact", Some("exact"));
+    let rgba_near = render("near", Some("near"));
+
+    assert_eq!(
+        rgba_default, rgba_exact,
+        "omitted film.leaf_shadows must match explicit \"exact\" pixel for pixel"
+    );
+
+    // Beyond 30 m, "near" treats the cutout card as an opaque shadow stand-in, darkening ground
+    // pixels that sit behind transparent cutout corners under "exact".
+    let mut darker_px = 0usize;
+    let mut exact_luma_sum = 0u64;
+    let mut near_luma_sum = 0u64;
+    for px in rgba_exact.chunks_exact(4).zip(rgba_near.chunks_exact(4)) {
+        let le = px.0[0] as u64 + px.0[1] as u64 + px.0[2] as u64;
+        let ln = px.1[0] as u64 + px.1[1] as u64 + px.1[2] as u64;
+        exact_luma_sum += le;
+        near_luma_sum += ln;
+        if le > ln + 15 {
+            darker_px += 1;
+        }
+    }
+    assert!(
+        darker_px >= 40 && near_luma_sum < exact_luma_sum,
+        "film.leaf_shadows=\"near\" must darken far (>30 m) cutout shadows relative to exact (darker_px={darker_px}, exact_sum={exact_luma_sum}, near_sum={near_luma_sum})"
+    );
+    GPU.check().unwrap();
+}

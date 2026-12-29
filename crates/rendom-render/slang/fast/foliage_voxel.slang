@@ -5,13 +5,15 @@
 //   - Interior crown AO + wind gust wave lean + high-frequency foliage shimmer visible from afar
 //   - Complementary screen-space IGN dither cross-fade against Middle LOD (zero popping!)
 #include "foliage_common.slang"
-#if !SHADOW_PASS
-#define FAST_HIT_ONLY
-#include "fast_gbuf.slang"
-#endif
-
 #ifndef SHADOW_PASS
 #define SHADOW_PASS 0
+#endif
+#ifndef WRITE_STYLE
+#define WRITE_STYLE 0
+#endif
+#if !SHADOW_PASS && WRITE_STYLE
+#define FAST_HIT_ONLY
+#include "fast_gbuf.slang"
 #endif
 
 struct VoxelDrawPush
@@ -186,7 +188,7 @@ float sampleVoxelShadow(float3 world_p)
 }
 #endif
 
-#if !SHADOW_PASS
+#if !SHADOW_PASS && WRITE_STYLE
 struct FSOut
 {
     float4 color : SV_Target0;
@@ -198,8 +200,10 @@ struct FSOut
 [shader("fragment")]
 #if SHADOW_PASS
 void fs_foliage_voxel(VSOut inp)
-#else
+#elif WRITE_STYLE
 FSOut fs_foliage_voxel(VSOut inp)
+#else
+float4 fs_foliage_voxel(VSOut inp) : SV_Target0
 #endif
 {
     float r2 = dot(inp.q_uv, inp.q_uv);
@@ -234,10 +238,14 @@ FSOut fs_foliage_voxel(VSOut inp)
         inp.props.w,
         shadow_vis
     );
+#if WRITE_STYLE
     FSOut o;
     o.color = float4(col, 1.0);
     o.albedo_rough = float4(inp.albedo, eff_rough);
     o.meta = uint2(fastPackOct16(dome_n), inp.object_id);
     return o;
+#else
+    return float4(col, 1.0);
+#endif
 #endif
 }
