@@ -25,7 +25,7 @@ rendom frame --scene scene.json --at 0f --out out/still.png
 
 Solid things are 3D models (`rendom guide making`, `rendom guide meshes`); keep `film.distance` only where measured faster or for flowing forms, else bake (`rendom bake form`).
 
-Inspect what exists with `rendom scene show`. Next: `rendom help frame`, `rendom guide changing`, `rendom guide materials`, `rendom guide rendering`.
+Inspect what exists with `rendom scene show`. Next: `rendom guide style` (a shot in our style from an empty folder to a clip), `rendom help frame`, `rendom guide changing`, `rendom guide materials`, `rendom guide rendering`.
 
 ## Picture
 

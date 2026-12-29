@@ -136,5 +136,40 @@ float4 applyFroxelAir(LookStage st, Ray ray, float hit_dist, uint2 pixel, inout 
     return float4(air_s, air_t);
 }
 
+// Applies only the froxel air & cloud segment strictly behind a clear glass surface [front_dist, total_dist].
+// When primary `applyFroxelAir` subsequently applies [0, front_dist], the composition matches the unobstructed view.
+void applyFroxelAirBehind(LookStage st, Ray ray, float front_dist, float behind_dist, uint2 pixel, inout float3 colour)
+{
+    float far_limit = behind_dist >= 0.0 ? (front_dist + behind_dist) : max(st.fog.far, 28000.0);
+
+    float4 cl = sampleCloudBilateral(pixel, far_limit);
+    if (all(isfinite(cl)))
+        colour = cl.rgb + saturate(cl.a) * colour;
+
+    if (froxel_params.terrain_z_range.w > 0.5)
+    {
+        float cos_fwd = max(dot(ray.way, froxel_params.cam_forward), 1e-4);
+        float2 uv = (float2(pixel) + 0.5) / float2(frame.size);
+        float half_slice = 0.5 / float(froxel_params.dims.z);
+        float u_front = froxel_z_to_u(froxel_params, min(front_dist * cos_fwd, froxel_params.z_far));
+        float u_back = froxel_z_to_u(froxel_params, min(far_limit * cos_fwd, froxel_params.z_far));
+        float4 sf = u_front <= half_slice
+            ? float4(froxel_scatter.SampleLevel(froxel_sampler, float3(uv, half_slice), 0.0).rgb * saturate(u_front / max(half_slice, 1e-6)),
+                     lerp(1.0, froxel_scatter.SampleLevel(froxel_sampler, float3(uv, half_slice), 0.0).a, saturate(u_front / max(half_slice, 1e-6))))
+            : froxel_scatter.SampleLevel(froxel_sampler, float3(uv, u_front), 0.0);
+        float4 sb = u_back <= half_slice
+            ? float4(froxel_scatter.SampleLevel(froxel_sampler, float3(uv, half_slice), 0.0).rgb * saturate(u_back / max(half_slice, 1e-6)),
+                     lerp(1.0, froxel_scatter.SampleLevel(froxel_sampler, float3(uv, half_slice), 0.0).a, saturate(u_back / max(half_slice, 1e-6))))
+            : froxel_scatter.SampleLevel(froxel_sampler, float3(uv, u_back), 0.0);
+        if (all(isfinite(sf)) && all(isfinite(sb)))
+        {
+            float t_front = max(saturate(sf.a), 1e-4);
+            float t_behind = saturate(sb.a / t_front);
+            float3 l_behind = max(sb.rgb - sf.rgb, 0.0) / t_front;
+            colour = l_behind + t_behind * colour;
+        }
+    }
+}
+
 #endif
 

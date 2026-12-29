@@ -12,7 +12,7 @@ StructuredBuffer<PieceNow> refl_now;
 StructuredBuffer<Named> refl_named;
 StructuredBuffer<FastHit> refl_view_hits;
 StructuredBuffer<FastShown> refl_view_surfaces;
-#if WATER_REFLECTION || TRACE_SURFACE_BOUNCE
+#if WATER_REFLECTION || TRACE_SURFACE_BOUNCE || CLEAR_SCREEN_TRACE
 StructuredBuffer<Plain> refl_plain;
 StructuredBuffer<Stone> refl_stone;
 StructuredBuffer<Pane> refl_pane;
@@ -221,12 +221,13 @@ bool reflected_film(float3 place, uint object, out float3 tint, out float3 emiss
     return true;
 }
 
-#if WATER_REFLECTION
-float3 reflected_surface(LookStage st, WaterReflectionHit hit, float3 place, float3 direction, float footprint)
+#if WATER_REFLECTION || CLEAR_SCREEN_TRACE
+void reflected_material(WaterReflectionHit hit, float3 place, float footprint,
+                        out float3 colour, out float3 glow, out float detail)
 {
-    float3 colour = hit.colour;
-    float3 glow = float3(0.0);
-    float detail = 1.0;
+    colour = hit.colour;
+    glow = float3(0.0);
+    detail = 1.0;
     uint low = 0u, high = frame.objects;
     while (low < high)
     {
@@ -268,6 +269,13 @@ float3 reflected_surface(LookStage st, WaterReflectionHit hit, float3 place, flo
             break;
         }
     }
+}
+
+float3 reflected_surface(LookStage st, WaterReflectionHit hit, float3 place, float3 direction, float footprint)
+{
+    float3 colour, glow;
+    float detail;
+    reflected_material(hit, place, footprint, colour, glow, detail);
     float3 n = dot(direction, hit.normal) > 0.0 ? -hit.normal : hit.normal;
     float3 light = sky_light(st.sky, n) + st.sky.fill + moon_glow(st.moon, n);
     light += far_light(st.key, place) * saturate(dot(n, way_of(st.key))) / PI;

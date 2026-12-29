@@ -1,0 +1,37 @@
+{
+  "schema": "rendom.land/1",
+  "seed": 9,
+  "size": [320, 320],
+  "origin": [0, 118],
+  "grid": 192,
+  "wind_degrees": 15,
+  "focus": [{"at": [0, 112], "radius": 85, "cell": 2.0}],
+  "lod": {"min_cell": 2.0, "max_cell": 14, "tile_cells": 8},
+  "rings": [{"name": "island", "radius": 220, "texture_size": 256}],
+  "layers": [
+    {
+      "kind": "ridges",
+      "crests": [
+        {
+          "points": [[-22, 116, 26], [-8, 112, 66], [10, 114, 58], [28, 124, 28]],
+          "slope_degrees": 64,
+          "concavity": 1.6,
+          "width": 52,
+          "spur_strength": 0.7,
+          "sharpness": 1.0,
+          "skyline_relief": 0.22
+        }
+      ],
+      "valley_height": -6.0,
+      "slope_degrees": 62,
+      "concavity": 1.6,
+      "spur_strength": 0.7,
+      "spur_spacing": 14.0,
+      "sharpness": 1.0,
+      "skyline_relief": 0.22,
+      "warp": 2.2,
+      "blend": "replace"
+    }
+  ],
+  "material": {"preset": "mountain"}
+}

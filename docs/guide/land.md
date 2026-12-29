@@ -22,13 +22,13 @@ rendom frame --at 0f
 
 ## Five values
 
-- `layers`: stack landforms, drawn `ridges`, GPU erosion, heightmaps, `slang` functions, flat pads, paths, cliff rock and basalt columns.
-- `size` & `focus`: spans `100` m yards to `40000` m ranges with exact 2:1 edge stitching (zero cracks, zero stars).
-- `rings`: concentric parts (`near`, `mid`, `far`) bake albedo, tangent-space normal maps, roughness and horizon AO into the `.glb`.
-- `--maps DIR`: writes `height16.png`, `mask_{slope,height,wetness,wind}.png`, `masks_rgba.png` and per-ring maps.
-- `--scatter DIR`: writes `.rtab` copy tables placed on the surface, tilted to the slope and clumped by masks.
+- `layers`: stack `base` landforms, drawn `ridges`, GPU erosion, heightmaps, `slang` functions, `overhang`, flat pads, paths, cliffs, and basalt.
+- Drawn `ridges`: set `crests` points, `sharpness` (`0.98`–`1`), `spur_strength` (`0.65`–`0.85`), `concavity` (`2.1`–`2.3`), and `valley_height` `2.5` m above river height.
+- Dream & composed flags: `--layers` (`arch`, `hoodoo`, `floating_islands`, `ring_world`), `--gravity` (`0.33`, `3.0`, `radial_in`), `--skyline`, `--leading-line`, `--focus`, and `--sun`.
+- `rings` & `--maps DIR`: bake per-ring albedo, normal, roughness, and AO into the `.glb`, plus `height16.png` and `masks_rgba.png` for `scene plant`.
+- `--scatter DIR`: writes `.rtab` copy tables placed on the surface, tilted to the slope, and clumped by terrain masks.
 
-For a real mountain range in one command (e.g. a public-domain USGS 3DEP 16-bit PNG kept outside the repo), pass `--from-heightmap`: `rendom model land --from-heightmap dem16.png --size 26000,26000 --relief 2650 --camera -1600,1820 --target 100,8600 --preset mountain --out mountain.glb --maps maps`. Same `seed` builds the exact same mesh every time. All options: `rendom help model land`.
+For a real mountain range in one command (from a 16-bit elevation PNG), pass `--from-heightmap`: `rendom model land --from-heightmap dem16.png --size 26000,26000 --relief 2650 --camera -1600,1820 --target 100,8600 --preset mountain --out mountain.glb --maps maps`. Same `seed` builds the exact same crack-free, star-free mesh every time. All options: `rendom help model land`.
 
 ## Picture
 
@@ -36,4 +36,4 @@ Run `rendom guide land --picture` to write `land.png` from the example above (a 
 
 ## Usual mistake
 
-- Using one ring on a multi-kilometre world: add a `near` ring (`radius` 200 m, `texture_size` 2048) for sharp close ripples.
+- Using one ring on a multi-kilometre world or setting `valley_height` equal to river height: add a `near` ring and keep `valley_height` `2.5` m above water.

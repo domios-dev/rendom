@@ -1,0 +1,6 @@
+dunes.glb
+*.scene.json
+time.json
+clock.json
+maps/
+out/

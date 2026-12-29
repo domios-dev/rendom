@@ -63,6 +63,15 @@ pub(super) fn run(words: &Words) -> Result<(Value, Vec<String>), Error> {
                     .unwrap_or_else(|| json!({}));
                 let mut changes = keys_and_values(object, pairs)?;
                 changes.remove("name");
+                if let Some(Value::String(list)) = changes.get("touch") {
+                    let names: Vec<Value> = list
+                        .split(',')
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(Value::from)
+                        .collect();
+                    changes.insert("touch".into(), Value::Array(names));
+                }
                 setup_val
                     .as_object_mut()
                     .ok_or_else(|| words.wrong("cloth_setup must be an object"))?
@@ -168,11 +177,12 @@ fn apply_dress(
         "lag",
         "max_bend",
         "preroll",
+        "touch",
     ];
     for key in changes.keys() {
         if !ALLOWED.contains(&key.as_str()) {
             return Err(words.wrong(format!(
-                "unknown dress key {key:?}; expected clip, pose, wind, direction, stream, coat_width, lag, max_bend, or preroll"
+                "unknown dress key {key:?}; expected clip, pose, wind, direction, stream, coat_width, lag, max_bend, preroll, or touch"
             )));
         }
     }
@@ -244,32 +254,32 @@ fn apply_dress(
                 if let Some(dir) = direction {
                     chain.stream_direction = Some(dir);
                 }
-                chain.max_bend = max_bend.or_else(|| (sv > 0.0).then_some(22.0));
+                chain.max_bend = max_bend.or_else(|| (sv > 0.0).then_some(28.0));
                 chain.lag = Some((lag_step * scarf_idx as f32).clamp(0.0, 4.0));
                 if chain.weight.is_none() {
-                    chain.weight = Some(if scarf_idx == 0 { 0.19 } else { 0.25 });
+                    chain.weight = Some(0.19);
                 }
                 if chain.drag.is_none() {
-                    chain.drag = Some(if scarf_idx == 0 { 0.92 } else { 0.78 });
+                    chain.drag = Some(0.92);
                 }
                 if chain.damping.is_none() {
-                    chain.damping = Some(if scarf_idx == 0 { 2.4 } else { 1.9 });
+                    chain.damping = Some(2.1);
                 }
                 scarf_idx += 1;
             }
             ClothKind::HeavyWool => {
                 has_coat = true;
                 if chain.weight.is_none() {
-                    chain.weight = Some(1.35);
+                    chain.weight = Some(0.95);
                 }
                 if chain.drag.is_none() {
-                    chain.drag = Some(0.38);
+                    chain.drag = Some(0.65);
                 }
                 if chain.damping.is_none() {
-                    chain.damping = Some(4.6);
+                    chain.damping = Some(3.0);
                 }
                 if chain.stiffness.is_none() {
-                    chain.stiffness = Some(14.0);
+                    chain.stiffness = Some(5.0);
                 }
                 if chain.friction.is_none() {
                     chain.friction = Some(0.04);
@@ -293,6 +303,25 @@ fn apply_dress(
     }
     if let Some(pre) = preroll {
         setup.preroll = pre;
+    }
+    if let Some(tval) = changes.get("touch") {
+        let names: Vec<String> = if let Some(s) = tval.as_str() {
+            s.split(',')
+                .map(|x| x.trim().to_owned())
+                .filter(|x| !x.is_empty())
+                .collect()
+        } else if let Some(arr) = tval.as_array() {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_owned()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            return Err(words.wrong("touch expects object name(s), e.g. touch=chair"));
+        };
+        setup.touch = names
+            .into_iter()
+            .map(|n| Name::new(&n).map_err(|e| words.wrong(e.to_string())))
+            .collect::<Result<Vec<_>, _>>()?;
     }
     scene["objects"][obj_index]["build"]["cloth_setup"] = json!(setup);
 
