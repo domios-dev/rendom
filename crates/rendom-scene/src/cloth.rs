@@ -43,6 +43,18 @@ pub struct ClothChain {
     pub stiffness: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub friction: Option<f32>,
+    /// Minimum streaming flow speed (m/s) that keeps a scarf lifted even when scene wind drops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<f32>,
+    /// World direction (degrees +X toward +Y) for streaming lift; defaults to scene wind direction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_direction: Option<f32>,
+    /// Inertial and gust-phase lag so multiple tails trail at distinct phases instead of as one strip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lag: Option<f32>,
+    /// Maximum bend angle per link in degrees (prevents sharp kinks, surface inversion, and length collapse).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bend: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -117,6 +129,9 @@ pub struct ClothSetup {
     /// Boundary anchors for a sheet without a skeleton.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free: Option<FreeSheet>,
+    /// Maximum coat hem width expressed as a ratio against shoulder width (e.g. 0.95).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coat_width: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -196,6 +211,7 @@ impl Default for ClothSetup {
             capsules: None,
             touch: Vec::new(),
             free: None,
+            coat_width: None,
         }
     }
 }
@@ -222,6 +238,10 @@ pub(crate) fn validate(
             || !in_range(chain.damping, 0.0, 80.0)
             || !in_range(chain.stiffness, 0.0, 250.0)
             || !in_range(chain.friction, 0.0, 1.0)
+            || !in_range(chain.stream, 0.0, 25.0)
+            || chain.stream_direction.is_some_and(|d| !d.is_finite())
+            || !in_range(chain.lag, 0.0, 4.0)
+            || !in_range(chain.max_bend, 2.0, 85.0)
         {
             return Err("cloth material values are out of range");
         }
@@ -229,6 +249,9 @@ pub(crate) fn validate(
     if let Some(setup) = setup {
         if !(0.0..=20.0).contains(&setup.preroll) {
             return Err("cloth preroll must be in 0..=20 seconds");
+        }
+        if !in_range(setup.coat_width, 0.5, 2.5) {
+            return Err("cloth coat_width must be in 0.5..=2.5");
         }
         for item in setup.capsules.iter().flatten() {
             if item.from.trim().is_empty()

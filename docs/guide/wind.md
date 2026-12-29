@@ -40,7 +40,7 @@ rendom frame --at 0f
 - Use `scene wind show`, `set`, `key at=SECONDS` or `rm`. Key `speed`, `direction` (degrees +X toward +Y) and `gust_strength`.
 - Set `gust_size` in metres, `irregularity` for drift and `turbulence` for small swirls.
 - Use `scene cloth show OBJ` for bones and `add OBJ --auto` for coat and scarf chains.
-- Use `scene cloth set OBJ NAME` to tune `weight` (kg/m²), `width` (m), `drag`, `damping` (1/s), `stiffness` (1/s²) and `friction`.
+- Use `scene cloth set`, `setup coat_width=` or `dress OBJ clip= direction= stream= coat_width=` to tune weight, drag, streaming, lag and coat width.
 
 A `gust_front` takes `position`, `direction`, half-`width`, `speed` and `strength`. A `vortex` takes `position`, `axis`, `radius`, `height`, `spin`, `pull`, `lift` and position `keys`.
 
