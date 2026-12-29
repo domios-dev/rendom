@@ -1435,6 +1435,18 @@ impl ModelSurface {
     /// Bakes the composited `PaintCanvas` (`colour`, `roughness`, derived `normal` from `relief`)
     /// back into a clean static `Mesh` with UV island gutter dilation (zero seam bleeding!).
     pub fn bake_to_mesh(&self, canvas: &PaintCanvas) -> Result<Mesh, Error> {
+        self.bake_to_mesh_with_base_normal(canvas, 1.0)
+    }
+
+    /// Bakes the composited `PaintCanvas` back into a `Mesh`, scaling the source scan's tangent-space
+    /// base normal map by `base_normal_strength` (`0.0..=1.0`, e.g. `0.25` for painted models so fine
+    /// photogrammetry bumps do not shout over painted brushwork).
+    pub fn bake_to_mesh_with_base_normal(
+        &self,
+        canvas: &PaintCanvas,
+        base_normal_strength: f32,
+    ) -> Result<Mesh, Error> {
+        let bn_k = base_normal_strength.clamp(0.0, 1.0);
         let comp = canvas.composite();
         let size = self.size;
         let len = (size as usize) * (size as usize);
@@ -1490,7 +1502,8 @@ impl ModelSurface {
                     has_relief = true;
                 }
                 let bn = self.base_normal[i];
-                let n = normalize([bn[0] - dzdx * 1.4, bn[1] - dzdy * 1.4, bn[2].max(0.25)]);
+                let bn_att = [bn[0] * bn_k, bn[1] * bn_k, bn[2].max(0.25) * bn_k + (1.0 - bn_k)];
+                let n = normalize([bn_att[0] - dzdx * 1.35, bn_att[1] - dzdy * 1.35, bn_att[2].max(0.25)]);
                 valid_norm[i] = [
                     ((n[0] * 0.5 + 0.5) * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
                     ((n[1] * 0.5 + 0.5) * 255.0 + 0.5).clamp(0.0, 255.0) as u8,

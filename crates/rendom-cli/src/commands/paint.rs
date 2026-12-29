@@ -745,7 +745,7 @@ pub const COMMANDS: &[Command] = &[
                 required: false,
                 unit: "auto | contour | slope | vertical",
                 default: "auto",
-                about: "Surface stroke direction mode (auto follows curvature ridges and form contours).",
+                about: "Surface stroke direction mode (auto follows curvature ridges and form contours; for land use paint_layer).",
             },
             Arg {
                 name: "--focus",
@@ -1863,7 +1863,7 @@ fn do_model(rest: &[String]) -> Answer {
     let t0 = std::time::Instant::now();
     let in_path = PathBuf::from(model_str);
     let out_path = PathBuf::from(out_str);
-    let before_mesh = rendom_model::read(&in_path)?;
+    let before_mesh = rendom_model::read_any(&in_path)?;
     let res = paint_model_strokes(&before_mesh, &cfg)?;
 
     if let Some(parent) = out_path.parent() {

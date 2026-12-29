@@ -409,30 +409,8 @@ fn paint_single_material(
     // Compute per-part diameters so smaller sub-parts receive proportionally finer strokes.
     let part_diam = compute_part_diameters(&surf);
 
-    // Derive the harmonious 3-tone palette `[warm_lit, mid_body, cool_shadow]` from the model's
-    // own base colour (or honour explicit overrides from `--warm`/`--mid`/`--cool`).
-    let tones = resolve_three_tones(&surf, cfg.manner, cfg.tones);
-
-    // Resolve 3D focus point (explicit point, named part centre, or auto upper lit crest).
-    let focus_pt = resolve_focus_point(&surf, &cfg.focus, light);
-    let focus_rad = (surf.diameter_m * 0.36).max(0.05);
-
-    // Prepare the backing PaintCanvas starting from the model's own base PBR textures.
-    let mut canvas = PaintCanvas::from_base(
-        surf.size,
-        surf.size,
-        surf.base_colour.clone(),
-        Some(surf.base_roughness.clone()),
-        PaperKind::ColdPress,
-        seed ^ 0x51A7,
-    );
-    canvas.layers.clear();
-    let li = canvas.ensure_layer("hand_model");
-    canvas.layers[li].blend = BlendMode::Over;
-
-    let mut paint_mask = vec![0.0f32; len];
-
-    // Pre-collect valid surface candidates at a stride for fast weighted sampling.
+    // Measure actual N·L and curvature ranges on this model so 3 tones and fine edge accents
+    // separate cleanly across light plane, half tone, and shade plane.
     let stride = (surf.size / 256).clamp(2, 6) as usize;
     let mut valid_sites: Vec<usize> = Vec::new();
     for y in (0..surf.size as usize).step_by(stride) {
@@ -443,36 +421,6 @@ fn paint_single_material(
             }
         }
     }
-    if valid_sites.is_empty() {
-        let mesh = surf.bake_to_mesh(&canvas)?;
-        let maps = export_material_maps(&surf, &canvas, &paint_mask, mat_name, 0, [0; 3]);
-        return Ok((mesh, maps));
-    }
-
-    // 3 scales with real painter's economy (quiet base stays visible; strokes focus on form & light!):
-    // Big carrier planes (22%) -> Middle sculptural sweeps (60%) -> Fine ridge/crest accents (18%).
-    let n_big = ((budget as f32 * 0.22).round() as usize).max(6);
-    let n_mid = ((budget as f32 * 0.60).round() as usize).max(12);
-    let n_fine = budget.saturating_sub(n_big + n_mid).max(4);
-    let is_contour = cfg.flow == SurfaceFlow::Contour;
-    let rounds: [(usize, GestureScale, f32, f32, f32, f32); 3] = if is_contour {
-        // Long sweeping strokes for open dunes & stratified landforms (never stubby rectangles!).
-        [
-            (n_big, GestureScale::Arm, 0.056, 0.098, 3.6, 5.4),
-            (n_mid, GestureScale::Wrist, 0.026, 0.052, 3.8, 5.8),
-            (n_fine, GestureScale::Fingers, 0.011, 0.022, 4.2, 6.5),
-        ]
-    } else {
-        // Crisp sculptural gouache facets for boulders and cliff rock.
-        [
-            (n_big, GestureScale::Arm, 0.058, 0.098, 2.8, 4.2),
-            (n_mid, GestureScale::Wrist, 0.028, 0.056, 3.0, 4.6),
-            (n_fine, GestureScale::Fingers, 0.013, 0.024, 3.2, 5.0),
-        ]
-    };
-
-    // Measure actual N·L and curvature ranges on this model so 3 tones and fine crest accents
-    // adapt cleanly to both jagged boulders and smooth wind-sculpted sand dunes!
     let (mut ndl_min, mut ndl_max) = (1.0f32, -1.0f32);
     let mut k_scale = 0.08f32;
     for &idx in &valid_sites {
@@ -483,6 +431,97 @@ fn paint_single_material(
     }
     let ndl_span = (ndl_max - ndl_min).max(0.25);
     let k_norm_div = k_scale.clamp(0.08, 0.45);
+
+    // Detect whether the model starts as one solid flat colour field (e.g. a garment/cloak)
+    // vs a noisy photogrammetry scan. In BOTH cases, replace any noisy photo base with ONE clean,
+    // quiet painted tone per geometric plane so strokes read unmistakably as paint!
+    let is_solid_field = sub_mesh.materials[0].colour_picture.is_none();
+    let tones = resolve_three_tones(&surf, cfg.manner, is_solid_field, cfg.tones);
+
+    // Build a clean quiet underpainting coat per plane (light plane / half tone / shade plane)
+    // and matte gouache roughness (0.86), stripping out high-frequency photo stains!
+    let mut quiet_base = vec![tones[1]; len];
+    let mut quiet_rough = vec![if cfg.manner == Manner::Gouache { 0.88f32 } else { 0.82 }; len];
+    for i in 0..len {
+        if surf.face[i] == EMPTY_FACE {
+            continue;
+        }
+        let ndl_n = ((dot(surf.normal[i], light) - ndl_min) / ndl_span).clamp(0.0, 1.0);
+        let cav = surf.cavity[i];
+        let plane_col = if is_solid_field {
+            // Cloak / single-field material: keep one unified colour field, subtle quiet fold darkening.
+            let fold = (0.86 + 0.16 * ndl_n - 0.16 * cav).clamp(0.68, 1.06);
+            [
+                (tones[1][0] * fold).clamp(0.02, 0.96),
+                (tones[1][1] * fold).clamp(0.02, 0.96),
+                (tones[1][2] * fold).clamp(0.02, 0.96),
+            ]
+        } else {
+            // Stone / rock: quiet underpainting stepping softly across light, half tone, and shade.
+            let t_light = ((ndl_n - 0.52) / 0.22).clamp(0.0, 1.0);
+            let t_shade = ((0.44 - ndl_n) / 0.22).clamp(0.0, 1.0).max((cav - 0.38).clamp(0.0, 1.0) * 0.7);
+            let mut c = tones[1];
+            for k in 0..3 {
+                c[k] = c[k] * (1.0 - t_light * 0.45) + tones[0][k] * (t_light * 0.45);
+                c[k] = c[k] * (1.0 - t_shade * 0.55) + tones[2][k] * (t_shade * 0.55);
+            }
+            c
+        };
+        quiet_base[i] = plane_col;
+        quiet_rough[i] = if cfg.manner == Manner::Gouache { 0.88 } else { 0.82 };
+    }
+
+    // Resolve 3D focus point (explicit point, named part centre, or auto upper lit crest).
+    let focus_pt = resolve_focus_point(&surf, &cfg.focus, light);
+    let focus_rad = (surf.diameter_m * 0.40).max(0.05);
+
+    let mut canvas = PaintCanvas::from_base(
+        surf.size,
+        surf.size,
+        quiet_base,
+        Some(quiet_rough),
+        PaperKind::Rough,
+        seed ^ 0x51A7,
+    );
+    canvas.layers.clear();
+    let li = canvas.ensure_layer("hand_model");
+    canvas.layers[li].blend = BlendMode::Over;
+
+    let mut paint_mask = vec![0.0f32; len];
+
+    if valid_sites.is_empty() {
+        let mesh = surf.bake_to_mesh_with_base_normal(&canvas, 0.25)?;
+        let maps = export_material_maps(&surf, &canvas, &paint_mask, mat_name, 0, [0; 3]);
+        return Ok((mesh, maps));
+    }
+
+    // 3 scales with unmistakable gouache brushwork (matching painted bark/foliage hand):
+    // Big plane carriers (28%) -> Middle sculptural chisel strokes (56%) -> Fine edge accents (16%).
+    let n_big = ((budget as f32 * 0.28).round() as usize).max(6);
+    let n_mid = ((budget as f32 * 0.56).round() as usize).max(12);
+    let n_fine = budget.saturating_sub(n_big + n_mid).max(4);
+    let rounds: [(usize, GestureScale, f32, f32, f32, f32); 3] = if cfg.flow == SurfaceFlow::Vertical && is_solid_field {
+        // Cloak / draped folds: few long vertical strokes sweeping cleanly down the garment!
+        [
+            (n_big, GestureScale::Arm, 0.052, 0.088, 3.8, 5.6),
+            (n_mid, GestureScale::Wrist, 0.026, 0.048, 4.2, 6.2),
+            (n_fine, GestureScale::Fingers, 0.013, 0.024, 4.4, 6.5),
+        ]
+    } else if cfg.flow == SurfaceFlow::Vertical {
+        // Vertical cliff ribs: bold vertical flat-chisel strokes!
+        [
+            (n_big, GestureScale::Arm, 0.072, 0.128, 2.8, 4.2),
+            (n_mid, GestureScale::Wrist, 0.036, 0.068, 3.0, 4.6),
+            (n_fine, GestureScale::Fingers, 0.016, 0.030, 3.0, 4.6),
+        ]
+    } else {
+        // Boulders & angular rock: broad confident flat-chisel planes + sculptural mid strokes + edge accents!
+        [
+            (n_big, GestureScale::Arm, 0.078, 0.138, 2.5, 3.7),
+            (n_mid, GestureScale::Wrist, 0.038, 0.072, 2.6, 4.0),
+            (n_fine, GestureScale::Fingers, 0.017, 0.032, 2.6, 4.2),
+        ]
+    };
 
     let mut rng = Rng::new(seed);
     let mut by_scale = [0usize; 3];
@@ -587,20 +626,18 @@ fn paint_single_material(
                 &mut rng,
             );
 
-            // Classify site into the 3-tone scheme (warm sunlit / mid / cool shadow) using normalized N·L!
+            // Classify site into the 3 clear painted tone steps (light plane / half tone / shade plane)
+            // — NEVER blending muddy photo scan colours back in!
             let ndl_norm = ((dot(n, light) - ndl_min) / ndl_span).clamp(0.0, 1.0);
             let k = surf.curvature[ci];
             let cav = surf.cavity[ci];
-            let base_here = surf.base_colour[ci];
-            let explicit_tones = cfg.tones.iter().any(|t| t.is_some());
             let col = choose_stroke_tone(
                 tones,
-                base_here,
-                explicit_tones,
                 cfg.manner,
+                is_solid_field,
                 ri,
                 ndl_norm,
-                k,
+                k / k_norm_div,
                 cav,
                 loose,
                 &mut rng,
@@ -641,7 +678,9 @@ fn paint_single_material(
         }
     }
 
-    let painted_mesh = surf.bake_to_mesh(&canvas)?;
+    // Turn down the photogrammetry scan's fine bump normal map to 25% so painted strokes & broad
+    // forms lead instead of noisy scan relief!
+    let painted_mesh = surf.bake_to_mesh_with_base_normal(&canvas, 0.25)?;
     let maps = export_material_maps(&surf, &canvas, &paint_mask, mat_name, total_placed, by_scale);
     Ok((painted_mesh, maps))
 }
@@ -676,13 +715,14 @@ fn compute_part_diameters(surf: &ModelSurface) -> Vec<f32> {
 fn resolve_three_tones(
     surf: &ModelSurface,
     manner: Manner,
+    is_solid_field: bool,
     overrides: [Option<[f32; 3]>; 3],
 ) -> [[f32; 3]; 3] {
     if manner == Manner::Ink {
         let def = [
-            [0.34, 0.33, 0.32],
-            [0.14, 0.14, 0.15],
-            [0.025, 0.025, 0.030],
+            [0.62, 0.60, 0.56],
+            [0.22, 0.22, 0.23],
+            [0.032, 0.032, 0.038],
         ];
         return [
             overrides[0].unwrap_or(def[0]),
@@ -712,31 +752,59 @@ fn resolve_three_tones(
         [0.36, 0.34, 0.32]
     };
 
-    // Detect warm (sand/ochre) vs neutral/cool (limestone/granite) base to pick natural shadows.
-    let warmth = avg[0] - avg[2];
-    let warm_def = [
-        (avg[0] * 1.42 + 0.075).clamp(0.14, 0.94),
-        (avg[1] * 1.30 + 0.052).clamp(0.12, 0.90),
-        (avg[2] * 1.06 + 0.022).clamp(0.08, 0.82),
-    ];
+    if is_solid_field {
+        // Single-field garment/cloak: keep ONE unified colour field across light/mid/fold shade!
+        let warm_def = [
+            (avg[0] * 1.24 + 0.025).clamp(0.05, 0.96),
+            (avg[1] * 1.20 + 0.018).clamp(0.04, 0.92),
+            (avg[2] * 1.12 + 0.008).clamp(0.02, 0.85),
+        ];
+        let mid_def = [
+            avg[0].clamp(0.03, 0.90),
+            avg[1].clamp(0.03, 0.88),
+            avg[2].clamp(0.02, 0.85),
+        ];
+        let cool_def = [
+            (avg[0] * 0.60).clamp(0.02, 0.65),
+            (avg[1] * 0.56).clamp(0.018, 0.60),
+            (avg[2] * 0.54).clamp(0.015, 0.55),
+        ];
+        return [
+            overrides[0].unwrap_or(warm_def),
+            overrides[1].unwrap_or(mid_def),
+            overrides[2].unwrap_or(cool_def),
+        ];
+    }
+
+    // Stone / earth gouache triad: clear decisive value separation (light plane / half tone / shade)
+    // strictly inside ONE natural stone hue family — NO violet patches on brown stone!
+    let lum = (0.2126 * avg[0] + 0.7152 * avg[1] + 0.0722 * avg[2]).max(0.08);
+    // Normalize chroma gently so dark photo scans don't stay muddy-black in midtone.
+    let mid_lift = (0.24 / lum).clamp(0.85, 1.85);
     let mid_def = [
-        (avg[0] * 1.04 + 0.012).clamp(0.06, 0.86),
-        (avg[1] * 1.02 + 0.010).clamp(0.06, 0.84),
-        (avg[2] * 1.00 + 0.008).clamp(0.06, 0.84),
+        (avg[0] * mid_lift).clamp(0.08, 0.58),
+        (avg[1] * mid_lift).clamp(0.08, 0.56),
+        (avg[2] * mid_lift).clamp(0.07, 0.54),
     ];
-    let cool_def = if warmth > 0.12 {
-        // Warm terracotta/sand -> cool reddish-violet umber shadow!
+    let warm_def = [
+        (mid_def[0] * 1.58 + 0.075).clamp(0.22, 0.88),
+        (mid_def[1] * 1.50 + 0.058).clamp(0.20, 0.84),
+        (mid_def[2] * 1.32 + 0.035).clamp(0.15, 0.76),
+    ];
+    let is_brown_stone = avg[0] > avg[2] * 1.15;
+    let cool_def = if is_brown_stone {
+        // Warm/brown stone -> deep roasted umber-charcoal shade (zero purple/violet!).
         [
-            (avg[0] * 0.50).clamp(0.03, 0.45),
-            (avg[1] * 0.36).clamp(0.025, 0.34),
-            (avg[2] * 0.44 + 0.020).clamp(0.03, 0.36),
+            (mid_def[0] * 0.34).clamp(0.028, 0.22),
+            (mid_def[1] * 0.32).clamp(0.026, 0.20),
+            (mid_def[2] * 0.34).clamp(0.025, 0.20),
         ]
     } else {
-        // Stone/rock -> cool lavender-slate shadow!
+        // Cool grey limestone/granite -> deep slate-charcoal shade.
         [
-            (avg[0] * 0.44).clamp(0.03, 0.42),
-            (avg[1] * 0.48 + 0.006).clamp(0.035, 0.46),
-            (avg[2] * 0.66 + 0.022).clamp(0.05, 0.56),
+            (mid_def[0] * 0.32).clamp(0.025, 0.20),
+            (mid_def[1] * 0.35).clamp(0.028, 0.22),
+            (mid_def[2] * 0.40).clamp(0.034, 0.26),
         ]
     };
 
@@ -877,77 +945,67 @@ fn compute_surface_tangent(
 
 fn choose_stroke_tone(
     tones: [[f32; 3]; 3],
-    base_here: [f32; 3],
-    explicit_tones: bool,
     manner: Manner,
+    is_solid_field: bool,
     round: usize,
     ndl_norm: f32,
-    curvature: f32,
+    kn: f32,
     cavity: f32,
     loose: f32,
     rng: &mut Rng,
 ) -> [f32; 3] {
     let [warm, mid, cool] = tones;
-    let is_lit = ndl_norm > 0.62 || (curvature > 0.14 && ndl_norm > 0.44);
-    let is_shadow = ndl_norm < 0.34 || cavity > 0.44 || curvature < -0.18;
+    let is_lit = ndl_norm > 0.58 || (kn > 0.32 && ndl_norm > 0.42);
+    let is_shadow = ndl_norm < 0.38 || cavity > 0.42 || kn < -0.35;
 
-    let tone = if is_lit {
-        if round == 2 && curvature > 0.14 && ndl_norm > 0.52 {
-            // Crisp sunlit gouache rim highlight on exposed convex edge.
+    let mut tone = if is_lit {
+        if round == 2 && kn > 0.30 && ndl_norm > 0.48 {
+            // Crisp sunlit edge catch accent.
+            let boost = if is_solid_field { 1.12 } else { 1.24 };
             [
-                (warm[0] * 1.18 + 0.055).clamp(0.0, 0.98),
-                (warm[1] * 1.14 + 0.042).clamp(0.0, 0.96),
-                (warm[2] * 1.06 + 0.020).clamp(0.0, 0.92),
+                (warm[0] * boost + 0.04).clamp(0.0, 0.96),
+                (warm[1] * boost + 0.03).clamp(0.0, 0.94),
+                (warm[2] * boost + 0.02).clamp(0.0, 0.90),
             ]
         } else {
             warm
         }
     } else if is_shadow {
-        if round == 2 && (cavity > 0.48 || curvature < -0.20) {
-            // Deep cool shadow accent (never pitch-black dots!).
+        if round == 2 && (cavity > 0.45 || kn < -0.35) {
+            // Crisp dark crevice accent (rich dark umber/charcoal, never purple).
             [
-                (cool[0] * 0.78).clamp(0.03, 0.42),
-                (cool[1] * 0.78).clamp(0.03, 0.42),
-                (cool[2] * 0.86).clamp(0.04, 0.50),
+                (cool[0] * 0.62).clamp(0.015, 0.32),
+                (cool[1] * 0.62).clamp(0.015, 0.32),
+                (cool[2] * 0.64).clamp(0.015, 0.34),
             ]
         } else {
             cool
         }
     } else {
-        mid
-    };
-
-    // Harmonize with the model's own local base colour so natural rock strata / sand hues
-    // stay alive while strokes push clear warm-sunlit vs cool-shadow painterly planes!
-    let blended = if manner == Manner::Gouache {
-        let base_w = if explicit_tones {
-            0.22
-        } else if is_lit || is_shadow {
-            match round {
-                0 => 0.42,
-                1 => 0.36,
-                _ => 0.22,
-            }
-        } else {
-            0.55
-        };
+        // Half-tone strokes gently vary between bright-mid and dark-mid so neighbouring chisel
+        // strokes separate crisply like painted bark/foliage sheets!
+        let step = if rng.next_f32() < 0.5 { 1.12 } else { 0.86 };
         [
-            tone[0] * (1.0 - base_w) + base_here[0] * base_w,
-            tone[1] * (1.0 - base_w) + base_here[1] * base_w,
-            tone[2] * (1.0 - base_w) + base_here[2] * base_w,
+            (mid[0] * step).clamp(0.03, 0.88),
+            (mid[1] * step).clamp(0.03, 0.86),
+            (mid[2] * step).clamp(0.03, 0.84),
         ]
-    } else {
-        tone
     };
 
-    let lum = (0.2126 * blended[0] + 0.7152 * blended[1] + 0.0722 * blended[2]).max(0.04);
-    let drift = (0.045 + 0.055 * loose) * (0.45 + 0.55 * lum.sqrt());
-    jitter_colour(
-        blended,
-        rng.signed() * drift,
-        rng.signed() * drift * 0.85,
-        rng.signed() * drift * 0.45,
-    )
+    let _ = manner;
+    // Slight per-stroke hand-mixed pigment variation (tighter on single-field garments!).
+    let val_var = if is_solid_field {
+        rng.signed() * (0.045 + 0.035 * loose)
+    } else {
+        rng.signed() * (0.08 + 0.07 * loose)
+    };
+    let hue_var = if is_solid_field {
+        rng.signed() * 0.018
+    } else {
+        rng.signed() * 0.035
+    };
+    tone = jitter_colour(tone, val_var, hue_var, rng.signed() * 0.015);
+    tone
 }
 
 /// Walks a 5-point curved guide along the local 3D surface and returns local 2D tangent coords `(u_m, v_m)`.
@@ -1104,16 +1162,16 @@ fn stamp_shared_brush_to_surface(
         Manner::Ink => BrushKind::Ink,
     };
     let amount = match (manner, round) {
-        (Manner::Gouache, 0) => 0.66,
-        (Manner::Gouache, 1) => 0.78,
-        (Manner::Gouache, _) => 0.82,
-        (Manner::Ink, 0) => 0.68,
-        (Manner::Ink, 1) => 0.78,
-        (Manner::Ink, _) => 0.88,
+        (Manner::Gouache, 0) => 0.92,
+        (Manner::Gouache, 1) => 0.96,
+        (Manner::Gouache, _) => 0.98,
+        (Manner::Ink, 0) => 0.78,
+        (Manner::Ink, 1) => 0.88,
+        (Manner::Ink, _) => 0.95,
     };
-    let wet = if manner == Manner::Gouache { 0.24 } else { 0.34 };
+    let wet = if manner == Manner::Gouache { 0.16 } else { 0.28 };
 
-    let mut patch = PaintCanvas::new(pw, ph, PaperKind::ColdPress, stroke_seed, [128, 128, 128]);
+    let mut patch = PaintCanvas::new(pw, ph, PaperKind::Rough, stroke_seed, [128, 128, 128]);
     patch.layers.clear();
     let spec = BrushStroke {
         kind: brush_kind,
@@ -1121,13 +1179,18 @@ fn stamp_shared_brush_to_surface(
         size_px,
         amount,
         wet,
-        wild: (0.18 + 0.36 * loose).clamp(0.08, 0.72),
+        wild: (0.24 + 0.38 * loose).clamp(0.14, 0.72),
         pressure: 1.0,
         seed: stroke_seed,
         points: stroke_pts,
     };
     let mut dyn_cfg = BrushDynamics::for_kind(brush_kind, wet, spec.wild);
-    dyn_cfg.split = (dyn_cfg.split + dryness * 0.45).clamp(0.0, 1.0);
+    dyn_cfg.turn_follow = 0.86;
+    dyn_cfg.slant_lift = 0.86;
+    dyn_cfg.uneven_load = (0.14 + 0.20 * loose).clamp(0.10, 0.36);
+    dyn_cfg.split = (0.34 + dryness * 0.55).clamp(0.20, 0.85);
+    dyn_cfg.wet_start = 0.22;
+    dyn_cfg.ink_load = 1.08;
     paint_stroke_with_dynamics(&mut patch, "s", &spec, dyn_cfg);
 
     let Some(pl) = patch.layers.first() else {
