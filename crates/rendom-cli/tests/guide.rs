@@ -3117,6 +3117,21 @@ fn make_guide_pictures() {
         } else if topic == "cache" {
             let env: Value = serde_json::from_str(last_stdout.as_deref().unwrap().trim()).unwrap();
             render_json_card("PLAYBACK FRAME CACHE LIMITS", "rendom cache limit", &env)
+        } else if topic == "lights"
+            && temp.path().join("out/before.png").is_file()
+            && temp.path().join("out/after.png").is_file()
+        {
+            let before = read_png(&temp.path().join("out/before.png")).unwrap();
+            let after = read_png(&temp.path().join("out/after.png")).unwrap();
+            let (bw, bh, brgb) = image_to_srgb_rgb8_bytes(&before).unwrap();
+            let (aw, ah, argb) = image_to_srgb_rgb8_bytes(&after).unwrap();
+            let (tw, th, pad) = (264u32, 148u32, 6u32);
+            let mut canvas = Canvas::new(tw * 2 + pad * 3, th + pad * 2, [18, 22, 30]).unwrap();
+            canvas.blit_rgb8_resized(&brgb, bw, bh, pad as i32, pad as i32, tw, th);
+            canvas.blit_rgb8_resized(&argb, aw, ah, (tw + pad * 2) as i32, pad as i32, tw, th);
+            draw_text_pill(&mut canvas, (pad + 6) as i32, (pad + 6) as i32, "BEFORE (live)", 11.0, [245, 248, 252], [20, 24, 32], None, 6, 3, true);
+            draw_text_pill(&mut canvas, (tw + pad * 2 + 6) as i32, (pad + 6) as i32, "AFTER (bake light)", 11.0, [245, 248, 252], [20, 24, 32], None, 6, 3, true);
+            canvas.into_image().unwrap()
         } else if topic == "plant" {
             let tree = run_rendom(
                 &["model", "tree", "--kind", "spruce", "--seed", "7", "--height", "10", "--out", "spruce.glb"],

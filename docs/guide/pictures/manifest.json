@@ -138,10 +138,10 @@
     "width": 195
   },
   "lights": {
-    "bytes": 45358,
-    "example_sha256": "afc87816f6097a21b3d49baa6fe519f5b8499ec7d04f66db2de56537bbaac652",
-    "height": 295,
-    "width": 166
+    "bytes": 54508,
+    "example_sha256": "f559d1b8ad468c81b16b0aa3ef11091e7870fa71a5b895216cf768310dc239ab",
+    "height": 158,
+    "width": 540
   },
   "looking": {
     "bytes": 45731,
