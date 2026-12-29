@@ -24,7 +24,7 @@ rendom sheet --at 0.65,0.85,1.0 --out out/motion.png
 - `from`, `spin`, `spread`: `from` in `[right, away from the camera, up]` metres; `spin` is total turn in radians about those axes; `spread` staggers copies.
 - `scene motion show` / `set` / `rm`: inspects moving frames and visibility, edits `keep.fly.flight 0.5`, or removes a motion node.
 
-Inspect active motion with `rendom scene motion show`. Breaking and flow: `rendom guide breaking`. Collisions and piles: `rendom guide simulate`. All operators: `rendom guide list operators` and `rendom help scene motion`.
+Inspect active motion with `rendom scene motion show`. Hands holding props: `rendom guide hold`. Breaking and flow: `rendom guide breaking`. Collisions and piles: `rendom guide simulate`. All operators: `rendom guide list operators` and `rendom help scene motion`.
 
 ## Picture
 

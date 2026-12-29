@@ -114,10 +114,10 @@
     "width": 332
   },
   "hold": {
-    "bytes": 50341,
-    "example_sha256": "71f50a05a4cce4fe8bcc64755b2a11d74335caf825492d349411b25158c54ae6",
-    "height": 296,
-    "width": 420
+    "bytes": 54258,
+    "example_sha256": "8ee15eb4a2530871b41e48ed7cf4ee2e6b6de169eb68919b80f97f33b735152a",
+    "height": 199,
+    "width": 282
   },
   "joints": {
     "bytes": 22166,

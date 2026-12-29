@@ -32,7 +32,7 @@ rendom frame --scene scene.json --at 0f --quality fast_half --out out/after.png
 
 For a room lit by its own lamps in `fast`, add `light_zones` and run `rendom bake light [ZONE]` (`--propose` estimates probes/VRAM, `--dry-run` checks freshness, `--force` rebakes) to write `.rendom/light/<zone>.rlight` (`+0.28 ms` at 1080p, `0 ms` when absent). `render fast` refuses stale or missing zones unless `--live-light` is passed, while interactive `frame`/`play` fall back to live bounce; keep `min`/`max` inside the walls and rebake after moving static walls or standing lamps.
 
-A lamp inside a mesh with `casts: true` is shut in by its own walls: place it outside the glass or set `casts: false` on the glass. A light may target an object (`looks.<name>.lights keep` or `behind keep`, `rendom guide backlight`, `rendom guide rim`). Fast gives area shadows to a key wider than 1° and to the two strongest small lamps with radii above 1 mm. All values: `rendom guide list materials key`, `rendom guide list presets`.
+A narrow `light.spot` (`angle` `15`, `beam` `20`–`65`) through froxel fog draws as one smooth cone even while turning (`+2.3 ms` at 1080p, `0 ms` without a beam). A lamp inside a mesh with `casts: true` is still shut in: place it outside the glass and railing, or set `casts: false` on the glass. A light may target an object (`looks.<name>.lights keep` or `behind keep`, `rendom guide backlight`, `rendom guide rim`). Fast gives area shadows to a key wider than 1° and to the two strongest small lamps with radii above 1 mm. All values: `rendom guide list materials key`, `rendom guide list presets`.
 
 ## Picture
 

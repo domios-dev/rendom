@@ -794,6 +794,9 @@ fn open_scene<'a>(
             .unwrap_or_default();
         kept.log("shader", format!("warning: {place}{}", warning.message));
     }
+    if let Some(warning) = crate::commands::form::left_out_warning(&read.loaded.scene, quality.way) {
+        kept.log("picture", format!("warning: {} ({})", warning.message, warning.next));
+    }
     for warning in &read.camera_warnings {
         kept.log("mesh", format!("warning: {} ({})", warning.message, warning.next));
     }
@@ -1190,8 +1193,10 @@ fn finish_shot(
         "check": check,
     });
     read.loaded.tell(&mut data);
-    if !read.camera_warnings.is_empty() {
-        data["warnings"] = json!(read.camera_warnings);
+    let left_out = crate::commands::form::left_out_warning(&read.loaded.scene, quality.way);
+    let warnings: Vec<&Error> = read.camera_warnings.iter().chain(&left_out).collect();
+    if !warnings.is_empty() {
+        data["warnings"] = json!(warnings);
     }
     if !words.is_empty() {
         data["letters"] = json!(words);
