@@ -1,4 +1,4 @@
-"""Live distance/procedural function vs baked model/frames benchmark (Part A extra axis for Vasari & owner).
+"""Live distance/procedural function vs baked model/frames benchmark.
 
 Tests the 5 cases where a film maker asks whether a live function still pays:
   1. solid_stone   (counter-check: 5-octave carved rock — live SDF vs baked .glb)

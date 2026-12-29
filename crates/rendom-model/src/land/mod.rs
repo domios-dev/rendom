@@ -6,26 +6,35 @@
 //! paths, bevelled hexagonal basalt columns, per-ring normal/AO/albedo/roughness maps,
 //! terrain masks (slope, height, wetness, wind side), and mask-driven clumped scatter.
 
+pub mod compose;
+pub mod dream;
 pub mod erosion;
 pub mod height;
 pub mod maps;
 pub mod mesh;
+pub mod overhang;
 pub mod ridges;
 pub mod scatter;
 pub mod spec;
 
+pub use compose::measure_skyline_error;
 pub use erosion::{CpuOnlyHooks, ErosionParams, LandGpuHooks, erode_cpu};
 pub use height::{DualHeightField, HeightGrid, HeightPicture};
 pub use maps::{
     BakedRingTextures, bake_basalt_column_textures, bake_ring_textures, export_maps_dir,
     write_height16_png,
 };
-pub use mesh::{MeshBuild, TerrainIntegrity, build_terrain_mesh, verify_terrain_integrity};
+pub use mesh::{
+    MeshBuild, TerrainIntegrity, build_terrain_mesh, build_terrain_mesh_result,
+    verify_terrain_integrity, verify_terrain_integrity_with_bend,
+};
+pub use overhang::{OverhangBake, bake_overhang_layer, bake_overhang_material};
 pub use scatter::{ScatterOutput, generate_scatter};
 pub use spec::{
-    BaseForm, BlendMode, DuneStyle, FocusZone, LAND_SCHEMA, LandSpec, LayerSpec, LodConfig,
-    MaterialPreset, MaterialSpec, NoiseMode, ResolvedMaterial, RidgeCrest, RidgeRiver, RingConfig,
-    ScatterSpec, read_land_spec,
+    AeolianMode, BaseForm, BlendMode, ComposeMaskKind, DuneStyle, FocusZone, GravityMode,
+    GrowthKind, LAND_SCHEMA, LandSpec, LayerSpec, LodConfig, MaterialPreset, MaterialSpec,
+    NoiseMode, OverhangKind, ResolvedMaterial, RidgeCrest, RidgeRiver, RingConfig, ScatterSpec,
+    read_land_spec,
 };
 
 use rendom_core::Error;
@@ -60,6 +69,10 @@ pub struct LandReport {
     pub star_vertices: usize,
     pub max_valence: usize,
     pub basalt_columns: usize,
+    pub overhang_formations: usize,
+    pub overhang_max_error_m: f32,
+    pub skyline_max_error_m: Option<f32>,
+    pub skyline_rms_error_m: Option<f32>,
     pub used_gpu_erosion: bool,
     pub used_gpu_slang: bool,
     pub rings: Vec<RingReport>,
@@ -101,23 +114,20 @@ pub fn build_land_with_hooks(
     let hf = DualHeightField::build(spec, base_dir, hooks)?;
     let height_ms = t0.elapsed().as_secs_f64() * 1e3;
 
-    // 2. Adaptive restricted-quadtree mesh.
+    // 2. Adaptive restricted-quadtree mesh (+ optional basalt columns and SDF-baked overhangs).
     let t1 = Instant::now();
     let rings = spec.effective_rings();
-    let built = build_terrain_mesh(spec, &hf, &rings);
+    let built = build_terrain_mesh_result(spec, &hf, &rings)?;
     let mesh_ms = t1.elapsed().as_secs_f64() * 1e3;
 
-    // Verify crack-free, star-free integrity on terrain surface triangles (excluding optional column overlay).
-    let terrain_tri_end = if built.has_basalt_columns {
-        built.parts.last().map_or(built.triangles.len(), |p| p.first as usize)
-    } else {
-        built.triangles.len()
-    };
-    let integrity = verify_terrain_integrity(
+    // Verify crack-free, star-free integrity on terrain surface triangles (excluding optional column/overhang overlays).
+    let integrity = verify_terrain_integrity_with_bend(
         &built.corners,
-        &built.triangles[..terrain_tri_end],
+        &built.triangles[..built.terrain_tri_end],
         spec.world_bounds(),
+        built.world_bend,
     );
+    let skyline_err = measure_skyline_error(spec, &hf);
 
     // 3. Per-ring texture baking (albedo, normal + micro-ripples, roughness, AO).
     let t2 = Instant::now();
@@ -160,6 +170,33 @@ pub fn build_land_with_hooks(
         pictures.push(btex.normal);
         pictures.push(btex.rough);
         pictures.push(btex.ao);
+    }
+    if built.has_overhangs {
+        let first_pic = pictures.len() as u32;
+        let mut relief_path: Option<std::path::PathBuf> = None;
+        let mut relief_strength = 2.4f32;
+        for layer in &spec.layers {
+            if let spec::LayerSpec::Overhang {
+                relief_picture: Some(rel),
+                relief_strength: rs,
+                ..
+            } = layer
+            {
+                let p = Path::new(rel);
+                relief_path = Some(if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    base_dir.join(p)
+                });
+                relief_strength = *rs;
+                break;
+            }
+        }
+        let (omat, oalb, onrm) =
+            bake_overhang_material(spec.seed, first_pic, relief_path.as_deref(), relief_strength);
+        materials.push(omat);
+        pictures.push(oalb);
+        pictures.push(onrm);
     }
     let maps_ms = t2.elapsed().as_secs_f64() * 1e3;
 
@@ -214,6 +251,10 @@ pub fn build_land_with_hooks(
         star_vertices: integrity.star_vertices,
         max_valence: integrity.max_valence,
         basalt_columns: built.column_count,
+        overhang_formations: built.overhang_count,
+        overhang_max_error_m: built.overhang_max_error,
+        skyline_max_error_m: skyline_err.map(|(m, _)| m),
+        skyline_rms_error_m: skyline_err.map(|(_, r)| r),
         used_gpu_erosion: hf.used_gpu_erosion,
         used_gpu_slang: hf.used_gpu_slang,
         rings: ring_reports,
