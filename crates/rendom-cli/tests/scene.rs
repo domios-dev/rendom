@@ -916,6 +916,22 @@ fn every_error_of_these_commands_is_met_and_names_a_next_step() {
     assert!(error["message"].as_str().unwrap().contains("lamp.slang"), "{error}");
     met.insert("scene.shader_uses_name".into());
 
+    let species = r#"{"name": "larch", "count": 4, "min_height_m": 0, "max_height_m": 9}"#;
+    film.write("bad.json", "{");
+    film.write("none.json", r#"{"schema": "rendom.grow/1", "species": []}"#);
+    film.write("sky.json", format!(r#"{{"schema": "rendom.grow/1", "heightmap": "lamp.slang", "species": [{species}]}}"#));
+    film.write("elm.json", format!(r#"{{"schema": "rendom.grow/1", "species": [{species}], "heroes": [{{"species": "elm", "at": [0, 0]}}]}}"#));
+    for (spec, exit, code) in [
+        ("gone", 3, "cli.no_file"),
+        ("bad", 6, "grow.spec"),
+        ("none", 6, "grow.no_species"),
+        ("sky", 6, "grow.heightfield"),
+        ("elm", 6, "grow.unknown_species"),
+    ] {
+        film.refused(&format!("scene plant --spec {spec}.json --out out/forest"), exit, code);
+        met.insert(code.into());
+    }
+
     // Everything that the help promises for these commands, and nothing forgotten.
     let (_, listed) = rendom(Path::new("."), "guide list errors --json");
     let own = |one: &&Value| {

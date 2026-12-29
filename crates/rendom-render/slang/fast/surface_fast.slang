@@ -418,6 +418,16 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
     {
         Inside o = own_of(h);
         PieceRest r = restOf(h.row);
+#if COPY_BITS
+        // the screen of a model lies in the model, whatever its copy does
+        if (isInCopy(h.row))
+        {
+            float scale = copy_rest[pieceRow(h.row)].scale;
+            r = rest[storedRow(h.row)];
+            o.from_middle /= scale;
+            finer /= scale;
+        }
+#endif
         place = r.rest_place + rotate(r.rest_turn, o.from_middle);
         normal = rotate(r.rest_turn, rotate(r.anchor_turn, o.normal));
         eye = rotate(r.rest_turn, rotate(r.anchor_turn, rotateBack(h.turn, view)));

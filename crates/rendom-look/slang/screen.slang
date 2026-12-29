@@ -24,7 +24,9 @@ struct ScreenAt
     float saturation;
     float fade;
     float cast;         // light on what is around it; 0: none of its cells is a lamp
-    float unused;
+    float offset_x;     // scroll shift across the face, in whole screens
+    float offset_y;     // scroll shift down the face, in whole screens
+    float3 _pad_s;
 };
 StructuredBuffer<ScreenAt> screens;
 
@@ -69,7 +71,7 @@ bool screen_find(ScreenAt s, inout float2 at, out float2 step)
     float2 face = s.lies != 0 ? s.size.xy : s.size.xz, shape = float2(s.picture), by = face / shape;
     // metres that the whole picture is wide and high
     step = 1.0 / (shape * (s.whole != 0 ? min(by.x, by.y) : max(by.x, by.y)));
-    at = at * step + 0.5;
+    at = at * step + 0.5 + float2(s.offset_x, s.offset_y);
     return s.levels != 0 && all(at >= 0.0) && all(at <= 1.0);
 }
 

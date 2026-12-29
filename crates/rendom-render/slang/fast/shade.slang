@@ -561,7 +561,7 @@ float3 fogShines(LookStage s, float3 p, float3 way, float body)
     return moon_glow(s.moon, way) * s.fog.glow + fog_far(s.fog, s.key, p, way, body) + rim;
 }
 
-float fogHalo(Brief l, Fog f, float3 from, float3 way, float limit)
+float fogHalo(Brief l, Fog f, float3 from, float3 way, float limit, bool one_side)
 {
     float near = 0.0, far = limit;
     float3 to = l.place - from;
@@ -571,7 +571,8 @@ float fogHalo(Brief l, Fog f, float3 from, float3 way, float limit)
     if (any(l.normal != 0.0))
     {
         float h = -dot(l.normal, to), v = dot(l.normal, way);
-        if (h < 0.0) { h = -h; v = -v; }
+        if (one_side) { if (h < 0.0) { if (v <= 0.0) return 0.0; near = -h / v; h = 0.0; v = 1.0; } }
+        else if (h < 0.0) { h = -h; v = -v; }
         if (h + v * near <= 0.0) return 0.0;
         if (v < 0.0) far = min(far, -h / v);
     }
@@ -784,7 +785,7 @@ void applyFog(LookStage st, Ray ray, float hit_dist, uint object, uint2 pixel, i
             if (dot(to, to) - t * t > wide * wide) continue;
             for (uint i = k.first; i < k.first + k.count; i++)
             {
-                float glow = fogHalo(briefs[i], f, ray.from, ray.way, limit);
+                float glow = fogHalo(briefs[i], f, ray.from, ray.way, limit, lamps[i].thick < 0.0);
                 if (glow > 0.0) sum += lamps[i].power * glow;
             }
         }
@@ -1057,9 +1058,8 @@ void main(uint3 id : SV_DispatchThreadID)
         float best_score = 0.0;
         float3 from = off_surface(h, 0.0, h.normal);
 
-        // Test each lamp directly in a small array. In a dense array only
-        // the strongest lamp at each receiver casts a shadow.
-        if (max_direct <= 8u)
+        // Test each lamp directly in a small array; use spatial clusters when many lamps/screen cells exist.
+        if (frame.lamps <= 8u)
         {
             for (uint i = 0; i < max_direct; i++)
             {
@@ -1076,7 +1076,9 @@ void main(uint3 id : SV_DispatchThreadID)
                 if (any(l.across != 0.0))
                 {
                     float3 pn = normalize(cross(l.across, l.along));
-                    col *= abs(dot(pn, way));
+                    float emit = l.thick < 0.0 ? max(dot(pn, -way), 0.0) : abs(dot(pn, way));
+                    if (emit <= 0.0) continue;
+                    col *= emit;
                 }
                 float lamp_b = brightness(col);
                 if (lamp_b * (rim_nl ? 1.0 : max(nl, 0.0)) < 1e-4) continue;
@@ -1105,7 +1107,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 }
             }
         }
-        else
+        else if (frame.lamps <= 32u || frame.clusters == 0u)
         {
             for (uint i = 0; i < max_direct; i++)
             {
@@ -1114,9 +1116,17 @@ void main(uint3 id : SV_DispatchThreadID)
                 float3 to = l.place - from;
                 float d2 = dot(to, to);
                 float d = sqrt(max(d2, 1e-6));
-                float nl = dot(h.normal, to / d);
+                float3 way = to / d;
+                float nl = dot(h.normal, way);
                 if (nl <= 0.0 && !(need_rim_light && nl > -0.85)) continue;
-                float sc = brightness(l.power) * max(nl, 0.1) / max(d2, l.radius * l.radius + 1e-4);
+                float emit = 1.0;
+                if (any(l.across != 0.0))
+                {
+                    float3 pn = normalize(cross(l.across, l.along));
+                    emit = l.thick < 0.0 ? max(dot(pn, -way), 0.0) : abs(dot(pn, way));
+                    if (emit <= 0.0) continue;
+                }
+                float sc = brightness(l.power) * emit * max(nl, 0.1) / max(d2, l.radius * l.radius + 1e-4);
                 if (sc > best_score) { best_score = sc; best_idx = i; }
             }
             for (uint i = 0; i < max_direct; i++)
@@ -1133,7 +1143,9 @@ void main(uint3 id : SV_DispatchThreadID)
                 if (any(l.across != 0.0))
                 {
                     float3 pn = normalize(cross(l.across, l.along));
-                    col *= abs(dot(pn, way));
+                    float emit = l.thick < 0.0 ? max(dot(pn, -way), 0.0) : abs(dot(pn, way));
+                    if (emit <= 0.0) continue;
+                    col *= emit;
                 }
                 float lit = (i == best_idx) ? lampShadow(from, to, way, d, l) : 1.0;
                 float lamp_b = brightness(col);
@@ -1141,6 +1153,97 @@ void main(uint3 id : SV_DispatchThreadID)
                 rim_arrives += lit * lamp_b * lerp(0.55, 1.0, saturate(nl));
                 if (has_albedo || FILM_LIGHT)
                     sum += max(leavesLight(h, s, k, view, lit, way, l.index, col), 0.0);
+            }
+        }
+        else
+        {
+            // Cluster-driven shading for dense arrays & multi-cell screens (96+ cells):
+            // cover 100% of clusters with strided cell samples and shadow-test the top 4 clusters.
+            uint c_count = min(frame.clusters, 64u);
+            uint top_c[4] = { NONE, NONE, NONE, NONE };
+            float top_sc[4] = { 0.0, 0.0, 0.0, 0.0 };
+            for (uint c = 0u; c < c_count; c++)
+            {
+                Cluster cl = clusters[c];
+                if (cl.bright <= 1e-5 || cl.count == 0u) continue;
+                float3 to_c = cl.middle - from;
+                float d2 = dot(to_c, to_c);
+                float d = sqrt(max(d2, 1e-6));
+                float nl_c = dot(h.normal, to_c / d);
+                // Allow clusters whose bounding sphere overlaps the receiver's upper hemisphere.
+                if (nl_c + cl.reach / max(d, 1e-4) <= 0.0 && !need_rim_light) continue;
+                float sc = cl.bright * max(nl_c + 0.5 * cl.reach / max(d, 1e-4), 0.05) / max(d2, cl.reach * cl.reach + 0.04);
+                if (sc > top_sc[3])
+                {
+                    uint ins = 3u;
+                    while (ins > 0u && sc > top_sc[ins - 1u])
+                    {
+                        top_sc[ins] = top_sc[ins - 1u];
+                        top_c[ins] = top_c[ins - 1u];
+                        ins--;
+                    }
+                    top_sc[ins] = sc;
+                    top_c[ins] = c;
+                }
+            }
+            float top_lit[4] = { 1.0, 1.0, 1.0, 1.0 };
+            for (uint s_i = 0u; s_i < 4u; s_i++)
+            {
+                if (top_c[s_i] == NONE) break;
+                Cluster cl = clusters[top_c[s_i]];
+                uint rep = cl.first + (cl.count / 2u);
+                Lamp rl = lamps[rep];
+                float3 to = rl.place - from;
+                float d = sqrt(max(dot(to, to), 1e-6));
+                float3 way = to / d;
+                if (dot(h.normal, way) > -0.1)
+                    top_lit[s_i] = lampShadow(from, to, way, d, rl);
+            }
+            for (uint c = 0u; c < c_count; c++)
+            {
+                Cluster cl = clusters[c];
+                if (cl.bright <= 1e-5 || cl.count == 0u) continue;
+                float3 to_c = cl.middle - from;
+                float dc = sqrt(max(dot(to_c, to_c), 1e-6));
+                if (dot(h.normal, to_c / dc) + cl.reach / max(dc, 1e-4) <= 0.0 && !need_rim_light) continue;
+                float lit_c = 1.0;
+                for (uint s_i = 0u; s_i < 4u; s_i++)
+                {
+                    if (top_c[s_i] == c) { lit_c = top_lit[s_i]; break; }
+                }
+                uint step = max(1u, (cl.count + 3u) / 4u);
+                uint sampled = (cl.count + step - 1u) / step;
+                float weight = float(cl.count) / float(sampled);
+                for (uint j = 0u; j < cl.count; j += step)
+                {
+                    Lamp l = lamps[cl.first + j];
+                    if (!any(l.power > 1e-5)) continue;
+                    float3 to = l.place - from;
+                    float d2 = dot(to, to);
+                    float d = sqrt(max(d2, 1e-6));
+                    float3 way = to / d;
+                    float nl = dot(h.normal, way);
+                    if (nl <= 0.0 && !(need_rim_light && nl > -0.85)) continue;
+                    float3 col = (l.power * weight) / (PI * max(d2, l.radius * l.radius + 1e-4));
+                    if (any(l.across != 0.0))
+                    {
+                        float3 pn = normalize(cross(l.across, l.along));
+                        float emit = l.thick < 0.0 ? max(dot(pn, -way), 0.0) : abs(dot(pn, way));
+                        if (emit <= 0.0) continue;
+                        col *= emit;
+                    }
+                    float lamp_b = brightness(col);
+                    arrives += lit_c * saturate(dot(k.normal, way)) * lamp_b;
+                    rim_arrives += lit_c * lamp_b * lerp(0.55, 1.0, saturate(nl));
+                    if (has_albedo || FILM_LIGHT)
+                    {
+                        // Widen GGX lobe to match represented area cell radius on smooth mirrors/floors.
+                        Skin area_k = k;
+                        float cell_r = l.radius * sqrt(weight);
+                        area_k.roughness = saturate(max(k.roughness, atan(cell_r / max(d, 0.05)) * 0.65));
+                        sum += max(leavesLight(h, s, area_k, view, lit_c, way, l.index, col), 0.0);
+                    }
+                }
             }
         }
     }

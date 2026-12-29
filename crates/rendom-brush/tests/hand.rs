@@ -6,7 +6,8 @@
 
 use rendom_brush::follow::STONE_PLAN_SCHEMA;
 use rendom_brush::hand::{
-    Manner, OverpaintBuffers, OverpaintConfig, plan_overpaint_by_error, render_overpaint_material,
+    Manner, ModelFocus, ModelStrokeConfig, OverpaintBuffers, OverpaintConfig, SurfaceFlow,
+    paint_model_strokes, plan_overpaint_by_error, render_overpaint_material,
     render_overpaint_plan_map,
 };
 
@@ -99,4 +100,31 @@ fn overpaint_keeps_dark_plane_outer_silhouettes_clean() {
             }
         }
     }
+}
+
+#[test]
+fn model_strokes_paints_3_scales_deterministically_with_mask() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/mesh/stone.glb");
+    let mesh = rendom_model::read(&fixture).expect("load stone.glb fixture");
+    let cfg = ModelStrokeConfig {
+        manner: Manner::Gouache,
+        strokes: 90,
+        loose: 0.40,
+        flow: SurfaceFlow::Auto,
+        focus: Some(ModelFocus::Point([0.0, 0.0, 0.2])),
+        atlas_size: 256,
+        seed: 77,
+        ..ModelStrokeConfig::default()
+    };
+    let a = paint_model_strokes(&mesh, &cfg).expect("paint stone A");
+    let b = paint_model_strokes(&mesh, &cfg).expect("paint stone B");
+
+    assert!(a.total_strokes >= 24, "expected strokes across 3 scales, got {}", a.total_strokes);
+    assert!(a.by_scale[0] > 0 && a.by_scale[1] > 0 && a.by_scale[2] > 0);
+    assert!(a.coverage_fraction > 0.15 && a.coverage_fraction < 0.99);
+    assert_eq!(a.materials.len(), 1);
+    assert_eq!(a.materials[0].colour_rgba, b.materials[0].colour_rgba, "same seed must be bit-identical");
+    assert_eq!(a.materials[0].mask_rgba, b.materials[0].mask_rgba, "mask must be bit-identical");
+    assert!(a.mesh.materials[0].colour_picture.is_some());
 }

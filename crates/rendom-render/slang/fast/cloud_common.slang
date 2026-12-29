@@ -86,6 +86,7 @@ void apply_obstacle_wake(
     for (uint i = 0u; i < count; ++i)
     {
         AirObstacleGpu ob = air_obstacles[i];
+        if (ob.vel_height.z > 1e-4) continue;
         float r = max(ob.pos_radius.w, 0.42);
         float h = max(ob.vel_height.w, 1.0);
         float dz = p.z - ob.pos_radius.z;
