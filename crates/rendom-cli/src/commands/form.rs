@@ -915,6 +915,38 @@ fn aabb_of(wb: &WorldBox) -> [Vec3; 2] {
     [low, high]
 }
 
+/// What the asked quality leaves out of the picture, said aloud: air volumes outside the fast way, distance forms in it.
+pub(crate) fn left_out_warning(scene: &Scene, way: rendom_render::Way) -> Option<Error> {
+    let shown = |wanted: fn(&Build) -> bool| -> Vec<&str> {
+        let seen = scene.objects.iter().filter(|o| !o.hidden && wanted(&o.build));
+        seen.map(|o| o.name.as_str()).collect()
+    };
+    let (names, what, next) = match way {
+        rendom_render::Way::Full => (
+            shown(|b| matches!(b, Build::Volume { .. })),
+            "air volumes",
+            "draw with --quality fast, or use a look air.fog, which every quality draws",
+        ),
+        rendom_render::Way::Fast => (
+            shown(|b| matches!(b, Build::Field { .. })),
+            "distance forms",
+            "bake them to models: rendom bake scene, or rendom bake form NAME",
+        ),
+        _ => return None,
+    };
+    if names.is_empty() {
+        return None;
+    }
+    let more = if names.len() > 6 { format!(" and {} more", names.len() - 6) } else { String::new() };
+    let list = names[..names.len().min(6)].join(", ");
+    Some(Error::new(
+        Failure::Refused,
+        "render.left_out",
+        format!("this quality does not draw {what}: {list}{more}"),
+        next,
+    ))
+}
+
 /// Call counts recorded by [`camera_bake_warnings_with_stats`] for deterministic CPU tests.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CameraCheckStats {

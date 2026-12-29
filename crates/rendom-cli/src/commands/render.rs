@@ -1097,7 +1097,8 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
             .unwrap_or_default();
         log("shader", format!("warning: {place}{}", warning.message));
     }
-    let camera_warnings = crate::commands::form::camera_bake_warnings(scene, &time.strikes, folder, &asked.scene);
+    let mut camera_warnings = crate::commands::form::camera_bake_warnings(scene, &time.strikes, folder, &asked.scene);
+    camera_warnings.extend(crate::commands::form::left_out_warning(scene, quality.way));
     for warning in &camera_warnings {
         log("mesh", format!("warning: {} ({})", warning.message, warning.next));
     }
@@ -1717,8 +1718,9 @@ fn execute_video_pipe(
             .unwrap_or_default();
         log("shader", format!("warning: {place}{}", warning.message));
     }
-    let camera_warnings =
+    let mut camera_warnings =
         crate::commands::form::camera_bake_warnings(scene, &time.strikes, folder, &asked.scene);
+    camera_warnings.extend(crate::commands::form::left_out_warning(scene, quality.way));
     for warning in &camera_warnings {
         log("mesh", format!("warning: {} ({})", warning.message, warning.next));
     }
