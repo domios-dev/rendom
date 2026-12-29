@@ -366,7 +366,7 @@ float3 shade_part(int2 p, Part part, float3 way, float3 paper_col, out float sur
     bool vertical_form = abs(n_macro.z) < 0.72;
     float torn_wave   = ink_world_brush(part.home, part.depth, 108.0, 3.0, vertical_form, 173u);
     float bristle_env = smoothstep(0.22, 0.72, ink_world_brush(part.home, part.depth, 210.0, 2.5, vertical_form, 191u));
-    float bristles    = ink_world_brush(part.home, part.depth, 14.0, 8.5, vertical_form, 211u);
+    float bristles    = ink_world_brush(part.home, part.depth, 18.0, 8.5, vertical_form, 211u);
     float edge_disp   = (torn_wave * 0.018 + bristles * (0.024 * bristle_env)) * (1.0 - 0.85 * paint_keep);
 
     float3 col;
@@ -412,10 +412,10 @@ float3 shade_part(int2 p, Part part, float3 way, float3 paper_col, out float sur
             col = lerp(col, col_light, is_catch);
 
             // Sparse geometric cracks as accents running down lit rock planes:
-            // only deep recessed vertical crevices behind the smoothed rock envelope depth.
+            // only deep recessed vertical crevices behind the smoothed rock envelope depth (macro-gated -> zero flicker!).
             float recess = (part.depth - ms.depth) / max(part.depth, 0.05);
             bool is_crack = (is_lit_mid > 0.5) && (outdoor_air > 0.5)
-                         && (recess > 0.030) && (part.share < 0.14) && (abs(n_raw.z) < 0.52);
+                         && (recess > 0.042) && (ms.share < 0.14) && (abs(n_macro.z) < 0.55);
             if (is_crack) col = col_shadow;
         }
     }

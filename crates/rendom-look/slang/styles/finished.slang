@@ -503,7 +503,7 @@ public InkMacroInfo pictureInkMacro(int2 p, Part part)
             if (w_col <= 0.001) continue;
             float3 nq = normalize(ms.normal + 1e-6);
             float w_ang = is_dark
-                ? smoothstep(-0.30, 0.15, dot(n0, nq))
+                ? 1.0
                 : smoothstep(0.25, 0.58, dot(n0, nq));
             if (w_ang <= 0.001) continue;
             float wb = (dx == 0 ? 1.0 - f.x : f.x) * (dy == 0 ? 1.0 - f.y : f.y);
@@ -514,6 +514,34 @@ public InkMacroInfo pictureInkMacro(int2 p, Part part)
             a_sum += w * ms.albedo;
             d_sum += w * ms.depth;
             w_all += w;
+        }
+    }
+    // Thin dark foliage/rock tips (e.g. pine crowns against sky) whose 2x2 quarter-res footprint hit sky:
+    // inherit the nearest dark macro mass sample in 3x3 quarter-res instead of snapping back to raw micro-normals.
+    if (is_dark && w_all < 0.05)
+    {
+        int2 qc = clamp(int2(round(qf)), int2(0), int2(picture.qtr_size) - 1);
+        [unroll]
+        for (int dy3 = -1; dy3 <= 1; ++dy3)
+        {
+            [unroll]
+            for (int dx3 = -1; dx3 <= 1; ++dx3)
+            {
+                int2 qp = clamp(qc + int2(dx3, dy3), int2(0), int2(picture.qtr_size) - 1);
+                MacroSample ms = fast_macro[uint(qp.y) * picture.qtr_size.x + uint(qp.x)];
+                if (ms.object == 0u || ms.depth < 0.0) continue;
+                float dd = abs(ms.depth - part.depth) / (depth_tol * 1.5);
+                if (dd > 2.2) continue;
+                float w_col = smoothstep(0.36, 0.14, length(ms.albedo - a0));
+                if (w_col <= 0.001) continue;
+                float w = w_col * exp(-1.5 * dd * dd);
+                n_sum += w * normalize(ms.normal + 1e-6);
+                s_sum += w * ms.share;
+                l_sum += w * ms.light;
+                a_sum += w * ms.albedo;
+                d_sum += w * ms.depth;
+                w_all += w;
+            }
         }
     }
     float n_len = length(n_sum);

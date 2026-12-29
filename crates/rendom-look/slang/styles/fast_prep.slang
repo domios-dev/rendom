@@ -478,7 +478,7 @@ void main(uint3 id : SV_DispatchThreadID)
             if (w_col0 <= 0.001) continue;
             float3 nq0 = normalize(mq0.normal + 1e-6);
             float w_ang0 = seed_dark
-                ? smoothstep(-0.20, 0.25, dot(n_seed, nq0))
+                ? 1.0
                 : smoothstep(0.25, 0.58, dot(n_seed, nq0));
             float w0 = w_ang0 * w_col0 * exp(-2.5 * dd0 * dd0);
             if (w0 <= 0.001) continue;
@@ -550,7 +550,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
         float3 nq = normalize(mq.normal + 1e-6);
         float w_ang = is_dark
-            ? smoothstep(-0.20, 0.25, dot(n0, nq))
+            ? lerp(0.55, 1.0, smoothstep(-0.55, 0.35, dot(n0, nq)))
             : smoothstep(0.25, 0.58, dot(n0, nq));
         if (w_ang <= 0.001) continue;
 

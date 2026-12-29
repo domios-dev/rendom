@@ -91,6 +91,78 @@ void main(uint3 id : SV_DispatchThreadID)
         }
     }
 
+    // 0. Absorb tiny enclosed dark-rock / pine-crown tone islands (< ~6*unit px across) into their surrounding mass
+    //    so small facets & swaying crown tips never pop black<->grey from frame to frame.
+    //    Protects sky, water, warm accents (`f0 > 2.5`), bright blossoms (`l0 > 0.54`), vivid green leaves, and cracks.
+    if (f0 > 0.5 && f0 < 1.5)
+    {
+        float l0 = lum[4];
+        bool is_bright_leaf = (c0.g - c0.r > 0.12) && (l0 > 0.34);
+        if (l0 < 0.54 && !is_bright_leaf)
+        {
+            int rr = clamp(int(round(3.2 * picture.unit)), 2, 6);
+            static const int2 R8[8] = {
+                int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1),
+                int2(1, 1), int2(-1, -1), int2(1, -1), int2(-1, 1)
+            };
+            int same_r = 0;
+            int other_r = 0;
+            int sky_r = 0;
+            bool same_dir[8];
+            float3 other_sum = float3(0.0);
+            [unroll]
+            for (int ri = 0; ri < 8; ++ri)
+            {
+                float4 rv = read_ink(p + R8[ri] * rr);
+                same_dir[ri] = false;
+                if (rv.a < 0.5)
+                {
+                    sky_r += 1;
+                }
+                else if (rv.a > 0.5 && rv.a < 1.5)
+                {
+                    float rl = ink_luma(rv.rgb);
+                    if (abs(rl - l0) < 0.075)
+                    {
+                        same_r += 1;
+                        same_dir[ri] = true;
+                    }
+                    else if (rl < 0.54)
+                    {
+                        other_r += 1;
+                        other_sum += rv.rgb;
+                    }
+                }
+            }
+            bool opp_same = (same_dir[0] && same_dir[1]) || (same_dir[2] && same_dir[3])
+                         || (same_dir[4] && same_dir[5]) || (same_dir[6] && same_dir[7]);
+            if (same_r <= 1 && other_r >= 5 && sky_r <= 2 && !opp_same)
+            {
+                // Snap cleanly to the surrounding rock/crown tone (pick ring tap closest to other_sum mean).
+                float3 target_c = other_sum / float(other_r);
+                float target_l = ink_luma(target_c);
+                float3 best_c = target_c;
+                float best_d = 1e9;
+                [unroll]
+                for (int ri = 0; ri < 8; ++ri)
+                {
+                    float4 rv = read_ink(p + R8[ri] * rr);
+                    if (rv.a > 0.5 && rv.a < 1.5)
+                    {
+                        float rl = ink_luma(rv.rgb);
+                        if (abs(rl - l0) >= 0.075 && rl < 0.54)
+                        {
+                            float d = abs(rl - target_l);
+                            if (d < best_d) { best_d = d; best_c = rv.rgb; }
+                        }
+                    }
+                }
+                ink_out[at] = float4(best_c, 1.0);
+                return;
+            }
+        }
+    }
+
     // Smooth regions (e.g. mist gradients on far stacks, flat ink planes, sky washes) need zero cleanup.
     if (lmax - lmin < 0.075)
     {
@@ -112,7 +184,7 @@ void main(uint3 id : SV_DispatchThreadID)
         bool bridge_h = (l1 || (fl2.a > 0.5 && fl2.a < 1.5)) && (r1 || (fr2.a > 0.5 && fr2.a < 1.5));
         bool bridge_v = (u1 || (fu2.a > 0.5 && fu2.a < 1.5)) && (d1 || (fd2.a > 0.5 && fd2.a < 1.5));
 
-        if (rock8 >= 6 || (bridge_h && (u1 || d1)) || (bridge_v && (l1 || r1)))
+        if (rock8 >= 5 || (bridge_h && (u1 || d1)) || (bridge_v && (l1 || r1)))
         {
             // Fill pinhole with the darkest solid rock neighbor so seams seal cleanly.
             float3 best_c = c0.rgb;
@@ -154,9 +226,9 @@ void main(uint3 id : SV_DispatchThreadID)
         }
     }
 
-    // 3. Remove isolated specks & broken bright seam crumbs inside solid rock (`f0 == 1.0`).
+    // 3. Remove isolated specks & small flickering tone islands inside solid rock/foliage (`f0 == 1.0`).
     // Protect crimson accents (`f0 == 3.0`) and continuous thin dark cracks.
-    if (f0 > 0.5 && f0 < 1.5 && rock8 >= 5)
+    if (f0 > 0.5 && f0 < 1.5 && rock8 >= 4)
     {
         float l0 = lum[4];
         int same = 0;
@@ -200,7 +272,7 @@ void main(uint3 id : SV_DispatchThreadID)
                     else other5 += 1;
                 }
             }
-            if (same5 <= 7 && other5 >= 14) kill_speck = true;
+            if (same5 <= 10 && other5 >= 11) kill_speck = true;
         }
 
         if (kill_speck)
