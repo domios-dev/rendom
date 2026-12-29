@@ -5,6 +5,7 @@
 
 mod check;
 pub mod cloth;
+pub mod hold;
 pub use rendom_motion::wind;
 mod read;
 pub mod rope;

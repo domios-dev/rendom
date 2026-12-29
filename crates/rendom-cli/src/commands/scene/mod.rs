@@ -2,6 +2,7 @@
 
 mod change;
 pub(crate) mod faster;
+mod hold;
 mod hook;
 mod ik;
 mod keys;
@@ -1214,16 +1215,16 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "hold"],
         topic: "together",
-        summary: "Keep others off a thing or key while you work on it.",
-        usage: "rendom scene hold NAME[.KEY] [--why TEXT] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE]",
+        summary: "Hold a scene target while editing, or bake a figure's hand hold on a prop.",
+        usage: "rendom scene hold (NAME[.KEY] [--why TEXT] | ACTOR[.SIDE] PROP --from WHEN --to WHEN [--at SITE] [--dir X,Y,Z] [--grip fist|pinch|flat|pen] [--mode MODE] [--follow] [--carry] [--to-at X,Y,Z] [--lead S] [--release S] [--name NAME] | show [ACTOR] | rm ACTOR HOLD) [--by NAME] [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg {
-                name: "<name>",
+                name: "<args...>",
                 value: "",
                 required: true,
-                unit: "NAME or NAME.KEY",
+                unit: "NAME[.KEY] | ACTOR[.SIDE] PROP | show [ACTOR] | rm ACTOR HOLD",
                 default: "none (required)",
-                about: "What to hold; a group with all its members.",
+                about: "One name locks a scene target; ACTOR[.SIDE] PROP bakes arm reach, body lean, finger contact, and prop keys.",
             },
             Arg {
                 name: "--why",
@@ -1231,30 +1232,46 @@ pub const COMMANDS: &[Command] = &[
                 required: false,
                 unit: "a few words",
                 default: "being worked on",
-                about: "Stands in every refusal.",
+                about: "Stands in every refusal (scene lock).",
             },
-            BY,
+            Arg { name: "--at", value: "SITE", required: false, unit: "edge_left|edge_right|edge_top|top|handle|nearest|[x,y,z]", default: "auto", about: "Place on the prop to grasp (hand hold)." },
+            Arg { name: "--dir", value: "X,Y,Z", required: false, unit: "prop-local direction", default: "auto", about: "Optional approach or palm direction override." },
+            Arg { name: "--grip", value: "KIND", required: false, unit: "fist|pinch|flat|pen", default: "auto from shape", about: "Optional grip override (normally chosen from shape)." },
+            Arg { name: "--from", value: "WHEN", required: false, unit: "12f, 0.5s, or strike", default: "none", about: "Moment the hand closes on the prop." },
+            Arg { name: "--to", value: "WHEN", required: false, unit: "60f, 2.5s, or strike", default: "none", about: "Moment the hand releases or hands off." },
+            Arg { name: "--mode", value: "MODE", required: false, unit: "carry|follow", default: "auto", about: "carry moves the prop via object.keys; follow tracks a fixed or moving prop." },
+            Arg { name: "--follow", value: "", required: false, unit: "switch", default: "off", about: "Shorthand for --mode follow." },
+            Arg { name: "--carry", value: "", required: false, unit: "switch", default: "off", about: "Shorthand for --mode carry." },
+            Arg { name: "--to-at", value: "X,Y,Z", required: false, unit: "world metres", default: "follow body", about: "Optional destination to carry the prop to by --to." },
+            Arg { name: "--lead", value: "S", required: false, unit: "seconds", default: "0.35", about: "Pre-reach arc duration before --from." },
+            Arg { name: "--release", value: "S", required: false, unit: "seconds", default: "0.35", about: "Release return duration after --to." },
+            Arg { name: "--name", value: "NAME", required: false, unit: "hold name", default: "auto", about: "Name for the baked IK constraint and clip layer." },
+            Arg { name: "--by", value: "NAME", required: false, unit: "your own short name", default: "none", about: "Required for changes." },
             BASE_REV,
             EXPECT_REV,
             DRY_RUN,
             SCENE,
+            TIME,
         ],
         example: Example {
             command: "rendom scene hold still_box --by anna",
             needs_gpu: false,
-            expect: "data.held lists all holds and locks.",
+            expect: "data.held lists all holds and locks (or data.chosen for a hand hold).",
         },
         errors: &[
+            CLI,
             NO_NAME,
             NO_FILE,
             HELD,
             LOCKED,
             UNKNOWN_NAME,
             MEMBER,
+            CONFLICT,
+            REV_CONFLICT,
         ],
-        next: "Release it when you are done.",
+        next: "Release a lock with `rendom scene release`, or verify a hand hold with `rendom scene check`.",
         needs_gpu: false,
-        run: Action::Json(|rest| run("hold", rest, together::hold)),
+        run: Action::Json(|rest| run("hold", rest, hold_dispatch)),
     },
     Command {
         path: &["scene", "release"],
@@ -2266,6 +2283,22 @@ fn command_path(path: &[&str]) -> &'static Command {
 }
 
 type Answer = Result<(Value, Vec<String>), Error>;
+
+fn hold_dispatch(words: &Words) -> Answer {
+    let is_hand_flag = words.get("--from").is_some()
+        || words.get("--to").is_some()
+        || words.get("--at").is_some()
+        || words.get("--grip").is_some()
+        || words.get("--mode").is_some()
+        || words.get("--to-at").is_some()
+        || words.has("--follow")
+        || words.has("--carry");
+    if !is_hand_flag && words.plain.len() == 1 && words.plain[0] != "show" {
+        together::hold(words)
+    } else {
+        hold::run(words)
+    }
+}
 
 fn run(
     verb: &str,

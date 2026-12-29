@@ -456,6 +456,12 @@ pub enum Build {
         /// A rigid prop hung from another joint in this skin.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hang: Option<crate::cloth::Hang>,
+        /// Extra baked clip layers (such as wrist and finger holds) applied over the running clip and IK.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        layers: Vec<crate::hold::ClipLayer>,
+        /// Declarative hand holds backed by arm IK, baked finger layers, and prop keys.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        holds: Vec<crate::hold::HandHold>,
         /// As for [`Build::Solid`].
         #[serde(default, skip_serializing_if = "no_columns")]
         extra: Table,

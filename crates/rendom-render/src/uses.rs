@@ -548,6 +548,8 @@ fn thing<'a>(
             cloth: _,
             cloth_setup: _,
             hang,
+            layers,
+            holds: _,
             extra: _,
             operators: _,
         } => {
@@ -561,6 +563,7 @@ fn thing<'a>(
                 (false, Some(rt)) => json(&("mesh", digest, parts, ik, rt)),
             };
             let desc = if let Some(hang) = hang { json(&(&desc, hang)) } else { desc };
+            let desc = if !layers.is_empty() { json(&(&desc, layers)) } else { desc };
             ("pieces", json(&rest), desc)
         }
         Build::Copies {

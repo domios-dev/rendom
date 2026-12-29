@@ -112,6 +112,8 @@ struct SkinnedActor {
     mesh: Arc<Mesh>,
     /// Pre-validated IK constraints in topological/definition order.
     ik: Vec<ActorIk>,
+    /// Extra baked clip layers (e.g. hand/finger holds) applied over the running clip and IK.
+    layers: Vec<(String, rendom_mesh::Clip)>,
     /// Optional compiled live retargeting session (produces target bone matrices directly on CPU).
     retarget: Option<RetargetSession>,
     /// Fallback world transform when CPU object space is unavailable.
@@ -221,14 +223,32 @@ fn actor_sample(actor: &SkinnedActor, state: &FrameState, world_box: WorldBox) -
             };
             (Some(clip), anim_t, dur)
         };
-        let bones = if actor.ik.is_empty() {
+        let bones = if actor.ik.is_empty() && actor.layers.is_empty() {
             match clip_opt {
                 Some(clip) => skeleton.bones_at(clip, anim_t, looping),
                 None => skeleton.rest_bones(),
             }
-        } else {
+        } else if actor.layers.is_empty() {
             let resolved = resolve_scene_ik();
             skeleton.pose_with_ik_looping(clip_opt, anim_t, looping, &resolved)
+        } else {
+            let resolved = resolve_scene_ik();
+            let layer_refs: Vec<(&rendom_mesh::Clip, f32, f32)> = actor
+                .layers
+                .iter()
+                .map(|(lname, lclip)| {
+                    let w = val_key(&format!("{}.layer.{lname}.weight", actor.name)).unwrap_or(1.0);
+                    (lclip, t_sec, w)
+                })
+                .collect();
+            let (_, worlds) = skeleton.eval_locals_and_worlds_with_ik_and_layers(
+                clip_opt,
+                anim_t,
+                looping,
+                &resolved,
+                &layer_refs,
+            );
+            skeleton.worlds_to_skin_bones(&worlds)
         };
         (bones, AnimationClock { clip: clip_opt, time: anim_t, duration: if looping { duration } else { 0.0 } })
     };
@@ -321,7 +341,21 @@ fn actor_locals_and_worlds(
             });
         }
     }
-    let (locals, worlds) = skeleton.eval_locals_and_worlds_with_ik(clip_opt, anim_t, looping, &resolved);
+    let layer_refs: Vec<(&rendom_mesh::Clip, f32, f32)> = actor
+        .layers
+        .iter()
+        .map(|(lname, lclip)| {
+            let w = val_key(&format!("{}.layer.{lname}.weight", actor.name)).unwrap_or(1.0);
+            (lclip, t_sec, w)
+        })
+        .collect();
+    let (locals, worlds) = skeleton.eval_locals_and_worlds_with_ik_and_layers(
+        clip_opt,
+        anim_t,
+        looping,
+        &resolved,
+        &layer_refs,
+    );
     let clock = AnimationClock {
         clip: clip_opt,
         time: anim_t,
@@ -1171,10 +1205,10 @@ impl Geometry {
                     _ => None,
                 }),
             ) {
-                let (ik_targets, retarget_spec, cloth, cloth_setup, hang) = match &object.build {
-                    Build::Mesh { ik, retarget, cloth, cloth_setup, hang, .. } =>
-                        (ik.as_slice(), retarget.as_ref(), cloth.as_slice(), cloth_setup.as_ref(), hang.as_ref()),
-                    _ => (&[][..], None, &[][..], None, None),
+                let (ik_targets, retarget_spec, cloth, cloth_setup, hang, layer_specs) = match &object.build {
+                    Build::Mesh { ik, retarget, cloth, cloth_setup, hang, layers, .. } =>
+                        (ik.as_slice(), retarget.as_ref(), cloth.as_slice(), cloth_setup.as_ref(), hang.as_ref(), layers.as_slice()),
+                    _ => (&[][..], None, &[][..], None, None, &[][..]),
                 };
                 if let Some(skel) = m_arc.skeleton.as_ref() {
                     let mut actor_ik = Vec::with_capacity(ik_targets.len());
@@ -1185,6 +1219,33 @@ impl Geometry {
                             space: target.space,
                             base,
                         });
+                    }
+                    let mut actor_layers = Vec::with_capacity(layer_specs.len());
+                    for spec in layer_specs {
+                        let clip_wanted = spec.clip.as_deref().unwrap_or(spec.name.as_str());
+                        let clip = if let Some(rel_file) = spec.file.as_deref() {
+                            let disk = shaders.film_path(rel_file);
+                            let raw = std::fs::read(&disk).map_err(|e| {
+                                Error::new(
+                                    Failure::Refused,
+                                    "hold.layer_file",
+                                    format!("cannot read clip layer \"{rel_file}\" for \"{}\": {e}", object.name),
+                                    "re-bake the hold with rendom scene hold",
+                                )
+                            })?;
+                            rendom_mesh::hold::read_clip_glb(&raw, skel, Some(clip_wanted))?
+                        } else {
+                            let idx = skel.clip_index(clip_wanted).ok_or_else(|| {
+                                Error::new(
+                                    Failure::Refused,
+                                    "hold.missing_layer_clip",
+                                    format!("unknown clip layer \"{clip_wanted}\" on \"{}\"", object.name),
+                                    "check build.layers clip names",
+                                )
+                            })?;
+                            skel.clips[idx].clone()
+                        };
+                        actor_layers.push((spec.name.as_str().to_owned(), clip));
                     }
                     let (retarget, retarget_assets) = if let Some(spec) = retarget_spec {
                         let (session, digest) = build_actor_retarget(
@@ -1209,6 +1270,7 @@ impl Geometry {
                         group_index: Some(group_index),
                         mesh: m_arc.clone(),
                         ik: actor_ik,
+                        layers: actor_layers,
                         retarget,
                         retarget_assets,
                         cloth,
