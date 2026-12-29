@@ -22,7 +22,8 @@ use rendom_letters::DistanceLayer;
 use rendom_look::{MeshSkins, Numbers as Track, asks_for_skins};
 use rendom_mesh::{
     Bytes, HandLinkChain, HandLinkParams, IkConstraint, Mesh, ResolvedIk, RetargetMap,
-    RetargetSession, RigTransform, solve_two_rig_hand_link_locals, world_to_mesh_point,
+    RetargetSession, RigTransform, mesh_to_world_point, solve_two_rig_hand_link_locals,
+    world_to_mesh_point,
 };
 use rayon::prelude::*;
 use std::cell::RefCell;
@@ -1547,6 +1548,64 @@ impl Geometry {
     /// Do any GPU-resident Cluster-LOD static meshes carry multiple parts?
     pub fn has_lod_parts(&self) -> bool {
         self.own.has_lod_parts()
+    }
+
+    /// Stateless world-space foot center of a skinned actor at `seconds` (combining `world_box`
+    /// and animated pelvis/root bone translation). Returns `None` if `name` is not skinned.
+    pub(crate) fn actor_root_world_at(
+        &self,
+        name: &str,
+        state: &FrameState,
+        world_box: WorldBox,
+        seconds: f32,
+    ) -> Option<Vec3> {
+        let actor = self.skinned.iter().find(|a| a.name.as_str() == name)?;
+        let skeleton = actor.mesh.skeleton.as_ref()?;
+        let val = |suffix: &str| {
+            let key = format!("{name}.{suffix}");
+            state.values.iter().find(|(k, _)| k.as_str() == key).map(|(_, v)| *v)
+        };
+        let looping = actor.hang.is_none();
+        let (clip_opt, anim_t) = if skeleton.clips.is_empty() {
+            (None, 0.0)
+        } else {
+            let clip = val("clip")
+                .map_or(0, |v| v.max(0.0).round() as usize)
+                .min(skeleton.clips.len() - 1);
+            let dur = skeleton.clips[clip].duration;
+            let pace = val("pace").unwrap_or(1.0);
+            let phase = val("phase").unwrap_or(0.0);
+            (Some(clip), seconds.max(0.0) * pace + phase * dur)
+        };
+        let root_node = skeleton
+            .joints
+            .iter()
+            .find(|j| {
+                let low = j.name.to_ascii_lowercase();
+                low.contains("pelvis") || low.contains("hips") || low.contains("root")
+            })
+            .or_else(|| skeleton.joints.first())
+            .map(|j| j.node as usize)
+            .unwrap_or(0);
+        let (_, worlds) = skeleton.eval_locals_and_worlds_with_ik(clip_opt, anim_t, looping, &[]);
+        let (_, rest_worlds) = skeleton.eval_locals_and_worlds_with_ik(None, 0.0, true, &[]);
+        let wm = worlds.get(root_node)?;
+        let rm = rest_worlds.get(root_node)?;
+        let mesh_mid = actor.mesh.middle();
+        let mesh_pt = [
+            mesh_mid[0] + (wm[0][3] - rm[0][3]) as f32,
+            mesh_mid[1] + (wm[1][3] - rm[1][3]) as f32,
+            mesh_mid[2],
+        ];
+        let wp = mesh_to_world_point(
+            mesh_pt,
+            world_box.middle,
+            world_box.turn,
+            world_box.size,
+            mesh_mid,
+            actor.mesh.size(),
+        );
+        Some([wp[0], wp[1], world_box.middle[2] - 0.5 * world_box.size[2]])
     }
 }
 
