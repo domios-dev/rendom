@@ -9,6 +9,7 @@ mod bake_light;
 mod cache;
 mod clock;
 mod compare;
+mod compare_ab;
 mod compose;
 mod doctor;
 mod draw;
@@ -162,6 +163,70 @@ pub(super) fn read_text(path: &Path, usage: &str) -> Result<String, Error> {
         )
     })?;
     Ok(text.trim_start_matches('\u{feff}').to_owned())
+}
+
+/// Discovers a time file beside `scene_path`: `clock.json`, `time.json`, `<stem>.time.json`,
+/// a `*.time.json` matching a suffix of the scene stem (e.g. `walk.time.json` for
+/// `s01_walk.scene.json`), or the sole `*.time.json` in the folder.
+pub(crate) fn discover_time_beside(scene_path: &Path) -> Option<PathBuf> {
+    let dir = scene_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    for fixed in ["clock.json", "time.json"] {
+        let cand = dir.join(fixed);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    let file_name = scene_path.file_name()?.to_str()?;
+    let stem = file_name
+        .strip_suffix(".scene.json")
+        .or_else(|| file_name.strip_suffix(".json"))
+        .unwrap_or(file_name);
+    let exact = dir.join(format!("{stem}.time.json"));
+    if exact.is_file() {
+        return Some(exact);
+    }
+
+    let mut time_files: Vec<(String, PathBuf)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str()
+                && let Some(base) = name.strip_suffix(".time.json")
+                && !base.is_empty()
+            {
+                time_files.push((base.to_owned(), p));
+            }
+        }
+    }
+    time_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // Prefer the longest suffix match (e.g. `s01_walk` matches `walk.time.json`).
+    let stem_lower = stem.to_ascii_lowercase();
+    let best_match = time_files
+        .iter()
+        .filter(|(base, _)| {
+            let b = base.to_ascii_lowercase();
+            stem_lower == b
+                || stem_lower.ends_with(&format!("_{b}"))
+                || stem_lower.ends_with(&format!("-{b}"))
+                || stem_lower.ends_with(&format!(".{b}"))
+        })
+        .max_by_key(|(base, _)| base.len());
+    if let Some((_, path)) = best_match {
+        return Some(path.clone());
+    }
+
+    // If there is exactly one `*.time.json` in the scene's folder, use it.
+    if time_files.len() == 1 {
+        return Some(time_files[0].1.clone());
+    }
+    None
 }
 
 /// Loads the times of the film: from `--time FILE`, else from `clock.json` beside the scene, else

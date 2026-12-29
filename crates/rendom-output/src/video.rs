@@ -1597,3 +1597,186 @@ impl Drop for VideoPipe {
         }
     }
 }
+
+/// Sequential raw `rgb24` frame reader backed by `ffmpeg` stdout.
+///
+/// Decodes exact source frame indices starting at `start_frame`, caching the last decoded frame so
+/// frame-rate conversion (e.g. matching a 24 fps video against a 30 fps scene) can reuse or skip
+/// frames cleanly in one pass.
+pub struct VideoFrameReader {
+    path: PathBuf,
+    probe: VideoProbe,
+    frame_bytes: usize,
+    next_index: u64,
+    cached_index: Option<u64>,
+    cached_rgb: Vec<u8>,
+    child: Option<Child>,
+    stdout: Option<std::process::ChildStdout>,
+}
+
+impl VideoFrameReader {
+    /// Opens `video_path` and starts decoding raw `rgb24` frames starting at `start_frame` for
+    /// `count` frames (clamped to `probe.frame_count`).
+    pub fn open(
+        video_path: impl AsRef<Path>,
+        start_frame: u64,
+        count: Option<u64>,
+        ffmpeg_bin: Option<&Path>,
+    ) -> Result<Self, OutputError> {
+        let path = video_path.as_ref().to_path_buf();
+        let probe = probe_video(&path, None)?;
+        if probe.frame_count == 0 {
+            return Err(OutputError::new(
+                OutputErrorCode::OutputInvalidImage,
+                format!("video '{}' has 0 frames", path.display()),
+                "Provide a non-empty video file.",
+                Some(path),
+            ));
+        }
+        let start = start_frame.min(probe.frame_count.saturating_sub(1));
+        let remaining = probe.frame_count.saturating_sub(start);
+        let decode_count = count.map_or(remaining, |c| c.min(remaining)).max(1);
+        let frame_bytes = (probe.width as usize)
+            .checked_mul(probe.height as usize)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| {
+                OutputError::new(
+                    OutputErrorCode::OutputInvalidImage,
+                    format!("video dimensions {}x{} overflow buffer size", probe.width, probe.height),
+                    "Use a smaller video resolution.",
+                    Some(path.clone()),
+                )
+            })?;
+
+        let bin = ffmpeg_bin.unwrap_or_else(|| Path::new("ffmpeg"));
+        let mut cmd = Command::new(bin);
+        cmd.args(["-hide_banner", "-loglevel", "error", "-i"]);
+        cmd.arg(&path);
+        if start > 0 {
+            cmd.args([
+                "-vf",
+                &format!("select=gte(n\\,{start})"),
+                "-vsync",
+                "0",
+            ]);
+        }
+        cmd.args([
+            "-frames:v",
+            &decode_count.to_string(),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ]);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| map_spawn_error(e, bin, &path))?;
+        let stdout = child.stdout.take();
+
+        Ok(Self {
+            path,
+            probe,
+            frame_bytes,
+            next_index: start,
+            cached_index: None,
+            cached_rgb: vec![0u8; frame_bytes],
+            child: Some(child),
+            stdout,
+        })
+    }
+
+    pub fn probe(&self) -> &VideoProbe {
+        &self.probe
+    }
+
+    /// Reads the next sequential raw `rgb24` frame into `self.cached_rgb`.
+    /// Returns `Ok(false)` at EOF.
+    fn advance_one(&mut self) -> Result<bool, OutputError> {
+        use std::io::Read;
+        let Some(stdout) = self.stdout.as_mut() else {
+            return Ok(false);
+        };
+        let mut filled = 0usize;
+        while filled < self.frame_bytes {
+            match stdout.read(&mut self.cached_rgb[filled..]) {
+                Ok(0) => {
+                    if filled == 0 {
+                        return Ok(false);
+                    }
+                    return Err(OutputError::new(
+                        OutputErrorCode::OutputDecodeFailed,
+                        format!(
+                            "truncated raw frame from '{}' at frame {} ({filled}/{} bytes)",
+                            self.path.display(),
+                            self.next_index,
+                            self.frame_bytes
+                        ),
+                        "Verify the video file is intact with ffprobe.",
+                        Some(self.path.clone()),
+                    ));
+                }
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(OutputError::from_io(e, &self.path, "read decoded video frame"));
+                }
+            }
+        }
+        self.cached_index = Some(self.next_index);
+        self.next_index += 1;
+        Ok(true)
+    }
+
+    /// Returns the raw `rgb24` bytes for `target_index` (monotonically non-decreasing).
+    /// Clamps to the last decoded frame if EOF is reached slightly early.
+    pub fn frame_at(&mut self, target_index: u64) -> Result<&[u8], OutputError> {
+        let clamped = target_index.min(self.probe.frame_count.saturating_sub(1));
+        if self.cached_index == Some(clamped) {
+            return Ok(&self.cached_rgb);
+        }
+        if let Some(cur) = self.cached_index
+            && clamped < cur
+        {
+            return Err(OutputError::new(
+                OutputErrorCode::OutputDecodeFailed,
+                format!(
+                    "cannot seek backwards in sequential VideoFrameReader ({clamped} < {cur})"
+                ),
+                "Request frames in non-decreasing order.",
+                Some(self.path.clone()),
+            ));
+        }
+        while self.cached_index.is_none_or(|cur| cur < clamped) {
+            if !self.advance_one()? {
+                if self.cached_index.is_some() {
+                    break;
+                }
+                return Err(OutputError::new(
+                    OutputErrorCode::OutputDecodeFailed,
+                    format!(
+                        "ffmpeg produced no frames when decoding '{}' at frame {clamped}",
+                        self.path.display()
+                    ),
+                    "Check the video file with ffprobe.",
+                    Some(self.path.clone()),
+                ));
+            }
+        }
+        Ok(&self.cached_rgb)
+    }
+}
+
+impl Drop for VideoFrameReader {
+    fn drop(&mut self) {
+        drop(self.stdout.take());
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
