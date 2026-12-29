@@ -745,8 +745,8 @@ impl Rig {
                 // props, and coat envelope on endpoints and interior chords while
                 // respecting true front-back torso depth so a calm scarf lies on the back.
                 let is_calm = list.material.stream == 0.0;
-                let extra = chain.half_thickness() + if is_calm { 0.004 } else { 0.012 } * stretch;
-                let depth_cap = self.coat_depth * stretch;
+                let extra = chain.half_thickness() + if is_calm { 0.008 } else { 0.012 } * stretch;
+                let depth_cap = self.coat_depth * if is_calm { 0.92 } else { 1.0 } * stretch;
                 let push_capsule =
                     |point: Vec3, cap: Capsule, margin: f32, clamp_back: bool| -> Option<(Vec3, Vec3)> {
                         let nearest = cap.nearest(point);
@@ -777,7 +777,7 @@ impl Rig {
                 let last_idx = chain.points.len();
                 for i in 1..last_idx {
                     for &t in &[0.35_f32, 0.68, 1.0] {
-                        if i == 1 && t < 0.5 {
+                        if i == 1 && (t < 0.5 || (is_calm && t < 0.9)) {
                             continue;
                         }
                         let sample_pt = add(
@@ -1312,16 +1312,30 @@ impl Rig {
                                 wbox.middle,
                                 scale(plane_normal, 0.5 * wbox.size[1] + margin),
                             );
-                            let fallback = rotate(
-                                wbox.turn,
-                                [if root_own[0] >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0],
-                            );
+                            let fallback = if chain.material().free_root {
+                                [0.0, 0.0, -1.0]
+                            } else {
+                                rotate(
+                                    wbox.turn,
+                                    [if root_own[0] >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0],
+                                )
+                            };
                             chain.clamp_halfspace(plane_origin, plane_normal, fallback);
+                            // Keep a calm hanging scarf tucked inside the backrest's width
+                            // so the torso does not squeeze it sideways past the chair post.
+                            if chain.material().free_root && chain.material().stream == 0.0 {
+                                let half_x = (0.5 * wbox.size[0] - 0.085).max(0.05);
+                                let side_x = rotate(wbox.turn, [1.0, 0.0, 0.0]);
+                                let left_o = add(wbox.middle, scale(side_x, -half_x));
+                                let right_o = add(wbox.middle, scale(side_x, half_x));
+                                chain.clamp_halfspace(left_o, side_x, [0.0, 0.0, -1.0]);
+                                chain.clamp_halfspace(right_o, scale(side_x, -1.0), [0.0, 0.0, -1.0]);
+                            }
                         }
-                        // 2) Keep coat links whose root sits above a horizontal seat slab on
-                        //    top of the seat while inside its XY footprint (so the coat lies
-                        //    on the 0.45 m seat and drapes over its side/front edges).
-                        if !chain.material().free_root {
+                        // 2) Keep coat links (and calm hanging scarves) whose root sits above
+                        //    a horizontal seat slab on top of the seat while inside its XY
+                        //    footprint so nothing pokes out beneath or beside the seat.
+                        if !chain.material().free_root || chain.material().stream == 0.0 {
                             for (_, wbox) in supports {
                                 let is_vertical_panel = wbox.size[2] > wbox.size[1] * 2.0
                                     && wbox.size[0] > wbox.size[1] * 2.0;
@@ -1339,12 +1353,21 @@ impl Rig {
                                     && tip[2] < top_z + margin
                                 {
                                     let fwd = back.map_or([0.0, 1.0, 0.0], |b| scale(b, -1.0));
-                                    let side = [
-                                        if own[0] >= 0.0 { 0.45 } else { -0.45 },
-                                        0.0,
-                                        0.0,
-                                    ];
-                                    let fallback = unit(add(fwd, rotate(wbox.turn, side)), fwd);
+                                    let fallback = if chain.material().free_root {
+                                        // Calm scarf: fold gently inward toward the spine behind
+                                        // the back rather than poking forward beside the hip.
+                                        rotate(
+                                            wbox.turn,
+                                            [if own[0] <= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0],
+                                        )
+                                    } else {
+                                        let side = [
+                                            if own[0] >= 0.0 { 0.45 } else { -0.45 },
+                                            0.0,
+                                            0.0,
+                                        ];
+                                        unit(add(fwd, rotate(wbox.turn, side)), fwd)
+                                    };
                                     chain.clamp_halfspace(
                                         [wbox.middle[0], wbox.middle[1], top_z + margin],
                                         [0.0, 0.0, 1.0],
