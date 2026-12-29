@@ -412,3 +412,171 @@ void main(uint3 id : SV_DispatchThreadID)
     };
 }
 #endif
+
+#if INK_MACRO_SEP
+// Broad depth-aware form smoother exclusively for built-in ink styles (quarter-res separable 2-pass).
+// Averages jagged small rock facets across overlapping cladding pieces into monumental light/shadow planes
+// while preserving depth silhouettes, material/accent boundaries, and 90-degree corners on bright architecture.
+StructuredBuffer<MacroSample> macro_in;
+RWStructuredBuffer<MacroSample> macro_out;
+
+float ink_macro_luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+bool  ink_macro_is_red(float3 c)
+{
+    float mx = max(c.r, max(c.g, c.b));
+    float mn = min(c.r, min(c.g, c.b));
+    float sat = (mx - mn) / max(mx, 1e-3);
+    return sat > 0.35 && (c.r - max(c.g, c.b)) > 0.08;
+}
+
+[shader("compute")] [numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= prep.qtr_size)) return;
+#if AXIS == 0
+    uint2 src_size = prep.half_size;
+    int2 center = min(int2(id.xy * 2u), int2(src_size) - 1);
+#else
+    uint2 src_size = prep.qtr_size;
+    int2 center = int2(id.xy);
+#endif
+    uint out_at = id.y * prep.qtr_size.x + id.x;
+
+#if AXIS == 0
+    MacroSample m_seed = macro_in[uint(center.y) * src_size.x + uint(center.x)];
+    if (m_seed.object == 0u || m_seed.depth < 0.0)
+    {
+        macro_out[out_at] = m_seed;
+        return;
+    }
+    float3 n_seed = normalize(m_seed.normal + 1e-6);
+    float a_seed_val = ink_macro_luma(m_seed.albedo);
+    bool seed_dark = a_seed_val <= 0.35 && !ink_macro_is_red(m_seed.albedo);
+    float d_tol0 = max(0.11 * m_seed.depth, 0.03 * prep.focus);
+
+    float3 n0_acc = n_seed;
+    float3 a0_acc = m_seed.albedo;
+    float  s0_acc = m_seed.share;
+    float3 l0_acc = m_seed.light;
+    float  d0_acc = m_seed.depth;
+    float  w0_acc = 1.0;
+    [unroll]
+    for (int dy0 = 0; dy0 <= 1; ++dy0)
+    {
+        [unroll]
+        for (int dx0 = 0; dx0 <= 1; ++dx0)
+        {
+            if (dx0 == 0 && dy0 == 0) continue;
+            int2 q0 = min(center + int2(dx0, dy0), int2(src_size) - 1);
+            MacroSample mq0 = macro_in[uint(q0.y) * src_size.x + uint(q0.x)];
+            if (mq0.object == 0u || mq0.depth < 0.0) continue;
+            float dd0 = abs(mq0.depth - m_seed.depth) / d_tol0;
+            if (dd0 > 2.0) continue;
+            if (!seed_dark && mq0.object != m_seed.object) continue;
+            if (seed_dark && (ink_macro_is_red(mq0.albedo) || ink_macro_luma(mq0.albedo) > 0.38)) continue;
+            float w_col0 = smoothstep(0.32, 0.12, length(mq0.albedo - m_seed.albedo));
+            if (w_col0 <= 0.001) continue;
+            float3 nq0 = normalize(mq0.normal + 1e-6);
+            float w_ang0 = seed_dark
+                ? 1.0
+                : smoothstep(0.25, 0.58, dot(n_seed, nq0));
+            float w0 = w_ang0 * w_col0 * exp(-2.5 * dd0 * dd0);
+            if (w0 <= 0.001) continue;
+            n0_acc += w0 * nq0;
+            a0_acc += w0 * mq0.albedo;
+            s0_acc += w0 * mq0.share;
+            l0_acc += w0 * mq0.light;
+            d0_acc += w0 * mq0.depth;
+            w0_acc += w0;
+        }
+    }
+    float inv_w0 = 1.0 / w0_acc;
+    MacroSample m0 = {
+        length(n0_acc) > 1e-5 ? normalize(n0_acc) : n_seed,
+        d0_acc * inv_w0,
+        a0_acc * inv_w0,
+        s0_acc * inv_w0,
+        l0_acc * inv_w0,
+        m_seed.object
+    };
+#else
+    MacroSample m0 = macro_in[uint(center.y) * src_size.x + uint(center.x)];
+    if (m0.object == 0u || m0.depth < 0.0)
+    {
+        macro_out[out_at] = m0;
+        return;
+    }
+#endif
+
+    float3 n0 = normalize(m0.normal + 1e-6);
+    float3 a0 = m0.albedo;
+    float a0_val = ink_macro_luma(a0);
+    bool is_red = ink_macro_is_red(a0);
+    bool is_dark = a0_val <= 0.35 && !is_red;
+
+    // World/depth-tied filter radius: larger on near rocks, steady in camera motion.
+    float depth_scale = clamp(sqrt(prep.focus / max(m0.depth, 0.08 * prep.focus)), 0.55, 1.50);
+    float base_frac = is_dark ? 0.044 : 0.024;
+    float radius_q = clamp(base_frac * float(prep.qtr_size.y) * depth_scale, 3.0, 26.0);
+    int reach = clamp(int(round(radius_q)), 3, 26);
+    float inv_win = 1.0 / float(reach + 1);
+    float depth_tol = max(0.11 * m0.depth, 0.03 * prep.focus);
+
+    float3 n_sum = n0;
+    float  d_sum = m0.depth;
+    float  s_sum = m0.share;
+    float3 l_sum = m0.light;
+    float3 a_sum = a0;
+    float  w_all = 1.0;
+
+    for (int k = -reach; k <= reach; ++k)
+    {
+        if (k == 0) continue;
+#if AXIS == 0
+        int2 q = clamp(center + int2(k * 2, 0), int2(0), int2(src_size) - 1);
+#else
+        int2 q = clamp(center + int2(0, k), int2(0), int2(src_size) - 1);
+#endif
+        MacroSample mq = macro_in[uint(q.y) * src_size.x + uint(q.x)];
+        if (mq.object == 0u || mq.depth < 0.0) continue;
+        float dd = abs(mq.depth - m0.depth) / depth_tol;
+        if (dd > 2.0) continue;
+
+        if (!is_dark && mq.object != m0.object) continue;
+        if (is_dark && (ink_macro_is_red(mq.albedo) || ink_macro_luma(mq.albedo) > 0.38)) continue;
+
+        float w_col = smoothstep(0.32, 0.12, length(mq.albedo - a0));
+        if (w_col <= 0.001) continue;
+
+        float3 nq = normalize(mq.normal + 1e-6);
+        float w_ang = is_dark
+            ? lerp(0.55, 1.0, smoothstep(-0.55, 0.35, dot(n0, nq)))
+            : smoothstep(0.25, 0.58, dot(n0, nq));
+        if (w_ang <= 0.001) continue;
+
+        float fk = float(k);
+        float t = fk / radius_q;
+        float tw = abs(fk) * inv_win;
+        float win = max(1.0 - tw * tw, 0.0);
+        float w_spatial = exp(-1.25 * t * t) * win;
+        float w = w_ang * w_col * exp(-2.5 * dd * dd) * w_spatial;
+
+        n_sum += w * nq;
+        d_sum += w * mq.depth;
+        s_sum += w * mq.share;
+        l_sum += w * mq.light;
+        a_sum += w * mq.albedo;
+        w_all += w;
+    }
+
+    float n_len = length(n_sum);
+    macro_out[out_at] = {
+        n_len > 1e-5 ? n_sum / n_len : n0,
+        d_sum / w_all,
+        a_sum / w_all,
+        s_sum / w_all,
+        l_sum / w_all,
+        m0.object
+    };
+}
+#endif
