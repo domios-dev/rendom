@@ -2512,14 +2512,14 @@ fn clear_screen_shows_room_behind_in_fast_and_look() {
 }
 
 #[test]
-fn leaf_shadows_default_exact_and_near_differs_on_far_cutout_cards() {
+fn forest_exact_matches_default_and_light_thins_small_plants_and_far_leaf_shadows() {
     let dir = tempfile::tempdir().unwrap();
     let glb = build_leaf_cutout_glb(128);
     let glb_digest = Digest::of(&glb).to_string();
     std::fs::write(dir.path().join("leaf.glb"), &glb).unwrap();
 
-    // Place a dense cluster of cutout cards 42 m from the camera (past the 30 m near threshold),
-    // casting sun shadows onto a bright matte receiver at y = 46 m.
+    // 1. Dense cluster of cutout cards 41 m from camera (past 30 m near shadow threshold),
+    // casting sun shadows onto the bright ground at y = 46 m.
     let mut ids = Vec::new();
     let mut places = Vec::new();
     let mut turns = Vec::new();
@@ -2534,7 +2534,7 @@ fn leaf_shadows_default_exact_and_near_differs_on_far_cutout_cards() {
     }
     let table = json!({
         "schema": "rendom.table/1",
-        "maker": {"script": "test", "parameters": {}, "digest": Digest::of(b"leaf_shadow_tbl").to_string()},
+        "maker": {"script": "test", "parameters": {}, "digest": Digest::of(b"forest_cards_tbl").to_string()},
         "columns": {
             "id": {"u32": ids},
             "rest_place": {"vec3": places},
@@ -2546,10 +2546,40 @@ fn leaf_shadows_default_exact_and_near_differs_on_far_cutout_cards() {
     let tbl_digest = Digest::of(&table_bytes).to_string();
     std::fs::write(dir.path().join("leaves.json"), &table_bytes).unwrap();
 
+    // 2. Dense carpet of tiny bright-red ground-plant box copies (0.045 m cubes at y = 65 m ->
+    // ~1.3 px at 1080p equivalence, below SMALL_FADE_LO_PX = 1.5): kept in `exact`, culled in `light`.
+    let mut p_ids = Vec::new();
+    let mut p_places = Vec::new();
+    let mut p_turns = Vec::new();
+    let mut p_scales = Vec::new();
+    let mut pid = 1u32;
+    for iy in 0..24u32 {
+        for ix in 0..50u32 {
+            p_ids.push(pid);
+            pid += 1;
+            p_places.push([6.5 + ix as f32 * 0.08, 62.0 + iy as f32 * 0.10, 0.025]);
+            p_turns.push([0.0f32, 0.0, 0.0, 1.0]);
+            p_scales.push(1.0f32);
+        }
+    }
+    let p_table = json!({
+        "schema": "rendom.table/1",
+        "maker": {"script": "test", "parameters": {}, "digest": Digest::of(b"forest_plants_tbl").to_string()},
+        "columns": {
+            "id": {"u32": p_ids},
+            "rest_place": {"vec3": p_places},
+            "rest_turn": {"turn": p_turns},
+            "scale": {"f32": p_scales}
+        }
+    });
+    let p_bytes = serde_json::to_vec(&p_table).unwrap();
+    let p_digest = Digest::of(&p_bytes).to_string();
+    std::fs::write(dir.path().join("plants.json"), &p_bytes).unwrap();
+
     let build_scene = |mode: Option<&str>| {
         let mut sc = json!({
             "schema": "rendom.scene/1",
-            "name": "leaf_shadows_mode_test",
+            "name": "forest_mode_test",
             "frame": [320, 180],
             "seed": 7,
             "models": {
@@ -2558,26 +2588,35 @@ fn leaf_shadows_default_exact_and_near_differs_on_far_cutout_cards() {
                     "size": [2.2, 0.1, 2.2], "at": [0.0, 0.0, 0.0],
                     "look": "leaf_mat",
                     "build": {"kind": "mesh", "file": "leaf.glb", "digest": glb_digest}
+                }],
+                "tuft": [{
+                    "name": "tuft_m", "class": "free", "size_reason": "small plant tuft",
+                    "size": [0.045, 0.045, 0.045], "at": [0.0, 0.0, 0.0],
+                    "look": "red_plant"
                 }]
             },
             "looks": {
                 "leaf_mat": {"kind": "material.mesh"},
+                "red_plant": {"kind": "material.plain", "values": {"colour": [0.95, 0.05, 0.05], "roughness": 0.9}},
                 "ground_mat": {"kind": "material.plain", "values": {"colour": [0.75, 0.75, 0.75], "roughness": 0.9}},
                 "sun": {"kind": "light.key", "values": {"direction": [0.0, -0.55, 0.835], "strength": 3.5, "size": 0.4}},
                 "sky": {"kind": "light.sky", "values": {"low": [0.1, 0.12, 0.15], "high": [0.04, 0.05, 0.08]}}
             },
             "objects": [
-                {"name": "ground", "class": "stage", "size": [120.0, 120.0, 1.0], "at": [0.0, 50.0, -0.5], "look": "ground_mat"},
+                {"name": "ground", "class": "stage", "size": [160.0, 160.0, 1.0], "at": [0.0, 60.0, -0.5], "look": "ground_mat"},
                 {"name": "cards", "class": "free", "size": [20.0, 6.0, 6.0], "at": [0.0, 0.0, 0.0],
                  "look": "ground_mat", "size_reason": "far cutout cards",
-                 "build": {"kind": "copies", "of": ["leaf"], "table": {"file": "leaves.json", "digest": tbl_digest}}}
+                 "build": {"kind": "copies", "of": ["leaf"], "table": {"file": "leaves.json", "digest": tbl_digest}}},
+                {"name": "small_plants", "class": "free", "size": [10.0, 10.0, 1.0], "at": [0.0, 0.0, 0.0],
+                 "look": "red_plant", "casts": false, "size_reason": "small ground plants",
+                 "build": {"kind": "copies", "of": ["tuft"], "table": {"file": "plants.json", "digest": p_digest}}}
             ],
             "shots": [{"name": "s1", "from": 0, "to": 1, "shutter": 0, "camera": [
                 {"at": 0, "pos": [0.0, 0.0, 6.5], "target": [0.0, 46.0, 0.5], "vfov": 28.0}
             ]}]
         });
         if let Some(word) = mode {
-            sc["film"] = json!({"leaf_shadows": word});
+            sc["film"] = json!({"forest": word});
         }
         sc
     };
@@ -2599,30 +2638,42 @@ fn leaf_shadows_default_exact_and_near_differs_on_far_cutout_cards() {
 
     let rgba_default = render("default", None);
     let rgba_exact = render("exact", Some("exact"));
-    let rgba_near = render("near", Some("near"));
+    let rgba_light = render("light", Some("light"));
 
     assert_eq!(
         rgba_default, rgba_exact,
-        "omitted film.leaf_shadows must match explicit \"exact\" pixel for pixel"
+        "omitted film.forest must match explicit \"exact\" pixel for pixel"
     );
 
-    // Beyond 30 m, "near" treats the cutout card as an opaque shadow stand-in, darkening ground
-    // pixels that sit behind transparent cutout corners under "exact".
-    let mut darker_px = 0usize;
-    let mut exact_luma_sum = 0u64;
-    let mut near_luma_sum = 0u64;
-    for px in rgba_exact.chunks_exact(4).zip(rgba_near.chunks_exact(4)) {
-        let le = px.0[0] as u64 + px.0[1] as u64 + px.0[2] as u64;
-        let ln = px.1[0] as u64 + px.1[1] as u64 + px.1[2] as u64;
-        exact_luma_sum += le;
-        near_luma_sum += ln;
-        if le > ln + 15 {
-            darker_px += 1;
+    // 1. Beyond 30 m, "light" treats cutout cards as opaque shadow stand-ins, darkening shadow
+    // pixels on the left/center ground behind transparent cutout corners.
+    let mut darker_shadow_px = 0usize;
+    // 2. Small plants (< 1.5 px at 1080p) stay bright red under "exact" and vanish under "light".
+    let mut red_exact = 0usize;
+    let mut red_light = 0usize;
+    for y in 0..180usize {
+        for x in 0..320usize {
+            let p = (y * 320 + x) * 4;
+            let (re, ge, be) = (rgba_exact[p] as i32, rgba_exact[p + 1] as i32, rgba_exact[p + 2] as i32);
+            let (rl, gl, bl) = (rgba_light[p] as i32, rgba_light[p + 1] as i32, rgba_light[p + 2] as i32);
+            if x < 220 && (re + ge + be) > (rl + gl + bl) + 15 {
+                darker_shadow_px += 1;
+            }
+            if x >= 200 && re - ge > 25 && re - be > 25 {
+                red_exact += 1;
+            }
+            if x >= 200 && rl - gl > 25 && rl - bl > 25 {
+                red_light += 1;
+            }
         }
     }
     assert!(
-        darker_px >= 40 && near_luma_sum < exact_luma_sum,
-        "film.leaf_shadows=\"near\" must darken far (>30 m) cutout shadows relative to exact (darker_px={darker_px}, exact_sum={exact_luma_sum}, near_sum={near_luma_sum})"
+        darker_shadow_px >= 40,
+        "film.forest=\"light\" must darken far (>30 m) cutout shadows relative to exact (darker_shadow_px={darker_shadow_px})"
+    );
+    assert!(
+        red_exact >= 15 && red_light == 0,
+        "film.forest=\"exact\" must keep small plants while \"light\" thins/culls them (red_exact={red_exact}, red_light={red_light})"
     );
     GPU.check().unwrap();
 }

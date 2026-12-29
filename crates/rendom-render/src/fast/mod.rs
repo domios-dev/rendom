@@ -606,14 +606,14 @@ impl<'a> Fast<'a> {
         geometry.set_skip_unlit(!need_refl);
         let surface_bounce = look.fast_surface_bounce();
         let soft_shadows = look.fast_soft_shadows();
-        let cheap_leaf_shadows = matches!(scene.film.leaf_shadows, rendom_scene::LeafShadows::Near);
+        let forest_light = matches!(scene.film.forest, rendom_scene::Forest::Light);
         let shade_template = shade_source(
             &shaders,
             &look,
             has_meshes,
             has_skins,
             has_cuts,
-            cheap_leaf_shadows,
+            forest_light,
             water_reflection,
             clear_screen,
             points.is_some(),
@@ -672,7 +672,7 @@ impl<'a> Fast<'a> {
                     .clone()
                     .define("MESHES", u32::from(has_meshes))
                     .define("CUTS", u32::from(has_cuts))
-                    .define("CUT_SHADOW_CHEAP", u32::from(cheap_leaf_shadows))
+                    .define("CUT_SHADOW_CHEAP", u32::from(forest_light))
                     .define("COPY_BITS", look.fast_copy_bits())
                     .define("FILTER_GRID", 0),
             );
@@ -862,7 +862,7 @@ impl<'a> Fast<'a> {
                     let source = shade_source(
                         &shaders, &self.look, self.geometry.has_meshes(),
                         self.has_skins, self.geometry.has_cuts(),
-                        matches!(self.film.scene.film.leaf_shadows, rendom_scene::LeafShadows::Near),
+                        matches!(self.film.scene.film.forest, rendom_scene::Forest::Light),
                         self.water_reflection, self.clear_screen,
                         self.points.is_some(), self.froxel_air.is_some(), false,
                     ).define("LIGHT_VIEW", 1);
@@ -1470,10 +1470,11 @@ impl<'a> Fast<'a> {
         let copy_mesh_rows_buf = (!copy_mesh_rows_all.is_empty())
             .then(|| upload(&mut passes, "copy mesh rows", &copy_mesh_rows_all));
 
+        let forest_light = matches!(scene.film.forest, rendom_scene::Forest::Light);
         let culled_instances = self
             .instances
             .as_ref()
-            .map(|inst| inst.record_cull(&mut passes, camera, &cam, raster.now));
+            .map(|inst| inst.record_cull(&mut passes, camera, &cam, raster.now, forest_light));
 
         let vis_ms = passes.temp_image(
             "vis msaa",

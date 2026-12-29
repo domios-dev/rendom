@@ -303,7 +303,7 @@ fn parts<'a>(
         light,
         air,
         fog_ground: _,
-        leaf_shadows,
+        forest,
         picture,
         picture_values,
         picture_spared,
@@ -322,8 +322,8 @@ fn parts<'a>(
         .collect::<Result<_, _>>()?;
 
     let mut always = Vec::new();
-    if !leaf_shadows.is_exact() {
-        always.push(json(leaf_shadows));
+    if !forest.is_exact() {
+        always.push(json(forest));
     }
     for (name, look) in looks {
         // A look counts as a whole. A field that takes something from elsewhere in the scene, such as the place of an

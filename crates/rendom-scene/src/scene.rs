@@ -839,18 +839,19 @@ mod numbers {
     }
 }
 
-/// How cut-out leaf shadows are traced in `fast` quality.
+/// How dense forests and cut-out leaves are drawn in `fast` quality.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum LeafShadows {
-    /// Exact alpha-tested shadow and sky-probe rays everywhere (default).
+pub enum Forest {
+    /// Exact cut-out leaf shadows everywhere and no small-plant thinning (default).
     #[default]
     Exact,
-    /// Alpha-tested direct leaf shadows within 30 m; opaque cards beyond 30 m and in sky probes.
-    Near,
+    /// Direct cut-out leaf shadows within 30 m (opaque cards beyond 30 m and in sky probes)
+    /// and angular thinning of small plants below 4 px.
+    Light,
 }
 
-impl LeafShadows {
+impl Forest {
     /// The default mode, omitted when serialising.
     pub fn is_exact(&self) -> bool {
         *self == Self::Exact
@@ -875,9 +876,9 @@ pub struct Film {
     /// Static, walkable mesh that the shared ground-height field follows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fog_ground: Option<rendom_motion::wind::ObjectNames>,
-    /// How cut-out leaf shadows are traced in `fast` (`"exact"` default, `"near"` cheaper beyond 30 m).
-    #[serde(default, skip_serializing_if = "LeafShadows::is_exact")]
-    pub leaf_shadows: LeafShadows,
+    /// How dense forests and cut-out leaves are drawn in `fast` (`"exact"` default, `"light"` faster).
+    #[serde(default, skip_serializing_if = "Forest::is_exact")]
+    pub forest: Forest,
     /// The last pass over the finished picture: a style of the engine by name, `"wash"`, or a Slang
     /// file of the film with `film_picture`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1454,14 +1455,14 @@ impl Scene {
 }
 
 #[cfg(test)]
-mod leaf_shadows_tests {
+mod forest_tests {
     use super::*;
     use serde_json::json;
 
     fn scene_json(film: serde_json::Value) -> String {
         json!({
             "schema": SCHEMA,
-            "name": "leaf_shadow_setting",
+            "name": "forest_setting",
             "frame": [16, 9],
             "seed": 1,
             "film": film,
@@ -1474,17 +1475,17 @@ mod leaf_shadows_tests {
     }
 
     #[test]
-    fn leaf_shadows_defaults_to_exact_and_refuses_unknown_word() {
+    fn forest_defaults_to_exact_and_refuses_unknown_word() {
         let def = Scene::read("default.json", &scene_json(json!({}))).unwrap();
-        assert_eq!(def.film.leaf_shadows, LeafShadows::Exact);
+        assert_eq!(def.film.forest, Forest::Exact);
 
-        let exact = Scene::read("exact.json", &scene_json(json!({"leaf_shadows": "exact"}))).unwrap();
-        assert_eq!(exact.film.leaf_shadows, LeafShadows::Exact);
+        let exact = Scene::read("exact.json", &scene_json(json!({"forest": "exact"}))).unwrap();
+        assert_eq!(exact.film.forest, Forest::Exact);
 
-        let near = Scene::read("near.json", &scene_json(json!({"leaf_shadows": "near"}))).unwrap();
-        assert_eq!(near.film.leaf_shadows, LeafShadows::Near);
+        let light = Scene::read("light.json", &scene_json(json!({"forest": "light"}))).unwrap();
+        assert_eq!(light.film.forest, Forest::Light);
 
-        let err = Scene::read("bad.json", &scene_json(json!({"leaf_shadows": "cheap"}))).unwrap_err();
+        let err = Scene::read("bad.json", &scene_json(json!({"forest": "cheap"}))).unwrap_err();
         assert_eq!(err.code, "scene.invalid_value");
     }
 }

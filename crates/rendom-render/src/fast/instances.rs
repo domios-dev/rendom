@@ -649,9 +649,10 @@ impl FastInstances {
         camera: &Camera,
         cam: &RasterCam,
         now: BufferId,
+        forest_light: bool,
     ) -> CulledInstances {
         let d = &self.data;
-        let params = build_cull_params(camera, cam, d);
+        let params = build_cull_params(camera, cam, d, forest_light);
 
         let parents = passes.buffer(&d.parents);
         let cells = passes.buffer(&d.cells);
@@ -903,7 +904,12 @@ fn extract_frustum_planes(cam: &RasterCam) -> [[f32; 4]; 5] {
     ]
 }
 
-fn build_cull_params(camera: &Camera, cam: &RasterCam, d: &BuiltInstances) -> CullParams {
+fn build_cull_params(
+    camera: &Camera,
+    cam: &RasterCam,
+    d: &BuiltInstances,
+    forest_light: bool,
+) -> CullParams {
     let planes = extract_frustum_planes(cam);
     let _ = camera;
     CullParams {
@@ -915,9 +921,9 @@ fn build_cull_params(camera: &Camera, cam: &RasterCam, d: &BuiltInstances) -> Cu
         up: cam.up,
         proj_x_1080: cam.inv_half_x * 540.0,
         right: cam.right,
-        small_fade_lo: SMALL_FADE_LO_PX,
-        small_fade_hi: SMALL_FADE_HI_PX,
-        large_cull_px: LARGE_CULL_PX,
+        small_fade_lo: if forest_light { SMALL_FADE_LO_PX } else { 0.0 },
+        small_fade_hi: if forest_light { SMALL_FADE_HI_PX } else { 0.0 },
+        large_cull_px: if forest_light { LARGE_CULL_PX } else { 0.0 },
         voxel_lo_px: VOXEL_LO_PX,
         voxel_hi_px: VOXEL_HI_PX,
         cell_count: d.cell_count,
