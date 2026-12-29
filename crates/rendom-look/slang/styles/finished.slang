@@ -452,3 +452,191 @@ public MacroInfo pictureMacro(int2 p, Part part)
     return { n_len > 1e-5 ? n_sum / n_len : n0, s_sum / w_all, l_sum / w_all, a_sum / wa_all };
 #endif
 }
+
+// Broad depth-aware form sample exclusively for ink styles: smooths jagged rock facets into
+// coherent macro planes without snapping back to per-facet normals, and returns smooth envelope depth.
+public struct InkMacroInfo
+{
+    public float3 normal;
+    public float  share;
+    public float3 light;
+    public float3 albedo_srgb;
+    public float  depth;
+};
+
+public InkMacroInfo pictureInkMacro(int2 p, Part part)
+{
+    float3 n0 = normalize(part.normal + 1e-6);
+    float3 a0 = pow(saturate(max(part.albedo, float3(0.0))), 1.0 / 2.2);
+    float a0_val = dot(a0, float3(0.2126, 0.7152, 0.0722));
+    float a0_max = max(a0.r, max(a0.g, a0.b));
+    float a0_min = min(a0.r, min(a0.g, a0.b));
+    bool is_red = ((a0_max - a0_min) / max(a0_max, 1e-3)) > 0.35 && (a0.r - max(a0.g, a0.b)) > 0.08;
+    bool is_dark = a0_val <= 0.35 && !is_red;
+    float depth_tol = max(0.11 * part.depth, 0.03 * picture.focus);
+
+#if FAST_STYLE
+    float2 qf = (float2(p) + 0.5) * 0.25 - 0.5;
+    int2 base = int2(floor(qf));
+    float2 f = saturate(qf - float2(base));
+
+    float3 n_sum = n0 * 1e-4;
+    float  s_sum = part.share * 1e-4;
+    float3 l_sum = part.light * 1e-4;
+    float3 a_sum = a0 * 1e-4;
+    float  d_sum = part.depth * 1e-4;
+    float  w_all = 1e-4;
+
+    [unroll]
+    for (int dy = 0; dy <= 1; ++dy)
+    {
+        [unroll]
+        for (int dx = 0; dx <= 1; ++dx)
+        {
+            int2 qp = clamp(base + int2(dx, dy), int2(0), int2(picture.qtr_size) - 1);
+            MacroSample ms = fast_macro[uint(qp.y) * picture.qtr_size.x + uint(qp.x)];
+            if (ms.object == 0u || ms.depth < 0.0) continue;
+            if (!is_dark && ms.object != part.object) continue;
+            float dd = abs(ms.depth - part.depth) / depth_tol;
+            if (dd > 2.2) continue;
+            float w_col = smoothstep(0.36, 0.14, length(ms.albedo - a0));
+            if (w_col <= 0.001) continue;
+            float3 nq = normalize(ms.normal + 1e-6);
+            float w_ang = is_dark
+                ? smoothstep(-0.30, 0.15, dot(n0, nq))
+                : smoothstep(0.25, 0.58, dot(n0, nq));
+            if (w_ang <= 0.001) continue;
+            float wb = (dx == 0 ? 1.0 - f.x : f.x) * (dy == 0 ? 1.0 - f.y : f.y);
+            float w = wb * w_ang * w_col * exp(-2.2 * dd * dd);
+            n_sum += w * nq;
+            s_sum += w * ms.share;
+            l_sum += w * ms.light;
+            a_sum += w * ms.albedo;
+            d_sum += w * ms.depth;
+            w_all += w;
+        }
+    }
+    float n_len = length(n_sum);
+    float3 n_macro = n_len > 1e-5 ? n_sum / n_len : n0;
+    float  s_macro = s_sum / w_all;
+    float3 l_macro = l_sum / w_all;
+    float3 a_macro_srgb = a_sum / w_all;
+    float  d_macro = d_sum / w_all;
+
+    // On bright architectural/flat surfaces (floors, walls, chairs, balls), keep crisp full-res cast shadow borders.
+    // On dark rock, keep the smooth broad-form macro shadow so small rock facets never scatter camouflage patches.
+    if (!is_dark)
+    {
+        float3 a_macro_lin = max(pow(saturate(a_macro_srgb), 2.2), float3(0.05));
+        float3 a_pix_lin   = max(part.albedo, float3(0.05));
+        float  s_full = part.share;
+        float3 l_full = part.light * (a_macro_lin / a_pix_lin);
+        float  wf_all = 1.0;
+        float  n_cross_var = 0.0;
+        float  n_cross_cnt = 0.0;
+        static const int2 CROSS4[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+        [unroll]
+        for (uint ci = 0; ci < 4; ++ci)
+        {
+            uint qat = pictureIndex(p + CROSS4[ci]);
+            FastHit qh = fast_hits[qat];
+            if (qh.distance < 0.0 || qh.object != part.object) continue;
+            if (abs(qh.distance - part.depth) > depth_tol) continue;
+            float3 qn = fastStyleUnpackOct16(qh.normal_oct);
+            float nd = dot(n0, qn);
+            n_cross_var += saturate(1.0 - nd);
+            n_cross_cnt += 1.0;
+            float w_f = 0.65 * smoothstep(0.65, 0.92, nd);
+            if (w_f <= 0.001) continue;
+            float3 qa_lin = max(fastStyleUnpackHalf4(fast_shown[qat].colour_rough).xyz, float3(0.05));
+            s_full += w_f * finished_share[qat];
+            l_full += w_f * (finished_linear[qat] * (a_macro_lin / qa_lin));
+            wf_all += w_f;
+        }
+        s_full /= wf_all;
+        l_full /= wf_all;
+        float3 n_bump = fastStyleUnpackOct16(fast_shown[pictureIndex(p)].normal_oct);
+        float bump_dev = saturate(1.0 - dot(n0, n_bump));
+        float avg_cross = n_cross_cnt > 0.0 ? (n_cross_var / n_cross_cnt) : 0.0;
+        float relief_dev = max(max(saturate(1.0 - dot(n0, n_macro)), avg_cross * 2.5), bump_dev);
+        float macro_mix = smoothstep(0.0004, 0.0030, relief_dev);
+        s_macro = lerp(s_full, s_macro, macro_mix);
+        l_macro = lerp(l_full, l_macro, macro_mix);
+    }
+    return { n_macro, s_macro, l_macro, a_macro_srgb, d_macro };
+#else
+    static const float2 IMDISC[16] = {
+        float2(0.177, 0.0), float2(-0.226, 0.207), float2(0.035, -0.394), float2(0.284, 0.371), float2(-0.522, -0.093),
+        float2(0.495, -0.315), float2(-0.166, 0.615), float2(-0.316, -0.607), float2(0.688, 0.25), float2(-0.712, 0.294),
+        float2(0.343, -0.734), float2(0.254, 0.809), float2(-0.764, -0.443), float2(0.897, -0.197), float2(-0.547, 0.779),
+        float2(-0.126, -0.976) };
+    float3 n_sum = n0;
+    float  s_sum = part.share;
+    float3 l_sum = part.light;
+    float3 a_sum = a0;
+    float  d_sum = part.depth;
+    float  w_all = 1.0;
+    float depth_scale = clamp(sqrt(picture.focus / max(part.depth, 0.08 * picture.focus)), 0.55, 1.50);
+    float radius = clamp((is_dark ? 0.036 : 0.024) * float(picture.size.y) * depth_scale, 8.0, 72.0);
+    for (uint i = 0; i < 16; ++i)
+    {
+        int2 q = p + int2(round(IMDISC[i] * radius));
+        Part other = picturePart(q, 0);
+        if (other.cover <= 0.0 || other.object == 0u) continue;
+        if (!is_dark && other.object != part.object) continue;
+        if (part.away > 0.5 && other.row != part.row) continue;
+        float dd = abs(other.depth - part.depth) / depth_tol;
+        if (dd > 2.0) continue;
+        float3 aq = pow(saturate(max(other.albedo, float3(0.0))), 1.0 / 2.2);
+        float w_col = smoothstep(0.32, 0.12, length(aq - a0));
+        if (w_col <= 0.001) continue;
+        float3 nq = normalize(other.normal + 1e-6);
+        float w_ang = is_dark
+            ? smoothstep(-0.20, 0.25, dot(n0, nq))
+            : smoothstep(0.25, 0.58, dot(n0, nq));
+        if (w_ang <= 0.001) continue;
+        float r2 = dot(IMDISC[i], IMDISC[i]);
+        float w = other.cover * w_ang * w_col * exp(-1.4 * r2 - 2.0 * dd * dd);
+        n_sum += w * nq;
+        s_sum += w * other.share;
+        l_sum += w * other.light;
+        a_sum += w * aq;
+        d_sum += w * other.depth;
+        w_all += w;
+    }
+    float n_len = length(n_sum);
+    return { n_len > 1e-5 ? n_sum / n_len : n0, s_sum / w_all, l_sum / w_all, a_sum / w_all, d_sum / w_all };
+#endif
+}
+
+#if FAST_STYLE
+// Full-resolution silhouette (and optional 90-deg indoor crease) probe for ink outlines (avoids 2x2 half-res blocks).
+public bool pictureInkSilhouette(int2 p, Part part, float radius_px, bool check_crease)
+{
+    if (part.object == 0u || part.water || part.spared) return false;
+    float px_m = max(picture.pixel * picture.unit * part.depth, 1e-4);
+    float min_jump = max(3.0 * px_m, 0.06 * part.depth);
+    int r = clamp(int(round(radius_px)), 1, 3);
+    float3 n0 = normalize(part.normal + 1e-6);
+    static const int2 DIR8[8] = {
+        int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1),
+        int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1)
+    };
+    [unroll]
+    for (uint i = 0; i < 8; ++i)
+    {
+        int2 q = p + DIR8[i] * r;
+        uint qat = pictureIndex(q);
+        FastHit qh = fast_hits[qat];
+        if (qh.distance < 0.0) return true;
+        if (qh.object != part.object && qh.distance > part.depth + min_jump * 0.5) return true;
+        if (qh.object == part.object && qh.distance > part.depth + min_jump) return true;
+        if (check_crease && i < 4 && qh.object == part.object && abs(qh.distance - part.depth) < min_jump)
+        {
+            float3 qn = fastStyleUnpackOct16(qh.normal_oct);
+            if (dot(n0, qn) < 0.35) return true;
+        }
+    }
+    return false;
+}
+#endif

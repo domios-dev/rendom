@@ -447,10 +447,25 @@ const INK: &[Knob] = &[
         0.0,
         "how much painted colour maps keep their own brush strokes and tone steps",
     ),
+    Knob::number(
+        "wave_radius",
+        "m",
+        [0.0, 100000.0],
+        0.0,
+        "radius in metres of the world-space second-palette paint wave; 0 disables it",
+    ),
     Knob::three("paper", "sRGB", [0.0, 1.0], [0.960, 0.942, 0.895], "bare paper colour (the light of the picture)").fine(),
     Knob::three("wash", "sRGB", [0.0, 1.0], [0.460, 0.455, 0.435], "diluted mid-grey wash colour").fine(),
     Knob::three("ink", "sRGB", [0.0, 1.0], [0.075, 0.072, 0.068], "dark sumi ink colour").fine(),
     Knob::three("accent", "sRGB", [0.0, 1.0], [0.820, 0.210, 0.140], "the one accent colour for warm focal subjects and lamps").fine(),
+    Knob::three("wave_origin", "m", [-100000.0, 100000.0], [0.0, 0.0, 0.0], "world-space point from which the paint wave spreads").fine(),
+    Knob::number("wave_edge", "m", [0.1, 200.0], 6.0, "width in metres of the torn world-fixed brush front and splashes ahead of the wave").fine(),
+    Knob::three("wave_paper", "sRGB", [0.0, 1.0], [0.955, 0.948, 0.900], "bare paper colour behind the paint wave").fine(),
+    Knob::three("wave_wash", "sRGB", [0.0, 1.0], [0.255, 0.435, 0.305], "mid wash colour behind the paint wave (lit planes and far stacks)").fine(),
+    Knob::three("wave_ink", "sRGB", [0.0, 1.0], [0.055, 0.145, 0.095], "deep shadow ink colour behind the paint wave").fine(),
+    Knob::three("wave_bright", "sRGB", [0.0, 1.0], [0.490, 0.625, 0.310], "lighter sky-catching highlight colour behind the paint wave").fine(),
+    Knob::three("wave_rim", "sRGB", [0.0, 1.0], [0.955, 0.975, 0.905], "thin light crest rim running just ahead of the torn paint wave front").fine(),
+    Knob::three("wave_sky", "sRGB", [0.0, 1.0], [0.865, 0.935, 0.875], "horizon air tint behind the paint wave while upper sky stays paper").fine(),
 ];
 
 /// Every style of the engine.
@@ -745,14 +760,22 @@ pub struct Kept {
     fog: BufferId,
 }
 
+/// Ink-specific crumb cleanup + morphological contour AA kernels for `Way::Fast`.
+struct InkPostKernels {
+    clean: Kernel,
+    aa: Kernel,
+    aa_u8: Kernel,
+}
+
 /// Fast half/quarter-res style prepasses + direct-to-RGBA8 kernel for `Way::Fast`.
 struct FastKernels {
     gather_half: Kernel,
-    edges_h: Kernel,
-    edges_v: Kernel,
+    edges_h: Option<Kernel>,
+    edges_v: Option<Kernel>,
     macro_h: Kernel,
     macro_v: Kernel,
-    last_u8: Kernel,
+    last_u8: Option<Kernel>,
+    ink_post: Option<InkPostKernels>,
     uses_colour: bool,
     uses_edges: bool,
     uses_macro: bool,
@@ -951,18 +974,70 @@ impl<'a> Last<'a> {
                 (last_base, n, text)
             }
         };
+        let is_ink = film.scene.film.picture_file().is_none()
+            && matches!(
+                film.scene.film.picture.as_deref(),
+                Some("ink" | "ink_indigo" | "ink_sepia")
+            );
         let uses_colour = style_text.contains("pictureColour");
-        let uses_edges = style_text.contains("pictureEdges");
-        let uses_macro = style_text.contains("pictureMacro");
+        let uses_edges = !is_ink && style_text.contains("pictureEdges");
+        let uses_macro = is_ink || style_text.contains("pictureMacro") || style_text.contains("pictureInkMacro");
+        let prep = source("fast_prep");
+        let macro_def = if is_ink { "INK_MACRO_SEP" } else { "MACRO_SEP" };
+        if is_ink {
+            let last_raw = last_base
+                .define("OUTPUT_INK_RAW", 1)
+                .with_file("names.slang", names.text.clone());
+            let post_base = source("ink_post")
+                .define("FAST_STYLE", 1)
+                .with_file("names.slang", names.text);
+            let batch = [
+                prep.clone().define("GATHER_HALF", 1),
+                prep.clone().define(macro_def, 1).define("AXIS", 0),
+                prep.define(macro_def, 1).define("AXIS", 1),
+                last_raw,
+                post_base.clone().define("INK_CLEAN", 1),
+                post_base.clone().define("INK_AA", 1),
+                post_base.define("INK_AA", 1).define("OUTPUT_U8", 1),
+            ];
+            let mut made = compile(&batch)?.into_iter();
+            let mut take = || made.next().expect("one kernel for each fast ink style source");
+            let gather_half = take();
+            let macro_h = take();
+            let macro_v = take();
+            let last = take();
+            let clean = take();
+            let aa = take();
+            let aa_u8 = take();
+            return Ok(Some(Self {
+                film,
+                gather: None,
+                last,
+                fast: Some(FastKernels {
+                    gather_half,
+                    edges_h: None,
+                    edges_v: None,
+                    macro_h,
+                    macro_v,
+                    last_u8: None,
+                    ink_post: Some(InkPostKernels { clean, aa, aa_u8 }),
+                    uses_colour,
+                    uses_edges,
+                    uses_macro,
+                }),
+                numbers: names.numbers,
+                copies: None,
+                world_strokes,
+            }));
+        }
         let last_f32 = last_base.clone().with_file("names.slang", names.text.clone());
         let last_u8 = last_base.define("OUTPUT_U8", 1).with_file("names.slang", names.text);
-        let prep = source("fast_prep");
         let batch = [
             prep.clone().define("GATHER_HALF", 1),
             prep.clone().define("EDGES_SEP", 1).define("AXIS", 0),
             prep.clone().define("EDGES_SEP", 1).define("AXIS", 1),
-            prep.clone().define("MACRO_SEP", 1).define("AXIS", 0),
-            prep.define("MACRO_SEP", 1).define("AXIS", 1),
+            prep.clone().define(macro_def, 1).define("AXIS", 0),
+            prep.define(macro_def, 1).define("AXIS", 1),
             last_f32,
             last_u8,
         ];
@@ -981,11 +1056,12 @@ impl<'a> Last<'a> {
             last,
             fast: Some(FastKernels {
                 gather_half,
-                edges_h,
-                edges_v,
+                edges_h: Some(edges_h),
+                edges_v: Some(edges_v),
                 macro_h,
                 macro_v,
-                last_u8,
+                last_u8: Some(last_u8),
+                ink_post: None,
                 uses_colour,
                 uses_edges,
                 uses_macro,
@@ -1128,12 +1204,12 @@ impl<'a> Last<'a> {
         let fast_edges = if need_edges {
             let tmp = g.temp_buffer("style edges tmp", BORDER * half_px);
             let out = g.temp_buffer("style fast edges", FAST_EDGES * half_px);
-            Bind::new(g, "picture.edges_h", &fk.edges_h)
+            Bind::new(g, "picture.edges_h", fk.edges_h.as_ref().expect("edges_h compiled"))
                 .constants("prep", &prep)
                 .read("borders_in", half_borders)
                 .write("borders_out", tmp)
                 .threads(half);
-            Bind::new(g, "picture.edges_v", &fk.edges_v)
+            Bind::new(g, "picture.edges_v", fk.edges_v.as_ref().expect("edges_v compiled"))
                 .constants("prep", &prep)
                 .read("borders_in", tmp)
                 .write("edges_out", out)
@@ -1225,7 +1301,44 @@ impl<'a> Last<'a> {
         let rgba8 = g.temp_buffer("styled rgba8", 4 * u64::from(size[0]) * u64::from(size[1]));
         let colour_buf = finished_colour.unwrap_or(linear);
         let prepared_ws = self.world_strokes.as_ref().map(|ws| ws.prepare(g, state, size));
-        let mut pass = Bind::new(g, "picture", &fk.last_u8)
+        if let Some(ip) = &fk.ink_post {
+            let px_count = u64::from(size[0]) * u64::from(size[1]);
+            let ink_raw = g.temp_buffer("style ink raw", 16 * px_count);
+            let ink_clean = g.temp_buffer("style ink clean", 16 * px_count);
+            let mut pass = Bind::new(g, "picture", &self.last)
+                .constants("picture", &constants)
+                .read("finished_colour", colour_buf)
+                .read("finished_linear", linear)
+                .read("finished_share", share)
+                .read("fast_hits", hits)
+                .read("fast_shown", shown)
+                .read("fast_now", now)
+                .read("fast_named", named)
+                .read("fast_edges", fast_edges)
+                .read("fast_macro", fast_macro)
+                .read("fast_air", air)
+                .read("rest", rest)
+                .read("copy_rest", copies)
+                .read("film_values", values)
+                .write("result_ink_raw", ink_raw);
+            if let Some(ws) = prepared_ws {
+                pass = ws.bind(pass);
+            }
+            pass.threads(size);
+            Bind::new(g, "picture.ink_clean", &ip.clean)
+                .constants("picture", &constants)
+                .read("ink_in", ink_raw)
+                .write("ink_out", ink_clean)
+                .threads(size);
+            Bind::new(g, "picture.ink_aa", &ip.aa_u8)
+                .constants("picture", &constants)
+                .read("ink_in", ink_clean)
+                .read("film_values", values)
+                .write("result_rgba8", rgba8)
+                .threads(size);
+            return Ok(rgba8);
+        }
+        let mut pass = Bind::new(g, "picture", fk.last_u8.as_ref().expect("last_u8 compiled"))
             .constants("picture", &constants)
             .read("finished_colour", colour_buf)
             .read("finished_linear", linear)
@@ -1307,6 +1420,48 @@ impl<'a> Last<'a> {
         let styled_linear = g.temp_buffer("styled linear", bytes);
         let colour_buf = finished_colour.unwrap_or(linear);
         let prepared_ws = self.world_strokes.as_ref().map(|ws| ws.prepare(g, state, size));
+        if let Some(ip) = &fk.ink_post {
+            let px_count = u64::from(size[0]) * u64::from(size[1]);
+            let ink_raw = g.temp_buffer("style ink raw", 16 * px_count);
+            let ink_clean = g.temp_buffer("style ink clean", 16 * px_count);
+            let mut pass = Bind::new(g, "picture", &self.last)
+                .constants("picture", &constants)
+                .read("finished_colour", colour_buf)
+                .read("finished_linear", linear)
+                .read("finished_share", share)
+                .read("fast_hits", hits)
+                .read("fast_shown", shown)
+                .read("fast_now", now)
+                .read("fast_named", named)
+                .read("fast_edges", fast_edges)
+                .read("fast_macro", fast_macro)
+                .read("fast_air", air)
+                .read("rest", rest)
+                .read("copy_rest", copies)
+                .read("film_values", values)
+                .write("result_ink_raw", ink_raw);
+            if let Some(ws) = prepared_ws {
+                pass = ws.bind(pass);
+            }
+            pass.threads(size);
+            Bind::new(g, "picture.ink_clean", &ip.clean)
+                .constants("picture", &constants)
+                .read("ink_in", ink_raw)
+                .write("ink_out", ink_clean)
+                .threads(size);
+            Bind::new(g, "picture.ink_aa", &ip.aa)
+                .constants("picture", &constants)
+                .read("ink_in", ink_clean)
+                .read("film_values", values)
+                .write("result", picture)
+                .write("result_linear", styled_linear)
+                .threads(size);
+            return Ok(Finished {
+                linear: styled_linear,
+                picture,
+                share,
+            });
+        }
         let mut pass = Bind::new(g, "picture", &self.last)
             .constants("picture", &constants)
             .read("finished_colour", colour_buf)
