@@ -51,6 +51,9 @@ struct LinkList {
     bind: Vec<Vec3>,
     across: Vec3,
     material: Material,
+    stream_dir_fixed: Option<Vec3>,
+    ribbon_up: Vec3,
+    hem_overhang: f32,
 }
 
 /// A surface sample retains the same four influences as the rendered corner.
@@ -147,6 +150,9 @@ pub(super) struct Rig {
     body: Vec<Body>,
     probes: Vec<Probe>,
     pub preroll: f32,
+    coat_width: Option<f32>,
+    shoulder_width: f32,
+    coat_radius: f32,
 }
 
 fn transform(bone: &BoneMatrix, point: Vec3) -> Vec3 {
@@ -268,10 +274,37 @@ impl Rig {
                 tip,
                 scale(tangent, reach.clamp(segment * 0.35, segment * 2.0)),
             ));
-            let (weight, width, drag, damping, stiffness, bend, cone) = match chain.kind {
-                ClothKind::HeavyWool => (1.05, 0.22, 0.59, 4.2, 32.0, 12.0, 0.70),
-                ClothKind::LightScarf => (0.19, 0.12, 0.8, 5.2, 0.0, 18.0, 0.25),
+            let (weight, width, drag, damping, stiffness, default_bend, default_cone) =
+                match chain.kind {
+                    ClothKind::HeavyWool => (1.05, 0.22, 0.59, 4.2, 32.0, 12.0, 0.70),
+                    ClothKind::LightScarf => (0.19, 0.12, 0.8, 5.2, 0.0, 18.0, 0.25),
+                };
+            let smooth_ribbon = chain.stream.is_some() || chain.max_bend.is_some();
+            let calm_drape = chain.stream == Some(0.0) && chain.max_bend.is_none();
+            let bend = if calm_drape && chain.kind == ClothKind::LightScarf {
+                2.0
+            } else if smooth_ribbon && chain.kind == ClothKind::LightScarf {
+                6.5
+            } else {
+                default_bend
             };
+            let cone = if let Some(deg) = chain.max_bend {
+                deg.to_radians().cos()
+            } else if calm_drape {
+                42.0_f32.to_radians().cos()
+            } else if chain.stream.is_some() {
+                24.0_f32.to_radians().cos()
+            } else {
+                default_cone
+            };
+            let stream_dir_fixed = chain.stream_direction.map(|deg| {
+                let (s, c) = deg.rem_euclid(360.0).to_radians().sin_cos();
+                [c, s, 0.0]
+            });
+            let ribbon_up = unit(
+                sub([0.0, 0.0, 1.0], scale(tangent, tangent[2])),
+                [0.0, 1.0, 0.0],
+            );
             let material = Material {
                 weight: chain.weight.unwrap_or(weight),
                 width: chain.width.unwrap_or(width),
@@ -282,12 +315,19 @@ impl Rig {
                 bend,
                 cone,
                 free_root: chain.kind == ClothKind::LightScarf,
+                stream: chain.stream.unwrap_or(0.0),
+                stream_dir: stream_dir_fixed.unwrap_or([0.0; 3]),
+                lag: chain.lag.unwrap_or(0.0),
+                smooth_ribbon,
             };
             lists.push(LinkList {
                 ids,
                 bind,
                 across,
                 material,
+                stream_dir_fixed,
+                ribbon_up,
+                hem_overhang: 0.0,
             });
         }
         let mut body = Vec::new();
@@ -429,11 +469,113 @@ impl Rig {
                 role: Region::Prop,
             });
         }
+        let pelvis_origin = find("pelvis")
+            .and_then(|j| origin(j).ok())
+            .unwrap_or([0.0; 3]);
+        let mid_x = pelvis_origin[0];
+        let (mut min_z, mut max_z) = (f32::INFINITY, f32::NEG_INFINITY);
+        for p in &skeleton.rest_places {
+            min_z = min_z.min(p[2]);
+            max_z = max_z.max(p[2]);
+        }
+        let mesh_h = if max_z > min_z { max_z - min_z } else { 1.8 };
+        let sh_z = match (
+            find("upper_arm_L").and_then(|j| origin(j).ok()),
+            find("upper_arm_R").and_then(|j| origin(j).ok()),
+        ) {
+            (Some(l), Some(r)) => Some(0.5 * (l[2] + r[2])),
+            _ => find("chest").and_then(|j| origin(j).ok()).map(|p| p[2]),
+        };
+        let is_excluded_shoulder = |name: &str| {
+            let n = name.to_ascii_lowercase();
+            n.contains("forearm")
+                || n.contains("hand")
+                || n.contains("thumb")
+                || n.contains("index")
+                || n.contains("middle")
+                || n.contains("ring")
+                || n.contains("pinky")
+                || n.contains("scarf")
+                || n.contains("lantern")
+                || n.contains("lamp")
+        };
+        let shoulder_width = if let Some(sz) = sh_z {
+            let lo = sz - 0.06 * mesh_h;
+            let hi = sz + 0.04 * mesh_h;
+            let (mut x0, mut x1) = (f32::INFINITY, f32::NEG_INFINITY);
+            for (p, sw) in skeleton.rest_places.iter().zip(&skeleton.weights) {
+                if p[2] < lo || p[2] > hi {
+                    continue;
+                }
+                let excluded: f32 = sw
+                    .joints
+                    .iter()
+                    .zip(sw.weights)
+                    .filter(|&(&j, w)| {
+                        w > 0.0
+                            && skeleton
+                                .joints
+                                .get(j as usize)
+                                .is_some_and(|b| is_excluded_shoulder(&b.name))
+                    })
+                    .map(|(_, w)| w)
+                    .sum();
+                if excluded < 0.1 {
+                    x0 = x0.min(p[0]);
+                    x1 = x1.max(p[0]);
+                }
+            }
+            if x1 > x0 + 0.05 {
+                x1 - x0
+            } else {
+                0.45
+            }
+        } else {
+            let (mut x0, mut x1) = (f32::INFINITY, f32::NEG_INFINITY);
+            for p in &skeleton.rest_places {
+                x0 = x0.min(p[0]);
+                x1 = x1.max(p[0]);
+            }
+            if x1 > x0 + 0.05 { x1 - x0 } else { 0.45 }
+        };
+        let mut coat_radius = body
+            .iter()
+            .filter(|b| b.role == Region::Trunk)
+            .map(|b| b.radius)
+            .fold(0.14_f32, f32::max);
+        for list in &mut lists {
+            if list.material.free_root {
+                continue;
+            }
+            let tip_abs_x = (list.bind.last().expect("two or more points")[0] - mid_x).abs();
+            let mut max_abs_x = tip_abs_x;
+            for (p, sw) in skeleton.rest_places.iter().zip(&skeleton.weights) {
+                if p[2] > pelvis_origin[2] - 0.03 {
+                    continue;
+                }
+                let share: f32 = sw
+                    .joints
+                    .iter()
+                    .zip(sw.weights)
+                    .filter(|&(&j, w)| w > 0.0 && list.ids.contains(&(j as usize)))
+                    .map(|(_, w)| w)
+                    .sum();
+                if share >= 0.25 {
+                    let ax = (p[0] - mid_x).abs();
+                    max_abs_x = max_abs_x.max(ax);
+                    coat_radius = coat_radius.max((p[0] - mid_x).hypot(p[1] - pelvis_origin[1]));
+                }
+            }
+            list.hem_overhang = (max_abs_x - tip_abs_x).clamp(0.0, 0.14);
+        }
         Ok(Self {
             probes: Probe::sample(skeleton, &lists),
             chains: lists,
             body,
             preroll: setup.map_or_else(|| ClothSetup::default().preroll, |s| s.preroll),
+            coat_width: setup.and_then(|s| s.coat_width),
+            shoulder_width,
+            coat_radius: coat_radius.min(0.24),
         })
     }
 
@@ -508,7 +650,13 @@ impl Rig {
         pose: &Pose,
         center: Vec3,
         back: Vec3,
+        stretch: f32,
     ) {
+        let coat_cap = Capsule {
+            a: center,
+            b: add(center, [0.0, 0.0, -0.45 * stretch]),
+            radius: self.coat_radius * stretch,
+        };
         for (((chain, list), normal), authored) in chains
             .iter_mut()
             .zip(&self.chains)
@@ -531,6 +679,116 @@ impl Rig {
                         *point,
                         add(scale(across, shear * 0.08), scale(outside, inward * 0.18)),
                     );
+                }
+                // Allow coat panels to clear swinging thighs/shins cleanly in the
+                // sagittal (+/-back) plane when coat_width caps lateral flare.
+                if self.coat_width.is_some() {
+                    let right = [-back[1], back[0], 0.0];
+                    let is_sagittal = dot(outside, back).abs() > 0.35;
+                    let sag_sign = if dot(outside, back) >= 0.0 { 1.0 } else { -1.0 };
+                    let sag_dir = scale(back, sag_sign);
+                    if is_sagittal {
+                        for i in 1..chain.points.len() {
+                            for &t in &[0.5_f32, 1.0] {
+                                let pt = add(
+                                    scale(chain.points[i - 1], 1.0 - t),
+                                    scale(chain.points[i], t),
+                                );
+                                for (body, &cap) in self.body.iter().zip(&pose.capsules) {
+                                    if body.role != Region::Leg {
+                                        continue;
+                                    }
+                                    let near = cap.nearest(pt);
+                                    let away = sub(pt, near);
+                                    let dist = dot(away, away).sqrt();
+                                    let need = cap.radius + 0.032 * stretch;
+                                    if dist < need {
+                                        let pen = need - dist;
+                                        let push_dir = unit(
+                                            add(
+                                                sub(away, scale(right, dot(away, right) * 0.85)),
+                                                scale(sag_dir, 0.65 * need),
+                                            ),
+                                            sag_dir,
+                                        );
+                                        chain.points[i] =
+                                            add(chain.points[i], scale(push_dir, pen * 0.72));
+                                        normal[i] = push_dir;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if list.material.smooth_ribbon {
+                // Keep streaming scarves strictly outside the head, trunk, arms,
+                // props, and coat envelope on both link endpoints and interior
+                // chords so the ribbon glides around the body in any turn.
+                let extra = chain.half_thickness() + 0.016 * stretch;
+                let push_capsule = |point: Vec3, cap: Capsule, margin: f32| -> Option<(Vec3, Vec3)> {
+                    let nearest = cap.nearest(point);
+                    let away = sub(point, nearest);
+                    let dist = dot(away, away).sqrt();
+                    let need = cap.radius + margin;
+                    if dist < need {
+                        let n = if dist > 1e-5 {
+                            scale(away, 1.0 / dist)
+                        } else {
+                            back
+                        };
+                        Some((scale(n, need - dist), n))
+                    } else {
+                        None
+                    }
+                };
+                let last_idx = chain.points.len();
+                for i in 1..last_idx {
+                    for &t in &[0.35_f32, 0.68, 1.0] {
+                        if i == 1 && t < 0.5 {
+                            continue;
+                        }
+                        let sample_pt = add(
+                            scale(chain.points[i - 1], 1.0 - t),
+                            scale(chain.points[i], t),
+                        );
+                        let mut total_push = [0.0; 3];
+                        let mut hit_n = [0.0; 3];
+                        for (body, &cap) in self.body.iter().zip(&pose.capsules) {
+                            if !matches!(
+                                body.role,
+                                Region::Head | Region::Trunk | Region::Arm | Region::Prop
+                            ) {
+                                continue;
+                            }
+                            if let Some((push, n)) = push_capsule(sample_pt, cap, extra) {
+                                total_push = add(total_push, push);
+                                hit_n = n;
+                            }
+                        }
+                        if let Some((push, n)) = push_capsule(sample_pt, coat_cap, extra * 0.85) {
+                            total_push = add(total_push, push);
+                            hit_n = n;
+                        }
+                        if dot(total_push, total_push) > 1e-12 {
+                            // Keep shoulder/neck wrap horizontal rather than lifting the scarf upward like a sail.
+                            let mag = dot(total_push, total_push).sqrt();
+                            if total_push[2] > 0.0 {
+                                total_push[2] = total_push[2].min(0.06 * mag);
+                            }
+                            let w_prev = if i > 1 { 1.0 - t } else { 0.0 };
+                            let w_cur = t;
+                            let denom = (w_prev * w_prev + w_cur * w_cur).max(0.25);
+                            let step_push = scale(total_push, 0.55 / denom);
+                            if i > 1 && w_prev > 0.0 {
+                                chain.points[i - 1] =
+                                    add(chain.points[i - 1], scale(step_push, w_prev));
+                            }
+                            chain.points[i] = add(chain.points[i], scale(step_push, w_cur));
+                            normal[i] = hit_n;
+                        }
+                    }
                 }
                 continue;
             }
@@ -686,30 +944,62 @@ impl Rig {
                     // The joint bulges beyond the shaft when the limb bends.
                     // Taper that clearance to zero at the middle of the span.
                     let end = (part * 2. - 1.).powi(4);
-                    flank + front_clearance * opening + 0.006 * end * (1. - opening) + lead
+                    let base_reach =
+                        flank + front_clearance * opening + 0.006 * end * (1. - opening) + lead;
+                    if self.coat_width.is_some()
+                        && let (Some(n), Some(b)) = (side, back)
+                    {
+                        let sag = ((dot(n, b).abs() - 0.25) / 0.50).clamp(0.0, 1.0);
+                        let sag_reach = capsule.radius + 0.024 + lead;
+                        base_reach + (sag_reach - base_reach).max(0.0) * sag
+                    } else {
+                        base_reach
+                    }
                 } else {
                     reach
                 };
                 if distance < reach && distance > 1e-7 {
                     let mut normal = scale(away, 1.0 / distance);
-                    let outward = match role {
-                        Region::Head | Region::Trunk if scarf => back,
-                        Region::Leg | Region::Trunk => side,
-                        _ => None,
-                    };
-                    if let Some(outward) = outward {
-                        let along = dot(normal, outward);
-                        if along < 0.4 {
-                            normal = unit(add(normal, scale(outward, 1.0 - along)), outward);
+                    let is_smooth_scarf = scarf
+                        && probe
+                            .links
+                            .iter()
+                            .flatten()
+                            .any(|&(c, _)| self.chains[c].material.smooth_ribbon);
+                    if !is_smooth_scarf {
+                        let outward = match role {
+                            Region::Head | Region::Trunk if scarf => back,
+                            Region::Leg | Region::Trunk => side,
+                            _ => None,
+                        };
+                        if let Some(outward) = outward {
+                            let along = dot(normal, outward);
+                            if along < 0.4 {
+                                normal = unit(add(normal, scale(outward, 1.0 - along)), outward);
+                            }
+                        }
+                        if scarf && matches!(role, Region::Head | Region::Trunk | Region::Arm) {
+                            normal = unit([normal[0], normal[1], normal[2].min(0.0)], normal);
                         }
                     }
-                    if scarf && matches!(role, Region::Head | Region::Trunk | Region::Arm) {
-                        normal = unit([normal[0], normal[1], normal[2].min(0.0)], normal);
+                    // When coat_width is set, let leg pushes open the coat
+                    // forward/back in the sagittal plane instead of flaring
+                    // the flanks wide sideways.
+                    if !scarf
+                        && role == Region::Leg
+                        && self.coat_width.is_some()
+                        && let Some(back) = back
+                    {
+                        let right = [-back[1], back[0], 0.0];
+                        let lat = dot(normal, right);
+                        let trimmed = sub(normal, scale(right, lat * 0.78));
+                        normal = unit(trimmed, normal);
                     }
                     // Give priority to external rigid obstacles, where
                     // the cloth has to slide between two bodies.
                     let strength = match role {
                         Region::Prop => 2.0,
+                        Region::Leg if !scarf && self.coat_width.is_some() => 2.3,
                         Region::Leg => 1.5,
                         _ => 1.0,
                     };
@@ -748,6 +1038,8 @@ impl Rig {
         mesh: &Mesh,
         offset: Vec3,
         ground: f32,
+        time_s: f32,
+        live_wind_dir: Vec3,
         wind: impl Fn(Vec3) -> Vec3,
     ) {
         let mut projected = Sample {
@@ -767,6 +1059,22 @@ impl Rig {
                 mesh.size(),
             )
         };
+        let safe = rendom_mesh::safe_mesh_size(mesh.size());
+        let stretch = (0..3)
+            .map(|i| space.size[i].abs() / safe[i])
+            .fold(0.0, f32::max);
+        for (chain, list) in chains.iter_mut().zip(&self.chains) {
+            if list.material.stream > 0.0 || list.material.lag > 0.0 {
+                let dir = list.stream_dir_fixed.unwrap_or_else(|| {
+                    if dot(live_wind_dir, live_wind_dir) > 1e-6 {
+                        live_wind_dir
+                    } else {
+                        [0.0; 3]
+                    }
+                });
+                chain.set_stream_dir(dir);
+            }
+        }
         let mut corrections: Vec<_> = chains
             .iter()
             .map(|chain| vec![([0.0; 3], 0.0f32); chain.points.len()])
@@ -791,13 +1099,17 @@ impl Rig {
                 );
                 unit([facing[0], facing[1], 0.], [0., -1., 0.])
             });
-        cloth::step(
+        let right = back.map(|b| [-b[1], b[0], 0.0]);
+        let coat_max_half = self
+            .coat_width
+            .map(|ratio| 0.5 * ratio * self.shoulder_width * stretch);
+        cloth::step_with_post(
             chains,
             &pose.authored,
             &pose.across,
             |chains, normals| {
                 if let (Some(center), Some(back)) = (center, back) {
-                    self.panel_limits(chains, normals, pose, center, back);
+                    self.panel_limits(chains, normals, pose, center, back, stretch);
                 }
                 pass += 1;
                 if pass != 1 && pass != 4 {
@@ -832,7 +1144,20 @@ impl Rig {
                     }
                 }
             },
+            |chains| {
+                if let (Some(max_half), Some(center), Some(right)) = (coat_max_half, center, right)
+                {
+                    for (chain, list) in chains.iter_mut().zip(&self.chains) {
+                        if !list.material.free_root {
+                            let limit =
+                                (max_half - (list.hem_overhang + 0.006) * stretch).max(0.03);
+                            chain.clamp_lateral(center, right, limit);
+                        }
+                    }
+                }
+            },
             ground,
+            time_s,
             wind,
         );
     }
@@ -849,6 +1174,7 @@ impl Rig {
                 mesh.size(),
             )
         };
+        let mesh_up = rotate_back(space.turn, [0.0, 0.0, 1.0]);
         for (chain, list) in chains.iter().zip(&self.chains) {
             let mut twist = rendom_core::math::UPRIGHT;
             for (i, (&j, link)) in list.ids.iter().zip(chain.points.windows(2)).enumerate() {
@@ -859,10 +1185,34 @@ impl Rig {
                 } else {
                     transform(bone, list.bind[i + 1])
                 };
+                let orig_up = if list.material.smooth_ribbon {
+                    sub(transform(bone, add(list.bind[i], list.ribbon_up)), start)
+                } else {
+                    [0.0; 3]
+                };
                 let position = to_mesh(link[0]);
                 let current = rotate(twist, sub(end, start));
                 let dir = sub(to_mesh(link[1]), position);
                 twist = turn_after(swing(current, dir), twist);
+                if list.material.smooth_ribbon {
+                    let dir_u = unit(dir, [0.0, 0.0, -1.0]);
+                    let vert = dot(dir_u, mesh_up).abs();
+                    if vert < 0.92 {
+                        let cur_up = rotate(twist, orig_up);
+                        let cur_p = unit(sub(cur_up, scale(dir_u, dot(cur_up, dir_u))), [0.0; 3]);
+                        let want_p =
+                            unit(sub(mesh_up, scale(dir_u, dot(mesh_up, dir_u))), [0.0; 3]);
+                        if dot(cur_p, cur_p) > 0.5 && dot(want_p, want_p) > 0.5 {
+                            let sin_a = dot(cross(cur_p, want_p), dir_u);
+                            let cos_a = dot(cur_p, want_p).clamp(-1.0, 1.0);
+                            let fade = ((0.92 - vert) / 0.25).clamp(0.0, 1.0);
+                            let half = 0.5 * sin_a.atan2(cos_a) * fade;
+                            let (s, c) = half.sin_cos();
+                            let roll = [dir_u[0] * s, dir_u[1] * s, dir_u[2] * s, c];
+                            twist = turn_after(roll, twist);
+                        }
+                    }
+                }
                 let bone = &mut sample.bones[j];
                 for col in 0..3 {
                     let v = rotate(twist, [bone[0][col], bone[1][col], bone[2][col]]);
@@ -1101,7 +1451,13 @@ pub(super) fn history(
         remember(&mut cache, key, history);
         return Ok(Arc::clone(history));
     }
-    let cloth = if film.scene.wind.is_some() { cloth.as_slice() } else { &[] };
+    let self_driven = cloth.iter().any(|c| c.stream.is_some())
+        || cloth_setup.as_ref().is_some_and(|s| s.coat_width.is_some());
+    let cloth = if film.scene.wind.is_some() || self_driven {
+        cloth.as_slice()
+    } else {
+        &[]
+    };
     let links = sheet
         .is_none()
         .then(|| {
@@ -1180,6 +1536,18 @@ pub(super) fn history(
         field
             .as_ref()
             .map_or([0.0; 3], |f| f.velocity(p, tick.seconds() as f32))
+    };
+    let wind_dir_at = |tick: Tick| {
+        field.as_ref().map_or([0.0; 3], |f| {
+            let (mean, _, _, _, _) = f.clock_packet(tick.seconds() as f32);
+            let horiz = [mean[0], mean[1], 0.0];
+            if dot(horiz, horiz) > 1e-8 {
+                unit(horiz, [0.0; 3])
+            } else {
+                let (s, c) = f.settings.direction.rem_euclid(360.0).to_radians().sin_cos();
+                [c, s, 0.0]
+            }
+        })
     };
     if let Some(sheet) = sheet {
         let first = read(start, &mut supports)?;
@@ -1289,6 +1657,7 @@ pub(super) fn history(
             capsules,
             sweep: incoming.clone(),
         };
+        let pre_tick = Tick(start.0 - (step - 1) * STEP);
         rig.advance(
             &mut chains,
             &shifted,
@@ -1296,7 +1665,9 @@ pub(super) fn history(
             mesh,
             scale(entry, t),
             ground,
-            |p| wind_at(Tick(start.0 - (step - 1) * STEP), p),
+            pre_tick.seconds() as f32,
+            wind_dir_at(pre_tick),
+            |p| wind_at(pre_tick, p),
         );
     }
     let span = end.0 - 1 - start.0;
@@ -1388,9 +1759,17 @@ pub(super) fn history(
             }
         }
         if i != 0 || pre == 0 {
-            rig.advance(&mut chains, &pose, &sample, mesh, [0.0; 3], ground, |p| {
-                wind_at(tick, p)
-            });
+            rig.advance(
+                &mut chains,
+                &pose,
+                &sample,
+                mesh,
+                [0.0; 3],
+                ground,
+                tick.seconds() as f32,
+                wind_dir_at(tick),
+                |p| wind_at(tick, p),
+            );
         }
         previous = Some((sample.clock, sample.space.turn, pose));
         rig.skin(&chains, &mut sample, mesh);
@@ -1443,7 +1822,15 @@ pub(crate) fn frame_inputs(
         .filter(|o| has_cloth(o) || matches!(&o.build, Build::Mesh { hang: Some(_), .. }))
         .collect();
     let hanging = |o: &Object| matches!(&o.build, Build::Mesh { hang: Some(_), .. });
-    if (inputs.scene.wind.is_none() && !actors.iter().any(|o| hanging(o))) || actors.is_empty() || frames.is_empty() {
+    let self_driven = |o: &Object| {
+        matches!(&o.build, Build::Mesh { cloth, cloth_setup, .. }
+            if cloth.iter().any(|c| c.stream.is_some())
+                || cloth_setup.as_ref().is_some_and(|s| s.coat_width.is_some()))
+    };
+    if (inputs.scene.wind.is_none() && !actors.iter().any(|o| hanging(o) || self_driven(o)))
+        || actors.is_empty()
+        || frames.is_empty()
+    {
         return Ok(BTreeMap::new());
     }
     let uses_sheet = |actor: &Object| {
@@ -1690,7 +2077,7 @@ mod tests {
 
     fn sibling_rig() -> Mesh {
         let mut nodes = Vec::new();
-        let mut joints = Vec::new();
+        let mut joints: Vec<Joint> = Vec::new();
         for (i, name) in ["anchor", "base", "tip"].into_iter().enumerate() {
             let z = 1.0 - i as f32 * 0.3;
             nodes.push(BoneNode {
@@ -2060,7 +2447,7 @@ mod tests {
                     .map(|(list, points)| Chain::new(points.clone(), list.material, [0.; 3]))
                     .collect();
                 for _ in 0..360 {
-                    rig.advance(&mut chains, &pose, &body, &mesh, [0.; 3], 0., |_| [0.; 3]);
+                    rig.advance(&mut chains, &pose, &body, &mesh, [0.; 3], 0., 0., [0.; 3], |_| [0.; 3]);
                 }
                 for (list, chain) in rig
                     .chains
@@ -2285,5 +2672,507 @@ mod tests {
     fn distance(a: Vec3, b: Vec3) -> f32 {
         let delta = sub(a, b);
         dot(delta, delta).sqrt()
+    }
+
+    /// Build a small watertight closed-surface 3D ribbon scarf (5 links, 14 mm thick)
+    /// plus a trunk body capsule and optional coat chains for synthetic verification.
+    fn synthetic_scarf_and_coat_mesh() -> Mesh {
+        let mut nodes = Vec::new();
+        let mut joints: Vec<Joint> = Vec::new();
+        let mut add_joint = |name: &str, parent: Option<u32>, world_pos: Vec3| {
+            let parent_pos = parent.map_or([0.0; 3], |pi| {
+                // In this helper every parent is stored with its world pos in inverse_bind.
+                let inv = joints[pi as usize].inverse_bind;
+                [-inv[0][3], -inv[1][3], -inv[2][3]]
+            });
+            let idx = nodes.len() as u32;
+            nodes.push(BoneNode {
+                name: name.into(),
+                parent,
+                translation: sub(world_pos, parent_pos),
+                rotation: rendom_core::math::UPRIGHT,
+                scale: [1.0; 3],
+                matrix: None,
+            });
+            let mut inv = IDENTITY_BONE;
+            inv[0][3] = -world_pos[0];
+            inv[1][3] = -world_pos[1];
+            inv[2][3] = -world_pos[2];
+            joints.push(Joint {
+                name: name.into(),
+                node: idx,
+                inverse_bind: inv,
+            });
+            idx
+        };
+
+        let pelvis = add_joint("pelvis", None, [0.0, 0.0, 0.92]);
+        let chest = add_joint("chest", Some(pelvis), [0.0, 0.0, 1.40]);
+        let _neck = add_joint("neck", Some(chest), [0.0, 0.0, 1.50]);
+        let _head = add_joint("head", Some(_neck), [0.0, 0.0, 1.72]);
+        let _arm_l = add_joint("upper_arm_L", Some(chest), [-0.20, 0.0, 1.40]);
+        let _arm_r = add_joint("upper_arm_R", Some(chest), [0.20, 0.0, 1.40]);
+        let _thigh_l = add_joint("thigh_L", Some(pelvis), [-0.08, 0.0, 0.90]);
+        let _shin_l = add_joint("shin_L", Some(_thigh_l), [-0.08, 0.0, 0.48]);
+        let _thigh_r = add_joint("thigh_R", Some(pelvis), [0.08, 0.0, 0.90]);
+        let _shin_r = add_joint("shin_R", Some(_thigh_r), [0.08, 0.0, 0.48]);
+
+        // Scarf A: 5 joints extending along -X behind neck (y = -0.14, z = 1.46)
+        let mut scarf_a = Vec::new();
+        for k in 0..5 {
+            scarf_a.push(add_joint(
+                &format!("scarf_a{k}"),
+                Some(chest),
+                [-0.04 - 0.12 * k as f32, -0.14, 1.46],
+            ));
+        }
+        // Scarf B: 5 joints slightly lower and offset
+        let mut scarf_b = Vec::new();
+        for k in 0..5 {
+            scarf_b.push(add_joint(
+                &format!("scarf_b{k}"),
+                Some(chest),
+                [-0.02 - 0.10 * k as f32, -0.16, 1.40],
+            ));
+        }
+        // Coat flanks (L = +X, R = -X)
+        let fl_up = add_joint("sk_flank_L_up", Some(pelvis), [0.16, 0.0, 0.92]);
+        let fl_hem = add_joint("sk_flank_L_hem", Some(fl_up), [0.16, 0.0, 0.62]);
+        let fr_up = add_joint("sk_flank_R_up", Some(pelvis), [-0.16, 0.0, 0.92]);
+        let fr_hem = add_joint("sk_flank_R_hem", Some(fr_up), [-0.16, 0.0, 0.62]);
+
+        let mut rest_places = Vec::new();
+        let mut rest_normals = Vec::new();
+        let mut weights = Vec::new();
+        let mut triangles = Vec::new();
+
+        // Add trunk & shoulder & leg vertices so auto-capsules & shoulder_width fit cleanly.
+        for &(j, p) in &[
+            (pelvis, [0.13, 0.0, 1.05]),
+            (pelvis, [-0.13, 0.0, 1.05]),
+            (pelvis, [0.0, 0.12, 1.05]),
+            (pelvis, [0.0, -0.12, 1.05]),
+            (chest, [0.24, 0.0, 1.40]),
+            (chest, [-0.24, 0.0, 1.40]),
+            (chest, [0.0, 0.13, 1.43]),
+            (chest, [0.0, -0.13, 1.43]),
+            (_thigh_l, [-0.08, 0.075, 0.70]),
+            (_thigh_l, [-0.155, 0.0, 0.70]),
+            (_thigh_r, [0.08, 0.075, 0.70]),
+            (_thigh_r, [0.155, 0.0, 0.70]),
+        ] {
+            rest_places.push(p);
+            rest_normals.push([0.0, -1.0, 0.0]);
+            weights.push(rendom_mesh::SkinWeight {
+                joints: [j as u16, 0, 0, 0],
+                weights: [1.0, 0.0, 0.0, 0.0],
+            });
+        }
+        // Coat hem vertices at X = ±0.19 (overhang ~0.03 m beyond flank bone at ±0.16)
+        for &(j_up, j_hem, sx) in &[(fl_up, fl_hem, 1.0_f32), (fr_up, fr_hem, -1.0_f32)] {
+            for k in 0..4 {
+                let z = 0.85 - 0.12 * k as f32;
+                let w_hem = (k as f32 / 3.0).clamp(0.0, 1.0);
+                rest_places.push([sx * 0.19, 0.0, z]);
+                rest_normals.push([sx, 0.0, 0.0]);
+                weights.push(rendom_mesh::SkinWeight {
+                    joints: [j_up as u16, j_hem as u16, 0, 0],
+                    weights: [1.0 - w_hem, w_hem, 0.0, 0.0],
+                });
+            }
+        }
+
+        // Build a watertight closed rectangular prism tube for scarf_a (20 cross-section rings, 4 corners each).
+        // Ring corners around perimeter in CCW order when looking along -X:
+        //   0: (y - ty, z + hz) top-back   (normal ~ -Y/+Z)
+        //   1: (y - ty, z - hz) bot-back   (normal ~ -Y/-Z)
+        //   2: (y + ty, z - hz) bot-front  (normal ~ +Y/-Z)
+        //   3: (y + ty, z + hz) top-front  (normal ~ +Y/+Z)
+        let scarf_ring_start = rest_places.len() as u32;
+        let rings = 21usize;
+        let ty = 0.007_f32; // 14 mm thick closed ribbon
+        let hz = 0.065_f32; // 130 mm tall ribbon
+        let ring_offsets = [
+            ([0.0, -ty, hz], [0.0, -0.92, 0.39]),
+            ([0.0, -ty, -hz], [0.0, -0.92, -0.39]),
+            ([0.0, ty, -hz], [0.0, 0.92, -0.39]),
+            ([0.0, ty, hz], [0.0, 0.92, 0.39]),
+        ];
+        for r in 0..rings {
+            let u = r as f32 / (rings - 1) as f32; // 0..1 over 0.60 m
+            let x = -0.04 - 0.60 * u;
+            // Smooth linear weights along scarf_a0..scarf_a4
+            let seg_f = (u * 4.0).clamp(0.0, 4.0);
+            let i0 = (seg_f.floor() as usize).min(4);
+            let i1 = (i0 + 1).min(4);
+            let frac = seg_f - i0 as f32;
+            let sw = if i0 == i1 {
+                rendom_mesh::SkinWeight {
+                    joints: [scarf_a[i0] as u16, 0, 0, 0],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                }
+            } else {
+                rendom_mesh::SkinWeight {
+                    joints: [scarf_a[i0] as u16, scarf_a[i1] as u16, 0, 0],
+                    weights: [1.0 - frac, frac, 0.0, 0.0],
+                }
+            };
+            for &(off, nrm) in &ring_offsets {
+                rest_places.push([x + off[0], -0.14 + off[1], 1.46 + off[2]]);
+                rest_normals.push(nrm);
+                weights.push(sw);
+            }
+        }
+        // Connect rings with outward-winding triangles (positive signed volume!).
+        for r in 0..(rings - 1) {
+            let a = scarf_ring_start + (r * 4) as u32;
+            let b = scarf_ring_start + ((r + 1) * 4) as u32;
+            for c in 0..4u32 {
+                let cn = (c + 1) % 4;
+                triangles.push([a + c, b + c, b + cn]);
+                triangles.push([a + c, b + cn, a + cn]);
+            }
+        }
+        // Close root cap (r=0, outward +X) and tip cap (r=rings-1, outward -X).
+        let r0 = scarf_ring_start;
+        triangles.push([r0, r0 + 1, r0 + 2]);
+        triangles.push([r0, r0 + 2, r0 + 3]);
+        let r1 = scarf_ring_start + ((rings - 1) * 4) as u32;
+        triangles.push([r1, r1 + 2, r1 + 1]);
+        triangles.push([r1, r1 + 3, r1 + 2]);
+
+        let corners = rest_places
+            .iter()
+            .zip(&rest_normals)
+            .map(|(&place, &normal)| rendom_mesh::Corner {
+                place,
+                normal,
+                ..rendom_mesh::Corner::default()
+            })
+            .collect();
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for p in &rest_places {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        Mesh {
+            corners,
+            triangles,
+            parts: Vec::new(),
+            materials: Vec::new(),
+            pictures: Vec::new(),
+            bounds: [lo, hi],
+            moments: Vec::new(),
+            patterns: Vec::new(),
+            skeleton: Some(Skeleton {
+                nodes,
+                joints,
+                rest_places,
+                rest_normals,
+                weights,
+                clips: Vec::new(),
+                skin_mode: Default::default(),
+            }),
+            ignored: Vec::new(),
+            foliage: None,
+        }
+    }
+
+    #[test]
+    fn synthetic_scarf_keeps_length_within_3_percent_and_closed_surface_when_wind_drops() {
+        let mesh = synthetic_scarf_and_coat_mesh();
+        let skel = mesh.skeleton.as_ref().unwrap();
+        let chains_spec: Vec<ClothChain> = serde_json::from_value(json!([
+            {
+                "name": "scarf_a",
+                "bones": ["scarf_a0", "scarf_a1", "scarf_a2", "scarf_a3", "scarf_a4"],
+                "kind": "light_scarf",
+                "stream": 3.8,
+                "stream_direction": 195.0,
+                "lag": 0.0,
+                "max_bend": 22.0
+            },
+            {
+                "name": "scarf_b",
+                "bones": ["scarf_b0", "scarf_b1", "scarf_b2", "scarf_b3", "scarf_b4"],
+                "kind": "light_scarf",
+                "stream": 3.8,
+                "stream_direction": 195.0,
+                "lag": 1.0,
+                "max_bend": 22.0
+            },
+            {
+                "name": "coat_flank_l",
+                "bones": ["sk_flank_L_up", "sk_flank_L_hem"],
+                "kind": "heavy_wool"
+            },
+            {
+                "name": "coat_flank_r",
+                "bones": ["sk_flank_R_up", "sk_flank_R_hem"],
+                "kind": "heavy_wool"
+            }
+        ]))
+        .unwrap();
+        let setup: ClothSetup = serde_json::from_value(json!({ "coat_width": 0.95 })).unwrap();
+        let rig = Rig::new(skel, &chains_spec, Some(&setup)).unwrap();
+
+        let space = WorldBox {
+            middle: mesh.middle(),
+            turn: rendom_core::math::UPRIGHT,
+            size: mesh.size(),
+        };
+        let rest_sample = Sample {
+            bones: skel.rest_bones(),
+            clock: AnimationClock {
+                clip: None,
+                time: 0.0,
+                duration: 0.0,
+            },
+            space,
+        };
+        let pose = rig.pose(&rest_sample, &mesh);
+        let mut chains: Vec<_> = rig
+            .chains
+            .iter()
+            .zip(&pose.authored)
+            .map(|(list, pts)| Chain::new(pts.clone(), list.material, [0.0; 3]))
+            .collect();
+
+        // Measure rest scarf_a mesh centerline arc length and closed signed volume.
+        let ring_start = skel.rest_places.len() - 21 * 4;
+        let centerline_arc = |places: &[Vec3]| -> f32 {
+            let centers: Vec<Vec3> = (0..21)
+                .map(|r| {
+                    let base = ring_start + r * 4;
+                    let sum = add(
+                        add(places[base], places[base + 1]),
+                        add(places[base + 2], places[base + 3]),
+                    );
+                    scale(sum, 0.25)
+                })
+                .collect();
+            centers.windows(2).map(|w| distance(w[0], w[1])).sum()
+        };
+        let signed_volume = |places: &[Vec3]| -> f32 {
+            mesh.triangles
+                .iter()
+                .map(|&[a, b, c]| {
+                    dot(
+                        places[a as usize],
+                        cross(places[b as usize], places[c as usize]),
+                    ) / 6.0
+                })
+                .sum()
+        };
+        let rest_arc = centerline_arc(&skel.rest_places);
+        let rest_vol = signed_volume(&skel.rest_places);
+        assert!(rest_vol > 1e-4, "synthetic scarf must be closed outward: vol={rest_vol}");
+
+        // Simulate 3 seconds: strong gust (6 m/s) -> complete calm (0 m/s) -> cross gust!
+        for step_i in 0..(3 * cloth::HZ) {
+            let t = step_i as f32 * cloth::DT;
+            let wind_vec = if t < 1.0 {
+                [-5.8, -1.5, 0.0]
+            } else if t < 2.0 {
+                [0.0, 0.0, 0.0]
+            } else {
+                [-2.0, -3.5, 0.0]
+            };
+            let wdir = if dot(wind_vec, wind_vec) > 1e-6 {
+                unit(wind_vec, [-1.0, 0.0, 0.0])
+            } else {
+                [-0.966, -0.259, 0.0]
+            };
+            rig.advance(
+                &mut chains,
+                &pose,
+                &rest_sample,
+                &mesh,
+                [0.0; 3],
+                0.0,
+                t,
+                wdir,
+                |_| wind_vec,
+            );
+            if step_i % 24 == 0 {
+                let mut posed = rest_sample.clone();
+                rig.skin(&chains, &mut posed, &mesh);
+                let skinned = skel.skin_lbs(&posed.bones);
+                let arc = centerline_arc(&skinned.places);
+                let err = (arc - rest_arc).abs() / rest_arc;
+                assert!(
+                    err < 0.03,
+                    "step {step_i}: scarf length drifted {:.2}% (arc={arc:.4}, rest={rest_arc:.4})",
+                    err * 100.0
+                );
+                let vol = signed_volume(&skinned.places);
+                assert!(
+                    vol > rest_vol * 0.75,
+                    "step {step_i}: scarf closed volume collapsed ({vol:.6} vs rest {rest_vol:.6})"
+                );
+                // Every ring corner normal must stay outward from the ribbon centerline
+                // and opposite faces must remain separated (closed, uninverted surface).
+                for r in 1..20 {
+                    let base = ring_start + r * 4;
+                    let center = scale(
+                        add(
+                            add(skinned.places[base], skinned.places[base + 1]),
+                            add(skinned.places[base + 2], skinned.places[base + 3]),
+                        ),
+                        0.25,
+                    );
+                    for c in 0..4 {
+                        let out = sub(skinned.places[base + c], center);
+                        assert!(
+                            dot(skinned.normals[base + c], out) > 0.0,
+                            "step {step_i} ring {r} corner {c}: normal inverted inward: n={:?} out={out:?}",
+                            skinned.normals[base + c]
+                        );
+                    }
+                    assert!(
+                        dot(skinned.normals[base], skinned.normals[base + 3]) < -0.4,
+                        "step {step_i} ring {r}: front/back faces collapsed or crossed"
+                    );
+                    // Roll stabilization keeps the ribbon upright (top corner stays above bottom corner).
+                    assert!(
+                        skinned.places[base][2] > skinned.places[base + 1][2] + 0.05,
+                        "step {step_i} ring {r}: ribbon rolled upside-down"
+                    );
+                }
+                // Scarf must remain streaming even during zero wind (tip extends > 70% of rest length).
+                let tip = *chains[0].points.last().unwrap();
+                let root = chains[0].points[0];
+                assert!(
+                    distance(tip, root) > 0.70 * rest_arc,
+                    "step {step_i}: scarf collapsed to knot (chord={:.3}, rest={rest_arc:.3})",
+                    distance(tip, root)
+                );
+                // Coat hem width must stay within coat_width * shoulder_width.
+                let hem_l_x = chains[2].points.last().unwrap()[0];
+                let hem_r_x = chains[3].points.last().unwrap()[0];
+                let hem_w = (hem_l_x - hem_r_x).abs() + 2.0 * rig.chains[2].hem_overhang;
+                assert!(
+                    hem_w <= 0.95 * rig.shoulder_width + 0.015,
+                    "step {step_i}: coat hem {hem_w:.3}m exceeded 0.95 * shoulder {:.3}m",
+                    rig.shoulder_width
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn single_frame_equals_clip_frame_with_stream_and_coat_width() {
+        let mesh = synthetic_scarf_and_coat_mesh();
+        let mut scene = simple_scene();
+        scene.objects[0].at = mesh.middle();
+        scene.objects[0].size = mesh.size();
+        scene.objects[0].build = serde_json::from_value(json!({
+            "kind": "mesh",
+            "file": "rig.glb",
+            "digest": Digest::of(b"rig"),
+            "cloth": [
+                {"name": "scarf_a", "bones": ["scarf_a0","scarf_a1","scarf_a2","scarf_a3","scarf_a4"], "kind": "light_scarf", "stream": 3.5, "stream_direction": 200.0, "lag": 0.0},
+                {"name": "scarf_b", "bones": ["scarf_b0","scarf_b1","scarf_b2","scarf_b3","scarf_b4"], "kind": "light_scarf", "stream": 3.5, "stream_direction": 200.0, "lag": 1.0},
+                {"name": "coat_flank_l", "bones": ["sk_flank_L_up","sk_flank_L_hem"], "kind": "heavy_wool"},
+                {"name": "coat_flank_r", "bones": ["sk_flank_R_up","sk_flank_R_hem"], "kind": "heavy_wool"}
+            ],
+            "cloth_setup": {"coat_width": 0.95}
+        }))
+        .unwrap();
+        let time = FilmTime {
+            rate: FrameRate::new(24, 1).unwrap(),
+            end: Tick(144_000),
+            strikes: Strikes::default(),
+        };
+        let actor = &scene.objects[0];
+        let build = |ask| {
+            let state = state_at(&scene, &time.strikes, ask).unwrap();
+            let film = Film {
+                scene: &scene,
+                time: &time,
+                folder: Path::new("."),
+            };
+            history(
+                &Histories::default(),
+                film,
+                actor,
+                &state,
+                &mesh,
+                None,
+                &BTreeMap::new(),
+                None,
+                |s, b| sample(&mesh, s, b),
+            )
+            .unwrap()
+        };
+        let at = time.rate.frame_to_tick(42);
+        let clip_h = build(Tick(0));
+        let alone_h = build(at);
+        let mut bones_clip = mesh.skeleton.as_ref().unwrap().rest_bones();
+        let mut bones_alone = bones_clip.clone();
+        clip_h.write_at(at, &mut bones_clip);
+        alone_h.write_at(at, &mut bones_alone);
+        assert_eq!(bones_clip, bones_alone);
+    }
+
+    #[test]
+    fn calm_zero_stream_scarf_hangs_long_and_quiet_without_bunching() {
+        let mesh = synthetic_scarf_and_coat_mesh();
+        let skel = mesh.skeleton.as_ref().unwrap();
+        let chains_spec: Vec<ClothChain> = serde_json::from_value(json!([
+            {
+                "name": "scarf_a",
+                "bones": ["scarf_a0", "scarf_a1", "scarf_a2", "scarf_a3", "scarf_a4"],
+                "kind": "light_scarf",
+                "stream": 0.0,
+                "max_bend": 24.0
+            }
+        ]))
+        .unwrap();
+        let rig = Rig::new(skel, &chains_spec, None).unwrap();
+        let space = WorldBox {
+            middle: mesh.middle(),
+            turn: rendom_core::math::UPRIGHT,
+            size: mesh.size(),
+        };
+        let rest_sample = Sample {
+            bones: skel.rest_bones(),
+            clock: AnimationClock {
+                clip: None,
+                time: 0.0,
+                duration: 0.0,
+            },
+            space,
+        };
+        let pose = rig.pose(&rest_sample, &mesh);
+        let mut chains: Vec<_> = rig
+            .chains
+            .iter()
+            .zip(&pose.authored)
+            .map(|(list, pts)| Chain::new(pts.clone(), list.material, [0.0; 3]))
+            .collect();
+        let rest_len: f32 = chains[0].lengths.iter().sum();
+        for step_i in 0..(4 * cloth::HZ) {
+            rig.advance(
+                &mut chains,
+                &pose,
+                &rest_sample,
+                &mesh,
+                [0.0; 3],
+                0.0,
+                step_i as f32 * cloth::DT,
+                [0.0; 3],
+                |_| [0.0; 3],
+            );
+        }
+        let root = chains[0].points[0];
+        let tip = *chains[0].points.last().unwrap();
+        let chord = distance(tip, root);
+        // Must hang downward quietly and unbunched (chord > 80% of full length, tip well below root).
+        assert!(tip[2] < root[2] - 0.65 * rest_len, "tip did not hang down: root={root:?} tip={tip:?}");
+        assert!(chord > 0.80 * rest_len, "calm scarf bunched: chord={chord:.3} rest={rest_len:.3}");
     }
 }
