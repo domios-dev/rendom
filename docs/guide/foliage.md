@@ -4,12 +4,35 @@ One command bakes a plant's hierarchical wind map (`_RENDOM_WIND`, `_RENDOM_WIND
 
 ## Example
 
-```text plant.gltf
-{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1,"material":0}]}],"materials":[{"doubleSided":true,"pbrMetallicRoughness":{"baseColorFactor":[0.22,0.45,0.18,1],"metallicFactor":0,"roughnessFactor":0.8}}],"accessors":[{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[-0.4,0,0],"max":[0.4,1.8,0]},{"bufferView":1,"componentType":5123,"count":6,"type":"SCALAR"}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":48},{"buffer":0,"byteOffset":48,"byteLength":12}],"buffers":[{"byteLength":60,"uri":"data:application/octet-stream;base64,zczMvgAAAAAAAAAAzczMPgAAAAAAAAAAzczMvmZm5j8AAAAAzczMPmZm5j8AAAAAAAABAAIAAQADAAIA"}]}
+```json scene
+{
+  "schema": "rendom.scene/1", "name": "foliage_demo", "frame": [1920, 1080], "seed": 7,
+  "objects": [
+    {"name": "ground", "class": "stage", "size": [400, 400, 0.2], "at": [0, 60, -0.1], "look": "floor", "build": {"kind": "plane"}}
+  ],
+  "looks": {
+    "floor": {"kind": "material.plain", "values": {"colour": [0.24, 0.32, 0.18], "roughness": [0.92]}},
+    "sun": {"kind": "light.key", "values": {"direction": [-0.78, -0.32, 0.52], "colour": [1.0, 0.92, 0.78], "strength": [3.0]}},
+    "sky": {"kind": "light.sky", "values": {"low": [0.74, 0.84, 0.94], "high": [0.22, 0.44, 0.74], "fill": [0.20, 0.24, 0.28]}}
+  },
+  "shots": [{"name": "s1", "from": 0, "to": 2, "shutter": 0, "camera": [{"at": 0, "pos": [-1.5, -24, 5.4], "target": [2.5, 14, 5.2], "vfov": 34}]}]
+}
 ```
 
-```sh
-rendom model foliage plant.gltf --kind tree --wood larch --voxel-grid 16 --out plant_foliage.glb
+```json time
+{"rate": [24, 1], "end": 96000, "strikes": {}}
+```
+
+```sh gpu
+rendom model tree --kind spruce --seed 7 --height 11 --out raw.glb
+rendom model foliage raw.glb --kind tree --wood spruce --voxel-grid 24 --out spruce.glb
+rendom scene mesh add near_tree spruce.glb height=11 at=[-4.2,0,5.5] --by anna
+rendom scene mesh add far_tree spruce.glb height=11 at=[6.5,32,5.5] --by anna
+rendom frame --scene scene.json --at 0f --quality fast_half --out out/foliage.png
+```
+
+```json expect
+{"ok": true, "command": "frame", "data": {"frame": 0, "check": {"verdict": "pass"}}}
 ```
 
 ## Five values
@@ -22,7 +45,7 @@ rendom model foliage plant.gltf --kind tree --wood larch --voxel-grid 16 --out p
 
 ## Picture
 
-Run `rendom guide foliage --picture` to see a larch baked with its wind map and levels of detail.
+Run `rendom guide foliage --picture` to write `foliage.png` (one baked spruce near on the left and its far step receding in warm daylight).
 
 ## Usual mistake
 

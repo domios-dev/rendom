@@ -41,6 +41,12 @@ StructuredBuffer<ShaftColumn> shaft_columns;
 #if FROXEL_AIR
 #include "froxel_read.slang"
 #endif
+#ifndef USE_LIGHT_GRID
+#define USE_LIGHT_GRID 0
+#endif
+#if USE_LIGHT_GRID
+#include "light_grid.slang"
+#endif
 #include "bounce_samples.slang"
 StructuredBuffer<BounceSample> bounce_columns;
 #if COLD_COLUMNS
@@ -1080,6 +1086,9 @@ void main(uint3 id : SV_DispatchThreadID)
 
     // Active small lamps and glowing panes.
     // At some angles a black surface still reflects a lamp with zero base mirror.
+#if USE_LIGHT_GRID
+    LightGridSample lg_direct = sampleLightGridSurface(h.place, k.normal, view);
+#endif
     if (frame.lamps > 0u && (has_albedo || need_rim_light || FILM_LIGHT ||
         any(mirrored(k.mirror, saturate(dot(k.normal, view)), k.roughness) > 1e-5)))
     {
@@ -1093,6 +1102,14 @@ void main(uint3 id : SV_DispatchThreadID)
         {
             for (uint i = 0; i < max_direct; i++)
             {
+                float live_scale = 1.0;
+#if USE_LIGHT_GRID
+                if (lgIsLampBaked(i))
+                {
+                    live_scale = 1.0 - lg_direct.coverage;
+                    if (live_scale <= 1e-4) continue;
+                }
+#endif
                 Lamp l = lamps[i];
                 if (!any(l.power > 1e-5)) continue;
                 float3 to = l.place - from;
@@ -1102,7 +1119,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 float nl = dot(h.normal, way);
                 bool rim_nl = need_rim_light && nl > -0.85;
                 if (nl <= 0.0 && !rim_nl && !FILM_LIGHT) continue;
-                float3 col = l.power / (PI * max(d2, l.radius * l.radius + 1e-4));
+                float3 col = (l.power * live_scale) / (PI * max(d2, l.radius * l.radius + 1e-4));
                 if (any(l.across != 0.0))
                 {
                     float3 pn = normalize(cross(l.across, l.along));
@@ -1161,6 +1178,14 @@ void main(uint3 id : SV_DispatchThreadID)
             }
             for (uint i = 0; i < max_direct; i++)
             {
+                float live_scale = 1.0;
+#if USE_LIGHT_GRID
+                if (lgIsLampBaked(i))
+                {
+                    live_scale = 1.0 - lg_direct.coverage;
+                    if (live_scale <= 1e-4) continue;
+                }
+#endif
                 Lamp l = lamps[i];
                 if (!any(l.power > 1e-5)) continue;
                 float3 to = l.place - from;
@@ -1169,7 +1194,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 float3 way = to / d;
                 float nl = dot(h.normal, way);
                 if (nl <= 0.0 && !(need_rim_light && nl > -0.85)) continue;
-                float3 col = l.power / (PI * max(d2, l.radius * l.radius + 1e-4));
+                float3 col = (l.power * live_scale) / (PI * max(d2, l.radius * l.radius + 1e-4));
                 if (any(l.across != 0.0))
                 {
                     float3 pn = normalize(cross(l.across, l.along));
@@ -1308,6 +1333,12 @@ void main(uint3 id : SV_DispatchThreadID)
                 float sky_open = traceShadow(off_surface(h, 0.0, sky_dir), sky_dir, 30.0);
                 fill = (0.5 * fill + 0.125 * st.sky.fill) * sky_open;
             }
+#if USE_LIGHT_GRID
+            if (lg_direct.coverage > 0.0)
+            {
+                fill = lerp(fill, lg_direct.irradiance, lg_direct.coverage);
+            }
+#endif
             environment = lerp(fill, environment, coverage);
         }
         sum += k.colour * environment;

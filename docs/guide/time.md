@@ -31,7 +31,7 @@ rendom sheet --at 0.5,1.25,1.7 --out out/time.png
 - `ease` (default `"line"`): shapes the stretch **after** its key — `"line"` even, `"hold"` step, `"smooth"` S-curve, `"in"`, `"out"`, `"stop"`, `"spline"`.
 - Shader track: a custom track named `window_light` reads in Slang with `import names; filmValue(VALUE_WINDOW_LIGHT)`.
 
-More: `rendom clock show`, `rendom guide clock`, `rendom guide motions`, `rendom guide list presets`.
+Motion without a rig: animate lights, fog, or look knobs with `tracks`, set scene `wind` for foliage, air, and `cloth`, or keyframe the `camera` (`rendom guide wind`, `rendom guide camera`). More: `rendom clock show`, `rendom guide clock`, `rendom guide motions`, `rendom guide list presets`.
 
 ## Picture
 

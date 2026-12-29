@@ -2,7 +2,7 @@
 
 use crate::cache::{Cache, CacheStats};
 use crate::clay::{self, Clay};
-use crate::fast::{self, Fast, FastLodStats};
+use crate::fast::{self, Fast, FastLodStats, light_grid::ZoneStatus};
 use crate::frame::{Drawn, Full, FullStarted};
 use crate::pack_out::PictureOut;
 use crate::parts::{Film, Parts, World};
@@ -102,6 +102,19 @@ impl<'a> Renderer<'a> {
             Own::Full(own) => own.set_albedo_view(on),
             _ if !on => Ok(()),
             _ => Err(View::Normals.unavailable()),
+        }
+    }
+
+    /// Bakes all authored [`rendom_scene::LightZone`] caches (or one named zone) on the GPU for `Way::Fast`
+    /// and persists them atomically as `.rlight` files beside the scene.
+    pub fn bake_light_zones(
+        &mut self,
+        frame: u32,
+        zone_filter: Option<&str>,
+    ) -> Result<Vec<ZoneStatus>, Error> {
+        match &mut self.0 {
+            Own::Fast(own) => own.bake_light_zones(frame, zone_filter),
+            _ => Ok(Vec::new()),
         }
     }
 

@@ -338,6 +338,7 @@ fn find_on_200_object_scene() {
         at: Some(vec![0.0, 0.0, -0.1]),
         on: None,
         lift: None,
+        sink: None,
         left_of: None,
         right_of: None,
         front_of: None,
@@ -418,6 +419,7 @@ fn find_on_200_object_scene() {
                 at: None,
                 on: Some(Name::new("floor").unwrap()),
                 lift: None,
+                sink: None,
                 left_of: None,
                 right_of: prev,
                 front_of,
@@ -470,6 +472,7 @@ fn find_on_200_object_scene() {
         looks: BTreeMap::new(),
         tracks: BTreeMap::new(),
         links: Vec::new(),
+        light_zones: Vec::new(),
         shots: vec![LayoutShot {
             name: Name::new("s1").unwrap(),
             from: When::tick(Tick(0)),

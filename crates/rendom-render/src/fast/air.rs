@@ -129,10 +129,15 @@ impl FroxelAir {
     pub(crate) fn push_sources(
         shaders: &Shaders,
         look: &Look<'_>,
+        use_light_grid: bool,
         batch: &mut Vec<ShaderSource>,
     ) -> Result<(), Error> {
         let inject = look.fast_shade_sources(shaders.engine("fast/froxel_inject.slang"))?;
-        let light = look.fast_shade_sources(shaders.engine("fast/froxel_light.slang"))?;
+        let light = look.fast_shade_sources(
+            shaders
+                .engine("fast/froxel_light.slang")
+                .define("USE_LIGHT_GRID", u32::from(use_light_grid)),
+        )?;
         let filter = with_library(shaders.engine("fast/froxel_filter.slang"));
         let march = with_library(shaders.engine("fast/froxel_march.slang"));
         let noise0 = shaders.engine("fast/cloud_noise.slang").define("NOISE_PASS", 0);
@@ -316,6 +321,7 @@ impl FroxelAir {
         raster: &RasterData,
         hits: BufferId,
         sparams: &impl bytemuck::NoUninit,
+        light_grid: Option<&super::light_grid::LightGridBinding>,
     ) -> Result<FroxelOutputs, Error> {
         let packed = pack_volumes(scene, strikes, geometry, state, &self.assets)?;
 
@@ -567,6 +573,9 @@ impl FroxelAir {
                 }
                 if self.light.layout().param("flying").is_some() {
                     p = p.read("flying", raster.flying);
+                }
+                if let Some(lg) = light_grid {
+                    p = super::light_grid::bind_light_grid_read(p, &self.light, lg);
                 }
                 p.threads(dims);
             }

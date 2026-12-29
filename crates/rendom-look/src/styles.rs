@@ -638,6 +638,7 @@ fn settings(scene: &Scene, tracks: &BTreeMap<Name, f32>) -> Result<Option<Look>,
         lights: None,
         behind: None,
         picture: Vec::new(),
+        light_mode: None,
         values,
     };
     Error::all(errors).map_or(Ok(Some(look)), Err)

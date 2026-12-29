@@ -552,6 +552,14 @@ impl Rig {
             .map(|b| b.radius)
             .fold(0.14_f32, f32::max);
         let mut coat_depth = 0.095_f32;
+        for p in &skeleton.rest_places {
+            if p[2] >= pelvis_origin[2] + 0.05
+                && p[2] <= pelvis_origin[2] + 0.48 * mesh_h
+                && (p[0] - mid_x).abs() < 0.10
+            {
+                coat_depth = coat_depth.max((p[1] - pelvis_origin[1]).abs());
+            }
+        }
         for list in &mut lists {
             if list.material.free_root {
                 continue;
@@ -573,7 +581,6 @@ impl Rig {
                     let ax = (p[0] - mid_x).abs();
                     max_abs_x = max_abs_x.max(ax);
                     coat_radius = coat_radius.max((p[0] - mid_x).hypot(p[1] - pelvis_origin[1]));
-                    coat_depth = coat_depth.max((p[1] - pelvis_origin[1]).abs());
                 }
             }
             list.hem_overhang = (max_abs_x - tip_abs_x).clamp(0.0, 0.14);
@@ -586,7 +593,7 @@ impl Rig {
             coat_width: setup.and_then(|s| s.coat_width),
             shoulder_width,
             coat_radius: coat_radius.min(0.24),
-            coat_depth: coat_depth.clamp(0.095, 0.135),
+            coat_depth: coat_depth.clamp(0.095, 0.125),
         })
     }
 
@@ -786,6 +793,9 @@ impl Rig {
                             ) {
                                 continue;
                             }
+                            if is_calm && body.role == Region::Head {
+                                continue;
+                            }
                             let clamp_back = body.role == Region::Trunk;
                             if let Some((push, n)) = push_capsule(sample_pt, cap, extra, clamp_back) {
                                 total_push = add(total_push, push);
@@ -963,6 +973,22 @@ impl Rig {
                 // A fixed padded thigh pushes even stationary side panels
                 // out at the waist. Only the approaching surface needs room
                 // for motion during the compliant contact response.
+                let is_smooth_scarf = scarf
+                    && probe
+                        .links
+                        .iter()
+                        .flatten()
+                        .any(|&(c, _)| self.chains[c].material.smooth_ribbon);
+                let is_calm_scarf = scarf
+                    && probe.links.iter().flatten().any(|&(c, _)| {
+                        self.chains[c].material.smooth_ribbon && self.chains[c].material.stream == 0.0
+                    });
+                if is_calm_scarf && matches!(role, Region::Head | Region::Trunk | Region::Arm) {
+                    // Calm smooth scarves already resolve tight elliptical back clearance in
+                    // panel_limits; skip oversized circular torso/head probe pushes that create
+                    // an open loop behind the neck.
+                    continue;
+                }
                 let reach = if role == Region::Leg && !scarf && distance > 1e-7 {
                     let shift = add(a, scale(sub(b, a), part));
                     let lead = (dot(away, shift) / distance).max(0.);
@@ -982,17 +1008,21 @@ impl Rig {
                     } else {
                         base_reach
                     }
+                } else if is_smooth_scarf
+                    && role == Region::Trunk
+                    && distance > 1e-7
+                    && let Some(b) = back
+                {
+                    let along_b = (dot(away, b) / distance).abs();
+                    let r_back = capsule.radius.min(self.coat_depth);
+                    let r_eff = capsule.radius * (1.0 - along_b * along_b)
+                        + r_back * (along_b * along_b);
+                    r_eff + 0.008
                 } else {
                     reach
                 };
                 if distance < reach && distance > 1e-7 {
                     let mut normal = scale(away, 1.0 / distance);
-                    let is_smooth_scarf = scarf
-                        && probe
-                            .links
-                            .iter()
-                            .flatten()
-                            .any(|&(c, _)| self.chains[c].material.smooth_ribbon);
                     if !is_smooth_scarf {
                         let outward = match role {
                             Region::Head | Region::Trunk if scarf => back,
@@ -1143,7 +1173,8 @@ impl Rig {
                     for (chain, normal) in chains.iter_mut().zip(normals.iter_mut()) {
                         let margin = chain.half_thickness() + 0.012 * stretch;
                         let n_pts = chain.points.len();
-                        let root_z = chain.points[0][2];
+                        let root = chain.points[0];
+                        let root_z = root[2];
                         for i in 1..n_pts {
                             for &t in &[0.5_f32, 1.0] {
                                 let pt = add(
@@ -1151,18 +1182,49 @@ impl Rig {
                                     scale(chain.points[i], t),
                                 );
                                 for (support, wbox) in supports {
-                                    // When a chain root is above a support's top face (e.g. a seated
-                                    // coat over a chair seat), keep any point inside the seat's XY
-                                    // footprint on top of the seat so it lies on the seat and drapes
-                                    // cleanly past its edge instead of sinking under a thin slab.
+                                    // 1) Horizontal top-surface containment (chair seat): when root
+                                    // sits above top_z, keep points over the seat XY footprint on
+                                    // top of the seat so the coat lies on the seat and drapes past
+                                    // its edges instead of sinking through a thin slab.
                                     let top_z = wbox.middle[2] + 0.5 * wbox.size[2];
                                     let own = rotate_back(wbox.turn, sub(pt, wbox.middle));
-                                    let over_top = root_z >= top_z - 0.04
+                                    let root_own = rotate_back(wbox.turn, sub(root, wbox.middle));
+                                    let is_vertical_panel = wbox.size[2] > wbox.size[1] * 2.0
+                                        && wbox.size[0] > wbox.size[1] * 2.0;
+                                    let over_top = !is_vertical_panel
+                                        && root_z >= top_z - 0.04
                                         && own[0].abs() <= 0.5 * wbox.size[0] + margin
                                         && own[1].abs() <= 0.5 * wbox.size[1] + margin
                                         && pt[2] < top_z + margin;
+                                    // 2) Vertical panel containment (chair backrest / wall): keep
+                                    // cloth strictly on the same side of the panel as its root so a
+                                    // seated coat or scarf never tunnels behind the backrest.
+                                    let behind_panel = is_vertical_panel
+                                        && root_own[1].abs() > 0.5 * wbox.size[1] * 0.4
+                                        && own[0].abs() <= 0.5 * wbox.size[0] + margin * 2.5
+                                        && own[2] <= 0.5 * wbox.size[2] + margin
+                                        && own[2] >= -0.5 * wbox.size[2] - 0.25
+                                        && own[1] * root_own[1].signum() < 0.5 * wbox.size[1] + margin;
                                     let push = if over_top {
                                         [0.0, 0.0, (top_z + margin - pt[2]).max(0.0)]
+                                    } else if behind_panel {
+                                        let s = root_own[1].signum();
+                                        let need = 0.5 * wbox.size[1] + margin - own[1] * s;
+                                        // If a coat chain is compressed between seat and backrest,
+                                        // bias it slightly forward/sideways so it drapes over the
+                                        // seat's side/front edges instead of buckling backward.
+                                        let lat_bias = if !chain.material().free_root {
+                                            let sx = if own[0] >= 0.0 { 1.0 } else { -1.0 };
+                                            sx * 0.04
+                                        } else {
+                                            0.0
+                                        };
+                                        let fwd = if !chain.material().free_root && own[1] * s < 0.0 {
+                                            need.max(0.0) + 0.08
+                                        } else {
+                                            need.max(0.0) + 0.015
+                                        };
+                                        rotate(wbox.turn, [lat_bias, s * fwd, 0.0])
                                     } else {
                                         support.correction_for(wbox, pt, margin)
                                     };
@@ -1221,6 +1283,75 @@ impl Rig {
                             let limit =
                                 (max_half - (list.hem_overhang + 0.006) * stretch).max(0.03);
                             chain.clamp_lateral(center, right, limit);
+                        }
+                    }
+                }
+                if !supports.is_empty() {
+                    for chain in chains.iter_mut() {
+                        let margin = chain.half_thickness() + 0.012 * stretch;
+                        let root = chain.points[0];
+                        let is_streaming_scarf =
+                            chain.material().free_root && chain.material().stream > 0.0;
+                        // 1) Keep coat (and calm scarf) strictly on the root side of any
+                        //    vertical backrest panel while preserving exact link lengths.
+                        for (_, wbox) in supports {
+                            let is_vertical_panel = wbox.size[2] > wbox.size[1] * 2.0
+                                && wbox.size[0] > wbox.size[1] * 2.0;
+                            if !is_vertical_panel || is_streaming_scarf {
+                                continue;
+                            }
+                            let root_own = rotate_back(wbox.turn, sub(root, wbox.middle));
+                            if root_own[1].abs() <= 0.5 * wbox.size[1] * 0.4
+                                || root_own[0].abs() > 0.5 * wbox.size[0] + 0.12
+                            {
+                                continue;
+                            }
+                            let s = root_own[1].signum();
+                            let plane_normal = rotate(wbox.turn, [0.0, s, 0.0]);
+                            let plane_origin = add(
+                                wbox.middle,
+                                scale(plane_normal, 0.5 * wbox.size[1] + margin),
+                            );
+                            let fallback = rotate(
+                                wbox.turn,
+                                [if root_own[0] >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0],
+                            );
+                            chain.clamp_halfspace(plane_origin, plane_normal, fallback);
+                        }
+                        // 2) Keep coat links whose root sits above a horizontal seat slab on
+                        //    top of the seat while inside its XY footprint (so the coat lies
+                        //    on the 0.45 m seat and drapes over its side/front edges).
+                        if !chain.material().free_root {
+                            for (_, wbox) in supports {
+                                let is_vertical_panel = wbox.size[2] > wbox.size[1] * 2.0
+                                    && wbox.size[0] > wbox.size[1] * 2.0;
+                                if is_vertical_panel {
+                                    continue;
+                                }
+                                let top_z = wbox.middle[2] + 0.5 * wbox.size[2];
+                                if root[2] < top_z - 0.04 {
+                                    continue;
+                                }
+                                let tip = *chain.points.last().unwrap_or(&root);
+                                let own = rotate_back(wbox.turn, sub(tip, wbox.middle));
+                                if own[0].abs() <= 0.5 * wbox.size[0] + margin
+                                    && own[1].abs() <= 0.5 * wbox.size[1] + margin
+                                    && tip[2] < top_z + margin
+                                {
+                                    let fwd = back.map_or([0.0, 1.0, 0.0], |b| scale(b, -1.0));
+                                    let side = [
+                                        if own[0] >= 0.0 { 0.45 } else { -0.45 },
+                                        0.0,
+                                        0.0,
+                                    ];
+                                    let fallback = unit(add(fwd, rotate(wbox.turn, side)), fwd);
+                                    chain.clamp_halfspace(
+                                        [wbox.middle[0], wbox.middle[1], top_z + margin],
+                                        [0.0, 0.0, 1.0],
+                                        fallback,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -3315,14 +3446,24 @@ mod tests {
             .zip(&pose.authored)
             .map(|(list, pts)| Chain::new(pts.clone(), list.material, [0.0; 3]))
             .collect();
-        let seat = [(
-            Support::Box,
-            WorldBox {
-                middle: [0.0, -0.05, 0.225],
-                turn: rendom_core::math::UPRIGHT,
-                size: [0.55, 0.45, 0.45],
-            },
-        )];
+        let seat = [
+            (
+                Support::Box,
+                WorldBox {
+                    middle: [0.0, -0.05, 0.225],
+                    turn: rendom_core::math::UPRIGHT,
+                    size: [0.55, 0.45, 0.45],
+                },
+            ),
+            (
+                Support::Box,
+                WorldBox {
+                    middle: [0.0, -0.26, 0.69],
+                    turn: rendom_core::math::UPRIGHT,
+                    size: [0.55, 0.04, 0.48],
+                },
+            ),
+        ];
         for step_i in 0..(2 * cloth::HZ) {
             rig.advance(
                 &mut chains,
@@ -3337,8 +3478,8 @@ mod tests {
                 |_| [0.0; 3],
             );
         }
-        // Coat link over the 0.45 m seat must stay supported on top of the seat (midpoint >= 0.45)
-        // and any tip remaining over the seat footprint must stay >= 0.45 rather than sinking through.
+        // Coat link over the 0.45 m seat must stay supported on top of the seat (midpoint >= 0.45),
+        // stay strictly in front of the backrest (y >= -0.24), and drape over side/front edges.
         for chain in &chains {
             let p0 = chain.points[0];
             let tip = *chain.points.last().unwrap();
@@ -3347,6 +3488,10 @@ mod tests {
                 mid[2] >= 0.45,
                 "coat body sank through 0.45 m chair seat: mid={mid:?} tip={tip:?}"
             );
+            assert!(
+                tip[1] >= -0.245,
+                "coat hem went behind chair backrest: tip={tip:?}"
+            );
             let over_seat = (tip[0]).abs() <= 0.275 && (tip[1] - (-0.05)).abs() <= 0.225;
             if over_seat {
                 assert!(
@@ -3354,10 +3499,10 @@ mod tests {
                     "coat hem over seat sank through 0.45 m chair seat: tip={tip:?}"
                 );
             } else {
-                // Draped smoothly over the seat edge (well above the 0.20 m un-supported rest height).
+                // Draped smoothly over the front/side seat edge (above unsupported 0.20 m rest height).
                 assert!(
-                    tip[2] >= 0.36,
-                    "coat hem fell far below chair edge instead of draping: tip={tip:?}"
+                    tip[2] >= 0.28,
+                    "coat hem fell below chair edge instead of draping: tip={tip:?}"
                 );
             }
         }

@@ -115,6 +115,73 @@ pub enum Speed {
     Exact,
 }
 
+/// How a lamp participates in baked and realtime light.
+///
+/// When omitted on a lamp look, lamps that move by keys or flicker default to [`LightMode::Live`],
+/// while standing lamps default to [`LightMode::Mixed`] (live direct light and ray shadow, baked bounce).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LightMode {
+    /// Direct light, shadow, and bounced light all computed live per frame (never baked).
+    Live,
+    /// Direct light and shadow computed live per frame; indirect bounce baked into light zones.
+    Mixed,
+    /// Direct light and indirect bounce both baked into light zones.
+    Baked,
+}
+
+fn default_zone_spacing() -> f32 {
+    0.5
+}
+
+fn default_zone_fade() -> f32 {
+    0.75
+}
+
+fn default_zone_bounces() -> u32 {
+    2
+}
+
+fn default_zone_rays() -> u32 {
+    128
+}
+
+/// A named 3D volume (a box or the inside of a named object/group) whose bounced light is baked
+/// into a 3D L1-SH + Chebyshev probe grid and blended smoothly into live surroundings across `fade`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LightZone {
+    /// Unique zone name (e.g. `"hall"`, `"tower"`, `"cave"`).
+    pub name: Name,
+    /// Optional explicit world-space lower corner `[x, y, z]` in metres.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<[f32; 3]>,
+    /// Optional explicit world-space upper corner `[x, y, z]` in metres.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<[f32; 3]>,
+    /// Optional object or group name whose world bounds define the zone box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inside: Option<Name>,
+    /// Probe spacing in metres (finer zones win where zones overlap).
+    #[serde(default = "default_zone_spacing")]
+    pub spacing: f32,
+    /// Soft border transition width in metres where baked and live light meet.
+    #[serde(default = "default_zone_fade")]
+    pub fade: f32,
+    /// Indirect bounce passes baked into the zone probes (default 2).
+    #[serde(default = "default_zone_bounces")]
+    pub bounces: u32,
+    /// Hardware rays per probe per bake pass (default 128).
+    #[serde(default = "default_zone_rays")]
+    pub rays: u32,
+    /// Optional explicit subset of lamp look names baked into this zone (empty = all standing `mixed`/`baked` lamps).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lamps: Vec<Name>,
+    /// Optional relative `.rlight` cache path; defaults to `.rendom/light/<name>.rlight`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+}
+
 /// A whole film without its times: those are in [`rendom_core::FilmTime`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -154,6 +221,9 @@ pub struct Scene {
     /// Contact constraints between two skinned rigs (such as holding hands).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<RigLink>,
+    /// Optional named 3D baked-light zones (`fast` renderer only; empty leaves existing scenes untouched).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub light_zones: Vec<LightZone>,
     /// The shots in the order of the film.
     pub shots: Vec<Shot>,
 }
@@ -637,6 +707,9 @@ pub struct Look {
     /// seen. One alone stands without brackets.
     #[serde(default, with = "pictures", skip_serializing_if = "Vec::is_empty")]
     pub picture: Vec<Picture>,
+    /// For a light: whether it is `live`, `mixed` (default for standing lamps), or `baked`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_mode: Option<LightMode>,
     /// Values that differ from the default of the kind; all values of a look of the film.
     /// One number stands without brackets, `"roughness": 0.8`; brackets are read as well.
     #[serde(default, with = "numbers")]
@@ -658,8 +731,34 @@ impl Look {
             lights: None,
             behind: None,
             picture: Vec::new(),
+            light_mode: None,
             values: BTreeMap::new(),
         }
+    }
+
+    /// Resolves whether a light look is `live`, `mixed`, or `baked` in `scene`.
+    ///
+    /// Lamps that move by keys or flicker automatically default to [`LightMode::Live`];
+    /// standing lamps default to [`LightMode::Mixed`] unless explicitly tagged.
+    pub fn effective_light_mode(&self, name: &Name, scene: &Scene) -> LightMode {
+        if let Some(mode) = self.light_mode {
+            return mode;
+        }
+        let prefix = format!("{}.", name.as_str());
+        let has_track = scene
+            .tracks
+            .keys()
+            .any(|k| k.as_str().starts_with(&prefix));
+        if has_track {
+            return LightMode::Live;
+        }
+        let carried_by_moving = scene.objects.iter().any(|o| {
+            o.look == *name && (!o.keys.is_empty() || matches!(o.build, Build::Pieces { ref operators, .. } if !operators.nodes.is_empty()))
+        });
+        if carried_by_moving {
+            return LightMode::Live;
+        }
+        LightMode::Mixed
     }
 
     /// Its [`BANDS`]: red, green, blue and the light at which each begins, always [`MOST_BANDS`] rows; those that nobody

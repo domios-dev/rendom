@@ -221,6 +221,14 @@ const RENDER_ARGS: &[Arg] = &[
         about: "Max retries per frame before permanent failure.",
     },
     Arg {
+        name: "--live-light",
+        value: "",
+        required: false,
+        unit: "switch",
+        default: "off",
+        about: "Draw with live bounce when baked light zones are stale or missing instead of refusing.",
+    },
+    Arg {
         name: "--dry-run",
         value: "",
         required: false,
@@ -239,6 +247,11 @@ const RENDER_ARGS: &[Arg] = &[
 ];
 
 const RENDER_ERRORS: &[ErrorDoc] = &[
+    ErrorDoc {
+        code: "light.stale",
+        failure: Failure::Refused,
+        when: "One or more authored light zones are stale or missing; bake them first or pass --live-light.",
+    },
     ErrorDoc {
         code: "table.stale",
         failure: Failure::Refused,
@@ -354,7 +367,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::NAMES[0]],
         topic: "rendering",
         summary: "Forms in flat colours.",
-        usage: "rendom render clay [--scene FILE] [--time FILE] [--range A..B] [--samples N] [--out DIR] [--video FILE] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render clay [--scene FILE] [--time FILE] [--range A..B] [--samples N] [--out DIR] [--video FILE] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--live-light] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render clay --scene scene.json --range 0f..2f --out out/clay",
@@ -370,7 +383,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::NAMES[1]],
         topic: "rendering",
         summary: "Clay with bands and shadow.",
-        usage: "rendom render raw [--scene FILE] [--time FILE] [--range A..B] [--samples N] [--out DIR] [--video FILE] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render raw [--scene FILE] [--time FILE] [--range A..B] [--samples N] [--out DIR] [--video FILE] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--live-light] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render raw --scene scene.json --range 0f..2f --out out/raw",
@@ -386,7 +399,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::NAMES[2]],
         topic: "rendering",
         summary: "Render or resume a draft.",
-        usage: "rendom render draft [--scene FILE] [--time FILE] [--range A..B] [--samples N] [--out DIR] [--video FILE] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render draft [--scene FILE] [--time FILE] [--range A..B] [--samples N] [--out DIR] [--video FILE] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--live-light] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render draft --scene scene.json --range 0f..2f --out out/draft",
@@ -402,7 +415,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::NAMES[3]],
         topic: "rendering",
         summary: "Look quality.",
-        usage: "rendom render look [--scene FILE] [--time FILE] [--range A..B] [--samples N] [--out DIR] [--video FILE] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render look [--scene FILE] [--time FILE] [--range A..B] [--samples N] [--out DIR] [--video FILE] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--live-light] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render look --scene scene.json --range 0f..1f --out out/look",
@@ -418,7 +431,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::NAMES[4]],
         topic: "rendering",
         summary: "Final quality.",
-        usage: "rendom render final [--scene FILE] [--time FILE] [--range A..B] [--samples N] [--out DIR] [--video FILE] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render final [--scene FILE] [--time FILE] [--range A..B] [--samples N] [--out DIR] [--video FILE] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--live-light] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render final --scene scene.json --range 0f..2f --out out/final",
@@ -434,7 +447,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::FAST],
         topic: "rendering",
         summary: "Fast Vulkan 4x MSAA raster + 1-ray RT stylized render (full resolution).",
-        usage: "rendom render fast [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--video FILE] [--job DIR] [--mode full|gentle] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render fast [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--video FILE] [--job DIR] [--mode full|gentle] [--order sequential|coarse] [--max-attempts N] [--live-light] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render fast --scene scene.json --range 0f..2f --out out/fast",
@@ -450,7 +463,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::FAST_HALF],
         topic: "rendering",
         summary: "Fast Vulkan 4x MSAA raster + 1-ray RT stylized render (half resolution).",
-        usage: "rendom render fast_half [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--video FILE] [--job DIR] [--mode full|gentle] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render fast_half [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--video FILE] [--job DIR] [--mode full|gentle] [--order sequential|coarse] [--max-attempts N] [--live-light] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render fast_half --scene scene.json --range 0f..2f --out out/fast_half",
@@ -486,6 +499,7 @@ struct Asked {
     order: FrameOrder,
     max_attempts: u32,
     memory: bool,
+    live_light: bool,
     dry_run: bool,
 }
 
@@ -503,6 +517,7 @@ impl Asked {
         let mut samples: Option<String> = None;
         let mut memory: Option<String> = None;
         let mut dry_run = false;
+        let mut live_light = false;
 
         let mut iter = words.iter();
         while let Some(word) = iter.next() {
@@ -510,6 +525,10 @@ impl Asked {
                 "--json" => continue,
                 "--dry-run" => {
                     dry_run = true;
+                    continue;
+                }
+                "--live-light" => {
+                    live_light = true;
                     continue;
                 }
                 _ => {}
@@ -609,6 +628,7 @@ impl Asked {
 
         Ok(Self {
             memory,
+            live_light,
             scene,
             time: time.map(PathBuf::from),
             range,
@@ -963,6 +983,33 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
     let quality = resolve_quality(Some(quality_name), asked.samples)?.for_frame(scene.frame);
     if let Some(err) = Error::all(quality.check(scene)) {
         return Err(err);
+    }
+    if matches!(quality.way, rendom_render::Way::Fast)
+        && !scene.light_zones.is_empty()
+        && !asked.live_light
+        && !asked.dry_run
+    {
+        let folder = asked
+            .scene
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let stale: Vec<String> = rendom_render::check_light_zones(scene, folder)
+            .into_iter()
+            .filter(|z| z.state != rendom_render::ZoneState::Fresh)
+            .map(|z| format!("{} ({:?})", z.name, z.state).to_lowercase())
+            .collect();
+        if !stale.is_empty() {
+            return Err(Error::new(
+                Failure::Refused,
+                "light.stale",
+                format!("baked light zones are not up to date: {}", stale.join(", ")),
+                format!(
+                    "bake first: rendom bake light --scene {}; or draw with live bounce: pass --live-light",
+                    shown(&asked.scene)
+                ),
+            ));
+        }
     }
     has_these_samples(asked, quality_name, &quality)?;
 

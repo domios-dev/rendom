@@ -1,6 +1,9 @@
 // Pass 2 of unified froxel air: evaluates sun/moon/rim with hardware RT shadows +
 // volumetric self-shadowing + multi-scattering, every active lamp & spot with hardware RT
 // shadows (zero light through walls!), sky + shared 3D light grid bounce, and internal embers.
+#if USE_LIGHT_GRID
+#include "light_grid.slang"
+#endif
 #include "air_common.slang"
 #include "fast_shadows.slang"
 #include "sky_probe.slang"

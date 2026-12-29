@@ -90,16 +90,16 @@
     "width": 195
   },
   "fog": {
-    "bytes": 48536,
-    "example_sha256": "ea3b27737a4878ec2a897c23674c2afd7923b307b3645cd3f549c9aee47dcac4",
-    "height": 347,
-    "width": 195
+    "bytes": 58016,
+    "example_sha256": "a1d7d6bcf8c309afc633aa95741de10d2f13ca13f044e8d94c2a73cf545eef2f",
+    "height": 219,
+    "width": 390
   },
   "foliage": {
-    "bytes": 54817,
-    "example_sha256": "a8f13330dbeba73dd2a9d147947b1d7bf74562461d76e829ed11ddd9083dd841",
-    "height": 347,
-    "width": 195
+    "bytes": 50019,
+    "example_sha256": "018e8621d8453df5b5cda20bd1c8046703d9498ad75edfe37a93b916bccea38d",
+    "height": 187,
+    "width": 332
   },
   "from-pictures": {
     "bytes": 24114,
@@ -288,16 +288,16 @@
     "width": 195
   },
   "speed": {
-    "bytes": 54309,
-    "example_sha256": "ce2aeb222536069b3d9abc4093e72f6caa968e1d5dc4b1775f0d2aeb9522e683",
-    "height": 347,
-    "width": 195
+    "bytes": 51646,
+    "example_sha256": "b05d2dfdde97bf1782020c852d1ce2c7bd0008826a112305a5d821a3de921e9f",
+    "height": 159,
+    "width": 282
   },
   "start": {
-    "bytes": 46878,
-    "example_sha256": "e055620f83b0137be04f7112705e9571dbc27f177e7ff0eff1269a9b9451cb79",
-    "height": 295,
-    "width": 166
+    "bytes": 59556,
+    "example_sha256": "3cede4a4ca1ce3992df4adf71ccc5ba228b9eb53631b38c16d113390a8fb9d1a",
+    "height": 187,
+    "width": 332
   },
   "style": {
     "bytes": 52326,
@@ -330,16 +330,16 @@
     "width": 332
   },
   "walk": {
-    "bytes": 51831,
-    "example_sha256": "0550994f9aa6bdd009772c3365aaf8e563f5661a8a087586c7573a9e35ad4217",
-    "height": 275,
-    "width": 390
+    "bytes": 49633,
+    "example_sha256": "09dc2df0b92c088ccfdd099573d0f7c8e18a7b89b0389a57a40f82028daf9ee9",
+    "height": 234,
+    "width": 332
   },
   "wind": {
-    "bytes": 49005,
-    "example_sha256": "2ca31201dade2c0ec93742d18af4dba8403a4d581c7325e2a8341be5ea07ac20",
-    "height": 347,
-    "width": 195
+    "bytes": 47635,
+    "example_sha256": "c798d09e1cbb5a4ac6b574a6607c1ae18992c45a9461c4b6fff3f416ca89929d",
+    "height": 187,
+    "width": 332
   },
   "window": {
     "bytes": 44380,

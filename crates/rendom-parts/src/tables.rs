@@ -710,6 +710,7 @@ impl Plan {
                     lights: None,
                     behind: None,
                     picture: Vec::new(),
+                    light_mode: None,
                     values: BTreeMap::new(),
                 });
             let size = self.unfolded.metres[object.name.as_str()].map(|x| x as f32);
@@ -753,6 +754,7 @@ impl Plan {
             looks,
             tracks: BTreeMap::new(),
             links: Vec::new(),
+            light_zones: Vec::new(),
             shots: vec![Shot {
                 name: default,
                 from: moment(0.0),

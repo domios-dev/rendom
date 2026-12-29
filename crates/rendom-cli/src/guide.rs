@@ -639,6 +639,18 @@ pub fn overview(json_mode: bool) -> Output {
     )
     .ok();
     writeln!(text).ok();
+    writeln!(text, "YOU WANT -> DO THIS").ok();
+    writeln!(text, "  tree or wood      -> rendom model tree / scene plant       (guide grow, plant)").ok();
+    writeln!(text, "  ground, cliff     -> rendom model land                     (guide land)").ok();
+    writeln!(text, "  sea or river      -> plane with material.water             (guide materials)").ok();
+    writeln!(text, "  walking person    -> rigged .glb + tracks / walk           (guide walk, making)").ok();
+    writeln!(text, "  scarf, coat, flag -> rendom scene cloth dress / add        (guide wind)").ok();
+    writeln!(text, "  fog, clouds, dust -> air.volume, air.cloud, ribbon         (guide air, fog)").ok();
+    writeln!(text, "  painted look      -> film.picture gouache|ink, paint model (guide pictures, paint)").ok();
+    writeln!(text, "  from a picture    -> rendom model from-views / clean       (guide from-pictures)").ok();
+    writeln!(text, "  motion (no rig)   -> tracks, wind, cloth, camera keys      (guide time, wind, camera)").ok();
+    writeln!(text, "  clip (MP4)        -> rendom render fast --video out/a.mp4  (guide style, clip)").ok();
+    writeln!(text).ok();
     writeln!(
         text,
         "SECTIONS (run `rendom guide <section>` for reading order, or `rendom guide <topic>`)"
@@ -668,17 +680,22 @@ pub fn overview(json_mode: bool) -> Output {
     writeln!(text, "STEPS OF WORK").ok();
     writeln!(
         text,
-        "  1. Check GPU and disk (`rendom doctor`), start a film (`rendom scene new --name castle --by anna`)."
+        "  1. Check card and disk (`rendom doctor`, touches the card); start (`rendom scene new --name shot --by anna`)."
     )
     .ok();
     writeln!(
         text,
-        "  2. Edit by commands (`rendom guide changing`), frame stills (`rendom frame --at 0f`), or watch live (`rendom play`)."
+        "  2. Make solid 3D models (`model land`, `model tree`, `model make` — never build solid things from boxes)."
     )
     .ok();
     writeln!(
         text,
-        "  3. Render and export (`rendom render draft`, `rendom render final`, `rendom film check`, `rendom export clip`)."
+        "  3. Edit by commands (`rendom guide changing`), frame stills (`rendom frame --at 0f`), or watch live (`rendom play`)."
+    )
+    .ok();
+    writeln!(
+        text,
+        "  4. Render and export (`rendom render fast --video`, `rendom render final`, `rendom film check`, `rendom export clip`)."
     )
     .ok();
     writeln!(text).ok();
@@ -2081,7 +2098,9 @@ fn detail_stone(asked: &str) -> Result<(String, Value, Vec<String>), Error> {
 }
 
 fn list_shapes() -> (String, Value, Vec<String>) {
-    let mut text = String::from("SHAPES — in \"build\": {\"kind\": \"field\", \"shape\": \"rock\"} (bake solid ones with `rendom bake form`); run `rendom guide list shapes <name>` for values\n\n");
+    let mut text = String::from(
+        "For trees use `rendom model tree` (`guide grow`), for ground `rendom model land` (`guide land`), for people `guide making` / `guide walk`; shapes are for buildings and small things.\nSHAPES — in \"build\": {\"kind\": \"field\", \"shape\": \"rock\", \"set\": {...}} (bake solid ones with `rendom bake form`); run `rendom guide list shapes <name>` for values\n\n",
+    );
     let mut items = Vec::new();
     for shape in rendom_kit::shapes() {
         writeln!(text, "  {:<12} {}", shape.name, shape.about).ok();

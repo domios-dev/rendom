@@ -64,6 +64,9 @@ pub struct LayoutScene {
     /// Contact constraints between two skinned rigs (such as holding hands).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<rendom_scene::RigLink>,
+    /// Optional named 3D baked-light zones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub light_zones: Vec<rendom_scene::LightZone>,
     /// Shots in the order of the film.
     pub shots: Vec<LayoutShot>,
 }
@@ -187,6 +190,9 @@ pub struct LayoutObject {
     /// Metres above the top face of `on`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lift: Option<f64>,
+    /// Metres to sink the foot into the surface of `on` (so wide bases sit flush on a slope).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sink: Option<f64>,
     /// Placed immediately to the left (-X) of this object or group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_of: Option<Name>,
