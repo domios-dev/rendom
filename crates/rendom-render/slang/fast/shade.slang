@@ -1261,40 +1261,33 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         float transmit = float((s.is_lamp >> DIM_AT) & 0xffu) / 255.0;
         float fres = mirrored(k.mirror, saturate(dot(k.normal, view)), k.roughness).x;
-        // Subtle glossy reflection on the front of the glass pane.
-        if (fres > 0.01)
-        {
-            float3 rway = reflect(ray.way, k.normal);
-            if (dot(h.normal, rway) > 0.0)
-            {
-                float3 rfrom = off_surface(h, 0.0, rway);
-                RayDesc rdesc = { rfrom, 0.0, rway, FARTHEST };
-                WaterReflectionHit rhit = reflect_scene_filtered(rdesc, MIRROR_MASK, h.row, -1.0);
-                float3 rsky = sky_light(st.sky, rway) + moon_glow(st.moon, rway) + moon_disc(st.moon, rway);
-                float rfoot = frame.pixel * (h.distance + rhit.distance);
-                float3 rcol = rhit.object == 0u ? rsky : reflected_surface(st, rhit, rfrom + rhit.distance * rway, rway, rfoot);
-                sum += fres * min(rcol, float3(st.sampling.dots));
-            }
-        }
-        // Straight-through transmission past the glass slab into the room / fog behind.
+        // Subtle Fresnel environment sheen on the clear glass surface (direct sun/spot/lamp specular is already in `sum`).
+        float3 rway = reflect(ray.way, k.normal);
+        float3 rsky = sky_light(st.sky, rway) + moon_glow(st.moon, rway) + st.sky.fill;
+        sum += fres * min(rsky, float3(st.sampling.dots));
+        // Straight-through transmission past the glass slab into the room / fog behind (hardware FORCE_OPAQUE ray query).
         if (transmit > 1e-4)
         {
-            float3 bstart = h.place + ray.way * (h.row == NO_PIECE ? 0.002 : 0.0005);
+            float exit_dist = 0.002;
+            if (h.row != NO_PIECE)
+            {
+                float3 sz = restOf(h.row).full_size;
+                float thick = min(sz.x, min(sz.y, sz.z));
+                exit_dist = thick / max(abs(dot(ray.way, h.normal)), 0.15) + max(0.004, 2e-5 * h.distance);
+            }
+            float3 bstart = h.place + ray.way * exit_dist;
             RayDesc bdesc = { bstart, 0.0, ray.way, FARTHEST };
-            WaterReflectionHit bhit = reflect_scene_filtered(bdesc, MIRROR_MASK, h.row, -1.0);
+            WaterReflectionHit bhit = reflect_scene(bdesc, MIRROR_MASK);
             float3 behind_col;
             float behind_dist;
-            uint behind_obj;
             if (bhit.object == 0u)
             {
                 behind_col = sky_light(st.sky, ray.way) + moon_glow(st.moon, ray.way) + moon_disc(st.moon, ray.way);
                 behind_dist = -1.0;
-                behind_obj = 0u;
             }
             else
             {
                 behind_dist = bhit.distance;
-                behind_obj = bhit.object;
                 float3 bplace = bstart + ray.way * bhit.distance;
                 float bfoot = frame.pixel * (h.distance + bhit.distance);
                 float3 bcolour, bglow;
@@ -1315,7 +1308,7 @@ void main(uint3 id : SV_DispatchThreadID)
                     sky_fill = (0.5 * sky_fill + 0.125 * st.sky.fill) * sopen;
                 }
                 blight += sky_fill;
-                // Shadowed key & rim lights.
+                // Shadowed key light.
                 if (st.key.strength > 0.0)
                 {
                     float3 kway = way_of(st.key);
@@ -1324,16 +1317,6 @@ void main(uint3 id : SV_DispatchThreadID)
                     {
                         float klit = traceShadow(borig, kway, FARTHEST);
                         blight += far_light(st.key, bplace) * (klit * knl);
-                    }
-                }
-                if (st.rim.strength > 0.0 && !(st.rim.screen_width > 0.0 && st.rim.screen_marked >= 0.5))
-                {
-                    float3 rway = way_of(st.rim);
-                    float rnl = dot(bn, rway);
-                    if (rnl > 0.0 && pool_of(st.rim, bplace) > 0.0)
-                    {
-                        float rlit = traceShadow(borig, rway, FARTHEST);
-                        blight += far_light(st.rim, bplace) * (rlit * rnl);
                     }
                 }
                 // Shadowed spot lights (up to 4).
@@ -1352,12 +1335,12 @@ void main(uint3 id : SV_DispatchThreadID)
                     float slit = traceShadow(borig, sway, max(sd - sp.size, 1e-3));
                     blight += scol * (slit * snl);
                 }
-                // Screen & room lamps lighting the figure/room behind the clear glass.
+                // Screen & room lamps lighting the figure/room behind the clear glass (compact 1-rep-per-cluster).
                 if (frame.lamps > 0u)
                 {
-                    if (frame.lamps <= 32u || frame.clusters == 0u)
+                    if (frame.lamps <= 8u || frame.clusters == 0u)
                     {
-                        uint cnt = min(frame.lamps, 32u);
+                        uint cnt = min(frame.lamps, 8u);
                         for (uint li = 0u; li < cnt; li++)
                         {
                             Lamp l = lamps[li];
@@ -1376,56 +1359,52 @@ void main(uint3 id : SV_DispatchThreadID)
                                 if (emit <= 0.0) continue;
                                 lcol *= emit;
                             }
-                            float llit = cnt <= 4u ? lampShadow(borig, lto, lway, ld, l) : 1.0;
-                            blight += lcol * (llit * lnl);
+                            blight += lcol * lnl;
                         }
                     }
                     else
                     {
-                        uint c_count = min(frame.clusters, 64u);
+                        uint c_count = min(frame.clusters, 16u);
                         for (uint c = 0u; c < c_count; c++)
                         {
                             Cluster cl = clusters[c];
                             if (cl.bright <= 1e-5 || cl.count == 0u) continue;
                             float3 to_c = cl.middle - borig;
-                            float dc = sqrt(max(dot(to_c, to_c), 1e-6));
-                            if (dot(bn, to_c / dc) + cl.reach / max(dc, 1e-4) <= 0.0) continue;
-                            uint step = max(1u, (cl.count + 3u) / 4u);
-                            uint sampled = (cl.count + step - 1u) / step;
-                            float weight = float(cl.count) / float(sampled);
-                            for (uint j = 0u; j < cl.count; j += step)
+                            float d2 = dot(to_c, to_c);
+                            float dc = sqrt(max(d2, 1e-6));
+                            float3 lway = to_c / dc;
+                            float lnl = dot(bn, lway);
+                            if (lnl <= 0.0) continue;
+                            Lamp l = lamps[cl.first + (cl.count >> 1u)];
+                            float3 lcol = (l.power * float(cl.count)) / (PI * max(d2, cl.reach * cl.reach + 0.04));
+                            if (any(l.across != 0.0))
                             {
-                                Lamp l = lamps[cl.first + j];
-                                if (!any(l.power > 1e-5)) continue;
-                                float3 lto = l.place - borig;
-                                float ld2 = dot(lto, lto);
-                                float ld = sqrt(max(ld2, 1e-6));
-                                float3 lway = lto / ld;
-                                float lnl = dot(bn, lway);
-                                if (lnl <= 0.0) continue;
-                                float3 lcol = (l.power * weight) / (PI * max(ld2, l.radius * l.radius + 1e-4));
-                                if (any(l.across != 0.0))
-                                {
-                                    float3 pn = normalize(cross(l.across, l.along));
-                                    float emit = l.thick < 0.0 ? max(dot(pn, -lway), 0.0) : abs(dot(pn, lway));
-                                    if (emit <= 0.0) continue;
-                                    lcol *= emit;
-                                }
-                                blight += lcol * lnl;
+                                float3 pn = normalize(cross(l.across, l.along));
+                                float emit = l.thick < 0.0 ? max(dot(pn, -lway), 0.0) : abs(dot(pn, lway));
+                                if (emit <= 0.0) continue;
+                                lcol *= emit;
                             }
+                            blight += lcol * lnl;
                         }
                     }
                 }
                 behind_col = bcolour * blight + bglow * bdetail;
             }
-            Ray behind_ray = { bstart, FARTHEST, ray.way, ray.travelled + h.distance };
+            // Analytical fog behind the clear window (fast closed form, no duplicate 96-brief halo loop).
+            if (sparams.foggy != 0u
 #if FROXEL_AIR
-            if (sparams.foggy != 0u && froxel_params.global_fog == 0u)
-                applyFog(st, behind_ray, behind_dist, behind_obj, pixel, behind_col);
+                && froxel_params.global_fog == 0u
+#endif
+            )
+            {
+                float span = behind_dist >= 0.0 ? min(behind_dist, st.fog.far) : st.fog.far;
+                float depth = fog_even(st.fog, bstart.z, ray.way.z, span);
+                float body = saturate(1.0 - st.fog.haze * span / max(depth, 1e-8));
+                float3 air = fog_shows(st, bstart + 0.5 * span * ray.way, ray.way, body);
+                behind_col = lerp(air, behind_col, exp(-depth));
+            }
+#if FROXEL_AIR
             applyFroxelAirBehind(st, ray, h.distance, behind_dist, pixel, behind_col);
-#else
-            if (sparams.foggy != 0u)
-                applyFog(st, behind_ray, behind_dist, behind_obj, pixel, behind_col);
 #endif
             sum += behind_col * (transmit * (1.0 - fres));
         }
