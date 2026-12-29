@@ -3426,6 +3426,9 @@ fn every_sh_example_runs_in_powershell_and_sh() {
                 } else if !starts_fresh_scene(&lines) {
                     seed_start_scene(dir);
                 }
+                if let Some(times) = blocks[..i].iter().find(|b| b.tag == "json time") {
+                    std::fs::write(dir.join("time.json"), &times.body).unwrap();
+                }
                 for aux in &blocks[..i] {
                     if let Some(filename) = aux.tag.strip_prefix("text ") {
                         std::fs::write(dir.join(filename.trim()), &aux.body).unwrap();

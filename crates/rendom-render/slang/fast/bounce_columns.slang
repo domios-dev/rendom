@@ -235,7 +235,7 @@ void main(uint3 id : SV_DispatchThreadID)
         BounceGuide guide = center.guide;
         float3 normal = unpack_normal(guide.normal);
         float3 point = hits[slot].place - frame.eye;
-        int2 axis = sparams.edge_mode == 0u ? int2(1, 0) : int2(0, 1);
+        int2 axis = (sparams.edge_mode & 1u) == 0u ? int2(1, 0) : int2(0, 1);
         float3 sky = center.sky;
         float weights = 1.0;
         for (int i = -4; i <= 4; i++)

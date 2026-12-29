@@ -20,7 +20,7 @@ rendom sheet --knob slate.soaked --values 0,0.5,1 --at 0f --out out/soaked.png
 - `sheet --knob THING.KNOB --at T`: draws low, default, high side by side (default quality `draft`); accepts `--values V1,V2,V3`.
 - `sheet --every S` / `--strikes` / `--shot N` / `--at T1,T2`: contact grids with time and strike badges (`--max` caps tiles).
 - `variant new NAME --set KEY VAL`: tries edits without changing `scene.json` (accepts `slate.soaked` or dotted paths), then `variant sheet` / `keep` / `rm`.
-- `compare A B --at T`: places two revisions, variants, qualities (`--fit` rescales), or PNGs side by side with a difference panel.
+- `compare A B --at T` / `--range A..B --follow NAME`: compares stills with diff, or scenes, videos, and PNG folders into MP4 and sheets.
 - `scene apply FILE --dry-run --sheet --at T`: previews a batch change before/after in one sheet without writing a revision.
 
 Use `--strikes` or `--every` sheets to inspect motion as a contact strip. More: `rendom help sheet`, `rendom help variant`, `rendom help compare`, `rendom guide list presets`.

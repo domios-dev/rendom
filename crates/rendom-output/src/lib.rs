@@ -25,8 +25,8 @@ pub use png_io::{
 };
 pub use video::{
     HardwareEncoder, RawPixelFormat, VideoCodec, VideoColorTags, VideoConfig, VideoEncodeSummary,
-    VideoEncoder, VideoPipe, VideoPipeConfig, VideoPipeSummary, VideoProbe, detect_nvenc_encoder,
-    encode_png_sequence_to_video, frame_file_size, probe_video,
+    VideoEncoder, VideoFrameReader, VideoPipe, VideoPipeConfig, VideoPipeSummary, VideoProbe,
+    detect_nvenc_encoder, encode_png_sequence_to_video, frame_file_size, probe_video,
 };
 pub use writer::{
     DiskWriteBackend, FrameWriteJob, FrameWriteReceipt, FrameWriter, FrameWriterConfig,

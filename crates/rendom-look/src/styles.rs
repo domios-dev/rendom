@@ -769,13 +769,23 @@ struct InkPostKernels {
 
 /// Fast half/quarter-res style prepasses + direct-to-RGBA8 kernel for `Way::Fast`.
 struct FastKernels {
-    gather_half: Kernel,
+    gather_half: Option<Kernel>,
     edges_h: Option<Kernel>,
     edges_v: Option<Kernel>,
-    macro_h: Kernel,
-    macro_v: Kernel,
+    macro_h: Option<Kernel>,
+    macro_v: Option<Kernel>,
     last_u8: Option<Kernel>,
     ink_post: Option<InkPostKernels>,
+    uses_colour: bool,
+    uses_edges: bool,
+    uses_macro: bool,
+}
+
+struct FastPlan {
+    batch: Vec<ShaderSource>,
+    numbers: Numbers,
+    world_strokes: Option<WorldStrokeAsset>,
+    is_ink: bool,
     uses_colour: bool,
     uses_edges: bool,
     uses_macro: bool,
@@ -907,15 +917,15 @@ impl<'a> Last<'a> {
         }))
     }
 
-    /// Compiles the fast half/quarter-res prepasses + direct-read full-res style kernels for `Way::Fast`.
-    pub fn new_fast(film: Film<'a>, compile: Compile) -> Result<Option<Self>, Error> {
+    fn fast_plan(film: Film<'a>) -> Result<Option<FastPlan>, Error> {
         if let Some(error) = Error::all(check(film.scene)) {
             return Err(error);
         }
         let Some(look) = settings(film.scene, &BTreeMap::new())? else {
             return Ok(None);
         };
-        let source = |file: &str| {
+        let copy_bits = film.scene.copy_bits();
+        let source = |file: &str, needs_copies: bool| {
             let mut source = ShaderSource::file(format!("{SLANG_FOLDER}/styles/{file}.slang"))
                 .include_dir(rendom_core::SLANG_FOLDER)
                 .include_dir(SLANG_FOLDER)
@@ -923,18 +933,18 @@ impl<'a> Last<'a> {
             for (name, text) in rendom_shading::slang_files() {
                 source = source.with_file(name, text);
             }
-            match film.scene.copy_bits() {
-                0 => source,
-                bits => source.define("COPY_BITS", bits),
+            if needs_copies && copy_bits != 0 {
+                source = source.define("COPY_BITS", copy_bits);
             }
+            source
         };
         let world_strokes = match film.scene.film.picture_strokes.as_deref() {
             Some(file) => Some(WorldStrokeAsset::load(film.folder, file)?),
             None => None,
         };
         let last_base = match &world_strokes {
-            Some(ws) => ws.define_on(source("last").define("FAST_STYLE", 1)),
-            None => source("last").define("FAST_STYLE", 1),
+            Some(ws) => ws.define_on(source("last", true).define("FAST_STYLE", 1)),
+            None => source("last", true).define("FAST_STYLE", 1),
         };
         let names = |file: &Path| (film.names)(film.scene, Some(&look), file, film.folder);
         let (last_base, names, style_text) = match film.scene.film.picture_file() {
@@ -982,30 +992,71 @@ impl<'a> Last<'a> {
         let uses_colour = style_text.contains("pictureColour");
         let uses_edges = !is_ink && style_text.contains("pictureEdges");
         let uses_macro = is_ink || style_text.contains("pictureMacro") || style_text.contains("pictureInkMacro");
-        let prep = source("fast_prep");
-        let macro_def = if is_ink { "INK_MACRO_SEP" } else { "MACRO_SEP" };
+        let prep_copies = source("fast_prep", true);
+        let prep_plain = source("fast_prep", false);
+        let mut batch = Vec::with_capacity(7);
         if is_ink {
+            // Heaviest shaders first so parallel workers compile ink + INK_MACRO_SEP + ink_post in one wave;
+            // other styles never compile INK_MACRO_SEP or ink_post.
             let last_raw = last_base
                 .define("OUTPUT_INK_RAW", 1)
                 .with_file("names.slang", names.text.clone());
-            let post_base = source("ink_post")
+            let post_base = source("ink_post", false)
                 .define("FAST_STYLE", 1)
                 .with_file("names.slang", names.text);
-            let batch = [
-                prep.clone().define("GATHER_HALF", 1),
-                prep.clone().define(macro_def, 1).define("AXIS", 0),
-                prep.define(macro_def, 1).define("AXIS", 1),
-                last_raw,
-                post_base.clone().define("INK_CLEAN", 1),
-                post_base.clone().define("INK_AA", 1),
-                post_base.define("INK_AA", 1).define("OUTPUT_U8", 1),
-            ];
-            let mut made = compile(&batch)?.into_iter();
-            let mut take = || made.next().expect("one kernel for each fast ink style source");
-            let gather_half = take();
-            let macro_h = take();
-            let macro_v = take();
+            batch.push(last_raw);
+            batch.push(prep_copies.define("GATHER_HALF", 1));
+            batch.push(prep_plain.clone().define("INK_MACRO_SEP", 1).define("AXIS", 0));
+            batch.push(prep_plain.define("INK_MACRO_SEP", 1).define("AXIS", 1));
+            batch.push(post_base.clone().define("INK_CLEAN", 1));
+            batch.push(post_base.clone().define("INK_AA", 1));
+            batch.push(post_base.define("INK_AA", 1).define("OUTPUT_U8", 1));
+        } else {
+            let last_f32 = last_base.clone().with_file("names.slang", names.text.clone());
+            let last_u8 = last_base.define("OUTPUT_U8", 1).with_file("names.slang", names.text);
+            // Heaviest shaders first so parallel workers never leave a style shader as the tail straggler.
+            batch.push(last_f32);
+            batch.push(last_u8);
+            if uses_edges || uses_macro {
+                batch.push(prep_copies.define("GATHER_HALF", 1));
+            }
+            if uses_edges {
+                batch.push(prep_plain.clone().define("EDGES_SEP", 1).define("AXIS", 0));
+                batch.push(prep_plain.clone().define("EDGES_SEP", 1).define("AXIS", 1));
+            }
+            if uses_macro {
+                batch.push(prep_plain.clone().define("MACRO_SEP", 1).define("AXIS", 0));
+                batch.push(prep_plain.define("MACRO_SEP", 1).define("AXIS", 1));
+            }
+        }
+        Ok(Some(FastPlan {
+            batch,
+            numbers: names.numbers,
+            world_strokes,
+            is_ink,
+            uses_colour,
+            uses_edges,
+            uses_macro,
+        }))
+    }
+
+    /// Shader sources needed by [`Last::new_fast`], so callers can pre-compile them in one parallel wave.
+    pub fn fast_required_sources(film: Film<'a>) -> Result<Vec<ShaderSource>, Error> {
+        Ok(Self::fast_plan(film)?.map_or_else(Vec::new, |plan| plan.batch))
+    }
+
+    /// Compiles the fast half/quarter-res prepasses + direct-read full-res style kernels for `Way::Fast`.
+    pub fn new_fast(film: Film<'a>, compile: Compile) -> Result<Option<Self>, Error> {
+        let Some(plan) = Self::fast_plan(film)? else {
+            return Ok(None);
+        };
+        let mut made = compile(&plan.batch)?.into_iter();
+        let mut take = || made.next().expect("one kernel for each fast style source");
+        if plan.is_ink {
             let last = take();
+            let gather_half = Some(take());
+            let macro_h = Some(take());
+            let macro_v = Some(take());
             let clean = take();
             let aa = take();
             let aa_u8 = take();
@@ -1021,54 +1072,47 @@ impl<'a> Last<'a> {
                     macro_v,
                     last_u8: None,
                     ink_post: Some(InkPostKernels { clean, aa, aa_u8 }),
-                    uses_colour,
-                    uses_edges,
-                    uses_macro,
+                    uses_colour: plan.uses_colour,
+                    uses_edges: plan.uses_edges,
+                    uses_macro: plan.uses_macro,
                 }),
-                numbers: names.numbers,
+                numbers: plan.numbers,
                 copies: None,
-                world_strokes,
+                world_strokes: plan.world_strokes,
             }));
         }
-        let last_f32 = last_base.clone().with_file("names.slang", names.text.clone());
-        let last_u8 = last_base.define("OUTPUT_U8", 1).with_file("names.slang", names.text);
-        let batch = [
-            prep.clone().define("GATHER_HALF", 1),
-            prep.clone().define("EDGES_SEP", 1).define("AXIS", 0),
-            prep.clone().define("EDGES_SEP", 1).define("AXIS", 1),
-            prep.clone().define(macro_def, 1).define("AXIS", 0),
-            prep.define(macro_def, 1).define("AXIS", 1),
-            last_f32,
-            last_u8,
-        ];
-        let mut made = compile(&batch)?.into_iter();
-        let mut take = || made.next().expect("one kernel for each fast style source");
-        let gather_half = take();
-        let edges_h = take();
-        let edges_v = take();
-        let macro_h = take();
-        let macro_v = take();
         let last = take();
-        let last_u8 = take();
+        let last_u8 = Some(take());
+        let gather_half = (plan.uses_edges || plan.uses_macro).then(&mut take);
+        let (edges_h, edges_v) = if plan.uses_edges {
+            (Some(take()), Some(take()))
+        } else {
+            (None, None)
+        };
+        let (macro_h, macro_v) = if plan.uses_macro {
+            (Some(take()), Some(take()))
+        } else {
+            (None, None)
+        };
         Ok(Some(Self {
             film,
             gather: None,
             last,
             fast: Some(FastKernels {
                 gather_half,
-                edges_h: Some(edges_h),
-                edges_v: Some(edges_v),
+                edges_h,
+                edges_v,
                 macro_h,
                 macro_v,
-                last_u8: Some(last_u8),
+                last_u8,
                 ink_post: None,
-                uses_colour,
-                uses_edges,
-                uses_macro,
+                uses_colour: plan.uses_colour,
+                uses_edges: plan.uses_edges,
+                uses_macro: plan.uses_macro,
             }),
-            numbers: names.numbers,
+            numbers: plan.numbers,
             copies: None,
-            world_strokes,
+            world_strokes: plan.world_strokes,
         }))
     }
 
@@ -1188,7 +1232,11 @@ impl<'a> Last<'a> {
         }
         let half_borders = g.temp_buffer("style half borders", BORDER * half_px);
         let half_macro = g.temp_buffer("style half macro", MACRO_SAMPLE * half_px);
-        Bind::new(g, "picture.gather_half", &fk.gather_half)
+        Bind::new(
+            g,
+            "picture.gather_half",
+            fk.gather_half.as_ref().expect("gather_half compiled when edges/macro used"),
+        )
             .constants("prep", &prep)
             .read("hits", hits)
             .read("rest", rest)
@@ -1224,12 +1272,12 @@ impl<'a> Last<'a> {
         let fast_macro = if need_macro {
             let tmp = g.temp_buffer("style macro tmp", MACRO_SAMPLE * qtr_px);
             let out = g.temp_buffer("style fast macro", MACRO_SAMPLE * qtr_px);
-            Bind::new(g, "picture.macro_h", &fk.macro_h)
+            Bind::new(g, "picture.macro_h", fk.macro_h.as_ref().expect("macro_h compiled"))
                 .constants("prep", &prep)
                 .read("macro_in", half_macro)
                 .write("macro_out", tmp)
                 .threads(qtr);
-            Bind::new(g, "picture.macro_v", &fk.macro_v)
+            Bind::new(g, "picture.macro_v", fk.macro_v.as_ref().expect("macro_v compiled"))
                 .constants("prep", &prep)
                 .read("macro_in", tmp)
                 .write("macro_out", out)

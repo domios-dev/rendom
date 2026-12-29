@@ -26,66 +26,96 @@ float localSelfSkip(Hit hit, float3 way, bool is_lod)
 }
 #endif
 
-// Broad sky/bounce probe: hardware-opaque when CUT_SHADOW_CHEAP is enabled,
-// exact alpha-tested cutouts by default.
-float skyBlocker(RaytracingAccelerationStructure accel, RayDesc ray, uint receiver, float local, bool closest)
+// Broad sky/bounce probe: hardware-opaque when film.forest = light (or near-30m
+// alpha-tested shadows when `near_cut` is true), exact alpha-tested cutouts by default.
+float skyBlocker(RaytracingAccelerationStructure accel, RayDesc ray, uint receiver, float local, bool closest, bool near_cut = false)
 {
-    uint flags = closest ? RAY_FLAG_NONE : RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH;
-#if CUTS && !CUT_SHADOW_CHEAP
-    RayQuery<RAY_FLAG_NONE> q;
-    q.TraceRayInline(accel, flags, SHADOW_MASK, ray);
-    while (q.Proceed())
-    {
-        if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
-        if (cutThereRay(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateGeometryIndex(),
-                        q.CandidateTriangleBarycentrics(), ray.Origin, ray.Direction, q.CandidateTriangleRayT(), frame.pixel))
-            q.CommitNonOpaqueTriangleHit();
-    }
-#else
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
-    q.TraceRayInline(accel, flags, SHADOW_MASK, ray);
-    q.Proceed();
-#endif
-    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return ray.TMax;
+    uint base_flags = closest ? RAY_FLAG_NONE : RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH;
 #if MESHES
     uint inst = pieceRow(receiver);
-    if (local <= 0.0 || q.CommittedInstanceID() != inst || q.CommittedTriangleFrontFace() || q.CommittedRayT() >= local)
-        return q.CommittedRayT();
-
-    // The simplified or distant mesh started just inside the original BLAS. Keep
-    // looking from the original ray origin so another caster still counts.
-    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> retry;
-    retry.TraceRayInline(accel, flags, SHADOW_MASK, ray);
-    while (retry.Proceed())
+    uint max_attempts = local > 0.0 ? 2u : 1u;
+#else
+    uint max_attempts = 1u;
+#endif
+#if CUTS
+    bool cheap = cheapLeafShadows();
+    bool far_opaque = cheap && (!near_cut || length(ray.Origin - frame.eye) > CUT_SHADOW_CAM_DIST);
+#endif
+    for (uint attempt = 0u; attempt < max_attempts; ++attempt)
     {
-        if (retry.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
-        if (retry.CandidateInstanceID() != inst || retry.CandidateTriangleFrontFace() ||
-            retry.CandidateTriangleRayT() >= local)
+        uint flags = base_flags;
+#if MESHES
+        if (attempt != 0u) flags |= RAY_FLAG_FORCE_NON_OPAQUE;
+#endif
+#if CUTS
+        if (attempt == 0u && far_opaque) flags |= RAY_FLAG_FORCE_OPAQUE;
+#else
+        if (attempt == 0u) flags |= RAY_FLAG_FORCE_OPAQUE;
+#endif
+        RayQuery<RAY_FLAG_NONE> q;
+        q.TraceRayInline(accel, flags, SHADOW_MASK, ray);
+        uint steps = 0u;
+        while (q.Proceed())
         {
-#if CUTS && !CUT_SHADOW_CHEAP
-            if (retry.CandidateGeometryIndex() != 0u &&
-                !cutThereRay(retry.CandidateInstanceID(), retry.CandidatePrimitiveIndex(), retry.CandidateGeometryIndex(),
-                             retry.CandidateTriangleBarycentrics(), ray.Origin, ray.Direction, retry.CandidateTriangleRayT(), frame.pixel))
+            if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+#if MESHES
+            if (attempt != 0u && q.CandidateInstanceID() == inst && !q.CandidateTriangleFrontFace() &&
+                q.CandidateTriangleRayT() < local)
                 continue;
 #endif
-            retry.CommitNonOpaqueTriangleHit();
-        }
-    }
-    return retry.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? retry.CommittedRayT() : ray.TMax;
-#else
-    return q.CommittedRayT();
+#if CUTS
+            if (!far_opaque && (attempt == 0u || q.CandidateGeometryIndex() != 0u))
+            {
+                float rt = q.CandidateTriangleRayT();
+                bool hit_cut = (cheap && near_cut && (rt > CUT_SHADOW_RAY_DIST || steps >= CUT_SHADOW_MAX_STEPS))
+                    || cutThereRay(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateGeometryIndex(),
+                                   q.CandidateTriangleBarycentrics(), ray.Origin, ray.Direction, rt, frame.pixel);
+                steps++;
+                if (!hit_cut) continue;
+            }
 #endif
+            q.CommitNonOpaqueTriangleHit();
+        }
+        if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return ray.TMax;
+#if MESHES
+        // If a simplified or distant mesh started just inside the original BLAS,
+        // retry with FORCE_NON_OPAQUE from the original origin so another caster still counts.
+        if (attempt == 0u && local > 0.0 && q.CommittedInstanceID() == inst &&
+            !q.CommittedTriangleFrontFace() && q.CommittedRayT() < local)
+            continue;
+#endif
+        return q.CommittedRayT();
+    }
+    return ray.TMax;
 }
 
 #if MESHES
-float lodShadowFrom(Hit hit, float3 from, float3 way, float far, float local)
+float lodBlocker(Hit hit, float3 from, float3 way, float far, float local, bool closest, bool near_cut = false)
+{
+    if (far <= 0.0) return far;
+    RayDesc ray = {from, 0.0, way, far};
+    if (sparams.has_flying != 0u)
+    {
+        ray.TMax = skyBlocker(flying, ray, hit.row, local, closest, near_cut);
+        if (!closest && ray.TMax < far) return ray.TMax;
+    }
+    if (sparams.has_landed != 0u)
+    {
+        ray.TMax = skyBlocker(landed, ray, hit.row, local, closest, near_cut);
+        if (!closest && ray.TMax < far) return ray.TMax;
+    }
+    for (uint i = 0u; i < sparams.planes; i++)
+    {
+        ray.TMax = planeHitDistance(planes[i], from, way, ray.TMax);
+        if (!closest && ray.TMax < far) return ray.TMax;
+    }
+    return ray.TMax;
+}
+
+float lodShadowFrom(Hit hit, float3 from, float3 way, float far, float local, bool near_cut = false)
 {
     if (far <= 0.0) return 1.0;
-    RayDesc ray = {from, 0.0, way, far};
-    if (sparams.has_flying != 0u && skyBlocker(flying, ray, hit.row, local, false) < far) return 0.0;
-    if (sparams.has_landed != 0u && skyBlocker(landed, ray, hit.row, local, false) < far) return 0.0;
-    if (sparams.planes != 0u && anyPlaneHit(from, way, far)) return 0.0;
-    return 1.0;
+    return lodBlocker(hit, from, way, far, local, false, near_cut) < far ? 0.0 : 1.0;
 }
 
 float lodShadow(Hit hit, float3 way, float far, float local)
@@ -95,12 +125,7 @@ float lodShadow(Hit hit, float3 way, float far, float local)
 
 float lodClosestBlocker(Hit hit, float3 from, float3 way, float far, float local)
 {
-    RayDesc ray = {from, 0.0, way, far};
-    if (sparams.has_flying != 0u) ray.TMax = skyBlocker(flying, ray, hit.row, local, true);
-    if (sparams.has_landed != 0u) ray.TMax = skyBlocker(landed, ray, hit.row, local, true);
-    for (uint i = 0u; i < sparams.planes; i++)
-        ray.TMax = planeHitDistance(planes[i], from, way, ray.TMax);
-    return ray.TMax;
+    return lodBlocker(hit, from, way, far, local, true);
 }
 #endif
 

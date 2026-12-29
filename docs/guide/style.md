@@ -49,29 +49,29 @@ rendom render fast --scene scene.json --range 0f..4f --out out --video out/clip.
 ```
 
 ## Five values
-
 - **Painted cinema, not photorealism**: clear silhouettes, few big planes, contrast between near and far, and one colour accent.
 - **Strokes live in the models**: paint brushwork into hero `.glb` meshes; keep frame overpaint (`rendom shot paint auto`) for stills only.
-- **Light look on top**: lay `gouache` lightly over finished light and air for stepped tones, depth haze, and paper tooth.
+- **Light look on top**: lay `gouache` or `ink` over finished light and air for stepped tones, depth haze, and paper tooth.
 - **One wind moves everything**: set scene `wind` once so cloth, foliage, fog, clouds, and crest ribbons stay in step.
-
-1. Start an empty folder: `rendom scene new --name evening --by anna` creates scene and clock.
-2. Build sculpted ground: `rendom model land` (`rendom guide land`) shapes clear near, mid, and far planes.
-3. Add baked hero models: `rendom scene mesh add` (`rendom guide making`) places solid meshes with bevelled edges.
-4. Paint key strokes into models: `rendom paint model` (`rendom guide paint`) adds form-following brushwork that moves cleanly.
-5. Grow and plant living forms: `rendom model tree` and `rendom scene plant` (`rendom guide grow`, `rendom guide plant`).
-6. Set one scene wind: `rendom scene wind set` (`rendom guide wind`) drives cloth, foliage, and air together.
-7. Place fog, clouds, and crest ribbons: add `air.volume` and `air.cloud` (`rendom guide air`) for depth and motion.
-8. Aim low raking light and one accent: point `light.key` across the silhouette and give the focal figure one colour.
-9. Lay `gouache` over the frame: set `film.picture` (`rendom guide pictures`) and aim camera `target` at the midground.
-10. Render, check, and export: preview in `rendom play`, draw clips with `rendom render fast --video`, keep 16.6 ms (`rendom guide speed`).
-
-Ready starting scenes with our settings live in `examples/desert` and `examples/island`.
+1. `rendom scene new`, 2. `rendom model land` (`land`), 3. `rendom scene mesh add` (`making`), 4. `rendom paint model` (`paint`), 5. `rendom model tree` & `rendom scene plant` (`grow`, `plant`), 6. `rendom scene wind set` (`wind`), 7. `air.volume`/`air.cloud` (`air`), 8. raking `light.key` & one accent, 9. `film.picture` (`pictures`) aimed at midground, 10. `rendom play` & `rendom render fast --video` (`speed`). Starter scenes live in `examples/desert` and `examples/island`.
+**A wave of paint** (off by default when `wave_radius` is `0`): in `ink`, drive `picture.wave_radius` on a track from world point `wave_origin` `[x,y,z]` to sweep a second palette over rock, foliage, and water while warm accents stay `accent`:
+`wave_edge`: width in metres of the torn world-fixed brush front and close splashes (default `6.0`).
+`wave_paper`: sRGB bare paper tone behind the wave front.
+`wave_wash`: sRGB mid wash tone behind the front (lit planes, far stacks, and water washes).
+`wave_ink`: sRGB deep shadow ink tone behind the front.
+`wave_bright`: sRGB sky-catching highlight tone behind the front.
+`wave_rim`: sRGB thin light crest line and water foam edge ahead of the front.
+`wave_sky`: sRGB horizon air tint behind the front while upper sky stays paper.
+```text wave.txt
+set film.picture ink film.picture_values.wave_origin [0,10,0] film.picture_values.wave_edge 4 tracks.picture.wave_radius [{"at":0,"value":0},{"at":2,"value":40}]
+```
+```sh
+rendom scene new --name wave_demo --scene wave.scene.json --by demo
+rendom scene apply wave.txt --scene wave.scene.json --by demo
+```
 
 ## Picture
-
 Run `rendom guide style --picture` to write `style.png` from the example above (an S-curve dune crest, hooded traveller, and wind-torn sand plume).
 
 ## Usual mistake
-
 - Aiming camera `target` too close under `gouache` or painting over moving frames: target midground for depth planes, and paint strokes into models.

@@ -169,7 +169,7 @@ impl Now {
         let landed = list(g, "landed rows", &self.landed_ranges);
         let standing = list(g, "standing rows", &standing);
         let nobody = g.buffer(&self.unused_now);
-        let kernel = &self.kernels.layers;
+        let kernel = self.kernels.layers.as_ref().expect("full geometry layers kernel");
         let pass = g.pass("layers", kernel);
         let pass = match moment.values {
             Some(values) if kernel.layout().param(VALUES).is_some() => pass.read(VALUES, values),
@@ -220,7 +220,7 @@ impl Now {
         let objects = g.temp_buffer("objects of the mask", 4 * list.len() as u64);
         g.upload(objects, &list);
         let pass = g
-            .pass("mask", &self.kernels.mask)
+            .pass("mask", self.kernels.mask.as_ref().expect("full geometry mask kernel"))
             .constants("params", &params)
             .read("objects", objects)
             .read("rest", self.graph_rest)
