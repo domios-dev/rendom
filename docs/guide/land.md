@@ -23,7 +23,7 @@ rendom frame --at 0f
 ## Five values
 
 - `layers`: `base`, drawn `ridges`, `rock_cliff` (3D strata/cracks on slopes > `38°`), `basalt` (hex columns), `overhang`, erosion, heightmaps, `flatten`, `path`.
-- Drawn `ridges`: set `crests` points, `sharpness` (`0.98`–`1`), `spur_strength` (`0.65`–`0.85`), `concavity` (`2.1`–`2.3`), `soften` (metres that round peaks and ribs off, `0` as drawn), and `valley_height` `2.5` m above river height.
+- Drawn `ridges`: set `crests` points, `sharpness` (`0.98`–`1`), `spur_strength` (`0.65`–`0.85`), `concavity` (`2.1`–`2.3`), `soften` (metres rounding peaks off), `valley_height` (`2.5` m above river).
 - Dream & composed flags: `--layers` (`coast`, `rock_cliff`, `basalt`, `arch`, `hoodoo`, `floating_islands`), `--gravity`, `--skyline`, `--leading-line`, `--focus`, `--sun`.
 - Land `preset` under `material` (distinct from `guide list presets`): `dunes`, `mountain`, `canyon`, `coast`, `basalt`, `meadow`, `karst`, `coral`, `custom`.
 - `rings`, `--maps DIR`, `--scatter DIR`: bake per-ring PBR maps, `height16.png` / `masks_rgba.png` for `scene plant`, and sloped `.rtab` copy tables.
