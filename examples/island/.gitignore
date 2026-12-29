@@ -1,0 +1,5 @@
+*.glb
+*.scene.json
+time.json
+clock.json
+out/

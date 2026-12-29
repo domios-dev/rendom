@@ -15,7 +15,7 @@ type Answer = Result<(Value, Vec<String>), Error>;
 
 pub const COMMANDS: &[Command] = &[Command {
     path: &["model", "grow"],
-    topic: "workshop",
+    topic: "grow",
     summary: "Grow skeleton.",
     usage: "rendom model grow [--like NAME] [--spec FILE] [--seed N] [--steps N] [--max-nodes N] [--bones FILE] [--compare GLB] [--no-surface] --out OUT.glb",
     args: &[

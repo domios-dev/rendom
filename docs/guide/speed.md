@@ -17,13 +17,13 @@ rendom frame --scene scene.json --at 0f
 
 ## Five values
 
-- `speed auto`: samples go where noise is, light on dull faces is smoothed, dots and grain in water are evened. Quicker, nearer to the truth.
-- `speed exact`: none of the methods that change the picture. Take it to compare, or as a reference with many more samples.
-- `looks.<finish>.values.focus` / `soften` / `calm_water`: what the scene names itself wins over `auto`. Over `exact` it does not, and `rendom scene check` says so (`speed.overruled`).
-- `looks.<finish>.values.still` / `bake`: not part of `auto`; they make noise stand still and calm mirrors. Look before you keep them.
-- `rendom speed` (default `--quality final`): five lines on shares, costly distance functions (`rendom bake form`), and best change; `--budget 0.5s` finds samples or refuses.
+- `speed auto` & `exact`: in `final`, `auto` steers samples and smooths dull light; `exact` turns those off for a clean reference.
+- **4K `fast` 16.6 ms budget**: floor is `3.9`–`5.8 ms` (shadows, bounce); `gouache` adds `+2.15 ms`, valley fog + clouds ~`2.0 ms`, ribbons ~`0.1 ms`.
+- **Copies & levels**: group repeated props into `copies` tables (packed into 48 m GPU cells) and bake tree LODs and wind via `rendom model foliage`.
+- **Shadow stand-ins**: cut-out foliage shadows stay leafy within `30 m` and switch to opaque geometry beyond `30 m`; bake solid distance functions (`22×` faster).
+- `rendom scene faster --for 4k --budget 16ms --quality fast`: finds, applies, proves by picture difference, and undoes scene speed-ups; `rendom speed` inspects `final` shares.
 
-A gain is only promised on a quiet card, with whether and where the picture changed. `speed null` clears the word. Under `film.picture`, `focus` and `soften` stay off (styles need uniform pixels) and `auto` only calms water. All values: `rendom guide list materials finish`.
+A gain counts only on a quiet card, alternating old and new, with picture difference checked. Keep solid things as baked 3D meshes, bound small ground cover near the camera, and let `rendom guide foliage` handle far trees with micro-voxels. Under `film.picture`, `focus` and `soften` stay off and `auto` only calms water. All finish knobs: `rendom guide list materials finish`.
 
 ## Picture
 
@@ -31,4 +31,4 @@ Run `rendom guide speed --picture` to write `speed.png` from the example above (
 
 ## Usual mistake
 
-- Comparing two speeds by eye at `draft`: draw one frame at `--quality final` with each word, then `rendom compare`.
+- Duplicating identical rocks as separate objects or leaving high-triangle cut-out trees un-simplified far away: use `copies` tables and `rendom model foliage`.
