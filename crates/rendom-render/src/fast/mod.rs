@@ -7,6 +7,7 @@
 
 mod air;
 mod foliage;
+pub mod light_grid;
 mod mould;
 
 use self::foliage::FastFoliage;
@@ -319,6 +320,7 @@ pub(crate) struct Fast<'a> {
     shaft_grid: Option<[Kernel; 2]>,
     cold_columns: Option<[Kernel; 2]>,
     froxel_air: Option<air::FroxelAir>,
+    light_grid: Option<light_grid::LightGrid>,
     water_reflection: bool,
     bounce_tints: Option<Kernel>,
     bounce_columns: [Kernel; 2],
@@ -591,6 +593,7 @@ impl<'a> Fast<'a> {
         let key_shafts = look.fast_key_shafts();
         let cold_columns = look.fast_cold_fog();
         let volumetric_air = rendom_look::uses_volumetric_air(scene);
+        let use_light_grid = !scene.light_zones.is_empty();
         let water_reflection = surf_specs.iter().any(|spec| spec.pass == "surface.water");
         geometry.set_skip_unlit(!water_reflection);
         let surface_bounce = look.fast_surface_bounce();
@@ -605,6 +608,7 @@ impl<'a> Fast<'a> {
             points.is_some(),
             volumetric_air,
             last.is_some(),
+            use_light_grid,
         );
         let shade_srcs = look.fast_shade_sources(shade_template)?;
         let finish_u8_src = with_library(shaders.engine("fast/composite.slang"))
@@ -642,7 +646,8 @@ impl<'a> Fast<'a> {
         }
         let bounce = shaders
             .engine("fast/bounce_columns.slang")
-            .define("TRACE_SURFACE_BOUNCE", u32::from(surface_bounce));
+            .define("TRACE_SURFACE_BOUNCE", u32::from(surface_bounce))
+            .define("USE_LIGHT_GRID", u32::from(use_light_grid));
         let sources = look.fast_shade_sources(
             bounce.clone()
                 .define("MESHES", u32::from(has_meshes))
@@ -664,7 +669,10 @@ impl<'a> Fast<'a> {
             batch.push(visibility.define("FILTER_GRID", 1));
         }
         if volumetric_air {
-            air::FroxelAir::push_sources(&shaders, &look, &mut batch)?;
+            air::FroxelAir::push_sources(&shaders, &look, use_light_grid, &mut batch)?;
+        }
+        if use_light_grid {
+            light_grid::LightGrid::push_sources(&shaders, &look, &mut batch)?;
         }
         for spec in &surf_specs {
             batch.push(spec.primary.clone());
@@ -706,6 +714,7 @@ impl<'a> Fast<'a> {
         } else {
             None
         };
+        let light_grid = use_light_grid.then(|| light_grid::LightGrid::take_kernels(&mut compiled));
         let mut surfaces = Vec::with_capacity(surf_specs.len());
         for spec in surf_specs {
             surfaces.push(FastSurfacePass {
@@ -762,6 +771,7 @@ impl<'a> Fast<'a> {
             shaft_grid,
             cold_columns,
             froxel_air,
+            light_grid,
             water_reflection,
             bounce_tints,
             bounce_columns,
@@ -833,7 +843,7 @@ impl<'a> Fast<'a> {
                     let source = shade_source(
                         &shaders, &self.look, self.geometry.has_meshes(),
                         self.has_skins, self.geometry.has_cuts(), self.water_reflection, self.points.is_some(),
-                        self.froxel_air.is_some(), false,
+                        self.froxel_air.is_some(), false, self.light_grid.is_some(),
                     ).define("LIGHT_VIEW", 1);
                     let sources = self.look.fast_shade_sources(source)?;
                     let mut kernels = shaders.kernels_of(&sources)?.into_iter();
@@ -2000,6 +2010,17 @@ impl<'a> Fast<'a> {
         } else {
             stage.named
         };
+        let lg_binding = match &mut self.light_grid {
+            Some(lg) => Some(lg.prepare_frame(
+                self.pack_out.gpu(),
+                &mut passes,
+                self.film.scene,
+                self.film.folder,
+                state.camera.pos,
+                &stage.lamp_looks,
+            )?),
+            None => None,
+        };
         let bounce_columns = if stage.indirect {
             let [trace, filter] = &self.bounce_columns;
             let grid = size.map(|n| n.div_ceil(4));
@@ -2028,6 +2049,9 @@ impl<'a> Fast<'a> {
                 .cut_rays(&raster);
             if let Some([faces, _]) = mesh_faces {
                 trace = trace.read("face_normals", faces);
+            }
+            if let Some(ref lg) = lg_binding {
+                trace.pass = light_grid::bind_light_grid_read(trace.pass, trace.kernel, lg);
             }
             trace
                 .write("bounce_out", sampled)
@@ -2104,6 +2128,7 @@ impl<'a> Fast<'a> {
                 &raster,
                 hits,
                 &sparams_primary,
+                lg_binding.as_ref(),
             )?),
             None => None,
         };
@@ -2191,6 +2216,9 @@ impl<'a> Fast<'a> {
             }
             if let Some(froxel) = &froxel_out {
                 shade.pass = air::bind_froxel_read(shade.pass, shade.kernel, froxel);
+            }
+            if let Some(ref lg) = lg_binding {
+                shade.pass = light_grid::bind_light_grid_read(shade.pass, shade.kernel, lg);
             }
             if i == 1 {
                 shade.dispatch_indirect(edge_indirect, 0);
@@ -2324,6 +2352,152 @@ impl<'a> Fast<'a> {
         })
     }
 
+    pub(crate) fn bake_light_zones(
+        &mut self,
+        frame: u32,
+        zone_filter: Option<&str>,
+    ) -> Result<Vec<light_grid::ZoneStatus>, Error> {
+        let Some(ref lg) = self.light_grid else {
+            return Ok(Vec::new());
+        };
+        let scene = self.film.scene;
+        let time = self.film.time;
+        let open = time.rate.frame_to_tick(i64::from(frame));
+        if open >= time.end {
+            return Err(outside(frame, open, time));
+        }
+        let state = state_at(scene, &time.strikes, open)?;
+        let size = self.quality.size;
+        let mut passes = Passes::new(format!("bake light {frame}"));
+        let moment = Moment {
+            film: self.film,
+            state: &state,
+            tick: card_tick(open)?,
+            frame,
+            sample: 0,
+            size,
+        };
+        let rest = passes.buffer(&self.world.rest);
+        let rows = self.world.rows;
+        let values_now = self.values.bind(&mut passes);
+        let now = passes.temp_buffer("bake pieces now", size_of::<PieceNow>() as u64 * u64::from(rows));
+        passes.fill(now, 0);
+        let pieces = Pieces {
+            rest,
+            now,
+            rows,
+            values: &values_now,
+        };
+        for mover in &self.movers {
+            mover.record(&mut passes, pieces, &moment)?;
+        }
+        self.geometry.begin(&mut passes, self.film, open, open)?;
+        self.geometry.set_fast_mode(true, self.water_reflection);
+        self.geometry.build(&mut passes, pieces, &moment)?;
+        let raster = self.geometry.raster_data(&mut passes);
+        let piece_values: Vec<(String, BufferId)> = values_now
+            .iter()
+            .map(|v| (buffer_name(&v.name), v.buffer))
+            .chain(
+                self.values
+                    .copy_rows(&mut passes)
+                    .map(|rows| (COPY_ROWS.to_owned(), rows)),
+            )
+            .collect();
+        let (dots, shown) = self.pictures.dots(scene, &time.strikes, open)?;
+        let texels = (!dots.is_empty()).then(|| {
+            let all: Vec<u32> = dots.iter().flat_map(|d| &d.texels).copied().collect();
+            let texels = passes.temp_buffer("pictures", 4 * all.len() as u64);
+            passes.upload(texels, &all);
+            texels
+        });
+        let look_moment = rendom_look::Moment {
+            hanging_lights: self.geometry.hanging_lights(),
+            state: &state,
+            tick: moment.tick,
+            frame,
+            sample: 0,
+            size,
+            pieces: &piece_values,
+            pictures: rendom_look::Pictures {
+                texels,
+                shown: &shown,
+            },
+        };
+        let stage = self.look.fast_stage(&mut passes, &look_moment, rest)?;
+        let sparams = FastShadeParams {
+            has_landed: u32::from(raster.has_landed),
+            has_flying: u32::from(raster.has_flying),
+            planes: raster.plane_count,
+            foggy: u32::from(stage.foggy),
+            edge_mode: 0,
+            max_edges: 0,
+            shaft_grid: 0,
+            has_unlit: 0,
+            surface_bounce: 1,
+            indirect: 1,
+            soft_shadows: [u32::MAX; 2],
+            shadow_carriers: [0; 2],
+        };
+
+        let mut pending: Vec<(
+            String,
+            std::path::PathBuf,
+            light_grid::BakedZoneMeta,
+            Readback,
+            Readback,
+            Readback,
+        )> = Vec::new();
+        for zone in &scene.light_zones {
+            if let Some(want_name) = zone_filter
+                && zone.name.as_str() != want_name
+            {
+                continue;
+            }
+            let (meta, sh_buf, off_buf, vis_buf) =
+                lg.record_bake_zone(&mut passes, scene, zone, &stage, &raster, rest, &sparams);
+            let rb_sh = passes.read_back(sh_buf);
+            let rb_off = passes.read_back(off_buf);
+            let rb_vis = passes.read_back(vis_buf);
+            let path = light_grid::zone_cache_path(self.film.folder, zone);
+            pending.push((zone.name.as_str().to_owned(), path, meta, rb_sh, rb_off, rb_vis));
+        }
+
+        let asked = self.geometry.end(&mut passes);
+        if !pending.is_empty() {
+            let started = self.runner.start(passes).map_err(of_card)?;
+            let done = self.runner.finish(started).map_err(of_card)?;
+            if let Some(asked) = asked {
+                let _ = self.geometry.finish(&done, asked)?;
+            }
+            for (name, path, meta, rb_sh, rb_off, rb_vis) in pending {
+                let sh: Vec<[u32; 4]> =
+                    bytemuck::cast_slice(done.bytes(rb_sh).map_err(of_card)?).to_vec();
+                let offsets: Vec<[f32; 4]> =
+                    bytemuck::cast_slice(done.bytes(rb_off).map_err(of_card)?).to_vec();
+                let vis: Vec<u32> =
+                    bytemuck::cast_slice(done.bytes(rb_vis).map_err(of_card)?).to_vec();
+                let baked = light_grid::BakedZoneData {
+                    digest: meta.digest,
+                    box_min: meta.box_min,
+                    box_max: meta.box_max,
+                    dims: meta.dims,
+                    spacing: meta.spacing,
+                    fade: meta.fade,
+                    max_dist: meta.max_dist,
+                    sh,
+                    offsets,
+                    vis,
+                };
+                light_grid::write_rlight(&path, &baked)?;
+                if let Some(ref mut lg_mut) = self.light_grid {
+                    lg_mut.insert_baked(&name, baked);
+                }
+            }
+        }
+        Ok(light_grid::check_light_zones(scene, self.film.folder))
+    }
+
     pub(crate) fn finish(&mut self, started: Started) -> Result<Drawn, Error> {
         let done = self.runner.finish(started.frame).map_err(of_card)?;
         let rays = match started.asked {
@@ -2425,7 +2599,7 @@ fn resolve_source(shaders: &Shaders, copy_bits: u32, geometry: &Geometry, skins:
 }
 
 fn shade_source(
-    shaders: &Shaders, look: &Look<'_>, meshes: bool, skins: bool, cuts: bool, water: bool, points: bool, froxel_air: bool, style_share: bool,
+    shaders: &Shaders, look: &Look<'_>, meshes: bool, skins: bool, cuts: bool, water: bool, points: bool, froxel_air: bool, style_share: bool, use_light_grid: bool,
 ) -> ShaderSource {
     let mut src = shaders.engine("fast/shade.slang")
         .define("MESHES", u32::from(meshes))
@@ -2437,7 +2611,8 @@ fn shade_source(
         .define("SOFT_SHADOWS", u32::from(look.fast_soft_shadows()))
         .define("POINTS", u32::from(points))
         .define("FROXEL_AIR", u32::from(froxel_air))
-        .define("STYLE_SHARE", u32::from(style_share));
+        .define("STYLE_SHARE", u32::from(style_share))
+        .define("USE_LIGHT_GRID", u32::from(use_light_grid));
     if points {
         src = src.include_dir(rendom_dust::SLANG_FOLDER);
     }

@@ -18,6 +18,9 @@ StructuredBuffer<Spot> spots;
 #if TRACE_SURFACE_BOUNCE
 #include "water_reflection.slang"
 #endif
+#if USE_LIGHT_GRID
+#include "light_grid.slang"
+#endif
 #if MESHES
 StructuredBuffer<uint> face_normals;
 #endif
@@ -55,6 +58,125 @@ float3 ambientProbe(LookStage st, Hit h, Skin skin, uint packed_face, uint2 cell
 #endif
     const float reach = 30.0;
     const uint count = 4u;
+#if USE_LIGHT_GRID
+    float3 view_dir = normalize(frame.eye - h.place);
+    LightGridSample lg_here = sampleLightGridSurface(h.place, normal, view_dir);
+    if (lg_here.coverage > 0.001)
+    {
+        // Short-range contact gather (1.15 m) terminating into the 3D Light Grid:
+        // preserves crisp contact shadows under benches/figures/corners while keeping walls cloud-free.
+        const float contact_reach = 1.15;
+        float3 contact_sum = float3(0.0);
+        [unroll]
+        for (uint i = 0u; i < count; i++)
+        {
+            uint ring_sub = ((bayer >> 2u) + i) & 3u;
+            float r2 = (float(i) + (float(ring_sub) + 0.5) * 0.25) * 0.25;
+            float phi = TURN * (float(i) * 0.25 + (float(bayer) + 0.5) / 16.0 + float(i) / 64.0);
+            float r = sqrt(r2);
+            float3 way = (r * cos(phi)) * tangent + (r * sin(phi)) * bitangent + sqrt(1.0 - r2) * normal;
+            float local = 0.0;
+#if MESHES
+            local = localSelfSkip(h, way, is_lod);
+#endif
+#if TRACE_SURFACE_BOUNCE
+            if (sparams.surface_bounce != 0u)
+            {
+                float3 from = off_surface(h, 0.0, way);
+                RayDesc ray = {from, 0.0, way, contact_reach};
+                WaterReflectionHit hit = reflect_scene_bounce(ray, SHADOW_MASK, h.row, local);
+                if (hit.object == 0u)
+                {
+                    contact_sum += lg_here.irradiance;
+                }
+                else
+                {
+                    float3 returned = bounceReturn(st, h, from, way, hit, (bayer << 2u) | i);
+                    // Add multi-bounce light from the grid at the nearby contact hit so creases don't turn black.
+                    float3 hit_place = from + way * hit.distance;
+                    float3 hit_n = dot(hit.normal, way) > 0.0 ? -hit.normal : hit.normal;
+                    LightGridSample lg_hit = sampleLightGridSurface(hit_place, hit_n, -way);
+                    if (lg_hit.coverage > 0.0)
+                    {
+                        uint obj = bounceObject(refl_named, hit.object);
+                        float3 hit_albedo = float3(0.5);
+                        if (obj < frame.objects)
+                        {
+                            uint4 samp = bounce_tints[2u * obj];
+                            if (samp.w != 0u)
+                            {
+                                hit_albedo = float3(samp.xyz) * rcp(BOUNCE_TINT_SCALE * float(samp.w));
+                            }
+                            else
+                            {
+                                Named nn = refl_named[obj];
+                                if (nn.family == PLAIN) hit_albedo = hit.colour * refl_plain[nn.slot].colour * (1.0 - refl_plain[nn.slot].metal);
+                                else if (nn.family == STONE) hit_albedo = hit.colour * 0.5 * (refl_stone[nn.slot].colour_dark + refl_stone[nn.slot].colour_light);
+                                else if (nn.family == 1001u) hit_albedo = hit.colour * refl_mesh_look[nn.slot].tint;
+                            }
+                        }
+                        returned += hit_albedo * lg_hit.irradiance * lg_hit.coverage;
+                    }
+                    float3 transport = skin.colour * returned;
+                    float peak = max(transport.r, max(transport.g, transport.b));
+                    returned *= min(1.0, st.sampling.dots / max(peak, 1e-6));
+                    contact_sum += returned;
+                }
+            }
+            else
+#endif
+            {
+                float distance = skyBlockerDistance(h, way, contact_reach, local);
+                float ao = saturate(distance / contact_reach);
+                contact_sum += lg_here.irradiance * lerp(0.35, 1.0, ao);
+            }
+        }
+        float3 grid_light = contact_sum * (1.0 / float(count));
+        if (lg_here.coverage >= 0.999)
+        {
+            return grid_light;
+        }
+        // Soft border blend zone: compute live bounce too and crossfade cleanly across `fade`.
+        [unroll]
+        for (uint i = 0u; i < count; i++)
+        {
+            uint ring_sub = ((bayer >> 2u) + i) & 3u;
+            float r2 = (float(i) + (float(ring_sub) + 0.5) * 0.25) * 0.25;
+            float phi = TURN * (float(i) * 0.25 + (float(bayer) + 0.5) / 16.0 + float(i) / 64.0);
+            float r = sqrt(r2);
+            float3 way = (r * cos(phi)) * tangent + (r * sin(phi)) * bitangent + sqrt(1.0 - r2) * normal;
+            float local = 0.0;
+#if MESHES
+            local = localSelfSkip(h, way, is_lod);
+#endif
+#if TRACE_SURFACE_BOUNCE
+            if (sparams.surface_bounce != 0u)
+            {
+                float3 from = off_surface(h, 0.0, way);
+                RayDesc ray = {from, 0.0, way, reach};
+                WaterReflectionHit hit = reflect_scene_bounce(ray, SHADOW_MASK, h.row, local);
+                if (hit.object == 0u)
+                    sky += ambientSky(st, way);
+                else
+                {
+                    float3 returned = bounceReturn(st, h, from, way, hit, (bayer << 2u) | i);
+                    float3 transport = skin.colour * returned;
+                    float peak = max(transport.r, max(transport.g, transport.b));
+                    returned *= min(1.0, st.sampling.dots / max(peak, 1e-6));
+                    sky += returned;
+                }
+            }
+            else
+#endif
+            {
+                float distance = skyBlockerDistance(h, way, reach, local);
+                if (distance >= reach)
+                    sky += ambientSky(st, way);
+            }
+        }
+        return lerp(sky * (1.0 / float(count)), grid_light, lg_here.coverage);
+    }
+#endif
     [unroll]
     for (uint i = 0u; i < count; i++)
     {

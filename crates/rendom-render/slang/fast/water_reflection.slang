@@ -1,5 +1,8 @@
 // A single reflected path, shared across the acceleration structures. Shading at
 // its nearest hit is local: there are no recursive or reflected shadow rays.
+#ifndef LIGHT_GRID_BAKE
+#define LIGHT_GRID_BAKE 0
+#endif
 #include "rest.slang"
 #if MESHES
 #include "mesh.slang"
@@ -10,9 +13,11 @@ StructuredBuffer<uint> refl_colours;
 RaytracingAccelerationStructure refl_unlit;
 StructuredBuffer<PieceNow> refl_now;
 StructuredBuffer<Named> refl_named;
+#if !LIGHT_GRID_BAKE
 StructuredBuffer<FastHit> refl_view_hits;
 StructuredBuffer<FastShown> refl_view_surfaces;
-#if WATER_REFLECTION || TRACE_SURFACE_BOUNCE
+#endif
+#if WATER_REFLECTION || TRACE_SURFACE_BOUNCE || LIGHT_GRID_BAKE
 StructuredBuffer<Plain> refl_plain;
 StructuredBuffer<Stone> refl_stone;
 StructuredBuffer<Pane> refl_pane;
@@ -180,6 +185,7 @@ WaterReflectionHit reflect_scene(RayDesc ray, uint mask)
     return reflect_scene_filtered(ray, mask, NO_PIECE, 0.0);
 }
 
+#if !LIGHT_GRID_BAKE
 // Custom surfaces have already run their own shader for the camera. When
 // the reflected hit is also visible there, reuse its painted tint and emission.
 bool reflected_film(float3 place, uint object, out float3 tint, out float3 emission)
@@ -220,6 +226,7 @@ bool reflected_film(float3 place, uint object, out float3 tint, out float3 emiss
     emission /= total;
     return true;
 }
+#endif
 
 #if WATER_REFLECTION
 float3 reflected_surface(LookStage st, WaterReflectionHit hit, float3 place, float3 direction, float footprint)

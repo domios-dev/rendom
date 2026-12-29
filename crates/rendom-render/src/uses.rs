@@ -92,6 +92,7 @@ impl FrameInputs<'_> {
             looks: _,
             tracks: _, // their values, below
             links,
+            light_zones,
             shots: _,  // the state they give, below
         } = self.scene;
         let tables: Vec<_> = self
@@ -121,6 +122,11 @@ impl FrameInputs<'_> {
             common
         } else {
             Digest::of_parts([("common", common.0.as_slice()), ("links", &json(links))])
+        };
+        let common = if light_zones.is_empty() {
+            common
+        } else {
+            Digest::of_parts([("common", common.0.as_slice()), ("light_zones", &json(light_zones))])
         };
         // Where the objects are is asked of their motion, once for each and not per sample.
         let light = Scene {
@@ -329,6 +335,7 @@ fn parts<'a>(
             lights: _, // the places these two give, in `one`
             behind: _,
             picture: _, // the content of what is seen, in `one`
+            light_mode: _,
         } = look;
         let kind = kind.as_str();
         let made = made.contains(name);
