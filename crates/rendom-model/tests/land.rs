@@ -269,6 +269,7 @@ fn forty_km_mountain_range_has_levels_and_zero_cracks() {
                 crack_scale: 45.0,
                 min_height: Some(300.0),
                 seed_offset: 3,
+                fracture_joints: false,
             },
         ],
         material: MaterialSpec {

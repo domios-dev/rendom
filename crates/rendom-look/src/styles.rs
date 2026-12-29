@@ -18,9 +18,11 @@ use rendom_shader::ShaderSource;
 use std::path::Path;
 use std::collections::BTreeMap;
 
-/// Bytes of `Cell` times `PARTS`, of `Border` and of `Air2` in slang/styles/records.slang.
+/// Bytes of `Cell` times `PARTS`, of `Border`, `MacroSample`, `FastEdges` and `Air2` in slang/styles/records.slang.
 const CELLS: u64 = 3 * 80;
 const BORDER: u64 = 48;
+const MACRO_SAMPLE: u64 = 48;
+const FAST_EDGES: u64 = 48;
 pub(crate) const FOG: u64 = 8;
 
 /// A style that every film can name.
@@ -401,6 +403,13 @@ const GOUACHE: &[Knob] = &[
         0.5,
         "how much the tooth of the paper shows",
     ),
+    Knob::number(
+        "paint",
+        "share",
+        [0.0, 1.0],
+        0.0,
+        "how much painted colour maps keep their own brush strokes and tone steps",
+    ),
     Knob::three("sky_low", "sRGB", [0.0, 1.0], [0.990, 0.910, 0.695], "colour of the sky at the horizon").fine(),
     Knob::three("sky_mid", "sRGB", [0.0, 1.0], [0.945, 0.625, 0.495], "colour of the middle sky band").fine(),
     Knob::three("sky_high", "sRGB", [0.0, 1.0], [0.895, 0.510, 0.430], "colour of the upper sky").fine(),
@@ -416,8 +425,36 @@ const GOUACHE: &[Knob] = &[
     Knob::three("glare", "sRGB", [0.0, 1.0], [0.996, 0.965, 0.825], "colour of sun glare on water and glowing lights").fine(),
 ];
 
+const INK: &[Knob] = &[
+    Knob::number(
+        "line",
+        "px of 1920",
+        [0.0, 6.0],
+        2.0,
+        "how wide the calligraphic ink outline is; 0 draws none",
+    ),
+    Knob::number(
+        "grain",
+        "share",
+        [0.0, 1.0],
+        0.55,
+        "how much the tooth and fibre of the rice paper show",
+    ),
+    Knob::number(
+        "paint",
+        "share",
+        [0.0, 1.0],
+        0.0,
+        "how much painted colour maps keep their own brush strokes and tone steps",
+    ),
+    Knob::three("paper", "sRGB", [0.0, 1.0], [0.960, 0.942, 0.895], "bare paper colour (the light of the picture)").fine(),
+    Knob::three("wash", "sRGB", [0.0, 1.0], [0.460, 0.455, 0.435], "diluted mid-grey wash colour").fine(),
+    Knob::three("ink", "sRGB", [0.0, 1.0], [0.075, 0.072, 0.068], "dark sumi ink colour").fine(),
+    Knob::three("accent", "sRGB", [0.0, 1.0], [0.820, 0.210, 0.140], "the one accent colour for warm focal subjects and lamps").fine(),
+];
+
 /// Every style of the engine.
-pub const STYLES: [Style; 7] = [
+pub const STYLES: [Style; 10] = [
     Style {
         name: "wash",
         about: "ink outline and washes on paper; bare paper is the light",
@@ -496,6 +533,37 @@ pub const STYLES: [Style; 7] = [
             ("water_near", Setting::Three([0.265, 0.405, 0.365])),
             ("water_far", Setting::Three([0.560, 0.675, 0.625])),
             ("glare", Setting::Three([0.925, 0.955, 0.895])),
+        ],
+    },
+    Style {
+        name: "ink",
+        about: "sumi ink washes on warm rice paper with one vermilion accent",
+        file: "ink",
+        knobs: INK,
+        own: &[],
+    },
+    Style {
+        name: "ink_indigo",
+        about: "the same ink wash look in deep indigo with one warm gold accent",
+        file: "ink",
+        knobs: INK,
+        own: &[
+            ("paper", Setting::Three([0.945, 0.958, 0.975])),
+            ("wash", Setting::Three([0.380, 0.465, 0.575])),
+            ("ink", Setting::Three([0.055, 0.095, 0.175])),
+            ("accent", Setting::Three([0.880, 0.630, 0.140])),
+        ],
+    },
+    Style {
+        name: "ink_sepia",
+        about: "the same ink wash look in warm sepia with one muted moss accent",
+        file: "ink",
+        knobs: INK,
+        own: &[
+            ("paper", Setting::Three([0.955, 0.925, 0.860])),
+            ("wash", Setting::Three([0.500, 0.425, 0.355])),
+            ("ink", Setting::Three([0.145, 0.095, 0.068])),
+            ("accent", Setting::Three([0.240, 0.480, 0.370])),
         ],
     },
 ];
@@ -631,6 +699,21 @@ struct Gather {
     _pad: [u32; 3],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, NoUninit)]
+struct FastPrep {
+    full_size: [u32; 2],
+    half_size: [u32; 2],
+    qtr_size: [u32; 2],
+    pixel: f32,
+    detail_pixel: f32,
+    unit: f32,
+    focus: f32,
+    objects: u32,
+    _pad: u32,
+    spared: [u32; 4],
+}
+
 /// `PictureFrame` in slang/styles/finished.slang.
 #[repr(C)]
 #[derive(Clone, Copy, NoUninit)]
@@ -646,7 +729,12 @@ struct PictureFrame {
     unit: f32,
     sun: [f32; 4],
     focus: f32,
-    _pad: [f32; 3],
+    objects: u32,
+    half_size: [u32; 2],
+    qtr_size: [u32; 2],
+    _pad2: [u32; 2],
+    cam_pos: [f32; 4],
+    wind: [f32; 4],
 }
 
 /// What the samples of a frame leave for the last pass.
@@ -657,11 +745,25 @@ pub struct Kept {
     fog: BufferId,
 }
 
+/// Fast half/quarter-res style prepasses + direct-to-RGBA8 kernel for `Way::Fast`.
+struct FastKernels {
+    gather_half: Kernel,
+    edges_h: Kernel,
+    edges_v: Kernel,
+    macro_h: Kernel,
+    macro_v: Kernel,
+    last_u8: Kernel,
+    uses_colour: bool,
+    uses_edges: bool,
+    uses_macro: bool,
+}
+
 /// The last pass of a film that has one.
 pub struct Last<'a> {
     film: Film<'a>,
-    gather: Kernel,
+    gather: Option<Kernel>,
     last: Kernel,
+    fast: Option<FastKernels>,
     /// Behind the names of its shader.
     numbers: Numbers,
     copies: Option<Buffer>,
@@ -694,6 +796,15 @@ fn shot_depth_scale(scene: &Scene, state: &FrameState) -> f32 {
     (dx * dx + dy * dy + dz * dz).sqrt().max(0.05)
 }
 
+/// Steady world wind vector (m/s) + turbulence for painted air/fog drift.
+fn wind_drift(scene: &Scene) -> [f32; 4] {
+    scene.wind.as_ref().map_or([0.0; 4], |w| {
+        let s = w.settings();
+        let rad = s.direction.to_radians();
+        [s.speed * rad.cos(), s.speed * rad.sin(), 0.0, s.turbulence]
+    })
+}
+
 impl Style {
     /// The value of a knob when nobody gives one, in this style.
     pub fn default_of(&self, knob: &Knob) -> Option<Setting> {
@@ -706,15 +817,6 @@ impl Style {
 impl<'a> Last<'a> {
     /// Checks the values and compiles the pass. `None`: the film has none, and nothing is done for it.
     pub fn new(film: Film<'a>, compile: Compile) -> Result<Option<Self>, Error> {
-        Self::new_inner(film, compile, false)
-    }
-
-    /// Variant for `Way::Fast` that reads packed 32 B `FastHit` and 24 B `FastShown` buffers.
-    pub fn new_fast(film: Film<'a>, compile: Compile) -> Result<Option<Self>, Error> {
-        Self::new_inner(film, compile, true)
-    }
-
-    fn new_inner(film: Film<'a>, compile: Compile, fast_gbuf: bool) -> Result<Option<Self>, Error> {
         if let Some(error) = Error::all(check(film.scene)) {
             return Err(error);
         }
@@ -768,22 +870,137 @@ impl<'a> Last<'a> {
                 (last, names(Path::new(&format!("{SLANG_FOLDER}/styles/{file}.slang")))?)
             }
         };
-        let gather = if fast_gbuf {
-            source("gather").define("FAST_GBUF", 1)
-        } else {
-            source("gather")
-        };
-        let both = [gather, last.with_file("names.slang", names.text)];
+        let both = [source("gather"), last.with_file("names.slang", names.text)];
         let mut made = compile(&both)?.into_iter();
         let mut take = || made.next().expect("one kernel for each source");
         Ok(Some(Self {
             film,
-            gather: take(),
+            gather: Some(take()),
             last: take(),
+            fast: None,
             numbers: names.numbers,
             copies: None,
             world_strokes,
         }))
+    }
+
+    /// Compiles the fast half/quarter-res prepasses + direct-read full-res style kernels for `Way::Fast`.
+    pub fn new_fast(film: Film<'a>, compile: Compile) -> Result<Option<Self>, Error> {
+        if let Some(error) = Error::all(check(film.scene)) {
+            return Err(error);
+        }
+        let Some(look) = settings(film.scene, &BTreeMap::new())? else {
+            return Ok(None);
+        };
+        let source = |file: &str| {
+            let mut source = ShaderSource::file(format!("{SLANG_FOLDER}/styles/{file}.slang"))
+                .include_dir(rendom_core::SLANG_FOLDER)
+                .include_dir(SLANG_FOLDER)
+                .include_dir(format!("{SLANG_FOLDER}/styles"));
+            for (name, text) in rendom_shading::slang_files() {
+                source = source.with_file(name, text);
+            }
+            match film.scene.copy_bits() {
+                0 => source,
+                bits => source.define("COPY_BITS", bits),
+            }
+        };
+        let world_strokes = match film.scene.film.picture_strokes.as_deref() {
+            Some(file) => Some(WorldStrokeAsset::load(film.folder, file)?),
+            None => None,
+        };
+        let last_base = match &world_strokes {
+            Some(ws) => ws.define_on(source("last").define("FAST_STYLE", 1)),
+            None => source("last").define("FAST_STYLE", 1),
+        };
+        let names = |file: &Path| (film.names)(film.scene, Some(&look), file, film.folder);
+        let (last_base, names, style_text) = match film.scene.film.picture_file() {
+            Some(file) => {
+                let path = film.folder.join(file);
+                if !path.is_file() {
+                    return Err(Error::new(
+                        Failure::NotFound,
+                        "look.no_shader",
+                        format!("film.picture names {}, which is not there", path.display()),
+                        "write the file, or correct its name; it is relative to the scene file",
+                    ));
+                }
+                let last_base = last_base
+                    .with_file("film_picture.slang", include(&path))
+                    .include_dir(path.parent().unwrap_or(film.folder));
+                let n = names(&path)?;
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                (last_base, n, text)
+            }
+            None => {
+                let name = film.scene.film.picture.as_deref().unwrap_or_default();
+                let style = STYLES.iter().find(|s| s.name == name);
+                let file = style.expect("settings has seen it").file;
+                let path = std::path::PathBuf::from(format!("{SLANG_FOLDER}/styles/{file}.slang"));
+                let last_base = last_base.with_file("film_picture.slang", format!("#include \"{file}.slang\"\n"));
+                let n = names(&path)?;
+                let text = match file {
+                    "wash" => include_str!("../slang/styles/wash.slang"),
+                    "plates" => include_str!("../slang/styles/plates.slang"),
+                    "pencil" => include_str!("../slang/styles/pencil.slang"),
+                    "gouache" => include_str!("../slang/styles/gouache.slang"),
+                    "ink" => include_str!("../slang/styles/ink.slang"),
+                    _ => "",
+                }
+                .to_string();
+                (last_base, n, text)
+            }
+        };
+        let uses_colour = style_text.contains("pictureColour");
+        let uses_edges = style_text.contains("pictureEdges");
+        let uses_macro = style_text.contains("pictureMacro");
+        let last_f32 = last_base.clone().with_file("names.slang", names.text.clone());
+        let last_u8 = last_base.define("OUTPUT_U8", 1).with_file("names.slang", names.text);
+        let prep = source("fast_prep");
+        let batch = [
+            prep.clone().define("GATHER_HALF", 1),
+            prep.clone().define("EDGES_SEP", 1).define("AXIS", 0),
+            prep.clone().define("EDGES_SEP", 1).define("AXIS", 1),
+            prep.clone().define("MACRO_SEP", 1).define("AXIS", 0),
+            prep.define("MACRO_SEP", 1).define("AXIS", 1),
+            last_f32,
+            last_u8,
+        ];
+        let mut made = compile(&batch)?.into_iter();
+        let mut take = || made.next().expect("one kernel for each fast style source");
+        let gather_half = take();
+        let edges_h = take();
+        let edges_v = take();
+        let macro_h = take();
+        let macro_v = take();
+        let last = take();
+        let last_u8 = take();
+        Ok(Some(Self {
+            film,
+            gather: None,
+            last,
+            fast: Some(FastKernels {
+                gather_half,
+                edges_h,
+                edges_v,
+                macro_h,
+                macro_v,
+                last_u8,
+                uses_colour,
+                uses_edges,
+                uses_macro,
+            }),
+            numbers: names.numbers,
+            copies: None,
+            world_strokes,
+        }))
+    }
+
+    /// True if the style shader calls `pictureColour` (needs bloom + tone-curve finish beforehand).
+    pub fn wants_colour(&self) -> bool {
+        self.fast
+            .as_ref()
+            .map_or(true, |fk| fk.uses_colour)
     }
 
     /// As [`Look::with_copies`](crate::Look::with_copies).
@@ -827,7 +1044,8 @@ impl<'a> Last<'a> {
             .fog
             .expect("Look keeps the fog when film.picture is there");
         let copies = self.copies.as_ref().map_or(rest, |copies| g.buffer(copies));
-        let mut pass = Bind::new(g, "picture.gather", &self.gather)
+        let gather = self.gather.as_ref().expect("Last::new used for Full gather");
+        let mut pass = Bind::new(g, "picture.gather", gather)
             .constants("gather", &constants)
             .read("hits", seen.hits)
             .read("rest", rest)
@@ -851,50 +1069,270 @@ impl<'a> Last<'a> {
         pass.threads(m.size);
     }
 
-    /// Single-sample gather for `Way::Fast` (uses packed `FastHit`, `FastShown`, `now`, `named`, `linear`, `share`, `rest`).
+    /// Runs half-res borders + quarter-res bilateral macro prepasses for `Way::Fast` (reads packed `FastHit` / `FastShown`).
     #[allow(clippy::too_many_arguments)]
-    pub fn gather_fast(
+    fn record_fast_prep(
         &self,
         g: &mut Graph,
+        fk: &FastKernels,
         state: &FrameState,
         size: [u32; 2],
         hits: BufferId,
         shown: BufferId,
         now: BufferId,
-        named: BufferId,
         objects: u32,
-        light: BufferId,
+        linear: BufferId,
         share: BufferId,
         rest: BufferId,
-        kept: Kept,
-    ) {
-        let constants = Gather {
-            size,
-            sample: u32::MAX,
+        copies: BufferId,
+        need_edges: bool,
+        need_macro: bool,
+    ) -> ([u32; 2], [u32; 2], BufferId, BufferId) {
+        let half = [size[0].div_ceil(2), size[1].div_ceil(2)];
+        let qtr = [size[0].div_ceil(4), size[1].div_ceil(4)];
+        let half_px = u64::from(half[0]) * u64::from(half[1]);
+        let qtr_px = u64::from(qtr[0]) * u64::from(qtr[1]);
+        let focus = shot_depth_scale(self.film.scene, state);
+        let prep = FastPrep {
+            full_size: size,
+            half_size: half,
+            qtr_size: qtr,
             pixel: state.camera.pixel_size(1.0, size[1]),
-            spared: spared(self.film.scene),
-            axes: axes(state, size),
+            detail_pixel: state.camera.pixel_size(1.0, DETAIL_ROWS),
+            unit: size[1] as f32 / DETAIL_ROWS as f32,
+            focus,
             objects,
-            _pad: [0; 3],
+            _pad: 0,
+            spared: spared(self.film.scene),
         };
-        let dummy_fog = g.temp_buffer("fast style fog", 16);
-        g.fill(dummy_fog, 0);
-        let copies = self.copies.as_ref().map_or(rest, |copies| g.buffer(copies));
-        Bind::new(g, "picture.gather", &self.gather)
-            .constants("gather", &constants)
+        if !need_edges && !need_macro {
+            let dummy = g.temp_buffer("fast style dummy", 64);
+            g.fill(dummy, 0);
+            return (half, qtr, dummy, dummy);
+        }
+        let half_borders = g.temp_buffer("style half borders", BORDER * half_px);
+        let half_macro = g.temp_buffer("style half macro", MACRO_SAMPLE * half_px);
+        Bind::new(g, "picture.gather_half", &fk.gather_half)
+            .constants("prep", &prep)
             .read("hits", hits)
             .read("rest", rest)
             .read("now", now)
             .read("copy_rest", copies)
             .read("shown", shown)
-            .read("style_named", named)
-            .read("light", light)
+            .read("light", linear)
             .read("share", share)
-            .read("fog", dummy_fog)
-            .write("cells", kept.cells)
-            .write("borders", kept.borders)
-            .write("fog_sum", kept.fog)
-            .threads(size);
+            .write("half_borders", half_borders)
+            .write("half_macro", half_macro)
+            .threads(half);
+
+        let fast_edges = if need_edges {
+            let tmp = g.temp_buffer("style edges tmp", BORDER * half_px);
+            let out = g.temp_buffer("style fast edges", FAST_EDGES * half_px);
+            Bind::new(g, "picture.edges_h", &fk.edges_h)
+                .constants("prep", &prep)
+                .read("borders_in", half_borders)
+                .write("borders_out", tmp)
+                .threads(half);
+            Bind::new(g, "picture.edges_v", &fk.edges_v)
+                .constants("prep", &prep)
+                .read("borders_in", tmp)
+                .write("edges_out", out)
+                .threads(half);
+            out
+        } else {
+            let b = g.temp_buffer("style no edges", 64);
+            g.fill(b, 0);
+            b
+        };
+
+        let fast_macro = if need_macro {
+            let tmp = g.temp_buffer("style macro tmp", MACRO_SAMPLE * qtr_px);
+            let out = g.temp_buffer("style fast macro", MACRO_SAMPLE * qtr_px);
+            Bind::new(g, "picture.macro_h", &fk.macro_h)
+                .constants("prep", &prep)
+                .read("macro_in", half_macro)
+                .write("macro_out", tmp)
+                .threads(qtr);
+            Bind::new(g, "picture.macro_v", &fk.macro_v)
+                .constants("prep", &prep)
+                .read("macro_in", tmp)
+                .write("macro_out", out)
+                .threads(qtr);
+            out
+        } else {
+            let b = g.temp_buffer("style no macro", 64);
+            g.fill(b, 0);
+            b
+        };
+
+        (half, qtr, fast_edges, fast_macro)
+    }
+
+    /// Runs the full `Way::Fast` style pass directly to packed `Rgba8` (4 B/px, zero RGB32F picture or pack_rgba8 pass!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_fast_u8(
+        &self,
+        g: &mut Graph,
+        hits: BufferId,
+        shown: BufferId,
+        now: BufferId,
+        named: BufferId,
+        objects: u32,
+        finished_colour: Option<BufferId>,
+        linear: BufferId,
+        share: BufferId,
+        air: BufferId,
+        rest: BufferId,
+        state: &FrameState,
+        held: &FrameState,
+        size: [u32; 2],
+        frame: u32,
+    ) -> Result<BufferId, Error> {
+        let fk = self.fast.as_ref().expect("Last::new_fast used for Way::Fast");
+        let copies = self.copies.as_ref().map_or(rest, |copies| g.buffer(copies));
+        let need_edges = fk.uses_edges;
+        let need_macro = fk.uses_macro;
+        let (half_size, qtr_size, fast_edges, fast_macro) = self.record_fast_prep(
+            g, fk, state, size, hits, shown, now, objects, linear, share, rest, copies, need_edges, need_macro,
+        );
+        let look =
+            settings(self.film.scene, &Self::tracks(state, held))?.expect("Last::new_fast has seen it");
+        let values = list(g, "film values", &(self.numbers)(state, Some(&look)));
+        let sun = match crate::aim::key_way(self.film.scene, state)? {
+            Some([x, y, z]) => [x, y, z, 1.0],
+            None => [0.619, -0.310, 0.722, 0.0],
+        };
+        let p = state.camera.pos;
+        let constants = PictureFrame {
+            size,
+            samples: 1.0,
+            pixel: state.camera.pixel_size(1.0, DETAIL_ROWS),
+            axes: axes(state, size),
+            tick: state.tick.0 as i32,
+            frame,
+            time: (state.tick.0 as f64 / TICKS_PER_SECOND as f64) as f32,
+            spared: spared(self.film.scene),
+            unit: size[1] as f32 / DETAIL_ROWS as f32,
+            sun,
+            focus: shot_depth_scale(self.film.scene, state),
+            objects,
+            half_size,
+            qtr_size,
+            _pad2: [0; 2],
+            cam_pos: [p[0], p[1], p[2], 0.0],
+            wind: wind_drift(self.film.scene),
+        };
+        let rgba8 = g.temp_buffer("styled rgba8", 4 * u64::from(size[0]) * u64::from(size[1]));
+        let colour_buf = finished_colour.unwrap_or(linear);
+        let prepared_ws = self.world_strokes.as_ref().map(|ws| ws.prepare(g, state, size));
+        let mut pass = Bind::new(g, "picture", &fk.last_u8)
+            .constants("picture", &constants)
+            .read("finished_colour", colour_buf)
+            .read("finished_linear", linear)
+            .read("finished_share", share)
+            .read("fast_hits", hits)
+            .read("fast_shown", shown)
+            .read("fast_now", now)
+            .read("fast_named", named)
+            .read("fast_edges", fast_edges)
+            .read("fast_macro", fast_macro)
+            .read("fast_air", air)
+            .read("rest", rest)
+            .read("copy_rest", copies)
+            .read("film_values", values)
+            .write("result_rgba8", rgba8);
+        if let Some(ws) = prepared_ws {
+            pass = ws.bind(pass);
+        }
+        pass.threads(size);
+        Ok(rgba8)
+    }
+
+    /// Runs the full `Way::Fast` style pass to RGB32F `Finished` (for `GpuImage` or `FullLayers`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_fast(
+        &self,
+        g: &mut Graph,
+        hits: BufferId,
+        shown: BufferId,
+        now: BufferId,
+        named: BufferId,
+        objects: u32,
+        finished_colour: Option<BufferId>,
+        linear: BufferId,
+        share: BufferId,
+        air: BufferId,
+        rest: BufferId,
+        state: &FrameState,
+        held: &FrameState,
+        size: [u32; 2],
+        frame: u32,
+    ) -> Result<Finished, Error> {
+        let fk = self.fast.as_ref().expect("Last::new_fast used for Way::Fast");
+        let copies = self.copies.as_ref().map_or(rest, |copies| g.buffer(copies));
+        let need_edges = fk.uses_edges;
+        let need_macro = fk.uses_macro;
+        let (half_size, qtr_size, fast_edges, fast_macro) = self.record_fast_prep(
+            g, fk, state, size, hits, shown, now, objects, linear, share, rest, copies, need_edges, need_macro,
+        );
+        let look =
+            settings(self.film.scene, &Self::tracks(state, held))?.expect("Last::new_fast has seen it");
+        let values = list(g, "film values", &(self.numbers)(state, Some(&look)));
+        let sun = match crate::aim::key_way(self.film.scene, state)? {
+            Some([x, y, z]) => [x, y, z, 1.0],
+            None => [0.619, -0.310, 0.722, 0.0],
+        };
+        let p = state.camera.pos;
+        let constants = PictureFrame {
+            size,
+            samples: 1.0,
+            pixel: state.camera.pixel_size(1.0, DETAIL_ROWS),
+            axes: axes(state, size),
+            tick: state.tick.0 as i32,
+            frame,
+            time: (state.tick.0 as f64 / TICKS_PER_SECOND as f64) as f32,
+            spared: spared(self.film.scene),
+            unit: size[1] as f32 / DETAIL_ROWS as f32,
+            sun,
+            focus: shot_depth_scale(self.film.scene, state),
+            objects,
+            half_size,
+            qtr_size,
+            _pad2: [0; 2],
+            cam_pos: [p[0], p[1], p[2], 0.0],
+            wind: wind_drift(self.film.scene),
+        };
+        let bytes = 12 * u64::from(size[0]) * u64::from(size[1]);
+        let picture = g.temp_buffer("styled", bytes);
+        let styled_linear = g.temp_buffer("styled linear", bytes);
+        let colour_buf = finished_colour.unwrap_or(linear);
+        let prepared_ws = self.world_strokes.as_ref().map(|ws| ws.prepare(g, state, size));
+        let mut pass = Bind::new(g, "picture", &self.last)
+            .constants("picture", &constants)
+            .read("finished_colour", colour_buf)
+            .read("finished_linear", linear)
+            .read("finished_share", share)
+            .read("fast_hits", hits)
+            .read("fast_shown", shown)
+            .read("fast_now", now)
+            .read("fast_named", named)
+            .read("fast_edges", fast_edges)
+            .read("fast_macro", fast_macro)
+            .read("fast_air", air)
+            .read("rest", rest)
+            .read("copy_rest", copies)
+            .read("film_values", values)
+            .write("result", picture)
+            .write("result_linear", styled_linear);
+        if let Some(ws) = prepared_ws {
+            pass = ws.bind(pass);
+        }
+        pass.threads(size);
+        Ok(Finished {
+            linear: styled_linear,
+            picture,
+            share,
+        })
     }
 
     /// The tracks at this frame, with those of the plates as they were at the last even one.
@@ -943,7 +1381,12 @@ impl<'a> Last<'a> {
             unit: size[1] as f32 / DETAIL_ROWS as f32,
             sun,
             focus: shot_depth_scale(self.film.scene, state),
-            _pad: [0.0; 3],
+            objects: 0,
+            half_size: [0, 0],
+            qtr_size: [0, 0],
+            _pad2: [0; 2],
+            cam_pos: [state.camera.pos[0], state.camera.pos[1], state.camera.pos[2], 0.0],
+            wind: wind_drift(self.film.scene),
         };
         let bytes = 12 * u64::from(size[0]) * u64::from(size[1]);
         let picture = g.temp_buffer("styled", bytes);

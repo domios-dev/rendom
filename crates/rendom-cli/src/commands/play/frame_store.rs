@@ -203,6 +203,7 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
     pub fn raster(&self, frame: u32) -> Option<Raster> {
         self.raster_form(frame, Form::Full)
     }

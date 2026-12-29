@@ -4,11 +4,15 @@
 use super::shown;
 use super::words::Words;
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
+use rendom_brush::hand::{
+    Manner, ModelFocus, ModelStrokeConfig, SurfaceFlow, paint_model_strokes,
+    write_model_before_after_90_png,
+};
 use rendom_brush::{
     BUILTIN_PACKS, BlendMode, BrushKind, ModelPaintDoc, ModelStrokeRecord, ModelSurface, PALETTE,
     PLACE_WORDS, PaintDocument, PaperKind, RECIPES, StampMode, StrokeOp, StrokeRecord, TileBlend,
-    TileSpace, WashChargeSpec, cut_sheet, expand_recipe, generate_specimen_sheets,
-    write_before_after_png, write_model_before_after_png,
+    TileSpace, WashChargeSpec, cut_sheet, expand_recipe, generate_specimen_sheets, parse_colour,
+    write_before_after_png, write_model_before_after_png, write_rgba_png,
 };
 use rendom_core::{Envelope, Error, Failure};
 use rendom_scene::{Build, Scene};
@@ -688,6 +692,159 @@ pub const COMMANDS: &[Command] = &[
         next: "inspect sheet_white.png and sheet_dark.png at full size",
         needs_gpu: false,
         run: Action::Json(run_sheet),
+    },
+    Command {
+        path: &["paint", "model"],
+        topic: "paint",
+        summary: "Plan and paint directional 3-scale brush strokes directly into a 3D model's surface maps.",
+        usage: "rendom paint model MODEL.glb --out OUT.glb [--manner gouache|ink] [--strokes N] [--loose F] [--flow auto|contour|slope|vertical] [--focus X,Y,Z|part:NAME] [--part NAME] [--light X,Y,Z] [--warm C] [--mid C] [--cool C] [--atlas N] [--map-out PNG] [--mask-out PNG] [--preview PNG] [--seed N]",
+        args: &[
+            Arg {
+                name: "<model>",
+                value: "",
+                required: true,
+                unit: "GLB path",
+                default: "none (required)",
+                about: "Input static .glb model whose surface maps receive planned strokes.",
+            },
+            Arg {
+                name: "--out",
+                value: "GLB",
+                required: true,
+                unit: "GLB path",
+                default: "none (required)",
+                about: "Output .glb with painted colour, roughness, and relief normal maps.",
+            },
+            Arg {
+                name: "--manner",
+                value: "NAME",
+                required: false,
+                unit: "gouache | ink",
+                default: "gouache",
+                about: "Brush manner.",
+            },
+            Arg {
+                name: "--strokes",
+                value: "N",
+                required: false,
+                unit: "count",
+                default: "220",
+                about: "Target stroke count across big planes, middle form strokes, and fine accents.",
+            },
+            Arg {
+                name: "--loose",
+                value: "F",
+                required: false,
+                unit: "0..1",
+                default: "0.40",
+                about: "Looseness knob from exact (0) to bold and expressive (1).",
+            },
+            Arg {
+                name: "--flow",
+                value: "MODE",
+                required: false,
+                unit: "auto | contour | slope | vertical",
+                default: "auto",
+                about: "Surface stroke direction mode (auto follows curvature ridges and form contours; for land use paint_layer).",
+            },
+            Arg {
+                name: "--focus",
+                value: "TARGET",
+                required: false,
+                unit: "x,y,z or part:NAME",
+                default: "upper sunlit crest",
+                about: "Focus point in metres or named part concentrating finer strokes and accents.",
+            },
+            Arg {
+                name: "--part",
+                value: "NAME",
+                required: false,
+                unit: "material or part name",
+                default: "all materials",
+                about: "Optional material/part filter so only that part is painted.",
+            },
+            Arg {
+                name: "--light",
+                value: "X,Y,Z",
+                required: false,
+                unit: "direction vector",
+                default: "-0.58,-0.52,0.62",
+                about: "Key light direction separating warm sunlit, mid, and cool shadow tones.",
+            },
+            Arg {
+                name: "--warm",
+                value: "COLOUR",
+                required: false,
+                unit: "name or #RRGGBB",
+                default: "derived from base",
+                about: "Optional warm sunlit tone override.",
+            },
+            Arg {
+                name: "--mid",
+                value: "COLOUR",
+                required: false,
+                unit: "name or #RRGGBB",
+                default: "derived from base",
+                about: "Optional mid body tone override.",
+            },
+            Arg {
+                name: "--cool",
+                value: "COLOUR",
+                required: false,
+                unit: "name or #RRGGBB",
+                default: "derived from base",
+                about: "Optional cool shadow/crevice tone override.",
+            },
+            Arg {
+                name: "--atlas",
+                value: "N",
+                required: false,
+                unit: "pixels",
+                default: "1024",
+                about: "Square UV atlas resolution per painted material (512 to 2048).",
+            },
+            Arg {
+                name: "--map-out",
+                value: "PNG",
+                required: false,
+                unit: "PNG path",
+                default: "none",
+                about: "Optional standalone painted colour map PNG output.",
+            },
+            Arg {
+                name: "--mask-out",
+                value: "PNG",
+                required: false,
+                unit: "PNG path",
+                default: "none",
+                about: "Optional grayscale stroke coverage mask PNG (0 = quiet base, 255 = painted stroke).",
+            },
+            Arg {
+                name: "--preview",
+                value: "PNG",
+                required: false,
+                unit: "PNG path",
+                default: "none",
+                about: "Optional 2x2 before/after shaded preview PNG at 0 and 90 degrees.",
+            },
+            Arg {
+                name: "--seed",
+                value: "N",
+                required: false,
+                unit: "integer",
+                default: "901",
+                about: "Deterministic seed.",
+            },
+        ],
+        example: Example {
+            command: "rendom paint model rock.glb --out rock_painted.glb --strokes 140 --atlas 512 --seed 7",
+            needs_gpu: false,
+            expect: "writes painted rock_painted.glb with 3-scale form-following strokes and JSON summary",
+        },
+        errors: ERRORS,
+        next: "Inspect the 0 and 90 degree --preview PNG or drop the painted .glb into a scene.",
+        needs_gpu: false,
+        run: Action::Json(run_model),
     },
 ];
 
@@ -1600,4 +1757,213 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut s = path.as_os_str().to_os_string();
     s.push(suffix);
     PathBuf::from(s)
+}
+
+fn run_model(rest: &[String]) -> Envelope {
+    wrap("paint model", do_model(rest))
+}
+
+fn parse_vec3_csv(s: &str, flag: &str) -> Result<[f32; 3], Error> {
+    let vals: Vec<f32> = s
+        .split(',')
+        .map(|t| t.trim().parse::<f32>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| {
+            Error::new(
+                Failure::Usage,
+                "cli.usage",
+                format!("bad {flag} \"{s}\""),
+                format!("pass {flag} x,y,z"),
+            )
+        })?;
+    if vals.len() != 3 {
+        return Err(Error::new(
+            Failure::Usage,
+            "cli.usage",
+            format!("{flag} needs 3 comma-separated numbers, got \"{s}\""),
+            format!("pass {flag} x,y,z"),
+        ));
+    }
+    Ok([vals[0], vals[1], vals[2]])
+}
+
+fn do_model(rest: &[String]) -> Answer {
+    let cmd = COMMANDS
+        .iter()
+        .find(|c| c.path == ["paint", "model"])
+        .expect("paint model registered");
+    let words = Words::read(cmd, rest)?;
+    let [model_str] = words.exactly::<1>("<model>")?;
+    let out_str = words.get("--out").ok_or_else(|| {
+        Error::new(
+            Failure::Usage,
+            "cli.usage",
+            "missing required --out OUT.glb",
+            "pass --out <path.glb>",
+        )
+    })?;
+
+    let mut cfg = ModelStrokeConfig::default();
+    if let Some(m) = words.get("--manner") {
+        cfg.manner = Manner::parse(m).ok_or_else(|| {
+            Error::new(
+                Failure::Usage,
+                "cli.usage",
+                format!("unknown --manner \"{m}\""),
+                "use gouache or ink",
+            )
+        })?;
+    }
+    if let Some(n) = words.number::<usize>("--strokes")? {
+        cfg.strokes = n;
+    }
+    if let Some(f) = words.number::<f32>("--loose")? {
+        cfg.loose = f;
+    }
+    if let Some(fl) = words.get("--flow") {
+        cfg.flow = SurfaceFlow::parse(fl).ok_or_else(|| {
+            Error::new(
+                Failure::Usage,
+                "cli.usage",
+                format!("unknown --flow \"{fl}\""),
+                "use auto, contour, slope, or vertical",
+            )
+        })?;
+    }
+    if let Some(foc) = words.get("--focus") {
+        if let Some(part) = foc.strip_prefix("part:") {
+            cfg.focus = Some(ModelFocus::Part(part.trim().to_owned()));
+        } else {
+            cfg.focus = Some(ModelFocus::Point(parse_vec3_csv(foc, "--focus")?));
+        }
+    }
+    cfg.part_filter = words.get("--part").map(str::to_owned);
+    if let Some(l) = words.get("--light") {
+        cfg.light_dir = parse_vec3_csv(l, "--light")?;
+    }
+    if let Some(c) = words.get("--warm") {
+        cfg.tones[0] = Some(parse_colour(c)?);
+    }
+    if let Some(c) = words.get("--mid") {
+        cfg.tones[1] = Some(parse_colour(c)?);
+    }
+    if let Some(c) = words.get("--cool") {
+        cfg.tones[2] = Some(parse_colour(c)?);
+    }
+    if let Some(a) = words.number::<u32>("--atlas")? {
+        cfg.atlas_size = a;
+    }
+    let map_out = words.get("--map-out").map(PathBuf::from);
+    let mask_out = words.get("--mask-out").map(PathBuf::from);
+    let preview_out = words.get("--preview").map(PathBuf::from);
+    if let Some(s) = words.number::<u64>("--seed")? {
+        cfg.seed = s;
+    }
+
+    let t0 = std::time::Instant::now();
+    let in_path = PathBuf::from(model_str);
+    let out_path = PathBuf::from(out_str);
+    let before_mesh = rendom_model::read_any(&in_path)?;
+    let res = paint_model_strokes(&before_mesh, &cfg)?;
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                Error::new(
+                    Failure::Engine,
+                    "brush.write",
+                    format!("cannot create {}: {e}", shown(parent)),
+                    "check output permissions",
+                )
+            })?;
+        }
+    }
+    rendom_model::write(&out_path, &res.mesh)?;
+
+    let mut written_maps = Vec::new();
+    let mut written_masks = Vec::new();
+    let multi = res.materials.len() > 1;
+    let derive_mat_path = |base: &Path, mat: &str| -> PathBuf {
+        if !multi {
+            return base.to_path_buf();
+        }
+        let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or("map");
+        let ext = base.extension().and_then(|s| s.to_str()).unwrap_or("png");
+        let safe: String = mat
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        base.with_file_name(format!("{stem}_{safe}.{ext}"))
+    };
+
+    if let Some(ref mp) = map_out {
+        for m in &res.materials {
+            let p = derive_mat_path(mp, &m.material_name);
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            write_rgba_png(&p, m.size, m.size, &m.colour_rgba)?;
+            written_maps.push(shown(&p));
+        }
+    }
+    if let Some(ref kp) = mask_out {
+        for m in &res.materials {
+            let p = derive_mat_path(kp, &m.material_name);
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            write_rgba_png(&p, m.size, m.size, &m.mask_rgba)?;
+            written_masks.push(shown(&p));
+        }
+    }
+    let preview_shown = if let Some(ref pp) = preview_out {
+        if let Some(parent) = pp.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let (pb, pa) = match &res.preview_pair {
+            Some((b, a)) => (b, a),
+            None => (&before_mesh, &res.mesh),
+        };
+        write_model_before_after_90_png(pp, pb, pa, 768)?;
+        Some(shown(pp))
+    } else {
+        None
+    };
+
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let mat_names: Vec<&str> = res.materials.iter().map(|m| m.material_name.as_str()).collect();
+    let data = json!({
+        "model": shown(&in_path),
+        "out": shown(&out_path),
+        "manner": cfg.manner.name(),
+        "flow": cfg.flow.name(),
+        "loose": cfg.loose,
+        "seed": cfg.seed,
+        "materials": mat_names,
+        "strokes": res.total_strokes,
+        "by_scale": res.by_scale,
+        "coverage": res.coverage_fraction,
+        "maps": written_maps,
+        "masks": written_masks,
+        "preview": preview_shown,
+        "ms": elapsed_ms,
+    });
+
+    Ok((
+        data,
+        vec![format!(
+            "Painted {} strokes onto {} ({:.0}% coverage, {} ms) -> {}",
+            res.total_strokes,
+            mat_names.join(", "),
+            res.coverage_fraction * 100.0,
+            elapsed_ms,
+            shown(&out_path)
+        )],
+    ))
 }

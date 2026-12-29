@@ -24,7 +24,7 @@ pub use foliage::{
     BentFoliage, BoneChainWind, BoneJointWind, BoneSocketWind, BonesWindMeta, BrushObstacle,
     FOLIAGE_SCHEMA, Foliage, FoliageSpecies, FoliageVoxel, GpuWindBranch, GpuWindCorner,
     ImpostorLod, MAX_BRANCH_DEPTH, MiddleLod, NO_BRANCH, PlantKind, StormDistortion, VoxelLod,
-    WindBranch, WindCorner, WindRole, WindSample, bake_from_skeleton, eval_wind_pose,
+    WindBranch, WindCorner, WindRole, WindSample, bake_from_skeleton, carries_wind_map, eval_wind_pose,
     measure_storm_distortion,
 };
 pub use ik::{

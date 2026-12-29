@@ -58,12 +58,153 @@ struct AirSample
     float  stylise;       // 0 naturalistic .. 1 carved/painted
 };
 
-// Sub-metre solid obstacle / person capsule for potential-flow parting and Karman lee wake!
+// Sub-metre solid obstacle / walking figure node for stateless parting & swirling wake!
+// Nodes with vel_height.z == 0 are live bodies; consecutive nodes with increasing vel_height.z (age in seconds)
+// form that figure's deterministic swept walking trail (zero cross-frame state!).
 struct AirObstacleGpu
 {
-    float4 pos_radius; // xyz: foot center (world), w: radius (m)
-    float4 vel_height; // xyz: velocity (m/s), w: height (m)
+    float4 pos_radius; // xyz: foot center (world), w: body radius (m)
+    float4 vel_height; // xy: horizontal velocity (m/s), z: trail age (s, 0=live), w: figure height (m)
 };
+
+// Stateless analytical parting & counter-rotating closing vortex swirl behind walking figures!
+// Pure function of current froxel world position `p`, `fp.time`, and the deterministic swept trail buffer.
+void air_parting_wake(
+    FroxelParams fp,
+    float3 p,
+    StructuredBuffer<AirObstacleGpu> air_obstacles,
+    out float3 wake_warp,
+    out float wake_mul)
+{
+    wake_warp = float3(0.0);
+    wake_mul = 1.0;
+    uint count = (fp.flags >> 24u) & 0xffu;
+    if (count == 0u) return;
+
+    float clear_acc = 0.0;
+    float rim_acc = 0.0;
+
+    for (uint i = 0u; i < count; ++i)
+    {
+        AirObstacleGpu ob = air_obstacles[i];
+        float age = ob.vel_height.z;
+        float r = max(ob.pos_radius.w, 0.35);
+        float h = max(ob.vel_height.w, 1.0);
+        float dz = p.z - ob.pos_radius.z;
+        if (dz < -0.25 || dz > h + 0.9) continue;
+
+        float z_env = smoothstep(-0.15, 0.10, dz) * (1.0 - smoothstep(h * 0.72, h + 0.55, dz));
+        if (z_env <= 1e-4) continue;
+
+        if (age <= 1e-4)
+        {
+            // 1. LIVE WALKING/STANDING BODY: crisp cylindrical cavity + lateral potential-flow bow wave!
+            float2 rel = p.xy - ob.pos_radius.xy;
+            float d2 = dot(rel, rel);
+            float max_r = r * 4.5;
+            if (d2 < max_r * max_r)
+            {
+                float d = sqrt(max(d2, 1e-6));
+                float2 dir = rel / d;
+                float spd = length(ob.vel_height.xy);
+                float bow_r = r * (1.28 + 0.25 * saturate(spd));
+                float core = (1.0 - smoothstep(bow_r * 0.55, bow_r * 1.25, d)) * z_env;
+                clear_acc = max(clear_acc, core * 0.96);
+
+                // Push fog outward & slightly up into a rolled bow rim around legs/cloak!
+                float rim = exp(-0.5 * pow((d - bow_r * 1.32) / (r * 0.62), 2.0)) * z_env;
+                rim_acc = max(rim_acc, rim * (0.35 + 0.35 * saturate(spd / 0.8)));
+                float push = exp(-d / (r * 1.5)) * r * 1.35 * z_env;
+                wake_warp.xy -= dir * push;
+                wake_warp.z  -= rim * 0.28;
+            }
+        }
+        else if (i > 0u)
+        {
+            // 2. SWEPT TRAIL SEGMENT (prev -> ob): opens cleanly behind heels, then curls shut in twin counter-rotating vortices!
+            AirObstacleGpu prev = air_obstacles[i - 1u];
+            if (age <= prev.vel_height.z + 1e-4) continue;
+
+            float2 a = prev.pos_radius.xy;
+            float2 b = ob.pos_radius.xy;
+            float2 ab = b - a;
+            float seg_len = length(ab);
+            if (seg_len < 0.015) continue;
+
+            // Quick segment AABB early-out
+            float margin = r * 5.2;
+            float2 lo = min(a, b) - margin;
+            float2 hi = max(a, b) + margin;
+            if (p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y) continue;
+
+            // Tangent points BACKWARD along the trail (from live figure toward older wake),
+            // so `fwd = -tang` is the walking direction!
+            float2 back_dir = ab / seg_len;
+            float2 fwd_dir = -back_dir;
+            float2 right_dir = float2(fwd_dir.y, -fwd_dir.x);
+
+            float2 ap = p.xy - a;
+            float t_seg = saturate(dot(ap, back_dir) / seg_len);
+            float2 closest = a + ab * t_seg;
+            float2 diff = p.xy - closest;
+            float dist_xy = length(diff);
+            if (dist_xy > margin) continue;
+
+            // Signed lateral coordinate (+ right, - left of walking path)
+            float lat = dot(diff, right_dir);
+            float abs_lat = abs(lat);
+            float side = lat >= 0.0 ? 1.0 : -1.0;
+
+            float seg_age = lerp(prev.vel_height.z, age, t_seg);
+            float spd = max(length(lerp(prev.vel_height.xy, ob.vel_height.xy, t_seg)), seg_len / max(age - prev.vel_height.z, 0.05));
+            // Faster figures open a wider, longer-lived, stronger swirling corridor!
+            float spd_k = clamp(spd / 0.70, 0.35, 2.4);
+            float close_dur = lerp(2.8, 4.4, saturate((spd_k - 0.5) * 0.65));
+            float close_t = smoothstep(0.25, close_dur, seg_age);
+            if (close_t >= 0.995) continue;
+
+            // Corridor widens cleanly behind heels then pinches shut as the twin side vortices roll back together!
+            float w_corridor = r * (1.35 + 0.48 * spd_k) * (1.0 + 0.45 * smoothstep(0.0, 0.9, seg_age)) * (1.0 - 0.52 * close_t);
+            // Smooth S-shaped Karman oscillation of the centerline as the wake ages and curls shut!
+            float karman_phase = seg_age * (4.8 * sqrt(spd_k)) - fp.time * (2.2 * spd_k);
+            float center_meander = sin(karman_phase) * r * 0.52 * smoothstep(0.18, 1.3, seg_age) * (1.0 - close_t * 0.45);
+            float lat_eff = lat - center_meander;
+            float abs_eff = abs(lat_eff);
+            float side_eff = lat_eff >= 0.0 ? 1.0 : -1.0;
+
+            // Crisp parted channel clearing right down to dark ground behind the walking figure, knitting shut with age!
+            float channel = (1.0 - smoothstep(w_corridor * 0.42, w_corridor * 1.18, abs_eff)) * (1.0 - 0.92 * close_t) * z_env;
+            clear_acc = max(clear_acc, channel * 0.99);
+
+            // Counter-rotating twin vortex cores on the left & right parted banks rolling fog INWARD and UPWARD!
+            float bank_r = w_corridor * 1.22;
+            float bank_band = exp(-0.5 * pow((abs_eff - bank_r) / (r * 0.65), 2.0)) * z_env;
+            float swirl_life = smoothstep(0.04, 0.45, seg_age) * (1.0 - smoothstep(close_dur * 0.50, close_dur, seg_age));
+
+            // Curled-up luminous fog lips + alternating curling tendrils closing the trench (dramatic in side light!)
+            float tendril_wave = 0.55 + 0.45 * sin(karman_phase * 1.35 + side_eff * 1.57);
+            float bank_rim = bank_band * (0.95 + 0.85 * saturate(spd_k * 0.75)) * tendril_wave * (1.0 - 0.68 * close_t);
+            // Closing curl-in tongues that bridge across the trench tail as it knits shut!
+            float close_tongue = smoothstep(0.35, 0.85, close_t) * (1.0 - close_t)
+                * exp(-0.5 * pow((lat_eff - side_eff * bank_r * 0.35 * sin(karman_phase)) / (r * 0.55), 2.0)) * z_env;
+            rim_acc = max(rim_acc, bank_rim + close_tongue * 0.90 * spd_k);
+
+            // Analytical dipole curl warp on the fog noise coordinates `q`:
+            // - Outer flank drags backward with the walking figure;
+            // - Inner edge curls INWARD toward the centerline & rolls upward/downward into twin spirals!
+            float vortex_amp = swirl_life * spd_k * (1.35 + 0.75 * sin(karman_phase + side_eff * 1.57));
+            float inward_pull = smoothstep(0.22, 1.35, seg_age) * exp(-0.5 * pow((abs_eff - bank_r * 0.70) / (r * 0.85), 2.0));
+            float2 swirl_xy = -fwd_dir * (bank_band * 1.85 * vortex_amp)
+                            + right_dir * (side_eff * inward_pull * 1.95 * vortex_amp);
+            float swirl_z = (cos(karman_phase * 1.2 + abs_eff * 2.6) * 0.65 - 0.45 * bank_band) * vortex_amp * z_env;
+
+            wake_warp.xy += swirl_xy * (0.68 * z_env);
+            wake_warp.z  += swirl_z * 0.50;
+        }
+    }
+
+    wake_mul = saturate(1.0 - clear_acc) * (1.0 + rim_acc);
+}
 
 // --- Froxel depth curve: continuous from 0 at camera lens to z_far, fine near / coarse far ---
 float froxel_u_to_z(FroxelParams fp, float u)
@@ -279,7 +420,9 @@ void eval_air_volume(
     StructuredBuffer<float4> air_paths,
     StructuredBuffer<float2> air_outlines,
     inout AirSample acc,
-    inout float weight_sum)
+    inout float weight_sum,
+    float3 obstacle_warp = float3(0.0),
+    float obstacle_mul = 1.0)
 {
     float3 half_ext = max(v.half_size_radius.xyz, float3(0.05));
     uint shape = uint(round(v.center_shape.w));
@@ -374,9 +517,9 @@ void eval_air_volume(
         mask *= lerp(1.0, exp(-h_frac * 3.2 * h_fall), h_fall);
     }
 
-    // Advect noise coordinates with scene wind, upward buoyancy, and curl turbulence.
+    // Advect noise coordinates with scene wind, upward buoyancy, walking-figure curl wake, and turbulence.
     float scale = max(v.shape_params.y, 0.1);
-    float3 q = p - wind_disp * v.motion_params.x - float3(0.0, 0.0, v.motion_params.y * time);
+    float3 q = p - wind_disp * v.motion_params.x - float3(0.0, 0.0, v.motion_params.y * time) + obstacle_warp;
     uint seed = v.extra_meta.x;
     float curl_amp = v.motion_params.z;
     if (curl_amp > 0.01)
@@ -433,6 +576,7 @@ void eval_air_volume(
         float roll = smoothstep(0.05, 0.55, -wake_tear);
         density_shape *= (1.0 - 0.92 * torn) * (1.0 + 0.55 * roll);
     }
+    density_shape *= obstacle_mul;
 
     float sigma_t = max(v.albedo_dense.w * density_shape, 0.0);
     if (sigma_t <= 1e-6) return;
@@ -517,6 +661,74 @@ AirSample eval_all_air(
         if (mode == AIR_MODE_CLOUD) continue;
         if (mode == AIR_MODE_FOG && fp.terrain_bounds.z > 0.0 && volumes[i].vertical_params.x > 0.35) continue;
         eval_air_volume(volumes[i], p, fp.time, wind4.xyz, wind4.w, air_paths, air_outlines, acc, w_sum);
+    }
+
+    if (w_sum > 1e-7)
+    {
+        float inv_w = 1.0 / w_sum;
+        acc.phase_g       *= inv_w;
+        acc.phase_back    *= inv_w;
+        acc.multi_scatter *= inv_w;
+        acc.shadow_weight *= inv_w;
+        acc.ambient_scale *= inv_w;
+        acc.stylise       *= inv_w;
+    }
+    return acc;
+}
+
+// Froxel-inject entry point with stateless swept-path obstacle parting & closing vortex swirls!
+AirSample eval_all_air_with_wake(
+    LookStage st,
+    FroxelParams fp,
+    float3 p,
+    float3 cell_step,
+    StructuredBuffer<AirVolumeGpu> volumes,
+    StructuredBuffer<float4> air_paths,
+    StructuredBuffer<float2> air_outlines,
+    StructuredBuffer<AirObstacleGpu> air_obstacles)
+{
+    AirSample acc = {};
+    float w_sum = 0.0;
+
+    float4 wind4 = float4(fp.wind_drift * fp.time, 0.0);
+#if FOG_WIND
+    wind4 = fog_wind_sample(p);
+#endif
+
+    float3 obs_warp;
+    float obs_mul;
+    air_parting_wake(fp, p, air_obstacles, obs_warp, obs_mul);
+
+    if (fp.global_fog != 0u)
+    {
+        Fog f = st.fog;
+        float profile_light = 1.0;
+        float3 pw = p + obs_warp;
+        float layer_d = max(0.0, fog_layer(f, pw.z) + fog_uneven(f, pw, fp.time, cell_step, profile_light)) * obs_mul;
+        float d = max(0.0, f.haze + layer_d);
+        if (d > 1e-6)
+        {
+            float body = saturate(layer_d / max(d, 1e-9));
+            float3 fog_albedo = float3(0.86, 0.90, 0.96) * (0.20 + 0.80 * body) * max(f.key, 0.05);
+            acc.scatter_coeff += fog_albedo * d;
+            acc.sigma_t       += d;
+            acc.emission      += f.colour * d;
+            acc.phase_g       += f.forward * d;
+            acc.phase_back    += -0.15 * d;
+            acc.multi_scatter += 0.80 * d;
+            acc.shadow_weight += 0.25 * d;
+            acc.ambient_scale += f.glow * profile_light * d;
+            w_sum             += d;
+        }
+    }
+
+    for (uint i = 0u; i < fp.volume_count; ++i)
+    {
+        if (uint(round(volumes[i].center_shape.w)) == AIR_SHAPE_RIBBON) continue;
+        uint mode = uint(round(volumes[i].ember_params.w));
+        if (mode == AIR_MODE_CLOUD) continue;
+        if (mode == AIR_MODE_FOG && fp.terrain_bounds.z > 0.0 && volumes[i].vertical_params.x > 0.35) continue;
+        eval_air_volume(volumes[i], p, fp.time, wind4.xyz, wind4.w, air_paths, air_outlines, acc, w_sum, obs_warp, obs_mul);
     }
 
     if (w_sum > 1e-7)

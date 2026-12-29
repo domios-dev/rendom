@@ -185,6 +185,8 @@ param_block! {
         gloss:  number "share", 0.0 to 1.0, [0.15], "how much the glass mirrors what is before it: 0 dull, 1 bare window glass";
         cast:   number "1", 0.0 to 100.0, [1.0], "light on what is around it against the brightness of the picture: 1 as a real screen, 10 for a dark film that is to light a room, 0 it only glows";
         frame:  colour "linear", 0.0 to 1.0, [[0.012, 0.012, 0.013]], "colour of its back and its sides";
+        offset_x: number "screens", -100.0 to 100.0, [0.0], "shifts the picture horizontally across the face; a track slides it like a scroll";
+        offset_y: number "screens", -100.0 to 100.0, [0.0], "shifts the picture vertically along the face; a track slides it like a scroll";
     }
 }
 param_block! {

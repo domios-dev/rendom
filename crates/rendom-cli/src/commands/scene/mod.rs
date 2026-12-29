@@ -1673,10 +1673,10 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "cloth"],
         topic: "wind",
-        summary: "Edit cloth chains.",
-        usage: "rendom scene cloth (show OBJ | add OBJ NAME bones=ROOT,TIP kind=... | add OBJ --auto | set OBJ NAME KEY=VALUE... | rm OBJ NAME) [--by NAME] [--scene FILE]",
+        summary: "Edit cloth chains and dress a coated/scarfed figure in one step.",
+        usage: "rendom scene cloth (show OBJ | add OBJ NAME bones=ROOT,TIP kind=... | add OBJ --auto | set OBJ NAME KEY=VALUE... | setup OBJ KEY=VALUE... | dress OBJ [clip=CLIP] [pose=S] [direction=DEG] [wind=PRESET|M_S] [stream=M_S] [coat_width=RATIO] [lag=STEP] [max_bend=DEG] | rm OBJ NAME) [--by NAME] [--scene FILE]",
         args: &[
-            Arg { name: "<args...>", value: "", required: true, unit: "VERB OBJECT [NAME] [KEY=VALUE...]", default: "none", about: "List bones from root to tip, e.g. bones=wool_0,wool_1. Choose kind=heavy_wool or kind=light_scarf." },
+            Arg { name: "<args...>", value: "", required: true, unit: "VERB OBJECT [NAME] [KEY=VALUE...]", default: "none", about: "List bones from root to tip, e.g. bones=wool_0,wool_1. Choose kind=heavy_wool or kind=light_scarf. Use `dress OBJ` to auto-add chains and set clip/pose, wind direction, scarf stream/lag/max_bend, and coat_width in one call." },
             Arg { name: "--by", value: "NAME", required: false, unit: "your own short name", default: "none", about: "Required for changes." },
             Arg { name: "--auto", value: "", required: false, unit: "switch", default: "off", about: "Discover coat and scarf chains by bone name." },
             BASE_REV, EXPECT_REV, DRY_RUN, SCENE, TIME,

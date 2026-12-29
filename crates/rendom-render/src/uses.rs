@@ -36,6 +36,7 @@ use rendom_scene::{
 use rendom_sim::Bake;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::path::Path;
 
 /// Part of every identity: with another way of calculating, old frames are outdated.
 const WAY: &[u8] = b"values by use, 2";
@@ -105,7 +106,8 @@ impl FrameInputs<'_> {
             .into_iter()
             .map(|object| (object, object.pieces().or_else(|| object.points())))
             .collect();
-        let parts = parts(self.scene, &tables, self.caches, &self.time.strikes)?;
+        let folder = self.pictures.film_folder.as_deref();
+        let parts = parts(self.scene, &tables, self.caches, &self.time.strikes, folder)?;
         let common = Digest::of_parts([
             ("way", WAY),
             ("engine", self.engine.as_bytes()),
@@ -299,6 +301,7 @@ fn parts<'a>(
     tables: &'a Tables<'a>,
     caches: &[Bake],
     strikes: &Strikes,
+    folder: Option<&Path>,
 ) -> Result<Parts<'a>, Error> {
     let (film, looks) = (&scene.film, &scene.looks);
     let Film {
@@ -367,7 +370,7 @@ fn parts<'a>(
     };
     // Puff positions, swaying copies, and wind-mapped foliage meshes depend on the scene wind field.
     let wind = scene.wind.as_ref().filter(|_| rendom_look::inherits_fog_wind(scene) || tables.iter().any(|(object, table)| {
-        matches!(&object.build, Build::Mesh { .. })
+        sways(scene, object, folder)
             || (matches!(&object.build, Build::Points { .. })
                 && table.as_ref().is_some_and(|(table, graph)| table.rows() > 0 && inherits_air(table, graph)))
             || matches!(&object.build, Build::Copies { .. })
@@ -415,6 +418,15 @@ fn parts<'a>(
         points: things.iter().any(|thing| thing.points),
         things,
     })
+}
+
+/// Wind moves it on the card: its own mesh, or a mesh it copies, carries a wind map.
+fn sways(scene: &Scene, object: &Object, folder: Option<&Path>) -> bool {
+    let mapped = |build: &Build| {
+        matches!(build, Build::Mesh { file, .. }
+            if rendom_mesh::carries_wind_map(&folder.map_or_else(|| file.into(), |folder| folder.join(file))))
+    };
+    mapped(&object.build) || models_of(scene, object).into_iter().flatten().any(|inner| mapped(&inner.build))
 }
 
 /// The models an object copies, in the order in which `variant` counts them.

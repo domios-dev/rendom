@@ -11,8 +11,9 @@
 
 use super::mould::VolumeAssets;
 use crate::shaders::Shaders;
+use crate::simple::geometry::Geometry;
 use rendom_core::math::{Vec3, add, rotate};
-use rendom_core::{Error, Failure};
+use rendom_core::{Error, Failure, Strikes, Tick};
 use rendom_geometry::RasterData;
 use rendom_gpu::{
     BlendMode, ClearColor, CompareOp, Device, Filter, Format, GraphicsPipeline,
@@ -20,7 +21,7 @@ use rendom_gpu::{
 };
 use rendom_graph::{BufferId, DrawBuilder, Graph as Passes, ImageId, Runner};
 use rendom_look::{FastStage, Look, with_library};
-use rendom_scene::{Build, FrameState, Scene};
+use rendom_scene::{Build, FrameState, Scene, WorldBox, object_pose_at, turn_from_angles};
 use rendom_shader::{ShaderSource, Stage};
 use std::path::Path;
 
@@ -72,8 +73,11 @@ pub(crate) struct AirObstacleGpu {
     pub vel_height: [f32; 4],
 }
 
-/// Maximum solid obstacles / figures generating potential-flow parting and Karman wakes.
-const MAX_AIR_OBSTACLES: usize = 16;
+/// Maximum obstacle + swept-wake trail nodes generating stateless fog parting and Karman swirls.
+const MAX_AIR_OBSTACLES: usize = 64;
+
+/// Deterministic past-time offsets (seconds) sampled per moving figure to build a stateless wake trail.
+const WAKE_TRAIL_AGES: [f32; 10] = [0.0, 0.28, 0.58, 0.92, 1.30, 1.72, 2.20, 2.75, 3.35, 4.00];
 
 /// One spine segment of an alpha-blended volumetric air ribbon sheet (crest sand plume or ground sand snake).
 #[repr(C)]
@@ -307,6 +311,8 @@ impl FroxelAir {
         &self,
         passes: &mut Passes,
         scene: &Scene,
+        strikes: &Strikes,
+        geometry: &Geometry,
         state: &FrameState,
         size: [u32; 2],
         cam_forward: Vec3,
@@ -317,7 +323,7 @@ impl FroxelAir {
         sparams: &impl bytemuck::NoUninit,
         light_grid: Option<&super::light_grid::LightGridBinding>,
     ) -> Result<FroxelOutputs, Error> {
-        let packed = pack_volumes(scene, state, &self.assets)?;
+        let packed = pack_volumes(scene, strikes, geometry, state, &self.assets)?;
 
         let global_fog = scene.looks.iter().any(|(name, look)| {
             matches!(look.kind.as_str(), "air.fog" | "air.cold_fog")
@@ -352,7 +358,7 @@ impl FroxelAir {
         let cloud_step: u32 = if is_4k { 4 } else { 2 };
         let cloud_dims = [size[0].div_ceil(cloud_step), size[1].div_ceil(cloud_step)];
 
-        let z_far = packed.max_near_extent.clamp(48.0, 320.0);
+        let z_far = packed.max_near_extent.clamp(24.0, 320.0);
         let k: f32 = 160.0;
         let log_k = k.ln();
 
@@ -515,15 +521,19 @@ impl FroxelAir {
             {
                 let mut p = passes.pass("froxel inject", &self.inject);
                 p = bind_optional_common(p, &self.inject, stage);
-                p.constants("fp", &params)
+                p = p
+                    .constants("fp", &params)
                     .read("stage", stage.stage)
                     .read("volumes", volumes_buf)
                     .read("air_paths", paths_buf)
                     .read("air_outlines", outlines_buf)
                     .write("out_media", media)
                     .write("out_emit", emit)
-                    .write("out_extra", extra)
-                    .threads(dims);
+                    .write("out_extra", extra);
+                if self.inject.layout().param("air_obstacles").is_some() {
+                    p = p.read("air_obstacles", obstacles_buf);
+                }
+                p.threads(dims);
             }
             {
                 let mut p = passes.pass("froxel light", &self.light);
@@ -848,6 +858,8 @@ struct PackedVolumes {
 
 fn pack_volumes(
     scene: &Scene,
+    strikes: &Strikes,
+    geometry: &Geometry,
     state: &FrameState,
     assets: &VolumeAssets,
 ) -> Result<PackedVolumes, Error> {
@@ -1097,6 +1109,40 @@ fn pack_volumes(
             }
         }
     }
+    let now_sec = state.tick.seconds() as f32;
+    let eval_world_box_at = |obj: &rendom_scene::Object, sec: f32| -> WorldBox {
+        let tick = Tick((f64::from(sec.max(0.0)) * 48_000.0).round() as i64);
+        if let Ok(Some(pose)) = object_pose_at(obj, strikes, tick) {
+            let turn = turn_from_angles(pose.yaw, pose.pitch, pose.roll);
+            let base = obj.body();
+            let size = [
+                base[0] * pose.scale[0],
+                base[1] * pose.scale[1],
+                base[2] * pose.scale[2],
+            ];
+            return WorldBox {
+                middle: pose.pos,
+                turn,
+                size,
+            };
+        }
+        if (sec - now_sec).abs() < 1e-4 {
+            if let Some(wb) = state
+                .objects
+                .iter()
+                .find(|s| s.name == obj.name)
+                .and_then(|s| s.space().ok())
+            {
+                return wb;
+            }
+        }
+        WorldBox {
+            middle: obj.at,
+            turn: obj.turn(),
+            size: obj.body(),
+        }
+    };
+
     for obj in scene.by_name() {
         if obj.hidden || obstacles.len() >= MAX_AIR_OBSTACLES {
             continue;
@@ -1109,21 +1155,56 @@ fn pack_volumes(
         if !is_person && !is_wake {
             continue;
         }
-        let (center, size) = match state
-            .objects
-            .iter()
-            .find(|s| s.name == obj.name)
-            .and_then(|s| s.space().ok())
-        {
-            Some(wb) => (wb.middle, wb.size),
-            None => (obj.at, obj.size),
+        let wb_now = eval_world_box_at(obj, now_sec);
+        let radius = (0.5 * wb_now.size[0].max(wb_now.size[1])).clamp(0.38, 12.0);
+        let height = wb_now.size[2].max(0.5);
+
+        let foot_at = |sec: f32| -> Vec3 {
+            let wb = eval_world_box_at(obj, sec);
+            if let Some(root_foot) = geometry.actor_root_world_at(obj.name.as_str(), state, wb, sec) {
+                return root_foot;
+            }
+            [wb.middle[0], wb.middle[1], wb.middle[2] - 0.5 * wb.size[2]]
         };
-        let radius = (0.5 * size[0].max(size[1])).clamp(0.38, 12.0);
-        let foot_z = center[2] - 0.5 * size[2];
-        obstacles.push(AirObstacleGpu {
-            pos_radius: [center[0], center[1], foot_z, radius],
-            vel_height: [0.0, 0.0, 0.0, size[2].max(0.5)],
-        });
+
+        let p_now = foot_at(now_sec);
+        // Check if this figure actually moves (either via keys or skinned root motion) before emitting a full trail.
+        let p_prev = foot_at((now_sec - 0.35).max(0.0));
+        let p_earlier = foot_at((now_sec - 1.50).max(0.0));
+        let moved = ((p_now[0] - p_prev[0]).hypot(p_now[1] - p_prev[1]) > 0.01)
+            || ((p_now[0] - p_earlier[0]).hypot(p_now[1] - p_earlier[1]) > 0.02);
+
+        if moved && obstacles.len() + WAKE_TRAIL_AGES.len() <= MAX_AIR_OBSTACLES {
+            let mut trail_pts = [[0.0f32; 3]; WAKE_TRAIL_AGES.len()];
+            for (k, &age) in WAKE_TRAIL_AGES.iter().enumerate() {
+                trail_pts[k] = foot_at((now_sec - age).max(0.0));
+            }
+            for (k, &age) in WAKE_TRAIL_AGES.iter().enumerate() {
+                let (vx, vy) = if k + 1 < WAKE_TRAIL_AGES.len() {
+                    let dt = (WAKE_TRAIL_AGES[k + 1] - age).max(0.05);
+                    (
+                        (trail_pts[k][0] - trail_pts[k + 1][0]) / dt,
+                        (trail_pts[k][1] - trail_pts[k + 1][1]) / dt,
+                    )
+                } else {
+                    let dt = (age - WAKE_TRAIL_AGES[k - 1]).max(0.05);
+                    (
+                        (trail_pts[k - 1][0] - trail_pts[k][0]) / dt,
+                        (trail_pts[k - 1][1] - trail_pts[k][1]) / dt,
+                    )
+                };
+                let p = trail_pts[k];
+                obstacles.push(AirObstacleGpu {
+                    pos_radius: [p[0], p[1], p[2], radius],
+                    vel_height: [vx, vy, age, height],
+                });
+            }
+        } else {
+            obstacles.push(AirObstacleGpu {
+                pos_radius: [p_now[0], p_now[1], p_now[2], radius],
+                vel_height: [0.0, 0.0, 0.0, height],
+            });
+        }
     }
 
     Ok(PackedVolumes {
