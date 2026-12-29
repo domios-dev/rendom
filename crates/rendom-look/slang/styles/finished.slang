@@ -472,7 +472,8 @@ public InkMacroInfo pictureInkMacro(int2 p, Part part)
     float a0_max = max(a0.r, max(a0.g, a0.b));
     float a0_min = min(a0.r, min(a0.g, a0.b));
     bool is_red = ((a0_max - a0_min) / max(a0_max, 1e-3)) > 0.35 && (a0.r - max(a0.g, a0.b)) > 0.08;
-    bool is_dark = a0_val <= 0.35 && !is_red;
+    bool is_foliage = (picture.focus > 8.0) && !is_red && (a0_val <= 0.72) && ((a0.g - max(a0.r, a0.b)) > 0.06);
+    bool is_dark = (a0_val <= 0.35 && !is_red) || is_foliage;
     float depth_tol = max(0.11 * part.depth, 0.03 * picture.focus);
 
 #if FAST_STYLE
@@ -499,7 +500,9 @@ public InkMacroInfo pictureInkMacro(int2 p, Part part)
             if (!is_dark && ms.object != part.object) continue;
             float dd = abs(ms.depth - part.depth) / depth_tol;
             if (dd > 2.2) continue;
-            float w_col = smoothstep(0.36, 0.14, length(ms.albedo - a0));
+            float w_col = is_dark
+                ? smoothstep(0.58, 0.18, length(ms.albedo - a0))
+                : smoothstep(0.36, 0.14, length(ms.albedo - a0));
             if (w_col <= 0.001) continue;
             float3 nq = normalize(ms.normal + 1e-6);
             float w_ang = is_dark
@@ -532,7 +535,9 @@ public InkMacroInfo pictureInkMacro(int2 p, Part part)
                 if (ms.object == 0u || ms.depth < 0.0) continue;
                 float dd = abs(ms.depth - part.depth) / (depth_tol * 1.5);
                 if (dd > 2.2) continue;
-                float w_col = smoothstep(0.36, 0.14, length(ms.albedo - a0));
+                float w_col = is_dark
+                ? smoothstep(0.58, 0.18, length(ms.albedo - a0))
+                : smoothstep(0.36, 0.14, length(ms.albedo - a0));
                 if (w_col <= 0.001) continue;
                 float w = w_col * exp(-1.5 * dd * dd);
                 n_sum += w * normalize(ms.normal + 1e-6);

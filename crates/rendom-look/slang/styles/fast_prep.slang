@@ -164,6 +164,80 @@ void main(uint3 id : SV_DispatchThreadID)
     half_borders[half_at] = b;
 
     MacroSample m;
+#if INK_GATHER
+    // Ink look only: average ALL 4 full-res pixels in the 2x2 cell cleanly (median/majority depth rather than
+    // nearest-depth `min_d`, so a single 1-px hanging rope or leaf pixel never hijacks 3 rock pixels behind it!).
+    Side qhs[4];
+    uint qats[4];
+    int solid_cnt = 0;
+    [unroll]
+    for (uint i = 0u; i < 4u; ++i)
+    {
+        uint2 q = min(fp + uint2(i & 1u, i >> 1u), prep.full_size - 1u);
+        qats[i] = q.y * prep.full_size.x + q.x;
+        qhs[i] = side_of(qats[i]);
+        if (qhs[i].distance >= 0.0) solid_cnt += 1;
+    }
+
+    if (solid_cnt == 0)
+    {
+        m = { float3(0), -1.0, float3(0), 0.0, light[full_at], 0u };
+    }
+    else
+    {
+        // Pick the solid sample with the most depth-compatible neighbors in the 2x2 cell (majority surface,
+        // breaking ties by farthest/background mass when 1 stray foreground rope pixel overlaps 1+ rock pixels).
+        uint best_i = 0u;
+        int best_peers = -1;
+        float best_d = -1.0;
+        [unroll]
+        for (uint i = 0u; i < 4u; ++i)
+        {
+            if (qhs[i].distance < 0.0) continue;
+            float dtol = max(0.11 * qhs[i].distance, 0.03 * prep.focus);
+            int peers = 0;
+            [unroll]
+            for (uint j = 0u; j < 4u; ++j)
+            {
+                if (qhs[j].distance >= 0.0 && abs(qhs[j].distance - qhs[i].distance) <= dtol * 1.6)
+                    peers += 1;
+            }
+            if (peers > best_peers || (peers == best_peers && qhs[i].distance > best_d))
+            {
+                best_peers = peers;
+                best_d = qhs[i].distance;
+                best_i = i;
+            }
+        }
+        Side seed_h = qhs[best_i];
+        float d_tol_h = max(0.11 * seed_h.distance, 0.03 * prep.focus);
+        float3 n_acc = float3(0.0);
+        float3 a_acc = float3(0.0);
+        float  s_acc = 0.0;
+        float3 l_acc = float3(0.0);
+        float  d_acc = 0.0;
+        float  w_acc = 0.0;
+        [unroll]
+        for (uint i = 0u; i < 4u; ++i)
+        {
+            if (qhs[i].distance < 0.0) continue;
+            float dd = abs(qhs[i].distance - seed_h.distance) / d_tol_h;
+            if (dd > 1.8) continue;
+            float3 alb_lin = max(fastPrepUnpackHalf4(shown[qats[i]].colour_rough).xyz, float3(0.0));
+            float3 alb = pow(saturate(alb_lin), 1.0 / 2.2);
+            float w = exp(-2.0 * dd * dd);
+            n_acc += w * normalize(qhs[i].normal + 1e-6);
+            a_acc += w * alb;
+            s_acc += w * share[qats[i]];
+            l_acc += w * light[qats[i]];
+            d_acc += w * qhs[i].distance;
+            w_acc += w;
+        }
+        float inv_w = 1.0 / max(w_acc, 1e-5);
+        float3 n_avg = length(n_acc) > 1e-5 ? normalize(n_acc) : normalize(seed_h.normal + 1e-6);
+        m = { n_avg, d_acc * inv_w, a_acc * inv_w, s_acc * inv_w, l_acc * inv_w, seed_h.object };
+    }
+#else
     if (sky)
     {
         m = { float3(0), -1.0, float3(0), 0.0, light[full_at], 0u };
@@ -174,6 +248,7 @@ void main(uint3 id : SV_DispatchThreadID)
         float3 alb = pow(saturate(alb_lin), 1.0 / 2.2);
         m = { normalize(h.normal + 1e-6), h.distance, alb, share[full_at], light[full_at], h.object };
     }
+#endif
     half_macro[half_at] = m;
 }
 #endif
@@ -429,6 +504,13 @@ bool  ink_macro_is_red(float3 c)
     return sat > 0.35 && (c.r - max(c.g, c.b)) > 0.08;
 }
 
+bool  ink_macro_is_foliage(float3 c, float focus)
+{
+    if (focus <= 8.0) return false;
+    float v = ink_macro_luma(c);
+    return v <= 0.72 && !ink_macro_is_red(c) && (c.g - max(c.r, c.b)) > 0.06;
+}
+
 [shader("compute")] [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -443,38 +525,73 @@ void main(uint3 id : SV_DispatchThreadID)
     uint out_at = id.y * prep.qtr_size.x + id.x;
 
 #if AXIS == 0
-    MacroSample m_seed = macro_in[uint(center.y) * src_size.x + uint(center.x)];
-    if (m_seed.object == 0u || m_seed.depth < 0.0)
+    // Pick majority-depth solid sample among all 4 half-res taps (never letting 1 thin foreground rope hijack
+    // 3 rock pixels behind it, and never dropping to sky unless all 4 taps are sky!).
+    MacroSample taps[4];
+    int solid4 = 0;
+    [unroll]
+    for (uint ti = 0u; ti < 4u; ++ti)
     {
-        macro_out[out_at] = m_seed;
+        int2 qs = min(center + int2(int(ti & 1u), int(ti >> 1u)), int2(src_size) - 1);
+        taps[ti] = macro_in[uint(qs.y) * src_size.x + uint(qs.x)];
+        if (taps[ti].object != 0u && taps[ti].depth >= 0.0) solid4 += 1;
+    }
+    if (solid4 == 0)
+    {
+        macro_out[out_at] = taps[0];
         return;
     }
+    uint best_ti = 0u;
+    int best_p4 = -1;
+    float best_d4 = -1.0;
+    [unroll]
+    for (uint ti = 0u; ti < 4u; ++ti)
+    {
+        if (taps[ti].object == 0u || taps[ti].depth < 0.0) continue;
+        float dt4 = max(0.11 * taps[ti].depth, 0.03 * prep.focus);
+        int peers = 0;
+        [unroll]
+        for (uint tj = 0u; tj < 4u; ++tj)
+        {
+            if (taps[tj].object != 0u && taps[tj].depth >= 0.0 && abs(taps[tj].depth - taps[ti].depth) <= dt4 * 1.6)
+                peers += 1;
+        }
+        if (peers > best_p4 || (peers == best_p4 && taps[ti].depth > best_d4))
+        {
+            best_p4 = peers;
+            best_d4 = taps[ti].depth;
+            best_ti = ti;
+        }
+    }
+    MacroSample m_seed = taps[best_ti];
     float3 n_seed = normalize(m_seed.normal + 1e-6);
     float a_seed_val = ink_macro_luma(m_seed.albedo);
-    bool seed_dark = a_seed_val <= 0.35 && !ink_macro_is_red(m_seed.albedo);
+    bool seed_dark = (a_seed_val <= 0.35 && !ink_macro_is_red(m_seed.albedo))
+                  || ink_macro_is_foliage(m_seed.albedo, prep.focus);
     float d_tol0 = max(0.11 * m_seed.depth, 0.03 * prep.focus);
 
-    float3 n0_acc = n_seed;
-    float3 a0_acc = m_seed.albedo;
-    float  s0_acc = m_seed.share;
-    float3 l0_acc = m_seed.light;
-    float  d0_acc = m_seed.depth;
-    float  w0_acc = 1.0;
+    float3 n0_acc = float3(0.0);
+    float3 a0_acc = float3(0.0);
+    float  s0_acc = 0.0;
+    float3 l0_acc = float3(0.0);
+    float  d0_acc = 0.0;
+    float  w0_acc = 0.0;
     [unroll]
     for (int dy0 = 0; dy0 <= 1; ++dy0)
     {
         [unroll]
         for (int dx0 = 0; dx0 <= 1; ++dx0)
         {
-            if (dx0 == 0 && dy0 == 0) continue;
             int2 q0 = min(center + int2(dx0, dy0), int2(src_size) - 1);
             MacroSample mq0 = macro_in[uint(q0.y) * src_size.x + uint(q0.x)];
             if (mq0.object == 0u || mq0.depth < 0.0) continue;
             float dd0 = abs(mq0.depth - m_seed.depth) / d_tol0;
             if (dd0 > 2.0) continue;
             if (!seed_dark && mq0.object != m_seed.object) continue;
-            if (seed_dark && (ink_macro_is_red(mq0.albedo) || ink_macro_luma(mq0.albedo) > 0.38)) continue;
-            float w_col0 = smoothstep(0.32, 0.12, length(mq0.albedo - m_seed.albedo));
+            if (seed_dark && (ink_macro_is_red(mq0.albedo) || (ink_macro_luma(mq0.albedo) > 0.38 && !ink_macro_is_foliage(mq0.albedo, prep.focus)))) continue;
+            float w_col0 = seed_dark
+                ? smoothstep(0.55, 0.18, length(mq0.albedo - m_seed.albedo))
+                : smoothstep(0.32, 0.12, length(mq0.albedo - m_seed.albedo));
             if (w_col0 <= 0.001) continue;
             float3 nq0 = normalize(mq0.normal + 1e-6);
             float w_ang0 = seed_dark
@@ -490,13 +607,13 @@ void main(uint3 id : SV_DispatchThreadID)
             w0_acc += w0;
         }
     }
-    float inv_w0 = 1.0 / w0_acc;
+    float inv_w0 = 1.0 / max(w0_acc, 1e-5);
     MacroSample m0 = {
         length(n0_acc) > 1e-5 ? normalize(n0_acc) : n_seed,
-        d0_acc * inv_w0,
-        a0_acc * inv_w0,
-        s0_acc * inv_w0,
-        l0_acc * inv_w0,
+        w0_acc > 1e-4 ? d0_acc * inv_w0 : m_seed.depth,
+        w0_acc > 1e-4 ? a0_acc * inv_w0 : m_seed.albedo,
+        w0_acc > 1e-4 ? s0_acc * inv_w0 : m_seed.share,
+        w0_acc > 1e-4 ? l0_acc * inv_w0 : m_seed.light,
         m_seed.object
     };
 #else
@@ -512,7 +629,7 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 a0 = m0.albedo;
     float a0_val = ink_macro_luma(a0);
     bool is_red = ink_macro_is_red(a0);
-    bool is_dark = a0_val <= 0.35 && !is_red;
+    bool is_dark = (a0_val <= 0.35 && !is_red) || ink_macro_is_foliage(a0, prep.focus);
 
     // World/depth-tied filter radius: larger on near rocks, steady in camera motion.
     float depth_scale = clamp(sqrt(prep.focus / max(m0.depth, 0.08 * prep.focus)), 0.55, 1.50);
@@ -529,23 +646,77 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 a_sum = a0;
     float  w_all = 1.0;
 
+#if AXIS == 0
+    // Step EVERY contiguous half-res pixel (never skipping every other column with `k * 2`, which caused
+    // 12 Hz Nyquist even/odd aliasing on 2-px ropes, rock overhangs, and vines moving at 2 px/frame!).
+    int h_reach = reach * 2;
+    float h_rad = radius_q * 2.0;
+    float h_inv_win = 1.0 / float(h_reach + 1);
+    for (int k = -h_reach; k <= h_reach; ++k)
+    {
+        if (k == 0) continue;
+        // Average both vertical rows (center.y and center.y + 1) of the 2x2 band for true 2D pre-filtering!
+        int2 q = clamp(center + int2(k, 0), int2(0), int2(src_size) - 1);
+        MacroSample mq = macro_in[uint(q.y) * src_size.x + uint(q.x)];
+        int2 q_b = clamp(center + int2(k, 1), int2(0), int2(src_size) - 1);
+        MacroSample mq_b = macro_in[uint(q_b.y) * src_size.x + uint(q_b.x)];
+        if (mq.object == 0u || mq.depth < 0.0) mq = mq_b;
+        else if (mq_b.object != 0u && mq_b.depth >= 0.0 && abs(mq_b.depth - mq.depth) <= depth_tol)
+        {
+            mq.normal = normalize(mq.normal + mq_b.normal + 1e-6);
+            mq.depth  = 0.5 * (mq.depth + mq_b.depth);
+            mq.albedo = 0.5 * (mq.albedo + mq_b.albedo);
+            mq.share  = 0.5 * (mq.share + mq_b.share);
+            mq.light  = 0.5 * (mq.light + mq_b.light);
+        }
+        if (mq.object == 0u || mq.depth < 0.0) continue;
+        float dd = abs(mq.depth - m0.depth) / depth_tol;
+        if (dd > 2.0) continue;
+
+        if (!is_dark && mq.object != m0.object) continue;
+        if (is_dark && (ink_macro_is_red(mq.albedo) || (ink_macro_luma(mq.albedo) > 0.38 && !ink_macro_is_foliage(mq.albedo, prep.focus)))) continue;
+
+        float w_col = is_dark
+            ? smoothstep(0.55, 0.18, length(mq.albedo - a0))
+            : smoothstep(0.32, 0.12, length(mq.albedo - a0));
+        if (w_col <= 0.001) continue;
+
+        float3 nq = normalize(mq.normal + 1e-6);
+        float w_ang = is_dark
+            ? lerp(0.55, 1.0, smoothstep(-0.55, 0.35, dot(n0, nq)))
+            : smoothstep(0.25, 0.58, dot(n0, nq));
+        if (w_ang <= 0.001) continue;
+
+        float fk = float(k);
+        float t = fk / h_rad;
+        float tw = abs(fk) * h_inv_win;
+        float win = max(1.0 - tw * tw, 0.0);
+        float w_spatial = exp(-1.25 * t * t) * win;
+        float w = w_ang * w_col * exp(-2.5 * dd * dd) * w_spatial;
+
+        n_sum += w * nq;
+        d_sum += w * mq.depth;
+        s_sum += w * mq.share;
+        l_sum += w * mq.light;
+        a_sum += w * mq.albedo;
+        w_all += w;
+    }
+#else
     for (int k = -reach; k <= reach; ++k)
     {
         if (k == 0) continue;
-#if AXIS == 0
-        int2 q = clamp(center + int2(k * 2, 0), int2(0), int2(src_size) - 1);
-#else
         int2 q = clamp(center + int2(0, k), int2(0), int2(src_size) - 1);
-#endif
         MacroSample mq = macro_in[uint(q.y) * src_size.x + uint(q.x)];
         if (mq.object == 0u || mq.depth < 0.0) continue;
         float dd = abs(mq.depth - m0.depth) / depth_tol;
         if (dd > 2.0) continue;
 
         if (!is_dark && mq.object != m0.object) continue;
-        if (is_dark && (ink_macro_is_red(mq.albedo) || ink_macro_luma(mq.albedo) > 0.38)) continue;
+        if (is_dark && (ink_macro_is_red(mq.albedo) || (ink_macro_luma(mq.albedo) > 0.38 && !ink_macro_is_foliage(mq.albedo, prep.focus)))) continue;
 
-        float w_col = smoothstep(0.32, 0.12, length(mq.albedo - a0));
+        float w_col = is_dark
+            ? smoothstep(0.55, 0.18, length(mq.albedo - a0))
+            : smoothstep(0.32, 0.12, length(mq.albedo - a0));
         if (w_col <= 0.001) continue;
 
         float3 nq = normalize(mq.normal + 1e-6);
@@ -568,6 +739,7 @@ void main(uint3 id : SV_DispatchThreadID)
         a_sum += w * mq.albedo;
         w_all += w;
     }
+#endif
 
     float n_len = length(n_sum);
     macro_out[out_at] = {
