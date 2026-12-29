@@ -212,6 +212,60 @@ pub enum NoiseMode {
     Billow,
 }
 
+/// Gravity field mode for `LayerSpec::Gravity`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GravityMode {
+    #[default]
+    Vertical,
+    Tilted,
+    RadialIn,
+    RadialOut,
+    UpwardBend,
+}
+
+/// Aeolian wind-sculpting mode for `LayerSpec::Aeolian`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AeolianMode {
+    StarDunes,
+    #[default]
+    Yardangs,
+    StoneWaves,
+}
+
+/// Additive growth morphogenesis family for `LayerSpec::Growth`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrowthKind {
+    DlaRidges,
+    #[default]
+    ReactionDiffusion,
+    Spiral,
+    Crystals,
+}
+
+/// Composition zone mask mode for `LayerSpec::ComposeMask`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComposeMaskKind {
+    #[default]
+    Calm,
+    Detail,
+    Mass,
+}
+
+/// True 3D overhanging solid formation baked via `rendom-form` dual contouring.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverhangKind {
+    #[default]
+    Arch,
+    Hoodoo,
+    FloatingIslands,
+    RingWorld,
+}
+
 /// One drawn 3D crest polyline (`[x, y, height_m]`) for [`LayerSpec::Ridges`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RidgeCrest {
@@ -450,6 +504,118 @@ pub enum LayerSpec {
         min_height: Option<f32>,
         #[serde(default)]
         seed_offset: u32,
+        /// Architectural fracture step: breaks smooth curves into uneven-width flat vertical
+        /// block facets, sharp bevelled vertical joints, and stepped horizontal ledges.
+        #[serde(default)]
+        fracture_joints: bool,
+    },
+    /// Stream-power tectonic uplift vs. fluvial river incision:
+    /// leaf-vein branching valleys and sharp divides obeying optional skyline constraints.
+    Uplift {
+        #[serde(default = "default_uplift_iters")]
+        iterations: u32,
+        #[serde(default = "default_uplift_rate")]
+        uplift: f32,
+        #[serde(default = "default_uplift_k")]
+        k_erode: f32,
+        #[serde(default = "default_uplift_m")]
+        area_exp: f32,
+        #[serde(default = "default_one")]
+        slope_exp: f32,
+        #[serde(default = "default_uplift_diff")]
+        diffusion: f32,
+        #[serde(default = "default_uplift_talus")]
+        talus_degrees: f32,
+        #[serde(default = "default_one")]
+        gravity_scale: f32,
+        #[serde(default = "default_uplift_bias")]
+        ridge_bias: f32,
+        #[serde(default = "default_true")]
+        keep_skyline: bool,
+        #[serde(default)]
+        seed_offset: u32,
+    },
+    /// Changed gravity field: scaled (0.33g soaring needles .. 3g slumped domes), sideways tilt,
+    /// radial vortex pull, or smooth crack-free upward-bending world horizon.
+    Gravity {
+        #[serde(default = "default_one")]
+        scale: f32,
+        #[serde(default)]
+        mode: GravityMode,
+        #[serde(default)]
+        direction_degrees: f32,
+        #[serde(default = "default_grav_tilt")]
+        tilt_degrees: f32,
+        #[serde(default)]
+        center: [f32; 2],
+        #[serde(default = "default_grav_swirl")]
+        swirl: f32,
+        #[serde(default)]
+        bend_curvature: f32,
+        #[serde(default = "default_grav_iters")]
+        iterations: u32,
+        #[serde(default = "default_talus")]
+        talus_degrees: f32,
+        #[serde(default = "default_one")]
+        strength: f32,
+    },
+    /// Directional sun / insolation weathering: sunlit faces slump into weathered scree while
+    /// shaded faces keep sharp frost-locked crags, edges, and snowpack.
+    SunWeather {
+        #[serde(default = "default_sun_az")]
+        sun_azimuth_degrees: f32,
+        #[serde(default = "default_sun_el")]
+        sun_elevation_degrees: f32,
+        #[serde(default = "default_sun_iters")]
+        iterations: u32,
+        #[serde(default = "default_lit_talus")]
+        lit_talus_degrees: f32,
+        #[serde(default = "default_shade_talus")]
+        shade_talus_degrees: f32,
+        #[serde(default = "default_melt_depth")]
+        melt_depth: f32,
+        #[serde(default = "default_shade_crisp")]
+        shade_crispness: f32,
+    },
+    /// Differential lithology: hard resistant caprock bands over soft erodible beds forming
+    /// stepped mesas, benches, and fluted pedestals.
+    Strata {
+        #[serde(default = "default_strata_band")]
+        band_height: f32,
+        #[serde(default = "default_cap_ratio")]
+        cap_ratio: f32,
+        #[serde(default = "default_undercut")]
+        undercut: f32,
+        #[serde(default = "default_strata_warp")]
+        warp: f32,
+        #[serde(default = "default_strata_dip")]
+        dip_xy: [f32; 2],
+        #[serde(default = "default_strata_iters")]
+        iterations: u32,
+        #[serde(default)]
+        seed_offset: u32,
+    },
+    /// Karst chemical dissolution: vertical limestone towers along fracture joints, doline
+    /// sinkholes, and stepped mineral-rim travertine terrace pools.
+    Karst {
+        #[serde(default = "default_karst_spacing")]
+        tower_spacing: f32,
+        #[serde(default = "default_karst_height")]
+        tower_height: f32,
+        #[serde(default = "default_karst_diss")]
+        dissolution: f32,
+        #[serde(default = "default_karst_sinks")]
+        sinkholes: u32,
+        #[serde(default = "default_pool_step")]
+        pool_step: f32,
+        #[serde(default = "default_pool_level")]
+        pool_level: f32,
+        #[serde(default = "default_rim_height")]
+        rim_height: f32,
+        #[serde(default)]
+        blend: BlendMode,
+        #[serde(default)]
+        seed_offset: u32,
     },
     /// Land sculpted directly from drawn 3D crest polylines (`[x, y, height_m]`) and an optional
     /// valley river line: concave slopes descend from every crest toward the river, with branching
@@ -479,8 +645,128 @@ pub enum LayerSpec {
         #[serde(default)]
         seed_offset: u32,
     },
+    /// Glacial ice-flow erosion: parabolic U-valleys, amphitheatre cirques, and pyramidal horns.
+    Glacier {
+        #[serde(default = "default_glacier_iters")]
+        iterations: u32,
+        #[serde(default = "default_ice_depth")]
+        ice_depth: f32,
+        #[serde(default = "default_u_width")]
+        u_width: f32,
+        #[serde(default = "default_horn_sharp")]
+        horn_sharpness: f32,
+        #[serde(default = "default_glacier_snow")]
+        snowline: f32,
+    },
+    /// Aeolian wind-sculpted forms: multi-wind star dunes, aerodynamic yardangs, and stone waves.
+    Aeolian {
+        #[serde(default)]
+        mode: AeolianMode,
+        #[serde(default)]
+        wind_degrees: Option<f32>,
+        #[serde(default = "default_sec_wind")]
+        secondary_wind_degrees: f32,
+        #[serde(default = "default_aeolian_height")]
+        height: f32,
+        #[serde(default = "default_aeolian_wl")]
+        wavelength: f32,
+        #[serde(default = "default_sharpness")]
+        sharpness: f32,
+        #[serde(default = "default_aeolian_iters")]
+        iterations: u32,
+        #[serde(default)]
+        blend: BlendMode,
+        #[serde(default)]
+        seed_offset: u32,
+    },
+    /// Additive growth morphogenesis: dendritic ridges, reaction-diffusion
+    /// plateaus, logarithmic shell spirals, and faceted crystal clusters.
+    Growth {
+        #[serde(default)]
+        form: GrowthKind,
+        #[serde(default = "default_growth_height")]
+        height: f32,
+        #[serde(default = "default_one")]
+        scale: f32,
+        #[serde(default = "default_growth_iters")]
+        iterations: u32,
+        #[serde(default = "default_rd_feed")]
+        feed: f32,
+        #[serde(default = "default_rd_kill")]
+        kill: f32,
+        #[serde(default = "default_rd_steps")]
+        terrace_steps: u32,
+        #[serde(default = "default_growth_arms")]
+        arms: u32,
+        #[serde(default)]
+        at: [f32; 2],
+        #[serde(default)]
+        radius: Option<f32>,
+        #[serde(default)]
+        blend: BlendMode,
+        #[serde(default)]
+        seed_offset: u32,
+    },
+    /// Composition constraint: author-drawn 3D ridge/skyline polyline `[x, y, target_z]`
+    /// kept within tight tolerance across subsequent uplift, erosion, and weathering.
+    Skyline {
+        points: Vec<[f32; 3]>,
+        #[serde(default = "default_skyline_width")]
+        width: f32,
+        #[serde(default = "default_sharpness")]
+        sharpness: f32,
+        #[serde(default = "default_skyline_hold")]
+        hold: f32,
+        #[serde(default = "default_skyline_spurs")]
+        spurs: f32,
+        #[serde(default = "default_blend_max")]
+        blend: BlendMode,
+    },
+    /// Composition zone mask: calm resting basin, focal detail boost, or compositional mass.
+    ComposeMask {
+        #[serde(default)]
+        mode: ComposeMaskKind,
+        at: [f32; 2],
+        #[serde(default = "default_focus_radius")]
+        radius: f32,
+        #[serde(default = "default_compose_falloff")]
+        falloff: f32,
+        #[serde(default = "default_skyline_hold")]
+        strength: f32,
+        #[serde(default)]
+        target_height: Option<f32>,
+    },
+    /// True 3D overhanging solid (arch, mushroom hoodoo, floating islands, ring world)
+    /// baked ONCE via `rendom-form` dual contouring into closed bevelled static mesh geometry.
+    Overhang {
+        #[serde(default)]
+        form: OverhangKind,
+        #[serde(default)]
+        at: [f32; 2],
+        #[serde(default)]
+        elevation: f32,
+        #[serde(default = "default_overhang_scale")]
+        scale: f32,
+        #[serde(default = "default_overhang_count")]
+        count: u32,
+        #[serde(default)]
+        yaw_degrees: f32,
+        #[serde(default = "default_overhang_cell")]
+        cell: f32,
+        #[serde(default)]
+        seed_offset: u32,
+        /// Optional path to a rock/stone relief picture PNG used to bake de-lit albedo
+        /// and high-frequency tangent-space normals onto the overhang surface.
+        #[serde(default)]
+        relief_picture: Option<String>,
+        #[serde(default = "default_relief_strength")]
+        relief_strength: f32,
+    },
 }
 
+fn default_relief_strength() -> f32 {
+    2.4
+}
 fn default_river_width() -> f32 {
     25.0
 }
@@ -626,6 +912,165 @@ fn default_cliff_strata() -> f32 {
 fn default_cliff_crack() -> f32 {
     45.0
 }
+fn default_uplift_iters() -> u32 {
+    55
+}
+fn default_uplift_rate() -> f32 {
+    0.55
+}
+fn default_uplift_k() -> f32 {
+    0.0045
+}
+fn default_uplift_m() -> f32 {
+    0.5
+}
+fn default_uplift_diff() -> f32 {
+    0.07
+}
+fn default_uplift_talus() -> f32 {
+    38.0
+}
+fn default_uplift_bias() -> f32 {
+    0.40
+}
+fn default_grav_tilt() -> f32 {
+    28.0
+}
+fn default_grav_swirl() -> f32 {
+    0.45
+}
+fn default_grav_iters() -> u32 {
+    42
+}
+fn default_sun_az() -> f32 {
+    165.0
+}
+fn default_sun_el() -> f32 {
+    28.0
+}
+fn default_sun_iters() -> u32 {
+    35
+}
+fn default_lit_talus() -> f32 {
+    24.0
+}
+fn default_shade_talus() -> f32 {
+    64.0
+}
+fn default_melt_depth() -> f32 {
+    0.55
+}
+fn default_shade_crisp() -> f32 {
+    0.40
+}
+fn default_strata_band() -> f32 {
+    14.0
+}
+fn default_cap_ratio() -> f32 {
+    0.35
+}
+fn default_undercut() -> f32 {
+    0.65
+}
+fn default_strata_warp() -> f32 {
+    3.5
+}
+fn default_strata_dip() -> [f32; 2] {
+    [0.035, -0.018]
+}
+fn default_strata_iters() -> u32 {
+    24
+}
+fn default_karst_spacing() -> f32 {
+    42.0
+}
+fn default_karst_height() -> f32 {
+    58.0
+}
+fn default_karst_diss() -> f32 {
+    0.72
+}
+fn default_karst_sinks() -> u32 {
+    5
+}
+fn default_pool_step() -> f32 {
+    1.6
+}
+fn default_pool_level() -> f32 {
+    14.0
+}
+fn default_rim_height() -> f32 {
+    0.45
+}
+fn default_glacier_iters() -> u32 {
+    28
+}
+fn default_ice_depth() -> f32 {
+    18.0
+}
+fn default_u_width() -> f32 {
+    22.0
+}
+fn default_horn_sharp() -> f32 {
+    0.65
+}
+fn default_glacier_snow() -> f32 {
+    40.0
+}
+fn default_sec_wind() -> f32 {
+    145.0
+}
+fn default_aeolian_height() -> f32 {
+    24.0
+}
+fn default_aeolian_wl() -> f32 {
+    55.0
+}
+fn default_aeolian_iters() -> u32 {
+    16
+}
+fn default_growth_height() -> f32 {
+    48.0
+}
+fn default_growth_iters() -> u32 {
+    280
+}
+fn default_rd_feed() -> f32 {
+    0.037
+}
+fn default_rd_kill() -> f32 {
+    0.060
+}
+fn default_rd_steps() -> u32 {
+    5
+}
+fn default_growth_arms() -> u32 {
+    3
+}
+fn default_skyline_width() -> f32 {
+    55.0
+}
+fn default_skyline_hold() -> f32 {
+    0.92
+}
+fn default_skyline_spurs() -> f32 {
+    0.35
+}
+fn default_blend_max() -> BlendMode {
+    BlendMode::Max
+}
+fn default_compose_falloff() -> f32 {
+    40.0
+}
+fn default_overhang_scale() -> f32 {
+    30.0
+}
+fn default_overhang_count() -> u32 {
+    1
+}
+fn default_overhang_cell() -> f32 {
+    0.65
+}
 
 /// Built-in surface material colour/detail presets.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -638,6 +1083,8 @@ pub enum MaterialPreset {
     Coast,
     Basalt,
     Meadow,
+    Karst,
+    Coral,
     Custom,
 }
 
@@ -797,6 +1244,34 @@ impl MaterialSpec {
                 ripple_strength: 0.0,
                 strata_scale: 2.8,
                 strata_strength: 0.22,
+                snow_line: None,
+            },
+            MaterialPreset::Karst => ResolvedMaterial {
+                colour_low: [0.22, 0.34, 0.24],
+                colour_high: [0.58, 0.57, 0.53],
+                colour_steep: [0.46, 0.45, 0.43],
+                colour_wet: [0.10, 0.42, 0.46],
+                colour_wind: [0.68, 0.66, 0.61],
+                roughness: 0.78,
+                ao_strength: 0.46,
+                ripple_wavelength: 0.0,
+                ripple_strength: 0.0,
+                strata_scale: 4.5,
+                strata_strength: 0.32,
+                snow_line: None,
+            },
+            MaterialPreset::Coral => ResolvedMaterial {
+                colour_low: [0.14, 0.19, 0.24],
+                colour_high: [0.76, 0.56, 0.42],
+                colour_steep: [0.48, 0.29, 0.23],
+                colour_wet: [0.09, 0.22, 0.28],
+                colour_wind: [0.85, 0.69, 0.54],
+                roughness: 0.82,
+                ao_strength: 0.48,
+                ripple_wavelength: 0.0,
+                ripple_strength: 0.0,
+                strata_scale: 3.8,
+                strata_strength: 0.38,
                 snow_line: None,
             },
             MaterialPreset::Meadow | MaterialPreset::Custom => ResolvedMaterial {
@@ -1016,6 +1491,24 @@ impl LandSpec {
                 LayerSpec::Heightmap { file, .. } if file.trim().is_empty() => {
                     return Err(bad(format!(
                         "layer {i} (heightmap): file must be non-empty"
+                    )));
+                }
+                LayerSpec::Skyline { points, width, .. } => {
+                    if points.len() < 2 {
+                        return Err(bad(format!(
+                            "layer {i} (skyline): requires at least 2 [x, y, z] points"
+                        )));
+                    }
+                    if *width <= 0.0 {
+                        return Err(bad(format!("layer {i} (skyline): width must be > 0")));
+                    }
+                }
+                LayerSpec::Gravity { scale, .. } if !scale.is_finite() || *scale <= 0.0 => {
+                    return Err(bad(format!("layer {i} (gravity): scale must be > 0")));
+                }
+                LayerSpec::Overhang { scale, cell, .. } if *scale <= 0.0 || *cell <= 0.0 => {
+                    return Err(bad(format!(
+                        "layer {i} (overhang): scale and cell must be > 0"
                     )));
                 }
                 LayerSpec::Ridges { crests, river, .. } => {

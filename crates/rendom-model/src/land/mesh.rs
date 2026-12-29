@@ -10,8 +10,11 @@
 //!   world-gradient normals), guaranteeing bit-identical positions and seamless shading
 //!   across every tile and ring boundary.
 
-use crate::land::height::{DualHeightField, hex_cell, smoothstep};
-use crate::land::spec::{LandSpec, LayerSpec, RingConfig};
+use crate::land::dream::bend_vertex_upward;
+use crate::land::height::{DualHeightField, hash2, hex_cell, smoothstep};
+use crate::land::overhang::bake_overhang_layer;
+use crate::land::spec::{GravityMode, LandSpec, LayerSpec, RingConfig};
+use rendom_core::Error;
 use rendom_core::math::Vec3;
 use rendom_mesh::{Corner, Part};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -40,6 +43,11 @@ pub struct MeshBuild {
     pub ring_uv_bounds: Vec<[f32; 4]>,
     pub ring_indices: Vec<usize>,
     pub has_basalt_columns: bool,
+    pub has_overhangs: bool,
+    pub overhang_count: usize,
+    pub overhang_max_error: f32,
+    pub terrain_tri_end: usize,
+    pub world_bend: Option<([f32; 2], f32)>,
     pub tile_count: usize,
     pub min_depth: u32,
     pub max_depth: u32,
@@ -157,6 +165,23 @@ fn desired_cell_size(spec: &LandSpec, hf: &DualHeightField, b: [f32; 4]) -> f32 
                 let d = ((cx - at[0]).powi(2) + (cy - at[1]).powi(2)).sqrt();
                 if d < reach {
                     target = target.min(spec.lod.min_cell * 1.5);
+                }
+            }
+            LayerSpec::Skyline { points, width, .. } => {
+                let reach = *width + tile_half;
+                for p in points {
+                    let d = ((cx - p[0]).powi(2) + (cy - p[1]).powi(2)).sqrt();
+                    if d < reach {
+                        target = target.min((spec.lod.min_cell * 1.5).max(1.0));
+                        break;
+                    }
+                }
+            }
+            LayerSpec::Overhang { at, scale, .. } => {
+                let reach = *scale * 1.6 + tile_half;
+                let d = ((cx - at[0]).powi(2) + (cy - at[1]).powi(2)).sqrt();
+                if d < reach {
+                    target = target.min((spec.lod.min_cell * 1.5).max(1.0));
                 }
             }
             LayerSpec::Ridges { crests, river, .. } => {
@@ -505,6 +530,7 @@ fn rock_cliff_offset(
             crack_scale,
             min_height,
             seed_offset,
+            fracture_joints,
         } = layer
         {
             if let Some(mh) = min_height
@@ -524,6 +550,26 @@ fn rock_cliff_offset(
                 .wrapping_add(*seed_offset);
             let st_s = strata_scale.max(2.0);
             let cr_s = crack_scale.max(2.0);
+            if *fracture_joints {
+                // Architectural vertical-joint block fracture step:
+                // uneven-width flat vertical rock columns, sharp bevelled vertical joints,
+                // horizontal stepped cliff shelves, and chipped silhouette breaks (zero potatoes!).
+                let col_u = (place[0] * 0.92 + place[1] * 0.39) / cr_s;
+                let col_w = col_u + perlin2(col_u * 0.45, place[1] / (cr_s * 3.0), s + 13) * 0.48;
+                let ci = col_w.floor() as i32;
+                let cf = col_w - col_w.floor();
+                let blk_depth = (hash2(ci, 17, s + 29) - 0.48) * 1.45;
+                let joint_edge = cf.min(1.0 - cf);
+                let v_crack = 1.0 - smoothstep(0.0, 0.11, joint_edge);
+                let z_band = (place[2] + hash2(ci, 41, s + 53) * st_s * 0.85) / st_s;
+                let zi = z_band.floor() as i32;
+                let zf = z_band - z_band.floor();
+                let h_step = (hash2(ci, zi, s + 71) - 0.5) * 0.85;
+                let h_crack = 1.0 - smoothstep(0.0, 0.12, zf.min(1.0 - zf));
+                let safe_amp = amplitude.min(local_cell * 2.2);
+                disp += w * safe_amp * (0.68 * blk_depth + 0.42 * h_step - 0.72 * v_crack - 0.45 * h_crack);
+                continue;
+            }
             // Continuous rock strata bands running 150-400 m across the massif along one common
             // geological bedding dip (~10 deg E-W dip, gentle regional warp — never single bumps!).
             let dip = 0.14 * place[0] - 0.06 * place[1];
@@ -569,12 +615,35 @@ fn rock_cliff_offset(
 }
 
 /// Builds the complete crack-free adaptive terrain mesh (plus optional bevelled hexagonal
-/// basalt columns if requested by a `Basalt` layer).
+/// basalt columns and SDF-baked 3D overhangs if requested by layers).
 pub fn build_terrain_mesh(
     spec: &LandSpec,
     hf: &DualHeightField,
     rings: &[RingConfig],
 ) -> MeshBuild {
+    build_terrain_mesh_result(spec, hf, rings).expect("terrain mesh build")
+}
+
+/// Fallible variant returning any `rendom-form` SDF overhang baking error cleanly.
+pub fn build_terrain_mesh_result(
+    spec: &LandSpec,
+    hf: &DualHeightField,
+    rings: &[RingConfig],
+) -> Result<MeshBuild, Error> {
+    let world_bend: Option<([f32; 2], f32)> = spec.layers.iter().rev().find_map(|l| {
+        if let LayerSpec::Gravity {
+            mode: GravityMode::UpwardBend,
+            center,
+            bend_curvature,
+            ..
+        } = l
+            && bend_curvature.abs() > 1e-7
+        {
+            Some((*center, *bend_curvature))
+        } else {
+            None
+        }
+    });
     let tiles = build_balanced_quadtree(spec, hf, rings);
     let leaf_set: HashMap<QuadKey, ()> = tiles
         .iter()
@@ -666,6 +735,7 @@ pub fn build_terrain_mesh(
             uv_h: f32,
             spec: &LandSpec,
             hf: &DualHeightField,
+            world_bend: Option<([f32; 2], f32)>,
             drawn_crest_segs: &[[f32; 4]],
             has_drawn_ridges: bool,
             min_cell_at: &HashMap<(u64, u64), f32>,
@@ -699,11 +769,17 @@ pub fn build_terrain_mesh(
             let eps = (eps_scale * local_cell).min(hf.sample_eps(x, y)).max(0.20);
             let normal = hf.normal_at(x, y, eps);
             let mut place = [x, y, z];
+            let mut normal = normal;
             if !on_world_edge {
                 let off = rock_cliff_offset(spec, place, normal, local_cell);
                 place[0] += off[0];
                 place[1] += off[1];
                 place[2] += off[2];
+            }
+            if let Some((bend_center, bend_k)) = world_bend {
+                let (bp, bn) = bend_vertex_upward(place, normal, bend_center, bend_k);
+                place = bp;
+                normal = bn;
             }
             let u = ((x - rbounds[0]) / uv_w).clamp(0.0, 1.0);
             // glTF UV (0,0) is upper-left (+Y north in world space).
@@ -743,6 +819,7 @@ pub fn build_terrain_mesh(
                         uv_h,
                         spec,
                         hf,
+                        world_bend,
                         &drawn_crest_segs,
                         has_drawn_ridges,
                         &min_cell_at,
@@ -933,6 +1010,9 @@ pub fn build_terrain_mesh(
         }
     }
 
+    // Record end of terrain surface triangles before optional basalt/overhang overlays.
+    let terrain_tri_end = triangles.len();
+
     // Optional bevelled star-free hexagonal basalt column prisms (third procedural showpiece).
     let mut column_count = 0usize;
     let mut has_basalt_columns = false;
@@ -978,25 +1058,94 @@ pub fn build_terrain_mesh(
         });
     }
 
+    // Optional 3D overhanging rock formations baked via `rendom-form` dual contouring.
+    let mut overhang_count = 0usize;
+    let mut overhang_max_error = 0.0f32;
+    let mut has_overhangs = false;
+    let overhang_first_tri = triangles.len() as u32;
+    for (layer_idx, layer) in spec.layers.iter().enumerate() {
+        if let LayerSpec::Overhang {
+            form,
+            at,
+            elevation,
+            scale,
+            count,
+            yaw_degrees,
+            cell,
+            seed_offset,
+            ..
+        } = layer
+        {
+            let layer_seed = spec
+                .seed
+                .wrapping_add((layer_idx as u32).wrapping_mul(9973))
+                .wrapping_add(*seed_offset);
+            let baked = bake_overhang_layer(
+                hf,
+                *form,
+                *at,
+                *elevation,
+                *scale,
+                *count,
+                *yaw_degrees,
+                *cell,
+                layer_seed,
+            )?;
+            let base_v = corners.len() as u32;
+            if let Some((bend_center, bend_k)) = world_bend {
+                for mut c in baked.corners {
+                    let (bp, bn) = bend_vertex_upward(c.place, c.normal, bend_center, bend_k);
+                    c.place = bp;
+                    c.normal = bn;
+                    corners.push(c);
+                }
+            } else {
+                corners.extend(baked.corners);
+            }
+            for [a, b, c] in baked.triangles {
+                triangles.push([base_v + a, base_v + b, base_v + c]);
+            }
+            overhang_count += baked.formations;
+            overhang_max_error = overhang_max_error.max(baked.max_sdf_error);
+        }
+    }
+    let overhang_tri_count = triangles.len() as u32 - overhang_first_tri;
+    if overhang_tri_count > 0 {
+        has_overhangs = true;
+        let mat_idx = parts.len() as u32;
+        parts.push(Part {
+            node: "overhang_rock".to_owned(),
+            material: mat_idx,
+            first: overhang_first_tri,
+            count: overhang_tri_count,
+            cut: false,
+        });
+    }
+
     let min_cell_m =
         (world_w.max(world_h)) / (((1u64 << max_depth) * n_cells as u64).max(1) as f32);
     let max_cell_m =
         (world_w.max(world_h)) / (((1u64 << min_depth) * n_cells as u64).max(1) as f32);
 
-    MeshBuild {
+    Ok(MeshBuild {
         corners,
         triangles,
         parts,
         ring_uv_bounds,
         ring_indices,
         has_basalt_columns,
+        has_overhangs,
+        overhang_count,
+        overhang_max_error,
+        terrain_tri_end,
+        world_bend,
         tile_count: tiles.len(),
         min_depth,
         max_depth,
         min_cell_m,
         max_cell_m,
         column_count,
-    }
+    })
 }
 
 /// Emits crisp, bevelled, star-free hexagonal basalt prisms seated into the terrain:
@@ -1301,12 +1450,22 @@ pub struct TerrainIntegrity {
     pub max_valence: usize,
 }
 
-/// Verifies that the terrain mesh (ignoring optional basalt column overlays) has zero cracks
+/// Verifies that the terrain mesh (ignoring optional basalt column / overhang overlays) has zero cracks
 /// between tiles/rings and zero star vertices.
 pub fn verify_terrain_integrity(
     corners: &[Corner],
-    triangles: &[ [u32; 3] ],
+    triangles: &[[u32; 3]],
     world_bounds: [f32; 4],
+) -> TerrainIntegrity {
+    verify_terrain_integrity_with_bend(corners, triangles, world_bounds, None)
+}
+
+/// Same as [`verify_terrain_integrity`], accounting for an optional upward world bend on the far border.
+pub fn verify_terrain_integrity_with_bend(
+    corners: &[Corner],
+    triangles: &[[u32; 3]],
+    world_bounds: [f32; 4],
+    world_bend: Option<([f32; 2], f32)>,
 ) -> TerrainIntegrity {
     // Quantize positions to 0.1 mm to weld across ring part boundaries identically.
     let quant = |p: Vec3| -> (i64, i64, i64) {
@@ -1345,10 +1504,30 @@ pub fn verify_terrain_integrity(
 
     let eps = 0.05 * ((world_bounds[2] - world_bounds[0]).max(world_bounds[3] - world_bounds[1]) / 1000.0).max(0.01);
     let on_outer_border = |p: Vec3| -> bool {
-        (p[0] - world_bounds[0]).abs() <= eps
+        if (p[0] - world_bounds[0]).abs() <= eps
             || (p[0] - world_bounds[2]).abs() <= eps
             || (p[1] - world_bounds[1]).abs() <= eps
             || (p[1] - world_bounds[3]).abs() <= eps
+        {
+            return true;
+        }
+        if let Some((bend_center, bend_k)) = world_bend {
+            let k = bend_k.abs();
+            let d_far = world_bounds[3] - bend_center[1];
+            if d_far > 0.0 && k > 1e-7 {
+                // On the bent cylinder, the far border `y = world_bounds[3]` lies at angle `theta_far`.
+                let ramp = smoothstep(0.0, 45.0, d_far);
+                let theta_far = (d_far * k * (0.2 + 0.8 * ramp)).min(1.42);
+                let r = 1.0 / k;
+                let dy = p[1] - bend_center[1];
+                let dz = r - p[2];
+                let theta_p = dy.atan2(dz);
+                if (theta_p - theta_far).abs() <= 0.015 {
+                    return true;
+                }
+            }
+        }
+        false
     };
 
     let mut interior_cracks = 0usize;
