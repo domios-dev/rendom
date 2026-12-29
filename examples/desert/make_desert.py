@@ -126,7 +126,7 @@ def main() -> None:
                         [-16.0, 50.0, 14.2],
                         [-42.0, 115.0, 20.2],
                     ],
-                    "radius": 18.0,
+                    "radius": 22.0,
                 },
             },
             {
@@ -151,12 +151,12 @@ def main() -> None:
             "sand_plume": {
                 "kind": "air.volume",
                 "values": {
-                    "albedo": [1.0, 0.72, 0.38],
-                    "dense": [1.5],
+                    "albedo": [1.0, 0.78, 0.46],
+                    "dense": [2.4],
                     "anvil": [1.0],
                     "scale": [5.5],
-                    "rise": [0.28],
-                    "curl": [0.3],
+                    "rise": [0.32],
+                    "curl": [0.35],
                 },
             },
             "sand_snake": {

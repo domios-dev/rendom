@@ -1,8 +1,8 @@
-"""Backlit rock island over calm water with sculpted sea monolith, dark near crags, red traveller, and wash/gouache look.
+"""Backlit rock island over calm water with sculpted sea monolith, dark near crags, red traveller, and gouache look.
 
     rendom model land examples/island/island.land.json --out examples/island/monolith.glb --no-gpu
     rendom bake form rock --box -1,-1,0,1,1,2 --cell 0.08 --out examples/island/crag.glb
-    py examples/island/make_island.py [wash|gouache]
+    py examples/island/make_island.py
     rendom frame --scene examples/island/island.scene.json --at 0f --quality fast --out examples/island/out/island.png
 """
 import hashlib
@@ -34,13 +34,11 @@ def glb_bounds(path: pathlib.Path) -> tuple[list[float], list[float]]:
 
 
 def main() -> None:
-    style = sys.argv[1] if len(sys.argv) > 1 else "wash"
-    if style == "wash":
-        picture_values = {"bare": [0.68], "dark": [1.25], "line": [2.4], "far": [280.0]}
-    elif style == "gouache":
+    style = sys.argv[1] if len(sys.argv) > 1 else "gouache"
+    if style == "gouache":
         picture_values = {"line": [1.0], "grain": [0.42]}
     else:
-        raise SystemExit("use wash or gouache")
+        raise SystemExit("use gouache")
 
     monolith = HERE / "monolith.glb"
     crag = HERE / "crag.glb"
@@ -142,7 +140,7 @@ def main() -> None:
             "near_crag": {"kind": "material.plain", "values": {"colour": [0.004, 0.005, 0.007], "roughness": [0.95]}},
             "island_rock": {"kind": "material.plain", "values": {"colour": [0.016, 0.018, 0.022], "roughness": [0.90]}},
             "far_rock": {"kind": "material.plain", "values": {"colour": [0.22, 0.23, 0.25], "roughness": [0.95]}},
-            "red_accent": {"kind": "material.plain", "values": {"colour": [0.85, 0.14, 0.08], "roughness": [0.85]}},
+            "red_accent": {"kind": "material.plain", "values": {"colour": [0.42, 0.008, 0.012], "roughness": [0.85]}},
             "sun": {
                 "kind": "light.key",
                 "values": {

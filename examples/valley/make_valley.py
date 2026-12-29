@@ -1,8 +1,6 @@
-"""Mountain valley with drawn ridges, river, planted spruces, layered fog, clouds, and overcast gouache.
+"""Mountain valley with drawn ridges, river, grouped painted spruces, river fog bank, clouds, and overcast gouache.
 
     rendom model land examples/valley/valley.land.json --out examples/valley/valley.glb --maps examples/valley/maps --mask-size 256 --no-gpu
-    rendom model tree --kind spruce --seed 1 --height 15 --out examples/valley/spruce_a.glb
-    rendom model tree --kind spruce --seed 5 --height 15 --out examples/valley/spruce_b.glb
     py examples/valley/make_valley.py [gouache|plain]
     rendom frame --scene examples/valley/valley.scene.json --at 0f --quality fast --out examples/valley/out/valley.png
 """
@@ -47,10 +45,11 @@ def main() -> None:
     v_size = [round(v_max[i] - v_min[i], 3) for i in range(3)]
     v_at = [round(0.5 * (v_min[i] + v_max[i]), 3) for i in range(3)]
 
-    spruce_tab = HERE / "tables" / "spruce.rtab"
+    mid_tab = HERE / "tables" / "spruce_mid.rtab"
+    far_tab = HERE / "tables" / "spruce_far.rtab"
     hmap = HERE / "maps" / "height16.png"
     masks = HERE / "maps" / "masks_rgba.png"
-    if hmap.is_file() and not spruce_tab.is_file():
+    if hmap.is_file() and (not mid_tab.is_file() or not far_tab.is_file()):
         rendom_exe = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else pathlib.Path("rendom")
         subprocess.run(
             [
@@ -81,7 +80,7 @@ def main() -> None:
             "at": v_at,
             "hangs": "terrain",
             "look": "terrain_mat",
-            "into": ["forest", "river_water"],
+            "into": ["forest_mid", "forest_far", "river_water"],
             "build": {
                 "kind": "mesh",
                 "file": "valley.glb",
@@ -98,41 +97,35 @@ def main() -> None:
             "build": {"kind": "plane"},
         },
         {
-            "name": "fog_near",
+            "name": "fog_river",
             "class": "air",
-            "size": [380, 280, 65],
-            "at": [0, 230, 52],
-            "look": "valley_mist",
-            "build": {"kind": "volume", "shape": "slab"},
-        },
-        {
-            "name": "fog_mid",
-            "class": "air",
-            "size": [560, 360, 90],
-            "at": [15, 520, 78],
+            "size": [380, 600, 62],
+            "at": [10, 320, 48],
             "look": "valley_mist",
             "build": {"kind": "volume", "shape": "slab"},
         },
         {
             "name": "clouds",
             "class": "air",
-            "size": [1400, 1200, 85],
-            "at": [0, 560, 330],
+            "size": [1400, 1200, 80],
+            "at": [0, 560, 305],
             "look": "cloud_deck",
             "casts": True,
             "build": {"kind": "volume", "shape": "slab"},
         },
     ]
 
-    spruce_a = HERE / "spruce_a.glb"
-    spruce_b = HERE / "spruce_b.glb"
-    if spruce_a.is_file() and spruce_b.is_file() and spruce_tab.is_file():
-        for name, glb in [("spruce_a", spruce_a), ("spruce_b", spruce_b)]:
+    for key, glb_name, tab_path, obj_name, other_obj in [
+        ("spruce_mid", "spruce_mid.glb", mid_tab, "forest_mid", "forest_far"),
+        ("spruce_far", "spruce_far.glb", far_tab, "forest_far", "forest_mid"),
+    ]:
+        glb = HERE / glb_name
+        if glb.is_file() and tab_path.is_file():
             mn, mx = glb_bounds(glb)
             sz = [round(mx[i] - mn[i], 3) for i in range(3)]
-            models[name] = [
+            models[key] = [
                 {
-                    "name": f"{name}_mesh",
+                    "name": f"{key}_mesh",
                     "class": "tree",
                     "size": sz,
                     "at": [0, 0, round(0.5 * sz[2], 3)],
@@ -140,35 +133,35 @@ def main() -> None:
                     "build": {"kind": "mesh", "file": glb.name, "digest": sha256_hex(glb)},
                 }
             ]
-        objects.append(
-            {
-                "name": "forest",
-                "class": "free",
-                "size_reason": "planted valley forest",
-                "size": [1200, 1200, 260],
-                "at": [0, 0, 0],
-                "hangs": "planted on valley slopes",
-                "into": ["river_water"],
-                "look": "forest_base",
-                "build": {
-                    "kind": "copies",
-                    "of": ["spruce_a", "spruce_b"],
-                    "table": {"file": "tables/spruce.rtab", "digest": sha256_hex(spruce_tab)},
-                },
-            }
-        )
+            objects.append(
+                {
+                    "name": obj_name,
+                    "class": "free",
+                    "size_reason": "planted valley forest",
+                    "size": [1200, 1200, 260],
+                    "at": [0, 0, 0],
+                    "hangs": "planted on valley slopes",
+                    "into": ["river_water", other_obj],
+                    "look": "forest_base",
+                    "build": {
+                        "kind": "copies",
+                        "of": [key],
+                        "table": {"file": f"tables/{tab_path.name}", "digest": sha256_hex(tab_path)},
+                    },
+                }
+            )
 
     film = (
         {
             "picture": "gouache_overcast",
             "picture_values": {
-                "line": [0.75],
-                "grain": [0.42],
-                "dark_shd": [0.11, 0.14, 0.11],
-                "dark_mid": [0.20, 0.25, 0.19],
-                "dark_lit": [0.34, 0.38, 0.30],
-                "air_shd": [0.21, 0.28, 0.35],
-                "air_lit": [0.55, 0.61, 0.67],
+                "line": [0.70],
+                "grain": [0.38],
+                "dark_shd": [0.10, 0.13, 0.11],
+                "dark_mid": [0.19, 0.24, 0.20],
+                "dark_lit": [0.33, 0.38, 0.31],
+                "air_shd": [0.24, 0.31, 0.38],
+                "air_lit": [0.60, 0.66, 0.72],
             },
         }
         if mode == "gouache"
@@ -185,26 +178,30 @@ def main() -> None:
         "models": models,
         "objects": objects,
         "looks": {
-            "terrain_mat": {"kind": "material.mesh", "values": {"tint": [0.62, 0.68, 0.58], "roughness": [0.95]}},
-            "tree_mat": {"kind": "material.mesh", "values": {"tint": [0.48, 0.62, 0.45], "roughness": [0.9]}},
-            "forest_base": {"kind": "material.plain", "values": {"colour": [0.08, 0.14, 0.08], "roughness": [0.9]}},
-            "river_mat": {"kind": "material.water", "values": {"colour": [0.55, 0.68, 0.72], "ripple_height": [0.004]}},
+            "terrain_mat": {"kind": "material.mesh", "values": {"tint": [0.46, 0.50, 0.45], "roughness": [0.95]}},
+            "tree_mat": {"kind": "material.mesh", "values": {"tint": [0.58, 0.64, 0.56], "roughness": [0.92]}},
+            "forest_base": {"kind": "material.plain", "values": {"colour": [0.08, 0.11, 0.09], "roughness": [0.9]}},
+            "river_mat": {"kind": "material.water", "values": {"colour": [0.48, 0.58, 0.64], "ripple_height": [0.004]}},
             "valley_mist": {
                 "kind": "air.volume",
                 "values": {
-                    "dense": [0.022],
-                    "height_fall": [0.65],
+                    "albedo": [0.95, 0.97, 1.0],
+                    "dense": [0.052],
+                    "height_fall": [0.42],
+                    "anvil": [0.0],
                     "scale": [95.0],
-                    "softness": [0.68],
-                    "coverage": [0.68],
+                    "softness": [0.38],
+                    "coverage": [0.78],
+                    "forward": [0.55],
+                    "multi_scatter": [1.15],
                     "wind": [1.0],
-                    "curl": [0.58],
+                    "curl": [0.60],
                 },
             },
             "cloud_deck": {
                 "kind": "air.cloud",
                 "values": {
-                    "dense": [0.028],
+                    "dense": [0.030],
                     "scale": [195.0],
                     "coverage": [0.68],
                     "shadow": [0.85],
@@ -213,9 +210,9 @@ def main() -> None:
             "sun": {
                 "kind": "light.key",
                 "values": {
-                    "direction": [-0.78, 0.36, 0.48],
+                    "direction": [-0.82, 0.32, 0.42],
                     "colour": [0.96, 0.98, 1.0],
-                    "strength": [1.65],
+                    "strength": [1.85],
                 },
             },
             "sky": {
@@ -226,16 +223,16 @@ def main() -> None:
                     "glow": [1.85, 1.88, 1.84],
                     "glow_way": [-0.04, 1.0, 0.20],
                     "glow_size": [21.0],
-                    "fill": [0.33, 0.38, 0.41],
+                    "fill": [0.28, 0.33, 0.37],
                 },
             },
             "fog": {
                 "kind": "air.fog",
                 "values": {
                     "froxel": [1.0],
-                    "dense": [0.00025],
-                    "haze": [0.00008],
-                    "height": [95.0],
+                    "dense": [0.00045],
+                    "haze": [0.00018],
+                    "height": [62.0],
                 },
             },
         },
@@ -248,9 +245,9 @@ def main() -> None:
                 "camera": [
                     {
                         "at": 0,
-                        "pos": [-22, -35, 92],
-                        "target": [10, 480, 96],
-                        "vfov": 38,
+                        "pos": [-28, -52, 56],
+                        "target": [12, 420, 70],
+                        "vfov": 36,
                     }
                 ],
             }
