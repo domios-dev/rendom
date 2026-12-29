@@ -658,6 +658,7 @@ fn drawn_ridges_layer_builds_concave_valley_with_river_and_spurs() {
             sharpness: 1.0,
             skyline_relief: 0.22,
             warp: 4.5,
+            soften: 0.0,
             blend: BlendMode::Replace,
             seed_offset: 0,
         }],
@@ -721,4 +722,32 @@ fn drawn_ridges_layer_builds_concave_valley_with_river_and_spurs() {
         z_river <= -145.5,
         "river channel at (20,340) expected <= -145.5 m, got {z_river:.2}"
     );
+}
+
+#[test]
+fn soften_rounds_peaks_and_leaves_the_valley() {
+    let build = |soften: &str| {
+        let text = format!(
+            r#"{{"schema":"rendom.land/1","seed":5,"size":[800,800],"origin":[0,0],"grid":128,
+            "layers":[{{"kind":"ridges","crests":[{{"points":[[-250,0,80],[0,0,220],[250,0,80]],"width":260}}],
+            "valley_height":10{soften}}}]}}"#
+        );
+        let spec: LandSpec = serde_json::from_str(&text).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        build_land(&spec, tmp.path()).unwrap().heightfield
+    };
+    let drawn = build("");
+    let same = build(r#","soften":0"#);
+    for (x, y) in [(0.0, 0.0), (-120.0, 40.0), (90.0, -75.0), (0.0, 380.0)] {
+        assert_eq!(drawn.height_at(x, y), same.height_at(x, y), "0 changes nothing");
+    }
+    let (little, much) = (build(r#","soften":30"#), build(r#","soften":90"#));
+    let peak = |f: &dyn Fn(f32, f32) -> f32| f(0.0, 0.0);
+    let (a, b, c) = (
+        peak(&|x, y| drawn.height_at(x, y)),
+        peak(&|x, y| little.height_at(x, y)),
+        peak(&|x, y| much.height_at(x, y)),
+    );
+    assert!(a > b + 1.0 && b > c + 1.0, "peak {a} then {b} then {c}");
+    assert!((drawn.height_at(0.0, 380.0) - much.height_at(0.0, 380.0)).abs() < 0.01, "valley stays");
 }

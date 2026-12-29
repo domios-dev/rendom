@@ -342,6 +342,38 @@ fn closest_on_river(r: &CompiledRiver, x: f32, y: f32) -> (f32, f32) {
     (best_d2.sqrt(), best_u)
 }
 
+/// Rounds everything that stands out (peaks, crests, ribs) with a bell of `radius` metres. Heights are
+/// only ever lowered, so valleys, gullies and the river bed stay where they were drawn.
+fn round_off(rows: &mut [(Vec<f32>, Vec<f32>)], cell: [f32; 2], radius: f32) {
+    let bell = |step: f32| -> Vec<f32> {
+        let sigma = (radius * 0.5 / step.max(1e-3)).max(1e-3);
+        let reach = (sigma * 3.0).ceil() as i32;
+        let raw: Vec<f32> =
+            (-reach..=reach).map(|i| (-0.5 * (i as f32 / sigma).powi(2)).exp()).collect();
+        let sum: f32 = raw.iter().sum();
+        raw.into_iter().map(|v| v / sum).collect()
+    };
+    let (across, along) = (bell(cell[0]), bell(cell[1]));
+    let at = |i: usize, k: usize, half: usize, len: usize| (i + k).saturating_sub(half).min(len - 1);
+    let wide: Vec<Vec<f32>> = rows
+        .par_iter()
+        .map(|(z, _)| {
+            let half = across.len() / 2;
+            (0..z.len())
+                .map(|x| across.iter().enumerate().map(|(k, v)| v * z[at(x, k, half, z.len())]).sum())
+                .collect()
+        })
+        .collect();
+    let half = along.len() / 2;
+    rows.par_iter_mut().enumerate().for_each(|(y, (z, _))| {
+        for (x, z) in z.iter_mut().enumerate() {
+            let mean: f32 =
+                along.iter().enumerate().map(|(k, v)| v * wide[at(y, k, half, wide.len())][x]).sum();
+            *z = z.min(mean);
+        }
+    });
+}
+
 /// Evaluates a `LayerSpec::Ridges` layer onto `grid` (parallelized across rows).
 #[allow(clippy::too_many_arguments)]
 pub fn apply_ridges_layer(
@@ -356,6 +388,7 @@ pub fn apply_ridges_layer(
     sharpness: f32,
     skyline_relief: f32,
     warp: f32,
+    soften: f32,
     blend: BlendMode,
     seed: u32,
 ) {
@@ -387,7 +420,7 @@ pub fn apply_ridges_layer(
     let bh = bounds[3] - bounds[1];
 
     // Evaluate all rows in parallel.
-    let rows: Vec<(Vec<f32>, Vec<f32>)> = (0..h)
+    let mut rows: Vec<(Vec<f32>, Vec<f32>)> = (0..h)
         .into_par_iter()
         .map(|iy| {
             let y = bounds[1] + (iy as f32 / (h - 1).max(1) as f32) * bh;
@@ -576,6 +609,9 @@ pub fn apply_ridges_layer(
             (z_row, wet_row)
         })
         .collect();
+    if soften > 0.0 {
+        round_off(&mut rows, [bw / (w - 1).max(1) as f32, bh / (h - 1).max(1) as f32], soften);
+    }
 
     for (iy, (z_row, wet_row)) in rows.into_iter().enumerate() {
         let base = iy * w;

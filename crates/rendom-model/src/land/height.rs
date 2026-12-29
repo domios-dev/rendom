@@ -1815,6 +1815,7 @@ fn eval_layers(
                 sharpness,
                 skyline_relief,
                 warp,
+                soften,
                 blend,
                 seed_offset,
             } => {
@@ -1830,6 +1831,7 @@ fn eval_layers(
                     *sharpness,
                     *skyline_relief,
                     *warp,
+                    *soften,
                     *blend,
                     layer_seed.wrapping_add(*seed_offset),
                 );

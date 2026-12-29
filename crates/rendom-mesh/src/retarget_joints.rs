@@ -129,6 +129,37 @@ pub struct JointMap {
     pose: Option<Pose>,
 }
 
+impl JointMap {
+    /// Set the fallback pose clip and time used for unmapped target bones (e.g. fingers).
+    pub fn with_pose(mut self, clip: impl Into<String>, time: f32) -> Self {
+        self.pose = Some(Pose {
+            clip: clip.into(),
+            time,
+        });
+        self
+    }
+
+    /// Add a local marker on a target bone if no mapping or marker exists for `name` yet.
+    pub fn with_marker(
+        mut self,
+        name: impl Into<String>,
+        bone: impl Into<String>,
+        offset: V3,
+    ) -> Self {
+        let key = name.into();
+        if !self.bones.contains_key(&key) && !self.markers.contains_key(&key) {
+            self.markers.insert(
+                key,
+                Marker {
+                    bone: bone.into(),
+                    offset,
+                },
+            );
+        }
+        self
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pose {

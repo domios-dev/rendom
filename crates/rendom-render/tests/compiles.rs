@@ -11,6 +11,13 @@ use rendom_render::{Film, Quality, Renderer};
 use rendom_scene::Scene;
 use serde_json::{Value, json};
 use std::path::Path;
+use std::sync::OnceLock;
+
+fn shared_gpu() -> Device {
+    static GPU: OnceLock<Device> = OnceLock::new();
+    GPU.get_or_init(|| Device::new(DeviceOptions::default()).unwrap())
+        .clone()
+}
 
 /// The shaders that a start had to compile, in clay and with looks and light.
 fn compiled(gpu: &Device, film: &Small, folder: &Path) -> Vec<String> {
@@ -34,7 +41,7 @@ fn compiled(gpu: &Device, film: &Small, folder: &Path) -> Vec<String> {
 
 #[test]
 fn a_changed_film_compiles_nothing_except_its_own_shaders() {
-    let gpu = Device::new(DeviceOptions::default()).unwrap();
+    let gpu = shared_gpu();
     let folder = tempfile::tempdir().unwrap();
     let mut film = film::with_shaders();
     // The cache on this machine knows the film from the last run. A remark makes its files new ones, so what a change
@@ -101,7 +108,7 @@ fn a_changed_film_compiles_nothing_except_its_own_shaders() {
 
 #[test]
 fn fast_skips_full_shaders_and_runtime_switches_keep_shade() {
-    let gpu = Device::new(DeviceOptions::default()).unwrap();
+    let gpu = shared_gpu();
     let folder = tempfile::tempdir().unwrap();
     let fast = Quality::named(Quality::FAST).unwrap();
 

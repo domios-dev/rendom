@@ -327,6 +327,7 @@ pub(crate) struct Fast<'a> {
     light_grid: Option<light_grid::LightGrid>,
     water_reflection: bool,
     clear_screen: bool,
+    has_spot_beams: bool,
     bounce_tints: Option<Kernel>,
     bounce_columns: [Kernel; 2],
     soft_shadows: Option<[Kernel; 2]>,
@@ -549,6 +550,9 @@ impl<'a> Fast<'a> {
         let key_shafts = look.fast_key_shafts();
         let cold_columns = look.fast_cold_fog();
         let volumetric_air = rendom_look::uses_volumetric_air(scene);
+        // Key spot-beam shader support only by whether spotlights exist, not volumetric_air,
+        // so toggling fog.froxel never recompiles shade.slang (gated at runtime by hasFroxelAir()).
+        let has_spot_beams = scene.looks.values().any(|l| l.kind.as_str() == "light.spot");
         let use_light_grid = !scene.light_zones.is_empty();
         let water_reflection = surf_specs.iter().any(|spec| spec.pass == "surface.water");
         let clear_screen = look.fast_clear_screen();
@@ -565,6 +569,7 @@ impl<'a> Fast<'a> {
             water_reflection,
             clear_screen,
             points.is_some(),
+            has_spot_beams,
             use_light_grid,
         );
         let shade_primary = look.fast_shade_sources(shade_primary_tpl)?[0].clone();
@@ -625,7 +630,7 @@ impl<'a> Fast<'a> {
             batch.push(visibility.define("FILTER_GRID", 1));
         }
         if volumetric_air {
-            air::FroxelAir::push_sources(&shaders, &look, use_light_grid, &mut batch)?;
+            air::FroxelAir::push_sources(&shaders, &look, use_light_grid, has_spot_beams, &mut batch)?;
         }
         if use_light_grid {
             light_grid::LightGrid::push_sources(&shaders, &look, &mut batch)?;
@@ -848,6 +853,7 @@ impl<'a> Fast<'a> {
             light_grid,
             water_reflection,
             clear_screen,
+            has_spot_beams,
             bounce_tints,
             bounce_columns,
             soft_shadows,
@@ -919,7 +925,7 @@ impl<'a> Fast<'a> {
                         &shaders, &self.look, self.geometry.has_meshes(),
                         self.has_skins, self.geometry.has_cuts(),
                         self.water_reflection, self.clear_screen,
-                        self.points.is_some(), self.light_grid.is_some(),
+                        self.points.is_some(), self.has_spot_beams, self.light_grid.is_some(),
                     );
                     let primary = self.look.fast_shade_sources(primary_tpl.define("LIGHT_VIEW", 1))?[0].clone();
                     let edge = self.look.fast_shade_sources(edge_tpl.define("LIGHT_VIEW", 1))?[1].clone();
@@ -2752,6 +2758,7 @@ fn shade_sources(
     water: bool,
     clear_screen: bool,
     points: bool,
+    froxel_spot_beams: bool,
     use_light_grid: bool,
 ) -> [ShaderSource; 2] {
     let base = shaders
@@ -2764,6 +2771,7 @@ fn shade_sources(
         .define("WATER_REFLECTION", u32::from(water))
         .define("CLEAR_SCREEN_TRACE", u32::from(clear_screen))
         .define("SOFT_SHADOWS", u32::from(look.fast_soft_shadows()))
+        .define("FROXEL_SPOT_BEAMS", u32::from(froxel_spot_beams))
         .define("USE_LIGHT_GRID", u32::from(use_light_grid));
     let mut primary = base.clone();
     if points {

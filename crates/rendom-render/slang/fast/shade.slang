@@ -35,14 +35,15 @@ StructuredBuffer<ShaftColumn> shaft_columns;
 #if WATER_REFLECTION || CLEAR_SCREEN_TRACE
 #include "water_reflection.slang"
 #endif
-#include "froxel_read.slang"
-bool hasFroxelAir() { return (sparams.edge_mode & 8u) != 0u; }
 #ifndef USE_LIGHT_GRID
 #define USE_LIGHT_GRID 0
 #endif
 #if USE_LIGHT_GRID
 #include "light_grid.slang"
 #endif
+StructuredBuffer<Spot> spots;
+#include "froxel_read.slang"
+bool hasFroxelAir() { return (sparams.edge_mode & 8u) != 0u; }
 #include "bounce_samples.slang"
 StructuredBuffer<BounceSample> bounce_columns;
 #if COLD_COLUMNS
@@ -269,7 +270,6 @@ float lampShadow(float3 from, float3 to, float3 way, float distance, Lamp lamp)
 }
 StructuredBuffer<Brief> briefs;
 StructuredBuffer<Cluster> clusters;
-StructuredBuffer<Spot> spots;
 #if EDGE_PASS
 StructuredBuffer<uint> edge_counter;
 StructuredBuffer<uint> edge_pixels;
