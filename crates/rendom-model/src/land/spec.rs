@@ -640,6 +640,9 @@ pub enum LayerSpec {
         skyline_relief: f32,
         #[serde(default = "default_ridge_warp")]
         warp: f32,
+        /// Radius in metres that rounds peaks, crests and ribs off; `0` leaves them as drawn.
+        #[serde(default)]
+        soften: f32,
         #[serde(default = "default_blend_replace")]
         blend: BlendMode,
         #[serde(default)]
@@ -1511,7 +1514,12 @@ impl LandSpec {
                         "layer {i} (overhang): scale and cell must be > 0"
                     )));
                 }
-                LayerSpec::Ridges { crests, river, .. } => {
+                LayerSpec::Ridges { crests, river, soften, .. } => {
+                    if !(0.0..=500.0).contains(soften) {
+                        return Err(bad(format!(
+                            "layer {i} (ridges): soften must be 0 to 500 metres, not {soften}"
+                        )));
+                    }
                     if crests.is_empty() {
                         return Err(bad(format!("layer {i} (ridges): needs at least 1 crest")));
                     }
