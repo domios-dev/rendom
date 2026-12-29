@@ -149,12 +149,31 @@ float3 ink_sky(float3 dir, float3 paper_col, float3 wash_col)
     return lerp(sky_paper, sky_wash, pale_wash);
 }
 
-// Calm bare-paper water (`part.water` ONLY): long uneven dry sweeps + soft island reflection.
-// Behind the paint wave (`wave_radius > 0`), the sea becomes broad world-fixed pale jade ink washes
-// (two flat tones, torn dry-brush edges, ~1/3 bare paper left free in between, flatter/finer toward
-// the horizon, strongest near wave origin) with a darker green wave line and pale torn foam edge.
+// Dual counter-moving phase-blended 2D brush field: endless organic flow, bending, breaking,
+// birth & vanishing without popping or rigid texture sliding; pure function of world pos & time.
+float ink_flow_noise(float2 uv, float2 vel, float t, float period, float2 scale, uint salt)
+{
+    float p0 = frac(t / period);
+    float p1 = frac(t / period + 0.5);
+    float w1 = abs(2.0 * p0 - 1.0);
+    float w0 = 1.0 - w1;
+    float2 perp = float2(-vel.y, vel.x);
+    float2 uv0 = uv - vel * (p0 * period) + perp * (0.32 * sin(p0 * 6.283185));
+    float2 uv1 = uv - vel * (p1 * period) - perp * (0.32 * sin(p1 * 6.283185)) + float2(37.1, 19.7);
+    float n0 = strokes_flat(uv0, scale, salt);
+    float n1 = strokes_flat(uv1, scale, salt + 31u);
+    return (w0 * n0 + w1 * n1) / max(sqrt(w0 * w0 + w1 * w1), 0.707);
+}
+
+// Living sumi-e sea (`part.water` ONLY):
+// - Reads real surface height (`part.home.z`), slope (`part.normal`), time (`picture.time`), and wave phase `p = wave_radius - r`.
+// - Calm water: bare paper + slow drifting, gently morphing dry-ink sweeps + soft reflection.
+// - Behind the wave: flowing curved brushwork pulled up into crests and streaming back off them,
+//   three crisp jade tones (dark under steep crests) + free bare paper, and torn paper-white foam lace
+//   born on steep crests that stretches backward, opens holes, and dissolves within ~1 second.
 float3 ink_water(int2 p, Part part, float3 way, float3 paper_col)
 {
+    float t = picture.time;
     float wave_r = filmValue(LOOK_WAVE_RADIUS);
     float d_rel = part.depth / max(picture.focus, 0.05);
     float3 light_sum = float3(0.0);
@@ -170,55 +189,60 @@ float3 ink_water(int2 p, Part part, float3 way, float3 paper_col)
     float3 lin = w_sum > 0.0 ? light_sum / w_sum : part.light;
     float raw_lum = as_seen(bright_of(lin));
 
-    float px_m = max(picture.pixel * part.depth, 1e-3);
-    float lean = 1.0 + 7.5 * (1.0 - exp(-0.14 / max(abs(dot(part.normal, way)), 0.04)));
-    float2 cam_xy = length(picture.middle.xy) > 1e-4 ? normalize(picture.middle.xy) : float2(0.0, 1.0);
-    float2 right_xy = float2(cam_xy.y, -cam_xy.x);
-    float2 w_uv = float2(dot(part.home.xy, right_xy), dot(part.home.xy, cam_xy));
+    float3 n = normalize(part.normal + 1e-6);
+    float h = part.home.z;
+    float slope = length(n.xy);
 
+    float px_m = max(picture.pixel * part.depth, 1e-3);
+    float view_z = max(abs(way.z), 0.025);
+    float y_px_m = px_m / view_z;
+    float lean = 1.0 + 7.5 * (1.0 - exp(-0.14 / max(abs(dot(n, way)), 0.04)));
+
+    float2 w_pos = part.home.xy;
     float refl_dark = (1.0 - smoothstep(0.18, 0.84, raw_lum)) * (1.0 - smoothstep(1.8, 5.2, d_rel));
-    float soft_wave = strokes_flat(w_uv, float2(px_m * 240.0, px_m * 26.0 * lean), 91);
+    float2 s_calm_r = float2(max(24.0, px_m * 160.0), max(3.5, y_px_m * 3.6));
+    float soft_wave = ink_flow_noise(w_pos - n.xy * 1.6, float2(1.4, 0.35), t, 4.2, s_calm_r, 91u);
     float refl_wash = saturate(refl_dark * lerp(0.28, 0.54, smoothstep(-0.25, 0.55, soft_wave)));
 
-    // Plain ink (wave off): exact bit-for-bit bare-paper water.
+    // Helper colour for calm bare-paper sea with slow-drifting dry-ink strokes.
+    float3 calm_ink  = filmValue3(LOOK_INK);
+    float3 calm_wash = filmValue3(LOOK_WASH);
+    float2 s_calm_env = float2(max(36.0, px_m * 240.0), max(5.5, y_px_m * 4.5));
+    float2 s_calm_sw  = float2(max(22.0, px_m * 150.0), max(2.2, y_px_m * 2.8));
+    float calm_env = smoothstep(0.12, 0.72, ink_flow_noise(w_pos - n.xy * 2.0, float2(1.1, 0.28), t, 4.8, s_calm_env, 73u));
+    float calm_sw  = ink_flow_noise(w_pos - n.xy * 2.4 + float2(7.3, -4.1), float2(1.8, -0.45), t, 3.6, s_calm_sw, 83u);
+    float calm_dry = smoothstep(0.18, 0.68, calm_sw + slope * 0.45) * calm_env * (1.0 - smoothstep(1.6, 4.8, d_rel));
+    float3 calm_col = lerp(paper_col, calm_wash, refl_wash);
+    calm_col = lerp(calm_col, lerp(calm_wash, calm_ink, 0.35), calm_dry * 0.44);
+
     if (wave_r <= 0.0)
     {
-        float3 ink_col  = filmValue3(LOOK_INK);
-        float3 wash_col = filmValue3(LOOK_WASH);
-        float3 col = lerp(paper_col, wash_col, refl_wash);
-
-        float sweep_env  = smoothstep(0.24, 0.76, strokes_flat(w_uv, float2(px_m * 420.0, px_m * 62.0 * lean), 73));
-        float long_sweep = strokes_flat(w_uv, float2(px_m * 310.0, px_m * 16.0 * lean), 83);
-        float dry_grey   = smoothstep(0.22, 0.68, long_sweep) * sweep_env * (1.0 - smoothstep(1.6, 4.8, d_rel));
-        col = lerp(col, lerp(wash_col, ink_col, 0.35), dry_grey * 0.42);
-        return saturate(col);
+        return saturate(calm_col);
     }
 
-    // Shared wave front geometry (same radius, origin, and torn edge as rocks).
+    // Shared wave phase `p_front = wave_radius(t) - r` (matches rock wave front).
     float3 origin = filmValue3(LOOK_WAVE_ORIGIN);
-    float3 delta  = part.home - origin;
-    float d_orig  = length(delta);
+    float2 delta_xy = part.home.xy - origin.xy;
+    float r = length(delta_xy);
+    float2 dir_r = r > 1e-4 ? delta_xy / r : float2(0.0, 1.0);
+    float2 dir_t = float2(-dir_r.y, dir_r.x);
+
+    float d_orig = length(part.home - origin);
     float base_ew = max(filmValue(LOOK_WAVE_EDGE), 0.1);
     float ew = base_ew * (0.45 + 0.55 * clamp(d_orig / max(picture.focus, 1.0), 0.25, 1.8));
-    float3 dir_w  = delta / max(d_orig, 1e-4);
+    float3 dir_w = (part.home - origin) / max(d_orig, 1e-4);
     float n_broad = smooth_noise(dir_w * 4.2, 811u).height;
     float n_torn  = smooth_noise(float3(part.home.x / max(ew * 0.95, 0.05),
                                         part.home.y / max(ew * 0.95, 0.05),
                                         part.home.z / max(ew * 1.45, 0.05)), 823u).height;
-    float sdf = d_orig - wave_r + (n_broad * 0.48 + n_torn * 0.18) * ew;
+    // p_front > 0 behind the advancing wave front, < 0 ahead of it.
+    float p_front = wave_r - d_orig - (n_broad * 0.48 + n_torn * 0.18) * ew;
 
-    // Ahead of the wave front (except pale torn foam right at the leading edge): plain bare-paper water.
-    float foam_w = ew * (0.11 + 0.05 * saturate(n_torn + 0.5));
-    if (sdf > foam_w)
+    // Ahead of the wave front (beyond any leading foam): calm drifting water.
+    float foam_ahead = ew * 0.35;
+    if (p_front < -foam_ahead)
     {
-        float3 ink_col  = filmValue3(LOOK_INK);
-        float3 wash_col = filmValue3(LOOK_WASH);
-        float3 col = lerp(paper_col, wash_col, refl_wash);
-        float sweep_env  = smoothstep(0.24, 0.76, strokes_flat(w_uv, float2(px_m * 420.0, px_m * 62.0 * lean), 73));
-        float long_sweep = strokes_flat(w_uv, float2(px_m * 310.0, px_m * 16.0 * lean), 83);
-        float dry_grey   = smoothstep(0.22, 0.68, long_sweep) * sweep_env * (1.0 - smoothstep(1.6, 4.8, d_rel));
-        col = lerp(col, lerp(wash_col, ink_col, 0.35), dry_grey * 0.42);
-        return saturate(col);
+        return saturate(calm_col);
     }
 
     float3 w_paper = filmValue3(LOOK_WAVE_PAPER);
@@ -226,56 +250,104 @@ float3 ink_water(int2 p, Part part, float3 way, float3 paper_col)
     float3 w_wash  = filmValue3(LOOK_WAVE_WASH);
     float3 w_ink   = filmValue3(LOOK_WAVE_INK);
     float3 w_rim   = filmValue3(LOOK_WAVE_RIM);
-    float front_vis = 1.0 - smoothstep(2.0, 4.6, d_rel);
+    float3 sun_dir = picture.sun.w > 0.5 ? normalize(picture.sun.xyz) : normalize(float3(0.62, -0.31, 0.72));
+    float front_vis = 1.0 - smoothstep(2.0, 4.8, d_rel);
 
-    // Pale torn foam edge right ahead of the advancing dark-green wave line.
-    if (sdf > 0.0)
-    {
-        float3 base_col = lerp(paper_col, filmValue3(LOOK_WASH), refl_wash);
-        float foam_torn = smoothstep(-0.28, 0.25, n_torn + 0.32 * (1.0 - sdf / max(foam_w, 0.05)));
-        float3 foam_col = lerp(w_rim, float3(0.975, 0.985, 0.965), 0.55);
-        return saturate(lerp(base_col, foam_col, foam_torn * 0.90 * front_vis));
-    }
+    // Surface slope decomposition relative to outward radial wave direction:
+    // back_slope > 0: back of the wave facing us (water streaming back off the crest);
+    // front_slope > 0: steep leading front wall of the crest (dark underside).
+    float back_slope  = saturate(dot(n.xy, -dir_r) * 2.6);
+    float front_slope = saturate(dot(n.xy,  dir_r) * 2.6);
+    float active_front = exp(-max(p_front, 0.0) / 36.0);
 
-    // Behind the wave front: world-fixed broad flat pale jade washes (two tones, ~1/3 bare paper free,
-    // long horizontal strokes that foreshorten flatter & finer toward the horizon, band-limited so zero dots/flicker).
-    float2 w_pos = part.home.xy;
-    float view_z = max(abs(way.z), 0.025);
-    float y_px_m = px_m / view_z;
-    float2 s_broad = float2(max(36.0, px_m * 58.0), max(4.4, y_px_m * 4.2));
-    float2 s_mid   = float2(max(18.0, px_m * 30.0), max(2.2, y_px_m * 3.0));
-    float2 s_torn  = float2(max(7.5,  px_m * 14.0), max(0.85, y_px_m * 2.2));
+    // Domain-warped flowing brush coordinates: strokes pull UP into crests, curve with slope,
+    // stream backward off the crest, bend and break via dual counter-moving phase-blended fields.
+    float2 warp_uv = w_pos - n.xy * (3.6 + 2.6 * active_front) - dir_r * (h * 3.0);
+    float2 s_warp = float2(max(15.0, px_m * 28.0), max(6.5, y_px_m * 3.8));
+    float2 vel_warp = -dir_r * (4.2 + 5.5 * active_front) + dir_t * 1.4;
+    float curl_x = ink_flow_noise(warp_uv, vel_warp, t, 1.75, s_warp, 401u);
+    float curl_y = ink_flow_noise(warp_uv + float2(21.7, -13.4), -dir_r * (4.2 + 5.5 * active_front) - dir_t * 1.4, t, 1.75, s_warp, 409u);
+    float2 flowed_uv = warp_uv + float2(curl_x, curl_y) * (5.2 + 4.4 * slope + 2.2 * active_front);
 
-    float f_broad = strokes_flat(w_pos, s_broad, 401u);
-    float f_mid   = strokes_flat(w_pos + float2(17.3, -9.1), s_mid, 419u);
-    float f_torn  = strokes_flat(w_pos + float2(-11.4, 6.8), s_torn, 433u);
-    float near_origin = 1.0 - smoothstep(8.0, 110.0, d_orig);
-    float wash_v = f_broad * 0.60 + f_mid * 0.34 + f_torn * 0.32 + near_origin * 0.08;
+    // Broad flowing jade body washes + streaming calligraphic back-crest filaments.
+    float2 s_body   = float2(max(20.0, px_m * 36.0), max(4.0, y_px_m * 3.6));
+    float2 s_stream = float2(max(4.8,  px_m * 11.0), max(8.5, y_px_m * 3.0));
+    float2 vel_body   = -dir_r * (3.8 + 7.2 * active_front + 6.0 * back_slope) + float2(1.2, -0.4);
+    float2 vel_stream = -dir_r * (9.5 + 9.5 * back_slope + 4.0 * active_front) + dir_t * 1.8;
 
-    // Two flat pale jade wash tones with crisp torn dry-brush borders; ~1/3 bare paper stays free in between.
-    float edge_w = lerp(0.022, 0.075, smoothstep(0.6, 2.8, d_rel));
-    float tone1_mask = smoothstep(-0.17 - edge_w, -0.17 + edge_w, wash_v);
-    float tone2_mask = smoothstep( 0.16 - edge_w,  0.16 + edge_w, wash_v);
+    float f_body   = ink_flow_noise(flowed_uv, vel_body, t, 1.45, s_body, 419u);
+    float f_stream = ink_flow_noise(flowed_uv + float2(-8.3, 11.2), vel_stream, t, 0.85, s_stream, 433u);
 
-    // Strongest near the wave origin, paler with distance toward the horizon (red traveller & dark island stay crisp!).
-    float dist_str = lerp(1.0, 0.38, smoothstep(10.0, 240.0, d_orig)) * (1.0 - 0.52 * smoothstep(2.0, 5.0, d_rel));
-    float3 jade_light = lerp(w_paper, lerp(w_sky, w_wash, 0.32), 0.78 * dist_str);
-    float3 jade_deep  = lerp(w_paper, lerp(w_sky, w_wash, 0.60), 0.88 * dist_str);
+    // Three stepped jade tones driven by surface height, slope, and flowing brush strokes (dark under the crest!).
+    float under_crest = saturate(
+        smoothstep(0.08, -0.45, h) * 0.60
+        + front_slope * 0.88
+        + smoothstep(0.18, 0.52, slope) * (1.0 - smoothstep(0.08, 0.55, dot(n, sun_dir))) * 0.65
+    );
+    float crest_lit = saturate(smoothstep(-0.10, 0.85, h) * 0.44 + back_slope * 0.32);
+    float near_origin = 1.0 - smoothstep(8.0, 120.0, r);
+    float tone_val = f_body * 0.50 + f_stream * (0.20 + 0.36 * back_slope) + crest_lit * 0.24 - under_crest * 0.72 - near_origin * 0.06;
 
-    float3 col = lerp(w_paper, jade_light, tone1_mask);
-    col = lerp(col, jade_deep, tone2_mask);
+    float dist_str = lerp(1.0, 0.40, smoothstep(12.0, 250.0, r)) * (1.0 - 0.48 * smoothstep(2.0, 5.0, d_rel));
+    float3 jade_pale = lerp(w_paper, lerp(w_sky, w_wash, 0.30), 0.78 * dist_str);
+    float3 jade_mid  = lerp(w_paper, lerp(w_sky, w_wash, 0.62), 0.90 * dist_str);
+    float3 jade_dark = lerp(w_wash, w_ink, lerp(0.58, 0.82, dist_str));
 
-    // Preserve soft diluted green reflection under the island and crags.
-    col = lerp(col, w_wash, refl_wash * 0.62);
+    float edge_w = lerp(0.028, 0.082, smoothstep(0.6, 2.8, d_rel));
+    // Tone 3 (dark bottle-jade under crest & streaming dark ribs) -> Tone 2 (mid jade) -> Tone 1 (pale jade) -> Bare paper.
+    float m_mid   = smoothstep(-0.26 - edge_w, -0.26 + edge_w, tone_val);
+    float m_pale  = smoothstep( 0.06 - edge_w,  0.06 + edge_w, tone_val);
+    float m_paper = smoothstep( 0.36 - edge_w,  0.36 + edge_w, tone_val) * (1.0 - smoothstep(0.18, 0.42, under_crest));
 
-    // Darker green brush line right along the leading edge of the wave on the water.
-    float line_w = ew * (0.20 + 0.06 * saturate(n_torn + 0.5));
-    if (sdf > -line_w)
-    {
-        float line_edge = smoothstep(-line_w, -line_w * 0.72, sdf);
-        float3 front_green = lerp(w_wash, w_ink, 0.48);
-        col = lerp(col, front_green, line_edge * 0.82 * front_vis);
-    }
+    float3 col = lerp(jade_dark, jade_mid, m_mid);
+    col = lerp(col, jade_pale, m_pale);
+    col = lerp(col, w_paper, m_paper);
+
+    // Dark calligraphic back-crest ribs streaming down steep wave backs toward the camera.
+    float dark_rib = smoothstep(0.18, 0.48, back_slope) * smoothstep(-0.26, -0.44, f_stream);
+    col = lerp(col, jade_dark, dark_rib * 0.78 * front_vis);
+
+    // Soft diluted reflection of the island and crags on the green sea.
+    col = lerp(col, w_wash, refl_wash * 0.52);
+
+    // Smoothly blend in behind the advancing front so ahead of `p_front == 0` stays calm bare paper.
+    float behind_blend = smoothstep(-0.08 * ew, 0.14 * ew, p_front);
+    col = lerp(calm_col, col, behind_blend);
+
+    // Living torn paper-white foam lace:
+    // BORN at steep crests (unevenly along the crest, changing ~every 0.5 s) and along the breaking front;
+    // trails behind in the wake, stretches backward, opens expanding jade holes, and dissolves within ~1 s!
+    float2 s_break = float2(max(10.0, px_m * 18.0), max(4.5, y_px_m * 3.0));
+    float break_var = 0.5 + 0.5 * ink_flow_noise(w_pos, dir_t * 5.2 - dir_r * 3.4, t, 0.90, s_break, 443u);
+    float steep_birth = smoothstep(0.14, 0.44, slope) * smoothstep(0.06, 0.42, h) * lerp(0.45, 1.30, break_var);
+    float front_birth = smoothstep(-0.24 * ew, 0.05 * ew, p_front)
+                      * (1.0 - smoothstep(0.18 * ew, 1.15 * ew, p_front))
+                      * lerp(0.55, 1.15, break_var);
+
+    // Wake age: 0 at breaking front, ~1.0 about 1 second (26 m) behind it.
+    float wake_age = saturate(max(p_front, 0.0) / 26.0);
+    float wake_env = smoothstep(-0.14 * ew, 0.04 * ew, p_front) * (1.0 - smoothstep(0.02, 0.96, wake_age));
+    float sec_crest = smoothstep(0.08, 0.34, slope) * smoothstep(-0.02, 0.35, h);
+
+    // Two counter-moving phase-blended lace fields: filaments stretch backward while holes open & dissolve the sheet!
+    float2 foam_uv = flowed_uv - dir_r * (wake_age * 5.5);
+    float2 s_lace = float2(max(5.5, px_m * 12.0), max(2.0, y_px_m * 2.6));
+    float2 s_hole = float2(max(8.5, px_m * 17.0), max(3.0, y_px_m * 3.0));
+    float lace_raw = ink_flow_noise(foam_uv, -dir_r * 9.8 + dir_t * 2.4, t, 0.72, s_lace, 457u);
+    float hole_raw = ink_flow_noise(foam_uv + float2(-14.2, 9.8), -dir_r * 6.8 - dir_t * 2.8, t, 0.88, s_hole, 467u);
+    float web = 1.0 - abs(lace_raw);
+
+    float hole_cut = smoothstep(lerp(0.58, -0.38, wake_age), lerp(0.74, -0.14, wake_age), hole_raw);
+    float lace_thresh = lerp(0.30, 0.86, wake_age);
+    float trail_lace = wake_env * smoothstep(lace_thresh - 0.08, lace_thresh + 0.08, web * 0.74 + sec_crest * 0.38 - hole_cut * 0.56);
+    // Secondary breaking crests behind the main wake also spawn brief lacy foam that dissolves down their back!
+    float sec_lace = smoothstep(0.10, 0.36, slope) * smoothstep(0.02, 0.28, h) * behind_blend
+                   * smoothstep(0.46, 0.62, web * 0.72 + break_var * 0.32 - smoothstep(0.15, 0.45, hole_raw) * 0.45);
+    float crest_foam = smoothstep(0.42, 0.56, max(steep_birth, front_birth) + lace_raw * 0.24);
+
+    float foam_mask = saturate(max(crest_foam, max(trail_lace, sec_lace))) * front_vis;
+    float3 foam_col = lerp(w_rim, paper_col, 0.65);
+    col = lerp(col, foam_col, foam_mask * 0.94);
 
     return saturate(col);
 }
