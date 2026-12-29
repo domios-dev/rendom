@@ -178,11 +178,12 @@ fn apply_dress(
         "max_bend",
         "preroll",
         "touch",
+        "hang",
     ];
     for key in changes.keys() {
         if !ALLOWED.contains(&key.as_str()) {
             return Err(words.wrong(format!(
-                "unknown dress key {key:?}; expected clip, pose, wind, direction, stream, coat_width, lag, max_bend, preroll, or touch"
+                "unknown dress key {key:?}; expected clip, pose, wind, direction, stream, coat_width, lag, max_bend, preroll, touch, or hang"
             )));
         }
     }
@@ -329,6 +330,7 @@ fn apply_dress(
     let mut out = Map::new();
     out.insert("setup".into(), json!(setup));
     out.insert("wind".into(), scene["wind"].clone());
+    let mut selected_clip: Option<usize> = None;
     if let Some(clip_val) = changes.get("clip") {
         let clip_idx = if let Some(n) = clip_val.as_u64() {
             let idx = n as usize;
@@ -357,6 +359,7 @@ fn apply_dress(
         } else {
             return Err(words.wrong("clip expects a clip name or index"));
         };
+        selected_clip = Some(clip_idx);
         let tracks = scene
             .as_object_mut()
             .expect("scene object")
@@ -373,6 +376,60 @@ fn apply_dress(
             "clip".into(),
             json!({"index": clip_idx, "name": skeleton.clips[clip_idx].name}),
         );
+    }
+    if let Some(hang_val) = changes.get("hang") {
+        let spec = hang_val
+            .as_str()
+            .ok_or_else(|| words.wrong("hang expects FROM:JOINT (e.g. hand_R:lantern) or none"))?
+            .trim();
+        let build_obj = scene["objects"][obj_index]["build"]
+            .as_object_mut()
+            .ok_or_else(|| words.wrong("mesh build must be an object"))?;
+        if spec.eq_ignore_ascii_case("none") || spec.eq_ignore_ascii_case("off") {
+            build_obj.remove("hang");
+        } else {
+            let Some((from_joint, prop_joint)) = spec.split_once(':') else {
+                return Err(words.wrong("hang expects FROM:JOINT (e.g. hand_R:lantern) or none"));
+            };
+            let hang_json = json!({
+                "from": from_joint.trim(),
+                "at": [0.0, 0.0, -0.09],
+                "joint": prop_joint.trim()
+            });
+            build_obj.insert("hang".into(), hang_json.clone());
+            out.insert("hang".into(), hang_json);
+        }
+    } else if let Some(clip_idx) = selected_clip {
+        // Auto-wire a carried lantern/lamp prop when the selected clip (e.g. from retarget joints)
+        // does not animate that prop joint itself.
+        let bone_names = skeleton.bone_names();
+        let prop_joint = bone_names
+            .iter()
+            .copied()
+            .find(|n| n.ends_with("lantern") || n.ends_with("lamp"));
+        let hand_joint = bone_names.iter().copied().find(|n| *n == "hand_R");
+        if let (Some(from_j), Some(prop_j)) = (hand_joint, prop_joint) {
+            let clip_animates_prop = skeleton.clips.get(clip_idx).is_some_and(|c| {
+                c.channels.iter().any(|ch| {
+                    skeleton
+                        .nodes
+                        .get(ch.node as usize)
+                        .is_some_and(|n| n.name == prop_j)
+                })
+            });
+            let build_obj = scene["objects"][obj_index]["build"]
+                .as_object_mut()
+                .ok_or_else(|| words.wrong("mesh build must be an object"))?;
+            if !clip_animates_prop && !build_obj.contains_key("hang") {
+                let hang_json = json!({
+                    "from": from_j,
+                    "at": [0.0, 0.0, -0.09],
+                    "joint": prop_j
+                });
+                build_obj.insert("hang".into(), hang_json.clone());
+                out.insert("hang".into(), hang_json);
+            }
+        }
     }
     if let Some(pose_val) = changes.get("pose") {
         let seconds = parse_f32_arg(words, "pose", pose_val)?;

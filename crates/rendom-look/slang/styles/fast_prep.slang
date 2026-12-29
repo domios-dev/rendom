@@ -278,6 +278,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
 #if MACRO_SEP
 // Separable 1D bilateral macro surface filter at quarter-res (~2.6% picture height, preserves 33-deg crests & 90-deg corners!).
+// Contiguous integer quarter-res taps with a tapered Gaussian eliminate even/odd Nyquist checkerboard aliasing.
 StructuredBuffer<MacroSample> macro_in;
 RWStructuredBuffer<MacroSample> macro_out;
 
@@ -285,19 +286,20 @@ RWStructuredBuffer<MacroSample> macro_out;
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= prep.qtr_size)) return;
+    float radius_q = clamp(0.026 * float(prep.qtr_size.y), 2.0, 14.0);
+    int reach = clamp(int(round(radius_q)), 2, 12);
+    float inv_win = 1.0 / float(reach + 1);
 #if AXIS == 0
     uint2 src_size = prep.half_size;
     int2 center = min(int2(id.xy * 2u), int2(src_size) - 1);
-    float radius = clamp(0.026 * float(src_size.y), 3.0, 28.0);
 #else
     uint2 src_size = prep.qtr_size;
     int2 center = int2(id.xy);
-    float radius = clamp(0.026 * float(src_size.y), 2.0, 14.0);
 #endif
     uint out_at = id.y * prep.qtr_size.x + id.x;
 #if AXIS == 0
-    // Pre-average the 2x2 half-res neighborhood into m0 so quarter-res macro never point-samples
-    // a single sub-ripple trough (eliminates 4x4 dot aliasing on grazing sand ripples).
+    // Pre-average the 2x2 half-res neighborhood into m0 so quarter-res macro aligns cleanly and
+    // never point-samples a single sub-ripple trough or rock facet.
     MacroSample m_seed = macro_in[uint(center.y) * src_size.x + uint(center.x)];
     if (m_seed.object == 0u || m_seed.depth < 0.0)
     {
@@ -310,6 +312,7 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 a0_acc = m_seed.albedo;
     float  s0_acc = m_seed.share;
     float3 l0_acc = m_seed.light;
+    float  d0_acc = m_seed.depth;
     float  w0_acc = 1.0;
     [unroll]
     for (int dy0 = 0; dy0 <= 1; ++dy0)
@@ -321,21 +324,23 @@ void main(uint3 id : SV_DispatchThreadID)
             int2 q0 = min(center + int2(dx0, dy0), int2(src_size) - 1);
             MacroSample mq0 = macro_in[uint(q0.y) * src_size.x + uint(q0.x)];
             if (mq0.object != m_seed.object || mq0.depth < 0.0) continue;
-            if (abs(mq0.depth - m_seed.depth) > d_tol0) continue;
+            float dd0 = abs(mq0.depth - m_seed.depth) / d_tol0;
+            if (dd0 > 2.2) continue;
             float3 nq0 = normalize(mq0.normal + 1e-6);
-            float w0 = smoothstep(0.35, 0.70, dot(n_seed, nq0));
+            float w0 = smoothstep(0.35, 0.70, dot(n_seed, nq0)) * exp(-2.5 * dd0 * dd0);
             if (w0 <= 0.001) continue;
             n0_acc += w0 * nq0;
             a0_acc += w0 * mq0.albedo;
             s0_acc += w0 * mq0.share;
             l0_acc += w0 * mq0.light;
+            d0_acc += w0 * mq0.depth;
             w0_acc += w0;
         }
     }
     float inv_w0 = 1.0 / w0_acc;
     MacroSample m0 = {
         length(n0_acc) > 1e-5 ? normalize(n0_acc) : n_seed,
-        m_seed.depth,
+        d0_acc * inv_w0,
         a0_acc * inv_w0,
         s0_acc * inv_w0,
         l0_acc * inv_w0,
@@ -362,22 +367,29 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 a_sum = a0;
     float  wa_all = 1.0;
 
-    float step_px = max(radius * 0.25, 1.0);
-    for (int k = -4; k <= 4; ++k)
+    for (int k = -reach; k <= reach; ++k)
     {
         if (k == 0) continue;
-        int off = int(round(float(k) * step_px));
-        int2 q = clamp(center + (AXIS == 0 ? int2(off, 0) : int2(0, off)), int2(0), int2(src_size) - 1);
+#if AXIS == 0
+        int2 q = clamp(center + int2(k * 2, 0), int2(0), int2(src_size) - 1);
+#else
+        int2 q = clamp(center + int2(0, k), int2(0), int2(src_size) - 1);
+#endif
         MacroSample mq = macro_in[uint(q.y) * src_size.x + uint(q.x)];
         if (mq.object != m0.object || mq.depth < 0.0) continue;
-        if (abs(mq.depth - m0.depth) > depth_tol) continue;
+        float dd = abs(mq.depth - m0.depth) / depth_tol;
+        if (dd > 2.2) continue;
 
         float3 nq = normalize(mq.normal + 1e-6);
         float w_ang = smoothstep(0.42, 0.74, dot(n0, nq));
         if (w_ang <= 0.001) continue;
 
-        float t = float(k) * 0.25;
-        float w = w_ang * exp(-1.4 * t * t);
+        float fk = float(k);
+        float t = fk / radius_q;
+        float tw = abs(fk) * inv_win;
+        float win = max(1.0 - tw * tw, 0.0);
+        float w_spatial = exp(-1.2 * t * t) * win;
+        float w = w_ang * exp(-2.5 * dd * dd) * w_spatial;
         n_sum += w * nq;
         s_sum += w * mq.share;
         l_sum += w * mq.light;

@@ -138,10 +138,10 @@
     "width": 195
   },
   "lights": {
-    "bytes": 45358,
-    "example_sha256": "afc87816f6097a21b3d49baa6fe519f5b8499ec7d04f66db2de56537bbaac652",
-    "height": 295,
-    "width": 166
+    "bytes": 54508,
+    "example_sha256": "f559d1b8ad468c81b16b0aa3ef11091e7870fa71a5b895216cf768310dc239ab",
+    "height": 158,
+    "width": 540
   },
   "looking": {
     "bytes": 45731,
@@ -330,10 +330,10 @@
     "width": 332
   },
   "walk": {
-    "bytes": 49633,
-    "example_sha256": "09dc2df0b92c088ccfdd099573d0f7c8e18a7b89b0389a57a40f82028daf9ee9",
-    "height": 234,
-    "width": 332
+    "bytes": 54562,
+    "example_sha256": "397c4f1c14de880b322db777a7c48bf7dd387b22b4539b1d069de3279bae0d30",
+    "height": 380,
+    "width": 540
   },
   "wind": {
     "bytes": 47635,
