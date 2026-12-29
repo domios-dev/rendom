@@ -1162,10 +1162,10 @@ impl Geometry {
                     _ => None,
                 }),
             ) {
-                let (ik_targets, retarget_spec, cloth, hang) = match &object.build {
-                    Build::Mesh { ik, retarget, cloth, hang, .. } =>
-                        (ik.as_slice(), retarget.as_ref(), cloth.as_slice(), hang.as_ref()),
-                    _ => (&[][..], None, &[][..], None),
+                let (ik_targets, retarget_spec, cloth, cloth_setup, hang) = match &object.build {
+                    Build::Mesh { ik, retarget, cloth, cloth_setup, hang, .. } =>
+                        (ik.as_slice(), retarget.as_ref(), cloth.as_slice(), cloth_setup.as_ref(), hang.as_ref()),
+                    _ => (&[][..], None, &[][..], None, None),
                 };
                 if let Some(skel) = m_arc.skeleton.as_ref() {
                     let mut actor_ik = Vec::with_capacity(ik_targets.len());
@@ -1192,7 +1192,9 @@ impl Geometry {
                     } else {
                         (None, None)
                     };
-                    let cloth = scene.wind.is_some() && !cloth.is_empty();
+                    let self_driven = cloth.iter().any(|c| c.stream.is_some())
+                        || cloth_setup.as_ref().is_some_and(|s| s.coat_width.is_some());
+                    let cloth = !cloth.is_empty() && (scene.wind.is_some() || self_driven);
                     skinned.push(SkinnedActor {
                         name: object.name.as_str().to_owned(),
                         group_index: Some(group_index),
