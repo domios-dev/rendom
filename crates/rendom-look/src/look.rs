@@ -3004,24 +3004,26 @@ impl<'a> Look<'a> {
         uses_cold_fog(self.film.scene)
     }
 
-    /// Can an active light contribute a diffuse bounce in Fast?
+    /// Can an active light (or baked light zone) contribute a diffuse bounce in Fast?
     pub fn fast_surface_bounce(&self) -> bool {
         let scene = self.film.scene;
-        scene.looks.values().any(|look| {
-            matches!(
-                look.kind.as_str(),
-                "light.key" | "light.small" | "light.spot"
-            )
-        }) && scene
-            .looks
-            .iter()
-            .find(|(_, look)| look.kind.as_str() == "picture.finish")
-            .is_none_or(|(name, look)| {
-                let bounces = look.values.iter().find(|(key, _)| key.as_str() == "bounces");
-                let track = format!("{name}.bounces");
-                bounces.is_none_or(|(_, value)| value[0] > 0.0)
-                    || scene.tracks.keys().any(|key| key.as_str() == track)
-            })
+        (!scene.light_zones.is_empty()
+            || scene.looks.values().any(|look| {
+                matches!(
+                    look.kind.as_str(),
+                    "light.key" | "light.small" | "light.spot"
+                )
+            }))
+            && scene
+                .looks
+                .iter()
+                .find(|(_, look)| look.kind.as_str() == "picture.finish")
+                .is_none_or(|(name, look)| {
+                    let bounces = look.values.iter().find(|(key, _)| key.as_str() == "bounces");
+                    let track = format!("{name}.bounces");
+                    bounces.is_none_or(|(_, value)| value[0] > 0.0)
+                        || scene.tracks.keys().any(|key| key.as_str() == track)
+                })
     }
 
     /// Can this scene use the Fast key shaft columns at any moment?
@@ -3202,7 +3204,7 @@ impl<'a> Look<'a> {
             indirect,
             soft_shadows,
             shadow_carriers: soft_shadows.map(|i| v.places.get(i as usize).map_or(0, |l| l.carrier)),
-            bounce_objects: if frame.bounces > 0 && has_bounce_light {
+            bounce_objects: if frame.bounces > 0 && (has_bounce_light || has_zones) {
                 frame.objects
             } else {
                 0
