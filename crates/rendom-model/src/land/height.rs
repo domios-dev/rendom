@@ -1,6 +1,11 @@
 //! Procedural heightfield evaluation, 16-bit PNG loading, and dual-cascade sampling
 //! (supporting 100 m yards up to 40 km mountain ranges).
 
+use crate::land::compose::{apply_compose_mask, apply_skyline, enforce_skyline};
+use crate::land::dream::{
+    apply_aeolian, apply_glacier, apply_gravity, apply_growth, apply_karst, apply_strata,
+    apply_sun_weather, apply_uplift,
+};
 use crate::land::erosion::{ErosionParams, LandGpuHooks, erode_cpu};
 use crate::land::spec::{BaseForm, BlendMode, DuneStyle, LandSpec, LayerSpec, NoiseMode};
 use rayon::prelude::*;
@@ -560,7 +565,8 @@ fn eval_base(
     }
 }
 
-/// A 2D regular grid holding height, erosion wetness, and sediment accumulation.
+/// A 2D regular grid holding height, erosion wetness, sediment accumulation, and optional
+/// insolation / composition constraint buffers.
 #[derive(Debug, Clone)]
 pub struct HeightGrid {
     pub width: usize,
@@ -570,6 +576,12 @@ pub struct HeightGrid {
     pub z: Vec<f32>,
     pub wetness: Vec<f32>,
     pub sediment: Vec<f32>,
+    pub sun_exposure: Vec<f32>,
+    pub has_sun_mask: bool,
+    pub skyline_pin: Vec<f32>,
+    pub skyline_weight: Vec<f32>,
+    pub has_skyline: bool,
+    pub calm_mask: Vec<f32>,
 }
 
 impl HeightGrid {
@@ -582,7 +594,17 @@ impl HeightGrid {
             z: vec![0.0; n],
             wetness: vec![0.0; n],
             sediment: vec![0.0; n],
+            sun_exposure: vec![0.5; n],
+            has_sun_mask: false,
+            skyline_pin: vec![0.0; n],
+            skyline_weight: vec![0.0; n],
+            has_skyline: false,
+            calm_mask: vec![0.0; n],
         }
+    }
+
+    pub fn clone_z(&self) -> Vec<f32> {
+        self.z.clone()
     }
 
     #[inline]
@@ -637,6 +659,11 @@ impl HeightGrid {
     #[inline]
     pub fn sample_sediment(&self, x: f32, y: f32) -> f32 {
         self.sample_slice(&self.sediment, x, y)
+    }
+
+    #[inline]
+    pub fn sample_sun(&self, x: f32, y: f32) -> f32 {
+        self.sample_slice(&self.sun_exposure, x, y)
     }
 
     /// Normalizes wetness to `[0, 1]` using the 98th percentile so rivers/valleys read clearly.
@@ -821,12 +848,23 @@ impl DualHeightField {
             let last_erosion_idx = spec
                 .layers
                 .iter()
-                .rposition(|l| matches!(l, LayerSpec::Erosion { .. }));
+                .rposition(|l| {
+                    matches!(
+                        l,
+                        LayerSpec::Erosion { .. }
+                            | LayerSpec::Uplift { .. }
+                            | LayerSpec::Gravity { .. }
+                            | LayerSpec::SunWeather { .. }
+                            | LayerSpec::Strata { .. }
+                            | LayerSpec::Glacier { .. }
+                    )
+                });
             let mut fine = HeightGrid::new(dg, dg, near_bounds);
             if let Some(e_idx) = last_erosion_idx {
                 // Start fine grid directly from the smooth macro eroded surface (guaranteed 0.0 m seam!),
                 // then re-apply any post-erosion local architectural/detail layers (Flatten, Path, Basalt, Noise)
                 // at full sub-metre near resolution!
+                fine.has_sun_mask = macro_grid.has_sun_mask;
                 for iy in 0..dg {
                     for ix in 0..dg {
                         let [x, y] = fine.world_xy(ix, iy);
@@ -834,6 +872,9 @@ impl DualHeightField {
                         fine.z[i] = macro_grid.sample_z(x, y);
                         fine.wetness[i] = macro_grid.sample_wetness(x, y);
                         fine.sediment[i] = macro_grid.sample_sediment(x, y);
+                        if macro_grid.has_sun_mask {
+                            fine.sun_exposure[i] = macro_grid.sample_sun(x, y);
+                        }
                     }
                 }
                 if e_idx + 1 < spec.layers.len() {
@@ -932,6 +973,28 @@ impl DualHeightField {
         } else {
             let sn = self.near_grid.as_ref().unwrap().sample_sediment(x, y);
             sm + (sn - sm) * b
+        }
+    }
+
+    /// World insolation / sun-exposure mask in `[0, 1]` when a `SunWeather` layer ran (`None` otherwise).
+    #[inline]
+    pub fn sun_at(&self, x: f32, y: f32) -> Option<f32> {
+        if !self.macro_grid.has_sun_mask {
+            return None;
+        }
+        let sm = self.macro_grid.sample_sun(x, y);
+        let b = self.near_blend(x, y);
+        if b <= 0.0 {
+            Some(sm)
+        } else if let Some(ref ng) = self.near_grid {
+            if ng.has_sun_mask {
+                let sn = ng.sample_sun(x, y);
+                Some(sm + (sn - sm) * b)
+            } else {
+                Some(sm)
+            }
+        } else {
+            Some(sm)
         }
     }
 
@@ -1487,8 +1550,259 @@ fn eval_layers(
                     }
                 });
             }
-            LayerSpec::RockCliff { .. } => {
-                // Applied in 3D along surface normals during mesh vertex emission (`mesh.rs`).
+            LayerSpec::RockCliff { .. } | LayerSpec::Overhang { .. } => {
+                // Applied in 3D during mesh emission (`mesh.rs` / `overhang.rs`).
+            }
+            LayerSpec::Uplift {
+                iterations,
+                uplift,
+                k_erode,
+                area_exp,
+                slope_exp,
+                diffusion,
+                talus_degrees,
+                gravity_scale,
+                ridge_bias,
+                keep_skyline,
+                seed_offset,
+            } => {
+                let iters = if run_full_erosion {
+                    *iterations
+                } else {
+                    (*iterations / 3).min(24)
+                };
+                apply_uplift(
+                    grid,
+                    iters,
+                    *uplift,
+                    *k_erode,
+                    *area_exp,
+                    *slope_exp,
+                    *diffusion,
+                    *talus_degrees,
+                    *gravity_scale,
+                    *ridge_bias,
+                    *keep_skyline,
+                    layer_seed.wrapping_add(*seed_offset),
+                );
+            }
+            LayerSpec::Gravity {
+                scale,
+                mode,
+                direction_degrees,
+                tilt_degrees,
+                center,
+                swirl,
+                iterations,
+                talus_degrees,
+                strength,
+                ..
+            } => {
+                let iters = if run_full_erosion {
+                    *iterations
+                } else {
+                    (*iterations / 2).min(20)
+                };
+                apply_gravity(
+                    grid,
+                    *scale,
+                    *mode,
+                    *direction_degrees,
+                    *tilt_degrees,
+                    *center,
+                    *swirl,
+                    iters,
+                    *talus_degrees,
+                    *strength,
+                );
+            }
+            LayerSpec::SunWeather {
+                sun_azimuth_degrees,
+                sun_elevation_degrees,
+                iterations,
+                lit_talus_degrees,
+                shade_talus_degrees,
+                melt_depth,
+                shade_crispness,
+            } => {
+                let iters = if run_full_erosion {
+                    *iterations
+                } else {
+                    (*iterations / 2).min(18)
+                };
+                apply_sun_weather(
+                    grid,
+                    *sun_azimuth_degrees,
+                    *sun_elevation_degrees,
+                    iters,
+                    *lit_talus_degrees,
+                    *shade_talus_degrees,
+                    *melt_depth,
+                    *shade_crispness,
+                );
+            }
+            LayerSpec::Strata {
+                band_height,
+                cap_ratio,
+                undercut,
+                warp,
+                dip_xy,
+                iterations,
+                seed_offset,
+            } => {
+                let iters = if run_full_erosion {
+                    *iterations
+                } else {
+                    (*iterations / 2).min(12)
+                };
+                apply_strata(
+                    grid,
+                    *band_height,
+                    *cap_ratio,
+                    *undercut,
+                    *warp,
+                    *dip_xy,
+                    iters,
+                    layer_seed.wrapping_add(*seed_offset),
+                );
+            }
+            LayerSpec::Karst {
+                tower_spacing,
+                tower_height,
+                dissolution,
+                sinkholes,
+                pool_step,
+                pool_level,
+                rim_height,
+                blend,
+                seed_offset,
+            } => {
+                apply_karst(
+                    grid,
+                    *tower_spacing,
+                    *tower_height,
+                    *dissolution,
+                    *sinkholes,
+                    *pool_step,
+                    *pool_level,
+                    *rim_height,
+                    *blend,
+                    layer_seed.wrapping_add(*seed_offset),
+                );
+            }
+            LayerSpec::Glacier {
+                iterations,
+                ice_depth,
+                u_width,
+                horn_sharpness,
+                snowline,
+            } => {
+                let iters = if run_full_erosion {
+                    *iterations
+                } else {
+                    (*iterations / 2).min(14)
+                };
+                apply_glacier(
+                    grid,
+                    iters,
+                    *ice_depth,
+                    *u_width,
+                    *horn_sharpness,
+                    *snowline,
+                );
+            }
+            LayerSpec::Aeolian {
+                mode,
+                wind_degrees,
+                secondary_wind_degrees,
+                height,
+                wavelength,
+                sharpness,
+                iterations,
+                blend,
+                seed_offset,
+            } => {
+                let wd = wind_degrees.unwrap_or(spec.wind_degrees);
+                apply_aeolian(
+                    grid,
+                    *mode,
+                    wd,
+                    *secondary_wind_degrees,
+                    *height,
+                    *wavelength,
+                    *sharpness,
+                    *iterations,
+                    *blend,
+                    layer_seed.wrapping_add(*seed_offset),
+                );
+            }
+            LayerSpec::Growth {
+                form,
+                height,
+                scale,
+                iterations,
+                feed,
+                kill,
+                terrace_steps,
+                arms,
+                at,
+                radius,
+                blend,
+                seed_offset,
+            } => {
+                apply_growth(
+                    grid,
+                    *form,
+                    *height,
+                    *scale,
+                    *iterations,
+                    *feed,
+                    *kill,
+                    *terrace_steps,
+                    *arms,
+                    *at,
+                    *radius,
+                    *blend,
+                    layer_seed.wrapping_add(*seed_offset),
+                );
+            }
+            LayerSpec::Skyline {
+                points,
+                width,
+                sharpness,
+                hold,
+                spurs,
+                blend,
+            } => {
+                apply_skyline(
+                    grid,
+                    points,
+                    *width,
+                    *sharpness,
+                    *hold,
+                    *spurs,
+                    *blend,
+                    layer_seed,
+                );
+            }
+            LayerSpec::ComposeMask {
+                mode,
+                at,
+                radius,
+                falloff,
+                strength,
+                target_height,
+            } => {
+                apply_compose_mask(
+                    grid,
+                    *mode,
+                    *at,
+                    *radius,
+                    *falloff,
+                    *strength,
+                    *target_height,
+                    layer_seed,
+                );
             }
             LayerSpec::Ridges {
                 crests,
@@ -1521,6 +1835,9 @@ fn eval_layers(
                 );
             }
         }
+    }
+    if grid.has_skyline {
+        enforce_skyline(grid);
     }
     Ok((used_gpu_erosion, used_gpu_slang))
 }
