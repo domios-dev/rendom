@@ -3,11 +3,13 @@
 
 use super::{unknown_name_error, world_half_extents};
 use crate::spec::{LayoutGroup, LayoutObject};
+use crate::surface::{SurfaceSampler, resolve_entity_surface_z};
 use rendom_core::{Error, Failure, Name};
 use std::collections::{BTreeMap, BTreeSet};
 
 type LayoutMeta = (
     BTreeMap<Name, Name>,
+    BTreeMap<Name, f64>,
     BTreeMap<Name, Vec<Name>>,
     BTreeMap<Name, String>,
     BTreeMap<Name, Name>,
@@ -87,6 +89,16 @@ pub(crate) fn validate_object_relations(
             "place.invalid",
             format!("{name}: lift is not finite"),
             format!("give a finite number in metres for {name}.lift"),
+        ));
+    }
+    if let Some(s) = o.sink
+        && (!s.is_finite() || s < 0.0)
+    {
+        errors.push(Error::new(
+            Failure::Refused,
+            "place.invalid",
+            format!("{name}: sink must be a finite number >= 0"),
+            format!("give non-negative metres for {name}.sink, or use lift to raise it"),
         ));
     }
     if let Some(g) = o.gap
@@ -238,6 +250,7 @@ pub(crate) fn collect_layout_metadata(
     causes: &mut BTreeMap<Name, Vec<(Name, String)>>,
 ) -> LayoutMeta {
     let mut stands_on = BTreeMap::new();
+    let mut sink = BTreeMap::new();
     let mut into = BTreeMap::new();
     let mut hangs = BTreeMap::new();
     let mut group_centres = BTreeMap::new();
@@ -252,6 +265,11 @@ pub(crate) fn collect_layout_metadata(
         if let Some(ref target) = o.on {
             stands_on.insert(oname.clone(), target.clone());
             c.push((target.clone(), format!("on {target}")));
+        }
+        if let Some(s) = o.sink
+            && s > 0.0
+        {
+            sink.insert(oname.clone(), s);
         }
         if let Some(ref target) = o.left_of {
             c.push((target.clone(), format!("left_of {target}")));
@@ -286,7 +304,7 @@ pub(crate) fn collect_layout_metadata(
             hangs.insert(oname.clone(), h.clone());
         }
     }
-    (stands_on, into, hangs, group_centres)
+    (stands_on, sink, into, hangs, group_centres)
 }
 
 /// All entity names referenced by an object's placement relations.
@@ -327,6 +345,7 @@ pub(crate) fn entity_bounds_phase1(
     inherited_lifts: &BTreeMap<Name, f64>,
     centres: &mut BTreeMap<Name, [f64; 3]>,
     screen_placed: &BTreeSet<Name>,
+    surfaces: Option<&dyn SurfaceSampler>,
 ) -> Result<([f64; 3], [f64; 3]), Error> {
     let mut stack = Vec::new();
     entity_bounds_phase1_inner(
@@ -337,6 +356,7 @@ pub(crate) fn entity_bounds_phase1(
         x_shifts,
         inherited_lifts,
         screen_placed,
+        surfaces,
         &mut stack,
         centres,
     )
@@ -351,6 +371,7 @@ fn entity_bounds_phase1_inner(
     x_shifts: &BTreeMap<Name, f64>,
     inherited_lifts: &BTreeMap<Name, f64>,
     screen_placed: &BTreeSet<Name>,
+    surfaces: Option<&dyn SurfaceSampler>,
     stack: &mut Vec<Name>,
     centres: &mut BTreeMap<Name, [f64; 3]>,
 ) -> Result<([f64; 3], [f64; 3]), Error> {
@@ -374,6 +395,7 @@ fn entity_bounds_phase1_inner(
                 x_shifts,
                 inherited_lifts,
                 screen_placed,
+                surfaces,
                 stack,
                 centres,
             )?;
@@ -394,6 +416,7 @@ fn entity_bounds_phase1_inner(
             x_shifts,
             inherited_lifts,
             screen_placed,
+            surfaces,
             stack,
             centres,
         )?;
@@ -416,6 +439,7 @@ pub(crate) fn solve_object_phase1(
     x_shifts: &BTreeMap<Name, f64>,
     inherited_lifts: &BTreeMap<Name, f64>,
     screen_placed: &BTreeSet<Name>,
+    surfaces: Option<&dyn SurfaceSampler>,
     stack: &mut Vec<Name>,
     centres: &mut BTreeMap<Name, [f64; 3]>,
 ) -> Result<[f64; 3], Error> {
@@ -447,6 +471,7 @@ pub(crate) fn solve_object_phase1(
 
     let mut fallback_on: Option<Name> = None;
     let mut fallback_neighbour: Option<Name> = None;
+    let mut on_hi_z: Option<f64> = None;
 
     macro_rules! bounds_of {
         ($target:expr) => {
@@ -458,6 +483,7 @@ pub(crate) fn solve_object_phase1(
                 x_shifts,
                 inherited_lifts,
                 screen_placed,
+                surfaces,
                 stack,
                 centres,
             )?
@@ -466,8 +492,7 @@ pub(crate) fn solve_object_phase1(
 
     if let Some(ref target) = o.on {
         let (_, thi) = bounds_of!(target);
-        let lift = o.lift.unwrap_or(0.0) + inherited_lifts.get(name).copied().unwrap_or(0.0);
-        c[2] = thi[2] + he[2] + lift;
+        on_hi_z = Some(thi[2]);
         fallback_on = Some(target.clone());
     }
 
@@ -546,6 +571,23 @@ pub(crate) fn solve_object_phase1(
     }
     if let Some(&dx) = x_shifts.get(name) {
         c[0] += dx;
+    }
+
+    if let Some(ref target) = o.on {
+        let base_z = resolve_entity_surface_z(
+            target,
+            obj_map,
+            group_members,
+            sizes,
+            centres,
+            surfaces,
+            c[0],
+            c[1],
+            on_hi_z.expect("on target resolved above"),
+        );
+        let lift = o.lift.unwrap_or(0.0) + inherited_lifts.get(name).copied().unwrap_or(0.0);
+        let sink = o.sink.unwrap_or(0.0);
+        c[2] = base_z + he[2] + lift - sink;
     }
 
     stack.pop();

@@ -61,8 +61,8 @@ pub use cache::{GeometryCache, GeometryCacheStats, load_prepared, save_prepared}
 pub use foliage::{FoliageWindFrame, FoliageWindSource, FoliageWindState};
 pub use geometry::WireCamera;
 pub use geometry::{
-    Compile, Counts, EVERYWHERE, Geometry, HIT_BYTES, Moment, Now, PIECE_BYTES, RAY_BYTES,
-    RasterData, RasterInstancedMeshDraw, RasterMeshDraw, RasterMeshletData, with_field,
+    Compile, CopyRowInfo, Counts, EVERYWHERE, Geometry, HIT_BYTES, Moment, Now, PIECE_BYTES,
+    RAY_BYTES, RasterData, RasterInstancedMeshDraw, RasterMeshDraw, RasterMeshletData, with_field,
 };
 pub use forms::FormKind;
 pub use layers::{Layers, Next, View, Wanted};

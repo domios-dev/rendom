@@ -1519,12 +1519,23 @@ impl Geometry {
         self.now().raster_data(passes)
     }
 
+    /// Like [`Geometry::raster_data`], skipping row ranges owned by GPU-resident instanced passes.
     pub fn raster_data_skip(
         &self,
         passes: &mut Passes,
         skip_ranges: &[(u32, u32)],
     ) -> rendom_geometry::RasterData {
         self.now().raster_data_skip(passes, skip_ranges)
+    }
+
+    /// Static per-row copy transform info (`first == u32::MAX` when not a copy).
+    pub fn copy_row_info(&self) -> Option<&[rendom_geometry::CopyRowInfo]> {
+        self.own.copy_row_info()
+    }
+
+    /// Static mesh draw triangle range `(first_triangle, solid_count, triangle_count, first_corner)` at rest.
+    pub fn mesh_draw_for_row(&self, row: u32) -> Option<(u32, u32, u32, u32)> {
+        self.own.mesh_draw_for_row(row)
     }
 
     /// Are any meshes present in this geometry?

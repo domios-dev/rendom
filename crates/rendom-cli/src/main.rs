@@ -10,6 +10,7 @@ mod guide_find;
 mod letters;
 mod load;
 mod still;
+mod surface;
 mod table;
 
 use rendom_core::Envelope;

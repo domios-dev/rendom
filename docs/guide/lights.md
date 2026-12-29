@@ -23,9 +23,9 @@ rendom frame --scene scene.json --at 0f
 - `looks.<name>.values.draw` & `draw_wide` (`rim`, `key`, defaults `0`, `0.3`): `draw` `3`–`5` rims curved or angled edges; `draw_wide` `0.08` hairline to `0.6` broad.
 - `looks.<name>.values.place` & `angle` (`small`, `spot`, `angle` default `24` deg): `place` in metres; `18` tight beam, `50` wide wash (`beam` default `1`).
 
-A light may name a thing: `looks.<name>.lights keep` or `looks.<name>.behind keep` finds place and direction automatically (`rendom guide backlight`, unknown names fail with `scene.unknown_name`). For a thin pixel-width rim line on mesh silhouettes, see `rendom guide rim`.
+A lamp placed inside a mesh with `casts: true` is shut in by its own walls: place the lamp just outside the glass, or split the glass into a separate object with `casts: false`. A light may name a thing: `looks.<name>.lights keep` or `looks.<name>.behind keep` finds place and direction automatically (`rendom guide backlight`, unknown names fail with `scene.unknown_name`). For a thin pixel-width rim line on mesh silhouettes, see `rendom guide rim`.
 
-Fast gives area shadows to a key wider than 1° and to the two strongest small lamps with radii above 1 mm (two lights total; dense arrays keep per-surface shadow choice). Lights act scene-wide. All values: `rendom guide list materials key` and `rendom guide list presets`.
+Fast gives area shadows to a key wider than 1° and to the two strongest small lamps with radii above 1 mm (two lights total; dense arrays keep per-surface shadow choice). For dense forests in fast, `film.forest` is `exact` by default (34 ms on a dense forest at 1080p: cut-out leaf shadows everywhere and no plant thinned) or `light` (23 ms: direct leaf shadows stay cut out within 30 m while far crowns and sky probes use opaque cards, and small plants below 4 px thin out; far crowns read slightly darker inside). Lights act scene-wide. All values: `rendom guide list materials key` and `rendom guide list presets`.
 
 ## Picture
 

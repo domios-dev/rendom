@@ -26,10 +26,12 @@ float localSelfSkip(Hit hit, float3 way, bool is_lod)
 }
 #endif
 
+// Broad sky/bounce probe: hardware-opaque when CUT_SHADOW_CHEAP is enabled,
+// exact alpha-tested cutouts by default.
 float skyBlocker(RaytracingAccelerationStructure accel, RayDesc ray, uint receiver, float local, bool closest)
 {
     uint flags = closest ? RAY_FLAG_NONE : RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH;
-#if CUTS
+#if CUTS && !CUT_SHADOW_CHEAP
     RayQuery<RAY_FLAG_NONE> q;
     q.TraceRayInline(accel, flags, SHADOW_MASK, ray);
     while (q.Proceed())
@@ -60,7 +62,7 @@ float skyBlocker(RaytracingAccelerationStructure accel, RayDesc ray, uint receiv
         if (retry.CandidateInstanceID() != inst || retry.CandidateTriangleFrontFace() ||
             retry.CandidateTriangleRayT() >= local)
         {
-#if CUTS
+#if CUTS && !CUT_SHADOW_CHEAP
             if (retry.CandidateGeometryIndex() != 0u &&
                 !cutThereRay(retry.CandidateInstanceID(), retry.CandidatePrimitiveIndex(), retry.CandidateGeometryIndex(),
                              retry.CandidateTriangleBarycentrics(), ray.Origin, ray.Direction, retry.CandidateTriangleRayT(), frame.pixel))

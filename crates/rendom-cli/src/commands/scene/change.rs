@@ -83,6 +83,76 @@ fn line_of(verb: &str, words: &Words) -> String {
     text
 }
 
+/// Verbs accepted directly by `rendom scene apply`.
+const APPLY_VERBS: &[&str] = &[
+    "set", "add", "rm", "copy", "move", "swap", "rename", "lock", "unlock", "hold", "release",
+    "scale", "repeat", "split",
+];
+
+/// Rewrites a `mesh add` command directly with a `place.floating` repair (adjusting `at=[x,y,z]`
+/// or `lift=0`) instead of wrapping it in `scene apply`, which does not accept `mesh add`.
+fn repair_mesh_add(words: &Words, repair_line: &str) -> Option<String> {
+    let mut plain = words.plain.clone();
+    if let Some(rest) = repair_line.strip_prefix("move ") {
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.len() == 4
+            && let Ok(dz) = parts[3].parse::<f64>()
+        {
+            let mut updated = false;
+            for word in &mut plain {
+                if let Some(val) = word.strip_prefix("at=")
+                    && let Ok(mut coords) = serde_json::from_str::<Vec<f64>>(val)
+                    && coords.len() == 3
+                {
+                    coords[2] = ((coords[2] + dz) * 1e4).round() / 1e4;
+                    let fmt = |v: f64| {
+                        let s = format!("{v}");
+                        if s == "-0" { "0".to_owned() } else { s }
+                    };
+                    *word = format!("at=[{},{},{}]", fmt(coords[0]), fmt(coords[1]), fmt(coords[2]));
+                    updated = true;
+                    break;
+                }
+            }
+            if !updated {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    } else if repair_line.starts_with("set ") && repair_line.ends_with(".lift 0") {
+        let mut updated = false;
+        for word in &mut plain {
+            if word.starts_with("lift=") {
+                *word = "lift=0".to_owned();
+                updated = true;
+            }
+        }
+        if !updated {
+            plain.push("lift=0".to_owned());
+        }
+    } else {
+        return None;
+    }
+    let bare = |word: &str| match word.starts_with(['[', '{']) || !word.contains([' ', '#']) {
+        true => word.to_owned(),
+        false => quoted(word),
+    };
+    let args: Vec<String> = plain.iter().map(|w| bare(w)).collect();
+    Some(format!(
+        "rendom scene mesh add {} --dry-run (or add hangs=<reason>)",
+        args.join(" ")
+    ))
+}
+
+/// Marks a failed batch error as having written nothing.
+fn note_nothing_applied(mut error: Error) -> Error {
+    if !error.message.contains("nothing was applied") && !error.next.contains("nothing was applied") {
+        error.message = format!("{}; nothing was applied", error.message);
+    }
+    error
+}
+
 /// The check has refused a change, and its error names a command that repairs it. That one alone
 /// would meet the scene as it was: the two belong in one step.
 fn with_repair(mut error: Error, verb: &str, words: &Words) -> Error {
@@ -92,14 +162,28 @@ fn with_repair(mut error: Error, verb: &str, words: &Words) -> Error {
         Some(next.strip_prefix("rendom scene ")?.split_once(" --dry-run")?.0.replace('\'', ""))
     };
     // The first error leads. Without a command of its own it says what to decide.
-    if repair(&error.next).is_none() {
+    let Some(first_repair) = repair(&error.next) else {
+        return error;
+    };
+    if !APPLY_VERBS.contains(&verb) {
+        if verb == "mesh add"
+            && error.code == "place.floating"
+            && let Some(direct) = repair_mesh_add(words, &first_repair)
+        {
+            error.next = direct;
+        }
         return error;
     }
     let all = std::iter::once(&error).chain(&error.more);
     let mut lines: Vec<String> = all.filter_map(|error| repair(&error.next)).collect();
+    let suffix = if error.code == "place.floating" {
+        " (or add hangs=<reason>)"
+    } else {
+        ""
+    };
     if line.len() > LONGEST_LINE || line.contains('\'') {
         error.next = format!(
-            "make the change and its repair in one step, as lines of a file for rendom scene apply: your change, then: {}",
+            "make the change and its repair in one step, as lines of a file for rendom scene apply: your change, then: {}{suffix}",
             lines.join("; ")
         );
         return error;
@@ -107,7 +191,7 @@ fn with_repair(mut error: Error, verb: &str, words: &Words) -> Error {
     lines.insert(0, line);
     let lines: Vec<String> = lines.iter().map(|line| quoted(line)).collect();
     error.next = format!(
-        "rendom scene apply {} --dry-run makes the change and its repair in one step",
+        "rendom scene apply {} --dry-run makes the change and its repair in one step{suffix}",
         lines.join(" ")
     );
     error
@@ -628,12 +712,23 @@ pub fn set(words: &Words) -> Answer {
                 (path.as_str(), value.as_str())
             }
         };
-        ops.push(SceneOp::Set { path: path.to_owned(), value: value_of(path, value)? });
+        ops.push(SceneOp::Set {
+            path: path.to_owned(),
+            value: value_of(path, value).map_err(|err| {
+                if !ops.is_empty() || words.plain.len() > 2 {
+                    note_nothing_applied(err)
+                } else {
+                    err
+                }
+            })?,
+        });
     }
     if ops.is_empty() {
         return Err(words.wrong("give what to set, and its value"));
     }
-    perform("set", words, false, |scene| refine(scene, ops.clone()))
+    let is_batch = ops.len() > 1;
+    let res = perform("set", words, false, |scene| refine(scene, ops.clone()));
+    if is_batch { res.map_err(note_nothing_applied) } else { res }
 }
 
 /// In which list a new thing belongs.
@@ -1183,9 +1278,13 @@ pub fn apply(words: &Words) -> Answer {
     }
     for attempt in 1.. {
         let (rev, scene) = store.load().map_err(of_store)?;
-        let (lines, of_present, more) = translate(&text, &path, &store, &scene)?;
-        let ops: Vec<SceneOp> =
-            parse_batch_text(&lines).map_err(of_store)?.into_iter().map(|line| line.op).collect();
+        let (lines, of_present, more) =
+            translate(&text, &path, &store, &scene).map_err(note_nothing_applied)?;
+        let ops: Vec<SceneOp> = parse_batch_text(&lines)
+            .map_err(|e| note_nothing_applied(of_store(e)))?
+            .into_iter()
+            .map(|line| line.op)
+            .collect();
         let own = MutateOptions {
             expect_rev: options.expect_rev.or(of_present.then_some(rev)),
             ..options.clone()
@@ -1227,7 +1326,12 @@ pub fn apply(words: &Words) -> Answer {
                 // The same again line by line, only to learn the line.
                 let dry = MutateOptions { dry_run: true, ..own };
                 let error = store.apply_text(&lines, &dry, &NoopHook).err().unwrap_or(error);
-                return Err(refused(error, &store, words, Some(check.found.into_inner())));
+                return Err(note_nothing_applied(refused(
+                    error,
+                    &store,
+                    words,
+                    Some(check.found.into_inner()),
+                )));
             }
         }
     }

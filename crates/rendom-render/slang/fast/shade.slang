@@ -331,7 +331,51 @@ void writePrimaryPixel(uint2 pixel, uint at, uint meta, float3 c)
 float sunBlocker(RaytracingAccelerationStructure accel, float3 origin, float3 way, uint row, uint at, float reach)
 {
     RayDesc desc = {origin, 0.0, way, FARTHEST};
-#if CUTS
+    uint hit_inst = 0u;
+    uint hit_prim = 0u;
+    bool hit_front = false;
+    float distance = FARTHEST;
+    bool has_hit = false;
+#if CUTS && CUT_SHADOW_CHEAP
+    if (length(origin - frame.eye) > CUT_SHADOW_CAM_DIST)
+    {
+        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+        q.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, desc);
+        q.Proceed();
+        has_hit = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+        if (has_hit)
+        {
+            distance = q.CommittedRayT();
+            hit_inst = q.CommittedInstanceID();
+            hit_prim = q.CommittedPrimitiveIndex();
+            hit_front = q.CommittedTriangleFrontFace();
+        }
+    }
+    else
+    {
+        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+        q.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, desc);
+        uint steps = 0u;
+        while (q.Proceed())
+        {
+            if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+            float rt = q.CandidateTriangleRayT();
+            if (rt > CUT_SHADOW_RAY_DIST || steps >= CUT_SHADOW_MAX_STEPS ||
+                cutThereRay(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateGeometryIndex(),
+                            q.CandidateTriangleBarycentrics(), origin, way, rt, frame.pixel))
+                q.CommitNonOpaqueTriangleHit();
+            steps++;
+        }
+        has_hit = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+        if (has_hit)
+        {
+            distance = q.CommittedRayT();
+            hit_inst = q.CommittedInstanceID();
+            hit_prim = q.CommittedPrimitiveIndex();
+            hit_front = q.CommittedTriangleFrontFace();
+        }
+    }
+#elif CUTS
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
     q.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, desc);
     while (q.Proceed())
@@ -341,19 +385,34 @@ float sunBlocker(RaytracingAccelerationStructure accel, float3 origin, float3 wa
                         q.CandidateTriangleBarycentrics(), origin, way, q.CandidateTriangleRayT(), frame.pixel))
             q.CommitNonOpaqueTriangleHit();
     }
+    has_hit = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    if (has_hit)
+    {
+        distance = q.CommittedRayT();
+        hit_inst = q.CommittedInstanceID();
+        hit_prim = q.CommittedPrimitiveIndex();
+        hit_front = q.CommittedTriangleFrontFace();
+    }
 #else
     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
     q.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, desc);
     q.Proceed();
+    has_hit = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    if (has_hit)
+    {
+        distance = q.CommittedRayT();
+        hit_inst = q.CommittedInstanceID();
+        hit_prim = q.CommittedPrimitiveIndex();
+        hit_front = q.CommittedTriangleFrontFace();
+    }
 #endif
-    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return 1.0;
-    float distance = q.CommittedRayT();
-    if (q.CommittedInstanceID() != pieceRow(row) || distance >= reach) return 0.0;
+    if (!has_hit) return 1.0;
+    if (hit_inst != pieceRow(row) || distance >= reach) return 0.0;
 #if SKINS
     // A front-face hit on another part is a caster. A back-face hit can be
     // the ray exiting the receiving shell through its lining.
-    if (q.CommittedTriangleFrontFace() &&
-        meshPartOf(row, q.CommittedPrimitiveIndex()) != meshPartOf(row, skins[at].x))
+    if (hit_front &&
+        meshPartOf(row, hit_prim) != meshPartOf(row, skins[at].x))
         return 0.0;
 #endif
     return -distance;

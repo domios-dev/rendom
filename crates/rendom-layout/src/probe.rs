@@ -8,6 +8,7 @@
 use crate::camera::{ScreenBox, project_boxes_camera};
 use crate::scale::{footprint_overlap_share, segment_hits_box, world_box_aabb};
 use crate::solve::{SolvedLayout, nearest_names};
+use crate::surface::{SurfaceSampler, SurfaceTarget};
 use rendom_core::math::{dot, sub};
 use rendom_core::{Camera, Error, Failure, FilmTime, FrameRate, Name, Strikes, Tick, When};
 use rendom_scene::{FrameState, Scene, WorldBox, state_at};
@@ -128,6 +129,19 @@ pub fn probe_at(
     rate: Option<FrameRate>,
     names: &[&str],
 ) -> Result<BTreeMap<Name, ObjectProbe>, Error> {
+    probe_at_with_surfaces(layout, strikes, when, at_label, rate, names, None)
+}
+
+/// Same as [`probe_at`], using `surfaces` to report true `gap_m` against sculpted meshes/copies.
+pub fn probe_at_with_surfaces(
+    layout: &SolvedLayout,
+    strikes: &Strikes,
+    when: &When,
+    at_label: Option<&str>,
+    rate: Option<FrameRate>,
+    names: &[&str],
+    surfaces: Option<&dyn SurfaceSampler>,
+) -> Result<BTreeMap<Name, ObjectProbe>, Error> {
     let tick = when.resolve(strikes)?;
     let label = at_label
         .map(str::to_owned)
@@ -147,6 +161,7 @@ pub fn probe_at(
             &label,
             frame,
             aspect,
+            surfaces,
         );
         out.insert(name, probe);
     }
@@ -162,6 +177,19 @@ pub fn probe_scene_at(
     rate: Option<FrameRate>,
     names: &[&str],
 ) -> Result<BTreeMap<Name, ObjectProbe>, Error> {
+    probe_scene_at_with_surfaces(scene, strikes, tick, at_label, rate, names, None)
+}
+
+/// Same as [`probe_scene_at`], using `surfaces` to report true `gap_m` against sculpted supports.
+pub fn probe_scene_at_with_surfaces(
+    scene: &Scene,
+    strikes: &Strikes,
+    tick: Tick,
+    at_label: Option<&str>,
+    rate: Option<FrameRate>,
+    names: &[&str],
+    surfaces: Option<&dyn SurfaceSampler>,
+) -> Result<BTreeMap<Name, ObjectProbe>, Error> {
     let label = at_label
         .map(str::to_owned)
         .unwrap_or_else(|| format!("{:.3}s", tick.seconds()));
@@ -172,7 +200,8 @@ pub fn probe_scene_at(
 
     let mut out = BTreeMap::new();
     for name in targets {
-        let probe = probe_entity_in_state(scene, None, &state, &name, &label, frame, aspect);
+        let probe =
+            probe_entity_in_state(scene, None, &state, &name, &label, frame, aspect, surfaces);
         out.insert(name, probe);
     }
     Ok(out)
@@ -184,6 +213,17 @@ pub fn probe_shot(
     time: &FilmTime,
     shot_name: &str,
     names: &[&str],
+) -> Result<BTreeMap<Name, RangeProbe>, Error> {
+    probe_shot_with_surfaces(layout, time, shot_name, names, None)
+}
+
+/// Same as [`probe_shot`], using `surfaces` to report true `gap_m` against sculpted supports.
+pub fn probe_shot_with_surfaces(
+    layout: &SolvedLayout,
+    time: &FilmTime,
+    shot_name: &str,
+    names: &[&str],
+    surfaces: Option<&dyn SurfaceSampler>,
 ) -> Result<BTreeMap<Name, RangeProbe>, Error> {
     let shot = layout
         .scene
@@ -202,7 +242,7 @@ pub fn probe_shot(
         })?;
     let from = shot.from.resolve(&time.strikes)?;
     let to = shot.to.resolve(&time.strikes)?;
-    probe_range_internal(&layout.scene, Some(layout), time, from, to, names)
+    probe_range_internal(&layout.scene, Some(layout), time, from, to, names, surfaces)
 }
 
 /// Probes every frame across `[from, to)` on a [`SolvedLayout`].
@@ -213,9 +253,29 @@ pub fn probe_range(
     to: &When,
     names: &[&str],
 ) -> Result<BTreeMap<Name, RangeProbe>, Error> {
+    probe_range_with_surfaces(layout, time, from, to, names, None)
+}
+
+/// Same as [`probe_range`], using `surfaces` to report true `gap_m` against sculpted supports.
+pub fn probe_range_with_surfaces(
+    layout: &SolvedLayout,
+    time: &FilmTime,
+    from: &When,
+    to: &When,
+    names: &[&str],
+    surfaces: Option<&dyn SurfaceSampler>,
+) -> Result<BTreeMap<Name, RangeProbe>, Error> {
     let from_tick = from.resolve(&time.strikes)?;
     let to_tick = to.resolve(&time.strikes)?;
-    probe_range_internal(&layout.scene, Some(layout), time, from_tick, to_tick, names)
+    probe_range_internal(
+        &layout.scene,
+        Some(layout),
+        time,
+        from_tick,
+        to_tick,
+        names,
+        surfaces,
+    )
 }
 
 /// Probes every frame across `[from, to)` on a plain [`Scene`].
@@ -226,7 +286,19 @@ pub fn probe_scene_range(
     to: Tick,
     names: &[&str],
 ) -> Result<BTreeMap<Name, RangeProbe>, Error> {
-    probe_range_internal(scene, None, time, from, to, names)
+    probe_scene_range_with_surfaces(scene, time, from, to, names, None)
+}
+
+/// Same as [`probe_scene_range`], using `surfaces` to report true `gap_m` against sculpted supports.
+pub fn probe_scene_range_with_surfaces(
+    scene: &Scene,
+    time: &FilmTime,
+    from: Tick,
+    to: Tick,
+    names: &[&str],
+    surfaces: Option<&dyn SurfaceSampler>,
+) -> Result<BTreeMap<Name, RangeProbe>, Error> {
+    probe_range_internal(scene, None, time, from, to, names, surfaces)
 }
 
 fn probe_range_internal(
@@ -236,6 +308,7 @@ fn probe_range_internal(
     from: Tick,
     to: Tick,
     names: &[&str],
+    surfaces: Option<&dyn SurfaceSampler>,
 ) -> Result<BTreeMap<Name, RangeProbe>, Error> {
     if to <= from {
         return Err(Error::new(
@@ -305,8 +378,16 @@ fn probe_range_internal(
         let state = state_at(scene, &time.strikes, tick)?;
         let label = format!("{:.3}s", tick.seconds());
         for name in &targets {
-            let sample =
-                probe_entity_in_state(scene, layout, &state, name, &label, Some(frame_num), aspect);
+            let sample = probe_entity_in_state(
+                scene,
+                layout,
+                &state,
+                name,
+                &label,
+                Some(frame_num),
+                aspect,
+                surfaces,
+            );
             let acc = accs.get_mut(name).unwrap();
             acc.total_frames += 1;
             if sample.in_frame == InFrame::Unknown {
@@ -473,6 +554,7 @@ fn entity_member_names(scene: &Scene, layout: Option<&SolvedLayout>, name: &Name
     vec![name.clone()]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn probe_entity_in_state(
     scene: &Scene,
     layout: Option<&SolvedLayout>,
@@ -481,6 +563,7 @@ fn probe_entity_in_state(
     at_label: &str,
     frame: Option<i64>,
     aspect: f32,
+    surfaces: Option<&dyn SurfaceSampler>,
 ) -> ObjectProbe {
     let members = entity_member_names(scene, layout, name);
     let member_set: BTreeSet<&Name> = members.iter().collect();
@@ -555,7 +638,8 @@ fn probe_entity_in_state(
     let (in_frame, inside_share) = classify_framing(&boxes, screen, &state.camera, aspect);
 
     // Contact: stands_on and gap_m.
-    let (stands_on, gap_m) = find_support(scene, layout, state, name, &member_set, &boxes, lo);
+    let (stands_on, gap_m) =
+        find_support(scene, layout, state, name, &member_set, &boxes, lo, surfaces);
 
     // Candidate blockers via ray-OBB sampling (matching trial.py's 5x9 grid, reporting names only).
     let maybe_covered_by = candidate_blockers(&boxes, state, &member_set);
@@ -599,8 +683,9 @@ fn probe_entity_in_state(
             ));
         }
     }
+    let obj_sink = layout.and_then(|l| l.sink.get(name).copied()).unwrap_or(0.0);
     if let Some(gap) = gap_m
-        && gap.abs() > 0.01 + 1e-6
+        && (gap + obj_sink).abs() > 0.01 + 1e-6
     {
         next.push(format!("rendom scene set {name}.lift 0 --dry-run"));
     }
@@ -676,6 +761,7 @@ fn classify_framing(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn find_support(
     scene: &Scene,
     layout: Option<&SolvedLayout>,
@@ -684,6 +770,7 @@ fn find_support(
     member_set: &BTreeSet<&Name>,
     boxes: &[WorldBox],
     lo: [f64; 3],
+    surfaces: Option<&dyn SurfaceSampler>,
 ) -> (Option<Name>, Option<f64>) {
     if boxes.is_empty() {
         return (None, None);
@@ -695,16 +782,49 @@ fn find_support(
         return (None, None);
     }
 
+    let primary = boxes[0];
+    let cx = f64::from(primary.middle[0]);
+    let cy = f64::from(primary.middle[1]);
+    let support_top = |obj_name: &Name, space: &WorldBox| -> Option<f64> {
+        if let Some(sampler) = surfaces
+            && let Some(obj) = scene.object(obj_name.as_str())
+        {
+            let target = SurfaceTarget::from_world_box(obj, space);
+            if sampler.is_surface(&target) {
+                return sampler.height_at(&target, cx, cy);
+            }
+        }
+        Some(world_box_aabb(space).1[2])
+    };
+
     // Prefer declared `on` target if present.
     if let Some(l) = layout
         && let Some(on_name) = l.stands_on.get(name)
-        && let Some(os) = state.object(on_name.as_str())
     {
-        let gap = |space: WorldBox| lo[2] - world_box_aabb(&space).1[2];
-        return (Some(on_name.clone()), os.space().ok().map(gap));
+        if let Some(os) = state.object(on_name.as_str()) {
+            let gap = os.space().ok().map(|space| {
+                let top = support_top(on_name, &space)
+                    .unwrap_or_else(|| world_box_aabb(&space).1[2]);
+                lo[2] - top
+            });
+            return (Some(on_name.clone()), gap);
+        }
+        if let Some(members) = l.group_members.get(on_name) {
+            let mut best_top: Option<f64> = None;
+            for m in members {
+                if let Some(os) = state.object(m.as_str())
+                    && let Ok(space) = os.space()
+                    && let Some(top) = support_top(m, &space)
+                {
+                    best_top = Some(best_top.map_or(top, |b| b.max(top)));
+                }
+            }
+            if let Some(top) = best_top {
+                return (Some(on_name.clone()), Some(lo[2] - top));
+            }
+        }
     }
 
-    let primary = boxes[0];
     let mut best: Option<(f64, f64, Name)> = None;
     for os in &state.objects {
         if member_set.contains(&os.name) {
@@ -714,8 +834,10 @@ fn find_support(
         let Ok(space) = os.space() else { continue };
         let share = footprint_overlap_share(&primary, &space);
         if share > 1e-6 {
-            let (_clo, chi) = world_box_aabb(&space);
-            let gap = lo[2] - chi[2];
+            let Some(top) = support_top(&os.name, &space) else {
+                continue;
+            };
+            let gap = lo[2] - top;
             if best.as_ref().is_none_or(|(bg, _, _)| gap.abs() < *bg) {
                 best = Some((gap.abs(), gap, os.name.clone()));
             }

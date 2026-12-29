@@ -22,13 +22,13 @@ rendom frame --at 0f
 
 ## Five values
 
-- `layers`: stack `base` landforms, drawn `ridges`, GPU erosion, heightmaps, `slang` functions, `overhang`, flat pads, paths, cliffs, and basalt.
+- `layers`: `base`, drawn `ridges`, `rock_cliff` (3D strata/cracks on slopes > `38°`), `basalt` (hex columns), `overhang`, erosion, heightmaps, `flatten`, `path`.
 - Drawn `ridges`: set `crests` points, `sharpness` (`0.98`–`1`), `spur_strength` (`0.65`–`0.85`), `concavity` (`2.1`–`2.3`), and `valley_height` `2.5` m above river height.
-- Dream & composed flags: `--layers` (`arch`, `hoodoo`, `floating_islands`, `ring_world`), `--gravity` (`0.33`, `3.0`, `radial_in`), `--skyline`, `--leading-line`, `--focus`, and `--sun`.
-- `rings` & `--maps DIR`: bake per-ring albedo, normal, roughness, and AO into the `.glb`, plus `height16.png` and `masks_rgba.png` for `scene plant`.
-- `--scatter DIR`: writes `.rtab` copy tables placed on the surface, tilted to the slope, and clumped by terrain masks.
+- Dream & composed flags: `--layers` (`coast`, `rock_cliff`, `basalt`, `arch`, `hoodoo`, `floating_islands`), `--gravity`, `--skyline`, `--leading-line`, `--focus`, `--sun`.
+- Land `preset` under `material` (distinct from `guide list presets`): `dunes`, `mountain`, `canyon`, `coast`, `basalt`, `meadow`, `karst`, `coral`, `custom`.
+- `rings`, `--maps DIR`, `--scatter DIR`: bake per-ring PBR maps, `height16.png` / `masks_rgba.png` for `scene plant`, and sloped `.rtab` copy tables.
 
-For a real mountain range in one command (from a 16-bit elevation PNG), pass `--from-heightmap`: `rendom model land --from-heightmap dem16.png --size 26000,26000 --relief 2650 --camera -1600,1820 --target 100,8600 --preset mountain --out mountain.glb --maps maps`. Same `seed` builds the exact same crack-free, star-free mesh every time. All options: `rendom help model land`.
+Cliff over the sea: run `rendom model land --layers coast,rock_cliff --preset basalt --out cliff.glb --no-gpu`, add a `material.water` plane (`colour`, `ripple_height`) at sea level (replace or sink default `ground`), and set `calm_water` on finish when needed (`rendom guide speed`). For a real DEM range pass `--from-heightmap dem16.png --size 26000,26000 --relief 2650 --preset mountain --out mountain.glb --maps maps`. All options: `rendom help model land`.
 
 ## Picture
 

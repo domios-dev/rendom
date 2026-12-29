@@ -5,9 +5,15 @@
 //   - Interior crown AO + wind gust wave lean + high-frequency foliage shimmer visible from afar
 //   - Complementary screen-space IGN dither cross-fade against Middle LOD (zero popping!)
 #include "foliage_common.slang"
-
 #ifndef SHADOW_PASS
 #define SHADOW_PASS 0
+#endif
+#ifndef WRITE_STYLE
+#define WRITE_STYLE 0
+#endif
+#if !SHADOW_PASS && WRITE_STYLE
+#define FAST_HIT_ONLY
+#include "fast_gbuf.slang"
 #endif
 
 struct VoxelDrawPush
@@ -54,6 +60,7 @@ struct VSOut
     nointerpolation float3 albedo : TEXCOORD3;
     nointerpolation float4 props : TEXCOORD4; // [sigma_dir, spread, translucency, ao]
     nointerpolation float4 fade_info : TEXCOORD5; // [fade, mode_f, shimmer_phase, roughness]
+    nointerpolation uint object_id : TEXCOORD6;
 };
 
 float4 projectSunShadow(float3 world_p)
@@ -166,6 +173,7 @@ VSOut vs_foliage_voxel(uint vid : SV_VertexID, uint iid : SV_InstanceID)
     o.albedo = albedo * (1.0 + shimmer_mod);
     o.props = float4(sigma_dir, spread, trans, v.ao);
     o.fade_info = float4(vis.fade, float(vis.mode), phase, rough);
+    o.object_id = inst.colour_meta.w;
     return o;
 }
 
@@ -180,9 +188,20 @@ float sampleVoxelShadow(float3 world_p)
 }
 #endif
 
+#if !SHADOW_PASS && WRITE_STYLE
+struct FSOut
+{
+    float4 color : SV_Target0;
+    float4 albedo_rough : SV_Target1;
+    uint2 meta : SV_Target2;
+};
+#endif
+
 [shader("fragment")]
 #if SHADOW_PASS
 void fs_foliage_voxel(VSOut inp)
+#elif WRITE_STYLE
+FSOut fs_foliage_voxel(VSOut inp)
 #else
 float4 fs_foliage_voxel(VSOut inp) : SV_Target0
 #endif
@@ -207,17 +226,26 @@ float4 fs_foliage_voxel(VSOut inp) : SV_Target0
     float spread = inp.props.y;
     float3 dome_n = normalize(inp.world_n + (cam.right * inp.q_uv.x + cam.up * inp.q_uv.y) * (spread * 0.16));
     float shadow_vis = sampleVoxelShadow(inp.world_p);
+    float eff_rough = max(inp.fade_info.w, 0.92);
     float3 col = folShade(
         light,
         inp.world_p,
         cam.eye,
         inp.albedo,
         dome_n,
-        max(inp.fade_info.w, 0.92),
+        eff_rough,
         inp.props.z * 0.45,
         inp.props.w,
         shadow_vis
     );
+#if WRITE_STYLE
+    FSOut o;
+    o.color = float4(col, 1.0);
+    o.albedo_rough = float4(inp.albedo, eff_rough);
+    o.meta = uint2(fastPackOct16(dome_n), inp.object_id);
+    return o;
+#else
     return float4(col, 1.0);
+#endif
 #endif
 }

@@ -21,9 +21,17 @@ ConstantBuffer<FastShadeParams> sparams;
 #ifndef CUTS
 #define CUTS 0
 #endif
+#ifndef CUT_SHADOW_CHEAP
+#define CUT_SHADOW_CHEAP 0
+#endif
 #if CUTS
 #define CUT_RAYS 1
 #include "fast_cuts.slang"
+#if CUT_SHADOW_CHEAP
+static const float CUT_SHADOW_CAM_DIST = 30.0;
+static const float CUT_SHADOW_RAY_DIST = 25.0;
+static const uint CUT_SHADOW_MAX_STEPS = 8u;
+#endif
 #endif
 struct PlaneRest
 {
@@ -40,7 +48,28 @@ RaytracingAccelerationStructure flying;
 bool anyAccelHit(RaytracingAccelerationStructure accel, float3 origin, float3 dir, float tmax)
 {
     RayDesc desc = { origin, 0.0, dir, tmax };
-#if CUTS
+#if CUTS && CUT_SHADOW_CHEAP
+    if (length(origin - frame.eye) > CUT_SHADOW_CAM_DIST)
+    {
+        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+        q.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, desc);
+        q.Proceed();
+        return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    }
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+    q.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, desc);
+    uint steps = 0u;
+    while (q.Proceed())
+    {
+        if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+        float rt = q.CandidateTriangleRayT();
+        if (rt > CUT_SHADOW_RAY_DIST || steps >= CUT_SHADOW_MAX_STEPS ||
+            cutThereRay(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateGeometryIndex(),
+                        q.CandidateTriangleBarycentrics(), origin, dir, rt, frame.pixel))
+            q.CommitNonOpaqueTriangleHit();
+        steps++;
+    }
+#elif CUTS
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
     q.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, desc);
     while (q.Proceed())
@@ -87,10 +116,12 @@ float traceShadow(float3 origin, float3 dir, float tmax)
     return 1.0;
 }
 
+// Short-range ambient/contact blocker query: hardware-opaque when CUT_SHADOW_CHEAP is enabled,
+// exact alpha-tested cutouts by default.
 float closestAccelBlocker(RaytracingAccelerationStructure accel, float3 origin, float3 dir, float limit)
 {
     RayDesc desc = {origin, 0.0, dir, limit};
-#if CUTS
+#if CUTS && !CUT_SHADOW_CHEAP
     RayQuery<RAY_FLAG_NONE> q;
     q.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, desc);
     while (q.Proceed())
