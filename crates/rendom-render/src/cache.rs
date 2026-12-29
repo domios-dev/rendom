@@ -9,7 +9,7 @@ use rendom_graph::Runner;
 use rendom_mesh::Mesh;
 use rendom_shader::{Diagnostic, ShaderSource};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -167,6 +167,21 @@ pub struct CacheStats {
     pub pictures_loaded: usize,
 }
 
+/// Entry counts currently held in [`Cache`] for meshes and mesh-derived GPU structures.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct MeshCacheCounts {
+    /// CPU-parsed `.glb` meshes retained in memory.
+    pub meshes: usize,
+    /// Static compacted BLAS sets retained in VRAM.
+    pub static_blas: usize,
+    /// Cluster-LOD meshlet hierarchies + GPU triangle buffers retained in VRAM.
+    pub meshlets: usize,
+    /// Assembled GPU `Meshes` buffer bundles retained in VRAM.
+    pub meshes_bundles: usize,
+    /// Assembled GPU `mesh_skins` buffer sets retained in VRAM.
+    pub mesh_skins: usize,
+}
+
 /// Resident asset and GPU resource cache shared across scene edits on one [`rendom_gpu::Device`].
 ///
 /// Pass to [`crate::Renderer::new_with_cache`] and call [`crate::Renderer::recycle`] when done
@@ -187,6 +202,36 @@ impl Cache {
     /// Creates an empty resident cache.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Current resident entry counts for meshes and mesh-derived GPU structures.
+    pub fn mesh_cache_counts(&self) -> MeshCacheCounts {
+        let (static_blas, meshlets, meshes_bundles) = self.geometry.counts();
+        MeshCacheCounts {
+            meshes: self.meshes.len(),
+            static_blas,
+            meshlets,
+            meshes_bundles,
+            mesh_skins: self.mesh_skins.len(),
+        }
+    }
+
+    /// Retains only cached CPU meshes in `cpu_digests` and GPU geometry/skins matching
+    /// `gpu_digests`, releasing replaced or removed meshes after a live reload.
+    pub fn retain_meshes(&mut self, cpu_digests: &BTreeSet<Digest>, gpu_digests: &BTreeSet<Digest>) {
+        self.meshes.retain(|_, entry| cpu_digests.contains(&entry.digest));
+        self.mesh_order.retain(|key| self.meshes.contains_key(key));
+        self.geometry.retain_meshes(gpu_digests);
+        self.mesh_skins.retain(|((digests, _), _)| {
+            let mut seen = BTreeSet::new();
+            for digest in digests {
+                if !gpu_digests.contains(digest) {
+                    return false;
+                }
+                seen.insert(*digest);
+            }
+            !seen.is_empty() && seen.len() == gpu_digests.len()
+        });
     }
 
     /// Drops all cached GPU and CPU assets (e.g. after `gpu.device_lost`).

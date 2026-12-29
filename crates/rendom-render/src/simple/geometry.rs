@@ -411,7 +411,7 @@ fn build_actor_retarget(
     cache: Option<&mut Cache>,
     cached_hits: &mut usize,
     loaded_count: &mut usize,
-) -> Result<(RetargetSession, Digest), Error> {
+) -> Result<(RetargetSession, Digest, Digest), Error> {
     let (src_mesh, source_digest) = load_retarget_source(shaders, &spec.from, cache, cached_hits, loaded_count)?;
     let Some(src_skel) = src_mesh.skeleton.as_ref() else {
         return Err(Error::new(
@@ -460,7 +460,11 @@ fn build_actor_retarget(
     let session = RetargetSession::with_target_triangles(
         src_skel.clone(), target_skel.clone(), &map, clip_idx, target_triangles,
     )?;
-    Ok((session, Digest::of_parts([("source", source_digest.0.as_slice()), ("map", &map_digest.0)])))
+    Ok((
+        session,
+        Digest::of_parts([("source", source_digest.0.as_slice()), ("map", &map_digest.0)]),
+        source_digest,
+    ))
 }
 
 fn scene_ik_to_mesh(target: &IkTarget) -> IkConstraint {
@@ -495,6 +499,8 @@ pub struct Geometry {
     foliage_groups: Vec<usize>,
     /// Loaded meshes by digest (shared Arcs for zero-copy reuse by `FastFoliage`).
     loaded_meshes: BTreeMap<Digest, Arc<Mesh>>,
+    /// Retarget source `.glb` digests retained in `Cache::meshes` alongside `loaded_meshes`.
+    retarget_source_digests: BTreeSet<Digest>,
     cloth_history: Histories,
     cloth_meshes: BTreeMap<Digest, Arc<Mesh>>,
     hanging_lights: BTreeMap<Name, Vec3>,
@@ -1180,6 +1186,7 @@ impl Geometry {
             .collect();
         let mut skinned = Vec::new();
         let mut foliage_groups = Vec::new();
+        let mut retarget_source_digests = BTreeSet::new();
         for (group_index, (((rest, group), of), form)) in
             rest.iter().copied().zip(&world.groups).zip(&of).zip(forms).enumerate()
         {
@@ -1250,7 +1257,7 @@ impl Geometry {
                         actor_layers.push((spec.name.as_str().to_owned(), clip));
                     }
                     let (retarget, retarget_assets) = if let Some(spec) = retarget_spec {
-                        let (session, digest) = build_actor_retarget(
+                        let (session, digest, source_digest) = build_actor_retarget(
                             shaders,
                             object.name.as_str(),
                             skel,
@@ -1260,6 +1267,7 @@ impl Geometry {
                             &mut meshes_cached,
                             &mut meshes_loaded,
                         )?;
+                        retarget_source_digests.insert(source_digest);
                         (Some(session), Some(digest))
                     } else {
                         (None, None)
@@ -1521,6 +1529,7 @@ impl Geometry {
             foliage_wind,
             foliage_groups,
             loaded_meshes: meshes,
+            retarget_source_digests,
             cloth_history: cache.as_ref().map(|c| Arc::clone(&c.cloth)).unwrap_or_default(),
             cloth_meshes,
             hanging_lights: BTreeMap::new(),
@@ -1549,6 +1558,24 @@ impl Geometry {
     /// Loaded meshes keyed by SHA-256 digest (shared `Arc` handles, zero extra copies).
     pub(crate) fn loaded_meshes(&self) -> &BTreeMap<Digest, Arc<Mesh>> {
         &self.loaded_meshes
+    }
+
+    /// Drops cached CPU meshes and GPU geometry/skins not referenced by this geometry.
+    pub(crate) fn retain_in_cache(&self, cache: &mut Cache) {
+        let cpu_digests: BTreeSet<Digest> = self
+            .loaded_meshes
+            .keys()
+            .copied()
+            .chain(self.retarget_source_digests.iter().copied())
+            .collect();
+        let gpu_digests: BTreeSet<Digest> = self
+            .own
+            .mesh_entry_keys()
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        cache.retain_meshes(&cpu_digests, &gpu_digests);
     }
 
     /// What the looks have to know of copies, if the film has any.
@@ -2101,6 +2128,10 @@ impl parts::Geometry for Geometry {
             skins_cached: self.cache_stats.skins_cached,
             ..Default::default()
         }
+    }
+
+    fn retain_in_cache(&self, cache: &mut Cache) {
+        Geometry::retain_in_cache(self, cache);
     }
 
     fn end(&mut self, passes: &mut Passes) -> Option<Now> {

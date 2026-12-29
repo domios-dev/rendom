@@ -479,7 +479,7 @@ impl Meshes {
                 blas_reused: bundle.static_blas_count,
                 blas_built: 0,
                 meshes_bundle_hit: true,
-                meshlets_reused: bundle.meshlet_count,
+                meshlets_reused: if world.meshlets { bundle.meshlet_count } else { 0 },
                 meshlets_built: 0,
             };
             return Ok(Some(bundle));

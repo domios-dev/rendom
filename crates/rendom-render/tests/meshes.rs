@@ -2,7 +2,7 @@
 
 use rendom_core::{Digest, Error, FilmTime};
 use rendom_gpu::{Device, DeviceOptions};
-use rendom_render::{Drawn, Film, Quality, Renderer};
+use rendom_render::{Cache, Drawn, Film, MeshCacheCounts, Quality, Renderer};
 use rendom_scene::Scene;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -385,4 +385,155 @@ fn a_skinned_mesh_plays_deterministically_and_responds_to_pace_and_phase() {
     let static_a = pixels_of(&draw(&board(None), NEAR, |_| {}).unwrap());
     let static_b = pixels_of(&draw(&board(None), NEAR, |_| {}).unwrap());
     assert_eq!(static_a, static_b, "static non-skinned mesh must be bit-identical");
+}
+
+/// Live-reload release path: replacing or removing meshes drops old CPU meshes, static BLASes,
+/// assembled mesh bundles, and skin buffers while keeping unchanged meshes resident and pictures bit-identical.
+#[test]
+fn live_reload_releases_replaced_meshes_and_keeps_unchanged() {
+    let glb_keep = board(Some([0.2, 0.8, 0.3]));
+    let glb_a = board(Some([0.9, 0.2, 0.1]));
+    let glb_b = board(Some([0.1, 0.3, 0.9]));
+    let d_keep = Digest::of(&glb_keep);
+    let d_a = Digest::of(&glb_a);
+    let d_b = Digest::of(&glb_b);
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("keep.glb"), &glb_keep).unwrap();
+    std::fs::write(folder.path().join("a.glb"), &glb_a).unwrap();
+    std::fs::write(folder.path().join("b.glb"), &glb_b).unwrap();
+
+    let make_scene = |swap: Option<(&str, Digest)>, seed: u64| {
+        let mut objects = vec![json!({
+            "name": "floor", "class": "stage", "size": [10, 10, 0.2], "at": [0, 0, -0.1],
+            "look": "ground", "build": {"kind": "plane"}
+        })];
+        if let Some((file, digest)) = swap {
+            objects.push(json!({
+                "name": "keeper", "class": "prop", "size": [1.5, 0.2, 1.0], "at": [-1.2, 0, 0.6],
+                "build": {"kind": "mesh", "file": "keep.glb", "digest": d_keep}
+            }));
+            objects.push(json!({
+                "name": "swapper", "class": "prop", "size": [1.5, 0.2, 1.0], "at": [1.2, 0, 0.6],
+                "build": {"kind": "mesh", "file": file, "digest": digest}
+            }));
+        } else {
+            objects.push(json!({
+                "name": "box", "class": "prop", "size": [1.0, 1.0, 1.0], "at": [0, 0, 0.5],
+                "look": "ground"
+            }));
+        }
+        let doc = json!({
+            "schema": "rendom.scene/1", "name": "reload_release", "frame": [16, 9], "seed": seed,
+            "objects": objects,
+            "looks": {
+                "ground": {"kind": "material.plain", "values": {"colour": [0.2, 0.2, 0.2], "roughness": 0.8}},
+                "sun": {"kind": "light.key", "values": {"direction": [-0.4, -0.6, 0.65], "strength": 2.0}},
+                "plain": {"kind": "picture.finish", "values": {"bounces": 0}}
+            },
+            "shots": [{"name": "s", "from": 0, "to": 1, "shutter": 0,
+                "camera": [{"at": 0, "pos": [0, -5.0, 0.8], "target": [0, 0, 0.6], "vfov": 40}]}]
+        });
+        Scene::read("scene.json", &doc.to_string()).unwrap()
+    };
+    let time = FilmTime::read("time.json", &json!({"rate": [24, 1], "end": 48000, "strikes": {}}).to_string()).unwrap();
+    let q_fast = Quality { size: [160, 90], samples: 2, ..Quality::named(Quality::FAST).unwrap() };
+    let q_full = Quality { size: [160, 90], samples: 2, ..Quality::named("draft").unwrap() };
+    let rgb_of = |d: &Drawn| d.picture.pixels().as_u8().unwrap().to_vec();
+
+    let mut cache = Cache::new();
+
+    // 1. Initial open (keep + a) in Way::Fast.
+    let scene_a = make_scene(Some(("a.glb", d_a)), 1);
+    let film_a = Film { scene: &scene_a, time: &time, folder: folder.path() };
+    let mut r_a = Renderer::new_with_cache(&GPU, film_a, &q_fast, &mut cache).unwrap();
+    r_a.set_picture_only(true);
+    let s = r_a.start(0).unwrap();
+    let drawn_a1 = r_a.finish(s).unwrap();
+    r_a.retain_in_cache(&mut cache);
+    assert_eq!(
+        cache.mesh_cache_counts(),
+        MeshCacheCounts { meshes: 2, static_blas: 2, meshlets: 0, meshes_bundles: 1, mesh_skins: 1 }
+    );
+
+    // 2. Unchanged meshes reload (different seed): full bundle + skins hit, zero uploads/BLAS builds.
+    let scene_a_seed2 = make_scene(Some(("a.glb", d_a)), 2);
+    let film_a2 = Film { scene: &scene_a_seed2, time: &time, folder: folder.path() };
+    let mut r_a2 = Renderer::new_with_cache(&GPU, film_a2, &q_fast, &mut cache).unwrap();
+    let st_unchanged = r_a2.cache_stats();
+    assert!(st_unchanged.meshes_bundle_hit, "unchanged scene must hit Meshes bundle");
+    assert!(st_unchanged.skins_cached, "unchanged scene must hit mesh_skins");
+    assert_eq!(st_unchanged.meshes_loaded, 0);
+    assert_eq!(st_unchanged.blas_built, 0);
+    r_a2.retain_in_cache(&mut cache);
+    r_a2.recycle(&GPU, &mut cache);
+    drop(r_a2);
+
+    // 3. Way::Full on the same scene reuses Way::Fast's Meshes bundle without uploading a second copy.
+    let mut r_full = Renderer::new_with_cache(&GPU, film_a, &q_full, &mut cache).unwrap();
+    assert!(r_full.cache_stats().meshes_bundle_hit, "Way::Full must reuse Way::Fast Meshes bundle");
+    assert!(r_full.cache_stats().skins_cached, "Way::Full must reuse mesh_skins");
+    assert_eq!(cache.mesh_cache_counts().meshes_bundles, 1);
+    r_full.recycle(&GPU, &mut cache);
+    drop(r_full);
+
+    // 4. Swap a.glb -> b.glb while keeper.glb is unchanged; drop old renderer and retain active meshes.
+    let scene_b = make_scene(Some(("b.glb", d_b)), 1);
+    let film_b = Film { scene: &scene_b, time: &time, folder: folder.path() };
+    let mut r_b = Renderer::new_with_cache(&GPU, film_b, &q_fast, &mut cache).unwrap();
+    r_b.set_picture_only(true);
+    let st_b = r_b.cache_stats();
+    assert_eq!(st_b.meshes_cached, 1, "keeper.glb must be reused from cache");
+    assert_eq!(st_b.meshes_loaded, 1, "only b.glb should be read from disk");
+    assert_eq!(st_b.blas_cached, 1, "keeper.glb BLAS must be reused");
+    assert_eq!(st_b.blas_built, 1, "only b.glb BLAS should be built");
+    // Before retain_in_cache, the replaced a.glb and old scene bundle/skins are still held.
+    assert_eq!(
+        cache.mesh_cache_counts(),
+        MeshCacheCounts { meshes: 3, static_blas: 3, meshlets: 0, meshes_bundles: 2, mesh_skins: 2 },
+        "pre-prune cache must reflect both old and new entries so the release assertion is non-vacuous"
+    );
+    let sb = r_b.start(0).unwrap();
+    let drawn_b = r_b.finish(sb).unwrap();
+    r_b.retain_in_cache(&mut cache);
+    r_a.recycle(&GPU, &mut cache);
+    drop(r_a);
+    GPU.collect_completed();
+    assert_eq!(
+        cache.mesh_cache_counts(),
+        MeshCacheCounts { meshes: 2, static_blas: 2, meshlets: 0, meshes_bundles: 1, mesh_skins: 1 },
+        "replaced a.glb, old BLAS, old Meshes bundle, and old skins must be evicted"
+    );
+    assert_ne!(rgb_of(&drawn_a1), rgb_of(&drawn_b), "swapped mesh must change the picture");
+
+    // 5. Swap back b.glb -> a.glb: picture must be bit-identical to initial render.
+    let mut r_a_again = Renderer::new_with_cache(&GPU, film_a, &q_fast, &mut cache).unwrap();
+    r_a_again.set_picture_only(true);
+    let sa2 = r_a_again.start(0).unwrap();
+    let drawn_a2 = r_a_again.finish(sa2).unwrap();
+    r_a_again.retain_in_cache(&mut cache);
+    r_b.recycle(&GPU, &mut cache);
+    drop(r_b);
+    GPU.collect_completed();
+    assert_eq!(rgb_of(&drawn_a1), rgb_of(&drawn_a2), "picture after reload cycle must be bit-identical");
+    assert_eq!(
+        cache.mesh_cache_counts(),
+        MeshCacheCounts { meshes: 2, static_blas: 2, meshlets: 0, meshes_bundles: 1, mesh_skins: 1 }
+    );
+
+    // 6. Removing all mesh objects empties every mesh cache container.
+    let scene_empty = make_scene(None, 1);
+    let film_empty = Film { scene: &scene_empty, time: &time, folder: folder.path() };
+    let mut r_empty = Renderer::new_with_cache(&GPU, film_empty, &q_fast, &mut cache).unwrap();
+    r_empty.retain_in_cache(&mut cache);
+    r_a_again.recycle(&GPU, &mut cache);
+    drop(r_a_again);
+    r_empty.recycle(&GPU, &mut cache);
+    drop(r_empty);
+    GPU.collect_completed();
+    assert_eq!(
+        cache.mesh_cache_counts(),
+        MeshCacheCounts::default(),
+        "removing all meshes must leave zero cached meshes, BLASes, meshlets, bundles, or skins"
+    );
+    GPU.check().unwrap();
 }

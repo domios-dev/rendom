@@ -6,7 +6,9 @@ use super::timeline::Preview;
 use crate::commands::cache::raster::{Form, showing_needs_rebuild, showing_size};
 use rendom_core::{Error, Failure};
 use rendom_gpu::{Device, Image};
+use rendom_render::Cache;
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const QUIET: Duration = Duration::from_millis(220);
@@ -338,6 +340,7 @@ impl Prefetch {
     pub fn warm(
         &mut self,
         gpu: &Device,
+        cache: &Arc<Mutex<Cache>>,
         span: &ShotSpan,
         visible: Range,
         loop_range: Option<(u32, u32)>,
@@ -354,7 +357,7 @@ impl Prefetch {
             return;
         }
         if self.worker.is_none() {
-            self.worker = Background::new(gpu.clone(), setup.clone()).ok();
+            self.worker = Background::new(gpu.clone(), Arc::clone(cache), setup.clone()).ok();
         }
         let Some(worker) = &mut self.worker else {
             return;

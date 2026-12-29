@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use rendom_core::{Digest, Tick};
 use rendom_gpu::{Accel, Buffer};
 use rendom_mesh::{Mesh, MeshletConfig, MeshletHierarchy, MeshletVertex};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -321,6 +321,36 @@ impl GeometryCache {
         self.last_stats
     }
 
+    /// Entry counts `(static_blas, meshlets, meshes_bundles)` currently resident in the cache.
+    pub fn counts(&self) -> (usize, usize, usize) {
+        (
+            self.static_blas.len(),
+            self.meshlets.len(),
+            self.meshes_bundles.len(),
+        )
+    }
+
+    /// Keeps only cached static BLASes, meshlet hierarchies, and assembled mesh bundles matching
+    /// `keep_digests`, releasing GPU memory held for meshes replaced or removed by a live reload.
+    pub fn retain_meshes(&mut self, keep_digests: &BTreeSet<Digest>) {
+        self.static_blas.retain(|k, _| keep_digests.contains(&k.digest));
+        self.static_order.retain(|k| keep_digests.contains(&k.digest));
+        self.meshlets.retain(|k, _| keep_digests.contains(&k.digest));
+        self.meshlet_order.retain(|k| keep_digests.contains(&k.digest));
+        self.meshes_bundles.retain(|(k, _)| {
+            let mut seen = BTreeSet::new();
+            for (_, mesh) in &k.groups {
+                if let Some((digest, _, _)) = mesh {
+                    if !keep_digests.contains(digest) {
+                        return false;
+                    }
+                    seen.insert(*digest);
+                }
+            }
+            !seen.is_empty() && seen.len() == keep_digests.len()
+        });
+    }
+
     /// Drops any cached static BLASes, meshlet hierarchies, and assembled mesh bundles referencing `digest`.
     pub fn invalidate_mesh(&mut self, digest: Digest) {
         self.static_blas.retain(|k, _| k.digest != digest);
@@ -378,7 +408,17 @@ impl GeometryCache {
     }
 
     pub(crate) fn get_meshes_bundle(&mut self, key: &MeshesLayoutKey) -> Option<Arc<Meshes>> {
-        let pos = self.meshes_bundles.iter().position(|(k, _)| k == key)?;
+        let pos = self
+            .meshes_bundles
+            .iter()
+            .position(|(k, _)| k == key)
+            .or_else(|| {
+                (!key.meshlets).then(|| {
+                    self.meshes_bundles
+                        .iter()
+                        .position(|(k, _)| k.meshlets && k.groups == key.groups)
+                })?
+            })?;
         let entry = self.meshes_bundles.remove(pos);
         let arc = entry.1.clone();
         self.meshes_bundles.push(entry);

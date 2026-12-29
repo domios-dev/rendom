@@ -27,7 +27,7 @@ pub mod values;
 mod view;
 mod views;
 
-pub use cache::{Cache, CacheStats};
+pub use cache::{Cache, CacheStats, MeshCacheCounts};
 pub use fast::FastLodStats;
 pub use fast::light_grid::{
     ProposedZone, ZoneState, ZoneStatus, check_light_zones, propose_light_zones,

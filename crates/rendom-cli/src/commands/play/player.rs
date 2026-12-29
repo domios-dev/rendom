@@ -200,6 +200,11 @@ impl Worker {
                             view: selection.view,
                         },
                     )?;
+                    // Drop cached CPU/GPU meshes, BLASes, meshlets, bundles, and skins replaced
+                    // or removed by this scene while keeping unchanged meshes resident.
+                    if let Ok(mut kept) = cache.lock() {
+                        renderer.retain_in_cache(&mut kept);
+                    }
                     picture.marker =
                         initial_mark.and_then(|name| locate_marker(film, picture.job, name));
                     let shaders = renderer
@@ -3517,11 +3522,20 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                 );
                             }
                             together.follow_shaders(scene.shaders.clone());
+                            if let Some(wait) = pending.take()
+                                && let Some(ref stop) = wait.cancel
+                            {
+                                stop.store(true, Ordering::Release);
+                            }
                             let old_worker = std::mem::replace(&mut worker, opening.worker);
+                            let gpu_collect = gpu.clone();
                             let _ = std::thread::Builder::new()
                                 .name("play drop old scene".into())
-                                .spawn(move || drop((old_scene, old_worker)));
-                            pending = None;
+                                .spawn(move || {
+                                    old_worker.shutdown();
+                                    drop(old_scene);
+                                    gpu_collect.collect_completed();
+                                });
                             clock.update_span(
                                 scene.span.start_frame,
                                 scene.span.len(),
@@ -4020,6 +4034,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
 
         prefetch.warm(
             &gpu,
+            &cache,
             &scene.span,
             input.visible_range(&scene.span),
             clock.has_loop().then(|| clock.range()),
