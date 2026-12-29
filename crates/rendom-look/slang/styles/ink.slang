@@ -354,7 +354,8 @@ float3 shade_part(int2 p, Part part, float3 way, float3 paper_col, out float sur
     float alb_max = max(alb_srgb.r, max(alb_srgb.g, alb_srgb.b));
     float alb_min = min(alb_srgb.r, min(alb_srgb.g, alb_srgb.b));
     float alb_sat = (alb_max - alb_min) / max(alb_max, 1e-3);
-    float dark_mat = 1.0 - smoothstep(0.26, 0.32, alb_val);
+    float dark_thresh = lerp(0.14, 0.29, outdoor_air);
+    float dark_mat = 1.0 - smoothstep(dark_thresh - 0.03, dark_thresh + 0.03, alb_val);
 
     // THE ONE ACCENT COLOUR: strictly on true red/crimson/coral focal subjects or emitters (stays warm even behind the wave!).
     float red_dom = alb_srgb.r - max(alb_srgb.g, alb_srgb.b);
