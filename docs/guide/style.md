@@ -53,7 +53,8 @@ rendom render fast --scene scene.json --range 0f..4f --out out --video out/clip.
 - **Strokes live in the models**: paint brushwork into hero `.glb` meshes; keep frame overpaint (`rendom shot paint auto`) for stills only.
 - **Light look on top**: lay `gouache` or `ink` over finished light and air for stepped tones, depth haze, and paper tooth.
 - **One wind moves everything**: set scene `wind` once so cloth, foliage, fog, clouds, and crest ribbons stay in step.
-1. `rendom scene new`, 2. `rendom model land` (`land`), 3. `rendom scene mesh add` (`making`), 4. `rendom paint model` (`paint`), 5. `rendom model tree` & `rendom scene plant` (`grow`, `plant`), 6. `rendom scene wind set` (`wind`), 7. `air.volume`/`air.cloud` (`air`), 8. raking `light.key` & one accent, 9. `film.picture` (`pictures`) aimed at midground, 10. `rendom play` & `rendom render fast --video` (`speed`). Starter scenes live in `examples/desert` and `examples/island`.
+1. `rendom scene new`, 2. `rendom model land` (`land`), 3. `rendom scene mesh add` (`making`), 4. `rendom paint model` (`paint`), 5. `rendom model tree` & `rendom scene plant` (`grow`, `plant`), 6. `rendom scene wind set` (`wind`), 7. `air.volume`/`air.cloud` (`air`), 8. raking `light.key` & one accent, 9. `film.picture` (`pictures`) aimed at midground, 10. `rendom play` & `rendom render fast --video` (`speed`).
+Ready starting scenes with our settings live in `examples/desert` and `examples/island`.
 **A wave of paint** (off by default when `wave_radius` is `0`): in `ink`, drive `picture.wave_radius` on a track from world point `wave_origin` `[x,y,z]` to sweep a second palette over rock, foliage, and water while warm accents stay `accent`:
 `wave_edge`: width in metres of the torn world-fixed brush front and close splashes (default `6.0`).
 `wave_paper`: sRGB bare paper tone behind the wave front.
