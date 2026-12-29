@@ -651,6 +651,7 @@ pub fn overview(json_mode: bool) -> Output {
     writeln!(text, "  ground, cliff     -> rendom model land                     (guide land)").ok();
     writeln!(text, "  sea or river      -> plane with material.water             (guide materials)").ok();
     writeln!(text, "  walking person    -> rigged .glb + tracks / walk           (guide walk, making)").ok();
+    writeln!(text, "  hand holds prop   -> rendom scene hold hero prop           (guide hold)").ok();
     writeln!(text, "  scarf, coat, flag -> rendom scene cloth dress / add        (guide wind)").ok();
     writeln!(text, "  fog, clouds, dust -> air.volume, air.cloud, ribbon         (guide air, fog)").ok();
     writeln!(text, "  room lit by lamps -> light_zones + rendom bake light       (guide lights)").ok();

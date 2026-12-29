@@ -33,7 +33,7 @@ rendom frame --scene scene.json --at 0f --out out/still.png
 - `--quality NAME` (default `draft`): `clay`, `fast` (realtime), `draft` (half size), `look`, `final` (full `frame` size).
 - `--out FILE` (default `out/f_NNNNN.png`): PNG written only after checks pass; pick a new name to compare edits.
 
-Solid things are 3D models (`rendom guide making`, `rendom guide meshes`); keep `film.distance` only where measured faster or for flowing forms, else bake (`rendom bake form`). `rendom doctor` touches the graphics card; the card may be busy, and a cold first render compiles shaders (`compiling shaders done/total` on stderr every 3 s; warm runs reuse the cache in seconds).
+Solid things are 3D models (`rendom guide making`, `rendom guide meshes`); keep `film.distance` only where measured faster or for flowing forms, else bake (`rendom bake form`). `rendom doctor` touches the graphics card; a cold first render takes about 15 s (`compiling shaders done/total` on stderr every 3 s), scene switches take about a second, and per-card driver caches stay on disk.
 
 Inspect what exists with `rendom scene show`. Next: `rendom guide style` (a shot in our style from an empty folder to a clip), `rendom help frame`, `rendom guide changing`, `rendom guide materials`, `rendom guide rendering`.
 
