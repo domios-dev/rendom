@@ -323,6 +323,7 @@ pub(crate) struct Fast<'a> {
     light_grid: Option<light_grid::LightGrid>,
     water_reflection: bool,
     clear_screen: bool,
+    has_spot_beams: bool,
     bounce_tints: Option<Kernel>,
     bounce_columns: [Kernel; 2],
     soft_shadows: Option<[Kernel; 2]>,
@@ -596,6 +597,8 @@ impl<'a> Fast<'a> {
         let key_shafts = look.fast_key_shafts();
         let cold_columns = look.fast_cold_fog();
         let volumetric_air = rendom_look::uses_volumetric_air(scene);
+        let has_spot_beams = volumetric_air
+            && scene.looks.values().any(|l| l.kind.as_str() == "light.spot");
         let use_light_grid = !scene.light_zones.is_empty();
         let water_reflection = surf_specs.iter().any(|spec| spec.pass == "surface.water");
         let clear_screen = look.fast_clear_screen();
@@ -613,6 +616,7 @@ impl<'a> Fast<'a> {
             clear_screen,
             points.is_some(),
             volumetric_air,
+            has_spot_beams,
             last.is_some(),
             use_light_grid,
         );
@@ -675,7 +679,7 @@ impl<'a> Fast<'a> {
             batch.push(visibility.define("FILTER_GRID", 1));
         }
         if volumetric_air {
-            air::FroxelAir::push_sources(&shaders, &look, use_light_grid, &mut batch)?;
+            air::FroxelAir::push_sources(&shaders, &look, use_light_grid, has_spot_beams, &mut batch)?;
         }
         if use_light_grid {
             light_grid::LightGrid::push_sources(&shaders, &look, &mut batch)?;
@@ -780,6 +784,7 @@ impl<'a> Fast<'a> {
             light_grid,
             water_reflection,
             clear_screen,
+            has_spot_beams,
             bounce_tints,
             bounce_columns,
             soft_shadows,
@@ -850,7 +855,7 @@ impl<'a> Fast<'a> {
                     let source = shade_source(
                         &shaders, &self.look, self.geometry.has_meshes(),
                         self.has_skins, self.geometry.has_cuts(), self.water_reflection, self.clear_screen,
-                        self.points.is_some(), self.froxel_air.is_some(), false, self.light_grid.is_some(),
+                        self.points.is_some(), self.froxel_air.is_some(), self.has_spot_beams, false, self.light_grid.is_some(),
                     ).define("LIGHT_VIEW", 1);
                     let sources = self.look.fast_shade_sources(source)?;
                     let mut kernels = shaders.kernels_of(&sources)?.into_iter();
@@ -2639,7 +2644,7 @@ fn resolve_source(shaders: &Shaders, copy_bits: u32, geometry: &Geometry, skins:
 }
 
 fn shade_source(
-    shaders: &Shaders, look: &Look<'_>, meshes: bool, skins: bool, cuts: bool, water: bool, clear_screen: bool, points: bool, froxel_air: bool, style_share: bool, use_light_grid: bool,
+    shaders: &Shaders, look: &Look<'_>, meshes: bool, skins: bool, cuts: bool, water: bool, clear_screen: bool, points: bool, froxel_air: bool, froxel_spot_beams: bool, style_share: bool, use_light_grid: bool,
 ) -> ShaderSource {
     let mut src = shaders.engine("fast/shade.slang")
         .define("MESHES", u32::from(meshes))
@@ -2652,6 +2657,7 @@ fn shade_source(
         .define("SOFT_SHADOWS", u32::from(look.fast_soft_shadows()))
         .define("POINTS", u32::from(points))
         .define("FROXEL_AIR", u32::from(froxel_air))
+        .define("FROXEL_SPOT_BEAMS", u32::from(froxel_spot_beams))
         .define("STYLE_SHARE", u32::from(style_share))
         .define("USE_LIGHT_GRID", u32::from(use_light_grid));
     if points {

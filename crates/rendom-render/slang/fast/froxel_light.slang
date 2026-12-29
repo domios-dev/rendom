@@ -127,6 +127,12 @@ void main(uint3 id : SV_DispatchThreadID)
     }
 
     // 2. Spot lights with cone falloff + hardware RT shadows (crisp beams, zero wall leaks).
+    // When FROXEL_SPOT_BEAMS is active, beams are integrated analytically per pixel in froxel_read.slang
+    // so narrow cones never bead across coarse froxel depth slices.
+#ifndef FROXEL_SPOT_BEAMS
+#define FROXEL_SPOT_BEAMS 0
+#endif
+#if !FROXEL_SPOT_BEAMS
     for (uint si = 0u; si < frame.spots; ++si)
     {
         Spot sp = spots[si];
@@ -146,6 +152,7 @@ void main(uint3 id : SV_DispatchThreadID)
         float ph = air_dual_hg(cos_theta, phase_g, phase_back, 0.78);
         total_scatter += col * (vis * sp.beam * PI * ph);
     }
+#endif
 
     // 3. Small lamps & glowing panes with cluster culling + hardware RT shadows!
     // Every lamp checks traceShadow: zero light leaks through walls, and figures cast volumetric shadows!

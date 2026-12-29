@@ -38,6 +38,7 @@ StructuredBuffer<ShaftColumn> shaft_columns;
 #ifndef FROXEL_AIR
 #define FROXEL_AIR 0
 #endif
+StructuredBuffer<Spot> spots;
 #if FROXEL_AIR
 #include "froxel_read.slang"
 #endif
@@ -285,7 +286,6 @@ float lampShadow(float3 from, float3 to, float3 way, float distance, Lamp lamp)
 }
 StructuredBuffer<Brief> briefs;
 StructuredBuffer<Cluster> clusters;
-StructuredBuffer<Spot> spots;
 #if EDGE_PASS
 StructuredBuffer<uint> edge_counter;
 StructuredBuffer<uint> edge_pixels;

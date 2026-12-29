@@ -119,6 +119,7 @@ pub(crate) struct FroxelAir {
 pub(crate) struct FroxelOutputs {
     pub params: FroxelParams,
     pub scatter: ImageId,
+    pub media: ImageId,
     pub cloud_scatter: ImageId,
     pub cloud_depth: ImageId,
     pub cloud_shadow: ImageId,
@@ -130,13 +131,15 @@ impl FroxelAir {
         shaders: &Shaders,
         look: &Look<'_>,
         use_light_grid: bool,
+        has_spot_beams: bool,
         batch: &mut Vec<ShaderSource>,
     ) -> Result<(), Error> {
         let inject = look.fast_shade_sources(shaders.engine("fast/froxel_inject.slang"))?;
         let light = look.fast_shade_sources(
             shaders
                 .engine("fast/froxel_light.slang")
-                .define("USE_LIGHT_GRID", u32::from(use_light_grid)),
+                .define("USE_LIGHT_GRID", u32::from(use_light_grid))
+                .define("FROXEL_SPOT_BEAMS", u32::from(has_spot_beams)),
         )?;
         let filter = with_library(shaders.engine("fast/froxel_filter.slang"));
         let march = with_library(shaders.engine("fast/froxel_march.slang"));
@@ -509,7 +512,7 @@ impl FroxelAir {
         };
 
         // 3. Unified Froxel Air Passes (only dispatched when near fog/smoke/global froxel fog is active!).
-        let scatter = if has_froxel_media {
+        let (scatter, media_img) = if has_froxel_media {
             let desc3d = ImageDesc::volume(dims[0], dims[1], dims[2], Format::Rgba16Float);
             let media = passes.temp_image("froxel media", desc3d);
             let emit = passes.temp_image("froxel emit", desc3d);
@@ -595,9 +598,10 @@ impl FroxelAir {
                     .write("out_scatter", sc)
                     .threads([dims[0], dims[1], 1]);
             }
-            sc
+            (sc, media)
         } else {
-            passes.image(&self.dummy_scatter)
+            let dummy = passes.image(&self.dummy_scatter);
+            (dummy, dummy)
         };
 
         // 4. Dedicated Half/Quarter-Res Cloud & Ground-Hugging Valley Steam Raymarcher + Bilateral Filter!
@@ -728,6 +732,7 @@ impl FroxelAir {
         Ok(FroxelOutputs {
             params,
             scatter,
+            media: media_img,
             cloud_scatter,
             cloud_depth,
             cloud_shadow: cloud_shadow_img,
@@ -795,6 +800,9 @@ pub(crate) fn bind_froxel_read<'g>(
     }
     if layout.param("froxel_scatter").is_some() {
         pass = pass.read("froxel_scatter", out.scatter);
+    }
+    if layout.param("froxel_media").is_some() {
+        pass = pass.read("froxel_media", out.media);
     }
     if layout.param("cloud_scatter").is_some() {
         pass = pass.read("cloud_scatter", out.cloud_scatter);
