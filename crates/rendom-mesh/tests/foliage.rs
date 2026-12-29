@@ -311,3 +311,24 @@ fn bake_from_bones_preserves_sways_and_hangs_roles() {
     let bent = eval_wind_pose(&mesh, &sample, &[]);
     assert!(dist(bent.places[4], mesh.corners[4].place) > 0.01);
 }
+
+#[test]
+fn a_file_says_by_its_description_whether_wind_moves_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let mapped = r#"{"asset":{"version":"2.0","extras":{"rendom":{"foliage":{"schema":"rendom.foliage/1"}}}}}"#;
+    let still = r#"{"asset":{"version":"2.0"}}"#;
+    for (text, sways) in [(mapped, true), (still, false)] {
+        let plain = folder.path().join("plant.gltf");
+        std::fs::write(&plain, text).unwrap();
+        assert_eq!(rendom_mesh::carries_wind_map(&plain), sways);
+        let mut packed = b"glTF".to_vec();
+        packed.extend([2, 0, 0, 0, 0, 0, 0, 0]);
+        packed.extend((text.len() as u32).to_le_bytes());
+        packed.extend(b"JSON");
+        packed.extend(text.as_bytes());
+        let packed_file = folder.path().join("plant.glb");
+        std::fs::write(&packed_file, packed).unwrap();
+        assert_eq!(rendom_mesh::carries_wind_map(&packed_file), sways);
+    }
+    assert!(!rendom_mesh::carries_wind_map(&folder.path().join("gone.glb")));
+}

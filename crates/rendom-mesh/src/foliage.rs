@@ -1517,3 +1517,25 @@ pub fn f16_to_f32(h: u16) -> f32 {
     let bits = sign | (((exp - 15 + 127) as u32) << 23) | (frac << 13);
     f32::from_bits(bits)
 }
+
+/// Does this `.glb` or `.gltf` say that wind moves it? Only its description is read, never its triangles.
+/// A file that cannot be read says no: nothing can be drawn from it either.
+pub fn carries_wind_map(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let description = || -> Option<Vec<u8>> {
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut head = Vec::new();
+        file.by_ref().take(20).read_to_end(&mut head).ok()?;
+        let mut text = Vec::new();
+        if head.len() == 20 && head.starts_with(b"glTF") {
+            let long = u32::from_le_bytes(head[12..16].try_into().ok()?);
+            file.take(long.into()).read_to_end(&mut text).ok()?;
+        } else {
+            text = head;
+            file.read_to_end(&mut text).ok()?;
+        }
+        Some(text)
+    };
+    let json = description().and_then(|text| serde_json::from_slice::<serde_json::Value>(&text).ok());
+    json.is_some_and(|json| !json["asset"]["extras"]["rendom"]["foliage"].is_null())
+}
