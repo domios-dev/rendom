@@ -21,8 +21,47 @@ const LONGEST_LIST: usize = 24;
 pub fn check(words: &Words) -> Answer {
     words.exactly::<0>("no words but flags")?;
     let path = words.scene();
-    let time = words.time()?;
+    let wants_edges = words.has("--edges")
+        || words.has("--old-shape")
+        || words.has("--range")
+        || words.has("--every")
+        || words.has("--out");
+    let time = match words.time()? {
+        Some(t) => Some(t),
+        None => match crate::commands::discover_time_beside(&path) {
+            Some(tf) => Some(crate::commands::load_time(Some(&path), Some(&tf), words.usage)?.time),
+            None => None,
+        },
+    };
     let strikes = time.as_ref().map(|time| time.strikes.clone()).unwrap_or_default();
+
+    if wants_edges {
+        // Old reshaped scenes may carry legacy layout overlaps/floating field boxes; render and
+        // check their newly exposed edges without being blocked by static layout errors.
+        let loaded = crate::load::scene(&path, || Ok(strikes.clone()))?;
+        let laid = Laid::read(&path, &strikes).ok();
+        let (edges_json, edge_warnings, edge_next) =
+            super::edges::run_edge_check(words, &path, &loaded.scene, laid.as_ref(), time.as_ref())?;
+        let data = json!({
+            "scene": file(&path),
+            "rev": read_scene_revision(&path),
+            "objects": loaded.scene.objects.len(),
+            "failed": 0,
+            "warnings": edge_warnings,
+            "edges": edges_json,
+            "time": match time {
+                Some(_) => "read",
+                None => "there is no clock.json beside the scene: rendom clock set end 65",
+            },
+        });
+        let next = if edge_next.is_empty() {
+            vec!["rendom scene show".into(), "rendom probe".into()]
+        } else {
+            edge_next
+        };
+        return Ok((data, next));
+    }
+
     let laid = Laid::read(&path, &strikes)?;
     let report = laid.check();
     let mut errors = report.errors;
@@ -38,10 +77,19 @@ pub fn check(words: &Words) -> Answer {
         return Err(error);
     }
     let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
-    let mut warnings = report.warnings;
-    warnings.extend(crate::commands::form::camera_bake_warnings(&laid.solved.scene, &strikes, folder, &path));
-    warnings.extend(super::hold::check_holds(&laid.solved.scene, &strikes, folder));
-    warnings.extend(field_warning);
+    let warnings: Vec<Value> = report
+        .warnings
+        .into_iter()
+        .chain(crate::commands::form::camera_bake_warnings(
+            &laid.solved.scene,
+            &strikes,
+            folder,
+            &path,
+        ))
+        .chain(super::hold::check_holds(&laid.solved.scene, &strikes, folder))
+        .chain(field_warning)
+        .map(|w| json!(w))
+        .collect();
     let data = json!({
         "scene": file(&path),
         "rev": read_scene_revision(&path),

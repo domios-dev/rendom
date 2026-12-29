@@ -4,6 +4,7 @@ use super::places::entity_bounds_phase1;
 use super::screen::is_screen_entity;
 use super::unknown_name_error;
 use crate::spec::{LayoutGroup, LayoutObject};
+use crate::surface::SurfaceSampler;
 use rendom_core::{Error, Failure, Name};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -180,6 +181,7 @@ pub(crate) fn apply_centre_x(
     sizes: &BTreeMap<Name, [f64; 3]>,
     inherited_lifts: &BTreeMap<Name, f64>,
     screen_placed: &BTreeSet<Name>,
+    surfaces: Option<&dyn SurfaceSampler>,
     centres: &mut BTreeMap<Name, [f64; 3]>,
 ) -> Result<BTreeMap<Name, f64>, Error> {
     let mut x_shifts: BTreeMap<Name, f64> = BTreeMap::new();
@@ -231,6 +233,7 @@ pub(crate) fn apply_centre_x(
                 inherited_lifts,
                 centres,
                 screen_placed,
+                surfaces,
             )?;
             let (t_lo, t_hi) = entity_bounds_phase1(
                 target,
@@ -241,6 +244,7 @@ pub(crate) fn apply_centre_x(
                 inherited_lifts,
                 centres,
                 screen_placed,
+                surfaces,
             )?;
             let dx = 0.5 * ((t_lo[0] + t_hi[0]) - (g_lo[0] + g_hi[0]));
             if dx.abs() > 1e-9 {

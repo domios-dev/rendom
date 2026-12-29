@@ -49,6 +49,7 @@ const FILM_KEYS: &[&str] = &[
     "light",
     "air",
     "fog_ground",
+    "forest",
     "picture",
     "picture_values",
     "picture_spared",

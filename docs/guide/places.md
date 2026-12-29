@@ -21,7 +21,9 @@ rendom frame --scene scene.json --at 0f
 - `<name>.screen.x` & `screen.at`: horizontal screen centre (`0` left to `100` right) at `screen.at`; `front_of`/`behind` sets depth.
 - `<name>.yaw` (default `0` deg): turn around vertical `+Z`, counterclockwise from above; `<name>.pitch` and `<name>.roll` tip it about X and Y.
 - `<name>.align` & `inside`: `align.back=keep` matches faces; `inside.left=2` steps inward from the edge of what it stands on.
-- `<name>.at`, `hangs`, `into`: `[x,y,z]` box middle; add `hangs="reason"` when placed above `ground` (e.g. on sculpted terrain) and `into` for intentional cuts.
+- `<name>.at`, `hangs`, `into`: `[x,y,z]` box middle (`[x,y]` when `on` is given); add `hangs="reason"` when hovering off any surface and `into` for intentional cuts.
+
+`on=<mesh>` (or `on=<copies>`) places an object on the real surface height under `at=[x,y]`, with optional `sink=<metres>` so a wide foot sits flush on a slope (flat boxes stay unchanged). Ask the surface elevation at any point with `rendom probe <name> --xy X,Y` (or `rendom probe --xy X,Y` for the highest surface in the scene).
 
 More: `rendom guide parts`, `rendom guide changing`, `rendom help scene move`.
 

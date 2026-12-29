@@ -1,6 +1,7 @@
 //! `rendom scene ...`: a scene is read and changed by commands, by one or by several at once.
 
 mod change;
+pub(crate) mod edges;
 pub(crate) mod faster;
 mod hold;
 mod hook;
@@ -361,11 +362,51 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "check"],
         topic: "changing",
-        summary: "Find every fault of size, place, look and camera; draws nothing.",
-        usage: "rendom scene check [--scene FILE] [--time FILE]",
+        summary: "Find every fault of size, place, look and camera (draws nothing unless --edges / --old-shape is given).",
+        usage: "rendom scene check [--scene FILE] [--time FILE] [--edges] [--old-shape W:H] [--range A..B] [--every N] [--out FILE]",
         args: &[
             SCENE,
             TIME,
+            Arg {
+                name: "--edges",
+                value: "",
+                required: false,
+                unit: "switch",
+                default: "off",
+                about: "Draw small quick frames and check newly exposed borders for empty void or cut set edges.",
+            },
+            Arg {
+                name: "--old-shape",
+                value: "W:H",
+                required: false,
+                unit: "aspect ratio (e.g. 9:16, 4:3, 16:9)",
+                default: "9:16 for wide scenes, 16:9 for tall scenes",
+                about: "Previous picture shape before opening the scene (implies --edges).",
+            },
+            Arg {
+                name: "--range",
+                value: "A..B",
+                required: false,
+                unit: "half-open A..B or inclusive A..=B",
+                default: "full shot",
+                about: "Frame range to sample with --edges.",
+            },
+            Arg {
+                name: "--every",
+                value: "N",
+                required: false,
+                unit: "positive integer stride",
+                default: "1 for <= 48 frames, else ~36 samples",
+                about: "Frame stride for --edges quick renders.",
+            },
+            Arg {
+                name: "--out",
+                value: "FILE",
+                required: false,
+                unit: "path (.png)",
+                default: "out/scene_edges.png (when edge faults are found)",
+                about: "Contact sheet PNG of the worst edge frames.",
+            },
         ],
         example: Example {
             command: "rendom scene check",

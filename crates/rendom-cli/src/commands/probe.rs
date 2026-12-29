@@ -8,8 +8,8 @@ use rendom_core::math::dot;
 use rendom_core::{Envelope, Error, Failure, FilmTime, FrameRate, Name, Strikes, Tick};
 use rendom_gpu::{Device, DeviceOptions};
 use rendom_layout::{
-    InFrame, ObjectProbe, ScreenBox, default_probe_targets, nearest_names, object_world_box, probe_at, probe_range,
-    probe_shot,
+    InFrame, ObjectProbe, ScreenBox, default_probe_targets, nearest_names, object_world_box,
+    probe_at_with_surfaces, probe_range_with_surfaces, probe_shot_with_surfaces,
 };
 use rendom_render::{Film, Quality, Renderer};
 use rendom_scene::{CameraKey, FrameState, state_at};
@@ -73,8 +73,8 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["probe"],
         topic: "changing",
-        summary: "Is it there, is it in the picture, what does it stand on.",
-        usage: "rendom probe [NAME...] [--at T | --range A..B | --shot NAME] [--scene FILE] [--time FILE]",
+        summary: "Is it there, is it in the picture, what does it stand on, or surface height at x,y.",
+        usage: "rendom probe [NAME...] [--at T | --range A..B | --shot NAME | --xy X,Y] [--scene FILE] [--time FILE]",
         args: &[
             Arg {
                 name: "[name...]",
@@ -100,6 +100,14 @@ pub const COMMANDS: &[Command] = &[
                 unit: "name of a shot",
                 default: "every shot",
                 about: "Every frame of one shot; the answer is the worst one.",
+            },
+            Arg {
+                name: "--xy",
+                value: "X,Y",
+                required: false,
+                unit: "metres: X,Y or [X,Y]",
+                default: "none",
+                about: "Ask the highest surface height in metres at world (X, Y) on the named object(s) or whole scene.",
             },
             SCENE,
             TIME,
@@ -239,7 +247,156 @@ fn film_time(words: &Words, laid: &Laid) -> Result<FilmTime, Error> {
 /// A probe with what was counted over several frames.
 type Probed = (Name, ObjectProbe, Value);
 
+fn parse_xy(words: &Words, text: &str) -> Result<[f64; 2], Error> {
+    let trimmed = text.trim().trim_start_matches('[').trim_end_matches(']');
+    let parts: Vec<&str> = if trimmed.contains(',') {
+        trimmed.split(',').map(str::trim).collect()
+    } else {
+        trimmed.split_whitespace().collect()
+    };
+    if parts.len() != 2 {
+        return Err(words.wrong(format!("--xy {text} is not X,Y (for example --xy 12,42)")));
+    }
+    let x: f64 = parts[0]
+        .parse()
+        .ok()
+        .filter(|v: &f64| v.is_finite())
+        .ok_or_else(|| words.wrong(format!("--xy {text}: \"{}\" is not a finite number", parts[0])))?;
+    let y: f64 = parts[1]
+        .parse()
+        .ok()
+        .filter(|v: &f64| v.is_finite())
+        .ok_or_else(|| words.wrong(format!("--xy {text}: \"{}\" is not a finite number", parts[1])))?;
+    Ok([x, y])
+}
+
+fn probe_xy(words: &Words, xy_text: &str) -> Answer {
+    if ["--at", "--range", "--shot"].iter().any(|flag| words.has(flag)) {
+        return Err(words.wrong("--xy cannot be combined with --at, --range or --shot"));
+    }
+    let [x, y] = parse_xy(words, xy_text)?;
+    let laid = Laid::read(&words.scene(), &words.strikes()?)?;
+    let scene = &laid.solved.scene;
+    let known: Vec<&str> = scene
+        .objects
+        .iter()
+        .map(|o| o.name.as_str())
+        .chain(scene.groups.iter().map(|g| g.name.as_str()))
+        .collect();
+
+    let query_entity = |name: &str| -> Result<(Option<f64>, f64, bool), Error> {
+        if let Some(obj) = scene.object(name) {
+            return Ok(laid.surfaces.query_object(obj, x, y));
+        }
+        if let Some((_, members)) = laid
+            .solved
+            .group_members
+            .iter()
+            .find(|(g, _)| g.as_str() == name)
+        {
+            let mut best_h: Option<f64> = None;
+            let mut best_top = f64::NEG_INFINITY;
+            let mut any_surface = false;
+            for m in members {
+                if let Some(obj) = scene.object(m.as_str()) {
+                    let (h, top, is_surf) = laid.surfaces.query_object(obj, x, y);
+                    best_top = best_top.max(top);
+                    any_surface |= is_surf;
+                    if let Some(h) = h {
+                        best_h = Some(best_h.map_or(h, |b| b.max(h)));
+                    }
+                }
+            }
+            return Ok((best_h, best_top, any_surface));
+        }
+        let near = nearest_names(name, known.iter().copied(), 5);
+        Err(Error::new(
+            Failure::NotFound,
+            "scene.unknown_name",
+            format!("no object or group \"{name}\"; nearest: {}", near.join(", ")),
+            "rendom scene show",
+        ))
+    };
+
+    if words.plain.len() == 1 {
+        let name = &words.plain[0];
+        let (height, box_top, is_surface) = query_entity(name)?;
+        let mut data = json!({
+            "x": x,
+            "y": y,
+            "surface": name,
+            "height_m": height,
+            "box_top_m": box_top,
+            "on_surface": height.is_some(),
+            "from_mesh": is_surface,
+        });
+        if height.is_none() {
+            data["note"] = json!(format!("({x}, {y}) is outside the surface footprint of \"{name}\""));
+        }
+        let next = vec![format!(
+            "rendom scene add OBJECT on={name} at=[{x},{y}] --by NAME"
+        )];
+        return Ok((tidy(data), next));
+    }
+
+    let targets: Vec<String> = if words.plain.is_empty() {
+        scene
+            .objects
+            .iter()
+            .filter(|o| {
+                o.class != "air"
+                    && !matches!(
+                        o.build,
+                        rendom_scene::Build::Volume { .. } | rendom_scene::Build::Points { .. }
+                    )
+            })
+            .map(|o| o.name.to_string())
+            .collect()
+    } else {
+        words.plain.clone()
+    };
+
+    let mut per_surface = serde_json::Map::new();
+    let mut highest: Option<(String, f64)> = None;
+    for name in &targets {
+        let (height, box_top, is_surface) = query_entity(name)?;
+        if let Some(h) = height
+            && highest.as_ref().is_none_or(|(_, bh)| h > *bh)
+        {
+            highest = Some((name.clone(), h));
+        }
+        if !words.plain.is_empty() || height.is_some() {
+            per_surface.insert(
+                name.clone(),
+                json!({
+                    "height_m": height,
+                    "box_top_m": box_top,
+                    "on_surface": height.is_some(),
+                    "from_mesh": is_surface,
+                }),
+            );
+        }
+    }
+    let data = json!({
+        "x": x,
+        "y": y,
+        "height_m": highest.as_ref().map(|(_, h)| *h),
+        "surface": highest.as_ref().map(|(s, _)| s.as_str()),
+        "surfaces": per_surface,
+    });
+    let next = match highest {
+        Some((ref surf, _)) => vec![format!(
+            "rendom scene add OBJECT on={surf} at=[{x},{y}] --by NAME"
+        )],
+        None => vec!["rendom scene show".to_owned()],
+    };
+    Ok((tidy(data), next))
+}
+
 fn probe(words: &Words) -> Answer {
+    if let Some(xy) = words.get("--xy") {
+        return probe_xy(words, xy);
+    }
     let given = ["--at", "--range", "--shot"].iter().filter(|flag| words.has(flag)).count();
     if given > 1 {
         return Err(words.wrong("take one of --at, --range and --shot"));
@@ -247,6 +404,7 @@ fn probe(words: &Words) -> Answer {
     let laid = Laid::read(&words.scene(), &words.strikes()?)?;
     let time = film_time(words, &laid)?;
     let solved = &laid.solved;
+    let surfaces = Some(&laid.surfaces as &dyn rendom_layout::SurfaceSampler);
     let mut names: Vec<&str> = words.plain.iter().map(String::as_str).collect();
     if names.is_empty() && default_probe_targets(solved).is_empty() {
         // Nobody is there and no camera wants anything: then every thing but the ground.
@@ -278,21 +436,28 @@ fn probe(words: &Words) -> Answer {
     let mut found: Vec<Probed> = Vec::new();
     if let Some(at) = words.get("--at") {
         let when = moment(at, Some(&time))?;
-        let probed = probe_at(solved, &time.strikes, &when, Some(at), Some(time.rate), &names)?;
+        let probed =
+            probe_at_with_surfaces(solved, &time.strikes, &when, Some(at), Some(time.rate), &names, surfaces)?;
         found.extend(probed.into_iter().map(|(name, probe)| (name, probe, json!({}))));
     } else if let Some(range) = words.get("--range") {
         let (from, to) = range
             .split_once("..")
             .ok_or_else(|| words.wrong(format!("--range {range} is not A..B")))?;
         let [from, to] = [moment(from, Some(&time))?, moment(to, Some(&time))?];
-        found = counted(probe_range(solved, &time, &from, &to, &names)?, None);
+        found = counted(
+            probe_range_with_surfaces(solved, &time, &from, &to, &names, surfaces)?,
+            None,
+        );
     } else {
         let shots = match words.get("--shot") {
             Some(shot) => vec![shot],
             None => solved.scene.shots.iter().map(|shot| shot.name.as_str()).collect(),
         };
         for shot in shots {
-            for one in counted(probe_shot(solved, &time, shot, &names)?, Some(shot)) {
+            for one in counted(
+                probe_shot_with_surfaces(solved, &time, shot, &names, surfaces)?,
+                Some(shot),
+            ) {
                 let worse = |old: &Probed| one.1.inside_share < old.1.inside_share;
                 match found.iter_mut().find(|(name, ..)| *name == one.0) {
                     Some(old) if worse(old) => *old = one,
@@ -320,6 +485,11 @@ fn probe(words: &Words) -> Answer {
                 _ => false,
             };
             one.retain(|key, value| !empty(key, value));
+            if let Some(&sink) = solved.sink.get(&name)
+                && sink > 0.0
+            {
+                one.insert("sink_m".into(), tidy(json!(sink)));
+            }
             let is_person = solved.scene.object(name.as_str()).is_some_and(|object| object.class == "person");
             let why = match (&words.plain[..], is_person, solved.wanted_subjects.contains(&name)) {
                 ([_, ..], ..) => "you named it",
@@ -354,7 +524,12 @@ fn probe(words: &Words) -> Answer {
 /// the next such frame, else at the last one before. Says so, or that there is none in the film.
 fn landing(laid: &Laid, time: &FilmTime, name: &Name, probe: &mut ObjectProbe) -> Result<Option<String>, Error> {
     let solved = &laid.solved;
-    let Some(support) = probe.stands_on.clone().filter(|_| probe.gap_m.is_some_and(|gap| gap.abs() > 0.011)) else {
+    let obj_sink = solved.sink.get(name).copied().unwrap_or(0.0);
+    let Some(support) = probe
+        .stands_on
+        .clone()
+        .filter(|_| probe.gap_m.is_some_and(|gap| (gap + obj_sink).abs() > 0.011))
+    else {
         return Ok(None);
     };
     let of = |name: &Name| solved.group_members.get(name).cloned().unwrap_or_else(|| vec![name.clone()]);
@@ -388,7 +563,16 @@ fn landing(laid: &Laid, time: &FilmTime, name: &Name, probe: &mut ObjectProbe) -
         return Ok(Some(format!("at frame {here} it or {support} is in the air, and in no frame of the film both rest, so nobody can say how it stands")));
     };
     let when = rendom_core::When::tick(time.rate.frame_to_tick(frame));
-    let there = probe_at(solved, &time.strikes, &when, None, Some(time.rate), &[name.as_str()])?;
+    let surfaces = Some(&laid.surfaces as &dyn rendom_layout::SurfaceSampler);
+    let there = probe_at_with_surfaces(
+        solved,
+        &time.strikes,
+        &when,
+        None,
+        Some(time.rate),
+        &[name.as_str()],
+        surfaces,
+    )?;
     let there = there.into_values().next();
     probe.stands_on = there.as_ref().and_then(|there| there.stands_on.clone());
     probe.gap_m = there.and_then(|there| there.gap_m);
@@ -448,7 +632,8 @@ fn repairs(laid: &Laid, scene_file: &Path, name: &Name, probe: &ObjectProbe, tim
     } else if probe.in_frame == InFrame::Unknown {
         next.push(format!("rendom frame --at {}f", time.rate.tick_to_frame(probe.tick)));
     }
-    if let Some(gap) = probe.gap_m.filter(|gap| gap.abs() > 0.011) {
+    let obj_sink = laid.solved.sink.get(name).copied().unwrap_or(0.0);
+    if let Some(gap) = probe.gap_m.filter(|gap| (gap + obj_sink).abs() > 0.011) {
         if object.get("on").is_some() {
             next.push(format!("rendom scene set {owner}.lift 0 --dry-run"));
         } else if object.get("at").is_some() {

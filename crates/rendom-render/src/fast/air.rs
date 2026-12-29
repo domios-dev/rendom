@@ -33,7 +33,7 @@ const EXTRA_FLAG_MOULD: u32 = 1u32 << 25;
 const EXTRA_FLAG_GRID: u32 = 1u32 << 26;
 
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::NoUninit)]
+#[derive(Clone, Copy, bytemuck::NoUninit, bytemuck::Zeroable)]
 pub(crate) struct FroxelParams {
     pub dims: [u32; 3],
     pub volume_count: u32,
@@ -119,49 +119,127 @@ pub(crate) struct FroxelAir {
 pub(crate) struct FroxelOutputs {
     pub params: FroxelParams,
     pub scatter: ImageId,
+    pub media: ImageId,
     pub cloud_scatter: ImageId,
     pub cloud_depth: ImageId,
     pub cloud_shadow: ImageId,
     pub ribbons: ImageId,
 }
 
+/// Tiny 1x1 / 1x1x1 neutral textures bound to `shade.slang` when `FroxelAir` is inactive,
+/// so toggling `froxel` never recompiles `shade.slang`.
+pub(crate) struct FroxelDummy {
+    scatter: Image,
+    cloud: Image,
+    depth: Image,
+    shadow: Image,
+    ribbons: Image,
+}
+
+impl FroxelDummy {
+    pub(crate) fn new(gpu: &Device) -> Result<Self, Error> {
+        let gpu_err = |e: rendom_gpu::Error| Error::new(Failure::Engine, "air.gpu", e.message, e.next_step);
+        let upload_tiny = |name: &str, desc: ImageDesc, bytes: &[u8]| -> Result<Image, Error> {
+            let img = gpu.image(name, desc).map_err(gpu_err)?;
+            let staging = gpu.upload(&format!("{name} upload"), bytes).map_err(gpu_err)?;
+            let mut cmd = gpu.commands().map_err(gpu_err)?;
+            cmd.copy_buffer_to_image(&staging, &img).map_err(gpu_err)?;
+            gpu.submit(cmd).map_err(gpu_err)?;
+            Ok(img)
+        };
+        Ok(Self {
+            scatter: upload_tiny(
+                "air dummy scatter",
+                ImageDesc::volume(1, 1, 1, Format::Rgba16Float),
+                &[0u8, 0, 0, 0, 0, 0, 0x00, 0x3c],
+            )?,
+            cloud: upload_tiny(
+                "air dummy cloud",
+                ImageDesc::new(1, 1, Format::Rgba16Float),
+                &[0u8, 0, 0, 0, 0, 0, 0x00, 0x3c],
+            )?,
+            depth: upload_tiny(
+                "air dummy depth",
+                ImageDesc::new(1, 1, Format::R32Float),
+                &1.0e5f32.to_le_bytes(),
+            )?,
+            shadow: upload_tiny(
+                "air dummy shadow",
+                ImageDesc::new(1, 1, Format::R16Float),
+                &[0x00u8, 0x3c],
+            )?,
+            ribbons: upload_tiny(
+                "air dummy ribbons",
+                ImageDesc::new(1, 1, Format::Rgba16Float),
+                &[0u8; 8],
+            )?,
+        })
+    }
+
+    pub(crate) fn outputs(&self, passes: &mut Passes) -> FroxelOutputs {
+        let scatter = passes.image(&self.scatter);
+        FroxelOutputs {
+            params: bytemuck::Zeroable::zeroed(),
+            scatter,
+            media: scatter,
+            cloud_scatter: passes.image(&self.cloud),
+            cloud_depth: passes.image(&self.depth),
+            cloud_shadow: passes.image(&self.shadow),
+            ribbons: passes.image(&self.ribbons),
+        }
+    }
+}
+
 impl FroxelAir {
+    pub(crate) fn ribbon_sources(shaders: &Shaders) -> [ShaderSource; 2] {
+        let base = with_library(shaders.engine("fast/air_ribbons.slang"));
+        [
+            base.clone()
+                .define("RIBBON_STAGE", 0)
+                .entry("vs_ribbon")
+                .stage(Stage::Vertex),
+            base.define("RIBBON_STAGE", 1)
+                .entry("fs_ribbon")
+                .stage(Stage::Fragment),
+        ]
+    }
+
     pub(crate) fn push_sources(
         shaders: &Shaders,
         look: &Look<'_>,
         use_light_grid: bool,
+        has_spot_beams: bool,
         batch: &mut Vec<ShaderSource>,
     ) -> Result<(), Error> {
-        let inject = look.fast_shade_sources(shaders.engine("fast/froxel_inject.slang"))?;
-        let light = look.fast_shade_sources(
-            shaders
-                .engine("fast/froxel_light.slang")
-                .define("USE_LIGHT_GRID", u32::from(use_light_grid)),
-        )?;
+        let inject = look.fast_air_source(shaders.engine("fast/froxel_inject.slang"));
+        let light = look
+            .fast_air_source(shaders.engine("fast/froxel_light.slang"))
+            .define("USE_LIGHT_GRID", u32::from(use_light_grid))
+            .define("FROXEL_SPOT_BEAMS", u32::from(has_spot_beams));
         let filter = with_library(shaders.engine("fast/froxel_filter.slang"));
         let march = with_library(shaders.engine("fast/froxel_march.slang"));
         let noise0 = shaders.engine("fast/cloud_noise.slang").define("NOISE_PASS", 0);
         let noise1 = shaders.engine("fast/cloud_noise.slang").define("NOISE_PASS", 1);
-        let terr0 = look.fast_shade_sources(
-            shaders.engine("fast/terrain_height.slang").define("TERRAIN_HOLLOW", 0),
-        )?;
+        let terr0 = look
+            .fast_air_source(shaders.engine("fast/terrain_height.slang"))
+            .define("TERRAIN_HOLLOW", 0);
         let terr1 = with_library(
             shaders.engine("fast/terrain_height.slang").define("TERRAIN_HOLLOW", 1),
         );
-        let cshadow = look.fast_shade_sources(shaders.engine("fast/cloud_shadow.slang"))?;
-        let cmarch = look.fast_shade_sources(shaders.engine("fast/cloud_march.slang"))?;
+        let cshadow = look.fast_air_source(shaders.engine("fast/cloud_shadow.slang"));
+        let cmarch = look.fast_air_source(shaders.engine("fast/cloud_march.slang"));
         let cfilter = with_library(shaders.engine("fast/cloud_filter.slang"));
 
-        batch.push(inject[0].clone());
-        batch.push(light[0].clone());
+        batch.push(inject);
+        batch.push(light);
         batch.push(filter);
         batch.push(march);
         batch.push(noise0);
         batch.push(noise1);
-        batch.push(terr0[0].clone());
+        batch.push(terr0);
         batch.push(terr1);
-        batch.push(cshadow[0].clone());
-        batch.push(cmarch[0].clone());
+        batch.push(cshadow);
+        batch.push(cmarch);
         batch.push(cfilter);
         Ok(())
     }
@@ -169,7 +247,7 @@ impl FroxelAir {
     pub(crate) fn init(
         gpu: &Device,
         shaders: &mut Shaders,
-        look: &Look<'_>,
+        _look: &Look<'_>,
         scene: &Scene,
         folder: &Path,
         compiled: &mut impl Iterator<Item = Kernel>,
@@ -187,22 +265,10 @@ impl FroxelAir {
         let cloud_filter = compiled.next().expect("cloud filter");
 
         let gpu_err = |e: rendom_gpu::Error| Error::new(Failure::Engine, "air.gpu", e.message, e.next_step);
-        let ribbon_vs_src = look.fast_shade_sources(
-            shaders
-                .engine("fast/air_ribbons.slang")
-                .define("RIBBON_STAGE", 0)
-                .entry("vs_ribbon")
-                .stage(Stage::Vertex),
-        )?;
-        let ribbon_fs_src = look.fast_shade_sources(
-            shaders
-                .engine("fast/air_ribbons.slang")
-                .define("RIBBON_STAGE", 1)
-                .entry("fs_ribbon")
-                .stage(Stage::Fragment),
-        )?;
-        let vs_ribbon = shaders.compile(&ribbon_vs_src[0])?;
-        let fs_ribbon = shaders.compile(&ribbon_fs_src[0])?;
+        let [ribbon_vs_src, ribbon_fs_src] = Self::ribbon_sources(shaders);
+        shaders.ahead(&[&ribbon_vs_src, &ribbon_fs_src]);
+        let vs_ribbon = shaders.compile(&ribbon_vs_src)?;
+        let fs_ribbon = shaders.compile(&ribbon_fs_src)?;
         let ribbon_pipe = gpu
             .graphics_pipeline(&GraphicsPipelineDesc {
                 name: "fast.air.ribbons",
@@ -509,7 +575,7 @@ impl FroxelAir {
         };
 
         // 3. Unified Froxel Air Passes (only dispatched when near fog/smoke/global froxel fog is active!).
-        let scatter = if has_froxel_media {
+        let (scatter, media_img) = if has_froxel_media {
             let desc3d = ImageDesc::volume(dims[0], dims[1], dims[2], Format::Rgba16Float);
             let media = passes.temp_image("froxel media", desc3d);
             let emit = passes.temp_image("froxel emit", desc3d);
@@ -595,9 +661,10 @@ impl FroxelAir {
                     .write("out_scatter", sc)
                     .threads([dims[0], dims[1], 1]);
             }
-            sc
+            (sc, media)
         } else {
-            passes.image(&self.dummy_scatter)
+            let dummy = passes.image(&self.dummy_scatter);
+            (dummy, dummy)
         };
 
         // 4. Dedicated Half/Quarter-Res Cloud & Ground-Hugging Valley Steam Raymarcher + Bilateral Filter!
@@ -728,6 +795,7 @@ impl FroxelAir {
         Ok(FroxelOutputs {
             params,
             scatter,
+            media: media_img,
             cloud_scatter,
             cloud_depth,
             cloud_shadow: cloud_shadow_img,
@@ -795,6 +863,9 @@ pub(crate) fn bind_froxel_read<'g>(
     }
     if layout.param("froxel_scatter").is_some() {
         pass = pass.read("froxel_scatter", out.scatter);
+    }
+    if layout.param("froxel_media").is_some() {
+        pass = pass.read("froxel_media", out.media);
     }
     if layout.param("cloud_scatter").is_some() {
         pass = pass.read("cloud_scatter", out.cloud_scatter);

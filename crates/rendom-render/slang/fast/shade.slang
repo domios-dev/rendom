@@ -35,18 +35,15 @@ StructuredBuffer<ShaftColumn> shaft_columns;
 #if WATER_REFLECTION || CLEAR_SCREEN_TRACE
 #include "water_reflection.slang"
 #endif
-#ifndef FROXEL_AIR
-#define FROXEL_AIR 0
-#endif
-#if FROXEL_AIR
-#include "froxel_read.slang"
-#endif
 #ifndef USE_LIGHT_GRID
 #define USE_LIGHT_GRID 0
 #endif
 #if USE_LIGHT_GRID
 #include "light_grid.slang"
 #endif
+StructuredBuffer<Spot> spots;
+#include "froxel_read.slang"
+bool hasFroxelAir() { return (sparams.edge_mode & 8u) != 0u; }
 #include "bounce_samples.slang"
 StructuredBuffer<BounceSample> bounce_columns;
 #if COLD_COLUMNS
@@ -150,32 +147,6 @@ float3 screenRimFast(Far rim, Hit h, uint2 pixel, StructuredBuffer<FastHit> imag
 #include "area_visibility.slang"
 StructuredBuffer<AreaVisibility> area_visibility;
 
-float unfilteredAreaShadow(Hit h, uint2 pixel, float3 from, float3 way, float end, float slope, uint packed_face)
-{
-    float3 a, b;
-    areaBasis(way, a, b);
-    // Interleaved gradient spin breaks up fixed-tap banding along straight penumbras
-    // while staying deterministic and static in screen space.
-    float spin = frac(52.9829189 * frac(dot(float2(pixel), float2(0.06711056, 0.00583715))));
-    float visibility = 0.0;
-    const uint taps = 12u;
-    for (uint i = 0u; i < taps; ++i)
-    {
-        float2 disc = on_disc(float2((float(i) + 0.5) / float(taps), frac(float(i) * 0.618034 + spin)));
-        float3 ray = way + slope * (disc.x * a + disc.y * b);
-        float length_scale = length(ray);
-        float3 dir = ray / length_scale;
-        float far = min(end * length_scale, FARTHEST);
-#if MESHES
-        float local = localSelfSkip(h, dir, packed_face == LOD_RECEIVER_FACE);
-        visibility += local > 0.0 ? lodShadowFrom(h, from, dir, far, local) : traceShadow(from, dir, far);
-#else
-        visibility += traceShadow(from, dir, far);
-#endif
-    }
-    return visibility / float(taps);
-}
-
 float areaShadow(Hit h, uint2 pixel, uint slot, float3 from, float3 way, float end, float slope, uint packed_face)
 {
     uint2 size = areaGridSize();
@@ -207,85 +178,98 @@ float areaShadow(Hit h, uint2 pixel, uint slot, float3 from, float3 way, float e
         }
     // Thin pieces and the ground just behind a silhouette may have no
     // accepted neighbour. A centre-only fallback would flash a hard shadow there.
-    if (weight < 1e-4) return unfilteredAreaShadow(h, pixel, from, way, end, slope, packed_face);
-
-    float visibility = lit / weight;
-    float3 view = normalize(-point);
-    float fx = screenForeshorten(h.normal, view, normalize(frame.right));
-    float fy = screenForeshorten(h.normal, view, normalize(frame.up));
-    float penumbra = (pen_weight > 0.0 ? pen_sum / pen_weight : 0.0) * min(fx, fy);
-    if (visibility <= 0.001 && near_blocker <= 1e-4) return 0.0;
-    if (visibility >= 0.999 && near_blocker <= 1e-4) return visibility;
-
-    // Where the physical penumbra is narrower than the quarter-res filter footprint
-    // (contact edges and modest suns), evaluate the exact cone at full resolution
-    // along the shadow border so penumbra stays sharp at contact and grows with distance.
-    float narrow = 1.0 - smoothstep(2.2, 3.6, penumbra);
-    if (narrow > 0.0)
+    bool miss_grid = weight < 1e-4;
+    float visibility = miss_grid ? 0.0 : (lit / weight);
+    float narrow = 0.0;
+    if (!miss_grid)
     {
-        float exact = unfilteredAreaShadow(h, pixel, from, way, end, slope, packed_face);
-        return lerp(visibility, exact, narrow);
+        if (visibility <= 0.001 && near_blocker <= 1e-4) return 0.0;
+        if (visibility >= 0.999 && near_blocker <= 1e-4) return visibility;
+
+        // Where the physical penumbra is narrower than the quarter-res filter footprint
+        // (contact edges and modest suns), evaluate the exact cone at full resolution
+        // along the shadow border so penumbra stays sharp at contact and grows with distance.
+        float3 view = normalize(-point);
+        float fx = screenForeshorten(h.normal, view, normalize(frame.right));
+        float fy = screenForeshorten(h.normal, view, normalize(frame.up));
+        float penumbra = (pen_weight > 0.0 ? pen_sum / pen_weight : 0.0) * min(fx, fy);
+        narrow = 1.0 - smoothstep(2.2, 3.6, penumbra);
     }
 
-    if (near_blocker <= 1e-4) return visibility;
+    bool do_exact = miss_grid || narrow > 0.0;
+    if (!do_exact && near_blocker <= 1e-4) return visibility;
     float contact = min(end, 0.15);
-#if MESHES
-    float local_c = localSelfSkip(h, way, packed_face == LOD_RECEIVER_FACE);
-    float t = local_c > 0.0 ? lodClosestBlocker(h, from, way, contact, local_c) : closestBlocker(from, way, contact);
-#else
-    float t = closestBlocker(from, way, contact);
-#endif
-    if (t == contact && near_blocker <= 1e-4) return visibility;
 
-    // Resolve the small contact penumbra for wide emitters at full resolution.
+    // Evaluate either the full-res exact cone (thin/narrow penumbra) or the short-range
+    // contact penumbra in one shared 12-tap loop to keep driver inlining compact.
     float3 a, b;
     areaBasis(way, a, b);
-    float covered = 0.0;
+    // Interleaved gradient spin breaks up fixed-tap banding along straight penumbras
+    // while staying deterministic and static in screen space.
+    float spin = do_exact ? frac(52.9829189 * frac(dot(float2(pixel), float2(0.06711056, 0.00583715)))) : 0.0;
+    float acc = 0.0;
     const uint taps = 12u;
     for (uint i = 0u; i < taps; ++i)
     {
-        float2 disc = on_disc(float2((float(i) + 0.5) / float(taps), frac(float(i) * 0.618034)));
-        float3 dir = normalize(way + slope * (disc.x * a + disc.y * b));
+        float2 disc = on_disc(float2((float(i) + 0.5) / float(taps), frac(float(i) * 0.618034 + spin)));
+        float3 ray = way + slope * (disc.x * a + disc.y * b);
+        float length_scale = length(ray);
+        float3 dir = do_exact ? (ray / length_scale) : normalize(ray);
+        float far = do_exact ? min(end * length_scale, FARTHEST) : contact;
 #if MESHES
         float local_t = localSelfSkip(h, dir, packed_face == LOD_RECEIVER_FACE);
-        float blocker = local_t > 0.0 ? lodClosestBlocker(h, from, dir, contact, local_t) : closestBlocker(from, dir, contact);
+        float blocker = lodBlocker(h, from, dir, far, local_t, !do_exact, do_exact && local_t <= 0.0);
 #else
-        float blocker = closestBlocker(from, dir, contact);
+        float blocker = do_exact
+            ? (traceShadow(from, dir, far) < 0.5 ? 0.0 : far)
+            : closestBlocker(from, dir, far);
 #endif
-        if (blocker < contact) covered += 1.0 - smoothstep(0.05, 0.15, blocker);
+        if (do_exact)
+            acc += blocker >= far ? 1.0 : 0.0;
+        else if (blocker < contact)
+            acc += 1.0 - smoothstep(0.05, 0.15, blocker);
     }
-    return min(visibility, 1.0 - covered / float(taps));
+    if (do_exact)
+    {
+        float exact = acc / float(taps);
+        return miss_grid ? exact : lerp(visibility, exact, narrow);
+    }
+    return min(visibility, 1.0 - acc / float(taps));
 }
 #endif
 
 float lampShadow(float3 from, float3 to, float3 way, float distance, Lamp lamp)
 {
-    if (lamp.thick <= 0.0 || any(lamp.across != 0.0))
-        return traceShadow(from, way, max(distance - lamp.radius, 1e-3));
-
+    bool soft = lamp.thick > 0.0 && !any(lamp.across != 0.0);
     // Fixed samples on a carried ball give a stable penumbra as it swings.
     // Test only up to the near surface, where the light begins.
-    float visibility = traceShadow(from, way, max(distance - lamp.radius, 1e-3));
-    for (uint i = 0u; i < 12u; ++i)
+    uint taps = soft ? 13u : 1u;
+    float visibility = 0.0;
+    for (uint i = 0u; i < taps; ++i)
     {
-        uint axis = i / 4u;
-        // Vertices of an icosahedron inscribed in the emitter.
-        float3 offset = float3(0.0);
-        offset[(axis + 1u) % 3u] = ((i & 1u) == 0u ? -0.4732 : 0.4732) * lamp.thick;
-        offset[(axis + 2u) % 3u] = ((i & 2u) == 0u ? -0.7656 : 0.7656) * lamp.thick;
-        float3 sample = to + offset;
-        float3 ray = dot(sample, sample) > 1e-8 ? normalize(sample) : way;
-        float along = dot(to, ray);
-        float3 across = cross(to, ray);
-        float across2 = dot(across, across);
-        float end = along - sqrt(max(lamp.radius * lamp.radius - across2, 0.0));
+        float3 ray = way;
+        float end = distance - lamp.radius;
+        if (i > 0u)
+        {
+            uint k = i - 1u;
+            uint axis = k / 4u;
+            // Vertices of an icosahedron inscribed in the emitter.
+            float3 offset = float3(0.0);
+            offset[(axis + 1u) % 3u] = ((k & 1u) == 0u ? -0.4732 : 0.4732) * lamp.thick;
+            offset[(axis + 2u) % 3u] = ((k & 2u) == 0u ? -0.7656 : 0.7656) * lamp.thick;
+            float3 sample = to + offset;
+            ray = dot(sample, sample) > 1e-8 ? normalize(sample) : way;
+            float along = dot(to, ray);
+            float3 across = cross(to, ray);
+            float across2 = dot(across, across);
+            end = along - sqrt(max(lamp.radius * lamp.radius - across2, 0.0));
+        }
         visibility += traceShadow(from, ray, max(end, 1e-3));
     }
-    return visibility / 13.0;
+    return soft ? (visibility / 13.0) : visibility;
 }
 StructuredBuffer<Brief> briefs;
 StructuredBuffer<Cluster> clusters;
-StructuredBuffer<Spot> spots;
 #if EDGE_PASS
 StructuredBuffer<uint> edge_counter;
 StructuredBuffer<uint> edge_pixels;
@@ -299,10 +283,8 @@ StructuredBuffer<uint> dust_high;
 #endif
 RWTexture2D<float4> mean_image;
 RWStructuredBuffer<float3> linear_out;
-#if STYLE_SHARE
 RWStructuredBuffer<float> out_share;
 RWStructuredBuffer<float4> out_air;
-#endif
 
 void writePrimaryPixel(uint2 pixel, uint at, uint meta, float3 c)
 {
@@ -322,7 +304,7 @@ void writePrimaryPixel(uint2 pixel, uint at, uint meta, float3 c)
         c[i] += light_of(dust_low[3 * at + i], dust_high[3 * at + i]);
 #endif
     mean_image[pixel] = float4(c, 1.0);
-    if (sparams.edge_mode != 0u) linear_out[at] = c;
+    if ((sparams.edge_mode & 1u) != 0u) linear_out[at] = c;
 }
 #endif
 
@@ -331,72 +313,107 @@ void writePrimaryPixel(uint2 pixel, uint at, uint meta, float3 c)
 float sunBlocker(RaytracingAccelerationStructure accel, float3 origin, float3 way, uint row, uint at, float reach)
 {
     RayDesc desc = {origin, 0.0, way, FARTHEST};
+    uint hit_inst = 0u;
+    uint hit_prim = 0u;
+    bool hit_front = false;
+    float distance = FARTHEST;
+    bool has_hit = false;
 #if CUTS
+    bool cheap = cheapLeafShadows();
+    uint flags = (cheap && length(origin - frame.eye) > CUT_SHADOW_CAM_DIST)
+        ? RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_NONE;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
-    q.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, desc);
+    q.TraceRayInline(accel, flags, SHADOW_MASK, desc);
+    uint steps = 0u;
     while (q.Proceed())
     {
         if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
-        if (cutThereRay(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateGeometryIndex(),
-                        q.CandidateTriangleBarycentrics(), origin, way, q.CandidateTriangleRayT(), frame.pixel))
+        float rt = q.CandidateTriangleRayT();
+        if ((cheap && (rt > CUT_SHADOW_RAY_DIST || steps >= CUT_SHADOW_MAX_STEPS)) ||
+            cutThereRay(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateGeometryIndex(),
+                        q.CandidateTriangleBarycentrics(), origin, way, rt, frame.pixel))
             q.CommitNonOpaqueTriangleHit();
+        steps++;
+    }
+    has_hit = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    if (has_hit)
+    {
+        distance = q.CommittedRayT();
+        hit_inst = q.CommittedInstanceID();
+        hit_prim = q.CommittedPrimitiveIndex();
+        hit_front = q.CommittedTriangleFrontFace();
     }
 #else
     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
     q.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, desc);
     q.Proceed();
+    has_hit = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    if (has_hit)
+    {
+        distance = q.CommittedRayT();
+        hit_inst = q.CommittedInstanceID();
+        hit_prim = q.CommittedPrimitiveIndex();
+        hit_front = q.CommittedTriangleFrontFace();
+    }
 #endif
-    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return 1.0;
-    float distance = q.CommittedRayT();
-    if (q.CommittedInstanceID() != pieceRow(row) || distance >= reach) return 0.0;
+    if (!has_hit) return 1.0;
+    if (hit_inst != pieceRow(row) || distance >= reach) return 0.0;
 #if SKINS
     // A front-face hit on another part is a caster. A back-face hit can be
     // the ray exiting the receiving shell through its lining.
-    if (q.CommittedTriangleFrontFace() &&
-        meshPartOf(row, q.CommittedPrimitiveIndex()) != meshPartOf(row, skins[at].x))
+    if (hit_front &&
+        meshPartOf(row, hit_prim) != meshPartOf(row, skins[at].x))
         return 0.0;
 #endif
     return -distance;
 }
 
-float meshSunShadow(Hit h, float3 way, float size, uint at, uint packed_face)
+// Prepares a mesh key-light shadow query so the caller can share one lodShadowFrom site.
+// Returns 0 if already occluded, 1 if already clear, or 2 to trace (ray_way, local_skip, scale).
+uint meshSunPrepare(Hit h, float3 from, float3 way, float size, uint at, uint packed_face,
+                    out float3 ray_way, out float local_skip, out float scale)
 {
-    if (packed_face == LOD_RECEIVER_FACE)
+    ray_way = way;
+    local_skip = 0.0;
+    scale = 1.0;
+    bool is_lod = packed_face == LOD_RECEIVER_FACE;
+    if (is_lod || packed_face == 0u)
     {
         // A simplified triangle can sit inside the original BLAS by up to the
         // LOD pixel error divided by grazing slope. Skip only back-face hits on
         // this instance within that error so real casters keep full shadows.
-        return lodShadow(h, way, FARTHEST, localSelfSkip(h, way, true));
+        float local_far = localSelfSkip(h, way, is_lod);
+        if (is_lod || local_far > 0.0)
+        {
+            local_skip = local_far;
+            return 2u;
+        }
+        return 2u;
     }
-    float local_far = localSelfSkip(h, way, false);
-    if (local_far > 0.0 && packed_face == 0u)
-        return lodShadow(h, way, FARTHEST, local_far);
-    float3 from = off_surface(h, 0.0, way);
-    if (packed_face == 0u) return traceShadow(from, way, FARTHEST);
-
     float3 face = unpack_normal(packed_face);
     float above = dot(face, way);
     float radius = radians(0.5 * size);
     float disagreement = dot(h.normal, way) - above;
-    if (above >= 3.0 * radius || disagreement <= radius)
-        return traceShadow(from, way, FARTHEST);
+    if (above < 3.0 * radius && disagreement > radius)
+    {
+        // Narrow lights get a shorter reach. Even very wide lights leave distant
+        // parts of a concave mesh free to cast shadows on each other.
+        float reach = min(4.0 * radius, 0.28);
+        float fly = sparams.has_flying != 0u ? sunBlocker(flying, from, way, h.row, at, reach) : 1.0;
+        if (fly == 0.0) return 0u;
+        float land = sparams.has_landed != 0u ? sunBlocker(landed, from, way, h.row, at, reach) : 1.0;
+        if (land == 0.0 || (sparams.planes != 0u && anyPlaneHit(from, way, FARTHEST))) return 0u;
+        float distance = -min(fly, land);
+        if (distance < 0.0) return 1u;
 
-    // Narrow lights get a shorter reach. Even very wide lights leave distant
-    // parts of a concave mesh free to cast shadows on each other.
-    float reach = min(4.0 * radius, 0.28);
-    float fly = sparams.has_flying != 0u ? sunBlocker(flying, from, way, h.row, at, reach) : 1.0;
-    if (fly == 0.0) return 0.0;
-    float land = sparams.has_landed != 0u ? sunBlocker(landed, from, way, h.row, at, reach) : 1.0;
-    if (land == 0.0 || (sparams.planes != 0u && anyPlaneHit(from, way, FARTHEST))) return 0.0;
-    float distance = -min(fly, land);
-    if (distance < 0.0) return 1.0;
-
-    // Keep the center ray for cast shadows. For a self-hit at the terminator, aim above
-    // the face by at most the apparent light width, and fade in the recovered light.
-    float bend = 1.0 - smoothstep(radius, 3.0 * radius, above);
-    float3 raised = normalize(way + (2.0 * radius * bend) * face);
-    float local = 1.0 - smoothstep(0.7 * reach, reach, distance);
-    return traceShadow(from, raised, FARTHEST) * local * lerp(1.0, 0.9, bend);
+        // Keep the center ray for cast shadows. For a self-hit at the terminator, aim above
+        // the face by at most the apparent light width, and fade in the recovered light.
+        float bend = 1.0 - smoothstep(radius, 3.0 * radius, above);
+        ray_way = normalize(way + (2.0 * radius * bend) * face);
+        float local = 1.0 - smoothstep(0.7 * reach, reach, distance);
+        scale = local * lerp(1.0, 0.9, bend);
+    }
+    return 2u;
 }
 #endif
 
@@ -724,7 +741,6 @@ float4 applyFog(LookStage st, Ray ray, float hit_dist, uint object, uint2 pixel,
             const uint shaft_taps = 2u;
             float us[2] = { 0.30, 0.70 };
 #endif
-            [unroll]
             for (uint st_i = 0; st_i < shaft_taps; st_i++)
             {
                 Shaft sh = shaft_of(st, ray.from, ray.way, limit, us[st_i], 0.5, float2(0.0, 0.0));
@@ -849,34 +865,21 @@ void main(uint3 id : SV_DispatchThreadID)
     running = true;
     LookStage st = stage[0];
     float hit_dist = hits[at].distance;
+    bool is_sky = hit_dist < 0.0;
+    float3 sum;
+    float arrives = 0.0;
+    float fog_dist = -1.0;
+    uint fog_object = 0u;
 
-    if (hit_dist < 0.0)
+    if (is_sky)
     {
-        float3 c = sky_light(st.sky, ray.way) + moon_glow(st.moon, ray.way) + moon_disc(st.moon, ray.way);
-        float4 air_sky = float4(0.0, 0.0, 0.0, 1.0);
-#if FROXEL_AIR
-        if (sparams.foggy != 0u && froxel_params.global_fog == 0u)
-            applyFog(st, ray, -1.0, 0u, pixel, c);
-        // On sky pixels, painted styles paint discrete clouds, valley steam, and plumes from applyFroxelAir
-        // while keeping their own painted sky gradient (not washed out by legacy global horizon haze).
-        air_sky = applyFroxelAir(st, ray, -1.0, pixel, c);
-#else
-        if (sparams.foggy != 0u)
-            applyFog(st, ray, -1.0, 0u, pixel, c);
-#endif
-#if EDGE_PASS
-        out_light[at] = all(isfinite(c)) ? c : float3(0.0);
-#else
-        writePrimaryPixel(pixel, at, meta, c);
-#if STYLE_SHARE
-        out_share[at] = 0.0;
-        out_air[at] = air_sky;
-#endif
-#endif
-        return;
+        sum = sky_light(st.sky, ray.way) + moon_glow(st.moon, ray.way) + moon_disc(st.moon, ray.way);
     }
-
+    else
+    {
     Hit h = fastUnpackHitBasic(hits[at]);
+    fog_dist = h.distance;
+    fog_object = h.object;
     Shown s = fastUnpackShown(shown[at]);
 #if LIGHT_VIEW
     // Keep the receiver's relief and the film's light transport; display it on matte grey.
@@ -888,7 +891,7 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 view = -ray.way;
     bool clear_screen = (s.is_lamp & CLEAR_SCREEN) != 0u;
     float dim_scale = clear_screen ? 1.0 : (1.0 - float(s.is_lamp >> DIM_AT) / 255.0);
-    float3 sum = k.glow;
+    sum = k.glow;
     bool need_rim_light = st.rim.screen_width > 0.0 && st.rim.strength > 0.0 && st.rim.screen_light > 0.0
         && (st.rim.screen_marked < 0.5 || (s.is_lamp & RIM_MARKED) != 0u);
     if (st.rim.screen_width > 0.0 && st.rim.strength > 0.0 && st.rim.screen_light <= 0.0)
@@ -899,7 +902,6 @@ void main(uint3 id : SV_DispatchThreadID)
         sum += screenRimFast(st.rim, h, pixel, hits, s.is_lamp);
 #endif
     }
-    float arrives = 0.0;
     float rim_arrives = 0.0;
 
     bool has_albedo = any(k.colour > 1e-5) || any(k.mirror > 1e-5);
@@ -915,8 +917,84 @@ void main(uint3 id : SV_DispatchThreadID)
     for (uint i = 0; i < 2; i++)
         sum += edgeLight(far_lights[i], h, k, view, frame.pixel * h.distance);
 
+#if USE_LIGHT_GRID
+    LightGridSample lg_direct = sampleLightGridSurface(h.place, k.normal, view);
+#endif
+    bool want_lamps = frame.lamps > 0u && (has_albedo || need_rim_light || FILM_LIGHT ||
+        any(mirrored(k.mirror, saturate(dot(k.normal, view)), k.roughness) > 1e-5));
+    float3 lamp_from = off_surface(h, 0.0, h.normal);
+
+#if SOFT_SHADOWS
+    // Evaluate both soft-shadow emitter slots (key and/or small area lamps) at one shared
+    // areaShadow call site so the driver only inlines the 12-tap cone loop once.
+    float area_lit[2] = { 0.0, 0.0 };
+    for (uint slot = 0u; slot < 2u; slot++)
+    {
+        uint who = slot == 0u ? sparams.soft_shadows.x : sparams.soft_shadows.y;
+        if (who == NONE) continue;
+        float3 af = float3(0.0);
+        float3 aw = float3(0.0);
+        float aend = 0.0;
+        float aslope = 0.0;
+        bool active = false;
+        if (who == AREA_KEY)
+        {
+            Far l = far_lights[0];
+            if (l.strength > 0.0)
+            {
+                aw = way_of(l);
+                bool facing = dot(h.normal, aw) > 0.0 && pool_of(l, h.place) > 0.0;
+                if (facing && (has_albedo || l.draw > 0.0 || FILM_LIGHT))
+                {
+                    af = off_surface(h, 0.0, aw);
+                    aend = FARTHEST;
+                    aslope = tan(radians(0.5 * l.size));
+                    active = true;
+                }
+            }
+        }
+        else if (want_lamps && frame.lamps <= 8u && who < frame.lamps)
+        {
+            float live_scale = 1.0;
+#if USE_LIGHT_GRID
+            if (lgIsLampBaked(who)) live_scale = 1.0 - lg_direct.coverage;
+#endif
+            Lamp l = lamps[who];
+            if (live_scale > 1e-4 && any(l.power > 1e-5))
+            {
+                float3 to = l.place - lamp_from;
+                float d2 = dot(to, to);
+                float d = sqrt(max(d2, 1e-6));
+                aw = to / d;
+                float nl = dot(h.normal, aw);
+                if (nl > 0.0)
+                {
+                    float3 col = (l.power * live_scale) / (PI * max(d2, l.radius * l.radius + 1e-4));
+                    bool emit_ok = true;
+                    if (any(l.across != 0.0))
+                    {
+                        float3 pn = normalize(cross(l.across, l.along));
+                        float emit = l.thick < 0.0 ? max(dot(pn, -aw), 0.0) : abs(dot(pn, aw));
+                        if (emit <= 0.0) emit_ok = false;
+                        else col *= emit;
+                    }
+                    bool rim_nl = need_rim_light && nl > -0.85;
+                    if (emit_ok && brightness(col) * (rim_nl ? 1.0 : max(nl, 0.0)) >= 1e-4)
+                    {
+                        af = lamp_from;
+                        aend = d;
+                        aslope = l.radius / d;
+                        active = true;
+                    }
+                }
+            }
+        }
+        if (active)
+            area_lit[slot] = areaShadow(h, pixel, slot, af, aw, aend, aslope, packed_face);
+    }
+#endif
+
     // Key and rim use a center shadow ray. The key can also probe a mesh terminator.
-    [unroll]
     for (uint i = 0; i < 2; i++)
     {
         Far l = far_lights[i];
@@ -931,29 +1009,44 @@ void main(uint3 id : SV_DispatchThreadID)
 #if SOFT_SHADOWS
         uint slot = i == 0u ? areaSlot(AREA_KEY) : NONE;
 #endif
+        uint trace_status = 0u;
+        float3 trace_origin = float3(0.0);
+        float3 ray_way = way;
+        float local_skip = 0.0;
+        float shadow_scale = 1.0;
         if (facing)
         {
 #if SOFT_SHADOWS
             if (slot != NONE)
-                lit = areaShadow(h, pixel, slot, off_surface(h, 0.0, way), way, FARTHEST, tan(radians(0.5 * l.size)), packed_face);
+                lit = area_lit[slot];
             else
 #endif
             {
+                trace_origin = off_surface(h, 0.0, way);
 #if MESHES
-                if (i == 0) lit = meshSunShadow(h, way, l.size, at, packed_face);
+                if (i == 0u)
+                    trace_status = meshSunPrepare(h, trace_origin, way, l.size, at, packed_face, ray_way, local_skip, shadow_scale);
                 else
 #endif
-                lit = traceShadow(off_surface(h, 0.0, way), way, FARTHEST);
+                    trace_status = 2u;
             }
         }
         else if (rim_facing)
         {
-            lit = traceShadow(off_surface(h, 0.0, h.normal), way, FARTHEST);
+            trace_origin = off_surface(h, 0.0, h.normal);
+            trace_status = 2u;
         }
-#if FROXEL_AIR
-        if (i == 0u && lit > 0.0)
-            lit *= airCloudShadow(h.place, way);
+        if (trace_status == 1u) lit = 1.0;
+        else if (trace_status == 2u)
+        {
+#if MESHES
+            lit = lodShadowFrom(h, trace_origin, ray_way, FARTHEST, local_skip, local_skip <= 0.0) * shadow_scale;
+#else
+            lit = traceShadow(trace_origin, ray_way, FARTHEST) * shadow_scale;
 #endif
+        }
+        if (hasFroxelAir() && i == 0u && lit > 0.0)
+            lit *= airCloudShadow(h.place, way);
         float3 source = far_light(l, h.place);
         float3 col = source;
         float far_b = brightness(col);
@@ -1027,136 +1120,92 @@ void main(uint3 id : SV_DispatchThreadID)
 
     // Active small lamps and glowing panes.
     // At some angles a black surface still reflects a lamp with zero base mirror.
-#if USE_LIGHT_GRID
-    LightGridSample lg_direct = sampleLightGridSurface(h.place, k.normal, view);
-#endif
-    if (frame.lamps > 0u && (has_albedo || need_rim_light || FILM_LIGHT ||
-        any(mirrored(k.mirror, saturate(dot(k.normal, view)), k.roughness) > 1e-5)))
+    if (want_lamps)
     {
         uint max_direct = min(frame.lamps, 32u);
         uint best_idx = NONE;
         float best_score = 0.0;
-        float3 from = off_surface(h, 0.0, h.normal);
+        float3 from = lamp_from;
+        bool direct_mode = frame.lamps <= 32u || frame.clusters == 0u;
+        bool small_set = frame.lamps <= 8u;
+        uint c_count = min(frame.clusters, 64u);
+        uint top_c[4] = { NONE, NONE, NONE, NONE };
+        uint shadow_lamps[8];
+        uint shadow_slot_map[8] = { NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE };
+        uint shadow_count = 0u;
 
-        // Test each lamp directly in a small array; use spatial clusters when many lamps/screen cells exist.
-        if (frame.lamps <= 8u)
+        // Collect all lamps needing lampShadow (<= 8 small lamps, 1 best direct lamp, or <= 4 cluster reps)
+        // so one shared lampShadow loop serves every lamp mode.
+        if (direct_mode)
         {
-            for (uint i = 0; i < max_direct; i++)
+            if (small_set)
             {
-                float live_scale = 1.0;
+                for (uint i = 0u; i < max_direct; i++)
+                {
+                    float live_scale = 1.0;
 #if USE_LIGHT_GRID
-                if (lgIsLampBaked(i))
-                {
-                    live_scale = 1.0 - lg_direct.coverage;
-                    if (live_scale <= 1e-4) continue;
-                }
+                    if (lgIsLampBaked(i))
+                    {
+                        live_scale = 1.0 - lg_direct.coverage;
+                        if (live_scale <= 1e-4) continue;
+                    }
 #endif
-                Lamp l = lamps[i];
-                if (!any(l.power > 1e-5)) continue;
-                float3 to = l.place - from;
-                float d2 = dot(to, to);
-                float d = sqrt(max(d2, 1e-6));
-                float3 way = to / d;
-                float nl = dot(h.normal, way);
-                bool rim_nl = need_rim_light && nl > -0.85;
-                if (nl <= 0.0 && !rim_nl && !FILM_LIGHT) continue;
-                float3 col = (l.power * live_scale) / (PI * max(d2, l.radius * l.radius + 1e-4));
-                if (any(l.across != 0.0))
-                {
-                    float3 pn = normalize(cross(l.across, l.along));
-                    float emit = l.thick < 0.0 ? max(dot(pn, -way), 0.0) : abs(dot(pn, way));
-                    if (emit <= 0.0) continue;
-                    col *= emit;
-                }
-                float lamp_b = brightness(col);
-                if (lamp_b * (rim_nl ? 1.0 : max(nl, 0.0)) < 1e-4) continue;
+                    Lamp l = lamps[i];
+                    if (!any(l.power > 1e-5)) continue;
+                    float3 to = l.place - from;
+                    float d2 = dot(to, to);
+                    float d = sqrt(max(d2, 1e-6));
+                    float3 way = to / d;
+                    float nl = dot(h.normal, way);
+                    bool rim_nl = need_rim_light && nl > -0.85;
+                    if (nl <= 0.0 && !rim_nl) continue;
+                    float3 col = (l.power * live_scale) / (PI * max(d2, l.radius * l.radius + 1e-4));
+                    if (any(l.across != 0.0))
+                    {
+                        float3 pn = normalize(cross(l.across, l.along));
+                        float emit = l.thick < 0.0 ? max(dot(pn, -way), 0.0) : abs(dot(pn, way));
+                        if (emit <= 0.0) continue;
+                        col *= emit;
+                    }
+                    if (brightness(col) * (rim_nl ? 1.0 : max(nl, 0.0)) < 1e-4) continue;
 #if SOFT_SHADOWS
-                uint slot = areaSlot(i);
+                    if (areaSlot(i) != NONE && nl > 0.0) continue;
 #endif
-                float lit = 0.0;
-                if (nl > 0.0 || rim_nl)
-                {
-#if SOFT_SHADOWS
-                    if (slot != NONE && nl > 0.0)
-                        lit = areaShadow(h, pixel, slot, from, way, d, l.radius / d, packed_face);
-                    else
-#endif
-                        lit = lampShadow(from, to, way, d, l);
-                }
-                arrives += lit * saturate(dot(k.normal, way)) * lamp_b;
-                rim_arrives += lit * lamp_b * lerp(0.55, 1.0, saturate(nl));
-                if (has_albedo || FILM_LIGHT)
-                {
-                    float3 all = leavesLight(h, s, k, view, lit, way, l.index, col);
-#if SOFT_SHADOWS && !FILM_LIGHT
-                    if (slot != NONE && nl > 0.0) all *= lit;
-#endif
-                    sum += max(all, 0.0);
+                    shadow_slot_map[i] = shadow_count;
+                    shadow_lamps[shadow_count++] = i;
                 }
             }
-        }
-        else if (frame.lamps <= 32u || frame.clusters == 0u)
-        {
-            for (uint i = 0; i < max_direct; i++)
+            else
             {
-                Lamp l = lamps[i];
-                if (!any(l.power > 1e-5)) continue;
-                float3 to = l.place - from;
-                float d2 = dot(to, to);
-                float d = sqrt(max(d2, 1e-6));
-                float3 way = to / d;
-                float nl = dot(h.normal, way);
-                if (nl <= 0.0 && !(need_rim_light && nl > -0.85)) continue;
-                float emit = 1.0;
-                if (any(l.across != 0.0))
+                for (uint i = 0u; i < max_direct; i++)
                 {
-                    float3 pn = normalize(cross(l.across, l.along));
-                    emit = l.thick < 0.0 ? max(dot(pn, -way), 0.0) : abs(dot(pn, way));
-                    if (emit <= 0.0) continue;
+                    Lamp l = lamps[i];
+                    if (!any(l.power > 1e-5)) continue;
+                    float3 to = l.place - from;
+                    float d2 = dot(to, to);
+                    float d = sqrt(max(d2, 1e-6));
+                    float3 way = to / d;
+                    float nl = dot(h.normal, way);
+                    if (nl <= 0.0 && !(need_rim_light && nl > -0.85)) continue;
+                    float emit = 1.0;
+                    if (any(l.across != 0.0))
+                    {
+                        float3 pn = normalize(cross(l.across, l.along));
+                        emit = l.thick < 0.0 ? max(dot(pn, -way), 0.0) : abs(dot(pn, way));
+                        if (emit <= 0.0) continue;
+                    }
+                    float sc = brightness(l.power) * emit * max(nl, 0.1) / max(d2, l.radius * l.radius + 1e-4);
+                    if (sc > best_score) { best_score = sc; best_idx = i; }
                 }
-                float sc = brightness(l.power) * emit * max(nl, 0.1) / max(d2, l.radius * l.radius + 1e-4);
-                if (sc > best_score) { best_score = sc; best_idx = i; }
-            }
-            for (uint i = 0; i < max_direct; i++)
-            {
-                float live_scale = 1.0;
-#if USE_LIGHT_GRID
-                if (lgIsLampBaked(i))
+                if (best_idx != NONE)
                 {
-                    live_scale = 1.0 - lg_direct.coverage;
-                    if (live_scale <= 1e-4) continue;
+                    shadow_lamps[0] = best_idx;
+                    shadow_count = 1u;
                 }
-#endif
-                Lamp l = lamps[i];
-                if (!any(l.power > 1e-5)) continue;
-                float3 to = l.place - from;
-                float d2 = dot(to, to);
-                float d = sqrt(max(d2, 1e-6));
-                float3 way = to / d;
-                float nl = dot(h.normal, way);
-                if (nl <= 0.0 && !(need_rim_light && nl > -0.85)) continue;
-                float3 col = (l.power * live_scale) / (PI * max(d2, l.radius * l.radius + 1e-4));
-                if (any(l.across != 0.0))
-                {
-                    float3 pn = normalize(cross(l.across, l.along));
-                    float emit = l.thick < 0.0 ? max(dot(pn, -way), 0.0) : abs(dot(pn, way));
-                    if (emit <= 0.0) continue;
-                    col *= emit;
-                }
-                float lit = (i == best_idx) ? lampShadow(from, to, way, d, l) : 1.0;
-                float lamp_b = brightness(col);
-                arrives += lit * saturate(dot(k.normal, way)) * lamp_b;
-                rim_arrives += lit * lamp_b * lerp(0.55, 1.0, saturate(nl));
-                if (has_albedo || FILM_LIGHT)
-                    sum += max(leavesLight(h, s, k, view, lit, way, l.index, col), 0.0);
             }
         }
         else
         {
-            // Cluster-driven shading for dense arrays & multi-cell screens (96+ cells):
-            // cover 100% of clusters with strided cell samples and shadow-test the top 4 clusters.
-            uint c_count = min(frame.clusters, 64u);
-            uint top_c[4] = { NONE, NONE, NONE, NONE };
             float top_sc[4] = { 0.0, 0.0, 0.0, 0.0 };
             for (uint c = 0u; c < c_count; c++)
             {
@@ -1182,7 +1231,6 @@ void main(uint3 id : SV_DispatchThreadID)
                     top_c[ins] = c;
                 }
             }
-            float top_lit[4] = { 1.0, 1.0, 1.0, 1.0 };
             for (uint s_i = 0u; s_i < 4u; s_i++)
             {
                 if (top_c[s_i] == NONE) break;
@@ -1191,10 +1239,89 @@ void main(uint3 id : SV_DispatchThreadID)
                 Lamp rl = lamps[rep];
                 float3 to = rl.place - from;
                 float d = sqrt(max(dot(to, to), 1e-6));
-                float3 way = to / d;
-                if (dot(h.normal, way) > -0.1)
-                    top_lit[s_i] = lampShadow(from, to, way, d, rl);
+                if (dot(h.normal, to / d) > -0.1)
+                {
+                    shadow_slot_map[s_i] = shadow_count;
+                    shadow_lamps[shadow_count++] = rep;
+                }
             }
+        }
+
+        float shadow_lit[8] = { 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 };
+        for (uint si = 0u; si < shadow_count; si++)
+        {
+            Lamp sl = lamps[shadow_lamps[si]];
+            float3 sto = sl.place - from;
+            float sd = sqrt(max(dot(sto, sto), 1e-6));
+            shadow_lit[si] = lampShadow(from, sto, sto / sd, sd, sl);
+        }
+
+        if (direct_mode)
+        {
+            for (uint i = 0u; i < max_direct; i++)
+            {
+                float live_scale = 1.0;
+#if USE_LIGHT_GRID
+                if (lgIsLampBaked(i))
+                {
+                    live_scale = 1.0 - lg_direct.coverage;
+                    if (live_scale <= 1e-4) continue;
+                }
+#endif
+                Lamp l = lamps[i];
+                if (!any(l.power > 1e-5)) continue;
+                float3 to = l.place - from;
+                float d2 = dot(to, to);
+                float d = sqrt(max(d2, 1e-6));
+                float3 way = to / d;
+                float nl = dot(h.normal, way);
+                bool rim_nl = need_rim_light && nl > -0.85;
+                if (nl <= 0.0 && !rim_nl && (!small_set || !FILM_LIGHT)) continue;
+                float3 col = (l.power * live_scale) / (PI * max(d2, l.radius * l.radius + 1e-4));
+                if (any(l.across != 0.0))
+                {
+                    float3 pn = normalize(cross(l.across, l.along));
+                    float emit = l.thick < 0.0 ? max(dot(pn, -way), 0.0) : abs(dot(pn, way));
+                    if (emit <= 0.0) continue;
+                    col *= emit;
+                }
+                float lamp_b = brightness(col);
+                if (small_set && lamp_b * (rim_nl ? 1.0 : max(nl, 0.0)) < 1e-4) continue;
+#if SOFT_SHADOWS
+                uint slot = small_set ? areaSlot(i) : NONE;
+#endif
+                float lit = small_set ? 0.0 : 1.0;
+                if (small_set)
+                {
+                    if (nl > 0.0 || rim_nl)
+                    {
+#if SOFT_SHADOWS
+                        if (slot != NONE && nl > 0.0) lit = area_lit[slot];
+                        else
+#endif
+                            lit = shadow_lit[shadow_slot_map[i]];
+                    }
+                }
+                else if (i == best_idx)
+                {
+                    lit = shadow_lit[0];
+                }
+                arrives += lit * saturate(dot(k.normal, way)) * lamp_b;
+                rim_arrives += lit * lamp_b * lerp(0.55, 1.0, saturate(nl));
+                if (has_albedo || FILM_LIGHT)
+                {
+                    float3 all = leavesLight(h, s, k, view, lit, way, l.index, col);
+#if SOFT_SHADOWS && !FILM_LIGHT
+                    if (slot != NONE && nl > 0.0) all *= lit;
+#endif
+                    sum += max(all, 0.0);
+                }
+            }
+        }
+        else
+        {
+            // Cluster-driven shading for dense arrays & multi-cell screens (96+ cells):
+            // cover 100% of clusters with strided cell samples and shadow-test the top 4 clusters.
             for (uint c = 0u; c < c_count; c++)
             {
                 Cluster cl = clusters[c];
@@ -1205,7 +1332,12 @@ void main(uint3 id : SV_DispatchThreadID)
                 float lit_c = 1.0;
                 for (uint s_i = 0u; s_i < 4u; s_i++)
                 {
-                    if (top_c[s_i] == c) { lit_c = top_lit[s_i]; break; }
+                    if (top_c[s_i] == c)
+                    {
+                        uint sm = shadow_slot_map[s_i];
+                        lit_c = sm != NONE ? shadow_lit[sm] : 1.0;
+                        break;
+                    }
                 }
                 uint step = max(1u, (cl.count + 3u) / 4u);
                 uint sampled = (cl.count + step - 1u) / step;
@@ -1430,11 +1562,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 behind_col = bcolour * blight + bglow * bdetail;
             }
             // Analytical fog behind the clear window (fast closed form, no duplicate 96-brief halo loop).
-            if (sparams.foggy != 0u
-#if FROXEL_AIR
-                && froxel_params.global_fog == 0u
-#endif
-            )
+            if (sparams.foggy != 0u && (!hasFroxelAir() || froxel_params.global_fog == 0u))
             {
                 float span = behind_dist >= 0.0 ? min(behind_dist, st.fog.far) : st.fog.far;
                 float depth = fog_even(st.fog, bstart.z, ray.way.z, span);
@@ -1442,40 +1570,39 @@ void main(uint3 id : SV_DispatchThreadID)
                 float3 air = fog_shows(st, bstart + 0.5 * span * ray.way, ray.way, body);
                 behind_col = lerp(air, behind_col, exp(-depth));
             }
-#if FROXEL_AIR
-            applyFroxelAirBehind(st, ray, h.distance, behind_dist, pixel, behind_col);
-#endif
+            if (hasFroxelAir())
+                applyFroxelAirBehind(st, ray, h.distance, behind_dist, pixel, behind_col);
             sum += behind_col * (transmit * (1.0 - fres));
         }
     }
 #endif
     sum *= dim_scale;
+    }
 
     float4 air_total = float4(0.0, 0.0, 0.0, 1.0);
-    bool dense_legacy_fog = st.fog.dense > 0.0 || st.fog.cold > 0.0;
-#if FROXEL_AIR
-    if (sparams.foggy != 0u && froxel_params.global_fog == 0u)
+    bool dense_legacy_fog = !is_sky && (st.fog.dense > 0.0 || st.fog.cold > 0.0);
+    bool froxel_on = hasFroxelAir();
+    if (sparams.foggy != 0u && (!froxel_on || froxel_params.global_fog == 0u))
     {
-        float4 a0 = applyFog(st, ray, h.distance, h.object, pixel, sum);
+        float4 a0 = applyFog(st, ray, fog_dist, fog_object, pixel, sum);
         if (dense_legacy_fog) air_total = a0;
     }
-    float4 a1 = applyFroxelAir(st, ray, h.distance, pixel, sum);
-    air_total = float4(air_total.rgb * a1.a + a1.rgb, air_total.a * a1.a);
-#else
-    if (sparams.foggy != 0u)
+    if (froxel_on)
     {
-        float4 a0 = applyFog(st, ray, h.distance, h.object, pixel, sum);
-        if (dense_legacy_fog) air_total = a0;
+        // On sky pixels, painted styles paint discrete clouds, valley steam, and plumes from applyFroxelAir
+        // while keeping their own painted sky gradient (not washed out by legacy global horizon haze).
+        float4 a1 = applyFroxelAir(st, ray, fog_dist, pixel, sum);
+        air_total = is_sky ? a1 : float4(air_total.rgb * a1.a + a1.rgb, air_total.a * a1.a);
     }
-#endif
 
 #if EDGE_PASS
     out_light[at] = all(isfinite(sum)) ? sum : float3(0.0);
 #else
     writePrimaryPixel(pixel, at, meta, sum);
-#if STYLE_SHARE
-    out_share[at] = frame.strongest > 0.0 ? saturate(arrives / frame.strongest) : 0.0;
-    out_air[at] = air_total;
-#endif
+    if ((sparams.edge_mode & 2u) != 0u)
+    {
+        out_share[at] = (!is_sky && frame.strongest > 0.0) ? saturate(arrives / frame.strongest) : 0.0;
+        out_air[at] = air_total;
+    }
 #endif
 }

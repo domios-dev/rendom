@@ -24,32 +24,56 @@ type Answer = Result<(Value, Vec<String>), Error>;
 pub const COMMANDS: &[Command] = &[Command {
     path: &["compare"],
     topic: "sheets",
-    summary: "Compare two revisions, variants, qualities, or PNGs (PNGs run on CPU).",
-    usage: "rendom compare A B [--at T] [--fit] [--quality NAME] [--samples N] [--gain F] [--out FILE] [--scene FILE] [--time FILE]",
+    summary: "Compare two revisions, variants, qualities, PNGs, or side-by-side sequences (scene, video, or PNG folder).",
+    usage: "rendom compare A B [--at T] [--range A..B] [--follow NAME] [--every N] [--fit] [--quality NAME] [--samples N] [--gain F] [--out PATH] [--scene FILE] [--time FILE]",
     args: &[
         Arg {
             name: "<a>",
             value: "",
             required: true,
-            unit: "rev (11, rev:11), variant, quality, 'scene', or .png",
+            unit: "rev (11, rev:11), variant, quality, 'scene', .png, .scene.json, video, or PNG folder",
             default: "none (required)",
-            about: "First target.",
+            about: "First target (OLD in --range mode).",
         },
         Arg {
             name: "<b>",
             value: "",
             required: true,
-            unit: "rev (12, rev:12), variant, quality, 'scene', or .png",
+            unit: "rev (12, rev:12), variant, quality, 'scene', .png, .scene.json, video, or PNG folder",
             default: "none (required)",
-            about: "Second target.",
+            about: "Second target (NEW in --range mode).",
         },
         Arg {
             name: "--at",
             value: "T",
             required: false,
             unit: "frame (20f), seconds (1.5), or strike",
-            default: "required unless both are .png",
-            about: "Moment to draw A and B (omit for two PNGs, which compare on CPU with no GPU).",
+            default: "required for single-frame render compare",
+            about: "Single moment to draw A and B (omit for two PNGs or --range).",
+        },
+        Arg {
+            name: "--range",
+            value: "A..B",
+            required: false,
+            unit: "half-open A..B or inclusive A..=B (e.g. 0f..122f)",
+            default: "none (single-frame mode; full range for video/folder pairs)",
+            about: "Sequence OLD | NEW mode: writes one browser MP4 and numbered readable sheets.",
+        },
+        Arg {
+            name: "--follow",
+            value: "NAME",
+            required: false,
+            unit: "object or group name in OLD or NEW scene",
+            default: "none (whole frame only)",
+            about: "Add a smoothed fixed-size crop following NAME below the whole frame.",
+        },
+        Arg {
+            name: "--every",
+            value: "N",
+            required: false,
+            unit: "positive integer stride",
+            default: "1",
+            about: "Put every Nth frame onto the numbered sheets in --range mode (MP4 keeps every frame).",
         },
         Arg {
             name: "--fit",
@@ -57,15 +81,15 @@ pub const COMMANDS: &[Command] = &[Command {
             required: false,
             unit: "switch",
             default: "off",
-            about: "Scale both to the smaller size when dimensions differ.",
+            about: "Scale both to the smaller size when dimensions differ (single-frame mode).",
         },
         Arg {
             name: "--quality",
             value: "NAME",
             required: false,
             unit: "quality preset name",
-            default: Quality::DEFAULT,
-            about: "Quality when drawing a revision or variant.",
+            default: "fast in --range mode, draft in --at mode",
+            about: "Quality when drawing a scene, revision, or variant.",
         },
         Arg {
             name: "--samples",
@@ -81,15 +105,15 @@ pub const COMMANDS: &[Command] = &[Command {
             required: false,
             unit: "factor (> 0)",
             default: "8",
-            about: "Difference heatmap multiplier.",
+            about: "Difference heatmap multiplier (single-frame mode).",
         },
         Arg {
             name: "--out",
-            value: "FILE",
+            value: "PATH",
             required: false,
-            unit: "path (.png)",
-            default: "out/compare_<A>_<B>.png",
-            about: "Output PNG path.",
+            unit: "path (.png for single frame; folder or .mp4 for --range)",
+            default: "out/compare_<A>_<B>.png (or folder in --range mode)",
+            about: "Output file or folder.",
         },
         SCENE,
         TIME,
@@ -111,9 +135,19 @@ pub const COMMANDS: &[Command] = &[Command {
             when: "A and B have different pixel sizes; pass --fit to bring both to the smaller size.",
         },
         ErrorDoc {
+            code: "compare.empty",
+            failure: Failure::Refused,
+            when: "A PNG folder given to --range has no PNG frames.",
+        },
+        ErrorDoc {
             code: "scene.missing",
             failure: Failure::NotFound,
             when: "The scene file does not exist.",
+        },
+        ErrorDoc {
+            code: "scene.unknown_name",
+            failure: Failure::NotFound,
+            when: "The --follow object or group name does not exist in OLD or NEW scene.",
         },
         ErrorDoc {
             code: "scene.no_revision",
@@ -131,7 +165,7 @@ pub const COMMANDS: &[Command] = &[Command {
             when: "A variant touches a field changed by a later revision; the answer shows both values.",
         },
     ],
-    next: "Inspect data.file; largest_difference names where the biggest change landed.",
+    next: "Inspect data.file (or data.video and data.sheets); most_different / largest_difference names where the biggest change landed.",
     needs_gpu: true,
     run: Action::Json(run_compare),
 }];
@@ -158,6 +192,21 @@ enum Source {
 
 fn compare(words: &Words) -> Answer {
     let [raw_a, raw_b] = words.exactly("two targets A and B")?;
+    let wants_ab = words.has("--range")
+        || words.has("--follow")
+        || words.has("--every")
+        || (!words.has("--at")
+            && (crate::commands::compare_ab::is_video_or_dir(raw_a)
+                || crate::commands::compare_ab::is_video_or_dir(raw_b)
+                || (crate::commands::compare_ab::is_sequence_source(raw_a)
+                    && crate::commands::compare_ab::is_sequence_source(raw_b))));
+    if wants_ab {
+        if words.has("--at") {
+            return Err(words.wrong("use either --at T (single frame) or --range A..B (sequence), not both"));
+        }
+        return crate::commands::compare_ab::run_ab_compare(words);
+    }
+
     let fit = words.has("--fit");
     let gain: f32 = words.number("--gain")?.unwrap_or(8.0);
     if !gain.is_finite() || gain <= 0.0 {

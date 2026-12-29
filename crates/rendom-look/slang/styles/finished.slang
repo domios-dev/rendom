@@ -328,15 +328,15 @@ public MacroInfo pictureMacro(int2 p, Part part)
     float2 qf = (float2(p) + 0.5) * 0.25 - 0.5;
     int2 base = int2(floor(qf));
     float2 f = saturate(qf - float2(base));
-    // Smooth cubic weights eliminate bilinear diamond/square creases during quarter-res upsampling.
-    float2 u = f * f * (3.0 - 2.0 * f);
 
-    float3 n_sum = n0 * 0.02;
-    float  s_sum = part.share * 0.02;
-    float3 l_sum = part.light * 0.02;
-    float  w_all = 0.02;
-    float3 a_sum = a0 * 0.02;
-    float  wa_all = 0.02;
+    // Tiny safety fallback prevents quarter-res cell corners from snapping back to raw full-res
+    // normals/shadows whenever one neighbor is rejected, while still falling back if all 4 miss.
+    float3 n_sum = n0 * 1e-4;
+    float  s_sum = part.share * 1e-4;
+    float3 l_sum = part.light * 1e-4;
+    float  w_all = 1e-4;
+    float3 a_sum = a0 * 1e-4;
+    float  wa_all = 1e-4;
 
     [unroll]
     for (int dy = 0; dy <= 1; ++dy)
@@ -347,12 +347,13 @@ public MacroInfo pictureMacro(int2 p, Part part)
             int2 qp = clamp(base + int2(dx, dy), int2(0), int2(picture.qtr_size) - 1);
             MacroSample ms = fast_macro[uint(qp.y) * picture.qtr_size.x + uint(qp.x)];
             if (ms.object != part.object || ms.depth < 0.0) continue;
-            if (abs(ms.depth - part.depth) > depth_tol) continue;
+            float dd = abs(ms.depth - part.depth) / depth_tol;
+            if (dd > 2.2) continue;
             float3 nq = normalize(ms.normal + 1e-6);
             float w_ang = smoothstep(0.42, 0.74, dot(n0, nq));
             if (w_ang <= 0.001) continue;
-            float wb = (dx == 0 ? 1.0 - u.x : u.x) * (dy == 0 ? 1.0 - u.y : u.y);
-            float w = wb * w_ang;
+            float wb = (dx == 0 ? 1.0 - f.x : f.x) * (dy == 0 ? 1.0 - f.y : f.y);
+            float w = wb * w_ang * exp(-2.5 * dd * dd);
             n_sum += w * nq;
             s_sum += w * ms.share;
             l_sum += w * ms.light;

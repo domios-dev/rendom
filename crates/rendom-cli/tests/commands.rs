@@ -3,6 +3,8 @@
 
 #[path = "commands/bake.rs"]
 mod bake;
+#[path = "commands/compare.rs"]
+mod compare;
 #[path = "commands/doctor.rs"]
 mod doctor;
 #[path = "commands/export.rs"]

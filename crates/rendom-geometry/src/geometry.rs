@@ -3,6 +3,7 @@
 use crate::bodies::Bodies;
 use crate::cache::GeometryCache;
 use crate::copies::{self, Copies};
+pub use crate::copies::CopyRowInfo;
 use crate::foliage::{FoliageActorParams, FoliageWindFrame, FoliageWindSource, FoliageWindState};
 use crate::meshes::{self, Meshes};
 use crate::world::{CAMERA, Field, LIGHT, MIRROR, SHADOW, Seen, World, refused};
@@ -253,6 +254,9 @@ pub struct Geometry {
     /// What an instance may point to: the unit box and every model.
     shapes: Vec<Accel>,
     steps: u32,
+    /// Whether this geometry was opened for `Way::Fast` (skipping ray-traced `trace`/`layers`/`mask`, and `shadow` unless points need it).
+    fast_only: bool,
+    fast_need_shadow: bool,
     /// When `true` (`Way::Fast` without water reflections), `unlit` TLAS is never traced so skip allocating it.
     skip_unlit: bool,
 }
@@ -274,11 +278,11 @@ struct Landed {
 pub(crate) struct FrameKernels {
     flying: Kernel,
     landed: Kernel,
-    trace: Kernel,
+    trace: Option<Kernel>,
     wire: Option<Kernel>,
-    shadow: Kernel,
-    pub layers: Kernel,
-    pub mask: Kernel,
+    shadow: Option<Kernel>,
+    pub layers: Option<Kernel>,
+    pub mask: Option<Kernel>,
     /// Only for a film with copies.
     lean: Option<Kernel>,
     /// Only for a film with skinned meshes.
@@ -331,8 +335,8 @@ pub struct Now {
     pub(crate) copies: Option<([BufferId; 3], u32)>,
     /// `copy_rest` with the lean of the tables; the first of `copies` is that of the moment.
     copy_rest: Option<BufferId>,
-    /// CPU table of each row's copy model `first` body row (`u32::MAX` when not a copy).
-    copies_row_first: Vec<u32>,
+    /// CPU copy of each piece row's copy info (`first == u32::MAX` when not a copy).
+    copies_row_info: Option<Arc<Vec<CopyRowInfo>>>,
     planes: BufferId,
     plane_count: u32,
     counts: BufferId,
@@ -501,33 +505,40 @@ fn with_patterns(trace: ShaderSource, patterns: bool) -> ShaderSource {
 fn sources(field: Option<&Field>, shapes: bool, words: bool, meshes: Option<bool>, patterns: bool, skins: bool, bits: u32) -> Result<[ShaderSource; 7]> {
     let source = |name: &str| ShaderSource::file(format!("{SLANG_FOLDER}/{name}.slang"));
     let plain = |name: &str| source(name).include_dir(rendom_core::SLANG_FOLDER);
+    let with_copy_bits = |s: ShaderSource| match bits {
+        0 => s,
+        bits => s.define("COPY_BITS", bits),
+    };
+    let with_world_defines = |mut s: ShaderSource| {
+        s = s.define("SHAPES", u32::from(shapes));
+        if words {
+            s = s.define("LETTERS", 1);
+        }
+        match meshes {
+            None => {}
+            Some(false) => s = s.define("MESHES", 1),
+            Some(true) => s = s.define("MESHES", 1).define("CUTS", 1),
+        }
+        with_copy_bits(s)
+    };
+    let inst = |landed: u32| {
+        let mut s = plain("instances")
+            .define("LANDED", landed)
+            .define("SHAPES", u32::from(shapes));
+        if meshes.is_some() {
+            s = s.define("MESHES", 1);
+        }
+        with_copy_bits(s)
+    };
     let trace = with_field(source("trace"), field)?;
     let trace = with_skins(trace, meshes.is_some() && skins);
     let trace = with_patterns(trace, meshes.is_some() && patterns);
-    let sources = [
-        plain("instances").define("LANDED", 0),
-        plain("instances").define("LANDED", 1),
-        trace,
-        with_field(source("shadow"), field)?,
-        with_field(source("layers"), field)?,
-        plain("mask"),
-        plain("lean"),
-    ];
-    let sources = sources.map(|source| source.define("SHAPES", u32::from(shapes)));
-    // a film without words or copies is compiled from the text it had
-    let sources = sources.map(|source| match words {
-        false => source,
-        true => source.define("LETTERS", 1),
-    });
-    let sources = sources.map(|source| match meshes {
-        None => source,
-        Some(false) => source.define("MESHES", 1),
-        Some(true) => source.define("MESHES", 1).define("CUTS", 1),
-    });
-    Ok(sources.map(|source| match bits {
-        0 => source,
-        bits => source.define("COPY_BITS", bits),
-    }))
+    let trace = with_world_defines(trace);
+    let shadow = with_world_defines(with_field(source("shadow"), field)?);
+    let layers = with_copy_bits(with_field(source("layers"), field)?);
+    let mask = with_copy_bits(plain("mask"));
+    let lean = with_copy_bits(plain("lean"));
+    Ok([inst(0), inst(1), trace, shadow, layers, mask, lean])
 }
 
 fn skin_source() -> ShaderSource {
@@ -539,20 +550,61 @@ fn foliage_source() -> ShaderSource {
 }
 
 impl FrameKernels {
-    fn new(sources: &[ShaderSource; 7], copies: bool, skinned: bool, foliage: bool, compile: &mut dyn Compile) -> Result<Self> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        sources: &[ShaderSource; 7],
+        copies: bool,
+        skinned: bool,
+        foliage: bool,
+        fast_only: bool,
+        fast_need_shadow: bool,
+        compile: &mut dyn Compile,
+    ) -> Result<Self> {
         let [flying, landed, trace, shadow, layers, mask, lean] = sources;
-        compile.ahead(&[trace, shadow, layers, flying, landed, mask]);
+        let skin_src = skinned.then(skin_source);
+        let fol_src = foliage.then(foliage_source);
+        let need_trace = !fast_only;
+        let need_shadow = !fast_only || fast_need_shadow;
+        let need_layers = !fast_only;
+        let need_mask = !fast_only;
+
+        let mut batch: Vec<&ShaderSource> = Vec::with_capacity(10);
+        if need_trace {
+            batch.push(trace);
+        }
+        if need_shadow {
+            batch.push(shadow);
+        }
+        if need_layers {
+            batch.push(layers);
+        }
+        batch.push(flying);
+        batch.push(landed);
+        if need_mask {
+            batch.push(mask);
+        }
+        if copies {
+            batch.push(lean);
+        }
+        if let Some(ref s) = skin_src {
+            batch.push(s);
+        }
+        if let Some(ref s) = fol_src {
+            batch.push(s);
+        }
+        compile.ahead(&batch);
+
         Ok(Self {
             flying: compile.kernel(flying)?,
             landed: compile.kernel(landed)?,
-            trace: compile.kernel(trace)?,
+            trace: need_trace.then(|| compile.kernel(trace)).transpose()?,
             wire: None,
-            shadow: compile.kernel(shadow)?,
-            layers: compile.kernel(layers)?,
-            mask: compile.kernel(mask)?,
+            shadow: need_shadow.then(|| compile.kernel(shadow)).transpose()?,
+            layers: need_layers.then(|| compile.kernel(layers)).transpose()?,
+            mask: need_mask.then(|| compile.kernel(mask)).transpose()?,
             lean: copies.then(|| compile.kernel(lean)).transpose()?,
-            skin: skinned.then(|| compile.kernel(&skin_source())).transpose()?,
-            foliage: foliage.then(|| compile.kernel(&foliage_source())).transpose()?,
+            skin: skin_src.as_ref().map(|s| compile.kernel(s)).transpose()?,
+            foliage: fol_src.as_ref().map(|s| compile.kernel(s)).transpose()?,
         })
     }
 }
@@ -578,6 +630,29 @@ impl Geometry {
         gpu: &Device,
         compile: &mut dyn Compile,
         world: &World,
+        cache: Option<&mut GeometryCache>,
+    ) -> Result<Self> {
+        Self::build_with_cache(gpu, compile, world, false, false, cache)
+    }
+
+    /// Brings a world to the card for `Way::Fast`, skipping ray-traced `trace`, `layers`, `mask`
+    /// (and `shadow` when `need_shadow` is false) so cold startup compiles only TLAS-building kernels.
+    pub fn new_fast_with_cache(
+        gpu: &Device,
+        compile: &mut dyn Compile,
+        world: &World,
+        need_shadow: bool,
+        cache: Option<&mut GeometryCache>,
+    ) -> Result<Self> {
+        Self::build_with_cache(gpu, compile, world, true, need_shadow, cache)
+    }
+
+    fn build_with_cache(
+        gpu: &Device,
+        compile: &mut dyn Compile,
+        world: &World,
+        fast_only: bool,
+        fast_need_shadow: bool,
         mut cache: Option<&mut GeometryCache>,
     ) -> Result<Self> {
         world.check()?;
@@ -595,7 +670,7 @@ impl Geometry {
         }
         let skinned = meshes.as_ref().is_some_and(|m| m.has_skinned());
         let foliage = meshes.as_ref().is_some_and(|m| m.has_foliage());
-        let kernels = FrameKernels::new(&sources, bits > 0, skinned, foliage, compile)?;
+        let kernels = FrameKernels::new(&sources, bits > 0, skinned, foliage, fast_only, fast_need_shadow, compile)?;
 
         let mut rest: Vec<PieceRest> = Vec::new();
         let mut objects = Vec::new();
@@ -676,6 +751,8 @@ impl Geometry {
                 stamp: gpu.buffer("landed version", 16, Memory::Device)?,
             },
             steps: 256,
+            fast_only,
+            fast_need_shadow,
             skip_unlit: false,
             gpu: gpu.clone(),
         })
@@ -690,7 +767,15 @@ impl Geometry {
     pub fn reload(&mut self, compile: &mut dyn Compile) -> Result<()> {
         let skinned = self.meshes.as_ref().is_some_and(|m| m.has_skinned());
         let foliage = self.meshes.as_ref().is_some_and(|m| m.has_foliage());
-        self.kernels = FrameKernels::new(&self.sources, self.copy_bits > 0, skinned, foliage, compile)?;
+        self.kernels = FrameKernels::new(
+            &self.sources,
+            self.copy_bits > 0,
+            skinned,
+            foliage,
+            self.fast_only,
+            self.fast_need_shadow,
+            compile,
+        )?;
         Ok(())
     }
 
@@ -745,6 +830,16 @@ impl Geometry {
     /// Memory of the models and of what is known of each copy, in bytes, without the records at rest.
     pub fn copies_bytes(&self) -> u64 {
         self.copies.as_ref().map_or(0, Copies::bytes)
+    }
+
+    /// Static per-row copy transform info (`first == u32::MAX` when not a copy).
+    pub fn copy_row_info(&self) -> Option<&[CopyRowInfo]> {
+        self.copies.as_ref().map(|c| c.row_info.as_slice())
+    }
+
+    /// Static mesh triangle range `(first_triangle, solid_count, triangle_count, first_corner)` for a mesh row at rest.
+    pub fn mesh_draw_for_row(&self, row: u32) -> Option<(u32, u32, u32, u32)> {
+        self.meshes.as_ref()?.draw_for_row(row, Tick(0))
     }
 
     /// For passes that read hits through `rest.slang`: the value of `COPY_BITS` they are compiled with, and the buffer
@@ -977,11 +1072,7 @@ impl Geometry {
             foliage_wind: None,
             copies,
             copy_rest: copies.map(|(buffers, _)| buffers[0]),
-            copies_row_first: self
-                .copies
-                .as_ref()
-                .map(|c| c.row_first.clone())
-                .unwrap_or_default(),
+            copies_row_info: self.copies.as_ref().map(|c| Arc::clone(&c.row_info)),
             planes: g.buffer(&self.planes),
             plane_count: self.plane_count,
             counts,
@@ -1366,7 +1457,7 @@ impl Now {
     }
 
     /// As [`Now::raster_data`], omitting whole row ranges owned by a dedicated instanced pass
-    /// (e.g. `FastFoliage` drawing 50k trees + 1M small plants directly from GPU instance buffers).
+    /// (e.g. `FastInstances` / `FastFoliage` drawing copies directly from GPU instance buffers).
     pub fn raster_data_skip(&self, g: &mut Graph, skip_ranges: &[(u32, u32)]) -> RasterData {
         let moment = self.moment.expect("Now::sample comes before raster_data");
         let now = self.now.unwrap_or_else(|| g.buffer(&self.unused_now));
@@ -1375,6 +1466,7 @@ impl Now {
         let mut instanced_map: std::collections::HashMap<(u32, u32, u32, u32), usize> =
             std::collections::HashMap::new();
         let mut box_rows = Vec::new();
+        let copy_info = self.copies_row_info.as_deref();
         for range in self
             .landed_ranges
             .iter()
@@ -1429,12 +1521,12 @@ impl Now {
                         is_static,
                         meshlets,
                     });
-                } else if let Some(&first_body) = self.copies_row_first.get(r as usize)
-                    && first_body != u32::MAX
+                } else if let Some(info) = copy_info.and_then(|v| v.get(r as usize))
+                    && info.first != u32::MAX
                     && let Some((first_triangle, solid_count, triangle_count, first_corner)) = self
                         .forms_of
                         .as_ref()
-                        .and_then(|m| m.draw_for_row(first_body, moment.tick))
+                        .and_then(|m| m.draw_for_row(info.first, moment.tick))
                 {
                     let key = (first_triangle, solid_count, triangle_count, first_corner);
                     if let Some(&idx) = instanced_map.get(&key) {
@@ -1543,7 +1635,7 @@ impl Now {
     ) -> Option<BufferId> {
         let kernel = match wire {
             Some(_) => self.kernels.wire.as_ref().expect("prepared wire kernel"),
-            None => &self.kernels.trace,
+            None => self.kernels.trace.as_ref().expect("full geometry trace kernel"),
         };
         let seen = if mirror { MIRROR } else { CAMERA };
         let count = size[0] * size[1];
@@ -1583,7 +1675,7 @@ impl Now {
     pub fn shadow(&self, g: &mut Graph, rays: BufferId, free: BufferId, size: [u32; 2], each: u32) {
         let threads = [size[0], size[1] * each, 1];
         let count = size[0] * size[1] * each;
-        let kernel = self.kernels.shadow.clone();
+        let kernel = self.kernels.shadow.as_ref().expect("geometry shadow kernel").clone();
         self.ask(
             g, "shadow", &kernel, rays, size, count, SHADOW, false, false,
         )
@@ -1597,7 +1689,7 @@ impl Now {
     pub fn unlit(&self, g: &mut Graph, rays: BufferId, free: BufferId, size: [u32; 2], each: u32) {
         let threads = [size[0], size[1] * each, 1];
         let count = size[0] * size[1] * each;
-        let kernel = self.kernels.shadow.clone();
+        let kernel = self.kernels.shadow.as_ref().expect("geometry shadow kernel").clone();
         self.ask(g, "unlit", &kernel, rays, size, count, CAMERA, true, false)
             .write("free", free)
             .threads(threads);

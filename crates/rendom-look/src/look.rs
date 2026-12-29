@@ -816,12 +816,106 @@ impl<K> OurKernels<K> {
     }
 }
 
+struct FastOurKernels<K = Kernel> {
+    lamps: K,
+    clusters: K,
+    small: K,
+    blur: K,
+    combine_glow: K,
+    last_combined: K,
+}
+
+impl<K> FastOurKernels<K> {
+    fn list(
+        source: &dyn Fn(&str) -> ShaderSource,
+        shines: u32,
+        add: &mut dyn FnMut(ShaderSource) -> K,
+    ) -> Self {
+        let finish = |part: &str| {
+            let mut s = source("finish");
+            for p in ["DIVIDE", "SMALL", "BLUR", "LAST", "COMBINE_GLOW", "LAST_COMBINED"] {
+                s = s.define(p, u32::from(p == part));
+            }
+            s
+        };
+        FastOurKernels {
+            lamps: add(source("lamps").define("CLUSTERS", 0).define("SCREENS", shines)),
+            clusters: add(source("lamps").define("CLUSTERS", 1)),
+            small: add(finish("SMALL")),
+            blur: add(finish("BLUR")),
+            combine_glow: add(finish("COMBINE_GLOW")),
+            last_combined: add(finish("LAST_COMBINED")),
+        }
+    }
+
+    fn map<U>(self, mut f: impl FnMut(K) -> U) -> FastOurKernels<U> {
+        FastOurKernels {
+            lamps: f(self.lamps),
+            clusters: f(self.clusters),
+            small: f(self.small),
+            blur: f(self.blur),
+            combine_glow: f(self.combine_glow),
+            last_combined: f(self.last_combined),
+        }
+    }
+}
+
+enum LookKernels {
+    Full(Box<OurKernels>),
+    Fast(FastOurKernels),
+}
+
+impl LookKernels {
+    fn full(&self) -> &OurKernels {
+        match self {
+            LookKernels::Full(ours) => ours,
+            LookKernels::Fast(_) => panic!("Way::Full pass called on Look::new_fast"),
+        }
+    }
+    fn lamps(&self) -> &Kernel {
+        match self {
+            LookKernels::Full(o) => &o.lamps,
+            LookKernels::Fast(f) => &f.lamps,
+        }
+    }
+    fn clusters(&self) -> &Kernel {
+        match self {
+            LookKernels::Full(o) => &o.clusters,
+            LookKernels::Fast(f) => &f.clusters,
+        }
+    }
+    fn small(&self) -> &Kernel {
+        match self {
+            LookKernels::Full(o) => &o.small,
+            LookKernels::Fast(f) => &f.small,
+        }
+    }
+    fn blur(&self) -> &Kernel {
+        match self {
+            LookKernels::Full(o) => &o.blur,
+            LookKernels::Fast(f) => &f.blur,
+        }
+    }
+    fn combine_glow(&self) -> &Kernel {
+        match self {
+            LookKernels::Full(o) => &o.combine_glow,
+            LookKernels::Fast(f) => &f.combine_glow,
+        }
+    }
+    fn last_combined(&self) -> &Kernel {
+        match self {
+            LookKernels::Full(o) => &o.last_combined,
+            LookKernels::Fast(f) => &f.last_combined,
+        }
+    }
+}
+
 /// The look of a film: its shaders, and what they need.
 pub struct Look<'a> {
     film: Film<'a>,
-    ours: OurKernels,
-    surfaces: Vec<(Family, Kernel)>,
-    light_source: ShaderSource,
+    ours: LookKernels,
+    surfaces: Vec<(Family, Option<Kernel>)>,
+    light_source: Option<ShaderSource>,
     neutral_light: Option<[Kernel; 2]>,
     light_view: bool,
     /// Each material look with its family.
@@ -1063,13 +1157,9 @@ impl<'a> Look<'a> {
         kinds::check(scene)
     }
 
-    /// Checks the looks and compiles the shaders they need, the film's own among them.
-    pub fn new(film: Film<'a>, compile: Compile) -> Result<Self, Error> {
-        if let Some(error) = Error::all(kinds::check(film.scene)) {
-            return Err(error);
-        }
+    fn base_template() -> &'static ShaderSource {
         static BASE_TEMPLATE: std::sync::OnceLock<ShaderSource> = std::sync::OnceLock::new();
-        let template = BASE_TEMPLATE.get_or_init(|| {
+        BASE_TEMPLATE.get_or_init(|| {
             let mut s = ShaderSource::file(format!("{SLANG_FOLDER}/surface.slang"))
                 .include_dir(rendom_core::SLANG_FOLDER)
                 .include_dir(SLANG_FOLDER)
@@ -1078,9 +1168,48 @@ impl<'a> Look<'a> {
                 s = s.with_file(name, text);
             }
             s
+        })
+    }
+
+    /// Shader sources needed by [`Look::new_fast`], so callers can pre-compile them in one parallel wave.
+    pub fn fast_required_sources(film: Film<'a>) -> Result<Vec<ShaderSource>, Error> {
+        if let Some(error) = Error::all(kinds::check(film.scene)) {
+            return Err(error);
+        }
+        let template = Self::base_template();
+        let source = |file: &str| template.clone().with_path(format!("{SLANG_FOLDER}/{file}.slang"));
+        let screens = screens(film.scene, film.strikes)?;
+        let shines = u32::from(screens.iter().any(|screen| !screen.cells.is_empty()));
+        let mut sources = Vec::with_capacity(7);
+        let _ = FastOurKernels::list(&source, shines, &mut |s| {
+            sources.push(s);
         });
+        if uses_fog_grid(film.scene) {
+            sources.push(FogAir::source());
+        }
+        Ok(sources)
+    }
+
+    /// Checks the looks and compiles only the small subset of shaders needed by `Way::Fast`
+    /// (`lamps`, `clusters`, 4 combined-bloom/finish passes, and optional `fog_wind`), skipping
+    /// ~45 `Way::Full` path-tracing kernels (`surface`, `air`, `light`, `add`, `soften`, `calm`, `plan`, ...).
+    pub fn new_fast(film: Film<'a>, compile: Compile) -> Result<Self, Error> {
+        Self::build(film, true, compile)
+    }
+
+    /// Checks the looks and compiles the shaders they need, the film's own among them.
+    pub fn new(film: Film<'a>, compile: Compile) -> Result<Self, Error> {
+        Self::build(film, false, compile)
+    }
+
+    fn build(film: Film<'a>, fast_only: bool, compile: Compile) -> Result<Self, Error> {
+        if let Some(error) = Error::all(kinds::check(film.scene)) {
+            return Err(error);
+        }
+        let template = Self::base_template();
         let copy_bits = film.scene.copy_bits();
         let inherit_fog = uses_fog_grid(film.scene);
+        // Only pass COPY_BITS to files that transitively include `rest.slang` (`surface`, `light`).
         let source = |file: &str| {
             let mut s = template
                 .clone()
@@ -1088,12 +1217,12 @@ impl<'a> Look<'a> {
             if inherit_fog && file == "air" {
                 s = s.define("FOG_WIND", 1);
             }
-            match copy_bits {
-                0 => s,
-                bits => s.define("COPY_BITS", bits),
+            if copy_bits != 0 && matches!(file, "surface" | "light") {
+                s = s.define("COPY_BITS", copy_bits);
             }
+            s
         };
-        let theirs = |source: ShaderSource, name: &str, file: &str, look| {
+        let resolve_film = |file: &str, look| -> Result<(PathBuf, Module), Error> {
             let path: PathBuf = film.folder.join(file);
             if !path.is_file() {
                 return Err(Error::new(
@@ -1107,6 +1236,10 @@ impl<'a> Look<'a> {
                 ));
             }
             let names = (film.names)(film.scene, look, &path, film.folder)?;
+            Ok((path, names))
+        };
+        let theirs = |source: ShaderSource, name: &str, file: &str, look| {
+            let (path, names) = resolve_film(file, look)?;
             let source = source
                 .with_file(name, include(&path))
                 .with_file("names.slang", names.text)
@@ -1139,83 +1272,133 @@ impl<'a> Look<'a> {
         let faces = crate::shapes::faces(film.scene)?;
         let shapes = u32::from(!faces.all.is_empty());
         let skins = asks_for_skins(film.scene);
-        let (mut surfaces, mut sources) = (Vec::new(), Vec::new());
-        let mut film_numbers = BTreeMap::new();
-        for f in used {
-            let mut s = source("surface")
-                .define("FAMILY", f.part())
-                .define("SHAPES", shapes);
-            if !matches!(f, Family::Film(_)) {
-                s = s.define("FAMILY_NUMBER", format!("{}u", f.number()));
-            }
-            if skins {
-                s = s.define("MESHES", 1);
-            }
-            if let Family::Film(i) = f {
-                let look = &film.scene.looks[&film_looks[i as usize]];
-                let file = look.surface.as_deref().unwrap_or_default();
-                let (own, numbers) = theirs(s, "film_surface.slang", file, Some(look))?;
-                s = own;
-                film_numbers.insert(i, numbers);
-            }
-            surfaces.push(f);
-            sources.push(s);
-        }
-        let with = |file: &str, name: &str, define: &str, own: &Option<String>| {
-            let s = source(file).define(define, u32::from(own.is_some()));
-            match own {
-                Some(path) => theirs(s, name, path, None).map(|(s, numbers)| (s, Some(numbers))),
-                None => Ok((s, None)),
-            }
-        };
         let screens = screens(film.scene, film.strikes)?;
         let shines = u32::from(screens.iter().any(|screen| !screen.cells.is_empty()));
         let films = &film.scene.film;
-        let (air, air_numbers) = with("air", "film_air.slang", "FILM_AIR", &films.air)?;
-        let air = air
-            .define("SHAFTS", u32::from(has_shafts(film.scene)))
-            .define("SCREENS", shines);
-        let (light, light_numbers) = with("light", "film_light.slang", "FILM_LIGHT", &films.light)?;
-        let light = light
-            .define("SHAPES", shapes)
-            .define("SHAFTS", u32::from(has_shafts(film.scene)));
-        // First the list, so that they are compiled beside each other; then map each index to its compiled kernel.
-        let our_indices = OurKernels::list(
-            &source,
-            shines,
-            &air,
-            &light,
-            films.picture.is_some(),
-            &mut |s| {
+
+        let mut sources = Vec::new();
+        let mut film_numbers = BTreeMap::new();
+        let (ours, surfaces, light_source, air_numbers, light_numbers, fog_wind) = if fast_only {
+            for &f in &used {
+                if let Family::Film(i) = f {
+                    let look = &film.scene.looks[&film_looks[i as usize]];
+                    let file = look.surface.as_deref().unwrap_or_default();
+                    let (_, names) = resolve_film(file, Some(look))?;
+                    film_numbers.insert(i, names.numbers);
+                }
+            }
+            let air_numbers = films
+                .air
+                .as_deref()
+                .map(|file| resolve_film(file, None).map(|(_, n)| n.numbers))
+                .transpose()?;
+            let light_numbers = films
+                .light
+                .as_deref()
+                .map(|file| resolve_film(file, None).map(|(_, n)| n.numbers))
+                .transpose()?;
+            let fast_indices = FastOurKernels::list(&source, shines, &mut |s| {
                 let idx = sources.len();
                 sources.push(s);
                 idx
-            },
-        );
-        let fog_index = inherit_fog.then(|| {
-            let i = sources.len();
-            sources.push(FogAir::source());
-            i
-        });
-        let made = compile(&sources)?;
-        let fog_wind = if let Some(i) = fog_index {
-            use rendom_motion::wind::{Field, Settings};
-            let field = if inherits_fog_wind(film.scene) {
-                rendom_scene::wind_field(film.scene, film.strikes)?.expect("scene wind")
+            });
+            let fog_index = inherit_fog.then(|| {
+                let i = sources.len();
+                sources.push(FogAir::source());
+                i
+            });
+            let made = compile(&sources)?;
+            let fog_wind = if let Some(i) = fog_index {
+                use rendom_motion::wind::{Field, Settings};
+                let field = if inherits_fog_wind(film.scene) {
+                    rendom_scene::wind_field(film.scene, film.strikes)?.expect("scene wind")
+                } else {
+                    Field::new(Settings::default()).expect("still air")
+                };
+                let (ground, carrier) = ground_of(film.scene, film.folder)?;
+                Some((FogAir::with_field(field, ground), made[i].clone(), carrier))
             } else {
-                Field::new(Settings::default()).expect("still air")
+                None
             };
-            let (ground, carrier) = ground_of(film.scene, film.folder)?;
-            Some((FogAir::with_field(field, ground), made[i].clone(), carrier))
+            let surfaces = used.into_iter().map(|f| (f, None)).collect();
+            let ours = LookKernels::Fast(fast_indices.map(|i| made[i].clone()));
+            (ours, surfaces, None, air_numbers, light_numbers, fog_wind)
         } else {
-            None
+            let mut surface_list = Vec::new();
+            for f in used {
+                let mut s = source("surface")
+                    .define("FAMILY", f.part())
+                    .define("SHAPES", shapes);
+                if !matches!(f, Family::Film(_)) {
+                    s = s.define("FAMILY_NUMBER", format!("{}u", f.number()));
+                }
+                if skins {
+                    s = s.define("MESHES", 1);
+                }
+                if let Family::Film(i) = f {
+                    let look = &film.scene.looks[&film_looks[i as usize]];
+                    let file = look.surface.as_deref().unwrap_or_default();
+                    let (own, numbers) = theirs(s, "film_surface.slang", file, Some(look))?;
+                    s = own;
+                    film_numbers.insert(i, numbers);
+                }
+                surface_list.push(f);
+                sources.push(s);
+            }
+            let with = |file: &str, name: &str, define: &str, own: &Option<String>| {
+                let s = source(file).define(define, u32::from(own.is_some()));
+                match own {
+                    Some(path) => theirs(s, name, path, None).map(|(s, numbers)| (s, Some(numbers))),
+                    None => Ok((s, None)),
+                }
+            };
+            let (air, air_numbers) = with("air", "film_air.slang", "FILM_AIR", &films.air)?;
+            let air = air
+                .define("SHAFTS", u32::from(has_shafts(film.scene)))
+                .define("SCREENS", shines);
+            let (light, light_numbers) = with("light", "film_light.slang", "FILM_LIGHT", &films.light)?;
+            let light = light
+                .define("SHAPES", shapes)
+                .define("SHAFTS", u32::from(has_shafts(film.scene)));
+            // First the list, so that they are compiled beside each other; then map each index to its compiled kernel.
+            let our_indices = OurKernels::list(
+                &source,
+                shines,
+                &air,
+                &light,
+                films.picture.is_some(),
+                &mut |s| {
+                    let idx = sources.len();
+                    sources.push(s);
+                    idx
+                },
+            );
+            let fog_index = inherit_fog.then(|| {
+                let i = sources.len();
+                sources.push(FogAir::source());
+                i
+            });
+            let made = compile(&sources)?;
+            let fog_wind = if let Some(i) = fog_index {
+                use rendom_motion::wind::{Field, Settings};
+                let field = if inherits_fog_wind(film.scene) {
+                    rendom_scene::wind_field(film.scene, film.strikes)?.expect("scene wind")
+                } else {
+                    Field::new(Settings::default()).expect("still air")
+                };
+                let (ground, carrier) = ground_of(film.scene, film.folder)?;
+                Some((FogAir::with_field(field, ground), made[i].clone(), carrier))
+            } else {
+                None
+            };
+            let surfaces = surface_list
+                .into_iter()
+                .enumerate()
+                .map(|(i, f)| (f, Some(made[i].clone())))
+                .collect();
+            let ours = LookKernels::Full(Box::new(our_indices.map(|i| made[i].clone())));
+            (ours, surfaces, Some(light), air_numbers, light_numbers, fog_wind)
         };
-        let surfaces = surfaces
-            .into_iter()
-            .enumerate()
-            .map(|(i, f)| (f, made[i].clone()))
-            .collect();
-        let ours = our_indices.map(|i| made[i].clone());
         let mut panes = Vec::new();
         for object in film.scene.by_name() {
             if families.get(&object.look) != Some(&Family::Pane) {
@@ -1240,7 +1423,7 @@ impl<'a> Look<'a> {
             film,
             ours,
             surfaces,
-            light_source: light,
+            light_source,
             neutral_light: None,
             light_view: false,
             families,
@@ -1274,7 +1457,12 @@ impl<'a> Look<'a> {
     /// Switches the camera receiver to matte grey. Paths in the light bake keep their film materials.
     pub fn set_light_view(&mut self, on: bool, compile: Compile) -> Result<(), Error> {
         if on && self.neutral_light.is_none() {
-            let source = self.light_source.clone().define("LIGHT_VIEW", 1);
+            let source = self
+                .light_source
+                .as_ref()
+                .expect("Way::Full light_source")
+                .clone()
+                .define("LIGHT_VIEW", 1);
             let mut kernels = compile(&[
                 source.clone().define("FUSE_AIR_UP", 0),
                 source.define("FUSE_AIR_UP", 1),
@@ -1339,8 +1527,10 @@ impl<'a> Look<'a> {
     /// [`Moment::pieces`].
     pub fn piece_values(&self) -> std::collections::BTreeSet<String> {
         let films = self.surfaces.iter();
-        let films = films.filter(|(family, _)| matches!(family, Family::Film(_)));
-        let params = films.flat_map(|(_, kernel)| &kernel.layout().params);
+        let films = films.filter_map(|(family, kernel)| {
+            matches!(family, Family::Film(_)).then_some(kernel.as_ref()?)
+        });
+        let params = films.flat_map(|kernel| &kernel.layout().params);
         let names = params.map(|param| param.name.clone());
         names
             .filter(|name| name.starts_with("piece_values_"))
@@ -1356,7 +1546,10 @@ impl<'a> Look<'a> {
     /// Takes over a changed scene. When `compile` keeps its kernels, other values cost next to nothing.
     pub fn update(&mut self, film: Film<'a>, compile: Compile) -> Result<(), Error> {
         let half_air = self.half_air_override;
-        *self = Self::new(film, compile)?;
+        *self = match &self.ours {
+            LookKernels::Full(_) => Self::new(film, compile)?,
+            LookKernels::Fast(_) => Self::new_fast(film, compile)?,
+        };
         self.half_air_override = half_air;
         Ok(())
     }
@@ -1748,13 +1941,13 @@ impl<'a> Look<'a> {
         {
             [frame.tile_x, frame.tile_y] = plan.tile;
             w.slots = g.temp_buffer("tiles of this round", 8 * tiles(m.size, plan.tile));
-            Bind::new(g, "plan", &self.ours.plan[5])
+            Bind::new(g, "plan", &self.ours.full().plan[5])
                 .constants("plan", &plan.step(m.size, sums.rounds, m.sample - plan.first))
                 .read("starts", plan.starts)
                 .write("slots", w.slots)
                 .threads([0, 1].map(|i| m.size[i] / plan.tile[i]));
         }
-        Bind::new(g, "camera", &self.ours.camera)
+        Bind::new(g, "camera", &self.ours.full().camera)
             .constants("frame", &frame)
             .read("slots", w.slots)
             .read("memory", w.known)
@@ -1774,14 +1967,14 @@ impl<'a> Look<'a> {
             let pixels = m.size[0] * m.size[1];
             let bytes = size_of::<Ray>() as u64 * u64::from(pixels);
             let ways = g.temp_buffer("ways to the known", bytes);
-            Bind::new(g, "cover", &self.ours.cover[0])
+            Bind::new(g, "cover", &self.ours.full().cover[0])
                 .constants("frame", &frame)
                 .read("memory", w.known)
                 .read("rays", w.rays)
                 .write("ways", ways)
                 .threads(m.size);
             w.bare = geometry.unlit(g, ways, pixels);
-            Bind::new(g, "cover", &self.ours.cover[1])
+            Bind::new(g, "cover", &self.ours.full().cover[1])
                 .constants("frame", &frame)
                 .read("bare", w.bare)
                 .update("rays", w.rays)
@@ -1790,7 +1983,7 @@ impl<'a> Look<'a> {
         let met = self.follow(g, &v, &mut frame, &w, geometry, m.pieces, None, self.light_view);
 
         let keeps = !matches!(memory, Memory::Off);
-        let join = Bind::new(g, "join", &self.ours.join[usize::from(keeps)])
+        let join = Bind::new(g, "join", &self.ours.full().join[usize::from(keeps)])
             .constants("frame", &frame)
             .read("slots", w.slots)
             .read("veil", w.veil)
@@ -1871,7 +2064,7 @@ impl<'a> Look<'a> {
             let pixels = u64::from(m.size[0] * m.size[1]);
             let hits = g.temp_buffer("cell hits", size_of::<rendom_core::Hit>() as u64 * pixels);
             let shown = g.temp_buffer("shown", SHOWN * pixels);
-            Bind::new(g, "bake.start", &self.ours.bake_start)
+            Bind::new(g, "bake.start", &self.ours.full().bake_start)
                 .constants("frame", &frame)
                 .constants("cells", &[cells.count, cells.rows])
                 .read("bake_first", cells.first)
@@ -1894,7 +2087,7 @@ impl<'a> Look<'a> {
                 Some([hits, shown]),
                 false,
             );
-            let pass = Bind::new(g, "bake.sum", &self.ours.bake_sum)
+            let pass = Bind::new(g, "bake.sum", &self.ours.full().bake_sum)
                 .constants("frame", &frame)
                 .constants("cells", &[cells.count, first_cell, BAKE_SAMPLES])
                 .read("light", w.light)
@@ -2022,7 +2215,7 @@ impl<'a> Look<'a> {
         } else {
             let at = list_lamps(g, &v.places);
             let balls = list(g, "cluster places", &v.clusters);
-            Bind::new(g, "lamps", &self.ours.lamps)
+            Bind::new(g, "lamps", self.ours.lamps())
                 .constants("frame", frame)
                 .read("places", at)
                 .read("panes", v.slots[&3])
@@ -2031,7 +2224,7 @@ impl<'a> Look<'a> {
                 .write("lamps", lamps)
                 .write("briefs", briefs)
                 .threads([frame.lamps, 1]);
-            Bind::new(g, "lamps", &self.ours.clusters)
+            Bind::new(g, "lamps", self.ours.clusters())
                 .constants("frame", frame)
                 .read("cluster_places", balls)
                 .read("briefs", briefs)
@@ -2112,6 +2305,7 @@ impl<'a> Look<'a> {
     ) {
         let size = frame.size;
         for (family, kernel) in &self.surfaces {
+            let kernel = kernel.as_ref().expect("Way::Full surface kernel");
             let values = match family {
                 Family::Film(i) => v.film[i],
                 // these shaders read none
@@ -2227,8 +2421,9 @@ impl<'a> Look<'a> {
                 };
                 geometry.between(g, between);
             }
+            let ours = self.ours.full();
             if bounce == 0 && made.is_none() && frame.splits != 0 {
-                Bind::new(g, "recall", &self.ours.recall)
+                Bind::new(g, "recall", &ours.recall)
                     .constants("frame", frame)
                     .read("named", v.named)
                     .read("memory", known)
@@ -2251,7 +2446,7 @@ impl<'a> Look<'a> {
 
             let asked = per_pixel(g, "asked", size_of::<Ray>() as u64 * u64::from(places));
             let picks = per_pixel(g, "picks", PICK);
-            Bind::new(g, "ask", &self.ours.ask)
+            Bind::new(g, "ask", &ours.ask)
                 .constants("frame", frame)
                 .read("slots", slots)
                 .read("bake_first", bake_first)
@@ -2285,7 +2480,7 @@ impl<'a> Look<'a> {
                     } else {
                         (hidden, shone)
                     };
-                    Bind::new(g, "air", &self.ours.air_half)
+                    Bind::new(g, "air", &ours.air_half)
                         .constants("frame", frame)
                         .fog_wind(v.fog_wind)
                         .read("slots", slots)
@@ -2306,10 +2501,10 @@ impl<'a> Look<'a> {
                         .write_if("half_hidden", half_hidden)
                         .write_if("half_shone", half_shone)
                         .threads(half);
-                    if frame.splits == 0 && self.ours.fog.is_none() {
+                    if frame.splits == 0 && ours.fog.is_none() {
                         fused_air = Some([half_veil, half_depth, half_hidden, half_shone]);
                     } else {
-                        Bind::new(g, "air", &self.ours.air_up)
+                        Bind::new(g, "air", &ours.air_up)
                             .constants("frame", frame)
                             .read("slots", slots)
                             .read("hits", hits)
@@ -2331,7 +2526,7 @@ impl<'a> Look<'a> {
                             .threads(size);
                     }
                 } else {
-                    Bind::new(g, "air", &self.ours.air)
+                    Bind::new(g, "air", &ours.air)
                         .constants("frame", frame)
                         .fog_wind(v.fog_wind)
                         .read("slots", slots)
@@ -2356,7 +2551,7 @@ impl<'a> Look<'a> {
                         .threads(size);
                 }
             }
-            if let (0, None, Some(kernel)) = (bounce, made, &self.ours.fog) {
+            if let (0, None, Some(kernel)) = (bounce, made, &ours.fog) {
                 let kept = per_pixel(g, "fog", crate::styles::FOG);
                 Bind::new(g, "picture.fog", kernel)
                     .constants("frame", frame)
@@ -2370,7 +2565,7 @@ impl<'a> Look<'a> {
             let light_kernels = if light_view && bounce == 0 {
                 self.neutral_light.as_ref().expect("neutral light view kernels")
             } else {
-                &self.ours.light
+                &ours.light
             };
             let light_kernel = &light_kernels[usize::from(fused_air.is_some())];
             let mut light_pass = Bind::new(g, "light", light_kernel)
@@ -2521,7 +2716,7 @@ impl<'a> Look<'a> {
             calms: u32::from(sums.calm.is_some()),
             shafts: u32::from(sums.shafts.is_some()),
         };
-        let kernel = &self.ours.add[mode][usize::from(sums.soft.is_some())];
+        let kernel = &self.ours.full().add[mode][usize::from(sums.soft.is_some())];
         let mut pass = Bind::new(g, "add", kernel)
             .constants("add", &add)
             .read("light", seen.light)
@@ -2600,7 +2795,7 @@ impl<'a> Look<'a> {
         fn pass<'g, 'k>(g: &'g mut Graph, kernel: &'k Kernel, step: &PlanStep) -> Bind<'g, 'k> {
             Bind::new(g, "plan", kernel).constants("plan", step)
         }
-        let parts = &self.ours.plan;
+        let parts = &self.ours.full().plan;
         pass(g, &parts[0], &step)
             .read("moments", sums.moments)
             .read("sum", sums.light)
@@ -2646,9 +2841,10 @@ impl<'a> Look<'a> {
             eye: state.camera.pos,
             share: soft.share,
         };
+        let soften = &self.ours.full().soften;
         let bytes = 16 * u64::from(size[0] * size[1]);
         let mut from = g.temp_buffer("smoothed", bytes);
-        Bind::new(g, "soften", &self.ours.soften[0])
+        Bind::new(g, "soften", &soften[0])
             .constants("soften", &step(1))
             .read("bounced", soft.bounced)
             .read("tint", soft.tint)
@@ -2656,7 +2852,7 @@ impl<'a> Look<'a> {
             .threads(size);
         for far in [1, 2, 4] {
             let to = g.temp_buffer("smoothed", bytes);
-            Bind::new(g, "soften", &self.ours.soften[1])
+            Bind::new(g, "soften", &soften[1])
                 .constants("soften", &step(far))
                 .read("tint", soft.tint)
                 .read("place_sum", soft.place)
@@ -2667,7 +2863,7 @@ impl<'a> Look<'a> {
             from = to;
         }
         let softened = g.temp_buffer("softened sum", 12 * u64::from(size[0] * size[1]));
-        Bind::new(g, "soften", &self.ours.soften[2])
+        Bind::new(g, "soften", &soften[2])
             .constants("soften", &step(1))
             .read("bounced", soft.bounced)
             .read("tint", soft.tint)
@@ -2679,7 +2875,7 @@ impl<'a> Look<'a> {
         // breaks up 1-3 px firefly/stipple clumps with zero blur on flat edges, 90-deg corners,
         // thin poles, silhouettes, water/mirrors or emissive surfaces.
         let cleaned = g.temp_buffer("despeckled sum", 12 * u64::from(size[0] * size[1]));
-        Bind::new(g, "soften", &self.ours.soften[3])
+        Bind::new(g, "soften", &soften[3])
             .constants("soften", &step(2))
             .read("tint", soft.tint)
             .read("place_sum", soft.place)
@@ -2688,7 +2884,7 @@ impl<'a> Look<'a> {
             .read("src", softened)
             .write("sum", cleaned)
             .threads(size);
-        Bind::new(g, "soften", &self.ours.soften[3])
+        Bind::new(g, "soften", &soften[3])
             .constants("soften", &step(1))
             .read("tint", soft.tint)
             .read("place_sum", soft.place)
@@ -2729,6 +2925,7 @@ impl<'a> Look<'a> {
         if let Some(soft) = sums.soft {
             self.soften(g, sums.light, sums.moments, soft, state, size);
         }
+        let ours = self.ours.full();
         if let Some([hidden, shone]) = sums.shafts {
             let strong = self.shafts_at(state)?;
             let step = |far| Shading {
@@ -2740,14 +2937,14 @@ impl<'a> Look<'a> {
             let mut from = hidden;
             for far in [1, 2, 4, 8, 16] {
                 let to = g.temp_buffer("missing light", 16 * u64::from(size[0] * size[1]));
-                Bind::new(g, "shade", &self.ours.shade[1])
+                Bind::new(g, "shade", &ours.shade[1])
                     .constants("shade", &step(far))
                     .read("from", from)
                     .write("result", to)
                     .threads(size);
                 from = to;
             }
-            Bind::new(g, "shade", &self.ours.shade[0])
+            Bind::new(g, "shade", &ours.shade[0])
                 .constants("shade", &step(1))
                 .read("from", from)
                 .read("shone", shone)
@@ -2769,12 +2966,12 @@ impl<'a> Look<'a> {
             if streaks.share > 0.0 {
                 let gives = picture(g, "light of rough mirrors");
                 even = picture(g, "the same, even");
-                Bind::new(g, "calm", &self.ours.calm[0])
+                Bind::new(g, "calm", &ours.calm[0])
                     .constants("calm", &streaks)
                     .read("mirrored", calm.mirrored)
                     .write("gives", gives)
                     .threads(size);
-                Bind::new(g, "calm", &self.ours.calm[1])
+                Bind::new(g, "calm", &ours.calm[1])
                     .constants("calm", &streaks)
                     .read("mirrored", calm.mirrored)
                     .read("gives", gives)
@@ -2783,19 +2980,19 @@ impl<'a> Look<'a> {
                     .threads(size);
             }
             let [given, thin, row] = ["light of dots, near", "light of dots, far", "its rows"].map(|name| picture(g, name));
-            Bind::new(g, "calm", &self.ours.calm[2])
+            Bind::new(g, "calm", &ours.calm[2])
                 .constants("calm", &step)
                 .read("mirrored", even)
                 .write("given", given)
                 .write("thin", thin)
                 .threads(size);
-            Bind::new(g, "calm", &self.ours.calm[3])
+            Bind::new(g, "calm", &ours.calm[3])
                 .constants("calm", &step)
                 .read("mirrored", even)
                 .read("thin", thin)
                 .write("row", row)
                 .threads(size);
-            Bind::new(g, "calm", &self.ours.calm[4])
+            Bind::new(g, "calm", &ours.calm[4])
                 .constants("calm", &step)
                 .read("mirrored", even)
                 .read("given", given)
@@ -2824,7 +3021,7 @@ impl<'a> Look<'a> {
         let picture = g.temp_image("mean", whole);
         let share = g.temp_buffer("share", 4 * u64::from(size[0] * size[1]));
         let linear = g.temp_buffer("linear", 12 * u64::from(size[0] * size[1]));
-        Bind::new(g, "divide", &self.ours.divide)
+        Bind::new(g, "divide", &ours.divide)
             .constants("finish", &f)
             .read("sum", sums.light)
             .read("share_sum", sums.share)
@@ -2833,7 +3030,7 @@ impl<'a> Look<'a> {
             .write("linear", linear)
             .threads(size);
         let start = g.temp_image("small", tiny);
-        Bind::new(g, "bloom", &self.ours.small)
+        Bind::new(g, "bloom", &ours.small)
             .constants("finish", &f)
             .read("picture", picture)
             .write("result", start)
@@ -2846,7 +3043,7 @@ impl<'a> Look<'a> {
                     way: ring * 2 + way,
                     ..f
                 };
-                Bind::new(g, "bloom", &self.ours.blur)
+                Bind::new(g, "bloom", &ours.blur)
                     .constants("finish", &f)
                     .read("post", post)
                     .read("picture", from)
@@ -2856,7 +3053,7 @@ impl<'a> Look<'a> {
             glows.push(full);
         }
         let out = g.temp_buffer("picture", 12 * u64::from(size[0] * size[1]));
-        Bind::new(g, "finish", &self.ours.last)
+        Bind::new(g, "finish", &ours.last)
             .constants("finish", &f)
             .read("post", post)
             .read("picture", picture)
@@ -2930,6 +3127,44 @@ impl<'a> Look<'a> {
             });
         }
         Ok(out)
+    }
+
+    /// Adds the look shader library and optional `FOG_WIND` define (without unrelated `shade.slang` defines).
+    pub fn fast_air_source(&self, template: ShaderSource) -> ShaderSource {
+        let mut s = with_library(template);
+        if self.fog_wind.is_some() {
+            s = s.define("FOG_WIND", 1);
+        }
+        s
+    }
+
+    /// Shader source for `fast/shafts.slang` march pass (`SHAFT_FILTER=0`): attaches only defines read by `shafts.slang`.
+    pub fn fast_shaft_source(&self, template: ShaderSource) -> Result<ShaderSource, Error> {
+        let scene = self.film.scene;
+        let copy_bits = self.fast_copy_bits();
+        let mut s = self
+            .fast_air_source(template)
+            .define("FILM_AIR", u32::from(scene.film.air.is_some()));
+        if copy_bits != 0 {
+            s = s.define("COPY_BITS", copy_bits);
+        }
+        if let Some(file) = &scene.film.air {
+            let path = self.film.folder.join(file);
+            if !path.is_file() {
+                return Err(Error::new(
+                    Failure::NotFound,
+                    "look.no_shader",
+                    format!("the scene names \"{file}\", but {} is not there", path.display()),
+                    "write the file, or correct its name; it is relative to the scene file",
+                ));
+            }
+            let names = (self.film.names)(scene, None, &path, self.film.folder)?;
+            s = s
+                .with_file("film_air.slang", include(&path))
+                .with_file("names.slang", names.text)
+                .include_dir(path.parent().unwrap_or(self.film.folder));
+        }
+        Ok(s)
     }
 
     /// Shader sources for the fast rasterizer's fused shade+RT shadow+fog passes (`[primary, edge]`).
@@ -3089,7 +3324,7 @@ impl<'a> Look<'a> {
         } else {
             let at = list_lamps(g, &v.places);
             let balls = list(g, "cluster places", &v.clusters);
-            Bind::new(g, "lamps", &self.ours.lamps)
+            Bind::new(g, "lamps", self.ours.lamps())
                 .constants("frame", &frame)
                 .read("places", at)
                 .read("panes", v.slots[&3])
@@ -3098,7 +3333,7 @@ impl<'a> Look<'a> {
                 .write("lamps", lamps)
                 .write("briefs", briefs)
                 .threads([frame.lamps, 1]);
-            Bind::new(g, "lamps", &self.ours.clusters)
+            Bind::new(g, "lamps", self.ours.clusters())
                 .constants("frame", &frame)
                 .read("cluster_places", balls)
                 .read("briefs", briefs)
@@ -3236,7 +3471,7 @@ impl<'a> Look<'a> {
         };
         let tiny = ImageDesc::new(small[0], small[1], Format::Rgba32Float);
         let start = g.temp_image("small", tiny);
-        Bind::new(g, "bloom", &self.ours.small)
+        Bind::new(g, "bloom", self.ours.small())
             .constants("finish", &f)
             .read("picture", mean)
             .write("result", start)
@@ -3249,7 +3484,7 @@ impl<'a> Look<'a> {
                     way: ring * 2 + way,
                     ..f
                 };
-                Bind::new(g, "bloom", &self.ours.blur)
+                Bind::new(g, "bloom", self.ours.blur())
                     .constants("finish", &f)
                     .read("post", post)
                     .read("picture", from)
@@ -3285,7 +3520,7 @@ impl<'a> Look<'a> {
         };
         let tiny = ImageDesc::new(small[0], small[1], Format::Rgba16Float);
         let start = g.temp_image("small", tiny);
-        Bind::new(g, "bloom", &self.ours.small)
+        Bind::new(g, "bloom", self.ours.small())
             .constants("finish", &f)
             .read("picture", mean)
             .write("result", start)
@@ -3298,7 +3533,7 @@ impl<'a> Look<'a> {
                     way: ring * 2 + way,
                     ..f
                 };
-                Bind::new(g, "bloom", &self.ours.blur)
+                Bind::new(g, "bloom", self.ours.blur())
                     .constants("finish", &f)
                     .read("post", post)
                     .read("picture", from)
@@ -3308,7 +3543,7 @@ impl<'a> Look<'a> {
             glows.push(full);
         }
         let combined = g.temp_image("glow combined", tiny);
-        Bind::new(g, "bloom", &self.ours.combine_glow)
+        Bind::new(g, "bloom", self.ours.combine_glow())
             .constants("finish", &f)
             .read("post", post)
             .read("glow0", glows[0])
@@ -3339,7 +3574,7 @@ impl<'a> Look<'a> {
             way: 0,
         };
         let out = g.temp_buffer("picture", 12 * u64::from(size[0] * size[1]));
-        Bind::new(g, "finish", &self.ours.last_combined)
+        Bind::new(g, "finish", self.ours.last_combined())
             .constants("finish", &f)
             .read("post", post)
             .read("picture", mean)
@@ -3370,7 +3605,7 @@ impl<'a> Look<'a> {
             way: 0,
         };
         let out = g.temp_buffer("picture", 12 * u64::from(size[0] * size[1]));
-        Bind::new(g, "finish", &self.ours.last)
+        Bind::new(g, "finish", &self.ours.full().last)
             .constants("finish", &f)
             .read("post", post)
             .read("picture", mean)

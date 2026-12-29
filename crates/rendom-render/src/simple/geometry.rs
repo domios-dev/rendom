@@ -948,7 +948,7 @@ fn read_sheet(path: &Path, layer: &LayerFile) -> Result<Sheet, Error> {
 impl Geometry {
     /// Compiles the passes, the film's distance function in three of them.
     pub fn new(shaders: &mut Shaders, world: &World, film: Film) -> Result<Self, Error> {
-        Self::make(shaders, world, film, true, false, None)
+        Self::make(shaders, world, film, true, false, false, None)
     }
 
     /// As [`Geometry::new`], reusing unchanged meshes, static BLASes, and mesh skins from `cache`.
@@ -958,11 +958,12 @@ impl Geometry {
         film: Film,
         cache: Option<&mut Cache>,
     ) -> Result<Self, Error> {
-        Self::make(shaders, world, film, true, false, cache)
+        Self::make(shaders, world, film, true, false, false, cache)
     }
 
     /// As [`Geometry::new_with_cache`], additionally building/caching Cluster-LOD meshlet
-    /// hierarchies for heavy static meshes (`>= 16,384` tris) when `want_meshlets` is `true` (`Way::Fast`).
+    /// hierarchies for heavy static meshes (`>= 16,384` tris) when `want_meshlets` is `true` (`Way::Fast`),
+    /// and skipping compilation of ray-traced `Way::Full` geometry shaders (`trace`/`layers`/`mask`).
     pub fn new_fast_with_cache(
         shaders: &mut Shaders,
         world: &World,
@@ -970,12 +971,12 @@ impl Geometry {
         want_meshlets: bool,
         cache: Option<&mut Cache>,
     ) -> Result<Self, Error> {
-        Self::make(shaders, world, film, true, want_meshlets, cache)
+        Self::make(shaders, world, film, true, want_meshlets, true, cache)
     }
 
     /// The same without the film's distance function and without the relief of stones: all shaders are the engine's own.
     pub fn bare(shaders: &mut Shaders, world: &World, film: Film) -> Result<Self, Error> {
-        Self::make(shaders, world, film, false, false, None)
+        Self::make(shaders, world, film, false, false, false, None)
     }
 
     /// As [`Geometry::bare`], reusing unchanged meshes and static BLASes from `cache`.
@@ -985,7 +986,7 @@ impl Geometry {
         film: Film,
         cache: Option<&mut Cache>,
     ) -> Result<Self, Error> {
-        Self::make(shaders, world, film, false, false, cache)
+        Self::make(shaders, world, film, false, false, false, cache)
     }
 
     /// Resident cache counters from opening this geometry.
@@ -999,6 +1000,7 @@ impl Geometry {
         film: Film,
         whole: bool,
         want_meshlets: bool,
+        fast_only: bool,
         mut cache: Option<&mut Cache>,
     ) -> Result<Self, Error> {
         let stone_of = |kind: &str, values: &_| if whole { stone_of(kind, values) } else { Ok(None) };
@@ -1381,12 +1383,26 @@ impl Geometry {
             shaders,
             error: None,
         };
-        let own = rendom_geometry::Geometry::new_with_cache(
-            &gpu,
-            &mut with,
-            &there,
-            cache.as_deref_mut().map(|c| &mut c.geometry),
-        );
+        let need_shadow = scene
+            .objects
+            .iter()
+            .any(|o| !o.hidden && matches!(&o.build, Build::Points { table, .. } if table.rows() > 0));
+        let own = if fast_only {
+            rendom_geometry::Geometry::new_fast_with_cache(
+                &gpu,
+                &mut with,
+                &there,
+                need_shadow,
+                cache.as_deref_mut().map(|c| &mut c.geometry),
+            )
+        } else {
+            rendom_geometry::Geometry::new_with_cache(
+                &gpu,
+                &mut with,
+                &there,
+                cache.as_deref_mut().map(|c| &mut c.geometry),
+            )
+        };
         let own = own.map_err(|error| with.error.take().unwrap_or_else(|| of_card(error)))?;
         let geom_stats = cache
             .as_deref()
@@ -1581,12 +1597,23 @@ impl Geometry {
         self.now().raster_data(passes)
     }
 
+    /// Like [`Geometry::raster_data`], skipping row ranges owned by GPU-resident instanced passes.
     pub fn raster_data_skip(
         &self,
         passes: &mut Passes,
         skip_ranges: &[(u32, u32)],
     ) -> rendom_geometry::RasterData {
         self.now().raster_data_skip(passes, skip_ranges)
+    }
+
+    /// Static per-row copy transform info (`first == u32::MAX` when not a copy).
+    pub fn copy_row_info(&self) -> Option<&[rendom_geometry::CopyRowInfo]> {
+        self.own.copy_row_info()
+    }
+
+    /// Static mesh draw triangle range `(first_triangle, solid_count, triangle_count, first_corner)` at rest.
+    pub fn mesh_draw_for_row(&self, row: u32) -> Option<(u32, u32, u32, u32)> {
+        self.own.mesh_draw_for_row(row)
     }
 
     /// Are any meshes present in this geometry?

@@ -944,6 +944,25 @@ mod numbers {
     }
 }
 
+/// How dense forests and cut-out leaves are drawn in `fast` quality.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Forest {
+    /// Exact cut-out leaf shadows everywhere and no small-plant thinning (default).
+    #[default]
+    Exact,
+    /// Direct cut-out leaf shadows within 30 m (opaque cards beyond 30 m and in sky probes)
+    /// and angular thinning of small plants below 4 px.
+    Light,
+}
+
+impl Forest {
+    /// The default mode, omitted when serialising.
+    pub fn is_exact(&self) -> bool {
+        *self == Self::Exact
+    }
+}
+
 /// What the film brings along besides the surfaces of its looks. Each function has its own
 /// Slang file, relative to the scene file; the signatures stand in `film.slang`. Without a
 /// file the engine's own is used.
@@ -962,6 +981,9 @@ pub struct Film {
     /// Static, walkable mesh that the shared ground-height field follows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fog_ground: Option<rendom_motion::wind::ObjectNames>,
+    /// How dense forests and cut-out leaves are drawn in `fast` (`"exact"` default, `"light"` faster).
+    #[serde(default, skip_serializing_if = "Forest::is_exact")]
+    pub forest: Forest,
     /// The last pass over the finished picture: a style of the engine by name, `"wash"`, or a Slang
     /// file of the film with `film_picture`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1534,5 +1556,41 @@ impl Scene {
     /// Checks every time reference, shot boundary, and key ordering against `time`.
     pub fn check_time(&self, time: &FilmTime) -> Vec<Error> {
         check_time(self, time)
+    }
+}
+
+#[cfg(test)]
+mod forest_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn scene_json(film: serde_json::Value) -> String {
+        json!({
+            "schema": SCHEMA,
+            "name": "forest_setting",
+            "frame": [16, 9],
+            "seed": 1,
+            "film": film,
+            "objects": [],
+            "shots": [{"name": "s1", "from": 0, "to": 1, "camera": [
+                {"at": 0, "pos": [0.0, -5.0, 2.0], "target": [0.0, 0.0, 1.0], "vfov": 45.0}
+            ]}]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn forest_defaults_to_exact_and_refuses_unknown_word() {
+        let def = Scene::read("default.json", &scene_json(json!({}))).unwrap();
+        assert_eq!(def.film.forest, Forest::Exact);
+
+        let exact = Scene::read("exact.json", &scene_json(json!({"forest": "exact"}))).unwrap();
+        assert_eq!(exact.film.forest, Forest::Exact);
+
+        let light = Scene::read("light.json", &scene_json(json!({"forest": "light"}))).unwrap();
+        assert_eq!(light.film.forest, Forest::Light);
+
+        let err = Scene::read("bad.json", &scene_json(json!({"forest": "cheap"}))).unwrap_err();
+        assert_eq!(err.code, "scene.invalid_value");
     }
 }

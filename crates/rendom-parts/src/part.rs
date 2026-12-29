@@ -11,9 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 const MEASURES: [&str; 8] = ["size", "self", "width", "depth", "height", "x", "y", "z"];
 
 /// Keys that place an object.
-pub(crate) const PLACE: [&str; 12] = [
-    "at", "on", "lift", "left_of", "right_of", "front_of", "behind", "gap", "align", "inside",
-    "screen", "aside",
+pub(crate) const PLACE: [&str; 13] = [
+    "at", "on", "lift", "sink", "left_of", "right_of", "front_of", "behind", "gap", "align",
+    "inside", "screen", "aside",
 ];
 
 /// The knob that each copy sets by itself.

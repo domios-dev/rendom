@@ -653,6 +653,7 @@ pub fn overview(json_mode: bool) -> Output {
     writeln!(text, "  walking person    -> rigged .glb + tracks / walk           (guide walk, making)").ok();
     writeln!(text, "  scarf, coat, flag -> rendom scene cloth dress / add        (guide wind)").ok();
     writeln!(text, "  fog, clouds, dust -> air.volume, air.cloud, ribbon         (guide air, fog)").ok();
+    writeln!(text, "  room lit by lamps -> light_zones + rendom bake light       (guide lights)").ok();
     writeln!(text, "  painted look      -> film.picture gouache|ink, paint model (guide pictures, paint)").ok();
     writeln!(text, "  from a picture    -> rendom model from-views / clean       (guide from-pictures)").ok();
     writeln!(text, "  motion (no rig)   -> tracks, wind, cloth, camera keys      (guide time, wind, camera)").ok();

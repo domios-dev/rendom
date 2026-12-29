@@ -23,12 +23,12 @@ rendom frame --at 0f
 ## Five values
 
 - `layers`: `base`, drawn `ridges`, `rock_cliff` (3D strata/cracks on slopes > `38°`), `basalt` (hex columns), `overhang`, erosion, heightmaps, `flatten`, `path`.
-- Drawn `ridges`: set `crests` points, `sharpness` (`0.98`–`1`), `spur_strength` (`0.65`–`0.85`), `concavity` (`2.1`–`2.3`), and `valley_height` `2.5` m above river height.
+- Drawn `ridges`: set `crests` points, `sharpness` (`0.98`–`1`), `spur_strength` (`0.65`–`0.85`), `concavity` (`2.1`–`2.3`), `soften` (metres rounding peaks off), `valley_height` (`2.5` m above river).
 - Dream & composed flags: `--layers` (`coast`, `rock_cliff`, `basalt`, `arch`, `hoodoo`, `floating_islands`), `--gravity`, `--skyline`, `--leading-line`, `--focus`, `--sun`.
 - Land `preset` under `material` (distinct from `guide list presets`): `dunes`, `mountain`, `canyon`, `coast`, `basalt`, `meadow`, `karst`, `coral`, `custom`.
 - `rings`, `--maps DIR`, `--scatter DIR`: bake per-ring PBR maps, `height16.png` / `masks_rgba.png` for `scene plant`, and sloped `.rtab` copy tables.
 
-Cliff over the sea: run `rendom model land --layers coast,rock_cliff --preset basalt --out cliff.glb --no-gpu`, add a `material.water` plane (`colour`, `ripple_height`) at sea level (replace or sink default `ground`), and set `calm_water` on finish when needed (`rendom guide speed`). For a real DEM range pass `--from-heightmap dem16.png --size 26000,26000 --relief 2650 --preset mountain --out mountain.glb --maps maps`. All options: `rendom help model land`.
+Cliff over the sea: run `rendom model land --layers coast,rock_cliff --preset basalt --out cliff.glb --no-gpu`, add a `material.water` plane (`colour`, `ripple_height`) at sea level (replace or sink default `ground`), and set `calm_water` on finish when needed (`rendom guide speed`). Place objects on sculpted land with `on=<name> at=[x,y] sink=0.2`, and query elevation with `rendom probe <name> --xy X,Y`. For a real DEM range pass `--from-heightmap dem16.png --size 26000,26000 --relief 2650 --preset mountain --out mountain.glb --maps maps`. All options: `rendom help model land`.
 
 ## Picture
 

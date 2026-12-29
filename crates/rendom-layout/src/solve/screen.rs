@@ -6,6 +6,7 @@ use super::places::object_place_refs;
 use super::world_half_extents;
 use crate::camera::solve_screen_x;
 use crate::spec::LayoutObject;
+use crate::surface::{SurfaceSampler, resolve_entity_surface_z};
 use rendom_core::{Error, Failure, Name, Strikes};
 use rendom_scene::Shot;
 use std::collections::{BTreeMap, BTreeSet};
@@ -87,6 +88,7 @@ fn entity_bounds_phase3(
     shots: &[Shot],
     strikes: &Strikes,
     aspect: f64,
+    surfaces: Option<&dyn SurfaceSampler>,
     stack: &mut Vec<Name>,
     centres: &mut BTreeMap<Name, [f64; 3]>,
 ) -> Result<([f64; 3], [f64; 3]), Error> {
@@ -104,6 +106,7 @@ fn entity_bounds_phase3(
                 shots,
                 strikes,
                 aspect,
+                surfaces,
                 stack,
                 centres,
             )?;
@@ -126,6 +129,7 @@ fn entity_bounds_phase3(
             shots,
             strikes,
             aspect,
+            surfaces,
             stack,
             centres,
         )?;
@@ -150,6 +154,7 @@ pub(crate) fn solve_object_phase3(
     shots: &[Shot],
     strikes: &Strikes,
     aspect: f64,
+    surfaces: Option<&dyn SurfaceSampler>,
     stack: &mut Vec<Name>,
     centres: &mut BTreeMap<Name, [f64; 3]>,
 ) -> Result<[f64; 3], Error> {
@@ -182,6 +187,7 @@ pub(crate) fn solve_object_phase3(
 
     let mut fallback_on: Option<Name> = None;
     let mut fallback_neighbour: Option<Name> = None;
+    let mut on_hi_z: Option<f64> = None;
 
     macro_rules! bounds_of {
         ($target:expr) => {
@@ -195,16 +201,19 @@ pub(crate) fn solve_object_phase3(
                 shots,
                 strikes,
                 aspect,
+                surfaces,
                 stack,
                 centres,
             )?
         };
     }
 
+    let lift = o.lift.unwrap_or(0.0) + inherited_lifts.get(name).copied().unwrap_or(0.0);
+    let sink = o.sink.unwrap_or(0.0);
     if let Some(ref target) = o.on {
         let (_, thi) = bounds_of!(target);
-        let lift = o.lift.unwrap_or(0.0) + inherited_lifts.get(name).copied().unwrap_or(0.0);
-        c[2] = thi[2] + he[2] + lift;
+        on_hi_z = Some(thi[2]);
+        c[2] = thi[2] + he[2] + lift - sink;
         fallback_on = Some(target.clone());
     }
 
@@ -301,6 +310,56 @@ pub(crate) fn solve_object_phase3(
     c[0] += aside_x;
     if let Some(&dx) = x_shifts.get(name) {
         c[0] += dx;
+    }
+
+    if let Some(ref target) = o.on {
+        let fallback_z = on_hi_z.expect("on target resolved above");
+        let new_z = resolve_entity_surface_z(
+            target,
+            obj_map,
+            group_members,
+            sizes,
+            centres,
+            surfaces,
+            c[0],
+            c[1],
+            fallback_z,
+        ) + he[2]
+            + lift
+            - sink;
+        if let Some(ref screen) = o.screen
+            && (new_z - c[2]).abs() > 1e-4
+        {
+            c[2] = new_z;
+            let tick = screen.at.resolve(strikes)?;
+            let cam = camera_at_tick(shots, strikes, tick)?;
+            c[0] = solve_screen_x(
+                name.as_str(),
+                c[1],
+                c[2],
+                s,
+                rendom_scene::turn_from_angles(o.yaw, o.pitch, o.roll),
+                screen.x,
+                &cam,
+                aspect,
+            )? + aside_x
+                + x_shifts.get(name).copied().unwrap_or(0.0);
+            c[2] = resolve_entity_surface_z(
+                target,
+                obj_map,
+                group_members,
+                sizes,
+                centres,
+                surfaces,
+                c[0],
+                c[1],
+                fallback_z,
+            ) + he[2]
+                + lift
+                - sink;
+        } else {
+            c[2] = new_z;
+        }
     }
 
     stack.pop();
