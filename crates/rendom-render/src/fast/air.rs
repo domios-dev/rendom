@@ -126,7 +126,7 @@ pub(crate) struct FroxelOutputs {
     pub ribbons: ImageId,
 }
 
-/// Tiny 1x1 / 1x1x1 neutral textures bound to `shade.slang` when `FroxelAir` is inactive,
+/// Tiny 1x1 / 1x1x2 neutral textures bound to `shade.slang` when `FroxelAir` is inactive,
 /// so toggling `froxel` never recompiles `shade.slang`.
 pub(crate) struct FroxelDummy {
     scatter: Image,
@@ -150,8 +150,9 @@ impl FroxelDummy {
         Ok(Self {
             scatter: upload_tiny(
                 "air dummy scatter",
-                ImageDesc::volume(1, 1, 1, Format::Rgba16Float),
-                &[0u8, 0, 0, 0, 0, 0, 0x00, 0x3c],
+                // Two layers: an image one layer deep counts as flat, and the shader reads a volume.
+                ImageDesc::volume(1, 1, 2, Format::Rgba16Float),
+                &[0u8, 0, 0, 0, 0, 0, 0x00, 0x3c, 0, 0, 0, 0, 0, 0, 0x00, 0x3c],
             )?,
             cloud: upload_tiny(
                 "air dummy cloud",
@@ -315,12 +316,13 @@ impl FroxelAir {
             gpu.submit(cmd).map_err(gpu_err)?;
             Ok(img)
         };
-        // Pre-initialized 1x1 / 1x1x1 neutral fallback textures (zero graph read-before-write errors
+        // Pre-initialized 1x1 / 1x1x2 neutral fallback textures (zero graph read-before-write errors
         // when a scene uses only froxels OR only clouds/valley-steam!).
         let dummy_scatter = upload_tiny(
             "air dummy scatter",
-            ImageDesc::volume(1, 1, 1, Format::Rgba16Float),
-            &[0u8, 0, 0, 0, 0, 0, 0x00, 0x3c], // (0, 0, 0, 1.0f16)
+            // Two layers: an image one layer deep counts as flat, and the shader reads a volume.
+            ImageDesc::volume(1, 1, 2, Format::Rgba16Float),
+            &[0u8, 0, 0, 0, 0, 0, 0x00, 0x3c, 0, 0, 0, 0, 0, 0, 0x00, 0x3c], // (0, 0, 0, 1.0f16)
         )?;
         let dummy_cloud = upload_tiny(
             "air dummy cloud",
