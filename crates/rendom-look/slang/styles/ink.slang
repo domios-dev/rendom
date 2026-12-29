@@ -442,8 +442,13 @@ float3 shade_part(int2 p, Part part, float3 way, float3 paper_col, out float sur
     float alb_max = max(alb_srgb.r, max(alb_srgb.g, alb_srgb.b));
     float alb_min = min(alb_srgb.r, min(alb_srgb.g, alb_srgb.b));
     float alb_sat = (alb_max - alb_min) / max(alb_max, 1e-3);
-    float dark_thresh = lerp(0.14, 0.29, outdoor_air);
-    float dark_mat = 1.0 - smoothstep(dark_thresh - 0.03, dark_thresh + 0.03, alb_val);
+    float raw_alb_v = max(alb_raw_srgb.r, max(alb_raw_srgb.g, alb_raw_srgb.b));
+    float macro_alb_v = max(ms.albedo_srgb.r, max(ms.albedo_srgb.g, ms.albedo_srgb.b));
+    float sharp_seam = smoothstep(0.16, 0.28, macro_alb_v - raw_alb_v);
+    float indoor_alb_v = lerp(macro_alb_v, raw_alb_v, sharp_seam);
+    float dark_thresh = lerp(0.185, 0.29, outdoor_air);
+    float alb_dark_val = lerp(indoor_alb_v, alb_val, outdoor_air);
+    float dark_mat = 1.0 - smoothstep(dark_thresh - 0.012, dark_thresh + 0.012, alb_dark_val);
 
     // THE ONE ACCENT COLOUR: strictly on true red/crimson/coral focal subjects or emitters (stays warm even behind the wave!).
     float red_dom = alb_srgb.r - max(alb_srgb.g, alb_srgb.b);
@@ -489,7 +494,7 @@ float3 shade_part(int2 p, Part part, float3 way, float3 paper_col, out float sur
         // broad lit mid-tone dark grey (or jade/moss), and crisp sky/sun-catching lighter bevels (or yellow-green),
         // plus sparse deep vertical cracks as dark ink accents. ZERO airbrush smears, ZERO whorls!
         float3 col_shadow = ink_col;
-        float3 col_mid    = w_mask > 0.5 ? lerp(wash_col, ink_col, 0.30) : lerp(wash_col, ink_col, 0.46);
+        float3 col_mid    = w_mask > 0.5 ? lerp(wash_col, ink_col, 0.30) : lerp(wash_col, ink_col, lerp(0.76, 0.46, outdoor_air));
         float3 col_light  = w_mask > 0.5 ? lerp(wash_col, bright_col, 0.65) : bright_col;
 
         if (bright_of(alb_raw_srgb) < 0.005)
