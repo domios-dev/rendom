@@ -2255,7 +2255,7 @@ impl<'a> Fast<'a> {
         }
 
         if let Some(ref foliage) = self.foliage {
-            foliage.record(&mut passes, &moment, size, hits, mean_image);
+            foliage.record(&mut passes, &moment, size, hits, shown, linear, share, mean_image);
         }
 
         // 5. 3-Ring Rgba16Float Combined Bloom -> Hardware-Sampled Fast Finish.

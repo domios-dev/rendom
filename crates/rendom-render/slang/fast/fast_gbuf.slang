@@ -24,7 +24,6 @@ struct FastHit
     uint colour_packed;  // 10-bit rounded RGB + 2-bit range shift (1, 2, 4, 16)
 };
 
-#ifndef FAST_HIT_ONLY
 // 24 bytes vs 56 bytes for full `Shown`.
 struct FastShown
 {
@@ -33,7 +32,6 @@ struct FastShown
     uint normal_oct;         // 16-bit signed octahedral normal
     uint mirror_chalk_lamp;  // bits 0..7: mirror unorm8; 8..15: chalk unorm8; 16..31: is_lamp
 };
-#endif
 
 // --- 16-bit octahedral normal encoding (<1.5e-4 rad error, identical to meshes.rs fold()) ---
 uint fastPackOct16(float3 n)

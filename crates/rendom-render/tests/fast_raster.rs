@@ -2208,3 +2208,192 @@ fn fast_bounce_closed_room_blocks_outdoor_sky() {
     );
     GPU.check().unwrap();
 }
+
+/// Packs a minimal GLB mesh with `asset.extras.rendom.foliage` (`rendom.foliage/1`) so `FastFoliage` claims it.
+fn pack_foliage_tree_glb() -> Vec<u8> {
+    let pos: &[[f32; 3]] = &[
+        [-0.5, 0.0, -0.5], [0.5, 0.0, -0.5], [0.5, 0.0, 0.5], [-0.5, 0.0, 0.5],
+        [-0.35, 1.0, -0.35], [0.35, 1.0, -0.35], [0.35, 1.0, 0.35], [-0.35, 1.0, 0.35],
+    ];
+    let nrm: &[[f32; 3]] = &[
+        [-0.7, 0.2, -0.7], [0.7, 0.2, -0.7], [0.7, 0.2, 0.7], [-0.7, 0.2, 0.7],
+        [-0.6, 0.7, -0.6], [0.6, 0.7, -0.6], [0.6, 0.7, 0.6], [-0.6, 0.7, 0.6],
+    ];
+    let idx: &[u32] = &[
+        0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5,
+        2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7,
+        4, 5, 6, 4, 6, 7, 0, 3, 2, 0, 2, 1,
+    ];
+    let mut bin = Vec::new();
+    let p_off = bin.len();
+    for p in pos {
+        for v in p { bin.extend_from_slice(&v.to_le_bytes()); }
+    }
+    let p_len = bin.len() - p_off;
+    let n_off = bin.len();
+    for n in nrm {
+        for v in n { bin.extend_from_slice(&v.to_le_bytes()); }
+    }
+    let n_len = bin.len() - n_off;
+    let i_off = bin.len();
+    for &i in idx { bin.extend_from_slice(&i.to_le_bytes()); }
+    let i_len = bin.len() - i_off;
+    while !bin.len().is_multiple_of(4) { bin.push(0); }
+
+    let gltf = json!({
+        "asset": {
+            "version": "2.0",
+            "extras": {
+                "rendom": {
+                    "foliage": {
+                        "schema": "rendom.foliage/1",
+                        "kind": "tree",
+                        "seed": 1,
+                        "stiffness": 1.0,
+                        "damping": 0.4,
+                        "flutter_hz": 3.0,
+                        "pale_underside": 0.1,
+                        "foliage_materials": [0],
+                        "wood_materials": [],
+                        "branches": []
+                    }
+                }
+            }
+        },
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "materials": [{
+            "name": "canopy",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.10, 0.55, 0.14, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.85
+            }
+        }],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1}, "indices": 2, "material": 0}]}],
+        "buffers": [{"byteLength": bin.len()}],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": p_off, "byteLength": p_len},
+            {"buffer": 0, "byteOffset": n_off, "byteLength": n_len},
+            {"buffer": 0, "byteOffset": i_off, "byteLength": i_len}
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": pos.len(), "type": "VEC3",
+             "min": [-0.5, 0.0, -0.5], "max": [0.5, 1.0, 0.5]},
+            {"bufferView": 1, "componentType": 5126, "count": nrm.len(), "type": "VEC3"},
+            {"bufferView": 2, "componentType": 5125, "count": idx.len(), "type": "SCALAR"}
+        ]
+    });
+    let mut jbytes = gltf.to_string().into_bytes();
+    while !jbytes.len().is_multiple_of(4) { jbytes.push(b' '); }
+    let total = 12 + 8 + jbytes.len() + 8 + bin.len();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&(jbytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"JSON");
+    out.extend_from_slice(&jbytes);
+    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"BIN\0");
+    out.extend_from_slice(&bin);
+    out
+}
+
+#[test]
+fn foliage_copies_high_above_ground_stay_visible_in_plain_fast_and_gouache() {
+    // Regression test: Build::Copies of models with rendom.foliage/1 perched high (z = +72 m)
+    // must remain visible in both plain `fast` AND under a `film.picture` style (`gouache`).
+    let dir = tempfile::tempdir().unwrap();
+    let glb = pack_foliage_tree_glb();
+    std::fs::write(dir.path().join("pine.glb"), &glb).unwrap();
+    let glb_digest = Digest::of(&glb).to_string();
+
+    let tbl = json!({
+        "schema": "rendom.table/1",
+        "maker": {"script": "test_high_foliage", "parameters": {}, "digest": "0".repeat(64)},
+        "columns": {
+            "id": {"u32": [1, 2, 3, 4]},
+            "rest_place": {"vec3": [[-14.0, 0.0, 0.0], [-5.0, 1.0, 1.0], [5.0, -1.0, 0.5], [14.0, 0.0, -0.5]]},
+            "rest_turn": {"turn": [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.2, 0.98], [0.0, 0.0, -0.2, 0.98], [0.0, 0.0, 0.0, 1.0]]},
+            "scale": {"f32": [1.0, 1.15, 1.1, 0.95]}
+        }
+    }).to_string();
+    std::fs::write(dir.path().join("trees.json"), &tbl).unwrap();
+    let tbl_digest = Digest::of(tbl.as_bytes()).to_string();
+
+    let build_scene = |with_gouache: bool| {
+        let mut sc = json!({
+            "schema": "rendom.scene/1",
+            "name": if with_gouache { "high_foliage_gouache" } else { "high_foliage_plain" },
+            "frame": [320, 180],
+            "seed": 3,
+            "looks": {
+                "earth": {"kind": "material.plain", "values": {"colour": [0.45, 0.42, 0.38], "roughness": 0.9}},
+                "canopy": {"kind": "material.plain", "values": {"colour": [0.10, 0.55, 0.14], "roughness": 0.85}},
+                "sun": {"kind": "light.key", "values": {"colour": [1.0, 0.96, 0.88], "direction": [-0.5, -0.4, 0.76], "strength": 2.4}},
+                "sky": {"kind": "light.sky", "values": {"low": [0.45, 0.55, 0.72], "high": [0.22, 0.36, 0.64], "fill": [0.08, 0.10, 0.12]}},
+                "finish": {"kind": "picture.finish", "values": {"bloom": 0.0, "grain": 0.0}}
+            },
+            "models": {
+                "pine": [{
+                    "name": "pine_body", "class": "free", "size": [11.0, 11.0, 12.0], "at": [0.0, 0.0, 0.0],
+                    "look": "canopy", "size_reason": "foliage canopy copy",
+                    "build": {"kind": "mesh", "file": "pine.glb", "digest": glb_digest}
+                }]
+            },
+            "objects": [
+                {"name": "ground", "class": "stage", "size": [400.0, 400.0, 1.0], "at": [0.0, 100.0, -0.5], "look": "earth"},
+                {"name": "crown_trees", "class": "free", "size": [42.0, 16.0, 16.0], "at": [0.0, 110.0, 72.0],
+                 "look": "canopy", "size_reason": "high altitude foliage copies",
+                 "build": {"kind": "copies", "of": ["pine"], "table": {"file": "trees.json", "digest": tbl_digest}}}
+            ],
+            "shots": [{"name": "s1", "from": 0, "to": 1, "shutter": 0, "camera": [
+                {"at": 0, "pos": [0.0, 0.0, 2.2], "target": [0.0, 110.0, 56.0], "vfov": 48.0}
+            ]}]
+        });
+        if with_gouache {
+            sc["film"] = json!({"picture": "gouache"});
+        }
+        sc
+    };
+
+    let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+    let count_non_sky = |rgba: &[u8]| -> usize {
+        // Sky is uniform blue-ish at top corners (0,0); trees in the center-upper band differ sharply in chroma/luma.
+        let (sr, sg, sb) = (rgba[0] as i32, rgba[1] as i32, rgba[2] as i32);
+        let mut hits = 0usize;
+        for y in 0..140 {
+            for x in 0..320 {
+                let p = (y * 320 + x) * 4;
+                let dr = (rgba[p] as i32 - sr).abs();
+                let dg = (rgba[p + 1] as i32 - sg).abs();
+                let db = (rgba[p + 2] as i32 - sb).abs();
+                if dr + dg + db > 45 {
+                    hits += 1;
+                }
+            }
+        }
+        hits
+    };
+
+    for (label, with_gouache) in [("plain fast", false), ("gouache fast", true)] {
+        let path = dir.path().join(if with_gouache { "gouache.json" } else { "plain.json" });
+        std::fs::write(&path, build_scene(with_gouache).to_string()).unwrap();
+        let scene = Scene::load_file(&path).unwrap();
+        let film = Film { scene: &scene, time: &time, folder: dir.path() };
+        let q = Quality { size: scene.frame, ..Quality::named(Quality::FAST).unwrap() };
+        let mut r = Renderer::new(&GPU, film, &q).unwrap();
+        r.set_picture_out(rendom_render::PictureOut::Rgba8).unwrap();
+        let s = r.start(0).unwrap();
+        let mut rgba = Vec::new();
+        r.finish_rgba8(s, &mut rgba).unwrap();
+        let tree_px = count_non_sky(&rgba);
+        assert!(
+            tree_px >= 400,
+            "{label}: high-altitude (z=+72m) rendom.foliage/1 Build::Copies disappeared (only {tree_px} non-sky px)"
+        );
+    }
+    GPU.check().unwrap();
+}

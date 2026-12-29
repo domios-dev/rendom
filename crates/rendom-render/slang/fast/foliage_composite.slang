@@ -1,15 +1,29 @@
-// Composites HDR instanced foliage onto `mean_image` using exact view-axis depth comparison
-// against `hits`, and casts 12-tap IGN-rotated Poisson-disk soft PCF swaying forest shadows
-// onto ground/terrain pixels (zero square texel blocks up close, soft penumbra everywhere).
+// Composites HDR instanced foliage onto `mean_image` AND updates `hits`/`shown`/`linear_out`/`out_share`
+// using exact view-axis depth comparison so film.picture styles (gouache, ink, etc.) see every foliage pixel
+// with full world position, normal, albedo, roughness, object ID, and swaying canopy shadows.
 import hit;
 #include "foliage_common.slang"
-#define FAST_HIT_ONLY 1
+#define FAST_HIT_ONLY
 #include "fast_gbuf.slang"
+
+struct CompositePush
+{
+    uint write_style;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+[[vk::push_constant]] ConstantBuffer<CompositePush> cpush;
 
 ConstantBuffer<FoliageCam> cam;
 ConstantBuffer<FoliageLight> light;
-StructuredBuffer<FastHit> hits;
+RWStructuredBuffer<FastHit> hits;
+RWStructuredBuffer<FastShown> shown;
+RWStructuredBuffer<float3> linear_out;
+RWStructuredBuffer<float> out_share;
 Texture2D<float4> foliage_color;
+Texture2D<float4> foliage_albedo;
+Texture2D<uint2> foliage_meta;
 Texture2D<float> foliage_depth;
 Texture2D<float> foliage_shadow;
 SamplerState fol_sampler;
@@ -49,7 +63,37 @@ void main(uint3 id : SV_DispatchThreadID)
     if (has_fol && fol_d < scene_d)
     {
         float4 fc = foliage_color.Load(int3(px, 0));
+        float4 ar = foliage_albedo.Load(int3(px, 0));
+        uint2 meta = foliage_meta.Load(int3(px, 0));
         mean_image[px] = float4(fc.rgb, 1.0);
+
+        // Reconstruct exact world-space hit matching folProjectWorld().
+        float2 uv = (float2(px) + 0.5) / float2(float(cam.width), float(cam.height));
+        float rx = (2.0 * uv.x - 1.0) / cam.inv_half_x + cam.shift_x;
+        float ry = (1.0 - 2.0 * uv.y) / cam.inv_half_y + cam.shift_y;
+        float3 place = cam.eye + (cam.forward + cam.right * rx + cam.up * ry) * fol_d;
+
+        FastHit nh;
+        nh.place = place;
+        nh.distance = length(place - cam.eye);
+        nh.normal_oct = meta.x;
+        nh.object = meta.y;
+        nh.row = NO_PIECE;
+        nh.colour_packed = fastPackRgb10E2(ar.xyz);
+        hits[at] = nh;
+
+        FastShown ns;
+        ns.colour_rough = fastPackHalf4(ar);
+        ns.glow_metal = uint2(0u, 0u);
+        ns.normal_oct = meta.x;
+        ns.mirror_chalk_lamp = 0u;
+        shown[at] = ns;
+
+        if (cpush.write_style != 0u)
+        {
+            linear_out[at] = fc.rgb;
+            out_share[at] = 1.0;
+        }
         return;
     }
 
@@ -86,6 +130,10 @@ void main(uint3 id : SV_DispatchThreadID)
                     float4 cur = mean_image[px];
                     float shade = lerp(0.32, 1.0, vis);
                     mean_image[px] = float4(cur.rgb * shade, cur.a);
+                    if (cpush.write_style != 0u)
+                    {
+                        linear_out[at] *= shade;
+                    }
                 }
             }
         }

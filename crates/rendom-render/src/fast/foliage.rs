@@ -138,6 +138,13 @@ struct IndirectEntry {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct CompositePush {
+    write_style: u32,
+    _pad: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct IndirectParams {
     entry_count: u32,
     max_per_bucket: u32,
@@ -1060,7 +1067,7 @@ impl FastFoliage {
                 instances.push(FoliageInstance {
                     place_scale: [rest.rest_place[0], rest.rest_place[1], rest.rest_place[2], sc],
                     turn: rest.rest_turn,
-                    colour_meta: [pack_tint(tint), sp_id, rest.seed, 0],
+                    colour_meta: [pack_tint(tint), sp_id, rest.seed, group.object.0],
                 });
             }
         }
@@ -1158,7 +1165,7 @@ impl FastFoliage {
                 name,
                 vertex: vs,
                 fragment: fs,
-                color_formats: &[Format::Rgba16Float],
+                color_formats: &[Format::Rgba16Float, Format::Rgba16Float, Format::Rg32Uint],
                 depth_format: Some(Format::Depth32Float),
                 samples: 1,
                 cull_back: false,
@@ -1256,13 +1263,18 @@ impl FastFoliage {
     }
 
     /// Records GPU culling, indirect draw generation, 2048² swaying sun shadow pass,
-    /// Near/Middle/Far-Voxel/Impostor color pass, and HDR depth-aware composite onto `mean_image`.
+    /// Near/Middle/Far-Voxel/Impostor color + G-buffer pass, and HDR depth-aware composite onto
+    /// `mean_image`, `hits`, `shown`, and (when a style is active) `linear` / `share`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record(
         &self,
         passes: &mut Passes,
         moment: &Moment,
         size: [u32; 2],
         hits: BufferId,
+        shown: BufferId,
+        linear: BufferId,
+        share: Option<BufferId>,
         mean_image: ImageId,
     ) {
         let camera = moment.camera();
@@ -1393,8 +1405,8 @@ impl FastFoliage {
         let direct_cmds = passes.temp_buffer("foliage direct cmds", u64::from(self.entry_count) * 16);
 
         // Pass 1: GPU frustum culling + screen-coverage LOD classification.
-        // Scale pixel thresholds proportionally at 4K so LOD switching happens at consistent world distances!
-        let res_scale = (size[1] as f32 / 1080.0).max(0.75);
+        // Scale pixel thresholds proportionally with height so LOD switching & low-res previews stay consistent.
+        let res_scale = (size[1] as f32 / 1080.0).max(0.15);
         let cparams = CullParams {
             instance_count: self.instance_count,
             species_count: self.species_count,
@@ -1503,6 +1515,14 @@ impl FastFoliage {
             "foliage color",
             ImageDesc::new(size[0], size[1], Format::Rgba16Float),
         );
+        let fol_albedo = passes.temp_image(
+            "foliage albedo",
+            ImageDesc::new(size[0], size[1], Format::Rgba16Float),
+        );
+        let fol_meta = passes.temp_image(
+            "foliage meta",
+            ImageDesc::new(size[0], size[1], Format::Rg32Uint),
+        );
         let fol_depth = passes.temp_image(
             "foliage depth",
             ImageDesc::new(size[0], size[1], Format::Depth32Float),
@@ -1510,6 +1530,8 @@ impl FastFoliage {
         let mut rp = passes
             .render_pass("foliage draw", size[0], size[1])
             .color_clear(fol_color, ClearColor::Float([0.0, 0.0, 0.0, 0.0]))
+            .color_clear(fol_albedo, ClearColor::Float([0.0, 0.0, 0.0, 0.0]))
+            .color_clear(fol_meta, ClearColor::Uint([0, 0, 0, 0]))
             .depth_clear(fol_depth, 0.0);
 
         // Tier 0: Near LOD mesh parts across all species (solid wood sorted before MASK foliage).
@@ -1682,13 +1704,32 @@ impl FastFoliage {
         }
         rp.finish();
 
-        // Pass 5: Depth-aware HDR composite onto `mean_image` + bent canopy ground shadows.
-        passes
+        // Pass 5: Depth-aware HDR composite onto `mean_image` + G-buffer (`hits`/`shown`/`linear`/`share`).
+        let cpush = CompositePush {
+            write_style: u32::from(share.is_some()),
+            _pad: [0; 3],
+        };
+        let unused_share = if share.is_none() {
+            Some(passes.temp_buffer("foliage share unused", 16))
+        } else {
+            None
+        };
+        let mut comp = passes
             .pass("foliage composite", &self.composite_kernel)
+            .constants("cpush", &cpush)
             .constants("cam", &cam)
             .constants("light", &light)
-            .read("hits", hits)
-            .read("foliage_color", fol_color)
+            .update("hits", hits)
+            .update("shown", shown)
+            .update("linear_out", linear);
+        if let Some(share_buf) = share {
+            comp = comp.update("out_share", share_buf);
+        } else {
+            comp = comp.write("out_share", unused_share.unwrap());
+        }
+        comp.read("foliage_color", fol_color)
+            .read("foliage_albedo", fol_albedo)
+            .read("foliage_meta", fol_meta)
             .read("foliage_depth", fol_depth)
             .read("foliage_shadow", shadow_map)
             .sampler("fol_sampler", Filter::Linear)
