@@ -208,14 +208,12 @@ float3 ink_water(int2 p, Part part, float3 way, float3 paper_col)
     // Helper colour for calm bare-paper sea with slow-drifting dry-ink strokes.
     float3 calm_ink  = filmValue3(LOOK_INK);
     float3 calm_wash = filmValue3(LOOK_WASH);
-    float2 s_calm_env = float2(max(24.0, px_m * 200.0), max(3.6, y_px_m * 4.5));
-    float2 s_calm_sw  = float2(max(12.0, px_m * 120.0), max(1.4, y_px_m * 2.8));
-    float2 s_calm_tr  = float2(max(2.4,  px_m * 14.0),  max(0.28, y_px_m * 1.9));
-    float calm_env = smoothstep(0.12, 0.72, ink_flow_noise(w_pos - n.xy * 2.0, float2(1.1, 0.28), t, 4.8, s_calm_env, 73u));
-    float calm_sw  = ink_flow_noise(w_pos - n.xy * 2.4 + float2(7.3, -4.1), float2(1.8, -0.45), t, 3.6, s_calm_sw, 83u);
-    float calm_tr  = ink_flow_noise(w_pos - n.xy * 2.4 + float2(-5.1, 8.7), float2(2.2, -0.35), t, 2.2, s_calm_tr, 89u);
-    float calm_ew  = lerp(0.008, 0.12, smoothstep(0.55, 2.6, d_rel));
-    float calm_dry = smoothstep(0.30 - calm_ew, 0.30 + calm_ew, calm_sw * 0.78 + calm_tr * 0.28 + slope * 0.40) * calm_env * (1.0 - smoothstep(1.6, 4.8, d_rel));
+    float2 s_calm_env = float2(max(36.0, px_m * 240.0), max(5.5, y_px_m * 4.5));
+    float2 s_calm_sw  = float2(max(22.0, px_m * 150.0), max(2.2, y_px_m * 2.8));
+    float calm_env = smoothstep(0.12, 0.72, ink_flow_noise(w_pos - n.xy * 2.0, float2(0.75, 0.20), t, 7.2, s_calm_env, 73u));
+    float calm_sw  = ink_flow_noise(w_pos - n.xy * 2.4 + float2(7.3, -4.1), float2(1.15, -0.28), t, 5.4, s_calm_sw, 83u);
+    float calm_ew  = lerp(0.012, 0.16, smoothstep(0.55, 2.6, d_rel));
+    float calm_dry = smoothstep(0.32 - calm_ew, 0.32 + calm_ew, calm_sw + slope * 0.45) * calm_env * (1.0 - smoothstep(1.6, 4.8, d_rel));
     float3 calm_col = lerp(paper_col, calm_wash, refl_wash);
     calm_col = lerp(calm_col, lerp(calm_wash, calm_ink, 0.35), calm_dry * 0.44);
 
@@ -270,35 +268,35 @@ float3 ink_water(int2 p, Part part, float3 way, float3 paper_col)
 
     // Wave-aligned flowing coordinates: stretched long across the wave lines, short in depth,
     // gently pulled up into crests and streaming back off them (never marbled soup!).
+    // Calm trailing sea drifts at half speed after the wave passes, and at one-third speed near the camera.
+    float near_slow = lerp(0.32, 1.0, smoothstep(0.10, 0.55, d_rel));
     float2 warp_uv = w_pos - n.xy * float2(1.5, 2.0) - dir_r * (h * 2.0);
     float2 s_warp = float2(max(28.0, px_m * 48.0), max(5.2, y_px_m * 3.8));
-    float curl_x = ink_flow_noise(warp_uv, -dir_r * (2.0 + 3.0 * active_front) + float2(0.8, 0.0), t, 2.6, s_warp, 401u);
-    float curl_y = ink_flow_noise(warp_uv + float2(21.7, -13.4), -dir_r * (2.0 + 3.0 * active_front) - float2(0.8, 0.0), t, 2.6, s_warp, 409u);
+    float2 curl_v_base = -dir_r * (0.85 * near_slow + 3.0 * active_front);
+    float curl_x = ink_flow_noise(warp_uv, curl_v_base + float2(0.38, 0.0) * near_slow, t, 5.6, s_warp, 401u);
+    float curl_y = ink_flow_noise(warp_uv + float2(21.7, -13.4), curl_v_base - float2(0.38, 0.0) * near_slow, t, 5.6, s_warp, 409u);
     float2 flowed_uv = warp_uv + float2(curl_x * 3.4, curl_y * (0.85 + 0.75 * slope));
 
-    // Two speeds: BIG shapes move SLOW (calm but never still even after 7 s);
-    // SMALL shapes and torn edges move QUICKER, streaming back off breaking crests.
-    // Scales adapt down smoothly near the camera so close-up strokes keep crisp torn brush edges at every distance!
-    float2 s_big   = float2(max(32.0, px_m * 62.0), max(3.6, y_px_m * 4.0));
-    float2 s_small = float2(max(11.0, px_m * 28.0), max(1.2, y_px_m * 2.6));
-    float2 s_torn  = float2(max(2.6,  px_m * 11.0), max(0.28, y_px_m * 1.9));
-    float2 s_fine  = float2(max(0.95, px_m * 5.2),  max(0.11, y_px_m * 1.35));
+    // Broad strokes and tearing kept calm and monumental at every distance (no added small teeth near camera;
+    // only `edge_w` sharpens near the camera so every broad stroke keeps a crisp torn edge!).
+    float2 s_big   = float2(max(44.0, px_m * 66.0), max(4.5, y_px_m * 4.0));
+    float2 s_small = float2(max(20.0, px_m * 32.0), max(2.1, y_px_m * 2.8));
+    float2 s_torn  = float2(max(9.0,  px_m * 15.0), max(0.95, y_px_m * 2.1));
 
-    float2 vel_big   = -dir_r * (1.2 + 2.4 * active_front) + float2(0.65, -0.18);
-    float2 vel_small = -dir_r * (3.0 + 7.5 * active_front + 6.5 * back_slope) + float2(1.4, -0.35);
-    float2 vel_torn  = -dir_r * (4.2 + 8.5 * active_front + 7.0 * back_slope) - float2(1.2, 0.25);
+    float2 vel_big   = (-dir_r * 0.55 + float2(0.30, -0.08)) * near_slow - dir_r * (2.4 * active_front);
+    float2 vel_small = (-dir_r * 1.25 + float2(0.60, -0.15)) * near_slow - dir_r * (7.5 * active_front + 6.5 * back_slope);
+    float2 vel_torn  = (-dir_r * 1.65 - float2(0.50, -0.10)) * near_slow - dir_r * (8.5 * active_front + 7.0 * back_slope);
 
-    float f_big   = ink_flow_noise(flowed_uv, vel_big, t, 3.8, s_big, 419u);
-    float f_small = ink_flow_noise(flowed_uv + float2(17.3, -9.1), vel_small, t, 1.35, s_small, 433u);
-    float f_torn  = ink_flow_noise(flowed_uv + float2(-11.4, 6.8), vel_torn, t, 0.95, s_torn, 439u);
-    float f_fine  = ink_flow_noise(flowed_uv + float2(5.7, -14.3), vel_torn * 1.15, t, 0.80, s_fine, 449u);
+    float f_big   = ink_flow_noise(flowed_uv, vel_big, t, 8.4, s_big, 419u);
+    float f_small = ink_flow_noise(flowed_uv + float2(17.3, -9.1), vel_small, t, 4.6, s_small, 433u);
+    float f_torn  = ink_flow_noise(flowed_uv + float2(-11.4, 6.8), vel_torn, t, 3.8, s_torn, 439u);
 
-    // Calm sea behind the wave: light two-tone jade + ~1/3 bare paper gaps in between, crisp torn borders at EVERY distance!
-    // Reflections of island & foreground rocks feed directly into brush load so darkened areas follow crisp horizontal torn strokes
+    // Calm sea behind the wave: broad light two-tone jade + ~1/3 bare paper gaps in between, crisp borders at EVERY distance!
+    // Reflections of island & foreground rocks feed directly into brush load so darkened areas follow crisp horizontal strokes
     // (zero blurry shadow smudges and zero vertical shadow bars!).
     float near_origin = 1.0 - smoothstep(8.0, 115.0, r);
-    float wash_v = f_big * 0.54 + f_small * 0.28 + f_torn * 0.24 + f_fine * 0.14 + near_origin * 0.08 + refl_wash * 0.30;
-    float edge_w = lerp(0.0005, 0.018, smoothstep(0.55, 2.6, d_rel));
+    float wash_v = f_big * 0.56 + f_small * 0.32 + f_torn * 0.30 + near_origin * 0.08 + refl_wash * 0.24;
+    float edge_w = lerp(0.0006, 0.022, smoothstep(0.55, 2.6, d_rel));
     // On the raised hero crest body (`h > 0.20 m`), close bare-paper gaps so the crest's back is BOLD JADE below the lip!
     float on_crest   = smoothstep(0.14, 0.42, h_rel);
     float tone1_mask = saturate(max(smoothstep(-0.18 - edge_w, -0.18 + edge_w, wash_v), on_crest));
@@ -333,14 +331,14 @@ float3 ink_water(int2 p, Part part, float3 way, float3 paper_col)
 
     // FOAM: ONLY as a breaking cap on the very top lip (`h_rel > 0.78`) + torn paper-white lace trails over the UPPER THIRD
     // (with the connected dark jade line clearly visible beneath it and solid jade body below that!).
-    float2 s_break = float2(max(8.0, px_m * 20.0), max(2.0, y_px_m * 2.6));
+    float2 s_break = float2(max(14.0, px_m * 22.0), max(3.2, y_px_m * 2.8));
     float break_var = 0.5 + 0.5 * ink_flow_noise(w_pos, dir_t * 4.8 - dir_r * 3.0, t, 0.85, s_break, 443u);
 
     // Wave-aligned torn lace filaments + bold expanding holes (crisp edges at every distance, zero blur!).
     float wake_age = saturate(max(p_front, 0.0) / 24.0);
     float2 foam_uv = flowed_uv - dir_r * (wake_age * 4.5);
-    float2 s_lace = float2(max(3.6, px_m * 16.0), max(0.55, y_px_m * 2.2));
-    float2 s_hole = float2(max(3.2, px_m * 14.0), max(0.60, y_px_m * 2.3));
+    float2 s_lace = float2(max(12.0, px_m * 19.0), max(1.8, y_px_m * 2.4));
+    float2 s_hole = float2(max(10.0, px_m * 16.0), max(2.0, y_px_m * 2.5));
     float lace_raw = ink_flow_noise(foam_uv, -dir_r * 9.0 + dir_t * 2.0, t, 0.78, s_lace, 457u);
     float hole_raw = ink_flow_noise(foam_uv + float2(-14.2, 9.8), -dir_r * 6.4 - dir_t * 2.4, t, 0.90, s_hole, 467u);
     float web = 1.0 - abs(lace_raw);
