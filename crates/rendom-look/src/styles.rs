@@ -403,6 +403,13 @@ const GOUACHE: &[Knob] = &[
         0.5,
         "how much the tooth of the paper shows",
     ),
+    Knob::number(
+        "paint",
+        "share",
+        [0.0, 1.0],
+        0.0,
+        "how much painted colour maps keep their own brush strokes and tone steps",
+    ),
     Knob::three("sky_low", "sRGB", [0.0, 1.0], [0.990, 0.910, 0.695], "colour of the sky at the horizon").fine(),
     Knob::three("sky_mid", "sRGB", [0.0, 1.0], [0.945, 0.625, 0.495], "colour of the middle sky band").fine(),
     Knob::three("sky_high", "sRGB", [0.0, 1.0], [0.895, 0.510, 0.430], "colour of the upper sky").fine(),
@@ -432,6 +439,13 @@ const INK: &[Knob] = &[
         [0.0, 1.0],
         0.55,
         "how much the tooth and fibre of the rice paper show",
+    ),
+    Knob::number(
+        "paint",
+        "share",
+        [0.0, 1.0],
+        0.0,
+        "how much painted colour maps keep their own brush strokes and tone steps",
     ),
     Knob::three("paper", "sRGB", [0.0, 1.0], [0.960, 0.942, 0.895], "bare paper colour (the light of the picture)").fine(),
     Knob::three("wash", "sRGB", [0.0, 1.0], [0.460, 0.455, 0.435], "diluted mid-grey wash colour").fine(),
@@ -802,15 +816,6 @@ impl Style {
 impl<'a> Last<'a> {
     /// Checks the values and compiles the pass. `None`: the film has none, and nothing is done for it.
     pub fn new(film: Film<'a>, compile: Compile) -> Result<Option<Self>, Error> {
-        Self::new_inner(film, compile, false)
-    }
-
-    /// Variant for `Way::Fast` that reads packed 32 B `FastHit` and 24 B `FastShown` buffers.
-    pub fn new_fast(film: Film<'a>, compile: Compile) -> Result<Option<Self>, Error> {
-        Self::new_inner(film, compile, true)
-    }
-
-    fn new_inner(film: Film<'a>, compile: Compile, fast_gbuf: bool) -> Result<Option<Self>, Error> {
         if let Some(error) = Error::all(check(film.scene)) {
             return Err(error);
         }
@@ -864,12 +869,7 @@ impl<'a> Last<'a> {
                 (last, names(Path::new(&format!("{SLANG_FOLDER}/styles/{file}.slang")))?)
             }
         };
-        let gather = if fast_gbuf {
-            source("gather").define("FAST_GBUF", 1)
-        } else {
-            source("gather")
-        };
-        let both = [gather, last.with_file("names.slang", names.text)];
+        let both = [source("gather"), last.with_file("names.slang", names.text)];
         let mut made = compile(&both)?.into_iter();
         let mut take = || made.next().expect("one kernel for each source");
         Ok(Some(Self {

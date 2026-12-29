@@ -240,6 +240,7 @@ pub(crate) struct FastFoliage {
     cull_kernel: Kernel,
     indirect_kernel: Kernel,
     composite_kernel: Kernel,
+    composite_style_kernel: Kernel,
     pipe_mesh_color: GraphicsPipeline,
     pipe_mesh_shadow: GraphicsPipeline,
     pipe_voxel_color: GraphicsPipeline,
@@ -1133,10 +1134,13 @@ impl FastFoliage {
         let cull_src = with_core(shaders.engine("fast/foliage_cull.slang"));
         let indirect_src = shaders.engine("fast/foliage_indirect.slang");
         let comp_src = with_core(shaders.engine("fast/foliage_composite.slang"));
-        let mut compiled = shaders.kernels_of(&[cull_src, indirect_src, comp_src])?.into_iter();
+        let comp_style_src = comp_src.clone().define("WRITE_STYLE", 1);
+        let mut compiled =
+            shaders.kernels_of(&[cull_src, indirect_src, comp_src, comp_style_src])?.into_iter();
         let cull_kernel = compiled.next().expect("foliage_cull");
         let indirect_kernel = compiled.next().expect("foliage_indirect");
         let composite_kernel = compiled.next().expect("foliage_composite");
+        let composite_style_kernel = compiled.next().expect("foliage_composite_style");
 
         let mesh_base = with_core(shaders.engine("fast/foliage_mesh.slang"));
         let vox_base = with_core(shaders.engine("fast/foliage_voxel.slang"));
@@ -1235,6 +1239,7 @@ impl FastFoliage {
             cull_kernel,
             indirect_kernel,
             composite_kernel,
+            composite_style_kernel,
             pipe_mesh_color,
             pipe_mesh_shadow,
             pipe_voxel_color,
@@ -1264,6 +1269,7 @@ impl FastFoliage {
         size: [u32; 2],
         hits: BufferId,
         mean_image: ImageId,
+        style_targets: Option<(BufferId, BufferId, BufferId, BufferId)>,
     ) {
         let camera = moment.camera();
         let [right, forward, up] = camera.axes();
@@ -1682,18 +1688,37 @@ impl FastFoliage {
         }
         rp.finish();
 
-        // Pass 5: Depth-aware HDR composite onto `mean_image` + bent canopy ground shadows.
-        passes
-            .pass("foliage composite", &self.composite_kernel)
-            .constants("cam", &cam)
-            .constants("light", &light)
-            .read("hits", hits)
-            .read("foliage_color", fol_color)
-            .read("foliage_depth", fol_depth)
-            .read("foliage_shadow", shadow_map)
-            .sampler("fol_sampler", Filter::Linear)
-            .update("mean_image", mean_image)
-            .threads([size[0], size[1], 1]);
+        // Pass 5: Depth-aware HDR composite onto `mean_image` + bent canopy ground shadows
+        // (plus `hits`/`shown`/`linear`/`share`/`air` writeback when a `film.picture` style is active).
+        if let Some((shown, linear, share, air)) = style_targets {
+            passes
+                .pass("foliage composite", &self.composite_style_kernel)
+                .constants("cam", &cam)
+                .constants("light", &light)
+                .update("hits", hits)
+                .update("shown", shown)
+                .update("linear_out", linear)
+                .update("share_out", share)
+                .update("air_out", air)
+                .read("foliage_color", fol_color)
+                .read("foliage_depth", fol_depth)
+                .read("foliage_shadow", shadow_map)
+                .sampler("fol_sampler", Filter::Linear)
+                .update("mean_image", mean_image)
+                .threads([size[0], size[1], 1]);
+        } else {
+            passes
+                .pass("foliage composite", &self.composite_kernel)
+                .constants("cam", &cam)
+                .constants("light", &light)
+                .read("hits", hits)
+                .read("foliage_color", fol_color)
+                .read("foliage_depth", fol_depth)
+                .read("foliage_shadow", shadow_map)
+                .sampler("fol_sampler", Filter::Linear)
+                .update("mean_image", mean_image)
+                .threads([size[0], size[1], 1]);
+        }
     }
 }
 
@@ -1715,6 +1740,9 @@ mod tests {
             if let Err(err) = compiler.compile(&load(file)) {
                 panic!("{file} failed to compile:\n{err}");
             }
+        }
+        if let Err(err) = compiler.compile(&load("foliage_composite.slang").define("WRITE_STYLE", 1)) {
+            panic!("foliage_composite.slang (WRITE_STYLE=1) failed to compile:\n{err}");
         }
         for (file, vs, fs) in [
             ("foliage_mesh.slang", "vs_foliage_mesh", "fs_foliage_mesh"),

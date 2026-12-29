@@ -327,7 +327,7 @@ float3 shade_part(int2 p, Part part, float3 way)
     float lit_macro;
     if (picture.sun.w < 0.5)
     {
-        lit_macro = saturate(0.58 * live_lum + 0.28 * shadow_vis + 0.14 * up_hemi);
+        lit_macro = saturate(0.58 * irrad_lum + 0.28 * shadow_vis + 0.14 * up_hemi);
     }
     else
     {
@@ -338,16 +338,21 @@ float3 shade_part(int2 p, Part part, float3 way)
     float ndotv = abs(dot(n_macro, -way));
     float rim_turn = pow(saturate(1.0 - ndotv), 1.15) * lerp(0.28, 1.0, sun_back);
 
-    float3 alb_srgb = ms.albedo_srgb;
+    // When `paint` > 0 (models painted by `rendom paint model` or painted foliage cards), let the
+    // model's own painted brush strokes and tone steps come through cleanly instead of flattening them.
+    float paint_keep = saturate(filmValue(LOOK_PAINT));
+    float3 alb_raw_srgb = pow(saturate(max(part.albedo, float3(0.0))), 1.0 / 2.2);
+    float3 alb_srgb = lerp(ms.albedo_srgb, alb_raw_srgb, paint_keep);
     float alb_val_raw = bright_of(alb_srgb);
-    float alb_val = outdoor_air > 0.5
+    float alb_val_stepped = outdoor_air > 0.5
         ? lerp(alb_val_raw, gouache_step(alb_val_raw, 3.0, 0.10), 0.82)
         : alb_val_raw;
+    float alb_val = lerp(alb_val_stepped, alb_val_raw, paint_keep);
     float alb_max = max(alb_srgb.r, max(alb_srgb.g, alb_srgb.b));
     float alb_min = min(alb_srgb.r, min(alb_srgb.g, alb_srgb.b));
     float alb_sat = (alb_max - alb_min) / max(alb_max, 1e-3);
 
-    float dark_mat = 1.0 - smoothstep(0.14, 0.42, alb_val);
+    float dark_mat = (1.0 - smoothstep(0.14, 0.42, alb_val)) * (1.0 - 0.82 * paint_keep);
     float far_air  = lerp(far_air_warm, far_air_dark, dark_mat);
 
     float steps_main = lerp(3.0, 4.0, dark_mat * (1.0 - far_air));
@@ -372,12 +377,16 @@ float3 shade_part(int2 p, Part part, float3 way)
     float3 mat_lit     = lerp(neutral_lit, alb_srgb * pal_light_tint, smoothstep(0.08, 0.35, alb_sat));
     float target_lit_v = lerp(0.38, 0.97, saturate(alb_val * 1.05));
     float cur_lit_v    = max(bright_of(mat_lit), 1e-3);
-    mat_lit = saturate(mat_lit * (target_lit_v / cur_lit_v));
+    float3 mat_lit_norm = saturate(mat_lit * (target_lit_v / cur_lit_v));
+    float3 mat_lit_painted = saturate(alb_srgb * lerp(float3(1.0), pal_light_tint, 0.70) * 1.08);
+    mat_lit = lerp(mat_lit_norm, mat_lit_painted, paint_keep * 0.90);
 
     float3 mat_shd = alb_srgb * pal_shadow_tint;
     float target_shd_v = lerp(0.14, 0.44, saturate(alb_val));
     float cur_shd_v    = max(bright_of(mat_shd), 1e-3);
-    mat_shd = lerp(pal_dark_shd * 1.35, mat_shd * (target_shd_v / cur_shd_v), 0.76);
+    float3 mat_shd_norm = lerp(pal_dark_shd * 1.35, mat_shd * (target_shd_v / cur_shd_v), 0.76);
+    float3 mat_shd_painted = saturate(alb_srgb * lerp(float3(0.55), pal_shadow_tint, 0.76) * 0.76);
+    mat_shd = lerp(mat_shd_norm, mat_shd_painted, paint_keep * 0.90);
     float3 mat_mid = lerp(mat_shd, mat_lit, 0.60);
 
     float3 dark_shd = pal_dark_shd;
@@ -401,7 +410,8 @@ float3 shade_part(int2 p, Part part, float3 way)
         : lerp(col_mid, col_lit, (q - 0.5) * 2.0);
 
     // Broad, soft, curved near-tone sweeps on lit slopes (few and large, close to own tone — zero pale flecks or hatch!).
-    float lit_plane = smoothstep(0.58, 0.92, q) * (1.0 - dark_mat);
+    float proc_stroke_scale = 1.0 - 0.85 * paint_keep;
+    float lit_plane = smoothstep(0.58, 0.92, q) * (1.0 - dark_mat) * proc_stroke_scale;
     if (lit_plane > 0.01)
     {
         float broad_wave = gouache_step(saturate(0.50 + 0.48 * stroke_huge + 0.24 * stroke_med), 2.0, 0.28) - 0.5;
@@ -458,7 +468,7 @@ float3 shade_part(int2 p, Part part, float3 way)
 
     // Subtle broad tonal brush life inside planes with calm quiet areas (no thin scratches!).
     float brush_step = gouache_step(0.5 + 0.42 * stroke_varied, 2.0, 0.24) - 0.5;
-    float brush_amp  = lerp(0.25, 0.85, brush_active);
+    float brush_amp  = lerp(0.25, 0.85, brush_active) * proc_stroke_scale;
     float3 warm_lift = (pal_light_tint - 0.5) * 0.048;
     float3 cool_dip  = (pal_shadow_tint - 1.0) * 0.036;
 #if HAS_PAINT_LAYER

@@ -357,7 +357,7 @@ public MacroInfo pictureMacro(int2 p, Part part)
             s_sum += w * ms.share;
             l_sum += w * ms.light;
             w_all += w;
-            float w_col = smoothstep(0.72, 0.25, length(ms.albedo - a0));
+            float w_col = smoothstep(1.15, 0.48, length(ms.albedo - a0));
             float wa = w * w_col;
             a_sum += wa * ms.albedo;
             wa_all += wa;
@@ -368,12 +368,20 @@ public MacroInfo pictureMacro(int2 p, Part part)
     float  s_macro = s_sum / w_all;
     float3 l_macro = l_sum / w_all;
 
+    float3 a_macro_srgb = a_sum / wa_all;
+    float3 a_macro_lin  = max(pow(saturate(a_macro_srgb), 2.2), float3(0.05));
+    float3 a_pix_lin    = max(part.albedo, float3(0.05));
+
     // Decide shadow/light step borders at FULL RESOLUTION (5-tap depth/normal-guided cross in L1 cache)
     // so cast shadows on ground & walls never show 4x4 quarter-res square blocks, while fine relief
-    // ripples (where raw normal diverges from n_macro) smoothly blend toward the prefiltered macro share.
+    // ripples or bump-mapped surfaces (where geometric or shaded normal diverges from n_macro) smoothly
+    // use prefiltered macro share & light. Normalize `l_full` by `a_macro_lin / a_pix_lin` so small
+    // per-pixel albedo stains never leak into irradiance!
     float  s_full = part.share;
-    float3 l_full = part.light;
+    float3 l_full = part.light * (a_macro_lin / a_pix_lin);
     float  wf_all = 1.0;
+    float  n_cross_var = 0.0;
+    float  n_cross_cnt = 0.0;
     static const int2 CROSS4[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
     [unroll]
     for (uint ci = 0; ci < 4; ++ci)
@@ -382,20 +390,28 @@ public MacroInfo pictureMacro(int2 p, Part part)
         FastHit qh = fast_hits[qat];
         if (qh.distance < 0.0 || qh.object != part.object) continue;
         if (abs(qh.distance - part.depth) > depth_tol) continue;
-        float w_f = 0.65 * smoothstep(0.65, 0.92, dot(n0, fastStyleUnpackOct16(qh.normal_oct)));
+        float3 qn = fastStyleUnpackOct16(qh.normal_oct);
+        float nd = dot(n0, qn);
+        n_cross_var += saturate(1.0 - nd);
+        n_cross_cnt += 1.0;
+        float w_f = 0.65 * smoothstep(0.65, 0.92, nd);
         if (w_f <= 0.001) continue;
+        float3 qa_lin = max(fastStyleUnpackHalf4(fast_shown[qat].colour_rough).xyz, float3(0.05));
         s_full += w_f * finished_share[qat];
-        l_full += w_f * finished_linear[qat];
+        l_full += w_f * (finished_linear[qat] * (a_macro_lin / qa_lin));
         wf_all += w_f;
     }
     s_full /= wf_all;
     l_full /= wf_all;
 
-    float relief_dev = saturate(1.0 - dot(n0, n_macro));
-    float macro_mix = smoothstep(0.012, 0.065, relief_dev);
+    float3 n_bump = fastStyleUnpackOct16(fast_shown[pictureIndex(p)].normal_oct);
+    float bump_dev = saturate(1.0 - dot(n0, n_bump));
+    float avg_cross = n_cross_cnt > 0.0 ? (n_cross_var / n_cross_cnt) : 0.0;
+    float relief_dev = max(max(saturate(1.0 - dot(n0, n_macro)), avg_cross * 2.5), bump_dev);
+    float macro_mix = smoothstep(0.0004, 0.0030, relief_dev);
     float  s_out = lerp(s_full, s_macro, macro_mix);
     float3 l_out = lerp(l_full, l_macro, macro_mix);
-    return { n_macro, s_out, l_out, a_sum / wa_all };
+    return { n_macro, s_out, l_out, a_macro_srgb };
 #else
     static const float2 MDISC[16] = {
         float2(0.177, 0.0), float2(-0.226, 0.207), float2(0.035, -0.394), float2(0.284, 0.371), float2(-0.522, -0.093),
@@ -426,7 +442,7 @@ public MacroInfo pictureMacro(int2 p, Part part)
         l_sum += w * other.light;
         w_all += w;
         float3 aq = pow(saturate(max(other.albedo, float3(0.0))), 1.0 / 2.2);
-        float w_col = smoothstep(0.72, 0.25, length(aq - a0));
+        float w_col = smoothstep(1.15, 0.48, length(aq - a0));
         float wa = w * w_col;
         a_sum += wa * aq;
         wa_all += wa;

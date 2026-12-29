@@ -154,14 +154,17 @@ float3 ink_water(int2 p, Part part, float3 way, float3 paper_col)
     float raw_lum = as_seen(bright_of(lin));
 
     float px_m = max(picture.pixel * part.depth, 1e-3);
-    float lean = clamp(1.0 / max(abs(dot(part.normal, way)), 0.05), 1.0, 12.0);
-    float2 view_xy = normalize(way.xy + float2(1e-6, 0.0));
-    float2 right_xy = float2(view_xy.y, -view_xy.x);
-    float2 w_uv = float2(dot(part.home.xy, right_xy), dot(part.home.xy, view_xy));
+    // Smooth soft-knee foreshortening + steady camera axes (never per-pixel radial `way.xy` or hard
+    // `lean` clamp, which previously formed curved horizontal lines across grazing sea planes!).
+    float lean = 1.0 + 7.5 * (1.0 - exp(-0.14 / max(abs(dot(part.normal, way)), 0.04)));
+    float2 cam_xy = length(picture.middle.xy) > 1e-4 ? normalize(picture.middle.xy) : float2(0.0, 1.0);
+    float2 right_xy = float2(cam_xy.y, -cam_xy.x);
+    float2 w_uv = float2(dot(part.home.xy, right_xy), dot(part.home.xy, cam_xy));
 
-    float refl_dark = (1.0 - smoothstep(0.18, 0.72, raw_lum)) * (1.0 - smoothstep(1.8, 5.2, d_rel));
+    // Raised upper threshold (`0.84`) lets dark island silhouettes read effortlessly on bright backlit sea.
+    float refl_dark = (1.0 - smoothstep(0.18, 0.84, raw_lum)) * (1.0 - smoothstep(1.8, 5.2, d_rel));
     float soft_wave = strokes_flat(w_uv, float2(px_m * 240.0, px_m * 26.0 * lean), 91);
-    float refl_wash = saturate(refl_dark * lerp(0.28, 0.52, smoothstep(-0.25, 0.55, soft_wave)));
+    float refl_wash = saturate(refl_dark * lerp(0.28, 0.54, smoothstep(-0.25, 0.55, soft_wave)));
     float3 col = lerp(paper_col, wash_col, refl_wash);
 
     float sweep_env  = smoothstep(0.24, 0.76, strokes_flat(w_uv, float2(px_m * 420.0, px_m * 62.0 * lean), 73));
@@ -207,7 +210,8 @@ float3 shade_part(int2 p, Part part, float3 way, float3 paper_col)
     float3 sun_dir   = picture.sun.w > 0.5 ? normalize(picture.sun.xyz) : normalize(float3(0.62, -0.31, 0.72));
     float ndl_macro  = dot(n_macro, sun_dir);
     float up_hemi    = n_macro.z * 0.5 + 0.5;
-    float live_lum   = as_seen(bright_of(ms.light));
+    float3 alb_lin_safe = max(pow(saturate(ms.albedo_srgb), 2.2), float3(0.05));
+    float irrad_lum  = as_seen(bright_of(ms.light / alb_lin_safe));
 
     float sun_back   = saturate(dot(sun_dir, normalize(picture.middle.xyz)));
     float3 cross_dir = normalize(picture.right.xyz * 0.85 + float3(0.0, 0.0, 0.52));
@@ -218,28 +222,35 @@ float3 shade_part(int2 p, Part part, float3 way, float3 paper_col)
     float key_side     = lerp(direct_macro, saturate(direct_macro * 0.40 + cross_lit * 0.82), sun_back * 0.82);
 
     float lit_macro = picture.sun.w < 0.5
-        ? saturate(0.58 * live_lum + 0.28 * shadow_vis + 0.14 * up_hemi)
+        ? saturate(0.58 * irrad_lum + 0.28 * shadow_vis + 0.14 * up_hemi)
         : saturate(0.68 * key_side + 0.22 * shadow_vis + 0.10 * up_hemi);
 
     float ndotv = abs(dot(n_macro, -way));
     float rim_turn = pow(saturate(1.0 - ndotv), 1.15) * lerp(0.28, 1.0, sun_back);
 
-    float3 alb_srgb = ms.albedo_srgb;
+    float paint_keep = saturate(filmValue(LOOK_PAINT));
+    float3 alb_raw_srgb = pow(saturate(max(part.albedo, float3(0.0))), 1.0 / 2.2);
+    float3 alb_srgb = lerp(ms.albedo_srgb, alb_raw_srgb, paint_keep);
     float alb_val_raw = bright_of(alb_srgb);
-    float alb_val = outdoor_air > 0.5
+    float alb_val_stepped = outdoor_air > 0.5
         ? lerp(alb_val_raw, ink_step(alb_val_raw, 3.0, 0.10), 0.78)
         : alb_val_raw;
+    float alb_val = lerp(alb_val_stepped, alb_val_raw, paint_keep);
     float alb_max = max(alb_srgb.r, max(alb_srgb.g, alb_srgb.b));
     float alb_min = min(alb_srgb.r, min(alb_srgb.g, alb_srgb.b));
     float alb_sat = (alb_max - alb_min) / max(alb_max, 1e-3);
     float dark_mat = 1.0 - smoothstep(0.14, 0.44, alb_val);
 
-    // THE ONE ACCENT COLOUR: strictly on warm chromatic focal subjects (scarf/cloak) or true emitters!
-    float is_warm_accent = smoothstep(0.22, 0.48, alb_sat) * smoothstep(0.05, 0.22, alb_srgb.r - alb_srgb.b);
+    // THE ONE ACCENT COLOUR: strictly on true red/crimson focal subjects (scarf/cloak) or emitters
+    // (never brown bark or yellow foliage, where green is close to red!).
+    float red_dom = alb_srgb.r - max(alb_srgb.g, alb_srgb.b);
+    float is_warm_accent = smoothstep(0.38, 0.60, alb_sat) * smoothstep(0.09, 0.22, red_dom);
     if (part.emissive) is_warm_accent = max(is_warm_accent, 0.92);
 
     float ink_dark_mat   = 1.0 - saturate(lit_macro * 0.42 + rim_turn * 0.58 * (1.0 - near_anchor));
-    float ink_bright_mat = lerp(0.64, 0.0, saturate(lit_macro * 1.15)) * lerp(1.0, 0.42, saturate(alb_val));
+    // Drive bright/neutral wall & floor ink steps strictly from broad form lighting (`lit_macro`),
+    // so small stone/plaster albedo stains never flip isolated dark dabs on flat walls or floors!
+    float ink_bright_mat = lerp(0.58, 0.0, saturate(lit_macro * 1.15));
     float ink_load       = lerp(ink_bright_mat, lerp(0.32, 1.0, ink_dark_mat), dark_mat);
 
     if (near_anchor > 0.001 && dark_mat > 0.5)
@@ -258,11 +269,12 @@ float3 shade_part(int2 p, Part part, float3 way, float3 paper_col)
         ink_load = lerp(ink_load, far_ink, far_air * lerp(0.28, 0.94, outdoor_air));
     }
 
-    // Quantize strictly on clean broad form `ink_load` (NEVER letting noise flip flat walls/floors into dark dabs
-    // or punch white holes inside dark mountain rock planes!).
+    // Quantize strictly on clean broad form `ink_load` (NEVER letting noise or small wall stains flip
+    // flat walls/floors into dark dabs or punch white holes inside dark mountain rock planes!).
     float wash_q = ink_step(ink_load, 4.0, 0.08);
-    float broad_mod = (sweep_big * 0.045 + sweep_med * 0.025 * active) * (1.0 - far_air * 0.65);
-    float ink_final = saturate(wash_q + broad_mod * smoothstep(0.08, 0.28, wash_q) * (1.0 - smoothstep(0.84, 0.98, wash_q)));
+    float alb_gentle = (0.55 - alb_val) * lerp(0.14, 0.48, paint_keep) * (1.0 - dark_mat) * (1.0 - far_air);
+    float broad_mod = (sweep_big * 0.042 + sweep_med * 0.022 * active) * (1.0 - far_air * 0.65) * (1.0 - 0.85 * paint_keep);
+    float ink_final = saturate(wash_q + alb_gentle + broad_mod * smoothstep(0.08, 0.28, wash_q) * (1.0 - smoothstep(0.84, 0.98, wash_q)));
 
     float3 col = ink_final < 0.52
         ? lerp(paper_col, wash_col, ink_final / 0.52)
@@ -337,7 +349,9 @@ float3 film_picture(uint2 pixel, FilmMoment moment)
             float scale_m = max(picture.pixel * fog_d * 110.0, 0.5);
             float wisp = smooth_noise(float3(fog_pos.x / (scale_m * 3.0), fog_pos.y / scale_m, fog_pos.z / (scale_m * 0.7)), 541u).height;
             float cov_s = saturate(eff_cov + 0.16 * wisp * smoothstep(0.04, 0.32, eff_cov));
-            float wash_cov = smoothstep(0.06, 0.86, cov_s);
+            // Keep gentle distant haze translucent so far spires remain readable while thick valley mist
+            // banks cleanly eat the hollow back to warm rice paper!
+            float wash_cov = smoothstep(0.20, 0.90, cov_s) * 0.92;
             if (is_sky)
             {
                 col = lerp(col, lerp(paper_col, filmValue3(LOOK_WASH), 0.22), wash_cov * 0.45);

@@ -2208,7 +2208,15 @@ impl<'a> Fast<'a> {
         }
 
         if let Some(ref foliage) = self.foliage {
-            foliage.record(&mut passes, &moment, size, hits, mean_image);
+            let style_targets = self.last.as_ref().map(|_| {
+                (
+                    shown,
+                    linear,
+                    share.expect("share allocated when style is active"),
+                    air.expect("air allocated when style is active"),
+                )
+            });
+            foliage.record(&mut passes, &moment, size, hits, mean_image, style_targets);
         }
 
         // 5. 3-Ring Rgba16Float Combined Bloom -> Hardware-Sampled Fast Finish (skipped when style doesn't read finished_colour).

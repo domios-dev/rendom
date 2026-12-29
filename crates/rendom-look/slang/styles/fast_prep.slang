@@ -383,7 +383,7 @@ void main(uint3 id : SV_DispatchThreadID)
         l_sum += w * mq.light;
         w_all += w;
 
-        float w_col = smoothstep(0.72, 0.25, length(mq.albedo - a0));
+        float w_col = smoothstep(1.15, 0.48, length(mq.albedo - a0));
         float wa = w * w_col;
         a_sum += wa * mq.albedo;
         wa_all += wa;
