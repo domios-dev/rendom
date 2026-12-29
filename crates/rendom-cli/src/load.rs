@@ -4,6 +4,7 @@
 //! repeats, camera wishes or tables that scripts make, is unfolded, solved and checked by
 //! `rendom-parts` and `rendom-layout`, and is a plain scene from then on.
 
+use crate::surface::MeshSurfaceSampler;
 use rendom_core::{Error, Failure, FilmTime, Name, Strikes, Tick};
 use rendom_layout::{
     CameraSpec, CheckReport, ParsedCamera, ScreenBox, SolvedLayout, largest_height, object_world_box, project_boxes_camera,
@@ -190,6 +191,8 @@ pub struct Laid {
     pub unfolded: Unfolded,
     pub solved: SolvedLayout,
     pub strikes: Strikes,
+    /// Sampler for real surface elevations of mesh and copies objects in this film folder.
+    pub surfaces: MeshSurfaceSampler,
     /// Tables that are out of date. Their objects are taken as plain boxes here, so that a change
     /// may make a table old; nobody draws them so.
     pub old: Vec<Job>,
@@ -276,20 +279,24 @@ impl Laid {
                 object["build"] = json!({"kind": "solid"});
             }
         }
+        let surfaces = MeshSurfaceSampler::from_scene_value(folder, &unfolded.scene);
         let solved = if extra_tables.is_empty() {
-            unfolded.solve(strikes)?
+            unfolded.solve_with_surfaces(strikes, Some(&surfaces))?
         } else {
-            unfolded.solve_with_tables(strikes, extra_tables)?
+            unfolded.solve_with_tables_and_surfaces(strikes, extra_tables, Some(&surfaces))?
         };
+        let surfaces = MeshSurfaceSampler::new(folder, solved.scene.models.clone());
         let mut faults = solved.scene.check_in(folder);
         faults.extend(rendom_look::check(&solved.scene));
         faults.extend(rendom_look::styles::check(&solved.scene));
-        Ok(Self { written, unfolded, solved, strikes: strikes.clone(), old, faults })
+        Ok(Self { written, unfolded, solved, strikes: strikes.clone(), surfaces, old, faults })
     }
 
     /// Everything the check refuses, and its warnings.
     pub fn check(&self) -> CheckReport {
-        let mut report = self.unfolded.check(&self.solved, &self.strikes);
+        let mut report = self
+            .unfolded
+            .check_with_surfaces(&self.solved, &self.strikes, Some(&self.surfaces));
         for error in report.errors.iter_mut().filter(|error| error.code == "place.floating") {
             if let Some(next) = self.back_down(&error.message) {
                 error.next = next;
@@ -425,7 +432,10 @@ impl Laid {
         let owner = self.owner(name);
         let object = self.written["objects"].as_array()?.iter().find(|one| one["name"] == owner)?;
         object.get("at")?;
-        Some(format!("rendom scene move {owner} 0 0 {} --dry-run", -metres))
+        Some(format!(
+            "rendom scene move {owner} 0 0 {} --dry-run (or add hangs=<reason>)",
+            -metres
+        ))
     }
 
     /// The object of the text that a solved object belongs to: `tower` of `tower/3_wall`.
@@ -494,11 +504,17 @@ pub fn scene(
         Form::Written(unfolded) => unfolded,
     };
     let strikes = strikes()?;
-    let solved = unfolded.solve(&strikes)?;
-    if let Some(error) = unfolded.check(&solved, &strikes).into_error() {
+    let folder = folder_of(path);
+    let surfaces = MeshSurfaceSampler::from_scene_value(folder, &unfolded.scene);
+    let solved = unfolded.solve_with_surfaces(&strikes, Some(&surfaces))?;
+    let surfaces = MeshSurfaceSampler::new(folder, solved.scene.models.clone());
+    if let Some(error) = unfolded
+        .check_with_surfaces(&solved, &strikes, Some(&surfaces))
+        .into_error()
+    {
         return Err(error);
     }
-    if let Some(error) = Error::all(solved.scene.check_in(folder_of(path))) {
+    if let Some(error) = Error::all(solved.scene.check_in(folder)) {
         return Err(error);
     }
     Ok(Loaded {
@@ -654,8 +670,13 @@ pub fn scene_from_value(
     }
     let unfolded = unfold_value(&expanded)?.in_folder(folder);
     let strikes = strikes()?;
-    let solved = unfolded.solve(&strikes)?;
-    if let Some(error) = unfolded.check(&solved, &strikes).into_error() {
+    let surfaces = MeshSurfaceSampler::from_scene_value(folder, &unfolded.scene);
+    let solved = unfolded.solve_with_surfaces(&strikes, Some(&surfaces))?;
+    let surfaces = MeshSurfaceSampler::new(folder, solved.scene.models.clone());
+    if let Some(error) = unfolded
+        .check_with_surfaces(&solved, &strikes, Some(&surfaces))
+        .into_error()
+    {
         return Err(error);
     }
     if let Some(error) = Error::all(solved.scene.check_in(folder)) {

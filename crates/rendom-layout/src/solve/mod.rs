@@ -19,9 +19,14 @@ use crate::camera::{CameraSolveReport, solve_camera_intent, with_ways_out};
 use crate::spec::{
     CameraSpec, LayoutGroup, LayoutObject, LayoutScene, ParsedCamera, ShotCamera, SizeValue,
 };
-use rendom_core::math::rotate;
-use rendom_core::{Error, Failure, Name, Strikes, When};
-use rendom_scene::{CameraKey, Ease, Group, Look, Object, SCHEMA, Scene, Shot, WorldBox, turn_from_angles};
+use crate::surface::{
+    SurfaceSampler, entity_has_surface, entity_surface_height_at, resolve_entity_surface_z,
+};
+use rendom_core::math::{rotate, rotate_back};
+use rendom_core::{Column, Error, Failure, Name, Strikes, When};
+use rendom_scene::{
+    Build, CameraKey, Ease, Group, Look, Object, SCHEMA, Scene, Shot, WorldBox, turn_from_angles,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A solved scene together with layout metadata needed by `check`, `probe`, `diff` and `show`.
@@ -35,6 +40,8 @@ pub struct SolvedLayout {
     pub inherited_scales: BTreeMap<Name, Vec<(Name, f32)>>,
     /// The object/group each object declared it stands `on`, if any.
     pub stands_on: BTreeMap<Name, Name>,
+    /// Optional positive `sink` in metres declared per object when standing `on` a surface.
+    pub sink: BTreeMap<Name, f64>,
     /// Objects/groups each object is intentionally allowed to overlap (`into`).
     pub into: BTreeMap<Name, Vec<Name>>,
     /// Optional `hangs` reason per object.
@@ -191,6 +198,16 @@ pub fn scale_written(scene: &mut LayoutScene, name: &str, factor: f64) -> Result
 ///
 /// The result is deterministic and independent of the order of objects in `layout.objects`.
 pub fn solve(layout: &LayoutScene, strikes: &Strikes) -> Result<SolvedLayout, Error> {
+    solve_with_surfaces(layout, strikes, None)
+}
+
+/// Same as [`solve`], querying `surfaces` for the real elevation under `(x, y)` whenever an object
+/// stands `on` a sculpted mesh or copies support.
+pub fn solve_with_surfaces(
+    layout: &LayoutScene,
+    strikes: &Strikes,
+    surfaces: Option<&dyn SurfaceSampler>,
+) -> Result<SolvedLayout, Error> {
     let mut errors: Vec<Error> = Vec::new();
     if layout.schema != SCHEMA {
         errors.push(Error::new(
@@ -263,7 +280,7 @@ pub fn solve(layout: &LayoutScene, strikes: &Strikes) -> Result<SolvedLayout, Er
     }
 
     let screen_placed = screen::find_screen_dependent(&obj_map, &group_members);
-    let (stands_on, into, hangs, group_centres) =
+    let (stands_on, sink, into, hangs, group_centres) =
         places::collect_layout_metadata(&obj_map, &grp_map, &mut causes);
 
     // Phase 1c: Solve group `centre_x` shifts and all scene-placed objects.
@@ -275,6 +292,7 @@ pub fn solve(layout: &LayoutScene, strikes: &Strikes) -> Result<SolvedLayout, Er
         &sizes,
         &inherited_lifts,
         &screen_placed,
+        surfaces,
         &mut centres,
     )?;
     for oname in obj_map.keys() {
@@ -288,6 +306,7 @@ pub fn solve(layout: &LayoutScene, strikes: &Strikes) -> Result<SolvedLayout, Er
                 &x_shifts,
                 &inherited_lifts,
                 &screen_placed,
+                surfaces,
                 &mut stack,
                 &mut centres,
             )?;
@@ -322,6 +341,7 @@ pub fn solve(layout: &LayoutScene, strikes: &Strikes) -> Result<SolvedLayout, Er
             &solved_shots,
             strikes,
             aspect,
+            surfaces,
             &mut stack,
             &mut centres,
         )?;
@@ -350,6 +370,61 @@ pub fn solve(layout: &LayoutScene, strikes: &Strikes) -> Result<SolvedLayout, Er
         };
         let c = centres[&o.name];
         let s = sizes[&o.name];
+        let mut build = o.build.clone();
+        // When a Build::Copies object stands `on` a sculpted surface, follow the real surface
+        // height under each copy row's own world (x, y). Flat supports have zero delta.
+        if let Build::Copies { ref mut table, .. } = build
+            && let Some(ref target) = o.on
+            && let Some(sampler) = surfaces
+            && entity_has_surface(target, &obj_map, &group_members, &sizes, &centres, sampler)
+            && let Some(places) = table.vec3s("rest_place").map(|v| v.to_vec())
+        {
+            let he = world_half_extents(s, o.yaw, o.pitch, o.roll);
+            let ref_z = resolve_entity_surface_z(
+                target,
+                &obj_map,
+                &group_members,
+                &sizes,
+                &centres,
+                Some(sampler),
+                c[0],
+                c[1],
+                c[2] - he[2],
+            );
+            let turn = turn_from_angles(o.yaw, o.pitch, o.roll);
+            let mut moved_any = false;
+            let adjusted: Vec<[f32; 3]> = places
+                .into_iter()
+                .map(|mut rp| {
+                    let world_off = rotate(turn, rp);
+                    let wx = c[0] + f64::from(world_off[0]);
+                    let wy = c[1] + f64::from(world_off[1]);
+                    if let Some(row_z) = entity_surface_height_at(
+                        target,
+                        &obj_map,
+                        &group_members,
+                        &sizes,
+                        &centres,
+                        sampler,
+                        wx,
+                        wy,
+                    ) {
+                        let dz = row_z - ref_z;
+                        if dz.abs() > 1e-6 {
+                            let local_delta = rotate_back(turn, [0.0, 0.0, dz as f32]);
+                            rp[0] += local_delta[0];
+                            rp[1] += local_delta[1];
+                            rp[2] += local_delta[2];
+                            moved_any = true;
+                        }
+                    }
+                    rp
+                })
+                .collect();
+            if moved_any {
+                *table = std::mem::take(table).with("rest_place", Column::Vec3(adjusted));
+            }
+        }
         plain_objects.push(Object {
             name: o.name.clone(),
             class: o.class.clone().unwrap_or_default(),
@@ -364,7 +439,7 @@ pub fn solve(layout: &LayoutScene, strikes: &Strikes) -> Result<SolvedLayout, Er
             casts: o.casts,
             hidden: o.hidden,
             keys: o.keys.clone(),
-            build: o.build.clone(),
+            build,
         });
     }
 
@@ -416,6 +491,7 @@ pub fn solve(layout: &LayoutScene, strikes: &Strikes) -> Result<SolvedLayout, Er
         scales,
         inherited_scales,
         stands_on,
+        sink,
         into,
         hangs,
         screen_placed,

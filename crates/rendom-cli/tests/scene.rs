@@ -1939,3 +1939,288 @@ fn scene_wind_and_cloth_round_trip() {
     film.ok("scene cloth rm rig panel --by anna");
     assert_eq!(film.ok("scene cloth show rig")["data"]["cloth"], json!([]));
 }
+
+/// Minimal glTF 2.0 `.glb` builder from engine Z-up positions and triangle indices.
+/// Converts engine `(X, Y, Z)` to glTF Y-up `(X, Z, -Y)` so `Mesh::read` recovers exact `(X, Y, Z)`.
+fn cli_mesh_glb(engine_positions: &[[f32; 3]], indices: &[u16]) -> Vec<u8> {
+    let mut bin = Vec::new();
+    let mut min_p = [f32::INFINITY; 3];
+    let mut max_p = [f32::NEG_INFINITY; 3];
+    for &[ex, ey, ez] in engine_positions {
+        let gp = [ex, ez, -ey];
+        for k in 0..3 {
+            min_p[k] = min_p[k].min(gp[k]);
+            max_p[k] = max_p[k].max(gp[k]);
+            bin.extend(gp[k].to_le_bytes());
+        }
+    }
+    let idx_offset = bin.len();
+    for &i in indices {
+        bin.extend(i.to_le_bytes());
+    }
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let gltf = json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0, "name": "surface"}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+        "buffers": [{"byteLength": bin.len()}],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": engine_positions.len() * 12, "target": 34962},
+            {"buffer": 0, "byteOffset": idx_offset, "byteLength": indices.len() * 2, "target": 34963}
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": engine_positions.len(), "type": "VEC3", "min": min_p, "max": max_p},
+            {"bufferView": 1, "componentType": 5123, "count": indices.len(), "type": "SCALAR"}
+        ]
+    });
+    let mut text = gltf.to_string().into_bytes();
+    while !text.len().is_multiple_of(4) {
+        text.push(b' ');
+    }
+    let total = 12 + 8 + text.len() + 8 + bin.len();
+    let mut file = Vec::with_capacity(total);
+    file.extend(b"glTF");
+    file.extend(2u32.to_le_bytes());
+    file.extend((total as u32).to_le_bytes());
+    file.extend((text.len() as u32).to_le_bytes());
+    file.extend(b"JSON");
+    file.extend(text);
+    file.extend((bin.len() as u32).to_le_bytes());
+    file.extend(b"BIN\0");
+    file.extend(bin);
+    file
+}
+
+/// Sloping terrain mesh spanning X in [-10, 10], Y in [-10, 10], with Z(x, y) = 0.5 * (y + 10)
+/// (0 m at y = -10, 5 m at y = 0, 10 m at y = +10).
+fn cli_slope_glb() -> Vec<u8> {
+    let pts = [
+        [-10.0, -10.0, 0.0],
+        [10.0, -10.0, 0.0],
+        [10.0, 10.0, 10.0],
+        [-10.0, 10.0, 10.0],
+    ];
+    cli_mesh_glb(&pts, &[0, 1, 2, 0, 2, 3])
+}
+
+/// Flat-top unit box mesh spanning [-0.5, 0.5] in X/Y and [0, 1] in Z.
+fn cli_flat_box_glb() -> Vec<u8> {
+    let pts = [
+        [-0.5, -0.5, 0.0],
+        [0.5, -0.5, 0.0],
+        [0.5, 0.5, 0.0],
+        [-0.5, 0.5, 0.0],
+        [-0.5, -0.5, 1.0],
+        [0.5, -0.5, 1.0],
+        [0.5, 0.5, 1.0],
+        [-0.5, 0.5, 1.0],
+    ];
+    let idx = [
+        0, 2, 1, 0, 3, 2, // bottom
+        4, 5, 6, 4, 6, 7, // top
+        0, 1, 5, 0, 5, 4, // -Y
+        2, 3, 7, 2, 7, 6, // +Y
+        0, 4, 7, 0, 7, 3, // -X
+        1, 2, 6, 1, 6, 5, // +X
+    ];
+    cli_mesh_glb(&pts, &idx)
+}
+
+#[test]
+fn on_sloping_mesh_sink_flat_box_copies_and_probe_xy() {
+    let film = Film::boxes();
+    std::fs::create_dir_all(film.path("meshes")).unwrap();
+    std::fs::write(film.path("meshes/headland.glb"), cli_slope_glb()).unwrap();
+    std::fs::write(film.path("meshes/plinth.glb"), cli_flat_box_glb()).unwrap();
+
+    // 1. Add sloping mesh headland (Z in [0, 10], z(x, y) = 0.5 * (y + 10) + 0 = 0.5*(y+10),
+    //    shifted to X=[10..30], Y=[-10..10] so it does not overlap existing boxes at origin).
+    film.ok("scene mesh add headland meshes/headland.glb height=10 at=[20,0,5] hangs=terrain --by anna");
+    assert_eq!(film.ok("scene check")["data"]["failed"], json!(0));
+
+    // 2. Query surface height via `rendom probe --xy`.
+    let q_low = film.ok("probe headland --xy 22,-4");
+    assert!((q_low["data"]["height_m"].as_f64().unwrap() - 3.0).abs() < 1e-3, "{q_low}");
+    assert!((q_low["data"]["box_top_m"].as_f64().unwrap() - 10.0).abs() < 1e-3, "{q_low}");
+    assert_eq!(q_low["data"]["on_surface"], json!(true));
+    assert_eq!(q_low["data"]["from_mesh"], json!(true));
+
+    let q_high = film.ok("probe headland --xy 18,4");
+    assert!((q_high["data"]["height_m"].as_f64().unwrap() - 7.0).abs() < 1e-3, "{q_high}");
+
+    let q_miss = film.ok("probe headland --xy 99,99");
+    assert_eq!(q_miss["data"]["on_surface"], json!(false));
+    assert!(q_miss["data"]["height_m"].is_null());
+
+    // Scene-wide height query finds headland at (22, -4) without naming it.
+    let q_any = film.ok("probe --xy 22,-4");
+    assert_eq!(q_any["data"]["surface"], json!("headland"));
+    assert!((q_any["data"]["height_m"].as_f64().unwrap() - 3.0).abs() < 1e-3, "{q_any}");
+
+    // 3. `on=headland at=[22,-4]` stands on real surface (z=3.0 -> centre z=5.0), NOT box top (10.0).
+    film.ok("scene add tower class=free size_reason=test size=[2,2,4] on=headland at=[22,-4] --by anna");
+    assert_eq!(film.ok("scene check")["data"]["failed"], json!(0));
+    let tower_at = film.ok("scene show tower")["data"]["objects"][0]["at"].clone();
+    assert!((tower_at[2].as_f64().unwrap() - 5.0).abs() < 1e-3, "{tower_at}");
+    let p_tower = film.ok("probe tower --at 0f");
+    assert_eq!(p_tower["data"]["tower"]["stands_on"], json!("headland"));
+    assert!(p_tower["data"]["tower"]["gap_m"].as_f64().unwrap().abs() < 1e-3, "{p_tower}");
+
+    // 4. Optional `sink=0.25` sinks foot into slope cleanly with zero check failures or false hints.
+    film.ok("scene add cabin class=free size_reason=test size=[3,3,4] on=headland at=[18,4] sink=0.25 --by anna");
+    assert_eq!(film.ok("scene check")["data"]["failed"], json!(0));
+    let cabin_at = film.ok("scene show cabin")["data"]["objects"][0]["at"].clone();
+    assert!((cabin_at[2].as_f64().unwrap() - 8.75).abs() < 1e-3, "{cabin_at}");
+    let p_cabin = film.ok("probe cabin --at 0f");
+    assert_eq!(p_cabin["data"]["cabin"]["stands_on"], json!("headland"));
+    assert!((p_cabin["data"]["cabin"]["gap_m"].as_f64().unwrap() + 0.25).abs() < 1e-3, "{p_cabin}");
+    assert!((p_cabin["data"]["cabin"]["sink_m"].as_f64().unwrap() - 0.25).abs() < 1e-3, "{p_cabin}");
+
+    // Floating above the real slope (foot=6.0 vs slope=3.0) is still refused even though inside AABB [0, 10]!
+    film.refused(
+        "scene add bad_box class=free size_reason=test size=[1,1,2] at=[22,-4,7.0] --by anna",
+        6,
+        "place.floating",
+    );
+
+    // 5. Flat box support (both solid floor and flat-top mesh plinth) stays exact AABB top.
+    film.ok("scene mesh add plinth meshes/plinth.glb height=2 at=[-12,0] on=floor --by anna");
+    film.ok("scene add statue class=free size_reason=test size=[1,1,2] on=plinth at=[-12,0] --by anna");
+    let statue_at = film.ok("scene show statue")["data"]["objects"][0]["at"].clone();
+    assert!((statue_at[2].as_f64().unwrap() - 3.0).abs() < 1e-4, "{statue_at}");
+    assert_eq!(film.ok("scene check")["data"]["failed"], json!(0));
+
+    // 6. Repeated copies on a sloping mesh: each copy stands at its own (x, y) elevation!
+    film.ok("scene add post class=free size_reason=test size=[0.6,0.6,2] on=headland at=[26,0] --by anna");
+    film.ok("scene repeat post --count 3 --along y --gap 3.4 --by anna");
+    assert_eq!(film.ok("scene check")["data"]["failed"], json!(0));
+    let post1 = film.ok("scene show post/1")["data"]["objects"][0]["at"].clone();
+    let post2 = film.ok("scene show post/2")["data"]["objects"][0]["at"].clone();
+    let post3 = film.ok("scene show post/3")["data"]["objects"][0]["at"].clone();
+    // post/1 at y=-4 (z=3+1=4), post/2 at y=0 (z=5+1=6), post/3 at y=4 (z=7+1=8).
+    assert!((post1[2].as_f64().unwrap() - 4.0).abs() < 1e-3, "{post1}");
+    assert!((post2[2].as_f64().unwrap() - 6.0).abs() < 1e-3, "{post2}");
+    assert!((post3[2].as_f64().unwrap() - 8.0).abs() < 1e-3, "{post3}");
+
+    // 7. `Build::Copies` as a support (`on=boulders`) AND standing `on=headland`.
+    let mut raw: Value = serde_json::from_str(&film.read("scene.json")).unwrap();
+    let look = raw["objects"][1]["look"].clone();
+    raw["models"] = json!({
+        "boulder": [{
+            "name": "boulder_m",
+            "class": "free",
+            "size_reason": "test",
+            "size": [2, 2, 2],
+            "at": [0, 0, 1],
+            "look": look,
+            "build": {"kind": "mesh", "file": "meshes/plinth.glb", "digest": rendom_core::Digest::of(&std::fs::read(film.path("meshes/plinth.glb")).unwrap()).to_string()}
+        }]
+    });
+    raw["objects"].as_array_mut().unwrap().push(json!({
+        "name": "boulders",
+        "class": "free",
+        "size_reason": "two stepping boulders",
+        "size": [10, 4, 6],
+        "at": [-20, 0, 3],
+        "hangs": "stepped boulders",
+        "look": look,
+        "build": {
+            "kind": "copies",
+            "of": ["boulder"],
+            "table": {
+                "id": {"u32": [1, 2]},
+                "rest_place": {"vec3": [[-3, 0, -3], [3, 0, 0]]}
+            }
+        }
+    }));
+    film.write("scene.json", &serde_json::to_string_pretty(&raw).unwrap());
+    // Boulder 1: origin (-23, 0, 0), part at +1 z with h=2 -> top at z = 2.0.
+    // Boulder 2: origin (-17, 0, 3), part at +1 z with h=2 -> top at z = 5.0.
+    let q_b1 = film.ok("probe boulders --xy -23,0");
+    assert!((q_b1["data"]["height_m"].as_f64().unwrap() - 2.0).abs() < 1e-3, "{q_b1}");
+    let q_b2 = film.ok("probe boulders --xy -17,0");
+    assert!((q_b2["data"]["height_m"].as_f64().unwrap() - 5.0).abs() < 1e-3, "{q_b2}");
+
+    film.ok("scene add lantern class=block size=[0.5,0.5,1] on=boulders at=[-23,0] --by anna");
+    assert_eq!(film.ok("scene check")["data"]["failed"], json!(0));
+    let lantern_at = film.ok("scene show lantern")["data"]["objects"][0]["at"].clone();
+    assert!((lantern_at[2].as_f64().unwrap() - 2.5).abs() < 1e-3, "{lantern_at}");
+
+    // 8. A `Build::Copies` object itself standing `on=headland` adjusts each copy row to the slope.
+    let mut raw: Value = serde_json::from_str(&film.read("scene.json")).unwrap();
+    raw["objects"].as_array_mut().unwrap().push(json!({
+        "name": "slope_rocks",
+        "class": "free",
+        "size_reason": "copies on slope",
+        "size": [4, 10, 2],
+        "at": [14, 0],
+        "on": "headland",
+        "sink": 0.1,
+        "look": look,
+        "build": {
+            "kind": "copies",
+            "of": ["boulder"],
+            "table": {
+                "id": {"u32": [1, 2]},
+                "rest_place": {"vec3": [[0, -4, -1], [0, 4, -1]]}
+            }
+        }
+    }));
+    film.write("scene.json", &serde_json::to_string_pretty(&raw).unwrap());
+    assert_eq!(film.ok("scene check")["data"]["failed"], json!(0));
+    // At (14, 0) slope height = 5.0 m, sink = 0.1 -> centre z = 5.0 + 1.0 - 0.1 = 5.9 m.
+    let sr_at = film.ok("scene show slope_rocks")["data"]["objects"][0]["at"].clone();
+    assert!((sr_at[2].as_f64().unwrap() - 5.9).abs() < 1e-3, "{sr_at}");
+}
+
+#[test]
+fn place_floating_mesh_add_hint_runs_and_batch_failure_says_nothing_applied() {
+    let film = Film::boxes();
+    std::fs::create_dir_all(film.path("meshes")).unwrap();
+    std::fs::write(film.path("meshes/stone.glb"), cli_flat_box_glb()).unwrap();
+
+    // 1. `scene mesh add` floating above floor must NOT suggest `scene apply "mesh add ..."`,
+    //    must name `hangs=<reason>`, and its suggested command must execute cleanly when typed.
+    let err = film.refused(
+        "scene mesh add rock meshes/stone.glb height=1 at=[4,0,5] --by anna",
+        6,
+        "place.floating",
+    );
+    let next = err["next"].as_str().unwrap();
+    assert!(!next.contains("apply \"mesh add"), "broken apply hint: {next}");
+    assert!(next.contains("hangs=<reason>"), "missing hangs=<reason>: {next}");
+    let runnable = next.split(" (or add").next().unwrap();
+    let dry = film.ok(runnable);
+    assert_eq!(dry["data"]["dry_run"], json!(true), "{dry}");
+    // Committing with hangs=<reason> also succeeds cleanly.
+    film.ok("scene mesh add rock meshes/stone.glb height=1 at=[4,0,5] hangs=floating --by anna");
+    assert_eq!(film.ok("scene check")["data"]["failed"], json!(0));
+
+    // 2. Failing `scene set` batch and `scene apply` batch both say "nothing was applied" and write nothing.
+    let yaw_before = film.ok("scene show cube")["data"]["written"]["yaw"].clone();
+    let set_err = film.refused(
+        "scene set cube.yaw 25 missing_obj.yaw 10 --by anna",
+        3,
+        "scene.unknown_name",
+    );
+    assert!(
+        set_err["message"].as_str().unwrap().contains("nothing was applied"),
+        "{set_err}"
+    );
+    assert_eq!(film.ok("scene show cube")["data"]["written"]["yaw"], yaw_before);
+
+    let apply_err = film.refused(
+        "scene apply \"set cube.yaw 25\" \"set missing_obj.yaw 10\" --by anna",
+        3,
+        "scene.unknown_name",
+    );
+    assert!(
+        apply_err["message"].as_str().unwrap().contains("nothing was applied"),
+        "{apply_err}"
+    );
+    assert_eq!(film.ok("scene show cube")["data"]["written"]["yaw"], yaw_before);
+}

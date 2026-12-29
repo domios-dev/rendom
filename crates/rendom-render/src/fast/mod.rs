@@ -466,52 +466,54 @@ impl<'a> Fast<'a> {
         let values = Values::new(gpu, film, &world, &look.piece_values())?;
         let points = FastPoints::new(&mut shaders, film)?;
 
-        // Compile Vulkan 1.3 dynamic rendering 4x MSAA visibility graphics pipelines.
+        // Compile Vulkan 1.3 dynamic rendering 4x MSAA visibility graphics pipelines in parallel.
         let raster_base = shaders
             .engine("fast/raster.slang")
             .include_dir(rendom_core::SLANG_FOLDER);
-        let vs_mesh = shaders.compile(
-            &raster_base
-                .clone()
-                .define("MODE", 0)
-                .entry("vs_mesh")
-                .stage(Stage::Vertex),
-        )?;
-        let vs_mesh_instanced = shaders.compile(
-            &raster_base
-                .clone()
-                .define("MODE", 5)
-                .entry("vs_mesh_instanced")
-                .stage(Stage::Vertex),
-        )?;
-        let vs_mesh_lod = shaders.compile(
-            &raster_base
-                .clone()
-                .define("MODE", 4)
-                .entry("vs_mesh_lod")
-                .stage(Stage::Vertex),
-        )?;
-        let vs_boxes = shaders.compile(
-            &raster_base
-                .clone()
-                .define("MODE", 1)
-                .entry("vs_boxes")
-                .stage(Stage::Vertex),
-        )?;
-        let vs_planes = shaders.compile(
-            &raster_base
-                .clone()
-                .define("MODE", 2)
-                .entry("vs_planes")
-                .stage(Stage::Vertex),
-        )?;
-        let fs_vis = shaders.compile(
-            &raster_base
-                .clone()
-                .define("MODE", 3)
-                .entry("fs_vis")
-                .stage(Stage::Fragment),
-        )?;
+        let vs_mesh_src = raster_base
+            .clone()
+            .define("MODE", 0)
+            .entry("vs_mesh")
+            .stage(Stage::Vertex);
+        let vs_mesh_instanced_src = raster_base
+            .clone()
+            .define("MODE", 5)
+            .entry("vs_mesh_instanced")
+            .stage(Stage::Vertex);
+        let vs_mesh_lod_src = raster_base
+            .clone()
+            .define("MODE", 4)
+            .entry("vs_mesh_lod")
+            .stage(Stage::Vertex);
+        let vs_boxes_src = raster_base
+            .clone()
+            .define("MODE", 1)
+            .entry("vs_boxes")
+            .stage(Stage::Vertex);
+        let vs_planes_src = raster_base
+            .clone()
+            .define("MODE", 2)
+            .entry("vs_planes")
+            .stage(Stage::Vertex);
+        let fs_vis_src = raster_base
+            .clone()
+            .define("MODE", 3)
+            .entry("fs_vis")
+            .stage(Stage::Fragment);
+        shaders.ahead(&[
+            &vs_mesh_src,
+            &vs_mesh_instanced_src,
+            &vs_mesh_lod_src,
+            &vs_boxes_src,
+            &vs_planes_src,
+            &fs_vis_src,
+        ]);
+        let vs_mesh = shaders.compile(&vs_mesh_src)?;
+        let vs_mesh_instanced = shaders.compile(&vs_mesh_instanced_src)?;
+        let vs_mesh_lod = shaders.compile(&vs_mesh_lod_src)?;
+        let vs_boxes = shaders.compile(&vs_boxes_src)?;
+        let vs_planes = shaders.compile(&vs_planes_src)?;
+        let fs_vis = shaders.compile(&fs_vis_src)?;
         let make_pipe_with =
             |name: &'static str, vertex: &rendom_shader::Shader, fragment: &rendom_shader::Shader| {
                 gpu.graphics_pipeline(&GraphicsPipelineDesc {
