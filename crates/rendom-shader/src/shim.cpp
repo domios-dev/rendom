@@ -98,19 +98,29 @@ extern "C" void rendom_slang_close(void* g) {
 }
 
 extern "C" void* rendom_slang_open(const wchar_t* dll) {
-    std::lock_guard<std::mutex> alone(opening);
-    if (!library) library = LoadLibraryExW(dll, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-    if (!library) return nullptr;
-    auto make = (SlangResult(*)(const SlangGlobalSessionDesc*, slang::IGlobalSession**))GetProcAddress(library, "slang_createGlobalSession2");
-    reflectionToJson = (decltype(reflectionToJson))GetProcAddress(library, "spReflection_ToJson");
+    SlangResult(*make)(const SlangGlobalSessionDesc*, slang::IGlobalSession**) = nullptr;
+    {
+        std::lock_guard<std::mutex> alone(opening);
+        if (!library) library = LoadLibraryExW(dll, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        if (!library) return nullptr;
+        make = (SlangResult(*)(const SlangGlobalSessionDesc*, slang::IGlobalSession**))GetProcAddress(library, "slang_createGlobalSession2");
+        reflectionToJson = (decltype(reflectionToJson))GetProcAddress(library, "spReflection_ToJson");
+        if (!make || !reflectionToJson) {
+            let_go();
+            return nullptr;
+        }
+        // Keep the DLL loaded while constructing the global session outside the mutex.
+        sessions++;
+    }
     slang::IGlobalSession* g = nullptr;
     SlangGlobalSessionDesc d = {};
-    if (!make || !reflectionToJson || SLANG_FAILED(make(&d, &g))) {
+    if (SLANG_FAILED(make(&d, &g))) {
         if (g) g->release();
+        std::lock_guard<std::mutex> alone(opening);
+        sessions--;
         let_go();
         return nullptr;
     }
-    sessions++;
     return g;
 }
 

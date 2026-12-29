@@ -44,7 +44,6 @@ float self_shadow_tau(LookStage st, float3 p, float3 to_light, float shadow_weig
     float tau = 0.0;
     float step_len = 0.65;
     float t = 0.35;
-    [unroll]
     for (int s = 0; s < 4; ++s)
     {
         float3 sp = p + to_light * t;
@@ -102,7 +101,7 @@ void main(uint3 id : SV_DispatchThreadID)
     Far far_lights[2] = { st.key, st.rim };
     if (st.rim.screen_width > 0.0 && st.rim.screen_marked >= 0.5) far_lights[1].strength = 0.0;
 
-    [unroll]
+    float3 pts[2] = { p0, p1 };
     for (uint li = 0u; li < 2u; ++li)
     {
         Far l = far_lights[li];
@@ -112,7 +111,10 @@ void main(uint3 id : SV_DispatchThreadID)
         float3 to_light = way_of(l);
 
         // 2-tap deterministic RT visibility inside the froxel kills beam staircasing.
-        float vis = 0.5 * (traceShadow(p0, to_light, FARTHEST) + traceShadow(p1, to_light, FARTHEST));
+        float vis = 0.0;
+        for (uint tap = 0u; tap < 2u; ++tap)
+            vis += traceShadow(pts[tap], to_light, FARTHEST);
+        vis *= 0.5;
         if (li == 0u && vis > 0.0) vis *= froxel_cloud_shadow(p_mid, to_light);
         if (vis <= 0.0) continue;
 
@@ -137,10 +139,14 @@ void main(uint3 id : SV_DispatchThreadID)
         float dist = length(to_sp);
         if (dist < 1e-3) continue;
         float3 dir = to_sp / dist;
-        float vis = 0.5 * (
-            traceShadow(p0, normalize(sp.place - p0), max(length(sp.place - p0) - sp.size, 1e-3)) +
-            traceShadow(p1, normalize(sp.place - p1), max(length(sp.place - p1) - sp.size, 1e-3))
-        );
+        float vis = 0.0;
+        for (uint tap = 0u; tap < 2u; ++tap)
+        {
+            float3 tp = sp.place - pts[tap];
+            float td = length(tp);
+            vis += traceShadow(pts[tap], tp / td, max(td - sp.size, 1e-3));
+        }
+        vis *= 0.5;
         if (vis <= 0.0) continue;
         float cos_theta = dot(ray_dir, dir);
         float ph = air_dual_hg(cos_theta, phase_g, phase_back, 0.78);
@@ -184,13 +190,14 @@ void main(uint3 id : SV_DispatchThreadID)
                 }
 
                 // 2-tap RT shadow check from the froxel to the lamp!
-                float3 to0 = l.place - p0;
-                float d0 = length(to0);
-                float vis0 = d0 > l.radius + 1e-3 ? traceShadow(p0, to0 / d0, max(d0 - l.radius, 1e-3)) : 1.0;
-                float3 to1 = l.place - p1;
-                float d1 = length(to1);
-                float vis1 = d1 > l.radius + 1e-3 ? traceShadow(p1, to1 / d1, max(d1 - l.radius, 1e-3)) : 1.0;
-                float vis = 0.5 * (vis0 + vis1);
+                float vis = 0.0;
+                for (uint tap = 0u; tap < 2u; ++tap)
+                {
+                    float3 tp = l.place - pts[tap];
+                    float td = length(tp);
+                    vis += td > l.radius + 1e-3 ? traceShadow(pts[tap], tp / td, max(td - l.radius, 1e-3)) : 1.0;
+                }
+                vis *= 0.5;
                 if (vis <= 0.0) continue;
 
                 float3 irrad = l.power * (side_scale / (PI * (d2 + soft_r2)));

@@ -36,8 +36,8 @@ pub struct Shaders {
     start: Instant,
 }
 
-/// Compilers beside each other; each has a session of Slang of its own, and other programs run as well.
-const MOST_AT_ONCE: usize = 8;
+/// Compilers beside each other; each has a session of Slang of its own.
+const MOST_AT_ONCE: usize = 32;
 
 /// What a shader has cost at the start of a film.
 #[derive(Debug, Clone)]
@@ -351,7 +351,10 @@ impl Shaders {
             }
             own
         };
-        let threads = std::thread::available_parallelism().map_or(1, |all| all.get() / 2);
+        let threads = std::env::var("RENDOM_SHADER_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |all| all.get()));
         let threads = threads.clamp(1, MOST_AT_ONCE).min(asked.len());
         let ready: Vec<_> = std::thread::scope(|scope| {
             let all: Vec<_> = (0..threads).map(|_| scope.spawn(one)).collect();

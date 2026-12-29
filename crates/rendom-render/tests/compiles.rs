@@ -98,3 +98,84 @@ fn a_changed_film_compiles_nothing_except_its_own_shaders() {
     let own = compiled(&gpu, &film, folder.path());
     assert!(!own.is_empty() && own.len() < first.len(), "{own:?}");
 }
+
+#[test]
+fn fast_skips_full_shaders_and_runtime_switches_keep_shade() {
+    let gpu = Device::new(DeviceOptions::default()).unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let fast = Quality::named(Quality::FAST).unwrap();
+
+    let open = |scene_val: &Value, files: &Small| -> (Vec<String>, Vec<String>) {
+        let mut copy = files.clone();
+        copy.scene = scene_val.clone();
+        copy.write(folder.path());
+        let scene = Scene::read("scene.json", &copy.scene.to_string()).unwrap();
+        let time = FilmTime::read("time.json", &copy.time.to_string()).unwrap();
+        let show = Film {
+            scene: &scene,
+            time: &time,
+            folder: folder.path(),
+        };
+        let renderer = Renderer::new(&gpu, show, &fast).unwrap();
+        let all: Vec<String> = renderer.costs().0.iter().map(|c| c.name.clone()).collect();
+        let anew: Vec<String> = renderer
+            .costs()
+            .0
+            .iter()
+            .filter(|c| !c.compiled)
+            .map(|c| c.name.clone())
+            .collect();
+        (all, anew)
+    };
+
+    let base_film = film::with_shaders();
+    let mut gouache_scene = base_film.scene.clone();
+    gouache_scene["film"]["picture"] = json!("gouache");
+    gouache_scene["looks"]["fog"] = json!({
+        "kind": "air.fog",
+        "values": { "dense": 0.01, "froxel": 0 }
+    });
+
+    let (all_names, _) = open(&gouache_scene, &base_film);
+    // Fast mode must never compile ray-traced Way::Full geometry/look shaders.
+    for forbidden in ["trace.slang", "layers.slang", "mask.slang", "light.slang", "shadows.slang"] {
+        assert!(
+            !all_names.iter().any(|n| n.contains(forbidden)),
+            "fast mode compiled Way::Full shader {forbidden}: {all_names:?}"
+        );
+    }
+
+    // Switching film.picture off, toggling film.forest exact/light, or toggling fog.froxel
+    // must never recompile shade.slang.
+    let switches: [(&str, Box<dyn Fn(&mut Value)>); 3] = [
+        (
+            "clear film.picture",
+            Box::new(|s| {
+                s["film"].as_object_mut().unwrap().remove("picture");
+            }),
+        ),
+        (
+            "film.forest = light",
+            Box::new(|s| {
+                s["film"]["forest"] = json!("light");
+            }),
+        ),
+        (
+            "fog.froxel = 1",
+            Box::new(|s| {
+                s["looks"]["fog"]["values"]["froxel"] = json!(1);
+            }),
+        ),
+    ];
+
+    for (label, mutate) in switches {
+        let mut next = gouache_scene.clone();
+        mutate(&mut next);
+        let (_, anew) = open(&next, &base_film);
+        let shade_anew: Vec<&String> = anew.iter().filter(|n| n.contains("shade.slang")).collect();
+        assert!(
+            shade_anew.is_empty(),
+            "{label} unexpectedly recompiled shade.slang: {shade_anew:?}"
+        );
+    }
+}

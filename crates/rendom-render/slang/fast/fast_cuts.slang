@@ -76,9 +76,21 @@ float cutBilinear(CutPart p, uint level, float2 at)
     float2 fl = floor(place);
     float2 f = place - fl;
     int2 o = int2(fl);
-    float top = lerp(cutDotAt(p, first, whole, o), cutDotAt(p, first, whole, o + int2(1, 0)), f.x);
-    float foot = lerp(cutDotAt(p, first, whole, o + int2(0, 1)), cutDotAt(p, first, whole, o + int2(1, 1)), f.x);
-    return lerp(top, foot, f.y);
+    uint hx = p.beyond & 3u;
+    uint hy = p.beyond >> 2u;
+    int x0 = cutBeyond(o.x, whole.x, hx);
+    int x1 = cutBeyond(o.x + 1, whole.x, hx);
+    int y0 = cutBeyond(o.y, whole.y, hy) * whole.x;
+    int y1 = cutBeyond(o.y + 1, whole.y, hy) * whole.x;
+    uint i00 = first + uint(y0 + x0);
+    uint i10 = first + uint(y0 + x1);
+    uint i01 = first + uint(y1 + x0);
+    uint i11 = first + uint(y1 + x1);
+    float d00 = float((cut_dots[i00 >> 2u] >> (8u * (i00 & 3u))) & 255u) * (1.0 / 255.0);
+    float d10 = float((cut_dots[i10 >> 2u] >> (8u * (i10 & 3u))) & 255u) * (1.0 / 255.0);
+    float d01 = float((cut_dots[i01 >> 2u] >> (8u * (i01 & 3u))) & 255u) * (1.0 / 255.0);
+    float d11 = float((cut_dots[i11 >> 2u] >> (8u * (i11 & 3u))) & 255u) * (1.0 / 255.0);
+    return lerp(lerp(d00, d10, f.x), lerp(d01, d11, f.x), f.y);
 }
 
 // Single source of truth for the 16-dot coarse mip floor lives in `rendom-geometry::meshes::dots_of`;
@@ -154,12 +166,10 @@ bool cutThereRay(uint inst_id, uint prim_idx, uint geom_idx, float2 shares,
     float px = max(pixel_per_m * max(t, 1e-3), 1e-5);
     float level = 0.5 * log2(max(dots * px * px, 1e-12));
 
-    if (level <= 0.0 || max_lvl == 0u)
-    {
-        return cutBilinear(p, 0u, at) >= 0.5;
-    }
-    uint lvl = min(uint(ceil(level)), max_lvl);
+    bool level0 = level <= 0.0 || max_lvl == 0u;
+    uint lvl = level0 ? 0u : min(uint(ceil(level)), max_lvl);
     float share = cutBilinear(p, lvl, at);
+    if (level0) return share >= 0.5;
     // Cross-fade into prefiltered 3D voxel density before a foliage card falls below ~16 dots across.
     if (c.voxel_dot != 0xffffffffu)
     {
