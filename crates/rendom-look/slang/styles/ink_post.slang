@@ -347,11 +347,12 @@ float post_noise2(float2 p, uint salt)
 float post_paper_grain(float2 pixel)
 {
     float2 p = pixel / max(picture.unit, 0.25);
-    float tooth = 0.72 * post_noise2(p * (1.0 / 4.8), 7001u)
-                + 0.48 * post_noise2(p * (1.0 / 2.2) + float2(13.7, 5.1), 7002u)
-                + 0.34 * post_noise2(float2(p.x * (1.0 / 36.0), p.y * (1.0 / 28.0)), 7003u);
-    float fiber = post_noise2(float2(p.x * (1.0 / 52.0), p.y * (1.0 / 8.0)), 7103u) * 0.015;
-    return 1.0 + (0.026 * tooth + fiber) * filmValue(LOOK_GRAIN);
+    float2 r1 = float2(p.x * 0.80 - p.y * 0.60, p.x * 0.60 + p.y * 0.80);
+    float2 r2 = float2(p.x * 0.53 + p.y * 0.85, -p.x * 0.85 + p.y * 0.53);
+    float tooth = 0.55 * post_noise2(r1 * (1.0 / 18.0), 7001u)
+                + 0.45 * post_noise2(r2 * (1.0 / 42.0) + float2(13.7, 5.1), 7003u);
+    float fiber = post_noise2(float2(p.x * (1.0 / 72.0), p.y * (1.0 / 14.0)), 7103u) * 0.008;
+    return 1.0 + (0.011 * tooth + fiber) * filmValue(LOOK_GRAIN);
 }
 
 [shader("compute")] [numthreads(8, 8, 1)]
@@ -451,8 +452,10 @@ void main(uint3 id : SV_DispatchThreadID)
         col = sample_bilinear(samplePos);
     }
 
-    // Apply crisp full-res sheet-locked rice-paper grain and gentle vignette.
-    col = saturate(col * post_paper_grain(float2(id.xy)));
+    // Apply subtle organic sheet-locked rice-paper tooth (zero regular grid grain, attenuated on water) and gentle vignette.
+    float surf_flag = ink_in[at].a;
+    float grain_w = (surf_flag > 1.5 && surf_flag < 2.5) ? 0.15 : 1.0;
+    col = saturate(col * lerp(1.0, post_paper_grain(float2(id.xy)), grain_w));
     float2 uv = (float2(id.xy) + 0.5) / float2(picture.size);
     float2 qv = uv - 0.5;
     float vig = 1.0 - 0.055 * dot(qv, qv);
