@@ -1012,6 +1012,7 @@ mod tests {
             lights: None,
             behind: None,
             picture: Vec::new(),
+            light_mode: None,
             values,
         };
         let default_block = block(&name, &make_look(BTreeMap::new()), &BTreeMap::new()).unwrap();

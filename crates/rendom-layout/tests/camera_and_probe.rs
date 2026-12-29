@@ -361,6 +361,7 @@ fn range_probe_catches_mid_shot_out_of_frame_on_castle_draft() {
             behind: None,
             picture: Vec::new(),
             values: BTreeMap::new(),
+            light_mode: None,
         },
     );
     let scene = Scene {
@@ -410,6 +411,7 @@ fn range_probe_catches_mid_shot_out_of_frame_on_castle_draft() {
         looks,
         tracks: BTreeMap::new(),
         links: Vec::new(),
+        light_zones: Vec::new(),
         shots: vec![Shot {
             name: Name::new("opening").unwrap(),
             from: When::tick(Tick::from_seconds(0.8)),

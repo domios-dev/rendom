@@ -392,6 +392,7 @@ pub fn solve(layout: &LayoutScene, strikes: &Strikes) -> Result<SolvedLayout, Er
         looks,
         tracks: layout.tracks.clone(),
         links: layout.links.clone(),
+        light_zones: layout.light_zones.clone(),
         shots: solved_shots,
     };
     scene.settle();

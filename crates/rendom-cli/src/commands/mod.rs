@@ -5,6 +5,7 @@
 //! tests all read the single table in `crate::table`.
 
 mod bake;
+mod bake_light;
 mod cache;
 mod clock;
 mod compare;
@@ -62,6 +63,7 @@ pub const GROUPS: &[&[Command]] = &[
     render::COMMANDS,
     retarget::COMMANDS,
     bake::COMMANDS,
+    bake_light::COMMANDS,
     form::COMMANDS,
     model::COMMANDS,
     model_front::COMMANDS,

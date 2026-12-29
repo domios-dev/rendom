@@ -29,6 +29,9 @@ mod views;
 
 pub use cache::{Cache, CacheStats};
 pub use fast::FastLodStats;
+pub use fast::light_grid::{
+    ProposedZone, ZoneState, ZoneStatus, check_light_zones, propose_light_zones,
+};
 pub use frame::Drawn;
 pub use identity::{ENGINE, FilmIdentity, FrameInputs};
 pub use pack_out::PictureOut;
