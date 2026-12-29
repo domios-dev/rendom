@@ -106,66 +106,80 @@ void reflect_accel_hit(uint row, uint triangle, uint geom_idx, float ray_t, floa
     hit.normal = rotate(turn, normal);
 }
 
-void reflect_accel(RaytracingAccelerationStructure accel, RayDesc ray, bool at_rest, uint mask,
-                   uint receiver, float local, inout WaterReflectionHit hit)
+struct ReflectRawHit
 {
-    ray.TMax = hit.distance;
-#if CUTS
-    RayQuery<RAY_FLAG_NONE> q;
-    q.TraceRayInline(accel, RAY_FLAG_NONE, mask, ray);
-    while (q.Proceed())
-    {
-        if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
-        if (cutThereRay(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateGeometryIndex(),
-                        q.CandidateTriangleBarycentrics(), ray.Origin, ray.Direction, q.CandidateTriangleRayT(), frame.pixel))
-            q.CommitNonOpaqueTriangleHit();
-    }
-#else
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
-    q.TraceRayInline(accel, RAY_FLAG_NONE, mask, ray);
-    q.Proceed();
-#endif
-    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return;
+    bool valid;
+    bool at_rest;
+    uint row;
+    uint triangle;
+    uint geom_idx;
+    float ray_t;
+    float2 uv;
+};
+
+void reflect_accel(RaytracingAccelerationStructure accel, RayDesc ray, bool at_rest, uint mask,
+                   uint receiver, float local, inout ReflectRawHit best)
+{
+    ray.TMax = best.ray_t;
 #if MESHES
     uint inst = receiver != NO_PIECE ? pieceRow(receiver) : NO_PIECE;
-    if (local > 0.0 && q.CommittedInstanceID() == inst && !q.CommittedTriangleFrontFace() &&
-        q.CommittedRayT() < local)
-    {
-        RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> retry;
-        retry.TraceRayInline(accel, RAY_FLAG_NONE, mask, ray);
-        while (retry.Proceed())
-        {
-            if (retry.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
-            if (retry.CandidateInstanceID() != inst || retry.CandidateTriangleFrontFace() ||
-                retry.CandidateTriangleRayT() >= local)
-            {
-#if CUTS
-                if (retry.CandidateGeometryIndex() != 0u &&
-                    !cutThereRay(retry.CandidateInstanceID(), retry.CandidatePrimitiveIndex(), retry.CandidateGeometryIndex(),
-                                 retry.CandidateTriangleBarycentrics(), ray.Origin, ray.Direction, retry.CandidateTriangleRayT(), frame.pixel))
-                    continue;
+    uint max_attempts = local > 0.0 ? 2u : 1u;
+#else
+    uint max_attempts = 1u;
 #endif
-                retry.CommitNonOpaqueTriangleHit();
-            }
+    for (uint attempt = 0u; attempt < max_attempts; ++attempt)
+    {
+        uint flags = RAY_FLAG_NONE;
+#if MESHES
+        if (attempt != 0u) flags = RAY_FLAG_FORCE_NON_OPAQUE;
+#endif
+#if !CUTS
+        if (attempt == 0u) flags = RAY_FLAG_FORCE_OPAQUE;
+#endif
+        RayQuery<RAY_FLAG_NONE> q;
+        q.TraceRayInline(accel, flags, mask, ray);
+        while (q.Proceed())
+        {
+            if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+#if MESHES
+            if (attempt != 0u && q.CandidateInstanceID() == inst && !q.CandidateTriangleFrontFace() &&
+                q.CandidateTriangleRayT() < local)
+                continue;
+#endif
+#if CUTS
+            if ((attempt == 0u || q.CandidateGeometryIndex() != 0u) &&
+                !cutThereRay(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateGeometryIndex(),
+                             q.CandidateTriangleBarycentrics(), ray.Origin, ray.Direction, q.CandidateTriangleRayT(), frame.pixel))
+                continue;
+#endif
+            q.CommitNonOpaqueTriangleHit();
         }
-        if (retry.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return;
-        reflect_accel_hit(retry.CommittedInstanceID(), retry.CommittedPrimitiveIndex(),
-                          retry.CommittedGeometryIndex(), retry.CommittedRayT(),
-                          retry.CommittedTriangleBarycentrics(), at_rest, hit);
+        if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return;
+#if MESHES
+        if (attempt == 0u && local > 0.0 && q.CommittedInstanceID() == inst &&
+            !q.CommittedTriangleFrontFace() && q.CommittedRayT() < local)
+            continue;
+#endif
+        best.valid = true;
+        best.at_rest = at_rest;
+        best.row = q.CommittedInstanceID();
+        best.triangle = q.CommittedPrimitiveIndex();
+        best.geom_idx = q.CommittedGeometryIndex();
+        best.ray_t = q.CommittedRayT();
+        best.uv = q.CommittedTriangleBarycentrics();
         return;
     }
-#endif
-    reflect_accel_hit(q.CommittedInstanceID(), q.CommittedPrimitiveIndex(),
-                      q.CommittedGeometryIndex(), q.CommittedRayT(),
-                      q.CommittedTriangleBarycentrics(), at_rest, hit);
 }
 
 WaterReflectionHit reflect_scene_filtered(RayDesc ray, uint mask, uint receiver, float local)
 {
+    ReflectRawHit best = {false, true, 0u, 0u, 0u, ray.TMax, float2(0.0)};
+    if (sparams.has_landed != 0u) reflect_accel(landed, ray, true, mask, receiver, local, best);
+    if (sparams.has_flying != 0u) reflect_accel(flying, ray, false, mask, receiver, local, best);
+    if (mask == MIRROR_MASK && sparams.has_unlit != 0u) reflect_accel(refl_unlit, ray, false, mask, receiver, local, best);
     WaterReflectionHit hit = {ray.TMax, 0u, 0u, 0u, float3(1.0), float3(0.0, 0.0, 1.0)};
-    if (sparams.has_landed != 0u) reflect_accel(landed, ray, true, mask, receiver, local, hit);
-    if (sparams.has_flying != 0u) reflect_accel(flying, ray, false, mask, receiver, local, hit);
-    if (mask == MIRROR_MASK && sparams.has_unlit != 0u) reflect_accel(refl_unlit, ray, false, mask, receiver, local, hit);
+    if (best.valid)
+        reflect_accel_hit(best.row, best.triangle, best.geom_idx, best.ray_t, best.uv, best.at_rest, hit);
     for (uint i = 0u; i < sparams.planes; i++)
     {
         PlaneRest plane = planes[i];

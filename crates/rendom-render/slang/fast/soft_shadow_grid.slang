@@ -102,10 +102,10 @@ void main(uint3 id : SV_DispatchThreadID)
     sample = area_in[at];
     if (sample.guide.object != 0u)
     {
-        int2 axis = sparams.edge_mode == 0u ? int2(1, 0) : int2(0, 1);
+        int2 axis = (sparams.edge_mode & 1u) == 0u ? int2(1, 0) : int2(0, 1);
         float3 point = h.place - frame.eye;
         float3 view = normalize(-point);
-        float3 cam_axis = normalize(sparams.edge_mode == 0u ? frame.right : frame.up);
+        float3 cam_axis = normalize((sparams.edge_mode & 1u) == 0u ? frame.right : frame.up);
         float foreshorten = screenForeshorten(h.normal, view, cam_axis);
         float2 total = sample.lit, weights = 1.0;
         float2 pen_total = sample.penumbra;

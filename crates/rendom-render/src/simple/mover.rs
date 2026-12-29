@@ -62,22 +62,65 @@ pub fn movers(
     world: &World,
     film: Film,
 ) -> Result<Vec<Box<dyn Mover>>, Error> {
-    let groups = world.groups.iter();
-    let air = if film.scene.wind.is_some() && groups.clone().any(|group| {
-        group.graph.nodes.iter().any(inherits)
-    }) {
+    let groups: Vec<&Group> = world
+        .groups
+        .iter()
+        .filter(|group| group.hanging.is_none())
+        .collect();
+    let air = if film.scene.wind.is_some()
+        && groups
+            .iter()
+            .any(|group| group.graph.nodes.iter().any(inherits))
+    {
         let field = rendom_scene::wind_field(film.scene, &film.time.strikes)?.expect("scene wind");
         Some(Arc::new(Air::with_field(shaders.gpu(), field)?))
     } else {
         None
     };
-    groups
-        .filter(|group| group.hanging.is_none())
-        .map(|group| Ok(Box::new(object(shaders, group, film, air.as_ref())?) as Box<dyn Mover>))
+
+    // Prepare all movers first and precompile every distinct mover/stored shader in one parallel wave.
+    let mut prepared = Vec::with_capacity(groups.len());
+    let mut ahead_sources = Vec::new();
+    let stored_src = shaders.engine("stored.slang");
+    let mut need_stored = false;
+    for group in groups {
+        let p = prepare_object(shaders, group, film, air.as_ref())?;
+        if p.need_stored {
+            need_stored = true;
+        }
+        ahead_sources.push(p.source.clone());
+        prepared.push(p);
+    }
+    if need_stored {
+        ahead_sources.push(stored_src.clone());
+    }
+    let refs: Vec<&rendom_shader::ShaderSource> = ahead_sources.iter().collect();
+    shaders.ahead(&refs);
+
+    prepared
+        .into_iter()
+        .map(|p| Ok(Box::new(finish_object(shaders, p, &stored_src)?) as Box<dyn Mover>))
         .collect()
 }
 
-fn object(shaders: &mut Shaders, group: &Group, film: Film, air: Option<&Arc<Air>>) -> Result<Object, Error> {
+struct PreparedObject {
+    mover: card::Mover,
+    air: Option<Arc<Air>>,
+    source: rendom_shader::ShaderSource,
+    first: u32,
+    still: Option<Tick>,
+    sim_info: Option<(Tick, Arc<dyn Stored>, Table, Graph, Vec<PieceRest>)>,
+    keyed_info: Option<(rendom_scene::Object, Vec<PieceRest>)>,
+    numbers: Option<Numbers>,
+    need_stored: bool,
+}
+
+fn prepare_object(
+    shaders: &mut Shaders,
+    group: &Group,
+    film: Film,
+    air: Option<&Arc<Air>>,
+) -> Result<PreparedObject, Error> {
     let own = card::Film {
         operators: &film.scene.film.operators,
         folder: film.folder,
@@ -108,40 +151,73 @@ fn object(shaders: &mut Shaders, group: &Group, film: Film, air: Option<&Arc<Air
         source = with_field(source, Some(&field)).map_err(of_card)?;
     }
     let at = mover.simulated_at(&film.time.strikes)?;
-    let simulated = match (at, &group.stored) {
-        (Some(at), Some(stored)) => Some(Simulated {
+    let sim_info = match (at, &group.stored) {
+        (Some(at), Some(stored)) => Some((
             at,
-            stored: stored.clone(),
-            table: group.table.clone(),
-            graph: rendom_motion::simulate::moving(&group.graph, &film.scene.film.operators),
-            rest: group.table.pieces(group.object)?,
-            kernel: shaders.kernel(&shaders.engine("stored.slang"))?,
-        }),
+            stored.clone(),
+            group.table.clone(),
+            rendom_motion::simulate::moving(&group.graph, &film.scene.film.operators),
+            group.table.pieces(group.object)?,
+        )),
         // without its store the mover refuses every moment after `at`
         _ => None,
     };
-    let keyed = match film
+    let keyed_info = match film
         .scene
         .objects
         .iter()
         .find(|o| o.id() == group.object && !o.keys.is_empty())
     {
-        Some(obj) => Some(Keyed {
-            object: obj.clone(),
-            rest: group.table.pieces(group.object)?,
-            kernel: shaders.kernel(&shaders.engine("stored.slang"))?,
+        Some(obj) => Some((obj.clone(), group.table.pieces(group.object)?)),
+        None => None,
+    };
+    let need_stored = sim_info.is_some() || keyed_info.is_some();
+    Ok(PreparedObject {
+        mover,
+        air,
+        source,
+        first: group.first,
+        still: group.still,
+        sim_info,
+        keyed_info,
+        numbers,
+        need_stored,
+    })
+}
+
+fn finish_object(
+    shaders: &mut Shaders,
+    p: PreparedObject,
+    stored_src: &rendom_shader::ShaderSource,
+) -> Result<Object, Error> {
+    let simulated = match p.sim_info {
+        Some((at, stored, table, graph, rest)) => Some(Simulated {
+            at,
+            stored,
+            table,
+            graph,
+            rest,
+            kernel: shaders.kernel(stored_src)?,
+        }),
+        None => None,
+    };
+    let keyed = match p.keyed_info {
+        Some((object, rest)) => Some(Keyed {
+            object,
+            rest,
+            kernel: shaders.kernel(stored_src)?,
         }),
         None => None,
     };
     Ok(Object {
-        kernel: shaders.kernel(&source)?,
-        mover,
-        air,
-        first: group.first,
-        still: group.still,
+        kernel: shaders.kernel(&p.source)?,
+        mover: p.mover,
+        air: p.air,
+        first: p.first,
+        still: p.still,
         simulated,
         keyed,
-        numbers,
+        numbers: p.numbers,
     })
 }
 

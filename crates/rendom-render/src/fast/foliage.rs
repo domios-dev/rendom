@@ -241,11 +241,10 @@ pub(crate) struct FastFoliage {
     cull_kernel: Kernel,
     indirect_kernel: Kernel,
     composite_kernel: Kernel,
-    composite_style_kernel: Kernel,
     pipe_mesh_color: GraphicsPipeline,
     pipe_mesh_shadow: GraphicsPipeline,
-    pipe_voxel_color: GraphicsPipeline,
-    pipe_impostor_color: GraphicsPipeline,
+    pipe_voxel_color: Option<GraphicsPipeline>,
+    pipe_impostor_color: Option<GraphicsPipeline>,
 }
 
 fn pack_oct16(n: Vec3) -> u32 {
@@ -1130,35 +1129,78 @@ impl FastFoliage {
         gpu.wait(&sub, "upload foliage textures").map_err(of_card)?;
         drop(stages);
 
-        // 5. Compile foliage compute & dynamic-rendering graphics pipelines.
+        // 5. Compile foliage compute & dynamic-rendering graphics pipelines in one parallel wave.
+        let far_use_impostor = std::env::var("RENDOM_FOLIAGE_FAR_LOD")
+            .ok()
+            .is_some_and(|v| v.eq_ignore_ascii_case("impostor") || v.eq_ignore_ascii_case("impostors"));
+        let has_voxels = species_list
+            .iter()
+            .any(|s| s.fine_vox_entry.is_some() || s.coarse_vox_entry.is_some());
+        let has_impostors = far_use_impostor
+            && species_list
+                .iter()
+                .any(|s| s.imp_fine_entry.is_some() || s.imp_coarse_entry.is_some());
         let write_style = scene.film.picture.is_some();
         let with_core = |src: ShaderSource| src.include_dir(rendom_core::SLANG_FOLDER);
         let cull_src = with_core(shaders.engine("fast/foliage_cull.slang"));
         let indirect_src = shaders.engine("fast/foliage_indirect.slang");
-        let comp_src = with_core(shaders.engine("fast/foliage_composite.slang"));
-        let comp_style_src = comp_src.clone().define("WRITE_STYLE", 1);
-        let mut compiled =
-            shaders.kernels_of(&[cull_src, indirect_src, comp_src, comp_style_src])?.into_iter();
-        let cull_kernel = compiled.next().expect("foliage_cull");
-        let indirect_kernel = compiled.next().expect("foliage_indirect");
-        let composite_kernel = compiled.next().expect("foliage_composite");
-        let composite_style_kernel = compiled.next().expect("foliage_composite_style");
+        let comp_src = {
+            let base = with_core(shaders.engine("fast/foliage_composite.slang"));
+            if write_style { base.define("WRITE_STYLE", 1) } else { base }
+        };
 
         let ws = u32::from(write_style);
-        let mesh_base = with_core(shaders.engine("fast/foliage_mesh.slang")).define("WRITE_STYLE", ws);
+        let mesh_color_base = with_core(shaders.engine("fast/foliage_mesh.slang")).define("WRITE_STYLE", ws);
+        // SHADOW_PASS=1 never reads WRITE_STYLE: omit it so toggling film.picture never recompiles shadow shaders.
+        let mesh_shadow_base = with_core(shaders.engine("fast/foliage_mesh.slang")).define("SHADOW_PASS", 1);
         let vox_base = with_core(shaders.engine("fast/foliage_voxel.slang")).define("WRITE_STYLE", ws);
         let imp_base = with_core(shaders.engine("fast/foliage_impostor.slang")).define("WRITE_STYLE", ws);
 
-        let vs_mesh_c = shaders.compile(&mesh_base.clone().define("SHADOW_PASS", 0).entry("vs_foliage_mesh").stage(Stage::Vertex))?;
-        let fs_mesh_c = shaders.compile(&mesh_base.clone().define("SHADOW_PASS", 0).entry("fs_foliage_mesh").stage(Stage::Fragment))?;
-        let vs_mesh_s = shaders.compile(&mesh_base.clone().define("SHADOW_PASS", 1).entry("vs_foliage_mesh").stage(Stage::Vertex))?;
-        let fs_mesh_s = shaders.compile(&mesh_base.define("SHADOW_PASS", 1).entry("fs_foliage_mesh").stage(Stage::Fragment))?;
+        let vs_mesh_c_src = mesh_color_base.clone().define("SHADOW_PASS", 0).entry("vs_foliage_mesh").stage(Stage::Vertex);
+        let fs_mesh_c_src = mesh_color_base.define("SHADOW_PASS", 0).entry("fs_foliage_mesh").stage(Stage::Fragment);
+        let vs_mesh_s_src = mesh_shadow_base.clone().entry("vs_foliage_mesh").stage(Stage::Vertex);
+        let fs_mesh_s_src = mesh_shadow_base.entry("fs_foliage_mesh").stage(Stage::Fragment);
 
-        let vs_vox_c = shaders.compile(&vox_base.clone().define("SHADOW_PASS", 0).entry("vs_foliage_voxel").stage(Stage::Vertex))?;
-        let fs_vox_c = shaders.compile(&vox_base.define("SHADOW_PASS", 0).entry("fs_foliage_voxel").stage(Stage::Fragment))?;
+        let vox_srcs = has_voxels.then(|| {
+            (
+                vox_base.clone().define("SHADOW_PASS", 0).entry("vs_foliage_voxel").stage(Stage::Vertex),
+                vox_base.define("SHADOW_PASS", 0).entry("fs_foliage_voxel").stage(Stage::Fragment),
+            )
+        });
+        let imp_srcs = has_impostors.then(|| {
+            (
+                imp_base.clone().define("SHADOW_PASS", 0).entry("vs_foliage_impostor").stage(Stage::Vertex),
+                imp_base.define("SHADOW_PASS", 0).entry("fs_foliage_impostor").stage(Stage::Fragment),
+            )
+        });
 
-        let vs_imp_c = shaders.compile(&imp_base.clone().define("SHADOW_PASS", 0).entry("vs_foliage_impostor").stage(Stage::Vertex))?;
-        let fs_imp_c = shaders.compile(&imp_base.define("SHADOW_PASS", 0).entry("fs_foliage_impostor").stage(Stage::Fragment))?;
+        let mut all_ahead: Vec<&ShaderSource> = vec![
+            &cull_src,
+            &indirect_src,
+            &comp_src,
+            &vs_mesh_c_src,
+            &fs_mesh_c_src,
+            &vs_mesh_s_src,
+            &fs_mesh_s_src,
+        ];
+        if let Some((ref vs, ref fs)) = vox_srcs {
+            all_ahead.push(vs);
+            all_ahead.push(fs);
+        }
+        if let Some((ref vs, ref fs)) = imp_srcs {
+            all_ahead.push(vs);
+            all_ahead.push(fs);
+        }
+        shaders.ahead(&all_ahead);
+
+        let cull_kernel = shaders.kernel(&cull_src)?;
+        let indirect_kernel = shaders.kernel(&indirect_src)?;
+        let composite_kernel = shaders.kernel(&comp_src)?;
+
+        let vs_mesh_c = shaders.compile(&vs_mesh_c_src)?;
+        let fs_mesh_c = shaders.compile(&fs_mesh_c_src)?;
+        let vs_mesh_s = shaders.compile(&vs_mesh_s_src)?;
+        let fs_mesh_s = shaders.compile(&fs_mesh_s_src)?;
 
         let color_formats: &[Format] = if write_style {
             &[Format::Rgba16Float, Format::Rgba16Float, Format::Rg32Uint]
@@ -1200,12 +1242,21 @@ impl FastFoliage {
 
         let pipe_mesh_color = make_color("fast.foliage.mesh", &vs_mesh_c, &fs_mesh_c)?;
         let pipe_mesh_shadow = make_shadow("fast.foliage.mesh.shadow", &vs_mesh_s, &fs_mesh_s)?;
-        let pipe_voxel_color = make_color("fast.foliage.voxel", &vs_vox_c, &fs_vox_c)?;
-        let pipe_impostor_color = make_color("fast.foliage.impostor", &vs_imp_c, &fs_imp_c)?;
+        let pipe_voxel_color = if let Some((ref vs_src, ref fs_src)) = vox_srcs {
+            let vs = shaders.compile(vs_src)?;
+            let fs = shaders.compile(fs_src)?;
+            Some(make_color("fast.foliage.voxel", &vs, &fs)?)
+        } else {
+            None
+        };
+        let pipe_impostor_color = if let Some((ref vs_src, ref fs_src)) = imp_srcs {
+            let vs = shaders.compile(vs_src)?;
+            let fs = shaders.compile(fs_src)?;
+            Some(make_color("fast.foliage.impostor", &vs, &fs)?)
+        } else {
+            None
+        };
 
-        let far_use_impostor = std::env::var("RENDOM_FOLIAGE_FAR_LOD")
-            .ok()
-            .is_some_and(|v| v.eq_ignore_ascii_case("impostor") || v.eq_ignore_ascii_case("impostors"));
         let force_lod = match std::env::var("RENDOM_FOLIAGE_FORCE_LOD").ok().as_deref() {
             Some("near") | Some("1") => 1,
             Some("middle") | Some("mid") | Some("2") => 2,
@@ -1248,7 +1299,6 @@ impl FastFoliage {
             cull_kernel,
             indirect_kernel,
             composite_kernel,
-            composite_style_kernel,
             pipe_mesh_color,
             pipe_mesh_shadow,
             pipe_voxel_color,
@@ -1660,7 +1710,11 @@ impl FastFoliage {
                             shadow_pass: 0,
                             max_per_bucket: self.max_per_bucket,
                         };
-                        let draw = DrawBuilder::new(&self.pipe_impostor_color)
+                        let draw = DrawBuilder::new(
+                            self.pipe_impostor_color
+                                .as_ref()
+                                .expect("impostor pipeline compiled when far_use_impostor is active"),
+                        )
                             .constants("ipush", &push)
                             .constants("cam", &cam)
                             .constants("light", &light)
@@ -1696,7 +1750,11 @@ impl FastFoliage {
                             _pad1: 0,
                             _pad2: 0,
                         };
-                        let draw = DrawBuilder::new(&self.pipe_voxel_color)
+                        let draw = DrawBuilder::new(
+                            self.pipe_voxel_color
+                                .as_ref()
+                                .expect("voxel pipeline compiled when species has voxels"),
+                        )
                             .constants("vpush", &push)
                             .constants("cam", &cam)
                             .constants("light", &light)
@@ -1721,7 +1779,7 @@ impl FastFoliage {
             (style_targets, fol_albedo, fol_meta)
         {
             passes
-                .pass("foliage composite", &self.composite_style_kernel)
+                .pass("foliage composite", &self.composite_kernel)
                 .constants("cam", &cam)
                 .constants("light", &light)
                 .update("hits", hits)

@@ -747,11 +747,11 @@ pub struct Kept {
 
 /// Fast half/quarter-res style prepasses + direct-to-RGBA8 kernel for `Way::Fast`.
 struct FastKernels {
-    gather_half: Kernel,
-    edges_h: Kernel,
-    edges_v: Kernel,
-    macro_h: Kernel,
-    macro_v: Kernel,
+    gather_half: Option<Kernel>,
+    edges_h: Option<Kernel>,
+    edges_v: Option<Kernel>,
+    macro_h: Option<Kernel>,
+    macro_v: Option<Kernel>,
     last_u8: Kernel,
     uses_colour: bool,
     uses_edges: bool,
@@ -884,15 +884,17 @@ impl<'a> Last<'a> {
         }))
     }
 
-    /// Compiles the fast half/quarter-res prepasses + direct-read full-res style kernels for `Way::Fast`.
-    pub fn new_fast(film: Film<'a>, compile: Compile) -> Result<Option<Self>, Error> {
+    fn fast_plan(
+        film: Film<'a>,
+    ) -> Result<Option<(Vec<ShaderSource>, Numbers, Option<WorldStrokeAsset>, bool, bool, bool)>, Error> {
         if let Some(error) = Error::all(check(film.scene)) {
             return Err(error);
         }
         let Some(look) = settings(film.scene, &BTreeMap::new())? else {
             return Ok(None);
         };
-        let source = |file: &str| {
+        let copy_bits = film.scene.copy_bits();
+        let source = |file: &str, needs_copies: bool| {
             let mut source = ShaderSource::file(format!("{SLANG_FOLDER}/styles/{file}.slang"))
                 .include_dir(rendom_core::SLANG_FOLDER)
                 .include_dir(SLANG_FOLDER)
@@ -900,18 +902,18 @@ impl<'a> Last<'a> {
             for (name, text) in rendom_shading::slang_files() {
                 source = source.with_file(name, text);
             }
-            match film.scene.copy_bits() {
-                0 => source,
-                bits => source.define("COPY_BITS", bits),
+            if needs_copies && copy_bits != 0 {
+                source = source.define("COPY_BITS", copy_bits);
             }
+            source
         };
         let world_strokes = match film.scene.film.picture_strokes.as_deref() {
             Some(file) => Some(WorldStrokeAsset::load(film.folder, file)?),
             None => None,
         };
         let last_base = match &world_strokes {
-            Some(ws) => ws.define_on(source("last").define("FAST_STYLE", 1)),
-            None => source("last").define("FAST_STYLE", 1),
+            Some(ws) => ws.define_on(source("last", true).define("FAST_STYLE", 1)),
+            None => source("last", true).define("FAST_STYLE", 1),
         };
         let names = |file: &Path| (film.names)(film.scene, Some(&look), file, film.folder);
         let (last_base, names, style_text) = match film.scene.film.picture_file() {
@@ -956,25 +958,53 @@ impl<'a> Last<'a> {
         let uses_macro = style_text.contains("pictureMacro");
         let last_f32 = last_base.clone().with_file("names.slang", names.text.clone());
         let last_u8 = last_base.define("OUTPUT_U8", 1).with_file("names.slang", names.text);
-        let prep = source("fast_prep");
-        let batch = [
-            prep.clone().define("GATHER_HALF", 1),
-            prep.clone().define("EDGES_SEP", 1).define("AXIS", 0),
-            prep.clone().define("EDGES_SEP", 1).define("AXIS", 1),
-            prep.clone().define("MACRO_SEP", 1).define("AXIS", 0),
-            prep.define("MACRO_SEP", 1).define("AXIS", 1),
-            last_f32,
-            last_u8,
-        ];
+        let prep_copies = source("fast_prep", true);
+        let prep_plain = source("fast_prep", false);
+        let mut batch = Vec::with_capacity(7);
+        // Heaviest shaders first so parallel workers never leave a style shader as the tail straggler.
+        batch.push(last_f32);
+        batch.push(last_u8);
+        if uses_edges || uses_macro {
+            batch.push(prep_copies.define("GATHER_HALF", 1));
+        }
+        if uses_edges {
+            batch.push(prep_plain.clone().define("EDGES_SEP", 1).define("AXIS", 0));
+            batch.push(prep_plain.clone().define("EDGES_SEP", 1).define("AXIS", 1));
+        }
+        if uses_macro {
+            batch.push(prep_plain.clone().define("MACRO_SEP", 1).define("AXIS", 0));
+            batch.push(prep_plain.define("MACRO_SEP", 1).define("AXIS", 1));
+        }
+        Ok(Some((batch, names.numbers, world_strokes, uses_colour, uses_edges, uses_macro)))
+    }
+
+    /// Shader sources needed by [`Last::new_fast`], so callers can pre-compile them in one parallel wave.
+    pub fn fast_required_sources(film: Film<'a>) -> Result<Vec<ShaderSource>, Error> {
+        Ok(Self::fast_plan(film)?.map_or_else(Vec::new, |(batch, ..)| batch))
+    }
+
+    /// Compiles the fast half/quarter-res prepasses + direct-read full-res style kernels for `Way::Fast`.
+    pub fn new_fast(film: Film<'a>, compile: Compile) -> Result<Option<Self>, Error> {
+        let Some((batch, numbers, world_strokes, uses_colour, uses_edges, uses_macro)) =
+            Self::fast_plan(film)?
+        else {
+            return Ok(None);
+        };
         let mut made = compile(&batch)?.into_iter();
         let mut take = || made.next().expect("one kernel for each fast style source");
-        let gather_half = take();
-        let edges_h = take();
-        let edges_v = take();
-        let macro_h = take();
-        let macro_v = take();
         let last = take();
         let last_u8 = take();
+        let gather_half = (uses_edges || uses_macro).then(&mut take);
+        let (edges_h, edges_v) = if uses_edges {
+            (Some(take()), Some(take()))
+        } else {
+            (None, None)
+        };
+        let (macro_h, macro_v) = if uses_macro {
+            (Some(take()), Some(take()))
+        } else {
+            (None, None)
+        };
         Ok(Some(Self {
             film,
             gather: None,
@@ -990,7 +1020,7 @@ impl<'a> Last<'a> {
                 uses_edges,
                 uses_macro,
             }),
-            numbers: names.numbers,
+            numbers,
             copies: None,
             world_strokes,
         }))
@@ -1112,7 +1142,11 @@ impl<'a> Last<'a> {
         }
         let half_borders = g.temp_buffer("style half borders", BORDER * half_px);
         let half_macro = g.temp_buffer("style half macro", MACRO_SAMPLE * half_px);
-        Bind::new(g, "picture.gather_half", &fk.gather_half)
+        Bind::new(
+            g,
+            "picture.gather_half",
+            fk.gather_half.as_ref().expect("gather_half compiled when edges/macro used"),
+        )
             .constants("prep", &prep)
             .read("hits", hits)
             .read("rest", rest)
@@ -1128,12 +1162,12 @@ impl<'a> Last<'a> {
         let fast_edges = if need_edges {
             let tmp = g.temp_buffer("style edges tmp", BORDER * half_px);
             let out = g.temp_buffer("style fast edges", FAST_EDGES * half_px);
-            Bind::new(g, "picture.edges_h", &fk.edges_h)
+            Bind::new(g, "picture.edges_h", fk.edges_h.as_ref().expect("edges_h compiled"))
                 .constants("prep", &prep)
                 .read("borders_in", half_borders)
                 .write("borders_out", tmp)
                 .threads(half);
-            Bind::new(g, "picture.edges_v", &fk.edges_v)
+            Bind::new(g, "picture.edges_v", fk.edges_v.as_ref().expect("edges_v compiled"))
                 .constants("prep", &prep)
                 .read("borders_in", tmp)
                 .write("edges_out", out)
@@ -1148,12 +1182,12 @@ impl<'a> Last<'a> {
         let fast_macro = if need_macro {
             let tmp = g.temp_buffer("style macro tmp", MACRO_SAMPLE * qtr_px);
             let out = g.temp_buffer("style fast macro", MACRO_SAMPLE * qtr_px);
-            Bind::new(g, "picture.macro_h", &fk.macro_h)
+            Bind::new(g, "picture.macro_h", fk.macro_h.as_ref().expect("macro_h compiled"))
                 .constants("prep", &prep)
                 .read("macro_in", half_macro)
                 .write("macro_out", tmp)
                 .threads(qtr);
-            Bind::new(g, "picture.macro_v", &fk.macro_v)
+            Bind::new(g, "picture.macro_v", fk.macro_v.as_ref().expect("macro_v compiled"))
                 .constants("prep", &prep)
                 .read("macro_in", tmp)
                 .write("macro_out", out)
