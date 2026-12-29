@@ -8,6 +8,7 @@
 //! bake all ask it.
 
 use crate::cache::{PictureCache, file_stamp};
+use rayon::prelude::*;
 use rendom_core::{Digest, Error, Failure, FilmTime, Name, Strikes, TICKS_PER_SECOND, Tick};
 use rendom_image::{linear_to_srgb, srgb_to_linear};
 use rendom_look::PictureAt;
@@ -498,18 +499,59 @@ impl Pictures {
         strikes: &Strikes,
         open: Tick,
     ) -> Result<(Vec<Arc<Dots>>, Vec<(Name, PictureAt)>), Error> {
-        let (mut all, mut shown) = (Vec::<Arc<Dots>>::new(), Vec::new());
-        let mut known = BTreeMap::new();
-        let mut first = 0u32;
+        let mut active: Vec<(Name, &Picture, (String, u32))> = Vec::new();
+        let mut unique_keys: Vec<(&Picture, (String, u32))> = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
         for (name, pictures) in looks(scene) {
             let Some((picture, frame)) = self.shown(pictures, strikes, open)?.frame else {
                 continue;
             };
             let key = (picture.source.clone(), frame);
+            if seen.insert(key.clone()) {
+                unique_keys.push((picture, key.clone()));
+            }
+            active.push((name.clone(), picture, key));
+        }
+
+        // Decode any uncached unique frames in parallel (critical for multi-screen walls).
+        let missing: Vec<(&Picture, (String, u32))> = {
+            let ready = lock(&self.ready);
+            let coming = lock(&self.coming);
+            unique_keys
+                .iter()
+                .filter(|(_, key)| {
+                    !ready.iter().any(|(of, _)| of == key) && !coming.contains_key(key)
+                })
+                .cloned()
+                .collect()
+        };
+        if missing.len() > 1 {
+            let decoded: Vec<Result<((String, u32), Arc<Dots>), Error>> = missing
+                .par_iter()
+                .map(|(picture, key)| Ok((key.clone(), self.source(picture)?.dots(key.1)?)))
+                .collect();
+            let cap = KEPT.max(unique_keys.len().saturating_mul(2));
+            let mut ready = lock(&self.ready);
+            for item in decoded {
+                let (key, dots) = item?;
+                if !ready.iter().any(|(of, _)| *of == key) {
+                    ready.push_back((key, dots));
+                }
+            }
+            while ready.len() > cap {
+                ready.pop_front();
+            }
+        }
+
+        let keep_cap = KEPT.max(unique_keys.len().saturating_mul(2));
+        let (mut all, mut shown) = (Vec::<Arc<Dots>>::new(), Vec::new());
+        let mut known = BTreeMap::new();
+        let mut first = 0u32;
+        for (name, picture, key) in active {
             let at = match known.get(&key) {
                 Some(at) => *at,
                 None => {
-                    let dots = self.ready(picture, &key)?;
+                    let dots = self.ready_with_cap(picture, &key, keep_cap)?;
                     let at = (first, dots.levels, dots.size);
                     first = first.checked_add(dots.texels.len() as u32).ok_or_else(|| {
                         let what = "the pictures of one frame have more than four billion dots";
@@ -522,7 +564,7 @@ impl Pictures {
             };
             let (first, levels, size) = at;
             shown.push((
-                name.clone(),
+                name,
                 PictureAt {
                     first,
                     levels,
@@ -571,7 +613,7 @@ impl Pictures {
         }
     }
 
-    fn ready(&self, picture: &Picture, key: &(String, u32)) -> Result<Arc<Dots>, Error> {
+    fn ready_with_cap(&self, picture: &Picture, key: &(String, u32), cap: usize) -> Result<Arc<Dots>, Error> {
         if let Some((_, dots)) = lock(&self.ready).iter().find(|(of, _)| of == key) {
             return Ok(dots.clone());
         }
@@ -581,7 +623,7 @@ impl Pictures {
         let dots = read.unwrap_or_else(|| self.source(picture)?.dots(key.1))?;
         let mut ready = lock(&self.ready);
         ready.push_back((key.clone(), dots.clone()));
-        if ready.len() > KEPT {
+        while ready.len() > cap {
             ready.pop_front();
         }
         Ok(dots)

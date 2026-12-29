@@ -77,12 +77,12 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 #else
 #include "fast_shadows.slang"
+#include "fast_gbuf.slang"
 #if FILM_AIR
 #include "film_air.slang"
 #endif
 
-StructuredBuffer<Hit> hits;
-StructuredBuffer<Ray> rays;
+StructuredBuffer<FastHit> hits;
 StructuredBuffer<LookStage> stage;
 
 // Every rolling 5 by 5 filter footprint sees all 25 strata. The second
@@ -93,7 +93,7 @@ float2 shaft_phase(uint2 pixel)
     return (float2(rank, (11u * rank + 6u) % 25u) + 0.5) / 25.0;
 }
 
-float shaft_limit(Hit hit, float far)
+float shaft_limit(FastHit hit, float far)
 {
     return hit.distance >= 0.0 ? min(hit.distance, far) : far;
 }
@@ -185,9 +185,10 @@ void main(uint3 id : SV_DispatchThreadID)
     uint out_at = id.y * size.x + id.x;
     LookStage st = stage[0];
     uint2 first = id.xy * 4u;
-    uint at = index_of(min(first + 2u, frame.size - 1u));
-    uint near_at = at;
-    Hit center = hits[at];
+    uint2 far_px = min(first + 2u, frame.size - 1u);
+    uint2 near_px = far_px;
+    uint at = index_of(far_px);
+    FastHit center = hits[at];
     float limit = shaft_limit(center, st.fog.far);
     float near = limit;
     uint far_owner = shaft_owner(center.distance, center.object, st.fog.far);
@@ -197,18 +198,19 @@ void main(uint3 id : SV_DispatchThreadID)
     for (uint j = 0u; j < 16u; j++)
     {
         uint2 offset = uint2(j % 4u, j / 4u);
-        uint other = index_of(min(first + offset, frame.size - 1u));
-        Hit hit = hits[other];
+        uint2 px = min(first + offset, frame.size - 1u);
+        uint other = index_of(px);
+        FastHit hit = hits[other];
         float depth = shaft_limit(hit, st.fog.far);
         if (depth < near)
         {
-            near_at = other;
+            near_px = px;
             near = depth;
             near_owner = shaft_owner(hit.distance, hit.object, st.fog.far);
         }
         if (depth > limit)
         {
-            at = other;
+            far_px = px;
             limit = depth;
             far_owner = shaft_owner(hit.distance, hit.object, st.fog.far);
         }
@@ -216,8 +218,12 @@ void main(uint3 id : SV_DispatchThreadID)
 
     bool split = near_owner != far_owner || shaft_depth_weight(near, limit) < 0.25;
     float2 phase = shaft_phase(id.xy);
-    shaft_output[out_at] = shaftForStore(integrate_shaft(st, rays[at], limit, far_owner, split, phase, split ? 12u : 16u));
+    Ray far_ray = fastCameraRay(far_px, float2(0.5, 0.5));
+    shaft_output[out_at] = shaftForStore(integrate_shaft(st, far_ray, limit, far_owner, split, phase, split ? 12u : 16u));
     if (split)
-        shaft_output[out_at + size.x * size.y] = shaftForStore(integrate_shaft(st, rays[near_at], near, near_owner, false, phase.yx, 12u));
+    {
+        Ray near_ray = fastCameraRay(near_px, float2(0.5, 0.5));
+        shaft_output[out_at + size.x * size.y] = shaftForStore(integrate_shaft(st, near_ray, near, near_owner, false, phase.yx, 12u));
+    }
 }
 #endif

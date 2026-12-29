@@ -7,10 +7,11 @@
 //! stone. Paper and dots belong to the sheet and stand still. Edges are looked for in every sample.
 
 use crate::look::{Bind, Compile, Film, Finished, Moment, Numbers, Seen, include, list};
+use crate::world_strokes::WorldStrokeAsset;
 use crate::{DETAIL_ROWS, SLANG_FOLDER};
 use bytemuck::NoUninit;
 use rendom_core::{Error, Failure, Knob, Name, Setting, TICKS_PER_SECOND};
-use rendom_gpu::{Buffer, Kernel};
+use rendom_gpu::{Buffer, Device, Kernel};
 use rendom_graph::{BufferId, Graph};
 use rendom_scene::{FrameState, Look, Scene};
 use rendom_shader::ShaderSource;
@@ -663,6 +664,7 @@ pub struct Last<'a> {
     /// Behind the names of its shader.
     numbers: Numbers,
     copies: Option<Buffer>,
+    world_strokes: Option<WorldStrokeAsset>,
 }
 
 /// The numbers of the objects without a line.
@@ -703,6 +705,15 @@ impl Style {
 impl<'a> Last<'a> {
     /// Checks the values and compiles the pass. `None`: the film has none, and nothing is done for it.
     pub fn new(film: Film<'a>, compile: Compile) -> Result<Option<Self>, Error> {
+        Self::new_inner(film, compile, false)
+    }
+
+    /// Variant for `Way::Fast` that reads packed 32 B `FastHit` and 24 B `FastShown` buffers.
+    pub fn new_fast(film: Film<'a>, compile: Compile) -> Result<Option<Self>, Error> {
+        Self::new_inner(film, compile, true)
+    }
+
+    fn new_inner(film: Film<'a>, compile: Compile, fast_gbuf: bool) -> Result<Option<Self>, Error> {
         if let Some(error) = Error::all(check(film.scene)) {
             return Err(error);
         }
@@ -722,7 +733,14 @@ impl<'a> Last<'a> {
                 bits => source.define("COPY_BITS", bits),
             }
         };
-        let last = source("last");
+        let world_strokes = match film.scene.film.picture_strokes.as_deref() {
+            Some(file) => Some(WorldStrokeAsset::load(film.folder, file)?),
+            None => None,
+        };
+        let last = match &world_strokes {
+            Some(ws) => ws.define_on(source("last")),
+            None => source("last"),
+        };
         let names = |file: &Path| (film.names)(film.scene, Some(&look), file, film.folder);
         let (last, names) = match film.scene.film.picture_file() {
             Some(file) => {
@@ -749,7 +767,12 @@ impl<'a> Last<'a> {
                 (last, names(Path::new(&format!("{SLANG_FOLDER}/styles/{file}.slang")))?)
             }
         };
-        let both = [source("gather"), last.with_file("names.slang", names.text)];
+        let gather = if fast_gbuf {
+            source("gather").define("FAST_GBUF", 1)
+        } else {
+            source("gather")
+        };
+        let both = [gather, last.with_file("names.slang", names.text)];
         let mut made = compile(&both)?.into_iter();
         let mut take = || made.next().expect("one kernel for each source");
         Ok(Some(Self {
@@ -758,6 +781,7 @@ impl<'a> Last<'a> {
             last: take(),
             numbers: names.numbers,
             copies: None,
+            world_strokes,
         }))
     }
 
@@ -765,6 +789,14 @@ impl<'a> Last<'a> {
     pub fn with_copies(mut self, copies: Option<Buffer>) -> Self {
         self.copies = copies;
         self
+    }
+
+    /// Uploads static world-stroke or baked paint-layer buffers once onto GPU memory.
+    pub fn with_gpu(mut self, gpu: &Device) -> Result<Self, Error> {
+        if let Some(ws) = &mut self.world_strokes {
+            ws.upload_static(gpu)?;
+        }
+        Ok(self)
     }
 
     /// Room for what the samples leave.
@@ -818,7 +850,7 @@ impl<'a> Last<'a> {
         pass.threads(m.size);
     }
 
-    /// Single-sample gather for `Way::Fast` (uses `hits`, `shown`, `named`, `linear` light, `share`, and `rest`).
+    /// Single-sample gather for `Way::Fast` (uses packed `FastHit`, `FastShown`, `now`, `named`, `linear`, `share`, `rest`).
     #[allow(clippy::too_many_arguments)]
     pub fn gather_fast(
         &self,
@@ -827,6 +859,7 @@ impl<'a> Last<'a> {
         size: [u32; 2],
         hits: BufferId,
         shown: BufferId,
+        now: BufferId,
         named: BufferId,
         objects: u32,
         light: BufferId,
@@ -850,6 +883,7 @@ impl<'a> Last<'a> {
             .constants("gather", &constants)
             .read("hits", hits)
             .read("rest", rest)
+            .read("now", now)
             .read("copy_rest", copies)
             .read("shown", shown)
             .read("style_named", named)
@@ -914,7 +948,8 @@ impl<'a> Last<'a> {
         let picture = g.temp_buffer("styled", bytes);
         let linear = g.temp_buffer("styled linear", bytes);
         let copies = self.copies.as_ref().map_or(rest, |copies| g.buffer(copies));
-        Bind::new(g, "picture", &self.last)
+        let prepared_ws = self.world_strokes.as_ref().map(|ws| ws.prepare(g, state, size));
+        let mut pass = Bind::new(g, "picture", &self.last)
             .constants("picture", &constants)
             .read("finished_colour", done.picture)
             .read("finished_linear", done.linear)
@@ -926,8 +961,11 @@ impl<'a> Last<'a> {
             .read("copy_rest", copies)
             .read("film_values", values)
             .write("result", picture)
-            .write("result_linear", linear)
-            .threads(size);
+            .write("result_linear", linear);
+        if let Some(ws) = prepared_ws {
+            pass = ws.bind(pass);
+        }
+        pass.threads(size);
         Ok(Finished {
             linear,
             picture,

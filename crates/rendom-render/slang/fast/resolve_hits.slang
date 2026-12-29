@@ -2,6 +2,7 @@
 // compacts 4x MSAA edge subsamples into a tight list, and records per-8x8-tile family bitmasks.
 #include "look.slang"
 #include "rest.slang"
+#include "fast_gbuf.slang"
 #if MESHES
 #include "mesh.slang"
 #include "receiver_faces.slang"
@@ -103,7 +104,12 @@ struct ResolveParams
     uint max_edges;
     uint write_layers;
     uint tiles_x;
-    uint _pad;
+    uint total_tiles;
+    uint surface_count;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+    uint4 surface_families[16];
 };
 ConstantBuffer<ResolveParams> rparams;
 
@@ -112,20 +118,19 @@ StructuredBuffer<PieceNow> now;
 StructuredBuffer<PlaneRest> planes;
 StructuredBuffer<Named> named;
 
-RWStructuredBuffer<Hit> hits;
-RWStructuredBuffer<Ray> rays;
+RWStructuredBuffer<FastHit> hits;
 #if MESHES
 RWStructuredBuffer<uint> face_normals;
 RWStructuredBuffer<uint> edge_face_normals;
 #endif
-#if SKINS
+#if SKINS || PATTERNS
 RWStructuredBuffer<uint2> skins;
 RWStructuredBuffer<uint2> edge_skins;
 #endif
-RWStructuredBuffer<uint4> msaa_meta;
-RWStructuredBuffer<uint2> tile_masks;
-RWStructuredBuffer<Hit> edge_hits;
-RWStructuredBuffer<Ray> edge_rays;
+RWStructuredBuffer<uint> msaa_meta;
+RWStructuredBuffer<uint> tile_lists;
+RWStructuredBuffer<uint> tile_indirect;
+RWStructuredBuffer<FastHit> edge_hits;
 RWStructuredBuffer<uint> edge_pixels;
 RWStructuredBuffer<uint> edge_counter; // [0]=count, [1]=overflow, [2]=edge_fam_lo, [3]=edge_fam_hi
 RWStructuredBuffer<uint2> out_ids;
@@ -338,14 +343,16 @@ float wire_at(uint2 vis, float2 sample_at)
 }
 #endif
 
-// Reconstructs exact Hit (and optional skin uint2 + material family) from one visibility sample.
+// Reconstructs compact 32-byte FastHit (and optional skin uint2 + material family) from one visibility sample.
 void reconstruct(uint2 vis, inout Ray ray, uint2 pixel, bool at_center, uint2 samples[4],
-    out Hit hit, out uint2 skin_out, out uint family_out, out uint face_normal)
+    out FastHit hit, out uint piece_out, out uint2 skin_out, out uint family_out, out uint face_normal, out bool used_msaa0)
 {
-    hit = { float3(0.0), -1.0, float3(0.0), 0, float3(0.0), NO_PIECE, float3(0.0), 0, float3(1.0), NO_PIECE, float4(0, 0, 0, 1) };
+    hit = { float3(0.0), -1.0, 0u, 0u, NO_PIECE, 0u };
+    piece_out = NO_PIECE;
     skin_out = uint2(0, 0);
     family_out = NONE;
     face_normal = 0u;
+    used_msaa0 = false;
     if (vis.x == EMPTY_VIS) return;
 
     uint kind = vis.x >> 28u;
@@ -360,14 +367,7 @@ void reconstruct(uint2 vis, inout Ray ray, uint2 pixel, bool at_center, uint2 sa
         float denom = abs(way.z) > 1e-8 ? way.z : (way.z >= 0.0 ? 1e-8 : -1e-8);
         float t = max((0.5 * p.size.z - from.z) / denom, 1e-4);
         float3 place = ray.from + ray.way * t;
-        hit.place = place;
-        hit.distance = t;
-        hit.normal = rotate(p.turn, float3(0, 0, 1));
-        hit.object = p.object;
-        hit.pattern_point = rotateBack(p.turn, place - p.middle);
-        hit.turn = p.turn;
-        hit.seed = p.object;
-        hit.colour = float3(1.0);
+        hit = fastPackHit(place, t, rotate(p.turn, float3(0, 0, 1)), p.object, NO_PIECE, float3(1.0));
         Named n;
         if (findNamed(hit.object, n)) family_out = n.family;
         return;
@@ -438,6 +438,7 @@ void reconstruct(uint2 vis, inout Ray ray, uint2 pixel, bool at_center, uint2 sa
                 // Coverage can surround a subpixel gap. Use the actual
                 // raster sample, just as when the pixel spans two buckets.
                 ray = cameraRay(pixel, MSAA4[0]);
+                used_msaa0 = true;
 #if COPY_BITS
                 rd = in_copy
                     ? rotateBack(body.rest_turn, rotateBack(n.turn, leanBy(-k.lean, ray.way)) / m_grown)
@@ -535,12 +536,9 @@ void reconstruct(uint2 vis, inout Ray ray, uint2 pixel, bool at_center, uint2 sa
         float mesh_scale = max(ms_abs.x, max(ms_abs.y, ms_abs.z));
         if (mesh_scale > 2.0 * max(world_scale, 1.0) && dot(face, face) > 0.0)
             world_place += world_face * (2e-6 * (mesh_scale - world_scale));
-        hit.place = world_place;
-        hit.distance = t;
-        hit.normal = facingRay(normalize(world_norm), ray.way);
-        hit.pattern_point = in_copy
-            ? rotateBack(mr.anchor_turn, (local_place + shift) - mr.anchor_place)
-            : patternPoint(mr, n, world_place);
+        float3 hit_n = facingRay(normalize(world_norm), ray.way);
+        float3 hit_col = mr.colour * meshColourFromTri(m, tri, shares);
+        hit = fastPackHit(world_place, t, hit_n, mr.object, hit_row, hit_col);
 #else
         float3 world_place = mid + rotate(m_turn, local_place + shift);
         float3 wp_abs = abs(world_place);
@@ -549,23 +547,11 @@ void reconstruct(uint2 vis, inout Ray ray, uint2 pixel, bool at_center, uint2 sa
         float mesh_scale = max(ms_abs.x, max(ms_abs.y, ms_abs.z));
         if (mesh_scale > 2.0 * max(world_scale, 1.0) && dot(face, face) > 0.0)
             world_place += world_face * (2e-6 * (mesh_scale - world_scale));
-        hit.place = world_place;
-        hit.distance = t;
-        hit.normal = facingRay(rotate(m_turn, local_norm), ray.way);
-        hit.pattern_point = patternPoint(mr, n, world_place);
+        float3 hit_n = facingRay(rotate(m_turn, local_norm), ray.way);
+        float3 hit_col = mr.colour * meshColourFromTri(m, tri, shares);
+        hit = fastPackHit(world_place, t, hit_n, mr.object, hit_row, hit_col);
 #endif
-#if PATTERNS
-        float3 baked_pat;
-        if (meshPatternFromTri(hit_row, tri, shares, baked_pat))
-            hit.pattern_point = baked_pat;
-#endif
-        hit.object = mr.object;
-        hit.piece = mr.id;
-        hit.pattern_offset = mr.pattern_offset;
-        hit.seed = mr.seed;
-        hit.colour = mr.colour * meshColourFromTri(m, tri, shares);
-        hit.row = hit_row;
-        hit.turn = turnAfter(m_turn, mr.anchor_turn);
+        piece_out = mr.id;
         uint2 qshares = uint2(saturate(shares) * 65535.0 + 0.5);
         skin_out = uint2(is_lod ? (prim | LOD_SKIN_BIT) : prim, qshares.x | (qshares.y << 16u));
 
@@ -630,9 +616,6 @@ void reconstruct(uint2 vis, inout Ray ray, uint2 pixel, bool at_center, uint2 sa
     }
 
     float3 world_place = ray.from + ray.way * t;
-    hit.place = world_place;
-    hit.distance = t;
-    hit.normal = rotate(n.turn, local_n);
 #if COPY_BITS
     uint hit_row = copy_rest[id].first != NO_COPY ? rowInCopy(id, 0u) : id;
     PieceRest br = restOf(hit_row);
@@ -640,14 +623,8 @@ void reconstruct(uint2 vis, inout Ray ray, uint2 pixel, bool at_center, uint2 sa
     uint hit_row = id;
     PieceRest br = r;
 #endif
-    hit.object = br.object;
-    hit.piece = br.id;
-    hit.pattern_point = patternPoint(br, n, world_place);
-    hit.pattern_offset = br.pattern_offset;
-    hit.seed = br.seed;
-    hit.colour = br.colour;
-    hit.row = hit_row;
-    hit.turn = turnAfter(n.turn, br.anchor_turn);
+    hit = fastPackHit(world_place, t, rotate(n.turn, local_n), br.object, hit_row, br.colour);
+    piece_out = br.id;
     Named nm;
     if (findNamed(hit.object, nm)) family_out = nm.family;
 }
@@ -699,13 +676,30 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 g
     {
         uint at = id.y * frame.size.x + id.x;
         uint2 s[4];
+        [unroll]
+        for (uint i = 0; i < 4; i++)
+            s[i] = vis_ms.Load(int2(id.xy), int(i));
+
+        // Sky fast path: all 4 MSAA samples empty -> write only 8 bytes (distance=-1, msaa_meta=0).
+        if (s[0].x == EMPTY_VIS && s[1].x == EMPTY_VIS && s[2].x == EMPTY_VIS && s[3].x == EMPTY_VIS)
+        {
+#if WIRE_VIEW
+            wire_coverage[at] = 0.0;
+#endif
+            hits[at].distance = -1.0;
+            msaa_meta[at] = 0u;
+            if (rparams.write_layers != 0u)
+            {
+                out_ids[at] = uint2(0u, 0u);
+                out_depth[at] = 0.0;
+            }
+        }
+        else
+        {
         uint k[4];
         [unroll]
         for (uint i = 0; i < 4; i++)
-        {
-            s[i] = vis_ms.Load(int2(id.xy), int(i));
             k[i] = sampleKey(s[i]);
-        }
 
 #if WIRE_VIEW
         float wire = 0.0;
@@ -747,17 +741,18 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 g
         // otherwise evaluate at the representative MSAA sample offset.
         float2 off0 = unique_count == 1u ? float2(0.5, 0.5) : MSAA4[rep[0]];
         Ray ray0 = cameraRay(id.xy, off0);
-        Hit hit0;
+        FastHit hit0;
+        uint piece0;
         uint2 skin0;
         uint fam0;
         uint face0;
-        reconstruct(s[0], ray0, id.xy, unique_count == 1u, s, hit0, skin0, fam0, face0);
+        bool used_msaa0;
+        reconstruct(s[0], ray0, id.xy, unique_count == 1u, s, hit0, piece0, skin0, fam0, face0, used_msaa0);
         hits[at] = hit0;
-        rays[at] = ray0;
 #if MESHES
         face_normals[at] = face0;
 #endif
-#if SKINS
+#if SKINS || PATTERNS
         skins[at] = skin0;
 #endif
         if (fam0 != NONE)
@@ -768,14 +763,14 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 g
 
         if (rparams.write_layers != 0u)
         {
-            out_ids[at] = hit0.distance >= 0.0 ? uint2(hit0.object, hit0.piece) : uint2(0u, 0u);
+            out_ids[at] = hit0.distance >= 0.0 ? uint2(hit0.object, piece0) : uint2(0u, 0u);
             float3 cam_fwd = normalize(frame.middle);
             out_depth[at] = hit0.distance >= 0.0 ? dot(hit0.place - frame.eye, cam_fwd) : 0.0;
         }
 
         if (unique_count == 1u)
         {
-            msaa_meta[at] = uint4(4u | (1u << 16u), 0u, 0u, 0u);
+            msaa_meta[at] = fastPackMsaaMeta(0u, 1u, 0u, 0u, 0u, 0u, used_msaa0);
         }
         else
         {
@@ -785,24 +780,24 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 g
             if (base + extra <= rparams.max_edges)
             {
                 uint e_lo = 0u, e_hi = 0u;
-                uint eidx[3] = { 0u, 0u, 0u };
-                uint ewt[3]  = { 0u, 0u, 0u };
+                uint ewt[3] = { 0u, 0u, 0u };
                 for (uint j = 1u; j < unique_count; j++)
                 {
                     uint slot = base + (j - 1u);
                     Ray rj = cameraRay(id.xy, MSAA4[rep[j]]);
-                    Hit hj;
+                    FastHit hj;
+                    uint piecej;
                     uint2 skinj;
                     uint famj;
                     uint facej;
-                    reconstruct(s[rep[j]], rj, id.xy, false, s, hj, skinj, famj, facej);
+                    bool dummy_msaa0;
+                    reconstruct(s[rep[j]], rj, id.xy, false, s, hj, piecej, skinj, famj, facej, dummy_msaa0);
                     edge_hits[slot] = hj;
-                    edge_rays[slot] = rj;
-                    edge_pixels[slot] = at;
+                    edge_pixels[slot] = fastPackEdgePixel(at, rep[j]);
 #if MESHES
                     edge_face_normals[slot] = facej;
 #endif
-#if SKINS
+#if SKINS || PATTERNS
                     edge_skins[slot] = skinj;
 #endif
                     if (famj != NONE)
@@ -810,19 +805,18 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 g
                         uint b = min(famj, 63u);
                         if (b < 32u) e_lo |= (1u << b); else e_hi |= (1u << (b - 32u));
                     }
-                    eidx[j - 1u] = slot;
                     ewt[j - 1u] = wt[j];
                 }
                 if (e_lo != 0u) InterlockedOr(edge_counter[2], e_lo);
                 if (e_hi != 0u) InterlockedOr(edge_counter[3], e_hi);
-                uint packed_w = wt[0] | (ewt[0] << 4u) | (ewt[1] << 8u) | (ewt[2] << 12u) | (unique_count << 16u);
-                msaa_meta[at] = uint4(packed_w, eidx[0], eidx[1], eidx[2]);
+                msaa_meta[at] = fastPackMsaaMeta(base, unique_count, rep[0], ewt[0], ewt[1], ewt[2], false);
             }
             else
             {
                 InterlockedAdd(edge_counter[1], extra);
-                msaa_meta[at] = uint4(4u | (1u << 16u), 0u, 0u, 0u);
+                msaa_meta[at] = fastPackMsaaMeta(0u, 1u, rep[0], 0u, 0u, 0u, true);
             }
+        }
         }
     }
 
@@ -832,6 +826,18 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 g
 
     if (gtid.x == 0u && gtid.y == 0u && gid.x < rparams.tiles_x)
     {
-        tile_masks[gid.y * rparams.tiles_x + gid.x] = uint2(g_tile_lo, g_tile_hi);
+        uint tile_coord = gid.x | (gid.y << 16u);
+        for (uint s = 0u; s < rparams.surface_count; s++)
+        {
+            uint fam = rparams.surface_families[s >> 2u][s & 3u];
+            uint b = min(fam, 63u);
+            uint word = b < 32u ? g_tile_lo : g_tile_hi;
+            if ((word & (1u << (b & 31u))) != 0u)
+            {
+                uint pos;
+                InterlockedAdd(tile_indirect[s * 3u], 1u, pos);
+                tile_lists[s * rparams.total_tiles + pos] = tile_coord;
+            }
+        }
     }
 }

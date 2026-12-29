@@ -52,7 +52,9 @@ pub(crate) struct ScreenAt {
     saturation: f32,
     fade: f32,
     cast: f32,
-    unused: f32,
+    offset_x: f32,
+    offset_y: f32,
+    _pad: [f32; 3],
 }
 
 const _: () = {
@@ -298,7 +300,9 @@ impl Screen {
             saturation: post.saturation,
             fade: post.fade_colour,
             cast: if self.cells.is_empty() { 0.0 } else { values.cast },
-            unused: 0.0,
+            offset_x: values.offset_x,
+            offset_y: values.offset_y,
+            _pad: [0.0; 3],
         }
     }
 }
