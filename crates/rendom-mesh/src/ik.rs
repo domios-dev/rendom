@@ -458,14 +458,22 @@ impl Skeleton {
         let mut worlds = vec![ONE_D; self.nodes.len()];
         recompute_worlds_from(&self.nodes, &locals, &mut worlds, 0);
 
-        // Identify nodes at or below any IK effector (hand + fingers) so trunk/clavicle help runs
-        // before IK while wrist & finger channels run after IK!
+        // Identify nodes at or below any IK effector (hand + fingers), plus the forearm
+        // immediately above the effector so baked longitudinal forearm pronation/supination twist
+        // applies cleanly after 2-bone IK without moving the wrist target position.
+        // Trunk/clavicle ancestors stay pre-IK so body reach help moves the shoulder before IK.
         let mut post_ik = vec![false; self.nodes.len()];
         for c in constraints {
             if let Some(&eff) = c.chain.last()
                 && (eff as usize) < post_ik.len()
             {
                 post_ik[eff as usize] = true;
+            }
+            if c.chain.len() >= 2 {
+                let forearm = c.chain[c.chain.len() - 2] as usize;
+                if forearm < post_ik.len() {
+                    post_ik[forearm] = true;
+                }
             }
         }
         for i in 0..self.nodes.len() {

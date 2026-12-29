@@ -206,7 +206,28 @@ pub struct ContactAudit {
     pub min_gap_mm: f32,
     /// Distance by which the wrist target exceeds arm reach in millimetres (`0.0` when reachable).
     pub reach_shortfall_mm: f32,
+    /// Wrist flexion/extension bend relative to the forearm axis (degrees, limit 60).
+    pub wrist_bend_deg: f32,
+    /// Wrist radial/ulnar sideways bend relative to the forearm axis (degrees, limit 25).
+    pub wrist_side_deg: f32,
+    /// Degrees by which wrist exceeds anatomical limits (`0.0` when within 60 deg bend / 25 deg side).
+    pub wrist_over_deg: f32,
+    /// Whether the hand makes at least two opposing surface contacts (required for pinch & fist).
+    pub opposing_contacts: bool,
+    /// Number of hand parts (thumb, fingers, palm) within contact distance of the surface.
+    pub contact_count: usize,
+    /// Most opposing dot product between any two contact surface normals (`-1.0` = directly opposite).
+    pub best_opposition_dot: f32,
 }
+
+/// Hard anatomical wrist flexion/extension limit (degrees).
+pub const WRIST_BEND_LIMIT_DEG: f32 = 60.0;
+/// Hard anatomical wrist radial/ulnar sideways limit (degrees).
+pub const WRIST_SIDE_LIMIT_DEG: f32 = 25.0;
+/// Comfortable wrist flexion/extension target (degrees).
+pub const WRIST_BEND_COMFORT_DEG: f32 = 30.0;
+/// Comfortable wrist sideways target (degrees).
+pub const WRIST_SIDE_COMFORT_DEG: f32 = 15.0;
 
 fn invert(q: Turn) -> Turn {
     [-q[0], -q[1], -q[2], q[3]]
@@ -240,6 +261,131 @@ fn q_axis_angle(axis: Vec3, radians: f32) -> Turn {
     let a = unit(axis, [1.0, 0.0, 0.0]);
     let (s, c) = (0.5 * radians).sin_cos();
     [a[0] * s, a[1] * s, a[2] * s, c]
+}
+
+/// Decomposes quaternion `q` into `(twist, swing)` around unit `axis` such that `q = twist * swing`.
+fn decompose_twist_swing(q: Turn, axis: Vec3) -> (Turn, Turn) {
+    let a = unit(axis, [0.0, 0.0, -1.0]);
+    let proj = q[0] * a[0] + q[1] * a[1] + q[2] * a[2];
+    let raw_t = [a[0] * proj, a[1] * proj, a[2] * proj, q[3]];
+    let len = (raw_t[0] * raw_t[0] + raw_t[1] * raw_t[1] + raw_t[2] * raw_t[2] + raw_t[3] * raw_t[3]).sqrt();
+    let twist = if len > 1e-8 {
+        let mut t = raw_t.map(|v| v / len);
+        if t[3] < 0.0 {
+            t = t.map(|v| -v);
+        }
+        t
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    };
+    let swing = q_mul(invert(twist), q);
+    (twist, swing)
+}
+
+/// Signed rotation angle in radians of a pure twist quaternion around `axis`.
+fn twist_angle_rad(twist: Turn, axis: Vec3) -> f32 {
+    let a = unit(axis, [0.0, 0.0, -1.0]);
+    let sin_half = twist[0] * a[0] + twist[1] * a[1] + twist[2] * a[2];
+    let cos_half = twist[3].clamp(-1.0, 1.0);
+    2.0 * sin_half.atan2(cos_half)
+}
+
+/// Measures wrist flexion/extension (`bend_deg`, limit 60) and radial/ulnar deviation (`side_deg`, limit 25)
+/// directly from the forearm-to-hand bone line and the hand's anatomical `(finger_dir, palm_normal, radial_dir)`.
+pub fn wrist_angles_deg(rig: &HandRig, worlds: &[Mat4d]) -> (f32, f32) {
+    let p_fa = mat4_pos(&worlds[rig.forearm as usize]);
+    let p_ha = mat4_pos(&worlds[rig.hand as usize]);
+    let fa_dir = unit(sub(p_ha, p_fa), [0.0, 0.0, -1.0]);
+    let h_rot = mat4_rot(&worlds[rig.hand as usize]);
+    let f_h = unit(rotate(h_rot, rig.finger_dir), fa_dir);
+    let p_h = unit(rotate(h_rot, rig.palm_normal), [0.0, 1.0, 0.0]);
+    let r_h = unit(rotate(h_rot, rig.radial_dir), [1.0, 0.0, 0.0]);
+    let along = dot(fa_dir, f_h);
+    let bend_deg = dot(fa_dir, p_h).atan2(along).abs().to_degrees();
+    let side_deg = dot(fa_dir, r_h).atan2(along).abs().to_degrees();
+    (bend_deg, side_deg)
+}
+
+/// Splits a desired hand orientation into forearm pronation/supination twist (up to +-85 deg)
+/// and anatomically clamped wrist bend (<= 58 deg) & sideways deviation (<= 23 deg).
+fn split_forearm_twist_and_clamp_wrist(
+    skeleton: &Skeleton,
+    rig: &HandRig,
+    ik_worlds: &[Mat4d],
+    desired_wrist_rot_m: Turn,
+) -> (Turn, Turn, Mat4d) {
+    let fa_node = &skeleton.nodes[rig.forearm as usize];
+    let ha_node = &skeleton.nodes[rig.hand as usize];
+    let fa_parent_rot = fa_node
+        .parent
+        .map(|p| mat4_rot(&ik_worlds[p as usize]))
+        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+    let fa_world_rot_ik = mat4_rot(&ik_worlds[rig.forearm as usize]);
+    let fa_local_rot_ik = q_mul(invert(fa_parent_rot), fa_world_rot_ik);
+
+    // Forearm longitudinal axis in forearm's local space = direction toward `hand`.
+    // Rotating forearm around this axis leaves `hand`'s 3D position 100% invariant!
+    let fa_axis_local = unit(ha_node.translation, [0.0, 0.0, -1.0]);
+    let raw_hand_local = q_mul(invert(fa_world_rot_ik), desired_wrist_rot_m);
+    let delta_from_rest = q_mul(raw_hand_local, invert(ha_node.rotation));
+    let (q_twist, _) = decompose_twist_swing(delta_from_rest, fa_axis_local);
+    let twist_rad = twist_angle_rad(q_twist, fa_axis_local);
+    // Transfer 95% of pronation/supination twist (clamped to +-100 deg) to the forearm first!
+    let max_pron = 100.0_f32.to_radians();
+    let fa_twist_rad = (twist_rad * 0.95).clamp(-max_pron, max_pron);
+    let q_fa_twist = q_axis_angle(fa_axis_local, fa_twist_rad);
+    let fa_local_final = q_mul(fa_local_rot_ik, q_fa_twist);
+    let fa_world_rot_final = q_mul(fa_parent_rot, fa_local_final);
+
+    // Compute remaining local wrist rotation and enforce anatomical bend (58 deg) / side (23 deg) limits.
+    let mut hand_local = q_mul(invert(fa_world_rot_final), desired_wrist_rot_m);
+    let fa_world_mat = match fa_node.parent {
+        Some(p) => mul_d(&ik_worlds[p as usize], &trs_to_mat4d(fa_node.translation, fa_local_final, fa_node.scale)),
+        None => trs_to_mat4d(fa_node.translation, fa_local_final, fa_node.scale),
+    };
+    let fa_dir_m = unit(
+        sub(
+            mat4_pos(&mul_d(&fa_world_mat, &trs_to_mat4d(ha_node.translation, hand_local, ha_node.scale))),
+            mat4_pos(&fa_world_mat),
+        ),
+        [0.0, 0.0, -1.0],
+    );
+    let check_angles = |h_loc: Turn| -> (f32, f32) {
+        let h_w = q_mul(fa_world_rot_final, h_loc);
+        let f_h = unit(rotate(h_w, rig.finger_dir), fa_dir_m);
+        let p_h = unit(rotate(h_w, rig.palm_normal), [0.0, 1.0, 0.0]);
+        let r_h = unit(rotate(h_w, rig.radial_dir), [1.0, 0.0, 0.0]);
+        let along = dot(fa_dir_m, f_h);
+        (
+            dot(fa_dir_m, p_h).atan2(along).abs().to_degrees(),
+            dot(fa_dir_m, r_h).atan2(along).abs().to_degrees(),
+        )
+    };
+    let (b0, s0) = check_angles(hand_local);
+    if b0 > 55.0 || s0 > 21.0 {
+        // Neutral aligned wrist rotation (finger_dir aligned with forearm axis, palm kept closest to desired).
+        let desired_palm_m = unit(rotate(desired_wrist_rot_m, rig.palm_normal), [0.0, 1.0, 0.0]);
+        let neutral_w = rig.wrist_rot_for_basis(fa_dir_m, desired_palm_m);
+        let neutral_loc = q_mul(invert(fa_world_rot_final), neutral_w);
+        let mut lo = 0.0_f32;
+        let mut hi = 1.0_f32;
+        for _ in 0..10 {
+            let mid = 0.5 * (lo + hi);
+            let cand = rendom_core::math::slerp(neutral_loc, hand_local, mid);
+            let (bm, sm) = check_angles(cand);
+            if bm <= 55.0 && sm <= 21.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        hand_local = rendom_core::math::slerp(neutral_loc, hand_local, lo);
+    }
+    let hand_world_m = mul_d(
+        &fa_world_mat,
+        &trs_to_mat4d(ha_node.translation, hand_local, ha_node.scale),
+    );
+    (fa_local_final, hand_local, hand_world_m)
 }
 
 fn quat_from_basis(bx: Vec3, by: Vec3, bz: Vec3) -> Turn {
@@ -537,7 +683,13 @@ impl HandRig {
                 })
                 .collect();
             let base_rot = mat4_rot(&rest_worlds[chain[0] as usize]);
-            let splay_axis = unit(rotate_back(base_rot, palm_world), [0.0, 1.0, 0.0]);
+            // Mirror `splay_axis` on Left hand so `+opp` / `+splay` moves identically across both sides!
+            let splay_world = if side == Side::Left {
+                scale(palm_world, -1.0)
+            } else {
+                palm_world
+            };
+            let splay_axis = unit(rotate_back(base_rot, splay_world), [0.0, 1.0, 0.0]);
 
             if fid == FingerId::Index {
                 index_reach = len3(sub(tip_world, p_ha)).clamp(0.11, 0.22);
@@ -1002,13 +1154,17 @@ impl PropSurface {
                         }
                         Grip::Fist | Grip::Pen => {
                             let h_loc = rotate_back(turn, sub(hand_side_hint, middle));
+                            let diam = 0.5 * (size[(long_axis + 1) % 3] + size[(long_axis + 2) % 3]);
                             let mut pt = [0.0; 3];
-                            pt[long_axis] = h_loc[long_axis].clamp(-half[long_axis] * 0.7, half[long_axis] * 0.7);
+                            // Only slide along `long_axis` for genuinely elongated bars/ropes/sticks;
+                            // compact balls and cups are grasped squarely around their true center!
+                            if size[long_axis] > 1.35 * diam {
+                                pt[long_axis] = h_loc[long_axis].clamp(-half[long_axis] * 0.7, half[long_axis] * 0.7);
+                            }
                             let mut to_hand = h_loc;
                             to_hand[long_axis] = 0.0;
                             let approach = unit(scale(to_hand, -1.0), e((long_axis + 1) % 3, 1.0));
                             let normal = unit(cross(approach, e(long_axis, 1.0)), e((long_axis + 2) % 3, 1.0));
-                            let diam = 0.5 * (size[(long_axis + 1) % 3] + size[(long_axis + 2) % 3]);
                             (pt, normal, approach, diam, size[long_axis])
                         }
                         Grip::Pinch => {
@@ -1101,53 +1257,79 @@ pub fn wrist_target_for_grip(
     let sc = actor_scale;
     match grip {
         Grip::Fist => {
-            // Exact chiral wrap around `anchor.tangent` (bar/rope/cup/ball axis):
-            // - radial_dir aligns with +anchor.tangent (thumb UP on vertical ropes/cups/sticks!)
-            // - palm_normal faces INTO the prop (+anchor.approach)
-            // - finger_dir wraps perpendicularly around the bar with exact L/R handedness!
+            // Palm-centered wrap around `anchor.tangent`: the prop's center line sits squarely
+            // in the palm/proximal-finger cradle, fingers wrap around the far side, and thumb
+            // closes on the opposite side.
             let r_dir = anchor.tangent;
             let p_dir = anchor.approach;
             let f_dir = rig.finger_from_palm_radial(p_dir, r_dir);
             let wrist_rot = rig.wrist_rot_for_basis(f_dir, p_dir);
             let bar_r = (0.5 * anchor.thickness).clamp(0.006, 0.058);
-            let extra_clear = if anchor.thickness > 0.055 { 0.010 } else { 0.008 };
-            let palm_target = sub(anchor.point, scale(anchor.approach, bar_r + extra_clear));
+            let extra_clear = if anchor.thickness > 0.085 { 0.002 } else { 0.005 };
+            // Sit the prop center line right in front of the palm crease so the palm flesh
+            // contacts the near face while the MCP knuckles stay clear of the surface.
+            let shift_center = if anchor.thickness > 0.075 { 0.010 * sc } else { 0.004 * sc };
+            let palm_target = sub(
+                sub(anchor.point, scale(anchor.approach, bar_r + extra_clear)),
+                scale(f_dir, shift_center),
+            );
             let palm_off = scale(rotate(wrist_rot, rig.palm_center_local), sc);
             let wrist_world = sub(palm_target, palm_off);
             (wrist_world, wrist_rot)
         }
         Grip::Pinch => {
-            // Exact chiral edge pinch:
-            // - finger_dir points INTO the edge (+anchor.approach)
-            // - radial_dir points UP along the edge (+anchor.tangent, ergonomic upright wrist!)
-            // - palm_normal is perpendicular to the thin plate face (from exact L/R chirality)
-            // - wrist sits slightly on the `-palm` side so index/middle curl `+palm` onto the
-            //   `-palm` face and thumb opposes `-palm` onto the `+palm` face — sandwiching the edge!
+            // Opposing-face pinch derived purely from prop span & thickness:
+            // - Small thin disc/coin (`span < 55 mm`): tip-to-tip pad opposition where thumb pad
+            //   presses the `-palm` broad face and arched index pad opposes on the `+palm` broad face.
+            // - Wide plate/book (`span >= 55 mm`): broad-face pinch where the edge enters the
+            //   thumb-index web (`~20 mm` thumb overlap), thumb pad presses `+palm` face and
+            //   gently arched index+middle pads oppose squarely on the `-palm` face!
             let f_dir = anchor.approach;
-            let r_dir = anchor.tangent;
+            let r_dir = unit(
+                sub(anchor.tangent, scale(f_dir, dot(anchor.tangent, f_dir))),
+                anchor.tangent,
+            );
             let p_dir = rig.palm_from_finger_radial(f_dir, r_dir);
-            // Slight ergonomic tilt (~12 deg) so fingertips arch softly onto the surface
-            let f_tilted = unit(add(f_dir, scale(p_dir, 0.20)), f_dir);
-            let p_ortho = unit(sub(p_dir, scale(f_tilted, dot(p_dir, f_tilted))), p_dir);
-            let wrist_rot = rig.wrist_rot_for_basis(f_tilted, p_ortho);
+            let wrist_rot = rig.wrist_rot_for_basis(f_dir, p_dir);
             let half_thk = 0.5 * anchor.thickness;
-            let reach_frac = if anchor.span < 0.06 { 0.72 } else { 0.65 };
-            let back_off = (rig.index_reach * reach_frac * sc).clamp(0.074, 0.138);
-            let side_off = (half_thk + 0.028 * sc).clamp(0.022, 0.056);
+            let is_small = anchor.span < 0.055;
+            let overlap = if is_small {
+                (0.48 * anchor.span).clamp(0.010, 0.018)
+            } else {
+                (0.18 * anchor.span).clamp(0.018, 0.023)
+            };
+            let in_plane = unit(
+                sub(anchor.approach, scale(anchor.normal, dot(anchor.approach, anchor.normal))),
+                anchor.approach,
+            );
+            let pinch_center = add(anchor.point, scale(in_plane, overlap));
+            let back_off = if is_small {
+                (rig.thumb_reach * 0.82 * sc).clamp(0.064, 0.095)
+            } else {
+                (rig.thumb_reach * 0.94 * sc).clamp(0.072, 0.108)
+            };
+            let palm_off = if is_small {
+                (0.036 * sc + half_thk).clamp(0.030, 0.056)
+            } else {
+                (0.023 * sc + half_thk).clamp(0.019, 0.055)
+            };
+            let rad_off = if is_small { 0.025 * sc } else { 0.028 * sc };
             let wrist_world = sub(
-                sub(anchor.point, scale(anchor.approach, back_off)),
-                scale(p_dir, side_off),
+                sub(
+                    sub(pinch_center, scale(f_dir, back_off)),
+                    scale(p_dir, palm_off),
+                ),
+                scale(r_dir, rad_off),
             );
             (wrist_world, wrist_rot)
         }
         Grip::Flat => {
-            // Palm lies flat on surface: `palm_normal = -anchor.normal`, `finger_dir = anchor.approach`.
-            // Lift wrist comfortably above the surface (`+0.016 m` beyond `palm_pad`) so the
-            // thenar / thumb base rests on the surface without clipping while fingertips settle onto it!
+            // Palm, thenar pad, AND finger pads rest directly on the surface (zero floating palm
+            // and zero sinking of the thumb base into the armrest!).
             let f_dir = anchor.approach;
             let p_dir = scale(anchor.normal, -1.0);
             let wrist_rot = rig.wrist_rot_for_basis(f_dir, p_dir);
-            let palm_target = add(anchor.point, scale(anchor.normal, 0.016 * sc));
+            let palm_target = add(anchor.point, scale(anchor.normal, 0.0105 * sc));
             let palm_off = scale(rotate(wrist_rot, rig.palm_center_local), sc);
             let wrist_world = sub(palm_target, palm_off);
             (wrist_world, wrist_rot)
@@ -1197,6 +1379,23 @@ fn eval_finger_chain_world(
     (joints_w, samples_w)
 }
 
+/// Minimum clearance `(signed_distance - pad_radius)` across a single phalanx segment `bone_k`.
+fn finger_seg_clearance(
+    samples_w: &[Vec3],
+    bone_k: usize,
+    pad_r: f32,
+    surface: &PropSurface,
+) -> f32 {
+    let start = (bone_k * 3).min(samples_w.len());
+    let end = ((bone_k + 1) * 3).min(samples_w.len());
+    let mut min_c = f32::INFINITY;
+    for &p in &samples_w[start..end] {
+        let (sd, _) = surface.signed_distance(p);
+        min_c = min_c.min(sd - pad_r);
+    }
+    min_c
+}
+
 /// Minimum clearance `(signed_distance - pad_radius)` across phalanx samples starting at `from_bone`.
 fn finger_min_clearance(
     samples_w: &[Vec3],
@@ -1227,21 +1426,20 @@ pub fn solve_hand_pose(
 ) -> SolvedHandFrame {
     let sc = space.uniform_scale();
     let (wrist_world, desired_wrist_rot_w) = wrist_target_for_grip(rig, grip, anchor, sc);
-    // Convert desired wrist world orientation into mesh space, then into forearm-local rotation!
+    // Split desired hand orientation into forearm pronation/supination twist FIRST,
+    // then anatomically clamped wrist bend (<= 58 deg) & sideways deviation (<= 23 deg)!
     let desired_wrist_rot_m = q_mul(invert(space.turn), desired_wrist_rot_w);
-    let forearm_rot_m = mat4_rot(&ik_worlds[rig.forearm as usize]);
-    let hand_local_rot = q_mul(invert(forearm_rot_m), desired_wrist_rot_m);
+    let (forearm_local_rot, hand_local_rot, hand_world_m) =
+        split_forearm_twist_and_clamp_wrist(skeleton, rig, ik_worlds, desired_wrist_rot_m);
+    let actual_wrist_rot_w = q_mul(space.turn, mat4_rot(&hand_world_m));
 
-    // Compute exact hand world matrix in mesh space after applying `hand_local_rot`.
-    let hand_node = &skeleton.nodes[rig.hand as usize];
-    let hand_local_mat = trs_to_mat4d(hand_node.translation, hand_local_rot, hand_node.scale);
-    let hand_world_m = mul_d(&ik_worlds[rig.forearm as usize], &hand_local_mat);
-
-    let mut local_rotations = Vec::with_capacity(1 + rig.fingers.len() * 3);
+    let mut local_rotations = Vec::with_capacity(2 + rig.fingers.len() * 3);
+    local_rotations.push((rig.forearm, forearm_local_rot));
     local_rotations.push((rig.hand, hand_local_rot));
 
     let open = open_amount.clamp(0.0, 1.0);
     let is_small_prop = anchor.span < 0.055;
+    let is_large_round = grip == Grip::Fist && anchor.thickness > 0.078;
     let mut max_pen_mm = 0.0_f32;
     let mut best_gap_mm = f32::INFINITY;
 
@@ -1252,13 +1450,24 @@ pub fn solve_hand_pose(
             .map(|&ni| skeleton.nodes[ni as usize].rotation)
             .collect();
         let pad_r = chain.radius * sc;
-        let splay_deg: f32 = match (grip, chain.id) {
-            (Grip::Flat, FingerId::Index) => 5.0,
-            (Grip::Flat, FingerId::Ring) => -4.0,
-            (Grip::Flat, FingerId::Pinky) => -8.0,
-            (Grip::Pinch, FingerId::Index) => 3.0,
-            (Grip::Pinch, FingerId::Pinky) => -6.0,
-            _ => 0.0,
+        let splay_deg: f32 = if is_large_round {
+            // Spread fingers wide over more than half of a large ball/cup!
+            match chain.id {
+                FingerId::Index => 18.0,
+                FingerId::Middle => 6.0,
+                FingerId::Ring => -6.0,
+                FingerId::Pinky => -18.0,
+                FingerId::Thumb => 0.0,
+            }
+        } else {
+            match (grip, chain.id) {
+                (Grip::Flat, FingerId::Index) => 5.0,
+                (Grip::Flat, FingerId::Ring) => -4.0,
+                (Grip::Flat, FingerId::Pinky) => -8.0,
+                (Grip::Pinch, FingerId::Index) => 3.0,
+                (Grip::Pinch, FingerId::Pinky) => -6.0,
+                _ => 0.0,
+            }
         };
         let build_rots = |angles_deg: &[f32], extra_oppose_deg: f32| -> Vec<Turn> {
             chain
@@ -1288,101 +1497,148 @@ pub fn solve_hand_pose(
         let mut solved_oppose = 0.0_f32;
 
         if chain.id == FingerId::Thumb {
-            // Compute actual world palm normal of the oriented hand so thumb always opposes
-            // onto the exact `+palm` side of the prop (opposite the 4 fingers on `-palm`)!
-            let hand_palm_w = unit(rotate(desired_wrist_rot_w, rig.palm_normal), anchor.normal);
-            let hand_rad_w = unit(rotate(desired_wrist_rot_w, rig.radial_dir), anchor.tangent);
+            // Compute actual world hand axes after wrist clamp so thumb always opposes
+            // onto the exact opposite face/side of the prop!
+            let hand_palm_w = unit(rotate(actual_wrist_rot_w, rig.palm_normal), anchor.normal);
+            let hand_rad_w = unit(rotate(actual_wrist_rot_w, rig.radial_dir), anchor.tangent);
+            let hand_fin_w = unit(rotate(actual_wrist_rot_w, rig.finger_dir), anchor.approach);
+            let overlap = if is_small_prop {
+                (0.48 * anchor.span).clamp(0.008, 0.018)
+            } else {
+                (0.18 * anchor.span).clamp(0.016, 0.022)
+            };
+            let in_plane = unit(
+                sub(anchor.approach, scale(anchor.normal, dot(anchor.approach, anchor.normal))),
+                anchor.approach,
+            );
+            let face_n = if dot(hand_palm_w, anchor.normal) >= 0.0 {
+                anchor.normal
+            } else {
+                scale(anchor.normal, -1.0)
+            };
+            // On small discs/coins, thumb opposes from `-face_n` and arched index opposes on `+face_n`;
+            // on wide plates/books, thumb sits on `+face_n` and straighter index+middle sit on `-face_n`!
+            let thumb_side = if is_small_prop { -1.0_f32 } else { 1.0_f32 };
             let opp_target = match grip {
                 Grip::Pinch => add(
-                    add(anchor.point, scale(anchor.approach, 0.018 * sc)),
-                    scale(hand_palm_w, 0.5 * anchor.thickness + pad_r + 0.001),
+                    add(anchor.point, scale(in_plane, overlap)),
+                    scale(face_n, thumb_side * (0.5 * anchor.thickness + pad_r + 0.0005)),
                 ),
-                Grip::Fist => add(
-                    sub(anchor.point, scale(anchor.approach, 0.5 * anchor.thickness + pad_r + 0.002)),
-                    scale(hand_rad_w, 0.022 * sc),
-                ),
+                Grip::Fist => {
+                    // Wrap thumb onto the OPPOSITE side of the cylinder/ball from the 4 fingers!
+                    let r = 0.5 * anchor.thickness + pad_r + 0.001;
+                    if is_large_round {
+                        // On a large sphere/cup, oppose the thumb on the `-fin / +rad` side
+                        // across the ball from the curled fingers (`+fin / -rad`) so
+                        // fingers + thumb truly span more than half of the ball!
+                        add(
+                            anchor.point,
+                            add(
+                                scale(hand_fin_w, -r * 0.78),
+                                add(scale(hand_rad_w, r * 0.60), scale(hand_palm_w, r * 0.12)),
+                            ),
+                        )
+                    } else {
+                        add(
+                            anchor.point,
+                            add(
+                                scale(hand_fin_w, -r * 0.65),
+                                add(scale(hand_palm_w, r * 0.60), scale(hand_rad_w, 0.016 * sc)),
+                            ),
+                        )
+                    }
+                }
                 Grip::Flat => add(
                     anchor.point,
-                    add(scale(anchor.normal, pad_r + 0.001), scale(hand_rad_w, 0.042 * sc)),
+                    add(scale(anchor.normal, pad_r + 0.001), scale(hand_rad_w, 0.048 * sc)),
                 ),
                 Grip::Pen => add(
                     anchor.point,
                     scale(hand_palm_w, 0.5 * anchor.thickness + pad_r + 0.001),
                 ),
             };
-            // Strictly anatomical thumb range: never hyperextend backwards into a V!
+            // Strictly anatomical thumb range: CMC abduction/opposition up to 64 deg for thick
+            // props (books/balls) with natural distal curl so thumb pad presses cleanly on the
+            // opposing broad face!
             let (opp_lo, opp_hi): (f32, f32) = match grip {
-                Grip::Flat => (-15.0, 22.0),
-                _ => (-18.0, 42.0),
+                Grip::Flat => (-28.0, 28.0),
+                _ => (-25.0, 48.0),
             };
-            let (flx_lo, flx_hi): (f32, f32) = match grip {
-                Grip::Flat => (-15.0, 22.0),
-                _ => (4.0, 52.0),
+            let (c0_lo, c0_hi): (f32, f32) = match grip {
+                Grip::Flat => (-38.0, 14.0),
+                _ => (-5.0, 68.0),
+            };
+            let (cd_lo, cd_hi): (f32, f32) = match grip {
+                Grip::Flat => (-20.0, 12.0),
+                Grip::Pinch => (-34.0, 42.0),
+                _ => (-10.0, 46.0),
+            };
+            let want_thumb_n = scale(face_n, thumb_side);
+            let min_clear_thumb = if grip == Grip::Fist { 0.0032 } else { 0.0005 };
+            let eval_thumb_cost = |angs: &[f32], opp: f32| -> f32 {
+                let rots = build_rots(angs, opp);
+                let (jw, sw) = eval_finger_chain_world(skeleton, &hand_world_m, chain, &rots, space);
+                let tip = *jw.last().unwrap();
+                let min_c = finger_min_clearance(&sw, 0, pad_r, surface);
+                let (tip_sd, tip_n) = surface.signed_distance(tip);
+                let tip_gap = (tip_sd - pad_r).abs();
+                let pen_cost = if min_c < min_clear_thumb { (min_clear_thumb - min_c) * 260.0 } else { 0.0 };
+                let wrong_face = if grip == Grip::Pinch && dot(tip_n, want_thumb_n) < 0.65 {
+                    0.15
+                } else {
+                    0.0
+                };
+                len3(sub(tip, opp_target)) + 1.5 * tip_gap + pen_cost + wrong_face
             };
             let mut best_score = f32::INFINITY;
-            for oi in 0..=10 {
-                let opp = opp_lo + (opp_hi - opp_lo) * (oi as f32 / 10.0);
-                for fi in 0..=10 {
-                    let f0 = flx_lo + (flx_hi - flx_lo) * (fi as f32 / 10.0);
-                    let angs = match n_b {
-                        1 => vec![f0],
-                        2 => vec![f0 * 0.65, f0 * 0.85],
-                        _ => vec![f0 * 0.55, f0 * 0.80, f0 * 0.65],
-                    };
-                    let rots = build_rots(&angs, opp);
-                    let (jw, sw) = eval_finger_chain_world(skeleton, &hand_world_m, chain, &rots, space);
-                    let tip = *jw.last().unwrap();
-                    let min_c = finger_min_clearance(&sw, 0, pad_r, surface);
-                    let (tip_sd, _) = surface.signed_distance(tip);
-                    let tip_gap = (tip_sd - pad_r).abs();
-                    let pen_cost = if min_c < -0.0004 { (-min_c) * 45.0 } else { 0.0 };
-                    let score = len3(sub(tip, opp_target)) + 0.8 * tip_gap + pen_cost;
-                    if score < best_score {
-                        best_score = score;
-                        solved_angles = angs;
-                        solved_oppose = opp;
+            for oi in 0..=8 {
+                let opp = opp_lo + (opp_hi - opp_lo) * (oi as f32 / 8.0);
+                for c0i in 0..=8 {
+                    let c0 = c0_lo + (c0_hi - c0_lo) * (c0i as f32 / 8.0);
+                    for cdi in 0..=6 {
+                        let cd = cd_lo + (cd_hi - cd_lo) * (cdi as f32 / 6.0);
+                        let angs = match n_b {
+                            1 => vec![c0],
+                            2 => vec![c0, cd],
+                            _ => vec![c0, cd, cd * 0.72],
+                        };
+                        let score = eval_thumb_cost(&angs, opp);
+                        if score < best_score {
+                            best_score = score;
+                            solved_angles = angs;
+                            solved_oppose = opp;
+                        }
                     }
                 }
             }
-            // Fine per-joint clearance backoff & surface kiss from base to tip so NO thumb phalanx
-            // ever penetrates the prop (0 mm penetration, tight real-surface contact)!
-            for k in 0..n_b {
-                let rots_now = build_rots(&solved_angles, solved_oppose);
-                let (_, sw_now) = eval_finger_chain_world(skeleton, &hand_world_m, chain, &rots_now, space);
-                if finger_min_clearance(&sw_now, k, pad_r, surface) < 0.0002 {
-                    let mut lo = -25.0_f32;
-                    let mut hi = solved_angles[k];
-                    for _ in 0..10 {
-                        let mid = 0.5 * (lo + hi);
-                        let mut test = solved_angles.clone();
-                        test[k] = mid;
-                        let (_, sw) = eval_finger_chain_world(
-                            skeleton, &hand_world_m, chain, &build_rots(&test, solved_oppose), space,
-                        );
-                        if finger_min_clearance(&sw, k, pad_r, surface) < 0.0002 {
-                            hi = mid;
-                        } else {
-                            lo = mid;
+            // Direction-agnostic coordinate refinement on `(opp, angles)` so the thumb pad
+            // settles squarely on `opp_target` with 0 mm penetration regardless of which side of
+            // the prop the thumb approaches from!
+            let mut cur_cost = best_score;
+            for &step in &[8.0_f32, 4.0, 2.0, 1.0, 0.5] {
+                for &dir in &[-1.0_f32, 1.0] {
+                    let cand_opp = (solved_oppose + dir * step).clamp(opp_lo - 10.0, opp_hi + 10.0);
+                    let c = eval_thumb_cost(&solved_angles, cand_opp);
+                    if c < cur_cost {
+                        cur_cost = c;
+                        solved_oppose = cand_opp;
+                    }
+                }
+                for k in 0..n_b {
+                    let (lo_k, hi_k) = if k == 0 {
+                        (c0_lo - 8.0, c0_hi + 10.0)
+                    } else {
+                        (cd_lo - 12.0, cd_hi + 18.0)
+                    };
+                    for &dir in &[-1.0_f32, 1.0] {
+                        let mut cand = solved_angles.clone();
+                        cand[k] = (cand[k] + dir * step).clamp(lo_k, hi_k);
+                        let c = eval_thumb_cost(&cand, solved_oppose);
+                        if c < cur_cost {
+                            cur_cost = c;
+                            solved_angles = cand;
                         }
                     }
-                    solved_angles[k] = lo;
-                } else if k == n_b - 1 {
-                    let mut lo = solved_angles[k];
-                    let mut hi = (solved_angles[k] + 20.0).min(60.0);
-                    for _ in 0..10 {
-                        let mid = 0.5 * (lo + hi);
-                        let mut test = solved_angles.clone();
-                        test[k] = mid;
-                        let (_, sw) = eval_finger_chain_world(
-                            skeleton, &hand_world_m, chain, &build_rots(&test, solved_oppose), space,
-                        );
-                        if finger_min_clearance(&sw, 0, pad_r, surface) < 0.0003 {
-                            hi = mid;
-                        } else {
-                            lo = mid;
-                        }
-                    }
-                    solved_angles[k] = lo;
                 }
             }
         } else {
@@ -1396,12 +1652,21 @@ pub fn solve_hand_pose(
             };
             match grip {
                 Grip::Fist => {
-                    // Sequentially close MCP -> PIP -> DIP until each touches the bar/rope surface!
+                    // Sequentially close MCP -> PIP -> DIP phalanx-by-phalanx so large balls and
+                    // cups wrap past the equator onto the far hemisphere instead of stopping
+                    // straight when the fingertip first touches!
                     let max_caps = [76.0 + cascade * 0.4, 96.0 + cascade * 0.3, 68.0];
+                    let clear_target = if is_large_round { 0.0008 } else { 0.0018 };
                     for k in 0..n_b {
-                        let mut lo = if k == 0 { -15.0_f32 } else { 0.0 };
+                        let mut lo = if k == 0 { -28.0_f32 } else { -6.0 };
                         let mut hi = max_caps[k.min(2)];
-                        // Check if already contacting at lo
+                        let check_c = |sw: &[Vec3]| -> f32 {
+                            if is_large_round {
+                                finger_seg_clearance(sw, k, pad_r, surface)
+                            } else {
+                                finger_min_clearance(sw, k, pad_r, surface)
+                            }
+                        };
                         let mut probe = solved_angles.clone();
                         probe[k] = lo;
                         let (_, sw0) = eval_finger_chain_world(
@@ -1411,7 +1676,7 @@ pub fn solve_hand_pose(
                             &build_rots(&probe, 0.0),
                             space,
                         );
-                        if finger_min_clearance(&sw0, k, pad_r, surface) <= 0.0004 {
+                        if check_c(&sw0) <= clear_target {
                             solved_angles[k] = lo;
                             continue;
                         }
@@ -1425,7 +1690,7 @@ pub fn solve_hand_pose(
                                 &build_rots(&probe, 0.0),
                                 space,
                             );
-                            if finger_min_clearance(&sw, k, pad_r, surface) <= 0.0004 {
+                            if check_c(&sw) <= clear_target {
                                 hi = mid;
                             } else {
                                 lo = mid;
@@ -1433,29 +1698,76 @@ pub fn solve_hand_pose(
                         }
                         solved_angles[k] = lo;
                     }
+                    // Final safety pass on large spheres so distal tip never grazes inside!
+                    if is_large_round {
+                        let (_, sw_fin) = eval_finger_chain_world(
+                            skeleton, &hand_world_m, chain, &build_rots(&solved_angles, 0.0), space,
+                        );
+                        if finger_min_clearance(&sw_fin, 0, pad_r, surface) < 0.0003 {
+                            for k in (0..n_b).rev() {
+                                let mut lo = if k == 0 { -28.0_f32 } else { -12.0 };
+                                let mut hi = solved_angles[k];
+                                let mut probe = solved_angles.clone();
+                                for _ in 0..10 {
+                                    let mid = 0.5 * (lo + hi);
+                                    probe[k] = mid;
+                                    let (_, sw) = eval_finger_chain_world(
+                                        skeleton, &hand_world_m, chain, &build_rots(&probe, 0.0), space,
+                                    );
+                                    if finger_min_clearance(&sw, 0, pad_r, surface) < 0.0003 {
+                                        hi = mid;
+                                    } else {
+                                        lo = mid;
+                                    }
+                                }
+                                solved_angles[k] = lo;
+                                let (_, sw_chk) = eval_finger_chain_world(
+                                    skeleton, &hand_world_m, chain, &build_rots(&solved_angles, 0.0), space,
+                                );
+                                if finger_min_clearance(&sw_chk, 0, pad_r, surface) >= 0.0003 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
                 Grip::Pinch => {
-                    let hand_palm_w = unit(rotate(desired_wrist_rot_w, rig.palm_normal), anchor.normal);
-                    let hand_rad_w = unit(rotate(desired_wrist_rot_w, rig.radial_dir), anchor.tangent);
+                    let hand_palm_w = unit(rotate(actual_wrist_rot_w, rig.palm_normal), anchor.normal);
+                    let hand_rad_w = unit(rotate(actual_wrist_rot_w, rig.radial_dir), anchor.tangent);
+                    let in_plane = unit(
+                        sub(anchor.approach, scale(anchor.normal, dot(anchor.approach, anchor.normal))),
+                        anchor.approach,
+                    );
+                    let face_n = if dot(hand_palm_w, anchor.normal) >= 0.0 {
+                        anchor.normal
+                    } else {
+                        scale(anchor.normal, -1.0)
+                    };
+                    // Opposite face from thumb (`+face_n` for small coins, `-face_n` for wide plates/books)!
+                    let finger_side = if is_small_prop { 1.0_f32 } else { -1.0_f32 };
+                    let finger_overlap = if is_small_prop {
+                        (0.48 * anchor.span).clamp(0.008, 0.018)
+                    } else {
+                        (0.32 * anchor.span).clamp(0.028, 0.056)
+                    };
                     let is_active = chain.id == FingerId::Index
                         || (chain.id == FingerId::Middle && !is_small_prop);
                     if is_active {
-                        // Land fingertip pad cleanly on the `-palm` face of plate/coin/book
-                        // (directly opposite the thumb on `+palm`!)
                         let lat_off = if chain.id == FingerId::Middle { -0.022 * sc } else { 0.0 };
                         let target_pt = add(
-                            sub(
-                                add(anchor.point, scale(anchor.approach, 0.022 * sc)),
-                                scale(hand_palm_w, 0.5 * anchor.thickness + pad_r + 0.0006),
+                            add(
+                                add(anchor.point, scale(in_plane, finger_overlap)),
+                                scale(face_n, finger_side * (0.5 * anchor.thickness + pad_r + 0.0005)),
                             ),
                             scale(hand_rad_w, lat_off),
                         );
+                        let want_n = scale(face_n, finger_side);
                         let mut best_score = f32::INFINITY;
                         for m_i in 0..=14 {
-                            let mcp = 4.0 + 58.0 * (m_i as f32 / 14.0);
+                            let mcp = -6.0 + 72.0 * (m_i as f32 / 14.0);
                             for p_i in 0..=12 {
-                                let pip = 10.0 + 70.0 * (p_i as f32 / 12.0);
-                                let dip = (pip * 0.50).clamp(6.0, 48.0);
+                                let pip = 4.0 + 74.0 * (p_i as f32 / 12.0);
+                                let dip = (pip * 0.50).clamp(4.0, 48.0);
                                 let angs = match n_b {
                                     1 => vec![mcp],
                                     2 => vec![mcp, pip],
@@ -1467,56 +1779,83 @@ pub fn solve_hand_pose(
                                 );
                                 let tip = *jw.last().unwrap();
                                 let min_c = finger_min_clearance(&sw, 0, pad_r, surface);
-                                let (tip_sd, _) = surface.signed_distance(tip);
-                                let pen_cost = if min_c < -0.0003 { (-min_c) * 50.0 } else { 0.0 };
+                                let (tip_sd, tip_n) = surface.signed_distance(tip);
+                                let pen_cost = if min_c < 0.0002 { (0.0002 - min_c) * 260.0 } else { 0.0 };
+                                let wrong_face = if dot(tip_n, want_n) < 0.65 { 0.12 } else { 0.0 };
                                 let score = len3(sub(tip, target_pt))
                                     + 0.6 * (tip_sd - pad_r).abs()
-                                    + pen_cost;
+                                    + pen_cost
+                                    + wrong_face;
                                 if score < best_score {
                                     best_score = score;
                                     solved_angles = angs;
                                 }
                             }
                         }
-                        // Fine surface kiss on DIP/PIP
-                        let k = n_b - 1;
-                        let mut lo = (solved_angles[k] - 12.0).max(0.0);
-                        let mut hi = (solved_angles[k] + 18.0).min(75.0);
-                        for _ in 0..10 {
-                            let mid = 0.5 * (lo + hi);
-                            let mut probe = solved_angles.clone();
-                            probe[k] = mid;
-                            let (_, sw) = eval_finger_chain_world(
-                                skeleton, &hand_world_m, chain, &build_rots(&probe, 0.0), space,
+                        // Direction-agnostic refinement on MCP/PIP/DIP so fingertip pad kisses the exact opposing face!
+                        let eval_fin_cost = |angs: &[f32]| -> f32 {
+                            let rots = build_rots(angs, 0.0);
+                            let (jw, sw) = eval_finger_chain_world(
+                                skeleton, &hand_world_m, chain, &rots, space,
                             );
-                            if finger_min_clearance(&sw, 0, pad_r, surface) < 0.0003 {
-                                hi = mid;
-                            } else {
-                                lo = mid;
+                            let tip = *jw.last().unwrap();
+                            let min_c = finger_min_clearance(&sw, 0, pad_r, surface);
+                            let (tip_sd, tip_n) = surface.signed_distance(tip);
+                            let pen_cost = if min_c < 0.0002 { (0.0002 - min_c) * 260.0 } else { 0.0 };
+                            let wrong_face = if dot(tip_n, want_n) < 0.65 { 0.12 } else { 0.0 };
+                            len3(sub(tip, target_pt)) + 1.5 * (tip_sd - pad_r).abs() + pen_cost + wrong_face
+                        };
+                        let mut cur_fc = eval_fin_cost(&solved_angles);
+                        for &step in &[6.0_f32, 3.0, 1.5, 0.5] {
+                            for k in 0..n_b {
+                                let (lo_k, hi_k) = if k == 0 { (-18.0, 75.0) } else { (-8.0, 88.0) };
+                                for &dir in &[-1.0_f32, 1.0] {
+                                    let mut cand = solved_angles.clone();
+                                    cand[k] = (cand[k] + dir * step).clamp(lo_k, hi_k);
+                                    let c = eval_fin_cost(&cand);
+                                    if c < cur_fc {
+                                        cur_fc = c;
+                                        solved_angles = cand;
+                                    }
+                                }
                             }
                         }
-                        solved_angles[k] = lo;
                     } else {
                         // Relaxed curved non-pinching fingers tucked softly into palm, clear of prop!
-                        let base = [52.0 + cascade * 0.8, 66.0 + cascade * 0.6, 42.0 + cascade * 0.4];
-                        for k in 0..n_b {
-                            let mut hi = base[k.min(2)];
-                            let mut lo = -8.0_f32;
-                            let mut probe = solved_angles.clone();
-                            probe[k] = hi;
+                        // Try natural tuck, tight palm tuck, and gentle open backoff so ring/pinky
+                        // NEVER clip through a tilted plate or book!
+                        let candidates = [
+                            [74.0 + cascade * 0.6, 92.0 + cascade * 0.4, 60.0],
+                            [56.0 + cascade * 0.8, 70.0 + cascade * 0.6, 44.0 + cascade * 0.4],
+                            [30.0 + cascade * 0.5, 45.0, 28.0],
+                            [-12.0, 12.0, 8.0],
+                            [-22.0, 4.0, 4.0],
+                        ];
+                        let mut picked = false;
+                        for cand in candidates {
+                            let test: Vec<f32> = (0..n_b).map(|k| cand[k.min(2)]).collect();
                             let (_, sw) = eval_finger_chain_world(
-                                skeleton, &hand_world_m, chain, &build_rots(&probe, 0.0), space,
+                                skeleton, &hand_world_m, chain, &build_rots(&test, 0.0), space,
                             );
-                            if finger_min_clearance(&sw, k, pad_r + 0.002, surface) >= 0.0 {
-                                solved_angles[k] = hi;
-                            } else {
+                            if finger_min_clearance(&sw, 0, pad_r + 0.001, surface) >= 0.0 {
+                                solved_angles = test;
+                                picked = true;
+                                break;
+                            }
+                        }
+                        if !picked {
+                            let base = [52.0 + cascade * 0.8, 66.0 + cascade * 0.6, 42.0 + cascade * 0.4];
+                            for k in 0..n_b {
+                                let mut hi = base[k.min(2)];
+                                let mut lo = -28.0_f32;
+                                let mut probe = solved_angles.clone();
                                 for _ in 0..10 {
                                     let mid = 0.5 * (lo + hi);
                                     probe[k] = mid;
                                     let (_, sw2) = eval_finger_chain_world(
                                         skeleton, &hand_world_m, chain, &build_rots(&probe, 0.0), space,
                                     );
-                                    if finger_min_clearance(&sw2, k, pad_r + 0.002, surface) < 0.0 {
+                                    if finger_min_clearance(&sw2, k, pad_r + 0.001, surface) < 0.0 {
                                         hi = mid;
                                     } else {
                                         lo = mid;
@@ -1528,14 +1867,14 @@ pub fn solve_hand_pose(
                     }
                 }
                 Grip::Flat => {
-                    // Gently relaxed extended fingers resting directly on the surface!
-                    let rest_flat = [4.0 + cascade * 0.25, 7.0 + cascade * 0.3, 4.0];
+                    // Palm AND full finger pads rest flat along the surface (no arched spider fingers!).
+                    let rest_flat = [2.0 + cascade * 0.12, 4.0 + cascade * 0.15, 2.0];
                     for k in 0..n_b {
                         solved_angles[k] = rest_flat[k.min(2)];
                     }
-                    // Adjust MCP (bone 0) so the fingertip settles right onto `sd == pad_r`!
+                    // Gently adjust MCP so the full finger lies flat along the surface with zero penetration!
                     let mut lo = -22.0_f32;
-                    let mut hi = 36.0_f32;
+                    let mut hi = 28.0_f32;
                     for _ in 0..12 {
                         let mid = 0.5 * (lo + hi);
                         let mut probe = solved_angles.clone();
@@ -1612,10 +1951,12 @@ pub fn solve_hand_pose(
 }
 
 /// Audits a posed actor against a prop surface at one moment, reporting finger penetration (mm),
-/// minimum surface contact gap (mm), and arm reach shortfall (mm).
+/// minimum surface contact gap (mm), arm reach shortfall (mm), wrist limit excess (deg), and
+/// whether opposing contacts actually hold the prop (for pinch and fist).
 pub fn audit_hand_contact(
     _skeleton: &Skeleton,
     rig: &HandRig,
+    grip: Grip,
     worlds: &[Mat4d],
     space: &ActorSpace,
     surface: &PropSurface,
@@ -1627,9 +1968,25 @@ pub fn audit_hand_contact(
     let dist = len3(sub(wrist_target_world, shoulder_w));
     let reach_shortfall_mm = ((dist - max_reach).max(0.0)) * 1000.0;
 
+    let (wrist_bend_deg, wrist_side_deg) = wrist_angles_deg(rig, worlds);
+    let wrist_over_deg = (wrist_bend_deg - WRIST_BEND_LIMIT_DEG)
+        .max(0.0)
+        .max((wrist_side_deg - WRIST_SIDE_LIMIT_DEG).max(0.0));
+
     let mut max_pen_mm = 0.0_f32;
     let mut deepest_finger: Option<String> = None;
     let mut min_gap_mm = f32::INFINITY;
+    // Contact tag: 0 = palm, 1 = thumb, 2 = finger (index..pinky)
+    let mut contacts: Vec<(u8, Vec3)> = Vec::new();
+
+    // Check palm center contact (counts for fist/wrap holds, NOT for pinch!).
+    if grip != Grip::Pinch {
+        let palm_w = space.mesh_to_world(mat4_point(&worlds[rig.hand as usize], rig.palm_center_local));
+        let (palm_sd, palm_n) = surface.signed_distance(palm_w);
+        if palm_sd <= 0.014 * sc {
+            contacts.push((0, palm_n));
+        }
+    }
 
     for chain in &rig.fingers {
         let pad_r = chain.radius * sc;
@@ -1640,10 +1997,16 @@ pub fn audit_hand_contact(
         let last = *chain.nodes.last().unwrap();
         pts.push(space.mesh_to_world(mat4_point(&worlds[last as usize], chain.tip_local)));
 
-        for seg in pts.windows(2) {
+        let mut finger_best_c = f32::INFINITY;
+        let mut finger_best_n = [0.0, 0.0, 1.0];
+        let mut tip_c = f32::INFINITY;
+        let mut tip_n = [0.0, 0.0, 1.0];
+        let tag = if chain.id == FingerId::Thumb { 1 } else { 2 };
+        let n_seg = pts.len().saturating_sub(1);
+        for (si, seg) in pts.windows(2).enumerate() {
             for &t in &[0.35_f32, 0.70, 1.0] {
                 let p = add(scale(seg[0], 1.0 - t), scale(seg[1], t));
-                let (sd, _) = surface.signed_distance(p);
+                let (sd, n) = surface.signed_distance(p);
                 let clearance = sd - pad_r;
                 if clearance < 0.0 {
                     let pen_mm = (-clearance) * 1000.0;
@@ -1652,16 +2015,65 @@ pub fn audit_hand_contact(
                         deepest_finger = Some(chain.id.as_str().to_owned());
                     }
                 }
+                if clearance < finger_best_c {
+                    finger_best_c = clearance;
+                    finger_best_n = n;
+                }
+                if si + 1 == n_seg && t >= 0.99 {
+                    tip_c = clearance;
+                    tip_n = n;
+                }
                 min_gap_mm = min_gap_mm.min(clearance.max(0.0) * 1000.0);
             }
         }
+        // Record the distal pad contact (true fingertip force direction) AND the closest phalanx
+        // contact if different, so wrapped fingers around cups/balls/plates report their opposing
+        // fingertip normal instead of only a side knuckle normal!
+        let mut added_tip = false;
+        if tip_c <= 0.008 * sc {
+            contacts.push((tag, tip_n));
+            added_tip = true;
+        }
+        if finger_best_c <= 0.008 * sc && (!added_tip || dot(finger_best_n, tip_n) < 0.7) {
+            contacts.push((tag, finger_best_n));
+        }
     }
+
+    let mut best_opposition_dot = 1.0_f32;
+    for i in 0..contacts.len() {
+        for j in (i + 1)..contacts.len() {
+            let valid_pair = match grip {
+                // Pinch specifically requires thumb opposing a finger across the two broad faces!
+                Grip::Pinch => (contacts[i].0 == 1 && contacts[j].0 == 2) || (contacts[i].0 == 2 && contacts[j].0 == 1),
+                // Fist requires at least one finger opposing palm, thumb, or another wrapped finger!
+                Grip::Fist => contacts[i].0 == 2 || contacts[j].0 == 2,
+                _ => true,
+            };
+            if !valid_pair {
+                continue;
+            }
+            let d = dot(contacts[i].1, contacts[j].1);
+            if d < best_opposition_dot {
+                best_opposition_dot = d;
+            }
+        }
+    }
+    // Pinch requires >= 120 deg face opposition (`dot <= -0.50`); Fist/ball wrap requires
+    // fingers + palm/thumb to span past a hemisphere (>= 104.5 deg, `dot <= -0.25`).
+    let opp_thresh = if grip == Grip::Pinch { -0.50 } else { -0.25 };
+    let opposing_contacts = contacts.len() >= 2 && best_opposition_dot <= opp_thresh;
 
     ContactAudit {
         max_penetration_mm: max_pen_mm,
         deepest_finger,
         min_gap_mm: if min_gap_mm.is_finite() { min_gap_mm } else { 0.0 },
         reach_shortfall_mm,
+        wrist_bend_deg,
+        wrist_side_deg,
+        wrist_over_deg,
+        opposing_contacts,
+        contact_count: contacts.len(),
+        best_opposition_dot,
     }
 }
 
@@ -1957,12 +2369,90 @@ pub struct AutoHoldChoice {
     pub at_spec: String,
     pub grip: Grip,
     pub anchor: GraspAnchor,
+    /// Chosen prop-local grasp point, normal, approach, and tangent so multi-frame holds
+    /// preserve the exact ergonomically scored orientation as the prop moves.
+    pub anchor_local_pt: Vec3,
+    pub anchor_local_normal: Vec3,
+    pub anchor_local_approach: Vec3,
+    pub anchor_local_tangent: Vec3,
+    /// Ergonomic elbow pole offset in actor-local space (used in `natural_elbow_pole`).
+    pub pole_local_offset: Vec3,
     /// One-line explanation of what was chosen and why (e.g. `"right hand, left edge, pinch: 6 mm thick, 0.42 m away"`).
     pub reason: String,
 }
 
-/// Automatically chooses hand side, grasp site, and grip from the prop's real shape, size, and
-/// position relative to the figure (with optional user overrides).
+/// Evaluates an anchor + elbow pole candidate analytically using exact 2-bone arm geometry
+/// from the actor's live `shoulder_w` (works identically for standing, sitting, climbing, or bending!)
+/// and measures reach shortfall and raw wrist bend / sideways deviation.
+fn score_hold_candidate(
+    rig: &HandRig,
+    grip: Grip,
+    anchor: &GraspAnchor,
+    space: &ActorSpace,
+    shoulder_w: Vec3,
+    pole_local: Vec3,
+) -> (f32, f32, f32, f32) {
+    let sc = space.uniform_scale();
+    let (wrist_w, desired_rot_w) = wrist_target_for_grip(rig, grip, anchor, sc);
+    let l1 = rig.upper_arm_len * sc;
+    let l2 = rig.forearm_len * sc;
+    let arm_reach = l1 + l2;
+    let to_w = sub(wrist_w, shoulder_w);
+    let dist = len3(to_w);
+    let reach_short = (dist - arm_reach * 0.96).max(0.0);
+
+    // Analytic 2-bone elbow position from (shoulder_w, wrist_w, pole_w) -> exact forearm direction!
+    let u = unit(to_w, [0.0, 1.0, 0.0]);
+    let d_clamped = dist.clamp((l1 - l2).abs() + 1e-4, arm_reach - 1e-4);
+    let cos_a = ((l1 * l1 + d_clamped * d_clamped - l2 * l2) / (2.0 * l1 * d_clamped)).clamp(-1.0, 1.0);
+    let sin_a = (1.0 - cos_a * cos_a).max(0.0).sqrt();
+    let mid = add(scale(shoulder_w, 0.5), scale(wrist_w, 0.5));
+    let pole_w = add(mid, rotate(space.turn, pole_local));
+    let to_p = sub(pole_w, shoulder_w);
+    let b_raw = sub(to_p, scale(u, dot(to_p, u)));
+    let b = unit(b_raw, rotate(space.turn, [0.0, -1.0, 0.0]));
+    let elbow_w = add(shoulder_w, add(scale(u, l1 * cos_a), scale(b, l1 * sin_a)));
+    let fa_dir_w = unit(sub(wrist_w, elbow_w), u);
+
+    let f_h = unit(rotate(desired_rot_w, rig.finger_dir), fa_dir_w);
+    let p_h = unit(rotate(desired_rot_w, rig.palm_normal), [0.0, 1.0, 0.0]);
+    let r_h = unit(rotate(desired_rot_w, rig.radial_dir), [1.0, 0.0, 0.0]);
+    let along = dot(fa_dir_w, f_h);
+    let bend_deg = dot(fa_dir_w, p_h).atan2(along).abs().to_degrees();
+    let side_deg = dot(fa_dir_w, r_h).atan2(along).abs().to_degrees();
+
+    let over_comf_b = (bend_deg - WRIST_BEND_COMFORT_DEG).max(0.0);
+    let over_comf_s = (side_deg - WRIST_SIDE_COMFORT_DEG).max(0.0);
+    let over_hard_b = (bend_deg - WRIST_BEND_LIMIT_DEG).max(0.0);
+    let over_hard_s = (side_deg - WRIST_SIDE_LIMIT_DEG).max(0.0);
+    // Penalize folded/reversed hands where forearm points OPPOSITE fingers (along < 0),
+    // and prefer natural thumb-up posture over upside-down pronation when wrist angles tie!
+    let reverse_pen = if along < 0.0 { (-along) * 180.0 } else { 0.0 };
+    let upside_down_pen = if matches!(grip, Grip::Pinch | Grip::Fist) {
+        (-r_h[2]).max(0.0) * 10.0
+    } else {
+        0.0
+    };
+    let stab_down_pen = if grip == Grip::Pinch && anchor.span < 0.06 {
+        (-f_h[2]).max(0.0) * 28.0
+    } else {
+        0.0
+    };
+    let score = reach_short * 320.0
+        + over_hard_b * 18.0
+        + over_hard_s * 28.0
+        + over_comf_b * 2.4
+        + over_comf_s * 4.2
+        + bend_deg * 0.45
+        + side_deg * 0.90
+        + reverse_pen
+        + upside_down_pen
+        + stab_down_pen;
+    (score, bend_deg, side_deg, reach_short)
+}
+
+/// Automatically chooses hand side, grasp site, ergonomic approach/orientation, and grip from
+/// the prop's real shape, size, and position relative to the figure (with optional user overrides).
 pub fn choose_hold_auto(
     skeleton: &Skeleton,
     surface: &PropSurface,
@@ -1974,6 +2464,7 @@ pub fn choose_hold_auto(
     dir_override: Option<Vec3>,
 ) -> Result<AutoHoldChoice, Error> {
     let (prop_mid, prop_turn, prop_size) = surface.bounds_frame();
+    let half = [0.5 * prop_size[0], 0.5 * prop_size[1], 0.5 * prop_size[2]];
     let rig_l = HandRig::discover(skeleton, Side::Left).ok();
     let rig_r = HandRig::discover(skeleton, Side::Right).ok();
 
@@ -2000,15 +2491,20 @@ pub fn choose_hold_auto(
     };
 
     let shoulder_w = space.mesh_to_world(mat4_pos(&base_worlds[rig.upper_arm as usize]));
-    let hand_w = space.mesh_to_world(mat4_pos(&base_worlds[rig.hand as usize]));
+    // Comfortable reach anchor near chest/elbow level (not hanging down by the hip!) so long
+    // objects like sticks, ropes, and rails automatically pick the nearest reachable point first!
+    let reach_hint_w = add(
+        shoulder_w,
+        rotate(space.turn, [0.0, 0.24, -0.22]),
+    );
     let dist_m = len3(sub(prop_mid, shoulder_w));
 
     // 2) Derive grip purely from prop dimensions & approach geometry (zero object-name table!).
     let mut dims = [(0usize, prop_size[0]), (1, prop_size[1]), (2, prop_size[2])];
     dims.sort_by(|a, b| a.1.total_cmp(&b.1));
     let (d_thin, d_mid, d_long) = (dims[0].1, dims[1].1, dims[2].1);
+    let long_axis = dims[2].0;
 
-    // Check whether hand approaches from above a wide horizontal top surface (e.g. armrest, table).
     let prop_up = rotate(prop_turn, [0.0, 0.0, 1.0]);
     let is_thin_slab = d_thin <= 0.038 && d_mid >= 2.8 * d_thin;
     let hand_above = !is_thin_slab
@@ -2031,22 +2527,210 @@ pub fn choose_hold_auto(
 
     let grip = grip_override.unwrap_or(auto_grip);
     let at_spec = at_override.unwrap_or(auto_at).to_owned();
-    let anchor = surface.resolve_anchor(&at_spec, dir_override, grip, hand_w)?;
+    let base_anchor = surface.resolve_anchor(&at_spec, dir_override, grip, reach_hint_w)?;
 
-    // Human-readable site description based on resolved anchor in prop local space.
-    let site_label = if at_spec != "nearest" && at_spec != "auto" && !at_spec.is_empty() {
+    // 3) Build ergonomic candidate orientations (edges, approach angles, flips, near points) + elbow poles
+    //    and pick the one where forearm and hand are closest to in-line and within reach!
+    let sgn = match side {
+        Side::Right => 1.0_f32,
+        Side::Left => -1.0_f32,
+    };
+    let pole_candidates: [(Vec3, f32); 8] = [
+        ([sgn * 0.28, -0.30, -0.22], 0.0),  // natural down-back-out
+        ([sgn * 0.42, -0.15, -0.20], 1.5),  // elbow swung outward
+        ([sgn * 0.22, -0.35, -0.38], 1.5),  // elbow dropped low
+        ([sgn * 0.16, -0.48, -0.24], 2.0),  // elbow drawn back (ideal for armrests & tables!)
+        ([sgn * 0.45,  0.05, -0.08], 3.5),  // elbow wide (great for holding plates/coins out front!)
+        ([sgn * 0.18, -0.28,  0.10], 4.5),  // elbow slightly lifted (for overhead/tabletop)
+        ([0.0,        -0.38, -0.18], 12.0), // emergency rib-tucked elbow (only when outward elbow breaks wrist!)
+        ([-sgn * 0.22,-0.36, -0.14], 16.0), // emergency far-side elbow (for near-side plate edges!)
+    ];
+
+    let mut anchor_candidates: Vec<(GraspAnchor, String)> = Vec::new();
+    let is_auto_at = at_override.is_none() || matches!(at_spec.as_str(), "nearest" | "auto" | "");
+    let is_spherical = (d_long / d_thin.max(1e-4)) <= 1.35;
+
+    match grip {
+        Grip::Pinch => {
+            // Only enumerate the 4 true rim edges perpendicular to `thin_axis` (never the 2 broad faces!).
+            let thin_axis = dims[0].0;
+            let edge_names: Vec<&str> = if is_auto_at {
+                match thin_axis {
+                    0 => vec!["edge_front", "edge_back", "edge_top", "edge_bottom"],
+                    1 => vec!["edge_left", "edge_right", "edge_top", "edge_bottom"],
+                    _ => vec!["edge_front", "edge_back", "edge_left", "edge_right"],
+                }
+            } else {
+                vec![at_spec.as_str()]
+            };
+            for ename in edge_names {
+                if let Ok(a0) = surface.resolve_anchor(ename, dir_override, Grip::Pinch, reach_hint_w) {
+                    // Try BOTH face flips (±tangent), in-plane approach tilts (±28 deg), AND
+                    // out-of-plane approach tilts (±24, ±38 deg toward the broad face normal) so
+                    // the hand approaches comfortably along the forearm line instead of folding 90 deg!
+                    for &tan_flip in &[1.0_f32, -1.0] {
+                        let t0 = scale(a0.tangent, tan_flip);
+                        let n0 = unit(cross(a0.approach, t0), a0.normal);
+                        for &in_deg in &[0.0_f32, -26.0, 26.0] {
+                            let ir = in_deg.to_radians();
+                            let app_in = unit(
+                                add(scale(a0.approach, ir.cos()), scale(t0, ir.sin())),
+                                a0.approach,
+                            );
+                            let tan_in = unit(cross(n0, app_in), t0);
+                            for &out_deg in &[0.0_f32, -12.0, 12.0] {
+                                let or = out_deg.to_radians();
+                                let app = unit(
+                                    add(scale(app_in, or.cos()), scale(n0, or.sin())),
+                                    app_in,
+                                );
+                                let mut cand = a0;
+                                cand.approach = app;
+                                cand.tangent = tan_in;
+                                cand.normal = n0;
+                                anchor_candidates.push((cand, ename.to_owned()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Grip::Fist | Grip::Pen => {
+            // Rule 4: On elongated props (stick, rope, bar), pick a point along the axis closest to
+            // the shoulder FIRST (when auto) so reach is effortless!
+            let mut center_pts: Vec<Vec3> = vec![base_anchor.point];
+            if is_auto_at && d_long > 0.14 {
+                let sh_loc = rotate_back(prop_turn, sub(reach_hint_w, prop_mid));
+                let ax_clamped = sh_loc[long_axis].clamp(-half[long_axis] * 0.72, half[long_axis] * 0.72);
+                let mut lp = [0.0; 3];
+                lp[long_axis] = ax_clamped;
+                center_pts.push(add(prop_mid, rotate(prop_turn, lp)));
+                // Also try slightly closer to shoulder directly
+                let sh_loc2 = rotate_back(prop_turn, sub(shoulder_w, prop_mid));
+                let ax2 = sh_loc2[long_axis].clamp(-half[long_axis] * 0.72, half[long_axis] * 0.72);
+                let mut lp2 = [0.0; 3];
+                lp2[long_axis] = ax2;
+                center_pts.push(add(prop_mid, rotate(prop_turn, lp2)));
+            }
+            for pt in center_pts {
+                let mut axis_opts: Vec<Vec3> = Vec::new();
+                let mut e_long = [0.0; 3];
+                e_long[long_axis] = 1.0;
+                let w_long = unit(rotate(prop_turn, e_long), [0.0, 0.0, 1.0]);
+                axis_opts.push(w_long);
+                axis_opts.push(scale(w_long, -1.0));
+                if is_spherical {
+                    // For a ball, hand can wrap around ANY principal axis (from side, above, or below)!
+                    axis_opts.push(rotate(prop_turn, [1.0, 0.0, 0.0]));
+                    axis_opts.push(rotate(prop_turn, [-1.0, 0.0, 0.0]));
+                    axis_opts.push(rotate(prop_turn, [0.0, 1.0, 0.0]));
+                    axis_opts.push(rotate(prop_turn, [0.0, -1.0, 0.0]));
+                }
+                for ax_w in axis_opts {
+                    // Build orthonormal basis perpendicular to `ax_w`
+                    let ref_v = if ax_w[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+                    let u_w = unit(cross(ax_w, ref_v), [1.0, 0.0, 0.0]);
+                    let v_w = unit(cross(ax_w, u_w), [0.0, 1.0, 0.0]);
+                    for k in 0..8 {
+                        let ang = (k as f32) * std::f32::consts::FRAC_PI_4;
+                        let app = unit(add(scale(u_w, ang.cos()), scale(v_w, ang.sin())), u_w);
+                        let nrm = unit(cross(app, ax_w), v_w);
+                        let mut cand = base_anchor;
+                        cand.point = pt;
+                        cand.approach = app;
+                        cand.tangent = ax_w;
+                        cand.normal = nrm;
+                        anchor_candidates.push((cand, at_spec.clone()));
+                    }
+                }
+            }
+        }
+        Grip::Flat => {
+            // Sample 5 points along an elongated surface (armrest, rail, table) so the forearm
+            // slopes gently onto the wood instead of coming straight down vertically at 90 deg!
+            let mut flat_pts = vec![base_anchor.point];
+            if is_auto_at && d_long > 0.16 {
+                let base_lp = rotate_back(prop_turn, sub(base_anchor.point, prop_mid));
+                for &frac in &[-0.65_f32, -0.32, 0.32, 0.65] {
+                    let mut lp = base_lp;
+                    lp[long_axis] = frac * half[long_axis];
+                    flat_pts.push(add(prop_mid, rotate(prop_turn, lp)));
+                }
+            }
+            for pt in flat_pts {
+                let to_pt_h = sub(pt, shoulder_w);
+                let along_fa = unit(
+                    sub(to_pt_h, scale(base_anchor.normal, dot(to_pt_h, base_anchor.normal))),
+                    base_anchor.approach,
+                );
+                for app_dir in [
+                    base_anchor.approach,
+                    scale(base_anchor.approach, -1.0),
+                    along_fa,
+                    unit(add(base_anchor.approach, along_fa), along_fa),
+                ] {
+                    let app = unit(
+                        sub(app_dir, scale(base_anchor.normal, dot(app_dir, base_anchor.normal))),
+                        base_anchor.approach,
+                    );
+                    let tan = unit(cross(base_anchor.normal, app), base_anchor.tangent);
+                    let mut cand = base_anchor;
+                    cand.point = pt;
+                    cand.approach = app;
+                    cand.tangent = tan;
+                    anchor_candidates.push((cand, at_spec.clone()));
+                }
+            }
+        }
+    }
+
+    let mut best_score = f32::INFINITY;
+    let mut best_anchor = base_anchor;
+    let mut best_label = at_spec.clone();
+    let mut best_pole = pole_candidates[0].0;
+
+    for (cand_anchor, cand_lbl) in &anchor_candidates {
+        for &(pole_loc, pole_pen) in &pole_candidates {
+            let (sc, _b, _s, _r) = score_hold_candidate(
+                &rig,
+                grip,
+                cand_anchor,
+                space,
+                shoulder_w,
+                pole_loc,
+            );
+            let total = sc + pole_pen;
+            if total < best_score {
+                best_score = total;
+                best_anchor = *cand_anchor;
+                best_label = cand_lbl.clone();
+                best_pole = pole_loc;
+            }
+        }
+    }
+
+    // Store best anchor in prop-local space so Carry/Follow frames keep the exact ergonomic orientation!
+    let anchor_local_pt = rotate_back(prop_turn, sub(best_anchor.point, prop_mid));
+    let anchor_local_normal = unit(rotate_back(prop_turn, best_anchor.normal), [0.0, 0.0, 1.0]);
+    let anchor_local_approach = unit(rotate_back(prop_turn, best_anchor.approach), [1.0, 0.0, 0.0]);
+    let anchor_local_tangent = unit(rotate_back(prop_turn, best_anchor.tangent), [0.0, 1.0, 0.0]);
+
+    let site_label = if !is_auto_at {
         at_spec.replace('_', " ")
+    } else if best_label != "nearest" && best_label != "auto" && !best_label.is_empty() {
+        best_label.replace('_', " ")
     } else {
-        let loc_p = rotate_back(prop_turn, sub(anchor.point, prop_mid));
         match grip {
             Grip::Flat => "top surface".to_owned(),
             Grip::Fist | Grip::Pen => "grip span".to_owned(),
             Grip::Pinch => {
-                if loc_p[0].abs() >= loc_p[1].abs() && loc_p[0].abs() >= loc_p[2].abs() {
-                    if loc_p[0] < 0.0 { "left edge".to_owned() } else { "right edge".to_owned() }
-                } else if loc_p[2].abs() >= loc_p[1].abs() {
-                    if loc_p[2] > 0.0 { "top edge".to_owned() } else { "bottom edge".to_owned() }
-                } else if loc_p[1] < 0.0 {
+                if anchor_local_pt[0].abs() >= anchor_local_pt[1].abs()
+                    && anchor_local_pt[0].abs() >= anchor_local_pt[2].abs()
+                {
+                    if anchor_local_pt[0] < 0.0 { "left edge".to_owned() } else { "right edge".to_owned() }
+                } else if anchor_local_pt[2].abs() >= anchor_local_pt[1].abs() {
+                    if anchor_local_pt[2] > 0.0 { "top edge".to_owned() } else { "bottom edge".to_owned() }
+                } else if anchor_local_pt[1] < 0.0 {
                     "front edge".to_owned()
                 } else {
                     "back edge".to_owned()
@@ -2069,9 +2753,18 @@ pub fn choose_hold_auto(
     );
     Ok(AutoHoldChoice {
         side,
-        at_spec,
+        at_spec: if is_auto_at && best_label != "nearest" && best_label != "auto" {
+            best_label
+        } else {
+            at_spec
+        },
         grip,
-        anchor,
+        anchor: best_anchor,
+        anchor_local_pt,
+        anchor_local_normal,
+        anchor_local_approach,
+        anchor_local_tangent,
+        pole_local_offset: best_pole,
         reason,
     })
 }
@@ -2256,20 +2949,23 @@ mod tests {
         let skel = synthetic_hand_skeleton();
         let rig = HandRig::discover(&skel, Side::Right).expect("discover right hand");
         let space = unit_actor_space();
+        let (_, base_w) = skel.eval_locals_and_worlds_with_ik(None, 0.0, false, &[]);
 
-        // Thin 6 mm glass plate in front of figure
+        // Thin 6 mm glass plate in front of figure (let ergonomic auto-choice pick the natural edge!)
         let plate = PropSurface::from_box([0.22, 0.35, 1.12], [0.0, 0.0, 0.0, 1.0], [0.24, 0.006, 0.18]);
-        let anchor = plate
-            .resolve_anchor("edge_left", None, Grip::Pinch, [0.35, 0.0, 1.1])
-            .expect("resolve edge_left");
+        let choice = choose_hold_auto(&skel, &plate, &space, &base_w, Some(Side::Right), None, Some(Grip::Pinch), None)
+            .expect("auto pinch");
+        let anchor = choice.anchor;
         let (wrist_w, _) = wrist_target_for_grip(&rig, Grip::Pinch, &anchor, 1.0);
-        let ik = skel
-            .resolve_ik(&IkConstraint::two_bone("hand_R", space.world_to_mesh(wrist_w)))
-            .expect("resolve arm ik");
-        let (mut locals, mut worlds) = skel.eval_locals_and_worlds_with_ik(None, 0.0, false, &[ik]);
-        let solved = solve_hand_pose(&skel, &rig, Grip::Pinch, &anchor, &plate, &space, &worlds, 0.0);
+        let sh_w = space.mesh_to_world(mat4_pos(&base_w[rig.upper_arm as usize]));
+        let pole_w = add(add(scale(sh_w, 0.5), scale(wrist_w, 0.5)), rotate(space.turn, choice.pole_local_offset));
+        let mut ik_c = IkConstraint::two_bone("hand_R", space.world_to_mesh(wrist_w));
+        ik_c.pole = Some(space.world_to_mesh(pole_w));
+        let ik = skel.resolve_ik(&ik_c).expect("resolve arm ik");
+        let (_, worlds_ik) = skel.eval_locals_and_worlds_with_ik(None, 0.0, false, &[ik.clone()]);
+        let solved = solve_hand_pose(&skel, &rig, Grip::Pinch, &anchor, &plate, &space, &worlds_ik, 0.0);
 
-        // Apply solved rotations as a baked layer and audit!
+        // Apply solved rotations as a baked layer (forearm twist + wrist + fingers post-IK) and audit!
         let channels: Vec<Channel> = solved
             .local_rotations
             .iter()
@@ -2281,9 +2977,11 @@ mod tests {
             })
             .collect();
         let clip = Clip { name: "pinch_plate".into(), duration: 1.0, channels };
-        skel.apply_clip_layer(&mut locals, &mut worlds, &clip, 0.5, 1.0);
+        let (_, worlds) = skel.eval_locals_and_worlds_with_ik_and_layers(
+            None, 0.0, false, &[ik], &[(&clip, 0.5, 1.0)],
+        );
 
-        let audit = audit_hand_contact(&skel, &rig, &worlds, &space, &plate, wrist_w);
+        let audit = audit_hand_contact(&skel, &rig, Grip::Pinch, &worlds, &space, &plate, wrist_w);
         assert!(
             audit.max_penetration_mm <= 1.2,
             "plate pinch penetrated by {} mm ({:?})",
@@ -2296,6 +2994,19 @@ mod tests {
             audit.min_gap_mm
         );
         assert!(audit.reach_shortfall_mm <= 0.1, "plate was out of reach");
+        assert!(
+            audit.wrist_over_deg <= 0.1,
+            "plate pinch exceeded wrist limits by {} deg (bend={}, side={})",
+            audit.wrist_over_deg,
+            audit.wrist_bend_deg,
+            audit.wrist_side_deg
+        );
+        assert!(
+            audit.opposing_contacts,
+            "plate pinch should have opposing thumb/finger contacts (count={}, dot={})",
+            audit.contact_count,
+            audit.best_opposition_dot
+        );
 
         // Verify glTF clip layer round-trip and frame-40 determinism!
         let glb = write_clip_glb(&skel, &clip);
@@ -2313,33 +3024,49 @@ mod tests {
         let skel = synthetic_hand_skeleton();
         let rig = HandRig::discover(&skel, Side::Right).expect("discover right hand");
         let space = unit_actor_space();
+        let (_, base_w) = skel.eval_locals_and_worlds_with_ik(None, 0.0, false, &[]);
+        let sh_w = space.mesh_to_world(mat4_pos(&base_w[rig.upper_arm as usize]));
 
         // Vertical 26 mm rope in front of hero
         let rope = PropSurface::from_box([0.20, 0.34, 1.15], [0.0, 0.0, 0.0, 1.0], [0.026, 0.026, 1.2]);
         assert!(matches!(rope, PropSurface::Cylinder { .. }), "rope should detect as cylinder");
-        let r_anc = rope
-            .resolve_anchor("handle", None, Grip::Fist, [0.30, 0.0, 1.15])
-            .expect("resolve rope handle");
-        let (rw, _) = wrist_target_for_grip(&rig, Grip::Fist, &r_anc, 1.0);
-        let ik_r = skel
-            .resolve_ik(&IkConstraint::two_bone("hand_R", space.world_to_mesh(rw)))
-            .expect("arm ik");
-        let (_, worlds_r) = skel.eval_locals_and_worlds_with_ik(None, 0.0, false, &[ik_r]);
-        let s_r = solve_hand_pose(&skel, &rig, Grip::Fist, &r_anc, &rope, &space, &worlds_r, 0.0);
-        assert!(s_r.max_penetration_mm <= 1.2, "rope fist pen {} mm", s_r.max_penetration_mm);
-        assert!(s_r.contact_gap_mm <= 3.0, "rope fist gap {} mm", s_r.contact_gap_mm);
+        let ch_r = choose_hold_auto(&skel, &rope, &space, &base_w, Some(Side::Right), None, Some(Grip::Fist), None)
+            .expect("auto rope fist");
+        let (rw, _) = wrist_target_for_grip(&rig, Grip::Fist, &ch_r.anchor, 1.0);
+        let pole_r = add(add(scale(sh_w, 0.5), scale(rw, 0.5)), rotate(space.turn, ch_r.pole_local_offset));
+        let mut ik_rc = IkConstraint::two_bone("hand_R", space.world_to_mesh(rw));
+        ik_rc.pole = Some(space.world_to_mesh(pole_r));
+        let ik_r = skel.resolve_ik(&ik_rc).expect("arm ik");
+        let (_, worlds_r) = skel.eval_locals_and_worlds_with_ik(None, 0.0, false, &[ik_r.clone()]);
+        let s_r = solve_hand_pose(&skel, &rig, Grip::Fist, &ch_r.anchor, &rope, &space, &worlds_r, 0.0);
+        let clip_r = Clip {
+            name: "rope_fist".into(),
+            duration: 1.0,
+            channels: s_r.local_rotations.iter().map(|&(node, q)| Channel {
+                node,
+                interpolation: Interpolation::Linear,
+                times: vec![0.0, 1.0],
+                values: Track::Rotation(vec![q, q]),
+            }).collect(),
+        };
+        let (_, worlds_rf) = skel.eval_locals_and_worlds_with_ik_and_layers(None, 0.0, false, &[ik_r], &[(&clip_r, 0.5, 1.0)]);
+        let audit_r = audit_hand_contact(&skel, &rig, Grip::Fist, &worlds_rf, &space, &rope, rw);
+        assert!(audit_r.max_penetration_mm <= 1.2, "rope fist pen {} mm", audit_r.max_penetration_mm);
+        assert!(audit_r.min_gap_mm <= 3.0, "rope fist gap {} mm", audit_r.min_gap_mm);
+        assert!(audit_r.wrist_over_deg <= 0.1, "rope fist wrist over {} deg", audit_r.wrist_over_deg);
+        assert!(audit_r.opposing_contacts, "rope fist should have opposing contacts (dot={})", audit_r.best_opposition_dot);
 
         // Flat chair armrest beside hip
         let armrest = PropSurface::from_box([0.28, 0.24, 0.96], [0.0, 0.0, 0.0, 1.0], [0.07, 0.36, 0.04]);
-        let a_anc = armrest
-            .resolve_anchor("top", None, Grip::Flat, [0.28, 0.0, 1.0])
-            .expect("resolve armrest top");
-        let (aw, _) = wrist_target_for_grip(&rig, Grip::Flat, &a_anc, 1.0);
-        let ik_a = skel
-            .resolve_ik(&IkConstraint::two_bone("hand_R", space.world_to_mesh(aw)))
-            .expect("arm ik");
+        let ch_a = choose_hold_auto(&skel, &armrest, &space, &base_w, Some(Side::Right), Some("top"), Some(Grip::Flat), None)
+            .expect("auto armrest flat");
+        let (aw, _) = wrist_target_for_grip(&rig, Grip::Flat, &ch_a.anchor, 1.0);
+        let pole_a = add(add(scale(sh_w, 0.5), scale(aw, 0.5)), rotate(space.turn, ch_a.pole_local_offset));
+        let mut ik_ac = IkConstraint::two_bone("hand_R", space.world_to_mesh(aw));
+        ik_ac.pole = Some(space.world_to_mesh(pole_a));
+        let ik_a = skel.resolve_ik(&ik_ac).expect("arm ik");
         let (_, worlds_a) = skel.eval_locals_and_worlds_with_ik(None, 0.0, false, &[ik_a]);
-        let s_a = solve_hand_pose(&skel, &rig, Grip::Flat, &a_anc, &armrest, &space, &worlds_a, 0.0);
+        let s_a = solve_hand_pose(&skel, &rig, Grip::Flat, &ch_a.anchor, &armrest, &space, &worlds_a, 0.0);
         assert!(s_a.max_penetration_mm <= 1.2, "armrest flat pen {} mm", s_a.max_penetration_mm);
         assert!(s_a.contact_gap_mm <= 3.0, "armrest flat gap {} mm", s_a.contact_gap_mm);
     }

@@ -9,8 +9,7 @@ use rendom_core::math::{Turn, Vec3, add, dot, rotate, rotate_back, scale, sub};
 use rendom_core::{Error, Failure, FilmTime, FrameRate, Name, Strikes, TICKS_PER_SECOND, Tick, When};
 use rendom_mesh::hold::{
     ActorSpace, Grip, HandRig, PropSurface, Side, audit_hand_contact, choose_hold_auto,
-    natural_elbow_pole, read_clip_glb, solve_body_reach_help, solve_hand_pose,
-    wrist_target_for_grip, write_clip_glb,
+    read_clip_glb, solve_body_reach_help, solve_hand_pose, wrist_target_for_grip, write_clip_glb,
 };
 use rendom_mesh::{Channel, Clip, IkConstraint, Interpolation, Mesh, Skeleton, Track, world_to_mesh_point};
 use rendom_scene::hold::{ClipLayer, GripKind, HandHold, HoldMode, HoldSide};
@@ -435,6 +434,21 @@ fn bake_hold(words: &Words, actor_side: &str, prop_name: &str) -> Answer {
         let grip = from_mesh_grip(auto.grip);
         let at_spec = auto.at_spec.clone();
         let anchor_from = auto.anchor;
+        let anchor_loc_pt = auto.anchor_local_pt;
+        let anchor_loc_n = auto.anchor_local_normal;
+        let anchor_loc_app = auto.anchor_local_approach;
+        let anchor_loc_tan = auto.anchor_local_tangent;
+        let pole_loc_off = auto.pole_local_offset;
+        let anchor_at_pose = |pp: Vec3, pt: Turn| -> rendom_mesh::hold::GraspAnchor {
+            rendom_mesh::hold::GraspAnchor {
+                point: add(pp, rotate(pt, anchor_loc_pt)),
+                normal: rotate(pt, anchor_loc_n),
+                approach: rotate(pt, anchor_loc_app),
+                tangent: rotate(pt, anchor_loc_tan),
+                thickness: anchor_from.thickness,
+                span: anchor_from.span,
+            }
+        };
         let chosen_line = auto.reason.clone();
         let rig = HandRig::discover(skeleton, auto.side)?;
 
@@ -629,7 +643,7 @@ fn bake_hold(words: &Words, actor_side: &str, prop_name: &str) -> Answer {
                             tk,
                             &mut prop_mesh_cache,
                         )?;
-                        let anc = sf.resolve_anchor(&at_spec, dir_override, to_mesh_grip(grip), base_hand_w)?;
+                        let anc = anchor_at_pose(pp, pt);
                         let (ww, _) = wrist_target_for_grip(&rig, to_mesh_grip(grip), &anc, space.uniform_scale());
                         last_hold_wrist = ww;
                         last_hold_prop_pos = pp;
@@ -637,7 +651,7 @@ fn bake_hold(words: &Words, actor_side: &str, prop_name: &str) -> Answer {
                         (1.0, 1.0, 0.0, ww, sf, anc)
                     }
                     HoldMode::Carry => {
-                        let (prop_pos_now, prop_turn_now, wrist_now) = if let Some(dest) = to_at {
+                        let (prop_pos_now, prop_turn_now, _wrist_now) = if let Some(dest) = to_at {
                             let s = smoothstep(u_hold);
                             let arc = (u_hold * std::f32::consts::PI).sin();
                             let pp = add(
@@ -657,7 +671,7 @@ fn bake_hold(words: &Words, actor_side: &str, prop_name: &str) -> Answer {
                             Some(m) => PropSurface::from_mesh(m, prop_pos_now, prop_turn_now, prop_size_from),
                             None => PropSurface::from_box(prop_pos_now, prop_turn_now, prop_size_from),
                         };
-                        let anc = sf.resolve_anchor(&at_spec, dir_override, to_mesh_grip(grip), wrist_now)?;
+                        let anc = anchor_at_pose(prop_pos_now, prop_turn_now);
                         let (ww_exact, _) = wrist_target_for_grip(&rig, to_mesh_grip(grip), &anc, space.uniform_scale());
                         last_hold_wrist = ww_exact;
                         last_hold_prop_pos = prop_pos_now;
@@ -680,7 +694,7 @@ fn bake_hold(words: &Words, actor_side: &str, prop_name: &str) -> Answer {
                     Some(m) => PropSurface::from_mesh(m, last_hold_prop_pos, last_hold_prop_turn, prop_size_from),
                     None => PropSurface::from_box(last_hold_prop_pos, last_hold_prop_turn, prop_size_from),
                 };
-                let anc = sf.resolve_anchor(&at_spec, dir_override, to_mesh_grip(grip), last_hold_wrist)?;
+                let anc = anchor_at_pose(last_hold_prop_pos, last_hold_prop_turn);
                 (s, s, 0.85 * (1.0 - s), pos, sf, anc)
             };
 
@@ -713,7 +727,8 @@ fn bake_hold(words: &Words, actor_side: &str, prop_name: &str) -> Answer {
                         .collect(),
                 })
             };
-            let pole_w = natural_elbow_pole(shoulder_w, wrist_target_w, to_mesh_side(side), space.turn);
+            let mid_arm = add(scale(shoulder_w, 0.5), scale(wrist_target_w, 0.5));
+            let pole_w = add(mid_arm, rotate(space.turn, pole_loc_off));
             let mut ik_c = IkConstraint::two_bone(&hand_bone_name, space.world_to_mesh(wrist_target_w));
             ik_c.pole = Some(space.world_to_mesh(pole_w));
             ik_c.weight = w_ik;
@@ -1087,6 +1102,11 @@ pub(super) fn check_holds(
             let mut worst_pen_t = 0.0_f32;
             let mut worst_reach_mm = 0.0_f32;
             let mut worst_reach_t = 0.0_f32;
+            let mut worst_wrist_over = 0.0_f32;
+            let mut worst_wrist_bend = 0.0_f32;
+            let mut worst_wrist_side = 0.0_f32;
+            let mut worst_wrist_t = 0.0_f32;
+            let mut not_held_info: Option<(usize, f32, f32)> = None;
 
             for s in 0..=steps {
                 let tk = Tick(
@@ -1163,7 +1183,15 @@ pub(super) fn check_holds(
                     mesh_middle: mesh_mid,
                     mesh_size,
                 };
-                let audit = audit_hand_contact(skeleton, &rig, &worlds, &space, &surf, wrist_target_w);
+                let audit = audit_hand_contact(
+                    skeleton,
+                    &rig,
+                    to_mesh_grip(hold.grip),
+                    &worlds,
+                    &space,
+                    &surf,
+                    wrist_target_w,
+                );
                 if audit.max_penetration_mm > worst_pen_mm {
                     worst_pen_mm = audit.max_penetration_mm;
                     worst_finger = audit.deepest_finger.unwrap_or_else(|| "finger".into());
@@ -1172,6 +1200,17 @@ pub(super) fn check_holds(
                 if audit.reach_shortfall_mm > worst_reach_mm {
                     worst_reach_mm = audit.reach_shortfall_mm;
                     worst_reach_t = t_sec;
+                }
+                if audit.wrist_over_deg > worst_wrist_over {
+                    worst_wrist_over = audit.wrist_over_deg;
+                    worst_wrist_bend = audit.wrist_bend_deg;
+                    worst_wrist_side = audit.wrist_side_deg;
+                    worst_wrist_t = t_sec;
+                }
+                if matches!(hold.grip, GripKind::Pinch | GripKind::Fist) && !audit.opposing_contacts {
+                    if not_held_info.is_none() {
+                        not_held_info = Some((audit.contact_count, audit.best_opposition_dot, t_sec));
+                    }
                 }
             }
 
@@ -1208,6 +1247,37 @@ pub(super) fn check_holds(
                     "move the figure closer or shorten --to-at",
                 ));
             }
+            if worst_wrist_over > 0.5 {
+                warnings.push(Error::new(
+                    Failure::Refused,
+                    "hold.wrist",
+                    format!(
+                        "{}.{} ({}) wrist over limit by {:.1} deg (bend {:.0}/60 deg, side {:.0}/25 deg) at {:.2}s",
+                        obj.name,
+                        hold.side.as_str(),
+                        hold.name,
+                        worst_wrist_over,
+                        worst_wrist_bend,
+                        worst_wrist_side,
+                        worst_wrist_t
+                    ),
+                    "re-bake with `rendom scene hold` so elbow swing and forearm twist align the wrist",
+                ));
+            }
+            if let Some((contacts, best_dot, t_bad)) = not_held_info {
+                warnings.push(Error::new(
+                    Failure::Refused,
+                    "hold.not_held",
+                    format!(
+                        "{}.{} ({}) does not hold \"{}\" with two opposing contacts ({contacts} contacts, best dot {best_dot:.2}) at {t_bad:.2}s",
+                        obj.name,
+                        hold.side.as_str(),
+                        hold.name,
+                        hold.prop
+                    ),
+                    "re-bake with `rendom scene hold` so thumb and fingers oppose across the prop",
+                ));
+            }
         }
     }
 
@@ -1241,6 +1311,14 @@ pub(super) fn check_holds(
         false
     };
 
+    let max_shot_tick = scene
+        .shots
+        .iter()
+        .filter_map(|s| s.to.resolve(strikes).ok())
+        .map(|tk| tk.0)
+        .max()
+        .unwrap_or(i64::MAX);
+
     for (prop_name, mut spans) in carried_intervals {
         spans.sort_by_key(|&(a, _)| a);
         // Merge overlapping intervals
@@ -1268,8 +1346,10 @@ pub(super) fn check_holds(
                 ));
             }
         }
-        // Check after the last hold ends
-        if let Some(&(_, end_tk)) = merged.last() {
+        // Check after the last hold ends (only if the shot continues past release!)
+        if let Some(&(_, end_tk)) = merged.last()
+            && end_tk + TICKS_PER_SECOND / 8 < max_shot_tick
+        {
             let after_tk = Tick(end_tk + TICKS_PER_SECOND / 4);
             if !is_supported(&prop_name, after_tk) {
                 let te = end_tk as f32 / TICKS_PER_SECOND as f32;
