@@ -118,7 +118,7 @@ float lgEvalSH1Channel(float r0, float3 r1, float3 n)
     float r1_len = length(r1);
     if (r1_len <= 1e-6) return r0;
     float q = 0.5 * (1.0 + dot(r1 / r1_len, n));
-    float a = saturate(2.0 * r1_len / max(r0, 1e-6));
+    float a = saturate(r1_len / max(r0, 1e-6));
     float p = 1.0 + 2.0 * a;
     float lin = r0 * (1.0 - a);
     float lobe = r0 * a * (p + 1.0) * pow(max(q, 0.0), p);

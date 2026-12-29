@@ -212,6 +212,22 @@ fn light_grid_emissive_room_smooth_and_staleness_lifecycle() {
         "baked emissive room back wall must be smooth (no 4-ray square blocks): max adjacent step={max_step}/255"
     );
 
+    // Wall immediately beside the glowing panel (left wall x in 18..42, y in 65..115) must NOT
+    // have a dark AO halo around the emitter: it must stay bright beside the glowing panel.
+    let (mut halo_r, mut halo_n) = (0.0f64, 0usize);
+    for y in 65..115 {
+        for x in 20..42 {
+            let i = 3 * (y * w + x);
+            halo_r += f64::from(px[i]) / 255.0;
+            halo_n += 1;
+        }
+    }
+    let beside_r = halo_r / halo_n as f64;
+    assert!(
+        beside_r >= back_r * 0.75,
+        "left wall beside glowing panel must not darken into a contact halo: beside_r={beside_r:.3}, back_r={back_r:.3}"
+    );
+
     // 3. Moving a `live` lamp does NOT invalidate the baked zone!
     room["looks"]["rover"]["values"]["place"] = json!([-0.5, 0.2, 1.8]);
     let scene_live_moved = Scene::read("scene.json", &room.to_string()).unwrap();
