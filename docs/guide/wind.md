@@ -4,34 +4,24 @@ One field moves air in world metres per second. Skinned cloth reacts to air, wei
 
 ## Example
 
-```text ribbons.gltf
-{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"children":[1,2,3,4,5]},{"mesh":0,"skin":0},{"name":"wool_0","translation":[-0.4,1.9,0]},{"name":"wool_1","translation":[-0.4,1.4,0]},{"name":"scarf_0","translation":[0.4,1.9,0]},{"name":"scarf_1","translation":[0.4,1.4,0]}],"skins":[{"joints":[2,3,4,5],"inverseBindMatrices":5}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2},"indices":3,"material":0},{"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2},"indices":4,"material":1}]}],"materials":[{"doubleSided":true,"pbrMetallicRoughness":{"baseColorFactor":[0.4,0.15,0.06,1],"metallicFactor":0}},{"doubleSided":true,"pbrMetallicRoughness":{"baseColorFactor":[0.05,0.5,0.5,1],"metallicFactor":0}}],"accessors":[{"bufferView":0,"componentType":5126,"count":12,"type":"VEC3","min":[-0.55,1.0,0],"max":[0.55,1.9,0]},{"bufferView":1,"componentType":5121,"count":12,"type":"VEC4"},{"bufferView":2,"componentType":5126,"count":12,"type":"VEC4"},{"bufferView":3,"componentType":5123,"count":12,"type":"SCALAR"},{"bufferView":4,"componentType":5123,"count":12,"type":"SCALAR"},{"bufferView":5,"componentType":5126,"count":4,"type":"MAT4"}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":144},{"buffer":0,"byteOffset":144,"byteLength":48},{"buffer":0,"byteOffset":192,"byteLength":192},{"buffer":0,"byteOffset":384,"byteLength":24},{"buffer":0,"byteOffset":408,"byteLength":24},{"buffer":0,"byteOffset":432,"byteLength":256}],"buffers":[{"byteLength":688,"uri":"data:application/octet-stream;base64,zcwMvzMz8z8AAAAAAACAvjMz8z8AAAAAzcwMvzMzsz8AAAAAAACAvjMzsz8AAAAAzcwMvwAAgD8AAAAAAACAvgAAgD8AAAAAAACAPjMz8z8AAAAAzcwMPzMz8z8AAAAAAACAPjMzsz8AAAAAzcwMPzMzsz8AAAAAAACAPgAAgD8AAAAAzcwMPwAAgD8AAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAgAAAAIAAAADAAAAAwAAAAMAAAADAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAAACAAEAAQACAAMAAgAEAAMAAwAEAAUABgAIAAcABwAIAAkACAAKAAkACQAKAAsAAACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAAAAAAAAgD8AAAAAzczMPjMz878AAAAAAACAPwAAgD8AAAAAAAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AAAAAM3MzD4zM7O/AAAAAAAAgD8AAIA/AAAAAAAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAAAAAACAPwAAAADNzMy+MzPzvwAAAAAAAIA/AACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAAAAAAAAgD8AAAAAzczMvjMzs78AAAAAAACAPw=="}]}
+```text scarf.gltf
+{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"children":[1,2]},{"mesh":0,"skin":0},{"name":"scarf_0","translation":[0.0,3.6,0.0],"children":[3]},{"name":"scarf_1","translation":[0.0,-0.867,0.0],"children":[4]},{"name":"scarf_2","translation":[0.0,-0.867,0.0],"children":[5]},{"name":"scarf_3","translation":[0.0,-0.867,0.0]}],"skins":[{"joints":[2,3,4,5],"inverseBindMatrices":4}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2},"indices":3,"material":0}]}],"materials":[{"doubleSided":true,"pbrMetallicRoughness":{"baseColorFactor":[0.74,0.2,0.12,1],"metallicFactor":0,"roughnessFactor":0.82}}],"accessors":[{"bufferView":0,"componentType":5126,"count":8,"type":"VEC3","min":[-0.45,1.0,-0.22],"max":[0.45,3.6,0.22]},{"bufferView":1,"componentType":5121,"count":8,"type":"VEC4"},{"bufferView":2,"componentType":5126,"count":8,"type":"VEC4"},{"bufferView":3,"componentType":5123,"count":18,"type":"SCALAR"},{"bufferView":4,"componentType":5126,"count":4,"type":"MAT4"}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":96},{"buffer":0,"byteOffset":96,"byteLength":32},{"buffer":0,"byteOffset":128,"byteLength":128},{"buffer":0,"byteOffset":256,"byteLength":36},{"buffer":0,"byteOffset":292,"byteLength":256}],"buffers":[{"byteLength":548,"uri":"data:application/octet-stream;base64,ZmbmvmZmZkCuR2G+ZmbmPmZmZkCuR2E+Zmbmvu/uLkCuR2G+ZmbmPu/uLkCuR2E+Zmbmvu/u7j+uR2G+ZmbmPu/u7j+uR2E+ZmbmvgAAgD+uR2G+ZmbmPgAAgD+uR2E+AAAAAAAAAAABAAAAAQAAAAIAAAACAAAAAwAAAAMAAAAAAIA/AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAQADAAAAAwACAAIAAwAFAAIABQAEAAQABQAHAAQABwAGAAAAgD8AAAAAAAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AAAAAAAAAABmZmbAAAAAAAAAgD8AAIA/AAAAAAAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAAAAAACAPwAAAAAAAAAA7+4uwAAAAAAAAIA/AACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAO/u7r8AAAAAAACAPwAAgD8AAAAAAAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAIC/AAAAAAAAgD8="}]}
 ```
 
 ```json scene
-{
-  "schema": "rendom.scene/1", "name": "wind_demo", "frame": [1080, 1920], "seed": 1,
-  "objects": [
-    {"name": "ground", "class": "stage", "size": [40, 40, 0.2], "at": [0, 0, -0.1], "look": "floor", "build": {"kind": "plane"}}
-  ],
-  "looks": {
-    "floor": {"kind": "material.plain", "values": {"colour": [0.09, 0.12, 0.16]}},
-    "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "strength": 2.5}}
-  },
-  "shots": [{"name": "s1", "from": 0, "to": 2, "shutter": 0, "camera": [{"at": 0, "pos": [0, -4.5, 0.6], "target": [0, 0, 0.45], "vfov": 30}]}]
-}
+{"schema":"rendom.scene/1","name":"wind_demo","frame":[1920,1080],"seed":1,"wind":{"direction":26,"speed":20,"gust_size":16,"gust_strength":0.65,"turbulence":0.45},"objects":[{"name":"ground","class":"stage","size":[120,120,0.2],"at":[0,0,-0.1],"look":"floor","build":{"kind":"plane"}},{"name":"scarf","class":"free","size_reason":"cloth","size":[0.9,0.44,2.6],"at":[-1.8,0,2.6],"hangs":"wind","build":{"kind":"mesh","file":"scarf.gltf","digest":"08e65a584c945c24e06ec45426c134a9dbe43ee22f8a7fe593dda6ff9ad1d9c5"}}],"looks":{"floor":{"kind":"material.plain","values":{"colour":[0.28,0.36,0.2],"roughness":[0.92]}},"sun":{"kind":"light.key","values":{"direction":[-0.78,-0.38,0.48],"colour":[1,0.88,0.68],"strength":[3.2]}},"sky":{"kind":"light.sky","values":{"low":[0.82,0.88,0.96],"high":[0.24,0.46,0.76],"fill":[0.2,0.24,0.28]}}},"shots":[{"name":"s1","from":0,"to":3,"shutter":0,"camera":[{"at":0,"pos":[1.4,-15.5,3.4],"target":[1.4,0.5,4],"vfov":35}]}]}
 ```
 
 ```json time
-{"rate": [24, 1], "end": 96000, "strikes": {}}
+{"rate": [24, 1], "end": 144000, "strikes": {}}
 ```
 
 ```sh gpu
-rendom scene mesh add ribbons ribbons.gltf height=0.9 on=ground --by anna
-rendom scene cloth add ribbons wool bones=wool_0,wool_1 kind=heavy_wool --by anna
-rendom scene cloth add ribbons scarf bones=scarf_0,scarf_1 kind=light_scarf --by anna
-rendom scene wind set breeze direction=80 --by anna
-rendom frame --at 0f
+rendom model tree --kind spruce --seed 7 --height 8.5 --out raw.glb
+rendom model foliage raw.glb --kind tree --wood spruce --stiffness 0.55 --out spruce.glb
+rendom scene mesh add tree spruce.glb height=8.5 at=[3.8,2,4.25] hangs=root --by anna
+rendom scene cloth add scarf banner bones=scarf_0,scarf_1,scarf_2,scarf_3 kind=heavy_wool --by anna
+rendom frame --scene scene.json --at 1.5 --quality fast_half --out out/wind.png
 ```
 
 ## Five values
@@ -59,7 +49,7 @@ For ropes, chains and free sheets, see `rendom guide tables`.
 
 ## Picture
 
-Run `rendom guide wind --picture` to see two ribbons of different materials.
+Run `rendom guide wind --picture` to write `wind.png` (a crimson cloth banner and a spruce bent in strong wind).
 
 ## Usual mistake
 
