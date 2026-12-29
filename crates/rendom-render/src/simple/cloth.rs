@@ -1346,16 +1346,31 @@ impl Rig {
                                 if root[2] < top_z - 0.04 {
                                     continue;
                                 }
+                                let is_calm_scarf =
+                                    chain.material().free_root && chain.material().stream == 0.0;
+                                let seat_margin = if is_calm_scarf {
+                                    margin + 0.065
+                                } else {
+                                    margin
+                                };
                                 let tip = *chain.points.last().unwrap_or(&root);
                                 let own = rotate_back(wbox.turn, sub(tip, wbox.middle));
-                                if own[0].abs() <= 0.5 * wbox.size[0] + margin
-                                    && own[1].abs() <= 0.5 * wbox.size[1] + margin
-                                    && tip[2] < top_z + margin
+                                let any_under_seat = is_calm_scarf
+                                    && chain.points.iter().skip(1).any(|&pt| {
+                                        let o = rotate_back(wbox.turn, sub(pt, wbox.middle));
+                                        o[0].abs() <= 0.5 * wbox.size[0] + 0.08
+                                            && o[1].abs() <= 0.5 * wbox.size[1] + 0.14
+                                            && pt[2] < top_z + seat_margin
+                                    });
+                                if any_under_seat
+                                    || (own[0].abs() <= 0.5 * wbox.size[0] + margin
+                                        && own[1].abs() <= 0.5 * wbox.size[1] + margin
+                                        && tip[2] < top_z + seat_margin)
                                 {
                                     let fwd = back.map_or([0.0, 1.0, 0.0], |b| scale(b, -1.0));
-                                    let fallback = if chain.material().free_root {
+                                    let fallback = if is_calm_scarf {
                                         // Calm scarf: fold gently inward toward the spine behind
-                                        // the back rather than poking forward beside the hip.
+                                        // the back rather than poking below or beside the seat.
                                         rotate(
                                             wbox.turn,
                                             [if own[0] <= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0],
@@ -1369,7 +1384,7 @@ impl Rig {
                                         unit(add(fwd, rotate(wbox.turn, side)), fwd)
                                     };
                                     chain.clamp_halfspace(
-                                        [wbox.middle[0], wbox.middle[1], top_z + margin],
+                                        [wbox.middle[0], wbox.middle[1], top_z + seat_margin],
                                         [0.0, 0.0, 1.0],
                                         fallback,
                                     );

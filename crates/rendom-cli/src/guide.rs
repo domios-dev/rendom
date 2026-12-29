@@ -335,6 +335,13 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/wind.png"),
     },
     Topic {
+        name: "hold",
+        section: "motion",
+        summary: "Hands that reach, close on real surfaces, carry, follow, and hand off",
+        markdown: include_str!("../../../docs/guide/hold.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/hold.png"),
+    },
+    Topic {
         name: "breaking",
         section: "motion",
         summary: "Break a thing, flow round shapes, attract parts, strew on surfaces",

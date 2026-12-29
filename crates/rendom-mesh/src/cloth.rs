@@ -146,16 +146,17 @@ impl Chain {
         for i in 1..self.points.len() {
             let at = self.points[i];
             let frac = i as f32 / last_idx;
-            // Keep the first ~40% of a lagged secondary tail coupled to the primary
-            // tail over the shoulder so both leave as one broad shape and divide halfway.
+            // Keep the first half of a lagged secondary tail coupled to the primary
+            // tail over the shoulder so both leave as one broad shape and part from
+            // about half the length with a clean narrow gap.
             let eff_lag = if m.lag > 0.0 {
-                let split = ((frac - 0.30) / 0.36).clamp(0.0, 1.0);
+                let split = ((frac - 0.38) / 0.32).clamp(0.0, 1.0);
                 m.lag * split
             } else {
                 0.0
             };
             let eff_weight = if eff_lag > 0.0 {
-                m.weight * (1.0 + 0.16 * eff_lag)
+                m.weight * (1.0 + 0.25 * eff_lag)
             } else {
                 m.weight
             };
@@ -165,7 +166,7 @@ impl Chain {
                 base_damping
             };
             let eff_stream = if m.stream > 0.0 {
-                m.stream / (1.0 + 0.06 * eff_lag)
+                m.stream / (1.0 + 0.13 * eff_lag)
             } else {
                 0.0
             };
