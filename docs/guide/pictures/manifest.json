@@ -330,10 +330,10 @@
     "width": 332
   },
   "walk": {
-    "bytes": 49633,
-    "example_sha256": "09dc2df0b92c088ccfdd099573d0f7c8e18a7b89b0389a57a40f82028daf9ee9",
-    "height": 234,
-    "width": 332
+    "bytes": 54562,
+    "example_sha256": "397c4f1c14de880b322db777a7c48bf7dd387b22b4539b1d069de3279bae0d30",
+    "height": 380,
+    "width": 540
   },
   "wind": {
     "bytes": 47635,
