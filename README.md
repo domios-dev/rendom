@@ -38,6 +38,10 @@ Your first picture: `rendom guide start`. From a story to a film, with an agent:
 
 [MIT](LICENSE). Parts of others and their licences are listed in `docs/ARCHITECTURE.md`; fonts have theirs beside them. The pictures of the film in `docs/pictures` show what the engine does; the film itself is not part of the licence.
 
+## Contributing
+
+This is one person's engine, built around one way of working, so pull requests are closed. Fork it, change it, ship it: the licence allows all of that.
+
 ## Security
 
 See [SECURITY.md](SECURITY.md).
