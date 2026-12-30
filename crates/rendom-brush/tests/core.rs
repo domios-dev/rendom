@@ -416,6 +416,7 @@ fn model_paint_seamless_across_uv_island_seam_with_mismatched_uv_scale() {
             rough_picture: None,
             normal_picture: None,
             occlusion_picture: None,
+            paint_picture: None,
             glow: [0.0; 3],
             glow_picture: None,
             cut: None,
