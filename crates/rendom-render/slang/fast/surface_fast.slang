@@ -53,6 +53,9 @@ uint lodPartOf(uint raw)
 #endif
 StructuredBuffer<FastHit> hits;
 RWStructuredBuffer<FastShown> shown;
+#if FAMILY == 7 && HAS_OVERPAINT && STYLE_OVERPAINT && !EDGE_PASS
+RWStructuredBuffer<uint> overpaint_px;
+#endif
 
 struct SurfaceParams
 {
@@ -300,6 +303,19 @@ Surface meshSurfaceLod(Hit hit, uint2 skin_val, float3 view, float pixel)
     s.glow = own.glow * mesh_paint(own.glows, uv);
     return s;
 }
+
+#if HAS_OVERPAINT
+float4 meshOverpaintLod(Hit hit, uint2 skin_val, float3 view, float pixel)
+{
+    if (hit.row == NO_PIECE || !isMesh(hit.row)) return float4(0.0);
+    float3 eye = rotate(restOf(hit.row).anchor_turn, rotateBack(hit.turn, view));
+    MeshUv uv = meshUvLod(hit.row, skin_val, eye, pixel);
+    MeshSkin skin = mesh_skins[mesh_of[storedRow(hit.row)] - 1];
+    uint part = lodPartOf(skin_val.x & ~LOD_SKIN_BIT);
+    uint mat_idx = mesh_parts[skin.first_part + part].material;
+    return mesh_paint_rgba(mesh_overpaints[mat_idx], uv);
+}
+#endif
 #endif
 
 #if EDGE_PASS
@@ -394,22 +410,47 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
     s = shown_of(k, h.colour, 1.0);
 #elif FAMILY == 7
     Mesh look = mesh_looks[n.slot];
+#if HAS_OVERPAINT
+    float4 ov = float4(0.0);
+#endif
 #if LOD_MESHLETS
     if ((skins[at].x & LOD_SKIN_BIT) != 0u)
     {
         s.surface = meshSurfaceLod(h, skins[at], view, flat_pixel);
+#if HAS_OVERPAINT
+        ov = meshOverpaintLod(h, skins[at], view, flat_pixel);
+#endif
     }
     else
 #endif
     {
         mesh_is_here(skins[at], view, flat_pixel);
         s.surface = meshSurface(h);
+#if HAS_OVERPAINT
+        ov = meshOverpaint(h);
+#endif
     }
     s.surface.colour = saturate(s.surface.colour * look.tint);
     s.surface.roughness = clamp(s.surface.roughness * look.roughness, 0.03, 1.0);
     s.surface.glow *= look.glow;
     s.surface.mirror = look.mirror;
     s.surface.chalk = look.chalk;
+#if HAS_OVERPAINT
+#if STYLE_OVERPAINT
+#if !EDGE_PASS
+    if (ov.a > 0.0)
+    {
+        uint4 q = uint4(round(saturate(ov) * 255.0));
+        overpaint_px[at] = q.x | (q.y << 8u) | (q.z << 16u) | (q.w << 24u);
+    }
+#endif
+#else
+    if (ov.a > 0.0)
+    {
+        s.surface.colour = lerp(s.surface.colour, overpaint_srgb_to_linear(ov.rgb), ov.a);
+    }
+#endif
+#endif
     s.is_lamp = 0;
 #elif FAMILY == 6
     float finer = clamp(1920.0 / float(max(frame.size.y, 1u)), 1.0, 4.0);

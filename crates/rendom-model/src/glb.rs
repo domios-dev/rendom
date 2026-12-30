@@ -104,6 +104,9 @@ pub fn write(path: &Path, mesh: &Mesh) -> Result<(), Error> {
             material["occlusionTexture"] = glb.picture(paint);
             material["occlusionTexture"]["strength"] = json!(strength);
         }
+        if let Some(paint) = own.paint_picture {
+            material["extras"] = json!({"rendom": {"paint": glb.picture(paint)}});
+        }
         if let Some(cutoff) = own.cut {
             material["alphaMode"] = json!("MASK");
             material["alphaCutoff"] = json!(cutoff);
@@ -356,4 +359,191 @@ pub fn write(path: &Path, mesh: &Mesh) -> Result<(), Error> {
     file.extend_from_slice(b"BIN\0");
     file.extend_from_slice(&glb.data);
     save(path, &file)
+}
+
+/// Non-destructively appends a screen-projected overpaint RGBA PNG layer (`extras.rendom.paint`)
+/// onto a copy of an existing `.glb` file, preserving all skins, animations, materials, textures,
+/// and vertex attributes verbatim.
+pub fn append_paint_to_glb(
+    src_bytes: &[u8],
+    paint_png: &[u8],
+    paint_name: &str,
+    materials_filter: Option<&[bool]>,
+) -> Result<Vec<u8>, Error> {
+    if src_bytes.len() < 20 || &src_bytes[0..4] != b"glTF" {
+        return Err(Error::new(
+            Failure::Refused,
+            "model.glb",
+            "source mesh is not a binary .glb file",
+            "convert the model to .glb first",
+        ));
+    }
+    let json_len = u32::from_le_bytes(src_bytes[12..16].try_into().unwrap()) as usize;
+    let json_type = u32::from_le_bytes(src_bytes[16..20].try_into().unwrap());
+    if json_type != 0x4E4F_534A || 20 + json_len > src_bytes.len() {
+        return Err(Error::new(
+            Failure::Refused,
+            "model.glb",
+            "malformed GLB JSON chunk",
+            "re-export the model as a valid .glb",
+        ));
+    }
+    let mut doc: Value = serde_json::from_slice(&src_bytes[20..20 + json_len]).map_err(|e| {
+        Error::new(
+            Failure::Refused,
+            "model.glb",
+            format!("invalid GLB JSON: {e}"),
+            "re-export the model as a valid .glb",
+        )
+    })?;
+    let bin_start = 20 + json_len;
+    let mut bin: Vec<u8> = if bin_start + 8 <= src_bytes.len()
+        && &src_bytes[bin_start + 4..bin_start + 8] == b"BIN\0"
+    {
+        let bin_len =
+            u32::from_le_bytes(src_bytes[bin_start..bin_start + 4].try_into().unwrap()) as usize;
+        let end = (bin_start + 8 + bin_len).min(src_bytes.len());
+        src_bytes[bin_start + 8..end].to_vec()
+    } else {
+        Vec::new()
+    };
+
+    bin.resize(bin.len().next_multiple_of(4), 0);
+    let byte_offset = bin.len();
+    let byte_length = paint_png.len();
+    bin.extend_from_slice(paint_png);
+    bin.resize(bin.len().next_multiple_of(4), 0);
+
+    let root = doc.as_object_mut().ok_or_else(|| {
+        Error::new(
+            Failure::Refused,
+            "model.glb",
+            "GLB root JSON is not an object",
+            "re-export the model as a valid .glb",
+        )
+    })?;
+
+    // Ensure buffers[0].byteLength covers the appended PNG.
+    let buffers = root
+        .entry("buffers")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .unwrap();
+    if buffers.is_empty() {
+        buffers.push(json!({"byteLength": bin.len()}));
+    } else {
+        buffers[0]["byteLength"] = json!(bin.len());
+    }
+
+    let views = root
+        .entry("bufferViews")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .unwrap();
+    let bv_idx = views.len();
+    views.push(json!({"buffer": 0, "byteOffset": byte_offset, "byteLength": byte_length}));
+
+    let images = root
+        .entry("images")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .unwrap();
+    let img_idx = images.len();
+    images.push(json!({"bufferView": bv_idx, "mimeType": "image/png", "name": paint_name}));
+
+    let samplers = root
+        .entry("samplers")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .unwrap();
+    let samp_idx = samplers.len();
+    samplers.push(json!({"wrapS": 33071, "wrapT": 33071}));
+
+    let textures = root
+        .entry("textures")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .unwrap();
+    let tex_idx = textures.len();
+    textures.push(json!({"source": img_idx, "sampler": samp_idx}));
+
+    let has_materials = root
+        .get("materials")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    if !has_materials {
+        root.insert(
+            "materials".into(),
+            json!([{"name": "default", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0]}}]),
+        );
+        if let Some(meshes) = root.get_mut("meshes").and_then(Value::as_array_mut) {
+            for m in meshes {
+                if let Some(prims) = m.get_mut("primitives").and_then(Value::as_array_mut) {
+                    for p in prims {
+                        if let Some(obj) = p.as_object_mut() {
+                            obj.entry("material").or_insert_with(|| json!(0));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(materials) = root.get_mut("materials").and_then(Value::as_array_mut) {
+        for (mi, mat) in materials.iter_mut().enumerate() {
+            if let Some(filter) = materials_filter
+                && !filter.get(mi).copied().unwrap_or(false)
+            {
+                continue;
+            }
+            if let Some(mobj) = mat.as_object_mut() {
+                let extras = mobj.entry("extras").or_insert_with(|| json!({}));
+                if !extras.is_object() {
+                    *extras = json!({});
+                }
+                let rendom = extras
+                    .as_object_mut()
+                    .unwrap()
+                    .entry("rendom")
+                    .or_insert_with(|| json!({}));
+                if !rendom.is_object() {
+                    *rendom = json!({});
+                }
+                rendom
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("paint".into(), json!({"index": tex_idx}));
+            }
+        }
+    }
+
+    let mut text = serde_json::to_vec(&doc).map_err(|e| {
+        Error::new(
+            Failure::Engine,
+            "model.glb",
+            format!("cannot serialize GLB JSON: {e}"),
+            "retry",
+        )
+    })?;
+    text.resize(text.len().next_multiple_of(4), b' ');
+    let total_size = u32::try_from(28 + text.len() + bin.len()).map_err(|_| {
+        Error::new(
+            Failure::Refused,
+            "model.size",
+            "GLB exceeds 4 GiB",
+            "reduce --atlas size",
+        )
+    })?;
+    let mut out = Vec::with_capacity(total_size as usize);
+    out.extend_from_slice(b"glTF");
+    out.extend(
+        [2u32, total_size, text.len() as u32]
+            .into_iter()
+            .flat_map(u32::to_le_bytes),
+    );
+    out.extend_from_slice(b"JSON");
+    out.extend_from_slice(&text);
+    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"BIN\0");
+    out.extend_from_slice(&bin);
+    Ok(out)
 }

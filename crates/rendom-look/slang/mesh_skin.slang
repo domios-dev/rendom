@@ -175,4 +175,58 @@ float3 meshMappedNormal(Hit hit, uint3 t, MeshUv uv, MeshMaterial material)
     float3 bumped = tangent * map.x + perpendicular * map.y + normal * map.z;
     return dot(bumped, bumped) > 1e-10 ? normalize(bumped) : normal;
 }
+
+#if HAS_OVERPAINT
+StructuredBuffer<MeshPaint> mesh_overpaints;
+
+float4 mesh_dot_rgba_pm(MeshPaint p, uint first, int2 size, int2 at)
+{
+    int2 q = { mesh_beyond(at.x, size.x, p.beyond & 3), mesh_beyond(at.y, size.y, p.beyond >> 2) };
+    uint c = mesh_texels[first + uint(q.y * size.x + q.x)];
+    float4 s = float4(uint4(c, c >> 8, c >> 16, c >> 24) & 255) / 255.0;
+    return float4(s.rgb * s.a, s.a);
+}
+
+float4 mesh_level_rgba_pm(MeshPaint p, uint level, float2 at)
+{
+    uint first = p.first;
+    for (uint i = 0; i < level; i++) { uint2 s = max(p.size >> i, 1u); first += s.x * s.y; }
+    int2 size = int2(max(p.size >> level, 1u));
+    float2 q = at * float2(size) - 0.5, low = floor(q), f = q - low;
+    int2 o = int2(low);
+    float4 top = lerp(mesh_dot_rgba_pm(p, first, size, o), mesh_dot_rgba_pm(p, first, size, o + int2(1, 0)), f.x);
+    float4 foot = lerp(mesh_dot_rgba_pm(p, first, size, o + int2(0, 1)), mesh_dot_rgba_pm(p, first, size, o + int2(1, 1)), f.x);
+    return lerp(top, foot, f.y);
+}
+
+// Straight sRGB RGB + cover alpha sampled with premultiplied-alpha bilinear/trilinear filtering (zero dark edge fringes).
+float4 mesh_paint_rgba(MeshPaint p, MeshUv uv)
+{
+    if (p.levels == 0) return float4(0.0);
+    float2 size = float2(p.size);
+    float a = length(uv.along * size), b = length(uv.across * size);
+    float2 way = a > b ? uv.along : uv.across;
+    float wide = max(a, b), thin = max(max(min(a, b), wide / MOST_MESH_DOTS), 1e-6);
+    float level = clamp(log2(thin) - 0.5, 0.0, float(p.levels - 1));
+    uint low = uint(level), high = min(low + 1, p.levels - 1);
+    int count = int(clamp(ceil(wide / max(thin, 1.0)), 1.0, MOST_MESH_DOTS));
+    float4 sum = float4(0.0);
+    for (int i = 0; i < count; i++)
+    {
+        float2 q = uv.at + way * ((float(i) + 0.5) / float(count) - 0.5);
+        float4 c = mesh_level_rgba_pm(p, low, q);
+        if (high > low && level > float(low)) c = lerp(c, mesh_level_rgba_pm(p, high, q), level - float(low));
+        sum += c;
+    }
+    sum /= float(count);
+    float alpha = saturate(sum.a);
+    float3 rgb = alpha > 1e-4 ? saturate(sum.rgb / alpha) : float3(0.0);
+    return float4(rgb, alpha);
+}
+
+float3 overpaint_srgb_to_linear(float3 s)
+{
+    return select(s <= 0.04045, s / 12.92, pow((s + 0.055) / 1.055, 2.4));
+}
+#endif
 #endif

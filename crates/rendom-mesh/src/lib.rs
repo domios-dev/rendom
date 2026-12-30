@@ -147,6 +147,8 @@ pub struct Material {
     pub normal_picture: Option<(Paint, f32)>,
     /// Ambient occlusion, with its glTF strength. Scene lighting traces its own occlusion.
     pub occlusion_picture: Option<(Paint, f32)>,
+    /// Optional screen-projected overpaint layer (sRGB RGB + cover alpha; alpha 0 keeps the base material untouched).
+    pub paint_picture: Option<Paint>,
     /// Where less than this is there, there is nothing: leaves cut out of a card. `None`: it is solid.
     pub cut: Option<f32>,
 }
@@ -164,6 +166,7 @@ impl Default for Material {
             glow_picture: None,
             normal_picture: None,
             occlusion_picture: None,
+            paint_picture: None,
             cut: None,
         }
     }

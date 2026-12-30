@@ -29,6 +29,8 @@ pub(crate) struct Whole<'a> {
     pub around: Option<[Vec3; 2]>,
     /// Optional `asset.extras.rendom.foliage` JSON payload.
     pub foliage_json: Option<Value>,
+    /// Optional texture index from `materials[i].extras.rendom.paint.index` for each glTF material.
+    pub material_paints: Vec<Option<usize>>,
 }
 
 impl Bytes {
@@ -242,6 +244,16 @@ pub(crate) fn parse<'a>(bytes: &'a Bytes) -> Result<Whole<'a>, Error> {
         Value::Null => None,
         val => Some(val.clone()),
     };
+    let material_paints: Vec<Option<usize>> = json["materials"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|mat| {
+            mat["extras"]["rendom"]["paint"]["index"]
+                .as_u64()
+                .map(|i| i as usize)
+        })
+        .collect();
     if !ticks.is_sorted_by(|a, b| a < b) {
         return Err(read("ticks"));
     }
@@ -355,5 +367,5 @@ pub(crate) fn parse<'a>(bytes: &'a Bytes) -> Result<Whole<'a>, Error> {
             return Err(broken(name, format_args!("the numbers of accessor {} reach beyond their data", accessor.index())));
         }
     }
-    Ok(Whole { gltf, buffers, ticks, around, foliage_json })
+    Ok(Whole { gltf, buffers, ticks, around, foliage_json, material_paints })
 }

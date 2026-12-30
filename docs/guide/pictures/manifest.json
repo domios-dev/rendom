@@ -275,6 +275,12 @@
     "height": 247,
     "width": 332
   },
+  "shot-paint": {
+    "bytes": 59188,
+    "example_sha256": "9e5a8e054af69eb0d16b6c54c23e869995abc9511fb5269d00ecc07d465b3f5d",
+    "height": 347,
+    "width": 195
+  },
   "simulate": {
     "bytes": 52651,
     "example_sha256": "888e371038f2b5c551ce7c6712ef2879e39a814b6d956ecc1dd0a579f6d6485f",

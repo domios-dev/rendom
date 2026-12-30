@@ -583,6 +583,7 @@ pub fn bake_ring_textures(
             },
             mat.ao_strength,
         )),
+        paint_picture: None,
         cut: None,
     };
     BakedRingTextures {
@@ -698,6 +699,7 @@ pub fn bake_basalt_column_textures(seed: u32, first_picture_idx: u32) -> BakedRi
         glow_picture: None,
         normal_picture: Some((Paint { picture: first_picture_idx + 1, beyond: hold }, 1.0)),
         occlusion_picture: Some((Paint { picture: first_picture_idx + 3, beyond: hold }, 0.65)),
+        paint_picture: None,
         cut: None,
     };
     BakedRingTextures { material, albedo, normal, rough, ao }

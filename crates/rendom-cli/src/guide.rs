@@ -449,6 +449,13 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/paint.png"),
     },
     Topic {
+        name: "shot-paint",
+        section: "looks",
+        summary: "Paint over a rendered frame and project strokes onto 3D meshes across camera moves",
+        markdown: include_str!("../../../docs/guide/shot-paint.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/shot-paint.png"),
+    },
+    Topic {
         name: "shaders",
         section: "looks",
         summary: "Film Slang shaders (surface, light, air, distance, post) and operators",

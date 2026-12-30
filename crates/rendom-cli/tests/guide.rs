@@ -1778,7 +1778,7 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
     for cmd in cmds_env["data"]["items"].as_array().unwrap() {
         let name = cmd["name"].as_str().unwrap();
         if cmd["example"]["needs_gpu"] == Value::Bool(true)
-            || matches!(name, "job status" | "film check" | "export clip" | "shot paint look" | "compose choose")
+            || matches!(name, "job status" | "film check" | "export clip" | "shot paint look" | "shot paint put" | "compose choose")
         {
             continue;
         }
