@@ -13,5 +13,6 @@ Small scenes that show one ability of the engine. Each is a generator and a few 
 | `operators` | a wall that breaks, glows, flows round a ball and gathers on it: scatter, break, follow, attract, and an operator and a look of its own |
 | `desert` | ready settings: desert evening with procedural dunes, wind, crest sand ribbons, low raking sun, and gouache look |
 | `island` | ready settings: backlit rock island over calm water with dark near crags, one crimson accent, and gouache look |
+| `watercolour` | drawing on the models: a baked column in pencil, then red, blue and ochre watercolour that runs down the flutes and mixes; one shader, one command |
 
 Films and projects do not belong in this repository, nor do their tables, letters or drawings. They live in a folder of their own and call the program `rendom`. Scenes that tests need are in `tests/fixtures`.

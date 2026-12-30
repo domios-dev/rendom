@@ -1,0 +1,6 @@
+meshes/
+out/
+scene.json
+clock.json
+__pycache__/
+*.pyc
