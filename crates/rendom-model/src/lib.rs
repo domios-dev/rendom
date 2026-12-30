@@ -38,7 +38,7 @@ mod view;
 mod view_maps;
 mod views_in;
 
-pub use atlas::{Atlas, FocusBox, UnwrapWeights, unwrap, unwrap_weighted};
+pub use atlas::{Atlas, FocusBox, UnwrapWeights, unwrap, unwrap_in_memory, unwrap_weighted};
 pub use bevel::{Bevel, BevelReport, bevel};
 pub use body::{
     BodyOptions, BodyReport, BodySpec as SkeletonBodySpec, BooleanMode, BuiltBody, CoatPattern,
@@ -63,7 +63,7 @@ pub use from_views::{
     FromViewsReport, clean_heavy, clean_heavy_refined, fit_skeleton_to_views, from_views_hull,
     from_views_skeleton,
 };
-pub use glb::write;
+pub use glb::{append_paint_to_glb, write};
 pub use grow::{
     BudKind, EndSpec, GROW_SCHEMA, GrowNode, GrowReport, GrowSkeleton, GrowSpec, RootSeed,
     RuleSpan, SKELETON_SCHEMA, SkinProfile, SkinSpec, SurfaceField, ThicknessMode, ThicknessSpec,

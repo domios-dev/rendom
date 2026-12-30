@@ -291,6 +291,7 @@ struct FastSurfacePass {
     family: u32,
     pass: &'static str,
     is_plain: bool,
+    is_mesh: bool,
     film_index: Option<u32>,
     primary: Kernel,
     edge: Kernel,
@@ -335,6 +336,7 @@ pub(crate) struct Fast<'a> {
     foliage: Option<FastFoliage>,
     finish_u8: Kernel,
     has_skins: bool,
+    has_overpaint: bool,
     has_patterns: bool,
     has_lod_parts: bool,
     shaders: Vec<(String, Digest)>,
@@ -457,9 +459,11 @@ impl<'a> Fast<'a> {
             folder: film.folder,
             names,
         };
+        let mesh_skins = geometry.mesh_skins();
+        let has_overpaint = mesh_skins.has_overpaint;
         let look = Look::new_fast(look_film, &mut |sources| shaders.kernels_of(sources))?
             .with_copies(geometry.copies())
-            .with_meshes(geometry.mesh_skins());
+            .with_meshes(mesh_skins);
         let foliage = FastFoliage::new(gpu, &mut shaders, film, &world, geometry.loaded_meshes())?;
         let foliage_rows = foliage.as_ref().map_or(&[][..], FastFoliage::owned_rows);
         let built_instances =
@@ -643,7 +647,8 @@ impl<'a> Fast<'a> {
             batch.push(spec.edge.clone());
         }
 
-        let last_sources = rendom_look::styles::Last::fast_required_sources(look_film)?;
+        let last_sources =
+            rendom_look::styles::Last::fast_required_sources_with(look_film, has_overpaint)?;
         let ribbon_sources = volumetric_air.then(|| air::FroxelAir::ribbon_sources(&shaders));
 
         // Precompile ALL remaining shaders in ONE parallel wave (heaviest first: shade, style, then all others).
@@ -673,9 +678,11 @@ impl<'a> Fast<'a> {
         }
         shaders.ahead(&unified);
 
-        let last = match rendom_look::styles::Last::new_fast(look_film, &mut |sources| {
-            shaders.kernels_of(sources)
-        })? {
+        let last = match rendom_look::styles::Last::new_fast_with(
+            look_film,
+            has_overpaint,
+            &mut |sources| shaders.kernels_of(sources),
+        )? {
             Some(last) => Some(last.with_copies(geometry.copies()).with_gpu(gpu)?),
             None => None,
         };
@@ -796,6 +803,7 @@ impl<'a> Fast<'a> {
                 family: spec.family,
                 pass: spec.pass,
                 is_plain: spec.is_plain,
+                is_mesh: spec.is_mesh,
                 film_index: spec.film_index,
                 primary,
                 edge,
@@ -861,6 +869,7 @@ impl<'a> Fast<'a> {
             foliage,
             finish_u8,
             has_skins,
+            has_overpaint,
             has_patterns,
             has_lod_parts,
             shaders: shaders.files(),
@@ -1025,6 +1034,7 @@ impl<'a> Fast<'a> {
         patterns: Option<[BufferId; 2]>,
         pieces: &[(String, BufferId)],
         shown: BufferId,
+        overpaint: Option<BufferId>,
         total_tiles: u32,
         max_edges: u32,
         tile_lists: Option<(BufferId, BufferId, BufferId)>,
@@ -1109,11 +1119,16 @@ impl<'a> Fast<'a> {
                     pass = pass.read(name, *buf);
                 }
             }
-            let pass = if surf.is_plain {
+            let mut pass = if surf.is_plain {
                 pass.write("shown", shown)
             } else {
                 pass.update("shown", shown)
             };
+            if surf.is_mesh && tile_lists.is_some()
+                && let Some(ov) = overpaint
+            {
+                pass = pass.update("overpaint_px", ov);
+            }
             if let Some((_, _, tile_indirect)) = tile_lists {
                 pass.dispatch_indirect(tile_indirect, (slot as u64) * 12);
             } else if let Some((_, _, edge_indirect)) = edge_args {
@@ -1933,6 +1948,13 @@ impl<'a> Fast<'a> {
         {
             mesh_buffers.extend(MESH_BUFFER_NAMES.into_iter().zip(m));
         }
+        let overpaint_px = if self.has_overpaint && has_style {
+            let buf = passes.temp_buffer("overpaint px", 4 * pixels);
+            passes.fill(buf, 0);
+            Some(buf)
+        } else {
+            None
+        };
         let (shown, edge_shown) = if !diagnostic || self.view == View::Normals || self.albedo_view {
             let shown = passes.temp_buffer("shown", FAST_SHOWN_BYTES * pixels);
             let edge_shown = passes.temp_buffer("edge shown", FAST_SHOWN_BYTES * u64::from(max_edges));
@@ -1943,13 +1965,13 @@ impl<'a> Fast<'a> {
             self.record_surfaces(
                 &mut passes, &stage, rest, raster.now, raster.planes, raster.plane_count,
                 hits, skins, &mesh_buffers, lod_buffers, raster.patterns,
-                &piece_values, shown, total_tiles, max_edges,
+                &piece_values, shown, overpaint_px, total_tiles, max_edges,
                 Some((tile_lists, msaa_meta, tile_indirect)), None,
             );
             self.record_surfaces(
                 &mut passes, &stage, rest, raster.now, raster.planes, raster.plane_count,
                 edge_hits, edge_skins, &mesh_buffers, lod_buffers, raster.patterns,
-                &piece_values, edge_shown, total_tiles, max_edges,
+                &piece_values, edge_shown, None, total_tiles, max_edges,
                 None, Some((edge_counter, edge_pixels, edge_indirect)),
             );
             (shown, edge_shown)
@@ -2405,6 +2427,7 @@ impl<'a> Fast<'a> {
                     linear,
                     share_buf,
                     air_buf,
+                    overpaint_px,
                     rest,
                     state,
                     &held,
@@ -2424,6 +2447,7 @@ impl<'a> Fast<'a> {
                     linear,
                     share_buf,
                     air_buf,
+                    overpaint_px,
                     rest,
                     state,
                     &held,

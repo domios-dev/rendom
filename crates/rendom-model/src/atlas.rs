@@ -88,6 +88,28 @@ pub fn unwrap_weighted(
     layout: &Path,
     weights: &UnwrapWeights,
 ) -> Result<(Mesh, Atlas), Error> {
+    unwrap_core(input, size, padding, Some(layout), weights, false)
+}
+
+/// Generates a unique non-overlapping UV atlas in memory without writing a layout image to disk.
+/// Accepts multi-component architectural meshes without enforcing single-body chart caps.
+pub fn unwrap_in_memory(
+    input: &Mesh,
+    size: u32,
+    padding: u32,
+    weights: &UnwrapWeights,
+) -> Result<(Mesh, Atlas), Error> {
+    unwrap_core(input, size, padding, None, weights, true)
+}
+
+fn unwrap_core(
+    input: &Mesh,
+    size: u32,
+    padding: u32,
+    layout: Option<&Path>,
+    weights: &UnwrapWeights,
+    allow_many_charts: bool,
+) -> Result<(Mesh, Atlas), Error> {
     atlas_size(size)?;
     if padding == 0 || padding > size / 16 {
         return Err(refused(
@@ -155,10 +177,14 @@ pub fn unwrap_weighted(
         u32::try_from(places.len()).map_err(|_| atlas_error("too many vertices or indices"))?;
     let count = u32::try_from(input.triangles.as_flattened().len())
         .map_err(|_| atlas_error("too many vertices or indices"))?;
-    let input_topo = check::shape(input);
-    let genus = ((2 - input_topo.euler_characteristic).max(0) / 2) as usize;
-    let max_charts = ((input.triangles.len() / 50).max(64) + genus * 9)
-        .min((input.triangles.len() / 8).max(64));
+    let max_charts = if allow_many_charts {
+        usize::MAX
+    } else {
+        let input_topo = check::shape(input);
+        let genus = ((2 - input_topo.euler_characteristic).max(0) / 2) as usize;
+        ((input.triangles.len() / 50).max(64) + genus * 9)
+            .min((input.triangles.len() / 8).max(64))
+    };
 
     // Try smooth angle-merged settings first; if folded overhangs cause UV overlaps,
     // surgically detach only the overlapping triangles (via temporary xatlas face IDs)
@@ -594,26 +620,28 @@ pub fn unwrap_weighted(
         (None, None)
     };
 
-    let mut pixels = vec![[25, 30, 36, 255]; (size * size) as usize];
-    for triangle in &mesh.triangles {
-        let tri = triangle.map(|i| {
-            let [x, y] = mesh.corners[i as usize].uv;
-            [x * size as f32, y * size as f32, 0.0]
-        });
-        let tag = (chart[triangle[0] as usize] as u32)
-            .wrapping_mul(0x9E37_79B9)
-            .wrapping_add(0x7365_8AC3);
-        let shade = |shift: u32| (75_u32 + ((tag >> shift) & 127)) as u8;
-        raster_triangle(size, tri, |i, bary| {
-            let edge = (0..3).any(|j| bary[j] < 0.025);
-            pixels[i] = if edge {
-                [77, 85, 94, 255]
-            } else {
-                [shade(0), shade(8), shade(16), 255]
-            };
-        });
+    if let Some(layout_path) = layout {
+        let mut pixels = vec![[25, 30, 36, 255]; (size * size) as usize];
+        for triangle in &mesh.triangles {
+            let tri = triangle.map(|i| {
+                let [x, y] = mesh.corners[i as usize].uv;
+                [x * size as f32, y * size as f32, 0.0]
+            });
+            let tag = (chart[triangle[0] as usize] as u32)
+                .wrapping_mul(0x9E37_79B9)
+                .wrapping_add(0x7365_8AC3);
+            let shade = |shift: u32| (75_u32 + ((tag >> shift) & 127)) as u8;
+            raster_triangle(size, tri, |i, bary| {
+                let edge = (0..3).any(|j| bary[j] < 0.025);
+                pixels[i] = if edge {
+                    [77, 85, 94, 255]
+                } else {
+                    [shade(0), shade(8), shade(16), 255]
+                };
+            });
+        }
+        save(layout_path, &png([size; 2], pixels.as_flattened())?)?;
     }
-    save(layout, &png([size; 2], pixels.as_flattened())?)?;
     Ok((
         mesh,
         Atlas {

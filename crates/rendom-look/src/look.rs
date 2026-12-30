@@ -447,6 +447,8 @@ pub struct MeshSkins {
     pub buffers: Vec<(&'static str, Buffer)>,
     /// For each object with parts that have a look of their own: the look of every part, `None`: that of the object.
     pub parts: BTreeMap<Name, Vec<Option<Name>>>,
+    /// True when at least one mesh material carries a screen-projected `paint_picture` overpaint layer.
+    pub has_overpaint: bool,
 }
 
 /// Does anything in this scene look as the parts of its mesh say, or may a function of the film ask what they say? Then the geometry has to tell which triangle was met.
@@ -3096,6 +3098,12 @@ impl<'a> Look<'a> {
             if skins {
                 s = s.define("MESHES", 1);
             }
+            if f == Family::Mesh && self.meshes.has_overpaint {
+                s = s.define("HAS_OVERPAINT", 1);
+                if self.film.scene.film.picture.is_some() {
+                    s = s.define("STYLE_OVERPAINT", 1);
+                }
+            }
             let film_index = if let Family::Film(i) = f {
                 let look = &self.film.scene.looks[&self.film_looks[i as usize]];
                 let file = look.surface.as_deref().unwrap_or_default();
@@ -3121,6 +3129,7 @@ impl<'a> Look<'a> {
                 family: f.number(),
                 pass: f.pass(),
                 is_plain: f == Family::Plain,
+                is_mesh: f == Family::Mesh,
                 film_index,
                 primary: s.clone().define("EDGE_PASS", 0),
                 edge: s.define("EDGE_PASS", 1),
@@ -3626,6 +3635,8 @@ pub struct FastSurfaceSpec {
     pub pass: &'static str,
     /// True for `Family::Plain`, which is the first surface pass (writes `shown`).
     pub is_plain: bool,
+    /// True for `Family::Mesh` (`FAMILY == 7`).
+    pub is_mesh: bool,
     /// Index into `FastStage::film` when this family is a `material.film` look.
     pub film_index: Option<u32>,
     /// Tile-masked primary surface shader (`EDGE_PASS=0`).

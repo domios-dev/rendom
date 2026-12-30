@@ -328,6 +328,71 @@ pub(crate) fn smaller(size: [u32; 2], first: Vec<u32>, light: bool) -> Dots {
     }
 }
 
+/// Premultiplied-alpha mipmap pyramid for straight sRGB RGBA8 overpaint textures (`[r, g, b, a]` packed in `u32`).
+/// Alpha-weighting RGB in linear light prevents dark/coloured halos around soft brush borders at every mip level.
+pub(crate) fn smaller_rgba(size: [u32; 2], first: Vec<u32>) -> Dots {
+    static LIGHT: LazyLock<[f32; 256]> =
+        LazyLock::new(|| std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0)));
+    static STEPS: LazyLock<[f32; 255]> =
+        LazyLock::new(|| std::array::from_fn(|i| srgb_to_linear((i as f32 + 0.5) / 255.0)));
+    let coded = |x: f32| STEPS.partition_point(|step| *step <= x) as u32;
+
+    let mut pm: Vec<[f32; 4]> = first
+        .iter()
+        .map(|&c| {
+            let a = ((c >> 24) & 255) as f32 / 255.0;
+            [
+                LIGHT[(c & 255) as usize] * a,
+                LIGHT[((c >> 8) & 255) as usize] * a,
+                LIGHT[((c >> 16) & 255) as usize] * a,
+                a,
+            ]
+        })
+        .collect();
+    let mut texels = first;
+    let ([mut wide, mut high], mut levels) = (size.map(|side| side as usize), 1);
+    while wide > 1 || high > 1 {
+        let (w, h) = ((wide / 2).max(1), (high / 2).max(1));
+        let across = shares(wide, w);
+        let down = shares(high, h);
+        let mut next = vec![[0.0f32; 4]; w * h];
+        for (y, rows) in down.iter().enumerate() {
+            for (from, row) in rows {
+                for (x, columns) in across.iter().enumerate() {
+                    for (at, column) in columns {
+                        let c = pm[from * wide + at];
+                        let weight = row * column;
+                        let to = &mut next[y * w + x];
+                        for i in 0..4 {
+                            to[i] += c[i] * weight;
+                        }
+                    }
+                }
+            }
+        }
+        texels.extend(next.iter().map(|c| {
+            let a = c[3].clamp(0.0, 1.0);
+            let au = (a * 255.0 + 0.5).min(255.0) as u32;
+            if a > 1e-6 {
+                let inv = 1.0 / a;
+                coded(c[0] * inv)
+                    | (coded(c[1] * inv) << 8)
+                    | (coded(c[2] * inv) << 16)
+                    | (au << 24)
+            } else {
+                0u32
+            }
+        }));
+        (pm, wide, high) = (next, w, h);
+        levels += 1;
+    }
+    Dots {
+        size,
+        levels,
+        texels,
+    }
+}
+
 /// For each of `to` dots which of `from` it covers and how much each one counts. An odd side loses nothing.
 fn shares(from: usize, to: usize) -> Vec<Vec<(usize, f32)>> {
     let step = from as f64 / to as f64;

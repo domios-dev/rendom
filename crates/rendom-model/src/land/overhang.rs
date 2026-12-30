@@ -1409,6 +1409,7 @@ pub fn bake_overhang_material(
             1.0,
         )),
         occlusion_picture: None,
+        paint_picture: None,
         cut: None,
     };
     (mat, albedo, normal)

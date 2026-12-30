@@ -337,8 +337,26 @@ fn sample_f32_3_quad(buf: &[f32], quad: &[(usize, f32); 4], sum: f32) -> [f32; 3
 }
 
 #[inline]
-fn sample_rgba_f32_quad(rgba: &[u8], quad: &[(usize, f32); 4], sum: f32) -> [f32; 3] {
+fn sample_rgba_cover_weighted_quad(
+    rgba: &[u8],
+    cover: &[f32],
+    quad: &[(usize, f32); 4],
+    sum: f32,
+) -> [f32; 3] {
     let mut out = [0.0f32; 3];
+    let mut csum = 0.0f32;
+    for &(idx, wgt) in quad {
+        let cw = wgt * cover[idx];
+        if cw > 0.0 {
+            out[0] += (f32::from(rgba[4 * idx]) / 255.0) * cw;
+            out[1] += (f32::from(rgba[4 * idx + 1]) / 255.0) * cw;
+            out[2] += (f32::from(rgba[4 * idx + 2]) / 255.0) * cw;
+            csum += cw;
+        }
+    }
+    if csum > 1e-6 {
+        return out.map(|v| v / csum);
+    }
     for &(idx, wgt) in quad {
         if wgt > 0.0 {
             out[0] += (f32::from(rgba[4 * idx]) / 255.0) * wgt;
@@ -439,6 +457,18 @@ pub fn project_skin_uv(
                 if facing < opts.min_facing {
                     continue;
                 }
+                // Reject triangles whose geometric face is back-facing or sharply grazing even if vertex normals smooth over an edge.
+                let fn_raw = cross(
+                    sub(v.posed.positions[i1], v.posed.positions[i0]),
+                    sub(v.posed.positions[i2], v.posed.positions[i0]),
+                );
+                let fn_len = dot(fn_raw, fn_raw).sqrt();
+                if fn_len > 1e-10 {
+                    let face_facing = dot(scale(fn_raw, 1.0 / fn_len), to_cam);
+                    if face_facing < opts.min_facing * 0.5 {
+                        continue;
+                    }
+                }
                 let [fw, fh] = v.session.frame_size;
                 let aspect = fw as f32 / fh.max(1) as f32;
                 let Some(([sx, sy], z_texel)) = v.session.camera.screen(p, aspect) else {
@@ -485,7 +515,12 @@ pub fn project_skin_uv(
                     continue;
                 }
                 let pig_a = sample_scalar_quad(&v.tile.pigment_alpha, &quad, qsum);
-                let painted_srgb = sample_rgba_f32_quad(&v.tile.colour_rgba, &quad, qsum);
+                let painted_srgb = sample_rgba_cover_weighted_quad(
+                    &v.tile.colour_rgba,
+                    &v.tile.cover,
+                    &quad,
+                    qsum,
+                );
 
                 // De-light lit pictures; pass unlit brush tiles straight through sRGB->linear.
                 let (albedo_lin, glow_lin) = if v.tile.lit > 1e-3 {

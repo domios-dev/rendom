@@ -48,6 +48,17 @@ Surface meshSurface(Hit hit)
     s.glow = own.glow * mesh_paint(own.glows, uv);
     return s;
 }
+
+#if HAS_OVERPAINT
+float4 meshOverpaint(Hit hit)
+{
+    if (hit.row == NO_PIECE || !isMesh(hit.row)) return float4(0.0);
+    MeshUv uv = meshUv(hit);
+    MeshSkin skin = mesh_skins[mesh_of[storedRow(hit.row)] - 1];
+    uint mat_idx = mesh_parts[skin.first_part + meshPartOf(hit.row, mesh_skin_here.x)].material;
+    return mesh_paint_rgba(mesh_overpaints[mat_idx], uv);
+}
+#endif
 #else
 struct MeshUv { float2 at; float2 along; float2 across; };
 MeshUv meshUv(Hit hit) { return { float2(0.0), float2(0.0), float2(0.0) }; }

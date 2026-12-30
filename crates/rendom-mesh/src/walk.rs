@@ -697,6 +697,11 @@ impl Walk<'_> {
                 Some(0.5)
             }
         };
+        let paint_picture = material
+            .index()
+            .and_then(|mi| self.whole.material_paints.get(mi).copied().flatten())
+            .and_then(|ti| self.whole.gltf.document.textures().nth(ti))
+            .map(|tex| self.paint(tex));
         let own = Material {
             name: material.name().map_or_else(|| material.index().map_or("plain".into(), |n| format!("material_{n}")), str::to_owned),
             colour: pbr.base_color_factor(),
@@ -708,6 +713,7 @@ impl Walk<'_> {
             glow_picture: material.emissive_texture().map(|info| self.paint(info.texture())),
             normal_picture: material.normal_texture().map(|info| (self.paint(info.texture()), info.scale())),
             occlusion_picture: material.occlusion_texture().map(|info| (self.paint(info.texture()), info.strength())),
+            paint_picture,
             cut,
         };
         let numbers = own.colour.iter().chain(&own.glow).chain([&own.rough, &own.metal]);

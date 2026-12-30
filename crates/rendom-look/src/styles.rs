@@ -918,7 +918,7 @@ impl<'a> Last<'a> {
         }))
     }
 
-    fn fast_plan(film: Film<'a>) -> Result<Option<FastPlan>, Error> {
+    fn fast_plan(film: Film<'a>, has_overpaint: bool) -> Result<Option<FastPlan>, Error> {
         if let Some(error) = Error::all(check(film.scene)) {
             return Err(error);
         }
@@ -943,10 +943,13 @@ impl<'a> Last<'a> {
             Some(file) => Some(WorldStrokeAsset::load(film.folder, file)?),
             None => None,
         };
-        let last_base = match &world_strokes {
+        let mut last_base = match &world_strokes {
             Some(ws) => ws.define_on(source("last", true).define("FAST_STYLE", 1)),
             None => source("last", true).define("FAST_STYLE", 1),
         };
+        if has_overpaint {
+            last_base = last_base.define("HAS_OVERPAINT", 1);
+        }
         let names = |file: &Path| (film.names)(film.scene, Some(&look), file, film.folder);
         let (last_base, names, style_text) = match film.scene.film.picture_file() {
             Some(file) => {
@@ -1043,12 +1046,29 @@ impl<'a> Last<'a> {
 
     /// Shader sources needed by [`Last::new_fast`], so callers can pre-compile them in one parallel wave.
     pub fn fast_required_sources(film: Film<'a>) -> Result<Vec<ShaderSource>, Error> {
-        Ok(Self::fast_plan(film)?.map_or_else(Vec::new, |plan| plan.batch))
+        Self::fast_required_sources_with(film, false)
+    }
+
+    /// Shader sources needed by [`Last::new_fast_with`], optionally enabling per-mesh overpaint compositing.
+    pub fn fast_required_sources_with(
+        film: Film<'a>,
+        has_overpaint: bool,
+    ) -> Result<Vec<ShaderSource>, Error> {
+        Ok(Self::fast_plan(film, has_overpaint)?.map_or_else(Vec::new, |plan| plan.batch))
     }
 
     /// Compiles the fast half/quarter-res prepasses + direct-read full-res style kernels for `Way::Fast`.
     pub fn new_fast(film: Film<'a>, compile: Compile) -> Result<Option<Self>, Error> {
-        let Some(plan) = Self::fast_plan(film)? else {
+        Self::new_fast_with(film, false, compile)
+    }
+
+    /// Compiles fast style kernels, optionally enabling per-mesh overpaint compositing.
+    pub fn new_fast_with(
+        film: Film<'a>,
+        has_overpaint: bool,
+        compile: Compile,
+    ) -> Result<Option<Self>, Error> {
+        let Some(plan) = Self::fast_plan(film, has_overpaint)? else {
             return Ok(None);
         };
         let mut made = compile(&plan.batch)?.into_iter();
@@ -1307,6 +1327,7 @@ impl<'a> Last<'a> {
         linear: BufferId,
         share: BufferId,
         air: BufferId,
+        overpaint: Option<BufferId>,
         rest: BufferId,
         state: &FrameState,
         held: &FrameState,
@@ -1370,6 +1391,9 @@ impl<'a> Last<'a> {
                 .read("copy_rest", copies)
                 .read("film_values", values)
                 .write("result_ink_raw", ink_raw);
+            if let Some(ov) = overpaint {
+                pass = pass.read("overpaint_px", ov);
+            }
             if let Some(ws) = prepared_ws {
                 pass = ws.bind(pass);
             }
@@ -1403,6 +1427,9 @@ impl<'a> Last<'a> {
             .read("copy_rest", copies)
             .read("film_values", values)
             .write("result_rgba8", rgba8);
+        if let Some(ov) = overpaint {
+            pass = pass.read("overpaint_px", ov);
+        }
         if let Some(ws) = prepared_ws {
             pass = ws.bind(pass);
         }
@@ -1424,6 +1451,7 @@ impl<'a> Last<'a> {
         linear: BufferId,
         share: BufferId,
         air: BufferId,
+        overpaint: Option<BufferId>,
         rest: BufferId,
         state: &FrameState,
         held: &FrameState,
@@ -1489,6 +1517,9 @@ impl<'a> Last<'a> {
                 .read("copy_rest", copies)
                 .read("film_values", values)
                 .write("result_ink_raw", ink_raw);
+            if let Some(ov) = overpaint {
+                pass = pass.read("overpaint_px", ov);
+            }
             if let Some(ws) = prepared_ws {
                 pass = ws.bind(pass);
             }
@@ -1528,6 +1559,9 @@ impl<'a> Last<'a> {
             .read("film_values", values)
             .write("result", picture)
             .write("result_linear", styled_linear);
+        if let Some(ov) = overpaint {
+            pass = pass.read("overpaint_px", ov);
+        }
         if let Some(ws) = prepared_ws {
             pass = ws.bind(pass);
         }
