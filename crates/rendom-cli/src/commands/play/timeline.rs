@@ -155,6 +155,7 @@ pub(super) struct Timeline {
     path_overlay: Surface,
     object_path: Surface,
     key_track: Surface,
+    monitor: Surface,
     badge: Surface,
     preview: Surface,
     marker: [Surface; 5],
@@ -183,6 +184,7 @@ impl Default for Timeline {
             path_overlay: Surface::default(),
             object_path: Surface::default(),
             key_track: Surface::default(),
+            monitor: Surface::default(),
             badge: Surface::default(),
             preview: Surface::default(),
             marker: std::array::from_fn(|_| Surface::default()),
@@ -197,6 +199,7 @@ impl Default for Timeline {
 }
 
 pub(super) struct View<'a> {
+    pub monitor: Option<(f32, bool, f64)>,
     pub span: &'a ShotSpan,
     pub frame: u32,
     pub cursor_frame: u32,
@@ -3183,10 +3186,52 @@ impl Timeline {
                 (x + px(VIEW_WIDTH + CAMERA_SEGMENTS_WIDTH + 2.0 * TOP_CONTROL_GAP)).max(0) as u32,
                 y as u32,
             );
-            panels.push(
-                self.path_button
-                    .finish(15, path_at, pcanvas, px(PANEL_RADIUS), view.opacity)?,
+            panels.push(self.path_button.finish(
+                15,
+                path_at,
+                pcanvas,
+                px(PANEL_RADIUS),
+                view.opacity,
+            )?);
+        }
+        if let Some((volume, muted, speed)) = view.monitor
+            && view.opacity != 0
+        {
+            let mut canvas = Canvas::new(px(248.) as u32, px(32.) as u32, OVERLAY_PANEL)?
+                .with_background_alpha(OVERLAY_ALPHA);
+            font.draw(
+                &mut canvas,
+                px(8.),
+                px(7.),
+                if muted { "Muted" } else { "Volume" },
+                TIME_LABEL * scale,
+                MAIN_TEXT,
             );
+            canvas.fill_rect(px(68.), px(14.), px(120.), px(4.), TIME_RANGE_EDGES);
+            let width = px(120. * volume);
+            canvas.fill_rect(
+                px(68.),
+                px(14.),
+                width,
+                px(4.),
+                if muted { TIME_RANGE_EDGES } else { MAIN_TEXT },
+            );
+            canvas.fill_rect(px(66.) + width, px(9.), px(4.), px(14.), MAIN_TEXT);
+            font.draw(
+                &mut canvas,
+                px(196.),
+                px(7.),
+                &format!("{speed}×"),
+                TIME_LABEL * scale,
+                MAIN_TEXT,
+            );
+            panels.push(self.monitor.finish(
+                19,
+                (px(12.) as u32, px(62.) as u32),
+                canvas,
+                px(BUTTON_RADIUS),
+                view.opacity,
+            )?);
         }
         if let Some(speed) = view.free_badge {
             let badge = format!("Fly  {speed}");

@@ -305,6 +305,7 @@ fn parts<'a>(
 ) -> Result<Parts<'a>, Error> {
     let (film, looks) = (&scene.film, &scene.looks);
     let Film {
+        sound: _, // Playback does not change the rendered picture.
         distance,
         light,
         air,

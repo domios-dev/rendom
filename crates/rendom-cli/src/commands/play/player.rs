@@ -661,7 +661,12 @@ impl Displayed {
             .cut_at(frame)
             .map_or(scene.span.name.as_str(), |cut| cut.name.as_str());
         let title = format!(
-            "RENDOM play — {cut} | {frame}f | {}",
+            "RENDOM play{} — {cut} | {frame}f | {}",
+            if clock.monitor.is_some() {
+                " · Sound"
+            } else {
+                ""
+            },
             if clock.is_paused() {
                 "paused"
             } else {
@@ -983,6 +988,7 @@ impl Displayed {
             self.size,
             scale,
             View {
+                monitor: clock.monitor.map(|(v, m)| (v, m, clock.speed)),
                 span: &scene.span,
                 frame: if clock.is_paused() {
                     clock.current_frame()
@@ -1116,6 +1122,114 @@ fn save_error(error: &Error, path: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     format!("{place} · {message}")
+}
+
+struct Sound {
+    player: rendom_sound::Player,
+    sent: Option<(Instant, f32, bool)>,
+    trace: bool,
+    synced: bool,
+    volume: f32,
+    paused: bool,
+    last_frame: u32,
+}
+
+impl Sound {
+    fn open(asked: &Asked, scene: &rendom_scene::Scene) -> Option<Self> {
+        let path = asked.sound.clone().or_else(|| {
+            scene
+                .film
+                .sound
+                .as_ref()
+                .map(|name| asked.scene.with_file_name(name))
+        })?;
+        let volume = placement_path()
+            .and_then(|path| std::fs::read_to_string(path.with_file_name("play-volume.json")).ok())
+            .and_then(|v| serde_json::from_str::<f32>(&v).ok())
+            .unwrap_or(1.)
+            .clamp(0., 1.);
+        Some(Self {
+            volume,
+            paused: false,
+            last_frame: 0,
+            player: rendom_sound::Player::open(path),
+            sent: None,
+            trace: std::env::var_os("RENDOM_SOUND_TRACE").is_some(),
+            synced: false,
+        })
+    }
+
+    fn sync(&mut self, clock: &mut PlayClock) {
+        let Some((volume, muted)) = clock.monitor else {
+            return;
+        };
+        let id = clock.transport_epoch;
+        if self.sent != Some((id, volume, muted)) {
+            let (first, last) = clock.range();
+            let paused = clock.is_paused();
+            let scrub = paused
+                && self.sent.is_some_and(|(previous, _, _)| previous != id)
+                && (self.paused || clock.current_frame() != self.last_frame);
+            let frame = if paused {
+                clock.current_frame()
+            } else {
+                clock.frame_for_slot(clock.anchor_slot)
+            };
+            self.player.set(
+                id,
+                rendom_sound::Transport {
+                    first,
+                    last,
+                    frame,
+                    fps: clock.fps,
+                    speed: clock.speed,
+                    looping: clock.looping,
+                    paused,
+                    scrub,
+                },
+                if muted { 0. } else { volume },
+            );
+            if self.sent.is_none_or(|(previous, _, _)| previous != id) {
+                self.synced = false;
+            }
+            self.paused = paused;
+            self.sent = Some((id, volume, muted));
+        }
+        self.last_frame = clock.current_frame();
+        if let Some(anchor) = self.player.anchor(id) {
+            clock.anchor_wall = anchor;
+            self.synced = true;
+        }
+    }
+
+    fn shown(&self, clock: &PlayClock, frame: u32, at: Instant) {
+        if self.trace && self.synced && !clock.paused {
+            let position = clock.anchor_slot as f64
+                + at.saturating_duration_since(clock.anchor_wall)
+                    .as_secs_f64()
+                    * clock.fps
+                    * clock.speed;
+            let len = clock.playback_len() as f64;
+            let offset = (position + clock.range().0 as f64 - frame as f64 + len / 2.)
+                .rem_euclid(len)
+                - len / 2.;
+            eprintln!(
+                "sound-sync {frame} {position:.4} {:.3}",
+                1000. * offset / clock.fps
+            );
+        }
+    }
+    fn finish(self, clock: &PlayClock) {
+        self.player.finish();
+        if let Some((volume, _)) = clock.monitor
+            && let Some(path) = placement_path()
+        {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(path.with_file_name("play-volume.json"), volume.to_string());
+        }
+    }
 }
 
 fn placement_path() -> Option<PathBuf> {
@@ -1431,6 +1545,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     if let Some(at) = &asked.at {
         resolve_moment(at, &live.time.time)?;
     }
+    let mut sound = Sound::open(&asked, &live.loaded.scene);
     let mut port_note = None;
     let mut control = match Server::bind(asked.port) {
         Ok(server) => Some(server),
@@ -1570,6 +1685,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     );
     clock.seek(displayed.picture.job.frame, now);
     clock.set_paused(asked.paused, now);
+    clock.monitor = sound.as_ref().map(|s| (s.volume, false));
     let mut input = Input::new(now);
     let mut windowed_size = (w, h);
     let mut timeline = Timeline::default();
@@ -1650,6 +1766,11 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     stats.gpu_ms = displayed.picture.gpu_ms;
     loop {
         let loop_began = Instant::now();
+        if stats.presented != 0
+            && let Some(sound) = &mut sound
+        {
+            sound.sync(&mut clock);
+        }
         let mut live_error: Option<Error> = None;
         window::poll_events(&mut window, &mut |resized| {
             if live_error.is_some() {
@@ -1670,6 +1791,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             }
                         } else {
                             clock.mark_first_shown(shown.at);
+                        }
+                        if let Some(sound) = &sound {
+                            sound.shown(&clock, shown.picture.job.frame, shown.at);
                         }
                         displayed.picture = shown.picture;
                         displayed.quality_name = shown.quality;
@@ -1838,6 +1962,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         shown.elapsed_ms
                     ),
                 );
+            }
+            if let Some(sound) = &sound {
+                sound.shown(&clock, shown.picture.job.frame, shown.at);
             }
             displayed.picture = shown.picture;
             displayed.quality_name = shown.quality;
@@ -3500,6 +3627,12 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             stats.reloads += u64::from(!opening.changed.is_empty());
                             status = None;
                             let old_scene = std::mem::replace(&mut scene, opened.scene);
+                            if asked.sound.is_none()
+                                && old_scene.source.film.sound != scene.source.film.sound
+                            {
+                                sound = Sound::open(&asked, &scene.source);
+                                clock.monitor = sound.as_ref().map(|s| (s.volume, false));
+                            }
                             let edited = opening.edits.steps != confirmed_edits.steps;
                             if !opening.pose_preview
                                 && opening.edits.steps == together.view.edits.steps
@@ -3940,7 +4073,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     None,
                 ))
             } else if !clock.is_paused() && status.is_none() {
-                let action = if asked.uncapped {
+                let action = if asked.uncapped && sound.is_none() {
                     let slot = clock.last_shown_slot.map_or(0, |slot| slot + 1);
                     if asked
                         .seconds
@@ -4114,6 +4247,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         std::thread::sleep(WAIT_STEP);
     }
 
+    if let Some(sound) = sound {
+        sound.finish(&clock);
+    }
     if let Some(path) = window_config {
         save_size(&path, windowed_size);
     }

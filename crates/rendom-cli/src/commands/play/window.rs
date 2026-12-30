@@ -22,6 +22,7 @@ pub(super) struct Input {
     mouse: Option<(f32, f32)>,
     last_move: Instant,
     mouse_down: bool,
+    volume_drag: bool,
     dragging: bool,
     ruler: Option<Range>,
     navigation: Option<Navigation>,
@@ -160,6 +161,7 @@ impl Input {
             mouse: None,
             last_move: now,
             mouse_down: false,
+            volume_drag: false,
             dragging: false,
             ruler: None,
             navigation: None,
@@ -772,6 +774,41 @@ impl Input {
         let visible = self.opacity(clock.is_paused(), pinned || free, now) != 0;
         let size = client_size(window);
         let scale = scale(window);
+        if let Some((volume, muted)) = &mut clock.monitor {
+            if once(Key::M) && !ctrl && !alt {
+                *muted = !*muted;
+                change.redraw = true;
+                self.last_move = now;
+            }
+            if let Some((x, y)) = mouse {
+                let pos = x / scale - 80.;
+                if visible
+                    && down
+                    && !self.mouse_down
+                    && (0.0..=120.).contains(&pos)
+                    && (62.0..=94.).contains(&(y / scale))
+                {
+                    self.volume_drag = true;
+                }
+                if self.volume_drag {
+                    *volume = (pos / 120.).clamp(0., 1.);
+                    *muted = false;
+                    self.volume_drag = down;
+                    self.mouse = mouse;
+                    self.last_move = now;
+                    change.redraw = true;
+                    change.owner = true;
+                    return change;
+                }
+            }
+        }
+        if !ctrl && !alt && (once(Key::Comma) || once(Key::Period)) {
+            let factor = if once(Key::Comma) { 0.5 } else { 2. };
+            clock.speed = (clock.speed * factor).clamp(0.25, 4.);
+            clock.seek(displayed_frame, now);
+            change.seek = true;
+            change.redraw = true;
+        }
         let layout = self.resolve_layout(size, scale, row_metrics, fluid);
         let reserve = if self.fullscreen() {
             0

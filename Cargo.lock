@@ -1220,6 +1220,7 @@ dependencies = [
  "rendom-shading",
  "rendom-sheet",
  "rendom-sim",
+ "rendom-sound",
  "rendom-store",
  "serde",
  "serde_json",
@@ -1597,6 +1598,14 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "rendom-sound"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

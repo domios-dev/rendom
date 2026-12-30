@@ -42,7 +42,7 @@ pub const COMMANDS: &[Command] = &[Command {
     path: &["play"],
     topic: "play",
     summary: "Play and scrub a scene in film time.",
-    usage: "rendom play [--shot NAME] [--at MOMENT] [--paused] [--port PORT] [--tell JSON] [--scene FILE] [--time FILE] [--quality NAME] [--samples N] [--seconds S] [--once] [--uncapped] [--json]\nrendom play state|show|picture [--port PORT]",
+    usage: "rendom play [--shot NAME] [--at MOMENT] [--paused] [--sound FILE] [--port PORT] [--tell JSON] [--scene FILE] [--time FILE] [--quality NAME] [--samples N] [--seconds S] [--once] [--uncapped] [--json]\nrendom play state|show|picture [--port PORT]",
     args: &[
         Arg {
             name: "--shot",
@@ -59,6 +59,14 @@ pub const COMMANDS: &[Command] = &[Command {
             unit: "film seconds or frame",
             default: "start of the range",
             about: "Start at an absolute film moment, for example 12.5s or 300f.",
+        },
+        Arg {
+            name: "--sound",
+            value: "FILE",
+            required: false,
+            unit: "path",
+            default: "film.sound",
+            about: "Play the sound JSON with this scene.",
         },
         Arg {
             name: "--paused",
@@ -260,6 +268,7 @@ fn play_stop_requested() -> bool {
 struct Asked {
     shot: Option<String>,
     scene: PathBuf,
+    sound: Option<PathBuf>,
     time: Option<PathBuf>,
     quality: String,
     quality_explicit: bool,
@@ -278,6 +287,7 @@ impl Asked {
     fn read(words: &[String]) -> Result<Self, Error> {
         let usage = COMMANDS[0].usage;
         let mut shot: Option<String> = None;
+        let mut sound = None;
         let mut scene: Option<String> = None;
         let mut time: Option<String> = None;
         let mut quality: Option<String> = None;
@@ -313,6 +323,7 @@ impl Asked {
                 "--port" => &mut port,
                 "--tell" => &mut tell,
                 "--shot" => &mut shot,
+                "--sound" => &mut sound,
                 "--scene" => &mut scene,
                 "--time" => &mut time,
                 "--quality" => &mut quality,
@@ -361,6 +372,7 @@ impl Asked {
         };
         if tell.is_some()
             && (shot.is_some()
+                || sound.is_some()
                 || scene.is_some()
                 || time.is_some()
                 || quality.is_some()
@@ -375,6 +387,7 @@ impl Asked {
         }
         Ok(Self {
             shot,
+            sound: sound.map(PathBuf::from),
             scene: PathBuf::from(scene.unwrap_or_else(|| "scene.json".to_owned())),
             time: time.map(PathBuf::from),
             quality_explicit: quality.is_some(),
@@ -556,6 +569,9 @@ pub(crate) struct PlayClock {
     out_point: Option<u32>,
     play_start: Instant,
     anchor_wall: Instant,
+    transport_epoch: Instant,
+    speed: f64,
+    monitor: Option<(f32, bool)>,
     anchor_slot: u64,
     last_shown_slot: Option<u64>,
     current_frame: u32,
@@ -599,6 +615,9 @@ impl PlayClock {
             out_point: None,
             play_start: now,
             anchor_wall: now,
+            transport_epoch: now,
+            speed: 1.,
+            monitor: None,
             anchor_slot: 0,
             last_shown_slot: None,
             current_frame: start_frame,
@@ -638,6 +657,7 @@ impl PlayClock {
     fn reanchor(&mut self, now: Instant) {
         let (first, last) = self.range();
         let frame = self.current_frame;
+        self.transport_epoch = now;
         self.anchor_wall = now;
         self.anchor_slot = u64::from(if (first..=last).contains(&frame) {
             frame - first
@@ -673,7 +693,7 @@ impl PlayClock {
 
     /// Wall-clock time when `slot` begins displaying.
     pub(crate) fn wall_of_slot(&self, slot: u64) -> Instant {
-        let delta = slot.saturating_sub(self.anchor_slot) as f64 / self.fps;
+        let delta = slot.saturating_sub(self.anchor_slot) as f64 / (self.fps * self.speed);
         self.anchor_wall + Duration::from_secs_f64(delta)
     }
 
@@ -682,7 +702,7 @@ impl PlayClock {
         let elapsed = now
             .saturating_duration_since(self.anchor_wall)
             .as_secs_f64();
-        self.anchor_slot + (elapsed * self.fps).floor() as u64
+        self.anchor_slot + (elapsed * self.fps * self.speed).floor() as u64
     }
 
     /// Records the initial warm frame (slot 0) right when it appears on screen, anchoring film time.
