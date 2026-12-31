@@ -45,6 +45,7 @@ mod serve;
 mod sheet;
 mod shot_paint;
 mod size;
+mod skill;
 pub(crate) mod speed;
 mod table;
 mod variant;
@@ -91,6 +92,7 @@ pub const GROUPS: &[&[Command]] = &[
     probe::COMMANDS,
     clock::COMMANDS,
     size::COMMANDS,
+    skill::COMMANDS,
     speed::COMMANDS,
     sheet::COMMANDS,
     shot_paint::COMMANDS,
