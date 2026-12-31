@@ -1,6 +1,7 @@
 # How an agent makes a film with RENDOM
 
 From the story to the final film: the order of work, the decisions, the traps. Commands, keys and errors stand in `rendom help` and `rendom guide` and are not repeated here. Sizes: `docs/SCALE.md`.
+A short built-in agent skill is embedded in the binary: `rendom skill` prints it and `rendom skill install --to <folder>` installs it.
 
 **Use the best sense you have.** If you can take in video and sound, judge the film as a film: `rendom render draft`, `rendom export clip`, watch it with its sound. If not, read the same clip as a series: `rendom sheet --strikes` and `--every`, and the times of the words. The way of work is the same for both; motion, rhythm and music are judged as directly as your model allows.
 

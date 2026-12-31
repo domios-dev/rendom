@@ -8,7 +8,7 @@ An offline renderer for short vertical art films, in Rust on raw Vulkan with ray
 - **A scene is text.** Names, relations and strikes of a clock instead of loose numbers; every change is a command with a dry run and an undo.
 - **Many pieces.** 100,000 flying stones and 2,000,000 lit grains of dust in one frame; walls fall by a simulation that is calculated once.
 - **Many looks.** Drawn, washed or plain, over the same scene.
-- **Made for agents, open to hands.** Every tool is a command with a guide page, a dry run and an error that says what to do next. The play window lets a person scrub, move the camera and move things while an agent works on the same scene.
+- **Made for agents, open to hands.** Every tool is a command with a guide page, a dry run and an error that says what to do next, and the agent skill is built in (`rendom skill`, `rendom skill install --to <folder>`). The play window lets a person scrub, move the camera and move things while an agent works on the same scene.
 - **From an idea to a light model.** Think a form up as a distance function, bake it to a mesh (`rendom bake form`), cut its triangles (`rendom model light`), paint it (`rendom paint`).
 - **Paint over a frame, inside the scene.** `rendom shot paint` captures a frame, takes your painting and lays it back onto the surfaces.
 
