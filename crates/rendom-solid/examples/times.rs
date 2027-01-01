@@ -1,5 +1,6 @@
 //! Run with `cargo run -p rendom-solid --release --example times -- DIR`.
 //! DIR receives a generated glTF and its buffer for the million-triangle check.
+//! Use `--first SCENE` to time one scene load, tree preparation and first question.
 use rendom_core::{Strikes, Tick};
 use rendom_scene::{Scene, state_at};
 use rendom_solid::{Capsule, Solid, What};
@@ -11,9 +12,13 @@ const REPEATS: usize = 20;
 const GRID: u32 = 1_000;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let path = std::env::args_os()
-        .nth(1)
+    let mut args = std::env::args_os().skip(1);
+    let path = args
+        .next()
         .ok_or("give a directory for the generated mesh")?;
+    if path == "--first" {
+        return first(Path::new(&args.next().ok_or("give a scene file")?));
+    }
     let path = Path::new(&path);
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let mut scene = Scene::load_file(fixtures.join("scene.json"))?;
@@ -111,6 +116,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     print(
         "prepare 1M triangles, including glTF load (ms)",
         preparation,
+    );
+    Ok(())
+}
+
+fn first(file: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let folder = file
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let start = Instant::now();
+    let scene = Scene::load_file(file)?;
+    let time_file = folder.join("time.json");
+    let strikes = if time_file.exists() {
+        rendom_core::FilmTime::read("time.json", &std::fs::read_to_string(time_file)?)?.strikes
+    } else {
+        Strikes::default()
+    };
+    let loaded = start.elapsed();
+    let solid = Solid::prepare(&scene, folder)?;
+    let prepared = start.elapsed();
+    let first = scene
+        .shots
+        .first()
+        .ok_or("the scene has no shot")?
+        .from
+        .resolve(&strikes)?;
+    let state = state_at(&scene, &strikes, first)?;
+    let here = solid.at(&state);
+    let evaluated = start.elapsed();
+    let from = scene
+        .object("vase")
+        .map_or(state.camera.target, |object| object.at);
+    let answer = black_box(here.below([from[0], from[1], from[2] + 20.0], 100.0, What::Ground)?);
+    let answered = start.elapsed();
+    println!(
+        "{} objects; left out {:?}; first answer {:?}",
+        scene.objects.len(),
+        solid.left_out(),
+        answer
+    );
+    let ms = |time: std::time::Duration| time.as_secs_f64() * 1_000.0;
+    println!(
+        "first question (ms): load {:.3}, prepare {:.3}, frame and at {:.3}, ray {:.3}, total {:.3}",
+        ms(loaded),
+        ms(prepared - loaded),
+        ms(evaluated - prepared),
+        ms(answered - evaluated),
+        ms(answered)
     );
     Ok(())
 }
