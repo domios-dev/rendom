@@ -19,6 +19,7 @@ use super::jobs_ui::{JobsPopover, JobsUiAction, WorkBar};
 use super::path::{CameraPath, KeyPart, ObjectPath};
 use super::prefetch::Prefetch;
 use super::track::{KeyTrack, KeyTrackData, TRACK_HEIGHT, TrackKey, TrackTarget};
+use super::transport::NextAction;
 use crate::commands::cache::raster::Form;
 
 use super::panels::Panels;
@@ -31,8 +32,8 @@ use super::timeline::{
 
 use super::window::{self, CameraAction, Input, LensEvent, RulerAction, TrackAction};
 use super::{
-    Asked, FAST_NEEDS_MODELS, LiveScene, NextAction, PlayClock, PlayStopGuard,
-    Selection, ShotSpan, WAIT_STEP, initial_window_size, load_live, log, resolve_moment, shown,
+    Asked, FAST_NEEDS_MODELS, LiveScene, PlayClock, PlayStopGuard, Selection, ShotSpan, WAIT_STEP,
+    initial_window_size, load_live, log, resolve_moment, shown,
 };
 use minifb::{ScaleMode, Window, WindowOptions};
 use rendom_core::{Camera, Error, Failure, FilmTime};
@@ -1135,14 +1136,8 @@ struct Sound {
 }
 
 impl Sound {
-    fn open(asked: &Asked, scene: &rendom_scene::Scene) -> Option<Self> {
-        let path = asked.sound.clone().or_else(|| {
-            scene
-                .film
-                .sound
-                .as_ref()
-                .map(|name| asked.scene.with_file_name(name))
-        })?;
+    fn open(asked: &Asked) -> Option<Self> {
+        let path = asked.sound.clone()?;
         let volume = placement_path()
             .and_then(|path| std::fs::read_to_string(path.with_file_name("play-volume.json")).ok())
             .and_then(|v| serde_json::from_str::<f32>(&v).ok())
@@ -1545,7 +1540,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     if let Some(at) = &asked.at {
         resolve_moment(at, &live.time.time)?;
     }
-    let mut sound = Sound::open(&asked, &live.loaded.scene);
+    let mut sound = Sound::open(&asked);
     let mut port_note = None;
     let mut control = match Server::bind(asked.port) {
         Ok(server) => Some(server),
@@ -2134,12 +2129,6 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 camera.interrupt();
             }
             note = None;
-            for reply in replies.drain(..) {
-                control::reply(
-                    reply.socket,
-                    Err(request_error("The window owner took control")),
-                );
-            }
         }
         if change.gizmo.is_some() {
             pick = None;
@@ -3218,6 +3207,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             cid,
                             Reply {
                                 socket,
+                                epoch: None,
                                 frame: clock.is_paused().then(|| clock.current_frame()),
                                 camera: free.as_ref().map(FreeCamera::view),
                                 picture: request.picture,
@@ -3238,6 +3228,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             cid,
                             Reply {
                                 socket,
+                                epoch: None,
                                 frame: clock.is_paused().then(|| clock.current_frame()),
                                 camera: free.as_ref().map(FreeCamera::view),
                                 picture: request.picture,
@@ -3281,6 +3272,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     {
                         replies.push(Reply {
                             socket,
+                            epoch: temporal.then_some(clock.transport_epoch),
                             frame: clock.is_paused().then(|| clock.current_frame()),
                             camera: free.as_ref().map(FreeCamera::view),
                             picture: request.picture,
@@ -3627,12 +3619,6 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             stats.reloads += u64::from(!opening.changed.is_empty());
                             status = None;
                             let old_scene = std::mem::replace(&mut scene, opened.scene);
-                            if asked.sound.is_none()
-                                && old_scene.source.film.sound != scene.source.film.sound
-                            {
-                                sound = Sound::open(&asked, &scene.source);
-                                clock.monitor = sound.as_ref().map(|s| (s.volume, false));
-                            }
                             let edited = opening.edits.steps != confirmed_edits.steps;
                             if !opening.pose_preview
                                 && opening.edits.steps == together.view.edits.steps
@@ -4074,21 +4060,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 ))
             } else if !clock.is_paused() && status.is_none() {
                 let action = if asked.uncapped && sound.is_none() {
-                    let slot = clock.last_shown_slot.map_or(0, |slot| slot + 1);
-                    if asked
-                        .seconds
-                        .is_some_and(|s| clock.elapsed(now).as_secs_f64() >= s)
-                        || (asked.once && slot >= clock.playback_len())
-                    {
-                        NextAction::Done
-                    } else {
-                        NextAction::Draw {
-                            slot,
-                            frame: clock.frame_for_slot(slot),
-                            present_at: now,
-                            skipped_before: 0,
-                        }
-                    }
+                    clock.next_uncapped(now, asked.seconds, asked.once)
                 } else {
                     clock.next_action(now)
                 };
@@ -4192,6 +4164,15 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         {
             let mut retained = Vec::new();
             for reply in replies.drain(..) {
+                if clock.superseded(reply.epoch) {
+                    control::reply(
+                        reply.socket,
+                        Err(request_error(
+                            "The playhead changed before the requested picture appeared",
+                        )),
+                    );
+                    continue;
+                }
                 if reply
                     .frame
                     .is_some_and(|frame| frame != displayed.picture.job.frame)
@@ -4247,6 +4228,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         std::thread::sleep(WAIT_STEP);
     }
 
+    for reply in replies.into_iter().chain(pending_control.into_values()) {
+        control::reply(reply.socket, Err(stopped()));
+    }
     if let Some(sound) = sound {
         sound.finish(&clock);
     }

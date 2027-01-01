@@ -8,6 +8,7 @@ pub(super) struct Note {
 
 pub(super) struct Reply {
     pub socket: std::net::TcpStream,
+    pub epoch: Option<Instant>,
     pub frame: Option<u32>,
     pub camera: Option<Camera>,
     pub picture: Option<(PathBuf, bool)>,

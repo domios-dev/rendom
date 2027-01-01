@@ -969,9 +969,6 @@ impl Forest {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Film {
-    /// Sound JSON relative to the scene.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sound: Option<String>,
     /// File with `film_distance`, the film's distance field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distance: Option<String>,
