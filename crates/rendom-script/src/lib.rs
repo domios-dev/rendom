@@ -1,4 +1,8 @@
-//! Runs scene scripts with a bounded, deterministic Luau environment.
+//! Runs scene scripts with a bounded Luau environment.
+//!
+//! Edit scripts run in two fresh VMs and their operations must agree before the
+//! caller can write them. Agreement catches many mismatches across runs.
+//! Each run also bounds the operations and value data accumulated outside its VM.
 //!
 //! The extra time limit for untrusted scripts is checked at VM checkpoints and
 //! on return. An uninterrupted native call cannot be cut in the middle.
@@ -38,5 +42,5 @@ pub struct Source<'a> {
 
 /// Evaluate an edit script and return its scene operations.
 pub fn edit_script(source: &Source<'_>, scene: &Value) -> Result<Vec<SceneOp>, Error> {
-    prepare_edit(source, scene, &Strikes::default(), false, false).map(|edit| edit.ops)
+    prepare_edit(source, scene, &Strikes::default(), false).map(|edit| edit.ops)
 }

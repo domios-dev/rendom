@@ -1,5 +1,5 @@
 use crate::Source;
-use mlua::{ChunkMode, Compiler, Lua, Table, Value, VmState};
+use mlua::{ChunkMode, Compiler, Function, Lua, MultiValue, Table, Value, VmState};
 use rendom_core::{Error, Failure};
 use std::cell::Cell;
 use std::rc::Rc;
@@ -76,6 +76,40 @@ impl Work {
             ),
         )))
     }
+
+    pub(crate) fn charge(self, lua: &Lua, amount: usize) -> mlua::Result<()> {
+        self.check(amount)?;
+        charge(lua, amount)
+    }
+}
+
+struct Budget {
+    steps: Rc<Cell<u64>>,
+    limits: Limits,
+    started: Instant,
+}
+
+pub(crate) fn charge(lua: &Lua, amount: usize) -> mlua::Result<()> {
+    let budget = lua.app_data_ref::<Budget>().expect("script budget");
+    let counted = budget.steps.get().saturating_add(amount as u64);
+    budget.steps.set(counted);
+    if counted > budget.limits.steps {
+        return Err(mlua::Error::external(refused(
+            "script.too_long",
+            "the script reached its step limit",
+        )));
+    }
+    if budget
+        .limits
+        .wall
+        .is_some_and(|wall| budget.started.elapsed() >= wall)
+    {
+        return Err(mlua::Error::external(refused(
+            "script.too_long",
+            "the script reached its time limit",
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn refused(code: &str, message: impl Into<String>) -> Error {
@@ -132,6 +166,11 @@ pub(crate) fn run(
     let execute = || -> mlua::Result<()> {
         let lua = Lua::new();
         lua.set_memory_limit(limits.memory)?;
+        lua.set_app_data(Budget {
+            steps: steps.clone(),
+            limits,
+            started,
+        });
         limit_libraries(&lua)?;
         lua.sandbox(true)?;
         let env = lua.create_table()?;
@@ -141,35 +180,34 @@ pub(crate) fn run(
         env.raw_set("math", math(&lua)?)?;
         install(&lua, &env)?;
         strict(&lua, &env, "global name")?;
+        let scope = lua.create_table()?;
+        let meta = lua.create_table()?;
+        meta.raw_set("__index", env)?;
+        meta.raw_set(
+            "__newindex",
+            lua.create_function(|_, _: MultiValue| {
+                Err::<(), _>(mlua::Error::external(refused(
+                    "script.run",
+                    "write local before assigning a new name or declaring a function",
+                )))
+            })?,
+        )?;
+        scope.set_metatable(Some(meta))?;
 
         lua.set_interrupt({
-            let steps = steps.clone();
             let line = line.clone();
             move |lua| {
-                let counted = steps.get() + 1;
-                steps.set(counted);
                 if let Some(here) = current_line(lua) {
                     line.set(here);
                 }
-                if counted > limits.steps {
-                    return Err(mlua::Error::external(refused(
-                        "script.too_long",
-                        "the script reached its step limit",
-                    )));
-                }
-                if limits.wall.is_some_and(|wall| started.elapsed() >= wall) {
-                    return Err(mlua::Error::external(refused(
-                        "script.too_long",
-                        "the script reached its time limit",
-                    )));
-                }
+                charge(lua, 1)?;
                 Ok(VmState::Continue)
             }
         });
         lua.load(source.text)
             .set_name(format!("@{CHUNK}"))
             .set_mode(ChunkMode::Text)
-            .set_environment(env)
+            .set_environment(scope)
             .set_compiler(Compiler::new().set_optimization_level(0))
             .exec()?;
         if limits.wall.is_some_and(|wall| started.elapsed() >= wall) {
@@ -188,27 +226,98 @@ fn limit_libraries(lua: &Lua) -> mlua::Result<()> {
     // The string metatable also exposes this table through method calls.
     // Limit the original tables before freezing them.
     let globals = lua.globals();
+    let pairs: Function = globals.get("pairs")?;
+    globals.raw_set(
+        "pairs",
+        lua.create_function(move |lua, table: Table| {
+            for (index, key) in table.pairs::<Value, Value>().enumerate() {
+                Work::Rows.check(index + 1)?;
+                charge(lua, 1)?;
+                match key?.0 {
+                    Value::Integer(_) | Value::Number(_) | Value::String(_) => {}
+                    _ => {
+                        return Err(mlua::Error::external(refused(
+                            "script.run",
+                            "walk tables with names or numbers as keys; use thing.name as a key",
+                        )));
+                    }
+                }
+            }
+            pairs.call::<MultiValue>(table)
+        })?,
+    )?;
     let string: Table = globals.get("string")?;
     keep(
         &string,
         &["format", "len", "lower", "reverse", "sub", "upper"],
     )?;
+    let format: Function = string.raw_get("format")?;
+    string.raw_set(
+        "format",
+        lua.create_function(move |lua, args: MultiValue| {
+            for arg in &args {
+                let size = match arg {
+                    Value::Nil | Value::Boolean(_) | Value::Integer(_) | Value::Number(_) => 1,
+                    Value::String(text) => 1 + text.as_bytes().len() / 64,
+                    _ => {
+                        return Err(mlua::Error::external(refused(
+                            "script.run",
+                            "write a string, number or boolean; use thing.name for a thing",
+                        )));
+                    }
+                };
+                charge(lua, size)?;
+            }
+            format.call::<Value>(args)
+        })?,
+    )?;
+    for name in ["lower", "reverse", "sub", "upper"] {
+        let original: Function = string.raw_get(name)?;
+        string.raw_set(
+            name,
+            lua.create_function(move |lua, args: MultiValue| {
+                if let Some(Value::String(text)) = args.front() {
+                    charge(lua, 1 + text.as_bytes().len() / 64)?;
+                }
+                original.call::<Value>(args)
+            })?,
+        )?;
+    }
     string.raw_set(
         "rep",
         lua.create_function(|lua, (unit, copies): (mlua::String, usize)| {
             let unit = unit.as_bytes();
-            if unit.len().saturating_mul(copies) > NATIVE_STRING_BYTES {
+            let size = unit.len().saturating_mul(copies);
+            if size > NATIVE_STRING_BYTES {
                 return Err(mlua::Error::external(refused(
                     "script.too_much",
                     "string.rep can make at most 1 MiB in one call",
                 )));
             }
+            charge(lua, 1 + size / 64)?;
             lua.create_string(unit.as_ref().repeat(copies))
         })?,
     )?;
     strict(lua, &string, "string field")?;
     let table: Table = globals.get("table")?;
     keep(&table, &["insert", "remove"])?;
+    for name in ["insert", "remove"] {
+        let original: Function = table.raw_get(name)?;
+        table.raw_set(
+            name,
+            lua.create_function(move |lua, args: MultiValue| {
+                let may_shift = if name == "insert" {
+                    args.len() > 2
+                } else {
+                    args.len() > 1
+                };
+                if may_shift && let Some(Value::Table(items)) = args.front() {
+                    Work::Rows.charge(lua, items.raw_len())?;
+                }
+                original.call::<MultiValue>(args)
+            })?,
+        )?;
+    }
     strict(lua, &table, "table field")
 }
 
@@ -434,7 +543,7 @@ mod tests {
 
     #[test]
     fn vm_memory_limit_refuses_large_luau_allocation() {
-        let limits = generous();
+        let limits = Limits::for_run(false);
         assert_eq!(limits.memory, 256 * 1024 * 1024);
         refused_then_recovers(
             "local kept = {}\nfor i=1,320 do kept[i] = string.rep(string.format('%03d', i), 349524) end",
@@ -466,6 +575,13 @@ mod tests {
             |_, _| Ok(()),
         )
         .unwrap();
+        refused_then_recovers(
+            "string.rep('x', 6400)",
+            "script.too_long",
+            1,
+            Limits::new(50, false),
+            |_, _| Ok(()),
+        );
     }
 
     #[test]
@@ -511,6 +627,10 @@ mod tests {
             ("local a = 1\nmath.random()", "script.unknown_name"),
         ] {
             refused_then_recovers(text, code, 2, generous(), |_, _| Ok(()));
+        }
+        for text in ["global = 5", "function existing() end"] {
+            let error = refused_then_recovers(text, "script.run", 1, generous(), |_, _| Ok(()));
+            assert!(error.message.contains("write local"), "{error:?}");
         }
         refused_then_recovers("\u{1b}Lua", "script.compile", 1, generous(), |_, _| Ok(()));
         let newer = Source {

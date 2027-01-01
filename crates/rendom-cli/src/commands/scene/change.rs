@@ -596,6 +596,7 @@ fn may_go(scene: &Value, name: &str) -> Result<(), Error> {
 fn targets(op: &SceneOp) -> Vec<&str> {
     match op {
         SceneOp::Set { path: name, .. }
+        | SceneOp::Unset { path: name }
         | SceneOp::Rm { name }
         | SceneOp::Copy { source: name, .. }
         | SceneOp::Move { name, .. }

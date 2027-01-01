@@ -197,13 +197,8 @@ fn run(words: &Words, checking: bool) -> Result<(Value, Vec<String>), Error> {
     );
     for attempt in 1..=TRIES {
         let (rev, scene) = store.load().map_err(|error| of_store(error).at(file, 1))?;
-        let edit = rendom_script::prepare_edit(
-            &source,
-            &scene,
-            &strikes,
-            checking,
-            words.has("--untrusted"),
-        )?;
+        let edit =
+            rendom_script::prepare_edit(&source, &scene, &strikes, words.has("--untrusted"))?;
         let options = MutateOptions {
             expect_rev: Some(rev),
             dry_run,

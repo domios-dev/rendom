@@ -1,10 +1,12 @@
 use crate::Source;
 use crate::space::{self, Point, Space};
-use crate::vm::{Limits, Work, current_line, finite, refused, run, strict};
+use crate::vm::{Limits, Work, charge, current_line, finite, refused, run, strict};
 use mlua::{AnyUserData, Lua, MetaMethod, Table, UserData, UserDataMethods, Value};
 use rendom_core::{Digest, Error, Strikes, random};
-use rendom_layout::{LayoutScene, nearest_names, object_world_box, solve, world_box_aabb};
-use rendom_store::{SceneOp, add_item, get_path, set_path, validate_entity_name};
+use rendom_layout::{
+    LayoutScene, nearest_names, object_world_box, solve_with_placement_tops, world_box_aabb,
+};
+use rendom_store::{SceneOp, add_item, get_path, set_path, unset_path, validate_entity_name};
 use serde_json::{Value as Json, json};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -15,6 +17,7 @@ const OBJECT_OPTIONS: &[&str] = &[
     "at",
     "size",
     "yaw",
+    "roll",
     "space",
     "on",
     "class",
@@ -28,6 +31,9 @@ const OBJECT_FIELDS: &[&str] = &[
     "at",
     "size",
     "yaw",
+    "pitch",
+    "roll",
+    "sink",
     "on",
     "lift",
     "hangs",
@@ -38,7 +44,24 @@ const OBJECT_FIELDS: &[&str] = &[
     "seen",
     "build",
     "keys",
+    "hidden",
+    "left_of",
+    "right_of",
+    "front_of",
+    "behind",
+    "gap",
+    "align",
+    "inside",
+    "screen",
+    "aside",
+    "land",
+    "into",
 ];
+// Retained across an entire VM run, including edits that overwrite a previous edit.
+const EDIT_BYTES: usize = 64 * 1024 * 1024;
+const EDIT_OVERHEAD: usize = 128;
+const VALUE_OVERHEAD: usize = 64;
+const NAMED_LISTS: [&str; 3] = ["objects", "groups", "shots"];
 
 /// The edits and their source lines, for callers that report store errors.
 pub struct Edit {
@@ -61,7 +84,7 @@ impl Edit {
             .find_map(|(op, &line)| {
                 let name = match op {
                     SceneOp::Add { item, .. } => item["name"].as_str()?,
-                    SceneOp::Set { path, .. } => {
+                    SceneOp::Set { path, .. } | SceneOp::Unset { path } => {
                         let path = path.strip_prefix("looks.").unwrap_or(path);
                         path.split('.').next()?
                     }
@@ -78,58 +101,108 @@ impl Edit {
         error.at(file, line as u32)
     }
 
-    fn bytes(&self) -> Result<Vec<u8>, Error> {
-        let changes: Vec<_> = self
-            .ops
-            .iter()
-            .map(|op| match op {
-                SceneOp::Add { collection, item } => ("add", collection, item),
-                SceneOp::Set { path, value } => ("set", path, value),
-                _ => unreachable!("edit scripts produce adds and sets"),
-            })
-            .collect();
-        serde_json::to_vec(&changes).map_err(|error| refused("script.run", error.to_string()))
+    fn compare(&self, other: &Self, file: &str) -> Result<(), Error> {
+        fn parts(op: &SceneOp) -> (&str, &str, Option<&Json>) {
+            match op {
+                SceneOp::Add { collection, item } => ("add", collection, Some(item)),
+                SceneOp::Set { path, value } => ("set", path, Some(value)),
+                SceneOp::Unset { path } => ("unset", path, None),
+                _ => unreachable!("script operation"),
+            }
+        }
+        for i in 0..self.ops.len().max(other.ops.len()) {
+            let same = self.ops.get(i).zip(other.ops.get(i)).is_some_and(|(a, b)| {
+                let (kind, path, value) = parts(a);
+                let (other_kind, other_path, other_value) = parts(b);
+                kind == other_kind
+                    && path == other_path
+                    && match (value, other_value) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => same_json(a, b),
+                        _ => false,
+                    }
+            });
+            if !same {
+                let line = self
+                    .lines
+                    .get(i)
+                    .or_else(|| other.lines.get(i))
+                    .copied()
+                    .unwrap_or(1);
+                return Err(refused(
+                    "script.not_same_twice",
+                    "two runs produced different edits here. If you walked a table keyed by things, use their names as keys.",
+                ).at(file, line as u32));
+            }
+        }
+        Ok(())
     }
 }
 
-/// Run against the same scene twice when checking, comparing the recorded operations.
+// JSON preserves the sign of a floating-point zero.
+fn same_json(a: &Json, b: &Json) -> bool {
+    match (a, b) {
+        (Json::Number(a), Json::Number(b)) => {
+            a == b && a.as_f64().map(f64::to_bits) == b.as_f64().map(f64::to_bits)
+        }
+        (Json::Array(a), Json::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_json(a, b))
+        }
+        (Json::Object(a), Json::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(key, a)| b.get(key).is_some_and(|b| same_json(a, b)))
+        }
+        _ => a == b,
+    }
+}
+
+/// Run twice in fresh VMs against the same scene and compare the recorded operations.
 pub fn prepare_edit(
     source: &Source<'_>,
     scene: &Json,
     strikes: &Strikes,
-    checking: bool,
     untrusted: bool,
 ) -> Result<Edit, Error> {
     let first = execute(source, scene, strikes, untrusted)?;
-    if checking {
-        let second = execute(source, scene, strikes, untrusted)?;
-        let serialize = |edit: &Edit| edit.bytes().map_err(|e| e.at(source.file, 1));
-        if serialize(&first)? != serialize(&second)? {
-            return Err(refused(
-                "script.not_same_twice",
-                "two runs of the script produced different bytes",
-            )
-            .at(source.file, 1));
-        }
-    }
+    let second = execute(source, scene, strikes, untrusted)?;
+    first.compare(&second, source.file)?;
     Ok(first)
 }
 
 struct State {
     scene: Json,
     strikes: Strikes,
-    tops: Option<BTreeMap<String, Point>>,
+    tops: Option<BTreeMap<String, Top>>,
     edit: Edit,
+    edit_bytes: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Top {
+    point: Point,
+    support_z: f64,
 }
 
 type Shared = Rc<RefCell<State>>;
 
 impl State {
-    fn push(&mut self, lua: &Lua, op: SceneOp) -> mlua::Result<()> {
+    fn push(&mut self, lua: &Lua, op: SceneOp, size: usize) -> mlua::Result<()> {
+        let total = self.edit_bytes.saturating_add(size);
+        check_edit_bytes(total)?;
+        charge(lua, 1 + size / 128)?;
+        Work::Rows.charge(lua, self.rows())?;
         let result = match &op {
             SceneOp::Add { collection, item } => {
-                self.tops = None;
-                add_item(&mut self.scene, collection, item.clone()).map(|_| ())
+                add_item(&mut self.scene, collection, item.clone()).map(|added| {
+                    if added && let Some(tops) = &mut self.tops {
+                        if let Some(top) = added_box_top(item, tops) {
+                            tops.insert(item["name"].as_str().unwrap().to_owned(), top);
+                        } else {
+                            self.tops = None;
+                        }
+                    }
+                })
             }
             SceneOp::Set { path, value } => {
                 if !path.starts_with("looks.") {
@@ -137,15 +210,29 @@ impl State {
                 }
                 set_path(&mut self.scene, path, value.clone())
             }
-            _ => unreachable!("edit scripts produce adds and sets"),
+            SceneOp::Unset { path } => {
+                if !path.starts_with("looks.") {
+                    self.tops = None;
+                }
+                unset_path(&mut self.scene, path).map(|_| ())
+            }
+            _ => unreachable!("script operation"),
         };
         result.map_err(|error| script_error("script.run", error.message))?;
         self.edit.ops.push(op);
         self.edit.lines.push(current_line(lua).unwrap_or(1));
+        self.edit_bytes = total;
         Ok(())
     }
 
-    fn entity(&self, name: &str) -> mlua::Result<Json> {
+    fn entity(&self, lua: &Lua, name: &str) -> mlua::Result<Json> {
+        Work::Rows.charge(lua, self.rows())?;
+        if name.len() > Work::Rows.limit() || name.contains('.') {
+            return Err(script_error(
+                "script.unknown_name",
+                "give one scene name without dots",
+            ));
+        }
         if let Ok(Some(value)) = get_path(&self.scene, name) {
             return Ok(value);
         }
@@ -153,50 +240,88 @@ impl State {
         unknown("scene name", name, candidates.iter().map(String::as_str))
     }
 
-    fn top(&mut self, name: &str) -> mlua::Result<Point> {
-        self.entity(name)?;
+    fn top(&mut self, lua: &Lua, name: &str) -> mlua::Result<Point> {
         if self.tops.is_none() {
-            Work::Rows.check(self.scene["objects"].as_array().map_or(0, Vec::len))?;
+            Work::Rows.charge(lua, self.scene["objects"].as_array().map_or(0, Vec::len))?;
             let layout: LayoutScene =
                 serde_json::from_value(self.scene.clone()).map_err(|error| {
                     script_error("script.run", format!("cannot read boxes: {error}"))
                 })?;
-            let solved = solve(&layout, &self.strikes).map_err(mlua::Error::external)?;
-            self.tops = Some(
-                solved
-                    .scene
-                    .objects
-                    .iter()
-                    .map(|object| {
-                        let box_ = object_world_box(object);
-                        let (_, high) = world_box_aabb(&box_);
-                        let [x, y, _] = box_.middle.map(f64::from);
-                        (object.name.to_string(), [x, y, high[2]])
-                    })
-                    .collect(),
-            );
+            let (solved, placement_tops) =
+                solve_with_placement_tops(&layout, &self.strikes).map_err(mlua::Error::external)?;
+            let bounds: BTreeMap<_, _> = solved
+                .scene
+                .objects
+                .iter()
+                .map(|object| {
+                    let box_ = object_world_box(object);
+                    (&object.name, (box_.middle, world_box_aabb(&box_)))
+                })
+                .collect();
+            let mut tops: BTreeMap<_, _> = bounds
+                .iter()
+                .map(|(&name, &(middle, (_, high)))| {
+                    let [x, y, _] = middle.map(f64::from);
+                    (
+                        name.to_string(),
+                        Top {
+                            point: [x, y, high[2]],
+                            support_z: placement_tops[name],
+                        },
+                    )
+                })
+                .collect();
+            for (group, members) in &solved.group_members {
+                let mut low = [f64::INFINITY; 3];
+                let mut high = [f64::NEG_INFINITY; 3];
+                let mut support_z = f64::NEG_INFINITY;
+                for member in members {
+                    if let Some(&(_, (lo, hi))) = bounds.get(member) {
+                        for axis in 0..3 {
+                            low[axis] = low[axis].min(lo[axis]);
+                            high[axis] = high[axis].max(hi[axis]);
+                        }
+                        support_z = support_z.max(placement_tops[member]);
+                    }
+                }
+                if support_z.is_finite() {
+                    let point = [
+                        f64::midpoint(low[0], high[0]),
+                        f64::midpoint(low[1], high[1]),
+                        high[2],
+                    ];
+                    tops.insert(group.to_string(), Top { point, support_z });
+                }
+            }
+            self.tops = Some(tops);
         }
-        self.tops
-            .as_ref()
-            .and_then(|tops| tops.get(name))
-            .copied()
-            .ok_or_else(|| {
-                script_error("script.unknown_name", format!("{name:?} has no object box"))
-            })
+        let top = self.tops.as_ref().and_then(|tops| tops.get(name)).copied();
+        if let Some(top) = top {
+            return Ok(top.point);
+        }
+        self.entity(lua, name)?;
+        Err(script_error(
+            "script.unknown_name",
+            format!("{name:?} has no object box"),
+        ))
     }
 
-    fn find(&self, pattern: &str) -> mlua::Result<Vec<String>> {
-        Work::Rows.check(pattern.len())?;
-        let lists = ["objects", "groups", "shots"];
-        let count = lists
+    fn rows(&self) -> usize {
+        NAMED_LISTS
             .iter()
             .map(|name| self.scene[*name].as_array().map_or(0, Vec::len))
             .sum::<usize>()
             + self.scene["looks"]
                 .as_object()
-                .map_or(0, serde_json::Map::len);
-        Work::Rows.check(count)?;
-        let mut names: Vec<_> = lists
+                .map_or(0, serde_json::Map::len)
+    }
+
+    fn find(&self, lua: &Lua, pattern: &str) -> mlua::Result<Vec<String>> {
+        Work::Rows.check(pattern.len())?;
+        let count = self.rows();
+        Work::Rows.charge(lua, count)?;
+        charge(lua, count.saturating_mul(pattern.len() / 64))?;
+        let mut names: Vec<_> = NAMED_LISTS
             .iter()
             .filter_map(|name| self.scene[*name].as_array())
             .flatten()
@@ -216,6 +341,29 @@ impl State {
     }
 }
 
+// A new level box cannot move anything from a layout that has already solved.
+fn added_box_top(item: &Json, tops: &BTreeMap<String, Top>) -> Option<Top> {
+    if item.get("roll").is_some() {
+        return None;
+    }
+    let height = item["size"][2].as_f64()?;
+    let [x, y] = [item["at"][0].as_f64()?, item["at"][1].as_f64()?];
+    let z = if let Some(on) = item["on"].as_str() {
+        tops.get(on)?.support_z + 0.5 * height + item["lift"].as_f64().unwrap_or_default()
+    } else {
+        item["at"].get(2)?.as_f64()?
+    };
+    let point = [
+        f64::from(x as f32),
+        f64::from(y as f32),
+        f64::from(z as f32 + 0.5 * height as f32),
+    ];
+    Some(Top {
+        point,
+        support_z: z + 0.5 * height,
+    })
+}
+
 fn execute(
     source: &Source<'_>,
     scene: &Json,
@@ -226,6 +374,7 @@ fn execute(
         scene: scene.clone(),
         strikes: strikes.clone(),
         tops: None,
+        edit_bytes: 0,
         edit: Edit {
             ops: Vec::new(),
             lines: Vec::new(),
@@ -235,9 +384,10 @@ fn execute(
         let seed = scene["seed"].as_u64().unwrap_or_default();
         env.set(
             "rand",
-            lua.create_function(move |_, key: mlua::String| {
+            lua.create_function(move |lua, key: mlua::String| {
                 let bytes = key.as_bytes();
                 Work::FileBytes.check(bytes.len())?;
+                charge(lua, 1 + bytes.len() / 64)?;
                 let digest = Digest::of(&bytes).0;
                 let [x, y] = std::array::from_fn(|i| {
                     u32::from_le_bytes(digest[4 * i..4 * i + 4].try_into().unwrap())
@@ -263,8 +413,9 @@ fn unknown<T>(
     name: &str,
     known: impl IntoIterator<Item = impl AsRef<str>>,
 ) -> mlua::Result<T> {
+    let name: String = name.chars().take(128).collect();
     let known: Vec<_> = known.into_iter().map(|s| s.as_ref().to_owned()).collect();
-    let near = nearest_names(name, known.iter().map(String::as_str), 5).join(", ");
+    let near = nearest_names(&name, known.iter().map(String::as_str), 5).join(", ");
     Err(script_error(
         "script.unknown_name",
         format!("unknown {site} {name:?}. Known nearby names are {near}."),
@@ -319,12 +470,26 @@ impl UserData for Thing {
                 return Ok(Value::String(lua.create_string(&this.name)?));
             }
             if key == "top" {
-                let at = this.state.borrow_mut().top(&this.name)?;
+                let at = this.state.borrow_mut().top(lua, &this.name)?;
                 return Ok(Value::Table(lua.create_sequence_from(at)?));
             }
-            let value = this.state.borrow().entity(&this.name)?;
+            let value = this.state.borrow().entity(lua, &this.name)?;
             match value.get(&key) {
                 Some(value) => to_lua(lua, value, &mut 0),
+                None if OBJECT_FIELDS.contains(&key.as_str()) => Ok(match key.as_str() {
+                    "yaw" | "pitch" | "roll" | "lift" | "sink" | "gap" => Value::Integer(0),
+                    "casts" => Value::Boolean(true),
+                    "hidden" => Value::Boolean(false),
+                    "seen" => Value::String(lua.create_string("both")?),
+                    "look" => {
+                        Value::String(lua.create_string(if value["build"]["kind"] == "mesh" {
+                            "mesh_colours"
+                        } else {
+                            "default"
+                        })?)
+                    }
+                    _ => Value::Nil,
+                }),
                 None => unknown(
                     "thing field",
                     &key,
@@ -333,7 +498,8 @@ impl UserData for Thing {
                         .into_iter()
                         .flat_map(|m| m.keys())
                         .map(String::as_str)
-                        .chain(["name", "top"]),
+                        .chain(["name", "top"])
+                        .chain(OBJECT_FIELDS.iter().copied()),
                 ),
             }
         });
@@ -343,14 +509,27 @@ impl UserData for Thing {
 fn install_scene(lua: &Lua, env: &Table, state: Shared) -> mlua::Result<()> {
     let scene = lua.create_table()?;
     let find_state = state.clone();
+    let things = lua.create_table()?;
     scene.set(
         "find",
-        lua.create_function(move |lua, pattern: String| {
-            let names = find_state.borrow().find(&pattern)?;
-            lua.create_sequence_from(names.into_iter().map(|name| Thing {
-                name,
-                state: find_state.clone(),
-            }))
+        lua.create_function(move |lua, pattern: mlua::String| {
+            let names = find_state.borrow().find(lua, &pattern.to_str()?)?;
+            let mut found = Vec::with_capacity(names.len());
+            for name in names {
+                let thing = match things.raw_get::<Option<AnyUserData>>(name.as_str())? {
+                    Some(thing) => thing,
+                    None => {
+                        let thing = lua.create_userdata(Thing {
+                            name: name.clone(),
+                            state: find_state.clone(),
+                        })?;
+                        things.raw_set(name, thing.clone())?;
+                        thing
+                    }
+                };
+                found.push(thing);
+            }
+            lua.create_sequence_from(found)
         })?,
     )?;
     let add_state = state.clone();
@@ -358,16 +537,23 @@ fn install_scene(lua: &Lua, env: &Table, state: Shared) -> mlua::Result<()> {
         "add",
         lua.create_function(move |lua, (kind, opts): (String, Table)| {
             let mut state = add_state.borrow_mut();
-            let op = add(&mut state, &kind, &opts)?;
-            state.push(lua, op)
+            let op = add(lua, &mut state, &kind, &opts)?;
+            let (path, value) = match &op {
+                SceneOp::Add { collection, item } => (collection, item),
+                SceneOp::Set { path, value } => (path, value),
+                _ => unreachable!("scene.add operation"),
+            };
+            let size = EDIT_OVERHEAD + path.len() + retained_bytes(value);
+            state.push(lua, op, size)
         })?,
     )?;
     scene.set(
         "set",
-        lua.create_function(move |lua, (path, value): (String, Value)| {
+        lua.create_function(move |lua, (path, value): (mlua::String, Value)| {
             let mut state = state.borrow_mut();
-            let op = set(&state, path, value)?;
-            state.push(lua, op)
+            let path = option_text(&path)?;
+            let (op, size) = set(lua, &state, path, value)?;
+            state.push(lua, op, size)
         })?,
     )?;
     strict(lua, &scene, "scene field")?;
@@ -379,14 +565,17 @@ fn checked_name(name: &str) -> mlua::Result<()> {
         .map_err(|error| script_error("script.unknown_name", error.message))
 }
 
-fn add(state: &mut State, kind: &str, opts: &Table) -> mlua::Result<SceneOp> {
+fn add(lua: &Lua, state: &mut State, kind: &str, opts: &Table) -> mlua::Result<SceneOp> {
     let allowed = match kind {
         "light.small" => LIGHT_OPTIONS,
         "box" | "object" => OBJECT_OPTIONS,
         _ => return unknown("kind", kind, ["box", "object", "light.small"]),
     };
     options(opts, "option", allowed)?;
-    let name: String = opts.raw_get("name")?;
+    let name: String = opts
+        .raw_get::<Option<mlua::String>>("name")?
+        .ok_or_else(|| script_error("script.run", "scene.add needs name = a unique scene name"))
+        .and_then(|name| option_text(&name))?;
     checked_name(&name)?;
     let place = opts
         .raw_get::<Option<AnyUserData>>("space")?
@@ -396,12 +585,12 @@ fn add(state: &mut State, kind: &str, opts: &Table) -> mlua::Result<SceneOp> {
         .raw_get::<Option<Table>>("at")?
         .map(point)
         .transpose()?;
-    let on: Option<String> = opts.raw_get("on")?;
+    let on = text_option(opts, "on")?;
 
     if kind == "light.small" {
         let at = match (at, on) {
             (Some(at), None) => at,
-            (None, Some(on)) if place.is_none() => state.top(&on)?,
+            (None, Some(on)) if place.is_none() => state.top(lua, &on)?,
             (None, None) => [0.0; 3],
             _ => {
                 return Err(script_error(
@@ -433,7 +622,10 @@ fn add(state: &mut State, kind: &str, opts: &Table) -> mlua::Result<SceneOp> {
         return Ok(SceneOp::Set { path, value });
     }
 
-    let size = point(opts.raw_get("size")?)?;
+    let size =
+        point(opts.raw_get::<Option<Table>>("size")?.ok_or_else(|| {
+            script_error("script.run", "a box needs size = {width, depth, height}")
+        })?)?;
     if size.iter().any(|side| *side <= 0.0) {
         return Err(script_error(
             "script.run",
@@ -441,24 +633,45 @@ fn add(state: &mut State, kind: &str, opts: &Table) -> mlua::Result<SceneOp> {
         ));
     }
     let yaw = opts.raw_get::<Option<f64>>("yaw")?.unwrap_or(0.0);
-    let at = at.unwrap_or_default();
-    let at = checked_point(place.map_or(at, |place| place.point(at)))?;
+    let roll = opts
+        .raw_get::<Option<f64>>("roll")?
+        .map(finite)
+        .transpose()?;
+    let at = match (&on, place, at) {
+        (Some(on), None, None) => {
+            let [x, y, _] = state.top(lua, on)?;
+            [x, y, 0.0]
+        }
+        (_, Some(place), at) => {
+            let mut at = place.point(at.unwrap_or_default());
+            if place.rests && on.is_none() {
+                let tilt = roll.unwrap_or(0.0).to_radians();
+                at[2] += 0.5 * (size[2] * libm::cos(tilt).abs() + size[0] * libm::sin(tilt).abs());
+            }
+            at
+        }
+        (_, None, at) => at.unwrap_or_default(),
+    };
+    let at = checked_point(at)?;
     let mut item = json!({
         "name": name, "size": size, "at": at,
         "yaw": finite(place.map_or(yaw, |place| place.angle(yaw)))?,
-        "class": opts.raw_get::<Option<String>>("class")?.unwrap_or_else(|| "free".to_owned()),
-        "size_reason": opts.raw_get::<Option<String>>("size_reason")?.unwrap_or_else(|| "scripted size".to_owned())
+        "class": text_option(opts, "class")?.unwrap_or_else(|| "free".to_owned()),
+        "size_reason": text_option(opts, "size_reason")?.unwrap_or_else(|| "scripted size".to_owned())
     });
     if let Some(on) = on {
-        state.entity(&on)?;
+        state.entity(lua, &on)?;
         item["on"] = json!(on);
         item["at"] = json!([at[0], at[1]]);
         if at[2] != 0.0 {
             item["lift"] = json!(at[2]);
         }
     }
+    if let Some(roll) = roll {
+        item["roll"] = json!(place.filter(|p| p.mirrored).map_or(roll, |_| -roll));
+    }
     for key in ["look", "hangs"] {
-        if let Some(text) = opts.raw_get::<Option<String>>(key)? {
+        if let Some(text) = text_option(opts, key)? {
             item[key] = json!(text);
         }
     }
@@ -468,7 +681,43 @@ fn add(state: &mut State, kind: &str, opts: &Table) -> mlua::Result<SceneOp> {
     })
 }
 
-fn set(state: &State, path: String, value: Value) -> mlua::Result<SceneOp> {
+fn option_text(text: &mlua::String) -> mlua::Result<String> {
+    let text = text.to_str()?;
+    check_edit_bytes(text.len())?;
+    Ok(text.to_owned())
+}
+
+fn text_option(opts: &Table, key: &str) -> mlua::Result<Option<String>> {
+    opts.raw_get::<Option<mlua::String>>(key)?
+        .as_ref()
+        .map(option_text)
+        .transpose()
+}
+
+fn check_edit_bytes(bytes: usize) -> mlua::Result<()> {
+    if bytes > EDIT_BYTES {
+        return Err(script_error(
+            "script.too_much",
+            "all edits together exceed the 64 MiB limit; make fewer or smaller edits",
+        ));
+    }
+    Ok(())
+}
+
+fn retained_bytes(value: &Json) -> usize {
+    VALUE_OVERHEAD
+        + match value {
+            Json::String(text) => text.len(),
+            Json::Array(values) => values.iter().map(retained_bytes).sum(),
+            Json::Object(values) => values
+                .iter()
+                .map(|(key, value)| key.len() + retained_bytes(value))
+                .sum(),
+            _ => 0,
+        }
+}
+
+fn set(lua: &Lua, state: &State, path: String, value: Value) -> mlua::Result<(SceneOp, usize)> {
     let parts: Vec<_> = path.split('.').collect();
     match parts.as_slice() {
         ["looks", name, field, rest @ ..] => {
@@ -494,7 +743,7 @@ fn set(state: &State, path: String, value: Value) -> mlua::Result<SceneOp> {
             }
         }
         [name, field, tail @ ..] => {
-            let thing = state.entity(name)?;
+            let thing = state.entity(lua, name)?;
             if *field == "name" || (!OBJECT_FIELDS.contains(field) && thing.get(field).is_none()) {
                 return unknown("field", field, OBJECT_FIELDS.iter().copied());
             }
@@ -512,33 +761,53 @@ fn set(state: &State, path: String, value: Value) -> mlua::Result<SceneOp> {
             ));
         }
     }
-    Ok(SceneOp::Set {
-        path,
-        value: from_lua(value, 0, &mut 0)?,
-    })
+    let size = EDIT_OVERHEAD + path.len();
+    let mut total = state.edit_bytes + size;
+    check_edit_bytes(total)?;
+    if value.is_nil() {
+        return Ok((SceneOp::Unset { path }, size));
+    }
+    let value = from_lua(lua, value, 0, &mut 0, &mut total)?;
+    Ok((SceneOp::Set { path, value }, total - state.edit_bytes))
 }
 
-fn from_lua(value: Value, depth: usize, visited: &mut usize) -> mlua::Result<Json> {
+fn from_lua(
+    lua: &Lua,
+    value: Value,
+    depth: usize,
+    visited: &mut usize,
+    bytes: &mut usize,
+) -> mlua::Result<Json> {
     *visited += 1;
     Work::Rows.check(*visited)?;
+    charge(lua, 1)?;
+    *bytes += VALUE_OVERHEAD;
+    check_edit_bytes(*bytes)?;
     match value {
-        Value::Nil => Ok(Json::Null),
         Value::Boolean(value) => Ok(json!(value)),
         Value::Integer(value) => Ok(json!(value)),
         Value::Number(value) => Ok(json!(finite(value)?)),
-        Value::String(value) => Ok(json!(value.to_str()?.as_ref())),
+        Value::String(value) => {
+            let text = value.to_str()?;
+            *bytes += text.len();
+            check_edit_bytes(*bytes)?;
+            Ok(Json::String(text.to_owned()))
+        }
         Value::Table(table) if depth < 64 => {
             let mut array = BTreeMap::new();
             let mut map = serde_json::Map::new();
             for pair in table.pairs::<Value, Value>() {
                 let (key, value) = pair?;
-                let value = from_lua(value, depth + 1, visited)?;
+                let value = from_lua(lua, value, depth + 1, visited, bytes)?;
                 match key {
                     Value::Integer(key) if key > 0 => {
                         array.insert(key, value);
                     }
                     Value::String(key) => {
-                        map.insert(key.to_str()?.to_owned(), value);
+                        let key = key.to_str()?;
+                        *bytes += key.len();
+                        check_edit_bytes(*bytes)?;
+                        map.insert(key.to_owned(), value);
                     }
                     _ => {
                         return Err(script_error(
@@ -573,11 +842,15 @@ fn from_lua(value: Value, depth: usize, visited: &mut usize) -> mlua::Result<Jso
 fn to_lua(lua: &Lua, value: &Json, visited: &mut usize) -> mlua::Result<Value> {
     *visited += 1;
     Work::Rows.check(*visited)?;
+    charge(lua, 1)?;
     Ok(match value {
         Json::Null => Value::Nil,
         Json::Bool(value) => Value::Boolean(*value),
         Json::Number(value) => Value::Number(value.as_f64().unwrap()),
-        Json::String(text) => Value::String(lua.create_string(text)?),
+        Json::String(text) => {
+            charge(lua, text.len() / 64)?;
+            Value::String(lua.create_string(text)?)
+        }
         Json::Array(values) => {
             Work::Rows.check(visited.saturating_add(values.len()))?;
             let table = lua.create_table_with_capacity(values.len(), 0)?;
@@ -623,13 +896,19 @@ fn local(opts: &Table) -> mlua::Result<Space> {
         at,
         yaw: finite(opts.raw_get::<Option<f64>>("turn")?.unwrap_or(0.0))?,
         mirrored: opts.raw_get::<Option<bool>>("mirror")?.unwrap_or(false),
+        rests: false,
     })
 }
 
 impl UserData for Space {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("space", |_, this, opts: Table| {
-            let mut nested = this.local(local(&opts)?);
+        methods.add_method("space", |_, this, child: Value| {
+            let child = match child {
+                Value::Table(opts) => local(&opts)?,
+                Value::UserData(place) => *place.borrow::<Space>()?,
+                _ => return Err(script_error("script.run", "give a place or space options")),
+            };
+            let mut nested = this.local(child);
             nested.at = checked_point(nested.at)?;
             nested.yaw = finite(nested.yaw)?;
             Ok(nested)
@@ -668,8 +947,11 @@ impl UserData for Space {
 }
 
 fn places(lua: &Lua, positions: impl Iterator<Item = Space>, count: usize) -> mlua::Result<Table> {
-    Work::Places.check(count)?;
+    Work::Places.charge(lua, count)?;
     let table = lua.create_table_with_capacity(count, 0)?;
+    if count == 0 {
+        return Ok(table);
+    }
     for (index, mut place) in positions.enumerate() {
         place.at = checked_point(place.at)?;
         place.yaw = finite(place.yaw)?;
@@ -678,12 +960,30 @@ fn places(lua: &Lua, positions: impl Iterator<Item = Space>, count: usize) -> ml
     Ok(table)
 }
 
+fn count(value: Value) -> mlua::Result<usize> {
+    let number = match value {
+        Value::Integer(n) => n as f64,
+        Value::Number(n) => n,
+        _ => f64::NAN,
+    };
+    if !number.is_finite() || number < 0.0 || number.fract() != 0.0 {
+        return Err(script_error(
+            "script.run",
+            "the count must be a whole number of 0 or more",
+        ));
+    }
+    let count = number as usize;
+    Work::Places.check(count)?;
+    Ok(count)
+}
+
 fn install_places(lua: &Lua, env: &Table, state: Shared) -> mlua::Result<()> {
     env.set("space", lua.create_function(|_, opts: Table| local(&opts))?)?;
     env.set(
         "ring",
-        lua.create_function(|lua, (radius, count, offset): (f64, usize, Option<f64>)| {
+        lua.create_function(|lua, (radius, n, offset): (f64, Value, Option<f64>)| {
             let radius = finite(radius)?;
+            let count = count(n)?;
             places(
                 lua,
                 space::oval([radius; 2], count, finite(offset.unwrap_or(0.0))?),
@@ -693,29 +993,30 @@ fn install_places(lua: &Lua, env: &Table, state: Shared) -> mlua::Result<()> {
     )?;
     env.set(
         "oval",
-        lua.create_function(
-            |lua, (x, y, count, offset): (f64, f64, usize, Option<f64>)| {
-                places(
-                    lua,
-                    space::oval(
-                        [finite(x)?, finite(y)?],
-                        count,
-                        finite(offset.unwrap_or(0.0))?,
-                    ),
+        lua.create_function(|lua, (x, y, n, offset): (f64, f64, Value, Option<f64>)| {
+            let count = count(n)?;
+            places(
+                lua,
+                space::oval(
+                    [finite(x)?, finite(y)?],
                     count,
-                )
-            },
-        )?,
+                    finite(offset.unwrap_or(0.0))?,
+                ),
+                count,
+            )
+        })?,
     )?;
     env.set(
         "row",
-        lua.create_function(|lua, (count, step): (usize, f64)| {
+        lua.create_function(|lua, (n, step): (Value, f64)| {
+            let count = count(n)?;
             places(lua, space::grid(count, 1, finite(step)?, 0.0), count)
         })?,
     )?;
     env.set(
         "grid",
-        lua.create_function(|lua, (cols, rows, dx, dy): (usize, usize, f64, f64)| {
+        lua.create_function(|lua, (cols, rows, dx, dy): (Value, Value, f64, f64)| {
+            let (cols, rows) = (count(cols)?, count(rows)?);
             places(
                 lua,
                 space::grid(cols, rows, finite(dx)?, finite(dy)?),
@@ -725,7 +1026,8 @@ fn install_places(lua: &Lua, env: &Table, state: Shared) -> mlua::Result<()> {
     )?;
     env.set(
         "along",
-        lua.create_function(|lua, (from, to, count): (Table, Table, usize)| {
+        lua.create_function(|lua, (from, to, n): (Table, Table, Value)| {
+            let count = count(n)?;
             places(lua, space::along(point(from)?, point(to)?, count), count)
         })?,
     )?;
@@ -743,20 +1045,23 @@ fn install_places(lua: &Lua, env: &Table, state: Shared) -> mlua::Result<()> {
     env.set(
         "between",
         lua.create_function(|_, (from, to): (AnyUserData, AnyUserData)| {
-            let (space, length) =
+            let (space, length, slope) =
                 space::between(from.borrow::<Space>()?.at, to.borrow::<Space>()?.at);
-            Ok((space, finite(length)?))
+            Ok((space, finite(length)?, finite(slope)?))
         })?,
     )?;
     env.set(
         "on_top_of",
-        lua.create_function(move |_, which: Value| {
+        lua.create_function(move |lua, which: Value| {
             let name = match which {
                 Value::String(name) => name.to_str()?.to_owned(),
                 Value::UserData(thing) => thing.borrow::<Thing>()?.name.clone(),
                 _ => return Err(script_error("script.run", "give a thing or its name")),
             };
-            Ok(Space::at(state.borrow_mut().top(&name)?))
+            Ok(Space {
+                rests: true,
+                ..Space::at(state.borrow_mut().top(lua, &name)?)
+            })
         })?,
     )?;
     Ok(())
@@ -802,7 +1107,7 @@ mod tests {
                     scene.add('light.small', {name=post.name..'_lamp', on=post.name, strength=4})\n\
                 end\n\
             end";
-        let edit = prepare_edit(&source(text), &scene, &Strikes::default(), true, false).unwrap();
+        let edit = prepare_edit(&source(text), &scene, &Strikes::default(), false).unwrap();
         assert_eq!(edit.lines(), &[4, 4]);
         assert_eq!(edit.ops.len(), 2);
         for (i, op) in edit.ops.into_iter().enumerate() {
@@ -835,7 +1140,7 @@ mod tests {
             assert(facing_middle(posts[7]).yaw == 90)
             assert(on_top_of("post_01").at[3] == 2)
         "#;
-        let edit = prepare_edit(&source(text), &scene, &Strikes::default(), true, false).unwrap();
+        let edit = prepare_edit(&source(text), &scene, &Strikes::default(), false).unwrap();
         let [SceneOp::Add { item, .. }, SceneOp::Set { path, value }] = edit.ops.as_slice() else {
             panic!("{:?}", edit.ops);
         };
@@ -867,6 +1172,105 @@ mod tests {
             assert_eq!((place.file.as_str(), place.line), ("lamps.luau", 2));
             assert!(!error.next.is_empty());
             assert!(edit_script(&source("scene.set('post_01.yaw', 90)"), &scene).is_ok());
+        }
+    }
+
+    #[test]
+    fn things_keep_their_identity_but_cannot_be_formatted_as_addresses() {
+        let scene = fixture();
+        let keys = "local a = scene.find('post_*')[1]\nlocal b = scene.find('post_01')[1]\n";
+        let text = format!("{keys}local names = {{[a] = true}}\nassert(a == b and names[b])");
+        assert!(edit_script(&source(&text), &scene).is_ok());
+        for expression in [
+            "local text = `{ { } }`",
+            "local text = `{a}`",
+            "string.format('%*', function() end)",
+            "string.format('%*', a)",
+            "for item in pairs({[a] = true}) do end",
+        ] {
+            let error = edit_script(&source(&format!("{keys}{expression}")), &scene).unwrap_err();
+            assert_eq!(error.code, "script.run", "{error:?}");
+            assert_eq!(error.place.unwrap().line, 3, "{expression}");
+        }
+    }
+
+    #[test]
+    fn repeat_mismatch_points_to_first_differing_edit() {
+        let run = |value| {
+            let text = format!("scene.set('post_01.yaw', 5)\n\nscene.set('post_02.yaw', {value})");
+            execute(&source(&text), &fixture(), &Strikes::default(), false).unwrap()
+        };
+        let first = run(1);
+        first.compare(&run(1), "lamps.luau").unwrap();
+        let error = first.compare(&run(2), "lamps.luau").unwrap_err();
+        assert_eq!(error.code, "script.not_same_twice");
+        assert_eq!(error.place.unwrap().line, 3);
+    }
+
+    #[test]
+    fn edit_budget_counts_repeated_writes_across_the_run() {
+        let text = "local s = string.rep('a', 1048576)\nfor i = 1, 600 do scene.set('post_01.look', s) end";
+        let error = edit_script(&source(text), &fixture()).unwrap_err();
+        assert_eq!(error.code, "script.too_much", "{error:?}");
+        assert_eq!(error.place.unwrap().line, 2);
+    }
+
+    #[test]
+    fn missing_fields_and_support_placement() {
+        let text = r#"
+            local post = scene.find("post_02")[1]
+            assert(post.yaw == 0 and post.on == nil and post.casts and post.look == "default")
+            scene.add("box", {name="cap", size={.2,.2,.125}, space=on_top_of(post)})
+            assert(scene.find("cap")[1].top[3] == 2.125)
+            scene.add("box", {name="next", size={.2,.2,.125}, on="post_02"})
+            assert(scene.find("next")[1].top[3] == 2.125)
+            scene.add("light.small", {name="lamp", on="post_02"})
+            scene.set("post_02.yaw", 10)
+            scene.set("post_02.yaw", nil)
+            scene.set("post_02.at", nil)
+            assert(post.yaw == 0 and post.at == nil)
+        "#;
+        let ops = edit_script(&source(text), &fixture()).unwrap();
+        let [
+            SceneOp::Add { item: cap, .. },
+            SceneOp::Add { item: next, .. },
+            SceneOp::Set { value: lamp, .. },
+            SceneOp::Set { .. },
+            SceneOp::Unset { path: yaw },
+            SceneOp::Unset { path: at },
+        ] = ops.as_slice()
+        else {
+            panic!("{ops:?}");
+        };
+        assert_eq!(cap["at"], json!([2.0, 0.0, 2.0625]));
+        assert_eq!(next["at"], json!([2.0, 0.0]));
+        assert_eq!(lamp["values"]["place"], json!([2.0, 0.0, 2.0]));
+        assert_eq!((yaw.as_str(), at.as_str()), ("post_02.yaw", "post_02.at"));
+    }
+
+    #[test]
+    fn space_values_and_counts() {
+        let text = r#"
+            local parent = space {at={8, 0, 0}, mirror=true, turn=90}
+            local place = parent:space(ring(2, 4)[2]:mirror())
+            assert(math.abs(place.at[1]-8) < 1e-12 and math.abs(place.at[2]+2) < 1e-12)
+            assert(place.yaw == 0 and not place.mirrored)
+            assert(#grid(0, 1000000, 1, 1) == 0)
+            assert(along({0,0,0}, {0,3,4}, 2)[2].yaw == 90)
+        "#;
+        assert!(edit_script(&source(text), &fixture()).is_ok());
+        for (text, hint) in [
+            ("ring(3, 2.5)", "whole number of 0 or more"),
+            ("oval(3, 4, -1)", "whole number of 0 or more"),
+            ("row(0/0, 2)", "whole number of 0 or more"),
+            ("grid(2, 'two', 1, 1)", "whole number of 0 or more"),
+            ("along({0,0,0}, {0,1,1}, 1/0)", "whole number of 0 or more"),
+            ("scene.add('box', {})", "needs name"),
+            ("scene.add('box', {name='cap'})", "needs size"),
+        ] {
+            let error = edit_script(&source(text), &fixture()).unwrap_err();
+            assert_eq!(error.code, "script.run", "{error:?}");
+            assert!(error.message.contains(hint), "{error:?}");
         }
     }
 }

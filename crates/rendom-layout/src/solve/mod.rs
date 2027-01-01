@@ -208,6 +208,25 @@ pub fn solve_with_surfaces(
     strikes: &Strikes,
     surfaces: Option<&dyn SurfaceSampler>,
 ) -> Result<SolvedLayout, Error> {
+    solve_layout(layout, strikes, surfaces, None)
+}
+
+/// Solve with the unrounded top elevations used by layout's box supports.
+pub fn solve_with_placement_tops(
+    layout: &LayoutScene,
+    strikes: &Strikes,
+) -> Result<(SolvedLayout, BTreeMap<Name, f64>), Error> {
+    let mut tops = BTreeMap::new();
+    let solved = solve_layout(layout, strikes, None, Some(&mut tops))?;
+    Ok((solved, tops))
+}
+
+fn solve_layout(
+    layout: &LayoutScene,
+    strikes: &Strikes,
+    surfaces: Option<&dyn SurfaceSampler>,
+    mut placement_tops: Option<&mut BTreeMap<Name, f64>>,
+) -> Result<SolvedLayout, Error> {
     let mut errors: Vec<Error> = Vec::new();
     if layout.schema != SCHEMA {
         errors.push(Error::new(
@@ -370,6 +389,10 @@ pub fn solve_with_surfaces(
         };
         let c = centres[&o.name];
         let s = sizes[&o.name];
+        if let Some(tops) = &mut placement_tops {
+            let half = world_half_extents(s, o.yaw, o.pitch, o.roll);
+            tops.insert(o.name.clone(), c[2] + half[2]);
+        }
         let mut build = o.build.clone();
         // When a Build::Copies object stands `on` a sculpted surface, follow the real surface
         // height under each copy row's own world (x, y). Flat supports have zero delta.

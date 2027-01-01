@@ -173,6 +173,9 @@ pub enum SceneOp {
         path: String,
         value: Value,
     },
+    Unset {
+        path: String,
+    },
     Add {
         collection: String,
         item: Value,
@@ -282,6 +285,7 @@ impl SceneOp {
             Self::Add { .. } => Vec::new(),
             Self::Swap { a, b } => vec![a, b],
             Self::Set { path: name, .. }
+            | Self::Unset { path: name }
             | Self::Lock { target: name, .. }
             | Self::Hold { target: name, .. }
             | Self::Unlock { target: name }
@@ -448,6 +452,7 @@ impl<'a> SceneBatch<'a> {
                             } else if matches!(
                                 effective_op,
                                 SceneOp::Set { .. }
+                                    | SceneOp::Unset { .. }
                                     | SceneOp::Move { .. }
                                     | SceneOp::Scale { .. }
                             ) {
@@ -562,7 +567,10 @@ impl<'a> SceneBatch<'a> {
                         }
                         key_merge_conflicts = Some((path.clone(), km.conflicts));
                     }
-                    SceneOp::Set { .. } | SceneOp::Move { .. } | SceneOp::Scale { .. } => {
+                    SceneOp::Set { .. }
+                    | SceneOp::Unset { .. }
+                    | SceneOp::Move { .. }
+                    | SceneOp::Scale { .. } => {
                         transform_in_scene(after, other).map_err(tag)?;
                     }
                     SceneOp::Add { collection, item } => {
@@ -872,6 +880,7 @@ struct Pending {
 fn transform_in_scene(scene: &mut Value, operation: &SceneOp) -> Result<(), StoreError> {
     match operation {
         SceneOp::Set { path, value } => set_path(scene, path, value.clone()),
+        SceneOp::Unset { path } => unset_path(scene, path).map(|_| ()),
         SceneOp::Move { name, by } => move_in_scene(scene, name, *by),
         SceneOp::Scale { name, factor, axis } => crate::scale::scale_in_scene(scene, name, *factor, *axis),
         SceneOp::Copy {
@@ -3248,6 +3257,9 @@ fn retarget_op(op: &SceneOp, from: &str, to: &str) -> SceneOp {
         SceneOp::Set { path, value } => SceneOp::Set {
             path: rewrite_path_root(path, from, to),
             value: value.clone(),
+        },
+        SceneOp::Unset { path } => SceneOp::Unset {
+            path: rewrite_path_root(path, from, to),
         },
         SceneOp::Move { name, by } if name == from => SceneOp::Move {
             name: to.to_string(),
