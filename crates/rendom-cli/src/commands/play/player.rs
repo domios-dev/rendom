@@ -1307,6 +1307,7 @@ fn pick_on_card(
     gpu: &Device,
     cache: &Mutex<Cache>,
     film: Film<'_>,
+    path: &Path,
     job: Job,
     point: [f32; 2],
 ) -> Result<Option<Arc<str>>, Error> {
@@ -1344,10 +1345,10 @@ fn pick_on_card(
     if id == 0 {
         return Ok(None);
     }
-    let Some(object) = scene.objects.iter().find(|object| object.id().0 == id) else {
+    let Some(object) = film.scene.objects.iter().find(|object| object.id().0 == id) else {
         return Ok(None);
     };
-    let laid = crate::load::Laid::read(path, &time.strikes)?;
+    let laid = crate::load::Laid::read(path, &film.time.strikes)?;
     Ok(Some(Arc::from(laid.owner(object.name.as_str()))))
 }
 
@@ -2176,13 +2177,14 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         }
         if let Some(point) = change.pick {
             let snapshot = scene.snapshot.clone();
+            let path = asked.scene.clone();
             let gpu = gpu.clone();
             let cache = cache.clone();
             let job = displayed.picture.job;
             let (send, receive) = mpsc::sync_channel(1);
             draining.push(std::thread::spawn(move || {
                 let _ = send.send(pick_on_card(
-                    &gpu, &cache, snapshot.film(), job, point,
+                    &gpu, &cache, snapshot.film(), &path, job, point,
                 ));
                 super::release_on_exit(snapshot);
             }));
