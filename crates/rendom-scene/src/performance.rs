@@ -185,6 +185,16 @@ pub struct SceneId {
     pub digest: Digest,
 }
 
+impl SceneId {
+    /// Identifies the authored scene and clock used to prepare a draft or publish rows.
+    pub fn of(rev: u64, scene: &Scene, time: &FilmTime) -> Self {
+        let scene = serde_json::to_vec(scene).expect("serializable scene");
+        let time = serde_json::to_vec(time).expect("serializable clock");
+        let digest = Digest::of_parts([("scene", scene.as_slice()), ("time", time.as_slice())]);
+        Self { rev, digest }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Performance {
     /// Revision and content these rows describe.
@@ -377,8 +387,7 @@ impl Draft {
 fn check_coverage(
     scene: &Scene, time: &FilmTime, rows: &Performance, previous: Option<&Performance>, offline: bool,
 ) -> Result<(), Error> {
-    let needs_rows = !scene.acts.is_empty() || !scene.scripts.is_empty();
-    if !needs_rows && rows.shots.is_empty() && previous.is_none() {
+    if scene.acts.is_empty() && scene.scripts.is_empty() && rows.shots.is_empty() && previous.is_none() {
         return Ok(());
     }
     for name in rows.shots.keys() {
@@ -391,13 +400,17 @@ fn check_coverage(
         let first = shot.from.resolve(&time.strikes)?;
         let end = shot.to.resolve(&time.strikes)?;
         let previous = previous.and_then(|rows| rows.shots.get(&shot.name));
+        let required = required_layers(scene, &time.strikes, first, end)?;
         let Some(window) = rows.shots.get(&shot.name) else {
-            if needs_rows || previous.is_some_and(|window| window.led_bodies().next().is_some()) {
+            if !scene.scripts.is_empty() || !required.is_empty()
+                || previous.is_some_and(|window| window.led_bodies().next().is_some())
+            {
                 return Err(missing(format!("no rows for shot {}", shot.name)));
             }
             continue;
         };
-        if offline && (window.first != first || window.end != Some(end) || window.known != end - Tick(1)) {
+        let full = offline || !required.is_empty() || !scene.scripts.is_empty();
+        if full && (window.first != first || window.end != Some(end) || window.known != end - Tick(1)) {
             return Err(missing(format!("rows for {} do not cover the whole shot", shot.name)));
         }
         window.check_shape()?;
@@ -413,47 +426,57 @@ fn check_coverage(
                     "use distinct names for authored tracks and performed channels"));
             }
         }
-        for act in &scene.acts {
-            let [starts, ends] = act_strikes(&act.name);
-            let start = time.strikes.get(&starts)?;
-            let stop = time.strikes.get(&ends)?;
-            if start >= end {
-                continue;
-            }
-            let object = scene.object(act.who.as_str()).expect("validated act subject");
+        for (act, layer, start) in required {
             let body = window.bodies.get(&act.who);
-            for layer in act.deed.layers(object) {
-                let present = match &layer {
-                    crate::Layer::Base => body.is_some_and(|body| {
-                        matches!(body.column("place"), Some(rendom_core::Column::Vec3(_)))
-                            && matches!(body.column("turn"), Some(rendom_core::Column::Turn(_)))
-                            && matches!(body.column("scale"), Some(rendom_core::Column::Vec3(_)))
-                            && match body.column("base") {
-                                None => true,
-                                Some(rendom_core::Column::U32(mask)) => mask.iter().enumerate().all(|(i, &on)| {
-                                let tick = (window.first + Tick(i as i64 * ROW_STEP.0)).min(window.known);
-                                    tick < start || on != 0
-                                }),
-                                _ => false,
-                            }
-                    }),
-                    crate::Layer::Limb(limb) if stop > first => body.is_some_and(|body| {
-                        let prefix = format!("ik.{limb}");
-                        matches!(body.column(&format!("{prefix}.target")), Some(rendom_core::Column::Vec3(_)))
-                            && matches!(body.column(&format!("{prefix}.weight")), Some(rendom_core::Column::F32(_)))
-                    }),
-                    crate::Layer::Limb(_) => true,
-                };
-                if !present {
-                    return Err(missing(format!("shot {} lacks {:?} rows for {} ({})",
-                        shot.name, layer, act.who, act.name)));
-                }
+            let present = match &layer {
+                crate::Layer::Base => body.is_some_and(|body| {
+                    matches!(body.column("place"), Some(rendom_core::Column::Vec3(_)))
+                        && matches!(body.column("turn"), Some(rendom_core::Column::Turn(_)))
+                        && matches!(body.column("scale"), Some(rendom_core::Column::Vec3(_)))
+                        && match body.column("base") {
+                            None => true,
+                            Some(rendom_core::Column::U32(mask)) => mask.iter().enumerate().all(|(i, &on)| {
+                            let tick = (window.first + Tick(i as i64 * ROW_STEP.0)).min(window.known);
+                                tick < start || on != 0
+                            }),
+                            _ => false,
+                        }
+                }),
+                crate::Layer::Limb(limb) => body.is_some_and(|body| {
+                    let prefix = format!("ik.{limb}");
+                    matches!(body.column(&format!("{prefix}.target")), Some(rendom_core::Column::Vec3(_)))
+                        && matches!(body.column(&format!("{prefix}.weight")), Some(rendom_core::Column::F32(_)))
+                }),
+            };
+            if !present {
+                return Err(missing(format!("shot {} lacks {:?} rows for {} ({})",
+                    shot.name, layer, act.who, act.name)));
             }
         }
         window.check_bodies(scene, &time.strikes)?;
         window.history_digest();
     }
     Ok(())
+}
+
+pub(crate) fn required_layers<'a>(
+    scene: &'a Scene, strikes: &Strikes, first: Tick, end: Tick,
+) -> Result<Vec<(&'a Act, crate::Layer, Tick)>, Error> {
+    let mut required = Vec::new();
+    for act in &scene.acts {
+        let [starts, ends] = act_strikes(&act.name);
+        let strike = |name| strikes.get(name).map_err(|_| missing(format!("no performed strike {name}")));
+        let start = strike(&starts)?;
+        let stop = strike(&ends)?;
+        if start >= end {
+            continue;
+        }
+        let object = scene.object(act.who.as_str()).expect("validated act subject");
+        required.extend(act.deed.layers(object).into_iter().filter_map(|layer| {
+            (layer == crate::Layer::Base || (stop > first && stop > start)).then_some((act, layer, start))
+        }));
+    }
+    Ok(required)
 }
 
 fn act_strikes(name: &Name) -> [Name; 2] {
@@ -632,11 +655,7 @@ impl Snapshot {
     /// Identity of the scene and clock used for row publication.
     pub fn id(&self) -> SceneId {
         let Some(digest) = &self.lazy_digest else { return self.id };
-        let digest = *digest.get_or_init(|| {
-            let scene = serde_json::to_vec(&*self.scene).expect("serializable scene");
-            let time = serde_json::to_vec(&*self.time).expect("serializable clock");
-            Digest::of_parts([("scene", scene.as_slice()), ("time", time.as_slice())])
-        });
+        let digest = *digest.get_or_init(|| SceneId::of(self.id.rev, &self.scene, &self.time).digest);
         SceneId { digest, ..self.id }
     }
 
@@ -655,7 +674,7 @@ impl Snapshot {
         check_scene_id(self.id(), rows.of)?;
         check_coverage(&self.scene, &self.time, &rows, self.rows.as_deref(), false)?;
         Ok(Self {
-            rows: Some(rows),
+            rows: (!rows.shots.is_empty()).then_some(rows),
             ..self.clone()
         })
     }
@@ -715,6 +734,124 @@ mod tests {
                 .code,
             "scene.not_yet"
         );
+    }
+
+    #[test]
+    fn shots_without_rows_use_authored_state() {
+        let scene = Scene::read(
+            "scene.json", include_str!("../../../tests/fixtures/first/scene.json"),
+        ).unwrap();
+        let time = FilmTime::read(
+            "time.json", include_str!("../../../tests/fixtures/first/time.json"),
+        ).unwrap();
+        let name = |word| Name::new(word).unwrap();
+        let id = SceneId::of(1, &scene, &time);
+        let cut = time.strikes.get(&name("cut")).unwrap();
+        let count = ((cut.0 - 1 + ROW_STEP.0 - 1) / ROW_STEP.0 + 1) as usize;
+        let window = |bodies| Arc::new(Performed::new(
+            Tick(0), cut - Tick(1), Some(cut), bodies,
+            BTreeMap::from([(name("performed_value"), Channel { values: vec![4.0; count], steps: false })]),
+            Table::default(), Tick(0),
+        ));
+        let rows = |bodies| Performance {
+            of: id, shots: BTreeMap::from([(name("near"), window(bodies))]),
+        };
+        use rendom_core::{Column, math::UPRIGHT};
+        let body = Table::default()
+            .with("place", Column::Vec3(vec![[5.0, 0.6, 0.7]; count]))
+            .with("turn", Column::Turn(vec![UPRIGHT; count]))
+            .with("scale", Column::Vec3(vec![[1.0; 3]; count]));
+        let draft = || Draft::new(id, scene.clone(), time.clone(), Path::new(".")).unwrap();
+        let snapshot = draft().finish(rows(BTreeMap::from([(name("still_box"), body)])), Strikes::default()).unwrap();
+        let film = snapshot.film();
+        let body = scene.object("still_box").unwrap();
+        let mut state = film.state_at(cut - Tick(1)).unwrap();
+        assert_eq!(state.object("still_box").unwrap().space().unwrap().middle[0], 5.0);
+        let authored = film.state_at(cut).unwrap();
+        assert_eq!(authored.object("still_box").unwrap().space().unwrap().middle[0], body.at[0]);
+        assert_eq!(film.pose_at(body, cut).unwrap().base.unwrap().place, body.at);
+        film.update_state_at(cut, &mut state).unwrap();
+        assert_eq!(state.object("still_box").unwrap().pose, authored.object("still_box").unwrap().pose);
+        assert_eq!(state.values, authored.values);
+
+    }
+
+    #[test]
+    fn empty_replacement_rows_leave_an_authored_film() {
+        let scene = Scene::read(
+            "scene.json", include_str!("../../../tests/fixtures/first/scene.json"),
+        ).unwrap();
+        let time = FilmTime::read(
+            "time.json", include_str!("../../../tests/fixtures/first/time.json"),
+        ).unwrap();
+        let snapshot = Snapshot::unperformed(scene, time, Path::new("."), 1).unwrap();
+        let id = snapshot.id();
+        let empty = Arc::new(Performance { of: id, shots: BTreeMap::new() });
+        let cleared = snapshot.with_rows(empty).unwrap();
+        let film = cleared.film();
+        assert!(film.rows.is_none());
+        let body = film.scene.object("still_box").unwrap();
+        assert_eq!(film.pose_at(body, Tick(0)).unwrap().base.unwrap().place, body.at);
+        assert!(film.state_at(Tick(0)).is_ok());
+    }
+
+    #[test]
+    fn an_acted_limb_has_zero_weight_at_absent_rows_and_after_the_cut() {
+        let mut raw: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/first/scene.json")).unwrap();
+        let name = |word| Name::new(word).unwrap();
+        raw["objects"][2]["build"] = serde_json::json!({
+            "kind":"mesh","file":"actor.glb","digest":Digest::of(b"no asset read"),
+            "ik":[{"name":"gaze","kind":"look_at","bone":"head","target":[0,0,1]}]
+        });
+        raw["acts"] = serde_json::json!([
+            {"name":"look","who":"still_box","from":0,"do":"look_at","at":[1,2,3]}
+        ]);
+        let scene = Scene::read("scene.json", &raw.to_string()).unwrap();
+        let time = FilmTime::read(
+            "time.json", include_str!("../../../tests/fixtures/first/time.json"),
+        ).unwrap();
+        let id = SceneId::of(1, &scene, &time);
+        let cut = time.strikes.get(&name("cut")).unwrap();
+        let count = |span: Tick| ((span.0 - 1 + ROW_STEP.0 - 1) / ROW_STEP.0 + 1) as usize;
+        let rows = count(cut);
+        let mut present = vec![0; rows];
+        present[1..4].fill(1);
+        let mut weight = vec![0.0; rows];
+        weight[2] = 1.0;
+        use rendom_core::Column;
+        let goals = Table::default()
+            .with("ik.gaze.target", Column::Vec3(vec![[1.0, 2.0, 3.0]; rows]))
+            .with("ik.gaze.weight", Column::F32(weight))
+            .with("ik.gaze.present", Column::U32(present));
+        let near = Arc::new(Performed::new(
+            Tick(0), cut - Tick(1), Some(cut), BTreeMap::from([(name("still_box"), goals)]),
+            BTreeMap::new(), Table::default(), Tick(0),
+        ));
+        let far = Arc::new(Performed::new(
+            cut, time.end - Tick(1), Some(time.end), BTreeMap::new(), BTreeMap::new(), Table::default(), Tick(0),
+        ));
+        for include_far in [true, false] {
+            let mut shots = BTreeMap::from([(name("near"), near.clone())]);
+            if include_far {
+                shots.insert(name("far"), far.clone());
+            }
+            let made = Strikes(BTreeMap::from([(name("look.starts"), Tick(0)), (name("look.ends"), Tick(2_000))]));
+            let snapshot = Draft::new(id, scene.clone(), time.clone(), Path::new(".")).unwrap()
+                .finish(Performance { of: id, shots }, made).unwrap();
+            let film = snapshot.film();
+            let object = film.scene.object("still_box").unwrap();
+            let crate::Build::Mesh { ik, .. } = &object.build else { unreachable!() };
+            assert_eq!(ik[0].weight, 1.0);
+            let weight = |tick| film.pose_at(object, tick).unwrap().goals.first().unwrap().weight;
+            assert_eq!(weight(Tick(0)), 0.0);
+            assert_eq!(weight(Tick(800)), 1.0);
+            assert_eq!(weight(Tick(2_000)), 0.0);
+            assert_eq!(weight(cut), 0.0);
+            let mut state = film.state_at(Tick(800)).unwrap();
+            film.update_state_at(cut, &mut state).unwrap();
+            assert_eq!(state.object("still_box").unwrap().pose.goals[0].weight, 0.0);
+        }
     }
 
     #[test]

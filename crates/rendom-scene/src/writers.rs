@@ -28,6 +28,14 @@ pub struct WriterSpan {
 }
 
 impl Deed {
+    pub(crate) fn leads_limb(&self, limb: &Name) -> bool {
+        match self {
+            Self::LookAt { .. } => limb.as_str() == "gaze",
+            Self::WalkTo { .. } => is_foot(limb),
+            _ => false,
+        }
+    }
+
     /// The base and independent named IK goals that this deed supplies.
     pub fn layers(&self, object: &Object) -> Vec<Layer> {
         match self {
@@ -37,7 +45,7 @@ impl Deed {
                 if let Build::Mesh { ik, .. } = &object.build {
                     layers.extend(
                         ik.iter()
-                            .filter(|goal| is_foot(&goal.name))
+                            .filter(|goal| self.leads_limb(&goal.name))
                             .map(|goal| Layer::Limb(goal.name.clone())),
                     );
                 }

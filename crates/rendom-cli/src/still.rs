@@ -598,7 +598,7 @@ fn load_scene_cached(
             return Ok((
                 cached.loaded.clone(),
                 cached.time.clone(),
-            cached.snapshot.clone(),
+                cached.snapshot.clone(),
                 cached.camera_warnings.clone(),
                 false,
                 false,

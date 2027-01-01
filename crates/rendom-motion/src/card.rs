@@ -353,12 +353,7 @@ impl Mover {
             let mut histories = Vec::new();
             for (i, history) in &self.puffs {
                 let (node, operator) = &self.chain[*i];
-                let set = operator.finish(node, strikes)?;
-                let get = |name| set[&Name::new(name).expect("parameter name")];
-                let asks = BakePuff::new(
-                    get("at").tick(), get("life").tick(), get("force").number(),
-                    get("brake").number(), get("sink").number(), get("carry").number(),
-                );
+                let asks = BakePuff::for_operator(operator, node, strikes)?;
                 let inputs = ["column_born", "column_lasts", "column_throw"]
                     .map(|name| &self.columns.iter().find(|(column, _)| column == name).expect("checked puff column").1);
                 let (buffer, layout) = match history.get(air, rest.expect("puff rest buffer"), inputs, asks, to.first)? {

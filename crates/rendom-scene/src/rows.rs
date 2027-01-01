@@ -246,21 +246,24 @@ impl Film<'_> {
 
     pub(crate) fn performed(
         &self,
-        shot: &Name,
+        shot: &crate::Shot,
         tick: Tick,
+        end: Tick,
     ) -> Result<Option<(&Performed, Rows)>, Error> {
-        let performed = self.rows.and_then(|rows| rows.shots.get(shot));
-        if let Some(performed) = performed {
+        if let Some(performed) = self.rows.and_then(|rows| rows.shots.get(&shot.name)) {
             return Ok(Some((performed, performed.at(tick)?)));
         }
-        if self.rows.is_some() {
-            return Err(outside(tick));
-        }
-        if !self.scene.acts.is_empty() || !self.scene.scripts.is_empty() {
-            return Err(missing(format!("no performance for shot {shot}")));
+        let strikes = &self.time.strikes;
+        if !self.scene.scripts.is_empty()
+            || (!self.scene.acts.is_empty() && !crate::performance::required_layers(
+                self.scene, strikes, shot.from.resolve(strikes)?, end,
+            )?.is_empty())
+        {
+            return Err(missing(format!("no performance for shot {}", shot.name)));
         }
         Ok(None)
     }
+
 }
 
 impl Scene {

@@ -21,7 +21,7 @@
 
 use crate::bake::changes_near;
 use crate::identity::{FrameInputs, json};
-use crate::points::{inherits_air, stroke_ends};
+use crate::points::{inherits_air, puff_frame_inputs, stroke_ends};
 use crate::simple::cloth;
 use crate::values::of_object;
 use crate::wake::WakeMeshes;
@@ -157,16 +157,23 @@ impl FrameInputs<'_> {
         };
         let wind = if rows.is_some() { film.wind_field()? } else { None };
         let cloth = cloth::frame_inputs(self, film, frames.clone())?;
+        let puffs = if let Some(wind) = &wind {
+            puff_frame_inputs(film, self.quality, wind, frames.clone())?
+        } else {
+            BTreeMap::new()
+        };
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
         let share = frames.len().div_ceil(threads).max(1) as u32;
-        let (parts, light, common, cloth, wakes, wind) = (&parts, &light, &common, &cloth, wakes.as_ref(), wind.as_ref());
+        let (parts, light, common, cloth, puffs, wakes, wind) =
+            (&parts, &light, &common, &cloth, &puffs, wakes.as_ref(), wind.as_ref());
         std::thread::scope(|scope| {
             let starts = frames.clone().step_by(share as usize);
             let asked: Vec<_> = starts
                 .map(|start| {
                     let some = start..start.saturating_add(share).min(frames.end);
                     scope.spawn(move || {
-                        some.map(|frame| self.one(frame, common, light, parts, film, cloth.get(&frame), wakes, wind))
+                        some.map(|frame| self.one(frame, common, light, parts, film,
+                            (cloth.get(&frame), puffs.get(&frame)), wakes, wind))
                             .collect::<Result<Vec<_>, _>>()
                     })
                 })
@@ -187,12 +194,13 @@ impl FrameInputs<'_> {
         light: &Scene,
         parts: &Parts,
         film: Film<'_>,
-        cloth: Option<&Digest>,
+        (cloth, puffs): (Option<&Digest>, Option<&Digest>),
         wakes: Option<&WakeMeshes>,
         wind: Option<&rendom_scene::wind::Field>,
     ) -> Result<Digest, Error> {
         let time = self.time;
-        let asked = if film.rows.is_some() { film } else { Film { scene: light, ..film } };
+        let reads_poses = film.rows.is_some() || !film.scene.acts.is_empty();
+        let asked = if reads_poses { film } else { Film { scene: light, ..film } };
         let state = |tick: Tick| asked.state_at(tick);
         let open = time.rate.frame_to_tick(i64::from(frame));
         let first = state(open)?;
@@ -222,9 +230,12 @@ impl FrameInputs<'_> {
                     .collect();
                 seen.extend(json(&(wind.clock_packet(at), sources)));
             }
-            if let Some(shot) = film.rows.and_then(|rows| rows.shots.get(&state.shot)) {
+            if reads_poses {
+                let shot = film.rows.and_then(|rows| rows.shots.get(&state.shot));
                 for (object, authored) in objects.iter().zip(&film.scene.objects) {
-                    if !authored.hidden && (shot.has_body(&object.name) || !authored.keys.is_empty()) {
+                    if !authored.hidden && (shot.is_some_and(|shot| shot.has_body(&object.name))
+                        || !authored.keys.is_empty() || !object.pose.goals.is_empty())
+                    {
                         seen.extend(json(&(&object.name, &object.pose)));
                     }
                 }
@@ -280,6 +291,16 @@ impl FrameInputs<'_> {
         if let Some(cloth) = cloth {
             things.extend(cloth.0);
         }
+        if let Some(puffs) = puffs {
+            things.extend(puffs.0);
+        }
+        if let Some(wind) = wind
+            && matches!(self.quality.way, crate::Way::Full | crate::Way::Fast)
+            && rendom_look::inherits_fog_wind(self.scene)
+        {
+            let sources: Vec<_> = rendom_motion::card_air::fog_sources(wind, open).collect();
+            things.extend(Digest::of_parts([("fog wind sources", bytemuck::cast_slice(&sources))]).0);
+        }
         for thing in &parts.things {
             if !there(thing) && !films {
                 things.extend(thing.hidden.0);
@@ -297,7 +318,7 @@ impl FrameInputs<'_> {
                 let within: Vec<i64> = within.map(|change| change.0 - open.0).collect();
                 things.extend(json(&(form, thing.changes.len() == form, within)));
             }
-            if let Some(obj) = thing.keyed_object.filter(|_| film.rows.is_none()) {
+            if let Some(obj) = thing.keyed_object.filter(|_| !reads_poses) {
                 let p0 = rendom_scene::object_pose_at(self.scene, obj, &time.strikes, open)?;
                 let p1 = rendom_scene::object_pose_at(self.scene, obj, &time.strikes, last)?;
                 for pose in [p0, p1].into_iter().flatten() {
@@ -785,6 +806,81 @@ mod performance_identity_tests {
     use rendom_core::{Column, FilmTime, FrameRate, Table, math::UPRIGHT};
     use rendom_scene::{Performed, SceneId};
     use std::sync::Arc;
+
+    #[test]
+    fn fog_identity_counts_the_wind_backtrace() {
+        historical_wind_identity(false);
+    }
+
+    #[test]
+    fn puff_identity_counts_the_wind_since_birth() {
+        historical_wind_identity(true);
+    }
+
+    fn historical_wind_identity(puffs: bool) {
+        use serde_json::json;
+        let mut raw: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/first/scene.json")).unwrap();
+        raw["wind"] = json!({"sources":[{"kind":"wake","of":"still_box"}]});
+        raw["shots"].as_array_mut().unwrap().truncate(1);
+        raw["shots"][0]["shutter"] = json!(0);
+        if puffs {
+            raw["objects"].as_array_mut().unwrap().push(json!({
+                "name":"smoke","class":"free","at":[0,0,1],"size":[3,3,3],"look":"dust",
+                "build":{"kind":"points","table":{
+                    "id":{"u32":[1]},"rest_place":{"vec3":[[0,0,0.5]]},"rest_radius":{"f32":[0.05]},
+                    "born":{"i32":[0]},"throw":{"vec3":[[0,0,1]]},"lasts":{"f32":[1]}
+                },"operators":[{"name":"puff","operator":"puff","set":{"at":1.25,"life":1}}]}
+            }));
+            raw["looks"]["dust"] = json!({"kind":"material.dust","values":{"glow":2}});
+        } else {
+            raw["looks"]["mist"] = json!({"kind":"air.fog","values":{"density":0.02}});
+        }
+        let scene = Scene::read("scene.json", &raw.to_string()).unwrap();
+        let time = FilmTime::read("time.json", include_str!("../../../tests/fixtures/first/time.json")).unwrap();
+        let shot = &scene.shots[0];
+        let end = shot.to.resolve(&time.strikes).unwrap();
+        let count = ((end.0 - 1 + 399) / 400 + 1) as usize;
+        let name = Name::new("still_box").unwrap();
+        let object = scene.object(name.as_str()).unwrap();
+        let rows = |shift| {
+            let mut places = vec![object.at; count];
+            places[178][0] += shift;
+            let body = Table::default()
+                .with("place", Column::Vec3(places))
+                .with("turn", Column::Turn(vec![object.turn(); count]))
+                .with("scale", Column::Vec3(vec![[1.0; 3]; count]));
+            Performance {
+                of: SceneId::of(1, &scene, &time),
+                shots: BTreeMap::from([(shot.name.clone(), Arc::new(Performed::new(
+                    Tick(0), end - Tick(1), Some(end), BTreeMap::from([(name.clone(), body)]),
+                    BTreeMap::new(), Table::default(), Tick(0),
+                )))]),
+            }
+        };
+        let before = rows(0.0);
+        let after = rows(1.0);
+        let film = |rows| Film { scene: &scene, time: &time, folder: Path::new("."), rows: Some(rows) };
+        let open = Tick(96_000);
+        assert_eq!(film(&before).pose_at(object, open).unwrap(), film(&after).pose_at(object, open).unwrap());
+        let wind_before = film(&before).wind_field().unwrap().unwrap();
+        let wind_after = film(&after).wind_field().unwrap().unwrap();
+        let packet = |field: &rendom_scene::wind::Field| {
+            field.source_samples(2.0).map(|src| src.speeds).collect::<Vec<_>>()
+        };
+        assert_eq!(packet(&wind_before), packet(&wind_after));
+        for preset in [Quality::FILM, Quality::FAST] {
+            let quality = Quality { samples: 1, ..Quality::named(preset).unwrap() };
+            let inputs = FrameInputs { frame: 0, scene: &scene, time: &time, shaders: &[], quality: &quality,
+                caches: &[], pictures: Pictures::none(), engine: "test", tracing: "test" };
+            let identities = |rows| inputs.identities_with_rows(Some(rows), 20..73).unwrap();
+            let before = identities(&before);
+            let after = identities(&after);
+            assert_eq!(before[0], after[0], "{preset} before the changed row");
+            assert_ne!(before[48 - 20], after[48 - 20], "{preset} at 2 s");
+            assert_eq!(before[72 - 20], after[72 - 20], "{preset} after the history has expired");
+        }
+    }
 
     #[test]
     fn old_pose_changes_wind_sources_without_changing_the_shutter_pose() {
