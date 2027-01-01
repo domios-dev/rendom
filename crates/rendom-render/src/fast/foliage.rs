@@ -1375,7 +1375,7 @@ impl FastFoliage {
         let time_s = moment.tick as f32 / 48_000.0;
         let mut obstacles: Vec<BrushObstacle> = Vec::new();
         for obj in &moment.film.scene.objects {
-            if obj.hidden || obj.keys.is_empty() {
+            if obj.hidden || !moment.film.can_lead(obj) {
                 continue;
             }
             if let Some(space) = moment.state.object(obj.name.as_str()).and_then(|o| o.space().ok()) {

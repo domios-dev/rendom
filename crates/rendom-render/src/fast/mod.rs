@@ -408,7 +408,7 @@ impl<'a> Fast<'a> {
         let pictures = Arc::new(Pictures::open_with_cache(scene, film.folder, pic_cache)?);
         let mut shaders = Shaders::with_cache(gpu, film.folder, shader_cache);
         let baked = rendom_sim::open(scene, film.time, film.folder)?;
-        let mut world = World::new(&shaders, scene)?;
+        let mut world = World::for_film(&shaders, film)?;
         world.attach(scene, &baked);
         let movers = mover::movers(&mut shaders, &world, film)?;
         let meshlet_lod = std::env::var_os("RENDOM_FAST_LOD").is_none_or(|v| v != "0");
@@ -454,6 +454,7 @@ impl<'a> Fast<'a> {
             }
         }
         let look_film = rendom_look::Film {
+            resolved: Some(film),
             scene,
             strikes: &film.time.strikes,
             folder: film.folder,
@@ -2162,8 +2163,7 @@ impl<'a> Fast<'a> {
             Some(lg) => Some(lg.prepare_frame(
                 self.pack_out.gpu(),
                 &mut passes,
-                self.film.scene,
-                self.film.folder,
+                self.film,
                 state.camera.pos,
                 &stage.lamp_looks,
             )?),
@@ -2632,7 +2632,7 @@ impl<'a> Fast<'a> {
                 continue;
             }
             let (meta, sh_buf, off_buf, vis_buf) =
-                lg.record_bake_zone(&mut passes, scene, zone, &stage, &raster, rest, &sparams);
+                lg.record_bake_zone(&mut passes, self.film, zone, &stage, &raster, rest, &sparams);
             let rb_sh = passes.read_back(sh_buf);
             let rb_off = passes.read_back(off_buf);
             let rb_vis = passes.read_back(vis_buf);
