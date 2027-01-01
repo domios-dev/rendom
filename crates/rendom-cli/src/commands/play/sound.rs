@@ -113,16 +113,21 @@ impl Sound {
         *self.monitor.lock().expect("sound position")
     }
 
-    pub fn picture_time(
-        &self, clock: &PlayClock, slot: Option<u64>, frame: u32,
-    ) -> PictureTime {
-        let generation = self.reading()
+    pub fn picture_time(&self, clock: &PlayClock, slot: Option<u64>, frame: u32) -> PictureTime {
+        let generation = self
+            .reading()
             .filter(|reading| reading.epoch == clock.transport_epoch && reading.heard.ready)
             .map(|reading| reading.heard.generation);
         let phase = slot.map_or(0.0, |slot| {
             slot as f64 + f64::from(frame) - f64::from(clock.frame_for_slot(slot))
         });
-        PictureTime { epoch: clock.transport_epoch, generation, slot, phase, fps: clock.fps }
+        PictureTime {
+            epoch: clock.transport_epoch,
+            generation,
+            slot,
+            phase,
+            fps: clock.fps,
+        }
     }
 
     pub fn sync(&mut self, clock: &mut PlayClock) {

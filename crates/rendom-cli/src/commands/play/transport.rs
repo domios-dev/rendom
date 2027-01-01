@@ -23,6 +23,7 @@ pub(super) struct PlayClock {
     pub(super) monitor: Option<(f32, bool)>,
     pub(super) anchor_slot: u64,
     last_shown_slot: Option<u64>,
+    requested_slot: Option<u64>,
     current_frame: u32,
     shown: u64,
     dropped: u64,
@@ -69,6 +70,7 @@ impl PlayClock {
             monitor: None,
             anchor_slot: 0,
             last_shown_slot: None,
+            requested_slot: None,
             current_frame: start_frame,
             shown: 0,
             dropped: 0,
@@ -114,6 +116,7 @@ impl PlayClock {
             0
         });
         self.last_shown_slot = (first..=last).contains(&frame).then_some(self.anchor_slot);
+        self.requested_slot = None;
     }
 
     pub(super) fn set_paused(&mut self, paused: bool, now: Instant) {
@@ -177,6 +180,11 @@ impl PlayClock {
 
     /// Decides which film slot to draw next (or whether playback has reached its end).
     pub(super) fn next_action(&mut self, now: Instant) -> NextAction {
+        self.next_action_at(now, now)
+    }
+
+    /// Choose the slot for the expected presentation instant, keeping the stop time on wall time.
+    pub(super) fn next_action_at(&mut self, now: Instant, seen_at: Instant) -> NextAction {
         if let Some(limit) = self.limit {
             let end_wall = self.play_start + limit;
             if now >= end_wall {
@@ -184,10 +192,17 @@ impl PlayClock {
                 return NextAction::Done;
             }
         }
-        let now_slot = self.slot_at(now);
-        let target_slot = match self.last_shown_slot {
+        let now_slot = self.slot_at(seen_at);
+        let target_slot = match self.last_shown_slot.max(self.requested_slot) {
             None => 0,
-            Some(prev) => now_slot.max(prev + 1),
+            Some(prev) => {
+                let predicted = if !self.looping && self.slot_at(now) < self.playback_len() {
+                    now_slot.min(self.playback_len() - 1)
+                } else {
+                    now_slot
+                };
+                predicted.max(prev + 1)
+            }
         };
         if !self.looping && target_slot >= self.playback_len() {
             let shot_end_wall = self.wall_of_slot(self.playback_len());
@@ -215,6 +230,16 @@ impl PlayClock {
             present_at,
             skipped_before,
         }
+    }
+
+    pub(super) fn record_presented(&mut self, slot: u64, frame: u32) {
+        if self.last_shown_slot.is_none_or(|last| slot > last) {
+            self.record_shown(slot, frame);
+        }
+    }
+
+    pub(super) fn requested(&mut self, slot: u64) {
+        self.requested_slot = Some(slot);
     }
 
     pub(super) fn next_uncapped(
@@ -430,5 +455,22 @@ mod tests {
         clock.seek(48, now);
         assert!(clock.superseded(requested));
         assert!(!clock.superseded(None));
+    }
+
+    #[test]
+    fn prediction_aims_ahead_and_does_not_request_the_same_slot_twice() {
+        let start = Instant::now();
+        let mut clock = PlayClock::new(0, 100, 24.0, true, None, start);
+        clock.mark_first_shown(start);
+        let expected = start + Duration::from_millis(95);
+        let NextAction::Draw { slot, .. } = clock.next_action_at(start, expected) else {
+            panic!("expected a picture");
+        };
+        assert_eq!(slot, 2);
+        clock.requested(slot);
+        let NextAction::Draw { slot, .. } = clock.next_action_at(start, expected) else {
+            panic!("expected the next picture");
+        };
+        assert_eq!(slot, 3);
     }
 }

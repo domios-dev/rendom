@@ -24,7 +24,7 @@ use crate::commands::cache::raster::Form;
 
 use super::panels::Panels;
 use super::present::{Present, Presenter};
-use super::sound::Sound;
+use super::sound::{PictureTime, Sound};
 use super::style::look::INFORMATION_MS;
 use super::timeline::{
     Choice, Controls, DirtyBar, Inspector, KeyInspector, Layout, Panel, SupersededAction,
@@ -77,6 +77,7 @@ struct Job {
 #[derive(Clone)]
 pub(super) struct Picture {
     pub(super) image: Image,
+    pub timing: Option<PictureTime>,
     job: Job,
     draw_ms: f64,
     gpu_ms: f64,
@@ -279,6 +280,7 @@ impl Worker {
                                         if let Some((samples, image)) = preview {
                                             return send
                                                 .send(Message::Preview(Picture {
+                                                    timing: None,
                                                     image,
                                                     job: Job {
                                                         frame: job.frame,
@@ -433,6 +435,7 @@ fn finish(
 ) -> Result<Picture, Error> {
     let (image, report) = renderer.finish_gpu_image(started)?;
     Ok(Picture {
+                                                    timing: None,
         image,
         job,
         draw_ms: now.elapsed().as_secs_f64() * 1e3,
@@ -455,12 +458,25 @@ struct Candidate {
 struct Pending {
     cancel: Option<Arc<AtomicBool>>,
     scheduled: Option<(u64, Instant)>,
+    timing: Option<PictureTime>,
+    late_until: Option<Instant>,
+    delay: Duration,
     job: Job,
     cancelled: bool,
     cached_quality: Option<String>,
     uploading: bool,
     result: Option<Result<Picture, Error>>,
     began: Instant,
+}
+
+impl Pending {
+    fn ready(&mut self, now: Instant) -> bool {
+        if self.result.is_none() {
+            return false;
+        }
+        let release = self.late_until.get_or_insert(now + self.delay);
+        self.cancelled || (now >= *release && self.scheduled.is_none_or(|(_, date)| now >= date))
+    }
 }
 
 impl Drop for Pending {
@@ -479,6 +495,9 @@ struct Stats {
     presented: u64,
     last_present: Option<Instant>,
     max_present_gap_ms: f64,
+    sound_age_ms: Option<f64>,
+    rejected: u64,
+    draw_ahead_ms: f64,
     max_loop_stall_ms: f64,
     recent_stalls: std::collections::VecDeque<(Instant, f64)>,
     first_frame_ms: f64,
@@ -487,6 +506,46 @@ struct Stats {
 }
 
 impl Stats {
+    fn draw_ahead(&self) -> Duration {
+        Duration::from_secs_f64(self.draw_ahead_ms.clamp(8.0, 150.0) / 1000.0)
+    }
+
+    fn observe_draw(&mut self, picture: &Picture) {
+        let measure = picture.draw_ms + self.present_ms / self.presented.max(1) as f64;
+        self.draw_ahead_ms = 0.85 * self.draw_ahead_ms.max(8.0) + 0.15 * measure;
+    }
+
+    fn sound_presentation(&mut self, shown: &super::present::Shown, clock: &mut PlayClock) -> bool {
+        if shown.dropped {
+            self.rejected += 1;
+            self.draw_ahead_ms = (self.draw_ahead_ms + 12.0).min(150.0);
+            return false;
+        }
+        self.sound_age_ms = shown.age_ms.or(self.sound_age_ms);
+        if let Some(timing) = shown.picture.timing
+            && timing.epoch == clock.transport_epoch
+            && let Some(slot) = timing.slot
+        {
+            clock.record_presented(slot, shown.picture.job.frame);
+        }
+        true
+    }
+
+    fn sound_state(&self, sound: &Sound, clock: &PlayClock, now: Instant) -> Value {
+        let current_freeze = self.last_present
+            .filter(|_| !clock.is_paused())
+            .map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f64() * 1000.0);
+        let heard = sound.reading().map(|reading| reading.heard);
+        json!({
+            "age_ms": self.sound_age_ms,
+            "freeze_ms": self.max_present_gap_ms.max(current_freeze),
+            "drops": clock.dropped(),
+            "refused_presentations": self.rejected,
+            "gaps": heard.map_or(0, |heard| heard.gaps),
+            "longest_device_turn_ms": heard.map_or(0.0, |heard| heard.longest_turn.as_secs_f64() * 1000.0),
+        })
+    }
+
     fn record_loop_stall(&mut self, now: Instant, ms: f64) {
         self.max_loop_stall_ms = self.max_loop_stall_ms.max(ms);
         self.recent_stalls.push_back((now, ms));
@@ -644,6 +703,7 @@ impl Displayed {
         error: bool,
         now: Instant,
     ) -> Result<(), Error> {
+        presenter.transport(clock.transport_epoch, clock.is_paused());
         let size = window::client_size_hwnd(hwnd);
         if size.0 == 0 || size.1 == 0 {
             return Ok(());
@@ -1406,6 +1466,7 @@ fn resolve_object_edit(
 fn from_kept(image: Image, job: Job, form: Form) -> Picture {
     Picture {
         image,
+        timing: None,
         job,
         draw_ms: 0.0,
         gpu_ms: 0.0,
@@ -1506,7 +1567,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         .swapchain(&window, w as u32, h as u32, asked.uncapped)
         .map_err(rendom_render::error::of_card)?;
     let present_mode_name = swapchain.present_mode_name();
-    let presenter = Presenter::new(swapchain)?;
+    let presenter = Presenter::new(swapchain, sound.as_ref().map(|s| Arc::clone(&s.monitor)))?;
     let cache = Arc::new(Mutex::new(Cache::new()));
     let asked = Arc::new(asked);
     let mut worker = Worker::start(
@@ -1597,6 +1658,15 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let mut cache_hits = 0u64;
     let mut native = Panels::default();
     let mut stats = Stats::default();
+    let planted_late = std::env::var_os("RENDOM_SOUND_NULL").is_some()
+        && std::env::var_os("RENDOM_SOUND_TEST_LATE").is_some();
+    let delay = |slot: Option<u64>| {
+        if planted_late && slot.is_some_and(|slot| slot % 10 == 9) {
+            Duration::from_millis(80)
+        } else {
+            Duration::ZERO
+        }
+    };
     let mut candidate: Option<Candidate> = None;
     let mut reload_names = Vec::new();
     let mut settings_pending = false;
@@ -1675,6 +1745,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             while let Ok(result) = presenter.shown.try_recv() {
                 match result {
                     Ok(shown) => {
+                        if !stats.sound_presentation(&shown, &mut clock) {
+                            continue;
+                        }
                         stats.present_ms += shown.elapsed_ms;
                         stats.presented += 1;
                         if let Some(last) = stats.last_present.replace(shown.at) {
@@ -1713,16 +1786,18 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         }
                     }
                 }
-                if wait.result.is_some()
-                    && (wait.cancelled || wait.scheduled.is_none_or(|(_, date)| now >= date))
-                {
+                if wait.ready(now) {
                     let mut past = pending.take().expect("frame request");
                     let result = past.result.take().expect("rendered frame");
                     if !past.cancelled {
-                        if let Ok(picture) = result {
+                        if let Ok(mut picture) = result {
+                            picture.timing = past.timing;
+                            if picture.timing.is_some() { stats.observe_draw(&picture); }
                             stats.draw_ms += picture.draw_ms;
                             stats.gpu_ms += picture.gpu_ms;
-                            if let Some((slot, _)) = past.scheduled {
+                            if let Some((slot, _)) = past.scheduled
+                                && past.timing.is_none()
+                            {
                                 clock.record_shown(slot, picture.job.frame);
                             }
                             displayed.latest_quality =
@@ -1745,7 +1820,11 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     frame,
                     present_at,
                     ..
-                } = clock.next_action(now)
+                } = if sound.is_some() {
+                    clock.next_action_at(now, now + stats.draw_ahead())
+                } else {
+                    clock.next_action(now)
+                }
                 {
                     let frame = scene.span.playable(frame, false);
                     let job = Job {
@@ -1764,9 +1843,15 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         })
                         .is_ok()
                     {
+                        if sound.is_some() {
+                            clock.requested(slot);
+                        }
                         pending = Some(Pending {
                             cancel: None,
                             scheduled: Some((slot, present_at)),
+                            timing: sound.as_ref().map(|sound| sound.picture_time(&clock, Some(slot), job.frame)),
+                            late_until: None,
+                            delay: delay(Some(slot)),
                             job,
                             cancelled: false,
                             cached_quality: None,
@@ -1836,6 +1921,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         let mut picture_changed = false;
         while let Ok(result) = presenter.shown.try_recv() {
             let shown = result?;
+            if !stats.sound_presentation(&shown, &mut clock) {
+                continue;
+            }
             stats.present_ms += shown.elapsed_ms;
             stats.presented += 1;
             if let Some(last) = stats.last_present.replace(shown.at) {
@@ -1974,6 +2062,10 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 (client.1 as u32).saturating_sub(displayed.bottom_space).max(1),
             ],
         );
+        if let Some(sound) = &mut sound {
+            presenter.transport(clock.transport_epoch, clock.is_paused());
+            sound.sync(&mut clock);
+        }
         if change.owner || change.seek {
             prefetch.activity(now, change.scrubbing || change.seek || !clock.is_paused());
         }
@@ -2977,6 +3069,10 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         || view_changed
                     {
                         clock = new_clock;
+                        if let Some(sound) = &mut sound {
+                            presenter.transport(clock.transport_epoch, clock.is_paused());
+                            sound.sync(&mut clock);
+                        }
                         selection = selected;
                         free = camera;
                         mark = next_mark.map(Arc::from);
@@ -3193,6 +3289,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             &jobs_feed.view,
                         );
                         state["max_loop_stall_ms"] = json!(stats.max_loop_stall_ms);
+                        if let Some(sound) = &sound {
+                            state["sound"] = stats.sound_state(sound, &clock, now);
+                        }
                         state["recent_loop_stall_ms"] = json!(stats.recent_max_loop_stall_ms(now));
                         control::reply(socket, Ok(state));
                     }
@@ -3707,17 +3806,19 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     Err(mpsc::TryRecvError::Disconnected) => wait.result = Some(Err(stopped())),
                 }
             }
-            if wait.result.is_some()
-                && (wait.cancelled || wait.scheduled.is_none_or(|(_, date)| now >= date))
-            {
+            if wait.ready(now) {
                 let mut past = pending.take().expect("frame request");
                 let result = past.result.take().expect("rendered frame");
                 if !past.cancelled {
                     match result {
-                        Ok(picture) => {
+                        Ok(mut picture) => {
+                            picture.timing = past.timing;
+                            if picture.timing.is_some() { stats.observe_draw(&picture); }
                             stats.draw_ms += picture.draw_ms;
                             stats.gpu_ms += picture.gpu_ms;
-                            if let Some((slot, _)) = past.scheduled {
+                            if let Some((slot, _)) = past.scheduled
+                                && past.timing.is_none()
+                            {
                                 clock.record_shown(slot, picture.job.frame);
                             }
                             if picture.job.samples == Some(scene.final_samples) {
@@ -3941,6 +4042,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             };
             let waiting_for_preview =
                 setting_wait && !clock.is_paused() && scene.quality_name == Quality::FILM;
+            if seek && sound.is_some() && !clock.is_paused() {
+                seek = false;
+            }
             let job = if seek && status.is_none() {
                 seek = false;
                 Some((picture_job(clock.current_frame(), None), None))
@@ -3960,6 +4064,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             } else if !clock.is_paused() && status.is_none() {
                 let action = if asked.uncapped && sound.is_none() {
                     clock.next_uncapped(now, asked.seconds, asked.once)
+                } else if sound.is_some() {
+                    clock.next_action_at(now, now + stats.draw_ahead())
                 } else {
                     clock.next_action(now)
                 };
@@ -4010,6 +4116,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 if waiting_for_preview && cached.is_none() && !uploading {
                     seek |= scheduled.is_none();
                 } else {
+                    if sound.is_some() && let Some((slot, _)) = scheduled {
+                        clock.requested(slot);
+                    }
                     if cached.is_some() || uploading {
                         cache_hits += 1;
                     } else {
@@ -4025,6 +4134,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     pending = Some(Pending {
                         cancel,
                         scheduled,
+                        timing: sound.as_ref().map(|sound| sound.picture_time(&clock, scheduled.map(|(slot, _)| slot), job.frame)),
+                        late_until: None,
+                        delay: delay(scheduled.map(|(slot, _)| slot)),
                         job,
                         cancelled: false,
                         cached_quality,
@@ -4095,6 +4207,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     &jobs_feed.view,
                 );
                 answer["max_loop_stall_ms"] = json!(stats.max_loop_stall_ms);
+                if let Some(sound) = &sound {
+                    answer["sound"] = stats.sound_state(sound, &clock, now);
+                }
                 let result = (|| {
                     if reply.copy {
                         let (path, key) = copy_camera(&window, &scene, &displayed)?;
@@ -4130,6 +4245,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     for reply in replies.into_iter().chain(pending_control.into_values()) {
         control::reply(reply.socket, Err(stopped()));
     }
+    let sound_state = sound.as_ref().map(|s| stats.sound_state(s, &clock, Instant::now()));
     if let Some(sound) = sound {
         sound.finish(&clock);
     }
@@ -4152,7 +4268,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let shown_count = clock.shown();
     let dropped_count = clock.dropped();
     let frames = shown_count.max(1) as f64;
-    let data = json!({
+    let mut data = json!({
         "shot": scene.span.name, "scene": shown(&asked.scene), "time": shown(&scene.time_path),
         "quality": scene.quality_name, "size": scene.quality.size, "samples": scene.quality.samples,
         "range": [scene.span.start_frame, scene.span.end_frame], "film_fps": scene.span.fps,
@@ -4167,5 +4283,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         "reloads": stats.reloads, "reload_errors": stats.reload_errors,
         "card": {"name": card_info.name, "driver": card_info.driver},
     });
+    if let Some(sound) = sound_state {
+        data["sound"] = sound;
+    }
     Ok((data, vec![]))
 }

@@ -1,11 +1,17 @@
 use super::player::Picture;
+use super::sound::{PictureTime, Reading};
 use super::style::look::BACKGROUND;
 use rendom_core::{Error, Failure};
 use rendom_gpu::{Swapchain, Viewport};
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const AGE_LIMIT_MS: f64 = 41.7;
+
+type Monitor = Arc<Mutex<Option<Reading>>>;
+type Transport = Arc<Mutex<Option<(Instant, bool)>>>;
 
 pub(super) struct Present {
     pub picture: Picture,
@@ -20,6 +26,8 @@ pub(super) struct Shown {
     pub quality: String,
     pub at: Instant,
     pub elapsed_ms: f64,
+    pub dropped: bool,
+    pub age_ms: Option<f64>,
 }
 
 #[derive(Default)]
@@ -32,18 +40,22 @@ pub(super) struct Presenter {
     mail: Arc<(Mutex<Mailbox>, Condvar)>,
     pub shown: mpsc::Receiver<Result<Shown, Error>>,
     thread: Option<JoinHandle<()>>,
+    transport: Option<Transport>,
 }
 
 impl Presenter {
-    pub fn new(mut swapchain: Swapchain) -> Result<Self, Error> {
+    pub fn new(mut swapchain: Swapchain, monitor: Option<Monitor>) -> Result<Self, Error> {
         let mail = Arc::new((Mutex::new(Mailbox::default()), Condvar::new()));
         let mailbox = Arc::clone(&mail);
         let (sender, shown) = mpsc::channel();
+        let transport = monitor.as_ref().map(|_| Arc::new(Mutex::new(None)));
+        let gate = transport.clone();
         let thread = thread::Builder::new()
             .name("play present".to_owned())
             .spawn(move || {
                 super::window::prepare();
                 let (lock, wake) = &*mailbox;
+                let mut present_time = Duration::from_millis(2);
                 loop {
                     let mut inbox = wake
                         .wait_while(lock.lock().expect("present mailbox"), |state| {
@@ -56,6 +68,33 @@ impl Presenter {
                     let job = inbox.next.take().expect("picture to present");
                     drop(inbox);
                     let start = Instant::now();
+                    let mut reading = None;
+                    if let Some((gate, monitor)) = gate.as_ref().zip(monitor.as_ref()) {
+                        let current = *gate.lock().expect("play transport");
+                        reading = *monitor.lock().expect("sound position");
+                        if let Some((epoch, paused)) = current
+                            && !matches_time(
+                                job.picture.timing,
+                                reading,
+                                epoch,
+                                paused,
+                                start + present_time,
+                            )
+                        {
+                            let result = Shown {
+                                picture: job.picture,
+                                quality: job.quality,
+                                at: start,
+                                elapsed_ms: 0.0,
+                                dropped: true,
+                                age_ms: None,
+                            };
+                            if sender.send(Ok(result)).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
                     match swapchain.present_view_with_background(
                         &job.picture.image,
                         job.size,
@@ -67,11 +106,20 @@ impl Presenter {
                         Ok(false) => {}
                         Ok(true) => {
                             let at = Instant::now();
+                            let elapsed = at - start;
+                            if gate.is_some() {
+                                present_time = (present_time * 7 + elapsed) / 8;
+                            }
+                            let age_ms = reading
+                                .zip(job.picture.timing)
+                                .and_then(|(reading, timing)| age(timing, reading, at));
                             let result = Shown {
                                 picture: job.picture,
                                 quality: job.quality,
                                 at,
-                                elapsed_ms: (at - start).as_secs_f64() * 1000.0,
+                                elapsed_ms: elapsed.as_secs_f64() * 1000.0,
+                                dropped: false,
+                                age_ms,
                             };
                             if sender.send(Ok(result)).is_err() {
                                 break;
@@ -89,6 +137,7 @@ impl Presenter {
             mail,
             shown,
             thread: Some(thread),
+            transport,
         })
     }
 
@@ -97,6 +146,45 @@ impl Presenter {
         lock.lock().expect("present mailbox").next = Some(job);
         wake.notify_one();
     }
+
+    pub fn transport(&self, epoch: Instant, paused: bool) {
+        if let Some(clock) = &self.transport {
+            *clock.lock().expect("play transport") = Some((epoch, paused));
+        }
+    }
+}
+
+fn age(timing: PictureTime, reading: Reading, at: Instant) -> Option<f64> {
+    if timing.slot.is_none()
+        || reading.epoch != timing.epoch
+        || !reading.heard.ready
+        || reading.heard.failed
+        || Some(reading.heard.generation) != timing.generation
+    {
+        return None;
+    }
+    Some((reading.slot_at(at) - timing.phase) * 1000.0 / timing.fps)
+}
+
+fn matches_time(
+    timing: Option<PictureTime>,
+    reading: Option<Reading>,
+    epoch: Instant,
+    paused: bool,
+    expected: Instant,
+) -> bool {
+    if timing.is_some_and(|timing| timing.epoch != epoch) {
+        return false;
+    }
+    let Some(reading) = reading.filter(|reading| !reading.heard.failed) else {
+        return true;
+    };
+    if paused {
+        return timing.is_some();
+    }
+    timing
+        .and_then(|timing| age(timing, reading, expected))
+        .is_some_and(|ms| ms.abs() <= AGE_LIMIT_MS)
 }
 
 impl Drop for Presenter {
