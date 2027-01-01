@@ -1517,6 +1517,18 @@ impl SceneStore {
         self.apply_observed(ops, "apply", options, hook, None)
     }
 
+    /// Apply operations as one revision, preserving the caller's source line on a refusal.
+    pub fn apply_numbered(
+        &self,
+        entries: &[(usize, &SceneOp)],
+        op_name: &str,
+        options: &MutateOptions,
+        hook: &dyn SceneHook,
+    ) -> Result<MutationResult, StoreError> {
+        let entries: Vec<_> = entries.iter().map(|&(line, op)| (Some(line), op)).collect();
+        self.apply_entries_observed(&entries, op_name, options, hook, None)
+    }
+
     /// Same as [`SceneStore::apply`], exposing an [`AtomicWriteObserver`] for crash tests.
     pub fn apply_observed(
         &self,

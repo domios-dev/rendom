@@ -40,6 +40,7 @@ mod probe;
 mod render;
 mod retarget;
 mod scene;
+mod script;
 mod screen;
 mod serve;
 mod sheet;
@@ -88,6 +89,7 @@ pub const GROUPS: &[&[Command]] = &[
     grow::COMMANDS,
     table::COMMANDS,
     scene::COMMANDS,
+    script::COMMANDS,
     screen::COMMANDS,
     probe::COMMANDS,
     clock::COMMANDS,

@@ -69,7 +69,7 @@ pub use live_edits::{
 pub use lock::DEFAULT_LOCK_TIMEOUT;
 pub use log::{LogEntry, Renamed};
 pub use path::{
-    COLLECTIONS, ChangeOp, DanglingReference, FieldChange, apply_field_change, diff_scenes,
+    COLLECTIONS, ChangeOp, DanglingReference, FieldChange, add_item, apply_field_change, diff_scenes, get_path, set_path,
     find_dangling_references, find_dependents, infer_collection, known_names, unset_path,
     validate_entity_name, validate_scene_names,
 };

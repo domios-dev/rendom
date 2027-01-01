@@ -5,7 +5,10 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+/// Twenty times the 655,201 checkpoints measured by the one-minute film stub.
+const CHECKPOINTS: u64 = 13_104_020;
 const MEMORY: usize = 256 * 1024 * 1024;
+const NATIVE_STRING_BYTES: usize = 1024 * 1024;
 const STRANGER_TIME: Duration = Duration::from_secs(10);
 const CHUNK: &str = "rendom-script";
 const NEXT: &str = "rendom guide script";
@@ -14,13 +17,17 @@ const BASE: &[&str] = &[
 ];
 
 #[derive(Clone, Copy)]
-struct Limits {
+pub(crate) struct Limits {
     steps: u64,
     memory: usize,
     wall: Option<Duration>,
 }
 
 impl Limits {
+    pub(crate) fn for_run(stranger: bool) -> Self {
+        Self::new(CHECKPOINTS, stranger)
+    }
+
     fn new(steps: u64, stranger: bool) -> Self {
         Self {
             steps,
@@ -31,7 +38,7 @@ impl Limits {
 }
 
 #[derive(Clone, Copy)]
-enum Work {
+pub(crate) enum Work {
     Rows,
     Places,
     Files,
@@ -39,7 +46,7 @@ enum Work {
 }
 
 impl Work {
-    fn limit(self) -> usize {
+    pub(crate) const fn limit(self) -> usize {
         match self {
             Self::Rows | Self::Places => 1_000_000,
             Self::Files => 1_000,
@@ -56,7 +63,7 @@ impl Work {
         }
     }
 
-    fn check(self, amount: usize) -> mlua::Result<()> {
+    pub(crate) fn check(self, amount: usize) -> mlua::Result<()> {
         if amount <= self.limit() {
             return Ok(());
         }
@@ -71,10 +78,11 @@ impl Work {
     }
 }
 
-fn refused(code: &str, message: impl Into<String>) -> Error {
+pub(crate) fn refused(code: &str, message: impl Into<String>) -> Error {
     Error::new(Failure::Refused, code, message, NEXT)
 }
 
+#[cfg(test)]
 fn check_repeat(
     source: &Source<'_>,
     mut produce: impl FnMut() -> Result<Vec<u8>, Error>,
@@ -91,7 +99,7 @@ fn check_repeat(
     Ok(())
 }
 
-fn current_line(lua: &Lua) -> Option<usize> {
+pub(crate) fn current_line(lua: &Lua) -> Option<usize> {
     (0..)
         .map_while(|level| lua.inspect_stack(level, |frame| frame.current_line()))
         .flatten()
@@ -99,7 +107,7 @@ fn current_line(lua: &Lua) -> Option<usize> {
 }
 
 /// VM interruptions occur at Luau checkpoints. GC never contributes to the count.
-fn run(
+pub(crate) fn run(
     source: &Source<'_>,
     limits: Limits,
     install: impl FnOnce(&Lua, &Table) -> mlua::Result<()>,
@@ -114,6 +122,9 @@ fn run(
     Work::FileBytes
         .check(source.text.len())
         .map_err(|error| diagnose(source, &error, 1))?;
+    Work::Files
+        .check(1)
+        .map_err(|error| diagnose(source, &error, 1))?;
 
     let started = Instant::now();
     let steps = Rc::new(Cell::new(0));
@@ -121,6 +132,7 @@ fn run(
     let execute = || -> mlua::Result<()> {
         let lua = Lua::new();
         lua.set_memory_limit(limits.memory)?;
+        limit_libraries(&lua)?;
         lua.sandbox(true)?;
         let env = lua.create_table()?;
         for name in BASE {
@@ -172,8 +184,49 @@ fn run(
     Ok(steps.get())
 }
 
-fn script_line(text: &str) -> Option<u32> {
-    text.lines().find_map(|line| {
+fn limit_libraries(lua: &Lua) -> mlua::Result<()> {
+    // The string metatable also exposes this table through method calls.
+    // Limit the original tables before freezing them.
+    let globals = lua.globals();
+    let string: Table = globals.get("string")?;
+    keep(
+        &string,
+        &["format", "len", "lower", "reverse", "sub", "upper"],
+    )?;
+    string.raw_set(
+        "rep",
+        lua.create_function(|lua, (unit, copies): (mlua::String, usize)| {
+            let unit = unit.as_bytes();
+            if unit.len().saturating_mul(copies) > NATIVE_STRING_BYTES {
+                return Err(mlua::Error::external(refused(
+                    "script.too_much",
+                    "string.rep can make at most 1 MiB in one call",
+                )));
+            }
+            lua.create_string(unit.as_ref().repeat(copies))
+        })?,
+    )?;
+    strict(lua, &string, "string field")?;
+    let table: Table = globals.get("table")?;
+    keep(&table, &["insert", "remove"])?;
+    strict(lua, &table, "table field")
+}
+
+fn keep(table: &Table, names: &[&str]) -> mlua::Result<()> {
+    let keys = table
+        .pairs::<String, Value>()
+        .map(|pair| pair.map(|(key, _)| key))
+        .collect::<mlua::Result<Vec<_>>>()?;
+    for key in keys {
+        if !names.contains(&key.as_str()) {
+            table.raw_set(key, Value::Nil)?;
+        }
+    }
+    Ok(())
+}
+
+fn script_lines(text: &str) -> impl Iterator<Item = u32> {
+    text.lines().filter_map(|line| {
         let (_, rest) = line.split_once(CHUNK)?;
         let rest = rest.strip_prefix(':')?;
         rest.split(|ch: char| !ch.is_ascii_digit())
@@ -185,13 +238,14 @@ fn script_line(text: &str) -> Option<u32> {
 
 fn diagnose(source: &Source<'_>, error: &mlua::Error, mut line: usize) -> Error {
     let mut cause = error;
+    let mut trace = Vec::new();
     while let mlua::Error::CallbackError {
         cause: inner,
         traceback,
     } = cause
     {
-        if let Some(found) = script_line(traceback) {
-            line = found as usize;
+        if trace.is_empty() {
+            trace.extend(script_lines(traceback));
         }
         cause = inner;
     }
@@ -200,9 +254,7 @@ fn diagnose(source: &Source<'_>, error: &mlua::Error, mut line: usize) -> Error 
     } else {
         match cause {
             mlua::Error::SyntaxError { message, .. } => {
-                if let Some(found) = script_line(message) {
-                    line = found as usize;
-                }
+                trace.extend(script_lines(message));
                 refused("script.compile", message.clone())
             }
             mlua::Error::MemoryError(_) => {
@@ -210,17 +262,33 @@ fn diagnose(source: &Source<'_>, error: &mlua::Error, mut line: usize) -> Error 
             }
             other => {
                 let message = other.to_string();
-                if let Some(found) = script_line(&message) {
-                    line = found as usize;
+                if trace.is_empty() {
+                    trace.extend(script_lines(&message));
                 }
                 refused("script.run", message)
             }
         }
     };
-    failure.at(source.file, line.max(1).try_into().unwrap_or(u32::MAX))
+    if let Some(&first) = trace.first() {
+        line = first as usize;
+    }
+    let mut failure = failure.at(source.file, line.max(1).try_into().unwrap_or(u32::MAX));
+    for call in trace.into_iter().skip(1) {
+        if call as usize != line
+            && !failure
+                .more
+                .iter()
+                .any(|e| e.place.as_ref().is_some_and(|p| p.line == call))
+        {
+            failure
+                .more
+                .push(refused(&failure.code, "called from here").at(source.file, call));
+        }
+    }
+    failure
 }
 
-fn strict(lua: &Lua, table: &Table, site: &'static str) -> mlua::Result<()> {
+pub(crate) fn strict(lua: &Lua, table: &Table, site: &'static str) -> mlua::Result<()> {
     let mut names: Vec<_> = table
         .pairs::<String, Value>()
         .map(|pair| pair.map(|(key, _)| key))
@@ -234,11 +302,13 @@ fn strict(lua: &Lua, table: &Table, site: &'static str) -> mlua::Result<()> {
                 Value::String(key) => key.to_string_lossy(),
                 other => other.type_name().to_owned(),
             };
+            let key: String = key.chars().take(128).collect();
+            let near = rendom_layout::nearest_names(&key, names.iter().map(String::as_str), 5);
             Err::<Value, _>(mlua::Error::external(refused(
                 "script.unknown_name",
                 format!(
                     "unknown {site} {key:?}. Known names are {}.",
-                    names.join(", ")
+                    near.join(", ")
                 ),
             )))
         })?,
@@ -260,7 +330,6 @@ fn math(lua: &Lua) -> mlua::Result<Table> {
         ("cos", libm::cos),
         ("exp", libm::exp),
         ("floor", libm::floor),
-        ("log", libm::log),
         ("log10", libm::log10),
         ("round", libm::round),
         ("sin", libm::sin),
@@ -272,8 +341,6 @@ fn math(lua: &Lua) -> mlua::Result<Table> {
     for (name, f) in [
         ("atan2", libm::atan2 as fn(f64, f64) -> f64),
         ("fmod", libm::fmod),
-        ("max", libm::fmax),
-        ("min", libm::fmin),
         ("pow", libm::pow),
     ] {
         math.set(
@@ -281,12 +348,34 @@ fn math(lua: &Lua) -> mlua::Result<Table> {
             lua.create_function(move |_, (x, y): (f64, f64)| Ok(f(x, y)))?,
         )?;
     }
+    math.set(
+        "log",
+        lua.create_function(|_, (x, base): (f64, Option<f64>)| {
+            Ok(match base {
+                Some(base) => libm::log(x) / libm::log(base),
+                None => libm::log(x),
+            })
+        })?,
+    )?;
+    for (name, f) in [
+        ("max", libm::fmax as fn(f64, f64) -> f64),
+        ("min", libm::fmin),
+    ] {
+        math.set(
+            name,
+            lua.create_function(move |_, (first, rest): (f64, mlua::Variadic<f64>)| {
+                Ok(rest.into_iter().fold(first, f))
+            })?,
+        )?;
+    }
+    math.set("rad", lua.create_function(|_, x: f64| Ok(x.to_radians()))?)?;
+    math.set("deg", lua.create_function(|_, x: f64| Ok(x.to_degrees()))?)?;
     math.set("pi", std::f64::consts::PI)?;
     strict(lua, &math, "math field")?;
     Ok(math)
 }
 
-fn finite(number: f64) -> mlua::Result<f64> {
+pub(crate) fn finite(number: f64) -> mlua::Result<f64> {
     if number.is_finite() {
         Ok(number)
     } else {
@@ -297,6 +386,7 @@ fn finite(number: f64) -> mlua::Result<f64> {
     }
 }
 
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -347,12 +437,35 @@ mod tests {
         let limits = generous();
         assert_eq!(limits.memory, 256 * 1024 * 1024);
         refused_then_recovers(
-            "local n = 270 * 1024 * 1024\nlocal huge = string.rep('x', n)",
+            "local kept = {}\nfor i=1,320 do kept[i] = string.rep(string.format('%03d', i), 349524) end",
             "script.too_large",
             2,
             limits,
             |_, _| Ok(()),
         );
+    }
+
+    #[test]
+    fn native_work_is_bounded_even_through_string_methods() {
+        assert_eq!(Limits::for_run(true).steps, 13_104_020);
+        for expression in ["string.rep('x', 1048577)", "('x'):rep(1048577)"] {
+            refused_then_recovers(expression, "script.too_much", 1, generous(), |_, _| Ok(()));
+        }
+        for expression in [
+            "string.gsub('a', 'a', 'b')",
+            "('x'):match('x')",
+            "table.concat({'a', 'b'})",
+        ] {
+            refused_then_recovers(expression, "script.unknown_name", 1, generous(), |_, _| {
+                Ok(())
+            });
+        }
+        run(
+            &source("assert(#string.rep('x', 1048576) == 1048576)"),
+            generous(),
+            |_, _| Ok(()),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -420,6 +533,26 @@ mod tests {
             let text = format!("local a = 1\nlocal forbidden = {word}");
             refused_then_recovers(&text, "script.unknown_name", 2, generous(), |_, _| Ok(()));
         }
+    }
+
+    #[test]
+    fn an_error_keeps_the_call_that_led_to_its_line() {
+        let error = refused_then_recovers(
+            "local function bad() return unknown() end\nbad()",
+            "script.unknown_name",
+            1,
+            generous(),
+            |_, _| Ok(()),
+        );
+        assert!(
+            error.more.iter().any(|call| {
+                call.place
+                    .as_ref()
+                    .is_some_and(|place| place.line == 2 && place.file == "gate.luau")
+                    && call.next == NEXT
+            }),
+            "{error:?}"
+        );
     }
 
     #[test]

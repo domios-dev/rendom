@@ -13,7 +13,7 @@ compiler and VM run in process.
 | MIT | `generic-array` 0.14.7, `libm` 0.2.16, `mlua` 0.11.6, `mlua-sys` 0.10.0, `zmij` 1.1.23 |
 | MIT option | `block-buffer` 0.10.4, `bstr` 1.14.0, `bytemuck` 1.25.2, `cfg-if` 1.0.5, `cpufeatures` 0.2.17, `crypto-common` 0.1.7, `digest` 0.10.7, `either` 1.19.0, `itoa` 1.0.19, `libc` 0.2.192, `lock_api` 0.4.14, `memchr` 2.8.4, `num-traits` 0.2.19, `parking_lot` 0.12.5, `parking_lot_core` 0.9.12, `rustc-hash` 2.1.5, `scopeguard` 1.2.0, `serde` 1.0.230, `serde_core` 1.0.230, `serde_json` 1.0.157, `sha2` 0.10.9, `smallvec` 1.16.7, `typenum` 1.20.1 |
 | MIT option, Windows | `windows-link` 0.2.1 |
-| Repository MIT | `rendom-core` 0.1.0, `rendom-script` 0.1.0 |
+| Repository MIT | `rendom-core` 0.1.0, `rendom-files` 0.1.0, `rendom-kit` 0.1.0, `rendom-layout` 0.1.0, `rendom-motion` 0.1.0, `rendom-scene` 0.1.0, `rendom-script` 0.1.0, `rendom-store` 0.1.0 |
 
 The `luau0-src` crate's MIT licence covers the bundled Lua and Luau sources.
 Its build lists these C++ archives for both targets:
