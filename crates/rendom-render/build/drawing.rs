@@ -31,7 +31,7 @@ pub const DRAWING: [&str; 20] = [
 
 /// A change in one of these costs nobody a film; with the reason.
 #[allow(dead_code)] // for the test
-pub const NOT_DRAWING: [(&str, &str); 11] = [
+pub const NOT_DRAWING: [(&str, &str); 12] = [
     ("rendom-brush", "paints strokes, stamps and washes into files; their digests are in the identity"),
     ("rendom-check", "looks at finished frames"),
     ("rendom-cli", "commands and guide; a frame is drawn by rendom-render"),
@@ -42,6 +42,7 @@ pub const NOT_DRAWING: [(&str, &str); 11] = [
     ("rendom-model", "makes files of triangles and maps; their digests are in the identity"),
     ("rendom-paint", "makes pictures and maps from a shot; their digests are in the identity"),
     ("rendom-sheet", "puts finished frames side by side"),
+    ("rendom-solid", "answers rigid surface queries without drawing frames"),
     ("rendom-store", "keeps the scene file, whose content is in the identity itself"),
 ];
 

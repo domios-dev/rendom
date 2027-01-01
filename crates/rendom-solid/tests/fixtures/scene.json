@@ -1,0 +1,212 @@
+{
+  "schema": "rendom.scene/1",
+  "name": "solid_demo",
+  "seed": 44,
+  "frame": [
+    100,
+    50
+  ],
+  "objects": [
+    {
+      "name": "door",
+      "class": "wall",
+      "size": [
+        4,
+        0.1,
+        3
+      ],
+      "at": [
+        0,
+        0,
+        1.5
+      ],
+      "build": {
+        "kind": "mesh",
+        "file": "portal.gltf",
+        "digest": "3fac5cb3ea7c18503ff3d0a8d535eb57886b8d283c703379454aabb4e4f83442"
+      }
+    },
+    {
+      "name": "turning",
+      "class": "wall",
+      "size": [
+        3,
+        0.15,
+        2.4
+      ],
+      "at": [
+        4,
+        2,
+        1.2
+      ],
+      "build": {
+        "kind": "mesh",
+        "file": "portal.gltf",
+        "digest": "3fac5cb3ea7c18503ff3d0a8d535eb57886b8d283c703379454aabb4e4f83442"
+      },
+      "yaw": 28,
+      "keys": [
+        {
+          "at": 0
+        },
+        {
+          "at": 1,
+          "pos": [
+            3.5,
+            2.5,
+            1.2
+          ],
+          "yaw": 66,
+          "scale": [
+            1.25,
+            1.5,
+            0.9
+          ]
+        }
+      ]
+    },
+    {
+      "name": "screen",
+      "class": "wall",
+      "size": [
+        2,
+        0.1,
+        2
+      ],
+      "at": [
+        -3.4,
+        0.4,
+        1
+      ],
+      "build": {
+        "kind": "mesh",
+        "file": "screen.gltf",
+        "digest": "bd2d7db4655a5386dc75904bfd35c450150c4fd8107fb8b76e9cca1ed6cd0a08"
+      },
+      "yaw": -8
+    },
+    {
+      "name": "gone",
+      "class": "wall",
+      "size": [
+        1,
+        0.1,
+        1
+      ],
+      "at": [
+        9,
+        9,
+        0.5
+      ],
+      "build": {
+        "kind": "mesh",
+        "file": "portal.gltf",
+        "digest": "3fac5cb3ea7c18503ff3d0a8d535eb57886b8d283c703379454aabb4e4f83442"
+      }
+    },
+    {
+      "name": "slope",
+      "class": "block",
+      "size": [
+        1.4,
+        1.4,
+        0.2
+      ],
+      "at": [
+        -2.2,
+        -1.7,
+        0.35
+      ],
+      "look": "stone",
+      "pitch": 20
+    },
+    {
+      "name": "stair",
+      "class": "block",
+      "size": [
+        1.4,
+        0.6,
+        0.35
+      ],
+      "at": [
+        2.5,
+        -1.8,
+        0.175
+      ],
+      "look": "stone"
+    },
+    {
+      "name": "step",
+      "class": "block",
+      "size": [
+        1.4,
+        0.6,
+        0.7
+      ],
+      "at": [
+        2.5,
+        -1.2,
+        0.35
+      ],
+      "look": "stone"
+    }
+  ],
+  "looks": {
+    "stone": {
+      "kind": "material.plain",
+      "values": {
+        "colour": [
+          0.55,
+          0.47,
+          0.39
+        ]
+      }
+    }
+  },
+  "shots": [
+    {
+      "name": "near",
+      "from": 0,
+      "to": 1,
+      "shutter": 0,
+      "camera": [
+        {
+          "at": 0,
+          "pos": [
+            3,
+            -10,
+            5
+          ],
+          "target": [
+            0,
+            0.25,
+            1.05
+          ],
+          "vfov": 39
+        }
+      ]
+    },
+    {
+      "name": "across",
+      "from": 1,
+      "to": 2,
+      "shutter": 0,
+      "camera": [
+        {
+          "at": 1,
+          "pos": [
+            -2,
+            -10,
+            5
+          ],
+          "target": [
+            0.4,
+            0.25,
+            1.05
+          ],
+          "vfov": 39
+        }
+      ]
+    }
+  ]
+}
