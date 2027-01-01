@@ -65,6 +65,7 @@ struct Object {
     name: Name,
     look: Option<Name>,
     shape: Shape,
+    rest: WorldBox,
 }
 
 /// Geometry shared across moments. A mesh has one local tree for all its instances.
@@ -73,11 +74,14 @@ pub struct Solid {
     meshes: Vec<Triangles>,
     names: BTreeMap<Name, Option<usize>>,
     left_out: Vec<Name>,
+    rest_rows: Vec<usize>,
+    rest_tree: Bvh,
 }
 
 #[derive(Clone, Copy)]
 enum Presence {
     Absent,
+    Rest,
     Unavailable,
     There(WorldBox),
 }
@@ -97,6 +101,8 @@ impl Solid {
             meshes: Vec::new(),
             names: BTreeMap::new(),
             left_out: Vec::new(),
+            rest_rows: Vec::new(),
+            rest_tree: Bvh::default(),
         };
         let mut by_digest = HashMap::<Digest, Option<usize>>::new();
         let mut checked = HashSet::new();
@@ -161,6 +167,11 @@ impl Solid {
                     name: object.name.clone(),
                     look: (object.look != rendom_scene::own_colours()).then(|| object.look.clone()),
                     shape,
+                    rest: WorldBox {
+                        middle: object.at,
+                        size: object.body(),
+                        turn: object.turn(),
+                    },
                 });
                 index
             });
@@ -173,6 +184,15 @@ impl Solid {
             solid.names.insert(group.name.clone(), None);
             solid.left_out.push(group.name.clone());
         }
+        // Keep authored rest bounds across frames. At a tick, only changed poses need new leaves.
+        let mut bounds = Vec::with_capacity(solid.objects.len());
+        for (row, object) in solid.objects.iter().enumerate() {
+            if present(object.rest) {
+                solid.rest_rows.push(row);
+                bounds.push(world_bounds(object.rest));
+            }
+        }
+        solid.rest_tree = Bvh::from_leaves(BvhBuildStrategy::Binned, &bounds);
         Ok(solid)
     }
 
@@ -194,18 +214,14 @@ impl Solid {
                 if space.size.contains(&0.0) {
                     return Presence::Absent;
                 }
-                if !space
-                    .size
-                    .iter()
-                    .all(|side| side.is_finite() && *side > 0.0)
-                {
+                if !present(space) {
                     return Presence::Unavailable;
                 }
-                let half = space.size.map(|side| side * 0.5);
-                let extent = matrix_extents(space, half);
-                let middle = Vector::from_array(space.middle);
+                if space == object.rest {
+                    return Presence::Rest;
+                }
                 rows.push(index);
-                bounds.push(Aabb::new(middle - extent, middle + extent));
+                bounds.push(world_bounds(space));
                 Presence::There(space)
             })
             .collect();
@@ -223,12 +239,42 @@ impl Solid {
     }
 }
 
-fn matrix_extents(space: WorldBox, [x, y, z]: Vec3) -> Vector {
+fn present(space: WorldBox) -> bool {
+    space
+        .size
+        .iter()
+        .all(|side| side.is_finite() && *side > 0.0)
+}
+
+fn world_bounds(space: WorldBox) -> Aabb {
+    let [x, y, z] = space.size.map(|side| side * 0.5);
     let rotate = |axis| Vector::from_array(rotate(space.turn, axis)).abs();
-    rotate([x, 0.0, 0.0]) + rotate([0.0, y, 0.0]) + rotate([0.0, 0.0, z])
+    let extent = rotate([x, 0.0, 0.0]) + rotate([0.0, y, 0.0]) + rotate([0.0, 0.0, z]);
+    let centre = Vector::from_array(space.middle);
+    Aabb::new(centre - extent, centre + extent)
 }
 
 impl Here<'_> {
+    fn space(&self, row: usize) -> Option<WorldBox> {
+        match self.poses[row] {
+            Presence::Rest => Some(self.solid.objects[row].rest),
+            Presence::There(space) => Some(space),
+            _ => None,
+        }
+    }
+
+    fn trees(&self) -> impl Iterator<Item = (&Bvh, &[usize], bool)> {
+        [
+            (&self.solid.rest_tree, self.solid.rest_rows.as_slice(), true),
+            (&self.tree, self.rows.as_slice(), false),
+        ]
+        .into_iter()
+    }
+
+    fn active(&self, row: usize, rest_tree: bool) -> bool {
+        !rest_tree || matches!(self.poses[row], Presence::Rest)
+    }
+
     pub fn below(&self, place: Vec3, most: f32, what: What<'_>) -> Result<Option<Touch>, Error> {
         self.ray(place, [0.0, 0.0, -1.0], most, what)
     }
@@ -283,14 +329,22 @@ impl Here<'_> {
                 .map(|surface| (row, surface)),
             None => {
                 let best = Cell::new(None::<(usize, Surface)>);
-                self.tree.cast_ray(&ray, most.next_up(), |leaf, limit| {
-                    let row = self.rows[leaf as usize];
-                    let surface = self.ray_object(row, &ray, most.min(limit), what)?;
-                    if surface.share < limit {
-                        best.set(Some((row, surface)));
-                    }
-                    Some(surface.share)
-                });
+                for (tree, rows, rest) in self.trees() {
+                    let limit = best
+                        .get()
+                        .map_or(most.next_up(), |(_, surface)| surface.share);
+                    tree.cast_ray(&ray, limit, |leaf, limit| {
+                        let row = rows[leaf as usize];
+                        if !self.active(row, rest) {
+                            return None;
+                        }
+                        let surface = self.ray_object(row, &ray, most.min(limit), what)?;
+                        if surface.share < limit {
+                            best.set(Some((row, surface)));
+                        }
+                        Some(surface.share)
+                    });
+                }
                 best.into_inner()
             }
         };
@@ -298,7 +352,7 @@ impl Here<'_> {
     }
 
     fn ray_object(&self, row: usize, ray: &Ray, most: f32, what: What<'_>) -> Option<Surface> {
-        let Presence::There(space) = self.poses[row] else {
+        let Some(space) = self.space(row) else {
             return None;
         };
         let local =

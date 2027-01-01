@@ -1,6 +1,4 @@
-use super::{
-    Error, Failure, Here, Presence, Shape, Surface, Touch, Vec3, What, WorldBox, bad_query,
-};
+use super::{Error, Failure, Here, Shape, Surface, Touch, Vec3, What, WorldBox, bad_query};
 use parry3d::bounding_volume::Aabb;
 use parry3d::math::{Pose, Vector};
 use parry3d::query::{Ray, ShapeCastOptions, cast_shapes, contact};
@@ -69,10 +67,15 @@ impl Here<'_> {
         if let Some(row) = named {
             self.cast_object(row, &cast, what, &mut first);
         } else {
-            for leaf in self.tree.intersect_aabb(&cast.bounds(Vector::ONE, 1.0)) {
-                self.cast_object(self.rows[leaf as usize], &cast, what, &mut first);
-                if first.limit() == 0.0 {
-                    break;
+            'trees: for (tree, rows, rest) in self.trees() {
+                for leaf in tree.intersect_aabb(&cast.bounds(Vector::ONE, first.limit())) {
+                    let row = rows[leaf as usize];
+                    if self.active(row, rest) {
+                        self.cast_object(row, &cast, what, &mut first);
+                    }
+                    if first.limit() == 0.0 {
+                        break 'trees;
+                    }
                 }
             }
         }
@@ -99,7 +102,7 @@ impl Here<'_> {
     }
 
     fn cast_object(&self, row: usize, cast: &Cast, what: What<'_>, first: &mut First) {
-        let Presence::There(space) = self.poses[row] else {
+        let Some(space) = self.space(row) else {
             return;
         };
         let local = |v| Vector::from_array(rotate_back(space.turn, v));

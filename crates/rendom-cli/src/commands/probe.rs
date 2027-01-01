@@ -4,7 +4,7 @@ use crate::commands::words::{Words, tidy};
 use crate::commands::{log, moment};
 use crate::load::{self, Laid, wishes};
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
-use rendom_core::math::dot;
+use rendom_core::math::{Vec3, add, dot, scale, sub};
 use rendom_core::{Envelope, Error, Failure, FilmTime, FrameRate, Name, Strikes, Tick};
 use rendom_gpu::{Device, DeviceOptions};
 use rendom_layout::{
@@ -13,6 +13,8 @@ use rendom_layout::{
 };
 use rendom_render::{Film, Quality, Renderer};
 use rendom_scene::{CameraKey, FrameState, state_at};
+use rendom_sheet::canvas::{Canvas, image_to_srgb_rgb8_bytes};
+use rendom_solid::{Capsule, Solid, What};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -45,6 +47,17 @@ const AT: Arg = Arg {
     about: "One moment.",
 };
 
+const SOLID_UNKNOWN: ErrorDoc = ErrorDoc {
+    code: "solid.unknown",
+    failure: Failure::NotFound,
+    when: "No object or group has the given name.",
+};
+const SOLID_CANNOT: ErrorDoc = ErrorDoc {
+    code: "solid.cannot",
+    failure: Failure::Refused,
+    when: "The named object has no supported rigid surface at this moment, or a sweep meets a cut edge it cannot resolve.",
+};
+
 const UNKNOWN_NAME: ErrorDoc = ErrorDoc {
     code: "scene.unknown_name",
     failure: Failure::NotFound,
@@ -73,8 +86,8 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["probe"],
         topic: "changing",
-        summary: "Is it there, is it in the picture, what does it stand on, or surface height at x,y.",
-        usage: "rendom probe [NAME...] [--at T | --range A..B | --shot NAME | --xy X,Y] [--scene FILE] [--time FILE]",
+        summary: "Inspect objects in the picture, find ground, test a sight line or sweep a body.",
+        usage: "rendom probe [NAME...] [--at T | --range A..B | --shot NAME | --xy X,Y] [--scene FILE] [--time FILE]\nrendom probe [NAME] (--below X,Y,Z [--most M] | --between A B | --sweep A B --radius R --height H) [--at T] [--out PNG] [--scene FILE] [--time FILE]",
         args: &[
             Arg {
                 name: "[name...]",
@@ -109,6 +122,62 @@ pub const COMMANDS: &[Command] = &[
                 default: "none",
                 about: "Ask the highest surface height in metres at world (X, Y) on the named object(s) or whole scene.",
             },
+            Arg {
+                name: "--below",
+                value: "X,Y,Z",
+                required: false,
+                unit: "metres",
+                default: "none",
+                about: "Find an upward-facing surface below a world point.",
+            },
+            Arg {
+                name: "--most",
+                value: "M",
+                required: false,
+                unit: "metres",
+                default: "1000",
+                about: "Maximum depth for --below.",
+            },
+            Arg {
+                name: "--between",
+                value: "A B",
+                required: false,
+                unit: "two X,Y,Z world points in metres",
+                default: "none",
+                about: "Find the first solid surface along the segment.",
+            },
+            Arg {
+                name: "--sweep",
+                value: "A B",
+                required: false,
+                unit: "two X,Y,Z world points in metres",
+                default: "none",
+                about: "Sweep an upright capsule with its feet on the segment.",
+            },
+            Arg {
+                name: "--radius",
+                value: "R",
+                required: false,
+                unit: "metres",
+                default: "required with --sweep",
+                about: "Radius of each cap and the cylinder between them.",
+            },
+            Arg {
+                name: "--height",
+                value: "H",
+                required: false,
+                unit: "metres",
+                default: "required with --sweep",
+                about: "Full height including both caps.",
+            },
+            Arg {
+                name: "--out",
+                value: "PNG",
+                required: false,
+                unit: "path",
+                default: "none",
+                about: "Draw the query points over a picture of the scene. Uses the graphics card.",
+            },
             SCENE,
             TIME,
         ],
@@ -117,7 +186,7 @@ pub const COMMANDS: &[Command] = &[
             needs_gpu: false,
             expect: "For each name in_frame (yes, part, no), screen box in points, stands_on, gap_m, size_m. Over several frames also bad_frames and the first and last of them.",
         },
-        errors: &[UNKNOWN_NAME, UNKNOWN_STRIKE, OUTSIDE, NO_SCENE],
+        errors: &[UNKNOWN_NAME, UNKNOWN_STRIKE, OUTSIDE, NO_SCENE, SOLID_UNKNOWN, SOLID_CANNOT],
         next: "If something is outside, the answer names the change that brings it back.",
         needs_gpu: false,
         run: Action::Json(|rest| run(0, rest, probe)),
@@ -394,6 +463,10 @@ fn probe_xy(words: &Words, xy_text: &str) -> Answer {
 }
 
 fn probe(words: &Words) -> Answer {
+    let solid_flags = ["--below", "--between", "--sweep", "--most", "--radius", "--height", "--out"];
+    if solid_flags.iter().any(|flag| words.has(flag)) {
+        return probe_solid(words);
+    }
     if let Some(xy) = words.get("--xy") {
         return probe_xy(words, xy);
     }
@@ -795,6 +868,225 @@ fn solve(words: &Words) -> Answer {
     Ok((tidy(data), next))
 }
 
+fn probe_solid(words: &Words) -> Answer {
+    let queries = ["--below", "--between", "--sweep"];
+    let mut given = queries.into_iter().filter(|flag| words.has(flag));
+    let query = given
+        .next()
+        .ok_or_else(|| words.wrong("give --below, --between or --sweep"))?;
+    if given.next().is_some()
+        || ["--xy", "--range", "--shot"]
+            .into_iter()
+            .any(|flag| words.has(flag))
+    {
+        return Err(words.wrong("use one solid query at a single moment"));
+    }
+    if words.plain.len() > 1 {
+        return Err(words.wrong("give at most one name for a solid query"));
+    }
+    if (query != "--below" && words.has("--most"))
+        || (query != "--sweep" && (words.has("--radius") || words.has("--height")))
+    {
+        return Err(
+            words.wrong("--most goes with --below, and --radius and --height go with --sweep")
+        );
+    }
+
+    let point = |text: &str| -> Result<Vec3, Error> {
+        let values = text.split(',').map(str::trim).map(str::parse::<f32>);
+        let values = values.collect::<Result<Vec<_>, _>>().unwrap_or_default();
+        match values.as_slice() {
+            &[x, y, z] if [x, y, z].into_iter().all(f32::is_finite) => Ok([x, y, z]),
+            _ => Err(words.wrong(format!("give world coordinates as X,Y,Z, got \"{text}\""))),
+        }
+    };
+    let value = words.get(query).expect("a selected query has its value");
+    let (from, to, most) = if query == "--below" {
+        let from = point(value)?;
+        let most = words.number::<f32>("--most")?.unwrap_or(1000.0);
+        (from, sub(from, [0.0, 0.0, most]), most)
+    } else {
+        let (from, to) = value.split_once(' ').expect("two points from Words");
+        (point(from)?, point(to)?, 0.0)
+    };
+    let body = if query == "--sweep" {
+        let radius = words
+            .number("--radius")?
+            .ok_or_else(|| words.wrong("--sweep needs --radius R"))?;
+        let height = words
+            .number("--height")?
+            .ok_or_else(|| words.wrong("--sweep needs --height H"))?;
+        Some(Capsule { radius, height })
+    } else {
+        None
+    };
+
+    let name = words
+        .plain
+        .first()
+        .map(|name| Name::new(name))
+        .transpose()?;
+    let what = match &name {
+        Some(name) => What::Only(name),
+        None if query == "--below" => What::Ground,
+        None => What::Walls,
+    };
+    let path = words.scene();
+    let laid = Laid::read(&path, &words.strikes()?)?;
+    let time = film_time(words, &laid)?;
+    let folder = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let snapshot = load::snapshot(&laid.solved.scene, &time, folder, Some(&path))?;
+    let film = snapshot.film();
+    let tick = match words.get("--at") {
+        Some(at) => moment(at, Some(&time))?.resolve(&time.strikes)?,
+        None => film
+            .scene
+            .shots
+            .first()
+            .map(|shot| shot.from.resolve(&time.strikes))
+            .transpose()?
+            .unwrap_or(Tick(0)),
+    };
+    let state = film.state_at(tick)?;
+    let solid = Solid::prepare(film.scene, film.folder)?;
+    let here = solid.at(&state);
+    let mut share = None;
+    let touch = match body {
+        Some(body) => here.sweep(body, from, to, what)?.map(|hit| {
+            share = Some(hit.share);
+            hit.touch
+        }),
+        None if query == "--below" => here.below(from, most, what)?,
+        None => here.between(from, to, what)?,
+    };
+    let contact = touch.as_ref().map(|touch| {
+        let name = state.objects.iter().find(|object| object.id == touch.thing).map(|object| &object.name);
+        json!({"thing": name, "id": touch.thing.0, "place_m": touch.place, "normal": touch.up, "look": touch.look})
+    });
+    let left_out: std::collections::BTreeSet<_> = solid
+        .left_out()
+        .iter()
+        .chain(
+            state
+                .objects
+                .iter()
+                .filter(|object| object.space().is_err())
+                .map(|object| &object.name),
+        )
+        .collect();
+    let mut answer = json!({
+        "query": &query[2..], "tick": tick.0, "shot": state.shot, "from_m": from, "to_m": to,
+        "hit": contact, "left_out": left_out,
+    });
+    let reached = share.map_or(to, |part| add(from, scale(sub(to, from), part)));
+    if let Some(body) = body {
+        answer["share"] = json!(share.unwrap_or(1.0));
+        answer["reached_m"] = json!(reached);
+        answer["radius_m"] = json!(body.radius);
+        answer["height_m"] = json!(body.height);
+    }
+    if let Some(out) = words.get("--out") {
+        let file = Path::new(out);
+        if !file
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
+        {
+            return Err(words.wrong("--out needs a .png file"));
+        }
+        let tip = touch
+            .as_ref()
+            .map(|hit| (hit.place, add(hit.place, scale(hit.up, 0.25))));
+        let destination = if query == "--below" {
+            tip.map_or(to, |(place, _)| place)
+        } else {
+            to
+        };
+        let marks = [
+            Some(from),
+            Some(destination),
+            share.map(|_| reached),
+            tip.map(|(place, _)| place),
+            tip.map(|(_, normal)| normal),
+        ];
+        answer["picture"] = solid_picture(file, film, &state, marks)?;
+    }
+    Ok((tidy(answer), Vec::new()))
+}
+
+fn solid_picture(
+    file: &Path,
+    film: Film<'_>,
+    state: &FrameState,
+    marks: [Option<Vec3>; 5],
+) -> Result<Value, Error> {
+    let failed = |message: String| {
+        Error::new(
+            Failure::Engine,
+            "solid.picture",
+            message,
+            "check the picture path and the graphics card",
+        )
+    };
+    // A picture opens at exactly the query tick, even when it lies between film frames.
+    let time = FilmTime {
+        rate: FrameRate::new(rendom_core::TICKS_PER_SECOND as u32, 1)?,
+        ..film.time.clone()
+    };
+    let frame = u32::try_from(state.tick.0).map_err(|error| failed(error.to_string()))?;
+    let film = Film {
+        time: &time,
+        ..film
+    };
+    let quality = Quality {
+        size: size_of(film.scene.frame),
+        samples: 1,
+        ..Quality::named(Quality::CLAY)?
+    };
+    let gpu = Device::new(DeviceOptions::default()).map_err(rendom_render::error::of_card)?;
+    let mut renderer = Renderer::new(&gpu, film, &quality)?;
+    let started = renderer.start(frame)?;
+    let drawn = renderer.finish(started)?;
+    let (width, height, rgb) = image_to_srgb_rgb8_bytes(&drawn.picture)?;
+    let mut canvas = Canvas::new(width, height, [0; 3])?;
+    canvas.blit_rgb8_resized(&rgb, width, height, 0, 0, width, height);
+
+    let project = |place| {
+        let (uv, _) = state.camera.screen(place, width as f32 / height as f32)?;
+        uv.into_iter().all(|v| (0.0..1.0).contains(&v)).then(|| {
+            [
+                (uv[0] * width as f32) as i32,
+                (uv[1] * height as f32) as i32,
+            ]
+        })
+    };
+    let px = marks.map(|mark| mark.and_then(project));
+    let way = [101, 218, 254];
+    let hit = [255, 158, 53];
+    let stop = [255, 235, 103];
+    for (a, b, colour) in [(0, 1, way), (3, 4, hit)] {
+        if let (Some([x, y]), Some([u, v])) = (px[a], px[b]) {
+            canvas.draw_line(x, y, u, v, colour);
+        }
+    }
+    for (index, colour) in [way, way, stop, hit].into_iter().enumerate() {
+        if let Some([x, y]) = px[index] {
+            canvas.stroke_rect_inside(x - 5, y - 5, 11, 11, 2, [10, 14, 21]);
+            canvas.stroke_rect_inside(x - 4, y - 4, 9, 9, 2, colour);
+        }
+    }
+    let image = canvas.into_image()?;
+    rendom_output::write_png(file, &image, rendom_output::PngWriteOptions::default())
+        .map_err(|error| failed(error.to_string()))?;
+    Ok(json!({
+        "file": crate::commands::words::file(file), "size": [width, height],
+        "pixels": {"from": px[0], "to": px[1], "reached": px[2], "contact": px[3], "normal_tip": px[4]},
+    }))
+}
+
 /// The largest picture of this shape with whole pixels, not higher than a draft.
 pub(super) fn size_of(frame: [u32; 2]) -> [u32; 2] {
     let (mut a, mut b) = (frame[0].max(1), frame[1].max(1));
@@ -912,4 +1204,186 @@ fn pick(words: &Words) -> Answer {
         None => format!("rendom scene set {owner}.look {} --dry-run", object.look),
     };
     Ok((data, vec![format!("rendom scene show {owner}"), change]))
+}
+
+#[cfg(test)]
+mod solid_probe_tests {
+    use super::*;
+    use rendom_core::math::UPRIGHT;
+    use rendom_core::{Column, Table};
+    use rendom_scene::{Build, Performance, Performed, Scene, SceneId, Snapshot};
+    use std::collections::BTreeMap;
+    use std::io::Write;
+    use std::sync::Arc;
+
+    #[test]
+    fn solid_probe_uses_the_named_commands() {
+        let scene =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../rendom-solid/tests/fixtures/scene.json");
+        let probe = |arguments: &[&str]| {
+            let mut args = vec![
+                "--scene".to_owned(),
+                scene.to_string_lossy().into_owned(),
+                "--at".to_owned(),
+                "0".to_owned(),
+            ];
+            args.extend(arguments.iter().map(|value| (*value).to_owned()));
+            let words = Words::read(&COMMANDS[0], &args).unwrap();
+            super::probe(&words).map(|(data, _)| data)
+        };
+        let below = probe(&["--below", "-2.2,-1.7,2"]).unwrap();
+        assert_eq!(below["hit"]["thing"], "slope");
+        let wall = probe(&["--between", "1,-1,1", "1,1,1"]).unwrap();
+        assert_eq!(wall["hit"]["thing"], "door");
+        let clear = probe(&[
+            "--sweep", "0,-1,0", "0,1,0", "--radius", ".3", "--height", "1.8",
+        ])
+        .unwrap();
+        assert_eq!(clear["share"], 1.0);
+        let blocked = probe(&[
+            "--sweep", "0,-1,0", "0,1,0", "--radius", ".31", "--height", "1.8",
+        ])
+        .unwrap();
+        assert_eq!(blocked["hit"]["thing"], "door");
+        assert_eq!(
+            probe(&["missing", "--below", "0,0,2"]).unwrap_err().code,
+            "solid.unknown"
+        );
+    }
+
+    #[test]
+    #[ignore = "uses the card to compare 10,000 current geometry-pass rays"]
+    fn solid_matches_current_geometry_pass() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rendom-solid/tests/fixtures");
+        let mut scene = Scene::load_file(folder.join("scene.json"))?;
+        scene
+            .objects
+            .retain(|object| matches!(object.build, Build::Mesh { .. }));
+        let gone = scene
+            .objects
+            .iter_mut()
+            .find(|object| object.name.as_str() == "gone")
+            .unwrap();
+        gone.at = [0.85, -2.0, 0.5];
+        let gone_name = gone.name.clone();
+        let gone_place = gone.at;
+        let time = FilmTime {
+            rate: FrameRate::new(24, 1)?,
+            end: Tick(96_000),
+            strikes: Strikes::default(),
+        };
+        let shots = scene
+            .shots
+            .iter()
+            .enumerate()
+            .map(|(index, shot)| {
+                let from = Tick(index as i64 * 48_000);
+                let end = from + Tick(48_000);
+                let size = if index == 0 { [1.0; 3] } else { [0.0; 3] };
+                let table = Table::default()
+                    .with("place", Column::Vec3(vec![gone_place; 121]))
+                    .with("turn", Column::Turn(vec![UPRIGHT; 121]))
+                    .with("scale", Column::Vec3(vec![size; 121]));
+                let window = Performed::new(
+                    from,
+                    end - Tick(1),
+                    Some(end),
+                    BTreeMap::from([(gone_name.clone(), table)]),
+                    BTreeMap::new(),
+                    Table::default(),
+                    from,
+                );
+                (shot.name.clone(), Arc::new(window))
+            })
+            .collect();
+        let of = SceneId::of(0, &scene, &time);
+        let snapshot = Snapshot::unperformed(scene, time, &folder, 0)?
+            .with_rows(Arc::new(Performance { of, shots }))?;
+        let film = snapshot.film();
+        let solid = Solid::prepare(film.scene, &folder)?;
+        assert!(solid.left_out().is_empty());
+        let quality = Quality {
+            size: [100, 50],
+            samples: 1,
+            ..Quality::named(Quality::CLAY)?
+        };
+        let gpu = Device::new(DeviceOptions::default())?;
+        let mut renderer = Renderer::new(&gpu, film, &quality)?;
+        let mut csv = std::env::var_os("RENDOM_SOLID_RAYS_CSV")
+            .map(std::fs::File::create)
+            .transpose()?
+            .map(std::io::BufWriter::new);
+        if let Some(csv) = &mut csv {
+            writeln!(
+                csv,
+                "frame,x,y,cpu_id,gpu_id,cpu_depth_m,gpu_depth_m,error_m"
+            )?;
+        }
+        let (mut count, mut id_errors, mut worst) = (0, 0, 0.0_f32);
+        let mut hits = [BTreeMap::<u32, usize>::new(), BTreeMap::new()];
+        for (index, frame) in [0_u32, 24].into_iter().enumerate() {
+            let state = film.state_at(film.time.rate.frame_to_tick(i64::from(frame)))?;
+            let here = solid.at(&state);
+            let started = renderer.start(frame)?;
+            let drawn = renderer.finish(started)?;
+            let ids = drawn
+                .frame
+                .layer("ids")
+                .unwrap()
+                .image()
+                .pixels()
+                .as_u32()
+                .unwrap();
+            let depths = drawn
+                .frame
+                .layer("depth")
+                .unwrap()
+                .image()
+                .pixels()
+                .as_f32()
+                .unwrap();
+            let forward = state.camera.axes()[1];
+            for y in 0..50 {
+                for x in 0..100 {
+                    // Sample zero in clay_rays.slang. Clay uses geometry's current ray pass.
+                    let uv = [(x as f32 + 0.375) / 100.0, (y as f32 + 0.125) / 50.0];
+                    let way = state.camera.direction(uv, 2.0);
+                    let from = state.camera.pos;
+                    let cpu = here.between(from, add(from, scale(way, 100.0)), What::Walls)?;
+                    let (cpu_id, cpu_depth) = cpu.map_or((0, 0.0), |hit| {
+                        (hit.thing.0, dot(sub(hit.place, from), forward))
+                    });
+                    let pixel = y * 100 + x;
+                    let gpu_id = ids[2 * pixel];
+                    let gpu_depth = depths[pixel];
+                    let error = (cpu_depth - gpu_depth).abs() / dot(way, forward);
+                    worst = worst.max(error);
+                    id_errors += usize::from(cpu_id != gpu_id);
+                    *hits[index].entry(gpu_id).or_default() += 1;
+                    count += 1;
+                    if let Some(csv) = &mut csv {
+                        writeln!(
+                            csv,
+                            "{frame},{x},{y},{cpu_id},{gpu_id},{cpu_depth},{gpu_depth},{error}"
+                        )?;
+                    }
+                }
+            }
+        }
+        if let Some(csv) = &mut csv {
+            csv.flush()?;
+        }
+        println!("{count} rays, {id_errors} ID differences, worst {worst:.7} m, hits {hits:?}");
+        assert_eq!(count, 10_000);
+        for name in ["door", "turning", "screen", "gone"] {
+            assert!(
+                hits[0].contains_key(&Name::new(name)?.object_id().0),
+                "fixture misses {name}"
+            );
+        }
+        assert!(!hits[1].contains_key(&gone_name.object_id().0));
+        assert_eq!(id_errors, 0);
+        assert!(worst <= 0.001);
+        Ok(())
+    }
 }
