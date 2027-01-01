@@ -185,6 +185,13 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/changing.png"),
     },
     Topic {
+        name: "script",
+        section: "scenes",
+        summary: "Edit a scene with Luau in one revision",
+        markdown: include_str!("../../../docs/guide/script.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/script.png"),
+    },
+    Topic {
         name: "together",
         section: "scenes",
         summary: "Several at once in one scene: names, conflicts, holds, log, undo",
