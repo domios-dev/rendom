@@ -38,9 +38,17 @@ pub(super) fn millis(duration: Duration) -> f64 {
 }
 
 pub(super) fn close_plant() -> Duration {
+    planted("RENDOM_PLAY_TEST_CLOSE_MS")
+}
+
+pub(super) fn present_plant() -> Duration {
+    planted("RENDOM_PLAY_TEST_PRESENT_MS")
+}
+
+fn planted(setting: &str) -> Duration {
     if std::env::var_os("RENDOM_SOUND_NULL").is_some() && enabled() {
         Duration::from_millis(
-            std::env::var("RENDOM_PLAY_TEST_CLOSE_MS")
+            std::env::var(setting)
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or_default()

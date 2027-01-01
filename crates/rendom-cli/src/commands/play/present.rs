@@ -3,7 +3,7 @@ use super::sound::{PictureTime, Reading, Status};
 use super::style::look::BACKGROUND;
 use super::trace;
 use rendom_core::{Error, Failure};
-use rendom_gpu::{Swapchain, Viewport};
+use rendom_gpu::{PresentOutcome, Swapchain, Viewport};
 use std::cell::Cell;
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -60,7 +60,7 @@ impl Presenter {
             .spawn(move || {
                 super::window::prepare();
                 let (lock, wake) = &*mailbox;
-                let mut present_time = Duration::from_millis(2);
+                let mut present_plant = trace::present_plant();
                 loop {
                     let mut inbox = wake
                         .wait_while(lock.lock().expect("present mailbox"), |state| {
@@ -74,9 +74,10 @@ impl Presenter {
                     drop(inbox);
                     let start = Instant::now();
                     let current = gate.lock().expect("play transport");
-                    let reading = monitor.as_ref().and_then(|monitor| {
+                    let read = || monitor.as_ref().and_then(|monitor| {
                         monitor.lock().expect("sound position").reading()
                     });
+                    let reading = read();
                     if let Some((epoch, paused, revision)) = *current
                         && (job.picture.revision != revision || !matches_time(
                                 job.picture.timing,
@@ -84,7 +85,7 @@ impl Presenter {
                                 epoch,
                                 paused,
                                 start,
-                                start + present_time + SUBMISSION_ALLOWANCE,
+                                start + SUBMISSION_ALLOWANCE,
                             ))
                         {
                             let result = Shown {
@@ -100,31 +101,57 @@ impl Presenter {
                             }
                             continue;
                     }
-                    let presented = swapchain.present_view_with_background(
-                        &job.picture.image,
-                        job.size,
-                        &[],
-                        job.viewport,
-                        job.bottom_space,
-                        BACKGROUND,
-                    );
+                    let mut checked_age = None;
+                    let presented = if monitor.is_some() {
+                        swapchain.present_if_current(
+                            &job.picture.image, job.size, job.viewport, job.bottom_space, BACKGROUND,
+                            || {
+                                if job.picture.timing.is_some_and(|timing| timing.slot.is_some())
+                                    && reading.is_some_and(|reading| reading.heard.ready)
+                                    && !present_plant.is_zero()
+                                {
+                                    trace::event("present-plant", format_args!("waiting before the last age check"));
+                                    std::thread::sleep(std::mem::take(&mut present_plant));
+                                }
+                                let reading = read();
+                                let at = Instant::now();
+                                if super::play_stop_requested() || current.is_some_and(|(epoch, paused, _)| {
+                                    !matches_time(job.picture.timing, reading, epoch, paused, at, at + SUBMISSION_ALLOWANCE)
+                                }) {
+                                    trace::event("present-refused", format_args!("picture was replaced or missed its time"));
+                                    return None;
+                                }
+                                checked_age = reading.zip(job.picture.timing)
+                                    .and_then(|(reading, timing)| age(timing, reading, at));
+                                Some(at)
+                            },
+                        )
+                    } else {
+                        swapchain.present_view_with_background(
+                            &job.picture.image, job.size, &[], job.viewport, job.bottom_space, BACKGROUND,
+                        ).map(|shown| if shown { PresentOutcome::Submitted(Instant::now()) } else { PresentOutcome::Hidden })
+                    };
                     // A scene swap cannot pass a presentation already being handed to the card.
                     drop(current);
                     match presented {
-                        Ok(false) => {}
-                        Ok(true) => {
-                            let at = Instant::now();
+                        Ok(PresentOutcome::Hidden) => {}
+                        Ok(PresentOutcome::Refused) => {
+                            let _ = sender.send(Ok(Shown {
+                                picture: job.picture,
+                                quality: job.quality,
+                                at: Instant::now(),
+                                elapsed_ms: 0.0,
+                                dropped: true,
+                                age_ms: None,
+                            }));
+                        }
+                        Ok(PresentOutcome::Submitted(at)) => {
                             let elapsed = at - start;
                             if let Some(submitted) = job.submitted {
                                 trace::event("present", format_args!("queue_ms={:.3} call_ms={:.3}",
-                                    trace::millis(start - submitted), trace::millis(elapsed)));
+                                    trace::millis(start - submitted), trace::millis(start.elapsed())));
                             }
-                            if monitor.is_some() {
-                                present_time = (present_time * 7 + elapsed) / 8;
-                            }
-                            let age_ms = reading
-                                .zip(job.picture.timing)
-                                .and_then(|(reading, timing)| age(timing, reading, at));
+                            let age_ms = checked_age;
                             let result = Shown {
                                 picture: job.picture,
                                 quality: job.quality,

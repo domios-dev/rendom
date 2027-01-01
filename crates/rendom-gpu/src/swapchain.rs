@@ -9,6 +9,7 @@ use crate::{Device, Error, Image, Result};
 use ash::{khr, vk};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::Arc;
+use std::time::Instant;
 
 type S = vk::PipelineStageFlags2;
 type A = vk::AccessFlags2;
@@ -45,6 +46,14 @@ pub struct Swapchain {
     frame_slot: usize,
     /// Indexed by acquired `image_index` so no present semaphore is reused while still queued.
     render_finished: Vec<vk::Semaphore>,
+    abandoned_image: bool,
+}
+
+/// Outcome of an age-checked swapchain update.
+pub enum PresentOutcome {
+    Hidden,
+    Refused,
+    Submitted(Instant),
 }
 
 /// How the picture is placed within the client area.
@@ -129,6 +138,7 @@ impl Device {
             frames: Vec::with_capacity(MAX_FRAMES),
             frame_slot: 0,
             render_finished: Vec::new(),
+            abandoned_image: false,
         };
 
         for _ in 0..MAX_FRAMES {
@@ -380,6 +390,7 @@ impl Swapchain {
         self.present_mode = present_mode;
         self.extent = extent;
         self.render_finished = render_finished;
+        self.abandoned_image = false;
         Ok(true)
     }
 
@@ -420,17 +431,46 @@ impl Swapchain {
         bottom_space: u32,
         background: [u8; 3],
     ) -> Result<bool> {
+        self.present_inner(src, window_size, overlays, viewport, bottom_space, background, None::<fn() -> Option<Instant>>)
+            .map(|outcome| matches!(outcome, PresentOutcome::Submitted(_)))
+    }
+
+    /// Hands a completed blit to the display only if the caller still accepts it
+    /// after acquisition, queue contention and blit completion.
+    pub fn present_if_current(
+        &mut self,
+        src: &Image,
+        window_size: (u32, u32),
+        viewport: Viewport,
+        bottom_space: u32,
+        background: [u8; 3],
+        accept: impl FnOnce() -> Option<Instant>,
+    ) -> Result<PresentOutcome> {
+        self.present_inner(src, window_size, &[], viewport, bottom_space, background, Some(accept))
+    }
+
+    fn present_inner(
+        &mut self,
+        src: &Image,
+        window_size: (u32, u32),
+        overlays: &[Overlay<'_>],
+        viewport: Viewport,
+        bottom_space: u32,
+        background: [u8; 3],
+        accept: Option<impl FnOnce() -> Option<Instant>>,
+    ) -> Result<PresentOutcome> {
         let core = self.core.clone();
         core.alive()?;
         if window_size.0 == 0 || window_size.1 == 0 {
-            return Ok(false);
+            return Ok(PresentOutcome::Hidden);
         }
         if self.swapchain == vk::SwapchainKHR::null()
+            || self.abandoned_image
             || self.extent.width != window_size.0
             || self.extent.height != window_size.1
         {
             if !self.recreate(window_size.0, window_size.1)? {
-                return Ok(false);
+                return Ok(PresentOutcome::Hidden);
             }
         }
 
@@ -457,7 +497,7 @@ impl Swapchain {
             Ok(pair) => pair,
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 if !self.recreate(window_size.0, window_size.1)? {
-                    return Ok(false);
+                    return Ok(PresentOutcome::Hidden);
                 }
                 match unsafe {
                     self.swapchain_loader.acquire_next_image(
@@ -468,7 +508,7 @@ impl Swapchain {
                     )
                 } {
                     Ok(pair) => pair,
-                    Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(false),
+                    Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(PresentOutcome::Hidden),
                     Err(r) => return Err(core.error("acquire swapchain image", r)),
                 }
             }
@@ -738,7 +778,8 @@ impl Swapchain {
             .kept_overlays
             .extend(overlays.iter().map(|overlay| overlay.image.clone()));
 
-        let present_res = unsafe {
+        let checked = accept.is_some();
+        let (submitted_at, present_res) = unsafe {
             let queue = lock(&core.queue);
             let wait = [vk::SemaphoreSubmitInfo::default()
                 .semaphore(image_available)
@@ -754,6 +795,20 @@ impl Swapchain {
             core.dev
                 .queue_submit2(*queue, &submit, fence)
                 .map_err(|r| core.error("submit swapchain blit", r))?;
+            let submitted_at = if let Some(accept) = accept {
+                core.dev.wait_for_fences(&[fence], true, 30_000_000_000)
+                    .map_err(|r| core.error("wait for the timed swapchain blit", r))?;
+                let Some(at) = accept() else {
+                    // This image is acquired and its acquire semaphore has been consumed.
+                    // Retire the swapchain on the next call instead of presenting it late.
+                    self.abandoned_image = true;
+                    self.frame_slot = (self.frame_slot + 1) % MAX_FRAMES;
+                    return Ok(PresentOutcome::Refused);
+                };
+                at
+            } else {
+                Instant::now()
+            };
 
             let wait_present = [render_done];
             let swapchains = [self.swapchain];
@@ -762,16 +817,20 @@ impl Swapchain {
                 .wait_semaphores(&wait_present)
                 .swapchains(&swapchains)
                 .image_indices(&indices);
-            self.swapchain_loader.queue_present(*queue, &present_info)
+            (submitted_at, self.swapchain_loader.queue_present(*queue, &present_info))
         };
 
         self.frame_slot = (self.frame_slot + 1) % MAX_FRAMES;
 
         match present_res {
-            Ok(false) if !acquire_suboptimal => Ok(true),
+            Ok(false) if !acquire_suboptimal => Ok(PresentOutcome::Submitted(submitted_at)),
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) if checked => {
+                self.abandoned_image = true;
+                Ok(PresentOutcome::Hidden)
+            }
             Ok(_) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 let _ = self.recreate(window_size.0, window_size.1)?;
-                Ok(true)
+                Ok(PresentOutcome::Submitted(submitted_at))
             }
             Err(r) => Err(core.error("present swapchain image", r)),
         }
