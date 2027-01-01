@@ -203,7 +203,8 @@ pub struct Performance {
     pub shots: BTreeMap<Name, Arc<Performed>>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Performed {
     /// Tick of the first row on the 48 kHz film clock.
     pub(crate) first: Tick,
@@ -223,6 +224,7 @@ pub struct Performed {
     pub events: Table,
     /// Earliest tick for which events are retained.
     pub events_since: Tick,
+    #[serde(skip)]
     history: std::sync::OnceLock<Digest>,
 }
 
@@ -236,7 +238,7 @@ pub struct Channel {
 }
 
 /// A checked scene awaiting performance rows and their strikes.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Draft {
     id: SceneId,
     scene: Arc<Scene>,
@@ -251,24 +253,8 @@ impl Draft {
         if let Some(error) = Error::all(scene.check()) {
             return Err(error);
         }
-        let waiting = scene.acts.iter().flat_map(|act| act_strikes(&act.name));
-        let waiting: Vec<_> = waiting
-            .filter_map(|name| time.strikes.get(&name).err())
-            .collect();
-        let faults: Vec<_> = scene
-            .check_time(&time)
-            .into_iter()
-            .filter(|error| !waiting.contains(error))
-            .collect();
-        if let Some(error) = Error::all(faults) {
+        if let Some(error) = Error::all(scene.check_awaiting_acts(&time)) {
             return Err(error);
-        }
-        for act in &scene.acts {
-            if let Err(error) = act.from.resolve(&time.strikes)
-                && !waiting.contains(&error)
-            {
-                return Err(error);
-            }
         }
         Ok(Self {
             id,
@@ -326,8 +312,8 @@ impl Draft {
     }
 
     /// Checks the authored writers together with the spans supplied by the performer.
-    pub fn check_writers(&self, strikes: &Strikes, performed: &[crate::WriterSpan]) -> Result<(), Error> {
-        let mut spans = crate::writers::existing_writers(&self.scene, Some(strikes))?;
+    pub fn check_writers(&self, strikes: Option<&Strikes>, performed: &[crate::WriterSpan]) -> Result<(), Error> {
+        let mut spans = crate::writers::existing_writers(&self.scene, strikes)?;
         for span in &mut spans {
             let path = if self.scene.tracks.contains_key(&span.writer) {
                 format!("/tracks/{}", span.writer)
@@ -418,7 +404,7 @@ impl Draft {
             );
         }
         if !self.scene.acts.is_empty() {
-            self.check_writers(&self.time.strikes, &spans)?;
+            self.check_writers(Some(&self.time.strikes), &spans)?;
         }
         if let Some(error) = Error::all(self.scene.check_time(&self.time)) {
             return Err(error);
@@ -665,6 +651,17 @@ impl Performed {
     }
 }
 
+/// An occurrence reported by the performer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    pub tick: Tick,
+    pub who: Name,
+    pub what: Name,
+    pub place: Vec3,
+    pub strength: f32,
+    pub ground: Option<rendom_core::ObjectId>,
+}
+
 /// A ready film, held for the duration of a read.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
@@ -716,6 +713,51 @@ impl Snapshot {
         SceneId { digest, ..self.id }
     }
 
+    /// A named strike from the one resolved film clock.
+    pub fn strike(&self, name: &str) -> Result<Tick, Error> {
+        self.time.strikes.get(&Name::new(name)?)
+    }
+
+    /// Reads the retained occurrences of a named act or body event.
+    pub fn events(&self, name: &str) -> Result<Vec<Event>, Error> {
+        let (source, kind) = name.rsplit_once('.').ok_or_else(|| {
+            perform_error("perform.bad_event", format!("{name} has no event name"),
+                "write an act or body name followed by .starts or .ends")
+        })?;
+        let source = Name::new(source)?;
+        let number = match kind {
+            "starts" => 1,
+            "ends" => 2,
+            "step" => 3,
+            _ => return Err(perform_error("perform.bad_event", format!("unknown event {name}"),
+                "use starts, ends or step")),
+        };
+        let what = Name::new(kind)?;
+        let id = source.object_id().0;
+        let mut found = Vec::new();
+        let windows = self.rows.iter().flat_map(|rows| rows.shots.values());
+        for window in windows {
+            let data = &window.events;
+            let (Some(ticks), Some(subjects), Some(kinds), Some(acts), Some(places), Some(strengths), Some(grounds)) = (
+                data.i32s("tick"), data.u32s("who"), data.u32s("what"), data.u32s("act"),
+                data.vec3s("place"), data.f32s("strength"), data.u32s("ground"),
+            ) else { continue };
+            for (row, &tick) in ticks.iter().enumerate() {
+                if kinds[row] != number || (subjects[row] != id && acts[row] != id) {
+                    continue;
+                }
+                let Some(object) = self.scene.objects.iter().find(|object| object.id().0 == subjects[row]) else {
+                    continue;
+                };
+                found.push(Event { tick: Tick(i64::from(tick)), who: object.name.clone(), what: what.clone(),
+                    place: places[row], strength: strengths[row],
+                    ground: (grounds[row] != 0).then_some(rendom_core::ObjectId(grounds[row])) });
+            }
+        }
+        found.sort_by_key(|event| event.tick);
+        Ok(found)
+    }
+
     pub fn film(&self) -> Film<'_> {
         Film {
             scene: &self.scene,
@@ -759,6 +801,9 @@ mod tests {
         let text = r#"{"name":"go","who":"hero","from":0.0,"do":"walk_to","to":[1.0,2.0,3.0]}"#;
         let act: Act = serde_json::from_str(text).unwrap();
         assert_eq!(serde_json::to_string(&act).unwrap(), text);
+        let gaze = r#"{"name":"see","who":"hero","from":0.0,"do":"look_at","at":[1.0,2.0,3.0]}"#;
+        let act: Act = serde_json::from_str(gaze).unwrap();
+        assert_eq!(serde_json::to_string(&act).unwrap(), gaze);
         let typo = text.replace("\"to\"", "\"too\"");
         assert!(
             serde_json::from_str::<Act>(&typo)
@@ -862,7 +907,7 @@ mod tests {
             "ik":[{"name":"gaze","kind":"look_at","bone":"head","target":[0,0,1]}]
         });
         raw["acts"] = serde_json::json!([
-            {"name":"look","who":"still_box","from":0,"do":"look_at","at":[1,2,3]}
+            {"name":"look","who":"still_box","from":0.008333333333333333,"do":"look_at","at":[1,2,3]}
         ]);
         let scene = Scene::read("scene.json", &raw.to_string()).unwrap();
         let time = FilmTime::read(
@@ -893,7 +938,7 @@ mod tests {
             if include_far {
                 shots.insert(name("far"), far.clone());
             }
-            let made = Strikes(BTreeMap::from([(name("look.starts"), Tick(0)), (name("look.ends"), Tick(2_000))]));
+            let made = Strikes(BTreeMap::from([(name("look.starts"), Tick(400)), (name("look.ends"), Tick(2_000))]));
             let snapshot = Draft::new(id, scene.clone(), time.clone(), Path::new(".")).unwrap()
                 .finish(Performance { of: id, shots }, made).unwrap();
             let film = snapshot.film();
@@ -901,7 +946,8 @@ mod tests {
             let crate::Build::Mesh { ik, .. } = &object.build else { unreachable!() };
             assert_eq!(ik[0].weight, 1.0);
             let weight = |tick| film.pose_at(object, tick).unwrap().goals.first().unwrap().weight;
-            assert_eq!(weight(Tick(0)), 0.0);
+            assert!(film.pose_at(object, Tick(0)).unwrap().goals.is_empty());
+            assert_eq!(weight(Tick(400)), 0.0);
             assert_eq!(weight(Tick(800)), 1.0);
             assert_eq!(weight(Tick(2_000)), 0.0);
             assert_eq!(weight(cut), 0.0);

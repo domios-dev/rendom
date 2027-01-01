@@ -8,9 +8,13 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+rendom-cache = { path = "../rendom-cache" }
 rendom-core = { path = "../rendom-core" }
 rendom-motion = { path = "../rendom-motion" }
 rendom-scene = { path = "../rendom-scene" }
 rendom-solid = { path = "../rendom-solid" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

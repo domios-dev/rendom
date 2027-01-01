@@ -1151,12 +1151,14 @@ dependencies = [
 name = "rendom-act"
 version = "0.1.0"
 dependencies = [
+ "rendom-cache",
  "rendom-core",
  "rendom-motion",
  "rendom-scene",
  "rendom-solid",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1205,6 +1207,7 @@ dependencies = [
  "crc32fast",
  "fs2",
  "minifb",
+ "rendom-act",
  "rendom-brush",
  "rendom-cache",
  "rendom-check",

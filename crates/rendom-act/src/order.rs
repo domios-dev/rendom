@@ -70,7 +70,11 @@ impl Order {
                     format!("{path}/keys/{key}"),
                     [value.at.clone()],
                 );
-                order.pose.entry(object.name.clone()).or_default().push(node);
+                order
+                    .pose
+                    .entry(object.name.clone())
+                    .or_default()
+                    .push(node);
             }
             let graph = match &object.build {
                 Build::Solid { operators, .. }
@@ -83,8 +87,16 @@ impl Order {
                 _ => continue,
             };
             for (index, node) in graph.nodes.iter().enumerate() {
-                let times = node.set.values().filter_map(|value| match value {
-                    Value::Time(when) => Some(when.clone()),
+                let operator = scene
+                    .film
+                    .operators
+                    .iter()
+                    .chain(rendom_motion::evaluate::known_operators())
+                    .find(|operator| operator.name == node.operator);
+                let times = node.set.iter().filter_map(|(name, value)| match value {
+                    Value::Time(when) if operator.is_some_and(|op| op.is_time(name)) => {
+                        Some(when.clone())
+                    }
                     _ => None,
                 });
                 let node = order.time(
@@ -92,7 +104,11 @@ impl Order {
                     format!("{path}/build/operators/{index}"),
                     times,
                 );
-                order.pose.entry(object.name.clone()).or_default().push(node);
+                order
+                    .pose
+                    .entry(object.name.clone())
+                    .or_default()
+                    .push(node);
             }
         }
         for (name, track) in &scene.tracks {
@@ -119,14 +135,28 @@ impl Order {
         Ok(order)
     }
 
-    fn time(&mut self, label: String, path: String, times: impl IntoIterator<Item = When>) -> usize {
+    fn time(
+        &mut self,
+        label: String,
+        path: String,
+        times: impl IntoIterator<Item = When>,
+    ) -> usize {
         let index = self.nodes.len();
-        self.nodes.push(Node { label, path, times: times.into_iter().collect(), reads: BTreeSet::new() });
+        self.nodes.push(Node {
+            label,
+            path,
+            times: times.into_iter().collect(),
+            reads: BTreeSet::new(),
+        });
         index
     }
 
     /// Pick the earliest ready act. Recompute possible predecessors once strikes become known.
-    pub(crate) fn next(&mut self, draft: &Draft, strikes: &Strikes) -> Result<Option<(Act, Place)>, Error> {
+    pub(crate) fn next(
+        &mut self,
+        draft: &Draft,
+        strikes: &Strikes,
+    ) -> Result<Option<(Act, Place)>, Error> {
         let mut ready = None;
         let mut pending = BTreeMap::new();
         for &index in &self.remaining {
@@ -136,7 +166,9 @@ impl Order {
             for node in [index].into_iter().chain(self.read_nodes(index)) {
                 for when in &self.nodes[node].times {
                     if let Err(fault) = when.resolve(strikes) {
-                        let Some(writer) = when.strike.as_ref().and_then(|name| self.strikes.get(name)) else {
+                        let Some(writer) =
+                            when.strike.as_ref().and_then(|name| self.strikes.get(name))
+                        else {
                             return Err(located(fault, draft.place(&self.nodes[node].path)));
                         };
                         needs.push((*writer, node));
@@ -179,7 +211,8 @@ impl Order {
             // Terminal consumers can now resolve against the same strike table.
             for node in self.nodes.iter().skip(self.acts.len()) {
                 for when in &node.times {
-                    when.resolve(strikes).map_err(|fault| located(fault, draft.place(&node.path)))?;
+                    when.resolve(strikes)
+                        .map_err(|fault| located(fault, draft.place(&node.path)))?;
                 }
             }
             return Ok(None);
@@ -209,8 +242,11 @@ impl Order {
             .join(" -> ");
         let mut errors = chain[first..].iter().map(|&node| {
             located(
-                refused("act.circle", format!("{labels} (at {})", self.nodes[node].label),
-                    "give one of these times a clock strike or a plain second"),
+                refused(
+                    "act.circle",
+                    format!("{labels} (at {})", self.nodes[node].label),
+                    "give one of these times a clock strike or a plain second",
+                ),
                 draft.place(&self.nodes[node].path),
             )
         });
@@ -220,7 +256,10 @@ impl Order {
     }
 
     fn read_nodes(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
-        self.nodes[index].reads.iter().chain([&self.acts[index].who])
+        self.nodes[index]
+            .reads
+            .iter()
+            .chain([&self.acts[index].who])
             .flat_map(|thing| self.pose.get(thing).into_iter().flatten().copied())
     }
 }

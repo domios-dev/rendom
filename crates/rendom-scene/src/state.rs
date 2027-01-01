@@ -606,18 +606,26 @@ fn pose_on(
     };
     if !acts.is_empty() && let Build::Mesh { ik, .. } = &object.build {
         for target in ik {
-            if pose.goals.iter().any(|goal| goal.limb == target.name)
-                || !acts.iter().any(|act| act.who == object.name && act.deed.leads_limb(&target.name))
-            {
-                continue;
+            let mut first = None::<Tick>;
+            for act in acts.iter().filter(|act| act.who == object.name && act.deed.leads_limb(&target.name)) {
+                let start = act.from.resolve(strikes)?;
+                first = Some(first.map_or(start, |known| known.min(start)));
             }
-            pose.goals.push(crate::LimbGoal {
-                limb: target.name.clone(),
-                target: target.target,
-                pole: target.pole,
-                turn: None,
-                weight: 0.0,
-            });
+            match first {
+                Some(first) if tick < first => {
+                    pose.goals.retain(|goal| goal.limb != target.name);
+                }
+                Some(_) if !pose.goals.iter().any(|goal| goal.limb == target.name) => {
+                    pose.goals.push(crate::LimbGoal {
+                        limb: target.name.clone(),
+                        target: target.target,
+                        pole: target.pole,
+                        turn: None,
+                        weight: 0.0,
+                    });
+                }
+                _ => {}
+            }
         }
     }
     if pose.base.is_some() {
@@ -648,7 +656,7 @@ pub(crate) fn draft_body_at(
         Some(base) => Pose { base: Some(base), goals: Vec::new() },
         None => pose_on(object, strikes, tick, None, &[])?,
     };
-    let space = space_with_pose(object, strikes, tick, &pose)?;
+    let space = space_with_pose(object, strikes, tick, &pose).and_then(|space| space);
     Ok(ObjectState { name: object.name.clone(), id: object.id(), pose, space })
 }
 
