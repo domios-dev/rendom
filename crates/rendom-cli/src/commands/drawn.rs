@@ -8,7 +8,7 @@ use super::{format_extension, frame_file_path, of_job, read_job_manifest, shown}
 use rendom_core::{Digest, Error, FilmTime};
 use rendom_jobs::{FrameRecord, OutputCheck, recorded_frames};
 use rendom_render::{ENGINE, FileFormat, FrameInputs, Pictures, Quality, Way, shaders::files_now};
-use rendom_scene::Scene;
+use rendom_scene::{Film, Scene};
 use rendom_sim::Bake;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -28,10 +28,22 @@ pub fn identities(
     quality: &Quality,
     frames: Range<u32>,
 ) -> Result<Vec<Digest>, Error> {
+    let film = Film { scene, time, folder: Path::new("."), rows: None };
+    film_identities(film, shaders, caches, pictures, quality, frames)
+}
+
+pub fn film_identities(
+    film: Film<'_>,
+    shaders: &[(String, Digest)],
+    caches: &[Bake],
+    pictures: &Pictures,
+    quality: &Quality,
+    frames: Range<u32>,
+) -> Result<Vec<Digest>, Error> {
     let inputs = FrameInputs {
         frame: 0,
-        scene,
-        time,
+        scene: film.scene,
+        time: film.time,
         shaders,
         quality,
         caches,
@@ -39,7 +51,7 @@ pub fn identities(
         engine: ENGINE,
         tracing: TRACING_ID,
     };
-    inputs.identities(frames)
+    inputs.identities_with_rows(film.rows, frames)
 }
 
 /// What the queue keeps of a frame: its identity, and behind it the engine that drew it. The engine is in the identity

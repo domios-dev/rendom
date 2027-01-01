@@ -8,7 +8,7 @@ use crate::load::{self, Laid};
 use rendom_core::{Error, Failure, FilmTime, FrameRate, Strikes, Tick};
 use rendom_image::LayerKind;
 use rendom_layout::horizon_y_camera;
-use rendom_render::{FileFormat, Film, Quality, Renderer, Way, for_file};
+use rendom_render::{FileFormat, Quality, Renderer, Way, for_file};
 use rendom_scene::{Scene, state_at};
 use rendom_sheet::{
     AspectShape, EdgeFaultKind, EdgeFrameInput, EdgeStripFinding, WorstEdgeTile,
@@ -109,12 +109,8 @@ pub fn run_edge_check(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let film = Film {
-        scene,
-        time: &time,
-        folder,
-        rows: None,
-    };
+    let snapshot = crate::load::snapshot(scene, &time, folder, None)?;
+    let film = snapshot.film();
     let intervals = load::frame_tick_intervals(scene, &time, sampled_frames.iter().copied());
     let mut renderer =
         rendom_render::with_moment_ticks(&intervals, || Renderer::new(&gpu, film, &quality))?;

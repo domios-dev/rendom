@@ -19,7 +19,7 @@ use rendom_output::{
     RawPixelFormat, VideoFrameReader, VideoPipe, VideoPipeConfig, VideoProbe, frame_file_size,
     probe_video, read_png,
 };
-use rendom_render::{FileFormat, Film, PictureOut, Quality, Renderer, Started, Way};
+use rendom_render::{FileFormat, PictureOut, Quality, Renderer, Started, Way};
 use rendom_scene::{Scene, WorldBox, state_at};
 use rendom_sheet::{
     AbFrameMetric, AbLayout, AbSheetTile, AbVideoComposer, CropRectF, FollowCropTrack,
@@ -1242,12 +1242,8 @@ fn stream_scene_frames(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let film = Film {
-        scene,
-        time,
-        folder,
-        rows: None,
-    };
+    let snapshot = crate::load::snapshot(scene, time, folder, Some(path))?;
+    let film = snapshot.film();
     let unique_frames: Vec<u32> = {
         let mut s = indices.to_vec();
         s.sort_unstable();

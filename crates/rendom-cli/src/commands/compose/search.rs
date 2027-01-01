@@ -16,7 +16,7 @@ use crate::load::{self, Laid};
 use rendom_core::{Camera, Error, Failure, FilmTime, Name, When};
 use rendom_gpu::{Device, DeviceOptions};
 use rendom_layout::{CameraIntent, object_world_box, solve_camera_intent};
-use rendom_render::{Cache, Drawn, FileFormat, Film, Quality, Renderer, Way};
+use rendom_render::{Cache, Drawn, FileFormat, Quality, Renderer, Way};
 use rendom_scene::{Build, CameraKey, Ease, Scene, WorldBox, state_at};
 use rendom_sheet::write_sheet_png;
 use serde::{Deserialize, Serialize};
@@ -982,7 +982,8 @@ pub fn render_one_cached(
     quality: &Quality,
     frame: u32,
 ) -> Result<Drawn, Error> {
-    let film = Film { scene, time, folder, rows: None };
+    let snapshot = crate::load::snapshot(scene, time, folder, None)?;
+    let film = snapshot.film();
     let intervals = load::frame_tick_intervals(scene, time, [frame]);
     let fallback = Quality {
         way: Way::Full,
@@ -994,9 +995,8 @@ pub fn render_one_cached(
     }) {
         Ok(r) => r,
         Err(_) if quality.way == Way::Fast => {
-            let film2 = Film { scene, time, folder, rows: None };
             rendom_render::with_moment_ticks(&intervals, || {
-                Renderer::new_with_cache(gpu, film2, &fallback, cache)
+                Renderer::new_with_cache(gpu, film, &fallback, cache)
             })?
         }
         Err(e) => return Err(e),

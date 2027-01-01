@@ -13,7 +13,7 @@ use rendom_jobs::{
 };
 use rendom_layout::nearest_names;
 use rendom_render::{
-    Film, Quality, Renderer, ZoneState, check_light_zones, propose_light_zones,
+    Quality, Renderer, ZoneState, check_light_zones, propose_light_zones,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -184,12 +184,8 @@ fn answer(words: &Words) -> Answer {
         return Err(error);
     }
     let gpu = open_gpu()?;
-    let film = Film {
-        scene,
-        time: &time,
-        folder,
-        rows: None,
-    };
+    let snapshot = crate::load::snapshot(scene, &time, folder, Some(&path))?;
+    let film = snapshot.film();
     let quality = Quality::named(Quality::FAST)?.for_frame(scene.frame);
     let mut renderer = Renderer::new(&gpu, film, &quality)?;
     let jobs_dir = scene_jobs_dir(&path);

@@ -24,7 +24,7 @@ use rendom_image::{ColorSpace, Extent2D, Image, PixelFormat};
 use rendom_mesh::{Bytes, Mesh};
 use rendom_model::{auto_light, write as write_model_glb};
 use rendom_output::{PngCompression, PngWriteOptions, encode_png_to_writer, read_png};
-use rendom_render::{Drawn, Film, Quality, Renderer, Way};
+use rendom_render::{Drawn, Quality, Renderer, Way};
 use rendom_scene::{Build, Object, Scene, TableFile, TableMaker, state_at, turn_from_angles};
 use rendom_sheet::canvas::{Canvas, Rgb, image_to_srgb_rgb8_bytes, resize_rgb8};
 use rendom_sheet::font::{draw_text, draw_text_pill};
@@ -1585,15 +1585,12 @@ fn measure_alternating(
     frames: &[u32],
 ) -> Result<(f64, f64, f64, f64, Vec<FrameSnap>), Error> {
     let intervals = load::frame_tick_intervals(old_scene, time, frames.iter().copied());
+    let old_snapshot = load::snapshot(old_scene, time, folder, None)?;
+    let new_snapshot = load::snapshot(new_scene, time, folder, None)?;
     let mut old_r = rendom_render::with_moment_ticks(&intervals, || {
         let mut r = Renderer::new(
             gpu,
-            Film {
-                scene: old_scene,
-                time,
-                folder,
-                rows: None,
-            },
+            old_snapshot.film(),
             quality,
         )?;
         r.remember(0);
@@ -1602,12 +1599,7 @@ fn measure_alternating(
     let mut new_r = rendom_render::with_moment_ticks(&intervals, || {
         let mut r = Renderer::new(
             gpu,
-            Film {
-                scene: new_scene,
-                time,
-                folder,
-                rows: None,
-            },
+            new_snapshot.film(),
             quality,
         )?;
         r.remember(0);
@@ -1673,8 +1665,9 @@ fn capture_baseline(
     frames: &[u32],
 ) -> Result<(f64, f64, Vec<FrameSnap>), Error> {
     let intervals = load::frame_tick_intervals(scene, time, frames.iter().copied());
+    let snapshot = load::snapshot(scene, time, folder, None)?;
     let mut r = rendom_render::with_moment_ticks(&intervals, || {
-        let mut r = Renderer::new(gpu, Film { scene, time, folder, rows: None }, quality)?;
+        let mut r = Renderer::new(gpu, snapshot.film(), quality)?;
         r.remember(0);
         Ok(r)
     })?;

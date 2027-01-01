@@ -373,7 +373,8 @@ fn answer(words: &Words) -> Answer {
     let named = words.get("--time").map(Path::new);
     let time = film_time(&path, named, words.usage, scene)?;
     let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let film = Film { scene, time: &time, folder, rows: None };
+    let snapshot = crate::load::snapshot(scene, &time, folder, None)?;
+    let film = snapshot.film();
     let what = match function {
         Some(file) if !file.is_file() => {
             return Err(Error::new(Failure::NotFound, "form.no_file", format!("{} is not there", shown(&file)), "name a Slang file with the function"));

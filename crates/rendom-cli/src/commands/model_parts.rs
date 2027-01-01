@@ -15,7 +15,7 @@ use rendom_model::{
     check, compare, fit_part_mesh, parts_slang, read, read_parts_spec, triangle_quality, write,
     write_parts_spec,
 };
-use rendom_render::{Film, field::Field};
+use rendom_render::{field::Field};
 use rendom_scene::Scene;
 use serde_json::{Value, json};
 use std::io::Write;
@@ -948,12 +948,8 @@ fn run_fit(rest: &[String]) -> Envelope {
             end: Tick(48000),
             strikes: Strikes::default(),
         };
-        let film = Film {
-            scene: &scene,
-            time: &time,
-            folder,
-            rows: None,
-        };
+        let snapshot = crate::load::snapshot(&scene, &time, folder, None)?;
+        let film = snapshot.film();
         let card = open_gpu()?;
         let tmp = tempfile::tempdir().map_err(|e| {
             Error::new(

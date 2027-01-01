@@ -27,7 +27,7 @@ use rendom_paint::{
 };
 use rendom_paint::project::ProjectionView;
 use rendom_paint::session::names_table_json;
-use rendom_render::{FileFormat, Film, Quality, Renderer, View};
+use rendom_render::{FileFormat, Quality, Renderer, View};
 use rendom_scene::{Build, Scene, state_at};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -702,12 +702,8 @@ fn render_one_frame(
     if q.file == FileFormat::Png8Fast {
         q.file = FileFormat::Png16Small;
     }
-    let film = Film {
-        scene,
-        folder,
-        time,
-        rows: None,
-    };
+    let snapshot = crate::load::snapshot(scene, time, folder, None)?;
+    let film = snapshot.film();
     let intervals = load::frame_tick_intervals(scene, time, frame..frame + 1);
     let mut renderer = rendom_render::with_moment_ticks(&intervals, || Renderer::new(gpu, film, &q))?;
     if albedo_view {

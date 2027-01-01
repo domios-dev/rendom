@@ -87,6 +87,7 @@ impl LayoutScene {
         serde_json::from_str(text).map_err(|error| {
             let message = error.to_string();
             let code = match error.classify() {
+                Category::Data if message.starts_with("sound.two_starts") => "sound.two_starts",
                 Category::Data if message.starts_with("unknown field") => "scene.unknown_key",
                 Category::Data => "scene.invalid_value",
                 _ => "scene.invalid_json",

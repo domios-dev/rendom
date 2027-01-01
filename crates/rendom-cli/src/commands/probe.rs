@@ -9,7 +9,7 @@ use rendom_core::{Envelope, Error, Failure, FilmTime, FrameRate, Name, Strikes, 
 use rendom_gpu::{Device, DeviceOptions};
 use rendom_layout::{
     InFrame, ObjectProbe, ScreenBox, default_probe_targets, nearest_names, object_world_box,
-    probe_at_with_surfaces, probe_range_with_surfaces, probe_shot_with_surfaces,
+    probe_film_range, probe_film_shot, probe_layout_state,
 };
 use rendom_render::{Film, Quality, Renderer};
 use rendom_scene::{CameraKey, FrameState, state_at};
@@ -404,6 +404,10 @@ fn probe(words: &Words) -> Answer {
     let laid = Laid::read(&words.scene(), &words.strikes()?)?;
     let time = film_time(words, &laid)?;
     let solved = &laid.solved;
+    let scene_path = words.scene();
+    let folder = scene_path.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let snapshot = load::snapshot(&solved.scene, &time, folder, Some(&scene_path))?;
+    let film = snapshot.film();
     let surfaces = Some(&laid.surfaces as &dyn rendom_layout::SurfaceSampler);
     let mut names: Vec<&str> = words.plain.iter().map(String::as_str).collect();
     if names.is_empty() && default_probe_targets(solved).is_empty() {
@@ -436,8 +440,8 @@ fn probe(words: &Words) -> Answer {
     let mut found: Vec<Probed> = Vec::new();
     if let Some(at) = words.get("--at") {
         let when = moment(at, Some(&time))?;
-        let probed =
-            probe_at_with_surfaces(solved, &time.strikes, &when, Some(at), Some(time.rate), &names, surfaces)?;
+        let state = film.state_at(when.resolve(&film.time.strikes)?)?;
+        let probed = probe_layout_state(solved, &state, at, Some(time.rate), &names, surfaces)?;
         found.extend(probed.into_iter().map(|(name, probe)| (name, probe, json!({}))));
     } else if let Some(range) = words.get("--range") {
         let (from, to) = range
@@ -445,7 +449,8 @@ fn probe(words: &Words) -> Answer {
             .ok_or_else(|| words.wrong(format!("--range {range} is not A..B")))?;
         let [from, to] = [moment(from, Some(&time))?, moment(to, Some(&time))?];
         found = counted(
-            probe_range_with_surfaces(solved, &time, &from, &to, &names, surfaces)?,
+            probe_film_range(film, Some(solved), from.resolve(&film.time.strikes)?,
+                to.resolve(&film.time.strikes)?, &names, surfaces)?,
             None,
         );
     } else {
@@ -455,7 +460,7 @@ fn probe(words: &Words) -> Answer {
         };
         for shot in shots {
             for one in counted(
-                probe_shot_with_surfaces(solved, &time, shot, &names, surfaces)?,
+                probe_film_shot(film, Some(solved), shot, &names, surfaces)?,
                 Some(shot),
             ) {
                 let worse = |old: &Probed| one.1.inside_share < old.1.inside_share;
@@ -471,8 +476,8 @@ fn probe(words: &Words) -> Answer {
     let mut data = json!({});
     let mut next = Vec::new();
     for (name, mut probe, counts) in found {
-        let landing = landing(&laid, &time, &name, &mut probe)?;
-        probe.next = repairs(&laid, &words.scene(), &name, &probe, &time);
+        let landing = landing(&laid, film, &name, &mut probe)?;
+        probe.next = repairs(&laid, &scene_path, &name, &probe, film);
         next.extend(probe.next.clone());
         let mut one = tidy(json!(probe));
         if let (Some(one), Some(counts)) = (one.as_object_mut(), counts.as_object()) {
@@ -522,8 +527,9 @@ fn probe(words: &Words) -> Answer {
 
 /// A thing that flies, or whose support does, stands on nothing yet. Its contact is judged where both have landed: at
 /// the next such frame, else at the last one before. Says so, or that there is none in the film.
-fn landing(laid: &Laid, time: &FilmTime, name: &Name, probe: &mut ObjectProbe) -> Result<Option<String>, Error> {
+fn landing(laid: &Laid, film: Film<'_>, name: &Name, probe: &mut ObjectProbe) -> Result<Option<String>, Error> {
     let solved = &laid.solved;
+    let time = film.time;
     let obj_sink = solved.sink.get(name).copied().unwrap_or(0.0);
     let Some(support) = probe
         .stands_on
@@ -538,7 +544,7 @@ fn landing(laid: &Laid, time: &FilmTime, name: &Name, probe: &mut ObjectProbe) -
     own.extend(of(&support));
     let own: Vec<_> = solved.scene.objects.iter().filter(|object| own.contains(&object.name)).collect();
     let flying = |tick: Tick| -> Result<bool, Error> {
-        let state = state_at(&solved.scene, &time.strikes, tick)?;
+        let state = film.state_at(tick)?;
         Ok(own.iter().any(|object| {
             let now = state.object(object.name.as_str()).and_then(|state| state.space().ok());
             let rest = object_world_box(object);
@@ -562,13 +568,12 @@ fn landing(laid: &Laid, time: &FilmTime, name: &Name, probe: &mut ObjectProbe) -
         probe.gap_m = None;
         return Ok(Some(format!("at frame {here} it or {support} is in the air, and in no frame of the film both rest, so nobody can say how it stands")));
     };
-    let when = rendom_core::When::tick(time.rate.frame_to_tick(frame));
+    let state = film.state_at(time.rate.frame_to_tick(frame))?;
     let surfaces = Some(&laid.surfaces as &dyn rendom_layout::SurfaceSampler);
-    let there = probe_at_with_surfaces(
+    let there = probe_layout_state(
         solved,
-        &time.strikes,
-        &when,
-        None,
+        &state,
+        &format!("{:.3}s", state.tick.seconds()),
         Some(time.rate),
         &[name.as_str()],
         surfaces,
@@ -581,7 +586,8 @@ fn landing(laid: &Laid, time: &FilmTime, name: &Name, probe: &mut ObjectProbe) -
 
 /// The commands that bring a thing back into the picture or onto its ground. They change the
 /// object of the text, not one member of it.
-fn repairs(laid: &Laid, scene_file: &Path, name: &Name, probe: &ObjectProbe, time: &FilmTime) -> Vec<String> {
+fn repairs(laid: &Laid, scene_file: &Path, name: &Name, probe: &ObjectProbe, film: Film<'_>) -> Vec<String> {
+    let time = film.time;
     let owner = laid.owner(name.as_str());
     let written = |list: &str| -> Value {
         let list = laid.written.get(list).and_then(Value::as_array);
@@ -590,7 +596,7 @@ fn repairs(laid: &Laid, scene_file: &Path, name: &Name, probe: &ObjectProbe, tim
     let (object, is_group) = (written("objects"), !written("groups").is_null());
     let mut next = Vec::new();
     let screen = probe.screen.filter(|_| matches!(probe.in_frame, InFrame::Part | InFrame::No));
-    let state = state_at(&laid.solved.scene, &time.strikes, probe.tick).ok();
+    let state = film.state_at(probe.tick).ok();
     if let Some(screen) = screen {
         let camera = state.as_ref().and_then(|state| camera_for(laid, scene_file, name, screen, probe, state, time));
         let wide = screen.width();
@@ -839,7 +845,8 @@ fn pick(words: &Words) -> Answer {
     };
     let gpu = Device::new(DeviceOptions::default()).map_err(rendom_render::error::of_card)?;
     let folder = path.parent().unwrap_or(Path::new("."));
-    let film = Film { scene, time: &time, folder, rows: None };
+    let snapshot = crate::load::snapshot(scene, &time, folder, Some(&path))?;
+    let film = snapshot.film();
     let mut renderer = Renderer::new(&gpu, film, &quality)?;
     let started = renderer.start(frame)?;
     let drawn = renderer.finish(started)?;
@@ -873,7 +880,7 @@ fn pick(words: &Words) -> Answer {
         data["what"] = json!("nothing is there: the ray meets no object, only sky or air");
         return Ok((data, vec!["rendom probe".into()]));
     };
-    let state = state_at(scene, &time.strikes, time.rate.frame_to_tick(i64::from(frame)))?;
+    let state = film.state_at(time.rate.frame_to_tick(i64::from(frame)))?;
     let place = [across, down].map(|cell| cell as f32 + 0.5);
     let place = [place[0] / width as f32, place[1] / height as f32];
     let way = state.camera.direction(place, width as f32 / height as f32);

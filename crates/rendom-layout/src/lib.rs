@@ -22,7 +22,7 @@ pub use diff::{MovedObject, SceneDiff, diff_layouts};
 pub use find::{FindQuery, FindResult, NearFilter, find_in_layout, find_in_scene};
 pub use probe::{
     InFrame, NULL_BECAUSE_NO_PICTURE, ObjectProbe, RangeProbe, default_probe_targets, probe_at,
-    probe_at_with_surfaces, probe_range, probe_range_with_surfaces, probe_scene_at,
+    probe_at_with_surfaces, probe_film_range, probe_film_shot, probe_layout_state, probe_range, probe_range_with_surfaces, probe_scene_at,
     probe_scene_at_with_surfaces, probe_scene_range, probe_scene_range_with_surfaces, probe_shot,
     probe_shot_with_surfaces,
 };
