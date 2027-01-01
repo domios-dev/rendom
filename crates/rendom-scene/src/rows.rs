@@ -73,6 +73,13 @@ impl Performed {
                     if !(0.0..=1.0).contains(&goal.weight) {
                         return Err(bad("limb weight"));
                     }
+                    if table.rows() == 1 && self.end.is_some() && goal.weight > 0.0 {
+                        return Err(perform_error(
+                            "perform.goal_cut",
+                            format!("goal {} stands in one row", goal.limb),
+                            "add a row with this target and zero weight at birth and at end",
+                        ));
+                    }
                     if goal.weight > 0.0 && !crate::is_foot(&goal.limb) {
                         for link in &scene.links {
                             if link.weight == 0.0 || (link.a != *name && link.b != *name) {
@@ -139,14 +146,18 @@ impl Performed {
     }
 
     /// Events may reach farther back than the first retained pose row.
-    pub fn events_after(&self, tick: Tick) -> Result<&Table, Error> {
+    pub fn events_after(&self, tick: Tick) -> Result<std::ops::Range<usize>, Error> {
         if tick < self.events_since {
             return Err(outside(tick));
         }
         if tick > self.known {
             self.at(tick)?;
         }
-        Ok(&self.events)
+        if self.events.columns.is_empty() {
+            return Ok(0..0);
+        }
+        let ticks = self.events.i32s("tick").ok_or_else(|| bad("events.tick"))?;
+        Ok(ticks.partition_point(|event| i64::from(*event) < tick.0)..ticks.len())
     }
 
     pub(crate) fn pose(&self, object: &Object, rows: Rows) -> Result<Pose, Error> {
@@ -383,4 +394,221 @@ fn limb(table: &Table, rows: Rows, name: &Name, prefix: &str) -> Result<Option<L
         turn: None,
         weight: linear(wa, wb, rows.mix),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Draft, Performance, SceneId};
+    use rendom_core::{Column, Digest, FilmTime, FrameRate, Strikes, math::UPRIGHT};
+    use std::{collections::BTreeMap, path::Path, sync::Arc};
+
+    fn n(text: &str) -> Name {
+        Name::new(text).unwrap()
+    }
+
+    fn window(first: i64, positions: &[f32]) -> Performed {
+        Performed {
+            first: Tick(first),
+            known: Tick(first + (positions.len() as i64 - 1) * ROW_STEP.0),
+            end: None,
+            bodies: BTreeMap::from([(
+                n("still_box"),
+                Table::default()
+                    .with(
+                        "place",
+                        Column::Vec3(positions.iter().map(|&x| [x, 0.0, 0.0]).collect()),
+                    )
+                    .with("turn", Column::Turn(vec![UPRIGHT; positions.len()]))
+                    .with("scale", Column::Vec3(vec![[1.0; 3]; positions.len()])),
+            )]),
+            channels: BTreeMap::from([(
+                n("steps"),
+                crate::Channel {
+                    values: positions.to_vec(),
+                    steps: true,
+                },
+            )]),
+            events: Table::default().with("tick", Column::I32(vec![48_000])),
+            events_since: Tick(0),
+        }
+    }
+
+    #[test]
+    fn replacement_preserves_scene_time_and_older_events() {
+        let mut scene = Scene::read(
+            "scene.json",
+            include_str!("../../../tests/fixtures/first/scene.json"),
+        )
+        .unwrap();
+        let time = FilmTime::read(
+            "time.json",
+            include_str!("../../../tests/fixtures/first/time.json"),
+        )
+        .unwrap();
+        let id = SceneId {
+            rev: 42,
+            digest: Digest::of(b"scene"),
+        };
+        scene.shots.truncate(1);
+        scene.shots[0].to = rendom_core::When::tick(time.end);
+        // Input assets are absent at this path, including the shaders used by the scene.
+        let initial = Draft::new(id, scene, time, Path::new("absent-for-row-proof"))
+            .unwrap()
+            .finish(
+                Performance {
+                    of: id,
+                    shots: BTreeMap::new(),
+                },
+                Strikes::default(),
+            )
+            .unwrap();
+        let row_time = 96_000;
+        for i in 0..100 {
+            let value = i as f32;
+            let samples: Vec<_> = (0..=240).map(|row| value + row as f32).collect();
+            let shot = Arc::new(window(row_time, &samples));
+            let next = initial
+                .with_rows(Arc::new(Performance {
+                    of: id,
+                    shots: BTreeMap::from([(n("near"), shot.clone())]),
+                }))
+                .unwrap();
+            let film = next.film();
+            assert!(std::ptr::eq(initial.film().scene, film.scene));
+            assert!(std::ptr::eq(initial.film().time, film.time));
+            let state = film.state_at(Tick(row_time + 200)).unwrap();
+            assert_eq!(
+                state.object("still_box").unwrap().space().unwrap().middle[0],
+                value + 0.5
+            );
+            assert_eq!(state.values[&n("steps")], value);
+            assert_eq!(
+                film.state_at(Tick(row_time - 1)).unwrap_err().code,
+                "perform.outside"
+            );
+            assert_eq!(
+                film.state_at(Tick(row_time + 96_001)).unwrap_err().code,
+                "perform.pending"
+            );
+            assert_eq!(shot.events_after(Tick(48_000)).unwrap(), 0..1);
+            assert_eq!(shot.known - Tick(48_000), Tick(144_000));
+            assert_eq!(
+                shot.events_after(Tick(-1)).unwrap_err().code,
+                "perform.outside"
+            );
+        }
+        let prior = Performance {
+            of: SceneId { rev: 41, ..id },
+            shots: BTreeMap::new(),
+        };
+        assert_eq!(
+            initial.with_rows(Arc::new(prior)).unwrap_err().code,
+            "perform.other_scene"
+        );
+    }
+
+    #[test]
+    fn off_grid_cut_last_tick_and_fractional_picture_rate() {
+        let scene = Scene::read(
+            "scene.json",
+            include_str!("../../../tests/fixtures/first/scene.json"),
+        )
+        .unwrap();
+        let mut time = FilmTime::read(
+            "time.json",
+            include_str!("../../../tests/fixtures/first/time.json"),
+        )
+        .unwrap();
+        time.rate = FrameRate::new(24_000, 1001).unwrap();
+        let cut = time.strikes.get(&n("cut")).unwrap();
+        let mut near = window(cut.0 - 531, &[10.0, 11.0, 12.0]);
+        near.known = cut - Tick(1);
+        near.end = Some(cut);
+        let mut far = window(cut.0, &[50.0, 51.0, 52.0]);
+        let table = far.bodies.get_mut(&n("still_box")).unwrap();
+        table
+            .columns
+            .insert(n("scale"), Column::Vec3(vec![[1.0; 3], [0.0; 3], [1.0; 3]]));
+        let rows = Performance {
+            of: SceneId {
+                rev: 1,
+                digest: Digest::of(b"scene"),
+            },
+            shots: BTreeMap::from([(n("near"), Arc::new(near)), (n("far"), Arc::new(far))]),
+        };
+        let film = Film {
+            scene: &scene,
+            time: &time,
+            folder: Path::new("."),
+            rows: Some(&rows),
+        };
+        let x = |tick| {
+            film.state_at(tick)
+                .unwrap()
+                .object("still_box")
+                .unwrap()
+                .space()
+                .unwrap()
+                .middle[0]
+        };
+        assert_eq!(x(cut - Tick(1)), 12.0);
+        assert_eq!(x(cut), 50.0);
+        let fractional = time.rate.frame_to_tick(time.rate.tick_to_frame(cut));
+        assert_eq!(fractional, Tick(152_152));
+        // A 23.976 fps sample can use a row interval without being on that interval's grid.
+        let tick = time.rate.frame_to_tick(75) + Tick(425);
+        assert_eq!(tick, Tick(150_575));
+        assert_eq!(x(tick), 50.1875);
+        assert_eq!(
+            film.state_at(cut + ROW_STEP)
+                .unwrap()
+                .object("still_box")
+                .unwrap()
+                .space()
+                .unwrap()
+                .size,
+            [0.0; 3]
+        );
+    }
+
+    #[test]
+    fn a_limb_goal_requires_boundary_rows_and_a_clip_changes_only_at_zero_weight() {
+        let name = n("gaze");
+        let table = Table::default()
+            .with("ik.gaze.present", Column::U32(vec![0, 1, 1, 1, 0]))
+            .with("ik.gaze.target", Column::Vec3(vec![[1.0, 2.0, 3.0]; 5]))
+            .with("ik.gaze.weight", Column::F32(vec![0.0, 0.0, 1.0, 0.0, 0.0]));
+        let evaluate = |table, a, b| limb(table, Rows { a, b, mix: 0.5 }, &name, "ik.gaze");
+        assert_eq!(evaluate(&table, 1, 2).unwrap().unwrap().weight, 0.5);
+        assert_eq!(evaluate(&table, 2, 3).unwrap().unwrap().weight, 0.5);
+        let bad_goal = table
+            .clone()
+            .with("ik.gaze.present", Column::U32(vec![0, 0, 1, 0, 0]));
+        assert_eq!(
+            evaluate(&bad_goal, 1, 2).unwrap_err().code,
+            "perform.goal_cut"
+        );
+        let base = Table::default()
+            .with("place", Column::Vec3(vec![[0.0; 3]; 3]))
+            .with("scale", Column::Vec3(vec![[1.0; 3]; 3]))
+            .with("turn", Column::Turn(vec![UPRIGHT; 3]))
+            .with("clip", Column::U32(vec![0, 2, 2]))
+            .with("clip.time", Column::F32(vec![0.0, 1.0, 2.0]))
+            .with("clip.weight", Column::F32(vec![0.0, 0.0, 1.0]));
+        let between = Rows {
+            a: 0,
+            b: 1,
+            mix: 0.5,
+        };
+        assert_eq!(
+            body_base(&base, between).unwrap().unwrap().clips[0].weight,
+            0.0
+        );
+        let bad_clip = base.with("clip.weight", Column::F32(vec![1.0; 3]));
+        assert_eq!(
+            body_base(&bad_clip, between).unwrap_err().code,
+            "perform.clip_cut"
+        );
+    }
 }

@@ -201,7 +201,11 @@ pub struct Performed {
     pub known: Tick,
     /// Exclusive end of the shot, or no end for live play.
     pub end: Option<Tick>,
-    /// Base and goal columns by object name.
+    /// Base and goal columns by object name. A base uses `place` (vec3), `turn` (quaternion),
+    /// `scale` (vec3) and optionally `base` (u32 presence). Each clip slot uses its index
+    /// (`clip`, `clip_b`, `clip_c` or `clip_d`, u32) and suffixes `.time` and `.weight` (f32).
+    /// A named goal uses `ik.<limb>.target` (vec3), `.weight` (f32) and optionally
+    /// `.present` (u32) and `.pole` (vec3).
     pub bodies: BTreeMap<Name, Table>,
     /// Named channels sampled on the same row grid.
     pub channels: BTreeMap<Name, Channel>,
@@ -480,6 +484,26 @@ impl Performed {
                 "body or channel length differs from the row grid, or a channel is not finite",
             ));
         }
+        if !self.events.columns.is_empty() {
+            let ticks = self
+                .events
+                .i32s("tick")
+                .ok_or_else(|| invalid("events need an i32 tick column"))?;
+            if self
+                .events
+                .columns
+                .values()
+                .any(|column| column.rows() != ticks.len())
+                || ticks.windows(2).any(|pair| pair[0] > pair[1])
+                || ticks
+                    .iter()
+                    .any(|tick| !(self.events_since..=self.known).contains(&Tick(i64::from(*tick))))
+            {
+                return Err(invalid(
+                    "events must be ordered in the retained event interval",
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -506,6 +530,30 @@ impl Snapshot {
             folder: &self.folder,
             rows: self.rows.as_deref(),
         }
+    }
+
+    /// Publishes a new immutable row window over the same scene, clock and assets.
+    pub fn with_rows(&self, rows: Arc<Performance>) -> Result<Self, Error> {
+        check_scene_id(self.id, rows.of)?;
+        for (name, shot) in &rows.shots {
+            if !self.scene.shots.iter().any(|known| known.name == *name) {
+                return Err(perform_error(
+                    "perform.outside",
+                    format!("no shot named {name}"),
+                    "supply rows for a shot in the scene",
+                ));
+            }
+            shot.check_shape()?;
+            shot.check_bodies(&self.scene, &self.time.strikes)?;
+        }
+        if (!self.scene.acts.is_empty() || !self.scene.scripts.is_empty()) && rows.shots.is_empty()
+        {
+            return Err(missing("the replacement performance has no rows"));
+        }
+        Ok(Self {
+            rows: Some(rows),
+            ..self.clone()
+        })
     }
 }
 
