@@ -4378,7 +4378,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 if let Some(sound) = &sound {
                     answer["sound"] = stats.sound_state(sound, &clock, now);
                 }
-                let result = (|| {
+                let result: Result<Value, Error> = (|| {
                     if reply.copy {
                         let (path, key) = copy_camera(&window, &scene, &displayed)?;
                         answer["camera_key"] = key;
