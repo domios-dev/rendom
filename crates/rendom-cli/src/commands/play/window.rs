@@ -802,7 +802,7 @@ impl Input {
                 }
             }
         }
-        if !ctrl && !alt && (once(Key::Comma) || once(Key::Period)) {
+        if clock.monitor.is_some() && !ctrl && !alt && (once(Key::Comma) || once(Key::Period)) {
             let factor = if once(Key::Comma) { 0.5 } else { 2. };
             clock.speed = (clock.speed * factor).clamp(0.25, 4.);
             clock.seek(displayed_frame, now);
