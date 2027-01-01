@@ -3,7 +3,7 @@
 //! Isolated from compute passes in `commands.rs`: uses core Vulkan 1.3 `vkCmdBeginRendering`
 //! with hardware 4x MSAA color/depth attachments and vertex-pulling indexed/instanced draws.
 
-use crate::commands::Held;
+use crate::commands::{BindingValues, Held};
 use crate::device::Core;
 use crate::kernel::descriptor;
 use crate::{Binding, Buffer, Commands, Device, Error, Format, Image, Result};
@@ -199,7 +199,7 @@ fn sample_count_flag(samples: u32, name: &str) -> Result<vk::SampleCountFlags> {
 }
 
 /// Merges parameter layouts from vertex and fragment shaders, validating matching bindings.
-fn merge_layouts(name: &str, vertex: &Layout, fragment: &Layout) -> Result<(Layout, u32)> {
+pub(crate) fn merge_layouts(name: &str, vertex: &Layout, fragment: &Layout) -> Result<(Layout, u32)> {
     let mut params: Vec<Param> = Vec::new();
     let mut push_size = 0u32;
     for p in vertex.params.iter().chain(&fragment.params) {
@@ -509,6 +509,19 @@ impl Commands {
         depth: Option<&DepthAttachment>,
         draws: &[DrawCall],
     ) -> Result<()> {
+        self.render_with(width, height, colors, depth, draws.iter().map(|draw| {
+            (&draw.pipeline, BindingValues::NamedDraw(&draw.bindings), &draw.geometry)
+        }))
+    }
+
+    pub(crate) fn render_with<'a>(
+        &mut self,
+        width: u32,
+        height: u32,
+        colors: &[ColorAttachment],
+        depth: Option<&DepthAttachment>,
+        draws: impl ExactSizeIterator<Item = (&'a GraphicsPipeline, BindingValues<'a>, &'a DrawGeometry)>,
+    ) -> Result<()> {
         if width == 0 || height == 0 {
             return Ok(());
         }
@@ -517,10 +530,10 @@ impl Commands {
         let mut prepared = Vec::with_capacity(draws.len());
 
         // Phase 1: validate, hold, allocate descriptors, update descriptors, and record barriers BEFORE begin_rendering.
-        for draw in draws {
-            let p_inner = &draw.pipeline.0;
+        for (pipeline, bindings, geometry) in draws {
+            let p_inner = &pipeline.0;
             let mut matched = Vec::with_capacity(p_inner.layout.params.len());
-            for param in &p_inner.layout.params {
+            for (index, param) in p_inner.layout.params.iter().enumerate() {
                 let missing = |has: &str| {
                     Error::new(
                         "gpu.binding",
@@ -528,11 +541,8 @@ impl Commands {
                         format!("Give it a value under the name '{}'.", param.name),
                     )
                 };
-                let given = draw
-                    .bindings
-                    .iter()
-                    .find(|(n, _)| n == &param.name)
-                    .map(|(_, b)| b)
+                let given = bindings
+                    .get(index, &param.name)
                     .ok_or_else(|| missing("got nothing"))?;
                 match (param.kind, given) {
                     (ParamKind::Push { size } | ParamKind::Constants { size }, Binding::Constants(bytes)) => {
@@ -641,7 +651,7 @@ impl Commands {
                     _ => unreachable!(),
                 }
             }
-            match &draw.geometry {
+            match geometry {
                 DrawGeometry::Indexed { index_buffer, .. } => {
                     self.hold(index_buffer, false)?;
                     self.touch_buffer(index_buffer, S::INDEX_INPUT, A::INDEX_READ, false);
@@ -723,12 +733,12 @@ impl Commands {
                 }
                 DrawGeometry::Direct { .. } => {}
             }
-            self.keep.push(Held::GraphicsPipeline(draw.pipeline.0.clone()));
+            self.keep.push(Held::GraphicsPipeline(pipeline.0.clone()));
             prepared.push(PreparedDraw {
-                pipeline: draw.pipeline.clone(),
+                pipeline: pipeline.clone(),
                 sets,
                 push,
-                geometry: draw.geometry.clone(),
+                geometry: geometry.clone(),
             });
         }
 

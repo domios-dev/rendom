@@ -13,7 +13,7 @@ use std::time::Duration;
 
 const SIZE: [u32; 2] = [16, 16];
 const PLACE: &str = r#"
-#include "rendom/instance.slang"
+#include "rendom/accel.slang"
 struct Params { ShapeRef shape; };
 RENDOM_PUSH_CONSTANT ConstantBuffer<Params> params;
 RWStructuredBuffer<RayInstance> instances;
@@ -71,6 +71,13 @@ fn frame<B: Backend>(backend: &B, window: Option<&dyn HasWindowHandle>) -> Resul
         depth_compare: CompareOp::Always,
         blend: BlendMode::None,
     }))?;
+
+    let place_params = backend.slot(&place, "params")?;
+    let place_table = backend.slot(&place, "shape_table")?;
+    let place_instances = backend.slot(&place, "instances")?;
+    let trace_scene = backend.slot(&trace, "scene")?;
+    let trace_hits = backend.slot(&trace, "hits")?;
+    let draw_hits = backend.slot(&pipeline, "hits")?;
 
     let positions = [[-1.0f32, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]];
     let triangles = [0u32, 1, 2];
@@ -151,11 +158,11 @@ fn frame<B: Backend>(backend: &B, window: Option<&dyn HasWindowHandle>) -> Resul
         kernel: &place,
         inputs: &[
             (
-                "params",
+                place_params,
                 Input::Constants(bytemuck::bytes_of(&references[0]))
             ),
-            ("shape_table", Input::Resource(&table)),
-            ("instances", Input::Resource(&instances)),
+            (place_table, Input::Resource(&table)),
+            (place_instances, Input::Resource(&instances)),
         ],
         groups: [1; 3],
     })?;
@@ -176,8 +183,8 @@ fn frame<B: Backend>(backend: &B, window: Option<&dyn HasWindowHandle>) -> Resul
     record!(Command::Dispatch {
         kernel: &trace,
         inputs: &[
-            ("scene", Input::Resource(&scene)),
-            ("hits", Input::Resource(&hits))
+            (trace_scene, Input::Resource(&scene)),
+            (trace_hits, Input::Resource(&hits))
         ],
         groups: [1; 3],
     })?;
@@ -188,7 +195,7 @@ fn frame<B: Backend>(backend: &B, window: Option<&dyn HasWindowHandle>) -> Resul
     })?;
     record!(Command::Draw {
         pipeline: &pipeline,
-        inputs: &[("hits", Input::Resource(&hits))],
+        inputs: &[(draw_hits, Input::Resource(&hits))],
         color: &color,
         size: SIZE,
         vertices: 3
@@ -206,6 +213,14 @@ fn frame<B: Backend>(backend: &B, window: Option<&dyn HasWindowHandle>) -> Resul
 
     let work = backend.submit(list)?;
     let ticket = backend.ticket(&work);
+    for raw in [
+        corners, indices, hits, instances, table, scene, place, trace, pipeline,
+    ]
+    .into_iter()
+    .chain(shapes)
+    {
+        backend.free(raw);
+    }
     if let Some(window) = window {
         let size = (SIZE[0], SIZE[1]);
         let mut screen = backend.screen(window, size)?;

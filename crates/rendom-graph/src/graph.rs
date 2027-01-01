@@ -522,7 +522,7 @@ impl Graph {
     /// A buffer that stays from frame to frame.
     pub fn buffer(&mut self, b: &Buffer) -> BufferId {
         BufferId(
-            self.known(|r| matches!(r, Resource::Buffer(o) if o.address() == b.address()))
+            self.known(|r| matches!(r, Resource::Buffer(o) if o.is(b)))
                 .unwrap_or_else(|| self.add(Resource::Buffer(b.clone()))),
         )
     }
@@ -576,7 +576,7 @@ impl Graph {
         }
     }
 
-    /// Builds the scene structure from `count` instances (`rendom_gpu::Instance`) in a buffer.
+    /// Builds the scene structure from `count` target instance records in a buffer.
     #[track_caller]
     pub fn build_scene(&mut self, name: &str, accel: AccelId, instances: BufferId, count: u32) {
         self.push(

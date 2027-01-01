@@ -566,7 +566,7 @@ impl Runner {
         };
         self.buffers
             .iter_mut()
-            .filter(|(o, _)| o.address() == b.address())
+            .filter(|(o, _)| o.is(&b))
             .for_each(|o| o.1 = self.serial);
         b.forget();
         Ok(b)

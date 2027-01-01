@@ -1,8 +1,9 @@
-use super::{Backend, Command, Input, Screen, Thing, Use};
+use super::{Backend, Command, Input, Screen, Slot, Thing, Use};
+use crate::commands::BindingValues;
 use crate::{
     Accel, Answers, Binding, Buffer, Bytes, ClearColor, ColorAttachment, Commands, Device,
-    DrawCall, DrawGeometry, Error, GraphicsPipeline, Image, Kernel, LentImage, Mesh, Result,
-    ShapeRef, ShapeTable, Submission, Swapchain, Ticket,
+    DrawGeometry, Error, GraphicsPipeline, Image, Kernel, LentImage, Mesh, Result, ShapeRef,
+    ShapeTable, Submission, Swapchain, Ticket,
 };
 use ash::vk;
 use raw_window_handle::HasWindowHandle;
@@ -55,23 +56,31 @@ impl Raw {
     }
 }
 
-fn bind<'a>(inputs: &[(&'a str, Input<'_, Raw>)]) -> Result<Vec<(&'a str, Binding)>> {
-    inputs
-        .iter()
-        .map(|(name, input)| {
-            let binding = match input {
-                Input::Resource(raw) => match &raw.0 {
-                    Resource::Buffer(buffer) => Binding::Buffer(buffer.clone()),
-                    Resource::Image(image) => Binding::Image(image.clone()),
-                    Resource::Accel(accel) => Binding::Accel(accel.clone()),
-                    _ => return Err(Raw::wrong("a shader input")),
-                },
-                Input::Constants(bytes) => Binding::Constants(Arc::from(*bytes)),
-                Input::Sampler(filter) => Binding::Sampler(*filter),
-            };
-            Ok((*name, binding))
-        })
-        .collect()
+fn bind(inputs: &[(Slot, Input<'_, Raw>)], count: usize) -> Result<Vec<Option<Binding>>> {
+    let mut bindings = vec![None; count];
+    for (slot, input) in inputs {
+        let destination = bindings
+            .get_mut(slot.index())
+            .filter(|entry| entry.is_none())
+            .ok_or_else(|| {
+                Error::new(
+                    "gpu.binding",
+                    format!("Slot {} is invalid or repeated", slot.index()),
+                    "Resolve slots from the program being recorded and assign each once.",
+                )
+            })?;
+        *destination = Some(match input {
+            Input::Resource(raw) => match &raw.0 {
+                Resource::Buffer(buffer) => Binding::Buffer(buffer.clone()),
+                Resource::Image(image) => Binding::Image(image.clone()),
+                Resource::Accel(accel) => Binding::Accel(accel.clone()),
+                _ => return Err(Raw::wrong("a shader input")),
+            },
+            Input::Constants(bytes) => Binding::Constants(Arc::from(*bytes)),
+            Input::Sampler(filter) => Binding::Sampler(*filter),
+        });
+    }
+    Ok(bindings)
 }
 
 impl Backend for Device {
@@ -126,6 +135,26 @@ impl Backend for Device {
         }))
     }
 
+    fn slot(&self, program: &Raw, name: &str) -> Result<Slot> {
+        let (program, layout) = match &program.0 {
+            Resource::Kernel(kernel) => (kernel.name(), kernel.layout()),
+            Resource::Pipeline(pipeline) => (pipeline.name(), pipeline.layout()),
+            _ => return Err(Raw::wrong("a compute kernel or graphics pipeline")),
+        };
+        layout
+            .params
+            .iter()
+            .position(|p| p.name == name)
+            .map(Slot::from_index)
+            .ok_or_else(|| {
+                Error::new(
+                    "gpu.binding",
+                    format!("{program} has no input '{name}'"),
+                    "Use a name in the program's layout.",
+                )
+            })
+    }
+
     fn shapes(&self, shapes: &[Raw]) -> Result<(Raw, Vec<ShapeRef>)> {
         let table = ShapeTable::from_shapes(
             shapes
@@ -165,7 +194,8 @@ impl Backend for Device {
                 let Resource::Kernel(kernel) = &kernel.0 else {
                     return Err(Raw::wrong("a compute kernel"));
                 };
-                encoder.dispatch(kernel, &bind(inputs)?, [0; 3], groups)
+                let bindings = bind(inputs, kernel.layout().params.len())?;
+                encoder.dispatch_with(kernel, BindingValues::Slots(&bindings), [0; 3], groups)
             }
             Command::Draw {
                 pipeline,
@@ -177,25 +207,25 @@ impl Backend for Device {
                 let Resource::Pipeline(pipeline) = &pipeline.0 else {
                     return Err(Raw::wrong("a graphics pipeline"));
                 };
-                let draw = DrawCall {
-                    pipeline: pipeline.clone(),
-                    bindings: bind(inputs)?
-                        .into_iter()
-                        .map(|(name, value)| (name.into(), value))
-                        .collect(),
-                    geometry: DrawGeometry::Direct {
-                        vertex_count: vertices,
-                        instance_count: 1,
-                        first_vertex: 0,
-                        first_instance: 0,
-                    },
+                let bindings = bind(inputs, pipeline.layout().params.len())?;
+                let geometry = DrawGeometry::Direct {
+                    vertex_count: vertices,
+                    instance_count: 1,
+                    first_vertex: 0,
+                    first_instance: 0,
                 };
                 let color = ColorAttachment {
                     image: color.image()?.clone(),
                     clear: Some(ClearColor::Float([0.0; 4])),
                     store: true,
                 };
-                encoder.render_pass(size[0], size[1], &[color], None, &[draw])
+                encoder.render_with(
+                    size[0],
+                    size[1],
+                    &[color],
+                    None,
+                    std::iter::once((pipeline, BindingValues::Slots(&bindings), &geometry)),
+                )
             }
             Command::CopyToBuffer { from, to } => match &from.0 {
                 Resource::Buffer(from) => encoder.copy_buffer(from, to.buffer()?),

@@ -567,7 +567,12 @@ impl Buffer {
         self.0.size
     }
     /// The address for shaders that follow pointers.
-    pub fn address(&self) -> u64 {
+    /// Whether both handles refer to the same buffer.
+    pub fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(crate) fn address(&self) -> u64 {
         self.0.addr
     }
 

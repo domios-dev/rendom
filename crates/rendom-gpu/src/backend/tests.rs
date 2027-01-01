@@ -1,6 +1,6 @@
 use super::*;
 use crate::{Error, TicketQueue, device::lock};
-use rendom_shader::ParamKind;
+use rendom_shader::{Param, ParamKind};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,8 +11,9 @@ enum Kind {
     Image,
     Mesh([usize; 2]),
     Scene(Vec<usize>),
-    Kernel(Vec<(String, Use)>),
-    Pipeline(Vec<(String, Use)>),
+    Kernel(Vec<Param>),
+    Pipeline(Vec<Param>),
+    Freed,
 }
 
 #[derive(Clone)]
@@ -22,9 +23,16 @@ struct Resource {
     writer: Option<Use>,
     permit: Vec<Use>,
     written_at: Option<Ticket>,
+    last_use: Option<Ticket>,
 }
 
 impl Resource {
+    fn reclaim(&mut self, done: Ticket) {
+        if !self.alive && self.last_use.is_none_or(|ticket| done.includes(ticket)) {
+            self.kind = Kind::Freed;
+        }
+    }
+
     fn supports(&self, usage: Use) -> bool {
         match (&self.kind, usage) {
             (Kind::Buffer(Memory::Readback, _), Use::CopyTo) => true,
@@ -95,35 +103,40 @@ fn resource(resources: &[Resource], raw: usize) -> Result<&Resource> {
         .ok_or_else(|| fault("fake.freed"))
 }
 
-fn shader_uses(shader: &Shader) -> impl Iterator<Item = (String, Use)> + '_ {
-    shader.layout.params.iter().filter_map(|param| {
-        let usage = match param.kind {
-            ParamKind::Buffer { writable: true, .. } | ParamKind::Image => Use::ShaderWrite,
-            ParamKind::Buffer {
-                writable: false, ..
-            }
-            | ParamKind::Texture
-            | ParamKind::Accel => Use::ShaderRead,
-            _ => return None,
-        };
-        Some((param.name.clone(), usage))
-    })
-}
-
 fn shader_actions(
     actions: &mut Vec<Action>,
-    uses: &[(String, Use)],
-    inputs: &[(&str, Input<'_, usize>)],
+    params: &[Param],
+    inputs: &[(Slot, Input<'_, usize>)],
 ) -> Result<()> {
-    for (name, usage) in uses {
-        let Some((_, Input::Resource(id))) = inputs.iter().find(|(given, _)| *given == name) else {
-            return Err(fault("fake.wrong_use"));
-        };
-        actions.push(if *usage == Use::ShaderRead {
-            Action::Read(**id, *usage)
-        } else {
-            Action::Write(**id, *usage)
-        });
+    let mut supplied = vec![false; params.len()];
+    for (slot, input) in inputs {
+        let index = slot.index();
+        let kind = params.get(index).ok_or_else(|| fault("fake.binding"))?.kind;
+        if std::mem::replace(&mut supplied[index], true) {
+            return Err(fault("fake.binding"));
+        }
+        match (kind, input) {
+            (ParamKind::Buffer { writable: true, .. } | ParamKind::Image, Input::Resource(id)) => {
+                actions.push(Action::Write(**id, Use::ShaderWrite));
+            }
+            (
+                ParamKind::Buffer {
+                    writable: false, ..
+                }
+                | ParamKind::Texture
+                | ParamKind::Accel,
+                Input::Resource(id),
+            ) => {
+                actions.push(Action::Read(**id, Use::ShaderRead));
+            }
+            (ParamKind::Constants { size } | ParamKind::Push { size }, Input::Constants(bytes))
+                if bytes.len() == size as usize => {}
+            (ParamKind::Sampler, Input::Sampler(_)) => {}
+            _ => return Err(fault("fake.wrong_use")),
+        }
+    }
+    if supplied.iter().any(|&bound| !bound) {
+        return Err(fault("fake.binding"));
     }
     Ok(())
 }
@@ -138,6 +151,7 @@ impl Fake {
             writer,
             permit: vec![],
             written_at: None,
+            last_use: None,
         });
         raw
     }
@@ -154,6 +168,10 @@ impl Fake {
                 break;
             }
             state.done = next;
+        }
+        let done = self.queue.at(state.done);
+        for resource in &mut state.resources {
+            resource.reclaim(done);
         }
     }
 
@@ -189,14 +207,31 @@ impl Backend for Fake {
                 corners, indices, ..
             } => Kind::Mesh([*corners, *indices]),
             Thing::Scene { shapes, .. } => Kind::Scene(shapes.to_vec()),
-            Thing::Kernel(shader) => Kind::Kernel(shader_uses(shader).collect()),
+            Thing::Kernel(shader) => Kind::Kernel(shader.layout.params.clone()),
             Thing::Pipeline(desc) => Kind::Pipeline(
-                shader_uses(desc.vertex)
-                    .chain(shader_uses(desc.fragment))
-                    .collect(),
+                crate::graphics::merge_layouts(
+                    desc.name,
+                    &desc.vertex.layout,
+                    &desc.fragment.layout,
+                )?
+                .0
+                .params,
             ),
         };
         Ok(self.make_resource(kind, None))
+    }
+
+    fn slot(&self, program: &usize, name: &str) -> Result<Slot> {
+        let state = lock(&self.state);
+        let params = match &resource(&state.resources, *program)?.kind {
+            Kind::Kernel(params) | Kind::Pipeline(params) => params,
+            _ => return Err(fault("fake.wrong_use")),
+        };
+        params
+            .iter()
+            .position(|p| p.name == name)
+            .map(Slot::from_index)
+            .ok_or_else(|| fault("fake.binding"))
     }
 
     fn shapes(&self, shapes: &[usize]) -> Result<(usize, Vec<ShapeRef>)> {
@@ -218,13 +253,9 @@ impl Backend for Fake {
         let mut state = lock(&self.state);
         let done = self.queue.at(state.done);
         let resource = &mut state.resources[raw];
-        assert!(
-            resource.alive
-                && resource
-                    .written_at
-                    .is_none_or(|ticket| done.includes(ticket))
-        );
+        assert!(resource.alive);
         resource.alive = false;
+        resource.reclaim(done);
     }
 
     fn begin(&self) -> Result<Vec<Action>> {
@@ -290,6 +321,7 @@ impl Backend for Fake {
             let (id, usage, write) = match action {
                 Action::Live(id) => {
                     resource(&resources, id)?;
+                    resources[id].last_use = Some(ticket);
                     continue;
                 }
                 Action::Read(id, usage) => (id, usage, false),
@@ -299,6 +331,7 @@ impl Backend for Fake {
                     if !r.supports(to) || r.writer != Some(from) {
                         return Err(fault("fake.wrong_use"));
                     }
+                    resources[id].last_use = Some(ticket);
                     resources[id].permit.push(to);
                     continue;
                 }
@@ -317,8 +350,9 @@ impl Backend for Fake {
             if r.writer.is_some() && !r.permit.contains(&usage) {
                 return Err(fault("fake.missing_wait"));
             }
+            let r = &mut resources[id];
+            r.last_use = Some(ticket);
             if write {
-                let r = &mut resources[id];
                 r.writer = Some(usage);
                 r.permit.clear();
                 r.written_at = Some(ticket);
@@ -419,6 +453,58 @@ fn done_waits_for_the_prefix_even_when_the_later_ticket_is_ready() -> Result<()>
 }
 
 #[test]
+fn resolve_names_once_and_record_inputs_by_slot() -> Result<()> {
+    let fake = Fake::default();
+    let kernel = fake.make_resource(
+        Kind::Kernel(vec![
+            Param {
+                name: "params".into(),
+                set: 0,
+                binding: 0,
+                kind: ParamKind::Push { size: 4 },
+                fields: vec![],
+            },
+            Param {
+                name: "out".into(),
+                set: 0,
+                binding: 1,
+                kind: ParamKind::Buffer {
+                    writable: true,
+                    stride: 4,
+                },
+                fields: vec![],
+            },
+        ]),
+        None,
+    );
+    let out = fake.make(Thing::Buffer {
+        name: "out",
+        size: 4,
+        memory: Memory::Device,
+    })?;
+    assert_eq!(
+        fake.slot(&kernel, "unknown").unwrap_err().code,
+        "fake.binding"
+    );
+    let params = fake.slot(&kernel, "params")?;
+    let output = fake.slot(&kernel, "out")?;
+    let mut list = fake.begin()?;
+    fake.record(
+        &mut list,
+        Command::Dispatch {
+            kernel: &kernel,
+            inputs: &[
+                (output, Input::Resource(&out)),
+                (params, Input::Constants(&[0; 4])),
+            ],
+            groups: [1; 3],
+        },
+    )?;
+    fake.submit(list)?;
+    Ok(())
+}
+
+#[test]
 fn the_fake_rejects_all_five_planted_faults() -> Result<()> {
     let fake = Fake::default();
     let from = fake.make(Thing::Buffer {
@@ -470,10 +556,18 @@ fn the_fake_rejects_all_five_planted_faults() -> Result<()> {
         copy(),
     ])?;
     assert_eq!(fake.read(&to).unwrap_err().code, "fake.in_flight");
-    fake.complete(done.0);
-    assert_eq!(fake.read(&to)?.len(), 4);
     fake.free(from);
+    assert!(!matches!(
+        lock(&fake.state).resources[from].kind,
+        Kind::Freed
+    ));
     assert_eq!(run(vec![copy()]).unwrap_err().code, "fake.freed");
+    fake.complete(done.0);
+    assert!(matches!(
+        lock(&fake.state).resources[from].kind,
+        Kind::Freed
+    ));
+    assert_eq!(fake.read(&to)?.len(), 4);
 
     let pipeline = fake.make_resource(Kind::Pipeline(vec![]), None);
     let drawn = run(vec![Command::Draw {

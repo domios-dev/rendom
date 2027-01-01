@@ -33,7 +33,7 @@ mod memory;
 mod swapchain;
 mod ticket;
 
-pub use accel::{Accel, Instance, Mesh, ShapeRef, ShapeTable, UNIT_BOX_SIDES};
+pub use accel::{Accel, Mesh, ShapeRef, ShapeTable, UNIT_BOX_SIDES};
 pub use commands::{Binding, Commands, Filter, Submission};
 pub use device::{Device, DeviceInfo, DeviceOptions, Fault, Speed};
 pub use graphics::{

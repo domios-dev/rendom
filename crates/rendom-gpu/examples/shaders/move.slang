@@ -1,6 +1,6 @@
 // Places every box as a pure function of film time.
 #include "params.slang"
-#include "rendom/instance.slang"
+#include "rendom/accel.slang"
 RWStructuredBuffer<RayInstance> instances;
 
 [shader("compute")] [numthreads(64, 1, 1)]

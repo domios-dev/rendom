@@ -1,5 +1,5 @@
 // Pieces as entries of a ray structure. LANDED: from their rest, otherwise from this moment.
-#include "rendom/instance.slang"
+#include "rendom/accel.slang"
 import piece;
 import ranges;
 
@@ -70,7 +70,7 @@ void main(uint3 id : SV_DispatchThreadID)
     if (isMesh(row))
     {
         // the box from -1 to 1 again, and nobody asks a shader about its triangles
-        shape = meshOf(row).shape;
+        shape = meshOf(row).shape_ref;
         mask = range.seen << 4;
         // but about those that a picture cuts: they say so themselves
         opacity = meshOf(row).asks != 0 ? InstanceOpacity::FromShape : InstanceOpacity::Opaque;
@@ -111,7 +111,7 @@ void main(uint3 id : SV_DispatchThreadID)
             z = ways[2];
             place = n.place + ways[3];
             MeshRest mesh = meshes[mesh_of[k.first] - 1];
-            shape = mesh.shape;
+            shape = mesh.shape_ref;
             mask = range.seen << 4;
             opacity = mesh.asks != 0 ? InstanceOpacity::FromShape : InstanceOpacity::Opaque;
         }

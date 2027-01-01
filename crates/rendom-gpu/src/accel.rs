@@ -5,20 +5,7 @@ use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use std::sync::{Arc, Mutex};
 
-/// One entry of a top level structure, as the hardware reads it. Shaders write the same with
-/// `#include "rendom/accel.slang"`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct Instance {
-    /// Object to world, three rows; the fourth column is the place.
-    pub rows: [[f32; 4]; 3],
-    /// 24 bits `InstanceID()`, 8 bits mask.
-    pub id_and_mask: u32,
-    /// 8 bits flags in the top byte.
-    pub offset_and_flags: u32,
-    /// [`Accel::address`] of the shape.
-    pub shape: u64,
-}
+pub(crate) const INSTANCE_RECORD_SIZE: u64 = size_of::<vk::AccelerationStructureInstanceKHR>() as u64;
 
 /// An opaque reference in a shape table. The empty reference places no shape.
 #[repr(transparent)]
@@ -200,7 +187,7 @@ pub const UNIT_BOX_SIDES: [u32; 36] = [
 impl Device {
     /// Bytes in one instance record for this device's shader target.
     pub fn instance_record_size(&self) -> u64 {
-        size_of::<Instance>() as u64
+        INSTANCE_RECORD_SIZE
     }
 
     /// Storage for instances written by the target's `place_instance`.
@@ -377,10 +364,6 @@ impl Accel {
 
     pub fn name(&self) -> &str {
         &self.0.name
-    }
-    /// What an [`Instance`] points to.
-    pub fn address(&self) -> u64 {
-        self.0.addr
     }
     /// Memory on the card, with the room needed while building.
     pub fn bytes(&self) -> u64 {

@@ -27,7 +27,7 @@ impl Target {
 
     pub(crate) fn library(self, name: &str) -> Option<&'static [u8]> {
         match (self, name) {
-            (Self::Vulkan, "rendom/instance.slang") => Some(include_bytes!("instance.slang")),
+            (Self::Vulkan, "rendom/accel.slang") => Some(include_bytes!("../slang/rendom/accel.slang")),
             _ => None,
         }
     }

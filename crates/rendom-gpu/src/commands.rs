@@ -40,6 +40,22 @@ pub enum Binding {
     Constants(Arc<[u8]>),
 }
 
+pub(crate) enum BindingValues<'a> {
+    Named(&'a [(&'a str, Binding)]),
+    NamedDraw(&'a [(String, Binding)]),
+    Slots(&'a [Option<Binding>]),
+}
+
+impl BindingValues<'_> {
+    pub(crate) fn get(&self, index: usize, name: &str) -> Option<&Binding> {
+        match self {
+            Self::Named(bindings) => bindings.iter().find(|(n, _)| *n == name).map(|(_, b)| b),
+            Self::NamedDraw(bindings) => bindings.iter().find(|(n, _)| n == name).map(|(_, b)| b),
+            Self::Slots(bindings) => bindings.get(index).and_then(Option::as_ref),
+        }
+    }
+}
+
 type S = vk::PipelineStageFlags2;
 type A = vk::AccessFlags2;
 
@@ -854,7 +870,7 @@ impl Commands {
         Ok(())
     }
 
-    /// Builds a ray structure: a mesh without `instances`, a scene from a buffer of [`crate::Instance`] and their number.
+    /// Builds a ray structure: a mesh without `instances`, a scene from a buffer of instance records and their number.
     pub fn build(&mut self, a: &Accel, instances: Option<(&Buffer, u32)>) -> Result<()> {
         self.build_inner(a, instances, false)
     }
@@ -876,7 +892,7 @@ impl Commands {
                 (0, m.triangles)
             }
             (Kind::Instances { most, shapes }, Some((b, n))) => {
-                let stride = size_of::<crate::Instance>() as u64;
+                let stride = crate::accel::INSTANCE_RECORD_SIZE;
                 if n > *most || b.size() < u64::from(n) * stride {
                     return wrong(
                         format!(
@@ -1067,6 +1083,16 @@ impl Commands {
         from: [u32; 3],
         count: [u32; 3],
     ) -> Result<()> {
+        self.dispatch_with(k, BindingValues::Named(bindings), from, count)
+    }
+
+    pub(crate) fn dispatch_with(
+        &mut self,
+        k: &Kernel,
+        bindings: BindingValues<'_>,
+        from: [u32; 3],
+        count: [u32; 3],
+    ) -> Result<()> {
         let max = self.core.limits.max_compute_work_group_count;
         if (0..3).any(|i| from[i] as u64 + count[i] as u64 > max[i] as u64) {
             return Err(Error::new(
@@ -1117,7 +1143,8 @@ impl Commands {
                 "Use a 4-byte aligned offset and an indirect buffer of at least 12 bytes.",
             ));
         }
-        let (pipe, sets) = self.prepare_compute(k, bindings, Some(indirect_buffer))?;
+        let (pipe, sets) =
+            self.prepare_compute(k, BindingValues::Named(bindings), Some(indirect_buffer))?;
         let core = self.core.clone();
         unsafe {
             let point = vk::PipelineBindPoint::COMPUTE;
@@ -1135,12 +1162,12 @@ impl Commands {
     fn prepare_compute(
         &mut self,
         k: &Kernel,
-        bindings: &[(&str, Binding)],
+        bindings: BindingValues<'_>,
         indirect_buffer: Option<&Buffer>,
     ) -> Result<(vk::Pipeline, Vec<vk::DescriptorSet>)> {
         // First everything that can fail, then everything that changes what later commands count on.
         let mut matched = vec![];
-        for p in &k.layout().params {
+        for (index, p) in k.layout().params.iter().enumerate() {
             let missing = |has: &str| {
                 Error::new(
                     "gpu.binding",
@@ -1149,9 +1176,7 @@ impl Commands {
                 )
             };
             let given = bindings
-                .iter()
-                .find(|(n, _)| *n == p.name)
-                .map(|(_, b)| b)
+                .get(index, &p.name)
                 .ok_or_else(|| missing("got nothing"))?;
             match (p.kind, given) {
                 (
@@ -1179,7 +1204,9 @@ impl Commands {
             }
             matched.push((p, given));
         }
-        if let Some((n, _)) = bindings.iter().find(|(n, _)| k.layout().param(n).is_none()) {
+        if let BindingValues::Named(bindings) = bindings
+            && let Some((n, _)) = bindings.iter().find(|(n, _)| k.layout().param(n).is_none())
+        {
             let names: Vec<_> = k.layout().params.iter().map(|p| p.name.as_str()).collect();
             return Err(Error::new(
                 "gpu.binding",
