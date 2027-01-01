@@ -44,7 +44,7 @@ use rendom_gpu::{Device, Kernel};
 use rendom_graph::{BufferId, Graph as Passes, Id, PassBuilder, Runner};
 use rendom_image::FrameMetadata;
 use rendom_look::{FastStage, Look, asks_for_skins};
-use rendom_scene::{FrameState, state_at, update_state_at};
+use rendom_scene::FrameState;
 use rendom_shader::ShaderSource;
 use rendom_sim::Bake;
 use std::collections::HashMap;
@@ -199,7 +199,7 @@ impl<'a> Fast<'a> {
         let pictures = Arc::new(Pictures::open_with_cache(scene, film.folder, pic_cache)?);
         let mut shaders = Shaders::with_cache(gpu, film.folder, shader_cache);
         let baked = rendom_sim::open(scene, film.time, film.folder)?;
-        let mut world = World::new(&shaders, scene)?;
+        let mut world = World::for_film(&shaders, film)?;
         world.attach(scene, &baked);
         let movers = mover::movers(&mut shaders, &world, film)?;
         let meshlet_lod = std::env::var_os("RENDOM_FAST_LOD").is_none_or(|v| v != "0");
@@ -249,6 +249,7 @@ impl<'a> Fast<'a> {
             }
         }
         let look_film = rendom_look::Film {
+            resolved: Some(film),
             scene,
             strikes: &film.time.strikes,
             folder: film.folder,
@@ -747,9 +748,9 @@ impl<'a> Fast<'a> {
         }
         let mut state_slot = self.cached_state.take();
         if let Some(ref mut cached) = state_slot {
-            update_state_at(scene, &time.strikes, open, cached)?;
+            self.film.update_state_at(open, cached)?;
         } else {
-            state_slot = Some(state_at(scene, &time.strikes, open)?);
+            state_slot = Some(self.film.state_at(open)?);
         }
         let state = state_slot.as_ref().expect("state initialized");
         let size = self.quality.size;

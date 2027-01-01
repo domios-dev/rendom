@@ -108,6 +108,7 @@ fn draw(scene: &Value, time: &FilmTime, folder: &Path, samples: u32, numbers: &[
         scene: &scene,
         time,
         folder,
+        rows: None,
     };
     let quality = quality(samples);
     let gpu = gpu();
@@ -434,6 +435,7 @@ fn a_picture_that_changes_meanwhile_is_refused() {
         scene: &scene,
         time: &time,
         folder: folder.path(),
+        rows: None,
     };
     let gpu = gpu();
     let mut renderer = Renderer::new(&gpu, film, &quality).unwrap();

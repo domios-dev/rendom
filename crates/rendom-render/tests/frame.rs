@@ -41,6 +41,7 @@ fn film<'a>(scene: &'a Scene, time: &'a FilmTime) -> Film<'a> {
         scene,
         time,
         folder: Path::new(FOLDER),
+        rows: None,
     }
 }
 
@@ -390,6 +391,7 @@ impl Copy {
             scene: &scene,
             time: &fixture().1,
             folder: self.0.path(),
+            rows: None,
         };
         draw(film, &quality(1), frame)
     }
@@ -558,6 +560,7 @@ fn the_list_of_shaders_does_not_depend_on_the_folder() {
             scene: &scene,
             time: &time,
             folder,
+            rows: None,
         };
         let quality = quality(1);
         let renderer = Renderer::new(&gpu(), film, &quality).unwrap();

@@ -32,7 +32,7 @@ fn views_switch_on_one_open_fast_renderer() {
     let folder = fixture.folder();
     let scene = Scene::read("scene.json", &fixture.scene.to_string()).unwrap();
     let time = FilmTime::read("time.json", &fixture.time.to_string()).unwrap();
-    let film = Film { scene: &scene, time: &time, folder: folder.path() };
+    let film = Film { scene: &scene, time: &time, folder: folder.path(), rows: None };
     let quality = Quality { size: [180, 320], ..Quality::named(Quality::FAST).unwrap() };
     let mut renderer = Renderer::new(&GPU, film, &quality).unwrap();
     renderer.set_picture_out(PictureOut::Rgba8).unwrap();
@@ -82,7 +82,7 @@ fn an_empty_copy_table_does_not_change_fast_bounce() {
     let quality = Quality { size: [320, 180], ..Quality::named(Quality::FAST).unwrap() };
     let render = |text: &serde_json::Value| {
         let scene = Scene::read("scene.json", &text.to_string()).unwrap();
-        let film = Film { scene: &scene, time: &time, folder: folder.path() };
+        let film = Film { scene: &scene, time: &time, folder: folder.path(), rows: None };
         let mut renderer = Renderer::new(&GPU, film, &quality).unwrap();
         let started = renderer.start(0).unwrap();
         let drawn = renderer.finish(started).unwrap();
@@ -131,7 +131,7 @@ fn fast_bounce_has_no_blotches_ghost_arcs_or_hard_default_sun_shadow() {
     });
     let scene = Scene::read("scene.json", &scene.to_string()).unwrap();
     let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
-    let film = Film { scene: &scene, time: &time, folder: folder.path() };
+    let film = Film { scene: &scene, time: &time, folder: folder.path(), rows: None };
     let quality = Quality {
         size: [480, 270],
         file: FileFormat::Png16Small,
@@ -234,6 +234,7 @@ fn fast_raster_zero_validation_errors_and_matches_full_ids() {
         scene: &scene,
         time: &time,
         folder: folder.path(),
+        rows: None,
     };
 
     // Full-layer mode (Png16Small) writes linear + picture + ids + depth.
@@ -347,7 +348,7 @@ fn the_pixel_centre_uses_its_covering_triangle_for_shadows() {
     });
     let scene = Scene::read("scene.json", &scene.to_string()).unwrap();
     let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
-    let film = Film { scene: &scene, time: &time, folder: folder.path() };
+    let film = Film { scene: &scene, time: &time, folder: folder.path(), rows: None };
     let quality = Quality { size: [320, 180], ..Quality::named(Quality::FAST).unwrap() };
     let mut renderer = Renderer::new(&GPU, film, &quality).unwrap();
     let started = renderer.start(0).unwrap();
@@ -386,7 +387,7 @@ fn foggy_edges_use_their_own_pixel_in_every_draw() {
     let scene = Scene::read("scene.json", &scene.to_string()).unwrap();
     let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
     let folder = tempfile::tempdir().unwrap();
-    let film = Film { scene: &scene, time: &time, folder: folder.path() };
+    let film = Film { scene: &scene, time: &time, folder: folder.path(), rows: None };
     let quality = Quality::named(Quality::FAST).unwrap().for_frame(scene.frame);
     let mut renderer = Renderer::new(&GPU, film, &quality).unwrap();
     let mut draw = || {
@@ -436,7 +437,7 @@ fn grains_are_lit_beside_a_moving_thing_that_casts_no_shadow() {
     let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
     for casts in [true, false] {
         let scene = Scene::read("scene.json", &scene(casts)).unwrap();
-        let film = Film { scene: &scene, time: &time, folder: folder.path() };
+        let film = Film { scene: &scene, time: &time, folder: folder.path(), rows: None };
         let quality = Quality::named(Quality::FAST).unwrap().for_frame(scene.frame);
         let mut renderer = Renderer::new(&GPU, film, &quality).unwrap();
         let started = renderer.start(6).unwrap();
@@ -716,6 +717,7 @@ Surface film_surface(Hit hit, float pixel, FilmMoment moment)
         scene: &scene,
         time: &time,
         folder: folder.path(),
+        rows: None,
     };
     let q = Quality {
         size: [640, 360],
@@ -851,6 +853,7 @@ fn fast_lod_validation_and_ab_parity() {
         scene: &scene,
         time: &time,
         folder,
+        rows: None,
     };
 
     // Visual A/B parity on Look v3 wide 1920x1080 (000f, 020f, 120f): LOD off vs Cluster-LOD 0.5 px.
@@ -932,6 +935,7 @@ fn bench_fast_lod_4k_and_10m_stress() {
         scene: &scene,
         time: &time,
         folder,
+        rows: None,
     };
     let mut cache = Cache::new();
 
@@ -1057,6 +1061,7 @@ fn bench_fast_lod_4k_and_10m_stress() {
         scene: &stress_scene,
         time: &time,
         folder,
+        rows: None,
     };
 
     let (_, s1080_on, _, _, s_src, _) = run_bench_ab("12.3M-tri stress (7x far.glb)", stress_film, [1920, 1080], &mut cache, 24);
@@ -1089,6 +1094,7 @@ fn bench_fast_48f() {
         scene: &scene,
         time: &time,
         folder,
+        rows: None,
     };
 
     for (label, qname, limit_gpu_ms) in [
@@ -1241,7 +1247,7 @@ fn instanced_mesh_copies_match_final_outline_and_materials() {
     std::fs::write(&scene_path, scene.to_string()).unwrap();
     let scene = Scene::load_file(&scene_path).unwrap();
     let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
-    let film = Film { scene: &scene, time: &time, folder: dir.path() };
+    let film = Film { scene: &scene, time: &time, folder: dir.path(), rows: None };
 
     let q_fast = Quality {
         size: scene.frame,
@@ -1435,7 +1441,7 @@ fn large_wavy_mesh_has_no_shadow_hatching_and_keeps_small_contact_shadow() {
     });
     let scene = Scene::read("scene.json", &terrain_scene.to_string()).unwrap();
     let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
-    let film = Film { scene: &scene, time: &time, folder: folder.path() };
+    let film = Film { scene: &scene, time: &time, folder: folder.path(), rows: None };
     let quality = Quality { size: [640, 360], ..Quality::named(Quality::FAST).unwrap() };
     let mut renderer = Renderer::new(&GPU, film, &quality).unwrap();
     renderer.set_meshlet_lod(true);
@@ -1513,7 +1519,7 @@ fn large_wavy_mesh_has_no_shadow_hatching_and_keeps_small_contact_shadow() {
         ]}]
     });
     let cscene = Scene::read("contact.json", &contact_scene.to_string()).unwrap();
-    let cfilm = Film { scene: &cscene, time: &time, folder: folder.path() };
+    let cfilm = Film { scene: &cscene, time: &time, folder: folder.path(), rows: None };
     let cq = Quality {
         size: [320, 180],
         file: FileFormat::Png16Small,
@@ -1662,7 +1668,7 @@ fn smooth_low_poly_closed_mesh_has_no_black_terminator_triangles() {
     });
     let scene = Scene::read("rock.json", &scene_json.to_string()).unwrap();
     let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
-    let film = Film { scene: &scene, time: &time, folder: folder.path() };
+    let film = Film { scene: &scene, time: &time, folder: folder.path(), rows: None };
     let rock_id = scene.objects.iter().find(|o| o.name.as_str() == "rock").unwrap().id().0;
 
     for (label, quality) in [
@@ -1897,7 +1903,7 @@ fn mask_cutout_mesh_and_copies_cut_raster_and_shadows_and_stay_shaped_far() {
     std::fs::write(&scene_path, build_scene(-6.2, 2.4).to_string()).unwrap();
     let scene = Scene::load_file(&scene_path).unwrap();
     let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
-    let film = Film { scene: &scene, time: &time, folder: dir.path() };
+    let film = Film { scene: &scene, time: &time, folder: dir.path(), rows: None };
 
     let q_fast = Quality { size: scene.frame, ..Quality::named(Quality::FAST).unwrap() };
     let mut r_fast = Renderer::new(&GPU, film, &q_fast).unwrap();
@@ -1961,7 +1967,7 @@ fn mask_cutout_mesh_and_copies_cut_raster_and_shadows_and_stay_shaped_far() {
     let far_path = dir.path().join("scene_far.json");
     std::fs::write(&far_path, build_scene(-36.0, 5.5).to_string()).unwrap();
     let far_scene = Scene::load_file(&far_path).unwrap();
-    let far_film = Film { scene: &far_scene, time: &time, folder: dir.path() };
+    let far_film = Film { scene: &far_scene, time: &time, folder: dir.path(), rows: None };
     let mut r_far = Renderer::new(&GPU, far_film, &q_fast).unwrap();
     r_far.set_picture_out(rendom_render::PictureOut::Rgba8).unwrap();
     let s_far = r_far.start(0).unwrap();
@@ -2123,7 +2129,7 @@ fn instanced_copy_cell_culler_matches_final_across_48m_cells_and_culls_offscreen
     std::fs::write(&scene_path, scene_json.to_string()).unwrap();
     let scene = Scene::load_file(&scene_path).unwrap();
     let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
-    let film = Film { scene: &scene, time: &time, folder: dir.path() };
+    let film = Film { scene: &scene, time: &time, folder: dir.path(), rows: None };
 
     let q_fast = Quality { size: scene.frame, ..Quality::named(Quality::FAST).unwrap() };
     let q_full = Quality { size: scene.frame, samples: 4, ..Quality::named("final").unwrap() };
@@ -2196,7 +2202,7 @@ fn fast_bounce_closed_room_blocks_outdoor_sky() {
         ]}]
     });
     let scene_closed = Scene::read("scene.json", &closed_room.to_string()).unwrap();
-    let film_closed = Film { scene: &scene_closed, time: &time, folder: folder.path() };
+    let film_closed = Film { scene: &scene_closed, time: &time, folder: folder.path(), rows: None };
     let mut r_closed = Renderer::new(&GPU, film_closed, &quality).unwrap();
     let s_closed = r_closed.start(0).unwrap();
     let d_closed = r_closed.finish(s_closed).unwrap();
@@ -2382,7 +2388,7 @@ fn foliage_copies_high_above_ground_stay_visible_in_plain_fast_and_gouache() {
         let path = dir.path().join(if with_gouache { "gouache.json" } else { "plain.json" });
         std::fs::write(&path, build_scene(with_gouache).to_string()).unwrap();
         let scene = Scene::load_file(&path).unwrap();
-        let film = Film { scene: &scene, time: &time, folder: dir.path() };
+        let film = Film { scene: &scene, time: &time, folder: dir.path(), rows: None };
         let q = Quality { size: scene.frame, ..Quality::named(Quality::FAST).unwrap() };
         let mut r = Renderer::new(&GPU, film, &q).unwrap();
         r.set_picture_out(rendom_render::PictureOut::Rgba8).unwrap();
@@ -2479,7 +2485,7 @@ fn clear_screen_shows_room_behind_in_fast_and_look() {
     ] {
         let draw = |clear: f32| {
             let scene = Scene::read("scene.json", &make_scene(clear).to_string()).unwrap();
-            let film = Film { scene: &scene, time: &time, folder: folder.path() };
+            let film = Film { scene: &scene, time: &time, folder: folder.path(), rows: None };
             let mut r = Renderer::new(&GPU, film, &quality).unwrap();
             r.set_picture_out(rendom_render::PictureOut::Rgba8).unwrap();
             let s = r.start(0).unwrap();
@@ -2626,7 +2632,7 @@ fn forest_exact_matches_default_and_light_thins_small_plants_and_far_leaf_shadow
         let path = dir.path().join(format!("{tag}.json"));
         std::fs::write(&path, build_scene(mode).to_string()).unwrap();
         let scene = Scene::load_file(&path).unwrap();
-        let film = Film { scene: &scene, time: &time, folder: dir.path() };
+        let film = Film { scene: &scene, time: &time, folder: dir.path(), rows: None };
         let q = Quality { size: scene.frame, ..Quality::named(Quality::FAST).unwrap() };
         let mut r = Renderer::new(&GPU, film, &q).unwrap();
         r.set_picture_out(rendom_render::PictureOut::Rgba8).unwrap();

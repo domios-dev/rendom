@@ -370,6 +370,7 @@ fn closed_shutter_matches_per_sample_bit_for_bit_across_all_scene_kinds() {
             scene: &scene,
             time: &time,
             folder: Path::new(dir.path()),
+            rows: None,
         };
         let quality = Quality {
             size: [180, 320],
@@ -418,6 +419,7 @@ fn open_shutter_is_unchanged() {
         scene: &scene,
         time: &time,
         folder: Path::new(dir.path()),
+        rows: None,
     };
     let quality = Quality {
         size: [180, 320],
@@ -511,6 +513,7 @@ fn measure_closed_shutter_time_saved() {
         scene: &scene,
         time: &time,
         folder: Path::new(&folder),
+        rows: None,
     };
     let repeats: usize = std::env::var("RENDOM_SHUTTER_REPEATS")
         .ok()

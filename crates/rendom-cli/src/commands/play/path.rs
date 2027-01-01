@@ -1,6 +1,6 @@
 use super::style::look::*;
 use rendom_core::{Camera, FilmTime, Tick};
-use rendom_scene::{Ease, Object, Scene, Shot, ShotPath, camera_at, object_pose_at};
+use rendom_scene::{Ease, Object, Scene, Shot, ShotPath, camera_at, authored_key_at};
 use rendom_sheet::{canvas::Canvas, font::Typeface};
 
 type Point = [f32; 2];
@@ -515,7 +515,7 @@ impl ObjectPath {
             let mut prev: Option<Point> = None;
             for step in 0..=steps {
                 let tick = Tick(first + ((last - first) * step as i64) / steps as i64);
-                let pt = object_pose_at(object, &time.strikes, tick)
+                let pt = authored_key_at(object, &time.strikes, tick)
                     .ok()
                     .flatten()
                     .and_then(|pose| project_pt(pose.pos));

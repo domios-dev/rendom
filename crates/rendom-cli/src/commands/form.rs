@@ -373,7 +373,8 @@ fn answer(words: &Words) -> Answer {
     let named = words.get("--time").map(Path::new);
     let time = film_time(&path, named, words.usage, scene)?;
     let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let film = Film { scene, time: &time, folder };
+    let snapshot = crate::load::snapshot(scene, &time, folder, None)?;
+    let film = snapshot.film();
     let what = match function {
         Some(file) if !file.is_file() => {
             return Err(Error::new(Failure::NotFound, "form.no_file", format!("{} is not there", shown(&file)), "name a Slang file with the function"));
@@ -803,7 +804,7 @@ fn has_motion(object: &Object) -> bool {
         | Build::Letters { operators, .. }
         | Build::Mesh { operators, .. }
         | Build::Field { operators, .. } => !operators.nodes.is_empty(),
-        Build::Plane | Build::Volume { .. } => false,
+        Build::Plane | Build::Volume { .. } | Build::Water { .. } => false,
     }
 }
 
@@ -838,6 +839,11 @@ fn sample_scene_views(
         tracks: BTreeMap::new(),
         links: Vec::new(),
         light_zones: Vec::new(),
+        acts: Vec::new(),
+        scripts: Vec::new(),
+        sounds: Vec::new(),
+        buses: Vec::new(),
+        rooms: Vec::new(),
         shots: scene.shots.clone(),
     };
     let cam_only = Some(light_scene);

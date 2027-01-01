@@ -28,6 +28,7 @@ fn main() {
         scene: &scene,
         time: &time,
         folder: Path::new(scene_path).parent().unwrap(),
+        rows: None,
     };
     let quality = Quality::named("final").unwrap();
     let gpu = Device::new(DeviceOptions::default()).unwrap();

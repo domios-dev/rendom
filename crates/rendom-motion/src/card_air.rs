@@ -3,7 +3,7 @@
 use crate::card::translate;
 use crate::wind::{Field, Span, VortexSample, Wind};
 use rendom_core::time::TICKS_PER_SECOND;
-use rendom_core::{Error, Failure, Tick};
+use rendom_core::{Error, Failure, Name, Strikes, Table, Tick};
 use rendom_gpu::{Buffer, Device, Filter, Format, ImageDesc, Kernel, Memory};
 use rendom_graph::{BufferId, Graph as Passes, ImageId, Runner};
 use rendom_shader::ShaderSource;
@@ -141,6 +141,14 @@ const FOG_LAYERS: u32 = 8;
 const FOG_STEPS: u32 = 7;
 const FOG_INTERVAL: f32 = 0.15;
 
+/// The source packet uploaded for the seven backtraced fog layers at this tick.
+pub fn fog_sources(field: &Field, tick: Tick) -> impl Iterator<Item = VortexSample> + '_ {
+    let time = seconds(tick.0);
+    (0..FOG_STEPS).flat_map(move |i| {
+        field.source_samples(time - (i as f32 + 0.5) * FOG_INTERVAL)
+    })
+}
+
 pub const GROUND_SIDE: usize = 96;
 
 /// A ground-height map built from static triangles in scene space.
@@ -213,9 +221,7 @@ impl FogAir {
             self.ground.as_ref().map_or([0.0; 4], |g| [g.lower[0] + carrier[0], g.lower[1] + carrier[1], g.step[0], g.step[1]]),
             carrier,
         ];
-        let sources: Vec<_> = (0..FOG_STEPS).flat_map(|i| {
-            self.field.source_samples(time - (i as f32 + 0.5) * FOG_INTERVAL)
-        }).collect();
+        let sources: Vec<_> = fog_sources(&self.field, tick).collect();
         let sources = if sources.is_empty() { vec![bytemuck::Zeroable::zeroed()] } else { sources };
         let air_sources = passes.temp_buffer("fog wind sources", std::mem::size_of_val(sources.as_slice()) as u64);
         let air_spans = passes.temp_buffer("fog wind spans", std::mem::size_of_val(self.spans.as_slice()) as u64);
@@ -262,6 +268,114 @@ impl BakePuff {
         Self { at, life, rows: 0, start: 0, keep: 0, steps: 0, input_first: 0, padding: 0,
             force, brake, sink, carry }
     }
+
+    pub(crate) fn for_operator(operator: &crate::Operator, node: &crate::Node, strikes: &Strikes) -> Result<Self, Error> {
+        let set = operator.finish(node, strikes)?;
+        let get = |name| set[&Name::new(name).expect("parameter name")];
+        Ok(Self::new(
+            get("at").tick(), get("life").tick(), get("force").number(),
+            get("brake").number(), get("sink").number(), get("carry").number(),
+        ))
+    }
+
+}
+
+/// Lifetimes of the grains moved by one wind-driven puff operator.
+pub struct PuffWindows {
+    life: Vec<(i64, i64)>,
+}
+
+impl PuffWindows {
+    fn new(windows: impl IntoIterator<Item = (i32, f32)>, asks: BakePuff) -> Self {
+        let mut life: Vec<_> = windows.into_iter().filter_map(|(born, lasts)| {
+            let (birth, death) = grain_lifetime(born, lasts, asks);
+            (death > birth).then_some((birth, death))
+        }).collect();
+        life.sort_unstable_by_key(|&(born, gone)| (born, std::cmp::Reverse(gone)));
+        // A shorter life entirely inside an earlier one cannot set either edge of a read.
+        let mut furthest = i64::MIN;
+        life.retain(|&(_, gone)| {
+            let extends = gone > furthest;
+            furthest = furthest.max(gone);
+            extends
+        });
+        Self { life }
+    }
+
+    fn history(&self, shot: &Range<Tick>) -> PuffHistory {
+        PuffHistory::new(shot, |keep| {
+            let before = self.life.partition_point(|&(_, gone)| gone < keep);
+            self.life.get(before).map(|&(birth, _)| birth)
+        })
+    }
+
+    /// The fixed steps whose wind a visible grain can read from the baked history.
+    pub fn steps_at(&self, shot: &Range<Tick>, tick: Tick) -> Option<Range<Tick>> {
+        let i = self.life.partition_point(|&(_, gone)| gone <= tick.0);
+        let &(born, _) = self.life.get(i)?;
+        if born >= tick.0 {
+            return None;
+        }
+        let j = self.life.partition_point(|&(born, _)| born < tick.0);
+        let gone = self.life[j - 1].1;
+        let history = self.history(shot);
+        let first = (born.div_euclid(STEP) * STEP).max(history.first);
+        // The cubic interpolator reads the following saved point and its following tangent.
+        let last = (tick.0.div_euclid(SAVED_STEP) * SAVED_STEP + 2 * SAVED_STEP)
+            .min(history.last).min(round_up(gone, STEP));
+        (first < last).then_some(Tick(first)..Tick(last))
+    }
+}
+
+struct PuffHistory {
+    keep: i64,
+    last: i64,
+    first: i64,
+}
+
+impl PuffHistory {
+    fn new(shot: &Range<Tick>, earliest: impl FnOnce(i64) -> Option<i64>) -> Self {
+        let keep = shot.start.0.div_euclid(SAVED_STEP) * SAVED_STEP;
+        let last = round_up(shot.end.0, SAVED_STEP);
+        let first = earliest(keep).unwrap_or(keep).min(keep).div_euclid(STEP) * STEP;
+        Self { keep, last, first }
+    }
+}
+
+fn grain_lifetime(born: i32, lasts: f32, asks: BakePuff) -> (i64, i64) {
+    let birth = i64::from(asks.at) + i64::from(born);
+    let life = (asks.life as f32 * lasts) as i64;
+    (birth, birth.saturating_add(life))
+}
+
+fn round_up(tick: i64, step: i64) -> i64 {
+    tick.div_euclid(step) * step + if tick.rem_euclid(step) != 0 { step } else { 0 }
+}
+
+/// The fixed wind inputs for a puff bake or a frame reading its saved positions.
+pub fn puff_step_sources(
+    field: &Field, ticks: Range<Tick>,
+) -> impl Iterator<Item = (Tick, impl Iterator<Item = VortexSample> + '_)> + '_ {
+    (ticks.start.0..ticks.end.0).step_by(STEP as usize).map(|tick| {
+        (Tick(tick), field.source_samples(seconds(tick)))
+    })
+}
+
+/// The wind-driven puff lifetimes in the same graph chain used by the card mover.
+pub fn puff_windows(table: &Table, graph: &crate::Graph, strikes: &Strikes) -> Result<Vec<PuffWindows>, Error> {
+    let nodes = graph.chain()?;
+    let mut windows = Vec::new();
+    for node in nodes.into_iter().filter(|node| node.operator.as_str() == "puff" && inherits(node)) {
+        let asks = BakePuff::for_operator(&crate::puff::operator(), node, strikes)?;
+        if asks.carry == 0.0 {
+            continue;
+        }
+        let (Some(born), Some(lasts)) = (table.i32s("born"), table.f32s("lasts")) else {
+            return Err(refused("a puff needs birth and lifetime columns"));
+        };
+        windows.push(PuffWindows::new(born.iter().copied().zip(lasts.iter().copied()), asks));
+    }
+    Ok(windows)
 }
 
 #[derive(Clone)]
@@ -291,14 +405,12 @@ impl Histories {
         let mut shots = self.shots.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(kept) = shots.get(&key) { return Ok(Some(kept.clone())); }
 
-        let keep = key.0.0.div_euclid(SAVED_STEP) * SAVED_STEP;
-        // Include the end sample so shutter ticks can interpolate the last interval.
-        let last = (key.1.0 + SAVED_STEP - 1).div_euclid(SAVED_STEP) * SAVED_STEP;
-        let first = self.windows.iter().filter_map(|&(born, last)| {
-            let birth = i64::from(asks.at) + i64::from(born);
-            let life = (asks.life as f32 * last) as i64;
-            (birth < keep && birth.saturating_add(life) >= keep).then_some(birth)
-        }).min().unwrap_or(keep).div_euclid(STEP) * STEP;
+        let PuffHistory { keep, last, first } = PuffHistory::new(&at.shot, |keep| {
+            self.windows.iter().filter_map(|&(born, lasts)| {
+                let (birth, death) = grain_lifetime(born, lasts, asks);
+                (birth < keep && death >= keep).then_some(birth)
+            }).min()
+        });
         let (samples, steps) = ((last - keep) / SAVED_STEP + 1, (last - first) / STEP + 1);
         let (Ok(keep), Ok(first)) = (i32::try_from(keep), i32::try_from(first)) else {
             return Err(refused("the puff history begins outside the card's film clock"));
@@ -336,9 +448,10 @@ impl Histories {
             }
             asks.start = i32::try_from(i64::from(first) + advance * STEP).map_err(|_| refused("puff history tick exceeds the card clock"))?;
             asks.steps = (steps - advance).min(chunk) as u32;
-            let sources: Vec<VortexSample> = (0..asks.steps).flat_map(|i| {
-                at.air.field.source_samples(seconds(i64::from(asks.start) + i64::from(i) * STEP))
-            }).collect();
+            let start = Tick(i64::from(asks.start));
+            let end = start + Tick(i64::from(asks.steps) * STEP);
+            let sources: Vec<_> = puff_step_sources(&at.air.field, start..end)
+                .flat_map(|(_, sources)| sources).collect();
             let source = passes.temp_buffer("wind sources in steps", std::mem::size_of_val(sources.as_slice()) as u64);
             passes.upload(source, &sources);
             let spans = passes.buffer(&at.air.spans);

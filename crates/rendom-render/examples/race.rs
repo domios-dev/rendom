@@ -49,6 +49,7 @@ fn film_of<'a>(scene: &'a Scene, time: &'a FilmTime, path: &'a Path) -> Film<'a>
         scene,
         time,
         folder: path.parent().unwrap(),
+        rows: None,
     }
 }
 
@@ -117,6 +118,7 @@ fn times(gpu: &Device, quality: &Quality, path: &Path, frame: u32) {
             scene: &scene,
             time: &time,
             folder: path.parent().unwrap(),
+            rows: None,
         };
         let mut r = Renderer::new(gpu, film, quality).unwrap();
         r.remember(0);
@@ -199,6 +201,7 @@ fn same(gpu: &Device, quality: &Quality, path: &Path, ranges: &[&str]) {
         scene: &scene,
         time: &time,
         folder: path.parent().unwrap(),
+        rows: None,
     };
     let mut with = Renderer::new(gpu, film, quality).unwrap();
     let mut without = Renderer::new(gpu, film, quality).unwrap();

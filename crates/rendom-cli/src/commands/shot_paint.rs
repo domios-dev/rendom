@@ -27,8 +27,8 @@ use rendom_paint::{
 };
 use rendom_paint::project::ProjectionView;
 use rendom_paint::session::names_table_json;
-use rendom_render::{FileFormat, Film, Quality, Renderer, View};
-use rendom_scene::{Build, Scene, state_at};
+use rendom_render::{FileFormat, Quality, Renderer, View};
+use rendom_scene::{Build, Scene};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -683,6 +683,7 @@ fn build_kind_label(build: &Build) -> &'static str {
         Build::Plane => "plane",
         Build::Field { .. } => "field",
         Build::Volume { .. } => "volume",
+        Build::Water { .. } => "water",
     }
 }
 
@@ -701,11 +702,8 @@ fn render_one_frame(
     if q.file == FileFormat::Png8Fast {
         q.file = FileFormat::Png16Small;
     }
-    let film = Film {
-        scene,
-        folder,
-        time,
-    };
+    let snapshot = crate::load::snapshot(scene, time, folder, None)?;
+    let film = snapshot.film();
     let intervals = load::frame_tick_intervals(scene, time, frame..frame + 1);
     let mut renderer = rendom_render::with_moment_ticks(&intervals, || Renderer::new(gpu, film, &q))?;
     if albedo_view {
@@ -838,7 +836,9 @@ fn exec_start(rest: &[String], usage: &str) -> Result<(Value, Vec<String>), Erro
     }
     let frame = frame_raw as u32;
     let open = time.rate.frame_to_tick(i64::from(frame));
-    let state = state_at(scene, &time.strikes, open)?;
+    let folder = scene_path.parent().unwrap_or_else(|| Path::new("."));
+    let snapshot = load::snapshot(scene, time, folder, Some(&scene_path))?;
+    let state = snapshot.film().state_at(open)?;
 
     let quality = resolve_quality(Some(&quality_name), samples)?.for_frame(scene.frame);
     if let Some(err) = Error::all(quality.check(scene)) {
@@ -1381,7 +1381,9 @@ fn exec_zero(rest: &[String], usage: &str) -> Result<(Value, Vec<String>), Error
     let mask: Vec<u8> = mask_rgba.chunks_exact(4).map(|p| p[0]).collect();
 
     let open = Tick(session.tick);
-    let state = state_at(scene, &time.strikes, open)?;
+    let folder = scene_path.parent().unwrap_or_else(|| Path::new("."));
+    let snapshot = load::snapshot(scene, time, folder, Some(&scene_path))?;
+    let state = snapshot.film().state_at(open)?;
     let gpu = Device::new(rendom_gpu::DeviceOptions::default()).map_err(|e| {
         Error::new(
             Failure::Engine,
@@ -1990,7 +1992,9 @@ fn exec_put(rest: &[String], usage: &str) -> Result<(Value, Vec<String>), Error>
     };
 
     let open = Tick(session.tick);
-    let state = state_at(scene, &time.strikes, open)?;
+    let folder = scene_path.parent().unwrap_or_else(|| Path::new("."));
+    let snapshot = load::snapshot(scene, time, folder, Some(&scene_path))?;
+    let state = snapshot.film().state_at(open)?;
     let post = if diff_stats.reference == "frame.png" {
         session.film_post.to_post()
     } else {

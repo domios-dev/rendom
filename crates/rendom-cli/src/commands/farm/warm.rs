@@ -128,6 +128,7 @@ where
         scene: &loaded.scene,
         time: &loaded_time.time,
         folder,
+        rows: None,
     };
 
     // Load all animated mesh ticks covering the full film once so consecutive blocks reuse them.

@@ -473,6 +473,11 @@ fn find_on_200_object_scene() {
         tracks: BTreeMap::new(),
         links: Vec::new(),
         light_zones: Vec::new(),
+        acts: Vec::new(),
+        scripts: Vec::new(),
+        sounds: Vec::new(),
+        buses: Vec::new(),
+        rooms: Vec::new(),
         shots: vec![LayoutShot {
             name: Name::new("s1").unwrap(),
             from: When::tick(Tick(0)),

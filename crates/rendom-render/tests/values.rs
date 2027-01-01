@@ -92,6 +92,7 @@ impl Stage {
             scene: &self.scene,
             time: &self.time,
             folder: self.folder.path(),
+            rows: None,
         };
         let gpu = GPU.lock().unwrap_or_else(|broken| broken.into_inner());
         Renderer::new(&gpu, film, &self.quality)

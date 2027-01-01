@@ -468,6 +468,11 @@ pub fn solve_with_surfaces(
         tracks: layout.tracks.clone(),
         links: layout.links.clone(),
         light_zones: layout.light_zones.clone(),
+        acts: layout.acts.clone(),
+        scripts: layout.scripts.clone(),
+        sounds: layout.sounds.clone(),
+        buses: layout.buses.clone(),
+        rooms: layout.rooms.clone(),
         shots: solved_shots,
     };
     scene.settle();

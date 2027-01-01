@@ -12,7 +12,7 @@ use crate::commands::moment;
 use crate::load::{self, Laid};
 use rendom_core::{Error, Failure, FilmTime, Strikes, TICKS_PER_SECOND, Tick, When};
 use rendom_layout::nearest_names;
-use rendom_scene::{Ease, Object, ObjectKey, ObjectPose, Scene, object_pose_at, state_at, turn_from_angles};
+use rendom_scene::{Ease, Object, ObjectKey, ObjectPose, Scene, authored_key_at, state_at, turn_from_angles};
 use rendom_sheet::canvas::{Canvas, image_to_srgb_rgb8_bytes};
 use rendom_sheet::font::Typeface;
 use rendom_sheet::{ContactFrame, ContactSheetOptions, build_contact_sheet, write_sheet_png};
@@ -596,7 +596,7 @@ pub fn analyze_object_keys(scene: &Scene, time: &FilmTime, object: &Object) -> R
 
         for s in 0..=samples {
             let tick = Tick(t0 + ((t1 - t0) * s as i64) / samples as i64);
-            let Some(pose) = object_pose_at(object, &time.strikes, tick)? else {
+            let Some(pose) = authored_key_at(object, &time.strikes, tick)? else {
                 continue;
             };
             if let Some(p0) = prev_pos {

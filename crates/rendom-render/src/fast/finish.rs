@@ -9,7 +9,7 @@ use crate::error::{of_card, of_image};
 use crate::frame::{Drawn, Layers, pack};
 use crate::memory::Remembered;
 use crate::pack_out::{PackOutput, PackedTarget, PictureOut, take_gpu_image};
-use crate::parts::{Film, Geometry as _};
+use crate::parts::Geometry as _;
 use crate::quality::FileFormat;
 use crate::shaders::Shaders;
 use crate::simple::geometry::Geometry;
@@ -20,7 +20,6 @@ use rendom_graph::ImageId;
 use rendom_graph::{BufferId, Graph as Passes, Readback};
 use rendom_image::{ColorSpace, Extent2D, Frame, Image, PixelFormat};
 use rendom_look::with_library;
-use rendom_scene::state_at;
 use rendom_shader::ShaderSource;
 
 pub(super) struct Finish<'a> {
@@ -256,7 +255,7 @@ impl Fast<'_> {
         let RenderView {
             out_mode, use_u8, ..
         } = *view;
-        let Film { scene, time, .. } = moment.film;
+        let time = moment.film.time;
         let size = moment.size;
         let frame = moment.frame;
         let pixels = u64::from(moment.pixels());
@@ -270,7 +269,7 @@ impl Fast<'_> {
                 )
             });
             let even = time.rate.frame_to_tick(i64::from(frame & !1));
-            let held = match state_at(scene, &time.strikes, even) {
+            let held = match self.film.state_at(even) {
                 Ok(s) if s.shot == state.shot => s,
                 Ok(_) => state.clone(),
                 Err(error) if error.code == "clock.outside" => state.clone(),

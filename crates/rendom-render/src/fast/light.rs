@@ -17,7 +17,6 @@ use rendom_gpu::{Format, ImageDesc, Kernel};
 use rendom_graph::ImageId;
 use rendom_graph::{BufferId, Graph as Passes, Readback};
 use rendom_look::{Look, with_library};
-use rendom_scene::state_at;
 use rendom_shader::ShaderSource;
 
 const SOFT_SHADOW_SAMPLE_BYTES: u64 = 40;
@@ -252,8 +251,7 @@ impl Fast<'_> {
             Some(lg) => Some(lg.prepare_frame(
                 self.finish.pack_out.gpu(),
                 passes,
-                self.film.scene,
-                self.film.folder,
+                self.film,
                 state.camera.pos,
                 &stage.lamp_looks,
             )?),
@@ -498,7 +496,7 @@ impl Fast<'_> {
         if open >= time.end {
             return Err(outside(frame, open, time));
         }
-        let state = state_at(scene, &time.strikes, open)?;
+        let state = self.film.state_at(open)?;
         let size = self.quality.size;
         let mut passes = Passes::new(format!("bake light {frame}"));
         let moment = Moment {
@@ -591,7 +589,7 @@ impl Fast<'_> {
                 continue;
             }
             let (meta, sh_buf, off_buf, vis_buf) =
-                lg.record_bake_zone(&mut passes, scene, zone, &stage, &raster, rest, &sparams);
+                lg.record_bake_zone(&mut passes, self.film, zone, &stage, &raster, rest, &sparams);
             let rb_sh = passes.read_back(sh_buf);
             let rb_off = passes.read_back(off_buf);
             let rb_vis = passes.read_back(vis_buf);

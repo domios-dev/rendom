@@ -90,6 +90,7 @@ fn draw_with(
         scene: &scene,
         time,
         folder: Path::new("."),
+        rows: None,
     };
     let quality = Quality {
         samples,

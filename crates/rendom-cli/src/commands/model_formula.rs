@@ -4,7 +4,7 @@ use rendom_core::math::Vec3;
 use rendom_core::{Error, Failure, FilmTime, FrameRate, Strikes, Tick};
 use rendom_mesh::Mesh;
 use rendom_model::FormulaMaps;
-use rendom_render::{Film, field::Field};
+use rendom_render::{field::Field};
 use rendom_scene::Scene;
 use serde_json::json;
 use std::io::Write;
@@ -196,11 +196,8 @@ fn open_field_with_device(
         end: Tick(48000),
         strikes: Strikes::default(),
     };
-    let film = Film {
-        scene: &scene,
-        time: &time,
-        folder,
-    };
+    let snapshot = crate::load::snapshot(&scene, &time, folder, None)?;
+    let film = snapshot.film();
     let mut file = tempfile::Builder::new()
         .prefix("rendom_model_")
         .suffix(".slang")

@@ -9,7 +9,7 @@ use crate::names::names;
 use crate::shaders::Shaders;
 use crate::simple::{geometry, mover};
 use crate::values::Value;
-use rendom_core::{Camera, Error, Failure, FilmTime, ObjectId, PieceRest, Table, Tick};
+use rendom_core::{Camera, Error, Failure, ObjectId, PieceRest, Table, Tick};
 use rendom_geometry::{Counts, Now};
 use rendom_gpu::Buffer;
 use rendom_graph::{BufferId, Finished, Graph as Passes};
@@ -17,19 +17,9 @@ use rendom_look::{Look, styles::Last};
 use rendom_motion::{Graph, Stored};
 use rendom_scene::{FrameState, Scene};
 use rendom_sim::Baked;
-use std::path::Path;
 use std::sync::Arc;
 
-/// A film as it lies on disk.
-#[derive(Debug, Clone, Copy)]
-pub struct Film<'a> {
-    /// The scene.
-    pub scene: &'a Scene,
-    /// Frame rate, length and strikes.
-    pub time: &'a FilmTime,
-    /// The folder of the scene file.
-    pub folder: &'a Path,
-}
+pub use rendom_scene::Film;
 
 /// One sample of a frame. Every part asks this and nothing else for the time.
 #[derive(Debug, Clone, Copy)]
@@ -123,6 +113,19 @@ const MOST_ROWS: usize = 1 << 24;
 impl World {
     /// Joins and uploads the tables of a scene.
     pub fn new(shaders: &Shaders, scene: &Scene) -> Result<Self, Error> {
+        Self::make(shaders, scene, |object| scene.can_lead(object))
+    }
+
+    /// Builds rest data knowing which bodies can also be led by performed rows.
+    pub fn for_film(shaders: &Shaders, film: Film<'_>) -> Result<Self, Error> {
+        Self::make(shaders, film.scene, |object| film.can_lead(object))
+    }
+
+    fn make(
+        shaders: &Shaders,
+        scene: &Scene,
+        can_lead: impl Fn(&rendom_scene::Object) -> bool,
+    ) -> Result<Self, Error> {
         let mut joined: Vec<PieceRest> = Vec::new();
         let mut groups = Vec::new();
         for object in scene.by_name() {
@@ -172,7 +175,7 @@ impl World {
                     changes: scene.changes(object),
                     mesh: matches!(object.build, rendom_scene::Build::Mesh { .. }),
                     skinned: false,
-                    keyed: !object.keys.is_empty(),
+                    keyed: can_lead(object),
                     stored: None,
                     still: None,
                 });
@@ -359,6 +362,7 @@ impl<'a> Parts<'a> {
         cache: Option<&mut Cache>,
     ) -> Result<Self, Error> {
         let own = rendom_look::Film {
+            resolved: Some(film),
             scene: film.scene,
             strikes: &film.time.strikes,
             folder: film.folder,

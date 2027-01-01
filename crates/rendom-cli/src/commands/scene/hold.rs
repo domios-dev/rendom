@@ -13,7 +13,7 @@ use rendom_mesh::hold::{
 };
 use rendom_mesh::{Channel, Clip, IkConstraint, Interpolation, Mesh, Skeleton, Track, world_to_mesh_point};
 use rendom_scene::hold::{ClipLayer, GripKind, HandHold, HoldMode, HoldSide};
-use rendom_scene::{Build, IkSpace, Object, ObjectPose, Scene, WorldBox, object_pose_at, state_at, turn_from_angles};
+use rendom_scene::{Build, IkSpace, Object, ObjectPose, Scene, WorldBox, authored_key_at, state_at, turn_from_angles};
 use rendom_store::SceneStore;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -126,7 +126,7 @@ fn default_time() -> FilmTime {
 }
 
 fn eval_obj_pose(obj: &Object, strikes: &Strikes, tick: Tick) -> Result<ObjectPose, Error> {
-    if let Some(p) = object_pose_at(obj, strikes, tick)? {
+    if let Some(p) = authored_key_at(obj, strikes, tick)? {
         Ok(p)
     } else {
         Ok(ObjectPose {

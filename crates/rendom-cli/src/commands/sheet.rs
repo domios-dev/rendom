@@ -276,6 +276,9 @@ fn sheet(words: &Words) -> Answer {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    let snapshot = load::snapshot(scene, &time, folder, Some(&path))?;
+    let film = snapshot.film();
+    let (scene, time) = (film.scene, film.time);
     let frame_dir = words.get("--dir").map(PathBuf::from);
 
     let strike_by_frame = strikes_by_frame(&time, total);
@@ -527,7 +530,11 @@ fn run_knob_sheet(words: &Words) -> Answer {
             .strikes)
     })?;
     let time = film_time(&path, explicit_time.as_deref(), words.usage, &base_loaded.scene)?;
-    let frame_idx = resolve_frame(at_raw, &time)?;
+    let folder = path.parent().unwrap_or_else(|| Path::new("."));
+    let snapshot = load::snapshot(&base_loaded.scene, &time, folder, Some(&path))?;
+    let film = snapshot.film();
+    let time = film.time;
+    let frame_idx = resolve_frame(at_raw, time)?;
 
     let gpu = open_gpu()?;
     let mut tiles = Vec::with_capacity(chosen.samples.len());
@@ -593,7 +600,7 @@ fn run_knob_sheet(words: &Words) -> Answer {
         raw_range
     };
 
-    let better = suggest_better_view(&base_loaded.scene, &written, &time, &resolved_list, frame_idx);
+    let better = suggest_better_view(film, &written, &resolved_list, frame_idx)?;
     let table_tints = collect_knob_table_tints(&base_loaded.scene, &path, &resolved_list);
     let tint_note = if table_tints.is_empty() {
         None
@@ -807,12 +814,12 @@ struct BetterView {
 /// checks operator motion windows, zero-valued tracks on the same look, and the shot/time where
 /// the affected object fills the most of the frame.
 fn suggest_better_view(
-    scene: &rendom_scene::Scene,
+    film: rendom_scene::Film<'_>,
     written: &Value,
-    time: &FilmTime,
     resolved_list: &[ResolvedKnob],
     frame_idx: u32,
-) -> BetterView {
+) -> Result<BetterView, Error> {
+    let (scene, time) = (film.scene, film.time);
     let resolved = &resolved_list[0];
     let current_tick = time.rate.frame_to_tick(i64::from(frame_idx));
     let current_sec = current_tick.0 as f64 / rendom_core::TICKS_PER_SECOND as f64;
@@ -825,25 +832,25 @@ fn suggest_better_view(
         && let Some(mid_sec) = operator_active_moment(written, time, object_name, node_name, current_sec)
     {
         let at_str = format_sec_short(mid_sec);
-        return BetterView {
+        return Ok(BetterView {
             message: format!(
                 "Better time: --at {at_str} (when \"{object_name}.{node_name}\" is in motion; at {current_sec:.2}s it is already at rest or not started)."
             ),
             retry_at: Some(at_str),
-        };
+        });
     }
 
     // 2. Look knob with another track on the same look (e.g. `tower_pane.glow` == 0 before `tower.hit`):
     if let KnobTarget::Look { look_name } = &resolved.target
-        && let Some(active_sec) = look_track_active_moment(scene, time, look_name, resolved.knob.name.as_ref(), current_tick)
+        && let Some(active_sec) = look_track_active_moment(film, look_name, resolved.knob.name.as_ref(), current_tick)?
     {
         let at_str = format_sec_short(active_sec);
-        return BetterView {
+        return Ok(BetterView {
             message: format!(
                 "Better time: --at {at_str} (at {current_sec:.2}s a track on \"{look_name}\" keeps it dark/off)."
             ),
             retry_at: Some(at_str),
-        };
+        });
     }
 
     // 3. Scan every shot and sample several moments to find where the affected object is largest on screen.
@@ -855,7 +862,7 @@ fn suggest_better_view(
             }
         }
     }
-    let current_share = frame_height_share(scene, time, current_tick, &target_objs);
+    let current_share = frame_height_share(film, current_tick, &target_objs)?;
     let mut best: Option<(String, f64, f32)> = None;
     for shot in &scene.shots {
         let Ok(from_tick) = shot.from.resolve(&time.strikes) else {
@@ -871,7 +878,7 @@ fn suggest_better_view(
         for s in 0..=steps {
             let t = from_tick.0 + (to_tick.0 - from_tick.0 - 1).max(0) * s / steps;
             let tick = rendom_core::Tick(t);
-            let share = frame_height_share(scene, time, tick, &target_objs);
+            let share = frame_height_share(film, tick, &target_objs)?;
             if share > best.as_ref().map_or(0.0, |b| b.2) {
                 let sec = t as f64 / rendom_core::TICKS_PER_SECOND as f64;
                 best = Some((shot.name.to_string(), sec, share));
@@ -890,28 +897,28 @@ fn suggest_better_view(
         let cur_pct = (current_share * 100.0).round() as u32;
         if best_share > current_share * 1.15 && (best_sec - current_sec).abs() > 0.1 {
             let at_str = format_sec_short(best_sec);
-            return BetterView {
+            return Ok(BetterView {
                 message: format!(
                     "Better view: shot \"{best_shot}\" at --at {at_str} (target fills ~{best_pct}% of frame height vs ~{cur_pct}% here){upward_note}."
                 ),
                 retry_at: Some(at_str),
-            };
+            });
         }
-        return BetterView {
+        return Ok(BetterView {
             message: format!(
                 "Largest view in this film is shot \"{best_shot}\" at --at {} (~{best_pct}% of frame height){upward_note}.",
                 format_sec_short(best_sec)
             ),
             retry_at: None,
-        };
+        });
     }
 
-    BetterView {
+    Ok(BetterView {
         message: format!(
             "Target is small or off-screen at {current_sec:.2}s{upward_note}; pick a closer shot or time."
         ),
         retry_at: None,
-    }
+    })
 }
 
 fn format_sec_short(sec: f64) -> String {
@@ -976,15 +983,14 @@ fn operator_active_moment(
 }
 
 fn look_track_active_moment(
-    scene: &rendom_scene::Scene,
-    time: &FilmTime,
+    film: rendom_scene::Film<'_>,
     look_name: &str,
     knob_name: &str,
     current_tick: rendom_core::Tick,
-) -> Option<f64> {
+) -> Result<Option<f64>, Error> {
     let prefix = format!("{look_name}.");
-    let state_now = rendom_scene::state_at(scene, &time.strikes, current_tick).ok()?;
-    for (track_name, track) in &scene.tracks {
+    let state_now = film.state_at(current_tick)?;
+    for (track_name, track) in &film.scene.tracks {
         let Some(field) = track_name.as_str().strip_prefix(&prefix) else {
             continue;
         };
@@ -997,13 +1003,13 @@ fn look_track_active_moment(
         }
         for key in &track.keys {
             if key.value.abs() > 1e-4
-                && let Ok(tick) = key.at.resolve(&time.strikes)
+                && let Ok(tick) = key.at.resolve(&film.time.strikes)
             {
-                return Some(tick.0 as f64 / rendom_core::TICKS_PER_SECOND as f64);
+                return Ok(Some(tick.seconds()));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 fn target_object_names(
@@ -1065,14 +1071,11 @@ fn target_object_names(
 }
 
 fn frame_height_share(
-    scene: &rendom_scene::Scene,
-    time: &FilmTime,
+    film: rendom_scene::Film<'_>,
     tick: rendom_core::Tick,
     names: &[String],
-) -> f32 {
-    let Ok(state) = rendom_scene::state_at(scene, &time.strikes, tick) else {
-        return 0.0;
-    };
+) -> Result<f32, Error> {
+    let state = film.state_at(tick)?;
     let cam = state.camera;
     let fwd = [
         cam.target[0] - cam.pos[0],
@@ -1081,7 +1084,7 @@ fn frame_height_share(
     ];
     let fwd_len = (fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]).sqrt();
     if fwd_len < 1e-5 {
-        return 0.0;
+        return Ok(0.0);
     }
     let fwd = [fwd[0] / fwd_len, fwd[1] / fwd_len, fwd[2] / fwd_len];
     let half_tan = (cam.vfov.to_radians() * 0.5).tan().max(1e-4);
@@ -1105,7 +1108,7 @@ fn frame_height_share(
         }
     }
     if !any {
-        return 0.0;
+        return Ok(0.0);
     }
     let center = [
         (min_p[0] + max_p[0]) * 0.5,
@@ -1119,10 +1122,10 @@ fn frame_height_share(
     ];
     let depth = rel[0] * fwd[0] + rel[1] * fwd[1] + rel[2] * fwd[2];
     if depth <= 0.1 {
-        return 0.0;
+        return Ok(0.0);
     }
     let height = (max_p[2] - min_p[2]).max(max_p[0] - min_p[0]).max(max_p[1] - min_p[1]);
-    (height / (2.0 * depth * half_tan)).clamp(0.0, 1.0)
+    Ok((height / (2.0 * depth * half_tan)).clamp(0.0, 1.0))
 }
 
 fn obtain_contact_frames(
@@ -1340,4 +1343,37 @@ fn slug(raw: &str) -> String {
         })
         .collect();
     if s.is_empty() { "knob".into() } else { s }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rendom_core::{Table, Tick};
+    use rendom_scene::{Performance, Performed, SceneId, Snapshot};
+    use std::{collections::BTreeMap, sync::Arc};
+
+    #[test]
+    fn knob_sheet_propagates_pending_at_the_requested_tick() {
+        let scene = rendom_scene::Scene::read(
+            "scene.json", include_str!("../../../../tests/fixtures/first/scene.json"),
+        ).unwrap();
+        let time = FilmTime::read(
+            "time.json", include_str!("../../../../tests/fixtures/first/time.json"),
+        ).unwrap();
+        let id = SceneId::of(1, &scene, &time);
+        let shot = scene.shots[0].name.clone();
+        let snapshot = Snapshot::unperformed(scene, time, Path::new("."), 1).unwrap();
+        let window = Arc::new(Performed::new(
+            Tick(0), Tick(0), None, BTreeMap::new(), BTreeMap::new(), Table::default(), Tick(0),
+        ));
+        let snapshot = snapshot.with_rows(Arc::new(Performance {
+            of: id, shots: BTreeMap::from([(shot, window)]),
+        })).unwrap();
+        let film = snapshot.film();
+        let tick = Tick(10);
+        let result = frame_height_share(film, tick, &["still_box".into()]);
+        assert_eq!(result.unwrap_err().code, "perform.pending");
+        let result = look_track_active_moment(film, "grey_stone", "roughness", tick);
+        assert_eq!(result.unwrap_err().code, "perform.pending");
+    }
 }

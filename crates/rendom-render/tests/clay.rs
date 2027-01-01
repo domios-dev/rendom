@@ -28,7 +28,7 @@ fn read(film: &common::film::Film) -> (Scene, FilmTime) {
 /// A frame, the names of the compiled shaders and the notes.
 fn draw(film: &common::film::Film, folder: &Path, quality: &Quality, frame: u32) -> (Drawn, Vec<String>, Vec<String>) {
     let (scene, time) = read(film);
-    let mut renderer = Renderer::new(&GPU, Film { scene: &scene, time: &time, folder }, quality).unwrap();
+    let mut renderer = Renderer::new(&GPU, Film { scene: &scene, time: &time, folder, rows: None }, quality).unwrap();
     let started = renderer.start(frame).unwrap();
     let drawn = renderer.finish(started).unwrap();
     let names = renderer.costs().0.iter().map(|cost| cost.name.replace('\\', "/")).collect();
@@ -113,7 +113,7 @@ fn a_frame_does_not_know_the_one_before_it() {
     let folder = film.folder();
     let (scene, time) = read(&film);
     let quality = quality("clay");
-    let mut renderer = Renderer::new(&GPU, Film { scene: &scene, time: &time, folder: folder.path() }, &quality).unwrap();
+    let mut renderer = Renderer::new(&GPU, Film { scene: &scene, time: &time, folder: folder.path(), rows: None }, &quality).unwrap();
     let mut picture = |frame| {
         let started = renderer.start(frame).unwrap();
         renderer.finish(started).unwrap().picture.pixels().as_f32().unwrap().to_vec()
