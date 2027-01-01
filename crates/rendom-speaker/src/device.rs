@@ -1,5 +1,5 @@
 //! CPAL output. Queue construction, resampling, and stream replacement are on the producer.
-use super::{Ring, device_error};
+use super::{Callback, Ring, device_error};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
 use rendom_core::Error;
@@ -79,29 +79,16 @@ impl Device {
         let queue = Arc::clone(source);
         let errors = Arc::clone(source);
         let clocks = Arc::clone(clocks);
-        let mut submitted = 0;
-        let mut in_gap = false;
+        let mut callback = Callback::default();
         self.endpoint.build_output_stream(
             self.config,
             move |samples: &mut [T], info| {
                 let began = Instant::now();
                 let frames = samples.len() / channels;
-                let mut read = queue.read.load(Ordering::Relaxed);
-                let written = queue.written.load(Ordering::Acquire);
                 let gain = f32::from_bits(queue.gain.load(Ordering::Relaxed));
-                let gap = written - read < frames as u64;
-                if gap && !in_gap {
-                    queue.gaps.fetch_add(1, Ordering::Relaxed);
-                }
-                in_gap = gap;
-                for out in samples.chunks_exact_mut(channels) {
-                    let [left, right] = if read < written {
-                        let value = queue.get(read);
-                        read += 1;
-                        value
-                    } else {
-                        [0.0; 2]
-                    };
+                let mut out = samples.chunks_exact_mut(channels);
+                let submitted = callback.consume(&queue, frames, |[left, right]| {
+                    let out = out.next().expect("one output slice per frame");
                     if let [mono] = out {
                         *mono = T::from_sample((0.5 * (left + right) * gain).clamp(-1.0, 1.0));
                     } else {
@@ -109,13 +96,11 @@ impl Device {
                         out[1] = T::from_sample((right * gain).clamp(-1.0, 1.0));
                         out[2..].fill(T::EQUILIBRIUM);
                     }
-                }
-                queue.read.store(read, Ordering::Release);
+                });
                 if let Some(&(wall, host)) = clocks.get() {
                     let at = wall + info.timestamp().playback.duration_since(host);
                     queue.publish(submitted, at);
                 }
-                submitted += frames as u64;
                 queue
                     .longest_ns
                     .fetch_max(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -124,7 +109,7 @@ impl Device {
                 cpal::ErrorKind::Xrun => {
                     errors.gaps.fetch_add(1, Ordering::Relaxed);
                 }
-                cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied => {}
+                cpal::ErrorKind::RealtimeDenied => {}
                 _ => errors.failed.store(true, Ordering::Release),
             },
             Some(Duration::from_secs(2)),

@@ -44,12 +44,14 @@ use rendom_render::{Cache, Film, PictureOut, Quality, Renderer, View as RenderVi
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 struct SceneInfo {
+    revision: u64,
     snapshot: rendom_scene::Snapshot,
+    made: Arc<BTreeMap<String, rendom_parts::Origin>>,
     span: ShotSpan,
     time_path: PathBuf,
     quality: Quality,
@@ -87,12 +89,35 @@ struct Job {
 #[derive(Clone)]
 pub(super) struct Picture {
     pub(super) image: Image,
+    pub(super) revision: u64,
     pub timing: Option<PictureTime>,
     job: Job,
     draw_ms: f64,
     gpu_ms: f64,
     marker: Option<Marker>,
     showing: bool,
+}
+
+impl Picture {
+    fn belongs_to(&self, revision: u64, epoch: Instant) -> bool {
+        picture_stamp_matches(self.revision, self.timing, revision, epoch)
+    }
+}
+
+fn picture_stamp_matches(saved_revision: u64, timing: Option<PictureTime>, revision: u64, epoch: Instant) -> bool {
+    saved_revision == revision && timing.is_none_or(|timing| timing.epoch == epoch)
+}
+
+#[cfg(test)]
+#[test]
+fn a_picture_from_a_previous_revision_is_stale_even_without_sound() {
+    let epoch = Instant::now();
+    assert!(picture_stamp_matches(2, None, 2, epoch));
+    assert!(!picture_stamp_matches(1, None, 2, epoch));
+    assert!(!picture_stamp_matches(2, Some(PictureTime {
+        epoch: epoch - Duration::from_millis(1), generation: None, slot: None,
+        phase: 0.0, fps: 24.0, speed: 1.0, loop_len: None,
+    }), 2, epoch));
 }
 
 #[derive(Clone)]
@@ -126,6 +151,58 @@ struct Worker {
     stop: Arc<AtomicBool>,
 }
 
+fn keep_error(failure: &mut Option<Error>, result: Result<(), Error>) {
+    if let Err(error) = result {
+        if failure.is_none() {
+            *failure = Some(error);
+        }
+    }
+}
+
+fn join_play_work(
+    work: &mut Vec<std::thread::JoinHandle<Result<(), Error>>>,
+    wait: bool,
+) -> Result<(), Error> {
+    let mut failure = None;
+    let mut index = 0;
+    while index < work.len() {
+        if wait || work[index].is_finished() {
+            let result = work.swap_remove(index).join()
+                .unwrap_or_else(|_| Err(shutdown_error("A playback worker panicked")));
+            keep_error(&mut failure, result);
+        } else {
+            index += 1;
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
+fn run_window(run: impl FnOnce() -> Result<(), Error>) -> Result<(), Error> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|panic| {
+        let error = panic.downcast_ref::<String>().map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("The playback window panicked");
+        Err(shutdown_error(error))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn shutdown_does_not_detach_an_accepted_write_after_a_failure() {
+    let (writer, finished) = mpsc::channel();
+    let mut work = vec![
+        std::thread::spawn(|| Err(shutdown_error("failed write"))),
+        std::thread::spawn(move || { writer.send(()).unwrap(); Ok(()) }),
+    ];
+    let mut failure = run_window(|| panic!("window failed while writes were queued")).err();
+    assert!(failure.is_some());
+    let writes = join_play_work(&mut work, true);
+    assert!(writes.is_err());
+    keep_error(&mut failure, writes);
+    assert!(finished.try_recv().is_ok());
+    assert!(work.is_empty());
+}
+
 fn stopped() -> Error {
     Error::new(
         Failure::Engine,
@@ -133,6 +210,10 @@ fn stopped() -> Error {
         "the playback renderer stopped",
         "reopen play",
     )
+}
+
+pub(super) fn shutdown_error(error: impl std::fmt::Display) -> Error {
+    Error::new(Failure::Engine, "play.shutdown", error.to_string(), "check the playback log")
 }
 
 impl Worker {
@@ -151,6 +232,8 @@ impl Worker {
         let (opening, opened) = mpsc::sync_channel(1);
         let (send, pictures) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
+        static REVISION: AtomicU64 = AtomicU64::new(1);
+        let revision = REVISION.fetch_add(1, Ordering::Relaxed);
         let stopping = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
             .name("rendom play render".into())
@@ -214,6 +297,7 @@ impl Worker {
                             view: selection.view,
                         },
                     )?;
+                    picture.revision = revision;
                     // Drop cached CPU/GPU meshes, BLASes, meshlets, bundles, and skins replaced
                     // or removed by this scene while keeping unchanged meshes resident.
                     if let Ok(mut kept) = cache.lock() {
@@ -230,7 +314,9 @@ impl Worker {
                     if opening
                         .send(Ok(Opened {
                             scene: SceneInfo {
+                                revision,
                                 snapshot: live.snapshot.clone(),
+                                made: Arc::new(live.made),
                                 span: live.span,
                                 time_path: live.time_path,
                                 quality: quality.clone(),
@@ -293,6 +379,7 @@ impl Worker {
                                         if let Some((samples, image)) = preview {
                                             return send
                                                 .send(Message::Preview(Picture {
+                                                    revision,
                                                     timing: None,
                                                     image,
                                                     job: Job {
@@ -353,6 +440,7 @@ impl Worker {
                             })()
                         };
                         let result = result.map(|mut picture| {
+                            picture.revision = revision;
                             picture.marker = marker;
                             picture
                         });
@@ -398,7 +486,7 @@ impl Worker {
         self.stop.store(true, Ordering::Release);
     }
 
-    fn shutdown(self) {
+    fn shutdown(self) -> Result<(), Error> {
         self.request_stop();
         let Self {
             work,
@@ -417,7 +505,7 @@ impl Worker {
             drop(opened);
             drop(pictures);
         }
-        let _ = thread.join();
+        thread.join().map_err(|_| shutdown_error("The render worker panicked"))
     }
 }
 
@@ -476,6 +564,7 @@ fn finish(
 ) -> Result<Picture, Error> {
     let (image, report) = renderer.finish_gpu_image(started)?;
     Ok(Picture {
+        revision: 0,
                                                     timing: None,
         image,
         job,
@@ -567,8 +656,8 @@ impl Stats {
         self.draw_ahead_ms = 0.85 * self.draw_ahead_ms.max(8.0) + 0.15 * measure;
     }
 
-    fn sound_presentation(&mut self, shown: &super::present::Shown, clock: &mut PlayClock) -> bool {
-        if shown.dropped {
+    fn sound_presentation(&mut self, shown: &super::present::Shown, clock: &mut PlayClock, revision: u64) -> bool {
+        if shown.dropped || !shown.picture.belongs_to(revision, clock.transport_epoch) {
             self.rejected += 1;
             self.draw_ahead_ms = (self.draw_ahead_ms + 12.0).min(150.0);
             return false;
@@ -598,6 +687,7 @@ impl Stats {
             "volume": volume,
             "muted": muted,
             "speed": clock.speed,
+            "status": sound.status().label(),
             "refused_presentations": self.rejected,
             "gaps": heard.map_or(0, |heard| heard.gaps),
             "longest_device_turn_ms": heard.map_or(0.0, |heard| heard.longest_turn.as_secs_f64() * 1000.0),
@@ -761,7 +851,7 @@ impl Displayed {
         error: bool,
         now: Instant,
     ) -> Result<(), Error> {
-        presenter.transport(clock.transport_epoch, clock.is_paused());
+        presenter.transport(clock.transport_epoch, clock.is_paused(), scene.revision);
         let size = window::client_size_hwnd(hwnd);
         if size.0 == 0 || size.1 == 0 {
             return Ok(());
@@ -782,10 +872,11 @@ impl Displayed {
             .map_or(scene.span.name.as_str(), |cut| cut.name.as_str());
         let title = format!(
             "RENDOM play{} — {cut} | {frame}f | {}",
-            if clock.monitor.is_some() {
-                " · Sound"
-            } else {
-                ""
+            match clock.sound_status {
+                Some("loading") => " · Loading sound",
+                Some("unavailable") => " · Sound unavailable",
+                Some(_) => " · Sound",
+                None => "",
             },
             if clock.is_paused() {
                 "paused"
@@ -1252,16 +1343,12 @@ fn read_size(path: &Path) -> Option<(usize, usize)> {
     ((320..=w).contains(&size.0) && (180..=h).contains(&size.1)).then_some(size)
 }
 
-fn save_size(path: &Path, size: (usize, usize)) {
+fn save_size(path: &Path, size: (usize, usize)) -> Result<(), Error> {
     if let Some(folder) = path.parent() {
-        let _ = std::fs::create_dir_all(folder);
+        std::fs::create_dir_all(folder).map_err(shutdown_error)?;
     }
-    let scratch = path.with_extension(format!("{}.tmp", std::process::id()));
-    if std::fs::write(&scratch, format!("[{},{}]", size.0, size.1)).is_ok()
-        && std::fs::rename(&scratch, path).is_err()
-    {
-        let _ = std::fs::remove_file(scratch);
-    }
+    rendom_store::atomic_write(path, format!("[{},{}]", size.0, size.1).as_bytes())
+        .map_err(shutdown_error)
 }
 
 fn cache_setup(scene: &SceneInfo, selection: &Selection, asked: &Asked) -> background::Setup {
@@ -1307,7 +1394,7 @@ fn pick_on_card(
     gpu: &Device,
     cache: &Mutex<Cache>,
     film: Film<'_>,
-    path: &Path,
+    made: &BTreeMap<String, rendom_parts::Origin>,
     job: Job,
     point: [f32; 2],
 ) -> Result<Option<Arc<str>>, Error> {
@@ -1348,8 +1435,8 @@ fn pick_on_card(
     let Some(object) = film.scene.objects.iter().find(|object| object.id().0 == id) else {
         return Ok(None);
     };
-    let laid = crate::load::Laid::read(path, &film.time.strikes)?;
-    Ok(Some(Arc::from(laid.owner(object.name.as_str()))))
+    let name = object.name.as_str();
+    Ok(Some(Arc::from(made.get(name).map_or(name, |origin| &origin.object))))
 }
 
 struct ResolvedObjectEdit {
@@ -1510,8 +1597,9 @@ fn resolve_object_edit(
     }
 }
 
-fn from_kept(image: Image, job: Job, form: Form) -> Picture {
+fn from_kept(image: Image, job: Job, form: Form, revision: u64) -> Picture {
     Picture {
+        revision,
         image,
         timing: None,
         job,
@@ -1632,7 +1720,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         window.update();
         if !window.is_open() || super::play_stop_requested() {
             presenter.request_stop();
-            worker.shutdown();
+            worker.shutdown()?;
             return Ok((json!({"shown": 0, "dropped": 0}), vec![]));
         }
         match worker.opened.recv_timeout(WAIT_STEP) {
@@ -1690,6 +1778,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     clock.seek(displayed.picture.job.frame, now);
     clock.set_paused(asked.paused, now);
     clock.monitor = sound.as_ref().map(|s| (s.volume, false));
+    clock.sound_status = sound.as_ref().map(|s| s.status().label());
     let mut input = Input::new(now);
     let mut windowed_size = (w, h);
     let mut timeline = Timeline::default();
@@ -1722,7 +1811,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let mut status = None;
     let mut save_failed: Option<String> = None;
     let mut pending: Option<Pending> = None;
-    let mut draining = Vec::<std::thread::JoinHandle<()>>::new();
+    let mut draining = Vec::new();
+    let mut drain_error = None;
     let mut seek = false;
     let mut clean = false;
     let mut replies: Vec<Reply> = Vec::new();
@@ -1750,6 +1840,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let mut camera_notice =
         fast_note.map(|note| (note.to_owned(), now + Duration::from_millis(INFORMATION_MS)));
 
+    let window_result = run_window(|| {
     displayed.show(
         hwnd,
         &mut native,
@@ -1779,8 +1870,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     stats.draw_ms = displayed.picture.draw_ms;
     stats.gpu_ms = displayed.picture.gpu_ms;
     loop {
-        draining.retain(|thread| !thread.is_finished());
+        keep_error(&mut drain_error, join_play_work(&mut draining, false));
         let loop_began = Instant::now();
+        let previous_sound_status = clock.sound_status;
         if stats.presented != 0
             && let Some(sound) = &mut sound
         {
@@ -1796,7 +1888,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             while let Ok(result) = presenter.shown.try_recv() {
                 match result {
                     Ok(shown) => {
-                        if !stats.sound_presentation(&shown, &mut clock) {
+                        if !stats.sound_presentation(&shown, &mut clock, scene.revision) {
                             continue;
                         }
                         stats.present_ms += shown.elapsed_ms;
@@ -1972,7 +2064,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         let mut picture_changed = false;
         while let Ok(result) = presenter.shown.try_recv() {
             let shown = result?;
-            if !stats.sound_presentation(&shown, &mut clock) {
+            if !stats.sound_presentation(&shown, &mut clock, scene.revision) {
                 continue;
             }
             stats.present_ms += shown.elapsed_ms;
@@ -2076,7 +2168,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         if change.quit {
             break;
         }
-        let mut repaint = change.redraw || picture_changed;
+        let mut repaint = change.redraw || picture_changed || previous_sound_status != clock.sound_status;
         if let Some(job_act) = change.jobs_action {
             match job_act {
                 JobsUiAction::TogglePopover => {
@@ -2114,7 +2206,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             ],
         );
         if let Some(sound) = &mut sound {
-            presenter.transport(clock.transport_epoch, clock.is_paused());
+            presenter.transport(clock.transport_epoch, clock.is_paused(), scene.revision);
             sound.sync(&mut clock);
         }
         if change.owner || change.seek {
@@ -2141,7 +2233,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 wait.result = Some(result.and_then(|picture| {
                     wait.cached_quality = Some(picture.quality);
                     match picture.image {
-                        Location::Card(image) => Ok(from_kept(image, wait.job, picture.form)),
+                        Location::Card(image) => Ok(from_kept(image, wait.job, picture.form, scene.revision)),
                         Location::Memory(_) => Err(stopped()),
                     }
                 }));
@@ -2175,20 +2267,23 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         if change.gizmo.is_some() {
             pick = None;
         }
-        if let Some(point) = change.pick {
+        if let Some(point) = change.pick
+            && displayed.picture.belongs_to(scene.revision, clock.transport_epoch)
+        {
             let snapshot = scene.snapshot.clone();
-            let path = asked.scene.clone();
+            let made = scene.made.clone();
             let gpu = gpu.clone();
             let cache = cache.clone();
             let job = displayed.picture.job;
             let (send, receive) = mpsc::sync_channel(1);
             draining.push(std::thread::spawn(move || {
                 let _ = send.send(pick_on_card(
-                    &gpu, &cache, snapshot.film(), &path, job, point,
+                    &gpu, &cache, snapshot.film(), &made, job, point,
                 ));
                 super::release_on_exit(snapshot);
+                Ok(())
             }));
-            pick = Some(receive);
+            pick = Some((scene.revision, clock.transport_epoch, job.frame, receive));
         }
         if let Some(next_key) = change.select_key {
             selected_key = next_key;
@@ -2198,7 +2293,14 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             }
             repaint = true;
         }
-        if let Some(result) = pick.as_ref().and_then(|pending| pending.try_recv().ok()) {
+        if pick.as_ref().is_some_and(|(revision, epoch, frame, _)| {
+            *revision != scene.revision || *epoch != clock.transport_epoch
+                || *frame != displayed.picture.job.frame
+                || !displayed.picture.belongs_to(*revision, *epoch)
+        }) {
+            pick = None;
+        }
+        if let Some(result) = pick.as_ref().and_then(|(_, _, _, pending)| pending.try_recv().ok()) {
             pick = None;
             match result {
                 Ok(name) => {
@@ -3121,7 +3223,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     {
                         clock = new_clock;
                         if let Some(sound) = &mut sound {
-                            presenter.transport(clock.transport_epoch, clock.is_paused());
+                            presenter.transport(clock.transport_epoch, clock.is_paused(), scene.revision);
                             sound.sync(&mut clock);
                         }
                         selection = selected;
@@ -3664,7 +3766,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 let opening = candidate.take().expect("reload in progress");
                 if !opening.stale {
                     match result {
-                        Ok(opened) => {
+                        Ok(mut opened) => {
                             stats.reloads += u64::from(!opening.changed.is_empty());
                             status = None;
                             let old_scene = std::mem::replace(&mut scene, opened.scene);
@@ -3679,10 +3781,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                     mark = name;
                                 }
                             }
-                            if !opening.pose_preview
-                                && !selection.pose_preview
-                                && (edited || !prefetch.same_scene_setup_active())
-                            {
+                            if !opening.pose_preview && !selection.pose_preview {
                                 prefetch.setup(
                                     cache_setup(&scene, &selection, &asked),
                                     edited || !opening.changed.is_empty(),
@@ -3701,13 +3800,14 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             if let Ok(handle) = std::thread::Builder::new()
                                 .name("play drop old scene".into())
                                 .spawn(move || {
-                                    old_worker.shutdown();
+                                    old_worker.shutdown()?;
                                     if super::play_exiting() {
                                         super::release_on_exit(old_scene);
                                     } else {
                                         drop(old_scene);
                                         gpu_collect.collect_completed();
                                     }
+                                    Ok(())
                                 })
                             {
                                 draining.push(handle);
@@ -3718,8 +3818,16 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                 scene.span.fps,
                                 now,
                             );
-                            clock.seek(scene.span.playable(clock.current_frame(), true), now);
+                            let frame = scene.span.playable(clock.current_frame(), true);
+                            if frame != clock.current_frame() {
+                                clock.seek(frame, now);
+                            }
+                            presenter.transport(clock.transport_epoch, clock.is_paused(), scene.revision);
+                            pick = None;
                             if opened.picture.job.frame == clock.current_frame() {
+                                opened.picture.timing = sound.as_ref().map(|sound| {
+                                    sound.picture_time(&clock, None, opened.picture.job.frame)
+                                });
                                 displayed.latest = opened.picture;
                                 displayed.latest_quality = scene.quality_name.clone();
                                 repaint = true;
@@ -4163,7 +4271,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         .and_then(|picture| match &picture.image {
                             Location::Card(image) => {
                                 cached_quality = Some(picture.quality.clone());
-                                Some(Ok(from_kept(image.clone(), job, picture.form)))
+                                Some(Ok(from_kept(image.clone(), job, picture.form, scene.revision)))
                             }
                             Location::Memory(_) => None,
                         })
@@ -4246,6 +4354,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 if reply
                     .frame
                     .is_some_and(|frame| frame != displayed.picture.job.frame)
+                    || !displayed.picture.belongs_to(scene.revision, clock.transport_epoch)
                     || reply.view != displayed.picture.job.view
                     || reply.camera.is_some() != displayed.picture.job.camera.is_some()
                 {
@@ -4288,8 +4397,10 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                         answer["file"] = json!(shown(&path));
                                         answer
                                     });
+                            let failed = result.as_ref().err().cloned();
                             control::reply(reply.socket, result);
                             super::release_on_exit(snapshot);
+                            failed.map_or(Ok(()), Err)
                         }));
                     }
                     (result, _) => control::reply(reply.socket, result),
@@ -4304,6 +4415,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         std::thread::sleep(WAIT_STEP);
     }
 
+        Ok(())
+    });
+    let mut failure = window_result.err().or(drain_error);
     let wall_s = clock.elapsed(Instant::now()).as_secs_f64();
     window::hide(&window);
     super::begin_play_exit();
@@ -4315,34 +4429,39 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     prefetch.request_stop();
     presenter.request_stop();
     jobs_feed.request_stop();
+    keep_error(&mut failure, trace::close("gizmo hold", || gizmo_hold.finish()));
     super::release_on_exit(pending);
     for reply in replies.into_iter().chain(pending_control.into_values()) {
         control::reply(reply.socket, Err(stopped()));
     }
     let sound_state = sound.as_ref().map(|s| stats.sound_state(s, &clock, Instant::now()));
     if let Some(sound) = sound {
-        trace::close("sound", || sound.finish(&clock));
+        keep_error(&mut failure, trace::close("sound", || sound.finish(&clock)));
     }
     if let Some(path) = window_config {
-        save_size(&path, windowed_size);
+        keep_error(&mut failure, save_size(&path, windowed_size));
     }
     if let Some(candidate) = candidate {
-        trace::close("candidate", || candidate.worker.shutdown());
+        keep_error(&mut failure, trace::close("candidate", || candidate.worker.shutdown()));
     }
-    trace::close("foreground", || worker.shutdown());
+    keep_error(&mut failure, trace::close("foreground", || worker.shutdown()));
     let thumb_ms = prefetch.thumbnail_ms.clone();
     let hover_ms = prefetch.hover_ms.clone();
-    let cache_state = trace::close("background", || prefetch.shutdown());
-    trace::close("retired work and picture files", || {
-        for thread in draining {
-            let _ = thread.join();
+    let cache_state = match trace::close("background", || prefetch.shutdown()) {
+        Ok(state) => state,
+        Err(error) => {
+            keep_error(&mut failure, Err(error));
+            Value::Null
         }
-    });
-    trace::close("presenter", || presenter.finish_for_exit());
-    trace::close("jobs feed", || drop(jobs_feed));
-    trace::close("scene writes", || drop(together));
-    if let Err(error) = trace::close("card idle", || gpu.wait_for_exit().and_then(|()| gpu.check())) {
-        super::exit_play(Err(rendom_render::error::of_card(error)));
+    };
+    keep_error(&mut failure, trace::close("retired work and picture files", || join_play_work(&mut draining, true)));
+    keep_error(&mut failure, trace::close("presenter", || presenter.finish_for_exit()));
+    keep_error(&mut failure, trace::close("jobs feed", || jobs_feed.finish()));
+    keep_error(&mut failure, trace::close("scene writes", || together.finish()));
+    keep_error(&mut failure, trace::close("card idle", || gpu.wait_for_exit().and_then(|()| gpu.check()))
+        .map_err(rendom_render::error::of_card));
+    if let Some(error) = failure {
+        super::exit_play(Err(error));
     }
     let shown_count = clock.shown();
     let dropped_count = clock.dropped();

@@ -1951,6 +1951,7 @@ mod native {
         posted_mouse: Option<(f32, f32)>,
         posted_down: bool,
         left_press: Option<(f32, f32)>,
+        callback_error: Option<Box<dyn std::any::Any + Send>>,
         callback: *mut dyn FnMut(bool),
     }
 
@@ -2006,7 +2007,11 @@ mod native {
                 return;
             }
             state.busy = true;
-            unsafe { (&mut *state.callback)(resized) };
+            if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                unsafe { (&mut *state.callback)(resized) };
+            })) {
+                state.callback_error = Some(panic);
+            }
             state.busy = false;
         };
         match msg {
@@ -2118,6 +2123,7 @@ mod native {
                 posted_mouse: None,
                 posted_down: false,
                 left_press: None,
+                callback_error: None,
                 callback: ptr::null_mut::<fn(bool)>() as *mut dyn FnMut(bool),
             });
             let prev = unsafe {
@@ -2174,6 +2180,9 @@ mod native {
         }
         let _reset = Reset(state_ptr);
         window.update();
+        if let Some(panic) = unsafe { (*state_ptr).callback_error.take() } {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     pub(super) fn animations_enabled() -> bool {

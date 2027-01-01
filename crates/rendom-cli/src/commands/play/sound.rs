@@ -1,7 +1,7 @@
 //! Feeds the speaker from the last successfully decoded playback file.
 use super::{Asked, PlayClock, log, player::placement_path};
 use rendom_core::{TICKS_PER_SECOND, Tick};
-use rendom_sound::Sample;
+use rendom_sound::{Block, BlockSource, Mix, Sample};
 use rendom_speaker::{Generation, Heard, Speaker};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
@@ -37,6 +37,7 @@ struct Playback {
     paused: bool,
     scrub: bool,
     gain: f32,
+    wall: Instant,
 }
 
 impl Playback {
@@ -55,6 +56,23 @@ impl Playback {
         })
     }
 
+    fn wall_position(self, now: Instant) -> f64 {
+        let seconds = if self.paused { 0.0 } else { now.saturating_duration_since(self.wall).as_secs_f64() };
+        self.slot as f64 + seconds * self.fps * self.speed
+    }
+
+    fn tick_at_slot(self, phase: f64) -> f64 {
+        let slot = phase.floor() as u64;
+        let frame = if self.paused {
+            self.frame
+        } else if self.looping {
+            self.first + (slot % self.len()) as u32
+        } else {
+            self.first.saturating_add(slot.min(self.len()) as u32)
+        };
+        self.tick(frame.into()).0 as f64 + phase.fract() * TICKS / self.fps
+    }
+
     fn len(self) -> u64 {
         u64::from(self.last - self.first) + 1
     }
@@ -65,26 +83,26 @@ impl Playback {
 pub(super) struct Reading {
     pub epoch: Instant,
     pub heard: Heard,
-    slot: u64,
-    origin: Tick,
+    slot: f64,
+    origin: f64,
     fps: f64,
     loop_range: Option<(Tick, Tick, u64)>,
 }
 
 impl Reading {
     pub fn slot_at(self, at: Instant) -> f64 {
-        let tick = self.heard.tick_at(at);
+        let tick = self.heard.position_at(at);
         if let Some((first, end, len)) = self.loop_range
-            && tick >= end
+            && tick >= end.0 as f64
         {
-            let ticks = end.0 - first.0;
-            let extra = tick.0 - end.0;
-            let before = self.slot + len - self.slot % len;
-            return before as f64
-                + (extra / ticks) as f64 * len as f64
-                + (extra % ticks) as f64 * self.fps / TICKS;
+            let ticks = (end.0 - first.0) as f64;
+            let extra = tick - end.0 as f64;
+            let len = len as f64;
+            let before = self.slot + len - self.slot.rem_euclid(len);
+            return before + (extra / ticks).floor() * len
+                + extra.rem_euclid(ticks) * self.fps / TICKS;
         }
-        self.slot as f64 + (tick.0 - self.origin.0) as f64 * self.fps / TICKS
+        self.slot + (tick - self.origin) * self.fps / TICKS
     }
 
     pub fn wall_of(self, slot: u64, speed: f64) -> Instant {
@@ -97,15 +115,37 @@ impl Reading {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Status {
+    Loading,
+    Running(Option<Reading>),
+    Unavailable,
+}
+
+impl Status {
+    pub fn reading(self) -> Option<Reading> {
+        match self { Self::Running(reading) => reading, _ => None }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Loading => "loading",
+            Self::Running(_) => "running",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
 pub(super) struct Sound {
     pub volume: f32,
     sent: Option<(Instant, f32, bool)>,
     trace: bool,
     paused: bool,
     last_frame: u32,
+    active_generation: Option<Generation>,
     commands: mpsc::Sender<Playback>,
-    pub monitor: Arc<Mutex<Option<Reading>>>,
-    worker: JoinHandle<()>,
+    pub monitor: Arc<Mutex<Status>>,
+    worker: JoinHandle<Result<(), rendom_core::Error>>,
 }
 
 impl Sound {
@@ -118,7 +158,7 @@ impl Sound {
             .unwrap_or(1.0)
             .clamp(0.0, 1.0);
         let (commands, rx) = mpsc::channel();
-        let monitor = Arc::new(Mutex::new(None));
+        let monitor = Arc::new(Mutex::new(Status::Loading));
         let position = Arc::clone(&monitor);
         let worker = thread::spawn(move || output(path, rx, position));
         Some(Self {
@@ -127,14 +167,19 @@ impl Sound {
             trace: std::env::var_os("RENDOM_SOUND_TRACE").is_some(),
             paused: false,
             last_frame: 0,
+            active_generation: None,
             commands,
             monitor,
             worker,
         })
     }
 
-    pub fn reading(&self) -> Option<Reading> {
+    pub fn status(&self) -> Status {
         *self.monitor.lock().expect("sound position")
+    }
+
+    pub fn reading(&self) -> Option<Reading> {
+        self.status().reading()
     }
 
     pub fn picture_time(&self, clock: &PlayClock, slot: Option<u64>, frame: u32) -> PictureTime {
@@ -157,6 +202,8 @@ impl Sound {
     }
 
     pub fn sync(&mut self, clock: &mut PlayClock) {
+        let status = self.status();
+        clock.sound_status = Some(status.label());
         let Some((volume, muted)) = clock.monitor else {
             return;
         };
@@ -184,15 +231,19 @@ impl Sound {
                 paused,
                 scrub,
                 gain: if muted { 0.0 } else { volume },
+                wall: clock.anchor_wall,
             });
             self.paused = paused;
             self.sent = Some((epoch, volume, muted));
         }
         self.last_frame = clock.current_frame();
-        if let Some(reading) = self.reading()
-            && reading.epoch == epoch
-            && reading.heard.ready
-            && !reading.heard.failed
+        let reading = status.reading().filter(|reading| reading.epoch == epoch && reading.heard.ready && !reading.heard.failed);
+        let generation = reading.map(|reading| reading.heard.generation);
+        if self.active_generation != generation {
+            self.active_generation = generation;
+            clock.reconsider_requested();
+        }
+        if let Some(reading) = reading
             && !clock.is_paused()
         {
             clock.anchor_wall = reading.wall_of(clock.anchor_slot, clock.speed);
@@ -208,18 +259,22 @@ impl Sound {
         }
     }
 
-    pub fn finish(self, clock: &PlayClock) {
+    pub fn finish(self, clock: &PlayClock) -> Result<(), rendom_core::Error> {
         drop(self.commands);
-        let _ = self.worker.join();
-        if let Some((volume, _)) = clock.monitor
-            && let Some(path) = placement_path()
-        {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(path.with_file_name("play-volume.json"), volume.to_string());
-        }
+        let stopped = self.worker.join()
+            .unwrap_or_else(|_| Err(super::player::shutdown_error("The audio worker stopped unexpectedly")));
+        let saved = clock.monitor.zip(placement_path()).map_or(Ok(()), |((volume, _), path)| {
+            save_volume(&path.with_file_name("play-volume.json"), volume)
+        });
+        stopped.and(saved)
     }
+}
+
+fn save_volume(path: &Path, volume: f32) -> Result<(), rendom_core::Error> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(super::player::shutdown_error)?;
+    }
+    rendom_store::atomic_write(path, volume.to_string().as_bytes()).map_err(super::player::shutdown_error)
 }
 
 fn stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
@@ -244,37 +299,41 @@ fn media_path(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
-fn watch(path: PathBuf, decoded: mpsc::Sender<Vec<Sample>>, stop: mpsc::Receiver<()>) {
+fn stable_decode(
+    manifest: &Path,
+    read: impl FnOnce(&Path) -> Result<Vec<Sample>, String>,
+) -> Option<Result<Mix, String>> {
+    let manifest_before = stamp(manifest);
+    let target = match media_path(manifest) {
+        Ok(target) => target,
+        Err(error) => return (manifest_before == stamp(manifest)).then_some(Err(error)),
+    };
+    let before = stamp(&target);
+    let decoded = read(&target).map(Mix);
+    (manifest_before == stamp(manifest) && before == stamp(&target)).then_some(decoded)
+}
+
+fn watch(path: PathBuf, decoded: mpsc::Sender<Result<Mix, String>>, stop: mpsc::Receiver<()>) {
     let mut stamp_seen = None;
-    let mut target = path.clone();
     loop {
-        let current = (stamp(&path), stamp(&target));
+        let current = (stamp(&path), media_path(&path).ok().and_then(|target| stamp(&target)));
         if stamp_seen != Some(current) {
-            stamp_seen = Some(current);
-            let pcm = media_path(&path).and_then(|file| {
-                target = file;
-                let before = stamp(&target);
-                stamp_seen = Some((current.0, before));
-                rendom_sound::decode(&target)
-            });
-            match pcm {
-                Ok(samples) => {
-                    if decoded.send(samples).is_err() {
-                        break;
-                    }
+            let mut running = true;
+            let result = stable_decode(&path, |target| rendom_sound::decode_while(target, || {
+                running = matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty));
+                running
+            }));
+            if !running {
+                break;
+            }
+            if let Some(result) = result {
+                if decoded.send(result).is_err() {
+                    break;
                 }
-                Err(error) => {
-                    log(
-                        "sound",
-                        format!("{}: {error}. Keeping the last good sound.", path.display()),
-                    );
-                }
+                stamp_seen = Some(current);
             }
         }
-        if !matches!(
-            stop.recv_timeout(Duration::from_millis(300)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ) {
+        if !matches!(stop.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout)) {
             break;
         }
     }
@@ -282,17 +341,17 @@ fn watch(path: PathBuf, decoded: mpsc::Sender<Vec<Sample>>, stop: mpsc::Receiver
 
 struct Queue {
     generation: Generation,
-    origin: Tick,
-    next: Tick,
-    slot: u64,
+    origin: f64,
+    next: i64,
+    slot: f64,
 }
 
 impl Queue {
-    fn begin(speaker: &mut Speaker, t: Playback, at: Tick, slot: u64) -> Self {
+    fn begin(speaker: &mut Speaker, t: Playback, at: f64, slot: f64) -> Self {
         Self {
-            generation: speaker.begin(at, t.speed),
+            generation: speaker.begin_at(at, t.speed),
             origin: at,
-            next: at,
+            next: at.floor() as i64,
             slot,
         }
     }
@@ -307,159 +366,143 @@ impl Queue {
             loop_range: t.loop_ticks().map(|(first, end)| (first, end, t.len())),
         }
     }
+
+    fn reload_position(&self, t: Playback, heard: Heard, now: Instant) -> (f64, f64) {
+        let tick = heard.position_at(now);
+        let phase = self.reading(t, heard).slot_at(now);
+        let tick = match t.loop_ticks() {
+            Some((first, end)) if tick >= end.0 as f64 => {
+                first.0 as f64 + (tick - end.0 as f64).rem_euclid((end.0 - first.0) as f64)
+            }
+            _ => tick,
+        };
+        (tick, phase)
+    }
 }
 
-fn output(
-    path: PathBuf,
-    commands: mpsc::Receiver<Playback>,
-    position: Arc<Mutex<Option<Reading>>>,
-) {
-    let Ok(mut t) = commands.recv() else { return };
-    let mut speaker = if std::env::var_os("RENDOM_SOUND_NULL").is_some() {
-        Speaker::silent()
+fn open_speaker() -> Result<Speaker, rendom_core::Error> {
+    if std::env::var_os("RENDOM_SOUND_NULL").is_some() {
+        Ok(Speaker::silent())
     } else {
-        match Speaker::open() {
-            Ok(speaker) => speaker,
-            Err(error) => {
-                log(
-                    "sound",
-                    format!("{} Continuing on the wall clock.", error.message),
-                );
-                return;
-            }
-        }
-    };
+        Speaker::open()
+    }
+}
+
+fn output(path: PathBuf, commands: mpsc::Receiver<Playback>, position: Arc<Mutex<Status>>) -> Result<(), rendom_core::Error> {
+    let Ok(mut t) = commands.recv() else { return Ok(()) };
     let (decoded, samples) = mpsc::channel();
     let (stop, watch_stop) = mpsc::channel();
-    let loader = thread::spawn(move || watch(path, decoded, watch_stop));
-    let mut pcm = Vec::new();
-    let mut queue = Queue::begin(&mut speaker, t, t.tick(t.frame.into()), t.slot);
+    let watched = path.clone();
+    let loader = thread::spawn(move || watch(watched, decoded, watch_stop));
+    let mut pcm: Option<Mix> = None;
+    let mut speaker: Option<Speaker> = None;
+    let mut queue: Option<Queue> = None;
     let mut buffer = [[0.0; 2]; FEED];
-    speaker.volume(t.gain);
+    let mut attempted = false;
+    let mut try_device = Instant::now();
+    let mut finished = false;
     loop {
-        if let Some(next) = samples.try_iter().last() {
-            pcm = next;
-            let heard = speaker.heard();
-            if heard.ready && !t.paused {
-                let slot = queue.reading(t, heard).slot_at(Instant::now()).floor() as u64;
-                let frame = t.first + (slot % t.len()) as u32;
-                queue = Queue::begin(&mut speaker, t, t.tick(frame.into()), slot);
+        let now = Instant::now();
+        for result in samples.try_iter() {
+            attempted = true;
+            match result {
+                Ok(mix) => {
+                    if let Some(speaker) = &mut speaker
+                        && let Some(previous) = &queue
+                    {
+                        let heard = speaker.heard();
+                        queue = if heard.ready && !heard.failed && !t.paused {
+                            let (tick, slot) = previous.reload_position(t, heard, now);
+                            Some(Queue::begin(speaker, t, tick, slot))
+                        } else { None };
+                    }
+                    pcm = Some(mix);
+                }
+                Err(error) => log("sound", if pcm.is_some() {
+                    format!("{}: {error}. Keeping the last good sound.", path.display())
+                } else {
+                    format!("{}: {error}. Playing silently.", path.display())
+                }),
             }
         }
-        let heard = speaker.heard();
-        if heard.failed {
-            log(
-                "sound",
-                "The output device stopped. Continuing on the wall clock.",
-            );
-        }
-        *position.lock().expect("sound position") = Some(queue.reading(t, heard));
-        if heard.failed {
-            break;
-        }
-        if !pcm.is_empty() && (!t.paused || t.scrub) {
-            let now = Instant::now();
-            let end = if t.scrub {
-                Tick(queue.origin.0 + SCRUB)
-            } else {
-                t.end_tick()
-            };
-            if (t.paused || !t.looping) && heard.ready && heard.tick_at(now) >= end {
-                speaker.stop();
-                t.scrub = false;
-                if !t.paused {
-                    break;
+        if speaker.as_ref().is_some_and(|speaker| speaker.heard().failed) {
+            if let Some(reading) = position.lock().expect("sound position").reading() {
+                if reading.epoch == t.epoch && !t.paused {
+                    t.wall = reading.wall_of(t.slot, t.speed);
                 }
             }
-            if !t.paused || t.scrub {
-                let tail = if !t.looping || t.scrub {
-                    FEED as i64
+            queue = None;
+        }
+        if pcm.is_some() && now >= try_device && !finished {
+            let opened = match speaker.as_mut() {
+                None => open_speaker().map(|opened| { speaker = Some(opened); }),
+                Some(speaker) if speaker.heard().failed => speaker.reopen(),
+                Some(_) => Ok(()),
+            };
+            try_device = now + Duration::from_millis(350);
+            if let Err(error) = opened {
+                log("sound", format!("{} Playing silently until output is available.", error.message));
+            }
+        }
+        let mut status = if attempted { Status::Unavailable } else { Status::Loading };
+        if let Some((pcm, speaker)) = pcm.as_ref().zip(speaker.as_mut())
+            && !speaker.heard().failed
+        {
+            status = Status::Running(None);
+            if !finished && (!t.paused || t.scrub) {
+                let slot = t.wall_position(now);
+                let q = queue.get_or_insert_with(|| Queue::begin(speaker, t, t.tick_at_slot(slot), slot));
+                speaker.volume(t.gain);
+                let end = if t.scrub { q.origin.round() as i64 + SCRUB } else { t.end_tick().0 };
+                let heard = speaker.heard();
+                if (t.paused || !t.looping) && ((heard.ready && heard.position_at(now) >= end as f64) || q.origin >= end as f64) {
+                    // Keep the last running anchor until the window recognizes film end.
+                    if !t.paused && heard.ready {
+                        status = Status::Running(Some(q.reading(t, heard)));
+                    }
+                    speaker.stop();
+                    finished = true;
                 } else {
-                    1
-                };
-                for _ in 0..8 {
-                    let count = fill(
-                        &pcm,
-                        &mut buffer,
-                        queue.next,
-                        end,
-                        tail,
-                        t.scrub.then_some(queue.origin),
-                        t.loop_ticks(),
-                    );
-                    let taken = speaker.feed(queue.generation, &buffer[..count]);
-                    queue.next.0 += taken as i64;
-                    if taken != count || count < FEED {
-                        break;
+                    let looping = t.loop_ticks().map(|(first, last)| (first.0, last.0));
+                    let tail = if looping.is_none() { FEED as i64 } else { 1 };
+                    for _ in 0..8 {
+                        let count = pcm.block(&mut buffer, Block {
+                            from: q.next, end, tail,
+                            scrub: t.scrub.then_some((q.origin.floor() as i64, SCRUB, FADE)),
+                            looping,
+                        });
+                        let taken = speaker.feed(q.generation, &buffer[..count]);
+                        q.next += taken as i64;
+                        if taken != count || count < FEED { break; }
+                    }
+                    let heard = speaker.heard();
+                    if heard.ready && !heard.failed {
+                        status = Status::Running(Some(q.reading(t, heard)));
                     }
                 }
             }
         }
+        *position.lock().expect("sound position") = status;
         match commands.recv_timeout(Duration::from_millis(3)) {
             Ok(next) => {
                 let next = commands.try_iter().last().unwrap_or(next);
                 if next.epoch != t.epoch {
-                    queue =
-                        Queue::begin(&mut speaker, next, next.tick(next.frame.into()), next.slot);
+                    if let Some(speaker) = &mut speaker { speaker.stop(); }
+                    queue = None;
+                    finished = false;
                 }
-                speaker.volume(next.gain);
                 t = next;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
-    let heard = speaker.heard();
-    log(
-        "sound",
-        format!(
-            "{} gaps, longest device turn {:?}",
-            heard.gaps, heard.longest_turn
-        ),
-    );
-    drop(speaker);
-    let _ = stop.send(());
-    let _ = loader.join();
-}
-
-fn fill(
-    pcm: &[Sample],
-    buffer: &mut [Sample],
-    from: Tick,
-    end: Tick,
-    tail: i64,
-    scrub: Option<Tick>,
-    loop_ticks: Option<(Tick, Tick)>,
-) -> usize {
-    // At fractional rates the converter needs a sample after the end. On a stop,
-    // keep the endpoint fed with zeros until the final audible sample has passed.
-    let count = if loop_ticks.is_some() {
-        buffer.len()
-    } else {
-        (end.0.saturating_add(tail) - from.0).clamp(0, buffer.len() as i64) as usize
-    };
-    for (offset, sample) in buffer[..count].iter_mut().enumerate() {
-        let time = from.0 + offset as i64;
-        let pos = match loop_ticks {
-            Some((first, stop)) if time >= stop.0 => first.0 + (time - stop.0) % (stop.0 - first.0),
-            _ => time,
-        };
-        let gain = match scrub {
-            Some(start) => {
-                let age = pos - start.0;
-                age.min(SCRUB - age).clamp(0, FADE) as f32 / FADE as f32
-            }
-            None if pos < end.0 => 1.0,
-            None => 0.0,
-        };
-        *sample = usize::try_from(pos)
-            .ok()
-            .and_then(|index| pcm.get(index))
-            .copied()
-            .unwrap_or_default()
-            .map(|channel| channel * gain);
+    if let Some(speaker) = speaker {
+        let heard = speaker.heard();
+        log("sound", format!("{} gaps, longest device turn {:?}", heard.gaps, heard.longest_turn));
     }
-    count
+    let _ = stop.send(());
+    loader.join().map_err(|_| super::player::shutdown_error("The mix loader panicked"))
 }
 
 #[cfg(test)]
@@ -467,18 +510,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn volume_replaces_its_file_and_reports_that_a_directory_cannot_be_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("volume.json");
+        save_volume(&file, 0.3).unwrap();
+        save_volume(&file, 0.7).unwrap();
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "0.7");
+        assert!(save_volume(dir.path(), 0.2).is_err());
+    }
+
+    fn playback(now: Instant) -> Playback {
+        Playback {
+            epoch: now, first: 0, last: 47, frame: 0, slot: 0, fps: 24.0, speed: 1.0,
+            looping: false, paused: false, scrub: false, gain: 1.0, wall: now,
+        }
+    }
+
+    #[test]
+    fn a_late_mix_joins_the_running_film_and_reload_keeps_a_partial_tick() {
+        let now = Instant::now();
+        let playback = playback(now);
+        let start = now + Duration::from_nanos(1_000_010_000);
+        let slot = playback.wall_position(start);
+        assert!(slot > 24.0);
+        let tick = playback.tick_at_slot(slot);
+        assert!((tick - 48_000.48).abs() < 0.0001);
+        let mut speaker = Speaker::silent();
+        let queue = Queue::begin(&mut speaker, playback, tick, slot);
+        let heard = speaker.heard();
+        assert!((queue.reload_position(playback, heard, heard.instant).0 - tick).abs() < 0.0001);
+    }
+
+    #[test]
+    fn loading_and_unavailable_allow_wall_clock_pictures_and_pause_accepts_the_new_frame() {
+        use super::super::present::matches_time;
+        let now = Instant::now();
+        for state in [Status::Loading, Status::Unavailable] {
+            assert!(matches_time(None, state.reading(), now, false, now, now));
+        }
+        let playback = playback(now);
+        let mut speaker = Speaker::silent();
+        let queue = Queue::begin(&mut speaker, playback, 0.0, 0.0);
+        speaker.feed(queue.generation, &[[0.0; 2]; 480]);
+        let reading = queue.reading(playback, speaker.heard());
+        assert!(matches_time(None, Some(reading), now, true, now, now));
+    }
+
+    #[test]
+    fn changing_the_manifest_or_media_during_decode_discards_and_retries_the_mix() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("mix.json");
+        let wav = dir.path().join("a.wav");
+        std::fs::write(&manifest, br#"{"file":"a.wav"}"#).unwrap();
+        std::fs::write(&wav, b"before").unwrap();
+        assert!(stable_decode(&manifest, |path| {
+            std::fs::write(path, b"media changed").unwrap();
+            Ok(vec![[0.1; 2]])
+        }).is_none());
+        assert!(stable_decode(&manifest, |_| {
+            std::fs::write(&manifest, br#"{"file":"other.wav"}"#).unwrap();
+            Ok(vec![[0.2; 2]])
+        }).is_none());
+        std::fs::write(dir.path().join("other.wav"), b"new mix").unwrap();
+        let decoded = stable_decode(&manifest, |_| Ok(vec![[0.3; 2]])).unwrap().unwrap();
+        assert_eq!(decoded.0, vec![[0.3; 2]]);
+    }
+
+    #[test]
     fn a_planned_loop_feeds_the_head_immediately_after_the_tail() {
-        let pcm = [[0.0; 2], [0.1; 2], [0.2; 2], [0.3; 2], [0.4; 2]];
+        let pcm = Mix(vec![[0.0; 2], [0.1; 2], [0.2; 2], [0.3; 2], [0.4; 2]]);
         let mut out = [[0.0; 2]; 5];
-        let count = fill(
-            &pcm,
-            &mut out,
-            Tick(4),
-            Tick(5),
-            1,
-            None,
-            Some((Tick(2), Tick(5))),
-        );
+        let count = pcm.block(&mut out, Block {
+            from: 4, end: 5, tail: 1, scrub: None, looping: Some((2, 5)),
+        });
         assert_eq!(count, out.len());
         assert_eq!(out, [[0.4; 2], [0.2; 2], [0.3; 2], [0.4; 2], [0.2; 2]]);
     }

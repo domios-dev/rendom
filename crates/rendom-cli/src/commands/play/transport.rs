@@ -21,6 +21,7 @@ pub(super) struct PlayClock {
     pub(super) transport_epoch: Instant,
     pub(super) speed: f64,
     pub(super) monitor: Option<(f32, bool)>,
+    pub(super) sound_status: Option<&'static str>,
     pub(super) anchor_slot: u64,
     last_shown_slot: Option<u64>,
     requested_slot: Option<u64>,
@@ -68,6 +69,7 @@ impl PlayClock {
             transport_epoch: now,
             speed: 1.,
             monitor: None,
+            sound_status: None,
             anchor_slot: 0,
             last_shown_slot: None,
             requested_slot: None,
@@ -78,6 +80,9 @@ impl PlayClock {
     }
 
     pub(super) fn update_span(&mut self, start_frame: u32, shot_len: u32, fps: f64, now: Instant) {
+        if (self.start_frame, self.shot_len, self.fps) == (start_frame, shot_len.max(1), fps) {
+            return;
+        }
         self.start_frame = start_frame;
         self.shot_len = shot_len.max(1);
         self.fps = fps;
@@ -240,6 +245,10 @@ impl PlayClock {
 
     pub(super) fn requested(&mut self, slot: u64) {
         self.requested_slot = Some(slot);
+    }
+
+    pub(super) fn reconsider_requested(&mut self) {
+        self.requested_slot = None;
     }
 
     pub(super) fn next_uncapped(

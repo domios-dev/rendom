@@ -615,6 +615,7 @@ struct Selection {
 
 struct LiveScene {
     snapshot: rendom_scene::Snapshot,
+    made: std::collections::BTreeMap<String, rendom_parts::Origin>,
     time_path: PathBuf,
     span: ShotSpan,
     quality: Quality,
@@ -752,6 +753,7 @@ fn load_live(asked: &Asked, selection: &Selection) -> Result<LiveScene, Error> {
     let span = resolve_shot(&loaded.scene, &time.time, asked.shot.as_deref())?;
     Ok(LiveScene {
         snapshot,
+        made: loaded.made,
         time_path: time.path,
         span,
         quality,

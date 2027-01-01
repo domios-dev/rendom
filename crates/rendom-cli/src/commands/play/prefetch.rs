@@ -685,18 +685,23 @@ impl Prefetch {
         }
     }
 
-    pub fn shutdown(mut self) -> serde_json::Value {
+    pub fn shutdown(mut self) -> Result<serde_json::Value, rendom_core::Error> {
         self.request_stop();
+        let mut failure = None;
         for worker in self.retiring.drain(..) {
-            worker.shutdown();
+            if let Err(error) = worker.shutdown() {
+                failure.get_or_insert(error);
+            }
         }
         if let Some(worker) = self.worker.take() {
-            if let Some(disk) = worker.shutdown() {
-                self.store.disk = disk;
+            match worker.shutdown() {
+                Ok(Some(disk)) => self.store.disk = disk,
+                Ok(None) => (),
+                Err(error) => { failure.get_or_insert(error); }
             }
         }
         let state = self.store.state();
         super::release_on_exit(self);
-        state
+        failure.map_or(Ok(state), Err)
     }
 }

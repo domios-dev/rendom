@@ -1,9 +1,10 @@
 use super::player::Picture;
-use super::sound::{PictureTime, Reading};
+use super::sound::{PictureTime, Reading, Status};
 use super::style::look::BACKGROUND;
 use super::trace;
 use rendom_core::{Error, Failure};
 use rendom_gpu::{Swapchain, Viewport};
+use std::cell::Cell;
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -12,8 +13,8 @@ use std::time::{Duration, Instant};
 pub(super) const AGE_LIMIT_MS: f64 = 41.7;
 const SUBMISSION_ALLOWANCE: Duration = Duration::from_millis(5);
 
-type Monitor = Arc<Mutex<Option<Reading>>>;
-type Transport = Arc<Mutex<Option<(Instant, bool)>>>;
+type Monitor = Arc<Mutex<Status>>;
+type Transport = (Instant, bool, u64);
 
 pub(super) struct Present {
     pub submitted: Option<Instant>,
@@ -43,7 +44,8 @@ pub(super) struct Presenter {
     mail: Arc<(Mutex<Mailbox>, Condvar)>,
     pub shown: mpsc::Receiver<Result<Shown, Error>>,
     thread: Option<JoinHandle<()>>,
-    transport: Option<Transport>,
+    transport: Arc<Mutex<Option<Transport>>>,
+    applied: Cell<Option<Transport>>,
 }
 
 impl Presenter {
@@ -51,7 +53,7 @@ impl Presenter {
         let mail = Arc::new((Mutex::new(Mailbox::default()), Condvar::new()));
         let mailbox = Arc::clone(&mail);
         let (sender, shown) = mpsc::channel();
-        let transport = monitor.as_ref().map(|_| Arc::new(Mutex::new(None)));
+        let transport = Arc::new(Mutex::new(None));
         let gate = transport.clone();
         let thread = thread::Builder::new()
             .name("play present".to_owned())
@@ -71,19 +73,19 @@ impl Presenter {
                     let job = inbox.next.take().expect("picture to present");
                     drop(inbox);
                     let start = Instant::now();
-                    let mut reading = None;
-                    if let Some((gate, monitor)) = gate.as_ref().zip(monitor.as_ref()) {
-                        let current = *gate.lock().expect("play transport");
-                        reading = *monitor.lock().expect("sound position");
-                        if let Some((epoch, paused)) = current
-                            && !matches_time(
+                    let current = gate.lock().expect("play transport");
+                    let reading = monitor.as_ref().and_then(|monitor| {
+                        monitor.lock().expect("sound position").reading()
+                    });
+                    if let Some((epoch, paused, revision)) = *current
+                        && (job.picture.revision != revision || !matches_time(
                                 job.picture.timing,
                                 reading,
                                 epoch,
                                 paused,
                                 start,
                                 start + present_time + SUBMISSION_ALLOWANCE,
-                            )
+                            ))
                         {
                             let result = Shown {
                                 picture: job.picture,
@@ -97,16 +99,18 @@ impl Presenter {
                                 break;
                             }
                             continue;
-                        }
                     }
-                    match swapchain.present_view_with_background(
+                    let presented = swapchain.present_view_with_background(
                         &job.picture.image,
                         job.size,
                         &[],
                         job.viewport,
                         job.bottom_space,
                         BACKGROUND,
-                    ) {
+                    );
+                    // A scene swap cannot pass a presentation already being handed to the card.
+                    drop(current);
+                    match presented {
                         Ok(false) => {}
                         Ok(true) => {
                             let at = Instant::now();
@@ -115,7 +119,7 @@ impl Presenter {
                                 trace::event("present", format_args!("queue_ms={:.3} call_ms={:.3}",
                                     trace::millis(start - submitted), trace::millis(elapsed)));
                             }
-                            if gate.is_some() {
+                            if monitor.is_some() {
                                 present_time = (present_time * 7 + elapsed) / 8;
                             }
                             let age_ms = reading
@@ -147,6 +151,7 @@ impl Presenter {
             shown,
             thread: Some(thread),
             transport,
+            applied: Cell::new(None),
         })
     }
 
@@ -164,17 +169,20 @@ impl Presenter {
         wake.notify_one();
     }
 
-    pub fn finish_for_exit(mut self) {
+    pub fn finish_for_exit(mut self) -> Result<(), Error> {
         self.request_stop();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        let result = self.thread.take().map_or(Ok(()), |thread| {
+            thread.join().map_err(|_| super::player::shutdown_error("The presenter panicked"))
+        });
         super::release_on_exit(self);
+        result
     }
 
-    pub fn transport(&self, epoch: Instant, paused: bool) {
-        if let Some(clock) = &self.transport {
-            *clock.lock().expect("play transport") = Some((epoch, paused));
+    pub fn transport(&self, epoch: Instant, paused: bool, revision: u64) {
+        let next = Some((epoch, paused, revision));
+        if self.applied.get() != next {
+            *self.transport.lock().unwrap_or_else(|error| error.into_inner()) = next;
+            self.applied.set(next);
         }
     }
 }
@@ -198,7 +206,7 @@ fn age(timing: PictureTime, reading: Reading, at: Instant) -> Option<f64> {
     Some((slot - timing.phase) * 1000.0 / timing.fps)
 }
 
-fn matches_time(
+pub(super) fn matches_time(
     timing: Option<PictureTime>,
     reading: Option<Reading>,
     epoch: Instant,
@@ -209,11 +217,11 @@ fn matches_time(
     if timing.is_some_and(|timing| timing.epoch != epoch) {
         return false;
     }
-    let Some(reading) = reading.filter(|reading| !reading.heard.failed) else {
+    let Some(reading) = reading.filter(|reading| reading.heard.ready && !reading.heard.failed) else {
         return true;
     };
     if paused {
-        return timing.is_some();
+        return true;
     }
     timing.is_some_and(|timing| {
         age(timing, reading, earliest).is_some_and(|ms| ms >= -AGE_LIMIT_MS)

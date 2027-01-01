@@ -674,13 +674,13 @@ impl Background {
         self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
-    pub fn shutdown(mut self) -> Option<Inventory> {
+    pub fn shutdown(mut self) -> Result<Option<Inventory>, Error> {
         self.request_stop();
         if let Some(thread) = self.thread.take() {
             // Release the sender before waiting for a worker that is between requests.
             let (closed, _) = mpsc::sync_channel(0);
             drop(std::mem::replace(&mut self.work, closed));
-            let _ = thread.join();
+            thread.join().map_err(|_| super::player::shutdown_error("The frame-cache worker panicked"))?;
         }
         let inventory = self.updates
             .try_iter()
@@ -691,7 +691,7 @@ impl Background {
             })
             .last();
         super::release_on_exit(self);
-        inventory
+        Ok(inventory)
     }
 }
 
