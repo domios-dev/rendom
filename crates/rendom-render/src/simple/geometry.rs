@@ -1482,7 +1482,7 @@ impl Geometry {
             });
         }
         let foliage_wind = if own.has_foliage_meshes() {
-            rendom_scene::wind_field(scene, &film.time.strikes)?
+            film.wind_field()?
         } else {
             None
         };

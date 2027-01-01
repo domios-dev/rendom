@@ -31,7 +31,7 @@ use rendom_look::styles::TRACK;
 use rendom_look::{aimed, dawn_track, wants_bake};
 use rendom_motion::uses::Uses;
 use rendom_scene::{
-    Build, FilmHooks, FrameState, LayerFile, Look, Object, Picture, Scene, camera_rests, state_at,
+    Build, Film, FilmHooks, FrameState, LayerFile, Look, Object, Performance, Picture, Scene, camera_rests,
 };
 use rendom_sim::Bake;
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,6 +79,11 @@ struct Parts<'a> {
 impl FrameInputs<'_> {
     /// The identities of these frames. [`FrameInputs::frame`] is not asked. No card is needed.
     pub fn identities(&self, frames: Range<u32>) -> Result<Vec<Digest>, Error> {
+        self.identities_with_rows(None, frames)
+    }
+
+    /// Identities from the rows of the snapshot drawn for these frames.
+    pub fn identities_with_rows(&self, rows: Option<&Performance>, frames: Range<u32>) -> Result<Vec<Digest>, Error> {
         let Scene {
             schema: _,
             name: _,
@@ -141,7 +146,8 @@ impl FrameInputs<'_> {
             groups: Vec::new(),
             ..self.scene.clone()
         };
-        let cloth = cloth::frame_inputs(self, frames.clone())?;
+        let film = Film { scene: self.scene, time: self.time, folder: folder.unwrap_or(Path::new(".")), rows };
+        let cloth = cloth::frame_inputs(self, film, frames.clone())?;
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
         let share = frames.len().div_ceil(threads).max(1) as u32;
         let (parts, light, common, cloth) = (&parts, &light, &common, &cloth);
@@ -151,7 +157,7 @@ impl FrameInputs<'_> {
                 .map(|start| {
                     let some = start..start.saturating_add(share).min(frames.end);
                     scope.spawn(move || {
-                        some.map(|frame| self.one(frame, common, light, parts, cloth.get(&frame)))
+                        some.map(|frame| self.one(frame, common, light, parts, film, cloth.get(&frame)))
                             .collect::<Result<Vec<_>, _>>()
                     })
                 })
@@ -171,10 +177,12 @@ impl FrameInputs<'_> {
         common: &Digest,
         light: &Scene,
         parts: &Parts,
+        film: Film<'_>,
         cloth: Option<&Digest>,
     ) -> Result<Digest, Error> {
         let time = self.time;
-        let state = |tick: Tick| state_at(light, &time.strikes, tick);
+        let asked = if film.rows.is_some() { film } else { Film { scene: light, ..film } };
+        let state = |tick: Tick| asked.state_at(tick);
         let open = time.rate.frame_to_tick(i64::from(frame));
         let first = state(open)?;
         // As the renderer opens and closes it.
@@ -192,10 +200,17 @@ impl FrameInputs<'_> {
                 shot_end: _, // it closes the shutter
                 shutter: _,  // the same
                 camera,
-                objects: _, // there are none in `light`
+                objects,
                 values,
             } = state;
             seen.extend(json(&(camera, values)));
+            if let Some(shot) = film.rows.and_then(|rows| rows.shots.get(&state.shot)) {
+                for (object, authored) in objects.iter().zip(&film.scene.objects) {
+                    if !authored.hidden && shot.bodies.contains_key(&object.name) {
+                        seen.extend(json(&(&object.name, &object.pose)));
+                    }
+                }
+            }
             seen.push(u8::from(camera_rests(light, &time.strikes, state)));
             // They are found anew in each sample, because a track may turn them. Two cameras that give the same light
             // here need not do so there, for its height has a limit.
@@ -737,4 +752,48 @@ fn thing<'a>(
         uses,
         points,
     })
+}
+
+#[cfg(test)]
+mod performance_identity_tests {
+    use super::*;
+    use crate::{Pictures, Quality};
+    use rendom_core::{Column, FilmTime, FrameRate, Table, math::UPRIGHT};
+    use rendom_scene::{Performed, SceneId};
+    use std::sync::Arc;
+
+    #[test]
+    fn row_between_shutter_samples_only_changes_frames_that_read_it() {
+        let scene = Scene::read("scene.json", include_str!("../../../tests/fixtures/first/scene.json")).unwrap();
+        let mut time = FilmTime::read("time.json", include_str!("../../../tests/fixtures/first/time.json")).unwrap();
+        time.rate = FrameRate::new(100, 1).unwrap();
+        let shot = &scene.shots[0];
+        let first = shot.from.resolve(&time.strikes).unwrap();
+        let end = shot.to.resolve(&time.strikes).unwrap();
+        let known = end - Tick(1);
+        let count = (known.0.div_euclid(400) + 2) as usize;
+        let name = Name::new("still_box").unwrap();
+        let rows = |x| {
+            let mut places = vec![[0.0, 0.6, 0.7]; count];
+            places[240][0] = x;
+            let table = Table::default()
+                .with("place", Column::Vec3(places))
+                .with("turn", Column::Turn(vec![UPRIGHT; count]))
+                .with("scale", Column::Vec3(vec![[1.0; 3]; count]));
+            Performance {
+                of: SceneId { rev: 1, digest: Digest::of(b"scene") },
+                shots: BTreeMap::from([(shot.name.clone(), Arc::new(Performed {
+                    first, known, end: Some(end), bodies: BTreeMap::from([(name.clone(), table)]),
+                    channels: BTreeMap::new(), events: Table::default(), events_since: Tick(0),
+                }))]),
+            }
+        };
+        let quality = Quality { samples: 8, ..Quality::named(Quality::DEFAULT).unwrap() };
+        let inputs = FrameInputs { frame: 0, scene: &scene, time: &time, shaders: &[], quality: &quality,
+            caches: &[], pictures: Pictures::none(), engine: "test", tracing: "test" };
+        let before = inputs.identities_with_rows(Some(&rows(0.0)), 198..202).unwrap();
+        let after = inputs.identities_with_rows(Some(&rows(2.0)), 198..202).unwrap();
+        let changed: Vec<_> = (198..202).zip(before.iter().zip(&after)).filter_map(|(frame, (a, b))| (a != b).then_some(frame)).collect();
+        assert_eq!(changed, [199, 200]);
+    }
 }

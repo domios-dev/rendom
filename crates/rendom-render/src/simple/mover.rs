@@ -72,7 +72,7 @@ pub fn movers(
             .iter()
             .any(|group| group.graph.nodes.iter().any(inherits))
     {
-        let field = rendom_scene::wind_field(film.scene, &film.time.strikes)?.expect("scene wind");
+        let field = film.wind_field()?.expect("scene wind");
         Some(Arc::new(Air::with_field(shaders.gpu(), field)?))
     } else {
         None

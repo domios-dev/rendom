@@ -232,13 +232,18 @@ impl Film<'_> {
     }
 
     fn shot_at(&self, tick: Tick) -> Result<(&Shot, Tick), Error> {
-        shot_at(self.scene, &self.time.strikes, tick).map_err(|error| {
-            if self.rows.is_some() && error.code == "clock.outside" {
-                crate::rows::outside(tick)
-            } else {
-                error
+        match shot_at(self.scene, &self.time.strikes, tick) {
+            Err(error) if self.rows.is_some() && error.code == "clock.outside" => {
+                let rows = self.rows.expect("checked for performance");
+                if let Some(shot) = self.scene.shots.last()
+                    && rows.shots.get(&shot.name).is_some_and(|window| window.end.is_none() && tick >= window.first)
+                {
+                    return Ok((shot, Tick(i64::from(i32::MAX) + 1)));
+                }
+                Err(crate::rows::outside(tick))
             }
-        })
+            result => result,
+        }
     }
 
     /// Camera, objects and named channels from the same film tick.
@@ -478,6 +483,17 @@ pub fn wake_objects(scene: &Scene) -> impl Iterator<Item = &Object> {
 /// Resolve named wake motion using the same boxes as the scene. The resulting
 /// samples are reused by the CPU and card for arbitrary time queries.
 pub fn wind_field(scene: &Scene, strikes: &Strikes) -> Result<Option<WindField>, Error> {
+    wind_on(scene, strikes, None)
+}
+
+impl Film<'_> {
+    /// Resolve named wake motion from the same poses used for drawing.
+    pub fn wind_field(&self) -> Result<Option<WindField>, Error> {
+        wind_on(self.scene, &self.time.strikes, self.rows.map(|_| *self))
+    }
+}
+
+fn wind_on(scene: &Scene, strikes: &Strikes, film: Option<Film<'_>>) -> Result<Option<WindField>, Error> {
     let Some(wind) = &scene.wind else { return Ok(None) };
     let settings = wind.settings();
     let err = |message: String| Error::new(
@@ -508,7 +524,8 @@ pub fn wind_field(scene: &Scene, strikes: &Strikes) -> Result<Option<WindField>,
         if !wake_solid(object) {
             return Err(err(format!("wind wake object {name:?} needs one moving solid")));
         }
-        if is_static_rest_object(object) {
+        let performed = film.filter(|film| film.can_lead(object));
+        if is_static_rest_object(object) && performed.is_none() {
             tracks.push(WakeTrack::new(0.0, 1.0, vec![(object.at, object.body()); 2], object.yaw));
             continue;
         }
@@ -526,7 +543,23 @@ pub fn wind_field(scene: &Scene, strikes: &Strikes) -> Result<Option<WindField>,
         let count = end.0.max(0).div_euclid(step) + 2;
         let mut boxes = Vec::with_capacity(count as usize);
         for row in 0..count {
-            let at = space_at(object, strikes, Tick(row * step))??;
+            let tick = Tick(row * step);
+            let at = if let Some(film) = performed {
+                let mut held = None;
+                for shot in &scene.shots {
+                    let from = shot.from.resolve(strikes)?;
+                    let last = shot.to.resolve(strikes)? - Tick(1);
+                    if tick <= last {
+                        held = Some(tick.max(from));
+                        break;
+                    }
+                    held = Some(last);
+                }
+                let tick = held.unwrap_or(tick);
+                space_with_pose(object, strikes, tick, &film.pose_at(object, tick)?)??
+            } else {
+                space_at(object, strikes, tick)??
+            };
             boxes.push((at.middle, at.size));
         }
         tracks.push(WakeTrack::new(0.0, Tick(step).seconds() as f32, boxes, object.yaw));

@@ -252,7 +252,7 @@ impl Clouds {
         let wind = scene.wind.as_ref()
             .filter(|_| clouds.iter().any(|cloud| cloud.mover.asks_wind()))
             .map(|_| {
-                let field = rendom_scene::wind_field(scene, &film.time.strikes)?.expect("scene wind");
+                let field = film.wind_field()?.expect("scene wind");
                 let air = card_air::Air::with_field(shaders.gpu(), field)?;
                 let bake = if air.has_sources() && clouds.iter().any(|cloud| cloud.mover.has_wind_puffs()) {
                     Some(shaders.kernel(&card_air::bake_source())?)

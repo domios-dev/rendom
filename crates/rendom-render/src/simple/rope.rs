@@ -213,6 +213,7 @@ impl Rig {
                 .as_slice(),
             ),
         ]);
+        let key = crate::simple::cloth::row_history_key(film, &state.shot, key);
         let directory = rendom_shader::default_cache_dir().join("cloth");
         let links = usize::from(self.spec.links);
         let steps = ((end.0 - start.0).max(0) + STEP - 1) / STEP;
@@ -230,9 +231,10 @@ impl Rig {
         for shot in &mut poses.shots {
             shot.camera.truncate(1);
         }
-        let field = rendom_scene::wind_field(scene, strikes)?;
+        let field = film.wind_field()?;
         let floor = field.as_ref().map_or(0.0, |field| field.settings.ground);
-        let read = |tick| -> Result<_, Error> {
+        let read = |tick: Tick| -> Result<_, Error> {
+            let tick = if film.rows.is_some() { tick.min(end - Tick(1)) } else { tick };
             let state = (crate::parts::Film { scene: &poses, ..film }).state_at(tick)?;
             let from = pin(&state, &self.spec.from)?;
             let to = self
@@ -250,7 +252,7 @@ impl Rig {
         };
         let (from, to, mut boxes) = read(start)?;
         let moving = used.iter().any(|object| {
-            object
+            (film.rows.is_some() && film.can_lead(object)) || object
                 .pieces()
                 .is_some_and(|(_, graph)| !graph.nodes.is_empty())
         });
