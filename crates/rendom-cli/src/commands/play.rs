@@ -21,6 +21,7 @@ mod timeline;
 mod together;
 mod track;
 mod transport;
+mod trace;
 mod window;
 
 use crate::commands::draw::{resolve_frame, resolve_quality};

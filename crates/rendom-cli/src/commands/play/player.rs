@@ -19,6 +19,7 @@ use super::jobs_ui::{JobsPopover, JobsUiAction, WorkBar};
 use super::path::{CameraPath, KeyPart, ObjectPath};
 use super::prefetch::Prefetch;
 use super::track::{KeyTrack, KeyTrackData, TRACK_HEIGHT, TrackKey, TrackTarget};
+use super::trace;
 use super::transport::NextAction;
 use crate::commands::cache::raster::Form;
 
@@ -424,7 +425,11 @@ fn draw(renderer: &mut Renderer, job: Job) -> Result<Picture, Error> {
     } else {
         renderer.start(job.frame)
     }?;
-    finish(renderer, started, job, now)
+    let submitted = Instant::now();
+    let picture = finish(renderer, started, job, now)?;
+    trace::event("draw", format_args!("frame={} start_ms={:.3} finish_ms={:.3} gpu_ms={:.3}",
+        job.frame, trace::millis(submitted - now), trace::millis(submitted.elapsed()), picture.gpu_ms));
+    Ok(picture)
 }
 
 fn finish(
@@ -479,7 +484,13 @@ impl Pending {
             let at_wrap = timing.slot.zip(timing.loop_len).is_some_and(|(slot, len)| slot % len == 0);
             if at_wrap { Duration::ZERO } else { Duration::from_secs_f64(0.018 / timing.speed) }
         });
-        self.cancelled || (now >= *release && self.scheduled.is_none_or(|(_, date)| now + lead >= date))
+        let ready = self.cancelled || (now >= *release && self.scheduled.is_none_or(|(_, date)| now + lead >= date));
+        if ready && trace::enabled() && !self.cancelled {
+            let finished_at = *release - self.delay;
+            trace::event("ready", format_args!("frame={} request_to_ready_ms={:.3} hold_ms={:.3}",
+                self.job.frame, trace::millis(finished_at - self.began), trace::millis(now - finished_at)));
+        }
+        ready
     }
 }
 
@@ -1169,6 +1180,7 @@ impl Displayed {
                 self.bottom_space,
             ));
             presenter.submit(Present {
+                submitted: trace::enabled().then(Instant::now),
                 picture: self.latest.clone(),
                 quality: self.latest_quality.clone(),
                 size: (self.size.0 as u32, self.size.1 as u32),
@@ -4249,12 +4261,13 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         std::thread::sleep(WAIT_STEP);
     }
 
+    trace::event("close", format_args!("window loop exited"));
     for reply in replies.into_iter().chain(pending_control.into_values()) {
         control::reply(reply.socket, Err(stopped()));
     }
     let sound_state = sound.as_ref().map(|s| stats.sound_state(s, &clock, Instant::now()));
     if let Some(sound) = sound {
-        sound.finish(&clock);
+        trace::close("sound", || sound.finish(&clock));
     }
     if let Some(path) = window_config {
         save_size(&path, windowed_size);
@@ -4262,14 +4275,14 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     drop(pending);
     drop(native);
     if let Some(candidate) = candidate {
-        candidate.worker.shutdown();
+        trace::close("candidate", || candidate.worker.shutdown());
     }
-    worker.shutdown();
+    trace::close("foreground", || worker.shutdown());
     let thumb_ms = prefetch.thumbnail_ms.clone();
     let hover_ms = prefetch.hover_ms.clone();
-    drop(presenter);
-    drop(window);
-    let cache_state = prefetch.shutdown();
+    trace::close("presenter", || drop(presenter));
+    trace::close("window", || drop(window));
+    let cache_state = trace::close("background", || prefetch.shutdown());
     gpu.check().map_err(rendom_render::error::of_card)?;
     let wall_s = clock.elapsed(Instant::now()).as_secs_f64();
     let shown_count = clock.shown();

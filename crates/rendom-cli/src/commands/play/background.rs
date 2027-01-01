@@ -99,7 +99,7 @@ impl Work {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Thumbnail,
     Keep,
@@ -255,6 +255,7 @@ impl Background {
                 } else {
                     Pixels::Rgba8
                 };
+                let close_plant = super::trace::close_plant();
                 loop {
                     if let Some(latest) = writer.as_ref().and_then(Writer::inventory) {
                         inventory = latest;
@@ -270,6 +271,10 @@ impl Background {
                     };
                     let kind = request.work.kind();
                     let began = Instant::now();
+                    if !close_plant.is_zero() {
+                        super::trace::event("plant-start", format_args!("frame={} kind={kind:?}", request.frame));
+                        std::thread::sleep(close_plant);
+                    }
                     let key = keys.get(&request.frame).copied();
                     let read = |key, kind| {
                         disk.as_ref()
@@ -554,6 +559,8 @@ impl Background {
                             }
                         }
                     })();
+                    super::trace::event("background-work", format_args!("frame={} kind={kind:?} ms={:.3}",
+                        request.frame, super::trace::millis(began.elapsed())));
                     let _ = update.send(Update::Card(card_limit(&gpu)));
                     let result = if cancelled(&request.stop) {
                         Err(interrupted())

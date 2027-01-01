@@ -1794,6 +1794,7 @@ mod native {
     const UPDATE: u32 = 0x0020 | 0x0004 | 0x0010;
     const WM_SIZE: u32 = 0x0005;
     const WM_ACTIVATE: u32 = 0x0006;
+    const WM_CLOSE: u32 = 0x0010;
     const WM_ERASEBKGND: u32 = 0x0014;
     const WM_TIMER: u32 = 0x0113;
     const WM_MOUSEMOVE: u32 = 0x0200;
@@ -1951,6 +1952,10 @@ mod native {
             state.busy = false;
         };
         match msg {
+            WM_CLOSE => {
+                super::super::trace::event("wm-close", format_args!("received"));
+                unsafe { CallWindowProcW(state.prev_proc, window, msg, wparam, lparam) }
+            }
             WM_ACTIVATE if (wparam & 0xffff) != 0 => {
                 state.posted_active = false;
                 state.posted_mouse = None;

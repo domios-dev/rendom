@@ -1,6 +1,7 @@
 use super::player::Picture;
 use super::sound::{PictureTime, Reading};
 use super::style::look::BACKGROUND;
+use super::trace;
 use rendom_core::{Error, Failure};
 use rendom_gpu::{Swapchain, Viewport};
 use std::io;
@@ -15,6 +16,7 @@ type Monitor = Arc<Mutex<Option<Reading>>>;
 type Transport = Arc<Mutex<Option<(Instant, bool)>>>;
 
 pub(super) struct Present {
+    pub submitted: Option<Instant>,
     pub picture: Picture,
     pub quality: String,
     pub size: (u32, u32),
@@ -109,6 +111,10 @@ impl Presenter {
                         Ok(true) => {
                             let at = Instant::now();
                             let elapsed = at - start;
+                            if let Some(submitted) = job.submitted {
+                                trace::event("present", format_args!("queue_ms={:.3} call_ms={:.3}",
+                                    trace::millis(start - submitted), trace::millis(elapsed)));
+                            }
                             if gate.is_some() {
                                 present_time = (present_time * 7 + elapsed) / 8;
                             }
