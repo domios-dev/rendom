@@ -49,6 +49,33 @@ pub struct Touch {
     pub up: Vec3,
     pub thing: ObjectId,
     pub look: Option<Name>,
+    /// Distance travelled along the query in metres before contact.
+    pub distance_m: f32,
+    /// Share of the requested travel at contact, before any capsule clearance is applied.
+    pub share: f32,
+}
+
+/// Whether geometry bounds an interior. Open and alpha-cut surfaces still answer surface queries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Enclosure {
+    /// Bounds an interior with outward-facing authored triangles.
+    Closed,
+    /// A closed mesh whose authored winding points inward.
+    Reversed,
+    /// A surface without a reliably defined interior.
+    Open,
+    /// A surface with an alpha mask that can cut the shell.
+    Cut,
+}
+
+impl Enclosure {
+    fn outward(self) -> Option<f32> {
+        match self {
+            Self::Closed => Some(1.0),
+            Self::Reversed => Some(-1.0),
+            Self::Open | Self::Cut => None,
+        }
+    }
 }
 
 enum Shape {
@@ -73,6 +100,7 @@ pub struct Solid {
     objects: Vec<Object>,
     meshes: Vec<Triangles>,
     names: BTreeMap<Name, Option<usize>>,
+    groups: BTreeMap<Name, Vec<usize>>,
     left_out: Vec<Name>,
     rest_rows: Vec<usize>,
     rest_tree: Bvh,
@@ -90,7 +118,7 @@ enum Presence {
 pub struct Here<'a> {
     solid: &'a Solid,
     poses: Vec<Presence>,
-    unavailable: Option<usize>,
+    unavailable: Vec<(usize, Option<Aabb>)>,
     rows: Vec<usize>,
     tree: Bvh,
 }
@@ -101,6 +129,7 @@ impl Solid {
             objects: Vec::new(),
             meshes: Vec::new(),
             names: BTreeMap::new(),
+            groups: BTreeMap::new(),
             left_out: Vec::new(),
             rest_rows: Vec::new(),
             rest_tree: Bvh::default(),
@@ -181,10 +210,7 @@ impl Solid {
                 solid.left_out.push(object.name.clone());
             }
         }
-        for group in &scene.groups {
-            solid.names.insert(group.name.clone(), None);
-            solid.left_out.push(group.name.clone());
-        }
+        solid.groups = prepare_groups(scene, &solid.names);
         // Keep authored rest bounds across frames. At a tick, only changed poses need new leaves.
         let mut bounds = Vec::with_capacity(solid.objects.len());
         for (row, object) in solid.objects.iter().enumerate() {
@@ -197,10 +223,10 @@ impl Solid {
         Ok(solid)
     }
 
-    pub fn at<'a>(&'a self, state: &'a FrameState) -> Here<'a> {
+    pub fn at(&self, state: &FrameState) -> Here<'_> {
         let mut rows = Vec::with_capacity(self.objects.len());
         let mut bounds = Vec::with_capacity(self.objects.len());
-        let mut unavailable = None;
+        let mut unavailable = Vec::new();
         let poses = self
             .objects
             .iter()
@@ -211,14 +237,14 @@ impl Solid {
                     .get(object.row)
                     .filter(|at| at.id == object.id);
                 let Some(space) = at.and_then(|at| at.space().ok()) else {
-                    unavailable.get_or_insert(index);
+                    unavailable.push((index, None));
                     return Presence::Unavailable;
                 };
                 if space.size.contains(&0.0) {
                     return Presence::Absent;
                 }
                 if !present(space) {
-                    unavailable.get_or_insert(index);
+                    unavailable.push((index, None));
                     return Presence::Unavailable;
                 }
                 if space == object.rest {
@@ -242,6 +268,46 @@ impl Solid {
     pub fn left_out(&self) -> &[Name] {
         &self.left_out
     }
+
+    /// Describes whether an individual object's geometry supports an inside test.
+    pub fn enclosure(&self, name: &Name) -> Result<Enclosure, Error> {
+        let row = self.names.get(name).ok_or_else(|| unknown(name))?;
+        let row = row.ok_or_else(|| cannot(name))?;
+        Ok(match self.objects[row].shape {
+            Shape::Box => Enclosure::Closed,
+            Shape::Mesh { mesh, .. } => self.meshes[mesh].enclosure(),
+        })
+    }
+}
+
+fn prepare_groups(
+    scene: &Scene,
+    objects: &BTreeMap<Name, Option<usize>>,
+) -> BTreeMap<Name, Vec<usize>> {
+    let groups: BTreeMap<_, _> = scene
+        .groups
+        .iter()
+        .map(|group| (&group.name, &group.members))
+        .collect();
+    groups
+        .iter()
+        .map(|(&name, &members)| {
+            let mut pending: Vec<_> = members.iter().collect();
+            let mut seen = HashSet::new();
+            let mut rows = Vec::new();
+            while let Some(member) = pending.pop() {
+                if seen.insert(member) {
+                    if let Some(children) = groups.get(member) {
+                        pending.extend(children.iter());
+                    } else if let Some(Some(row)) = objects.get(member) {
+                        rows.push(*row);
+                    }
+                }
+            }
+            rows.sort_unstable();
+            (name.clone(), rows)
+        })
+        .collect()
 }
 
 fn present(space: WorldBox) -> bool {
@@ -260,6 +326,15 @@ fn world_bounds(space: WorldBox) -> Aabb {
 }
 
 impl Here<'_> {
+    /// Static omissions and rigid objects with unavailable poses at this tick.
+    pub fn left_out(&self) -> impl Iterator<Item = &Name> {
+        self.solid.left_out.iter().chain(
+            self.unavailable
+                .iter()
+                .map(|(row, _)| &self.solid.objects[*row].name),
+        )
+    }
+
     fn space(&self, row: usize) -> Option<WorldBox> {
         match self.poses[row] {
             Presence::Rest => Some(self.solid.objects[row].rest),
@@ -280,32 +355,69 @@ impl Here<'_> {
         !rest_tree || matches!(self.poses[row], Presence::Rest)
     }
 
-    pub fn below(&self, place: Vec3, most: f32, what: What<'_>) -> Result<Option<Touch>, Error> {
-        self.ray(place, [0.0, 0.0, -1.0], most, what)
+    /// A point already on a floor can ask for that same floor again. The
+    /// endpoints admit small rounding errors based on scene coordinates.
+    pub fn below(
+        &self,
+        mut place: Vec3,
+        most: f32,
+        what: What<'_>,
+    ) -> Result<Option<Touch>, Error> {
+        if !most.is_finite() || most < 0.0 {
+            return Err(bad_query("give a finite distance of at least zero"));
+        }
+        let z = place[2];
+        place[2] += precision(place).max(0.0001);
+        let lift = place[2] - z;
+        let hit = self.ray(place, [0.0, 0.0, -1.0], most + 2.0 * lift, what)?;
+        Ok(hit.map(|mut hit| {
+            hit.distance_m = (hit.distance_m - lift).clamp(0.0, most);
+            hit.share = if most > 0.0 {
+                hit.distance_m / most
+            } else {
+                0.0
+            };
+            hit
+        }))
     }
 
     pub fn between(&self, from: Vec3, to: Vec3, what: What<'_>) -> Result<Option<Touch>, Error> {
         self.ray(from, sub(to, from), 1.0, what)
     }
 
-    fn named(&self, what: What<'_>) -> Result<Option<usize>, Error> {
+    fn named(&self, what: What<'_>) -> Result<Option<&[usize]>, Error> {
         let What::Only(name) = what else {
-            return self
-                .unavailable
-                .map_or(Ok(None), |row| Err(cannot(&self.solid.objects[row].name)));
+            return Ok(None);
         };
-        let index = self.solid.names.get(name).ok_or_else(|| {
-            Error::new(
-                Failure::NotFound,
-                "solid.unknown",
-                format!("no thing named \"{name}\""),
-                "rendom scene show",
-            )
-        })?;
+        if let Some(rows) = self.solid.groups.get(name) {
+            return if rows.is_empty() {
+                Err(cannot(name))
+            } else {
+                Ok(Some(rows))
+            };
+        }
+        let index = self.solid.names.get(name).ok_or_else(|| unknown(name))?;
         match index {
-            Some(index) if !matches!(self.poses[*index], Presence::Unavailable) => Ok(Some(*index)),
+            Some(index) if !matches!(self.poses[*index], Presence::Unavailable) => {
+                Ok(Some(std::slice::from_ref(index)))
+            }
             _ => Err(cannot(name)),
         }
+    }
+
+    fn check_unavailable(
+        &self,
+        named: Option<&[usize]>,
+        meets: impl Fn(&Aabb) -> bool,
+    ) -> Result<(), Error> {
+        for (row, last) in &self.unavailable {
+            if named.is_none_or(|rows| rows.binary_search(row).is_ok())
+                && last.as_ref().is_some_and(&meets)
+            {
+                return Err(cannot(&self.solid.objects[*row].name));
+            }
+        }
+        Ok(())
     }
 
     fn ray(
@@ -325,10 +437,17 @@ impl Here<'_> {
             return Ok(None);
         }
         let ray = Ray::new(from.into(), way.into());
+        self.check_unavailable(named, |bounds| {
+            bounds.cast_local_ray(&ray, most, true).is_some()
+        })?;
         let hit = match named {
-            Some(row) => self
-                .ray_object(row, &ray, most, what)
-                .map(|surface| (row, surface)),
+            Some(rows) => rows
+                .iter()
+                .filter_map(|&row| {
+                    self.ray_object(row, &ray, most, what)
+                        .map(|surface| (row, surface))
+                })
+                .min_by(|a, b| a.1.share.total_cmp(&b.1.share)),
             None => {
                 let best = Cell::new(None::<(usize, Surface)>);
                 for (tree, rows, rest) in self.trees() {
@@ -350,7 +469,20 @@ impl Here<'_> {
                 best.into_inner()
             }
         };
-        Ok(hit.map(|(row, surface)| self.touch(row, ray.point_at(surface.share), surface)))
+        let metres = ray.dir.length();
+        Ok(hit.map(|(row, surface)| {
+            self.touch(
+                row,
+                ray.point_at(surface.share),
+                surface,
+                metres * surface.share,
+                if most > 0.0 {
+                    surface.share / most
+                } else {
+                    0.0
+                },
+            )
+        }))
     }
 
     fn ray_object(&self, row: usize, ray: &Ray, most: f32, what: What<'_>) -> Option<Surface> {
@@ -379,7 +511,14 @@ impl Here<'_> {
         }
     }
 
-    fn touch(&self, row: usize, place: Vector, surface: Surface) -> Touch {
+    fn touch(
+        &self,
+        row: usize,
+        place: Vector,
+        surface: Surface,
+        distance_m: f32,
+        share: f32,
+    ) -> Touch {
         let object = &self.solid.objects[row];
         let override_look = match (&object.shape, surface.part) {
             (Shape::Mesh { looks, .. }, Some(part)) => looks[part].as_ref(),
@@ -390,8 +529,15 @@ impl Here<'_> {
             up: surface.up,
             thing: object.id,
             look: override_look.or(object.look.as_ref()).cloned(),
+            distance_m,
+            share,
         }
     }
+}
+
+fn precision(place: Vec3) -> f32 {
+    let largest = place.into_iter().map(f32::abs).fold(0.0, f32::max);
+    (2.0 * (largest.next_up() - largest)).max(1.0e-6)
 }
 
 #[derive(Clone, Copy)]
@@ -431,5 +577,14 @@ fn cannot(name: &Name) -> Error {
         "solid.cannot",
         format!("\"{name}\" has no rigid surface available at this moment"),
         format!("rendom scene show {name}"),
+    )
+}
+
+fn unknown(name: &Name) -> Error {
+    Error::new(
+        Failure::NotFound,
+        "solid.unknown",
+        format!("no thing named \"{name}\""),
+        "rendom scene show",
     )
 }

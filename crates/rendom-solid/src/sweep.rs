@@ -1,5 +1,5 @@
-use super::{Error, Failure, Here, Shape, Surface, Touch, Vec3, What, WorldBox, bad_query};
-use parry3d::bounding_volume::Aabb;
+use super::{Error, Here, Shape, Surface, Touch, Vec3, What, WorldBox, bad_query, precision};
+use parry3d::bounding_volume::{Aabb, BoundingVolume};
 use parry3d::math::{Pose, Vector};
 use parry3d::query::{Ray, ShapeCastOptions, cast_shapes, contact};
 use parry3d::shape::{Capsule as ParryCapsule, Cuboid, Shape as ParryShape, Triangle};
@@ -14,15 +14,19 @@ pub struct Capsule {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hit {
-    /// Share of the segment reached. Zero means the capsule meets the surface at its start.
+    /// Share reached with clearance before contact. Zero can also mean initial overlap.
     pub share: f32,
+    /// The actual contact and its share before clearance is applied.
     pub touch: Touch,
 }
 
 struct Cast {
-    axis: [Vector; 2],
+    foot: Vector,
+    up: Vector,
     way: Vector,
     radius: f32,
+    height: f32,
+    tolerance: f32,
 }
 
 struct Impact {
@@ -34,10 +38,13 @@ struct Impact {
 #[derive(Default)]
 struct First {
     hit: Option<Impact>,
-    uncertain: Option<(usize, f32)>,
 }
 
 impl Here<'_> {
+    /// Cast an upright capsule. It stops at least a millimetre short along the
+    /// contact normal where the path allows. Alpha-cut triangles act as whole
+    /// faces in a sweep. Interior overlap is determined for boxes and closed
+    /// meshes. An open or alpha-cut mesh supplies surface contacts only.
     pub fn sweep(
         &self,
         body: Capsule,
@@ -58,14 +65,20 @@ impl Here<'_> {
             ));
         }
         let cast = Cast {
-            axis: [body.radius, body.height - body.radius]
-                .map(|z| Vector::from_array(from) + Vector::Z * z),
+            foot: Vector::from_array(from),
+            up: Vector::Z,
             way: way.into(),
             radius: body.radius,
+            height: body.height,
+            tolerance: precision(from).max(precision(to)),
         };
+        let bounds = cast.bounds(Vector::ONE, 1.0);
+        self.check_unavailable(named, |last| last.intersects(&bounds))?;
         let mut first = First::default();
-        if let Some(row) = named {
-            self.cast_object(row, &cast, what, &mut first);
+        if let Some(rows) = named {
+            for &row in rows {
+                self.cast_object(row, &cast, what, &mut first);
+            }
         } else {
             'trees: for (tree, rows, rest) in self.trees() {
                 for leaf in tree.intersect_aabb(&cast.bounds(Vector::ONE, first.limit())) {
@@ -79,25 +92,23 @@ impl Here<'_> {
                 }
             }
         }
-        if let Some((row, share)) = first.uncertain
-            && first
-                .hit
-                .as_ref()
-                .is_none_or(|hit| share < hit.surface.share)
-        {
-            let name = &self.solid.objects[row].name;
-            return Err(Error::new(
-                Failure::Refused,
-                "solid.cannot",
-                format!(
-                    "the capsule meets an alpha-cut edge on \"{name}\" whose clearance is unavailable"
+        Ok(first.hit.map(|hit| {
+            let approach = -cast.way.dot(Vector::from_array(hit.surface.up));
+            let share = if approach > 0.0 {
+                (hit.surface.share - 0.001_f32.max(2.0 * cast.tolerance) / approach).max(0.0)
+            } else {
+                0.0
+            };
+            Hit {
+                share,
+                touch: self.touch(
+                    hit.row,
+                    hit.place,
+                    hit.surface,
+                    cast.way.length() * hit.surface.share,
+                    hit.surface.share,
                 ),
-                format!("rendom scene show {name}"),
-            ));
-        }
-        Ok(first.hit.map(|hit| Hit {
-            share: hit.surface.share,
-            touch: self.touch(hit.row, hit.place, hit.surface),
+            }
         }))
     }
 
@@ -106,32 +117,43 @@ impl Here<'_> {
             return;
         };
         let local = |v| Vector::from_array(rotate_back(space.turn, v));
+        // GJK's absolute tolerances apply in capsule radii, even for centimetre bodies.
+        // Subtract the world origin before adding the spine offsets.
+        let units = cast.radius;
+        let tolerance = cast
+            .tolerance
+            .max(precision(space.middle))
+            .max(precision(space.size));
         let cast = Cast {
-            axis: cast.axis.map(|p| local(sub(p.into(), space.middle))),
-            way: local(cast.way.into()),
-            radius: cast.radius,
+            foot: local(sub(cast.foot.into(), space.middle)) / units,
+            up: local([0.0, 0.0, 1.0]),
+            way: local(cast.way.into()) / units,
+            radius: cast.radius / units,
+            height: cast.height / units,
+            tolerance: (tolerance / units).max(1.0e-5),
         };
-        let size = Vector::from_array(space.size);
-        let capsule = ParryCapsule::new(cast.axis[0], cast.axis[1], cast.radius);
+        let tolerance = cast.tolerance;
+        let size = Vector::from_array(space.size) / units;
+        let [a, b] = cast.axis();
+        let capsule = ParryCapsule::new(a, b, cast.radius);
         match self.solid.objects[row].shape {
             Shape::Box => {
                 let half = size * 0.5;
-                let [a, b] = cast.axis;
                 let low = a.min(b) - cast.radius;
                 let high = a.max(b) + cast.radius;
                 // The whole capsule stays outside a supporting plane for this entire cast.
                 // This includes moving along a floor it only touches at the start.
                 if (0..3).any(|axis| {
-                    stays_outside(low[axis] - half[axis], cast.way[axis])
-                        || stays_outside(-half[axis] - high[axis], -cast.way[axis])
+                    stays_outside(low[axis] - half[axis], cast.way[axis], tolerance)
+                        || stays_outside(-half[axis] - high[axis], -cast.way[axis], tolerance)
                 }) {
                     return;
                 }
                 let box_shape = Cuboid::new(half);
                 if let Some((share, point, normal)) =
-                    cast_against(&capsule, cast.way, &box_shape, first.limit())
+                    cast_against(&capsule, cast.way, &box_shape, first.limit(), tolerance)
                 {
-                    first.keep(row, space, what, share, point, normal, None);
+                    first.keep(row, space, what, share, point * units, normal, None);
                 }
             }
             Shape::Mesh { mesh, .. } => {
@@ -143,35 +165,31 @@ impl Here<'_> {
                     let Some(up) = triangle.normal() else {
                         continue;
                     };
-                    let ends = cast.axis.map(|p| up.dot(p - a));
+                    let ends = cast.axis().map(|p| up.dot(p - a));
                     let distance = ends[0].min(ends[1]) - cast.radius;
                     let other_side = -ends[0].max(ends[1]) - cast.radius;
                     let along = up.dot(cast.way);
-                    if stays_outside(distance, along) || stays_outside(other_side, -along) {
+                    if stays_outside(distance, along, tolerance)
+                        || stays_outside(other_side, -along, tolerance)
+                    {
                         continue;
                     }
                     if let Some((share, point, normal)) =
-                        cast_against(&capsule, cast.way, &triangle, first.limit())
+                        cast_against(&capsule, cast.way, &triangle, first.limit(), tolerance)
                     {
                         let part = mesh.parts[index] as usize;
-                        if mesh.cut(part) && !mesh.there(index, barycentric(a, b, c, point)) {
-                            if first.uncertain.is_none_or(|(_, old)| share < old) {
-                                first.uncertain = Some((row, share));
-                            }
-                        } else {
-                            first.keep(row, space, what, share, point, normal, Some(part));
-                        }
+                        first.keep(row, space, what, share, point * units, normal, Some(part));
                     }
                     if first.limit() == 0.0 {
                         return;
                     }
                 }
                 // A capsule wholly within a closed shell cannot touch a triangle at its start.
-                let middle = (cast.axis[0] + cast.axis[1]) * 0.5;
-                let local_up = local([0.0, 0.0, 1.0]) / size;
-                let ray = Ray::new(middle / size, local_up);
+                let middle = (a + b) * 0.5;
+                let direction = local([0.239, 0.417, 1.0]) / size;
+                let ray = Ray::new(middle / size, direction);
                 if let Some((distance, normal, part)) = mesh.inside(&ray) {
-                    let point = ray.point_at(distance) * size;
+                    let point = ray.point_at(distance) * size * units;
                     first.keep(row, space, what, 0.0, point, normal / size, Some(part));
                 }
             }
@@ -180,8 +198,12 @@ impl Here<'_> {
 }
 
 impl Cast {
+    fn axis(&self) -> [Vector; 2] {
+        [self.radius, self.height - self.radius].map(|z| self.foot + self.up * z)
+    }
+
     fn bounds(&self, size: Vector, through: f32) -> Aabb {
-        let [a, b] = self.axis.map(|p| p / size);
+        let [a, b] = self.axis().map(|p| p / size);
         let extent = Vector::splat(self.radius) / size;
         let way = self.way * through / size;
         Aabb::new(
@@ -226,8 +248,8 @@ impl First {
     }
 }
 
-fn stays_outside(gap: f32, advance: f32) -> bool {
-    gap >= -1.0e-6 && advance >= 0.0
+fn stays_outside(gap: f32, advance: f32, tolerance: f32) -> bool {
+    gap >= -tolerance && advance >= -tolerance
 }
 
 fn cast_against(
@@ -235,6 +257,7 @@ fn cast_against(
     way: Vector,
     surface: &dyn ParryShape,
     limit: f32,
+    tolerance: f32,
 ) -> Option<(f32, Vector, Vector)> {
     let identity = Pose::identity();
     let options = ShapeCastOptions::with_max_time_of_impact(limit);
@@ -252,23 +275,12 @@ fn cast_against(
         // Numerical contact at the feet must still allow a body to slide along the floor.
         let overlap = contact(&identity, surface, &identity, capsule, 0.0)
             .expect("a triangle or cuboid supports capsule contact");
-        if let Some(overlap) = overlap.filter(|touch| touch.dist < -1.0e-5) {
+        if let Some(overlap) = overlap.filter(|touch| touch.dist < -tolerance) {
             return Some((0.0, overlap.point1, overlap.normal1));
         }
-        if way.dot(hit.normal1) >= -1.0e-5 * way.length() {
+        if way.dot(hit.normal1) >= -tolerance {
             return None;
         }
     }
     Some((hit.time_of_impact, hit.witness1, hit.normal1))
-}
-
-fn barycentric(a: Vector, b: Vector, c: Vector, point: Vector) -> [f32; 3] {
-    let ab = b - a;
-    let ac = c - a;
-    let ap = point - a;
-    let normal = ab.cross(ac);
-    let normal_sq = normal.length_squared();
-    let u = ap.cross(ac).dot(normal) / normal_sq;
-    let v = ab.cross(ap).dot(normal) / normal_sq;
-    [1.0 - u - v, u, v]
 }

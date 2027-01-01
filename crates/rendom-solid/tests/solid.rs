@@ -78,19 +78,6 @@ fn the_surface_at_each_moment_reports_name_place_and_lean() {
             .thing,
         name("stone").object_id()
     );
-
-    let mut incomplete = cut.clone();
-    incomplete.objects.pop();
-    incomplete.objects.pop();
-    let here = solid.at(&incomplete);
-    let fault = here.below([5.0, 0.0, 3.0], 3.0, What::Ground).unwrap_err();
-    assert_eq!(fault.code, "solid.cannot");
-    assert!(fault.message.contains("ramp"));
-    assert!(
-        here.below([0.0, 0.0, 2.0], 2.0, What::Only(&name("stone")))
-            .unwrap()
-            .is_some()
-    );
 }
 
 #[test]
@@ -230,7 +217,391 @@ fn alpha_cut_and_zero_scale_have_holes() {
     };
     assert!(trace(&here, -0.5).is_some());
     assert!(trace(&here, 0.5).is_none());
+    assert_eq!(
+        solid.enclosure(&only).unwrap(),
+        rendom_solid::Enclosure::Cut
+    );
+    let hit = here
+        .sweep(BODY, [0.5, -1.0, 0.0], [0.5, 1.0, 0.0], What::Walls)
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.touch.thing, only.object_id());
     scene.objects[0].size = [0.0; 3];
     let off = state_at(&scene, &Strikes::default(), Tick(48_000)).unwrap();
     assert!(trace(&solid.at(&off), -0.5).is_none());
+}
+
+fn fixtures() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+}
+
+fn mesh_object(name: &str, file: &str, at: [f32; 3], size: [f32; 3]) -> String {
+    let bytes = rendom_mesh::Bytes::read(&fixtures().join(file)).unwrap();
+    let digest = rendom_mesh::digest(&bytes);
+    format!(
+        r#"{{"name":"{name}","class":"free","at":{at:?},"size":{size:?},
+        "build":{{"kind":"mesh","file":"{file}","digest":"{digest}"}}}}"#
+    )
+}
+
+#[test]
+fn seams_and_corners_stay_solid_through_translation_and_scale() {
+    for (shift, scale) in [(0.0, 1.0), (0.1, 1.0), (0.0, 1.3), (0.1, 1.3)] {
+        let side = 9.6 * scale;
+        let scene = scene(&mesh_object(
+            "tiles",
+            "review_floor.gltf",
+            [shift, shift, 0.5],
+            [side, side, 0.1],
+        ));
+        let solid = Solid::prepare(&scene, &fixtures()).unwrap();
+        let state = state_at(&scene, &Strikes::default(), Tick(0)).unwrap();
+        let here = solid.at(&state);
+        assert_eq!(
+            solid.enclosure(&name("tiles")).unwrap(),
+            rendom_solid::Enclosure::Open
+        );
+        for x in 1..16 {
+            for y in 1..16 {
+                let diagonals = (1..=24).map(|i| {
+                    let u = i as f32 / 29.0;
+                    (u, 1.0 - u)
+                });
+                for (u, v) in [(0.0, 0.0), (0.25, 0.0), (0.0, 0.7)]
+                    .into_iter()
+                    .chain(diagonals)
+                {
+                    let p = [
+                        shift + side * ((x as f32 + u) / 16.0 - 0.5),
+                        shift + side * ((y as f32 + v) / 16.0 - 0.5),
+                        2.0,
+                    ];
+                    let hit = here
+                        .below(p, 2.0, What::Ground)
+                        .unwrap()
+                        .unwrap_or_else(|| {
+                            panic!("lost floor at {p:?}; shift {shift}, scale {scale}")
+                        });
+                    assert!(hit.up[2] > 0.99999, "{hit:?}");
+                    assert!((hit.distance_m - 1.5).abs() < 1e-5);
+                    assert!((hit.share - 0.75).abs() < 1e-5);
+                    let under = here
+                        .between([p[0], p[1], 0.0], p, What::Walls)
+                        .unwrap()
+                        .unwrap();
+                    assert!(under.up[2] < -0.99999, "{under:?}");
+                }
+            }
+        }
+        let mut seed = 41_u32;
+        let mut draw = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        for _ in 0..20_000 {
+            let x = 1 + draw() % 14;
+            let y = 1 + draw() % 14;
+            let u = draw() as f32 / 16_777_216.0;
+            let p = [
+                shift + side * ((x as f32 + u) / 16.0 - 0.5),
+                shift + side * ((y as f32 + 1.0 - u) / 16.0 - 0.5),
+                2.0,
+            ];
+            assert!(
+                here.below(p, 2.0, What::Ground).unwrap().is_some(),
+                "lost diagonal at {p:?}; tile ({x}, {y}), u {u}, shift {shift}, scale {scale}"
+            );
+        }
+    }
+}
+
+#[test]
+fn closed_shells_count_crossings_and_correct_reversed_winding() {
+    let scene = scene(&mesh_object(
+        "shells",
+        "review_shells.gltf",
+        [0.0, 0.0, 3.5],
+        [2.0, 2.0, 7.0],
+    ));
+    let solid = Solid::prepare(&scene, &fixtures()).unwrap();
+    let state = state_at(&scene, &Strikes::default(), Tick(0)).unwrap();
+    let here = solid.at(&state);
+    assert_eq!(
+        solid.enclosure(&name("shells")).unwrap(),
+        rendom_solid::Enclosure::Reversed
+    );
+    for foot in [0.5, 4.5] {
+        let hit = here
+            .sweep(BODY, [0.0, 0.0, foot], [0.03, 0.0, foot], What::Walls)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.share, 0.0);
+        assert_eq!(hit.touch.thing, name("shells").object_id());
+        assert_eq!(hit.touch.up, [0.0, 0.0, 1.0]);
+    }
+    let short = Capsule {
+        radius: 0.1,
+        height: 0.3,
+    };
+    assert!(
+        here.sweep(short, [0.0, 0.0, 3.3], [0.03, 0.0, 3.3], What::Walls)
+            .unwrap()
+            .is_none()
+    );
+    let from_inside = here
+        .between([0.0, 0.0, 1.0], [0.0, 0.0, 3.5], What::Walls)
+        .unwrap()
+        .unwrap();
+    assert_eq!(from_inside.up, [0.0, 0.0, 1.0]);
+}
+
+#[test]
+fn capsule_contact_is_scale_independent_at_1_8_cm_18_cm_and_1_8_m() {
+    for scale in [0.01_f32, 0.1, 1.0] {
+        let scene = scene(&mesh_object(
+            "oblique",
+            "review_oblique.gltf",
+            [0.0, 0.13, 2.0].map(|x| x * scale),
+            [8.0, 0.6, 8.0].map(|x| x * scale),
+        ));
+        let solid = Solid::prepare(&scene, &fixtures()).unwrap();
+        let state = state_at(&scene, &Strikes::default(), Tick(0)).unwrap();
+        let here = solid.at(&state);
+        let body = Capsule {
+            radius: 0.3 * scale,
+            height: 1.8 * scale,
+        };
+        let norm = (1.0_f32 + 0.075_f32.powi(2) + 0.01125_f32.powi(2)).sqrt();
+        for row in 0..21 {
+            let x = -0.5 + row as f32 / 20.0;
+            let y = 0.1525 + 0.075 * x + 0.01125 * 0.3 - 0.3 * norm;
+            let expected = 0.5 * (y + 1.0);
+            let hit = here
+                .sweep(
+                    body,
+                    [x * scale, -scale, 0.0],
+                    [x * scale, scale, 0.0],
+                    What::Walls,
+                )
+                .unwrap()
+                .unwrap();
+            assert!(
+                (hit.touch.share - expected).abs() <= 0.00025,
+                "{scale} at {x}: expected {expected}, {hit:?}"
+            );
+            assert!(hit.share < hit.touch.share);
+        }
+
+        // The narrow opening only catches the round shoulder against the line
+        // where the wall ends. This is a shallow impact even at full scale.
+        let door_scene = crate::scene(&mesh_object(
+            "door",
+            "portal.gltf",
+            [0.0, 0.0, 1.5 * scale],
+            [4.0 * 0.59 / 0.61 * scale, 0.1 * scale, 3.0 * scale],
+        ));
+        let solid = Solid::prepare(&door_scene, &fixtures()).unwrap();
+        let state = state_at(&door_scene, &Strikes::default(), Tick(0)).unwrap();
+        let here = solid.at(&state);
+        for offset in 0..10 {
+            let x = offset as f32 * 0.001;
+            let across = 0.295 - x;
+            let expected = 0.5 * (1.0 - (0.3_f32.powi(2) - across * across).sqrt());
+            let hit = here
+                .sweep(
+                    body,
+                    [x * scale, -scale, 0.0],
+                    [x * scale, scale, 0.0],
+                    What::Walls,
+                )
+                .unwrap()
+                .unwrap();
+            assert!(
+                (hit.touch.share - expected).abs() <= 0.0007,
+                "{scale} at {x}: expected {expected}, {hit:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn walking_keeps_the_floor_and_slides_at_origin_and_two_kilometres() {
+    let angle = 20_f32.to_radians();
+    let height = 0.35;
+    let lift = BODY.radius * (angle.cos().recip() - 1.0);
+    for offset in [0.0, 2_000.0] {
+        let mut ramp = block(
+            "slope",
+            [offset + 5.0, offset + 100.0, 0.0],
+            [2.0, 240.0, 0.2],
+        );
+        ramp.pop();
+        ramp.push_str(r#","pitch":20}"#);
+        let scene = scene(
+            &[
+                block(
+                    "wall",
+                    [offset - 0.51, offset + 100.0, 1.5],
+                    [1.0, 240.0, 3.0],
+                ),
+                block("floor", [offset, offset + 100.0, -0.5], [3.0, 240.0, 1.0]),
+                ramp,
+                block(
+                    "lower",
+                    [offset + 9.0, offset + 100.0, height / 2.0],
+                    [2.0, 240.0, height],
+                ),
+                block(
+                    "upper",
+                    [offset + 8.0, offset + 100.0, height],
+                    [1.0, 240.0, height * 2.0],
+                ),
+            ]
+            .join(","),
+        );
+        let solid = Solid::prepare(&scene, &fixtures()).unwrap();
+        let state = state_at(&scene, &Strikes::default(), Tick(0)).unwrap();
+        let here = solid.at(&state);
+        for (start, stop, base) in [
+            (
+                [offset + 0.75, offset, 0.0],
+                [offset - 0.5, offset, 0.0],
+                "floor",
+            ),
+            (
+                [offset + 9.5, offset, height],
+                [offset + 8.1, offset, height],
+                "lower",
+            ),
+        ] {
+            let hit = here.sweep(BODY, start, stop, What::Walls).unwrap().unwrap();
+            assert!(
+                (hit.touch.share - hit.share) * (start[0] - stop[0]) >= 0.00099,
+                "{hit:?}"
+            );
+            let x = start[0] + (stop[0] - start[0]) * hit.share;
+            for step in 0..4000 {
+                let from = [x, offset + step as f32 * 0.05, start[2]];
+                let to = [x, offset + (step + 1) as f32 * 0.05, start[2]];
+                assert!(
+                    here.sweep(BODY, from, to, What::Walls).unwrap().is_none(),
+                    "{base} stopped at {from:?}"
+                );
+                let floor = here.below(to, 0.02, What::Ground).unwrap().unwrap();
+                assert_eq!(floor.thing, name(base).object_id());
+                assert_eq!(
+                    here.below(floor.place, 0.0, What::Ground)
+                        .unwrap()
+                        .unwrap()
+                        .thing,
+                    floor.thing
+                );
+            }
+        }
+        let foot = |step: u32| {
+            let y = offset + step as f32 * 0.05;
+            let ground = here
+                .below([offset + 5.0, y, 60.0], 120.0, What::Ground)
+                .unwrap()
+                .unwrap();
+            assert_eq!(ground.thing, name("slope").object_id());
+            assert_eq!(
+                here.below(ground.place, 0.0, What::Ground)
+                    .unwrap()
+                    .unwrap()
+                    .thing,
+                ground.thing
+            );
+            [offset + 5.0, y, ground.place[2] + lift]
+        };
+        let mut from = foot(0);
+        for step in 1..=4000 {
+            let to = foot(step);
+            let hit = here.sweep(BODY, from, to, What::Walls).unwrap();
+            assert!(hit.is_none(), "slope stopped at {from:?}: {hit:?}");
+            from = to;
+        }
+    }
+}
+
+#[test]
+fn a_group_selects_its_members_without_hiding_them() {
+    let mut scene = scene(
+        &[
+            block("near", [0.0, 0.0, 0.0], [1.0; 3]),
+            block("far", [0.0, 1.0, 0.0], [1.0; 3]),
+            block("outside", [0.0, -2.0, 0.0], [1.0; 3]),
+        ]
+        .join(","),
+    );
+    scene.groups = vec![
+        rendom_scene::Group {
+            name: name("inner"),
+            members: vec![name("near")],
+            scale: None,
+        },
+        rendom_scene::Group {
+            name: name("outer"),
+            members: vec![name("inner"), name("far"), name("near")],
+            scale: None,
+        },
+    ];
+    let solid = Solid::prepare(&scene, &fixtures()).unwrap();
+    let state = state_at(&scene, &Strikes::default(), Tick(0)).unwrap();
+    let here = solid.at(&state);
+    assert!(here.left_out().next().is_none());
+    let touch = here
+        .between(
+            [0.0, -4.0, 0.0],
+            [0.0, 3.0, 0.0],
+            What::Only(&name("outer")),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(touch.thing, name("near").object_id());
+    assert_eq!(touch.distance_m, 3.5);
+    assert_eq!(touch.share, 0.5);
+    let touch = here
+        .sweep(
+            BODY,
+            [0.0, -4.0, -0.5],
+            [0.0, 3.0, -0.5],
+            What::Only(&name("outer")),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(touch.touch.thing, name("near").object_id());
+}
+
+#[test]
+fn a_gpu_only_object_does_not_remove_the_other_ground() {
+    let original = include_str!("../../../tests/fixtures/first/scene.json");
+    let source = original.replace(
+        "\"field.slang\"}",
+        r#""field.slang", "operators": [{"name":"sink","about":"down","file":"sink.slang",
+            "reads":[{"name":"place","kind":"vec3"}],"writes":[{"name":"place","kind":"vec3"}],"parameters":{}}]}"#,
+    );
+    let start = source.find(r#""operators": [{"name": "fly""#).unwrap();
+    let end = start + source[start..].find("}}]").unwrap() + 3;
+    let scene = Scene::read("scene.json", &format!("{}{}{}", &source[..start],
+        r#""operators":[{"name":"down","operator":"sink"},{"name":"still","operator":"stop","inputs":["down"],"set":{"at":"box.hit"}}]"#,
+        &source[end..]
+    )).unwrap();
+    let mut strikes = Strikes::default();
+    strikes.0.insert(name("box.hit"), Tick(48_000));
+    strikes.0.insert(name("cut"), Tick(96_000));
+    let solid = Solid::prepare(&scene, &fixtures()).unwrap();
+    let state = state_at(&scene, &strikes, Tick(0)).unwrap();
+    let here = solid.at(&state);
+    let fly = name("flying_box");
+    assert!(here.left_out().any(|name| *name == fly));
+    let place = [0.9, 0.6, 4.0];
+    assert_eq!(
+        here.below(place, 5.0, What::Ground).unwrap().unwrap().thing,
+        name("still_box").object_id()
+    );
+    assert_eq!(
+        here.below(place, 5.0, What::Only(&fly)).unwrap_err().code,
+        "solid.cannot"
+    );
 }

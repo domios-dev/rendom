@@ -55,7 +55,7 @@ const SOLID_UNKNOWN: ErrorDoc = ErrorDoc {
 const SOLID_CANNOT: ErrorDoc = ErrorDoc {
     code: "solid.cannot",
     failure: Failure::Refused,
-    when: "The named object has no supported rigid surface at this moment, or a sweep meets a cut edge it cannot resolve.",
+    when: "A named object's rigid surface is unavailable, or the query reaches its last known bounds.",
 };
 
 const UNKNOWN_NAME: ErrorDoc = ErrorDoc {
@@ -152,7 +152,7 @@ pub const COMMANDS: &[Command] = &[
                 required: false,
                 unit: "two X,Y,Z world points in metres",
                 default: "none",
-                about: "Sweep an upright capsule with its feet on the segment.",
+                about: "Sweep an upright capsule with its feet on the segment. Alpha-cut triangles act as whole faces.",
             },
             Arg {
                 name: "--radius",
@@ -964,19 +964,10 @@ fn probe_solid(words: &Words) -> Answer {
     };
     let contact = touch.as_ref().map(|touch| {
         let name = state.objects.iter().find(|object| object.id == touch.thing).map(|object| &object.name);
-        json!({"thing": name, "id": touch.thing.0, "place_m": touch.place, "normal": touch.up, "look": touch.look})
+        json!({"thing": name, "id": touch.thing.0, "place_m": touch.place, "normal": touch.up, "look": touch.look,
+            "distance_m": touch.distance_m, "share": touch.share})
     });
-    let left_out: std::collections::BTreeSet<_> = solid
-        .left_out()
-        .iter()
-        .chain(
-            state
-                .objects
-                .iter()
-                .filter(|object| object.space().is_err())
-                .map(|object| &object.name),
-        )
-        .collect();
+    let left_out: Vec<_> = here.left_out().collect();
     let mut answer = json!({
         "query": &query[2..], "tick": tick.0, "shot": state.shot, "from_m": from, "to_m": to,
         "hit": contact, "left_out": left_out,
