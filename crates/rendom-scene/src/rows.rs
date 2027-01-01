@@ -3,7 +3,7 @@
 use crate::performance::{ROW_STEP, missing, perform_error};
 use crate::{Base, Build, ClipShare, Film, LimbGoal, Object, Performed, Pose, Scene};
 use rendom_core::math::{Turn, Vec3, slerp};
-use rendom_core::{Error, Name, Table, Tick};
+use rendom_core::{Column, Error, Name, Table, Tick};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Rows {
@@ -34,8 +34,10 @@ impl Performed {
                     "supply rows for a body without an operator graph or bake",
                 ));
             }
+            if !matches!(object.build, Build::Mesh { .. }) {
+                self.check_clips(name, 0)?;
+            }
             for (column, data) in &table.columns {
-                use rendom_core::Column;
                 let finite = match data {
                     Column::F32(values) => values.iter().all(|v| v.is_finite()),
                     Column::Vec3(values) => values.iter().flatten().all(|v| v.is_finite()),
@@ -160,6 +162,23 @@ impl Performed {
         }
     }
 
+    /// Checks the active clip indices against a body's loaded skeleton.
+    pub fn check_clips(&self, name: &Name, count: usize) -> Result<(), Error> {
+        let Some(table) = self.bodies.get(name) else { return Ok(()) };
+        for (index, _, weight) in CLIP_COLUMNS {
+            let Some(Column::U32(indices)) = table.column(index) else { continue };
+            let Some(Column::F32(weights)) = table.column(weight) else { continue };
+            for (&index, &weight) in indices.iter().zip(weights) {
+                if weight != 0.0 && index as usize >= count {
+                    return Err(perform_error("perform.bad_clip",
+                        format!("body {name} has no clip {index}"),
+                        "use a clip index in the body's loaded skeleton"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Events may reach farther back than the first retained pose row.
     pub fn events_after(&self, tick: Tick) -> Result<std::ops::Range<usize>, Error> {
         if tick < self.events_since {
@@ -180,16 +199,9 @@ impl Performed {
             return Ok(Pose::default());
         };
         let base = body_base(table, rows)?;
-        let mut goals = Vec::new();
-        if let Build::Mesh { ik, .. } = &object.build {
-            for target in ik {
-                let name = &target.name;
-                let prefix = format!("ik.{name}");
-                if let Some(goal) = limb(table, rows, name, &prefix)? {
-                    goals.push(goal);
-                }
-            }
-        }
+        let goals = table.goals.iter()
+            .map(|columns| limb(table, rows, columns))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Pose { base, goals })
     }
 
@@ -209,7 +221,11 @@ impl Performed {
                     rows.mix,
                 )
             };
-            values.insert(name.clone(), value);
+            if let Some(slot) = values.get_mut(name) {
+                *slot = value;
+            } else {
+                values.insert(name.clone(), value);
+            }
         }
         Ok(())
     }
@@ -223,7 +239,7 @@ impl Film<'_> {
                 rows.shots.values().any(|shot| {
                     shot.bodies
                         .get(&object.name)
-                        .is_some_and(|table| table.column("place").is_some())
+                        .is_some_and(BodyColumns::base_exists)
                 })
             })
     }
@@ -294,56 +310,157 @@ fn turns(a: Turn, b: Turn, mix: f32) -> Turn {
     if mix == 0.0 { a } else { slerp(a, b, mix) }
 }
 
-fn present(table: &Table, name: &str, row: usize) -> Result<bool, Error> {
-    if table.column(name).is_some() {
-        Ok(read(table.u32s(name), row, name)? != 0)
-    } else {
-        Ok(true)
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BodyColumns {
+    pub(crate) columns: Vec<(Name, Column)>,
+    base: Option<BaseColumns>,
+    goals: Vec<GoalColumns>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct BaseColumns {
+    place: Slot,
+    turn: Slot,
+    scale: Slot,
+    on: Slot,
+    clips: [Option<[Slot; 3]>; 4],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct GoalColumns {
+    name: Name,
+    target: Slot,
+    weight: Slot,
+    on: Slot,
+    pole: Slot,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Slot {
+    index: Option<usize>,
+    name: String,
+}
+
+impl Slot {
+    fn column<'a>(&self, table: &'a BodyColumns) -> Option<&'a Column> {
+        Some(&table.columns[self.index?].1)
+    }
+
+    fn present(&self, table: &BodyColumns, row: usize) -> Result<bool, Error> {
+        if self.index.is_none() {
+            return Ok(true);
+        }
+        Ok(self.u32(table, row)? != 0)
+    }
+
+    fn u32(&self, table: &BodyColumns, row: usize) -> Result<u32, Error> {
+        let values = match self.column(table) { Some(Column::U32(v)) => Some(v.as_slice()), _ => None };
+        read(values, row, &self.name)
+    }
+
+    fn f32(&self, table: &BodyColumns, row: usize) -> Result<f32, Error> {
+        let values = match self.column(table) { Some(Column::F32(v)) => Some(v.as_slice()), _ => None };
+        read(values, row, &self.name)
+    }
+
+    fn vec3(&self, table: &BodyColumns, row: usize) -> Result<Vec3, Error> {
+        let values = match self.column(table) { Some(Column::Vec3(v)) => Some(v.as_slice()), _ => None };
+        read(values, row, &self.name)
+    }
+
+    fn turn(&self, table: &BodyColumns, row: usize) -> Result<Turn, Error> {
+        let values = match self.column(table) { Some(Column::Turn(v)) => Some(v.as_slice()), _ => None };
+        read(values, row, &self.name)
     }
 }
 
-fn body_base(table: &Table, rows: Rows) -> Result<Option<Base>, Error> {
-    if table.column("place").is_none() {
-        return Ok(None);
+impl BodyColumns {
+    pub(crate) fn new(table: Table) -> Self {
+        let columns: Vec<_> = table.columns.into_iter().collect();
+        let slot = |name: &str| Slot {
+            index: columns.binary_search_by(|(key, _)| key.as_str().cmp(name)).ok(),
+            name: name.into(),
+        };
+        let place = slot("place");
+        let base = place.index.is_some().then(|| BaseColumns {
+            place,
+            turn: slot("turn"),
+            scale: slot("scale"),
+            on: slot("base"),
+            clips: CLIP_COLUMNS.map(|(index, time, weight)| {
+                let index = slot(index);
+                index.index.is_some().then(|| [index, slot(time), slot(weight)])
+            }),
+        });
+        let goals = columns.iter().filter_map(|(column, _)| {
+            let name = column.as_str().strip_prefix("ik.")?.strip_suffix(".target")?;
+            Some(GoalColumns {
+                name: Name::new(name).ok()?,
+                target: slot(column.as_str()),
+                weight: slot(&format!("ik.{name}.weight")),
+                on: slot(&format!("ik.{name}.present")),
+                pole: slot(&format!("ik.{name}.pole")),
+            })
+        }).collect();
+        Self { columns, base, goals }
     }
+
+    pub(crate) fn rows(&self) -> usize {
+        self.columns.first().map_or(0, |(_, column)| column.rows())
+    }
+
+    pub(crate) fn column(&self, name: &str) -> Option<&Column> {
+        let index = self.columns.binary_search_by(|(key, _)| key.as_str().cmp(name)).ok()?;
+        Some(&self.columns[index].1)
+    }
+
+    pub(crate) fn base_exists(&self) -> bool {
+        self.base.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn to_table(&self) -> Table {
+        Table { columns: self.columns.iter().cloned().collect() }
+    }
+}
+
+const CLIP_COLUMNS: [(&str, &str, &str); 4] = [
+    ("clip", "clip.time", "clip.weight"),
+    ("clip_b", "clip_b.time", "clip_b.weight"),
+    ("clip_c", "clip_c.time", "clip_c.weight"),
+    ("clip_d", "clip_d.time", "clip_d.weight"),
+];
+
+fn body_base(table: &BodyColumns, rows: Rows) -> Result<Option<Base>, Error> {
+    let Some(BaseColumns { place, turn, scale, on, clips: slots }) = &table.base else {
+        return Ok(None);
+    };
     let a = rows.a;
-    let b = rows.b;
-    let mut b = b;
-    if !present(table, "base", a)? {
+    let mut b = rows.b;
+    if !on.present(table, a)? {
         return Ok(None);
     }
-    if !present(table, "base", b)? {
+    if !on.present(table, b)? {
         b = a;
     }
-    let place = |row| read(table.vec3s("place"), row, "place");
-    let turn = |row| read(table.turns("turn"), row, "turn");
-    let scale = |row| read(table.vec3s("scale"), row, "scale");
     let mut clips = [ClipShare::default(); 4];
-    for (slot, word) in clips.iter_mut().zip(["clip", "clip_b", "clip_c", "clip_d"]) {
-        if table.column(word).is_none() {
-            continue;
-        }
-        let time = format!("{word}.time");
-        let weight = format!("{word}.weight");
-        let from = read(table.u32s(word), a, word)?;
-        let to = read(table.u32s(word), b, word)?;
-        let wa = read(table.f32s(&weight), a, &weight)?;
-        let wb = read(table.f32s(&weight), b, &weight)?;
+    for (share, slot) in clips.iter_mut().zip(slots) {
+        let Some([index, time, weight]) = slot else { continue };
+        let from = index.u32(table, a)?;
+        let to = index.u32(table, b)?;
+        let wa = weight.f32(table, a)?;
+        let wb = weight.f32(table, b)?;
         if from != to && (wa != 0.0 || wb != 0.0) {
             return Err(perform_error(
                 "perform.clip_cut",
-                format!("clip slot {word} changes while weighted"),
+                format!("clip slot {} changes while weighted", index.name),
                 "put two zero-weight rows around the clip change",
             ));
         }
         if wa != 0.0 {
-            *slot = ClipShare {
+            *share = ClipShare {
                 clip: from,
-                time: linear(
-                    read(table.f32s(&time), a, &time)?,
-                    read(table.f32s(&time), b, &time)?,
-                    rows.mix,
-                ),
+                time: linear(time.f32(table, a)?, time.f32(table, b)?, rows.mix),
                 weight: wa,
             };
         }
@@ -354,39 +471,20 @@ fn body_base(table: &Table, rows: Rows) -> Result<Option<Base>, Error> {
     }
     let mix = if a == b { 0.0 } else { rows.mix };
     Ok(Some(Base {
-        place: vector(place(a)?, place(b)?, mix),
-        turn: turns(turn(a)?, turn(b)?, mix),
-        scale: vector(scale(a)?, scale(b)?, mix),
+        place: vector(place.vec3(table, a)?, place.vec3(table, b)?, mix),
+        turn: turns(turn.turn(table, a)?, turn.turn(table, b)?, mix),
+        scale: vector(scale.vec3(table, a)?, scale.vec3(table, b)?, mix),
         clips,
     }))
 }
 
-fn limb(table: &Table, rows: Rows, name: &Name, prefix: &str) -> Result<Option<LimbGoal>, Error> {
-    let target = format!("{prefix}.target");
-    if table.column(&target).is_none() {
-        return Ok(None);
-    }
-    if table.column(&format!("{prefix}.turn")).is_some() {
-        return Err(crate::check::not_yet(
-            "limb orientation goals in a performance",
-        ));
-    }
-    let weight = format!("{prefix}.weight");
-    let on = format!("{prefix}.present");
-    let pole = format!("{prefix}.pole");
+fn limb(table: &BodyColumns, rows: Rows, columns: &GoalColumns) -> Result<LimbGoal, Error> {
+    let GoalColumns { name, target, weight, on, pole } = columns;
     let (a, b) = (rows.a, rows.b);
-    let at_a = present(table, &on, a)?;
-    let at_b = present(table, &on, b)?;
-    let wa = if at_a {
-        read(table.f32s(&weight), a, &weight)?
-    } else {
-        0.0
-    };
-    let wb = if at_b {
-        read(table.f32s(&weight), b, &weight)?
-    } else {
-        0.0
-    };
+    let at_a = on.present(table, a)?;
+    let at_b = on.present(table, b)?;
+    let wa = if at_a { weight.f32(table, a)? } else { 0.0 };
+    let wb = if at_b { weight.f32(table, b)? } else { 0.0 };
     if at_a != at_b && (wa != 0.0 || wb != 0.0) {
         return Err(perform_error(
             "perform.goal_cut",
@@ -394,24 +492,16 @@ fn limb(table: &Table, rows: Rows, name: &Name, prefix: &str) -> Result<Option<L
             "add a row with the target and zero weight at birth and at end",
         ));
     }
-    if !at_a && !at_b {
-        return Ok(None);
-    }
-    let vec = |column: &str| {
-        let values = table.vec3s(column);
-        Ok::<_, Error>(vector(
-            read(values, a, column)?,
-            read(values, b, column)?,
-            rows.mix,
-        ))
+    let vec = |slot: &Slot| {
+        Ok::<_, Error>(vector(slot.vec3(table, a)?, slot.vec3(table, b)?, rows.mix))
     };
-    Ok(Some(LimbGoal {
+    Ok(LimbGoal {
         limb: name.clone(),
-        target: vec(&target)?,
-        pole: table.column(&pole).map(|_| vec(&pole)).transpose()?,
+        target: vec(target)?,
+        pole: pole.index.map(|_| vec(pole)).transpose()?,
         turn: None,
         weight: linear(wa, wb, rows.mix),
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -426,11 +516,11 @@ mod tests {
     }
 
     fn window(first: i64, positions: &[f32]) -> Performed {
-        Performed {
-            first: Tick(first),
-            known: Tick(first + (positions.len() as i64 - 1) * ROW_STEP.0),
-            end: None,
-            bodies: BTreeMap::from([(
+        Performed::new(
+                     Tick(first),
+            Tick(first + (positions.len() as i64 - 1) * ROW_STEP.0),
+            None,
+            BTreeMap::from([(
                 n("still_box"),
                 Table::default()
                     .with(
@@ -440,16 +530,16 @@ mod tests {
                     .with("turn", Column::Turn(vec![UPRIGHT; positions.len()]))
                     .with("scale", Column::Vec3(vec![[1.0; 3]; positions.len()])),
             )]),
-            channels: BTreeMap::from([(
+            BTreeMap::from([(
                 n("steps"),
                 crate::Channel {
                     values: positions.to_vec(),
                     steps: true,
                 },
             )]),
-            events: Table::default().with("tick", Column::I32(vec![48_000])),
-            events_since: Tick(0),
-        }
+            Table::default().with("tick", Column::I32(vec![48_000])),
+            Tick(0),
+        )
     }
 
     #[test]
@@ -544,10 +634,9 @@ mod tests {
         near.known = cut - Tick(1);
         near.end = Some(cut);
         let mut far = window(cut.0, &[50.0, 51.0, 52.0]);
-        let table = far.bodies.get_mut(&n("still_box")).unwrap();
-        table
-            .columns
-            .insert(n("scale"), Column::Vec3(vec![[1.0; 3], [0.0; 3], [1.0; 3]]));
+        let table = far.bodies[&n("still_box")].to_table()
+            .with("scale", Column::Vec3(vec![[1.0; 3], [0.0; 3], [1.0; 3]]));
+        far.bodies.insert(n("still_box"), BodyColumns::new(table));
         let rows = Performance {
             of: SceneId {
                 rev: 1,
@@ -597,9 +686,13 @@ mod tests {
             .with("ik.gaze.present", Column::U32(vec![0, 1, 1, 1, 0]))
             .with("ik.gaze.target", Column::Vec3(vec![[1.0, 2.0, 3.0]; 5]))
             .with("ik.gaze.weight", Column::F32(vec![0.0, 0.0, 1.0, 0.0, 0.0]));
-        let evaluate = |table, a, b| limb(table, Rows { a, b, mix: 0.5 }, &name, "ik.gaze");
-        assert_eq!(evaluate(&table, 1, 2).unwrap().unwrap().weight, 0.5);
-        assert_eq!(evaluate(&table, 2, 3).unwrap().unwrap().weight, 0.5);
+        let evaluate = |table: &Table, a, b| {
+            let body = BodyColumns::new(table.clone());
+            assert_eq!(body.goals[0].name, name);
+            limb(&body, Rows { a, b, mix: 0.5 }, &body.goals[0])
+        };
+        assert_eq!(evaluate(&table, 1, 2).unwrap().weight, 0.5);
+        assert_eq!(evaluate(&table, 2, 3).unwrap().weight, 0.5);
         let bad_goal = table
             .clone()
             .with("ik.gaze.present", Column::U32(vec![0, 0, 1, 0, 0]));
@@ -620,12 +713,12 @@ mod tests {
             mix: 0.5,
         };
         assert_eq!(
-            body_base(&base, between).unwrap().unwrap().clips[0].weight,
+            body_base(&BodyColumns::new(base.clone()), between).unwrap().unwrap().clips[0].weight,
             0.0
         );
         let bad_clip = base.with("clip.weight", Column::F32(vec![1.0; 3]));
         assert_eq!(
-            body_base(&bad_clip, between).unwrap_err().code,
+            body_base(&BodyColumns::new(bad_clip), between).unwrap_err().code,
             "perform.clip_cut"
         );
     }
@@ -654,13 +747,10 @@ mod tests {
         }]))
         .unwrap();
         let mut shot = window(0, &[0.0, 0.0, 0.0]);
-        let table = shot.bodies.get_mut(&n("still_box")).unwrap();
-        table
-            .columns
-            .insert(n("ik.gaze.target"), Column::Vec3(vec![[1.0; 3]; 3]));
-        table
-            .columns
-            .insert(n("ik.gaze.weight"), Column::F32(vec![0.0, 1.0, 0.0]));
+        let table = shot.bodies[&n("still_box")].to_table()
+            .with("ik.gaze.target", Column::Vec3(vec![[1.0; 3]; 3]))
+            .with("ik.gaze.weight", Column::F32(vec![0.0, 1.0, 0.0]));
+        shot.bodies.insert(n("still_box"), BodyColumns::new(table));
         assert_eq!(
             shot.check_bodies(&scene, &Strikes::default())
                 .unwrap_err()

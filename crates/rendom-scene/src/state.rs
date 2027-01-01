@@ -118,6 +118,17 @@ pub struct ObjectPose {
 /// Uses the same smooth monotone PCHIP spline as camera paths, with per-key `corner` and
 /// per-stretch `ease`.
 pub fn object_pose_at(
+    scene: &Scene,
+    object: &Object,
+    strikes: &Strikes,
+    tick: Tick,
+) -> Result<Option<ObjectPose>, Error> {
+    require_legacy(scene)?;
+    authored_key_at(object, strikes, tick)
+}
+
+/// Reads the authored spline when editing keys. Use Film::pose_at for the rendered body.
+pub fn authored_key_at(
     object: &Object,
     strikes: &Strikes,
     tick: Tick,
@@ -255,13 +266,16 @@ impl Film<'_> {
         frame_at(self.scene, &self.time.strikes, tick, shot, end, self.performed(&shot.name, tick)?)
     }
 
-    /// Refreshes a state from the same film, publishing the new state after a successful read.
+    /// Refreshes a state from the same film in place.
     pub fn update_state_at(&self, tick: Tick, state: &mut FrameState) -> Result<(), Error> {
         if self.rows.is_none() {
             return update_state_at(self.scene, &self.time.strikes, tick, state);
         }
-        *state = self.state_at(tick)?;
-        Ok(())
+        let (shot, end) = self.shot_at(tick)?;
+        let rows = self.performed(&shot.name, tick)?;
+        let camera = view_camera(shot, &self.time.strikes, tick)?;
+        fill_frame(self.scene, &self.time.strikes, tick, (shot, end, camera), rows, state)
+
     }
 }
 
@@ -270,46 +284,74 @@ fn frame_at(
     rows: Option<(&Performed, Rows)>,
 ) -> Result<FrameState, Error> {
     let camera = view_camera(shot, strikes, tick)?;
-    let objects = scene
-        .objects
-        .iter()
-        .map(|object| {
-            let pose = pose_on(object, strikes, tick, rows)?;
-            Ok(ObjectState {
-                name: object.name.clone(),
-                id: object.id(),
-                space: space_with_pose(object, strikes, tick, &pose)?,
-                pose,
-            })
-        })
-        .collect::<Result<_, Error>>()?;
-    let mut values = scene
-        .tracks
-        .iter()
-        .map(|(name, track)| {
-            if let [only] = track.keys.as_slice() {
-                only.at.resolve(strikes)?;
-                return Ok((name.clone(), only.value));
-            }
-            let keys = track.keys.iter();
-            let keys = keys.map(|key| (&key.at, key.ease, [f64::from(key.value)]));
-            let keys = in_order(&track_of(name), keys, strikes)?;
-            let value = eval_keys(&keys, tick)?[0] as f32;
-            Ok((name.clone(), value))
-        })
-        .collect::<Result<_, Error>>()?;
-    if let Some((performed, indices)) = rows {
-        performed.add_channels(indices, &mut values)?;
-    }
-    Ok(FrameState {
+    let mut state = FrameState {
         tick,
         shot: shot.name.clone(),
         shot_end,
         shutter: shot.shutter,
         camera,
-        objects,
-        values,
-    })
+        objects: Vec::with_capacity(scene.objects.len()),
+        values: Default::default(),
+    };
+    fill_frame(scene, strikes, tick, (shot, shot_end, camera), rows, &mut state)?;
+    Ok(state)
+}
+
+fn fill_frame(
+    scene: &Scene,
+    strikes: &Strikes,
+    tick: Tick,
+    (shot, shot_end, camera): (&Shot, Tick, Camera),
+    rows: Option<(&Performed, Rows)>,
+    state: &mut FrameState,
+) -> Result<(), Error> {
+    let cut = state.shot != shot.name;
+    for (index, object) in scene.objects.iter().enumerate() {
+        let slot = state.objects.get_mut(index);
+        if rows.is_none() && slot.is_some() && is_static_rest_object(object) {
+            continue;
+        }
+        let pose = pose_on(object, strikes, tick, rows)?;
+        let space = space_with_pose(object, strikes, tick, &pose)?;
+        if let Some(slot) = slot {
+            slot.pose = pose;
+            slot.space = space;
+        } else {
+            state.objects.push(ObjectState { name: object.name.clone(), id: object.id(), pose, space });
+        }
+    }
+    if cut && rows.is_some() {
+        state.values.retain(|name, _| scene.tracks.contains_key(name)
+            || rows.is_some_and(|(shot, _)| shot.channels.contains_key(name)));
+    }
+    for (name, track) in &scene.tracks {
+        if let [only] = track.keys.as_slice() {
+            if !state.values.contains_key(name) {
+                only.at.resolve(strikes)?;
+                state.values.insert(name.clone(), only.value);
+            }
+            continue;
+        }
+        let keys = track.keys.iter().map(|key| (&key.at, key.ease, [f64::from(key.value)]));
+        let keys = in_order(&track_of(name), keys, strikes)?;
+        let value = eval_keys(&keys, tick)?[0] as f32;
+        if let Some(slot) = state.values.get_mut(name) {
+            *slot = value;
+        } else {
+            state.values.insert(name.clone(), value);
+        }
+    }
+    if let Some((performed, indices)) = rows {
+        performed.add_channels(indices, &mut state.values)?;
+    }
+    state.tick = tick;
+    if cut {
+        state.shot = shot.name.clone();
+    }
+    state.shot_end = shot_end;
+    state.shutter = shot.shutter;
+    state.camera = camera;
+    Ok(())
 }
 
 /// Updates an existing [`FrameState`] (previously returned by [`state_at`] for the same `scene`
@@ -326,33 +368,7 @@ pub fn update_state_at(
     require_legacy(scene)?;
     let (shot, shot_end) = shot_at(scene, strikes, tick)?;
     let camera = view_camera(shot, strikes, tick)?;
-    state.tick = tick;
-    if state.shot != shot.name {
-        state.shot = shot.name.clone();
-    }
-    state.shot_end = shot_end;
-    state.shutter = shot.shutter;
-    state.camera = camera;
-
-    for (object, slot) in scene.objects.iter().zip(state.objects.iter_mut()) {
-        if !is_static_rest_object(object) {
-            slot.pose = pose_on(object, strikes, tick, None)?;
-            slot.space = space_with_pose(object, strikes, tick, &slot.pose)?;
-        }
-    }
-    for (name, track) in &scene.tracks {
-        if track.keys.len() == 1 {
-            continue;
-        }
-        let keys = track.keys.iter();
-        let keys = keys.map(|key| (&key.at, key.ease, [f64::from(key.value)]));
-        let keys = in_order(&track_of(name), keys, strikes)?;
-        let value = eval_keys(&keys, tick)?[0] as f32;
-        if let Some(slot) = state.values.get_mut(name) {
-            *slot = value;
-        }
-    }
-    Ok(())
+    fill_frame(scene, strikes, tick, (shot, shot_end, camera), None, state)
 }
 
 /// `true` when `space_at` is guaranteed constant (`Ok(own)`) for every tick.
@@ -483,13 +499,17 @@ pub fn wake_objects(scene: &Scene) -> impl Iterator<Item = &Object> {
 /// Resolve named wake motion using the same boxes as the scene. The resulting
 /// samples are reused by the CPU and card for arbitrary time queries.
 pub fn wind_field(scene: &Scene, strikes: &Strikes) -> Result<Option<WindField>, Error> {
+    require_legacy(scene)?;
     wind_on(scene, strikes, None)
 }
 
 impl Film<'_> {
     /// Resolve named wake motion from the same poses used for drawing.
     pub fn wind_field(&self) -> Result<Option<WindField>, Error> {
-        wind_on(self.scene, &self.time.strikes, self.rows.map(|_| *self))
+        if self.rows.is_none() {
+            return wind_field(self.scene, &self.time.strikes);
+        }
+        wind_on(self.scene, &self.time.strikes, Some(*self))
     }
 }
 
@@ -504,7 +524,7 @@ fn wind_on(scene: &Scene, strikes: &Strikes, film: Option<Film<'_>>) -> Result<O
         WindSource::Shelter { object } => Some(object),
         _ => None,
     }).map(|name| {
-        let object = scene.object(name).filter(|object| shelter_solid(object))
+        let object = scene.object(name).filter(|object| shelter_solid(object) && !film.is_some_and(|film| film.can_lead(object)))
             .ok_or_else(|| err(format!("wind shelter {name:?} needs a stationary solid")))?;
         let own = space_at(object, strikes, Tick(0))??;
         let half = own.corners().into_iter().fold([0.0_f32; 3], |half, corner| {
@@ -586,7 +606,7 @@ fn pose_on(
     if pose.base.is_some() {
         return Ok(pose);
     }
-    if let Some(key) = object_pose_at(object, strikes, tick)? {
+    if let Some(key) = authored_key_at(object, strikes, tick)? {
         pose.base = Some(Base {
             place: key.pos,
             turn: crate::scene::turn_from_angles(key.yaw, key.pitch, key.roll),

@@ -26,6 +26,7 @@ mod uses;
 pub mod values;
 mod view;
 mod views;
+mod wake;
 
 pub use cache::{Cache, CacheStats, MeshCacheCounts};
 pub use fast::FastLodStats;

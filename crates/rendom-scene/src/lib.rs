@@ -27,7 +27,7 @@ pub use scene::{
     Build, CameraKey, Ease, BANDS, End, FLAT, Film as FilmHooks, Fit, Forest, Group, IkKind, IkSpace, IkTarget, LayerFile, LightMode, LightZone, Look, MOST_BANDS, Object, ObjectKey, Picture, RetargetSpec, RigLink, SCHEMA, Scene, Seen, Shot, ShotPath,
     Speed, TABLE_SCHEMA, TableFile, TableMaker, Track, TrackKey, OWN_COLOURS, own_colours, turn_from_angles,
 };
-pub use state::{FrameState, ObjectPose, ObjectState, WorldBox, camera_at, camera_rests, check_view_camera, event_ticks, object_pose_at, state_at, update_state_at, wake_objects, wind_field, with_view_camera};
+pub use state::{FrameState, ObjectPose, ObjectState, WorldBox, authored_key_at, camera_at, camera_rests, check_view_camera, event_ticks, object_pose_at, state_at, update_state_at, wake_objects, wind_field, with_view_camera};
 pub use table_bin::{
     TABLE_ALIGN, TABLE_BIN_SCHEMA, TABLE_EXT, TABLE_HEADER_START, TABLE_MAGIC, TableColumnInfo,
     TableHeader,

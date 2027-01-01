@@ -1608,7 +1608,7 @@ pub(super) fn row_history_key(film: Film<'_>, shot: &Name, key: Digest) -> Diges
     };
     Digest::of_parts([
         ("cloth", key.0.as_slice()),
-        ("performance", &json(&(rows.first, rows.known, rows.end, &rows.bodies, &rows.channels))),
+        ("performance", rows.history_digest().0.as_slice()),
     ])
 }
 

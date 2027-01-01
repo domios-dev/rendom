@@ -897,7 +897,8 @@ pub(crate) fn living_references(scene: &Value, name: &str) -> Vec<(String, Strin
                 Value::Object(fields) => {
                     for (key, value) in fields {
                         let field = format!("{path}/{}", key.replace('~', "~0").replace('/', "~1"));
-                        if matches!(key.as_str(), "at" | "from" | "to" | "release")
+                        if (matches!(key.as_str(), "at" | "from" | "to" | "release")
+                            || (path.ends_with("/set") && path.contains("/operators/")))
                             && value.is_string()
                         {
                             visit(&field);

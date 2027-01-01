@@ -146,7 +146,7 @@ impl<'a> Full<'a> {
         let mut shaders = Shaders::with_cache(gpu, film.folder, shader_cache);
         // refuses a missing or outdated bake, so nobody draws a wrong pile
         let baked = rendom_sim::open(film.scene, film.time, film.folder)?;
-        let mut world = World::new(&shaders, film.scene)?;
+        let mut world = World::for_film(&shaders, film)?;
         world.attach(film.scene, &baked);
         let mut parts = parts(&mut shaders, &world, film, cache.as_deref_mut())?;
         if quality.half_size.iter().any(|n| n.as_str() == "air") {

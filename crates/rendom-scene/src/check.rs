@@ -517,6 +517,18 @@ pub(crate) fn check_located(
     });
     for (index, act) in scene.acts.iter().enumerate() {
         let path = format!("/acts/{index}");
+        use crate::{Deed, Goal};
+        let goals: Vec<&Goal> = match &act.deed {
+            Deed::Stand { at, face } => at.iter().chain(face).collect(),
+            Deed::WalkTo { to, by, .. } => std::iter::once(to).chain(by).collect(),
+            Deed::LookAt { at, .. } => vec![at],
+            _ => Vec::new(),
+        };
+        for goal in goals {
+            if let Goal::Thing(name) = goal && scene.object(name.as_str()).is_none() {
+                errors.push(locate(unknown("act target", name, scene.objects.iter().map(|object| &object.name)), &path, &path));
+            }
+        }
         let problem = match scene.object(act.who.as_str()) {
             None => Some(unknown("act subject", &act.who, scene.objects.iter().map(|object| &object.name))),
             Some(object) if !crate::writers::admits_rows(object) => Some(refused(

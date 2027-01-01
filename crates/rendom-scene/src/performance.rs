@@ -181,7 +181,7 @@ pub struct LimbGoal {
 pub struct SceneId {
     /// Revision of the scene in the store.
     pub rev: u64,
-    /// Content digest of scene, time and input files.
+    /// Content digest of the performed scene and clock.
     pub digest: Digest,
 }
 
@@ -196,23 +196,24 @@ pub struct Performance {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Performed {
     /// Tick of the first row on the 48 kHz film clock.
-    pub first: Tick,
+    pub(crate) first: Tick,
     /// Latest tick with a row.
-    pub known: Tick,
+    pub(crate) known: Tick,
     /// Exclusive end of the shot, or no end for live play.
-    pub end: Option<Tick>,
+    pub(crate) end: Option<Tick>,
     /// Base and goal columns by object name. A base uses `place` (vec3), `turn` (quaternion),
     /// `scale` (vec3) and optionally `base` (u32 presence). Each clip slot uses its index
     /// (`clip`, `clip_b`, `clip_c` or `clip_d`, u32) and suffixes `.time` and `.weight` (f32).
     /// A named goal uses `ik.<limb>.target` (vec3), `.weight` (f32) and optionally
     /// `.present` (u32) and `.pole` (vec3).
-    pub bodies: BTreeMap<Name, Table>,
+    pub(crate) bodies: BTreeMap<Name, crate::rows::BodyColumns>,
     /// Named channels sampled on the same row grid.
-    pub channels: BTreeMap<Name, Channel>,
+    pub(crate) channels: BTreeMap<Name, Channel>,
     /// Events on their own clock, independent of the row grid.
     pub events: Table,
     /// Earliest tick for which events are retained.
     pub events_since: Tick,
+    history: std::sync::OnceLock<Digest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -323,7 +324,6 @@ impl Draft {
         } else {
             crate::writers::existing_writers(&self.scene, Some(&self.time.strikes))?
         };
-        let needs_rows = !self.scene.acts.is_empty() || !self.scene.scripts.is_empty();
         for act in &self.scene.acts {
             let [starts, ends] = act_strikes(&act.name);
             let require = |name| {
@@ -361,52 +361,7 @@ impl Draft {
         if let Some(error) = Error::all(self.scene.check_time(&self.time)) {
             return Err(error);
         }
-        for shot in &self.scene.shots {
-            let (first, end) = (
-                shot.from.resolve(&self.time.strikes)?,
-                shot.to.resolve(&self.time.strikes)?,
-            );
-            match rows.shots.get(&shot.name) {
-                None if needs_rows => {
-                    return Err(missing(format!("no rows for shot {}", shot.name)));
-                }
-                Some(shot_rows)
-                    if shot_rows.first != first
-                        || (shot_rows.end.is_some()
-                            && (shot_rows.end != Some(end)
-                                || shot_rows.known != end - Tick(1))) =>
-                {
-                    return Err(missing(format!(
-                        "rows for {} do not cover the whole shot",
-                        shot.name
-                    )));
-                }
-                _ => {}
-            }
-            if let Some(shot_rows) = rows.shots.get(&shot.name) {
-                for act in &self.scene.acts {
-                    let [starts, ends] = act_strikes(&act.name);
-                    let (start, stop) = (made.get(&starts)?, made.get(&ends)?);
-                    if start < end && stop >= first && !shot_rows.bodies.contains_key(&act.who) {
-                        return Err(missing(format!(
-                            "shot {} has no rows for {} ({})",
-                            shot.name, act.who, act.name
-                        )));
-                    }
-                }
-            }
-        }
-        for (name, shot) in &rows.shots {
-            if !self.scene.shots.iter().any(|s| s.name == *name) {
-                return Err(perform_error(
-                    "perform.outside",
-                    format!("no shot named {name}"),
-                    "supply rows for a shot in the scene",
-                ));
-            }
-            shot.check_shape()?;
-            shot.check_bodies(&self.scene, &self.time.strikes)?;
-        }
+        check_coverage(&self.scene, &self.time, &rows, None, true)?;
         let rows = (!rows.shots.is_empty()).then(|| Arc::new(rows));
         Ok(Snapshot {
             id: self.id,
@@ -414,8 +369,91 @@ impl Draft {
             time: Arc::new(self.time),
             folder: self.folder.into(),
             rows,
+            lazy_digest: None,
         })
     }
+}
+
+fn check_coverage(
+    scene: &Scene, time: &FilmTime, rows: &Performance, previous: Option<&Performance>, offline: bool,
+) -> Result<(), Error> {
+    let needs_rows = !scene.acts.is_empty() || !scene.scripts.is_empty();
+    if !needs_rows && rows.shots.is_empty() && previous.is_none() {
+        return Ok(());
+    }
+    for name in rows.shots.keys() {
+        if !scene.shots.iter().any(|shot| shot.name == *name) {
+            return Err(perform_error("perform.outside", format!("no shot named {name}"),
+                "supply rows for a shot in the scene"));
+        }
+    }
+    for shot in &scene.shots {
+        let first = shot.from.resolve(&time.strikes)?;
+        let end = shot.to.resolve(&time.strikes)?;
+        let previous = previous.and_then(|rows| rows.shots.get(&shot.name));
+        let Some(window) = rows.shots.get(&shot.name) else {
+            if needs_rows || previous.is_some_and(|window| window.led_bodies().next().is_some()) {
+                return Err(missing(format!("no rows for shot {}", shot.name)));
+            }
+            continue;
+        };
+        if offline && (window.first != first || window.end != Some(end) || window.known != end - Tick(1)) {
+            return Err(missing(format!("rows for {} do not cover the whole shot", shot.name)));
+        }
+        window.check_shape()?;
+        for name in previous.into_iter().flat_map(|window| window.led_bodies()) {
+            if !window.bodies.get(name).is_some_and(crate::rows::BodyColumns::base_exists) {
+                return Err(missing(format!("shot {} lacks replacement base rows for {name}", shot.name)));
+            }
+        }
+        for name in window.channels.keys() {
+            if scene.tracks.contains_key(name) {
+                return Err(perform_error("perform.two_writers",
+                    format!("the authored track and performed channel both write {name}"),
+                    "use distinct names for authored tracks and performed channels"));
+            }
+        }
+        for act in &scene.acts {
+            let [starts, ends] = act_strikes(&act.name);
+            let start = time.strikes.get(&starts)?;
+            let stop = time.strikes.get(&ends)?;
+            if start >= end {
+                continue;
+            }
+            let object = scene.object(act.who.as_str()).expect("validated act subject");
+            let body = window.bodies.get(&act.who);
+            for layer in act.deed.layers(object) {
+                let present = match &layer {
+                    crate::Layer::Base => body.is_some_and(|body| {
+                        matches!(body.column("place"), Some(rendom_core::Column::Vec3(_)))
+                            && matches!(body.column("turn"), Some(rendom_core::Column::Turn(_)))
+                            && matches!(body.column("scale"), Some(rendom_core::Column::Vec3(_)))
+                            && match body.column("base") {
+                                None => true,
+                                Some(rendom_core::Column::U32(mask)) => mask.iter().enumerate().all(|(i, &on)| {
+                                let tick = (window.first + Tick(i as i64 * ROW_STEP.0)).min(window.known);
+                                    tick < start || on != 0
+                                }),
+                                _ => false,
+                            }
+                    }),
+                    crate::Layer::Limb(limb) if stop > first => body.is_some_and(|body| {
+                        let prefix = format!("ik.{limb}");
+                        matches!(body.column(&format!("{prefix}.target")), Some(rendom_core::Column::Vec3(_)))
+                            && matches!(body.column(&format!("{prefix}.weight")), Some(rendom_core::Column::F32(_)))
+                    }),
+                    crate::Layer::Limb(_) => true,
+                };
+                if !present {
+                    return Err(missing(format!("shot {} lacks {:?} rows for {} ({})",
+                        shot.name, layer, act.who, act.name)));
+                }
+            }
+        }
+        window.check_bodies(scene, &time.strikes)?;
+        window.history_digest();
+    }
+    Ok(())
 }
 
 fn act_strikes(name: &Name) -> [Name; 2] {
@@ -452,6 +490,50 @@ fn check_scene_id(id: SceneId, of: SceneId) -> Result<(), Error> {
 pub const ROW_STEP: Tick = Tick(400);
 
 impl Performed {
+    /// Creates a shot's immutable row data. A draft validates the rows before publishing them.
+    pub fn new(
+        first: Tick,
+        known: Tick,
+        end: Option<Tick>,
+        bodies: BTreeMap<Name, Table>,
+        channels: BTreeMap<Name, Channel>,
+        events: Table,
+        events_since: Tick,
+    ) -> Self {
+        let bodies = bodies.into_iter().map(|(name, table)| {
+            (name, crate::rows::BodyColumns::new(table))
+        }).collect();
+        Self { first, known, end, bodies, channels, events, events_since, history: Default::default() }
+    }
+
+    /// Tick of the first row on the 48 kHz film clock.
+    pub fn first(&self) -> Tick { self.first }
+
+    /// Latest tick with a row on the 48 kHz film clock.
+    pub fn known(&self) -> Tick { self.known }
+
+    /// Exclusive end tick of the shot, if closed.
+    pub fn end(&self) -> Option<Tick> { self.end }
+
+    /// Whether this window supplies a body table for the object.
+    pub fn has_body(&self, name: &Name) -> bool {
+        self.bodies.contains_key(name)
+    }
+
+    /// Names of objects whose base can be supplied by this window.
+    pub fn led_bodies(&self) -> impl Iterator<Item = &Name> {
+        self.bodies.iter().filter(|(_, table)| table.base_exists()).map(|(name, _)| name)
+    }
+
+    /// Digest of the pose and channel data this window supplies to historical readers.
+    pub fn history_digest(&self) -> Digest {
+        *self.history.get_or_init(|| {
+            let bodies: Vec<_> = self.bodies.iter().map(|(name, body)| (name, &body.columns)).collect();
+            Digest::of(&serde_json::to_vec(&(self.first, self.known, self.end, bodies, &self.channels))
+                .expect("serializable performance rows"))
+        })
+    }
+
     fn check_shape(&self) -> Result<(), Error> {
         let invalid = |message| {
             perform_error(
@@ -475,7 +557,7 @@ impl Performed {
         if self
             .bodies
             .values()
-            .any(|table| table.columns.values().any(|column| column.rows() != count))
+            .any(|table| table.columns.iter().any(|(_, column)| column.rows() != count))
             || self.channels.values().any(|channel| {
                 channel.values.len() != count || channel.values.iter().any(|v| !v.is_finite())
             })
@@ -516,11 +598,46 @@ pub struct Snapshot {
     time: Arc<FilmTime>,
     folder: Arc<Path>,
     rows: Option<Arc<Performance>>,
+    lazy_digest: Option<Arc<std::sync::OnceLock<Digest>>>,
 }
 
 impl Snapshot {
+    /// Prepares an authored film without calculating the identity of its scene contents.
+    pub fn unperformed(scene: Scene, time: FilmTime, folder: &Path, rev: u64) -> Result<Self, Error> {
+        if !scene.acts.is_empty() || !scene.scripts.is_empty() {
+            return Err(missing("the scene requires a finished performance"));
+        }
+        let id = SceneId { rev, digest: Digest::of(b"") };
+        if let Some(error) = Error::all(scene.check()) {
+            return Err(error);
+        }
+        if let Some(error) = Error::all(scene.check_time(&time)) {
+            return Err(error);
+        }
+        Ok(Self {
+            id,
+            scene: Arc::new(scene),
+            time: Arc::new(time),
+            folder: folder.into(),
+            rows: None,
+            lazy_digest: Some(Default::default()),
+        })
+    }
+
+    /// Revision in the store.
+    pub fn revision(&self) -> u64 {
+        self.id.rev
+    }
+
+    /// Identity of the scene and clock used for row publication.
     pub fn id(&self) -> SceneId {
-        self.id
+        let Some(digest) = &self.lazy_digest else { return self.id };
+        let digest = *digest.get_or_init(|| {
+            let scene = serde_json::to_vec(&*self.scene).expect("serializable scene");
+            let time = serde_json::to_vec(&*self.time).expect("serializable clock");
+            Digest::of_parts([("scene", scene.as_slice()), ("time", time.as_slice())])
+        });
+        SceneId { digest, ..self.id }
     }
 
     pub fn film(&self) -> Film<'_> {
@@ -533,23 +650,10 @@ impl Snapshot {
     }
 
     /// Publishes a new immutable row window over the same scene, clock and assets.
+    /// A renderer can reopen it with its resident cache to reuse meshes and static BLASes.
     pub fn with_rows(&self, rows: Arc<Performance>) -> Result<Self, Error> {
-        check_scene_id(self.id, rows.of)?;
-        for (name, shot) in &rows.shots {
-            if !self.scene.shots.iter().any(|known| known.name == *name) {
-                return Err(perform_error(
-                    "perform.outside",
-                    format!("no shot named {name}"),
-                    "supply rows for a shot in the scene",
-                ));
-            }
-            shot.check_shape()?;
-            shot.check_bodies(&self.scene, &self.time.strikes)?;
-        }
-        if (!self.scene.acts.is_empty() || !self.scene.scripts.is_empty()) && rows.shots.is_empty()
-        {
-            return Err(missing("the replacement performance has no rows"));
-        }
+        check_scene_id(self.id(), rows.of)?;
+        check_coverage(&self.scene, &self.time, &rows, self.rows.as_deref(), false)?;
         Ok(Self {
             rows: Some(rows),
             ..self.clone()
@@ -614,6 +718,49 @@ mod tests {
     }
 
     #[test]
+    fn large_authored_snapshot_defers_content_digest() {
+        let mut scene = Scene::read(
+            "scene.json", include_str!("../../../tests/fixtures/first/scene.json"),
+        ).unwrap();
+        let time = FilmTime::read(
+            "time.json", include_str!("../../../tests/fixtures/first/time.json"),
+        ).unwrap();
+        let wall = scene.objects.iter_mut().find(|object| object.name.as_str() == "wall").unwrap();
+        let crate::Build::Pieces { table, .. } = &mut wall.build else { unreachable!() };
+        for column in table.columns.values_mut() {
+            use rendom_core::Column;
+            match column {
+                Column::U32(values) => values.resize(200_000, 1),
+                Column::I32(values) => values.resize(200_000, 0),
+                Column::F32(values) => values.resize(200_000, 0.0),
+                Column::Vec3(values) => values.resize(200_000, [1.0; 3]),
+                _ => unreachable!(),
+            }
+        }
+        table.columns.insert(Name::new("id").unwrap(), rendom_core::Column::U32((1..=200_000).collect()));
+        let start = std::time::Instant::now();
+        let snapshot = Snapshot::unperformed(scene, time, Path::new("."), 42).unwrap();
+        assert_eq!(snapshot.revision(), 42);
+        assert!(snapshot.lazy_digest.as_ref().unwrap().get().is_none());
+        let prepared = start.elapsed();
+        let start = std::time::Instant::now();
+        let id = snapshot.id();
+        assert_eq!(snapshot.lazy_digest.as_ref().unwrap().get(), Some(&id.digest));
+        eprintln!("200,000 pieces: prepare {prepared:?}, requested content digest {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn unknown_act_destination_is_refused_by_name() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/first/scene.json")).unwrap();
+        value["acts"] = serde_json::json!([{
+            "name":"go","who":"still_box","from":0,"do":"walk_to","to":"nobody_here"
+        }]);
+        let error = Scene::read("scene.json", &value.to_string()).unwrap_err();
+        assert!(error.to_string().contains("nobody_here"), "{error:?}");
+    }
+
+    #[test]
     fn finish_resolves_camera_against_made_strikes() {
         let mut value: serde_json::Value =
             serde_json::from_str(include_str!("../../../tests/fixtures/first/scene.json")).unwrap();
@@ -629,6 +776,12 @@ mod tests {
             digest: Digest::of(b"scene"),
         };
         let draft = || Draft::new(id, scene.clone(), time.clone(), Path::new(".")).unwrap();
+        assert_eq!(crate::wind_field(&scene, &time.strikes).err().unwrap().code, "perform.missing");
+        assert_eq!(
+            crate::object_pose_at(&scene, scene.object("still_box").unwrap(), &time.strikes, Tick(0))
+                .unwrap_err().code,
+            "perform.missing"
+        );
         assert_eq!(
             draft()
                 .resolve(&When::parse("wait.ends").unwrap())
@@ -655,31 +808,55 @@ mod tests {
         for shot in &scene.shots {
             let end = shot.to.resolve(&time.strikes).unwrap();
             let first = shot.from.resolve(&time.strikes).unwrap();
-            let bodies = if first == Tick(0) {
-                let count = ((end - Tick(1)).0.div_euclid(ROW_STEP.0) + 2) as usize;
+            let bodies = {
+                let count = ((end - first - Tick(1)).0 + ROW_STEP.0 - 1).div_euclid(ROW_STEP.0) as usize + 1;
                 use rendom_core::{Column, math::UPRIGHT};
                 let body = Table::default()
                     .with("place", Column::Vec3(vec![[0.0; 3]; count]))
                     .with("turn", Column::Turn(vec![UPRIGHT; count]))
                     .with("scale", Column::Vec3(vec![[1.0; 3]; count]));
                 BTreeMap::from([(name("still_box"), body)])
-            } else {
-                BTreeMap::new()
             };
             rows.shots.insert(
                 shot.name.clone(),
-                Arc::new(Performed {
+                Arc::new(Performed::new(
                     first,
-                    known: end - Tick(1),
-                    end: Some(end),
+                    end - Tick(1),
+                    Some(end),
                     bodies,
-                    channels: BTreeMap::new(),
-                    events: Table::default(),
-                    events_since: Tick(0),
-                }),
+                    BTreeMap::new(),
+                    Table::default(),
+                    Tick(0),
+                )),
             );
         }
+        let bad = |shot| {
+            let mut rows = rows.clone();
+            rows.shots.insert(name("far"), Arc::new(shot));
+            rows
+        };
+        let far = &rows.shots[&name("far")];
+        let replace = |end, bodies, channels| Performed::new(
+            far.first, far.known, end, bodies, channels, Table::default(), Tick(0),
+        );
+        let no_body = bad(replace(far.end, BTreeMap::new(), BTreeMap::new()));
+        assert_eq!(draft().finish(no_body.clone(), made()).unwrap_err().code, "perform.missing");
+        let body = Table::default().with("scale", rendom_core::Column::Vec3(
+            vec![[1.0; 3]; far.bodies[&name("still_box")].rows()],
+        ));
+        let no_place = bad(replace(far.end, BTreeMap::from([(name("still_box"), body)]), BTreeMap::new()));
+        assert_eq!(draft().finish(no_place, made()).unwrap_err().code, "perform.missing");
+        let open = bad(replace(None, far.bodies.iter().map(|(n, body)| (n.clone(), body.to_table())).collect(), BTreeMap::new()));
+        assert_eq!(draft().finish(open, made()).unwrap_err().code, "perform.missing");
+        let channels = BTreeMap::from([(name("window_light"), Channel {
+            values: vec![9.0; far.bodies[&name("still_box")].rows()], steps: false,
+        })]);
+        let clash = bad(replace(far.end, far.bodies.iter().map(|(n, body)| (n.clone(), body.to_table())).collect(), channels));
+        assert_eq!(draft().finish(clash, made()).unwrap_err().code, "perform.two_writers");
+        let far_first = far.first;
         let film = draft().finish(rows, made()).unwrap();
+        assert_eq!(film.with_rows(Arc::new(no_body)).unwrap_err().code, "perform.missing");
+        assert_eq!(film.film().pose_at(scene.object("still_box").unwrap(), far_first).unwrap().base.unwrap().place, [0.0; 3]);
         assert_eq!(
             film.film().time.strikes.get(&name("wait.ends")).unwrap(),
             Tick(400)

@@ -205,6 +205,7 @@ fn film(play: &Play) -> Film<'_> {
         strikes: &play.time.strikes,
         folder: &play.folder,
         names: rendom_render::names::names,
+        resolved: None,
     }
 }
 

@@ -220,7 +220,7 @@ fn resting_groups(
     state: &FrameState,
 ) -> Result<Option<Vec<bool>>, Error> {
     if film.rows.is_some_and(|rows| rows.shots.values().any(|shot|
-        shot.bodies.values().any(|table| table.column("place").is_some())
+        shot.led_bodies().next().is_some()
     )) {
         return Ok(None);
     }

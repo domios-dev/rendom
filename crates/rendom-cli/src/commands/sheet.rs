@@ -276,6 +276,7 @@ fn sheet(words: &Words) -> Answer {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    load::snapshot(scene, &time, folder, Some(&path))?;
     let frame_dir = words.get("--dir").map(PathBuf::from);
 
     let strike_by_frame = strikes_by_frame(&time, total);
@@ -527,6 +528,8 @@ fn run_knob_sheet(words: &Words) -> Answer {
             .strikes)
     })?;
     let time = film_time(&path, explicit_time.as_deref(), words.usage, &base_loaded.scene)?;
+    let folder = path.parent().unwrap_or_else(|| Path::new("."));
+    load::snapshot(&base_loaded.scene, &time, folder, Some(&path))?;
     let frame_idx = resolve_frame(at_raw, &time)?;
 
     let gpu = open_gpu()?;

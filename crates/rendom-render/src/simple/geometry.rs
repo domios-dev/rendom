@@ -22,7 +22,7 @@ use rendom_letters::DistanceLayer;
 use rendom_look::{MeshSkins, Numbers as Track, asks_for_skins};
 use rendom_mesh::{
     Bytes, HandLinkChain, HandLinkParams, IkConstraint, Mesh, ResolvedIk, RetargetMap,
-    RetargetSession, RigTransform, mesh_to_world_point, solve_two_rig_hand_link_locals,
+    RetargetSession, RigTransform, solve_two_rig_hand_link_locals,
     world_to_mesh_point,
 };
 use rayon::prelude::*;
@@ -210,7 +210,7 @@ fn clip_clock(actor: &SkinnedActor, state: &FrameState) -> (Option<usize>, f32, 
         return (None, 0.0, 0.0);
     }
     if let Some(share) = performed_clip(state, &actor.name) {
-        let clip = (share.clip as usize).min(clips.len() - 1);
+        let clip = share.clip as usize;
         return (Some(clip), share.time, clips[clip].duration);
     }
     let val = |word| {
@@ -1276,6 +1276,9 @@ impl Geometry {
                         (ik.as_slice(), retarget.as_ref(), cloth.as_slice(), cloth_setup.as_ref(), hang.as_ref(), layers.as_slice()),
                     _ => (&[][..], None, &[][..], None, None, &[][..]),
                 };
+                for shot in film.rows.into_iter().flat_map(|rows| rows.shots.values()) {
+                    shot.check_clips(&object.name, m_arc.skeleton.as_ref().map_or(0, |s| s.clips.len()))?;
+                }
                 if let Some(skel) = m_arc.skeleton.as_ref() {
                     let mut actor_ik = Vec::with_capacity(ik_targets.len());
                     for target in ik_targets {
@@ -1740,54 +1743,7 @@ impl Geometry {
         performed: Option<rendom_scene::ClipShare>,
     ) -> Option<Vec3> {
         let actor = self.skinned.iter().find(|a| a.name.as_str() == name)?;
-        let skeleton = actor.mesh.skeleton.as_ref()?;
-        let val = |suffix: &str| {
-            let key = format!("{name}.{suffix}");
-            state.values.iter().find(|(k, _)| k.as_str() == key).map(|(_, v)| *v)
-        };
-        let looping = actor.hang.is_none();
-        let (clip_opt, anim_t) = if skeleton.clips.is_empty() {
-            (None, 0.0)
-        } else if let Some(share) = performed {
-            (Some((share.clip as usize).min(skeleton.clips.len() - 1)), share.time)
-        } else {
-            let clip = val("clip")
-                .map_or(0, |v| v.max(0.0).round() as usize)
-                .min(skeleton.clips.len() - 1);
-            let dur = skeleton.clips[clip].duration;
-            let pace = val("pace").unwrap_or(1.0);
-            let phase = val("phase").unwrap_or(0.0);
-            (Some(clip), seconds.max(0.0) * pace + phase * dur)
-        };
-        let root_node = skeleton
-            .joints
-            .iter()
-            .find(|j| {
-                let low = j.name.to_ascii_lowercase();
-                low.contains("pelvis") || low.contains("hips") || low.contains("root")
-            })
-            .or_else(|| skeleton.joints.first())
-            .map(|j| j.node as usize)
-            .unwrap_or(0);
-        let (_, worlds) = skeleton.eval_locals_and_worlds_with_ik(clip_opt, anim_t, looping, &[]);
-        let (_, rest_worlds) = skeleton.eval_locals_and_worlds_with_ik(None, 0.0, true, &[]);
-        let wm = worlds.get(root_node)?;
-        let rm = rest_worlds.get(root_node)?;
-        let mesh_mid = actor.mesh.middle();
-        let mesh_pt = [
-            mesh_mid[0] + (wm[0][3] - rm[0][3]) as f32,
-            mesh_mid[1] + (wm[1][3] - rm[1][3]) as f32,
-            mesh_mid[2],
-        ];
-        let wp = mesh_to_world_point(
-            mesh_pt,
-            world_box.middle,
-            world_box.turn,
-            world_box.size,
-            mesh_mid,
-            actor.mesh.size(),
-        );
-        Some([wp[0], wp[1], world_box.middle[2] - 0.5 * world_box.size[2]])
+        crate::wake::root_at(&actor.mesh, name, state, world_box, seconds, performed, actor.hang.is_none())
     }
 }
 
@@ -1830,9 +1786,8 @@ impl parts::Geometry for Geometry {
         close: Tick,
     ) -> Result<(), Error> {
         let performed: BTreeSet<_> = film.rows.into_iter().flat_map(|rows| rows.shots.values())
-            .flat_map(|shot| &shot.bodies)
-            .filter(|(_, table)| table.column("place").is_some())
-            .map(|(name, _)| name.object_id())
+            .flat_map(|shot| shot.led_bodies())
+            .map(Name::object_id)
             .collect();
         let groups = self.groups.iter().enumerate();
         let landed = groups.map(|(gi, group)| {
@@ -1925,6 +1880,8 @@ impl parts::Geometry for Geometry {
                             &self.cloth_history, simulation, object, simulation_state, &actor.mesh,
                             actor.retarget_assets, &self.cloth_meshes, actor.sheet.as_deref(),
                             |state, space| {
+                                // Authored films keep their original cloth bake. Performed films
+                                // solve linked hands at every cloth tick before using their bones.
                                 let coupled = (simulation.rows.is_some() && self.links.iter().any(|link|
                                     link.actor_a == actor_idx || link.actor_b == actor_idx
                                 )).then(|| {

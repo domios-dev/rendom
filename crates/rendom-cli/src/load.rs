@@ -5,12 +5,12 @@
 //! `rendom-parts` and `rendom-layout`, and is a plain scene from then on.
 
 use crate::surface::MeshSurfaceSampler;
-use rendom_core::{Digest, Error, Failure, FilmTime, Name, Strikes, Tick};
+use rendom_core::{Error, Failure, FilmTime, Name, Strikes, Tick};
 use rendom_layout::{
     CameraSpec, CheckReport, ParsedCamera, ScreenBox, SolvedLayout, largest_height, object_world_box, project_boxes_camera,
 };
 use rendom_parts::{Counts, Job, Unfolded, is_written, unfold, unfold_value};
-use rendom_scene::{Build, Draft, Performance, Scene, SceneId, Snapshot, WorldBox, state_at};
+use rendom_scene::{Build, Scene, Snapshot, WorldBox, state_at};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -531,14 +531,8 @@ pub fn snapshot(
     folder: &Path,
     source: Option<&Path>,
 ) -> Result<Snapshot, Error> {
-    let scene_words = serde_json::to_vec(scene).expect("serializable scene");
-    let time_words = serde_json::to_vec(time).expect("serializable clock");
-    let id = SceneId {
-        rev: source.map_or(0, crate::commands::read_scene_revision),
-        digest: Digest::of_parts([("scene", scene_words.as_slice()), ("time", time_words.as_slice())]),
-    };
-    Draft::new(id, scene.clone(), time.clone(), folder)?
-        .finish(Performance { of: id, shots: BTreeMap::new() }, Strikes::default())
+    let rev = source.map_or(0, crate::commands::read_scene_revision);
+    Snapshot::unperformed(scene.clone(), time.clone(), folder, rev)
 }
 
 /// Reads the scene and selected clock once and returns the ready film with load diagnostics.

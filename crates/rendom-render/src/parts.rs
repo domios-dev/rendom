@@ -113,6 +113,19 @@ const MOST_ROWS: usize = 1 << 24;
 impl World {
     /// Joins and uploads the tables of a scene.
     pub fn new(shaders: &Shaders, scene: &Scene) -> Result<Self, Error> {
+        Self::make(shaders, scene, |object| scene.can_lead(object))
+    }
+
+    /// Builds rest data knowing which bodies can also be led by performed rows.
+    pub fn for_film(shaders: &Shaders, film: Film<'_>) -> Result<Self, Error> {
+        Self::make(shaders, film.scene, |object| film.can_lead(object))
+    }
+
+    fn make(
+        shaders: &Shaders,
+        scene: &Scene,
+        can_lead: impl Fn(&rendom_scene::Object) -> bool,
+    ) -> Result<Self, Error> {
         let mut joined: Vec<PieceRest> = Vec::new();
         let mut groups = Vec::new();
         for object in scene.by_name() {
@@ -162,7 +175,7 @@ impl World {
                     changes: scene.changes(object),
                     mesh: matches!(object.build, rendom_scene::Build::Mesh { .. }),
                     skinned: false,
-                    keyed: scene.can_lead(object),
+                    keyed: can_lead(object),
                     stored: None,
                     still: None,
                 });
@@ -349,6 +362,7 @@ impl<'a> Parts<'a> {
         cache: Option<&mut Cache>,
     ) -> Result<Self, Error> {
         let own = rendom_look::Film {
+            resolved: Some(film),
             scene: film.scene,
             strikes: &film.time.strikes,
             folder: film.folder,

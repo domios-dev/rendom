@@ -374,12 +374,18 @@ impl Seen {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Build {
+    /// A water surface reserved for the water solver.
     Water {
+        /// Wave height in m.
         waves: f32,
+        /// Wavelength in m.
         length: f32,
+        /// Wind speed in m/s.
         wind: f32,
+        /// Solver cell size in m.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cell: Option<f32>,
+        /// Name of the bottom surface.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bed: Option<Name>,
     },
@@ -780,7 +786,7 @@ impl Look {
             return LightMode::Live;
         }
         let carried_by_moving = scene.objects.iter().any(|o| {
-            o.look == *name && (!o.keys.is_empty() || matches!(o.build, Build::Pieces { ref operators, .. } if !operators.nodes.is_empty()))
+            o.look == *name && (scene.can_lead(o) || matches!(o.build, Build::Pieces { ref operators, .. } if !operators.nodes.is_empty()))
         });
         if carried_by_moving {
             return LightMode::Live;

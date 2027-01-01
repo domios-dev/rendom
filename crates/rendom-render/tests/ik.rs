@@ -458,7 +458,7 @@ fn performed_box_and_skinned_actor_share_the_drawn_pose() {
     let actor_height = if actor.is_some() { 0.89 } else { 1.0 };
     let actor_turn = if actor.is_some() { rendom_scene::turn_from_angles(180.0, 0.0, 0.0) } else { UPRIGHT };
     scene["objects"][1]["build"]["ik"] = json!([
-        {"name":"gaze","kind":"look_at","bone":"head","target":[0,-4,head_height],"weight":0.0}
+        {"name":"gaze","kind":"look_at","bone":"head","target":[0,-4,head_height]}
     ]);
     let scarf = if actor.is_some() {
         scene["objects"][1]["size"] = json!([0.75, 0.55, 1.78]);
@@ -488,35 +488,43 @@ fn performed_box_and_skinned_actor_share_the_drawn_pose() {
     let id = SceneId { rev: 1, digest: Digest::of(&glb) };
     let n = |name: &str| Name::new(name).unwrap();
     let count = 241;
-    let rows = |shift: f32, look: bool| {
+    let rows = |shift: f32, look: bool, sun: f32, clip: u32| {
         let base = |start: f32, y, z, speed, turn| Table::default()
             .with("place", Column::Vec3((0..count).map(|i| [start + speed * (i as f32 / 240.0), y, z]).collect()))
             .with("turn", Column::Turn(vec![turn; count]))
             .with("scale", Column::Vec3(vec![[1.0; 3]; count]));
         let rig = base(shift, 0.0, actor_height, 0.7, actor_turn)
-            .with("clip", Column::U32(vec![0; count]))
+            .with("clip", Column::U32(vec![clip; count]))
             .with("clip.time", Column::F32((0..count).map(|i| i as f32 / 120.0).collect()))
             .with("clip.weight", Column::F32(vec![1.0; count]))
             .with("ik.gaze.target", Column::Vec3(vec![[2.0, -3.0, head_height]; count]))
             .with("ik.gaze.weight", Column::F32((0..count)
                 .map(|i| if look && (1..count - 1).contains(&i) { 1.0 } else { 0.0 }).collect()));
-        Performance { of: id, shots: BTreeMap::from([(n("s1"), Arc::new(Performed {
-            first: Tick(0), known: Tick(95_999), end: Some(Tick(96_000)),
-            bodies: BTreeMap::from([(n("rig"), rig), (n("box"), base(-1.3 + shift, 0.0, 0.35, 0.3, UPRIGHT))]),
-            channels: BTreeMap::new(), events: Table::default(), events_since: Tick(0),
-        }))]) }
+        Performance { of: id, shots: BTreeMap::from([(n("s1"), Arc::new(Performed::new(
+                     Tick(0), Tick(95_999), Some(Tick(96_000)),
+            BTreeMap::from([(n("rig"), rig), (n("box"), base(-1.3 + shift, 0.0, 0.35, 0.3, UPRIGHT))]),
+            BTreeMap::from([(n("sun.strength"), rendom_scene::Channel {
+                values: vec![sun; count], steps: false,
+            })]), Table::default(), Tick(0),
+        )))]) }
     };
     let mut made = Strikes::default();
     for act in &scene.acts {
         made.0.insert(n(&format!("{}.starts", act.name)), Tick(0));
         made.0.insert(n(&format!("{}.ends", act.name)), Tick(95_999));
     }
-    let snapshot = Draft::new(id, scene, time, folder).unwrap().finish(rows(0.0, true), made).unwrap();
+    let snapshot = Draft::new(id, scene, time, folder).unwrap().finish(rows(0.0, true, 2.5, 0), made).unwrap();
     let mut changed = snapshot.clone();
     for index in 1..=100 {
-        changed = changed.with_rows(Arc::new(rows(index as f32 * 0.003, true))).unwrap();
+        changed = changed.with_rows(Arc::new(rows(index as f32 * 0.003, true, 2.5, 0))).unwrap();
     }
-    let forward = snapshot.with_rows(Arc::new(rows(0.0, false))).unwrap();
+    let forward = snapshot.with_rows(Arc::new(rows(0.0, false, 2.5, 0))).unwrap();
+    let channel = snapshot.with_rows(Arc::new(rows(0.0, true, 0.0, 0))).unwrap();
+    let invalid = snapshot.with_rows(Arc::new(rows(0.0, true, 2.5, u32::MAX))).unwrap();
+    let quality = Quality { size: [64, 36], ..Quality::named(Quality::FAST).unwrap() };
+    let error = Renderer::new(&GPU, invalid.film(), &quality).err().expect("invalid clip is refused");
+    assert_eq!(error.code, "perform.bad_clip");
+    assert!(error.message.contains("rig") && error.message.contains("4294967295"));
     let tick = Tick(24_000);
     let mut evidence = BTreeMap::new();
     for (label, preset) in [("clay", Quality::CLAY), ("fast", Quality::FAST), ("final", Quality::FILM)] {
@@ -525,7 +533,9 @@ fn performed_box_and_skinned_actor_share_the_drawn_pose() {
         let mut cache = rendom_render::Cache::new();
         let mut pose_pixels = BTreeMap::new();
         let mut baseline_ids = Vec::new();
-        for (case, snapshot) in [("walk-and-look", &snapshot), ("walk", &forward), ("rows-replaced", &changed)] {
+        let mut baseline_rgb = Vec::new();
+        for (case, snapshot) in [("walk-and-look", &snapshot), ("walk", &forward),
+            ("rows-replaced", &changed), ("channel", &channel)] {
             let film = snapshot.film();
             let state = film.state_at(tick).unwrap();
             let mut renderer = Renderer::new_with_cache(&GPU, film, &quality, &mut cache).unwrap();
@@ -539,6 +549,12 @@ fn performed_box_and_skinned_actor_share_the_drawn_pose() {
             let ids = drawn.frame.layer("ids").unwrap().image().pixels().as_u32().unwrap();
             if case == "walk-and-look" {
                 baseline_ids.extend_from_slice(ids);
+                baseline_rgb = rgb_pixels(&drawn);
+            } else if case == "channel" {
+                assert_eq!(ids, baseline_ids, "{label} channel changed geometry");
+                if label != "clay" {
+                    assert_ne!(rgb_pixels(&drawn), baseline_rgb, "{label} ignored sun.strength");
+                }
             } else {
                 assert_ne!(ids, baseline_ids, "{label} has the same ID pixels for {case}");
             }
@@ -560,7 +576,8 @@ fn performed_box_and_skinned_actor_share_the_drawn_pose() {
                 }
                 assert!(count > 0, "{label} has no pixels for {name}");
                 let centre = (sum as f32 / count as f32 + 0.5) / size[0] as f32;
-                assert!((centre - screen[0]).abs() < 0.06, "{label} {name} has x={centre}, pose projects to {}", screen[0]);
+                let tolerance = if name == "box" { 0.012 } else { 0.035 };
+                assert!((centre - screen[0]).abs() < tolerance, "{label} {name} has x={centre}, pose projects to {}", screen[0]);
                 samples.insert(name, json!({"pose":place,"screen_x":screen[0],"ids_x":centre,"pixels":count}));
             }
             pose_pixels.insert(case, samples);

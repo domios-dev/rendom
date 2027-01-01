@@ -24,6 +24,7 @@ use crate::identity::{FrameInputs, json};
 use crate::points::{inherits_air, stroke_ends};
 use crate::simple::cloth;
 use crate::values::of_object;
+use crate::wake::WakeMeshes;
 use rendom_core::attribute::COPY_STATIC;
 use rendom_core::time::sample_tick;
 use rendom_core::{Digest, Error, Name, Strikes, Tick};
@@ -147,17 +148,25 @@ impl FrameInputs<'_> {
             ..self.scene.clone()
         };
         let film = Film { scene: self.scene, time: self.time, folder: folder.unwrap_or(Path::new(".")), rows };
+        let wakes = if rows.is_some() && self.quality.way == crate::Way::Fast
+            && rendom_look::uses_volumetric_air(self.scene)
+        {
+            Some(WakeMeshes::read(film)?)
+        } else {
+            None
+        };
+        let wind = if rows.is_some() { film.wind_field()? } else { None };
         let cloth = cloth::frame_inputs(self, film, frames.clone())?;
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
         let share = frames.len().div_ceil(threads).max(1) as u32;
-        let (parts, light, common, cloth) = (&parts, &light, &common, &cloth);
+        let (parts, light, common, cloth, wakes, wind) = (&parts, &light, &common, &cloth, wakes.as_ref(), wind.as_ref());
         std::thread::scope(|scope| {
             let starts = frames.clone().step_by(share as usize);
             let asked: Vec<_> = starts
                 .map(|start| {
                     let some = start..start.saturating_add(share).min(frames.end);
                     scope.spawn(move || {
-                        some.map(|frame| self.one(frame, common, light, parts, film, cloth.get(&frame)))
+                        some.map(|frame| self.one(frame, common, light, parts, film, cloth.get(&frame), wakes, wind))
                             .collect::<Result<Vec<_>, _>>()
                     })
                 })
@@ -179,6 +188,8 @@ impl FrameInputs<'_> {
         parts: &Parts,
         film: Film<'_>,
         cloth: Option<&Digest>,
+        wakes: Option<&WakeMeshes>,
+        wind: Option<&rendom_scene::wind::Field>,
     ) -> Result<Digest, Error> {
         let time = self.time;
         let asked = if film.rows.is_some() { film } else { Film { scene: light, ..film } };
@@ -204,9 +215,16 @@ impl FrameInputs<'_> {
                 values,
             } = state;
             seen.extend(json(&(camera, values)));
+            if let Some(wind) = wind {
+                let at = state.tick.seconds() as f32;
+                let sources: Vec<_> = wind.source_samples(at)
+                    .map(|sample| [sample.position_radius, sample.axis_height, sample.speeds])
+                    .collect();
+                seen.extend(json(&(wind.clock_packet(at), sources)));
+            }
             if let Some(shot) = film.rows.and_then(|rows| rows.shots.get(&state.shot)) {
                 for (object, authored) in objects.iter().zip(&film.scene.objects) {
-                    if !authored.hidden && shot.bodies.contains_key(&object.name) {
+                    if !authored.hidden && (shot.has_body(&object.name) || !authored.keys.is_empty()) {
                         seen.extend(json(&(&object.name, &object.pose)));
                     }
                 }
@@ -253,6 +271,12 @@ impl FrameInputs<'_> {
         let used = self.caches.iter().filter(|bake| bake.at < end);
         let baked: Vec<u8> = used.flat_map(|bake| bake.digest.0).collect();
         let mut things = Vec::new();
+        if let Some(wakes) = wakes {
+            let packet = wakes.packet(film, &first)?;
+            if !packet.is_empty() {
+                things.extend(Digest::of_parts([("Fast wake", bytemuck::cast_slice(&packet))]).0);
+            }
+        }
         if let Some(cloth) = cloth {
             things.extend(cloth.0);
         }
@@ -273,9 +297,9 @@ impl FrameInputs<'_> {
                 let within: Vec<i64> = within.map(|change| change.0 - open.0).collect();
                 things.extend(json(&(form, thing.changes.len() == form, within)));
             }
-            if let Some(obj) = thing.keyed_object {
-                let p0 = rendom_scene::object_pose_at(obj, &time.strikes, open)?;
-                let p1 = rendom_scene::object_pose_at(obj, &time.strikes, last)?;
+            if let Some(obj) = thing.keyed_object.filter(|_| film.rows.is_none()) {
+                let p0 = rendom_scene::object_pose_at(self.scene, obj, &time.strikes, open)?;
+                let p1 = rendom_scene::object_pose_at(self.scene, obj, &time.strikes, last)?;
                 for pose in [p0, p1].into_iter().flatten() {
                     things.extend(json(&(
                         pose.pos,
@@ -763,6 +787,124 @@ mod performance_identity_tests {
     use std::sync::Arc;
 
     #[test]
+    fn old_pose_changes_wind_sources_without_changing_the_shutter_pose() {
+        let mut scene = Scene::read("scene.json", include_str!("../../../tests/fixtures/first/scene.json")).unwrap();
+        let time = FilmTime::read("time.json", include_str!("../../../tests/fixtures/first/time.json")).unwrap();
+        scene.shots.truncate(1);
+        let name = Name::new("still_box").unwrap();
+        let plate = scene.objects.iter_mut().find(|object| object.name == name).unwrap();
+        plate.size = [2.4, 1.0, 0.3];
+        scene.wind = Some(serde_json::from_value(serde_json::json!({
+            "sources":[{"kind":"wake","of":"still_box"}]
+        })).unwrap());
+        scene.looks.insert(Name::new("fog").unwrap(), serde_json::from_value(serde_json::json!({
+            "kind":"air.fog","values":{"density":0.02}
+        })).unwrap());
+        scene.shots[0].shutter = 0.0;
+        let shot = &scene.shots[0];
+        let end = shot.to.resolve(&time.strikes).unwrap();
+        let count = ((end.0 - 1 + 399) / 400 + 1) as usize;
+        let rows = |kick| {
+            let mut places: Vec<_> = (0..count).map(|i| [0.0, 0.0, 0.5 + i as f32 * 0.01]).collect();
+            places[204][2] += kick;
+            let body = Table::default().with("place", Column::Vec3(places))
+                .with("turn", Column::Turn(vec![UPRIGHT; count]))
+                .with("scale", Column::Vec3(vec![[1.0; 3]; count]));
+            Performance {
+                of: SceneId { rev: 1, digest: Digest::of(b"wind scene") },
+                shots: BTreeMap::from([(shot.name.clone(), Arc::new(Performed::new(
+                    Tick(0), end - Tick(1), Some(end), BTreeMap::from([(name.clone(), body)]),
+                    BTreeMap::new(), Table::default(), Tick(0),
+                )))]),
+            }
+        };
+        let before = rows(0.0);
+        let after = rows(0.2);
+        let film = |rows| Film { scene: &scene, time: &time, folder: Path::new("."), rows: Some(rows) };
+        let plate = scene.object("still_box").unwrap();
+        assert_eq!(film(&before).pose_at(plate, Tick(96_000)).unwrap(), film(&after).pose_at(plate, Tick(96_000)).unwrap());
+        let wind_before = film(&before).wind_field().unwrap().unwrap();
+        let wind_after = film(&after).wind_field().unwrap().unwrap();
+        assert_ne!(wind_before.wake_samples(2.0).next().unwrap().speeds, wind_after.wake_samples(2.0).next().unwrap().speeds);
+        let quality = Quality { samples: 1, ..Quality::named(Quality::FILM).unwrap() };
+        let inputs = FrameInputs { frame: 0, scene: &scene, time: &time, shaders: &[], quality: &quality,
+            caches: &[], pictures: Pictures::none(), engine: "test", tracing: "test" };
+        let ids_before = inputs.identities_with_rows(Some(&before), 25..49).unwrap();
+        let ids_after = inputs.identities_with_rows(Some(&after), 25..49).unwrap();
+        assert_eq!(ids_before[0], ids_after[0]);
+        assert_ne!(ids_before[23], ids_after[23]);
+    }
+
+    #[test]
+    fn fast_identity_changes_only_at_shutter_or_consumed_wake_samples() {
+        let mut scene = Scene::read("scene.json", include_str!("../../../tests/fixtures/first/scene.json")).unwrap();
+        let mut time = FilmTime::read("time.json", include_str!("../../../tests/fixtures/first/time.json")).unwrap();
+        time.rate = FrameRate::new(100, 1).unwrap();
+        time.end = Tick(336_000);
+        scene.shots.truncate(1);
+        let shot = &mut scene.shots[0];
+        shot.to = rendom_core::When::tick(time.end);
+        shot.shutter = 0.0;
+        let shot_name = shot.name.clone();
+        let actor = Name::new("still_box").unwrap();
+        scene.objects.iter_mut().find(|object| object.name == actor).unwrap().class = "person".into();
+        scene.looks.insert(Name::new("fog").unwrap(), serde_json::from_value(serde_json::json!({
+            "kind": "air.fog",
+            "values": {"froxel": 1.0, "density": 0.02},
+        })).unwrap());
+        assert!(rendom_look::uses_volumetric_air(&scene));
+
+        let make_rows = |offset: f32| {
+            let count = (time.end.0 / 400 + 1) as usize;
+            let mut places: Vec<_> = (0..count)
+                .map(|row| [row as f32 / 240.0, 0.6, 0.7])
+                .collect();
+            places[240][0] += offset;
+            let table = Table::default()
+                .with("place", Column::Vec3(places))
+                .with("turn", Column::Turn(vec![UPRIGHT; count]))
+                .with("scale", Column::Vec3(vec![[1.0; 3]; count]));
+            Performance {
+                of: SceneId { rev: 1, digest: Digest::of(b"wake scene") },
+                shots: BTreeMap::from([(shot_name.clone(), Arc::new(Performed::new(
+                     Tick(0),
+                    time.end - Tick(1),
+                    Some(time.end),
+                    BTreeMap::from([(actor.clone(), table)]),
+                    BTreeMap::new(),
+                    Table::default(),
+                    Tick(0),
+                )))]),
+            }
+        };
+        let fast = Quality::named(Quality::FAST).unwrap();
+        let inputs = FrameInputs {
+            frame: 0,
+            scene: &scene,
+            time: &time,
+            shaders: &[],
+            quality: &fast,
+            caches: &[],
+            pictures: Pictures::none(),
+            engine: "test",
+            tracing: "test",
+        };
+        let frames = 199..602;
+        let changed = |inputs: FrameInputs<'_>| {
+            let before = inputs.identities_with_rows(Some(&make_rows(0.0)), frames.clone()).unwrap();
+            let after = inputs.identities_with_rows(Some(&make_rows(0.25)), frames.clone()).unwrap();
+            frames.clone().zip(before.iter().zip(&after))
+                .filter_map(|(frame, (a, b))| (a != b).then_some(frame))
+                .collect::<Vec<_>>()
+        };
+        // The figure moves before and after the edit, so the two motion probes
+        // leave its packet unchanged. Only the displayed trail offsets see it.
+        assert_eq!(changed(inputs), [200, 228, 258, 292, 330, 372, 420, 475, 535, 600]);
+        let final_quality = Quality::named(Quality::FILM).unwrap();
+        assert_eq!(changed(FrameInputs { quality: &final_quality, ..inputs }), [200]);
+    }
+
+    #[test]
     fn row_between_shutter_samples_only_changes_frames_that_read_it() {
         let scene = Scene::read("scene.json", include_str!("../../../tests/fixtures/first/scene.json")).unwrap();
         let mut time = FilmTime::read("time.json", include_str!("../../../tests/fixtures/first/time.json")).unwrap();
@@ -782,10 +924,10 @@ mod performance_identity_tests {
                 .with("scale", Column::Vec3(vec![[1.0; 3]; count]));
             Performance {
                 of: SceneId { rev: 1, digest: Digest::of(b"scene") },
-                shots: BTreeMap::from([(shot.name.clone(), Arc::new(Performed {
-                    first, known, end: Some(end), bodies: BTreeMap::from([(name.clone(), table)]),
-                    channels: BTreeMap::new(), events: Table::default(), events_since: Tick(0),
-                }))]),
+                shots: BTreeMap::from([(shot.name.clone(), Arc::new(Performed::new(
+                    first, known, Some(end), BTreeMap::from([(name.clone(), table)]),
+                    BTreeMap::new(), Table::default(), Tick(0),
+                )))]),
             }
         };
         let quality = Quality { samples: 8, ..Quality::named(Quality::DEFAULT).unwrap() };

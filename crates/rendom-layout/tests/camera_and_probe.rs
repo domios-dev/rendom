@@ -751,10 +751,11 @@ fn probe_reads_the_same_box_as_the_snapshot() {
         .with("place", Column::Vec3(places.to_vec()))
         .with("turn", Column::Turn(vec![UPRIGHT; 2]))
         .with("scale", Column::Vec3(vec![[1.0; 3]; 2]));
-    let rows = Performed { first: Tick(0), known: Tick(400), end: None,
-        bodies: BTreeMap::from([(name.clone(), table)]), channels: BTreeMap::new(),
-        events: Table::default(), events_since: Tick(0),
-    };
+    let rows = Performed::new(
+                     Tick(0), Tick(400), None,
+        BTreeMap::from([(name.clone(), table)]), BTreeMap::new(),
+        Table::default(), Tick(0),
+    );
     let snapshot = snapshot.with_rows(Arc::new(Performance { of: id, shots: BTreeMap::from([(shot, Arc::new(rows))]) })).unwrap();
     let film = snapshot.film();
     let tick = Tick(200);

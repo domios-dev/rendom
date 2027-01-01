@@ -1131,7 +1131,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         &loaded_time,
         start_frame,
         end_frame,
-        snapshot.id().rev,
+        snapshot.revision(),
         &shaders,
     )?;
 

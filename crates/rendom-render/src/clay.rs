@@ -215,7 +215,7 @@ impl<'a> Clay<'a> {
         let pictures = Arc::new(Pictures::open_with_cache(scene, film.folder, pic_cache)?);
         let mut shaders = Shaders::with_cache(gpu, film.folder, shader_cache);
         let baked = rendom_sim::open_as_it_is(scene, film.time, film.folder)?;
-        let mut world = World::new(&shaders, scene)?;
+        let mut world = World::for_film(&shaders, film)?;
         world.attach(scene, &baked);
         let mut numbers = None;
         let live_objects = field_ids(scene);
