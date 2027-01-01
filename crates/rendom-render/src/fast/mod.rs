@@ -41,7 +41,7 @@ use rendom_graph::{
 use rendom_image::{ColorSpace, Extent2D, Frame, FrameMetadata, Image, PixelFormat};
 use rendom_look::{FastStage, Look, asks_for_skins, with_library};
 use rendom_mesh::{DrawIndexedIndirectCommand, MeshTransform, SelectOptions};
-use rendom_scene::{FrameState, state_at, update_state_at};
+use rendom_scene::FrameState;
 use rendom_shader::{ShaderSource, Stage};
 use rendom_sim::Bake;
 use std::collections::HashMap;
@@ -1145,9 +1145,9 @@ impl<'a> Fast<'a> {
         }
         let mut state_slot = self.cached_state.take();
         if let Some(ref mut cached) = state_slot {
-            update_state_at(scene, &time.strikes, open, cached)?;
+            self.film.update_state_at(open, cached)?;
         } else {
-            state_slot = Some(state_at(scene, &time.strikes, open)?);
+            state_slot = Some(self.film.state_at(open)?);
         }
         let state = state_slot.as_ref().expect("state initialized");
         let size = self.quality.size;
@@ -2267,8 +2267,7 @@ impl<'a> Fast<'a> {
         let froxel_out = match &self.froxel_air {
             Some(froxel) => froxel.record(
                 &mut passes,
-                self.film.scene,
-                &self.film.time.strikes,
+                self.film,
                 &self.geometry,
                 state,
                 size,
@@ -2409,7 +2408,7 @@ impl<'a> Fast<'a> {
                 )
             });
             let even = time.rate.frame_to_tick(i64::from(frame & !1));
-            let held = match state_at(scene, &time.strikes, even) {
+            let held = match self.film.state_at(even) {
                 Ok(s) if s.shot == state.shot => s,
                 Ok(_) => state.clone(),
                 Err(error) if error.code == "clock.outside" => state.clone(),
@@ -2544,7 +2543,7 @@ impl<'a> Fast<'a> {
         if open >= time.end {
             return Err(outside(frame, open, time));
         }
-        let state = state_at(scene, &time.strikes, open)?;
+        let state = self.film.state_at(open)?;
         let size = self.quality.size;
         let mut passes = Passes::new(format!("bake light {frame}"));
         let moment = Moment {

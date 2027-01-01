@@ -151,6 +151,7 @@ impl Worker {
                         scene: &source,
                         time: &live.time.time,
                         folder,
+                        rows: None,
                     };
                     let quality = &live.quality;
                     let mut final_quality =
@@ -717,6 +718,7 @@ impl Displayed {
                         scene: &scene.source,
                         time: &scene.time,
                         folder: Path::new("."),
+                        rows: None,
                     },
                     self.picture.job,
                     Arc::from(name),
@@ -1209,6 +1211,7 @@ fn pick_on_card(
                 scene,
                 time,
                 folder,
+                rows: None,
             },
             &quality,
             &mut kept,

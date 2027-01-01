@@ -13,7 +13,7 @@ use super::mould::VolumeAssets;
 use crate::shaders::Shaders;
 use crate::simple::geometry::Geometry;
 use rendom_core::math::{Vec3, add, rotate};
-use rendom_core::{Error, Failure, Strikes, Tick};
+use rendom_core::{Error, Failure, Tick};
 use rendom_geometry::RasterData;
 use rendom_gpu::{
     BlendMode, ClearColor, CompareOp, Device, Filter, Format, GraphicsPipeline,
@@ -21,7 +21,7 @@ use rendom_gpu::{
 };
 use rendom_graph::{BufferId, DrawBuilder, Graph as Passes, ImageId, Runner};
 use rendom_look::{FastStage, Look, with_library};
-use rendom_scene::{Build, FrameState, Scene, WorldBox, object_pose_at, turn_from_angles};
+use rendom_scene::{Build, Film, FrameState, Scene, WorldBox};
 use rendom_shader::{ShaderSource, Stage};
 use std::path::Path;
 
@@ -378,8 +378,7 @@ impl FroxelAir {
     pub(crate) fn record(
         &self,
         passes: &mut Passes,
-        scene: &Scene,
-        strikes: &Strikes,
+        film: Film<'_>,
         geometry: &Geometry,
         state: &FrameState,
         size: [u32; 2],
@@ -391,7 +390,8 @@ impl FroxelAir {
         sparams: &impl bytemuck::NoUninit,
         light_grid: Option<&super::light_grid::LightGridBinding>,
     ) -> Result<FroxelOutputs, Error> {
-        let packed = pack_volumes(scene, strikes, geometry, state, &self.assets)?;
+        let scene = film.scene;
+        let packed = pack_volumes(film, geometry, state, &self.assets)?;
 
         let global_fog = scene.looks.iter().any(|(name, look)| {
             matches!(look.kind.as_str(), "air.fog" | "air.cold_fog")
@@ -930,12 +930,12 @@ struct PackedVolumes {
 }
 
 fn pack_volumes(
-    scene: &Scene,
-    strikes: &Strikes,
+    film: Film<'_>,
     geometry: &Geometry,
     state: &FrameState,
     assets: &VolumeAssets,
 ) -> Result<PackedVolumes, Error> {
+    let scene = film.scene;
     let mut volumes = Vec::new();
     let mut paths = Vec::new();
     let mut outlines = Vec::new();
@@ -1183,37 +1183,28 @@ fn pack_volumes(
         }
     }
     let now_sec = state.tick.seconds() as f32;
-    let eval_world_box_at = |obj: &rendom_scene::Object, sec: f32| -> WorldBox {
+    let eval_world_box_at = |obj: &rendom_scene::Object, sec: f32| -> Result<_, Error> {
         let tick = Tick((f64::from(sec.max(0.0)) * 48_000.0).round() as i64);
-        if let Ok(Some(pose)) = object_pose_at(obj, strikes, tick) {
-            let turn = turn_from_angles(pose.yaw, pose.pitch, pose.roll);
-            let base = obj.body();
-            let size = [
-                base[0] * pose.scale[0],
-                base[1] * pose.scale[1],
-                base[2] * pose.scale[2],
-            ];
-            return WorldBox {
-                middle: pose.pos,
-                turn,
-                size,
+        if let Some(base) = film.pose_at(obj, tick)?.base {
+            let size = obj.body();
+            let space = WorldBox {
+                middle: base.place,
+                turn: base.turn,
+                size: std::array::from_fn(|axis| size[axis] * base.scale[axis]),
             };
+            let clip = base.clips.into_iter().find(|share| share.weight == 1.0);
+            return Ok((space, clip));
         }
-        if (sec - now_sec).abs() < 1e-4 {
-            if let Some(wb) = state
-                .objects
-                .iter()
-                .find(|s| s.name == obj.name)
-                .and_then(|s| s.space().ok())
-            {
-                return wb;
-            }
-        }
-        WorldBox {
+        let space = if (sec - now_sec).abs() < 1e-4 {
+            state.object(obj.name.as_str()).and_then(|object| object.space().ok())
+        } else {
+            None
+        };
+        Ok((space.unwrap_or_else(|| WorldBox {
             middle: obj.at,
             turn: obj.turn(),
             size: obj.body(),
-        }
+        }), None))
     };
 
     for obj in scene.by_name() {
@@ -1228,29 +1219,28 @@ fn pack_volumes(
         if !is_person && !is_wake {
             continue;
         }
-        let wb_now = eval_world_box_at(obj, now_sec);
+        let (wb_now, _) = eval_world_box_at(obj, now_sec)?;
+        if wb_now.size.contains(&0.0) { continue; }
         let radius = (0.5 * wb_now.size[0].max(wb_now.size[1])).clamp(0.38, 12.0);
         let height = wb_now.size[2].max(0.5);
 
-        let foot_at = |sec: f32| -> Vec3 {
-            let wb = eval_world_box_at(obj, sec);
-            if let Some(root_foot) = geometry.actor_root_world_at(obj.name.as_str(), state, wb, sec) {
-                return root_foot;
-            }
-            [wb.middle[0], wb.middle[1], wb.middle[2] - 0.5 * wb.size[2]]
+        let foot_at = |sec: f32| -> Result<Vec3, Error> {
+            let (wb, clip) = eval_world_box_at(obj, sec)?;
+            Ok(geometry.actor_root_world_at(obj.name.as_str(), state, wb, sec, clip)
+                .unwrap_or([wb.middle[0], wb.middle[1], wb.middle[2] - 0.5 * wb.size[2]]))
         };
 
-        let p_now = foot_at(now_sec);
+        let p_now = foot_at(now_sec)?;
         // Check if this figure actually moves (either via keys or skinned root motion) before emitting a full trail.
-        let p_prev = foot_at((now_sec - 0.35).max(0.0));
-        let p_earlier = foot_at((now_sec - 1.50).max(0.0));
+        let p_prev = foot_at((now_sec - 0.35).max(0.0))?;
+        let p_earlier = foot_at((now_sec - 1.50).max(0.0))?;
         let moved = ((p_now[0] - p_prev[0]).hypot(p_now[1] - p_prev[1]) > 0.01)
             || ((p_now[0] - p_earlier[0]).hypot(p_now[1] - p_earlier[1]) > 0.02);
 
         if moved && obstacles.len() + WAKE_TRAIL_AGES.len() <= MAX_AIR_OBSTACLES {
             let mut trail_pts = [[0.0f32; 3]; WAKE_TRAIL_AGES.len()];
             for (k, &age) in WAKE_TRAIL_AGES.iter().enumerate() {
-                trail_pts[k] = foot_at((now_sec - age).max(0.0));
+                trail_pts[k] = foot_at((now_sec - age).max(0.0))?;
             }
             for (k, &age) in WAKE_TRAIL_AGES.iter().enumerate() {
                 let (vx, vy) = if k + 1 < WAKE_TRAIL_AGES.len() {
