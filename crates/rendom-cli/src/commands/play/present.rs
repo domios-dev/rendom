@@ -139,6 +139,7 @@ impl Presenter {
                         }
                     }
                 }
+                super::release_on_exit(swapchain);
             })
             .map_err(thread_error)?;
         Ok(Self {
@@ -159,8 +160,16 @@ impl Presenter {
         let (lock, wake) = &*self.mail;
         let mut state = lock.lock().expect("present mailbox");
         state.closing = true;
-        state.next = None;
+        super::release_on_exit(state.next.take());
         wake.notify_one();
+    }
+
+    pub fn finish_for_exit(mut self) {
+        self.request_stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        super::release_on_exit(self);
     }
 
     pub fn transport(&self, epoch: Instant, paused: bool) {

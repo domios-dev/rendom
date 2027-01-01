@@ -173,6 +173,7 @@ impl Worker {
                     }
                     let mut renderer = open(&gpu, &cache, film, quality)?;
                     if stopping.load(Ordering::Acquire) || super::play_stop_requested() {
+                        super::release_on_exit(renderer);
                         return Ok(());
                     }
                     renderer.set_view(selection.view)?;
@@ -317,7 +318,9 @@ impl Worker {
                                 };
                                 let result = started
                                     .and_then(|started| finish(&mut renderer, started, job, now));
-                                if let Ok(mut kept) = cache.lock() {
+                                if super::play_exiting() {
+                                    super::release_on_exit(renderer);
+                                } else if let Ok(mut kept) = cache.lock() {
                                     renderer.recycle(&gpu, &mut kept);
                                 }
                                 result
@@ -354,11 +357,17 @@ impl Worker {
                             picture.marker = marker;
                             picture
                         });
+                        if super::play_exiting() {
+                            super::release_on_exit(result);
+                            break;
+                        }
                         if send.send(Message::Done(result)).is_err() {
                             break;
                         }
                     }
-                    if let Ok(mut kept) = cache.lock() {
+                    if super::play_exiting() {
+                        super::release_on_exit((renderer, moving_renderer));
+                    } else if let Ok(mut kept) = cache.lock() {
                         renderer.recycle(&gpu, &mut kept);
                     }
                     Ok(())
@@ -400,8 +409,15 @@ impl Worker {
             ..
         } = self;
         drop(work);
-        drop(opened);
-        drop(pictures);
+        if super::play_exiting() {
+            for picture in pictures {
+                super::release_on_exit(picture);
+            }
+            super::release_on_exit(opened);
+        } else {
+            drop(opened);
+            drop(pictures);
+        }
         let _ = thread.join();
     }
 }
@@ -3693,8 +3709,12 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                 .name("play drop old scene".into())
                                 .spawn(move || {
                                     old_worker.shutdown();
-                                    drop(old_scene);
-                                    gpu_collect.collect_completed();
+                                    if super::play_exiting() {
+                                        super::release_on_exit(old_scene);
+                                    } else {
+                                        drop(old_scene);
+                                        gpu_collect.collect_completed();
+                                    }
                                 })
                             {
                                 draining.push(handle);
@@ -4276,6 +4296,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                         answer
                                     });
                             control::reply(reply.socket, result);
+                            super::release_on_exit(snapshot);
                         }));
                     }
                     (result, _) => control::reply(reply.socket, result),
@@ -4290,6 +4311,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         std::thread::sleep(WAIT_STEP);
     }
 
+    let wall_s = clock.elapsed(Instant::now()).as_secs_f64();
+    window::hide(&window);
+    super::begin_play_exit();
     trace::event("close", format_args!("window loop exited"));
     worker.request_stop();
     if let Some(candidate) = &candidate {
@@ -4298,7 +4322,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     prefetch.request_stop();
     presenter.request_stop();
     jobs_feed.request_stop();
-    drop(pending);
+    super::release_on_exit(pending);
     for reply in replies.into_iter().chain(pending_control.into_values()) {
         control::reply(reply.socket, Err(stopped()));
     }
@@ -4309,7 +4333,6 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     if let Some(path) = window_config {
         save_size(&path, windowed_size);
     }
-    drop(native);
     if let Some(candidate) = candidate {
         trace::close("candidate", || candidate.worker.shutdown());
     }
@@ -4322,10 +4345,12 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             let _ = thread.join();
         }
     });
-    trace::close("presenter", || drop(presenter));
-    trace::close("window", || drop(window));
-    trace::close("device check", || gpu.check()).map_err(rendom_render::error::of_card)?;
-    let wall_s = clock.elapsed(Instant::now()).as_secs_f64();
+    trace::close("presenter", || presenter.finish_for_exit());
+    trace::close("jobs feed", || drop(jobs_feed));
+    trace::close("scene writes", || drop(together));
+    if let Err(error) = trace::close("card idle", || gpu.wait_for_exit().and_then(|()| gpu.check())) {
+        super::exit_play(Err(rendom_render::error::of_card(error)));
+    }
     let shown_count = clock.shown();
     let dropped_count = clock.dropped();
     let frames = shown_count.max(1) as f64;
@@ -4347,9 +4372,5 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     if let Some(sound) = sound_state {
         data["sound"] = sound;
     }
-    trace::close("jobs feed", || drop(jobs_feed));
-    trace::close("scene writes", || drop(together));
-    trace::close("foreground images and render cache", || drop((displayed, cache, scene)));
-    trace::close("device", || drop(gpu));
-    Ok((data, vec![]))
+    super::exit_play(Ok((data, vec![])))
 }

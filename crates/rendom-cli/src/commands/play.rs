@@ -214,12 +214,35 @@ pub const COMMANDS: &[Command] = &[Command {
 }];
 
 static PLAY_STOP: AtomicBool = AtomicBool::new(false);
+static PLAY_EXIT: AtomicBool = AtomicBool::new(false);
+
+fn begin_play_exit() {
+    PLAY_EXIT.store(true, Ordering::Release);
+    request_play_stop();
+}
+
+fn play_exiting() -> bool {
+    PLAY_EXIT.load(Ordering::Acquire)
+}
+
+// After all producers and writers have stopped, the process reclaims this state.
+fn release_on_exit<T>(value: T) {
+    if play_exiting() {
+        std::mem::forget(value);
+    }
+}
+
+fn exit_play(result: Result<(Value, Vec<String>), Error>) -> ! {
+    let envelope = Envelope { command: "play".into(), result };
+    crate::print_and_exit(&format!("{}\n", envelope.to_json()), envelope.exit_code())
+}
 
 struct PlayStopGuard;
 
 impl PlayStopGuard {
     fn install() -> Self {
         PLAY_STOP.store(false, Ordering::Release);
+        PLAY_EXIT.store(false, Ordering::Release);
         #[cfg(windows)]
         {
             #[link(name = "kernel32")]

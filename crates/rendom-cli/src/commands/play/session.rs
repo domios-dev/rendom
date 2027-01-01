@@ -334,7 +334,7 @@ impl Snapshot {
         }
     }
 
-    pub fn save(self, gpu: &Device, path: &Path, controls: bool) -> Result<(), Error> {
+    pub fn save(&self, gpu: &Device, path: &Path, controls: bool) -> Result<(), Error> {
         use rendom_image::{ColorSpace, Extent2D, PixelFormat};
         let desc = self.image.desc();
         let pixels = read_picture(gpu, &self.image)?;
@@ -372,7 +372,7 @@ impl Snapshot {
             if film_h < h {
                 canvas.fill_rect(0, film_h as i32, w as i32, (h - film_h) as i32, [0; 3]);
             }
-            for layer in self.layers {
+            for layer in &self.layers {
                 for (i, &[b, g, r, a]) in layer.pixels.as_chunks::<4>().0.iter().enumerate() {
                     let x = (layer.at.0 + i as u32 % layer.width) as i32;
                     let y = (layer.at.1 + i as u32 / layer.width) as i32;

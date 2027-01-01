@@ -569,6 +569,10 @@ impl Background {
                     super::trace::event("background-work", format_args!("frame={} kind={kind:?} ms={:.3}",
                         request.frame, super::trace::millis(began.elapsed())));
                     let _ = update.send(Update::Card(card_limit(&gpu)));
+                    if super::play_exiting() {
+                        super::release_on_exit(result);
+                        break;
+                    }
                     let result = if cancelled(&request.stop) {
                         Err(interrupted())
                     } else {
@@ -586,21 +590,22 @@ impl Background {
                         break;
                     }
                 }
-                // Release GPU renderers and staging buffers before flushing disk writes.
-                drop((
+                super::release_on_exit((
                     thumb_renderer,
                     keep_renderer,
                     upload_staging,
                     readback_full,
                     readback_showing,
                 ));
-                gpu.collect_completed();
-                // On an edit the receiver can disappear. Keep completed writes unless the
-                // entire process is exiting, in which case shutdown waits off the window loop.
+                if !super::play_exiting() {
+                    gpu.collect_completed();
+                }
+                // Finish accepted cache writes even if the window or receiver has gone.
                 if let Some(writer) = writer {
                     writer.finish();
                 }
-                if let Some((disk, scene)) = disk
+                if !super::play_exiting()
+                    && let Some((disk, scene)) = disk
                     && let Ok(inventory) = disk.inventory(scene)
                 {
                     let _ = update.send(Update::Disk(inventory));
@@ -684,14 +689,16 @@ impl Background {
             drop(std::mem::replace(&mut self.work, closed));
             let _ = thread.join();
         }
-        self.updates
+        let inventory = self.updates
             .try_iter()
             .filter_map(|update| match update {
                 Update::Disk(disk) => Some(disk),
                 Update::Initialized { disk, .. } => Some(disk),
                 Update::Card(_) => None,
             })
-            .last()
+            .last();
+        super::release_on_exit(self);
+        inventory
     }
 }
 

@@ -680,7 +680,9 @@ impl Prefetch {
         if let Some(worker) = &self.worker {
             worker.request_stop();
         }
-        self.pending_captures.clear();
+        if !super::play_exiting() {
+            self.pending_captures.clear();
+        }
     }
 
     pub fn shutdown(mut self) -> serde_json::Value {
@@ -693,6 +695,8 @@ impl Prefetch {
                 self.store.disk = disk;
             }
         }
-        self.store.state()
+        let state = self.store.state();
+        super::release_on_exit(self);
+        state
     }
 }
