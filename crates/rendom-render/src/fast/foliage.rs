@@ -527,6 +527,19 @@ fn extract_scene_light(
     }
 }
 
+pub(super) struct FoliageTargets {
+    pub(super) hits: BufferId,
+    pub(super) mean_image: ImageId,
+    pub(super) style: Option<FoliageStyleTargets>,
+}
+
+pub(super) struct FoliageStyleTargets {
+    pub(super) shown: BufferId,
+    pub(super) linear: BufferId,
+    pub(super) share: BufferId,
+    pub(super) air: BufferId,
+}
+
 impl FastFoliage {
     /// Inspects `scene` and builds GPU-resident instanced foliage structures when any `Build::Copies`
     /// object instances models carrying a `rendom.foliage/1` map. Returns `Ok(None)` otherwise.
@@ -1322,15 +1335,9 @@ impl FastFoliage {
     /// Records GPU culling, indirect draw generation, 2048² swaying sun shadow pass,
     /// Near/Middle/Far-Voxel/Impostor color pass, and HDR depth-aware composite onto `mean_image`
     /// (plus `hits`/`shown`/`linear`/`share`/`air` writeback when a `film.picture` style is active).
-    pub(crate) fn record(
-        &self,
-        passes: &mut Passes,
-        moment: &Moment,
-        size: [u32; 2],
-        hits: BufferId,
-        mean_image: ImageId,
-        style_targets: Option<(BufferId, BufferId, BufferId, BufferId)>,
-    ) {
+    pub(super) fn record(&self, passes: &mut Passes, moment: &Moment, targets: FoliageTargets) {
+        let FoliageTargets { hits, mean_image, style } = targets;
+        let size = moment.size;
         let camera = moment.camera();
         let [right, forward, up] = camera.axes();
         let aspect = size[0] as f32 / size[1].max(1) as f32;
@@ -1775,8 +1782,8 @@ impl FastFoliage {
 
         // Pass 5: Depth-aware HDR composite onto `mean_image` + bent canopy ground shadows
         // (plus `hits`/`shown`/`linear`/`share`/`air` writeback when a `film.picture` style is active).
-        if let (Some((shown, linear, share, air)), Some(albedo), Some(meta)) =
-            (style_targets, fol_albedo, fol_meta)
+        if let (Some(FoliageStyleTargets { shown, linear, share, air }), Some(albedo), Some(meta)) =
+            (style, fol_albedo, fol_meta)
         {
             passes
                 .pass("foliage composite", &self.composite_kernel)
