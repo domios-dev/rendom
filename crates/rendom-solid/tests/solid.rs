@@ -290,6 +290,95 @@ fn mesh_object(name: &str, file: &str, at: [f32; 3], size: [f32; 3]) -> String {
     )
 }
 
+/// A level floor of `count` by `count` tiles, two triangles each, written as a glTF file.
+fn tiled_floor(folder: &Path, count: u32) {
+    let mut bytes = Vec::new();
+    for y in 0..=count {
+        for x in 0..=count {
+            for value in [x as f32, 0.0, -(y as f32)] {
+                bytes.extend(value.to_le_bytes());
+            }
+        }
+    }
+    let corners = (count + 1) * (count + 1);
+    let places = bytes.len();
+    for y in 0..count {
+        for x in 0..count {
+            let a = y * (count + 1) + x;
+            let (b, c, d) = (a + 1, a + count + 2, a + count + 1);
+            for index in [a, b, c, a, c, d] {
+                bytes.extend(index.to_le_bytes());
+            }
+        }
+    }
+    let indices = bytes.len() - places;
+    std::fs::write(folder.join("tiles.bin"), &bytes).unwrap();
+    std::fs::write(
+        folder.join("tiles.gltf"),
+        format!(
+            r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],
+"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1}}]}}],
+"buffers":[{{"byteLength":{},"uri":"tiles.bin"}}],
+"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{places}}},{{"buffer":0,"byteOffset":{places},"byteLength":{indices}}}],
+"accessors":[{{"bufferView":0,"componentType":5126,"count":{corners},"type":"VEC3","min":[0,0,-{count}],"max":[{count},0,0]}},
+{{"bufferView":1,"componentType":5125,"count":{},"type":"SCALAR"}}]}}"#,
+            bytes.len(),
+            count * count * 6
+        ),
+    )
+    .unwrap();
+}
+
+/// Sixteen tiles put their seams on exact numbers; twenty do not.
+#[test]
+fn a_ray_exactly_over_a_seam_of_twenty_tiles_finds_the_floor() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("seams");
+    std::fs::create_dir_all(&folder).unwrap();
+    tiled_floor(&folder, 20);
+    let digest =
+        rendom_mesh::digest(&rendom_mesh::Bytes::read(&folder.join("tiles.gltf")).unwrap());
+    let mut lost = Vec::new();
+    for (shift, side) in [
+        (0.0, 10.0),
+        (0.1, 10.0),
+        (0.0, 13.0),
+        (0.1, 13.0),
+        (37.7, 7.1),
+    ] {
+        let scene = scene(&format!(
+            r#"{{"name":"tiles","class":"free","at":[{shift},{shift},0.5],"size":[{side},{side},0.1],
+        "build":{{"kind":"mesh","file":"tiles.gltf","digest":"{digest}"}}}}"#
+        ));
+        let snapshot = make_snapshot(scene, &folder, Strikes::default());
+        let solid = Solid::prepare(&snapshot).unwrap();
+        let film = snapshot.film();
+        let state = film.state_at(Tick(0)).unwrap();
+        let here = solid.at(film, &state).unwrap();
+        for i in 0..20_000_u32 {
+            let seam = shift + side * ((1 + i % 19) as f32 / 20.0 - 0.5);
+            let along = shift + side * ((i as f32 + 0.5) / 20_000.0 - 0.5) * 0.98;
+            let p = if i % 2 == 0 {
+                [seam, along, 2.0]
+            } else {
+                [along, seam, 2.0]
+            };
+            // Straight down, and aslant to the same point of the seam.
+            let down = here.below(p, 2.0, What::Ground).unwrap();
+            let aslant = here
+                .between(
+                    [p[0] + 0.7, p[1] - 0.4, 2.0],
+                    [p[0] - 0.7, p[1] + 0.4, -1.0],
+                    What::Walls,
+                )
+                .unwrap();
+            if down.is_none() || aslant.is_none() {
+                lost.push((shift, side, p, down.is_some(), aslant.is_some()));
+            }
+        }
+    }
+    assert!(lost.is_empty(), "{} lost, first {:?}", lost.len(), lost[0]);
+}
+
 #[test]
 fn seams_and_corners_stay_solid_through_translation_and_scale() {
     for (shift, scale) in [(0.0, 1.0), (0.1, 1.0), (0.0, 1.3), (0.1, 1.3)] {

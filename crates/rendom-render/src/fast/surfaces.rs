@@ -1,24 +1,24 @@
 //! Visibility pipelines, mesh and instance draw state, and material surface passes.
 
 use super::finish::RenderView;
-use super::foliage::FastFoliage;
+use super::foliage::{FastFoliage, FoliageStyleTargets, FoliageTargets};
 use super::kernels::ShaderBatch;
 use super::kernels::{NamedKernels, ShaderName};
-use super::{Bind, Fast, FrameData, instances};
-use crate::View;
+use super::{Bind, FrameData, instances};
 use crate::error::of_card;
-use crate::parts::Geometry as _;
+use crate::parts::{Geometry as _, World};
 use crate::shaders::Shaders;
 use crate::simple::geometry::{Geometry, upload};
 use rayon::prelude::*;
 use rendom_core::math::Vec3;
 use rendom_core::{Error, PieceRest};
+use rendom_geometry::RasterData;
 use rendom_gpu::{
     BlendMode, ClearColor, CompareOp, Device, Format, GraphicsPipeline, GraphicsPipelineDesc,
     ImageDesc, Kernel,
 };
 use rendom_graph::{BufferId, DrawBuilder, Graph as Passes};
-use rendom_look::{FastStage, Look, with_library};
+use rendom_look::{Look, with_library};
 use rendom_mesh::{DrawIndexedIndirectCommand, MeshTransform, SelectOptions};
 use rendom_shader::{ShaderSource, Stage};
 use std::collections::HashMap;
@@ -29,6 +29,7 @@ const FAST_SHOWN_BYTES: u64 = 24;
 const MAX_SURFACE_SLOTS: usize = 64;
 pub(super) const KIND_MESH: u32 = 1;
 pub(super) const DEFAULT_MAX_PIXEL_ERROR: f32 = 0.5;
+const MATERIAL_BINDINGS: [&str; 5] = ["plains", "stones", "waters", "panes", "metals"];
 const MESH_BUFFER_NAMES: [&str; 6] = [
     "mesh_of",
     "meshes",
@@ -152,43 +153,76 @@ pub(super) struct FastSurfacePass {
 }
 
 pub(super) struct Surfaces {
-    pub(super) pipe_mesh: GraphicsPipeline,
-    pub(super) pipe_mesh_instanced: GraphicsPipeline,
-    pub(super) pipe_mesh_cutout: Option<GraphicsPipeline>,
-    pub(super) pipe_mesh_instanced_cutout: Option<GraphicsPipeline>,
-    pub(super) pipe_mesh_lod: GraphicsPipeline,
-    pub(super) pipe_boxes: GraphicsPipeline,
-    pub(super) pipe_planes: GraphicsPipeline,
-    pub(super) resolve_hits: Kernel,
-    pub(super) fast_indirect: Kernel,
-    pub(super) passes: Vec<FastSurfacePass>,
-    pub(super) instances: Option<instances::FastInstances>,
-    pub(super) skip_rows: Vec<(u32, u32)>,
-    pub(super) foliage: Option<FastFoliage>,
-    pub(super) has_skins: bool,
-    pub(super) has_overpaint: bool,
-    pub(super) has_patterns: bool,
-    pub(super) has_lod_parts: bool,
+    pipe_mesh: GraphicsPipeline,
+    pipe_mesh_instanced: GraphicsPipeline,
+    pipe_mesh_cutout: Option<GraphicsPipeline>,
+    pipe_mesh_instanced_cutout: Option<GraphicsPipeline>,
+    pipe_mesh_lod: GraphicsPipeline,
+    pipe_boxes: GraphicsPipeline,
+    pipe_planes: GraphicsPipeline,
+    resolve_hits: Kernel,
+    fast_indirect: Kernel,
+    passes: Vec<FastSurfacePass>,
+    instances: Option<instances::FastInstances>,
+    skip_rows: Vec<(u32, u32)>,
+    foliage: Option<FastFoliage>,
+    has_skins: bool,
+    has_overpaint: bool,
+    has_patterns: bool,
+    has_lod_parts: bool,
     /// Rest transforms of mesh piece rows for static Cluster-LOD selection.
-    pub(super) mesh_rest: HashMap<u32, PieceRest>,
+    mesh_rest: HashMap<u32, PieceRest>,
     /// Mean world-space rest center per object group `(first_row, end_row, center)` for front-to-back Early-Z ordering.
-    pub(super) group_bounds: Vec<(u32, u32, Vec3)>,
+    group_bounds: Vec<(u32, u32, Vec3)>,
     /// Enable Cluster-LOD meshlet rasterization for heavy static meshes (`RENDOM_FAST_LOD != 0`).
-    pub(super) meshlet_lod: bool,
+    meshlet_lod: bool,
     /// Screen-space geometric error budget in pixels (`<= 0.5 px`).
-    pub(super) max_pixel_error: f32,
+    max_pixel_error: f32,
     /// Diagnostics recorded on the most recently started frame.
-    pub(super) last_lod_stats: FastLodStats,
+    last_lod_stats: FastLodStats,
     /// Reusable CPU scratch for compact per-meshlet `VkDrawIndexedIndirectCommand` entries (20 B/meshlet).
-    pub(super) lod_cmds_scratch: Vec<DrawIndexedIndirectCommand>,
+    lod_cmds_scratch: Vec<DrawIndexedIndirectCommand>,
     /// Reusable CPU scratch for per-meshlet draw metadata (`row`, `first_corner`, `first_prim`, 16 B/meshlet).
-    pub(super) lod_meta_scratch: Vec<MeshletDrawMeta>,
-    pub(super) wire_resolve: Option<Kernel>,
+    lod_meta_scratch: Vec<MeshletDrawMeta>,
+    wire_resolve: Option<Kernel>,
 }
 
 pub(super) struct Rasterized {
     cam: RasterCam,
     vis_ms: rendom_graph::ImageId,
+}
+
+pub(super) struct ResolveInputs<'a> {
+    pub(super) rasterized: Rasterized,
+    pub(super) view: &'a RenderView,
+    pub(super) piece_values: &'a [(String, BufferId)],
+    pub(super) geometry: &'a Geometry,
+}
+
+struct SurfaceInputs<'a> {
+    data: &'a FrameData<'a>,
+    hits: BufferId,
+    skins: Option<BufferId>,
+    mesh_buffers: &'a [(&'static str, BufferId)],
+    pieces: &'a [(String, BufferId)],
+    shown: BufferId,
+    overpaint: Option<BufferId>,
+    total_tiles: u32,
+    max_edges: u32,
+    dispatch: SurfaceDispatch,
+}
+
+enum SurfaceDispatch {
+    Primary {
+        lists: BufferId,
+        msaa_meta: BufferId,
+        indirect: BufferId,
+    },
+    Edge {
+        counter: BufferId,
+        pixels: BufferId,
+        indirect: BufferId,
+    },
 }
 
 pub(super) struct SurfaceFrame {
@@ -389,7 +423,7 @@ impl RasterSources {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn surface_sources(
+fn surface_sources(
     shaders: &Shaders,
     look: &Look<'_>,
     geometry: &Geometry,
@@ -429,7 +463,7 @@ pub(super) fn surface_sources(
     Ok((resolve_src, indirect_src, surf_specs))
 }
 
-pub(super) fn push_sources(surf_specs: &[rendom_look::FastSurfaceSpec], batch: &mut ShaderBatch) {
+fn push_sources(surf_specs: &[rendom_look::FastSurfaceSpec], batch: &mut ShaderBatch) {
     for spec in surf_specs {
         batch.push(
             ShaderName::Surface {
@@ -450,7 +484,7 @@ pub(super) fn push_sources(surf_specs: &[rendom_look::FastSurfaceSpec], batch: &
     }
 }
 
-pub(super) fn take_surfaces(
+fn take_surfaces(
     compiled: &mut NamedKernels,
     built_instances: Option<instances::BuiltInstances>,
     foliage: Option<&FastFoliage>,
@@ -503,7 +537,7 @@ pub(super) fn take_surfaces(
     (instances, skip_rows, surfaces, piece_values)
 }
 
-pub(super) fn resolve_source(
+fn resolve_source(
     shaders: &Shaders,
     copy_bits: u32,
     geometry: &Geometry,
@@ -522,31 +556,237 @@ pub(super) fn resolve_source(
     }
 }
 
-impl Fast<'_> {
-    #[allow(clippy::too_many_arguments)]
-    fn record_surfaces(
-        &self,
-        passes: &mut Passes,
-        stage: &FastStage,
-        rest: BufferId,
-        now: BufferId,
-        planes: BufferId,
-        plane_count: u32,
-        hits: BufferId,
-        skins: Option<BufferId>,
-        mesh_buffers: &[(&'static str, BufferId)],
-        lod_buffers: Option<(BufferId, BufferId, Option<BufferId>)>,
-        patterns: Option<[BufferId; 2]>,
-        pieces: &[(String, BufferId)],
-        shown: BufferId,
-        overpaint: Option<BufferId>,
-        total_tiles: u32,
-        max_edges: u32,
-        tile_lists: Option<(BufferId, BufferId, BufferId)>,
-        edge_args: Option<(BufferId, BufferId, BufferId)>,
-    ) {
-        for (slot, surf) in self.surfaces.passes.iter().enumerate() {
-            let kernel = if edge_args.is_some() {
+pub(super) struct SurfaceSources {
+    pub(super) raster: RasterSources,
+    specs: Vec<rendom_look::FastSurfaceSpec>,
+    pub(super) has_skins: bool,
+    has_patterns: bool,
+    has_lod_parts: bool,
+}
+
+impl SurfaceSources {
+    pub(super) fn has_water(&self) -> bool {
+        self.specs.iter().any(|spec| spec.pass == "surface.water")
+    }
+
+    pub(super) fn material_sources(&self, batch: &mut ShaderBatch) {
+        push_sources(&self.specs, batch);
+    }
+}
+
+pub(super) struct SurfaceBounds {
+    mesh_rest: HashMap<u32, PieceRest>,
+    group_bounds: Vec<(u32, u32, Vec3)>,
+}
+
+pub(super) struct SurfaceBuild {
+    pub(super) bounds: SurfaceBounds,
+    pub(super) pipelines: RasterPipelines,
+    pub(super) instances: Option<instances::BuiltInstances>,
+    pub(super) foliage: Option<FastFoliage>,
+    pub(super) has_overpaint: bool,
+    pub(super) meshlet_lod: bool,
+}
+
+impl Surfaces {
+    pub(super) fn bounds(world: &World) -> SurfaceBounds {
+        let mut mesh_rest = HashMap::new();
+        let mut group_bounds = Vec::with_capacity(world.groups.len());
+        for group in &world.groups {
+            let first = group.first as usize;
+            let count = group.table.rows();
+            if count > 0 {
+                let mut sum = [0.0f64; 3];
+                let mut n = 0usize;
+                for offset in 0..count {
+                    if let Some(&r) = world.at_hand.get(first + offset) {
+                        sum[0] += f64::from(r.rest_place[0]);
+                        sum[1] += f64::from(r.rest_place[1]);
+                        sum[2] += f64::from(r.rest_place[2]);
+                        n += 1;
+                        if group.mesh && !group.skinned {
+                            mesh_rest.insert((first + offset) as u32, r);
+                        }
+                    }
+                }
+                if n > 0 {
+                    let inv = 1.0 / n as f64;
+                    group_bounds.push((
+                        group.first,
+                        group.first + count as u32,
+                        [
+                            (sum[0] * inv) as f32,
+                            (sum[1] * inv) as f32,
+                            (sum[2] * inv) as f32,
+                        ],
+                    ));
+                }
+            }
+        }
+        SurfaceBounds {
+            mesh_rest,
+            group_bounds,
+        }
+    }
+
+    pub(super) fn sources(
+        shaders: &Shaders,
+        look: &Look<'_>,
+        geometry: &Geometry,
+        scene: &rendom_scene::Scene,
+        batch: &mut ShaderBatch,
+    ) -> Result<SurfaceSources, Error> {
+        let raster = RasterSources::new(shaders, geometry.has_cuts());
+        let has_meshes = geometry.has_meshes();
+        let has_skins = has_meshes && rendom_look::asks_for_skins(scene);
+        let has_patterns = has_meshes && geometry.has_mesh_patterns();
+        let has_lod_parts = geometry.has_lod_parts();
+        let (resolve, indirect, specs) = surface_sources(
+            shaders,
+            look,
+            geometry,
+            has_skins,
+            has_patterns,
+            geometry.has_lod_meshlets(),
+            has_lod_parts,
+        )?;
+        batch.push("resolve hits", resolve);
+        batch.push("fast indirect", indirect);
+        Ok(SurfaceSources {
+            raster,
+            specs,
+            has_skins,
+            has_patterns,
+            has_lod_parts,
+        })
+    }
+
+    pub(super) fn take(
+        compiled: &mut NamedKernels,
+        sources: SurfaceSources,
+        build: SurfaceBuild,
+    ) -> (Self, std::collections::BTreeSet<String>) {
+        let SurfaceBuild {
+            bounds,
+            pipelines,
+            instances: built_instances,
+            foliage,
+            has_overpaint,
+            meshlet_lod,
+        } = build;
+        let SurfaceSources {
+            specs,
+            has_skins,
+            has_patterns,
+            has_lod_parts,
+            ..
+        } = sources;
+        let RasterPipelines {
+            pipe_mesh,
+            pipe_mesh_instanced,
+            pipe_mesh_cutout,
+            pipe_mesh_instanced_cutout,
+            pipe_mesh_lod,
+            pipe_boxes,
+            pipe_planes,
+        } = pipelines;
+        let resolve_hits = compiled.take("resolve hits");
+        let fast_indirect = compiled.take("fast indirect");
+        let (instances, skip_rows, surfaces, piece_values) =
+            take_surfaces(compiled, built_instances, foliage.as_ref(), specs);
+        let SurfaceBounds {
+            mesh_rest,
+            group_bounds,
+        } = bounds;
+        (
+            Self {
+                pipe_mesh,
+                pipe_mesh_instanced,
+                pipe_mesh_cutout,
+                pipe_mesh_instanced_cutout,
+                pipe_mesh_lod,
+                pipe_boxes,
+                pipe_planes,
+                resolve_hits,
+                fast_indirect,
+                passes: surfaces,
+                instances,
+                skip_rows,
+                foliage,
+                has_skins,
+                has_overpaint,
+                has_patterns,
+                has_lod_parts,
+                mesh_rest,
+                group_bounds,
+                meshlet_lod,
+                max_pixel_error: DEFAULT_MAX_PIXEL_ERROR,
+                last_lod_stats: FastLodStats::default(),
+                lod_cmds_scratch: Vec::new(),
+                lod_meta_scratch: Vec::new(),
+                wire_resolve: None,
+            },
+            piece_values,
+        )
+    }
+
+    pub(super) fn enable_wire(
+        &mut self,
+        gpu: &Device,
+        folder: &std::path::Path,
+        copy_bits: u32,
+        geometry: &Geometry,
+    ) -> Result<(), Error> {
+        if self.wire_resolve.is_none() {
+            let mut shaders = Shaders::new(gpu, folder);
+            let source = resolve_source(&shaders, copy_bits, geometry, self.has_skins)
+                .define("WIRE_VIEW", 1);
+            self.wire_resolve = Some(shaders.kernel(&source)?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn skip_rows(&self) -> &[(u32, u32)] {
+        &self.skip_rows
+    }
+
+    pub(super) fn set_meshlet_lod(&mut self, on: bool) {
+        self.meshlet_lod = on;
+    }
+
+    pub(super) fn lod_stats(&self) -> FastLodStats {
+        self.last_lod_stats
+    }
+
+    fn record_surfaces(&self, passes: &mut Passes, inputs: SurfaceInputs<'_>) {
+        let SurfaceInputs {
+            data,
+            hits,
+            skins,
+            mesh_buffers,
+            pieces,
+            shown,
+            overpaint,
+            total_tiles,
+            max_edges,
+            dispatch,
+        } = inputs;
+        let FrameData {
+            stage,
+            rest,
+            raster,
+            ..
+        } = *data;
+        let RasterData {
+            now,
+            planes,
+            plane_count,
+            lod_meshlets,
+            patterns,
+            ..
+        } = *raster;
+        for (slot, surf) in self.passes.iter().enumerate() {
+            let kernel = if matches!(dispatch, SurfaceDispatch::Edge { .. }) {
                 &surf.edge
             } else {
                 &surf.primary
@@ -566,60 +806,60 @@ impl Fast<'_> {
                 .constants("surf_params", &sparams)
                 .read("hits", hits)
                 .read("named", stage.named)
-                .read("rest", rest)
-                .read("now", now)
-                .read("planes", planes)
-                .read("copy_rest", stage.copies)
-                .read("shape_rows", stage.shape_rows)
-                .read("shape_faces", stage.shape_faces)
-                .read("casts", stage.casts)
-                .read("screens", stage.screens)
-                .read("texels", stage.texels)
-                .read("part_named", stage.part_named)
-                .read("mesh_looks", stage.mesh_looks)
-                .read("film_values", values);
-            if let Some((lists, msaa_meta, _)) = tile_lists {
-                pass = pass.read("tile_lists", lists).read("msaa_meta", msaa_meta);
-            }
-            if let Some((counter, edge_pixels, _)) = edge_args {
-                pass = pass
+                .read_optional("rest", rest)
+                .read_optional("now", now)
+                .read_optional("planes", planes)
+                .read_optional("copy_rest", stage.copies)
+                .read_optional("shape_rows", stage.shape_rows)
+                .read_optional("shape_faces", stage.shape_faces)
+                .read_optional("casts", stage.casts)
+                .read_optional("screens", stage.screens)
+                .read_optional("texels", stage.texels)
+                .read_optional("part_named", stage.part_named)
+                .read_optional("mesh_looks", stage.mesh_looks)
+                .read_optional("film_values", values);
+            pass = match dispatch {
+                SurfaceDispatch::Primary {
+                    lists, msaa_meta, ..
+                } => pass.read("tile_lists", lists).read("msaa_meta", msaa_meta),
+                SurfaceDispatch::Edge {
+                    counter, pixels, ..
+                } => pass
                     .read("edge_counter", counter)
-                    .read("edge_pixels", edge_pixels);
-            }
+                    .read("edge_pixels", pixels),
+            };
             if let Some(skins) = skins {
-                pass = pass.read("skins", skins);
+                pass = pass.read_optional("skins", skins);
                 for &(name, buf) in mesh_buffers {
-                    pass = pass.read(name, buf);
+                    pass = pass.read_optional(name, buf);
                 }
-                if self.surfaces.has_skins {
+                if self.has_skins {
                     for &(name, buf) in &stage.mesh_skin_buffers {
-                        pass = pass.read(name, buf);
+                        pass = pass.read_optional(name, buf);
                     }
                 }
-                if let Some((lod_tris, lod_first_tri, lod_parts)) = lod_buffers {
+                if let Some((lod_tris, lod_first_tri, lod_parts)) = lod_meshlets {
                     pass = pass
-                        .read("lod_triangles", lod_tris)
-                        .read("lod_meshlet_first_tri", lod_first_tri);
+                        .read_optional("lod_triangles", lod_tris)
+                        .read_optional("lod_meshlet_first_tri", lod_first_tri);
                     if let Some(parts) = lod_parts {
-                        pass = pass.read("lod_meshlet_parts", parts);
+                        pass = pass.read_optional("lod_meshlet_parts", parts);
                     }
                 }
                 if let Some(p) = patterns {
                     pass = pass
-                        .read("mesh_pattern_first", p[0])
-                        .read("mesh_patterns", p[1]);
+                        .read_optional("mesh_pattern_first", p[0])
+                        .read_optional("mesh_patterns", p[1]);
                 }
             }
-            for (i, name) in ["plains", "stones", "waters", "panes", "metals"]
-                .iter()
-                .enumerate()
+            for (i, name) in MATERIAL_BINDINGS.iter().enumerate()
             {
-                pass = pass.read(name, stage.slots[i]);
+                pass = pass.read_optional(name, stage.slots[i]);
             }
             if surf.film_index.is_some() {
-                pass = pass.constants("film_pass", &surf.family);
+                pass = pass.constants_optional("film_pass", &surf.family);
                 for (name, buf) in pieces {
-                    pass = pass.read(name, *buf);
+                    pass = pass.read_optional(name, *buf);
                 }
             }
             let mut pass = if surf.is_plain {
@@ -628,15 +868,18 @@ impl Fast<'_> {
                 pass.update("shown", shown)
             };
             if surf.is_mesh
-                && tile_lists.is_some()
+                && matches!(dispatch, SurfaceDispatch::Primary { .. })
                 && let Some(ov) = overpaint
             {
                 pass = pass.update("overpaint_px", ov);
             }
-            if let Some((_, _, tile_indirect)) = tile_lists {
-                pass.dispatch_indirect(tile_indirect, (slot as u64) * 12);
-            } else if let Some((_, _, edge_indirect)) = edge_args {
-                pass.dispatch_indirect(edge_indirect, ((slot + 1) as u64) * 12);
+            match dispatch {
+                SurfaceDispatch::Primary { indirect, .. } => {
+                    pass.dispatch_indirect(indirect, (slot as u64) * 12)
+                }
+                SurfaceDispatch::Edge { indirect, .. } => {
+                    pass.dispatch_indirect(indirect, ((slot + 1) as u64) * 12)
+                }
             }
         }
     }
@@ -674,10 +917,9 @@ impl Fast<'_> {
 
         // 1a. Cluster-LOD selection & zero-copy GPU-resident indirect meshlet draw emission.
         let dist2_of_row = |row: u32| -> f32 {
-            let c = if let Some(r) = self.surfaces.mesh_rest.get(&row) {
+            let c = if let Some(r) = self.mesh_rest.get(&row) {
                 r.rest_place
             } else if let Some(&(_, _, center)) = self
-                .surfaces
                 .group_bounds
                 .iter()
                 .find(|&&(first, end, _)| row >= first && row < end)
@@ -707,15 +949,15 @@ impl Fast<'_> {
         }
         let mut mesh_plan: Vec<MeshDrawPlan> = Vec::with_capacity(raster.mesh_draws.len());
         let mut lod_stats = FastLodStats::default();
-        self.surfaces.lod_cmds_scratch.clear();
-        self.surfaces.lod_meta_scratch.clear();
+        self.lod_cmds_scratch.clear();
+        self.lod_meta_scratch.clear();
         if raster.meshes.is_some() {
             let select_opts = SelectOptions {
                 near_plane: cam.z_near,
                 ..SelectOptions::default()
             };
-            let max_px_err = self.surfaces.max_pixel_error;
-            let lod_enabled = self.surfaces.meshlet_lod && raster.lod_meshlets.is_some();
+            let max_px_err = self.max_pixel_error;
+            let lod_enabled = self.meshlet_lod && raster.lod_meshlets.is_some();
 
             // Sort all mesh draws front-to-back first so indirect LOD meshlets stream in exact Early-Z order
             // and merge into minimal contiguous vkCmdDrawIndexedIndirect calls.
@@ -735,7 +977,7 @@ impl Fast<'_> {
                 if lod_enabled
                     && d.is_static
                     && let Some(ref lod) = d.meshlets
-                    && let Some(rest) = self.surfaces.mesh_rest.get(&d.row)
+                    && let Some(rest) = self.mesh_rest.get(&d.row)
                 {
                     if moment.tick < rest.birth {
                         continue;
@@ -751,7 +993,7 @@ impl Fast<'_> {
             }
 
             let t_sel = Instant::now();
-            let coalesce = !self.surfaces.has_lod_parts;
+            let coalesce = !self.has_lod_parts;
             let selections: Vec<(usize, rendom_mesh::SelectionResult)> = if lod_candidates.len() > 1
             {
                 lod_candidates
@@ -798,8 +1040,8 @@ impl Fast<'_> {
                 .map(|(_, s)| s.selected_meshlets.len())
                 .sum();
             if !coalesce {
-                self.surfaces.lod_cmds_scratch.reserve(total_meshlets);
-                self.surfaces.lod_meta_scratch.reserve(total_meshlets);
+                self.lod_cmds_scratch.reserve(total_meshlets);
+                self.lod_meta_scratch.reserve(total_meshlets);
             }
 
             let mut sel_iter = selections.into_iter().peekable();
@@ -814,7 +1056,7 @@ impl Fast<'_> {
                     lod_stats.frustum_culled_meshlets += sel.frustum_culled_meshlets;
                     lod_stats.backface_culled_meshlets += sel.backface_culled_meshlets;
 
-                    let first_draw = self.surfaces.lod_cmds_scratch.len() as u32;
+                    let first_draw = self.lod_cmds_scratch.len() as u32;
                     let first_tri_slice = &lod.meshlet_first_tri;
                     let tri_counts_slice = &lod.meshlet_tri_counts;
                     let lod_tri_base = lod.lod_tri_base;
@@ -834,16 +1076,14 @@ impl Fast<'_> {
                                 cur_count += tri_count;
                             } else {
                                 if cur_count > 0 {
-                                    self.surfaces.lod_cmds_scratch.push(
-                                        DrawIndexedIndirectCommand {
-                                            index_count: cur_count * 3,
-                                            instance_count: 1,
-                                            first_index: cur_start * 3,
-                                            vertex_offset: 0,
-                                            first_instance: 0,
-                                        },
-                                    );
-                                    self.surfaces.lod_meta_scratch.push(MeshletDrawMeta {
+                                    self.lod_cmds_scratch.push(DrawIndexedIndirectCommand {
+                                        index_count: cur_count * 3,
+                                        instance_count: 1,
+                                        first_index: cur_start * 3,
+                                        vertex_offset: 0,
+                                        first_instance: 0,
+                                    });
+                                    self.lod_meta_scratch.push(MeshletDrawMeta {
                                         row: d.row,
                                         first_corner: d.first_corner,
                                         first_prim: cur_start,
@@ -855,16 +1095,14 @@ impl Fast<'_> {
                             }
                         }
                         if cur_count > 0 {
-                            self.surfaces
-                                .lod_cmds_scratch
-                                .push(DrawIndexedIndirectCommand {
-                                    index_count: cur_count * 3,
-                                    instance_count: 1,
-                                    first_index: cur_start * 3,
-                                    vertex_offset: 0,
-                                    first_instance: 0,
-                                });
-                            self.surfaces.lod_meta_scratch.push(MeshletDrawMeta {
+                            self.lod_cmds_scratch.push(DrawIndexedIndirectCommand {
+                                index_count: cur_count * 3,
+                                instance_count: 1,
+                                first_index: cur_start * 3,
+                                vertex_offset: 0,
+                                first_instance: 0,
+                            });
+                            self.lod_meta_scratch.push(MeshletDrawMeta {
                                 row: d.row,
                                 first_corner: d.first_corner,
                                 first_prim: cur_start,
@@ -878,16 +1116,14 @@ impl Fast<'_> {
                                 continue;
                             }
                             let lod_tri_offset = lod_tri_base + first_tri_slice[m_idx as usize];
-                            self.surfaces
-                                .lod_cmds_scratch
-                                .push(DrawIndexedIndirectCommand {
-                                    index_count: tri_count * 3,
-                                    instance_count: 1,
-                                    first_index: lod_tri_offset * 3,
-                                    vertex_offset: 0,
-                                    first_instance: 0,
-                                });
-                            self.surfaces.lod_meta_scratch.push(MeshletDrawMeta {
+                            self.lod_cmds_scratch.push(DrawIndexedIndirectCommand {
+                                index_count: tri_count * 3,
+                                instance_count: 1,
+                                first_index: lod_tri_offset * 3,
+                                vertex_offset: 0,
+                                first_instance: 0,
+                            });
+                            self.lod_meta_scratch.push(MeshletDrawMeta {
                                 row: d.row,
                                 first_corner: d.first_corner,
                                 first_prim: (lod_meshlet_base + m_idx) << 6,
@@ -895,7 +1131,7 @@ impl Fast<'_> {
                             });
                         }
                     }
-                    let added_draws = self.surfaces.lod_cmds_scratch.len() as u32 - first_draw;
+                    let added_draws = self.lod_cmds_scratch.len() as u32 - first_draw;
                     if added_draws > 0 {
                         if let Some(MeshDrawPlan::LodIndirect { draw_count, .. }) =
                             mesh_plan.last_mut()
@@ -920,24 +1156,23 @@ impl Fast<'_> {
             }
             lod_stats.gather_ms = t_emit.elapsed().as_secs_f64() * 1e3;
         }
-        self.surfaces.last_lod_stats = lod_stats;
+        self.last_lod_stats = lod_stats;
 
         // Upload compact indirect draw commands + draw metadata (~36 B/selected meshlet, zero triangle gathering!).
-        let lod_indirect_bufs: Option<(BufferId, BufferId)> =
-            if !self.surfaces.lod_cmds_scratch.is_empty() {
-                let cmd_bytes = size_of_val(self.surfaces.lod_cmds_scratch.as_slice()) as u64;
-                let cmd_cap = cmd_bytes.next_power_of_two().max(64 * 1024);
-                let cmd_buf = passes.temp_buffer("lod indirect cmds", cmd_cap);
-                passes.upload(cmd_buf, &self.surfaces.lod_cmds_scratch);
+        let lod_indirect_bufs: Option<(BufferId, BufferId)> = if !self.lod_cmds_scratch.is_empty() {
+            let cmd_bytes = size_of_val(self.lod_cmds_scratch.as_slice()) as u64;
+            let cmd_cap = cmd_bytes.next_power_of_two().max(64 * 1024);
+            let cmd_buf = passes.temp_buffer("lod indirect cmds", cmd_cap);
+            passes.upload(cmd_buf, &self.lod_cmds_scratch);
 
-                let meta_bytes = size_of_val(self.surfaces.lod_meta_scratch.as_slice()) as u64;
-                let meta_cap = meta_bytes.next_power_of_two().max(64 * 1024);
-                let meta_buf = passes.temp_buffer("lod draw meta", meta_cap);
-                passes.upload(meta_buf, &self.surfaces.lod_meta_scratch);
-                Some((cmd_buf, meta_buf))
-            } else {
-                None
-            };
+            let meta_bytes = size_of_val(self.lod_meta_scratch.as_slice()) as u64;
+            let meta_cap = meta_bytes.next_power_of_two().max(64 * 1024);
+            let meta_buf = passes.temp_buffer("lod draw meta", meta_cap);
+            passes.upload(meta_buf, &self.lod_meta_scratch);
+            Some((cmd_buf, meta_buf))
+        } else {
+            None
+        };
         let mut near_box_rows: Vec<u32> = Vec::new();
         let mut far_box_rows: Vec<u32> = Vec::new();
         if !raster.box_rows.is_empty() {
@@ -946,17 +1181,11 @@ impl Fast<'_> {
             let mut i = 0;
             while i < raster.box_rows.len() {
                 let r0 = raster.box_rows[i];
-                if self
-                    .surfaces
-                    .foliage
-                    .as_ref()
-                    .is_some_and(|f| f.owns_row(r0))
-                {
+                if self.foliage.as_ref().is_some_and(|f| f.owns_row(r0)) {
                     i += 1;
                     continue;
                 }
                 let grp = self
-                    .surfaces
                     .group_bounds
                     .iter()
                     .find(|&&(first, end, _)| r0 >= first && r0 < end);
@@ -1012,10 +1241,9 @@ impl Fast<'_> {
         let copy_mesh_rows_buf = (!copy_mesh_rows_all.is_empty())
             .then(|| upload(passes, "copy mesh rows", &copy_mesh_rows_all));
 
-        let lod_buffers = raster.lod_meshlets;
+        let lod_meshlets = raster.lod_meshlets;
         let forest_light = matches!(scene.film.forest, rendom_scene::Forest::Light);
         let culled_instances = self
-            .surfaces
             .instances
             .as_ref()
             .map(|inst| inst.record_cull(passes, camera, &cam, raster.now, forest_light));
@@ -1034,7 +1262,7 @@ impl Fast<'_> {
             .depth_clear_discard(depth_ms, 0.0);
         // Draw near opaque boxes first to prime hardware Early-Z before heavy meshes & distant scenery.
         if let Some(near_box_buf) = near_box_buf {
-            let draw = DrawBuilder::new(&self.surfaces.pipe_boxes)
+            let draw = DrawBuilder::new(&self.pipe_boxes)
                 .constants("cam", &cam)
                 .read("rest", raster.rest)
                 .read("now", raster.now)
@@ -1042,17 +1270,17 @@ impl Fast<'_> {
             rp = rp.draw_direct(draw, 36, near_box_rows.len() as u32, 0, 0);
         }
         if raster.plane_count > 0 {
-            let draw = DrawBuilder::new(&self.surfaces.pipe_planes)
+            let draw = DrawBuilder::new(&self.pipe_planes)
                 .constants("cam", &cam)
                 .read("planes", raster.planes);
             rp = rp.draw_direct(draw, 6, raster.plane_count, 0, 0);
         }
         if let Some(m) = raster.meshes {
             // 1. Opaque mesh draws (Early-Z enabled, zero alpha-test overhead).
-            if let (Some(inst), Some(culled)) = (&self.surfaces.instances, &culled_instances) {
+            if let (Some(inst), Some(culled)) = (&self.instances, &culled_instances) {
                 rp = inst.record_opaque_meshes(
                     rp,
-                    &self.surfaces.pipe_mesh_instanced,
+                    &self.pipe_mesh_instanced,
                     &cam,
                     raster,
                     stage.copies,
@@ -1079,7 +1307,7 @@ impl Fast<'_> {
                         kind: KIND_MESH,
                         first_tri: 0,
                     };
-                    let draw = DrawBuilder::new(&self.surfaces.pipe_mesh_instanced)
+                    let draw = DrawBuilder::new(&self.pipe_mesh_instanced)
                         .constants("cam", &cam)
                         .constants("draw", &push)
                         .read("rest", raster.rest)
@@ -1117,7 +1345,7 @@ impl Fast<'_> {
                             kind: KIND_MESH,
                             first_tri: 0,
                         };
-                        let draw = DrawBuilder::new(&self.surfaces.pipe_mesh)
+                        let draw = DrawBuilder::new(&self.pipe_mesh)
                             .constants("cam", &cam)
                             .constants("draw", &push)
                             .read("rest", raster.rest)
@@ -1137,14 +1365,14 @@ impl Fast<'_> {
                         first_draw,
                         draw_count,
                     } => {
-                        let (lod_tris_buf, _, _) =
-                            lod_buffers.expect("GPU-resident lod_meshlets present for LodIndirect");
+                        let (lod_tris_buf, _, _) = lod_meshlets
+                            .expect("GPU-resident lod_meshlets present for LodIndirect");
                         let (cmd_buf, meta_buf) =
                             lod_indirect_bufs.expect("indirect buffers present for LodIndirect");
                         let push = LodDrawPush {
                             base_draw: first_draw,
                         };
-                        let draw = DrawBuilder::new(&self.surfaces.pipe_mesh_lod)
+                        let draw = DrawBuilder::new(&self.pipe_mesh_lod)
                             .constants("cam", &cam)
                             .constants("lod_base", &push)
                             .read("rest", raster.rest)
@@ -1165,9 +1393,9 @@ impl Fast<'_> {
             // 2. Alpha-tested `MASK` cut-out draws (ONLY for meshes with `solid_count < triangle_count`).
             if let Some([cm, cp, cuv, cd]) = raster.cuts {
                 if let (Some(inst), Some(culled), Some(pipe_inst_cut)) = (
-                    &self.surfaces.instances,
+                    &self.instances,
                     &culled_instances,
-                    &self.surfaces.pipe_mesh_instanced_cutout,
+                    &self.pipe_mesh_instanced_cutout,
                 ) {
                     rp = inst.record_cutout_meshes(
                         rp,
@@ -1180,10 +1408,9 @@ impl Fast<'_> {
                         culled,
                     );
                 }
-                if let (Some(pipe_inst_cut), Some(rows_buf)) = (
-                    &self.surfaces.pipe_mesh_instanced_cutout,
-                    copy_mesh_rows_buf,
-                ) {
+                if let (Some(pipe_inst_cut), Some(rows_buf)) =
+                    (&self.pipe_mesh_instanced_cutout, copy_mesh_rows_buf)
+                {
                     for &(
                         base_inst,
                         count,
@@ -1228,7 +1455,7 @@ impl Fast<'_> {
                         );
                     }
                 }
-                if let Some(pipe_cut) = &self.surfaces.pipe_mesh_cutout {
+                if let Some(pipe_cut) = &self.pipe_mesh_cutout {
                     for plan in &mesh_plan {
                         if let MeshDrawPlan::Full {
                             row,
@@ -1272,11 +1499,11 @@ impl Fast<'_> {
                 }
             }
         }
-        if let (Some(inst), Some(culled)) = (&self.surfaces.instances, &culled_instances) {
-            rp = inst.record_boxes(rp, &self.surfaces.pipe_boxes, &cam, raster, culled);
+        if let (Some(inst), Some(culled)) = (&self.instances, &culled_instances) {
+            rp = inst.record_boxes(rp, &self.pipe_boxes, &cam, raster, culled);
         }
         if let Some(far_box_buf) = far_box_buf {
-            let draw = DrawBuilder::new(&self.surfaces.pipe_boxes)
+            let draw = DrawBuilder::new(&self.pipe_boxes)
                 .constants("cam", &cam)
                 .read("rest", raster.rest)
                 .read("now", raster.now)
@@ -1292,15 +1519,19 @@ impl Fast<'_> {
         &self,
         passes: &mut Passes,
         data: &FrameData<'_>,
-        rasterized: Rasterized,
-        view: &RenderView,
-        piece_values: &[(String, BufferId)],
+        inputs: ResolveInputs<'_>,
     ) -> SurfaceFrame {
+        let ResolveInputs {
+            rasterized,
+            view,
+            piece_values,
+            geometry,
+        } = inputs;
         let FrameData {
             moment,
             raster,
             stage,
-            rest,
+            ..
         } = *data;
         let Rasterized { cam, vis_ms } = rasterized;
         let RenderView {
@@ -1311,17 +1542,18 @@ impl Fast<'_> {
         } = *view;
         let size = moment.size;
         let pixels = u64::from(moment.pixels());
-        let lod_buffers = raster.lod_meshlets;
+        let lod_meshlets = raster.lod_meshlets;
         // 2. Resolve 4x MSAA visibility into packed 32 B FastHit + compact edge list + indirect tile lists.
-        let wire = (!self.finish.albedo_view && self.view == View::Wire)
+        let wire = view
+            .wire
             .then(|| passes.temp_buffer("wire coverage", 4 * pixels));
         let tiles_x = size[0].div_ceil(8);
         let tiles_y = size[1].div_ceil(8);
         let total_tiles = tiles_x * tiles_y;
         let max_edges = ((pixels as u32) / 8).max(8192).next_multiple_of(4096);
-        let surf_count = self.surfaces.passes.len();
+        let surf_count = self.passes.len();
         let mut surface_families = [[0u32; 4]; 16];
-        for (slot, surf) in self.surfaces.passes.iter().enumerate() {
+        for (slot, surf) in self.passes.iter().enumerate() {
             surface_families[slot >> 2][slot & 3] = surf.family;
         }
 
@@ -1339,7 +1571,7 @@ impl Fast<'_> {
         let edge_counter = passes.temp_buffer("edge counter", 16);
         passes.fill(edge_counter, 0);
         let edge_indirect = passes.temp_buffer("edge indirect", 12 * (1 + surf_count) as u64);
-        let need_skins = self.surfaces.has_skins || self.surfaces.has_patterns;
+        let need_skins = self.has_skins || self.has_patterns;
         let skins = need_skins.then(|| passes.temp_buffer("skins", 8 * pixels));
         let edge_skins =
             need_skins.then(|| passes.temp_buffer("edge skins", 8 * u64::from(max_edges)));
@@ -1362,21 +1594,20 @@ impl Fast<'_> {
             surface_families,
         };
         let resolve = if wire.is_some() {
-            self.surfaces
-                .wire_resolve
+            self.wire_resolve
                 .as_ref()
                 .expect("wire view kernel initialized")
         } else {
-            &self.surfaces.resolve_hits
+            &self.resolve_hits
         };
         let mut res = Bind::new(passes, "resolve hits", resolve)
             .constants("frame", &stage.frame)
             .constants("rparams", &rparams)
             .read("vis_ms", vis_ms)
-            .read("rest", raster.rest)
-            .read("copy_rest", stage.copies)
-            .read("now", raster.now)
-            .read("planes", raster.planes)
+            .read_optional("rest", raster.rest)
+            .read_optional("copy_rest", stage.copies)
+            .read_optional("now", raster.now)
+            .read_optional("planes", raster.planes)
             .read("named", stage.named)
             .write("hits", hits)
             .write("msaa_meta", msaa_meta)
@@ -1389,14 +1620,14 @@ impl Fast<'_> {
             .write("out_depth", depth);
         if let Some(m) = raster.meshes {
             for (name, buf) in MESH_BUFFER_NAMES.into_iter().zip(m) {
-                res = res.read(name, buf);
+                res = res.read_optional(name, buf);
             }
-            if let Some((lod_tris, lod_first_tri, lod_parts)) = lod_buffers {
+            if let Some((lod_tris, lod_first_tri, lod_parts)) = lod_meshlets {
                 res = res
-                    .read("lod_triangles", lod_tris)
-                    .read("lod_meshlet_first_tri", lod_first_tri);
+                    .read_optional("lod_triangles", lod_tris)
+                    .read_optional("lod_meshlet_first_tri", lod_first_tri);
                 if let Some(parts) = lod_parts {
-                    res = res.read("lod_meshlet_parts", parts);
+                    res = res.read_optional("lod_meshlet_parts", parts);
                 }
             }
         }
@@ -1407,15 +1638,15 @@ impl Fast<'_> {
         }
         if let Some(p) = raster.patterns {
             res = res
-                .read("mesh_pattern_first", p[0])
-                .read("mesh_patterns", p[1]);
+                .read_optional("mesh_pattern_first", p[0])
+                .read_optional("mesh_patterns", p[1]);
         }
         if let (Some(sk), Some(esk)) = (skins, edge_skins) {
             res = res.write("skins", sk).write("edge_skins", esk);
-            if self.surfaces.has_skins {
-                res = res.read("part_named", stage.part_named);
+            if self.has_skins {
+                res = res.read_optional("part_named", stage.part_named);
                 for &(name, buf) in &stage.mesh_skin_buffers {
-                    res = res.read(name, buf);
+                    res = res.read_optional(name, buf);
                 }
             }
         }
@@ -1430,80 +1661,77 @@ impl Fast<'_> {
             _pad: [0; 2],
             surface_families,
         };
-        Bind::new(passes, "fast indirect", &self.surfaces.fast_indirect)
+        Bind::new(passes, "fast indirect", &self.fast_indirect)
             .constants("eparams", &eparams)
             .read("edge_counter", edge_counter)
             .write("edge_indirect", edge_indirect)
             .threads([1, 1]);
 
         // 3. Indirect tile-compacted primary surface passes + indirect edge surface passes.
-        let mut mesh_buffers = self.geometry.meshes();
+        let mut mesh_buffers = geometry.meshes();
         if mesh_buffers.is_empty()
             && let Some(m) = raster.meshes
         {
             mesh_buffers.extend(MESH_BUFFER_NAMES.into_iter().zip(m));
         }
-        let overpaint_px = if self.surfaces.has_overpaint && has_style {
+        let overpaint_px = if self.has_overpaint && has_style {
             let buf = passes.temp_buffer("overpaint px", 4 * pixels);
             passes.fill(buf, 0);
             Some(buf)
         } else {
             None
         };
-        let (shown, edge_shown) =
-            if !diagnostic || self.view == View::Normals || self.finish.albedo_view {
-                let shown = passes.temp_buffer("shown", FAST_SHOWN_BYTES * pixels);
-                let edge_shown =
-                    passes.temp_buffer("edge shown", FAST_SHOWN_BYTES * u64::from(max_edges));
-                if diagnostic {
-                    passes.fill(shown, 0);
-                    passes.fill(edge_shown, 0);
-                }
-                self.record_surfaces(
-                    passes,
-                    stage,
-                    rest,
-                    raster.now,
-                    raster.planes,
-                    raster.plane_count,
+        let (shown, edge_shown) = if !diagnostic || view.normals {
+            let shown = passes.temp_buffer("shown", FAST_SHOWN_BYTES * pixels);
+            let edge_shown =
+                passes.temp_buffer("edge shown", FAST_SHOWN_BYTES * u64::from(max_edges));
+            if diagnostic {
+                passes.fill(shown, 0);
+                passes.fill(edge_shown, 0);
+            }
+            self.record_surfaces(
+                passes,
+                SurfaceInputs {
+                    data,
                     hits,
                     skins,
-                    &mesh_buffers,
-                    lod_buffers,
-                    raster.patterns,
-                    piece_values,
+                    mesh_buffers: &mesh_buffers,
+                    pieces: piece_values,
                     shown,
-                    overpaint_px,
+                    overpaint: overpaint_px,
                     total_tiles,
                     max_edges,
-                    Some((tile_lists, msaa_meta, tile_indirect)),
-                    None,
-                );
-                self.record_surfaces(
-                    passes,
-                    stage,
-                    rest,
-                    raster.now,
-                    raster.planes,
-                    raster.plane_count,
-                    edge_hits,
-                    edge_skins,
-                    &mesh_buffers,
-                    lod_buffers,
-                    raster.patterns,
-                    piece_values,
-                    edge_shown,
-                    None,
+                    dispatch: SurfaceDispatch::Primary {
+                        lists: tile_lists,
+                        msaa_meta,
+                        indirect: tile_indirect,
+                    },
+                },
+            );
+            self.record_surfaces(
+                passes,
+                SurfaceInputs {
+                    data,
+                    hits: edge_hits,
+                    skins: edge_skins,
+                    mesh_buffers: &mesh_buffers,
+                    pieces: piece_values,
+                    shown: edge_shown,
+                    overpaint: None,
                     total_tiles,
                     max_edges,
-                    None,
-                    Some((edge_counter, edge_pixels, edge_indirect)),
-                );
-                (shown, edge_shown)
-            } else {
-                // The clay and depth views do not read either surface binding.
-                (hits, edge_hits)
-            };
+                    dispatch: SurfaceDispatch::Edge {
+                        counter: edge_counter,
+                        pixels: edge_pixels,
+                        indirect: edge_indirect,
+                    },
+                },
+            );
+            (shown, edge_shown)
+        } else {
+            // The clay and depth views do not read either surface binding.
+            (hits, edge_hits)
+        };
 
         SurfaceFrame {
             cam,
@@ -1536,7 +1764,6 @@ impl Fast<'_> {
         view: &RenderView,
     ) {
         let moment = data.moment;
-        let size = moment.size;
         let SurfaceFrame { hits, shown, .. } = *surfaces;
         let super::light::Lighting {
             mean_image,
@@ -1545,9 +1772,22 @@ impl Fast<'_> {
             air,
             ..
         } = *lighting;
-        if let Some(ref foliage) = self.surfaces.foliage {
-            let style_targets = view.has_style.then_some((shown, linear, share, air));
-            foliage.record(passes, moment, size, hits, mean_image, style_targets);
+        if let Some(ref foliage) = self.foliage {
+            let style = view.has_style.then_some(FoliageStyleTargets {
+                shown,
+                linear,
+                share,
+                air,
+            });
+            foliage.record(
+                passes,
+                moment,
+                FoliageTargets {
+                    hits,
+                    mean_image,
+                    style,
+                },
+            );
         }
     }
 }

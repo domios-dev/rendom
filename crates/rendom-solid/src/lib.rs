@@ -338,7 +338,7 @@ fn world_bounds(space: WorldBox) -> Aabb {
     let rotate = |axis| Vector::from_array(rotate(space.turn, axis)).abs();
     let extent = rotate([x, 0.0, 0.0]) + rotate([0.0, y, 0.0]) + rotate([0.0, 0.0, z]);
     let centre = Vector::from_array(space.middle);
-    Aabb::new(centre - extent, centre + extent)
+    mesh::loosened(Aabb::new(centre - extent, centre + extent))
 }
 
 impl Here<'_> {
@@ -452,7 +452,7 @@ impl Here<'_> {
                     let limit = best
                         .get()
                         .map_or(most.next_up(), |(_, surface)| surface.share);
-                    tree.cast_ray(&ray, limit, |leaf, limit| {
+                    mesh::cast_tree(tree, &ray, limit, |leaf, limit| {
                         let row = rows[leaf as usize];
                         if !self.active(row, rest) {
                             return None;

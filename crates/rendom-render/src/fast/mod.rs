@@ -6,6 +6,8 @@
 //! hardware RT shadows, light spill/bounce, sky, `air.fog`, and 3-ring bloom at >= 100 fps (1080p).
 
 mod air;
+#[cfg(test)]
+mod binding_names;
 mod finish;
 mod foliage;
 mod instances;
@@ -23,12 +25,13 @@ use self::kernels::ShaderBatch;
 use self::light::Light;
 use self::mirrors::Mirrors;
 pub use self::surfaces::FastLodStats;
-use self::surfaces::{DEFAULT_MAX_PIXEL_ERROR, Surfaces};
+use self::surfaces::Surfaces;
+use crate::View;
 use crate::cache::{Cache, CacheStats};
 use crate::error::of_card;
 use crate::frame::outside;
 use crate::names::names;
-use crate::pack_out::{PackOutput, PictureOut};
+use crate::pack_out::PictureOut;
 use crate::parts::{Film, Geometry as _, Moment, Mover, Pieces, World, card_tick};
 use crate::pictures::Pictures;
 use crate::points::{self, FastPoints};
@@ -37,45 +40,75 @@ use crate::shaders::{Cost, Shaders};
 use crate::simple::geometry::Geometry;
 use crate::simple::mover;
 use crate::values::{COPY_ROWS, Values, buffer_name};
-use crate::{View, views::Views};
 use rendom_core::{Digest, Error, PieceNow};
 use rendom_geometry::{Now, RasterData};
 use rendom_gpu::{Device, Kernel};
 use rendom_graph::{BufferId, Graph as Passes, Id, PassBuilder, Runner};
 use rendom_image::FrameMetadata;
-use rendom_look::{FastStage, Look, asks_for_skins};
+use rendom_look::{FastStage, Look};
 use rendom_scene::FrameState;
 use rendom_shader::ShaderSource;
 use rendom_sim::Bake;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Optional-binding wrapper for compute passes (skips bindings dropped by Slang DCE).
+/// Binds reflected inputs. Mark inputs that a shader variant can omit as optional.
 pub(super) struct Bind<'g, 'k> {
     pub(super) pass: PassBuilder<'g>,
     kernel: &'k Kernel,
+    #[cfg(debug_assertions)]
+    label: &'k str,
 }
 
 impl<'g, 'k> Bind<'g, 'k> {
-    pub(super) fn new(g: &'g mut Passes, name: &str, kernel: &'k Kernel) -> Self {
+    pub(super) fn new(g: &'g mut Passes, name: &'k str, kernel: &'k Kernel) -> Self {
         Self {
             pass: g.pass(name, kernel),
             kernel,
+            #[cfg(debug_assertions)]
+            label: name,
         }
     }
     fn wants(&self, name: &str) -> bool {
         self.kernel.layout().param(name).is_some()
     }
-    pub(super) fn constants<T: bytemuck::NoUninit>(mut self, name: &str, value: &T) -> Self {
-        if self.wants(name) {
+    fn requested(&self, name: &'static str) -> bool {
+        let reflected = self.wants(name);
+        #[cfg(debug_assertions)]
+        if !reflected {
+            report_missing_binding(self.label, name);
+        }
+        reflected
+    }
+    pub(super) fn constants<T: bytemuck::NoUninit>(
+        mut self,
+        name: &'static str,
+        value: &T,
+    ) -> Self {
+        if self.requested(name) {
             self.pass = self.pass.constants(name, value);
         }
         self
     }
-    pub(super) fn read(mut self, name: &str, id: impl Into<Id>) -> Self {
+    pub(super) fn read(mut self, name: &'static str, id: impl Into<Id>) -> Self {
+        if self.requested(name) {
+            self.pass = self.pass.read(name, id);
+        }
+        self
+    }
+    pub(super) fn read_optional(mut self, name: &str, id: impl Into<Id>) -> Self {
         if self.wants(name) {
             self.pass = self.pass.read(name, id);
+        }
+        self
+    }
+    pub(super) fn constants_optional<T: bytemuck::NoUninit>(
+        mut self,
+        name: &str,
+        value: &T,
+    ) -> Self {
+        if self.wants(name) {
+            self.pass = self.pass.constants(name, value);
         }
         self
     }
@@ -90,31 +123,31 @@ impl<'g, 'k> Bind<'g, 'k> {
             (raster.meshes, raster.cuts)
         {
             self = self
-                .read("mesh_of", mesh_of)
-                .read("meshes", meshes)
-                .read("cut_triangles", triangles)
-                .read("cut_corners", corners)
-                .read("cut_meshes", cm)
-                .read("cut_parts", cp)
-                .read("cut_uv", cuv)
-                .read("cut_dots", cd);
+                .read_optional("mesh_of", mesh_of)
+                .read_optional("meshes", meshes)
+                .read_optional("cut_triangles", triangles)
+                .read_optional("cut_corners", corners)
+                .read_optional("cut_meshes", cm)
+                .read_optional("cut_parts", cp)
+                .read_optional("cut_uv", cuv)
+                .read_optional("cut_dots", cd);
         }
         self
     }
-    pub(super) fn write(mut self, name: &str, id: impl Into<Id>) -> Self {
-        if self.wants(name) {
+    pub(super) fn write(mut self, name: &'static str, id: impl Into<Id>) -> Self {
+        if self.requested(name) {
             self.pass = self.pass.write(name, id);
         }
         self
     }
-    pub(super) fn update(mut self, name: &str, id: impl Into<Id>) -> Self {
-        if self.wants(name) {
+    pub(super) fn update(mut self, name: &'static str, id: impl Into<Id>) -> Self {
+        if self.requested(name) {
             self.pass = self.pass.update(name, id);
         }
         self
     }
-    fn sampler(mut self, name: &str, f: rendom_gpu::Filter) -> Self {
-        if self.wants(name) {
+    fn sampler(mut self, name: &'static str, f: rendom_gpu::Filter) -> Self {
+        if self.requested(name) {
             self.pass = self.pass.sampler(name, f);
         }
         self
@@ -124,6 +157,21 @@ impl<'g, 'k> Bind<'g, 'k> {
     }
     fn dispatch_indirect(self, indirect: BufferId, offset: u64) {
         self.pass.dispatch_indirect(indirect, offset);
+    }
+}
+
+#[cfg(debug_assertions)]
+fn report_missing_binding(pass: &str, binding: &'static str) {
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+
+    static REPORTED: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+    let first = REPORTED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(binding);
+    if first {
+        eprintln!("Fast pass {pass:?}: shader does not request binding {binding:?}");
     }
 }
 
@@ -155,6 +203,12 @@ pub(crate) struct Fast<'a> {
     view: View,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Preparation {
+    Picture,
+    ZoneBake,
+}
+
 struct PreparedFrame {
     rest: BufferId,
     raster: RasterData,
@@ -167,6 +221,12 @@ struct FrameData<'a> {
     raster: &'a RasterData,
     stage: &'a FastStage,
     rest: BufferId,
+}
+
+impl FrameData<'_> {
+    fn has_shadow_geometry(&self) -> bool {
+        self.raster.has_landed || self.raster.has_flying || self.raster.plane_count > 0
+    }
 }
 
 pub(crate) struct Started {
@@ -215,39 +275,7 @@ impl<'a> Fast<'a> {
                 group.skinned = true;
             }
         }
-        let mut mesh_rest = HashMap::new();
-        let mut group_bounds = Vec::with_capacity(world.groups.len());
-        for group in &world.groups {
-            let first = group.first as usize;
-            let count = group.table.rows();
-            if count > 0 {
-                let mut sum = [0.0f64; 3];
-                let mut n = 0usize;
-                for offset in 0..count {
-                    if let Some(&r) = world.at_hand.get(first + offset) {
-                        sum[0] += f64::from(r.rest_place[0]);
-                        sum[1] += f64::from(r.rest_place[1]);
-                        sum[2] += f64::from(r.rest_place[2]);
-                        n += 1;
-                        if group.mesh && !group.skinned {
-                            mesh_rest.insert((first + offset) as u32, r);
-                        }
-                    }
-                }
-                if n > 0 {
-                    let inv = 1.0 / n as f64;
-                    group_bounds.push((
-                        group.first,
-                        group.first + count as u32,
-                        [
-                            (sum[0] * inv) as f32,
-                            (sum[1] * inv) as f32,
-                            (sum[2] * inv) as f32,
-                        ],
-                    ));
-                }
-            }
-        }
+        let bounds = Surfaces::bounds(&world);
         let look_film = rendom_look::Film {
             resolved: Some(film),
             scene,
@@ -267,92 +295,64 @@ impl<'a> Fast<'a> {
         world.at_hand = Vec::new();
         let points = FastPoints::new(&mut shaders, film)?;
 
-        let has_meshes = geometry.has_meshes();
-        let has_cuts = geometry.has_cuts();
-        let raster_sources = surfaces::RasterSources::new(&shaders, has_cuts);
-        let has_skins = has_meshes && asks_for_skins(scene);
-        let has_patterns = has_meshes && geometry.has_mesh_patterns();
-        let has_lod_meshlets = geometry.has_lod_meshlets();
-        let has_lod_parts = geometry.has_lod_parts();
-
-        let (resolve_src, indirect_src, surf_specs) = surfaces::surface_sources(
-            &shaders,
-            &look,
-            &geometry,
-            has_skins,
-            has_patterns,
-            has_lod_meshlets,
-            has_lod_parts,
-        )?;
-        let key_shafts = look.fast_key_shafts();
-        let cold_columns = look.fast_cold_fog();
-        let volumetric_air = rendom_look::uses_volumetric_air(scene);
-        // Key spot-beam shader support only by whether spotlights exist, not volumetric_air,
-        // so toggling fog.froxel never recompiles shade.slang (gated at runtime by hasFroxelAir()).
+        let mut batch = ShaderBatch::with_capacity(5);
+        let surface_sources = Surfaces::sources(&shaders, &look, &geometry, scene, &mut batch)?;
+        let reflection_features = mirrors::ReflectionFeatures {
+            water: surface_sources.has_water(),
+            clear_screen: look.fast_clear_screen(),
+        };
+        geometry.set_skip_unlit(!(reflection_features.water || reflection_features.clear_screen));
+        let use_light_grid = !scene.light_zones.is_empty();
+        // Keep spot-beam shader support independent of the runtime fog toggle.
         let has_spot_beams = scene
             .looks
             .values()
-            .any(|l| l.kind.as_str() == "light.spot");
-        let use_light_grid = !scene.light_zones.is_empty();
-        let water_reflection = surf_specs.iter().any(|spec| spec.pass == "surface.water");
-        let clear_screen = look.fast_clear_screen();
-        let need_refl = water_reflection || clear_screen;
-        geometry.set_skip_unlit(!need_refl);
+            .any(|look| look.kind.as_str() == "light.spot");
+        let shade_features = light::ShadeFeatures {
+            meshes: geometry.has_meshes(),
+            skins: surface_sources.has_skins,
+            cuts: geometry.has_cuts(),
+            reflections: reflection_features,
+            points: points.is_some(),
+            froxel_spot_beams: has_spot_beams,
+            light_grid: use_light_grid,
+        };
+        let air_features = air::AirFeatures {
+            key_shafts: look.fast_key_shafts(),
+            cold_columns: look.fast_cold_fog(),
+            volumetric: rendom_look::uses_volumetric_air(scene),
+            light_grid: use_light_grid,
+            spot_beams: has_spot_beams,
+        };
         let surface_bounce = look.fast_surface_bounce();
         let soft_shadows = look.fast_soft_shadows();
-        let mut batch = ShaderBatch::with_capacity(5 + surf_specs.len() * 2);
-        batch.push("resolve hits", resolve_src);
-        batch.push("fast indirect", indirect_src);
-        light::shade_sources(
-            &shaders,
-            &look,
-            has_meshes,
-            has_skins,
-            has_cuts,
-            water_reflection,
-            clear_screen,
-            points.is_some(),
-            has_spot_beams,
-            use_light_grid,
-            &mut batch,
-        )?;
-        finish::push_sources(&shaders, &mut batch);
-        air::column_sources(&shaders, &look, key_shafts, cold_columns, &mut batch)?;
-        mirrors::push_sources(
+
+        Light::sources(&shaders, &look, shade_features, &mut batch)?;
+        Finish::sources(&shaders, &mut batch);
+        Air::sources(&shaders, &look, air_features, &mut batch)?;
+        Mirrors::sources(
             &shaders,
             &look,
             surface_bounce,
             use_light_grid,
-            has_meshes,
+            shade_features.meshes,
             &mut batch,
         );
-        light::shadow_sources(
+        Light::shadow_sources(
             &shaders,
             &look,
             soft_shadows,
-            has_meshes,
-            has_cuts,
+            shade_features.meshes,
+            shade_features.cuts,
             &mut batch,
         );
-        if volumetric_air {
-            air::FroxelAir::push_sources(
-                &shaders,
-                &look,
-                use_light_grid,
-                has_spot_beams,
-                &mut batch,
-            )?;
-        }
-        if use_light_grid {
-            light_grid::LightGrid::push_sources(&shaders, &look, &mut batch)?;
-        }
+        let ribbon_sources = Air::volume_sources(&shaders, &look, air_features, &mut batch)?;
+        Light::grid_sources(&shaders, &look, shade_features, &mut batch)?;
         if built_instances.is_some() {
             instances::BuiltInstances::push_sources(&shaders, &mut batch);
         }
-        surfaces::push_sources(&surf_specs, &mut batch);
-
-        let last_sources = finish::style_sources(look_film, has_overpaint)?;
-        let ribbon_sources = volumetric_air.then(|| air::FroxelAir::ribbon_sources(&shaders));
+        surface_sources.material_sources(&mut batch);
+        let last_sources = Finish::style_sources(look_film, has_overpaint)?;
 
         // Precompile ALL remaining shaders in ONE parallel wave (heaviest first: shade, style, then all others).
         let mut unified: Vec<&ShaderSource> =
@@ -367,58 +367,28 @@ impl<'a> Fast<'a> {
             unified.push(vs);
             unified.push(fs);
         }
-        raster_sources.extend(&mut unified);
+        surface_sources.raster.extend(&mut unified);
         shaders.ahead(&unified);
 
-        let last = finish::compile_style(look_film, &geometry, has_overpaint, &mut shaders, gpu)?;
-        let surfaces::RasterPipelines {
-            pipe_mesh,
-            pipe_mesh_instanced,
-            pipe_mesh_cutout,
-            pipe_mesh_instanced_cutout,
-            pipe_mesh_lod,
-            pipe_boxes,
-            pipe_planes,
-        } = raster_sources.compile(&mut shaders, gpu)?;
-
+        let last = Finish::compile_style(look_film, &geometry, has_overpaint, &mut shaders, gpu)?;
+        let pipelines = surface_sources.raster.compile(&mut shaders, gpu)?;
         let mut compiled = batch.compile(&mut shaders)?;
-        let resolve_hits = compiled.take("resolve hits");
-        let fast_indirect = compiled.take("fast indirect");
-        let shade = [compiled.take("shade primary"), compiled.take("shade edge")];
-        let finish_u8 = compiled.take("finish u8");
-        let shaft_grid =
-            key_shafts.then(|| [compiled.take("shaft march"), compiled.take("shaft filter")]);
-        let cold_columns =
-            cold_columns.then(|| [compiled.take("cold bounds"), compiled.take("cold march")]);
-        let bounce_tints = surface_bounce.then(|| compiled.take("bounce tints"));
-        let bounce_columns = [
-            compiled.take("bounce trace"),
-            compiled.take("bounce filter"),
-        ];
-        let soft_shadows = soft_shadows.then(|| {
-            [
-                compiled.take("area shadow trace"),
-                compiled.take("area shadow filter"),
-            ]
-        });
-        let (froxel_air, froxel_dummy) = if volumetric_air {
-            (
-                Some(air::FroxelAir::init(
-                    gpu,
-                    &mut shaders,
-                    &look,
-                    scene,
-                    film.folder,
-                    &mut compiled,
-                )?),
-                None,
-            )
-        } else {
-            (None, Some(air::FroxelDummy::new(gpu)?))
-        };
-        let light_grid = use_light_grid.then(|| light_grid::LightGrid::take_kernels(&mut compiled));
-        let (instances, skip_rows, surfaces, piece_values) =
-            surfaces::take_surfaces(&mut compiled, built_instances, foliage.as_ref(), surf_specs);
+        let air = Air::take(gpu, &mut shaders, &look, film, air_features, &mut compiled)?;
+        let light = Light::take(&mut compiled, shade_features, soft_shadows, points);
+        let mirrors = Mirrors::take(&mut compiled, reflection_features, surface_bounce);
+        let (surfaces, piece_values) = Surfaces::take(
+            &mut compiled,
+            surface_sources,
+            surfaces::SurfaceBuild {
+                bounds,
+                pipelines,
+                instances: built_instances,
+                foliage,
+                has_overpaint,
+                meshlet_lod,
+            },
+        );
+        let finish = Finish::take(&mut compiled, gpu, last);
         let values = Values::new(gpu, film, &world, &piece_values)?;
 
         let waited = shaders.wait()?;
@@ -450,61 +420,11 @@ impl<'a> Fast<'a> {
             movers,
             geometry,
             look,
-            surfaces: Surfaces {
-                pipe_mesh,
-                pipe_mesh_instanced,
-                pipe_mesh_cutout,
-                pipe_mesh_instanced_cutout,
-                pipe_mesh_lod,
-                pipe_boxes,
-                pipe_planes,
-                resolve_hits,
-                fast_indirect,
-                passes: surfaces,
-                instances,
-                skip_rows,
-                foliage,
-                has_skins,
-                has_overpaint,
-                has_patterns,
-                has_lod_parts,
-                mesh_rest,
-                group_bounds,
-                meshlet_lod,
-                max_pixel_error: DEFAULT_MAX_PIXEL_ERROR,
-                last_lod_stats: FastLodStats::default(),
-                lod_cmds_scratch: Vec::new(),
-                lod_meta_scratch: Vec::new(),
-                wire_resolve: None,
-            },
-            light: Light {
-                shade,
-                light_grid,
-                has_spot_beams,
-                soft_shadows,
-                points,
-                light_shade: None,
-            },
-            mirrors: Mirrors {
-                water_reflection,
-                clear_screen,
-                bounce_tints,
-                bounce_columns,
-            },
-            air: Air {
-                shaft_grid,
-                cold_columns,
-                froxel_air,
-                froxel_dummy,
-            },
-            finish: Finish {
-                last,
-                finish_u8,
-                picture_only: false,
-                pack_out: PackOutput::new(gpu),
-                albedo_view: false,
-                views: None,
-            },
+            surfaces,
+            light,
+            mirrors,
+            air,
+            finish,
             shaders: shaders.files(),
             costs,
             warnings: shaders.warnings().to_vec(),
@@ -546,71 +466,30 @@ impl<'a> Fast<'a> {
                 ));
             }
         }
-        let gpu = self.finish.pack_out.gpu();
         match view {
             View::Film => {}
             View::Clay | View::Depth | View::Normals | View::Wire => {
-                if self.finish.views.is_none() {
-                    self.finish.views = Some(Views::new(gpu, self.film, &self.world, true)?);
-                }
-                if view == View::Wire && self.surfaces.wire_resolve.is_none() {
-                    let mut shaders = Shaders::new(gpu, self.film.folder);
-                    let source = surfaces::resolve_source(
-                        &shaders,
+                self.finish.select_view(self.film, &self.world)?;
+                if view == View::Wire {
+                    self.surfaces.enable_wire(
+                        self.finish.gpu(),
+                        self.film.folder,
                         self.look.fast_copy_bits(),
                         &self.geometry,
-                        self.surfaces.has_skins,
-                    )
-                    .define("WIRE_VIEW", 1);
-                    self.surfaces.wire_resolve = Some(shaders.kernel(&source)?);
+                    )?;
                 }
             }
             View::Light => {
-                if self.light.light_shade.is_none() {
-                    let mut shaders = Shaders::new(gpu, self.film.folder);
-                    let [primary_tpl, edge_tpl] = light::shade_templates(
-                        &shaders,
-                        &self.look,
-                        self.geometry.has_meshes(),
-                        self.surfaces.has_skins,
-                        self.geometry.has_cuts(),
-                        self.mirrors.water_reflection,
-                        self.mirrors.clear_screen,
-                        self.light.points.is_some(),
-                        self.light.has_spot_beams,
-                        self.light.light_grid.is_some(),
-                    );
-                    let primary = self
-                        .look
-                        .fast_shade_sources(primary_tpl.define("LIGHT_VIEW", 1))?[0]
-                        .clone();
-                    let edge = self
-                        .look
-                        .fast_shade_sources(edge_tpl.define("LIGHT_VIEW", 1))?[1]
-                        .clone();
-                    let mut batch = ShaderBatch::with_capacity(2);
-                    batch.push("light view primary", primary);
-                    batch.push("light view edge", edge);
-                    let mut kernels = batch.compile(&mut shaders)?;
-                    self.light.light_shade = Some([
-                        kernels.take("light view primary"),
-                        kernels.take("light view edge"),
-                    ]);
-                }
+                self.light
+                    .enable_light_view(self.finish.gpu(), self.film.folder, &self.look)?;
             }
         }
         self.view = view;
-        self.finish.albedo_view = false;
-        Ok(())
+        self.finish.set_albedo_view(false, self.film, &self.world)
     }
 
     pub(crate) fn set_albedo_view(&mut self, on: bool) -> Result<(), Error> {
-        if on && self.finish.views.is_none() {
-            let gpu = self.finish.pack_out.gpu();
-            self.finish.views = Some(Views::new(gpu, self.film, &self.world, true)?);
-        }
-        self.finish.albedo_view = on;
-        Ok(())
+        self.finish.set_albedo_view(on, self.film, &self.world)
     }
 
     pub(crate) fn learned(&mut self) -> (&mut Runner, &[Kernel]) {
@@ -656,19 +535,19 @@ impl<'a> Fast<'a> {
     }
 
     pub(crate) fn set_picture_only(&mut self, on: bool) {
-        self.finish.picture_only = on;
+        self.finish.set_picture_only(on);
     }
 
     pub(crate) fn set_picture_out(&mut self, mode: PictureOut) -> Result<(), Error> {
-        self.finish.pack_out.set_mode(mode, self.quality.size)
+        self.finish.set_picture_out(mode, self.quality.size)
     }
 
     pub(crate) fn set_meshlet_lod(&mut self, on: bool) {
-        self.surfaces.meshlet_lod = on;
+        self.surfaces.set_meshlet_lod(on);
     }
 
     pub(crate) fn lod_stats(&self) -> FastLodStats {
-        self.surfaces.last_lod_stats
+        self.surfaces.lod_stats()
     }
 
     fn prepare_frame(
@@ -676,12 +555,17 @@ impl<'a> Fast<'a> {
         passes: &mut Passes,
         moment: &Moment<'_>,
         open: rendom_core::Tick,
+        preparation: Preparation,
     ) -> Result<PreparedFrame, Error> {
         let Film { scene, time, .. } = moment.film;
         let rest = passes.buffer(&self.world.rest);
         let rows = self.world.rows;
         let values_now = self.values.bind(passes);
-        let now = passes.temp_buffer("pieces now", size_of::<PieceNow>() as u64 * u64::from(rows));
+        let piece_buffer = match preparation {
+            Preparation::Picture => "pieces now",
+            Preparation::ZoneBake => "bake pieces now",
+        };
+        let now = passes.temp_buffer(piece_buffer, size_of::<PieceNow>() as u64 * u64::from(rows));
         passes.fill(now, 0);
         let pieces = Pieces {
             rest,
@@ -693,14 +577,15 @@ impl<'a> Fast<'a> {
             mover.record(passes, pieces, moment)?;
         }
         self.geometry.begin(passes, self.film, open, open)?;
-        self.geometry.set_fast_mode(
-            true,
-            self.mirrors.water_reflection || self.mirrors.clear_screen,
-        );
+        self.geometry
+            .set_fast_mode(true, self.mirrors.needs_reflections(preparation));
         self.geometry.build(passes, pieces, moment)?;
-        let raster = self
-            .geometry
-            .raster_data_skip(passes, &self.surfaces.skip_rows);
+        let raster = match preparation {
+            Preparation::Picture => self
+                .geometry
+                .raster_data_skip(passes, self.surfaces.skip_rows()),
+            Preparation::ZoneBake => self.geometry.raster_data(passes),
+        };
 
         let piece_values: Vec<(String, BufferId)> = values_now
             .iter()
@@ -769,49 +654,109 @@ impl<'a> Fast<'a> {
             raster,
             stage,
             piece_values,
-        } = self.prepare_frame(&mut passes, &moment, open)?;
+        } = self.prepare_frame(&mut passes, &moment, open, Preparation::Picture)?;
         let data = FrameData {
             moment: &moment,
             raster: &raster,
             stage: &stage,
             rest,
         };
-        let rasterized = self.record_raster(&mut passes, &data);
-        let view = self.render_view();
-        let surfaces = self.resolve_surfaces(&mut passes, &data, rasterized, &view, &piece_values);
+        let rasterized = self.surfaces.record_raster(&mut passes, &data);
+        let view = self.finish.render_view(self.view, self.quality.file);
+        let surfaces = self.surfaces.resolve_surfaces(
+            &mut passes,
+            &data,
+            surfaces::ResolveInputs {
+                rasterized,
+                view: &view,
+                piece_values: &piece_values,
+                geometry: &self.geometry,
+            },
+        );
         let picture = if view.diagnostic {
-            let (picture, colour) = self.record_view(&mut passes, &data, &surfaces, &view);
-            finish::Picture::View { picture, colour }
+            self.finish
+                .record_view(&mut passes, &data, &surfaces, &view)
         } else {
-            let lighting = self.light_targets(&mut passes, &data, &surfaces, &view)?;
-            let params = self.shade_params(&data, &surfaces);
-            let columns = self.record_air_columns(&mut passes, &data, &surfaces, &params);
-            let tints = self.record_bounce_tints(&mut passes, &data, &surfaces, &params);
-            let grid = self.record_light_grid(&mut passes, &data)?;
-            let bounce =
-                self.record_bounce(&mut passes, &data, &surfaces, &params, tints, grid.as_ref());
-            let shadows = self.record_area_shadows(&mut passes, &data, &surfaces, &params);
-            let froxels =
-                self.record_froxels(&mut passes, &data, &surfaces, &params, grid.as_ref())?;
-            self.record_shade(
+            let lighting = self.light.light_targets(
                 &mut passes,
                 &data,
                 &surfaces,
-                &view,
-                &lighting,
-                &params,
-                columns,
-                bounce,
-                shadows,
-                grid.as_ref(),
-                &froxels,
+                light::TargetInputs {
+                    view: &view,
+                    geometry: &self.geometry,
+                    look: &self.look,
+                },
+            )?;
+            let reflections = self.mirrors.frame(&data);
+            let air = self.air.frame(&data);
+            let params = self.light.shade_params(
+                &data,
+                light::ShadeContributions {
+                    max_edges: surfaces.max_edges,
+                    air,
+                    mirrors: reflections,
+                },
             );
-            self.record_foliage(&mut passes, &data, &surfaces, &lighting, &view);
-            let bloom = self.record_bloom(&mut passes, &data, &lighting);
+            let columns = self
+                .air
+                .record_air_columns(&mut passes, &data, &surfaces, &params, air);
+            let tints =
+                self.mirrors
+                    .record_bounce_tints(&mut passes, &data, &surfaces, reflections);
+            let grid = self
+                .light
+                .record_light_grid(&mut passes, &data, self.finish.gpu())?;
+            let bounce_columns = self.mirrors.record_bounce(
+                &mut passes,
+                mirrors::BounceInputs {
+                    data: &data,
+                    surfaces: &surfaces,
+                    params: &params,
+                    frame: reflections,
+                    tints,
+                    light_grid: grid.as_ref(),
+                },
+            );
+            let area_visibility =
+                self.light
+                    .record_area_shadows(&mut passes, &data, &surfaces, &params);
+            let froxels = self.air.record_froxels(
+                &mut passes,
+                air::FroxelInputs {
+                    data: &data,
+                    geometry: &self.geometry,
+                    surfaces: &surfaces,
+                    params: &params,
+                    light_grid: grid.as_ref(),
+                },
+            )?;
+            self.light.record_shade(
+                &mut passes,
+                light::ShadeInputs {
+                    data: &data,
+                    surfaces: &surfaces,
+                    view: &view,
+                    lighting: &lighting,
+                    params: &params,
+                    columns,
+                    bounce_columns,
+                    area_visibility,
+                    light_grid: grid.as_ref(),
+                    froxels: &froxels,
+                    reflections,
+                },
+            );
+            self.surfaces
+                .record_foliage(&mut passes, &data, &surfaces, &lighting, &view);
+            let bloom = self
+                .finish
+                .record_bloom(&mut passes, &data, &lighting, &self.look);
             finish::Picture::Film { lighting, bloom }
         };
         let asked = self.geometry.end(&mut passes);
-        let output = self.record_finish(&mut passes, &data, &surfaces, &view, picture)?;
+        let output =
+            self.finish
+                .record_finish(&mut passes, &data, &surfaces, &view, picture, &self.look)?;
 
         let mut metadata = FrameMetadata::new(frame);
         metadata.tick = Some(open.0);
