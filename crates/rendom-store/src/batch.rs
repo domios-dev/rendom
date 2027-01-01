@@ -41,41 +41,45 @@ pub fn sidecar_commands(text: &str) -> Result<Option<Vec<String>>, StoreError> {
 pub fn parse_batch_text(text: &str) -> Result<Vec<BatchCommand>, StoreError> {
     let mut commands = Vec::new();
     for (idx, raw_line) in text.lines().enumerate() {
-        let line_no = idx + 1;
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-
-        let tokens = tokenize_line(trimmed, line_no)?;
-        if tokens.is_empty() {
-            continue;
-        }
-
-        // Allow optional `rendom scene ...` or `scene ...` prefix.
-        let mut slice = tokens.as_slice();
-        if slice.len() >= 2 && !slice[0].quoted && slice[0].text == "rendom" && slice[1].text == "scene" {
-            slice = &slice[2..];
-        } else if !slice.is_empty() && !slice[0].quoted && slice[0].text == "scene" {
-            slice = &slice[1..];
-        }
-
-        if slice.is_empty() {
-            return Err(StoreError::apply_syntax(
-                line_no,
-                "missing command verb",
-                "write a command such as: set, add, rm, copy, move, swap, rename, lock, unlock, hold, release, scale",
-            ));
-        }
-
-        let verb = slice[0].text.as_str();
-        let args = &slice[1..];
-        let parsed = parse_command(line_no, verb, args)?;
-        for op in parsed {
-            commands.push(BatchCommand { line: line_no, op });
+        let line = idx + 1;
+        for op in parse_batch_line(raw_line, line)? {
+            commands.push(BatchCommand { line, op });
         }
     }
     Ok(commands)
+}
+
+/// Parse one command, using its original file line in diagnostics.
+pub fn parse_batch_line(raw_line: &str, line_no: usize) -> Result<Vec<SceneOp>, StoreError> {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return Ok(Vec::new());
+    }
+
+    let tokens = tokenize_line(trimmed, line_no)?;
+    if tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Allow optional `rendom scene ...` or `scene ...` prefix.
+    let mut slice = tokens.as_slice();
+    if slice.len() >= 2 && !slice[0].quoted && slice[0].text == "rendom" && slice[1].text == "scene" {
+        slice = &slice[2..];
+    } else if !slice.is_empty() && !slice[0].quoted && slice[0].text == "scene" {
+        slice = &slice[1..];
+    }
+
+    if slice.is_empty() {
+        return Err(StoreError::apply_syntax(
+            line_no,
+            "missing command verb",
+            "write a command such as: set, add, rm, copy, move, swap, rename, lock, unlock, hold, release, scale",
+        ));
+    }
+
+    let verb = slice[0].text.as_str();
+    let args = &slice[1..];
+    parse_command(line_no, verb, args)
 }
 
 fn parse_command(line: usize, verb: &str, args: &[Token]) -> Result<Vec<SceneOp>, StoreError> {
