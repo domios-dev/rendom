@@ -20,6 +20,8 @@ pub(super) struct PictureTime {
     pub slot: Option<u64>,
     pub phase: f64,
     pub fps: f64,
+    pub speed: f64,
+    pub loop_len: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -45,6 +47,17 @@ impl Playback {
     fn end_tick(self) -> Tick {
         self.tick(u64::from(self.last) + 1)
     }
+
+    fn loop_ticks(self) -> Option<(Tick, Tick)> {
+        (self.looping && !self.paused).then(|| {
+            let first = self.tick(self.first.into());
+            (first, self.end_tick().max(Tick(first.0 + 1)))
+        })
+    }
+
+    fn len(self) -> u64 {
+        u64::from(self.last - self.first) + 1
+    }
 }
 
 /// A device anchor with the corresponding unwrapped film slot.
@@ -55,11 +68,22 @@ pub(super) struct Reading {
     slot: u64,
     origin: Tick,
     fps: f64,
+    loop_range: Option<(Tick, Tick, u64)>,
 }
 
 impl Reading {
     pub fn slot_at(self, at: Instant) -> f64 {
         let tick = self.heard.tick_at(at);
+        if let Some((first, end, len)) = self.loop_range
+            && tick >= end
+        {
+            let ticks = end.0 - first.0;
+            let extra = tick.0 - end.0;
+            let before = self.slot + len - self.slot % len;
+            return before as f64
+                + (extra / ticks) as f64 * len as f64
+                + (extra % ticks) as f64 * self.fps / TICKS;
+        }
         self.slot as f64 + (tick.0 - self.origin.0) as f64 * self.fps / TICKS
     }
 
@@ -127,6 +151,8 @@ impl Sound {
             slot,
             phase,
             fps: clock.fps,
+            speed: clock.speed,
+            loop_len: (clock.looping && !clock.is_paused()).then(|| clock.playback_len()),
         }
     }
 
@@ -173,23 +199,12 @@ impl Sound {
         }
     }
 
-    pub fn shown(&self, clock: &PlayClock, frame: u32, at: Instant) {
+    pub fn shown(&self, frame: u32, timing: Option<PictureTime>, age_ms: Option<f64>) {
         if self.trace
-            && !clock.is_paused()
-            && let Some(reading) = self.reading()
-            && reading.epoch == clock.transport_epoch
-            && reading.heard.ready
-            && !reading.heard.failed
+            && let Some((timing, age_ms)) = timing.zip(age_ms)
         {
-            let position = reading.slot_at(at);
-            let len = clock.playback_len() as f64;
-            let offset = (position + clock.range().0 as f64 - f64::from(frame) + len / 2.0)
-                .rem_euclid(len)
-                - len / 2.0;
-            eprintln!(
-                "sound-sync {frame} {position:.4} {:.3}",
-                1000.0 * offset / clock.fps
-            );
+            let position = timing.phase + age_ms * timing.fps / 1000.0;
+            eprintln!("sound-sync {frame} {position:.4} {age_ms:.3}");
         }
     }
 
@@ -281,6 +296,17 @@ impl Queue {
             slot,
         }
     }
+
+    fn reading(&self, t: Playback, heard: Heard) -> Reading {
+        Reading {
+            epoch: t.epoch,
+            heard,
+            slot: self.slot,
+            origin: self.origin,
+            fps: t.fps,
+            loop_range: t.loop_ticks().map(|(first, end)| (first, end, t.len())),
+        }
+    }
 }
 
 fn output(
@@ -315,11 +341,9 @@ fn output(
             pcm = next;
             let heard = speaker.heard();
             if heard.ready && !t.paused {
-                let at = heard.tick_at(Instant::now());
-                let slots = ((at.0 - queue.origin.0) as f64 * t.fps / TICKS).floor() as u64;
-                let frame =
-                    t.first + ((queue.slot + slots) % (u64::from(t.last - t.first) + 1)) as u32;
-                queue = Queue::begin(&mut speaker, t, t.tick(frame.into()), queue.slot + slots);
+                let slot = queue.reading(t, heard).slot_at(Instant::now()).floor() as u64;
+                let frame = t.first + (slot % t.len()) as u32;
+                queue = Queue::begin(&mut speaker, t, t.tick(frame.into()), slot);
             }
         }
         let heard = speaker.heard();
@@ -329,14 +353,7 @@ fn output(
                 "The output device stopped. Continuing on the wall clock.",
             );
         }
-        let reading = Reading {
-            epoch: t.epoch,
-            heard,
-            slot: queue.slot,
-            origin: queue.origin,
-            fps: t.fps,
-        };
-        *position.lock().expect("sound position") = Some(reading);
+        *position.lock().expect("sound position") = Some(queue.reading(t, heard));
         if heard.failed {
             break;
         }
@@ -347,27 +364,28 @@ fn output(
             } else {
                 t.end_tick()
             };
-            if heard.ready && heard.tick_at(now) >= end {
-                if t.paused || !t.looping {
-                    speaker.stop();
-                    t.scrub = false;
-                    if !t.paused {
-                        break;
-                    }
-                } else {
-                    let len = u64::from(t.last - t.first) + 1;
-                    let slot = (queue.slot / len + 1) * len;
-                    queue = Queue::begin(&mut speaker, t, t.tick(t.first.into()), slot);
+            if (t.paused || !t.looping) && heard.ready && heard.tick_at(now) >= end {
+                speaker.stop();
+                t.scrub = false;
+                if !t.paused {
+                    break;
                 }
             }
             if !t.paused || t.scrub {
+                let tail = if !t.looping || t.scrub {
+                    FEED as i64
+                } else {
+                    1
+                };
                 for _ in 0..8 {
                     let count = fill(
                         &pcm,
                         &mut buffer,
                         queue.next,
                         end,
+                        tail,
                         t.scrub.then_some(queue.origin),
+                        t.loop_ticks(),
                     );
                     let taken = speaker.feed(queue.generation, &buffer[..count]);
                     queue.next.0 += taken as i64;
@@ -409,12 +427,23 @@ fn fill(
     buffer: &mut [Sample],
     from: Tick,
     end: Tick,
+    tail: i64,
     scrub: Option<Tick>,
+    loop_ticks: Option<(Tick, Tick)>,
 ) -> usize {
-    // At fractional output rates the resampler needs the sample immediately after the boundary.
-    let count = (end.0.saturating_add(1) - from.0).clamp(0, buffer.len() as i64) as usize;
+    // At fractional rates the converter needs a sample after the end. On a stop,
+    // keep the endpoint fed with zeros until the final audible sample has passed.
+    let count = if loop_ticks.is_some() {
+        buffer.len()
+    } else {
+        (end.0.saturating_add(tail) - from.0).clamp(0, buffer.len() as i64) as usize
+    };
     for (offset, sample) in buffer[..count].iter_mut().enumerate() {
-        let pos = from.0 + offset as i64;
+        let time = from.0 + offset as i64;
+        let pos = match loop_ticks {
+            Some((first, stop)) if time >= stop.0 => first.0 + (time - stop.0) % (stop.0 - first.0),
+            _ => time,
+        };
         let gain = match scrub {
             Some(start) => {
                 let age = pos - start.0;
@@ -431,4 +460,26 @@ fn fill(
             .map(|channel| channel * gain);
     }
     count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_planned_loop_feeds_the_head_immediately_after_the_tail() {
+        let pcm = [[0.0; 2], [0.1; 2], [0.2; 2], [0.3; 2], [0.4; 2]];
+        let mut out = [[0.0; 2]; 5];
+        let count = fill(
+            &pcm,
+            &mut out,
+            Tick(4),
+            Tick(5),
+            1,
+            None,
+            Some((Tick(2), Tick(5))),
+        );
+        assert_eq!(count, out.len());
+        assert_eq!(out, [[0.4; 2], [0.2; 2], [0.3; 2], [0.4; 2], [0.2; 2]]);
+    }
 }

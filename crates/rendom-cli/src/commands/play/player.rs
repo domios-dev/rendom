@@ -23,7 +23,7 @@ use super::transport::NextAction;
 use crate::commands::cache::raster::Form;
 
 use super::panels::Panels;
-use super::present::{Present, Presenter};
+use super::present::{AGE_LIMIT_MS, Present, Presenter};
 use super::sound::{PictureTime, Sound};
 use super::style::look::INFORMATION_MS;
 use super::timeline::{
@@ -475,7 +475,11 @@ impl Pending {
             return false;
         }
         let release = self.late_until.get_or_insert(now + self.delay);
-        self.cancelled || (now >= *release && self.scheduled.is_none_or(|(_, date)| now >= date))
+        let lead = self.timing.map_or(Duration::ZERO, |timing| {
+            let at_wrap = timing.slot.zip(timing.loop_len).is_some_and(|(slot, len)| slot % len == 0);
+            if at_wrap { Duration::ZERO } else { Duration::from_secs_f64(0.018 / timing.speed) }
+        });
+        self.cancelled || (now >= *release && self.scheduled.is_none_or(|(_, date)| now + lead >= date))
     }
 }
 
@@ -496,6 +500,7 @@ struct Stats {
     last_present: Option<Instant>,
     max_present_gap_ms: f64,
     sound_age_ms: Option<f64>,
+    age_violations: u64,
     rejected: u64,
     draw_ahead_ms: f64,
     max_loop_stall_ms: f64,
@@ -522,6 +527,7 @@ impl Stats {
             return false;
         }
         self.sound_age_ms = shown.age_ms.or(self.sound_age_ms);
+        self.age_violations += u64::from(shown.age_ms.is_some_and(|age| age.abs() > AGE_LIMIT_MS));
         if let Some(timing) = shown.picture.timing
             && timing.epoch == clock.transport_epoch
             && let Some(slot) = timing.slot
@@ -538,6 +544,7 @@ impl Stats {
         let heard = sound.reading().map(|reading| reading.heard);
         json!({
             "age_ms": self.sound_age_ms,
+            "age_violations": self.age_violations,
             "freeze_ms": self.max_present_gap_ms.max(current_freeze),
             "drops": clock.dropped(),
             "refused_presentations": self.rejected,
@@ -1760,7 +1767,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             clock.mark_first_shown(shown.at);
                         }
                         if let Some(sound) = &sound {
-                            sound.shown(&clock, shown.picture.job.frame, shown.at);
+                            sound.shown(shown.picture.job.frame, shown.picture.timing, shown.age_ms);
                         }
                         displayed.picture = shown.picture;
                         displayed.quality_name = shown.quality;
@@ -1946,7 +1953,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 );
             }
             if let Some(sound) = &sound {
-                sound.shown(&clock, shown.picture.job.frame, shown.at);
+                sound.shown(shown.picture.job.frame, shown.picture.timing, shown.age_ms);
             }
             displayed.picture = shown.picture;
             displayed.quality_name = shown.quality;

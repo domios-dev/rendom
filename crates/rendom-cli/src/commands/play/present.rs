@@ -8,7 +8,8 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const AGE_LIMIT_MS: f64 = 41.7;
+pub(super) const AGE_LIMIT_MS: f64 = 41.7;
+const SUBMISSION_ALLOWANCE: Duration = Duration::from_millis(5);
 
 type Monitor = Arc<Mutex<Option<Reading>>>;
 type Transport = Arc<Mutex<Option<(Instant, bool)>>>;
@@ -78,7 +79,8 @@ impl Presenter {
                                 reading,
                                 epoch,
                                 paused,
-                                start + present_time,
+                                start,
+                                start + present_time + SUBMISSION_ALLOWANCE,
                             )
                         {
                             let result = Shown {
@@ -163,7 +165,14 @@ fn age(timing: PictureTime, reading: Reading, at: Instant) -> Option<f64> {
     {
         return None;
     }
-    Some((reading.slot_at(at) - timing.phase) * 1000.0 / timing.fps)
+    let slot = reading.slot_at(at);
+    if timing
+        .loop_len
+        .is_some_and(|len| (slot / len as f64).floor() != (timing.phase / len as f64).floor())
+    {
+        return None;
+    }
+    Some((slot - timing.phase) * 1000.0 / timing.fps)
 }
 
 fn matches_time(
@@ -171,7 +180,8 @@ fn matches_time(
     reading: Option<Reading>,
     epoch: Instant,
     paused: bool,
-    expected: Instant,
+    earliest: Instant,
+    latest: Instant,
 ) -> bool {
     if timing.is_some_and(|timing| timing.epoch != epoch) {
         return false;
@@ -182,9 +192,10 @@ fn matches_time(
     if paused {
         return timing.is_some();
     }
-    timing
-        .and_then(|timing| age(timing, reading, expected))
-        .is_some_and(|ms| ms.abs() <= AGE_LIMIT_MS)
+    timing.is_some_and(|timing| {
+        age(timing, reading, earliest).is_some_and(|ms| ms >= -AGE_LIMIT_MS)
+            && age(timing, reading, latest).is_some_and(|ms| ms <= AGE_LIMIT_MS)
+    })
 }
 
 impl Drop for Presenter {
