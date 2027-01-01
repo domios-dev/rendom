@@ -294,10 +294,10 @@
     "width": 195
   },
   "sound": {
-    "bytes": 49885,
-    "example_sha256": "3016d187bbb0e9d5fb74cb36956dcb9e9e4977dfa71ac2108c665d4736a9716f",
-    "height": 376,
-    "width": 640
+    "bytes": 44380,
+    "example_sha256": "75c6e677306741a6f318d2d7d34d5a7e874fd35b7943a131e197d7b497c44cec",
+    "height": 347,
+    "width": 195
   },
   "speed": {
     "bytes": 51646,
