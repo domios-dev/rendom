@@ -20,7 +20,7 @@ use super::path::{CameraPath, KeyPart, ObjectPath};
 use super::prefetch::Prefetch;
 use super::track::{KeyTrack, KeyTrackData, TRACK_HEIGHT, TrackKey, TrackTarget};
 use super::trace;
-use super::transport::NextAction;
+use super::transport::{Cadence, NextAction};
 use crate::commands::cache::raster::Form;
 
 use super::panels::Panels;
@@ -81,6 +81,7 @@ pub(super) struct Picture {
     pub timing: Option<PictureTime>,
     job: Job,
     draw_ms: f64,
+    prepare_ms: f64,
     gpu_ms: f64,
     marker: Option<Marker>,
     showing: bool,
@@ -106,6 +107,7 @@ enum Message {
 struct Request {
     job: Job,
     cancel: Option<Arc<AtomicBool>>,
+    ahead: Option<Arc<AtomicBool>>,
     mark: Option<Arc<str>>,
 }
 
@@ -266,9 +268,23 @@ impl Worker {
                     {
                         return Ok(());
                     }
-                    while let Ok(Request { job, cancel, mark }) = requests.recv() {
-                        if stopping.load(Ordering::Acquire) || super::play_stop_requested() {
-                            break;
+                    let mut queued = None;
+                    let mut prepared: Option<Result<StartedPicture, Error>> = None;
+                    let mut two_frames = false;
+                    while let Some(Request { job, cancel, ahead, mark }) =
+                        queued.take().or_else(|| requests.recv().ok())
+                    {
+                        let started = prepared.take();
+                        if started.is_none() {
+                            if stopping.load(Ordering::Acquire) || super::play_stop_requested() {
+                                break;
+                            }
+                            if ahead.as_ref().is_some_and(|stop| stop.load(Ordering::Acquire)) {
+                                if send.send(Message::Done(Err(stopped()))).is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
                         }
                         let marker = mark.and_then(|name| locate_marker(film, job, name));
                         let result = if let Some(cancel) = cancel {
@@ -301,6 +317,7 @@ impl Worker {
                                                         ..job
                                                     },
                                                     draw_ms: now.elapsed().as_secs_f64() * 1e3,
+                                                    prepare_ms: 0.0,
                                                     gpu_ms: 0.0,
                                                     marker: marker.clone(),
                                                     showing: false,
@@ -347,7 +364,28 @@ impl Worker {
                                     renderer.set_view(job.view)?;
                                     actual_view = job.view;
                                 }
-                                draw(&mut renderer, job)
+                                if ahead.is_some() != two_frames {
+                                    two_frames = ahead.is_some();
+                                    renderer.set_live_frame_limit(if two_frames { 2 } else { 1 });
+                                }
+                                if !two_frames {
+                                    return draw(&mut renderer, job);
+                                }
+                                let frame = started.unwrap_or_else(|| prepare(&mut renderer, job))?;
+                                if !stopping.load(Ordering::Acquire)
+                                    && !super::play_stop_requested()
+                                    && let Ok(next) = requests.try_recv()
+                                {
+                                    if next.ahead.as_ref().is_some_and(|stop| !stop.load(Ordering::Acquire))
+                                        && next.cancel.is_none()
+                                        && !next.job.moving
+                                        && next.job.view == actual_view
+                                    {
+                                        prepared = Some(prepare(&mut renderer, next.job));
+                                    }
+                                    queued = Some(next);
+                                }
+                                finish_prepared(&mut renderer, job, frame)
                             })()
                         };
                         let result = result.map(|mut picture| {
@@ -357,6 +395,12 @@ impl Worker {
                         if send.send(Message::Done(result)).is_err() {
                             break;
                         }
+                    }
+                    // An already submitted frame is drained even when the window closes.
+                    if let Some(Ok(frame)) = prepared
+                        && let Some(request) = queued
+                    {
+                        let _ = finish_prepared(&mut renderer, request.job, frame);
                     }
                     if let Ok(mut kept) = cache.lock() {
                         renderer.recycle(&gpu, &mut kept);
@@ -436,19 +480,40 @@ fn locate_marker(film: Film, job: Job, name: Arc<str>) -> Option<Marker> {
     })
 }
 
-fn draw(renderer: &mut Renderer, job: Job) -> Result<Picture, Error> {
-    let now = Instant::now();
+struct StartedPicture {
+    started: rendom_render::Started,
+    began: Instant,
+    prepare_ms: f64,
+}
+
+fn prepare(renderer: &mut Renderer, job: Job) -> Result<StartedPicture, Error> {
+    let began = Instant::now();
+    trace::event("prepare", format_args!("frame={}", job.frame));
     let started = if let Some(camera) = job.camera {
         renderer.remember(0);
         rendom_scene::with_view_camera(camera, || renderer.start(job.frame))
     } else {
         renderer.start(job.frame)
     }?;
-    let submitted = Instant::now();
-    let picture = finish(renderer, started, job, now)?;
+    Ok(StartedPicture { started, began, prepare_ms: trace::millis(began.elapsed()) })
+}
+
+fn finish_prepared(
+    renderer: &mut Renderer,
+    job: Job,
+    prepared: StartedPicture,
+) -> Result<Picture, Error> {
+    let finishing = Instant::now();
+    let mut picture = finish(renderer, prepared.started, job, prepared.began)?;
+    picture.prepare_ms = prepared.prepare_ms;
     trace::event("draw", format_args!("frame={} start_ms={:.3} finish_ms={:.3} gpu_ms={:.3}",
-        job.frame, trace::millis(submitted - now), trace::millis(submitted.elapsed()), picture.gpu_ms));
+        job.frame, prepared.prepare_ms, trace::millis(finishing.elapsed()), picture.gpu_ms));
     Ok(picture)
+}
+
+fn draw(renderer: &mut Renderer, job: Job) -> Result<Picture, Error> {
+    let prepared = prepare(renderer, job)?;
+    finish_prepared(renderer, job, prepared)
 }
 
 fn finish(
@@ -458,11 +523,19 @@ fn finish(
     now: Instant,
 ) -> Result<Picture, Error> {
     let (image, report) = renderer.finish_gpu_image(started)?;
+    trace::event(
+        "graph",
+        format_args!(
+            "frame={} wall_ms={:.3} span_ms={:.3} submissions={} stops={}",
+            job.frame, report.wall_ms, report.span_ms, report.submissions, report.stops,
+        ),
+    );
     Ok(Picture {
                                                     timing: None,
         image,
         job,
         draw_ms: now.elapsed().as_secs_f64() * 1e3,
+        prepare_ms: 0.0,
         gpu_ms: report.gpu_ms,
         marker: None,
         showing: false,
@@ -483,6 +556,7 @@ struct Pending {
     cancel: Option<Arc<AtomicBool>>,
     scheduled: Option<(u64, Instant)>,
     timing: Option<PictureTime>,
+    ahead: Option<Arc<AtomicBool>>,
     late_until: Option<Instant>,
     delay: Duration,
     job: Job,
@@ -494,6 +568,13 @@ struct Pending {
 }
 
 impl Pending {
+    fn cancel(&mut self) {
+        self.cancelled = true;
+        if let Some(stop) = &self.ahead {
+            stop.store(true, Ordering::Release);
+        }
+    }
+
     fn ready(&mut self, now: Instant) -> bool {
         if self.result.is_none() {
             return false;
@@ -515,6 +596,7 @@ impl Pending {
 
 impl Drop for Pending {
     fn drop(&mut self) {
+        self.cancel();
         if let Some(cancel) = &self.cancel {
             cancel.store(true, Ordering::Release);
         }
@@ -533,6 +615,7 @@ struct Stats {
     age_violations: u64,
     rejected: u64,
     draw_ahead_ms: f64,
+    cadence: Cadence,
     max_loop_stall_ms: f64,
     recent_stalls: std::collections::VecDeque<(Instant, f64)>,
     first_frame_ms: f64,
@@ -545,8 +628,12 @@ impl Stats {
         Duration::from_secs_f64(self.draw_ahead_ms.clamp(8.0, 150.0) / 1000.0)
     }
 
-    fn observe_draw(&mut self, picture: &Picture) {
-        let measure = picture.draw_ms + self.present_ms / self.presented.max(1) as f64;
+    fn observe_draw(&mut self, picture: &Picture, fps: f64, speed: f64) {
+        let work_ms = picture.prepare_ms.max(picture.gpu_ms);
+        if work_ms > 0.0 {
+            self.cadence.observe(work_ms, 1000.0 / (fps * speed));
+        }
+        let measure = picture.prepare_ms + picture.gpu_ms + self.present_ms / self.presented.max(1) as f64;
         self.draw_ahead_ms = 0.85 * self.draw_ahead_ms.max(8.0) + 0.15 * measure;
     }
 
@@ -572,11 +659,16 @@ impl Stats {
             .filter(|_| !clock.is_paused())
             .map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f64() * 1000.0);
         let heard = sound.reading().map(|reading| reading.heard);
+        let (volume, muted) = clock.monitor.unwrap_or((sound.volume, false));
         json!({
             "age_ms": self.sound_age_ms,
             "age_violations": self.age_violations,
             "freeze_ms": self.max_present_gap_ms.max(current_freeze),
             "drops": clock.dropped(),
+            "film_slots_per_picture": self.cadence.stride(),
+            "volume": volume,
+            "muted": muted,
+            "speed": clock.speed,
             "refused_presentations": self.rejected,
             "gaps": heard.map_or(0, |heard| heard.gaps),
             "longest_device_turn_ms": heard.map_or(0.0, |heard| heard.longest_turn.as_secs_f64() * 1000.0),
@@ -1507,6 +1599,7 @@ fn from_kept(image: Image, job: Job, form: Form) -> Picture {
         timing: None,
         job,
         draw_ms: 0.0,
+        prepare_ms: 0.0,
         gpu_ms: 0.0,
         marker: None,
         showing: form == Form::Showing,
@@ -1713,6 +1806,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let mut status = None;
     let mut save_failed: Option<String> = None;
     let mut pending: Option<Pending> = None;
+    let mut following: Option<Pending> = None;
     let mut draining = Vec::<std::thread::JoinHandle<()>>::new();
     let mut seek = false;
     let mut clean = false;
@@ -1769,7 +1863,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     stats.first_frame_ms = displayed.picture.draw_ms;
     stats.draw_ms = displayed.picture.draw_ms;
     stats.gpu_ms = displayed.picture.gpu_ms;
-    loop {
+    'playback: loop {
         draining.retain(|thread| !thread.is_finished());
         let loop_began = Instant::now();
         if stats.presented != 0
@@ -1834,7 +1928,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     if !past.cancelled {
                         if let Ok(mut picture) = result {
                             picture.timing = past.timing;
-                            if picture.timing.is_some() { stats.observe_draw(&picture); }
+                            if picture.timing.is_some() { stats.observe_draw(&picture, clock.fps, clock.speed); }
                             stats.draw_ms += picture.draw_ms;
                             stats.gpu_ms += picture.gpu_ms;
                             if let Some((slot, _)) = past.scheduled
@@ -1855,6 +1949,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         }
                     }
                 }
+            }
+            if pending.is_none() {
+                pending = following.take();
             }
             if pending.is_none() && stats.presented != 0 && !clock.is_paused() && status.is_none() {
                 if let NextAction::Draw {
@@ -1881,6 +1978,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         .send(Request {
                             job,
                             cancel: None,
+                            ahead: None,
                             mark: mark.clone(),
                         })
                         .is_ok()
@@ -1892,6 +1990,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             cancel: None,
                             scheduled: Some((slot, present_at)),
                             timing: sound.as_ref().map(|sound| sound.picture_time(&clock, Some(slot), job.frame)),
+                            ahead: None,
                             late_until: None,
                             delay: delay(Some(slot)),
                             job,
@@ -2126,6 +2225,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 worker.work.send(Request {
                     job: wait.job,
                     cancel: wait.cancel.clone(),
+                    ahead: wait.ahead.clone(),
                     mark: mark.clone(),
                 }).map_err(|_| stopped())?;
             } else {
@@ -3686,6 +3786,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             {
                                 stop.store(true, Ordering::Release);
                             }
+                            following = None;
                             let old_worker = std::mem::replace(&mut worker, opening.worker);
                             old_worker.request_stop();
                             let gpu_collect = gpu.clone();
@@ -3825,6 +3926,13 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             wait.result = Some(Err(stopped()));
             seek |= clock.is_paused();
         }
+        for wait in [&mut pending, &mut following].into_iter().flatten() {
+            if wait.timing.is_some_and(|timing| timing.epoch != clock.transport_epoch)
+                || (seek && wait.ahead.is_some())
+            {
+                wait.cancel();
+            }
+        }
         if let Some(wait) = &mut pending {
             // Keep at most the current drag target and one already running render.
             let seek_invalidates = seek
@@ -3859,7 +3967,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     match result {
                         Ok(mut picture) => {
                             picture.timing = past.timing;
-                            if picture.timing.is_some() { stats.observe_draw(&picture); }
+                            if picture.timing.is_some() { stats.observe_draw(&picture, clock.fps, clock.speed); }
                             stats.draw_ms += picture.draw_ms;
                             stats.gpu_ms += picture.gpu_ms;
                             if let Some((slot, _)) = past.scheduled
@@ -3895,7 +4003,16 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                 && prefetch.store.enabled
                                 && picture.draw_ms > 0.0
                             {
-                                prefetch.capture(picture.job.frame, picture.image.clone());
+                                if past.ahead.is_some() {
+                                    prefetch.keep_live_card(
+                                        picture.job.frame,
+                                        picture.image.clone(),
+                                        displayed.latest_quality.clone(),
+                                        clock.current_frame(),
+                                    );
+                                } else {
+                                    prefetch.capture(picture.job.frame, picture.image.clone());
+                                }
                             }
                             displayed.latest = picture;
                             repaint = true;
@@ -4077,7 +4194,19 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         } else {
             native.show(hwnd, &displayed.layers)?;
         }
-        if pending.is_none() && stats.presented != 0 {
+        if pending.is_none() {
+            pending = following.take();
+        }
+        for _ in 0..2 {
+            let pipeline = sound.is_some() && !clock.is_paused() && !seek && candidate.is_none()
+                && status.is_none() && free.is_none() && mark.is_none() && !input.pixels();
+            let can_follow = pipeline && following.is_none() && !presenter.busy()
+                && pending.as_ref().is_some_and(|request| {
+                    request.ahead.is_some() && !request.cancelled && !request.uploading
+                });
+            if (pending.is_some() && !can_follow) || stats.presented == 0 {
+                break;
+            }
             let picture_job = |frame, samples| Job {
                 frame,
                 samples,
@@ -4111,12 +4240,12 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 let action = if asked.uncapped && sound.is_none() {
                     clock.next_uncapped(now, asked.seconds, asked.once)
                 } else if sound.is_some() {
-                    clock.next_action_at(now, now + stats.draw_ahead())
+                    clock.next_action_stride(now, now + stats.draw_ahead(), stats.cadence.stride())
                 } else {
                     clock.next_action(now)
                 };
                 match action {
-                    NextAction::Done => break,
+                    NextAction::Done => break 'playback,
                     NextAction::FinishAt(_) => None,
                     NextAction::Draw {
                         slot,
@@ -4157,30 +4286,35 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 } else {
                     None
                 };
-                let uploading =
-                    cached.is_none() && eligible && prefetch.upload_form(job.frame, need_full);
+                let uploading = !can_follow && cached.is_none() && eligible
+                    && prefetch.upload_form(job.frame, need_full);
                 if waiting_for_preview && cached.is_none() && !uploading {
                     seek |= scheduled.is_none();
                 } else {
-                    if sound.is_some() && let Some((slot, _)) = scheduled {
-                        clock.requested(slot);
-                    }
+                    let ahead = (pipeline && scheduled.is_some() && !uploading)
+                        .then(|| Arc::new(AtomicBool::new(false)));
                     if cached.is_some() || uploading {
                         cache_hits += 1;
                     } else {
-                        worker
-                            .work
-                            .send(Request {
-                                job,
-                                cancel: cancel.clone(),
-                                mark: mark.clone(),
-                            })
-                            .map_err(|_| stopped())?;
+                        let request = Request { job, cancel: cancel.clone(), ahead: ahead.clone(), mark: mark.clone() };
+                        if can_follow {
+                            match worker.work.try_send(request) {
+                                Ok(()) => (),
+                                Err(mpsc::TrySendError::Full(_)) => break,
+                                Err(mpsc::TrySendError::Disconnected(_)) => return Err(stopped()),
+                            }
+                        } else {
+                            worker.work.send(request).map_err(|_| stopped())?;
+                        }
                     }
-                    pending = Some(Pending {
+                    if sound.is_some() && let Some((slot, _)) = scheduled {
+                        clock.requested(slot);
+                    }
+                    let request = Pending {
                         cancel,
                         scheduled,
                         timing: sound.as_ref().map(|sound| sound.picture_time(&clock, scheduled.map(|(slot, _)| slot), job.frame)),
+                        ahead,
                         late_until: None,
                         delay: delay(scheduled.map(|(slot, _)| slot)),
                         job,
@@ -4189,7 +4323,12 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         uploading,
                         result: cached,
                         began: now,
-                    });
+                    };
+                    if can_follow {
+                        following = Some(request);
+                    } else {
+                        pending = Some(request);
+                    }
                 }
             }
         }
@@ -4299,6 +4438,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     presenter.request_stop();
     jobs_feed.request_stop();
     drop(pending);
+    drop(following);
     for reply in replies.into_iter().chain(pending_control.into_values()) {
         control::reply(reply.socket, Err(stopped()));
     }

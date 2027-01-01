@@ -177,6 +177,15 @@ impl<'a> Renderer<'a> {
         runner.set_pace(rendom_graph::Pace { target_ms: 4.0, depth: 1, share: 1.0, frames: 1 });
     }
 
+    /// Allow a foreground player to prepare one additional picture while the card works.
+    pub fn set_live_frame_limit(&mut self, frames: usize) {
+        let runner = self.learned().0;
+        let mut pace = runner.pace();
+        pace.frames = frames.clamp(1, 2);
+        pace.depth = pace.frames;
+        runner.set_pace(pace);
+    }
+
     /// Takes over what the renderer before this one has learned. No picture changes by it, only the time. Whoever holds the
     /// experience until then spares the new renderer the making of all shaders that have stayed the same.
     pub fn know(&mut self, experience: Experience) {

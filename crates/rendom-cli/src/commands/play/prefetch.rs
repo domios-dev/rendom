@@ -620,6 +620,23 @@ impl Prefetch {
         self.pending_captures.push_back((frame, image));
     }
 
+    /// Keep a live picture on the card without starting a competing readback.
+    pub fn keep_live_card(&mut self, frame: u32, image: Image, quality: String, centre: u32) {
+        if self.store.enabled && self.store.key(frame).is_some() {
+            self.store.insert_picture(
+                self.store.revision,
+                frame,
+                Picture {
+                    image: Location::Card(image),
+                    final_ready: quality == rendom_render::Quality::FILM,
+                    quality,
+                    form: Form::Full,
+                },
+                centre,
+            );
+        }
+    }
+
     pub fn uploading(&self, frame: u32) -> bool {
         self.worker
             .as_ref()
