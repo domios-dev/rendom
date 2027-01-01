@@ -56,7 +56,7 @@ impl Triangles {
             .iter()
             .map(|triangle| {
                 let [a, b, c] = triangle.map(|index| corners[index as usize]);
-                Aabb::new(a.min(b).min(c), a.max(b).max(c))
+                loosened(Aabb::new(a.min(b).min(c), a.max(b).max(c)))
             })
             .collect();
         let names = mesh.parts.iter().map(|part| mesh.names(part)).collect();
@@ -124,9 +124,10 @@ impl Triangles {
         }
         let direction = self.enclosure().outward()?;
         let projected = ProjectedRay::new(ray);
+        let long = lengthened(ray);
         let mut crossings: Vec<_> = self
             .tree
-            .leaves(|node| node.cast_ray(ray, f32::MAX) < f32::MAX)
+            .leaves(|node| node.cast_ray(&long, f32::MAX) < f32::MAX)
             .filter_map(|leaf| {
                 let [a, b, c] = self.triangle(leaf as usize);
                 let (share, _) = projected.hit([a, b, c])?;
@@ -209,7 +210,7 @@ impl Triangles {
     pub fn ray(&self, ray: &Ray, most: f32, space: WorldBox, what: What<'_>) -> Option<Surface> {
         let best = Cell::new(None);
         let projected = ProjectedRay::new(ray);
-        self.tree.cast_ray(ray, most.next_up(), |leaf, limit| {
+        cast_tree(&self.tree, ray, most.next_up(), |leaf, limit| {
             let index = leaf as usize;
             let [a, b, c] = self.triangle(index);
             let (share, weights) = projected.hit([a, b, c])?;
@@ -260,6 +261,28 @@ impl Mask {
         let bottom = sample(x, y + 1) * (1.0 - u) + sample(x + 1, y + 1) * u;
         top * (1.0 - v) + bottom * v >= 127.5
     }
+}
+
+/// Makes room for the rounding of a slab test, so that a ray along the border of two boxes meets one of them.
+pub fn loosened(bounds: Aabb) -> Aabb {
+    let far = bounds.mins.abs().max(bounds.maxs.abs());
+    let room = Vector::splat(far.max_element() * 1e-6);
+    Aabb::new(bounds.mins - room, bounds.maxs + room)
+}
+
+const LONG: f32 = (1 << 20) as f32;
+
+/// The tree reads a direction of zero as one over epsilon: a ray straight down, a little inside the border of a box, then
+/// counts as beside it, the further away it starts the more. A longer direction moves that error below one rounding step.
+fn lengthened(ray: &Ray) -> Ray {
+    Ray::new(ray.origin, ray.dir * LONG)
+}
+
+/// Asks a tree along a ray, in shares of `ray.dir`.
+pub fn cast_tree(tree: &Bvh, ray: &Ray, most: f32, leaf: impl Fn(u32, f32) -> Option<f32>) {
+    tree.cast_ray(&lengthened(ray), most / LONG, |index, limit| {
+        leaf(index, limit * LONG).map(|share| share / LONG)
+    });
 }
 
 /// Shear onto the plane perpendicular to the ray's dominant axis. Shared edge
