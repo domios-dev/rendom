@@ -2,7 +2,7 @@
 
 use crate::{Scene, TableFile};
 use rendom_core::math::{Turn, Vec3};
-use rendom_core::{Digest, FilmTime, Name, Table, Tick, When};
+use rendom_core::{Digest, Error, Failure, FilmTime, Name, Strikes, Table, Tick, When};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -230,8 +230,256 @@ pub struct Draft {
 }
 
 impl Draft {
+    /// Checks the authored scene and the times that depend only on the clock.
+    pub fn new(id: SceneId, scene: Scene, time: FilmTime, folder: &Path) -> Result<Self, Error> {
+        if let Some(error) = Error::all(scene.check()) {
+            return Err(error);
+        }
+        let waiting = scene.acts.iter().flat_map(|act| act_strikes(&act.name));
+        let waiting: Vec<_> = waiting
+            .filter_map(|name| time.strikes.get(&name).err())
+            .collect();
+        let faults: Vec<_> = scene
+            .check_time(&time)
+            .into_iter()
+            .filter(|error| !waiting.contains(error))
+            .collect();
+        if let Some(error) = Error::all(faults) {
+            return Err(error);
+        }
+        for act in &scene.acts {
+            if let Err(error) = act.from.resolve(&time.strikes)
+                && !waiting.contains(&error)
+            {
+                return Err(error);
+            }
+        }
+        Ok(Self {
+            id,
+            scene,
+            time,
+            folder: folder.to_owned(),
+        })
+    }
+
+    pub fn id(&self) -> SceneId {
+        self.id
+    }
+
     pub fn scene(&self) -> &Scene {
         &self.scene
+    }
+
+    /// The clock before the acts add strikes.
+    pub fn time(&self) -> &FilmTime {
+        &self.time
+    }
+
+    /// The scene's input folder.
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    /// An act may depend on another act whose strike the performer has yet to supply.
+    pub fn resolve(&self, when: &When) -> Result<Tick, Error> {
+        when.resolve(&self.time.strikes).map_err(|error| {
+            if error.code == "clock.unknown_strike"
+                && when.strike.as_ref().is_some_and(|name| {
+                    self.scene
+                        .acts
+                        .iter()
+                        .any(|act| act_strikes(&act.name).contains(name))
+                })
+            {
+                perform_error(
+                    "perform.pending",
+                    format!("{when} waits for an act to finish"),
+                    "supply the act's strikes before resolving the time",
+                )
+            } else {
+                error
+            }
+        })
+    }
+
+    /// Combines the two strike sources and checks all dependent times against the resulting clock.
+    pub fn finish(mut self, rows: Performance, made: Strikes) -> Result<Snapshot, Error> {
+        check_scene_id(self.id, rows.of)?;
+        for (name, tick) in &made.0 {
+            if self.time.strikes.0.insert(name.clone(), *tick).is_some() {
+                return Err(perform_error(
+                    "perform.two_writers",
+                    format!("the clock and performance both set strike {name}"),
+                    "give the clock and the performance distinct strike names",
+                ));
+            }
+        }
+        let mut spans = if self.scene.acts.is_empty() {
+            Vec::new()
+        } else {
+            crate::writers::existing_writers(&self.scene, Some(&self.time.strikes))?
+        };
+        let needs_rows = !self.scene.acts.is_empty() || !self.scene.scripts.is_empty();
+        for act in &self.scene.acts {
+            let [starts, ends] = act_strikes(&act.name);
+            let require = |name| {
+                made.get(name)
+                    .map_err(|_| missing(format!("no performed strike {name}")))
+            };
+            let (start, end) = (require(&starts)?, require(&ends)?);
+            if start != act.from.resolve(&self.time.strikes)? || end < start {
+                return Err(perform_error(
+                    "perform.bad_span",
+                    format!("act {} has invalid strikes", act.name),
+                    "give the act its resolved start and an end at or after the start",
+                ));
+            }
+            let object = self
+                .scene
+                .object(act.who.as_str())
+                .expect("subject checked by Draft::new");
+            spans.extend(
+                act.deed
+                    .layers(object)
+                    .into_iter()
+                    .map(|layer| crate::WriterSpan {
+                        who: act.who.clone(),
+                        layer,
+                        ticks: start..end,
+                        writer: act.name.clone(),
+                        place: None,
+                    }),
+            );
+        }
+        if !self.scene.acts.is_empty() {
+            crate::check_writers(&spans)?;
+        }
+        if let Some(error) = Error::all(self.scene.check_time(&self.time)) {
+            return Err(error);
+        }
+        for shot in &self.scene.shots {
+            let (first, end) = (
+                shot.from.resolve(&self.time.strikes)?,
+                shot.to.resolve(&self.time.strikes)?,
+            );
+            match rows.shots.get(&shot.name) {
+                None if needs_rows => {
+                    return Err(missing(format!("no rows for shot {}", shot.name)));
+                }
+                Some(shot_rows)
+                    if shot_rows.first != first
+                        || (shot_rows.end.is_some()
+                            && (shot_rows.end != Some(end)
+                                || shot_rows.known != end - Tick(1))) =>
+                {
+                    return Err(missing(format!(
+                        "rows for {} do not cover the whole shot",
+                        shot.name
+                    )));
+                }
+                _ => {}
+            }
+            if let Some(shot_rows) = rows.shots.get(&shot.name) {
+                for act in &self.scene.acts {
+                    let [starts, ends] = act_strikes(&act.name);
+                    let (start, stop) = (made.get(&starts)?, made.get(&ends)?);
+                    if start < end && stop >= first && !shot_rows.bodies.contains_key(&act.who) {
+                        return Err(missing(format!(
+                            "shot {} has no rows for {} ({})",
+                            shot.name, act.who, act.name
+                        )));
+                    }
+                }
+            }
+        }
+        for (name, shot) in &rows.shots {
+            if !self.scene.shots.iter().any(|s| s.name == *name) {
+                return Err(perform_error(
+                    "perform.outside",
+                    format!("no shot named {name}"),
+                    "supply rows for a shot in the scene",
+                ));
+            }
+            shot.check_shape()?;
+        }
+        let rows = (!rows.shots.is_empty()).then(|| Arc::new(rows));
+        Ok(Snapshot {
+            id: self.id,
+            scene: Arc::new(self.scene),
+            time: Arc::new(self.time),
+            folder: self.folder.into(),
+            rows,
+        })
+    }
+}
+
+fn act_strikes(name: &Name) -> [Name; 2] {
+    ["starts", "ends"].map(|edge| Name::new(&format!("{name}.{edge}")).expect("checked act name"))
+}
+
+pub(crate) fn missing(message: impl Into<String>) -> Error {
+    perform_error(
+        "perform.missing",
+        message,
+        "finish the film's performance before drawing or asking",
+    )
+}
+
+pub(crate) fn perform_error(code: &str, message: impl Into<String>, next: &str) -> Error {
+    Error::new(Failure::Refused, code, message, next)
+}
+
+fn check_scene_id(id: SceneId, of: SceneId) -> Result<(), Error> {
+    if id != of {
+        return Err(perform_error(
+            "perform.other_scene",
+            format!(
+                "rows of revision {} ({}) do not belong to revision {} ({})",
+                of.rev, of.digest, id.rev, id.digest
+            ),
+            "use rows from this scene revision",
+        ));
+    }
+    Ok(())
+}
+
+/// Performance and cloth both sample at 120 Hz.
+pub const ROW_STEP: Tick = Tick(400);
+
+impl Performed {
+    fn check_shape(&self) -> Result<(), Error> {
+        let invalid = |message| {
+            perform_error(
+                "perform.bad_rows",
+                message,
+                "write one value per performance row",
+            )
+        };
+        let Some(span) = self.known.0.checked_sub(self.first.0) else {
+            return Err(invalid("row time overflows"));
+        };
+        if span < 0
+            || self.end.is_some_and(|end| end <= self.known)
+            || (span % ROW_STEP.0 != 0 && self.end != self.known.0.checked_add(1).map(Tick))
+        {
+            return Err(invalid("invalid first, known or end tick"));
+        }
+        let count =
+            usize::try_from(span.div_euclid(ROW_STEP.0) + 1 + i64::from(span % ROW_STEP.0 != 0))
+                .map_err(|_| invalid("too many rows"))?;
+        if self
+            .bodies
+            .values()
+            .any(|table| table.columns.values().any(|column| column.rows() != count))
+            || self.channels.values().any(|channel| {
+                channel.values.len() != count || channel.values.iter().any(|v| !v.is_finite())
+            })
+        {
+            return Err(invalid(
+                "body or channel length differs from the row grid, or a channel is not finite",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -301,5 +549,78 @@ mod tests {
         scene["acts"] = serde_json::json!([{"name":who,"who":who,"from":0,"do":"stand"}]);
         let error = Scene::read("scene.json", &scene.to_string()).unwrap_err();
         assert_eq!(error.code, "scene.duplicate_name");
+    }
+
+    #[test]
+    fn finish_resolves_camera_against_made_strikes() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/first/scene.json")).unwrap();
+        let who = serde_json::json!("still_box");
+        value["acts"] = serde_json::json!([{"name":"wait","who":who,"from":0,"do":"stand"}]);
+        let last = value["shots"][0]["camera"].as_array().unwrap().len() - 1;
+        value["shots"][0]["camera"][last]["at"] = serde_json::json!("wait.ends");
+        let scene = Scene::read("scene.json", &value.to_string()).unwrap();
+        let time: FilmTime =
+            serde_json::from_str(include_str!("../../../tests/fixtures/first/time.json")).unwrap();
+        let id = SceneId {
+            rev: 42,
+            digest: Digest::of(b"scene"),
+        };
+        let draft = || Draft::new(id, scene.clone(), time.clone(), Path::new(".")).unwrap();
+        assert_eq!(
+            draft()
+                .resolve(&When::parse("wait.ends").unwrap())
+                .unwrap_err()
+                .code,
+            "perform.pending"
+        );
+        let name = |word| Name::new(word).unwrap();
+        let made = || {
+            Strikes(BTreeMap::from([
+                (name("wait.starts"), Tick(0)),
+                (name("wait.ends"), Tick(400)),
+            ]))
+        };
+        let empty = || Performance {
+            of: id,
+            shots: BTreeMap::new(),
+        };
+        assert_eq!(
+            draft().finish(empty(), made()).unwrap_err().code,
+            "perform.missing"
+        );
+        let mut rows = empty();
+        for shot in &scene.shots {
+            let end = shot.to.resolve(&time.strikes).unwrap();
+            let first = shot.from.resolve(&time.strikes).unwrap();
+            let bodies = if first == Tick(0) {
+                BTreeMap::from([(name("still_box"), Table::default())])
+            } else {
+                BTreeMap::new()
+            };
+            rows.shots.insert(
+                shot.name.clone(),
+                Arc::new(Performed {
+                    first,
+                    known: end - Tick(1),
+                    end: Some(end),
+                    bodies,
+                    channels: BTreeMap::new(),
+                    events: Table::default(),
+                    events_since: Tick(0),
+                }),
+            );
+        }
+        let film = draft().finish(rows, made()).unwrap();
+        assert_eq!(
+            film.film().time.strikes.get(&name("wait.ends")).unwrap(),
+            Tick(400)
+        );
+        let mut duplicate = draft();
+        duplicate.time.strikes.0.insert(name("wait.ends"), Tick(10));
+        assert_eq!(
+            duplicate.finish(empty(), made()).unwrap_err().code,
+            "perform.two_writers"
+        );
     }
 }

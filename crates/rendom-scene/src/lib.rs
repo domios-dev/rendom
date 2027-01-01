@@ -19,7 +19,7 @@ mod writers;
 
 pub use check::{other_spelling, path_fault};
 pub use read::{OBJECT_RELATION_KEYS, keep_tables, read_table_ref, shapes_twice};
-pub use performance::{Act, Base, Channel, ClipShare, Deed, Draft, Film, Goal, LimbGoal, Performance, Performed, Pose, SceneId, Snapshot};
+pub use performance::{Act, Base, Channel, ClipShare, Deed, Draft, Film, Goal, LimbGoal, Performance, Performed, Pose, ROW_STEP, SceneId, Snapshot};
 pub use sound::{Bus, Room, Sound, SoundStart, Under};
 pub use writers::{Layer, WriterSpan, check_writers, is_foot};
 pub use scene::{
