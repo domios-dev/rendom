@@ -15,11 +15,13 @@ mod sound;
 pub mod state;
 pub mod table_bin;
 mod transform;
+mod writers;
 
 pub use check::{other_spelling, path_fault};
 pub use read::{OBJECT_RELATION_KEYS, keep_tables, read_table_ref, shapes_twice};
 pub use performance::{Act, Base, Channel, ClipShare, Deed, Draft, Film, Goal, LimbGoal, Performance, Performed, Pose, SceneId, Snapshot};
 pub use sound::{Bus, Room, Sound, SoundStart, Under};
+pub use writers::{Layer, WriterSpan, check_writers, is_foot};
 pub use scene::{
     Build, CameraKey, Ease, BANDS, End, FLAT, Film as FilmHooks, Fit, Forest, Group, IkKind, IkSpace, IkTarget, LayerFile, LightMode, LightZone, Look, MOST_BANDS, Object, ObjectKey, Picture, RetargetSpec, RigLink, SCHEMA, Scene, Seen, Shot, ShotPath,
     Speed, TABLE_SCHEMA, TableFile, TableMaker, Track, TrackKey, OWN_COLOURS, own_colours, turn_from_angles,

@@ -880,7 +880,7 @@ pub(crate) fn living_references(scene: &Value, name: &str) -> Vec<(String, Strin
                 }
             }
             if coll == "sounds" {
-                add(format!("/sounds/{index}/starts/on"), format!("{who} (on)"), ".");
+                add(format!("/sounds/{index}/on"), format!("{who} (on)"), ".");
             }
         }
     }

@@ -490,6 +490,57 @@ pub(crate) fn check_located(
         }
     }
 
+    names.extend(scene.shots.iter().map(|shot| &shot.name));
+    for (collection, members) in [
+        ("acts", scene.acts.iter().map(|x| &x.name).collect::<Vec<_>>()),
+        ("sounds", scene.sounds.iter().map(|x| &x.name).collect()),
+        ("buses", scene.buses.iter().map(|x| &x.name).collect()),
+        ("rooms", scene.rooms.iter().map(|x| &x.name).collect()),
+    ] {
+        for (index, name) in members.into_iter().enumerate() {
+            let path = format!("/{collection}/{index}");
+            if name.as_str().contains('.') || name.is_member() {
+                errors.push(locate(refused(
+                    "scene.invalid_name", format!("{collection} name {name:?} contains a dot or slash"),
+                    "use a name without dots or slashes",
+                ), &format!("{path}/name"), &path));
+            } else if !names.insert(name) {
+                errors.push(locate(refused(
+                    "scene.duplicate_name", format!("{name:?} is already used by another named scene entry"),
+                    "give the entry a unique name",
+                ), &format!("{path}/name"), &path));
+            }
+        }
+    }
+    let static_writers = (!scene.acts.is_empty()).then(|| {
+        crate::writers::existing_writers(scene, None).expect("no timed writers asked")
+    });
+    for (index, act) in scene.acts.iter().enumerate() {
+        let path = format!("/acts/{index}");
+        let problem = match scene.object(act.who.as_str()) {
+            None => Some(unknown("act subject", &act.who, scene.objects.iter().map(|object| &object.name))),
+            Some(object) if !crate::writers::admits_rows(object) => Some(refused(
+                "perform.two_writers",
+                format!("{} cannot lead {} while its build or operator graph supplies its pose", act.name, act.who),
+                "use an object whose pose can be led by an act",
+            )),
+            Some(object) => {
+                let mut possible: Vec<_> = static_writers.iter().flatten()
+                    .filter(|writer| writer.who == act.who).cloned().collect();
+                possible.extend(act.deed.layers(object).into_iter().map(|layer| {
+                    crate::WriterSpan {
+                        who: act.who.clone(), layer, ticks: Tick(0)..Tick(1),
+                        writer: act.name.clone(), place: None,
+                    }
+                }));
+                crate::check_writers(&possible).err()
+            }
+        };
+        if let Some(error) = problem {
+            errors.push(locate(error, &format!("{path}/who"), &path));
+        }
+    }
+
     let mut operators = engine_operators();
     operators.extend(scene.film.operators.iter().cloned());
 
