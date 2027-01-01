@@ -49,9 +49,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 struct SceneInfo {
-    source: Arc<rendom_scene::Scene>,
+    snapshot: rendom_scene::Snapshot,
     span: ShotSpan,
-    time: FilmTime,
     time_path: PathBuf,
     quality: Quality,
     quality_name: String,
@@ -64,6 +63,16 @@ struct SceneInfo {
     missing_edits: Option<String>,
     legacy_edits_note: Option<String>,
     camera_slots: ShotCameraSlots,
+}
+
+impl SceneInfo {
+    fn source(&self) -> &rendom_scene::Scene {
+        self.snapshot.film().scene
+    }
+
+    fn time(&self) -> &FilmTime {
+        self.snapshot.film().time
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -151,18 +160,8 @@ impl Worker {
                     if stopping.load(Ordering::Acquire) || super::play_stop_requested() {
                         return Ok(());
                     }
-                    let folder = asked
-                        .scene
-                        .parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .unwrap_or(Path::new("."));
-                    let source = Arc::new(live.loaded.scene);
-                    let film = Film {
-                        scene: &source,
-                        time: &live.time.time,
-                        folder,
-                        rows: None,
-                    };
+                    let film = live.snapshot.film();
+                    let folder = film.folder;
                     let quality = &live.quality;
                     let mut final_quality =
                         Quality::named(Quality::FILM)?.for_frame(film.scene.frame);
@@ -231,10 +230,9 @@ impl Worker {
                     if opening
                         .send(Ok(Opened {
                             scene: SceneInfo {
-                                source: source.clone(),
+                                snapshot: live.snapshot.clone(),
                                 span: live.span,
-                                time: live.time.time.clone(),
-                                time_path: live.time.path,
+                                time_path: live.time_path,
                                 quality: quality.clone(),
                                 quality_name: live.quality_name,
                                 has_distance: live.has_distance,
@@ -444,7 +442,7 @@ fn open<'a>(
 }
 
 fn locate_marker(film: Film, job: Job, name: Arc<str>) -> Option<Marker> {
-    let state = camera::frame_state(film.scene, film.time, job.frame).ok()?;
+    let state = camera::frame_state(film, job.frame).ok()?;
     let bounds = camera::named_box(&state, &name).ok()?;
     Some(Marker {
         name,
@@ -455,12 +453,14 @@ fn locate_marker(film: Film, job: Job, name: Arc<str>) -> Option<Marker> {
 
 fn draw(renderer: &mut Renderer, job: Job) -> Result<Picture, Error> {
     let now = Instant::now();
+    let start_trace = trace::start_profile(job.frame);
     let started = if let Some(camera) = job.camera {
         renderer.remember(0);
         rendom_scene::with_view_camera(camera, || renderer.start(job.frame))
     } else {
         renderer.start(job.frame)
     }?;
+    drop(start_trace);
     let submitted = Instant::now();
     let picture = finish(renderer, started, job, now)?;
     trace::event("draw", format_args!("frame={} start_ms={:.3} finish_ms={:.3} gpu_ms={:.3}",
@@ -658,14 +658,14 @@ fn build_key_track_data(
 ) -> Option<KeyTrackData> {
     let fps = scene.span.fps.max(1.0);
     if let Some(name) = chosen
-        && let Some(obj) = scene.source.objects.iter().find(|o| o.name.as_str() == name)
+        && let Some(obj) = scene.source().objects.iter().find(|o| o.name.as_str() == name)
     {
         let keys = obj
             .keys
             .iter()
             .enumerate()
             .map(|(index, k)| {
-                let tick = k.at.resolve(&scene.time.strikes).unwrap_or(rendom_core::Tick(0));
+                let tick = k.at.resolve(&scene.time().strikes).unwrap_or(rendom_core::Tick(0));
                 let frame = tick.0 as f64 * fps / rendom_core::TICKS_PER_SECOND as f64;
                 TrackKey {
                     index,
@@ -683,7 +683,7 @@ fn build_key_track_data(
     }
     if selected_key.is_some()
         && let Some(shot) = scene
-            .source
+            .source()
             .shots
             .iter()
             .find(|s| s.name.as_str() == scene.span.name.as_str())
@@ -693,7 +693,7 @@ fn build_key_track_data(
             .iter()
             .enumerate()
             .map(|(index, k)| {
-                let tick = k.at.resolve(&scene.time.strikes).unwrap_or(rendom_core::Tick(0));
+                let tick = k.at.resolve(&scene.time().strikes).unwrap_or(rendom_core::Tick(0));
                 let frame = tick.0 as f64 * fps / rendom_core::TICKS_PER_SECOND as f64;
                 TrackKey {
                     index,
@@ -717,8 +717,8 @@ fn object_pose_now(
     object: &rendom_scene::Object,
     frame: u32,
 ) -> rendom_scene::ObjectPose {
-    let tick = scene.time.rate.frame_to_tick(i64::from(frame));
-    rendom_scene::authored_key_at(object, &scene.time.strikes, tick)
+    let tick = scene.time().rate.frame_to_tick(i64::from(frame));
+    rendom_scene::authored_key_at(object, &scene.time().strikes, tick)
         .ok()
         .flatten()
         .unwrap_or(rendom_scene::ObjectPose {
@@ -834,12 +834,7 @@ impl Displayed {
             })
             .and_then(|name| {
                 locate_marker(
-                    Film {
-                        scene: &scene.source,
-                        time: &scene.time,
-                        folder: Path::new("."),
-                        rows: None,
-                    },
+                    scene.snapshot.film(),
                     self.picture.job,
                     Arc::from(name),
                 )
@@ -870,14 +865,14 @@ impl Displayed {
             .picture
             .job
             .camera
-            .or_else(|| camera::film_camera(&scene.source, &scene.time, frame).ok());
+            .or_else(|| camera::film_camera(scene.source(), scene.time(), frame).ok());
         self.path = input
             .path_visible()
             .then(|| {
                 viewer_camera.and_then(|viewer| {
                     CameraPath::project(
-                        &scene.source,
-                        &scene.time,
+                        scene.source(),
+                        scene.time(),
                         &scene.span.name,
                         viewer,
                         img_rect,
@@ -903,14 +898,14 @@ impl Displayed {
         };
         self.object_path = chosen
             .and_then(|name| {
-                let obj = scene.source.objects.iter().find(|o| o.name.as_str() == name)?;
+                let obj = scene.source().objects.iter().find(|o| o.name.as_str() == name)?;
                 let viewer = viewer_camera?;
-                ObjectPath::project(obj, &scene.time, viewer, img_rect, aspect, scale)
+                ObjectPath::project(obj, scene.time(), viewer, img_rect, aspect, scale)
             });
         let mut chosen_pose = None;
         if let Some(chosen_name) = chosen {
             let object = scene
-                .source
+                .source()
                 .objects
                 .iter()
                 .find(|object| object.name.as_str() == chosen_name);
@@ -1158,7 +1153,7 @@ impl Displayed {
                             input.track_stretch(),
                             input.track_snap_x(),
                             input.track_pressed(),
-                            &scene.time,
+                            scene.time(),
                         )
                     }),
                 auto_key: input.auto_key(),
@@ -1269,13 +1264,13 @@ fn cache_setup(scene: &SceneInfo, selection: &Selection, asked: &Asked) -> backg
     let (quality, quality_name) = if selection.quality == Quality::FILM {
         let mut quality = Quality::named(Quality::FILM)
             .expect("final cache quality")
-            .for_frame(scene.source.frame);
+            .for_frame(scene.source().frame);
         if asked.samples_explicit {
             quality.samples = asked.samples;
         }
         if let Some(size) = selection
             .size
-            .filter(|&size| same_shape(size, scene.source.frame))
+            .filter(|&size| same_shape(size, scene.source().frame))
         {
             quality.size = size;
         }
@@ -1287,13 +1282,7 @@ fn cache_setup(scene: &SceneInfo, selection: &Selection, asked: &Asked) -> backg
         scene_file: asked.scene.clone(),
         frames: scene.span.start_frame..scene.span.end_frame,
         foreground: (quality == scene.quality).then(|| scene.cache_inputs.clone()),
-        source: scene.source.clone(),
-        time: scene.time.clone(),
-        folder: asked
-            .scene
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf(),
+        snapshot: scene.snapshot.clone(),
         quality,
         quality_name,
         view: selection.view,
@@ -1302,7 +1291,7 @@ fn cache_setup(scene: &SceneInfo, selection: &Selection, asked: &Asked) -> backg
 
 fn selected_name(scene: &SceneInfo, name: &str) -> Result<Arc<str>, Error> {
     scene
-        .source
+        .source()
         .objects
         .iter()
         .any(|object| object.name.as_str() == name)
@@ -1313,39 +1302,35 @@ fn selected_name(scene: &SceneInfo, name: &str) -> Result<Arc<str>, Error> {
 fn pick_on_card(
     gpu: &Device,
     cache: &Mutex<Cache>,
-    scene: &rendom_scene::Scene,
-    time: &FilmTime,
-    path: &Path,
+    film: Film<'_>,
     job: Job,
     point: [f32; 2],
 ) -> Result<Option<Arc<str>>, Error> {
     let quality = Quality {
-        size: crate::commands::probe::size_of(scene.frame),
+        size: crate::commands::probe::size_of(film.scene.frame),
         samples: 1,
         ..Quality::named(Quality::DEFAULT)?
     };
-    let folder = path.parent().unwrap_or(Path::new("."));
     let mut renderer = {
         let mut kept = cache.lock().map_err(|_| stopped())?;
-        Renderer::new_with_cache(
-            gpu,
-            Film {
-                scene,
-                time,
-                folder,
-                rows: None,
-            },
-            &quality,
-            &mut kept,
-        )?
+        if super::play_stop_requested() {
+            return Err(stopped());
+        }
+        Renderer::new_with_cache(gpu, film, &quality, &mut kept)?
     };
+    if super::play_exiting() {
+        super::release_on_exit(renderer);
+        return Err(stopped());
+    }
     let started = if let Some(camera) = job.camera {
         rendom_scene::with_view_camera(camera, || renderer.start(job.frame))
     } else {
         renderer.start(job.frame)
     }?;
     let drawn = renderer.finish(started)?;
-    if let Ok(mut kept) = cache.lock() {
+    if super::play_exiting() {
+        super::release_on_exit(renderer);
+    } else if let Ok(mut kept) = cache.lock() {
         renderer.recycle(gpu, &mut kept);
     }
     let cell = |value: f32, size: u32| ((value * size as f32) as u32).min(size - 1);
@@ -1421,7 +1406,7 @@ fn resolve_object_edit(
     match req {
         ObjectEditRequest::Drop => {
             let name = chosen.ok_or_else(|| edit::refused("Choose a thing first"))?;
-            let dz = edit::ground_snap_dz(&scene.source, name)?;
+            let dz = edit::ground_snap_dz(scene.source(), name)?;
             if dz.abs() < 1e-4 {
                 Ok(ResolvedObjectEdit {
                     action: None,
@@ -1440,9 +1425,9 @@ fn resolve_object_edit(
             let source = chosen.ok_or_else(|| edit::refused("Choose a thing first"))?;
             let new_name = custom
                 .clone()
-                .unwrap_or_else(|| edit::next_copy_name(&scene.source, source));
+                .unwrap_or_else(|| edit::next_copy_name(scene.source(), source));
             let dx = scene
-                .source
+                .source()
                 .objects
                 .iter()
                 .find(|o| o.name.as_str() == source)
@@ -1470,7 +1455,7 @@ fn resolve_object_edit(
             })
         }
         ObjectEditRequest::Unhide(name) => {
-            if !scene.source.objects.iter().any(|o| o.name.as_str() == name) {
+            if !scene.source().objects.iter().any(|o| o.name.as_str() == name) {
                 return Err(edit::refused(format!("No object named {name}")));
             }
             Ok(ResolvedObjectEdit {
@@ -1484,7 +1469,7 @@ fn resolve_object_edit(
         }
         ObjectEditRequest::UnhideAll => {
             let names: Vec<String> = scene
-                .source
+                .source()
                 .objects
                 .iter()
                 .filter(|o| o.hidden)
@@ -1555,7 +1540,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let mut pick = None;
     let live = load_live(&asked, &selection)?;
     if let Some(at) = &asked.at {
-        resolve_moment(at, &live.time.time)?;
+        resolve_moment(at, live.snapshot.film().time)?;
     }
     let mut sound = Sound::open(&asked);
     let mut port_note = None;
@@ -2075,7 +2060,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             displayed.jobs_popover.as_ref(),
             selected_key_vfov,
             row_metrics,
-            &scene.time,
+            scene.time(),
             free.is_some(),
             now,
         );
@@ -2186,18 +2171,17 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             pick = None;
         }
         if let Some(point) = change.pick {
-            let path = asked.scene.clone();
-            let source = scene.source.clone();
-            let time = scene.time.clone();
+            let snapshot = scene.snapshot.clone();
             let gpu = gpu.clone();
             let cache = cache.clone();
             let job = displayed.picture.job;
             let (send, receive) = mpsc::sync_channel(1);
-            std::thread::spawn(move || {
+            draining.push(std::thread::spawn(move || {
                 let _ = send.send(pick_on_card(
-                    &gpu, &cache, &source, &time, &path, job, point,
+                    &gpu, &cache, snapshot.film(), job, point,
                 ));
-            });
+                super::release_on_exit(snapshot);
+            }));
             pick = Some(receive);
         }
         if let Some(next_key) = change.select_key {
@@ -2244,7 +2228,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     };
                     if preview {
                         if !drag_edit {
-                            simulation_reference = Some(scene.source.clone());
+                            simulation_reference = Some(scene.snapshot.shared_scene());
                             prefetch.stale(now);
                         }
                         drag_edit = true;
@@ -2314,7 +2298,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         _ => Ok(None),
                     }
                 } else if let Some(obj_name) = chosen.as_deref()
-                    && let Some(obj) = scene.source.objects.iter().find(|o| o.name.as_str() == obj_name)
+                    && let Some(obj) = scene.source().objects.iter().find(|o| o.name.as_str() == obj_name)
                     && (input.auto_key()
                         || input
                             .selected_object_key()
@@ -2346,9 +2330,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             )
                         } else {
                             let cur_frame = displayed.picture.job.frame;
-                            let tick = scene.time.rate.frame_to_tick(i64::from(cur_frame));
+                            let tick = scene.time().rate.frame_to_tick(i64::from(cur_frame));
                             let existed = obj.keys.iter().any(|k| {
-                                k.at.resolve(&scene.time.strikes)
+                                k.at.resolve(&scene.time().strikes)
                                     .is_ok_and(|t| (t.0 - tick.0).abs() <= 1)
                             });
                             (tick, object_pose_now(&scene, obj, cur_frame), existed)
@@ -2389,8 +2373,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     };
                     if applied {
                         let start_tick =
-                            scene.time.rate.frame_to_tick(i64::from(scene.span.start_frame));
-                        let fnum = scene.time.rate.tick_to_frame(target_tick).max(0);
+                            scene.time().rate.frame_to_tick(i64::from(scene.span.start_frame));
+                        let fnum = scene.time().rate.tick_to_frame(target_tick).max(0);
                         if !preview {
                             key_recorded_toast = Some(if existed {
                                 format!("Key updated · F {fnum:05}")
@@ -2400,7 +2384,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         }
                         edit::upsert_object_key(
                             obj,
-                            &scene.time.strikes,
+                            &scene.time().strikes,
                             start_tick,
                             target_tick,
                             pose,
@@ -2426,7 +2410,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             match resolved_action {
                 Ok(Some(action)) if preview => {
                     if !drag_edit {
-                        simulation_reference = Some(scene.source.clone());
+                        simulation_reference = Some(scene.snapshot.shared_scene());
                         prefetch.stale(now);
                         if let Some(target) = chosen.as_deref() {
                             gizmo_hold.begin(target);
@@ -2570,12 +2554,12 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 other => {
                     if let Some(obj_name) = chosen.as_deref()
                         && let Some(obj) =
-                            scene.source.objects.iter().find(|o| o.name.as_str() == obj_name)
+                            scene.source().objects.iter().find(|o| o.name.as_str() == obj_name)
                     {
                         let start_tick =
-                            scene.time.rate.frame_to_tick(i64::from(scene.span.start_frame));
+                            scene.time().rate.frame_to_tick(i64::from(scene.span.start_frame));
                         let end_tick =
-                            scene.time.rate.frame_to_tick(i64::from(scene.span.end_frame));
+                            scene.time().rate.frame_to_tick(i64::from(scene.span.end_frame));
                         let res: Result<(Vec<rendom_scene::ObjectKey>, Option<String>), Error> =
                             match other {
                                 TrackAction::MoveKeys {
@@ -2583,7 +2567,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                     delta_ticks,
                                 } => edit::move_object_keys(
                                     &obj.keys,
-                                    &scene.time.strikes,
+                                    &scene.time().strikes,
                                     indices,
                                     *delta_ticks,
                                     (start_tick.0, end_tick.0),
@@ -2591,16 +2575,16 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                 .map(|k| (k, Some("Moved key".into()))),
                                 TrackAction::CopyKeys(indices) => {
                                     let base_dest = scene
-                                        .time
+                                        .time()
                                         .rate
                                         .frame_to_tick(i64::from(clock.current_frame()));
                                     let candidates = [
                                         base_dest,
-                                        scene.time.rate.frame_to_tick(
+                                        scene.time().rate.frame_to_tick(
                                             (i64::from(clock.current_frame()) + 12)
                                                 .min(i64::from(scene.span.end_frame)),
                                         ),
-                                        scene.time.rate.frame_to_tick(
+                                        scene.time().rate.frame_to_tick(
                                             (i64::from(clock.current_frame()) + 6)
                                                 .min(i64::from(scene.span.end_frame)),
                                         ),
@@ -2612,7 +2596,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                     for cand in candidates {
                                         match edit::copy_object_keys(
                                             &obj.keys,
-                                            &scene.time.strikes,
+                                            &scene.time().strikes,
                                             indices,
                                             cand,
                                         ) {
@@ -2625,7 +2609,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                         }
                                     }
                                     result.map(|k| {
-                                        let f = scene.time.rate.tick_to_frame(used_dest).max(0);
+                                        let f = scene.time().rate.tick_to_frame(used_dest).max(0);
                                         let msg = if indices.len() == 1 {
                                             format!("Copied key to F {f:05}")
                                         } else {
@@ -2653,7 +2637,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                 TrackAction::StretchKeys { from, to, factor } => {
                                     edit::stretch_object_keys(
                                         &obj.keys,
-                                        &scene.time.strikes,
+                                        &scene.time().strikes,
                                         *from,
                                         *to,
                                         *factor,
@@ -2765,7 +2749,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 let toggle = matches!(change.camera, Some(CameraAction::Toggle));
                 if free.is_none() {
                     if let Ok(lens) =
-                        camera::film_camera(&scene.source, &scene.time, displayed.picture.job.frame)
+                        camera::film_camera(scene.source(), scene.time(), displayed.picture.job.frame)
                     {
                         free = Some(FreeCamera::new(lens, now));
                         seek = true;
@@ -2780,7 +2764,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             Some(CameraAction::Focus(screen)) | Some(CameraAction::Orbit(screen)) => {
                 let frame = displayed.picture.job.frame;
                 let hunt = || -> Result<(Camera, [f32; 3]), Error> {
-                    let state = camera::frame_state(&scene.source, &scene.time, frame)?;
+                    let state = camera::frame_state(scene.snapshot.film(), frame)?;
                     let lens = free.as_ref().map_or(state.camera, FreeCamera::view);
                     let point = camera::hit(
                         &state,
@@ -2852,7 +2836,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 let next_key = if let Some(req_key) = request.path_key {
                     if let Some(idx) = req_key {
                         let count = scene
-                            .source
+                            .source()
                             .shots
                             .iter()
                             .find(|s| s.name.as_str() == scene.span.name.as_str())
@@ -2881,7 +2865,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 if let Some(jump_idx) = prepared.request.jump_key {
                     let target_tick = if let Some(name) = next_chosen.as_deref() {
                         let obj = scene
-                            .source
+                            .source()
                             .objects
                             .iter()
                             .find(|o| o.name.as_str() == name)
@@ -2890,10 +2874,10 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             .keys
                             .get(jump_idx)
                             .ok_or_else(|| edit::refused(format!("{name} has no key {jump_idx}")))?;
-                        k.at.resolve(&scene.time.strikes)?
+                        k.at.resolve(&scene.time().strikes)?
                     } else {
                         let shot = scene
-                            .source
+                            .source()
                             .shots
                             .iter()
                             .find(|s| s.name.as_str() == scene.span.name.as_str())
@@ -2902,10 +2886,10 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             .camera
                             .get(jump_idx)
                             .ok_or_else(|| edit::refused(format!("No camera key {jump_idx}")))?;
-                        k.at.resolve(&scene.time.strikes)?
+                        k.at.resolve(&scene.time().strikes)?
                     };
                     let target_f = scene.span.playable(
-                        scene.time.rate.tick_to_frame(target_tick).max(0) as u32,
+                        scene.time().rate.tick_to_frame(target_tick).max(0) as u32,
                         true,
                     );
                     prepared.new_clock.set_paused(true, now);
@@ -2924,14 +2908,14 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         .as_deref()
                         .ok_or_else(|| edit::refused("Choose a thing first"))?;
                     let obj = scene
-                        .source
+                        .source()
                         .objects
                         .iter()
                         .find(|o| o.name.as_str() == obj_name)
                         .ok_or_else(|| edit::refused(format!("No object named {obj_name}")))?;
                     let start_tick =
-                        scene.time.rate.frame_to_tick(i64::from(scene.span.start_frame));
-                    let end_tick = scene.time.rate.frame_to_tick(i64::from(scene.span.end_frame));
+                        scene.time().rate.frame_to_tick(i64::from(scene.span.start_frame));
+                    let end_tick = scene.time().rate.frame_to_tick(i64::from(scene.span.end_frame));
                     let next_keys = match key_req {
                         KeyEditRequest::Set {
                             at,
@@ -2944,17 +2928,17 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             ease,
                         } => {
                             let target_tick = if let Some(m) = at.as_deref() {
-                                let w = crate::commands::moment(m, Some(&scene.time))?;
-                                w.resolve(&scene.time.strikes)?
+                                let w = crate::commands::moment(m, Some(scene.time()))?;
+                                w.resolve(&scene.time().strikes)?
                             } else {
                                 scene
-                                    .time
+                                    .time()
                                     .rate
                                     .frame_to_tick(i64::from(prepared.new_clock.current_frame()))
                             };
                             let mut pose = rendom_scene::authored_key_at(
                                 obj,
-                                &scene.time.strikes,
+                                &scene.time().strikes,
                                 target_tick,
                             )?
                             .unwrap_or(rendom_scene::ObjectPose {
@@ -2981,7 +2965,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             }
                             edit::upsert_object_key(
                                 obj,
-                                &scene.time.strikes,
+                                &scene.time().strikes,
                                 start_tick,
                                 target_tick,
                                 pose,
@@ -2996,8 +2980,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             delta_seconds,
                         } => {
                             let delta_ticks = if let Some(m) = to.as_deref() {
-                                let dest = crate::commands::moment(m, Some(&scene.time))?
-                                    .resolve(&scene.time.strikes)?;
+                                let dest = crate::commands::moment(m, Some(scene.time()))?
+                                    .resolve(&scene.time().strikes)?;
                                 let first_idx = *indices
                                     .first()
                                     .ok_or_else(|| edit::refused("No key index"))?;
@@ -3006,10 +2990,10 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                     .get(first_idx)
                                     .ok_or_else(|| edit::refused(format!("No key {first_idx}")))?
                                     .at
-                                    .resolve(&scene.time.strikes)?;
+                                    .resolve(&scene.time().strikes)?;
                                 dest.0 - src.0
                             } else if let Some(df) = delta_frames {
-                                scene.time.rate.frame_to_tick(i64::from(*df)).0
+                                scene.time().rate.frame_to_tick(i64::from(*df)).0
                             } else if let Some(ds) = delta_seconds {
                                 (*ds * rendom_core::TICKS_PER_SECOND as f64).round() as i64
                             } else {
@@ -3019,7 +3003,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             };
                             edit::move_object_keys(
                                 &obj.keys,
-                                &scene.time.strikes,
+                                &scene.time().strikes,
                                 indices,
                                 delta_ticks,
                                 (start_tick.0, end_tick.0),
@@ -3029,14 +3013,14 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                             edit::delete_object_keys(&obj.keys, indices)
                         }
                         KeyEditRequest::Copy { indices, at } => {
-                            let dest = crate::commands::moment(at, Some(&scene.time))?
-                                .resolve(&scene.time.strikes)?;
-                            edit::copy_object_keys(&obj.keys, &scene.time.strikes, indices, dest)?
+                            let dest = crate::commands::moment(at, Some(scene.time()))?
+                                .resolve(&scene.time().strikes)?;
+                            edit::copy_object_keys(&obj.keys, &scene.time().strikes, indices, dest)?
                         }
                         KeyEditRequest::Stretch { from, to, factor } => {
                             edit::stretch_object_keys(
                                 &obj.keys,
-                                &scene.time.strikes,
+                                &scene.time().strikes,
                                 *from,
                                 *to,
                                 *factor,
@@ -3079,7 +3063,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         .or(next_key)
                         .ok_or_else(|| edit::refused("Choose a camera key first"))?;
                     let slot = scene.camera_slots.resolve(&scene.span.name, key_idx)?;
-                    let aspect = scene.source.frame[0] as f32 / scene.source.frame[1].max(1) as f32;
+                    let aspect = scene.source().frame[0] as f32 / scene.source().frame[1].max(1) as f32;
                     Some(control::resolve_camera_key_edit(
                         ck,
                         &scene.span.name,
@@ -3899,7 +3883,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                 } else if picture.job.samples.is_some() {
                                     Quality::FILM.into()
                                 } else if picture.job.moving {
-                                    if scene.source.film.distance.is_some() {
+                                    if scene.source().film.distance.is_some() {
                                         "draft preview".into()
                                     } else {
                                         "fast preview".into()

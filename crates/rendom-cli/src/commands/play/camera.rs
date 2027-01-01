@@ -1,6 +1,6 @@
 use rendom_core::math::{Vec3, add, dot, normalize, rotate_back, scale, sub};
 use rendom_core::{Camera, Error, Failure, FilmTime, When};
-use rendom_scene::{FrameState, Scene, WorldBox, camera_at, check_view_camera, state_at};
+use rendom_scene::{Film, FrameState, Scene, WorldBox, camera_at, check_view_camera};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -42,12 +42,8 @@ pub(super) fn film_camera(scene: &Scene, time: &FilmTime, frame: u32) -> Result<
     )
 }
 
-pub(super) fn frame_state(scene: &Scene, time: &FilmTime, frame: u32) -> Result<FrameState, Error> {
-    state_at(
-        scene,
-        &time.strikes,
-        time.rate.frame_to_tick(i64::from(frame)),
-    )
+pub(super) fn frame_state(film: Film<'_>, frame: u32) -> Result<FrameState, Error> {
+    film.state_at(film.time.rate.frame_to_tick(i64::from(frame)))
 }
 
 fn length(axis: Vec3) -> f32 {

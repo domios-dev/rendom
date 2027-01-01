@@ -3,7 +3,7 @@ use crate::commands::cache::disk::{Inventory, Kind as DiskKind};
 use crate::commands::cache::raster::{Form, Pixels, Raster, for_view, showing_size};
 use crate::commands::cache::settings::{Settings, disk_for_scene};
 use crate::commands::cache::writer::Writer;
-use rendom_core::{Digest, Error, Failure, FilmTime};
+use rendom_core::{Digest, Error, Failure};
 use rendom_gpu::{Buffer, Device, Format, Image, ImageDesc, Memory};
 use rendom_render::{Cache, Film, PictureOut, Quality, Renderer, View, Way};
 use std::collections::BTreeMap;
@@ -16,9 +16,7 @@ use std::time::Instant;
 
 #[derive(Clone)]
 pub(super) struct Setup {
-    pub source: Arc<rendom_scene::Scene>,
-    pub time: FilmTime,
-    pub folder: PathBuf,
+    pub snapshot: rendom_scene::Snapshot,
     pub scene_file: PathBuf,
     pub frames: Range<u32>,
     pub foreground: Option<Inputs>,
@@ -44,9 +42,8 @@ impl Inputs {
     }
 
     fn keys(&self, setup: &Setup) -> Result<BTreeMap<u32, Digest>, Error> {
-        let keys = crate::commands::drawn::identities(
-            &setup.source,
-            &setup.time,
+        let keys = crate::commands::drawn::film_identities(
+            setup.snapshot.film(),
             &self.shaders,
             &self.caches,
             &self.pictures,
@@ -178,12 +175,7 @@ impl Background {
         let thread = thread::Builder::new()
             .name("play frame cache".to_owned())
             .spawn(move || {
-                let film = Film {
-                    scene: &setup.source,
-                    time: &setup.time,
-                    folder: &setup.folder,
-                    rows: None,
-                };
+                let film = setup.snapshot.film();
                 let mut thumb = Quality::named(if setup.quality.way == Way::Fast {
                     Quality::FAST_HALF
                 } else {
@@ -199,12 +191,12 @@ impl Background {
                 let thumbnail_scene = (u64::from(w) * u64::from(thumb.size[1])
                     != u64::from(h) * u64::from(thumb.size[0]))
                 .then(|| {
-                    let mut scene = (*setup.source).clone();
+                    let mut scene = film.scene.clone();
                     scene.frame = thumb.size;
                     scene
                 });
                 let thumbnail_film = Film {
-                    scene: thumbnail_scene.as_ref().unwrap_or(&setup.source),
+                    scene: thumbnail_scene.as_ref().unwrap_or(film.scene),
                     ..film
                 };
                 let _ = update.send(Update::Card(card_limit(&gpu)));
@@ -778,7 +770,7 @@ fn open_kept<'a, 'b>(
 ) -> Result<&'b mut Renderer<'a>, Error> {
     if slot.is_none() {
         let intervals =
-            crate::load::frame_tick_intervals(&setup.source, &setup.time, setup.frames.clone());
+            crate::load::frame_tick_intervals(film.scene, film.time, setup.frames.clone());
         rendom_render::with_moment_ticks(&intervals, || {
             open(slot, gpu, cache, shutdown, stop, film, &setup.quality, setup.view)
         })

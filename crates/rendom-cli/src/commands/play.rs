@@ -25,8 +25,8 @@ mod trace;
 mod window;
 
 use crate::commands::draw::{resolve_frame, resolve_quality};
-use crate::commands::{LoadedTime, load_time, log, shown, total_frames, usage_error};
-use crate::load::{self, Loaded};
+use crate::commands::{load_time, log, shown, total_frames, usage_error};
+use crate::load;
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_core::{Envelope, Error, Failure, FilmTime};
 use rendom_render::Quality;
@@ -613,8 +613,8 @@ struct Selection {
 }
 
 struct LiveScene {
-    loaded: Loaded,
-    time: LoadedTime,
+    snapshot: rendom_scene::Snapshot,
+    time_path: PathBuf,
     span: ShotSpan,
     quality: Quality,
     quality_name: String,
@@ -742,15 +742,16 @@ fn load_live(asked: &Asked, selection: &Selection) -> Result<LiveScene, Error> {
     if selection.pose_preview {
         quality.size = quality.size.map(|side| side.div_ceil(2));
     }
-    if let Some(err) = Error::all(loaded.scene.check_time(&time.time))
-        .or_else(|| Error::all(quality.check(&loaded.scene)))
-    {
+    let folder = asked.scene.parent().filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let snapshot = load::snapshot(&loaded.scene, &time.time, folder, Some(&asked.scene))?;
+    if let Some(err) = Error::all(quality.check(snapshot.film().scene)) {
         return Err(err);
     }
     let span = resolve_shot(&loaded.scene, &time.time, asked.shot.as_deref())?;
     Ok(LiveScene {
-        loaded,
-        time,
+        snapshot,
+        time_path: time.path,
         span,
         quality,
         quality_name: quality_name.to_owned(),
