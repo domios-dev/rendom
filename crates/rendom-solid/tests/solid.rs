@@ -78,6 +78,19 @@ fn the_surface_at_each_moment_reports_name_place_and_lean() {
             .thing,
         name("stone").object_id()
     );
+
+    let mut incomplete = cut.clone();
+    incomplete.objects.pop();
+    incomplete.objects.pop();
+    let here = solid.at(&incomplete);
+    let fault = here.below([5.0, 0.0, 3.0], 3.0, What::Ground).unwrap_err();
+    assert_eq!(fault.code, "solid.cannot");
+    assert!(fault.message.contains("ramp"));
+    assert!(
+        here.below([0.0, 0.0, 2.0], 2.0, What::Only(&name("stone")))
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]

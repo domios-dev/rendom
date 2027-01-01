@@ -90,6 +90,7 @@ enum Presence {
 pub struct Here<'a> {
     solid: &'a Solid,
     poses: Vec<Presence>,
+    unavailable: Option<usize>,
     rows: Vec<usize>,
     tree: Bvh,
 }
@@ -199,6 +200,7 @@ impl Solid {
     pub fn at<'a>(&'a self, state: &'a FrameState) -> Here<'a> {
         let mut rows = Vec::with_capacity(self.objects.len());
         let mut bounds = Vec::with_capacity(self.objects.len());
+        let mut unavailable = None;
         let poses = self
             .objects
             .iter()
@@ -209,12 +211,14 @@ impl Solid {
                     .get(object.row)
                     .filter(|at| at.id == object.id);
                 let Some(space) = at.and_then(|at| at.space().ok()) else {
+                    unavailable.get_or_insert(index);
                     return Presence::Unavailable;
                 };
                 if space.size.contains(&0.0) {
                     return Presence::Absent;
                 }
                 if !present(space) {
+                    unavailable.get_or_insert(index);
                     return Presence::Unavailable;
                 }
                 if space == object.rest {
@@ -228,6 +232,7 @@ impl Solid {
         Here {
             solid: self,
             poses,
+            unavailable,
             rows,
             tree: Bvh::from_leaves(BvhBuildStrategy::Binned, &bounds),
         }
@@ -285,7 +290,9 @@ impl Here<'_> {
 
     fn named(&self, what: What<'_>) -> Result<Option<usize>, Error> {
         let What::Only(name) = what else {
-            return Ok(None);
+            return self
+                .unavailable
+                .map_or(Ok(None), |row| Err(cannot(&self.solid.objects[row].name)));
         };
         let index = self.solid.names.get(name).ok_or_else(|| {
             Error::new(
@@ -297,12 +304,7 @@ impl Here<'_> {
         })?;
         match index {
             Some(index) if !matches!(self.poses[*index], Presence::Unavailable) => Ok(Some(*index)),
-            _ => Err(Error::new(
-                Failure::Refused,
-                "solid.cannot",
-                format!("\"{name}\" has no rigid surface available at this moment"),
-                format!("rendom scene show {name}"),
-            )),
+            _ => Err(cannot(name)),
         }
     }
 
@@ -420,5 +422,14 @@ fn bad_query(message: &str) -> Error {
         "solid.bad_query",
         message,
         "check the query dimensions",
+    )
+}
+
+fn cannot(name: &Name) -> Error {
+    Error::new(
+        Failure::Refused,
+        "solid.cannot",
+        format!("\"{name}\" has no rigid surface available at this moment"),
+        format!("rendom scene show {name}"),
     )
 }
