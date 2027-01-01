@@ -8,6 +8,7 @@
 //! - Editing never waits for baking: moving a wall or lamp marks only affected zones `Stale` and
 //!   falls back seamlessly to live bounce until baked on request.
 
+use super::kernels::{NamedKernels, ShaderBatch};
 use crate::shaders::Shaders;
 use rendom_core::{Digest, Error, Failure, Name};
 use rendom_geometry::RasterData;
@@ -15,7 +16,6 @@ use rendom_gpu::{Buffer, Device, Kernel, Memory};
 use rendom_graph::{BufferId, Graph as Passes, PassBuilder};
 use rendom_look::{FastStage, Look};
 use rendom_scene::{Build, LightMode, LightZone, Object, Scene};
-use rendom_shader::ShaderSource;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -272,10 +272,10 @@ pub fn zone_grid_dims(min: [f32; 3], max: [f32; 3], spacing: f32) -> ([u32; 3], 
 }
 
 /// True when `o` is static geometry (contributes to baked zones; moving figures/doors are excluded).
-fn is_static_object(o: &Object) -> bool {
+fn is_static_object(o: &Object, can_lead: &impl Fn(&Object) -> bool) -> bool {
     !o.hidden
         && o.casts
-        && o.keys.is_empty()
+        && !can_lead(o)
         && !matches!(o.build, Build::Pieces { ref operators, .. } if !operators.nodes.is_empty())
 }
 
@@ -284,13 +284,17 @@ fn is_static_object(o: &Object) -> bool {
 ///
 /// Moving a `live` lamp or a dynamic figure does NOT change this digest!
 pub fn zone_content_digest(scene: &Scene, zone: &LightZone) -> Digest {
+    zone_digest(scene, zone, |object| scene.can_lead(object))
+}
+
+fn zone_digest(scene: &Scene, zone: &LightZone, can_lead: impl Fn(&Object) -> bool) -> Digest {
     let (min, max) = resolve_zone_bounds(zone, scene);
     let mut parts: Vec<(&str, Vec<u8>)> = Vec::new();
     parts.push(("ver", RLIGHT_VERSION.to_le_bytes().to_vec()));
     parts.push(("zone", serde_json::to_vec(&(zone, min, max)).unwrap_or_default()));
 
     // Static geometry (sorted by name for determinism).
-    let mut static_objs: Vec<&Object> = scene.objects.iter().filter(|o| is_static_object(o)).collect();
+    let mut static_objs: Vec<&Object> = scene.objects.iter().filter(|o| is_static_object(o, &can_lead)).collect();
     static_objs.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
     for o in static_objs {
         let sig = (
@@ -371,7 +375,7 @@ pub fn propose_light_zones(scene: &Scene) -> Vec<ProposedZone> {
     let mut hi = [f32::NEG_INFINITY; 3];
     let mut count = 0usize;
     for o in &scene.objects {
-        if !is_static_object(o) {
+        if !is_static_object(o, &|object| scene.can_lead(object)) {
             continue;
         }
         // Skip huge terrain/ground planes (> 80 m) when finding architectural enclosures.
@@ -581,26 +585,26 @@ pub(crate) struct LightGrid {
 }
 
 impl LightGrid {
-    pub(crate) fn push_sources(
+    pub(super) fn push_sources(
         shaders: &Shaders,
         look: &Look<'_>,
-        batch: &mut Vec<ShaderSource>,
+        batch: &mut ShaderBatch,
     ) -> Result<(), Error> {
         let base = shaders.engine("fast/light_grid_bake.slang");
         let reloc = look.fast_shade_sources(base.clone().define("LG_PASS", 0))?;
         let bake = look.fast_shade_sources(base.clone().define("LG_PASS", 1))?;
         let smooth = look.fast_shade_sources(base.define("LG_PASS", 2))?;
-        batch.push(reloc[0].clone());
-        batch.push(bake[0].clone());
-        batch.push(smooth[0].clone());
+        batch.push("light grid relocate", reloc[0].clone());
+        batch.push("light grid bake", bake[0].clone());
+        batch.push("light grid smooth", smooth[0].clone());
         Ok(())
     }
 
-    pub(crate) fn take_kernels(compiled: &mut impl Iterator<Item = Kernel>) -> Self {
+    pub(super) fn take_kernels(compiled: &mut NamedKernels) -> Self {
         Self {
-            relocate: compiled.next().expect("light grid relocate"),
-            bake: compiled.next().expect("light grid bake"),
-            smooth: compiled.next().expect("light grid smooth"),
+            relocate: compiled.take("light grid relocate"),
+            bake: compiled.take("light grid bake"),
+            smooth: compiled.take("light grid smooth"),
             resident_key: Vec::new(),
             resident_header: LightGridHeaderGpu::default(),
             resident_sh: None,
@@ -661,13 +665,14 @@ impl LightGrid {
     pub(crate) fn record_bake_zone(
         &self,
         passes: &mut Passes,
-        scene: &Scene,
+        film: rendom_scene::Film<'_>,
         zone: &LightZone,
         stage: &FastStage,
         raster: &RasterData,
         rest: BufferId,
         sparams: &impl bytemuck::NoUninit,
     ) -> (BakedZoneMeta, BufferId, BufferId, BufferId) {
+        let scene = film.scene;
         let (lamp_mask, baked_direct_mask) =
             Self::compute_lamp_masks(scene, zone, &stage.lamp_looks);
         let (box_min, box_max) = resolve_zone_bounds(zone, scene);
@@ -778,7 +783,7 @@ impl LightGrid {
         }
 
         let meta = BakedZoneMeta {
-            digest: zone_content_digest(scene, zone),
+            digest: zone_digest(scene, zone, |object| film.can_lead(object)),
             box_min,
             box_max,
             dims,
@@ -797,21 +802,21 @@ impl LightGrid {
         &mut self,
         gpu: &Device,
         passes: &mut Passes,
-        scene: &Scene,
-        folder: &Path,
+        film: rendom_scene::Film<'_>,
         camera_pos: [f32; 3],
         lamp_looks: &[Name],
     ) -> Result<LightGridBinding, Error> {
+        let scene = film.scene;
         // Collect all fresh zones with distance to camera.
         let mut candidates: Vec<(f32, f32, String, BakedZoneData)> = Vec::new();
         for zone in &scene.light_zones {
-            let want = zone_content_digest(scene, zone);
+            let want = zone_digest(scene, zone, |object| film.can_lead(object));
             let name = zone.name.as_str().to_owned();
             let cached_fresh = self.loaded.get(&name).filter(|z| z.digest == want).cloned();
             let data = if let Some(d) = cached_fresh {
                 Some(d)
             } else {
-                let path = zone_cache_path(folder, zone);
+                let path = zone_cache_path(film.folder, zone);
                 match read_rlight(&path)? {
                     Some(d) if d.digest == want => {
                         self.loaded.insert(name.clone(), d.clone());

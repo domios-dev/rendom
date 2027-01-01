@@ -66,7 +66,7 @@ fn scene(shape: &str) -> Scene {
 
 /// The stones on the card at some moments, the last one first: none hangs on another.
 fn on_card(gpu: &Device, folder: &std::path::Path, scene: &Scene, time: &FilmTime, ticks: &[i64]) -> Vec<Vec<PieceNow>> {
-    let film = Film { scene, time, folder };
+    let film = Film { scene, time, folder, rows: None };
     let mut shaders = Shaders::new(gpu, folder);
     let world = World::new(&shaders, scene).unwrap();
     let parts = Parts::simple(&mut shaders, &world, film).unwrap();
@@ -138,7 +138,7 @@ fn points_are_strewn_on_the_field_of_the_film() {
     let time = json!({"rate": [24, 1], "end": 144000, "strikes": {}}).to_string();
     let time = FilmTime::read("time.json", &time).unwrap();
     let scene = scene("film");
-    let film = Film { scene: &scene, time: &time, folder: folder.path() };
+    let film = Film { scene: &scene, time: &time, folder: folder.path(), rows: None };
     let gpu = GPU.lock().unwrap_or_else(|broken| broken.into_inner());
     let mut probe = FilmField::new(&gpu, film, Tick(0)).unwrap();
     let mut ball = Field::Ball([1.0, 0.0, 0.0], 2.0);

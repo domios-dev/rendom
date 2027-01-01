@@ -77,6 +77,7 @@ fn draw_quality(
         scene: &scene,
         time: &time,
         folder,
+        rows: None,
     };
     let mut renderer = Renderer::new(&gpu, film, &quality).unwrap();
     let draw = |frame: &u32| {

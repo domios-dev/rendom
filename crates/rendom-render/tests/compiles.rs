@@ -28,6 +28,7 @@ fn compiled(gpu: &Device, film: &Small, folder: &Path) -> Vec<String> {
         scene: &scene,
         time: &time,
         folder,
+        rows: None,
     };
     let mut all = Vec::new();
     for name in [Quality::CLAY, Quality::DEFAULT] {
@@ -122,6 +123,7 @@ fn fast_skips_full_shaders_and_runtime_switches_keep_shade() {
             scene: &scene,
             time: &time,
             folder: folder.path(),
+            rows: None,
         };
         let renderer = Renderer::new(&gpu, show, &fast).unwrap();
         let all: Vec<String> = renderer.costs().0.iter().map(|c| c.name.clone()).collect();

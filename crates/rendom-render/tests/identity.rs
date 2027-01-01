@@ -339,6 +339,7 @@ mod identity {
             scene: &scene,
             time: &time,
             folder,
+            rows: None,
         };
         let mut renderer = Renderer::new(gpu, show, quality).map_err(told).ok()?;
         let shaders = renderer.shaders().to_vec();

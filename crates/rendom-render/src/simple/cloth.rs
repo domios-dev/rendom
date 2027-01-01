@@ -15,7 +15,9 @@ use rendom_mesh::cloth::{self, Capsule, Chain, Material};
 use rendom_mesh::{BoneMatrix, Mesh, Skeleton, mesh_to_world_point, world_to_mesh_point};
 use rendom_motion::wind;
 use rendom_scene::cloth::{ClothChain, ClothKind, ClothSetup};
-use rendom_scene::{Build, FrameState, Object, WorldBox, state_at};
+use rendom_scene::{Build, FrameState, Object, WorldBox};
+#[cfg(test)]
+use rendom_scene::state_at;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -1600,6 +1602,34 @@ pub(super) fn touched(object: &Object) -> &[Name] {
     }
 }
 
+pub(super) fn row_history_key(film: Film<'_>, shot: &Name, key: Digest) -> Digest {
+    let Some(rows) = film.rows.and_then(|rows| rows.shots.get(shot)) else {
+        return key;
+    };
+    Digest::of_parts([
+        ("cloth", key.0.as_slice()),
+        ("performance", rows.history_digest().0.as_slice()),
+    ])
+}
+
+fn linked_objects<'a>(film: Film<'a>, seeds: impl IntoIterator<Item = &'a Name>) -> std::collections::BTreeSet<&'a Name> {
+    if film.rows.is_none() || film.scene.links.is_empty() {
+        return Default::default();
+    }
+    let mut objects: std::collections::BTreeSet<_> = seeds.into_iter().collect();
+    loop {
+        let before = objects.len();
+        for link in &film.scene.links {
+            if link.weight > 0.0 && (objects.contains(&link.a) || objects.contains(&link.b)) {
+                objects.extend([&link.a, &link.b]);
+            }
+        }
+        if objects.len() == before {
+            return objects;
+        }
+    }
+}
+
 fn keep_pose_inputs(scene: &mut rendom_scene::Scene) {
     for shot in &mut scene.shots {
         // Camera animation has no effect on a body pose. In particular, a
@@ -1635,11 +1665,14 @@ pub(super) fn history(
         .expect("known shot");
     let start = shot.from.resolve(&film.time.strikes)?;
     let end = state.shot_end;
+    let linked = linked_objects(film, [&object.name]);
+    let pose_track = |name: &Name| is_pose_track(&object.name, name.as_str())
+        || linked.iter().any(|actor| is_pose_track(actor, name.as_str()));
     let tracks: Vec<_> = film
         .scene
         .tracks
         .iter()
-        .filter(|(name, _)| is_pose_track(&object.name, name.as_str()))
+        .filter(|(name, _)| pose_track(name))
         .collect();
     let touches = touched(object);
     let targets: Vec<_> = touches
@@ -1678,6 +1711,14 @@ pub(super) fn history(
     } else {
         Digest::of_parts([("cloth", key.0.as_slice()), ("supports", &json(&targets))])
     };
+    let key = if linked.is_empty() {
+        key
+    } else {
+        let bodies: Vec<_> = film.scene.objects.iter().filter(|object| linked.contains(&object.name)).collect();
+        let links: Vec<_> = film.scene.links.iter().filter(|link| linked.contains(&link.a) && linked.contains(&link.b)).collect();
+        Digest::of_parts([("cloth", key.0.as_slice()), ("linked", &json(&(bodies, links)))])
+    };
+    let key = row_history_key(film, &state.shot, key);
     let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(pos) = cache.iter().position(|(id, _)| *id == key) {
         let entry = cache.remove(pos).expect("known history");
@@ -1729,10 +1770,10 @@ pub(super) fn history(
     let mut scene = film.scene.clone();
     scene
         .objects
-        .retain(|o| o.name == object.name || touches.contains(&o.name));
+        .retain(|o| o.name == object.name || touches.contains(&o.name) || linked.contains(&o.name));
     scene
         .tracks
-        .retain(|name, _| is_pose_track(&object.name, name.as_str()));
+        .retain(|name, _| pose_track(name));
     scene.shots.retain(|s| s.name == state.shot);
     keep_pose_inputs(&mut scene);
     let mut supports = targets
@@ -1773,9 +1814,9 @@ pub(super) fn history(
             ))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let field = rendom_scene::wind_field(film.scene, &film.time.strikes)?;
+    let field = film.wind_field()?;
     let read = |tick, supports: &mut [(Support, WorldBox)]| {
-        let state = state_at(&scene, &film.time.strikes, tick)?;
+        let state = (Film { scene: &scene, ..film }).state_at(tick)?;
         for (name, (_, space)) in touches.iter().zip(supports) {
             *space = state
                 .object(name.as_str())
@@ -2072,6 +2113,7 @@ pub(crate) fn has_cloth(object: &Object) -> bool {
 /// each cut. A frame consumes at most the next simulation sample for interpolation.
 pub(crate) fn frame_inputs(
     inputs: &crate::FrameInputs<'_>,
+    film: Film<'_>,
     frames: std::ops::Range<u32>,
 ) -> Result<BTreeMap<u32, Digest>, Error> {
     let actors: Vec<_> = inputs
@@ -2112,16 +2154,16 @@ pub(crate) fn frame_inputs(
         .filter(|o| actors.iter().any(|actor| touched(actor).contains(&o.name)))
         .map(|o| o.name.clone())
         .collect();
-    scene
-        .objects
-        .retain(|o| has_cloth(o) || hanging(o) || supports.contains(&o.name));
+    let linked = linked_objects(film, actors.iter().map(|actor| &actor.name));
+    scene.objects.retain(|o| has_cloth(o) || hanging(o) || supports.contains(&o.name) || linked.contains(&o.name));
     keep_pose_inputs(&mut scene);
     scene.tracks.retain(|name, _| {
         actors
             .iter()
             .any(|actor| is_pose_track(&actor.name, name.as_str()))
+            || linked.iter().any(|actor| is_pose_track(actor, name.as_str()))
     });
-    let field = rendom_scene::wind_field(inputs.scene, &inputs.time.strikes)?;
+    let field = film.wind_field()?;
     let mut settings = field.as_ref().map(|field| field.settings.clone());
     if let Some(settings) = &mut settings {
         settings.keys.clear();
@@ -2253,15 +2295,21 @@ pub(crate) fn frame_inputs(
             }
         };
         // The first velocity is taken from the first two samples, independently of the shutter.
-        let first = state_at(&scene, strikes, start)?;
-        let ahead = state_at(&scene, strikes, Tick((start.0 + STEP).min(end.0 - 1)))?;
+        let film = Film { scene: &scene, ..film };
+        let first = film.state_at(start)?;
+        let ahead = film.state_at(Tick((start.0 + STEP).min(end.0 - 1)))?;
         let packed_pose = |state: &FrameState| -> Result<Vec<u8>, Error> {
             let boxes = state
                 .objects
                 .iter()
                 .map(|o| o.space().map(|s| (s.middle, s.turn, s.size)))
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(json(&(boxes, &state.values)))
+            let mut packed = json(&(boxes, &state.values));
+            if film.rows.is_some() {
+                let poses: Vec<_> = state.objects.iter().map(|object| &object.pose).collect();
+                packed.extend(json(&poses));
+            }
+            Ok(packed)
         };
         digest = Digest::of_parts([
             ("inputs", digest.0.as_slice()),
@@ -2280,7 +2328,7 @@ pub(crate) fn frame_inputs(
         for (frame, through) in asked {
             while i <= through {
                 let tick = Tick((start.0 + i * STEP).min(end.0 - 1));
-                let pose = packed_pose(&state_at(&scene, strikes, tick)?)?;
+                let pose = packed_pose(&film.state_at(tick)?)?;
                 digest = Digest::of_parts([
                     ("previous", digest.0.as_slice()),
                     ("pose", &pose),
@@ -2405,7 +2453,7 @@ mod tests {
         let time = FilmTime {
             rate: FrameRate::new(24, 1).unwrap(), end: Tick(240_000), strikes: Strikes::default(),
         };
-        let film = Film { scene: &scene, time: &time, folder: Path::new(".") };
+        let film = Film { scene: &scene, time: &time, folder: Path::new("."), rows: None };
         let read = |state: &FrameState, space: WorldBox| {
             let mut sample = sample(&mesh, state, space);
             sample.bones[0][0][3] = 0.8 * (state.tick.seconds() as f32).min(0.5);
@@ -2459,6 +2507,7 @@ mod tests {
                 scene: &scene,
                 time,
                 folder: Path::new("."),
+                rows: None,
             };
             history(
                 &cache,
@@ -2511,6 +2560,7 @@ mod tests {
             scene: &scene,
             time: &time,
             folder: Path::new("."),
+            rows: None,
         };
         let state = state_at(&scene, &time.strikes, Tick(0)).unwrap();
         let history = history(
@@ -2643,6 +2693,7 @@ mod tests {
                     engine: "test",
                     tracing: "test",
                 },
+                Film { scene, time: &time, folder: Path::new("."), rows: None },
                 frames,
             )
             .unwrap()
@@ -2743,6 +2794,7 @@ mod tests {
                 scene: &scene,
                 time: clock,
                 folder: dir,
+                rows: None,
             };
             let cache = Histories::default();
             let mut built = 0.0;
@@ -2889,6 +2941,7 @@ mod tests {
             scene: &scene,
             time: &time,
             folder: dir,
+            rows: None,
         };
         let mut past = Vec::new();
         let start = Instant::now();
@@ -3354,6 +3407,7 @@ mod tests {
                 scene: &scene,
                 time: &time,
                 folder: Path::new("."),
+                rows: None,
             };
             history(
                 &Histories::default(),

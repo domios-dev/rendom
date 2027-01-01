@@ -2,7 +2,7 @@
 //! sections 3 and 5; `docs/SCALE.md`, sections 2 and 4).
 
 use rendom_core::{Camera, Error, Failure, Name, When};
-use rendom_scene::{Build, Ease, Film, Look, SCHEMA, Seen, Track};
+use rendom_scene::{Build, Ease, FilmHooks, Look, SCHEMA, Seen, Track};
 use serde::{Deserialize, Serialize};
 use serde_json::error::Category;
 use std::collections::BTreeMap;
@@ -46,7 +46,7 @@ pub struct LayoutScene {
     pub wind: Option<rendom_scene::wind::Wind>,
     /// The film's own shader functions and operators.
     #[serde(default)]
-    pub film: Film,
+    pub film: FilmHooks,
     /// Objects with plain places or relations.
     pub objects: Vec<LayoutObject>,
     /// Things that are drawn only as copies. Their objects have plain places, counted from the zero of the model.
@@ -67,6 +67,16 @@ pub struct LayoutScene {
     /// Optional named 3D baked-light zones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub light_zones: Vec<rendom_scene::LightZone>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acts: Vec<rendom_scene::Act>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scripts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sounds: Vec<rendom_scene::Sound>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buses: Vec<rendom_scene::Bus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rooms: Vec<rendom_scene::Room>,
     /// Shots in the order of the film.
     pub shots: Vec<LayoutShot>,
 }
@@ -77,6 +87,7 @@ impl LayoutScene {
         serde_json::from_str(text).map_err(|error| {
             let message = error.to_string();
             let code = match error.classify() {
+                Category::Data if message.starts_with("sound.two_starts") => "sound.two_starts",
                 Category::Data if message.starts_with("unknown field") => "scene.unknown_key",
                 Category::Data => "scene.invalid_value",
                 _ => "scene.invalid_json",

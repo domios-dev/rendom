@@ -20,14 +20,15 @@ use rendom_mesh::{Beyond, Mesh, Paint, Picture};
 use rendom_paint::{
     BareFill, LookOptions, PaintSession, SESSION_SCHEMA, SessionFiles, SessionObject,
     SkinProjectOptions, build_mask, clean_scene_for_paint, colorize_ids,
-    compare_srgb_with_outline, inspect_and_heal, load_paint_input, make_outline, pose_mesh_at,
-    post_from_scene, project_skin_uv, read_f32_buffer, read_ids_buffer, read_rgba8_png,
-    write_f32_buffer, write_gray8_png, write_gray16_png, write_ids_buffer, write_rgba8_png,
+    compare_srgb_with_outline, encode_rgba8_png, inspect_and_heal, load_paint_diff_input,
+    load_paint_input, make_outline, pose_mesh_at, post_from_scene, project_skin_uv,
+    read_f32_buffer, read_ids_buffer, read_rgba8_png, write_f32_buffer, write_gray8_png,
+    write_gray16_png, write_ids_buffer, write_rgba8_png,
 };
 use rendom_paint::project::ProjectionView;
 use rendom_paint::session::names_table_json;
-use rendom_render::{FileFormat, Film, Quality, Renderer, View};
-use rendom_scene::{Build, Scene, state_at};
+use rendom_render::{FileFormat, Quality, Renderer, View};
+use rendom_scene::{Build, Scene};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -57,6 +58,21 @@ const ERRORS: &[ErrorDoc] = &[
         code: "shot_paint.edge_shift",
         failure: Failure::Refused,
         when: "Painted edges shifted further than the allowed threshold; error names place and object.",
+    },
+    ErrorDoc {
+        code: "shot_paint.same_scene",
+        failure: Failure::Refused,
+        when: "--out-scene points to the same file as the source scene.",
+    },
+    ErrorDoc {
+        code: "shot_paint.unsupported_build",
+        failure: Failure::Refused,
+        when: "Requested object uses copies or a non-mesh build that cannot carry a unique paint layer.",
+    },
+    ErrorDoc {
+        code: "shot_paint.nothing_painted",
+        failure: Failure::Refused,
+        when: "No pixels differed from the captured frame on any paintable mesh surface.",
     },
 ];
 
@@ -417,6 +433,71 @@ pub const COMMANDS: &[Command] = &[
         needs_gpu: false,
         run: Action::Json(run_auto),
     },
+    Command {
+        path: &["shot", "paint", "put"],
+        topic: "shot-paint",
+        summary: "Project a painted frame onto 3D meshes and write a new scene with the paint sticking across camera moves.",
+        usage: "rendom shot paint put PAINT.png --from DIR --out-scene NEW.scene.json [--thing NAME]... [--atlas N] [--json]",
+        args: &[
+            Arg {
+                name: "<paint>",
+                value: "",
+                required: true,
+                unit: "PNG or tile path",
+                default: "none (required)",
+                about: "Painted frame PNG (painted over clean.png or frame.png), transparent RGBA overlay PNG, or rendom.paint.tile/1 folder.",
+            },
+            Arg {
+                name: "--from",
+                value: "DIR",
+                required: true,
+                unit: "session folder",
+                default: "none (required)",
+                about: "Session folder produced by rendom shot paint start.",
+            },
+            Arg {
+                name: "--out-scene",
+                value: "FILE",
+                required: true,
+                unit: "scene JSON path",
+                default: "none (required)",
+                about: "Output scene JSON file; painted meshes and maps are written beside it and the source scene is never modified.",
+            },
+            Arg {
+                name: "--thing",
+                value: "NAME",
+                required: false,
+                unit: "object or group name",
+                default: "all painted meshes",
+                about: "Restrict paint projection to one or more named objects or groups (repeatable).",
+            },
+            Arg {
+                name: "--atlas",
+                value: "N",
+                required: false,
+                unit: "pixels",
+                default: "1024",
+                about: "Square UV paint map resolution (64 to 4096).",
+            },
+            Arg {
+                name: "--json",
+                value: "",
+                required: false,
+                unit: "switch",
+                default: "always on",
+                about: "Print JSON envelope.",
+            },
+        ],
+        example: Example {
+            command: "rendom shot paint put painted.png --from paint_0f --out-scene painted.scene.json --atlas 1024",
+            needs_gpu: false,
+            expect: "new scene JSON with painted meshes/maps beside it and source scene untouched",
+        },
+        errors: ERRORS,
+        next: "Render a frame or moving-camera clip from --out-scene to verify the paint stays locked to the 3D surfaces.",
+        needs_gpu: false,
+        run: Action::Json(run_put),
+    },
 ];
 
 fn image_to_rgba8(img: &Image) -> Vec<u8> {
@@ -602,6 +683,7 @@ fn build_kind_label(build: &Build) -> &'static str {
         Build::Plane => "plane",
         Build::Field { .. } => "field",
         Build::Volume { .. } => "volume",
+        Build::Water { .. } => "water",
     }
 }
 
@@ -620,11 +702,8 @@ fn render_one_frame(
     if q.file == FileFormat::Png8Fast {
         q.file = FileFormat::Png16Small;
     }
-    let film = Film {
-        scene,
-        folder,
-        time,
-    };
+    let snapshot = crate::load::snapshot(scene, time, folder, None)?;
+    let film = snapshot.film();
     let intervals = load::frame_tick_intervals(scene, time, frame..frame + 1);
     let mut renderer = rendom_render::with_moment_ticks(&intervals, || Renderer::new(gpu, film, &q))?;
     if albedo_view {
@@ -757,7 +836,9 @@ fn exec_start(rest: &[String], usage: &str) -> Result<(Value, Vec<String>), Erro
     }
     let frame = frame_raw as u32;
     let open = time.rate.frame_to_tick(i64::from(frame));
-    let state = state_at(scene, &time.strikes, open)?;
+    let folder = scene_path.parent().unwrap_or_else(|| Path::new("."));
+    let snapshot = load::snapshot(scene, time, folder, Some(&scene_path))?;
+    let state = snapshot.film().state_at(open)?;
 
     let quality = resolve_quality(Some(&quality_name), samples)?.for_frame(scene.frame);
     if let Some(err) = Error::all(quality.check(scene)) {
@@ -1300,7 +1381,9 @@ fn exec_zero(rest: &[String], usage: &str) -> Result<(Value, Vec<String>), Error
     let mask: Vec<u8> = mask_rgba.chunks_exact(4).map(|p| p[0]).collect();
 
     let open = Tick(session.tick);
-    let state = state_at(scene, &time.strikes, open)?;
+    let folder = scene_path.parent().unwrap_or_else(|| Path::new("."));
+    let snapshot = load::snapshot(scene, time, folder, Some(&scene_path))?;
+    let state = snapshot.film().state_at(open)?;
     let gpu = Device::new(rendom_gpu::DeviceOptions::default()).map_err(|e| {
         Error::new(
             Failure::Engine,
@@ -1669,6 +1752,672 @@ fn exec_auto(args: &[String], usage: &str) -> Result<(Value, Vec<String>), Error
             "Overpainted {} strokes -> {}",
             plan.stats.total,
             shown(&out_png)
+        )],
+    ))
+}
+
+fn run_put(rest: &[String]) -> Envelope {
+    let cmd = COMMANDS
+        .iter()
+        .find(|c| c.path == ["shot", "paint", "put"])
+        .expect("shot paint put registered");
+    Envelope {
+        command: cmd.name(),
+        result: exec_put(rest, cmd.usage),
+    }
+}
+
+fn scene_file_stem(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("painted");
+    let stripped = name
+        .strip_suffix(".scene.json")
+        .or_else(|| name.strip_suffix(".json"))
+        .unwrap_or(name);
+    if stripped.is_empty() {
+        "painted".into()
+    } else {
+        stripped.to_owned()
+    }
+}
+
+fn painted_focus_box(
+    mesh: &Mesh,
+    posed: &rendom_paint::project::PosedMesh,
+    session: &PaintSession,
+    tile: &rendom_paint::PaintTile,
+    depth_m: &[f32],
+    ids: &[[u32; 2]],
+    obj_id: u32,
+) -> Option<rendom_model::FocusBox> {
+    let [fw, fh] = session.frame_size;
+    let aspect = fw as f32 / fh.max(1) as f32;
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    let mut hits = 0usize;
+
+    let mut check_point = |wp: [f32; 3], lp: [f32; 3]| {
+        let Some(([sx, sy], z)) = session.camera.screen(wp, aspect) else {
+            return;
+        };
+        let fx = sx * fw as f32 - 0.5;
+        let fy = sy * fh as f32 - 0.5;
+        if fx < 0.0 || fy < 0.0 || fx > (fw - 1) as f32 || fy > (fh - 1) as f32 {
+            return;
+        }
+        let ix = fx.round().clamp(0.0, (fw - 1) as f32) as usize;
+        let iy = fy.round().clamp(0.0, (fh - 1) as f32) as usize;
+        let pidx = iy * (fw as usize) + ix;
+        if ids[pidx][0] != obj_id || tile.cover[pidx] <= 0.01 {
+            return;
+        }
+        let z_buf = depth_m[pidx];
+        if z_buf <= 0.0 {
+            return;
+        }
+        let px_m = session.camera.pixel_size(z, fh);
+        let z_tol = (6.0 * px_m).max(0.05);
+        if (z - z_buf).abs() <= z_tol {
+            for k in 0..3 {
+                lo[k] = lo[k].min(lp[k]);
+                hi[k] = hi[k].max(lp[k]);
+            }
+            hits += 1;
+        }
+    };
+
+    for &[i0, i1, i2] in &mesh.triangles {
+        let idx = [i0 as usize, i1 as usize, i2 as usize];
+        let wp_c = [
+            (posed.positions[idx[0]][0] + posed.positions[idx[1]][0] + posed.positions[idx[2]][0]) / 3.0,
+            (posed.positions[idx[0]][1] + posed.positions[idx[1]][1] + posed.positions[idx[2]][1]) / 3.0,
+            (posed.positions[idx[0]][2] + posed.positions[idx[1]][2] + posed.positions[idx[2]][2]) / 3.0,
+        ];
+        let lp_c = [
+            (mesh.corners[idx[0]].place[0] + mesh.corners[idx[1]].place[0] + mesh.corners[idx[2]].place[0]) / 3.0,
+            (mesh.corners[idx[0]].place[1] + mesh.corners[idx[1]].place[1] + mesh.corners[idx[2]].place[1]) / 3.0,
+            (mesh.corners[idx[0]].place[2] + mesh.corners[idx[1]].place[2] + mesh.corners[idx[2]].place[2]) / 3.0,
+        ];
+        check_point(wp_c, lp_c);
+        for &v in &idx {
+            check_point(posed.positions[v], mesh.corners[v].place);
+        }
+    }
+
+    if hits == 0 {
+        return None;
+    }
+    let span = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+    let pad = span.into_iter().fold(0.0f32, f32::max).max(0.05) * 0.08;
+    Some(rendom_model::FocusBox {
+        bounds_m: [lo.map(|v| v - pad), hi.map(|v| v + pad)],
+        weight: 2.5,
+    })
+}
+
+fn exec_put(rest: &[String], usage: &str) -> Result<(Value, Vec<String>), Error> {
+    let started = std::time::Instant::now();
+    let mut paint_path: Option<PathBuf> = None;
+    let mut from_dir: Option<PathBuf> = None;
+    let mut out_scene: Option<PathBuf> = None;
+    let mut things: Vec<String> = Vec::new();
+    let mut atlas_size: u32 = 1024;
+
+    let mut it = rest.iter();
+    while let Some(word) = it.next() {
+        match word.as_str() {
+            "--json" => continue,
+            "--from" => {
+                let v = it.next().ok_or_else(|| usage_error("--from requires a folder", usage))?;
+                from_dir = Some(PathBuf::from(v));
+            }
+            "--out-scene" => {
+                let v = it.next().ok_or_else(|| usage_error("--out-scene requires a file path", usage))?;
+                out_scene = Some(PathBuf::from(v));
+            }
+            "--thing" => {
+                let v = it.next().ok_or_else(|| usage_error("--thing requires an object or group name", usage))?;
+                things.push(v.clone());
+            }
+            "--atlas" => {
+                let v = it.next().ok_or_else(|| usage_error("--atlas requires pixels", usage))?;
+                atlas_size = v.parse::<u32>().map_err(|_| {
+                    usage_error(format!("--atlas \"{v}\" must be an integer"), usage)
+                })?;
+                if !(64..=4096).contains(&atlas_size) {
+                    return Err(usage_error("--atlas must be between 64 and 4096", usage));
+                }
+            }
+            w if w.starts_with("--") => {
+                return Err(usage_error(format!("unknown flag \"{w}\""), usage));
+            }
+            w => {
+                if paint_path.is_some() {
+                    return Err(usage_error(format!("unexpected positional argument \"{w}\""), usage));
+                }
+                paint_path = Some(PathBuf::from(w));
+            }
+        }
+    }
+
+    let paint_path = paint_path.ok_or_else(|| usage_error("missing required PAINT.png argument", usage))?;
+    let from_dir = from_dir.ok_or_else(|| usage_error("missing required --from DIR", usage))?;
+    let out_scene = out_scene.ok_or_else(|| usage_error("missing required --out-scene NEW.scene.json", usage))?;
+
+    let (session, session_dir) = PaintSession::load(&from_dir)?;
+    let scene_path = PathBuf::from(&session.scene);
+    let time_path = PathBuf::from(&session.time);
+
+    let abs_source = std::fs::canonicalize(&scene_path).unwrap_or_else(|_| scene_path.clone());
+    let out_parent = out_scene
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(out_parent).map_err(|e| {
+        Error::new(
+            Failure::Engine,
+            "shot_paint.write_failed",
+            format!("cannot create {}: {e}", out_parent.display()),
+            "check output directory permissions",
+        )
+    })?;
+    let abs_out_parent = std::fs::canonicalize(out_parent).unwrap_or_else(|_| out_parent.to_path_buf());
+    let abs_out = abs_out_parent.join(out_scene.file_name().unwrap_or_default());
+    if abs_out == abs_source {
+        return Err(Error::new(
+            Failure::Refused,
+            "shot_paint.same_scene",
+            "refusing to overwrite the source scene; --out-scene must be a new file",
+            "pass a different --out-scene path beside the source scene",
+        ));
+    }
+
+    let loaded_time = load_time(Some(&scene_path), Some(&time_path), usage)?;
+    let time = &loaded_time.time;
+    let loaded = load::scene(&scene_path, || Ok(time.strikes.clone()))?;
+    let scene = &loaded.scene;
+    let scene_dir = scene_path.parent().unwrap_or_else(|| Path::new("."));
+
+    let [w, h] = session.frame_size;
+    let n = (w as usize) * (h as usize);
+    let (_, _, _, orig_linear) = read_f32_buffer(&session_dir.join(&session.files.linear))?;
+    let (_, _, _, light_linear) = read_f32_buffer(&session_dir.join(&session.files.light_exr))?;
+    let (_, _, _, albedo_linear) = read_f32_buffer(&session_dir.join(&session.files.albedo_exr))?;
+    let (_, _, _, depth_m) = read_f32_buffer(&session_dir.join(&session.files.depth_exr))?;
+    let ids = read_ids_buffer(&session_dir.join(&session.files.ids_bin), n)?;
+    let (_, _, mask_rgba, _) = read_rgba8_png(&session_dir.join(&session.files.mask))?;
+    let mask: Vec<u8> = mask_rgba.chunks_exact(4).map(|p| p[0]).collect();
+
+    let is_styled_scene = scene.film.picture.is_some();
+    let (tile, diff_stats) = load_paint_diff_input(
+        &paint_path,
+        [w, h],
+        &session_dir.join(&session.files.clean),
+        Some(&session_dir.join(&session.files.frame)),
+        Some(&mask),
+        is_styled_scene,
+    )?;
+
+    if diff_stats.painted_pixels == 0 {
+        return Err(Error::new(
+            Failure::Refused,
+            "shot_paint.nothing_painted",
+            format!(
+                "no pixels in {} differed from captured {} inside the editable mask",
+                shown(&paint_path),
+                diff_stats.reference
+            ),
+            "paint visible strokes over clean.png or frame.png and retry",
+        ));
+    }
+
+    // Count painted pixels per object ID.
+    let mut painted_px_by_obj: BTreeMap<u32, usize> = BTreeMap::new();
+    for i in 0..n {
+        if tile.cover[i] > 1e-4 {
+            let oid = ids[i][0];
+            if oid != 0 {
+                *painted_px_by_obj.entry(oid).or_default() += 1;
+            }
+        }
+    }
+
+    let explicit_things = !things.is_empty();
+    let target_ids: Vec<u32> = if explicit_things {
+        expand_things(scene, &things)?
+    } else {
+        painted_px_by_obj.keys().copied().collect()
+    };
+
+    let open = Tick(session.tick);
+    let folder = scene_path.parent().unwrap_or_else(|| Path::new("."));
+    let snapshot = load::snapshot(scene, time, folder, Some(&scene_path))?;
+    let state = snapshot.film().state_at(open)?;
+    let post = if diff_stats.reference == "frame.png" {
+        session.film_post.to_post()
+    } else {
+        session.clean_post.to_post()
+    };
+
+    // Parse raw source scene JSON so every untouched field, track, and asset stays intact.
+    let raw_text = std::fs::read_to_string(&scene_path).map_err(|e| {
+        Error::new(
+            Failure::NotFound,
+            "shot_paint.missing_scene",
+            format!("cannot read {}: {e}", shown(&scene_path)),
+            "check the scene path recorded in paint.json",
+        )
+    })?;
+    let mut out_val: Value = serde_json::from_str(raw_text.trim_start_matches('\u{feff}')).map_err(|e| {
+        Error::new(
+            Failure::Refused,
+            "shot_paint.bad_scene",
+            format!("invalid source scene JSON: {e}"),
+            "fix the source scene JSON",
+        )
+    })?;
+
+    let stem = scene_file_stem(&out_scene);
+    let paint_folder_name = format!("{stem}_paint");
+    let paint_dir = out_parent.join(&paint_folder_name);
+
+    let mut painted_objects = Vec::new();
+    let mut skipped = Vec::new();
+    let mut updated_builds: BTreeMap<String, (String, String, bool)> = BTreeMap::new();
+
+    for obj_id in target_ids {
+        let Some(obj) = scene.objects.iter().find(|o| o.id().0 == obj_id) else {
+            continue;
+        };
+        let obj_name = obj.name.as_str();
+        let hit_px = painted_px_by_obj.get(&obj_id).copied().unwrap_or(0);
+
+        let mesh_file = match &obj.build {
+            Build::Mesh { file, .. } => file.clone(),
+            Build::Copies { .. } => {
+                let msg = format!(
+                    "\"{obj_name}\" uses copies, which share one model and cannot hold a unique paint map yet"
+                );
+                if explicit_things {
+                    return Err(Error::new(
+                        Failure::Refused,
+                        "shot_paint.unsupported_build",
+                        msg,
+                        "choose a static mesh object with --thing, or bake the copies to a static mesh first",
+                    ));
+                }
+                if hit_px > 0 {
+                    skipped.push(json!({
+                        "object": obj_name,
+                        "build_kind": "copies",
+                        "painted_pixels": hit_px,
+                        "reason": msg,
+                    }));
+                }
+                continue;
+            }
+            other => {
+                let kind = build_kind_label(other);
+                let msg = format!(
+                    "\"{obj_name}\" is a {kind} build, not a mesh, and cannot carry a UV paint map"
+                );
+                if explicit_things {
+                    return Err(Error::new(
+                        Failure::Refused,
+                        "shot_paint.unsupported_build",
+                        msg,
+                        "bake the form to a static mesh or choose a mesh object with --thing",
+                    ));
+                }
+                if hit_px > 0 {
+                    skipped.push(json!({
+                        "object": obj_name,
+                        "build_kind": kind,
+                        "painted_pixels": hit_px,
+                        "reason": msg,
+                    }));
+                }
+                continue;
+            }
+        };
+
+        if hit_px == 0 {
+            if explicit_things {
+                skipped.push(json!({
+                    "object": obj_name,
+                    "build_kind": "mesh",
+                    "reason": "no painted pixels landed on this object in the captured frame",
+                }));
+            }
+            continue;
+        }
+
+        let mesh_path = scene_dir.join(&mesh_file);
+        let orig_mesh = Mesh::read(&mesh_path)?;
+        if !orig_mesh.moments.is_empty() {
+            let msg = format!(
+                "\"{obj_name}\" is a multi-frame baked mesh sequence and is not supported by shot paint put yet"
+            );
+            if explicit_things {
+                return Err(Error::new(
+                    Failure::Refused,
+                    "shot_paint.unsupported_build",
+                    msg,
+                    "paint a static mesh object instead",
+                ));
+            }
+            skipped.push(json!({
+                "object": obj_name,
+                "build_kind": "mesh_sequence",
+                "painted_pixels": hit_px,
+                "reason": msg,
+            }));
+            continue;
+        }
+
+        let is_skinned = orig_mesh.skeleton.is_some();
+        let has_uv = orig_mesh.corners.iter().any(|c| c.uv != [0.0, 0.0]);
+        if is_skinned && !has_uv {
+            let msg = format!(
+                "skinned mesh \"{obj_name}\" has no UV coordinates and cannot be auto-unwrapped without changing skinning"
+            );
+            if explicit_things {
+                return Err(Error::new(
+                    Failure::Refused,
+                    "shot_paint.unsupported_build",
+                    msg,
+                    "unwrap UVs on the rigged model first, or paint a static mesh",
+                ));
+            }
+            skipped.push(json!({
+                "object": obj_name,
+                "build_kind": "skinned_mesh",
+                "painted_pixels": hit_px,
+                "reason": msg,
+            }));
+            continue;
+        }
+
+        let needs_unwrap = if !has_uv {
+            true
+        } else if !is_skinned && orig_mesh.pictures.is_empty() {
+            let audit = rendom_model::check(&orig_mesh, atlas_size.min(512));
+            audit.uv_faces < audit.triangles || audit.uv_overlap_pairs > 0
+        } else {
+            false
+        };
+
+        let (mut work_mesh, auto_unwrapped) = if needs_unwrap {
+            let posed_for_focus = pose_mesh_at(&orig_mesh, obj, &state, open)?;
+            let focus = painted_focus_box(
+                &orig_mesh,
+                &posed_for_focus,
+                &session,
+                &tile,
+                &depth_m,
+                &ids,
+                obj_id,
+            );
+            let weights = rendom_model::UnwrapWeights {
+                focus: focus.into_iter().collect(),
+                downweight_underside: false,
+            };
+            let padding = (atlas_size / 256).clamp(2, 8);
+            let (unwrapped, _) =
+                rendom_model::unwrap_in_memory(&orig_mesh, atlas_size, padding, &weights)?;
+            (unwrapped, true)
+        } else {
+            (orig_mesh, false)
+        };
+
+        // If the object has a `material.plain` scene look override, bake its plain colour/roughness
+        // into the painted copy's materials so switching it to `material.mesh` preserves its exact base look.
+        let mut clear_look_override = false;
+        if !is_skinned
+            && obj.look.as_str() != rendom_scene::OWN_COLOURS
+            && let Some(look_def) = scene.looks.get(&obj.look)
+            && look_def.kind.as_str() == "material.plain"
+        {
+            let col = look_def
+                .values
+                .get(&rendom_core::Name::new("colour").unwrap())
+                .filter(|v| v.len() >= 3)
+                .map(|v| [v[0], v[1], v[2], 1.0]);
+            let rough = look_def
+                .values
+                .get(&rendom_core::Name::new("roughness").unwrap())
+                .and_then(|v| v.first().copied());
+            let metal = look_def
+                .values
+                .get(&rendom_core::Name::new("metal").unwrap())
+                .and_then(|v| v.first().copied());
+            let glow = look_def
+                .values
+                .get(&rendom_core::Name::new("glow").unwrap())
+                .filter(|v| v.len() >= 3)
+                .map(|v| [v[0], v[1], v[2]]);
+            for mat in &mut work_mesh.materials {
+                if let Some(c) = col {
+                    mat.colour = c;
+                }
+                if let Some(r) = rough {
+                    mat.rough = r;
+                }
+                if let Some(m) = metal {
+                    mat.metal = m;
+                }
+                if let Some(g) = glow {
+                    mat.glow = g;
+                }
+            }
+            clear_look_override = true;
+        }
+
+        let posed = pose_mesh_at(&work_mesh, obj, &state, open)?;
+        let view = ProjectionView {
+            session: &session,
+            posed: &posed,
+            tile: &tile,
+            orig_linear: &orig_linear,
+            light_linear: &light_linear,
+            albedo_linear: &albedo_linear,
+            depth_m: &depth_m,
+            ids: &ids,
+            post,
+            target_object_id: obj_id,
+        };
+        let proj = project_skin_uv(
+            &[view],
+            &SkinProjectOptions {
+                atlas_size,
+                gutter_px: 8,
+                min_facing: 0.24,
+                full_facing: 0.46,
+                depth_tol_pixels: 3.0,
+                bare_fill: BareFill::Keep,
+                ..Default::default()
+            },
+        )?;
+        if proj.projected_texels == 0 {
+            skipped.push(json!({
+                "object": obj_name,
+                "build_kind": if is_skinned { "skinned_mesh" } else { "mesh" },
+                "painted_pixels": hit_px,
+                "reason": "painted pixels fell only on grazing or occluded faces",
+            }));
+            continue;
+        }
+
+        std::fs::create_dir_all(&paint_dir).map_err(|e| {
+            Error::new(
+                Failure::Engine,
+                "shot_paint.write_failed",
+                format!("cannot create {}: {e}", paint_dir.display()),
+                "check disk space and permissions",
+            )
+        })?;
+
+        let paint_png_name = format!("{obj_name}_paint.png");
+        let paint_png_path = paint_dir.join(&paint_png_name);
+        let paint_png_bytes = encode_rgba8_png(atlas_size, atlas_size, &proj.albedo_rgba)?;
+        rendom_paint::write_bytes_atomic(&paint_png_path, &paint_png_bytes)?;
+
+        let glb_name = format!("{obj_name}.glb");
+        let glb_path = paint_dir.join(&glb_name);
+        let src_is_glb = mesh_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("glb"));
+
+        // Track which materials actually have UV triangles so non-UV sub-parts on skinned meshes stay clean.
+        let mut mat_has_uv = vec![false; work_mesh.materials.len().max(1)];
+        for part in &work_mesh.parts {
+            let start = part.first as usize;
+            let end = (start + part.count as usize).min(work_mesh.triangles.len());
+            let has_part_uv = work_mesh.triangles[start..end].iter().any(|&[a, b, c]| {
+                work_mesh.corners[a as usize].uv != [0.0, 0.0]
+                    || work_mesh.corners[b as usize].uv != [0.0, 0.0]
+                    || work_mesh.corners[c as usize].uv != [0.0, 0.0]
+            });
+            if has_part_uv && (part.material as usize) < mat_has_uv.len() {
+                mat_has_uv[part.material as usize] = true;
+            }
+        }
+
+        let glb_bytes = if !auto_unwrapped && !clear_look_override && src_is_glb {
+            let src_bytes = std::fs::read(&mesh_path).map_err(|e| {
+                Error::new(
+                    Failure::NotFound,
+                    "shot_paint.missing_mesh",
+                    format!("cannot read {}: {e}", shown(&mesh_path)),
+                    "check that the source mesh file exists",
+                )
+            })?;
+            let patched = rendom_model::append_paint_to_glb(
+                &src_bytes,
+                &paint_png_bytes,
+                &paint_png_name,
+                Some(&mat_has_uv),
+            )?;
+            rendom_paint::write_bytes_atomic(&glb_path, &patched)?;
+            patched
+        } else {
+            let pic_idx = work_mesh.pictures.len() as u32;
+            work_mesh.pictures.push(Picture {
+                name: paint_png_name.clone(),
+                size: [atlas_size; 2],
+                pixels: proj.albedo_rgba.clone(),
+            });
+            for (mi, mat) in work_mesh.materials.iter_mut().enumerate() {
+                if auto_unwrapped || mat_has_uv.get(mi).copied().unwrap_or(true) {
+                    mat.paint_picture = Some(Paint {
+                        picture: pic_idx,
+                        beyond: [Beyond::Hold, Beyond::Hold],
+                    });
+                }
+            }
+            rendom_model::write(&glb_path, &work_mesh)?;
+            std::fs::read(&glb_path).map_err(|e| {
+                Error::new(
+                    Failure::Engine,
+                    "shot_paint.write_failed",
+                    format!("cannot read back {}: {e}", shown(&glb_path)),
+                    "check disk space",
+                )
+            })?
+        };
+
+        let digest_str = Digest::of(&glb_bytes).to_string();
+        let rel_glb = format!("{paint_folder_name}/{glb_name}");
+        let rel_png = format!("{paint_folder_name}/{paint_png_name}");
+        updated_builds.insert(
+            obj_name.to_owned(),
+            (rel_glb.clone(), digest_str.clone(), clear_look_override),
+        );
+        painted_objects.push(json!({
+            "object": obj_name,
+            "mesh": rel_glb,
+            "paint_map": rel_png,
+            "digest": digest_str,
+            "atlas_size": atlas_size,
+            "auto_unwrapped": auto_unwrapped,
+            "skinned": is_skinned,
+            "painted_pixels": hit_px,
+            "projected_texels": proj.projected_texels,
+            "occupied_texels": proj.occupied_texels,
+            "painted_share": proj.painted_share,
+            "bare_share": proj.bare_share,
+        }));
+    }
+
+    if painted_objects.is_empty() {
+        return Err(Error::new(
+            Failure::Refused,
+            "shot_paint.nothing_painted",
+            "no paint landed on any supported mesh surface",
+            "ensure painted pixels cover front-facing static meshes (or UV-mapped rigs) inside the session mask",
+        ));
+    }
+
+    if let Some(arr) = out_val.get_mut("objects").and_then(Value::as_array_mut) {
+        for item in arr.iter_mut() {
+            let Some(name) = item.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some((rel_glb, digest_str, clear_look)) = updated_builds.get(name) {
+                if let Some(build) = item.get_mut("build").and_then(Value::as_object_mut) {
+                    build.insert("file".into(), json!(rel_glb));
+                    build.insert("digest".into(), json!(digest_str));
+                }
+                if *clear_look && let Some(obj_map) = item.as_object_mut() {
+                    obj_map.remove("look");
+                    obj_map.remove("material");
+                }
+            }
+        }
+    }
+
+    let out_bytes = serde_json::to_vec_pretty(&out_val).map_err(|e| {
+        Error::new(
+            Failure::Engine,
+            "shot_paint.write_failed",
+            format!("failed to serialize output scene JSON: {e}"),
+            "report this engine bug",
+        )
+    })?;
+    rendom_paint::write_bytes_atomic(&out_scene, &out_bytes)?;
+
+    let elapsed_s = started.elapsed().as_secs_f64();
+    let abs_scene_dir = std::fs::canonicalize(scene_dir).unwrap_or_else(|_| scene_dir.to_path_buf());
+    let mut warnings = Vec::new();
+    if abs_out_parent != abs_scene_dir {
+        warnings.push(
+            "out-scene is in a different folder than the source scene; unmodified relative paths in the scene resolve relative to out-scene's folder",
+        );
+    }
+
+    Ok((
+        json!({
+            "out_scene": shown(&out_scene),
+            "source_scene": shown(&scene_path),
+            "source_untouched": true,
+            "paint_dir": shown(&paint_dir),
+            "atlas_size": atlas_size,
+            "styled_scene": is_styled_scene,
+            "reference_frame": diff_stats.reference,
+            "changed_pixels": diff_stats.changed_pixels,
+            "painted_pixels": diff_stats.painted_pixels,
+            "painted_objects": painted_objects,
+            "skipped": skipped,
+            "warnings": warnings,
+            "elapsed_s": (elapsed_s * 1000.0).round() / 1000.0,
+        }),
+        vec![format!(
+            "rendom frame --scene {} --at {}f --quality fast",
+            shown(&out_scene),
+            session.frame
         )],
     ))
 }

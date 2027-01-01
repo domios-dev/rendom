@@ -1209,14 +1209,11 @@ pub fn run_scene_bake(opts: &SceneBakeOptions) -> Answer {
             }
         }
         if !shared.is_empty() {
+            let snapshot = load::snapshot(scene, &time, folder, Some(&source))?;
             asked = bake_shared(
                 &mut baked,
                 shared,
-                Film {
-                    scene,
-                    time: &time,
-                    folder,
-                },
+                snapshot.film(),
                 &ticks,
                 &world_views,
                 &per_tick_views,
@@ -1296,19 +1293,9 @@ pub fn run_scene_bake(opts: &SceneBakeOptions) -> Answer {
         .as_deref()
         .map(|at| {
             let frame_number = resolve_frame(at, &time)?;
-            measure(
-                Film {
-                    scene: &sized,
-                    time: &time,
-                    folder,
-                },
-                Film {
-                    scene: &loaded_baked.scene,
-                    time: &time,
-                    folder,
-                },
-                frame_number,
-            )
+            let before = load::snapshot(&sized, &time, folder, Some(&source))?;
+            let after = load::snapshot(&loaded_baked.scene, &time, folder, Some(&output))?;
+            measure(before.film(), after.film(), frame_number)
         })
         .transpose()?;
     let answer = json!({
@@ -1413,12 +1400,13 @@ fn bake_local(
         if let Some(file) = &shape.file {
             // Only acquire GPU when the shape actually requires a GPU shader.
             let gpu = open_gpu()?;
+            let snapshot = load::snapshot(scene, time, folder, None)?;
             let mut fields = Vec::with_capacity(pending.len());
             let mut sources = Vec::new();
             for &step_idx in &pending {
                 let (_, tick, ref values) = steps[step_idx];
                 let source = alone(&shape_source(&shape, &folder.join(file), values, object.size, seed))?;
-                let field = Field::of_file(&gpu, Film { scene, time, folder }, &source.0, tick)?;
+                let field = Field::of_file(&gpu, snapshot.film(), &source.0, tick)?;
                 files.extend(
                     rendom_sim::Distances::files(&field)
                         .into_iter()

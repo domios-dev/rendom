@@ -8,7 +8,6 @@ use crate::load;
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_core::{Envelope, Error, Failure, Name};
 use rendom_layout::{nearest_names, object_world_box};
-use rendom_render::Film;
 use rendom_scene::{Build, Object, Scene};
 use rendom_sim::stored::{FOLDER, home};
 use rendom_sim::{Distances, Simulation, bake, estimate, simulations};
@@ -126,7 +125,8 @@ fn answer(words: &Words) -> Answer {
         let said = estimate(scene, &time, folder)?.into_iter();
         said.filter(|one| only.as_ref().is_none_or(|only| one.name == *only)).map(|one| json!(one)).collect()
     } else {
-        let film = Film { scene, time: &time, folder };
+        let snapshot = crate::load::snapshot(scene, &time, folder, Some(&path))?;
+        let film = snapshot.film();
         let mut field = |tick| {
             let gpu = open_gpu()?;
             Ok(Box::new(rendom_render::field::Field::new(&gpu, film, tick)?) as Box<dyn Distances>)

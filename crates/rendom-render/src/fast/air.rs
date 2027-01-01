@@ -9,11 +9,17 @@
 //! Strictly opt-in: compiled and dispatched only when `rendom_look::uses_volumetric_air(scene)`
 //! is true, leaving existing scenes bit-for-bit untouched.
 
+use super::kernels::{NamedKernels, ShaderBatch};
 use super::mould::VolumeAssets;
+use super::light::FastShadeParams;
+use super::light_grid::LightGridBinding;
+use super::surfaces::SurfaceFrame;
+use super::{Bind, Fast, FrameData};
 use crate::shaders::Shaders;
 use crate::simple::geometry::Geometry;
+use crate::wake::{AirObstacle, MAX_AIR_OBSTACLES};
 use rendom_core::math::{Vec3, add, rotate};
-use rendom_core::{Error, Failure, Strikes, Tick};
+use rendom_core::{Error, Failure};
 use rendom_geometry::RasterData;
 use rendom_gpu::{
     BlendMode, ClearColor, CompareOp, Device, Filter, Format, GraphicsPipeline,
@@ -21,7 +27,7 @@ use rendom_gpu::{
 };
 use rendom_graph::{BufferId, DrawBuilder, Graph as Passes, ImageId, Runner};
 use rendom_look::{FastStage, Look, with_library};
-use rendom_scene::{Build, FrameState, Scene, WorldBox, object_pose_at, turn_from_angles};
+use rendom_scene::{Build, Film, FrameState, Scene};
 use rendom_shader::{ShaderSource, Stage};
 use std::path::Path;
 
@@ -65,19 +71,6 @@ pub(crate) struct AirVolumeGpu {
     pub ember_params: [f32; 4],
     pub extra_meta: [u32; 4],
 }
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::NoUninit)]
-pub(crate) struct AirObstacleGpu {
-    pub pos_radius: [f32; 4],
-    pub vel_height: [f32; 4],
-}
-
-/// Maximum obstacle + swept-wake trail nodes generating stateless fog parting and Karman swirls.
-const MAX_AIR_OBSTACLES: usize = 64;
-
-/// Deterministic past-time offsets (seconds) sampled per moving figure to build a stateless wake trail.
-const WAKE_TRAIL_AGES: [f32; 10] = [0.0, 0.28, 0.58, 0.92, 1.30, 1.72, 2.20, 2.75, 3.35, 4.00];
 
 /// One spine segment of an alpha-blended volumetric air ribbon sheet (crest sand plume or ground sand snake).
 #[repr(C)]
@@ -205,12 +198,12 @@ impl FroxelAir {
         ]
     }
 
-    pub(crate) fn push_sources(
+    pub(super) fn push_sources(
         shaders: &Shaders,
         look: &Look<'_>,
         use_light_grid: bool,
         has_spot_beams: bool,
-        batch: &mut Vec<ShaderSource>,
+        batch: &mut ShaderBatch,
     ) -> Result<(), Error> {
         let inject = look.fast_air_source(shaders.engine("fast/froxel_inject.slang"));
         let light = look
@@ -231,39 +224,39 @@ impl FroxelAir {
         let cmarch = look.fast_air_source(shaders.engine("fast/cloud_march.slang"));
         let cfilter = with_library(shaders.engine("fast/cloud_filter.slang"));
 
-        batch.push(inject);
-        batch.push(light);
-        batch.push(filter);
-        batch.push(march);
-        batch.push(noise0);
-        batch.push(noise1);
-        batch.push(terr0);
-        batch.push(terr1);
-        batch.push(cshadow);
-        batch.push(cmarch);
-        batch.push(cfilter);
+        batch.push("froxel inject", inject);
+        batch.push("froxel light", light);
+        batch.push("froxel filter", filter);
+        batch.push("froxel march", march);
+        batch.push("cloud noise base", noise0);
+        batch.push("cloud noise detail", noise1);
+        batch.push("terrain height trace", terr0);
+        batch.push("terrain hollowness", terr1);
+        batch.push("cloud shadow", cshadow);
+        batch.push("cloud march", cmarch);
+        batch.push("cloud filter", cfilter);
         Ok(())
     }
 
-    pub(crate) fn init(
+    pub(super) fn init(
         gpu: &Device,
         shaders: &mut Shaders,
         _look: &Look<'_>,
         scene: &Scene,
         folder: &Path,
-        compiled: &mut impl Iterator<Item = Kernel>,
+        compiled: &mut NamedKernels,
     ) -> Result<Self, Error> {
-        let inject = compiled.next().expect("froxel inject");
-        let light = compiled.next().expect("froxel light");
-        let filter = compiled.next().expect("froxel filter");
-        let march = compiled.next().expect("froxel march");
-        let noise0 = compiled.next().expect("cloud noise base");
-        let noise1 = compiled.next().expect("cloud noise detail");
-        let terrain_trace = compiled.next().expect("terrain height trace");
-        let terrain_hollow = compiled.next().expect("terrain hollowness");
-        let cloud_shadow = compiled.next().expect("cloud shadow");
-        let cloud_march = compiled.next().expect("cloud march");
-        let cloud_filter = compiled.next().expect("cloud filter");
+        let inject = compiled.take("froxel inject");
+        let light = compiled.take("froxel light");
+        let filter = compiled.take("froxel filter");
+        let march = compiled.take("froxel march");
+        let noise0 = compiled.take("cloud noise base");
+        let noise1 = compiled.take("cloud noise detail");
+        let terrain_trace = compiled.take("terrain height trace");
+        let terrain_hollow = compiled.take("terrain hollowness");
+        let cloud_shadow = compiled.take("cloud shadow");
+        let cloud_march = compiled.take("cloud march");
+        let cloud_filter = compiled.take("cloud filter");
 
         let gpu_err = |e: rendom_gpu::Error| Error::new(Failure::Engine, "air.gpu", e.message, e.next_step);
         let [ribbon_vs_src, ribbon_fs_src] = Self::ribbon_sources(shaders);
@@ -378,8 +371,7 @@ impl FroxelAir {
     pub(crate) fn record(
         &self,
         passes: &mut Passes,
-        scene: &Scene,
-        strikes: &Strikes,
+        film: Film<'_>,
         geometry: &Geometry,
         state: &FrameState,
         size: [u32; 2],
@@ -391,7 +383,8 @@ impl FroxelAir {
         sparams: &impl bytemuck::NoUninit,
         light_grid: Option<&super::light_grid::LightGridBinding>,
     ) -> Result<FroxelOutputs, Error> {
-        let packed = pack_volumes(scene, strikes, geometry, state, &self.assets)?;
+        let scene = film.scene;
+        let packed = pack_volumes(film, geometry, state, &self.assets)?;
 
         let global_fog = scene.looks.iter().any(|(name, look)| {
             matches!(look.kind.as_str(), "air.fog" | "air.cold_fog")
@@ -496,7 +489,7 @@ impl FroxelAir {
             upload_buf(
                 passes,
                 "air obstacles",
-                bytemuck::bytes_of(&AirObstacleGpu {
+                bytemuck::bytes_of(&AirObstacle {
                     pos_radius: [0.0; 4],
                     vel_height: [0.0; 4],
                 }),
@@ -918,7 +911,7 @@ struct PackedVolumes {
     volumes: Vec<AirVolumeGpu>,
     paths: Vec<[f32; 4]>,
     outlines: Vec<[f32; 2]>,
-    obstacles: Vec<AirObstacleGpu>,
+    obstacles: Vec<AirObstacle>,
     ribbon_segs: Vec<AirRibbonSegGpu>,
     max_near_extent: f32,
     has_froxel_volume: bool,
@@ -930,16 +923,15 @@ struct PackedVolumes {
 }
 
 fn pack_volumes(
-    scene: &Scene,
-    strikes: &Strikes,
+    film: Film<'_>,
     geometry: &Geometry,
     state: &FrameState,
     assets: &VolumeAssets,
 ) -> Result<PackedVolumes, Error> {
+    let scene = film.scene;
     let mut volumes = Vec::new();
     let mut paths = Vec::new();
     let mut outlines = Vec::new();
-    let mut obstacles = Vec::new();
     let mut ribbon_segs = Vec::new();
     let mut max_extent: f32 = 80.0;
     let mut has_froxel_volume = false;
@@ -1164,121 +1156,9 @@ fn pack_volumes(
         [0.0; 4]
     };
 
-    // Collect solid figure & wind-wake obstacle capsules for potential-flow parting + Karman lee wake!
-    let mut wake_names: Vec<String> = Vec::new();
-    if let Some(w) = &scene.wind {
-        for src in &w.settings().sources {
-            match src {
-                rendom_scene::wind::Source::Wake { object, .. } => {
-                    for n in object.names() {
-                        wake_names.push(n.clone());
-                    }
-                }
-                rendom_scene::wind::Source::Shelter { object } => wake_names.push(object.clone()),
-                rendom_scene::wind::Source::ObstacleEddies { obstacle } => {
-                    wake_names.push(obstacle.clone());
-                }
-                _ => {}
-            }
-        }
-    }
-    let now_sec = state.tick.seconds() as f32;
-    let eval_world_box_at = |obj: &rendom_scene::Object, sec: f32| -> WorldBox {
-        let tick = Tick((f64::from(sec.max(0.0)) * 48_000.0).round() as i64);
-        if let Ok(Some(pose)) = object_pose_at(obj, strikes, tick) {
-            let turn = turn_from_angles(pose.yaw, pose.pitch, pose.roll);
-            let base = obj.body();
-            let size = [
-                base[0] * pose.scale[0],
-                base[1] * pose.scale[1],
-                base[2] * pose.scale[2],
-            ];
-            return WorldBox {
-                middle: pose.pos,
-                turn,
-                size,
-            };
-        }
-        if (sec - now_sec).abs() < 1e-4 {
-            if let Some(wb) = state
-                .objects
-                .iter()
-                .find(|s| s.name == obj.name)
-                .and_then(|s| s.space().ok())
-            {
-                return wb;
-            }
-        }
-        WorldBox {
-            middle: obj.at,
-            turn: obj.turn(),
-            size: obj.body(),
-        }
-    };
-
-    for obj in scene.by_name() {
-        if obj.hidden || obstacles.len() >= MAX_AIR_OBSTACLES {
-            continue;
-        }
-        if obj.class == "air" || matches!(obj.build, Build::Volume { .. } | Build::Points { .. }) {
-            continue;
-        }
-        let is_person = obj.class == "person";
-        let is_wake = wake_names.iter().any(|n| n == obj.name.as_str());
-        if !is_person && !is_wake {
-            continue;
-        }
-        let wb_now = eval_world_box_at(obj, now_sec);
-        let radius = (0.5 * wb_now.size[0].max(wb_now.size[1])).clamp(0.38, 12.0);
-        let height = wb_now.size[2].max(0.5);
-
-        let foot_at = |sec: f32| -> Vec3 {
-            let wb = eval_world_box_at(obj, sec);
-            if let Some(root_foot) = geometry.actor_root_world_at(obj.name.as_str(), state, wb, sec) {
-                return root_foot;
-            }
-            [wb.middle[0], wb.middle[1], wb.middle[2] - 0.5 * wb.size[2]]
-        };
-
-        let p_now = foot_at(now_sec);
-        // Check if this figure actually moves (either via keys or skinned root motion) before emitting a full trail.
-        let p_prev = foot_at((now_sec - 0.35).max(0.0));
-        let p_earlier = foot_at((now_sec - 1.50).max(0.0));
-        let moved = ((p_now[0] - p_prev[0]).hypot(p_now[1] - p_prev[1]) > 0.01)
-            || ((p_now[0] - p_earlier[0]).hypot(p_now[1] - p_earlier[1]) > 0.02);
-
-        if moved && obstacles.len() + WAKE_TRAIL_AGES.len() <= MAX_AIR_OBSTACLES {
-            let mut trail_pts = [[0.0f32; 3]; WAKE_TRAIL_AGES.len()];
-            for (k, &age) in WAKE_TRAIL_AGES.iter().enumerate() {
-                trail_pts[k] = foot_at((now_sec - age).max(0.0));
-            }
-            for (k, &age) in WAKE_TRAIL_AGES.iter().enumerate() {
-                let (vx, vy) = if k + 1 < WAKE_TRAIL_AGES.len() {
-                    let dt = (WAKE_TRAIL_AGES[k + 1] - age).max(0.05);
-                    (
-                        (trail_pts[k][0] - trail_pts[k + 1][0]) / dt,
-                        (trail_pts[k][1] - trail_pts[k + 1][1]) / dt,
-                    )
-                } else {
-                    let dt = (age - WAKE_TRAIL_AGES[k - 1]).max(0.05);
-                    (
-                        (trail_pts[k - 1][0] - trail_pts[k][0]) / dt,
-                        (trail_pts[k - 1][1] - trail_pts[k][1]) / dt,
-                    )
-                };
-                let p = trail_pts[k];
-                obstacles.push(AirObstacleGpu {
-                    pos_radius: [p[0], p[1], p[2], radius],
-                    vel_height: [vx, vy, age, height],
-                });
-            }
-        } else {
-            obstacles.push(AirObstacleGpu {
-                pos_radius: [p_now[0], p_now[1], p_now[2], radius],
-                vel_height: [0.0, 0.0, 0.0, height],
-            });
-        }
-    }
+    let obstacles = crate::wake::obstacles(film, state, |obj, wb, sec, clip| {
+        geometry.actor_root_world_at(obj.name.as_str(), state, wb, sec, clip)
+    })?;
 
     Ok(PackedVolumes {
         volumes,
@@ -1294,4 +1174,140 @@ fn pack_volumes(
         terrain_bounds,
         terrain_z: if need_terrain { terr_z } else { [-500.0, 2000.0] },
     })
+}
+
+const SHAFT_COLUMN_BYTES: u64 = 32;
+
+pub(super) struct Air {
+    pub(super) shaft_grid: Option<[Kernel; 2]>,
+    pub(super) cold_columns: Option<[Kernel; 2]>,
+    pub(super) froxel_air: Option<FroxelAir>,
+    pub(super) froxel_dummy: Option<FroxelDummy>,
+}
+
+
+pub(super) fn column_sources(
+    shaders: &Shaders, look: &Look<'_>, key_shafts: bool, cold_columns: bool, batch: &mut ShaderBatch,
+) -> Result<(), Error> {
+        if key_shafts {
+            let shaft_src = shaders.engine("fast/shafts.slang");
+            batch.push(
+                "shaft march",
+                look.fast_shaft_source(
+                    shaft_src
+                        .clone()
+                        .define("CUTS", 0u32)
+                        .define("SHAFT_FILTER", 0),
+                )?,
+            );
+            batch.push("shaft filter", with_library(shaft_src.define("SHAFT_FILTER", 1)));
+        }
+        if cold_columns {
+            let cold = shaders.engine("fast/cold_fog.slang");
+            for (name, bounds) in [("cold bounds", 1), ("cold march", 0)] {
+                batch.push(name, look.fast_air_source(cold.clone().define("COLD_BOUNDS", bounds)));
+            }
+        }
+
+    Ok(())
+}
+
+impl Fast<'_> {
+    pub(super) fn record_air_columns(
+        &self, passes: &mut Passes, data: &FrameData<'_>, surfaces: &SurfaceFrame,
+        sparams_primary: &FastShadeParams,
+    ) -> [BufferId; 2] {
+        let FrameData { moment, raster, rest, stage } = *data;
+        let hits = surfaces.hits;
+        let size = moment.size;
+        let key_shafts = self.air.shaft_grid.as_ref().filter(|_| sparams_primary.shaft_grid != 0);
+        let shaft_columns = if let Some([march, filter]) = key_shafts {
+            let size = size.map(|n| n.div_ceil(4));
+            let bytes = u64::from(size[0]) * u64::from(size[1]) * 2 * SHAFT_COLUMN_BYTES;
+            let raw = passes.temp_buffer("shaft columns", bytes);
+            let filtered = passes.temp_buffer("filtered shaft columns", bytes);
+            Bind::new(passes, "fast shaft march", march)
+                .constants("frame", &stage.frame)
+                .constants("sparams", sparams_primary)
+                .fog_wind(stage.fog_wind)
+                .read("hits", hits)
+                .read("stage", stage.stage)
+                .read("rest", rest)
+                .read("copy_rest", stage.copies)
+                .read("planes", raster.planes)
+                .read("landed", raster.landed)
+                .read("flying", raster.flying)
+                .cut_rays(raster)
+                .read("film_values", stage.film_air)
+                .write("shaft_output", raw)
+                .threads(size);
+            Bind::new(passes, "fast shaft filter", filter)
+                .constants("frame", &stage.frame)
+                .read("shaft_input", raw)
+                .write("shaft_output", filtered)
+                .threads(size);
+            filtered
+        } else {
+            hits // No reads of the shaft binding when the grid is inactive.
+        };
+        let cold_columns = if let Some([bounds, march]) =
+            self.air.cold_columns.as_ref().filter(|_| stage.cold_fog)
+        {
+            let size = size.map(|n| n.div_ceil(4));
+            let ground = passes.temp_buffer("cold fog ground bounds", 12 * 12 * 8);
+            let columns =
+                passes.temp_buffer("cold fog columns", u64::from(size[0]) * u64::from(size[1]) * 32);
+            Bind::new(passes, "fast cold bounds", bounds)
+                .constants("frame", &stage.frame)
+                .fog_wind(stage.fog_wind)
+                .read("stage", stage.stage)
+                .write("coarse_out", ground)
+                .threads([12, 12]);
+            Bind::new(passes, "fast cold march", march)
+                .constants("frame", &stage.frame)
+                .fog_wind(stage.fog_wind)
+                .read("stage", stage.stage)
+                .read("hits", hits)
+                .read("coarse_in", ground)
+                .write("cold_output", columns)
+                .threads(size);
+            columns
+        } else {
+            hits
+        };
+
+        [shaft_columns, cold_columns]
+    }
+
+    pub(super) fn record_froxels(
+        &self, passes: &mut Passes, data: &FrameData<'_>, surfaces: &SurfaceFrame,
+        sparams_primary: &FastShadeParams, lg_binding: Option<&LightGridBinding>,
+    ) -> Result<FroxelOutputs, Error> {
+        let FrameData { moment, raster, stage, .. } = *data;
+        let SurfaceFrame { cam, hits, .. } = *surfaces;
+        let size = moment.size;
+        let state = moment.state;
+        let froxel_out = match &self.air.froxel_air {
+            Some(froxel) => froxel.record(
+                passes,
+                self.film,
+                &self.geometry,
+                state,
+                size,
+                cam.forward,
+                &cam,
+                stage,
+                raster,
+                hits,
+                sparams_primary,
+                lg_binding,
+            )?,
+            None => self.air.froxel_dummy
+                .as_ref()
+                .expect("froxel dummy allocated when froxel_air is None")
+                .outputs(passes),
+        };
+
+        Ok(froxel_out)
+    }
 }

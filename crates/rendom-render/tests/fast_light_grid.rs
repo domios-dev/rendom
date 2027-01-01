@@ -79,7 +79,7 @@ fn light_grid_thin_wall_no_leak_and_film_determinism() {
     assert_eq!(before.len(), 1);
     assert_eq!(before[0].state, ZoneState::Missing);
 
-    let film_dark = Film { scene: &scene_dark, time: &time, folder: folder.path() };
+    let film_dark = Film { scene: &scene_dark, time: &time, folder: folder.path(), rows: None };
     let mut r_dark = Renderer::new(&GPU, film_dark, &quality).unwrap();
     let baked = r_dark.bake_light_zones(0, None).unwrap();
     assert_eq!(baked[0].state, ZoneState::Fresh);
@@ -99,7 +99,7 @@ fn light_grid_thin_wall_no_leak_and_film_determinism() {
     //    alone vs in a sequence of frames.
     let scene_lit = Scene::read("scene.json", &make_split(-1.5).to_string()).unwrap();
     assert_eq!(check_light_zones(&scene_lit, folder.path())[0].state, ZoneState::Fresh);
-    let film_lit = Film { scene: &scene_lit, time: &time, folder: folder.path() };
+    let film_lit = Film { scene: &scene_lit, time: &time, folder: folder.path(), rows: None };
     let mut r_lit_a = Renderer::new(&GPU, film_lit, &quality).unwrap();
     let s0 = r_lit_a.start(0).unwrap();
     let f0_alone = r_lit_a.finish(s0).unwrap().picture.pixels().as_u8().unwrap().to_vec();
@@ -182,7 +182,7 @@ fn light_grid_emissive_room_smooth_and_staleness_lifecycle() {
     assert!(proposed[0].probes > 100 && proposed[0].vram_bytes > 0 && proposed[0].est_bake_s > 0.0);
 
     // 2. Bake hall zone and render: smooth warm bounce on back wall with no blocky 9x9 square jumps!
-    let film = Film { scene: &scene, time: &time, folder: folder.path() };
+    let film = Film { scene: &scene, time: &time, folder: folder.path(), rows: None };
     let mut r = Renderer::new(&GPU, film, &quality).unwrap();
     let st = r.bake_light_zones(0, Some("hall")).unwrap();
     assert_eq!(st[0].state, ZoneState::Fresh);
@@ -245,7 +245,7 @@ fn light_grid_emissive_room_smooth_and_staleness_lifecycle() {
         ZoneState::Stale,
         "moving a static glowing panel must mark the baked zone stale"
     );
-    let film_stale = Film { scene: &scene_stale, time: &time, folder: folder.path() };
+    let film_stale = Film { scene: &scene_stale, time: &time, folder: folder.path(), rows: None };
     let mut r_stale = Renderer::new(&GPU, film_stale, &quality).unwrap();
     let ss = r_stale.start(0).unwrap();
     let _ = r_stale.finish(ss).unwrap();
@@ -284,7 +284,7 @@ fn froxel_narrow_spot_beam_is_smooth_and_deterministic() {
     });
 
     let scene = Scene::read("scene.json", &spec.to_string()).unwrap();
-    let film = Film { scene: &scene, time: &time, folder: folder.path() };
+    let film = Film { scene: &scene, time: &time, folder: folder.path(), rows: None };
     let mut r = Renderer::new(&GPU, film, &quality).unwrap();
     let s0 = r.start(0).unwrap();
     let px0 = r.finish(s0).unwrap().picture.pixels().as_u8().unwrap().to_vec();

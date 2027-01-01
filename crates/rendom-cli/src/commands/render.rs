@@ -7,11 +7,11 @@
 //! completion report, only after its file reaches its final name on disk.
 
 use crate::commands::{
-    default_job_dir_for_scene, default_out_dir, format_extension, frame_file_path, load_time, log,
-    of_job, of_output, parse_range, read_job_manifest, read_scene_revision, shown, total_frames, usage_error,
+    default_job_dir_for_scene, default_out_dir, format_extension, frame_file_path, log,
+    of_job, of_output, parse_range, read_job_manifest, shown, total_frames, usage_error,
 };
 use crate::commands::draw::resolve_quality;
-use crate::commands::drawn::{Drawn, OtherEngine, identities, kept, ranges, verify_existing_frame};
+use crate::commands::drawn::{Drawn, OtherEngine, kept, ranges, verify_existing_frame};
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_check::{IntegrityConfig, check_frame};
 use rendom_core::{Envelope, Error, Failure};
@@ -972,14 +972,9 @@ fn tell_fast_limits(data: &mut Value, scene: &rendom_scene::Scene, quality: &Qua
 
 fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec<String>), Error> {
     let wall_start = Instant::now();
-    let read_time = || load_time(Some(&asked.scene), asked.time.as_deref(), usage);
-    let loaded = load::scene(&asked.scene, || Ok(read_time()?.time.strikes))?;
-    let scene = &loaded.scene;
-    let loaded_time = read_time()?;
-    let time = &loaded_time.time;
-    if let Some(err) = Error::all(scene.check_time(time)) {
-        return Err(err);
-    }
+    let (snapshot, loaded, loaded_time) = load::snapshot_file(&asked.scene, asked.time.as_deref(), usage)?;
+    let film = snapshot.film();
+    let Film { scene, time, folder, .. } = film;
     let quality = resolve_quality(Some(quality_name), asked.samples)?.for_frame(scene.frame);
     if let Some(err) = Error::all(quality.check(scene)) {
         return Err(err);
@@ -1024,6 +1019,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
             asked,
             video_path,
             &loaded,
+            film,
             quality_name,
             &quality,
             &loaded_time,
@@ -1078,12 +1074,6 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         ),
     );
 
-    let folder = asked.scene.parent().unwrap_or(Path::new("."));
-    let film = Film {
-        scene,
-        time,
-        folder,
-    };
     let intervals = load::frame_tick_intervals(scene, time, start_frame..end_frame);
     let mut renderer = render::with_moment_ticks(&intervals, || Renderer::new(&gpu, film, &quality))?;
     for note in renderer.notes() {
@@ -1108,7 +1098,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
     let shaders = renderer.shaders().to_vec();
     log("shader", format!("{}, from {} files", crate::still::cost_of(renderer.costs()), shaders.len()));
 
-    let identities = identities(scene, time, &shaders, renderer.caches(), &renderer.pictures(), &quality, start_frame..end_frame)?;
+    let identities = super::drawn::film_identities(film, &shaders, renderer.caches(), &renderer.pictures(), &quality, start_frame..end_frame)?;
     let frame_specs = (start_frame..end_frame).zip(identities);
     let frame_specs = frame_specs.map(|(frame, own)| FrameSpec::new(frame, kept(&own))).collect();
 
@@ -1141,7 +1131,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         &loaded_time,
         start_frame,
         end_frame,
-        read_scene_revision(&asked.scene),
+        snapshot.revision(),
         &shaders,
     )?;
 
@@ -1646,6 +1636,7 @@ fn execute_video_pipe(
     asked: &Asked,
     video_path: &Path,
     loaded: &Loaded,
+    film: Film<'_>,
     quality_name: &str,
     quality: &Quality,
     loaded_time: &crate::commands::LoadedTime,
@@ -1653,8 +1644,7 @@ fn execute_video_pipe(
     end_frame: u32,
     wall_start: Instant,
 ) -> Result<(Value, Vec<String>), Error> {
-    let scene = &loaded.scene;
-    let time = &loaded_time.time;
+    let Film { scene, time, folder, .. } = film;
     let frame_count = end_frame - start_frame;
     let [width, height] = quality.size;
 
@@ -1699,12 +1689,6 @@ fn execute_video_pipe(
         ),
     );
 
-    let folder = asked.scene.parent().unwrap_or(Path::new("."));
-    let film = Film {
-        scene,
-        time,
-        folder,
-    };
     let intervals = load::frame_tick_intervals(scene, time, start_frame..end_frame);
     let mut renderer = render::with_moment_ticks(&intervals, || Renderer::new(&gpu, film, quality))?;
     for note in renderer.notes() {

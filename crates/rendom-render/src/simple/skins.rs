@@ -1,7 +1,7 @@
 //! What the files of triangles say of their own surface, on the card: `mesh_skin.slang` of rendom-look reads it.
 
 use crate::error::of_card;
-use crate::pictures::{Dots, smaller};
+use crate::pictures::{Dots, smaller, smaller_rgba};
 use bytemuck::{Pod, Zeroable};
 use rendom_core::Error;
 use rendom_core::math::Vec3;
@@ -88,13 +88,49 @@ impl Texels {
         self.known.push((key, at));
         at
     }
+
+    fn paint_rgba(&mut self, number: usize, mesh: &Mesh, paint: Option<Paint>) -> PaintAt {
+        let Some(paint) = paint else {
+            return PaintAt::zeroed();
+        };
+        let key = (number, paint.picture, 2);
+        let beyond = paint.beyond.map(|how| match how {
+            Beyond::Repeat => 0,
+            Beyond::Mirror => 1,
+            Beyond::Hold => 2,
+        });
+        let beyond = beyond[0] | beyond[1] << 2;
+        if let Some((_, at)) = self.known.iter().find(|(known, _)| *known == key) {
+            return PaintAt { beyond, ..*at };
+        }
+        let picture = &mesh.pictures[paint.picture as usize];
+        let dots = picture
+            .pixels
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+        let Dots { size, levels, texels } = smaller_rgba(picture.size, dots.collect());
+        let at = PaintAt {
+            first: self.all.len() as u32,
+            levels,
+            size,
+            beyond,
+            light: 1,
+        };
+        self.all.extend(texels);
+        self.known.push((key, at));
+        at
+    }
 }
 
 /// The buffers by the names the shaders have for them. `meshes`: in the order of their entries on the card
 /// (multiple skinned actors sharing one mesh deduplicate UVs, materials, parts and textures).
 /// `asked`: a function of the film may ask for uv where the file has no picture.
 pub fn skins(gpu: &Device, meshes: &[&Mesh], asked: bool) -> Result<Vec<(&'static str, Buffer)>, Error> {
+    let has_overpaint = meshes
+        .iter()
+        .any(|m| m.materials.iter().any(|mat| mat.paint_picture.is_some()));
     let (mut all, mut parts, mut materials) = (Vec::new(), Vec::new(), Vec::new());
+    let mut overpaints: Vec<PaintAt> = Vec::new();
     let (mut uv, mut texels, mut first_triangle) = (Vec::new(), Texels::default(), 0);
     let mut seen: Vec<(*const Mesh, Skin)> = Vec::new();
     for (number, mesh) in meshes.iter().enumerate() {
@@ -103,9 +139,9 @@ pub fn skins(gpu: &Device, meshes: &[&Mesh], asked: bool) -> Result<Vec<(&'stati
             continue;
         }
         let first_material = materials.len() as u32;
-        materials.extend(mesh.materials.iter().map(|own| {
+        for own in &mesh.materials {
             let [red, green, blue, _] = own.colour;
-            Material {
+            materials.push(Material {
                 colour: [red, green, blue],
                 roughness: own.rough,
                 glow: own.glow,
@@ -115,8 +151,11 @@ pub fn skins(gpu: &Device, meshes: &[&Mesh], asked: bool) -> Result<Vec<(&'stati
                 glows: texels.paint(number, mesh, own.glow_picture, 1),
                 normals: texels.paint(number, mesh, own.normal_picture.map(|(paint, _)| paint), 0),
                 normal_scale: own.normal_picture.map_or(1.0, |(_, scale)| scale),
+            });
+            if has_overpaint {
+                overpaints.push(texels.paint_rgba(number, mesh, own.paint_picture));
             }
-        }));
+        }
         let has_uv = || mesh.corners.iter().any(|corner| corner.uv != [0.0; 2]);
         let painted = !mesh.pictures.is_empty() || asked && has_uv();
         let skin = Skin {
@@ -139,11 +178,18 @@ pub fn skins(gpu: &Device, meshes: &[&Mesh], asked: bool) -> Result<Vec<(&'stati
     // a buffer cannot be empty
     uv.resize(uv.len().max(1), [0.0; 2]);
     texels.all.resize(texels.all.len().max(1), 0);
-    Ok(vec![
+    let mut bufs = vec![
         ("mesh_skins", gpu.upload("skins of meshes", &all).map_err(of_card)?),
         ("mesh_parts", gpu.upload("parts of meshes", &parts).map_err(of_card)?),
         ("mesh_materials", gpu.upload("materials of meshes", &materials).map_err(of_card)?),
         ("mesh_uv", gpu.upload("uv of meshes", &uv).map_err(of_card)?),
         ("mesh_texels", gpu.upload("pictures of meshes", &texels.all).map_err(of_card)?),
-    ])
+    ];
+    if has_overpaint {
+        bufs.push((
+            "mesh_overpaints",
+            gpu.upload("overpaint of meshes", &overpaints).map_err(of_card)?,
+        ));
+    }
+    Ok(bufs)
 }

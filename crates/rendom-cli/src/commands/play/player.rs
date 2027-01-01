@@ -161,6 +161,7 @@ impl Worker {
                         scene: &source,
                         time: &live.time.time,
                         folder,
+                        rows: None,
                     };
                     let quality = &live.quality;
                     let mut final_quality =
@@ -717,7 +718,7 @@ fn object_pose_now(
     frame: u32,
 ) -> rendom_scene::ObjectPose {
     let tick = scene.time.rate.frame_to_tick(i64::from(frame));
-    rendom_scene::object_pose_at(object, &scene.time.strikes, tick)
+    rendom_scene::authored_key_at(object, &scene.time.strikes, tick)
         .ok()
         .flatten()
         .unwrap_or(rendom_scene::ObjectPose {
@@ -837,6 +838,7 @@ impl Displayed {
                         scene: &scene.source,
                         time: &scene.time,
                         folder: Path::new("."),
+                        rows: None,
                     },
                     self.picture.job,
                     Arc::from(name),
@@ -1331,6 +1333,7 @@ fn pick_on_card(
                 scene,
                 time,
                 folder,
+                rows: None,
             },
             &quality,
             &mut kept,
@@ -2949,7 +2952,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                     .rate
                                     .frame_to_tick(i64::from(prepared.new_clock.current_frame()))
                             };
-                            let mut pose = rendom_scene::object_pose_at(
+                            let mut pose = rendom_scene::authored_key_at(
                                 obj,
                                 &scene.time.strikes,
                                 target_tick,

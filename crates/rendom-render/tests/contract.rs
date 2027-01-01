@@ -242,7 +242,7 @@ fn progressive_final_matches_the_still_and_stops_at_a_cancelled_checkpoint() {
     use std::path::Path;
 
     let (scene, time) = fixture();
-    let film = Film { scene: &scene, time: &time, folder: Path::new(FOLDER) };
+    let film = Film { scene: &scene, time: &time, folder: Path::new(FOLDER), rows: None };
     let gpu = Device::new(DeviceOptions::default()).unwrap();
     let mut quality = Quality::named(Quality::FILM).unwrap();
     quality.size = [90, 160];

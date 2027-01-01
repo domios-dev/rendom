@@ -20,7 +20,7 @@ use rendom_gpu::{Device, Kernel};
 use rendom_graph::{BufferId, Finished, Graph as Passes, Readback, Report, Runner};
 use rendom_image::{ColorSpace, Frame, FrameMetadata, Image, ImageDescriptor, Layer, PixelFormat};
 use rendom_look::{Sums, styles::Kept};
-use rendom_scene::{FrameState, state_at};
+use rendom_scene::FrameState;
 use rendom_sim::Bake;
 use std::time::Duration;
 use std::sync::Arc;
@@ -146,7 +146,7 @@ impl<'a> Full<'a> {
         let mut shaders = Shaders::with_cache(gpu, film.folder, shader_cache);
         // refuses a missing or outdated bake, so nobody draws a wrong pile
         let baked = rendom_sim::open(film.scene, film.time, film.folder)?;
-        let mut world = World::new(&shaders, film.scene)?;
+        let mut world = World::for_film(&shaders, film)?;
         world.attach(film.scene, &baked);
         let mut parts = parts(&mut shaders, &world, film, cache.as_deref_mut())?;
         if quality.half_size.iter().any(|n| n.as_str() == "air") {
@@ -448,7 +448,7 @@ impl<'a> Full<'a> {
         if open >= time.end {
             return Err(outside(frame, open, time));
         }
-        let first = state_at(scene, &time.strikes, open)?;
+        let first = self.film.state_at(open)?;
         if self.albedo_view || !matches!(self.view, View::Film | View::Light) {
             return self.begin_view(frame, open, &first);
         }
@@ -492,7 +492,7 @@ impl<'a> Full<'a> {
             open_ticks = sample_ticks(open, length, rounds);
             open_states = open_ticks
                 .iter()
-                .map(|tick| state_at(scene, &time.strikes, *tick))
+                .map(|tick| self.film.state_at(*tick))
                 .collect::<Result<Vec<_>, _>>()?;
             (&open_ticks, &open_states)
         };
@@ -616,7 +616,7 @@ impl<'a> Full<'a> {
             .finish(&mut passes, sums, &first, size, rounds, frame)?;
         // what a style holds on twos is taken from the last even frame, but never from before a cut
         let even = time.rate.frame_to_tick(i64::from(frame & !1));
-        let held = match state_at(scene, &time.strikes, even) {
+        let held = match self.film.state_at(even) {
             Ok(state) if state.shot == first.shot => state,
             Ok(_) => first.clone(),
             // the scene of one beat begins with this frame; before it there is no shot

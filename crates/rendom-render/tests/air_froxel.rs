@@ -30,6 +30,7 @@ fn render_rgba8(scene_val: serde_json::Value, frames: &[u32]) -> (Vec<Vec<u8>>, 
         scene: &scene,
         time: &time,
         folder: folder.path(),
+        rows: None,
     };
     let quality = Quality {
         size: [320, 180],

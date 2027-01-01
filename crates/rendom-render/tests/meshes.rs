@@ -92,7 +92,7 @@ fn draw_with(file: &[u8], far: f32, more: &[(&str, &str)], change: impl Fn(&mut 
     let scene = Scene::read("scene.json", &scene.to_string())?;
     let time = json!({"rate": [24, 1], "end": 144000, "strikes": {}}).to_string();
     let time = FilmTime::read("time.json", &time).unwrap();
-    let film = Film { scene: &scene, time: &time, folder: Path::new(folder.path()) };
+    let film = Film { scene: &scene, time: &time, folder: Path::new(folder.path()), rows: None };
     let quality = Quality { size: [256, 128], samples: 64, ..Quality::named("draft").unwrap() };
     let mut renderer = Renderer::new(&GPU, film, &quality)?;
     let started = renderer.start(0)?;
@@ -335,7 +335,7 @@ fn a_skinned_mesh_plays_deterministically_and_responds_to_pace_and_phase() {
     };
 
     let scene = make_scene(json!({}));
-    let film = Film { scene: &scene, time: &time, folder: folder.path() };
+    let film = Film { scene: &scene, time: &time, folder: folder.path(), rows: None };
 
     // 1) Alone (fresh Renderer drawing only frame 12)
     let alone_12 = {
@@ -373,7 +373,7 @@ fn a_skinned_mesh_plays_deterministically_and_responds_to_pace_and_phase() {
             {"at": 0.04, "value": 0.5, "ease": "hold"}
         ]
     }));
-    let film_shift = Film { scene: &shifted, time: &time, folder: folder.path() };
+    let film_shift = Film { scene: &shifted, time: &time, folder: folder.path(), rows: None };
     let mut r = Renderer::new(&GPU, film_shift, &quality).unwrap();
     let s0 = r.start(0).unwrap();
     let f0 = r.finish(s0).unwrap();
@@ -444,7 +444,7 @@ fn live_reload_releases_replaced_meshes_and_keeps_unchanged() {
 
     // 1. Initial open (keep + a) in Way::Fast.
     let scene_a = make_scene(Some(("a.glb", d_a)), 1);
-    let film_a = Film { scene: &scene_a, time: &time, folder: folder.path() };
+    let film_a = Film { scene: &scene_a, time: &time, folder: folder.path(), rows: None };
     let mut r_a = Renderer::new_with_cache(&GPU, film_a, &q_fast, &mut cache).unwrap();
     r_a.set_picture_only(true);
     let s = r_a.start(0).unwrap();
@@ -457,7 +457,7 @@ fn live_reload_releases_replaced_meshes_and_keeps_unchanged() {
 
     // 2. Unchanged meshes reload (different seed): full bundle + skins hit, zero uploads/BLAS builds.
     let scene_a_seed2 = make_scene(Some(("a.glb", d_a)), 2);
-    let film_a2 = Film { scene: &scene_a_seed2, time: &time, folder: folder.path() };
+    let film_a2 = Film { scene: &scene_a_seed2, time: &time, folder: folder.path(), rows: None };
     let mut r_a2 = Renderer::new_with_cache(&GPU, film_a2, &q_fast, &mut cache).unwrap();
     let st_unchanged = r_a2.cache_stats();
     assert!(st_unchanged.meshes_bundle_hit, "unchanged scene must hit Meshes bundle");
@@ -478,7 +478,7 @@ fn live_reload_releases_replaced_meshes_and_keeps_unchanged() {
 
     // 4. Swap a.glb -> b.glb while keeper.glb is unchanged; drop old renderer and retain active meshes.
     let scene_b = make_scene(Some(("b.glb", d_b)), 1);
-    let film_b = Film { scene: &scene_b, time: &time, folder: folder.path() };
+    let film_b = Film { scene: &scene_b, time: &time, folder: folder.path(), rows: None };
     let mut r_b = Renderer::new_with_cache(&GPU, film_b, &q_fast, &mut cache).unwrap();
     r_b.set_picture_only(true);
     let st_b = r_b.cache_stats();
@@ -522,7 +522,7 @@ fn live_reload_releases_replaced_meshes_and_keeps_unchanged() {
 
     // 6. Removing all mesh objects empties every mesh cache container.
     let scene_empty = make_scene(None, 1);
-    let film_empty = Film { scene: &scene_empty, time: &time, folder: folder.path() };
+    let film_empty = Film { scene: &scene_empty, time: &time, folder: folder.path(), rows: None };
     let mut r_empty = Renderer::new_with_cache(&GPU, film_empty, &q_fast, &mut cache).unwrap();
     r_empty.retain_in_cache(&mut cache);
     r_a_again.recycle(&GPU, &mut cache);

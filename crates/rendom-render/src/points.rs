@@ -5,7 +5,7 @@ use crate::error::{of_card, refused};
 use crate::parts::{Asked, Film, Geometry, Moment, card_tick};
 use crate::shaders::Shaders;
 use rendom_core::time::sample_tick;
-use rendom_core::{Error, Name, PointNow, PointRest, Table, Tick};
+use rendom_core::{Digest, Error, Name, PointNow, PointRest, Table, Tick};
 use rendom_dust::{
     Dust, Lights, Lit, Mirror, RasterDepth, RasterDust, Sample, Sums, Values, Water,
 };
@@ -13,9 +13,11 @@ use rendom_gpu::{Buffer, Kernel};
 use rendom_graph::{BufferId, Graph as Passes};
 use rendom_look::{DUST, Look, Memory, Seen as Shown};
 use rendom_motion::{Graph, Node, Value, card, card_air};
-use rendom_scene::{Build, FrameState, Scene, Seen, state_at};
+use rendom_scene::{Build, FrameState, Scene, Seen};
 use rendom_shader::ShaderSource;
 use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::ops::Range;
 
 /// So many threads the card starts for one object: 65,535 groups of 128.
 const MOST_ROWS: usize = 65_535 * 128;
@@ -102,6 +104,91 @@ pub(crate) fn stroke_ends(open: Tick, length: Tick) -> Vec<Tick> {
     });
     let ends: std::collections::BTreeSet<Tick> = ends.collect();
     ends.into_iter().collect()
+}
+
+/// Wind samples integrate into a puff's saved positions before the shutter opens.
+pub(crate) fn puff_frame_inputs(
+    film: Film<'_>,
+    quality: &crate::Quality,
+    field: &rendom_scene::wind::Field,
+    frames: Range<u32>,
+) -> Result<BTreeMap<u32, Digest>, Error> {
+    use crate::Way;
+    if !matches!(quality.way, Way::Full | Way::Fast) || !field.has_sources() {
+        return Ok(BTreeMap::new());
+    }
+    let time = film.time;
+    let mut windows = Vec::new();
+    for object in film.scene.objects.iter().filter(|object| !object.hidden) {
+        if let Build::Points { table, operators } = &object.build
+            && table.rows() > 0
+            && operators.nodes.iter().any(|node| node.operator.as_str() == "puff" && card_air::inherits(node))
+        {
+            windows.extend(card_air::puff_windows(table, operators, &time.strikes)?);
+        }
+    }
+    if windows.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+
+    let mut reads = BTreeMap::<Tick, Vec<(Tick, u32)>>::new();
+    for shot in &film.scene.shots {
+        let span = shot.from.resolve(&time.strikes)?..shot.to.resolve(&time.strikes)?;
+        // Tick conversion rounds to the nearest frame. The containment test
+        // below decides which side of an off-grid cut a frame belongs to.
+        let first = time.rate.tick_to_frame(span.start).max(i64::from(frames.start));
+        let end = (time.rate.tick_to_frame(span.end) + 1).min(i64::from(frames.end));
+        for frame in first..end {
+            let open = time.rate.frame_to_tick(frame);
+            if !span.contains(&open) {
+                continue;
+            }
+            let length = time.rate.shutter(frame, shot.shutter).min(span.end - open).max(Tick(0));
+            let moments = if quality.way == Way::Fast {
+                vec![open, stroke_end(open, length, open, 1)]
+            } else {
+                let mut moments = stroke_ends(open, length);
+                let most = rendom_dust::samples(quality.samples);
+                moments.extend((0..most).map(|sample| sample_tick(open, length, sample)));
+                moments
+            };
+            let mut used = None::<Range<Tick>>;
+            for tick in moments {
+                for window in &windows {
+                    if let Some(steps) = window.steps_at(&span, tick) {
+                        let range = used.get_or_insert_with(|| steps.clone());
+                        range.start = range.start.min(steps.start);
+                        range.end = range.end.max(steps.end);
+                    }
+                }
+            }
+            if let Some(range) = used {
+                reads.entry(range.start).or_default().push((range.end, frame as u32));
+            }
+        }
+    }
+
+    let mut digests = BTreeMap::new();
+    for (first, mut frames) in reads {
+        frames.sort_unstable();
+        let end = frames.last().expect("a start has at least one read").0;
+        let mut steps = card_air::puff_step_sources(field, first..end).peekable();
+        let mut digest = Digest::of(&first.0.to_le_bytes());
+        let mut packet = Vec::new();
+        for (end, frame) in frames {
+            while steps.peek().is_some_and(|(tick, _)| *tick < end) {
+                let (_, sources) = steps.next().expect("step was present");
+                packet.clear();
+                packet.extend(sources);
+                digest = Digest::of_parts([
+                    ("previous puff steps", digest.0.as_slice()),
+                    ("wind sources", bytemuck::cast_slice(&packet)),
+                ]);
+            }
+            digests.insert(frame, digest);
+        }
+    }
+    Ok(digests)
 }
 
 pub(crate) struct Cloud {
@@ -252,7 +339,7 @@ impl Clouds {
         let wind = scene.wind.as_ref()
             .filter(|_| clouds.iter().any(|cloud| cloud.mover.asks_wind()))
             .map(|_| {
-                let field = rendom_scene::wind_field(scene, &film.time.strikes)?.expect("scene wind");
+                let field = film.wind_field()?.expect("scene wind");
                 let air = card_air::Air::with_field(shaders.gpu(), field)?;
                 let bake = if air.has_sources() && clouds.iter().any(|cloud| cloud.mover.has_wind_puffs()) {
                     Some(shaders.kernel(&card_air::bake_source())?)
@@ -565,7 +652,7 @@ impl Points {
         let close = if drawing.closed {
             None
         } else {
-            Some(state_at(film.scene, &film.time.strikes, ends)?)
+            Some(film.state_at(ends)?)
         };
         let sample = Sample {
             frame: seen.lights.frame,

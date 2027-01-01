@@ -449,6 +449,13 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/paint.png"),
     },
     Topic {
+        name: "shot-paint",
+        section: "looks",
+        summary: "Paint over a rendered frame and project strokes onto 3D meshes across camera moves",
+        markdown: include_str!("../../../docs/guide/shot-paint.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/shot-paint.png"),
+    },
+    Topic {
         name: "shaders",
         section: "looks",
         summary: "Film Slang shaders (surface, light, air, distance, post) and operators",
@@ -730,6 +737,11 @@ pub fn overview(json_mode: bool) -> Output {
     writeln!(
         text,
         "HELP:  `rendom help [section|command]` or `rendom <command> --help` (add `--json` for JSON)"
+    )
+    .ok();
+    writeln!(
+        text,
+        "SKILL: `rendom skill` (print) or `rendom skill install --to DIR` (install built-in agent skill)"
     )
     .ok();
 
@@ -1558,6 +1570,11 @@ fn list_all_help(json_mode: bool) -> Output {
     writeln!(
         text,
         "Run `rendom help <section>` for one-line descriptions, or `rendom help <command>` for flags and examples."
+    )
+    .ok();
+    writeln!(
+        text,
+        "Agent skill: `rendom skill` (print) or `rendom skill install --to DIR` (install)."
     )
     .ok();
 

@@ -11,7 +11,7 @@ use crate::solve::{SolvedLayout, nearest_names};
 use crate::surface::{SurfaceSampler, SurfaceTarget};
 use rendom_core::math::{dot, sub};
 use rendom_core::{Camera, Error, Failure, FilmTime, FrameRate, Name, Strikes, Tick, When};
-use rendom_scene::{FrameState, Scene, WorldBox, state_at};
+use rendom_scene::{Film, FrameState, Scene, WorldBox, state_at};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -146,9 +146,21 @@ pub fn probe_at_with_surfaces(
     let label = at_label
         .map(str::to_owned)
         .unwrap_or_else(|| format_when(when, tick));
-    let targets = resolve_targets(&layout.scene, Some(layout), names)?;
     let state = state_at(&layout.scene, strikes, tick)?;
-    let frame = rate.map(|r| r.tick_to_frame(tick));
+    probe_layout_state(layout, &state, &label, rate, names, surfaces)
+}
+
+/// Probes the already resolved state of a ready film using the layout's entity names.
+pub fn probe_layout_state(
+    layout: &SolvedLayout,
+    state: &FrameState,
+    label: &str,
+    rate: Option<FrameRate>,
+    names: &[&str],
+    surfaces: Option<&dyn SurfaceSampler>,
+) -> Result<BTreeMap<Name, ObjectProbe>, Error> {
+    let targets = resolve_targets(&layout.scene, Some(layout), names)?;
+    let frame = rate.map(|r| r.tick_to_frame(state.tick));
     let aspect = aspect_of(&layout.scene);
 
     let mut out = BTreeMap::new();
@@ -156,9 +168,9 @@ pub fn probe_at_with_surfaces(
         let probe = probe_entity_in_state(
             &layout.scene,
             Some(layout),
-            &state,
+            state,
             &name,
-            &label,
+            label,
             frame,
             aspect,
             surfaces,
@@ -225,13 +237,34 @@ pub fn probe_shot_with_surfaces(
     names: &[&str],
     surfaces: Option<&dyn SurfaceSampler>,
 ) -> Result<BTreeMap<Name, RangeProbe>, Error> {
-    let shot = layout
-        .scene
+    let shot = named_shot(&layout.scene, shot_name)?;
+    let from = shot.from.resolve(&time.strikes)?;
+    let to = shot.to.resolve(&time.strikes)?;
+    probe_range_internal(&layout.scene, Some(layout), time, from, to, names, surfaces,
+        |tick| state_at(&layout.scene, &time.strikes, tick))
+}
+
+/// Probes every frame of the named shot using the performance of a ready film.
+pub fn probe_film_shot(
+    film: Film<'_>,
+    layout: Option<&SolvedLayout>,
+    shot_name: &str,
+    names: &[&str],
+    surfaces: Option<&dyn SurfaceSampler>,
+) -> Result<BTreeMap<Name, RangeProbe>, Error> {
+    let shot = named_shot(film.scene, shot_name)?;
+    let from = shot.from.resolve(&film.time.strikes)?;
+    let to = shot.to.resolve(&film.time.strikes)?;
+    probe_film_range(film, layout, from, to, names, surfaces)
+}
+
+fn named_shot<'a>(scene: &'a Scene, shot_name: &str) -> Result<&'a rendom_scene::Shot, Error> {
+    scene
         .shots
         .iter()
         .find(|s| s.name.as_str() == shot_name)
         .ok_or_else(|| {
-            let known: Vec<&str> = layout.scene.shots.iter().map(|s| s.name.as_str()).collect();
+            let known = scene.shots.iter().map(|s| s.name.as_str());
             let near = nearest_names(shot_name, known, 5);
             Error::new(
                 Failure::NotFound,
@@ -239,10 +272,7 @@ pub fn probe_shot_with_surfaces(
                 format!("no shot \"{shot_name}\"; nearest: {}", near.join(", ")),
                 "rendom scene show",
             )
-        })?;
-    let from = shot.from.resolve(&time.strikes)?;
-    let to = shot.to.resolve(&time.strikes)?;
-    probe_range_internal(&layout.scene, Some(layout), time, from, to, names, surfaces)
+        })
 }
 
 /// Probes every frame across `[from, to)` on a [`SolvedLayout`].
@@ -275,6 +305,7 @@ pub fn probe_range_with_surfaces(
         to_tick,
         names,
         surfaces,
+        |tick| state_at(&layout.scene, &time.strikes, tick),
     )
 }
 
@@ -298,7 +329,20 @@ pub fn probe_scene_range_with_surfaces(
     names: &[&str],
     surfaces: Option<&dyn SurfaceSampler>,
 ) -> Result<BTreeMap<Name, RangeProbe>, Error> {
-    probe_range_internal(scene, None, time, from, to, names, surfaces)
+    probe_range_internal(scene, None, time, from, to, names, surfaces,
+        |tick| state_at(scene, &time.strikes, tick))
+}
+
+/// Probes an interval of a ready film through its snapshot.
+pub fn probe_film_range(
+    film: Film<'_>,
+    layout: Option<&SolvedLayout>,
+    from: Tick,
+    to: Tick,
+    names: &[&str],
+    surfaces: Option<&dyn SurfaceSampler>,
+) -> Result<BTreeMap<Name, RangeProbe>, Error> {
+    probe_range_internal(film.scene, layout, film.time, from, to, names, surfaces, |tick| film.state_at(tick))
 }
 
 fn probe_range_internal(
@@ -309,6 +353,7 @@ fn probe_range_internal(
     to: Tick,
     names: &[&str],
     surfaces: Option<&dyn SurfaceSampler>,
+    state_at: impl Fn(Tick) -> Result<FrameState, Error>,
 ) -> Result<BTreeMap<Name, RangeProbe>, Error> {
     if to <= from {
         return Err(Error::new(
@@ -375,7 +420,7 @@ fn probe_range_internal(
         .collect();
 
     for (frame_num, tick) in frames {
-        let state = state_at(scene, &time.strikes, tick)?;
+        let state = state_at(tick)?;
         let label = format!("{:.3}s", tick.seconds());
         for name in &targets {
             let sample = probe_entity_in_state(

@@ -7,7 +7,7 @@ use rendom_check::{IntegrityConfig, check_frame};
 use rendom_core::{Error, Failure, FilmTime, FrameRate, Strikes, Tick};
 use rendom_gpu::{Device, DeviceOptions};
 use rendom_image::Frame;
-use rendom_render::{FileFormat, Film, Quality, Renderer, for_file};
+use rendom_render::{FileFormat, Quality, Renderer, for_file};
 use rendom_scene::Scene;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -95,11 +95,8 @@ pub fn render_frames(
     if let Some(err) = Error::all(scene.check_time(time)) {
         return Err(err);
     }
-    let film = Film {
-        scene,
-        time,
-        folder,
-    };
+    let snapshot = crate::load::snapshot(scene, time, folder, None)?;
+    let film = snapshot.film();
     let intervals = load::frame_tick_intervals(scene, time, frames.iter().copied());
     let mut renderer = rendom_render::with_moment_ticks(&intervals, || Renderer::new(gpu, film, quality))?;
     for note in renderer.notes() {

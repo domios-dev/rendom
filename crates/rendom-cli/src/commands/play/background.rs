@@ -182,6 +182,7 @@ impl Background {
                     scene: &setup.source,
                     time: &setup.time,
                     folder: &setup.folder,
+                    rows: None,
                 };
                 let mut thumb = Quality::named(if setup.quality.way == Way::Fast {
                     Quality::FAST_HALF

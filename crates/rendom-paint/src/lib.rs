@@ -18,8 +18,9 @@ pub use session::{
     write_ids_buffer,
 };
 pub use tile::{
-    BlendMode, PaintTile, RoughnessMode, TILE_SCHEMA, TileChannels, TileManifest, TileSpace,
-    load_paint_input, read_rgba8_png, write_gray8_png, write_gray16_png, write_rgba8_png,
+    BlendMode, PaintDiffStats, PaintTile, RoughnessMode, TILE_SCHEMA, TileChannels, TileManifest,
+    TileSpace, encode_rgba8_png, load_paint_diff_input, load_paint_input, read_rgba8_png,
+    write_gray8_png, write_gray16_png, write_rgba8_png,
 };
 pub use tone::{
     DelightResult, StrippedPost, clean_scene_for_paint, delight_pixel, invert_tone_curve,

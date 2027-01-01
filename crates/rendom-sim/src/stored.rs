@@ -220,6 +220,8 @@ fn values(scene: &Scene, strikes: &Strikes, tick: Tick) -> Result<BTreeMap<Name,
     let film = Scene {
         objects: Vec::new(),
         groups: Vec::new(),
+        acts: Vec::new(),
+        scripts: Vec::new(),
         ..scene.clone()
     };
     Ok(state_at(&film, strikes, tick)?.values)

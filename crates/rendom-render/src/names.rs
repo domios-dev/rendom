@@ -622,16 +622,22 @@ pub fn names_of(scene: &Scene, look: Option<&Look>, files: &[&Path], folder: &Pa
              if (light >= filmValue({BANDS_WORD} + 4 * i + 3)) at = 4 * i; return filmValue3({BANDS_WORD} + at); }}\n"
         );
     }
-    let count = scene.tracks.len();
+    let tracks: Vec<_> = scene.tracks.keys().cloned().collect();
     let numbers = move |state: &FrameState, look: Option<&Look>| {
-        assert_eq!(state.values.len(), count, "a state has all tracks of its scene");
+        let append_tracks = |numbers: &mut Vec<f32>| {
+            if state.values.len() == tracks.len() {
+                numbers.extend(state.values.values().copied());
+            } else {
+                numbers.extend(tracks.iter().map(|name| state.values[name]));
+            }
+        };
         let values = look.map(|look| &look.values);
         let mut all = Vec::new();
         match &order {
             Order::Words(words) => {
                 let mut own = BTreeMap::new();
                 let mut body = Vec::new();
-                body.extend(state.values.values().copied());
+                append_tracks(&mut body);
                 if let Some(values) = values {
                     for (name, numbers) in values {
                         own.insert(look_word(name), body.len());
@@ -675,7 +681,7 @@ pub fn names_of(scene: &Scene, look: Option<&Look>, files: &[&Path], folder: &Pa
                 all.extend(body);
             }
             Order::Close => {
-                all.extend(state.values.values().copied());
+                append_tracks(&mut all);
                 for (name, &len) in &shared {
                     match values.and_then(|v| v.get(name)) {
                         Some(numbers) => {

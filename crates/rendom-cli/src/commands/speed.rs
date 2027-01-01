@@ -13,7 +13,7 @@ use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_core::{Envelope, Error, Failure, FilmTime, Name};
 use rendom_gpu::Device;
 use rendom_look::speed::{focus_off, idle};
-use rendom_render::{Drawn, Film, Quality, Renderer, Way};
+use rendom_render::{Drawn, Quality, Renderer, Way};
 use rendom_scene::{Build, Scene, Speed};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -478,8 +478,12 @@ struct Bench<'a> {
 }
 
 impl<'a> Bench<'a> {
-    fn renderer(&self, scene: &'a Scene) -> Result<Renderer<'a>, Error> {
-        let film = Film { scene, time: self.time, folder: self.folder };
+    fn snapshot(&self, scene: &Scene) -> Result<rendom_scene::Snapshot, Error> {
+        crate::load::snapshot(scene, self.time, self.folder, None)
+    }
+
+    fn renderer<'s>(&'s self, snapshot: &'s rendom_scene::Snapshot) -> Result<Renderer<'s>, Error> {
+        let film = snapshot.film();
         let mut renderer = Renderer::new(self.gpu, film, self.quality)?;
         // two films side by side on one card; the memory of still light is no change that is tried here
         renderer.remember(0);
@@ -487,7 +491,8 @@ impl<'a> Bench<'a> {
     }
 
     fn try_out(&self, old: &'a Scene, new: &'a Scene, turns: usize) -> Result<Trial, Error> {
-        let (mut before, mut after) = (self.renderer(old)?, self.renderer(new)?);
+        let (old, new) = (self.snapshot(old)?, self.snapshot(new)?);
+        let (mut before, mut after) = (self.renderer(&old)?, self.renderer(&new)?);
         let mut trial = Trial { old: 0.0, new: 0.0, unrest: 0.0 };
         for frame in self.frames {
             draw(&mut before, *frame)?;
@@ -508,7 +513,8 @@ impl<'a> Bench<'a> {
     }
 
     fn pictures(&self, scene: &'a Scene) -> Result<Vec<Picture>, Error> {
-        let mut renderer = self.renderer(scene)?;
+        let snapshot = self.snapshot(scene)?;
+        let mut renderer = self.renderer(&snapshot)?;
         self.frames.iter().map(|frame| Ok(Picture::of(&draw(&mut renderer, *frame)?))).collect()
     }
 }
@@ -521,7 +527,8 @@ struct Cost {
 
 impl<'a> Bench<'a> {
     fn cost(&self, scene: &'a Scene) -> Result<Cost, Error> {
-        let mut renderer = self.renderer(scene)?;
+        let snapshot = self.snapshot(scene)?;
+        let mut renderer = self.renderer(&snapshot)?;
         let mut cost = Cost { ms: 0.0, unrest: 0.0 };
         for frame in self.frames {
             draw(&mut renderer, *frame)?;
@@ -828,7 +835,8 @@ fn answer(words: &Words) -> Answer {
     let rough = resolve_quality(Some(Quality::DEFAULT), Some(8))?;
     let spread = spread_frames(&covered, PROBES as usize);
     let bench = Bench { gpu: &gpu, time: &time, folder, quality: &rough, frames: &spread };
-    let mut probe = bench.renderer(scene)?;
+    let snapshot = bench.snapshot(scene)?;
+    let mut probe = bench.renderer(&snapshot)?;
     draw(&mut probe, spread[0])?;
     let mut probes = Vec::new();
     for frame in &spread {
@@ -860,7 +868,7 @@ fn answer(words: &Words) -> Answer {
     let bench = Bench { gpu: &gpu, time: &time, folder, quality: &quality, frames: &frames };
     let (mut passes, mut now, mut grain) = (BTreeMap::<String, f64>::new(), 0.0, Vec::new());
     {
-        let mut plain = bench.renderer(scene)?;
+        let mut plain = bench.renderer(&snapshot)?;
         for frame in &frames {
             grain.push(Picture::of(&draw(&mut plain, *frame)?));
             let again = [draw(&mut plain, *frame)?, draw(&mut plain, *frame)?, draw(&mut plain, *frame)?];
@@ -1054,7 +1062,7 @@ fn asks_film_field(scene: &Scene) -> bool {
             | Build::Mesh { operators, .. }
             | Build::Copies { operators, .. }
             | Build::Field { operators, .. } => &operators.nodes[..],
-            Build::Plane | Build::Volume { .. } => &[],
+            Build::Plane | Build::Volume { .. } | Build::Water { .. } => &[],
         };
         nodes.iter().any(|node| known.iter().any(|op| op.name == node.operator && op.asks_field(node)))
     })
