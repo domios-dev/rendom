@@ -589,11 +589,15 @@ impl Stats {
             .filter(|_| !clock.is_paused())
             .map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f64() * 1000.0);
         let heard = sound.reading().map(|reading| reading.heard);
+        let (volume, muted) = clock.monitor.unwrap_or((sound.volume, false));
         json!({
             "age_ms": self.sound_age_ms,
             "age_violations": self.age_violations,
             "freeze_ms": self.max_present_gap_ms.max(current_freeze),
             "drops": clock.dropped(),
+            "volume": volume,
+            "muted": muted,
+            "speed": clock.speed,
             "refused_presentations": self.rejected,
             "gaps": heard.map_or(0, |heard| heard.gaps),
             "longest_device_turn_ms": heard.map_or(0.0, |heard| heard.longest_turn.as_secs_f64() * 1000.0),
