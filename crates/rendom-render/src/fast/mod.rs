@@ -42,6 +42,7 @@ use rendom_core::{Digest, Error, PieceNow};
 use rendom_geometry::{Now, RasterData};
 use rendom_gpu::{Device, Kernel};
 use rendom_graph::{BufferId, Graph as Passes, Id, PassBuilder, Runner};
+use rendom_graph::start_trace::{self, Phase};
 use rendom_image::FrameMetadata;
 use rendom_look::{FastStage, Look, asks_for_skins};
 use rendom_scene::FrameState;
@@ -677,6 +678,7 @@ impl<'a> Fast<'a> {
         moment: &Moment<'_>,
         open: rendom_core::Tick,
     ) -> Result<PreparedFrame, Error> {
+        let layout = start_trace::scope(Phase::Layout);
         let Film { scene, time, .. } = moment.film;
         let rest = passes.buffer(&self.world.rest);
         let rows = self.world.rows;
@@ -701,6 +703,7 @@ impl<'a> Fast<'a> {
         let raster = self
             .geometry
             .raster_data_skip(passes, &self.surfaces.skip_rows);
+        drop(layout);
 
         let piece_values: Vec<(String, BufferId)> = values_now
             .iter()
@@ -741,6 +744,7 @@ impl<'a> Fast<'a> {
     }
 
     pub(crate) fn start(&mut self, frame: u32) -> Result<Started, Error> {
+        let phase = start_trace::scope(Phase::State);
         let Film { scene, time, .. } = self.film;
         let open = time.rate.frame_to_tick(i64::from(frame));
         if open >= time.end {
@@ -753,6 +757,8 @@ impl<'a> Fast<'a> {
             state_slot = Some(self.film.state_at(open)?);
         }
         let state = state_slot.as_ref().expect("state initialized");
+        drop(phase);
+        let _phase = start_trace::scope(Phase::Recording);
         let size = self.quality.size;
         let mut passes = Passes::new(format!("frame {frame}"));
         let moment = Moment {
@@ -806,7 +812,10 @@ impl<'a> Fast<'a> {
                 grid.as_ref(),
                 &froxels,
             );
-            self.record_foliage(&mut passes, &data, &surfaces, &lighting, &view);
+            {
+                let _phase = start_trace::scope(Phase::Foliage);
+                self.record_foliage(&mut passes, &data, &surfaces, &lighting, &view);
+            }
             let bloom = self.record_bloom(&mut passes, &data, &lighting);
             finish::Picture::Film { lighting, bloom }
         };

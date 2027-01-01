@@ -8,6 +8,12 @@ pub(super) fn enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("RENDOM_PLAY_TRACE").is_some())
 }
 
+pub(super) fn start_profile(frame: u32) -> Option<rendom_graph::start_trace::Start> {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    ENABLED.get_or_init(|| std::env::var_os("RENDOM_PLAY_START_TRACE").is_some())
+        .then(|| rendom_graph::start_trace::start(frame))
+}
+
 pub(super) fn event(name: &str, values: fmt::Arguments<'_>) {
     if enabled() {
         static FIRST: OnceLock<Instant> = OnceLock::new();
