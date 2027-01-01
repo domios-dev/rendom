@@ -1,7 +1,9 @@
-use rendom_core::{Name, Strikes, Tick};
-use rendom_scene::{Scene, state_at};
+use rendom_core::{Column, FilmTime, FrameRate, Name, Strikes, Table, Tick};
+use rendom_scene::{Performance, Performed, Scene, Snapshot};
 use rendom_solid::{Capsule, Solid, What};
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 fn scene(objects: &str) -> Scene {
     Scene::read(
@@ -27,6 +29,39 @@ fn name(text: &str) -> Name {
     Name::new(text).unwrap()
 }
 
+fn make_snapshot(scene: Scene, folder: &Path, strikes: Strikes) -> Snapshot {
+    let end = scene.shots.last().unwrap().to.resolve(&strikes).unwrap();
+    let time = FilmTime {
+        rate: FrameRate::new(24, 1).unwrap(),
+        end,
+        strikes,
+    };
+    Snapshot::unperformed(scene, time, folder, 0).unwrap()
+}
+
+fn posed(snapshot: &Snapshot, body: Name, position: [f32; 3], scale: [f32; 3]) -> Snapshot {
+    let table = Table::default()
+        .with("place", Column::Vec3(vec![position; 121]))
+        .with("turn", Column::Turn(vec![rendom_core::math::UPRIGHT; 121]))
+        .with("scale", Column::Vec3(vec![scale; 121]));
+    let from = Tick(0);
+    let to = Tick(48_000);
+    let window = Performed::new(
+        from,
+        to - Tick(1),
+        Some(to),
+        BTreeMap::from([(body, table)]),
+        BTreeMap::new(),
+        Table::default(),
+        from,
+    );
+    let snapshot_rows = Performance {
+        of: snapshot.id(),
+        shots: BTreeMap::from([(name("first"), Arc::new(window))]),
+    };
+    snapshot.with_rows(Arc::new(snapshot_rows)).unwrap()
+}
+
 const BODY: Capsule = Capsule {
     radius: 0.3,
     height: 1.8,
@@ -41,9 +76,11 @@ fn the_surface_at_each_moment_reports_name_place_and_lean() {
         r#"{"name":"flat","class":"stage","at":[0,0,0],"size":[10,10,1],"look":"stone","build":{"kind":"plane"}}"#.into(),
     ];
     let scene = scene(&objects.join(","));
-    let solid = Solid::prepare(&scene, Path::new(".")).unwrap();
-    let state = state_at(&scene, &Strikes::default(), Tick(0)).unwrap();
-    let here = solid.at(&state);
+    let snapshot = make_snapshot(scene, Path::new("."), Strikes::default());
+    let solid = Solid::prepare(&snapshot).unwrap();
+    let film = snapshot.film();
+    let state = film.state_at(Tick(0)).unwrap();
+    let here = solid.at(film, &state).unwrap();
 
     let ground = here
         .below([0.0, 0.0, 2.0], 2.0, What::Ground)
@@ -61,9 +98,9 @@ fn the_surface_at_each_moment_reports_name_place_and_lean() {
         assert_eq!(error.code, code);
     }
 
-    let cut = state_at(&scene, &Strikes::default(), Tick(48_000)).unwrap();
+    let cut = film.state_at(Tick(48_000)).unwrap();
     assert_eq!(cut.shot, name("second"));
-    let after = solid.at(&cut);
+    let after = solid.at(film, &cut).unwrap();
     let touch = after
         .below([5.0, 0.0, 3.0], 2.0, What::Ground)
         .unwrap()
@@ -94,9 +131,11 @@ fn a_capsule_distinguishes_doorways_one_centimetre_either_side_of_its_width() {
             ]
             .join(","),
         );
-        let solid = Solid::prepare(&scene, Path::new(".")).unwrap();
-        let state = state_at(&scene, &Strikes::default(), Tick(0)).unwrap();
-        let here = solid.at(&state);
+        let snapshot = make_snapshot(scene, Path::new("."), Strikes::default());
+        let solid = Solid::prepare(&snapshot).unwrap();
+        let film = snapshot.film();
+        let state = film.state_at(Tick(0)).unwrap();
+        let here = solid.at(film, &state).unwrap();
         assert!(
             here.between([0.0, -1.0, 1.0], [0.0, 1.0, 1.0], What::Walls)
                 .unwrap()
@@ -123,9 +162,11 @@ fn post_stair_and_initial_penetration() {
         ]
         .join(","),
     );
-    let solid = Solid::prepare(&scene, Path::new(".")).unwrap();
-    let state = state_at(&scene, &Strikes::default(), Tick(0)).unwrap();
-    let here = solid.at(&state);
+    let snapshot = make_snapshot(scene, Path::new("."), Strikes::default());
+    let solid = Solid::prepare(&snapshot).unwrap();
+    let film = snapshot.film();
+    let state = film.state_at(Tick(0)).unwrap();
+    let here = solid.at(film, &state).unwrap();
     for z in [0.45, 1.35] {
         assert!(
             here.between([0.0, -1.0, z], [0.0, 1.0, z], What::Walls)
@@ -178,9 +219,11 @@ fn the_same_triangle_tree_serves_a_real_door_and_a_scaled_instance() {
         ]
         .join(","),
     );
-    let solid = Solid::prepare(&scene, &folder).unwrap();
-    let state = state_at(&scene, &Strikes::default(), Tick(0)).unwrap();
-    let here = solid.at(&state);
+    let snapshot = make_snapshot(scene, &folder, Strikes::default());
+    let solid = Solid::prepare(&snapshot).unwrap();
+    let film = snapshot.film();
+    let state = film.state_at(Tick(0)).unwrap();
+    let here = solid.at(film, &state).unwrap();
     for (x, clear) in [(0.0, true), (8.0, false)] {
         assert!(
             here.between([x, -1.0, 1.0], [x, 1.0, 1.0], What::Walls)
@@ -203,13 +246,15 @@ fn alpha_cut_and_zero_scale_have_holes() {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let bytes = rendom_mesh::Bytes::read(&folder.join("screen.gltf")).unwrap();
     let digest = rendom_mesh::digest(&bytes);
-    let mut scene = scene(&format!(
+    let scene = scene(&format!(
         r#"{{"name":"screen","class":"wall","size":[2,0.1,2],"at":[0,0,1],
         "build":{{"kind":"mesh","file":"screen.gltf","digest":"{digest}"}}}}"#
     ));
-    let solid = Solid::prepare(&scene, &folder).unwrap();
-    let state = state_at(&scene, &Strikes::default(), Tick(0)).unwrap();
-    let here = solid.at(&state);
+    let snapshot = make_snapshot(scene, &folder, Strikes::default());
+    let solid = Solid::prepare(&snapshot).unwrap();
+    let film = snapshot.film();
+    let state = film.state_at(Tick(0)).unwrap();
+    let here = solid.at(film, &state).unwrap();
     let only = name("screen");
     let trace = |here: &rendom_solid::Here<'_>, x| {
         here.between([x, -1.0, 1.0], [x, 1.0, 1.0], What::Only(&only))
@@ -226,9 +271,10 @@ fn alpha_cut_and_zero_scale_have_holes() {
         .unwrap()
         .unwrap();
     assert_eq!(hit.touch.thing, only.object_id());
-    scene.objects[0].size = [0.0; 3];
-    let off = state_at(&scene, &Strikes::default(), Tick(48_000)).unwrap();
-    assert!(trace(&solid.at(&off), -0.5).is_none());
+    let switched_off = posed(&snapshot, only.clone(), [0.0, 0.0, 1.0], [0.0; 3]);
+    let film = switched_off.film();
+    let off = film.state_at(Tick(0)).unwrap();
+    assert!(trace(&solid.at(film, &off).unwrap(), -0.5).is_none());
 }
 
 fn fixtures() -> std::path::PathBuf {
@@ -254,9 +300,11 @@ fn seams_and_corners_stay_solid_through_translation_and_scale() {
             [shift, shift, 0.5],
             [side, side, 0.1],
         ));
-        let solid = Solid::prepare(&scene, &fixtures()).unwrap();
-        let state = state_at(&scene, &Strikes::default(), Tick(0)).unwrap();
-        let here = solid.at(&state);
+        let snapshot = make_snapshot(scene, &fixtures(), Strikes::default());
+        let solid = Solid::prepare(&snapshot).unwrap();
+        let film = snapshot.film();
+        let state = film.state_at(Tick(0)).unwrap();
+        let here = solid.at(film, &state).unwrap();
         assert_eq!(
             solid.enclosure(&name("tiles")).unwrap(),
             rendom_solid::Enclosure::Open
@@ -323,9 +371,11 @@ fn closed_shells_count_crossings_and_correct_reversed_winding() {
         [0.0, 0.0, 3.5],
         [2.0, 2.0, 7.0],
     ));
-    let solid = Solid::prepare(&scene, &fixtures()).unwrap();
-    let state = state_at(&scene, &Strikes::default(), Tick(0)).unwrap();
-    let here = solid.at(&state);
+    let snapshot = make_snapshot(scene, &fixtures(), Strikes::default());
+    let solid = Solid::prepare(&snapshot).unwrap();
+    let film = snapshot.film();
+    let state = film.state_at(Tick(0)).unwrap();
+    let here = solid.at(film, &state).unwrap();
     assert_eq!(
         solid.enclosure(&name("shells")).unwrap(),
         rendom_solid::Enclosure::Reversed
@@ -364,9 +414,11 @@ fn capsule_contact_is_scale_independent_at_1_8_cm_18_cm_and_1_8_m() {
             [0.0, 0.13, 2.0].map(|x| x * scale),
             [8.0, 0.6, 8.0].map(|x| x * scale),
         ));
-        let solid = Solid::prepare(&scene, &fixtures()).unwrap();
-        let state = state_at(&scene, &Strikes::default(), Tick(0)).unwrap();
-        let here = solid.at(&state);
+        let snapshot = make_snapshot(scene, &fixtures(), Strikes::default());
+        let solid = Solid::prepare(&snapshot).unwrap();
+        let film = snapshot.film();
+        let state = film.state_at(Tick(0)).unwrap();
+        let here = solid.at(film, &state).unwrap();
         let body = Capsule {
             radius: 0.3 * scale,
             height: 1.8 * scale,
@@ -400,9 +452,11 @@ fn capsule_contact_is_scale_independent_at_1_8_cm_18_cm_and_1_8_m() {
             [0.0, 0.0, 1.5 * scale],
             [4.0 * 0.59 / 0.61 * scale, 0.1 * scale, 3.0 * scale],
         ));
-        let solid = Solid::prepare(&door_scene, &fixtures()).unwrap();
-        let state = state_at(&door_scene, &Strikes::default(), Tick(0)).unwrap();
-        let here = solid.at(&state);
+        let snapshot = make_snapshot(door_scene, &fixtures(), Strikes::default());
+        let solid = Solid::prepare(&snapshot).unwrap();
+        let film = snapshot.film();
+        let state = film.state_at(Tick(0)).unwrap();
+        let here = solid.at(film, &state).unwrap();
         for offset in 0..10 {
             let x = offset as f32 * 0.001;
             let across = 0.295 - x;
@@ -459,9 +513,11 @@ fn walking_keeps_the_floor_and_slides_at_origin_and_two_kilometres() {
             ]
             .join(","),
         );
-        let solid = Solid::prepare(&scene, &fixtures()).unwrap();
-        let state = state_at(&scene, &Strikes::default(), Tick(0)).unwrap();
-        let here = solid.at(&state);
+        let snapshot = make_snapshot(scene, &fixtures(), Strikes::default());
+        let solid = Solid::prepare(&snapshot).unwrap();
+        let film = snapshot.film();
+        let state = film.state_at(Tick(0)).unwrap();
+        let here = solid.at(film, &state).unwrap();
         for (start, stop, base) in [
             (
                 [offset + 0.75, offset, 0.0],
@@ -546,9 +602,11 @@ fn a_group_selects_its_members_without_hiding_them() {
             scale: None,
         },
     ];
-    let solid = Solid::prepare(&scene, &fixtures()).unwrap();
-    let state = state_at(&scene, &Strikes::default(), Tick(0)).unwrap();
-    let here = solid.at(&state);
+    let snapshot = make_snapshot(scene, &fixtures(), Strikes::default());
+    let solid = Solid::prepare(&snapshot).unwrap();
+    let film = snapshot.film();
+    let state = film.state_at(Tick(0)).unwrap();
+    let here = solid.at(film, &state).unwrap();
     assert!(here.left_out().next().is_none());
     let touch = here
         .between(
@@ -590,9 +648,11 @@ fn a_gpu_only_object_does_not_remove_the_other_ground() {
     let mut strikes = Strikes::default();
     strikes.0.insert(name("box.hit"), Tick(48_000));
     strikes.0.insert(name("cut"), Tick(96_000));
-    let solid = Solid::prepare(&scene, &fixtures()).unwrap();
-    let state = state_at(&scene, &strikes, Tick(0)).unwrap();
-    let here = solid.at(&state);
+    let snapshot = make_snapshot(scene, &fixtures(), strikes);
+    let solid = Solid::prepare(&snapshot).unwrap();
+    let film = snapshot.film();
+    let state = film.state_at(Tick(0)).unwrap();
+    let here = solid.at(film, &state).unwrap();
     let fly = name("flying_box");
     assert!(here.left_out().any(|name| *name == fly));
     let place = [0.9, 0.6, 4.0];
@@ -604,4 +664,52 @@ fn a_gpu_only_object_does_not_remove_the_other_ground() {
         here.below(place, 5.0, What::Only(&fly)).unwrap_err().code,
         "solid.cannot"
     );
+}
+
+#[test]
+fn an_edited_or_reloaded_scene_needs_fresh_solid_geometry() {
+    let scene = scene(&mesh_object(
+        "ground",
+        "review_floor.gltf",
+        [0.0, 0.0, 0.5],
+        [9.6, 9.6, 0.1],
+    ));
+    let prepared = make_snapshot(scene.clone(), &fixtures(), Strikes::default());
+    let solid = Solid::prepare(&prepared).unwrap();
+    let mut edited = scene.clone();
+    edited.objects[0].pitch = 45.0;
+    for replacement in [edited, scene] {
+        let replacement = make_snapshot(replacement, &fixtures(), Strikes::default());
+        let film = replacement.film();
+        let state = film.state_at(Tick(0)).unwrap();
+        let error = solid
+            .at(film, &state)
+            .err()
+            .expect("a different scene needs preparation");
+        assert_eq!(error.code, "solid.other_scene");
+        assert!(error.next.contains("prepare"));
+    }
+}
+
+#[test]
+fn a_new_row_window_moves_surfaces_without_repreparing_the_scene() {
+    let scene = scene(&block("moving", [0.0; 3], [1.0; 3]));
+    let snapshot = make_snapshot(scene, &fixtures(), Strikes::default());
+    let current = posed(&snapshot, name("moving"), [0.0, 0.0, 1.0], [1.0; 3]);
+    let solid = Solid::prepare(&current).unwrap();
+    let updated = posed(&current, name("moving"), [5.0, 0.0, 2.0], [1.0; 3]);
+    let film = updated.film();
+    let state = film.state_at(Tick(0)).unwrap();
+    let here = solid.at(film, &state).unwrap();
+    assert!(
+        here.below([0.0, 0.0, 4.0], 4.0, What::Ground)
+            .unwrap()
+            .is_none()
+    );
+    let moved = here
+        .below([5.0, 0.0, 4.0], 4.0, What::Ground)
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved.thing, name("moving").object_id());
+    assert!((moved.place[2] - 2.5).abs() < 1.0e-5);
 }

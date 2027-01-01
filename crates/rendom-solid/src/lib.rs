@@ -2,17 +2,20 @@
 //!
 //! ```
 //! # fn main() -> Result<(), rendom_core::Error> {
-//! use rendom_core::{Strikes, Tick};
-//! use rendom_scene::{Scene, state_at};
+//! use rendom_core::{FilmTime, FrameRate, Strikes, Tick};
+//! use rendom_scene::{Scene, Snapshot};
 //! use rendom_solid::{Solid, What};
 //! use std::path::Path;
 //!
 //! let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
 //! let scene = Scene::load_file(folder.join("scene.json"))?;
-//! let solid = Solid::prepare(&scene, &folder)?;
-//! let state = state_at(&scene, &Strikes::default(), Tick(0))?;
-//! let floor = solid.at(&state).below([-2.2, -1.7, 2.0], 3.0, What::Ground)?;
-//! assert_eq!(floor.unwrap().thing, scene.object("slope").unwrap().id());
+//! let time = FilmTime { rate: FrameRate::new(24, 1)?, end: Tick(96_000), strikes: Strikes::default() };
+//! let snapshot = Snapshot::unperformed(scene, time, &folder, 0)?;
+//! let solid = Solid::prepare(&snapshot)?;
+//! let film = snapshot.film();
+//! let state = film.state_at(Tick(0))?;
+//! let floor = solid.at(film, &state)?.below([-2.2, -1.7, 2.0], 3.0, What::Ground)?;
+//! assert_eq!(floor.unwrap().thing, film.scene.object("slope").unwrap().id());
 //! # Ok(()) }
 //! ```
 
@@ -28,10 +31,9 @@ use parry3d::query::{Ray, RayCast};
 use rendom_core::math::{Vec3, rotate, rotate_back, sub};
 use rendom_core::{Digest, Error, Failure, Name, ObjectId};
 use rendom_mesh::{Bytes, Mesh};
-use rendom_scene::{Build, FrameState, Scene, Seen, WorldBox};
+use rendom_scene::{Build, Film, FrameState, Scene, Seen, Snapshot, WorldBox};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
 
 #[derive(Clone, Copy, Debug)]
 pub enum What<'a> {
@@ -97,6 +99,7 @@ struct Object {
 
 /// Geometry shared across moments. A mesh has one local tree for all its instances.
 pub struct Solid {
+    snapshot: Snapshot,
     objects: Vec<Object>,
     meshes: Vec<Triangles>,
     names: BTreeMap<Name, Option<usize>>,
@@ -118,14 +121,17 @@ enum Presence {
 pub struct Here<'a> {
     solid: &'a Solid,
     poses: Vec<Presence>,
-    unavailable: Vec<(usize, Option<Aabb>)>,
+    unavailable: Vec<usize>,
     rows: Vec<usize>,
     tree: Bvh,
 }
 
 impl Solid {
-    pub fn prepare(scene: &Scene, folder: &Path) -> Result<Self, Error> {
+    /// Prepares the rigid geometry and retains the scene allocation through the snapshot.
+    pub fn prepare(snapshot: &Snapshot) -> Result<Self, Error> {
+        let Film { scene, folder, .. } = snapshot.film();
         let mut solid = Self {
+            snapshot: snapshot.clone(),
             objects: Vec::new(),
             meshes: Vec::new(),
             names: BTreeMap::new(),
@@ -223,7 +229,17 @@ impl Solid {
         Ok(solid)
     }
 
-    pub fn at(&self, state: &FrameState) -> Here<'_> {
+    /// Evaluates prepared surfaces with a state from `film` itself. A new row
+    /// window may share this scene. A reloaded scene needs a fresh preparation.
+    pub fn at(&self, film: Film<'_>, state: &FrameState) -> Result<Here<'_>, Error> {
+        if !std::ptr::eq(film.scene, self.snapshot.film().scene) {
+            return Err(Error::new(
+                Failure::Refused,
+                "solid.other_scene",
+                "the film uses a different scene from these prepared surfaces",
+                "prepare the solid surfaces again for this snapshot",
+            ));
+        }
         let mut rows = Vec::with_capacity(self.objects.len());
         let mut bounds = Vec::with_capacity(self.objects.len());
         let mut unavailable = Vec::new();
@@ -237,14 +253,14 @@ impl Solid {
                     .get(object.row)
                     .filter(|at| at.id == object.id);
                 let Some(space) = at.and_then(|at| at.space().ok()) else {
-                    unavailable.push((index, None));
+                    unavailable.push(index);
                     return Presence::Unavailable;
                 };
                 if space.size.contains(&0.0) {
                     return Presence::Absent;
                 }
                 if !present(space) {
-                    unavailable.push((index, None));
+                    unavailable.push(index);
                     return Presence::Unavailable;
                 }
                 if space == object.rest {
@@ -255,13 +271,13 @@ impl Solid {
                 Presence::There(space)
             })
             .collect();
-        Here {
+        Ok(Here {
             solid: self,
             poses,
             unavailable,
             rows,
             tree: Bvh::from_leaves(BvhBuildStrategy::Binned, &bounds),
-        }
+        })
     }
 
     /// The named things with no prepared rigid geometry.
@@ -331,7 +347,7 @@ impl Here<'_> {
         self.solid.left_out.iter().chain(
             self.unavailable
                 .iter()
-                .map(|(row, _)| &self.solid.objects[*row].name),
+                .map(|&row| &self.solid.objects[row].name),
         )
     }
 
@@ -405,21 +421,6 @@ impl Here<'_> {
         }
     }
 
-    fn check_unavailable(
-        &self,
-        named: Option<&[usize]>,
-        meets: impl Fn(&Aabb) -> bool,
-    ) -> Result<(), Error> {
-        for (row, last) in &self.unavailable {
-            if named.is_none_or(|rows| rows.binary_search(row).is_ok())
-                && last.as_ref().is_some_and(&meets)
-            {
-                return Err(cannot(&self.solid.objects[*row].name));
-            }
-        }
-        Ok(())
-    }
-
     fn ray(
         &self,
         from: Vec3,
@@ -437,9 +438,6 @@ impl Here<'_> {
             return Ok(None);
         }
         let ray = Ray::new(from.into(), way.into());
-        self.check_unavailable(named, |bounds| {
-            bounds.cast_local_ray(&ray, most, true).is_some()
-        })?;
         let hit = match named {
             Some(rows) => rows
                 .iter()

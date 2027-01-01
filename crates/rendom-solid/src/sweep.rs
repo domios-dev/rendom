@@ -1,5 +1,5 @@
 use super::{Error, Here, Shape, Surface, Touch, Vec3, What, WorldBox, bad_query, precision};
-use parry3d::bounding_volume::{Aabb, BoundingVolume};
+use parry3d::bounding_volume::Aabb;
 use parry3d::math::{Pose, Vector};
 use parry3d::query::{Ray, ShapeCastOptions, cast_shapes, contact};
 use parry3d::shape::{Capsule as ParryCapsule, Cuboid, Shape as ParryShape, Triangle};
@@ -72,8 +72,6 @@ impl Here<'_> {
             height: body.height,
             tolerance: precision(from).max(precision(to)),
         };
-        let bounds = cast.bounds(Vector::ONE, 1.0);
-        self.check_unavailable(named, |last| last.intersects(&bounds))?;
         let mut first = First::default();
         if let Some(rows) = named {
             for &row in rows {

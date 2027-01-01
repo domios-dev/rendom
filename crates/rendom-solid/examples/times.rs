@@ -1,8 +1,8 @@
 //! Run with `cargo run -p rendom-solid --release --example times -- DIR`.
 //! DIR receives a generated glTF and its buffer for the million-triangle check.
 //! Use `--first SCENE` to time one scene load, tree preparation and first question.
-use rendom_core::{Strikes, Tick};
-use rendom_scene::{Scene, state_at};
+use rendom_core::{Error, FilmTime, FrameRate, Strikes, Tick};
+use rendom_scene::{Scene, Snapshot};
 use rendom_solid::{Capsule, Solid, What};
 use std::hint::black_box;
 use std::path::Path;
@@ -42,9 +42,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             object
         })
         .collect();
-    let solid = Solid::prepare(&scene, &fixtures)?;
+    let timed = snapshot(scene.clone(), &fixtures)?;
+    let film = timed.film();
+    let solid = Solid::prepare(&timed)?;
     let states = (0..=REPEATS)
-        .map(|step| state_at(&scene, &Strikes::default(), Tick((step as i64) * 2_000)))
+        .map(|step| film.state_at(Tick((step as i64) * 2_000)))
         .collect::<Result<Vec<_>, _>>()?;
     let mut at = Vec::new();
     let mut ray = Vec::new();
@@ -55,7 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     for (run, state) in states.iter().enumerate() {
         let timer = Instant::now();
-        let here = black_box(solid.at(black_box(state)));
+        let here = black_box(solid.at(black_box(film), black_box(state))?);
         let at_us = timer.elapsed().as_secs_f64() * 1e6;
         let timer = Instant::now();
         for row in 0..GRID {
@@ -105,11 +107,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     *name = file.into();
     *hash = digest;
     scene.objects = vec![object];
-    black_box(Solid::prepare(&scene, path)?);
+    let million = snapshot(scene, path)?;
+    black_box(Solid::prepare(&million)?);
     let mut preparation = Vec::new();
     for _ in 0..REPEATS {
         let timer = Instant::now();
-        let solid = black_box(Solid::prepare(black_box(&scene), path)?);
+        let solid = black_box(Solid::prepare(black_box(&million))?);
         preparation.push(timer.elapsed().as_secs_f64() * 1000.0);
         drop(solid);
     }
@@ -128,31 +131,35 @@ fn first(file: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let scene = Scene::load_file(file)?;
     let time_file = folder.join("time.json");
-    let strikes = if time_file.exists() {
-        rendom_core::FilmTime::read("time.json", &std::fs::read_to_string(time_file)?)?.strikes
+    let snapshot = if time_file.exists() {
+        let time = FilmTime::read("time.json", &std::fs::read_to_string(time_file)?)?;
+        Snapshot::unperformed(scene, time, folder, 0)?
     } else {
-        Strikes::default()
+        snapshot(scene, folder)?
     };
     let loaded = start.elapsed();
-    let solid = Solid::prepare(&scene, folder)?;
+    let solid = Solid::prepare(&snapshot)?;
     let prepared = start.elapsed();
-    let first = scene
+    let film = snapshot.film();
+    let first = film
+        .scene
         .shots
         .first()
         .ok_or("the scene has no shot")?
         .from
-        .resolve(&strikes)?;
-    let state = state_at(&scene, &strikes, first)?;
-    let here = solid.at(&state);
+        .resolve(&film.time.strikes)?;
+    let state = film.state_at(first)?;
+    let here = solid.at(film, &state)?;
     let evaluated = start.elapsed();
-    let from = scene
+    let from = film
+        .scene
         .object("vase")
         .map_or(state.camera.target, |object| object.at);
     let answer = black_box(here.below([from[0], from[1], from[2] + 20.0], 100.0, What::Ground)?);
     let answered = start.elapsed();
     println!(
         "{} objects; left out {:?}; first answer {:?}",
-        scene.objects.len(),
+        film.scene.objects.len(),
         solid.left_out(),
         answer
     );
@@ -166,6 +173,19 @@ fn first(file: &Path) -> Result<(), Box<dyn std::error::Error>> {
         ms(answered)
     );
     Ok(())
+}
+
+fn snapshot(scene: Scene, folder: &Path) -> Result<Snapshot, Error> {
+    let strikes = Strikes::default();
+    let end = scene.shots.iter().try_fold(Tick(0), |end, shot| {
+        shot.to.resolve(&strikes).map(|tick| end.max(tick))
+    })?;
+    let time = FilmTime {
+        rate: FrameRate::new(24, 1)?,
+        end,
+        strikes,
+    };
+    Snapshot::unperformed(scene, time, folder, 0)
 }
 
 fn print(label: &str, mut values: Vec<f64>) {

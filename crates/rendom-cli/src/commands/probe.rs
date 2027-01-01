@@ -55,7 +55,7 @@ const SOLID_UNKNOWN: ErrorDoc = ErrorDoc {
 const SOLID_CANNOT: ErrorDoc = ErrorDoc {
     code: "solid.cannot",
     failure: Failure::Refused,
-    when: "A named object's rigid surface is unavailable, or the query reaches its last known bounds.",
+    when: "A named object's rigid surface is unavailable.",
 };
 
 const UNKNOWN_NAME: ErrorDoc = ErrorDoc {
@@ -951,8 +951,8 @@ fn probe_solid(words: &Words) -> Answer {
             .unwrap_or(Tick(0)),
     };
     let state = film.state_at(tick)?;
-    let solid = Solid::prepare(film.scene, film.folder)?;
-    let here = solid.at(&state);
+    let solid = Solid::prepare(&snapshot)?;
+    let here = solid.at(film, &state)?;
     let mut share = None;
     let touch = match body {
         Some(body) => here.sweep(body, from, to, what)?.map(|hit| {
@@ -1299,7 +1299,7 @@ mod solid_probe_tests {
         let snapshot = Snapshot::unperformed(scene, time, &folder, 0)?
             .with_rows(Arc::new(Performance { of, shots }))?;
         let film = snapshot.film();
-        let solid = Solid::prepare(film.scene, &folder)?;
+        let solid = Solid::prepare(&snapshot)?;
         assert!(solid.left_out().is_empty());
         let quality = Quality {
             size: [100, 50],
@@ -1322,7 +1322,7 @@ mod solid_probe_tests {
         let mut hits = [BTreeMap::<u32, usize>::new(), BTreeMap::new()];
         for (index, frame) in [0_u32, 24].into_iter().enumerate() {
             let state = film.state_at(film.time.rate.frame_to_tick(i64::from(frame)))?;
-            let here = solid.at(&state);
+            let here = solid.at(film, &state)?;
             let started = renderer.start(frame)?;
             let drawn = renderer.finish(started)?;
             let ids = drawn
