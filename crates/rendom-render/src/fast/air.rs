@@ -11,6 +11,10 @@
 
 use super::kernels::{NamedKernels, ShaderBatch};
 use super::mould::VolumeAssets;
+use super::light::FastShadeParams;
+use super::light_grid::LightGridBinding;
+use super::surfaces::SurfaceFrame;
+use super::{Bind, Fast, FrameData};
 use crate::shaders::Shaders;
 use crate::simple::geometry::Geometry;
 use rendom_core::math::{Vec3, add, rotate};
@@ -1295,4 +1299,141 @@ fn pack_volumes(
         terrain_bounds,
         terrain_z: if need_terrain { terr_z } else { [-500.0, 2000.0] },
     })
+}
+
+const SHAFT_COLUMN_BYTES: u64 = 32;
+
+pub(super) struct Air {
+    pub(super) shaft_grid: Option<[Kernel; 2]>,
+    pub(super) cold_columns: Option<[Kernel; 2]>,
+    pub(super) froxel_air: Option<FroxelAir>,
+    pub(super) froxel_dummy: Option<FroxelDummy>,
+}
+
+
+pub(super) fn column_sources(
+    shaders: &Shaders, look: &Look<'_>, key_shafts: bool, cold_columns: bool, batch: &mut ShaderBatch,
+) -> Result<(), Error> {
+        if key_shafts {
+            let shaft_src = shaders.engine("fast/shafts.slang");
+            batch.push(
+                "shaft march",
+                look.fast_shaft_source(
+                    shaft_src
+                        .clone()
+                        .define("CUTS", 0u32)
+                        .define("SHAFT_FILTER", 0),
+                )?,
+            );
+            batch.push("shaft filter", with_library(shaft_src.define("SHAFT_FILTER", 1)));
+        }
+        if cold_columns {
+            let cold = shaders.engine("fast/cold_fog.slang");
+            for (name, bounds) in [("cold bounds", 1), ("cold march", 0)] {
+                batch.push(name, look.fast_air_source(cold.clone().define("COLD_BOUNDS", bounds)));
+            }
+        }
+
+    Ok(())
+}
+
+impl Fast<'_> {
+    pub(super) fn record_air_columns(
+        &self, passes: &mut Passes, data: &FrameData<'_>, surfaces: &SurfaceFrame,
+        sparams_primary: &FastShadeParams,
+    ) -> [BufferId; 2] {
+        let FrameData { moment, raster, rest, stage } = *data;
+        let hits = surfaces.hits;
+        let size = moment.size;
+        let key_shafts = self.air.shaft_grid.as_ref().filter(|_| sparams_primary.shaft_grid != 0);
+        let shaft_columns = if let Some([march, filter]) = key_shafts {
+            let size = size.map(|n| n.div_ceil(4));
+            let bytes = u64::from(size[0]) * u64::from(size[1]) * 2 * SHAFT_COLUMN_BYTES;
+            let raw = passes.temp_buffer("shaft columns", bytes);
+            let filtered = passes.temp_buffer("filtered shaft columns", bytes);
+            Bind::new(passes, "fast shaft march", march)
+                .constants("frame", &stage.frame)
+                .constants("sparams", sparams_primary)
+                .fog_wind(stage.fog_wind)
+                .read("hits", hits)
+                .read("stage", stage.stage)
+                .read("rest", rest)
+                .read("copy_rest", stage.copies)
+                .read("planes", raster.planes)
+                .read("landed", raster.landed)
+                .read("flying", raster.flying)
+                .cut_rays(raster)
+                .read("film_values", stage.film_air)
+                .write("shaft_output", raw)
+                .threads(size);
+            Bind::new(passes, "fast shaft filter", filter)
+                .constants("frame", &stage.frame)
+                .read("shaft_input", raw)
+                .write("shaft_output", filtered)
+                .threads(size);
+            filtered
+        } else {
+            hits // No reads of the shaft binding when the grid is inactive.
+        };
+        let cold_columns = if let Some([bounds, march]) =
+            self.air.cold_columns.as_ref().filter(|_| stage.cold_fog)
+        {
+            let size = size.map(|n| n.div_ceil(4));
+            let ground = passes.temp_buffer("cold fog ground bounds", 12 * 12 * 8);
+            let columns =
+                passes.temp_buffer("cold fog columns", u64::from(size[0]) * u64::from(size[1]) * 32);
+            Bind::new(passes, "fast cold bounds", bounds)
+                .constants("frame", &stage.frame)
+                .fog_wind(stage.fog_wind)
+                .read("stage", stage.stage)
+                .write("coarse_out", ground)
+                .threads([12, 12]);
+            Bind::new(passes, "fast cold march", march)
+                .constants("frame", &stage.frame)
+                .fog_wind(stage.fog_wind)
+                .read("stage", stage.stage)
+                .read("hits", hits)
+                .read("coarse_in", ground)
+                .write("cold_output", columns)
+                .threads(size);
+            columns
+        } else {
+            hits
+        };
+
+        [shaft_columns, cold_columns]
+    }
+
+    pub(super) fn record_froxels(
+        &self, passes: &mut Passes, data: &FrameData<'_>, surfaces: &SurfaceFrame,
+        sparams_primary: &FastShadeParams, lg_binding: Option<&LightGridBinding>,
+    ) -> Result<FroxelOutputs, Error> {
+        let FrameData { moment, raster, stage, .. } = *data;
+        let SurfaceFrame { cam, hits, .. } = *surfaces;
+        let size = moment.size;
+        let state = moment.state;
+        let froxel_out = match &self.air.froxel_air {
+            Some(froxel) => froxel.record(
+                passes,
+                self.film.scene,
+                &self.film.time.strikes,
+                &self.geometry,
+                state,
+                size,
+                cam.forward,
+                &cam,
+                stage,
+                raster,
+                hits,
+                sparams_primary,
+                lg_binding,
+            )?,
+            None => self.air.froxel_dummy
+                .as_ref()
+                .expect("froxel dummy allocated when froxel_air is None")
+                .outputs(passes),
+        };
+
+        Ok(froxel_out)
+    }
 }

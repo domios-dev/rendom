@@ -6,7 +6,8 @@
 //! distance fade, and far-cell micro-voxel LODs share one unified draw path.
 
 use super::kernels::{NamedKernels, ShaderBatch};
-use super::{Bind, DrawPush, KIND_MESH, RasterCam};
+use super::surfaces::{DrawPush, KIND_MESH, RasterCam};
+use super::Bind;
 use crate::error::of_card;
 use crate::parts::{Film, World};
 use crate::shaders::Shaders;
