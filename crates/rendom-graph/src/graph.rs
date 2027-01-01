@@ -47,11 +47,17 @@ pub struct Readback {
 }
 
 pub(crate) enum Resource {
-    TempBuffer { name: String, size: u64 },
+    TempBuffer { name: String, size: BufferSize },
     TempImage { name: String, desc: ImageDesc },
     Buffer(Buffer),
     Image(Image),
     Accel(Accel),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum BufferSize {
+    Bytes(u64),
+    Instances(u32),
 }
 
 impl Resource {
@@ -492,12 +498,19 @@ impl Graph {
             self.add(Resource::TempBuffer {
                 name: name.into(),
                 // too large for that is too large for the card, which says so when the frame starts
-                size: size
+                size: BufferSize::Bytes(size
                     .max(16)
                     .checked_next_multiple_of(16)
-                    .unwrap_or(u64::MAX),
+                    .unwrap_or(u64::MAX)),
             }),
         )
+    }
+    /// A temporary buffer for the device's ray instance records.
+    pub fn temp_instances(&mut self, name: &str, count: u32) -> BufferId {
+        BufferId(self.add(Resource::TempBuffer {
+            name: name.into(),
+            size: BufferSize::Instances(count),
+        }))
     }
     /// An image that lives only inside this frame.
     pub fn temp_image(&mut self, name: &str, desc: ImageDesc) -> ImageId {
@@ -523,7 +536,7 @@ impl Graph {
     /// A ray structure, made with `Device::scene_accel` or `Device::mesh_accel`.
     pub fn accel(&mut self, a: &Accel) -> AccelId {
         AccelId(
-            self.known(|r| matches!(r, Resource::Accel(o) if o.address() == a.address()))
+            self.known(|r| matches!(r, Resource::Accel(o) if o.is(a)))
                 .unwrap_or_else(|| self.add(Resource::Accel(a.clone()))),
         )
     }

@@ -1,7 +1,7 @@
 // Places every box as a pure function of film time.
 #include "params.slang"
-#include "rendom/accel.slang"
-RWStructuredBuffer<Instance> instances;
+#include "rendom/instance.slang"
+RWStructuredBuffer<RayInstance> instances;
 
 [shader("compute")] [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -17,6 +17,7 @@ void main(uint3 id : SV_DispatchThreadID)
     float height = 0.45 + level * 0.9 + 9.0 * before * before;
     float a = 0.3 * random(i, 2) + 3.0 * before, c = cos(a), s = sin(a);
     float3 size = float3(0.7 - 0.1 * level, 0.45, 0.7 - 0.1 * level) * (0.8 + 0.2 * random(i, 3));
-    instances[i] = makeInstance(float3(c, 0, s) * size.x, float3(0, size.y, 0), float3(-s, 0, c) * size.z,
-                                float3(cell.x * 2.4, height, cell.y * 2.4), i, params.shape);
+    place_instance(instances, i, float3(c, 0, s) * size.x, float3(0, size.y, 0),
+                   float3(-s, 0, c) * size.z, float3(cell.x * 2.4, height, cell.y * 2.4),
+                   params.shape, i, 255, 0, InstanceOpacity::Opaque);
 }

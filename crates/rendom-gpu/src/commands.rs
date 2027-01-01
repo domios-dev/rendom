@@ -807,13 +807,14 @@ impl Commands {
                 (0, m.triangles)
             }
             (Kind::Instances { most, shapes }, Some((b, n))) => {
-                if n > *most || b.size() < n as u64 * 64 {
+                let stride = size_of::<crate::Instance>() as u64;
+                if n > *most || b.size() < u64::from(n) * stride {
                     return wrong(
                         format!(
                             "'{}' holds at most {most} instances and '{}' has room for {}, but {n} are wanted",
                             a.name(),
                             b.name(),
-                            b.size() / 64
+                            b.size() / stride
                         ),
                         "Make the structure and the buffer for the largest number of pieces.",
                     );

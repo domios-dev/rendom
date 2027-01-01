@@ -246,6 +246,9 @@ impl Compiler {
     }
 
     fn load(&self, s: &ShaderSource, path: &str) -> Option<Arc<[u8]>> {
+        if path.strip_prefix(LIBRARY) == Some("/rendom/instance.slang") {
+            return Some(Arc::from(include_bytes!("instance.slang").as_slice()));
+        }
         let bytes = |t: &Arc<str>| Arc::from(t.as_bytes());
         if let Some(t) = s.text.as_ref().filter(|_| path == s.path) {
             return Some(bytes(t));

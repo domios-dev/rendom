@@ -10,7 +10,7 @@ use bytemuck::{Pod, Zeroable};
 use rendom_core::PieceRest;
 use rendom_core::math::{Vec3, add, rotate};
 use crate::meshes::Meshes;
-use rendom_gpu::{Accel, Buffer, Device, Mesh, Result};
+use rendom_gpu::{Accel, Buffer, Device, Mesh, Result, ShapeTable};
 use std::sync::Arc;
 
 const NO_COPY: u32 = u32::MAX;
@@ -129,7 +129,12 @@ pub(crate) const BYTES: u64 = size_of::<CopyRest>() as u64;
 
 impl Copies {
     /// `None`: the world has no copies.
-    pub fn new(gpu: &Device, world: &World, meshes: Option<&Meshes>) -> Result<Option<Self>> {
+    pub fn new(
+        gpu: &Device,
+        world: &World,
+        meshes: Option<&Meshes>,
+        shapes: &mut ShapeTable,
+    ) -> Result<Option<Self>> {
         if world.pieces.iter().all(|pieces| pieces.copies.is_none()) {
             return Ok(None);
         }
@@ -215,12 +220,12 @@ impl Copies {
                 lean: entry.lean,
             })
             .collect();
-        let addresses: Vec<u64> = models.iter().map(Accel::address).collect();
+        let references: Vec<_> = models.iter().map(|shape| shapes.push(shape.clone())).collect();
         Ok(Some(Self {
             bits,
             buffers: [
                 gpu.upload("copies at rest", &rest)?,
-                gpu.upload("models", &addresses)?,
+                gpu.upload("models", &references)?,
                 gpu.upload("objects of bodies", &objects)?,
             ],
             models,

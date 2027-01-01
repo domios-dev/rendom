@@ -20,6 +20,40 @@ pub struct Instance {
     pub shape: u64,
 }
 
+/// An opaque reference in a shape table. The empty reference places no shape.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct ShapeRef(u64);
+
+/// The shapes a shader may place. Appending shapes keeps existing references valid.
+#[derive(Clone, Default)]
+pub struct ShapeTable(Vec<Accel>);
+
+impl ShapeTable {
+    pub fn from_shapes(shapes: Vec<Accel>) -> Self {
+        Self(shapes)
+    }
+
+    pub fn shapes(&self) -> &[Accel] {
+        &self.0
+    }
+
+    pub fn reference(&self, index: usize) -> ShapeRef {
+        assert!(index < self.0.len());
+        ShapeRef(index as u64 + 1)
+    }
+
+    pub fn push(&mut self, shape: Accel) -> ShapeRef {
+        let index = self.0.len();
+        self.0.push(shape);
+        self.reference(index)
+    }
+
+    pub fn get(&self, shape: ShapeRef) -> Option<&Accel> {
+        self.0.get(usize::try_from(shape.0.checked_sub(1)?).ok()?)
+    }
+}
+
 /// A mesh for a bottom level structure: `[f32; 3]` corners and `u32` indices, three for each triangle.
 #[derive(Clone)]
 pub struct Mesh {
@@ -157,6 +191,24 @@ pub const UNIT_BOX_SIDES: [u32; 36] = [
 ];
 
 impl Device {
+    /// Bytes in one instance record for this device's shader target.
+    pub fn instance_record_size(&self) -> u64 {
+        size_of::<Instance>() as u64
+    }
+
+    /// Storage for instances written by the target's `place_instance`.
+    pub fn instance_buffer(&self, name: &str, count: u32) -> Result<Buffer> {
+        self.buffer(name, (u64::from(count) * self.instance_record_size()).max(16), Memory::Device)
+    }
+
+    /// Binds a shape table for `place_instance`. Keep the shapes alive through the scene build.
+    pub fn upload_shapes(&self, shapes: &ShapeTable) -> Result<Buffer> {
+        let addresses: Vec<_> = std::iter::once(0)
+            .chain(shapes.shapes().iter().map(|shape| shape.0.addr))
+            .collect();
+        self.upload("instance shapes", &addresses)
+    }
+
     /// Room for a structure over the triangles of a mesh. Build it with `Commands::build` or in a pass list.
     pub fn mesh_accel(&self, name: &str, mesh: Mesh) -> Result<Accel> {
         mesh.check(name)?;
@@ -312,6 +364,11 @@ impl Device {
 }
 
 impl Accel {
+    /// Whether both handles refer to the same structure.
+    pub fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn name(&self) -> &str {
         &self.0.name
     }
