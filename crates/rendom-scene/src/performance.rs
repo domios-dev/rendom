@@ -601,6 +601,19 @@ mod tests {
     }
 
     #[test]
+    fn reserved_drawing_rules_are_recognized_and_refused() {
+        let mut scene: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/first/scene.json")).unwrap();
+        scene["film"]["rules"] = serde_json::json!(2);
+        assert_eq!(
+            Scene::read("scene.json", &scene.to_string())
+                .unwrap_err()
+                .code,
+            "scene.not_yet"
+        );
+    }
+
+    #[test]
     fn finish_resolves_camera_against_made_strikes() {
         let mut value: serde_json::Value =
             serde_json::from_str(include_str!("../../../tests/fixtures/first/scene.json")).unwrap();
@@ -670,6 +683,10 @@ mod tests {
         assert_eq!(
             film.film().time.strikes.get(&name("wait.ends")).unwrap(),
             Tick(400)
+        );
+        assert_eq!(
+            film.film().state_at(Tick(400)).unwrap().camera.pos,
+            scene.shots[0].camera[last].camera.pos
         );
         let mut duplicate = draft();
         duplicate.time.strikes.0.insert(name("wait.ends"), Tick(10));

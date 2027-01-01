@@ -9,12 +9,12 @@ use crate::identity::{ENGINE, FilmIdentity, FrameInputs, json};
 use crate::parts::{Film, Group, World};
 use crate::pictures::Pictures;
 use crate::quality::Quality;
-use rendom_core::{Digest, Error, FilmTime, Name, PieceRest, Tick};
+use rendom_core::{Digest, Error, Name, PieceRest, Tick};
 use rendom_gpu::{Buffer, Device, Memory as Place};
 use rendom_graph::Graph as Passes;
 use rendom_look::{Baked, BakedCells, Look, first_cells};
 use rendom_motion::Motion;
-use rendom_scene::{FrameState, Scene, state_at};
+use rendom_scene::FrameState;
 use std::collections::BTreeMap;
 
 /// What has been baked last.
@@ -181,15 +181,14 @@ fn standing_values(
     if states[1..].iter().any(|state| of(state) != first) {
         return Ok(None);
     }
-    let near = changes_near(film.scene, film.time, frame, &states[0], dawn);
+    let near = changes_near(film, frame, &states[0], dawn);
     Ok((!near).then_some(first))
 }
 
 /// Does a track without that of the dawn have another value one frame before or after this one, in the same shot?
 /// `first` is the state at the tick of the frame. The identity of a frame asks this too.
 pub(crate) fn changes_near(
-    scene: &Scene,
-    time: &FilmTime,
+    film: Film<'_>,
     frame: u32,
     first: &FrameState,
     dawn: Option<&Name>,
@@ -197,12 +196,12 @@ pub(crate) fn changes_near(
     [i64::from(frame) - 1, i64::from(frame) + 1]
         .into_iter()
         .any(|near| {
-            let tick = time.rate.frame_to_tick(near);
-            if near < 0 || tick >= time.end {
+            let tick = film.time.rate.frame_to_tick(near);
+            if near < 0 || tick >= film.time.end {
                 return false;
             }
             // before the first shot and behind the last one there is nothing
-            let Ok(state) = state_at(scene, &time.strikes, tick) else {
+            let Ok(state) = film.state_at(tick) else {
                 return false;
             };
             let differs = |(name, value): (&Name, &f32)| {
@@ -220,6 +219,11 @@ fn resting_groups(
     ticks: &[Tick],
     state: &FrameState,
 ) -> Result<Option<Vec<bool>>, Error> {
+    if film.rows.is_some_and(|rows| rows.shots.values().any(|shot|
+        shot.bodies.values().any(|table| table.column("place").is_some())
+    )) {
+        return Ok(None);
+    }
     let open = *ticks.iter().min().expect("a frame has a sample");
     let close = *ticks.iter().max().expect("a frame has a sample");
     let mut takes = Vec::new();

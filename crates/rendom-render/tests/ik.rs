@@ -439,3 +439,144 @@ fn unknown_ik_bone_is_refused_at_renderer_load() {
     assert_eq!(err.code, "ik.unknown_bone", "{err:?}");
     assert!(err.message.contains("hand"), "expected available bone names: {err:?}");
 }
+
+#[test]
+fn performed_box_and_skinned_actor_share_the_drawn_pose() {
+    use rendom_core::{Column, Name, Strikes, Table, Tick, math::UPRIGHT};
+    use rendom_scene::{Draft, Performance, Performed, SceneId};
+    use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+
+    let actor = std::env::var_os("RENDOM_LIVING_ACTOR");
+    let glb = actor.as_ref().map_or_else(rigged_character_glb, |file| std::fs::read(file).unwrap());
+    let scratch = tempfile::tempdir().unwrap();
+    let output = std::env::var_os("RENDOM_LIVING_PROOF").map(PathBuf::from);
+    let folder = output.as_deref().unwrap_or(scratch.path());
+    std::fs::create_dir_all(folder).unwrap();
+    std::fs::write(folder.join("rig.glb"), &glb).unwrap();
+    let mut scene = base_scene(&glb);
+    let head_height = if actor.is_some() { 1.65 } else { 0.5 };
+    let actor_height = if actor.is_some() { 0.89 } else { 1.0 };
+    let actor_turn = if actor.is_some() { rendom_scene::turn_from_angles(180.0, 0.0, 0.0) } else { UPRIGHT };
+    scene["objects"][1]["build"]["ik"] = json!([
+        {"name":"gaze","kind":"look_at","bone":"head","target":[0,-4,head_height],"weight":0.0}
+    ]);
+    let scarf = if actor.is_some() {
+        scene["objects"][1]["size"] = json!([0.75, 0.55, 1.78]);
+        ["scarf_a0", "scarf_a1", "scarf_a2"]
+    } else {
+        ["upper", "lower", "hand"]
+    };
+    scene["objects"][1]["build"]["cloth"] = json!([
+        {"name":"sash","bones":scarf,"kind":"light_scarf"}
+    ]);
+    scene["wind"] = json!({"speed":1.0, "direction":30.0});
+    scene["objects"].as_array_mut().unwrap().push(json!({
+        "name":"box","class":"free","at":[-1.0,0.0,0.35],"size":[0.45,0.5,0.7],"look":"ground"
+    }));
+    scene["acts"] = json!([
+        {"name":"go","who":"rig","from":0,"do":"walk_to","to":[1,0,actor_height]},
+        {"name":"look","who":"rig","from":0,"do":"look_at","at":[2,-3,head_height]},
+        {"name":"slide","who":"box","from":0,"do":"walk_to","to":[-0.8,0,0.35]}
+    ]);
+    let time_json = json!({"rate":[24,1],"end":96000,"strikes":{}});
+    if output.is_some() {
+        std::fs::write(folder.join("scene.json"), serde_json::to_vec_pretty(&scene).unwrap()).unwrap();
+        std::fs::write(folder.join("time.json"), time_json.to_string()).unwrap();
+    }
+    let scene = Scene::read("scene.json", &scene.to_string()).unwrap();
+    let time = FilmTime::read("time.json", &time_json.to_string()).unwrap();
+    let id = SceneId { rev: 1, digest: Digest::of(&glb) };
+    let n = |name: &str| Name::new(name).unwrap();
+    let count = 241;
+    let rows = |shift: f32, look: bool| {
+        let base = |start: f32, y, z, speed, turn| Table::default()
+            .with("place", Column::Vec3((0..count).map(|i| [start + speed * (i as f32 / 240.0), y, z]).collect()))
+            .with("turn", Column::Turn(vec![turn; count]))
+            .with("scale", Column::Vec3(vec![[1.0; 3]; count]));
+        let rig = base(shift, 0.0, actor_height, 0.7, actor_turn)
+            .with("clip", Column::U32(vec![0; count]))
+            .with("clip.time", Column::F32((0..count).map(|i| i as f32 / 120.0).collect()))
+            .with("clip.weight", Column::F32(vec![1.0; count]))
+            .with("ik.gaze.target", Column::Vec3(vec![[2.0, -3.0, head_height]; count]))
+            .with("ik.gaze.weight", Column::F32((0..count)
+                .map(|i| if look && (1..count - 1).contains(&i) { 1.0 } else { 0.0 }).collect()));
+        Performance { of: id, shots: BTreeMap::from([(n("s1"), Arc::new(Performed {
+            first: Tick(0), known: Tick(95_999), end: Some(Tick(96_000)),
+            bodies: BTreeMap::from([(n("rig"), rig), (n("box"), base(-1.3 + shift, 0.0, 0.35, 0.3, UPRIGHT))]),
+            channels: BTreeMap::new(), events: Table::default(), events_since: Tick(0),
+        }))]) }
+    };
+    let mut made = Strikes::default();
+    for act in &scene.acts {
+        made.0.insert(n(&format!("{}.starts", act.name)), Tick(0));
+        made.0.insert(n(&format!("{}.ends", act.name)), Tick(95_999));
+    }
+    let snapshot = Draft::new(id, scene, time, folder).unwrap().finish(rows(0.0, true), made).unwrap();
+    let mut changed = snapshot.clone();
+    for index in 1..=100 {
+        changed = changed.with_rows(Arc::new(rows(index as f32 * 0.003, true))).unwrap();
+    }
+    let forward = snapshot.with_rows(Arc::new(rows(0.0, false))).unwrap();
+    let tick = Tick(24_000);
+    let mut evidence = BTreeMap::new();
+    for (label, preset) in [("clay", Quality::CLAY), ("fast", Quality::FAST), ("final", Quality::FILM)] {
+        let size = if output.is_some() { [960, 540] } else { [320, 180] };
+        let quality = Quality { size, samples: 1, file: FileFormat::Png16Small, ..Quality::named(preset).unwrap() };
+        let mut cache = rendom_render::Cache::new();
+        let mut pose_pixels = BTreeMap::new();
+        let mut baseline_ids = Vec::new();
+        for (case, snapshot) in [("walk-and-look", &snapshot), ("walk", &forward), ("rows-replaced", &changed)] {
+            let film = snapshot.film();
+            let state = film.state_at(tick).unwrap();
+            let mut renderer = Renderer::new_with_cache(&GPU, film, &quality, &mut cache).unwrap();
+            let counters = renderer.cache_stats();
+            if case != "walk-and-look" {
+                assert_eq!(counters.meshes_loaded, 0, "{label} reads the mesh again");
+                assert_eq!(counters.blas_built, 0, "{label} rebuilds a static BLAS");
+            }
+            let started = renderer.start(12).unwrap();
+            let drawn = renderer.finish(started).unwrap();
+            let ids = drawn.frame.layer("ids").unwrap().image().pixels().as_u32().unwrap();
+            if case == "walk-and-look" {
+                baseline_ids.extend_from_slice(ids);
+            } else {
+                assert_ne!(ids, baseline_ids, "{label} has the same ID pixels for {case}");
+            }
+            let mut samples = BTreeMap::new();
+            for name in ["box", "rig"] {
+                let object = film.scene.object(name).unwrap();
+                let pose = film.pose_at(object, tick).unwrap();
+                let object_state = state.object(name).unwrap();
+                assert_eq!(pose, object_state.pose);
+                let place = object_state.space().unwrap().middle;
+                let (screen, _) = state.camera.screen(place, size[0] as f32 / size[1] as f32).unwrap();
+                let mut count = 0;
+                let mut sum = 0;
+                for (i, id) in ids.chunks_exact(2).enumerate() {
+                    if id[0] == object.id().0 {
+                        count += 1;
+                        sum += i % size[0] as usize;
+                    }
+                }
+                assert!(count > 0, "{label} has no pixels for {name}");
+                let centre = (sum as f32 / count as f32 + 0.5) / size[0] as f32;
+                assert!((centre - screen[0]).abs() < 0.06, "{label} {name} has x={centre}, pose projects to {}", screen[0]);
+                samples.insert(name, json!({"pose":place,"screen_x":screen[0],"ids_x":centre,"pixels":count}));
+            }
+            pose_pixels.insert(case, samples);
+            if output.is_some() {
+                let shown = rendom_render::for_file(&drawn, quality.file).unwrap();
+                let image = shown.color().unwrap().image();
+                rendom_output::write_png(&folder.join(format!("{label}-{case}.png")), image,
+                    rendom_output::PngWriteOptions::default()).unwrap();
+            }
+            renderer.recycle(&GPU, &mut cache);
+        }
+        evidence.insert(label, pose_pixels);
+    }
+    if output.is_some() {
+        std::fs::write(folder.join("numbers.json"), serde_json::to_vec_pretty(&evidence).unwrap()).unwrap();
+    }
+    eprintln!("{}", serde_json::to_string(&evidence).unwrap());
+    GPU.check().unwrap();
+}

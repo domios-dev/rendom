@@ -1612,6 +1612,24 @@ pub(super) fn row_history_key(film: Film<'_>, shot: &Name, key: Digest) -> Diges
     ])
 }
 
+fn linked_objects<'a>(film: Film<'a>, seeds: impl IntoIterator<Item = &'a Name>) -> std::collections::BTreeSet<&'a Name> {
+    if film.rows.is_none() || film.scene.links.is_empty() {
+        return Default::default();
+    }
+    let mut objects: std::collections::BTreeSet<_> = seeds.into_iter().collect();
+    loop {
+        let before = objects.len();
+        for link in &film.scene.links {
+            if link.weight > 0.0 && (objects.contains(&link.a) || objects.contains(&link.b)) {
+                objects.extend([&link.a, &link.b]);
+            }
+        }
+        if objects.len() == before {
+            return objects;
+        }
+    }
+}
+
 fn keep_pose_inputs(scene: &mut rendom_scene::Scene) {
     for shot in &mut scene.shots {
         // Camera animation has no effect on a body pose. In particular, a
@@ -1647,11 +1665,14 @@ pub(super) fn history(
         .expect("known shot");
     let start = shot.from.resolve(&film.time.strikes)?;
     let end = state.shot_end;
+    let linked = linked_objects(film, [&object.name]);
+    let pose_track = |name: &Name| is_pose_track(&object.name, name.as_str())
+        || linked.iter().any(|actor| is_pose_track(actor, name.as_str()));
     let tracks: Vec<_> = film
         .scene
         .tracks
         .iter()
-        .filter(|(name, _)| is_pose_track(&object.name, name.as_str()))
+        .filter(|(name, _)| pose_track(name))
         .collect();
     let touches = touched(object);
     let targets: Vec<_> = touches
@@ -1689,6 +1710,13 @@ pub(super) fn history(
         key
     } else {
         Digest::of_parts([("cloth", key.0.as_slice()), ("supports", &json(&targets))])
+    };
+    let key = if linked.is_empty() {
+        key
+    } else {
+        let bodies: Vec<_> = film.scene.objects.iter().filter(|object| linked.contains(&object.name)).collect();
+        let links: Vec<_> = film.scene.links.iter().filter(|link| linked.contains(&link.a) && linked.contains(&link.b)).collect();
+        Digest::of_parts([("cloth", key.0.as_slice()), ("linked", &json(&(bodies, links)))])
     };
     let key = row_history_key(film, &state.shot, key);
     let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1742,10 +1770,10 @@ pub(super) fn history(
     let mut scene = film.scene.clone();
     scene
         .objects
-        .retain(|o| o.name == object.name || touches.contains(&o.name));
+        .retain(|o| o.name == object.name || touches.contains(&o.name) || linked.contains(&o.name));
     scene
         .tracks
-        .retain(|name, _| is_pose_track(&object.name, name.as_str()));
+        .retain(|name, _| pose_track(name));
     scene.shots.retain(|s| s.name == state.shot);
     keep_pose_inputs(&mut scene);
     let mut supports = targets
@@ -2126,19 +2154,14 @@ pub(crate) fn frame_inputs(
         .filter(|o| actors.iter().any(|actor| touched(actor).contains(&o.name)))
         .map(|o| o.name.clone())
         .collect();
-    let linked: Vec<_> = if film.rows.is_some() {
-        inputs.scene.links.iter().filter(|link| {
-            actors.iter().any(|actor| actor.name == link.a || actor.name == link.b)
-        }).flat_map(|link| [&link.a, &link.b]).collect()
-    } else {
-        Vec::new()
-    };
-    scene.objects.retain(|o| has_cloth(o) || hanging(o) || supports.contains(&o.name) || linked.contains(&&o.name));
+    let linked = linked_objects(film, actors.iter().map(|actor| &actor.name));
+    scene.objects.retain(|o| has_cloth(o) || hanging(o) || supports.contains(&o.name) || linked.contains(&o.name));
     keep_pose_inputs(&mut scene);
     scene.tracks.retain(|name, _| {
         actors
             .iter()
             .any(|actor| is_pose_track(&actor.name, name.as_str()))
+            || linked.iter().any(|actor| is_pose_track(actor, name.as_str()))
     });
     let field = film.wind_field()?;
     let mut settings = field.as_ref().map(|field| field.settings.clone());

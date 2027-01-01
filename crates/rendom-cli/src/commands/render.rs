@@ -7,7 +7,7 @@
 //! completion report, only after its file reaches its final name on disk.
 
 use crate::commands::{
-    default_job_dir_for_scene, default_out_dir, format_extension, frame_file_path, load_time, log,
+    default_job_dir_for_scene, default_out_dir, format_extension, frame_file_path, log,
     of_job, of_output, parse_range, read_job_manifest, shown, total_frames, usage_error,
 };
 use crate::commands::draw::resolve_quality;
@@ -972,13 +972,9 @@ fn tell_fast_limits(data: &mut Value, scene: &rendom_scene::Scene, quality: &Qua
 
 fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec<String>), Error> {
     let wall_start = Instant::now();
-    let read_time = || load_time(Some(&asked.scene), asked.time.as_deref(), usage);
-    let loaded = load::scene(&asked.scene, || Ok(read_time()?.time.strikes))?;
-    let loaded_time = read_time()?;
-    let folder = asked.scene.parent().unwrap_or(Path::new("."));
-    let snapshot = load::snapshot(&loaded.scene, &loaded_time.time, folder, Some(&asked.scene))?;
+    let (snapshot, loaded, loaded_time) = load::snapshot_file(&asked.scene, asked.time.as_deref(), usage)?;
     let film = snapshot.film();
-    let Film { scene, time, .. } = film;
+    let Film { scene, time, folder, .. } = film;
     let quality = resolve_quality(Some(quality_name), asked.samples)?.for_frame(scene.frame);
     if let Some(err) = Error::all(quality.check(scene)) {
         return Err(err);

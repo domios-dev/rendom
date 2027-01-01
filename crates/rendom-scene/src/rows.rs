@@ -69,7 +69,9 @@ impl Performed {
                 let b = (a + 1).min(table.rows() - 1);
                 let tick = (self.first + Tick(a as i64 * ROW_STEP.0)).min(self.known);
                 let pose = self.pose(object, Rows { a, b: a, mix: 0.0 })?;
-                for goal in &pose.goals {
+                let middle = self.pose(object, Rows { a, b, mix: 0.5 })?;
+                let next_tick = (tick + ROW_STEP).min(self.known);
+                for goal in pose.goals.iter().chain(&middle.goals) {
                     if !(0.0..=1.0).contains(&goal.weight) {
                         return Err(bad("limb weight"));
                     }
@@ -97,7 +99,7 @@ impl Performed {
                                 .map(|t| t.resolve(strikes))
                                 .transpose()?
                                 .unwrap_or(Tick(i64::MAX));
-                            if (start..end).contains(&tick) {
+                            if start <= next_tick && tick < end {
                                 return Err(crate::check::not_yet(
                                     "a hand link with a simultaneous arm or gaze goal",
                                 ));
@@ -105,7 +107,20 @@ impl Performed {
                         }
                     }
                 }
-                self.pose(object, Rows { a, b, mix: 0.5 })?;
+                if matches!(
+                    &object.build,
+                    Build::Mesh {
+                        retarget: Some(_),
+                        ..
+                    }
+                ) && pose
+                    .base
+                    .is_some_and(|base| base.clips.iter().any(|clip| clip.weight != 0.0))
+                {
+                    return Err(crate::check::not_yet(
+                        "clip shares on a live retargeted mesh",
+                    ));
+                }
             }
         }
         Ok(())
@@ -222,7 +237,10 @@ impl Film<'_> {
         if let Some(performed) = performed {
             return Ok(Some((performed, performed.at(tick)?)));
         }
-        if !self.scene.acts.is_empty() || !self.scene.scripts.is_empty() || self.rows.is_some() {
+        if self.rows.is_some() {
+            return Err(outside(tick));
+        }
+        if !self.scene.acts.is_empty() || !self.scene.scripts.is_empty() {
             return Err(missing(format!("no performance for shot {shot}")));
         }
         Ok(None)
@@ -609,6 +627,45 @@ mod tests {
         assert_eq!(
             body_base(&bad_clip, between).unwrap_err().code,
             "perform.clip_cut"
+        );
+    }
+
+    #[test]
+    fn a_hand_link_refuses_a_goal_that_needs_the_split_solver() {
+        let mut scene = Scene::read(
+            "scene.json",
+            include_str!("../../../tests/fixtures/first/scene.json"),
+        )
+        .unwrap();
+        let digest = Digest::of(b"no mesh read");
+        let object = scene
+            .objects
+            .iter_mut()
+            .find(|object| object.name == n("still_box"))
+            .unwrap();
+        object.build = serde_json::from_value(serde_json::json!({
+            "kind":"mesh","file":"actor.glb","digest":digest,
+            "ik":[{"name":"gaze","kind":"look_at","bone":"head","target":[0,0,0]}]
+        }))
+        .unwrap();
+        scene.links = serde_json::from_value(serde_json::json!([{
+            "name":"reach","a":"still_box","bone_a":"hand","b":"flying_box","bone_b":"hand",
+            "from":0.001,"to":0.002
+        }]))
+        .unwrap();
+        let mut shot = window(0, &[0.0, 0.0, 0.0]);
+        let table = shot.bodies.get_mut(&n("still_box")).unwrap();
+        table
+            .columns
+            .insert(n("ik.gaze.target"), Column::Vec3(vec![[1.0; 3]; 3]));
+        table
+            .columns
+            .insert(n("ik.gaze.weight"), Column::F32(vec![0.0, 1.0, 0.0]));
+        assert_eq!(
+            shot.check_bodies(&scene, &Strikes::default())
+                .unwrap_err()
+                .code,
+            "scene.not_yet"
         );
     }
 }

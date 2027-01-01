@@ -92,6 +92,47 @@ impl Sound {
         };
         (self.bus.as_ref().map_or(bus, Name::as_str), share)
     }
+
+    /// Playback parameters with authored omissions filled in.
+    pub fn filled(&self) -> Result<FilledSound<'_>, Error> {
+        let (bus, world_share) = self.routing();
+        Ok(FilledSound {
+            start: self.start()?,
+            bus,
+            world_share,
+            gain: self.gain.unwrap_or(0.0),
+            near: self.near.unwrap_or(1.0),
+            far: self.far.unwrap_or(20.0),
+            looped: self.looped.unwrap_or(false),
+            pan: self.pan.unwrap_or(0.0),
+            trim: self.trim,
+            fade: self.fade.unwrap_or_default(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FilledSound<'a> {
+    /// Clock or event trigger.
+    pub start: SoundStart,
+    /// Destination bus name.
+    pub bus: &'a str,
+    /// Default world mix share from 0 to 1. An authored world track can replace it.
+    pub world_share: f32,
+    /// Gain in dB.
+    pub gain: f32,
+    /// Full-volume listening radius in metres.
+    pub near: f32,
+    /// Last audible distance in metres.
+    pub far: f32,
+    /// Whether the source file repeats.
+    pub looped: bool,
+    /// Stereo position from -1 to 1.
+    pub pan: f32,
+    /// Optional source excerpt in seconds.
+    pub trim: Option<[f32; 2]>,
+    /// Fade in and out lengths in seconds.
+    pub fade: [f32; 2],
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -171,6 +212,17 @@ mod tests {
         };
         assert_eq!(minimal(Some("lamp")).routing(), ("world", 1.0));
         assert_eq!(minimal(None).routing(), ("effects", 0.0));
+        let cue = minimal(None);
+        let defaults = cue.filled().unwrap();
+        assert_eq!(
+            (defaults.gain, defaults.near, defaults.far, defaults.pan),
+            (0.0, 1.0, 20.0, 0.0)
+        );
+        assert_eq!(
+            (defaults.looped, defaults.trim, defaults.fade),
+            (false, None, [0.0; 2])
+        );
+        assert_eq!(defaults.start, SoundStart::From(When::tick(Tick(0))));
         assert_eq!(
             serde_json::to_value(minimal(None)).unwrap()["at"],
             Value::Null

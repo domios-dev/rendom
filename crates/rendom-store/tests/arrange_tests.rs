@@ -1317,3 +1317,27 @@ fn aside_belongs_to_the_place() {
     assert_eq!(find_obj(&scene, "gate")["aside"], json!([2, 3]));
     assert_eq!(find_obj(&scene, "hall").get("aside"), None);
 }
+
+#[test]
+fn living_names_share_the_namespace_and_rename_only_changes_references() {
+    let dir = TempDir::new().unwrap();
+    let mut scene = castle_scene();
+    scene["acts"] = json!([{"name":"stop","who":"person","do":"stand","at":"hall","from":0}]);
+    scene["sounds"] = json!([{"name":"hum","files":["hall.wav"],"bus":"world","at":"hall","on":"hall.step"}]);
+    let store = SceneStore::create(dir.path().join("scene.json"), scene, &NoopHook).unwrap();
+    let opts = MutateOptions::default();
+    let (_, initial) = store.load().unwrap();
+    let duplicate = rendom_store::SceneOp::Add {
+        collection: "acts".into(),
+        item: json!({"name":"hall","who":"person","from":0,"do":"stand"}),
+    };
+    let error = store.apply(&[duplicate], &opts, &NoopHook).unwrap_err();
+    assert_eq!(error.code, "scene.duplicate_name");
+    assert_eq!(store.load().unwrap().1, initial);
+    store.rename("hall", "gallery", &RenameOptions::default(), &NoopHook).unwrap();
+    let (_, renamed) = store.load().unwrap();
+    assert_eq!(renamed["acts"], json!([{"name":"stop","who":"person","do":"stand","at":"gallery","from":0}]));
+    assert_eq!(renamed["sounds"], json!([{"name":"hum","files":["hall.wav"],"bus":"world","at":"gallery","on":"gallery.step"}]));
+    store.undo(Some(1), &opts, &NoopHook).unwrap();
+    assert_eq!(store.load().unwrap().1, initial);
+}

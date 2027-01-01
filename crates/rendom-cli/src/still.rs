@@ -4,7 +4,7 @@
 //! picture is on disk under its name only if every step was good. Several moments share the card and
 //! the shaders of their scene, several scenes share the card; each picture is the one it would be alone.
 
-use crate::commands::{LoadedTime, load_time, shown};
+use crate::commands::{LoadedTime, shown};
 use crate::load::Loaded;
 use rendom_check::{
     CheckResult, FrameIntegrityMetrics, IntegrityConfig, check_frame, check_frame_file,
@@ -605,15 +605,10 @@ fn load_scene_cached(
             ));
         }
     }
-    let read_time = || load_time(Some(path), explicit_time, USAGE);
-    let loaded = Arc::new(crate::load::scene(path, || Ok(read_time()?.time.strikes))?);
+    let (snapshot, loaded, time) = crate::load::snapshot_file(path, explicit_time, USAGE)?;
+    let (loaded, time) = (Arc::new(loaded), Arc::new(time));
     kept.log("scene", format!("read {}: {}", shown(path), loaded.words()));
-    let time = Arc::new(read_time()?);
-    if let Some(err) = Error::all(loaded.scene.check_time(&time.time)) {
-        return Err(err);
-    }
-    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let snapshot = crate::load::snapshot(&loaded.scene, &time.time, folder, Some(path))?;
+    let folder = snapshot.film().folder;
     let camera_warnings = crate::commands::form::camera_bake_warnings(&loaded.scene, &time.time.strikes, folder, path);
     let sd = scene_bytes
         .as_deref()
@@ -685,16 +680,11 @@ fn resolve_shots(asked: &Asked, time: &FilmTime, verbose: bool) -> Result<Vec<Sh
 
 /// Reads a scene and its times and finds the frames, all without the card.
 fn read<'a>(asked: &Asked, path: &'a Path, verbose: bool) -> Result<Read<'a>, Error> {
-    let read_time = || load_time(Some(path), asked.time.as_deref(), USAGE);
-    let loaded = Arc::new(crate::load::scene(path, || Ok(read_time()?.time.strikes))?);
+    let (snapshot, loaded, time) = crate::load::snapshot_file(path, asked.time.as_deref(), USAGE)?;
+    let (loaded, time) = (Arc::new(loaded), Arc::new(time));
     log_if(verbose, "scene", format!("read {}: {}", shown(path), loaded.words()));
-    let time = Arc::new(read_time()?);
-    if let Some(err) = Error::all(loaded.scene.check_time(&time.time)) {
-        return Err(err);
-    }
-    let shots = resolve_shots(asked, &time.time, verbose)?;
-    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let snapshot = crate::load::snapshot(&loaded.scene, &time.time, folder, Some(path))?;
+    let shots = resolve_shots(asked, snapshot.film().time, verbose)?;
+    let folder = snapshot.film().folder;
     let camera_warnings = crate::commands::form::camera_bake_warnings(&loaded.scene, &time.time.strikes, folder, path);
     Ok(Read { path, loaded, time, snapshot, shots, camera_warnings })
 }

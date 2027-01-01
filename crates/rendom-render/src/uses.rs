@@ -234,7 +234,7 @@ impl FrameInputs<'_> {
         }
         // whether light is baked depends on the tracks one frame before and after, and on nothing else of them
         let near = wants_bake(light, &first)
-            && (changes_near(light, time, frame, &first, dawn_track(light).as_ref())
+            && (changes_near(asked, frame, &first, dawn_track(light).as_ref())
                 || !self.pictures.stand(self.scene, time, frame)?);
         // the last pass holds some of its values since the last even frame, but not from before a cut
         let held = light.film.picture.as_ref().map(|_| {
@@ -795,5 +795,18 @@ mod performance_identity_tests {
         let after = inputs.identities_with_rows(Some(&rows(2.0)), 198..202).unwrap();
         let changed: Vec<_> = (198..202).zip(before.iter().zip(&after)).filter_map(|(frame, (a, b))| (a != b).then_some(frame)).collect();
         assert_eq!(changed, [199, 200]);
+
+        let mut cloth_scene = scene.clone();
+        cloth_scene.wind = Some(serde_json::from_str("\"breeze\"").unwrap());
+        cloth_scene.objects.iter_mut().find(|object| object.name == name).unwrap().build =
+            serde_json::from_value(serde_json::json!({
+                "kind":"mesh","file":"actor.glb","digest":Digest::of(b"no mesh read"),
+                "cloth":[{"name":"sash","bones":["a","b"],"kind":"light_scarf"}]
+            })).unwrap();
+        let inputs = FrameInputs { scene: &cloth_scene, ..inputs };
+        let before = inputs.identities_with_rows(Some(&rows(0.0)), 198..204).unwrap();
+        let after = inputs.identities_with_rows(Some(&rows(2.0)), 198..204).unwrap();
+        assert_eq!(before[0], after[0]);
+        assert!(before[1..].iter().zip(&after[1..]).all(|(before, after)| before != after));
     }
 }

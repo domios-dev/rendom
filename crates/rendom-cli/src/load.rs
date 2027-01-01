@@ -541,6 +541,25 @@ pub fn snapshot(
         .finish(Performance { of: id, shots: BTreeMap::new() }, Strikes::default())
 }
 
+/// Reads the scene and selected clock once and returns the ready film with load diagnostics.
+pub fn snapshot_file(
+    path: &Path,
+    explicit_time: Option<&Path>,
+    usage: &str,
+) -> Result<(Snapshot, Loaded, crate::commands::LoadedTime), Error> {
+    let read_clock = || crate::commands::load_time(Some(path), explicit_time, usage);
+    let mut time = None;
+    let loaded = scene(path, || {
+        let loaded = read_clock()?;
+        let strikes = loaded.time.strikes.clone();
+        time = Some(loaded);
+        Ok(strikes)
+    })?;
+    let time = time.map_or_else(read_clock, Ok)?;
+    let snapshot = snapshot(&loaded.scene, &time.time, folder_of(path), Some(path))?;
+    Ok((snapshot, loaded, time))
+}
+
 /// One object as far as it can be known without the times of the film.
 pub struct Built {
     pub name: String,
