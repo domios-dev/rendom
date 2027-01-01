@@ -132,6 +132,7 @@ fn render(scene_val: &Value, folder: &Path) -> RenderResult {
         scene: &scene,
         time: &time,
         folder,
+        rows: None,
     };
     let gpu = GPU.lock().unwrap_or_else(|broken| broken.into_inner());
     let mut renderer = Renderer::new(&gpu, film, &quality).unwrap();

@@ -19,7 +19,7 @@ const CAMERA_WISH_KEYS: &[&str] = &["want", "eye_z", "round"];
 
 const ROOT_KEYS: &[&str] = &[
     "schema", "name", "frame", "seed", "speed", "wind", "film", "objects", "models", "groups", "looks",
-    "tracks", "links", "light_zones", "shots",
+    "tracks", "links", "light_zones", "acts", "scripts", "sounds", "buses", "rooms", "shots",
 ];
 const OBJECT_KEYS: &[&str] = &[
     "name",
@@ -45,6 +45,7 @@ const CAMERA_KEY_KEYS: &[&str] = &[
 const TRACK_KEY_KEYS: &[&str] = &["at", "value", "ease"];
 const LOOK_KEYS: &[&str] = &["kind", "surface", "lights", "behind", "picture", "light_mode", "values"];
 const FILM_KEYS: &[&str] = &[
+    "rules",
     "distance",
     "light",
     "air",
@@ -385,6 +386,7 @@ pub(crate) fn load_scene(
         let mut scene: Scene = serde_json::from_value(value).map_err(|error| {
             let message = error.to_string();
             let code = match error.classify() {
+                Category::Data if message.starts_with("sound.two_starts") => "sound.two_starts",
                 Category::Data if message.starts_with("unknown field") => "scene.unknown_key",
                 Category::Data => "scene.invalid_value",
                 _ => "scene.invalid_json",
@@ -404,6 +406,7 @@ pub(crate) fn load_scene(
         serde_json::from_str(text).map_err(|error| {
             let message = error.to_string();
             let code = match error.classify() {
+                Category::Data if message.starts_with("sound.two_starts") => "sound.two_starts",
                 Category::Data if message.starts_with("unknown field") => "scene.unknown_key",
                 Category::Data => "scene.invalid_value",
                 _ => "scene.invalid_json",

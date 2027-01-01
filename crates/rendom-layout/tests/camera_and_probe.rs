@@ -412,6 +412,11 @@ fn range_probe_catches_mid_shot_out_of_frame_on_castle_draft() {
         tracks: BTreeMap::new(),
         links: Vec::new(),
         light_zones: Vec::new(),
+        acts: Vec::new(),
+        scripts: Vec::new(),
+        sounds: Vec::new(),
+        buses: Vec::new(),
+        rooms: Vec::new(),
         shots: vec![Shot {
             name: Name::new("opening").unwrap(),
             from: When::tick(Tick::from_seconds(0.8)),
@@ -726,4 +731,39 @@ fn a_place_known_only_on_the_card_shows_in_probe_and_find() {
     // Whoever asks from this very place cannot be answered.
     let from = find_in_scene(&scene, &strikes, &near("banner")).unwrap_err();
     assert_eq!(from.code, "operator.no_cpu_version");
+}
+
+#[test]
+fn probe_reads_the_same_box_as_the_snapshot() {
+    use rendom_core::{Column, Digest, Table};
+    use rendom_scene::{Draft, Performance, Performed, SceneId};
+    use std::{path::Path, sync::Arc};
+
+    let scene = Scene::read("scene.json", include_str!("../../../tests/fixtures/first/scene.json")).unwrap();
+    let time = FilmTime::read("time.json", include_str!("../../../tests/fixtures/first/time.json")).unwrap();
+    let name = Name::new("still_box").unwrap();
+    let shot = scene.shots[0].name.clone();
+    let id = SceneId { rev: 1, digest: Digest::of(b"probe rows") };
+    let snapshot = Draft::new(id, scene, time, Path::new(".")).unwrap()
+        .finish(Performance { of: id, shots: BTreeMap::new() }, Strikes::default()).unwrap();
+    let places = [[-0.8, 0.6, 0.7], [-0.5, 0.6, 0.7]];
+    let table = Table::default()
+        .with("place", Column::Vec3(places.to_vec()))
+        .with("turn", Column::Turn(vec![UPRIGHT; 2]))
+        .with("scale", Column::Vec3(vec![[1.0; 3]; 2]));
+    let rows = Performed::new(
+                     Tick(0), Tick(400), None,
+        BTreeMap::from([(name.clone(), table)]), BTreeMap::new(),
+        Table::default(), Tick(0),
+    );
+    let snapshot = snapshot.with_rows(Arc::new(Performance { of: id, shots: BTreeMap::from([(shot, Arc::new(rows))]) })).unwrap();
+    let film = snapshot.film();
+    let tick = Tick(200);
+    let probe = rendom_layout::probe_film_range(film, None, tick, tick + Tick(1),
+        &[name.as_str()], None).unwrap();
+    let state = film.state_at(tick).unwrap();
+    let own = state.object(name.as_str()).unwrap().space().unwrap();
+    assert!((own.middle[0] + 0.65).abs() < 1e-6);
+    let expected = project_boxes_camera(&[own], &state.camera, film.scene.frame[0] as f32 / film.scene.frame[1] as f32);
+    assert_eq!(probe[&name].worst.screen, expected);
 }

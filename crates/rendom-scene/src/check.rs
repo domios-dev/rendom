@@ -14,6 +14,14 @@ fn refused(code: &str, message: String, next: &str) -> Error {
     Error::new(Failure::Refused, code, message, next)
 }
 
+pub(crate) fn not_yet(feature: &str) -> Error {
+    refused(
+        "scene.not_yet",
+        format!("{feature} is defined but does not run in this build"),
+        "remove this field until its engine support is available",
+    )
+}
+
 fn unknown<'a>(what: &str, name: &Name, known: impl Iterator<Item = &'a Name>) -> Error {
     let known: Vec<&str> = known.map(Name::as_str).collect();
     Error::new(
@@ -246,7 +254,7 @@ fn no_model(scene: &Scene, model: &Name, object: &Object) -> Option<Error> {
             "is made of letters",
             "write the words as an object beside the copies",
         ),
-        Build::Plane | Build::Field { .. } | Build::Volume { .. } => says(
+        Build::Plane | Build::Field { .. } | Build::Volume { .. } | Build::Water { .. } => says(
             "model.build",
             "is a plane, air volume or a part of the field",
             "build it as a solid or of pieces",
@@ -274,6 +282,16 @@ pub(crate) fn check_located(
     };
 
     let mut errors = Vec::new();
+    for (used, word) in [
+        (scene.film.rules.is_some(), "film/rules"),
+        (!scene.sounds.is_empty(), "sounds"),
+        (!scene.buses.is_empty(), "buses"),
+        (!scene.rooms.is_empty(), "rooms"),
+    ] {
+        if used {
+            errors.push(locate(not_yet(word), &format!("/{word}"), ""));
+        }
+    }
     if let Some(wind) = &scene.wind {
         let settings = wind.settings();
         if let Err(fault) = settings.validate() {
@@ -469,6 +487,69 @@ pub(crate) fn check_located(
                 &format!("/groups/{j}/name"),
                 &format!("/groups/{j}"),
             ));
+        }
+    }
+
+    names.extend(scene.shots.iter().map(|shot| &shot.name));
+    for (collection, members) in [
+        ("acts", scene.acts.iter().map(|x| &x.name).collect::<Vec<_>>()),
+        ("sounds", scene.sounds.iter().map(|x| &x.name).collect()),
+        ("buses", scene.buses.iter().map(|x| &x.name).collect()),
+        ("rooms", scene.rooms.iter().map(|x| &x.name).collect()),
+    ] {
+        for (index, name) in members.into_iter().enumerate() {
+            let path = format!("/{collection}/{index}");
+            if name.as_str().contains('.') || name.is_member() {
+                errors.push(locate(refused(
+                    "scene.invalid_name", format!("{collection} name {name:?} contains a dot or slash"),
+                    "use a name without dots or slashes",
+                ), &format!("{path}/name"), &path));
+            } else if !names.insert(name) {
+                errors.push(locate(refused(
+                    "scene.duplicate_name", format!("{name:?} is already used by another named scene entry"),
+                    "give the entry a unique name",
+                ), &format!("{path}/name"), &path));
+            }
+        }
+    }
+    let static_writers = (!scene.acts.is_empty()).then(|| {
+        crate::writers::existing_writers(scene, None).expect("no timed writers asked")
+    });
+    for (index, act) in scene.acts.iter().enumerate() {
+        let path = format!("/acts/{index}");
+        use crate::{Deed, Goal};
+        let goals: Vec<&Goal> = match &act.deed {
+            Deed::Stand { at, face } => at.iter().chain(face).collect(),
+            Deed::WalkTo { to, by, .. } => std::iter::once(to).chain(by).collect(),
+            Deed::LookAt { at, .. } => vec![at],
+            _ => Vec::new(),
+        };
+        for goal in goals {
+            if let Goal::Thing(name) = goal && scene.object(name.as_str()).is_none() {
+                errors.push(locate(unknown("act target", name, scene.objects.iter().map(|object| &object.name)), &path, &path));
+            }
+        }
+        let problem = match scene.object(act.who.as_str()) {
+            None => Some(unknown("act subject", &act.who, scene.objects.iter().map(|object| &object.name))),
+            Some(object) if !crate::writers::admits_rows(object) => Some(refused(
+                "perform.two_writers",
+                format!("{} cannot lead {} while its build or operator graph supplies its pose", act.name, act.who),
+                "use an object whose pose can be led by an act",
+            )),
+            Some(object) => {
+                let mut possible: Vec<_> = static_writers.iter().flatten()
+                    .filter(|writer| writer.who == act.who).cloned().collect();
+                possible.extend(act.deed.layers(object).into_iter().map(|layer| {
+                    crate::WriterSpan {
+                        who: act.who.clone(), layer, ticks: Tick(0)..Tick(1),
+                        writer: act.name.clone(), place: None,
+                    }
+                }));
+                crate::check_writers(&possible).err()
+            }
+        };
+        if let Some(error) = problem {
+            errors.push(locate(error, &format!("{path}/who"), &path));
         }
     }
 
@@ -1099,6 +1180,10 @@ pub(crate) fn check_located(
                 let _ = (mould, map, grid);
                 continue;
             }
+            Build::Water { .. } => {
+                errors.push(locate(not_yet("water"), &format!("{obj_path}/build/kind"), obj_path));
+                continue;
+            }
             Build::Plane | Build::Field { shape: None, .. } => continue,
         };
         let table_path = format!("{obj_path}/build/table");
@@ -1460,7 +1545,7 @@ pub(crate) fn check_time(scene: &Scene, time: &FilmTime) -> Vec<Error> {
             | Build::Copies { operators, .. }
             | Build::Points { operators, .. } => &operators.nodes,
             Build::Field { operators, .. } => &operators.nodes,
-            Build::Plane | Build::Volume { .. } => continue,
+            Build::Plane | Build::Volume { .. } | Build::Water { .. } => continue,
         };
         for node in ops {
             let operator = operators.iter().find(|o| o.name == node.operator);

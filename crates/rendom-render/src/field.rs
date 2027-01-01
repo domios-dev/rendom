@@ -16,7 +16,7 @@ use rendom_gpu::{Device, Kernel};
 use rendom_look::Numbers;
 use rendom_graph::{Graph as Passes, Runner};
 use rendom_motion::scatter::Distance;
-use rendom_scene::{Scene, state_at};
+use rendom_scene::Scene;
 use rendom_sim::Distances;
 
 /// `Params` in `ask_field.slang`.
@@ -198,7 +198,7 @@ impl Field {
             groups: Vec::new(),
             ..film.scene.clone()
         };
-        let state = state_at(&scene, &film.time.strikes, tick)?;
+        let state = (Film { scene: &scene, ..film }).state_at(tick)?;
         Ok(Moment {
             values: (self.numbers)(&state, None),
             tick: card_tick(tick)?,
@@ -487,7 +487,7 @@ impl Paint {
     /// The surface at each place with its normal, at a moment. Detail finer than `pixel` metres is left out.
     pub fn ask(&mut self, film: Film, tick: Tick, places: &[(Vec3, Vec3)], pixel: f32) -> Result<Vec<Painted>, Error> {
         let scene = Scene { objects: Vec::new(), groups: Vec::new(), ..film.scene.clone() };
-        let state = state_at(&scene, &film.time.strikes, tick)?;
+        let state = (Film { scene: &scene, ..film }).state_at(tick)?;
         let object = film.scene.objects.iter().find(|object| object.id().0 == self.object);
         self.values = (self.numbers)(&state, object.and_then(|object| film.scene.looks.get(&object.look)));
         in_portions(places.len(), &mut self.cost, |some| {

@@ -50,6 +50,7 @@ fn main() {
         scene: &scene,
         time: &time,
         folder,
+        rows: None,
     };
     let initial_memory = gpu.memory_use().0;
     let begin = Instant::now();

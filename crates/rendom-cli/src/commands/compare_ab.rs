@@ -19,8 +19,8 @@ use rendom_output::{
     RawPixelFormat, VideoFrameReader, VideoPipe, VideoPipeConfig, VideoProbe, frame_file_size,
     probe_video, read_png,
 };
-use rendom_render::{FileFormat, Film, PictureOut, Quality, Renderer, Started, Way};
-use rendom_scene::{Scene, WorldBox, state_at};
+use rendom_render::{FileFormat, PictureOut, Quality, Renderer, Started, Way};
+use rendom_scene::{Scene, WorldBox};
 use rendom_sheet::{
     AbFrameMetric, AbLayout, AbSheetTile, AbVideoComposer, CropRectF, FollowCropTrack,
     build_ab_sheets, measure_panel_diff, resample_crop_to_rgb24, top_most_different,
@@ -1007,15 +1007,16 @@ fn build_follow_track(
     moments_sec: &[f64],
 ) -> Result<FollowCropTrack, Error> {
     // Prefer NEW scene if it has `name`, else OLD scene.
-    let candidates: Vec<(&Scene, &FilmTime, [u32; 2])> = [new_src, old_src]
+    let candidates: Vec<(&Scene, &FilmTime, &Path, [u32; 2])> = [new_src, old_src]
         .into_iter()
         .filter_map(|src| match src {
             AbSource::Scene {
                 loaded,
                 time,
                 quality,
+                path,
                 ..
-            } => Some((&loaded.scene, time, quality.size)),
+            } => Some((&loaded.scene, time, path.as_path(), quality.size)),
             _ => None,
         })
         .collect();
@@ -1029,19 +1030,19 @@ fn build_follow_track(
         ));
     }
 
-    let mut chosen: Option<(&Scene, &FilmTime, [u32; 2], Vec<String>)> = None;
+    let mut chosen: Option<(&Scene, &FilmTime, &Path, [u32; 2], Vec<String>)> = None;
     let mut all_names: Vec<String> = Vec::new();
-    for (scene, time, size) in &candidates {
+    for (scene, time, path, size) in &candidates {
         let matched = resolve_follow_objects(scene, name);
         if !matched.is_empty() {
-            chosen = Some((*scene, *time, *size, matched));
+            chosen = Some((*scene, *time, *path, *size, matched));
             break;
         }
         all_names.extend(scene.objects.iter().map(|o| o.name.to_string()));
         all_names.extend(scene.groups.iter().map(|g| g.name.to_string()));
     }
 
-    let Some((scene, time, ref_size, target_objects)) = chosen else {
+    let Some((scene, time, path, ref_size, target_objects)) = chosen else {
         let refs: Vec<&str> = all_names.iter().map(String::as_str).collect();
         let near = nearest_names(name, refs, 5);
         return Err(Error::new(
@@ -1055,11 +1056,18 @@ fn build_follow_track(
         ));
     };
 
+    let folder = path.parent().unwrap_or_else(|| Path::new("."));
+    let snapshot = load::snapshot(scene, time, folder, Some(path))?;
     let aspect = ref_size[0] as f32 / ref_size[1] as f32;
     let mut raw_boxes: Vec<Option<[f64; 4]>> = Vec::with_capacity(moments_sec.len());
     for &sec in moments_sec {
         let tick = Tick::from_seconds(sec);
-        let box_opt = state_at(scene, &time.strikes, tick).ok().and_then(|st| {
+        let state = match snapshot.film().state_at(tick) {
+            Ok(state) => Some(state),
+            Err(error) if error.code == "clock.outside" => None,
+            Err(error) => return Err(error),
+        };
+        let box_opt = state.and_then(|st| {
             let mut world_boxes: Vec<WorldBox> = Vec::with_capacity(target_objects.len());
             for obj_name in &target_objects {
                 if let Some(os) = st.objects.iter().find(|o| o.name.as_str() == obj_name) {
@@ -1242,11 +1250,8 @@ fn stream_scene_frames(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let film = Film {
-        scene,
-        time,
-        folder,
-    };
+    let snapshot = crate::load::snapshot(scene, time, folder, Some(path))?;
+    let film = snapshot.film();
     let unique_frames: Vec<u32> = {
         let mut s = indices.to_vec();
         s.sort_unstable();

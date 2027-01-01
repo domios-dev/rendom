@@ -1215,7 +1215,7 @@ fn shot_path_spline_is_c1_no_overshoot_honors_corner_and_per_stretch_ease_and_pr
         build: Default::default(),
     });
     let obj = &animated.objects[1];
-    let p_mid = rendom_scene::object_pose_at(obj, &strikes, Tick::from_seconds(0.5))
+    let p_mid = rendom_scene::authored_key_at(obj, &strikes, Tick::from_seconds(0.5))
         .unwrap()
         .unwrap();
     assert!(

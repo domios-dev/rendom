@@ -6,7 +6,7 @@ use rendom_core::{Error, Failure, FilmTime, FrameRate, Strikes, Tick};
 use rendom_gpu::Device;
 use rendom_mesh::{Bytes, Mesh};
 use rendom_render::field::Field;
-use rendom_render::{Cache, FileFormat, Film, Quality, Renderer};
+use rendom_render::{Cache, FileFormat, Quality, Renderer};
 use rendom_scene::Scene;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -237,11 +237,8 @@ impl Studio {
             end: Tick(48000),
             strikes: Strikes::default(),
         };
-        let film = Film {
-            scene: &scene,
-            time: &time,
-            folder,
-        };
+        let snapshot = crate::load::snapshot(&scene, &time, folder, None)?;
+        let film = snapshot.film();
         let quality = Quality {
             size,
             samples,

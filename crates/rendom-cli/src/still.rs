@@ -4,7 +4,7 @@
 //! picture is on disk under its name only if every step was good. Several moments share the card and
 //! the shaders of their scene, several scenes share the card; each picture is the one it would be alone.
 
-use crate::commands::{LoadedTime, load_time, shown};
+use crate::commands::{LoadedTime, shown};
 use crate::load::Loaded;
 use rendom_check::{
     CheckResult, FrameIntegrityMetrics, IntegrityConfig, check_frame, check_frame_file,
@@ -15,7 +15,7 @@ use rendom_output::{
     DiskWriteBackend, ExrWriteOptions, FrameWriteJob, OutputError, OutputTarget, PngCompression,
     PngWriteOptions, WriteBackend, encode_png_to_writer, write_atomically,
 };
-use rendom_render::{Cache, CacheStats, Drawn, FileFormat, Film, Quality, Renderer, View, for_file};
+use rendom_render::{Cache, CacheStats, Drawn, FileFormat, Quality, Renderer, View, for_file};
 use rendom_render::shaders::Cost;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -87,6 +87,7 @@ struct CachedScene {
     explicit_time: Option<PathBuf>,
     loaded: Arc<Loaded>,
     time: Arc<LoadedTime>,
+    snapshot: rendom_scene::Snapshot,
     camera_warnings: Vec<Error>,
 }
 
@@ -275,6 +276,7 @@ struct Read<'a> {
     path: &'a Path,
     loaded: Arc<Loaded>,
     time: Arc<LoadedTime>,
+    snapshot: rendom_scene::Snapshot,
     shots: Vec<Shot>,
     camera_warnings: Vec<Error>,
 }
@@ -315,12 +317,13 @@ pub(crate) fn warm_scene(
     if let Some(n) = samples {
         quality.samples = n;
     }
-    let (loaded, time, camera_warnings, _, _) = load_scene_cached(scene_path, explicit_time, kept, true)?;
+    let (loaded, time, snapshot, camera_warnings, _, _) = load_scene_cached(scene_path, explicit_time, kept, true)?;
     let scene_quality = quality.clone().for_frame(loaded.scene.frame);
     let read = Read {
         path: scene_path,
         loaded,
         time,
+        snapshot,
         shots: Vec::new(),
         camera_warnings,
     };
@@ -565,7 +568,7 @@ fn load_scene_cached(
     explicit_time: Option<&Path>,
     kept: &mut Kept,
     reload: bool,
-) -> Result<(Arc<Loaded>, Arc<LoadedTime>, Vec<Error>, bool, bool), Error> {
+) -> Result<(Arc<Loaded>, Arc<LoadedTime>, rendom_scene::Snapshot, Vec<Error>, bool, bool), Error> {
     let key = scene_cache_key(path);
     let explicit_owned = explicit_time.map(Path::to_path_buf);
     if !reload
@@ -575,6 +578,7 @@ fn load_scene_cached(
         return Ok((
             cached.loaded.clone(),
             cached.time.clone(),
+            cached.snapshot.clone(),
             cached.camera_warnings.clone(),
             false,
             false,
@@ -594,20 +598,17 @@ fn load_scene_cached(
             return Ok((
                 cached.loaded.clone(),
                 cached.time.clone(),
+                cached.snapshot.clone(),
                 cached.camera_warnings.clone(),
                 false,
                 false,
             ));
         }
     }
-    let read_time = || load_time(Some(path), explicit_time, USAGE);
-    let loaded = Arc::new(crate::load::scene(path, || Ok(read_time()?.time.strikes))?);
+    let (snapshot, loaded, time) = crate::load::snapshot_file(path, explicit_time, USAGE)?;
+    let (loaded, time) = (Arc::new(loaded), Arc::new(time));
     kept.log("scene", format!("read {}: {}", shown(path), loaded.words()));
-    let time = Arc::new(read_time()?);
-    if let Some(err) = Error::all(loaded.scene.check_time(&time.time)) {
-        return Err(err);
-    }
-    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let folder = snapshot.film().folder;
     let camera_warnings = crate::commands::form::camera_bake_warnings(&loaded.scene, &time.time.strikes, folder, path);
     let sd = scene_bytes
         .as_deref()
@@ -625,12 +626,13 @@ fn load_scene_cached(
             explicit_time: explicit_owned,
             loaded: loaded.clone(),
             time: time.clone(),
+            snapshot: snapshot.clone(),
             camera_warnings: camera_warnings.clone(),
         },
     );
     let reloaded_scene = prev.as_ref().is_none_or(|p| p.scene_digest != sd);
     let reloaded_time = prev.as_ref().is_none_or(|p| p.time_digest != td || p.time_path != time.path);
-    Ok((loaded, time, camera_warnings, reloaded_scene, reloaded_time))
+    Ok((loaded, time, snapshot, camera_warnings, reloaded_scene, reloaded_time))
 }
 
 fn read_cached<'a>(
@@ -639,7 +641,7 @@ fn read_cached<'a>(
     kept: &mut Kept,
     reload: bool,
 ) -> Result<(Read<'a>, bool, bool), Error> {
-    let (loaded, time, camera_warnings, reloaded_scene, reloaded_time) =
+    let (loaded, time, snapshot, camera_warnings, reloaded_scene, reloaded_time) =
         load_scene_cached(path, asked.time.as_deref(), kept, reload)?;
     let shots = resolve_shots(asked, &time.time, !kept.quiet)?;
     Ok((
@@ -647,6 +649,7 @@ fn read_cached<'a>(
             path,
             loaded,
             time,
+            snapshot,
             shots,
             camera_warnings,
         },
@@ -677,17 +680,13 @@ fn resolve_shots(asked: &Asked, time: &FilmTime, verbose: bool) -> Result<Vec<Sh
 
 /// Reads a scene and its times and finds the frames, all without the card.
 fn read<'a>(asked: &Asked, path: &'a Path, verbose: bool) -> Result<Read<'a>, Error> {
-    let read_time = || load_time(Some(path), asked.time.as_deref(), USAGE);
-    let loaded = Arc::new(crate::load::scene(path, || Ok(read_time()?.time.strikes))?);
+    let (snapshot, loaded, time) = crate::load::snapshot_file(path, asked.time.as_deref(), USAGE)?;
+    let (loaded, time) = (Arc::new(loaded), Arc::new(time));
     log_if(verbose, "scene", format!("read {}: {}", shown(path), loaded.words()));
-    let time = Arc::new(read_time()?);
-    if let Some(err) = Error::all(loaded.scene.check_time(&time.time)) {
-        return Err(err);
-    }
-    let shots = resolve_shots(asked, &time.time, verbose)?;
-    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let shots = resolve_shots(asked, snapshot.film().time, verbose)?;
+    let folder = snapshot.film().folder;
     let camera_warnings = crate::commands::form::camera_bake_warnings(&loaded.scene, &time.time.strikes, folder, path);
-    Ok(Read { path, loaded, time, shots, camera_warnings })
+    Ok(Read { path, loaded, time, snapshot, shots, camera_warnings })
 }
 
 /// Gives each picture of a scene the names of its files.
@@ -766,11 +765,7 @@ fn open_scene<'a>(
     read: &'a Read<'a>,
     quality: &'a Quality,
 ) -> Result<(Renderer<'a>, Vec<PathBuf>), Error> {
-    let film = Film {
-        scene: &read.loaded.scene,
-        time: &read.time.time,
-        folder: read.path.parent().unwrap_or(Path::new(".")),
-    };
+    let film = read.snapshot.film();
     let mut renderer = if kept.lazy_moments && !read.shots.is_empty() {
         let intervals = crate::load::frame_tick_intervals(
             &read.loaded.scene,

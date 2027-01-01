@@ -287,6 +287,7 @@ impl Free {
                 json(&(object, inputs(film.scene), &film.time.strikes, start, last)).as_slice(),
             ),
         ]);
+        let key = super::super::row_history_key(film, &state.shot, key);
         let directory = rendom_shader::default_cache_dir().join("cloth");
         if let Some((tape, stretch)) =
             rendom_geometry::load_prepared::<(History, f32)>("CLOTH", &directory, key)
@@ -309,11 +310,11 @@ impl Free {
         keep_pose_inputs(&mut scene);
         scene.tracks.clear();
         let moving = scene.objects.iter().any(|object| {
-            object
+            (film.rows.is_some() && film.can_lead(object)) || object
                 .pieces()
                 .is_some_and(|(_, graph)| !graph.nodes.is_empty())
         });
-        let first = state_at(&scene, &film.time.strikes, start)?;
+        let first = (Film { scene: &scene, ..film }).state_at(start)?;
         let actor_space = |frame: &FrameState| {
             frame
                 .object(object.name.as_str())
@@ -332,7 +333,7 @@ impl Free {
             )
         };
         let rest: Vec<_> = self.rest.iter().map(|&p| posed(p, world)).collect();
-        let field = rendom_scene::wind_field(film.scene, &film.time.strikes)?;
+        let field = film.wind_field()?;
         let ground = field.as_ref().map_or(0.0, |f| f.settings.ground);
         let mut supports: Vec<_> = setup
             .touch
@@ -422,7 +423,7 @@ impl Free {
             let tick = Tick((start.0 + step * STRIDE).min(last.0));
             let held_time = tick.max(start);
             let changed = (step > 0 && moving)
-                .then(|| state_at(&scene, &film.time.strikes, tick))
+                .then(|| (Film { scene: &scene, ..film }).state_at(tick))
                 .transpose()?;
             let frame = changed.as_ref().unwrap_or(&first);
             let world = actor_space(frame)?;
@@ -670,6 +671,7 @@ mod tests {
             scene: &scene,
             time: &time,
             folder,
+            rows: None,
         };
         let state = state_at(&scene, &time.strikes, Tick(0)).unwrap();
         let began = Instant::now();

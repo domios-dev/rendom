@@ -41,7 +41,7 @@ use rendom_graph::{
 use rendom_image::{ColorSpace, Extent2D, Frame, FrameMetadata, Image, PixelFormat};
 use rendom_look::{FastStage, Look, asks_for_skins, with_library};
 use rendom_mesh::{DrawIndexedIndirectCommand, MeshTransform, SelectOptions};
-use rendom_scene::{FrameState, state_at, update_state_at};
+use rendom_scene::FrameState;
 use rendom_shader::{ShaderSource, Stage};
 use rendom_sim::Bake;
 use std::collections::HashMap;
@@ -408,7 +408,7 @@ impl<'a> Fast<'a> {
         let pictures = Arc::new(Pictures::open_with_cache(scene, film.folder, pic_cache)?);
         let mut shaders = Shaders::with_cache(gpu, film.folder, shader_cache);
         let baked = rendom_sim::open(scene, film.time, film.folder)?;
-        let mut world = World::new(&shaders, scene)?;
+        let mut world = World::for_film(&shaders, film)?;
         world.attach(scene, &baked);
         let movers = mover::movers(&mut shaders, &world, film)?;
         let meshlet_lod = std::env::var_os("RENDOM_FAST_LOD").is_none_or(|v| v != "0");
@@ -454,6 +454,7 @@ impl<'a> Fast<'a> {
             }
         }
         let look_film = rendom_look::Film {
+            resolved: Some(film),
             scene,
             strikes: &film.time.strikes,
             folder: film.folder,
@@ -1145,9 +1146,9 @@ impl<'a> Fast<'a> {
         }
         let mut state_slot = self.cached_state.take();
         if let Some(ref mut cached) = state_slot {
-            update_state_at(scene, &time.strikes, open, cached)?;
+            self.film.update_state_at(open, cached)?;
         } else {
-            state_slot = Some(state_at(scene, &time.strikes, open)?);
+            state_slot = Some(self.film.state_at(open)?);
         }
         let state = state_slot.as_ref().expect("state initialized");
         let size = self.quality.size;
@@ -2162,8 +2163,7 @@ impl<'a> Fast<'a> {
             Some(lg) => Some(lg.prepare_frame(
                 self.pack_out.gpu(),
                 &mut passes,
-                self.film.scene,
-                self.film.folder,
+                self.film,
                 state.camera.pos,
                 &stage.lamp_looks,
             )?),
@@ -2267,8 +2267,7 @@ impl<'a> Fast<'a> {
         let froxel_out = match &self.froxel_air {
             Some(froxel) => froxel.record(
                 &mut passes,
-                self.film.scene,
-                &self.film.time.strikes,
+                self.film,
                 &self.geometry,
                 state,
                 size,
@@ -2409,7 +2408,7 @@ impl<'a> Fast<'a> {
                 )
             });
             let even = time.rate.frame_to_tick(i64::from(frame & !1));
-            let held = match state_at(scene, &time.strikes, even) {
+            let held = match self.film.state_at(even) {
                 Ok(s) if s.shot == state.shot => s,
                 Ok(_) => state.clone(),
                 Err(error) if error.code == "clock.outside" => state.clone(),
@@ -2544,7 +2543,7 @@ impl<'a> Fast<'a> {
         if open >= time.end {
             return Err(outside(frame, open, time));
         }
-        let state = state_at(scene, &time.strikes, open)?;
+        let state = self.film.state_at(open)?;
         let size = self.quality.size;
         let mut passes = Passes::new(format!("bake light {frame}"));
         let moment = Moment {
@@ -2633,7 +2632,7 @@ impl<'a> Fast<'a> {
                 continue;
             }
             let (meta, sh_buf, off_buf, vis_buf) =
-                lg.record_bake_zone(&mut passes, scene, zone, &stage, &raster, rest, &sparams);
+                lg.record_bake_zone(&mut passes, self.film, zone, &stage, &raster, rest, &sparams);
             let rb_sh = passes.read_back(sh_buf);
             let rb_off = passes.read_back(off_buf);
             let rb_vis = passes.read_back(vis_buf);

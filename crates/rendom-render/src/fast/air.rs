@@ -12,8 +12,9 @@
 use super::mould::VolumeAssets;
 use crate::shaders::Shaders;
 use crate::simple::geometry::Geometry;
+use crate::wake::{AirObstacle, MAX_AIR_OBSTACLES};
 use rendom_core::math::{Vec3, add, rotate};
-use rendom_core::{Error, Failure, Strikes, Tick};
+use rendom_core::{Error, Failure};
 use rendom_geometry::RasterData;
 use rendom_gpu::{
     BlendMode, ClearColor, CompareOp, Device, Filter, Format, GraphicsPipeline,
@@ -21,7 +22,7 @@ use rendom_gpu::{
 };
 use rendom_graph::{BufferId, DrawBuilder, Graph as Passes, ImageId, Runner};
 use rendom_look::{FastStage, Look, with_library};
-use rendom_scene::{Build, FrameState, Scene, WorldBox, object_pose_at, turn_from_angles};
+use rendom_scene::{Build, Film, FrameState, Scene};
 use rendom_shader::{ShaderSource, Stage};
 use std::path::Path;
 
@@ -65,19 +66,6 @@ pub(crate) struct AirVolumeGpu {
     pub ember_params: [f32; 4],
     pub extra_meta: [u32; 4],
 }
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::NoUninit)]
-pub(crate) struct AirObstacleGpu {
-    pub pos_radius: [f32; 4],
-    pub vel_height: [f32; 4],
-}
-
-/// Maximum obstacle + swept-wake trail nodes generating stateless fog parting and Karman swirls.
-const MAX_AIR_OBSTACLES: usize = 64;
-
-/// Deterministic past-time offsets (seconds) sampled per moving figure to build a stateless wake trail.
-const WAKE_TRAIL_AGES: [f32; 10] = [0.0, 0.28, 0.58, 0.92, 1.30, 1.72, 2.20, 2.75, 3.35, 4.00];
 
 /// One spine segment of an alpha-blended volumetric air ribbon sheet (crest sand plume or ground sand snake).
 #[repr(C)]
@@ -378,8 +366,7 @@ impl FroxelAir {
     pub(crate) fn record(
         &self,
         passes: &mut Passes,
-        scene: &Scene,
-        strikes: &Strikes,
+        film: Film<'_>,
         geometry: &Geometry,
         state: &FrameState,
         size: [u32; 2],
@@ -391,7 +378,8 @@ impl FroxelAir {
         sparams: &impl bytemuck::NoUninit,
         light_grid: Option<&super::light_grid::LightGridBinding>,
     ) -> Result<FroxelOutputs, Error> {
-        let packed = pack_volumes(scene, strikes, geometry, state, &self.assets)?;
+        let scene = film.scene;
+        let packed = pack_volumes(film, geometry, state, &self.assets)?;
 
         let global_fog = scene.looks.iter().any(|(name, look)| {
             matches!(look.kind.as_str(), "air.fog" | "air.cold_fog")
@@ -496,7 +484,7 @@ impl FroxelAir {
             upload_buf(
                 passes,
                 "air obstacles",
-                bytemuck::bytes_of(&AirObstacleGpu {
+                bytemuck::bytes_of(&AirObstacle {
                     pos_radius: [0.0; 4],
                     vel_height: [0.0; 4],
                 }),
@@ -918,7 +906,7 @@ struct PackedVolumes {
     volumes: Vec<AirVolumeGpu>,
     paths: Vec<[f32; 4]>,
     outlines: Vec<[f32; 2]>,
-    obstacles: Vec<AirObstacleGpu>,
+    obstacles: Vec<AirObstacle>,
     ribbon_segs: Vec<AirRibbonSegGpu>,
     max_near_extent: f32,
     has_froxel_volume: bool,
@@ -930,16 +918,15 @@ struct PackedVolumes {
 }
 
 fn pack_volumes(
-    scene: &Scene,
-    strikes: &Strikes,
+    film: Film<'_>,
     geometry: &Geometry,
     state: &FrameState,
     assets: &VolumeAssets,
 ) -> Result<PackedVolumes, Error> {
+    let scene = film.scene;
     let mut volumes = Vec::new();
     let mut paths = Vec::new();
     let mut outlines = Vec::new();
-    let mut obstacles = Vec::new();
     let mut ribbon_segs = Vec::new();
     let mut max_extent: f32 = 80.0;
     let mut has_froxel_volume = false;
@@ -1164,121 +1151,9 @@ fn pack_volumes(
         [0.0; 4]
     };
 
-    // Collect solid figure & wind-wake obstacle capsules for potential-flow parting + Karman lee wake!
-    let mut wake_names: Vec<String> = Vec::new();
-    if let Some(w) = &scene.wind {
-        for src in &w.settings().sources {
-            match src {
-                rendom_scene::wind::Source::Wake { object, .. } => {
-                    for n in object.names() {
-                        wake_names.push(n.clone());
-                    }
-                }
-                rendom_scene::wind::Source::Shelter { object } => wake_names.push(object.clone()),
-                rendom_scene::wind::Source::ObstacleEddies { obstacle } => {
-                    wake_names.push(obstacle.clone());
-                }
-                _ => {}
-            }
-        }
-    }
-    let now_sec = state.tick.seconds() as f32;
-    let eval_world_box_at = |obj: &rendom_scene::Object, sec: f32| -> WorldBox {
-        let tick = Tick((f64::from(sec.max(0.0)) * 48_000.0).round() as i64);
-        if let Ok(Some(pose)) = object_pose_at(obj, strikes, tick) {
-            let turn = turn_from_angles(pose.yaw, pose.pitch, pose.roll);
-            let base = obj.body();
-            let size = [
-                base[0] * pose.scale[0],
-                base[1] * pose.scale[1],
-                base[2] * pose.scale[2],
-            ];
-            return WorldBox {
-                middle: pose.pos,
-                turn,
-                size,
-            };
-        }
-        if (sec - now_sec).abs() < 1e-4 {
-            if let Some(wb) = state
-                .objects
-                .iter()
-                .find(|s| s.name == obj.name)
-                .and_then(|s| s.space().ok())
-            {
-                return wb;
-            }
-        }
-        WorldBox {
-            middle: obj.at,
-            turn: obj.turn(),
-            size: obj.body(),
-        }
-    };
-
-    for obj in scene.by_name() {
-        if obj.hidden || obstacles.len() >= MAX_AIR_OBSTACLES {
-            continue;
-        }
-        if obj.class == "air" || matches!(obj.build, Build::Volume { .. } | Build::Points { .. }) {
-            continue;
-        }
-        let is_person = obj.class == "person";
-        let is_wake = wake_names.iter().any(|n| n == obj.name.as_str());
-        if !is_person && !is_wake {
-            continue;
-        }
-        let wb_now = eval_world_box_at(obj, now_sec);
-        let radius = (0.5 * wb_now.size[0].max(wb_now.size[1])).clamp(0.38, 12.0);
-        let height = wb_now.size[2].max(0.5);
-
-        let foot_at = |sec: f32| -> Vec3 {
-            let wb = eval_world_box_at(obj, sec);
-            if let Some(root_foot) = geometry.actor_root_world_at(obj.name.as_str(), state, wb, sec) {
-                return root_foot;
-            }
-            [wb.middle[0], wb.middle[1], wb.middle[2] - 0.5 * wb.size[2]]
-        };
-
-        let p_now = foot_at(now_sec);
-        // Check if this figure actually moves (either via keys or skinned root motion) before emitting a full trail.
-        let p_prev = foot_at((now_sec - 0.35).max(0.0));
-        let p_earlier = foot_at((now_sec - 1.50).max(0.0));
-        let moved = ((p_now[0] - p_prev[0]).hypot(p_now[1] - p_prev[1]) > 0.01)
-            || ((p_now[0] - p_earlier[0]).hypot(p_now[1] - p_earlier[1]) > 0.02);
-
-        if moved && obstacles.len() + WAKE_TRAIL_AGES.len() <= MAX_AIR_OBSTACLES {
-            let mut trail_pts = [[0.0f32; 3]; WAKE_TRAIL_AGES.len()];
-            for (k, &age) in WAKE_TRAIL_AGES.iter().enumerate() {
-                trail_pts[k] = foot_at((now_sec - age).max(0.0));
-            }
-            for (k, &age) in WAKE_TRAIL_AGES.iter().enumerate() {
-                let (vx, vy) = if k + 1 < WAKE_TRAIL_AGES.len() {
-                    let dt = (WAKE_TRAIL_AGES[k + 1] - age).max(0.05);
-                    (
-                        (trail_pts[k][0] - trail_pts[k + 1][0]) / dt,
-                        (trail_pts[k][1] - trail_pts[k + 1][1]) / dt,
-                    )
-                } else {
-                    let dt = (age - WAKE_TRAIL_AGES[k - 1]).max(0.05);
-                    (
-                        (trail_pts[k - 1][0] - trail_pts[k][0]) / dt,
-                        (trail_pts[k - 1][1] - trail_pts[k][1]) / dt,
-                    )
-                };
-                let p = trail_pts[k];
-                obstacles.push(AirObstacleGpu {
-                    pos_radius: [p[0], p[1], p[2], radius],
-                    vel_height: [vx, vy, age, height],
-                });
-            }
-        } else {
-            obstacles.push(AirObstacleGpu {
-                pos_radius: [p_now[0], p_now[1], p_now[2], radius],
-                vel_height: [0.0, 0.0, 0.0, height],
-            });
-        }
-    }
+    let obstacles = crate::wake::obstacles(film, state, |obj, wb, sec, clip| {
+        geometry.actor_root_world_at(obj.name.as_str(), state, wb, sec, clip)
+    })?;
 
     Ok(PackedVolumes {
         volumes,

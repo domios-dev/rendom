@@ -373,7 +373,7 @@ fn live_retarget_works_in_fast_and_final_with_zero_shader_compiles_and_resident_
     for (label, quality) in qualities {
         let mut cache = Cache::new();
         let mut draw_cached = |scene: &Scene, frame: u32| -> (Drawn, rendom_render::CacheStats) {
-            let film = Film { scene, time: &time, folder: folder.path() };
+            let film = Film { scene, time: &time, folder: folder.path(), rows: None };
             let mut r = Renderer::new_with_cache(&GPU, film, &quality, &mut cache).unwrap();
             let stats = r.cache_stats();
             let s = r.start(frame).unwrap();

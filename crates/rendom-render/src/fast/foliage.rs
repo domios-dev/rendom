@@ -1271,7 +1271,7 @@ impl FastFoliage {
 
         let max_sp_inst = per_species_counts.into_iter().max().unwrap_or(1);
         let max_per_bucket = max_sp_inst.clamp(1024, 262_144);
-        let wind_field = rendom_scene::wind_field(scene, &film.time.strikes)?;
+        let wind_field = film.wind_field()?;
 
         Ok(Some(Self {
             owned_rows,
@@ -1375,7 +1375,7 @@ impl FastFoliage {
         let time_s = moment.tick as f32 / 48_000.0;
         let mut obstacles: Vec<BrushObstacle> = Vec::new();
         for obj in &moment.film.scene.objects {
-            if obj.hidden || obj.keys.is_empty() {
+            if obj.hidden || !moment.film.can_lead(obj) {
                 continue;
             }
             if let Some(space) = moment.state.object(obj.name.as_str()).and_then(|o| o.space().ok()) {

@@ -10,7 +10,7 @@ use rendom_layout::{
     CameraSpec, CheckReport, ParsedCamera, ScreenBox, SolvedLayout, largest_height, object_world_box, project_boxes_camera,
 };
 use rendom_parts::{Counts, Job, Unfolded, is_written, unfold, unfold_value};
-use rendom_scene::{Build, Scene, WorldBox, state_at};
+use rendom_scene::{Build, Scene, Snapshot, WorldBox, state_at};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -521,6 +521,37 @@ pub fn scene(
         scene: solved.scene,
         solved: Some(unfolded.counts()?),
     })
+}
+
+/// Finishes already loaded scene data and its chosen clock before a command draws or asks it.
+/// A command can supply its edited or procedural scene and use the same path.
+pub fn snapshot(
+    scene: &Scene,
+    time: &FilmTime,
+    folder: &Path,
+    source: Option<&Path>,
+) -> Result<Snapshot, Error> {
+    let rev = source.map_or(0, crate::commands::read_scene_revision);
+    Snapshot::unperformed(scene.clone(), time.clone(), folder, rev)
+}
+
+/// Reads the scene and selected clock once and returns the ready film with load diagnostics.
+pub fn snapshot_file(
+    path: &Path,
+    explicit_time: Option<&Path>,
+    usage: &str,
+) -> Result<(Snapshot, Loaded, crate::commands::LoadedTime), Error> {
+    let read_clock = || crate::commands::load_time(Some(path), explicit_time, usage);
+    let mut time = None;
+    let loaded = scene(path, || {
+        let loaded = read_clock()?;
+        let strikes = loaded.time.strikes.clone();
+        time = Some(loaded);
+        Ok(strikes)
+    })?;
+    let time = time.map_or_else(read_clock, Ok)?;
+    let snapshot = snapshot(&loaded.scene, &time.time, folder_of(path), Some(path))?;
+    Ok((snapshot, loaded, time))
 }
 
 /// One object as far as it can be known without the times of the film.

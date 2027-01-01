@@ -297,7 +297,7 @@ fn pieces(
             continue;
         }
         // a skinned mesh changes its triangles with time even when its box stands still
-        if group.skinned {
+        if group.skinned || group.keyed {
             return Ok(None);
         }
         // which form its triangles have, and that they keep it in this frame
@@ -444,6 +444,16 @@ mod tests {
             Some(key(&film, 1, &state, &pieces, None, None))
         };
         frames.iter().map(of).collect()
+    }
+
+    #[test]
+    fn a_moving_caster_disables_kept_light() {
+        let mut scene = film();
+        scene["objects"][0]["keys"] = json!([
+            {"at":0,"pos":[0,0,1]}, {"at":2,"pos":[2,0,1]}
+        ]);
+        let quality = Quality { samples: 4, ..Quality::named(Quality::DEFAULT).unwrap() };
+        assert_eq!(key_of(&scene, &quality, b"", 75), None);
     }
 
     /// How many frames of a film find what the frame before them has kept. The variable `FILM` names its folder.

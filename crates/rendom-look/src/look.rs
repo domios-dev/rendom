@@ -49,6 +49,8 @@ pub struct Film<'a> {
     pub folder: &'a Path,
     /// Writes the module `names`.
     pub names: Names,
+    /// Ready film when built by the renderer.
+    pub resolved: Option<rendom_scene::Film<'a>>,
 }
 
 /// Who answers rays. The buffers hold the records of `rendom-core`.
@@ -1313,7 +1315,10 @@ impl<'a> Look<'a> {
             let fog_wind = if let Some(i) = fog_index {
                 use rendom_motion::wind::{Field, Settings};
                 let field = if inherits_fog_wind(film.scene) {
-                    rendom_scene::wind_field(film.scene, film.strikes)?.expect("scene wind")
+                    match film.resolved {
+                        Some(resolved) => resolved.wind_field(),
+                        None => rendom_scene::wind_field(film.scene, film.strikes),
+                    }?.expect("scene wind")
                 } else {
                     Field::new(Settings::default()).expect("still air")
                 };
@@ -1384,7 +1389,10 @@ impl<'a> Look<'a> {
             let fog_wind = if let Some(i) = fog_index {
                 use rendom_motion::wind::{Field, Settings};
                 let field = if inherits_fog_wind(film.scene) {
-                    rendom_scene::wind_field(film.scene, film.strikes)?.expect("scene wind")
+                    match film.resolved {
+                        Some(resolved) => resolved.wind_field(),
+                        None => rendom_scene::wind_field(film.scene, film.strikes),
+                    }?.expect("scene wind")
                 } else {
                     Field::new(Settings::default()).expect("still air")
                 };
