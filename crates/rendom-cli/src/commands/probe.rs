@@ -12,7 +12,7 @@ use rendom_layout::{
     probe_film_range, probe_film_shot, probe_layout_state,
 };
 use rendom_render::{Film, Quality, Renderer};
-use rendom_scene::{CameraKey, FrameState, state_at};
+use rendom_scene::{CameraKey, FrameState, Scene, state_at};
 use rendom_sheet::canvas::{Canvas, image_to_srgb_rgb8_bytes};
 use rendom_solid::{Capsule, Solid, What};
 use serde_json::{Value, json};
@@ -297,13 +297,13 @@ fn run(index: usize, rest: &[String], work: fn(&Words) -> Answer) -> Envelope {
 }
 
 /// The times of the film; without a time file 24 frames per second up to the end of the last shot.
-fn film_time(words: &Words, laid: &Laid) -> Result<FilmTime, Error> {
+fn film_time(words: &Words, scene: &Scene) -> Result<FilmTime, Error> {
     if let Some(time) = words.time()? {
         return Ok(time);
     }
     let strikes = Strikes::default();
     let mut end = Tick(0);
-    for shot in &laid.solved.scene.shots {
+    for shot in &scene.shots {
         end = end.max(shot.to.resolve(&strikes)?);
     }
     Ok(FilmTime {
@@ -475,7 +475,7 @@ fn probe(words: &Words) -> Answer {
         return Err(words.wrong("take one of --at, --range and --shot"));
     }
     let laid = Laid::read(&words.scene(), &words.strikes()?)?;
-    let time = film_time(words, &laid)?;
+    let time = film_time(words, &laid.solved.scene)?;
     let solved = &laid.solved;
     let scene_path = words.scene();
     let folder = scene_path.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -810,7 +810,7 @@ fn solve(words: &Words) -> Answer {
         return Err(words.wrong("one shot at a time"));
     }
     let laid = Laid::read(&words.scene(), &words.strikes()?)?;
-    let time = film_time(words, &laid)?;
+    let time = film_time(words, &laid.solved.scene)?;
     let shots = &laid.solved.scene.shots;
     let named = words.plain.first();
     let shot = match named {
@@ -932,13 +932,13 @@ fn probe_solid(words: &Words) -> Answer {
         None => What::Walls,
     };
     let path = words.scene();
-    let laid = Laid::read(&path, &words.strikes()?)?;
-    let time = film_time(words, &laid)?;
+    let loaded = load::scene(&path, || words.strikes())?;
+    let time = film_time(words, &loaded.scene)?;
     let folder = path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let snapshot = load::snapshot(&laid.solved.scene, &time, folder, Some(&path))?;
+    let snapshot = load::snapshot(&loaded.scene, &time, folder, Some(&path))?;
     let film = snapshot.film();
     let tick = match words.get("--at") {
         Some(at) => moment(at, Some(&time))?.resolve(&time.strikes)?,
@@ -1031,12 +1031,20 @@ fn solid_picture(
             "check the picture path and the graphics card",
         )
     };
-    // A picture opens at exactly the query tick, even when it lies between film frames.
+    // Keep the film clock where it has a frame at this tick. For an in-between tick,
+    // a one-tick frame opens exactly when the query was taken.
+    let at = film.time.rate.tick_to_frame(state.tick);
+    let aligned = film.time.rate.frame_to_tick(at) == state.tick;
     let time = FilmTime {
-        rate: FrameRate::new(rendom_core::TICKS_PER_SECOND as u32, 1)?,
+        rate: if aligned {
+            film.time.rate
+        } else {
+            FrameRate::new(rendom_core::TICKS_PER_SECOND as u32, 1)?
+        },
         ..film.time.clone()
     };
-    let frame = u32::try_from(state.tick.0).map_err(|error| failed(error.to_string()))?;
+    let frame = u32::try_from(time.rate.tick_to_frame(state.tick))
+        .map_err(|error| failed(error.to_string()))?;
     let film = Film {
         time: &time,
         ..film
@@ -1124,7 +1132,7 @@ fn pick(words: &Words) -> Answer {
     }
     let path = words.scene();
     let laid = Laid::read(&path, &words.strikes()?)?;
-    let time = film_time(words, &laid)?;
+    let time = film_time(words, &laid.solved.scene)?;
     let loaded = load::scene(&path, || Ok(time.strikes.clone()))?;
     let scene = &loaded.scene;
     let tick = moment(at, Some(&time))?.resolve(&time.strikes)?;
