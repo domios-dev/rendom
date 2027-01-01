@@ -586,7 +586,7 @@ fn on_film_field(
 ) -> Result<Table, Error> {
     // a value of the field may hang on a strike
     let time = load_time(Some(&words.scene), None, super::MAKE_USAGE)?.time;
-    let film = rendom_render::Film { scene, time: &time, folder: words.folder() };
+    let film = rendom_render::Film { scene, time: &time, folder: words.folder(), rows: None };
     let gpu = crate::commands::draw::open_gpu()?;
     let mut asked = rendom_render::field::Field::new(&gpu, film, rendom_core::Tick(0))?;
     // a surface may lie exactly on the box of its object

@@ -1083,6 +1083,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         scene,
         time,
         folder,
+        rows: None,
     };
     let intervals = load::frame_tick_intervals(scene, time, start_frame..end_frame);
     let mut renderer = render::with_moment_ticks(&intervals, || Renderer::new(&gpu, film, &quality))?;
@@ -1704,6 +1705,7 @@ fn execute_video_pipe(
         scene,
         time,
         folder,
+        rows: None,
     };
     let intervals = load::frame_tick_intervals(scene, time, start_frame..end_frame);
     let mut renderer = render::with_moment_ticks(&intervals, || Renderer::new(&gpu, film, quality))?;

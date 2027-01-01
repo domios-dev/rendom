@@ -333,6 +333,11 @@ fn build_200_object_scene() -> LayoutScene {
         tracks: BTreeMap::new(),
         links: Vec::new(),
         light_zones: Vec::new(),
+        acts: Vec::new(),
+        scripts: Vec::new(),
+        sounds: Vec::new(),
+        buses: Vec::new(),
+        rooms: Vec::new(),
         shots: vec![LayoutShot {
             name: Name::new("wide").unwrap(),
             from: When::tick(Tick(0)),

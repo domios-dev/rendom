@@ -14,6 +14,14 @@ fn refused(code: &str, message: String, next: &str) -> Error {
     Error::new(Failure::Refused, code, message, next)
 }
 
+pub(crate) fn not_yet(feature: &str) -> Error {
+    refused(
+        "scene.not_yet",
+        format!("{feature} is defined but does not run in this build"),
+        "remove this field until its engine support is available",
+    )
+}
+
 fn unknown<'a>(what: &str, name: &Name, known: impl Iterator<Item = &'a Name>) -> Error {
     let known: Vec<&str> = known.map(Name::as_str).collect();
     Error::new(
@@ -246,7 +254,7 @@ fn no_model(scene: &Scene, model: &Name, object: &Object) -> Option<Error> {
             "is made of letters",
             "write the words as an object beside the copies",
         ),
-        Build::Plane | Build::Field { .. } | Build::Volume { .. } => says(
+        Build::Plane | Build::Field { .. } | Build::Volume { .. } | Build::Water { .. } => says(
             "model.build",
             "is a plane, air volume or a part of the field",
             "build it as a solid or of pieces",
@@ -274,6 +282,16 @@ pub(crate) fn check_located(
     };
 
     let mut errors = Vec::new();
+    for (used, word) in [
+        (scene.film.rules.is_some(), "film/rules"),
+        (!scene.sounds.is_empty(), "sounds"),
+        (!scene.buses.is_empty(), "buses"),
+        (!scene.rooms.is_empty(), "rooms"),
+    ] {
+        if used {
+            errors.push(locate(not_yet(word), &format!("/{word}"), ""));
+        }
+    }
     if let Some(wind) = &scene.wind {
         let settings = wind.settings();
         if let Err(fault) = settings.validate() {
@@ -1099,6 +1117,10 @@ pub(crate) fn check_located(
                 let _ = (mould, map, grid);
                 continue;
             }
+            Build::Water { .. } => {
+                errors.push(locate(not_yet("water"), &format!("{obj_path}/build/kind"), obj_path));
+                continue;
+            }
             Build::Plane | Build::Field { shape: None, .. } => continue,
         };
         let table_path = format!("{obj_path}/build/table");
@@ -1460,7 +1482,7 @@ pub(crate) fn check_time(scene: &Scene, time: &FilmTime) -> Vec<Error> {
             | Build::Copies { operators, .. }
             | Build::Points { operators, .. } => &operators.nodes,
             Build::Field { operators, .. } => &operators.nodes,
-            Build::Plane | Build::Volume { .. } => continue,
+            Build::Plane | Build::Volume { .. } | Build::Water { .. } => continue,
         };
         for node in ops {
             let operator = operators.iter().find(|o| o.name == node.operator);

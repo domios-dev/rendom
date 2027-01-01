@@ -6,18 +6,22 @@
 mod check;
 pub mod cloth;
 pub mod hold;
+mod performance;
 pub use rendom_motion::wind;
 mod read;
 pub mod rope;
 pub mod scene;
+mod sound;
 pub mod state;
 pub mod table_bin;
 mod transform;
 
 pub use check::{other_spelling, path_fault};
 pub use read::{OBJECT_RELATION_KEYS, keep_tables, read_table_ref, shapes_twice};
+pub use performance::{Act, Base, Channel, ClipShare, Deed, Draft, Film, Goal, LimbGoal, Performance, Performed, Pose, SceneId, Snapshot};
+pub use sound::{Bus, Room, Sound, SoundStart, Under};
 pub use scene::{
-    Build, CameraKey, Ease, BANDS, End, FLAT, Film, Fit, Forest, Group, IkKind, IkSpace, IkTarget, LayerFile, LightMode, LightZone, Look, MOST_BANDS, Object, ObjectKey, Picture, RetargetSpec, RigLink, SCHEMA, Scene, Seen, Shot, ShotPath,
+    Build, CameraKey, Ease, BANDS, End, FLAT, Film as FilmHooks, Fit, Forest, Group, IkKind, IkSpace, IkTarget, LayerFile, LightMode, LightZone, Look, MOST_BANDS, Object, ObjectKey, Picture, RetargetSpec, RigLink, SCHEMA, Scene, Seen, Shot, ShotPath,
     Speed, TABLE_SCHEMA, TableFile, TableMaker, Track, TrackKey, OWN_COLOURS, own_colours, turn_from_angles,
 };
 pub use state::{FrameState, ObjectPose, ObjectState, WorldBox, camera_at, camera_rests, check_view_camera, event_ticks, object_pose_at, state_at, update_state_at, wake_objects, wind_field, with_view_camera};

@@ -770,6 +770,7 @@ fn open_scene<'a>(
         scene: &read.loaded.scene,
         time: &read.time.time,
         folder: read.path.parent().unwrap_or(Path::new(".")),
+        rows: None,
     };
     let mut renderer = if kept.lazy_moments && !read.shots.is_empty() {
         let intervals = crate::load::frame_tick_intervals(

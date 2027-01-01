@@ -1592,6 +1592,7 @@ fn measure_alternating(
                 scene: old_scene,
                 time,
                 folder,
+                rows: None,
             },
             quality,
         )?;
@@ -1605,6 +1606,7 @@ fn measure_alternating(
                 scene: new_scene,
                 time,
                 folder,
+                rows: None,
             },
             quality,
         )?;
@@ -1672,7 +1674,7 @@ fn capture_baseline(
 ) -> Result<(f64, f64, Vec<FrameSnap>), Error> {
     let intervals = load::frame_tick_intervals(scene, time, frames.iter().copied());
     let mut r = rendom_render::with_moment_ticks(&intervals, || {
-        let mut r = Renderer::new(gpu, Film { scene, time, folder }, quality)?;
+        let mut r = Renderer::new(gpu, Film { scene, time, folder, rows: None }, quality)?;
         r.remember(0);
         Ok(r)
     })?;

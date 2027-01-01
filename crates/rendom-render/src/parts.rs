@@ -9,7 +9,7 @@ use crate::names::names;
 use crate::shaders::Shaders;
 use crate::simple::{geometry, mover};
 use crate::values::Value;
-use rendom_core::{Camera, Error, Failure, FilmTime, ObjectId, PieceRest, Table, Tick};
+use rendom_core::{Camera, Error, Failure, ObjectId, PieceRest, Table, Tick};
 use rendom_geometry::{Counts, Now};
 use rendom_gpu::Buffer;
 use rendom_graph::{BufferId, Finished, Graph as Passes};
@@ -17,19 +17,9 @@ use rendom_look::{Look, styles::Last};
 use rendom_motion::{Graph, Stored};
 use rendom_scene::{FrameState, Scene};
 use rendom_sim::Baked;
-use std::path::Path;
 use std::sync::Arc;
 
-/// A film as it lies on disk.
-#[derive(Debug, Clone, Copy)]
-pub struct Film<'a> {
-    /// The scene.
-    pub scene: &'a Scene,
-    /// Frame rate, length and strikes.
-    pub time: &'a FilmTime,
-    /// The folder of the scene file.
-    pub folder: &'a Path,
-}
+pub use rendom_scene::Film;
 
 /// One sample of a frame. Every part asks this and nothing else for the time.
 #[derive(Debug, Clone, Copy)]

@@ -108,6 +108,7 @@ fn held_lamp_replay() {
             scene: &scene,
             time: &time,
             folder,
+            rows: None,
         },
         actor,
         &state,

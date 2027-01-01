@@ -200,6 +200,7 @@ fn open_field_with_device(
         scene: &scene,
         time: &time,
         folder,
+        rows: None,
     };
     let mut file = tempfile::Builder::new()
         .prefix("rendom_model_")

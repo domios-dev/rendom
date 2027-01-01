@@ -20,6 +20,7 @@ fn start(gpu: &Device, film: &common::film::Film) -> (Duration, Duration, Vec<Co
         scene: &scene,
         time: &time,
         folder: folder.path(),
+        rows: None,
     };
     let quality = Quality {
         size: [36, 64],

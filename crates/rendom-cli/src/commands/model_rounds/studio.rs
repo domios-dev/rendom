@@ -241,6 +241,7 @@ impl Studio {
             scene: &scene,
             time: &time,
             folder,
+            rows: None,
         };
         let quality = Quality {
             size,

@@ -636,6 +636,7 @@ mod tests {
             scene: &scene,
             time: &time,
             folder,
+            rows: None,
         };
         let state = state_at(&scene, &time.strikes, Tick(0)).unwrap();
         let mut total = 0.0;

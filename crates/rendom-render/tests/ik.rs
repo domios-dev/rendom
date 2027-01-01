@@ -336,7 +336,7 @@ fn ik_two_bone_and_look_at_spline_tracks_work_in_full_and_fast_with_zero_recompi
 
     for (label, quality) in qualities() {
         let render_frame = |scene: &Scene, frame: u32| -> (Drawn, usize) {
-            let film = Film { scene, time: &time, folder: folder.path() };
+            let film = Film { scene, time: &time, folder: folder.path(), rows: None };
             let mut r = Renderer::new(&GPU, film, &quality).unwrap();
             let compiled_now = r.costs().0.iter().filter(|c| !c.compiled).count();
             let s = r.start(frame).unwrap();
@@ -430,7 +430,7 @@ fn unknown_ik_bone_is_refused_at_renderer_load() {
         {"name": "reach", "kind": "two_bone", "bone": "hnd_typo", "target": [0.5, 0.0, 1.2]}
     ]);
     let scene = Scene::read("scene.json", &bad.to_string()).unwrap();
-    let film = Film { scene: &scene, time: &time, folder: folder.path() };
+    let film = Film { scene: &scene, time: &time, folder: folder.path(), rows: None };
     let quality = Quality { size: [64, 36], samples: 2, ..Quality::named(Quality::DEFAULT).unwrap() };
     let err = match Renderer::new(&GPU, film, &quality) {
         Ok(_) => panic!("expected ik.unknown_bone error"),

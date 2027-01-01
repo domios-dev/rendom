@@ -472,6 +472,11 @@ fn convert_trial_rel_to_final(raw_json: &str) -> LayoutScene {
         tracks: BTreeMap::new(),
         links: Vec::new(),
         light_zones: Vec::new(),
+        acts: Vec::new(),
+        scripts: Vec::new(),
+        sounds: Vec::new(),
+        buses: Vec::new(),
+        rooms: Vec::new(),
         shots: vec![LayoutShot {
             name: Name::new("model_shot").unwrap(),
             from: When::parse("light.on").unwrap(),

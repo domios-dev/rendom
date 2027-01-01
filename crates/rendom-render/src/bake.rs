@@ -296,7 +296,7 @@ mod tests {
             }
         }).collect();
         let state = state_at(&scene, &time.strikes, Tick(0)).unwrap();
-        let film = Film { folder: std::path::Path::new("."), scene: &scene, time: &time };
+        let film = Film { folder: std::path::Path::new("."), scene: &scene, time: &time, rows: None };
         let takes = resting_groups(film, &groups, &[Tick(0)], &state).unwrap();
         assert_eq!(takes, None, "skinned actor changes light each frame, so resting bounce light must not be baked");
     }

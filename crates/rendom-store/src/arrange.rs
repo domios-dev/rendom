@@ -1594,6 +1594,7 @@ pub(crate) fn rename_in_scene(
     }
 
     let mut seed = KeptSeed::Nothing;
+    let living_refs = crate::path::living_references(scene, old_name);
 
     // 1. Update the entity's own name (and write down the old seed if it's an object).
     match &loc {
@@ -1620,6 +1621,11 @@ pub(crate) fn rename_in_scene(
     }
 
     // 2. Rewrite every reference across objects, groups, and shots.
+    for (path, _, suffix) in living_refs {
+        if let Some(reference) = scene.pointer_mut(&path) {
+            *reference = Value::String(format!("{new_name}{suffix}"));
+        }
+    }
     let mut single_map = BTreeMap::new();
     single_map.insert(old_name.to_string(), new_name.to_string());
 

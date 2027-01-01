@@ -113,6 +113,7 @@ pub fn run_edge_check(
         scene,
         time: &time,
         folder,
+        rows: None,
     };
     let intervals = load::frame_tick_intervals(scene, &time, sampled_frames.iter().copied());
     let mut renderer =

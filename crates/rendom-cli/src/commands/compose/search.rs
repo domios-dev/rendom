@@ -982,7 +982,7 @@ pub fn render_one_cached(
     quality: &Quality,
     frame: u32,
 ) -> Result<Drawn, Error> {
-    let film = Film { scene, time, folder };
+    let film = Film { scene, time, folder, rows: None };
     let intervals = load::frame_tick_intervals(scene, time, [frame]);
     let fallback = Quality {
         way: Way::Full,
@@ -994,7 +994,7 @@ pub fn render_one_cached(
     }) {
         Ok(r) => r,
         Err(_) if quality.way == Way::Fast => {
-            let film2 = Film { scene, time, folder };
+            let film2 = Film { scene, time, folder, rows: None };
             rendom_render::with_moment_ticks(&intervals, || {
                 Renderer::new_with_cache(gpu, film2, &fallback, cache)
             })?

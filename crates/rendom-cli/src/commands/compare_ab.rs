@@ -1246,6 +1246,7 @@ fn stream_scene_frames(
         scene,
         time,
         folder,
+        rows: None,
     };
     let unique_frames: Vec<u32> = {
         let mut s = indices.to_vec();

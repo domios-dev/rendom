@@ -2405,7 +2405,7 @@ mod tests {
         let time = FilmTime {
             rate: FrameRate::new(24, 1).unwrap(), end: Tick(240_000), strikes: Strikes::default(),
         };
-        let film = Film { scene: &scene, time: &time, folder: Path::new(".") };
+        let film = Film { scene: &scene, time: &time, folder: Path::new("."), rows: None };
         let read = |state: &FrameState, space: WorldBox| {
             let mut sample = sample(&mesh, state, space);
             sample.bones[0][0][3] = 0.8 * (state.tick.seconds() as f32).min(0.5);
@@ -2459,6 +2459,7 @@ mod tests {
                 scene: &scene,
                 time,
                 folder: Path::new("."),
+                rows: None,
             };
             history(
                 &cache,
@@ -2511,6 +2512,7 @@ mod tests {
             scene: &scene,
             time: &time,
             folder: Path::new("."),
+            rows: None,
         };
         let state = state_at(&scene, &time.strikes, Tick(0)).unwrap();
         let history = history(
@@ -2743,6 +2745,7 @@ mod tests {
                 scene: &scene,
                 time: clock,
                 folder: dir,
+                rows: None,
             };
             let cache = Histories::default();
             let mut built = 0.0;
@@ -2889,6 +2892,7 @@ mod tests {
             scene: &scene,
             time: &time,
             folder: dir,
+            rows: None,
         };
         let mut past = Vec::new();
         let start = Instant::now();
@@ -3354,6 +3358,7 @@ mod tests {
                 scene: &scene,
                 time: &time,
                 folder: Path::new("."),
+                rows: None,
             };
             history(
                 &Histories::default(),

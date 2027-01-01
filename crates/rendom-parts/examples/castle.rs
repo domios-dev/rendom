@@ -211,6 +211,7 @@ fn pictures(scenes: &[&Scene]) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error
             scene,
             time: &time,
             folder,
+            rows: None,
         };
         let mut renderer = Renderer::new(&gpu, film, &quality)?;
         let started = renderer.start(0)?;

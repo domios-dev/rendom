@@ -683,6 +683,7 @@ fn build_kind_label(build: &Build) -> &'static str {
         Build::Plane => "plane",
         Build::Field { .. } => "field",
         Build::Volume { .. } => "volume",
+        Build::Water { .. } => "water",
     }
 }
 
@@ -705,6 +706,7 @@ fn render_one_frame(
         scene,
         folder,
         time,
+        rows: None,
     };
     let intervals = load::frame_tick_intervals(scene, time, frame..frame + 1);
     let mut renderer = rendom_render::with_moment_ticks(&intervals, || Renderer::new(gpu, film, &q))?;

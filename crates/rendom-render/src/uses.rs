@@ -31,7 +31,7 @@ use rendom_look::styles::TRACK;
 use rendom_look::{aimed, dawn_track, wants_bake};
 use rendom_motion::uses::Uses;
 use rendom_scene::{
-    Build, Film, FrameState, LayerFile, Look, Object, Picture, Scene, camera_rests, state_at,
+    Build, FilmHooks, FrameState, LayerFile, Look, Object, Picture, Scene, camera_rests, state_at,
 };
 use rendom_sim::Bake;
 use std::collections::{BTreeMap, BTreeSet};
@@ -94,6 +94,11 @@ impl FrameInputs<'_> {
             tracks: _, // their values, below
             links,
             light_zones,
+            acts: _,
+            scripts: _,
+            sounds: _,
+            buses: _,
+            rooms: _,
             shots: _,  // the state they give, below
         } = self.scene;
         let tables: Vec<_> = self
@@ -304,7 +309,8 @@ fn parts<'a>(
     folder: Option<&Path>,
 ) -> Result<Parts<'a>, Error> {
     let (film, looks) = (&scene.film, &scene.looks);
-    let Film {
+    let FilmHooks {
+        rules: _,
         distance,
         light,
         air,
@@ -615,6 +621,12 @@ fn thing<'a>(
             },
             Vec::new(),
         ),
+        Build::Water { .. } => return Err(Error::new(
+            rendom_core::Failure::Refused,
+            "scene.not_yet",
+            "water drawing is not available in this build",
+            "remove the water object",
+        )),
         Build::Field { shape: None, .. } => (
             "field",
             if *pitch == 0.0 && *roll == 0.0 {

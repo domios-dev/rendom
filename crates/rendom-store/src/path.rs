@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Standard named collections inside a RENDOM scene document (`docs/AGENT_WORKFLOW.md`, section 3).
-pub const COLLECTIONS: [&str; 3] = ["objects", "groups", "shots"];
+pub const COLLECTIONS: [&str; 7] = ["objects", "groups", "shots", "acts", "sounds", "buses", "rooms"];
 
 /// One dangling or self-pointing reference found inside a scene document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,7 +72,7 @@ fn compact_val(v: &Value) -> String {
 const MAPS: [&str; 5] = ["parts", "looks", "tracks", "tables", "models"];
 
 /// Other keys at the top of a file that may be missing: of a scene, and the mix of a clock.
-const MAY_BE_MISSING: [&str; 6] = ["film", "clock", "mix", "speed", "wind", "links"];
+const MAY_BE_MISSING: [&str; 7] = ["film", "clock", "mix", "speed", "wind", "links", "scripts"];
 
 /// Collect all known entity names across `objects`, `groups`, `shots`, plus top-level keys.
 pub fn known_names(scene: &Value) -> Vec<String> {
@@ -289,6 +289,10 @@ pub(crate) fn entity_kind_for_collection(coll: &str) -> &'static str {
         "objects" => "object",
         "groups" => "group",
         "shots" => "shot",
+        "acts" => "act",
+        "sounds" => "sound",
+        "buses" => "bus",
+        "rooms" => "room",
         _ => "entry",
     }
 }
@@ -843,7 +847,80 @@ pub fn find_dependents(scene: &Value, name: &str) -> Vec<String> {
         }
     }
 
+    deps.extend(living_references(scene, name).into_iter().map(|(_, label, _)| label));
     deps.into_iter().collect()
+}
+
+/// Paths to living-scene references, together with the text after the name.
+pub(crate) fn living_references(scene: &Value, name: &str) -> Vec<(String, String, String)> {
+    let mut result = Vec::new();
+    let mut add = |path: String, label: String, suffix: &str| {
+        let Some(value) = scene.pointer(&path).and_then(Value::as_str) else { return };
+        let Some(rest) = value.strip_prefix(name) else { return };
+        if (suffix.is_empty() && rest.is_empty()) || (!suffix.is_empty() && rest.starts_with(suffix)) {
+            result.push((path, label, rest.to_owned()));
+        }
+    };
+
+    for (coll, fields) in [
+        ("acts", &["who", "at", "face", "to", "water"][..]),
+        ("sounds", &["at", "bus"][..]),
+        ("buses", &["into", "under/bus"][..]),
+        ("rooms", &["inside"][..]),
+        ("objects", &["build/bed"][..]),
+    ] {
+        for (index, item) in scene[coll].as_array().into_iter().flatten().enumerate() {
+            let who = item["name"].as_str().unwrap_or(coll);
+            for field in fields {
+                add(format!("/{coll}/{index}/{field}"), format!("{who} ({field})"), "");
+            }
+            if coll == "acts" {
+                for (route, _) in item["by"].as_array().into_iter().flatten().enumerate() {
+                    add(format!("/acts/{index}/by/{route}"), format!("{who} (by)"), "");
+                }
+            }
+            if coll == "sounds" {
+                add(format!("/sounds/{index}/starts/on"), format!("{who} (on)"), ".");
+            }
+        }
+    }
+
+    // Scan typed time fields of the scene for the two strikes made by an act.
+    if scene["acts"].as_array().is_some_and(|acts| acts.iter().any(|act| act["name"] == name)) {
+        fn times(value: &Value, path: &str, visit: &mut impl FnMut(&str)) {
+            match value {
+                Value::Array(items) => {
+                    for (i, item) in items.iter().enumerate() {
+                        times(item, &format!("{path}/{i}"), visit);
+                    }
+                }
+                Value::Object(fields) => {
+                    for (key, value) in fields {
+                        let field = format!("{path}/{}", key.replace('~', "~0").replace('/', "~1"));
+                        if matches!(key.as_str(), "at" | "from" | "to" | "release")
+                            && value.is_string()
+                        {
+                            visit(&field);
+                        } else {
+                            times(value, &field, visit);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        times(scene, "", &mut |path| {
+            for suffix in [".starts", ".ends"] {
+                if scene.pointer(path).and_then(Value::as_str).and_then(|text| text.strip_prefix(name))
+                    .and_then(|rest| rest.strip_prefix(suffix))
+                    .is_some_and(|tail| tail.is_empty() || tail.starts_with(['+', '-']))
+                {
+                    add(path.to_owned(), path.to_owned(), suffix);
+                }
+            }
+        });
+    }
+    result
 }
 
 fn size_expr_refs(expr: &str, name: &str) -> bool {

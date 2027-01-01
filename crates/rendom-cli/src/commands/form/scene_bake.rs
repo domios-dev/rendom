@@ -1216,6 +1216,7 @@ pub fn run_scene_bake(opts: &SceneBakeOptions) -> Answer {
                     scene,
                     time: &time,
                     folder,
+                    rows: None,
                 },
                 &ticks,
                 &world_views,
@@ -1301,11 +1302,13 @@ pub fn run_scene_bake(opts: &SceneBakeOptions) -> Answer {
                     scene: &sized,
                     time: &time,
                     folder,
+                    rows: None,
                 },
                 Film {
                     scene: &loaded_baked.scene,
                     time: &time,
                     folder,
+                    rows: None,
                 },
                 frame_number,
             )
@@ -1418,7 +1421,7 @@ fn bake_local(
             for &step_idx in &pending {
                 let (_, tick, ref values) = steps[step_idx];
                 let source = alone(&shape_source(&shape, &folder.join(file), values, object.size, seed))?;
-                let field = Field::of_file(&gpu, Film { scene, time, folder }, &source.0, tick)?;
+                let field = Field::of_file(&gpu, Film { scene, time, folder, rows: None }, &source.0, tick)?;
                 files.extend(
                     rendom_sim::Distances::files(&field)
                         .into_iter()

@@ -126,7 +126,7 @@ fn answer(words: &Words) -> Answer {
         let said = estimate(scene, &time, folder)?.into_iter();
         said.filter(|one| only.as_ref().is_none_or(|only| one.name == *only)).map(|one| json!(one)).collect()
     } else {
-        let film = Film { scene, time: &time, folder };
+        let film = Film { scene, time: &time, folder, rows: None };
         let mut field = |tick| {
             let gpu = open_gpu()?;
             Ok(Box::new(rendom_render::field::Field::new(&gpu, film, tick)?) as Box<dyn Distances>)

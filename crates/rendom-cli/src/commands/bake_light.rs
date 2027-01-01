@@ -188,6 +188,7 @@ fn answer(words: &Words) -> Answer {
         scene,
         time: &time,
         folder,
+        rows: None,
     };
     let quality = Quality::named(Quality::FAST)?.for_frame(scene.frame);
     let mut renderer = Renderer::new(&gpu, film, &quality)?;

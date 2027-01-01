@@ -952,6 +952,7 @@ fn run_fit(rest: &[String]) -> Envelope {
             scene: &scene,
             time: &time,
             folder,
+            rows: None,
         };
         let card = open_gpu()?;
         let tmp = tempfile::tempdir().map_err(|e| {

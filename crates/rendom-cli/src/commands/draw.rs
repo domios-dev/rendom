@@ -99,6 +99,7 @@ pub fn render_frames(
         scene,
         time,
         folder,
+        rows: None,
     };
     let intervals = load::frame_tick_intervals(scene, time, frames.iter().copied());
     let mut renderer = rendom_render::with_moment_ticks(&intervals, || Renderer::new(gpu, film, quality))?;

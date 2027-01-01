@@ -839,7 +839,7 @@ fn pick(words: &Words) -> Answer {
     };
     let gpu = Device::new(DeviceOptions::default()).map_err(rendom_render::error::of_card)?;
     let folder = path.parent().unwrap_or(Path::new("."));
-    let film = Film { scene, time: &time, folder };
+    let film = Film { scene, time: &time, folder, rows: None };
     let mut renderer = Renderer::new(&gpu, film, &quality)?;
     let started = renderer.start(frame)?;
     let drawn = renderer.finish(started)?;

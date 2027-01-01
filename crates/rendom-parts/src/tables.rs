@@ -755,6 +755,11 @@ impl Plan {
             tracks: BTreeMap::new(),
             links: Vec::new(),
             light_zones: Vec::new(),
+            acts: Vec::new(),
+            scripts: Vec::new(),
+            sounds: Vec::new(),
+            buses: Vec::new(),
+            rooms: Vec::new(),
             shots: vec![Shot {
                 name: default,
                 from: moment(0.0),

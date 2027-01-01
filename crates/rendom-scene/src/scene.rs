@@ -224,6 +224,18 @@ pub struct Scene {
     /// Optional named 3D baked-light zones (`fast` renderer only; empty leaves existing scenes untouched).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub light_zones: Vec<LightZone>,
+    /// Directions performed before drawing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acts: Vec<crate::Act>,
+    /// Film script files in execution order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scripts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sounds: Vec<crate::Sound>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buses: Vec<crate::Bus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rooms: Vec<crate::Room>,
     /// The shots in the order of the film.
     pub shots: Vec<Shot>,
 }
@@ -362,6 +374,15 @@ impl Seen {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Build {
+    Water {
+        waves: f32,
+        length: f32,
+        wind: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cell: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bed: Option<Name>,
+    },
     /// One solid piece as large as the object.
     Solid {
         /// Attributes its operators need, one row in object space: `start_place`, `arrive`.
@@ -969,6 +990,9 @@ impl Forest {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Film {
+    /// Opt in to the living scene drawing rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<u32>,
     /// File with `film_distance`, the film's distance field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distance: Option<String>,

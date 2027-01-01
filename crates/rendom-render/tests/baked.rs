@@ -75,7 +75,7 @@ fn frames_of_a_pile_are_the_same_in_any_order() {
     let (scene, time) = film(true);
     let folder = tempfile::tempdir().unwrap();
     std::fs::write(folder.path().join("hill.slang"), HILL).unwrap();
-    let film = Film { scene: &scene, time: &time, folder: folder.path() };
+    let film = Film { scene: &scene, time: &time, folder: folder.path(), rows: None };
     let gpu = GPU.lock().unwrap_or_else(|broken| broken.into_inner());
     let quality = Quality::named("draft").unwrap();
     let error = Renderer::new(&gpu, film, &quality).err().unwrap();
@@ -106,7 +106,7 @@ fn frames_of_a_pile_are_the_same_in_any_order() {
 fn the_light_of_a_pile_that_lies_still_is_kept_and_changes_no_bit() {
     let (scene, time) = film(false);
     let folder = tempfile::tempdir().unwrap();
-    let film = Film { scene: &scene, time: &time, folder: folder.path() };
+    let film = Film { scene: &scene, time: &time, folder: folder.path(), rows: None };
     let gpu = GPU.lock().unwrap_or_else(|broken| broken.into_inner());
     let mut ask = |_| -> Result<Box<dyn Distances>, Error> { panic!("flat ground needs no card") };
     let done = bake(&scene, &time, folder.path(), None, &mut ask, &mut |_| {}).unwrap().remove(0);
@@ -166,7 +166,7 @@ fn a_moved_fall_leaves_the_frames_before_it_and_the_pile_after_it_current() {
     let gpu = GPU.lock().unwrap_or_else(|broken| broken.into_inner());
     let [before, after] = [0, 1].map(|i| {
         let (scene, folder) = &films[i];
-        seen(&gpu, Film { scene, time: &time, folder: folder.path() }, &frames)
+        seen(&gpu, Film { scene, time: &time, folder: folder.path(), rows: None }, &frames)
     });
     let mut outdated = Vec::new();
     for ((frame, a, shown), (_, b, now)) in before.iter().zip(&after) {
@@ -241,7 +241,7 @@ fn stones_that_glow_go_on_cooling_while_they_fall() {
         "night": {"kind": "light.sky", "values": {"low": [0, 0, 0], "high": [0, 0, 0]}},
         "finish": {"kind": "picture.finish", "values": {"bounces": 0}}});
     scene = Scene::read("scene.json", &text.to_string()).unwrap();
-    let film = Film { scene: &scene, time: &time, folder: folder.path() };
+    let film = Film { scene: &scene, time: &time, folder: folder.path(), rows: None };
     let gpu = GPU.lock().unwrap_or_else(|broken| broken.into_inner());
     let mut ask = |_| -> Result<Box<dyn Distances>, Error> { panic!("flat ground needs no card") };
     bake(&scene, &time, folder.path(), None, &mut ask, &mut |_| {}).unwrap();

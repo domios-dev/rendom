@@ -412,6 +412,11 @@ fn range_probe_catches_mid_shot_out_of_frame_on_castle_draft() {
         tracks: BTreeMap::new(),
         links: Vec::new(),
         light_zones: Vec::new(),
+        acts: Vec::new(),
+        scripts: Vec::new(),
+        sounds: Vec::new(),
+        buses: Vec::new(),
+        rooms: Vec::new(),
         shots: vec![Shot {
             name: Name::new("opening").unwrap(),
             from: When::tick(Tick::from_seconds(0.8)),

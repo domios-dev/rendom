@@ -479,7 +479,7 @@ struct Bench<'a> {
 
 impl<'a> Bench<'a> {
     fn renderer(&self, scene: &'a Scene) -> Result<Renderer<'a>, Error> {
-        let film = Film { scene, time: self.time, folder: self.folder };
+        let film = Film { scene, time: self.time, folder: self.folder, rows: None };
         let mut renderer = Renderer::new(self.gpu, film, self.quality)?;
         // two films side by side on one card; the memory of still light is no change that is tried here
         renderer.remember(0);
@@ -1054,7 +1054,7 @@ fn asks_film_field(scene: &Scene) -> bool {
             | Build::Mesh { operators, .. }
             | Build::Copies { operators, .. }
             | Build::Field { operators, .. } => &operators.nodes[..],
-            Build::Plane | Build::Volume { .. } => &[],
+            Build::Plane | Build::Volume { .. } | Build::Water { .. } => &[],
         };
         nodes.iter().any(|node| known.iter().any(|op| op.name == node.operator && op.asks_field(node)))
     })
