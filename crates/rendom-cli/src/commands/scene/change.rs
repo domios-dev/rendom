@@ -1278,8 +1278,16 @@ pub fn apply(words: &Words) -> Answer {
     }
     for attempt in 1.. {
         let (rev, scene) = store.load().map_err(of_store)?;
-        let (lines, of_present, more) =
-            translate(&text, &path, &store, &scene).map_err(note_nothing_applied)?;
+        let direct = if words.has("--base-rev") || options.expect_rev.is_some_and(|expected| expected != rev) {
+            None
+        } else {
+            direct_adds_and_looks(&text, &scene)
+        };
+        let used_direct = direct.is_some();
+        let (lines, of_present, more) = match direct {
+            Some(lines) => (lines, true, Map::new()),
+            None => translate(&text, &path, &store, &scene).map_err(note_nothing_applied)?,
+        };
         let ops: Vec<SceneOp> = parse_batch_text(&lines)
             .map_err(|e| note_nothing_applied(of_store(e)))?
             .into_iter()
@@ -1323,7 +1331,12 @@ pub fn apply(words: &Words) -> Answer {
                     let_others_pass(attempt);
                     continue;
                 }
-                // The same again line by line, only to learn the line.
+                // Revisit prefixes on failure to retain the original error order and line.
+                let lines = if used_direct {
+                    translate(&text, &path, &store, &scene).map_err(note_nothing_applied)?.0
+                } else {
+                    lines
+                };
                 let dry = MutateOptions { dry_run: true, ..own };
                 let error = store.apply_text(&lines, &dry, &NoopHook).err().unwrap_or(error);
                 return Err(note_nothing_applied(refused(
@@ -1510,6 +1523,55 @@ fn words_of_line(line: &str) -> Vec<String> {
 
 type Translated = (String, bool, Map<String, Value>);
 
+fn batch_line(raw: &str) -> &str {
+    let line = raw.trim();
+    let line = line.strip_prefix("rendom ").unwrap_or(line).trim_start();
+    line.strip_prefix("scene ").unwrap_or(line).trim_start()
+}
+
+fn batch_add(rest: &str) -> Result<Option<Vec<SceneOp>>, Error> {
+    let inner = rest.trim().trim_matches('\'');
+    if inner.starts_with(['{', '['])
+        || ["objects", "groups", "shots"].contains(&inner.split(' ').next().unwrap_or_default())
+    {
+        Ok(to_add(inner).ok().filter(|ops| ops.len() == 1))
+    } else {
+        to_add_in_words(&words_of_line(rest)).map(Some)
+    }
+}
+
+/// These lines can go straight to the store. Adds cannot change how paths under
+/// `looks` resolve, and these look writes touch leaves only, so no line can
+/// introduce a list that would require rewriting a later path.
+fn direct_adds_and_looks(text: &str, scene: &Value) -> Option<String> {
+    let mut lines = String::new();
+    let mut shadowed = false;
+    for raw in text.lines() {
+        let line = batch_line(raw);
+        let (verb, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let made = if verb == "add" { batch_add(rest).ok()? } else { None };
+        let translated = made.as_ref().map(|ops| as_line(ops));
+        let line = translated.as_deref().unwrap_or(line);
+        for parsed in parse_batch_text(line).ok()? {
+            match &parsed.op {
+                SceneOp::Add { item, .. } => shadowed |= item["name"] == "looks",
+                SceneOp::Set { path, .. } if !shadowed => {
+                    let parts: Vec<_> = path.split('.').collect();
+                    match parts.as_slice() {
+                        ["looks", _, "kind" | "preset"] | ["looks", _, "values", _]
+                            if is_simple(scene, &parsed.op) => {}
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
+        }
+        lines.push_str(line);
+        lines.push('\n');
+    }
+    Some(lines)
+}
+
 fn translate(
     text: &str,
     path: &Path,
@@ -1524,9 +1586,7 @@ fn translate(
             error.message = format!("line {}: {}", i + 1, error.message);
             error
         };
-        let line = raw.trim();
-        let line = line.strip_prefix("rendom ").unwrap_or(line).trim_start();
-        let line = line.strip_prefix("scene ").unwrap_or(line).trim_start();
+        let line = batch_line(raw);
         let (verb, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         let split_words = || words_of_line(rest);
         let present = || after(&lines, store, scene);
@@ -1545,16 +1605,7 @@ fn translate(
                 let words = Words::read(super::command("scale"), &split_words());
                 Some(Made::plain(vec![words.and_then(|words| scale_of(&words)).map_err(on_line)?]))
             }
-            "add" => {
-                // Without a list the thing itself says where it belongs.
-                let inner = rest.trim().trim_matches('\'');
-                match inner.starts_with(['{', '[']) || ["objects", "groups", "shots"].contains(&inner.split(' ').next().unwrap_or_default()) {
-                    true => to_add(inner).ok().filter(|ops| ops.len() == 1).map(Made::plain),
-                    false => {
-                        Some(Made::plain(to_add_in_words(&split_words()).map_err(on_line)?))
-                    }
-                }
-            }
+            "add" => batch_add(rest).map_err(on_line)?.map(Made::plain),
             _ => match parse_batch_text(line) {
                 Ok(parsed) => {
                     let ops: Vec<SceneOp> = parsed.into_iter().map(|one| one.op).collect();
@@ -1601,4 +1652,38 @@ fn as_line(ops: &[SceneOp]) -> String {
         }
     }
     line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bulk_adds_and_looks_go_directly_to_the_store() {
+        let scene = json!({"objects": [], "looks": {}});
+        let mut batch = String::new();
+        for i in 0..1000 {
+            batch += &format!("add post_{i} class=free at=[{i},0,1.5]\n");
+            if i % 5 == 0 {
+                batch += &format!(
+                    "set looks.light_{i}.kind light.small looks.light_{i}.values.place [{i},0,3]\n"
+                );
+            }
+        }
+        let lines = direct_adds_and_looks(&batch, &scene).expect("no prefix previews");
+        assert_eq!(parse_batch_text(&lines).unwrap().len(), 1400);
+    }
+
+    #[test]
+    fn bulk_translation_defers_to_the_prefix_for_shapes_it_cannot_predict() {
+        let scene = json!({"objects": [], "looks": {"lamp": {"values": [4]}}});
+        for batch in [
+            "set looks.lamp.values.0 5",
+            "set looks.lamp.values.level null",
+            "set looks.lamp.values {}\nset looks.lamp.values.strength 5",
+            "add looks class=free\nset looks.lamp.kind light.small",
+        ] {
+            assert!(direct_adds_and_looks(batch, &scene).is_none(), "{batch}");
+        }
+    }
 }

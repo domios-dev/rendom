@@ -1171,7 +1171,10 @@ impl SceneStore {
                         take_lock(&mut staged_locks, target, &self.by).map_err(tag)?;
                     }
                     other => {
-                        let step_before = after.clone();
+                        // Only locks and base-revision conflicts need intermediate changes.
+                        // The final diff below still drives the hook, log and undo.
+                        let step_before = (!staged_locks.is_empty() || present.base.is_some())
+                            .then(|| after.clone());
                         let mut rename_pair: Option<(&str, &str)> = None;
                         let mut key_merge_conflicts: Option<(String, Vec<KeyConflict>)> = None;
                         match other {
@@ -1260,11 +1263,15 @@ impl SceneStore {
                             }
                         }
 
-                        let step_changed = diff_scenes(&step_before, &after);
-                        if !step_changed.is_empty() {
+                        let step_changed = step_before
+                            .as_ref()
+                            .map_or_else(Vec::new, |before| diff_scenes(before, &after));
+                        if let Some(step_before) = &step_before
+                            && !step_changed.is_empty()
+                        {
                             check_locks(
                                 &staged_locks,
-                                &step_before,
+                                step_before,
                                 &after,
                                 &step_changed,
                                 &[],
