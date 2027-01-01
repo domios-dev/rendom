@@ -30,7 +30,7 @@ rendom script run lamps.luau --by anna --dry-run
 rendom script run lamps.luau --by anna
 ```
 
-`scene.find` visits matches in name order. Counting starts at 1, so the first and fourth posts get lamps.
+`scene.find("post_*")` visits matches in name order. Counting starts at 1, so the first and fourth posts get lamps.
 Run `rendom scene undo --by anna` in the same folder to remove both lamps in one undo.
 
 ## Five values
