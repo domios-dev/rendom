@@ -422,11 +422,18 @@ fn unknown<T>(
     ))
 }
 
-fn options(table: &Table, site: &str, names: &[&str]) -> mlua::Result<()> {
+fn options(table: &Table, kind: &str, names: &[&str]) -> mlua::Result<()> {
     for pair in table.pairs::<String, Value>() {
         let (key, _) = pair?;
         if !names.contains(&key.as_str()) {
-            return unknown(site, &key, names.iter().copied());
+            let key: String = key.chars().take(128).collect();
+            return Err(script_error(
+                "script.unknown_name",
+                format!(
+                    "unknown option {key:?} for {kind}. Allowed fields are {}.",
+                    names.join(", ")
+                ),
+            ));
         }
     }
     Ok(())
@@ -571,7 +578,7 @@ fn add(lua: &Lua, state: &mut State, kind: &str, opts: &Table) -> mlua::Result<S
         "box" | "object" => OBJECT_OPTIONS,
         _ => return unknown("kind", kind, ["box", "object", "light.small"]),
     };
-    options(opts, "option", allowed)?;
+    options(opts, kind, allowed)?;
     let name: String = opts
         .raw_get::<Option<mlua::String>>("name")?
         .ok_or_else(|| script_error("script.run", "scene.add needs name = a unique scene name"))
@@ -885,7 +892,7 @@ fn checked_point([x, y, z]: Point) -> mlua::Result<Point> {
 }
 
 fn local(opts: &Table) -> mlua::Result<Space> {
-    options(opts, "space option", SPACE_OPTIONS)?;
+    options(opts, "a space", SPACE_OPTIONS)?;
     let mut at = opts
         .raw_get::<Option<Table>>("at")?
         .map(point)
@@ -1173,6 +1180,19 @@ mod tests {
             assert!(!error.next.is_empty());
             assert!(edit_script(&source("scene.set('post_01.yaw', 90)"), &scene).is_ok());
         }
+    }
+
+    #[test]
+    fn add_reports_the_allowed_fields_for_the_selected_kind() {
+        let text = "local name = 'lamp'\nscene.add('light.small', {name = name, hangs = 'raised'})";
+        let error = edit_script(&source(text), &fixture()).unwrap_err();
+        assert_eq!(error.code, "script.unknown_name");
+        assert_eq!(
+            error.message,
+            "unknown option \"hangs\" for light.small. Allowed fields are name, at, on, space, strength, colour."
+        );
+        let place = error.place.unwrap();
+        assert_eq!((place.file.as_str(), place.line), ("lamps.luau", 2));
     }
 
     #[test]
