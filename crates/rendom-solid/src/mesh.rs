@@ -6,6 +6,8 @@ use parry3d::query::Ray;
 use rendom_mesh::{Beyond, Mesh};
 use rendom_scene::WorldBox;
 use std::cell::Cell;
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 pub(super) struct Triangles {
     pub tree: Bvh,
@@ -16,6 +18,7 @@ pub(super) struct Triangles {
     cuts: Vec<Option<usize>>,
     masks: Vec<Option<Mask>>,
     uv: Vec<[f32; 2]>,
+    closed: OnceLock<bool>,
 }
 
 struct Mask {
@@ -100,7 +103,45 @@ impl Triangles {
             cuts,
             masks,
             uv,
+            closed: OnceLock::new(),
         })
+    }
+
+    pub fn cut(&self, part: usize) -> bool {
+        self.cuts[part].is_some()
+    }
+
+    pub fn inside(&self, ray: &Ray) -> Option<(f32, Vector, usize)> {
+        if ray.origin.abs().max_element() >= 0.5 || self.cuts.iter().any(Option::is_some) {
+            return None;
+        }
+        let (index, share) = self.tree.cast_ray(ray, f32::MAX, |leaf, limit| {
+            let [a, b, c] = self.triangle(leaf as usize);
+            let (share, _) = ray_triangle(ray, a, b, c)?;
+            (share < limit).then_some(share)
+        })?;
+        let [a, b, c] = self.triangle(index as usize);
+        let normal = (b - a).cross(c - a);
+        (share > 0.0
+            && normal.dot(ray.dir) > 0.0
+            && *self.closed.get_or_init(|| self.closed_shell()))
+        .then_some((share, normal, self.parts[index as usize] as usize))
+    }
+
+    fn closed_shell(&self) -> bool {
+        // Weld matching positions across material and normal seams for the edge test.
+        let key = |p: Vector| p.to_array().map(|x| if x == 0.0 { 0 } else { x.to_bits() });
+        let mut edges = HashMap::new();
+        for index in 0..self.indices.len() {
+            let [a, b, c] = self.triangle(index).map(key);
+            for (p, q) in [(a, b), (b, c), (c, a)] {
+                let (edge, turn) = if p < q { ((p, q), 1_i32) } else { ((q, p), -1) };
+                let (uses, net) = edges.entry(edge).or_insert((0_u32, 0_i32));
+                *uses += 1;
+                *net += turn;
+            }
+        }
+        edges.values().all(|&(uses, net)| uses == 2 && net == 0)
     }
 
     pub fn triangle(&self, index: usize) -> [Vector; 3] {

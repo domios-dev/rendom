@@ -1,21 +1,24 @@
 //! Answers where rigid solid surfaces are at a film tick.
 //!
-//! ```no_run
+//! ```
 //! # fn main() -> Result<(), rendom_core::Error> {
 //! use rendom_core::{Strikes, Tick};
 //! use rendom_scene::{Scene, state_at};
 //! use rendom_solid::{Solid, What};
 //! use std::path::Path;
 //!
-//! let scene = Scene::read_file("scene.json")?;
-//! let solid = Solid::prepare(&scene, Path::new("."))?;
+//! let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+//! let scene = Scene::load_file(folder.join("scene.json"))?;
+//! let solid = Solid::prepare(&scene, &folder)?;
 //! let state = state_at(&scene, &Strikes::default(), Tick(0))?;
-//! let floor = solid.at(&state).below([0.0, 0.0, 2.0], 3.0, What::Ground)?;
-//! println!("{floor:?}");
+//! let floor = solid.at(&state).below([-2.2, -1.7, 2.0], 3.0, What::Ground)?;
+//! assert_eq!(floor.unwrap().thing, scene.object("slope").unwrap().id());
 //! # Ok(()) }
 //! ```
 
 mod mesh;
+pub use sweep::{Capsule, Hit};
+mod sweep;
 
 use mesh::Triangles;
 use parry3d::bounding_volume::Aabb;
@@ -59,6 +62,7 @@ enum Shape {
 struct Object {
     row: usize,
     id: ObjectId,
+    name: Name,
     look: Option<Name>,
     shape: Shape,
 }
@@ -154,6 +158,7 @@ impl Solid {
                 solid.objects.push(Object {
                     row,
                     id: object.id(),
+                    name: object.name.clone(),
                     look: (object.look != rendom_scene::own_colours()).then(|| object.look.clone()),
                     shape,
                 });
