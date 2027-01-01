@@ -1,33 +1,35 @@
 //! Dust, lamp grids, shadow sampling and edge/primary lighting.
 
 use super::finish::RenderView;
-use super::kernels::ShaderBatch;
+use super::kernels::{NamedKernels, ShaderBatch};
 use super::light_grid::LightGridBinding;
+use super::mirrors::{ReflectionFeatures, ReflectionFrame};
 use super::surfaces::SurfaceFrame;
-use super::{Bind, Fast, FrameData, air, light_grid};
+use super::{Bind, Fast, FrameData, Preparation, PreparedFrame, air, light_grid};
 use crate::View;
 use crate::error::of_card;
 use crate::frame::outside;
-use crate::parts::{Geometry as _, Moment, Pieces, card_tick};
+use crate::parts::{Geometry as _, Moment, card_tick};
 use crate::points::FastPoints;
 use crate::shaders::Shaders;
-use crate::values::{COPY_ROWS, buffer_name};
-use rendom_core::{Error, PieceNow};
-use rendom_gpu::{Format, ImageDesc, Kernel};
+use crate::simple::geometry::Geometry;
+use rendom_core::Error;
+use rendom_gpu::{Device, Format, ImageDesc, Kernel};
 use rendom_graph::ImageId;
 use rendom_graph::{BufferId, Graph as Passes, Readback};
 use rendom_look::{Look, with_library};
 use rendom_shader::ShaderSource;
 
+pub(super) const BOUNCE_COLUMNS_BINDING: &str = "bounce_columns";
 const SOFT_SHADOW_SAMPLE_BYTES: u64 = 40;
 
 pub(super) struct Light {
-    pub(super) shade: [Kernel; 2],
-    pub(super) light_grid: Option<light_grid::LightGrid>,
-    pub(super) has_spot_beams: bool,
-    pub(super) soft_shadows: Option<[Kernel; 2]>,
-    pub(super) points: Option<FastPoints>,
-    pub(super) light_shade: Option<[Kernel; 2]>,
+    shade: [Kernel; 2],
+    light_grid: Option<light_grid::LightGrid>,
+    features: ShadeFeatures,
+    soft_shadows: Option<[Kernel; 2]>,
+    points: Option<FastPoints>,
+    light_shade: Option<[Kernel; 2]>,
 }
 
 #[repr(C)]
@@ -47,6 +49,32 @@ pub(super) struct FastShadeParams {
     pub(super) shadow_carriers: [u32; 2],
 }
 
+pub(super) struct TargetInputs<'a> {
+    pub(super) view: &'a RenderView,
+    pub(super) geometry: &'a Geometry,
+    pub(super) look: &'a Look<'a>,
+}
+
+pub(super) struct ShadeContributions {
+    pub(super) max_edges: u32,
+    pub(super) air: air::AirFrame,
+    pub(super) mirrors: ReflectionFrame,
+}
+
+pub(super) struct ShadeInputs<'a> {
+    pub(super) data: &'a FrameData<'a>,
+    pub(super) surfaces: &'a SurfaceFrame,
+    pub(super) view: &'a RenderView,
+    pub(super) lighting: &'a Lighting,
+    pub(super) params: &'a FastShadeParams,
+    pub(super) columns: air::Columns,
+    pub(super) bounce_columns: Option<BufferId>,
+    pub(super) area_visibility: Option<BufferId>,
+    pub(super) light_grid: Option<&'a LightGridBinding>,
+    pub(super) froxels: &'a air::FroxelOutputs,
+    pub(super) reflections: ReflectionFrame,
+}
+
 pub(super) struct Lighting {
     edge_light: BufferId,
     pub(super) mean_image: ImageId,
@@ -56,104 +84,160 @@ pub(super) struct Lighting {
     dust: Option<[BufferId; 2]>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn shade_sources(
-    shaders: &Shaders,
-    look: &Look<'_>,
-    has_meshes: bool,
-    has_skins: bool,
-    has_cuts: bool,
-    water_reflection: bool,
-    clear_screen: bool,
-    has_points: bool,
-    has_spot_beams: bool,
-    use_light_grid: bool,
-    batch: &mut ShaderBatch,
-) -> Result<(), Error> {
-    let [shade_primary_tpl, shade_edge_tpl] = shade_templates(
-        shaders,
-        look,
-        has_meshes,
-        has_skins,
-        has_cuts,
-        water_reflection,
-        clear_screen,
-        has_points,
-        has_spot_beams,
-        use_light_grid,
-    );
-    let shade_primary = look.fast_shade_sources(shade_primary_tpl)?[0].clone();
-    let shade_edge = look.fast_shade_sources(shade_edge_tpl)?[1].clone();
-
-    batch.push("shade primary", shade_primary);
-    batch.push("shade edge", shade_edge);
-    Ok(())
+#[derive(Clone, Copy)]
+pub(super) struct ShadeFeatures {
+    pub(super) meshes: bool,
+    pub(super) skins: bool,
+    pub(super) cuts: bool,
+    pub(super) reflections: ReflectionFeatures,
+    pub(super) points: bool,
+    pub(super) froxel_spot_beams: bool,
+    pub(super) light_grid: bool,
 }
 
-pub(super) fn shadow_sources(
-    shaders: &Shaders,
-    look: &Look<'_>,
-    soft_shadows: bool,
-    has_meshes: bool,
-    has_cuts: bool,
-    batch: &mut ShaderBatch,
-) {
-    if soft_shadows {
-        let visibility = with_library(shaders.engine("fast/soft_shadow_grid.slang"));
-        let vis_trace = visibility
-            .clone()
-            .define("MESHES", u32::from(has_meshes))
-            .define("CUTS", u32::from(has_cuts))
-            .define("COPY_BITS", look.fast_copy_bits())
-            .define("FILTER_GRID", 0);
-        batch.push("area shadow trace", vis_trace);
-        batch.push("area shadow filter", visibility.define("FILTER_GRID", 1));
+impl Light {
+    pub(super) fn sources(
+        shaders: &Shaders,
+        look: &Look<'_>,
+        features: ShadeFeatures,
+        batch: &mut ShaderBatch,
+    ) -> Result<(), Error> {
+        let [shade_primary_tpl, shade_edge_tpl] = Self::shade_templates(shaders, look, features);
+        let shade_primary = look.fast_shade_sources(shade_primary_tpl)?[0].clone();
+        let shade_edge = look.fast_shade_sources(shade_edge_tpl)?[1].clone();
+
+        batch.push("shade primary", shade_primary);
+        batch.push("shade edge", shade_edge);
+        Ok(())
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn shade_templates(
-    shaders: &Shaders,
-    look: &Look<'_>,
-    meshes: bool,
-    skins: bool,
-    cuts: bool,
-    water: bool,
-    clear_screen: bool,
-    points: bool,
-    froxel_spot_beams: bool,
-    use_light_grid: bool,
-) -> [ShaderSource; 2] {
-    let base = shaders
-        .engine("fast/shade.slang")
-        .define("MESHES", u32::from(meshes))
-        .define("SKINS", u32::from(skins))
-        .define("CUTS", u32::from(cuts))
-        .define("KEY_SHAFT_GRID", u32::from(look.fast_key_shafts()))
-        .define("COLD_COLUMNS", u32::from(look.fast_cold_fog()))
-        .define("WATER_REFLECTION", u32::from(water))
-        .define("CLEAR_SCREEN_TRACE", u32::from(clear_screen))
-        .define("SOFT_SHADOWS", u32::from(look.fast_soft_shadows()))
-        .define("FROXEL_SPOT_BEAMS", u32::from(froxel_spot_beams))
-        .define("USE_LIGHT_GRID", u32::from(use_light_grid));
-    let mut primary = base.clone();
-    if points {
-        primary = primary
-            .define("POINTS", 1)
-            .include_dir(rendom_dust::SLANG_FOLDER);
+    pub(super) fn shadow_sources(
+        shaders: &Shaders,
+        look: &Look<'_>,
+        soft_shadows: bool,
+        has_meshes: bool,
+        has_cuts: bool,
+        batch: &mut ShaderBatch,
+    ) {
+        if soft_shadows {
+            let visibility = with_library(shaders.engine("fast/soft_shadow_grid.slang"));
+            let vis_trace = visibility
+                .clone()
+                .define("MESHES", u32::from(has_meshes))
+                .define("CUTS", u32::from(has_cuts))
+                .define("COPY_BITS", look.fast_copy_bits())
+                .define("FILTER_GRID", 0);
+            batch.push("area shadow trace", vis_trace);
+            batch.push("area shadow filter", visibility.define("FILTER_GRID", 1));
+        }
     }
-    // EDGE_PASS=1 never reads POINTS (only primary composites dust).
-    [primary, base]
-}
 
-impl Fast<'_> {
+    fn shade_templates(
+        shaders: &Shaders,
+        look: &Look<'_>,
+        features: ShadeFeatures,
+    ) -> [ShaderSource; 2] {
+        let ShadeFeatures {
+            meshes,
+            skins,
+            cuts,
+            reflections,
+            points,
+            froxel_spot_beams,
+            light_grid,
+        } = features;
+        let base = shaders
+            .engine("fast/shade.slang")
+            .define("MESHES", u32::from(meshes))
+            .define("SKINS", u32::from(skins))
+            .define("CUTS", u32::from(cuts))
+            .define("KEY_SHAFT_GRID", u32::from(look.fast_key_shafts()))
+            .define("COLD_COLUMNS", u32::from(look.fast_cold_fog()))
+            .define("WATER_REFLECTION", u32::from(reflections.water))
+            .define("CLEAR_SCREEN_TRACE", u32::from(reflections.clear_screen))
+            .define("SOFT_SHADOWS", u32::from(look.fast_soft_shadows()))
+            .define("FROXEL_SPOT_BEAMS", u32::from(froxel_spot_beams))
+            .define("USE_LIGHT_GRID", u32::from(light_grid));
+        let mut primary = base.clone();
+        if points {
+            primary = primary
+                .define("POINTS", 1)
+                .include_dir(rendom_dust::SLANG_FOLDER);
+        }
+        // EDGE_PASS=1 never reads POINTS (only primary composites dust).
+        [primary, base]
+    }
+
+    pub(super) fn grid_sources(
+        shaders: &Shaders,
+        look: &Look<'_>,
+        features: ShadeFeatures,
+        batch: &mut ShaderBatch,
+    ) -> Result<(), Error> {
+        if features.light_grid {
+            light_grid::LightGrid::push_sources(shaders, look, batch)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn take(
+        compiled: &mut NamedKernels,
+        features: ShadeFeatures,
+        soft_shadows: bool,
+        points: Option<FastPoints>,
+    ) -> Self {
+        Self {
+            shade: [compiled.take("shade primary"), compiled.take("shade edge")],
+            light_grid: features
+                .light_grid
+                .then(|| light_grid::LightGrid::take_kernels(compiled)),
+            features,
+            soft_shadows: soft_shadows.then(|| {
+                [
+                    compiled.take("area shadow trace"),
+                    compiled.take("area shadow filter"),
+                ]
+            }),
+            points,
+            light_shade: None,
+        }
+    }
+
+    pub(super) fn enable_light_view(
+        &mut self,
+        gpu: &Device,
+        folder: &std::path::Path,
+        look: &Look<'_>,
+    ) -> Result<(), Error> {
+        if self.light_shade.is_none() {
+            let mut shaders = Shaders::new(gpu, folder);
+            let [primary_tpl, edge_tpl] = Self::shade_templates(&shaders, look, self.features);
+            let primary = look.fast_shade_sources(primary_tpl.define("LIGHT_VIEW", 1))?[0].clone();
+            let edge = look.fast_shade_sources(edge_tpl.define("LIGHT_VIEW", 1))?[1].clone();
+            let mut batch = ShaderBatch::with_capacity(2);
+            batch.push("light view primary", primary);
+            batch.push("light view edge", edge);
+            let mut kernels = batch.compile(&mut shaders)?;
+            self.light_shade = Some([
+                kernels.take("light view primary"),
+                kernels.take("light view edge"),
+            ]);
+        }
+        Ok(())
+    }
+
     pub(super) fn light_targets(
         &self,
         passes: &mut Passes,
         data: &FrameData<'_>,
         surfaces: &SurfaceFrame,
-        view: &RenderView,
+        inputs: TargetInputs<'_>,
     ) -> Result<Lighting, Error> {
+        let TargetInputs {
+            view,
+            geometry,
+            look,
+        } = inputs;
         let FrameData { moment, stage, .. } = *data;
         let SurfaceFrame {
             max_edges,
@@ -178,7 +262,6 @@ impl Fast<'_> {
         let share = passes.temp_buffer("share", if has_style { 4 * pixels } else { 16 });
         let air = passes.temp_buffer("style air", if has_style { 16 * pixels } else { 16 });
         let dust = self
-            .light
             .points
             .as_ref()
             .map(|points| {
@@ -187,7 +270,7 @@ impl Fast<'_> {
                     edge_hits,
                     msaa_meta,
                 };
-                points.draw(passes, moment, &self.geometry, &self.look, stage, &depth)
+                points.draw(passes, moment, geometry, look, stage, &depth)
             })
             .transpose()?;
 
@@ -204,26 +287,25 @@ impl Fast<'_> {
     pub(super) fn shade_params(
         &self,
         data: &FrameData<'_>,
-        surfaces: &SurfaceFrame,
+        contributions: ShadeContributions,
     ) -> FastShadeParams {
-        let FrameData { raster, stage, .. } = *data;
-        let max_edges = surfaces.max_edges;
-        let key_shafts = self.air.shaft_grid.as_ref().filter(|_| {
-            stage.key_shafts && (raster.has_landed || raster.has_flying || raster.plane_count > 0)
-        });
-        let surface_bounce = self.mirrors.bounce_tints.as_ref().filter(|_| {
-            stage.bounce_objects > 0
-                && (raster.has_landed || raster.has_flying || raster.plane_count > 0)
-        });
-        let has_unlit =
-            (self.mirrors.water_reflection || self.mirrors.clear_screen) && raster.has_unlit;
-        let soft_shadows = self.light.soft_shadows.as_ref().filter(|_| {
-            stage.soft_shadows[0] != u32::MAX
-                && (raster.has_landed || raster.has_flying || raster.plane_count > 0)
-        });
-        let forest_light = matches!(self.film.scene.film.forest, rendom_scene::Forest::Light);
-        let runtime_shade_flags =
-            (u32::from(forest_light) << 2) | (u32::from(self.air.froxel_air.is_some()) << 3);
+        let FrameData {
+            moment,
+            raster,
+            stage,
+            ..
+        } = *data;
+        let ShadeContributions {
+            max_edges,
+            air,
+            mirrors,
+        } = contributions;
+        let soft_shadows = self
+            .soft_shadows
+            .as_ref()
+            .filter(|_| stage.soft_shadows[0] != u32::MAX && data.has_shadow_geometry());
+        let forest_light = matches!(moment.film.scene.film.forest, rendom_scene::Forest::Light);
+        let runtime_shade_flags = (u32::from(forest_light) << 2) | air.shade_flags();
         FastShadeParams {
             has_landed: u32::from(raster.has_landed),
             has_flying: u32::from(raster.has_flying),
@@ -231,10 +313,10 @@ impl Fast<'_> {
             foggy: u32::from(stage.foggy),
             edge_mode: runtime_shade_flags,
             max_edges,
-            shaft_grid: u32::from(key_shafts.is_some()),
-            has_unlit: u32::from(has_unlit),
-            surface_bounce: u32::from(surface_bounce.is_some()),
-            indirect: u32::from(stage.indirect),
+            shaft_grid: u32::from(air.key_shafts),
+            has_unlit: u32::from(mirrors.has_unlit),
+            surface_bounce: u32::from(mirrors.surface_bounce),
+            indirect: u32::from(mirrors.indirect),
             soft_shadows: soft_shadows.map_or([u32::MAX; 2], |_| stage.soft_shadows),
             shadow_carriers: soft_shadows.map_or([0; 2], |_| stage.shadow_carriers),
         }
@@ -244,14 +326,15 @@ impl Fast<'_> {
         &mut self,
         passes: &mut Passes,
         data: &FrameData<'_>,
+        gpu: &Device,
     ) -> Result<Option<LightGridBinding>, Error> {
         let FrameData { moment, stage, .. } = *data;
         let state = moment.state;
-        let lg_binding = match &mut self.light.light_grid {
+        let lg_binding = match &mut self.light_grid {
             Some(lg) => Some(lg.prepare_frame(
-                self.finish.pack_out.gpu(),
+                gpu,
                 passes,
-                self.film,
+                moment.film,
                 state.camera.pos,
                 &stage.lamp_looks,
             )?),
@@ -267,7 +350,7 @@ impl Fast<'_> {
         data: &FrameData<'_>,
         surfaces: &SurfaceFrame,
         sparams_primary: &FastShadeParams,
-    ) -> BufferId {
+    ) -> Option<BufferId> {
         let FrameData {
             moment,
             stage,
@@ -279,71 +362,64 @@ impl Fast<'_> {
         } = *surfaces;
         let size = moment.size;
         let soft_shadows = self
-            .light
             .soft_shadows
             .as_ref()
             .filter(|_| sparams_primary.soft_shadows[0] != u32::MAX);
-        let area_visibility = if let Some([trace, filter]) = soft_shadows {
-            let grid = size.map(|n| n.div_ceil(4));
-            let bytes = u64::from(grid[0]) * u64::from(grid[1]) * SOFT_SHADOW_SAMPLE_BYTES;
-            let sampled = passes.temp_buffer("area shadow samples", bytes);
-            let across = passes.temp_buffer("area shadow horizontal", bytes);
-            let filtered = passes.temp_buffer("area shadow filtered", bytes);
-            let mut area_trace = Bind::new(passes, "fast area shadow trace", trace)
+        let [trace, filter] = soft_shadows?;
+        let grid = size.map(|n| n.div_ceil(4));
+        let bytes = u64::from(grid[0]) * u64::from(grid[1]) * SOFT_SHADOW_SAMPLE_BYTES;
+        let sampled = passes.temp_buffer("area shadow samples", bytes);
+        let across = passes.temp_buffer("area shadow horizontal", bytes);
+        let filtered = passes.temp_buffer("area shadow filtered", bytes);
+        let mut area_trace = Bind::new(passes, "fast area shadow trace", trace)
+            .constants("frame", &stage.frame)
+            .constants("sparams", sparams_primary)
+            .read("hits", hits)
+            .read("stage", stage.stage)
+            .read("lamps", stage.lamps)
+            .read_optional("rest", rest)
+            .read_optional("copy_rest", stage.copies)
+            .read("planes", raster.planes)
+            .read("landed", raster.landed)
+            .read("flying", raster.flying)
+            .cut_rays(raster);
+        if let Some([faces, _]) = mesh_faces {
+            area_trace = area_trace.read("face_normals", faces);
+        }
+        area_trace.write("area_out", sampled).threads(grid);
+        for (axis, (input, output)) in [(sampled, across), (across, filtered)]
+            .into_iter()
+            .enumerate()
+        {
+            let params = FastShadeParams {
+                edge_mode: axis as u32,
+                ..*sparams_primary
+            };
+            Bind::new(passes, "fast area shadow filter", filter)
                 .constants("frame", &stage.frame)
-                .constants("sparams", sparams_primary)
+                .constants("sparams", &params)
                 .read("hits", hits)
-                .read("stage", stage.stage)
-                .read("lamps", stage.lamps)
-                .read("rest", rest)
-                .read("copy_rest", stage.copies)
-                .read("planes", raster.planes)
-                .read("landed", raster.landed)
-                .read("flying", raster.flying)
-                .cut_rays(raster);
-            if let Some([faces, _]) = mesh_faces {
-                area_trace = area_trace.read("face_normals", faces);
-            }
-            area_trace.write("area_out", sampled).threads(grid);
-            for (axis, (input, output)) in [(sampled, across), (across, filtered)]
-                .into_iter()
-                .enumerate()
-            {
-                let params = FastShadeParams {
-                    edge_mode: axis as u32,
-                    ..*sparams_primary
-                };
-                Bind::new(passes, "fast area shadow filter", filter)
-                    .constants("frame", &stage.frame)
-                    .constants("sparams", &params)
-                    .read("hits", hits)
-                    .read("area_in", input)
-                    .write("area_out", output)
-                    .threads(grid);
-            }
-            filtered
-        } else {
-            hits
-        };
-
-        area_visibility
+                .read("area_in", input)
+                .write("area_out", output)
+                .threads(grid);
+        }
+        Some(filtered)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn record_shade(
-        &self,
-        passes: &mut Passes,
-        data: &FrameData<'_>,
-        surfaces: &SurfaceFrame,
-        view: &RenderView,
-        lighting: &Lighting,
-        sparams_primary: &FastShadeParams,
-        [shaft_columns, cold_columns]: [BufferId; 2],
-        bounce_columns: BufferId,
-        area_visibility: BufferId,
-        lg_binding: Option<&LightGridBinding>,
-        froxel_out: &air::FroxelOutputs,
-    ) {
+    pub(super) fn record_shade(&self, passes: &mut Passes, inputs: ShadeInputs<'_>) {
+        let ShadeInputs {
+            data,
+            surfaces,
+            view,
+            lighting,
+            params: sparams_primary,
+            columns,
+            bounce_columns,
+            area_visibility,
+            light_grid,
+            froxels,
+            reflections,
+        } = inputs;
         let FrameData {
             moment,
             stage,
@@ -380,20 +456,23 @@ impl Fast<'_> {
         } = *lighting;
         let size = moment.size;
         let reflection_view = (hits, shown);
+        // Keep the original stand-ins for inactive shader branches.
+        let shaft_columns = columns.shafts.unwrap_or(hits);
+        let cold_columns = columns.cold_fog.unwrap_or(hits);
+        let bounce_columns = bounce_columns.unwrap_or(stage.named);
+        let area_visibility = area_visibility.unwrap_or(hits);
         let runtime_shade_flags = sparams_primary.edge_mode;
-        let has_unlit = sparams_primary.has_unlit != 0;
         let film_shade_values = if moment.film.scene.film.light.is_some() {
             stage.film_light
         } else {
             stage.film_air
         };
-        let shade_kernels = if self.view == View::Light {
-            self.light
-                .light_shade
+        let shade_kernels = if view.kind == View::Light {
+            self.light_shade
                 .as_ref()
                 .expect("light view kernels initialized")
         } else {
-            &self.light.shade
+            &self.shade
         };
         // Run edge shading first (indirectly) so primary shading fuses 4x MSAA composite + dust directly into Rgba16Float mean_image.
         let shade_passes = [
@@ -416,15 +495,15 @@ impl Fast<'_> {
                 .fog_wind(stage.fog_wind)
                 .constants("sparams", &params)
                 .read("hits", hits)
-                .read("primary_hits", primary_hits)
+                .read_optional("primary_hits", primary_hits)
                 .read("named", stage.named)
                 .read("shown", shown)
                 .read("now", raster.now)
                 .read("stage", stage.stage)
-                .read("shaft_columns", shaft_columns)
-                .read("cold_columns", cold_columns)
-                .read("bounce_columns", bounce_columns)
-                .read("area_visibility", area_visibility)
+                .read_optional("shaft_columns", shaft_columns)
+                .read_optional("cold_columns", cold_columns)
+                .read(BOUNCE_COLUMNS_BINDING, bounce_columns)
+                .read_optional("area_visibility", area_visibility)
                 .read("lamps", stage.lamps)
                 .read("briefs", stage.briefs)
                 .read("clusters", stage.clusters)
@@ -432,11 +511,11 @@ impl Fast<'_> {
                 .read("planes", raster.planes)
                 .read("landed", raster.landed)
                 .read("flying", raster.flying)
-                .read("rest", rest)
-                .read("copy_rest", stage.copies)
+                .read_optional("rest", rest)
+                .read_optional("copy_rest", stage.copies)
                 .read("shape_rows", stage.shape_rows)
                 .read("shape_faces", stage.shape_faces)
-                .read("film_values", film_shade_values)
+                .read_optional("film_values", film_shade_values)
                 .cut_rays(raster);
             if i == 1 {
                 shade = shade
@@ -455,9 +534,9 @@ impl Fast<'_> {
                     shade = shade.read("dust_low", low).read("dust_high", high);
                 }
             }
-            if self.mirrors.water_reflection || self.mirrors.clear_screen {
+            if reflections.trace {
                 shade = shade
-                    .reflection_geometry(raster, stage, has_unlit)
+                    .reflection_geometry(raster, stage, reflections.has_unlit)
                     .read("refl_view_hits", reflection_view.0)
                     .read("refl_view_surfaces", reflection_view.1);
             }
@@ -467,11 +546,11 @@ impl Fast<'_> {
             if let Some(skins) = skins {
                 shade = shade.read("skins", skins);
                 for &(name, buf) in mesh_buffers.iter().chain(&stage.mesh_skin_buffers) {
-                    shade = shade.read(name, buf);
+                    shade = shade.read_optional(name, buf);
                 }
             }
-            shade.pass = air::bind_froxel_read(shade.pass, shade.kernel, froxel_out);
-            if let Some(lg) = lg_binding {
+            shade.pass = air::bind_froxel_read(shade.pass, shade.kernel, froxels);
+            if let Some(lg) = light_grid {
                 shade.pass = light_grid::bind_light_grid_read(shade.pass, shade.kernel, lg);
             }
             if i == 1 {
@@ -481,15 +560,17 @@ impl Fast<'_> {
             }
         }
     }
+}
 
+impl Fast<'_> {
     pub(crate) fn bake_light_zones(
         &mut self,
         frame: u32,
         zone_filter: Option<&str>,
     ) -> Result<Vec<light_grid::ZoneStatus>, Error> {
-        let Some(ref lg) = self.light.light_grid else {
+        if self.light.light_grid.is_none() {
             return Ok(Vec::new());
-        };
+        }
         let scene = self.film.scene;
         let time = self.film.time;
         let open = time.rate.frame_to_tick(i64::from(frame));
@@ -507,58 +588,17 @@ impl Fast<'_> {
             sample: 0,
             size,
         };
-        let rest = passes.buffer(&self.world.rest);
-        let rows = self.world.rows;
-        let values_now = self.values.bind(&mut passes);
-        let now = passes.temp_buffer(
-            "bake pieces now",
-            size_of::<PieceNow>() as u64 * u64::from(rows),
-        );
-        passes.fill(now, 0);
-        let pieces = Pieces {
+        let PreparedFrame {
             rest,
-            now,
-            rows,
-            values: &values_now,
-        };
-        for mover in &self.movers {
-            mover.record(&mut passes, pieces, &moment)?;
-        }
-        self.geometry.begin(&mut passes, self.film, open, open)?;
-        self.geometry
-            .set_fast_mode(true, self.mirrors.water_reflection);
-        self.geometry.build(&mut passes, pieces, &moment)?;
-        let raster = self.geometry.raster_data(&mut passes);
-        let piece_values: Vec<(String, BufferId)> = values_now
-            .iter()
-            .map(|v| (buffer_name(&v.name), v.buffer))
-            .chain(
-                self.values
-                    .copy_rows(&mut passes)
-                    .map(|rows| (COPY_ROWS.to_owned(), rows)),
-            )
-            .collect();
-        let (dots, shown) = self.pictures.dots(scene, &time.strikes, open)?;
-        let texels = (!dots.is_empty()).then(|| {
-            let all: Vec<u32> = dots.iter().flat_map(|d| &d.texels).copied().collect();
-            let texels = passes.temp_buffer("pictures", 4 * all.len() as u64);
-            passes.upload(texels, &all);
-            texels
-        });
-        let look_moment = rendom_look::Moment {
-            hanging_lights: self.geometry.hanging_lights(),
-            state: &state,
-            tick: moment.tick,
-            frame,
-            sample: 0,
-            size,
-            pieces: &piece_values,
-            pictures: rendom_look::Pictures {
-                texels,
-                shown: &shown,
-            },
-        };
-        let stage = self.look.fast_stage(&mut passes, &look_moment, rest)?;
+            raster,
+            stage,
+            ..
+        } = self.prepare_frame(&mut passes, &moment, open, Preparation::ZoneBake)?;
+        let lg = self
+            .light
+            .light_grid
+            .as_ref()
+            .expect("light grid checked above");
         let sparams = FastShadeParams {
             has_landed: u32::from(raster.has_landed),
             has_flying: u32::from(raster.has_flying),
@@ -588,8 +628,15 @@ impl Fast<'_> {
             {
                 continue;
             }
-            let (meta, sh_buf, off_buf, vis_buf) =
-                lg.record_bake_zone(&mut passes, self.film, zone, &stage, &raster, rest, &sparams);
+            let (meta, sh_buf, off_buf, vis_buf) = lg.record_bake_zone(
+                &mut passes,
+                self.film,
+                zone,
+                &stage,
+                &raster,
+                rest,
+                &sparams,
+            );
             let rb_sh = passes.read_back(sh_buf);
             let rb_off = passes.read_back(off_buf);
             let rb_vis = passes.read_back(vis_buf);
