@@ -28,7 +28,7 @@ impl<'a> Look<'a> {
         let _ = FastOurKernels::list(&source, shines, &mut |s| {
             sources.push(s);
         });
-        if uses_fog_grid(film.scene) {
+        if uses_fog_grid(film.scene, film.resolved) {
             sources.push(FogAir::source());
         }
         Ok(sources)

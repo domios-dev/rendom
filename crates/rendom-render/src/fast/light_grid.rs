@@ -284,10 +284,13 @@ fn is_static_object(o: &Object, can_lead: &impl Fn(&Object) -> bool) -> bool {
 ///
 /// Moving a `live` lamp or a dynamic figure does NOT change this digest!
 pub fn zone_content_digest(scene: &Scene, zone: &LightZone) -> Digest {
-    zone_digest(scene, zone, |object| scene.can_lead(object))
+    zone_digest(scene, zone, |object| scene.can_lead(object), |name, look| look.effective_light_mode(name, scene))
 }
 
-fn zone_digest(scene: &Scene, zone: &LightZone, can_lead: impl Fn(&Object) -> bool) -> Digest {
+fn zone_digest(
+    scene: &Scene, zone: &LightZone, can_lead: impl Fn(&Object) -> bool,
+    mode: impl Fn(&Name, &rendom_scene::Look) -> LightMode,
+) -> Digest {
     let (min, max) = resolve_zone_bounds(zone, scene);
     let mut parts: Vec<(&str, Vec<u8>)> = Vec::new();
     parts.push(("ver", RLIGHT_VERSION.to_le_bytes().to_vec()));
@@ -316,7 +319,7 @@ fn zone_digest(scene: &Scene, zone: &LightZone, can_lead: impl Fn(&Object) -> bo
         let kind = look.kind.as_str();
         let is_lamp = matches!(kind, "light.small" | "light.spot");
         if is_lamp {
-            let mode = look.effective_light_mode(name, scene);
+            let mode = mode(name, look);
             if mode == LightMode::Live {
                 continue;
             }
@@ -325,7 +328,7 @@ fn zone_digest(scene: &Scene, zone: &LightZone, can_lead: impl Fn(&Object) -> bo
             }
         }
         if kind == "light.key" || kind == "light.sky" || kind == "light.moon" {
-            let mode = look.effective_light_mode(name, scene);
+            let mode = mode(name, look);
             if mode == LightMode::Live {
                 continue;
             }
@@ -339,6 +342,16 @@ fn zone_digest(scene: &Scene, zone: &LightZone, can_lead: impl Fn(&Object) -> bo
 
 /// Checks on-disk `.rlight` freshness for every authored [`LightZone`] in `scene`.
 pub fn check_light_zones(scene: &Scene, folder: &Path) -> Vec<ZoneStatus> {
+    scan_zones(scene, folder, |zone| zone_content_digest(scene, zone))
+}
+
+pub fn check_film_light_zones(film: rendom_scene::Film<'_>) -> Vec<ZoneStatus> {
+    scan_zones(film.scene, film.folder, |zone| {
+        zone_digest(film.scene, zone, |object| film.can_lead(object), |name, look| look.film_light_mode(name, film))
+    })
+}
+
+fn scan_zones(scene: &Scene, folder: &Path, digest: impl Fn(&LightZone) -> Digest) -> Vec<ZoneStatus> {
     scene
         .light_zones
         .iter()
@@ -346,7 +359,7 @@ pub fn check_light_zones(scene: &Scene, folder: &Path) -> Vec<ZoneStatus> {
             let (min, max) = resolve_zone_bounds(z, scene);
             let (dims, _, probes) = zone_grid_dims(min, max, z.spacing);
             let path = zone_cache_path(folder, z);
-            let want = zone_content_digest(scene, z);
+            let want = digest(z);
             let state = match read_rlight_digest(&path) {
                 Ok(Some(got)) if got == want => ZoneState::Fresh,
                 Ok(Some(_)) => ZoneState::Stale,
@@ -616,7 +629,7 @@ impl LightGrid {
 
     /// Computes the `(bounce_lamp_mask, baked_direct_mask)` 128-bit bitmasks for `zone` from `stage.lamp_looks`.
     pub(crate) fn compute_lamp_masks(
-        scene: &Scene,
+        film: rendom_scene::Film<'_>,
         zone: &LightZone,
         lamp_looks: &[Name],
     ) -> ([u32; 4], [u32; 4]) {
@@ -626,10 +639,10 @@ impl LightGrid {
             if !zone.lamps.is_empty() && !zone.lamps.contains(look_name) {
                 continue;
             }
-            let mode = scene
+            let mode = film.scene
                 .looks
                 .get(look_name)
-                .map_or(LightMode::Mixed, |l| l.effective_light_mode(look_name, scene));
+                .map_or(LightMode::Mixed, |l| l.film_light_mode(look_name, film));
             match mode {
                 LightMode::Live => {}
                 LightMode::Mixed => {
@@ -645,13 +658,13 @@ impl LightGrid {
     }
 
     /// Computes the scene-wide 128-bit mask of `LightMode::Baked` lamps so `shade.slang` skips their direct pass inside fresh zones.
-    pub(crate) fn scene_baked_lamp_mask(scene: &Scene, lamp_looks: &[Name]) -> [u32; 4] {
+    pub(crate) fn scene_baked_lamp_mask(film: rendom_scene::Film<'_>, lamp_looks: &[Name]) -> [u32; 4] {
         let mut mask = [0u32; 4];
         for (i, look_name) in lamp_looks.iter().take(128).enumerate() {
-            if scene
+            if film.scene
                 .looks
                 .get(look_name)
-                .is_some_and(|l| l.effective_light_mode(look_name, scene) == LightMode::Baked)
+                .is_some_and(|l| l.film_light_mode(look_name, film) == LightMode::Baked)
             {
                 mask[i >> 5] |= 1u32 << (i & 31);
             }
@@ -674,7 +687,7 @@ impl LightGrid {
     ) -> (BakedZoneMeta, BufferId, BufferId, BufferId) {
         let scene = film.scene;
         let (lamp_mask, baked_direct_mask) =
-            Self::compute_lamp_masks(scene, zone, &stage.lamp_looks);
+            Self::compute_lamp_masks(film, zone, &stage.lamp_looks);
         let (box_min, box_max) = resolve_zone_bounds(zone, scene);
         let (dims, step, probe_count) = zone_grid_dims(box_min, box_max, zone.spacing);
         let diag = ((box_max[0] - box_min[0]).powi(2)
@@ -702,12 +715,12 @@ impl LightGrid {
             .looks
             .iter()
             .find(|(_, l)| l.kind.as_str() == "light.sky")
-            .is_none_or(|(n, l)| l.effective_light_mode(n, scene) != LightMode::Live);
+            .is_none_or(|(n, l)| l.film_light_mode(n, film) != LightMode::Live);
         let include_key = scene
             .looks
             .iter()
             .find(|(_, l)| l.kind.as_str() == "light.key")
-            .is_none_or(|(n, l)| l.effective_light_mode(n, scene) != LightMode::Live);
+            .is_none_or(|(n, l)| l.film_light_mode(n, film) != LightMode::Live);
         let bake_flags = u32::from(include_sky) | (u32::from(include_key) << 1) | (1u32 << 2);
 
         let base_params = LightGridBakeParams {
@@ -783,7 +796,7 @@ impl LightGrid {
         }
 
         let meta = BakedZoneMeta {
-            digest: zone_digest(scene, zone, |object| film.can_lead(object)),
+            digest: zone_digest(scene, zone, |object| film.can_lead(object), |name, look| look.film_light_mode(name, film)),
             box_min,
             box_max,
             dims,
@@ -810,7 +823,7 @@ impl LightGrid {
         // Collect all fresh zones with distance to camera.
         let mut candidates: Vec<(f32, f32, String, BakedZoneData)> = Vec::new();
         for zone in &scene.light_zones {
-            let want = zone_digest(scene, zone, |object| film.can_lead(object));
+            let want = zone_digest(scene, zone, |object| film.can_lead(object), |name, look| look.film_light_mode(name, film));
             let name = zone.name.as_str().to_owned();
             let cached_fresh = self.loaded.get(&name).filter(|z| z.digest == want).cloned();
             let data = if let Some(d) = cached_fresh {
@@ -851,7 +864,7 @@ impl LightGrid {
         candidates.truncate(LIGHT_GRID_MAX_ZONES);
         candidates.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
 
-        let baked_lamp_mask = Self::scene_baked_lamp_mask(scene, lamp_looks);
+        let baked_lamp_mask = Self::scene_baked_lamp_mask(film, lamp_looks);
         let key: Vec<Digest> = candidates.iter().map(|c| c.3.digest).collect();
         if key != self.resident_key || self.resident_sh.is_none() {
             let mut header = LightGridHeaderGpu::default();

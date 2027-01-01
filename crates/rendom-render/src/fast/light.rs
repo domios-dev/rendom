@@ -636,6 +636,6 @@ impl Fast<'_> {
                 }
             }
         }
-        Ok(light_grid::check_light_zones(scene, self.film.folder))
+        Ok(light_grid::check_film_light_zones(self.film))
     }
 }
