@@ -155,6 +155,14 @@ impl Presenter {
         wake.notify_one();
     }
 
+    pub fn request_stop(&self) {
+        let (lock, wake) = &*self.mail;
+        let mut state = lock.lock().expect("present mailbox");
+        state.closing = true;
+        state.next = None;
+        wake.notify_one();
+    }
+
     pub fn transport(&self, epoch: Instant, paused: bool) {
         if let Some(clock) = &self.transport {
             *clock.lock().expect("play transport") = Some((epoch, paused));
@@ -206,9 +214,7 @@ fn matches_time(
 
 impl Drop for Presenter {
     fn drop(&mut self) {
-        let (lock, wake) = &*self.mail;
-        lock.lock().expect("present mailbox").closing = true;
-        wake.notify_one();
+        self.request_stop();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

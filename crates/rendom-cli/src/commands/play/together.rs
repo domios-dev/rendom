@@ -408,11 +408,17 @@ fn worker_loop(
     let mut shaders: Vec<PathBuf> = Vec::new();
     let mut last_watch = Instant::now();
     let mut save_rx: Option<mpsc::Receiver<SaveOutcome>> = None;
+    let mut closing = false;
 
     loop {
         // 1. Check if a background Save thread has completed (never blocks drag/watch!).
         if let Some(rx) = &save_rx {
-            match rx.try_recv() {
+            let outcome = if closing {
+                rx.recv().map_err(|_| mpsc::TryRecvError::Disconnected)
+            } else {
+                rx.try_recv()
+            };
+            match outcome {
                 Ok(SaveOutcome::Ok {
                     committed_edits,
                     rev,
@@ -459,13 +465,16 @@ fn worker_loop(
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+        if closing {
+            break;
+        }
 
         // 2. Process coalesced drag preview immediately (keeps mouse dragging instant!).
         let pending_preview = preview_mailbox
             .lock()
             .ok()
             .and_then(|mut slot| slot.take());
-        if let Some(req) = pending_preview {
+        if let Some(req) = pending_preview.filter(|_| !super::play_stop_requested()) {
             match session.preview_fast(&scene_path, req.chosen.as_deref(), &req.action) {
                 Ok((preview_edits, preview_scene)) => {
                     let _ = ev_tx.send(TogetherEvent::PreviewReady {
@@ -488,7 +497,10 @@ fn worker_loop(
 
         // 3. Receive next command with a short timeout so file-watching & previews stay lively.
         match cmd_rx.recv_timeout(Duration::from_millis(8)) {
-            Ok(WorkerCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(WorkerCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                closing = true;
+                continue;
+            }
             Ok(WorkerCmd::FollowShaders(next_shaders)) => {
                 shaders = next_shaders;
                 files.follow_shaders(&shaders);
@@ -647,7 +659,7 @@ fn worker_loop(
         }
 
         // 4. Poll watched files every 35 ms OFF the window thread!
-        if last_watch.elapsed() >= WATCH_POLL {
+        if !super::play_stop_requested() && last_watch.elapsed() >= WATCH_POLL {
             last_watch = Instant::now();
             let changed = files.changed();
             if !changed.is_empty() {

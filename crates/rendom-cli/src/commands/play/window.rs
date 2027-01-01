@@ -1953,6 +1953,7 @@ mod native {
         };
         match msg {
             WM_CLOSE => {
+                super::super::request_play_stop();
                 super::super::trace::event("wm-close", format_args!("received"));
                 unsafe { CallWindowProcW(state.prev_proc, window, msg, wparam, lparam) }
             }

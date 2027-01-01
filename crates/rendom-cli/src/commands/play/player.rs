@@ -114,6 +114,7 @@ struct Worker {
     opened: mpsc::Receiver<Result<Opened, Error>>,
     pictures: mpsc::Receiver<Message>,
     thread: std::thread::JoinHandle<()>,
+    stop: Arc<AtomicBool>,
 }
 
 fn stopped() -> Error {
@@ -140,11 +141,16 @@ impl Worker {
         let (work, requests) = mpsc::sync_channel::<Request>(1);
         let (opening, opened) = mpsc::sync_channel(1);
         let (send, pictures) = mpsc::sync_channel(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
             .name("rendom play render".into())
             .spawn(move || {
                 let beginning = || -> Result<(), Error> {
                     let live = loaded.map_or_else(|| load_live(&asked, &selection), Ok)?;
+                    if stopping.load(Ordering::Acquire) || super::play_stop_requested() {
+                        return Ok(());
+                    }
                     let folder = asked
                         .scene
                         .parent()
@@ -166,6 +172,9 @@ impl Worker {
                         final_quality.size = size;
                     }
                     let mut renderer = open(&gpu, &cache, film, quality)?;
+                    if stopping.load(Ordering::Acquire) || super::play_stop_requested() {
+                        return Ok(());
+                    }
                     renderer.set_view(selection.view)?;
                     let mut actual_view = selection.view;
                     let moving_quality = {
@@ -258,6 +267,9 @@ impl Worker {
                         return Ok(());
                     }
                     while let Ok(Request { job, cancel, mark }) = requests.recv() {
+                        if stopping.load(Ordering::Acquire) || super::play_stop_requested() {
+                            break;
+                        }
                         let marker = mark.and_then(|name| locate_marker(film, job, name));
                         let result = if let Some(cancel) = cancel {
                             (|| {
@@ -275,7 +287,7 @@ impl Worker {
                                 let now = Instant::now();
                                 let mut start = || {
                                     renderer.start_progressive(job.frame, |preview| {
-                                        if cancel.load(Ordering::Acquire) {
+                                        if cancel.load(Ordering::Acquire) || stopping.load(Ordering::Acquire) || super::play_stop_requested() {
                                             return false;
                                         }
                                         if let Some((samples, image)) = preview {
@@ -370,15 +382,22 @@ impl Worker {
             opened,
             pictures,
             thread,
+            stop,
         })
     }
 
+    fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
     fn shutdown(self) {
+        self.request_stop();
         let Self {
             work,
             opened,
             pictures,
             thread,
+            ..
         } = self;
         drop(work);
         drop(opened);
@@ -1603,6 +1622,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let opened = loop {
         window.update();
         if !window.is_open() || super::play_stop_requested() {
+            presenter.request_stop();
+            worker.shutdown();
             return Ok((json!({"shown": 0, "dropped": 0}), vec![]));
         }
         match worker.opened.recv_timeout(WAIT_STEP) {
@@ -1692,6 +1713,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let mut status = None;
     let mut save_failed: Option<String> = None;
     let mut pending: Option<Pending> = None;
+    let mut draining = Vec::<std::thread::JoinHandle<()>>::new();
     let mut seek = false;
     let mut clean = false;
     let mut replies: Vec<Reply> = Vec::new();
@@ -1748,6 +1770,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     stats.draw_ms = displayed.picture.draw_ms;
     stats.gpu_ms = displayed.picture.gpu_ms;
     loop {
+        draining.retain(|thread| !thread.is_finished());
         let loop_began = Instant::now();
         if stats.presented != 0
             && let Some(sound) = &mut sound
@@ -1756,7 +1779,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         }
         let mut live_error: Option<Error> = None;
         window::poll_events(&mut window, &mut |resized| {
-            if live_error.is_some() {
+            if live_error.is_some() || super::play_stop_requested() {
                 return;
             }
             let now = Instant::now();
@@ -3664,14 +3687,18 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                 stop.store(true, Ordering::Release);
                             }
                             let old_worker = std::mem::replace(&mut worker, opening.worker);
+                            old_worker.request_stop();
                             let gpu_collect = gpu.clone();
-                            let _ = std::thread::Builder::new()
+                            if let Ok(handle) = std::thread::Builder::new()
                                 .name("play drop old scene".into())
                                 .spawn(move || {
                                     old_worker.shutdown();
                                     drop(old_scene);
                                     gpu_collect.collect_completed();
-                                });
+                                })
+                            {
+                                draining.push(handle);
+                            }
                             clock.update_span(
                                 scene.span.start_frame,
                                 scene.span.len(),
@@ -4241,13 +4268,15 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     (Ok(mut answer), Some((path, controls))) => {
                         let snapshot = Snapshot::from(&displayed);
                         let gpu = gpu.clone();
-                        std::thread::spawn(move || {
-                            let result = snapshot.save(&gpu, &path, controls).map(|()| {
-                                answer["file"] = json!(shown(&path));
-                                answer
-                            });
+                        draining.push(std::thread::spawn(move || {
+                            let result =
+                                trace::close("picture file", || snapshot.save(&gpu, &path, controls))
+                                    .map(|()| {
+                                        answer["file"] = json!(shown(&path));
+                                        answer
+                                    });
                             control::reply(reply.socket, result);
-                        });
+                        }));
                     }
                     (result, _) => control::reply(reply.socket, result),
                 }
@@ -4262,6 +4291,14 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     }
 
     trace::event("close", format_args!("window loop exited"));
+    worker.request_stop();
+    if let Some(candidate) = &candidate {
+        candidate.worker.request_stop();
+    }
+    prefetch.request_stop();
+    presenter.request_stop();
+    jobs_feed.request_stop();
+    drop(pending);
     for reply in replies.into_iter().chain(pending_control.into_values()) {
         control::reply(reply.socket, Err(stopped()));
     }
@@ -4272,7 +4309,6 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     if let Some(path) = window_config {
         save_size(&path, windowed_size);
     }
-    drop(pending);
     drop(native);
     if let Some(candidate) = candidate {
         trace::close("candidate", || candidate.worker.shutdown());
@@ -4280,10 +4316,15 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     trace::close("foreground", || worker.shutdown());
     let thumb_ms = prefetch.thumbnail_ms.clone();
     let hover_ms = prefetch.hover_ms.clone();
+    let cache_state = trace::close("background", || prefetch.shutdown());
+    trace::close("retired work and picture files", || {
+        for thread in draining {
+            let _ = thread.join();
+        }
+    });
     trace::close("presenter", || drop(presenter));
     trace::close("window", || drop(window));
-    let cache_state = trace::close("background", || prefetch.shutdown());
-    gpu.check().map_err(rendom_render::error::of_card)?;
+    trace::close("device check", || gpu.check()).map_err(rendom_render::error::of_card)?;
     let wall_s = clock.elapsed(Instant::now()).as_secs_f64();
     let shown_count = clock.shown();
     let dropped_count = clock.dropped();
@@ -4306,5 +4347,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     if let Some(sound) = sound_state {
         data["sound"] = sound;
     }
+    trace::close("jobs feed", || drop(jobs_feed));
+    trace::close("scene writes", || drop(together));
+    trace::close("foreground images and render cache", || drop((displayed, cache, scene)));
+    trace::close("device", || drop(gpu));
     Ok((data, vec![]))
 }

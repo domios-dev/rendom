@@ -18,6 +18,7 @@ const MAX_PENDING_CAPTURES: usize = 4;
 pub(super) struct Prefetch {
     pub store: Store,
     worker: Option<Background>,
+    retiring: Vec<Background>,
     setup: Option<Setup>,
     hover: Option<Hover>,
     hover_visible: bool,
@@ -42,6 +43,7 @@ impl Prefetch {
         Self {
             store: Store::default(),
             worker: None,
+            retiring: Vec::new(),
             setup: None,
             hover: None,
             hover_visible: false,
@@ -63,7 +65,7 @@ impl Prefetch {
     }
 
     pub fn setup(&mut self, setup: Setup, keep_old: bool, now: Instant) {
-        self.worker.take();
+        self.retire_worker();
         if self.showing_size == [0, 0] {
             self.showing_size = showing_size(setup.quality.size, [0, 0]);
         } else {
@@ -99,7 +101,7 @@ impl Prefetch {
     }
 
     pub fn stale(&mut self, now: Instant) {
-        self.worker.take();
+        self.retire_worker();
         self.setup = None;
         self.store.invalidate(true);
         self.quiet_since = now;
@@ -666,7 +668,26 @@ impl Prefetch {
         })
     }
 
+    fn retire_worker(&mut self) {
+        self.retiring.retain(|worker| !worker.is_finished());
+        if let Some(worker) = self.worker.take() {
+            worker.request_stop();
+            self.retiring.push(worker);
+        }
+    }
+
+    pub fn request_stop(&mut self) {
+        if let Some(worker) = &self.worker {
+            worker.request_stop();
+        }
+        self.pending_captures.clear();
+    }
+
     pub fn shutdown(mut self) -> serde_json::Value {
+        self.request_stop();
+        for worker in self.retiring.drain(..) {
+            worker.shutdown();
+        }
         if let Some(worker) = self.worker.take() {
             if let Some(disk) = worker.shutdown() {
                 self.store.disk = disk;

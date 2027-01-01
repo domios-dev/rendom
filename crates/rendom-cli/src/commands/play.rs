@@ -265,6 +265,10 @@ unsafe extern "system" fn play_ctrl_handler(_ctrl_type: u32) -> i32 {
     }
 }
 
+fn request_play_stop() {
+    PLAY_STOP.store(true, Ordering::Release);
+}
+
 fn play_stop_requested() -> bool {
     PLAY_STOP.load(Ordering::Acquire)
 }

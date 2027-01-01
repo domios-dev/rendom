@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -126,6 +126,7 @@ pub(super) struct JobsFeed {
     rx: mpsc::Receiver<JobsEvent>,
     pub view: JobsView,
     thread: Option<thread::JoinHandle<()>>,
+    stopping: Arc<AtomicBool>,
 }
 
 impl JobsFeed {
@@ -147,16 +148,24 @@ impl JobsFeed {
         };
         let (tx, cmd_rx) = mpsc::channel::<FeedCmd>();
         let (ev_tx, ev_rx) = mpsc::channel::<JobsEvent>();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stopping);
         let handle = thread::Builder::new()
             .name("play jobs feed".into())
-            .spawn(move || feed_loop(board, cmd_rx, ev_tx))
+            .spawn(move || feed_loop(board, cmd_rx, ev_tx, &worker_stop))
             .ok();
         Self {
             tx,
             rx: ev_rx,
             view: initial_view,
             thread: handle,
+            stopping,
         }
+    }
+
+    pub fn request_stop(&self) {
+        self.stopping.store(true, Ordering::Release);
+        let _ = self.tx.send(FeedCmd::Shutdown);
     }
 
     /// Publish or update an in-process local job (non-blocking, < 0.01 ms on window thread).
@@ -292,7 +301,7 @@ impl JobsFeed {
 
 impl Drop for JobsFeed {
     fn drop(&mut self) {
-        let _ = self.tx.send(FeedCmd::Shutdown);
+        self.request_stop();
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -337,6 +346,7 @@ fn feed_loop(
     board: JobBoard,
     cmd_rx: mpsc::Receiver<FeedCmd>,
     ev_tx: mpsc::Sender<JobsEvent>,
+    stopping: &AtomicBool,
 ) {
     let mut last_poll = Instant::now()
         .checked_sub(POLL_INTERVAL)
@@ -389,7 +399,7 @@ fn feed_loop(
         }
     };
 
-    loop {
+    while !stopping.load(Ordering::Acquire) {
         let mut dirty = false;
         match cmd_rx.recv_timeout(Duration::from_millis(50)) {
             Ok(FeedCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -562,7 +572,7 @@ fn feed_loop(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
 
-        if dirty || last_poll.elapsed() >= POLL_INTERVAL {
+        if !stopping.load(Ordering::Acquire) && (dirty || last_poll.elapsed() >= POLL_INTERVAL) {
             last_poll = Instant::now();
             emit_snapshot(&board, &mut last_emitted_sig, &mut active_external_ids, &ev_tx, false);
         }

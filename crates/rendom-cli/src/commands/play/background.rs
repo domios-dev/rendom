@@ -256,7 +256,7 @@ impl Background {
                     Pixels::Rgba8
                 };
                 let close_plant = super::trace::close_plant();
-                loop {
+                while !stop_all.load(Ordering::Acquire) && !super::play_stop_requested() {
                     if let Some(latest) = writer.as_ref().and_then(Writer::inventory) {
                         inventory = latest;
                         if update.send(Update::Disk(inventory.clone())).is_err() {
@@ -273,7 +273,14 @@ impl Background {
                     let began = Instant::now();
                     if !close_plant.is_zero() {
                         super::trace::event("plant-start", format_args!("frame={} kind={kind:?}", request.frame));
-                        std::thread::sleep(close_plant);
+                        let end = Instant::now() + close_plant;
+                        while !cancelled(&request.stop) && !stop_all.load(Ordering::Acquire) {
+                            let remaining = end.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            std::thread::sleep(remaining.min(std::time::Duration::from_millis(5)));
+                        }
                     }
                     let key = keys.get(&request.frame).copied();
                     let read = |key, kind| {
@@ -660,9 +667,17 @@ impl Background {
         Some(complete)
     }
 
-    pub fn shutdown(mut self) -> Option<Inventory> {
+    pub fn request_stop(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.cancel();
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    pub fn shutdown(mut self) -> Option<Inventory> {
+        self.request_stop();
         if let Some(thread) = self.thread.take() {
             // Release the sender before waiting for a worker that is between requests.
             let (closed, _) = mpsc::sync_channel(0);
@@ -715,7 +730,7 @@ fn open<'a, 'b>(
 }
 
 fn cancelled(stop: &AtomicBool) -> bool {
-    stop.load(Ordering::Acquire)
+    super::play_stop_requested() || stop.load(Ordering::Acquire)
 }
 
 fn interrupted() -> Error {
