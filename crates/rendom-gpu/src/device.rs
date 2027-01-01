@@ -163,6 +163,20 @@ impl Drop for Undo {
 }
 
 impl Device {
+    /// The layout and binary format used by this device's shaders.
+    pub fn target(&self) -> rendom_shader::Target {
+        rendom_shader::Target::Vulkan
+    }
+
+    pub(crate) fn shader_words<'a>(&self, shader: &'a rendom_shader::Shader) -> Result<&'a [u32]> {
+        let binary = shader.binary(self.target())?;
+        bytemuck::try_cast_slice(binary).map_err(|_| Error::new(
+            "gpu.shader_binary",
+            format!("The binary of '{}' is not a slice of aligned words", shader.name),
+            "Recompile the shader for this device.",
+        ))
+    }
+
     /// Opens the graphics card. There is one device per process: a second call while the first device lives is refused.
     pub fn new(options: DeviceOptions) -> Result<Device> {
         if TAKEN.swap(true, SeqCst) {

@@ -18,7 +18,7 @@ struct Params
     float3 high;
     uint unused;
 };
-[[vk::push_constant]] ConstantBuffer<Params> params;
+RENDOM_PUSH_CONSTANT ConstantBuffer<Params> params;
 StructuredBuffer<Ray> rays;
 RWStructuredBuffer<Hit> hits;
 

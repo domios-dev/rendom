@@ -34,7 +34,7 @@ struct IndirectParams
     uint _pad0;
     uint _pad1;
 };
-[[vk::push_constant]] ConstantBuffer<IndirectParams> iparams;
+RENDOM_PUSH_CONSTANT ConstantBuffer<IndirectParams> iparams;
 
 StructuredBuffer<uint> bucket_counts;
 StructuredBuffer<IndirectEntry> entries;

@@ -9,7 +9,7 @@ struct InstanceParams
     uint count;
     uint range_count;
 };
-[[vk::push_constant]] ConstantBuffer<InstanceParams> params;
+RENDOM_PUSH_CONSTANT ConstantBuffer<InstanceParams> params;
 #include "rest.slang"
 #if COPY_BITS
 StructuredBuffer<ShapeRef> copy_models;     // the ray structure of each model

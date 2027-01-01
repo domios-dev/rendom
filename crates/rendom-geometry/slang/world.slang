@@ -75,7 +75,7 @@ struct WorldParams
     uint goes_on;        // 1: each ray starts at a hit that is known
     uint first_body;     // with copies: the row of the first body of a model
 };
-[[vk::push_constant]] ConstantBuffer<WorldParams> params;
+RENDOM_PUSH_CONSTANT ConstantBuffer<WorldParams> params;
 
 // The bit of the ray at hand.
 static uint seen_by = params.seen;

@@ -159,6 +159,7 @@ impl Device {
     fn make(&self, s: &Shader, later: bool) -> Result<Kernel> {
         let core = &self.0.core;
         core.alive()?;
+        let words = self.shader_words(s)?;
         let same = |k: &Kernel| k.0.name == s.name && k.0.layout == s.layout && k.0.made.get().is_none_or(|made| made.pipe.is_ok());
         let held = lock(&self.0.kernels).get(&s.hash).and_then(Weak::upgrade).map(Kernel);
         if let Some(kernel) = held.filter(same) {
@@ -179,7 +180,7 @@ impl Device {
                         "'{}' of {} is a push constant of {size} bytes; the card takes at most {most}",
                         p.name, s.name
                     ),
-                    "Leave out [[vk::push_constant]]: a plain ConstantBuffer may be larger.",
+                    "Leave out RENDOM_PUSH_CONSTANT: a plain ConstantBuffer may be larger.",
                 ));
             }
         }
@@ -260,7 +261,7 @@ impl Device {
             let work = Work {
                 core: core.clone(),
                 layout: k.pipe_layout,
-                spirv: s.spirv.clone(),
+                spirv: words.into(),
                 entry: std::ffi::CString::new(s.entry.as_str()).unwrap_or_default(),
                 file,
                 old,

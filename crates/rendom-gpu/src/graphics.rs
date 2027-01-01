@@ -235,6 +235,8 @@ impl Device {
     pub fn graphics_pipeline(&self, desc: &GraphicsPipelineDesc<'_>) -> Result<GraphicsPipeline> {
         let core = &self.0.core;
         core.alive()?;
+        let vertex = self.shader_words(desc.vertex)?;
+        let fragment = self.shader_words(desc.fragment)?;
         let samples = sample_count_flag(desc.samples, desc.name)?;
         let (layout, push_size) = merge_layouts(desc.name, &desc.vertex.layout, &desc.fragment.layout)?;
         let most = core.limits.max_push_constants_size;
@@ -340,7 +342,7 @@ impl Device {
                     .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(spirv), None)
                     .map_err(err)
             };
-            let vs_mod = match make_module(&desc.vertex.spirv) {
+            let vs_mod = match make_module(vertex) {
                 Ok(m) => m,
                 Err(e) => {
                     core.dev.destroy_pipeline_layout(pipe_layout, None);
@@ -350,7 +352,7 @@ impl Device {
                     return Err(e);
                 }
             };
-            let fs_mod = match make_module(&desc.fragment.spirv) {
+            let fs_mod = match make_module(fragment) {
                 Ok(m) => m,
                 Err(e) => {
                     core.dev.destroy_shader_module(vs_mod, None);

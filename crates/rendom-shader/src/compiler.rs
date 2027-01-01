@@ -5,7 +5,7 @@ use crate::spirv::keep_infinities;
 use crate::statics::{find_static, statics_from_zero};
 use crate::tables::{Tables, tables_to_buffer};
 use crate::{
-    Diagnostic, Engine, Error, Layout, Place, Result, default_cache_dir, engine_name, engine_path,
+    Diagnostic, Engine, Error, Layout, Place, Result, Target, default_cache_dir, engine_name, engine_path,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
@@ -188,7 +188,9 @@ pub struct Shader {
     /// File and entry point, for people.
     pub name: String,
     pub entry: String,
+    #[doc(hidden)]
     pub spirv: Arc<[u32]>,
+    target: Target,
     pub layout: Layout,
     /// Large tables of constants that the kernel brings along; they are no input anybody has to give.
     pub tables: Option<Arc<Tables>>,
@@ -208,6 +210,7 @@ pub struct Compiler {
     cache: Option<PathBuf>,
     dirs: Vec<String>,
     library: BTreeMap<String, Arc<str>>,
+    target: Target,
 }
 
 impl Default for Compiler {
@@ -223,7 +226,14 @@ impl Compiler {
             cache: Some(default_cache_dir().join("shaders")),
             dirs: vec![],
             library: BTreeMap::new(),
+            target: Target::default(),
         }
+    }
+
+    /// Compiles for the device's shader target.
+    pub fn target(mut self, target: Target) -> Self {
+        self.target = target;
+        self
     }
 
     /// Another folder for the cache, or none at all.
@@ -246,8 +256,11 @@ impl Compiler {
     }
 
     fn load(&self, s: &ShaderSource, path: &str) -> Option<Arc<[u8]>> {
-        if path.strip_prefix(LIBRARY) == Some("/rendom/instance.slang") {
-            return Some(Arc::from(include_bytes!("instance.slang").as_slice()));
+        if let Some(bytes) = path.strip_prefix(LIBRARY)
+            .and_then(|path| path.strip_prefix('/'))
+            .and_then(|name| self.target.library(name))
+        {
+            return Some(Arc::from(bytes));
         }
         let bytes = |t: &Arc<str>| Arc::from(t.as_bytes());
         if let Some(t) = s.text.as_ref().filter(|_| path == s.path) {
@@ -315,6 +328,7 @@ impl Compiler {
                 &options,
             ]
             .into_iter()
+            .chain(self.target.cache_parts())
             .chain(dirs)
             .chain(defines)
             .chain(theirs)
@@ -358,7 +372,7 @@ impl Compiler {
                 if let Some((v, spirv)) = cache::find(dir, &request, |p| read(&places.long(p)).map(digest)) {
                     let v = v.map_paths(|path| places.long(path));
                     seen.clone_from(&v.files);
-                    return Ok(Shader::new(s, spirv, v, true, start, &mut read));
+                    return Ok(Shader::new(self.target, s, spirv, v, true, start, &mut read));
                 }
                 if turn.is_none() {
                     turn = cache::turn(dir, &request);
@@ -378,12 +392,14 @@ impl Compiler {
         let text = String::from_utf8_lossy(&main);
         let mut dirs: Vec<String> = s.dirs.iter().chain(&self.dirs).cloned().collect();
         dirs.push(LIBRARY.into());
+        let mut defines = s.defines.clone();
+        defines.push(("RENDOM_PUSH_CONSTANT".into(), self.target.constants().into()));
         let input = Input {
             path: &s.path,
             text: &text,
             entry: &s.entry,
             dirs: &dirs,
-            defines: &s.defines,
+            defines: &defines,
             optimize: match s.optimize {
                 Optimize::None => 0,
                 Optimize::Default => 1,
@@ -447,7 +463,7 @@ impl Compiler {
             });
         }
         drop(turn);
-        Ok(Shader::new(s, spirv, version, false, start, &mut read))
+        Ok(Shader::new(self.target, s, spirv, version, false, start, &mut read))
     }
 
     /// Would a compile now see other text than before?
@@ -507,7 +523,23 @@ fn digest(b: Arc<[u8]>) -> String {
 }
 
 impl Shader {
+    /// The program for this target, ready to hand to its graphics backend.
+    pub fn binary(&self, target: Target) -> Result<&[u8]> {
+        if self.target != target {
+            return Err(Error::new(
+                "shader.target",
+                format!("{} was compiled for {:?}, not {target:?}", self.name, self.target),
+                "Compile the shader for the device's target.",
+            ));
+        }
+        // SAFETY: every byte of a u32 is initialized and the slice retains the words' lifetime.
+        Ok(unsafe {
+            std::slice::from_raw_parts(self.spirv.as_ptr().cast(), size_of_val(self.spirv.as_ref()))
+        })
+    }
+
     fn new(
+        target: Target,
         s: &ShaderSource,
         spirv: Vec<u32>,
         v: Version,
@@ -545,6 +577,7 @@ impl Shader {
             name: s.name(),
             entry: s.entry.clone(),
             spirv: spirv.into(),
+            target,
             layout: v.layout,
             tables,
             hash,

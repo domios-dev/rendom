@@ -4,7 +4,7 @@
 //! use rendom_shader::{Compiler, ShaderSource};
 //! let compiler = Compiler::new();
 //! let shader = compiler.compile(&ShaderSource::file("shaders/trace.slang").define("SHADOWS", 1))?;
-//! println!("{} words, {:?}", shader.spirv.len(), shader.layout.params);
+//! println!("{:?}", shader.layout.params);
 //! # Ok::<(), rendom_shader::Error>(())
 //! ```
 //!
@@ -28,6 +28,7 @@ mod slang;
 mod spirv;
 mod statics;
 mod tables;
+mod target;
 mod watch;
 
 pub use cache::{hash, write_atomic};
@@ -36,6 +37,7 @@ pub use engine::{Engine, SWITCH, engine_files, engine_name, engine_path, read_fi
 pub use error::{Diagnostic, Error, Place, Result};
 pub use layout::{Field, Layout, Param, ParamKind};
 pub use tables::Tables;
+pub use target::Target;
 pub use watch::Watched;
 
 use std::path::{Path, PathBuf};
