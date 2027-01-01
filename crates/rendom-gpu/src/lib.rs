@@ -24,6 +24,7 @@
 //!   Waiting never lasts for ever.
 //! - **Settings.** `RENDOM_VALIDATION=1` turns the validation layer on; [`Device::check`] then fails if it complained.
 mod accel;
+pub mod backend;
 mod commands;
 mod device;
 mod graphics;

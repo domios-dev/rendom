@@ -25,6 +25,13 @@ pub struct Instance {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct ShapeRef(u64);
 
+impl ShapeRef {
+    /// The reference for the given position in a backend's ordered shape table.
+    pub fn in_table(index: usize) -> Self {
+        Self(index as u64 + 1)
+    }
+}
+
 /// The shapes a shader may place. Appending shapes keeps existing references valid.
 #[derive(Clone, Default)]
 pub struct ShapeTable(Vec<Accel>);
@@ -40,7 +47,7 @@ impl ShapeTable {
 
     pub fn reference(&self, index: usize) -> ShapeRef {
         assert!(index < self.0.len());
-        ShapeRef(index as u64 + 1)
+        ShapeRef::in_table(index)
     }
 
     pub fn push(&mut self, shape: Accel) -> ShapeRef {

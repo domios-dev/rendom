@@ -266,8 +266,25 @@ impl Swapchain {
         self.recreate(width, height)
     }
 
-    fn recreate(&mut self, width: u32, height: u32) -> Result<bool> {
+    fn release_loan(&mut self) -> Result<()> {
+        if self.loan.is_none() {
+            return Ok(());
+        }
         let core = &self.core;
+        let available = self.frames[self.frame_slot].image_available;
+        let wait = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(available)
+            .stage_mask(S::ALL_COMMANDS)];
+        let submit = [vk::SubmitInfo2::default().wait_semaphore_infos(&wait)];
+        let queue = lock(&core.queue);
+        unsafe { core.dev.queue_submit2(*queue, &submit, vk::Fence::null()) }
+            .map_err(|r| core.error("return the window's loan", r))?;
+        self.loan = None;
+        Ok(())
+    }
+
+    fn recreate(&mut self, width: u32, height: u32) -> Result<bool> {
+        let core = self.core.clone();
         core.alive()?;
         if width == 0 || height == 0 {
             return Ok(false);
@@ -340,17 +357,7 @@ impl Swapchain {
         };
 
         // Consume an unreturned acquire semaphore before reusing its frame slot.
-        if self.loan.is_some() {
-            let available = self.frames[self.frame_slot].image_available;
-            let wait = [vk::SemaphoreSubmitInfo::default()
-                .semaphore(available)
-                .stage_mask(S::ALL_COMMANDS)];
-            let submit = [vk::SubmitInfo2::default().wait_semaphore_infos(&wait)];
-            let queue = lock(&core.queue);
-            unsafe { core.dev.queue_submit2(*queue, &submit, vk::Fence::null()) }
-                .map_err(|r| core.error("return the window's loan before resize", r))?;
-            self.loan = None;
-        }
+        self.release_loan()?;
         // Wait for all in-flight swapchain work before retiring the old swapchain and semaphores.
         unsafe {
             let _ = core.dev.device_wait_idle();
@@ -856,6 +863,7 @@ impl Swapchain {
 
 impl Drop for Swapchain {
     fn drop(&mut self) {
+        let _ = self.release_loan();
         unsafe {
             {
                 let _queue = lock(&self.core.queue);

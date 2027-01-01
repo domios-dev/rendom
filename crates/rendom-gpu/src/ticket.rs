@@ -30,7 +30,10 @@ impl Default for TicketQueue {
 
 impl TicketQueue {
     pub fn at(&self, number: u64) -> Ticket {
-        Ticket { queue: self.0, number }
+        Ticket {
+            queue: self.0,
+            number,
+        }
     }
 }
 
