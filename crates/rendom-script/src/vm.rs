@@ -1,0 +1,560 @@
+use crate::Source;
+use mlua::{ChunkMode, Compiler, Lua, Table, Value, VmState};
+use rendom_core::{Error, Failure};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+const MEMORY: usize = 256 * 1024 * 1024;
+const STRANGER_TIME: Duration = Duration::from_secs(10);
+const CHUNK: &str = "rendom-script";
+const NEXT: &str = "rendom guide script";
+const BASE: &[&str] = &[
+    "assert", "error", "ipairs", "pairs", "select", "string", "table", "tonumber", "type",
+];
+
+#[derive(Clone, Copy)]
+struct Limits {
+    steps: u64,
+    memory: usize,
+    wall: Option<Duration>,
+}
+
+impl Limits {
+    fn new(steps: u64, stranger: bool) -> Self {
+        Self {
+            steps,
+            memory: MEMORY,
+            wall: stranger.then_some(STRANGER_TIME),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Work {
+    Rows,
+    Places,
+    Files,
+    FileBytes,
+}
+
+impl Work {
+    fn limit(self) -> usize {
+        match self {
+            Self::Rows | Self::Places => 1_000_000,
+            Self::Files => 1_000,
+            Self::FileBytes => 64 * 1024 * 1024,
+        }
+    }
+
+    fn unit(self) -> &'static str {
+        match self {
+            Self::Rows => "rows",
+            Self::Places => "places",
+            Self::Files => "files",
+            Self::FileBytes => "bytes of a file",
+        }
+    }
+
+    fn check(self, amount: usize) -> mlua::Result<()> {
+        if amount <= self.limit() {
+            return Ok(());
+        }
+        Err(mlua::Error::external(refused(
+            "script.too_much",
+            format!(
+                "one call asked for {amount} {}. The limit is {}.",
+                self.unit(),
+                self.limit()
+            ),
+        )))
+    }
+}
+
+fn refused(code: &str, message: impl Into<String>) -> Error {
+    Error::new(Failure::Refused, code, message, NEXT)
+}
+
+fn check_repeat(
+    source: &Source<'_>,
+    mut produce: impl FnMut() -> Result<Vec<u8>, Error>,
+) -> Result<(), Error> {
+    let first = produce()?;
+    let second = produce()?;
+    if first != second {
+        return Err(refused(
+            "script.not_same_twice",
+            "two runs of the script produced different bytes",
+        )
+        .at(source.file, 1));
+    }
+    Ok(())
+}
+
+fn current_line(lua: &Lua) -> Option<usize> {
+    (0..)
+        .map_while(|level| lua.inspect_stack(level, |frame| frame.current_line()))
+        .flatten()
+        .find(|&line| line > 0)
+}
+
+/// VM interruptions occur at Luau checkpoints. GC never contributes to the count.
+fn run(
+    source: &Source<'_>,
+    limits: Limits,
+    install: impl FnOnce(&Lua, &Table) -> mlua::Result<()>,
+) -> Result<u64, Error> {
+    if source.api != 1 {
+        return Err(refused(
+            "script.api",
+            format!("script API {} is unavailable; use API 1", source.api),
+        )
+        .at(source.file, 1));
+    }
+    Work::FileBytes
+        .check(source.text.len())
+        .map_err(|error| diagnose(source, &error, 1))?;
+
+    let started = Instant::now();
+    let steps = Rc::new(Cell::new(0));
+    let line = Rc::new(Cell::new(1));
+    let execute = || -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.set_memory_limit(limits.memory)?;
+        lua.sandbox(true)?;
+        let env = lua.create_table()?;
+        for name in BASE {
+            env.raw_set(*name, lua.globals().get::<Value>(*name)?)?;
+        }
+        env.raw_set("math", math(&lua)?)?;
+        install(&lua, &env)?;
+        strict(&lua, &env, "global name")?;
+
+        lua.set_interrupt({
+            let steps = steps.clone();
+            let line = line.clone();
+            move |lua| {
+                let counted = steps.get() + 1;
+                steps.set(counted);
+                if let Some(here) = current_line(lua) {
+                    line.set(here);
+                }
+                if counted > limits.steps {
+                    return Err(mlua::Error::external(refused(
+                        "script.too_long",
+                        "the script reached its step limit",
+                    )));
+                }
+                if limits.wall.is_some_and(|wall| started.elapsed() >= wall) {
+                    return Err(mlua::Error::external(refused(
+                        "script.too_long",
+                        "the script reached its time limit",
+                    )));
+                }
+                Ok(VmState::Continue)
+            }
+        });
+        lua.load(source.text)
+            .set_name(format!("@{CHUNK}"))
+            .set_mode(ChunkMode::Text)
+            .set_environment(env)
+            .set_compiler(Compiler::new().set_optimization_level(0))
+            .exec()?;
+        if limits.wall.is_some_and(|wall| started.elapsed() >= wall) {
+            return Err(mlua::Error::external(refused(
+                "script.too_long",
+                "the script reached its time limit",
+            )));
+        }
+        Ok(())
+    };
+    execute().map_err(|error| diagnose(source, &error, line.get()))?;
+    Ok(steps.get())
+}
+
+fn script_line(text: &str) -> Option<u32> {
+    text.lines().find_map(|line| {
+        let (_, rest) = line.split_once(CHUNK)?;
+        let rest = rest.strip_prefix(':')?;
+        rest.split(|ch: char| !ch.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()
+    })
+}
+
+fn diagnose(source: &Source<'_>, error: &mlua::Error, mut line: usize) -> Error {
+    let mut cause = error;
+    while let mlua::Error::CallbackError {
+        cause: inner,
+        traceback,
+    } = cause
+    {
+        if let Some(found) = script_line(traceback) {
+            line = found as usize;
+        }
+        cause = inner;
+    }
+    let failure = if let Some(known) = cause.downcast_ref::<Error>() {
+        known.clone()
+    } else {
+        match cause {
+            mlua::Error::SyntaxError { message, .. } => {
+                if let Some(found) = script_line(message) {
+                    line = found as usize;
+                }
+                refused("script.compile", message.clone())
+            }
+            mlua::Error::MemoryError(_) => {
+                refused("script.too_large", "the script reached its VM memory limit")
+            }
+            other => {
+                let message = other.to_string();
+                if let Some(found) = script_line(&message) {
+                    line = found as usize;
+                }
+                refused("script.run", message)
+            }
+        }
+    };
+    failure.at(source.file, line.max(1).try_into().unwrap_or(u32::MAX))
+}
+
+fn strict(lua: &Lua, table: &Table, site: &'static str) -> mlua::Result<()> {
+    let mut names: Vec<_> = table
+        .pairs::<String, Value>()
+        .map(|pair| pair.map(|(key, _)| key))
+        .collect::<mlua::Result<_>>()?;
+    names.sort_unstable();
+    let meta = lua.create_table()?;
+    meta.set(
+        "__index",
+        lua.create_function(move |_, (_table, key): (Table, Value)| {
+            let key = match key {
+                Value::String(key) => key.to_string_lossy(),
+                other => other.type_name().to_owned(),
+            };
+            Err::<Value, _>(mlua::Error::external(refused(
+                "script.unknown_name",
+                format!(
+                    "unknown {site} {key:?}. Known names are {}.",
+                    names.join(", ")
+                ),
+            )))
+        })?,
+    )?;
+    meta.set_readonly(true);
+    table.set_metatable(Some(meta))?;
+    table.set_readonly(true);
+    Ok(())
+}
+
+fn math(lua: &Lua) -> mlua::Result<Table> {
+    let math = lua.create_table()?;
+    for (name, f) in [
+        ("abs", libm::fabs as fn(f64) -> f64),
+        ("acos", libm::acos),
+        ("asin", libm::asin),
+        ("atan", libm::atan),
+        ("ceil", libm::ceil),
+        ("cos", libm::cos),
+        ("exp", libm::exp),
+        ("floor", libm::floor),
+        ("log", libm::log),
+        ("log10", libm::log10),
+        ("round", libm::round),
+        ("sin", libm::sin),
+        ("sqrt", libm::sqrt),
+        ("tan", libm::tan),
+    ] {
+        math.set(name, lua.create_function(move |_, x: f64| Ok(f(x)))?)?;
+    }
+    for (name, f) in [
+        ("atan2", libm::atan2 as fn(f64, f64) -> f64),
+        ("fmod", libm::fmod),
+        ("max", libm::fmax),
+        ("min", libm::fmin),
+        ("pow", libm::pow),
+    ] {
+        math.set(
+            name,
+            lua.create_function(move |_, (x, y): (f64, f64)| Ok(f(x, y)))?,
+        )?;
+    }
+    math.set("pi", std::f64::consts::PI)?;
+    strict(lua, &math, "math field")?;
+    Ok(math)
+}
+
+fn finite(number: f64) -> mlua::Result<f64> {
+    if number.is_finite() {
+        Ok(number)
+    } else {
+        Err(mlua::Error::external(refused(
+            "script.not_finite",
+            "use a finite number",
+        )))
+    }
+}
+
+mod tests {
+    use super::*;
+
+    fn source(text: &str) -> Source<'_> {
+        Source {
+            text,
+            file: "gate.luau",
+            api: 1,
+        }
+    }
+
+    fn generous() -> Limits {
+        Limits::new(1_000_000, false)
+    }
+
+    fn refused_then_recovers(
+        text: &str,
+        code: &str,
+        at: u32,
+        limits: Limits,
+        install: impl FnOnce(&Lua, &Table) -> mlua::Result<()>,
+    ) -> Error {
+        let error = run(&source(text), limits, install).unwrap_err();
+        assert_eq!(error.code, code, "{error:?}");
+        let place = error.place.as_ref().unwrap();
+        assert_eq!((&*place.file, place.line), ("gate.luau", at), "{error:?}");
+        assert_eq!(error.next, NEXT);
+        run(&source("assert(1/2 == 0.5)"), generous(), |_, _| Ok(())).unwrap();
+        error
+    }
+
+    #[test]
+    fn step_limit_always_refuses_at_the_same_loop() {
+        let run = || {
+            refused_then_recovers(
+                "local n = 0\nwhile true do n += 1 end",
+                "script.too_long",
+                2,
+                Limits::new(234, false),
+                |_, _| Ok(()),
+            )
+        };
+        assert_eq!(run(), run());
+    }
+
+    #[test]
+    fn vm_memory_limit_refuses_large_luau_allocation() {
+        let limits = generous();
+        assert_eq!(limits.memory, 256 * 1024 * 1024);
+        refused_then_recovers(
+            "local n = 270 * 1024 * 1024\nlocal huge = string.rep('x', n)",
+            "script.too_large",
+            2,
+            limits,
+            |_, _| Ok(()),
+        );
+    }
+
+    #[test]
+    fn wall_limit_is_for_strangers() {
+        assert_eq!(Limits::new(100, false).wall, None);
+        assert_eq!(Limits::new(100, true).wall, Some(Duration::from_secs(10)));
+        let limits = Limits {
+            wall: Some(Duration::ZERO),
+            ..generous()
+        };
+        refused_then_recovers("while true do end", "script.too_long", 1, limits, |_, _| {
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn work_is_refused_before_it_begins() {
+        for work in [Work::Rows, Work::Places, Work::Files, Work::FileBytes] {
+            let count = Rc::new(Cell::new(0));
+            let seen = count.clone();
+            let install = move |lua: &Lua, env: &Table| {
+                let probe = lua.create_function(move |_, amount: usize| {
+                    work.check(amount)?;
+                    seen.set(seen.get() + 1);
+                    Ok(())
+                })?;
+                env.set("probe", probe)
+            };
+            let text = format!("probe({})\nprobe({})", work.limit(), work.limit() + 1);
+            refused_then_recovers(&text, "script.too_much", 2, generous(), install);
+            assert_eq!(count.get(), 1);
+        }
+    }
+
+    #[test]
+    fn bad_source_and_names_point_at_the_script() {
+        for (text, code) in [
+            ("local a = 1\nlocal = 2", "script.compile"),
+            ("local a = 1\nerror('bad')", "script.run"),
+            ("local a = 1\nrnad(a)", "script.unknown_name"),
+            ("local a = 1\nmath.pi = 0", "script.run"),
+            ("local a = 1\nnew_global = 1", "script.run"),
+            ("local a = 1\nmath.random()", "script.unknown_name"),
+        ] {
+            refused_then_recovers(text, code, 2, generous(), |_, _| Ok(()));
+        }
+        refused_then_recovers("\u{1b}Lua", "script.compile", 1, generous(), |_, _| Ok(()));
+        let newer = Source {
+            api: 2,
+            ..source("error('must not run')")
+        };
+        let error = run(&newer, generous(), |_, _| Ok(())).unwrap_err();
+        assert_eq!(error.code, "script.api");
+        assert_eq!(error.place.unwrap().line, 1);
+        for word in [
+            "os",
+            "debug",
+            "require",
+            "loadstring",
+            "collectgarbage",
+            "print",
+            "_G",
+            "pcall",
+        ] {
+            let text = format!("local a = 1\nlocal forbidden = {word}");
+            refused_then_recovers(&text, "script.unknown_name", 2, generous(), |_, _| Ok(()));
+        }
+    }
+
+    #[test]
+    fn two_fresh_vms_compare_their_outputs_byte_for_byte() {
+        let source = source("put(math.pi)");
+        let produce = || {
+            let result = Rc::new(Cell::new(0));
+            run(&source, generous(), |lua, env| {
+                let result = result.clone();
+                env.set(
+                    "put",
+                    lua.create_function(move |_, value: f64| {
+                        result.set(value.to_bits());
+                        Ok(())
+                    })?,
+                )
+            })?;
+            Ok(result.get().to_le_bytes().to_vec())
+        };
+        check_repeat(&source, produce).unwrap();
+        let mut count = 0;
+        let error = check_repeat(&source, || {
+            count += 1;
+            Ok(vec![count])
+        })
+        .unwrap_err();
+        assert_eq!(error.code, "script.not_same_twice");
+        assert_eq!(error.place.unwrap().line, 1);
+        assert_eq!(error.next, NEXT);
+        check_repeat(&source, produce).unwrap();
+    }
+
+    #[test]
+    fn unknown_options_fields_and_non_finite_numbers() {
+        fn install(lua: &Lua, env: &Table) -> mlua::Result<()> {
+            let thing = lua.create_table()?;
+            thing.set("name", "lamp")?;
+            strict(lua, &thing, "thing field")?;
+            env.set("thing", thing)?;
+            env.set(
+                "put",
+                lua.create_function(|_, options: Table| {
+                    for option in options.pairs::<String, Value>() {
+                        let (key, _) = option?;
+                        if key != "strength" {
+                            return Err(mlua::Error::external(refused(
+                                "script.unknown_name",
+                                format!("unknown option {key:?}. Use strength."),
+                            )));
+                        }
+                    }
+                    finite(options.get("strength")?)
+                })?,
+            )
+        }
+        for (text, code) in [
+            ("local a = 1\nput({ strenght = 4 })", "script.unknown_name"),
+            (
+                "local a = 1\nlocal name = thing.nmae",
+                "script.unknown_name",
+            ),
+            ("local a = 1\nput({ strength = 0/0 })", "script.not_finite"),
+            ("local a = 1\nput({ strength = 1/0 })", "script.not_finite"),
+        ] {
+            refused_then_recovers(text, code, 2, generous(), install);
+        }
+    }
+
+    #[test]
+    fn constant_math_uses_the_host_functions() {
+        run(
+            &source("assert(math.cos(0) == 42)"),
+            generous(),
+            |lua, env| {
+                let math = lua.create_table()?;
+                math.set("cos", lua.create_function(|_, _: f64| Ok(42))?)?;
+                env.set("math", math)
+            },
+        )
+        .unwrap();
+        run(
+            &source("assert(math.cos(math.pi) == -1)"),
+            generous(),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn minute_of_film_with_ten_bodies_and_twenty_channels() {
+        let started = Instant::now();
+        let text = r#"
+            for tick = 0, 7199 do
+                local t = tick / 120
+                for body = 1, 10 do
+                    body_step(body, t, math.sin(t + body))
+                end
+                for channel = 1, 20 do
+                    channel_value(channel, t, 6 + 0.6 * math.cos(9 * t))
+                end
+            end
+        "#;
+        let measure = || {
+            let output = Rc::new(Cell::new((0, 0, 0u64)));
+            let steps = run(&source(text), Limits::new(u64::MAX, false), |lua, env| {
+                for (name, body) in [("body_step", true), ("channel_value", false)] {
+                    let output = output.clone();
+                    env.set(
+                        name,
+                        lua.create_function(move |_, (index, time, value): (u32, f64, f64)| {
+                            let (bodies, channels, summary) = output.get();
+                            output.set((
+                                bodies + usize::from(body),
+                                channels + usize::from(!body),
+                                summary.rotate_left(11)
+                                    ^ u64::from(index)
+                                    ^ time.to_bits()
+                                    ^ finite(value)?.to_bits(),
+                            ));
+                            Ok(())
+                        })?,
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            (steps, output.get())
+        };
+        let (steps, (bodies, channels, digest)) = measure();
+        let elapsed = started.elapsed();
+        assert_eq!((bodies, channels), (72_000, 144_000));
+        assert_eq!(measure(), (steps, (bodies, channels, digest)));
+        println!(
+            "60 s film stub: {steps} VM checkpoints in {elapsed:?}; 20x proposal {}",
+            20 * steps
+        );
+    }
+}
