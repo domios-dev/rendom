@@ -92,7 +92,7 @@ impl<'g, 'k> Bind<'g, 'k> {
         with_unlit: bool,
     ) -> Self {
         self = self
-            .read(
+            .read_optional(
                 "refl_unlit",
                 if with_unlit {
                     raster.unlit
@@ -100,20 +100,20 @@ impl<'g, 'k> Bind<'g, 'k> {
                     raster.landed
                 },
             )
-            .read("refl_now", raster.now)
-            .read("refl_named", stage.named)
-            .read("refl_plain", stage.slots[0])
-            .read("refl_stone", stage.slots[1])
-            .read("refl_pane", stage.slots[3])
-            .read("refl_metal", stage.slots[4])
-            .read("refl_mesh_look", stage.mesh_looks);
+            .read_optional("refl_now", raster.now)
+            .read_optional("refl_named", stage.named)
+            .read_optional("refl_plain", stage.slots[0])
+            .read_optional("refl_stone", stage.slots[1])
+            .read_optional("refl_pane", stage.slots[3])
+            .read_optional("refl_metal", stage.slots[4])
+            .read_optional("refl_mesh_look", stage.mesh_looks);
         if let Some([mesh_of, meshes, triangles, corners, _, colours]) = raster.meshes {
             self = self
-                .read("mesh_of", mesh_of)
-                .read("meshes", meshes)
-                .read("refl_triangles", triangles)
-                .read("refl_corners", corners)
-                .read("refl_colours", colours);
+                .read_optional("mesh_of", mesh_of)
+                .read_optional("meshes", meshes)
+                .read_optional("refl_triangles", triangles)
+                .read_optional("refl_corners", corners)
+                .read_optional("refl_colours", colours);
         }
         self
     }
@@ -216,13 +216,13 @@ impl Mirrors {
                 .read("lamps", stage.lamps)
                 .read("spots", stage.spots)
                 .read("rest", rest)
-                .read("copy_rest", stage.copies)
+                .read_optional("copy_rest", stage.copies)
                 .read("planes", raster.planes)
                 .read("landed", raster.landed)
                 .read("flying", raster.flying)
-                .read("bounce_tints", tints.unwrap_or(stage.named))
-                .read("refl_view_hits", hits)
-                .read("refl_view_surfaces", shown)
+                .read_optional("bounce_tints", tints.unwrap_or(stage.named))
+                .read_optional("refl_view_hits", hits)
+                .read_optional("refl_view_surfaces", shown)
                 .reflection_geometry(raster, stage, frame.has_unlit)
                 .cut_rays(raster);
             if let Some([faces, _]) = mesh_faces {

@@ -29,6 +29,7 @@ const FAST_SHOWN_BYTES: u64 = 24;
 const MAX_SURFACE_SLOTS: usize = 64;
 pub(super) const KIND_MESH: u32 = 1;
 pub(super) const DEFAULT_MAX_PIXEL_ERROR: f32 = 0.5;
+const MATERIAL_BINDINGS: [&str; 5] = ["plains", "stones", "waters", "panes", "metals"];
 const MESH_BUFFER_NAMES: [&str; 6] = [
     "mesh_of",
     "meshes",
@@ -805,18 +806,18 @@ impl Surfaces {
                 .constants("surf_params", &sparams)
                 .read("hits", hits)
                 .read("named", stage.named)
-                .read("rest", rest)
-                .read("now", now)
-                .read("planes", planes)
-                .read("copy_rest", stage.copies)
-                .read("shape_rows", stage.shape_rows)
-                .read("shape_faces", stage.shape_faces)
-                .read("casts", stage.casts)
-                .read("screens", stage.screens)
-                .read("texels", stage.texels)
-                .read("part_named", stage.part_named)
-                .read("mesh_looks", stage.mesh_looks)
-                .read("film_values", values);
+                .read_optional("rest", rest)
+                .read_optional("now", now)
+                .read_optional("planes", planes)
+                .read_optional("copy_rest", stage.copies)
+                .read_optional("shape_rows", stage.shape_rows)
+                .read_optional("shape_faces", stage.shape_faces)
+                .read_optional("casts", stage.casts)
+                .read_optional("screens", stage.screens)
+                .read_optional("texels", stage.texels)
+                .read_optional("part_named", stage.part_named)
+                .read_optional("mesh_looks", stage.mesh_looks)
+                .read_optional("film_values", values);
             pass = match dispatch {
                 SurfaceDispatch::Primary {
                     lists, msaa_meta, ..
@@ -828,39 +829,37 @@ impl Surfaces {
                     .read("edge_pixels", pixels),
             };
             if let Some(skins) = skins {
-                pass = pass.read("skins", skins);
+                pass = pass.read_optional("skins", skins);
                 for &(name, buf) in mesh_buffers {
-                    pass = pass.read(name, buf);
+                    pass = pass.read_optional(name, buf);
                 }
                 if self.has_skins {
                     for &(name, buf) in &stage.mesh_skin_buffers {
-                        pass = pass.read(name, buf);
+                        pass = pass.read_optional(name, buf);
                     }
                 }
                 if let Some((lod_tris, lod_first_tri, lod_parts)) = lod_meshlets {
                     pass = pass
-                        .read("lod_triangles", lod_tris)
-                        .read("lod_meshlet_first_tri", lod_first_tri);
+                        .read_optional("lod_triangles", lod_tris)
+                        .read_optional("lod_meshlet_first_tri", lod_first_tri);
                     if let Some(parts) = lod_parts {
-                        pass = pass.read("lod_meshlet_parts", parts);
+                        pass = pass.read_optional("lod_meshlet_parts", parts);
                     }
                 }
                 if let Some(p) = patterns {
                     pass = pass
-                        .read("mesh_pattern_first", p[0])
-                        .read("mesh_patterns", p[1]);
+                        .read_optional("mesh_pattern_first", p[0])
+                        .read_optional("mesh_patterns", p[1]);
                 }
             }
-            for (i, name) in ["plains", "stones", "waters", "panes", "metals"]
-                .iter()
-                .enumerate()
+            for (i, name) in MATERIAL_BINDINGS.iter().enumerate()
             {
-                pass = pass.read(name, stage.slots[i]);
+                pass = pass.read_optional(name, stage.slots[i]);
             }
             if surf.film_index.is_some() {
-                pass = pass.constants("film_pass", &surf.family);
+                pass = pass.constants_optional("film_pass", &surf.family);
                 for (name, buf) in pieces {
-                    pass = pass.read(name, *buf);
+                    pass = pass.read_optional(name, *buf);
                 }
             }
             let mut pass = if surf.is_plain {
@@ -1605,10 +1604,10 @@ impl Surfaces {
             .constants("frame", &stage.frame)
             .constants("rparams", &rparams)
             .read("vis_ms", vis_ms)
-            .read("rest", raster.rest)
-            .read("copy_rest", stage.copies)
-            .read("now", raster.now)
-            .read("planes", raster.planes)
+            .read_optional("rest", raster.rest)
+            .read_optional("copy_rest", stage.copies)
+            .read_optional("now", raster.now)
+            .read_optional("planes", raster.planes)
             .read("named", stage.named)
             .write("hits", hits)
             .write("msaa_meta", msaa_meta)
@@ -1621,14 +1620,14 @@ impl Surfaces {
             .write("out_depth", depth);
         if let Some(m) = raster.meshes {
             for (name, buf) in MESH_BUFFER_NAMES.into_iter().zip(m) {
-                res = res.read(name, buf);
+                res = res.read_optional(name, buf);
             }
             if let Some((lod_tris, lod_first_tri, lod_parts)) = lod_meshlets {
                 res = res
-                    .read("lod_triangles", lod_tris)
-                    .read("lod_meshlet_first_tri", lod_first_tri);
+                    .read_optional("lod_triangles", lod_tris)
+                    .read_optional("lod_meshlet_first_tri", lod_first_tri);
                 if let Some(parts) = lod_parts {
-                    res = res.read("lod_meshlet_parts", parts);
+                    res = res.read_optional("lod_meshlet_parts", parts);
                 }
             }
         }
@@ -1639,15 +1638,15 @@ impl Surfaces {
         }
         if let Some(p) = raster.patterns {
             res = res
-                .read("mesh_pattern_first", p[0])
-                .read("mesh_patterns", p[1]);
+                .read_optional("mesh_pattern_first", p[0])
+                .read_optional("mesh_patterns", p[1]);
         }
         if let (Some(sk), Some(esk)) = (skins, edge_skins) {
             res = res.write("skins", sk).write("edge_skins", esk);
             if self.has_skins {
-                res = res.read("part_named", stage.part_named);
+                res = res.read_optional("part_named", stage.part_named);
                 for &(name, buf) in &stage.mesh_skin_buffers {
-                    res = res.read(name, buf);
+                    res = res.read_optional(name, buf);
                 }
             }
         }

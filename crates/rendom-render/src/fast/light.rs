@@ -377,8 +377,8 @@ impl Light {
             .read("hits", hits)
             .read("stage", stage.stage)
             .read("lamps", stage.lamps)
-            .read("rest", rest)
-            .read("copy_rest", stage.copies)
+            .read_optional("rest", rest)
+            .read_optional("copy_rest", stage.copies)
             .read("planes", raster.planes)
             .read("landed", raster.landed)
             .read("flying", raster.flying)
@@ -495,15 +495,15 @@ impl Light {
                 .fog_wind(stage.fog_wind)
                 .constants("sparams", &params)
                 .read("hits", hits)
-                .read("primary_hits", primary_hits)
+                .read_optional("primary_hits", primary_hits)
                 .read("named", stage.named)
                 .read("shown", shown)
                 .read("now", raster.now)
                 .read("stage", stage.stage)
-                .read("shaft_columns", shaft_columns)
-                .read("cold_columns", cold_columns)
+                .read_optional("shaft_columns", shaft_columns)
+                .read_optional("cold_columns", cold_columns)
                 .read(BOUNCE_COLUMNS_BINDING, bounce_columns)
-                .read("area_visibility", area_visibility)
+                .read_optional("area_visibility", area_visibility)
                 .read("lamps", stage.lamps)
                 .read("briefs", stage.briefs)
                 .read("clusters", stage.clusters)
@@ -511,11 +511,11 @@ impl Light {
                 .read("planes", raster.planes)
                 .read("landed", raster.landed)
                 .read("flying", raster.flying)
-                .read("rest", rest)
-                .read("copy_rest", stage.copies)
+                .read_optional("rest", rest)
+                .read_optional("copy_rest", stage.copies)
                 .read("shape_rows", stage.shape_rows)
                 .read("shape_faces", stage.shape_faces)
-                .read("film_values", film_shade_values)
+                .read_optional("film_values", film_shade_values)
                 .cut_rays(raster);
             if i == 1 {
                 shade = shade
@@ -546,7 +546,7 @@ impl Light {
             if let Some(skins) = skins {
                 shade = shade.read("skins", skins);
                 for &(name, buf) in mesh_buffers.iter().chain(&stage.mesh_skin_buffers) {
-                    shade = shade.read(name, buf);
+                    shade = shade.read_optional(name, buf);
                 }
             }
             shade.pass = air::bind_froxel_read(shade.pass, shade.kernel, froxels);

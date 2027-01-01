@@ -6,6 +6,8 @@
 //! hardware RT shadows, light spill/bounce, sky, `air.fog`, and 3-ring bloom at >= 100 fps (1080p).
 
 mod air;
+#[cfg(test)]
+mod binding_names;
 mod finish;
 mod foliage;
 mod instances;
@@ -50,7 +52,7 @@ use rendom_sim::Bake;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Records the bindings reflected by Slang and reports skipped requests in debug builds.
+/// Binds reflected inputs. Mark inputs that a shader variant can omit as optional.
 pub(super) struct Bind<'g, 'k> {
     pub(super) pass: PassBuilder<'g>,
     kernel: &'k Kernel,
@@ -70,23 +72,43 @@ impl<'g, 'k> Bind<'g, 'k> {
     fn wants(&self, name: &str) -> bool {
         self.kernel.layout().param(name).is_some()
     }
-    fn requested(&self, name: &str) -> bool {
+    fn requested(&self, name: &'static str) -> bool {
         let reflected = self.wants(name);
         #[cfg(debug_assertions)]
-        if let Err(missing) = binding_request(self.label, name, reflected) {
-            eprintln!("{missing}");
+        if !reflected {
+            report_missing_binding(self.label, name);
         }
         reflected
     }
-    pub(super) fn constants<T: bytemuck::NoUninit>(mut self, name: &str, value: &T) -> Self {
+    pub(super) fn constants<T: bytemuck::NoUninit>(
+        mut self,
+        name: &'static str,
+        value: &T,
+    ) -> Self {
         if self.requested(name) {
             self.pass = self.pass.constants(name, value);
         }
         self
     }
-    pub(super) fn read(mut self, name: &str, id: impl Into<Id>) -> Self {
+    pub(super) fn read(mut self, name: &'static str, id: impl Into<Id>) -> Self {
         if self.requested(name) {
             self.pass = self.pass.read(name, id);
+        }
+        self
+    }
+    pub(super) fn read_optional(mut self, name: &str, id: impl Into<Id>) -> Self {
+        if self.wants(name) {
+            self.pass = self.pass.read(name, id);
+        }
+        self
+    }
+    pub(super) fn constants_optional<T: bytemuck::NoUninit>(
+        mut self,
+        name: &str,
+        value: &T,
+    ) -> Self {
+        if self.wants(name) {
+            self.pass = self.pass.constants(name, value);
         }
         self
     }
@@ -101,30 +123,30 @@ impl<'g, 'k> Bind<'g, 'k> {
             (raster.meshes, raster.cuts)
         {
             self = self
-                .read("mesh_of", mesh_of)
-                .read("meshes", meshes)
-                .read("cut_triangles", triangles)
-                .read("cut_corners", corners)
-                .read("cut_meshes", cm)
-                .read("cut_parts", cp)
-                .read("cut_uv", cuv)
-                .read("cut_dots", cd);
+                .read_optional("mesh_of", mesh_of)
+                .read_optional("meshes", meshes)
+                .read_optional("cut_triangles", triangles)
+                .read_optional("cut_corners", corners)
+                .read_optional("cut_meshes", cm)
+                .read_optional("cut_parts", cp)
+                .read_optional("cut_uv", cuv)
+                .read_optional("cut_dots", cd);
         }
         self
     }
-    pub(super) fn write(mut self, name: &str, id: impl Into<Id>) -> Self {
+    pub(super) fn write(mut self, name: &'static str, id: impl Into<Id>) -> Self {
         if self.requested(name) {
             self.pass = self.pass.write(name, id);
         }
         self
     }
-    pub(super) fn update(mut self, name: &str, id: impl Into<Id>) -> Self {
+    pub(super) fn update(mut self, name: &'static str, id: impl Into<Id>) -> Self {
         if self.requested(name) {
             self.pass = self.pass.update(name, id);
         }
         self
     }
-    fn sampler(mut self, name: &str, f: rendom_gpu::Filter) -> Self {
+    fn sampler(mut self, name: &'static str, f: rendom_gpu::Filter) -> Self {
         if self.requested(name) {
             self.pass = self.pass.sampler(name, f);
         }
@@ -138,64 +160,18 @@ impl<'g, 'k> Bind<'g, 'k> {
     }
 }
 
-#[cfg(any(debug_assertions, test))]
-fn binding_request<'a>(
-    pass: &'a str,
-    binding: &'a str,
-    reflected: bool,
-) -> Result<(), MissingBinding<'a>> {
-    if reflected {
-        Ok(())
-    } else {
-        Err(MissingBinding { pass, binding })
-    }
-}
+#[cfg(debug_assertions)]
+fn report_missing_binding(pass: &str, binding: &'static str) {
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
 
-#[cfg(any(debug_assertions, test))]
-#[derive(Debug, PartialEq, Eq)]
-struct MissingBinding<'a> {
-    pass: &'a str,
-    binding: &'a str,
-}
-
-#[cfg(any(debug_assertions, test))]
-impl std::fmt::Display for MissingBinding<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "Fast pass {:?}: shader does not request binding {:?}",
-            self.pass, self.binding
-        )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rendom_shader::{Layout, Param, ParamKind};
-
-    #[test]
-    fn fast_reports_unrequested_shader_bindings() {
-        let layout = Layout {
-            threads: [1; 3],
-            params: vec![Param {
-                name: "bounce_columns".into(),
-                set: 0,
-                binding: 0,
-                kind: ParamKind::Buffer {
-                    writable: false,
-                    stride: 28,
-                },
-                fields: vec![],
-            }],
-        };
-        let request = |name| binding_request("fast shade", name, layout.param(name).is_some());
-        // A typo planted in the required request below fails this assertion.
-        assert_eq!(request(light::BOUNCE_COLUMNS_BINDING), Ok(()));
-        assert_eq!(
-            request("bounce_colums").unwrap_err().to_string(),
-            r#"Fast pass "fast shade": shader does not request binding "bounce_colums""#,
-        );
+    static REPORTED: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+    let first = REPORTED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(binding);
+    if first {
+        eprintln!("Fast pass {pass:?}: shader does not request binding {binding:?}");
     }
 }
 
