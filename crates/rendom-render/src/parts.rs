@@ -162,7 +162,7 @@ impl World {
                     changes: scene.changes(object),
                     mesh: matches!(object.build, rendom_scene::Build::Mesh { .. }),
                     skinned: false,
-                    keyed: !object.keys.is_empty(),
+                    keyed: scene.can_lead(object),
                     stored: None,
                     still: None,
                 });

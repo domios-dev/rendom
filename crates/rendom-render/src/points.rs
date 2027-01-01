@@ -13,7 +13,7 @@ use rendom_gpu::{Buffer, Kernel};
 use rendom_graph::{BufferId, Graph as Passes};
 use rendom_look::{DUST, Look, Memory, Seen as Shown};
 use rendom_motion::{Graph, Node, Value, card, card_air};
-use rendom_scene::{Build, FrameState, Scene, Seen, state_at};
+use rendom_scene::{Build, FrameState, Scene, Seen};
 use rendom_shader::ShaderSource;
 use std::cell::Cell;
 
@@ -565,7 +565,7 @@ impl Points {
         let close = if drawing.closed {
             None
         } else {
-            Some(state_at(film.scene, &film.time.strikes, ends)?)
+            Some(film.state_at(ends)?)
         };
         let sample = Sample {
             frame: seen.lights.frame,

@@ -1775,7 +1775,7 @@ pub(super) fn history(
         .collect::<Result<Vec<_>, _>>()?;
     let field = rendom_scene::wind_field(film.scene, &film.time.strikes)?;
     let read = |tick, supports: &mut [(Support, WorldBox)]| {
-        let state = state_at(&scene, &film.time.strikes, tick)?;
+        let state = (Film { scene: &scene, ..film }).state_at(tick)?;
         for (name, (_, space)) in touches.iter().zip(supports) {
             *space = state
                 .object(name.as_str())

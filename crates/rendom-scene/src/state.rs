@@ -1,7 +1,10 @@
 //! The state of the film at one tick: a pure function, no graphics card.
 
 use crate::check::{camera_of, check_camera, key_order, track_of};
+use crate::performance::missing;
+use crate::rows::Rows;
 use crate::scene::{Build, CameraKey, Ease, Object, Scene, Shot, ShotPath};
+use crate::{Base, Film, Performed, Pose};
 use rendom_core::math::{Turn, Vec3, add, rotate};
 use rendom_core::{Camera, Error, Failure, FilmTime, Name, ObjectId, Strikes, Tick, When};
 use rendom_motion::evaluate::known_operators;
@@ -40,6 +43,8 @@ pub struct ObjectState {
     pub name: Name,
     /// Its number in the id layer.
     pub id: ObjectId,
+    /// Base and world-space goals shared by the transform and skeletal readers.
+    pub pose: Pose,
     /// The box, or why only the card knows it.
     space: Result<WorldBox, Error>,
 }
@@ -202,20 +207,78 @@ fn view_camera(shot: &Shot, strikes: &Strikes, tick: Tick) -> Result<Camera, Err
 /// tick is looked at. A place that only the card knows is no error here, but in
 /// [`ObjectState::space`].
 pub fn state_at(scene: &Scene, strikes: &Strikes, tick: Tick) -> Result<FrameState, Error> {
+    require_legacy(scene)?;
     let (shot, shot_end) = shot_at(scene, strikes, tick)?;
+    frame_at(scene, strikes, tick, shot, shot_end, None)
+}
+
+fn require_legacy(scene: &Scene) -> Result<(), Error> {
+    if !scene.acts.is_empty() || !scene.scripts.is_empty() {
+        return Err(missing("the scene requires a finished performance"));
+    }
+    Ok(())
+}
+
+impl Film<'_> {
+    /// Evaluates a body's base and goals at a tick, without looking at any earlier frame.
+    pub fn pose_at(&self, object: &Object, tick: Tick) -> Result<Pose, Error> {
+        let strikes = &self.time.strikes;
+        if self.rows.is_none() {
+            require_legacy(self.scene)?;
+            return pose_on(object, strikes, tick, None);
+        }
+        let (shot, _) = self.shot_at(tick)?;
+        pose_on(object, strikes, tick, self.performed(&shot.name, tick)?)
+    }
+
+    fn shot_at(&self, tick: Tick) -> Result<(&Shot, Tick), Error> {
+        shot_at(self.scene, &self.time.strikes, tick).map_err(|error| {
+            if self.rows.is_some() && error.code == "clock.outside" {
+                crate::rows::outside(tick)
+            } else {
+                error
+            }
+        })
+    }
+
+    /// Camera, objects and named channels from the same film tick.
+    pub fn state_at(&self, tick: Tick) -> Result<FrameState, Error> {
+        if self.rows.is_none() {
+            return state_at(self.scene, &self.time.strikes, tick);
+        }
+        let (shot, end) = self.shot_at(tick)?;
+        frame_at(self.scene, &self.time.strikes, tick, shot, end, self.performed(&shot.name, tick)?)
+    }
+
+    /// Refreshes a state from the same film, publishing the new state after a successful read.
+    pub fn update_state_at(&self, tick: Tick, state: &mut FrameState) -> Result<(), Error> {
+        if self.rows.is_none() {
+            return update_state_at(self.scene, &self.time.strikes, tick, state);
+        }
+        *state = self.state_at(tick)?;
+        Ok(())
+    }
+}
+
+fn frame_at(
+    scene: &Scene, strikes: &Strikes, tick: Tick, shot: &Shot, shot_end: Tick,
+    rows: Option<(&Performed, Rows)>,
+) -> Result<FrameState, Error> {
     let camera = view_camera(shot, strikes, tick)?;
     let objects = scene
         .objects
         .iter()
         .map(|object| {
+            let pose = pose_on(object, strikes, tick, rows)?;
             Ok(ObjectState {
                 name: object.name.clone(),
                 id: object.id(),
-                space: space_at(object, strikes, tick)?,
+                space: space_with_pose(object, strikes, tick, &pose)?,
+                pose,
             })
         })
         .collect::<Result<_, Error>>()?;
-    let values = scene
+    let mut values = scene
         .tracks
         .iter()
         .map(|(name, track)| {
@@ -230,6 +293,9 @@ pub fn state_at(scene: &Scene, strikes: &Strikes, tick: Tick) -> Result<FrameSta
             Ok((name.clone(), value))
         })
         .collect::<Result<_, Error>>()?;
+    if let Some((performed, indices)) = rows {
+        performed.add_channels(indices, &mut values)?;
+    }
     Ok(FrameState {
         tick,
         shot: shot.name.clone(),
@@ -252,6 +318,7 @@ pub fn update_state_at(
     tick: Tick,
     state: &mut FrameState,
 ) -> Result<(), Error> {
+    require_legacy(scene)?;
     let (shot, shot_end) = shot_at(scene, strikes, tick)?;
     let camera = view_camera(shot, strikes, tick)?;
     state.tick = tick;
@@ -264,7 +331,8 @@ pub fn update_state_at(
 
     for (object, slot) in scene.objects.iter().zip(state.objects.iter_mut()) {
         if !is_static_rest_object(object) {
-            slot.space = space_at(object, strikes, tick)?;
+            slot.pose = pose_on(object, strikes, tick, None)?;
+            slot.space = space_with_pose(object, strikes, tick, &slot.pose)?;
         }
     }
     for (name, track) in &scene.tracks {
@@ -472,16 +540,46 @@ fn space_at(
     strikes: &Strikes,
     tick: Tick,
 ) -> Result<Result<WorldBox, Error>, Error> {
-    if let Some(pose) = object_pose_at(object, strikes, tick)? {
+    space_with_pose(object, strikes, tick, &pose_on(object, strikes, tick, None)?)
+}
+
+fn pose_on(
+    object: &Object, strikes: &Strikes, tick: Tick, rows: Option<(&Performed, Rows)>,
+) -> Result<Pose, Error> {
+    let mut pose = match rows {
+        Some((performed, indices)) => performed.pose(object, indices)?,
+        None => Pose::default(),
+    };
+    if pose.base.is_some() {
+        return Ok(pose);
+    }
+    if let Some(key) = object_pose_at(object, strikes, tick)? {
+        pose.base = Some(Base {
+            place: key.pos,
+            turn: crate::scene::turn_from_angles(key.yaw, key.pitch, key.roll),
+            scale: key.scale,
+            clips: Default::default(),
+        });
+    } else if is_static_rest_object(object) {
+        pose.base = Some(Base {
+            place: object.at,
+            turn: object.turn(),
+            scale: [1.0; 3],
+            clips: Default::default(),
+        });
+    }
+    Ok(pose)
+}
+
+fn space_with_pose(
+    object: &Object, strikes: &Strikes, tick: Tick, pose: &Pose,
+) -> Result<Result<WorldBox, Error>, Error> {
+    if let Some(base) = pose.base {
         let body = object.body();
         return Ok(Ok(WorldBox {
-            middle: pose.pos,
-            turn: crate::scene::turn_from_angles(pose.yaw, pose.pitch, pose.roll),
-            size: [
-                body[0] * pose.scale[0],
-                body[1] * pose.scale[1],
-                body[2] * pose.scale[2],
-            ],
+            middle: base.place,
+            turn: base.turn,
+            size: std::array::from_fn(|axis| body[axis] * base.scale[axis]),
         }));
     }
     let own = WorldBox {

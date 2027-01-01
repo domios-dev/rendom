@@ -401,6 +401,7 @@ impl Draft {
                 ));
             }
             shot.check_shape()?;
+            shot.check_bodies(&self.scene, &self.time.strikes)?;
         }
         let rows = (!rows.shots.is_empty()).then(|| Arc::new(rows));
         Ok(Snapshot {
@@ -594,7 +595,13 @@ mod tests {
             let end = shot.to.resolve(&time.strikes).unwrap();
             let first = shot.from.resolve(&time.strikes).unwrap();
             let bodies = if first == Tick(0) {
-                BTreeMap::from([(name("still_box"), Table::default())])
+                let count = ((end - Tick(1)).0.div_euclid(ROW_STEP.0) + 2) as usize;
+                use rendom_core::{Column, math::UPRIGHT};
+                let body = Table::default()
+                    .with("place", Column::Vec3(vec![[0.0; 3]; count]))
+                    .with("turn", Column::Turn(vec![UPRIGHT; count]))
+                    .with("scale", Column::Vec3(vec![[1.0; 3]; count]));
+                BTreeMap::from([(name("still_box"), body)])
             } else {
                 BTreeMap::new()
             };

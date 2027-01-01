@@ -13,7 +13,6 @@ use rendom_mesh::{Mesh, rope::Line};
 use rendom_scene::{
     Build, FrameState, Object, Scene, WorldBox,
     rope::{Line as Spec, LinkKind},
-    state_at,
 };
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -234,7 +233,7 @@ impl Rig {
         let field = rendom_scene::wind_field(scene, strikes)?;
         let floor = field.as_ref().map_or(0.0, |field| field.settings.ground);
         let read = |tick| -> Result<_, Error> {
-            let state = state_at(&poses, strikes, tick)?;
+            let state = (crate::parts::Film { scene: &poses, ..film }).state_at(tick)?;
             let from = pin(&state, &self.spec.from)?;
             let to = self
                 .spec
@@ -638,7 +637,7 @@ mod tests {
             folder,
             rows: None,
         };
-        let state = state_at(&scene, &time.strikes, Tick(0)).unwrap();
+        let state = film.state_at(Tick(0)).unwrap();
         let mut total = 0.0;
         for object in scene.objects.iter().filter(|object| spec(object).is_some()) {
             let rig = Rig::new(&scene, object, &meshes).unwrap();

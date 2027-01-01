@@ -313,7 +313,7 @@ impl Free {
                 .pieces()
                 .is_some_and(|(_, graph)| !graph.nodes.is_empty())
         });
-        let first = state_at(&scene, &film.time.strikes, start)?;
+        let first = (Film { scene: &scene, ..film }).state_at(start)?;
         let actor_space = |frame: &FrameState| {
             frame
                 .object(object.name.as_str())
@@ -422,7 +422,7 @@ impl Free {
             let tick = Tick((start.0 + step * STRIDE).min(last.0));
             let held_time = tick.max(start);
             let changed = (step > 0 && moving)
-                .then(|| state_at(&scene, &film.time.strikes, tick))
+                .then(|| (Film { scene: &scene, ..film }).state_at(tick))
                 .transpose()?;
             let frame = changed.as_ref().unwrap_or(&first);
             let world = actor_space(frame)?;

@@ -166,7 +166,7 @@ fn prepare_object(
         .scene
         .objects
         .iter()
-        .find(|o| o.id() == group.object && !o.keys.is_empty())
+        .find(|o| o.id() == group.object && film.can_lead(o))
     {
         Some(obj) => Some((obj.clone(), group.table.pieces(group.object)?)),
         None => None,
@@ -259,11 +259,14 @@ impl Mover for Object {
             if !values.is_empty() {
                 move_rows(passes, true)?;
             }
-            if let Some(pose) = rendom_scene::object_pose_at(&keyed.object, strikes, tick)? {
+            let pose = match moment.state.object(keyed.object.name.as_str()) {
+                Some(object) => object.pose.base,
+                None => moment.film.pose_at(&keyed.object, tick)?.base,
+            };
+            if let Some(pose) = pose {
                 let rest_at = keyed.object.at;
                 let rest_turn = keyed.object.turn();
-                let new_turn =
-                    rendom_scene::turn_from_angles(pose.yaw, pose.pitch, pose.roll);
+                let new_turn = pose.turn;
                 let rest_turn_inv = [-rest_turn[0], -rest_turn[1], -rest_turn[2], rest_turn[3]];
                 let delta_turn = turn_after(new_turn, rest_turn_inv);
                 let now: Vec<PieceNow> = keyed
@@ -278,7 +281,7 @@ impl Mover for Object {
                             local[2] * pose.scale[2],
                         ];
                         PieceNow {
-                            place: add(pose.pos, rotate(new_turn, scaled)),
+                            place: add(pose.place, rotate(new_turn, scaled)),
                             row: self.first + idx as u32,
                             turn: turn_after(delta_turn, piece.rest_turn),
                             size: [

@@ -9,6 +9,7 @@ pub mod hold;
 mod performance;
 pub use rendom_motion::wind;
 mod read;
+mod rows;
 pub mod rope;
 pub mod scene;
 mod sound;

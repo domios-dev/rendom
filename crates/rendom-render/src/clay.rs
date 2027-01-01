@@ -24,7 +24,6 @@ use rendom_geometry::{Field, Now, with_field};
 use rendom_gpu::{Device, Kernel};
 use rendom_graph::{BufferId, Graph as Passes, Runner};
 use rendom_image::FrameMetadata;
-use rendom_scene::state_at;
 use rendom_sim::Bake;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -370,7 +369,7 @@ impl<'a> Clay<'a> {
         if open >= time.end {
             return Err(outside(frame, open, time));
         }
-        let state = state_at(scene, &time.strikes, open)?;
+        let state = self.film.state_at(open)?;
         let Quality { size, samples, .. } = *self.quality;
         let mut passes = Passes::new(format!("frame {frame}"));
         let moment = Moment {
