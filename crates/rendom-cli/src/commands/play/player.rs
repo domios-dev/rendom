@@ -4386,6 +4386,11 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     }
                     Ok(answer)
                 })();
+                if reply.copy
+                    && let Err(error) = &result
+                {
+                    keep_error(&mut drain_error, Err(error.clone()));
+                }
                 match (result, reply.picture) {
                     (Ok(mut answer), Some((path, controls))) => {
                         let snapshot = Snapshot::from(&displayed);

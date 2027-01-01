@@ -167,7 +167,7 @@ impl Callback {
 enum Output {
     Silent(Cell<Option<Instant>>),
     #[cfg(test)]
-    Fake,
+    Fake { channels: usize },
     #[cfg(any(windows, target_os = "macos"))]
     Device(device::Device),
 }
@@ -222,7 +222,7 @@ impl Speaker {
         match &mut self.output {
             Output::Silent(start) => start.set(None),
             #[cfg(test)]
-            Output::Fake => (),
+            Output::Fake { .. } => (),
             #[cfg(any(windows, target_os = "macos"))]
             Output::Device(device) => device.clear(),
         }
@@ -316,7 +316,7 @@ impl Speaker {
             self.ring.written.store(written, Ordering::Release);
             match &mut self.output {
                 #[cfg(test)]
-                Output::Fake => (),
+                Output::Fake { .. } => (),
                 Output::Silent(start) => {
                     let now = Instant::now();
                     if start.get().is_none() {
@@ -338,7 +338,7 @@ impl Speaker {
         let now = Instant::now();
         let anchor = match &self.output {
             #[cfg(test)]
-            Output::Fake => self.ring.anchor(),
+            Output::Fake { .. } => self.ring.anchor(),
             Output::Silent(start) => {
                 self.silent_position(now);
                 start.get().map(|at| {
@@ -404,7 +404,7 @@ mod tests {
     #[test]
     fn recovery_skips_the_audio_under_an_empty_callback_at_both_speeds() {
         for speed in [1.0, 2.0] {
-            let mut speaker = Speaker::with_output(Output::Fake, 48_000);
+            let mut speaker = Speaker::with_output(Output::Fake { channels: 2 }, 48_000);
             let generation = speaker.begin(Tick(0), speed);
             let mut output = Callback::default();
             output.consume(&speaker.ring, 4_800, |sample| assert_eq!(sample, [0.0; 2]));
@@ -421,15 +421,25 @@ mod tests {
 
     #[test]
     fn reopening_a_fake_endpoint_uses_its_new_rate_and_retires_the_queue() {
-        let mut speaker = Speaker::with_output(Output::Fake, 48_000);
+        let mut speaker = Speaker::with_output(Output::Fake { channels: 2 }, 48_000);
         let old = speaker.begin(Tick(0), 1.0);
         speaker.feed(old, &[[0.0; 2]; 480]);
-        speaker.replace_output(Output::Fake, 96_000);
+        speaker.replace_output(Output::Fake { channels: 1 }, 96_000);
         let new = speaker.begin(Tick(1200), 1.0);
         assert_eq!(speaker.feed(old, &[[1.0; 2]; 480]), 0);
-        assert_eq!(speaker.feed(new, &[[0.0; 2]; 480]), 479);
+        assert_eq!(speaker.feed(new, &[[0.25, 0.75]; 480]), 479);
         assert_eq!(speaker.ring.written.load(Ordering::Relaxed), 959);
         assert!(speaker.heard().tick >= Tick(1200));
+        let Output::Fake { channels } = speaker.output else { unreachable!() };
+        assert_eq!(channels, 1);
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let mut frame = vec![0.0; channels];
+            Callback::default().consume(&speaker.ring, 1, |sample| {
+                device::write_output(&mut frame, sample, 1.0);
+            });
+            assert_eq!(frame, [0.5]);
+        }
     }
 
     #[test]

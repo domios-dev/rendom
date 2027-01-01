@@ -590,7 +590,9 @@ fn worker_loop(
             }) => match session.apply_action(&scene_path, chosen.as_deref(), &action) {
                 Ok(changed) => {
                     if changed {
-                        let _ = session.edits.save_draft_sidecar(&scene_path);
+                        if let Err(error) = session.edits.save_draft_sidecar(&scene_path) {
+                        write_error = Some(super::player::shutdown_error(error));
+                    }
                     }
                     let _ = ev_tx.send(TogetherEvent::Updated {
                         view: session.view(save_rx.is_some()),
@@ -614,7 +616,9 @@ fn worker_loop(
             Ok(WorkerCmd::Reclaim { field, control_id }) => {
                 let changed = session.reclaim(&scene_path, field.as_deref());
                 if changed {
-                    let _ = session.edits.save_draft_sidecar(&scene_path);
+                    if let Err(error) = session.edits.save_draft_sidecar(&scene_path) {
+                        write_error = Some(super::player::shutdown_error(error));
+                    }
                 }
                 let _ = ev_tx.send(TogetherEvent::Updated {
                     view: session.view(save_rx.is_some()),
@@ -630,7 +634,9 @@ fn worker_loop(
                 let _ = session.edits.dismiss_superseded(field.as_deref());
                 session.superseded = session.edits.superseded.clone();
                 if session.edits.dirty() {
-                    let _ = session.edits.save_draft_sidecar(&scene_path);
+                    if let Err(error) = session.edits.save_draft_sidecar(&scene_path) {
+                        write_error = Some(super::player::shutdown_error(error));
+                    }
                 }
                 let _ = ev_tx.send(TogetherEvent::StateOnly {
                     view: session.view(save_rx.is_some()),

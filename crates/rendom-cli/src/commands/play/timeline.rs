@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 pub(super) use super::style::look::ROW_HEIGHT;
 const QUALITIES: [&str; 3] = [Quality::DEFAULT, Quality::FAST, Quality::FILM];
+const PANEL_SOUND_MONITOR: usize = 22;
 const RESOLUTIONS: [[u32; 2]; 4] = [[960, 540], [1920, 1080], [3840, 2160], [1080, 1920]];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -3226,7 +3227,7 @@ impl Timeline {
                 MAIN_TEXT,
             );
             panels.push(self.monitor.finish(
-                19,
+                PANEL_SOUND_MONITOR,
                 (px(12.) as u32, px(62.) as u32),
                 canvas,
                 px(BUTTON_RADIUS),

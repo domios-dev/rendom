@@ -400,6 +400,8 @@ fn output(path: PathBuf, commands: mpsc::Receiver<Playback>, position: Arc<Mutex
     let mut buffer = [[0.0; 2]; FEED];
     let mut attempted = false;
     let mut try_device = Instant::now();
+    let mut refresh_device = false;
+    let mut device_notice = false;
     let mut finished = false;
     loop {
         let now = Instant::now();
@@ -432,21 +434,28 @@ fn output(path: PathBuf, commands: mpsc::Receiver<Playback>, position: Arc<Mutex
                 }
             }
             queue = None;
+            refresh_device = true;
         }
         if pcm.is_some() && now >= try_device && !finished {
             let opened = match speaker.as_mut() {
                 None => open_speaker().map(|opened| { speaker = Some(opened); }),
-                Some(speaker) if speaker.heard().failed => speaker.reopen(),
+                Some(speaker) if refresh_device => speaker.reopen(),
                 Some(_) => Ok(()),
             };
             try_device = now + Duration::from_millis(350);
+            refresh_device = opened.is_err();
             if let Err(error) = opened {
-                log("sound", format!("{} Playing silently until output is available.", error.message));
+                if !device_notice {
+                    log("sound", format!("{} Playing silently until output is available.", error.message));
+                }
+                device_notice = true;
+            } else {
+                device_notice = false;
             }
         }
         let mut status = if attempted { Status::Unavailable } else { Status::Loading };
         if let Some((pcm, speaker)) = pcm.as_ref().zip(speaker.as_mut())
-            && !speaker.heard().failed
+            && !refresh_device && !speaker.heard().failed
         {
             status = Status::Running(None);
             if !finished && (!t.paused || t.scrub) {
@@ -486,6 +495,11 @@ fn output(path: PathBuf, commands: mpsc::Receiver<Playback>, position: Arc<Mutex
         match commands.recv_timeout(Duration::from_millis(3)) {
             Ok(next) => {
                 let next = commands.try_iter().last().unwrap_or(next);
+                if t.paused && !next.paused {
+                    // A default endpoint can change while no paused stream is open.
+                    refresh_device = true;
+                    try_device = Instant::now();
+                }
                 if next.epoch != t.epoch {
                     if let Some(speaker) = &mut speaker { speaker.stop(); }
                     queue = None;

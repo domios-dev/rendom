@@ -87,15 +87,8 @@ impl Device {
                 let frames = samples.len() / channels;
                 let gain = f32::from_bits(queue.gain.load(Ordering::Relaxed));
                 let mut out = samples.chunks_exact_mut(channels);
-                let submitted = callback.consume(&queue, frames, |[left, right]| {
-                    let out = out.next().expect("one output slice per frame");
-                    if let [mono] = out {
-                        *mono = T::from_sample((0.5 * (left + right) * gain).clamp(-1.0, 1.0));
-                    } else {
-                        out[0] = T::from_sample((left * gain).clamp(-1.0, 1.0));
-                        out[1] = T::from_sample((right * gain).clamp(-1.0, 1.0));
-                        out[2..].fill(T::EQUILIBRIUM);
-                    }
+                let submitted = callback.consume(&queue, frames, |sample| {
+                    write_output(out.next().expect("one output slice per frame"), sample, gain);
                 });
                 if let Some(&(wall, host)) = clocks.get() {
                     let at = wall + info.timestamp().playback.duration_since(host);
@@ -114,5 +107,15 @@ impl Device {
             },
             Some(Duration::from_secs(2)),
         )
+    }
+}
+
+pub(super) fn write_output<T: SizedSample + FromSample<f32>>(out: &mut [T], [left, right]: [f32; 2], gain: f32) {
+    if let [mono] = out {
+        *mono = T::from_sample((0.5 * (left + right) * gain).clamp(-1.0, 1.0));
+    } else {
+        out[0] = T::from_sample((left * gain).clamp(-1.0, 1.0));
+        out[1] = T::from_sample((right * gain).clamp(-1.0, 1.0));
+        out[2..].fill(T::EQUILIBRIUM);
     }
 }
