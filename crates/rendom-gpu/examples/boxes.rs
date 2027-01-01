@@ -135,8 +135,9 @@ fn draw(a: &Args) -> Result<()> {
 
     let shape = gpu.unit_box()?;
     let shapes = ShapeTable::from_shapes(vec![shape]);
-    let shape_table = gpu.upload_shapes(&shapes)?;
-    let scene = gpu.scene_accel("boxes", a.boxes, shapes.shapes())?;
+    let shape_ref = shapes.reference(0);
+    let shape_table = gpu.upload_shapes(shapes)?;
+    let scene = gpu.scene_accel("boxes", a.boxes, &shape_table)?;
     let mut runner = Runner::new(&gpu);
     let mut pace = runner.pace();
     pace.target_ms = a.target.unwrap_or(pace.target_ms);
@@ -148,7 +149,7 @@ fn draw(a: &Args) -> Result<()> {
     for f in 0..a.frames {
         let mut g = Graph::new(format!("frame {f}"));
         let instances = g.temp_instances("instances", a.boxes);
-        let shape_table = g.buffer(&shape_table);
+        let shape_table = g.buffer(shape_table.buffer());
         let sum = g.temp_image("sum", ImageDesc::new(w, h, Format::Rgba32Float));
         let scene = g.accel(&scene);
         for s in 0..a.samples {
@@ -160,7 +161,7 @@ fn draw(a: &Args) -> Result<()> {
                 sample: s,
                 samples: a.samples,
                 time,
-                shape: shapes.reference(0),
+                shape: shape_ref,
             };
             g.pass("move", &place)
                 .constants("params", &p)

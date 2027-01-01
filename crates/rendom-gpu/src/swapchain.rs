@@ -5,7 +5,7 @@
 
 use crate::device::{Core, lock};
 use crate::memory::WHOLE;
-use crate::{Device, Error, Image, Result, Ticket};
+use crate::{Device, Error, Fault, Image, Result, Ticket};
 use ash::{khr, vk};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::Ordering;
@@ -359,8 +359,14 @@ impl Swapchain {
         // Consume an unreturned acquire semaphore before reusing its frame slot.
         self.release_loan()?;
         // Wait for all in-flight swapchain work before retiring the old swapchain and semaphores.
-        unsafe {
-            let _ = core.dev.device_wait_idle();
+        {
+            let _queue = lock(&core.queue);
+            core.alive()?;
+            if core.fault(Fault::LoseDeviceAtResize) {
+                return Err(core.error("drain the window for resize", vk::Result::ERROR_DEVICE_LOST));
+            }
+            unsafe { core.dev.device_wait_idle() }
+                .map_err(|r| core.error("drain the window for resize", r))?;
         }
         for f in &mut self.frames {
             f.kept_src = None;
@@ -383,38 +389,49 @@ impl Swapchain {
             .clipped(true)
             .old_swapchain(old);
 
-        let new_sc = unsafe { self.swapchain_loader.create_swapchain(&ci, None) }
-            .map_err(|r| core.error("create Vulkan swapchain", r))?;
-
-        if old != vk::SwapchainKHR::null() {
-            unsafe { self.swapchain_loader.destroy_swapchain(old, None) };
+        let replacement = unsafe { self.swapchain_loader.create_swapchain(&ci, None) }
+            .map_err(|r| core.error("create Vulkan swapchain", r));
+        // Passing old_swapchain retires it, even when replacement creation fails.
+        self.clear_drawables();
+        self.swapchain = replacement?;
+        if let Err(error) = self.populate_drawables() {
+            self.clear_drawables();
+            return Err(error);
         }
-        for sem in self.render_finished.drain(..) {
-            unsafe { core.dev.destroy_semaphore(sem, None) };
-        }
-
-        let images = unsafe { self.swapchain_loader.get_swapchain_images(new_sc) }
-            .map_err(|r| core.error("list swapchain images", r))?;
-
-        let mut render_finished = Vec::with_capacity(images.len());
-        for _ in 0..images.len() {
-            let sem = unsafe {
-                core.dev
-                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
-            }
-            .map_err(|r| core.error("create swapchain present semaphore", r))?;
-            render_finished.push(sem);
-        }
-
-        self.swapchain = new_sc;
-        self.images = images;
         self.format = format;
         self.present_mode = present_mode;
         self.extent = extent;
-        self.render_finished = render_finished;
         Ok(true)
     }
 
+    fn populate_drawables(&mut self) -> Result<()> {
+        let core = &self.core;
+        self.images = unsafe { self.swapchain_loader.get_swapchain_images(self.swapchain) }
+            .map_err(|r| core.error("list swapchain images", r))?;
+        for index in 0..self.images.len() {
+            if index != 0 && core.fault(Fault::RefuseSwapchainAfterSemaphore) {
+                return Err(core.error("create swapchain present semaphore", vk::Result::ERROR_OUT_OF_HOST_MEMORY));
+            }
+            let semaphore = unsafe { core.dev.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
+                .map_err(|r| core.error("create swapchain present semaphore", r))?;
+            self.render_finished.push(semaphore);
+        }
+        Ok(())
+    }
+
+    fn clear_drawables(&mut self) {
+        self.images.clear();
+        self.extent = vk::Extent2D::default();
+        unsafe {
+            for semaphore in self.render_finished.drain(..) {
+                self.core.dev.destroy_semaphore(semaphore, None);
+            }
+            let swapchain = std::mem::replace(&mut self.swapchain, vk::SwapchainKHR::null());
+            if swapchain != vk::SwapchainKHR::null() {
+                self.swapchain_loader.destroy_swapchain(swapchain, None);
+            }
+        }
+    }
     /// Blits `src` directly onto the next swapchain image and presents it on the GPU with zero
     /// GPU->CPU readback. Preserves aspect ratio with black letterbox bars when needed.
     ///
@@ -455,7 +472,7 @@ impl Swapchain {
         let Some(image) = self.lend(window_size)? else {
             return Ok(false);
         };
-        self.show_view(image, src, overlays, viewport, bottom_space, background)
+        self.show_view(image, src, overlays, viewport, bottom_space, background, None)
     }
 
     /// Borrows the next drawable image. A minimized window or an outstanding loan has no image to lend.
@@ -536,11 +553,7 @@ impl Swapchain {
 
     /// Returns a borrowed image to the window with the contents of `src`, after issued work.
     pub fn show(&mut self, image: LentImage, src: &Image, after: Ticket) -> Result<bool> {
-        let issued = self.core.next.load(Ordering::SeqCst) - 1;
-        if !self.core.tickets.at(issued).includes(after) {
-            return Err(Error::new("gpu.ticket", "The window cannot show after that ticket", "Submit the frame to the window's device."));
-        }
-        self.show_view(image, src, &[], Viewport::Fit, 0, [0; 3])
+        self.show_view(image, src, &[], Viewport::Fit, 0, [0; 3], Some(after))
     }
 
     fn show_view(
@@ -551,6 +564,7 @@ impl Swapchain {
         viewport: Viewport,
         bottom_space: u32,
         background: [u8; 3],
+        after: Option<Ticket>,
     ) -> Result<bool> {
         let core = self.core.clone();
         core.alive()?;
@@ -590,6 +604,18 @@ impl Swapchain {
         let need_clear =
             dst_x != [0, self.extent.width as i32] || dst_y != [0, self.extent.height as i32];
 
+        let queue = lock(&core.queue);
+        core.alive()?;
+        if let Some(after) = after {
+            let committed = core.tickets.at(core.committed.load(Ordering::SeqCst));
+            let source = lock(&src.0.touched);
+            let written = core.tickets.at(source.last_image_write);
+            if !committed.includes(after) || !source.filled || !after.includes(written) {
+                return Err(Error::new("gpu.ticket", "The ticket does not cover the picture's last write",
+                    "Give the window the ticket of the submission that drew or copied this picture."));
+            }
+        }
+        let mut sources: Vec<(&Image, crate::memory::Touched)> = Vec::new();
         let pool = self.frames[slot].pool;
         let cb = self.frames[slot].cb;
         unsafe {
@@ -609,33 +635,19 @@ impl Swapchain {
             let mut mem_barriers = Vec::with_capacity(1);
             let mut img_barriers = Vec::with_capacity(2);
             for src in std::iter::once(src).chain(overlays.iter().map(|overlay| overlay.image)) {
-                let mut t = lock(&src.0.touched);
-                if !t.ready {
-                    t.ready = true;
-                    img_barriers.push(
-                        vk::ImageMemoryBarrier2::default()
-                            .src_stage_mask(S::NONE)
-                            .dst_stage_mask(S::BLIT)
-                            .dst_access_mask(A::TRANSFER_READ)
-                            .old_layout(vk::ImageLayout::UNDEFINED)
-                            .new_layout(vk::ImageLayout::GENERAL)
-                            .image(src.0.image)
-                            .subresource_range(WHOLE)
-                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED),
-                    );
-                    t.arrived(S::BLIT);
+                if sources.iter().any(|(image, _)| image.is(src)) {
+                    continue;
                 }
-                if let Some((src_s, src_a, dst_s, dst_a)) =
-                    t.touch(S::BLIT, A::TRANSFER_READ, false)
-                {
-                    mem_barriers.push(
-                        vk::MemoryBarrier2::default()
-                            .src_stage_mask(src_s)
-                            .src_access_mask(src_a)
-                            .dst_stage_mask(dst_s)
-                            .dst_access_mask(dst_a),
-                    );
+                let mut t = *lock(&src.0.touched);
+                let (wait, barrier) = t.image_access(&src.0, S::BLIT, A::TRANSFER_READ, false, vk::ImageLayout::GENERAL);
+                sources.push((src, t));
+                img_barriers.extend(barrier);
+                if let Some((src_s, src_a, dst_s, dst_a)) = wait {
+                    mem_barriers.push(vk::MemoryBarrier2::default()
+                        .src_stage_mask(src_s)
+                        .src_access_mask(src_a)
+                        .dst_stage_mask(dst_s)
+                        .dst_access_mask(dst_a));
                 }
             }
 
@@ -812,13 +824,7 @@ impl Swapchain {
                 .map_err(|r| core.error("end swapchain command buffer", r))?;
         }
 
-        self.frames[slot].kept_src = Some(src.clone());
-        self.frames[slot]
-            .kept_overlays
-            .extend(overlays.iter().map(|overlay| overlay.image.clone()));
-
         let present_res = unsafe {
-            let queue = lock(&core.queue);
             let wait = [vk::SemaphoreSubmitInfo::default()
                 .semaphore(image_available)
                 .stage_mask(S::ALL_TRANSFER)];
@@ -837,6 +843,12 @@ impl Swapchain {
                 .queue_submit2(*queue, &submit, fence)
                 .map_err(|r| core.error("submit swapchain blit", r))?;
 
+            for (image, state) in sources {
+                *lock(&image.0.touched) = state;
+            }
+            self.frames[slot].kept_src = Some(src.clone());
+            self.frames[slot].kept_overlays.extend(overlays.iter().map(|overlay| overlay.image.clone()));
+
             let wait_present = [render_done];
             let swapchains = [self.swapchain];
             let indices = [image_index];
@@ -847,6 +859,7 @@ impl Swapchain {
             self.swapchain_loader.queue_present(*queue, &present_info)
         };
 
+        drop(queue);
         self.loan = None;
         self.frame_slot = (self.frame_slot + 1) % MAX_FRAMES;
 

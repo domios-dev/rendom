@@ -179,8 +179,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rest = gpu.upload("rest", &table.pieces(object)?)?;
     let now = gpu.buffer("now", 48 * u64::from(rows), Memory::Device)?;
     let shapes = rendom_gpu::ShapeTable::from_shapes(vec![gpu.unit_box()?]);
-    let accel = gpu.scene_accel("stones", rows, shapes.shapes())?;
-    let shape_table = gpu.upload_shapes(&shapes)?;
+    let shape_ref = shapes.reference(0);
+    let shape_table = gpu.upload_shapes(shapes)?;
+    let accel = gpu.scene_accel("stones", rows, &shape_table)?;
     #[repr(C)]
     #[derive(Clone, Copy, bytemuck::NoUninit)]
     struct InstanceParams {
@@ -189,7 +190,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         pad: u32,
     }
     let params = InstanceParams {
-        shape: shapes.reference(0),
+        shape: shape_ref,
         count: rows,
         pad: 0,
     };
@@ -224,7 +225,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 values: &[],
             };
             let scene = g.accel(&accel);
-            let shape_table = g.buffer(&shape_table);
+            let shape_table = g.buffer(shape_table.buffer());
             for sample in 0..SAMPLES {
                 let tick = time::sample_tick(open, shutter, sample);
                 mover.pass(&mut g, kernels.get(go), &to, &strikes(), tick, 0..rows)?;

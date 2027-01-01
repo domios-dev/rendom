@@ -74,21 +74,22 @@ struct Scene {
     place: Kernel,
     trace: Kernel,
     shape: ShapeRef,
-    shape_table: Buffer,
+    shape_table: InstanceShapes,
     scene: Accel,
 }
 
 impl Scene {
     fn new(gpu: &Device) -> Scene {
         let shapes = ShapeTable::from_shapes(vec![gpu.unit_box().unwrap()]);
-        let shape_table = gpu.upload_shapes(&shapes).unwrap();
+        let shape = shapes.reference(0);
+        let shape_table = gpu.upload_shapes(shapes).unwrap();
         Scene {
             place: kernel(PLACE),
             trace: kernel(TRACE),
             scene: gpu
-                .scene_accel("scene", 300, shapes.shapes())
+                .scene_accel("scene", 300, &shape_table)
                 .unwrap(),
-            shape: shapes.reference(0),
+            shape,
             shape_table,
         }
     }
@@ -97,7 +98,7 @@ impl Scene {
         let instances = g.temp_instances("instances", 300);
         let sum = g.temp_image("sum", ImageDesc::new(W, H, Format::Rgba32Float));
         let scene = g.accel(&self.scene);
-        let shape_table = g.buffer(&self.shape_table);
+        let shape_table = g.buffer(self.shape_table.buffer());
         for s in 0..3 {
             g.pass("place", &self.place)
                 .constants(

@@ -12,7 +12,7 @@ use crate::{Plane, SLANG_FOLDER};
 use bytemuck::{Pod, Zeroable};
 use rendom_core::math::Vec3;
 use rendom_core::{Digest, Hit, PieceNow, PieceRest, Ray, Tick};
-use rendom_gpu::{Accel, Buffer, Device, Kernel, Memory, Result, ShapeRef, ShapeTable};
+use rendom_gpu::{Accel, Buffer, Device, InstanceShapes, Kernel, Memory, Result, ShapeRef, ShapeTable};
 use rendom_graph::{AccelId, BufferId, Finished, Graph, Kernels, Readback};
 use rendom_shader::ShaderSource;
 use rendom_shading::Stone;
@@ -222,7 +222,6 @@ pub struct Geometry {
     copy_bits: u32,
     kernels: FrameKernels,
     shape: ShapeRef,
-    shape_table: Buffer,
     empty: Accel,
     rest: Buffer,
     /// Depth of the relief and the stone of each object.
@@ -253,7 +252,7 @@ pub struct Geometry {
     /// Does a look ask which triangle was met?
     skins: bool,
     /// What an instance may point to: the unit box and every model.
-    shapes: ShapeTable,
+    shapes: InstanceShapes,
     steps: u32,
     /// Whether this geometry was opened for `Way::Fast` (skipping ray-traced `trace`/`layers`/`mask`, and `shadow` unless points need it).
     fast_only: bool,
@@ -702,12 +701,7 @@ impl Geometry {
             (shape.clone(), empty.clone())
         } else {
             let shape = gpu.unit_box()?;
-            let empty = gpu.scene_accel("no pieces", 1, std::slice::from_ref(&shape))?;
-            let nothing = gpu.instance_buffer("no instance", 1)?;
-            let mut commands = gpu.commands()?;
-            commands.fill(&nothing, 0)?;
-            commands.build(&empty, Some((&nothing, 1)))?;
-            gpu.submit(commands)?;
+            let empty = gpu.empty_scene_accel()?;
             if let Some(c) = cache.as_deref_mut() {
                 c.unit_box = Some(shape.clone());
                 c.empty = Some(empty.clone());
@@ -720,7 +714,6 @@ impl Geometry {
             copy_bits: bits,
             kernels,
             shape,
-            shape_table: gpu.upload_shapes(&shapes)?,
             empty,
             rest: match &world.joined {
                 Some(joined) => joined.clone(),
@@ -745,7 +738,7 @@ impl Geometry {
             copies,
             skins: world.skins && meshes.is_some(),
             meshes,
-            shapes,
+            shapes: gpu.upload_shapes(shapes)?,
             landed: Landed {
                 accel: None,
                 rows: Vec::new(),
@@ -961,7 +954,7 @@ impl Geometry {
             n => {
                 room(
                     &self.gpu,
-                    self.shapes.shapes(),
+                    &self.shapes,
                     "flying pieces",
                     &mut self.flying,
                     n,
@@ -978,7 +971,7 @@ impl Geometry {
                 n => {
                     room(
                         &self.gpu,
-                        self.shapes.shapes(),
+                        &self.shapes,
                         "unlit pieces",
                         &mut self.unlit,
                         n,
@@ -1000,7 +993,7 @@ impl Geometry {
         let meshes = meshes.map(|m| m.buffers.each_ref().map(|b| g.buffer(b)));
         let copies = self.copies.as_ref();
         let copies = copies.map(|c| (c.buffers.each_ref().map(|b| g.buffer(b)), c.first_body));
-        let shape_table = g.buffer(&self.shape_table);
+        let shape_table = g.buffer(self.shapes.buffer());
         let stamp = g.buffer(&self.landed.stamp);
         let rows: Vec<u32> = landed.iter().map(|n| *n as u32).collect();
         let l = &mut self.landed;
@@ -1014,7 +1007,7 @@ impl Geometry {
             n => {
                 let (accel, new) = room(
                     &self.gpu,
-                    self.shapes.shapes(),
+                    &self.shapes,
                     "landed pieces",
                     &mut l.accel,
                     n,
@@ -1142,7 +1135,7 @@ impl Geometry {
 /// much too large. True: it is new and empty.
 fn room(
     gpu: &Device,
-    shapes: &[Accel],
+    shapes: &InstanceShapes,
     name: &str,
     old: &mut Option<Accel>,
     need: u32,

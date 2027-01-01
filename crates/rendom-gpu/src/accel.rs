@@ -23,6 +23,18 @@ impl ShapeRef {
 #[derive(Clone, Default)]
 pub struct ShapeTable(Vec<Accel>);
 
+/// One ordered shape table shared by instance placement and scene construction.
+pub struct InstanceShapes {
+    shapes: ShapeTable,
+    buffer: Buffer,
+}
+
+impl InstanceShapes {
+    pub fn buffer(&self) -> &Buffer {
+        &self.buffer
+    }
+}
+
 impl ShapeTable {
     pub fn from_shapes(shapes: Vec<Accel>) -> Self {
         Self(shapes)
@@ -195,12 +207,18 @@ impl Device {
         self.buffer(name, (u64::from(count) * self.instance_record_size()).max(16), Memory::Device)
     }
 
-    /// Binds a shape table for `place_instance`. Keep the shapes alive through the scene build.
-    pub fn upload_shapes(&self, shapes: &ShapeTable) -> Result<Buffer> {
+    /// Uploads the ordered table that `place_instance` and the scene builder share.
+    pub fn upload_shapes(&self, shapes: ShapeTable) -> Result<InstanceShapes> {
+        if u32::try_from(shapes.shapes().len()).is_err() || shapes.shapes().iter()
+            .any(|shape| matches!(shape.0.kind, Kind::Instances { .. }))
+        {
+            return Err(Error::new("gpu.shape_table", "The shape table needs a supported number of bottom-level structures", "Give it shapes built from meshes."));
+        }
         let addresses: Vec<_> = std::iter::once(0)
             .chain(shapes.shapes().iter().map(|shape| shape.0.addr))
             .collect();
-        self.upload("instance shapes", &addresses)
+        let buffer = self.upload("instance shapes", &addresses)?;
+        Ok(InstanceShapes { shapes, buffer })
     }
 
     /// Room for a structure over the triangles of a mesh. Build it with `Commands::build` or in a pass list.
@@ -260,15 +278,26 @@ impl Device {
     }
 
     /// Room for a structure over at most `most` placed shapes. `shapes` are all shapes the instances may point to.
-    pub fn scene_accel(&self, name: &str, most: u32, shapes: &[Accel]) -> Result<Accel> {
+    pub fn scene_accel(&self, name: &str, most: u32, shapes: &InstanceShapes) -> Result<Accel> {
         self.accel(
             name,
             Kind::Instances {
                 most,
-                shapes: shapes.to_vec(),
+                shapes: shapes.shapes.shapes().to_vec(),
             },
             most,
         )
+    }
+
+    /// A built scene with no placed shapes.
+    pub fn empty_scene_accel(&self) -> Result<Accel> {
+        let empty = self.accel("no pieces", Kind::Instances { most: 1, shapes: vec![] }, 1)?;
+        let nothing = self.instance_buffer("no instance", 1)?;
+        let mut commands = self.commands()?;
+        commands.fill(&nothing, 0)?;
+        commands.build(&empty, Some((&nothing, 1)))?;
+        self.submit(commands)?;
+        Ok(empty)
     }
 
     /// The unit box, corners at -1 and 1, built and ready: the shape of all pieces.

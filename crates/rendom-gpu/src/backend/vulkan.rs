@@ -2,12 +2,12 @@ use super::{Backend, Command, Input, Screen, Slot, Thing, Use};
 use crate::commands::BindingValues;
 use crate::{
     Accel, Answers, Binding, Buffer, Bytes, ClearColor, ColorAttachment, Commands, Device,
-    DrawGeometry, Error, GraphicsPipeline, Image, Kernel, LentImage, Mesh, Result, ShapeRef,
-    ShapeTable, Submission, Swapchain, Ticket,
+    DrawGeometry, Error, GraphicsPipeline, Image, InstanceShapes, Kernel, LentImage, Mesh, Result,
+    ShapeRef, ShapeTable, Submission, Swapchain, Ticket,
 };
 use ash::vk;
 use raw_window_handle::HasWindowHandle;
-use rendom_shader::Target;
+use rendom_shader::{Layout, ParamKind, Target};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,6 +16,8 @@ pub struct Raw(Resource);
 
 enum Resource {
     Buffer(Buffer),
+    Instances(Buffer, u32),
+    ShapeTable(InstanceShapes),
     Image(Image),
     Accel(Accel),
     Kernel(Kernel),
@@ -32,10 +34,9 @@ impl Raw {
     }
 
     fn buffer(&self) -> Result<&Buffer> {
-        if let Resource::Buffer(buffer) = &self.0 {
-            Ok(buffer)
-        } else {
-            Err(Self::wrong("a buffer"))
+        match &self.0 {
+            Resource::Buffer(buffer) | Resource::Instances(buffer, _) => Ok(buffer),
+            _ => Err(Self::wrong("a buffer")),
         }
     }
 
@@ -56,8 +57,8 @@ impl Raw {
     }
 }
 
-fn bind(inputs: &[(Slot, Input<'_, Raw>)], count: usize) -> Result<Vec<Option<Binding>>> {
-    let mut bindings = vec![None; count];
+fn bind(inputs: &[(Slot, Input<'_, Raw>)], layout: &Layout) -> Result<Vec<Option<Binding>>> {
+    let mut bindings = vec![None; layout.params.len()];
     for (slot, input) in inputs {
         let destination = bindings
             .get_mut(slot.index())
@@ -72,6 +73,18 @@ fn bind(inputs: &[(Slot, Input<'_, Raw>)], count: usize) -> Result<Vec<Option<Bi
         *destination = Some(match input {
             Input::Resource(raw) => match &raw.0 {
                 Resource::Buffer(buffer) => Binding::Buffer(buffer.clone()),
+                Resource::Instances(buffer, _) => Binding::Buffer(buffer.clone()),
+                Resource::ShapeTable(table)
+                    if matches!(
+                        layout.params[slot.index()].kind,
+                        ParamKind::Buffer {
+                            writable: false,
+                            ..
+                        }
+                    ) =>
+                {
+                    Binding::Buffer(table.buffer().clone())
+                }
                 Resource::Image(image) => Binding::Image(image.clone()),
                 Resource::Accel(accel) => Binding::Accel(accel.clone()),
                 _ => return Err(Raw::wrong("a shader input")),
@@ -100,7 +113,7 @@ impl Backend for Device {
                 Resource::Buffer(self.buffer(name, size, memory)?)
             }
             Thing::Instances { name, count } => {
-                Resource::Buffer(self.instance_buffer(name, count)?)
+                Resource::Instances(self.instance_buffer(name, count)?, count)
             }
             Thing::Image { name, desc } => Resource::Image(self.image(name, desc)?),
             Thing::Mesh {
@@ -124,11 +137,10 @@ impl Backend for Device {
                 count,
                 shapes,
             } => {
-                let shapes = shapes
-                    .iter()
-                    .map(|shape| shape.accel().cloned())
-                    .collect::<Result<Vec<_>>>()?;
-                Resource::Accel(self.scene_accel(name, count, &shapes)?)
+                let Resource::ShapeTable(shapes) = &shapes.0 else {
+                    return Err(Raw::wrong("an ordered shape table"));
+                };
+                Resource::Accel(self.scene_accel(name, count, shapes)?)
             }
             Thing::Kernel(shader) => Resource::Kernel(self.kernel(shader)?),
             Thing::Pipeline(desc) => Resource::Pipeline(self.graphics_pipeline(desc)?),
@@ -164,7 +176,7 @@ impl Backend for Device {
         );
         let references = (0..shapes.len()).map(|i| table.reference(i)).collect();
         Ok((
-            Raw(Resource::Buffer(self.upload_shapes(&table)?)),
+            Raw(Resource::ShapeTable(self.upload_shapes(table)?)),
             references,
         ))
     }
@@ -182,7 +194,17 @@ impl Backend for Device {
             Command::Upload { to, offset, bytes } => encoder.upload(to.buffer()?, offset, bytes),
             Command::Build { to, instances } => {
                 let instances = instances
-                    .map(|(raw, count)| Ok((raw.buffer()?, count)))
+                    .map(|(raw, count)| match &raw.0 {
+                        Resource::Instances(buffer, capacity) if count <= *capacity => {
+                            Ok((buffer, count))
+                        }
+                        Resource::Instances(_, _) => Err(Error::new(
+                            "gpu.accel_build",
+                            "The instance count exceeds the buffer's capacity",
+                            "Allocate space for every instance.",
+                        )),
+                        _ => Err(Raw::wrong("an instance buffer")),
+                    })
                     .transpose()?;
                 encoder.build(to.accel()?, instances)
             }
@@ -194,7 +216,7 @@ impl Backend for Device {
                 let Resource::Kernel(kernel) = &kernel.0 else {
                     return Err(Raw::wrong("a compute kernel"));
                 };
-                let bindings = bind(inputs, kernel.layout().params.len())?;
+                let bindings = bind(inputs, kernel.layout())?;
                 encoder.dispatch_with(kernel, BindingValues::Slots(&bindings), [0; 3], groups)
             }
             Command::Draw {
@@ -207,7 +229,7 @@ impl Backend for Device {
                 let Resource::Pipeline(pipeline) = &pipeline.0 else {
                     return Err(Raw::wrong("a graphics pipeline"));
                 };
-                let bindings = bind(inputs, pipeline.layout().params.len())?;
+                let bindings = bind(inputs, pipeline.layout())?;
                 let geometry = DrawGeometry::Direct {
                     vertex_count: vertices,
                     instance_count: 1,
@@ -228,7 +250,9 @@ impl Backend for Device {
                 )
             }
             Command::CopyToBuffer { from, to } => match &from.0 {
-                Resource::Buffer(from) => encoder.copy_buffer(from, to.buffer()?),
+                Resource::Buffer(from) | Resource::Instances(from, _) => {
+                    encoder.copy_buffer(from, to.buffer()?)
+                }
                 Resource::Image(from) => encoder.copy_image_to_buffer(from, to.buffer()?),
                 _ => Err(Raw::wrong("a copy source")),
             },
@@ -272,6 +296,8 @@ impl Backend for Device {
         Device::answers(self, submitted)
     }
     fn read(&self, buffer: &Raw) -> Result<Bytes> {
+        // The submission may have finished even if its receipt was dropped.
+        self.collect();
         buffer.buffer()?.read()
     }
     fn screen(&self, window: &dyn HasWindowHandle, size: (u32, u32)) -> Result<Swapchain> {

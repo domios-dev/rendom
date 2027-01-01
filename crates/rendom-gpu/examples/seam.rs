@@ -1,267 +1,13 @@
-//! A small frame through the graphics backend.
+//! Run the backend contract on a graphics card.
 //!
-//! `cargo run -p rendom-gpu --example seam -- --show` also lends and returns a window image.
+//! `cargo run -p rendom-gpu --example seam -- --show` includes the window cases.
 
 use raw_window_handle::HasWindowHandle;
-use rendom_gpu::backend::{Backend, Command, Input, Screen, Thing, Use};
-use rendom_gpu::{
-    BlendMode, CompareOp, Device, DeviceOptions, Error, Format, GraphicsPipelineDesc, ImageDesc,
-    Memory, Result,
-};
-use rendom_shader::{Compiler, ShaderSource, Stage};
-use std::time::Duration;
+use rendom_gpu::backend::Backend;
+use rendom_gpu::{Device, DeviceOptions, Error, Fault, Result};
 
-const SIZE: [u32; 2] = [16, 16];
-const PLACE: &str = r#"
-#include "rendom/accel.slang"
-struct Params { ShapeRef shape; };
-RENDOM_PUSH_CONSTANT ConstantBuffer<Params> params;
-RWStructuredBuffer<RayInstance> instances;
-[numthreads(1,1,1)]
-void main() {
-    place_instance(instances, 0, float3(1,0,0), float3(0,1,0), float3(0,0,1),
-                   0, params.shape, 0, 255, 0, InstanceOpacity::Opaque);
-}
-"#;
-const TRACE: &str = r#"
-RaytracingAccelerationStructure scene;
-RWStructuredBuffer<uint> hits;
-[numthreads(1,1,1)]
-void main() {
-    RayDesc ray = { float3(0,0,1), 0.0, float3(0,0,-1), 2.0 };
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
-    query.TraceRayInline(scene, RAY_FLAG_NONE, 255, ray);
-    while (query.Proceed()) {}
-    hits[0] = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 1 : 0;
-}
-"#;
-const VERTEX: &str = r#"
-float4 main(uint id : SV_VertexID) : SV_Position {
-    float2 xy = float2(id == 1 ? 3.0 : -1.0, id == 2 ? 3.0 : -1.0);
-    return float4(xy, 0.0, 1.0);
-}
-"#;
-const FRAGMENT: &str = r#"
-StructuredBuffer<uint> hits;
-float4 main() : SV_Target {
-    return hits[0] == 1 ? float4(0,1,0,1) : float4(1,0,0,1);
-}
-"#;
-
-fn frame<B: Backend>(backend: &B, window: Option<&dyn HasWindowHandle>) -> Result<()> {
-    let compiler = Compiler::new().target(backend.target());
-    let place = compiler.compile(&ShaderSource::text("seam_place.slang", PLACE))?;
-    let trace = compiler.compile(&ShaderSource::text("seam_trace.slang", TRACE))?;
-    let vertex =
-        compiler.compile(&ShaderSource::text("seam_vertex.slang", VERTEX).stage(Stage::Vertex))?;
-    let fragment = compiler
-        .compile(&ShaderSource::text("seam_pixel.slang", FRAGMENT).stage(Stage::Fragment))?;
-    let place = backend.make(Thing::Kernel(&place))?;
-    let trace = backend.make(Thing::Kernel(&trace))?;
-    let pipeline = backend.make(Thing::Pipeline(&GraphicsPipelineDesc {
-        name: "draw the result of the ray",
-        vertex: &vertex,
-        fragment: &fragment,
-        color_formats: &[Format::Rgba8],
-        depth_format: None,
-        samples: 1,
-        cull_back: false,
-        depth_test: false,
-        depth_write: false,
-        depth_compare: CompareOp::Always,
-        blend: BlendMode::None,
-    }))?;
-
-    let place_params = backend.slot(&place, "params")?;
-    let place_table = backend.slot(&place, "shape_table")?;
-    let place_instances = backend.slot(&place, "instances")?;
-    let trace_scene = backend.slot(&trace, "scene")?;
-    let trace_hits = backend.slot(&trace, "hits")?;
-    let draw_hits = backend.slot(&pipeline, "hits")?;
-
-    let positions = [[-1.0f32, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]];
-    let triangles = [0u32, 1, 2];
-    let buffer = |name, size, memory| backend.make(Thing::Buffer { name, size, memory });
-    let corners = buffer(
-        "triangle corners",
-        size_of_val(&positions) as u64,
-        Memory::Device,
-    )?;
-    let indices = buffer(
-        "triangle indices",
-        size_of_val(&triangles) as u64,
-        Memory::Device,
-    )?;
-    let hits = buffer("ray answer", 4, Memory::Device)?;
-    let desc = ImageDesc::new(SIZE[0], SIZE[1], Format::Rgba8);
-    let pixels = buffer("pixels", desc.bytes(), Memory::Readback)?;
-    let color = backend.make(Thing::Image {
-        name: "seam picture",
-        desc,
-    })?;
-    let instances = backend.make(Thing::Instances {
-        name: "one instance",
-        count: 1,
-    })?;
-    let shapes = [backend.make(Thing::Mesh {
-        name: "one triangle",
-        corners: &corners,
-        corner_count: 3,
-        indices: &indices,
-        triangles: 1,
-    })?];
-    let scene = backend.make(Thing::Scene {
-        name: "one shape",
-        count: 1,
-        shapes: &shapes,
-    })?;
-    let (table, references) = backend.shapes(&shapes)?;
-    let mut list = backend.begin()?;
-    macro_rules! record {
-        ($command:expr) => {
-            backend.record(&mut list, $command)
-        };
-    }
-    record!(Command::Stamp)?;
-    record!(Command::Upload {
-        to: &corners,
-        offset: 0,
-        bytes: bytemuck::cast_slice(&positions)
-    })?;
-    record!(Command::Upload {
-        to: &indices,
-        offset: 0,
-        bytes: bytemuck::cast_slice(&triangles)
-    })?;
-    for on in [&corners, &indices] {
-        record!(Command::Wait {
-            on,
-            from: Use::Upload,
-            to: Use::BuildInput
-        })?;
-    }
-    record!(Command::Build {
-        to: &shapes[0],
-        instances: None
-    })?;
-    record!(Command::Wait {
-        on: &shapes[0],
-        from: Use::BuildOutput,
-        to: Use::BuildInput
-    })?;
-    record!(Command::Wait {
-        on: &table,
-        from: Use::Upload,
-        to: Use::ShaderRead
-    })?;
-    record!(Command::Dispatch {
-        kernel: &place,
-        inputs: &[
-            (
-                place_params,
-                Input::Constants(bytemuck::bytes_of(&references[0]))
-            ),
-            (place_table, Input::Resource(&table)),
-            (place_instances, Input::Resource(&instances)),
-        ],
-        groups: [1; 3],
-    })?;
-    record!(Command::Wait {
-        on: &instances,
-        from: Use::ShaderWrite,
-        to: Use::BuildInput
-    })?;
-    record!(Command::Build {
-        to: &scene,
-        instances: Some((&instances, 1))
-    })?;
-    record!(Command::Wait {
-        on: &scene,
-        from: Use::BuildOutput,
-        to: Use::ShaderRead
-    })?;
-    record!(Command::Dispatch {
-        kernel: &trace,
-        inputs: &[
-            (trace_scene, Input::Resource(&scene)),
-            (trace_hits, Input::Resource(&hits))
-        ],
-        groups: [1; 3],
-    })?;
-    record!(Command::Wait {
-        on: &hits,
-        from: Use::ShaderWrite,
-        to: Use::ShaderRead
-    })?;
-    record!(Command::Draw {
-        pipeline: &pipeline,
-        inputs: &[(draw_hits, Input::Resource(&hits))],
-        color: &color,
-        size: SIZE,
-        vertices: 3
-    })?;
-    record!(Command::Wait {
-        on: &color,
-        from: Use::Color,
-        to: Use::CopyFrom
-    })?;
-    record!(Command::CopyToBuffer {
-        from: &color,
-        to: &pixels
-    })?;
-    record!(Command::Stamp)?;
-
-    let work = backend.submit(list)?;
-    let ticket = backend.ticket(&work);
-    for raw in [
-        corners, indices, hits, instances, table, scene, place, trace, pipeline,
-    ]
-    .into_iter()
-    .chain(shapes)
-    {
-        backend.free(raw);
-    }
-    if let Some(window) = window {
-        let size = (SIZE[0], SIZE[1]);
-        let mut screen = backend.screen(window, size)?;
-        let loan = screen.lend(size)?.ok_or_else(|| {
-            Error::new(
-                "seam.window",
-                "The window lent no image",
-                "Open a visible window.",
-            )
-        })?;
-        if !screen.show(loan, &color, ticket)? {
-            return Err(Error::new(
-                "seam.window",
-                "The window did not show the image",
-                "Keep the window visible during the check.",
-            ));
-        }
-        println!("Window returned its loan after ticket {}", ticket.number());
-    }
-    backend.wait(ticket, Duration::from_secs(5))?;
-    assert!(backend.done()?.includes(ticket));
-    assert_eq!(
-        backend
-            .answers(&work)?
-            .expect("finished ticket")
-            .stamps
-            .len(),
-        2
-    );
-    {
-        let bytes = backend.read(&pixels)?;
-        assert_eq!(bytes.len(), desc.bytes() as usize);
-        assert!(bytes.chunks_exact(4).all(|pixel| pixel == [0, 255, 0, 255]));
-    }
-    backend.free(pixels);
-    println!(
-        "{} green pixels in the rasterized ray result",
-        SIZE[0] * SIZE[1]
-    );
-    Ok(())
-}
+#[path = "seam/frame.rs"]
+mod frame;
 
 fn main() -> Result<()> {
     let show = std::env::args().any(|arg| arg == "--show");
@@ -276,10 +22,43 @@ fn main() -> Result<()> {
         None
     };
     #[cfg(windows)]
-    frame(&gpu, window.as_ref().map(|w| w as &dyn HasWindowHandle))?;
+    let mut screen = window
+        .as_ref()
+        .map(|w| gpu.screen(w, (frame::SIZE[0], frame::SIZE[1])))
+        .transpose()?;
     #[cfg(not(windows))]
-    frame(&gpu, None)?;
-    gpu.check()
+    let mut screen = None;
+
+    frame::frame(
+        &gpu,
+        screen.as_mut(),
+        |_, _| {},
+        |bytes| {
+            assert!(bytes.chunks_exact(4).all(|pixel| pixel == [0, 255, 0, 255]));
+        },
+    )?;
+    println!("Direct show, abandoned encoders, and both receipt-free readbacks passed");
+
+    if let Some(screen) = &mut screen {
+        let size = frame::SIZE;
+        gpu.inject(Fault::RefuseSwapchainAfterSemaphore);
+        assert_eq!(
+            screen.resize(size[0], size[1]).unwrap_err().code,
+            "gpu.out_of_memory"
+        );
+        assert_eq!(screen.image_count(), 0);
+        assert!(screen.resize(size[0], size[1])?);
+        gpu.check()?;
+        gpu.inject(Fault::LoseDeviceAtResize);
+        assert_eq!(
+            screen.resize(size[0], size[1]).unwrap_err().code,
+            "gpu.device_lost"
+        );
+        assert!(gpu.complaints().is_empty());
+    } else {
+        gpu.check()?;
+    }
+    Ok(())
 }
 
 #[cfg(windows)]

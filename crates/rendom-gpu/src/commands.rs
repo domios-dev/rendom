@@ -2,11 +2,12 @@ use crate::accel::{AccelInner, Kind};
 use crate::device::{Core, Fault, lock};
 use crate::graphics::GraphicsPipelineInner;
 use crate::kernel::{KernelInner, descriptor};
-use crate::memory::{BufferInner, ImageInner, Memory, Touched, Use, WHOLE, WRITES};
+use crate::memory::{BufferInner, ImageInner, Memory, Touched, Use, WHOLE};
 use crate::{Accel, Answers, Buffer, Device, Error, Image, Kernel, Result, Ticket};
 use ash::vk;
 use rendom_shader::ParamKind;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -46,8 +47,8 @@ pub(crate) enum BindingValues<'a> {
     Slots(&'a [Option<Binding>]),
 }
 
-impl BindingValues<'_> {
-    pub(crate) fn get(&self, index: usize, name: &str) -> Option<&Binding> {
+impl<'a> BindingValues<'a> {
+    pub(crate) fn get(&self, index: usize, name: &str) -> Option<&'a Binding> {
         match self {
             Self::Named(bindings) => bindings.iter().find(|(n, _)| *n == name).map(|(_, b)| b),
             Self::NamedDraw(bindings) => bindings.iter().find(|(n, _)| n == name).map(|(_, b)| b),
@@ -68,14 +69,16 @@ const MAX_FREE_COMMANDS: usize = 8;
 /// What a list uses, kept until the card has finished it.
 pub(crate) enum Held {
     Buffer(Use),
-    Image {
-        image: Arc<ImageInner>,
-        /// This list brings it into its layout.
-        first: bool,
-    },
     Accel(Arc<AccelInner>),
     Kernel(#[expect(dead_code, reason = "only kept alive")] Arc<KernelInner>),
     GraphicsPipeline(#[expect(dead_code, reason = "only kept alive")] Arc<GraphicsPipelineInner>),
+}
+
+struct ImageUse {
+    image: Arc<ImageInner>,
+    before: Touched,
+    after: Touched,
+    wrote: bool,
 }
 
 /// A list of work for the card. Whatever a command touches is waited for as needed: nobody writes a barrier.
@@ -95,6 +98,7 @@ pub struct Commands {
     pub(crate) keep: Vec<Held>,
     waits: Vec<crate::memory::Barrier>,
     images: Vec<vk::ImageMemoryBarrier2<'static>>,
+    image_uses: HashMap<vk::Image, ImageUse>,
 }
 
 /// A pending question stored with the submission that asks it.
@@ -165,7 +169,18 @@ impl Device {
                 return Err(core.error("start work", vk::Result::ERROR_DEVICE_LOST));
             }
             let queue = lock(&core.queue);
-            let value = core.next.load(SeqCst);
+            core.alive()?;
+            let committed = core.committed.load(SeqCst);
+            let value = crate::ticket::next_number(committed)?;
+            for use_ in c.image_uses.values() {
+                if !lock(&use_.image.touched).same_image_use(use_.before) {
+                    return Err(Error::new(
+                        "gpu.image_order",
+                        format!("'{}' changed while this list was recorded", use_.image.name),
+                        "Record and submit lists that share an image in queue order.",
+                    ));
+                }
+            }
             let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(c.cb)];
             let signal = [vk::SemaphoreSubmitInfo::default()
                 .semaphore(core.timeline)
@@ -174,20 +189,30 @@ impl Device {
             let info = [vk::SubmitInfo2::default()
                 .command_buffer_infos(&cbs)
                 .signal_semaphore_infos(&signal)];
-            core.next.store(value + 1, SeqCst);
+            core.issuing.store(value, SeqCst);
             core.dev
                 .queue_submit2(*queue, &info, vk::Fence::null())
                 .map_err(|r| {
-                    core.next.store(value, SeqCst);
+                    core.issuing.store(committed, SeqCst);
                     core.error("start work", r)
                 })?;
-            drop(queue);
+            for use_ in c.image_uses.values_mut() {
+                let mut state = lock(&use_.image.touched);
+                if use_.wrote {
+                    use_.after.last_image_write = value;
+                } else {
+                    use_.after.filled = state.filled;
+                }
+                *state = use_.after;
+            }
             let s = Arc::new(Submission {
                 ticket: core.tickets.at(value),
                 commands: Mutex::new(Some(c)),
                 answers: OnceLock::new(),
             });
             lock(&self.0.flying).push(s.clone());
+            core.committed.store(value, SeqCst);
+            drop(queue);
             Ok(s)
         }
     }
@@ -226,7 +251,7 @@ impl Device {
     /// Waits at most the given time for an issued ticket.
     pub fn wait_ticket(&self, ticket: Ticket, most: Duration) -> Result<()> {
         let core = &self.0.core;
-        if !core.tickets.at(core.next.load(SeqCst) - 1).includes(ticket) {
+        if !core.tickets.at(core.committed.load(SeqCst)).includes(ticket) {
             return Err(Error::new("gpu.ticket", "The device did not issue this ticket", "Use a ticket from a submitted list."));
         }
         core.alive()?;
@@ -234,13 +259,14 @@ impl Device {
             return Err(core.error("wait for a ticket", vk::Result::ERROR_DEVICE_LOST));
         }
         if self.done()?.includes(ticket) {
+            self.collect();
             return Ok(());
         }
         let (semaphores, values) = ([core.timeline], [ticket.number()]);
         let wait = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
         let nanos = u64::try_from(most.as_nanos()).unwrap_or(u64::MAX);
         match unsafe { core.dev.wait_semaphores(&wait, nanos) } {
-            Ok(()) if self.done()?.includes(ticket) => Ok(()),
+            Ok(()) if self.done()?.includes(ticket) => { self.collect(); Ok(()) },
             Ok(()) | Err(vk::Result::TIMEOUT) => Err(Error::new(
                 "gpu.timeout", "The ticket is still in flight", "Check completion again before reading its answers.",
             )),
@@ -311,6 +337,7 @@ impl Submission {
         };
         // first of all: whoever sees the readings may read and write the buffers at once
         c.keep.clear();
+        c.image_uses.clear();
         // Release oversized or burst upload arena buffers once the submission has completed.
         c.arena.retain(|b| b.size <= ARENA);
         c.arena.truncate(1);
@@ -355,6 +382,7 @@ impl Commands {
                 keep: vec![],
                 waits: vec![],
                 images: vec![],
+                image_uses: HashMap::new(),
             };
             c.cb = core
                 .dev
@@ -424,49 +452,14 @@ impl Commands {
         write: bool,
         new_layout: vk::ImageLayout,
     ) {
-        let mut t = lock(&i.0.touched);
-        let old_layout = t.layout;
-        let first = !std::mem::replace(&mut t.ready, true);
-        if old_layout != new_layout {
-            let (src_stage, src_access) = if old_layout == vk::ImageLayout::UNDEFINED {
-                (S::NONE, A::NONE)
-            } else {
-                (t.write.0 | t.read.0, t.write.1)
-            };
-            let range = vk::ImageSubresourceRange {
-                aspect_mask: i.0.desc.format.aspect(),
-                ..WHOLE
-            };
-            self.images.push(
-                vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(src_stage)
-                    .src_access_mask(src_access)
-                    .dst_stage_mask(stage)
-                    .dst_access_mask(access)
-                    .old_layout(old_layout)
-                    .new_layout(new_layout)
-                    .image(i.0.image)
-                    .subresource_range(range)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED),
-            );
-            t.layout = new_layout;
-            if write {
-                t.write = (stage, access & WRITES);
-                t.read = Default::default();
-                t.filled = true;
-            } else {
-                t.write = (stage, A::NONE);
-                t.read = (stage, access);
-            }
-        } else {
-            self.waits.extend(t.touch(stage, access, write));
-        }
-        drop(t);
-        self.keep.push(Held::Image {
-            image: i.0.clone(),
-            first,
+        let use_ = self.image_uses.entry(i.0.image).or_insert_with(|| {
+            let before = *lock(&i.0.touched);
+            ImageUse { image: i.0.clone(), before, after: before, wrote: false }
         });
+        let (wait, barrier) = use_.after.image_access(&i.0, stage, access, write, new_layout);
+        self.waits.extend(wait);
+        self.images.extend(barrier);
+        use_.wrote |= write;
     }
     fn touch_image(&mut self, i: &Image, stage: S, access: A, write: bool) {
         self.touch_image_layout(i, stage, access, write, vk::ImageLayout::GENERAL);
@@ -1364,14 +1357,6 @@ impl Drop for Commands {
         for h in &self.keep {
             match h {
                 Held::Buffer(u) => lock(&u.buffer.touched).doubt(),
-                Held::Image { image, first } => {
-                    let mut t = lock(&image.touched);
-                    t.doubt();
-                    if *first {
-                        (t.ready, t.filled) = (false, false);
-                        t.layout = vk::ImageLayout::UNDEFINED;
-                    }
-                }
                 Held::Accel(a) => {
                     lock(&a.touched).doubt();
                     if let Kind::Instances { shapes, .. } = &a.kind {

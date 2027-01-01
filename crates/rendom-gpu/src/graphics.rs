@@ -528,6 +528,7 @@ impl Commands {
         let core = self.core.clone();
         let gfx_stages = S::VERTEX_SHADER | S::FRAGMENT_SHADER;
         let mut prepared = Vec::with_capacity(draws.len());
+        let mut input_images = Vec::new();
 
         // Phase 1: validate, hold, allocate descriptors, update descriptors, and record barriers BEFORE begin_rendering.
         for (pipeline, bindings, geometry) in draws {
@@ -618,7 +619,7 @@ impl Commands {
                         } else {
                             vk::ImageLayout::GENERAL
                         };
-                        self.touch_image_layout(
+                        input_images.push((
                             img,
                             gfx_stages,
                             if storage {
@@ -628,7 +629,7 @@ impl Commands {
                             },
                             storage,
                             layout,
-                        );
+                        ));
                         done(write.image_info(&[vk::DescriptorImageInfo {
                             sampler: vk::Sampler::null(),
                             image_view: img.0.view,
@@ -742,6 +743,9 @@ impl Commands {
             });
         }
 
+        for (image, stage, access, write, layout) in input_images {
+            self.touch_image_layout(image, stage, access, write, layout);
+        }
         // Transition attachments into optimal render-target layouts.
         for att in colors {
             let access = if att.clear.is_some() {

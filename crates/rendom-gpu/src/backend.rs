@@ -88,7 +88,8 @@ pub enum Thing<'a, R> {
     Scene {
         name: &'a str,
         count: u32,
-        shapes: &'a [R],
+        /// The same table bound when the instances are placed.
+        shapes: &'a R,
     },
     Kernel(&'a Shader),
     Pipeline(&'a GraphicsPipelineDesc<'a>),

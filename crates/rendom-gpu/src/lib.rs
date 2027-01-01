@@ -9,7 +9,8 @@
 //! let gpu = Device::new(DeviceOptions::default())?;                  // one per process
 //! let kernel = gpu.kernel(&Compiler::new().compile(&ShaderSource::file("trace.slang"))?)?;
 //! let shape = gpu.unit_box()?;                                       // the shape of all pieces
-//! let scene = gpu.scene_accel("pieces", 100_000, &[shape.clone()])?; // room for them, built in the frame
+//! let shapes = gpu.upload_shapes(ShapeTable::from_shapes(vec![shape]))?;
+//! let scene = gpu.scene_accel("pieces", 100_000, &shapes)?;          // room for them, built in the frame
 //! let table = gpu.upload("table", &[1.0f32, 2.0])?;
 //! # Ok::<(), Error>(())
 //! ```
@@ -33,7 +34,10 @@ mod memory;
 mod swapchain;
 mod ticket;
 
-pub use accel::{Accel, Mesh, ShapeRef, ShapeTable, UNIT_BOX_SIDES};
+#[cfg(test)]
+extern crate self as rendom_gpu;
+
+pub use accel::{Accel, InstanceShapes, Mesh, ShapeRef, ShapeTable, UNIT_BOX_SIDES};
 pub use commands::{Binding, Commands, Filter, Submission};
 pub use device::{Device, DeviceInfo, DeviceOptions, Fault, Speed};
 pub use graphics::{
