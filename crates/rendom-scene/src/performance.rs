@@ -2,7 +2,7 @@
 
 use crate::{Scene, TableFile};
 use rendom_core::math::{Turn, Vec3};
-use rendom_core::{Digest, Error, Failure, FilmTime, Name, Strikes, Table, Tick, When};
+use rendom_core::{Digest, Error, Failure, FilmTime, Name, Place, Strikes, Table, Tick, When};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -239,9 +239,10 @@ pub struct Channel {
 #[derive(Debug)]
 pub struct Draft {
     id: SceneId,
-    scene: Scene,
+    scene: Arc<Scene>,
     time: FilmTime,
     folder: PathBuf,
+    source: Option<(String, BTreeMap<String, u32>)>,
 }
 
 impl Draft {
@@ -271,9 +272,10 @@ impl Draft {
         }
         Ok(Self {
             id,
-            scene,
+            scene: Arc::new(scene),
             time,
             folder: folder.to_owned(),
+            source: None,
         })
     }
 
@@ -293,6 +295,53 @@ impl Draft {
     /// The scene's input folder.
     pub fn folder(&self) -> &Path {
         &self.folder
+    }
+
+    /// The immutable geometry input also used by the finished snapshot.
+    pub fn shared_scene(&self) -> Arc<Scene> {
+        Arc::clone(&self.scene)
+    }
+
+    /// Retains the authored locations of declarations for performance diagnostics.
+    pub fn with_source(mut self, file: String, text: &str) -> Self {
+        self.source = Some((file, crate::read::scan_json_lines(text)));
+        self
+    }
+
+    /// The authored line, or the nearest enclosing entry after layout has been solved.
+    pub fn place(&self, path: &str) -> Place {
+        let Some((file, lines)) = &self.source else {
+            return Place { file: "scene.json".into(), line: 1 };
+        };
+        let mut path = path;
+        loop {
+            if let Some(line) = lines.get(path) {
+                return Place { file: file.clone(), line: *line };
+            }
+            let Some((parent, _)) = path.rsplit_once('/') else {
+                return Place { file: file.clone(), line: 1 };
+            };
+            path = parent;
+        }
+    }
+
+    /// Checks the authored writers together with the spans supplied by the performer.
+    pub fn check_writers(&self, strikes: &Strikes, performed: &[crate::WriterSpan]) -> Result<(), Error> {
+        let mut spans = crate::writers::existing_writers(&self.scene, Some(strikes))?;
+        for span in &mut spans {
+            let path = if self.scene.tracks.contains_key(&span.writer) {
+                format!("/tracks/{}", span.writer)
+            } else if let Some(index) = self.scene.links.iter().position(|link| link.name == span.writer) {
+                format!("/links/{index}")
+            } else if let Some(index) = self.scene.objects.iter().position(|object| object.name == span.who) {
+                format!("/objects/{index}/keys")
+            } else {
+                String::new()
+            };
+            span.place = Some(self.place(&path));
+        }
+        spans.extend_from_slice(performed);
+        crate::check_writers(&spans)
     }
 
     /// An act may depend on another act whose strike the performer has yet to supply.
@@ -317,6 +366,13 @@ impl Draft {
         })
     }
 
+    /// The base and solid box before publication, without reading unrelated cameras or tracks.
+    pub fn body_at(
+        &self, object: &crate::Object, strikes: &Strikes, tick: Tick, base: Option<Base>,
+    ) -> Result<crate::ObjectState, Error> {
+        crate::state::draft_body_at(object, strikes, tick, base)
+    }
+
     /// Combines the two strike sources and checks all dependent times against the resulting clock.
     pub fn finish(mut self, rows: Performance, made: Strikes) -> Result<Snapshot, Error> {
         check_scene_id(self.id, rows.of)?;
@@ -329,12 +385,8 @@ impl Draft {
                 ));
             }
         }
-        let mut spans = if self.scene.acts.is_empty() {
-            Vec::new()
-        } else {
-            crate::writers::existing_writers(&self.scene, Some(&self.time.strikes))?
-        };
-        for act in &self.scene.acts {
+        let mut spans = Vec::new();
+        for (index, act) in self.scene.acts.iter().enumerate() {
             let [starts, ends] = act_strikes(&act.name);
             let require = |name| {
                 made.get(name)
@@ -361,12 +413,12 @@ impl Draft {
                         layer,
                         ticks: start..end,
                         writer: act.name.clone(),
-                        place: None,
+                        place: Some(self.place(&format!("/acts/{index}"))),
                     }),
             );
         }
         if !self.scene.acts.is_empty() {
-            crate::check_writers(&spans)?;
+            self.check_writers(&self.time.strikes, &spans)?;
         }
         if let Some(error) = Error::all(self.scene.check_time(&self.time)) {
             return Err(error);
@@ -375,7 +427,7 @@ impl Draft {
         let rows = (!rows.shots.is_empty()).then(|| Arc::new(rows));
         Ok(Snapshot {
             id: self.id,
-            scene: Arc::new(self.scene),
+            scene: self.scene,
             time: Arc::new(self.time),
             folder: self.folder.into(),
             rows,
@@ -479,7 +531,7 @@ pub(crate) fn required_layers<'a>(
     Ok(required)
 }
 
-fn act_strikes(name: &Name) -> [Name; 2] {
+pub fn act_strikes(name: &Name) -> [Name; 2] {
     ["starts", "ends"].map(|edge| Name::new(&format!("{name}.{edge}")).expect("checked act name"))
 }
 
@@ -625,6 +677,11 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// The immutable geometry input shared with any prepared rigid geometry.
+    pub fn shared_scene(&self) -> Arc<Scene> {
+        Arc::clone(&self.scene)
+    }
+
     /// Prepares an authored film without calculating the identity of its scene contents.
     pub fn unperformed(scene: Scene, time: FilmTime, folder: &Path, rev: u64) -> Result<Self, Error> {
         if !scene.acts.is_empty() || !scene.scripts.is_empty() {

@@ -641,6 +641,17 @@ fn pose_on(
     Ok(pose)
 }
 
+pub(crate) fn draft_body_at(
+    object: &Object, strikes: &Strikes, tick: Tick, base: Option<Base>,
+) -> Result<ObjectState, Error> {
+    let pose = match base {
+        Some(base) => Pose { base: Some(base), goals: Vec::new() },
+        None => pose_on(object, strikes, tick, None, &[])?,
+    };
+    let space = space_with_pose(object, strikes, tick, &pose)?;
+    Ok(ObjectState { name: object.name.clone(), id: object.id(), pose, space })
+}
+
 fn space_with_pose(
     object: &Object, strikes: &Strikes, tick: Tick, pose: &Pose,
 ) -> Result<Result<WorldBox, Error>, Error> {

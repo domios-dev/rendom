@@ -1148,6 +1148,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rendom-act"
+version = "0.1.0"
+dependencies = [
+ "rendom-core",
+ "rendom-motion",
+ "rendom-scene",
+ "rendom-solid",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rendom-brush"
 version = "0.1.0"
 dependencies = [

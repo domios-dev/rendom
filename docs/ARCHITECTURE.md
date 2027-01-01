@@ -30,6 +30,7 @@ rendom-parts: rendom-core rendom-files rendom-scene rendom-layout
 rendom-letters: rendom-core rendom-files rendom-image
 rendom-mesh: rendom-core
 rendom-solid: rendom-core rendom-mesh rendom-scene
+rendom-act: rendom-core rendom-motion rendom-scene rendom-solid
 rendom-model: rendom-core rendom-files rendom-form rendom-mesh
 rendom-brush: rendom-core rendom-files rendom-image rendom-mesh rendom-model
 rendom-geometry: rendom-core rendom-gpu rendom-shader rendom-graph rendom-shading rendom-kit rendom-mesh
@@ -61,6 +62,7 @@ rendom-cli: rendom-core rendom-files rendom-form rendom-model rendom-brush rendo
 | `letters` | fonts/text -> distance layer, paths, points, framing & contrast checks | tracing | `letters.` |
 | `mesh` | glTF/glb loading into engine axes, alpha-cut classification, digest | tracing, look assignment | `mesh.` |
 | `solid` | rigid scene surfaces under a point, along a segment and in the path of a capsule | simulation, drawing | `solid.` |
+| `act` | ordered acts, step-by-step motion and immutable performance rows | drawing, script execution | `act.` `perform.` |
 | `model` | Static model simplification, UV charts, texture baking and projection | distance fields, scene rendering | `model.` |
 | `brush` | CPU brushes, stamps, watercolour washes, layers, semantic model painting, `tile/1` | GPU rendering, shot camera projection | `brush.` |
 | `paint` | paint over a shot: capture, edge alignment, taking light out, projection onto surfaces | brushes, tracing | `paint.` |
