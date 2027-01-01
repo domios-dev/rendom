@@ -1,0 +1,365 @@
+//! Answers where rigid solid surfaces are at a film tick.
+//!
+//! ```no_run
+//! # fn main() -> Result<(), rendom_core::Error> {
+//! use rendom_core::{Strikes, Tick};
+//! use rendom_scene::{Scene, state_at};
+//! use rendom_solid::{Solid, What};
+//! use std::path::Path;
+//!
+//! let scene = Scene::read_file("scene.json")?;
+//! let solid = Solid::prepare(&scene, Path::new("."))?;
+//! let state = state_at(&scene, &Strikes::default(), Tick(0))?;
+//! let floor = solid.at(&state).below([0.0, 0.0, 2.0], 3.0, What::Ground)?;
+//! println!("{floor:?}");
+//! # Ok(()) }
+//! ```
+
+mod mesh;
+
+use mesh::Triangles;
+use parry3d::bounding_volume::Aabb;
+use parry3d::math::Vector;
+use parry3d::partitioning::{Bvh, BvhBuildStrategy};
+use parry3d::query::{Ray, RayCast};
+use rendom_core::math::{Vec3, rotate, rotate_back, sub};
+use rendom_core::{Digest, Error, Failure, Name, ObjectId};
+use rendom_mesh::{Bytes, Mesh};
+use rendom_scene::{Build, FrameState, Scene, Seen, WorldBox};
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug)]
+pub enum What<'a> {
+    /// Upward-facing surfaces.
+    Ground,
+    /// Anything in the way, including floors and ceilings.
+    Walls,
+    /// Any surface of the named object.
+    Only(&'a Name),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Touch {
+    pub place: Vec3,
+    pub up: Vec3,
+    pub thing: ObjectId,
+    pub look: Option<Name>,
+}
+
+enum Shape {
+    Box,
+    Mesh {
+        mesh: usize,
+        looks: Vec<Option<Name>>,
+    },
+}
+
+struct Object {
+    row: usize,
+    id: ObjectId,
+    look: Option<Name>,
+    shape: Shape,
+}
+
+/// Geometry shared across moments. A mesh has one local tree for all its instances.
+pub struct Solid {
+    objects: Vec<Object>,
+    meshes: Vec<Triangles>,
+    names: BTreeMap<Name, Option<usize>>,
+    left_out: Vec<Name>,
+}
+
+#[derive(Clone, Copy)]
+enum Presence {
+    Absent,
+    Unavailable,
+    There(WorldBox),
+}
+
+/// Geometry at one evaluated film moment.
+pub struct Here<'a> {
+    solid: &'a Solid,
+    poses: Vec<Presence>,
+    rows: Vec<usize>,
+    tree: Bvh,
+}
+
+impl Solid {
+    pub fn prepare(scene: &Scene, folder: &Path) -> Result<Self, Error> {
+        let mut solid = Self {
+            objects: Vec::new(),
+            meshes: Vec::new(),
+            names: BTreeMap::new(),
+            left_out: Vec::new(),
+        };
+        let mut by_digest = HashMap::<Digest, Option<usize>>::new();
+        let mut checked = HashSet::new();
+        for (row, object) in scene.objects.iter().enumerate() {
+            if object.hidden || object.seen == Seen::Mirror {
+                solid.names.insert(object.name.clone(), None);
+                solid.left_out.push(object.name.clone());
+                continue;
+            }
+
+            let shape = match &object.build {
+                Build::Solid { .. } => Some(Shape::Box),
+                Build::Mesh {
+                    file,
+                    digest,
+                    parts,
+                    hang: None,
+                    ..
+                } => {
+                    let bytes = if checked.insert((file.as_str(), *digest)) {
+                        let bytes = Bytes::read(&folder.join(file))?;
+                        if rendom_mesh::digest(&bytes) != *digest {
+                            return Err(Error::new(
+                                Failure::Refused,
+                                "solid.mesh_changed",
+                                format!("mesh \"{file}\" has changed since it was added"),
+                                format!("check the mesh file on {}", object.name),
+                            ));
+                        }
+                        Some(bytes)
+                    } else {
+                        None
+                    };
+                    let index = match by_digest.entry(*digest) {
+                        std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let mesh =
+                                Mesh::of(bytes.as_ref().expect("first file for this digest"))?;
+                            *entry.insert(Triangles::new(mesh).map(|prepared| {
+                                let index = solid.meshes.len();
+                                solid.meshes.push(prepared);
+                                index
+                            }))
+                        }
+                    };
+                    index.map(|mesh| Shape::Mesh {
+                        mesh,
+                        looks: solid.meshes[mesh]
+                            .names
+                            .iter()
+                            .map(|names| names.iter().find_map(|name| parts.get(name)).cloned())
+                            .collect(),
+                    })
+                }
+                _ => None,
+            };
+            let index = shape.map(|shape| {
+                let index = solid.objects.len();
+                solid.objects.push(Object {
+                    row,
+                    id: object.id(),
+                    look: (object.look != rendom_scene::own_colours()).then(|| object.look.clone()),
+                    shape,
+                });
+                index
+            });
+            solid.names.insert(object.name.clone(), index);
+            if index.is_none() {
+                solid.left_out.push(object.name.clone());
+            }
+        }
+        for group in &scene.groups {
+            solid.names.insert(group.name.clone(), None);
+            solid.left_out.push(group.name.clone());
+        }
+        Ok(solid)
+    }
+
+    pub fn at<'a>(&'a self, state: &'a FrameState) -> Here<'a> {
+        let mut rows = Vec::with_capacity(self.objects.len());
+        let mut bounds = Vec::with_capacity(self.objects.len());
+        let poses = self
+            .objects
+            .iter()
+            .enumerate()
+            .map(|(index, object)| {
+                let at = state
+                    .objects
+                    .get(object.row)
+                    .filter(|at| at.id == object.id);
+                let Some(space) = at.and_then(|at| at.space().ok()) else {
+                    return Presence::Unavailable;
+                };
+                if space.size.contains(&0.0) {
+                    return Presence::Absent;
+                }
+                if !space
+                    .size
+                    .iter()
+                    .all(|side| side.is_finite() && *side > 0.0)
+                {
+                    return Presence::Unavailable;
+                }
+                let half = space.size.map(|side| side * 0.5);
+                let extent = matrix_extents(space, half);
+                let middle = Vector::from_array(space.middle);
+                rows.push(index);
+                bounds.push(Aabb::new(middle - extent, middle + extent));
+                Presence::There(space)
+            })
+            .collect();
+        Here {
+            solid: self,
+            poses,
+            rows,
+            tree: Bvh::from_leaves(BvhBuildStrategy::Binned, &bounds),
+        }
+    }
+
+    /// The named things with no prepared rigid geometry.
+    pub fn left_out(&self) -> &[Name] {
+        &self.left_out
+    }
+}
+
+fn matrix_extents(space: WorldBox, [x, y, z]: Vec3) -> Vector {
+    let rotate = |axis| Vector::from_array(rotate(space.turn, axis)).abs();
+    rotate([x, 0.0, 0.0]) + rotate([0.0, y, 0.0]) + rotate([0.0, 0.0, z])
+}
+
+impl Here<'_> {
+    pub fn below(&self, place: Vec3, most: f32, what: What<'_>) -> Result<Option<Touch>, Error> {
+        self.ray(place, [0.0, 0.0, -1.0], most, what)
+    }
+
+    pub fn between(&self, from: Vec3, to: Vec3, what: What<'_>) -> Result<Option<Touch>, Error> {
+        self.ray(from, sub(to, from), 1.0, what)
+    }
+
+    fn named(&self, what: What<'_>) -> Result<Option<usize>, Error> {
+        let What::Only(name) = what else {
+            return Ok(None);
+        };
+        let index = self.solid.names.get(name).ok_or_else(|| {
+            Error::new(
+                Failure::NotFound,
+                "solid.unknown",
+                format!("no thing named \"{name}\""),
+                "rendom scene show",
+            )
+        })?;
+        match index {
+            Some(index) if !matches!(self.poses[*index], Presence::Unavailable) => Ok(Some(*index)),
+            _ => Err(Error::new(
+                Failure::Refused,
+                "solid.cannot",
+                format!("\"{name}\" has no rigid surface available at this moment"),
+                format!("rendom scene show {name}"),
+            )),
+        }
+    }
+
+    fn ray(
+        &self,
+        from: Vec3,
+        way: Vec3,
+        most: f32,
+        what: What<'_>,
+    ) -> Result<Option<Touch>, Error> {
+        let named = self.named(what)?;
+        if !from.into_iter().chain(way).all(f32::is_finite) || !most.is_finite() || most < 0.0 {
+            return Err(bad_query(
+                "give finite points and a finite distance of at least zero",
+            ));
+        }
+        if way == [0.0; 3] {
+            return Ok(None);
+        }
+        let ray = Ray::new(from.into(), way.into());
+        let hit = match named {
+            Some(row) => self
+                .ray_object(row, &ray, most, what)
+                .map(|surface| (row, surface)),
+            None => {
+                let best = Cell::new(None::<(usize, Surface)>);
+                self.tree.cast_ray(&ray, most.next_up(), |leaf, limit| {
+                    let row = self.rows[leaf as usize];
+                    let surface = self.ray_object(row, &ray, most.min(limit), what)?;
+                    if surface.share < limit {
+                        best.set(Some((row, surface)));
+                    }
+                    Some(surface.share)
+                });
+                best.into_inner()
+            }
+        };
+        Ok(hit.map(|(row, surface)| self.touch(row, ray.point_at(surface.share), surface)))
+    }
+
+    fn ray_object(&self, row: usize, ray: &Ray, most: f32, what: What<'_>) -> Option<Surface> {
+        let Presence::There(space) = self.poses[row] else {
+            return None;
+        };
+        let local =
+            |v| Vector::from_array(rotate_back(space.turn, v)) / Vector::from_array(space.size);
+        let ray = Ray::new(
+            local(sub(ray.origin.into(), space.middle)),
+            local(ray.dir.into()),
+        );
+        match self.solid.objects[row].shape {
+            Shape::Box => {
+                let bounds = Aabb::from_half_extents(Vector::ZERO, Vector::splat(0.5));
+                let hit = bounds.cast_local_ray_and_get_normal(&ray, most, false)?;
+                let place = ray.point_at(hit.time_of_impact);
+                let normal = if place.dot(hit.normal) < 0.0 {
+                    -hit.normal
+                } else {
+                    hit.normal
+                };
+                Surface::new(hit.time_of_impact, normal, space, what, None)
+            }
+            Shape::Mesh { mesh, .. } => self.solid.meshes[mesh].ray(&ray, most, space, what),
+        }
+    }
+
+    fn touch(&self, row: usize, place: Vector, surface: Surface) -> Touch {
+        let object = &self.solid.objects[row];
+        let override_look = match (&object.shape, surface.part) {
+            (Shape::Mesh { looks, .. }, Some(part)) => looks[part].as_ref(),
+            _ => None,
+        };
+        Touch {
+            place: place.into(),
+            up: surface.up,
+            thing: object.id,
+            look: override_look.or(object.look.as_ref()).cloned(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Surface {
+    share: f32,
+    up: Vec3,
+    part: Option<usize>,
+}
+
+impl Surface {
+    fn new(
+        share: f32,
+        normal: Vector,
+        space: WorldBox,
+        what: What<'_>,
+        part: Option<usize>,
+    ) -> Option<Self> {
+        // Normals transform by inverse transpose under nonuniform scale.
+        let local = (normal / Vector::from_array(space.size)).normalize_or_zero();
+        let up = rotate(space.turn, local.into());
+        (!matches!(what, What::Ground) || up[2] > 0.0).then_some(Self { share, up, part })
+    }
+}
+
+fn bad_query(message: &str) -> Error {
+    Error::new(
+        Failure::Refused,
+        "solid.bad_query",
+        message,
+        "check the query dimensions",
+    )
+}
