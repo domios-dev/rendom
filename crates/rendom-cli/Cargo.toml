@@ -39,6 +39,7 @@ rendom-script = { path = "../rendom-script" }
 rendom-shader = { path = "../rendom-shader" }
 rendom-shading = { path = "../rendom-shading" }
 rendom-sim = { path = "../rendom-sim", features = ["solver"] }
+rendom-solid = { path = "../rendom-solid" }
 rendom-sheet = { path = "../rendom-sheet" }
 rendom-store = { path = "../rendom-store" }
 crc32fast = "1"

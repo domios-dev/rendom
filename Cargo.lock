@@ -1322,6 +1322,7 @@ dependencies = [
  "rendom-shading",
  "rendom-sheet",
  "rendom-sim",
+ "rendom-solid",
  "rendom-store",
  "serde",
  "serde_json",
@@ -1711,6 +1712,16 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "rendom-solid"
+version = "0.1.0"
+dependencies = [
+ "parry3d",
+ "rendom-core",
+ "rendom-mesh",
+ "rendom-scene",
 ]
 
 [[package]]

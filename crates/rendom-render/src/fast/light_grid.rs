@@ -8,6 +8,7 @@
 //! - Editing never waits for baking: moving a wall or lamp marks only affected zones `Stale` and
 //!   falls back seamlessly to live bounce until baked on request.
 
+use super::kernels::{NamedKernels, ShaderBatch};
 use crate::shaders::Shaders;
 use rendom_core::{Digest, Error, Failure, Name};
 use rendom_geometry::RasterData;
@@ -15,7 +16,6 @@ use rendom_gpu::{Buffer, Device, Kernel, Memory};
 use rendom_graph::{BufferId, Graph as Passes, PassBuilder};
 use rendom_look::{FastStage, Look};
 use rendom_scene::{Build, LightMode, LightZone, Object, Scene};
-use rendom_shader::ShaderSource;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -585,26 +585,26 @@ pub(crate) struct LightGrid {
 }
 
 impl LightGrid {
-    pub(crate) fn push_sources(
+    pub(super) fn push_sources(
         shaders: &Shaders,
         look: &Look<'_>,
-        batch: &mut Vec<ShaderSource>,
+        batch: &mut ShaderBatch,
     ) -> Result<(), Error> {
         let base = shaders.engine("fast/light_grid_bake.slang");
         let reloc = look.fast_shade_sources(base.clone().define("LG_PASS", 0))?;
         let bake = look.fast_shade_sources(base.clone().define("LG_PASS", 1))?;
         let smooth = look.fast_shade_sources(base.define("LG_PASS", 2))?;
-        batch.push(reloc[0].clone());
-        batch.push(bake[0].clone());
-        batch.push(smooth[0].clone());
+        batch.push("light grid relocate", reloc[0].clone());
+        batch.push("light grid bake", bake[0].clone());
+        batch.push("light grid smooth", smooth[0].clone());
         Ok(())
     }
 
-    pub(crate) fn take_kernels(compiled: &mut impl Iterator<Item = Kernel>) -> Self {
+    pub(super) fn take_kernels(compiled: &mut NamedKernels) -> Self {
         Self {
-            relocate: compiled.next().expect("light grid relocate"),
-            bake: compiled.next().expect("light grid bake"),
-            smooth: compiled.next().expect("light grid smooth"),
+            relocate: compiled.take("light grid relocate"),
+            bake: compiled.take("light grid bake"),
+            smooth: compiled.take("light grid smooth"),
             resident_key: Vec::new(),
             resident_header: LightGridHeaderGpu::default(),
             resident_sh: None,
