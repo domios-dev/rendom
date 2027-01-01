@@ -3,12 +3,13 @@ use crate::device::{Core, Fault, lock};
 use crate::graphics::GraphicsPipelineInner;
 use crate::kernel::{KernelInner, descriptor};
 use crate::memory::{BufferInner, ImageInner, Memory, Touched, Use, WHOLE, WRITES};
-use crate::{Accel, Buffer, Device, Error, Image, Kernel, Result};
+use crate::{Accel, Answers, Buffer, Device, Error, Image, Kernel, Result, Ticket};
 use ash::vk;
 use rendom_shader::ParamKind;
 use std::borrow::Cow;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 /// How a `SamplerState` reads a texture. Outside the picture the edge goes on unless wrapping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +70,7 @@ pub struct Commands {
     pool: vk::CommandPool,
     pub(crate) cb: vk::CommandBuffer,
     queries: vk::QueryPool,
+    packed: Vec<PackedSizes>,
     stamps: u32,
     descriptors: Vec<vk::DescriptorPool>,
     used_pools: usize,
@@ -79,8 +81,8 @@ pub struct Commands {
     images: Vec<vk::ImageMemoryBarrier2<'static>>,
 }
 
-/// The answers to [`Commands::packed_sizes`], once the list has been worked through.
-pub(crate) struct PackedSizes {
+/// A pending question stored with the submission that asks it.
+struct PackedSizes {
     core: Arc<Core>,
     pool: vk::QueryPool,
     count: u32,
@@ -104,9 +106,9 @@ impl Drop for PackedSizes {
 
 /// Work that was handed to the card.
 pub struct Submission {
-    value: u64,
+    ticket: Ticket,
     commands: Mutex<Option<Commands>>,
-    ticks: OnceLock<Result<Vec<u64>>>,
+    answers: OnceLock<Result<Answers>>,
 }
 
 impl Device {
@@ -127,6 +129,9 @@ impl Device {
     pub fn submit(&self, mut c: Commands) -> Result<Arc<Submission>> {
         let core = &self.0.core;
         core.alive()?;
+        if !Arc::ptr_eq(core, &c.core) {
+            return Err(Error::new("gpu.commands", "The list belongs to another device", "Submit it to its original device."));
+        }
         c.touch_host();
         if core.fault(Fault::BreakRule) {
             let b = core.buffer("broken rule", 16, Memory::Device)?;
@@ -162,9 +167,9 @@ impl Device {
                 })?;
             drop(queue);
             let s = Arc::new(Submission {
-                value,
+                ticket: core.tickets.at(value),
                 commands: Mutex::new(Some(c)),
-                ticks: OnceLock::new(),
+                answers: OnceLock::new(),
             });
             lock(&self.0.flying).push(s.clone());
             Ok(s)
@@ -178,19 +183,75 @@ impl Device {
 
     /// Waits for the work and gives the readings of the card's clock, one for each [`Commands::stamp`].
     pub fn wait(&self, s: &Submission, what: &str) -> Result<Vec<u64>> {
-        if s.ticks.get().is_none() {
-            self.0.core.wait(s.value, what)?;
+        Ok(self.wait_answers(s, what)?.stamps.clone())
+    }
+
+    pub fn wait_answers<'a>(&self, s: &'a Submission, what: &str) -> Result<&'a Answers> {
+        let core = &self.0.core;
+        if !core.tickets.at(u64::MAX).includes(s.ticket()) {
+            return Err(Error::new("gpu.ticket", "The ticket belongs to another device", "Ask the device that submitted the work."));
+        }
+        if s.answers.get().is_none() {
+            core.wait(s.value(), what)?;
+            let answers = self.ready_answers(s);
+            // Monotonic timeline semaphore: any earlier submission (e.g. async uploads) is now done too.
+            self.collect();
+            return answers;
+        }
+        self.ready_answers(s)
+    }
+
+    /// The last completed ticket, including every earlier one. This only polls the queue.
+    pub fn done(&self) -> Result<Ticket> {
+        let core = &self.0.core;
+        Ok(core.tickets.at(core.done()?))
+    }
+
+    /// Waits at most the given time for an issued ticket.
+    pub fn wait_ticket(&self, ticket: Ticket, most: Duration) -> Result<()> {
+        let core = &self.0.core;
+        if !core.tickets.at(core.next.load(SeqCst) - 1).includes(ticket) {
+            return Err(Error::new("gpu.ticket", "The device did not issue this ticket", "Use a ticket from a submitted list."));
+        }
+        core.alive()?;
+        if core.fault(Fault::LoseDeviceAtWait) {
+            return Err(core.error("wait for a ticket", vk::Result::ERROR_DEVICE_LOST));
+        }
+        if self.done()?.includes(ticket) {
+            return Ok(());
+        }
+        let (semaphores, values) = ([core.timeline], [ticket.number()]);
+        let wait = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
+        let nanos = u64::try_from(most.as_nanos()).unwrap_or(u64::MAX);
+        match unsafe { core.dev.wait_semaphores(&wait, nanos) } {
+            Ok(()) if self.done()?.includes(ticket) => Ok(()),
+            Ok(()) | Err(vk::Result::TIMEOUT) => Err(Error::new(
+                "gpu.timeout", "The ticket is still in flight", "Check completion again before reading its answers.",
+            )),
+            Err(error) => Err(core.error("wait for a ticket", error)),
+        }
+    }
+
+    /// Answers are available once the submission's ticket has been covered by [`Device::done`].
+    pub fn answers<'a>(&self, s: &'a Submission) -> Result<Option<&'a Answers>> {
+        if self.is_done(s)? {
+            self.ready_answers(s).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn ready_answers<'a>(&self, s: &'a Submission) -> Result<&'a Answers> {
+        if s.answers.get().is_none() {
             if let Some(c) = s.finish(&self.0.core) {
                 self.recycle_commands(c);
             }
-            // Monotonic timeline semaphore: any earlier submission (e.g. async uploads) is now done too.
-            self.collect();
         }
-        // whoever took the list has stored the readings before letting go of its lock
-        s.ticks
+        s.answers
             .get()
-            .cloned()
-            .unwrap_or_else(|| Err(self.0.core.error(what, vk::Result::NOT_READY)))
+            .ok_or_else(|| self.0.core.error("read the submission's answers", vk::Result::NOT_READY))?
+            .as_ref()
+            .map_err(Clone::clone)
     }
 
     pub(crate) fn recycle_commands(&self, c: Commands) {
@@ -202,13 +263,17 @@ impl Device {
 
     /// Has the card finished it?
     pub fn is_done(&self, s: &Submission) -> Result<bool> {
-        Ok(self.0.core.done()? >= s.value)
+        Ok(self.done()?.includes(s.ticket()))
     }
 }
 
 impl Submission {
+    pub fn ticket(&self) -> Ticket {
+        self.ticket
+    }
+
     pub(crate) fn value(&self) -> u64 {
-        self.value
+        self.ticket.number()
     }
 
     /// Only after the card has finished: reads the clock and gives the list back for new work.
@@ -234,12 +299,15 @@ impl Submission {
         c.arena.retain(|b| b.size <= ARENA);
         c.arena.truncate(1);
         // no WAIT flag: a missing reading means the work did not run to its end
-        self.ticks
-            .set(
-                r.map(|_| ticks)
-                    .map_err(|r| core.error("report its clock", r)),
-            )
-            .ok();
+        let answers = r.map_err(|r| core.error("report its clock", r)).and_then(|_| {
+            let mut packed_sizes = Vec::new();
+            for question in c.packed.drain(..) {
+                packed_sizes.extend(question.read()?);
+            }
+            Ok(Answers { stamps: ticks, packed_sizes })
+        });
+        c.packed.clear();
+        self.answers.set(answers).ok();
         Some(c)
     }
 }
@@ -262,6 +330,7 @@ impl Commands {
                 pool,
                 cb: vk::CommandBuffer::null(),
                 queries: vk::QueryPool::null(),
+                packed: vec![],
                 stamps: 0,
                 descriptors: vec![],
                 used_pools: 0,
@@ -898,8 +967,20 @@ impl Commands {
     }
 
     /// Asks how large structures are without gaps, after they were built in this list.
-    pub(crate) fn packed_sizes(&mut self, of: &[Accel]) -> Result<PackedSizes> {
+    pub(crate) fn packed_sizes(&mut self, of: &[Accel]) -> Result<()> {
+        if of.is_empty() {
+            return Ok(());
+        }
+        let kind = vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
+        let core = self.core.clone();
+        let count = of.len() as u32;
+        let handles: Vec<_> = of.iter().map(|accel| accel.0.handle).collect();
+        let info = vk::QueryPoolCreateInfo::default().query_type(kind).query_count(count);
+        let pool = unsafe { core.dev.create_query_pool(&info, None) }
+            .map_err(|r| core.error("prepare a question about ray structures", r))?;
+        self.packed.push(PackedSizes { core: core.clone(), pool, count });
         for accel in of {
+            self.keep.push(Held::Accel(accel.0.clone()));
             self.touch(
                 &accel.0.touched,
                 S::ACCELERATION_STRUCTURE_BUILD_KHR,
@@ -908,20 +989,11 @@ impl Commands {
             );
         }
         self.flush();
-        let kind = vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
-        let core = self.core.clone();
-        let count = of.len() as u32;
-        let handles: Vec<_> = of.iter().map(|accel| accel.0.handle).collect();
         unsafe {
-            let info = vk::QueryPoolCreateInfo::default().query_type(kind).query_count(count);
-            let pool = core
-                .dev
-                .create_query_pool(&info, None)
-                .map_err(|r| core.error("prepare a question about ray structures", r))?;
             core.dev.reset_query_pool(pool, 0, count);
             core.accel.cmd_write_acceleration_structures_properties(self.cb, &handles, kind, pool, 0);
-            Ok(PackedSizes { core, pool, count })
         }
+        Ok(())
     }
 
     /// Writes a structure into a smaller one without its gaps.

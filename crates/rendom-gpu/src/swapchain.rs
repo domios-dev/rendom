@@ -5,10 +5,11 @@
 
 use crate::device::{Core, lock};
 use crate::memory::WHOLE;
-use crate::{Device, Error, Image, Result};
+use crate::{Device, Error, Image, Result, Ticket};
 use ash::{khr, vk};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 
 type S = vk::PipelineStageFlags2;
 type A = vk::AccessFlags2;
@@ -25,6 +26,16 @@ struct FrameSync {
     /// Keeps the presented GPU image alive until `in_flight` completes on the card.
     kept_src: Option<Image>,
     kept_overlays: Vec<Image>,
+}
+
+/// One image lent by a window. Showing it returns it to that window.
+pub struct LentImage(Arc<()>);
+
+struct Loan {
+    token: Weak<()>,
+    index: u32,
+    suboptimal: bool,
+    size: (u32, u32),
 }
 
 /// Native Vulkan swapchain attached to a window handle.
@@ -45,6 +56,7 @@ pub struct Swapchain {
     frame_slot: usize,
     /// Indexed by acquired `image_index` so no present semaphore is reused while still queued.
     render_finished: Vec<vk::Semaphore>,
+    loan: Option<Loan>,
 }
 
 /// How the picture is placed within the client area.
@@ -69,7 +81,7 @@ impl Device {
     /// When `uncapped` is `true`, prefers `IMMEDIATE` then `MAILBOX` then `FIFO`; otherwise `FIFO`.
     pub fn swapchain(
         &self,
-        window: &impl HasWindowHandle,
+        window: &(impl HasWindowHandle + ?Sized),
         width: u32,
         height: u32,
         uncapped: bool,
@@ -129,6 +141,7 @@ impl Device {
             frames: Vec::with_capacity(MAX_FRAMES),
             frame_slot: 0,
             render_finished: Vec::new(),
+            loan: None,
         };
 
         for _ in 0..MAX_FRAMES {
@@ -326,6 +339,18 @@ impl Swapchain {
             caps.current_transform
         };
 
+        // Consume an unreturned acquire semaphore before reusing its frame slot.
+        if self.loan.is_some() {
+            let available = self.frames[self.frame_slot].image_available;
+            let wait = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(available)
+                .stage_mask(S::ALL_COMMANDS)];
+            let submit = [vk::SubmitInfo2::default().wait_semaphore_infos(&wait)];
+            let queue = lock(&core.queue);
+            unsafe { core.dev.queue_submit2(*queue, &submit, vk::Fence::null()) }
+                .map_err(|r| core.error("return the window's loan before resize", r))?;
+            self.loan = None;
+        }
         // Wait for all in-flight swapchain work before retiring the old swapchain and semaphores.
         unsafe {
             let _ = core.dev.device_wait_idle();
@@ -420,18 +445,36 @@ impl Swapchain {
         bottom_space: u32,
         background: [u8; 3],
     ) -> Result<bool> {
+        let Some(image) = self.lend(window_size)? else {
+            return Ok(false);
+        };
+        self.show_view(image, src, overlays, viewport, bottom_space, background)
+    }
+
+    /// Borrows the next drawable image. A minimized window or an outstanding loan has no image to lend.
+    pub fn lend(&mut self, window_size: (u32, u32)) -> Result<Option<LentImage>> {
         let core = self.core.clone();
         core.alive()?;
         if window_size.0 == 0 || window_size.1 == 0 {
-            return Ok(false);
+            return Ok(None);
         }
         if self.swapchain == vk::SwapchainKHR::null()
             || self.extent.width != window_size.0
             || self.extent.height != window_size.1
         {
             if !self.recreate(window_size.0, window_size.1)? {
-                return Ok(false);
+                return Ok(None);
             }
+        }
+
+        let token = Arc::new(());
+        if let Some(loan) = &mut self.loan {
+            if loan.token.strong_count() != 0 {
+                return Ok(None);
+            }
+            // A dropped loan can be lent again without acquiring another image.
+            loan.token = Arc::downgrade(&token);
+            return Ok(Some(LentImage(token)));
         }
 
         let slot = self.frame_slot;
@@ -457,7 +500,7 @@ impl Swapchain {
             Ok(pair) => pair,
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 if !self.recreate(window_size.0, window_size.1)? {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 match unsafe {
                     self.swapchain_loader.acquire_next_image(
@@ -468,20 +511,49 @@ impl Swapchain {
                     )
                 } {
                     Ok(pair) => pair,
-                    Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(false),
+                    Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(None),
                     Err(r) => return Err(core.error("acquire swapchain image", r)),
                 }
             }
             Err(r) => return Err(core.error("acquire swapchain image", r)),
         };
 
-        // Only reset the fence after acquire succeeds so a failed acquire never deadlocks wait_for_fences.
-        unsafe {
-            core.dev
-                .reset_fences(&[fence])
-                .map_err(|r| core.error("reset swapchain frame fence", r))?;
-        }
+        self.loan = Some(Loan {
+            token: Arc::downgrade(&token),
+            index: image_index,
+            suboptimal: acquire_suboptimal,
+            size: window_size,
+        });
+        Ok(Some(LentImage(token)))
+    }
 
+    /// Returns a borrowed image to the window with the contents of `src`, after issued work.
+    pub fn show(&mut self, image: LentImage, src: &Image, after: Ticket) -> Result<bool> {
+        let issued = self.core.next.load(Ordering::SeqCst) - 1;
+        if !self.core.tickets.at(issued).includes(after) {
+            return Err(Error::new("gpu.ticket", "The window cannot show after that ticket", "Submit the frame to the window's device."));
+        }
+        self.show_view(image, src, &[], Viewport::Fit, 0, [0; 3])
+    }
+
+    fn show_view(
+        &mut self,
+        image: LentImage,
+        src: &Image,
+        overlays: &[Overlay<'_>],
+        viewport: Viewport,
+        bottom_space: u32,
+        background: [u8; 3],
+    ) -> Result<bool> {
+        let core = self.core.clone();
+        core.alive()?;
+        let loan = self.loan.as_ref().filter(|loan| {
+            loan.token.as_ptr() == Arc::as_ptr(&image.0)
+        }).ok_or_else(|| Error::new("gpu.image_loan", "The window did not lend this image", "Borrow a new image from this window."))?;
+        let (image_index, acquire_suboptimal, window_size) = (loan.index, loan.suboptimal, loan.size);
+        let slot = self.frame_slot;
+        let fence = self.frames[slot].in_flight;
+        let image_available = self.frames[slot].image_available;
         let swap_img = self.images[image_index as usize];
         let render_done = self.render_finished[image_index as usize];
         let src_desc = src.desc();
@@ -752,6 +824,9 @@ impl Swapchain {
                 .command_buffer_infos(&cbs)
                 .signal_semaphore_infos(&signal)];
             core.dev
+                .reset_fences(&[fence])
+                .map_err(|r| core.error("reset swapchain frame fence", r))?;
+            core.dev
                 .queue_submit2(*queue, &submit, fence)
                 .map_err(|r| core.error("submit swapchain blit", r))?;
 
@@ -765,6 +840,7 @@ impl Swapchain {
             self.swapchain_loader.queue_present(*queue, &present_info)
         };
 
+        self.loan = None;
         self.frame_slot = (self.frame_slot + 1) % MAX_FRAMES;
 
         match present_res {

@@ -30,6 +30,7 @@ mod graphics;
 mod kernel;
 mod memory;
 mod swapchain;
+mod ticket;
 
 pub use accel::{Accel, Instance, Mesh, ShapeRef, ShapeTable, UNIT_BOX_SIDES};
 pub use commands::{Binding, Commands, Filter, Submission};
@@ -41,4 +42,5 @@ pub use graphics::{
 pub use kernel::Kernel;
 pub use memory::{Buffer, Bytes, Format, Image, ImageDesc, Memory};
 pub use rendom_shader::{Error, Place, Result};
-pub use swapchain::{Overlay, Swapchain, Viewport};
+pub use swapchain::{LentImage, Overlay, Swapchain, Viewport};
+pub use ticket::{Answers, Ticket, TicketQueue};

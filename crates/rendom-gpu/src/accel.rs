@@ -249,13 +249,12 @@ impl Device {
         for accel in loose {
             commands.build(accel, None)?;
         }
-        let sizes = commands.packed_sizes(loose)?;
+        commands.packed_sizes(loose)?;
         let work = self.submit(commands)?;
-        self.wait(&work, "build meshes")?;
-        let sizes = sizes.read()?;
+        let sizes = &self.wait_answers(&work, "build meshes")?.packed_sizes;
         let mut packed = Vec::new();
         let mut commands = self.commands()?;
-        for (from, size) in loose.iter().zip(sizes) {
+        for (from, &size) in loose.iter().zip(sizes) {
             let store = core.buffer(from.name(), size, Memory::Device)?;
             let to = self.accel_in(from.name(), Kind::Packed, store, size, None)?;
             commands.pack(from, &to);
