@@ -15,6 +15,7 @@ mod player;
 mod prefetch;
 mod present;
 mod range;
+mod sound;
 mod style;
 mod timeline;
 mod together;

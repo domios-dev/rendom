@@ -24,6 +24,7 @@ use crate::commands::cache::raster::Form;
 
 use super::panels::Panels;
 use super::present::{Present, Presenter};
+use super::sound::Sound;
 use super::style::look::INFORMATION_MS;
 use super::timeline::{
     Choice, Controls, DirtyBar, Inspector, KeyInspector, Layout, Panel, SupersededAction,
@@ -1125,109 +1126,7 @@ fn save_error(error: &Error, path: &str) -> String {
     format!("{place} · {message}")
 }
 
-struct Sound {
-    player: rendom_sound::Player,
-    sent: Option<(Instant, f32, bool)>,
-    trace: bool,
-    synced: bool,
-    volume: f32,
-    paused: bool,
-    last_frame: u32,
-}
-
-impl Sound {
-    fn open(asked: &Asked) -> Option<Self> {
-        let path = asked.sound.clone()?;
-        let volume = placement_path()
-            .and_then(|path| std::fs::read_to_string(path.with_file_name("play-volume.json")).ok())
-            .and_then(|v| serde_json::from_str::<f32>(&v).ok())
-            .unwrap_or(1.)
-            .clamp(0., 1.);
-        Some(Self {
-            volume,
-            paused: false,
-            last_frame: 0,
-            player: rendom_sound::Player::open(path),
-            sent: None,
-            trace: std::env::var_os("RENDOM_SOUND_TRACE").is_some(),
-            synced: false,
-        })
-    }
-
-    fn sync(&mut self, clock: &mut PlayClock) {
-        let Some((volume, muted)) = clock.monitor else {
-            return;
-        };
-        let id = clock.transport_epoch;
-        if self.sent != Some((id, volume, muted)) {
-            let (first, last) = clock.range();
-            let paused = clock.is_paused();
-            let scrub = paused
-                && self.sent.is_some_and(|(previous, _, _)| previous != id)
-                && (self.paused || clock.current_frame() != self.last_frame);
-            let frame = if paused {
-                clock.current_frame()
-            } else {
-                clock.frame_for_slot(clock.anchor_slot)
-            };
-            self.player.set(
-                id,
-                rendom_sound::Transport {
-                    first,
-                    last,
-                    frame,
-                    fps: clock.fps,
-                    speed: clock.speed,
-                    looping: clock.looping,
-                    paused,
-                    scrub,
-                },
-                if muted { 0. } else { volume },
-            );
-            if self.sent.is_none_or(|(previous, _, _)| previous != id) {
-                self.synced = false;
-            }
-            self.paused = paused;
-            self.sent = Some((id, volume, muted));
-        }
-        self.last_frame = clock.current_frame();
-        if let Some(anchor) = self.player.anchor(id) {
-            clock.anchor_wall = anchor;
-            self.synced = true;
-        }
-    }
-
-    fn shown(&self, clock: &PlayClock, frame: u32, at: Instant) {
-        if self.trace && self.synced && !clock.paused {
-            let position = clock.anchor_slot as f64
-                + at.saturating_duration_since(clock.anchor_wall)
-                    .as_secs_f64()
-                    * clock.fps
-                    * clock.speed;
-            let len = clock.playback_len() as f64;
-            let offset = (position + clock.range().0 as f64 - frame as f64 + len / 2.)
-                .rem_euclid(len)
-                - len / 2.;
-            eprintln!(
-                "sound-sync {frame} {position:.4} {:.3}",
-                1000. * offset / clock.fps
-            );
-        }
-    }
-    fn finish(self, clock: &PlayClock) {
-        self.player.finish();
-        if let Some((volume, _)) = clock.monitor
-            && let Some(path) = placement_path()
-        {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(path.with_file_name("play-volume.json"), volume.to_string());
-        }
-    }
-}
-
-fn placement_path() -> Option<PathBuf> {
+pub(super) fn placement_path() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(|dir| PathBuf::from(dir).join("rendom").join("play-window.json"))
 }
