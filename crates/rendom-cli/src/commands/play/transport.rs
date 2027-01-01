@@ -2,37 +2,6 @@
 
 use std::time::{Duration, Instant};
 
-/// Changes cadence only after a sustained change in foreground work.
-#[derive(Default)]
-pub(super) struct Cadence {
-    every_other: bool,
-    alike: u8,
-}
-
-impl Cadence {
-    pub fn observe(&mut self, work_ms: f64, interval_ms: f64) {
-        let moving_toward_switch = if self.every_other {
-            work_ms < 0.9 * interval_ms
-        } else {
-            work_ms > interval_ms
-        };
-        self.alike = if moving_toward_switch {
-            self.alike + 1
-        } else {
-            0
-        };
-        let threshold = if self.every_other { 24 } else { 8 };
-        if self.alike >= threshold {
-            self.every_other = !self.every_other;
-            self.alike = 0;
-        }
-    }
-
-    pub fn stride(&self) -> u64 {
-        1 + u64::from(self.every_other)
-    }
-}
-
 /// Pure film-time playback clock with strict real-time pacing and explicit frame-drop accounting.
 ///
 /// Guarantees that playback never runs slower than film time: whenever drawing takes longer than
@@ -216,15 +185,6 @@ impl PlayClock {
 
     /// Choose the slot for the expected presentation instant, keeping the stop time on wall time.
     pub(super) fn next_action_at(&mut self, now: Instant, seen_at: Instant) -> NextAction {
-        self.next_action_stride(now, seen_at, 1)
-    }
-
-    pub(super) fn next_action_stride(
-        &mut self,
-        now: Instant,
-        seen_at: Instant,
-        stride: u64,
-    ) -> NextAction {
         if let Some(limit) = self.limit {
             let end_wall = self.play_start + limit;
             if now >= end_wall {
@@ -241,7 +201,7 @@ impl PlayClock {
                 } else {
                     now_slot
                 };
-                prev + predicted.saturating_sub(prev).max(1).div_ceil(stride) * stride
+                predicted.max(prev + 1)
             }
         };
         if !self.looping && target_slot >= self.playback_len() {
@@ -512,32 +472,5 @@ mod tests {
             panic!("expected the next picture");
         };
         assert_eq!(slot, 3);
-    }
-
-    #[test]
-    fn sustained_slow_work_uses_an_even_two_slot_cadence() {
-        let start = Instant::now();
-        let mut clock = PlayClock::new(0, 100, 24.0, true, None, start);
-        clock.mark_first_shown(start);
-        let mut cadence = Cadence::default();
-        for _ in 0..7 {
-            cadence.observe(45.0, 1000.0 / 24.0);
-        }
-        assert_eq!(cadence.stride(), 1);
-        cadence.observe(45.0, 1000.0 / 24.0);
-        assert_eq!(cadence.stride(), 2);
-        for expected in [2, 4, 6] {
-            let NextAction::Draw { slot, .. } =
-                clock.next_action_stride(start, start, cadence.stride())
-            else {
-                panic!("expected a picture")
-            };
-            assert_eq!(slot, expected);
-            clock.requested(slot);
-        }
-        for _ in 0..24 {
-            cadence.observe(25.0, 1000.0 / 24.0);
-        }
-        assert_eq!(cadence.stride(), 1);
     }
 }

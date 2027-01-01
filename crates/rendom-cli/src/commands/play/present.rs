@@ -37,17 +37,6 @@ pub(super) struct Shown {
 struct Mailbox {
     next: Option<Present>,
     closing: bool,
-    presenting: bool,
-}
-
-struct Presenting<'a>(Option<&'a Mutex<Mailbox>>);
-
-impl Drop for Presenting<'_> {
-    fn drop(&mut self) {
-        if let Some(mail) = self.0 {
-            mail.lock().expect("present mailbox").presenting = false;
-        }
-    }
 }
 
 pub(super) struct Presenter {
@@ -80,9 +69,7 @@ impl Presenter {
                         break;
                     }
                     let job = inbox.next.take().expect("picture to present");
-                    inbox.presenting = gate.is_some();
                     drop(inbox);
-                    let _presenting = Presenting(gate.as_ref().map(|_| lock));
                     let start = Instant::now();
                     let mut reading = None;
                     if let Some((gate, monitor)) = gate.as_ref().zip(monitor.as_ref()) {
@@ -125,14 +112,8 @@ impl Presenter {
                             let at = Instant::now();
                             let elapsed = at - start;
                             if let Some(submitted) = job.submitted {
-                                trace::event(
-                                    "present",
-                                    format_args!(
-                                        "queue_ms={:.3} call_ms={:.3}",
-                                        trace::millis(start - submitted),
-                                        trace::millis(elapsed)
-                                    ),
-                                );
+                                trace::event("present", format_args!("queue_ms={:.3} call_ms={:.3}",
+                                    trace::millis(start - submitted), trace::millis(elapsed)));
                             }
                             if gate.is_some() {
                                 present_time = (present_time * 7 + elapsed) / 8;
@@ -172,11 +153,6 @@ impl Presenter {
         let (lock, wake) = &*self.mail;
         lock.lock().expect("present mailbox").next = Some(job);
         wake.notify_one();
-    }
-
-    pub fn busy(&self) -> bool {
-        let mail = self.mail.0.lock().expect("present mailbox");
-        mail.presenting || mail.next.is_some()
     }
 
     pub fn request_stop(&self) {
