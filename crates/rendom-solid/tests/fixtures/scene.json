@@ -23,7 +23,7 @@
       "build": {
         "kind": "mesh",
         "file": "portal.gltf",
-        "digest": "3fac5cb3ea7c18503ff3d0a8d535eb57886b8d283c703379454aabb4e4f83442"
+        "digest": "f3710c08d5a878ff7e8b47a600ba4557f8f83285390b44629a2ef6695958d29d"
       }
     },
     {
@@ -42,7 +42,7 @@
       "build": {
         "kind": "mesh",
         "file": "portal.gltf",
-        "digest": "3fac5cb3ea7c18503ff3d0a8d535eb57886b8d283c703379454aabb4e4f83442"
+        "digest": "f3710c08d5a878ff7e8b47a600ba4557f8f83285390b44629a2ef6695958d29d"
       },
       "yaw": 28,
       "keys": [
@@ -81,7 +81,7 @@
       "build": {
         "kind": "mesh",
         "file": "screen.gltf",
-        "digest": "bd2d7db4655a5386dc75904bfd35c450150c4fd8107fb8b76e9cca1ed6cd0a08"
+        "digest": "f78be50d0b188d6b2fec6322ed702229b02354fefcb0737461ec9346c583257e"
       },
       "yaw": -8
     },
@@ -101,7 +101,7 @@
       "build": {
         "kind": "mesh",
         "file": "portal.gltf",
-        "digest": "3fac5cb3ea7c18503ff3d0a8d535eb57886b8d283c703379454aabb4e4f83442"
+        "digest": "f3710c08d5a878ff7e8b47a600ba4557f8f83285390b44629a2ef6695958d29d"
       }
     },
     {

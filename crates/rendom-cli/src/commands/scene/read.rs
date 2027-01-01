@@ -67,7 +67,7 @@ pub fn check(words: &Words) -> Answer {
     let mut errors = report.errors;
     errors.extend(laid.old.iter().map(|job| job.why.clone()));
     if let Some(time) = &time {
-        errors.extend(laid.solved.scene.check_time(time));
+        errors.extend(laid.solved.scene.check_awaiting_acts(time));
     }
     let field_warning = crate::commands::speed::solid_field_warning(&laid.solved.scene, &path);
     if let Some(error) = Error::all(errors) {

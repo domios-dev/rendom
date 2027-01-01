@@ -14,7 +14,9 @@ use rendom_layout::{
 use rendom_render::{Film, Quality, Renderer};
 use rendom_scene::{CameraKey, FrameState, Scene, state_at};
 use rendom_sheet::canvas::{Canvas, image_to_srgb_rgb8_bytes};
-use rendom_solid::{Capsule, Solid, What};
+use rendom_solid::{Capsule, What};
+#[cfg(test)]
+use rendom_solid::Solid;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -938,10 +940,11 @@ fn probe_solid(words: &Words) -> Answer {
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let snapshot = load::snapshot(&loaded.scene, &time, folder, Some(&path))?;
+    let (snapshot, solid) = load::with_solid(&loaded.scene, &time, folder, Some(&path))?;
     let film = snapshot.film();
+    let time = film.time;
     let tick = match words.get("--at") {
-        Some(at) => moment(at, Some(&time))?.resolve(&time.strikes)?,
+        Some(at) => moment(at, Some(time))?.resolve(&time.strikes)?,
         None => film
             .scene
             .shots
@@ -951,7 +954,6 @@ fn probe_solid(words: &Words) -> Answer {
             .unwrap_or(Tick(0)),
     };
     let state = film.state_at(tick)?;
-    let solid = Solid::prepare(&snapshot)?;
     let here = solid.at(film, &state)?;
     let mut share = None;
     let touch = match body {

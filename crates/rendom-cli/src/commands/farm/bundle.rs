@@ -496,6 +496,27 @@ pub fn collect_scene_bundle(scene_path: &Path, explicit_time: Option<&Path>) -> 
         files.insert(rel, (abs, sha));
     }
 
+    let carries_performance = ["acts", "scripts"].into_iter()
+        .any(|key| data[key].as_array().is_some_and(|items| !items.is_empty()));
+    if carries_performance {
+        let (snapshot, _, clock) = crate::load::snapshot_file(&scene_abs, explicit_time, "rendom farm")?;
+        let home = rendom_act::home(&scene_abs);
+        let source = home.join("farm").join(snapshot.id().digest.to_string());
+        let target = home.join("frozen");
+        for file in rendom_act::freeze(&snapshot, &clock.time, &source)? {
+            let name = file.file_name().expect("frozen snapshot filename");
+            let path = target.join(name);
+            let rel = path.strip_prefix(&scene_dir).expect("frozen snapshot inside the scene")
+                .to_string_lossy().replace('\\', "/");
+            if files.contains_key(&rel) {
+                return Err(Error::new(Failure::Refused, "perform.wrong_snapshot",
+                    format!("scene asset {rel} occupies a frozen snapshot path"),
+                    "move the scene asset out of the performance folder"));
+            }
+            files.insert(rel, (file.clone(), sha256_file_hex(&file)?));
+        }
+    }
+
     Ok(SceneBundle {
         scene_dir,
         rel_scene,
@@ -516,6 +537,51 @@ mod tests {
         let err = collect_scene_bundle(&sc, None).unwrap_err();
         assert_eq!(err.code, "farm.missing_asset");
         assert!(err.message.contains("shaders/missing.slang"));
+    }
+
+    #[test]
+    fn bundle_loads_frozen_rows_in_an_empty_node_folder() {
+        let local = tempfile::tempdir().unwrap();
+        let node = tempfile::tempdir().unwrap();
+        let path = local.path().join("scene.json");
+        let text = serde_json::json!({
+            "schema":"rendom.scene/1", "name":"work", "frame":[9,16], "seed":1,
+            "objects":[{"name":"box","class":"block","size":[0.4,0.4,0.4],"at":[0,0,0.2],"look":"plain"}],
+            "looks":{"plain":{"kind":"material.plain"}},
+            "shots":[{"name":"s1","from":0,"to":4,
+                "camera":[{"at":0,"pos":[1,-5,2],"target":[1,0,0.2],"vfov":40}]}],
+            "acts":[{"name":"glide","who":"box","do":"walk_to","from":0,"to":[2,0,0.2]}],
+            "scripts":["absent.luau"],
+        }).to_string();
+        let clock = rendom_core::FilmTime::read("time.json", r#"{"rate":[24,1],"end":192000,"strikes":{}}"#).unwrap();
+        fs::write(&path, text).unwrap();
+        fs::write(local.path().join("time.json"), serde_json::to_vec(&clock).unwrap()).unwrap();
+
+        // Simulates a script runner that supplied the rows at the source. It is absent from both
+        // directories when the bundle and the ready film are opened.
+        let loaded = crate::load::scene(&path, || Ok(clock.strikes.clone())).unwrap();
+        let id = rendom_scene::SceneId::of(0, &loaded.scene, &clock);
+        let draft = rendom_scene::Draft::new(id, loaded.scene, clock.clone(), local.path()).unwrap();
+        let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+        let source = rendom_act::Play::new(draft, &solid).unwrap().finish().unwrap();
+        rendom_act::freeze(&source, &clock, &rendom_act::home(&path).join("kept")).unwrap();
+
+        let bundle = collect_scene_bundle(&path, None).unwrap();
+        assert!(bundle.files.keys().all(|rel| !rel.ends_with(".luau") && !rel.ends_with(".wav")));
+        for (rel, (file, digest)) in bundle.files {
+            let there = node.path().join(rel);
+            fs::create_dir_all(there.parent().unwrap()).unwrap();
+            fs::copy(file, &there).unwrap();
+            assert_eq!(sha256_file_hex(&there).unwrap(), digest);
+        }
+        let there = node.path().join(bundle.rel_scene);
+        let loaded = crate::load::scene(&there, || Ok(clock.strikes.clone())).unwrap();
+        let frozen = crate::load::frozen(&loaded.scene, &clock, &there).unwrap();
+        let end = frozen.strike("glide.ends").unwrap();
+        assert_eq!(frozen.film().state_at(end).unwrap(), source.film().state_at(end).unwrap());
+        let manifest = rendom_act::home(&there).join("frozen/performance.json");
+        fs::remove_file(manifest).unwrap();
+        assert_eq!(crate::load::frozen(&loaded.scene, &clock, &there).unwrap_err().code, "perform.no_snapshot");
     }
 
     #[test]

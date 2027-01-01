@@ -680,7 +680,7 @@ fn tell(
             Err(error) => data["scene_faults"] = json!([error]),
             Ok(laid) => {
                 let mut faults = laid.check().errors;
-                faults.extend(laid.solved.scene.check_time(&now));
+                faults.extend(laid.solved.scene.check_awaiting_acts(&now));
                 if !faults.is_empty() {
                     data["scene_faults"] = json!(faults);
                 }

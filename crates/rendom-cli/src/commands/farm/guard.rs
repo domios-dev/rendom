@@ -18,6 +18,7 @@ pub const ALLOWED_CMDS: &[&str] = &[
 
 pub const FORBIDDEN_ENV_KEYS: &[&str] = &[
     "RENDOM_CACHE",
+    "RENDOM_FARM_FROZEN",
     "RENDOM_TOOLS",
     "TEMP",
     "TMP",

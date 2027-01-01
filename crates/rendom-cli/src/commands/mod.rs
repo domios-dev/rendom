@@ -4,6 +4,7 @@
 //! [`GROUPS`] below. Dispatch (`main.rs`), `rendom help`, `rendom guide`, and completeness
 //! tests all read the single table in `crate::table`.
 
+mod act;
 mod bake;
 mod bake_light;
 mod cache;
@@ -88,6 +89,8 @@ pub const GROUPS: &[&[Command]] = &[
     grow::COMMANDS,
     table::COMMANDS,
     scene::COMMANDS,
+    scene::ACT_COMMANDS,
+    act::COMMANDS,
     screen::COMMANDS,
     probe::COMMANDS,
     clock::COMMANDS,

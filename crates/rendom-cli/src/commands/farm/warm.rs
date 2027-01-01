@@ -19,7 +19,7 @@ use rendom_output::{
     ExrWriteOptions, FrameWriteJob, FrameWriter, FrameWriterConfig, OutputError, OutputTarget,
     PngCompression, PngWriteOptions,
 };
-use rendom_render::{self as render, Cache, FileFormat, Film, Quality, Renderer, Started, for_file};
+use rendom_render::{self as render, Cache, FileFormat, Quality, Renderer, Started, for_file};
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -112,28 +112,19 @@ where
 {
     let usage = "rendom farm";
     let read_time = || load_time(Some(scene_path), time_path, usage);
-    let loaded = load::scene(scene_path, || Ok(read_time()?.time.strikes))?;
     let loaded_time = read_time()?;
-    if let Some(err) = Error::all(loaded.scene.check_time(&loaded_time.time)) {
-        return Err(err);
-    }
-    let quality = resolve_quality(Some(quality_name), samples)?.for_frame(loaded.scene.frame);
-    if let Some(err) = Error::all(quality.check(&loaded.scene)) {
+    let loaded = load::scene(scene_path, || Ok(loaded_time.time.strikes.clone()))?;
+    let snapshot = load::frozen(&loaded.scene, &loaded_time.time, scene_path)?;
+    let film = snapshot.film();
+    let quality = resolve_quality(Some(quality_name), samples)?.for_frame(film.scene.frame);
+    if let Some(err) = Error::all(quality.check(film.scene)) {
         return Err(err);
     }
 
     let gpu = engine.device()?;
-    let folder = scene_path.parent().unwrap_or(Path::new("."));
-    let film = Film {
-        scene: &loaded.scene,
-        time: &loaded_time.time,
-        folder,
-        rows: None,
-    };
-
     // Load all animated mesh ticks covering the full film once so consecutive blocks reuse them.
-    let total_f = crate::commands::total_frames(&loaded_time.time).unwrap_or(1).max(1);
-    let intervals = load::frame_tick_intervals(&loaded.scene, &loaded_time.time, 0..total_f);
+    let total_f = crate::commands::total_frames(film.time).unwrap_or(1).max(1);
+    let intervals = load::frame_tick_intervals(film.scene, film.time, 0..total_f);
     let mut renderer = render::with_moment_ticks(&intervals, || {
         Renderer::new_with_cache(&gpu, film, &quality, &mut engine.cache)
     })?;

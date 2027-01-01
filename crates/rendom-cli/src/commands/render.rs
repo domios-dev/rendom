@@ -972,7 +972,8 @@ fn tell_fast_limits(data: &mut Value, scene: &rendom_scene::Scene, quality: &Qua
 
 fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec<String>), Error> {
     let wall_start = Instant::now();
-    let (snapshot, loaded, loaded_time) = load::snapshot_file(&asked.scene, asked.time.as_deref(), usage)?;
+    let load = if asked.dry_run { load::preview_file } else { load::snapshot_file };
+    let (snapshot, loaded, loaded_time) = load(&asked.scene, asked.time.as_deref(), usage)?;
     let film = snapshot.film();
     let Film { scene, time, folder, .. } = film;
     let quality = resolve_quality(Some(quality_name), asked.samples)?.for_frame(scene.frame);
@@ -984,12 +985,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         && !asked.live_light
         && !asked.dry_run
     {
-        let folder = asked
-            .scene
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let stale: Vec<String> = rendom_render::check_light_zones(scene, folder)
+        let stale: Vec<String> = rendom_render::check_film_light_zones(film)
             .into_iter()
             .filter(|z| z.state != rendom_render::ZoneState::Fresh)
             .map(|z| format!("{} ({:?})", z.name, z.state).to_lowercase())
@@ -1031,6 +1027,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
 
     if asked.dry_run {
         return dry_run_answer(
+            film,
             asked,
             &loaded,
             quality_name,
@@ -2084,6 +2081,7 @@ pub(crate) fn samples_words(quality_name: &str, samples: u32) -> String {
 /// Pure read-only dry run: validates everything and reports what would happen without creating
 /// any directories, files, or caches.
 fn dry_run_answer(
+    film: Film<'_>,
     asked: &Asked,
     loaded: &Loaded,
     quality_name: &str,
@@ -2093,9 +2091,7 @@ fn dry_run_answer(
     end_frame: u32,
 ) -> Result<(Value, Vec<String>), Error> {
     let drawn = Drawn::look(
-        &loaded.scene,
-        &asked.scene,
-        &loaded_time.time,
+        film,
         quality,
         start_frame..end_frame,
         &asked.out_dir,
