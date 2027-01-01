@@ -31,6 +31,7 @@ rendom-sheet: rendom-core rendom-image rendom-output
 rendom-parts: rendom-core rendom-files rendom-scene rendom-layout
 rendom-letters: rendom-core rendom-files rendom-image
 rendom-mesh: rendom-core
+rendom-solid: rendom-core rendom-mesh rendom-scene
 rendom-model: rendom-core rendom-files rendom-form rendom-mesh
 rendom-brush: rendom-core rendom-files rendom-image rendom-mesh rendom-model
 rendom-geometry: rendom-core rendom-gpu rendom-shader rendom-graph rendom-shading rendom-kit rendom-mesh
@@ -39,7 +40,7 @@ rendom-dust: rendom-core rendom-gpu rendom-shader rendom-graph
 rendom-sim: rendom-core rendom-scene rendom-motion rendom-cache rendom-gpu rendom-shader rendom-graph
 rendom-render: rendom-core rendom-kit rendom-scene rendom-motion rendom-cache rendom-sim rendom-geometry rendom-letters rendom-mesh rendom-look rendom-dust rendom-gpu rendom-shader rendom-graph rendom-image rendom-output
 rendom-paint: rendom-core rendom-files rendom-image rendom-mesh rendom-output rendom-scene rendom-shading
-rendom-cli: rendom-core rendom-sound rendom-speaker rendom-files rendom-form rendom-model rendom-brush rendom-paint rendom-scene rendom-motion rendom-cache rendom-sim rendom-layout rendom-parts rendom-kit rendom-letters rendom-mesh rendom-clock rendom-store rendom-sheet rendom-render rendom-gpu rendom-shader rendom-shading rendom-look rendom-graph rendom-image rendom-output rendom-check rendom-jobs
+rendom-cli: rendom-core rendom-sound rendom-speaker rendom-files rendom-form rendom-model rendom-brush rendom-paint rendom-scene rendom-motion rendom-cache rendom-sim rendom-solid rendom-layout rendom-parts rendom-kit rendom-letters rendom-mesh rendom-clock rendom-store rendom-sheet rendom-render rendom-gpu rendom-shader rendom-shading rendom-look rendom-graph rendom-image rendom-output rendom-check rendom-jobs
 ```
 
 | Crate | Owns | Does not own | Error prefixes |
@@ -61,6 +62,7 @@ rendom-cli: rendom-core rendom-sound rendom-speaker rendom-files rendom-form ren
 | `parts` | parts, repeats, stale-table checks, unfolding to plain objects | layout solver | `part.` `table.` |
 | `letters` | fonts/text -> distance layer, paths, points, framing & contrast checks | tracing | `letters.` |
 | `mesh` | glTF/glb loading into engine axes, alpha-cut classification, digest | tracing, look assignment | `mesh.` |
+| `solid` | rigid scene surfaces under a point, along a segment and in the path of a capsule | simulation, drawing | `solid.` |
 | `model` | Static model simplification, UV charts, texture baking and projection | distance fields, scene rendering | `model.` |
 | `brush` | CPU brushes, stamps, watercolour washes, layers, semantic model painting, `tile/1` | GPU rendering, shot camera projection | `brush.` |
 | `paint` | paint over a shot: capture, edge alignment, taking light out, projection onto surfaces | brushes, tracing | `paint.` |
