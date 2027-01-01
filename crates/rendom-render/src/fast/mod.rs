@@ -8,10 +8,12 @@
 mod air;
 mod foliage;
 mod instances;
+mod kernels;
 pub mod light_grid;
 mod mould;
 
 use self::foliage::FastFoliage;
+use self::kernels::{ShaderBatch, ShaderName};
 use crate::{View, views::Views};
 use crate::cache::{Cache, CacheStats};
 use crate::error::{of_card, of_image};
@@ -582,32 +584,36 @@ impl<'a> Fast<'a> {
             .define("COMPOSITE", 0)
             .define("FINISH_U8", 1);
 
-        let mut batch: Vec<ShaderSource> = Vec::with_capacity(5 + surf_specs.len() * 2);
-        batch.push(resolve_src);
-        batch.push(indirect_src);
-        batch.push(shade_primary);
-        batch.push(shade_edge);
-        batch.push(finish_u8_src);
+        let mut batch = ShaderBatch::with_capacity(5 + surf_specs.len() * 2);
+        batch.push("resolve hits", resolve_src);
+        batch.push("fast indirect", indirect_src);
+        batch.push("shade primary", shade_primary);
+        batch.push("shade edge", shade_edge);
+        batch.push("finish u8", finish_u8_src);
         if key_shafts {
             let shaft_src = shaders.engine("fast/shafts.slang");
-            batch.push(look.fast_shaft_source(
-                shaft_src
-                    .clone()
-                    .define("CUTS", 0u32)
-                    .define("SHAFT_FILTER", 0),
-            )?);
-            batch.push(with_library(shaft_src.define("SHAFT_FILTER", 1)));
+            batch.push(
+                "shaft march",
+                look.fast_shaft_source(
+                    shaft_src
+                        .clone()
+                        .define("CUTS", 0u32)
+                        .define("SHAFT_FILTER", 0),
+                )?,
+            );
+            batch.push("shaft filter", with_library(shaft_src.define("SHAFT_FILTER", 1)));
         }
         if cold_columns {
             let cold = shaders.engine("fast/cold_fog.slang");
-            for bounds in [1, 0] {
-                batch.push(look.fast_air_source(cold.clone().define("COLD_BOUNDS", bounds)));
+            for (name, bounds) in [("cold bounds", 1), ("cold march", 0)] {
+                batch.push(name, look.fast_air_source(cold.clone().define("COLD_BOUNDS", bounds)));
             }
         }
         if surface_bounce {
-            batch.push(with_library(
-                shaders.engine("fast/bounce_tints.slang").define("BUILD_BOUNCE_TINTS", 1),
-            ));
+            batch.push(
+                "bounce tints",
+                with_library(shaders.engine("fast/bounce_tints.slang").define("BUILD_BOUNCE_TINTS", 1)),
+            );
         }
         let bounce_base = shaders.engine("fast/bounce_columns.slang");
         let mut bounce_trace = look
@@ -620,8 +626,8 @@ impl<'a> Fast<'a> {
         if look.fast_copy_bits() != 0 {
             bounce_trace = bounce_trace.define("COPY_BITS", look.fast_copy_bits());
         }
-        batch.push(bounce_trace);
-        batch.push(with_library(bounce_base.define("BOUNCE_FILTER", 1)));
+        batch.push("bounce trace", bounce_trace);
+        batch.push("bounce filter", with_library(bounce_base.define("BOUNCE_FILTER", 1)));
         if soft_shadows {
             let visibility = with_library(shaders.engine("fast/soft_shadow_grid.slang"));
             let vis_trace = visibility
@@ -630,8 +636,8 @@ impl<'a> Fast<'a> {
                 .define("CUTS", u32::from(has_cuts))
                 .define("COPY_BITS", look.fast_copy_bits())
                 .define("FILTER_GRID", 0);
-            batch.push(vis_trace);
-            batch.push(visibility.define("FILTER_GRID", 1));
+            batch.push("area shadow trace", vis_trace);
+            batch.push("area shadow filter", visibility.define("FILTER_GRID", 1));
         }
         if volumetric_air {
             air::FroxelAir::push_sources(&shaders, &look, use_light_grid, has_spot_beams, &mut batch)?;
@@ -643,8 +649,8 @@ impl<'a> Fast<'a> {
             instances::BuiltInstances::push_sources(&shaders, &mut batch);
         }
         for spec in &surf_specs {
-            batch.push(spec.primary.clone());
-            batch.push(spec.edge.clone());
+            batch.push(ShaderName::Surface { pass: spec.pass, family: spec.family, edge: false }, spec.primary.clone());
+            batch.push(ShaderName::Surface { pass: spec.pass, family: spec.family, edge: true }, spec.edge.clone());
         }
 
         let last_sources =
@@ -652,15 +658,13 @@ impl<'a> Fast<'a> {
         let ribbon_sources = volumetric_air.then(|| air::FroxelAir::ribbon_sources(&shaders));
 
         // Precompile ALL remaining shaders in ONE parallel wave (heaviest first: shade, style, then all others).
-        let mut unified: Vec<&ShaderSource> = Vec::with_capacity(batch.len() + last_sources.len() + 12);
-        unified.push(&batch[2]); // shade primary
-        unified.push(&batch[3]); // shade edge
+        let mut unified: Vec<&ShaderSource> = Vec::with_capacity(batch.sources().len() + last_sources.len() + 12);
+        unified.push(batch.source("shade primary"));
+        unified.push(batch.source("shade edge"));
         for s in &last_sources {
             unified.push(s);
         }
-        for s in &batch {
-            unified.push(s);
-        }
+        unified.extend(batch.sources());
         if let Some([ref vs, ref fs]) = ribbon_sources {
             unified.push(vs);
             unified.push(fs);
@@ -734,35 +738,35 @@ impl<'a> Fast<'a> {
                 (None, None)
             };
 
-        let mut compiled = shaders.kernels_of(&batch)?.into_iter();
-        let resolve_hits = compiled.next().expect("resolve_hits");
-        let fast_indirect = compiled.next().expect("fast_indirect");
+        let mut compiled = batch.compile(&mut shaders)?;
+        let resolve_hits = compiled.take("resolve hits");
+        let fast_indirect = compiled.take("fast indirect");
         let shade = [
-            compiled.next().expect("shade primary"),
-            compiled.next().expect("shade edge"),
+            compiled.take("shade primary"),
+            compiled.take("shade edge"),
         ];
-        let finish_u8 = compiled.next().expect("finish_u8");
+        let finish_u8 = compiled.take("finish u8");
         let shaft_grid = key_shafts.then(|| {
             [
-                compiled.next().expect("fast shaft march"),
-                compiled.next().expect("fast shaft filter"),
+                compiled.take("shaft march"),
+                compiled.take("shaft filter"),
             ]
         });
         let cold_columns = cold_columns.then(|| {
             [
-                compiled.next().expect("fast cold bounds"),
-                compiled.next().expect("fast cold march"),
+                compiled.take("cold bounds"),
+                compiled.take("cold march"),
             ]
         });
-        let bounce_tints = surface_bounce.then(|| compiled.next().expect("fast bounce tints"));
+        let bounce_tints = surface_bounce.then(|| compiled.take("bounce tints"));
         let bounce_columns = [
-            compiled.next().expect("fast bounce columns"),
-            compiled.next().expect("fast bounce filter"),
+            compiled.take("bounce trace"),
+            compiled.take("bounce filter"),
         ];
         let soft_shadows = soft_shadows.then(|| {
             [
-                compiled.next().expect("fast area shadow trace"),
-                compiled.next().expect("fast area shadow filter"),
+                compiled.take("area shadow trace"),
+                compiled.take("area shadow filter"),
             ]
         });
         let (froxel_air, froxel_dummy) = if volumetric_air {
@@ -785,8 +789,8 @@ impl<'a> Fast<'a> {
         let mut surfaces = Vec::with_capacity(surf_specs.len());
         let mut piece_values = std::collections::BTreeSet::new();
         for spec in surf_specs {
-            let primary = compiled.next().expect("surface primary");
-            let edge = compiled.next().expect("surface edge");
+            let primary = compiled.take(ShaderName::Surface { pass: spec.pass, family: spec.family, edge: false });
+            let edge = compiled.take(ShaderName::Surface { pass: spec.pass, family: spec.family, edge: true });
             if spec.film_index.is_some() {
                 for param in primary
                     .layout()
@@ -938,10 +942,13 @@ impl<'a> Fast<'a> {
                     );
                     let primary = self.look.fast_shade_sources(primary_tpl.define("LIGHT_VIEW", 1))?[0].clone();
                     let edge = self.look.fast_shade_sources(edge_tpl.define("LIGHT_VIEW", 1))?[1].clone();
-                    let mut kernels = shaders.kernels_of(&[primary, edge])?.into_iter();
+                    let mut batch = ShaderBatch::with_capacity(2);
+                    batch.push("light view primary", primary);
+                    batch.push("light view edge", edge);
+                    let mut kernels = batch.compile(&mut shaders)?;
                     self.light_shade = Some([
-                        kernels.next().expect("light view primary"),
-                        kernels.next().expect("light view edge"),
+                        kernels.take("light view primary"),
+                        kernels.take("light view edge"),
                     ]);
                 }
             }

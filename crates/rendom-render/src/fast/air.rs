@@ -9,6 +9,7 @@
 //! Strictly opt-in: compiled and dispatched only when `rendom_look::uses_volumetric_air(scene)`
 //! is true, leaving existing scenes bit-for-bit untouched.
 
+use super::kernels::{NamedKernels, ShaderBatch};
 use super::mould::VolumeAssets;
 use crate::shaders::Shaders;
 use crate::simple::geometry::Geometry;
@@ -205,12 +206,12 @@ impl FroxelAir {
         ]
     }
 
-    pub(crate) fn push_sources(
+    pub(super) fn push_sources(
         shaders: &Shaders,
         look: &Look<'_>,
         use_light_grid: bool,
         has_spot_beams: bool,
-        batch: &mut Vec<ShaderSource>,
+        batch: &mut ShaderBatch,
     ) -> Result<(), Error> {
         let inject = look.fast_air_source(shaders.engine("fast/froxel_inject.slang"));
         let light = look
@@ -231,39 +232,39 @@ impl FroxelAir {
         let cmarch = look.fast_air_source(shaders.engine("fast/cloud_march.slang"));
         let cfilter = with_library(shaders.engine("fast/cloud_filter.slang"));
 
-        batch.push(inject);
-        batch.push(light);
-        batch.push(filter);
-        batch.push(march);
-        batch.push(noise0);
-        batch.push(noise1);
-        batch.push(terr0);
-        batch.push(terr1);
-        batch.push(cshadow);
-        batch.push(cmarch);
-        batch.push(cfilter);
+        batch.push("froxel inject", inject);
+        batch.push("froxel light", light);
+        batch.push("froxel filter", filter);
+        batch.push("froxel march", march);
+        batch.push("cloud noise base", noise0);
+        batch.push("cloud noise detail", noise1);
+        batch.push("terrain height trace", terr0);
+        batch.push("terrain hollowness", terr1);
+        batch.push("cloud shadow", cshadow);
+        batch.push("cloud march", cmarch);
+        batch.push("cloud filter", cfilter);
         Ok(())
     }
 
-    pub(crate) fn init(
+    pub(super) fn init(
         gpu: &Device,
         shaders: &mut Shaders,
         _look: &Look<'_>,
         scene: &Scene,
         folder: &Path,
-        compiled: &mut impl Iterator<Item = Kernel>,
+        compiled: &mut NamedKernels,
     ) -> Result<Self, Error> {
-        let inject = compiled.next().expect("froxel inject");
-        let light = compiled.next().expect("froxel light");
-        let filter = compiled.next().expect("froxel filter");
-        let march = compiled.next().expect("froxel march");
-        let noise0 = compiled.next().expect("cloud noise base");
-        let noise1 = compiled.next().expect("cloud noise detail");
-        let terrain_trace = compiled.next().expect("terrain height trace");
-        let terrain_hollow = compiled.next().expect("terrain hollowness");
-        let cloud_shadow = compiled.next().expect("cloud shadow");
-        let cloud_march = compiled.next().expect("cloud march");
-        let cloud_filter = compiled.next().expect("cloud filter");
+        let inject = compiled.take("froxel inject");
+        let light = compiled.take("froxel light");
+        let filter = compiled.take("froxel filter");
+        let march = compiled.take("froxel march");
+        let noise0 = compiled.take("cloud noise base");
+        let noise1 = compiled.take("cloud noise detail");
+        let terrain_trace = compiled.take("terrain height trace");
+        let terrain_hollow = compiled.take("terrain hollowness");
+        let cloud_shadow = compiled.take("cloud shadow");
+        let cloud_march = compiled.take("cloud march");
+        let cloud_filter = compiled.take("cloud filter");
 
         let gpu_err = |e: rendom_gpu::Error| Error::new(Failure::Engine, "air.gpu", e.message, e.next_step);
         let [ribbon_vs_src, ribbon_fs_src] = Self::ribbon_sources(shaders);

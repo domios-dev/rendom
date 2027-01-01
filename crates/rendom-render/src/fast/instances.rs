@@ -5,6 +5,7 @@
 //! clusters, 32-byte `CellHeader`) so `rendom grow` Morton-sorted tables, per-kind ground-plant
 //! distance fade, and far-cell micro-voxel LODs share one unified draw path.
 
+use super::kernels::{NamedKernels, ShaderBatch};
 use super::{Bind, DrawPush, KIND_MESH, RasterCam};
 use crate::error::of_card;
 use crate::parts::{Film, World};
@@ -19,7 +20,6 @@ use rendom_graph::{BufferId, DrawBuilder, Graph as Passes, RenderPassBuilder};
 use rendom_mesh::DrawIndexedIndirectCommand;
 use rendom_motion::Motion;
 use rendom_scene::Seen;
-use rendom_shader::ShaderSource;
 use std::collections::HashMap;
 
 /// World-space XY cell size in metres (shared contract with `rendom grow` and foliage voxels).
@@ -609,23 +609,23 @@ impl BuiltInstances {
         }))
     }
 
-    pub(crate) fn push_sources(shaders: &Shaders, batch: &mut Vec<ShaderSource>) {
+    pub(super) fn push_sources(shaders: &Shaders, batch: &mut ShaderBatch) {
         let base = shaders
             .engine("fast/cull_copies.slang")
             .include_dir(rendom_core::SLANG_FOLDER);
-        batch.push(base.clone().define("MODE", 0).entry("cull_reset"));
-        batch.push(base.clone().define("MODE", 1).entry("cull_cells"));
-        batch.push(base.clone().define("MODE", 2).entry("cull_instances"));
-        batch.push(base.define("MODE", 3).entry("cull_finalize"));
+        batch.push("cull_reset", base.clone().define("MODE", 0).entry("cull_reset"));
+        batch.push("cull_cells", base.clone().define("MODE", 1).entry("cull_cells"));
+        batch.push("cull_instances", base.clone().define("MODE", 2).entry("cull_instances"));
+        batch.push("cull_finalize", base.define("MODE", 3).entry("cull_finalize"));
     }
 
-    pub(crate) fn finish(self, compiled: &mut impl Iterator<Item = Kernel>) -> FastInstances {
+    pub(super) fn finish(self, compiled: &mut NamedKernels) -> FastInstances {
         FastInstances {
             data: self,
-            k_reset: compiled.next().expect("cull_reset"),
-            k_cells: compiled.next().expect("cull_cells"),
-            k_instances: compiled.next().expect("cull_instances"),
-            k_finalize: compiled.next().expect("cull_finalize"),
+            k_reset: compiled.take("cull_reset"),
+            k_cells: compiled.take("cull_cells"),
+            k_instances: compiled.take("cull_instances"),
+            k_finalize: compiled.take("cull_finalize"),
         }
     }
 }
