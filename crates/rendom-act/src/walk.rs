@@ -1,0 +1,299 @@
+use crate::order::refused;
+use rendom_core::math::{Vec3, add, dot, scale, sub};
+use rendom_core::{Error, Tick};
+use serde::{Deserialize, Serialize};
+
+const ACCEL_SECONDS: f64 = 0.35;
+
+/// Progress through a planned path. The path is fixed before the first step; this value
+/// contains all the state needed to stop, save and resume stepping through it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WalkState {
+    at: Tick,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Walk {
+    starts: Tick,
+    ends: Tick,
+    path: Vec<Leg>,
+    seconds: f64,
+    acceleration: f64,
+    final_place: Vec3,
+}
+
+#[derive(Debug, Serialize)]
+struct Leg {
+    from: Vec3,
+    to: Vec3,
+    start: f64,
+    end: f64,
+    entry: f64,
+    exit: f64,
+    ramp: f64,
+    brake: f64,
+    peak: f64,
+    metres: f64,
+}
+
+pub(crate) fn rounded(points: &[Vec3], trim_limit: f32) -> Vec<(Vec3, f64)> {
+    let mut route = vec![(points[0], 1.0)];
+    let clean: Vec<_> = points.iter().copied().fold(Vec::new(), |mut list, point| {
+        if list.last() != Some(&point) {
+            list.push(point);
+        }
+        list
+    });
+    for window in clean.windows(3) {
+        let [before, at, after] = [window[0], window[1], window[2]];
+        let a = sub(at, before);
+        let b = sub(after, at);
+        let (left, right) = (length(a), length(b));
+        let turn = dot(scale(a, left.recip()), scale(b, right.recip())).clamp(-1.0, 1.0);
+        if turn > 0.99999 {
+            continue;
+        }
+        if turn <= -0.99999 {
+            route.push((at, 0.0));
+            continue;
+        }
+        let speed = 0.45 + 0.55 * f64::from((turn + 1.0) * 0.5).sqrt();
+        if trim_limit == 0.0 {
+            route.push((at, speed));
+            continue;
+        }
+        let trim = trim_limit.min(0.25 * left.min(right));
+        let entry = add(at, scale(a, -trim / left));
+        let exit = add(at, scale(b, trim / right));
+        for section in 0..=8 {
+            let v = section as f32 / 8.0;
+            let u = 1.0 - v;
+            route.push((
+                add(
+                    add(scale(entry, u * u), scale(at, 2.0 * u * v)),
+                    scale(exit, v * v),
+                ),
+                speed,
+            ));
+        }
+    }
+    let final_point = *points.last().unwrap();
+    if route.last().unwrap().0 != final_point {
+        route.push((final_point, 1.0));
+    }
+    route
+}
+
+impl Walk {
+    #[cfg(test)]
+    pub(crate) fn new(starts: Tick, points: &[Vec3], pace: f32) -> Result<Self, Error> {
+        Self::along(starts, &rounded(points, 0.18), pace)
+    }
+
+    pub(crate) fn along(starts: Tick, route: &[(Vec3, f64)], pace: f32) -> Result<Self, Error> {
+        let pace = f64::from(pace);
+        let acceleration = pace / ACCEL_SECONDS;
+        let mut speed: Vec<_> = route.iter().map(|(_, limit)| pace * limit).collect();
+        let distances: Vec<_> = route
+            .windows(2)
+            .map(|p| f64::from(length(sub(p[1].0, p[0].0))))
+            .collect();
+        speed[0] = 0.0;
+        for (i, &distance) in distances.iter().enumerate() {
+            speed[i + 1] =
+                speed[i + 1].min((speed[i].powi(2) + 2.0 * acceleration * distance).sqrt());
+        }
+        *speed.last_mut().unwrap() = 0.0;
+        for (i, &distance) in distances.iter().enumerate().rev() {
+            speed[i] = speed[i].min((speed[i + 1].powi(2) + 2.0 * acceleration * distance).sqrt());
+        }
+
+        let mut path = Vec::new();
+        let mut seconds = 0.0;
+        for (i, metres) in distances.into_iter().enumerate() {
+            if metres == 0.0 {
+                continue;
+            }
+            let entry = speed[i];
+            let exit = speed[i + 1];
+            let peak =
+                pace.min((acceleration * metres + (entry.powi(2) + exit.powi(2)) * 0.5).sqrt());
+            let ramp = (peak - entry).max(0.0) / acceleration;
+            let brake = (peak - exit).max(0.0) / acceleration;
+            let cruise = (metres - (peak + entry) * ramp * 0.5 - (peak + exit) * brake * 0.5)
+                .max(0.0)
+                / peak;
+            let end = seconds + ramp + cruise + brake;
+            path.push(Leg {
+                from: route[i].0,
+                to: route[i + 1].0,
+                start: seconds,
+                end,
+                entry,
+                exit,
+                ramp,
+                brake,
+                peak,
+                metres,
+            });
+            seconds = end;
+        }
+        let ticks = Tick::from_seconds(seconds)
+            .0
+            .max(i64::from(!path.is_empty()));
+        let ends = starts.0.checked_add(ticks).map(Tick);
+        let Some(ends) = ends.filter(|time| seconds.is_finite() && i32::try_from(time.0).is_ok())
+        else {
+            return Err(refused(
+                "act.too_long",
+                "the walk ends outside the film clock",
+                "shorten the path or raise its pace",
+            ));
+        };
+        Ok(Self {
+            starts,
+            ends,
+            path,
+            seconds,
+            acceleration,
+            final_place: route.last().unwrap().0,
+        })
+    }
+
+    pub(crate) fn ends(&self) -> Tick {
+        self.ends
+    }
+
+    pub(crate) fn state(&self) -> WalkState {
+        WalkState { at: self.starts }
+    }
+
+    pub(crate) fn step(&self, state: &mut WalkState, time: Tick) -> Vec3 {
+        state.at = (state.at + time).min(self.ends);
+        self.place(state.at)
+    }
+
+    pub(crate) fn may_meet(
+        &self,
+        at: Tick,
+        obstacle: rendom_scene::WorldBox,
+        clearance: f32,
+    ) -> bool {
+        let radius = length(obstacle.size) * 0.5 + clearance;
+        let time =
+            ((at - self.starts).0 as f64 / (self.ends - self.starts).0 as f64) * self.seconds;
+        let mut from = self.place(at);
+        for leg in self.path.iter().filter(|leg| leg.end >= time) {
+            let direction = sub(leg.to, from);
+            let toward = sub(obstacle.middle, from);
+            let along = (dot(toward, direction) / dot(direction, direction).max(f32::MIN_POSITIVE))
+                .clamp(0.0, 1.0);
+            if length(sub(toward, scale(direction, along))) <= radius {
+                return true;
+            }
+            from = leg.to;
+        }
+        false
+    }
+
+    pub(crate) fn place(&self, tick: Tick) -> Vec3 {
+        if tick >= self.ends {
+            return self.final_place;
+        }
+        let time = ((tick - self.starts).0 as f64 / (self.ends - self.starts).0 as f64).max(0.0)
+            * self.seconds;
+        let index = self.path.partition_point(|leg| leg.end <= time);
+        let Some(leg) = self.path.get(index) else {
+            return self.final_place;
+        };
+        let within = time - leg.start;
+        let left = leg.end - time;
+        let travelled = if within < leg.ramp {
+            leg.entry * within + 0.5 * self.acceleration * within.powi(2)
+        } else if left < leg.brake {
+            leg.metres - leg.exit * left - 0.5 * self.acceleration * left.powi(2)
+        } else {
+            (leg.peak + leg.entry) * leg.ramp * 0.5 + leg.peak * (within - leg.ramp)
+        };
+        add(
+            leg.from,
+            scale(
+                sub(leg.to, leg.from),
+                (travelled / leg.metres).clamp(0.0, 1.0) as f32,
+            ),
+        )
+    }
+}
+
+pub(crate) fn length(vector: Vec3) -> f32 {
+    dot(vector, vector).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rendom_scene::ROW_STEP;
+
+    #[test]
+    fn collinear_waypoints_neither_cost_time_nor_interrupt_pace() {
+        let points = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [3.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+        ];
+        let direct = Walk::new(Tick(0), &[points[0], points[4]], 1.4).unwrap();
+        let through = Walk::new(Tick(0), &points, 1.4).unwrap();
+        assert_eq!(through.ends(), direct.ends());
+        for at in (0..through.ends().0).step_by(400) {
+            assert_eq!(direct.place(Tick(at)), through.place(Tick(at)));
+        }
+        let turn = Walk::new(
+            Tick(0),
+            &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]],
+            1.4,
+        )
+        .unwrap();
+        let mid = Tick(turn.ends().0 / 2);
+        let speed = length(sub(turn.place(mid + Tick(48)), turn.place(mid - Tick(48)))) / 0.002;
+        assert!(speed > 0.5 && speed < 1.3, "{speed}");
+        let at = turn.place(mid);
+        assert!(at[0] < 1.0 && at[1] > 0.0, "{at:?}");
+    }
+
+    #[test]
+    fn saved_walk_resumes_to_the_same_rows() {
+        let path = [[0.0, 0.0, 0.5], [2.2, 1.0, 0.5], [5.1, 0.0, 0.5]];
+        let walk = Walk::new(Tick(0), &path, 1.4).unwrap();
+        let mut first = walk.state();
+        for _ in 0..120 {
+            walk.step(&mut first, ROW_STEP);
+        }
+        let bytes = serde_json::to_vec(&first).unwrap();
+        let mut restored: WalkState = serde_json::from_slice(&bytes).unwrap();
+        assert_ne!(walk.place(first.at), path[2]);
+        while first.at < walk.ends() {
+            assert_eq!(
+                walk.step(&mut first, ROW_STEP),
+                walk.step(&mut restored, ROW_STEP)
+            );
+        }
+        assert_eq!(walk.place(first.at), path[2]);
+    }
+    #[test]
+    fn a_reversal_walks_all_the_way_and_stops_before_turning_back() {
+        let points = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
+        let route = rounded(&points, 0.18);
+        assert_eq!(
+            route,
+            vec![(points[0], 1.0), (points[1], 0.0), (points[2], 1.0)]
+        );
+        let walk = Walk::along(Tick(0), &route, 1.4).unwrap();
+        assert_eq!(walk.path[0].exit, 0.0);
+        assert_eq!(walk.path[1].entry, 0.0);
+        assert!((walk.place(Tick(walk.ends().0 / 2))[0] - 2.0).abs() < 1.0e-5);
+        assert_eq!(walk.place(walk.ends()), points[2]);
+    }
+}

@@ -128,14 +128,13 @@ pub struct Drawn {
 
 impl Drawn {
     pub fn look(
-        scene: &Scene,
-        scene_file: &Path,
-        time: &FilmTime,
+        film: Film<'_>,
         quality: &Quality,
         frames: Range<u32>,
         out_dir: &Path,
         job_dir: &Path,
     ) -> Result<Self, Error> {
+        let Film { scene, time, folder, .. } = film;
         let mut drawn = Self::default();
         let records = recorded_frames(job_dir).map_err(of_job)?;
         let manifest = read_job_manifest(job_dir).unwrap_or_default();
@@ -146,7 +145,6 @@ impl Drawn {
             None => Vec::new(),
             Some(names) => {
                 let names = names.iter().filter_map(Value::as_str).map(str::to_owned);
-                let folder = scene_file.parent().unwrap_or(Path::new("."));
                 let shaders = files_now(folder, names);
                 // Without a bake that belongs to the scene no frame of it is good.
                 let baked = match quality.way {
@@ -157,7 +155,7 @@ impl Drawn {
                 match baked {
                     // a missing picture is told by whoever draws; until then no frame that shows it is good
                     Ok(baked) => match Pictures::open(scene, folder) {
-                        Ok(pictures) => identities(scene, time, &shaders, baked.bakes(), &pictures, quality, frames.clone())?,
+                        Ok(pictures) => film_identities(film, &shaders, baked.bakes(), &pictures, quality, frames.clone())?,
                         Err(_) => Vec::new(),
                     },
                     Err(error) if error.code.starts_with("cache.") => Vec::new(),

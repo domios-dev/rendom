@@ -1145,6 +1145,7 @@ fn run_pinned_subprocess(
         cmd.env(k, v);
     }
     cmd.env("RENDOM_CACHE", ctx.shader_cache_dir());
+    cmd.env("RENDOM_FARM_FROZEN", "1");
     cmd.env("TEMP", &tmp_dir);
     cmd.env("TMP", &tmp_dir);
 

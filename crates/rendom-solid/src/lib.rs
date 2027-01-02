@@ -31,9 +31,11 @@ use parry3d::query::{Ray, RayCast};
 use rendom_core::math::{Vec3, rotate, rotate_back, sub};
 use rendom_core::{Digest, Error, Failure, Name, ObjectId};
 use rendom_mesh::{Bytes, Mesh};
-use rendom_scene::{Build, Film, FrameState, Scene, Seen, Snapshot, WorldBox};
+use rendom_scene::{Build, Draft, Film, FrameState, ObjectState, Scene, Seen, Snapshot, WorldBox};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
 pub enum What<'a> {
@@ -99,7 +101,7 @@ struct Object {
 
 /// Geometry shared across moments. A mesh has one local tree for all its instances.
 pub struct Solid {
-    snapshot: Snapshot,
+    scene: Arc<Scene>,
     objects: Vec<Object>,
     meshes: Vec<Triangles>,
     names: BTreeMap<Name, Option<usize>>,
@@ -129,9 +131,17 @@ pub struct Here<'a> {
 impl Solid {
     /// Prepares the rigid geometry and retains the scene allocation through the snapshot.
     pub fn prepare(snapshot: &Snapshot) -> Result<Self, Error> {
-        let Film { scene, folder, .. } = snapshot.film();
+        Self::prepare_scene(snapshot.shared_scene(), snapshot.film().folder)
+    }
+
+    /// Prepares the same scene allocation before acts have produced the first row.
+    pub fn prepare_draft(draft: &Draft) -> Result<Self, Error> {
+        Self::prepare_scene(draft.shared_scene(), draft.folder())
+    }
+
+    fn prepare_scene(scene: Arc<Scene>, folder: &Path) -> Result<Self, Error> {
         let mut solid = Self {
-            snapshot: snapshot.clone(),
+            scene: Arc::clone(&scene),
             objects: Vec::new(),
             meshes: Vec::new(),
             names: BTreeMap::new(),
@@ -216,7 +226,7 @@ impl Solid {
                 solid.left_out.push(object.name.clone());
             }
         }
-        solid.groups = prepare_groups(scene, &solid.names);
+        solid.groups = prepare_groups(&scene, &solid.names);
         // Keep authored rest bounds across frames. At a tick, only changed poses need new leaves.
         let mut bounds = Vec::with_capacity(solid.objects.len());
         for (row, object) in solid.objects.iter().enumerate() {
@@ -232,7 +242,16 @@ impl Solid {
     /// Evaluates prepared surfaces with a state from `film` itself. A new row
     /// window may share this scene. A reloaded scene needs a fresh preparation.
     pub fn at(&self, film: Film<'_>, state: &FrameState) -> Result<Here<'_>, Error> {
-        if !std::ptr::eq(film.scene, self.snapshot.film().scene) {
+        self.at_bodies(film.scene, &state.objects)
+    }
+
+    /// Queries the draft's named bodies before unrelated cameras and tracks are resolved.
+    pub fn at_draft(&self, draft: &Draft, bodies: &[ObjectState]) -> Result<Here<'_>, Error> {
+        self.at_bodies(draft.scene(), bodies)
+    }
+
+    fn at_bodies(&self, scene: &Scene, bodies: &[ObjectState]) -> Result<Here<'_>, Error> {
+        if !std::ptr::eq(scene, self.scene.as_ref()) {
             return Err(Error::new(
                 Failure::Refused,
                 "solid.other_scene",
@@ -248,9 +267,7 @@ impl Solid {
             .iter()
             .enumerate()
             .map(|(index, object)| {
-                let at = state
-                    .objects
-                    .get(object.row)
+                let at = bodies.get(object.row)
                     .filter(|at| at.id == object.id);
                 let Some(space) = at.and_then(|at| at.space().ok()) else {
                     unavailable.push(index);

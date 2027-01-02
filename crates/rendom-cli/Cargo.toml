@@ -36,6 +36,7 @@ rendom-paint = { path = "../rendom-paint" }
 rendom-parts = { path = "../rendom-parts" }
 rendom-kit = { path = "../rendom-kit" }
 rendom-render = { path = "../rendom-render" }
+rendom-act = { path = "../rendom-act" }
 rendom-scene = { path = "../rendom-scene" }
 rendom-script = { path = "../rendom-script" }
 rendom-shader = { path = "../rendom-shader" }

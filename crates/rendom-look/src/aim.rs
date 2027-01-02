@@ -2,8 +2,7 @@
 //!
 //! `"lights": "tower"` puts a lamp on the camera's side of the thing, `"behind": "tower"` beyond it. `aside` and `above`
 //! turn it from there. The camera is that of the first key of the shot: so a light stands still while the camera moves,
-//! and finds its place anew when the thing, the camera or the shot is another one in the scene. A thing counts with the
-//! box it has in the scene, at rest.
+//! and finds its place anew when the thing, the camera or the shot is another one in the scene. A performed thing uses its box at this moment.
 
 use crate::kinds::Block;
 use rendom_core::math::{Vec3, add, dot, normalize, rotate, scale, sub};
@@ -46,13 +45,23 @@ fn members<'a>(scene: &'a Scene, name: &Name) -> Vec<&'a Object> {
 }
 
 /// The two ends of the box around a thing.
-fn around(scene: &Scene, name: &Name) -> Option<[Vec3; 2]> {
+fn around(scene: &Scene, state: &FrameState, name: &Name) -> Option<[Vec3; 2]> {
     let mut ends: Option<[Vec3; 2]> = None;
     for object in members(scene, name) {
-        let turn = object.turn();
-        for corner in 0..8 {
-            let own = [0, 1, 2].map(|i| (((corner >> i) & 1) as f32 - 0.5) * object.size[i]);
-            let p = add(object.at, rotate(turn, own));
+        let corners = if scene.can_perform_base(object) {
+            let at = state.object(object.name.as_str())?.space().ok()?;
+            if at.size.contains(&0.0) {
+                continue;
+            }
+            at.corners()
+        } else {
+            let turn = object.turn();
+            std::array::from_fn(|corner| {
+                let own = [0, 1, 2].map(|i| (((corner >> i) & 1) as f32 - 0.5) * object.size[i]);
+                add(object.at, rotate(turn, own))
+            })
+        };
+        for p in corners {
             let [low, high] = ends.get_or_insert([p, p]);
             for i in 0..3 {
                 low[i] = low[i].min(p[i]);
@@ -91,18 +100,18 @@ pub fn aimed(scene: &Scene, state: &FrameState) -> Result<BTreeMap<Name, Aimed>,
     let mut all = BTreeMap::new();
     for (name, look) in scene.looks.iter().filter(|l| names(l.1)) {
         let block = crate::kinds::block(name, look, &state.values)?;
-        if let Some(aimed) = find(scene, &state.shot, look, &block) {
+        if let Some(aimed) = find(scene, state, look, &block) {
             all.insert(name.clone(), aimed);
         }
     }
     Ok(all)
 }
 
-fn find(scene: &Scene, shot: &Name, look: &Look, block: &Block) -> Option<Aimed> {
+fn find(scene: &Scene, state: &FrameState, look: &Look, block: &Block) -> Option<Aimed> {
     let name = look.behind.as_ref().or(look.lights.as_ref())?;
-    let shot = scene.shots.iter().find(|s| s.name == *shot)?;
+    let shot = scene.shots.iter().find(|s| s.name == state.shot)?;
     let eye = shot.camera.first()?.camera.pos;
-    let [low, high] = around(scene, name)?;
+    let [low, high] = around(scene, state, name)?;
     let middle = scale(add(low, high), 0.5);
     let reach = 0.5 * dot(sub(high, low), sub(high, low)).sqrt().max(1e-3);
     let sight = sub(middle, eye);
@@ -241,7 +250,8 @@ mod tests {
         let name = Name::new("l").unwrap();
         assert!(check(scene, &name, &look).is_empty());
         let mut block = crate::kinds::block(&name, &look, &Default::default()).unwrap();
-        let aimed = find(scene, &Name::new("s").unwrap(), &look, &block).unwrap();
+        let state = rendom_scene::state_at(scene, &Default::default(), rendom_core::Tick(0)).unwrap();
+        let aimed = find(scene, &state, &look, &block).unwrap();
         place(look.kind.as_str(), &aimed, &mut block);
         block
     }

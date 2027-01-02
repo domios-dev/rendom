@@ -874,7 +874,7 @@ impl<'a> Lines<'a> {
 
 /// Scans valid JSON text to record the 1-based line number of every JSON path up to depth 5,
 /// enough to locate root fields, objects, groups, looks, tracks, shots, builds and camera keys.
-fn scan_json_lines(text: &str) -> BTreeMap<String, u32> {
+pub(crate) fn scan_json_lines(text: &str) -> BTreeMap<String, u32> {
     struct Scanner<'a> {
         bytes: &'a [u8],
         pos: usize,

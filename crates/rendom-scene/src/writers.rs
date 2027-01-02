@@ -13,6 +13,18 @@ pub enum Layer {
     Limb(Name),
 }
 
+impl Layer {
+    /// Pose layer driven by an object track or channel, if it drives a pose at all.
+    pub fn from_track(object: &Name, track: &Name) -> Option<Self> {
+        let field = track.as_str().strip_prefix(object.as_str())?.strip_prefix('.')?;
+        if matches!(field, "clip" | "time" | "pace" | "phase") {
+            return Some(Self::Base);
+        }
+        let (limb, _) = field.strip_prefix("ik.")?.split_once('.')?;
+        Some(Self::Limb(Name::new(limb).ok()?))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WriterSpan {
     /// Subject object.
@@ -104,18 +116,12 @@ pub(crate) fn existing_writers(
         let mut base = !object.keys.is_empty();
         let mut limbs = BTreeMap::new();
         for name in scene.tracks.keys() {
-            let Some(track) = name
-                .as_str()
-                .strip_prefix(object.name.as_str())
-                .and_then(|s| s.strip_prefix('.'))
-            else {
-                continue;
-            };
-            base |= matches!(track, "clip" | "time" | "pace" | "phase");
-            if let Some((limb, _)) = track.strip_prefix("ik.").and_then(|ik| ik.split_once('.'))
-                && let Ok(limb) = Name::new(limb)
-            {
-                limbs.entry(limb).or_insert_with(|| name.clone());
+            match Layer::from_track(&object.name, name) {
+                Some(Layer::Base) => base = true,
+                Some(Layer::Limb(limb)) => {
+                    limbs.entry(limb).or_insert_with(|| name.clone());
+                }
+                None => {}
             }
         }
         if base {

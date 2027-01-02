@@ -952,8 +952,8 @@ pub(crate) fn is_fog(kind: &str) -> bool {
     matches!(kind, "air.fog" | "air.cold_fog")
 }
 
-pub fn uses_fog_grid(scene: &Scene) -> bool {
-    inherits_fog_wind(scene)
+pub fn uses_fog_grid(scene: &Scene, film: Option<rendom_scene::Film<'_>>) -> bool {
+    inherits_fog_wind(scene, film)
         || (scene.wind.is_some() && scene.objects.iter().any(|o| !o.hidden && o.is_volume()))
         || (scene.film.fog_ground.is_some() && scene.looks.values().any(|look| is_fog(look.kind.as_str())))
         || uses_cold_fog(scene)
@@ -998,14 +998,17 @@ pub fn has_shafts(scene: &Scene) -> bool {
 }
 
 /// An explicit fog drift or direction is an override of the scene field.
-pub fn inherits_fog_wind(scene: &Scene) -> bool {
+pub fn inherits_fog_wind(scene: &Scene, film: Option<rendom_scene::Film<'_>>) -> bool {
     scene.wind.is_some() && scene.looks.iter().rev()
         .find(|(_, look)| is_fog(look.kind.as_str()))
         .is_some_and(|(name, look)| {
             let speed = format!("{name}.drift");
             let way = format!("{name}.drift_way");
             !look.values.keys().any(|key| matches!(key.as_str(), "drift" | "drift_way"))
-                && !scene.tracks.keys().any(|key| key.as_str() == speed || key.as_str() == way)
+                && !film.map_or_else(
+                    || scene.tracks.keys().any(|key| key.as_str() == speed || key.as_str() == way),
+                    |film| film.has_track_matching(|key| key.as_str() == speed || key.as_str() == way),
+                )
         })
 }
 
@@ -1189,7 +1192,7 @@ impl<'a> Look<'a> {
         }
         let template = Self::base_template();
         let copy_bits = film.scene.copy_bits();
-        let inherit_fog = uses_fog_grid(film.scene);
+        let inherit_fog = uses_fog_grid(film.scene, film.resolved);
         // Only pass COPY_BITS to files that transitively include `rest.slang` (`surface`, `light`).
         let source = |file: &str| {
             let mut s = template
@@ -1291,7 +1294,7 @@ impl<'a> Look<'a> {
             let made = compile(&sources)?;
             let fog_wind = if let Some(i) = fog_index {
                 use rendom_motion::wind::{Field, Settings};
-                let field = if inherits_fog_wind(film.scene) {
+                let field = if inherits_fog_wind(film.scene, film.resolved) {
                     match film.resolved {
                         Some(resolved) => resolved.wind_field(),
                         None => rendom_scene::wind_field(film.scene, film.strikes),
@@ -1365,7 +1368,7 @@ impl<'a> Look<'a> {
             let made = compile(&sources)?;
             let fog_wind = if let Some(i) = fog_index {
                 use rendom_motion::wind::{Field, Settings};
-                let field = if inherits_fog_wind(film.scene) {
+                let field = if inherits_fog_wind(film.scene, film.resolved) {
                     match film.resolved {
                         Some(resolved) => resolved.wind_field(),
                         None => rendom_scene::wind_field(film.scene, film.strikes),
@@ -1713,10 +1716,16 @@ impl<'a> Look<'a> {
                 Some(object) if screen.moves => object.pieces_at(self.film.strikes, Tick(m.tick.into()))?,
                 _ => None,
             };
+            let lead = crate::screen::Lead::from_state(scene, m.state, &screen.object);
             for cell in &screen.cells {
                 let rest = &screen.rest[cell.row];
                 let row = cell.row as u32;
-                let now = now.as_ref().map_or_else(|| rest.resting(row), |now| now[cell.row]);
+                let mut now = now.as_ref().map_or_else(|| rest.resting(row), |now| now[cell.row]);
+                if let Some(lead) = lead {
+                    now.place = lead.place(now.place);
+                    now.turn = lead.turn(now.turn);
+                    now.size = lead.size(now.size);
+                }
                 if now.size.contains(&0.0) {
                     continue;
                 }
@@ -1763,7 +1772,8 @@ impl<'a> Look<'a> {
         let shown = self.screens.iter().map(|screen| {
             let pictures = m.pictures.shown.iter();
             let picture = pictures.clone().find(|(look, _)| *look == screen.look);
-            screen.at(&blocks[&screen.look].own.screen, &post, picture.map(|(_, at)| *at))
+            let lead = crate::screen::Lead::from_state(scene, m.state, &screen.object);
+            screen.at(&blocks[&screen.look].own.screen, &post, picture.map(|(_, at)| *at), lead)
         });
         let shown: Vec<_> = shown.collect();
         // a body in a copy that light does not notice runs with the time like any such thing
@@ -3110,4 +3120,33 @@ fn list_lamps(g: &mut Graph, places: &[LampAt]) -> BufferId {
     let id = g.temp_buffer("lamp places", size_of_val(places) as u64);
     g.upload(id, places);
     id
+}
+
+#[cfg(test)]
+mod performance_tests {
+    use super::*;
+    use rendom_core::{FilmTime, Table};
+    use rendom_scene::{Channel, LightMode, Performance, Performed, SceneId};
+
+    #[test]
+    fn performed_drift_overrides_inherited_wind_and_a_performed_lamp_stays_live() {
+        let mut scene = Scene::read("scene.json", include_str!("../../../tests/fixtures/first/scene.json")).unwrap();
+        let time = FilmTime::read("time.json", include_str!("../../../tests/fixtures/first/time.json")).unwrap();
+        let name = |word| Name::new(word).unwrap();
+        scene.wind = Some(serde_json::from_value(serde_json::json!({"speed":1})).unwrap());
+        scene.looks.insert(name("mist"), rendom_scene::Look::plain("air.fog"));
+        scene.looks.insert(name("lamp"), rendom_scene::Look::plain("light.small"));
+        let window = Performed::new(Tick(0), Tick(0), Some(Tick(1)), BTreeMap::new(),
+            ["mist.drift", "lamp.strength"].into_iter().map(|channel| {
+                (name(channel), Channel { values: vec![1.0], steps: false })
+            }).collect(), Table::default(), Tick(0));
+        let rows = Performance { of: SceneId::of(0, &scene, &time),
+            shots: BTreeMap::from([(scene.shots[0].name.clone(), Arc::new(window))]) };
+        let film = rendom_scene::Film { scene: &scene, time: &time, folder: Path::new("."), rows: Some(&rows) };
+        assert!(inherits_fog_wind(&scene, None));
+        assert!(!inherits_fog_wind(&scene, Some(film)));
+        let lamp = &scene.looks[&name("lamp")];
+        assert_eq!(lamp.effective_light_mode(&name("lamp"), &scene), LightMode::Mixed);
+        assert_eq!(lamp.film_light_mode(&name("lamp"), film), LightMode::Live);
+    }
 }

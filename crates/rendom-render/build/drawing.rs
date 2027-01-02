@@ -31,7 +31,8 @@ pub const DRAWING: [&str; 20] = [
 
 /// A change in one of these costs nobody a film; with the reason.
 #[cfg(test)]
-pub const NOT_DRAWING: [(&str, &str); 15] = [
+pub const NOT_DRAWING: [(&str, &str); 16] = [
+    ("rendom-act", "performs motion before drawing; poses and channels are in the frame identity"),
     ("rendom-brush", "paints strokes, stamps and washes into files; their digests are in the identity"),
     ("rendom-check", "looks at finished frames"),
     ("rendom-cli", "commands and guide; a frame is drawn by rendom-render"),
