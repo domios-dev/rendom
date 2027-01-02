@@ -168,6 +168,24 @@ impl ImageDesc {
         !self.format.is_depth() && self.samples <= 1 && self.usage().contains(ImageUsage::COPY_TO)
     }
 
+    pub(crate) fn require_blit_to(self, name: &str, to: Self, destination: &str) -> Result<()> {
+        if self.format.is_depth() || to.format.is_depth()
+            || self.format.is_uint() != to.format.is_uint()
+            || self.samples > 1 || to.samples > 1
+            || self.is_3d() || to.is_3d()
+        {
+            return Err(Error::new(
+                "gpu.blit",
+                format!(
+                    "Cannot blit '{name}' ({:?}, {}x) into '{destination}' ({:?}, {}x)",
+                    self.format, self.samples, to.format, to.samples,
+                ),
+                "Blit single-sampled two-dimensional colour images. Use integer formats on both ends when blitting integer values.",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn is_3d(&self) -> bool {
         self.depth > 1
     }

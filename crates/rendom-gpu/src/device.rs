@@ -208,7 +208,7 @@ impl Device {
     fn open_with_probe(
         options: DeviceOptions,
         plan: impl FnOnce(Abilities) -> Result<()>,
-        probe: impl FnOnce(Abilities) -> Abilities,
+        probe_ray_query: impl FnOnce(bool) -> bool,
     ) -> Result<Device> {
         if TAKEN.swap(true, SeqCst) {
             return Err(Error::new(
@@ -218,7 +218,7 @@ impl Device {
             ));
         }
         Ok(Device(Arc::new(Shared {
-            core: Arc::new(Core::open(options, plan, probe)?),
+            core: Arc::new(Core::open(options, plan, probe_ray_query)?),
             flying: Mutex::default(),
             free: Mutex::default(),
             kernels: Mutex::default(),
@@ -327,7 +327,7 @@ impl Core {
     fn open(
         options: DeviceOptions,
         plan: impl FnOnce(Abilities) -> Result<()>,
-        probe: impl FnOnce(Abilities) -> Abilities,
+        probe_ray_query: impl FnOnce(bool) -> bool,
     ) -> Result<Core> {
         let mut undo = Undo::default();
         undo.push("claim", || TAKEN.store(false, SeqCst)).ok();
@@ -457,10 +457,11 @@ impl Core {
                     .push_next(&mut available_accel)
                     .push_next(&mut available_ray),
             );
+            let has_ray_query = probe_ray_query(available_ray.ray_query == vk::TRUE);
             let rays = if has_ray_extensions
                 && available12.buffer_device_address == vk::TRUE
                 && available_accel.acceleration_structure == vk::TRUE
-                && available_ray.ray_query == vk::TRUE
+                && has_ray_query
             {
                 if instance.get_physical_device_properties(gpu).device_type == vk::PhysicalDeviceType::CPU {
                     Rays::Software
@@ -470,7 +471,7 @@ impl Core {
             } else {
                 Rays::None
             };
-            let abilities = probe(Abilities { rays });
+            let abilities = Abilities { rays };
             plan(abilities)?;
             abilities.require_inline_rays()?;
 
@@ -845,7 +846,7 @@ mod tests {
                 assert_eq!(abilities.rays, Rays::None);
                 abilities.require_inline_rays()
             },
-            |_| Abilities { rays: Rays::None },
+            |_| false,
         );
         *lock(&BREAK_AFTER) = "";
         assert!(planned);

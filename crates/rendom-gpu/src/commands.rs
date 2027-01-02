@@ -848,25 +848,7 @@ impl Commands {
         }
         let src = from.desc();
         let dst = to.desc();
-        if src.format.is_depth() || dst.format.is_depth()
-            || src.format.is_uint() != dst.format.is_uint()
-            || src.samples > 1 || dst.samples > 1
-            || src.is_3d() || dst.is_3d()
-        {
-            return Err(Error::new(
-                "gpu.blit",
-                format!(
-                    "Cannot blit '{}' ({:?}, {}x) into '{}' ({:?}, {}x)",
-                    from.name(),
-                    src.format,
-                    src.samples,
-                    to.name(),
-                    dst.format,
-                    dst.samples,
-                ),
-                "Blit single-sampled two-dimensional colour images. Use integer formats on both ends when blitting integer values.",
-            ));
-        }
+        src.require_blit_to(from.name(), dst, to.name())?;
         self.touch_image(from, S::BLIT, A::TRANSFER_READ, false);
         self.touch_image(to, S::BLIT, A::TRANSFER_WRITE, true);
         self.flush();

@@ -6,7 +6,7 @@
 use crate::device::{Core, lock};
 use crate::backend::{Presentation, Raw, Screen};
 use crate::memory::WHOLE;
-use crate::{Device, Error, Fault, Image, ImageUsage, Result, Ticket};
+use crate::{Device, Error, Fault, Format, Image, ImageDesc, ImageUsage, Result, Ticket};
 use ash::{khr, vk};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::Ordering;
@@ -320,7 +320,7 @@ impl Swapchain {
         let format = choose_format(&formats).ok_or_else(|| {
             Error::new(
                 "gpu.surface",
-                "Window surface reported no supported pixel formats",
+                "Window surface reported no supported colour format",
                 "Ensure the window is open on an active display.",
             )
         })?;
@@ -614,6 +614,10 @@ impl Swapchain {
         for overlay in overlays {
             overlay.image.require_usage(ImageUsage::COPY_FROM)?;
         }
+        validate_present_formats(
+            (src.name(), src.desc()),
+            overlays.iter().map(|overlay| (overlay.image.name(), overlay.image.desc())),
+        )?;
         let loan = self.loan.as_ref().filter(|loan| {
             loan.token.as_ptr() == Arc::as_ptr(&image.0)
         }).ok_or_else(|| Error::new("gpu.image_loan", "The window did not lend this image", "Borrow a new image from this window."))?;
@@ -988,6 +992,18 @@ fn choose_extent(caps: &vk::SurfaceCapabilitiesKHR, width: u32, height: u32) -> 
     }
 }
 
+fn validate_present_formats<'a>(
+    source: (&'a str, ImageDesc),
+    overlays: impl IntoIterator<Item = (&'a str, ImageDesc)>,
+) -> Result<()> {
+    // Surface formats accepted by choose_format are single-sampled non-integer colour.
+    let window = ImageDesc::new(1, 1, Format::Rgba8);
+    for (name, desc) in std::iter::once(source).chain(overlays) {
+        desc.require_blit_to(name, window, "window")?;
+    }
+    Ok(())
+}
+
 /// Prefer UNORM sRGB-nonlinear so already-sRGB `R8G8B8A8_UNORM` images blit without double gamma.
 fn choose_format(formats: &[vk::SurfaceFormatKHR]) -> Option<vk::SurfaceFormatKHR> {
     let preferred = [
@@ -1008,7 +1024,15 @@ fn choose_format(formats: &[vk::SurfaceFormatKHR]) -> Option<vk::SurfaceFormatKH
             return Some(*found);
         }
     }
-    formats.first().copied()
+    // The encoder blits non-integer colour and clears the window with float values.
+    formats.iter().copied().find(|format| matches!(
+        format.format,
+        vk::Format::B8G8R8A8_UNORM | vk::Format::R8G8B8A8_UNORM
+            | vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_SRGB
+            | vk::Format::A8B8G8R8_UNORM_PACK32 | vk::Format::A8B8G8R8_SRGB_PACK32
+            | vk::Format::A2B10G10R10_UNORM_PACK32 | vk::Format::A2R10G10B10_UNORM_PACK32
+            | vk::Format::R16G16B16A16_UNORM | vk::Format::R16G16B16A16_SFLOAT
+    ))
 }
 
 fn choose_present_mode(modes: &[vk::PresentModeKHR], uncapped: bool) -> vk::PresentModeKHR {
@@ -1071,6 +1095,29 @@ pub(crate) fn fit_aspect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (i32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presentation_refuses_integer_sources_and_overlays() {
+        let color = ImageDesc::new(1, 1, Format::Rgba8);
+        let integer = ImageDesc::new(1, 1, Format::R32Uint);
+        for (src, overlay, refused) in [
+            (integer, color, "source"),
+            (color, integer, "overlay"),
+        ] {
+            let error = validate_present_formats(("source", src), [("overlay", overlay)])
+                .unwrap_err();
+            assert_eq!(error.code, "gpu.blit");
+            assert!(error.message.contains(refused));
+        }
+        validate_present_formats(("source", color), [("overlay", color)]).unwrap();
+        let integer_window = vk::SurfaceFormatKHR::default().format(vk::Format::R32_UINT);
+        let fallback_window = vk::SurfaceFormatKHR::default().format(vk::Format::B8G8R8A8_SRGB);
+        assert!(choose_format(&[integer_window]).is_none());
+        assert_eq!(
+            choose_format(&[integer_window, fallback_window]).unwrap().format,
+            fallback_window.format,
+        );
+    }
 
     #[test]
     fn fit_aspect_preserves_ratio_and_centers() {

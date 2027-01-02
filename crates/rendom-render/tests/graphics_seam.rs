@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs;
 use std::path::Path;
 
@@ -18,7 +19,11 @@ fn tokens(source: &str) -> Vec<(&str, usize)> {
         match rest {
             [byte, ..] if byte.is_ascii_whitespace() => include = false,
             [b'/', b'/', ..] => {
-                end = start + rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+                end = start
+                    + rest
+                        .iter()
+                        .position(|&b| matches!(b, b'\r' | b'\n'))
+                        .unwrap_or(rest.len());
                 include = false;
             }
             [b'/', b'*', ..] => {
@@ -107,7 +112,35 @@ fn raw_string(rest: &[u8]) -> Option<usize> {
     }))
 }
 
-fn forbidden(source: &str) -> Option<(&str, usize)> {
+fn shader_literal(literal: &str) -> Option<Cow<'_, str>> {
+    let open = literal.find('"')?;
+    let close = literal.rfind('"')?;
+    if open == close {
+        return None;
+    }
+    let body = &literal[open + 1..close];
+    if ![
+        "[[",
+        "[shader",
+        "numthreads",
+        "SV_",
+        "#include",
+        "RENDOM_PUSH_CONSTANT",
+    ]
+    .iter()
+    .any(|marker| body.contains(marker))
+    {
+        return None;
+    }
+    if literal.starts_with('"') {
+        // An escaped line break ends Slang line comments without adding a Rust source line.
+        Some(Cow::Owned(body.replace("\\n", "\r").replace("\\\"", "\"")))
+    } else {
+        Some(Cow::Borrowed(body))
+    }
+}
+
+fn forbidden(source: &str, check_literals: bool) -> Option<(&'static str, usize)> {
     let tokens = tokens(source);
     let mut import = false;
     let mut macro_scope = Vec::new();
@@ -124,14 +157,19 @@ fn forbidden(source: &str) -> Option<(&str, usize)> {
             ")" | "]" | "}" => {
                 macro_scope.pop();
             }
-            "spirv" => return Some((name, line)),
-            "ash" | "vk" | "metal"
+            "spirv" => return Some(("spirv", line)),
+            api @ ("ash" | "vk" | "metal")
                 if qualified
                     || import
                     || matches!(previous, "mod" | "namespace")
                     || (in_macro && previous != "." && next != ":") =>
             {
-                return Some((name, line));
+                let api = match api {
+                    "ash" => "ash",
+                    "vk" => "vk",
+                    _ => "metal",
+                };
+                return Some((api, line));
             }
             "metal_stdlib" => return Some(("metal", line)),
             "\"metal_stdlib\"" if previous == "include" => return Some(("metal", line)),
@@ -148,6 +186,13 @@ fn forbidden(source: &str) -> Option<(&str, usize)> {
                 }
             }
             _ => {}
+        }
+        if check_literals {
+            if let Some((api, inner_line)) =
+                shader_literal(name).and_then(|shader| forbidden(&shader, false))
+            {
+                return Some((api, line + inner_line - 1));
+            }
         }
     }
     None
@@ -166,7 +211,8 @@ fn scan(path: &Path, violations: &mut Vec<String>) {
         Some("rs" | "slang" | "slangh")
     ) && !path.ends_with("rendom-render/tests/graphics_seam.rs")
     {
-        if let Some((api, line)) = forbidden(&fs::read_to_string(path).unwrap()) {
+        let rust = path.extension().is_some_and(|ext| ext == "rs");
+        if let Some((api, line)) = forbidden(&fs::read_to_string(path).unwrap(), rust) {
             violations.push(format!("{}:{} uses {api}", path.display(), line));
         }
     }
@@ -210,7 +256,7 @@ fn planted_backend_names_are_rejected() {
         ("#include <metal_stdlib>", "metal", 1),
         ("#include \"metal_stdlib\"", "metal", 1),
     ] {
-        assert_eq!(forbidden(source), Some((api, line)), "{source}");
+        assert_eq!(forbidden(source, true), Some((api, line)), "{source}");
     }
     for source in [
         "surface.metal = 0.0;",
@@ -219,8 +265,24 @@ fn planted_backend_names_are_rejected() {
         r##"let raw = br#"// vk::Buffer"#; /* outer /* vk::Buffer */ ash::X */"##,
         r##"let raw = br#"vk::Buffer"#; /* ash::X */"##,
     ] {
-        assert_eq!(forbidden(source), None, "{source}");
+        assert_eq!(forbidden(source, true), None, "{source}");
     }
+}
+
+#[test]
+fn planted_push_constant_in_embedded_slang_is_rejected() {
+    let place = r##"const PLACE: &str = r#"
+#include "rendom/accel.slang"
+struct P { uint count; float time; ShapeRef shape; };
+[[vk::push_constant]] ConstantBuffer<P> p;
+RWStructuredBuffer<RayInstance> instances;
+[shader("compute")] [numthreads(16, 1, 1)] void main() {}
+"#;"##;
+    assert_eq!(forbidden(place, true), Some(("vk", 4)));
+    let cooked = r#"let source = "// declaration\n[[vk::push_constant]] ConstantBuffer<P> p;";"#;
+    assert_eq!(forbidden(cooked, true), Some(("vk", 1)));
+    let neutral = place.replace("[[vk::push_constant]]", "RENDOM_PUSH_CONSTANT");
+    assert_eq!(forbidden(&neutral, true), None);
 }
 
 #[test]
