@@ -2072,6 +2072,18 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
                     return Err(format!("{name} setup failed: {}", added.stdout));
                 }
             }
+            if name == "scene room rm" {
+                let added = run_rendom(
+                    &[
+                        "scene", "room", "set", "hall", "inside=still_box", "decay=1.2", "wet=0.35",
+                        "--by", "demo",
+                    ],
+                    Some(film.path()),
+                );
+                if added.code != 0 {
+                    return Err(format!("{name} setup failed: {}", added.stdout));
+                }
+            }
             if name == "scene letters set" {
                 // the film of the tests has no words yet
                 let words = "scene letters add title text=AUTUMN height=0.8 at=[0,-9,20] hangs=air --by anna";

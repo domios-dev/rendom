@@ -71,6 +71,8 @@ pub struct LayoutScene {
     pub acts: Vec<rendom_scene::Act>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scripts: Vec<rendom_scene::Script>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound: Option<rendom_scene::SoundSettings>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sounds: Vec<rendom_scene::Sound>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

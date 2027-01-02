@@ -8,9 +8,9 @@ publish.workspace = true
 [dependencies]
 rendom-core = { path = "../rendom-core" }
 rendom-scene = { path = "../rendom-scene" }
+rendom-solid = { path = "../rendom-solid" }
 
 [dev-dependencies]
 rendom-act = { path = "../rendom-act" }
-rendom-solid = { path = "../rendom-solid" }
 rendom-speaker = { path = "../rendom-speaker" }
 serde_json = "1"

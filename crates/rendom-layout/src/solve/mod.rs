@@ -507,6 +507,7 @@ fn solve_layout(
         light_zones: layout.light_zones.clone(),
         acts: layout.acts.clone(),
         scripts: layout.scripts.clone(),
+        sound: layout.sound,
         sounds: layout.sounds.clone(),
         buses: layout.buses.clone(),
         rooms: layout.rooms.clone(),
