@@ -41,4 +41,4 @@ Run `rendom guide rendering --picture` to write `rendering.png` from the example
 
 ## Usual mistake
 
-- Passing an unknown quality (`quality.unknown`), or deleting `out/draft` instead of resuming in place.
+- Passing an unknown quality (`quality.unknown`), forcing a size of another shape than `scene.frame` (`quality.wrong_shape`), or deleting `out/draft` instead of resuming in place.
