@@ -301,11 +301,9 @@ impl<'a> Fast<'a> {
 
         let mut batch = ShaderBatch::with_capacity(5);
         let surface_sources = Surfaces::sources(&shaders, &look, &geometry, scene, &mut batch)?;
-        let reflection_features = mirrors::ReflectionFeatures {
-            water: surface_sources.has_water(),
-            clear_screen: look.fast_clear_screen(),
-            sharp: scene.film.rules == Some(2),
-        };
+        let reflection_features = mirrors::ReflectionFeatures::for_film(
+            film, surface_sources.has_water(), look.fast_clear_screen(),
+        );
         geometry.set_skip_unlit(!reflection_features.keeps_unlit());
         let use_light_grid = !scene.light_zones.is_empty();
         // Keep spot-beam shader support independent of the runtime fog toggle.
@@ -316,6 +314,7 @@ impl<'a> Fast<'a> {
         let shade_features = light::ShadeFeatures {
             meshes: geometry.has_meshes(),
             skins: surface_sources.has_skins,
+            patterns: geometry.has_mesh_patterns(),
             cuts: geometry.has_cuts(),
             reflections: reflection_features,
             points: points.is_some(),
@@ -342,7 +341,7 @@ impl<'a> Fast<'a> {
             shade_features,
             surface_bounce,
             &mut batch,
-        );
+        )?;
         Light::shadow_sources(
             &shaders,
             &look,
@@ -764,16 +763,6 @@ impl<'a> Fast<'a> {
                     mirror_air,
                 },
             );
-            {
-                let _phase = start_trace::scope(Phase::Foliage);
-                self.surfaces.record_foliage_composite(
-                    &mut passes,
-                    foliage.as_ref(),
-                    &surfaces,
-                    &lighting,
-                    &view,
-                );
-            }
             self.mirrors.record_mirrors(
                 &mut passes,
                 mirrors::MirrorInputs {
@@ -786,8 +775,19 @@ impl<'a> Fast<'a> {
                     bounce_tints: tints,
                     light_grid: grid.as_ref(),
                     view: &view,
+                    foliage: foliage.as_ref(),
                 },
             );
+            {
+                let _phase = start_trace::scope(Phase::Foliage);
+                self.surfaces.record_foliage_composite(
+                    &mut passes,
+                    foliage.as_ref(),
+                    &surfaces,
+                    &lighting,
+                    &view,
+                );
+            }
             let bloom = self
                 .finish
                 .record_bloom(&mut passes, &data, &lighting, &self.look);

@@ -15,6 +15,11 @@ void main(uint3 id : SV_DispatchThreadID)
 #include "fog.slang"
 #include "named.slang"
 #include "fast_gbuf.slang"
+#if FOLIAGE_COVERAGE
+#include "foliage_coverage.slang"
+ConstantBuffer<FoliageCam> foliage_cam;
+Texture2D<float> foliage_depth;
+#endif
 #include "bounce_samples.slang"
 #include "fast_shadows.slang"
 #include "sky_probe.slang"
@@ -23,7 +28,9 @@ StructuredBuffer<Spot> spots;
 #include "water_reflection.slang"
 #include "screen.slang"
 #include "fog_halo.slang"
-#include "finite_lamp.slang"
+#if FILM_LIGHT
+#include "film_light.slang"
+#endif
 #if SKINS
 #include "film_mesh.slang"
 #endif
@@ -42,6 +49,11 @@ StructuredBuffer<Water> waters;
 StructuredBuffer<uint> refl_normals;
 StructuredBuffer<uint> face_normals;
 StructuredBuffer<uint> edge_face_normals;
+#if PATTERNS
+StructuredBuffer<uint> mesh_pattern_first;
+StructuredBuffer<float3> mesh_patterns;
+static const uint NO_PATTERNS = 0xffffffffu;
+#endif
 #endif
 StructuredBuffer<FastHit> hits;
 StructuredBuffer<FastShown> shown;
@@ -55,6 +67,8 @@ StructuredBuffer<BounceSample> bounce_columns;
 RWTexture2D<float4> mean_image;
 RWStructuredBuffer<float3> linear_out;
 
+#include "hit_material.slang"
+
 struct MirrorHit
 {
     Hit hit;
@@ -63,12 +77,23 @@ struct MirrorHit
     float3 shading_normal;
 };
 
-MirrorHit closestMirror(RayDesc ray, uint receiver)
+MirrorHit closestMirror(RayDesc ray, Hit receiver)
 {
     ReflectRawHit raw = {false, true, 0u, 0u, 0u, ray.TMax, float2(0.0)};
-    if (sparams.has_landed != 0u) reflect_accel(landed, ray, true, MIRROR_MASK, receiver, 0.0, raw);
-    if (sparams.has_flying != 0u) reflect_accel(flying, ray, false, MIRROR_MASK, receiver, 0.0, raw);
-    if (sparams.has_unlit != 0u) reflect_accel(refl_unlit, ray, false, MIRROR_MASK, receiver, 0.0, raw);
+    float local = 0.0;
+#if MESHES
+    if (receiver.row != NO_PIECE && isMesh(receiver.row))
+    {
+        // The backface retry is limited to the launch offset projected along
+        // the reflected ray. Front faces and other instances remain eligible.
+        float gap = length(ray.Origin - receiver.place);
+        float slope = max(abs(dot(receiver.normal, ray.Direction)), 0.15);
+        local = max(localSelfSkip(receiver, ray.Direction, false), min(2.0 * gap / slope, 0.05 * receiver.distance));
+    }
+#endif
+    if (sparams.has_landed != 0u) reflect_accel(landed, ray, true, MIRROR_MASK, receiver.row, local, raw);
+    if (sparams.has_flying != 0u) reflect_accel(flying, ray, false, MIRROR_MASK, receiver.row, local, raw);
+    if (sparams.has_unlit != 0u) reflect_accel(refl_unlit, ray, false, MIRROR_MASK, receiver.row, local, raw);
 
     MirrorHit result = {};
     Hit h = {};
@@ -99,18 +124,15 @@ MirrorHit closestMirror(RayDesc ray, uint receiver)
         h.colour = old.colour;
         h.piece = r.id;
         h.row = row;
-        h.turn = raw.at_rest ? r.rest_turn : refl_now[pieceRow(row)].turn;
-        float3 centre = raw.at_rest ? r.rest_place : refl_now[pieceRow(row)].place;
-#if COPY_BITS
-        if (!raw.at_rest && isInCopy(row))
+        PieceNow moment = refl_now[pieceRow(row)];
+        if (raw.at_rest)
         {
-            PieceRest body = scaledBody(rest[storedRow(row)], copy_rest[pieceRow(row)].scale);
-            centre += leanBy(copy_rest[pieceRow(row)].lean, rotate(h.turn, body.rest_place));
-            h.turn = turnOf(h.turn, body.rest_turn);
+            PieceRest base = rest[pieceRow(row)];
+            moment.place = base.rest_place;
+            moment.turn = base.rest_turn;
+            moment.size = base.full_size;
         }
-#endif
-        h.pattern_point = rotateBack(r.anchor_turn, rotateBack(h.turn, h.place - centre) - r.anchor_place);
-        h.pattern_offset = r.pattern_offset;
+        reconstructPattern(h, moment);
         result.triangle = raw.triangle;
 #if MESHES
         if (isMesh(row) && raw.geom_idx != 0u) result.triangle += meshOf(row).solid;
@@ -152,131 +174,103 @@ MirrorHit closestMirror(RayDesc ray, uint receiver)
         float3 second = fastUnpackOct16(refl_normals[indices.y]);
         float3 third = fastUnpackOct16(refl_normals[indices.z]);
         float2 uv = result.barycentric;
-        float3 local = first + uv.x * (second - first) + uv.y * (third - first);
-        float3 scale = m.size / max(restOf(h.row).full_size, 1e-6);
-        float3 normal = rotate(h.turn, normalize(local * scale));
+        PieceRest r = restOf(h.row);
+        float3 m_size = r.full_size;
+        if (!raw.at_rest)
+        {
+            PieceNow moment = refl_now[pieceRow(h.row)];
+#if COPY_BITS
+            if (!isInCopy(h.row))
+#endif
+                m_size = moment.size;
+        }
+        float3 scale = m.size / max(m_size, 1e-6);
+        float3 local = normalize(first * scale) * (1.0 - uv.x - uv.y)
+              + normalize(second * scale) * uv.x + normalize(third * scale) * uv.y;
+        float4 body_turn = fastTurnAfter(h.turn, float4(-r.anchor_turn.xyz, r.anchor_turn.w));
+        float3 normal = rotate(body_turn, normalize(local));
+#if COPY_BITS
+        if (isInCopy(h.row))
+        {
+            CopyRest copy = copy_rest[pieceRow(h.row)];
+            PieceRest base = rest[pieceRow(h.row)];
+            if (!raw.at_rest)
+            {
+                PieceNow moment = refl_now[pieceRow(h.row)];
+                float3 grown = moment.size / max(base.full_size, 1e-6);
+                normal = rotate(moment.turn, rotate(rest[storedRow(h.row)].rest_turn, normalize(local)) / max(grown, 1e-6));
+            }
+            normal.z -= dot(copy.lean, normal.xy);
+            normal = normalize(normal);
+        }
+#endif
         if (dot(normal, h.normal) < 0.0) normal = -normal;
         result.shading_normal = face_eye(normal, -ray.Direction);
+#if PATTERNS
+        float3 baked;
+        if (fastMeshPatternFromTri(h.row, corners, uv, baked)) result.hit.pattern_point = baked;
+#endif
     }
 #endif
     return result;
 }
 
-Skin mirrorMaterial(MirrorHit seen, float3 view, float footprint)
+Shown mirrorMaterial(MirrorHit seen, float3 view, float footprint, float flat_pixel)
 {
     Hit h = seen.hit;
     h.normal = seen.shading_normal;
-    Skin result = {h.normal, h.colour, float3(0.04), 0.65, 0.0, float3(0)};
+    Shown s = {{h.colour, 0.65, h.normal, 0.0, float3(0), 0.04, 0.0}, 0u};
     Named n;
-    if (frame.objects == 0u || !find(h.object, n)) return result;
+    if (frame.objects == 0u || !find(h.object, n)) return s;
 #if SKINS
     if (n.parts != 0u && h.row != NO_PIECE && isMesh(h.row))
         n = part_named[n.parts - 1u + meshPartOf(h.row, seen.triangle)];
 #endif
-    float3 own_normal = rotateBack(h.turn, h.normal);
-    float3 point = h.pattern_point + h.pattern_offset;
-    float3 local = h.pattern_point;
-    if (h.row != NO_PIECE)
-    {
-        PieceRest r = restOf(h.row);
-        local = r.anchor_place + rotate(r.anchor_turn, h.pattern_point);
-    }
-    if (n.family == PLAIN)
-    {
-        Plain p = refl_plain[n.slot];
-        return skin_of({{p.colour * h.colour, p.roughness, h.normal, p.metal, p.glow, p.mirror, p.chalk}, 0u});
-    }
-    if (n.family == STONE)
-    {
-        float3 up = rotateBack(h.turn, float3(0, 0, 1));
-        result = stone(point, own_normal, up, FARTHEST, footprint, h.seed, refl_stone[n.slot]);
-        result.colour *= h.colour;
-    }
+    if (n.family == PLAIN) s = hitPlain(h, refl_plain[n.slot]);
+    else if (n.family == STONE) s = hitStone(h, footprint, refl_stone[n.slot]);
 #if MIRROR_WATER_HIT
-    else if (n.family == WATER)
-    {
-        result = water(h.place.xy, time_here(), footprint, h.seed, waters[n.slot]);
-        result.normal = face_eye(result.normal, view);
-        return result;
-    }
+    else if (n.family == WATER) s = hitWater(h, footprint, waters[n.slot]);
 #endif
-    else if (n.family == METAL)
-    {
-        result = metal(point, own_normal, footprint, h.seed, refl_metal[n.slot]);
-    }
-    else if (n.family == PANE)
-    {
-        result = pane(point, local, own_normal, footprint, h.seed, refl_pane[n.slot]);
-        result.colour *= h.colour;
-        result.glow *= h.colour;
-    }
-    else if (n.family == 1000u)
-    {
-        ScreenAt material = screens[n.slot];
-        float3 rest_place = h.place;
-        float3 rest_normal = h.normal;
-        float3 rest_view = view;
-        if (h.row != NO_PIECE)
-        {
-            PieceRest r = restOf(h.row);
-            rest_place = r.rest_place + rotate(r.rest_turn, local);
-            rest_normal = rotate(r.rest_turn, own_normal);
-            rest_view = rotate(r.rest_turn, rotateBack(h.turn, view));
-        }
-        Surface s = screen(material, rest_place, rest_normal, rest_view, footprint);
-        s.normal = h.normal;
-        s.glow *= h.colour;
-        return skin_of({s, 0u});
-    }
+    else if (n.family == METAL) s = hitMetal(h, footprint, refl_metal[n.slot]);
+    else if (n.family == PANE) s = hitPane(h, footprint, refl_pane[n.slot]);
+    else if (n.family == 1000u) s = hitScreen(h, view, flat_pixel, screens[n.slot]);
 #if SKINS
     else if (n.family == 1001u && h.row != NO_PIECE && isMesh(h.row))
     {
         uint2 bary = uint2(round(saturate(seen.barycentric) * 65535.0));
-        mesh_is_here(uint2(seen.triangle, bary.x | (bary.y << 16)), view, footprint);
-        Surface s = meshSurface(h);
+        mesh_is_here(uint2(seen.triangle, bary.x | (bary.y << 16)), view, flat_pixel);
+        s.surface = meshSurface(h);
         Mesh m = refl_mesh_look[n.slot];
-        s.colour = saturate(s.colour * m.tint);
-        s.roughness = clamp(s.roughness * m.roughness, 0.03, 1.0);
-        s.glow *= m.glow;
-        s.mirror = m.mirror;
-        s.chalk = m.chalk;
-        return skin_of({s, 0u});
+        s.surface.colour = saturate(s.surface.colour * m.tint);
+        s.surface.roughness = clamp(s.surface.roughness * m.roughness, 0.03, 1.0);
+        s.surface.glow *= m.glow;
+        s.surface.mirror = m.mirror;
+        s.surface.chalk = m.chalk;
     }
 #endif
-    else return result;
-    result.normal = face_eye(rotate(h.turn, result.normal), view);
-    return result;
+    if (n.family == PLAIN || n.family == STONE || n.family == METAL || n.family == 1001u)
+        snow_over(s, h, n.snow, footprint);
+    s.surface.normal = face_eye(s.surface.normal, view);
+    if (frame.unlit != 0u && (n.unlit != 0u || s.surface.roughness < A_MIRROR)) s.is_lamp |= RUNS;
+    return fastUnpackShown(fastPackShown(s));
 }
 
-float lampVisibility(float3 from, float3 offset, float3 way, float distance,
-                     float radius, float3 across, float3 along)
+#if SOFT_SHADOWS
+#include "area_visibility.slang"
+
+float areaShadow(Hit h, uint2 pixel, uint slot, float3 from, float3 way, float end, float slope, uint packed_face)
 {
-    float end = max(distance - radius, 0.001);
-    if (radius <= 0.001 || radius <= distance * frame.pixel)
-        return traceShadow(from, way, end);
-
-    // Sample the projected emitter across both axes. Ball taps terminate
-    // on the near hemisphere, and pane taps terminate on the pane.
-    bool ball = all(across == 0.0);
-    if (ball)
-    {
-        frame_of(way, across, along);
-        across *= radius;
-        along *= radius;
-    }
-    float spread = ball ? 0.5 : 0.57735027;
-    float near = ball ? radius * 0.70710678 : 0.0;
-    float visible = 0.0;
-    [loop]
-    for (uint tap = 0u; tap < 4u; ++tap)
-    {
-        float2 sign = select((uint2(tap, tap >> 1u) & 1u) != 0u, float2(1.0), float2(-1.0));
-        float3 to = offset + spread * (sign.x * across + sign.y * along) - near * way;
-        float length_to = length(to);
-        visible += traceShadow(from, to / max(length_to, 1e-6), max(length_to - 0.001, 0.0));
-    }
-    return visible * 0.25;
+    pixel.x = frame.size.x - 1u - pixel.x;
+    const bool do_exact = true;
+    const float contact = 0.0;
+#include "hit_area.slang"
+    return acc / float(taps);
 }
+#endif
+#include "hit_lighting.slang"
+#if USE_LIGHT_GRID
+#include "hit_contact.slang"
+#endif
 
 float3 reflectedDiffuse(LookStage st, Hit h, Skin k)
 {
@@ -295,59 +289,25 @@ float3 reflectedDiffuse(LookStage st, Hit h, Skin k)
     return open * (0.5 * ambientSky(st, k.normal) + 0.125 * st.sky.fill);
 }
 
-float3 reflectedLight(LookStage st, Hit h, Skin k, float3 view)
+float3 reflectedLight(LookStage st, Hit h, Shown s, float3 view, uint2 pixel)
 {
-    float3 colour = k.glow;
-    float3 from = off_surface(h, 0.0, h.normal);
-#if USE_LIGHT_GRID
-    LightGridSample zone = sampleLightGridSurface(h.place, k.normal, view);
-#endif
-    float3 key = way_of(st.key);
-    if (st.key.strength > 0.0 && dot(k.normal, key) > 0.0)
-        colour += far_light(st.key, h.place) * traceShadow(from, key, FARTHEST) * surface_light(k, key, view);
-    for (uint i = 0; i < frame.spots; ++i)
+    Skin k = skin_of(s);
+    float3 sum = k.glow;
+    float arrives = 0.0, rim_arrives = 0.0;
+    const bool need_rim_light = false;
+#include "hit_emitters.slang"
+    if (sparams.indirect != 0u && any(k.colour > 1e-3))
     {
-        Spot spot = spots[i];
-        float3 offset = spot.place - from;
-        float distance = length(offset);
-        float3 way = offset / max(distance, 0.001);
-        float3 incident = spot_light(spot, h.place);
-        if (dot(k.normal, way) > 0.0 && any(incident > 0.0))
-            colour += incident * lampVisibility(from, offset, way, distance, spot.size, 0.0, 0.0)
-                * surface_light(finiteLampSkin(k, spot.size, distance), way, view);
+#if USE_LIGHT_GRID
+        float3 fill = lg_direct.coverage > 0.001
+            ? ambientProbe(st, h, k, 0u, uint2(0), view)
+            : reflectedDiffuse(st, h, k);
+#else
+        float3 fill = reflectedDiffuse(st, h, k);
+#endif
+        sum += shadeContact(k, fill);
     }
-    for (uint i = 0; i < frame.lamps; ++i)
-    {
-        Lamp lamp = lamps[i];
-        float3 offset = lamp.place - from;
-        float squared = dot(offset, offset);
-        float distance = sqrt(max(squared, 1e-6));
-        float3 way = offset / distance;
-        if (dot(k.normal, way) <= 0.0 || all(lamp.power <= 0.0)) continue;
-        float emit = 1.0;
-        if (any(lamp.across != 0.0))
-        {
-            float cos_panel = dot(normalize(cross(lamp.across, lamp.along)), -way);
-            emit = lamp.thick < 0.0 ? max(cos_panel, 0.0) : abs(cos_panel);
-        }
-        float live = 1.0;
-#if USE_LIGHT_GRID
-        if (lgIsLampBaked(i)) live -= zone.coverage;
-#endif
-        float3 incident = live * emit * lamp.power / (PI * max(squared, lamp.radius * lamp.radius + 1e-4));
-        if (any(incident > 0.0))
-            colour += incident * lampVisibility(from, offset, way, distance, lamp.radius, lamp.across, lamp.along)
-                * surface_light(finiteLampSkin(k, lamp.radius, distance), way, view);
-    }
-    if (all(k.colour <= 1e-5)) return colour;
-#if USE_LIGHT_GRID
-    if (zone.coverage >= 0.999) return colour + k.colour * zone.irradiance;
-#endif
-    float3 fill = reflectedDiffuse(st, h, k);
-#if USE_LIGHT_GRID
-    fill = lerp(fill, zone.irradiance, zone.coverage);
-#endif
-    return colour + k.colour * fill;
+    return sum;
 }
 
 float3 mirrorSky(LookStage st, float3 way)
@@ -385,14 +345,20 @@ float3 surroundings(LookStage st, Hit h, uint2 pixel, float3 from, float3 way, f
     if (broad < 1.0)
     {
         RayDesc ray = {from, 0.0, way, FARTHEST};
-        MirrorHit seen = closestMirror(ray, h.row);
+        MirrorHit seen = closestMirror(ray, h);
         if (seen.hit.object == 0u)
             sharp = mirrorSky(st, way);
         else
         {
-            float footprint = pixel_size(h.distance + seen.hit.distance, frame.pixel, dot(seen.hit.normal, -way));
-            Skin material = mirrorMaterial(seen, -way, footprint);
-            sharp = reflectedLight(st, seen.hit, material, -way);
+            float path = h.distance + seen.hit.distance;
+            Hit receiver = seen.hit;
+            receiver.normal = fastUnpackOct16(fastPackOct16(seen.shading_normal));
+            receiver.colour = fastUnpackRgb10E2(fastPackRgb10E2(receiver.colour));
+            seen.hit.colour = receiver.colour;
+            seen.shading_normal = receiver.normal;
+            float footprint = pixel_size(path, frame.pixel, dot(receiver.normal, -way));
+            Shown material = mirrorMaterial(seen, -way, footprint, frame.pixel * path);
+            sharp = reflectedLight(st, receiver, material, -way, pixel);
         }
         sharp = mirrorHaze(st, from, way, seen.hit.distance, sharp);
     }
@@ -443,13 +409,19 @@ float3 mirrorSample(LookStage st, uint2 pixel, FastHit hit, FastShown packed, Ra
         way = normalize(way + h.normal * max(0.001 - dot(way, h.normal), 0.0));
     }
     float3 weight = mirrored(k.mirror, saturate(dot(k.normal, -ray.way)), k.roughness);
+    float transmit = clear ? float((shown.is_lamp >> DIM_AT) & 0xffu) / 255.0 : 0.0;
+    uint segments = transmit > 0.0 ? 2u : 1u;
     float3 result = 0.0;
-    if (any(weight > 0.0) && dot(way, h.normal) > 0.0)
-        result = weight * surroundings(st, h, pixel, off_surface(h, 0.0, way), way, k.roughness);
-    if (clear)
+    // Keep reflection and transmission at one call site for the shared hit
+    // shader. A normal mirror submits only its reflected segment.
+    [loop]
+    for (uint segment = 0u; segment < segments; ++segment)
     {
-        float transmit = float((shown.is_lamp >> DIM_AT) & 0xffu) / 255.0;
-        if (transmit > 0.0)
+        bool straight = segment == 1u;
+        float3 amount = straight ? transmit * (1.0 - weight) : weight;
+        if (all(amount <= 0.0) || (!straight && dot(way, h.normal) <= 0.0)) continue;
+        float3 origin;
+        if (straight)
         {
             float thickness = 0.0;
             if (h.row != NO_PIECE)
@@ -458,10 +430,12 @@ float3 mirrorSample(LookStage st, uint2 pixel, FastHit hit, FastShown packed, Ra
                 thickness = min(size.x, min(size.y, size.z));
             }
             float exit = thickness / max(abs(dot(ray.way, h.normal)), 0.15) + max(0.004, 2e-5 * h.distance);
-            result += transmit * (1.0 - weight) * surroundings(st, h, pixel, h.place + ray.way * exit, ray.way, 0.0);
+            origin = h.place + ray.way * exit;
         }
+        else origin = off_surface(h, 0.0, way);
+        result += amount * surroundings(st, h, pixel, origin, straight ? ray.way : way, straight ? 0.0 : k.roughness);
     }
-    else
+    if (!clear)
     {
         result *= 1.0 - float(shown.is_lamp >> DIM_AT) / 255.0;
     }
@@ -475,6 +449,11 @@ void main(uint3 id : SV_DispatchThreadID)
     if (any(pixel >= frame.size)) return;
     running = true;
     uint at = index_of(pixel);
+#if FOLIAGE_COVERAGE
+    float leaf_depth = foliageViewDepth(foliage_depth.Load(int3(pixel, 0)), foliage_cam.z_near);
+    FastHit primary = hits[at];
+    if (leaf_depth < foliageSceneDepth(foliage_cam, primary.place, primary.distance)) return;
+#endif
     uint meta = msaa_meta[at];
     LookStage st = stage[0];
     float3 sum = 0.0;
