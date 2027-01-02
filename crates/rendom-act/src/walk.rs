@@ -266,6 +266,10 @@ impl Walk {
     }
 
     /// The first film tick at or beyond a distance along this path.
+    pub(crate) fn peak_speed(&self) -> f32 {
+        self.path.iter().map(|leg| leg.peak as f32).fold(0.0, f32::max)
+    }
+
     pub(crate) fn at_distance(&self, distance: f32) -> Tick {
         let (mut low, mut high) = (self.starts.0, self.ends.0);
         while low < high {

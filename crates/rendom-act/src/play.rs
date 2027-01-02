@@ -452,6 +452,12 @@ impl<'s> Play<'s> {
                     }
                 };
                 omissions = omitted;
+                let pace = walker.as_ref().map_or(pace, |walker| {
+                    let distance = route.windows(2)
+                        .map(|pair| length(sub(pair[1].0, pair[0].0)))
+                        .sum();
+                    walker.pace_for(distance, pace)
+                });
                 let walk = Walk::along(starts, &route, pace)?;
                 ends = walk.ends();
                 let feet = if let Some(walker) = walker {

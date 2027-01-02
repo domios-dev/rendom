@@ -736,6 +736,12 @@ pub struct Event {
     pub ground: Option<rendom_core::ObjectId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foot: Option<Foot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swing_from: Option<Tick>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_swing_share: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_peak_foot_speed: Option<f32>,
 }
 
 /// A script declaration that supplied act strikes in this performance.
@@ -876,6 +882,12 @@ impl Snapshot {
                         Some(2) => Some(Foot::Right),
                         _ => None,
                     },
+                    swing_from: (number == 3).then(|| data.i32s("swing_from")
+                        .and_then(|values| values.get(row)).map(|&tick| Tick(i64::from(tick)))).flatten(),
+                    clip_swing_share: (number == 3).then(|| data.f32s("clip_swing_share")
+                        .and_then(|values| values.get(row)).copied()).flatten(),
+                    clip_peak_foot_speed: (number == 3).then(|| data.f32s("clip_peak_foot_speed")
+                        .and_then(|values| values.get(row)).copied()).flatten(),
                 });
             }
         }

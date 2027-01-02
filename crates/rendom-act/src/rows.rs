@@ -222,6 +222,9 @@ pub(crate) fn event_rows(play: &Play<'_>, grid: &ShotGrid) -> Result<Table, Erro
                         1.0,
                         0,
                         0,
+                        Tick(0),
+                        0.0,
+                        0.0,
                     ));
                 }
             }
@@ -231,7 +234,7 @@ pub(crate) fn event_rows(play: &Play<'_>, grid: &ShotGrid) -> Result<Table, Erro
                         || (event.tick == grid.end && grid.end == play.draft.time().end)
                 }) {
                     events.push((event.tick, who.object_id().0, 3, act.act.name.object_id().0,
-                        event.place, event.strength, event.ground.0, event.foot));
+                        event.place, event.strength, event.ground.0, event.foot, event.lift, event.swing_share, event.swing_peak));
                 }
             }
         }
@@ -264,7 +267,11 @@ pub(crate) fn event_rows(play: &Play<'_>, grid: &ShotGrid) -> Result<Table, Erro
         .with("strength", Column::F32(events.iter().map(|event| event.5).collect()))
         .with("ground", Column::U32(events.iter().map(|event| event.6).collect()));
     Ok(if events.iter().any(|event| event.7 != 0) {
-        table.with("foot", Column::U32(events.iter().map(|event| event.7).collect()))
+        table
+            .with("foot", Column::U32(events.iter().map(|event| event.7).collect()))
+            .with("swing_from", Column::I32(events.iter().map(|event| event.8.0 as i32).collect()))
+            .with("clip_swing_share", Column::F32(events.iter().map(|event| event.9).collect()))
+            .with("clip_peak_foot_speed", Column::F32(events.iter().map(|event| event.10).collect()))
     } else { table })
 }
 
