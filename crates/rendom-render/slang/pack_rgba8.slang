@@ -8,7 +8,7 @@ struct Params
     uint2 size;
 };
 
-[[vk::push_constant]] ConstantBuffer<Params> params;
+RENDOM_PUSH_CONSTANT ConstantBuffer<Params> params;
 StructuredBuffer<float3> picture;
 
 #if TO_IMAGE

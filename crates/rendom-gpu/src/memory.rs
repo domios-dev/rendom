@@ -128,10 +128,10 @@ pub(crate) struct Touched {
     pub write: (vk::PipelineStageFlags2, vk::AccessFlags2),
     /// Stages and accesses that have seen the last write.
     pub read: (vk::PipelineStageFlags2, vk::AccessFlags2),
-    /// Images only: brought into their layout.
-    pub ready: bool,
     /// Current Vulkan image layout (`UNDEFINED` before first transition).
     pub layout: vk::ImageLayout,
+    /// The last submitted ticket that wrote an image.
+    pub last_image_write: u64,
     /// Something was written into it since it was made or taken for a new frame.
     pub filled: bool,
     /// How many unfinished lists use the buffer, how many of them write it, and how many [`Bytes`] are open here.
@@ -148,6 +148,54 @@ pub(crate) type Barrier = (
 );
 
 impl Touched {
+    pub(crate) fn same_image_use(self, other: Self) -> bool {
+        self.layout == other.layout && self.write == other.write && self.read == other.read
+            && self.last_image_write == other.last_image_write
+    }
+
+    pub(crate) fn image_access(
+        &mut self,
+        image: &ImageInner,
+        stage: vk::PipelineStageFlags2,
+        access: vk::AccessFlags2,
+        write: bool,
+        layout: vk::ImageLayout,
+    ) -> (Option<Barrier>, Option<vk::ImageMemoryBarrier2<'static>>) {
+        use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
+        if self.layout == layout {
+            return (self.touch(stage, access, write), None);
+        }
+        let (src_stage, src_access) = if self.layout == vk::ImageLayout::UNDEFINED {
+            (S::NONE, A::NONE)
+        } else {
+            (self.write.0 | self.read.0, self.write.1)
+        };
+        let barrier = vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(src_stage)
+            .src_access_mask(src_access)
+            .dst_stage_mask(stage)
+            .dst_access_mask(access)
+            .old_layout(self.layout)
+            .new_layout(layout)
+            .image(image.image)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: image.desc.format.aspect(),
+                ..WHOLE
+            })
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
+        self.layout = layout;
+        if write {
+            self.write = (stage, access & WRITES);
+            self.read = Default::default();
+            self.filled = true;
+        } else {
+            self.write = (stage, A::NONE);
+            self.read = (stage, access);
+        }
+        (None, Some(barrier))
+    }
+
     /// What must be waited for before this use.
     pub fn touch(
         &mut self,
@@ -175,12 +223,6 @@ impl Touched {
 }
 
 impl Touched {
-    /// An image was brought into its layout for reading at `stage`: later stages must wait for that.
-    #[allow(dead_code)]
-    pub fn arrived(&mut self, stage: vk::PipelineStageFlags2) {
-        self.write.0 |= stage;
-    }
-
     /// A list that counted here never ran: whoever comes next waits for everything before it.
     pub fn doubt(&mut self) {
         self.write = (
@@ -567,7 +609,12 @@ impl Buffer {
         self.0.size
     }
     /// The address for shaders that follow pointers.
-    pub fn address(&self) -> u64 {
+    /// Whether both handles refer to the same buffer.
+    pub fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(crate) fn address(&self) -> u64 {
         self.0.addr
     }
 

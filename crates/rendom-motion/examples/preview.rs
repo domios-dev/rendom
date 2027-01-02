@@ -178,8 +178,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rows = mover.rows();
     let rest = gpu.upload("rest", &table.pieces(object)?)?;
     let now = gpu.buffer("now", 48 * u64::from(rows), Memory::Device)?;
-    let shape = gpu.unit_box()?;
-    let accel = gpu.scene_accel("stones", rows, std::slice::from_ref(&shape))?;
+    let shapes = rendom_gpu::ShapeTable::from_shapes(vec![gpu.unit_box()?]);
+    let shape_ref = shapes.reference(0);
+    let shape_table = gpu.upload_shapes(shapes)?;
+    let accel = gpu.scene_accel("stones", rows, &shape_table)?;
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::NoUninit)]
+    struct InstanceParams {
+        shape: rendom_gpu::ShapeRef,
+        count: u32,
+        pad: u32,
+    }
+    let params = InstanceParams {
+        shape: shape_ref,
+        count: rows,
+        pad: 0,
+    };
     let mut runner = Runner::new(&gpu);
     std::fs::create_dir_all(&out)?;
     let [width, height] = SIZE;
@@ -202,7 +216,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let [right, middle, up] = camera.frame(width as f32 / height as f32);
             let mut g = Frame::new(format!("frame {number}"));
             let sum = g.temp_image("sum", ImageDesc::new(width, height, Format::Rgba32Float));
-            let instances = g.temp_buffer("instances", 64 * u64::from(rows));
+            let instances = g.temp_instances("instances", rows);
             let to = Joined {
                 rest: g.buffer(&rest),
                 now: g.buffer(&now),
@@ -211,11 +225,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 values: &[],
             };
             let scene = g.accel(&accel);
+            let shape_table = g.buffer(shape_table.buffer());
             for sample in 0..SAMPLES {
                 let tick = time::sample_tick(open, shutter, sample);
                 mover.pass(&mut g, kernels.get(go), &to, &strikes(), tick, 0..rows)?;
                 g.pass("instances", kernels.get(place))
-                    .constants("params", &[shape.address(), u64::from(rows)])
+                    .constants("params", &params)
+                    .read("shape_table", shape_table)
                     .read("rest", to.rest)
                     .read("now", to.now)
                     .write("instances", instances)

@@ -1,7 +1,7 @@
 //! Falling boxes through a ray query: the whole path from Slang source to pixels in main memory.
 //!
 //! `cargo run --release -p rendom-gpu --example boxes -- --boxes 200 --out boxes.ppm`
-use rendom_gpu::{Device, DeviceOptions, Error, Format, ImageDesc, Result, Speed};
+use rendom_gpu::{Device, DeviceOptions, Error, Format, ImageDesc, Result, ShapeRef, ShapeTable, Speed};
 use rendom_graph::{Graph, Runner};
 use rendom_shader::{Compiler, ShaderSource};
 use sha2::{Digest, Sha256};
@@ -29,7 +29,7 @@ struct Params {
     sample: u32,
     samples: u32,
     time: f32,
-    shape: u64,
+    shape: ShapeRef,
 }
 
 struct Args {
@@ -134,7 +134,10 @@ fn draw(a: &Args) -> Result<()> {
     );
 
     let shape = gpu.unit_box()?;
-    let scene = gpu.scene_accel("boxes", a.boxes, std::slice::from_ref(&shape))?;
+    let shapes = ShapeTable::from_shapes(vec![shape]);
+    let shape_ref = shapes.reference(0);
+    let shape_table = gpu.upload_shapes(shapes)?;
+    let scene = gpu.scene_accel("boxes", a.boxes, &shape_table)?;
     let mut runner = Runner::new(&gpu);
     let mut pace = runner.pace();
     pace.target_ms = a.target.unwrap_or(pace.target_ms);
@@ -145,7 +148,8 @@ fn draw(a: &Args) -> Result<()> {
     let mut last = vec![];
     for f in 0..a.frames {
         let mut g = Graph::new(format!("frame {f}"));
-        let instances = g.temp_buffer("instances", 64 * a.boxes as u64);
+        let instances = g.temp_instances("instances", a.boxes);
+        let shape_table = g.buffer(shape_table.buffer());
         let sum = g.temp_image("sum", ImageDesc::new(w, h, Format::Rgba32Float));
         let scene = g.accel(&scene);
         for s in 0..a.samples {
@@ -157,10 +161,11 @@ fn draw(a: &Args) -> Result<()> {
                 sample: s,
                 samples: a.samples,
                 time,
-                shape: shape.address(),
+                shape: shape_ref,
             };
             g.pass("move", &place)
                 .constants("params", &p)
+                .read("shape_table", shape_table)
                 .write("instances", instances)
                 .threads([a.boxes, 1, 1]);
             g.build_scene("build", scene, instances, a.boxes);

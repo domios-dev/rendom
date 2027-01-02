@@ -1,5 +1,5 @@
 use crate::costs::{Costs, Size, plan};
-use crate::graph::{Graph, Id, Input, Readback, RenderGeometry, Resource, Work};
+use crate::graph::{BufferSize, Graph, Id, Input, Readback, RenderGeometry, Resource, Work};
 use rendom_gpu::{
     Binding, Buffer, Bytes, ColorAttachment, Commands, DepthAttachment, Device, DrawCall,
     DrawGeometry, Error, Image, Memory, Result, Speed, Submission,
@@ -548,18 +548,25 @@ impl Runner {
     }
 
     /// Room of a temporary thing is shared: the barriers know who used it last, also over the border of frames.
-    fn temp_buffer(&mut self, free: &mut Vec<Buffer>, name: &str, size: u64) -> Result<Buffer> {
-        let b = match free.iter().position(|b| b.size() == size) {
+    fn temp_buffer(&mut self, free: &mut Vec<Buffer>, name: &str, size: BufferSize) -> Result<Buffer> {
+        let bytes = match size {
+            BufferSize::Bytes(bytes) => bytes,
+            BufferSize::Instances(count) => (u64::from(count) * self.gpu.instance_record_size()).max(16),
+        };
+        let b = match free.iter().position(|b| b.size() == bytes) {
             Some(i) => free.swap_remove(i),
             None => {
-                let b = self.gpu.buffer(name, size, Memory::Device)?;
+                let b = match size {
+                    BufferSize::Bytes(bytes) => self.gpu.buffer(name, bytes, Memory::Device)?,
+                    BufferSize::Instances(count) => self.gpu.instance_buffer(name, count)?,
+                };
                 self.buffers.push((b.clone(), 0));
                 b
             }
         };
         self.buffers
             .iter_mut()
-            .filter(|(o, _)| o.address() == b.address())
+            .filter(|(o, _)| o.is(&b))
             .for_each(|o| o.1 = self.serial);
         b.forget();
         Ok(b)

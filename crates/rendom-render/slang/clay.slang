@@ -21,7 +21,7 @@ struct Params
     uint samples;
     float pixel;         // height of a pixel one metre away
 };
-[[vk::push_constant]] ConstantBuffer<Params> params;
+RENDOM_PUSH_CONSTANT ConstantBuffer<Params> params;
 StructuredBuffer<Ray> rays;
 StructuredBuffer<Hit> hits;
 StructuredBuffer<Colour> colours; // by number of the object

@@ -7,7 +7,7 @@ use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
 use rendom_core::{Digest, Tick};
 use rendom_core::math::Vec3;
-use rendom_gpu::{Accel, Buffer, Device, Memory, Mesh as Triangles, Result};
+use rendom_gpu::{Accel, Buffer, Device, Memory, Mesh as Triangles, Result, ShapeRef, ShapeTable};
 use rendom_mesh::{Beyond, BoneMatrix, GpuWindBranch, GpuWindCorner, Mesh, MeshletHierarchy, Picture, Skeleton};
 use std::sync::Arc;
 
@@ -23,7 +23,7 @@ pub(crate) const NAMES: [&str; 6] = ["mesh_of", "meshes", "mesh_triangles", "mes
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct MeshRest {
-    shape: u64,
+    shape: ShapeRef,
     first_triangle: u32,
     first_corner: u32,
     size: Vec3,
@@ -330,7 +330,7 @@ impl LodMeshletGpu {
 pub(crate) struct Meshes {
     pub buffers: [Buffer; 6],
     /// One ray structure for each static form and one dynamic structure for each skinned actor.
-    pub shapes: Vec<Accel>,
+    pub shapes: ShapeTable,
     /// What `meshes` holds at the end of the film.
     last: Vec<MeshRest>,
     /// Triangle count (`solid + asked`) for each entry in `last`, for direct raster draws.
@@ -618,8 +618,8 @@ impl Meshes {
             }
         }
         let static_blas_count = static_shapes_all.len();
-        let mut shapes: Vec<Accel> = static_shapes_all.clone();
-        let mut packed_iter = static_shapes_all.iter();
+        let mut shapes = ShapeTable::from_shapes(static_shapes_all);
+        let mut packed_indices = 0..static_blas_count;
 
         // Assemble shared buffers + per-actor dynamic BLASes & skinning metadata.
         let mut triangles: Vec<[u32; 3]> = Vec::new();
@@ -693,7 +693,7 @@ impl Meshes {
                     },
                 )?;
                 let rest = MeshRest {
-                    shape: blas.address(),
+                    shape: shapes.push(blas.clone()),
                     first_triangle: shared.first_triangle,
                     first_corner: first_out,
                     size: size(mesh),
@@ -704,7 +704,6 @@ impl Meshes {
                 last.push(rest);
                 last_counts.push(count);
                 first_triangles.push(shared.first_triangle);
-                shapes.push(blas.clone());
 
                 let bone_count = skel.joints.len() as u32;
                 actors.push(SkinnedActor {
@@ -770,7 +769,7 @@ impl Meshes {
                 )?;
                 let msize = size(mesh);
                 let rest = MeshRest {
-                    shape: blas.address(),
+                    shape: shapes.push(blas.clone()),
                     first_triangle: shared.first_triangle,
                     first_corner: first_out,
                     size: msize,
@@ -781,7 +780,6 @@ impl Meshes {
                 last.push(rest);
                 last_counts.push(count);
                 first_triangles.push(shared.first_triangle);
-                shapes.push(blas.clone());
 
                 let world_scale = std::array::from_fn(|k| {
                     if msize[k].abs() > 1e-6 { piece_rest.full_size[k] / msize[k] } else { 1.0 }
@@ -833,10 +831,14 @@ impl Meshes {
                     .forms()
                     .into_iter()
                     .map(|[first, count, solid]| {
-                        let address = if count == 0 { 0 } else { packed_iter.next().expect("nonempty moment has a BLAS").address() };
+                        let shape = if count == 0 {
+                            ShapeRef::default()
+                        } else {
+                            shapes.reference(packed_indices.next().expect("nonempty moment has a BLAS"))
+                        };
                         (
                             MeshRest {
-                                shape: address,
+                                shape,
                                 first_triangle: first_triangle + first,
                                 first_corner,
                                 size: size(mesh),
@@ -1192,13 +1194,13 @@ impl Meshes {
     /// The structure of one static mesh, matched by `key` when available.
     pub fn shape_by_key(&self, key: Option<Digest>, mesh: &Mesh) -> Accel {
         let place = self.number_by_key(key, mesh).expect("it is a mesh of this world");
-        let shape = self.shapes.iter().find(|shape| shape.address() == self.last[place].shape);
+        let shape = self.shapes.get(self.last[place].shape);
         shape.expect("each form has a structure").clone()
     }
 
     /// Memory on the card.
     pub fn bytes(&self) -> u64 {
-        let structures: u64 = self.shapes.iter().map(Accel::bytes).sum();
+        let structures: u64 = self.shapes.shapes().iter().map(Accel::bytes).sum();
         let cuts = self.cuts.iter().flat_map(|cuts| &cuts.buffers);
         let patterns = self.patterns.iter().flat_map(|patterns| &patterns.buffers);
         let skin = self.skinning.as_ref().map_or(0, Skinning::bytes);

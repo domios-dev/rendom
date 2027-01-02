@@ -62,6 +62,10 @@ pub enum Fault {
     LoseDeviceAtSubmit,
     /// The driver reports a lost device the next time a result is waited for.
     LoseDeviceAtWait,
+    /// The driver reports a lost device while draining a screen for resize.
+    LoseDeviceAtResize,
+    /// A replacement screen cannot allocate its second presentation semaphore.
+    RefuseSwapchainAfterSemaphore,
     /// The driver refuses the next allocation.
     RefuseAllocation,
     /// The next submission holds a command that breaks a rule of Vulkan, for the validation layer to find.
@@ -91,7 +95,9 @@ pub(crate) struct Core {
     pub queue: Mutex<vk::Queue>,
     pub family: u32,
     pub timeline: vk::Semaphore,
-    pub next: AtomicU64,
+    pub tickets: crate::TicketQueue,
+    pub committed: AtomicU64,
+    pub issuing: AtomicU64,
     pub memory: vk::PhysicalDeviceMemoryProperties,
     pub limits: vk::PhysicalDeviceLimits,
     pub max_buffer: u64,
@@ -110,6 +116,11 @@ static COMPLAINTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn committed_under_queue(queue: &Mutex<vk::Queue>, committed: &AtomicU64) -> u64 {
+    let _queue = lock(queue);
+    committed.load(SeqCst)
 }
 
 unsafe extern "system" fn complain(
@@ -163,6 +174,20 @@ impl Drop for Undo {
 }
 
 impl Device {
+    /// The layout and binary format used by this device's shaders.
+    pub fn target(&self) -> rendom_shader::Target {
+        rendom_shader::Target::Vulkan
+    }
+
+    pub(crate) fn shader_words<'a>(&self, shader: &'a rendom_shader::Shader) -> Result<&'a [u32]> {
+        let binary = shader.binary(self.target())?;
+        bytemuck::try_cast_slice(binary).map_err(|_| Error::new(
+            "gpu.shader_binary",
+            format!("The binary of '{}' is not a slice of aligned words", shader.name),
+            "Recompile the shader for this device.",
+        ))
+    }
+
     /// Opens the graphics card. There is one device per process: a second call while the first device lives is refused.
     pub fn new(options: DeviceOptions) -> Result<Device> {
         if TAKEN.swap(true, SeqCst) {
@@ -226,7 +251,8 @@ impl Device {
 
     /// Waits until the card has done everything handed to it.
     pub fn wait_idle(&self) -> Result<()> {
-        let last = self.0.core.next.load(SeqCst) - 1;
+        let core = &self.0.core;
+        let last = committed_under_queue(&core.queue, &core.committed);
         self.0.core.wait(last, "everything submitted")?;
         self.collect();
         Ok(())
@@ -249,24 +275,22 @@ impl Device {
     /// Frees what finished submissions held.
     pub(crate) fn collect(&self) {
         let Ok(done) = self.0.core.done() else { return };
-        let finished: Vec<_> = {
-            let mut f = lock(&self.0.flying);
-            let (a, b) = f
-                .drain(..)
-                .partition(|s: &Arc<Submission>| s.value() <= done);
-            *f = b;
-            a
-        };
-        for s in finished {
+        let mut flying = lock(&self.0.flying);
+        flying.retain(|s| {
+            if s.value() > done {
+                return true;
+            }
             if let Some(c) = s.finish(&self.0.core) {
                 self.recycle_commands(c);
             }
-        }
+            false
+        });
     }
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
+        let _queue = lock(&self.core.queue);
         unsafe { self.core.dev.device_wait_idle().ok() };
     }
 }
@@ -542,10 +566,12 @@ impl Core {
                 gpu,
                 _undo: undo,
                 timeline,
+                tickets: crate::TicketQueue::new()?,
                 memory,
                 options,
                 info,
-                next: AtomicU64::new(1),
+                committed: AtomicU64::new(0),
+                issuing: AtomicU64::new(0),
                 limits: p.limits,
                 max_buffer: m4.max_buffer_size,
                 scratch_align: ap.min_acceleration_structure_scratch_offset_alignment as u64,
@@ -653,12 +679,12 @@ impl Core {
         let v = unsafe { self.dev.get_semaphore_counter_value(self.timeline) }
             .map_err(|r| self.error("report its progress", r))?;
         // A lost device may count all submissions as done.
-        if v >= self.next.load(SeqCst) {
+        if v > self.issuing.load(SeqCst) {
             Err(self.lost_error(
                 "The graphics card was lost: it reports work that was never handed out",
             ))
         } else {
-            Ok(v)
+            Ok(v.min(self.committed.load(SeqCst)))
         }
     }
 
@@ -699,6 +725,29 @@ impl Drop for Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn committed_snapshot_holds_queue_until_submission_is_published() {
+        let queue = Mutex::new(vk::Queue::null());
+        let committed = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            let guard = lock(&queue);
+            let (starting, started) = std::sync::mpsc::channel();
+            let (finished, result) = std::sync::mpsc::channel();
+            let queue = &queue;
+            let committed = &committed;
+            scope.spawn(move || {
+                starting.send(()).unwrap();
+                finished.send(committed_under_queue(queue, committed)).unwrap();
+            });
+            started.recv().unwrap();
+            let early = result.recv_timeout(std::time::Duration::from_millis(100));
+            committed.store(3, SeqCst);
+            drop(guard);
+            assert!(matches!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+            assert_eq!(result.recv().unwrap(), 3);
+        });
+    }
 
     /// The step of [`Core::open`] after which it fails.
     pub static BREAK_AFTER: Mutex<&str> = Mutex::new("");
