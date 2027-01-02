@@ -1800,6 +1800,12 @@ fn assert_steady_pelvis_speed(hero_path: Option<&Path>) {
                 bob * 1000.0
             ));
         }
+        if matches!(pace, Some(p) if p <= 1.21) && bob > 0.050 {
+            failures.push(format!(
+                "{label} pace {pace:?}: steady vertical bob {:.1} mm exceeds 50 mm",
+                bob * 1000.0
+            ));
+        }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

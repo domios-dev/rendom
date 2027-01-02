@@ -961,13 +961,13 @@ impl Walker {
     fn preferred_stride(&self, pace: f32) -> f32 {
         let captured = self.captured_stride();
         let captured_cadence = self.phase_step.recip();
-        let reference_cadence = captured_cadence.min(COMFORTABLE_CADENCE);
+        let cadence_limit = captured_cadence.max(MAX_CADENCE);
+        let reference_cadence = COMFORTABLE_CADENCE.min(cadence_limit);
         let reference_pace = captured * reference_cadence;
         if pace <= reference_pace {
             return self.step_m;
         }
-        let cadence = (reference_cadence * (pace / reference_pace).sqrt())
-            .min(captured_cadence.max(MAX_CADENCE));
+        let cadence = (reference_cadence * (pace / reference_pace).sqrt()).min(cadence_limit);
         (pace / cadence).min(self.max_stride)
     }
 
@@ -2032,6 +2032,18 @@ impl Footwork {
         let ascent = (rise - 0.08 * body_scale).max(0.0);
         let stepping_up = rise > 0.02 * body_scale;
         let bound_ramp = 0.20 * body_scale;
+        // Carry the pelvis slightly lower during wide strides instead of rising
+        // to full standing height at mid-stance and plunging back down at contact.
+        let half_stride = 0.5 * self.distance_step;
+        let stride_drop = self.leg_length
+            - (self.leg_length * self.leg_length - half_stride * half_stride)
+                .max(0.0)
+                .sqrt();
+        let steady_crouch = if uneven {
+            0.0
+        } else {
+            (stride_drop - 0.018 * body_scale).max(0.0) * 0.72
+        };
         let sample = |at| {
             let motion = walk.motion(at);
             let raw_base = self.base_for(walk, entry, at, motion);
@@ -2039,6 +2051,7 @@ impl Footwork {
             let heights = self.legs.each_ref().map(|(_, steps)| surface(steps, at));
             let terrain = (heights[0] + heights[1]) * 0.5 - self.initial_ground;
             let walk_clip = base.clips[1];
+            let crouch = steady_crouch * walk_clip.weight;
             base.place[2] =
                 initial_z + terrain + self.idle_lift + self.stance_lift * walk_clip.weight;
             let bound = 0.18
@@ -2052,7 +2065,8 @@ impl Footwork {
             let candidate = move |d: f32| {
                 let place = walk.point_at_distance(motion.distance + d);
                 let place = add(place, shift);
-                evaluate(place)
+                let (desired, ceiling) = evaluate(place);
+                (desired - crouch, ceiling)
             };
             // With split support heights, favour the upper end of the reachable
             // band. The lower leg's extension is still a hard ceiling.
