@@ -1595,11 +1595,7 @@ impl parts::Geometry for Geometry {
                 let mut sample = if let Some(linked) = linked_samples[actor_idx].take() {
                     linked
                 } else {
-                    let space = if actor.ik.is_empty() && !actor.cloth && actor.hang.is_none() {
-                        actor.rest_box
-                    } else {
-                        moment.state.object(&actor.name).and_then(|o| o.space().ok()).unwrap_or(actor.rest_box)
-                    };
+                    let space = bodies::actor_draw_space(actor, moment.state);
                     actor_sample(actor, moment.state, space)
                 };
                 if actor.cloth || actor.hang.is_some() {

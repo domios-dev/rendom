@@ -1002,6 +1002,12 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
     let height = size[2] * 0.5;
     let skeleton = mesh.skeleton.as_ref().unwrap();
     let gait = GaitRig::from_skeleton(skeleton).unwrap();
+    let walker = crate::feet::Walker::from_mesh(
+        mesh.clone(), rendom_scene::WorldBox {
+            middle: [0.0, 0.0, height], turn: rendom_core::math::UPRIGHT, size,
+        }, ["foot_l", "foot_r"].map(|name| Name::new(name).unwrap()),
+    ).unwrap().unwrap();
+    let pace = 0.42_f32.min(walker.pace_limit(2.7));
     let clip_peak = ["stand", "walk", "run"].into_iter()
         .filter_map(|name| gait.measure(skeleton, skeleton.clip_index(name)?))
         .map(|facts| facts.max_joint_speed)
@@ -1042,7 +1048,7 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
             "build":{"kind":"mesh","file":path.file_name().unwrap().to_str().unwrap(),"digest":digest}});
         let destination = [2.7, 0.0, height];
         raw["acts"][0]["to"] = json!(destination);
-        raw["acts"][0]["pace"] = json!(0.42);
+        raw["acts"][0]["pace"] = json!(pace);
         let objects = raw["objects"].as_array_mut().unwrap();
         objects.truncate(2);
         for (i, &(x, y, z, width, depth)) in stones.iter().enumerate() {
@@ -1182,10 +1188,32 @@ fn solver_version_tracks_the_golden_walk_rows() {
     let digest = rendom_core::Digest::of(&serde_json::to_vec(shot.as_ref()).unwrap()).to_string();
     let expected = match crate::stored::SOLVER_VERSION {
         2 => "3346867fe167403e590d130cbfce34553a8f623b9658eff9ff588019c2531ac5",
-        3 => "43451add8903387bc3eeb976ad9f0782242902141a0718228caf4ce62c598bb6",
+        3 | 4 => "43451add8903387bc3eeb976ad9f0782242902141a0718228caf4ce62c598bb6",
         version => panic!("missing golden rows for performer version {version}"),
     };
     assert_eq!(digest, expected, "increment the solver version when existing walks change");
+}
+
+#[test]
+fn traveller_explicit_paces_are_used_or_refused() {
+    let (mut raw, folder) = traveller_walk_scene();
+    raw["shots"][0]["to"] = json!(20);
+    raw["objects"][1]["size"][0] = json!(16);
+    raw["objects"].as_array_mut().unwrap().truncate(2);
+    raw["acts"][0]["to"] = json!([4.29, 0, 0.9835]);
+    let run = |pace| {
+        let mut raw = raw.clone();
+        raw["acts"][0]["pace"] = json!(pace);
+        let draft = traveller_walk_draft(&raw, &folder);
+        let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+        crate::perform(draft, &solid).map(|snapshot| snapshot.strike("crosses.ends").unwrap())
+    };
+    for pace in [0.82, 1.1, 1.4, 1.8] {
+        let error = run(pace).unwrap_err();
+        assert_eq!(error.code, "act.pace_too_fast");
+        assert!(error.message.contains("allow at most"), "{error:?}");
+    }
+    assert!(run(0.27).unwrap() > run(0.32).unwrap());
 }
 
 #[test]

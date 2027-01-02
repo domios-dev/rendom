@@ -1,9 +1,9 @@
 {
   "acts": {
-    "bytes": 17396,
-    "example_sha256": "772126b6973888fca3911b9386b99ad80dd523db1efbb90e30901aa333f9fcbd",
-    "height": 135,
-    "width": 480
+    "bytes": 33401,
+    "example_sha256": "b9060755d9f97adc34b7c8d202d388cabc98da8ca97e87a89c5355f45d508ab3",
+    "height": 296,
+    "width": 560
   },
   "air": {
     "bytes": 50959,
