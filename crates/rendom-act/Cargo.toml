@@ -15,7 +15,7 @@ rendom-motion = { path = "../rendom-motion" }
 rendom-scene = { path = "../rendom-scene" }
 rendom-solid = { path = "../rendom-solid" }
 rendom-water = { path = "../rendom-water" }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 
 [dev-dependencies]

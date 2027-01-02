@@ -432,6 +432,18 @@ fn world_bounds(space: WorldBox) -> Aabb {
 }
 
 impl Here<'_> {
+    /// Bounds of rigid geometry above a height. A point outside these bounds
+    /// cannot hit a raised lip with a downward ray.
+    pub fn bounds_above(&self, height: f32, ignore: ObjectId) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+        self.solid.objects.iter().enumerate().filter_map(move |(row, object)| {
+            if object.id == ignore {
+                return None;
+            }
+            let bounds = world_bounds(self.space(row)?);
+            (bounds.maxs.z > height).then(|| (bounds.mins.into(), bounds.maxs.into()))
+        })
+    }
+
     /// Pose of a rigid support in this evaluated world, if it is present.
     pub fn support_space(&self, id: ObjectId) -> Option<WorldBox> {
         let row = self.solid.objects.iter().position(|object| object.id == id)?;

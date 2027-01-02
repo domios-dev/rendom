@@ -28,9 +28,9 @@ rendom act show traveller
 rendom sheet --at 2.5,2.75,3,3.25 --quality fast_half --out out/strides.png
 ```
 
-The traveller faces −Y at yaw 0 and +X at yaw 90. A planted walk refuses a start turn above 60 degrees. Use `stand` to face the route first.
+The traveller faces −Y at yaw 0 and +X at yaw 90. For a sharp change of direction, the walker takes small turning steps.
 
-A rig takes its pace from the clip by default. If a requested pace is too fast for the stride or the terrain, lower it or omit it.
+A rig takes its pace from the clip by default. Set `pace=1.2` for 1.2 metres per second. The walk lengthens the stride and quickens the steps. If the rig cannot reach that pace, the refusal gives its limit.
 
 ## Five values
 

@@ -58,6 +58,7 @@ pub(crate) fn body_rows(
         .collect();
     if let Some(first) = base_acts.first() {
         let mut mix_rows = Vec::new();
+        let plays_clip = base_acts.iter().any(|act| matches!(act.movement, Movement::Clip { .. }));
         let slots = base_acts.iter().find_map(|act| match &act.movement {
             Movement::Walk { feet: Some(feet), .. } => Some(feet.slots()),
             _ => None,
@@ -96,7 +97,7 @@ pub(crate) fn body_rows(
                             feet.base(walk, *base, tick)
                         })
                     }
-                    Movement::FloatOn(_) => action.base(tick)?.expect("floating has a base pose"),
+                    Movement::FloatOn(_) | Movement::Clip { .. } => action.base(tick)?.expect("the act has a base pose"),
                     Movement::Gaze { .. } => unreachable!(),
                 })
             }).transpose()?;
@@ -106,7 +107,9 @@ pub(crate) fn body_rows(
             places.push(now.place);
             turns.push(now.turn);
             sizes.push(now.scale);
-            if let Some(slots) = slots {
+            if plays_clip {
+                mix_rows.push(now.clips);
+            } else if let Some(slots) = slots {
                 let mut clips = now.clips;
                 for (share, slot) in clips.iter_mut().zip(slots) {
                     if share.weight == 0.0 { share.clip = slot; }
@@ -118,7 +121,8 @@ pub(crate) fn body_rows(
             .with("place", Column::Vec3(places))
             .with("turn", Column::Turn(turns))
             .with("scale", Column::Vec3(sizes));
-        for (index, word) in ["clip", "clip_b"].into_iter().enumerate() {
+        let clip_columns = if plays_clip { 4 } else { 2 };
+        for (index, word) in ["clip", "clip_b", "clip_c", "clip_d"].into_iter().take(clip_columns).enumerate() {
             if !mix_rows.is_empty() {
                 let values = || mix_rows.iter().map(|row| row[index]);
                 table = table

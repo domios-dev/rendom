@@ -16,7 +16,7 @@ use std::time::Duration;
 
 // Increment when a change to the planner, solver or row writer changes the
 // recorded poses or events for existing scene inputs.
-pub(crate) const SOLVER_VERSION: u32 = 4;
+pub(crate) const SOLVER_VERSION: u32 = 8;
 
 fn performer() -> Digest {
     static ID: OnceLock<Digest> = OnceLock::new();
