@@ -56,7 +56,7 @@ pub const COMMANDS: &[Command] = &[Command {
     path: &["speed"],
     topic: "speed",
     summary: "Where frame time goes and what gains most (tries on a copy; leaves scene.json untouched).",
-    usage: "rendom speed [--dry-run] [--budget TIME] [--quality draft|look|final] [--scene FILE] [--time FILE]",
+    usage: "rendom speed [--dry-run] [--budget TIME] [--quality draft|look|final|fast] [--scene FILE] [--time FILE]",
     args: &[
         Arg {
             name: "--dry-run",
@@ -80,7 +80,7 @@ pub const COMMANDS: &[Command] = &[Command {
             required: false,
             unit: "draft, look or final",
             default: Quality::FILM,
-            about: "Quality to measure (default final takes a few minutes; run --dry-run to preview first).",
+            about: "Quality to measure. Fast reports camera occlusion. The default final can take a few minutes.",
         },
         SCENE,
         TIME,
@@ -544,6 +544,34 @@ impl<'a> Bench<'a> {
 }
 
 /// `0.5s` or `500ms`, in milliseconds.
+fn fast_speed(bench: Bench<'_>, scene: &Scene) -> Result<Value, Error> {
+    let snapshot = bench.snapshot(scene)?;
+    let mut renderer = bench.renderer(&snapshot)?;
+    let mut frames = Vec::new();
+    for &frame in bench.frames {
+        renderer.set_hidden_counts(false);
+        draw(&mut renderer, frame)?;
+        let mut probes = Vec::new();
+        for _ in 0..TURNS {
+            let drawn = draw(&mut renderer, frame)?;
+            let readback: f64 = drawn.report.passes.iter()
+                .filter(|pass| pass.name == "read back").map(|pass| pass.ms).sum();
+            probes.push(drawn.report.gpu_ms - readback);
+        }
+        // Collect the counters in a separate frame so atomic updates and readback
+        // do not enter any reported pass times.
+        renderer.set_hidden_counts(true);
+        draw(&mut renderer, frame)?;
+        let counts = renderer.fast_hidden_counts().unwrap_or_default();
+        frames.push(json!({"frame": frame, "gpu_ms": shortest(&probes), "hidden": counts}));
+    }
+    Ok(json!({
+        "quality": "fast",
+        "says": ["Camera occlusion counts for the sampled Fast frames"],
+        "frames": frames,
+    }))
+}
+
 fn budget_of(text: &str, usage: &str) -> Result<f64, Error> {
     let read = |number: &str, scale: f64| number.trim().parse::<f64>().ok().map(|n| n * scale);
     let ms = match text.strip_suffix("ms") {
@@ -758,7 +786,7 @@ fn answer(words: &Words) -> Answer {
     }
     let named = words.get("--quality").unwrap_or(Quality::FILM);
     let quality = resolve_quality(Some(named), None)?;
-    if quality.way != Way::Full {
+    if !matches!(quality.way, Way::Full | Way::Fast) {
         return Err(Error::new(
             Failure::Usage,
             "quality.unknown",
@@ -767,6 +795,23 @@ fn answer(words: &Words) -> Answer {
         ));
     }
     let budget = words.get("--budget").map(|text| budget_of(text, words.usage)).transpose()?;
+    if quality.way == Way::Fast {
+        if budget.is_some() {
+            return Err(Error::new(
+                Failure::Usage, "cli.usage", "Fast uses a fixed sample count",
+                "omit --budget to measure Fast camera occlusion",
+            ));
+        }
+        let frames = spread_frames(&covered(scene, &time)?, TRIED);
+        if words.has("--dry-run") {
+            return Ok((json!({"quality": named, "dry_run": true, "frames_tried": frames}), vec![]));
+        }
+        let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let gpu = open_gpu()?;
+        let quality = quality.for_frame(scene.frame);
+        let bench = Bench { gpu: &gpu, time: &time, folder, quality: &quality, frames: &frames };
+        return Ok((fast_speed(bench, scene)?, vec![]));
+    }
     let laid = load::Laid::read(&path, &strikes)?;
     let written: Vec<&str> =
         laid.written["objects"].as_array().into_iter().flatten().filter_map(|o| o["name"].as_str()).collect();
