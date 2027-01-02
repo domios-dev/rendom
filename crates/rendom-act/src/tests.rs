@@ -1023,13 +1023,38 @@ fn a_millimetre_tail_keeps_the_arrival_and_heading() {
 }
 
 #[test]
-fn a_walk_refuses_to_reverse_on_planted_feet() {
+fn a_reversal_takes_small_alternating_steps_in_place() {
     let (mut raw, folder) = traveller_walk_scene();
-    raw["acts"][0]["by"] = json!([[2.5, 0, 0.9835]]);
+    raw["shots"][0]["to"] = json!(20.0);
+    raw["objects"].as_array_mut().unwrap().truncate(2);
+    raw["acts"][0]["by"] = json!([[1.1, 0, 0.9835]]);
+    raw["acts"][0]["to"] = json!([0.3, 0, 0.9835]);
+    raw["acts"][0]["pace"] = json!(0.40);
     let draft = traveller_walk_draft(&raw, &folder);
     let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
-    let error = crate::perform(draft, &solid).unwrap_err();
-    assert_eq!(error.code, "act.turn_required");
+    let snapshot = crate::perform(draft, &solid).unwrap();
+    let film = snapshot.film();
+    let actor = film.scene.object("body").unwrap();
+    let arrived = snapshot.strike("crosses.ends").unwrap();
+    let pose = |tick| film.pose_at(actor, tick).unwrap().base.unwrap();
+    let mut previous = pose(Tick(0)).turn;
+    for frame in (400..arrived.0).step_by(400) {
+        let current = pose(Tick(frame)).turn;
+        let dot = (0..4).map(|i| current[i] * previous[i]).sum::<f32>().abs().min(1.0);
+        assert!(2.0 * dot.acos() * 120.0 < 2.0, "heading snaps at {frame}");
+        previous = current;
+    }
+    let feet = snapshot.events("body.step").unwrap();
+    let turning = feet.iter().filter(|event| (pose(event.tick).place[0] - 1.1).abs() < 0.03)
+        .collect::<Vec<_>>();
+    assert!(turning.len() >= 4, "{feet:?}");
+    assert!(turning.windows(2).all(|p| p[0].foot != p[1].foot));
+    let start = pose(Tick(0));
+    let end = pose(arrived);
+    assert!((end.place[0] - 0.3).abs() < 0.02);
+    let facing = rendom_core::math::rotate(start.turn, [0.0,-1.0,0.0]);
+    let reversed = rendom_core::math::rotate(end.turn, [0.0,-1.0,0.0]);
+    assert!(rendom_core::math::dot(facing, reversed) < -0.99);
 }
 
 #[test]
@@ -1096,12 +1121,29 @@ fn slide_measurement_catches_a_sliding_sole_and_requires_coverage() {
 #[test]
 #[ignore = "requires the read-only recorded hero asset in RENDOM_TEST_HERO"]
 fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
+    let path = std::path::PathBuf::from(std::env::var_os("RENDOM_TEST_HERO").expect("set RENDOM_TEST_HERO to hero.glb"));
+    audit_walking_contacts(&path, false);
+}
+
+#[test]
+fn traveller_contact_limits_at_directed_paces() {
+    let (_, folder) = traveller_walk_scene();
+    audit_walking_contacts(&folder.join("traveller_far.glb"), true);
+}
+
+#[test]
+#[ignore = "requires the read-only recorded hero asset in RENDOM_TEST_HERO"]
+fn hero_contact_limits_at_directed_paces() {
+    let path = std::path::PathBuf::from(std::env::var_os("RENDOM_TEST_HERO").expect("set RENDOM_TEST_HERO to hero.glb"));
+    audit_walking_contacts(&path, true);
+}
+
+fn audit_walking_contacts(path: &Path, directed: bool) {
     use crate::walk::length;
     use rendom_core::math::{dot, sub, turn_after};
     use rendom_mesh::{ClipSample, GaitRig, IkConstraint, Mesh, mesh_to_world_point, world_to_mesh_point};
     use rendom_scene::Foot;
 
-    let path = std::path::PathBuf::from(std::env::var_os("RENDOM_TEST_HERO").expect("set RENDOM_TEST_HERO to hero.glb"));
     let folder = path.parent().unwrap();
     let mesh = Mesh::read(&path).unwrap();
     let digest = rendom_mesh::digest(&rendom_mesh::Bytes::read(&path).unwrap());
@@ -1114,7 +1156,7 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
             middle: [0.0, 0.0, height], turn: rendom_core::math::UPRIGHT, size,
         }, ["foot_l", "foot_r"].map(|name| Name::new(name).unwrap()),
     ).unwrap().unwrap();
-    let pace = 0.42_f32.min(walker.pace_limit(2.7));
+    let pace = 0.42_f32.min(walker.captured_pace_limit(2.7));
     let clip_peak = ["stand", "walk", "run"].into_iter()
         .filter_map(|name| gait.measure(skeleton, skeleton.clip_index(name)?))
         .map(|facts| facts.max_joint_speed)
@@ -1143,17 +1185,34 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
         let shin = sub(ankle, knee);
         180.0 - (dot(thigh, shin) / (length(thigh) * length(shin))).clamp(-1.0, 1.0).acos().to_degrees()
     };
-    for (surface, stones) in [
-        ("flat", &[][..]),
-        ("12 cm step", &[(1.36_f32, 0.0_f32, 0.12_f32, 1.08_f32, 1.30_f32)][..]),
+    let fixtures = if directed {
+        [0.4, 0.8, 1.2, 1.6, 3.0].into_iter().map(|speed| ("directed pace", &[][..], speed)).collect()
+    } else {vec![
+        ("flat", &[][..], pace),
+        ("12 cm step", &[(1.36_f32, 0.0_f32, 0.12_f32, 1.08_f32, 1.30_f32)][..], pace),
         ("stones", &[(0.67, 0.05, 0.025, 0.42, 0.52), (1.2, -0.08, 0.07, 0.42, 0.52),
-            (1.75, 0.1, 0.04, 0.42, 0.52), (2.32, 0.0, 0.08, 0.42, 0.52)][..]),
-    ] {
+            (1.75, 0.1, 0.04, 0.42, 0.52), (2.32, 0.0, 0.08, 0.42, 0.52)][..], pace),
+        ("half turn", &[][..], pace),
+    ]};
+    let mut failures = Vec::new();
+    let mut previous_duration = f64::INFINITY;
+    for (surface, stones, pace) in fixtures {
         let (mut raw, _) = traveller_walk_scene();
+        let yaw = if directed { -gait.forward[1].atan2(gait.forward[0]).to_degrees() } else { -90.0 };
         raw["objects"][0] = json!({"name":"body","class":"free","size_reason":"measured actor",
-            "at":[0,0,height],"yaw":-90,"size":size,"look":"dark_floor",
+            "at":[0,0,height],"yaw":yaw,"size":size,"look":"dark_floor",
             "build":{"kind":"mesh","file":path.file_name().unwrap().to_str().unwrap(),"digest":digest}});
-        let destination = [2.7, 0.0, height];
+        let destination = if directed {
+            raw["shots"][0]["to"] = json!(22.0);
+            raw["objects"][1]["size"][0] = json!(20.0);
+            [6.0, 0.0, height]
+        } else if surface == "half turn" {
+            raw["shots"][0]["to"] = json!(16.0);
+            raw["acts"][0]["by"] = json!([[1.2, 0.0, height]]);
+            [0.35, 0.0, height]
+        } else {
+            [2.7, 0.0, height]
+        };
         raw["acts"][0]["to"] = json!(destination);
         raw["acts"][0]["pace"] = json!(pace);
         let objects = raw["objects"].as_array_mut().unwrap();
@@ -1167,7 +1226,19 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
         }).map(|&(_, _, z, _, _)| z).fold(0.0, f32::max);
         let draft = traveller_walk_draft(&raw, folder);
         let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
-        let snapshot = crate::perform(draft.clone(), &solid).unwrap();
+        let snapshot = match crate::perform(draft.clone(), &solid) {
+            Ok(snapshot) => snapshot,
+            Err(error) if directed && pace > walker.fastest_pace() => {
+                assert_eq!(error.code, "act.pace_too_fast");
+                eprintln!("{path:?} {pace:.1} m/s: {}", error.message);
+                assert!(pace > 1.2, "the asset must be able to walk at 1.2 m/s");
+                continue;
+            }
+            Err(error) => {
+                failures.push(format!("{path:?} {surface} {pace:.1} m/s: {error:?}"));
+                continue;
+            }
+        };
         let saved = tempfile::tempdir().unwrap();
         crate::freeze(&snapshot, draft.time(), saved.path()).unwrap();
         let reopened = crate::open_frozen(draft, saved.path()).unwrap();
@@ -1185,6 +1256,10 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
             assert_eq!(film.pose_at(actor, event.tick).unwrap(), other.pose_at(other_actor, event.tick).unwrap());
         }
         let ends = snapshot.strike("crosses.ends").unwrap();
+        if directed {
+            assert!(ends.seconds() < previous_duration);
+            previous_duration = ends.seconds();
+        }
         let arrival = film.pose_at(actor, ends).unwrap().base.unwrap().place;
         assert!(length(sub(arrival, destination)) <= 0.02, "{surface}: {arrival:?}");
 
@@ -1197,6 +1272,14 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
         let mut speed = 0.0_f32;
         let mut speed_at = Tick(0);
         let mut knee = [0.0_f32; 2];
+        let mut knee_at = [Tick(0); 2];
+        let mut knee_peak = None;
+        let mut absolute_knee = 0.0_f32;
+        let centre_speed = if directed {
+            let middle = ends.seconds() * 0.5;
+            let distance = |seconds| film.pose_at(actor, Tick::from_seconds(seconds)).unwrap().base.unwrap().place[0];
+            (distance(middle + 0.75) - distance(middle - 0.75)) / 1.5
+        } else { 0.0 };
         for time in (0..=ends.0).step_by((rendom_scene::ROW_STEP.0 / 2) as usize) {
             let tick = Tick(time);
             let pose = film.pose_at(actor, tick).unwrap();
@@ -1236,6 +1319,7 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
             let landed = falls.partition_point(|event| event.tick <= tick);
             let bones = skeleton.worlds_to_skin_bones(&world);
             for (side, shoe) in shoes.iter().enumerate() {
+                absolute_knee = absolute_knee.max(bend(&world, side));
                 let points: Vec<_> = shoe.skin(&bones).places.into_iter().map(|p| {
                     mesh_to_world_point(p, base.place, base.turn, actor.body(), mesh.middle(), mesh.size())
                 }).collect();
@@ -1251,7 +1335,14 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
                     }
                 } else {
                     let start = usize::from(landed <= 1);
-                    knee[start] = knee[start].max(bend(&world, side) - bend(&uncorrected, side));
+                    let added = bend(&world, side) - bend(&uncorrected, side);
+                    if added > knee[start] {
+                        knee[start] = added;
+                        knee_at[start] = tick;
+                        if start == 0 {
+                            knee_peak = Some((side, base, pose.goals.clone()));
+                        }
+                    }
                     let sole = points.iter().copied().map(gap).fold(f32::INFINITY, f32::min);
                     if sole.abs() > sole_error {
                         sole_error = sole.abs();
@@ -1269,18 +1360,32 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
             }
         }
         let drift = slide.iter().map(|plant| plant.metres).fold(0.0, f32::max);
-        let (steady_knee, first_knee) = if stones.is_empty() { (12.0, 20.0) } else { (28.0, 28.0) };
-        eprintln!("{surface}: {drift:.5} m slide, {sole_error:.5} m sole, {toe_penetration:.5?} m toe (floor, raised), {speed:.2}/{clip_peak:.2} rad/s, {knee:?} degrees");
-        eprintln!("  drift by contact: {slide:.5?}; sole at {:.4}s; speed at {:.4}s", sole_at.seconds(), speed_at.seconds());
-        if slide.iter().any(|plant| !plant.passes()) {
+        let (steady_knee, first_knee) = match surface {
+            "directed pace" => (105.0, 105.0),
+            "flat" => (12.0, 20.0),
+            "half turn" => (28.0, 20.0),
+            _ => (28.0, 28.0),
+        };
+        eprintln!("{surface} {pace:.3} m/s {path:?}: {drift:.5} m slide, {sole_error:.5} m sole, {toe_penetration:.5?} m toe (floor, raised), {speed:.2}/{clip_peak:.2} rad/s, {knee:?} degrees added, {absolute_knee:.1} absolute, {centre_speed:.3} m/s at centre, {:.3} s", ends.seconds());
+        eprintln!("  drift by contact: {slide:.5?}; sole at {:.4}s; speed at {:.4}s; knees at {:?}", sole_at.seconds(), speed_at.seconds(), knee_at.map(Tick::seconds));
+        if !directed && slide.iter().any(|plant| !plant.passes()) {
             eprintln!("  contacts: {falls:?}");
+        }
+        if surface == "half turn" && knee[0] > steady_knee {
+            eprintln!("turn peak {knee_peak:?}");
+            eprintln!("turn contacts: {:?}", falls.iter().map(|event| (event.tick.seconds(), event.place)).collect::<Vec<_>>());
         }
         // The floor uses the 10 mm sole budget. A raised lip has only 1 mm of
         // tolerance so sliding the toe through a stair cannot pass the test.
-        assert!(slide.iter().all(PlantDrift::passes) && sole_error <= 0.010 && toe_penetration[0] <= 0.010 && toe_penetration[1] <= 0.001
-            && speed <= 2.0 * clip_peak && knee[0] <= steady_knee && knee[1] <= first_knee,
-            "{surface}: contact limits exceeded");
+        let pace_checks = !directed || (absolute_knee <= 105.0 && (centre_speed - pace).abs() <= 0.08);
+        if !(slide.iter().all(PlantDrift::passes) && sole_error <= 0.010
+            && toe_penetration[0] <= 0.010 && toe_penetration[1] <= 0.001 && pace_checks
+            && speed <= 2.0 * clip_peak && knee[0] <= steady_knee && knee[1] <= first_knee)
+        {
+            failures.push(format!("{path:?} {surface} {pace:.3} m/s: contact limits exceeded"));
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
@@ -1295,32 +1400,46 @@ fn solver_version_tracks_the_golden_walk_rows() {
     let digest = rendom_core::Digest::of(&serde_json::to_vec(shot.as_ref()).unwrap()).to_string();
     let expected = match crate::stored::SOLVER_VERSION {
         2 => "3346867fe167403e590d130cbfce34553a8f623b9658eff9ff588019c2531ac5",
-        3 | 4 => "43451add8903387bc3eeb976ad9f0782242902141a0718228caf4ce62c598bb6",
+        3 => "43451add8903387bc3eeb976ad9f0782242902141a0718228caf4ce62c598bb6",
+        4 => "550818b477f5ebe2ff83e80b75195a8e51e05afcff2efeb0ac21926945b3fc93",
+        5 => "550818b477f5ebe2ff83e80b75195a8e51e05afcff2efeb0ac21926945b3fc93",
+        6 => "550818b477f5ebe2ff83e80b75195a8e51e05afcff2efeb0ac21926945b3fc93",
+        7 => "16780c921eefb56b9534566c92758c358fe48ddf25e977ce8372081ce3aba351",
+        8 => "cbc38ab246de8699bca2b768e3c9b10d1cedfb58d1bbf7bb3685f987fb1e113b",
         version => panic!("missing golden rows for performer version {version}"),
     };
     assert_eq!(digest, expected, "increment the solver version when existing walks change");
 }
 
 #[test]
-fn traveller_explicit_paces_are_used_or_refused() {
+fn play_blends_clips_on_the_base_while_gaze_has_its_own_rows() {
     let (mut raw, folder) = traveller_walk_scene();
-    raw["shots"][0]["to"] = json!(20);
-    raw["objects"][1]["size"][0] = json!(16);
-    raw["objects"].as_array_mut().unwrap().truncate(2);
-    raw["acts"][0]["to"] = json!([4.29, 0, 0.9835]);
-    let run = |pace| {
-        let mut raw = raw.clone();
-        raw["acts"][0]["pace"] = json!(pace);
-        let draft = traveller_walk_draft(&raw, &folder);
-        let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
-        crate::perform(draft, &solid).map(|snapshot| snapshot.strike("crosses.ends").unwrap())
-    };
-    for pace in [0.82, 1.1, 1.4, 1.8] {
-        let error = run(pace).unwrap_err();
-        assert_eq!(error.code, "act.pace_too_fast");
-        assert!(error.message.contains("allow at most"), "{error:?}");
-    }
-    assert!(run(0.27).unwrap() > run(0.32).unwrap());
+    raw["objects"][0]["build"]["ik"] = json!([{
+        "name":"gaze", "kind":"look_at", "bone":"head", "target":[2,1,1.7], "weight":0.0
+    }]);
+    raw["acts"] = json!([
+        {"name":"wait", "who":"body", "do":"stand", "from":0},
+        {"name":"gesture", "who":"body", "do":"play", "from":1.005, "clip":"walk", "lasts":0.6, "blend":0.25},
+        {"name":"look", "who":"body", "do":"look_at", "from":1.005, "at":[2,1,1.7], "lasts":0.6},
+        {"name":"rest", "who":"body", "do":"stand", "from":"gesture.ends"}
+    ]);
+    let draft = traveller_walk_draft(&raw, &folder);
+    let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+    let snapshot = crate::perform(draft, &solid).unwrap();
+    let film = snapshot.film();
+    let actor = film.scene.object("body").unwrap();
+    let at = |seconds| film.pose_at(actor, Tick::from_seconds(seconds)).unwrap();
+    assert!(at(1.002).base.unwrap().clips.iter().all(|clip| clip.weight == 0.0));
+    let blend = at(1.13);
+    let base = blend.base.unwrap();
+    assert!((base.clips[0].weight - 0.5).abs() < 0.001);
+    assert!((base.clips[1].weight - 0.5).abs() < 0.001);
+    assert!((base.clips[1].time - 0.125).abs() < 0.001);
+    assert!(blend.goals.iter().any(|goal| goal.limb.as_str() == "gaze" && goal.weight > 0.0));
+    let held = at(1.605).base.unwrap();
+    assert_eq!(held.clips[1].weight, 1.0);
+    assert_eq!(held.clips, at(1.7).base.unwrap().clips);
+    assert_eq!(held.place, [0.0, 0.0, 0.9835]);
 }
 
 #[test]
@@ -1338,6 +1457,121 @@ fn a_frozen_manifest_from_the_previous_solver_is_refused() {
     )]));
     std::fs::write(file, serde_json::to_vec(&manifest).unwrap()).unwrap();
     assert_eq!(crate::open_frozen(draft, saved.path()).unwrap_err().code, "perform.wrong_snapshot");
+}
+
+#[test]
+fn saving_a_planted_walk_resumes_the_same_film_poses() {
+    for (raised_tread, pace) in [(false, None), (true, None), (false, Some(1.2))] {
+        resume_walk_fixture(raised_tread, pace);
+    }
+}
+
+fn resume_walk_fixture(raised_tread: bool, pace: Option<f32>) {
+    let (mut raw, folder) = traveller_walk_scene();
+    if !raised_tread {
+        raw["objects"].as_array_mut().unwrap().truncate(2);
+    }
+    if let Some(pace) = pace {
+        raw["acts"][0]["pace"] = json!(pace);
+        raw["acts"][0]["to"][0] = json!(3.6);
+    }
+    let draft = traveller_walk_draft(&raw, &folder);
+    let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+    let play = crate::Play::new(draft.clone(), &solid).unwrap();
+    let actor = draft.scene().object("body").unwrap();
+    let action = &play.actions[&actor.name][0];
+    let crate::play::Movement::Walk { base, walk, feet: Some(film) } = &action.movement else {
+        panic!("traveller must have feet");
+    };
+    let bodies = draft.scene().objects.iter().map(|object| {
+        draft.body_at(object, &play.strikes, Tick(0), None).unwrap()
+    }).collect::<Vec<_>>();
+    let world = |_| solid.at_draft(&draft, &bodies);
+    let profile = crate::WalkProfile::from_mesh(
+        rendom_mesh::Mesh::read(&folder.join("traveller_far.glb")).unwrap(),
+        bodies[0].space().unwrap(),
+        ["foot_l", "foot_r"].map(|s| Name::new(s).unwrap()),
+    ).unwrap().unwrap();
+    let start_world = world(Tick(0)).unwrap();
+    let (plan, mut state) = profile.prepare_steps(
+        walk, Tick(0), *base, actor.body(), actor.id(), &start_world,
+    ).unwrap();
+    let snap = |tick: Tick| Tick(((tick.0 + 200) / 400) * 400);
+    let mut before_save = None;
+    for index in 0.. {
+        let mut queried = Vec::new();
+        let prior = state.tick();
+        let Some(step) = plan.step(&mut state, snap, |tick| {
+            queried.push(tick);
+            world(tick)
+        }).unwrap() else { break };
+        assert_eq!(queried.last().copied(), Some(step.touchdown()));
+        assert!(queried.len() <= 2 && queried.iter().all(|&tick| {
+            tick > prior && tick <= step.touchdown()
+        }), "{queried:?}");
+        if index == 2 {
+            let middle = step.poses.len() / 2;
+            let saved = serde_json::to_vec(&(&state, &step, middle)).unwrap();
+            before_save = Some(state);
+            let (reopened, pending, at): (crate::FootstepState, crate::WalkStep, usize) =
+                serde_json::from_slice(&saved).unwrap();
+            assert_eq!(pending.poses[at..], step.poses[middle..]);
+            assert_eq!(reopened.tick(), pending.touchdown());
+            state = reopened;
+        } else if let Some(original) = &mut before_save {
+            let continued = plan.step(original, snap, world).unwrap().unwrap();
+            assert_eq!(step.poses, continued.poses, "resumed swing {index}");
+        }
+        for pose in step.poses {
+            assert_eq!(pose.base, film.base(walk, *base, pose.tick), "base at {}", pose.tick.0);
+            assert_eq!(pose.goals, film.goals(pose.tick), "goals at {}", pose.tick.0);
+        }
+    }
+    let mut original = before_save.expect("walk must reach its checkpoint");
+    assert_eq!(plan.finish(&mut state), plan.finish(&mut original));
+}
+
+#[test]
+#[ignore = "CPU performance measurement; run explicitly in an optimized build"]
+fn timing_an_incremental_footstep() {
+    let (mut raw, folder) = traveller_walk_scene();
+    raw["objects"].as_array_mut().unwrap().truncate(2);
+    raw["objects"][1]["size"][0] = json!(60.0);
+    let draft = traveller_walk_draft(&raw, &folder);
+    let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+    let bodies = draft.scene().objects.iter().map(|object| {
+        draft.body_at(object, &draft.time().strikes, Tick(0), None).unwrap()
+    }).collect::<Vec<_>>();
+    let actor = draft.scene().object("body").unwrap();
+    let profile = crate::WalkProfile::from_mesh(
+        rendom_mesh::Mesh::read(&folder.join("traveller_far.glb")).unwrap(),
+        bodies[0].space().unwrap(), ["foot_l", "foot_r"].map(|s| Name::new(s).unwrap()),
+    ).unwrap().unwrap();
+    let base = bodies[0].pose.base.unwrap();
+    let points = [base.place, [19.2, 0.0, base.place[2]]];
+    let world = |_| solid.at_draft(&draft, &bodies);
+    let begin = world(Tick(0)).unwrap();
+    for pace in [profile.captured_pace_limit(19.2).min(profile.speed()), 0.335, 1.2] {
+        let walk = crate::WalkPath::new(Tick::from_seconds(0.18), &points, pace).unwrap();
+        let (plan, start) = profile.prepare_steps(&walk, Tick(0), base, actor.body(), actor.id(), &begin).unwrap();
+        let mut timings = Vec::new();
+        for repeat in 0..=20 {
+            let mut state = start.clone();
+            loop {
+                let clock = std::time::Instant::now();
+                let Some(step) = plan.step(&mut state, |t| Tick(((t.0 + 200) / 400) * 400), world).unwrap() else { break };
+                if repeat > 0 {
+                    timings.push(clock.elapsed());
+                }
+                std::hint::black_box(step);
+            }
+        }
+        timings.sort_unstable();
+        let count = timings.len();
+        let ms = |index: usize| timings[index].as_secs_f64() * 1_000.0;
+        eprintln!("{count} steps at {pace:.3} m/s, median {:.4} ms, p95 {:.4} ms, maximum {:.4} ms",
+            ms(count / 2), ms((count * 95).div_ceil(100) - 1), ms(count - 1));
+    }
 }
 
 #[test]
@@ -1473,4 +1707,288 @@ fn a_u_shaped_wall_accepts_a_checked_escape_or_names_its_obstruction() {
             assert!(error.next.contains("waypoint"));
         }
     }
+}
+
+fn scaled_actor_scene(hero_path: Option<&Path>, scale: f32) -> (Value, std::path::PathBuf, f32) {
+    let (mut raw, mut folder) = traveller_walk_scene();
+    raw["shots"][0]["to"] = json!(60.0);
+    raw["objects"].as_array_mut().unwrap().truncate(2);
+    raw["objects"][1]["size"] = json!([60, 60, 0.2]);
+    let mut half_height = 0.9835_f32;
+    if let Some(path) = hero_path {
+        folder = path.parent().unwrap().to_path_buf();
+        let digest = rendom_mesh::digest(&rendom_mesh::Bytes::read(path).unwrap());
+        half_height = 1.8135 * 0.5;
+        raw["objects"][0]["build"] = json!({
+            "kind": "mesh",
+            "file": path.file_name().unwrap().to_str().unwrap(),
+            "digest": digest,
+        });
+        raw["objects"][0]["yaw"] = json!(-90);
+        raw["objects"][0]["size"] = json!([0.8867, 0.4488, 1.8135]);
+    }
+    raw["objects"][0]["class"] = json!("free");
+    raw["objects"][0]["size_reason"] = json!("measured actor");
+    for axis in 0..3 {
+        let value = raw["objects"][0]["size"][axis].as_f64().unwrap() as f32 * scale;
+        raw["objects"][0]["size"][axis] = json!(value);
+    }
+    raw["objects"][0]["at"][2] = json!(half_height * scale);
+    (raw, folder, half_height * scale)
+}
+
+fn walk_rows(
+    raw: &Value,
+    folder: &Path,
+) -> Result<(Vec<rendom_scene::Pose>, Tick), rendom_core::Error> {
+    let draft = traveller_walk_draft(raw, folder);
+    let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+    let snapshot = crate::perform(draft, &solid)?;
+    let film = snapshot.film();
+    let actor = film.scene.object("body").unwrap();
+    let end = snapshot.strike("crosses.ends").unwrap();
+    let poses = (0..=end.0 + 4800)
+        .step_by(rendom_scene::ROW_STEP.0 as usize)
+        .map(|tick| film.pose_at(actor, Tick(tick)).unwrap())
+        .collect();
+    Ok((poses, end))
+}
+
+fn assert_steady_pelvis_speed(hero_path: Option<&Path>) {
+    let label = if hero_path.is_some() { "hero" } else { "traveller" };
+    let mut failures = Vec::new();
+    for pace in [None, Some(0.8_f32), Some(1.2), Some(1.6)] {
+        let (mut raw, folder, half_height) = scaled_actor_scene(hero_path, 1.0);
+        raw["acts"][0]["to"] = json!([8.0, 0.0, half_height]);
+        if let Some(speed) = pace {
+            raw["acts"][0]["pace"] = json!(speed);
+        }
+        let (poses, end) = walk_rows(&raw, &folder).unwrap_or_else(|e| {
+            panic!("{label} pace {pace:?} refused: {} {}", e.code, e.message)
+        });
+        let n = poses.len();
+        let speeds: Vec<f32> = poses
+            .windows(2)
+            .map(|pair| {
+                (pair[1].base.unwrap().place[0] - pair[0].base.unwrap().place[0]) * 120.0
+            })
+            .collect();
+        let (from, to) = (n * 2 / 5, n * 3 / 5);
+        let middle = &speeds[from..to];
+        let mean = middle.iter().sum::<f32>() / middle.len() as f32;
+        let low = middle.iter().copied().fold(f32::MAX, f32::min);
+        let high = middle.iter().copied().fold(f32::MIN, f32::max);
+        let z: Vec<f32> = poses[from..to]
+            .iter()
+            .map(|pose| pose.base.unwrap().place[2])
+            .collect();
+        let bob = z.iter().copied().fold(f32::MIN, f32::max)
+            - z.iter().copied().fold(f32::MAX, f32::min);
+        eprintln!(
+            "steady {label} pace {pace:?}: {:.2} s, mean {mean:.3} m/s, low {low:.3}, high {high:.3}, bob {:.1} mm",
+            end.seconds(),
+            bob * 1000.0
+        );
+        if low < mean * 0.85 || high > mean * 1.15 {
+            failures.push(format!(
+                "{label} pace {pace:?}: steady forward speed [{low:.3}, {high:.3}] outside +/-15% of mean {mean:.3}"
+            ));
+        }
+        if pace.is_none() && hero_path.is_none() && (low < 0.39 || high > 0.41) {
+            failures.push(format!(
+                "traveller default pace worse than main: [{low:.3}, {high:.3}], bob {:.1} mm",
+                bob * 1000.0
+            ));
+        }
+        if matches!(pace, Some(p) if p <= 1.21) && bob > 0.050 {
+            failures.push(format!(
+                "{label} pace {pace:?}: steady vertical bob {:.1} mm exceeds 50 mm",
+                bob * 1000.0
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn pelvis_forward_speed_is_steady_across_paces() {
+    assert_steady_pelvis_speed(None);
+}
+
+#[test]
+#[ignore = "requires the read-only recorded hero asset in RENDOM_TEST_HERO"]
+fn hero_pelvis_forward_speed_is_steady_across_paces() {
+    let path = std::path::PathBuf::from(
+        std::env::var_os("RENDOM_TEST_HERO").expect("set RENDOM_TEST_HERO to hero.glb"),
+    );
+    assert_steady_pelvis_speed(Some(&path));
+}
+
+fn assert_random_walks_stay_within_speed_limits(hero_path: Option<&Path>) {
+    use rendom_core::math::{scale, sub};
+    let mut seed = 0x2545f4914f6cdd1du64;
+    let mut next_f32 = |lo: f32, hi: f32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        lo + (hi - lo) * ((seed >> 40) as f32 / 16777216.0)
+    };
+    let mut ok = 0usize;
+    let mut refused = std::collections::BTreeMap::<String, usize>::new();
+    let mut failures = Vec::new();
+    for i in 0..400 {
+        let use_hero = hero_path.filter(|_| i % 2 == 1);
+        let (mut raw, folder, half_height) = scaled_actor_scene(use_hero, 1.0);
+        let (dist, angle) = (next_f32(0.05, 7.0), next_f32(-3.14, 3.14));
+        let to = [dist * angle.cos(), dist * angle.sin()];
+        raw["acts"][0]["to"] = json!([to[0], to[1], half_height]);
+        let pace = (i % 4 > 1).then(|| next_f32(0.3, 1.6));
+        if let Some(speed) = pace {
+            raw["acts"][0]["pace"] = json!(speed);
+        }
+        if i % 5 == 0 {
+            raw["acts"][0]["by"] =
+                json!([[next_f32(-2.0, 2.0), next_f32(-2.0, 2.0), half_height]]);
+        }
+        match walk_rows(&raw, &folder) {
+            Ok((poses, _)) => {
+                ok += 1;
+                let mut worst_body = (0.0_f32, 0usize, [0.0_f32; 3]);
+                let mut worst_foot = (0.0_f32, 0usize);
+                for (row, pair) in poses.windows(2).enumerate() {
+                    let delta = sub(pair[1].base.unwrap().place, pair[0].base.unwrap().place);
+                    let velocity = scale(delta, 120.0);
+                    let speed = crate::walk::length(velocity);
+                    if speed > worst_body.0 {
+                        worst_body = (speed, row, velocity);
+                    }
+                    for (a, b) in pair[0].goals.iter().zip(&pair[1].goals) {
+                        if a.weight > 0.5 && b.weight > 0.5 {
+                            let v = crate::walk::length(scale(sub(b.target, a.target), 120.0));
+                            if v > worst_foot.0 {
+                                worst_foot = (v, row);
+                            }
+                        }
+                    }
+                }
+                if worst_body.0 > 3.5 || worst_foot.0 > 7.0 {
+                    failures.push(format!(
+                        "walk {i} {} {dist:.2}m@{:.0}deg pace {pace:?} by {}: body {:.2} m/s ({:?}) at {:.3}s, foot {:.2} m/s at {:.3}s",
+                        if use_hero.is_some() { "hero" } else { "traveller" },
+                        angle.to_degrees(),
+                        i % 5 == 0,
+                        worst_body.0,
+                        worst_body.2,
+                        worst_body.1 as f32 / 120.0,
+                        worst_foot.0,
+                        worst_foot.1 as f32 / 120.0,
+                    ));
+                }
+            }
+            Err(error) => {
+                *refused.entry(error.code).or_default() += 1;
+            }
+        }
+    }
+    eprintln!("400 random walks: ok {ok}, refused {refused:?}, jumps {}", failures.len());
+    assert!(ok >= 350, "too many random walks refused: ok {ok}, refused {refused:?}");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn four_hundred_random_walks_stay_below_body_and_foot_speed_limits() {
+    assert_random_walks_stay_within_speed_limits(None);
+}
+
+#[test]
+#[ignore = "requires the read-only recorded hero asset in RENDOM_TEST_HERO"]
+fn four_hundred_random_walks_with_hero_stay_below_body_and_foot_speed_limits() {
+    let path = std::path::PathBuf::from(
+        std::env::var_os("RENDOM_TEST_HERO").expect("set RENDOM_TEST_HERO to hero.glb"),
+    );
+    assert_random_walks_stay_within_speed_limits(Some(&path));
+}
+
+fn assert_scaled_bodies_stay_smooth(hero_path: Option<&Path>) {
+    use rendom_core::math::{scale, sub};
+    let base_height = if hero_path.is_some() { 1.8135_f32 } else { 1.967_f32 };
+    let label = if hero_path.is_some() { "hero" } else { "traveller" };
+    let mut failures = Vec::new();
+    for target_height in [0.3_f32, 0.6, 1.0, base_height, 3.0, 4.5, 5.5, 7.0] {
+        let k = target_height / base_height;
+        let max_body_speed = 3.5 * k.max(0.5);
+        for dist in [2.0_f32, 3.0, 5.0, 9.0, 15.0] {
+            let (mut raw, folder, half_height) = scaled_actor_scene(hero_path, k);
+            raw["acts"][0]["to"] = json!([dist, 0.0, half_height]);
+            if let Ok((poses, _)) = walk_rows(&raw, &folder) {
+                let mut worst = (0.0_f32, 0usize, [0.0_f32; 3]);
+                for (row, pair) in poses.windows(2).enumerate() {
+                    let vel = scale(sub(pair[1].base.unwrap().place, pair[0].base.unwrap().place), 120.0);
+                    let speed = crate::walk::length(vel);
+                    if speed > worst.0 {
+                        worst = (speed, row, vel);
+                    }
+                }
+                if worst.0 > max_body_speed {
+                    failures.push(format!(
+                        "{label} height {target_height:.2}m dist {dist}m: body {:.2} m/s ({:?}) at {:.3}s (limit {max_body_speed:.2})",
+                        worst.0, worst.2, worst.1 as f32 / 120.0
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn scaled_traveller_from_thirty_centimetres_to_seven_metres_stays_smooth() {
+    assert_scaled_bodies_stay_smooth(None);
+}
+
+#[test]
+#[ignore = "requires the read-only recorded hero asset in RENDOM_TEST_HERO"]
+fn scaled_hero_from_thirty_centimetres_to_seven_metres_stays_smooth() {
+    let path = std::path::PathBuf::from(
+        std::env::var_os("RENDOM_TEST_HERO").expect("set RENDOM_TEST_HERO to hero.glb"),
+    );
+    assert_scaled_bodies_stay_smooth(Some(&path));
+}
+
+#[test]
+fn very_short_walks_never_throw_the_foot_or_body() {
+    use rendom_core::math::{scale, sub};
+    let mut failures = Vec::new();
+    for metres in [0.002_f32, 0.01, 0.03, 0.06, 0.10, 0.20, 0.35, 0.50, 0.80] {
+        for pace in [None, Some(0.8_f32), Some(1.2)] {
+            let (mut raw, folder, half_height) = scaled_actor_scene(None, 1.0);
+            raw["acts"][0]["to"] = json!([metres, 0.0, half_height]);
+            if let Some(speed) = pace {
+                raw["acts"][0]["pace"] = json!(speed);
+            }
+            if let Ok((poses, _)) = walk_rows(&raw, &folder) {
+                let mut worst_body = 0.0_f32;
+                let mut worst_foot = 0.0_f32;
+                for pair in poses.windows(2) {
+                    let bv = crate::walk::length(scale(
+                        sub(pair[1].base.unwrap().place, pair[0].base.unwrap().place),
+                        120.0,
+                    ));
+                    worst_body = worst_body.max(bv);
+                    for (a, b) in pair[0].goals.iter().zip(&pair[1].goals) {
+                        if a.weight > 0.5 && b.weight > 0.5 {
+                            let fv = crate::walk::length(scale(sub(b.target, a.target), 120.0));
+                            worst_foot = worst_foot.max(fv);
+                        }
+                    }
+                }
+                if worst_body > 3.5 || worst_foot > 5.0 {
+                    failures.push(format!(
+                        "short {metres}m pace {pace:?}: body {worst_body:.2} m/s, foot {worst_foot:.2} m/s"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

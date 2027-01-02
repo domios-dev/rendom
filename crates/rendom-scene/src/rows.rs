@@ -67,8 +67,9 @@ impl Performed {
                 let b = (a + 1).min(table.rows() - 1);
                 let tick = (self.first + Tick(a as i64 * ROW_STEP.0)).min(self.known);
                 let pose = self.pose(object, Rows { a, b: a, mix: 0.0 })?;
-                let middle = self.pose(object, Rows { a, b, mix: 0.5 })?;
                 let next_tick = (tick + ROW_STEP).min(self.known);
+                let between = tick + Tick((next_tick - tick).0 / 2);
+                let middle = self.pose_at_tick(object, Rows { a, b, mix: 0.5 }, between)?;
                 for goal in pose.goals.iter().chain(&middle.goals) {
                     if !(0.0..=1.0).contains(&goal.weight) {
                         return Err(bad("limb weight"));
@@ -213,15 +214,14 @@ impl Performed {
     }
 
     pub(crate) fn pose_at_tick(&self, object: &Object, rows: Rows, tick: Tick) -> Result<Pose, Error> {
-        let mut pose = self.pose(object, rows)?;
-        let Some(steps) = self.steps.get(&object.name) else { return Ok(pose) };
+        let Some(steps) = self.steps.get(&object.name) else { return self.pose(object, rows) };
         let row_time = |index: usize| (self.first + Tick(index as i64 * ROW_STEP.0)).min(self.known);
         let mut first = row_time(rows.a);
         let mut last = row_time(rows.b);
         let left = steps.range(first..=tick).next_back();
         let right = steps.range((std::ops::Bound::Excluded(tick), std::ops::Bound::Included(last))).next();
         if left.is_none() && right.is_none() {
-            return Ok(pose);
+            return self.pose(object, rows);
         }
         let table = &self.bodies[&object.name];
         let from = if let Some((&at, step)) = left {
@@ -236,7 +236,7 @@ impl Performed {
         } else {
             body_base(table, Rows { a: rows.b, b: rows.b, mix: 0.0 })?
         };
-        pose.base = from.map(|from| {
+        let base = from.map(|from| {
             let Some(to) = to else { return from };
             if last <= first || tick == first { return from; }
             let mix = (tick - first).0 as f32 / (last - first).0 as f32;
@@ -254,7 +254,12 @@ impl Performed {
             Base { place: vector(from.place, to.place, mix), turn: turns(from.turn, to.turn, mix),
                 scale: vector(from.scale, to.scale, mix), clips }
         });
-        Ok(pose)
+        // Clip identities can change across an explicit base cut. Interpolate
+        // only within the cut's side, while goals still use the full row pair.
+        let goals = table.goals.iter()
+            .filter_map(|columns| limb(table, rows, columns).transpose())
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Pose { base, goals })
     }
 
     pub(crate) fn add_channels(

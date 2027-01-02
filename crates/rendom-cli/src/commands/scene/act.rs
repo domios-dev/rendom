@@ -166,6 +166,7 @@ fn change(verb: &str, words: &Words) -> Answer {
                         "walk_to" => "to",
                         "float_on" => "water",
                         "stand" | "look_at" => "at",
+                        "play" => "clip",
                         _ => {
                             return Err(
                                 words.wrong("this deed does not take a positional destination")
@@ -175,7 +176,9 @@ fn change(verb: &str, words: &Words) -> Answer {
                     if value.contains_key(key) {
                         return Err(words.wrong(format!("{key} was given twice")));
                     }
-                    let goal = serde_json::from_str::<Value>(goal).unwrap_or_else(|_| json!(goal));
+                    let goal = if key == "clip" { json!(goal) } else {
+                        serde_json::from_str::<Value>(goal).unwrap_or_else(|_| json!(goal))
+                    };
                     value.insert(key.into(), goal);
                 }
                 acts.push(checked(Value::Object(value), words)?);
