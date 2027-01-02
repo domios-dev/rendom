@@ -104,7 +104,7 @@ fn inspect(words: &Words) -> Answer {
     }
     Ok((
         json!({ "acts": acts, "shots_performed": report.performed, "shots_reused": report.reused,
-        "solid_left_out": report.omitted }),
+        "solid_left_out": report.omitted, "solid_held": report.held, "route_warnings": report.route_warnings }),
         vec!["rendom guide acts".into()],
     ))
 }

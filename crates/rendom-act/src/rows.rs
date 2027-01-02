@@ -1,7 +1,7 @@
 use crate::order::refused;
-use crate::play::{Action, Movement};
+use crate::play::{Action, Movement, Play};
 use rendom_core::{Column, Error, Name, Strikes, Table, Tick};
-use rendom_scene::{Draft, Layer, Object, ROW_STEP, Shot};
+use rendom_scene::{Layer, Object, ROW_STEP, Shot};
 use std::collections::BTreeMap;
 
 pub(crate) const MAX_BYTES: usize = 256 * 1024 * 1024;
@@ -45,8 +45,7 @@ impl ShotGrid {
 }
 
 pub(crate) fn body_rows(
-    draft: &Draft,
-    strikes: &Strikes,
+    play: &Play<'_>,
     object: &Object,
     acts: &[Action],
     grid: &ShotGrid,
@@ -67,8 +66,9 @@ pub(crate) fn body_rows(
         let mut previous_tick = grid.first;
         // A row before the first act falls back to the authored scene. The hidden numbers
         // themselves must still be finite and independent of later acts.
-        let rest = draft
-            .body_at(object, strikes, first.starts, None)?
+        let rest = play
+            .draft
+            .body_at(object, &play.strikes, first.starts, None)?
             .pose
             .base
             .expect("base act checked the authored body");
@@ -128,14 +128,14 @@ pub(crate) fn body_rows(
                 next += 1;
             }
             let current = gaze[next.min(gaze.len() - 1)];
-            let Movement::Gaze { target, share } = current.movement else {
+            let Movement::Gaze { target, share } = &current.movement else {
                 unreachable!()
             };
             let fade = |ticks: Tick| (ticks.0 as f32 / ROW_STEP.0 as f32).clamp(0.0, 1.0);
             let weight = share * fade(tick - current.starts) * fade(current.ends - tick);
             let birth = tick >= current.starts && tick < current.starts + ROW_STEP;
             let death = tick >= current.ends - ROW_STEP && tick < current.ends;
-            targets.push(target);
+            targets.push(play.gaze_target(target, tick)?);
             weights.push(if birth || death { 0.0 } else { weight });
             present.push(u32::from(tick >= current.starts));
         }
@@ -150,33 +150,34 @@ pub(crate) fn body_rows(
     Ok(table)
 }
 
-pub(crate) fn event_rows(actions: &BTreeMap<Name, Vec<Action>>, grid: &ShotGrid) -> Table {
+pub(crate) fn event_rows(play: &Play<'_>, grid: &ShotGrid) -> Result<Table, Error> {
     let mut events = Vec::new();
-    for (who, acts) in actions {
+    for (who, acts) in &play.actions {
         for act in acts {
-            if let Some(base) = act.base(act.ends) {
-                for (tick, what, place) in [
-                    (act.starts, 1, act.base(act.starts).unwrap().place),
-                    (act.ends, 2, base.place),
-                ] {
-                    if (grid.first..grid.end).contains(&tick) {
-                        events.push((
-                            tick,
-                            who.object_id().0,
-                            what,
-                            act.act.name.object_id().0,
-                            place,
-                        ));
-                    }
+            for (tick, what) in [(act.starts, 1), (act.ends, 2)] {
+                if (grid.first..grid.end).contains(&tick)
+                    || (what == 2 && tick == grid.end && tick == play.draft.time().end)
+                {
+                    let place = match act.base(tick) {
+                        Some(base) => base.place,
+                        None => play.box_at(play.object(who)?, tick)?.middle,
+                    };
+                    events.push((
+                        tick,
+                        who.object_id().0,
+                        what,
+                        act.act.name.object_id().0,
+                        place,
+                    ));
                 }
             }
         }
     }
     events.sort_by_key(|event| (event.0, event.1, event.2, event.3));
     if events.is_empty() {
-        return Table::default();
+        return Ok(Table::default());
     }
-    Table::default()
+    Ok(Table::default()
         .with(
             "tick",
             Column::I32(events.iter().map(|event| event.0.0 as i32).collect()),
@@ -198,7 +199,7 @@ pub(crate) fn event_rows(actions: &BTreeMap<Name, Vec<Action>>, grid: &ShotGrid)
             Column::Vec3(events.iter().map(|event| event.4).collect()),
         )
         .with("strength", Column::F32(vec![1.0; events.len()]))
-        .with("ground", Column::U32(vec![0; events.len()]))
+        .with("ground", Column::U32(vec![0; events.len()])))
 }
 
 pub(crate) fn too_large(bytes: usize, actions: &BTreeMap<Name, Vec<Action>>) -> Result<(), Error> {

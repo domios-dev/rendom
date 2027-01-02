@@ -48,7 +48,7 @@ fn camera_and_track_wait_for_the_walk_but_a_destination_key_can_form_a_circle() 
     strikes.0.extend([(starts, Tick(0)), (ends, Tick(96_000))]);
     assert!(order.next(&scene, &strikes).unwrap().is_none());
 
-    value["objects"][1]["keys"] = json!([{"at":"to_lamp.ends","pos":[4,0,0.2]}]);
+    value["objects"][1]["keys"] = json!([{"at":"to_lamp.starts","pos":[4,0,0.2]}]);
     let scene = draft(&value);
     let fault = Order::new(&scene)
         .unwrap()
@@ -309,4 +309,258 @@ fn a_base_act_and_gaze_can_share_a_tick() {
     let pose = film.pose_at(object, Tick(48_000)).unwrap();
     assert_eq!(pose.base.unwrap().place, [0.5, 0.0, 0.2]);
     assert_eq!(pose.goals[0].weight, 1.0);
+}
+
+fn three_orders(mut go: impl FnMut([usize; 3])) {
+    for indices in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        go(indices);
+    }
+}
+
+fn with_order(value: &Value, acts: &[Value; 3], order: [usize; 3]) -> Value {
+    let mut scene = value.clone();
+    scene["acts"] = json!(order.map(|index| &acts[index]));
+    scene
+}
+
+fn perform_scene(value: &Value) -> Result<rendom_scene::Snapshot, rendom_core::Error> {
+    let draft = draft(value);
+    let solid = rendom_solid::Solid::prepare_draft(&draft)?;
+    crate::perform(draft, &solid)
+}
+
+fn shot_bytes(snapshot: &rendom_scene::Snapshot) -> Vec<u8> {
+    let film = snapshot.film();
+    let rows = film.rows.unwrap();
+    let shots: std::collections::BTreeMap<_, _> = rows
+        .shots
+        .iter()
+        .map(|(name, shot)| (name, shot.as_ref()))
+        .collect();
+    serde_json::to_vec(&(
+        snapshot.id(),
+        &film.time.strikes,
+        shots,
+        snapshot.performance_notes(),
+    ))
+    .unwrap()
+}
+
+#[test]
+fn destination_and_door_read_their_known_pose_and_relays_are_order_independent() {
+    let mut raw = authored();
+    raw["objects"][1]["keys"] = json!([{"at":0,"pos":[3,0,0.2]},
+        {"at":"to_lamp.ends","pos":[4.5,0,0.2]}]);
+    raw["objects"].as_array_mut().unwrap().push(json!({
+        "name":"door","class":"block","size":[0.2,0.2,0.5],"at":[4.8,0,0.25],"look":"dark_floor",
+        "keys":[{"at":"to_lamp.ends","pos":[4.8,1,0.25]}]
+    }));
+    let door = perform_scene(&raw).unwrap();
+    assert!(
+        door.performance_notes()
+            .held
+            .iter()
+            .any(|name| name.as_str() == "door")
+    );
+    assert!(
+        door.performance_notes()
+            .held
+            .iter()
+            .any(|name| name.as_str() == "lamp")
+    );
+
+    raw["objects"][1].as_object_mut().unwrap().remove("keys");
+    raw["objects"].as_array_mut().unwrap().pop();
+    let acts = [
+        raw["acts"][0].clone(),
+        json!({"name":"lamp_walk","who":"lamp","do":"walk_to","from":"to_lamp.ends","to":[4.5,0,0.2],"pace":3}),
+        json!({"name":"stone_walk","who":"stone","do":"walk_to","from":"lamp_walk.ends","to":[1.5,-1,0.2],"pace":3}),
+    ];
+    let mut expected = None;
+    three_orders(|order| {
+        let film = perform_scene(&with_order(&raw, &acts, order)).unwrap();
+        assert_eq!(
+            film.strike("to_lamp.ends").unwrap(),
+            film.strike("lamp_walk.starts").unwrap()
+        );
+        assert_eq!(
+            film.strike("lamp_walk.ends").unwrap(),
+            film.strike("stone_walk.starts").unwrap()
+        );
+        let bytes = shot_bytes(&film);
+        assert_eq!(expected.get_or_insert_with(|| bytes.clone()), &bytes);
+    });
+}
+
+#[test]
+fn route_reads_order_stands_first_and_warn_about_later_blockers() {
+    let mut raw = authored();
+    raw["objects"][2]["at"] = json!([1.5, -2, 0.2]);
+    raw["acts"][0] =
+        json!({"name":"to_lamp","who":"box","do":"walk_to","from":0,"to":"lamp","stop":0.9});
+    let mut acts = [
+        raw["acts"][0].clone(),
+        json!({"name":"place_stone","who":"stone","do":"stand","from":0,"at":[1.5,0,0.2]}),
+        json!({"name":"lamp_faces","who":"lamp","do":"stand","from":0}),
+    ];
+    three_orders(|order| {
+        let fault = perform_scene(&with_order(&raw, &acts, order)).unwrap_err();
+        assert_eq!(fault.code, "act.blocked");
+        assert!(fault.message.contains("stone"));
+    });
+    acts[1]["from"] = json!(0.5);
+    let mut expected = None;
+    three_orders(|order| {
+        let film = perform_scene(&with_order(&raw, &acts, order)).unwrap();
+        assert!(
+            film.performance_notes()
+                .route_warnings
+                .iter()
+                .any(|name| name.contains("stone"))
+        );
+        let bytes = shot_bytes(&film);
+        assert_eq!(expected.get_or_insert_with(|| bytes.clone()), &bytes);
+    });
+    let draft = draft(&raw);
+    let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+    let mut play = crate::Play::new(draft, &solid).unwrap();
+    let stand = serde_json::from_value(
+        json!({"name":"place_stone","who":"stone","do":"stand","from":0,"at":[1.5,0,0.2]}),
+    )
+    .unwrap();
+    let place = rendom_core::Place {
+        file: "script".into(),
+        line: 12,
+    };
+    assert_eq!(
+        play.act(stand, &place).unwrap_err().code,
+        "perform.too_late"
+    );
+}
+
+#[test]
+fn gaze_waits_for_other_look_starts_and_follows_the_moving_target() {
+    let mut raw = authored();
+    raw["objects"][2]["hidden"] = json!(true);
+    raw["objects"][2]["build"] = json!({
+        "kind":"mesh","file":"actor.glb","digest":rendom_core::Digest::of(b"hidden fixture"),
+        "ik":[{"name":"gaze","kind":"look_at","bone":"head","target":[0,0,1]}]
+    });
+    let acts = [
+        raw["acts"][0].clone(),
+        json!({"name":"look_first","who":"stone","do":"look_at","from":0,"at":"box"}),
+        json!({"name":"look_second","who":"stone","do":"look_at","from":"to_lamp.ends","at":"lamp","lasts":0.5}),
+    ];
+    let mut expected = None;
+    three_orders(|order| {
+        let snapshot = perform_scene(&with_order(&raw, &acts, order)).unwrap();
+        assert_eq!(
+            snapshot.strike("look_first.ends").unwrap(),
+            snapshot.strike("look_second.starts").unwrap()
+        );
+        let film = snapshot.film();
+        let observer = film.scene.object("stone").unwrap();
+        let target = film.scene.object("box").unwrap();
+        for tick in [Tick(8_000), Tick(24_000)] {
+            let pose = film.pose_at(observer, tick).unwrap();
+            assert_eq!(
+                pose.goals[0].target,
+                film.pose_at(target, tick).unwrap().base.unwrap().place
+            );
+        }
+        let bytes = shot_bytes(&snapshot);
+        assert_eq!(expected.get_or_insert_with(|| bytes.clone()), &bytes);
+    });
+}
+
+#[test]
+fn stands_jump_at_the_exact_tick_on_and_off_the_row_grid() {
+    use rendom_core::time::sample_tick;
+    let mut raw = authored();
+    raw["shots"][0]["camera"][1]["at"] = json!(2.9);
+    raw["tracks"]["window_light"][1]["at"] = json!(2.9);
+    raw["acts"] = json!([
+        {"name":"one","who":"box","do":"stand","from":1.003125,"at":[5,0,0.2]},
+        {"name":"two","who":"box","do":"stand","from":2,"at":[9,0,0.2]},
+        {"name":"three","who":"box","do":"stand","from":2.003125,"at":[12,0,0.2]}
+    ]);
+    let snapshot = perform_scene(&raw).unwrap();
+    let film = snapshot.film();
+    let object = film.scene.object("box").unwrap();
+    let read = |tick| film.pose_at(object, tick).unwrap().base.unwrap().place[0];
+    for (time, before, after) in [(48_150, 0.0, 5.0), (96_000, 5.0, 9.0), (96_150, 9.0, 12.0)] {
+        assert_eq!(read(Tick(time - 1)), before);
+        assert_eq!(read(Tick(time)), after);
+        assert_eq!(read(Tick(time + 1)), after);
+        assert_eq!(read(sample_tick(Tick(time - 100), Tick(200), 1)), after);
+    }
+}
+
+#[test]
+fn a_walk_ending_at_film_end_has_its_event() {
+    let mut raw = authored();
+    raw["objects"].as_array_mut().unwrap().truncate(1);
+    raw["acts"] =
+        json!([{"name":"to_lamp","who":"box","do":"walk_to","from":0,"to":[2.65,0,0.2],"pace":1}]);
+    raw["shots"].as_array_mut().unwrap().truncate(1);
+    raw["shots"][0]["to"] = json!(3);
+    let time = FilmTime {
+        end: Tick(144000),
+        ..draft(&authored()).time().clone()
+    };
+    let source = draft_with_clock(&raw, time);
+    let solid = rendom_solid::Solid::prepare_draft(&source).unwrap();
+    let result = crate::perform(source, &solid).unwrap();
+    assert_eq!(result.strike("to_lamp.ends").unwrap(), Tick(144000));
+    assert_eq!(result.events("to_lamp.ends").unwrap()[0].tick, Tick(144000));
+}
+
+#[test]
+fn the_authored_rest_is_in_the_shot_key_and_old_parts_are_collected() {
+    let home = tempfile::tempdir().unwrap();
+    let mut scene = authored();
+    scene["objects"][2]["hidden"] = json!(true);
+    scene["shots"][0]["camera"][1]["at"] = json!(2.9);
+    scene["tracks"]["window_light"][1]["at"] = json!(2.9);
+    scene["acts"] = json!([{"name":"stand","who":"box","do":"stand","from":1,"at":[1,0,0.2]}]);
+    let sample = |value: &Value| {
+        let draft = draft(value);
+        let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+        crate::perform_cached(draft, &solid, home.path()).unwrap()
+    };
+    let (original, _) = sample(&scene);
+    scene["objects"][0]["at"][0] = json!(-0.2);
+    let (updated, report) = sample(&scene);
+    assert_eq!((report.performed, report.reused), (2, 0));
+    assert_ne!(shot_bytes(&original), shot_bytes(&updated));
+    assert_eq!(shot_bytes(&updated), shot_bytes(&perform_scene(&scene).unwrap()));
+    let parts = std::fs::read_dir(home.path()).unwrap()
+        .filter_map(Result::ok)
+        .filter(|file| file.file_name().to_string_lossy().starts_with("shot."))
+        .count();
+    assert_eq!(parts, 2);
+}
+
+#[test]
+fn kept_and_frozen_rows_retain_route_diagnostics() {
+    let mut raw = authored();
+    raw["objects"][2]["hidden"] = json!(true);
+    let snapshot = perform_scene(&raw).unwrap();
+    assert_eq!(snapshot.performance_notes().omitted, [Name::new("stone").unwrap()]);
+    let draft = draft(&raw);
+    let home = tempfile::tempdir().unwrap();
+    crate::freeze(&snapshot, draft.time(), &home.path().join("kept")).unwrap();
+    let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+    let (reopened, report) = crate::perform_cached(draft.clone(), &solid, home.path()).unwrap();
+    assert_eq!(report.omitted, snapshot.performance_notes().omitted);
+    assert_eq!(reopened.performance_notes(), snapshot.performance_notes());
+    assert_eq!(crate::open_frozen(draft, &home.path().join("kept")).unwrap().performance_notes(),
+        snapshot.performance_notes());
 }

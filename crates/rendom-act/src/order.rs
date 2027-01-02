@@ -159,7 +159,14 @@ impl Order {
     ) -> Result<Option<(Act, Place)>, Error> {
         let mut ready = None;
         let mut pending = BTreeMap::new();
-        for &index in &self.remaining {
+        let priority = |act: &Act| match act.deed {
+            Deed::Stand { .. } => 0,
+            Deed::WalkTo { .. } => 1,
+            _ => 2,
+        };
+        let mut indices: Vec<_> = self.remaining.iter().copied().collect();
+        indices.sort_by_key(|&index| &self.acts[index].name);
+        for &index in &indices {
             let act = &self.acts[index];
             let start = act.from.resolve(strikes).ok();
             let mut needs = Vec::new();
@@ -171,23 +178,48 @@ impl Order {
                         else {
                             return Err(located(fault, draft.place(&self.nodes[node].path)));
                         };
-                        needs.push((*writer, node));
+                        if node == index || !self.at_or_after_end(when, index) {
+                            needs.push((*writer, node));
+                        }
                     }
                 }
             }
+            if matches!(act.deed, Deed::LookAt { lasts: None, .. }) {
+                for &other in &indices {
+                    let later = &self.acts[other];
+                    if other != index
+                        && later.who == act.who
+                        && matches!(later.deed, Deed::LookAt { .. })
+                        && later.from.resolve(strikes).is_err()
+                        && let Some(writer) = later
+                            .from
+                            .strike
+                            .as_ref()
+                            .and_then(|name| self.strikes.get(name))
+                    {
+                        needs.push((*writer, index));
+                    }
+                }
+            }
+            let key = |at, index: usize| (at, priority(&self.acts[index]), &self.acts[index].name);
             for thing in self.nodes[index].reads.iter().chain([&act.who]) {
                 for &writer in self.base.get(thing).into_iter().flatten() {
                     if writer == index || !self.remaining.contains(&writer) {
                         continue;
                     }
-                    let other = self.acts[writer].from.resolve(strikes).ok();
+                    let from = &self.acts[writer].from;
+                    if self.at_or_after_end(from, index) {
+                        continue;
+                    }
+                    let other = from.resolve(strikes).ok();
                     if start.zip(other).is_some_and(|(start, other)| {
-                        other > start || (other == start && thing == &act.who && writer > index)
+                        other > start
+                            || (other == start
+                                && ((thing == &act.who && key(other, writer) > key(start, index))
+                                    || matches!(self.acts[writer].deed, Deed::WalkTo { .. })))
                     }) {
                         continue;
                     }
-                    // An explicit dependency on this start makes a later start possible. Resolve
-                    // the earlier act first. Any attempted change of its answer is checked on write.
                     if other.is_none() && thing == &act.who {
                         continue;
                     }
@@ -195,9 +227,14 @@ impl Order {
                 }
             }
             if needs.is_empty() {
-                let key = (start.expect("a ready act has resolved time"), index);
-                ready = Some(ready.map_or(key, |best| key.min(best)));
+                let at = start.expect("a ready act has resolved time");
+                if ready.is_none_or(|(best, i)| key(at, index) < key(best, i)) {
+                    ready = Some((at, index));
+                }
             } else {
+                needs.sort_by_key(|&(writer, node)| {
+                    (&self.acts[writer].name, &self.nodes[node].label)
+                });
                 pending.insert(index, needs);
             }
         }
@@ -219,7 +256,10 @@ impl Order {
         }
         // Every remaining node waits on another remaining act. Follow edges until one repeats,
         // keeping intervening key/operator nodes in the diagnostic.
-        let mut index = *pending.keys().next().unwrap();
+        let mut index = *pending
+            .keys()
+            .min_by_key(|&&index| &self.acts[index].name)
+            .unwrap();
         let mut seen = BTreeMap::new();
         let mut chain = Vec::new();
         let first = loop {
@@ -255,6 +295,32 @@ impl Order {
         Err(fault)
     }
 
+    pub(crate) fn waits_until_end(&self, when: &When, act: &Name) -> bool {
+        self.strikes
+            .get(&act_strikes(act)[1])
+            .is_some_and(|&index| self.at_or_after_end(when, index))
+    }
+
+    fn at_or_after_end<'a>(&'a self, mut when: &'a When, index: usize) -> bool {
+        let end = act_strikes(&self.acts[index].name)[1].clone();
+        for _ in 0..=self.acts.len() {
+            if when.plus.0 < 0 {
+                return false;
+            }
+            let Some(name) = &when.strike else {
+                return false;
+            };
+            if name == &end {
+                return true;
+            }
+            let Some(&writer) = self.strikes.get(name) else {
+                return false;
+            };
+            when = &self.acts[writer].from;
+        }
+        false
+    }
+
     fn read_nodes(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
         self.nodes[index]
             .reads
@@ -268,7 +334,7 @@ pub(crate) fn goals(deed: &Deed) -> impl Iterator<Item = &Goal> {
     let (first, rest, last) = match deed {
         Deed::Stand { at, face } => (at.as_ref(), &[][..], face.as_ref()),
         Deed::WalkTo { to, by, .. } => (Some(to), by.as_slice(), None),
-        Deed::LookAt { at, .. } => (Some(at), &[][..], None),
+        Deed::LookAt { .. } => (None, &[][..], None),
         _ => (None, &[][..], None),
     };
     first.into_iter().chain(rest).chain(last)

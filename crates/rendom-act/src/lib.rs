@@ -40,9 +40,11 @@ fn require_authored(draft: &Draft) -> Result<(), Error> {
     if draft.scene().scripts.is_empty() {
         return Ok(());
     }
-    Err(order::refused("perform.scripts_pending",
+    Err(order::refused(
+        "perform.scripts_pending",
         "this scene declares film scripts",
-        "supply frozen rows or perform the scene with its declared film scripts"))
+        "supply frozen rows or perform the scene with its declared film scripts",
+    ))
 }
 
 #[cfg(test)]

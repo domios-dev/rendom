@@ -24,6 +24,7 @@ const FORBIDDEN_EXTS: &[&str] = &[
 
 #[derive(Debug, Clone)]
 pub struct SceneBundle {
+    _frozen: Option<std::sync::Arc<tempfile::TempDir>>,
     #[allow(dead_code)]
     pub scene_dir: PathBuf,
     pub rel_scene: String,
@@ -498,12 +499,15 @@ pub fn collect_scene_bundle(scene_path: &Path, explicit_time: Option<&Path>) -> 
 
     let carries_performance = ["acts", "scripts"].into_iter()
         .any(|key| data[key].as_array().is_some_and(|items| !items.is_empty()));
+    let mut frozen = None;
     if carries_performance {
         let (snapshot, _, clock) = crate::load::snapshot_file(&scene_abs, explicit_time, "rendom farm")?;
         let home = rendom_act::home(&scene_abs);
-        let source = home.join("farm").join(snapshot.id().digest.to_string());
+        let stage = tempfile::tempdir().map_err(|error| Error::new(Failure::Engine,
+            "farm.bundle_io", format!("cannot prepare frozen performance folder: {error}"),
+            "check permissions and free space in the temporary directory"))?;
         let target = home.join("frozen");
-        for file in rendom_act::freeze(&snapshot, &clock.time, &source)? {
+        for file in rendom_act::freeze(&snapshot, &clock.time, stage.path())? {
             let name = file.file_name().expect("frozen snapshot filename");
             let path = target.join(name);
             let rel = path.strip_prefix(&scene_dir).expect("frozen snapshot inside the scene")
@@ -515,9 +519,11 @@ pub fn collect_scene_bundle(scene_path: &Path, explicit_time: Option<&Path>) -> 
             }
             files.insert(rel, (file.clone(), sha256_file_hex(&file)?));
         }
+        frozen = Some(std::sync::Arc::new(stage));
     }
 
     Ok(SceneBundle {
+        _frozen: frozen,
         scene_dir,
         rel_scene,
         rel_time,

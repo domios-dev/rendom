@@ -188,7 +188,13 @@ pub struct SceneId {
 impl SceneId {
     /// Identifies the authored scene and clock used to prepare a draft or publish rows.
     pub fn of(rev: u64, scene: &Scene, time: &FilmTime) -> Self {
-        let scene = serde_json::to_vec(scene).expect("serializable scene");
+        let scene = if scene.acts.is_empty() {
+            serde_json::to_vec(scene)
+        } else {
+            let mut ordered = scene.clone();
+            ordered.acts.sort_by(|a, b| a.name.cmp(&b.name));
+            serde_json::to_vec(&ordered)
+        }.expect("serializable scene");
         let time = serde_json::to_vec(time).expect("serializable clock");
         let digest = Digest::of_parts([("scene", scene.as_slice()), ("time", time.as_slice())]);
         Self { rev, digest }
@@ -201,6 +207,14 @@ pub struct Performance {
     pub of: SceneId,
     /// Rows by shot name.
     pub shots: BTreeMap<Name, Arc<Performed>>,
+}
+
+/// The two sides of an exact change to a body, on the film clock.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaseStep {
+    pub before: Base,
+    pub after: Base,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -218,6 +232,8 @@ pub struct Performed {
     /// A named goal uses `ik.<limb>.target` (vec3), `.weight` (f32) and optionally
     /// `.present` (u32) and `.pole` (vec3).
     pub(crate) bodies: BTreeMap<Name, crate::rows::BodyColumns>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) steps: BTreeMap<Name, BTreeMap<Tick, BaseStep>>,
     /// Named channels sampled on the same row grid.
     pub(crate) channels: BTreeMap<Name, Channel>,
     /// Events on their own clock, independent of the row grid.
@@ -418,6 +434,7 @@ impl Draft {
             folder: self.folder.into(),
             rows,
             lazy_digest: None,
+            notes: Default::default(),
         })
     }
 }
@@ -564,7 +581,13 @@ impl Performed {
         let bodies = bodies.into_iter().map(|(name, table)| {
             (name, crate::rows::BodyColumns::new(table))
         }).collect();
-        Self { first, known, end, bodies, channels, events, events_since, history: Default::default() }
+        Self { first, known, end, bodies, steps: BTreeMap::new(), channels, events, events_since, history: Default::default() }
+    }
+
+    /// Supplies exact ticks between the regular rows for cuts in body motion.
+    pub fn with_base_steps(mut self, steps: BTreeMap<Name, BTreeMap<Tick, BaseStep>>) -> Self {
+        self.steps = steps;
+        self
     }
 
     /// Tick of the first row on the 48 kHz film clock.
@@ -590,8 +613,14 @@ impl Performed {
     pub fn history_digest(&self) -> Digest {
         *self.history.get_or_init(|| {
             let bodies: Vec<_> = self.bodies.iter().map(|(name, body)| (name, &body.columns)).collect();
-            Digest::of(&serde_json::to_vec(&(self.first, self.known, self.end, bodies, &self.channels))
-                .expect("serializable performance rows"))
+            let bytes = serde_json::to_vec(&(self.first, self.known, self.end, bodies, &self.channels))
+                .expect("serializable performance rows");
+            if self.steps.is_empty() {
+                Digest::of(&bytes)
+            } else {
+                let steps = serde_json::to_vec(&self.steps).expect("serializable base steps");
+                Digest::of_parts([("rows", bytes.as_slice()), ("steps", steps.as_slice())])
+            }
         })
     }
 
@@ -627,6 +656,19 @@ impl Performed {
                 "body or channel length differs from the row grid, or a channel is not finite",
             ));
         }
+        for (name, steps) in &self.steps {
+            if !self.bodies.get(name).is_some_and(crate::rows::BodyColumns::base_exists)
+                || steps.iter().any(|(at, step)| {
+                    !(self.first..=self.known).contains(at)
+                        || [step.before, step.after].into_iter().any(|base| {
+                            !base.place.into_iter().chain(base.turn).chain(base.scale).all(f32::is_finite)
+                                || base.clips.iter().any(|clip| clip.weight != 0.0)
+                        })
+                })
+            {
+                return Err(invalid("base steps must name a body and use finite poses within its row window"));
+            }
+        }
         if !self.events.columns.is_empty() {
             let ticks = self
                 .events
@@ -638,9 +680,10 @@ impl Performed {
                 .values()
                 .any(|column| column.rows() != ticks.len())
                 || ticks.windows(2).any(|pair| pair[0] > pair[1])
-                || ticks
-                    .iter()
-                    .any(|tick| !(self.events_since..=self.known).contains(&Tick(i64::from(*tick))))
+                || ticks.iter().any(|tick| {
+                    let tick = Tick(i64::from(*tick));
+                    tick < self.events_since || (tick > self.known && Some(tick) != self.end)
+                })
             {
                 return Err(invalid(
                     "events must be ordered in the retained event interval",
@@ -662,6 +705,15 @@ pub struct Event {
     pub ground: Option<rendom_core::ObjectId>,
 }
 
+/// Diagnostics from planning, carried with kept and frozen rows.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PerformanceNotes {
+    pub omitted: Vec<Name>,
+    pub held: Vec<Name>,
+    pub route_warnings: Vec<String>,
+}
+
 /// A ready film, held for the duration of a read.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
@@ -671,9 +723,17 @@ pub struct Snapshot {
     folder: Arc<Path>,
     rows: Option<Arc<Performance>>,
     lazy_digest: Option<Arc<std::sync::OnceLock<Digest>>>,
+    notes: Arc<PerformanceNotes>,
 }
 
 impl Snapshot {
+    pub fn performance_notes(&self) -> &PerformanceNotes { &self.notes }
+
+    pub fn with_performance_notes(mut self, notes: PerformanceNotes) -> Self {
+        self.notes = Arc::new(notes);
+        self
+    }
+
     /// The immutable geometry input shared with any prepared rigid geometry.
     pub fn shared_scene(&self) -> Arc<Scene> {
         Arc::clone(&self.scene)
@@ -698,6 +758,7 @@ impl Snapshot {
             folder: folder.into(),
             rows: None,
             lazy_digest: Some(Default::default()),
+            notes: Default::default(),
         })
     }
 

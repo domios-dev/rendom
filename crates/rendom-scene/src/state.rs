@@ -601,7 +601,7 @@ fn pose_on(
     object: &Object, strikes: &Strikes, tick: Tick, rows: Option<(&Performed, Rows)>, acts: &[crate::Act],
 ) -> Result<Pose, Error> {
     let mut pose = match rows {
-        Some((performed, indices)) => performed.pose(object, indices)?,
+        Some((performed, indices)) => performed.pose_at_tick(object, indices, tick)?,
         None => Pose::default(),
     };
     if !acts.is_empty() && let Build::Mesh { ik, .. } = &object.build {

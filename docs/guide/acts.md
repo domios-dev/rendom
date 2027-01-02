@@ -18,9 +18,9 @@ rendom scene act add to_lamp box walk_to lamp from=0 stop=0.9 --by anna
 
 ## Five values
 
-- Run `rendom act show box` for start, arrival, position and any geometry omitted when checking the path at the start.
-- `by` lists waypoints and defaults to straight. `stop` defaults to zero metres. `pace` defaults to 1.4 m/s. Omitted fields stay omitted.
-- Use `to_lamp.starts` and `to_lamp.ends` in light tracks or camera keys. An authored limb target lasts until its first act starts.
+- Run `rendom act show box` for arrival, geometry left out or held at its last known pose, and warnings about later obstacles.
+- `by` lists waypoints and defaults to straight. `stop` defaults to zero metres. `pace` defaults to 1.4 m/s. Turns slow the walk. Omitted fields stay omitted.
+- Use `to_lamp.starts` and `to_lamp.ends` in light tracks or camera keys. A look follows its named target. An authored limb target lasts until its first act.
 - Use `scene act set`, `rm` and `list` to edit the line. `--dry-run` checks the change before writing.
 - `rendom act keep` pins rows. Retake after edits. The same build and platform produce the same rows; farm nodes draw frozen rows.
 
@@ -30,4 +30,4 @@ Run `rendom guide acts --picture` to write `acts.png`. The two views show the bo
 
 ## Usual mistake
 
-- Giving the destination a key at `to_lamp.ends` makes a circle. Give that key its own clock strike.
+- Keying the destination at `to_lamp.starts` can make a circle. Use a clock strike, or key the change at `to_lamp.ends`.

@@ -184,7 +184,10 @@ impl Performed {
         if tick < self.events_since {
             return Err(outside(tick));
         }
-        if tick > self.known {
+        if tick > self.known
+            && !(Some(tick) == self.end && self.events.i32s("tick").and_then(|ticks| ticks.last())
+                .is_some_and(|last| i64::from(*last) == tick.0))
+        {
             self.at(tick)?;
         }
         if self.events.columns.is_empty() {
@@ -203,6 +206,40 @@ impl Performed {
             .map(|columns| limb(table, rows, columns))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Pose { base, goals })
+    }
+
+    pub(crate) fn pose_at_tick(&self, object: &Object, rows: Rows, tick: Tick) -> Result<Pose, Error> {
+        let mut pose = self.pose(object, rows)?;
+        let Some(steps) = self.steps.get(&object.name) else { return Ok(pose) };
+        let row_time = |index: usize| (self.first + Tick(index as i64 * ROW_STEP.0)).min(self.known);
+        let mut first = row_time(rows.a);
+        let mut last = row_time(rows.b);
+        let left = steps.range(first..=tick).next_back();
+        let right = steps.range((std::ops::Bound::Excluded(tick), std::ops::Bound::Included(last))).next();
+        if left.is_none() && right.is_none() {
+            return Ok(pose);
+        }
+        let table = &self.bodies[&object.name];
+        let from = if let Some((&at, step)) = left {
+            first = at;
+            Some(step.after)
+        } else {
+            body_base(table, Rows { a: rows.a, b: rows.a, mix: 0.0 })?
+        };
+        let to = if let Some((&at, step)) = right {
+            last = at;
+            Some(step.before)
+        } else {
+            body_base(table, Rows { a: rows.b, b: rows.b, mix: 0.0 })?
+        };
+        pose.base = from.map(|from| {
+            let Some(to) = to else { return from };
+            if last <= first || tick == first { return from; }
+            let mix = (tick - first).0 as f32 / (last - first).0 as f32;
+            Base { place: vector(from.place, to.place, mix), turn: turns(from.turn, to.turn, mix),
+                scale: vector(from.scale, to.scale, mix), clips: from.clips }
+        });
+        Ok(pose)
     }
 
     pub(crate) fn add_channels(
