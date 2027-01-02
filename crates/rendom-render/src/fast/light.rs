@@ -24,9 +24,12 @@ use rendom_shader::ShaderSource;
 pub(super) const BOUNCE_COLUMNS_BINDING: &str = "bounce_columns";
 const SOFT_SHADOW_SAMPLE_BYTES: u64 = 40;
 const FOLIAGE_COVERAGE_FLAG: u32 = 1 << 4;
+// Keep the full-resolution visibility buffers off for sparse plantings.
+pub(super) const MIN_COMPACT_FOLIAGE_INSTANCES: u32 = 512;
 
 pub(super) struct Light {
     shade: [Kernel; 2],
+    receiver_area: Option<[Kernel; 2]>,
     light_grid: Option<light_grid::LightGrid>,
     features: ShadeFeatures,
     soft_shadows: Option<[Kernel; 2]>,
@@ -77,6 +80,7 @@ pub(super) struct ShadeInputs<'a> {
     pub(super) froxels: &'a air::FroxelOutputs,
     pub(super) foliage: Option<&'a FoliageDraw>,
     pub(super) reflections: ReflectionFrame,
+    pub(super) mirror_air: Option<[BufferId; 2]>,
 }
 
 pub(super) struct Lighting {
@@ -92,12 +96,14 @@ pub(super) struct Lighting {
 pub(super) struct ShadeFeatures {
     pub(super) meshes: bool,
     pub(super) skins: bool,
+    pub(super) patterns: bool,
     pub(super) cuts: bool,
     pub(super) reflections: ReflectionFeatures,
     pub(super) points: bool,
     pub(super) froxel_spot_beams: bool,
     pub(super) light_grid: bool,
     pub(super) foliage: bool,
+    pub(super) compact_receiver_area: bool,
 }
 
 impl Light {
@@ -108,8 +114,23 @@ impl Light {
         batch: &mut ShaderBatch,
     ) -> Result<(), Error> {
         let [shade_primary_tpl, shade_edge_tpl] = Self::shade_templates(shaders, look, features);
-        let shade_primary = look.fast_shade_sources(shade_primary_tpl)?[0].clone();
-        let shade_edge = look.fast_shade_sources(shade_edge_tpl)?[1].clone();
+        let split = features.compact_receiver_area && look.fast_soft_shadows();
+        if split {
+            let primary = shade_primary_tpl.clone().define("AREA_SAMPLE_PASS", 1);
+            let edge = shade_edge_tpl.clone().define("AREA_SAMPLE_PASS", 1);
+            batch.push(
+                "receiver area primary",
+                look.fast_shade_sources(primary)?[0].clone(),
+            );
+            batch.push(
+                "receiver area edge",
+                look.fast_shade_sources(edge)?[1].clone(),
+            );
+        }
+        let shade_primary =
+            look.fast_shade_sources(shade_primary_tpl.define("SEPARATE_AREA", u32::from(split)))?[0].clone();
+        let shade_edge =
+            look.fast_shade_sources(shade_edge_tpl.define("SEPARATE_AREA", u32::from(split)))?[1].clone();
 
         batch.push("shade primary", shade_primary);
         batch.push("shade edge", shade_edge);
@@ -150,12 +171,14 @@ impl Light {
         let ShadeFeatures {
             meshes,
             skins,
+            patterns: _,
             cuts,
             reflections,
             points,
             froxel_spot_beams,
             light_grid,
             foliage,
+            ..
         } = features;
         let mut base = shaders
             .engine("fast/shade.slang")
@@ -169,6 +192,12 @@ impl Light {
             .define("SOFT_SHADOWS", u32::from(look.fast_soft_shadows()))
             .define("FROXEL_SPOT_BEAMS", u32::from(froxel_spot_beams))
             .define("USE_LIGHT_GRID", u32::from(light_grid));
+        if reflections.sharp {
+            base = base.define("SHARP_MIRRORS", 1);
+        }
+        if reflections.rules2 {
+            base = base.define("RULES_TWO", 1);
+        }
         if foliage {
             base = base.define("FOLIAGE_COVERAGE", 1);
         }
@@ -202,6 +231,12 @@ impl Light {
     ) -> Self {
         Self {
             shade: [compiled.take("shade primary"), compiled.take("shade edge")],
+            receiver_area: (soft_shadows && features.compact_receiver_area).then(|| {
+                [
+                    compiled.take("receiver area primary"),
+                    compiled.take("receiver area edge"),
+                ]
+            }),
             light_grid: features
                 .light_grid
                 .then(|| light_grid::LightGrid::take_kernels(compiled)),
@@ -467,6 +502,7 @@ impl Light {
             froxels,
             foliage,
             reflections,
+            mirror_air,
         } = inputs;
         let FrameData {
             moment,
@@ -508,6 +544,10 @@ impl Light {
         let shaft_columns = columns.shafts.unwrap_or(hits);
         let cold_columns = columns.cold_fog.unwrap_or(hits);
         let bounce_columns = bounce_columns.unwrap_or(stage.named);
+        let receiver_area_kernels = self
+            .receiver_area
+            .as_ref()
+            .filter(|_| view.kind != View::Light && area_visibility.is_some());
         let area_visibility = area_visibility.unwrap_or(hits);
         // Styles and layer readbacks can still use the covered receiver's shaded data.
         let skip_covered = foliage.is_some() && view.can_skip_foliage_covered();
@@ -541,76 +581,111 @@ impl Light {
                     },
                 ..*sparams_primary
             };
-            let mut shade = Bind::new(passes, name, &shade_kernels[i])
-                .constants("frame", &stage.frame)
-                .fog_wind(stage.fog_wind)
-                .constants("sparams", &params)
-                .read("hits", hits)
-                .read_optional("primary_hits", primary_hits)
-                .read("named", stage.named)
-                .read("shown", shown)
-                .read("now", raster.now)
-                .read("stage", stage.stage)
-                .read_optional("shaft_columns", shaft_columns)
-                .read_optional("cold_columns", cold_columns)
-                .read(BOUNCE_COLUMNS_BINDING, bounce_columns)
-                .read_optional("area_visibility", area_visibility)
-                .read("lamps", stage.lamps)
-                .read("briefs", stage.briefs)
-                .read("clusters", stage.clusters)
-                .read("spots", stage.spots)
-                .read("planes", raster.planes)
-                .read("landed", raster.landed)
-                .read("flying", raster.flying)
-                .read_optional("rest", rest)
-                .read_optional("copy_rest", stage.copies)
-                .read("shape_rows", stage.shape_rows)
-                .read("shape_faces", stage.shape_faces)
-                .read_optional("film_values", film_shade_values)
-                .cut_rays(raster);
-            if let Some(foliage) = foliage {
-                shade = foliage.bind_depth(shade);
-            }
-            if i == 1 {
-                shade = shade
-                    .read("edge_counter", edge_counter)
-                    .read("edge_pixels", edge_pixels)
-                    .write("out_light", edge_light);
-            } else {
-                shade = shade
-                    .read("msaa_meta", msaa_meta)
-                    .read("edge_light", edge_light)
-                    .write("mean_image", mean_image)
-                    .write("linear_out", linear)
-                    .write("out_share", share)
-                    .write("out_air", air);
-                if let Some([low, high]) = dust {
-                    shade = shade.read("dust_low", low).read("dust_high", high);
+            let receiver_area = receiver_area_kernels.map(|kernels| {
+                let count = if i == 1 {
+                    u64::from(surfaces.max_edges)
+                } else {
+                    u64::from(moment.pixels())
+                };
+                let result = passes.temp_buffer("receiver area visibility", 8 * count);
+                let label = if i == 1 {
+                    "fast receiver area edge"
+                } else {
+                    "fast receiver area"
+                };
+                (label, &kernels[i], result)
+            });
+            for (name, kernel, output) in receiver_area
+                .map(|(name, kernel, output)| (name, kernel, Some(output)))
+                .into_iter()
+                .chain(std::iter::once((name, &shade_kernels[i], None)))
+            {
+                let mut shade = Bind::new(passes, name, kernel)
+                    .constants("frame", &stage.frame)
+                    .fog_wind(stage.fog_wind)
+                    .constants("sparams", &params)
+                    .read("hits", hits)
+                    .read_optional("primary_hits", primary_hits)
+                    .read_optional("named", stage.named)
+                    .read("shown", shown)
+                    .read("now", raster.now)
+                    .read("stage", stage.stage)
+                    .read_optional("shaft_columns", shaft_columns)
+                    .read_optional("cold_columns", cold_columns)
+                    .read_optional(BOUNCE_COLUMNS_BINDING, bounce_columns)
+                    .read_optional("area_visibility", area_visibility)
+                    .read("lamps", stage.lamps)
+                    .read_optional("briefs", stage.briefs)
+                    .read_optional("clusters", stage.clusters)
+                    .read_optional("spots", stage.spots)
+                    .read("planes", raster.planes)
+                    .read("landed", raster.landed)
+                    .read("flying", raster.flying)
+                    .read_optional("rest", rest)
+                    .read_optional("copy_rest", stage.copies)
+                    .read("shape_rows", stage.shape_rows)
+                    .read("shape_faces", stage.shape_faces)
+                    .read_optional("film_values", film_shade_values)
+                    .cut_rays(raster);
+                if let Some(foliage) = foliage {
+                    shade = foliage.bind_depth(shade);
                 }
-            }
-            if reflections.trace {
-                shade = shade
-                    .reflection_geometry(raster, stage, reflections.has_unlit)
-                    .read("refl_view_hits", reflection_view.0)
-                    .read("refl_view_surfaces", reflection_view.1);
-            }
-            if let Some(faces) = mesh_faces {
-                shade = shade.read("face_normals", faces[i]);
-            }
-            if let Some(skins) = skins {
-                shade = shade.read("skins", skins);
-                for &(name, buf) in mesh_buffers.iter().chain(&stage.mesh_skin_buffers) {
-                    shade = shade.read_optional(name, buf);
+                if i == 1 {
+                    shade = shade
+                        .read("edge_counter", edge_counter)
+                        .read("edge_pixels", edge_pixels);
+                } else {
+                    shade = shade
+                        .read("msaa_meta", msaa_meta)
+                        .read_optional("edge_light", edge_light);
+                    if let Some([low, high]) = dust {
+                        shade = shade.read_optional("dust_low", low).read_optional("dust_high", high);
+                    }
                 }
-            }
-            shade.pass = air::bind_froxel_read(shade.pass, shade.kernel, froxels);
-            if let Some(lg) = light_grid {
-                shade.pass = light_grid::bind_light_grid_read(shade.pass, shade.kernel, lg);
-            }
-            if i == 1 {
-                shade.dispatch_indirect(edge_indirect, 0);
-            } else {
-                shade.threads(size);
+                if let Some(output) = output {
+                    shade = shade.write("receiver_area", output);
+                } else {
+                    shade = shade.read_optional(
+                        "receiver_area",
+                        receiver_area.map_or(hits, |(_, _, id)| id),
+                    );
+                    shade = if i == 1 {
+                        shade.write("out_light", edge_light)
+                    } else {
+                        shade
+                            .write("mean_image", mean_image)
+                            .write("linear_out", linear)
+                            .write("out_share", share)
+                            .write("out_air", air)
+                    };
+                    if let Some(camera_air) = mirror_air {
+                        shade = shade.write("mirror_camera_air", camera_air[i]);
+                    }
+                }
+                if reflections.trace {
+                    shade = shade
+                        .reflection_geometry(raster, stage, reflections.has_unlit)
+                        .read_optional("refl_view_hits", reflection_view.0)
+                        .read_optional("refl_view_surfaces", reflection_view.1);
+                }
+                if let Some(faces) = mesh_faces {
+                    shade = shade.read("face_normals", faces[i]);
+                }
+                if let Some(skins) = skins {
+                    shade = shade.read("skins", skins);
+                    for &(name, buf) in mesh_buffers.iter().chain(&stage.mesh_skin_buffers) {
+                        shade = shade.read_optional(name, buf);
+                    }
+                }
+                shade.pass = air::bind_froxel_read(shade.pass, shade.kernel, froxels);
+                if let Some(lg) = light_grid {
+                    shade.pass = light_grid::bind_light_grid_read(shade.pass, shade.kernel, lg);
+                }
+                if i == 1 {
+                    shade.dispatch_indirect(edge_indirect, 0);
+                } else {
+                    shade.threads(size);
+                }
             }
         }
     }

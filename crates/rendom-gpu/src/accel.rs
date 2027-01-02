@@ -1,4 +1,5 @@
 use crate::device::Core;
+use crate::backend::{Backend, Command, Raw};
 use crate::memory::{BufferInner, Memory, Touched};
 use crate::{Buffer, Device, Error, Result};
 use ash::vk;
@@ -204,7 +205,10 @@ impl Device {
 
     /// Storage for instances written by the target's `place_instance`.
     pub fn instance_buffer(&self, name: &str, count: u32) -> Result<Buffer> {
-        self.buffer(name, (u64::from(count) * self.instance_record_size()).max(16), Memory::Device)
+        let bytes = (u64::from(count) * self.instance_record_size()).max(16);
+        let mut buffer = self.0.core.buffer(name, bytes, Memory::Device)?;
+        buffer.instances = Some(count);
+        Ok(Buffer(Arc::new(buffer)))
     }
 
     /// Uploads the ordered table that `place_instance` and the scene builder share.
@@ -236,6 +240,17 @@ impl Device {
         self.accel(name, Kind::DynamicMesh(mesh), n)
     }
 
+    pub(crate) fn compactable_mesh(&self, name: &str, mesh: Mesh) -> Result<Accel> {
+        mesh.check(name)?;
+        let n = mesh.triangles;
+        self.accel(name, Kind::Packing(mesh), n)
+    }
+
+    pub(crate) fn packed_mesh(&self, name: &str, bytes: u64) -> Result<Accel> {
+        let store = self.0.core.buffer(name, bytes, Memory::Device)?;
+        self.accel_in(name, Kind::Packed, store, bytes, None)
+    }
+
     /// Structures over meshes that are built once and hit often, ready to use: no gaps are left in them, and neither
     /// room for building nor the meshes themselves are kept. Waits for the card.
     pub fn packed_meshes(&self, meshes: Vec<(String, Mesh)>) -> Result<Vec<Accel>> {
@@ -245,10 +260,8 @@ impl Device {
         while rest.peek().is_some() {
             let (mut some, mut triangles) = (Vec::new(), 0);
             while let Some((name, mesh)) = rest.next_if(|(_, m)| some.is_empty() || triangles + m.triangles < 4_000_000) {
-                mesh.check(&name)?;
                 triangles += mesh.triangles + mesh.asked;
-                let n = mesh.triangles;
-                some.push(self.accel(&name, Kind::Packing(mesh), n)?);
+                some.push(self.compactable_mesh(&name, mesh)?);
             }
             all.extend(self.pack(&some)?);
         }
@@ -256,20 +269,19 @@ impl Device {
     }
 
     fn pack(&self, loose: &[Accel]) -> Result<Vec<Accel>> {
-        let core = &self.0.core;
-        let mut commands = self.commands()?;
-        for accel in loose {
-            commands.build(accel, None)?;
+        let meshes: Vec<_> = loose.iter().map(Raw::from).collect();
+        let mut commands = self.begin()?;
+        for mesh in &meshes {
+            self.record(&mut commands, Command::Build { to: mesh, instances: None })?;
         }
-        commands.packed_sizes(loose)?;
+        self.record(&mut commands, Command::AskPackedSizes { meshes: &meshes })?;
         let work = self.submit(commands)?;
         let sizes = &self.wait_answers(&work, "build meshes")?.packed_sizes;
         let mut packed = Vec::new();
-        let mut commands = self.commands()?;
-        for (from, &size) in loose.iter().zip(sizes) {
-            let store = core.buffer(from.name(), size, Memory::Device)?;
-            let to = self.accel_in(from.name(), Kind::Packed, store, size, None)?;
-            commands.pack(from, &to);
+        let mut commands = self.begin()?;
+        for ((from, raw), &size) in loose.iter().zip(&meshes).zip(sizes) {
+            let to = self.packed_mesh(from.name(), size)?;
+            self.record(&mut commands, Command::Pack { from: raw, to: &Raw::from(&to) })?;
             packed.push(to);
         }
         let work = self.submit(commands)?;

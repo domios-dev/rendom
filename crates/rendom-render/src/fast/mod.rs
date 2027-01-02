@@ -10,6 +10,8 @@ mod air;
 mod binding_names;
 mod finish;
 mod foliage;
+mod hidden;
+pub use hidden::HiddenCounts;
 mod instances;
 mod kernels;
 mod light;
@@ -202,6 +204,8 @@ pub(crate) struct Fast<'a> {
     /// Cached `FrameState` updated in place per frame to avoid re-cloning constant tracks on every frame.
     cached_state: Option<FrameState>,
     view: View,
+    collect_hidden_counts: bool,
+    last_hidden_counts: HiddenCounts,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -224,9 +228,6 @@ struct FrameData<'a> {
     rest: BufferId,
 }
 
-// Visibility culling will record here before the main raster.
-fn record_hidden(_passes: &mut Passes, _data: &FrameData<'_>, _view: View) {}
-
 impl FrameData<'_> {
     fn has_shadow_geometry(&self) -> bool {
         self.raster.has_landed || self.raster.has_flying || self.raster.plane_count > 0
@@ -238,6 +239,7 @@ pub(crate) struct Started {
     metadata: FrameMetadata,
     output: FastOutput,
     asked: Option<Now>,
+    hidden_counts: Option<rendom_graph::Readback>,
 }
 
 impl<'a> Fast<'a> {
@@ -279,7 +281,7 @@ impl<'a> Fast<'a> {
             }
         }
         let movers = FastMovers::new(&mut shaders, &world, film)?;
-        let bounds = Surfaces::bounds(&world);
+        let bounds = Surfaces::bounds(&world, scene);
         let look_film = rendom_look::Film {
             resolved: Some(film),
             scene,
@@ -301,11 +303,10 @@ impl<'a> Fast<'a> {
 
         let mut batch = ShaderBatch::with_capacity(5);
         let surface_sources = Surfaces::sources(&shaders, &look, &geometry, scene, &mut batch)?;
-        let reflection_features = mirrors::ReflectionFeatures {
-            water: surface_sources.has_water(),
-            clear_screen: look.fast_clear_screen(),
-        };
-        geometry.set_skip_unlit(!(reflection_features.water || reflection_features.clear_screen));
+        let reflection_features = mirrors::ReflectionFeatures::for_film(
+            film, surface_sources.has_water(), look.fast_clear_screen(),
+        );
+        geometry.set_skip_unlit(!reflection_features.keeps_unlit());
         let use_light_grid = !scene.light_zones.is_empty();
         // Keep spot-beam shader support independent of the runtime fog toggle.
         let has_spot_beams = scene
@@ -315,12 +316,15 @@ impl<'a> Fast<'a> {
         let shade_features = light::ShadeFeatures {
             meshes: geometry.has_meshes(),
             skins: surface_sources.has_skins,
+            patterns: geometry.has_mesh_patterns(),
             cuts: geometry.has_cuts(),
             reflections: reflection_features,
             points: points.is_some(),
             froxel_spot_beams: has_spot_beams,
             light_grid: use_light_grid,
             foliage: foliage.is_some(),
+            compact_receiver_area: foliage_rows.iter().map(|(first, end)| end - first).sum::<u32>()
+                >= light::MIN_COMPACT_FOLIAGE_INSTANCES,
         };
         let air_features = air::AirFeatures {
             key_shafts: look.fast_key_shafts(),
@@ -338,11 +342,11 @@ impl<'a> Fast<'a> {
         Mirrors::sources(
             &shaders,
             &look,
+            shade_features,
             surface_bounce,
-            use_light_grid,
-            shade_features.meshes,
+            air_features.volumetric,
             &mut batch,
-        );
+        )?;
         Light::shadow_sources(
             &shaders,
             &look,
@@ -439,6 +443,8 @@ impl<'a> Fast<'a> {
             open_stats,
             cached_state: None,
             view: View::Film,
+            collect_hidden_counts: false,
+            last_hidden_counts: HiddenCounts::default(),
         })
     }
 
@@ -471,8 +477,8 @@ impl<'a> Fast<'a> {
             }
         }
         match view {
-            View::Film | View::Hidden | View::Mirrors => {}
-            View::Clay | View::Depth | View::Normals | View::Wire => {
+            View::Film | View::Mirrors => {}
+            View::Clay | View::Depth | View::Normals | View::Wire | View::Hidden => {
                 self.finish.select_view(self.film, &self.world)?;
                 if view == View::Wire {
                     self.surfaces.enable_wire(
@@ -544,6 +550,14 @@ impl<'a> Fast<'a> {
 
     pub(crate) fn set_picture_out(&mut self, mode: PictureOut) -> Result<(), Error> {
         self.finish.set_picture_out(mode, self.quality.size)
+    }
+
+    pub(crate) fn set_hidden_counts(&mut self, on: bool) {
+        self.collect_hidden_counts = on;
+    }
+
+    pub(crate) fn hidden_counts(&self) -> HiddenCounts {
+        self.last_hidden_counts
     }
 
     pub(crate) fn set_meshlet_lod(&mut self, on: bool) {
@@ -667,9 +681,14 @@ impl<'a> Fast<'a> {
             stage: &stage,
             rest,
         };
-        record_hidden(&mut passes, &data, self.view);
-        let rasterized = self.surfaces.record_raster(&mut passes, &data);
-        let view = self.finish.render_view(self.view, self.quality.file);
+        let rasterized = self.surfaces.record_raster(
+            &mut passes, &data, self.collect_hidden_counts || self.view == View::Hidden,
+        );
+        let mut view = self.finish.render_view(self.view, self.quality.file);
+        let show_hidden = self.view == View::Hidden && rasterized.pyramid.is_some();
+        if show_hidden {
+            view.write_layers = true;
+        }
         let surfaces = self.surfaces.resolve_surfaces(
             &mut passes,
             &data,
@@ -695,6 +714,7 @@ impl<'a> Fast<'a> {
                 },
             )?;
             let reflections = self.mirrors.frame(&data);
+            let mirror_air = self.mirrors.air_targets(&mut passes, &data, &surfaces, self.view);
             let air = self.air.frame(&data);
             let params = self.light.shade_params(
                 &data,
@@ -726,7 +746,8 @@ impl<'a> Fast<'a> {
             );
             let foliage = {
                 let _phase = start_trace::scope(Phase::Foliage);
-                self.surfaces.record_foliage_draw(&mut passes, &data)
+                self.surfaces
+                    .record_foliage_draw(&mut passes, &data, surfaces.pyramid.as_ref())
             };
             let foliage_coverage = foliage.as_ref().filter(|_| view.can_skip_foliage_covered());
             let area_visibility = self.light.record_area_shadows(
@@ -761,6 +782,24 @@ impl<'a> Fast<'a> {
                     froxels: &froxels,
                     foliage: foliage.as_ref(),
                     reflections,
+                    mirror_air,
+                },
+            );
+            self.mirrors.record_mirrors(
+                &mut passes,
+                mirrors::MirrorInputs {
+                    data: &data,
+                    surfaces: &surfaces,
+                    lighting: &lighting,
+                    params: &params,
+                    camera_air: mirror_air,
+                    bounce_columns,
+                    bounce_tints: tints,
+                    light_grid: grid.as_ref(),
+                    view: &view,
+                    foliage: foliage.as_ref(),
+                    froxels: &froxels,
+                    piece_values: &piece_values,
                 },
             );
             {
@@ -773,12 +812,24 @@ impl<'a> Fast<'a> {
                     &view,
                 );
             }
-            self.mirrors
-                .record_mirrors(&mut passes, &data, &surfaces, &lighting, self.view);
             let bloom = self
                 .finish
                 .record_bloom(&mut passes, &data, &lighting, &self.look);
             finish::Picture::Film { lighting, bloom }
+        };
+        let picture = if show_hidden {
+            let picture = self.finish.record_view(&mut passes, &data, &surfaces, &view);
+            if let finish::Picture::View { picture, colour } = picture {
+                self.surfaces.show_hidden(&mut passes, &surfaces, picture, colour);
+            }
+            picture
+        } else {
+            picture
+        };
+        let hidden_counts = if self.collect_hidden_counts {
+            surfaces.pyramid.and_then(|pyramid| pyramid.read_back(&mut passes))
+        } else {
+            None
         };
         let asked = self.geometry.end(&mut passes);
         let output =
@@ -797,6 +848,7 @@ impl<'a> Fast<'a> {
             metadata,
             output,
             asked,
+            hidden_counts,
         })
     }
 }

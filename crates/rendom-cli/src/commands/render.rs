@@ -15,7 +15,7 @@ use crate::commands::drawn::{Drawn, OtherEngine, kept, ranges, verify_existing_f
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_check::{IntegrityConfig, check_frame};
 use rendom_core::{Envelope, Error, Failure};
-use rendom_gpu::{Device, DeviceOptions, Speed};
+use rendom_gpu::{DeviceOptions, Speed};
 use rendom_jobs::{
     ClaimStatus, DrawError, FailedFrame, FrameOrder, FrameRecord, FrameSpec, FrameTicket,
     JobConfig, JobMode, JobQueue, JobSpec, Progress, TicketFail, TicketFinish, recorded_frames,
@@ -884,9 +884,14 @@ fn tell_fast_limits(data: &mut Value, scene: &rendom_scene::Scene, quality: &Qua
     if quality.way != render::Way::Fast {
         return;
     }
+    let sharp_mirrors = scene.film.rules == Some(2);
     let mut limits = vec![
         "Fast samples the camera and solid geometry at shutter open. Moving grains can still streak.",
-        "Fast uses local highlights, one approximate diffuse bounce, and one reflected ray on water. It omits transmission, surface depth of field, and multi-bounce lighting.",
+        if sharp_mirrors {
+            "Fast traces one reflected segment and approximates the light of rough reflections. Clear screens transmit straight through. Use Final for surface depth of field and multiple light bounces."
+        } else {
+            "Fast uses local highlights, one approximate diffuse bounce, and one reflected ray on water. It omits transmission, surface depth of field, and multi-bounce lighting."
+        },
     ];
     if scene
         .objects
@@ -959,8 +964,9 @@ fn tell_fast_limits(data: &mut Value, scene: &rendom_scene::Scene, quality: &Qua
         ));
     }
     if !mirror_only.is_empty() {
+        let reflectors = if sharp_mirrors { "Fast reflections" } else { "Water reflections" };
         limits.push(format!(
-            "Water reflections can show these mirror-only objects. {}",
+            "{reflectors} can show these mirror-only objects. {}",
             mirror_only.join(", ")
         ));
     }
@@ -1055,11 +1061,10 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         JobMode::Full => Speed::Full,
         JobMode::Gentle => Speed::Gentle,
     };
-    let gpu = Device::new(DeviceOptions {
+    let gpu = rendom_render::open_device(DeviceOptions {
         speed,
         ..Default::default()
-    })
-    .map_err(rendom_render::error::of_card)?;
+    })?;
     let card_info = gpu.info().clone();
     log(
         "gpu",
@@ -1670,11 +1675,10 @@ fn execute_video_pipe(
         JobMode::Full => Speed::Full,
         JobMode::Gentle => Speed::Gentle,
     };
-    let gpu = Device::new(DeviceOptions {
+    let gpu = rendom_render::open_device(DeviceOptions {
         speed,
         ..Default::default()
-    })
-    .map_err(rendom_render::error::of_card)?;
+    })?;
     let card_info = gpu.info().clone();
     log(
         "gpu",

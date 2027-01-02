@@ -44,8 +44,8 @@ enum OwnStarted {
 impl<'a> Renderer<'a> {
     /// Compiles the shaders this quality needs, and no others, and uploads the pieces.
     pub fn new(gpu: &Device, film: Film<'a>, quality: &'a Quality) -> Result<Self, Error> {
-        match quality.way {
-            Way::Full => Self::with(gpu, film, quality, Parts::simple),
+        match crate::plan::select(gpu, quality.way)? {
+            Way::Full => Ok(Self(Own::Full(Box::new(Full::with(gpu, film, quality, Parts::simple)?)))),
             Way::Clay | Way::Raw => Ok(Self(Own::Clay(Box::new(Clay::new(gpu, film, quality)?)))),
             Way::Fast => Ok(Self(Own::Fast(Box::new(Fast::new(gpu, film, quality)?)))),
         }
@@ -59,7 +59,7 @@ impl<'a> Renderer<'a> {
         quality: &'a Quality,
         cache: &mut Cache,
     ) -> Result<Self, Error> {
-        match quality.way {
+        match crate::plan::select(gpu, quality.way)? {
             Way::Full => Ok(Self(Own::Full(Box::new(Full::with_cache(
                 gpu,
                 film,
@@ -154,6 +154,7 @@ impl<'a> Renderer<'a> {
         quality: &'a Quality,
         parts: impl FnOnce(&mut Shaders, &World, Film<'a>) -> Result<Parts<'a>, Error>,
     ) -> Result<Self, Error> {
+        crate::plan::select(gpu, Way::Full)?;
         Ok(Self(Own::Full(Box::new(Full::with(gpu, film, quality, parts)?))))
     }
 
@@ -276,6 +277,21 @@ impl<'a> Renderer<'a> {
     pub fn set_meshlet_lod(&mut self, on: bool) {
         if let Own::Fast(own) = &mut self.0 {
             own.set_meshlet_lod(on);
+        }
+    }
+
+    /// Enables camera-occlusion counters on finished Fast frames.
+    pub fn set_hidden_counts(&mut self, on: bool) {
+        if let Own::Fast(own) = &mut self.0 {
+            own.set_hidden_counts(on);
+        }
+    }
+
+    /// Camera draw work rejected in the most recently finished Fast frame.
+    pub fn fast_hidden_counts(&self) -> Option<crate::HiddenCounts> {
+        match &self.0 {
+            Own::Fast(own) => Some(own.hidden_counts()),
+            Own::Full(_) | Own::Clay(_) => None,
         }
     }
 

@@ -4,15 +4,12 @@
 #ifndef RENDOM_FROXEL_READ
 #define RENDOM_FROXEL_READ
 
-#include "air_common.slang"
+#include "fast_cloud_shadow.slang"
 
-ConstantBuffer<FroxelParams> froxel_params;
 Texture3D<float4> froxel_scatter;
 Texture2D<float4> cloud_scatter;
 Texture2D<float>  cloud_depth;
-Texture2D<float>  cloud_shadow_map;
 Texture2D<float4> air_ribbons;
-SamplerState froxel_sampler;
 
 #ifndef FROXEL_SPOT_BEAMS
 #define FROXEL_SPOT_BEAMS 0
@@ -187,19 +184,6 @@ float3 evalFroxelSpotBeams(LookStage st, Ray ray, float t_min, float t_max, floa
     return beam_sum;
 }
 #endif
-
-float airCloudShadow(float3 p, float3 sun_dir)
-{
-    float4 bounds = froxel_params.cloud_shadow_bounds;
-    if (bounds.z <= 0.0) return 1.0;
-    float dz = max(bounds.w - p.z, 0.0);
-    float2 proj = p.xy + sun_dir.xy * (dz / max(sun_dir.z, 0.12));
-    float2 uv = (proj - bounds.xy) * bounds.z;
-    if (any(uv <= 0.0) || any(uv >= 1.0)) return 1.0;
-    float edge = smoothstep(0.0, 0.08, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
-    float trans = cloud_shadow_map.SampleLevel(froxel_sampler, uv, 0.0);
-    return lerp(1.0, saturate(trans), edge);
-}
 
 // Depth-aware 4-tap bilateral upsample of the half/quarter-res cloud & valley-steam buffer.
 // Keeps foreground tree trunks, branches and mountain silhouettes razor-sharp with zero haloing!

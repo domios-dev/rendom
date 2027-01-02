@@ -6,7 +6,7 @@
 //! # fn frame(gpu: &Device, move_boxes: &Kernel, trace: &Kernel, scene: &Accel, params: &[u32; 4]) -> Result<()> {
 //! let mut runner = Runner::new(gpu);
 //! let mut g = Graph::new("frame 12");
-//! let instances = g.temp_buffer("instances", 64 * 1000);
+//! let instances = g.temp_instances("instances", 1000);
 //! let picture = g.temp_image("picture", ImageDesc::new(1080, 1920, Format::Rgba32Float));
 //! let scene = g.accel(scene);
 //! g.pass("move", move_boxes).constants("params", params).write("instances", instances).threads([1000, 1, 1]);

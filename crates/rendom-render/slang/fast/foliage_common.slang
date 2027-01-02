@@ -57,8 +57,10 @@ struct FoliageInstance
 {
     float4 place_scale;    // [world_x, world_y, world_z, uniform_scale]
     float4 turn;           // unit quaternion [x, y, z, w]
-    uint4 colour_meta;     // [packed_tint_rgb, species_id, seed, flags]
+    uint4 colour_meta;     // [RGB10 tint and camera flags, species_id, seed, object_id]
 };
+
+static const uint FOLIAGE_MIRROR_ONLY = 1u << 30u;
 
 // Emitted per visible instance in a LOD bucket (16 bytes).
 struct VisibleInstance

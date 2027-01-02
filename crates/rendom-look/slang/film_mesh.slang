@@ -8,7 +8,10 @@
 #define RENDOM_FILM_MESH
 import film;
 import hit;
-#if MESHES
+#ifndef FILM_MESH_SKINS
+#define FILM_MESH_SKINS MESHES
+#endif
+#if FILM_MESH_SKINS
 #include "mesh_skin.slang"
 
 // The hit at hand, set before the film's function is called.

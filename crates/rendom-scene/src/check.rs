@@ -283,7 +283,6 @@ pub(crate) fn check_located(
 
     let mut errors = Vec::new();
     for (used, word) in [
-        (scene.film.rules.is_some(), "film/rules"),
         (!scene.sounds.is_empty(), "sounds"),
         (!scene.buses.is_empty(), "buses"),
         (!scene.rooms.is_empty(), "rooms"),
@@ -291,6 +290,19 @@ pub(crate) fn check_located(
         if used {
             errors.push(locate(not_yet(word), &format!("/{word}"), ""));
         }
+    }
+    if let Some(rules) = scene.film.rules
+        && !matches!(rules, 1 | 2)
+    {
+        errors.push(locate(
+            refused(
+                "scene.film_rules",
+                format!("film.rules {rules} is unavailable"),
+                "use 1 for the original shading or 2 for the ray-traced Fast mirrors",
+            ),
+            "/film/rules",
+            "",
+        ));
     }
     let mut scripts = BTreeSet::new();
     for (index, script) in scene.scripts.iter().enumerate() {

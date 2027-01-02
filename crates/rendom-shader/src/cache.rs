@@ -1,7 +1,7 @@
 //! Compiled shaders on disk. One small record per request lists the last few versions of the source: for each the
-//! files it was made of, with their hashes, and the name of the SPIR-V. Files that were looked for and not found are
+//! files it was made of, with their hashes, and the name of the target binary. Files that were looked for and not found are
 //! listed too: when one appears, it would be found first, so the record no longer holds.
-use crate::{Diagnostic, Layout};
+use crate::{Diagnostic, Layout, Target};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -13,7 +13,8 @@ const VERSIONS: usize = 64;
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Version {
     pub files: Vec<(String, Option<String>)>,
-    pub spirv: String,
+    #[serde(alias = "spirv")]
+    pub binary: String,
     pub layout: Layout,
     pub warnings: Vec<Diagnostic>,
 }
@@ -76,34 +77,26 @@ fn versions(dir: &Path, request: &str) -> Vec<Version> {
 
 pub(crate) fn find(
     dir: &Path,
+    target: Target,
     request: &str,
     mut hash_of: impl FnMut(&str) -> Option<String>,
-) -> Option<(Version, Vec<u32>)> {
+) -> Option<(Version, Vec<u8>)> {
     let v = versions(dir, request)
         .into_iter()
         .find(|v| v.files.iter().all(|(path, h)| hash_of(path) == *h))?;
-    let bytes = std::fs::read(dir.join(format!("{}.spv", v.spirv))).ok()?;
+    let bytes = std::fs::read(dir.join(format!("{}.{}", v.binary, target.binary_extension()))).ok()?;
     // a damaged file is as good as none
-    (hash([&bytes[..]]) == v.spirv).then(|| {
-        (
-            v,
-            bytes
-                .as_chunks()
-                .0
-                .iter()
-                .map(|b| u32::from_le_bytes(*b))
-                .collect(),
-        )
-    })
+    (hash([&bytes[..]]) == v.binary).then_some((v, bytes))
 }
 
 pub(crate) fn store(
     dir: &Path,
+    target: Target,
     request: &str,
     version: &Version,
-    spirv: &[u8],
+    binary: &[u8],
 ) -> std::io::Result<()> {
-    write_atomic(&dir.join(format!("{}.spv", version.spirv)), spirv)?;
+    write_atomic(&dir.join(format!("{}.{}", version.binary, target.binary_extension())), binary)?;
     let mut all = versions(dir, request);
     all.retain(|v| v.files != version.files);
     all.insert(0, version.clone());

@@ -6,6 +6,7 @@
 //! Non-foliage scenes compile zero shaders and incur zero runtime cost.
 
 use super::Bind;
+use super::hidden::{self, HiddenPyramid, QueryKernels};
 use crate::error::of_card;
 use crate::parts::{Film, Moment, World};
 use crate::shaders::Shaders;
@@ -240,6 +241,8 @@ pub(crate) struct FastFoliage {
     entries_buf: Buffer,
     textures: Vec<Image>,
     cull_kernel: Kernel,
+    hidden_cull_kernel: Option<QueryKernels>,
+    hidden_work: Vec<hidden::Work>,
     indirect_kernel: Kernel,
     composite_kernel: Kernel,
     pipe_mesh_color: GraphicsPipeline,
@@ -270,6 +273,9 @@ fn pack_tint(c: [f32; 3]) -> u32 {
     let q = |v: f32| (v.clamp(0.0, 1.0).sqrt() * 1023.0).round() as u32 & 0x3FF;
     q(c[0]) | (q(c[1]) << 10) | (q(c[2]) << 20)
 }
+
+// The low 30 bits hold RGB10. The matching mask lives in foliage_common.slang.
+const FOLIAGE_MIRROR_ONLY: u32 = 1 << 30;
 
 fn hash_unit(mut h: u32) -> f32 {
     h ^= h >> 16;
@@ -560,6 +566,14 @@ pub(super) struct FoliageStyleTargets {
 }
 
 impl FastFoliage {
+    pub(super) fn hidden_work(&self) -> &[hidden::Work] {
+        &self.hidden_work
+    }
+
+    pub(super) fn count(&self) -> u32 {
+        self.instance_count
+    }
+
     /// Inspects `scene` and builds GPU-resident instanced foliage structures when any `Build::Copies`
     /// object instances models carrying a `rendom.foliage/1` map. Returns `Ok(None)` otherwise.
     pub(crate) fn new(
@@ -1056,7 +1070,7 @@ impl FastFoliage {
         let mut per_species_counts: Vec<u32> = vec![0; species_count as usize];
         let mut any_non_casting = false;
 
-        for (gi, _obj, of) in &owned_groups {
+        for (gi, object, of) in &owned_groups {
             let group = &world.groups[*gi];
             let count = group.table.rows();
             if count == 0 {
@@ -1066,6 +1080,11 @@ impl FastFoliage {
                 any_non_casting = true;
             }
             let first = group.first;
+            let camera_flags = if object.seen == rendom_scene::Seen::Mirror {
+                FOLIAGE_MIRROR_ONLY
+            } else {
+                0
+            };
             owned_rows.push((first, first + count as u32));
             let variants = group.table.u32s("variant").unwrap_or_default();
             let scales = group.table.f32s("scale").unwrap_or_default();
@@ -1093,7 +1112,7 @@ impl FastFoliage {
                 instances.push(FoliageInstance {
                     place_scale: [rest.rest_place[0], rest.rest_place[1], rest.rest_place[2], sc],
                     turn: rest.rest_turn,
-                    colour_meta: [pack_tint(tint), sp_id, rest.seed, group.object.0],
+                    colour_meta: [pack_tint(tint) | camera_flags, sp_id, rest.seed, group.object.0],
                 });
             }
         }
@@ -1226,6 +1245,11 @@ impl FastFoliage {
         shaders.ahead(&all_ahead);
 
         let cull_kernel = shaders.kernel(&cull_src)?;
+        let hidden_cull_kernel = if hidden::enabled() {
+            Some(QueryKernels::compile(shaders, cull_src.clone().define("HIDDEN_QUERY", 1))?)
+        } else {
+            None
+        };
         let indirect_kernel = shaders.kernel(&indirect_src)?;
         let composite_kernel = shaders.kernel(&comp_src)?;
 
@@ -1329,6 +1353,18 @@ impl FastFoliage {
             entries_buf,
             textures,
             cull_kernel,
+            hidden_cull_kernel,
+            hidden_work: if hidden::enabled() {
+                hidden::group_positions(instances.iter().filter_map(|instance| {
+                    let sp = &species_infos[instance.colour_meta[1] as usize];
+                    (instance.colour_meta[0] & FOLIAGE_MIRROR_ONLY == 0
+                        && sp.branch_meta[2] == 0 && sp.lod_counts[1] == 0
+                        && sp.lod_counts[2] == 0 && sp.impostor_grid[0] == 0)
+                        .then(|| std::array::from_fn(|i| instance.place_scale[i]))
+                }))
+            } else {
+                Vec::new()
+            },
             indirect_kernel,
             composite_kernel,
             pipe_mesh_color,
@@ -1353,7 +1389,12 @@ impl FastFoliage {
 
     /// Records GPU culling, indirect draw generation, 2048² swaying sun shadow pass,
     /// and the Near/Middle/Far-Voxel/Impostor color and camera depth pass.
-    pub(super) fn record_draw(&self, passes: &mut Passes, moment: &Moment) -> FoliageDraw {
+    pub(super) fn record_draw(
+        &self,
+        passes: &mut Passes,
+        moment: &Moment,
+        pyramid: Option<&HiddenPyramid>,
+    ) -> FoliageDraw {
         let size = moment.size;
         let camera = moment.camera();
         let [right, forward, up] = camera.axes();
@@ -1500,16 +1541,26 @@ impl FastFoliage {
             grass_near_px: 44.0 * res_scale,
             grass_min_px: 15.0 * res_scale,
         };
-        passes
-            .pass("foliage cull", &self.cull_kernel)
+        // Wind and brush interactions can move corners outside the rest sphere.
+        let pyramid = pyramid.filter(|_| fw.counts[2] == 0 && obs_count == 0);
+        let cull_kernel = match (pyramid, &self.hidden_cull_kernel) {
+            (Some(pyramid), Some(kernels)) => kernels.for_frame(pyramid),
+            _ => &self.cull_kernel,
+        };
+        let cull = Bind::new(passes, "foliage cull", cull_kernel)
             .constants("cparams", &cparams)
             .constants("cam", &cam)
             .constants("light", &light)
             .read("instances", instances_id)
             .read("species_info", species_id)
             .write("visible_lists", visible_lists)
-            .update("bucket_counts", bucket_counts)
-            .threads([self.instance_count, 1, 1]);
+            .update("bucket_counts", bucket_counts);
+        let cull = if let Some(pyramid) = pyramid {
+            pyramid.bind(cull)
+        } else {
+            cull
+        };
+        cull.threads([self.instance_count, 1]);
 
         // Pass 2: Build indirect draw commands from atomic visible counts.
         let iparams = IndirectParams {
