@@ -772,6 +772,7 @@ impl<'a> Fast<'a> {
                     params: &params,
                     camera_air: mirror_air,
                     bounce_columns,
+                    bounce_tints: tints,
                     light_grid: grid.as_ref(),
                     view: &view,
                 },

@@ -18,8 +18,12 @@ void main(uint3 id : SV_DispatchThreadID)
 #include "bounce_samples.slang"
 #include "fast_shadows.slang"
 #include "sky_probe.slang"
+StructuredBuffer<Lamp> lamps;
+StructuredBuffer<Spot> spots;
 #include "water_reflection.slang"
 #include "screen.slang"
+#include "fog_halo.slang"
+#include "finite_lamp.slang"
 #if SKINS
 #include "film_mesh.slang"
 #endif
@@ -28,14 +32,16 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
 
 StructuredBuffer<LookStage> stage;
-StructuredBuffer<Lamp> lamps;
-StructuredBuffer<Spot> spots;
+StructuredBuffer<Brief> briefs;
+StructuredBuffer<Cluster> clusters;
 StructuredBuffer<Named> part_named;
 #if MIRROR_WATER_HIT
 StructuredBuffer<Water> waters;
 #endif
 #if MESHES
 StructuredBuffer<uint> refl_normals;
+StructuredBuffer<uint> face_normals;
+StructuredBuffer<uint> edge_face_normals;
 #endif
 StructuredBuffer<FastHit> hits;
 StructuredBuffer<FastShown> shown;
@@ -242,10 +248,60 @@ Skin mirrorMaterial(MirrorHit seen, float3 view, float footprint)
     return result;
 }
 
+float lampVisibility(float3 from, float3 offset, float3 way, float distance,
+                     float radius, float3 across, float3 along)
+{
+    float end = max(distance - radius, 0.001);
+    if (radius <= 0.001 || radius <= distance * frame.pixel)
+        return traceShadow(from, way, end);
+
+    // Sample the projected emitter across both axes. Ball taps terminate
+    // on the near hemisphere, and pane taps terminate on the pane.
+    bool ball = all(across == 0.0);
+    if (ball)
+    {
+        frame_of(way, across, along);
+        across *= radius;
+        along *= radius;
+    }
+    float spread = ball ? 0.5 : 0.57735027;
+    float near = ball ? radius * 0.70710678 : 0.0;
+    float visible = 0.0;
+    [loop]
+    for (uint tap = 0u; tap < 4u; ++tap)
+    {
+        float2 sign = select((uint2(tap, tap >> 1u) & 1u) != 0u, float2(1.0), float2(-1.0));
+        float3 to = offset + spread * (sign.x * across + sign.y * along) - near * way;
+        float length_to = length(to);
+        visible += traceShadow(from, to / max(length_to, 1e-6), max(length_to - 0.001, 0.0));
+    }
+    return visible * 0.25;
+}
+
+float3 reflectedDiffuse(LookStage st, Hit h, Skin k)
+{
+    float3 from = off_surface(h, 0.0, h.normal);
+    float3 to_sky = normalize(h.normal + float3(0, 0, 0.35));
+#if TRACE_SURFACE_BOUNCE
+    if (sparams.surface_bounce != 0u)
+    {
+        RayDesc ray = {from, 0.0, to_sky, 30.0};
+        WaterReflectionHit hit = reflect_scene_bounce(ray, SHADOW_MASK, h.row, 0.0);
+        if (hit.object != 0u) return bounceReturn(st, h, from, to_sky, hit, 19u);
+        return bounceSky(st, to_sky);
+    }
+#endif
+    float open = traceShadow(from, to_sky, 30.0);
+    return open * (0.5 * ambientSky(st, k.normal) + 0.125 * st.sky.fill);
+}
+
 float3 reflectedLight(LookStage st, Hit h, Skin k, float3 view)
 {
     float3 colour = k.glow;
     float3 from = off_surface(h, 0.0, h.normal);
+#if USE_LIGHT_GRID
+    LightGridSample zone = sampleLightGridSurface(h.place, k.normal, view);
+#endif
     float3 key = way_of(st.key);
     if (st.key.strength > 0.0 && dot(k.normal, key) > 0.0)
         colour += far_light(st.key, h.place) * traceShadow(from, key, FARTHEST) * surface_light(k, key, view);
@@ -257,7 +313,8 @@ float3 reflectedLight(LookStage st, Hit h, Skin k, float3 view)
         float3 way = offset / max(distance, 0.001);
         float3 incident = spot_light(spot, h.place);
         if (dot(k.normal, way) > 0.0 && any(incident > 0.0))
-            colour += incident * traceShadow(from, way, max(distance - spot.size, 0.001)) * surface_light(k, way, view);
+            colour += incident * lampVisibility(from, offset, way, distance, spot.size, 0.0, 0.0)
+                * surface_light(finiteLampSkin(k, spot.size, distance), way, view);
     }
     for (uint i = 0; i < frame.lamps; ++i)
     {
@@ -273,15 +330,21 @@ float3 reflectedLight(LookStage st, Hit h, Skin k, float3 view)
             float cos_panel = dot(normalize(cross(lamp.across, lamp.along)), -way);
             emit = lamp.thick < 0.0 ? max(cos_panel, 0.0) : abs(cos_panel);
         }
-        float3 incident = emit * lamp.power / (PI * max(squared, lamp.radius * lamp.radius + 1e-4));
-        if (any(incident > 0.0))
-            colour += incident * traceShadow(from, way, max(distance - lamp.radius, 0.001)) * surface_light(k, way, view);
-    }
-    float3 to_sky = normalize(h.normal + float3(0, 0, 0.65));
-    float open = traceShadow(from, to_sky, FARTHEST);
-    float3 fill = open * ambientSky(st, k.normal);
+        float live = 1.0;
 #if USE_LIGHT_GRID
-    LightGridSample zone = sampleLightGridSurface(h.place, k.normal, view);
+        if (lgIsLampBaked(i)) live -= zone.coverage;
+#endif
+        float3 incident = live * emit * lamp.power / (PI * max(squared, lamp.radius * lamp.radius + 1e-4));
+        if (any(incident > 0.0))
+            colour += incident * lampVisibility(from, offset, way, distance, lamp.radius, lamp.across, lamp.along)
+                * surface_light(finiteLampSkin(k, lamp.radius, distance), way, view);
+    }
+    if (all(k.colour <= 1e-5)) return colour;
+#if USE_LIGHT_GRID
+    if (zone.coverage >= 0.999) return colour + k.colour * zone.irradiance;
+#endif
+    float3 fill = reflectedDiffuse(st, h, k);
+#if USE_LIGHT_GRID
     fill = lerp(fill, zone.irradiance, zone.coverage);
 #endif
     return colour + k.colour * fill;
@@ -298,7 +361,21 @@ float3 mirrorHaze(LookStage st, float3 from, float3 way, float distance, float3 
     float span = min(distance, st.fog.far);
     float depth = fog_even(st.fog, from.z, way.z, span);
     float body = saturate(1.0 - st.fog.haze * span / max(depth, 1e-8));
-    return lerp(fog_shows(st, from + 0.5 * span * way, way, body), colour, exp(-depth));
+    colour = lerp(fog_shows(st, from + 0.5 * span * way, way, body), colour, exp(-depth));
+    if (st.fog.halo > 0.0)
+    {
+        for (uint c = 0; c < frame.clusters; ++c)
+        {
+            Cluster group = clusters[c];
+            float3 offset = group.middle - from;
+            float along = dot(offset, way);
+            float reach = group.reach + HALO_SIZES * st.fog.halo_size;
+            if (group.bright <= 0.0 || dot(offset, offset) - along * along > reach * reach) continue;
+            for (uint i = group.first; i < group.first + group.count; ++i)
+                colour += lamps[i].power * fogHalo(briefs[i], st.fog, from, way, span, lamps[i].thick < 0.0);
+        }
+    }
+    return colour;
 }
 
 float3 surroundings(LookStage st, Hit h, uint2 pixel, float3 from, float3 way, float roughness)
@@ -340,7 +417,7 @@ float3 surroundings(LookStage st, Hit h, uint2 pixel, float3 from, float3 way, f
     return lerp(sharp, stand_in, broad);
 }
 
-float3 mirrorSample(LookStage st, uint2 pixel, FastHit hit, FastShown packed, Ray ray)
+float3 mirrorSample(LookStage st, uint2 pixel, FastHit hit, FastShown packed, Ray ray, uint face)
 {
     if (hit.distance < 0.0 || frame.bounces == 0u) return 0.0;
     Shown shown = fastUnpackShown(packed);
@@ -348,7 +425,23 @@ float3 mirrorSample(LookStage st, uint2 pixel, FastHit hit, FastShown packed, Ra
     bool clear = (shown.is_lamp & CLEAR_SCREEN) != 0u;
     if (!clear && all(k.mirror <= 0.0)) return 0.0;
     Hit h = fastUnpackHitBasic(hit);
+#if MESHES
+    if (face != 0u && face != 0x80000000u)
+    {
+        float3 normal = unpack_normal(face);
+        h.normal = dot(normal, ray.way) > 0.0 ? -normal : normal;
+    }
+#endif
     float3 way = reflect(ray.way, k.normal);
+    // Relief may send a ray into the receiver at grazing incidence. Fold
+    // toward the geometric reflection before the ray crosses that horizon.
+    float above = dot(way, h.normal);
+    if (above < 0.02)
+    {
+        float3 geometric = reflect(ray.way, h.normal);
+        way = normalize(lerp(geometric, way, smoothstep(-0.2, 0.02, above)));
+        way = normalize(way + h.normal * max(0.001 - dot(way, h.normal), 0.0));
+    }
     float3 weight = mirrored(k.mirror, saturate(dot(k.normal, -ray.way)), k.roughness);
     float3 result = 0.0;
     if (any(weight > 0.0) && dot(way, h.normal) > 0.0)
@@ -396,6 +489,7 @@ void main(uint3 id : SV_DispatchThreadID)
         Ray ray;
         float weight;
         float air;
+        uint face = 0u;
         if (sample == 0u)
         {
             hit = hits[at];
@@ -403,6 +497,9 @@ void main(uint3 id : SV_DispatchThreadID)
             ray = fastPrimaryRay(pixel, meta);
             air = mirror_camera_air[at];
             weight = count > 1u ? float(fastMsaaWt0(meta)) : 1.0;
+#if MESHES
+            face = face_normals[at];
+#endif
         }
         else
         {
@@ -413,8 +510,11 @@ void main(uint3 id : SV_DispatchThreadID)
             ray = fastEdgeRay(edge_pixels[edge], edge_pixel);
             air = mirror_edge_air[edge];
             weight = float(edge_weights[sample - 1u]);
+#if MESHES
+            face = edge_face_normals[edge];
+#endif
         }
-        sum += weight * (mirrorSample(st, pixel, hit, surface, ray) * air);
+        sum += weight * (mirrorSample(st, pixel, hit, surface, ray, face) * air);
     }
     if (count > 1u) sum *= 0.25;
     bool debug = (sparams.edge_mode & 16u) != 0u;

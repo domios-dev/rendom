@@ -278,11 +278,14 @@ float3 bounceReturn(LookStage st, Hit h, float3 from, float3 way, WaterReflectio
         float3 colour = float3(0.0);
         float3 glow = float3(0.0);
         bool have_colour = false;
+#if !MIRROR_STAGE
         if (reflected_film(place, hit.object, colour, glow))
         {
             have_colour = true;
         }
-        else if (sampled.w != 0u)
+        else
+#endif
+        if (sampled.w != 0u)
         {
             float scale = rcp(BOUNCE_TINT_SCALE * float(sampled.w));
             colour = float3(sampled.xyz) * scale;

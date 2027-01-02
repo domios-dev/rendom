@@ -51,6 +51,7 @@ impl Mirrors {
             params,
             camera_air,
             bounce_columns,
+            bounce_tints,
             light_grid,
             view,
         } = inputs;
@@ -81,6 +82,9 @@ impl Mirrors {
             .read("named", stage.named)
             .read("spots", stage.spots)
             .read("lamps", stage.lamps)
+            .read("briefs", stage.briefs)
+            .read("clusters", stage.clusters)
+            .read_optional("bounce_tints", bounce_tints.unwrap_or(stage.named))
             .read_optional("waters", stage.slots[2])
             .read("screens", stage.screens)
             .read("texels", stage.texels)
@@ -96,6 +100,9 @@ impl Mirrors {
             .update("linear_out", lighting.linear);
         if let Some(skins) = surfaces.skins {
             bind = bind.read_optional("skins", skins);
+        }
+        if let Some([faces, edges]) = surfaces.mesh_faces {
+            bind = bind.read_optional("face_normals", faces).read_optional("edge_face_normals", edges);
         }
         for &(name, buffer) in surfaces.mesh_buffers.iter().chain(&stage.mesh_skin_buffers) {
             bind = bind.read_optional(name, buffer);
@@ -119,6 +126,7 @@ impl Mirrors {
                 .define("MESHES", u32::from(features.meshes))
                 .define("SKINS", u32::from(features.skins))
                 .define("MIRROR_WATER_HIT", u32::from(features.reflections.water))
+                .define("TRACE_SURFACE_BOUNCE", u32::from(surface_bounce))
                 .define("CUTS", u32::from(features.cuts))
                 .define("COPY_BITS", look.fast_copy_bits())
                 .define("USE_LIGHT_GRID", u32::from(features.light_grid));
@@ -195,6 +203,7 @@ pub(super) struct MirrorInputs<'a> {
     pub(super) params: &'a FastShadeParams,
     pub(super) camera_air: Option<[BufferId; 2]>,
     pub(super) bounce_columns: Option<BufferId>,
+    pub(super) bounce_tints: Option<BufferId>,
     pub(super) light_grid: Option<&'a LightGridBinding>,
     pub(super) view: &'a RenderView,
 }
