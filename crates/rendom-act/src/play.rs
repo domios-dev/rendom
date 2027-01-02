@@ -1,4 +1,5 @@
 use crate::feet::{Footwork, Plant, Walker, sole_samples};
+use crate::float::{Hull, Pool};
 use crate::order::{Order, located, refused};
 use crate::rows::{ShotGrid, body_rows, event_rows, too_large};
 use crate::walk::{Walk, length, rounded};
@@ -36,6 +37,7 @@ pub(crate) enum Movement {
     Stand(Base),
     Walk { base: Base, walk: Walk, feet: Option<Box<Footwork>> },
     Clip { base: Base, index: u32, slot: usize, duration: f32, blend: f32 },
+    FloatOn(Hull),
     Gaze { target: Goal, share: f32 },
 }
 
@@ -47,8 +49,8 @@ impl Action {
         }
     }
 
-    pub(crate) fn base(&self, tick: Tick) -> Option<Base> {
-        match &self.movement {
+    pub(crate) fn base(&self, tick: Tick) -> Result<Option<Base>, Error> {
+        Ok(match &self.movement {
             Movement::Stand(base) => Some(*base),
             Movement::Walk { base, walk, feet } => Some(match feet {
                 Some(feet) => feet.base(walk, *base, tick),
@@ -67,8 +69,10 @@ impl Action {
                 };
                 Some(pose)
             }
+            Movement::FloatOn(hull) => Some(hull.pose(tick.min(self.ends))
+                .map_err(|error| located(error, self.place.clone()))?),
             Movement::Gaze { .. } => None,
-        }
+        })
     }
 
     fn writers(&self) -> impl Iterator<Item = WriterSpan> + '_ {
@@ -183,6 +187,7 @@ enum PlanningPose<'a> {
 pub struct Play<'s> {
     pub(crate) draft: Draft,
     solid: &'s Solid,
+    pools: BTreeMap<Name, Arc<Pool>>,
     pub(crate) strikes: Strikes,
     pub(crate) made: Strikes,
     pub(crate) actions: BTreeMap<Name, Vec<Action>>,
@@ -245,6 +250,7 @@ impl<'s> Play<'s> {
             strikes: draft.time().strikes.clone(),
             draft,
             solid,
+            pools: BTreeMap::new(),
             made: Strikes::default(),
             actions: BTreeMap::new(),
             channels: BTreeMap::new(),
@@ -637,7 +643,18 @@ impl<'s> Play<'s> {
                 (Layer::Base, Movement::Clip { base, index: index as u32, slot,
                     duration: skeleton.clips[index].duration, blend })
             }
-            Deed::FloatOn { .. } => return Err(not_yet("floating on water")),
+            Deed::FloatOn { water } => {
+                let base = require_base(subject, base)?;
+                let size = Self::body_with_base(subject, base).size;
+                let pool = self.pool(water)?;
+                ends = self.draft.scene().acts.iter()
+                    .filter(|next| next.who == act.who && next.name != act.name
+                        && !matches!(next.deed, Deed::LookAt { .. }))
+                    .filter_map(|next| next.from.resolve(&self.strikes).ok())
+                    .filter(|at| *at > starts)
+                    .min().unwrap_or(end);
+                (Layer::Base, Movement::FloatOn(Hull::new(base, size, pool)?))
+            }
             Deed::Steered { .. } => return Err(not_yet("steered motion")),
         };
         if ends > end {
@@ -664,13 +681,16 @@ impl<'s> Play<'s> {
         spans.extend(action.writers());
         rendom_scene::check_writers(&spans)?;
         let subject = self.object(&action.act.who)?;
-        if let Some(base) = action.base(starts) {
+        if let Some(base) = action.base(starts)? {
             self.check_reads(subject, &action, base)?;
             let row = self.objects[&action.act.who];
             // A resting body has no clock-dependent shape. Accumulate every authored and
             // performed place it can occupy, so a far-away walk never asks for its pose.
             if let Some(reachable) = self.reachable[row] {
-                let at_start = Bounds::body(Self::body_with_base(subject, base));
+                let at_start = match &action.movement {
+                    Movement::FloatOn(hull) => Bounds::enclosing(hull.bounds(), [0.0; 3], [0.0; 3]),
+                    _ => Bounds::body(Self::body_with_base(subject, base)),
+                };
                 self.reachable[row] = Some(
                     route_read
                         .iter()
@@ -714,6 +734,21 @@ impl<'s> Play<'s> {
             .unwrap_or(self.draft.time().end)
     }
 
+    fn pool(&mut self, name: &Name) -> Result<Arc<Pool>, Error> {
+        if let Some(pool) = self.pools.get(name) {
+            return Ok(Arc::clone(pool));
+        }
+        let film = rendom_scene::Film {
+            scene: self.draft.scene(),
+            time: self.draft.time(),
+            folder: self.draft.folder(),
+            rows: None,
+        };
+        let pool = Arc::new(Pool::prepare(film, name)?);
+        self.pools.insert(name.clone(), Arc::clone(&pool));
+        Ok(pool)
+    }
+
     fn check_reads(&self, subject: &Object, newer: &Action, base: Base) -> Result<(), Error> {
         if let Some(later) = self
             .actions
@@ -721,7 +756,7 @@ impl<'s> Play<'s> {
             .into_iter()
             .flatten()
             .find(|action| action.writer == Layer::Base && action.starts > newer.starts)
-            && newer.base(later.starts) != later.entry
+            && newer.base(later.starts)? != later.entry
         {
             let next =
                 "declare the earlier act first so that the later act starts from its handoff";
@@ -760,7 +795,7 @@ impl<'s> Play<'s> {
             {
                 continue;
             }
-            let candidate = newer.base(read.tick).unwrap_or(base);
+            let candidate = newer.base(read.tick)?.unwrap_or(base);
             let answer = self
                 .draft
                 .body_at(subject, &self.strikes, read.tick, Some(candidate))?
@@ -808,7 +843,7 @@ impl<'s> Play<'s> {
             {
                 continue;
             }
-            let candidate = newer.base(route.tick).unwrap_or(base);
+            let candidate = newer.base(route.tick)?.unwrap_or(base);
             let after = Self::body_with_base(subject, candidate);
             let overlaps = |bounds| route.bounds.iter().any(|part| part.overlaps(bounds));
             let after_near = overlaps(Bounds::body(after));
@@ -1050,7 +1085,9 @@ impl<'s> Play<'s> {
     ) -> Result<rendom_scene::ObjectState, Error> {
         let base = self
             .action_at(&object.name, tick)
-            .and_then(|action| action.base(tick));
+            .map(|action| action.base(tick))
+            .transpose()?
+            .flatten();
         if let Some(index) = object
             .keys
             .iter()
@@ -1100,7 +1137,9 @@ impl<'s> Play<'s> {
     pub(crate) fn box_at(&self, object: &Object, tick: Tick) -> Result<WorldBox, Error> {
         let base = self
             .action_at(&object.name, tick)
-            .and_then(|action| action.base(tick));
+            .map(|action| action.base(tick))
+            .transpose()?
+            .flatten();
         self.draft
             .body_at(object, &self.strikes, tick, base)?
             .space()
@@ -1319,7 +1358,7 @@ impl<'s> Play<'s> {
         for (name, actions) in &self.actions {
             let mut changes = BTreeMap::new();
             for action in actions {
-                if let Some(after) = action.base(action.starts) {
+                if let Some(after) = action.base(action.starts)? {
                     if (grid.first..grid.end).contains(&action.starts)
                         && let Some(before) = action.entry
                     {
@@ -1329,9 +1368,9 @@ impl<'s> Play<'s> {
                             .or_insert(BaseStep { before, after });
                     }
                     let end = self.foot_end(action);
-                    if matches!(action.movement, Movement::Walk { .. })
+                    if matches!(action.movement, Movement::Walk { .. } | Movement::FloatOn(_))
                         && (grid.first..grid.end).contains(&end)
-                        && let Some(at) = action.base(end)
+                        && let Some(at) = action.base(end)?
                     {
                         changes.entry(end).or_insert(BaseStep {
                             before: at,
@@ -1364,7 +1403,8 @@ impl<'s> Play<'s> {
         &self, actor: &Object, plant: &Plant, tick: Tick,
     ) -> Result<Option<Error>, Error> {
         let bodies = self.draft.scene().objects.iter().map(|object| {
-            let base = self.action_at(&object.name, tick).and_then(|action| action.base(tick));
+            let base = self.action_at(&object.name, tick)
+                .map(|action| action.base(tick)).transpose()?.flatten();
             self.draft.body_at(object, &self.strikes, tick, base)
         }).collect::<Result<Vec<_>, _>>()?;
         let world = self.solid.at_draft(&self.draft, &bodies)?;
@@ -1435,7 +1475,7 @@ impl<'s> Play<'s> {
                 for action in self.actions.get(&object.name).into_iter().flatten() {
                     if action.writer == Layer::Base {
                         cuts.insert(action.starts);
-                        if matches!(action.movement, Movement::Walk { .. }) {
+                        if matches!(action.movement, Movement::Walk { .. } | Movement::FloatOn(_)) {
                             cuts.insert(action.arrival());
                             moving.push(action.starts..action.arrival());
                         }
@@ -1492,6 +1532,17 @@ impl<'s> Play<'s> {
             Order::new(&self.draft)?.check_terminal(&self.draft, &self.strikes, false)?;
         }
         let grids = self.grids()?;
+        for action in self.actions.values().flatten() {
+            let Deed::FloatOn { water } = &action.act.deed else { continue };
+            if let Some(bed) = &self.pools[water].bed
+                && let Some(mover) = self.actions.get(bed).into_iter().flatten().find(|mover| mover.writer == Layer::Base)
+            {
+                return Err(located(refused(
+                    "water.bed_moves", format!("the bed {bed} of {water} is led by {}", mover.act.name),
+                    "name a stationary rigid bed for the pool",
+                ), mover.place.clone()));
+            }
+        }
         let spans = self.writer_spans();
         self.draft.check_writers(Some(&self.strikes), &spans)?;
         self.foot_ends = self.check_plants()?;

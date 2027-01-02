@@ -1,6 +1,7 @@
 //! Turns authored acts into immutable performance rows.
 
 mod feet;
+mod float;
 mod order;
 mod play;
 mod rows;

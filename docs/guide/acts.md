@@ -40,6 +40,8 @@ A rig takes its pace from the clip by default. If a requested pace is too fast f
 - Use `scene act set`, `rm` and `list` to edit the line. `--dry-run` checks the change before writing.
 - `rendom act keep` pins rows. An edit or engine update can make them stale. Run it again to replace them.
 
+`rendom scene act add afloat boat float_on pool from=0 --by anna` holds the boat's heading and fits its middle to the water under four corners. Put the whole hull over wet water. The act lasts until the next authored move or the end of the film.
+
 ## Picture
 
 Run `rendom guide acts --picture` to write `acts.png` with four frames from the middle of the traveller's walk.

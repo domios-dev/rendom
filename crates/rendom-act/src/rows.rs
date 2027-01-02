@@ -83,10 +83,10 @@ pub(crate) fn body_rows(
                 next += 1;
                 walk_state = None;
             }
-            let now = next.checked_sub(1).map(|index| {
+            let now = next.checked_sub(1).map(|index| -> Result<_, Error> {
                 let action = base_acts[index];
-                match &action.movement {
-                    Movement::Stand(_) | Movement::Clip { .. } => action.base(tick).unwrap(),
+                Ok(match &action.movement {
+                    Movement::Stand(base) => *base,
                     Movement::Walk { base, walk, feet } => {
                         let (state, delta) = match &mut walk_state {
                             Some(state) => (state, tick - previous_tick),
@@ -97,9 +97,10 @@ pub(crate) fn body_rows(
                             feet.base(walk, *base, tick)
                         })
                     }
+                    Movement::FloatOn(_) | Movement::Clip { .. } => action.base(tick)?.expect("the act has a base pose"),
                     Movement::Gaze { .. } => unreachable!(),
-                }
-            });
+                })
+            }).transpose()?;
             previous_tick = tick;
             present.push(u32::from(now.is_some()));
             let now = now.unwrap_or(rest);
@@ -236,7 +237,7 @@ pub(crate) fn event_rows(play: &Play<'_>, grid: &ShotGrid) -> Result<Table, Erro
                 if (grid.first..grid.end).contains(&tick)
                     || (what == 2 && tick == grid.end && tick == play.draft.time().end)
                 {
-                    let place = match act.base(tick) {
+                    let place = match act.base(tick)? {
                         Some(base) => base.place,
                         None => play.box_at(play.object(who)?, tick)?.middle,
                     };
