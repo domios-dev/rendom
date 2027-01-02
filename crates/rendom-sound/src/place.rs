@@ -209,6 +209,43 @@ pub fn smooth_step(u: f32) -> f32 {
     0.5 - 0.5 * (PI * u).cos()
 }
 
+/// Deterministic seeded file picker that never chooses the same index twice in a row
+/// when at least two files are available.
+#[derive(Clone, Debug)]
+pub struct FilePicker {
+    seed: u64,
+    previous: Option<usize>,
+    count: usize,
+}
+
+impl FilePicker {
+    pub fn new(scene_seed: u64, cue_id: u32, count: usize) -> Self {
+        Self {
+            seed: scene_seed ^ u64::from(cue_id),
+            previous: None,
+            count,
+        }
+    }
+
+    pub fn next_index(&mut self) -> usize {
+        debug_assert!(self.count > 0);
+        // SplitMix64 mixing; excludes the previous choice before indexing.
+        self.seed = self.seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut hash = self.seed;
+        hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        hash ^= hash >> 31;
+        let alternatives = self.previous.filter(|_| self.count > 1);
+        let mut index =
+            (hash % (self.count - usize::from(alternatives.is_some())) as u64) as usize;
+        if alternatives.is_some_and(|last| index >= last) {
+            index += 1;
+        }
+        self.previous = Some(index);
+        index
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ControlPoint {
     pub gain: f32,
