@@ -641,6 +641,7 @@ impl Graph {
     /// Bytes from here to the start of a buffer, as part of the frame: tables that change every frame.
     #[track_caller]
     pub fn upload<T: bytemuck::NoUninit>(&mut self, buffer: BufferId, data: &[T]) {
+        let _phase = crate::start_trace::scope(crate::start_trace::Phase::Upload);
         let bytes: Arc<[u8]> = bytemuck::cast_slice::<T, u8>(data).into();
         self.push(
             "upload",

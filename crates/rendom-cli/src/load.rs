@@ -155,6 +155,7 @@ pub fn has_presets(scene: &Value) -> bool {
 /// A scene that can be drawn.
 pub struct Loaded {
     pub scene: Scene,
+    pub made: BTreeMap<String, rendom_parts::Origin>,
     /// What was solved; `None` for a plain scene.
     solved: Option<Counts>,
 }
@@ -499,7 +500,7 @@ pub fn scene(
 ) -> Result<Loaded, Error> {
     let unfolded = match either(path)? {
         Form::Plain(scene) => {
-            return Ok(Loaded { scene: *scene, solved: None });
+            return Ok(Loaded { scene: *scene, solved: None, made: BTreeMap::new() });
         }
         Form::Written(unfolded) => unfolded,
     };
@@ -520,6 +521,7 @@ pub fn scene(
     Ok(Loaded {
         scene: solved.scene,
         solved: Some(unfolded.counts()?),
+        made: unfolded.made,
     })
 }
 
@@ -712,7 +714,7 @@ pub fn scene_from_value(
         if let Some(error) = Error::all(scene.check_in(folder)) {
             return Err(error);
         }
-        return Ok(Loaded { scene, solved: None });
+        return Ok(Loaded { scene, solved: None, made: BTreeMap::new() });
     }
     let unfolded = unfold_value(&expanded)?.in_folder(folder);
     let strikes = strikes()?;
@@ -731,6 +733,7 @@ pub fn scene_from_value(
     Ok(Loaded {
         scene: solved.scene,
         solved: Some(unfolded.counts()?),
+        made: unfolded.made,
     })
 }
 

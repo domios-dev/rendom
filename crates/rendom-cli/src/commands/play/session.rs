@@ -8,6 +8,7 @@ pub(super) struct Note {
 
 pub(super) struct Reply {
     pub socket: std::net::TcpStream,
+    pub epoch: Option<Instant>,
     pub frame: Option<u32>,
     pub camera: Option<Camera>,
     pub picture: Option<(PathBuf, bool)>,
@@ -67,18 +68,18 @@ pub(super) fn prepare_request(
             if text == "all" {
                 return Ok(window::RulerAction::ShowAll);
             }
-            let (first, last) = control::range(text, &scene.span, &scene.time)?;
+            let (first, last) = control::range(text, &scene.span, scene.time())?;
             Ok(window::RulerAction::Set(super::super::range::Range::new(
                 f64::from(first),
                 f64::from(last),
             )))
         })
         .transpose()?;
-    let mut temporal = request.apply(&mut new_clock, &scene.span, &scene.time, at, now)?;
+    let mut temporal = request.apply(&mut new_clock, &scene.span, scene.time(), at, now)?;
     let once = request
         .once
         .as_deref()
-        .map(|text| control::range(text, &scene.span, &scene.time))
+        .map(|text| control::range(text, &scene.span, scene.time()))
         .transpose()?;
     if let Some((first, _)) = once {
         new_clock.set_loop(None, None, now);
@@ -126,7 +127,7 @@ pub(super) fn prepare_request(
             CameraRequest::Film => camera = None,
             CameraRequest::Free | CameraRequest::Pose(..) => {
                 if camera.is_none() {
-                    let lens = camera::film_camera(&scene.source, &scene.time, frame)?;
+                    let lens = camera::film_camera(scene.source(), scene.time(), frame)?;
                     camera = Some(FreeCamera::new(lens, now));
                 }
                 if let CameraRequest::Pose(lens, duration) = wish {
@@ -141,7 +142,7 @@ pub(super) fn prepare_request(
     if let Some(name) = &request.focus {
         next_mark = name.clone();
         if let Some(name) = name {
-            let state = camera::frame_state(&scene.source, &scene.time, frame)?;
+            let state = camera::frame_state(scene.snapshot.film(), frame)?;
             let bounds = camera::named_box(&state, name)?;
             let current = camera.as_ref().map_or(state.camera, FreeCamera::view);
             let lens = camera::frame_object(current, bounds, aspect_of(scene.quality.size));
@@ -183,7 +184,7 @@ pub(super) fn tell_position(
         .picture
         .job
         .camera
-        .or_else(|| camera::film_camera(&scene.source, &scene.time, frame).ok());
+        .or_else(|| camera::film_camera(scene.source(), scene.time(), frame).ok());
     let image = displayed.picture.image.desc();
     json!({
         "scene": displayed.scene_path, "frame": frame, "requested_frame": clock.current_frame(),
@@ -201,14 +202,14 @@ pub(super) fn tell_position(
         "chosen": chosen, "tool": input.gizmo_mode().label().to_ascii_lowercase(),
         "record": input.auto_key(),
         "keys": chosen.and_then(|name| {
-            let obj = scene.source.objects.iter().find(|o| o.name.as_str() == name)?;
+            let obj = scene.source().objects.iter().find(|o| o.name.as_str() == name)?;
             let items: Vec<Value> = obj
                 .keys
                 .iter()
                 .enumerate()
                 .map(|(index, k)| {
-                    let tick = k.at.resolve(&scene.time.strikes).unwrap_or(rendom_core::Tick(0));
-                    let frame = scene.time.rate.tick_to_frame(tick).max(0);
+                    let tick = k.at.resolve(&scene.time().strikes).unwrap_or(rendom_core::Tick(0));
+                    let frame = scene.time().rate.tick_to_frame(tick).max(0);
                     let seconds = tick.0 as f64 / rendom_core::TICKS_PER_SECOND as f64;
                     json!({
                         "index": index,
@@ -235,7 +236,7 @@ pub(super) fn tell_position(
         "path": {
             "visible": input.path_visible(),
             "curve": scene
-                .source
+                .source()
                 .shots
                 .iter()
                 .find(|s| s.name.as_str() == scene.span.name.as_str())
@@ -243,11 +244,11 @@ pub(super) fn tell_position(
                     rendom_scene::ShotPath::Spline => "spline",
                     rendom_scene::ShotPath::Line => "line",
                 }),
-            "keys": scene.source.shots.iter().find(|s| s.name.as_str() == scene.span.name.as_str()).map_or(0, |s| s.camera.len()),
+            "keys": scene.source().shots.iter().find(|s| s.name.as_str() == scene.span.name.as_str()).map_or(0, |s| s.camera.len()),
             "selected": selected_key,
             "corner": selected_key.and_then(|idx| {
                 scene
-                    .source
+                    .source()
                     .shots
                     .iter()
                     .find(|s| s.name.as_str() == scene.span.name.as_str())
@@ -256,7 +257,7 @@ pub(super) fn tell_position(
             }),
             "ease": selected_key.and_then(|idx| {
                 scene
-                    .source
+                    .source()
                     .shots
                     .iter()
                     .find(|s| s.name.as_str() == scene.span.name.as_str())
@@ -282,7 +283,7 @@ pub(super) fn tell_position(
             "legacy_notice": owner.legacy_notice.as_ref().map(|n| &n.message),
             "not_applied": scene.missing_edits,
             "hidden": scene
-                .source
+                .source()
                 .objects
                 .iter()
                 .filter(|o| o.hidden)
@@ -300,10 +301,10 @@ pub(super) fn copy_camera(
     displayed: &Displayed,
 ) -> Result<(PathBuf, Value), Error> {
     let frame = displayed.picture.job.frame;
-    let state = camera::frame_state(&scene.source, &scene.time, frame)?;
+    let state = camera::frame_state(scene.snapshot.film(), frame)?;
     let mut lens = displayed.picture.job.camera.unwrap_or(state.camera);
     lens.target = camera::hit(&state, lens, lens.axes()[1]);
-    let key = camera::key(lens, &scene.time, frame)?;
+    let key = camera::key(lens, scene.time(), frame)?;
     let text =
         serde_json::to_string_pretty(&key).map_err(|error| request_error(error.to_string()))?;
     let folder = std::env::temp_dir().join("rendom");
@@ -333,7 +334,7 @@ impl Snapshot {
         }
     }
 
-    pub fn save(self, gpu: &Device, path: &Path, controls: bool) -> Result<(), Error> {
+    pub fn save(&self, gpu: &Device, path: &Path, controls: bool) -> Result<(), Error> {
         use rendom_image::{ColorSpace, Extent2D, PixelFormat};
         let desc = self.image.desc();
         let pixels = read_picture(gpu, &self.image)?;
@@ -371,7 +372,7 @@ impl Snapshot {
             if film_h < h {
                 canvas.fill_rect(0, film_h as i32, w as i32, (h - film_h) as i32, [0; 3]);
             }
-            for layer in self.layers {
+            for layer in &self.layers {
                 for (i, &[b, g, r, a]) in layer.pixels.as_chunks::<4>().0.iter().enumerate() {
                     let x = (layer.at.0 + i as u32 % layer.width) as i32;
                     let y = (layer.at.1 + i as u32 / layer.width) as i32;

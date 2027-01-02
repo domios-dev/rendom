@@ -302,6 +302,12 @@
     "height": 347,
     "width": 195
   },
+  "sound": {
+    "bytes": 44380,
+    "example_sha256": "75c6e677306741a6f318d2d7d34d5a7e874fd35b7943a131e197d7b497c44cec",
+    "height": 347,
+    "width": 195
+  },
   "speed": {
     "bytes": 51646,
     "example_sha256": "b05d2dfdde97bf1782020c852d1ce2c7bd0008826a112305a5d821a3de921e9f",

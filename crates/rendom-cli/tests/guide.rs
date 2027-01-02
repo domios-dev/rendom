@@ -46,9 +46,13 @@ struct RunOut {
 }
 
 fn run_rendom(args: &[&str], cwd: Option<&Path>) -> RunOut {
-    let program = env!("CARGO_BIN_EXE_rendom");
+    let (program, args) = if let Some(("ffmpeg", args)) = args.split_first().map(|(first, rest)| (*first, rest)) {
+        ("ffmpeg", args)
+    } else {
+        (env!("CARGO_BIN_EXE_rendom"), args)
+    };
     let mut cmd = Command::new(program);
-    cmd.args(args).stdin(Stdio::null());
+    cmd.args(args).env("RENDOM_SOUND_NULL", "1").stdin(Stdio::null());
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }

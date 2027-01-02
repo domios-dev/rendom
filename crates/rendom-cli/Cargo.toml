@@ -12,6 +12,8 @@ name = "rendom"
 path = "src/main.rs"
 
 [dependencies]
+rendom-sound = { path = "../rendom-sound" }
+rendom-speaker = { path = "../rendom-speaker" }
 rendom-cache = { path = "../rendom-cache" }
 rendom-check = { path = "../rendom-check" }
 rendom-clock = { path = "../rendom-clock" }

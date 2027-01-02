@@ -573,6 +573,7 @@ mod native {
             }
             if let Err(error) = self.comp.as_mut().expect("dcomp").show(panels) {
                 // Recover cleanly if D3D11/DComp lost its device (e.g. display reset).
+                drop(self.comp.take());
                 self.comp = Some(Composition::new(handle)?);
                 self.comp.as_mut().expect("dcomp").show(panels).map_err(|_| error)?;
             }

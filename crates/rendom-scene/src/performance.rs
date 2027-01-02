@@ -652,6 +652,11 @@ impl Snapshot {
         self.id.rev
     }
 
+    /// Keeps the authored scene available as a simulation reference across a reload.
+    pub fn shared_scene(&self) -> Arc<Scene> {
+        Arc::clone(&self.scene)
+    }
+
     /// Identity of the scene and clock used for row publication.
     pub fn id(&self) -> SceneId {
         let Some(digest) = &self.lazy_digest else { return self.id };

@@ -478,6 +478,13 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/looking.png"),
     },
     Topic {
+        name: "sound",
+        section: "watching",
+        summary: "Play a soundtrack with the film and monitor its level",
+        markdown: include_str!("../../../docs/guide/sound.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/sound.png"),
+    },
+    Topic {
         name: "play",
         section: "watching",
         summary: "Scrub the timeline, view modes, and live controls in a window",
