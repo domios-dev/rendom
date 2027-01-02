@@ -303,8 +303,9 @@ impl<'a> Fast<'a> {
         let reflection_features = mirrors::ReflectionFeatures {
             water: surface_sources.has_water(),
             clear_screen: look.fast_clear_screen(),
+            sharp: scene.film.rules == Some(2),
         };
-        geometry.set_skip_unlit(!(reflection_features.water || reflection_features.clear_screen));
+        geometry.set_skip_unlit(!reflection_features.keeps_unlit());
         let use_light_grid = !scene.light_zones.is_empty();
         // Keep spot-beam shader support independent of the runtime fog toggle.
         let has_spot_beams = scene
@@ -336,9 +337,8 @@ impl<'a> Fast<'a> {
         Mirrors::sources(
             &shaders,
             &look,
+            shade_features,
             surface_bounce,
-            use_light_grid,
-            shade_features.meshes,
             &mut batch,
         );
         Light::shadow_sources(
@@ -692,6 +692,7 @@ impl<'a> Fast<'a> {
                 },
             )?;
             let reflections = self.mirrors.frame(&data);
+            let mirror_air = self.mirrors.air_targets(&mut passes, &data, &surfaces, self.view);
             let air = self.air.frame(&data);
             let params = self.light.shade_params(
                 &data,
@@ -748,12 +749,24 @@ impl<'a> Fast<'a> {
                     light_grid: grid.as_ref(),
                     froxels: &froxels,
                     reflections,
+                    mirror_air,
                 },
             );
             self.surfaces
                 .record_foliage(&mut passes, &data, &surfaces, &lighting, &view);
-            self.mirrors
-                .record_mirrors(&mut passes, &data, &surfaces, &lighting, self.view);
+            self.mirrors.record_mirrors(
+                &mut passes,
+                mirrors::MirrorInputs {
+                    data: &data,
+                    surfaces: &surfaces,
+                    lighting: &lighting,
+                    params: &params,
+                    camera_air: mirror_air,
+                    bounce_columns,
+                    light_grid: grid.as_ref(),
+                    view: &view,
+                },
+            );
             let bloom = self
                 .finish
                 .record_bloom(&mut passes, &data, &lighting, &self.look);

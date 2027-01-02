@@ -73,6 +73,7 @@ pub(super) struct ShadeInputs<'a> {
     pub(super) light_grid: Option<&'a LightGridBinding>,
     pub(super) froxels: &'a air::FroxelOutputs,
     pub(super) reflections: ReflectionFrame,
+    pub(super) mirror_air: Option<[BufferId; 2]>,
 }
 
 pub(super) struct Lighting {
@@ -146,7 +147,7 @@ impl Light {
             froxel_spot_beams,
             light_grid,
         } = features;
-        let base = shaders
+        let mut base = shaders
             .engine("fast/shade.slang")
             .define("MESHES", u32::from(meshes))
             .define("SKINS", u32::from(skins))
@@ -158,6 +159,9 @@ impl Light {
             .define("SOFT_SHADOWS", u32::from(look.fast_soft_shadows()))
             .define("FROXEL_SPOT_BEAMS", u32::from(froxel_spot_beams))
             .define("USE_LIGHT_GRID", u32::from(light_grid));
+        if reflections.sharp {
+            base = base.define("SHARP_MIRRORS", 1);
+        }
         let mut primary = base.clone();
         if points {
             primary = primary
@@ -419,6 +423,7 @@ impl Light {
             light_grid,
             froxels,
             reflections,
+            mirror_air,
         } = inputs;
         let FrameData {
             moment,
@@ -539,6 +544,9 @@ impl Light {
                     .reflection_geometry(raster, stage, reflections.has_unlit)
                     .read("refl_view_hits", reflection_view.0)
                     .read("refl_view_surfaces", reflection_view.1);
+            }
+            if let Some(camera_air) = mirror_air {
+                shade = shade.write("mirror_camera_air", camera_air[i]);
             }
             if let Some(faces) = mesh_faces {
                 shade = shade.read("face_normals", faces[i]);

@@ -884,9 +884,14 @@ fn tell_fast_limits(data: &mut Value, scene: &rendom_scene::Scene, quality: &Qua
     if quality.way != render::Way::Fast {
         return;
     }
+    let sharp_mirrors = scene.film.rules == Some(2);
     let mut limits = vec![
         "Fast samples the camera and solid geometry at shutter open. Moving grains can still streak.",
-        "Fast uses local highlights, one approximate diffuse bounce, and one reflected ray on water. It omits transmission, surface depth of field, and multi-bounce lighting.",
+        if sharp_mirrors {
+            "Fast traces one reflected segment and approximates the light of rough reflections. Clear screens transmit straight through. Use Final for surface depth of field and multiple light bounces."
+        } else {
+            "Fast uses local highlights, one approximate diffuse bounce, and one reflected ray on water. It omits transmission, surface depth of field, and multi-bounce lighting."
+        },
     ];
     if scene
         .objects
@@ -959,8 +964,9 @@ fn tell_fast_limits(data: &mut Value, scene: &rendom_scene::Scene, quality: &Qua
         ));
     }
     if !mirror_only.is_empty() {
+        let reflectors = if sharp_mirrors { "Fast reflections" } else { "Water reflections" };
         limits.push(format!(
-            "Water reflections can show these mirror-only objects. {}",
+            "{reflectors} can show these mirror-only objects. {}",
             mirror_only.join(", ")
         ));
     }

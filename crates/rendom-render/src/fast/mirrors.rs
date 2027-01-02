@@ -1,7 +1,8 @@
-//! Water and clear-screen reflection bindings and diffuse bounce passes.
+//! Reflection and diffuse bounce passes.
 
+use super::finish::RenderView;
 use super::kernels::{NamedKernels, ShaderBatch};
-use super::light::{FastShadeParams, Lighting};
+use super::light::{FastShadeParams, Lighting, ShadeFeatures};
 use super::light_grid::LightGridBinding;
 use super::surfaces::SurfaceFrame;
 use super::{Bind, FrameData, light_grid};
@@ -18,28 +19,111 @@ pub(super) struct Mirrors {
     clear_screen: bool,
     bounce_tints: Option<Kernel>,
     bounce_columns: [Kernel; 2],
+    sharp: Option<Kernel>,
 }
 
 impl Mirrors {
-    // The reflection stage will record here before bloom.
+    pub(super) fn air_targets(
+        &self,
+        passes: &mut Passes,
+        data: &FrameData<'_>,
+        surfaces: &SurfaceFrame,
+        view: crate::View,
+    ) -> Option<[BufferId; 2]> {
+        self.sharp.as_ref()?;
+        (view != crate::View::Light).then(|| {
+            [
+                passes.temp_buffer("mirror camera transmittance", u64::from(data.moment.pixels()) * 4),
+                passes.temp_buffer("mirror edge transmittance", u64::from(surfaces.max_edges) * 4),
+            ]
+        })
+    }
+
     pub(super) fn record_mirrors(
         &self,
-        _passes: &mut Passes,
-        _data: &FrameData<'_>,
-        _surfaces: &SurfaceFrame,
-        _lighting: &Lighting,
-        _view: crate::View,
+        passes: &mut Passes,
+        inputs: MirrorInputs<'_>,
     ) {
+        let MirrorInputs {
+            data,
+            surfaces,
+            lighting,
+            params,
+            camera_air,
+            bounce_columns,
+            light_grid,
+            view,
+        } = inputs;
+        let (Some(kernel), Some([camera_air, edge_air])) = (&self.sharp, camera_air) else {
+            return;
+        };
+        let FrameData { moment, stage, raster, rest } = *data;
+        let params = FastShadeParams {
+            edge_mode: params.edge_mode
+                | u32::from(view.write_layers)
+                | (u32::from(view.kind == crate::View::Mirrors) << 4),
+            ..*params
+        };
+        let mut bind = Bind::new(passes, "fast mirrors", kernel)
+            .constants("frame", &stage.frame)
+            .constants("sparams", &params)
+            .fog_wind(stage.fog_wind)
+            .read("stage", stage.stage)
+            .read("hits", surfaces.hits)
+            .read("shown", surfaces.shown)
+            .read("edge_hits", surfaces.edge_hits)
+            .read("edge_shown", surfaces.edge_shown)
+            .read("edge_pixels", surfaces.edge_pixels)
+            .read("msaa_meta", surfaces.msaa_meta)
+            .read("mirror_camera_air", camera_air)
+            .read("mirror_edge_air", edge_air)
+            .read("bounce_columns", bounce_columns.unwrap_or(stage.named))
+            .read("named", stage.named)
+            .read("spots", stage.spots)
+            .read("lamps", stage.lamps)
+            .read_optional("waters", stage.slots[2])
+            .read("screens", stage.screens)
+            .read("texels", stage.texels)
+            .read("planes", raster.planes)
+            .read("landed", raster.landed)
+            .read("flying", raster.flying)
+            .read("rest", rest)
+            .read_optional("copy_rest", stage.copies)
+            .read_optional("part_named", stage.part_named)
+            .reflection_geometry(raster, stage, params.has_unlit != 0)
+            .cut_rays(raster)
+            .update("mean_image", lighting.mean_image)
+            .update("linear_out", lighting.linear);
+        if let Some(skins) = surfaces.skins {
+            bind = bind.read_optional("skins", skins);
+        }
+        for &(name, buffer) in surfaces.mesh_buffers.iter().chain(&stage.mesh_skin_buffers) {
+            bind = bind.read_optional(name, buffer);
+        }
+        if let Some(grid) = light_grid {
+            bind.pass = light_grid::bind_light_grid_read(bind.pass, bind.kernel, grid);
+        }
+        bind.threads(moment.size);
     }
 
     pub(super) fn sources(
         shaders: &Shaders,
         look: &Look<'_>,
+        features: ShadeFeatures,
         surface_bounce: bool,
-        use_light_grid: bool,
-        has_meshes: bool,
         batch: &mut ShaderBatch,
     ) {
+        if features.reflections.sharp {
+            let source = look
+                .fast_air_source(shaders.engine("fast/mirror.slang"))
+                .define("MESHES", u32::from(features.meshes))
+                .define("SKINS", u32::from(features.skins))
+                .define("MIRROR_WATER_HIT", u32::from(features.reflections.water))
+                .define("CUTS", u32::from(features.cuts))
+                .define("COPY_BITS", look.fast_copy_bits())
+                .define("USE_LIGHT_GRID", u32::from(features.light_grid));
+            batch.push("mirrors", source);
+        }
         if surface_bounce {
             batch.push(
                 "bounce tints",
@@ -54,8 +138,8 @@ impl Mirrors {
         let mut bounce_trace = look
             .fast_air_source(bounce_base.clone())
             .define("TRACE_SURFACE_BOUNCE", u32::from(surface_bounce))
-            .define("USE_LIGHT_GRID", u32::from(use_light_grid))
-            .define("MESHES", u32::from(has_meshes))
+            .define("USE_LIGHT_GRID", u32::from(features.light_grid))
+            .define("MESHES", u32::from(features.meshes))
             .define("CUTS", 0u32)
             .define("BOUNCE_FILTER", 0);
         if look.fast_copy_bits() != 0 {
@@ -81,11 +165,13 @@ impl Mirrors {
                 compiled.take("bounce trace"),
                 compiled.take("bounce filter"),
             ],
+            sharp: features.sharp.then(|| compiled.take("mirrors")),
         }
     }
 
     pub(super) fn needs_reflections(&self, preparation: super::Preparation) -> bool {
-        self.water_reflection || (preparation == super::Preparation::Picture && self.clear_screen)
+        self.water_reflection
+            || (preparation == super::Preparation::Picture && (self.clear_screen || self.sharp.is_some()))
     }
 }
 
@@ -93,6 +179,24 @@ impl Mirrors {
 pub(super) struct ReflectionFeatures {
     pub(super) water: bool,
     pub(super) clear_screen: bool,
+    pub(super) sharp: bool,
+}
+
+impl ReflectionFeatures {
+    pub(super) fn keeps_unlit(self) -> bool {
+        self.water || self.clear_screen || self.sharp
+    }
+}
+
+pub(super) struct MirrorInputs<'a> {
+    pub(super) data: &'a FrameData<'a>,
+    pub(super) surfaces: &'a SurfaceFrame,
+    pub(super) lighting: &'a Lighting,
+    pub(super) params: &'a FastShadeParams,
+    pub(super) camera_air: Option<[BufferId; 2]>,
+    pub(super) bounce_columns: Option<BufferId>,
+    pub(super) light_grid: Option<&'a LightGridBinding>,
+    pub(super) view: &'a RenderView,
 }
 
 impl<'g, 'k> Bind<'g, 'k> {
@@ -118,12 +222,13 @@ impl<'g, 'k> Bind<'g, 'k> {
             .read_optional("refl_pane", stage.slots[3])
             .read_optional("refl_metal", stage.slots[4])
             .read_optional("refl_mesh_look", stage.mesh_looks);
-        if let Some([mesh_of, meshes, triangles, corners, _, colours]) = raster.meshes {
+        if let Some([mesh_of, meshes, triangles, corners, normals, colours]) = raster.meshes {
             self = self
                 .read_optional("mesh_of", mesh_of)
                 .read_optional("meshes", meshes)
                 .read_optional("refl_triangles", triangles)
                 .read_optional("refl_corners", corners)
+                .read_optional("refl_normals", normals)
                 .read_optional("refl_colours", colours);
         }
         self
@@ -149,10 +254,10 @@ pub(super) struct BounceInputs<'a> {
 
 impl Mirrors {
     pub(super) fn frame(&self, data: &FrameData<'_>) -> ReflectionFrame {
-        let trace = self.water_reflection || self.clear_screen;
+        let trace = self.sharp.is_none() && (self.water_reflection || self.clear_screen);
         ReflectionFrame {
             trace,
-            has_unlit: trace && data.raster.has_unlit,
+            has_unlit: (trace || self.sharp.is_some()) && data.raster.has_unlit,
             surface_bounce: self.bounce_tints.is_some()
                 && data.stage.bounce_objects > 0
                 && data.has_shadow_geometry(),
@@ -262,6 +367,39 @@ impl Mirrors {
             Some(filtered)
         } else {
             None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rendom_gpu::{Device, DeviceOptions};
+    use rendom_graph::{Graph, Runner};
+    use rendom_shader::{Compiler, ShaderSource, engine_path};
+
+    #[test]
+    fn mirror_mixture_matches_shader() {
+        let roughness = [0.1_f32, 0.249, 0.25, 0.251, 0.3, 0.35, 0.4, 0.449, 0.45, 0.451, 0.6];
+        let size = std::mem::size_of_val(&roughness) as u64;
+        let gpu = Device::new(DeviceOptions::default()).unwrap();
+        let source = ShaderSource::file(engine_path("render/fast/mirror.slang").unwrap())
+            .define("MIRROR_PICK_TABLE", 1);
+        let kernel = gpu.kernel(&Compiler::new().compile(&source).unwrap()).unwrap();
+        let mut graph = Graph::new("mirror mixture");
+        let in_buffer = graph.temp_buffer("roughness", size);
+        let out_buffer = graph.temp_buffer("mixture", size);
+        graph.upload(in_buffer, &roughness);
+        graph
+            .pass("mirror mixture", &kernel)
+            .read("roughness", in_buffer)
+            .write("mixture", out_buffer)
+            .threads([roughness.len() as u32, 1, 1]);
+        let readback = graph.read_back(out_buffer);
+        let result = Runner::new(&gpu).run(graph).unwrap();
+        for (r, actual) in roughness.into_iter().zip(result.values::<f32>(readback).unwrap()) {
+            let t = ((r - 0.25) / (0.45 - 0.25)).clamp(0.0, 1.0);
+            let expected = t * t * (3.0 - 2.0 * t);
+            assert!((actual - expected).abs() < 1e-6, "roughness {r}: {actual} != {expected}");
         }
     }
 }

@@ -25,6 +25,8 @@ rendom frame --scene scene.json --at 0f
 
 All surface kinds and presets: `rendom guide list materials` and `rendom guide list presets`.
 
+With `"film": {"rules": 2}`, Fast reflects nearby geometry on polished metal, wet stone, water and clear screens. Set `material.metal` roughness near `0.03` for a sharp mirror. The reflection blends into the room's baked diffuse light or visible sky between roughness `0.25` and `0.45`. Use `--view mirrors` with `--quality fast` to see the reflected contribution on its own.
+
 ## Picture
 
 Run `rendom guide materials --picture` to write `materials.png` from the example above (rain-soaked slate tower with snow on its flat top).
