@@ -5,6 +5,7 @@
 //! Activates only when a scene has `Build::Copies` whose models carry a `rendom.foliage/1` map.
 //! Non-foliage scenes compile zero shaders and incur zero runtime cost.
 
+use super::Bind;
 use crate::error::of_card;
 use crate::parts::{Film, Moment, World};
 use crate::shaders::Shaders;
@@ -524,6 +525,24 @@ fn extract_scene_light(
         shadow_enabled: if sun_strength > 0.01 { 1.0 } else { 0.0 },
         shadow_fwd,
         shadow_ground: if shadow_ground { 1.0 } else { 0.0 },
+    }
+}
+
+pub(super) struct FoliageDraw {
+    cam: FoliageCam,
+    light: FoliageLight,
+    fol_color: ImageId,
+    fol_albedo: Option<ImageId>,
+    fol_meta: Option<ImageId>,
+    fol_depth: ImageId,
+    shadow_map: ImageId,
+}
+
+impl FoliageDraw {
+    pub(super) fn bind_shade_depth<'g, 'k>(&self, shade: Bind<'g, 'k>) -> Bind<'g, 'k> {
+        shade
+            .constants("foliage_cam", &self.cam)
+            .read("foliage_depth", self.fol_depth)
     }
 }
 
@@ -1333,10 +1352,8 @@ impl FastFoliage {
     }
 
     /// Records GPU culling, indirect draw generation, 2048² swaying sun shadow pass,
-    /// Near/Middle/Far-Voxel/Impostor color pass, and HDR depth-aware composite onto `mean_image`
-    /// (plus `hits`/`shown`/`linear`/`share`/`air` writeback when a `film.picture` style is active).
-    pub(super) fn record(&self, passes: &mut Passes, moment: &Moment, targets: FoliageTargets) {
-        let FoliageTargets { hits, mean_image, style } = targets;
+    /// and the Near/Middle/Far-Voxel/Impostor color and camera depth pass.
+    pub(super) fn record_draw(&self, passes: &mut Passes, moment: &Moment) -> FoliageDraw {
         let size = moment.size;
         let camera = moment.camera();
         let [right, forward, up] = camera.axes();
@@ -1779,6 +1796,34 @@ impl FastFoliage {
             }
         }
         rp.finish();
+        FoliageDraw {
+            cam,
+            light,
+            fol_color,
+            fol_albedo,
+            fol_meta,
+            fol_depth,
+            shadow_map,
+        }
+    }
+
+    pub(super) fn record_composite(
+        &self,
+        passes: &mut Passes,
+        draw: &FoliageDraw,
+        targets: FoliageTargets,
+    ) {
+        let FoliageTargets { hits, mean_image, style } = targets;
+        let FoliageDraw {
+            cam,
+            light,
+            fol_color,
+            fol_albedo,
+            fol_meta,
+            fol_depth,
+            shadow_map,
+        } = *draw;
+        let size = [cam.width, cam.height];
 
         // Pass 5: Depth-aware HDR composite onto `mean_image` + bent canopy ground shadows
         // (plus `hits`/`shown`/`linear`/`share`/`air` writeback when a `film.picture` style is active).
