@@ -549,7 +549,8 @@ pub fn snapshot(
 ) -> Result<Snapshot, Error> {
     if !needs_performance(scene) {
         let rev = source.map_or(0, crate::commands::read_scene_revision);
-        return Snapshot::unperformed(scene.clone(), time.clone(), folder, rev);
+        return Snapshot::unperformed(scene.clone(), time.clone(), folder, rev)
+            .map(|snapshot| snapshot.with_inputs(source.into_iter().map(Path::to_owned).collect()));
     }
     if std::env::var_os("RENDOM_FARM_FROZEN").is_some() && let Some(source) = source {
         return frozen(scene, time, source);
@@ -590,13 +591,89 @@ fn draft(
     Ok(draft)
 }
 
+struct FilmSource {
+    path: std::path::PathBuf,
+    file: String,
+    text: String,
+    api: u32,
+}
+
+impl FilmSource {
+    fn read(path: std::path::PathBuf, file: String, api: u32) -> Result<Self, Error> {
+        let text = crate::commands::script::read_script(&crate::commands::shown(&path))?;
+        Ok(Self { path, file, text, api })
+    }
+}
+
+/// Read exactly the sources the director will run, binding the cache to those bytes.
+fn film_sources(draft: rendom_scene::Draft) -> Result<(rendom_scene::Draft, Vec<FilmSource>), Error> {
+    let source = &draft.scene().scripts;
+    if source.is_empty() {
+        return Ok((draft, Vec::new()));
+    }
+    if source.len() > 1000 {
+        return Err(Error::new(Failure::Refused, "script.too_much",
+            "a film can name at most 1000 scripts", "combine small scripts or remove unused entries"));
+    }
+    let mut scripts = Vec::new();
+    let mut bytes = 0usize;
+    for script in source {
+        let file = script.file();
+        if let Some(spelling) = rendom_scene::other_spelling(draft.folder(), file) {
+            return Err(Error::new(Failure::Refused, "scene.path",
+                format!("script {file:?} is spelled {spelling:?} on disk"),
+                "match the spelling of the script on disk"));
+        }
+        let script = FilmSource::read(draft.folder().join(file), file.into(), script.api())?;
+        bytes = bytes.saturating_add(script.text.len());
+        if bytes > rendom_script::MAX_FILE_BYTES {
+            return Err(Error::new(Failure::Refused, "script.too_much",
+                "the film's scripts total more than 64 MiB", "reduce the total size of the scripts"));
+        }
+        scripts.push(script);
+    }
+    let id = draft.id().digest;
+    let version = rendom_script::direction_version();
+    let head = [("scene and clock", id.0.as_slice()), ("direction", version.0.as_slice())];
+    let input = rendom_core::Digest::of_parts(head.into_iter().chain(
+        scripts.iter().map(|script| (script.file.as_str(), script.text.as_bytes())),
+    ));
+    Ok((draft.with_input_digest(input), scripts))
+}
+
+fn direct(
+    play: &mut rendom_act::Play<'_>, scripts: &[FilmSource], untrusted: bool,
+) -> Result<(), Error> {
+    if scripts.is_empty() {
+        return Ok(());
+    }
+    let vm = rendom_script::Vm::new(untrusted)?;
+    for item in scripts {
+        vm.film_script(&rendom_script::Source {
+            file: &item.file,
+            text: item.text.trim_start_matches('\u{feff}'),
+            api: item.api,
+        }, play)?;
+    }
+    Ok(())
+}
+
 fn perform(
     draft: rendom_scene::Draft, solid: &rendom_solid::Solid, source: Option<&Path>,
 ) -> Result<(Snapshot, rendom_act::Stored), Error> {
-    match source {
-        Some(path) => rendom_act::perform_cached(draft, solid, &rendom_act::home(path)),
-        None => rendom_act::perform(draft, solid).map(|snapshot| (snapshot, Default::default())),
-    }
+    let (draft, scripts) = film_sources(draft)?;
+    let (snapshot, stored) = match source {
+        Some(path) => rendom_act::perform_cached_with(draft, solid, &rendom_act::home(path),
+            |play| direct(play, &scripts, false))?,
+        None => {
+            let mut play = rendom_act::Play::new(draft, solid)?;
+            direct(&mut play, &scripts, false)?;
+            (play.finish()?, Default::default())
+        }
+    };
+    let inputs = source.into_iter().map(Path::to_owned)
+        .chain(scripts.into_iter().map(|script| script.path)).collect();
+    Ok((snapshot.with_inputs(inputs), stored))
 }
 
 /// The farm draws the already performed scene from the read-only performance in the bundle.
@@ -609,6 +686,53 @@ pub fn frozen(scene: &Scene, time: &FilmTime, path: &Path) -> Result<Snapshot, E
     Snapshot::unperformed(scene.clone(), time.clone(), folder, 0)
 }
 
+/// Performs the same sources in two fresh machines, without consulting the row cache.
+pub fn check_scripts(
+    scene_path: &Path,
+    time: Option<&Path>,
+    script: Option<(&Path, u32)>,
+    untrusted: bool,
+) -> Result<Value, Error> {
+    let (loaded, time) = read_film(scene_path, time, "rendom script check [FILE] [--film]")?;
+    let folder = folder_of(scene_path);
+    let draft = draft(&loaded.scene, &time.time, folder, Some(scene_path))?;
+    let (draft, mut scripts) = film_sources(draft)?;
+    if let Some((path, api)) = script {
+        let show = crate::commands::shown(path);
+        let absolute = path.canonicalize().ok();
+        let matching = scripts.iter().any(|script| {
+            script.path == path || absolute.as_ref().is_some_and(|path| {
+                script.path.canonicalize().is_ok_and(|candidate| candidate == *path)
+            })
+        });
+        if !matching {
+            scripts.push(FilmSource::read(path.to_owned(), show, api)?);
+        }
+    }
+    let solid = rendom_solid::Solid::prepare_draft(&draft)?;
+    let run = || {
+        let mut play = rendom_act::Play::new(draft.clone(), &solid)?;
+        direct(&mut play, &scripts, untrusted)?;
+        let snapshot = play.finish()?;
+        let film = snapshot.film();
+        let rows = film.rows.map(|rows| rows.shots.iter().map(|(name, shot)| (name, shot.as_ref())).collect::<BTreeMap<_, _>>());
+        serde_json::to_vec(&(&film.time.strikes, rows)).map_err(|error| Error::new(
+            Failure::Engine, "script.run", error.to_string(), "rendom guide film-scripts"
+        ))
+    };
+    let first = run()?;
+    if first != run()? {
+        let file = scripts.first().map_or_else(|| crate::commands::shown(scene_path), |item| item.file.clone());
+        return Err(Error::new(Failure::Refused, "script.not_same_twice",
+            "two fresh performances produced different bytes", "rendom guide film-scripts").at(file, 1));
+    }
+    Ok(json!({
+        "scripts": scripts.iter().map(|item| &item.file).collect::<Vec<_>>(),
+        "bytes": first.len(),
+        "digest": rendom_core::Digest::of(&first),
+    }))
+}
+
 /// Reads a ready film and exposes how many shot grids were sampled or reused.
 pub fn performed_file(
     path: &Path, explicit_time: Option<&Path>, usage: &str,
@@ -616,11 +740,13 @@ pub fn performed_file(
     let (loaded, time) = read_film(path, explicit_time, usage)?;
     let folder = folder_of(path);
     if !needs_performance(&loaded.scene) || std::env::var_os("RENDOM_FARM_FROZEN").is_some() {
-        return snapshot(&loaded.scene, &time.time, folder, Some(path)).map(|snapshot| (snapshot, Default::default()));
+        return snapshot(&loaded.scene, &time.time, folder, Some(path))
+            .map(|snapshot| (snapshot.with_inputs(vec![path.to_owned(), time.path]), Default::default()));
     }
     let draft = draft(&loaded.scene, &time.time, folder, Some(path))?;
     let solid = rendom_solid::Solid::prepare_draft(&draft)?;
-    perform(draft, &solid, Some(path))
+    let (snapshot, stored) = perform(draft, &solid, Some(path))?;
+    Ok((snapshot.with_inputs(vec![time.path]), stored))
 }
 
 /// Builds the same film for a preview or status check without updating the performance cache.
@@ -635,8 +761,11 @@ pub fn preview_file(
     } else {
         let draft = draft(&loaded.scene, &time.time, folder, Some(path))?;
         let solid = rendom_solid::Solid::prepare_draft(&draft)?;
-        rendom_act::preview(draft, &solid, &home)?
+        let (draft, scripts) = film_sources(draft)?;
+        rendom_act::preview_with(draft, &solid, &home, |play| direct(play, &scripts, false))?
+            .with_inputs(scripts.into_iter().map(|script| script.path).collect())
     };
+    let snapshot = snapshot.with_inputs(vec![path.to_owned(), time.path.clone()]);
     Ok((snapshot, loaded, time))
 }
 
@@ -648,6 +777,7 @@ pub fn snapshot_file(
 ) -> Result<(Snapshot, Loaded, crate::commands::LoadedTime), Error> {
     let (loaded, time) = read_film(path, explicit_time, usage)?;
     let snapshot = snapshot(&loaded.scene, &time.time, folder_of(path), Some(path))?;
+    let snapshot = snapshot.with_inputs(vec![path.to_owned(), time.path.clone()]);
     Ok((snapshot, loaded, time))
 }
 

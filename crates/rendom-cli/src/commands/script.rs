@@ -20,7 +20,7 @@ const FILE: Arg = Arg {
     about: "The edit script to run against the scene.",
 };
 
-const API: Arg = Arg {
+pub(crate) const API: Arg = Arg {
     name: "--api",
     value: "NUMBER",
     required: false,
@@ -126,7 +126,7 @@ fn invoke(command: &Command, rest: &[String], check: bool) -> Envelope {
     }
 }
 
-fn read_script(file: &str) -> Result<String, Error> {
+pub(crate) fn read_script(file: &str) -> Result<String, Error> {
     let bad_file = |error: std::io::Error| {
         let kind = if error.kind() == std::io::ErrorKind::NotFound {
             Failure::NotFound

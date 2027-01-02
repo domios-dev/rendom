@@ -746,7 +746,8 @@ fn load_live(asked: &Asked, selection: &Selection) -> Result<LiveScene, Error> {
     }
     let folder = asked.scene.parent().filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let snapshot = load::snapshot(&loaded.scene, &time.time, folder, Some(&asked.scene))?;
+    let snapshot = load::snapshot(&loaded.scene, &time.time, folder, Some(&asked.scene))?
+        .with_inputs(vec![time.path.clone()]);
     let film = snapshot.film();
     if let Some(err) = Error::all(quality.check(film.scene)) {
         return Err(err);

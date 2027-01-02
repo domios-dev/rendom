@@ -158,10 +158,10 @@ impl<'a> Look<'a> {
             let dense = look.values.iter().find(|(key, _)| key.as_str() == "dense");
             let track = format!("{name}.dense");
             dense.is_none_or(|(_, value)| value[0] > 0.0)
-                || scene.tracks.keys().any(|key| key.as_str() == track)
+                || self.film.has_track(&track)
         });
         let mut s = with_library(template)
-            .define("SHAFTS", u32::from(has_shafts(scene)))
+            .define("SHAFTS", u32::from(has_shafts(scene, self.film.resolved)))
             .define("SHAPES", shapes)
             .define("REFLECTED_LAYER_FOG", u32::from(reflected_layer_fog))
             .define("FILM_LIGHT", u32::from(scene.film.light.is_some()))
@@ -236,14 +236,14 @@ impl<'a> Look<'a> {
                     let bounces = look.values.iter().find(|(key, _)| key.as_str() == "bounces");
                     let track = format!("{name}.bounces");
                     bounces.is_none_or(|(_, value)| value[0] > 0.0)
-                        || scene.tracks.keys().any(|key| key.as_str() == track)
+                        || self.film.has_track(&track)
                 })
     }
 
     /// Can this scene use the Fast key shaft columns at any moment?
     pub fn fast_key_shafts(&self) -> bool {
         let scene = self.film.scene;
-        has_shafts(scene)
+        has_shafts(scene, self.film.resolved)
             && scene.looks.values().any(|look| look.kind.as_str() == "light.key")
             && scene
                 .objects
@@ -262,7 +262,7 @@ impl<'a> Look<'a> {
                     .any(|(k, v)| k.as_str() == "clear" && v.iter().any(|x| *x > 0.0))
                     || {
                         let track = format!("{name}.clear");
-                        scene.tracks.keys().any(|k| k.as_str() == track)
+                        self.film.has_track(&track)
                     })
         })
     }
@@ -277,7 +277,7 @@ impl<'a> Look<'a> {
                     .is_ok_and(|b| b.own.key.size > 1.0)
                     || {
                         let track = format!("{name}.size");
-                        scene.tracks.keys().any(|key| key.as_str() == track)
+                        self.film.has_track(&track)
                     }
             }
             _ => false,

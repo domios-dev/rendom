@@ -149,7 +149,7 @@ impl FrameInputs<'_> {
             ..self.scene.clone()
         };
         let wakes = if rows.is_some() && self.quality.way == crate::Way::Fast
-            && rendom_look::uses_volumetric_air(self.scene)
+            && rendom_look::uses_volumetric_air(self.scene, Some(film))
         {
             Some(WakeMeshes::read(film)?)
         } else {
@@ -263,7 +263,7 @@ impl FrameInputs<'_> {
         }
         // whether light is baked depends on the tracks one frame before and after, and on nothing else of them
         let near = wants_bake(light, &first)
-            && (changes_near(asked, frame, &first, dawn_track(light).as_ref())
+            && (changes_near(asked, frame, &first, dawn_track(light, Some(film)).as_ref())
                 || !self.pictures.stand(self.scene, time, frame)?);
         // the last pass holds some of its values since the last even frame, but not from before a cut
         let held = light.film.picture.as_ref().map(|_| {
@@ -988,7 +988,7 @@ mod performance_identity_tests {
             "kind": "air.fog",
             "values": {"froxel": 1.0, "density": 0.02},
         })).unwrap());
-        assert!(rendom_look::uses_volumetric_air(&scene));
+        assert!(rendom_look::uses_volumetric_air(&scene, None));
 
         let make_rows = |offset: f32| {
             let count = (time.end.0 / 400 + 1) as usize;

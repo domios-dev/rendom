@@ -324,7 +324,7 @@ impl<'a> Fast<'a> {
         let air_features = air::AirFeatures {
             key_shafts: look.fast_key_shafts(),
             cold_columns: look.fast_cold_fog(),
-            volumetric: rendom_look::uses_volumetric_air(scene),
+            volumetric: rendom_look::uses_volumetric_air(scene, Some(film)),
             light_grid: use_light_grid,
             spot_beams: has_spot_beams,
         };

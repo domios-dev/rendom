@@ -192,6 +192,13 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/script.png"),
     },
     Topic {
+        name: "film-scripts",
+        section: "scenes",
+        summary: "Direct movement, light, and camera timing with Luau",
+        markdown: include_str!("../../../docs/guide/film-scripts.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/acts.png"),
+    },
+    Topic {
         name: "together",
         section: "scenes",
         summary: "Several at once in one scene: names, conflicts, holds, log, undo",

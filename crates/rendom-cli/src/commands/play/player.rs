@@ -68,6 +68,10 @@ struct SceneInfo {
 }
 
 impl SceneInfo {
+    fn watch_paths(&self) -> Vec<PathBuf> {
+        self.shaders.iter().chain(self.snapshot.inputs()).cloned().collect()
+    }
+
     fn source(&self) -> &rendom_scene::Scene {
         self.snapshot.film().scene
     }
@@ -1319,6 +1323,13 @@ impl Displayed {
     }
 }
 
+fn script_error(error: &Error, scene: &rendom_scene::Scene) -> bool {
+    error.code.starts_with("script.") || error.place.as_ref().is_some_and(|place| {
+        place.file.ends_with(".luau")
+            || scene.scripts.iter().any(|script| script.file() == place.file)
+    })
+}
+
 fn save_error(error: &Error, path: &str) -> String {
     let place = error.place.as_ref().map_or_else(
         || path.to_owned(),
@@ -1738,7 +1749,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     {
         log("play", FAST_NEEDS_MODELS);
     }
-    together.follow_shaders(scene.shaders.clone());
+    together.follow_files(scene.watch_paths());
     let mut displayed = Displayed {
         picture: opened.picture.clone(),
         latest: opened.picture,
@@ -1809,6 +1820,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let mut reload_names = Vec::new();
     let mut settings_pending = false;
     let mut status = None;
+    let mut script_status = None;
     let mut save_failed: Option<String> = None;
     let mut pending: Option<Pending> = None;
     let mut draining = Vec::new();
@@ -2016,11 +2028,13 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     || (live_scale - displayed.scale).abs() > 0.001)
             {
                 let has_error = status.is_some()
+                    || script_status.is_some()
                     || save_failed.is_some()
                     || port_note.is_some()
                     || scene.missing_edits.is_some();
                 let line = status
                     .as_deref()
+                    .or(script_status.as_deref())
                     .or(save_failed.as_deref())
                     .or(port_note.as_deref())
                     .or(scene.missing_edits.as_deref())
@@ -2131,6 +2145,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             scene.quality.size,
             scene.has_distance,
             status.is_some()
+                || script_status.is_some()
                 || save_failed.is_some()
                 || port_note.is_some()
                 || scene.missing_edits.is_some()
@@ -3770,6 +3785,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         Ok(mut opened) => {
                             stats.reloads += u64::from(!opening.changed.is_empty());
                             status = None;
+                            script_status = None;
                             let old_scene = std::mem::replace(&mut scene, opened.scene);
                             let edited = opening.edits.steps != confirmed_edits.steps;
                             if !opening.pose_preview
@@ -3789,7 +3805,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                     now,
                                 );
                             }
-                            together.follow_shaders(scene.shaders.clone());
+                            together.follow_files(scene.watch_paths());
                             if let Some(wait) = pending.take()
                                 && let Some(ref stop) = wait.cancel
                             {
@@ -3897,7 +3913,11 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                     opening.changed.first().map_or("scene", String::as_str),
                                 );
                                 log("play", format!("save error [{}]: {line}", error.code));
-                                status = Some(line);
+                                if script_error(&error, scene.source()) {
+                                    script_status = Some(line);
+                                } else {
+                                    status = Some(line);
+                                }
                             }
                             repaint = true;
                         }
@@ -4065,6 +4085,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         let track_drag_line = input.track_drag_status().map(str::to_owned);
         let line = status
             .as_deref()
+            .or(script_status.as_deref())
             .or(save_failed.as_deref())
             .or(port_note.as_deref())
             .or(scene.missing_edits.as_deref())
@@ -4158,6 +4179,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         };
 
         let has_error = status.is_some()
+            || script_status.is_some()
             || save_failed.is_some()
             || port_note.is_some()
             || scene.missing_edits.is_some();

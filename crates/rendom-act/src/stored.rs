@@ -136,8 +136,7 @@ pub struct Stored {
 
 /// Reads a current performance if one exists, otherwise performs without publishing files.
 pub fn preview(draft: Draft, solid: &Solid, folder: &Path) -> Result<Snapshot, Error> {
-    crate::require_authored(&draft)?;
-    preview_with(draft, solid, folder, |_| Ok(()))
+    preview_with(draft, solid, folder, |play| crate::require_authored(&play.draft))
 }
 
 /// Previews a script-directed draft without writing a cache.
@@ -178,8 +177,7 @@ pub fn perform_cached(
     solid: &Solid,
     folder: &Path,
 ) -> Result<(Snapshot, Stored), Error> {
-    crate::require_authored(&draft)?;
-    perform_cached_with(draft, solid, folder, |_| Ok(()))
+    perform_cached_with(draft, solid, folder, |play| crate::require_authored(&play.draft))
 }
 
 /// Directs a draft on a cache miss, after its authored acts and before making the shot rows.

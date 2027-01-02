@@ -2,7 +2,7 @@
 //! sheets (`--knob <thing>.<knob> --at T`, low / default / high side by side without changing
 //! the scene).
 
-use crate::commands::draw::{film_time, open_gpu, render_frames, render_value_at, resolve_frame, resolve_quality};
+use crate::commands::draw::{film_time, open_gpu, render_ready_frames, render_value_at, resolve_frame, resolve_quality};
 use crate::commands::knobs::{
     KnobTarget, ResolvedKnob, TableTint, apply_all_in_memory, choose_samples, detect_table_tints,
     format_setting, knob_multiplied_by_table_colour, resolve_knobs, setting_to_json,
@@ -338,10 +338,8 @@ fn sheet(words: &Words) -> Answer {
         needed.dedup();
         let contact_frames = obtain_contact_frames(
             &needed,
-            scene,
-            &time,
+            film,
             &path,
-            folder,
             &quality,
             frame_dir.as_deref(),
             &strike_by_frame,
@@ -458,10 +456,8 @@ fn sheet(words: &Words) -> Answer {
 
     let contact_frames = obtain_contact_frames(
         &indices,
-        scene,
-        &time,
+        film,
         &path,
-        folder,
         &quality,
         frame_dir.as_deref(),
         &strike_by_frame,
@@ -529,9 +525,9 @@ fn run_knob_sheet(words: &Words) -> Answer {
             .time
             .strikes)
     })?;
-    let time = film_time(&path, explicit_time.as_deref(), words.usage, &base_loaded.scene)?;
+    let authored_time = film_time(&path, explicit_time.as_deref(), words.usage, &base_loaded.scene)?;
     let folder = path.parent().unwrap_or_else(|| Path::new("."));
-    let snapshot = load::snapshot(&base_loaded.scene, &time, folder, Some(&path))?;
+    let snapshot = load::snapshot(&base_loaded.scene, &authored_time, folder, Some(&path))?;
     let film = snapshot.film();
     let time = film.time;
     let frame_idx = resolve_frame(at_raw, time)?;
@@ -542,7 +538,7 @@ fn run_knob_sheet(words: &Words) -> Answer {
 
     for choice in &chosen.samples {
         let candidate = apply_all_in_memory(&written, &resolved_list, &choice.setting);
-        let (frame, _) = render_value_at(&gpu, &candidate, &path, &time, &quality, frame_idx)?;
+        let (frame, _) = render_value_at(&gpu, &candidate, &path, &authored_time, &quality, frame_idx)?;
         let color = frame
             .color()
             .ok_or_else(|| {
@@ -1130,10 +1126,8 @@ fn frame_height_share(
 
 fn obtain_contact_frames(
     indices: &[u32],
-    scene: &rendom_scene::Scene,
-    time: &FilmTime,
+    film: rendom_scene::Film<'_>,
     scene_path: &Path,
-    folder: &Path,
     quality: &rendom_render::Quality,
     frame_dir: Option<&Path>,
     strike_by_frame: &BTreeMap<u32, String>,
@@ -1158,7 +1152,7 @@ fn obtain_contact_frames(
     }
     if !missing.is_empty() {
         let gpu = open_gpu()?;
-        let rendered = render_frames(&gpu, scene, time, scene_path, folder, quality, &missing)?;
+        let rendered = render_ready_frames(&gpu, film, scene_path, quality, &missing)?;
         for (idx, frame) in missing.into_iter().zip(rendered) {
             let img = frame
                 .color()
@@ -1179,7 +1173,7 @@ fn obtain_contact_frames(
     let mut out = Vec::with_capacity(indices.len());
     for &idx in indices {
         let img = loaded_map.get(&idx).expect("frame loaded or rendered").clone();
-        let secs = time.rate.frame_to_tick(i64::from(idx)).seconds();
+        let secs = film.time.rate.frame_to_tick(i64::from(idx)).seconds();
         let strike = strike_by_frame.get(&idx).cloned();
         out.push(ContactFrame::new(img, idx, secs, strike));
     }
