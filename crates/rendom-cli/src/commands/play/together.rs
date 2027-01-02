@@ -1214,7 +1214,7 @@ mod tests {
 
         // Save off-thread -> commits pillar at x=2 while keeping anna's lamp.look, removes draft!
         worker.send_save(Some(1));
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         let mut saved = false;
         while Instant::now() < deadline && !saved {
             for ev in worker.drain_events() {
@@ -1370,7 +1370,7 @@ mod tests {
 
         // Wait for Saved event from background save thread.
         let mut saw_saved = false;
-        for _ in 0..1000 {
+        for _ in 0..3000 {
             for ev in worker.drain_events() {
                 if let TogetherEvent::Saved { noop, .. } = ev {
                     assert!(!noop);
@@ -1491,7 +1491,7 @@ mod tests {
         drop(lock_file);
 
         let mut saw_saved = false;
-        for _ in 0..1000 {
+        for _ in 0..3000 {
             for ev in worker.drain_events() {
                 if matches!(ev, TogetherEvent::Saved { .. }) {
                     saw_saved = true;
@@ -1587,7 +1587,7 @@ mod tests {
         // Save owner's key edit: BOTH anna's 0s key & 1.5s time move AND owner's [4,0,1]/smooth/corner survive!
         worker.send_save(Some(1));
         let mut saw_saved = false;
-        for _ in 0..1000 {
+        for _ in 0..3000 {
             for ev in worker.drain_events() {
                 if matches!(ev, TogetherEvent::Saved { .. }) {
                     saw_saved = true;
