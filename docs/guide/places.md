@@ -33,4 +33,4 @@ Run `rendom guide places --picture` to write `places.png` from the example above
 
 ## Usual mistake
 
-- Fixing one axis twice (`place.twice`) or overlapping another object (`place.overlap`): `gap=0` touches cleanly; list intentional cuts in `into`.
+- Fixing one axis twice (`place.twice`) or overlapping another object (`place.overlap`): `gap=0` touches cleanly; list intentional cuts in `into`. The check compares whole boxes, empty space of a mesh included: a lamp frame around its bulb needs `into=["bulb"]`.

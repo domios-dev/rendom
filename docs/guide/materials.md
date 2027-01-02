@@ -25,7 +25,7 @@ rendom frame --scene scene.json --at 0f
 
 All surface kinds and presets: `rendom guide list materials` and `rendom guide list presets`.
 
-With `"film": {"rules": 2}`, Fast reflects nearby geometry on polished metal, wet stone, water and clear screens. Set `material.metal` roughness near `0.03` for a sharp mirror. The reflection blends into the room's baked diffuse light or visible sky between roughness `0.25` and `0.45`. Use `--view mirrors` with `--quality fast` to see the reflected contribution on its own.
+With `"film": {"rules": 2}`, Fast reflects nearby geometry on polished metal, wet stone, water and clear screens. For a sharp mirror give `material.metal` `"roughness":0.03,"roughness_spread":0,"scale":0,"hammer_depth":0`: its defaults are forged iron. To show something that stands outside the picture, reflect the camera's place across the mirror plane and put the object on a line from there through the mirror. The reflection blends into the room's baked diffuse light or visible sky between roughness `0.25` and `0.45`. Use `--view mirrors` with `--quality fast` to see the reflected contribution on its own.
 
 ## Picture
 
@@ -33,4 +33,4 @@ Run `rendom guide materials --picture` to write `materials.png` from the example
 
 ## Usual mistake
 
-- Spelling `color` instead of `colour` (`look.unknown_value`), or putting `snow` on a flat roof above eye level where the camera cannot see it.
+- Spelling `color` instead of `colour`, or giving `rock` a `colour` (it has `colour_light` and `colour_dark`; `rendom guide list materials rock` names the knobs of one kind) (`look.unknown_value`), or putting `snow` on a flat roof above eye level where the camera cannot see it.

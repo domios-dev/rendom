@@ -30,7 +30,7 @@ rendom frame --scene scene.json --at 0f
 
 ## Five values
 
-- Root keys: `schema` (`"rendom.scene/1"`), `name`, `frame` (`[1080, 1920]`), `seed`, `objects`, `shots`, optional `groups`, `looks`, `tracks`, `film`, `parts`, `speed`, `models`.
+- Root keys: `schema` (`"rendom.scene/1"`), `name`, `frame` (`[width, height]`: `[1080, 1920]` upright, `[1920, 1080]` wide, any other shape too), `seed`, `objects`, `shots`, optional `groups`, `looks`, `tracks`, `film`, `parts`, `speed`, `models`.
 - `build.kind` & `build.set`: `"mesh"`, `"copies"`, `"plane"`, `"volume"`, `"field"` (`rendom guide shapes`; shape values go under `build.set`, e.g. `tower.build.set.crenels 0`).
 - `scene new` & placement: starts with `ground` plus `sun`/`earth`; with `on=`, `at` takes `[x,y]`; add `hangs="reason"` when placed above `ground`.
 - `scene set` & `size_reason`: `scene set` applies all-or-nothing; pass `size_reason="headland"` when an object exceeds its class size bounds.
