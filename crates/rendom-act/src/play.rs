@@ -7,7 +7,7 @@ use rendom_scene::{
     Act, Base, BaseStep, Build, Channel, Deed, Draft, Ease, Goal, Layer, Object, ObjectState,
     Performance, PerformanceNotes, Performed, Snapshot, WorldBox, WriterSpan, act_strikes,
 };
-use rendom_solid::{Capsule, Solid, What};
+use rendom_solid::{Capsule, Route, RouteBlock, Solid, What};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -108,6 +108,26 @@ impl Bounds {
             high: std::array::from_fn(|axis| self.high[axis].max(other.high[axis])),
         }
     }
+}
+
+fn blocked(object: &Object, hit: RouteBlock) -> Error {
+    refused(
+        "act.blocked",
+        format!("{} meets {} at {:?}", object.name, hit.thing, hit.place),
+        "add a by waypoint around the obstacle or increase the stop distance",
+    )
+}
+
+fn capsule_for(space: WorldBox) -> (Capsule, f32) {
+    let half = space
+        .corners()
+        .into_iter()
+        .map(|corner| sub(corner, space.middle))
+        .fold([0.0_f32; 3], |a, b| {
+            std::array::from_fn(|axis| a[axis].max(b[axis].abs()))
+        });
+    let radius = length([half[0], half[1], 0.0]);
+    (Capsule { radius, height: (2.0 * half[2]).max(2.0 * radius) }, half[2])
 }
 
 struct RouteRead {
@@ -387,6 +407,16 @@ impl<'s> Play<'s> {
                 if metres > *stop {
                     points.push(add(target, scale(toward, -*stop / metres)));
                 }
+                if by.is_empty() && points.len() == 2 {
+                    let (body, _) = capsule_for(self.box_at(subject, starts)?);
+                    match rendom_solid::route(points[0], points[1], body.radius, |from, to| {
+                        self.check_path(subject, starts, &[from, to], &mut held, &mut route_read)
+                            .map(|(_, hit)| hit)
+                    })? {
+                        Route::Clear(route) => points = route,
+                        Route::Blocked(hit) => return Err(blocked(subject, hit)),
+                    }
+                }
                 let sharp = rounded(&points, 0.0);
                 let mut trims = [0.18, 0.045, 0.0].into_iter();
                 // Take the largest bend cleared by the same rigid sweep used on straights.
@@ -399,11 +429,9 @@ impl<'s> Play<'s> {
                     };
                     let bend = route.iter().map(|(point, _)| *point).collect::<Vec<_>>();
                     match self.check_path(subject, starts, &bend, &mut held, &mut route_read) {
-                        Err(error)
-                            if error.code == "act.blocked"
-                                && trim > 0.0
-                                && route.len() > sharp.len() => {}
-                        result => break (route, result?),
+                        Ok((_, Some(_))) if trim > 0.0 && route.len() > sharp.len() => {}
+                        Ok((_, Some(hit))) => return Err(blocked(subject, hit)),
+                        result => break (route, result?.0),
                     }
                 };
                 omissions = omitted;
@@ -680,24 +708,13 @@ impl<'s> Play<'s> {
         points: &[Vec3],
         held: &mut BTreeSet<Name>,
         checked: &mut Vec<Bounds>,
-    ) -> Result<BTreeSet<Name>, Error> {
+    ) -> Result<(BTreeSet<Name>, Option<RouteBlock>), Error> {
         if points.len() <= 1 {
-            return Ok(BTreeSet::new());
+            return Ok((BTreeSet::new(), None));
         }
-        let space = self.box_at(object, tick)?;
-        let half = space
-            .corners()
-            .into_iter()
-            .map(|corner| sub(corner, space.middle))
-            .fold([0.0_f32; 3], |a, b| {
-                std::array::from_fn(|axis| a[axis].max(b[axis].abs()))
-            });
-        let radius = length([half[0], half[1], 0.0]);
-        let body = Capsule {
-            radius,
-            height: (2.0 * half[2]).max(2.0 * radius),
-        };
-        let foot = |point| add(point, [0.0, 0.0, -half[2]]);
+        let (body, half_height) = capsule_for(self.box_at(object, tick)?);
+        let radius = body.radius;
+        let foot = |point| add(point, [0.0, 0.0, -half_height]);
         let parts: Vec<_> = points
             .windows(2)
             .map(|pair| {
@@ -743,7 +760,7 @@ impl<'s> Play<'s> {
             }
         }
         if candidates.is_empty() {
-            return Ok(left_out);
+            return Ok((left_out, None));
         }
         let bodies: Vec<_> = (0..objects.len())
             .map(|row| {
@@ -766,18 +783,16 @@ impl<'s> Play<'s> {
                 if let Some(hit) =
                     here.sweep(body, foot(pair[0]), foot(pair[1]), What::Only(&other.name))?
                 {
-                    return Err(refused(
-                        "act.blocked",
-                        format!(
-                            "{} meets {} at {:?}",
-                            object.name, other.name, hit.touch.place
-                        ),
-                        "add a by waypoint around the obstacle or increase the stop distance",
-                    ));
+                    return Ok((left_out, Some(RouteBlock {
+                        thing: other.name.clone(),
+                        place: hit.touch.place,
+                        low: bounds.low,
+                        high: bounds.high,
+                    })));
                 }
             }
         }
-        Ok(left_out)
+        Ok((left_out, None))
     }
 
     pub(crate) fn object(&self, who: &Name) -> Result<&Object, Error> {

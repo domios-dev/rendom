@@ -514,6 +514,14 @@ fn route_reads_order_stands_first_and_warn_about_later_blockers() {
         json!({"name":"lamp_faces","who":"lamp","do":"stand","from":0}),
     ];
     three_orders(|order| {
+        let film = perform_scene(&with_order(&raw, &acts, order)).unwrap();
+        let arrives = film.strike("to_lamp.ends").unwrap();
+        let state = film.film().state_at(Tick(arrives.0 / 2)).unwrap();
+        let position = state.object("box").unwrap().pose.base.unwrap().place;
+        assert!(position[1].abs() > 0.3, "{position:?}");
+    });
+    acts[0]["by"] = json!([[1.5, 0, 0.2]]);
+    three_orders(|order| {
         let fault = perform_scene(&with_order(&raw, &acts, order)).unwrap_err();
         assert_eq!(fault.code, "act.blocked");
         assert!(fault.message.contains("stone"));

@@ -20,6 +20,8 @@
 //! ```
 
 mod mesh;
+mod route;
+pub use route::{Route, RouteBlock, route};
 pub use sweep::{Capsule, Hit};
 mod sweep;
 
