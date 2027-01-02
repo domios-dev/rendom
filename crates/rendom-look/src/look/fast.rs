@@ -11,7 +11,7 @@ use rendom_gpu::{Format, ImageDesc};
 use rendom_graph::{BufferId, Graph, ImageId};
 use rendom_motion::card_air::{FogAir, FogGrid};
 use rendom_shader::ShaderSource;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt::Write};
 use std::sync::Arc;
 
 impl<'a> Look<'a> {
@@ -106,6 +106,51 @@ impl<'a> Look<'a> {
             });
         }
         Ok(out)
+    }
+
+    /// Adds the same authored surfaces used by the direct passes to reflected hit evaluation.
+    pub fn fast_reflected_surfaces(&self, mut source: ShaderSource) -> Result<ShaderSource, Error> {
+        let scene = self.film.scene;
+        source = source
+            .define("HAS_OVERPAINT", u32::from(self.meshes.has_overpaint))
+            .define("STYLE_OVERPAINT", u32::from(scene.film.picture.is_some()))
+            .define("REFLECTED_FILM_SURFACES", self.film_looks.len());
+        if self.film_looks.is_empty() {
+            return Ok(source);
+        }
+        let mut includes = String::new();
+        let mut cases = String::new();
+        for (index, name) in self.film_looks.iter().enumerate() {
+            let look = &scene.looks[name];
+            let path = self.film.folder.join(look.surface.as_deref().unwrap_or_default());
+            let module = format!("mirror_surface_names_{index}");
+            let names = (self.film.names)(scene, Some(look), &path, self.film.folder)?;
+            let numbers = names
+                .text
+                .replace("module names;", &format!("module {module};"))
+                .replace("film_values", &format!("mirror_surface_{index}_film_values"))
+                .replace("piece_values_", &format!("mirror_surface_{index}_piece_values_"));
+            source = source
+                .with_file(&format!("{module}.slang"), numbers)
+                .include_dir(path.parent().unwrap_or(self.film.folder));
+            let include = include(&path);
+            writeln!(
+                includes,
+                "namespace mirror_surface_{index} {{\n#define names {module}\n{include}#undef names\n}}"
+            )
+            .unwrap();
+            let family = Family::Film(index as u32).number();
+            writeln!(
+                cases,
+                "case {family}u: return mirror_surface_{index}::film_surface(hit, pixel, moment_here());"
+            )
+            .unwrap();
+        }
+        let dispatch = format!(
+            "{includes}\nSurface reflectedFilmSurface(uint family, Hit hit, float pixel)\n\
+             {{\n    switch (family) {{\n{cases}    }}\n    return plainSurface(hit.colour, 0.6, hit.normal);\n}}\n"
+        );
+        Ok(source.with_file("mirror_film_surfaces.slang", dispatch))
     }
 
     /// Adds the look shader library and optional `FOG_WIND` define (without unrelated `shade.slang` defines).
