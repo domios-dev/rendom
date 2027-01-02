@@ -1405,6 +1405,7 @@ fn solver_version_tracks_the_golden_walk_rows() {
         5 => "550818b477f5ebe2ff83e80b75195a8e51e05afcff2efeb0ac21926945b3fc93",
         6 => "550818b477f5ebe2ff83e80b75195a8e51e05afcff2efeb0ac21926945b3fc93",
         7 => "16780c921eefb56b9534566c92758c358fe48ddf25e977ce8372081ce3aba351",
+        8 => "cbc38ab246de8699bca2b768e3c9b10d1cedfb58d1bbf7bb3685f987fb1e113b",
         version => panic!("missing golden rows for performer version {version}"),
     };
     assert_eq!(digest, expected, "increment the solver version when existing walks change");
@@ -1706,4 +1707,282 @@ fn a_u_shaped_wall_accepts_a_checked_escape_or_names_its_obstruction() {
             assert!(error.next.contains("waypoint"));
         }
     }
+}
+
+fn scaled_actor_scene(hero_path: Option<&Path>, scale: f32) -> (Value, std::path::PathBuf, f32) {
+    let (mut raw, mut folder) = traveller_walk_scene();
+    raw["shots"][0]["to"] = json!(60.0);
+    raw["objects"].as_array_mut().unwrap().truncate(2);
+    raw["objects"][1]["size"] = json!([60, 60, 0.2]);
+    let mut half_height = 0.9835_f32;
+    if let Some(path) = hero_path {
+        folder = path.parent().unwrap().to_path_buf();
+        let digest = rendom_mesh::digest(&rendom_mesh::Bytes::read(path).unwrap());
+        half_height = 1.8135 * 0.5;
+        raw["objects"][0]["build"] = json!({
+            "kind": "mesh",
+            "file": path.file_name().unwrap().to_str().unwrap(),
+            "digest": digest,
+        });
+        raw["objects"][0]["yaw"] = json!(-90);
+        raw["objects"][0]["size"] = json!([0.8867, 0.4488, 1.8135]);
+    }
+    raw["objects"][0]["class"] = json!("free");
+    raw["objects"][0]["size_reason"] = json!("measured actor");
+    for axis in 0..3 {
+        let value = raw["objects"][0]["size"][axis].as_f64().unwrap() as f32 * scale;
+        raw["objects"][0]["size"][axis] = json!(value);
+    }
+    raw["objects"][0]["at"][2] = json!(half_height * scale);
+    (raw, folder, half_height * scale)
+}
+
+fn walk_rows(
+    raw: &Value,
+    folder: &Path,
+) -> Result<(Vec<rendom_scene::Pose>, Tick), rendom_core::Error> {
+    let draft = traveller_walk_draft(raw, folder);
+    let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+    let snapshot = crate::perform(draft, &solid)?;
+    let film = snapshot.film();
+    let actor = film.scene.object("body").unwrap();
+    let end = snapshot.strike("crosses.ends").unwrap();
+    let poses = (0..=end.0 + 4800)
+        .step_by(rendom_scene::ROW_STEP.0 as usize)
+        .map(|tick| film.pose_at(actor, Tick(tick)).unwrap())
+        .collect();
+    Ok((poses, end))
+}
+
+fn assert_steady_pelvis_speed(hero_path: Option<&Path>) {
+    let label = if hero_path.is_some() { "hero" } else { "traveller" };
+    let mut failures = Vec::new();
+    for pace in [None, Some(0.8_f32), Some(1.2), Some(1.6)] {
+        let (mut raw, folder, half_height) = scaled_actor_scene(hero_path, 1.0);
+        raw["acts"][0]["to"] = json!([8.0, 0.0, half_height]);
+        if let Some(speed) = pace {
+            raw["acts"][0]["pace"] = json!(speed);
+        }
+        let (poses, end) = walk_rows(&raw, &folder).unwrap_or_else(|e| {
+            panic!("{label} pace {pace:?} refused: {} {}", e.code, e.message)
+        });
+        let n = poses.len();
+        let speeds: Vec<f32> = poses
+            .windows(2)
+            .map(|pair| {
+                (pair[1].base.unwrap().place[0] - pair[0].base.unwrap().place[0]) * 120.0
+            })
+            .collect();
+        let (from, to) = (n * 2 / 5, n * 3 / 5);
+        let middle = &speeds[from..to];
+        let mean = middle.iter().sum::<f32>() / middle.len() as f32;
+        let low = middle.iter().copied().fold(f32::MAX, f32::min);
+        let high = middle.iter().copied().fold(f32::MIN, f32::max);
+        let z: Vec<f32> = poses[from..to]
+            .iter()
+            .map(|pose| pose.base.unwrap().place[2])
+            .collect();
+        let bob = z.iter().copied().fold(f32::MIN, f32::max)
+            - z.iter().copied().fold(f32::MAX, f32::min);
+        eprintln!(
+            "steady {label} pace {pace:?}: {:.2} s, mean {mean:.3} m/s, low {low:.3}, high {high:.3}, bob {:.1} mm",
+            end.seconds(),
+            bob * 1000.0
+        );
+        if low < mean * 0.85 || high > mean * 1.15 {
+            failures.push(format!(
+                "{label} pace {pace:?}: steady forward speed [{low:.3}, {high:.3}] outside +/-15% of mean {mean:.3}"
+            ));
+        }
+        if pace.is_none() && hero_path.is_none() && (low < 0.39 || high > 0.41) {
+            failures.push(format!(
+                "traveller default pace worse than main: [{low:.3}, {high:.3}], bob {:.1} mm",
+                bob * 1000.0
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn pelvis_forward_speed_is_steady_across_paces() {
+    assert_steady_pelvis_speed(None);
+}
+
+#[test]
+#[ignore = "requires the read-only recorded hero asset in RENDOM_TEST_HERO"]
+fn hero_pelvis_forward_speed_is_steady_across_paces() {
+    let path = std::path::PathBuf::from(
+        std::env::var_os("RENDOM_TEST_HERO").expect("set RENDOM_TEST_HERO to hero.glb"),
+    );
+    assert_steady_pelvis_speed(Some(&path));
+}
+
+fn assert_random_walks_stay_within_speed_limits(hero_path: Option<&Path>) {
+    use rendom_core::math::{scale, sub};
+    let mut seed = 0x2545f4914f6cdd1du64;
+    let mut next_f32 = |lo: f32, hi: f32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        lo + (hi - lo) * ((seed >> 40) as f32 / 16777216.0)
+    };
+    let mut ok = 0usize;
+    let mut refused = std::collections::BTreeMap::<String, usize>::new();
+    let mut failures = Vec::new();
+    for i in 0..400 {
+        let use_hero = hero_path.filter(|_| i % 2 == 1);
+        let (mut raw, folder, half_height) = scaled_actor_scene(use_hero, 1.0);
+        let (dist, angle) = (next_f32(0.05, 7.0), next_f32(-3.14, 3.14));
+        let to = [dist * angle.cos(), dist * angle.sin()];
+        raw["acts"][0]["to"] = json!([to[0], to[1], half_height]);
+        let pace = (i % 4 > 1).then(|| next_f32(0.3, 1.6));
+        if let Some(speed) = pace {
+            raw["acts"][0]["pace"] = json!(speed);
+        }
+        if i % 5 == 0 {
+            raw["acts"][0]["by"] =
+                json!([[next_f32(-2.0, 2.0), next_f32(-2.0, 2.0), half_height]]);
+        }
+        match walk_rows(&raw, &folder) {
+            Ok((poses, _)) => {
+                ok += 1;
+                let mut worst_body = (0.0_f32, 0usize, [0.0_f32; 3]);
+                let mut worst_foot = (0.0_f32, 0usize);
+                for (row, pair) in poses.windows(2).enumerate() {
+                    let delta = sub(pair[1].base.unwrap().place, pair[0].base.unwrap().place);
+                    let velocity = scale(delta, 120.0);
+                    let speed = crate::walk::length(velocity);
+                    if speed > worst_body.0 {
+                        worst_body = (speed, row, velocity);
+                    }
+                    for (a, b) in pair[0].goals.iter().zip(&pair[1].goals) {
+                        if a.weight > 0.5 && b.weight > 0.5 {
+                            let v = crate::walk::length(scale(sub(b.target, a.target), 120.0));
+                            if v > worst_foot.0 {
+                                worst_foot = (v, row);
+                            }
+                        }
+                    }
+                }
+                if worst_body.0 > 3.5 || worst_foot.0 > 7.0 {
+                    failures.push(format!(
+                        "walk {i} {} {dist:.2}m@{:.0}deg pace {pace:?} by {}: body {:.2} m/s ({:?}) at {:.3}s, foot {:.2} m/s at {:.3}s",
+                        if use_hero.is_some() { "hero" } else { "traveller" },
+                        angle.to_degrees(),
+                        i % 5 == 0,
+                        worst_body.0,
+                        worst_body.2,
+                        worst_body.1 as f32 / 120.0,
+                        worst_foot.0,
+                        worst_foot.1 as f32 / 120.0,
+                    ));
+                }
+            }
+            Err(error) => {
+                *refused.entry(error.code).or_default() += 1;
+            }
+        }
+    }
+    eprintln!("400 random walks: ok {ok}, refused {refused:?}, jumps {}", failures.len());
+    assert!(ok >= 350, "too many random walks refused: ok {ok}, refused {refused:?}");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn four_hundred_random_walks_stay_below_body_and_foot_speed_limits() {
+    assert_random_walks_stay_within_speed_limits(None);
+}
+
+#[test]
+#[ignore = "requires the read-only recorded hero asset in RENDOM_TEST_HERO"]
+fn four_hundred_random_walks_with_hero_stay_below_body_and_foot_speed_limits() {
+    let path = std::path::PathBuf::from(
+        std::env::var_os("RENDOM_TEST_HERO").expect("set RENDOM_TEST_HERO to hero.glb"),
+    );
+    assert_random_walks_stay_within_speed_limits(Some(&path));
+}
+
+fn assert_scaled_bodies_stay_smooth(hero_path: Option<&Path>) {
+    use rendom_core::math::{scale, sub};
+    let base_height = if hero_path.is_some() { 1.8135_f32 } else { 1.967_f32 };
+    let label = if hero_path.is_some() { "hero" } else { "traveller" };
+    let mut failures = Vec::new();
+    for target_height in [0.3_f32, 0.6, 1.0, base_height, 3.0, 4.5, 5.5, 7.0] {
+        let k = target_height / base_height;
+        let max_body_speed = 3.5 * k.max(0.5);
+        for dist in [2.0_f32, 3.0, 5.0, 9.0, 15.0] {
+            let (mut raw, folder, half_height) = scaled_actor_scene(hero_path, k);
+            raw["acts"][0]["to"] = json!([dist, 0.0, half_height]);
+            if let Ok((poses, _)) = walk_rows(&raw, &folder) {
+                let mut worst = (0.0_f32, 0usize, [0.0_f32; 3]);
+                for (row, pair) in poses.windows(2).enumerate() {
+                    let vel = scale(sub(pair[1].base.unwrap().place, pair[0].base.unwrap().place), 120.0);
+                    let speed = crate::walk::length(vel);
+                    if speed > worst.0 {
+                        worst = (speed, row, vel);
+                    }
+                }
+                if worst.0 > max_body_speed {
+                    failures.push(format!(
+                        "{label} height {target_height:.2}m dist {dist}m: body {:.2} m/s ({:?}) at {:.3}s (limit {max_body_speed:.2})",
+                        worst.0, worst.2, worst.1 as f32 / 120.0
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn scaled_traveller_from_thirty_centimetres_to_seven_metres_stays_smooth() {
+    assert_scaled_bodies_stay_smooth(None);
+}
+
+#[test]
+#[ignore = "requires the read-only recorded hero asset in RENDOM_TEST_HERO"]
+fn scaled_hero_from_thirty_centimetres_to_seven_metres_stays_smooth() {
+    let path = std::path::PathBuf::from(
+        std::env::var_os("RENDOM_TEST_HERO").expect("set RENDOM_TEST_HERO to hero.glb"),
+    );
+    assert_scaled_bodies_stay_smooth(Some(&path));
+}
+
+#[test]
+fn very_short_walks_never_throw_the_foot_or_body() {
+    use rendom_core::math::{scale, sub};
+    let mut failures = Vec::new();
+    for metres in [0.002_f32, 0.01, 0.03, 0.06, 0.10, 0.20, 0.35, 0.50, 0.80] {
+        for pace in [None, Some(0.8_f32), Some(1.2)] {
+            let (mut raw, folder, half_height) = scaled_actor_scene(None, 1.0);
+            raw["acts"][0]["to"] = json!([metres, 0.0, half_height]);
+            if let Some(speed) = pace {
+                raw["acts"][0]["pace"] = json!(speed);
+            }
+            if let Ok((poses, _)) = walk_rows(&raw, &folder) {
+                let mut worst_body = 0.0_f32;
+                let mut worst_foot = 0.0_f32;
+                for pair in poses.windows(2) {
+                    let bv = crate::walk::length(scale(
+                        sub(pair[1].base.unwrap().place, pair[0].base.unwrap().place),
+                        120.0,
+                    ));
+                    worst_body = worst_body.max(bv);
+                    for (a, b) in pair[0].goals.iter().zip(&pair[1].goals) {
+                        if a.weight > 0.5 && b.weight > 0.5 {
+                            let fv = crate::walk::length(scale(sub(b.target, a.target), 120.0));
+                            worst_foot = worst_foot.max(fv);
+                        }
+                    }
+                }
+                if worst_body > 3.5 || worst_foot > 5.0 {
+                    failures.push(format!(
+                        "short {metres}m pace {pace:?}: body {worst_body:.2} m/s, foot {worst_foot:.2} m/s"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

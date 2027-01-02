@@ -1547,14 +1547,21 @@ impl<'s> Play<'s> {
         self.draft.check_writers(Some(&self.strikes), &spans)?;
         self.foot_ends = self.check_plants()?;
         for action in self.actions.values().flatten() {
-            if let Movement::Walk { feet: Some(feet), .. } = &action.movement
-                && feet.speed_ratio() > 1.0
-            {
-                return Err(located(refused(
-                    "act.swing_speed",
-                    format!("{} cannot reach a planned footfall at the clip's swing speed", action.act.who),
-                    "lower the pace or choose closer support",
-                ), action.place.clone()));
+            if let Movement::Walk { feet: Some(feet), .. } = &action.movement {
+                if feet.speed_ratio() > 1.0 {
+                    return Err(located(refused(
+                        "act.swing_speed",
+                        format!("{} cannot reach a planned footfall at the clip's swing speed", action.act.who),
+                        "lower the pace or choose closer support",
+                    ), action.place.clone()));
+                }
+                if feet.body_speed_ratio() > 1.0 {
+                    return Err(located(refused(
+                        "act.body_speed",
+                        format!("{} would move faster than its pelvis speed limit", action.act.who),
+                        "lower the pace or smooth the terrain transition",
+                    ), action.place.clone()));
+                }
             }
         }
         let mut bytes = 0usize;

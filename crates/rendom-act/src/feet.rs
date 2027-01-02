@@ -46,6 +46,7 @@ pub struct Walker {
     pelvis: Arc<Pelvis>,
     stance_lift: f32,
     reach: f32,
+    leg_length: f32,
     max_stride: f32,
     limbs: [Name; 2],
 }
@@ -520,12 +521,14 @@ pub(crate) struct Footwork {
     initial_ground: f32,
     idle_lift: f32,
     stance_lift: f32,
+    leg_length: f32,
     size_ratio: Vec3,
     mesh_middle: Vec3,
     pelvis: Arc<Pelvis>,
     shoes: Arc<[Shoe; 2]>,
     height: Vec<(Tick, f32, f32)>,
     speed_ratio: f32,
+    body_speed_ratio: f32,
     legs: [(Name, Vec<FootStep>); 2],
 }
 
@@ -574,6 +577,7 @@ struct HeightState {
     forward: f32,
     forward_rate: f32,
     vertical: Option<(f32, f32, f32)>,
+    last_place: Option<Vec3>,
 }
 
 impl HeightState {
@@ -583,6 +587,7 @@ impl HeightState {
             forward: 0.0,
             forward_rate: 0.0,
             vertical: None,
+            last_place: None,
         }
     }
 }
@@ -642,6 +647,10 @@ impl WalkStep {
         self.contact.speed_ratio
     }
 
+    pub fn body_speed_ratio(&self) -> f32 {
+        self.contact.body_speed_ratio
+    }
+
     pub fn strength(&self) -> f32 {
         self.contact.step.strength
     }
@@ -653,6 +662,7 @@ struct PlannedContact {
     side: usize,
     phase: Option<(Tick, f32)>,
     speed_ratio: f32,
+    body_speed_ratio: f32,
 }
 
 impl Walker {
@@ -840,15 +850,18 @@ impl Walker {
                     .map(|z| (shoe.idle.floor[0].min(shoe.idle.floor[1]) - z) * scale_z)
             })
             .fold(0.0, f32::max);
-        let reach = (0.20 * space.size[2]).max(0.06);
+        let reach = (0.20 * space.size[2]).max(0.02);
         let pelvis = Pelvis::from_clips(&skeleton, &rig, stand, walk);
         let scaled_length = |a, b| {
             let delta = sub(a, b);
             length(std::array::from_fn(|axis| delta[axis] * space.size[axis] / size[axis]))
         };
-        let max_stride = pelvis.idle.iter().map(|leg| {
-            0.92 * (scaled_length(leg.hip, leg.knee) + scaled_length(leg.knee, leg.ankle))
-        }).fold(f32::INFINITY, f32::min);
+        let leg_length = pelvis
+            .idle
+            .iter()
+            .map(|leg| scaled_length(leg.hip, leg.knee) + scaled_length(leg.knee, leg.ankle))
+            .fold(f32::INFINITY, f32::min);
+        let max_stride = 0.92 * leg_length;
         Ok(Some(Self {
             stand: stand as u32,
             walk: walk as u32,
@@ -866,6 +879,7 @@ impl Walker {
             pelvis: Arc::new(pelvis),
             stance_lift,
             reach,
+            leg_length,
             max_stride,
             limbs,
         }))
@@ -914,8 +928,12 @@ impl Walker {
             .max(1.0) as usize
     }
 
+    fn body_scale(&self) -> f32 {
+        (self.leg_length / 0.82).max(0.05)
+    }
+
     fn captured_stride(&self) -> f32 {
-        self.step_m.clamp(0.06, self.reach)
+        self.step_m.clamp(0.06 * self.body_scale().min(1.0), self.reach)
     }
 
     pub(crate) fn captured_pace_limit(&self, distance: f32) -> f32 {
@@ -930,6 +948,14 @@ impl Walker {
 
     pub fn fastest_pace(&self) -> f32 {
         self.max_stride * self.phase_step.recip().max(MAX_CADENCE)
+    }
+
+    pub fn fastest_pace_for(&self, distance: f32) -> f32 {
+        if distance <= 0.0 {
+            return f32::INFINITY;
+        }
+        let cadence_limit = self.phase_step.recip().max(MAX_CADENCE);
+        distance.min(self.max_stride) * cadence_limit
     }
 
     fn preferred_stride(&self, pace: f32) -> f32 {
@@ -966,17 +992,21 @@ impl Walker {
         }
         let distance = walk.motion(ends).distance;
         let pace = walk.peak_speed();
-        if pace > self.fastest_pace() {
+        let pace_limit = self.fastest_pace_for(distance);
+        if pace > pace_limit * 1.0001 {
             return Err(refused(
                 "act.pace_too_fast",
-                format!("the walk requests {pace} m/s; this leg reach and cadence allow at most {:.3} m/s",
-                    (self.fastest_pace() * 1000.0).floor() / 1000.0),
+                format!(
+                    "the walk requests {pace:.3} m/s; this leg reach and cadence allow at most {:.3} m/s",
+                    (pace_limit * 1000.0).floor() / 1000.0
+                ),
                 "lower the requested pace",
             ));
         }
+        let cadence_limit = self.phase_step.recip().max(MAX_CADENCE);
+        let max_cadence_scale = (self.phase_step * cadence_limit).max(1.0);
         let faster = pace > self.captured_pace_limit(distance) * 1.0001;
         let steps = if faster {
-            let cadence_limit = self.phase_step.recip().max(MAX_CADENCE);
             let stride = self.preferred_stride(pace);
             let wanted = (distance / stride).round();
             let least = (distance / self.max_stride).ceil().max(1.0);
@@ -986,7 +1016,7 @@ impl Walker {
             self.steps_for(distance)
         };
         let intervals = (steps as f32 - 1.0 + 2.0 * EDGE_STEP).max(1.0);
-        let distance_step = (distance / intervals).max(0.01);
+        let distance_step = (distance / intervals).max(1.0e-4);
         if steps > 14_400 {
             return Err(refused(
                 "act.too_long",
@@ -994,13 +1024,20 @@ impl Walker {
                 "split the walk",
             ));
         }
+        let body_scale = self.body_scale();
         let ground =
             |here: &Here<'_>, place: Vec3, rise: f32, drop: f32| -> Result<Option<Touch>, Error> {
                 here.ground_below(add(place, [0.0, 0.0, rise]), rise + drop, actor)
             };
         let initial_surface = add(base.place, [0.0, 0.0, -0.5 * size[2]]);
-        let initial_ground = ground(initial_world, initial_surface, 0.25, 0.35)?
-            .map_or(initial_surface[2], |hit| hit.place[2]);
+        let query_scale = body_scale.max(0.5);
+        let initial_ground = ground(
+            initial_world,
+            initial_surface,
+            0.25 * query_scale,
+            0.35 * query_scale,
+        )?
+        .map_or(initial_surface[2], |hit| hit.place[2]);
         let mut plan = StepPlan {
             profile: self,
             path: walk,
@@ -1009,7 +1046,11 @@ impl Walker {
             actor,
             steps,
             stride: distance_step,
-            cadence_scale: if faster { (pace * self.phase_step / distance_step).max(1.0) } else { 1.0 },
+            cadence_scale: if faster {
+                (pace * self.phase_step / distance_step).clamp(1.0, max_cadence_scale)
+            } else {
+                1.0
+            },
             swing_stride_scale: if faster { (distance_step / self.captured_stride()).max(1.0) } else { 1.0 },
             initial_ground,
             starts,
@@ -1021,10 +1062,11 @@ impl Walker {
         let forward = rotate(facing, self.rig.forward);
         let lateral = [-forward[1], forward[0], 0.0];
         let standing = state.contacts[1 - self.first_foot].at.ankle;
-        let shift = (dot(sub(standing, base.place), lateral) * 0.35).clamp(-0.045, 0.045);
+        let shift_limit = 0.045 * body_scale;
+        let shift = (dot(sub(standing, base.place), lateral) * 0.35).clamp(-shift_limit, shift_limit);
         let weight_shift = lateral.map(|x| x * shift);
         let radius = size[0].hypot(size[1]) * 0.5;
-        let margin = (size[2] * 0.10).min(0.18);
+        let margin = (size[2] * 0.10).min(0.18 * body_scale.max(1.0));
         let from = add(initial_surface, [0.0, 0.0, margin]);
         let body = Capsule {
             radius,
@@ -1077,10 +1119,12 @@ impl Walker {
                 footwork.phase_adjustments.push(phase);
             }
             footwork.speed_ratio = footwork.speed_ratio.max(step.contact.speed_ratio);
+            footwork.body_speed_ratio = footwork.body_speed_ratio.max(step.contact.body_speed_ratio);
             footwork.legs[step.contact.side].1.push(step.contact.step);
             footwork.height.extend(step.height);
         }
-        let (tail, _) = plan.settle(&mut state, false);
+        let (tail, _, tail_body_ratio) = plan.settle(&mut state, false);
+        footwork.body_speed_ratio = footwork.body_speed_ratio.max(tail_body_ratio);
         footwork.height.extend(tail.height);
         Ok(footwork)
     }
@@ -1116,12 +1160,14 @@ impl StepPlan<'_> {
             initial_ground: self.initial_ground,
             idle_lift: self.idle_lift,
             stance_lift: profile.stance_lift,
+            leg_length: profile.leg_length,
             size_ratio: std::array::from_fn(|i| self.size[i] / profile.mesh_size[i]),
             mesh_middle: profile.mesh_middle,
             pelvis: profile.pelvis.clone(),
             shoes: profile.shoes.clone(),
             height: Vec::new(),
             speed_ratio: 1.0,
+            body_speed_ratio: 1.0,
             legs: [
                 (profile.limbs[0].clone(), recent(left)),
                 (profile.limbs[1].clone(), recent(right)),
@@ -1157,6 +1203,16 @@ impl StepPlan<'_> {
                 "lower the pace or choose closer support",
             ));
         }
+        if step
+            .as_ref()
+            .is_some_and(|step| step.body_speed_ratio() > 1.0)
+        {
+            return Err(refused(
+                "act.body_speed",
+                "the body would move faster than its pelvis speed limit",
+                "lower the pace or smooth the terrain transition",
+            ));
+        }
         *state = candidate;
         Ok(step)
     }
@@ -1172,7 +1228,7 @@ impl StepPlan<'_> {
             return Ok(None);
         }
         let mut window = self.footwork(state);
-        let contact = self
+        let mut contact = self
             .next(state, snap_contact, world)?
             .expect("pending contact");
         if state.first.is_none() {
@@ -1183,9 +1239,10 @@ impl StepPlan<'_> {
             state.phase = phase;
             window.phase_adjustments.push(phase);
         }
-        state.uneven |= (contact.step.at.sole[2] - self.initial_ground).abs() > 0.01;
+        let body_scale = self.profile.body_scale();
+        state.uneven |= (contact.step.at.sole[2] - self.initial_ground).abs() > 0.01 * body_scale.min(1.0);
         window.legs[contact.side].1.push(contact.step.clone());
-        let poses = window.height_through(
+        let (poses, body_speed_ratio) = window.height_through(
             self.path,
             self.entry,
             &mut state.height,
@@ -1193,6 +1250,7 @@ impl StepPlan<'_> {
             state.uneven,
             poses,
         );
+        contact.body_speed_ratio = body_speed_ratio;
         Ok(Some(WalkStep {
             contact,
             poses,
@@ -1210,10 +1268,10 @@ impl StepPlan<'_> {
         self.settle(state, true).1
     }
 
-    fn settle(&self, state: &mut FootstepState, poses: bool) -> (Footwork, Vec<StepPose>) {
+    fn settle(&self, state: &mut FootstepState, poses: bool) -> (Footwork, Vec<StepPose>, f32) {
         let mut window = self.footwork(state);
         let ends = window.ends().max(self.path.ends()) + Tick::from_seconds(0.30);
-        let poses = window.height_through(
+        let (poses, body_speed_ratio) = window.height_through(
             self.path,
             self.entry,
             &mut state.height,
@@ -1221,7 +1279,7 @@ impl StepPlan<'_> {
             state.uneven,
             poses,
         );
-        (window, poses)
+        (window, poses, body_speed_ratio)
     }
 
     fn ground(
@@ -1341,39 +1399,47 @@ impl StepPlan<'_> {
                 profile.mesh_size,
             )
         };
+        let body_scale = profile.body_scale();
+        let query_scale = body_scale.max(0.5);
         let heel = world_patch(shoe.heel);
         let ball = world_patch(shoe.ball);
         let mut landing = None;
         let reach = 0.12 * step_m;
-        let nominal = ground([flat[0], flat[1], flat[2].max(initial_ground)], 0.30, 0.45)?;
+        let sideways_step = 0.035 * body_scale;
+        let drop_threshold = 0.025 * body_scale;
+        let nominal = ground(
+            [flat[0], flat[1], flat[2].max(initial_ground)],
+            0.30 * query_scale,
+            0.45 * query_scale,
+        )?;
         let descending = drop_from
             .zip(nominal.as_ref())
-            .is_some_and(|(from, hit)| from - hit.place[2] > 0.025);
+            .is_some_and(|(from, hit)| from - hit.place[2] > drop_threshold);
         let offsets: &[(f32, f32)] = if initial {
             &[(0.0, 0.0)]
         } else if descending && reach_share > 0.0 {
             &[
                 (-reach, 0.0),
                 (0.0, 0.0),
-                (-reach, 0.035),
-                (-reach, -0.035),
-                (0.0, 0.035),
-                (0.0, -0.035),
+                (-reach, sideways_step),
+                (-reach, -sideways_step),
+                (0.0, sideways_step),
+                (0.0, -sideways_step),
                 (reach, 0.0),
-                (reach, 0.035),
-                (reach, -0.035),
+                (reach, sideways_step),
+                (reach, -sideways_step),
             ]
         } else {
             &[
                 (0.0, 0.0),
                 (reach, 0.0),
                 (-reach, 0.0),
-                (0.0, 0.035),
-                (0.0, -0.035),
-                (reach, 0.035),
-                (reach, -0.035),
-                (-reach, 0.035),
-                (-reach, -0.035),
+                (0.0, sideways_step),
+                (0.0, -sideways_step),
+                (reach, sideways_step),
+                (reach, -sideways_step),
+                (-reach, sideways_step),
+                (-reach, -sideways_step),
             ]
         };
         for &(offset, sideways) in offsets {
@@ -1384,7 +1450,7 @@ impl StepPlan<'_> {
                     flat[2].max(initial_ground),
                 ]
             };
-            let centre = ground(position(flat), 0.30, 0.45)?;
+            let centre = ground(position(flat), 0.30 * query_scale, 0.45 * query_scale)?;
             const MIN_UP: f32 = std::f32::consts::FRAC_1_SQRT_2;
             const PLANE_TOLERANCE: f32 = 0.008;
             let on_plane = |a: &rendom_solid::Touch, b: &rendom_solid::Touch| {
@@ -1401,7 +1467,7 @@ impl StepPlan<'_> {
             let footprint = [quad[0], quad[1], quad[2], quad[3], heel, ball, flat].map(position);
             let mut samples = Vec::with_capacity(35);
             for patch in [heel, ball].into_iter().chain(interior) {
-                let hit = ground(position(patch), 0.30, 0.45)?;
+                let hit = ground(position(patch), 0.30 * query_scale, 0.45 * query_scale)?;
                 same &= centre
                     .as_ref()
                     .zip(hit.as_ref())
@@ -1453,7 +1519,7 @@ impl StepPlan<'_> {
                 high.up = [0.0, 0.0, 1.0];
             }
             if same {
-                if !descending || drop_from.is_some_and(|from| from - high.place[2] > 0.025) {
+                if !descending || drop_from.is_some_and(|from| from - high.place[2] > drop_threshold) {
                     landing = Some((matches, xy, high, false, footprint));
                     break;
                 }
@@ -1499,7 +1565,7 @@ impl StepPlan<'_> {
             footprint,
             chosen_at,
             level,
-            descends: !level && drop_from.is_some_and(|from| from - hit.place[2] > 0.025),
+            descends: !level && drop_from.is_some_and(|from| from - hit.place[2] > drop_threshold),
         })
     }
 
@@ -1599,6 +1665,7 @@ impl StepPlan<'_> {
         }
         let shoe = &profile.shoes[foot];
         let ratio = std::array::from_fn(|axis| size[axis] / profile.mesh_size[axis]);
+        let body_scale = profile.body_scale();
         let from = stance_contact(shoe, ratio, previous_step, lift);
         let into = landing_contact(shoe, ratio, &at, terminal);
         let mut curve = SwingCurve::new(
@@ -1608,12 +1675,17 @@ impl StepPlan<'_> {
             TurnBlend::new(previous.basis, at.basis),
             ratio,
         );
-        if self.swing_stride_scale > 1.0 && capture_swing > 1.0 && !turning {
+        let forward_span = dot(sub(into.0, from.0), rotate(curve.basis, profile.rig.forward));
+        if self.swing_stride_scale > 1.0
+            && capture_swing > 1.0
+            && forward_span > 0.35 * profile.step_m
+        {
             curve.fit_forward(profile.rig.forward, into.0);
         }
         let direction = walk.motion(land).direction;
-        let foot_length = dot(profile.rig.forward, sub(shoe.idle.ball, shoe.idle.heel)).abs();
-        let radius = (size[2] * 0.020).clamp(0.025, 0.055);
+        let scaled_foot = std::array::from_fn(|i| (shoe.idle.ball[i] - shoe.idle.heel[i]) * ratio[i]);
+        let foot_length = dot(profile.rig.forward, scaled_foot).abs();
+        let radius = (size[2] * 0.020).clamp(0.025 * body_scale, 0.055 * body_scale);
         let shoe_cap = Capsule {
             radius,
             height: 2.0 * radius,
@@ -1626,24 +1698,26 @@ impl StepPlan<'_> {
                 [
                     direction[0] * foot_length * 0.6,
                     direction[1] * foot_length * 0.6,
-                    -sole_offset + 0.012,
+                    -sole_offset + 0.012 * body_scale,
                 ],
             )
         };
         let mut clearance = Clearance {
             soft_departure: at.descends,
             lip: if at.descends {
-                (0.19 * (standing_z.max(previous.sole[2]) - at.sole[2])).min(0.024)
+                (0.19 * (standing_z.max(previous.sole[2]) - at.sole[2])).min(0.024 * body_scale)
             } else {
                 0.0
             },
             ..Clearance::default()
         };
+        let query_scale = body_scale.max(0.5);
         for segment in 1..16 {
             let u = segment as f32 / 16.0;
             let at = toe(u, Clearance::default());
-            if let Some(hit) = self.ground(&landing_world, at, 0.26, 0.06)? {
-                let needed = (hit.place[2] + 0.008 - at[2]).max(0.0) / lift_shape(u).max(0.18);
+            if let Some(hit) = self.ground(&landing_world, at, 0.26 * query_scale, 0.06 * query_scale)? {
+                let needed = (hit.place[2] + 0.008 * body_scale.min(1.0) - at[2]).max(0.0)
+                    / lift_shape(u).max(0.18);
                 clearance.arc = clearance.arc.max(needed);
             }
         }
@@ -1651,12 +1725,14 @@ impl StepPlan<'_> {
         // Check the skinned underside and rim along the captured swing.
         let lower = initial_ground.min(previous.sole[2]).min(at.sole[2]);
         let forward = [direction[0], direction[1], 0.0];
-        let raised: Vec<_> = landing_world.bounds_above(lower + 0.01, actor).collect();
+        let raised: Vec<_> = landing_world
+            .bounds_above(lower + 0.01 * body_scale.min(1.0), actor)
+            .collect();
         let rim_samples = if !raised.is_empty() { 1..48 } else { 1..1 };
         for segment in rim_samples {
             let u = segment as f32 / 48.0;
             let shape = clearance.edge_shape(u);
-            let padding = (0.09 * shape).min(0.014);
+            let padding = (0.09 * shape * body_scale).min(0.014 * body_scale);
             let raw = Shoe::sample(&shoe.swing, u);
             let (ankle, turn) = curve.at(
                 shoe,
@@ -1675,10 +1751,16 @@ impl StepPlan<'_> {
                     if raised.iter().any(|&(low, high)| {
                         (low[0]..=high[0]).contains(&point[0])
                             && (low[1]..=high[1]).contains(&point[1])
-                    }) && let Some(hit) = self.ground(&landing_world, point, 0.26, 0.03)?
-                        && hit.place[2] > lower + 0.01
+                    }) && let Some(hit) = self.ground(
+                        &landing_world,
+                        point,
+                        0.26 * query_scale,
+                        0.03 * query_scale,
+                    )? && hit.place[2] > lower + 0.01 * body_scale.min(1.0)
                     {
-                        let needed = (hit.place[2] + 0.008 * shape - point[2]).max(0.0) / shape;
+                        let needed = (hit.place[2] + 0.008 * body_scale.min(1.0) * shape - point[2])
+                            .max(0.0)
+                            / shape;
                         clearance.edge = clearance.edge.max(needed);
                     }
                 }
@@ -1688,7 +1770,9 @@ impl StepPlan<'_> {
         for segment in 3..=12 {
             let u = segment as f32 / 16.0;
             let v = (segment + 1) as f32 / 16.0;
-            if raised.is_empty() && toe(u, clearance)[2].min(toe(v, clearance)[2]) > lower + 0.01 {
+            if raised.is_empty()
+                && toe(u, clearance)[2].min(toe(v, clearance)[2]) > lower + 0.01 * body_scale.min(1.0)
+            {
                 continue;
             }
             while let Some(hit) = landing_world.sweep_ignoring(
@@ -1697,8 +1781,8 @@ impl StepPlan<'_> {
                 toe(v, clearance),
                 actor,
             )? {
-                clearance.arc += 0.025;
-                if clearance.at(0.5) > 0.18 {
+                clearance.arc += 0.025 * body_scale;
+                if clearance.at(0.5) > 0.18 * body_scale {
                     return Err(refused(
                         "act.swing_blocked",
                         format!(
@@ -1714,7 +1798,7 @@ impl StepPlan<'_> {
         // If that curve cannot fit the requested time, the caller refuses it.
         if i == steps {
             let descent = (previous.sole[2] - at.sole[2]).max(0.0);
-            let extra = (descent + clearance.edge) / 0.6;
+            let extra = (descent + clearance.edge) / (0.6 * body_scale);
             land = snap_contact(land + Tick::from_seconds(f64::from(extra)));
             if land != at.chosen_at {
                 let touchdown_world = world(land)?;
@@ -1783,6 +1867,7 @@ impl StepPlan<'_> {
             side: foot,
             phase,
             speed_ratio,
+            body_speed_ratio: 0.0,
         }))
     }
 }
@@ -1799,6 +1884,14 @@ impl Footwork {
 
     pub fn speed_ratio(&self) -> f32 {
         self.speed_ratio
+    }
+
+    pub fn body_speed_ratio(&self) -> f32 {
+        self.body_speed_ratio
+    }
+
+    fn body_scale(&self) -> f32 {
+        (self.leg_length / 0.82).max(0.05)
     }
 
     pub fn ends(&self) -> Tick {
@@ -1906,7 +1999,7 @@ impl Footwork {
         horizon: Tick,
         uneven: bool,
         poses: bool,
-    ) -> Vec<StepPose> {
+    ) -> (Vec<StepPose>, f32) {
         // The current swing supplies the furthest terrain we can use. The
         // previews and the reverse reach envelope stop at its touchdown.
         let mut at = if state.vertical.is_none() {
@@ -1915,9 +2008,10 @@ impl Footwork {
             state.tick + ROW_STEP
         };
         if at > horizon && state.tick >= horizon {
-            return Vec::new();
+            return (Vec::new(), 0.0);
         }
         at = at.min(horizon);
+        let body_scale = self.body_scale();
         let initial_z = walk.motion(self.starts).place[2];
         let rows_in_step = ((horizon - at + ROW_STEP - Tick(1)).0 / ROW_STEP.0 + 1) as usize;
         let mut targets = Vec::with_capacity(rows_in_step);
@@ -1935,8 +2029,9 @@ impl Footwork {
                     .then(|| landing.at.sole[2] - surface(&self.legs[1 - side].1, horizon))
             })
             .unwrap_or(0.0);
-        let ascent = (rise - 0.08).max(0.0);
-        let stepping_up = rise > 0.02;
+        let ascent = (rise - 0.08 * body_scale).max(0.0);
+        let stepping_up = rise > 0.02 * body_scale;
+        let bound_ramp = 0.20 * body_scale;
         let sample = |at| {
             let motion = walk.motion(at);
             let raw_base = self.base_for(walk, entry, at, motion);
@@ -1946,8 +2041,10 @@ impl Footwork {
             let walk_clip = base.clips[1];
             base.place[2] =
                 initial_z + terrain + self.idle_lift + self.stance_lift * walk_clip.weight;
-            let bound =
-                0.18 * ease(motion.distance / 0.2) * ease((distance - motion.distance) / 0.2);
+            let bound = 0.18
+                * body_scale
+                * ease(motion.distance / bound_ramp)
+                * ease((distance - motion.distance) / bound_ramp);
             let goals = self.foot_goals(at);
             let legs = self.pelvis.at(walk_clip.time, walk_clip.weight);
             let shift = self.start_shift(at);
@@ -1960,7 +2057,7 @@ impl Footwork {
             // With split support heights, favour the upper end of the reachable
             // band. The lower leg's extension is still a hard ceiling.
             let turn_lift = if motion.turning {
-                0.016 * ease(motion.speed / walk.peak_speed().max(0.01))
+                0.016 * body_scale * ease(motion.speed / walk.peak_speed().max(0.01))
             } else {
                 0.0
             };
@@ -1973,6 +2070,8 @@ impl Footwork {
                 raw_base,
                 goals,
                 motion.distance,
+                motion.speed,
+                motion.turning,
                 shift,
             )
         };
@@ -1985,39 +2084,90 @@ impl Footwork {
             at = (at + ROW_STEP).min(horizon);
         }
         const FORWARD_LEAD_ROWS: usize = 9;
-        for (i, (at, (z, bound, candidate, height_bias, ..))) in probes.iter().enumerate() {
+        // Let small leg-reach dips be absorbed vertically rather than surging
+        // forward and back along the path, and smoothly cap the horizontal shift
+        // rate to a small share of the walking speed in steady flat cruise.
+        let vertical_crouch_allowance = 0.032 * body_scale;
+        let ramp = self.distance_step.max(0.25 * body_scale);
+        for (i, (at, (z, bound, candidate, height_bias, _, _, travel, path_speed, turning, _))) in
+            probes.iter().enumerate()
+        {
             let at = *at;
             let (_, preview_bound, predicted, preview_bias, ..) =
                 &probes[(i + FORWARD_LEAD_ROWS).min(probes.len() - 1)].1;
-            let (wish, ceiling) = predicted(0.0);
-            let requested = if wish + preview_bias <= ceiling || *preview_bound == 0.0 {
+            let start_share = 1.0 - ease((*travel - 1.8 * ramp) / (0.6 * ramp));
+            let end_share = 1.0 - ease((distance - *travel - 1.8 * ramp) / (0.6 * ramp));
+            let turn_share = if *turning || walk.near_turn(*travel, 1.5 * self.distance_step) {
+                1.0
+            } else {
+                0.0
+            };
+            let transition = if uneven {
+                1.0
+            } else {
+                start_share.max(end_share).max(turn_share)
+            };
+            let allowance = vertical_crouch_allowance * (1.0 - transition);
+            let requested = if *preview_bound == 0.0 {
                 0.0
             } else {
-                [-1.0_f32, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75, 1.0]
-                    .into_iter()
-                    .map(|share| {
-                        let distance = share * preview_bound;
-                        let (wish, ceiling) = predicted(distance);
-                        let bias = if uneven { 0.05 } else { 0.10 };
-                        (
-                            distance,
-                            (wish + preview_bias - ceiling).max(0.0) + bias * distance.abs(),
-                        )
-                    })
-                    .min_by(|a, b| a.1.total_cmp(&b.1))
-                    .map_or(0.0, |choice| choice.0)
+                let (wish0, ceil0) = predicted(0.0);
+                if wish0 + preview_bias - ceil0 <= allowance {
+                    0.0
+                } else {
+                    let bias = if uneven {
+                        0.05
+                    } else {
+                        0.20 - 0.10 * transition
+                    };
+                    [-1.0_f32, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75, 1.0]
+                        .into_iter()
+                        .map(|share| {
+                            let d = share * preview_bound;
+                            let (wish, ceiling) = predicted(d);
+                            (
+                                d,
+                                (wish + preview_bias - ceiling - allowance).max(0.0)
+                                    + bias * d.abs(),
+                            )
+                        })
+                        .min_by(|a, b| a.1.total_cmp(&b.1))
+                        .map_or(0.0, |choice| choice.0)
+                }
             };
             // Shift toward the lower planted leg just before reaching a tall
             // tread. That leg can then carry the pelvis higher at touchdown.
             let approach = ease(1.0 - (horizon - at).seconds() as f32 / 0.25);
             let requested =
-                (requested - (0.5 * ascent).min(0.035) * approach).clamp(-bound, *bound);
+                (requested - (0.5 * ascent).min(0.035 * body_scale) * approach).clamp(-bound, *bound);
             let dt = (at - previous).seconds() as f32;
+            let freq = 14.0 + 9.0 * transition;
             let drift = state.forward - requested;
-            let response = (state.forward_rate + 23.0 * drift) * dt;
-            let decay = (-23.0 * dt).exp();
-            state.forward = (requested + (drift + response) * decay).clamp(-bound, *bound);
-            state.forward_rate = (state.forward_rate - 23.0 * response) * decay;
+            let response = (state.forward_rate + freq * drift) * dt;
+            let decay = (-freq * dt).exp();
+            let candidate_forward = (requested + (drift + response) * decay).clamp(-bound, *bound);
+            let candidate_rate = (state.forward_rate - freq * response) * decay;
+            if transition >= 0.999 {
+                state.forward = candidate_forward;
+                state.forward_rate = candidate_rate;
+            } else {
+                let max_shift_rate = 0.11 * path_speed.max(0.0) + transition * 2.0 * body_scale;
+                let next_forward = if dt > 0.0 {
+                    let delta = (candidate_forward - state.forward)
+                        .clamp(-max_shift_rate * dt, max_shift_rate * dt);
+                    (state.forward + delta).clamp(-bound, *bound)
+                } else {
+                    candidate_forward
+                };
+                state.forward_rate = if (next_forward - candidate_forward).abs() < 1e-6 {
+                    candidate_rate.clamp(-max_shift_rate, max_shift_rate)
+                } else if dt > 0.0 {
+                    ((next_forward - state.forward) / dt).clamp(-max_shift_rate, max_shift_rate)
+                } else {
+                    0.0
+                };
+                state.forward = next_forward;
+            }
             let (desired, ceiling) = candidate(state.forward);
             targets.push((at, z + desired + height_bias, z + ceiling, state.forward));
             previous = at;
@@ -2025,8 +2175,12 @@ impl Footwork {
 
         // Every planted ankle must remain within reach. Spread a drop in the
         // reachable pelvis height before touchdown rather than dropping at contact.
-        const VERTICAL_RATE: f32 = 0.60;
-        let upward_rate = if stepping_up { 0.90 } else { VERTICAL_RATE };
+        let vertical_rate = 0.60 * body_scale;
+        let upward_rate = if stepping_up {
+            0.90 * body_scale
+        } else {
+            vertical_rate
+        };
         if let Some((_, _, ceiling)) = state.vertical {
             let dt = (targets[0].0 - state.tick).seconds() as f32;
             targets[0].2 = targets[0].2.min(ceiling + upward_rate * dt);
@@ -2035,9 +2189,18 @@ impl Footwork {
             let dt = (targets[i].0 - targets[i - 1].0).seconds() as f32;
             targets[i].2 = targets[i].2.min(targets[i - 1].2 + upward_rate * dt);
         }
+        let mut down_rate = vertical_rate;
+        if let Some((prev_h, _, _)) = state.vertical {
+            for &(at, _, ceiling, _) in &targets {
+                let dt = (at - state.tick).seconds() as f32;
+                if dt > 0.0 && prev_h > ceiling {
+                    down_rate = down_rate.max((prev_h - ceiling) / dt);
+                }
+            }
+        }
         for i in (0..targets.len() - 1).rev() {
             let dt = (targets[i + 1].0 - targets[i].0).seconds() as f32;
-            targets[i].2 = targets[i].2.min(targets[i + 1].2 + VERTICAL_RATE * dt);
+            targets[i].2 = targets[i].2.min(targets[i + 1].2 + down_rate * dt);
         }
 
         // Solve the critically damped spring against the known support target.
@@ -2050,6 +2213,8 @@ impl Footwork {
             state
                 .vertical
                 .unwrap_or((initial_z.min(targets[0].2), 0.0, targets[0].2));
+        let body_limit = (walk.peak_speed() * 1.4 + 1.1 * body_scale).max(2.5 * body_scale);
+        let mut body_speed_ratio = 0.0_f32;
         let mut rows = Vec::with_capacity(if poses { targets.len() } else { 0 });
         for (i, &(at, _, ceiling, advance)) in targets.iter().enumerate() {
             let dt = (at - state.tick).seconds() as f32;
@@ -2067,14 +2232,21 @@ impl Footwork {
                 next_velocity.min(0.0)
             };
             self.height.push((at, height, advance));
+            let (_, _, _, _, base, goals, travel, _, _, shift) = &probes[i].1;
+            let mut base = *base;
+            if advance != 0.0 {
+                let place = add(walk.point_at_distance(travel + advance), *shift);
+                base.place[..2].copy_from_slice(&place[..2]);
+            }
+            base.place[2] = height + shift[2];
+            if let Some(previous) = state.last_place
+                && dt > 0.0
+            {
+                let speed = length(sub(base.place, previous)) / dt;
+                body_speed_ratio = body_speed_ratio.max(speed / body_limit);
+            }
+            state.last_place = Some(base.place);
             if poses {
-                let (_, _, _, _, base, goals, travel, shift) = &probes[i].1;
-                let mut base = *base;
-                if advance != 0.0 {
-                    let place = add(walk.point_at_distance(travel + advance), *shift);
-                    base.place[..2].copy_from_slice(&place[..2]);
-                }
-                base.place[2] = height + shift[2];
                 rows.push(StepPose {
                     tick: at,
                     base,
@@ -2084,7 +2256,7 @@ impl Footwork {
             state.tick = at;
             state.vertical = Some((height, velocity, ceiling));
         }
-        rows
+        (rows, body_speed_ratio)
     }
 
     fn height_probe(
@@ -2095,6 +2267,7 @@ impl Footwork {
         goals: &[FootGoal; 2],
         reach_share: f32,
     ) -> impl Fn(Vec3) -> (f32, f32) + use<> {
+        let body_scale = self.body_scale();
         let world = |p: Vec3| {
             add(
                 [0.0, 0.0, base.place[2]],
@@ -2119,14 +2292,19 @@ impl Footwork {
         let constraints = std::array::from_fn::<_, 2, _>(|side| {
             let (hip, reach, relaxed) = probes[side];
             let (_, moving, u) = swing(&self.legs[side].1, at);
-            let weight = moving.map_or(1.0, |_| 1.0 - ease(u.min(1.0 - u) / 0.035));
-            (sub(hip, goals[side].target), reach, relaxed, weight)
+            let planted = moving.is_none();
+            let weight = if planted {
+                1.0
+            } else {
+                1.0 - ease(u.min(1.0 - u) / 0.035)
+            };
+            (sub(hip, goals[side].target), reach, relaxed, weight, planted)
         });
         let ik = goals[0].weight;
         move |place| {
             let mut desired = f32::NEG_INFINITY;
             let mut reach = f32::INFINITY;
-            for (delta, longest, relaxed, support) in constraints {
+            for (delta, longest, relaxed, support, _planted) in constraints {
                 let x = place[0] + delta[0];
                 let y = place[1] + delta[1];
                 let across = x * x + y * y;
@@ -2137,7 +2315,10 @@ impl Footwork {
                 }
             }
             let desired = if desired.is_finite() { desired } else { 0.0 };
-            (desired.clamp(-0.10, 0.15) * ik, reach)
+            (
+                desired.clamp(-0.10 * body_scale, 0.15 * body_scale) * ik,
+                reach,
+            )
         }
     }
 
@@ -2182,7 +2363,15 @@ impl Footwork {
                 (toe_off.0, toe_off.1, landed.at.basis)
             };
             let forward = rotate(basis, self.forward);
-            let knee = add(ankle, [0.8 * forward[0], 0.8 * forward[1], 0.36]);
+            let body_scale = self.body_scale();
+            let knee = add(
+                ankle,
+                [
+                    0.8 * body_scale * forward[0],
+                    0.8 * body_scale * forward[1],
+                    0.36 * body_scale,
+                ],
+            );
             let start_support = &steps[0].at;
             let inclined = rotate(start_support.basis, [0.0, 0.0, 1.0])[2] < 0.998;
             let fade = if inclined {

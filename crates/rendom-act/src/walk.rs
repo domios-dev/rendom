@@ -402,6 +402,16 @@ impl Walk {
             .is_some_and(|leg| leg.turn.is_some() && leg.before - distance <= f64::from(reach))
     }
 
+    pub(crate) fn near_turn(&self, distance: f32, reach: f32) -> bool {
+        let distance = f64::from(distance);
+        let reach = f64::from(reach);
+        self.path.iter().any(|leg| {
+            leg.turn.is_some()
+                && distance >= leg.before - reach
+                && distance <= leg.before + leg.metres + reach
+        })
+    }
+
     /// The first film tick at or beyond a distance along this path.
     pub(crate) fn at_distance(&self, distance: f32) -> Tick {
         let (mut low, mut high) = (self.starts.0, self.ends.0);
