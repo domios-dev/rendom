@@ -7,6 +7,9 @@ rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[features]
+graph-proof = []
+
 [dependencies]
 ash = { version = "0.38", default-features = false, features = ["loaded", "debug", "std"] }
 bytemuck = { version = "1", features = ["derive"] }
