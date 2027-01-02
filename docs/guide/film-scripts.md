@@ -60,7 +60,7 @@ rendom sheet --at 0,1.5,3 --quality fast --out out/arrival.png
 - `by = {{1,1,0.3}}` adds a waypoint. `pace = 2` means metres per second. `starts` and `ends` are seconds. Name an act for camera keys.
 - `box:stand {from = walk.ends, at = {1,1,0.3}}` sets a place. `lamp:place(2).middle` reads a place at two seconds, after its acts are declared.
 - `rendom scene script add night arrival.luau --by anna` attaches a script. Remove keys using its strikes before `rendom scene script rm night --by anna`.
-- `rendom script check` compares two fresh performances. For a file before adding it, use `rendom script check arrival.luau --film`. The promise covers one build and platform.
+- `rendom script check` compares two fresh performances. For a file before adding it, use `rendom script check arrival.luau --film`. Same build and platform only.
 
 ## Picture
 
