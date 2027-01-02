@@ -9,7 +9,7 @@ use crate::load::Loaded;
 use rendom_check::{
     CheckResult, FrameIntegrityMetrics, IntegrityConfig, check_frame, check_frame_file,
 };
-use rendom_core::{Digest, Envelope, Error, Failure, FilmTime, Tick, When};
+use rendom_core::{Digest, Envelope, Error, Failure, FilmTime};
 use rendom_gpu::{Device, DeviceInfo, DeviceOptions};
 use rendom_output::{
     DiskWriteBackend, ExrWriteOptions, FrameWriteJob, OutputError, OutputTarget, PngCompression,
@@ -1219,10 +1219,7 @@ fn frame_at(at: &str, time: &FilmTime) -> Result<u32, Error> {
     let frame = match at.strip_suffix('f').map(str::parse::<i64>) {
         Some(Ok(frame)) => frame,
         _ => {
-            let when = match at.parse::<f64>() {
-                Ok(seconds) if seconds.is_finite() => When::tick(Tick::from_seconds(seconds)),
-                _ => When::parse(at)?,
-            };
+            let when = crate::commands::moment(at, Some(time))?;
             time.rate.tick_to_frame(when.resolve(&time.strikes)?)
         }
     };

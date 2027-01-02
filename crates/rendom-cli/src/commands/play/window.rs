@@ -132,6 +132,7 @@ pub(super) enum LensEvent {
     Commit(f64),
 }
 
+#[derive(Default)]
 pub(super) struct Change {
     pub quit: bool,
     pub seek: bool,
@@ -463,7 +464,7 @@ impl Input {
 
     pub fn poll(
         &mut self,
-        window: &mut Window,
+        window: Option<&mut Window>,
         clock: &mut PlayClock,
         span: &ShotSpan,
         aspect: [u32; 2],
@@ -487,29 +488,17 @@ impl Input {
         free: bool,
         now: Instant,
     ) -> Change {
+        let Some(window) = window else {
+            return Change { quit: super::play_stop_requested(), ..Default::default() };
+        };
         let keys = window.get_keys_pressed(KeyRepeat::Yes);
         let once = |key| window.is_key_pressed(key, KeyRepeat::No);
         let mut change = Change {
             quit: !window.is_open() || super::play_stop_requested(),
-            seek: false,
-            scrubbing: false,
             cancel_clean: !keys.is_empty(),
             redraw: !keys.is_empty(),
-            selection: None,
-            camera: None,
-            motion: Motion::default(),
-            pick: None,
-            select_key: None,
-            edit: None,
-            object_edit: None,
-            superseded: None,
-            jobs_action: None,
-            track_action: None,
-            gizmo: None,
-            lens_edit: None,
-            key_toggle_corner: false,
-            key_cycle_ease: false,
             owner: !keys.is_empty(),
+            ..Default::default()
         };
         if change.quit {
             return change;
@@ -1820,9 +1809,46 @@ fn listener_slider_applies_clicks_between_polls_and_clamps_drags() {
 }
 
 pub(super) use native::{
-    Hwnd, LiveSubclass, client_size, client_size_hwnd, clipboard, hide, hwnd, poll_events, prepare,
-    scale, scale_hwnd, screen, set_title_hwnd,
+    Hwnd, LiveSubclass, client_size, client_size_hwnd, clipboard, composition_hz, hide, hwnd,
+    poll_events, prepare, scale, scale_hwnd, screen, set_title_hwnd,
 };
+
+pub(super) fn check_composition(phase: &str) -> Result<f64, rendom_core::Error> {
+    let hz = composition_hz().map_err(|error| {
+        rendom_core::Error::new(
+            rendom_core::Failure::Refused,
+            "play.composition_unavailable",
+            format!("Could not measure desktop composition {phase} playback: {error}"),
+            "Use an awake Windows desktop for a window playback measurement.",
+        )
+    })?;
+    super::log("play", format!("desktop composition {phase} playback: {hz:.2} Hz"));
+    validate_composition(hz, phase)?;
+    Ok(hz)
+}
+
+fn validate_composition(hz: f64, phase: &str) -> Result<(), rendom_core::Error> {
+    if hz >= 50.0 {
+        return Ok(());
+    }
+    Err(rendom_core::Error::new(
+        rendom_core::Failure::Refused,
+        "play.composition_slow",
+        format!("Window measurement is void: desktop composition was {hz:.2} Hz {phase} playback"),
+        "Measure with an awake display composing at 50 Hz or above.",
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn composition_guard_refuses_slow_measurements() {
+    for phase in ["before", "after"] {
+        let error = validate_composition(3.9, phase).unwrap_err();
+        assert_eq!(error.code, "play.composition_slow");
+        assert!(error.message.contains(phase));
+        assert!(validate_composition(50.0, phase).is_ok());
+    }
+}
 
 #[cfg(windows)]
 mod native {
@@ -2198,6 +2224,27 @@ mod native {
         }
     }
 
+    pub(in crate::commands::play) fn composition_hz() -> std::io::Result<f64> {
+        #[link(name = "dwmapi")]
+        unsafe extern "system" {
+            fn DwmFlush() -> i32;
+        }
+        let started = std::time::Instant::now();
+        let interval = std::time::Duration::from_millis(1500);
+        let mut frames = 0;
+        loop {
+            let result = unsafe { DwmFlush() };
+            if result < 0 {
+                return Err(std::io::Error::other(format!("DwmFlush returned {result:#x}")));
+            }
+            frames += 1;
+            let elapsed = started.elapsed();
+            if elapsed >= interval {
+                return Ok(f64::from(frames) / elapsed.as_secs_f64());
+            }
+        }
+    }
+
     pub(in crate::commands::play) fn client_size_hwnd(hwnd: Hwnd) -> (usize, usize) {
         let mut rect = Rect::default();
         if unsafe { GetClientRect(hwnd.raw(), &mut rect) } != 0 {
@@ -2379,6 +2426,9 @@ mod native {
         window.update();
     }
     pub(in crate::commands::play) fn prepare() {}
+    pub(in crate::commands::play) fn composition_hz() -> std::io::Result<f64> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
     pub(in crate::commands::play) fn client_size_hwnd(_: Hwnd) -> (usize, usize) {
         (0, 0)
     }
