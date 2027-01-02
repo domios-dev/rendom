@@ -1,7 +1,7 @@
 //! Visibility pipelines, mesh and instance draw state, and material surface passes.
 
 use super::finish::RenderView;
-use super::foliage::{FastFoliage, FoliageStyleTargets, FoliageTargets};
+use super::foliage::{FastFoliage, FoliageDraw, FoliageStyleTargets, FoliageTargets};
 use super::kernels::ShaderBatch;
 use super::kernels::{NamedKernels, ShaderName};
 use super::{Bind, FrameData, instances};
@@ -1755,15 +1755,24 @@ impl Surfaces {
         }
     }
 
-    pub(super) fn record_foliage(
+    pub(super) fn record_foliage_draw(
         &self,
         passes: &mut Passes,
         data: &FrameData<'_>,
+    ) -> Option<FoliageDraw> {
+        self.foliage
+            .as_ref()
+            .map(|foliage| foliage.record_draw(passes, data.moment))
+    }
+
+    pub(super) fn record_foliage_composite(
+        &self,
+        passes: &mut Passes,
+        draw: Option<&FoliageDraw>,
         surfaces: &SurfaceFrame,
         lighting: &super::light::Lighting,
         view: &RenderView,
     ) {
-        let moment = data.moment;
         let SurfaceFrame { hits, shown, .. } = *surfaces;
         let super::light::Lighting {
             mean_image,
@@ -1772,16 +1781,16 @@ impl Surfaces {
             air,
             ..
         } = *lighting;
-        if let Some(ref foliage) = self.foliage {
+        if let Some((foliage, draw)) = self.foliage.as_ref().zip(draw) {
             let style = view.has_style.then_some(FoliageStyleTargets {
                 shown,
                 linear,
                 share,
                 air,
             });
-            foliage.record(
+            foliage.record_composite(
                 passes,
-                moment,
+                draw,
                 FoliageTargets {
                     hits,
                     mean_image,
