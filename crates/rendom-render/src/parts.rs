@@ -9,7 +9,7 @@ use crate::names::names;
 use crate::shaders::Shaders;
 use crate::simple::{geometry, mover};
 use crate::values::Value;
-use rendom_core::{Camera, Error, Failure, ObjectId, PieceRest, Table, Tick};
+use rendom_core::{Camera, Column, Error, Failure, ObjectId, PieceRest, Table, Tick};
 use rendom_geometry::{Counts, Now};
 use rendom_gpu::Buffer;
 use rendom_graph::{BufferId, Finished, Graph as Passes};
@@ -157,10 +157,18 @@ impl World {
                 }
                 continue;
             }
-            let Some((table, graph)) = object.pieces() else {
-                continue;
+            let water = matches!(object.build, rendom_scene::Build::Water { .. });
+            let (table, graph) = if water {
+                let table = Table::default()
+                    .with("id", Column::U32(vec![1]))
+                    .with("rest_place", Column::Vec3(vec![object.at]))
+                    .with("rest_turn", Column::Turn(vec![object.turn()]))
+                    .with("full_size", Column::Vec3(vec![object.size]));
+                (table, Graph::default())
+            } else {
+                let Some((table, graph)) = object.pieces() else { continue };
+                (table, graph.clone())
             };
-            let graph = graph.clone();
             let first = joined.len() as u32;
             joined.extend(table.pieces(object.id())?);
             if table.rows() > 0 {
@@ -169,13 +177,13 @@ impl World {
                     table,
                     graph,
                     first,
-                    casts: object.casts,
+                    casts: object.casts && !water,
                     copies: matches!(object.build, rendom_scene::Build::Copies { .. }),
                     hanging: None,
                     changes: scene.changes(object),
-                    mesh: matches!(object.build, rendom_scene::Build::Mesh { .. }),
-                    skinned: false,
-                    keyed: can_lead(object),
+                    mesh: water || matches!(object.build, rendom_scene::Build::Mesh { .. }),
+                    skinned: water,
+                    keyed: !water && can_lead(object),
                     stored: None,
                     still: None,
                 });

@@ -410,6 +410,9 @@ void meshFace(OwnRay own, uint row, uint triangle, float2 shares, out float3 nor
     float side = dot(normal, face) < 0.0 ? -1.0 : 1.0;
     normal = normalize(side * normal);
     shift = float3(0.0);
+#if POOL_MESHES
+    if (meshKeepsHitPlace(m)) return;
+#endif
     for (uint k = 0; k < 3; k++)
     {
         float3 n = side * normals[k];

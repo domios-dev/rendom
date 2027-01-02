@@ -23,6 +23,7 @@ rendom-look = { path = "../rendom-look" }
 rendom-motion = { path = "../rendom-motion", features = ["gpu"] }
 rendom-output = { path = "../rendom-output" }
 rendom-scene = { path = "../rendom-scene" }
+rendom-water = { path = "../rendom-water" }
 rendom-shader = { path = "../rendom-shader" }
 rendom-sim = { path = "../rendom-sim" }
 serde = { version = "1", features = ["derive"] }

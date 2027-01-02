@@ -130,6 +130,86 @@ pub struct Here<'a> {
     tree: Bvh,
 }
 
+/// One fixed object, prepared from a borrowed film without evaluating its camera or other bodies.
+pub struct NamedRest {
+    space: WorldBox,
+    mesh: Option<Triangles>,
+    top: f32,
+    bottom: f32,
+    digest: Digest,
+}
+
+impl NamedRest {
+    pub fn prepare(film: Film<'_>, name: &Name) -> Result<Self, Error> {
+        let object = film.scene.object(name.as_str()).ok_or_else(|| unknown(name))?;
+        if object.hidden || object.seen == Seen::Mirror {
+            return Err(cannot(name));
+        }
+        let moves = || Error::new(
+            Failure::Refused, "solid.moves", format!("\"{name}\" needs one fixed shape from tick zero"),
+            "name a stationary rigid object with no authored birth or motion",
+        );
+        if !object.keys.is_empty()
+            || film.scene.acts.iter().any(|act| act.who == *name && !matches!(act.deed, rendom_scene::Deed::LookAt { .. }))
+            || film.rows.is_some_and(|rows| rows.shots.values().any(|shot| shot.led_bodies().any(|led| led == name)))
+        {
+            return Err(moves());
+        }
+        let (mesh, source) = match &object.build {
+            Build::Solid { extra, operators } => {
+                if !extra.columns.is_empty() || !operators.nodes.is_empty() {
+                    return Err(moves());
+                }
+                (None, None)
+            }
+            Build::Mesh { file, digest, extra, operators, ticks, hang, .. } => {
+                if !extra.columns.is_empty() || !operators.nodes.is_empty() || !ticks.is_empty() || hang.is_some() {
+                    return Err(moves());
+                }
+                let bytes = checked_mesh(film.folder, file, *digest, name)?;
+                (Some(Triangles::new(Mesh::of(&bytes)?).ok_or_else(moves)?), Some(*digest))
+            }
+            _ => return Err(cannot(name)),
+        };
+        let space = WorldBox { middle: object.at, size: object.body(), turn: object.turn() };
+        if !present(space) {
+            return Err(cannot(name));
+        }
+        let heights = space.corners().map(|corner| corner[2]);
+        let top = heights.into_iter().fold(f32::NEG_INFINITY, f32::max);
+        let bottom = heights.into_iter().fold(f32::INFINITY, f32::min);
+        let pose: Vec<_> = space.middle.into_iter().chain(space.size).chain(space.turn)
+            .flat_map(f32::to_le_bytes).collect();
+        let digest = Digest::of_parts([
+            ("pose", pose.as_slice()),
+            ("mesh", source.as_ref().map_or(&[][..], |digest| &digest.0)),
+        ]);
+        Ok(Self { space, mesh, top, bottom, digest })
+    }
+
+    pub fn digest(&self) -> Digest {
+        self.digest
+    }
+
+    /// First bed below the query ceiling. An origin inside closed stone returns the ceiling itself.
+    pub fn height(&self, place: [f32; 2], ceiling: f32) -> Option<f32> {
+        let above = self.top + precision([place[0], place[1], self.top]);
+        let start = ceiling.min(above);
+        if start < self.bottom {
+            return None;
+        }
+        let ray = Ray::new([place[0], place[1], start].into(), [0.0, 0.0, -1.0].into());
+        let ray = local_ray(&ray, self.space);
+        let most = (start - self.bottom).next_up();
+        let hit = match &self.mesh {
+            Some(mesh) => mesh.ray(&ray, most, self.space, What::Walls),
+            None => box_ray(&ray, most, self.space, What::Walls),
+        }?;
+        // A downward ray first leaving a closed surface began inside it.
+        Some(if hit.up[2] < 0.0 { start } else { start - hit.share })
+    }
+}
+
 impl Solid {
     /// Prepares the rigid geometry and retains the scene allocation through the snapshot.
     pub fn prepare(snapshot: &Snapshot) -> Result<Self, Error> {
@@ -171,16 +251,7 @@ impl Solid {
                     ..
                 } => {
                     let bytes = if checked.insert((file.as_str(), *digest)) {
-                        let bytes = Bytes::read(&folder.join(file))?;
-                        if rendom_mesh::digest(&bytes) != *digest {
-                            return Err(Error::new(
-                                Failure::Refused,
-                                "solid.mesh_changed",
-                                format!("mesh \"{file}\" has changed since it was added"),
-                                format!("check the mesh file on {}", object.name),
-                            ));
-                        }
-                        Some(bytes)
+                        Some(checked_mesh(folder, file, *digest, &object.name)?)
                     } else {
                         None
                     };
@@ -524,24 +595,9 @@ impl Here<'_> {
         let Some(space) = self.space(row) else {
             return None;
         };
-        let local =
-            |v| Vector::from_array(rotate_back(space.turn, v)) / Vector::from_array(space.size);
-        let ray = Ray::new(
-            local(sub(ray.origin.into(), space.middle)),
-            local(ray.dir.into()),
-        );
+        let ray = local_ray(ray, space);
         match self.solid.objects[row].shape {
-            Shape::Box => {
-                let bounds = Aabb::from_half_extents(Vector::ZERO, Vector::splat(0.5));
-                let hit = bounds.cast_local_ray_and_get_normal(&ray, most, false)?;
-                let place = ray.point_at(hit.time_of_impact);
-                let normal = if place.dot(hit.normal) < 0.0 {
-                    -hit.normal
-                } else {
-                    hit.normal
-                };
-                Surface::new(hit.time_of_impact, normal, space, what, None)
-            }
+            Shape::Box => box_ray(&ray, most, space, what),
             Shape::Mesh { mesh, .. } => self.solid.meshes[mesh].ray(&ray, most, space, what),
         }
     }
@@ -568,6 +624,31 @@ impl Here<'_> {
             share,
         }
     }
+}
+
+fn checked_mesh(folder: &Path, file: &str, digest: Digest, name: &Name) -> Result<Bytes, Error> {
+    let bytes = Bytes::read(&folder.join(file))?;
+    if rendom_mesh::digest(&bytes) != digest {
+        return Err(Error::new(
+            Failure::Refused, "solid.mesh_changed",
+            format!("mesh \"{file}\" has changed since it was added"),
+            format!("check the mesh file on {name}"),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn local_ray(ray: &Ray, space: WorldBox) -> Ray {
+    let local = |v| Vector::from_array(rotate_back(space.turn, v)) / Vector::from_array(space.size);
+    Ray::new(local(sub(ray.origin.into(), space.middle)), local(ray.dir.into()))
+}
+
+fn box_ray(ray: &Ray, most: f32, space: WorldBox, what: What<'_>) -> Option<Surface> {
+    let bounds = Aabb::from_half_extents(Vector::ZERO, Vector::splat(0.5));
+    let hit = bounds.cast_local_ray_and_get_normal(ray, most, false)?;
+    let place = ray.point_at(hit.time_of_impact);
+    let normal = if place.dot(hit.normal) < 0.0 { -hit.normal } else { hit.normal };
+    Surface::new(hit.time_of_impact, normal, space, what, None)
 }
 
 fn precision(place: Vec3) -> f32 {

@@ -142,7 +142,7 @@ bool cutThereRay(uint inst_id, uint prim_idx, uint geom_idx, float2 shares,
 #endif
     if (!isMesh(row)) return true;
     MeshRest m = meshOf(row);
-    if (m.asks == 0u) return true;
+    if (!meshHasCutouts(m)) return true;
     uint mesh_idx = mesh_of[storedRow(row)] - 1u;
     CutMesh c = cut_meshes[mesh_idx];
     if (c.parts == 0u) return true;
