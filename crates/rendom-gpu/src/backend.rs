@@ -1,8 +1,8 @@
 //! A graphics device, the commands recorded for it, and the window images it lends.
 
 use crate::{
-    Answers, ColorAttachment, DepthAttachment, DrawGeometry, Filter, GraphicsPipelineDesc,
-    ImageDesc, Memory, Overlay, Result, ShapeRef, Ticket, Viewport,
+    Answers, BufferRequest, ColorAttachment, DepthAttachment, DrawGeometry, Filter,
+    GraphicsPipelineDesc, ImageDesc, Memory, Overlay, Result, ShapeRef, Speed, Ticket, Viewport,
 };
 use raw_window_handle::HasWindowHandle;
 use rendom_shader::{Shader, Target};
@@ -83,6 +83,32 @@ pub trait Backend: Send + Sync {
     fn answers<'a>(&self, submitted: &'a Self::Submitted) -> Result<Option<&'a Answers>>;
     fn read(&self, buffer: &Self::Raw) -> Result<Self::Readback>;
     fn screen(&self, window: &dyn HasWindowHandle, size: (u32, u32)) -> Result<Self::Screen>;
+}
+
+/// Allocation and timing operations used by the pass scheduler.
+pub trait GraphBackend: Backend<Raw: Clone> + Clone {
+    fn speed(&self) -> Speed;
+    fn has_validation(&self) -> bool;
+    fn check(&self) -> Result<()>;
+    fn tick_ms(&self) -> f64;
+    fn has_stamps(&self, encoder: &Self::Encoder, count: u32) -> bool;
+    fn wait_answers<'a>(&self, submitted: &'a Self::Submitted, what: &str) -> Result<&'a Answers>;
+    fn name<'a>(&self, resource: &'a Self::Raw) -> &'a str;
+    fn allocation(&self, resource: &Self::Raw) -> Allocation;
+    fn filled(&self, resource: &Self::Raw) -> bool;
+    fn forget_content(&self, resource: &Self::Raw);
+    fn is_shared(&self, resource: &Self::Raw) -> bool;
+    fn reuse_buffer(&self, resource: &Self::Raw, request: BufferRequest) -> bool;
+    /// An allocation identity. It may be reused after its last handle is dropped.
+    fn identity(resource: &Self::Raw) -> usize;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Allocation {
+    Buffer(u64),
+    Image(ImageDesc),
+    Acceleration,
+    Other,
 }
 
 /// Create, lend, resize, show, and drop a screen on the thread that owns its window.
@@ -236,7 +262,7 @@ pub enum CopyRegion {
 pub struct Draw<'a, R> {
     pub pipeline: &'a R,
     pub inputs: &'a [(Slot, Input<'a, R>)],
-    pub geometry: &'a DrawGeometry<R>,
+    pub geometry: DrawGeometry<&'a R>,
 }
 
 pub enum Command<'a, R> {

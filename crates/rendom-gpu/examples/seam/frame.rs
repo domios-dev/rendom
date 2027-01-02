@@ -244,7 +244,7 @@ pub fn frame<B: Backend>(
     let draws = [Draw {
         pipeline: &pipeline,
         inputs: &raster_inputs,
-        geometry: &geometry,
+        geometry,
     }];
     let colors = [ColorAttachment { image: &color, clear: Some(ClearColor::Float([0.0; 4])), store: true }];
     let draw = || Command::Render {

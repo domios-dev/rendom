@@ -1,12 +1,12 @@
 use super::{
-    Abilities, Backend, Command, ConstantBytes, CopyRegion, Input, MeshBuild, Presentation,
-    Screen, Slot, Thing, Use,
+    Abilities, Allocation, Backend, Command, ConstantBytes, CopyRegion, GraphBackend, Input,
+    MeshBuild, Presentation, Screen, Slot, Thing, Use,
 };
 use crate::accel::Kind;
 use crate::{
-    Accel, Answers, Binding, Buffer, Bytes, ColorAttachment, Commands, DepthAttachment, Device,
-    Error, GraphicsPipeline, Image, ImageUsage, InstanceShapes, Kernel, LentImage, Mesh, Overlay,
-    Result, ShapeRef, ShapeTable, Submission, Swapchain, Ticket,
+    Accel, Answers, Binding, Buffer, BufferRequest, Bytes, ColorAttachment, Commands,
+    DepthAttachment, Device, Error, GraphicsPipeline, Image, ImageUsage, InstanceShapes, Kernel,
+    LentImage, Mesh, Overlay, Result, ShapeRef, ShapeTable, Speed, Submission, Swapchain, Ticket,
 };
 use ash::vk;
 use raw_window_handle::HasWindowHandle;
@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// An opaque resource held by the commands that use it until their ticket completes.
+#[derive(Clone)]
 pub struct Raw(Resource);
 
 impl From<&Buffer> for Raw {
@@ -51,10 +52,11 @@ impl From<&GraphicsPipeline> for Raw {
     }
 }
 
+#[derive(Clone)]
 enum Resource {
     Buffer(Buffer),
     Instances(Buffer, u32),
-    ShapeTable(InstanceShapes),
+    ShapeTable(Arc<InstanceShapes>),
     Image(Image),
     Accel(Accel),
     Kernel(Kernel),
@@ -62,6 +64,24 @@ enum Resource {
 }
 
 impl Raw {
+    /// Resolve a named input while building a pass declaration.
+    pub fn slot(&self, name: &str) -> Result<Slot> {
+        let (program, layout) = match &self.0 {
+            Resource::Kernel(kernel) => (kernel.name(), kernel.layout()),
+            Resource::Pipeline(pipeline) => (pipeline.name(), pipeline.layout()),
+            _ => return Err(Raw::wrong("a compute kernel or graphics pipeline")),
+        };
+        layout.params.iter().position(|p| p.name == name)
+            .map(Slot::from_index)
+            .ok_or_else(|| {
+                Error::new(
+                    "gpu.binding",
+                    format!("{program} has no input '{name}'"),
+                    "Use a name in the program's layout.",
+                )
+            })
+    }
+
     fn wrong(wanted: &str) -> Error {
         Error::new(
             "gpu.resource_kind",
@@ -302,23 +322,7 @@ impl Backend for Device {
     }
 
     fn slot(&self, program: &Raw, name: &str) -> Result<Slot> {
-        let (program, layout) = match &program.0 {
-            Resource::Kernel(kernel) => (kernel.name(), kernel.layout()),
-            Resource::Pipeline(pipeline) => (pipeline.name(), pipeline.layout()),
-            _ => return Err(Raw::wrong("a compute kernel or graphics pipeline")),
-        };
-        layout
-            .params
-            .iter()
-            .position(|p| p.name == name)
-            .map(Slot::from_index)
-            .ok_or_else(|| {
-                Error::new(
-                    "gpu.binding",
-                    format!("{program} has no input '{name}'"),
-                    "Use a name in the program's layout.",
-                )
-            })
+        program.slot(name)
     }
 
     fn shapes(&self, shapes: &[Raw]) -> Result<(Raw, Vec<ShapeRef>)> {
@@ -330,7 +334,7 @@ impl Backend for Device {
         );
         let references = (0..shapes.len()).map(|i| table.reference(i)).collect();
         Ok((
-            Raw(Resource::ShapeTable(self.upload_shapes(table)?)),
+            Raw(Resource::ShapeTable(Arc::new(self.upload_shapes(table)?))),
             references,
         ))
     }
@@ -563,6 +567,80 @@ impl Backend for Device {
     }
     fn screen(&self, window: &dyn HasWindowHandle, size: (u32, u32)) -> Result<Swapchain> {
         self.swapchain(window, size.0, size.1, false)
+    }
+}
+
+impl GraphBackend for Device {
+    fn speed(&self) -> Speed { Device::speed(self) }
+
+    fn has_validation(&self) -> bool { Device::has_validation(self) }
+
+    fn check(&self) -> Result<()> { Device::check(self) }
+
+    fn tick_ms(&self) -> f64 { Device::tick_ms(self) }
+
+    fn has_stamps(&self, encoder: &Commands, count: u32) -> bool {
+        encoder.has_stamps(count)
+    }
+
+    fn wait_answers<'a>(&self, submitted: &'a Arc<Submission>, what: &str) -> Result<&'a Answers> {
+        Device::wait_answers(self, submitted, what)
+    }
+
+    fn name<'a>(&self, resource: &'a Raw) -> &'a str {
+        match &resource.0 {
+            Resource::Buffer(b) | Resource::Instances(b, _) => b.name(),
+            Resource::ShapeTable(table) => table.buffer().name(),
+            Resource::Image(i) => i.name(),
+            Resource::Accel(a) => a.name(),
+            Resource::Kernel(k) => k.name(),
+            Resource::Pipeline(p) => p.name(),
+        }
+    }
+
+    fn allocation(&self, resource: &Raw) -> Allocation {
+        match &resource.0 {
+            Resource::Buffer(b) | Resource::Instances(b, _) => Allocation::Buffer(b.size()),
+            Resource::Image(i) => Allocation::Image(i.desc()),
+            Resource::Accel(_) => Allocation::Acceleration,
+            _ => Allocation::Other,
+        }
+    }
+
+    fn filled(&self, resource: &Raw) -> bool {
+        match &resource.0 {
+            Resource::Buffer(b) | Resource::Instances(b, _) => b.is_filled(),
+            Resource::Image(i) => i.is_filled(),
+            Resource::Accel(a) => a.is_filled(),
+            _ => false,
+        }
+    }
+
+    fn forget_content(&self, resource: &Raw) {
+        match &resource.0 {
+            Resource::Buffer(b) | Resource::Instances(b, _) => b.forget(),
+            Resource::Image(i) => i.forget(),
+            _ => {}
+        }
+    }
+
+    fn is_shared(&self, resource: &Raw) -> bool {
+        resource.buffer().is_ok_and(Buffer::is_shared)
+    }
+
+    fn reuse_buffer(&self, resource: &Raw, request: BufferRequest) -> bool {
+        resource.buffer().is_ok_and(|buffer| self.can_reuse_buffer(buffer, request))
+    }
+
+    fn identity(resource: &Raw) -> usize {
+        match &resource.0 {
+            Resource::Buffer(b) | Resource::Instances(b, _) => Arc::as_ptr(&b.0) as usize,
+            Resource::ShapeTable(table) => Arc::as_ptr(&table.buffer().0) as usize,
+            Resource::Image(i) => Arc::as_ptr(&i.0) as usize,
+            Resource::Accel(a) => Arc::as_ptr(&a.0) as usize,
+            Resource::Kernel(k) => Arc::as_ptr(&k.0) as usize,
+            Resource::Pipeline(p) => Arc::as_ptr(&p.0) as usize,
+        }
     }
 }
 

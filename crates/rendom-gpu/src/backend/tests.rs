@@ -495,7 +495,7 @@ impl Backend for Fake {
                             .and_then(|end| end.checked_add(bytes))
                             .ok_or_else(|| fault("fake.range"))
                     };
-                    match *draw.geometry {
+                    match draw.geometry {
                         DrawGeometry::Indexed {
                             index_buffer,
                             index_offset,
@@ -504,7 +504,7 @@ impl Backend for Fake {
                         } => {
                             let start = u64::from(index_offset) * 4;
                             recorded.push(Action::Read(
-                                index_buffer,
+                                *index_buffer,
                                 Use::Index,
                                 Some(start..start + u64::from(index_count) * 4),
                             ));
@@ -516,10 +516,10 @@ impl Backend for Fake {
                             draw_count,
                             stride,
                         } if draw_count != 0 => {
-                            recorded.push(Action::Read(index_buffer, Use::Index, None));
+                            recorded.push(Action::Read(*index_buffer, Use::Index, None));
                             let end = indirect_end(offset, draw_count, stride, 20)?;
                             recorded.push(Action::Read(
-                                indirect_buffer,
+                                *indirect_buffer,
                                 Use::Indirect,
                                 Some(offset..end),
                             ));
@@ -532,7 +532,7 @@ impl Backend for Fake {
                         } if draw_count != 0 => {
                             let end = indirect_end(offset, draw_count, stride, 16)?;
                             recorded.push(Action::Read(
-                                indirect_buffer,
+                                *indirect_buffer,
                                 Use::Indirect,
                                 Some(offset..end),
                             ));
@@ -1193,7 +1193,7 @@ fn the_fake_rejects_all_five_planted_faults() -> Result<()> {
     let draws = [Draw {
         pipeline: &pipeline,
         inputs: &[],
-        geometry: &geometry,
+        geometry,
     }];
     let colors = [ColorAttachment {
         image: &image,

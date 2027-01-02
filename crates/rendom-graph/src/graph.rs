@@ -1,7 +1,8 @@
 use rendom_gpu::{
-    Accel, Binding, Buffer, ClearColor, Error, Filter, GraphicsPipeline, Image, ImageDesc, Kernel,
+    Accel, Buffer, ClearColor, Device, DrawGeometry, Error, Filter, GraphicsPipeline, Image, ImageDesc, Kernel,
     Result,
 };
+use rendom_gpu::backend::{Backend, GraphBackend, Slot};
 use rendom_shader::ParamKind;
 use std::panic::Location;
 use std::sync::Arc;
@@ -46,12 +47,12 @@ pub struct Readback {
     pub(crate) index: u32,
 }
 
-pub(crate) enum Resource {
+pub(crate) type NativeResource = <Device as Backend>::Raw;
+
+pub(crate) enum Resource<R> {
     TempBuffer { name: String, size: BufferSize },
     TempImage { name: String, desc: ImageDesc },
-    Buffer(Buffer),
-    Image(Image),
-    Accel(Accel),
+    Imported(R),
 }
 
 #[derive(Clone, Copy)]
@@ -60,13 +61,11 @@ pub(crate) enum BufferSize {
     Instances(u32),
 }
 
-impl Resource {
-    pub fn name(&self) -> &str {
+impl<R: Clone> Resource<R> {
+    pub fn name<'a>(&'a self, gpu: &'a impl GraphBackend<Raw = R>) -> &'a str {
         match self {
             Resource::TempBuffer { name, .. } | Resource::TempImage { name, .. } => name,
-            Resource::Buffer(b) => b.name(),
-            Resource::Image(i) => i.name(),
-            Resource::Accel(a) => a.name(),
+            Resource::Imported(handle) => gpu.name(handle),
         }
     }
     pub fn is_temporary(&self) -> bool {
@@ -75,12 +74,10 @@ impl Resource {
             Resource::TempBuffer { .. } | Resource::TempImage { .. }
         )
     }
-    fn is_filled(&self) -> bool {
+    fn is_filled(&self, gpu: &impl GraphBackend<Raw = R>) -> bool {
         match self {
             Resource::TempBuffer { .. } | Resource::TempImage { .. } => false,
-            Resource::Buffer(b) => b.is_filled(),
-            Resource::Image(i) => i.is_filled(),
-            Resource::Accel(a) => a.is_filled(),
+            Resource::Imported(handle) => gpu.filled(handle),
         }
     }
 }
@@ -94,7 +91,8 @@ pub(crate) enum Use {
 
 pub(crate) enum Input {
     Resource(Id),
-    Value(Binding),
+    Constants(Arc<[u8]>),
+    Sampler(Filter),
 }
 
 pub(crate) struct RenderColor {
@@ -109,52 +107,25 @@ pub(crate) struct RenderDepth {
     pub store: bool,
 }
 
-pub(crate) enum RenderGeometry {
-    Indexed {
-        index_buffer: Id,
-        index_offset: u32,
-        index_count: u32,
-        vertex_offset: i32,
-        instance_count: u32,
-        first_instance: u32,
-    },
-    IndexedIndirect {
-        index_buffer: Id,
-        indirect_buffer: Id,
-        offset: u64,
-        draw_count: u32,
-        stride: u32,
-    },
-    Indirect {
-        indirect_buffer: Id,
-        offset: u64,
-        draw_count: u32,
-        stride: u32,
-    },
-    Direct {
-        vertex_count: u32,
-        instance_count: u32,
-        first_vertex: u32,
-        first_instance: u32,
-    },
-}
+pub(crate) type RenderGeometry = DrawGeometry<Id>;
 
-pub(crate) struct RenderDraw {
-    pub pipeline: GraphicsPipeline,
-    pub inputs: Vec<(String, Input)>,
+pub(crate) struct RenderDraw<R> {
+    pub pipeline: R,
+    pub inputs: Vec<(Slot, Input)>,
     pub geometry: RenderGeometry,
 }
 
-pub(crate) enum Work {
+pub(crate) enum Work<R> {
     Dispatch {
-        kernel: Kernel,
-        inputs: Vec<(String, Input)>,
+        kernel: R,
+        key: String,
+        inputs: Vec<(Slot, Input)>,
         groups: [u32; 3],
         whole: bool,
     },
     DispatchIndirect {
-        kernel: Kernel,
-        inputs: Vec<(String, Input)>,
+        kernel: R,
+        inputs: Vec<(Slot, Input)>,
         indirect_buffer: Id,
         offset: u64,
     },
@@ -163,7 +134,7 @@ pub(crate) enum Work {
         height: u32,
         colors: Vec<RenderColor>,
         depth: Option<RenderDepth>,
-        draws: Vec<RenderDraw>,
+        draws: Vec<RenderDraw<R>>,
     },
     Build {
         accel: Id,
@@ -194,9 +165,9 @@ pub(crate) enum Work {
     },
 }
 
-pub(crate) struct Pass {
+pub(crate) struct Pass<R> {
     pub name: String,
-    pub work: Work,
+    pub work: Work<R>,
     pub uses: Vec<(Id, Use)>,
     pub place: &'static Location<'static>,
 }
@@ -204,11 +175,13 @@ pub(crate) struct Pass {
 /// The work of one frame: passes in the order they are to be done, each with what it reads and writes.
 ///
 /// Mistakes in the declaration are kept and reported by [`crate::Runner::start`], with the line of Rust that made them.
-pub struct Graph {
+pub type Graph = GraphData<NativeResource>;
+
+pub struct GraphData<R> {
     pub(crate) name: String,
     pub(crate) id: u32,
-    pub(crate) resources: Vec<Resource>,
-    pub(crate) passes: Vec<Pass>,
+    pub(crate) resources: Vec<Resource<R>>,
+    pub(crate) passes: Vec<Pass<R>>,
     pub(crate) readbacks: u32,
     pub(crate) checkpoints: Vec<usize>,
     pub(crate) error: Option<Error>,
@@ -235,7 +208,7 @@ pub struct RenderPassBuilder<'g> {
     height: u32,
     colors: Vec<RenderColor>,
     depth: Option<RenderDepth>,
-    draws: Vec<RenderDraw>,
+    draws: Vec<RenderDraw<NativeResource>>,
     uses: Vec<(Id, Use)>,
     place: &'static Location<'static>,
 }
@@ -266,14 +239,14 @@ impl DrawBuilder {
     pub fn constants<T: bytemuck::NoUninit>(mut self, param: &str, value: &T) -> Self {
         self.inputs.push((
             param.into(),
-            Input::Value(Binding::Constants(bytemuck::bytes_of(value).into())),
+            Input::Constants(bytemuck::bytes_of(value).into()),
         ));
         self
     }
 
     pub fn sampler(mut self, param: &str, filter: Filter) -> Self {
         self.inputs
-            .push((param.into(), Input::Value(Binding::Sampler(filter))));
+            .push((param.into(), Input::Sampler(filter)));
         self
     }
 }
@@ -346,9 +319,11 @@ impl<'g> RenderPassBuilder<'g> {
             self.add_use(id, Use::Read);
         }
         self.add_use(index_buffer.0, Use::Read);
+        let pipeline = NativeResource::from(&draw.pipeline);
+        let inputs = resolve_inputs(&pipeline, draw.inputs);
         self.draws.push(RenderDraw {
-            pipeline: draw.pipeline,
-            inputs: draw.inputs,
+            pipeline,
+            inputs,
             geometry: RenderGeometry::Indexed {
                 index_buffer: index_buffer.0,
                 index_offset,
@@ -375,9 +350,11 @@ impl<'g> RenderPassBuilder<'g> {
         }
         self.add_use(index_buffer.0, Use::Read);
         self.add_use(indirect_buffer.0, Use::Read);
+        let pipeline = NativeResource::from(&draw.pipeline);
+        let inputs = resolve_inputs(&pipeline, draw.inputs);
         self.draws.push(RenderDraw {
-            pipeline: draw.pipeline,
-            inputs: draw.inputs,
+            pipeline,
+            inputs,
             geometry: RenderGeometry::IndexedIndirect {
                 index_buffer: index_buffer.0,
                 indirect_buffer: indirect_buffer.0,
@@ -401,9 +378,11 @@ impl<'g> RenderPassBuilder<'g> {
             self.add_use(id, Use::Read);
         }
         self.add_use(indirect_buffer.0, Use::Read);
+        let pipeline = NativeResource::from(&draw.pipeline);
+        let inputs = resolve_inputs(&pipeline, draw.inputs);
         self.draws.push(RenderDraw {
-            pipeline: draw.pipeline,
-            inputs: draw.inputs,
+            pipeline,
+            inputs,
             geometry: RenderGeometry::Indirect {
                 indirect_buffer: indirect_buffer.0,
                 offset,
@@ -425,9 +404,11 @@ impl<'g> RenderPassBuilder<'g> {
         for id in draw.reads {
             self.add_use(id, Use::Read);
         }
+        let pipeline = NativeResource::from(&draw.pipeline);
+        let inputs = resolve_inputs(&pipeline, draw.inputs);
         self.draws.push(RenderDraw {
-            pipeline: draw.pipeline,
-            inputs: draw.inputs,
+            pipeline,
+            inputs,
             geometry: RenderGeometry::Direct {
                 vertex_count,
                 instance_count,
@@ -476,7 +457,7 @@ impl Graph {
         }
     }
 
-    fn add(&mut self, r: Resource) -> Id {
+    fn add(&mut self, r: Resource<NativeResource>) -> Id {
         self.resources.push(r);
         Id {
             graph: self.id,
@@ -485,7 +466,7 @@ impl Graph {
     }
 
     /// The same lasting thing twice is one thing.
-    fn known(&self, same: impl Fn(&Resource) -> bool) -> Option<Id> {
+    fn known(&self, same: impl Fn(&Resource<NativeResource>) -> bool) -> Option<Id> {
         self.resources.iter().position(same).map(|i| Id {
             graph: self.id,
             index: i as u32,
@@ -521,24 +502,15 @@ impl Graph {
     }
     /// A buffer that stays from frame to frame.
     pub fn buffer(&mut self, b: &Buffer) -> BufferId {
-        BufferId(
-            self.known(|r| matches!(r, Resource::Buffer(o) if o.is(b)))
-                .unwrap_or_else(|| self.add(Resource::Buffer(b.clone()))),
-        )
+        BufferId(self.import(NativeResource::from(b)))
     }
     /// An image that stays from frame to frame, such as a sum over samples.
     pub fn image(&mut self, i: &Image) -> ImageId {
-        ImageId(
-            self.known(|r| matches!(r, Resource::Image(o) if o.is(i)))
-                .unwrap_or_else(|| self.add(Resource::Image(i.clone()))),
-        )
+        ImageId(self.import(NativeResource::from(i)))
     }
     /// A ray structure, made with `Device::scene_accel` or `Device::mesh_accel`.
     pub fn accel(&mut self, a: &Accel) -> AccelId {
-        AccelId(
-            self.known(|r| matches!(r, Resource::Accel(o) if o.is(a)))
-                .unwrap_or_else(|| self.add(Resource::Accel(a.clone()))),
-        )
+        AccelId(self.import(NativeResource::from(a)))
     }
 
     /// A Vulkan 1.3 dynamic rendering graphics pass.
@@ -560,6 +532,12 @@ impl Graph {
             uses: vec![],
             place: Location::caller(),
         }
+    }
+
+    fn import(&mut self, handle: NativeResource) -> Id {
+        let key = Device::identity(&handle);
+        self.known(|r| matches!(r, Resource::Imported(raw) if Device::identity(raw) == key))
+            .unwrap_or_else(|| self.add(Resource::Imported(handle)))
     }
 
     /// A compute pass. The inputs are given by their names in the shader.
@@ -684,7 +662,7 @@ impl Graph {
     fn push(
         &mut self,
         name: &str,
-        work: Work,
+        work: Work<NativeResource>,
         uses: Vec<(Id, Use)>,
         place: &'static Location<'static>,
     ) {
@@ -700,8 +678,11 @@ impl Graph {
         self.error.get_or_insert(e.at(place));
     }
 
+}
+
+impl<R: Clone> GraphData<R> {
     /// Finds mistakes and passes nobody needs. Returns for each pass whether it is needed.
-    pub(crate) fn check(&mut self) -> Result<Vec<bool>> {
+    pub(crate) fn check(&mut self, gpu: &impl GraphBackend<Raw = R>) -> Result<Vec<bool>> {
         if let Some(e) = self.error.take() {
             return Err(e);
         }
@@ -715,7 +696,7 @@ impl Graph {
                     .iter()
                     .any(|(o, w)| o == id && (*w != Use::Read || *u != Use::Read))
                 {
-                    return Err(Error::new("graph.alias", format!("Pass '{}' uses '{}' under two names and writes it", p.name, r.name()), "Bind it once with .update(...), or write into another image and swap them.").at(p.place));
+                    return Err(Error::new("graph.alias", format!("Pass '{}' uses '{}' under two names and writes it", p.name, r.name(gpu)), "Bind it once with .update(...), or write into another image and swap them.").at(p.place));
                 }
             }
         }
@@ -735,13 +716,13 @@ impl Graph {
             }
         }
         // from the start: nobody reads what was never written
-        let mut filled: Vec<bool> = self.resources.iter().map(|r| r.is_filled()).collect();
+        let mut filled: Vec<bool> = self.resources.iter().map(|r| r.is_filled(gpu)).collect();
         for (p, _) in self.passes.iter().zip(&live).filter(|(_, l)| **l) {
             for (id, u) in &p.uses {
                 let i = id.index as usize;
                 if *u != Use::Write && !filled[i] {
                     let r = &self.resources[i];
-                    return Err(Error::new("graph.read_before_write", format!("Pass '{}' reads '{}', but nothing has been written there", p.name, r.name()), format!("Add a pass before it that writes '{}', or clear it first. The frame was not drawn.", r.name())).at(p.place));
+                    return Err(Error::new("graph.read_before_write", format!("Pass '{}' reads '{}', but nothing has been written there", p.name, r.name(gpu)), format!("Add a pass before it that writes '{}', or clear it first. The frame was not drawn.", r.name(gpu))).at(p.place));
                 }
                 filled[i] = true;
             }
@@ -780,14 +761,14 @@ impl<'g> PassBuilder<'g> {
     pub fn constants<T: bytemuck::NoUninit>(mut self, param: &str, value: &T) -> Self {
         self.inputs.push((
             param.into(),
-            Input::Value(Binding::Constants(bytemuck::bytes_of(value).into())),
+            Input::Constants(bytemuck::bytes_of(value).into()),
         ));
         self
     }
     /// A `SamplerState`.
     pub fn sampler(mut self, param: &str, f: Filter) -> Self {
         self.inputs
-            .push((param.into(), Input::Value(Binding::Sampler(f))));
+            .push((param.into(), Input::Sampler(f)));
         self
     }
     /// Never cut this pass into parts. Only for shaders whose threads talk across groups; such a pass must be short,
@@ -851,7 +832,7 @@ impl<'g> PassBuilder<'g> {
                 Some(ParamKind::Push { size } | ParamKind::Constants { size }) => size as usize,
                 _ => continue,
             };
-            if let Input::Value(Binding::Constants(b)) = input
+            if let Input::Constants(b) = input
                 && b.len() != size
             {
                 wrong(
@@ -908,11 +889,15 @@ impl<'g> PassBuilder<'g> {
             place,
         } = self;
         let t = kernel.layout().threads;
+        let program = NativeResource::from(&kernel);
+        let inputs = resolve_inputs(&program, inputs);
+        let key = format!("{name} {}", kernel.hash());
         let groups = [0, 1, 2].map(|i| threads[i].div_ceil(t[i]));
         graph.push(
             &name,
             Work::Dispatch {
-                kernel,
+                kernel: program,
+                key,
                 inputs,
                 groups,
                 whole,
@@ -938,8 +923,8 @@ impl<'g> PassBuilder<'g> {
         graph.push(
             &name,
             Work::DispatchIndirect {
-                kernel,
-                inputs,
+                inputs: resolve_inputs(&NativeResource::from(&kernel), inputs),
+                kernel: NativeResource::from(&kernel),
                 indirect_buffer: indirect_buffer.0,
                 offset,
             },
@@ -947,4 +932,16 @@ impl<'g> PassBuilder<'g> {
             place,
         );
     }
+}
+
+fn resolve_inputs(program: &NativeResource, inputs: Vec<(String, Input)>) -> Vec<(Slot, Input)> {
+    let mut resolved = Vec::with_capacity(inputs.len());
+    for (name, value) in inputs {
+        if let Ok(slot) = program.slot(&name) {
+            if !resolved.iter().any(|(slot_, _)| *slot_ == slot) {
+                resolved.push((slot, value));
+            }
+        }
+    }
+    resolved
 }
