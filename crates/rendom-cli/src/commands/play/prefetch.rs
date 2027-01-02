@@ -4,6 +4,7 @@ use super::frame_store::{Hover, Location, Picture, Store};
 use super::range::Range;
 use super::timeline::Preview;
 use crate::commands::cache::raster::{Form, showing_needs_rebuild, showing_size};
+use crate::commands::cache::writer::Pending;
 use rendom_core::{Error, Failure};
 use rendom_gpu::{Device, Image};
 use rendom_render::Cache;
@@ -19,6 +20,7 @@ pub(super) struct Prefetch {
     pub store: Store,
     worker: Option<Background>,
     retiring: Vec<Background>,
+    disk_pending: Arc<Mutex<Pending>>,
     setup: Option<Setup>,
     hover: Option<Hover>,
     hover_visible: bool,
@@ -44,6 +46,7 @@ impl Prefetch {
             store: Store::default(),
             worker: None,
             retiring: Vec::new(),
+            disk_pending: Arc::default(),
             setup: None,
             hover: None,
             hover_visible: false,
@@ -359,7 +362,13 @@ impl Prefetch {
             return;
         }
         if self.worker.is_none() {
-            self.worker = Background::new(gpu.clone(), Arc::clone(cache), setup.clone()).ok();
+            self.worker = Background::new(
+                gpu.clone(),
+                Arc::clone(cache),
+                setup.clone(),
+                Arc::clone(&self.disk_pending),
+            )
+            .ok();
         }
         let Some(worker) = &mut self.worker else {
             return;

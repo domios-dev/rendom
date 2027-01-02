@@ -306,7 +306,23 @@ impl Disk {
     }
 
     pub fn write(&self, scene: Digest, key: Digest, kind: Kind, raster: &Raster) -> io::Result<()> {
-        self.write_with_space(scene, key, kind, raster, |path| fs2::available_space(path))
+        self.write_with_space(scene, key, kind, raster, true, |path| {
+            fs2::available_space(path)
+        })
+    }
+
+    pub(crate) fn write_playback(
+        &self,
+        scene: Digest,
+        key: Digest,
+        kind: Kind,
+        raster: &Raster,
+    ) -> io::Result<()> {
+        // Playback entries are regenerable. Publish a complete file atomically
+        // and let the OS flush it instead of forcing the volume on window close.
+        self.write_with_space(scene, key, kind, raster, false, |path| {
+            fs2::available_space(path)
+        })
     }
 
     fn write_with_space(
@@ -315,6 +331,7 @@ impl Disk {
         key: Digest,
         kind: Kind,
         raster: &Raster,
+        sync_to_disk: bool,
         free_space: impl Fn(&Path) -> io::Result<u64>,
     ) -> io::Result<()> {
         let bytes = (HEADER_BYTES + raster.data.len()) as u64;
@@ -384,7 +401,9 @@ impl Disk {
                 .create_new(true)
                 .open(&temp)?;
             write_raster(&mut file, key, raster)?;
-            file.sync_all()?;
+            if sync_to_disk {
+                file.sync_all()?;
+            }
             drop(file);
             fs::rename(&temp, path)
         })();
@@ -493,7 +512,7 @@ mod tests {
             limit: 1_000,
         };
         let raster = raster();
-        disk.write_with_space(key(1), key(2), Kind::Final, &raster, ample)
+        disk.write_with_space(key(1), key(2), Kind::Final, &raster, true, ample)
             .unwrap();
         assert_eq!(
             &*disk.read(key(1), key(2), Kind::Final).unwrap().data,
@@ -520,16 +539,16 @@ mod tests {
         };
         let raster = raster();
         let scene = key(1);
-        disk.write_with_space(scene, key(2), Kind::Final, &raster, ample)
+        disk.write_with_space(scene, key(2), Kind::Final, &raster, true, ample)
             .unwrap();
-        disk.write_with_space(scene, key(3), Kind::Quick, &raster, ample)
+        disk.write_with_space(scene, key(3), Kind::Quick, &raster, true, ample)
             .unwrap();
-        disk.write_with_space(scene, key(4), Kind::Final, &raster, ample)
+        disk.write_with_space(scene, key(4), Kind::Final, &raster, true, ample)
             .unwrap();
         assert!(disk.read(scene, key(3), Kind::Quick).is_none());
         assert!(disk.read(scene, key(2), Kind::Final).is_some());
         assert!(disk.read(scene, key(4), Kind::Final).is_some());
-        disk.write_with_space(scene, key(5), Kind::Final, &raster, |_| Ok(MIN_FREE))
+        disk.write_with_space(scene, key(5), Kind::Final, &raster, true, |_| Ok(MIN_FREE))
             .unwrap();
         assert!(disk.read(scene, key(5), Kind::Final).is_none());
         assert_eq!(
@@ -559,19 +578,19 @@ mod tests {
         };
         let scene = key(9);
         // Write a Full Final frame and a Showing frame.
-        disk.write_with_space(scene, key(1), Kind::Final, &full, ample)
+        disk.write_with_space(scene, key(1), Kind::Final, &full, true, ample)
             .unwrap();
-        disk.write_with_space(scene, key(1), Kind::ShowingFinal, &small_show, ample)
+        disk.write_with_space(scene, key(1), Kind::ShowingFinal, &small_show, true, ample)
             .unwrap();
         // A second Full Final frame must NOT evict the Showing form!
-        disk.write_with_space(scene, key(2), Kind::Final, &full, ample)
+        disk.write_with_space(scene, key(2), Kind::Final, &full, true, ample)
             .unwrap();
         assert!(disk.read(scene, key(1), Kind::ShowingFinal).is_some());
         assert_eq!(disk.read(scene, key(1), Kind::ShowingFinal).unwrap().size, [1, 1]);
         assert!(disk.read(scene, key(1), Kind::Final).is_none());
         assert!(disk.read(scene, key(2), Kind::Final).is_some());
         // Growing the window replaces the smaller Showing form atomically.
-        disk.write_with_space(scene, key(1), Kind::ShowingFinal, &bigger_show, ample)
+        disk.write_with_space(scene, key(1), Kind::ShowingFinal, &bigger_show, true, ample)
             .unwrap();
         assert_eq!(disk.read(scene, key(1), Kind::ShowingFinal).unwrap().size, [2, 1]);
         // Adding a Showing form evicts Full forms when disk is tight.
@@ -580,7 +599,7 @@ mod tests {
             limit: bigger_len + small_len,
         };
         tight
-            .write_with_space(scene, key(2), Kind::ShowingFinal, &small_show, ample)
+            .write_with_space(scene, key(2), Kind::ShowingFinal, &small_show, true, ample)
             .unwrap();
         assert!(tight.read(scene, key(2), Kind::Final).is_none());
         assert!(tight.read(scene, key(1), Kind::ShowingFinal).is_some());
