@@ -33,6 +33,8 @@ Fast traces one reflected segment. Use Final for a mirror seen in another mirror
 
 For interiors lit by their own lamps, add a `light_zones` entry for the room and run `rendom bake light`. The zone gives directly seen and reflected surfaces the same baked room light and reduces mottling from live diffuse bounce.
 
+Fast can skip camera draws behind opaque geometry when enough work is likely to be hidden. Set `RENDOM_HIDDEN=off` to compare. `rendom frame --quality fast --view hidden` marks rejected screen bounds in orange for mesh draws, blue for copy cells, yellow for individual copies and green for foliage. `rendom speed --quality fast` reports the corresponding counts for its sampled frames.
+
 ## Picture
 
 Run `rendom guide rendering --picture` to write `rendering.png` from the example above (the first draft frame rendered by `rendom render draft`).
