@@ -1,6 +1,6 @@
 //! The Slang library in this process. It is opened at the first real compile, so a process that finds everything in
 //! the cache never pays for it.
-use crate::{Error, Result, slang_library, tools_dir};
+use crate::{Error, Result, Target, slang_library, tools_dir};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
@@ -22,6 +22,7 @@ struct Request {
     optimize: c_int,
     debug: c_int,
     stage: c_int,
+    metal: c_int,
     user: *mut c_void,
     load: unsafe extern "C" fn(*mut c_void, *const c_char, *mut *const c_void, *mut usize) -> c_int,
     emit: unsafe extern "C" fn(*mut c_void, c_int, *const c_void, usize),
@@ -117,11 +118,13 @@ pub(crate) struct Input<'a> {
     pub optimize: i32,
     pub debug: i32,
     pub stage: i32,
+    pub target: Target,
 }
 
 #[derive(Default)]
 pub(crate) struct Output {
     pub spirv: Vec<u32>,
+    pub metal: String,
     pub diagnostics: String,
     pub reflection: String,
     pub failure: String,
@@ -175,6 +178,7 @@ unsafe extern "C" fn emit(user: *mut c_void, what: c_int, data: *const c_void, s
         }
         1 => out.diagnostics += &(text() + "\n"),
         2 => out.reflection = text(),
+        4 => out.metal = text(),
         _ => out.failure = text(),
     }
 }
@@ -222,6 +226,7 @@ pub(crate) fn compile(
         optimize: i.optimize,
         debug: i.debug,
         stage: i.stage,
+        metal: c_int::from(i.target == Target::Metal),
         user: (&raw mut user).cast(),
         load,
         emit,
@@ -315,6 +320,7 @@ mod tests {
             optimize: 1,
             debug: 0,
             stage: 0,
+            metal: 0,
             user: (&raw mut user).cast(),
             load: endless,
             emit,

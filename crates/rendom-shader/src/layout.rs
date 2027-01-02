@@ -39,7 +39,7 @@ pub enum ParamKind {
     Push {
         size: u32,
     },
-    /// `ConstantBuffer<T>`, with its size in bytes.
+    /// `ConstantBuffer<T>`, or the constant storage of a Metal argument block, with its size in bytes.
     Constants {
         size: u32,
     },
@@ -58,7 +58,13 @@ pub enum ParamKind {
 }
 
 impl Layout {
-    pub(crate) fn read(json: &str, entry: &str, path: &str, stage: crate::Stage) -> Result<Layout> {
+    pub(crate) fn read(
+        json: &str,
+        entry: &str,
+        path: &str,
+        stage: crate::Stage,
+        target: crate::Target,
+    ) -> Result<Layout> {
         let bad = |m: String| {
             Error::new(
                 "shader.layout",
@@ -109,6 +115,10 @@ impl Layout {
                     ParamKind::Push { size: size(t) }
                 }
                 ("constantBuffer", _) => ParamKind::Constants { size: size(t) },
+                ("parameterBlock", _) if target == crate::Target::Metal => {
+                    // Resource members and their encodings are in the full Metal reflection.
+                    ParamKind::Constants { size: size(t) }
+                }
                 ("resource", "structuredBuffer" | "byteAddressBuffer") => {
                     let (size, step) = (
                         uniform(&t["resultType"], "value"),

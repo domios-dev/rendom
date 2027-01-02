@@ -2077,6 +2077,14 @@ dependencies = [
 [[package]]
 name = "rendom-sound"
 version = "0.1.0"
+dependencies = [
+ "rendom-act",
+ "rendom-core",
+ "rendom-scene",
+ "rendom-solid",
+ "rendom-speaker",
+ "serde_json",
+]
 
 [[package]]
 name = "rendom-speaker"

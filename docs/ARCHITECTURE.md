@@ -8,7 +8,6 @@ Dependencies point strictly downwards. `rendom-core/tests/borders.rs` verifies e
 
 ```text dependencies
 rendom-core:
-rendom-sound:
 rendom-speaker: rendom-core
 rendom-image:
 rendom-files:
@@ -32,6 +31,7 @@ rendom-parts: rendom-core rendom-files rendom-scene rendom-layout
 rendom-letters: rendom-core rendom-files rendom-image
 rendom-mesh: rendom-core
 rendom-solid: rendom-core rendom-mesh rendom-scene
+rendom-sound: rendom-core rendom-scene rendom-solid
 rendom-water: rendom-core rendom-scene rendom-solid
 rendom-act: rendom-cache rendom-core rendom-mesh rendom-motion rendom-scene rendom-solid rendom-water
 rendom-model: rendom-core rendom-files rendom-form rendom-mesh

@@ -19,22 +19,22 @@ rendom play --scene scene.json --sound tone.wav --samples 1 --seconds 1 --port 4
 
 ## Five values
 
-- `scene sound add NAME FILE from=STRIKE` starts once. `on=ACT.ends` follows a performed event. Give comma-separated files to vary repeated events.
-- Use `gain=-6`, `pan=-1`, `looped=true`, `trim=IN,OUT` and `fade=IN,OUT`. Gain keys follow the film clock. Use `scene sound set` or `rm` for revisioned edits.
-- The buses are voice, effects, world and music. Use `scene bus set` with `into=BUS` to route or `under=BUS,DB` to duck.
-- Use `rendom play --sound out/mix.wav`. Space pauses, arrows scrub, I and O loop, and M mutes.
+- `scene sound add NAME FILE from=STRIKE` starts once; `on=HERO.step` follows footfalls by place and strength. Comma-separated files vary without consecutive repeats.
+- Place a cue with `at=OBJECT`, `near=1`, `far=20`. The camera is the ear: equal-power pan, distance falloff, click-free 20 ms cuts.
+- Use `gain=-6`, `pan=-1`, `looped=true`, `trim=IN,OUT` and `fade=IN,OUT`. Use `scene sound set` or `rm` for revisioned edits.
+- Buses are voice, effects, world and music (`world` when placed). Use `scene bus set` with `into=BUS` or `under=BUS,DB` to duck.
 - `rendom render fast --video out/film.mp4` and `rendom export clip --scene scene.json --dir out/fast` automatically include the scene mix.
 
-From an empty folder, use a test tone for three cues.
+From an empty folder, mix film cues and a placed hum.
 
 ```sh
 rendom scene new --name sound_demo --by demo
+rendom scene add lamp class=block size=[0.4,0.4,1.2] on=ground --by demo
 rendom clock set end 2 --by demo
-rendom clock set bell.hit --at 1.5 --by demo
 ffmpeg -nostdin -loglevel error -f lavfi -i "sine=frequency=440:duration=2" tone.wav
 rendom scene sound add score tone.wav bus=music fade=0.1,0.2 --by demo
 rendom scene sound add line tone.wav bus=voice from=0.7 trim=0,0.4 --by demo
-rendom scene sound add bell tone.wav from=bell.hit trim=0,0.08 --by demo
+rendom scene sound add hum tone.wav at=lamp near=1 far=12 gain=-6 looped=true --by demo
 rendom sound mix --out out/mix.wav
 rendom sound check
 ```
