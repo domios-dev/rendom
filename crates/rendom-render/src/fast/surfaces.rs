@@ -2,6 +2,7 @@
 
 use super::finish::RenderView;
 use super::foliage::{FastFoliage, FoliageDraw, FoliageStyleTargets, FoliageTargets};
+use super::hidden::{self, DepthDraw, Hidden, HiddenPyramid, MeshTest, Occluder};
 use super::kernels::ShaderBatch;
 use super::kernels::{NamedKernels, ShaderName};
 use super::{Bind, FrameData, instances};
@@ -99,8 +100,8 @@ pub(super) struct DrawPush {
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::NoUninit)]
-struct LodDrawPush {
-    base_draw: u32,
+pub(super) struct LodDrawPush {
+    pub(super) base_draw: u32,
 }
 
 #[repr(C)]
@@ -153,6 +154,7 @@ pub(super) struct FastSurfacePass {
 }
 
 pub(super) struct Surfaces {
+    hidden: Option<Hidden>,
     pipe_mesh: GraphicsPipeline,
     pipe_mesh_instanced: GraphicsPipeline,
     pipe_mesh_cutout: Option<GraphicsPipeline>,
@@ -190,6 +192,7 @@ pub(super) struct Surfaces {
 pub(super) struct Rasterized {
     cam: RasterCam,
     vis_ms: rendom_graph::ImageId,
+    pub(super) pyramid: Option<HiddenPyramid>,
 }
 
 pub(super) struct ResolveInputs<'a> {
@@ -226,6 +229,7 @@ enum SurfaceDispatch {
 }
 
 pub(super) struct SurfaceFrame {
+    pub(super) pyramid: Option<HiddenPyramid>,
     pub(super) cam: RasterCam,
     pub(super) hits: BufferId,
     pub(super) edge_hits: BufferId,
@@ -258,6 +262,7 @@ pub(super) struct RasterSources {
 }
 
 pub(super) struct RasterPipelines {
+    hidden: Option<Hidden>,
     pub(super) pipe_mesh: GraphicsPipeline,
     pub(super) pipe_mesh_instanced: GraphicsPipeline,
     pub(super) pipe_mesh_cutout: Option<GraphicsPipeline>,
@@ -367,6 +372,11 @@ impl RasterSources {
         let vs_boxes = shaders.compile(vs_boxes_src)?;
         let vs_planes = shaders.compile(vs_planes_src)?;
         let fs_vis = shaders.compile(fs_vis_src)?;
+        let hidden = if hidden::enabled() {
+            Some(Hidden::compile(shaders, &vs_mesh, &vs_mesh_lod)?)
+        } else {
+            None
+        };
         let make_pipe_with = |name: &'static str,
                               vertex: &rendom_shader::Shader,
                               fragment: &rendom_shader::Shader| {
@@ -411,6 +421,7 @@ impl RasterSources {
             };
 
         Ok(RasterPipelines {
+            hidden,
             pipe_mesh,
             pipe_mesh_instanced,
             pipe_mesh_cutout,
@@ -682,6 +693,7 @@ impl Surfaces {
             ..
         } = sources;
         let RasterPipelines {
+            hidden,
             pipe_mesh,
             pipe_mesh_instanced,
             pipe_mesh_cutout,
@@ -700,6 +712,7 @@ impl Surfaces {
         } = bounds;
         (
             Self {
+                hidden,
                 pipe_mesh,
                 pipe_mesh_instanced,
                 pipe_mesh_cutout,
@@ -888,6 +901,7 @@ impl Surfaces {
         &mut self,
         passes: &mut Passes,
         data: &FrameData<'_>,
+        hidden_diagnostics: bool,
     ) -> Rasterized {
         let FrameData {
             moment,
@@ -941,6 +955,8 @@ impl Surfaces {
                 solid_count: u32,
                 triangle_count: u32,
                 first_corner: u32,
+                solid_cmd: Option<u32>,
+                cut_cmd: Option<u32>,
             },
             LodIndirect {
                 first_draw: u32,
@@ -948,6 +964,11 @@ impl Surfaces {
             },
         }
         let mut mesh_plan: Vec<MeshDrawPlan> = Vec::with_capacity(raster.mesh_draws.len());
+        let mut occluders = Vec::new();
+        let mut mesh_tests = Vec::new();
+        let mut hidden_work = Vec::new();
+        let mut full_mesh_tests = Vec::new();
+        let test_meshes = self.hidden.is_some();
         let mut lod_stats = FastLodStats::default();
         self.lod_cmds_scratch.clear();
         self.lod_meta_scratch.clear();
@@ -1047,6 +1068,12 @@ impl Surfaces {
             let mut sel_iter = selections.into_iter().peekable();
             for &(_, idx) in &sorted_draws {
                 let d = &raster.mesh_draws[idx];
+                let occluder_rest =
+                    if self.hidden.is_some() && d.is_static && d.solid_count == d.triangle_count {
+                        self.mesh_rest.get(&d.row)
+                    } else {
+                        None
+                    };
                 if sel_iter.peek().is_some_and(|(sidx, _)| *sidx == idx) {
                     let (_, sel) = sel_iter.next().unwrap();
                     let lod = d.meshlets.as_ref().expect("candidate has meshlets");
@@ -1133,6 +1160,33 @@ impl Surfaces {
                     }
                     let added_draws = self.lod_cmds_scratch.len() as u32 - first_draw;
                     if added_draws > 0 {
+                        if test_meshes {
+                            let rest = &self.mesh_rest[&d.row];
+                            hidden_work.push(hidden::Work {
+                                center: rest.rest_place,
+                                radius: 0.5 * rendom_core::math::dot(rest.full_size, rest.full_size).sqrt(),
+                                count: sel.active_triangles,
+                            });
+                            mesh_tests.push(MeshTest {
+                                row: d.row,
+                                first_command: first_draw,
+                                command_count: added_draws,
+                                pad: 0,
+                            });
+                        }
+                        if let Some(rest) = occluder_rest
+                            && let Some(candidate) = Occluder::new(
+                                &cam,
+                                rest,
+                                sel.active_triangles,
+                                DepthDraw::Lod {
+                                    first_draw,
+                                    draw_count: added_draws,
+                                },
+                            )
+                        {
+                            occluders.push(candidate);
+                        }
                         if let Some(MeshDrawPlan::LodIndirect { draw_count, .. }) =
                             mesh_plan.last_mut()
                         {
@@ -1145,18 +1199,91 @@ impl Surfaces {
                         }
                     }
                 } else {
+                    if let Some(rest) = occluder_rest
+                        && let Some(candidate) = Occluder::new(
+                            &cam,
+                            rest,
+                            d.triangle_count as usize,
+                            DepthDraw::Mesh {
+                                row: d.row,
+                                first_triangle: d.first_triangle,
+                                triangle_count: d.triangle_count,
+                                first_corner: d.first_corner,
+                            },
+                        )
+                    {
+                        occluders.push(candidate);
+                    }
+                    if test_meshes
+                        && d.is_static
+                        && d.triangle_count >= 2048
+                        && let Some(rest) = self.mesh_rest.get(&d.row)
+                    {
+                        hidden_work.push(hidden::Work {
+                            center: rest.rest_place,
+                            radius: 0.5 * rendom_core::math::dot(rest.full_size, rest.full_size).sqrt(),
+                            count: d.triangle_count as usize,
+                        });
+                        full_mesh_tests.push(mesh_plan.len());
+                    }
                     mesh_plan.push(MeshDrawPlan::Full {
                         row: d.row,
                         first_triangle: d.first_triangle,
                         solid_count: d.solid_count,
                         triangle_count: d.triangle_count,
                         first_corner: d.first_corner,
+                        solid_cmd: None,
+                        cut_cmd: None,
                     });
                 }
             }
             lod_stats.gather_ms = t_emit.elapsed().as_secs_f64() * 1e3;
         }
         self.last_lod_stats = lod_stats;
+
+        let many_copies = self.instances.as_ref().is_some_and(|instances| instances.count() >= 1024)
+            || self.foliage.as_ref().is_some_and(|foliage| foliage.count() >= 1024);
+        let selected_occluders = if self.last_lod_stats.active_triangles >= 1_000_000 || many_copies {
+            hidden::choose_occluders(
+                &mut occluders, &cam, &hidden_work,
+                self.instances.as_ref().map_or(&[], instances::FastInstances::hidden_work),
+                self.foliage.as_ref().map_or(&[], FastFoliage::hidden_work),
+            )
+        } else {
+            None
+        };
+        if selected_occluders.is_some() {
+            for index in full_mesh_tests {
+                let MeshDrawPlan::Full {
+                    row, first_triangle, solid_count, triangle_count, first_corner, solid_cmd, cut_cmd,
+                } = &mut mesh_plan[index] else { unreachable!("only full meshes are in this list"); };
+                let first_command = self.lod_cmds_scratch.len() as u32;
+                let mut emit = |first_triangle, count| {
+                    let slot = self.lod_cmds_scratch.len() as u32;
+                    self.lod_cmds_scratch.push(DrawIndexedIndirectCommand {
+                        index_count: count * 3,
+                        instance_count: 1,
+                        first_index: first_triangle * 3,
+                        vertex_offset: 0,
+                        first_instance: 0,
+                    });
+                    self.lod_meta_scratch.push(MeshletDrawMeta {
+                        row: *row, first_corner: *first_corner, first_prim: 0, _pad: 0,
+                    });
+                    slot
+                };
+                *solid_cmd = (*solid_count > 0).then(|| emit(*first_triangle, *solid_count));
+                *cut_cmd = (*solid_count < *triangle_count).then(|| {
+                    emit(*first_triangle + *solid_count, *triangle_count - *solid_count)
+                });
+                mesh_tests.push(MeshTest {
+                    row: *row,
+                    first_command,
+                    command_count: self.lod_cmds_scratch.len() as u32 - first_command,
+                    pad: 0,
+                });
+            }
+        }
 
         // Upload compact indirect draw commands + draw metadata (~36 B/selected meshlet, zero triangle gathering!).
         let lod_indirect_bufs: Option<(BufferId, BufferId)> = if !self.lod_cmds_scratch.is_empty() {
@@ -1243,10 +1370,20 @@ impl Surfaces {
 
         let lod_meshlets = raster.lod_meshlets;
         let forest_light = matches!(scene.film.forest, rendom_scene::Forest::Light);
-        let culled_instances = self
-            .instances
-            .as_ref()
-            .map(|inst| inst.record_cull(passes, camera, &cam, raster.now, forest_light));
+        let pyramid = self.hidden.as_ref().zip(selected_occluders.as_deref())
+            .and_then(|(hidden, occluders)| hidden.record(passes, hidden::Inputs {
+                raster,
+                camera: &cam,
+                size,
+                indirect: lod_indirect_bufs,
+                occluders,
+                tests: &mesh_tests,
+                diagnostics: hidden_diagnostics,
+            }));
+        let tested_direct_draws = pyramid.and(lod_indirect_bufs);
+        let culled_instances = self.instances.as_ref().map(|inst| {
+            inst.record_cull(passes, camera, &cam, raster.now, forest_light, pyramid.as_ref())
+        });
 
         let vis_ms = passes.temp_image(
             "vis msaa",
@@ -1335,6 +1472,8 @@ impl Surfaces {
                         solid_count,
                         triangle_count: _,
                         first_corner,
+                        solid_cmd,
+                        cut_cmd: _,
                     } => {
                         if solid_count == 0 {
                             continue;
@@ -1351,15 +1490,11 @@ impl Surfaces {
                             .read("rest", raster.rest)
                             .read("now", raster.now)
                             .read("mesh_corners", m[3]);
-                        rp = rp.draw_indexed(
-                            draw,
-                            m[2],
-                            first_triangle * 3,
-                            solid_count * 3,
-                            0,
-                            1,
-                            0,
-                        );
+                        rp = if let (Some(slot), Some((commands, _))) = (solid_cmd, tested_direct_draws) {
+                            rp.draw_indexed_indirect(draw, m[2], commands, u64::from(slot) * u64::from(cmd_stride), 1, cmd_stride)
+                        } else {
+                            rp.draw_indexed(draw, m[2], first_triangle * 3, solid_count * 3, 0, 1, 0)
+                        };
                     }
                     MeshDrawPlan::LodIndirect {
                         first_draw,
@@ -1463,6 +1598,8 @@ impl Surfaces {
                             solid_count,
                             triangle_count,
                             first_corner,
+                            cut_cmd,
+                            solid_cmd: _,
                         } = *plan
                             && solid_count < triangle_count
                         {
@@ -1485,15 +1622,11 @@ impl Surfaces {
                                 .read("cut_parts", cp)
                                 .read("cut_uv", cuv)
                                 .read("cut_dots", cd);
-                            rp = rp.draw_indexed(
-                                draw,
-                                m[2],
-                                (first_triangle + solid_count) * 3,
-                                asked * 3,
-                                0,
-                                1,
-                                0,
-                            );
+                            rp = if let (Some(slot), Some((commands, _))) = (cut_cmd, tested_direct_draws) {
+                                rp.draw_indexed_indirect(draw, m[2], commands, u64::from(slot) * u64::from(cmd_stride), 1, cmd_stride)
+                            } else {
+                                rp.draw_indexed(draw, m[2], (first_triangle + solid_count) * 3, asked * 3, 0, 1, 0)
+                            };
                         }
                     }
                 }
@@ -1512,7 +1645,7 @@ impl Surfaces {
         }
         rp.finish();
 
-        Rasterized { cam, vis_ms }
+        Rasterized { cam, vis_ms, pyramid }
     }
 
     pub(super) fn resolve_surfaces(
@@ -1533,7 +1666,7 @@ impl Surfaces {
             stage,
             ..
         } = *data;
-        let Rasterized { cam, vis_ms } = rasterized;
+        let Rasterized { cam, vis_ms, pyramid } = rasterized;
         let RenderView {
             diagnostic,
             has_style,
@@ -1734,6 +1867,7 @@ impl Surfaces {
         };
 
         SurfaceFrame {
+            pyramid,
             cam,
             hits,
             edge_hits,
@@ -1755,14 +1889,23 @@ impl Surfaces {
         }
     }
 
+    pub(super) fn show_hidden(
+        &self, passes: &mut Passes, surfaces: &SurfaceFrame, picture: BufferId, colour: BufferId,
+    ) {
+        if let (Some(hidden), Some(pyramid)) = (&self.hidden, &surfaces.pyramid) {
+            hidden.show(passes, pyramid, picture, colour);
+        }
+    }
+
     pub(super) fn record_foliage_draw(
         &self,
         passes: &mut Passes,
         data: &FrameData<'_>,
+        pyramid: Option<&HiddenPyramid>,
     ) -> Option<FoliageDraw> {
         self.foliage
             .as_ref()
-            .map(|foliage| foliage.record_draw(passes, data.moment))
+            .map(|foliage| foliage.record_draw(passes, data.moment, pyramid))
     }
 
     pub(super) fn record_foliage_composite(

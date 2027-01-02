@@ -1,6 +1,9 @@
 // GPU hierarchical spatial cell culler (192 m parent clusters -> 48 m Morton cells -> per-instance)
 // emitting compact indirect draw lists for static Build::Copies meshes and ground-plant boxes.
 import piece;
+#ifdef HIDDEN_QUERY
+#include "hidden.slang"
+#endif
 
 static const uint CELL_SMALL_FADE = 1u;
 static const uint CELL_HAS_VOXELS = 2u;
@@ -224,6 +227,10 @@ void cull_cells(uint3 dtid : SV_DispatchThreadID)
 
     float3 c = 0.5 * (cell.bounds_min + cell.bounds_max);
     float3 e = 0.5 * (cell.bounds_max - cell.bounds_min);
+#ifdef HIDDEN_QUERY
+    // Keep cells that can hand off to a different representation.
+    if ((meta.flags & CELL_HAS_VOXELS) == 0u && hiddenBox(c, e, 1u, 1u)) return;
+#endif
     float min_d = max(dot(c - params.eye, params.forward) - dot(e, abs(params.forward)), params.z_near);
     float max_px = projectedPx1080(meta.max_height, meta.max_xy_diam, min_d);
 
@@ -306,7 +313,11 @@ void cull_instances(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             if (!any(n.size <= 0.0))
             {
                 bool in_frust = (w.fully_inside != 0u) || sphereInFrustum(inst.center, inst.radius);
-                if (in_frust)
+                if (in_frust
+#ifdef HIDDEN_QUERY
+                    && !hiddenBox(inst.center, float3(inst.radius), 2u, 1u)
+#endif
+                )
                 {
                     float d = max(dot(inst.center - params.eye, params.forward) - inst.radius, params.z_near);
                     float px = projectedPx1080(inst.height, inst.xy_diam, d);

@@ -279,6 +279,21 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// Enables camera-occlusion counters on finished Fast frames.
+    pub fn set_hidden_counts(&mut self, on: bool) {
+        if let Own::Fast(own) = &mut self.0 {
+            own.set_hidden_counts(on);
+        }
+    }
+
+    /// Camera draw work rejected in the most recently finished Fast frame.
+    pub fn fast_hidden_counts(&self) -> Option<crate::HiddenCounts> {
+        match &self.0 {
+            Own::Fast(own) => Some(own.hidden_counts()),
+            Own::Full(_) | Own::Clay(_) => None,
+        }
+    }
+
     /// Cluster-LOD selection and triangle-reduction diagnostics from the most recent `Way::Fast` frame.
     pub fn fast_lod_stats(&self) -> Option<FastLodStats> {
         match &self.0 {

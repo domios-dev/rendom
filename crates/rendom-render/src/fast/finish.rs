@@ -215,6 +215,8 @@ impl<'a> Finish<'a> {
         let views = self.views.as_ref().expect("view kernel initialized");
         let view_code = if self.albedo_view {
             crate::views::VIEW_ALBEDO_CODE
+        } else if view.kind == View::Hidden {
+            View::Depth as u32
         } else {
             view.kind as u32
         };
@@ -477,6 +479,7 @@ impl Fast<'_> {
                 pack(&done, layers, started.metadata, self.quality.size)?
             }
         };
+        self.last_hidden_counts = super::HiddenCounts::read(&done, started.hidden_counts)?;
         Ok(Drawn {
             frame,
             picture,
@@ -504,6 +507,7 @@ impl Fast<'_> {
             ));
         };
         let img = take_gpu_image(target)?;
+        self.last_hidden_counts = super::HiddenCounts::read(&done, started.hidden_counts)?;
         Ok((img, done.report))
     }
 
@@ -528,6 +532,7 @@ impl Fast<'_> {
         let used = self.quality.size[0] as usize * self.quality.size[1] as usize * 4;
         out.clear();
         out.extend_from_slice(&bytes[..used]);
+        self.last_hidden_counts = super::HiddenCounts::read(&done, started.hidden_counts)?;
         Ok(done.report)
     }
 }

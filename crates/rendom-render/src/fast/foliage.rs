@@ -6,6 +6,7 @@
 //! Non-foliage scenes compile zero shaders and incur zero runtime cost.
 
 use super::Bind;
+use super::hidden::{self, HiddenPyramid, QueryKernels};
 use crate::error::of_card;
 use crate::parts::{Film, Moment, World};
 use crate::shaders::Shaders;
@@ -240,6 +241,8 @@ pub(crate) struct FastFoliage {
     entries_buf: Buffer,
     textures: Vec<Image>,
     cull_kernel: Kernel,
+    hidden_cull_kernel: Option<QueryKernels>,
+    hidden_work: Vec<hidden::Work>,
     indirect_kernel: Kernel,
     composite_kernel: Kernel,
     pipe_mesh_color: GraphicsPipeline,
@@ -560,6 +563,14 @@ pub(super) struct FoliageStyleTargets {
 }
 
 impl FastFoliage {
+    pub(super) fn hidden_work(&self) -> &[hidden::Work] {
+        &self.hidden_work
+    }
+
+    pub(super) fn count(&self) -> u32 {
+        self.instance_count
+    }
+
     /// Inspects `scene` and builds GPU-resident instanced foliage structures when any `Build::Copies`
     /// object instances models carrying a `rendom.foliage/1` map. Returns `Ok(None)` otherwise.
     pub(crate) fn new(
@@ -1226,6 +1237,11 @@ impl FastFoliage {
         shaders.ahead(&all_ahead);
 
         let cull_kernel = shaders.kernel(&cull_src)?;
+        let hidden_cull_kernel = if hidden::enabled() {
+            Some(QueryKernels::compile(shaders, cull_src.clone().define("HIDDEN_QUERY", 1))?)
+        } else {
+            None
+        };
         let indirect_kernel = shaders.kernel(&indirect_src)?;
         let composite_kernel = shaders.kernel(&comp_src)?;
 
@@ -1329,6 +1345,17 @@ impl FastFoliage {
             entries_buf,
             textures,
             cull_kernel,
+            hidden_cull_kernel,
+            hidden_work: if hidden::enabled() {
+                hidden::group_positions(instances.iter().filter_map(|instance| {
+                    let sp = &species_infos[instance.colour_meta[1] as usize];
+                    (sp.branch_meta[2] == 0 && sp.lod_counts[1] == 0
+                        && sp.lod_counts[2] == 0 && sp.impostor_grid[0] == 0)
+                        .then(|| std::array::from_fn(|i| instance.place_scale[i]))
+                }))
+            } else {
+                Vec::new()
+            },
             indirect_kernel,
             composite_kernel,
             pipe_mesh_color,
@@ -1353,7 +1380,12 @@ impl FastFoliage {
 
     /// Records GPU culling, indirect draw generation, 2048² swaying sun shadow pass,
     /// and the Near/Middle/Far-Voxel/Impostor color and camera depth pass.
-    pub(super) fn record_draw(&self, passes: &mut Passes, moment: &Moment) -> FoliageDraw {
+    pub(super) fn record_draw(
+        &self,
+        passes: &mut Passes,
+        moment: &Moment,
+        pyramid: Option<&HiddenPyramid>,
+    ) -> FoliageDraw {
         let size = moment.size;
         let camera = moment.camera();
         let [right, forward, up] = camera.axes();
@@ -1500,16 +1532,26 @@ impl FastFoliage {
             grass_near_px: 44.0 * res_scale,
             grass_min_px: 15.0 * res_scale,
         };
-        passes
-            .pass("foliage cull", &self.cull_kernel)
+        // Wind and brush interactions can move corners outside the rest sphere.
+        let pyramid = pyramid.filter(|_| fw.counts[2] == 0 && obs_count == 0);
+        let cull_kernel = match (pyramid, &self.hidden_cull_kernel) {
+            (Some(pyramid), Some(kernels)) => kernels.for_frame(pyramid),
+            _ => &self.cull_kernel,
+        };
+        let cull = Bind::new(passes, "foliage cull", cull_kernel)
             .constants("cparams", &cparams)
             .constants("cam", &cam)
             .constants("light", &light)
             .read("instances", instances_id)
             .read("species_info", species_id)
             .write("visible_lists", visible_lists)
-            .update("bucket_counts", bucket_counts)
-            .threads([self.instance_count, 1, 1]);
+            .update("bucket_counts", bucket_counts);
+        let cull = if let Some(pyramid) = pyramid {
+            pyramid.bind(cull)
+        } else {
+            cull
+        };
+        cull.threads([self.instance_count, 1]);
 
         // Pass 2: Build indirect draw commands from atomic visible counts.
         let iparams = IndirectParams {

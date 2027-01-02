@@ -29,6 +29,8 @@ The graphics card may be busy; a cold first render takes about 15 s (printing `c
 
 Fast runs `film.picture` looks (including `gouache`) and volumetric air, and omits mirror reflections, glass transmission, surface depth of field, and multi-bounce light; mirror-only objects and film distance fields are hidden, and unmeshed bounded forms draw as bounds. Use `final` for their full treatment.
 
+Fast can skip camera draws behind opaque geometry when enough work is likely to be hidden. Set `RENDOM_HIDDEN=off` to compare. `rendom frame --quality fast --view hidden` marks rejected screen bounds in orange for mesh draws, blue for copy cells, yellow for individual copies and green for foliage. `rendom speed --quality fast` reports the corresponding counts for its sampled frames.
+
 ## Picture
 
 Run `rendom guide rendering --picture` to write `rendering.png` from the example above (the first draft frame rendered by `rendom render draft`).
