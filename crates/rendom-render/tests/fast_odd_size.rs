@@ -12,16 +12,18 @@ use rendom_scene::Scene;
 fn fast_finish_omits_padding_at_odd_sizes() {
     let fixture = common::film::film();
     let folder = fixture.folder();
-    let scene = Scene::read("scene.json", &fixture.scene.to_string()).unwrap();
     let time = FilmTime::read("time.json", &fixture.time.to_string()).unwrap();
-    let film = Film {
-        scene: &scene,
-        time: &time,
-        folder: folder.path(),
-        rows: None,
-    };
     let device = Device::new(DeviceOptions::default()).unwrap();
     for size in [[97, 61], [271, 483]] {
+        let mut scene = fixture.scene.clone();
+        scene["frame"] = serde_json::json!(size);
+        let scene = Scene::read("scene.json", &scene.to_string()).unwrap();
+        let film = Film {
+            scene: &scene,
+            time: &time,
+            folder: folder.path(),
+            rows: None,
+        };
         let quality = Quality {
             size,
             ..Quality::named(Quality::FAST).unwrap()

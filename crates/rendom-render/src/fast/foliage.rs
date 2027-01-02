@@ -274,6 +274,9 @@ fn pack_tint(c: [f32; 3]) -> u32 {
     q(c[0]) | (q(c[1]) << 10) | (q(c[2]) << 20)
 }
 
+// The low 30 bits hold RGB10. The matching mask lives in foliage_common.slang.
+const FOLIAGE_MIRROR_ONLY: u32 = 1 << 30;
+
 fn hash_unit(mut h: u32) -> f32 {
     h ^= h >> 16;
     h = h.wrapping_mul(0x85eb_ca6b);
@@ -1067,7 +1070,7 @@ impl FastFoliage {
         let mut per_species_counts: Vec<u32> = vec![0; species_count as usize];
         let mut any_non_casting = false;
 
-        for (gi, _obj, of) in &owned_groups {
+        for (gi, object, of) in &owned_groups {
             let group = &world.groups[*gi];
             let count = group.table.rows();
             if count == 0 {
@@ -1077,6 +1080,11 @@ impl FastFoliage {
                 any_non_casting = true;
             }
             let first = group.first;
+            let camera_flags = if object.seen == rendom_scene::Seen::Mirror {
+                FOLIAGE_MIRROR_ONLY
+            } else {
+                0
+            };
             owned_rows.push((first, first + count as u32));
             let variants = group.table.u32s("variant").unwrap_or_default();
             let scales = group.table.f32s("scale").unwrap_or_default();
@@ -1104,7 +1112,7 @@ impl FastFoliage {
                 instances.push(FoliageInstance {
                     place_scale: [rest.rest_place[0], rest.rest_place[1], rest.rest_place[2], sc],
                     turn: rest.rest_turn,
-                    colour_meta: [pack_tint(tint), sp_id, rest.seed, group.object.0],
+                    colour_meta: [pack_tint(tint) | camera_flags, sp_id, rest.seed, group.object.0],
                 });
             }
         }
@@ -1349,7 +1357,8 @@ impl FastFoliage {
             hidden_work: if hidden::enabled() {
                 hidden::group_positions(instances.iter().filter_map(|instance| {
                     let sp = &species_infos[instance.colour_meta[1] as usize];
-                    (sp.branch_meta[2] == 0 && sp.lod_counts[1] == 0
+                    (instance.colour_meta[0] & FOLIAGE_MIRROR_ONLY == 0
+                        && sp.branch_meta[2] == 0 && sp.lod_counts[1] == 0
                         && sp.lod_counts[2] == 0 && sp.impostor_grid[0] == 0)
                         .then(|| std::array::from_fn(|i| instance.place_scale[i]))
                 }))

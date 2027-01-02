@@ -224,7 +224,7 @@ void cull_cells(uint3 dtid : SV_DispatchThreadID)
     float3 e = 0.5 * (cell.bounds_max - cell.bounds_min);
 #ifdef HIDDEN_QUERY
     // Keep cells that can hand off to a different representation.
-    if ((meta.flags & CELL_HAS_VOXELS) == 0u && hiddenBox(c, e, 1u, 1u)) return;
+    if ((meta.flags & CELL_HAS_VOXELS) == 0u && hiddenBox(c, e, 0.0, 1u, 1u)) return;
 #endif
     float min_d = max(dot(c - params.eye, params.forward) - dot(e, abs(params.forward)), params.z_near);
     float max_px = projectedPx1080(meta.max_height, meta.max_xy_diam, min_d);
@@ -308,7 +308,7 @@ void cull_instances(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 bool in_frust = (w.fully_inside != 0u) || sphereInFrustum(inst.center, inst.radius);
                 if (in_frust
 #ifdef HIDDEN_QUERY
-                    && !hiddenBox(inst.center, float3(inst.radius), 2u, 1u)
+                    && !hiddenBox(inst.center, float3(inst.radius), largestComponent(abs(n.place)), 2u, 1u)
 #endif
                 )
                 {

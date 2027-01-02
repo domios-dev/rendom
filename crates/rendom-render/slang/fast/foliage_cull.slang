@@ -90,12 +90,15 @@ void main(uint3 id : SV_DispatchThreadID)
     }
 
     // 2. Camera frustum cull.
+    // Mirror-only instances keep their shadow entry and never enter a camera bucket.
+    if ((inst.colour_meta.x & FOLIAGE_MIRROR_ONLY) != 0u) return;
     if (!inFrustum(world_mid, radius * 1.15)) return;
 #ifdef HIDDEN_QUERY
     // Grass can be widened, and alternate levels may extend beyond the near mesh.
     // The Rust recorder also requires wind and brush interactions to be inactive.
     if (sp.branch_meta.z == 0u && sp.lod_counts.y == 0u && sp.lod_counts.z == 0u
-        && sp.impostor_grid.x == 0u && hiddenBox(world_mid, float3(radius), 3u, 1u)) return;
+        && sp.impostor_grid.x == 0u
+        && hiddenBox(world_mid, float3(radius), largestComponent(abs(inst.place_scale.xyz)), 3u, 1u)) return;
 #endif
 
     float dist = max(length(world_mid - cam.eye), 0.1);

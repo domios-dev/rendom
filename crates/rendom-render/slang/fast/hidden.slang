@@ -65,6 +65,13 @@ void reduce_level(uint3 pixel : SV_DispatchThreadID)
 }
 #endif
 
+float4 hiddenPixelBounds(float2 lo_ndc, float2 hi_ndc, uint2 size)
+{
+    float2 half_size = 0.5 * float2(size);
+    return float4((float2(lo_ndc.x, -hi_ndc.y) + 1.0) * half_size - 1.0,
+                  (float2(hi_ndc.x, -lo_ndc.y) + 1.0) * half_size + 1.0);
+}
+
 #ifdef HIDDEN_QUERY
 struct HiddenCamera
 {
@@ -101,15 +108,28 @@ void countHidden(float2 lo_px, float2 hi_px, uint kind, uint count)
 }
 #endif
 
-bool hiddenRect(float2 lo_ndc, float2 hi_ndc, float nearest, uint kind, uint count)
+float largestComponent(float3 v)
+{
+    return max(v.x, max(v.y, v.z));
+}
+
+float depthRoundoff(float row_extent)
+{
+    // Raster rounds row + rotated corner before subtracting eye; the query subtracts eye first and adds the projected extents.
+    // Bound the adds and three-term dots of both paths by 32u and the two quaternion evaluations by 96u, with u = 2^-24.
+    return (128.0 / 16777216.0) * (largestComponent(abs(hidden_camera.eye)) + row_extent);
+}
+
+bool hiddenRect(float2 lo_ndc, float2 hi_ndc, float nearest, float roundoff, uint kind, uint count)
 {
     float2 shift = float2(hidden_camera.shift_x, hidden_camera.shift_y);
     float2 proj = float2(hidden_camera.inv_half_x, hidden_camera.inv_half_y);
     lo_ndc = (lo_ndc - shift) * proj;
     hi_ndc = (hi_ndc - shift) * proj;
 
-    float2 lo_px = (float2(lo_ndc.x, -hi_ndc.y) + 1.0) * (0.5 * float2(hidden_camera.size)) - 1.0;
-    float2 hi_px = (float2(hi_ndc.x, -lo_ndc.y) + 1.0) * (0.5 * float2(hidden_camera.size)) + 1.0;
+    float4 bounds = hiddenPixelBounds(lo_ndc, hi_ndc, hidden_camera.size);
+    float2 lo_px = bounds.xy;
+    float2 hi_px = bounds.zw;
     float2 limit = float2(hidden_camera.size - 1u);
     uint2 lower = uint2(clamp(lo_px, 0.0, limit)) >> 3u;
     uint2 upper = uint2(clamp(hi_px, 0.0, limit)) >> 3u;
@@ -124,13 +144,14 @@ bool hiddenRect(float2 lo_ndc, float2 hi_ndc, float nearest, uint kind, uint cou
     uint hi_row = offset + upper.y * row_width;
     float depth = min(min(hidden_depth[lo_row + lower.x], hidden_depth[lo_row + upper.x]),
                       min(hidden_depth[hi_row + lower.x], hidden_depth[hi_row + upper.x]));
+    nearest = max(nearest - roundoff, hidden_camera.near_z);
     bool occluded = hidden_camera.near_z / nearest + 2.0e-6 < depth;
 #ifdef HIDDEN_DIAGNOSTICS
     if (occluded) countHidden(lo_px, hi_px, kind, count);
 #endif
     return occluded;
 }
-bool hiddenBox(float3 center, float3 half_extent, uint kind, uint count)
+bool hiddenBox(float3 center, float3 half_extent, float row_extent, uint kind, uint count)
 {
     float3 rel = center - hidden_camera.eye;
     float3 radii = float3(dot(abs(hidden_camera.right), half_extent),
@@ -145,7 +166,8 @@ bool hiddenBox(float3 center, float3 half_extent, uint kind, uint count)
     float2 high_xy = center_xy + radii.xy;
     float2 lo_ndc = min(low_xy / nearest, low_xy / farthest);
     float2 hi_ndc = max(high_xy / nearest, high_xy / farthest);
-    return hiddenRect(lo_ndc, hi_ndc, nearest, kind, count);
+    float scale = max(row_extent, largestComponent(abs(center))) + dot(half_extent, float3(1.0));
+    return hiddenRect(lo_ndc, hi_ndc, nearest, depthRoundoff(scale), kind, count);
 }
 #endif
 
@@ -185,7 +207,8 @@ bool hiddenMesh(PieceRest rest_piece, PieceNow pose, uint count)
     float3 half_size = pose.size * 0.5;
     if (any(half_size <= 0.0) || hidden_camera.levels == 0) return false;
 
-    float3 center = viewAxes(pieceMiddle(rest_piece, pose) - hidden_camera.eye);
+    float3 middle = pieceMiddle(rest_piece, pose);
+    float3 center = viewAxes(middle - hidden_camera.eye);
     float3 x = viewAxes(rotate(pose.turn, float3(half_size.x, 0, 0)));
     float3 y = viewAxes(rotate(pose.turn, float3(0, half_size.y, 0)));
     float3 z = viewAxes(rotate(pose.turn, float3(0, 0, half_size.z)));
@@ -206,7 +229,8 @@ bool hiddenMesh(PieceRest rest_piece, PieceNow pose, uint count)
         lo = min(lo, p);
         hi = max(hi, p);
     }
-    return hiddenRect(lo, hi, nearest, 0u, count);
+    float scale = largestComponent(max(abs(pose.place), abs(middle))) + dot(half_size, float3(1.0));
+    return hiddenRect(lo, hi, nearest, depthRoundoff(scale), 0u, count);
 }
 
 

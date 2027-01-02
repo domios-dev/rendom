@@ -13,6 +13,8 @@ use rendom_shader::{Shader, ShaderSource, Stage};
 
 const MOST_OCCLUDERS: usize = 20;
 const DEPTH_TRIANGLE_BUDGET: usize = 180_000;
+pub(super) const MAX_MESH_TESTS: usize = 65_535;
+const MIN_OCCLUDER_AREA: f32 = 0.035;
 
 /// The four counters precede a tile mask showing where decisions were made.
 const COUNTER_WORDS: u64 = 4;
@@ -158,13 +160,13 @@ fn enough_work(
 }
 
 /// Choose a bounded amount of opaque geometry, and skip recording when it cannot hide enough work.
-pub(super) fn choose_occluders<'a>(
-    occluders: &'a mut [Occluder],
+pub(super) fn choose_occluders(
+    occluders: &mut [Occluder],
     camera: &RasterCam,
-    meshes: &[Work],
+    meshes: impl Iterator<Item = Work>,
     copies: &[Work],
     foliage: &[Work],
-) -> Option<Vec<&'a Occluder>> {
+) -> Vec<usize> {
     occluders.sort_unstable_by(|a, b| b.area.total_cmp(&a.area));
     let mut budget = DEPTH_TRIANGLE_BUDGET;
     let selected: Vec<_> = occluders
@@ -179,12 +181,14 @@ pub(super) fn choose_occluders<'a>(
         })
         .collect();
     if selected.is_empty()
-        || !(enough_work(meshes.iter().copied(), 150_000, camera, &selected)
-            || enough_work(copies.iter().chain(foliage).copied(), 96, camera, &selected))
+        || !(enough_work(copies.iter().chain(foliage).copied(), 96, camera, &selected)
+            || enough_work(meshes, 150_000, camera, &selected))
     {
-        return None;
+        return Vec::new();
     }
-    Some(selected)
+    let mut draws: Vec<_> = selected.into_iter().map(|wall| wall.mesh_index).collect();
+    draws.sort_unstable();
+    draws
 }
 
 /// Named inputs from the visibility recorder. The indirect commands retain their draw order.
@@ -193,7 +197,7 @@ pub(super) struct Inputs<'a> {
     pub camera: &'a RasterCam,
     pub size: [u32; 2],
     pub indirect: Option<(BufferId, BufferId)>,
-    pub occluders: &'a [&'a Occluder],
+    pub occluders: &'a [DepthDraw],
     pub tests: &'a [MeshTest],
     pub diagnostics: bool,
 }
@@ -290,7 +294,7 @@ pub(super) struct Occluder {
     high: [f32; 2],
     back: f32,
     triangles: usize,
-    draw: DepthDraw,
+    mesh_index: usize,
 }
 
 impl Occluder {
@@ -298,10 +302,25 @@ impl Occluder {
         cam: &RasterCam,
         rest: &PieceRest,
         triangles: usize,
-        draw: DepthDraw,
+        mesh_index: usize,
     ) -> Option<Self> {
-        if triangles > DEPTH_TRIANGLE_BUDGET {
+        if triangles == 0 || triangles > DEPTH_TRIANGLE_BUDGET {
             return None;
+        }
+        let half = rest.full_size.map(|n| n * 0.5);
+        let radius = rendom_core::math::dot(half, half).sqrt();
+        let rel = std::array::from_fn(|axis| rest.rest_place[axis] - cam.eye[axis]);
+        let depth = rendom_core::math::dot(rel, cam.forward);
+        if depth + radius <= cam.z_near {
+            return None;
+        }
+        if depth > radius {
+            // Inside the viewport, |view_axis / z| is bounded by the shifted frustum edge.
+            let reach = |shift: f32, scale: f32| 2.0 * radius * (scale * (1.0 + shift.abs()) + 1.0)
+                / (depth - radius);
+            if reach(cam.shift_x, cam.inv_half_x) * reach(cam.shift_y, cam.inv_half_y) < MIN_OCCLUDER_AREA {
+                return None;
+            }
         }
         let mut low = [f32::INFINITY; 2];
         let mut high = [f32::NEG_INFINITY; 2];
@@ -339,13 +358,13 @@ impl Occluder {
         let width = high[0].min(1.0) - low[0].max(-1.0);
         let height = high[1].min(1.0) - low[1].max(-1.0);
         let area = width * height;
-        (width > 0.0 && height > 0.0 && area >= 0.035).then_some(Self {
+        (width > 0.0 && height > 0.0 && area >= MIN_OCCLUDER_AREA).then_some(Self {
             area,
             low,
             high,
             back,
             triangles,
-            draw,
+            mesh_index,
         })
     }
 }
@@ -466,6 +485,8 @@ impl Hidden {
         commands: BufferId,
         mesh_tests: &[MeshTest],
     ) {
+        // Vulkan guarantees 65,535 groups on X. Untested commands retain their draw counts.
+        let mesh_tests = &mesh_tests[..mesh_tests.len().min(MAX_MESH_TESTS)];
         if mesh_tests.is_empty() {
             return;
         }
@@ -556,7 +577,7 @@ impl Hidden {
         cam: &RasterCam,
         size: [u32; 2],
         indirect: Option<(BufferId, BufferId)>,
-        candidates: &[&Occluder],
+        candidates: &[DepthDraw],
     ) -> Option<ImageId> {
         let meshes = raster.meshes?;
         let depth = passes.temp_image(
@@ -566,8 +587,8 @@ impl Hidden {
         let mut pass = passes
             .render_pass("occluder depth", size[0], size[1])
             .depth_clear(depth, 0.0);
-        for candidate in candidates {
-            pass = match candidate.draw {
+        for &candidate in candidates {
+            pass = match candidate {
                 DepthDraw::Mesh {
                     row,
                     first_triangle,

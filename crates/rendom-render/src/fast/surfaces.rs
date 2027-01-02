@@ -22,7 +22,7 @@ use rendom_graph::{BufferId, DrawBuilder, Graph as Passes};
 use rendom_look::{Look, with_library};
 use rendom_mesh::{DrawIndexedIndirectCommand, MeshTransform, SelectOptions};
 use rendom_shader::{ShaderSource, Stage};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 const FAST_HIT_BYTES: u64 = 32;
@@ -173,7 +173,7 @@ pub(super) struct Surfaces {
     has_patterns: bool,
     has_lod_parts: bool,
     /// Rest transforms of mesh piece rows for static Cluster-LOD selection.
-    mesh_rest: HashMap<u32, PieceRest>,
+    mesh_rest: HashMap<u32, MeshRest>,
     /// Mean world-space rest center per object group `(first_row, end_row, center)` for front-to-back Early-Z ordering.
     group_bounds: Vec<(u32, u32, Vec3)>,
     /// Enable Cluster-LOD meshlet rasterization for heavy static meshes (`RENDOM_FAST_LOD != 0`).
@@ -586,8 +586,13 @@ impl SurfaceSources {
 }
 
 pub(super) struct SurfaceBounds {
-    mesh_rest: HashMap<u32, PieceRest>,
+    mesh_rest: HashMap<u32, MeshRest>,
     group_bounds: Vec<(u32, u32, Vec3)>,
+}
+
+struct MeshRest {
+    pose: PieceRest,
+    opaque: bool,
 }
 
 pub(super) struct SurfaceBuild {
@@ -600,8 +605,19 @@ pub(super) struct SurfaceBuild {
 }
 
 impl Surfaces {
-    pub(super) fn bounds(world: &World) -> SurfaceBounds {
+    pub(super) fn bounds(world: &World, scene: &rendom_scene::Scene) -> SurfaceBounds {
         let mut mesh_rest = HashMap::new();
+        let opaque_occluders: HashSet<_> = scene.objects.iter()
+            .filter(|object| matches!(object.build, rendom_scene::Build::Mesh { .. }))
+            .filter(|object| object.looks().all(|name| {
+                let material = scene.looks.get(name).map(|look| look.kind.as_str())
+                    .or_else(|| (name.as_str() == "mesh_colours").then_some(rendom_scene::OWN_COLOURS));
+                // Skip transparent and film-defined materials for the private depth picture.
+                matches!(material, Some("material.plain" | "material.mesh" | "material.slate" |
+                    "material.honey" | "material.rock" | "material.metal"))
+            }))
+            .map(|object| object.id().0)
+            .collect();
         let mut group_bounds = Vec::with_capacity(world.groups.len());
         for group in &world.groups {
             let first = group.first as usize;
@@ -616,7 +632,9 @@ impl Surfaces {
                         sum[2] += f64::from(r.rest_place[2]);
                         n += 1;
                         if group.mesh && !group.skinned {
-                            mesh_rest.insert((first + offset) as u32, r);
+                            mesh_rest.insert((first + offset) as u32, MeshRest {
+                                pose: r, opaque: opaque_occluders.contains(&r.object),
+                            });
                         }
                     }
                 }
@@ -932,7 +950,7 @@ impl Surfaces {
         // 1a. Cluster-LOD selection & zero-copy GPU-resident indirect meshlet draw emission.
         let dist2_of_row = |row: u32| -> f32 {
             let c = if let Some(r) = self.mesh_rest.get(&row) {
-                r.rest_place
+                r.pose.rest_place
             } else if let Some(&(_, _, center)) = self
                 .group_bounds
                 .iter()
@@ -964,11 +982,9 @@ impl Surfaces {
             },
         }
         let mut mesh_plan: Vec<MeshDrawPlan> = Vec::with_capacity(raster.mesh_draws.len());
-        let mut occluders = Vec::new();
+        let mut depth_draws = Vec::new();
         let mut mesh_tests = Vec::new();
-        let mut hidden_work = Vec::new();
         let mut full_mesh_tests = Vec::new();
-        let test_meshes = self.hidden.is_some();
         let mut lod_stats = FastLodStats::default();
         self.lod_cmds_scratch.clear();
         self.lod_meta_scratch.clear();
@@ -1000,6 +1016,7 @@ impl Surfaces {
                     && let Some(ref lod) = d.meshlets
                     && let Some(rest) = self.mesh_rest.get(&d.row)
                 {
+                    let rest = &rest.pose;
                     if moment.tick < rest.birth {
                         continue;
                     }
@@ -1056,6 +1073,45 @@ impl Surfaces {
             lod_stats.select_ms = t_sel.elapsed().as_secs_f64() * 1e3;
 
             let t_emit = Instant::now();
+            let many_copies = self.instances.as_ref().is_some_and(|instances| instances.count() >= 1024)
+                || self.foliage.as_ref().is_some_and(|foliage| foliage.count() >= 1024);
+            let enough_meshes = || selections.iter().map(|(_, sel)| sel.active_triangles).sum::<usize>() >= 1_000_000;
+            let occluders = if self.hidden.is_some() && (many_copies || enough_meshes()) {
+                let with_selections = || {
+                    let mut selected = selections.iter().peekable();
+                    sorted_draws.iter().map(move |&(_, idx)| {
+                        let lod = selected.next_if(|(sidx, _)| *sidx == idx);
+                        (idx, &raster.mesh_draws[idx], lod)
+                    })
+                };
+                let mut candidates: Vec<_> = with_selections()
+                    .filter(|&(_, d, _)| d.is_static && d.solid_count == d.triangle_count)
+                    .filter_map(|(idx, d, lod)| {
+                        let count = lod.map_or(d.triangle_count as usize, |(_, sel)| sel.active_triangles);
+                        let rest = self.mesh_rest.get(&d.row)?;
+                        rest.opaque.then(|| Occluder::new(&cam, &rest.pose, count, idx)).flatten()
+                    })
+                    .collect();
+                let mesh_work = with_selections().filter_map(|(_, d, lod)| {
+                    if lod.is_none() && (!d.is_static || d.triangle_count < 2048) {
+                        return None;
+                    }
+                    let rest = &self.mesh_rest.get(&d.row)?.pose;
+                    Some(hidden::Work {
+                        center: rest.rest_place,
+                        radius: 0.5 * rendom_core::math::dot(rest.full_size, rest.full_size).sqrt(),
+                        count: lod.map_or(d.triangle_count as usize, |(_, sel)| sel.active_triangles),
+                    })
+                });
+                hidden::choose_occluders(
+                    &mut candidates, &cam, mesh_work,
+                    self.instances.as_ref().map_or(&[], instances::FastInstances::hidden_work),
+                    self.foliage.as_ref().map_or(&[], FastFoliage::hidden_work),
+                )
+            } else {
+                Vec::new()
+            };
+            let test_meshes = !occluders.is_empty();
             let total_meshlets: usize = selections
                 .iter()
                 .map(|(_, s)| s.selected_meshlets.len())
@@ -1068,12 +1124,7 @@ impl Surfaces {
             let mut sel_iter = selections.into_iter().peekable();
             for &(_, idx) in &sorted_draws {
                 let d = &raster.mesh_draws[idx];
-                let occluder_rest =
-                    if self.hidden.is_some() && d.is_static && d.solid_count == d.triangle_count {
-                        self.mesh_rest.get(&d.row)
-                    } else {
-                        None
-                    };
+                let occluder = test_meshes && occluders.binary_search(&idx).is_ok();
                 if sel_iter.peek().is_some_and(|(sidx, _)| *sidx == idx) {
                     let (_, sel) = sel_iter.next().unwrap();
                     let lod = d.meshlets.as_ref().expect("candidate has meshlets");
@@ -1160,13 +1211,7 @@ impl Surfaces {
                     }
                     let added_draws = self.lod_cmds_scratch.len() as u32 - first_draw;
                     if added_draws > 0 {
-                        if test_meshes {
-                            let rest = &self.mesh_rest[&d.row];
-                            hidden_work.push(hidden::Work {
-                                center: rest.rest_place,
-                                radius: 0.5 * rendom_core::math::dot(rest.full_size, rest.full_size).sqrt(),
-                                count: sel.active_triangles,
-                            });
+                        if test_meshes && mesh_tests.len() < hidden::MAX_MESH_TESTS {
                             mesh_tests.push(MeshTest {
                                 row: d.row,
                                 first_command: first_draw,
@@ -1174,18 +1219,8 @@ impl Surfaces {
                                 pad: 0,
                             });
                         }
-                        if let Some(rest) = occluder_rest
-                            && let Some(candidate) = Occluder::new(
-                                &cam,
-                                rest,
-                                sel.active_triangles,
-                                DepthDraw::Lod {
-                                    first_draw,
-                                    draw_count: added_draws,
-                                },
-                            )
-                        {
-                            occluders.push(candidate);
+                        if occluder {
+                            depth_draws.push(DepthDraw::Lod { first_draw, draw_count: added_draws });
                         }
                         if let Some(MeshDrawPlan::LodIndirect { draw_count, .. }) =
                             mesh_plan.last_mut()
@@ -1199,31 +1234,19 @@ impl Surfaces {
                         }
                     }
                 } else {
-                    if let Some(rest) = occluder_rest
-                        && let Some(candidate) = Occluder::new(
-                            &cam,
-                            rest,
-                            d.triangle_count as usize,
-                            DepthDraw::Mesh {
-                                row: d.row,
-                                first_triangle: d.first_triangle,
-                                triangle_count: d.triangle_count,
-                                first_corner: d.first_corner,
-                            },
-                        )
-                    {
-                        occluders.push(candidate);
+                    if occluder {
+                        depth_draws.push(DepthDraw::Mesh {
+                            row: d.row,
+                            first_triangle: d.first_triangle,
+                            triangle_count: d.triangle_count,
+                            first_corner: d.first_corner,
+                        });
                     }
                     if test_meshes
                         && d.is_static
                         && d.triangle_count >= 2048
-                        && let Some(rest) = self.mesh_rest.get(&d.row)
+                        && self.mesh_rest.contains_key(&d.row)
                     {
-                        hidden_work.push(hidden::Work {
-                            center: rest.rest_place,
-                            radius: 0.5 * rendom_core::math::dot(rest.full_size, rest.full_size).sqrt(),
-                            count: d.triangle_count as usize,
-                        });
                         full_mesh_tests.push(mesh_plan.len());
                     }
                     mesh_plan.push(MeshDrawPlan::Full {
@@ -1241,19 +1264,9 @@ impl Surfaces {
         }
         self.last_lod_stats = lod_stats;
 
-        let many_copies = self.instances.as_ref().is_some_and(|instances| instances.count() >= 1024)
-            || self.foliage.as_ref().is_some_and(|foliage| foliage.count() >= 1024);
-        let selected_occluders = if self.last_lod_stats.active_triangles >= 1_000_000 || many_copies {
-            hidden::choose_occluders(
-                &mut occluders, &cam, &hidden_work,
-                self.instances.as_ref().map_or(&[], instances::FastInstances::hidden_work),
-                self.foliage.as_ref().map_or(&[], FastFoliage::hidden_work),
-            )
-        } else {
-            None
-        };
-        if selected_occluders.is_some() {
-            for index in full_mesh_tests {
+        if !depth_draws.is_empty() {
+            let remaining = hidden::MAX_MESH_TESTS - mesh_tests.len();
+            for index in full_mesh_tests.into_iter().take(remaining) {
                 let MeshDrawPlan::Full {
                     row, first_triangle, solid_count, triangle_count, first_corner, solid_cmd, cut_cmd,
                 } = &mut mesh_plan[index] else { unreachable!("only full meshes are in this list"); };
@@ -1370,13 +1383,13 @@ impl Surfaces {
 
         let lod_meshlets = raster.lod_meshlets;
         let forest_light = matches!(scene.film.forest, rendom_scene::Forest::Light);
-        let pyramid = self.hidden.as_ref().zip(selected_occluders.as_deref())
-            .and_then(|(hidden, occluders)| hidden.record(passes, hidden::Inputs {
+        let pyramid = self.hidden.as_ref().filter(|_| !depth_draws.is_empty())
+            .and_then(|hidden| hidden.record(passes, hidden::Inputs {
                 raster,
                 camera: &cam,
                 size,
                 indirect: lod_indirect_bufs,
-                occluders,
+                occluders: &depth_draws,
                 tests: &mesh_tests,
                 diagnostics: hidden_diagnostics,
             }));

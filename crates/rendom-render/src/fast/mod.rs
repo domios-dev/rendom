@@ -281,7 +281,7 @@ impl<'a> Fast<'a> {
             }
         }
         let movers = FastMovers::new(&mut shaders, &world, film)?;
-        let bounds = Surfaces::bounds(&world);
+        let bounds = Surfaces::bounds(&world, scene);
         let look_film = rendom_look::Film {
             resolved: Some(film),
             scene,
