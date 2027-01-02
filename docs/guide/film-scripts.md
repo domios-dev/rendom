@@ -64,7 +64,7 @@ rendom sheet --at 0,1.5,3 --quality fast --out out/arrival.png
 
 ## Picture
 
-Run `rendom guide film-scripts --picture` to write the three views.
+Run `rendom guide film-scripts --picture` to see the camera framing before, during, and after the glide.
 
 ## Usual mistake
 

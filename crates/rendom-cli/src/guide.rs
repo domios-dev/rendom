@@ -196,7 +196,7 @@ pub const TOPICS: &[Topic] = &[
         section: "scenes",
         summary: "Direct movement, light, and camera timing with Luau",
         markdown: include_str!("../../../docs/guide/film-scripts.md"),
-        picture: include_bytes!("../../../docs/guide/pictures/acts.png"),
+        picture: include_bytes!("../../../docs/guide/pictures/film-scripts.png"),
     },
     Topic {
         name: "together",
