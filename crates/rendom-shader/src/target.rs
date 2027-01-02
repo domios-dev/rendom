@@ -3,12 +3,15 @@
 pub enum Target {
     #[default]
     Vulkan,
+    /// Metal Shading Language source emitted by Slang.
+    Metal,
 }
 
 impl Target {
     pub(crate) fn binary_extension(self) -> &'static str {
         match self {
             Self::Vulkan => "spv",
+            Self::Metal => "metal",
         }
     }
 
@@ -19,6 +22,7 @@ impl Target {
                 tail.is_empty()
                     .then(|| words.iter().map(|word| u32::from_le_bytes(*word)).collect())
             }
+            Self::Metal => None,
         }
     }
 
@@ -32,25 +36,38 @@ impl Target {
                 b"zero statics 1",
                 b"tables to buffer 1",
             ],
+            Self::Metal => [
+                b"metal/msl",
+                b"metal layout 1",
+                b"slang infinities 1",
+                b"slang zero-initialize 1",
+                b"slang tables 1",
+            ],
         }
     }
 
     pub(crate) fn constants(self) -> &'static str {
         match self {
             Self::Vulkan => "[[vk::push_constant]]",
+            Self::Metal => "",
         }
     }
 
     pub(crate) fn library(self, name: &str) -> Option<&'static [u8]> {
-        match (self, name) {
-            (Self::Vulkan, "rendom/accel.slang") => {
-                Some(include_bytes!("../slang/rendom/accel.slang"))
-            }
-            (Self::Vulkan, "rendom/shape_ref.slang") => Some(include_bytes!("shape_ref.slang")),
-            (Self::Vulkan, "rendom/bindings.slang") => Some(include_bytes!("bindings.slang")),
-            (Self::Vulkan, "rendom/hit_metadata.slang") => {
-                Some(include_bytes!("hit_metadata.slang"))
-            }
+        match name {
+            "rendom/accel.slang" => match self {
+                Self::Vulkan => Some(include_bytes!("../slang/rendom/accel.slang")),
+                Self::Metal => Some(include_bytes!("instance_metal.slang")),
+            },
+            "rendom/shape_ref.slang" => Some(include_bytes!("shape_ref.slang")),
+            "rendom/bindings.slang" => match self {
+                Self::Vulkan => Some(include_bytes!("bindings.slang")),
+                Self::Metal => Some(b"#define RENDOM_READ_BUFFER(Element, name, slot, set) StructuredBuffer<Element> name\n"),
+            },
+            "rendom/hit_metadata.slang" => match self {
+                Self::Vulkan => Some(include_bytes!("hit_metadata.slang")),
+                Self::Metal => Some(include_bytes!("hit_metadata_metal.slang")),
+            },
             _ => None,
         }
     }
