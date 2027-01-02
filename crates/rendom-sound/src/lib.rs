@@ -180,3 +180,4 @@ mod tests {
         assert_eq!(cancelled.unwrap_err(), "Audio decoding stopped");
     }
 }
+pub mod film;
