@@ -2,10 +2,11 @@
 // A text to include behind rest.slang, only when a film has meshes: `mesh_of` and `meshes` are buffers of the pass.
 #ifndef RENDOM_MESH
 #define RENDOM_MESH
+#include "rendom/shape_ref.slang"
 
 struct MeshRest
 {
-    uint64_t shape_ref;      // reference in the instance shape table
+    ShapeRef shape_ref;      // reference in the instance shape table
     uint first_triangle;
     uint first_corner;
     float3 size;             // of its box in the unit of its normals

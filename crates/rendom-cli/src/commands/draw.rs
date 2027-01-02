@@ -76,9 +76,9 @@ pub fn resolve_quality(name: Option<&str>, samples: Option<u32>) -> Result<Quali
     Ok(q)
 }
 
-/// Creates a shared Vulkan device for a sheet or comparison command.
+/// Plans and opens the graphics device shared by sheet and comparison commands.
 pub fn open_gpu() -> Result<Device, Error> {
-    Device::new(DeviceOptions::default()).map_err(rendom_render::error::of_card)
+    rendom_render::open_device(DeviceOptions::default())
 }
 
 /// Renders `frames` of `scene` on `gpu`, checks each for NaN/Inf, and converts the colour layer

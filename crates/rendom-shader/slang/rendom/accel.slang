@@ -1,5 +1,5 @@
 // The instance record and its shape lookup belong to the shader target.
-typedef uint64_t ShapeRef;
+#include "rendom/shape_ref.slang"
 
 struct RayInstance
 {
