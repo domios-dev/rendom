@@ -439,6 +439,113 @@ fn perform_scene(value: &Value) -> Result<rendom_scene::Snapshot, rendom_core::E
     crate::perform(draft, &solid)
 }
 
+fn floating_scene() -> Value {
+    json!({
+        "schema": "rendom.scene/1", "name": "boat", "frame": [960, 540], "seed": 1,
+        "film": {"rules": 2},
+        "looks": {"plain": {"kind": "material.plain"}},
+        "objects": [
+            {"name": "boat", "class": "block", "size": [0.8, 1.3, 0.5],
+             "at": [0.2, -0.25, 1.3], "yaw": 13, "look": "plain"},
+            {"name": "pool", "class": "block", "size": [5, 4, 1],
+             "at": [0, 0, 0.45], "yaw": 23, "look": "plain",
+             "build": {"kind": "water", "waves": 0.09, "length": 1.8, "wind": 35, "cell": 0.1}}
+        ],
+        "acts": [{"name": "afloat", "who": "boat", "from": 0, "do": "float_on", "water": "pool"}],
+        "shots": [
+            {"name": "one", "from": 0, "to": 1.777, "shutter": 0,
+             "camera": [{"at": 0, "pos": [5,-6,3], "target": [0,0,0], "vfov": 38}]},
+            {"name": "two", "from": 1.777, "to": 4, "shutter": 0,
+             "camera": [{"at": 1.777, "pos": [5,-6,3], "target": [0,0,0], "vfov": 38}]}
+        ]
+    })
+}
+
+fn floating_draft(value: &Value) -> Draft {
+    let time = FilmTime {
+        rate: rendom_core::FrameRate::new(24, 1).unwrap(),
+        end: Tick::from_seconds(4.0),
+        strikes: Default::default(),
+    };
+    draft_with_clock(value, time)
+}
+
+#[test]
+fn float_on_fits_the_four_corner_plane_for_ninety_six_frames() {
+    use rendom_core::math::{dot, rotate};
+
+    let draft = floating_draft(&floating_scene());
+    let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+    let snapshot = crate::perform(draft, &solid).unwrap();
+    let film = snapshot.film();
+    let water = rendom_water::Water::prepare(film, &Name::new("pool").unwrap()).unwrap();
+    let boat = film.scene.object("boat").unwrap();
+    let [width, length, _] = boat.size;
+    let [right, forward] = [
+        rotate(boat.turn(), [1.0, 0.0, 0.0]),
+        rotate(boat.turn(), [0.0, 1.0, 0.0]),
+    ];
+    let corners = [[-0.5, -0.5], [0.5, -0.5], [-0.5, 0.5], [0.5, 0.5]].map(|[a, b]| {
+        std::array::from_fn(|axis| boat.at[axis] + a * width * right[axis] + b * length * forward[axis])
+    });
+    let mut poses = Vec::new();
+    for frame in 0..96 {
+        let tick = film.time.rate.frame_to_tick(frame);
+        let state = film.state_at(tick).unwrap();
+        let pose = state.object("boat").unwrap().space().unwrap();
+        let [a, b, c, d] = corners.map(|corner| water.at(corner, tick).unwrap().height);
+        let up = rotate(pose.turn, [0.0, 0.0, 1.0]);
+        let x_rise = ((b - a) + (d - c)) / (2.0 * width);
+        let y_rise = ((c - a) + (d - b)) / (2.0 * length);
+        assert_eq!(pose.middle[..2], boat.at[..2]);
+        assert!((pose.middle[2] - 0.25 * (a + b + c + d)).abs() < 0.001);
+        assert!((-dot(up, right) / up[2] - x_rise).abs() < 0.002);
+        assert!((-dot(up, forward) / up[2] - y_rise).abs() < 0.002);
+        poses.push(pose);
+    }
+    assert!(poses.windows(2).any(|pair| pair[0].turn != pair[1].turn));
+    for frame in (0..96).rev() {
+        let tick = film.time.rate.frame_to_tick(frame);
+        assert_eq!(film.state_at(tick).unwrap().object("boat").unwrap().space().unwrap(), poses[frame as usize]);
+    }
+}
+
+#[test]
+fn float_on_reports_a_dry_hull_corner() {
+    let mut outside = floating_scene();
+    outside["objects"][0]["at"][0] = json!(2.9);
+    let mut on_stone = floating_scene();
+    on_stone["objects"][1]["build"]["bed"] = json!("stone");
+    on_stone["objects"].as_array_mut().unwrap().push(json!({
+        "name": "stone", "class": "block", "look": "plain",
+        "at": [0.2, -0.25, 0.45], "size": [2, 2, 0.5]
+    }));
+    for value in [outside, on_stone] {
+        let draft = floating_draft(&value);
+        let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+        assert_eq!(crate::perform(draft, &solid).unwrap_err().code, "water.hull_dry");
+    }
+}
+
+#[test]
+fn editing_pool_waves_replaces_cached_boat_rows() {
+    let mut value = floating_scene();
+    let store = tempfile::tempdir().unwrap();
+    let perform = |value: &Value| {
+        let draft = floating_draft(value);
+        let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+        crate::perform_cached(draft, &solid, store.path()).unwrap()
+    };
+    let (before, _) = perform(&value);
+    value["objects"][1]["build"]["waves"] = json!(0.02);
+    let (after, report) = perform(&value);
+    let at = |snapshot: &rendom_scene::Snapshot| {
+        snapshot.film().state_at(Tick(48_000)).unwrap().object("boat").unwrap().space().unwrap()
+    };
+    assert_eq!(report.performed, 2);
+    assert_ne!(at(&before), at(&after));
+}
+
 fn shot_bytes(snapshot: &rendom_scene::Snapshot) -> Vec<u8> {
     let film = snapshot.film();
     let rows = film.rows.unwrap();

@@ -102,6 +102,8 @@ Parked. Cutting about two-thirds of shader candidates saved about 10% at the med
 | 14 | Motion blur & DoF (thin) | **Good** | `final` gives clean stochastic DoF and motion blur on thin rods; `fast` has neither. |
 | 15 | Fine lines (flicker clip) | **Passes at a distance** | `final` (32 spp) holds 1.2 px pickets steady; `fast` (4× MSAA, no temporal AA) crawls with moire in motion. |
 
+**Pool raster depth (AE-234).** At 11.9 hours, a 51.2 m pool with 512 × 512 cells produced one `fast` pixel outside the 1 mm surface tolerance. At 320 × 180, the pixel at column 48, row 1 (zero-based) differed from `Water::at` by 24.955 mm vertically. The other 46,150 pool pixels were within tolerance. The cause remains open.
+
 ---
 
 ## Part C: Edge in Making (Asset Workshop Summary)
