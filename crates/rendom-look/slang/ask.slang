@@ -99,6 +99,45 @@ float3 patch_point(Patch p, float2 u)
     return p.x * x + p.y * y + p.z * p.z0;
 }
 
+#if FINAL_RULES_TWO
+// A ball presents a cone of constant radiance. Bias the solid-angle PDF
+// toward the axis for matte receivers, while keeping the rim PDF positive.
+float3 sphere_way(Lamp lamp, float3 from, float3 normal, float2 u, out float inv_pdf, out float end)
+{
+    float3 to = lamp.place - from;
+    float d2 = dot(to, to);
+    float r2 = lamp.radius * lamp.radius;
+    bool inside = d2 < r2;
+    float sin2 = saturate(r2 / max(d2, 1e-20));
+    // Stable even when the small cone's cosine rounds to one.
+    float spread = inside ? 1.0 : sin2 / (1.0 + sqrt(1.0 - sin2));
+    const float bias = 0.75;
+    float normalizer = spread * (1.0 - 0.5 * bias * spread);
+    float mass = u.x * normalizer;
+    float off_axis = 2.0 * mass / (1.0 + sqrt(1.0 - 2.0 * bias * mass));
+    float cos_theta = 1.0 - off_axis;
+    float sin_theta2 = off_axis * (2.0 - off_axis);
+    float3 axis = inside ? normal : to * rsqrt(max(d2, 1e-20));
+    float3 a, b;
+    frame_of(axis, a, b);
+    float phi = TURN * u.y;
+    float3 way = axis * cos_theta + sqrt(sin_theta2) * (a * cos(phi) + b * sin(phi));
+    inv_pdf = TURN * normalizer / (1.0 - bias * off_axis);
+    // Stop visibility at the first luminous surface along this direction.
+    if (inside)
+    {
+        float along = dot(to, way);
+        end = along + sqrt(max(0.0, r2 - d2 + along * along));
+    }
+    else
+    {
+        end = sqrt(d2) * cos_theta - sqrt(max(0.0, r2 - d2 * sin_theta2));
+    }
+    end = max(end, 1e-3);
+    return way;
+}
+#endif
+
 void ask(uint3 id)
 {
     uint at = index_of(id.xy), first = at * frame.places;
@@ -218,6 +257,16 @@ void ask(uint3 id)
             if (best_l == NONE) return;
             Lamp l = lamps[best_l];
             float3 from = off_surface(h, ray.travelled, h.normal);
+#if FINAL_RULES_TWO
+            if (!any(l.across != 0.0))
+            {
+                float inv_pdf, end;
+                float3 way = sphere_way(l, from, h.normal, even_here(pixel, PAIR_LAMP), inv_pdf, end);
+                asked[first + frame.place_lamp] = { from, end, way, path };
+                picks[at] = { best_l, inv_pdf * (gsum / (PI * max(pick_g, 1e-12))) };
+                return;
+            }
+#endif
             float3 to = l.place - from;
             float d = length(to);
             if (d < 1e-3) return;
@@ -287,6 +336,14 @@ void ask(uint3 id)
         }
         else
         {
+#if FINAL_RULES_TWO
+            float inv_pdf, end;
+            float3 way = sphere_way(l, from, h.normal, u, inv_pdf, end);
+            if (dot(h.normal, way) <= 0.0) return;
+            asked[first + frame.place_lamp] = { from, end, way, path };
+            picks[at] = { which, share * inv_pdf };
+            return;
+#else
             float3 a, b;
             frame_of(normalize(l.place - from), a, b);
             float2 d = l.radius * on_disc(u);
@@ -297,6 +354,7 @@ void ask(uint3 id)
                 share *= min(l.area / d2, 2.0 * PI);
             }
             else share *= l.area / dot(to, to);
+#endif
         }
         float d = length(to);
         if (d < 1e-3 || dot(h.normal, to) <= 0.0) return;
