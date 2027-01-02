@@ -458,9 +458,10 @@ impl Fast<'_> {
         let (frame, picture) = match started.output {
             FastOutput::Rgba8(rb) => {
                 let bytes = done.bytes(rb).map_err(of_card)?;
-                let pixels = (self.quality.size[0] * self.quality.size[1]) as usize;
+                let [width, height] = self.quality.size;
+                let pixels = width as usize * height as usize;
                 let mut rgb = Vec::with_capacity(pixels * 3);
-                for chunk in bytes.chunks_exact(4) {
+                for chunk in bytes[..pixels * 4].chunks_exact(4) {
                     rgb.push(chunk[0]);
                     rgb.push(chunk[1]);
                     rgb.push(chunk[2]);
