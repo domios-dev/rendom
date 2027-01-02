@@ -682,8 +682,11 @@ impl<'a> Fast<'a> {
             rest,
         };
         let rasterized = self.surfaces.record_raster(
-            &mut passes, &data, self.collect_hidden_counts || self.view == View::Hidden,
-        );
+            &mut passes,
+            &data,
+            self.finish.gpu(),
+            self.collect_hidden_counts || self.view == View::Hidden,
+        )?;
         let mut view = self.finish.render_view(self.view, self.quality.file);
         let show_hidden = self.view == View::Hidden && rasterized.pyramid.is_some();
         if show_hidden {
