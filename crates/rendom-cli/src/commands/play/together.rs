@@ -1146,6 +1146,22 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Waits for the background save and says whether it had nothing to do. A refused save ends the test with its reason.
+    fn wait_saved(worker: &mut TogetherWorker) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            for event in worker.drain_events() {
+                match event {
+                    TogetherEvent::Saved { noop, .. } => return noop,
+                    TogetherEvent::Failed { error, .. } => panic!("the save was refused: {error:?}"),
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("no answer from the background save in a minute");
+    }
+
     fn make_scene(dir: &Path) -> PathBuf {
         let path = dir.join("stage.scene.json");
         let raw = json!({
@@ -1214,17 +1230,7 @@ mod tests {
 
         // Save off-thread -> commits pillar at x=2 while keeping anna's lamp.look, removes draft!
         worker.send_save(Some(1));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut saved = false;
-        while Instant::now() < deadline && !saved {
-            for ev in worker.drain_events() {
-                if matches!(ev, TogetherEvent::Saved { noop: false, .. }) {
-                    saved = true;
-                }
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert!(saved);
+        assert!(!wait_saved(&mut worker));
         assert!(!worker.view.dirty);
         assert!(worker.view.can_undo, "undo must remain available after Save!");
         assert!(!rendom_store::edits_sidecar_path(&path).exists());
@@ -1369,20 +1375,7 @@ mod tests {
         drop(lock_file);
 
         // Wait for Saved event from background save thread.
-        let mut saw_saved = false;
-        for _ in 0..1000 {
-            for ev in worker.drain_events() {
-                if let TogetherEvent::Saved { noop, .. } = ev {
-                    assert!(!noop);
-                    saw_saved = true;
-                }
-            }
-            if saw_saved {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert!(saw_saved, "background save should complete");
+        assert!(!wait_saved(&mut worker));
 
         // 1. Step 2 MUST still be unsaved (`dirty == true`)!
         assert!(
@@ -1490,19 +1483,7 @@ mod tests {
         lock_file.unlock().unwrap();
         drop(lock_file);
 
-        let mut saw_saved = false;
-        for _ in 0..1000 {
-            for ev in worker.drain_events() {
-                if matches!(ev, TogetherEvent::Saved { .. }) {
-                    saw_saved = true;
-                }
-            }
-            if saw_saved {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert!(saw_saved);
+        wait_saved(&mut worker);
 
         // Simulate crash immediately after Save finishes (drop window without saving Step 2).
         drop(worker);
@@ -1586,19 +1567,7 @@ mod tests {
 
         // Save owner's key edit: BOTH anna's 0s key & 1.5s time move AND owner's [4,0,1]/smooth/corner survive!
         worker.send_save(Some(1));
-        let mut saw_saved = false;
-        for _ in 0..1000 {
-            for ev in worker.drain_events() {
-                if matches!(ev, TogetherEvent::Saved { .. }) {
-                    saw_saved = true;
-                }
-            }
-            if saw_saved {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert!(saw_saved);
+        wait_saved(&mut worker);
         let (_, disk_scene) = store.load().unwrap();
         let keys = disk_scene["objects"][1]["keys"].as_array().unwrap();
         assert_eq!(keys.len(), 2);
