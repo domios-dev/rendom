@@ -84,6 +84,7 @@ fn only_what_can_change_a_pixel_names_another_engine() {
         "rendom-cli/src/guide.rs",
         "rendom-cli/src/commands/render.rs",
         "rendom-store/src/lib.rs",
+        "rendom-script/src/lib.rs",
         "rendom-sheet/src/lib.rs",
         "rendom-jobs/src/lib.rs",
         "rendom-output/src/video.rs",

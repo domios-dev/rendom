@@ -33,7 +33,7 @@ pub use scale::{
     world_box_aabb,
 };
 pub use show::{ObjectSummary, SceneSummary, summarize};
-pub use solve::{SolvedLayout, nearest_names, scale_written, solve, solve_with_surfaces};
+pub use solve::{SolvedLayout, nearest_names, scale_written, solve, solve_with_placement_tops, solve_with_surfaces};
 pub use spec::{
     AlignSpec, CameraIntent, CameraSpec, InsideSpec, LayoutCameraKey, LayoutEase, LayoutGroup,
     LayoutObject, LayoutScene, LayoutShot, ParsedCamera, ScreenSpec, ShotCamera, SizeValue,

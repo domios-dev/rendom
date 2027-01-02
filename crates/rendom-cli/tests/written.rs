@@ -16,6 +16,111 @@ fn rendom(folder: &Path, words: &[&str]) -> (i32, Value) {
 
 const DRY: [&str; 6] = ["render", "draft", "--scene", "scene.json", "--dry-run", "--json"];
 
+#[test]
+fn script_uses_the_mesh_surface_under_a_new_support() {
+    let folder = TempDir::new().unwrap();
+    let path = folder.path();
+    let mut ramp = rendom_form::Mesh::default();
+    ramp.places = vec![[-4., -2., -2.], [4., -2., 2.], [4., 2., 2.], [-4., 2., -2.]];
+    ramp.normals = vec![[-0.4472136, 0., 0.8944272]; 4];
+    ramp.corners = vec![[0, 1, 2], [0, 2, 3]];
+    let bytes = rendom_form::write_glb("ramp", &[ramp], &Default::default());
+    let digest = rendom_core::Digest::of(&bytes);
+    std::fs::write(path.join("ramp.glb"), bytes).unwrap();
+    let scene = json!({
+        "schema": "rendom.scene/1", "name": "ramp", "frame": [1080, 1920], "seed": 17,
+        "objects": [
+            {"name": "ground", "class": "stage", "size": [40,40,1], "at": [0,0,-0.5]},
+            {"name": "ramp", "class": "free", "size_reason": "ramp", "size": [8,4,4],
+             "at": [0,0,2], "build": {"kind": "mesh", "file": "ramp.glb", "digest": digest}}
+        ],
+        "shots": [{"name": "s1", "from": 0, "to": 2,
+                   "camera": [{"at": 0, "pos": [0,-15,4], "target": [0,0,1], "vfov": 38}]}]
+    });
+    SceneStore::create(path.join("scene.json"), scene, &NoopHook).unwrap();
+    let script = r#"
+        local ramp = scene.find("ramp")[1]
+        assert(math.abs(ramp.top[3] - 2) < .001)
+        scene.add("box", {name="crate", on="ramp", at={-3,0,0}, size={.2,.2,.4}})
+        local crate = scene.find("crate")[1]
+        assert(math.abs(crate.top[3] - .9) < .001)
+        scene.add("box", {name="cap", space=on_top_of(crate), size={.1,.1,.1}})
+        scene.add("light.small", {name="lamp", on=crate.name})
+    "#;
+    std::fs::write(path.join("edit.luau"), script).unwrap();
+    let (exit, answer) = rendom(path, &["script", "run", "edit.luau", "--by", "anna", "--json"]);
+    assert_eq!(exit, 0, "{answer}");
+    let saved: Value = serde_json::from_slice(&std::fs::read(path.join("scene.json")).unwrap()).unwrap();
+    let lamp = &saved["looks"]["lamp"]["values"]["place"];
+    assert_eq!((lamp[0].as_f64(), lamp[1].as_f64()), (Some(-3.0), Some(0.0)));
+    assert!((lamp[2].as_f64().unwrap() - 0.9).abs() < 0.001, "{lamp}");
+}
+
+#[test]
+fn script_tops_follow_repeats_and_parts() {
+    let (folder, text) = film();
+    let path = folder.path();
+    let mut scene: Value = serde_json::from_str(&text).unwrap();
+    scene["objects"].as_array_mut().unwrap().push(json!({
+        "name": "posts", "class": "free", "size_reason": "post",
+        "size": [0.5,0.5,2], "at": [0,30,1],
+        "repeat": {"count": 3, "along": "x", "gap": 1}
+    }));
+    std::fs::write(path.join("scene.json"), serde_json::to_vec(&scene).unwrap()).unwrap();
+    let script = r#"
+        for _, name in {"main", "posts"} do
+          scene.add("light.small", {name=name.."_lamp", space=on_top_of(scene.find(name)[1])})
+        end
+    "#;
+    std::fs::write(path.join("edit.luau"), script).unwrap();
+    let (exit, answer) = rendom(path, &["script", "run", "edit.luau", "--by", "anna", "--json"]);
+    assert_eq!(exit, 0, "{answer}");
+    let saved: Value = serde_json::from_slice(&std::fs::read(path.join("scene.json")).unwrap()).unwrap();
+    for (name, y, z) in [("main_lamp", 0.0, 40.0), ("posts_lamp", 30.0, 2.0)] {
+        let place = &saved["looks"][name]["values"]["place"];
+        assert_eq!((place[1].as_f64(), place[2].as_f64()), (Some(y), Some(z)), "{place}");
+    }
+}
+
+#[test]
+fn script_thing_keys_have_the_same_order_in_sixty_processes() {
+    for count in [2, 8] {
+        let folder = TempDir::new().unwrap();
+        let path = folder.path();
+        let boxes: Vec<_> = (0..count)
+            .map(|i| json!({"name": format!("post_{i}"), "class": "free", "size_reason": "post",
+                            "at": [i,0,0.5], "size": [0.2,0.2,1]}))
+            .collect();
+        let scene = json!({
+            "schema": "rendom.scene/1", "name": "posts", "frame": [1080, 1920], "seed": 17,
+            "objects": boxes,
+            "shots": [{"name": "s1", "from": 0, "to": 2,
+                       "camera": [{"at": 0, "pos": [0,-15,4], "target": [0,0,1], "vfov": 38}]}]
+        });
+        SceneStore::create(path.join("scene.json"), scene, &NoopHook).unwrap();
+        let script = r#"
+            local chosen = {}
+            for _, thing in scene.find("post_*") do chosen[thing] = true end
+            local yaw = 0
+            for thing in chosen do
+              yaw += 10
+              scene.set(thing.name .. ".yaw", yaw)
+            end
+        "#;
+        std::fs::write(path.join("edit.luau"), script).unwrap();
+        let mut first = None;
+        for _ in 0..60 {
+            let (exit, answer) = rendom(
+                path, &["script", "run", "edit.luau", "--by", "anna", "--dry-run", "--json"],
+            );
+            assert_eq!(exit, 0, "{count} keys: {answer}");
+            assert_eq!(answer["data"]["operations"], count);
+            let edits = &answer["data"]["changed"];
+            assert_eq!(&*first.get_or_insert_with(|| edits.clone()), edits);
+        }
+    }
+}
+
 /// Three towers and three parts in a folder of their own.
 fn film() -> (TempDir, String) {
     let folder = TempDir::new().unwrap();
