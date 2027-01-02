@@ -115,7 +115,7 @@ struct FoliageSpeciesInfo {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct CullParams {
-    instance_count: u32,
+    chunk_count: u32,
     species_count: u32,
     max_per_bucket: u32,
     force_lod: u32,
@@ -127,6 +127,28 @@ struct CullParams {
     min_px: f32,
     grass_near_px: f32,
     grass_min_px: f32,
+}
+
+// Kept in step with foliage_cull.slang. Dispatch at most 32,768 groups on X.
+const FOLIAGE_CHUNK_SIZE: u32 = 256;
+const FOLIAGE_GROUPS_X: u32 = 32_768;
+const FOLIAGE_BUCKETS: u32 = 5;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CullChunk {
+    first: u32,
+    count: u32,
+    species: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BucketRange {
+    first_chunk: u32,
+    end_chunk: u32,
+    first_entry: u32,
+    end_entry: u32,
 }
 
 #[repr(C)]
@@ -141,7 +163,7 @@ struct IndirectEntry {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct IndirectParams {
-    entry_count: u32,
+    species_count: u32,
     max_per_bucket: u32,
     _pad0: u32,
     _pad1: u32,
@@ -224,6 +246,7 @@ pub(crate) struct FastFoliage {
     instance_count: u32,
     max_per_bucket: u32,
     entry_count: u32,
+    chunk_count: u32,
     far_use_impostor: bool,
     force_lod: u32,
     shadow_ground: bool,
@@ -239,11 +262,15 @@ pub(crate) struct FastFoliage {
     indices_buf: Buffer,
     voxels_buf: Buffer,
     entries_buf: Buffer,
+    chunks_buf: Buffer,
+    bucket_ranges_buf: Buffer,
+    entry_order_buf: Buffer,
     textures: Vec<Image>,
     cull_kernel: Kernel,
     hidden_cull_kernel: Option<QueryKernels>,
     hidden_work: Vec<hidden::Work>,
     indirect_kernel: Kernel,
+    compact_kernel: Kernel,
     composite_kernel: Kernel,
     pipe_mesh_color: GraphicsPipeline,
     pipe_mesh_shadow: GraphicsPipeline,
@@ -1119,6 +1146,42 @@ impl FastFoliage {
         if instances.is_empty() {
             return Ok(None);
         }
+        if entries.is_empty() {
+            entries.push(IndirectEntry::zeroed());
+        }
+
+        // All draws are already per species. Group resident instances by species while retaining
+        // the authored row order within each species, then divide each group into fixed chunks.
+        instances.sort_by_key(|instance| instance.colour_meta[1]);
+        let mut chunks = Vec::new();
+        let mut bucket_ranges = vec![BucketRange::zeroed(); (species_count * FOLIAGE_BUCKETS) as usize];
+        let mut first = 0;
+        for (species, &count) in per_species_counts.iter().enumerate() {
+            let first_chunk = chunks.len() as u32;
+            let species = species as u32;
+            let end = first + count;
+            while first < end {
+                let count = (end - first).min(FOLIAGE_CHUNK_SIZE);
+                chunks.push(CullChunk { first, count, species });
+                first += count;
+            }
+            let end_chunk = chunks.len() as u32;
+            for slot in (species * 4..species * 4 + 4).chain([species_count * 4 + species]) {
+                bucket_ranges[slot as usize].first_chunk = first_chunk;
+                bucket_ranges[slot as usize].end_chunk = end_chunk;
+            }
+        }
+        let mut entry_order: Vec<u32> = (0..entries.len() as u32).collect();
+        entry_order.sort_unstable_by_key(|&i| entries[i as usize].bucket_slot);
+        let mut sorted = entry_order.iter().peekable();
+        let mut cursor = 0;
+        for (bucket, range) in bucket_ranges.iter_mut().enumerate() {
+            range.first_entry = cursor;
+            while sorted.next_if(|&&i| entries[i as usize].bucket_slot as usize == bucket).is_some() {
+                cursor += 1;
+            }
+            range.end_entry = cursor;
+        }
 
         // Pad any empty GPU buffers to >= 1 element so Vulkan bindings are always valid.
         if all_corners.is_empty() {
@@ -1136,10 +1199,6 @@ impl FastFoliage {
         if all_voxels.is_empty() {
             all_voxels.push(FoliageVoxel::zeroed());
         }
-        if entries.is_empty() {
-            entries.push(IndirectEntry::zeroed());
-        }
-
         // 4. Upload all buffers & batch-upload all 2D RGBA8 textures in a single submission.
         let instances_buf = gpu.upload("foliage instances", &instances).map_err(of_card)?;
         let species_buf = gpu.upload("foliage species", &species_infos).map_err(of_card)?;
@@ -1155,6 +1214,9 @@ impl FastFoliage {
         let indices_buf = gpu.upload("foliage indices", &all_indices).map_err(of_card)?;
         let voxels_buf = gpu.upload("foliage voxels", &all_voxels).map_err(of_card)?;
         let entries_buf = gpu.upload("foliage indirect entries", &entries).map_err(of_card)?;
+        let chunks_buf = gpu.upload("foliage chunks", &chunks).map_err(of_card)?;
+        let bucket_ranges_buf = gpu.upload("foliage bucket ranges", &bucket_ranges).map_err(of_card)?;
+        let entry_order_buf = gpu.upload("foliage entry order", &entry_order).map_err(of_card)?;
 
         let mut textures = Vec::with_capacity(pending_tex.len());
         let mut stages = Vec::with_capacity(pending_tex.len());
@@ -1194,6 +1256,7 @@ impl FastFoliage {
         let write_style = scene.film.picture.is_some();
         let with_core = |src: ShaderSource| src.include_dir(rendom_core::SLANG_FOLDER);
         let cull_src = with_core(shaders.engine("fast/foliage_cull.slang"));
+        let compact_src = cull_src.clone().define("FOLIAGE_COMPACT", 1).entry("compact");
         let indirect_src = shaders.engine("fast/foliage_indirect.slang");
         let comp_src = {
             let base = with_core(shaders.engine("fast/foliage_composite.slang"));
@@ -1228,6 +1291,7 @@ impl FastFoliage {
         let mut all_ahead: Vec<&ShaderSource> = vec![
             &cull_src,
             &indirect_src,
+            &compact_src,
             &comp_src,
             &vs_mesh_c_src,
             &fs_mesh_c_src,
@@ -1251,6 +1315,7 @@ impl FastFoliage {
             None
         };
         let indirect_kernel = shaders.kernel(&indirect_src)?;
+        let compact_kernel = shaders.kernel(&compact_src)?;
         let composite_kernel = shaders.kernel(&comp_src)?;
 
         let vs_mesh_c = shaders.compile(&vs_mesh_c_src)?;
@@ -1336,6 +1401,7 @@ impl FastFoliage {
             instance_count: instances.len() as u32,
             max_per_bucket,
             entry_count: entries.len() as u32,
+            chunk_count: chunks.len() as u32,
             far_use_impostor,
             force_lod,
             shadow_ground,
@@ -1351,6 +1417,9 @@ impl FastFoliage {
             indices_buf,
             voxels_buf,
             entries_buf,
+            chunks_buf,
+            bucket_ranges_buf,
+            entry_order_buf,
             textures,
             cull_kernel,
             hidden_cull_kernel,
@@ -1366,6 +1435,7 @@ impl FastFoliage {
                 Vec::new()
             },
             indirect_kernel,
+            compact_kernel,
             composite_kernel,
             pipe_mesh_color,
             pipe_mesh_shadow,
@@ -1508,14 +1578,22 @@ impl FastFoliage {
         let indices_id = passes.buffer(&self.indices_buf);
         let voxels_id = passes.buffer(&self.voxels_buf);
         let entries_id = passes.buffer(&self.entries_buf);
+        let chunks = passes.buffer(&self.chunks_buf);
+        let bucket_ranges = passes.buffer(&self.bucket_ranges_buf);
+        let entry_order = passes.buffer(&self.entry_order_buf);
         let brushes_id = passes.temp_buffer("foliage brushes", size_of_val(obstacles.as_slice()) as u64);
         passes.upload(brushes_id, &obstacles);
         let wind_src_id = passes.temp_buffer("foliage wind sources", size_of_val(wind_sources.as_slice()) as u64);
         passes.upload(wind_src_id, &wind_sources);
 
-        let total_buckets = self.species_count * 5;
-        let bucket_counts = passes.temp_buffer("foliage bucket counts", u64::from(total_buckets) * 4);
-        passes.fill(bucket_counts, 0);
+        let total_buckets = self.species_count * FOLIAGE_BUCKETS;
+        let chunk_slots = u64::from(self.chunk_count) * u64::from(FOLIAGE_BUCKETS);
+        let picks = passes.temp_buffer("foliage picks", u64::from(self.instance_count) * 16);
+        let chunk_counts = passes.temp_buffer("foliage chunk counts", chunk_slots * 4);
+        let chunk_offsets = passes.temp_buffer("foliage chunk offsets", chunk_slots * 4);
+        let chunk_masks = passes.temp_buffer(
+            "foliage chunk masks", chunk_slots * u64::from(FOLIAGE_CHUNK_SIZE / 32) * 4,
+        );
         let visible_lists = passes.temp_buffer(
             "foliage visible lists",
             u64::from(total_buckets) * u64::from(self.max_per_bucket) * 16,
@@ -1527,7 +1605,7 @@ impl FastFoliage {
         // Scale pixel thresholds proportionally with height so LOD switching & low-res previews stay consistent.
         let res_scale = (size[1] as f32 / 1080.0).max(0.15);
         let cparams = CullParams {
-            instance_count: self.instance_count,
+            chunk_count: self.chunk_count,
             species_count: self.species_count,
             max_per_bucket: self.max_per_bucket,
             force_lod: self.force_lod,
@@ -1551,20 +1629,26 @@ impl FastFoliage {
             .constants("cparams", &cparams)
             .constants("cam", &cam)
             .constants("light", &light)
+            .read("chunks", chunks)
             .read("instances", instances_id)
             .read("species_info", species_id)
-            .write("visible_lists", visible_lists)
-            .update("bucket_counts", bucket_counts);
+            .write("picks", picks)
+            .write("chunk_counts", chunk_counts)
+            .write("chunk_masks", chunk_masks);
         let cull = if let Some(pyramid) = pyramid {
             pyramid.bind(cull)
         } else {
             cull
         };
-        cull.threads([self.instance_count, 1]);
+        let threads = [
+            self.chunk_count.min(FOLIAGE_GROUPS_X) * FOLIAGE_CHUNK_SIZE,
+            self.chunk_count.div_ceil(FOLIAGE_GROUPS_X),
+        ];
+        cull.threads(threads);
 
-        // Pass 2: Build indirect draw commands from atomic visible counts.
+        // Pass 2: Scan stable chunk ranges and build indirect draw commands.
         let iparams = IndirectParams {
-            entry_count: self.entry_count,
+            species_count: self.species_count,
             max_per_bucket: self.max_per_bucket,
             _pad0: 0,
             _pad1: 0,
@@ -1572,11 +1656,22 @@ impl FastFoliage {
         passes
             .pass("foliage indirect", &self.indirect_kernel)
             .constants("iparams", &iparams)
-            .read("bucket_counts", bucket_counts)
+            .read("bucket_ranges", bucket_ranges)
+            .read("chunk_counts", chunk_counts)
+            .read("entry_order", entry_order)
             .read("entries", entries_id)
+            .write("chunk_offsets", chunk_offsets)
             .write("indexed_cmds", indexed_cmds)
             .write("direct_cmds", direct_cmds)
-            .threads([self.entry_count, 1, 1]);
+            .threads([total_buckets, 1, 1]);
+        Bind::new(passes, "foliage compact", &self.compact_kernel)
+            .constants("cparams", &cparams)
+            .read("chunks", chunks)
+            .read("picks", picks)
+            .read("chunk_masks", chunk_masks)
+            .read("chunk_offsets", chunk_offsets)
+            .write("visible_lists", visible_lists)
+            .threads(threads);
 
         let tex_ids: Vec<ImageId> = self.textures.iter().map(|t| passes.image(t)).collect();
 
