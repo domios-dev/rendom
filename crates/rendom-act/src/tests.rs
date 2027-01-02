@@ -686,3 +686,82 @@ fn kept_and_frozen_rows_retain_route_diagnostics() {
         snapshot.performance_notes()
     );
 }
+
+#[test]
+fn a_skin_walk_publishes_alternating_contacts_on_the_scene_terrain() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/desert");
+    let file = folder.join("traveller_far.glb");
+    let digest = rendom_mesh::digest(&rendom_mesh::Bytes::read(&file).unwrap());
+    let mut raw = authored();
+    raw.as_object_mut().unwrap().remove("tracks");
+    raw["shots"].as_array_mut().unwrap().truncate(1);
+    raw["shots"][0]["to"] = json!(8.0);
+    raw["shots"][0]["camera"].as_array_mut().unwrap().truncate(1);
+    raw["objects"] = json!([
+        {"name":"body","class":"person","at":[0,0,0.9835],"yaw":90,
+         "size":[1.026,0.806,1.967],"look":"dark_floor",
+         "build":{"kind":"mesh","file":"traveller_far.glb","digest":digest}},
+        {"name":"floor","class":"stage","at":[1.5,0,-0.1],"size":[8,8,0.2],
+         "look":"dark_floor","build":{"kind":"solid"}},
+        {"name":"tread","class":"block","at":[0.9,0,0.025],"size":[1,1.2,0.05],"look":"dark_floor",
+         "build":{"kind":"solid"}}
+    ]);
+    raw["acts"] = json!([{"name":"crosses","who":"body","do":"walk_to","from":0,
+        "to":[2.4,0,0.9835]}]);
+    let scene = Scene::read("scene.json", &raw.to_string()).unwrap();
+    let time = FilmTime {
+        end: Tick::from_seconds(8.0),
+        ..draft(&authored()).time().clone()
+    };
+    let draft = Draft::new(SceneId::of(0, &scene, &time), scene, time, &folder).unwrap();
+    let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+    let film = crate::perform(draft.clone(), &solid).unwrap();
+    let saved = tempfile::tempdir().unwrap();
+    crate::freeze(&film, draft.time(), saved.path()).unwrap();
+    let resumed = crate::open_frozen(draft, saved.path()).unwrap();
+    assert_eq!(resumed.film().rows.unwrap().shots, film.film().rows.unwrap().shots);
+    assert_eq!(resumed.events("body.step").unwrap(), film.events("body.step").unwrap());
+    let events = film.events("body.step").unwrap();
+    assert!(events.len() >= 4, "{events:?}");
+    assert!(events.windows(2).all(|pair| pair[0].foot != pair[1].foot));
+    assert!(events.iter().any(|e| (e.place[2] - 0.05).abs() < 0.001), "{events:?}");
+    assert!(events.iter().all(|e| e.ground.is_some() && e.strength > 0.0));
+    let arrives = film.strike("crosses.ends").unwrap();
+    let film = film.film();
+    let actor = film.scene.object("body").unwrap();
+    let rows = film.pose_at(actor, Tick::from_seconds(0.8) + Tick(200)).unwrap();
+    assert_eq!(rows.goals.len(), 2);
+    assert!(rows.goals.iter().all(|goal| goal.weight == 1.0 && goal.turn.is_some()));
+    let final_base = film.pose_at(actor, arrives).unwrap().base.unwrap();
+    assert!((final_base.place[0] - 2.4).abs() <= 0.02);
+    assert_eq!(final_base.clips[0].weight, 1.0);
+}
+
+#[test]
+fn a_u_shaped_wall_accepts_a_checked_escape_or_names_its_obstruction() {
+    let mut raw = authored();
+    raw["objects"] = json!([
+        {"name":"box","class":"block","size":[0.4,0.4,0.4],"at":[0.6,0,0.2],"look":"dark_floor"},
+        {"name":"back","class":"block","size":[0.3,2.4,1],"at":[1.6,0,0.5],"look":"dark_floor"},
+        {"name":"left","class":"block","size":[2,0.3,1],"at":[0.6,1,0.5],"look":"dark_floor"},
+        {"name":"right","class":"block","size":[2,0.3,1],"at":[0.6,-1,0.5],"look":"dark_floor"}
+    ]);
+    raw["acts"][0] = json!({"name":"to_lamp","who":"box","do":"walk_to","from":0,
+        "to":[2.2,0,0.2],"pace":3});
+    match perform_scene(&raw) {
+        Ok(film) => {
+            let at = film.strike("to_lamp.ends").unwrap();
+            let film = film.film();
+            let state = film.state_at(at).unwrap();
+            assert_eq!(state.object("box").unwrap().space().unwrap().middle, [2.2,0.0,0.2]);
+            assert!((0..at.0).step_by(400).any(|tick| {
+                film.state_at(Tick(tick)).unwrap().object("box").unwrap().space().unwrap().middle[1].abs() > 1.2
+            }));
+        }
+        Err(error) => {
+            assert_eq!(error.code, "act.blocked");
+            assert!(error.message.contains("back"), "{error:?}");
+            assert!(error.next.contains("waypoint"));
+        }
+    }
+}

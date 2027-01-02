@@ -49,18 +49,14 @@ impl Performed {
                 if !finite {
                     return Err(bad(word));
                 }
-                if let Some((limb, field)) = word
+                if let Some((limb, _field)) = word
                     .strip_prefix("ik.")
                     .and_then(|suffix| suffix.rsplit_once('.'))
                 {
-                    if !matches!(&object.build, Build::Mesh { ik, .. } if ik.iter().any(|entry| entry.name.as_str() == limb))
+                    if !matches!(&object.build, Build::Mesh { ik, .. }
+                        if ["foot_l", "foot_r"].contains(&limb) || ik.iter().any(|entry| entry.name.as_str() == limb))
                     {
                         return Err(crate::check::not_yet("a goal for a limb without mesh IK"));
-                    }
-                    if field == "turn" {
-                        return Err(crate::check::not_yet(
-                            "limb orientation goals in a performance",
-                        ));
                     }
                 }
             }
@@ -165,15 +161,26 @@ impl Performed {
     /// Checks the active clip indices against a body's loaded skeleton.
     pub fn check_clips(&self, name: &Name, count: usize) -> Result<(), Error> {
         let Some(table) = self.bodies.get(name) else { return Ok(()) };
+        let checking = |index: u32, weight: f32| -> Result<(), Error> {
+            if weight != 0.0 && index as usize >= count {
+                return Err(perform_error("perform.bad_clip",
+                    format!("body {name} has no clip {index}"),
+                    "use a clip index in the body's loaded skeleton"));
+            }
+            Ok(())
+        };
+        if let Some(steps) = self.steps.get(name) {
+            for step in steps.values() {
+                for clip in step.before.clips.into_iter().chain(step.after.clips) {
+                    checking(clip.clip, clip.weight)?;
+                }
+            }
+        }
         for (index, _, weight) in CLIP_COLUMNS {
             let Some(Column::U32(indices)) = table.column(index) else { continue };
             let Some(Column::F32(weights)) = table.column(weight) else { continue };
             for (&index, &weight) in indices.iter().zip(weights) {
-                if weight != 0.0 && index as usize >= count {
-                    return Err(perform_error("perform.bad_clip",
-                        format!("body {name} has no clip {index}"),
-                        "use a clip index in the body's loaded skeleton"));
-                }
+                checking(index, weight)?;
             }
         }
         Ok(())
@@ -425,6 +432,7 @@ struct GoalColumns {
     weight: Slot,
     on: Slot,
     pole: Slot,
+    turn: Slot,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -492,6 +500,7 @@ impl BodyColumns {
                 weight: slot(&format!("ik.{name}.weight")),
                 on: slot(&format!("ik.{name}.present")),
                 pole: slot(&format!("ik.{name}.pole")),
+                turn: slot(&format!("ik.{name}.turn")),
             })
         }).collect();
         Self { columns, base, goals }
@@ -569,7 +578,7 @@ fn body_base(table: &BodyColumns, rows: Rows) -> Result<Option<Base>, Error> {
 }
 
 fn limb(table: &BodyColumns, rows: Rows, columns: &GoalColumns) -> Result<LimbGoal, Error> {
-    let GoalColumns { name, target, weight, on, pole } = columns;
+    let GoalColumns { name, target, weight, on, pole, turn } = columns;
     let (a, b) = (rows.a, rows.b);
     let at_a = on.present(table, a)?;
     let at_b = on.present(table, b)?;
@@ -589,7 +598,11 @@ fn limb(table: &BodyColumns, rows: Rows, columns: &GoalColumns) -> Result<LimbGo
         limb: name.clone(),
         target: vec(target)?,
         pole: pole.index.map(|_| vec(pole)).transpose()?,
-        turn: None,
+        turn: turn.index.map(|_| -> Result<_, Error> {
+            let (a, b) = (turn.turn(table, a)?, turn.turn(table, b)?);
+            if !rendom_core::math::is_turn(a) || !rendom_core::math::is_turn(b) { return Err(bad(&turn.name)); }
+            Ok(turns(a, b, rows.mix))
+        }).transpose()?,
         weight: linear(wa, wb, rows.mix),
     })
 }

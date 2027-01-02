@@ -57,6 +57,11 @@ pub(crate) fn body_rows(
         .filter(|act| act.writer == Layer::Base && act.starts < grid.end)
         .collect();
     if let Some(first) = base_acts.first() {
+        let mut mix_rows = Vec::new();
+        let slots = base_acts.iter().find_map(|act| match &act.movement {
+            Movement::Walk { feet: Some(feet), .. } => Some(feet.slots()),
+            _ => None,
+        });
         let mut places = Vec::with_capacity(count);
         let mut turns = Vec::with_capacity(count);
         let mut sizes = Vec::with_capacity(count);
@@ -81,15 +86,15 @@ pub(crate) fn body_rows(
                 let action = base_acts[index];
                 match &action.movement {
                     Movement::Stand(base) => *base,
-                    Movement::Walk { base, walk } => {
+                    Movement::Walk { base, walk, feet } => {
                         let (state, delta) = match &mut walk_state {
                             Some(state) => (state, tick - previous_tick),
                             slot @ None => (slot.insert(walk.state()), tick - action.starts),
                         };
-                        rendom_scene::Base {
-                            place: walk.step(state, delta),
-                            ..*base
-                        }
+                        let place = walk.step(state, delta);
+                        feet.as_ref().map_or(rendom_scene::Base { place, ..*base }, |feet| {
+                            feet.base(walk, *base, state.tick())
+                        })
                     }
                     Movement::Gaze { .. } => unreachable!(),
                 }
@@ -100,14 +105,55 @@ pub(crate) fn body_rows(
             places.push(now.place);
             turns.push(now.turn);
             sizes.push(now.scale);
+            if let Some(slots) = slots {
+                let mut clips = now.clips;
+                for (share, slot) in clips.iter_mut().zip(slots) {
+                    if share.weight == 0.0 { share.clip = slot; }
+                }
+                mix_rows.push(clips);
+            }
         }
         table = table
             .with("place", Column::Vec3(places))
             .with("turn", Column::Turn(turns))
             .with("scale", Column::Vec3(sizes));
+        for (index, word) in ["clip", "clip_b"].into_iter().enumerate() {
+            if !mix_rows.is_empty() {
+                let values = || mix_rows.iter().map(|row| row[index]);
+                table = table
+                    .with(word, Column::U32(values().map(|clip| clip.clip).collect()))
+                    .with(&format!("{word}.time"), Column::F32(values().map(|clip| clip.time).collect()))
+                    .with(&format!("{word}.weight"), Column::F32(values().map(|clip| clip.weight).collect()));
+            }
+        }
         if present.contains(&0) {
             table = table.with("base", Column::U32(present));
         }
+    }
+
+    let mut walking = BTreeMap::<Name, Vec<_>>::new();
+    if let Some((action, feet)) = acts.iter().find_map(|action| match &action.movement {
+        Movement::Walk { feet: Some(feet), .. } => Some((action, feet)),
+        _ => None,
+    }) {
+        let rest = feet.goals(action.starts);
+        let mut next = 0;
+        for tick in grid.ticks() {
+            while next < acts.len() && acts[next].starts <= tick { next += 1; }
+            let active = acts[..next].iter().rev().find(|act| act.writer == Layer::Base);
+            let goals = match active.map(|act| &act.movement) {
+                Some(Movement::Walk { feet: Some(feet), .. }) => feet.goals(tick),
+                _ => rest.clone(),
+            };
+            for goal in goals { walking.entry(goal.limb.clone()).or_default().push(goal); }
+        }
+    }
+    for (name, goals) in walking {
+        let key = |suffix| format!("ik.{name}.{suffix}");
+        table = table
+            .with(&key("target"), Column::Vec3(goals.iter().map(|g| g.target).collect()))
+            .with(&key("weight"), Column::F32(goals.iter().map(|g| g.weight).collect()))
+            .with(&key("turn"), Column::Turn(goals.iter().map(|g| g.turn.unwrap()).collect()));
     }
 
     let gaze: Vec<_> = acts
@@ -173,7 +219,19 @@ pub(crate) fn event_rows(play: &Play<'_>, grid: &ShotGrid) -> Result<Table, Erro
                         what,
                         act.act.name.object_id().0,
                         place,
+                        1.0,
+                        0,
+                        0,
                     ));
+                }
+            }
+            if let Movement::Walk { feet: Some(feet), .. } = &act.movement {
+                for event in feet.events().filter(|event| {
+                    (grid.first..grid.end).contains(&event.tick)
+                        || (event.tick == grid.end && grid.end == play.draft.time().end)
+                }) {
+                    events.push((event.tick, who.object_id().0, 3, act.act.name.object_id().0,
+                        event.place, event.strength, event.ground.0, event.foot));
                 }
             }
         }
@@ -182,7 +240,7 @@ pub(crate) fn event_rows(play: &Play<'_>, grid: &ShotGrid) -> Result<Table, Erro
     if events.is_empty() {
         return Ok(Table::default());
     }
-    Ok(Table::default()
+    let table = Table::default()
         .with(
             "tick",
             Column::I32(events.iter().map(|event| event.0.0 as i32).collect()),
@@ -203,8 +261,11 @@ pub(crate) fn event_rows(play: &Play<'_>, grid: &ShotGrid) -> Result<Table, Erro
             "place",
             Column::Vec3(events.iter().map(|event| event.4).collect()),
         )
-        .with("strength", Column::F32(vec![1.0; events.len()]))
-        .with("ground", Column::U32(vec![0; events.len()])))
+        .with("strength", Column::F32(events.iter().map(|event| event.5).collect()))
+        .with("ground", Column::U32(events.iter().map(|event| event.6).collect()));
+    Ok(if events.iter().any(|event| event.7 != 0) {
+        table.with("foot", Column::U32(events.iter().map(|event| event.7).collect()))
+    } else { table })
 }
 
 pub(crate) fn too_large(bytes: usize, actions: &BTreeMap<Name, Vec<Action>>) -> Result<(), Error> {

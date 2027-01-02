@@ -17,6 +17,7 @@ pub struct RouteBlock {
 pub enum Route {
     Clear(Vec<Vec3>),
     Blocked(RouteBlock),
+    Limit { obstacles: usize },
 }
 
 /// Tries straight travel first. A blocked edge adds the obstacle's four corners, spaced
@@ -40,7 +41,9 @@ pub fn route(
     let clearance = radius + 0.025;
     loop {
         if obstacles.len() == 12 {
-            return Ok(Route::Blocked(first));
+            return Ok(Route::Limit {
+                obstacles: obstacles.len(),
+            });
         }
         obstacles.insert(blocker.thing);
         for x in [blocker.low[0] - clearance, blocker.high[0] + clearance] {
@@ -116,4 +119,25 @@ fn shortest(
         }
     }
     Ok(next_obstacle.map_or(Search::Blocked, Search::Obstacle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_limit_is_distinct_from_a_blocked_path() {
+        let mut probes = 0;
+        let found = route([0.0; 3], [3.0, 0.0, 0.0], 0.2, |_, _| {
+            probes += 1;
+            Ok(Some(RouteBlock {
+                thing: Name::new(&format!("wall_{probes}")).unwrap(),
+                place: [1.0, 0.0, 0.0],
+                low: [0.8, -0.5, 0.0],
+                high: [1.2, 0.5, 1.0],
+            }))
+        })
+        .unwrap();
+        assert!(matches!(found, Route::Limit { obstacles: 12 }));
+    }
 }

@@ -52,6 +52,20 @@ impl Here<'_> {
         to: Vec3,
         what: What<'_>,
     ) -> Result<Option<Hit>, Error> {
+        self.cast_capsule(body, from, to, what, None)
+    }
+
+    /// Sweeps a capsule against all solid obstacles except the moving actor.
+    pub fn sweep_ignoring(
+        &self, body: Capsule, from: Vec3, to: Vec3, ignore: rendom_core::ObjectId,
+    ) -> Result<Option<Hit>, Error> {
+        self.cast_capsule(body, from, to, What::Walls, Some(ignore))
+    }
+
+    fn cast_capsule(
+        &self, body: Capsule, from: Vec3, to: Vec3, what: What<'_>,
+        ignore: Option<rendom_core::ObjectId>,
+    ) -> Result<Option<Hit>, Error> {
         let named = self.named(what)?;
         let way = sub(to, from);
         if !body.radius.is_finite()
@@ -81,7 +95,7 @@ impl Here<'_> {
             'trees: for (tree, rows, rest) in self.trees() {
                 for leaf in tree.intersect_aabb(&cast.bounds(Vector::ONE, first.limit())) {
                     let row = rows[leaf as usize];
-                    if self.active(row, rest) {
+                    if self.active(row, rest) && Some(self.solid.objects[row].id) != ignore {
                         self.cast_object(row, &cast, what, &mut first);
                     }
                     if first.limit() == 0.0 {

@@ -1,3 +1,4 @@
+use crate::feet::{Footwork, Walker};
 use crate::order::{Order, located, refused};
 use crate::rows::{ShotGrid, body_rows, event_rows, too_large};
 use crate::walk::{Walk, length, rounded};
@@ -32,7 +33,7 @@ pub(crate) struct Action {
 #[derive(Debug, serde::Serialize)]
 pub(crate) enum Movement {
     Stand(Base),
-    Walk { base: Base, walk: Walk },
+    Walk { base: Base, walk: Walk, feet: Option<Box<Footwork>> },
     Gaze { target: Goal, share: f32 },
 }
 
@@ -40,12 +41,23 @@ impl Action {
     pub(crate) fn base(&self, tick: Tick) -> Option<Base> {
         match &self.movement {
             Movement::Stand(base) => Some(*base),
-            Movement::Walk { base, walk } => Some(Base {
-                place: walk.place(tick),
-                ..*base
+            Movement::Walk { base, walk, feet } => Some(match feet {
+                Some(feet) => feet.base(walk, *base, tick),
+                None => Base { place: walk.place(tick), ..*base },
             }),
             Movement::Gaze { .. } => None,
         }
+    }
+
+    fn writers(&self) -> impl Iterator<Item = WriterSpan> + '_ {
+        let span = self.writer();
+        let goals = match &self.movement {
+            Movement::Walk { feet: Some(feet), .. } => Some(feet.goals(self.starts)),
+            _ => None,
+        };
+        std::iter::once(span).chain(goals.into_iter().flatten().map(move |goal| {
+            WriterSpan { layer: Layer::Limb(goal.limb), ..self.writer() }
+        }))
     }
 
     fn writer(&self) -> WriterSpan {
@@ -320,7 +332,7 @@ impl<'s> Play<'s> {
                     .get(&act.who)
                     .into_iter()
                     .flatten()
-                    .map(Action::writer),
+                    .flat_map(Action::writers),
             )
             .chain(self.channel_places.iter().filter_map(|(name, place)| {
                 self.channel_writer(name, place)
@@ -377,11 +389,11 @@ impl<'s> Play<'s> {
                 (Layer::Base, Movement::Stand(base))
             }
             Deed::WalkTo { to, by, stop, pace } => {
-                if matches!(&subject.build, Build::Mesh { ik, .. } if !ik.is_empty()) {
-                    return Err(not_yet("walking with authored IK limbs"));
-                }
                 let base = require_base(subject, base)?;
-                let pace = pace.unwrap_or(1.4);
+                let space = Self::body_with_base(subject, base);
+                let walker = self.walker(subject, space)?;
+                let pace = pace.unwrap_or_else(|| walker.as_ref().map_or(1.4, Walker::speed));
+                let tread_margin = if walker.is_some() { (space.size[2] * 0.10).min(0.18) } else { 0.0 };
                 if !pace.is_finite() || pace <= 0.0 || !stop.is_finite() || *stop < 0.0 {
                     return Err(refused(
                         "act.bad_walk",
@@ -410,11 +422,16 @@ impl<'s> Play<'s> {
                 if by.is_empty() && points.len() == 2 {
                     let (body, _) = capsule_for(self.box_at(subject, starts)?);
                     match rendom_solid::route(points[0], points[1], body.radius, |from, to| {
-                        self.check_path(subject, starts, &[from, to], &mut held, &mut route_read)
+                        self.check_path(subject, starts, &[from, to], tread_margin, &mut held, &mut route_read)
                             .map(|(_, hit)| hit)
                     })? {
                         Route::Clear(route) => points = route,
                         Route::Blocked(hit) => return Err(blocked(subject, hit)),
+                        Route::Limit { obstacles } => return Err(refused(
+                            "act.route_limit",
+                            format!("{} reached the search limit of {obstacles} obstacles", subject.name),
+                            "give a by waypoint to guide the route",
+                        )),
                     }
                 }
                 let sharp = rounded(&points, 0.0);
@@ -428,7 +445,7 @@ impl<'s> Play<'s> {
                         sharp.clone()
                     };
                     let bend = route.iter().map(|(point, _)| *point).collect::<Vec<_>>();
-                    match self.check_path(subject, starts, &bend, &mut held, &mut route_read) {
+                    match self.check_path(subject, starts, &bend, tread_margin, &mut held, &mut route_read) {
                         Ok((_, Some(_))) if trim > 0.0 && route.len() > sharp.len() => {}
                         Ok((_, Some(hit))) => return Err(blocked(subject, hit)),
                         result => break (route, result?.0),
@@ -437,7 +454,16 @@ impl<'s> Play<'s> {
                 omissions = omitted;
                 let walk = Walk::along(starts, &route, pace)?;
                 ends = walk.ends();
-                (Layer::Base, Movement::Walk { base, walk })
+                let feet = if let Some(walker) = walker {
+                    let nearby: Vec<_> = self.draft.scene().objects.iter().map(|object| {
+                        self.planning_body(object, starts, PlanningPose::Bystander, &mut held)
+                    }).collect::<Result<_, _>>()?;
+                    let here = self.solid.at_draft(&self.draft, &nearby)?;
+                    Some(Box::new(walker.plan(&walk, starts, base, space.size, &here, subject.id())?))
+                } else {
+                    None
+                };
+                (Layer::Base, Movement::Walk { base, walk, feet })
             }
             Deed::LookAt { at, lasts, share } => {
                 let limb = Name::new("gaze").unwrap();
@@ -503,7 +529,7 @@ impl<'s> Play<'s> {
             movement,
             entry: base,
         };
-        spans.push(action.writer());
+        spans.extend(action.writers());
         rendom_scene::check_writers(&spans)?;
         let subject = self.object(&action.act.who)?;
         if let Some(base) = action.base(starts) {
@@ -693,6 +719,18 @@ impl<'s> Play<'s> {
         Ok(())
     }
 
+    fn walker(&self, object: &Object, space: WorldBox) -> Result<Option<Walker>, Error> {
+        let Build::Mesh { file, ik, retarget: None, .. } = &object.build else {
+            return Ok(None);
+        };
+        let asset = rendom_mesh::Mesh::read(&self.draft.folder().join(file))?;
+        let limbs = ["foot_l", "foot_r"].map(|foot| {
+            ik.iter().find(|ik| ik.bone.eq_ignore_ascii_case(foot) && rendom_scene::is_foot(&ik.name))
+                .map_or_else(|| Name::new(foot).unwrap(), |ik| ik.name.clone())
+        });
+        Walker::from_mesh(asset, space, limbs)
+    }
+
     fn body_with_base(object: &Object, base: Base) -> WorldBox {
         let size = object.body();
         WorldBox {
@@ -707,15 +745,17 @@ impl<'s> Play<'s> {
         object: &Object,
         tick: Tick,
         points: &[Vec3],
+        tread_margin: f32,
         held: &mut BTreeSet<Name>,
         checked: &mut Vec<Bounds>,
     ) -> Result<(BTreeSet<Name>, Option<RouteBlock>), Error> {
         if points.len() <= 1 {
             return Ok((BTreeSet::new(), None));
         }
-        let (body, half_height) = capsule_for(self.box_at(object, tick)?);
+        let (mut body, half_height) = capsule_for(self.box_at(object, tick)?);
         let radius = body.radius;
-        let foot = |point| add(point, [0.0, 0.0, -half_height]);
+        body.height = (body.height - tread_margin).max(2.0 * radius);
+        let foot = |point| add(point, [0.0, 0.0, tread_margin - half_height]);
         let parts: Vec<_> = points
             .windows(2)
             .map(|pair| {
@@ -1097,7 +1137,7 @@ impl<'s> Play<'s> {
         self.actions
             .values()
             .flatten()
-            .map(Action::writer)
+            .flat_map(Action::writers)
             .chain(
                 self.channel_places
                     .iter()
@@ -1187,7 +1227,12 @@ impl<'s> Play<'s> {
                     let mut gaze = 0;
                     for action in acts.iter().filter(|act| act.starts < grid.end) {
                         match action.writer {
-                            Layer::Base => base = 30,
+                            Layer::Base => {
+                                let row = if matches!(action.movement, Movement::Walk { feet: Some(_), .. }) {
+                                    128
+                                } else { 30 };
+                                base = base.max(row);
+                            },
                             Layer::Limb(_) => gaze = 12,
                         }
                     }

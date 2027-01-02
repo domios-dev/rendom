@@ -506,6 +506,23 @@ impl Skeleton {
         (locals, worlds)
     }
 
+    /// Sets an effector orientation after positional IK, preserving the pivot of that joint.
+    /// The rotation is in the rig's model axes.
+    pub fn orient_effector(
+        &self, locals: &mut [Mat4d], worlds: &mut [Mat4d], node: usize, target: Turn, weight: f32,
+    ) {
+        if node >= self.nodes.len() || !weight.is_finite() || weight <= 0.0 {
+            return;
+        }
+        let current = crate::skin::decompose_mat4d(&worlds[node]).1.map(f64::from);
+        let inverse = [-current[0], -current[1], -current[2], current[3]];
+        let delta = q_mul(target.map(f64::from), inverse);
+        apply_world_rotation(
+            &self.nodes, locals, worlds, node,
+            q_slerp(Q_ID, delta, f64::from(weight.min(1.0))),
+        );
+    }
+
     /// Converts solved node world transforms into joint skinning matrices.
     pub fn worlds_to_skin_bones(&self, worlds: &[Mat4d]) -> Vec<crate::BoneMatrix> {
         self.joints

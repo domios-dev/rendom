@@ -24,6 +24,7 @@ fn performer() -> Digest {
         }
         Digest::of_parts([
             source!("lib.rs"),
+            source!("feet.rs"),
             source!("order.rs"),
             source!("play.rs"),
             source!("rows.rs"),
@@ -37,6 +38,9 @@ fn performer() -> Digest {
             source!("../../rendom-solid/src/mesh.rs"),
             source!("../../rendom-solid/src/sweep.rs"),
             source!("../../rendom-solid/src/route.rs"),
+            source!("../../rendom-mesh/src/skin.rs"),
+            source!("../../rendom-mesh/src/retarget.rs"),
+            source!("../../rendom-mesh/src/retarget/gait.rs"),
             source!("../../rendom-motion/src/operator.rs"),
             source!("../../rendom-core/src/time.rs"),
             source!("../../rendom-core/src/math.rs"),
