@@ -16,7 +16,7 @@ use std::time::Duration;
 
 // Increment when a change to the planner, solver or row writer changes the
 // recorded poses or events for existing scene inputs.
-pub(crate) const SOLVER_VERSION: u32 = 3;
+pub(crate) const SOLVER_VERSION: u32 = 4;
 
 fn performer() -> Digest {
     static ID: OnceLock<Digest> = OnceLock::new();
@@ -519,7 +519,7 @@ fn clean_legacy_bundles(folder: &Path) {
     }
 }
 
-fn serial(value: &impl Serialize) -> Result<Vec<u8>, Error> {
+pub(crate) fn serial(value: &impl Serialize) -> Result<Vec<u8>, Error> {
     serde_json::to_vec(value).map_err(|why| {
         refused(
             "perform.bad_rows",

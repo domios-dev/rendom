@@ -14,6 +14,7 @@ rendom-mesh = { path = "../rendom-mesh" }
 rendom-motion = { path = "../rendom-motion" }
 rendom-scene = { path = "../rendom-scene" }
 rendom-solid = { path = "../rendom-solid" }
+rendom-water = { path = "../rendom-water" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

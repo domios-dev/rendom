@@ -16,17 +16,35 @@ rendom scene act add to_lamp box walk_to lamp from=0 stop=0.9 --by anna
 {"ok":true,"command":"scene act add"}
 ```
 
+For a person, copy `examples/desert/traveller_far.glb` to an empty folder as `traveller.glb`. Its clips are 0 (`stand`) and 1 (`walk`).
+
+```bash
+rendom scene new --name crossing --by anna
+rendom clock set end 8 --by anna
+rendom scene set s1.to 8 s1.camera.0.pos '[1,-5,1.5]' s1.camera.0.target '[1,0,0.9]' --by anna
+rendom scene mesh add traveller traveller.glb class=person height=1.967 on=ground at=[0,0] yaw=90 --by anna
+rendom scene act add crossing traveller walk_to '[2.1,0,0.9835]' from=0 --by anna
+rendom act show traveller
+rendom sheet --at 2.5,2.75,3,3.25 --quality fast_half --out out/strides.png
+```
+
+The traveller faces −Y at yaw 0 and +X at yaw 90. A planted walk refuses a start turn above 60 degrees. Use `stand` to face the route first.
+
+A rig takes its pace from the clip by default. If a requested pace is too fast for the stride or the terrain, lower it or omit it.
+
 ## Five values
 
 - Run `rendom act show box` for arrival, geometry left out or held at its last known pose, and warnings about later obstacles.
-- Without `by`, the walker can detour. `by` fixes waypoints. `act.blocked` names a proved obstruction. Defaults are `stop=0` and `pace=1.4`.
+- Without `by`, the walker can detour. `by` fixes waypoints. `act.blocked` names an obstruction. The stop distance defaults to zero.
 - Use `to_lamp.starts` and `to_lamp.ends` in light tracks or camera keys. A look follows its named target. Walking controls the feet during its act.
 - Use `scene act set`, `rm` and `list` to edit the line. `--dry-run` checks the change before writing.
 - `rendom act keep` pins rows. An edit or engine update can make them stale. Run it again to replace them.
 
+`rendom scene act add afloat boat float_on pool from=0 --by anna` holds the boat's heading and fits its middle to the water under four corners. Put the whole hull over wet water. The act lasts until the next authored move or the end of the film.
+
 ## Picture
 
-Run `rendom guide acts --picture` to write `acts.png`. The two views show the box before and after the glide.
+Run `rendom guide acts --picture` to write `acts.png` with four frames from the middle of the traveller's walk.
 
 ## Usual mistake
 

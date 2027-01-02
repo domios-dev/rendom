@@ -28,7 +28,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["scene", "act", "add"],
         topic: "acts",
         summary: "Give a thing an act and a start time.",
-        usage: "rendom scene act add NAME THING stand|walk_to [DEST] from=TIME [KEY=VALUE...] --by NAME [--dry-run]",
+        usage: "rendom scene act add NAME THING stand|walk_to|float_on [TARGET] from=TIME [KEY=VALUE...] --by NAME [--dry-run]",
         args: CHANGE_ARGS,
         needs_gpu: false,
         example: Example {
@@ -164,6 +164,7 @@ fn change(verb: &str, words: &Words) -> Answer {
                 if let Some(goal) = goal {
                     let key = match deed.as_str() {
                         "walk_to" => "to",
+                        "float_on" => "water",
                         "stand" | "look_at" => "at",
                         _ => {
                             return Err(

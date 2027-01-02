@@ -178,7 +178,7 @@ const RENDER_ARGS: &[Arg] = &[
         required: false,
         unit: "path (.mp4, .mov, or .mkv)",
         default: "none (writes numbered frames)",
-        about: "Pipe 8-bit GPU frames directly into ffmpeg (NVENC/libx264) with zero temp PNGs.",
+        about: "Pipe 8-bit GPU frames into ffmpeg with zero temp PNGs and include any scene cues as AAC.",
     },
     Arg {
         name: "--job",
@@ -534,6 +534,12 @@ impl Asked {
                 _ => {}
             }
             let slot = match word.as_str() {
+                "--sound" => {
+                    return Err(usage_error(
+                        "--sound belongs to rendom play; add scene cues and use rendom render fast --video out/clip.mp4 to include them automatically",
+                        usage,
+                    ));
+                }
                 "--scene" => &mut scene,
                 "--time" => &mut time,
                 "--range" => &mut range,
@@ -1021,7 +1027,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
             asked,
             video_path,
             &loaded,
-            film,
+            &snapshot,
             quality_name,
             &quality,
             &loaded_time,
@@ -1638,7 +1644,7 @@ fn execute_video_pipe(
     asked: &Asked,
     video_path: &Path,
     loaded: &Loaded,
-    film: Film<'_>,
+    snapshot: &rendom_scene::Snapshot,
     quality_name: &str,
     quality: &Quality,
     loaded_time: &crate::commands::LoadedTime,
@@ -1646,6 +1652,7 @@ fn execute_video_pipe(
     end_frame: u32,
     wall_start: Instant,
 ) -> Result<(Value, Vec<String>), Error> {
+    let film = snapshot.film();
     let Film { scene, time, folder, .. } = film;
     let frame_count = end_frame - start_frame;
     let [width, height] = quality.size;
@@ -1660,6 +1667,7 @@ fn execute_video_pipe(
             "quality": quality_name,
             "mode": mode_label(asked.mode),
             "video": shown(video_path),
+            "sound": !scene.sounds.is_empty(),
             "range": [start_frame, end_frame],
             "frame_count": frame_count,
             "size": quality.size,
@@ -1671,6 +1679,7 @@ fn execute_video_pipe(
         return Ok((data, vec![]));
     }
 
+    let audio = super::scene::sound::video_track(snapshot, &asked.scene, start_frame, end_frame)?;
     let speed = match asked.mode {
         JobMode::Full => Speed::Full,
         JobMode::Gentle => Speed::Gentle,
@@ -1725,7 +1734,9 @@ fn execute_video_pipe(
 
     let pipe_cfg = VideoPipeConfig::h264_bt709(width, height, time.rate.parts())
         .with_expected_frames(frame_count as usize);
-    let mut pipe = VideoPipe::start(video_path, pipe_cfg).map_err(of_output)?;
+    let mut pipe = VideoPipe::start_with_audio(
+        video_path, pipe_cfg, audio.as_ref().map(|track| track.path.as_path()),
+    ).map_err(of_output)?;
     log(
         "video",
         format!(
@@ -1896,6 +1907,7 @@ fn execute_video_pipe(
         "quality": quality_name,
         "mode": mode_label(asked.mode),
         "video": shown(&summary.output_path),
+        "sound": audio.is_some(),
         "encoder": summary.encoder_name,
         "hardware_accelerated": summary.hardware_accelerated,
         "range": [start_frame, end_frame],

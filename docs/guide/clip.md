@@ -22,7 +22,7 @@ rendom export clip --scene scene.json --dir out/draft --out out/clip.mp4
 - "Render final frames": `rendom render final --range 0f..48f --out out/final` (rerun the same command to resume missing/stale frames).
 - "Check progress": `rendom job status --out out/final` reports finished, missing, and stale frames without touching files.
 - "Verify before encoding": `rendom film check --scene scene.json --dir out/final` catches missing frames, exposure shifts, and jumps.
-- "Encode with BT.709 metadata": `rendom export clip --scene scene.json --dir out/final --out out/clip.mp4` writes checked `clip.json` beside it.
+- "Encode with BT.709 metadata": `rendom export clip --scene scene.json --dir out/final --out out/clip.mp4` automatically includes scene cues and writes checked `clip.json` beside it.
 
 All qualities, codecs, and resume flags: `rendom guide rendering`, `rendom guide looking`, `rendom help export clip`.
 

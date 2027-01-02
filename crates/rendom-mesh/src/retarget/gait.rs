@@ -2,7 +2,7 @@
 
 use super::{compile_sole, detect_chains, find_node, pos_of};
 use crate::skin::{Mat4d, decompose_mat4d};
-use crate::{ClipSample, Skeleton};
+use crate::{ClipSample, IkConstraint, ResolvedIk, Skeleton};
 use rendom_core::math::{Turn, Vec3, dot, normalize, sub};
 
 #[derive(Debug, Clone)]
@@ -14,6 +14,14 @@ pub struct GaitLeg {
     pub ankle: Vec3,
     /// Height of the shoe's sole in the rest pose.
     pub sole_z: f32,
+}
+
+impl GaitLeg {
+    pub fn constraint(&self, skeleton: &Skeleton) -> Option<ResolvedIk> {
+        let name = &skeleton.nodes.get(self.chain[2])?.name;
+        let resolved = skeleton.resolve_ik(&IkConstraint::two_bone(name, [0.0; 3])).ok()?;
+        (resolved.chain == self.chain.map(|node| node as u32)).then_some(resolved)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -67,7 +75,18 @@ impl GaitRig {
                 .iter()
                 .map(|sole| skeleton.rest_places[sole.corner][2])
                 .reduce(f32::min)?;
-            Some(GaitLeg { chain, toe, ankle, sole_z })
+            let leg = GaitLeg { chain, toe, ankle, sole_z };
+            let hip = point(&worlds[chain[0]]);
+            let knee = point(&worlds[chain[1]]);
+            let valid_segment = |upper: Vec3, lower: Vec3| {
+                let delta = sub(upper, lower);
+                dot(delta, delta) > 1e-8 && delta[2] > 0.0
+            };
+            if !valid_segment(hip, knee) || !valid_segment(knee, ankle) {
+                return None;
+            }
+            leg.constraint(skeleton)?;
+            Some(leg)
         };
         let legs = [leg("leg_L")?, leg("leg_R")?];
         let mut forward = [0.0; 3];

@@ -23,7 +23,7 @@ rendom play --scene scene.json --sound tone.wav --samples 1 --seconds 1 --port 4
 - Use `gain=-6`, `pan=-1`, `looped=true`, `trim=IN,OUT` and `fade=IN,OUT`. Gain keys follow the film clock. Use `scene sound set` or `rm` for revisioned edits.
 - The buses are voice, effects, world and music. Use `scene bus set` with `into=BUS` to route or `under=BUS,DB` to duck.
 - Use `rendom play --sound out/mix.wav`. Space pauses, arrows scrub, I and O loop, and M mutes.
-- Run `sound check` to see cue starts, integrated loudness, true peak, and any warnings.
+- `rendom render fast --video out/film.mp4` and `rendom export clip --scene scene.json --dir out/fast` automatically include the scene mix.
 
 From an empty folder, use a test tone for three cues.
 

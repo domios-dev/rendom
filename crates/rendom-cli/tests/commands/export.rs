@@ -166,3 +166,112 @@ fn a_frame_of_another_size_stops_the_export_before_encoding() {
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 5);
     }
 }
+
+#[test]
+fn export_clip_uses_scene_cues_without_a_flag() {
+    let fixture = crate::copy_fixture();
+    let folder = fixture.path();
+    grey_frames(folder, 30, 64, 64);
+    let sound = std::process::Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            r"aevalsrc=if(eq(n\,12000)\,0.5\,0):s=48000:d=1",
+        ])
+        .arg(folder.join("impulse.wav"))
+        .output()
+        .unwrap();
+    assert!(
+        sound.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sound.stderr)
+    );
+
+    let scene = folder.join("scene.json");
+    let mut authored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&scene).unwrap()).unwrap();
+    authored["sounds"] = serde_json::json!([
+        {"name": "impulse", "files": ["impulse.wav"], "from": 0.5}
+    ]);
+    std::fs::write(&scene, serde_json::to_vec(&authored).unwrap()).unwrap();
+    let args = [
+        "export",
+        "clip",
+        "--scene",
+        scene.to_str().unwrap(),
+        "--dir",
+        folder.to_str().unwrap(),
+        "--range",
+        "6f..30f",
+    ];
+    let dry = run_rendom(&[args.as_slice(), &["--dry-run"]].concat());
+    assert_eq!(dry.code, 0, "{}", dry.envelope);
+    assert_eq!(dry.envelope["data"]["sound"], true);
+    assert!(!folder.join("clip.mp4").exists());
+
+    let result = run_rendom(&args);
+    assert_eq!(result.code, 0, "{}", result.envelope);
+    assert_eq!(result.envelope["data"]["sound"], true);
+    let clip = folder.join("clip.mp4");
+    let probe = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_name,codec_type,sample_rate,duration",
+            "-of",
+            "json",
+        ])
+        .arg(&clip)
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    let probe: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+    let streams = probe["streams"].as_array().unwrap();
+    assert_eq!(streams.len(), 2);
+    assert_eq!(streams[0]["codec_type"], "video");
+    assert_eq!(streams[0]["duration"], "1.000000");
+    assert_eq!(streams[1]["codec_name"], "aac");
+    assert_eq!(streams[1]["duration"], streams[0]["duration"]);
+    assert_eq!(streams[1]["sample_rate"], "48000");
+
+    let pcm = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-i"])
+        .arg(&clip)
+        .args(["-map", "0:a", "-ac", "1", "-f", "f32le", "-"])
+        .output()
+        .unwrap();
+    assert!(pcm.status.success());
+    let (sample, peak) = pcm
+        .stdout
+        .chunks_exact(4)
+        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()).abs())
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap();
+    assert!(
+        peak > 0.01 && sample.abs_diff(24_000) < 2_000,
+        "{sample}, {peak}"
+    );
+}
+
+#[test]
+fn video_commands_explain_automatic_scene_sound() {
+    for (command, fix) in [
+        (["render", "fast"], "rendom render fast --video"),
+        (["export", "clip"], "rendom export clip --scene"),
+    ] {
+        let answer = run_rendom(&[command[0], command[1], "--sound", "--dry-run"]);
+        assert_eq!(answer.code, 2, "{}", answer.envelope);
+        assert_eq!(answer.envelope["error"]["code"], "cli.usage");
+        let message = answer.envelope["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains(fix) && message.contains("automatically"),
+            "{message}"
+        );
+    }
+}
