@@ -303,6 +303,23 @@ pub(crate) fn check_located(
             "/film/rules",
             "",
         ));
+    let mut scripts = BTreeSet::new();
+    for (index, script) in scene.scripts.iter().enumerate() {
+        let path = format!("/scripts/{index}");
+        if let Some(fault) = path_fault(script.file()) {
+            errors.push(locate(refused(
+                "scene.path",
+                format!("script path {:?} {fault}", script.file()),
+                "write a script path relative to the scene folder",
+            ), &path, ""));
+        }
+        if !scripts.insert(script.label()) {
+            errors.push(locate(refused(
+                "script.exists",
+                format!("more than one script is named {:?}", script.label()),
+                "give each script a distinct name",
+            ), &path, ""));
+        }
     }
     if let Some(wind) = &scene.wind {
         let settings = wind.settings();
@@ -1479,27 +1496,32 @@ pub(crate) fn check_located(
     errors
 }
 
-pub(crate) fn check_time(scene: &Scene, time: &FilmTime) -> Vec<Error> {
+pub(crate) fn check_time(scene: &Scene, time: &FilmTime, scripts_pending: bool) -> Vec<Error> {
+    let resolve = |at: &rendom_core::When| match at.resolve(&time.strikes) {
+        Ok(tick) => Ok(Some(tick)),
+        Err(error) if scripts_pending && crate::waits_for_script(at, &error) => Ok(None),
+        Err(error) => Err(error),
+    };
     let mut errors = Vec::new();
     for object in &scene.objects {
         if let Build::Mesh { cloth_setup: Some(setup), .. } = &object.build
             && let Some(free) = &setup.free
         {
             errors.extend(free.pins.iter().filter_map(|pin| pin.release.as_ref())
-                .filter_map(|release| release.resolve(&time.strikes).err()));
+                .filter_map(|release| resolve(release).err()));
         }
     }
     let mut shot_spans: Vec<(Tick, Tick, &str)> = Vec::new();
     for shot in &scene.shots {
-        let from = shot.from.resolve(&time.strikes);
-        let to = shot.to.resolve(&time.strikes);
+        let from = resolve(&shot.from);
+        let to = resolve(&shot.to);
         if let Err(err) = &from {
             errors.push(err.clone());
         }
         if let Err(err) = &to {
             errors.push(err.clone());
         }
-        if let (Ok(from), Ok(to)) = (from, to) {
+        if let (Ok(Some(from)), Ok(Some(to))) = (from, to) {
             if from >= to {
                 errors.push(refused(
                     "scene.shot_order",
@@ -1515,9 +1537,10 @@ pub(crate) fn check_time(scene: &Scene, time: &FilmTime) -> Vec<Error> {
         }
         let mut prev_tick: Option<Tick> = None;
         for key in &shot.camera {
-            match key.at.resolve(&time.strikes) {
+            match resolve(&key.at) {
                 Err(err) => errors.push(err),
-                Ok(tick) => {
+                Ok(None) => {}
+                Ok(Some(tick)) => {
                     if let Some(prev) = prev_tick
                         && tick <= prev
                     {
@@ -1545,9 +1568,10 @@ pub(crate) fn check_time(scene: &Scene, time: &FilmTime) -> Vec<Error> {
     for (name, track) in &scene.tracks {
         let mut prev_tick: Option<Tick> = None;
         for key in &track.keys {
-            match key.at.resolve(&time.strikes) {
+            match resolve(&key.at) {
                 Err(err) => errors.push(err),
-                Ok(tick) => {
+                Ok(None) => {}
+                Ok(Some(tick)) => {
                     if let Some(prev) = prev_tick
                         && tick <= prev
                     {
@@ -1560,7 +1584,7 @@ pub(crate) fn check_time(scene: &Scene, time: &FilmTime) -> Vec<Error> {
     }
     let pictures = scene.looks.values().flat_map(|look| &look.picture);
     let starts = pictures.filter_map(|picture| picture.start.as_ref());
-    errors.extend(starts.filter_map(|start| start.resolve(&time.strikes).err()));
+    errors.extend(starts.filter_map(|start| resolve(start).err()));
     let mut operators = engine_operators();
     operators.extend(scene.film.operators.iter().cloned());
     for object in &scene.objects {
@@ -1580,7 +1604,7 @@ pub(crate) fn check_time(scene: &Scene, time: &FilmTime) -> Vec<Error> {
                 // A text may also be a word of a knob: "axis": "x".
                 if operator.is_some_and(|operator| operator.is_time(name))
                     && let Value::Time(when) = value
-                    && let Err(err) = when.resolve(&time.strikes)
+                    && let Err(err) = resolve(when)
                 {
                     errors.push(err);
                 }

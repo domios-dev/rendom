@@ -8,8 +8,7 @@ struct AreaVisibility
     float2 near_blocker;
 };
 
-uint2 areaGridSize() { return (frame.size + 3u) / 4u; }
-uint2 areaPixel(uint2 cell) { return min(cell * 4u + 2u, frame.size - 1u); }
+#include "area_layout.slang"
 
 uint areaSlot(uint light)
 {

@@ -119,7 +119,7 @@ impl Mirrors {
             bind.pass = light_grid::bind_light_grid_read(bind.pass, bind.kernel, grid);
         }
         if let Some(foliage) = foliage {
-            bind = foliage.bind_shade_depth(bind);
+            bind = foliage.bind_depth(bind);
         }
         bind.threads(moment.size);
     }

@@ -492,12 +492,6 @@ fn glob(pattern: &str, word: &str) -> bool {
     true
 }
 
-fn thing_name(things: &Table, thing: LightUserData) -> mlua::Result<mlua::String> {
-    things
-        .raw_get::<Option<mlua::String>>(thing.0.addr())?
-        .ok_or_else(|| script_error("script.run", "give a thing from scene.find"))
-}
-
 fn thing_field(lua: &Lua, state: &Shared, name: &mlua::String, key: &str) -> mlua::Result<Value> {
     if key == "name" {
         return Ok(Value::String(name.clone()));
@@ -544,7 +538,12 @@ fn install_scene(lua: &Lua, env: &Table, state: Shared, things: Table) -> mlua::
     fields.raw_set(
         "__index",
         lua.create_function(move |lua, (thing, key): (LightUserData, String)| {
-            thing_field(lua, &field_state, &thing_name(&field_names, thing)?, &key)
+            thing_field(
+                lua,
+                &field_state,
+                &crate::thing::name(&field_names, thing)?,
+                &key,
+            )
         })?,
     )?;
     fields.set_readonly(true);
@@ -556,17 +555,7 @@ fn install_scene(lua: &Lua, env: &Table, state: Shared, things: Table) -> mlua::
             let names = find_state.borrow().find(lua, &pattern.to_str()?)?;
             let mut found = Vec::with_capacity(names.len());
             for name in names {
-                let number = match things.raw_get::<Option<usize>>(name.as_str())? {
-                    Some(number) => number,
-                    None => {
-                        let number = things.raw_len() + 1;
-                        things.raw_set(number, name.as_str())?;
-                        things.raw_set(name, number)?;
-                        number
-                    }
-                };
-                // Luau hashes the pointer bits. These are VM-local ordinals, never addresses.
-                found.push(LightUserData(std::ptr::without_provenance_mut(number)));
+                found.push(crate::thing::handle(&things, name.as_str())?);
             }
             lua.create_sequence_from(found)
         })?,
@@ -1094,7 +1083,9 @@ fn install_places(lua: &Lua, env: &Table, state: Shared, things: Table) -> mlua:
         lua.create_function(move |lua, which: Value| {
             let name = match which {
                 Value::String(name) => name.to_str()?.to_owned(),
-                Value::LightUserData(thing) => thing_name(&things, thing)?.to_str()?.to_owned(),
+                Value::LightUserData(thing) => {
+                    crate::thing::name(&things, thing)?.to_str()?.to_owned()
+                }
                 _ => return Err(script_error("script.run", "give a thing or its name")),
             };
             Ok(Space {

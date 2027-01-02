@@ -285,6 +285,12 @@ impl Draft {
         self.id
     }
 
+    /// Binds the rows to the same inputs as the caller that prepared them.
+    pub fn with_input_digest(mut self, digest: Digest) -> Self {
+        self.id.digest = digest;
+        self
+    }
+
     pub fn scene(&self) -> &Scene {
         &self.scene
     }
@@ -449,6 +455,7 @@ impl Draft {
             rows,
             lazy_digest: None,
             notes: Default::default(),
+            inputs: Default::default(),
         })
     }
 }
@@ -719,6 +726,15 @@ pub struct Event {
     pub ground: Option<rendom_core::ObjectId>,
 }
 
+/// A script declaration that supplied act strikes in this performance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectedAct {
+    pub name: Name,
+    pub who: Name,
+    pub source: Place,
+}
+
 /// Diagnostics from planning, carried with kept and frozen rows.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -726,6 +742,8 @@ pub struct PerformanceNotes {
     pub omitted: Vec<Name>,
     pub held: Vec<Name>,
     pub route_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directed_acts: Vec<DirectedAct>,
 }
 
 /// A ready film, held for the duration of a read.
@@ -738,9 +756,22 @@ pub struct Snapshot {
     rows: Option<Arc<Performance>>,
     lazy_digest: Option<Arc<std::sync::OnceLock<Digest>>>,
     notes: Arc<PerformanceNotes>,
+    inputs: Arc<[PathBuf]>,
 }
 
 impl Snapshot {
+    /// Source files used by the loader to make this snapshot.
+    pub fn inputs(&self) -> &[PathBuf] { &self.inputs }
+
+    /// Adds the loader's file dependencies to the ready snapshot.
+    pub fn with_inputs(mut self, mut inputs: Vec<PathBuf>) -> Self {
+        inputs.extend_from_slice(&self.inputs);
+        inputs.sort();
+        inputs.dedup();
+        self.inputs = inputs.into();
+        self
+    }
+
     pub fn performance_notes(&self) -> &PerformanceNotes { &self.notes }
 
     pub fn with_performance_notes(mut self, notes: PerformanceNotes) -> Self {
@@ -773,6 +804,7 @@ impl Snapshot {
             rows: None,
             lazy_digest: Some(Default::default()),
             notes: Default::default(),
+            inputs: Default::default(),
         })
     }
 

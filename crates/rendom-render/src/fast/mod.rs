@@ -325,7 +325,7 @@ impl<'a> Fast<'a> {
         let air_features = air::AirFeatures {
             key_shafts: look.fast_key_shafts(),
             cold_columns: look.fast_cold_fog(),
-            volumetric: rendom_look::uses_volumetric_air(scene),
+            volumetric: rendom_look::uses_volumetric_air(scene, Some(film)),
             light_grid: use_light_grid,
             spot_beams: has_spot_beams,
         };
@@ -346,8 +346,7 @@ impl<'a> Fast<'a> {
             &shaders,
             &look,
             soft_shadows,
-            shade_features.meshes,
-            shade_features.cuts,
+            shade_features,
             &mut batch,
         );
         let ribbon_sources = Air::volume_sources(&shaders, &look, air_features, &mut batch)?;
@@ -728,9 +727,18 @@ impl<'a> Fast<'a> {
                     light_grid: grid.as_ref(),
                 },
             );
-            let area_visibility =
-                self.light
-                    .record_area_shadows(&mut passes, &data, &surfaces, &params);
+            let foliage = {
+                let _phase = start_trace::scope(Phase::Foliage);
+                self.surfaces.record_foliage_draw(&mut passes, &data)
+            };
+            let foliage_coverage = foliage.as_ref().filter(|_| view.can_skip_foliage_covered());
+            let area_visibility = self.light.record_area_shadows(
+                &mut passes,
+                &data,
+                &surfaces,
+                &params,
+                foliage_coverage,
+            );
             let froxels = self.air.record_froxels(
                 &mut passes,
                 air::FroxelInputs {
@@ -741,10 +749,6 @@ impl<'a> Fast<'a> {
                     light_grid: grid.as_ref(),
                 },
             )?;
-            let foliage = {
-                let _phase = start_trace::scope(Phase::Foliage);
-                self.surfaces.record_foliage_draw(&mut passes, &data)
-            };
             self.light.record_shade(
                 &mut passes,
                 light::ShadeInputs {

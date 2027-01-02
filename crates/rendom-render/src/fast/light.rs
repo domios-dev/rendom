@@ -30,6 +30,7 @@ pub(super) struct Light {
     light_grid: Option<light_grid::LightGrid>,
     features: ShadeFeatures,
     soft_shadows: Option<[Kernel; 2]>,
+    area_coverage: Option<[Kernel; 2]>,
     points: Option<FastPoints>,
     light_shade: Option<[Kernel; 2]>,
 }
@@ -121,18 +122,23 @@ impl Light {
         shaders: &Shaders,
         look: &Look<'_>,
         soft_shadows: bool,
-        has_meshes: bool,
-        has_cuts: bool,
+        features: ShadeFeatures,
         batch: &mut ShaderBatch,
     ) {
         if soft_shadows {
             let visibility = with_library(shaders.engine("fast/soft_shadow_grid.slang"));
-            let vis_trace = visibility
+            let mut vis_trace = visibility
                 .clone()
-                .define("MESHES", u32::from(has_meshes))
-                .define("CUTS", u32::from(has_cuts))
+                .define("MESHES", u32::from(features.meshes))
+                .define("CUTS", u32::from(features.cuts))
                 .define("COPY_BITS", look.fast_copy_bits())
                 .define("FILTER_GRID", 0);
+            if features.foliage {
+                vis_trace = vis_trace.define("AREA_COVERAGE", 1);
+                let coverage = with_library(shaders.engine("fast/area_coverage.slang"));
+                batch.push("area shadow coverage", coverage.clone().define("COVERAGE_ROWS", 0));
+                batch.push("area shadow coverage rows", coverage.define("COVERAGE_ROWS", 1));
+            }
             batch.push("area shadow trace", vis_trace);
             batch.push("area shadow filter", visibility.define("FILTER_GRID", 1));
         }
@@ -213,6 +219,12 @@ impl Light {
                 [
                     compiled.take("area shadow trace"),
                     compiled.take("area shadow filter"),
+                ]
+            }),
+            area_coverage: (soft_shadows && features.foliage).then(|| {
+                [
+                    compiled.take("area shadow coverage"),
+                    compiled.take("area shadow coverage rows"),
                 ]
             }),
             points,
@@ -367,6 +379,7 @@ impl Light {
         data: &FrameData<'_>,
         surfaces: &SurfaceFrame,
         sparams_primary: &FastShadeParams,
+        foliage_coverage: Option<&FoliageDraw>,
     ) -> Option<BufferId> {
         let FrameData {
             moment,
@@ -388,9 +401,35 @@ impl Light {
         let sampled = passes.temp_buffer("area shadow samples", bytes);
         let across = passes.temp_buffer("area shadow horizontal", bytes);
         let filtered = passes.temp_buffer("area shadow filtered", bytes);
+        let covered_rows = self.area_coverage.as_ref().zip(foliage_coverage).map(
+            |([tile_kernel, row_kernel], foliage)| {
+                let tile_grid = grid.map(|n| n + 1);
+                let row_grid = [grid[0], tile_grid[1]];
+                let bytes = |size: [u32; 2]| 4 * u64::from(size[0]) * u64::from(size[1]);
+                let tiles = passes.temp_buffer("area shadow covered tiles", bytes(tile_grid));
+                let rows = passes.temp_buffer("area shadow covered rows", bytes(row_grid));
+                let tile_pass = Bind::new(passes, "area shadow coverage", tile_kernel)
+                    .constants("frame", &stage.frame)
+                    .read("hits", hits)
+                    .write("covered_tiles", tiles);
+                foliage.bind_depth(tile_pass).threads(tile_grid);
+                Bind::new(passes, "area shadow coverage rows", row_kernel)
+                    .constants("frame", &stage.frame)
+                    .read("covered_tiles", tiles)
+                    .write("covered_rows", rows)
+                    .threads(row_grid);
+                rows
+            },
+        );
+        let params = FastShadeParams {
+            edge_mode: sparams_primary.edge_mode
+                | (u32::from(covered_rows.is_some()) * FOLIAGE_COVERAGE_FLAG),
+            ..*sparams_primary
+        };
         let mut area_trace = Bind::new(passes, "fast area shadow trace", trace)
             .constants("frame", &stage.frame)
-            .constants("sparams", sparams_primary)
+            .constants("sparams", &params)
+            .read_optional("covered_rows", covered_rows.unwrap_or(hits))
             .read("hits", hits)
             .read("stage", stage.stage)
             .read("lamps", stage.lamps)
@@ -481,7 +520,7 @@ impl Light {
         let bounce_columns = bounce_columns.unwrap_or(stage.named);
         let area_visibility = area_visibility.unwrap_or(hits);
         // Styles and layer readbacks can still use the covered receiver's shaded data.
-        let skip_covered = foliage.is_some() && view.kind == View::Film && !write_layers;
+        let skip_covered = foliage.is_some() && view.can_skip_foliage_covered();
         let runtime_shade_flags =
             sparams_primary.edge_mode | (u32::from(skip_covered) * FOLIAGE_COVERAGE_FLAG);
         let film_shade_values = if moment.film.scene.film.light.is_some() {
@@ -540,7 +579,7 @@ impl Light {
                 .read_optional("film_values", film_shade_values)
                 .cut_rays(raster);
             if let Some(foliage) = foliage {
-                shade = foliage.bind_shade_depth(shade);
+                shade = foliage.bind_depth(shade);
             }
             if i == 1 {
                 shade = shade

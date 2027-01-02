@@ -1,6 +1,8 @@
 //! `rendom scene ...`: a scene is read and changed by commands, by one or by several at once.
 
 mod act;
+mod script;
+pub(super) use script::COMMANDS as SCRIPT_COMMANDS;
 pub(super) use act::COMMANDS as ACT_COMMANDS;
 mod change;
 pub(crate) mod edges;
