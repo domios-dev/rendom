@@ -243,7 +243,9 @@ impl Worker {
             .name("rendom play render".into())
             .spawn(move || {
                 let beginning = || -> Result<(), Error> {
+                    let loading = Instant::now();
                     let live = loaded.map_or_else(|| load_live(&asked, &selection), Ok)?;
+                    let prepared = Instant::now();
                     if stopping.load(Ordering::Acquire) || super::play_stop_requested() {
                         return Ok(());
                     }
@@ -291,6 +293,7 @@ impl Worker {
                         StartAt::Reload(frame) => frame,
                     };
                     let frame = live.span.playable(frame, true);
+                    let drawing = Instant::now();
                     let mut picture = draw(
                         &mut renderer,
                         Job {
@@ -301,6 +304,7 @@ impl Worker {
                             view: selection.view,
                         },
                     )?;
+                    let rendered = Instant::now();
                     picture.revision = revision;
                     // Drop cached CPU/GPU meshes, BLASes, meshlets, bundles, and skins replaced
                     // or removed by this scene while keeping unchanged meshes resident.
@@ -315,45 +319,53 @@ impl Worker {
                         .filter_map(|(path, _)| path.strip_prefix("film/"))
                         .map(|path| folder.join(path))
                         .collect();
-                    if opening
-                        .send(Ok(Opened {
-                            scene: SceneInfo {
-                                revision,
-                                snapshot: live.snapshot.clone(),
-                                made: Arc::new(live.made),
-                                span: live.span,
-                                time_path: live.time_path,
-                                quality: quality.clone(),
-                                quality_name: live.quality_name,
-                                has_distance: live.has_distance,
-                                shaders,
-                                cache_inputs: background::Inputs::from_renderer(&renderer),
-                                final_samples: final_quality.samples,
-                                pose_preview: selection.pose_preview,
-                                missing_edits: (!live.missing_edits.is_empty()).then(|| {
-                                    format!("not applied: {}", live.missing_edits.join(", "))
-                                }),
-                                legacy_edits_note: live.legacy_edits_note,
-                                camera_slots: live.camera_slots,
-                                has_cloth: film.scene.objects.iter().any(|object| {
-                                    matches!(
-                                        &object.build,
-                                        rendom_scene::Build::Mesh {
-                                            cloth_setup: Some(_),
-                                            ..
-                                        } | rendom_scene::Build::Mesh { hang: Some(_), .. }
-                                            | rendom_scene::Build::Copies { hang: Some(_), .. }
-                                    ) || matches!(
-                                        &object.build,
-                                        rendom_scene::Build::Mesh { cloth, .. }
-                                            if !cloth.is_empty()
-                                    )
-                                }),
-                            },
-                            picture,
-                        }))
-                        .is_err()
-                    {
+                    let first_picture_ms = picture.draw_ms;
+                    let gpu_ms = picture.gpu_ms;
+                    let ready = Opened {
+                        scene: SceneInfo {
+                            revision,
+                            snapshot: live.snapshot.clone(),
+                            made: Arc::new(live.made),
+                            span: live.span,
+                            time_path: live.time_path,
+                            quality: quality.clone(),
+                            quality_name: live.quality_name,
+                            has_distance: live.has_distance,
+                            shaders,
+                            cache_inputs: background::Inputs::from_renderer(&renderer),
+                            final_samples: final_quality.samples,
+                            pose_preview: selection.pose_preview,
+                            missing_edits: (!live.missing_edits.is_empty()).then(|| {
+                                format!("not applied: {}", live.missing_edits.join(", "))
+                            }),
+                            legacy_edits_note: live.legacy_edits_note,
+                            camera_slots: live.camera_slots,
+                            has_cloth: film.scene.objects.iter().any(|object| {
+                                matches!(
+                                    &object.build,
+                                    rendom_scene::Build::Mesh {
+                                        cloth_setup: Some(_),
+                                        ..
+                                    } | rendom_scene::Build::Mesh { hang: Some(_), .. }
+                                        | rendom_scene::Build::Copies { hang: Some(_), .. }
+                                ) || matches!(
+                                    &object.build,
+                                    rendom_scene::Build::Mesh { cloth, .. }
+                                        if !cloth.is_empty()
+                                )
+                            }),
+                        },
+                        picture,
+                    };
+                    if matches!(placement, StartAt::Reload(_)) {
+                        trace::event("reload-phases", format_args!(
+                            "revision={revision} prepare_ms={:.3} renderer_ms={:.3} first_picture_ms={first_picture_ms:.3} gpu_ms={gpu_ms:.3} handover_ms={:.3}",
+                            trace::millis(prepared - loading),
+                            trace::millis(drawing - prepared),
+                            trace::millis(rendered.elapsed()),
+                        ));
+                    }
+                    if opening.send(Ok(ready)).is_err() {
                         return Ok(());
                     }
                     while let Ok(Request { job, cancel, mark }) = requests.recv() {
