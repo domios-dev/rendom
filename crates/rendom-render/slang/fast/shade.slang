@@ -83,9 +83,6 @@ ColdColumn cold_for(uint2 pixel, float depth)
 #endif
 
 #include "fog_halo.slang"
-#if SHARP_MIRRORS && !FILM_LIGHT
-#include "finite_lamp.slang"
-#endif
 
 StructuredBuffer<FastHit> hits;
 #if EDGE_PASS
@@ -1273,12 +1270,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 rim_arrives += lit * lamp_b * lerp(0.55, 1.0, saturate(nl));
                 if (has_albedo || FILM_LIGHT)
                 {
-#if SHARP_MIRRORS && !FILM_LIGHT
-                    Skin lamp_skin = finiteLampSkin(k, l.radius, d);
-                    float3 all = leavesLight(h, s, lamp_skin, view, lit, way, l.index, col);
-#else
                     float3 all = leavesLight(h, s, k, view, lit, way, l.index, col);
-#endif
 #if SOFT_SHADOWS && !FILM_LIGHT
                     if (slot != NONE && nl > 0.0) all *= lit;
 #endif

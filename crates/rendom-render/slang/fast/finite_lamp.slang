@@ -1,5 +1,6 @@
-// A disc widens the GGX lobe by its apparent angular radius. Keep the
-// authored roughness for a point source and for rays leaving the surface.
+// Approximate a disc at a reflected hit by widening the GGX lobe by
+// its apparent angular radius. Directions leaving the surface keep
+// the authored roughness.
 Skin finiteLampSkin(Skin material, float radius, float distance)
 {
     float angle = asin(saturate(radius / max(distance, 1e-4)));
