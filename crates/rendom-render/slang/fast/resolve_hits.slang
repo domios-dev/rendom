@@ -3,19 +3,47 @@
 #include "look.slang"
 #include "rest.slang"
 #include "fast_gbuf.slang"
+#include "fast_shadow_types.slang"
+#include "mesh_skin_types.slang"
+
+// Fixed read-only argument block keeping all resolve_hits variants well within
+// Metal's 31 direct buffer slots (0..30); `resolve_hits` writes `hits`/`skins`
+// so it cannot share the reader block `FastArgs`.
+#define RESOLVE_ARGS_BUFFERS(ONE) \
+    ONE(PieceNow, now) \
+    ONE(PlaneRest, planes) \
+    ONE(Named, named) \
+    ONE(uint3, mesh_triangles) \
+    ONE(uint3, lod_triangles) \
+    ONE(uint, lod_meshlet_first_tri) \
+    ONE(float3, mesh_corners) \
+    ONE(uint, mesh_normals) \
+    ONE(uint, mesh_colours) \
+    ONE(MeshSkin, mesh_skins) \
+    ONE(MeshPart, mesh_parts) \
+    ONE(Named, part_named) \
+    ONE(uint, lod_meshlet_parts) \
+    ONE(uint, mesh_pattern_first) \
+    ONE(float3, mesh_patterns)
+
+#define RESOLVE_ARGS_FIELD(T, N) StructuredBuffer<T> N;
+#define RESOLVE_ARGS_ALIAS(T, N) static const StructuredBuffer<T> N = resolve_args.N;
+
+struct ResolveArgs
+{
+    RESOLVE_ARGS_BUFFERS(RESOLVE_ARGS_FIELD)
+};
+
+ParameterBlock<ResolveArgs> resolve_args;
+RESOLVE_ARGS_BUFFERS(RESOLVE_ARGS_ALIAS)
+
+#undef RESOLVE_ARGS_FIELD
+#undef RESOLVE_ARGS_ALIAS
+#undef RESOLVE_ARGS_BUFFERS
+
 #if MESHES
 #include "mesh.slang"
 #include "receiver_faces.slang"
-StructuredBuffer<uint3> mesh_triangles;
-#if LOD_MESHLETS
-StructuredBuffer<uint3> lod_triangles;
-#if LOD_PARTS
-StructuredBuffer<uint> lod_meshlet_first_tri;
-#endif
-#endif
-StructuredBuffer<float3> mesh_corners;
-StructuredBuffer<uint> mesh_normals;
-StructuredBuffer<uint> mesh_colours;
 static const uint NO_COLOURS = 0xffffffffu;
 static const uint LOD_SKIN_BIT = 0x80000000u;
 #if LOD_MESHLETS
@@ -31,20 +59,6 @@ uint3 lodTriangleOf(uint prim)
 }
 #endif
 #if SKINS
-struct MeshSkin
-{
-    uint first_triangle;
-    uint first_uv;
-    uint first_part;
-    uint parts;
-};
-struct MeshPart { uint first; uint material; };
-StructuredBuffer<MeshSkin> mesh_skins;
-StructuredBuffer<MeshPart> mesh_parts;
-StructuredBuffer<Named> part_named;
-#if LOD_MESHLETS && LOD_PARTS
-StructuredBuffer<uint> lod_meshlet_parts;
-#endif
 #if LOD_MESHLETS
 uint lodPartOf(uint prim)
 {
@@ -70,8 +84,6 @@ uint meshPartOf(uint row, uint triangle)
 }
 #endif
 #if PATTERNS
-StructuredBuffer<uint> mesh_pattern_first;
-StructuredBuffer<float3> mesh_patterns;
 static const uint NO_PATTERNS = 0xffffffffu;
 #endif
 #endif
@@ -90,15 +102,6 @@ static const float2 MSAA4[4] = {
     float2(0.625, 0.875)
 };
 
-struct PlaneRest
-{
-    float3 middle;
-    uint object;
-    float4 turn;
-    float3 size;
-    uint seen;
-};
-
 struct ResolveParams
 {
     uint max_edges;
@@ -114,9 +117,6 @@ struct ResolveParams
 ConstantBuffer<ResolveParams> rparams;
 
 Texture2DMS<uint2> vis_ms;
-StructuredBuffer<PieceNow> now;
-StructuredBuffer<PlaneRest> planes;
-StructuredBuffer<Named> named;
 
 #if MESHES
 RWStructuredBuffer<uint> edge_face_normals;

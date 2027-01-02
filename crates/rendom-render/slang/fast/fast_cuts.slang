@@ -5,29 +5,7 @@
 // of collapsing to a uniform semi-opaque box.
 #ifndef RENDOM_FAST_CUTS
 #define RENDOM_FAST_CUTS
-
-struct CutMesh
-{
-    uint first_triangle;     // of this mesh among those of all
-    uint first_uv;           // of its corners
-    uint first_part;
-    uint parts;
-    uint voxel_dot;          // byte offset into cut_dots of prefiltered 3D voxel density grid (0xffffffff if none)
-    uint3 voxel_dims;
-    float3 voxel_min;        // voxel grid bounds in normalized [-1, 1]^3 mesh_corners space
-    uint _pad0;
-    float3 voxel_max;
-    uint _pad1;
-};
-
-struct CutPart
-{
-    uint first;              // its first triangle, counted in its mesh
-    uint first_dot;          // four dots packed per uint
-    uint levels;
-    uint2 size;
-    uint beyond;             // two bits for u and two for v: 0 repeat, 1 mirror, 2 clamp
-};
+#include "fast_cut_types.slang"
 
 #if CUT_SET1
 #include "rendom/bindings.slang"
@@ -35,7 +13,7 @@ RENDOM_READ_BUFFER(CutMesh, cut_meshes, 1, 1);
 RENDOM_READ_BUFFER(CutPart, cut_parts, 2, 1);
 RENDOM_READ_BUFFER(float2, cut_uv, 4, 1);
 RENDOM_READ_BUFFER(uint, cut_dots, 3, 1);
-#else
+#elif !defined(RENDOM_FAST_ARGS)
 StructuredBuffer<CutMesh> cut_meshes;
 StructuredBuffer<CutPart> cut_parts;
 StructuredBuffer<float2> cut_uv;
@@ -115,8 +93,10 @@ CutPart cutFindPart(CutMesh c, uint mesh_tri)
 #if CUT_RAYS
 #include "rest.slang"
 #include "mesh.slang"
+#ifndef RENDOM_FAST_ARGS
 StructuredBuffer<uint3> cut_triangles;
 StructuredBuffer<float3> cut_corners;
+#endif
 
 float cutHash(float3 from, float3 way, uint row, uint tri)
 {

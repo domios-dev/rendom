@@ -6,11 +6,14 @@
 #include "rest.slang"
 #if MESHES
 #include "mesh.slang"
+#ifndef RENDOM_FAST_ARGS
 StructuredBuffer<uint3> refl_triangles;
 StructuredBuffer<float3> refl_corners;
 StructuredBuffer<uint> refl_colours;
 #endif
+#endif
 RaytracingAccelerationStructure refl_unlit;
+#ifndef RENDOM_FAST_ARGS
 StructuredBuffer<PieceNow> refl_now;
 StructuredBuffer<Named> refl_named;
 #if !LIGHT_GRID_BAKE && !MIRROR_STAGE
@@ -24,9 +27,12 @@ StructuredBuffer<Pane> refl_pane;
 StructuredBuffer<Metal> refl_metal;
 StructuredBuffer<Mesh> refl_mesh_look;
 #endif
+#endif
 #if TRACE_SURFACE_BOUNCE
 #include "bounce_tints.slang"
-StructuredBuffer<uint4> bounce_tints;
+#ifndef RENDOM_FAST_ARGS
+StructuredBuffer<uint> bounce_tints;
+#endif
 #endif
 
 static const uint MIRROR_MASK = 2u | (2u << 4u); // mirror bit of boxes and meshes
@@ -261,14 +267,14 @@ float3 bounceSky(LookStage st, float3 direction)
 float3 bounceReturn(LookStage st, Hit h, float3 from, float3 way, WaterReflectionHit hit, uint sky_slot)
 {
     uint object = bounceObject(refl_named, hit.object);
-    uint4 sampled = object < frame.objects ? bounce_tints[2u * object] : uint4(0u);
+    uint4 sampled = object < frame.objects ? bounceTintRow(bounce_tints, 2u * object) : uint4(0u);
     if (sampled.w == 0u && hit.fallback_object != 0u)
     {
         uint fb = bounceObject(refl_named, hit.fallback_object);
         if (fb < frame.objects)
         {
             object = fb;
-            sampled = bounce_tints[2u * object];
+            sampled = bounceTintRow(bounce_tints, 2u * object);
         }
     }
     float3 returned = float3(0.0);
@@ -289,7 +295,7 @@ float3 bounceReturn(LookStage st, Hit h, float3 from, float3 way, WaterReflectio
         {
             float scale = rcp(BOUNCE_TINT_SCALE * float(sampled.w));
             colour = float3(sampled.xyz) * scale;
-            glow = float3(bounce_tints[2u * object + 1u].xyz) * scale;
+            glow = float3(bounceTintRow(bounce_tints, 2u * object + 1u).xyz) * scale;
             have_colour = true;
         }
         else

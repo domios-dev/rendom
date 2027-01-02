@@ -8,14 +8,13 @@ float pick(float roughness) { return smoothstep(0.25, 0.45, roughness); }
 #ifndef MIRROR_STAGE
 #define MIRROR_STAGE 1
 #endif
+#include "fast_args.slang"
 #include "fog.slang"
 #include "named.slang"
 #include "fast_gbuf.slang"
 #include "bounce_samples.slang"
 #include "fast_shadows.slang"
 #include "sky_probe.slang"
-StructuredBuffer<Lamp> lamps;
-StructuredBuffer<Spot> spots;
 #include "water_reflection.slang"
 #include "screen.slang"
 #include "fog_halo.slang"
@@ -33,16 +32,12 @@ StructuredBuffer<Spot> spots;
 #include "light_grid.slang"
 #endif
 
-StructuredBuffer<LookStage> stage;
-StructuredBuffer<Brief> briefs;
-StructuredBuffer<Cluster> clusters;
 StructuredBuffer<Named> part_named;
 #if MIRROR_WATER_HIT
 StructuredBuffer<Water> waters;
 #endif
 #if MESHES
 StructuredBuffer<uint> refl_normals;
-StructuredBuffer<uint> face_normals;
 StructuredBuffer<uint> edge_face_normals;
 #if PATTERNS
 StructuredBuffer<uint> mesh_pattern_first;
@@ -50,7 +45,6 @@ StructuredBuffer<float3> mesh_patterns;
 static const uint NO_PATTERNS = 0xffffffffu;
 #endif
 #endif
-StructuredBuffer<BounceSample> bounce_columns;
 
 #include "hit_material.slang"
 #include "fast_surface_dim.slang"

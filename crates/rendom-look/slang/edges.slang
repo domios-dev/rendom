@@ -3,8 +3,10 @@
 #define RENDOM_EDGES
 #include "look.slang"
 #include "rest.slang"
+#ifndef RENDOM_FAST_ARGS
 StructuredBuffer<uint2> shape_rows;     // for each row its first face and how many; none: a box
 StructuredBuffer<float4> shape_faces;   // in the box from -1 to 1; twice as long: cut from a larger piece
+#endif
 
 uint2 shape_at(uint row) { return SHAPES != 0 && frame.shapes != 0 ? shape_rows[storedRow(row)] : uint2(0); }
 

@@ -417,3 +417,174 @@ fn only_a_table_that_is_read_place_by_place_leaves_the_program() {
     assert_eq!(tables(256, "uint t[256] = T; t[at] = 1; o[i.x] = t[at + 1];"), None);
     assert_eq!(tables(256, "uint t[256] = T; if (at > 3) t = { }; o[i.x] = t[at + 1];"), None);
 }
+
+#[test]
+fn parameter_block_exposes_live_fields_on_vulkan_and_metal() {
+    let f = Film::new();
+    let text = r#"
+#define SHARED_BUFFERS(ONE) \
+    ONE(uint, used_a) \
+    ONE(uint, unused_b) \
+    ONE(uint, used_c)
+#define FIELD(T, N) StructuredBuffer<T> N;
+#define ALIAS(T, N) static const StructuredBuffer<T> N = shared_args.N;
+struct SharedArgs { SHARED_BUFFERS(FIELD) };
+ParameterBlock<SharedArgs> shared_args;
+SHARED_BUFFERS(ALIAS)
+RWStructuredBuffer<uint> out_buf;
+
+[shader("compute")] [numthreads(1, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    out_buf[0] = used_a[0] + used_c[0];
+}
+"#;
+    let source = ShaderSource::text("pb_contract.slang", text);
+
+    let vk = f.compiler().compile(&source).unwrap();
+    let vk_names: Vec<_> = vk
+        .layout
+        .params
+        .iter()
+        .map(|p| (p.name.as_str(), p.set, p.binding))
+        .collect();
+    assert!(vk_names.contains(&("used_a", 1, 0)), "{vk_names:?}");
+    assert!(vk_names.contains(&("used_c", 1, 2)), "{vk_names:?}");
+    assert!(vk_names.contains(&("out_buf", 0, 0)), "{vk_names:?}");
+    assert!(
+        vk.layout.param("unused_b").is_none(),
+        "dead ParameterBlock fields must not appear in Vulkan layout: {vk_names:?}"
+    );
+    assert!(vk.layout.param("shared_args").is_none());
+
+    let mtl = f
+        .compiler()
+        .target(rendom_shader::Target::Metal)
+        .compile(&source)
+        .unwrap();
+    // On Metal, `layout.params` exposes the exact same live field names and kinds as Vulkan.
+    for live in ["used_a", "used_c", "out_buf"] {
+        let vp = vk.layout.param(live).unwrap();
+        let mp = mtl
+            .layout
+            .param(live)
+            .unwrap_or_else(|| panic!("Metal layout missing live param '{live}'"));
+        assert_eq!(mp.kind, vp.kind, "param '{live}' kind mismatch");
+    }
+    assert!(
+        mtl.layout.param("unused_b").is_none(),
+        "dead ParameterBlock fields must not appear in Metal layout"
+    );
+    assert!(mtl.layout.param("shared_args").is_none());
+
+    // Full packed argument buffer offsets remain intact in `metal_reflection()`.
+    let refl: serde_json::Value = serde_json::from_str(mtl.metal_reflection().unwrap()).unwrap();
+    let pb = refl["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "shared_args")
+        .expect("Metal reflection keeps the full ParameterBlock");
+    let offsets: Vec<_> = pb["type"]["elementType"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|field| {
+            (
+                field["name"].as_str().unwrap(),
+                field["binding"]["offset"].as_u64().unwrap(),
+                field["binding"]["size"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        offsets,
+        [("used_a", 0, 8), ("unused_b", 8, 8), ("used_c", 16, 8)]
+    );
+    let msl = mtl.metal_source().unwrap();
+    assert!(msl.contains("[[buffer(0)]]"), "{msl}");
+    assert!(msl.contains("[[buffer(1)]]"), "{msl}");
+    assert!(!msl.contains("[[buffer(2)]]"), "{msl}");
+}
+
+#[test]
+fn parameter_block_refuses_unrepresented_live_inputs_and_duplicate_names() {
+    let f = Film::new();
+    let cases = [
+        (
+            "nested struct second member",
+            r#"
+struct Inner { StructuredBuffer<uint> x; StructuredBuffer<uint> y; };
+struct Outer { StructuredBuffer<uint> a; Inner i; StructuredBuffer<uint> b; };
+ParameterBlock<Outer> g;
+RWStructuredBuffer<uint> o;
+[shader("compute")] [numthreads(1, 1, 1)]
+void main() { o[0] = g.i.y[0]; }
+"#,
+        ),
+        (
+            "nested struct first member",
+            r#"
+struct Inner { StructuredBuffer<uint> x; StructuredBuffer<uint> y; };
+struct Outer { StructuredBuffer<uint> a; Inner i; StructuredBuffer<uint> b; };
+ParameterBlock<Outer> g;
+RWStructuredBuffer<uint> o;
+[shader("compute")] [numthreads(1, 1, 1)]
+void main() { o[0] = g.i.x[0]; }
+"#,
+        ),
+        (
+            "same name in two blocks",
+            r#"
+struct A { StructuredBuffer<uint> a; };
+struct B { StructuredBuffer<uint> a; };
+ParameterBlock<A> g;
+ParameterBlock<B> h;
+RWStructuredBuffer<uint> o;
+[shader("compute")] [numthreads(1, 1, 1)]
+void main() { o[0] = g.a[0] - h.a[0]; }
+"#,
+        ),
+        (
+            "same name global and block field",
+            r#"
+struct A { StructuredBuffer<uint> a; };
+ParameterBlock<A> g;
+StructuredBuffer<uint> a;
+RWStructuredBuffer<uint> o;
+[shader("compute")] [numthreads(1, 1, 1)]
+void main() { o[0] = g.a[0] - a[0]; }
+"#,
+        ),
+    ];
+    for target in [rendom_shader::Target::Vulkan, rendom_shader::Target::Metal] {
+        for (label, text) in cases {
+            let err = f
+                .compiler()
+                .target(target)
+                .compile(&ShaderSource::text("pb_invalid.slang", text))
+                .expect_err(&format!("{target:?} {label} must be refused"));
+            assert_eq!(err.code, "shader.layout", "{target:?} {label}: {err}");
+        }
+    }
+
+    // Large static constant table beside a ParameterBlock still compiles cleanly on Vulkan.
+    let table_vals = (0..300)
+        .map(|i| format!("{}u", i * 7919 % 1009))
+        .collect::<Vec<_>>()
+        .join(",");
+    let with_table = format!(
+        "struct A {{ StructuredBuffer<uint> a; StructuredBuffer<uint> b; }};\n\
+         ParameterBlock<A> g;\n\
+         static const uint T[300] = {{ {table_vals} }};\n\
+         RWStructuredBuffer<uint> o;\n\
+         [shader(\"compute\")] [numthreads(1, 1, 1)]\n\
+         void main(uint3 i : SV_DispatchThreadID) {{ o[0] = g.b[0] + T[i.x]; }}\n"
+    );
+    let ok = f
+        .compiler()
+        .compile(&ShaderSource::text("pb_table.slang", with_table))
+        .expect("large static table beside ParameterBlock must remain valid");
+    assert!(ok.layout.param("b").is_some());
+    assert!(ok.layout.param("a").is_none());
+    assert!(ok.tables.is_some());
+}

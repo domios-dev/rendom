@@ -1,7 +1,7 @@
 use crate::cache::{self, Version};
 use crate::engine::{self, LIBRARY};
 use crate::slang::{self, Input};
-use crate::spirv::keep_infinities;
+use crate::spirv::{keep_infinities, used_bindings};
 use crate::statics::{find_static, statics_from_zero};
 use crate::tables::{Tables, tables_to_buffer};
 use crate::{
@@ -354,7 +354,7 @@ impl Compiler {
         let extra = (!stage_tag.is_empty()).then_some(stage_tag);
         cache::hash(
             [
-                &b"rendom shader 6"[..],
+                &b"rendom shader 7"[..],
                 slang::RELEASE.as_bytes(),
                 s.path.as_bytes(),
                 s.entry.as_bytes(),
@@ -478,7 +478,25 @@ impl Compiler {
             }
             return Err(error);
         }
-        let layout = Layout::read(&out.reflection, &s.entry, &s.path, s.stage, self.target)?;
+        let used = match self.target {
+            Target::Vulkan => Some(used_bindings(&out.spirv).ok_or_else(|| {
+                Error::new(
+                    "shader.spirv",
+                    format!("Slang wrote SPIR-V for {} that cannot be read", s.path),
+                    "This is a mistake in the engine; report it with the shader.",
+                )
+            })?),
+            Target::Metal => None,
+        };
+        let layout = Layout::read(
+            &out.reflection,
+            &s.entry,
+            &s.path,
+            s.stage,
+            self.target,
+            used.as_ref(),
+            (self.target == Target::Metal).then_some(out.metal.as_str()),
+        )?;
         let code = match self.target {
             Target::Vulkan => Code::Spirv(keep_infinities(&out.spirv).ok_or_else(|| {
                 Error::new(

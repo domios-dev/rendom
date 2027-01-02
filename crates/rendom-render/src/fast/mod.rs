@@ -6,8 +6,6 @@
 //! hardware RT shadows, light spill/bounce, sky, `air.fog`, and 3-ring bloom at >= 100 fps (1080p).
 
 mod air;
-#[cfg(test)]
-mod binding_names;
 mod finish;
 mod foliage;
 mod hidden;

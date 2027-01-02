@@ -17,12 +17,8 @@ void main(uint3 id : SV_DispatchThreadID)
 ConstantBuffer<FoliageCam> foliage_cam;
 Texture2D<float> foliage_depth;
 #endif
-StructuredBuffer<FastHit> hits;
-StructuredBuffer<FastShown> shown;
 StructuredBuffer<FastHit> edge_hits;
 StructuredBuffer<FastShown> edge_shown;
-StructuredBuffer<uint> edge_pixels;
-StructuredBuffer<uint> msaa_meta;
 StructuredBuffer<float> mirror_camera_air;
 StructuredBuffer<float> mirror_edge_air;
 RWTexture2D<float4> mean_image;

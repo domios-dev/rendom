@@ -2,46 +2,19 @@
 // pixel which triangle its ray has met; the geometry writes it beside the hits.
 #ifndef RENDOM_MESH_SKIN
 #define RENDOM_MESH_SKIN
+#include "mesh_skin_types.slang"
 #include "rest.slang"
 #include "mesh.slang"
+#ifndef RENDOM_FAST_ARGS
 StructuredBuffer<uint2> skins;          // the triangle, and the shares of its second and third corner in 16 bits each
 StructuredBuffer<uint3> mesh_triangles;
 StructuredBuffer<float3> mesh_corners;
-
-// `src/simple/skins.rs` of rendom-render writes these.
-struct MeshSkin
-{
-    uint first_triangle;    // of this mesh among those of all
-    uint first_uv;          // of its corners; NO_UV: it has none
-    uint first_part;
-    uint parts;
-};
-struct MeshPart { uint first; uint material; };     // its first triangle, counted in its mesh
-struct MeshPaint
-{
-    uint first;             // its first dot
-    uint levels;            // how many versions, each half as large; 0: there is no picture
-    uint2 size;
-    uint beyond;            // past its sides, two bits for u and two for v: 0 again, 1 mirrored, 2 its last row
-    uint light;             // 1: its numbers are those of a screen, 0: plain ones
-};
-struct MeshMaterial
-{
-    float3 colour;
-    float roughness;
-    float3 glow;
-    float metal;
-    MeshPaint colours;      // multiplies the colour
-    MeshPaint roughs;       // green: roughness, blue: metal
-    MeshPaint glows;
-    MeshPaint normals;
-    float normal_scale;
-};
 StructuredBuffer<MeshSkin> mesh_skins;  // one for each mesh, as `meshes`
 StructuredBuffer<MeshPart> mesh_parts;
 StructuredBuffer<MeshMaterial> mesh_materials;
 StructuredBuffer<float2> mesh_uv;
 StructuredBuffer<uint> mesh_texels;
+#endif
 static const uint NO_UV = 0xffffffffu;
 
 // The part a triangle belongs to: the last one that begins at it or before it.
@@ -177,7 +150,9 @@ float3 meshMappedNormal(Hit hit, uint3 t, MeshUv uv, MeshMaterial material)
 }
 
 #if HAS_OVERPAINT
+#ifndef RENDOM_FAST_ARGS
 StructuredBuffer<MeshPaint> mesh_overpaints;
+#endif
 
 float4 mesh_dot_rgba_pm(MeshPaint p, uint first, int2 size, int2 at)
 {

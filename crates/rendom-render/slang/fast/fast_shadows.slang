@@ -1,3 +1,5 @@
+#include "fast_shadow_types.slang"
+
 static const uint SHADOW_MASK = 4u | (4u << 4u); // SHADOW bit for both boxes/shapes and meshes
 
 struct FastShadeParams
@@ -29,16 +31,9 @@ static const float CUT_SHADOW_RAY_DIST = 25.0;
 static const uint CUT_SHADOW_MAX_STEPS = 8u;
 bool cheapLeafShadows() { return (sparams.edge_mode & 4u) != 0u; }
 #endif
-struct PlaneRest
-{
-    float3 middle;
-    uint object;
-    float4 turn;
-    float3 size;
-    uint seen;
-};
-
+#ifndef RENDOM_FAST_ARGS
 StructuredBuffer<PlaneRest> planes;
+#endif
 RaytracingAccelerationStructure landed;
 RaytracingAccelerationStructure flying;
 bool anyAccelHit(RaytracingAccelerationStructure accel, float3 origin, float3 dir, float tmax)

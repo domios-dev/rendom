@@ -42,9 +42,11 @@ struct LightGridHeader
 };
 
 ConstantBuffer<LightGridHeader> lg_header;
+#ifndef RENDOM_FAST_ARGS
 StructuredBuffer<uint4>  lg_sh;      // 2 x uint4 (32 B) per probe: f16 L0.rgb, sky_vis, L1x/y/z
 StructuredBuffer<float4> lg_offsets; // xyz = world relocation offset (m), w = 1 open / 0 trapped
 StructuredBuffer<uint>   lg_vis;     // 64 x uint (RG16F: mean_dist, mean_dist^2) per probe
+#endif
 
 bool lgIsLampBaked(uint idx)
 {
