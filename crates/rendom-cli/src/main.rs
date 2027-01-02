@@ -74,6 +74,10 @@ fn main() {
         Output::Text { text, exit } => (text, exit),
         Output::Streamed(exit) => std::process::exit(exit),
     };
+    print_and_exit(&text, exit);
+}
+
+fn print_and_exit(text: &str, exit: i32) -> ! {
     // Whoever reads may have had enough and closed the pipe (`| head`). The work is done all the
     // same, so the exit code stays that of the command.
     let mut out = std::io::stdout().lock();

@@ -12,6 +12,8 @@ name = "rendom"
 path = "src/main.rs"
 
 [dependencies]
+rendom-sound = { path = "../rendom-sound" }
+rendom-speaker = { path = "../rendom-speaker" }
 rendom-cache = { path = "../rendom-cache" }
 rendom-check = { path = "../rendom-check" }
 rendom-clock = { path = "../rendom-clock" }
@@ -34,6 +36,7 @@ rendom-paint = { path = "../rendom-paint" }
 rendom-parts = { path = "../rendom-parts" }
 rendom-kit = { path = "../rendom-kit" }
 rendom-render = { path = "../rendom-render" }
+rendom-act = { path = "../rendom-act" }
 rendom-scene = { path = "../rendom-scene" }
 rendom-script = { path = "../rendom-script" }
 rendom-shader = { path = "../rendom-shader" }

@@ -47,5 +47,5 @@ pub use graphics::{
 pub use kernel::Kernel;
 pub use memory::{Buffer, BufferRequest, Bytes, Format, Image, ImageDesc, ImageUsage, Memory};
 pub use rendom_shader::{Error, Place, Result};
-pub use swapchain::{LentImage, Overlay, Swapchain, Viewport};
+pub use swapchain::{LentImage, Overlay, PresentOutcome, Swapchain, Viewport};
 pub use ticket::{Answers, Ticket, TicketQueue};

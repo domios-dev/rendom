@@ -12,8 +12,9 @@ use rendom_jobs::{
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::AtomicBool;
+use std::io::{self, Read};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -126,6 +127,7 @@ pub(super) struct JobsFeed {
     rx: mpsc::Receiver<JobsEvent>,
     pub view: JobsView,
     thread: Option<thread::JoinHandle<()>>,
+    stopping: Arc<AtomicBool>,
 }
 
 impl JobsFeed {
@@ -147,16 +149,24 @@ impl JobsFeed {
         };
         let (tx, cmd_rx) = mpsc::channel::<FeedCmd>();
         let (ev_tx, ev_rx) = mpsc::channel::<JobsEvent>();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stopping);
         let handle = thread::Builder::new()
             .name("play jobs feed".into())
-            .spawn(move || feed_loop(board, cmd_rx, ev_tx))
+            .spawn(move || feed_loop(board, cmd_rx, ev_tx, worker_stop))
             .ok();
         Self {
             tx,
             rx: ev_rx,
             view: initial_view,
             thread: handle,
+            stopping,
         }
+    }
+
+    pub fn request_stop(&self) {
+        self.stopping.store(true, Ordering::Release);
+        let _ = self.tx.send(FeedCmd::Shutdown);
     }
 
     /// Publish or update an in-process local job (non-blocking, < 0.01 ms on window thread).
@@ -290,12 +300,19 @@ impl JobsFeed {
     }
 }
 
+impl JobsFeed {
+    pub fn finish(&mut self) -> Result<(), rendom_core::Error> {
+        self.request_stop();
+        if let Some(handle) = self.thread.take() {
+            handle.join().map_err(|_| super::player::shutdown_error("The jobs feed panicked"))?;
+        }
+        Ok(())
+    }
+}
+
 impl Drop for JobsFeed {
     fn drop(&mut self) {
-        let _ = self.tx.send(FeedCmd::Shutdown);
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
+        let _ = self.finish();
     }
 }
 
@@ -337,6 +354,7 @@ fn feed_loop(
     board: JobBoard,
     cmd_rx: mpsc::Receiver<FeedCmd>,
     ev_tx: mpsc::Sender<JobsEvent>,
+    stopping: Arc<AtomicBool>,
 ) {
     let mut last_poll = Instant::now()
         .checked_sub(POLL_INTERVAL)
@@ -389,7 +407,9 @@ fn feed_loop(
         }
     };
 
-    loop {
+    let mut helpers = Vec::new();
+    while !stopping.load(Ordering::Acquire) {
+        helpers.retain(|helper: &thread::JoinHandle<()>| !helper.is_finished());
         let mut dirty = false;
         match cmd_rx.recv_timeout(Duration::from_millis(50)) {
             Ok(FeedCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -441,22 +461,9 @@ fn feed_loop(
                         }
                     }
                     if has_farm {
-                        let tx_reply = ev_tx.clone();
-                        let _ = thread::Builder::new()
-                            .name("play farm stop all".into())
-                            .spawn(move || {
-                                let (ok, msg) = run_farm_control(&["farm", "stop", "--all", "--json"]);
-                                let _ = tx_reply.send(JobsEvent::ControlDone {
-                                    job_id: "all".into(),
-                                    message: if ok {
-                                        "Stopped running jobs".into()
-                                    } else {
-                                        msg
-                                    },
-                                    ok,
-                                    control_id,
-                                });
-                            });
+                        if let Some(helper) = farm_helper(&stopping, &ev_tx, "stop", "all".into(), control_id) {
+                            helpers.push(helper);
+                        }
                     } else {
                         let msg = if stopped_local > 0 {
                             format!("Stopped {stopped_local} job(s)")
@@ -484,23 +491,9 @@ fn feed_loop(
                             dirty = true;
                         }
                         StopAction::ForwardFarm(farm_id) => {
-                            let tx_reply = ev_tx.clone();
-                            let _ = thread::Builder::new()
-                                .name("play farm stop".into())
-                                .spawn(move || {
-                                    let (ok, msg) =
-                                        run_farm_control(&["farm", "stop", &farm_id, "--json"]);
-                                    let _ = tx_reply.send(JobsEvent::ControlDone {
-                                        job_id: farm_id.clone(),
-                                        message: if ok {
-                                            format!("Stopped {farm_id}")
-                                        } else {
-                                            msg
-                                        },
-                                        ok,
-                                        control_id,
-                                    });
-                                });
+                            if let Some(helper) = farm_helper(&stopping, &ev_tx, "stop", farm_id, control_id) {
+                                helpers.push(helper);
+                            }
                         }
                         StopAction::NotFound => {
                             let _ = ev_tx.send(JobsEvent::ControlDone {
@@ -524,23 +517,9 @@ fn feed_loop(
                     dirty = true;
                 }
                 FirstAction::ForwardFarm(farm_id) => {
-                    let tx_reply = ev_tx.clone();
-                    let _ = thread::Builder::new()
-                        .name("play farm first".into())
-                        .spawn(move || {
-                            let (ok, msg) =
-                                run_farm_control(&["farm", "first", &farm_id, "--json"]);
-                            let _ = tx_reply.send(JobsEvent::ControlDone {
-                                job_id: farm_id.clone(),
-                                message: if ok {
-                                    format!("Moved {farm_id} first in line")
-                                } else {
-                                    msg
-                                },
-                                ok,
-                                control_id,
-                            });
-                        });
+                    if let Some(helper) = farm_helper(&stopping, &ev_tx, "first", farm_id, control_id) {
+                        helpers.push(helper);
+                    }
                 }
                 FirstAction::NotQueued(job_id) => {
                     let _ = ev_tx.send(JobsEvent::ControlDone {
@@ -562,16 +541,109 @@ fn feed_loop(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
 
-        if dirty || last_poll.elapsed() >= POLL_INTERVAL {
+        if !stopping.load(Ordering::Acquire) && (dirty || last_poll.elapsed() >= POLL_INTERVAL) {
             last_poll = Instant::now();
             emit_snapshot(&board, &mut last_emitted_sig, &mut active_external_ids, &ev_tx, false);
         }
     }
+    for helper in helpers {
+        let _ = helper.join();
+    }
 }
 
-fn run_farm_control(args: &[&str]) -> (bool, String) {
+fn farm_helper(
+    stopping: &Arc<AtomicBool>,
+    events: &mpsc::Sender<JobsEvent>,
+    action: &'static str,
+    id: String,
+    control_id: Option<u64>,
+) -> Option<thread::JoinHandle<()>> {
+    let stopping = Arc::clone(stopping);
+    let events = events.clone();
+    thread::Builder::new().name("play farm control".into()).spawn(move || {
+        let target = if id == "all" { "--all" } else { &id };
+        let (ok, error) = run_farm_control(&["farm", action, target, "--json"], &stopping);
+        let message = if !ok { error } else if id == "all" {
+            "Stopped running jobs".into()
+        } else if action == "first" {
+            format!("Moved {id} first in line")
+        } else {
+            format!("Stopped {id}")
+        };
+        let _ = events.send(JobsEvent::ControlDone { job_id: id, message, ok, control_id });
+    }).ok()
+}
+
+fn managed_output(mut command: Command, stopping: &AtomicBool) -> io::Result<Output> {
+    if stopping.load(Ordering::Acquire) {
+        return Err(io::Error::from(io::ErrorKind::Interrupted));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    fn drain(mut stream: impl Read + Send + 'static) -> thread::JoinHandle<io::Result<Vec<u8>>> {
+        thread::spawn(move || {
+            let mut data = Vec::new();
+            stream.read_to_end(&mut data)?;
+            Ok(data)
+        })
+    }
+    let stdout = drain(child.stdout.take().expect("farm stdout"));
+    let stderr = drain(child.stderr.take().expect("farm stderr"));
+    let status = loop {
+        if stopping.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(error);
+            }
+        }
+    };
+    let stdout = stdout.join().map_err(|_| io::Error::other("Farm stdout reader stopped"))?;
+    let stderr = stderr.join().map_err(|_| io::Error::other("Farm stderr reader stopped"))?;
+    Ok(Output { status: status?, stdout: stdout?, stderr: stderr? })
+}
+
+#[cfg(test)]
+#[test]
+fn shutdown_reaps_a_waiting_farm_helper() {
+    let stop = AtomicBool::new(false);
+    #[cfg(windows)]
+    let command = {
+        let mut command = Command::new("powershell.exe");
+        command.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"]);
+        command
+    };
+    #[cfg(not(windows))]
+    let command = {
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        command
+    };
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_millis(200));
+            stop.store(true, Ordering::Release);
+        });
+        assert_eq!(managed_output(command, &stop).unwrap_err().kind(), io::ErrorKind::Interrupted);
+    });
+}
+
+fn run_farm_control(args: &[&str], stopping: &AtomicBool) -> (bool, String) {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rendom"));
-    match Command::new(exe).args(args).output() {
+    let mut command = Command::new(exe);
+    command.args(args);
+    match managed_output(command, stopping) {
         Ok(out) if out.status.success() => (true, "ok".into()),
         Ok(out) => {
             let text = String::from_utf8_lossy(&out.stdout);

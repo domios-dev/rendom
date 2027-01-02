@@ -31,7 +31,8 @@ pub const DRAWING: [&str; 20] = [
 
 /// A change in one of these costs nobody a film; with the reason.
 #[cfg(test)]
-pub const NOT_DRAWING: [(&str, &str); 13] = [
+pub const NOT_DRAWING: [(&str, &str); 16] = [
+    ("rendom-act", "performs motion before drawing; poses and channels are in the frame identity"),
     ("rendom-brush", "paints strokes, stamps and washes into files; their digests are in the identity"),
     ("rendom-check", "looks at finished frames"),
     ("rendom-cli", "commands and guide; a frame is drawn by rendom-render"),
@@ -44,6 +45,8 @@ pub const NOT_DRAWING: [(&str, &str); 13] = [
     ("rendom-script", "writes scene edits; frame identity reads the resulting scene"),
     ("rendom-sheet", "puts finished frames side by side"),
     ("rendom-solid", "answers rigid surface queries without drawing frames"),
+    ("rendom-sound", "reads and mixes audio for the listener"),
+    ("rendom-speaker", "plays audio and reports the device clock"),
     ("rendom-store", "keeps the scene file, whose content is in the identity itself"),
 ];
 

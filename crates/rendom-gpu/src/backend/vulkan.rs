@@ -620,8 +620,10 @@ impl Screen for Swapchain {
             picture.viewport,
             picture.bottom_space,
             picture.background,
-            after,
+            Some(after),
+            None::<(bool, fn() -> Option<(std::time::Instant, ())>)>,
         )
+        .map(|outcome| matches!(outcome, crate::PresentOutcome::Submitted(_)))
     }
     fn resize(&mut self, size: (u32, u32)) -> Result<bool> {
         Swapchain::resize(self, size.0, size.1)

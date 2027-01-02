@@ -22,6 +22,7 @@ pub(super) struct Input {
     mouse: Option<(f32, f32)>,
     last_move: Instant,
     mouse_down: bool,
+    volume_drag: bool,
     dragging: bool,
     ruler: Option<Range>,
     navigation: Option<Navigation>,
@@ -131,6 +132,7 @@ pub(super) enum LensEvent {
     Commit(f64),
 }
 
+#[derive(Default)]
 pub(super) struct Change {
     pub quit: bool,
     pub seek: bool,
@@ -160,6 +162,7 @@ impl Input {
             mouse: None,
             last_move: now,
             mouse_down: false,
+            volume_drag: false,
             dragging: false,
             ruler: None,
             navigation: None,
@@ -461,7 +464,7 @@ impl Input {
 
     pub fn poll(
         &mut self,
-        window: &mut Window,
+        window: Option<&mut Window>,
         clock: &mut PlayClock,
         span: &ShotSpan,
         aspect: [u32; 2],
@@ -485,29 +488,17 @@ impl Input {
         free: bool,
         now: Instant,
     ) -> Change {
+        let Some(window) = window else {
+            return Change { quit: super::play_stop_requested(), ..Default::default() };
+        };
         let keys = window.get_keys_pressed(KeyRepeat::Yes);
         let once = |key| window.is_key_pressed(key, KeyRepeat::No);
         let mut change = Change {
             quit: !window.is_open() || super::play_stop_requested(),
-            seek: false,
-            scrubbing: false,
             cancel_clean: !keys.is_empty(),
             redraw: !keys.is_empty(),
-            selection: None,
-            camera: None,
-            motion: Motion::default(),
-            pick: None,
-            select_key: None,
-            edit: None,
-            object_edit: None,
-            superseded: None,
-            jobs_action: None,
-            track_action: None,
-            gizmo: None,
-            lens_edit: None,
-            key_toggle_corner: false,
-            key_cycle_ease: false,
             owner: !keys.is_empty(),
+            ..Default::default()
         };
         if change.quit {
             return change;
@@ -772,6 +763,41 @@ impl Input {
         let visible = self.opacity(clock.is_paused(), pinned || free, now) != 0;
         let size = client_size(window);
         let scale = scale(window);
+        if let Some((volume, muted)) = &mut clock.monitor {
+            if once(Key::M) && !ctrl && !alt {
+                *muted = !*muted;
+                change.redraw = true;
+                self.last_move = now;
+            }
+            let press = native::take_left_press().or_else(|| {
+                (down && !self.mouse_down).then_some(mouse).flatten()
+            });
+            let logical = |(x, y): (f32, f32)| (x / scale, y / scale);
+            if update_listener_volume(
+                (volume, muted),
+                &mut self.volume_drag,
+                visible,
+                press.map(logical),
+                mouse.map(logical),
+                down,
+            ) {
+                super::trace::event("volume", format_args!("value={:.3} down={down}", *volume));
+                self.mouse = mouse;
+                self.last_move = now;
+                change.redraw = true;
+                change.owner = true;
+                return change;
+            }
+        } else {
+            native::take_left_press();
+        }
+        if clock.monitor.is_some() && !ctrl && !alt && (once(Key::Comma) || once(Key::Period)) {
+            let factor = if once(Key::Comma) { 0.5 } else { 2. };
+            clock.speed = (clock.speed * factor).clamp(0.25, 4.);
+            clock.seek(displayed_frame, now);
+            change.seek = true;
+            change.redraw = true;
+        }
         let layout = self.resolve_layout(size, scale, row_metrics, fluid);
         let reserve = if self.fullscreen() {
             0
@@ -1738,10 +1764,91 @@ impl Input {
     }
 }
 
+fn update_listener_volume(
+    (volume, muted): (&mut f32, &mut bool),
+    dragging: &mut bool,
+    visible: bool,
+    press: Option<(f32, f32)>,
+    mouse: Option<(f32, f32)>,
+    down: bool,
+) -> bool {
+    let press = press.filter(|&(x, y)| {
+        visible && (80.0..=200.0).contains(&x) && (62.0..=94.0).contains(&y)
+    });
+    let position = press.or_else(|| if *dragging { mouse } else { None });
+    if let Some((x, _)) = position {
+        *volume = ((x - 80.0) / 120.0).clamp(0.0, 1.0);
+        *muted = false;
+        *dragging = down;
+        return true;
+    }
+    *dragging &= down;
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn listener_slider_applies_clicks_between_polls_and_clamps_drags() {
+    let (mut volume, mut muted, mut dragging) = (1.0, true, false);
+    assert!(update_listener_volume(
+        (&mut volume, &mut muted), &mut dragging, true, Some((116., 79.)), None, false,
+    ));
+    assert_eq!((volume, muted, dragging), (0.3, false, false));
+    assert!(!update_listener_volume(
+        (&mut volume, &mut muted), &mut dragging, false, Some((80., 79.)), None, true,
+    ));
+    assert_eq!(volume, 0.3);
+    assert!(update_listener_volume(
+        (&mut volume, &mut muted), &mut dragging, true, Some((152., 79.)), None, true,
+    ));
+    assert_eq!((volume, dragging), (0.6, true));
+    assert!(update_listener_volume(
+        (&mut volume, &mut muted), &mut dragging, true, None, Some((210., 102.)), false,
+    ));
+    assert_eq!((volume, dragging), (1.0, false));
+}
+
 pub(super) use native::{
-    Hwnd, LiveSubclass, client_size, client_size_hwnd, clipboard, hwnd, poll_events, prepare,
-    scale, scale_hwnd, screen, set_title_hwnd,
+    Hwnd, LiveSubclass, client_size, client_size_hwnd, clipboard, composition_hz, hide, hwnd,
+    poll_events, prepare, scale, scale_hwnd, screen, set_title_hwnd,
 };
+
+pub(super) fn check_composition(phase: &str) -> Result<f64, rendom_core::Error> {
+    let hz = composition_hz().map_err(|error| {
+        rendom_core::Error::new(
+            rendom_core::Failure::Refused,
+            "play.composition_unavailable",
+            format!("Could not measure desktop composition {phase} playback: {error}"),
+            "Use an awake Windows desktop for a window playback measurement.",
+        )
+    })?;
+    super::log("play", format!("desktop composition {phase} playback: {hz:.2} Hz"));
+    validate_composition(hz, phase)?;
+    Ok(hz)
+}
+
+fn validate_composition(hz: f64, phase: &str) -> Result<(), rendom_core::Error> {
+    if hz >= 50.0 {
+        return Ok(());
+    }
+    Err(rendom_core::Error::new(
+        rendom_core::Failure::Refused,
+        "play.composition_slow",
+        format!("Window measurement is void: desktop composition was {hz:.2} Hz {phase} playback"),
+        "Measure with an awake display composing at 50 Hz or above.",
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn composition_guard_refuses_slow_measurements() {
+    for phase in ["before", "after"] {
+        let error = validate_composition(3.9, phase).unwrap_err();
+        assert_eq!(error.code, "play.composition_slow");
+        assert!(error.message.contains(phase));
+        assert!(validate_composition(50.0, phase).is_ok());
+    }
+}
 
 #[cfg(windows)]
 mod native {
@@ -1757,6 +1864,7 @@ mod native {
     const UPDATE: u32 = 0x0020 | 0x0004 | 0x0010;
     const WM_SIZE: u32 = 0x0005;
     const WM_ACTIVATE: u32 = 0x0006;
+    const WM_CLOSE: u32 = 0x0010;
     const WM_ERASEBKGND: u32 = 0x0014;
     const WM_TIMER: u32 = 0x0113;
     const WM_MOUSEMOVE: u32 = 0x0200;
@@ -1782,6 +1890,10 @@ mod native {
 
     pub(in crate::commands::play) fn hwnd(window: &Window) -> Hwnd {
         Hwnd(window.get_window_handle())
+    }
+
+    pub(in crate::commands::play) fn hide(window: &Window) {
+        unsafe { ShowWindow(hwnd(window).raw(), 0) }; // SW_HIDE
     }
 
     #[repr(C)]
@@ -1812,6 +1924,7 @@ mod native {
     unsafe extern "system" {
         fn SetThreadDpiAwarenessContext(context: Handle) -> Handle;
         fn GetDpiForWindow(window: Handle) -> u32;
+        fn ShowWindow(window: Handle, command: i32) -> i32;
         fn SystemParametersInfoW(action: u32, param: u32, value: *mut i32, flags: u32) -> i32;
         fn GetDpiForSystem() -> u32;
         fn GetSystemMetrics(index: i32) -> i32;
@@ -1863,6 +1976,8 @@ mod native {
         posted_active: bool,
         posted_mouse: Option<(f32, f32)>,
         posted_down: bool,
+        left_press: Option<(f32, f32)>,
+        callback_error: Option<Box<dyn std::any::Any + Send>>,
         callback: *mut dyn FnMut(bool),
     }
 
@@ -1885,6 +2000,14 @@ mod native {
             .posted_active
             .then_some(state.posted_mouse.map(|pt| (pt, state.posted_down)))
             .flatten()
+    }
+
+    pub(super) fn take_left_press() -> Option<(f32, f32)> {
+        let state = SUBCLASS.with(Cell::get);
+        if state.is_null() {
+            return None;
+        }
+        unsafe { (*state).left_press.take() }
     }
 
     thread_local! {
@@ -1910,10 +2033,20 @@ mod native {
                 return;
             }
             state.busy = true;
-            unsafe { (&mut *state.callback)(resized) };
+            if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                unsafe { (&mut *state.callback)(resized) };
+            })) {
+                state.callback_error = Some(panic);
+            }
             state.busy = false;
         };
         match msg {
+            WM_CLOSE => {
+                super::super::begin_play_exit();
+                unsafe { ShowWindow(window, 0) }; // SW_HIDE
+                super::super::trace::event("wm-close", format_args!("received"));
+                0
+            }
             WM_ACTIVATE if (wparam & 0xffff) != 0 => {
                 state.posted_active = false;
                 state.posted_mouse = None;
@@ -1923,6 +2056,10 @@ mod native {
             WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
                 let x = (lparam & 0xffff) as i16 as i32;
                 let y = ((lparam >> 16) & 0xffff) as i16 as i32;
+                if msg == WM_LBUTTONDOWN {
+                    state.left_press = Some((x as f32, y as f32));
+                    super::super::trace::event("left-press", format_args!("x={x} y={y} dpi={}", unsafe { GetDpiForWindow(window) }));
+                }
                 if state.posted_active || is_posted_mouse(window, x, y) {
                     state.posted_active = true;
                     state.posted_mouse = Some((x as f32, y as f32));
@@ -2011,6 +2148,8 @@ mod native {
                 posted_active: false,
                 posted_mouse: None,
                 posted_down: false,
+                left_press: None,
+                callback_error: None,
                 callback: ptr::null_mut::<fn(bool)>() as *mut dyn FnMut(bool),
             });
             let prev = unsafe {
@@ -2067,6 +2206,9 @@ mod native {
         }
         let _reset = Reset(state_ptr);
         window.update();
+        if let Some(panic) = unsafe { (*state_ptr).callback_error.take() } {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     pub(super) fn animations_enabled() -> bool {
@@ -2079,6 +2221,27 @@ mod native {
         // Per-monitor aware v2 gives the swapchain and mouse the same physical client pixels.
         unsafe {
             SetThreadDpiAwarenessContext(-4_isize as Handle);
+        }
+    }
+
+    pub(in crate::commands::play) fn composition_hz() -> std::io::Result<f64> {
+        #[link(name = "dwmapi")]
+        unsafe extern "system" {
+            fn DwmFlush() -> i32;
+        }
+        let started = std::time::Instant::now();
+        let interval = std::time::Duration::from_millis(1500);
+        let mut frames = 0;
+        loop {
+            let result = unsafe { DwmFlush() };
+            if result < 0 {
+                return Err(std::io::Error::other(format!("DwmFlush returned {result:#x}")));
+            }
+            frames += 1;
+            let elapsed = started.elapsed();
+            if elapsed >= interval {
+                return Ok(f64::from(frames) / elapsed.as_secs_f64());
+            }
         }
     }
 
@@ -2240,6 +2403,9 @@ mod native {
     pub(super) fn posted_mouse() -> Option<((f32, f32), bool)> {
         None
     }
+    pub(super) fn take_left_press() -> Option<(f32, f32)> {
+        None
+    }
 
     use minifb::Window;
 
@@ -2255,10 +2421,14 @@ mod native {
     pub(in crate::commands::play) fn hwnd(_: &Window) -> Hwnd {
         Hwnd
     }
+    pub(in crate::commands::play) fn hide(_: &Window) {}
     pub(in crate::commands::play) fn poll_events(window: &mut Window, _: &mut dyn FnMut(bool)) {
         window.update();
     }
     pub(in crate::commands::play) fn prepare() {}
+    pub(in crate::commands::play) fn composition_hz() -> std::io::Result<f64> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
     pub(in crate::commands::play) fn client_size_hwnd(_: Hwnd) -> (usize, usize) {
         (0, 0)
     }

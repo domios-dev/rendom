@@ -4,6 +4,7 @@
 //! [`GROUPS`] below. Dispatch (`main.rs`), `rendom help`, `rendom guide`, and completeness
 //! tests all read the single table in `crate::table`.
 
+mod act;
 mod bake;
 mod bake_light;
 mod cache;
@@ -90,6 +91,8 @@ pub const GROUPS: &[&[Command]] = &[
     table::COMMANDS,
     scene::COMMANDS,
     script::COMMANDS,
+    scene::ACT_COMMANDS,
+    act::COMMANDS,
     screen::COMMANDS,
     probe::COMMANDS,
     clock::COMMANDS,
@@ -350,16 +353,25 @@ fn resolve_frame_raw(expr: &str, time: &FilmTime) -> Result<i64, Error> {
     {
         return Ok(frame);
     }
-    if let Ok(seconds) = trimmed.parse::<f64>()
-        && seconds.is_finite()
-    {
+    if let Some(seconds) = moment_seconds(trimmed) {
         return Ok(time.rate.tick_to_frame(Tick::from_seconds(seconds)));
     }
     let when = When::parse(trimmed)?;
     Ok(time.rate.tick_to_frame(when.resolve(&time.strikes)?))
 }
 
-/// A moment as every command takes it: a frame (`20f`), seconds (`1.5`) or a strike
+fn moment_seconds(text: &str) -> Option<f64> {
+    if !matches!(text.as_bytes().first(), Some(b'0'..=b'9' | b'+' | b'-' | b'.')) {
+        return None;
+    }
+    text.strip_suffix('s')
+        .unwrap_or(text)
+        .parse::<f64>()
+        .ok()
+        .filter(|seconds| seconds.is_finite())
+}
+
+/// A moment as every command takes it: a frame (`20f`), seconds (`1.5` or `1.5s`) or a strike
 /// (`box.hit+0.2`). Without a time file there are only seconds and frames of 24 per second.
 pub(super) fn moment(text: &str, time: Option<&FilmTime>) -> Result<When, Error> {
     let text = text.trim();
@@ -370,9 +382,9 @@ pub(super) fn moment(text: &str, time: Option<&FilmTime>) -> Result<When, Error>
         };
         return Ok(When::tick(rate.frame_to_tick(frame)));
     }
-    match text.parse::<f64>() {
-        Ok(seconds) if seconds.is_finite() => Ok(When::tick(Tick::from_seconds(seconds))),
-        _ => When::parse(text),
+    match moment_seconds(text) {
+        Some(seconds) => Ok(When::tick(Tick::from_seconds(seconds))),
+        None => When::parse(text),
     }
 }
 

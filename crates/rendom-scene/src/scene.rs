@@ -774,19 +774,30 @@ impl Look {
     /// Lamps that move by keys or flicker automatically default to [`LightMode::Live`];
     /// standing lamps default to [`LightMode::Mixed`] unless explicitly tagged.
     pub fn effective_light_mode(&self, name: &Name, scene: &Scene) -> LightMode {
+        self.light_mode_with(name, scene, |matches| scene.tracks.keys().any(matches),
+            |object| scene.can_lead(object))
+    }
+
+    /// Resolves light mode using the same declared channels the film evaluates.
+    pub fn film_light_mode(&self, name: &Name, film: crate::Film<'_>) -> LightMode {
+        self.light_mode_with(name, film.scene, |matches| film.has_track_matching(matches),
+            |object| film.can_lead(object))
+    }
+
+    fn light_mode_with(
+        &self, name: &Name, scene: &Scene,
+        has_track: impl FnOnce(&dyn Fn(&Name) -> bool) -> bool,
+        can_lead: impl Fn(&Object) -> bool,
+    ) -> LightMode {
         if let Some(mode) = self.light_mode {
             return mode;
         }
-        let prefix = format!("{}.", name.as_str());
-        let has_track = scene
-            .tracks
-            .keys()
-            .any(|k| k.as_str().starts_with(&prefix));
-        if has_track {
+        let prefix = format!("{name}.");
+        if has_track(&|key| key.as_str().starts_with(&prefix)) {
             return LightMode::Live;
         }
         let carried_by_moving = scene.objects.iter().any(|o| {
-            o.look == *name && (scene.can_lead(o) || matches!(o.build, Build::Pieces { ref operators, .. } if !operators.nodes.is_empty()))
+            o.look == *name && (can_lead(o) || matches!(o.build, Build::Pieces { ref operators, .. } if !operators.nodes.is_empty()))
         });
         if carried_by_moving {
             return LightMode::Live;
@@ -1581,6 +1592,16 @@ impl Scene {
     /// not read by [`Scene::load_file`].
     pub fn check_in(&self, folder: &Path) -> Vec<Error> {
         check_located(self, None, &BTreeMap::new(), Some(folder))
+    }
+
+    /// Checks the authored clock while declared act strikes are still waiting for performance.
+    pub fn check_awaiting_acts(&self, time: &FilmTime) -> Vec<Error> {
+        let waiting: Vec<_> = self.acts.iter().flat_map(|act| crate::act_strikes(&act.name))
+            .filter_map(|name| time.strikes.get(&name).err()).collect();
+        self.check_time(time).into_iter()
+            .chain(self.acts.iter().filter_map(|act| act.from.resolve(&time.strikes).err()))
+            .filter(|error| !waiting.contains(error))
+            .collect()
     }
 
     /// Checks every time reference, shot boundary, and key ordering against `time`.

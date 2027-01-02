@@ -155,6 +155,7 @@ pub fn has_presets(scene: &Value) -> bool {
 /// A scene that can be drawn.
 pub struct Loaded {
     pub scene: Scene,
+    pub made: BTreeMap<String, rendom_parts::Origin>,
     /// What was solved; `None` for a plain scene.
     solved: Option<Counts>,
 }
@@ -499,7 +500,7 @@ pub fn scene(
 ) -> Result<Loaded, Error> {
     let unfolded = match either(path)? {
         Form::Plain(scene) => {
-            return Ok(Loaded { scene: *scene, solved: None });
+            return Ok(Loaded { scene: *scene, solved: None, made: BTreeMap::new() });
         }
         Form::Written(unfolded) => unfolded,
     };
@@ -520,6 +521,7 @@ pub fn scene(
     Ok(Loaded {
         scene: solved.scene,
         solved: Some(unfolded.counts()?),
+        made: unfolded.made,
     })
 }
 
@@ -539,15 +541,103 @@ pub(crate) fn script_placement(
 }
 
 /// Finishes already loaded scene data and its chosen clock before a command draws or asks it.
-/// A command can supply its edited or procedural scene and use the same path.
 pub fn snapshot(
     scene: &Scene,
     time: &FilmTime,
     folder: &Path,
     source: Option<&Path>,
 ) -> Result<Snapshot, Error> {
+    if !needs_performance(scene) {
+        let rev = source.map_or(0, crate::commands::read_scene_revision);
+        return Snapshot::unperformed(scene.clone(), time.clone(), folder, rev);
+    }
+    if std::env::var_os("RENDOM_FARM_FROZEN").is_some() && let Some(source) = source {
+        return frozen(scene, time, source);
+    }
+    let draft = draft(scene, time, folder, source)?;
+    let solid = rendom_solid::Solid::prepare_draft(&draft)?;
+    perform(draft, &solid, source).map(|(snapshot, _)| snapshot)
+}
+
+/// Shares one preparation of the rigid geometry between performing the scene and its caller.
+pub fn with_solid(
+    scene: &Scene, time: &FilmTime, folder: &Path, source: Option<&Path>,
+) -> Result<(Snapshot, std::sync::Arc<rendom_solid::Solid>), Error> {
+    if !needs_performance(scene) || std::env::var_os("RENDOM_FARM_FROZEN").is_some() {
+        let snapshot = snapshot(scene, time, folder, source)?;
+        let solid = rendom_solid::Solid::prepare(&snapshot)?;
+        return Ok((snapshot, solid.into()));
+    }
+    let draft = draft(scene, time, folder, source)?;
+    let solid = rendom_solid::Solid::prepare_draft(&draft)?;
+    let (snapshot, _) = perform(draft, &solid, source)?;
+    Ok((snapshot, solid.into()))
+}
+
+pub fn needs_performance(scene: &Scene) -> bool {
+    !scene.acts.is_empty() || !scene.scripts.is_empty()
+}
+
+fn draft(
+    scene: &Scene, time: &FilmTime, folder: &Path, source: Option<&Path>,
+) -> Result<rendom_scene::Draft, Error> {
     let rev = source.map_or(0, crate::commands::read_scene_revision);
-    Snapshot::unperformed(scene.clone(), time.clone(), folder, rev)
+    let id = rendom_scene::SceneId::of(rev, scene, time);
+    let mut draft = rendom_scene::Draft::new(id, scene.clone(), time.clone(), folder)?;
+    if let Some(path) = source && let Some(text) = read(path) {
+        draft = draft.with_source(crate::commands::shown(path), &text);
+    }
+    Ok(draft)
+}
+
+fn perform(
+    draft: rendom_scene::Draft, solid: &rendom_solid::Solid, source: Option<&Path>,
+) -> Result<(Snapshot, rendom_act::Stored), Error> {
+    match source {
+        Some(path) => rendom_act::perform_cached(draft, solid, &rendom_act::home(path)),
+        None => rendom_act::perform(draft, solid).map(|snapshot| (snapshot, Default::default())),
+    }
+}
+
+/// The farm draws the already performed scene from the read-only performance in the bundle.
+pub fn frozen(scene: &Scene, time: &FilmTime, path: &Path) -> Result<Snapshot, Error> {
+    let folder = folder_of(path);
+    let home = rendom_act::home(path).join("frozen");
+    if needs_performance(scene) || home.join("performance.json").exists() {
+        return rendom_act::open_frozen(draft(scene, time, folder, Some(path))?, &home);
+    }
+    Snapshot::unperformed(scene.clone(), time.clone(), folder, 0)
+}
+
+/// Reads a ready film and exposes how many shot grids were sampled or reused.
+pub fn performed_file(
+    path: &Path, explicit_time: Option<&Path>, usage: &str,
+) -> Result<(Snapshot, rendom_act::Stored), Error> {
+    let (loaded, time) = read_film(path, explicit_time, usage)?;
+    let folder = folder_of(path);
+    if !needs_performance(&loaded.scene) || std::env::var_os("RENDOM_FARM_FROZEN").is_some() {
+        return snapshot(&loaded.scene, &time.time, folder, Some(path)).map(|snapshot| (snapshot, Default::default()));
+    }
+    let draft = draft(&loaded.scene, &time.time, folder, Some(path))?;
+    let solid = rendom_solid::Solid::prepare_draft(&draft)?;
+    perform(draft, &solid, Some(path))
+}
+
+/// Builds the same film for a preview or status check without updating the performance cache.
+pub fn preview_file(
+    path: &Path, explicit_time: Option<&Path>, usage: &str,
+) -> Result<(Snapshot, Loaded, crate::commands::LoadedTime), Error> {
+    let (loaded, time) = read_film(path, explicit_time, usage)?;
+    let folder = folder_of(path);
+    let home = rendom_act::home(path);
+    let snapshot = if !needs_performance(&loaded.scene) || std::env::var_os("RENDOM_FARM_FROZEN").is_some() {
+        snapshot(&loaded.scene, &time.time, folder, Some(path))?
+    } else {
+        let draft = draft(&loaded.scene, &time.time, folder, Some(path))?;
+        let solid = rendom_solid::Solid::prepare_draft(&draft)?;
+        rendom_act::preview(draft, &solid, &home)?
+    };
+    Ok((snapshot, loaded, time))
 }
 
 /// Reads the scene and selected clock once and returns the ready film with load diagnostics.
@@ -556,6 +646,14 @@ pub fn snapshot_file(
     explicit_time: Option<&Path>,
     usage: &str,
 ) -> Result<(Snapshot, Loaded, crate::commands::LoadedTime), Error> {
+    let (loaded, time) = read_film(path, explicit_time, usage)?;
+    let snapshot = snapshot(&loaded.scene, &time.time, folder_of(path), Some(path))?;
+    Ok((snapshot, loaded, time))
+}
+
+fn read_film(
+    path: &Path, explicit_time: Option<&Path>, usage: &str,
+) -> Result<(Loaded, crate::commands::LoadedTime), Error> {
     let read_clock = || crate::commands::load_time(Some(path), explicit_time, usage);
     let mut time = None;
     let loaded = scene(path, || {
@@ -564,9 +662,7 @@ pub fn snapshot_file(
         time = Some(loaded);
         Ok(strikes)
     })?;
-    let time = time.map_or_else(read_clock, Ok)?;
-    let snapshot = snapshot(&loaded.scene, &time.time, folder_of(path), Some(path))?;
-    Ok((snapshot, loaded, time))
+    Ok((loaded, time.map_or_else(read_clock, Ok)?))
 }
 
 /// One object as far as it can be known without the times of the film.
@@ -712,7 +808,7 @@ pub fn scene_from_value(
         if let Some(error) = Error::all(scene.check_in(folder)) {
             return Err(error);
         }
-        return Ok(Loaded { scene, solved: None });
+        return Ok(Loaded { scene, solved: None, made: BTreeMap::new() });
     }
     let unfolded = unfold_value(&expanded)?.in_folder(folder);
     let strikes = strikes()?;
@@ -731,6 +827,7 @@ pub fn scene_from_value(
     Ok(Loaded {
         scene: solved.scene,
         solved: Some(unfolded.counts()?),
+        made: unfolded.made,
     })
 }
 

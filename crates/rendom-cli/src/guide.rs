@@ -314,6 +314,13 @@ pub const TOPICS: &[Topic] = &[
     },
     // motion
     Topic {
+        name: "acts",
+        section: "motion",
+        summary: "Send a thing somewhere and use its arrival in the rest of the film",
+        markdown: include_str!("../../../docs/guide/acts.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/acts.png"),
+    },
+    Topic {
         name: "motions",
         section: "motion",
         summary: "Move boxes, groups, parts, and stones by command (scene motion)",
@@ -476,6 +483,13 @@ pub const TOPICS: &[Topic] = &[
         summary: "Checked stills, view modes, pass timings, watch, serve, film check",
         markdown: include_str!("../../../docs/guide/looking.md"),
         picture: include_bytes!("../../../docs/guide/pictures/looking.png"),
+    },
+    Topic {
+        name: "sound",
+        section: "watching",
+        summary: "Play a soundtrack with the film and monitor its level",
+        markdown: include_str!("../../../docs/guide/sound.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/sound.png"),
     },
     Topic {
         name: "play",

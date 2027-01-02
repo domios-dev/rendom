@@ -282,8 +282,37 @@ pub(crate) fn product(a: Turn, b: Turn) -> Turn {
     ]
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Lead<'a> {
+    object: &'a Object,
+    base: rendom_scene::Base,
+}
+
+impl<'a> Lead<'a> {
+    pub fn from_state(scene: &'a Scene, state: &rendom_scene::FrameState, name: &Name) -> Option<Self> {
+        let object = scene.object(name.as_str()).filter(|object| scene.can_perform_base(object))?;
+        let base = state.object(name.as_str())?.pose.base?;
+        (base.place != object.at || base.turn != object.turn() || base.scale != [1.0; 3])
+            .then_some(Self { object, base })
+    }
+
+    pub fn place(self, point: Vec3) -> Vec3 {
+        use rendom_core::math::rotate_back;
+        let local = rotate_back(self.object.turn(), sub(point, self.object.at));
+        add(self.base.place, rotate(self.base.turn, self.size(local)))
+    }
+
+    pub fn turn(self, turn: Turn) -> Turn {
+        product(self.base.turn, product(back(self.object.turn()), turn))
+    }
+
+    pub fn size(self, size: Vec3) -> Vec3 {
+        std::array::from_fn(|axis| self.base.scale[axis] * size[axis])
+    }
+}
+
 impl Screen {
-    pub fn at(&self, values: &kinds::Screen, post: &Post, picture: Option<PictureAt>) -> ScreenAt {
+    pub fn at(&self, values: &kinds::Screen, post: &Post, picture: Option<PictureAt>, lead: Option<Lead<'_>>) -> ScreenAt {
         let none = PictureAt {
             first: 0,
             levels: 0,
@@ -292,10 +321,10 @@ impl Screen {
         };
         let picture = picture.unwrap_or(none);
         ScreenAt {
-            place: self.place,
+            place: lead.map_or(self.place, |lead| lead.place(self.place)),
             first: picture.first,
-            turn: self.turn,
-            size: self.size,
+            turn: lead.map_or(self.turn, |lead| lead.turn(self.turn)),
+            size: lead.map_or(self.size, |lead| lead.size(self.size)),
             levels: picture.levels,
             picture: picture.size,
             whole: u32::from(picture.fit == Fit::Whole),

@@ -264,6 +264,7 @@ impl Runner {
         mut g: Graph,
         mut observe: impl FnMut(usize) -> bool,
     ) -> Result<Option<Frame>> {
+        let _phase = crate::start_trace::scope(crate::start_trace::Phase::Recording);
         let start = Instant::now();
         let live = g.check().map_err(|mut e| {
             e.message = format!("{}: {}", g.name, e.message);
@@ -421,7 +422,10 @@ impl Runner {
         let Some(f) = self.flying.pop_front() else {
             return Ok(());
         };
-        let ticks = self.gpu.wait(&f.submission, &f.what).inspect_err(|e| {
+        let ticks = {
+            let _phase = crate::start_trace::scope(crate::start_trace::Phase::CardWait);
+            self.gpu.wait(&f.submission, &f.what)
+        }.inspect_err(|e| {
             lock(&f.record).failed = Some(e.clone());
         })?;
         let ms = |a: u64, b: u64| b.saturating_sub(a) as f64 * self.gpu.tick_ms();
@@ -457,6 +461,7 @@ impl Runner {
         }
         let share = self.pace.share.clamp(0.01, 1.0);
         if share < 1.0 {
+            let _phase = crate::start_trace::scope(crate::start_trace::Phase::Pace);
             // work already on the card may run on, so start a little before the time
             let ahead = Duration::from_secs_f64(self.pace.target_ms * 1e-3);
             std::thread::sleep(
@@ -476,7 +481,10 @@ impl Runner {
         names.dedup();
         let what = format!("draw '{}' ({})", r.report.frame, names.join(", "));
         drop(r);
-        let submission = Backend::submit(&self.gpu, c)?;
+        let submission = {
+            let _phase = crate::start_trace::scope(crate::start_trace::Phase::Submit);
+            Backend::submit(&self.gpu, c)?
+        };
         lock(record).left += 1;
         self.flying.push_back(Flight {
             submission,
@@ -899,9 +907,12 @@ impl Runner {
                 };
                 self.gpu.record(c, Command::Clear { to: &Raw::from(i), color: *colour })?;
             }
-            Work::Upload { buffer: b, bytes } => self.gpu.record(c, Command::Upload {
-                to: &Raw::from(buffer(*b)?), offset: 0, bytes,
-            })?,
+            Work::Upload { buffer: b, bytes } => {
+                let _phase = crate::start_trace::scope(crate::start_trace::Phase::Upload);
+                self.gpu.record(c, Command::Upload {
+                    to: &Raw::from(buffer(*b)?), offset: 0, bytes,
+                })?;
+            }
             Work::Copy { from, to } => {
                 let pair = match (&real[from.index as usize], &real[to.index as usize]) {
                     (Real::Buffer(a), Real::Buffer(b)) => (Raw::from(a), Raw::from(b)),

@@ -7,7 +7,7 @@ use crate::commands::draw::resolve_quality;
 use crate::commands::drawn::Drawn;
 use crate::commands::render::samples_words;
 use crate::commands::{
-    default_job_dir_for_scene, discover_job_dirs, load_time, read_job_manifest, shown, total_frames, usage_error,
+    default_job_dir_for_scene, discover_job_dirs, read_job_manifest, shown, total_frames, usage_error,
 };
 use crate::load;
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
@@ -461,18 +461,14 @@ fn frames_now(manifest: &Value, job_dir: &Path) -> Result<Drawn, Error> {
     let here = |key: &str| Path::new(text("folder")).join(text(key));
     let scene_file = here("scene");
     let explicit = (manifest["time_from_default"] == false).then(|| here("time"));
-    let read_time = || load_time(Some(&scene_file), explicit.as_deref(), COMMANDS[0].usage);
-    let loaded = load::scene(&scene_file, || Ok(read_time()?.time.strikes))?;
-    let time = read_time()?.time;
-    if let Some(error) = Error::all(loaded.scene.check_time(&time)) {
-        return Err(error);
-    }
+    let (snapshot, _, _) = load::preview_file(&scene_file, explicit.as_deref(), COMMANDS[0].usage)?;
+    let film = snapshot.film();
     let samples = manifest["samples"].as_u64().and_then(|n| u32::try_from(n).ok());
-    let quality = resolve_quality(Some(text("quality")), samples)?;
+    let quality = resolve_quality(Some(text("quality")), samples)?.for_frame(film.scene.frame);
     let frame = |i: usize| manifest["range"][i].as_u64().unwrap_or_default() as u32;
-    let end = total_frames(&time)?;
+    let end = total_frames(film.time)?;
     let frames = frame(0).min(end)..frame(1).min(end);
-    Drawn::look(&loaded.scene, &scene_file, &time, &quality, frames, &here("out_dir"), job_dir)
+    Drawn::look(film, &quality, frames, &here("out_dir"), job_dir)
 }
 
 fn decode_header(bytes: &[u8]) -> Option<HeaderView> {

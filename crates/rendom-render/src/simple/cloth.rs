@@ -1603,13 +1603,19 @@ pub(super) fn touched(object: &Object) -> &[Name] {
 }
 
 pub(super) fn row_history_key(film: Film<'_>, shot: &Name, key: Digest) -> Digest {
-    let Some(rows) = film.rows.and_then(|rows| rows.shots.get(shot)) else {
+    let rows = film.rows.and_then(|rows| rows.shots.get(shot));
+    let mut limbs: Vec<_> = film.led_limbs().collect();
+    if rows.is_none() && limbs.is_empty() {
         return key;
-    };
-    Digest::of_parts([
-        ("cloth", key.0.as_slice()),
-        ("performance", rows.history_digest().0.as_slice()),
-    ])
+    }
+    limbs.sort_by_key(|(object, limb, from)| (*object, limb.clone(), from.to_string()));
+    let limb_bytes = (!limbs.is_empty()).then(|| serde_json::to_vec(&limbs).expect("serializable led limbs"));
+    let rows = rows.map(|rows| rows.history_digest());
+    Digest::of_parts(
+        [("cloth", key.0.as_slice())].into_iter()
+            .chain(rows.as_ref().map(|digest| ("performance", digest.0.as_slice())))
+            .chain(limb_bytes.as_deref().map(|bytes| ("led limbs", bytes))),
+    )
 }
 
 fn linked_objects<'a>(film: Film<'a>, seeds: impl IntoIterator<Item = &'a Name>) -> std::collections::BTreeSet<&'a Name> {
