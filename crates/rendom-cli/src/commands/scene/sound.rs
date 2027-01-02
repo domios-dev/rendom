@@ -11,6 +11,7 @@ use rendom_output::{OutputError, OutputErrorCode, write_atomically};
 use rendom_scene::{Bus, Ease, Snapshot, Sound, SoundStart, Track};
 use rendom_sound::Sample;
 use rendom_sound::film::{self, Clip, Mix, RATE, Read};
+use rendom_sound::place::{Placement, Settings as PlaceSettings};
 use rendom_store::{SceneOp, SceneStore};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -429,7 +430,7 @@ fn resolved_buses(buses: &[Bus]) -> Vec<film::Bus> {
 }
 
 fn mix_error(why: film::Error) -> Error {
-    let kind = if why.code == "sound.unknown_bus" {
+    let kind = if matches!(why.code, "sound.unknown_bus" | "sound.no_place") {
         Failure::NotFound
     } else {
         Failure::Refused
@@ -483,6 +484,26 @@ fn check_cue(cue: &Sound) -> Result<(), Error> {
             format!("{} has invalid gain or pan", cue.name),
             NEXT,
         ));
+    }
+    if cue.at.is_none() && (cue.near.is_some() || cue.far.is_some()) {
+        return Err(Error::new(
+            Failure::Refused,
+            "sound.no_place",
+            format!("{} sets near or far without at", cue.name),
+            NEXT,
+        ));
+    }
+    if cue.near.is_some() || cue.far.is_some() {
+        let near = cue.near.unwrap_or(1.0);
+        let far = cue.far.unwrap_or(20.0);
+        if !near.is_finite() || !far.is_finite() || near <= 0.0 || far <= near {
+            return Err(Error::new(
+                Failure::Refused,
+                "sound.bad_range",
+                format!("{} has invalid listening range near={near}, far={far}", cue.name),
+                NEXT,
+            ));
+        }
     }
     Ok(())
 }
@@ -761,6 +782,9 @@ pub(crate) fn prepare_with<'s>(
             clip.gain_keys = gain_keys.clone();
             clip.pan = settings.pan;
             clip.looped = settings.looped;
+            if let Some(at) = &cue.at {
+                clip.place = Some(Placement::object(at.clone(), settings.near, settings.far));
+            }
             if tick.0 >= end
                 || (!clip.looped && tick.0.saturating_add(clip.trim.len() as i64) > end)
             {
@@ -776,8 +800,15 @@ pub(crate) fn prepare_with<'s>(
         }
     }
     starts.sort_by_key(|start| start.tick);
-    let mix =
-        Mix::prepare(Some(end), clips, resolved_buses(&film.scene.buses)).map_err(mix_error)?;
+    let placed = clips.iter().any(|clip| clip.place.is_some());
+    let mix = Mix::prepare_in(
+        Some(end),
+        clips,
+        resolved_buses(&film.scene.buses),
+        placed.then(|| snapshot.clone()),
+        PlaceSettings::default(),
+    )
+    .map_err(mix_error)?;
     Ok(Prepared {
         mix,
         starts,
