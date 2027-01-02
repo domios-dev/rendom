@@ -1,8 +1,110 @@
 //! Authored sound data. The mixer is owned by a separate crate.
 
 use crate::Track;
-use rendom_core::{Error, Failure, Name, Tick, When};
+use rendom_core::{Error, Failure, Knob, Name, Setting, Tick, When};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// Named acoustic placement knobs shared by scene validation, CLI listing/editing, and the mixer.
+pub const SOUND_KNOBS: &[Knob] = &[
+    Knob::number("step_ms", "ms", [1.0, 50.0], 10.0, "how often sound distance and direction are sampled and smoothed between"),
+    Knob::number("cut_smooth_ms", "ms", [1.0, 100.0], 20.0, "how long placed sounds take to settle on a new camera after a hard cut"),
+    Knob::number("step_strength_power", "", [0.1, 3.0], 1.0, "how strongly an event's impact strength scales loudness; 1 is linear"),
+    Knob::number("wall_step_ms", "ms", [10.0, 200.0], 50.0, "how often wall blocking rays are cast for audible sounds"),
+    Knob::number("wall_gain_db", "dB", [-36.0, 0.0], -10.0, "loudness drop when a solid wall stands between sound and ear"),
+    Knob::number("wall_cutoff_hz", "Hz", [150.0, 6000.0], 750.0, "low-pass cutoff when a solid wall blocks the sound"),
+    Knob::number("far_cutoff_hz", "Hz", [1000.0, 20000.0], 4500.0, "gentle high-frequency air rolloff near far distance"),
+    Knob::number("max_voices", "", [1.0, 256.0], 64.0, "maximum placed sounds mixed at once; softest beyond this are omitted"),
+    Knob::number("voice_hold_db", "dB", [0.0, 12.0], 3.0, "loudness margin a newcomer must exceed to displace an active voice at the cap"),
+    Knob::number("ray_spread_m", "m", [0.0, 2.0], 0.5, "diameter around a sound across which obstacle rays are sampled"),
+    Knob::number("room_smooth_ms", "ms", [10.0, 1000.0], 150.0, "how long room reverberation takes to crossfade through a doorway"),
+    Knob::number("room_damp_hz", "Hz", [500.0, 16000.0], 3500.0, "high-frequency damping inside reverberant rooms"),
+    Knob::number("room_exit_near_m", "m", [0.1, 50.0], 1.0, "distance outside a room where its echo stays at full level"),
+    Knob::number("room_exit_far_m", "m", [0.5, 200.0], 20.0, "distance outside a room where its echo fades to silence"),
+];
+
+/// Authored scene-level acoustic placement overrides. Omitted fields use [`SOUND_KNOBS`] defaults.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SoundSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_ms: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_smooth_ms: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_strength_power: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_step_ms: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_gain_db: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_cutoff_hz: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub far_cutoff_hz: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_voices: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_hold_db: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ray_spread_m: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_smooth_ms: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_damp_hz: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_exit_near_m: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_exit_far_m: Option<f32>,
+}
+
+impl SoundSettings {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn value(&self, name: &str) -> Option<f32> {
+        let knob = SOUND_KNOBS.iter().find(|k| k.name == name)?;
+        let raw = match name {
+            "step_ms" => self.step_ms,
+            "cut_smooth_ms" => self.cut_smooth_ms,
+            "step_strength_power" => self.step_strength_power,
+            "wall_step_ms" => self.wall_step_ms,
+            "wall_gain_db" => self.wall_gain_db,
+            "wall_cutoff_hz" => self.wall_cutoff_hz,
+            "far_cutoff_hz" => self.far_cutoff_hz,
+            "max_voices" => self.max_voices,
+            "voice_hold_db" => self.voice_hold_db,
+            "ray_spread_m" => self.ray_spread_m,
+            "room_smooth_ms" => self.room_smooth_ms,
+            "room_damp_hz" => self.room_damp_hz,
+            "room_exit_near_m" => self.room_exit_near_m,
+            "room_exit_far_m" => self.room_exit_far_m,
+            _ => return None,
+        };
+        Some(raw.unwrap_or_else(|| match knob.default {
+            Some(Setting::Number(v)) => v,
+            _ => unreachable!("sound knobs are numeric"),
+        }))
+    }
+
+    pub fn validate(&self) -> Result<(), Error> {
+        for knob in SOUND_KNOBS {
+            let val = self.value(knob.name.as_ref()).expect("known knob");
+            knob.setting(Some(Setting::Number(val)))
+                .map_err(|why| Error::new(Failure::Refused, "sound.bad_setting", why.message, "rendom scene sound settings"))?;
+        }
+        let near = self.value("room_exit_near_m").unwrap();
+        let far = self.value("room_exit_far_m").unwrap();
+        if far <= near {
+            return Err(Error::new(
+                Failure::Refused,
+                "sound.bad_setting",
+                format!("room_exit_far_m ({far}) must be greater than room_exit_near_m ({near})"),
+                "rendom scene sound settings",
+            ));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
@@ -23,9 +125,9 @@ pub struct Sound {
     /// Object that emits the sound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<Name>,
-    /// Share heard from the object, from 0 to 1.
+    /// Share heard in the scene (1) versus directly on the film (0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub world: Option<Track>,
+    pub in_scene: Option<Track>,
     /// Gain in dB, default 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gain: Option<f32>,
@@ -91,7 +193,7 @@ impl Sound {
         }
     }
 
-    /// The bus and the default world share. A world track replaces that share.
+    /// The bus and the default in-scene share. An `in_scene` track replaces that share.
     pub fn routing(&self) -> (&str, f32) {
         let (bus, share) = if self.at.is_some() {
             ("world", 1.0)
@@ -103,11 +205,11 @@ impl Sound {
 
     /// Playback parameters with authored omissions filled in.
     pub fn filled(&self) -> Result<FilledSound<'_>, Error> {
-        let (bus, world_share) = self.routing();
+        let (bus, in_scene) = self.routing();
         Ok(FilledSound {
             start: self.start()?,
             bus,
-            world_share,
+            in_scene,
             gain: self.gain.unwrap_or(0.0),
             near: self.near.unwrap_or(1.0),
             far: self.far.unwrap_or(20.0),
@@ -125,8 +227,8 @@ pub struct FilledSound<'a> {
     pub start: SoundStart,
     /// Destination bus name.
     pub bus: &'a str,
-    /// Default world mix share from 0 to 1. An authored world track can replace it.
-    pub world_share: f32,
+    /// Default in-scene share from 0 to 1. An authored `in_scene` track can replace it.
+    pub in_scene: f32,
     /// Gain in dB.
     pub gain: f32,
     /// Full-volume listening radius in metres.
@@ -261,5 +363,80 @@ mod tests {
         }]);
         let err = crate::Scene::read("scene.json", &raw.to_string()).unwrap_err();
         assert_eq!(err.code, "sound.no_place");
+
+        let solid_box = raw["objects"][2]["name"].clone();
+        raw["sounds"] = json!([]);
+        raw["rooms"] = json!([{
+            "name": "hall", "inside": solid_box, "decay": 1.2, "wet": 0.35
+        }]);
+        assert!(crate::Scene::read("scene.json", &raw.to_string()).is_ok());
+
+        raw["rooms"][0]["inside"] = json!("missing_room");
+        assert_eq!(
+            crate::Scene::read("scene.json", &raw.to_string()).unwrap_err().code,
+            "sound.no_place"
+        );
+        raw["rooms"][0]["inside"] = solid_box.clone();
+        raw["rooms"][0]["wet"] = json!(1.5);
+        assert_eq!(
+            crate::Scene::read("scene.json", &raw.to_string()).unwrap_err().code,
+            "sound.bad_room"
+        );
+
+        raw["rooms"] = json!([]);
+        raw["sounds"] = json!([{
+            "name": "radio",
+            "files": ["song.wav"],
+            "at": target,
+            "in_scene": [{"at": 0, "value": 1.0}, {"at": 2, "value": 0.0}]
+        }]);
+        assert!(crate::Scene::read("scene.json", &raw.to_string()).is_ok());
+
+        raw["sounds"][0]["in_scene"][1]["value"] = json!(1.5);
+        assert_eq!(
+            crate::Scene::read("scene.json", &raw.to_string()).unwrap_err().code,
+            "sound.bad_in_scene"
+        );
+        raw["sounds"] = json!([{
+            "name": "radio",
+            "files": ["song.wav"],
+            "in_scene": [{"at": 0, "value": 1.0}]
+        }]);
+        assert_eq!(
+            crate::Scene::read("scene.json", &raw.to_string()).unwrap_err().code,
+            "sound.no_place"
+        );
+        // Plane and mesh rooms are refused: rooms require a solid box (hidden allowed).
+        raw["sounds"] = json!([]);
+        raw["rooms"] = json!([{
+            "name": "hall", "inside": target, "decay": 1.2, "wet": 0.35
+        }]);
+        assert_eq!(
+            crate::Scene::read("scene.json", &raw.to_string()).unwrap_err().code,
+            "sound.room_open"
+        );
+        raw["objects"][2]["build"] = json!({"kind": "mesh", "file": "m.glb", "digest": "0".repeat(64)});
+        raw["rooms"] = json!([{
+            "name": "hall", "inside": solid_box, "decay": 1.2, "wet": 0.35
+        }]);
+        assert_eq!(
+            crate::Scene::read("scene.json", &raw.to_string()).unwrap_err().code,
+            "sound.room_open"
+        );
+        // Scene sound settings object validates bounds and room exit range.
+        raw["rooms"] = json!([]);
+        raw["objects"][2]["build"] = json!({"kind": "solid"});
+        raw["sound"] = json!({"wall_gain_db": -18.0, "voice_hold_db": 4.0, "ray_spread_m": 0.4, "room_exit_near_m": 2.0, "room_exit_far_m": 15.0});
+        assert!(crate::Scene::read("scene.json", &raw.to_string()).is_ok());
+        raw["sound"] = json!({"room_exit_near_m": 10.0, "room_exit_far_m": 5.0});
+        assert_eq!(
+            crate::Scene::read("scene.json", &raw.to_string()).unwrap_err().code,
+            "sound.bad_setting"
+        );
+        raw["sound"] = json!({"wall_gain_db": 10.0});
+        assert_eq!(
+            crate::Scene::read("scene.json", &raw.to_string()).unwrap_err().code,
+            "sound.bad_setting"
+        );
     }
 }

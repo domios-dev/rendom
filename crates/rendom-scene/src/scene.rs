@@ -230,6 +230,8 @@ pub struct Scene {
     /// Film script files in execution order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scripts: Vec<Script>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound: Option<crate::SoundSettings>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sounds: Vec<crate::Sound>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

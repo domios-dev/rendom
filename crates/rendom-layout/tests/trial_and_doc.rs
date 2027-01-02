@@ -474,6 +474,7 @@ fn convert_trial_rel_to_final(raw_json: &str) -> LayoutScene {
         light_zones: Vec::new(),
         acts: Vec::new(),
         scripts: Vec::new(),
+        sound: None,
         sounds: Vec::new(),
         buses: Vec::new(),
         rooms: Vec::new(),
