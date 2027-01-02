@@ -20,7 +20,8 @@ use crate::spec::{
     CameraSpec, LayoutGroup, LayoutObject, LayoutScene, ParsedCamera, ShotCamera, SizeValue,
 };
 use crate::surface::{
-    SurfaceSampler, entity_has_surface, entity_surface_height_at, resolve_entity_surface_z,
+    PlacementTop, SurfaceSampler, entity_has_surface, entity_surface_height_at, placement_tops,
+    resolve_entity_surface_z,
 };
 use rendom_core::math::{rotate, rotate_back};
 use rendom_core::{Column, Error, Failure, Name, Strikes, When};
@@ -211,13 +212,14 @@ pub fn solve_with_surfaces(
     solve_layout(layout, strikes, surfaces, None)
 }
 
-/// Solve with the unrounded top elevations used by layout's box supports.
+/// Solve with the box and sampled surface elevations used by placement.
 pub fn solve_with_placement_tops(
     layout: &LayoutScene,
     strikes: &Strikes,
-) -> Result<(SolvedLayout, BTreeMap<Name, f64>), Error> {
+    surfaces: Option<&dyn SurfaceSampler>,
+) -> Result<(SolvedLayout, BTreeMap<Name, PlacementTop>), Error> {
     let mut tops = BTreeMap::new();
-    let solved = solve_layout(layout, strikes, None, Some(&mut tops))?;
+    let solved = solve_layout(layout, strikes, surfaces, Some(&mut tops))?;
     Ok((solved, tops))
 }
 
@@ -225,7 +227,7 @@ fn solve_layout(
     layout: &LayoutScene,
     strikes: &Strikes,
     surfaces: Option<&dyn SurfaceSampler>,
-    mut placement_tops: Option<&mut BTreeMap<Name, f64>>,
+    tops: Option<&mut BTreeMap<Name, PlacementTop>>,
 ) -> Result<SolvedLayout, Error> {
     let mut errors: Vec<Error> = Vec::new();
     if layout.schema != SCHEMA {
@@ -366,6 +368,10 @@ fn solve_layout(
         )?;
     }
 
+    if let Some(tops) = tops {
+        *tops = placement_tops(&obj_map, &group_members, &sizes, &centres, surfaces);
+    }
+
     // Assemble plain `rendom_scene::Scene`, synthesizing default looks where needed.
     let default_look_name = Name::new("default").expect("valid literal name");
     let mut looks = layout.looks.clone();
@@ -389,10 +395,6 @@ fn solve_layout(
         };
         let c = centres[&o.name];
         let s = sizes[&o.name];
-        if let Some(tops) = &mut placement_tops {
-            let half = world_half_extents(s, o.yaw, o.pitch, o.roll);
-            tops.insert(o.name.clone(), c[2] + half[2]);
-        }
         let mut build = o.build.clone();
         // When a Build::Copies object stands `on` a sculpted surface, follow the real surface
         // height under each copy row's own world (x, y). Flat supports have zero delta.

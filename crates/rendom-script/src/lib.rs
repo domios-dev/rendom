@@ -25,7 +25,7 @@ mod edit;
 mod space;
 mod vm;
 
-pub use edit::{Edit, prepare_edit};
+pub use edit::{Edit, prepare_edit, prepare_edit_with_solver};
 use rendom_core::{Error, Strikes};
 use rendom_store::SceneOp;
 use serde_json::Value;

@@ -59,6 +59,80 @@ pub trait SurfaceSampler {
     fn height_at(&self, target: &SurfaceTarget<'_>, x: f64, y: f64) -> Option<f64>;
 }
 
+/// Top used by placement, before world coordinates are rounded for drawing.
+pub struct PlacementTop {
+    /// Bounding box fallback elevation.
+    pub box_z: f64,
+    /// Surface elevation at the centre, if the sampler hit it there.
+    pub sampled_z: Option<f64>,
+    /// A box placed elsewhere on this support may have to sample a different elevation.
+    pub sculpted: bool,
+}
+
+pub(crate) fn placement_tops(
+    objects: &BTreeMap<Name, &LayoutObject>,
+    groups: &BTreeMap<Name, Vec<Name>>,
+    sizes: &BTreeMap<Name, [f64; 3]>,
+    centres: &BTreeMap<Name, [f64; 3]>,
+    sampler: Option<&dyn SurfaceSampler>,
+) -> BTreeMap<Name, PlacementTop> {
+    let bounds: BTreeMap<_, _> = objects
+        .iter()
+        .map(|(name, object)| {
+            let centre = centres[name];
+            let half = world_half_extents(sizes[name], object.yaw, object.pitch, object.roll);
+            let low = std::array::from_fn::<_, 3, _>(|axis| centre[axis] - half[axis]);
+            let high = std::array::from_fn::<_, 3, _>(|axis| centre[axis] + half[axis]);
+            (name, (low, high))
+        })
+        .collect();
+    objects
+        .keys()
+        .chain(groups.keys())
+        .filter_map(|name| {
+            let members = groups
+                .get(name)
+                .map(Vec::as_slice)
+                .unwrap_or(std::slice::from_ref(name));
+            let mut low = [f64::INFINITY; 3];
+            let mut high = [f64::NEG_INFINITY; 3];
+            for member in members {
+                let (lo, hi) = bounds[member];
+                for axis in 0..3 {
+                    low[axis] = low[axis].min(lo[axis]);
+                    high[axis] = high[axis].max(hi[axis]);
+                }
+            }
+            if members.is_empty() {
+                return None;
+            }
+            let surface = sampler.filter(|sampler| {
+                entity_has_surface(name, objects, groups, sizes, centres, *sampler)
+            });
+            let sampled_z = surface.and_then(|sampler| {
+                entity_surface_height_at(
+                    name,
+                    objects,
+                    groups,
+                    sizes,
+                    centres,
+                    sampler,
+                    f64::midpoint(low[0], high[0]),
+                    f64::midpoint(low[1], high[1]),
+                )
+            });
+            Some((
+                name.clone(),
+                PlacementTop {
+                    box_z: high[2],
+                    sampled_z,
+                    sculpted: surface.is_some(),
+                },
+            ))
+        })
+        .collect()
+}
+
 /// True if `entity` (an object or any member of a group) is a sculpted surface according to `sampler`.
 pub(crate) fn entity_has_surface(
     entity: &Name,

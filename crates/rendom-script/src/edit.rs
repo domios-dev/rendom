@@ -1,10 +1,12 @@
 use crate::Source;
 use crate::space::{self, Point, Space};
 use crate::vm::{Limits, Work, charge, current_line, finite, refused, run, strict};
-use mlua::{AnyUserData, Lua, MetaMethod, Table, UserData, UserDataMethods, Value};
-use rendom_core::{Digest, Error, Strikes, random};
+use mlua::{AnyUserData, LightUserData, Lua, MetaMethod, Table, UserData, UserDataMethods, Value};
+use rendom_core::{Digest, Error, Name, Strikes, random};
+use rendom_layout::surface::PlacementTop;
 use rendom_layout::{
-    LayoutScene, nearest_names, object_world_box, solve_with_placement_tops, world_box_aabb,
+    LayoutScene, SolvedLayout, nearest_names, object_world_box, solve_with_placement_tops,
+    world_box_aabb,
 };
 use rendom_store::{SceneOp, add_item, get_path, set_path, unset_path, validate_entity_name};
 use serde_json::{Value as Json, json};
@@ -131,7 +133,7 @@ impl Edit {
                     .unwrap_or(1);
                 return Err(refused(
                     "script.not_same_twice",
-                    "two runs produced different edits here. If you walked a table keyed by things, use their names as keys.",
+                    "two runs produced different edits here. When walking tables, use names or numbers as keys.",
                 ).at(file, line as u32));
             }
         }
@@ -164,15 +166,34 @@ pub fn prepare_edit(
     strikes: &Strikes,
     untrusted: bool,
 ) -> Result<Edit, Error> {
-    let first = execute(source, scene, strikes, untrusted)?;
-    let second = execute(source, scene, strikes, untrusted)?;
+    let strikes = strikes.clone();
+    prepare_edit_with_solver(source, scene, untrusted, move |scene| {
+        let layout: LayoutScene = serde_json::from_value(scene.clone())
+            .map_err(|error| refused("script.run", format!("cannot read boxes: {error}")))?;
+        solve_with_placement_tops(&layout, &strikes, None)
+    })
+}
+
+type Placement = (SolvedLayout, BTreeMap<Name, PlacementTop>);
+type Solve = dyn Fn(&Json) -> Result<Placement, Error>;
+
+/// Run twice, using the caller's layout and surface resolution for placement queries.
+pub fn prepare_edit_with_solver(
+    source: &Source<'_>,
+    scene: &Json,
+    untrusted: bool,
+    solve: impl Fn(&Json) -> Result<Placement, Error> + 'static,
+) -> Result<Edit, Error> {
+    let solve: Rc<Solve> = Rc::new(solve);
+    let first = execute(source, scene, untrusted, solve.clone())?;
+    let second = execute(source, scene, untrusted, solve)?;
     first.compare(&second, source.file)?;
     Ok(first)
 }
 
 struct State {
     scene: Json,
-    strikes: Strikes,
+    solve: Rc<Solve>,
     tops: Option<BTreeMap<String, Top>>,
     edit: Edit,
     edit_bytes: usize,
@@ -181,7 +202,20 @@ struct State {
 #[derive(Clone, Copy)]
 struct Top {
     point: Point,
-    support_z: f64,
+    // Sculpted supports must be solved at the new box's (x, y).
+    support_z: Option<f64>,
+}
+
+impl Top {
+    fn from_placement(mut point: Point, placement: &PlacementTop) -> Self {
+        if let Some(z) = placement.sampled_z {
+            point[2] = z;
+        }
+        Self {
+            point,
+            support_z: (!placement.sculpted).then_some(placement.box_z),
+        }
+    }
 }
 
 type Shared = Rc<RefCell<State>>;
@@ -243,12 +277,9 @@ impl State {
     fn top(&mut self, lua: &Lua, name: &str) -> mlua::Result<Point> {
         if self.tops.is_none() {
             Work::Rows.charge(lua, self.scene["objects"].as_array().map_or(0, Vec::len))?;
-            let layout: LayoutScene =
-                serde_json::from_value(self.scene.clone()).map_err(|error| {
-                    script_error("script.run", format!("cannot read boxes: {error}"))
-                })?;
             let (solved, placement_tops) =
-                solve_with_placement_tops(&layout, &self.strikes).map_err(mlua::Error::external)?;
+                (self.solve)(&self.scene).map_err(mlua::Error::external)?;
+            Work::Rows.charge(lua, solved.scene.objects.len())?;
             let bounds: BTreeMap<_, _> = solved
                 .scene
                 .objects
@@ -264,34 +295,30 @@ impl State {
                     let [x, y, _] = middle.map(f64::from);
                     (
                         name.to_string(),
-                        Top {
-                            point: [x, y, high[2]],
-                            support_z: placement_tops[name],
-                        },
+                        Top::from_placement([x, y, high[2]], &placement_tops[name]),
                     )
                 })
                 .collect();
             for (group, members) in &solved.group_members {
+                let Some(placement) = placement_tops.get(group) else {
+                    continue;
+                };
                 let mut low = [f64::INFINITY; 3];
                 let mut high = [f64::NEG_INFINITY; 3];
-                let mut support_z = f64::NEG_INFINITY;
                 for member in members {
                     if let Some(&(_, (lo, hi))) = bounds.get(member) {
                         for axis in 0..3 {
                             low[axis] = low[axis].min(lo[axis]);
                             high[axis] = high[axis].max(hi[axis]);
                         }
-                        support_z = support_z.max(placement_tops[member]);
                     }
                 }
-                if support_z.is_finite() {
-                    let point = [
-                        f64::midpoint(low[0], high[0]),
-                        f64::midpoint(low[1], high[1]),
-                        high[2],
-                    ];
-                    tops.insert(group.to_string(), Top { point, support_z });
-                }
+                let point = [
+                    f64::midpoint(low[0], high[0]),
+                    f64::midpoint(low[1], high[1]),
+                    high[2],
+                ];
+                tops.insert(group.to_string(), Top::from_placement(point, placement));
             }
             self.tops = Some(tops);
         }
@@ -349,7 +376,7 @@ fn added_box_top(item: &Json, tops: &BTreeMap<String, Top>) -> Option<Top> {
     let height = item["size"][2].as_f64()?;
     let [x, y] = [item["at"][0].as_f64()?, item["at"][1].as_f64()?];
     let z = if let Some(on) = item["on"].as_str() {
-        tops.get(on)?.support_z + 0.5 * height + item["lift"].as_f64().unwrap_or_default()
+        tops.get(on)?.support_z? + 0.5 * height + item["lift"].as_f64().unwrap_or_default()
     } else {
         item["at"].get(2)?.as_f64()?
     };
@@ -360,19 +387,19 @@ fn added_box_top(item: &Json, tops: &BTreeMap<String, Top>) -> Option<Top> {
     ];
     Some(Top {
         point,
-        support_z: z + 0.5 * height,
+        support_z: Some(z + 0.5 * height),
     })
 }
 
 fn execute(
     source: &Source<'_>,
     scene: &Json,
-    strikes: &Strikes,
     untrusted: bool,
+    solve: Rc<Solve>,
 ) -> Result<Edit, Error> {
     let state = Rc::new(RefCell::new(State {
         scene: scene.clone(),
-        strikes: strikes.clone(),
+        solve,
         tops: None,
         edit_bytes: 0,
         edit: Edit {
@@ -395,8 +422,9 @@ fn execute(
                 Ok(random::unit(random::of_sample(seed, 0, [x, y], 0, 0)))
             })?,
         )?;
-        install_scene(lua, env, state.clone())?;
-        install_places(lua, env, state.clone())
+        let things = lua.create_table()?;
+        install_scene(lua, env, state.clone(), things.clone())?;
+        install_places(lua, env, state.clone(), things)
     })?;
     Ok(Rc::try_unwrap(state)
         .unwrap_or_else(|_| unreachable!("the VM has been dropped"))
@@ -464,77 +492,81 @@ fn glob(pattern: &str, word: &str) -> bool {
     true
 }
 
-#[derive(Clone)]
-struct Thing {
-    name: String,
-    state: Shared,
+fn thing_name(things: &Table, thing: LightUserData) -> mlua::Result<mlua::String> {
+    things
+        .raw_get::<Option<mlua::String>>(thing.0.addr())?
+        .ok_or_else(|| script_error("script.run", "give a thing from scene.find"))
 }
 
-impl UserData for Thing {
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_meta_method(MetaMethod::Index, |lua, this, key: String| {
-            if key == "name" {
-                return Ok(Value::String(lua.create_string(&this.name)?));
-            }
-            if key == "top" {
-                let at = this.state.borrow_mut().top(lua, &this.name)?;
-                return Ok(Value::Table(lua.create_sequence_from(at)?));
-            }
-            let value = this.state.borrow().entity(lua, &this.name)?;
-            match value.get(&key) {
-                Some(value) => to_lua(lua, value, &mut 0),
-                None if OBJECT_FIELDS.contains(&key.as_str()) => Ok(match key.as_str() {
-                    "yaw" | "pitch" | "roll" | "lift" | "sink" | "gap" => Value::Integer(0),
-                    "casts" => Value::Boolean(true),
-                    "hidden" => Value::Boolean(false),
-                    "seen" => Value::String(lua.create_string("both")?),
-                    "look" => {
-                        Value::String(lua.create_string(if value["build"]["kind"] == "mesh" {
-                            "mesh_colours"
-                        } else {
-                            "default"
-                        })?)
-                    }
-                    _ => Value::Nil,
-                }),
-                None => unknown(
-                    "thing field",
-                    &key,
-                    value
-                        .as_object()
-                        .into_iter()
-                        .flat_map(|m| m.keys())
-                        .map(String::as_str)
-                        .chain(["name", "top"])
-                        .chain(OBJECT_FIELDS.iter().copied()),
-                ),
-            }
-        });
+fn thing_field(lua: &Lua, state: &Shared, name: &mlua::String, key: &str) -> mlua::Result<Value> {
+    if key == "name" {
+        return Ok(Value::String(name.clone()));
+    }
+    let name = name.to_str()?;
+    if key == "top" {
+        let at = state.borrow_mut().top(lua, &name)?;
+        return Ok(Value::Table(lua.create_sequence_from(at)?));
+    }
+    let value = state.borrow().entity(lua, &name)?;
+    match value.get(key) {
+        Some(value) => to_lua(lua, value, &mut 0),
+        None if OBJECT_FIELDS.contains(&key) => Ok(match key {
+            "yaw" | "pitch" | "roll" | "lift" | "sink" | "gap" => Value::Integer(0),
+            "casts" => Value::Boolean(true),
+            "hidden" => Value::Boolean(false),
+            "seen" => Value::String(lua.create_string("both")?),
+            "look" => Value::String(lua.create_string(if value["build"]["kind"] == "mesh" {
+                "mesh_colours"
+            } else {
+                "default"
+            })?),
+            _ => Value::Nil,
+        }),
+        None => unknown(
+            "thing field",
+            key,
+            value
+                .as_object()
+                .into_iter()
+                .flat_map(|m| m.keys())
+                .map(String::as_str)
+                .chain(["name", "top"])
+                .chain(OBJECT_FIELDS.iter().copied()),
+        ),
     }
 }
 
-fn install_scene(lua: &Lua, env: &Table, state: Shared) -> mlua::Result<()> {
+fn install_scene(lua: &Lua, env: &Table, state: Shared, things: Table) -> mlua::Result<()> {
     let scene = lua.create_table()?;
+    let fields = lua.create_table()?;
+    let field_names = things.clone();
+    let field_state = state.clone();
+    fields.raw_set(
+        "__index",
+        lua.create_function(move |lua, (thing, key): (LightUserData, String)| {
+            thing_field(lua, &field_state, &thing_name(&field_names, thing)?, &key)
+        })?,
+    )?;
+    fields.set_readonly(true);
+    lua.set_type_metatable::<LightUserData>(Some(fields));
     let find_state = state.clone();
-    let things = lua.create_table()?;
     scene.set(
         "find",
         lua.create_function(move |lua, pattern: mlua::String| {
             let names = find_state.borrow().find(lua, &pattern.to_str()?)?;
             let mut found = Vec::with_capacity(names.len());
             for name in names {
-                let thing = match things.raw_get::<Option<AnyUserData>>(name.as_str())? {
-                    Some(thing) => thing,
+                let number = match things.raw_get::<Option<usize>>(name.as_str())? {
+                    Some(number) => number,
                     None => {
-                        let thing = lua.create_userdata(Thing {
-                            name: name.clone(),
-                            state: find_state.clone(),
-                        })?;
-                        things.raw_set(name, thing.clone())?;
-                        thing
+                        let number = things.raw_len() + 1;
+                        things.raw_set(number, name.as_str())?;
+                        things.raw_set(name, number)?;
+                        number
                     }
                 };
-                found.push(thing);
+                // Luau hashes the pointer bits. These are VM-local ordinals, never addresses.
+                found.push(LightUserData(std::ptr::without_provenance_mut(number)));
             }
             lua.create_sequence_from(found)
         })?,
@@ -984,7 +1016,7 @@ fn count(value: Value) -> mlua::Result<usize> {
     Ok(count)
 }
 
-fn install_places(lua: &Lua, env: &Table, state: Shared) -> mlua::Result<()> {
+fn install_places(lua: &Lua, env: &Table, state: Shared, things: Table) -> mlua::Result<()> {
     env.set("space", lua.create_function(|_, opts: Table| local(&opts))?)?;
     env.set(
         "ring",
@@ -1062,7 +1094,7 @@ fn install_places(lua: &Lua, env: &Table, state: Shared) -> mlua::Result<()> {
         lua.create_function(move |lua, which: Value| {
             let name = match which {
                 Value::String(name) => name.to_str()?.to_owned(),
-                Value::UserData(thing) => thing.borrow::<Thing>()?.name.clone(),
+                Value::LightUserData(thing) => thing_name(&things, thing)?.to_str()?.to_owned(),
                 _ => return Err(script_error("script.run", "give a thing or its name")),
             };
             Ok(Space {
@@ -1218,7 +1250,7 @@ mod tests {
     fn repeat_mismatch_points_to_first_differing_edit() {
         let run = |value| {
             let text = format!("scene.set('post_01.yaw', 5)\n\nscene.set('post_02.yaw', {value})");
-            execute(&source(&text), &fixture(), &Strikes::default(), false).unwrap()
+            prepare_edit(&source(&text), &fixture(), &Strikes::default(), false).unwrap()
         };
         let first = run(1);
         first.compare(&run(1), "lamps.luau").unwrap();

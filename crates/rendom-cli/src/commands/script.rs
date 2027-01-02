@@ -197,8 +197,14 @@ fn run(words: &Words, checking: bool) -> Result<(Value, Vec<String>), Error> {
     );
     for attempt in 1..=TRIES {
         let (rev, scene) = store.load().map_err(|error| of_store(error).at(file, 1))?;
-        let edit =
-            rendom_script::prepare_edit(&source, &scene, &strikes, words.has("--untrusted"))?;
+        let solve_path = path.clone();
+        let solve_strikes = strikes.clone();
+        let edit = rendom_script::prepare_edit_with_solver(
+            &source,
+            &scene,
+            words.has("--untrusted"),
+            move |scene| crate::load::script_placement(scene, &solve_path, &solve_strikes),
+        )?;
         let options = MutateOptions {
             expect_rev: Some(rev),
             dry_run,
