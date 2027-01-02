@@ -278,9 +278,12 @@ StructuredBuffer<Cluster> clusters;
 #if EDGE_PASS
 StructuredBuffer<uint> edge_counter;
 StructuredBuffer<uint> edge_pixels;
+#if !AREA_SAMPLE_PASS
 RWStructuredBuffer<float3> out_light;
+#endif
 #else
 StructuredBuffer<uint> msaa_meta;
+#if !AREA_SAMPLE_PASS
 StructuredBuffer<float3> edge_light;
 #if POINTS
 StructuredBuffer<uint> dust_low;
@@ -311,6 +314,7 @@ void writePrimaryPixel(uint2 pixel, uint at, uint meta, float3 c)
     mean_image[pixel] = float4(c, 1.0);
     if ((sparams.edge_mode & 1u) != 0u) linear_out[at] = c;
 }
+#endif
 #endif
 
 #if MESHES
@@ -848,6 +852,111 @@ void indirectAt(uint2 pixel, Hit h, out float3 sky, out float coverage)
     }
 }
 
+#if SOFT_SHADOWS
+float2 receiverAreaLight(Hit h, uint2 pixel, Skin k, float3 view, Far key,
+                         bool has_albedo, bool need_rim_light, uint packed_face)
+{
+    bool want_lamps = frame.lamps > 0u && (has_albedo || need_rim_light || FILM_LIGHT ||
+        any(mirrored(k.mirror, saturate(dot(k.normal, view)), k.roughness) > 1e-5));
+    float3 lamp_from = off_surface(h, 0.0, h.normal);
+    // Evaluate both soft-shadow emitter slots (key and/or small area lamps) at one shared
+    // areaShadow call site so the driver only inlines the 12-tap cone loop once.
+    float2 area_lit = float2(0.0);
+    for (uint slot = 0u; slot < 2u; slot++)
+    {
+        uint who = slot == 0u ? sparams.soft_shadows.x : sparams.soft_shadows.y;
+        if (who == NONE) continue;
+        float3 af = float3(0.0);
+        float3 aw = float3(0.0);
+        float aend = 0.0;
+        float aslope = 0.0;
+        bool active = false;
+        if (who == AREA_KEY)
+        {
+            Far l = key;
+            if (l.strength > 0.0)
+            {
+                aw = way_of(l);
+                bool facing = dot(h.normal, aw) > 0.0 && pool_of(l, h.place) > 0.0;
+                if (facing && (has_albedo || l.draw > 0.0 || FILM_LIGHT))
+                {
+                    af = off_surface(h, 0.0, aw);
+                    aend = FARTHEST;
+                    aslope = tan(radians(0.5 * l.size));
+                    active = true;
+                }
+            }
+        }
+        else if (want_lamps && frame.lamps <= 8u && who < frame.lamps)
+        {
+            float live_scale = 1.0;
+#if USE_LIGHT_GRID
+            if (lgIsLampBaked(who)) live_scale = 1.0 - sampleLightGridSurface(h.place, k.normal, view).coverage;
+#endif
+            Lamp l = lamps[who];
+            if (live_scale > 1e-4 && any(l.power > 1e-5))
+            {
+                float3 to = l.place - lamp_from;
+                float d2 = dot(to, to);
+                float d = sqrt(max(d2, 1e-6));
+                aw = to / d;
+                float nl = dot(h.normal, aw);
+                if (nl > 0.0)
+                {
+                    float3 col = (l.power * live_scale) / (PI * max(d2, l.radius * l.radius + 1e-4));
+                    bool emit_ok = true;
+                    if (any(l.across != 0.0))
+                    {
+                        float3 pn = normalize(cross(l.across, l.along));
+                        float emit = l.thick < 0.0 ? max(dot(pn, -aw), 0.0) : abs(dot(pn, aw));
+                        if (emit <= 0.0) emit_ok = false;
+                        else col *= emit;
+                    }
+                    bool rim_nl = need_rim_light && nl > -0.85;
+                    if (emit_ok && brightness(col) * (rim_nl ? 1.0 : max(nl, 0.0)) >= 1e-4)
+                    {
+                        af = lamp_from;
+                        aend = d;
+                        aslope = l.radius / d;
+                        active = true;
+                    }
+                }
+            }
+        }
+        if (active)
+            area_lit[slot] = areaShadow(h, pixel, slot, af, aw, aend, aslope, packed_face);
+    }
+    return area_lit;
+}
+#endif
+
+bool foliageCoversReceiver(uint2 pixel, uint at)
+{
+#if FOLIAGE_COVERAGE
+    if ((sparams.edge_mode & FOLIAGE_COVERAGE_FLAG) != 0u)
+    {
+        float fol_d = foliageViewDepth(foliage_depth.Load(int3(pixel, 0)), foliage_cam.z_near);
+        if (fol_d < 1e30)
+        {
+#if EDGE_PASS
+            FastHit receiver = primary_hits[pixel.y * frame.size.x + pixel.x];
+#else
+            FastHit receiver = hits[at];
+#endif
+            return fol_d < foliageSceneDepth(foliage_cam, receiver.place, receiver.distance);
+        }
+    }
+#endif
+    return false;
+}
+
+#if AREA_SAMPLE_PASS
+#include "receiver_area_pass.slang"
+#else
+#if SOFT_SHADOWS && SEPARATE_AREA
+StructuredBuffer<float2> receiver_area;
+#endif
+
 #if EDGE_PASS
 [shader("compute")] [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -867,30 +976,16 @@ void main(uint3 id : SV_DispatchThreadID)
     uint meta = msaa_meta[at];
     Ray ray = fastPrimaryRay(pixel, meta);
 #endif
-#if FOLIAGE_COVERAGE
-    if ((sparams.edge_mode & FOLIAGE_COVERAGE_FLAG) != 0u)
+    if (foliageCoversReceiver(pixel, at))
     {
-        float fol_d = foliageViewDepth(foliage_depth.Load(int3(pixel, 0)), foliage_cam.z_near);
-        if (fol_d < 1e30)
-        {
+        // The foliage composite replaces the entire pixel after MSAA resolve.
 #if EDGE_PASS
-            FastHit receiver = primary_hits[pixel.y * frame.size.x + pixel.x];
+        out_light[at] = float3(0.0);
 #else
-            FastHit receiver = hits[at];
+        mean_image[pixel] = float4(0.0);
 #endif
-            if (fol_d < foliageSceneDepth(foliage_cam, receiver.place, receiver.distance))
-            {
-                // The foliage composite replaces the entire pixel after MSAA resolve.
-#if EDGE_PASS
-                out_light[at] = float3(0.0);
-#else
-                mean_image[pixel] = float4(0.0);
-#endif
-                return;
-            }
-        }
+        return;
     }
-#endif
     running = true;
     LookStage st = stage[0];
     float hit_dist = hits[at].distance;
@@ -954,73 +1049,11 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 lamp_from = off_surface(h, 0.0, h.normal);
 
 #if SOFT_SHADOWS
-    // Evaluate both soft-shadow emitter slots (key and/or small area lamps) at one shared
-    // areaShadow call site so the driver only inlines the 12-tap cone loop once.
-    float area_lit[2] = { 0.0, 0.0 };
-    for (uint slot = 0u; slot < 2u; slot++)
-    {
-        uint who = slot == 0u ? sparams.soft_shadows.x : sparams.soft_shadows.y;
-        if (who == NONE) continue;
-        float3 af = float3(0.0);
-        float3 aw = float3(0.0);
-        float aend = 0.0;
-        float aslope = 0.0;
-        bool active = false;
-        if (who == AREA_KEY)
-        {
-            Far l = far_lights[0];
-            if (l.strength > 0.0)
-            {
-                aw = way_of(l);
-                bool facing = dot(h.normal, aw) > 0.0 && pool_of(l, h.place) > 0.0;
-                if (facing && (has_albedo || l.draw > 0.0 || FILM_LIGHT))
-                {
-                    af = off_surface(h, 0.0, aw);
-                    aend = FARTHEST;
-                    aslope = tan(radians(0.5 * l.size));
-                    active = true;
-                }
-            }
-        }
-        else if (want_lamps && frame.lamps <= 8u && who < frame.lamps)
-        {
-            float live_scale = 1.0;
-#if USE_LIGHT_GRID
-            if (lgIsLampBaked(who)) live_scale = 1.0 - lg_direct.coverage;
+#if SEPARATE_AREA
+    float2 area_lit = sparams.soft_shadows.x != NONE ? receiver_area[at] : float2(0.0);
+#else
+    float2 area_lit = receiverAreaLight(h, pixel, k, view, st.key, has_albedo, need_rim_light, packed_face);
 #endif
-            Lamp l = lamps[who];
-            if (live_scale > 1e-4 && any(l.power > 1e-5))
-            {
-                float3 to = l.place - lamp_from;
-                float d2 = dot(to, to);
-                float d = sqrt(max(d2, 1e-6));
-                aw = to / d;
-                float nl = dot(h.normal, aw);
-                if (nl > 0.0)
-                {
-                    float3 col = (l.power * live_scale) / (PI * max(d2, l.radius * l.radius + 1e-4));
-                    bool emit_ok = true;
-                    if (any(l.across != 0.0))
-                    {
-                        float3 pn = normalize(cross(l.across, l.along));
-                        float emit = l.thick < 0.0 ? max(dot(pn, -aw), 0.0) : abs(dot(pn, aw));
-                        if (emit <= 0.0) emit_ok = false;
-                        else col *= emit;
-                    }
-                    bool rim_nl = need_rim_light && nl > -0.85;
-                    if (emit_ok && brightness(col) * (rim_nl ? 1.0 : max(nl, 0.0)) >= 1e-4)
-                    {
-                        af = lamp_from;
-                        aend = d;
-                        aslope = l.radius / d;
-                        active = true;
-                    }
-                }
-            }
-        }
-        if (active)
-            area_lit[slot] = areaShadow(h, pixel, slot, af, aw, aend, aslope, packed_face);
-    }
 #endif
 
     // Key and rim use a center shadow ray. The key can also probe a mesh terminator.
@@ -1635,3 +1668,5 @@ void main(uint3 id : SV_DispatchThreadID)
     }
 #endif
 }
+
+#endif // AREA_SAMPLE_PASS
