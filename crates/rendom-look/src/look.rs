@@ -1215,6 +1215,9 @@ impl<'a> Look<'a> {
             if copy_bits != 0 && matches!(file, "surface" | "light") {
                 s = s.define("COPY_BITS", copy_bits);
             }
+            if film.scene.film.rules == Some(2) && matches!(file, "ask" | "light") {
+                s = s.define("FINAL_RULES_TWO", 1);
+            }
             s
         };
         let resolve_film = |file: &str, look| -> Result<(PathBuf, Module), Error> {
