@@ -16,7 +16,22 @@ const MOST_OCCLUDERS: usize = 6;
 pub(super) struct Hidden {
     mesh: GraphicsPipeline,
     lod: GraphicsPipeline,
-    reduce: Option<(Kernel, Kernel)>,
+    kernels: Option<HiddenKernels>,
+}
+
+struct HiddenKernels {
+    base: Kernel,
+    level: Kernel,
+    meshes: Kernel,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+pub(super) struct MeshTest {
+    pub(super) row: u32,
+    pub(super) first_command: u32,
+    pub(super) command_count: u32,
+    pub(super) pad: u32,
 }
 
 #[repr(C)]
@@ -154,8 +169,10 @@ impl Hidden {
         };
         let mesh = make("fast.hidden.mesh", mesh)?;
         let lod = make("fast.hidden.lod", lod)?;
-        let reduce = if tests_enabled() {
-            let source = shaders.engine("fast/hidden.slang");
+        let kernels = if tests_enabled() {
+            let source = shaders
+                .engine("fast/hidden.slang")
+                .include_dir(rendom_core::SLANG_FOLDER);
             let base = shaders.kernel(
                 &source
                     .clone()
@@ -167,11 +184,54 @@ impl Hidden {
                     .define("HIDDEN_REDUCE_LEVEL", 1)
                     .entry("reduce_level"),
             )?;
-            Some((base, level))
+            let meshes = shaders.kernel(
+                &shaders
+                    .engine("fast/hidden.slang")
+                    .include_dir(rendom_core::SLANG_FOLDER)
+                    .define("HIDDEN_QUERY", 1)
+                    .define("HIDDEN_MESHES", 1)
+                    .entry("cull_meshes"),
+            )?;
+            Some(HiddenKernels {
+                base,
+                level,
+                meshes,
+            })
         } else {
             None
         };
-        Ok(Self { mesh, lod, reduce })
+        Ok(Self { mesh, lod, kernels })
+    }
+
+    pub(super) fn tests_meshes(&self) -> bool {
+        self.kernels.is_some()
+    }
+
+    pub(super) fn cull_meshes(
+        &self,
+        passes: &mut Graph,
+        raster: &RasterData,
+        pyramid: &HiddenPyramid,
+        commands: BufferId,
+        mesh_tests: &[MeshTest],
+    ) {
+        if mesh_tests.is_empty() {
+            return;
+        }
+        let kernels = self
+            .kernels
+            .as_ref()
+            .expect("a recorded pyramid has culling kernels");
+        let buffer = passes.temp_buffer("occlusion mesh tests", size_of_val(mesh_tests) as u64);
+        passes.upload(buffer, mesh_tests);
+        Bind::new(passes, "occlusion mesh counts", &kernels.meshes)
+            .constants("hidden_camera", &pyramid.camera)
+            .read("hidden_depth", pyramid.depth)
+            .read("mesh_tests", buffer)
+            .read("rest", raster.rest)
+            .read("now", raster.now)
+            .update("commands", commands)
+            .threads([mesh_tests.len() as u32 * 64, 1]);
     }
 
     pub(super) fn pyramid(
@@ -181,7 +241,7 @@ impl Hidden {
         cam: &RasterCam,
         size: [u32; 2],
     ) -> Option<HiddenPyramid> {
-        let (base, level) = self.reduce.as_ref()?;
+        let kernels = self.kernels.as_ref()?;
         let mut dims = [size.map(|n| n.div_ceil(8)); 16];
         let mut offsets = [[0u32; 4]; 4];
         let mut levels = 1;
@@ -199,7 +259,7 @@ impl Hidden {
             tiles_x: dims[0][0],
             pad: 0,
         };
-        Bind::new(passes, "occlusion pyramid base", base)
+        Bind::new(passes, "occlusion pyramid base", &kernels.base)
             .constants("reduce", &params)
             .read("occluder_depth", source)
             .write("pyramid", depth)
@@ -213,7 +273,7 @@ impl Hidden {
                 dst_offset: offset(i),
                 pad: [0; 2],
             };
-            Bind::new(passes, "occlusion pyramid levels", level)
+            Bind::new(passes, "occlusion pyramid levels", &kernels.level)
                 .constants("reduce", &params)
                 .update("pyramid", depth)
                 .threads(dims[i]);

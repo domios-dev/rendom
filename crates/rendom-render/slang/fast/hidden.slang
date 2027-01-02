@@ -115,3 +115,54 @@ bool hiddenBox(float3 center, float3 half_extent)
     return hidden_camera.near_z / nearest + 2.0e-6 < depth;
 }
 #endif
+
+#ifdef HIDDEN_MESHES
+import piece;
+
+struct MeshTest
+{
+    uint row;
+    uint first_command;
+    uint command_count;
+    uint pad;
+};
+
+struct IndexedCommand
+{
+    uint index_count;
+    uint instance_count;
+    uint first_index;
+    int vertex_offset;
+    uint first_instance;
+};
+
+StructuredBuffer<MeshTest> mesh_tests;
+StructuredBuffer<PieceRest> rest;
+StructuredBuffer<PieceNow> now;
+RWStructuredBuffer<IndexedCommand> commands;
+groupshared bool occluded;
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cull_meshes(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    MeshTest test = mesh_tests[group.x];
+    if (lane == 0)
+    {
+        PieceNow pose = now[test.row];
+        PieceRest original = rest[test.row];
+        float3 size = pose.size * 0.5;
+        float3 half_extent =
+              abs(rotate(pose.turn, float3(size.x, 0, 0)))
+            + abs(rotate(pose.turn, float3(0, size.y, 0)))
+            + abs(rotate(pose.turn, float3(0, 0, size.z)));
+        occluded = all(size > 0.0) && hiddenBox(pieceMiddle(original, pose), half_extent);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (occluded)
+    {
+        for (uint i = lane; i < test.command_count; i += 64u)
+            commands[test.first_command + i].instance_count = 0u;
+    }
+}
+#endif

@@ -2,6 +2,9 @@
 // (50,000 trees + 1,000,000 grass/fern/understory plants).
 // Emits compact visible instance lists + atomic indirect draw counts with zero CPU loop!
 #include "foliage_common.slang"
+#ifdef HIDDEN_QUERY
+#include "hidden.slang"
+#endif
 
 struct CullParams
 {
@@ -88,6 +91,12 @@ void main(uint3 id : SV_DispatchThreadID)
 
     // 2. Camera frustum cull.
     if (!inFrustum(world_mid, radius * 1.15)) return;
+#ifdef HIDDEN_QUERY
+    // Grass can be widened, and alternate levels may extend beyond the near mesh.
+    // The Rust recorder also requires wind and brush interactions to be inactive.
+    if (sp.branch_meta.z == 0u && sp.lod_counts.y == 0u && sp.lod_counts.z == 0u
+        && sp.impostor_grid.x == 0u && hiddenBox(world_mid, float3(radius))) return;
+#endif
 
     float dist = max(length(world_mid - cam.eye), 0.1);
     float px_diam = (2.0 * radius) / max(dist * cam.pixel_per_m, 1e-6);

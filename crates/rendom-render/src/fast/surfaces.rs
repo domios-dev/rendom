@@ -2,7 +2,7 @@
 
 use super::finish::RenderView;
 use super::foliage::{FastFoliage, FoliageStyleTargets, FoliageTargets};
-use super::hidden::{DepthDraw, Hidden, Occluder};
+use super::hidden::{DepthDraw, Hidden, HiddenPyramid, MeshTest, Occluder};
 use super::kernels::ShaderBatch;
 use super::kernels::{NamedKernels, ShaderName};
 use super::{Bind, FrameData, instances};
@@ -192,6 +192,7 @@ pub(super) struct Surfaces {
 pub(super) struct Rasterized {
     cam: RasterCam,
     vis_ms: rendom_graph::ImageId,
+    pyramid: Option<HiddenPyramid>,
 }
 
 pub(super) struct ResolveInputs<'a> {
@@ -228,6 +229,7 @@ enum SurfaceDispatch {
 }
 
 pub(super) struct SurfaceFrame {
+    pyramid: Option<HiddenPyramid>,
     pub(super) cam: RasterCam,
     pub(super) hits: BufferId,
     pub(super) edge_hits: BufferId,
@@ -955,6 +957,8 @@ impl Surfaces {
                 solid_count: u32,
                 triangle_count: u32,
                 first_corner: u32,
+                solid_cmd: Option<u32>,
+                cut_cmd: Option<u32>,
             },
             LodIndirect {
                 first_draw: u32,
@@ -963,6 +967,8 @@ impl Surfaces {
         }
         let mut mesh_plan: Vec<MeshDrawPlan> = Vec::with_capacity(raster.mesh_draws.len());
         let mut occluders = Vec::new();
+        let mut mesh_tests = Vec::new();
+        let test_meshes = self.hidden.as_ref().is_some_and(Hidden::tests_meshes);
         let mut lod_stats = FastLodStats::default();
         self.lod_cmds_scratch.clear();
         self.lod_meta_scratch.clear();
@@ -1154,6 +1160,14 @@ impl Surfaces {
                     }
                     let added_draws = self.lod_cmds_scratch.len() as u32 - first_draw;
                     if added_draws > 0 {
+                        if test_meshes {
+                            mesh_tests.push(MeshTest {
+                                row: d.row,
+                                first_command: first_draw,
+                                command_count: added_draws,
+                                pad: 0,
+                            });
+                        }
                         if let Some(rest) = occluder_rest
                             && let Some(candidate) = Occluder::new(
                                 &cam,
@@ -1192,12 +1206,49 @@ impl Surfaces {
                     {
                         occluders.push(candidate);
                     }
+                    let mut solid_cmd = None;
+                    let mut cut_cmd = None;
+                    if test_meshes
+                        && d.is_static
+                        && d.triangle_count >= 2048
+                        && self.mesh_rest.contains_key(&d.row)
+                    {
+                        let first_command = self.lod_cmds_scratch.len() as u32;
+                        let mut emit = |first_triangle, count| {
+                            let slot = self.lod_cmds_scratch.len() as u32;
+                            self.lod_cmds_scratch.push(DrawIndexedIndirectCommand {
+                                index_count: count * 3,
+                                instance_count: 1,
+                                first_index: first_triangle * 3,
+                                vertex_offset: 0,
+                                first_instance: 0,
+                            });
+                            // Keep draw indices aligned for the LOD pipeline.
+                            self.lod_meta_scratch.push(MeshletDrawMeta {
+                                row: d.row, first_corner: d.first_corner, first_prim: 0, _pad: 0,
+                            });
+                            slot
+                        };
+                        solid_cmd = (d.solid_count > 0)
+                            .then(|| emit(d.first_triangle, d.solid_count));
+                        cut_cmd = (d.solid_count < d.triangle_count).then(|| {
+                            emit(d.first_triangle + d.solid_count, d.triangle_count - d.solid_count)
+                        });
+                        mesh_tests.push(MeshTest {
+                            row: d.row,
+                            first_command,
+                            command_count: self.lod_cmds_scratch.len() as u32 - first_command,
+                            pad: 0,
+                        });
+                    }
                     mesh_plan.push(MeshDrawPlan::Full {
                         row: d.row,
                         first_triangle: d.first_triangle,
                         solid_count: d.solid_count,
                         triangle_count: d.triangle_count,
                         first_corner: d.first_corner,
+                        solid_cmd,
+                        cut_cmd,
                     });
                 }
             }
@@ -1290,7 +1341,12 @@ impl Surfaces {
 
         let lod_meshlets = raster.lod_meshlets;
         let forest_light = matches!(scene.film.forest, rendom_scene::Forest::Light);
+        let many_copies = self.instances.as_ref().is_some_and(|instances| instances.count() >= 1024)
+            || self.foliage.as_ref().is_some_and(|foliage| foliage.count() >= 1024);
         let pyramid = self.hidden.as_ref().and_then(|hidden| {
+            if hidden.tests_meshes() && self.last_lod_stats.active_triangles < 1_000_000 && !many_copies {
+                return None;
+            }
             let depth = hidden.record(
                 passes,
                 raster,
@@ -1301,6 +1357,12 @@ impl Surfaces {
             )?;
             hidden.pyramid(passes, depth, &cam, size)
         });
+        if let (Some(hidden), Some(pyramid), Some((commands, _))) =
+            (&self.hidden, &pyramid, lod_indirect_bufs)
+        {
+            hidden.cull_meshes(passes, raster, pyramid, commands, &mesh_tests);
+        }
+        let tested_direct_draws = pyramid.and(lod_indirect_bufs);
         let culled_instances = self.instances.as_ref().map(|inst| {
             inst.record_cull(passes, camera, &cam, raster.now, forest_light, pyramid.as_ref())
         });
@@ -1392,6 +1454,8 @@ impl Surfaces {
                         solid_count,
                         triangle_count: _,
                         first_corner,
+                        solid_cmd,
+                        cut_cmd: _,
                     } => {
                         if solid_count == 0 {
                             continue;
@@ -1408,15 +1472,11 @@ impl Surfaces {
                             .read("rest", raster.rest)
                             .read("now", raster.now)
                             .read("mesh_corners", m[3]);
-                        rp = rp.draw_indexed(
-                            draw,
-                            m[2],
-                            first_triangle * 3,
-                            solid_count * 3,
-                            0,
-                            1,
-                            0,
-                        );
+                        rp = if let (Some(slot), Some((commands, _))) = (solid_cmd, tested_direct_draws) {
+                            rp.draw_indexed_indirect(draw, m[2], commands, u64::from(slot) * u64::from(cmd_stride), 1, cmd_stride)
+                        } else {
+                            rp.draw_indexed(draw, m[2], first_triangle * 3, solid_count * 3, 0, 1, 0)
+                        };
                     }
                     MeshDrawPlan::LodIndirect {
                         first_draw,
@@ -1520,6 +1580,8 @@ impl Surfaces {
                             solid_count,
                             triangle_count,
                             first_corner,
+                            cut_cmd,
+                            solid_cmd: _,
                         } = *plan
                             && solid_count < triangle_count
                         {
@@ -1542,15 +1604,11 @@ impl Surfaces {
                                 .read("cut_parts", cp)
                                 .read("cut_uv", cuv)
                                 .read("cut_dots", cd);
-                            rp = rp.draw_indexed(
-                                draw,
-                                m[2],
-                                (first_triangle + solid_count) * 3,
-                                asked * 3,
-                                0,
-                                1,
-                                0,
-                            );
+                            rp = if let (Some(slot), Some((commands, _))) = (cut_cmd, tested_direct_draws) {
+                                rp.draw_indexed_indirect(draw, m[2], commands, u64::from(slot) * u64::from(cmd_stride), 1, cmd_stride)
+                            } else {
+                                rp.draw_indexed(draw, m[2], (first_triangle + solid_count) * 3, asked * 3, 0, 1, 0)
+                            };
                         }
                     }
                 }
@@ -1569,7 +1627,7 @@ impl Surfaces {
         }
         rp.finish();
 
-        Rasterized { cam, vis_ms }
+        Rasterized { cam, vis_ms, pyramid }
     }
 
     pub(super) fn resolve_surfaces(
@@ -1590,7 +1648,7 @@ impl Surfaces {
             stage,
             ..
         } = *data;
-        let Rasterized { cam, vis_ms } = rasterized;
+        let Rasterized { cam, vis_ms, pyramid } = rasterized;
         let RenderView {
             diagnostic,
             has_style,
@@ -1791,6 +1849,7 @@ impl Surfaces {
         };
 
         SurfaceFrame {
+            pyramid,
             cam,
             hits,
             edge_hits,
@@ -1843,6 +1902,7 @@ impl Surfaces {
                     hits,
                     mean_image,
                     style,
+                    pyramid: surfaces.pyramid,
                 },
             );
         }

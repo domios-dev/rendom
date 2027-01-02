@@ -643,6 +643,10 @@ impl BuiltInstances {
 }
 
 impl FastInstances {
+    pub(super) fn count(&self) -> u32 {
+        self.data.total_instances
+    }
+
     /// Contiguous row ranges `(first, end)` owned by GPU culling (skipped by `Now::raster_data_skip`).
     pub(crate) fn owned_rows(&self) -> &[(u32, u32)] {
         &self.data.owned_rows
