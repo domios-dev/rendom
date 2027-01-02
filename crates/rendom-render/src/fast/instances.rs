@@ -100,7 +100,8 @@ struct CellMeta {
     max_height: f32,
     max_xy_diam: f32,
     flags: u32,
-    _pad: [u32; 3],
+    first_chunk: u32,
+    _pad: [u32; 2],
 }
 
 #[repr(C)]
@@ -121,10 +122,8 @@ struct BatchMeta {
     solid_cmd_idx: u32,
     cutout_cmd_idx: u32,
     box_cmd_idx: u32,
-    first_triangle: u32,
-    solid_count: u32,
-    triangle_count: u32,
-    first_corner: u32,
+    first_chunk: u32,
+    chunk_count: u32,
 }
 
 #[repr(C)]
@@ -173,6 +172,7 @@ pub(crate) struct FastInstances {
     k_cells: Kernel,
     k_instances: Kernel,
     k_finalize: Kernel,
+    k_compact: Kernel,
 }
 
 /// Per-frame culled GPU buffers produced by [`FastInstances::record_cull`].
@@ -425,10 +425,8 @@ impl BuiltInstances {
                     solid_cmd_idx: NO_CMD,
                     cutout_cmd_idx: NO_CMD,
                     box_cmd_idx: cmd_idx,
-                    first_triangle: 0,
-                    solid_count: 0,
-                    triangle_count: 0,
-                    first_corner: 0,
+                    first_chunk: 0,
+                    chunk_count: 0,
                 });
             } else {
                 let solid_cmd_idx = if b.solid_count > 0 {
@@ -471,10 +469,8 @@ impl BuiltInstances {
                     solid_cmd_idx: solid_cmd_idx.unwrap_or(NO_CMD),
                     cutout_cmd_idx: cutout_cmd_idx.unwrap_or(NO_CMD),
                     box_cmd_idx: NO_CMD,
-                    first_triangle: b.first_triangle,
-                    solid_count: b.solid_count,
-                    triangle_count: b.triangle_count,
-                    first_corner: b.first_corner,
+                    first_chunk: 0,
+                    chunk_count: 0,
                 });
             }
             base_offset += b.count;
@@ -516,7 +512,14 @@ impl BuiltInstances {
                 i += 1;
             }
             let instance_count = gpu_instances.len() as u32 - first_instance;
-            work_item_cap += instance_count.div_ceil(CHUNK_SIZE);
+            let first_chunk = work_item_cap;
+            let chunk_count = instance_count.div_ceil(CHUNK_SIZE);
+            work_item_cap += chunk_count;
+            let batch = &mut gpu_batches[bidx as usize];
+            if batch.chunk_count == 0 {
+                batch.first_chunk = first_chunk;
+            }
+            batch.chunk_count += chunk_count;
 
             let px = cx.div_euclid(PARENT_CELLS);
             let py = cy.div_euclid(PARENT_CELLS);
@@ -557,7 +560,8 @@ impl BuiltInstances {
                 max_height,
                 max_xy_diam,
                 flags,
-                _pad: [0; 3],
+                first_chunk,
+                _pad: [0; 2],
             });
         }
 
@@ -617,7 +621,8 @@ impl BuiltInstances {
         batch.push("cull_reset", base.clone().define("MODE", 0).entry("cull_reset"));
         batch.push("cull_cells", base.clone().define("MODE", 1).entry("cull_cells"));
         batch.push("cull_instances", base.clone().define("MODE", 2).entry("cull_instances"));
-        batch.push("cull_finalize", base.define("MODE", 3).entry("cull_finalize"));
+        batch.push("cull_finalize", base.clone().define("MODE", 3).entry("cull_finalize"));
+        batch.push("cull_compact", base.define("MODE", 4).entry("cull_compact"));
     }
 
     pub(super) fn finish(self, compiled: &mut NamedKernels) -> FastInstances {
@@ -627,6 +632,7 @@ impl BuiltInstances {
             k_cells: compiled.take("cull_cells"),
             k_instances: compiled.take("cull_instances"),
             k_finalize: compiled.take("cull_finalize"),
+            k_compact: compiled.take("cull_compact"),
         }
     }
 }
@@ -643,7 +649,7 @@ impl FastInstances {
         &self.data.mesh_batches
     }
 
-    /// Dispatches the 4-stage GPU spatial culler (`reset -> 192m/48m cells -> indirect instances -> finalize`).
+    /// Culls copies and compacts visible rows in the resident batch and cell order.
     pub(crate) fn record_cull(
         &self,
         passes: &mut Passes,
@@ -673,14 +679,17 @@ impl FastInstances {
             "copy box indirect cmds",
             u64::from(box_cmd_cap) * size_of::<DrawIndirectCommand>() as u64,
         );
-        let batch_counts = passes.temp_buffer(
-            "copy batch counts",
-            u64::from(d.batch_count.max(1)) * 4,
+        let chunk_bytes = u64::from(d.work_item_cap) * 4;
+        let chunk_counts = passes.temp_buffer("copy chunk counts", chunk_bytes);
+        let chunk_offsets = passes.temp_buffer("copy chunk offsets", chunk_bytes);
+        let chunk_masks = passes.temp_buffer(
+            "copy chunk masks",
+            chunk_bytes * u64::from(CHUNK_SIZE / 32),
         );
         let dispatch_args = passes.temp_buffer("copy cull dispatch args", 16);
         let work_items = passes.temp_buffer(
             "copy cull work items",
-            u64::from(d.work_item_cap) * 16,
+            u64::from(d.work_item_cap) * 20,
         );
         let visible_rows = passes.temp_buffer(
             "copy visible rows",
@@ -692,18 +701,13 @@ impl FastInstances {
         );
         let far_cell_count = passes.temp_buffer("copy far cell count", 16);
 
-        let reset_n = d
-            .batch_count
-            .max(d.mesh_cmd_count)
-            .max(d.box_cmd_count)
-            .max(1);
+        let reset_n = d.mesh_cmd_count.max(d.box_cmd_count).max(1);
         Bind::new(passes, "cull copies reset", &self.k_reset)
             .constants("params", &params)
             .read("init_mesh_cmds", init_mesh_cmds)
             .read("init_box_cmds", init_box_cmds)
             .write("mesh_cmds", mesh_cmds)
             .write("box_cmds", box_cmds)
-            .write("batch_counts", batch_counts)
             .write("dispatch_args", dispatch_args)
             .write("far_cell_count", far_cell_count)
             .threads([reset_n, 1]);
@@ -719,24 +723,35 @@ impl FastInstances {
             .update("far_cell_count", far_cell_count)
             .threads([d.cell_count.max(1), 1]);
 
+        passes.fill(chunk_counts, 0);
         let inst_pass = Bind::new(passes, "cull copies instances", &self.k_instances)
             .constants("params", &params)
             .read("work_items", work_items)
             .read("cell_meta", cell_meta)
-            .read("batches", batches)
             .read("instances", instances)
             .read("now", now)
-            .update("batch_counts", batch_counts)
-            .write("visible_rows", visible_rows);
+            .update("chunk_counts", chunk_counts)
+            .write("chunk_masks", chunk_masks);
         inst_pass.pass.dispatch_indirect(dispatch_args, 0);
 
         Bind::new(passes, "cull copies finalize", &self.k_finalize)
             .constants("params", &params)
             .read("batches", batches)
-            .read("batch_counts", batch_counts)
+            .read("chunk_counts", chunk_counts)
+            .write("chunk_offsets", chunk_offsets)
             .update("mesh_cmds", mesh_cmds)
             .update("box_cmds", box_cmds)
             .threads([d.batch_count.max(1), 1]);
+
+        // Coplanar copies can tie in depth. Keep the instance order fixed for the raster pass.
+        let compact = Bind::new(passes, "compact visible copies", &self.k_compact)
+            .constants("params", &params)
+            .read("work_items", work_items)
+            .read("instances", instances)
+            .read("chunk_offsets", chunk_offsets)
+            .read("chunk_masks", chunk_masks)
+            .write("visible_rows", visible_rows);
+        compact.pass.dispatch_indirect(dispatch_args, 0);
 
         CulledInstances {
             visible_rows,
