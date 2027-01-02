@@ -6,9 +6,10 @@
 //! waking foreign GPU compute process, human return, cancel slip, local STOP file, or shutdown).
 
 use super::guard::{
-    add_allowed_digest, dir_size_bytes, disk_free_gb, enforce_disk_cap, get_proc_cpu_seconds,
-    get_user_idle_s, is_contained_in, is_valid_node_name, is_valid_sha256, load_allowed,
-    query_compute_apps, query_gpu, resolve_contained_args, validate_job_slip,
+    add_allowed_digest, collect_dir_files, dir_size_bytes, disk_free_gb, enforce_disk_cap,
+    get_proc_cpu_seconds, get_user_idle_s, is_contained_in, is_valid_node_name, is_valid_sha256,
+    load_allowed, query_compute_apps, query_gpu, resolve_contained_args, resolve_node_tools_dir,
+    validate_job_slip,
 };
 use super::store::{FarmStore, sha256_file_hex};
 use super::types::{
@@ -58,6 +59,7 @@ struct NodeCtx {
     user_idle_min: f64,
     ignore_user_idle: bool,
     self_exe_sha: String,
+    tools_dir: Option<PathBuf>,
     started_at: f64,
     store: Arc<dyn FarmStore>,
     state: Mutex<LiveState>,
@@ -81,6 +83,14 @@ impl NodeCtx {
     }
     fn shader_cache_dir(&self) -> PathBuf {
         self.root.join("shader-cache")
+    }
+
+    fn protected_paths(&self) -> Vec<PathBuf> {
+        self.tools_dir
+            .as_deref()
+            .filter(|d| is_contained_in(d, &self.root))
+            .map(collect_dir_files)
+            .unwrap_or_default()
     }
 
     fn cached_exes(&self) -> Vec<String> {
@@ -244,7 +254,8 @@ impl NodeCtx {
                     incoming = incoming.saturating_add(sz);
                 }
             }
-            enforce_disk_cap(&self.root, self.max_gb, &[], incoming)?;
+            let protect = self.protected_paths();
+            enforce_disk_cap(&self.root, self.max_gb, &protect, incoming)?;
         }
 
         let mut downloaded = 0usize;
@@ -319,12 +330,14 @@ impl NodeCtx {
             });
         }
         if !self.is_exe_allowed(exe_sha) {
+            let short = &exe_sha[..12.min(exe_sha.len())];
             return Err(Error::new(
                 Failure::Refused,
                 "farm.exe_not_allowed",
-                format!("program digest {} is not in local allowlist", &exe_sha[..12.min(exe_sha.len())]),
+                format!("program digest {exe_sha} is not in local allowlist on {}", self.name),
                 format!(
-                    "approve on this peer with `rendom farm allow add --dir {} --sha {exe_sha}`",
+                    "ask {}'s agent to run: rendom farm allow add --dir {} --sha {exe_sha} --label build-{short}",
+                    self.name,
                     self.root.display()
                 ),
             ));
@@ -343,7 +356,8 @@ impl NodeCtx {
                 "re-submit job",
             )
         })?;
-        enforce_disk_cap(&self.root, self.max_gb, &[], sz)?;
+        let protect = self.protected_paths();
+        enforce_disk_cap(&self.root, self.max_gb, &protect, sz)?;
         if let Some(p) = target.parent() {
             fs::create_dir_all(p).map_err(|e| {
                 Error::new(Failure::Engine, "farm.io", format!("mkdir exes failed: {e}"), "check disk")
@@ -399,6 +413,42 @@ impl NodeCtx {
     }
 
     fn finish_error(&self, slip_key: &str, job_id: &str, status: &str, reason: String, wall_s: f64) {
+        self.finish_error_tails(slip_key, job_id, status, reason, wall_s, String::new(), String::new());
+    }
+
+    fn finish_error_err(
+        &self,
+        slip_key: &str,
+        job_id: &str,
+        command_label: &str,
+        status: &str,
+        err: &Error,
+        wall_s: f64,
+    ) {
+        let env_json = serde_json::json!({
+            "command": command_label,
+            "ok": false,
+            "error": {
+                "code": err.code,
+                "message": err.message,
+                "next": err.next,
+            }
+        })
+        .to_string();
+        self.finish_error_tails(slip_key, job_id, status, err.message.clone(), wall_s, env_json, String::new());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_error_tails(
+        &self,
+        slip_key: &str,
+        job_id: &str,
+        status: &str,
+        reason: String,
+        wall_s: f64,
+        stdout_tail: String,
+        stderr_tail: String,
+    ) {
         let done = DoneManifest {
             job_id: job_id.to_owned(),
             machine: self.name.clone(),
@@ -411,8 +461,8 @@ impl NodeCtx {
             warm_reused: false,
             new_files: 0,
             files: Vec::new(),
-            stdout_tail: String::new(),
-            stderr_tail: String::new(),
+            stdout_tail,
+            stderr_tail,
         };
         if let Ok(body) = serde_json::to_vec(&done) {
             let _ = self.store.put_bytes(&format!("done/{job_id}.json"), &body);
@@ -488,14 +538,13 @@ pub fn run_node(opts: NodeOptions, store: Arc<dyn FarmStore>) -> Result<i32, Err
         let _ = fs::create_dir_all(opts.root.join(sub));
     }
     cleanup_work_on_startup(&opts.root);
-    // Keep RENDOM_CACHE (and optional RENDOM_TOOLS) locked inside our single farm folder.
+    let resolved_tools = resolve_node_tools_dir(&opts.root, opts.tools_dir.as_deref(), Some(&self_exe));
+    // Keep RENDOM_CACHE (and resolved RENDOM_TOOLS) locked inside our single farm folder.
     // SAFETY: set once at node startup before worker threads spawn.
     unsafe {
         std::env::set_var("RENDOM_CACHE", opts.root.join("shader-cache"));
-        if let Some(tdir) = &opts.tools_dir {
-            if is_contained_in(tdir, &opts.root) {
-                std::env::set_var("RENDOM_TOOLS", tdir);
-            }
+        if let Some(tdir) = &resolved_tools {
+            std::env::set_var("RENDOM_TOOLS", tdir);
         }
     }
 
@@ -506,6 +555,7 @@ pub fn run_node(opts: NodeOptions, store: Arc<dyn FarmStore>) -> Result<i32, Err
         user_idle_min: opts.user_idle_min,
         ignore_user_idle: opts.ignore_user_idle,
         self_exe_sha: self_exe_sha.clone(),
+        tools_dir: resolved_tools.clone(),
         started_at: now_secs(),
         store: store.clone(),
         state: Mutex::new(LiveState {
@@ -545,10 +595,14 @@ pub fn run_node(opts: NodeOptions, store: Arc<dyn FarmStore>) -> Result<i32, Err
     let idle_limit = Duration::from_secs_f64((opts.idle_hours * 3600.0).max(60.0));
     let mut last_activity = Instant::now();
 
+    let tools_note = resolved_tools
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "MISSING".into());
     log(
         "farm",
         format!(
-            "warm node {} ready in {} (cap={:.1} GB, idle_exit={:.1}h, self={})",
+            "warm node {} ready in {} (cap={:.1} GB, idle_exit={:.1}h, self={}, tools={tools_note})",
             opts.name,
             opts.root.display(),
             ctx.max_gb,
@@ -556,12 +610,22 @@ pub fn run_node(opts: NodeOptions, store: Arc<dyn FarmStore>) -> Result<i32, Err
             &self_exe_sha[..12]
         ),
     );
+    if resolved_tools.is_none() {
+        log(
+            "farm",
+            format!(
+                "warning: shader compiler not found under {}; uncached shaders will fail with tools.missing",
+                opts.root.display()
+            ),
+        );
+    }
 
     if opts.once {
         ctx.publish_state(None);
         if let Some((slip_key, slip)) = ctx.list_ready_slips().into_iter().next() {
             handle_slip(&ctx, &mut warm_engine, &uploader, slip_key, slip);
-            let _ = enforce_disk_cap(&ctx.root, ctx.max_gb, &[], 0);
+            let protect = ctx.protected_paths();
+            let _ = enforce_disk_cap(&ctx.root, ctx.max_gb, &protect, 0);
         }
     } else {
         while last_activity.elapsed() < idle_limit && !opts.root.join("STOP").exists() {
@@ -573,7 +637,8 @@ pub fn run_node(opts: NodeOptions, store: Arc<dyn FarmStore>) -> Result<i32, Err
             if let Some((slip_key, slip)) = slips.into_iter().next() {
                 last_activity = Instant::now();
                 handle_slip(&ctx, &mut warm_engine, &uploader, slip_key, slip);
-                let _ = enforce_disk_cap(&ctx.root, ctx.max_gb, &[], 0);
+                let protect = ctx.protected_paths();
+                let _ = enforce_disk_cap(&ctx.root, ctx.max_gb, &protect, 0);
             } else {
                 std::thread::sleep(Duration::from_millis(400));
             }
@@ -956,7 +1021,7 @@ fn run_warm_session_chain(
     if let Err(e) = chain_res {
         let (skey, slip_now, _, _) = cur_meta.lock().unwrap().clone();
         ctx.in_flight_slips.lock().unwrap().remove(&skey);
-        ctx.finish_error(&skey, &slip_now.job_id, "failed", e.message, 0.0);
+        ctx.finish_error_err(&skey, &slip_now.job_id, &slip_now.command_label, "failed", &e, 0.0);
     } else {
         let last_jid = {
             let mut s = ctx.state.lock().unwrap();
@@ -1088,7 +1153,14 @@ fn run_pinned_subprocess(
     let exe = match ctx.ensure_pinned_exe(&slip.exe_sha256) {
         Ok(p) => p,
         Err(e) => {
-            ctx.finish_error(&slip_key, &slip.job_id, "failed", e.message, t0.elapsed().as_secs_f64());
+            ctx.finish_error_err(
+                &slip_key,
+                &slip.job_id,
+                &slip.command_label,
+                "failed",
+                &e,
+                t0.elapsed().as_secs_f64(),
+            );
             return;
         }
     };
@@ -1145,6 +1217,9 @@ fn run_pinned_subprocess(
         cmd.env(k, v);
     }
     cmd.env("RENDOM_CACHE", ctx.shader_cache_dir());
+    if let Some(tdir) = &ctx.tools_dir {
+        cmd.env("RENDOM_TOOLS", tdir);
+    }
     cmd.env("RENDOM_FARM_FROZEN", "1");
     cmd.env("TEMP", &tmp_dir);
     cmd.env("TMP", &tmp_dir);
