@@ -1812,6 +1812,13 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
                 assert_eq!(added.code, 0, "{}", added.stdout);
             }
         }
+        if matches!(name, "scene sound set" | "scene sound rm") {
+            let added = run_rendom(
+                &["scene", "sound", "add", "theme", "theme.flac", "bus=music", "--by", "demo"],
+                Some(film.path()),
+            );
+            assert_eq!(added.code, 0, "{}", added.stdout);
+        }
         if name == "scene letters set" {
             // the film of the tests has no words yet
             let words = "scene letters add title text=AUTUMN height=0.8 at=[0,-9,20] hangs=air --by anna";

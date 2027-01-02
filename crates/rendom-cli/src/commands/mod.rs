@@ -92,6 +92,7 @@ pub const GROUPS: &[&[Command]] = &[
     scene::COMMANDS,
     script::COMMANDS,
     scene::ACT_COMMANDS,
+    scene::sound::COMMANDS,
     scene::SCRIPT_COMMANDS,
     act::COMMANDS,
     screen::COMMANDS,

@@ -67,6 +67,14 @@ impl Serialize for Sound {
 }
 
 impl Sound {
+    /// Authored JSON line of each cue, in scene order.
+    pub fn authored_lines(text: &str) -> Vec<u32> {
+        let lines = crate::read::scan_json_lines(text);
+        (0..)
+            .map_while(|index| lines.get(&format!("/sounds/{index}")).copied())
+            .collect()
+    }
+
     /// The cue's start trigger, with the clock default filled in.
     pub fn start(&self) -> Result<SoundStart, Error> {
         match (&self.from, &self.on) {
