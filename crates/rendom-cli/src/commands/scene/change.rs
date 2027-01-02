@@ -1115,6 +1115,7 @@ const SPEED_OF_NEW_FILMS: Option<rendom_scene::Speed> = None;
 fn first_scene(name: &str) -> Value {
     let mut scene = json!({
         "schema": rendom_scene::SCHEMA, "name": name, "frame": [1080, 1920], "seed": 1,
+        "film": {"rules": 2},
         "objects": [{"name": "ground", "class": "stage", "size": [300, 300, 1], "at": [0, 0, -0.5], "look": "earth"}],
         "looks": {
             "earth": {"kind": "material.plain", "values": {"colour": [0.05, 0.05, 0.06], "roughness": 0.7}},

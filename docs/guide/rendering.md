@@ -27,7 +27,11 @@ The graphics card may be busy; a cold first render takes about 15 s (printing `c
 
 `render fast` and `render fast_half` share the raster renderer of `play` and `serve`; add `--video clip.mp4` to pipe straight to MP4. Fast draws lit points in fog and adds their light before bloom; camera and solids sample at shutter open while moving grains still streak. Fast caches prepared meshlets under `RENDOM_CACHE/meshlets` (2 GB limit; set `RENDOM_MESHLET_CACHE_BYTES=0` to disable disk caching).
 
-Fast runs `film.picture` looks (including `gouache`) and volumetric air, and omits mirror reflections, glass transmission, surface depth of field, and multi-bounce light; mirror-only objects and film distance fields are hidden, and unmeshed bounded forms draw as bounds. Use `final` for their full treatment.
+Fast runs `film.picture` looks (including `gouache`) and volumetric air. Under `"film": {"rules": 2}`, its mirrors can see geometry beyond the camera and objects marked to appear only in reflections. New scenes started with `scene new --name` use rules 2. A scene without `film.rules` uses the original Fast shading. Use `final` for surface depth of field, multiple light bounces, and full distance-field rendering.
+
+Fast traces one reflected segment. Use Final for a mirror seen in another mirror or through clear glass. Along the reflected segment, Fast evaluates even fog and small-lamp halos. Patchy fog and local volumes use the camera-path effects in Fast.
+
+For interiors lit by their own lamps, add a `light_zones` entry for the room and run `rendom bake light`. The zone gives directly seen and reflected surfaces the same baked room light and reduces mottling from live diffuse bounce.
 
 ## Picture
 
