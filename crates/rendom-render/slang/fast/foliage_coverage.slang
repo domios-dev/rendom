@@ -1,3 +1,5 @@
+static const uint FOLIAGE_COVERAGE_FLAG = 16u;
+
 struct FoliageCam
 {
     float3 eye;

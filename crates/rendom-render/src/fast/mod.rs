@@ -32,15 +32,15 @@ use crate::error::of_card;
 use crate::frame::outside;
 use crate::names::names;
 use crate::pack_out::PictureOut;
-use crate::parts::{Film, Geometry as _, Moment, Mover, Pieces, World, card_tick};
+use crate::parts::{Film, Geometry as _, Moment, Pieces, World, card_tick};
 use crate::pictures::Pictures;
 use crate::points::{self, FastPoints};
 use crate::quality::Quality;
 use crate::shaders::{Cost, Shaders};
 use crate::simple::geometry::Geometry;
-use crate::simple::mover;
+use crate::simple::mover::FastMovers;
 use crate::values::{COPY_ROWS, Values, buffer_name};
-use rendom_core::{Digest, Error, PieceNow};
+use rendom_core::{Digest, Error};
 use rendom_geometry::{Now, RasterData};
 use rendom_gpu::{Device, Kernel};
 use rendom_graph::{BufferId, Graph as Passes, Id, PassBuilder, Runner};
@@ -183,7 +183,7 @@ pub(crate) struct Fast<'a> {
     runner: Runner,
     world: World,
     values: Values,
-    movers: Vec<Box<dyn Mover>>,
+    movers: FastMovers,
     geometry: Geometry,
     look: Look<'a>,
     surfaces: Surfaces,
@@ -265,7 +265,6 @@ impl<'a> Fast<'a> {
         let baked = rendom_sim::open(scene, film.time, film.folder)?;
         let mut world = World::for_film(&shaders, film)?;
         world.attach(scene, &baked);
-        let movers = mover::movers(&mut shaders, &world, film)?;
         let meshlet_lod = std::env::var_os("RENDOM_FAST_LOD").is_none_or(|v| v != "0");
         let mut geometry = Geometry::new_fast_with_cache(
             &mut shaders,
@@ -279,6 +278,7 @@ impl<'a> Fast<'a> {
                 group.skinned = true;
             }
         }
+        let movers = FastMovers::new(&mut shaders, &world, film)?;
         let bounds = Surfaces::bounds(&world);
         let look_film = rendom_look::Film {
             resolved: Some(film),
@@ -347,8 +347,7 @@ impl<'a> Fast<'a> {
             &shaders,
             &look,
             soft_shadows,
-            shade_features.meshes,
-            shade_features.cuts,
+            shade_features,
             &mut batch,
         );
         let ribbon_sources = Air::volume_sources(&shaders, &look, air_features, &mut batch)?;
@@ -571,17 +570,14 @@ impl<'a> Fast<'a> {
             Preparation::Picture => "pieces now",
             Preparation::ZoneBake => "bake pieces now",
         };
-        let now = passes.temp_buffer(piece_buffer, size_of::<PieceNow>() as u64 * u64::from(rows));
-        passes.fill(now, 0);
+        let now = self.movers.now(passes, piece_buffer, rows);
         let pieces = Pieces {
             rest,
             now,
             rows,
             values: &values_now,
         };
-        for mover in &self.movers {
-            mover.record(passes, pieces, moment)?;
-        }
+        self.movers.record(passes, pieces, moment)?;
         self.geometry.begin(passes, self.film, open, open)?;
         self.geometry
             .set_fast_mode(true, self.mirrors.needs_reflections(preparation));
@@ -728,9 +724,18 @@ impl<'a> Fast<'a> {
                     light_grid: grid.as_ref(),
                 },
             );
-            let area_visibility =
-                self.light
-                    .record_area_shadows(&mut passes, &data, &surfaces, &params);
+            let foliage = {
+                let _phase = start_trace::scope(Phase::Foliage);
+                self.surfaces.record_foliage_draw(&mut passes, &data)
+            };
+            let foliage_coverage = foliage.as_ref().filter(|_| view.can_skip_foliage_covered());
+            let area_visibility = self.light.record_area_shadows(
+                &mut passes,
+                &data,
+                &surfaces,
+                &params,
+                foliage_coverage,
+            );
             let froxels = self.air.record_froxels(
                 &mut passes,
                 air::FroxelInputs {
@@ -741,10 +746,6 @@ impl<'a> Fast<'a> {
                     light_grid: grid.as_ref(),
                 },
             )?;
-            let foliage = {
-                let _phase = start_trace::scope(Phase::Foliage);
-                self.surfaces.record_foliage_draw(&mut passes, &data)
-            };
             self.light.record_shade(
                 &mut passes,
                 light::ShadeInputs {

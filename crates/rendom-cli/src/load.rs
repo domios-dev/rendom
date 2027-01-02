@@ -1082,7 +1082,12 @@ mod tests {
         let laid = Laid::of(&data, &path, &time.strikes).unwrap();
         let report = laid.check();
         assert!(report.errors.iter().all(|error| error.code != "look.unknown"));
-        let warnings: Vec<_> = report.warnings.iter().filter(|warning| warning.code == "look.unknown").collect();
+        // This film has shaders of its own, which may read any channel.
+        assert!(report.warnings.iter().all(|warning| warning.code != "look.unknown"));
+        let mut plain = laid.solved.scene.clone();
+        plain.film.distance = None;
+        plain.looks.values_mut().for_each(|look| look.surface = None);
+        let warnings = rendom_look::authored_track_warnings(&plain);
         assert_eq!(warnings.len(), keys.len());
         for key in keys {
             assert!(warnings.iter().any(|warning| warning.message.contains(key)
