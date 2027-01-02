@@ -34,6 +34,80 @@ pub(super) struct Shown {
     pub age_ms: Option<f64>,
 }
 
+pub(super) enum Output {
+    Window(Swapchain),
+    Software(SoftwareBeat),
+}
+
+impl Output {
+    fn present<G>(
+        &mut self,
+        job: &Present,
+        timed: bool,
+        accept: impl FnOnce() -> Option<(Instant, G)>,
+    ) -> rendom_gpu::Result<PresentOutcome> {
+        match self {
+            Self::Window(swapchain) => swapchain.present_if_current(
+                &job.picture.image, job.size, job.viewport, job.bottom_space,
+                BACKGROUND, timed, accept,
+            ),
+            Self::Software(beat) => {
+                let now = Instant::now();
+                let at = beat.next_at(now);
+                thread::sleep(at.saturating_duration_since(Instant::now()));
+                Ok(match accept() {
+                    Some((at, _guard)) => PresentOutcome::Submitted(at),
+                    None => PresentOutcome::Refused,
+                })
+            }
+        }
+    }
+}
+
+/// A fixed presentation rhythm for tests, free of swapchain and desktop composition waits.
+pub(super) struct SoftwareBeat {
+    hz: u32,
+    interval: Duration,
+    next: Option<Instant>,
+}
+
+impl SoftwareBeat {
+    pub fn from_env() -> Result<Option<Self>, Error> {
+        let Some(value) = std::env::var_os("RENDOM_PLAY_SOFTWARE_HZ") else {
+            return Ok(None);
+        };
+        let hz = match value.to_str() {
+            Some("60") => 60,
+            Some("120") => 120,
+            _ => return Err(Error::new(
+                Failure::Usage,
+                "play.software_hz",
+                "RENDOM_PLAY_SOFTWARE_HZ must be 60 or 120",
+                "Unset it for window playback.",
+            )),
+        };
+        Ok(Some(Self::new(hz)))
+    }
+
+    fn new(hz: u32) -> Self {
+        Self { hz, interval: Duration::from_secs_f64(1.0 / f64::from(hz)), next: None }
+    }
+
+    pub fn hz(&self) -> u32 {
+        self.hz
+    }
+
+    fn next_at(&mut self, now: Instant) -> Instant {
+        let next = self.next.unwrap_or(now);
+        let interval = self.interval.as_nanos();
+        let overdue = now.saturating_duration_since(next).as_nanos();
+        let wait_ns = (interval - overdue % interval) % interval;
+        let at = next.max(now) + Duration::from_nanos(wait_ns as u64);
+        self.next = Some(at + self.interval);
+        at
+    }
+}
+
 #[derive(Default)]
 struct Mailbox {
     next: Option<Present>,
@@ -49,7 +123,7 @@ pub(super) struct Presenter {
 }
 
 impl Presenter {
-    pub fn new(mut swapchain: Swapchain, monitor: Option<Monitor>) -> Result<Self, Error> {
+    pub fn new(mut output: Output, monitor: Option<Monitor>) -> Result<Self, Error> {
         let mail = Arc::new((Mutex::new(Mailbox::default()), Condvar::new()));
         let mailbox = Arc::clone(&mail);
         let (sender, shown) = mpsc::channel();
@@ -104,8 +178,8 @@ impl Presenter {
                     let mut checked_age = None;
                     let timed = job.picture.timing.is_some_and(|timing| timing.slot.is_some() && timing.generation.is_some())
                         && current.is_some_and(|(_, paused, _)| !paused);
-                    let presented = swapchain.present_if_current(
-                        &job.picture.image, job.size, job.viewport, job.bottom_space, BACKGROUND, timed,
+                    let presented = output.present(
+                        &job, timed,
                         || {
                             if timed && !present_plant.is_zero() {
                                 trace::event("present-plant", format_args!("waiting before the last age check"));
@@ -164,7 +238,7 @@ impl Presenter {
                         }
                     }
                 }
-                super::release_on_exit(swapchain);
+                super::release_on_exit(output);
             })
             .map_err(thread_error)?;
         Ok(Self {
@@ -205,6 +279,20 @@ impl Presenter {
             *self.transport.lock().unwrap_or_else(|error| error.into_inner()) = next;
             self.applied.set(next);
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn software_beat_skips_elapsed_refreshes_without_resetting_phase() {
+    for hz in [60, 120] {
+        let mut beat = SoftwareBeat::new(hz);
+        let base = Instant::now();
+        let interval = beat.interval;
+        assert_eq!(beat.next_at(base), base);
+        assert_eq!(beat.next_at(base + interval / 2), base + interval);
+        assert_eq!(beat.next_at(base + interval * 5 + interval / 2), base + interval * 6);
+        assert_eq!(beat.next_at(base + interval * 7), base + interval * 7);
     }
 }
 

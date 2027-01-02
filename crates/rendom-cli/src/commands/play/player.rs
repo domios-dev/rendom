@@ -24,7 +24,7 @@ use super::transport::NextAction;
 use crate::commands::cache::raster::Form;
 
 use super::panels::Panels;
-use super::present::{AGE_LIMIT_MS, Present, Presenter};
+use super::present::{AGE_LIMIT_MS, Output, Present, Presenter, SoftwareBeat};
 use super::sound::{PictureTime, Sound};
 use super::style::look::INFORMATION_MS;
 use super::timeline::{
@@ -843,7 +843,7 @@ fn object_pose_now(
 impl Displayed {
     fn show(
         &mut self,
-        hwnd: window::Hwnd,
+        hwnd: Option<window::Hwnd>,
         native: &mut Panels,
         presenter: &Presenter,
         timeline: &mut Timeline,
@@ -868,12 +868,12 @@ impl Displayed {
         now: Instant,
     ) -> Result<(), Error> {
         presenter.transport(clock.transport_epoch, clock.is_paused(), scene.revision);
-        let size = window::client_size_hwnd(hwnd);
+        let size = hwnd.map_or(self.size, window::client_size_hwnd);
         if size.0 == 0 || size.1 == 0 {
             return Ok(());
         }
         self.size = size;
-        let scale = window::scale_hwnd(hwnd);
+        let scale = hwnd.map_or(self.scale, window::scale_hwnd);
         self.scale = scale;
         self.opacity = input.opacity(
             clock.is_paused(),
@@ -901,7 +901,9 @@ impl Displayed {
             },
         );
         if self.title != title {
-            window::set_title_hwnd(hwnd, &title);
+            if let Some(hwnd) = hwnd {
+                window::set_title_hwnd(hwnd, &title);
+            }
             self.title = title;
         }
         let quality = match self.picture.job.samples {
@@ -1305,7 +1307,9 @@ impl Displayed {
             },
         )?;
         self.layers = overlays;
-        native.show(hwnd, &self.layers)?;
+        if let Some(hwnd) = hwnd {
+            native.show(hwnd, &self.layers)?;
+        }
         self.viewport = viewport;
         self.bottom_space = bottom_space;
         let placement = (self.size, self.viewport, self.bottom_space);
@@ -1637,6 +1641,12 @@ fn from_kept(image: Image, job: Job, form: Form, revision: u64) -> Picture {
 
 pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let _stop = PlayStopGuard::install();
+    let software = SoftwareBeat::from_env()?;
+    let software_hz = software.as_ref().map(SoftwareBeat::hz);
+    let composition_before = (software.is_none()
+        && std::env::var_os("RENDOM_PLAY_REQUIRE_COMPOSITION").is_some())
+        .then(|| window::check_composition("before"))
+        .transpose()?;
     rendom_scene::keep_tables();
     let (mut together, initial_json) =
         TogetherWorker::start(asked.scene.clone(), asked.time.clone())?;
@@ -1680,7 +1690,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     };
     let [width, height] = live.quality.size;
     window::prepare();
-    let window_config = (!asked.once && asked.seconds.is_none())
+    let window_config = (software.is_none() && !asked.once && asked.seconds.is_none())
         .then(placement_path)
         .flatten();
     let (win_w, win_h) = window_config
@@ -1689,7 +1699,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         .unwrap_or_else(|| initial_window_size([width, height]));
     let gpu = Arc::new(
         Device::new(DeviceOptions {
-            present: true,
+            present: software.is_none(),
             ..Default::default()
         })
         .map_err(rendom_render::error::of_card)?,
@@ -1699,35 +1709,39 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         "gpu",
         format!("{}, driver {}", card_info.name, card_info.driver),
     );
-    let mut window = Window::new(
-        "RENDOM play",
-        win_w,
-        win_h,
-        WindowOptions {
-            resize: true,
-            scale_mode: ScaleMode::AspectRatioStretch,
-            ..WindowOptions::default()
-        },
-    )
-    .map_err(|error| {
-        Error::new(
+    let (mut window, _live_hook, output, present_mode_name) = if let Some(beat) = software {
+        (None, None, Output::Software(beat), "software")
+    } else {
+        let mut opened = Window::new(
+            "RENDOM play",
+            win_w,
+            win_h,
+            WindowOptions {
+                resize: true,
+                scale_mode: ScaleMode::AspectRatioStretch,
+                ..WindowOptions::default()
+            },
+        )
+        .map_err(|error| Error::new(
             Failure::Engine,
             "play.window",
             format!("could not open playback window: {error}"),
             "run in an interactive desktop session",
-        )
-    })?;
-    window.set_target_fps(0);
-    window.set_key_repeat_delay(0.3);
-    window.set_key_repeat_rate(1.0 / 24.0);
-    let _live_hook = window::LiveSubclass::install(&window);
-    let hwnd = window::hwnd(&window);
-    let (w, h) = window::client_size(&window);
-    let swapchain = gpu
-        .swapchain(&window, w as u32, h as u32, asked.uncapped)
-        .map_err(rendom_render::error::of_card)?;
-    let present_mode_name = swapchain.present_mode_name();
-    let presenter = Presenter::new(swapchain, sound.as_ref().map(|s| Arc::clone(&s.monitor)))?;
+        ))?;
+        opened.set_target_fps(0);
+        opened.set_key_repeat_delay(0.3);
+        opened.set_key_repeat_rate(1.0 / 24.0);
+        let hook = window::LiveSubclass::install(&opened);
+        let (w, h) = window::client_size(&opened);
+        let swapchain = gpu
+            .swapchain(&opened, w as u32, h as u32, asked.uncapped)
+            .map_err(rendom_render::error::of_card)?;
+        let mode = swapchain.present_mode_name();
+        (Some(opened), Some(hook), Output::Window(swapchain), mode)
+    };
+    let hwnd = window.as_ref().map(window::hwnd);
+    let (w, h) = window.as_ref().map_or((win_w, win_h), window::client_size);
+    let presenter = Presenter::new(output, sound.as_ref().map(|s| Arc::clone(&s.monitor)))?;
     let cache = Arc::new(Mutex::new(Cache::new()));
     let asked = Arc::new(asked);
     let mut worker = Worker::start(
@@ -1742,8 +1756,10 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         Some(live),
     )?;
     let opened = loop {
-        window.update();
-        if !window.is_open() || super::play_stop_requested() {
+        if let Some(window) = &mut window {
+            window.update();
+        }
+        if window.as_ref().is_some_and(|window| !window.is_open()) || super::play_stop_requested() {
             presenter.request_stop();
             worker.shutdown()?;
             return Ok((json!({"shown": 0, "dropped": 0}), vec![]));
@@ -1785,7 +1801,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         viewport: rendom_gpu::Viewport::Fit,
         bottom_space: 0,
         size: (w, h),
-        scale: window::scale(&window),
+        scale: window.as_ref().map_or(1.0, window::scale),
         title: String::new(),
         opacity: 0,
         status: None,
@@ -1906,7 +1922,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             sound.sync(&mut clock);
         }
         let mut live_error: Option<Error> = None;
-        window::poll_events(&mut window, &mut |resized| {
+        let mut live_window_event = |resized| {
+            let Some(hwnd) = hwnd else { return };
             if live_error.is_some() || super::play_stop_requested() {
                 return;
             }
@@ -2054,7 +2071,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     .or(scene.missing_edits.as_deref())
                     .or(note.as_ref().map(|note| note.text.as_str()));
                 if let Err(error) = displayed.show(
-                    hwnd,
+                    Some(hwnd),
                     &mut native,
                     &presenter,
                     &mut timeline,
@@ -2085,7 +2102,10 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     live_error = Some(error);
                 }
             }
-        });
+        };
+        if let Some(window) = &mut window {
+            window::poll_events(window, &mut live_window_event);
+        }
         if let Some(error) = live_error {
             return Err(error);
         }
@@ -2139,8 +2159,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         } else {
             displayed.picture.job.frame
         };
+        let scale = window.as_ref().map_or(1.0, window::scale);
         let row_metrics = timeline.measure_row(
-            window::scale(&window),
+            scale,
             row_frame,
             scene.span.fps,
             selected_quality,
@@ -2153,7 +2174,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             .and_then(|(path, idx)| path.keys.get(idx))
             .map(|k| k.vfov);
         let change = input.poll(
-            &mut window,
+            window.as_mut(),
             &mut clock,
             &scene.span,
             scene.quality.size,
@@ -2191,7 +2212,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             free.is_some(),
             now,
         );
-        let client = window::client_size(&window);
+        let client = window.as_ref().map_or((w, h), window::client_size);
         if !input.fullscreen() && client.0 >= 320 && client.1 >= 180 {
             windowed_size = client;
         }
@@ -2926,7 +2947,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     }
                 }
             }
-            Some(CameraAction::Copy) => match copy_camera(&window, &scene, &displayed) {
+            Some(CameraAction::Copy) => match copy_camera(window.as_ref(), &scene, &displayed) {
                 Ok((path, _)) => {
                     camera_notice = Some((
                         format!("Camera copied · {}", shown(&path)),
@@ -3354,8 +3375,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         input.set_gizmo_mode(mode);
                         repaint = true;
                     }
-                    if let Some(full) = request.fullscreen {
-                        input.full(&window, full);
+                    if let Some(full) = request.fullscreen && let Some(window) = window.as_ref() {
+                        input.full(window, full);
                         repaint = true;
                     }
                     if let Some(pixels) = request.pixels {
@@ -4206,8 +4227,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             || jobs_open;
         if repaint
             || displayed.status.as_deref() != line
-            || displayed.size != window::client_size(&window)
-            || (displayed.scale - window::scale(&window)).abs() > 0.001
+            || displayed.size != client
+            || (displayed.scale - scale).abs() > 0.001
             || displayed.opacity != input.opacity(clock.is_paused(), pinned, now)
         {
             displayed.show(
@@ -4235,7 +4256,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 has_error,
                 now,
             )?;
-        } else {
+        } else if let Some(hwnd) = hwnd {
             native.show(hwnd, &displayed.layers)?;
         }
         if pending.is_none() && stats.presented != 0 {
@@ -4420,7 +4441,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 }
                 let result: Result<Value, Error> = (|| {
                     if reply.copy {
-                        let (path, key) = copy_camera(&window, &scene, &displayed)?;
+                        let (path, key) = copy_camera(window.as_ref(), &scene, &displayed)?;
                         answer["camera_key"] = key;
                         answer["camera_file"] = json!(shown(&path));
                     }
@@ -4464,7 +4485,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     });
     let mut failure = window_result.err().or(drain_error);
     let wall_s = clock.elapsed(Instant::now()).as_secs_f64();
-    window::hide(&window);
+    if let Some(window) = &window {
+        window::hide(window);
+    }
     super::begin_play_exit();
     trace::event("close", format_args!("window loop exited"));
     worker.request_stop();
@@ -4515,7 +4538,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         "shot": scene.span.name, "scene": shown(&asked.scene), "time": shown(&scene.time_path),
         "quality": scene.quality_name, "size": scene.quality.size, "samples": scene.quality.samples,
         "range": [scene.span.start_frame, scene.span.end_frame], "film_fps": scene.span.fps,
-        "uncapped": asked.uncapped, "swapchain": true, "present_mode": present_mode_name,
+        "uncapped": asked.uncapped, "swapchain": software_hz.is_none(), "present_mode": present_mode_name,
         "shown": shown_count, "dropped": dropped_count, "shown_fps": shown_count as f64 / wall_s,
         "effective_fps": (shown_count + dropped_count) as f64 / wall_s, "wall_ms": wall_s * 1e3,
         "first_frame_ms": stats.first_frame_ms, "avg_draw_ms": stats.draw_ms / frames,
@@ -4526,6 +4549,16 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         "reloads": stats.reloads, "reload_errors": stats.reload_errors,
         "card": {"name": card_info.name, "driver": card_info.driver},
     });
+    if let Some(hz) = software_hz {
+        data["software_present_hz"] = json!(hz);
+    }
+    if let Some(before) = composition_before {
+        let after = match window::check_composition("after") {
+            Ok(after) => after,
+            Err(error) => super::exit_play(Err(error)),
+        };
+        data["composition_hz"] = json!({ "before": before, "after": after });
+    }
     if let Some(sound) = sound_state {
         data["sound"] = sound;
     }
