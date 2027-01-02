@@ -1418,7 +1418,13 @@ impl Footwork {
             });
             let forward = rotate(basis, self.forward);
             let knee = add(ankle, [0.8 * forward[0], 0.8 * forward[1], 0.36]);
-            let fade = ease((at - self.starts).seconds() as f32 / 0.14);
+            let start_support = &steps[0].at;
+            let inclined = rotate(start_support.basis, [0.0, 0.0, 1.0])[2] < 0.998;
+            let fade = if inclined {
+                1.0
+            } else {
+                ease((at - self.starts).seconds() as f32 / 0.14)
+            };
             LimbGoal {
                 limb: name.clone(),
                 target: ankle,

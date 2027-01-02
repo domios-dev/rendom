@@ -136,7 +136,10 @@ pub(crate) fn body_rows(
         Movement::Walk { feet: Some(feet), .. } => Some((action, feet)),
         _ => None,
     }) {
-        let rest = feet.goals(action.starts);
+        let rest = feet.goals(action.starts).map(|mut goal| {
+            goal.weight = 0.0;
+            goal
+        });
         let mut next = 0;
         for tick in grid.ticks() {
             while next < acts.len() && acts[next].starts <= tick { next += 1; }

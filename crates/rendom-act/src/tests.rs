@@ -687,8 +687,7 @@ fn kept_and_frozen_rows_retain_route_diagnostics() {
     );
 }
 
-#[test]
-fn a_skin_walk_publishes_alternating_contacts_on_the_scene_terrain() {
+fn traveller_walk_scene() -> (Value, std::path::PathBuf) {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/desert");
     let file = folder.join("traveller_far.glb");
     let digest = rendom_mesh::digest(&rendom_mesh::Bytes::read(&file).unwrap());
@@ -708,12 +707,22 @@ fn a_skin_walk_publishes_alternating_contacts_on_the_scene_terrain() {
     ]);
     raw["acts"] = json!([{"name":"crosses","who":"body","do":"walk_to","from":0,
         "to":[2.4,0,0.9835]}]);
+    (raw, folder)
+}
+
+fn traveller_walk_draft(raw: &Value, folder: &Path) -> Draft {
     let scene = Scene::read("scene.json", &raw.to_string()).unwrap();
     let time = FilmTime {
         end: Tick::from_seconds(8.0),
         ..draft(&authored()).time().clone()
     };
-    let draft = Draft::new(SceneId::of(0, &scene, &time), scene, time, &folder).unwrap();
+    Draft::new(SceneId::of(0, &scene, &time), scene, time, folder).unwrap()
+}
+
+#[test]
+fn a_skin_walk_publishes_alternating_contacts_on_the_scene_terrain() {
+    let (raw, folder) = traveller_walk_scene();
+    let draft = traveller_walk_draft(&raw, &folder);
     let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
     let film = crate::perform(draft.clone(), &solid).unwrap();
     let saved = tempfile::tempdir().unwrap();
@@ -736,6 +745,52 @@ fn a_skin_walk_publishes_alternating_contacts_on_the_scene_terrain() {
     let final_base = film.pose_at(actor, arrives).unwrap().base.unwrap();
     assert!((final_base.place[0] - 2.4).abs() <= 0.02);
     assert_eq!(final_base.clips[0].weight, 1.0);
+}
+
+#[test]
+fn up_a_slope_the_footfalls_and_the_arrival_follow_the_surface() {
+    let (mut raw, folder) = traveller_walk_scene();
+    let angle = 8.0_f32.to_radians();
+    let ground = |x: f32| 0.1 * (angle.cos().recip() - 1.0) + x * angle.tan();
+    let arrival = [2.4, 0.0, 0.9835 + ground(2.4)];
+    raw["objects"][0]["at"][2] = json!(0.9835 + ground(0.0));
+    raw["objects"].as_array_mut().unwrap().truncate(2);
+    raw["objects"][1]["size"] = json!([8, 8, 0.2]);
+    raw["objects"][1]["at"] = json!([0, 0, -0.1]);
+    raw["objects"][1]["roll"] = json!(-8.0);
+    raw["acts"][0]["to"] = json!(arrival);
+    let draft = traveller_walk_draft(&raw, &folder);
+    let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+    let snapshot = crate::perform(draft, &solid).unwrap();
+    let film = snapshot.film();
+    let floor = film.scene.object("floor").unwrap().id();
+    let actor = film.scene.object("body").unwrap();
+    let falls = snapshot.events("body.step").unwrap();
+    assert!(falls.len() >= 4);
+    for event in falls {
+        assert_eq!(event.ground, Some(floor));
+        assert!((event.place[2] - ground(event.place[0])).abs() < 0.001, "{event:?}");
+    }
+    let at = snapshot.strike("crosses.ends").unwrap() + Tick::from_seconds(0.30);
+    let base = film.pose_at(actor, at).unwrap().base.unwrap();
+    assert!((0..3).all(|axis| (base.place[axis] - arrival[axis]).abs() < 0.02));
+}
+
+#[test]
+fn a_fixed_waypoint_through_a_shoulder_height_door_names_the_post() {
+    let (mut raw, folder) = traveller_walk_scene();
+    let objects = raw["objects"].as_array_mut().unwrap();
+    objects.truncate(2);
+    for (name, y) in [("near_post", 0.53), ("far_post", -0.53)] {
+        objects.push(json!({"name":name,"class":"block","at":[1.25,y,1.46],
+            "size":[0.18,0.18,0.36],"look":"dark_floor","build":{"kind":"solid"}}));
+    }
+    raw["acts"][0]["by"] = json!([[1.25, 0.0, 0.9835]]);
+    let draft = traveller_walk_draft(&raw, &folder);
+    let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+    let error = crate::perform(draft, &solid).err().unwrap();
+    assert_eq!(error.code, "act.blocked");
+    assert!(error.message.contains("near_post"), "{error:?}");
 }
 
 #[test]
