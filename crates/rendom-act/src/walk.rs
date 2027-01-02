@@ -19,7 +19,7 @@ impl WalkState {
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct Walk {
+pub struct Walk {
     starts: Tick,
     ends: Tick,
     path: Vec<Leg>,
@@ -102,8 +102,11 @@ pub(crate) fn rounded(points: &[Vec3], trim_limit: f32) -> Vec<(Vec3, f64)> {
 }
 
 impl Walk {
-    #[cfg(test)]
-    pub(crate) fn new(starts: Tick, points: &[Vec3], pace: f32) -> Result<Self, Error> {
+    /// Builds a timed path through already-cleared waypoints.
+    pub fn new(starts: Tick, points: &[Vec3], pace: f32) -> Result<Self, Error> {
+        if points.is_empty() || points.iter().flatten().any(|axis| !axis.is_finite()) {
+            return Err(refused("act.bad_walk", "the path must contain finite points", "give finite route points"));
+        }
         Self::along(starts, &rounded(points, 0.18), pace)
     }
 

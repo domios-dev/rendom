@@ -479,7 +479,7 @@ impl<'s> Play<'s> {
                     }
                 };
                 omissions = omitted;
-                let mut pace = walker.as_ref().map_or(pace, |walker| {
+                let pace = walker.as_ref().map_or(pace, |walker| {
                     let distance = route.windows(2)
                         .map(|pair| length(sub(pair[1].0, pair[0].0)))
                         .sum();
@@ -490,7 +490,7 @@ impl<'s> Play<'s> {
                 } else {
                     starts
                 };
-                let mut walk = Walk::along(departure, &route, pace)?;
+                let walk = Walk::along(departure, &route, pace)?;
                 let feet = if let Some(walker) = walker {
                     let mut world = |tick| {
                         let nearby = self.draft.scene().objects.iter().map(|object| {
@@ -509,22 +509,8 @@ impl<'s> Play<'s> {
                         let row = origin + Tick(((at - origin).0 + step / 2).div_euclid(step) * step);
                         origins.get(n).map_or(row, |&next| row.min(next))
                     };
-                    let mut feet = walker.plan(&walk, starts, base, space.size, subject.id(),
+                    let feet = walker.plan(&walk, starts, base, space.size, subject.id(),
                         snap, &mut world)?;
-                    for _ in 0..3 {
-                        if feet.speed_ratio() <= 1.0 { break; }
-                        pace /= feet.speed_ratio() * 1.02;
-                        walk = Walk::along(departure, &route, pace)?;
-                        feet = walker.plan(&walk, starts, base, space.size, subject.id(),
-                            snap, &mut world)?;
-                    }
-                    if feet.speed_ratio() > 1.0 {
-                        return Err(refused(
-                            "act.swing_speed",
-                            format!("{} cannot reach a planned footfall at the clip's swing speed", subject.name),
-                            "lower the pace or choose closer support",
-                        ));
-                    }
                     Some(Box::new(feet))
                 } else {
                     None
@@ -1425,6 +1411,17 @@ impl<'s> Play<'s> {
         let spans = self.writer_spans();
         self.draft.check_writers(Some(&self.strikes), &spans)?;
         self.foot_ends = self.check_plants()?;
+        for action in self.actions.values().flatten() {
+            if let Movement::Walk { feet: Some(feet), .. } = &action.movement
+                && feet.speed_ratio() > 1.0
+            {
+                return Err(located(refused(
+                    "act.swing_speed",
+                    format!("{} cannot reach a planned footfall at the clip's swing speed", action.act.who),
+                    "lower the pace or choose closer support",
+                ), action.place.clone()));
+            }
+        }
         let mut bytes = 0usize;
         for grid in &grids {
             let body_bytes = self

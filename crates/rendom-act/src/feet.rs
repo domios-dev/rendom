@@ -1,7 +1,7 @@
 //! A planned walk has immutable foot contacts. Its clock can be saved independently.
 
 use crate::order::refused;
-use crate::walk::Walk;
+use crate::walk::{Motion, Walk};
 use rendom_core::math::{
     Turn, Vec3, add, cross, dot, mix, normalize, rotate, rotate_back, slerp, sub, turn_after,
     turn_around,
@@ -13,7 +13,8 @@ use rendom_mesh::{
 };
 use rendom_scene::{Base, ClipShare, LimbGoal, ROW_STEP, WorldBox};
 use rendom_solid::{Capsule, Here, Touch};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 const EDGE_STEP: f32 = 0.50;
 pub(crate) const WEIGHT_SHIFT_SECONDS: f64 = 0.18;
@@ -26,7 +27,7 @@ pub(crate) fn settled_end(arrival: Tick, film_end: Tick) -> Tick {
 }
 
 #[derive(Debug)]
-pub(crate) struct Walker {
+pub struct Walker {
     stand: u32,
     walk: u32,
     rig: GaitRig,
@@ -38,39 +39,40 @@ pub(crate) struct Walker {
     mesh_middle: Vec3,
     mesh_size: Vec3,
     stand_ankles: [Vec3; 2],
-    shoes: [Shoe; 2],
-    pelvis: Pelvis,
+    shoes: Arc<[Shoe; 2]>,
+    pelvis: Arc<Pelvis>,
     stance_lift: f32,
     reach: f32,
     limbs: [Name; 2],
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Plant {
     ankle: Vec3,
     basis: Turn,
     pub(crate) sole: Vec3,
     pub(crate) ground: ObjectId,
     pub(crate) anchor: Vec3,
-    #[serde(skip)]
     pub(crate) support: WorldBox,
-    #[serde(skip)]
     pub(crate) footprint: [Vec3; 7],
     chosen_at: Tick,
     level: bool,
     descends: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct FootStep {
     land: Tick,
     lift: Tick,
     at: Plant,
     clearance: Clearance,
     strength: f32,
+    roll_until: Tick,
+    terminal: bool,
+    swing: Option<SwingCurve>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 struct Clearance {
     arc: f32,
     edge: f32,
@@ -129,13 +131,122 @@ struct Shoe {
     sole_outline: [Vec3; 4],
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct TurnBlend {
+    from: Turn,
+    to: Turn,
+    sign: f32,
+    angle: Option<f32>,
+}
+
+impl TurnBlend {
+    fn new(from: Turn, to: Turn) -> Self {
+        let cosine = (0..4).map(|i| from[i] * to[i]).sum::<f32>();
+        let sign = if cosine < 0.0 { -1.0 } else { 1.0 };
+        let angle = (cosine.abs() <= 0.9995).then(|| cosine.abs().acos());
+        Self {
+            from,
+            to,
+            sign,
+            angle,
+        }
+    }
+
+    fn at(self, u: f32) -> Turn {
+        let (a, b) = self.angle.map_or((1.0 - u, u), |angle| {
+            (((1.0 - u) * angle).sin(), (u * angle).sin())
+        });
+        let q: Turn = std::array::from_fn(|i| self.from[i] * a + self.to[i] * b * self.sign);
+        let length = q.iter().map(|x| x * x).sum::<f32>().sqrt();
+        q.map(|x| x / length)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct SwingCurve {
+    from: Vec3,
+    shift: Vec3,
+    basis: Turn,
+    scale: Vec3,
+    capture_turn: TurnBlend,
+    contact_turn: TurnBlend,
+    direction: TurnBlend,
+}
+
+impl SwingCurve {
+    fn new(
+        shoe: &Shoe,
+        from: (Vec3, Turn),
+        to: (Vec3, Turn),
+        direction: TurnBlend,
+        scale: Vec3,
+    ) -> Self {
+        let basis = direction.at(0.5);
+        let (first, last) = (&shoe.swing[0], shoe.swing.last().unwrap());
+        let span = add(sub(last.ankle, first.ankle), shoe.swing_travel);
+        let span = rotate(basis, std::array::from_fn(|i| span[i] * scale[i]));
+        Self {
+            from: from.0,
+            shift: sub(sub(to.0, from.0), span),
+            basis,
+            scale,
+            capture_turn: TurnBlend::new(first.turn, last.turn),
+            contact_turn: TurnBlend::new(from.1, to.1),
+            direction,
+        }
+    }
+
+    fn at(self, shoe: &Shoe, u: f32, clearance: Clearance) -> (Vec3, Turn) {
+        let ankle = self.ankle(shoe, u, clearance);
+        let (a, b, share) = Shoe::frames(&shoe.swing, u);
+        let raw = slerp(a.turn, b.turn, share);
+        let [x, y, z, w] = self.capture_turn.at(u);
+        let roll = turn_after([-x, -y, -z, w], raw);
+        (ankle, turn_after(self.contact_turn.at(u), roll))
+    }
+
+    fn ankle(self, shoe: &Shoe, u: f32, clearance: Clearance) -> Vec3 {
+        let first = shoe.swing[0].ankle;
+        let point = |phase: f32| {
+            let (a, b, share) = Shoe::frames(&shoe.swing, phase);
+            let source = mix(a.ankle, b.ankle, share);
+            let travelled = add(sub(source, first), shoe.swing_travel.map(|x| x * phase));
+            let travelled = rotate(
+                self.basis,
+                std::array::from_fn(|i| travelled[i] * self.scale[i]),
+            );
+            add(
+                add(self.from, travelled),
+                self.shift.map(|x| x * ease(phase)),
+            )
+        };
+        let mut ankle = point(u);
+        let departure = clearance.lift_phase(u);
+        if departure != u {
+            ankle[2] = point(departure)[2];
+        }
+        // Ease the vertical approach while preserving horizontal timing and pitch.
+        const APPROACH: f32 = 0.22;
+        if u > 1.0 - APPROACH {
+            let left = (1.0 - u) / APPROACH;
+            let slowed = 1.0 - APPROACH * left * (0.25 + 0.75 * left * (2.0 - left));
+            ankle[2] = point(slowed)[2];
+        }
+        ankle[2] += clearance.at(u);
+        ankle
+    }
+}
+
 impl Shoe {
-    fn sample(poses: &[Roll], phase: f32) -> Roll {
+    fn frames(poses: &[Roll], phase: f32) -> (&Roll, &Roll, f32) {
         let last = poses.len() - 1;
         let x = phase.clamp(0.0, 1.0) * last as f32;
         let i = x as usize;
-        let u = x - i as f32;
-        let (a, b) = (poses[i], poses[(i + 1).min(last)]);
+        (&poses[i], &poses[(i + 1).min(last)], x - i as f32)
+    }
+
+    fn sample(poses: &[Roll], phase: f32) -> Roll {
+        let (a, b, u) = Self::frames(poses, phase);
         Roll {
             ankle: mix(a.ankle, b.ankle, u),
             turn: slerp(a.turn, b.turn, u),
@@ -145,49 +256,6 @@ impl Shoe {
             sole: std::array::from_fn(|i| mix(a.sole[i], b.sole[i], u)),
             span: std::array::from_fn(|i| mix(a.span[i], b.span[i], u)),
         }
-    }
-
-    fn swing_at(
-        &self,
-        u: f32,
-        from: (Vec3, Turn),
-        to: (Vec3, Turn),
-        basis: Turn,
-        scale: Vec3,
-        clearance: Clearance,
-    ) -> (Vec3, Turn) {
-        let raw = Self::sample(&self.swing, u);
-        let (first, last) = (self.swing[0], self.swing[self.swing.len() - 1]);
-        let world_delta = |delta: Vec3| rotate(basis, std::array::from_fn(|i| delta[i] * scale[i]));
-        let span = world_delta(add(sub(last.ankle, first.ankle), self.swing_travel));
-        let shift = sub(sub(to.0, from.0), span);
-        let point = |phase: f32, source: Vec3| {
-            let travelled = add(
-                sub(source, first.ankle),
-                self.swing_travel.map(|x| x * phase),
-            );
-            add(
-                add(from.0, world_delta(travelled)),
-                shift.map(|x| x * ease(phase)),
-            )
-        };
-        let mut ankle = point(u, raw.ankle);
-        let departure = clearance.lift_phase(u);
-        if departure != u {
-            ankle[2] = point(departure, Self::sample(&self.swing, departure).ankle)[2];
-        }
-        // Ease the vertical approach into support over the last part of the
-        // swing. The swing clock, horizontal path and heel pitch stay intact.
-        const APPROACH: f32 = 0.22;
-        if u > 1.0 - APPROACH {
-            let left = (1.0 - u) / APPROACH;
-            let slowed = 1.0 - APPROACH * left * (0.25 + 0.75 * left * (2.0 - left));
-            ankle[2] = point(slowed, Self::sample(&self.swing, slowed).ankle)[2];
-        }
-        ankle[2] += clearance.at(u);
-        let [x, y, z, w] = slerp(first.turn, last.turn, u);
-        let roll = turn_after([-x, -y, -z, w], raw.turn);
-        (ankle, turn_after(slerp(from.1, to.1, u), roll))
     }
 
     fn flat_height(&self) -> Option<f32> {
@@ -412,6 +480,12 @@ pub(crate) struct Footwork {
     first_phase: f32,
     distance_step: f32,
     forward: Vec3,
+    #[serde(skip)]
+    direction: Vec3,
+    #[serde(skip)]
+    facing: Turn,
+    #[serde(skip)]
+    faced: Turn,
     starts: Tick,
     first_lift: Tick,
     first_land: Tick,
@@ -422,8 +496,8 @@ pub(crate) struct Footwork {
     stance_lift: f32,
     size_ratio: Vec3,
     mesh_middle: Vec3,
-    pelvis: Pelvis,
-    shoes: [Shoe; 2],
+    pelvis: Arc<Pelvis>,
+    shoes: Arc<[Shoe; 2]>,
     height: Vec<(Tick, f32, f32)>,
     speed_ratio: f32,
     legs: [(Name, Vec<FootStep>); 2],
@@ -438,6 +512,119 @@ pub(crate) struct Footfall {
     pub lift: Tick,
     pub swing_share: f32,
     pub swing_peak: f32,
+}
+
+#[derive(Clone, Copy)]
+struct FootGoal {
+    target: Vec3,
+    turn: Turn,
+    pole: Vec3,
+    weight: f32,
+}
+
+/// Checkpoint at the end of a planned swing. To save during playback of a
+/// swing, keep its packet and the playback tick with this checkpoint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FootstepState {
+    version: u32,
+    next: usize,
+    contacts: [FootStep; 2],
+    height: HeightState,
+    first: Option<(Tick, Tick)>,
+    phase: (Tick, f32),
+    uneven: bool,
+}
+
+impl FootstepState {
+    /// The end of the last planned packet on the walk clock.
+    pub fn tick(&self) -> Tick {
+        self.height.tick
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HeightState {
+    tick: Tick,
+    forward: f32,
+    forward_rate: f32,
+    vertical: Option<(f32, f32, f32)>,
+}
+
+impl HeightState {
+    fn new(tick: Tick) -> Self {
+        Self {
+            tick,
+            forward: 0.0,
+            forward_rate: 0.0,
+            vertical: None,
+        }
+    }
+}
+
+pub struct StepPlan<'a> {
+    profile: &'a Walker,
+    path: &'a Walk,
+    entry: Base,
+    size: Vec3,
+    actor: ObjectId,
+    steps: usize,
+    stride: f32,
+    initial_ground: f32,
+    starts: Tick,
+    weight_shift: Vec3,
+    idle_lift: f32,
+}
+
+/// One pose on the 120 Hz clock, ready to apply to the actor's skeleton.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepPose {
+    pub tick: Tick,
+    pub base: Base,
+    pub goals: [LimbGoal; 2],
+}
+
+/// One planned swing and the poses up to its touchdown.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WalkStep {
+    contact: PlannedContact,
+    #[serde(skip)]
+    height: Vec<(Tick, f32, f32)>,
+    pub poses: Vec<StepPose>,
+}
+
+impl WalkStep {
+    pub fn lift_off(&self) -> Tick {
+        self.contact.step.lift
+    }
+
+    pub fn touchdown(&self) -> Tick {
+        self.contact.step.land
+    }
+    pub fn foot(&self) -> u32 {
+        (self.contact.side + 1) as u32
+    }
+    pub fn support(&self) -> ObjectId {
+        self.contact.step.at.ground
+    }
+    pub fn place(&self) -> Vec3 {
+        self.contact.step.at.sole
+    }
+
+    pub fn swing_speed_ratio(&self) -> f32 {
+        self.contact.speed_ratio
+    }
+
+    pub fn strength(&self) -> f32 {
+        self.contact.step.strength
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PlannedContact {
+    step: FootStep,
+    side: usize,
+    phase: Option<(Tick, f32)>,
+    speed_ratio: f32,
 }
 
 impl Walker {
@@ -636,8 +823,8 @@ impl Walker {
             mesh_middle: middle,
             mesh_size: size,
             stand_ankles,
-            shoes,
-            pelvis,
+            shoes: Arc::new(shoes),
+            pelvis: Arc::new(pelvis),
             stance_lift,
             reach,
             limbs,
@@ -690,16 +877,16 @@ impl Walker {
         requested.min(stride / self.phase_step)
     }
 
-    pub fn plan<'solid>(
-        &self,
-        walk: &Walk,
+    /// Prepares the immutable route and initializes the saved stance from the current world.
+    pub fn prepare_steps<'a>(
+        &'a self,
+        walk: &'a Walk,
         starts: Tick,
         base: Base,
         size: Vec3,
         actor: ObjectId,
-        snap_contact: impl Fn(Tick) -> Tick,
-        mut world: impl FnMut(Tick) -> Result<Here<'solid>, Error>,
-    ) -> Result<Footwork, Error> {
+        initial_world: &Here<'_>,
+    ) -> Result<(StepPlan<'a>, FootstepState), Error> {
         let ends = walk.ends();
         let row_count = (ends - starts).0.div_euclid(ROW_STEP.0) as usize;
         if row_count > crate::rows::MAX_BYTES / 128 {
@@ -713,7 +900,6 @@ impl Walker {
         let steps = self.steps_for(distance);
         let intervals = (steps as f32 - 1.0 + 2.0 * EDGE_STEP).max(1.0);
         let distance_step = (distance / intervals).max(0.01);
-        let step_m = distance_step;
         if steps > 14_400 {
             return Err(refused(
                 "act.too_long",
@@ -721,489 +907,31 @@ impl Walker {
                 "split the walk",
             ));
         }
-        let initial_world = world(starts)?;
         let ground =
             |here: &Here<'_>, place: Vec3, rise: f32, drop: f32| -> Result<Option<Touch>, Error> {
                 here.ground_below(add(place, [0.0, 0.0, rise]), rise + drop, actor)
             };
         let initial_surface = add(base.place, [0.0, 0.0, -0.5 * size[2]]);
-        let missed = |place| {
-            refused(
-                "act.no_ground",
-                format!("no support for a foot at {place:?}"),
-                "add a solid floor or a reachable waypoint",
-            )
-        };
-        let scale_z = size[2] / self.mesh_size[2];
-        let initial_ground = ground(&initial_world, initial_surface, 0.25, 0.35)?
+        let initial_ground = ground(initial_world, initial_surface, 0.25, 0.35)?
             .map_or(initial_surface[2], |hit| hit.place[2]);
-        let plant = |foot: usize,
-                     path_tick: Tick,
-                     chosen_at: Tick,
-                     here: &Here<'_>,
-                     initial: bool,
-                     reach_share: f32,
-                     drop_from: Option<f32>|
-         -> Result<Plant, Error> {
-            let motion = walk.motion(path_tick);
-            let turn = if initial {
-                base.turn
-            } else {
-                heading(self.rig.forward, motion.direction, base.turn)
-            };
-            let ankle = self.stand_ankles[foot];
-            let sole_z = self.shoes[foot].idle.floor[0].min(self.shoes[foot].idle.floor[1]);
-            let shoe = self.shoes[foot].idle;
-            // Place the material heel marker. The contact solve adds the
-            // ankle's offset from that marker when the shoe rolls.
-            let stride = sub(self.shoes[foot].stance[0].heel, shoe.heel);
-            let fore = dot(stride, self.rig.forward);
-            let lateral = sub(stride, self.rig.forward.map(|axis| axis * fore));
-            let scaled_stride = add(
-                lateral,
-                self.rig
-                    .forward
-                    .map(|axis| axis * fore * step_m / self.step_m),
-            );
-            let floor_position = add(
-                [ankle[0], ankle[1], sole_z],
-                [
-                    scaled_stride[0] * reach_share,
-                    scaled_stride[1] * reach_share,
-                    0.0,
-                ],
-            );
-            let flat = mesh_to_world_point(
-                floor_position,
-                motion.place,
-                turn,
-                size,
-                self.mesh_middle,
-                self.mesh_size,
-            );
-            let travel = rotate(turn, self.rig.forward);
-            let world_patch = |local: Vec3| {
-                mesh_to_world_point(
-                    add(
-                        local,
-                        [
-                            scaled_stride[0] * reach_share,
-                            scaled_stride[1] * reach_share,
-                            0.0,
-                        ],
-                    ),
-                    motion.place,
-                    turn,
-                    size,
-                    self.mesh_middle,
-                    self.mesh_size,
-                )
-            };
-            let heel = world_patch(shoe.heel);
-            let ball = world_patch(shoe.ball);
-            let mut landing = None;
-            let reach = 0.12 * step_m;
-            let nominal = ground(
-                here,
-                [flat[0], flat[1], flat[2].max(initial_ground)],
-                0.30,
-                0.45,
-            )?;
-            let descending = drop_from
-                .zip(nominal.as_ref())
-                .is_some_and(|(from, hit)| from - hit.place[2] > 0.025);
-            let offsets: &[(f32, f32)] = if initial {
-                &[(0.0, 0.0)]
-            } else if descending && reach_share > 0.0 {
-                &[
-                    (-reach, 0.0),
-                    (0.0, 0.0),
-                    (-reach, 0.035),
-                    (-reach, -0.035),
-                    (0.0, 0.035),
-                    (0.0, -0.035),
-                    (reach, 0.0),
-                    (reach, 0.035),
-                    (reach, -0.035),
-                ]
-            } else {
-                &[
-                    (0.0, 0.0),
-                    (reach, 0.0),
-                    (-reach, 0.0),
-                    (0.0, 0.035),
-                    (0.0, -0.035),
-                    (reach, 0.035),
-                    (reach, -0.035),
-                    (-reach, 0.035),
-                    (-reach, -0.035),
-                ]
-            };
-            for &(offset, sideways) in offsets {
-                let position = |point: Vec3| {
-                    [
-                        point[0] + travel[0] * offset - travel[1] * sideways,
-                        point[1] + travel[1] * offset + travel[0] * sideways,
-                        flat[2].max(initial_ground),
-                    ]
-                };
-                let centre = ground(here, position(flat), 0.30, 0.45)?;
-                const MIN_UP: f32 = std::f32::consts::FRAC_1_SQRT_2;
-                const PLANE_TOLERANCE: f32 = 0.008;
-                let on_plane = |a: &rendom_solid::Touch, b: &rendom_solid::Touch| {
-                    a.thing == b.thing
-                        && a.up[2] >= MIN_UP
-                        && b.up[2] >= MIN_UP
-                        && dot(a.up, b.up) > 0.96
-                        && dot(a.up, sub(a.place, b.place)).abs() <= PLANE_TOLERANCE
-                };
-                let mut same = centre.as_ref().is_some_and(|hit| hit.up[2] >= MIN_UP);
-                let mut high = centre.clone();
-                let quad = self.shoes[foot].sole_outline.map(world_patch);
-                let interior = sole_samples(quad);
-                let footprint =
-                    [quad[0], quad[1], quad[2], quad[3], heel, ball, flat].map(position);
-                let mut samples = Vec::with_capacity(35);
-                for patch in [heel, ball].into_iter().chain(interior) {
-                    let hit = ground(here, position(patch), 0.30, 0.45)?;
-                    same &= centre
-                        .as_ref()
-                        .zip(hit.as_ref())
-                        .is_some_and(|(centre, hit)| on_plane(centre, hit));
-                    if let Some(hit) = &hit
-                        && high.as_ref().is_none_or(|old| hit.place[2] > old.place[2])
-                    {
-                        high = Some(hit.clone());
-                    }
-                    samples.push(hit);
-                }
-                let Some(mut high) = high else {
-                    continue;
-                };
-                let xy = position(flat);
-                let matches = if same {
-                    samples.len()
-                } else {
-                    // A point or a strip beneath the shoe cannot carry a level footprint.
-                    // Prove area with three corners of a sampled sole cell.
-                    let bears = |x: usize, y: usize| {
-                        samples[2 + x * 7 + y].as_ref().is_some_and(|hit| {
-                            on_plane(&high, hit) && high.place[2] - hit.place[2] <= PLANE_TOLERANCE
-                        })
-                    };
-                    let area = (0..4).any(|x| {
-                        (0..6).any(|y| {
-                            [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)]
-                                .into_iter()
-                                .filter(|&(x, y)| bears(x, y))
-                                .count()
-                                >= 3
-                        })
-                    });
-                    if !area {
-                        continue;
-                    }
-                    (0..5)
-                        .map(|x| (0..7).filter(|&y| bears(x, y)).count())
-                        .sum()
-                };
-                if same {
-                    let z = high.place[2]
-                        - (high.up[0] * (xy[0] - high.place[0])
-                            + high.up[1] * (xy[1] - high.place[1]))
-                            / high.up[2];
-                    high.place = [xy[0], xy[1], z];
-                } else {
-                    // When a shoe straddles supports, keep it level at the highest one.
-                    high.up = [0.0, 0.0, 1.0];
-                }
-                if same {
-                    if !descending || drop_from.is_some_and(|from| from - high.place[2] > 0.025) {
-                        landing = Some((matches, xy, high, false, footprint));
-                        break;
-                    }
-                    if landing.as_ref().is_none_or(|(_, _, _, level, _)| *level) {
-                        landing = Some((matches, xy, high, false, footprint));
-                    }
-                } else if landing
-                    .as_ref()
-                    .is_none_or(|(best, _, _, level, _)| *level && matches > *best)
-                {
-                    landing = Some((matches, xy, high, true, footprint));
-                }
-            }
-            let (_, flat, hit, level, footprint) = landing.ok_or_else(|| missed(flat))?;
-            let footprint = footprint.map(|[x, y, _]| {
-                let z = hit.place[2]
-                    - (hit.up[0] * (x - hit.place[0]) + hit.up[1] * (y - hit.place[1])) / hit.up[2];
-                [x, y, z]
-            });
-            let axis = cross([0.0, 0.0, 1.0], hit.up);
-            let slope = if dot(axis, axis) > 1e-10 {
-                turn_around(normalize(axis), hit.up[2].clamp(0.0, 1.0).acos())
-            } else {
-                rendom_core::math::UPRIGHT
-            };
-            let lift = rotate(slope, [0.0, 0.0, (ankle[2] - sole_z) * scale_z]);
-            let support = here.support_space(hit.thing).ok_or_else(|| missed(flat))?;
-            let anchor = world_to_mesh_point(
-                hit.place,
-                support.middle,
-                support.turn,
-                support.size,
-                [0.0; 3],
-                [1.0; 3],
-            );
-            Ok(Plant {
-                ankle: add([flat[0], flat[1], hit.place[2]], lift),
-                basis: turn_after(slope, turn),
-                sole: hit.place,
-                ground: hit.thing,
-                anchor,
-                support,
-                footprint,
-                chosen_at,
-                level,
-                descends: !level && drop_from.is_some_and(|from| from - hit.place[2] > 0.025),
-            })
+        let mut plan = StepPlan {
+            profile: self,
+            path: walk,
+            entry: base,
+            size,
+            actor,
+            steps,
+            stride: distance_step,
+            initial_ground,
+            starts,
+            weight_shift: [0.0; 3],
+            idle_lift: 0.0,
         };
-        let starts_at = |foot| {
-            Ok::<_, Error>(vec![FootStep {
-                land: starts,
-                lift: starts,
-                at: plant(foot, starts, starts, &initial_world, true, 0.0, None)?,
-                clearance: Clearance::default(),
-                strength: 0.0,
-            }])
-        };
-        let mut contacts = [starts_at(0)?, starts_at(1)?];
-        let mut phase_adjustments = vec![(starts, 0.0)];
-        let mut speed_ratio = 1.0_f32;
-        for i in 0..=steps {
-            if steps == 0 {
-                break;
-            }
-            let foot = (self.first_foot + i) % 2;
-            let capture_swing = self.shoes[foot].swing_share * 2.0;
-            let landing_distance = if i == steps {
-                distance
-            } else {
-                distance_step * (i as f32 + EDGE_STEP)
-            };
-            let mut land = snap_contact(if i == steps {
-                ends
-            } else {
-                walk.at_distance(landing_distance)
-            });
-            let regular_lift =
-                walk.at_distance((landing_distance - distance_step * capture_swing).max(0.0));
-            let capture_lift = land - Tick::from_seconds(f64::from(self.shoes[foot].swing_seconds));
-            let mut lift = if i == steps {
-                let ready = contacts[1 - foot].last().unwrap().land.max(capture_lift);
-                land = snap_contact(
-                    ready + Tick::from_seconds(f64::from(self.shoes[foot].swing_seconds)),
-                );
-                ready
-            } else if i == 0 {
-                capture_lift.max(contacts[foot].last().unwrap().land)
-            } else if i < 2 || i + 2 >= steps {
-                regular_lift
-                    .min(capture_lift)
-                    .max(contacts[1 - foot].last().unwrap().land)
-            } else {
-                regular_lift.max(contacts[foot].last().unwrap().land)
-            };
-            land = land.max(snap_contact(lift + ROW_STEP));
-            if i < steps {
-                let delta = landing_distance - walk.motion(land).distance;
-                phase_adjustments.push((land, delta * self.phase_step / distance_step));
-            }
-            let terminal = i + 1 >= steps;
-            let previous = &contacts[foot].last().unwrap().at;
-            let standing_z = contacts[1 - foot].last().unwrap().at.sole[2];
-            let landing_world = world(land)?;
-            let at = plant(
-                foot,
-                if terminal { ends } else { land },
-                land,
-                &landing_world,
-                false,
-                if terminal {
-                    0.0
-                } else if i == 0 {
-                    0.50
-                } else {
-                    1.0
-                },
-                Some(standing_z.max(previous.sole[2])),
-            )?;
-            if at.descends && i > 0 {
-                let standing = contacts[1 - foot].last().unwrap().land + ROW_STEP;
-                let release = (lift - Tick::from_seconds(0.10)).max(standing);
-                lift = release.min(lift);
-            }
-            let shoe = &self.shoes[foot];
-            let ratio = std::array::from_fn(|axis| size[axis] / self.mesh_size[axis]);
-            let from = shoe_contact(
-                shoe,
-                ratio,
-                previous,
-                if contacts[foot].len() == 1 { -1.0 } else { 1.0 },
-            );
-            let into = landing_contact(shoe, ratio, &at, terminal);
-            let basis = slerp(previous.basis, at.basis, 0.5);
-            let direction = walk.motion(land).direction;
-            let foot_length = dot(self.rig.forward, sub(shoe.idle.ball, shoe.idle.heel)).abs();
-            let radius = (size[2] * 0.020).clamp(0.025, 0.055);
-            let shoe_cap = Capsule {
-                radius,
-                height: 2.0 * radius,
-            };
-            let sole_offset = (at.ankle[2] - at.sole[2]).max(0.0);
-            let toe = |u, raise| {
-                let ankle = shoe.swing_at(u, from, into, basis, ratio, raise).0;
-                add(
-                    ankle,
-                    [
-                        direction[0] * foot_length * 0.6,
-                        direction[1] * foot_length * 0.6,
-                        -sole_offset + 0.012,
-                    ],
-                )
-            };
-            let mut clearance = Clearance {
-                soft_departure: at.descends,
-                lip: if at.descends {
-                    (0.19 * (standing_z.max(previous.sole[2]) - at.sole[2])).min(0.024)
-                } else {
-                    0.0
-                },
-                ..Clearance::default()
-            };
-            for segment in 1..16 {
-                let u = segment as f32 / 16.0;
-                let at = toe(u, Clearance::default());
-                if let Some(hit) = ground(&landing_world, at, 0.26, 0.06)? {
-                    let needed = (hit.place[2] + 0.008 - at[2]).max(0.0) / lift_shape(u).max(0.18);
-                    clearance.arc = clearance.arc.max(needed);
-                }
-            }
-            // The heel can still be over a tread after the toe clears it.
-            // Check the skinned underside and rim along the captured swing.
-            let lower = initial_ground.min(previous.sole[2]).min(at.sole[2]);
-            let forward = [direction[0], direction[1], 0.0];
-            for segment in 1..48 {
-                let u = segment as f32 / 48.0;
-                let shape = clearance.edge_shape(u);
-                let padding = (0.09 * shape).min(0.014);
-                let raw = Shoe::sample(&shoe.swing, u);
-                let (ankle, turn) = shoe.swing_at(
-                    u,
-                    from,
-                    into,
-                    basis,
-                    ratio,
-                    Clearance {
-                        edge: 0.0,
-                        ..clearance
-                    },
-                );
-                for local in raw.sole {
-                    let offset = rotate_back(raw.turn, sub(local, raw.ankle));
-                    let offset = std::array::from_fn(|i| offset[i] * ratio[i]);
-                    let point = add(ankle, rotate(turn, offset));
-                    for offset in [-padding, 0.0, padding] {
-                        let point = add(point, forward.map(|x| x * offset));
-                        if let Some(hit) = ground(&landing_world, point, 0.26, 0.03)?
-                            && hit.place[2] > lower + 0.01
-                        {
-                            let needed = (hit.place[2] + 0.008 * shape - point[2]).max(0.0) / shape;
-                            clearance.edge = clearance.edge.max(needed);
-                        }
-                    }
-                }
-            }
-            // Sweep the middle arc. The contact ends use the planted sole and heel/ball pivot.
-            for segment in 3..=12 {
-                let u = segment as f32 / 16.0;
-                let v = (segment + 1) as f32 / 16.0;
-                while let Some(hit) = landing_world.sweep_ignoring(
-                    shoe_cap,
-                    toe(u, clearance),
-                    toe(v, clearance),
-                    actor,
-                )? {
-                    clearance.arc += 0.025;
-                    if clearance.at(0.5) > 0.18 {
-                        return Err(refused(
-                            "act.swing_blocked",
-                            format!(
-                                "a shoe meets solid {} at {:?}",
-                                hit.touch.thing.0, hit.touch.place
-                            ),
-                            "use a shorter step or give a waypoint around the obstruction",
-                        ));
-                    }
-                }
-            }
-            // The touchdown and the whole swing curve are fixed before it starts.
-            // If that curve cannot fit the requested time, the caller slows the walk.
-            if i == steps {
-                let descent = (previous.sole[2] - at.sole[2]).max(0.0);
-                let extra = (descent + clearance.edge) / 0.6;
-                land = snap_contact(land + Tick::from_seconds(f64::from(extra)));
-                if land != at.chosen_at {
-                    let touchdown_world = world(land)?;
-                    let touchdown = plant(
-                        foot,
-                        ends,
-                        land,
-                        &touchdown_world,
-                        false,
-                        0.0,
-                        Some(standing_z.max(previous.sole[2])),
-                    )?;
-                    if touchdown.ground != at.ground
-                        || touchdown.sole != at.sole
-                        || touchdown.ankle != at.ankle
-                        || touchdown.basis != at.basis
-                    {
-                        return Err(refused(
-                            "act.landing_changed",
-                            "the final support changes before the swing can reach it",
-                            "keep the landing clear through touchdown, or give the walk another destination",
-                        ));
-                    }
-                }
-            }
-            let dt = (land - lift).seconds() as f32 / 96.0;
-            if dt > 0.0 && shoe.swing_peak > 0.0 {
-                let mut last = from.0;
-                for sample in 1..=96 {
-                    let u = sample as f32 / 96.0;
-                    let here = shoe.swing_at(u, from, into, basis, ratio, clearance).0;
-                    let displacement = sub(here, last);
-                    let speed = dot(displacement, displacement).sqrt() / dt;
-                    speed_ratio = speed_ratio.max(speed / (1.3 * shoe.swing_peak));
-                    last = here;
-                }
-            }
-            let speed = walk.motion(land).speed;
-            contacts[foot].push(FootStep {
-                land,
-                lift,
-                at,
-                clearance,
-                strength: (speed / self.speed).clamp(0.12, 1.0),
-            });
-        }
-        let first = contacts[self.first_foot].get(1);
-        let first_lift = first.map_or(starts, |step| step.lift);
-        let first_land = first.map_or(starts, |step| step.land);
+        let state = plan.start(starts, initial_world)?;
         let facing = heading(self.rig.forward, walk.motion(starts).direction, base.turn);
         let forward = rotate(facing, self.rig.forward);
         let lateral = [-forward[1], forward[0], 0.0];
-        let standing = contacts[1 - self.first_foot][0].at.ankle;
+        let standing = state.contacts[1 - self.first_foot].at.ankle;
         let shift = (dot(sub(standing, base.place), lateral) * 0.35).clamp(-0.045, 0.045);
         let weight_shift = lateral.map(|x| x * shift);
         let radius = size[0].hypot(size[1]) * 0.5;
@@ -1221,51 +949,731 @@ impl Walker {
             0.0
         };
         let weight_shift = weight_shift.map(|x| x * share);
-        let mut footwork = Footwork {
-            stand: self.stand,
-            walk: self.walk,
-            forward: self.rig.forward,
-            phase_step: self.phase_step,
-            first_phase: self.first_phase,
-            distance_step,
-            starts,
+        plan.idle_lift = initial_ground
+            - mesh_to_world_point(
+                [
+                    self.mesh_middle[0],
+                    self.mesh_middle[1],
+                    self.shoes[0].idle.floor[0].min(self.shoes[0].idle.floor[1]),
+                ],
+                base.place,
+                base.turn,
+                size,
+                self.mesh_middle,
+                self.mesh_size,
+            )[2];
+        plan.weight_shift = weight_shift;
+        Ok((plan, state))
+    }
+
+    pub(crate) fn plan<'solid>(
+        &self,
+        walk: &Walk,
+        starts: Tick,
+        base: Base,
+        size: Vec3,
+        actor: ObjectId,
+        snap_contact: impl Fn(Tick) -> Tick,
+        mut world: impl FnMut(Tick) -> Result<Here<'solid>, Error>,
+    ) -> Result<Footwork, Error> {
+        let initial_world = world(starts)?;
+        let (plan, mut state) =
+            self.prepare_steps(walk, starts, base, size, actor, &initial_world)?;
+        let mut footwork = plan.footwork(&state);
+        while let Some(step) = plan.advance(&mut state, &snap_contact, &mut world, false)? {
+            if state.next == 1 {
+                (footwork.first_lift, footwork.first_land) = state.first.unwrap();
+            }
+            if let Some(phase) = step.contact.phase {
+                footwork.phase_adjustments.push(phase);
+            }
+            footwork.speed_ratio = footwork.speed_ratio.max(step.contact.speed_ratio);
+            footwork.legs[step.contact.side].1.push(step.contact.step);
+            footwork.height.extend(step.height);
+        }
+        let (tail, _) = plan.settle(&mut state, false);
+        footwork.height.extend(tail.height);
+        Ok(footwork)
+    }
+}
+
+impl StepPlan<'_> {
+    fn footwork(&self, state: &FootstepState) -> Footwork {
+        let profile = self.profile;
+        let (first_lift, first_land) = state.first.unwrap_or((self.starts, self.starts));
+        let [left, right] = state.contacts.clone();
+        let recent = |step| {
+            let mut steps = Vec::with_capacity(2);
+            steps.push(step);
+            steps
+        };
+        let direction = self.path.motion(state.tick()).direction;
+        let facing = heading(profile.rig.forward, direction, self.entry.turn);
+        Footwork {
+            stand: profile.stand,
+            walk: profile.walk,
+            phase_step: profile.phase_step,
+            first_phase: profile.first_phase,
+            distance_step: self.stride,
+            forward: profile.rig.forward,
+            direction,
+            facing,
+            faced: slerp(self.entry.turn, facing, 1.0),
+            starts: self.starts,
             first_lift,
             first_land,
-            weight_shift,
-            phase_adjustments,
-            initial_ground,
-            idle_lift: initial_ground
-                - mesh_to_world_point(
-                    [
-                        self.mesh_middle[0],
-                        self.mesh_middle[1],
-                        self.shoes[0].idle.floor[0].min(self.shoes[0].idle.floor[1]),
-                    ],
-                    base.place,
-                    base.turn,
-                    size,
-                    self.mesh_middle,
-                    self.mesh_size,
-                )[2],
-            stance_lift: self.stance_lift,
-            size_ratio: std::array::from_fn(|i| size[i] / self.mesh_size[i]),
-            mesh_middle: self.mesh_middle,
-            pelvis: self.pelvis.clone(),
-            shoes: self.shoes.clone(),
+            weight_shift: self.weight_shift,
+            phase_adjustments: vec![state.phase],
+            initial_ground: self.initial_ground,
+            idle_lift: self.idle_lift,
+            stance_lift: profile.stance_lift,
+            size_ratio: std::array::from_fn(|i| self.size[i] / profile.mesh_size[i]),
+            mesh_middle: profile.mesh_middle,
+            pelvis: profile.pelvis.clone(),
+            shoes: profile.shoes.clone(),
             height: Vec::new(),
-            speed_ratio,
-            legs: {
-                let [left, right] = contacts;
-                [
-                    (self.limbs[0].clone(), left),
-                    (self.limbs[1].clone(), right),
-                ]
-            },
-        };
-        if footwork.speed_ratio <= 1.0 {
-            footwork.filter_height(walk, base);
+            speed_ratio: 1.0,
+            legs: [
+                (profile.limbs[0].clone(), recent(left)),
+                (profile.limbs[1].clone(), recent(right)),
+            ],
         }
-        Ok(footwork)
+    }
+
+    /// Advances one swing. The callback sees only its predicted landing tick
+    /// and, when terminal clearance delays touchdown, the adjusted landing tick.
+    /// Use the same prepared route and profile when reopening a state.
+    pub fn step<'solid>(
+        &self,
+        state: &mut FootstepState,
+        snap_contact: impl Fn(Tick) -> Tick,
+        mut world: impl FnMut(Tick) -> Result<Here<'solid>, Error>,
+    ) -> Result<Option<WalkStep>, Error> {
+        if state.version != crate::stored::SOLVER_VERSION {
+            return Err(refused(
+                "act.stale_step",
+                "the saved footstep uses a different solver version",
+                "start a new walk from the actor's current stance",
+            ));
+        }
+        let mut candidate = state.clone();
+        let step = self.advance(&mut candidate, snap_contact, &mut world, true)?;
+        if step
+            .as_ref()
+            .is_some_and(|step| step.swing_speed_ratio() > 1.0)
+        {
+            return Err(refused(
+                "act.swing_speed",
+                "the swing cannot reach its footfall at the clip's swing speed",
+                "lower the pace or choose closer support",
+            ));
+        }
+        *state = candidate;
+        Ok(step)
+    }
+
+    fn advance<'solid>(
+        &self,
+        state: &mut FootstepState,
+        snap_contact: impl Fn(Tick) -> Tick,
+        world: &mut impl FnMut(Tick) -> Result<Here<'solid>, Error>,
+        poses: bool,
+    ) -> Result<Option<WalkStep>, Error> {
+        if self.steps == 0 || state.next > self.steps {
+            return Ok(None);
+        }
+        let mut window = self.footwork(state);
+        let contact = self
+            .next(state, snap_contact, world)?
+            .expect("pending contact");
+        if state.first.is_none() {
+            state.first = Some((contact.step.lift, contact.step.land));
+            (window.first_lift, window.first_land) = state.first.unwrap();
+        }
+        if let Some(phase) = contact.phase {
+            state.phase = phase;
+            window.phase_adjustments.push(phase);
+        }
+        state.uneven |= (contact.step.at.sole[2] - self.initial_ground).abs() > 0.01;
+        window.legs[contact.side].1.push(contact.step.clone());
+        let poses = window.height_through(
+            self.path,
+            self.entry,
+            &mut state.height,
+            contact.step.land,
+            state.uneven,
+            poses,
+        );
+        Ok(Some(WalkStep {
+            contact,
+            poses,
+            height: window.height,
+        }))
+    }
+
+    /// Finishes the standing release after the last swing.
+    pub fn finish(&self, state: &mut FootstepState) -> Vec<StepPose> {
+        if state.version != crate::stored::SOLVER_VERSION
+            || (self.steps > 0 && state.next <= self.steps)
+        {
+            return Vec::new();
+        }
+        self.settle(state, true).1
+    }
+
+    fn settle(&self, state: &mut FootstepState, poses: bool) -> (Footwork, Vec<StepPose>) {
+        let mut window = self.footwork(state);
+        let ends = window.ends().max(self.path.ends()) + Tick::from_seconds(0.30);
+        let poses = window.height_through(
+            self.path,
+            self.entry,
+            &mut state.height,
+            ends,
+            state.uneven,
+            poses,
+        );
+        (window, poses)
+    }
+
+    fn ground(
+        &self,
+        here: &Here<'_>,
+        place: Vec3,
+        rise: f32,
+        drop: f32,
+    ) -> Result<Option<Touch>, Error> {
+        here.ground_below(add(place, [0.0, 0.0, rise]), rise + drop, self.actor)
+    }
+
+    fn start(&self, starts: Tick, world: &Here<'_>) -> Result<FootstepState, Error> {
+        let contact = |foot| {
+            Ok::<_, Error>(FootStep {
+                land: starts,
+                lift: starts,
+                at: self.plant(foot, starts, starts, world, true, 0.0, None)?,
+                clearance: Clearance::default(),
+                strength: 0.0,
+                roll_until: starts,
+                terminal: false,
+                swing: None,
+            })
+        };
+        Ok(FootstepState {
+            version: crate::stored::SOLVER_VERSION,
+            next: 0,
+            contacts: [contact(0)?, contact(1)?],
+            height: HeightState::new(starts),
+            first: None,
+            phase: (starts, 0.0),
+            uneven: false,
+        })
+    }
+
+    fn plant(
+        &self,
+        foot: usize,
+        path_tick: Tick,
+        chosen_at: Tick,
+        here: &Here<'_>,
+        initial: bool,
+        reach_share: f32,
+        drop_from: Option<f32>,
+    ) -> Result<Plant, Error> {
+        let Self {
+            profile,
+            path: walk,
+            entry: base,
+            size,
+            stride: step_m,
+            initial_ground,
+            ..
+        } = *self;
+        let ground = |place, rise, drop| self.ground(here, place, rise, drop);
+        let missed = |place| {
+            refused(
+                "act.no_ground",
+                format!("no support for a foot at {place:?}"),
+                "add a solid floor or a reachable waypoint",
+            )
+        };
+        let scale_z = size[2] / profile.mesh_size[2];
+        let motion = walk.motion(path_tick);
+        let turn = if initial {
+            base.turn
+        } else {
+            heading(profile.rig.forward, motion.direction, base.turn)
+        };
+        let ankle = profile.stand_ankles[foot];
+        let sole_z = profile.shoes[foot].idle.floor[0].min(profile.shoes[foot].idle.floor[1]);
+        let shoe = profile.shoes[foot].idle;
+        // Place the material heel marker. The contact solve adds the
+        // ankle's offset from that marker when the shoe rolls.
+        let stride = sub(profile.shoes[foot].stance[0].heel, shoe.heel);
+        let fore = dot(stride, profile.rig.forward);
+        let lateral = sub(stride, profile.rig.forward.map(|axis| axis * fore));
+        let scaled_stride = add(
+            lateral,
+            profile
+                .rig
+                .forward
+                .map(|axis| axis * fore * step_m / profile.step_m),
+        );
+        let floor_position = add(
+            [ankle[0], ankle[1], sole_z],
+            [
+                scaled_stride[0] * reach_share,
+                scaled_stride[1] * reach_share,
+                0.0,
+            ],
+        );
+        let flat = mesh_to_world_point(
+            floor_position,
+            motion.place,
+            turn,
+            size,
+            profile.mesh_middle,
+            profile.mesh_size,
+        );
+        let travel = rotate(turn, profile.rig.forward);
+        let world_patch = |local: Vec3| {
+            mesh_to_world_point(
+                add(
+                    local,
+                    [
+                        scaled_stride[0] * reach_share,
+                        scaled_stride[1] * reach_share,
+                        0.0,
+                    ],
+                ),
+                motion.place,
+                turn,
+                size,
+                profile.mesh_middle,
+                profile.mesh_size,
+            )
+        };
+        let heel = world_patch(shoe.heel);
+        let ball = world_patch(shoe.ball);
+        let mut landing = None;
+        let reach = 0.12 * step_m;
+        let nominal = ground([flat[0], flat[1], flat[2].max(initial_ground)], 0.30, 0.45)?;
+        let descending = drop_from
+            .zip(nominal.as_ref())
+            .is_some_and(|(from, hit)| from - hit.place[2] > 0.025);
+        let offsets: &[(f32, f32)] = if initial {
+            &[(0.0, 0.0)]
+        } else if descending && reach_share > 0.0 {
+            &[
+                (-reach, 0.0),
+                (0.0, 0.0),
+                (-reach, 0.035),
+                (-reach, -0.035),
+                (0.0, 0.035),
+                (0.0, -0.035),
+                (reach, 0.0),
+                (reach, 0.035),
+                (reach, -0.035),
+            ]
+        } else {
+            &[
+                (0.0, 0.0),
+                (reach, 0.0),
+                (-reach, 0.0),
+                (0.0, 0.035),
+                (0.0, -0.035),
+                (reach, 0.035),
+                (reach, -0.035),
+                (-reach, 0.035),
+                (-reach, -0.035),
+            ]
+        };
+        for &(offset, sideways) in offsets {
+            let position = |point: Vec3| {
+                [
+                    point[0] + travel[0] * offset - travel[1] * sideways,
+                    point[1] + travel[1] * offset + travel[0] * sideways,
+                    flat[2].max(initial_ground),
+                ]
+            };
+            let centre = ground(position(flat), 0.30, 0.45)?;
+            const MIN_UP: f32 = std::f32::consts::FRAC_1_SQRT_2;
+            const PLANE_TOLERANCE: f32 = 0.008;
+            let on_plane = |a: &rendom_solid::Touch, b: &rendom_solid::Touch| {
+                a.thing == b.thing
+                    && a.up[2] >= MIN_UP
+                    && b.up[2] >= MIN_UP
+                    && dot(a.up, b.up) > 0.96
+                    && dot(a.up, sub(a.place, b.place)).abs() <= PLANE_TOLERANCE
+            };
+            let mut same = centre.as_ref().is_some_and(|hit| hit.up[2] >= MIN_UP);
+            let mut high = centre.clone();
+            let quad = profile.shoes[foot].sole_outline.map(world_patch);
+            let interior = sole_samples(quad);
+            let footprint = [quad[0], quad[1], quad[2], quad[3], heel, ball, flat].map(position);
+            let mut samples = Vec::with_capacity(35);
+            for patch in [heel, ball].into_iter().chain(interior) {
+                let hit = ground(position(patch), 0.30, 0.45)?;
+                same &= centre
+                    .as_ref()
+                    .zip(hit.as_ref())
+                    .is_some_and(|(centre, hit)| on_plane(centre, hit));
+                if let Some(hit) = &hit
+                    && high.as_ref().is_none_or(|old| hit.place[2] > old.place[2])
+                {
+                    high = Some(hit.clone());
+                }
+                samples.push(hit);
+            }
+            let Some(mut high) = high else {
+                continue;
+            };
+            let xy = position(flat);
+            let matches = if same {
+                samples.len()
+            } else {
+                // A point or a strip beneath the shoe cannot carry a level footprint.
+                // Prove area with three corners of a sampled sole cell.
+                let bears = |x: usize, y: usize| {
+                    samples[2 + x * 7 + y].as_ref().is_some_and(|hit| {
+                        on_plane(&high, hit) && high.place[2] - hit.place[2] <= PLANE_TOLERANCE
+                    })
+                };
+                let area = (0..4).any(|x| {
+                    (0..6).any(|y| {
+                        [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)]
+                            .into_iter()
+                            .filter(|&(x, y)| bears(x, y))
+                            .count()
+                            >= 3
+                    })
+                });
+                if !area {
+                    continue;
+                }
+                (0..5)
+                    .map(|x| (0..7).filter(|&y| bears(x, y)).count())
+                    .sum()
+            };
+            if same {
+                let z = high.place[2]
+                    - (high.up[0] * (xy[0] - high.place[0]) + high.up[1] * (xy[1] - high.place[1]))
+                        / high.up[2];
+                high.place = [xy[0], xy[1], z];
+            } else {
+                // When a shoe straddles supports, keep it level at the highest one.
+                high.up = [0.0, 0.0, 1.0];
+            }
+            if same {
+                if !descending || drop_from.is_some_and(|from| from - high.place[2] > 0.025) {
+                    landing = Some((matches, xy, high, false, footprint));
+                    break;
+                }
+                if landing.as_ref().is_none_or(|(_, _, _, level, _)| *level) {
+                    landing = Some((matches, xy, high, false, footprint));
+                }
+            } else if landing
+                .as_ref()
+                .is_none_or(|(best, _, _, level, _)| *level && matches > *best)
+            {
+                landing = Some((matches, xy, high, true, footprint));
+            }
+        }
+        let (_, flat, hit, level, footprint) = landing.ok_or_else(|| missed(flat))?;
+        let footprint = footprint.map(|[x, y, _]| {
+            let z = hit.place[2]
+                - (hit.up[0] * (x - hit.place[0]) + hit.up[1] * (y - hit.place[1])) / hit.up[2];
+            [x, y, z]
+        });
+        let axis = cross([0.0, 0.0, 1.0], hit.up);
+        let slope = if dot(axis, axis) > 1e-10 {
+            turn_around(normalize(axis), hit.up[2].clamp(0.0, 1.0).acos())
+        } else {
+            rendom_core::math::UPRIGHT
+        };
+        let lift = rotate(slope, [0.0, 0.0, (ankle[2] - sole_z) * scale_z]);
+        let support = here.support_space(hit.thing).ok_or_else(|| missed(flat))?;
+        let anchor = world_to_mesh_point(
+            hit.place,
+            support.middle,
+            support.turn,
+            support.size,
+            [0.0; 3],
+            [1.0; 3],
+        );
+        Ok(Plant {
+            ankle: add([flat[0], flat[1], hit.place[2]], lift),
+            basis: turn_after(slope, turn),
+            sole: hit.place,
+            ground: hit.thing,
+            anchor,
+            support,
+            footprint,
+            chosen_at,
+            level,
+            descends: !level && drop_from.is_some_and(|from| from - hit.place[2] > 0.025),
+        })
+    }
+
+    /// Plans a single swing from the last two contacts. Terrain is read at
+    /// its own touchdown only, including a final check if that time moves.
+    fn next<'solid>(
+        &self,
+        state: &mut FootstepState,
+        snap_contact: impl Fn(Tick) -> Tick,
+        world: &mut impl FnMut(Tick) -> Result<Here<'solid>, Error>,
+    ) -> Result<Option<PlannedContact>, Error> {
+        let Self {
+            profile,
+            path: walk,
+            size,
+            actor,
+            steps,
+            stride: distance_step,
+            initial_ground,
+            ..
+        } = *self;
+        let i = state.next;
+        if steps == 0 || i > steps {
+            return Ok(None);
+        }
+        let ends = walk.ends();
+        let distance = walk.motion(ends).distance;
+        let foot = (profile.first_foot + i) % 2;
+        let capture_swing = profile.shoes[foot].swing_share * 2.0;
+        let landing_distance = if i == steps {
+            distance
+        } else {
+            distance_step * (i as f32 + EDGE_STEP)
+        };
+        let mut land = snap_contact(if i == steps {
+            ends
+        } else {
+            walk.at_distance(landing_distance)
+        });
+        let regular_lift =
+            walk.at_distance((landing_distance - distance_step * capture_swing).max(0.0));
+        let capture_lift = land - Tick::from_seconds(f64::from(profile.shoes[foot].swing_seconds));
+        let mut lift = if i == steps {
+            let ready = state.contacts[1 - foot].land.max(capture_lift);
+            land = snap_contact(
+                ready + Tick::from_seconds(f64::from(profile.shoes[foot].swing_seconds)),
+            );
+            ready
+        } else if i == 0 {
+            capture_lift.max(state.contacts[foot].land)
+        } else if i < 2 || i + 2 >= steps {
+            regular_lift
+                .min(capture_lift)
+                .max(state.contacts[1 - foot].land)
+        } else {
+            regular_lift.max(state.contacts[foot].land)
+        };
+        lift = lift.max(state.contacts[1 - foot].land);
+        land = land.max(snap_contact(lift + ROW_STEP));
+        let phase = (i < steps).then(|| {
+            let delta = landing_distance - walk.motion(land).distance;
+            (land, delta * profile.phase_step / distance_step)
+        });
+        let terminal = i + 1 >= steps;
+        let previous_step = &state.contacts[foot];
+        let previous = &previous_step.at;
+        let standing_z = state.contacts[1 - foot].at.sole[2];
+        let landing_world = world(land)?;
+        let at = self.plant(
+            foot,
+            if terminal { ends } else { land },
+            land,
+            &landing_world,
+            false,
+            if terminal {
+                0.0
+            } else if i == 0 {
+                0.50
+            } else {
+                1.0
+            },
+            Some(standing_z.max(previous.sole[2])),
+        )?;
+        if at.descends && i > 0 {
+            let standing = state.contacts[1 - foot].land + ROW_STEP;
+            let release = (lift - Tick::from_seconds(0.10)).max(standing);
+            lift = release.min(lift);
+        }
+        let shoe = &profile.shoes[foot];
+        let ratio = std::array::from_fn(|axis| size[axis] / profile.mesh_size[axis]);
+        let from = stance_contact(shoe, ratio, previous_step, lift);
+        let into = landing_contact(shoe, ratio, &at, terminal);
+        let curve = SwingCurve::new(
+            shoe,
+            from,
+            into,
+            TurnBlend::new(previous.basis, at.basis),
+            ratio,
+        );
+        let direction = walk.motion(land).direction;
+        let foot_length = dot(profile.rig.forward, sub(shoe.idle.ball, shoe.idle.heel)).abs();
+        let radius = (size[2] * 0.020).clamp(0.025, 0.055);
+        let shoe_cap = Capsule {
+            radius,
+            height: 2.0 * radius,
+        };
+        let sole_offset = (at.ankle[2] - at.sole[2]).max(0.0);
+        let toe = |u, raise| {
+            let ankle = curve.ankle(shoe, u, raise);
+            add(
+                ankle,
+                [
+                    direction[0] * foot_length * 0.6,
+                    direction[1] * foot_length * 0.6,
+                    -sole_offset + 0.012,
+                ],
+            )
+        };
+        let mut clearance = Clearance {
+            soft_departure: at.descends,
+            lip: if at.descends {
+                (0.19 * (standing_z.max(previous.sole[2]) - at.sole[2])).min(0.024)
+            } else {
+                0.0
+            },
+            ..Clearance::default()
+        };
+        for segment in 1..16 {
+            let u = segment as f32 / 16.0;
+            let at = toe(u, Clearance::default());
+            if let Some(hit) = self.ground(&landing_world, at, 0.26, 0.06)? {
+                let needed = (hit.place[2] + 0.008 - at[2]).max(0.0) / lift_shape(u).max(0.18);
+                clearance.arc = clearance.arc.max(needed);
+            }
+        }
+        // The heel can still be over a tread after the toe clears it.
+        // Check the skinned underside and rim along the captured swing.
+        let lower = initial_ground.min(previous.sole[2]).min(at.sole[2]);
+        let forward = [direction[0], direction[1], 0.0];
+        let raised: Vec<_> = landing_world.bounds_above(lower + 0.01, actor).collect();
+        let rim_samples = if !raised.is_empty() { 1..48 } else { 1..1 };
+        for segment in rim_samples {
+            let u = segment as f32 / 48.0;
+            let shape = clearance.edge_shape(u);
+            let padding = (0.09 * shape).min(0.014);
+            let raw = Shoe::sample(&shoe.swing, u);
+            let (ankle, turn) = curve.at(
+                shoe,
+                u,
+                Clearance {
+                    edge: 0.0,
+                    ..clearance
+                },
+            );
+            for local in raw.sole {
+                let offset = rotate_back(raw.turn, sub(local, raw.ankle));
+                let offset = std::array::from_fn(|i| offset[i] * ratio[i]);
+                let point = add(ankle, rotate(turn, offset));
+                for offset in [-padding, 0.0, padding] {
+                    let point = add(point, forward.map(|x| x * offset));
+                    if raised.iter().any(|&(low, high)| {
+                        (low[0]..=high[0]).contains(&point[0])
+                            && (low[1]..=high[1]).contains(&point[1])
+                    }) && let Some(hit) = self.ground(&landing_world, point, 0.26, 0.03)?
+                        && hit.place[2] > lower + 0.01
+                    {
+                        let needed = (hit.place[2] + 0.008 * shape - point[2]).max(0.0) / shape;
+                        clearance.edge = clearance.edge.max(needed);
+                    }
+                }
+            }
+        }
+        // Sweep the middle arc. The contact ends use the planted sole and heel/ball pivot.
+        for segment in 3..=12 {
+            let u = segment as f32 / 16.0;
+            let v = (segment + 1) as f32 / 16.0;
+            if raised.is_empty() && toe(u, clearance)[2].min(toe(v, clearance)[2]) > lower + 0.01 {
+                continue;
+            }
+            while let Some(hit) = landing_world.sweep_ignoring(
+                shoe_cap,
+                toe(u, clearance),
+                toe(v, clearance),
+                actor,
+            )? {
+                clearance.arc += 0.025;
+                if clearance.at(0.5) > 0.18 {
+                    return Err(refused(
+                        "act.swing_blocked",
+                        format!(
+                            "a shoe meets solid {} at {:?}",
+                            hit.touch.thing.0, hit.touch.place
+                        ),
+                        "use a shorter step or give a waypoint around the obstruction",
+                    ));
+                }
+            }
+        }
+        // The touchdown and the whole swing curve are fixed before it starts.
+        // If that curve cannot fit the requested time, the caller slows the walk.
+        if i == steps {
+            let descent = (previous.sole[2] - at.sole[2]).max(0.0);
+            let extra = (descent + clearance.edge) / 0.6;
+            land = snap_contact(land + Tick::from_seconds(f64::from(extra)));
+            if land != at.chosen_at {
+                let touchdown_world = world(land)?;
+                let touchdown = self.plant(
+                    foot,
+                    ends,
+                    land,
+                    &touchdown_world,
+                    false,
+                    0.0,
+                    Some(standing_z.max(previous.sole[2])),
+                )?;
+                if touchdown.ground != at.ground
+                    || touchdown.sole != at.sole
+                    || touchdown.ankle != at.ankle
+                    || touchdown.basis != at.basis
+                {
+                    return Err(refused(
+                        "act.landing_changed",
+                        "the final support changes before the swing can reach it",
+                        "keep the landing clear through touchdown, or give the walk another destination",
+                    ));
+                }
+            }
+        }
+        let mut speed_ratio = 1.0_f32;
+        let dt = (land - lift).seconds() as f32 / 96.0;
+        if dt > 0.0 && shoe.swing_peak > 0.0 {
+            let mut last = from.0;
+            for sample in 1..=96 {
+                let u = sample as f32 / 96.0;
+                let here = curve.ankle(shoe, u, clearance);
+                let displacement = sub(here, last);
+                let speed = dot(displacement, displacement).sqrt() / dt;
+                speed_ratio = speed_ratio.max(speed / (1.3 * shoe.swing_peak));
+                last = here;
+            }
+        }
+        let speed = walk.motion(land).speed;
+        // Stance timing comes from the current clip cadence. It does not need
+        // to know where this foot will land two footfalls from now.
+        let stance = (2.0 - capture_swing) * distance_step / walk.peak_speed().max(0.01);
+        let step = FootStep {
+            land,
+            lift,
+            at,
+            clearance,
+            strength: (speed / profile.speed).clamp(0.12, 1.0),
+            roll_until: land + Tick::from_seconds(f64::from(stance)),
+            terminal,
+            swing: Some(curve),
+        };
+        state.contacts[foot] = step.clone();
+        state.next += 1;
+        Ok(Some(PlannedContact {
+            step,
+            side: foot,
+            phase,
+            speed_ratio,
+        }))
     }
 }
 
@@ -1296,17 +1704,29 @@ impl Footwork {
         [self.stand, self.walk]
     }
 
-    pub fn base(&self, walk: &Walk, mut base: Base, tick: Tick) -> Base {
+    pub fn base(&self, walk: &Walk, base: Base, tick: Tick) -> Base {
         let motion = walk.motion(tick);
+        self.base_for(walk, base, tick, motion)
+    }
+
+    fn base_for(&self, walk: &Walk, mut base: Base, tick: Tick, motion: Motion) -> Base {
         let join =
             ease((tick - self.starts).0 as f32 / (self.first_land - self.starts).0.max(1) as f32);
         let weight = ease(motion.speed / walk.peak_speed().max(0.01)).min(join);
-        let turn = heading(self.forward, motion.direction, base.turn);
-        base.turn = slerp(
-            base.turn,
-            turn,
-            ease((tick - self.starts).seconds() as f32 / 0.25),
-        );
+        let turn_share = ease((tick - self.starts).seconds() as f32 / 0.25);
+        base.turn = if motion.direction == self.direction {
+            if turn_share == 1.0 {
+                self.faced
+            } else {
+                slerp(base.turn, self.facing, turn_share)
+            }
+        } else {
+            slerp(
+                base.turn,
+                heading(self.forward, motion.direction, base.turn),
+                turn_share,
+            )
+        };
         base.place = motion.place;
         let n = self.height.partition_point(|(at, _, _)| *at <= tick);
         if let Some(&(time, from, shift)) = self.height.get(n.saturating_sub(1)) {
@@ -1366,27 +1786,49 @@ impl Footwork {
         self.weight_shift.map(|axis| axis * before * (1.0 - after))
     }
 
-    fn filter_height(&mut self, walk: &Walk, entry: Base) {
-        // Film planning has the whole route. The horizontal spring previews 75 ms
-        // and the height spring samples 12 rows ahead. The reach ceiling's reverse
-        // pass can propagate a lower constraint back through the remaining route.
-        let ends = self.ends().max(walk.ends()) + Tick::from_seconds(0.30);
+    fn height_through(
+        &mut self,
+        walk: &Walk,
+        entry: Base,
+        state: &mut HeightState,
+        horizon: Tick,
+        uneven: bool,
+        poses: bool,
+    ) -> Vec<StepPose> {
+        // The current swing supplies the furthest terrain we can use. The
+        // previews and the reverse reach envelope stop at its touchdown.
+        let mut at = if state.vertical.is_none() {
+            self.starts
+        } else {
+            state.tick + ROW_STEP
+        };
+        if at > horizon && state.tick >= horizon {
+            return Vec::new();
+        }
+        at = at.min(horizon);
         let initial_z = walk.motion(self.starts).place[2];
-        let mut at = self.starts;
-        let mut targets = Vec::new();
-        let mut advance = 0.0_f32;
-        let mut advance_rate = 0.0_f32;
+        let rows_in_step = ((horizon - at + ROW_STEP - Tick(1)).0 / ROW_STEP.0 + 1) as usize;
+        let mut targets = Vec::with_capacity(rows_in_step);
+        self.height.reserve(rows_in_step);
         let distance = walk.motion(walk.ends()).distance;
-        let mut previous = at;
-        let uneven = self
+        let mut previous = state.tick;
+        let reach_share = if uneven { 0.998 } else { 0.997 };
+        let rise = self
             .legs
             .iter()
-            .flat_map(|(_, steps)| steps)
-            .any(|step| (step.at.sole[2] - self.initial_ground).abs() > 0.01);
-        let reach_share = if uneven { 0.998 } else { 0.997 };
+            .enumerate()
+            .find_map(|(side, (_, steps))| {
+                let landing = steps.last()?;
+                (landing.land == horizon && landing.lift < landing.land)
+                    .then(|| landing.at.sole[2] - surface(&self.legs[1 - side].1, horizon))
+            })
+            .unwrap_or(0.0);
+        let ascent = (rise - 0.08).max(0.0);
+        let stepping_up = rise > 0.02;
         let sample = |at| {
-            let mut base = self.base(walk, entry, at);
             let motion = walk.motion(at);
+            let raw_base = self.base_for(walk, entry, at, motion);
+            let mut base = raw_base;
             let heights = self.legs.each_ref().map(|(_, steps)| surface(steps, at));
             let terrain = (heights[0] + heights[1]) * 0.5 - self.initial_ground;
             let walk_clip = base.clips[1];
@@ -1394,53 +1836,87 @@ impl Footwork {
                 initial_z + terrain + self.idle_lift + self.stance_lift * walk_clip.weight;
             let bound =
                 0.18 * ease(motion.distance / 0.2) * ease((distance - motion.distance) / 0.2);
-            let goals = self.goals(at);
+            let goals = self.foot_goals(at);
             let legs = self.pelvis.at(walk_clip.time, walk_clip.weight);
             let shift = self.start_shift(at);
-            let performer = &*self;
+            let evaluate = self.height_probe(base, at, &legs, &goals, reach_share);
             let candidate = move |d: f32| {
-                let mut pose = base;
                 let place = walk.point_at_distance(motion.distance + d);
                 let place = add(place, shift);
-                pose.place[..2].copy_from_slice(&place[..2]);
-                performer.body_height(pose, at, &legs, &goals, reach_share)
+                evaluate(place)
             };
-            (base.place[2], bound, candidate)
+            // With split support heights, favour the upper end of the reachable
+            // band. The lower leg's extension is still a hard ceiling.
+            let bias = (heights[0] - heights[1]).abs() * 0.10;
+            (
+                base.place[2],
+                bound,
+                candidate,
+                bias,
+                raw_base,
+                goals,
+                motion.distance,
+                shift,
+            )
         };
+        let mut probes = Vec::with_capacity(rows_in_step);
         loop {
-            let (z, bound, candidate) = sample(at);
-            let preview = (at + Tick::from_seconds(0.075)).min(ends);
-            let (_, preview_bound, predicted) = sample(preview);
-            let requested = [-1.0_f32, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75, 1.0]
-                .into_iter()
-                .map(|share| {
-                    let distance = share * preview_bound;
-                    let (wish, ceiling) = predicted(distance);
-                    (distance, (wish - ceiling).max(0.0) + 0.10 * distance.abs())
-                })
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                .map_or(0.0, |choice| choice.0);
-            let dt = (at - previous).seconds() as f32;
-            let drift = advance - requested;
-            let response = (advance_rate + 23.0 * drift) * dt;
-            let decay = (-23.0 * dt).exp();
-            advance = (requested + (drift + response) * decay).clamp(-bound, bound);
-            advance_rate = (advance_rate - 23.0 * response) * decay;
-            let (desired, ceiling) = candidate(advance);
-            targets.push((at, z + desired, z + ceiling, advance));
-            if at == ends {
+            probes.push((at, sample(at)));
+            if at == horizon {
                 break;
             }
+            at = (at + ROW_STEP).min(horizon);
+        }
+        const FORWARD_LEAD_ROWS: usize = 9;
+        for (i, (at, (z, bound, candidate, height_bias, ..))) in probes.iter().enumerate() {
+            let at = *at;
+            let (_, preview_bound, predicted, preview_bias, ..) =
+                &probes[(i + FORWARD_LEAD_ROWS).min(probes.len() - 1)].1;
+            let (wish, ceiling) = predicted(0.0);
+            let requested = if wish + preview_bias <= ceiling || *preview_bound == 0.0 {
+                0.0
+            } else {
+                [-1.0_f32, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75, 1.0]
+                    .into_iter()
+                    .map(|share| {
+                        let distance = share * preview_bound;
+                        let (wish, ceiling) = predicted(distance);
+                        let bias = if uneven { 0.05 } else { 0.10 };
+                        (
+                            distance,
+                            (wish + preview_bias - ceiling).max(0.0) + bias * distance.abs(),
+                        )
+                    })
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map_or(0.0, |choice| choice.0)
+            };
+            // Shift toward the lower planted leg just before reaching a tall
+            // tread. That leg can then carry the pelvis higher at touchdown.
+            let approach = ease(1.0 - (horizon - at).seconds() as f32 / 0.25);
+            let requested =
+                (requested - (0.5 * ascent).min(0.035) * approach).clamp(-bound, *bound);
+            let dt = (at - previous).seconds() as f32;
+            let drift = state.forward - requested;
+            let response = (state.forward_rate + 23.0 * drift) * dt;
+            let decay = (-23.0 * dt).exp();
+            state.forward = (requested + (drift + response) * decay).clamp(-bound, *bound);
+            state.forward_rate = (state.forward_rate - 23.0 * response) * decay;
+            let (desired, ceiling) = candidate(state.forward);
+            targets.push((at, z + desired + height_bias, z + ceiling, state.forward));
             previous = at;
-            at = (at + ROW_STEP).min(ends);
         }
 
         // Every planted ankle must remain within reach. Spread a drop in the
         // reachable pelvis height before touchdown rather than dropping at contact.
         const VERTICAL_RATE: f32 = 0.60;
+        let upward_rate = if stepping_up { 0.90 } else { VERTICAL_RATE };
+        if let Some((_, _, ceiling)) = state.vertical {
+            let dt = (targets[0].0 - state.tick).seconds() as f32;
+            targets[0].2 = targets[0].2.min(ceiling + upward_rate * dt);
+        }
         for i in 1..targets.len() {
             let dt = (targets[i].0 - targets[i - 1].0).seconds() as f32;
-            targets[i].2 = targets[i].2.min(targets[i - 1].2 + VERTICAL_RATE * dt);
+            targets[i].2 = targets[i].2.min(targets[i - 1].2 + upward_rate * dt);
         }
         for i in (0..targets.len() - 1).rev() {
             let dt = (targets[i + 1].0 - targets[i].0).seconds() as f32;
@@ -1449,21 +1925,24 @@ impl Footwork {
 
         // Solve the critically damped spring against the known support target.
         // Its response is anticipated so the filter does not lift a foot at touchdown.
-        const FREQUENCY: f32 = 19.0;
-        const LEAD_ROWS: usize = 12;
-        let mut height = initial_z.min(targets[0].2);
-        let mut velocity = 0.0_f32;
-        self.height.reserve_exact(targets.len());
-        self.height.push((self.starts, height, 0.0));
-        for (i, &(at, _, ceiling, advance)) in targets.iter().enumerate().skip(1) {
-            let dt = (at - targets[i - 1].0).seconds() as f32;
-            let (_, desired, predicted_limit, _) = targets[(i + LEAD_ROWS).min(targets.len() - 1)];
+        // A tall tread needs weight transfer before its contact. Lead the
+        // current support change sooner without querying the next swing.
+        let frequency = if stepping_up { 29.0 } else { 19.0 };
+        let lead_rows = if stepping_up { 20 } else { 12 };
+        let (mut height, mut velocity, _) =
+            state
+                .vertical
+                .unwrap_or((initial_z.min(targets[0].2), 0.0, targets[0].2));
+        let mut rows = Vec::with_capacity(if poses { targets.len() } else { 0 });
+        for (i, &(at, _, ceiling, advance)) in targets.iter().enumerate() {
+            let dt = (at - state.tick).seconds() as f32;
+            let (_, desired, predicted_limit, _) = targets[(i + lead_rows).min(targets.len() - 1)];
             let target = desired.min(predicted_limit);
             let drift = height - target;
-            let response = (velocity + FREQUENCY * drift) * dt;
-            let decay = (-FREQUENCY * dt).exp();
+            let response = (velocity + frequency * drift) * dt;
+            let decay = (-frequency * dt).exp();
             let next_height = target + (drift + response) * decay;
-            let next_velocity = (velocity - FREQUENCY * response) * decay;
+            let next_velocity = (velocity - frequency * response) * decay;
             height = next_height.min(ceiling);
             velocity = if next_height <= ceiling {
                 next_velocity
@@ -1471,20 +1950,37 @@ impl Footwork {
                 next_velocity.min(0.0)
             };
             self.height.push((at, height, advance));
+            if poses {
+                let (_, _, _, _, base, goals, travel, shift) = &probes[i].1;
+                let mut base = *base;
+                if advance != 0.0 {
+                    let place = add(walk.point_at_distance(travel + advance), *shift);
+                    base.place[..2].copy_from_slice(&place[..2]);
+                }
+                base.place[2] = height + shift[2];
+                rows.push(StepPose {
+                    tick: at,
+                    base,
+                    goals: self.named_goals(*goals),
+                });
+            }
+            state.tick = at;
+            state.vertical = Some((height, velocity, ceiling));
         }
+        rows
     }
 
-    fn body_height(
+    fn height_probe(
         &self,
         base: Base,
         at: Tick,
         legs: &[LegPose; 2],
-        goals: &[LimbGoal; 2],
+        goals: &[FootGoal; 2],
         reach_share: f32,
-    ) -> (f32, f32) {
+    ) -> impl Fn(Vec3) -> (f32, f32) + use<> {
         let world = |p: Vec3| {
             add(
-                base.place,
+                [0.0, 0.0, base.place[2]],
                 rotate(
                     base.turn,
                     std::array::from_fn(|axis| {
@@ -1494,71 +1990,80 @@ impl Footwork {
             )
         };
         let length = |v| dot(v, v).sqrt();
-        let mut desired = f32::NEG_INFINITY;
-        let mut reach = f32::INFINITY;
-        for (i, leg) in legs.into_iter().enumerate() {
+        let probes = legs.each_ref().map(|leg| {
             let (hip, knee, ankle) = (world(leg.hip), world(leg.knee), world(leg.ankle));
-            let delta = sub(hip, goals[i].target);
-            let across = dot([delta[0], delta[1], 0.0], delta);
-            let offset = |span: f32| (span * span - across).max(0.0).sqrt() - delta[2];
             let longest = (length(sub(hip, knee)) + length(sub(knee, ankle))) * reach_share;
-            let (_, moving, u) = swing(&self.legs[i].1, at);
-            let support = moving.map_or(1.0, |_| 1.0 - ease(u.min(1.0 - u) / 0.035));
-            reach = reach.min(offset(longest));
-            if support > 0.0 {
-                desired = desired.max(offset(length(sub(hip, ankle))) * support);
+            (
+                hip,
+                longest * longest,
+                dot(sub(hip, ankle), sub(hip, ankle)),
+            )
+        });
+        let constraints = std::array::from_fn::<_, 2, _>(|side| {
+            let (hip, reach, relaxed) = probes[side];
+            let (_, moving, u) = swing(&self.legs[side].1, at);
+            let weight = moving.map_or(1.0, |_| 1.0 - ease(u.min(1.0 - u) / 0.035));
+            (sub(hip, goals[side].target), reach, relaxed, weight)
+        });
+        let ik = goals[0].weight;
+        move |place| {
+            let mut desired = f32::NEG_INFINITY;
+            let mut reach = f32::INFINITY;
+            for (delta, longest, relaxed, support) in constraints {
+                let x = place[0] + delta[0];
+                let y = place[1] + delta[1];
+                let across = x * x + y * y;
+                let offset = |span_squared: f32| (span_squared - across).max(0.0).sqrt() - delta[2];
+                reach = reach.min(offset(longest));
+                if support > 0.0 {
+                    desired = desired.max(offset(relaxed) * support);
+                }
             }
+            let desired = if desired.is_finite() { desired } else { 0.0 };
+            (desired.clamp(-0.10, 0.15) * ik, reach)
         }
-        let desired = if desired.is_finite() { desired } else { 0.0 };
-        (desired.clamp(-0.10, 0.15) * goals[0].weight, reach)
     }
 
     pub fn goals(&self, at: Tick) -> [LimbGoal; 2] {
+        self.named_goals(self.foot_goals(at))
+    }
+
+    fn named_goals(&self, goals: [FootGoal; 2]) -> [LimbGoal; 2] {
         std::array::from_fn(|side| {
-            let (name, steps) = &self.legs[side];
+            let FootGoal {
+                target,
+                turn,
+                pole,
+                weight,
+            } = goals[side];
+            LimbGoal {
+                limb: self.legs[side].0.clone(),
+                target,
+                turn: Some(turn),
+                pole: Some(pole),
+                weight,
+            }
+        })
+    }
+
+    fn foot_goals(&self, at: Tick) -> [FootGoal; 2] {
+        std::array::from_fn(|side| {
+            let (_, steps) = &self.legs[side];
             let n = steps.partition_point(|step| step.land <= at).max(1);
             let landed = &steps[n - 1];
             let next = steps.get(n);
-            let phase = next.map_or(0.0, |step| {
-                (at - landed.land).0 as f32 / (step.lift - landed.land).0.max(1) as f32
-            });
-            let mut toe_off = self.contact(
-                side,
-                &landed.at,
-                if next.is_some() && n > 1 { phase } else { -1.0 },
-            );
-            if next.is_none() && landed.at.descends {
-                let shoe = &self.shoes[side];
-                let settle = ease((at - landed.land).seconds() as f32 / 0.18);
-                toe_off = settling_contact(shoe, self.size_ratio, &landed.at, settle);
-            }
-            let (ankle, turn) = match swing(steps, at) {
-                (_, Some(step), u) => {
-                    let heel_strike = landing_contact(
-                        &self.shoes[side],
-                        self.size_ratio,
-                        &step.at,
-                        n + 1 == steps.len(),
-                    );
-                    self.shoes[side].swing_at(
-                        u,
-                        toe_off,
-                        heel_strike,
-                        slerp(landed.at.basis, step.at.basis, 0.5),
-                        self.size_ratio,
-                        step.clearance,
-                    )
-                }
-                _ => toe_off,
+            let during_swing = next.filter(|step| at > step.lift);
+            let until = during_swing.map_or(at, |step| step.lift);
+            let toe_off = stance_contact(&self.shoes[side], self.size_ratio, landed, until);
+            let (_, active, u) = swing(steps, at);
+            let (ankle, turn, basis) = if let Some(step) = active
+                && let Some(curve) = step.swing
+            {
+                let (ankle, turn) = curve.at(&self.shoes[side], u, step.clearance);
+                (ankle, turn, curve.direction.at(u))
+            } else {
+                (toe_off.0, toe_off.1, landed.at.basis)
             };
-            let basis = next.map_or(landed.at.basis, |step| {
-                let (_, active, u) = swing(steps, at);
-                if active.is_some() {
-                    slerp(landed.at.basis, step.at.basis, u)
-                } else {
-                    landed.at.basis
-                }
-            });
             let forward = rotate(basis, self.forward);
             let knee = add(ankle, [0.8 * forward[0], 0.8 * forward[1], 0.36]);
             let start_support = &steps[0].at;
@@ -1568,18 +2073,13 @@ impl Footwork {
             } else {
                 ease((at - self.starts).seconds() as f32 / 0.10)
             };
-            LimbGoal {
-                limb: name.clone(),
+            FootGoal {
                 target: ankle,
-                turn: Some(turn),
-                pole: Some(knee),
+                turn,
+                pole: knee,
                 weight: fade,
             }
         })
-    }
-
-    fn contact(&self, side: usize, plant: &Plant, phase: f32) -> (Vec3, Turn) {
-        shoe_contact(&self.shoes[side], self.size_ratio, plant, phase)
     }
 
     pub fn events(&self) -> impl Iterator<Item = Footfall> + '_ {
@@ -1636,6 +2136,20 @@ fn shoe_contact(shoe: &Shoe, ratio: Vec3, plant: &Plant, phase: f32) -> (Vec3, T
         mix(roll.heel, roll.ball, ball),
         idle_pivot,
     )
+}
+
+fn stance_contact(shoe: &Shoe, ratio: Vec3, step: &FootStep, at: Tick) -> (Vec3, Turn) {
+    if step.terminal && step.at.descends {
+        let settle = ease((at - step.land).seconds() as f32 / 0.18);
+        settling_contact(shoe, ratio, &step.at, settle)
+    } else {
+        let phase = if step.terminal || step.roll_until == step.land {
+            -1.0
+        } else {
+            (at - step.land).0 as f32 / (step.roll_until - step.land).0.max(1) as f32
+        };
+        shoe_contact(shoe, ratio, &step.at, phase)
+    }
 }
 
 fn roll_about(

@@ -13,7 +13,7 @@ use rendom_motion::wind::{Field as WindField, Source as WindSource, WakeTrack};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A box in the world, turned.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WorldBox {
     /// Its middle.
     pub middle: Vec3,

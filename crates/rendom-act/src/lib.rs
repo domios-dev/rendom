@@ -8,8 +8,9 @@ mod stored;
 mod walk;
 
 pub use play::{Play, Span};
+pub use feet::{FootstepState, StepPlan, StepPose, WalkStep, Walker as WalkProfile};
 pub use stored::{Stored, freeze, home, open_frozen, perform_cached, perform_cached_with, preview, preview_with};
-pub use walk::WalkState;
+pub use walk::{Walk as WalkPath, WalkState};
 
 use rendom_core::Error;
 use rendom_scene::{Draft, Snapshot};

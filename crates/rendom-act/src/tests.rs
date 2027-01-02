@@ -1084,6 +1084,7 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
         let mut speed = 0.0_f32;
         let mut speed_at = Tick(0);
         let mut knee = [0.0_f32; 2];
+        let mut knee_at = [Tick(0); 2];
         for time in (0..=ends.0).step_by((rendom_scene::ROW_STEP.0 / 2) as usize) {
             let tick = Tick(time);
             let pose = film.pose_at(actor, tick).unwrap();
@@ -1138,7 +1139,11 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
                     }
                 } else {
                     let start = usize::from(landed <= 1);
-                    knee[start] = knee[start].max(bend(&world, side) - bend(&uncorrected, side));
+                    let added = bend(&world, side) - bend(&uncorrected, side);
+                    if added > knee[start] {
+                        knee[start] = added;
+                        knee_at[start] = tick;
+                    }
                     let sole = points.iter().copied().map(gap).fold(f32::INFINITY, f32::min);
                     if sole.abs() > sole_error {
                         sole_error = sole.abs();
@@ -1158,7 +1163,7 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
         let drift = slide.iter().map(|plant| plant.metres).fold(0.0, f32::max);
         let (steady_knee, first_knee) = if stones.is_empty() { (12.0, 20.0) } else { (28.0, 28.0) };
         eprintln!("{surface}: {drift:.5} m slide, {sole_error:.5} m sole, {toe_penetration:.5?} m toe (floor, raised), {speed:.2}/{clip_peak:.2} rad/s, {knee:?} degrees");
-        eprintln!("  drift by contact: {slide:.5?}; sole at {:.4}s; speed at {:.4}s", sole_at.seconds(), speed_at.seconds());
+        eprintln!("  drift by contact: {slide:.5?}; sole at {:.4}s; speed at {:.4}s; knees at {:?}", sole_at.seconds(), speed_at.seconds(), knee_at.map(Tick::seconds));
         if slide.iter().any(|plant| !plant.passes()) {
             eprintln!("  contacts: {falls:?}");
         }
@@ -1183,6 +1188,7 @@ fn solver_version_tracks_the_golden_walk_rows() {
     let expected = match crate::stored::SOLVER_VERSION {
         2 => "3346867fe167403e590d130cbfce34553a8f623b9658eff9ff588019c2531ac5",
         3 => "43451add8903387bc3eeb976ad9f0782242902141a0718228caf4ce62c598bb6",
+        4 => "550818b477f5ebe2ff83e80b75195a8e51e05afcff2efeb0ac21926945b3fc93",
         version => panic!("missing golden rows for performer version {version}"),
     };
     assert_eq!(digest, expected, "increment the solver version when existing walks change");
@@ -1203,6 +1209,117 @@ fn a_frozen_manifest_from_the_previous_solver_is_refused() {
     )]));
     std::fs::write(file, serde_json::to_vec(&manifest).unwrap()).unwrap();
     assert_eq!(crate::open_frozen(draft, saved.path()).unwrap_err().code, "perform.wrong_snapshot");
+}
+
+#[test]
+fn saving_a_planted_walk_resumes_the_same_film_poses() {
+    for raised_tread in [false, true] {
+        resume_walk_fixture(raised_tread);
+    }
+}
+
+fn resume_walk_fixture(raised_tread: bool) {
+    let (mut raw, folder) = traveller_walk_scene();
+    if !raised_tread {
+        raw["objects"].as_array_mut().unwrap().truncate(2);
+    }
+    let draft = traveller_walk_draft(&raw, &folder);
+    let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+    let play = crate::Play::new(draft.clone(), &solid).unwrap();
+    let actor = draft.scene().object("body").unwrap();
+    let action = &play.actions[&actor.name][0];
+    let crate::play::Movement::Walk { base, walk, feet: Some(film) } = &action.movement else {
+        panic!("traveller must have feet");
+    };
+    let bodies = draft.scene().objects.iter().map(|object| {
+        draft.body_at(object, &play.strikes, Tick(0), None).unwrap()
+    }).collect::<Vec<_>>();
+    let world = |_| solid.at_draft(&draft, &bodies);
+    let profile = crate::WalkProfile::from_mesh(
+        rendom_mesh::Mesh::read(&folder.join("traveller_far.glb")).unwrap(),
+        bodies[0].space().unwrap(),
+        ["foot_l", "foot_r"].map(|s| Name::new(s).unwrap()),
+    ).unwrap().unwrap();
+    let start_world = world(Tick(0)).unwrap();
+    let (plan, mut state) = profile.prepare_steps(
+        walk, Tick(0), *base, actor.body(), actor.id(), &start_world,
+    ).unwrap();
+    let snap = |tick: Tick| Tick(((tick.0 + 200) / 400) * 400);
+    let mut before_save = None;
+    for index in 0.. {
+        let mut queried = Vec::new();
+        let prior = state.tick();
+        let Some(step) = plan.step(&mut state, snap, |tick| {
+            queried.push(tick);
+            world(tick)
+        }).unwrap() else { break };
+        assert_eq!(queried.last().copied(), Some(step.touchdown()));
+        assert!(queried.len() <= 2 && queried.iter().all(|&tick| {
+            tick > prior && tick <= step.touchdown()
+        }), "{queried:?}");
+        if index == 2 {
+            let middle = step.poses.len() / 2;
+            let saved = serde_json::to_vec(&(&state, &step, middle)).unwrap();
+            before_save = Some(state);
+            let (reopened, pending, at): (crate::FootstepState, crate::WalkStep, usize) =
+                serde_json::from_slice(&saved).unwrap();
+            assert_eq!(pending.poses[at..], step.poses[middle..]);
+            assert_eq!(reopened.tick(), pending.touchdown());
+            state = reopened;
+        } else if let Some(original) = &mut before_save {
+            let continued = plan.step(original, snap, world).unwrap().unwrap();
+            assert_eq!(step.poses, continued.poses, "resumed swing {index}");
+        }
+        for pose in step.poses {
+            assert_eq!(pose.base, film.base(walk, *base, pose.tick), "base at {}", pose.tick.0);
+            assert_eq!(pose.goals, film.goals(pose.tick), "goals at {}", pose.tick.0);
+        }
+    }
+    let mut original = before_save.expect("walk must reach its checkpoint");
+    assert_eq!(plan.finish(&mut state), plan.finish(&mut original));
+}
+
+#[test]
+#[ignore = "CPU performance measurement; run explicitly in an optimized build"]
+fn timing_an_incremental_footstep() {
+    let (mut raw, folder) = traveller_walk_scene();
+    raw["objects"].as_array_mut().unwrap().truncate(2);
+    raw["objects"][1]["size"][0] = json!(60.0);
+    let draft = traveller_walk_draft(&raw, &folder);
+    let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+    let bodies = draft.scene().objects.iter().map(|object| {
+        draft.body_at(object, &draft.time().strikes, Tick(0), None).unwrap()
+    }).collect::<Vec<_>>();
+    let actor = draft.scene().object("body").unwrap();
+    let profile = crate::WalkProfile::from_mesh(
+        rendom_mesh::Mesh::read(&folder.join("traveller_far.glb")).unwrap(),
+        bodies[0].space().unwrap(), ["foot_l", "foot_r"].map(|s| Name::new(s).unwrap()),
+    ).unwrap().unwrap();
+    let base = bodies[0].pose.base.unwrap();
+    let points = [base.place, [19.2, 0.0, base.place[2]]];
+    let world = |_| solid.at_draft(&draft, &bodies);
+    let begin = world(Tick(0)).unwrap();
+    for pace in [profile.pace_for(19.2, profile.speed()), 0.335] {
+        let walk = crate::WalkPath::new(Tick::from_seconds(0.18), &points, pace).unwrap();
+        let (plan, start) = profile.prepare_steps(&walk, Tick(0), base, actor.body(), actor.id(), &begin).unwrap();
+        let mut timings = Vec::new();
+        for repeat in 0..=20 {
+            let mut state = start.clone();
+            loop {
+                let clock = std::time::Instant::now();
+                let Some(step) = plan.step(&mut state, |t| Tick(((t.0 + 200) / 400) * 400), world).unwrap() else { break };
+                if repeat > 0 {
+                    timings.push(clock.elapsed());
+                }
+                std::hint::black_box(step);
+            }
+        }
+        timings.sort_unstable();
+        let count = timings.len();
+        let ms = |index: usize| timings[index].as_secs_f64() * 1_000.0;
+        eprintln!("{count} steps at {pace:.3} m/s, median {:.4} ms, p95 {:.4} ms, maximum {:.4} ms",
+            ms(count / 2), ms((count * 95).div_ceil(100) - 1), ms(count - 1));
+    }
 }
 
 #[test]
