@@ -96,7 +96,7 @@ fn only_what_can_change_a_pixel_names_another_engine() {
     // A library that only another crate uses is no reason; one that writes the pixels is.
     let package = |name: &str| format!("\n[[package]]\nname = \"{name}\"\nversion = \"9.9.9\"\nsource = \"registry\"\n");
     assert_eq!(with("../Cargo.lock", &package("somebody-elses")), first);
-    let lock = std::fs::read_to_string(tree.path().join("Cargo.lock")).unwrap();
+    let lock = std::fs::read_to_string(tree.path().join("Cargo.lock")).unwrap().replace("\r\n", "\n");
     for library in ["half", "crc32fast"] {
         let at = lock.find(&format!("name = \"{library}\"\nversion = \"")).unwrap();
         let newer = format!("{}{}", &lock[..at], lock[at..].replacen("checksum = \"", "checksum = \"0", 1));
