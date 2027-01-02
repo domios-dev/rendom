@@ -207,7 +207,8 @@ impl Vm {
                 })?,
             )?;
             Ok(())
-        })?;
+        })
+        .map_err(film_guide)?;
         Ok(())
     }
 }
@@ -383,6 +384,14 @@ fn location(lua: &Lua, file: &str) -> Place {
 
 fn fault(code: &str, message: impl Into<String>) -> mlua::Error {
     mlua::Error::external(refused(code, message))
+}
+
+fn film_guide(mut error: Error) -> Error {
+    if error.next == "rendom guide script" {
+        error.next = "rendom guide film-scripts".into();
+    }
+    error.more = error.more.into_iter().map(film_guide).collect();
+    error
 }
 
 fn in_track() -> mlua::Error {

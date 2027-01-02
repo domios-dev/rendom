@@ -68,6 +68,7 @@ fn refusals_report_the_source_and_the_machine_can_be_used_again() {
         let text = format!("local box = actor 'box'\nbox:{method}('lamp')");
         let error = run(&vm, &text).unwrap_err();
         assert_eq!(error.code, "scene.not_yet");
+        assert_eq!(error.next, "rendom guide film-scripts");
         assert_eq!(error.place.unwrap().line, 2);
     }
     let text = "local box = actor 'box'
