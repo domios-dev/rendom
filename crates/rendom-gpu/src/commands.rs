@@ -1,5 +1,6 @@
 use crate::accel::{AccelInner, Kind};
-use crate::device::{Core, Fault, lock};
+use crate::device::{Core, Fault, Shared, lock};
+use crate::backend::{Backend, Command, CopyRegion, Raw};
 use crate::graphics::GraphicsPipelineInner;
 use crate::kernel::{KernelInner, descriptor};
 use crate::memory::{BufferInner, ImageInner, Memory, Touched, Use, WHOLE};
@@ -9,7 +10,7 @@ use rendom_shader::ParamKind;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering::SeqCst;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 /// How a `SamplerState` reads a texture. Outside the picture the edge goes on unless wrapping.
@@ -41,22 +42,6 @@ pub enum Binding {
     Constants(Arc<[u8]>),
 }
 
-pub(crate) enum BindingValues<'a> {
-    Named(&'a [(&'a str, Binding)]),
-    NamedDraw(&'a [(String, Binding)]),
-    Slots(&'a [Option<Binding>]),
-}
-
-impl<'a> BindingValues<'a> {
-    pub(crate) fn get(&self, index: usize, name: &str) -> Option<&'a Binding> {
-        match self {
-            Self::Named(bindings) => bindings.iter().find(|(n, _)| *n == name).map(|(_, b)| b),
-            Self::NamedDraw(bindings) => bindings.iter().find(|(n, _)| n == name).map(|(_, b)| b),
-            Self::Slots(bindings) => bindings.get(index).and_then(Option::as_ref),
-        }
-    }
-}
-
 type S = vk::PipelineStageFlags2;
 type A = vk::AccessFlags2;
 
@@ -86,6 +71,7 @@ struct ImageUse {
 /// the order in which they were filled; one that is dropped instead takes back what it was going to do.
 pub struct Commands {
     pub(crate) core: Arc<Core>,
+    device: Weak<Shared>,
     pool: vk::CommandPool,
     pub(crate) cb: vk::CommandBuffer,
     queries: vk::QueryPool,
@@ -96,6 +82,7 @@ pub struct Commands {
     arena: Vec<BufferInner>,
     arena_at: (usize, u64),
     pub(crate) keep: Vec<Held>,
+    pub(crate) bindings: Vec<Option<Binding>>,
     waits: Vec<crate::memory::Barrier>,
     images: Vec<vk::ImageMemoryBarrier2<'static>>,
     image_uses: HashMap<vk::Image, ImageUse>,
@@ -139,7 +126,7 @@ impl Device {
         let c = lock(&self.0.free).pop();
         let mut c = match c {
             Some(c) => c,
-            None => Commands::new(&self.0.core)?,
+            None => Commands::new(self)?,
         };
         c.begin()?;
         Ok(c)
@@ -356,7 +343,8 @@ impl Submission {
 }
 
 impl Commands {
-    fn new(core: &Arc<Core>) -> Result<Commands> {
+    fn new(device: &Device) -> Result<Commands> {
+        let core = &device.0.core;
         let err = |r| core.error("prepare a list of commands", r);
         unsafe {
             let pool = core
@@ -370,6 +358,7 @@ impl Commands {
                 .map_err(err)?;
             let mut c = Commands {
                 core: core.clone(),
+                device: Arc::downgrade(&device.0),
                 pool,
                 cb: vk::CommandBuffer::null(),
                 queries: vk::QueryPool::null(),
@@ -380,6 +369,7 @@ impl Commands {
                 arena: vec![],
                 arena_at: (0, 0),
                 keep: vec![],
+                bindings: vec![],
                 waits: vec![],
                 images: vec![],
                 image_uses: HashMap::new(),
@@ -518,8 +508,63 @@ impl Commands {
         self.stamps + n <= QUERIES
     }
 
-    /// Reads the card's clock when everything before has finished. Returns the number of the reading.
+    pub(crate) fn record(&mut self, command: Command<'_, Raw>) -> Result<()> {
+        let device = self.device.upgrade().map(Device).ok_or_else(|| {
+            Error::new("gpu.commands", "The recording device was closed", "Open a device and begin a new command list.")
+        })?;
+        device.record(self, command)
+    }
+
     pub fn stamp(&mut self) -> Result<u32> {
+        let index = self.stamps;
+        self.record(Command::Stamp)?;
+        Ok(index)
+    }
+
+    pub fn upload(&mut self, to: &Buffer, offset: u64, bytes: &[u8]) -> Result<()> {
+        self.record(Command::Upload { to: &Raw::from(to), offset, bytes })
+    }
+
+    pub fn fill(&mut self, to: &Buffer, value: u32) -> Result<()> {
+        self.record(Command::Fill { to: &Raw::from(to), value })
+    }
+
+    pub fn mark(&mut self, to: &Buffer, offset: u64, value: u64) -> Result<()> {
+        self.record(Command::Mark { to: &Raw::from(to), offset, value })
+    }
+
+    pub fn copy_buffer(&mut self, from: &Buffer, to: &Buffer) -> Result<()> {
+        self.record(Command::Copy { from: &Raw::from(from), to: &Raw::from(to), region: CopyRegion::Whole })
+    }
+
+    pub fn copy_buffer_range(&mut self, from: &Buffer, src_offset: u64, to: &Buffer, dst_offset: u64, size: u64) -> Result<()> {
+        self.record(Command::Copy {
+            from: &Raw::from(from), to: &Raw::from(to),
+            region: CopyRegion::Bytes { source: src_offset, destination: dst_offset, size },
+        })
+    }
+
+    pub fn copy_image_to_buffer(&mut self, from: &Image, to: &Buffer) -> Result<()> {
+        self.record(Command::Copy { from: &Raw::from(from), to: &Raw::from(to), region: CopyRegion::Whole })
+    }
+
+    pub fn copy_buffer_to_image(&mut self, from: &Buffer, to: &Image) -> Result<()> {
+        self.record(Command::Copy { from: &Raw::from(from), to: &Raw::from(to), region: CopyRegion::Whole })
+    }
+
+    pub fn blit_image(&mut self, from: &Image, to: &Image) -> Result<()> {
+        self.record(Command::Copy { from: &Raw::from(from), to: &Raw::from(to), region: CopyRegion::Whole })
+    }
+
+    pub fn build(&mut self, to: &Accel, instances: Option<(&Buffer, u32)>) -> Result<()> {
+        let instances = instances.map(|(buffer, count)| (Raw::from(buffer), count));
+        self.record(Command::Build {
+            to: &Raw::from(to), instances: instances.as_ref().map(|(buffer, count)| (buffer, *count)),
+        })
+    }
+
+    /// Reads the card's clock when everything before has finished. Returns the number of the reading.
+    pub(crate) fn encode_stamp(&mut self) -> Result<u32> {
         if !self.has_stamps(1) {
             return Err(Error::new(
                 "gpu.too_many_stamps",
@@ -564,7 +609,7 @@ impl Commands {
     }
 
     /// Copies bytes from here into a buffer on the card.
-    pub fn upload(&mut self, to: &Buffer, offset: u64, bytes: &[u8]) -> Result<()> {
+    pub(crate) fn encode_upload(&mut self, to: &Buffer, offset: u64, bytes: &[u8]) -> Result<()> {
         if !to.holds(offset, bytes.len() as u64) || !offset.is_multiple_of(4) {
             return Err(Error::new(
                 "gpu.buffer_write",
@@ -611,7 +656,7 @@ impl Commands {
     }
 
     /// Fills a buffer with one 32 bit pattern.
-    pub fn fill(&mut self, b: &Buffer, value: u32) -> Result<()> {
+    pub(crate) fn encode_fill(&mut self, b: &Buffer, value: u32) -> Result<()> {
         self.hold(b, true)?;
         self.touch_buffer(b, S::ALL_TRANSFER, A::TRANSFER_WRITE, true);
         self.flush();
@@ -624,7 +669,7 @@ impl Commands {
     }
 
     /// Writes a number into a buffer after everything before: proof that the card came this far.
-    pub fn mark(&mut self, b: &Buffer, offset: u64, value: u64) -> Result<()> {
+    pub(crate) fn encode_mark(&mut self, b: &Buffer, offset: u64, value: u64) -> Result<()> {
         if !b.holds(offset, 8) || !offset.is_multiple_of(4) {
             return Err(Error::new(
                 "gpu.buffer_write",
@@ -648,10 +693,10 @@ impl Commands {
     }
 
     /// Fills an image with one colour.
-    pub fn clear(&mut self, i: &Image, colour: [f32; 4]) {
+    pub(crate) fn encode_clear(&mut self, i: &Image, colour: [f32; 4]) {
         self.touch_image(i, S::ALL_TRANSFER, A::TRANSFER_WRITE, true);
         self.flush();
-        let value = if i.desc().format == crate::Format::R32Uint {
+        let value = if i.desc().format.is_uint() {
             vk::ClearColorValue {
                 uint32: colour.map(|c| c as u32),
             }
@@ -670,12 +715,12 @@ impl Commands {
     }
 
     /// Copies the first bytes that fit into both.
-    pub fn copy_buffer(&mut self, from: &Buffer, to: &Buffer) -> Result<()> {
-        self.copy_buffer_range(from, 0, to, 0, from.size().min(to.size()))
+    pub(crate) fn encode_copy_buffer(&mut self, from: &Buffer, to: &Buffer) -> Result<()> {
+        self.encode_copy_buffer_range(from, 0, to, 0, from.size().min(to.size()))
     }
 
     /// Copies `size` bytes from `from[src_offset..]` into `to[dst_offset..]`.
-    pub fn copy_buffer_range(
+    pub(crate) fn encode_copy_buffer_range(
         &mut self,
         from: &Buffer,
         src_offset: u64,
@@ -760,7 +805,7 @@ impl Commands {
     }
 
     /// The pixels, row by row from the top, without gaps.
-    pub fn copy_image_to_buffer(&mut self, from: &Image, to: &Buffer) -> Result<()> {
+    pub(crate) fn encode_copy_image_to_buffer(&mut self, from: &Image, to: &Buffer) -> Result<()> {
         Self::fits(from, to)?;
         self.hold(to, true)?;
         self.touch_image(from, S::ALL_TRANSFER, A::TRANSFER_READ, false);
@@ -778,7 +823,7 @@ impl Commands {
         Ok(())
     }
 
-    pub fn copy_buffer_to_image(&mut self, from: &Buffer, to: &Image) -> Result<()> {
+    pub(crate) fn encode_copy_buffer_to_image(&mut self, from: &Buffer, to: &Image) -> Result<()> {
         Self::fits(to, from)?;
         self.hold(from, false)?;
         self.touch_buffer(from, S::ALL_TRANSFER, A::TRANSFER_READ, false);
@@ -797,24 +842,13 @@ impl Commands {
     }
 
     /// Scales or converts one colour image into another on the card, using the same linear blit as the swapchain.
-    pub fn blit_image(&mut self, from: &Image, to: &Image) -> Result<()> {
+    pub(crate) fn encode_blit_image(&mut self, from: &Image, to: &Image) -> Result<()> {
+        if from.is(to) {
+            return Err(Error::new("gpu.copy_self", format!("'{}' would be copied onto itself", from.name()), "Blit into another image."));
+        }
         let src = from.desc();
         let dst = to.desc();
-        if src.format.is_depth() || dst.format.is_depth() || src.samples > 1 || dst.samples > 1 {
-            return Err(Error::new(
-                "gpu.blit",
-                format!(
-                    "Cannot blit '{}' ({:?}, {}x) into '{}' ({:?}, {}x)",
-                    from.name(),
-                    src.format,
-                    src.samples,
-                    to.name(),
-                    dst.format,
-                    dst.samples,
-                ),
-                "Blit single-sampled colour images only.",
-            ));
-        }
+        src.require_blit_to(from.name(), dst, to.name())?;
         self.touch_image(from, S::BLIT, A::TRANSFER_READ, false);
         self.touch_image(to, S::BLIT, A::TRANSFER_WRITE, true);
         self.flush();
@@ -844,7 +878,7 @@ impl Commands {
                 },
             ],
         }];
-        let filter = if src.width == dst.width && src.height == dst.height {
+        let filter = if src.format.is_uint() || (src.width == dst.width && src.height == dst.height) {
             vk::Filter::NEAREST
         } else {
             vk::Filter::LINEAR
@@ -864,12 +898,12 @@ impl Commands {
     }
 
     /// Builds a ray structure: a mesh without `instances`, a scene from a buffer of instance records and their number.
-    pub fn build(&mut self, a: &Accel, instances: Option<(&Buffer, u32)>) -> Result<()> {
+    pub(crate) fn encode_build(&mut self, a: &Accel, instances: Option<(&Buffer, u32)>) -> Result<()> {
         self.build_inner(a, instances, false)
     }
 
     /// Updates (refits) a dynamic mesh ray structure in-place after its vertices moved with unchanged topology.
-    pub fn refit(&mut self, a: &Accel) -> Result<()> {
+    pub(crate) fn encode_refit(&mut self, a: &Accel) -> Result<()> {
         self.build_inner(a, None, true)
     }
 
@@ -1076,13 +1110,13 @@ impl Commands {
         from: [u32; 3],
         count: [u32; 3],
     ) -> Result<()> {
-        self.dispatch_with(k, BindingValues::Named(bindings), from, count)
+        crate::backend::dispatch_named(self, k, bindings, crate::backend::Dispatch::Direct { from, groups: count })
     }
 
-    pub(crate) fn dispatch_with(
+    pub(crate) fn encode_dispatch_with(
         &mut self,
         k: &Kernel,
-        bindings: BindingValues<'_>,
+        bindings: &[Option<Binding>],
         from: [u32; 3],
         count: [u32; 3],
     ) -> Result<()> {
@@ -1125,6 +1159,16 @@ impl Commands {
         indirect_buffer: &Buffer,
         offset: u64,
     ) -> Result<()> {
+        crate::backend::dispatch_named(self, k, bindings, crate::backend::Dispatch::Indirect { buffer: indirect_buffer, offset })
+    }
+
+    pub(crate) fn encode_dispatch_indirect_with(
+        &mut self,
+        k: &Kernel,
+        bindings: &[Option<Binding>],
+        indirect_buffer: &Buffer,
+        offset: u64,
+    ) -> Result<()> {
         if !offset.is_multiple_of(4) || !indirect_buffer.holds(offset, 12) {
             return Err(Error::new(
                 "gpu.buffer_size",
@@ -1136,8 +1180,7 @@ impl Commands {
                 "Use a 4-byte aligned offset and an indirect buffer of at least 12 bytes.",
             ));
         }
-        let (pipe, sets) =
-            self.prepare_compute(k, BindingValues::Named(bindings), Some(indirect_buffer))?;
+        let (pipe, sets) = self.prepare_compute(k, bindings, Some(indirect_buffer))?;
         let core = self.core.clone();
         unsafe {
             let point = vk::PipelineBindPoint::COMPUTE;
@@ -1155,7 +1198,7 @@ impl Commands {
     fn prepare_compute(
         &mut self,
         k: &Kernel,
-        bindings: BindingValues<'_>,
+        bindings: &[Option<Binding>],
         indirect_buffer: Option<&Buffer>,
     ) -> Result<(vk::Pipeline, Vec<vk::DescriptorSet>)> {
         // First everything that can fail, then everything that changes what later commands count on.
@@ -1169,7 +1212,7 @@ impl Commands {
                 )
             };
             let given = bindings
-                .get(index, &p.name)
+                .get(index).and_then(Option::as_ref)
                 .ok_or_else(|| missing("got nothing"))?;
             match (p.kind, given) {
                 (
@@ -1196,16 +1239,6 @@ impl Commands {
                 _ => return Err(missing("got something of another kind")),
             }
             matched.push((p, given));
-        }
-        if let BindingValues::Named(bindings) = bindings
-            && let Some((n, _)) = bindings.iter().find(|(n, _)| k.layout().param(n).is_none())
-        {
-            let names: Vec<_> = k.layout().params.iter().map(|p| p.name.as_str()).collect();
-            return Err(Error::new(
-                "gpu.binding",
-                format!("{} has no input '{n}'", k.name()),
-                format!("Its inputs are: {}.", names.join(", ")),
-            ));
         }
         let sets =
             k.0.sets
@@ -1381,7 +1414,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn transfer_clear_checks_default_and_explicit_image_intent() -> Result<()> {
+        let _device = lock(&crate::device::TEST_DEVICE);
+        let gpu = Device::new(crate::DeviceOptions {
+            validation: true,
+            ..crate::DeviceOptions::default()
+        })?;
+        use crate::{Format, ImageDesc, ImageUsage};
+        let depth = ImageDesc::new(1, 1, Format::Depth32Float);
+        let error = gpu.image("transfer depth", ImageDesc {
+            usage: Some(ImageUsage::COPY_TO),
+            ..depth
+        }).err().unwrap();
+        assert_eq!(error.code, "gpu.image_usage");
+
+        let mut commands = gpu.commands()?;
+        let color = ImageDesc::new(1, 1, Format::Rgba8);
+        for desc in [depth, ImageDesc::msaa(1, 1, Format::Rgba8, 4), ImageDesc {
+            usage: Some(ImageUsage::STORAGE),
+            ..color
+        }] {
+            let image = gpu.image("no transfer clear", desc)?;
+            let error = commands.record(Command::Clear {
+                to: &Raw::from(&image),
+                color: [0.0; 4],
+            }).unwrap_err();
+            assert_eq!(error.code, "gpu.image_usage");
+        }
+        let image = gpu.image("transfer color", color)?;
+        commands.record(Command::Clear { to: &Raw::from(&image), color: [0.0; 4] })?;
+        let submitted = gpu.submit(commands)?;
+        gpu.wait_ticket(submitted.ticket(), std::time::Duration::from_secs(5))?;
+        gpu.check()
+    }
+
+    #[test]
     fn a_rejected_interleaved_list_publishes_neither_images_nor_a_ticket() -> Result<()> {
+        let _device = lock(&crate::device::TEST_DEVICE);
         let gpu = Device::new(crate::DeviceOptions {
             validation: true,
             ..crate::DeviceOptions::default()
@@ -1390,14 +1459,14 @@ mod tests {
         let a = gpu.image("image A", desc)?;
         let b = gpu.image("image B", desc)?;
         let mut stale = gpu.commands()?;
-        stale.clear(&a, [1.0; 4]);
-        stale.clear(&b, [1.0; 4]);
-        stale.clear(&a, [0.0; 4]);
+        stale.record(Command::Clear { to: &Raw::from(&a), color: [1.0; 4] })?;
+        stale.record(Command::Clear { to: &Raw::from(&b), color: [1.0; 4] })?;
+        stale.record(Command::Clear { to: &Raw::from(&a), color: [0.0; 4] })?;
 
         // Change B's committed state after recording it. A must stay untouched even
         // if submit checks A before it discovers that B's recorded state is stale.
         let mut intervening = gpu.commands()?;
-        intervening.clear(&b, [0.0; 4]);
+        intervening.record(Command::Clear { to: &Raw::from(&b), color: [0.0; 4] })?;
         let before = gpu.submit(intervening)?.ticket();
         gpu.wait_ticket(before, std::time::Duration::from_secs(5))?;
         let a_before = *lock(&a.0.touched);

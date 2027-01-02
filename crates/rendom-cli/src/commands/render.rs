@@ -15,7 +15,7 @@ use crate::commands::drawn::{Drawn, OtherEngine, kept, ranges, verify_existing_f
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_check::{IntegrityConfig, check_frame};
 use rendom_core::{Envelope, Error, Failure};
-use rendom_gpu::{Device, DeviceOptions, Speed};
+use rendom_gpu::{DeviceOptions, Speed};
 use rendom_jobs::{
     ClaimStatus, DrawError, FailedFrame, FrameOrder, FrameRecord, FrameSpec, FrameTicket,
     JobConfig, JobMode, JobQueue, JobSpec, Progress, TicketFail, TicketFinish, recorded_frames,
@@ -1055,11 +1055,10 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         JobMode::Full => Speed::Full,
         JobMode::Gentle => Speed::Gentle,
     };
-    let gpu = Device::new(DeviceOptions {
+    let gpu = rendom_render::open_device(DeviceOptions {
         speed,
         ..Default::default()
-    })
-    .map_err(rendom_render::error::of_card)?;
+    })?;
     let card_info = gpu.info().clone();
     log(
         "gpu",
@@ -1670,11 +1669,10 @@ fn execute_video_pipe(
         JobMode::Full => Speed::Full,
         JobMode::Gentle => Speed::Gentle,
     };
-    let gpu = Device::new(DeviceOptions {
+    let gpu = rendom_render::open_device(DeviceOptions {
         speed,
         ..Default::default()
-    })
-    .map_err(rendom_render::error::of_card)?;
+    })?;
     let card_info = gpu.info().clone();
     log(
         "gpu",

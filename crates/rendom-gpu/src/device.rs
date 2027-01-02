@@ -1,3 +1,4 @@
+use crate::backend::{Abilities, Rays};
 use crate::commands::{Commands, Submission};
 use crate::kernel::KernelInner;
 use crate::memory::{Buffer, Memory};
@@ -106,6 +107,7 @@ pub(crate) struct Core {
     pub tick_ms: f64,
     pub options: DeviceOptions,
     pub info: DeviceInfo,
+    pub(crate) abilities: Abilities,
     pub samplers: [vk::Sampler; 3],
     lost: AtomicBool,
     fault: Mutex<Option<Fault>>,
@@ -113,6 +115,8 @@ pub(crate) struct Core {
 
 static TAKEN: AtomicBool = AtomicBool::new(false);
 static COMPLAINTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+#[cfg(test)]
+pub(crate) static TEST_DEVICE: Mutex<()> = Mutex::new(());
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -190,6 +194,22 @@ impl Device {
 
     /// Opens the graphics card. There is one device per process: a second call while the first device lives is refused.
     pub fn new(options: DeviceOptions) -> Result<Device> {
+        Self::new_with_plan(options, |_| Ok(()))
+    }
+
+    /// Runs the caller's plan against the physical device before creating a logical device.
+    pub fn new_with_plan(
+        options: DeviceOptions,
+        plan: impl FnOnce(Abilities) -> Result<()>,
+    ) -> Result<Device> {
+        Self::open_with_probe(options, plan, std::convert::identity)
+    }
+
+    fn open_with_probe(
+        options: DeviceOptions,
+        plan: impl FnOnce(Abilities) -> Result<()>,
+        probe_ray_query: impl FnOnce(bool) -> bool,
+    ) -> Result<Device> {
         if TAKEN.swap(true, SeqCst) {
             return Err(Error::new(
                 "gpu.device_exists",
@@ -198,7 +218,7 @@ impl Device {
             ));
         }
         Ok(Device(Arc::new(Shared {
-            core: Arc::new(Core::open(options)?),
+            core: Arc::new(Core::open(options, plan, probe_ray_query)?),
             flying: Mutex::default(),
             free: Mutex::default(),
             kernels: Mutex::default(),
@@ -304,7 +324,11 @@ impl Drop for Shared {
 
 impl Core {
     /// Only after `TAKEN` was set; whatever happens, it is given back in the end.
-    fn open(options: DeviceOptions) -> Result<Core> {
+    fn open(
+        options: DeviceOptions,
+        plan: impl FnOnce(Abilities) -> Result<()>,
+        probe_ray_query: impl FnOnce(bool) -> bool,
+    ) -> Result<Core> {
         let mut undo = Undo::default();
         undo.push("claim", || TAKEN.store(false, SeqCst)).ok();
         let bad = |what: &str, r: vk::Result| {
@@ -398,17 +422,59 @@ impl Core {
                 .enumerate_physical_devices()
                 .map_err(|r| bad("list the graphics cards", r))?;
             let gpu = cards
-                .into_iter()
+                .iter()
+                .copied()
                 .find(|g| {
                     instance.get_physical_device_properties(*g).device_type
                         == vk::PhysicalDeviceType::DISCRETE_GPU
                 })
+                .or_else(|| cards.first().copied())
                 .ok_or_else(|| {
                     bad(
                         "find a graphics card",
                         vk::Result::ERROR_INITIALIZATION_FAILED,
                     )
                 })?;
+            let extensions = instance
+                .enumerate_device_extension_properties(gpu)
+                .map_err(|r| bad("read the device extensions", r))?;
+            let has_ray_extensions = [
+                khr::acceleration_structure::NAME,
+                khr::deferred_host_operations::NAME,
+                khr::ray_query::NAME,
+            ].iter().all(|wanted| {
+                extensions.iter().any(|extension| extension.extension_name_as_c_str().ok() == Some(*wanted))
+            });
+            let mut available12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut available13 = vk::PhysicalDeviceVulkan13Features::default();
+            let mut available_accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+            let mut available_ray = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+            instance.get_physical_device_features2(
+                gpu,
+                &mut vk::PhysicalDeviceFeatures2::default()
+                    .push_next(&mut available12)
+                    .push_next(&mut available13)
+                    .push_next(&mut available_accel)
+                    .push_next(&mut available_ray),
+            );
+            let has_ray_query = probe_ray_query(available_ray.ray_query == vk::TRUE);
+            let rays = if has_ray_extensions
+                && available12.buffer_device_address == vk::TRUE
+                && available_accel.acceleration_structure == vk::TRUE
+                && has_ray_query
+            {
+                if instance.get_physical_device_properties(gpu).device_type == vk::PhysicalDeviceType::CPU {
+                    Rays::Software
+                } else {
+                    Rays::Hardware
+                }
+            } else {
+                Rays::None
+            };
+            let abilities = Abilities { rays };
+            plan(abilities)?;
+            abilities.require_inline_rays()?;
+
             // every shader asks for this; without it a broken pixel could look sound
             let mut floats = vk::PhysicalDeviceFloatControlsProperties::default();
             instance.get_physical_device_properties2(
@@ -473,7 +539,15 @@ impl Core {
             let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
                 .synchronization2(true)
                 .maintenance4(true)
-                .dynamic_rendering(true);
+                .dynamic_rendering(true)
+                .shader_demote_to_helper_invocation(true);
+            if available13.shader_demote_to_helper_invocation == vk::FALSE {
+                return Err(Error::new(
+                    "gpu.cannot",
+                    "This device cannot demote fragments to helper invocations as required by the raster shaders",
+                    "Use a graphics device and driver that support shader demotion.",
+                ));
+            }
             let mut fa = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
                 .acceleration_structure(true);
             let mut fq = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
@@ -577,6 +651,7 @@ impl Core {
                 memory,
                 options,
                 info,
+                abilities,
                 committed: AtomicU64::new(0),
                 issuing: AtomicU64::new(0),
                 limits: p.limits,
@@ -759,6 +834,28 @@ mod tests {
     /// The step of [`Core::open`] after which it fails.
     pub static BREAK_AFTER: Mutex<&str> = Mutex::new("");
 
+    #[test]
+    fn opening_without_ray_queries_reaches_the_plan_before_device_creation() {
+        let _device = lock(&TEST_DEVICE);
+        *lock(&BREAK_AFTER) = "device";
+        let mut planned = false;
+        let opened = Device::open_with_probe(
+            DeviceOptions::default(),
+            |abilities| {
+                planned = true;
+                assert_eq!(abilities.rays, Rays::None);
+                abilities.require_inline_rays()
+            },
+            |_| false,
+        );
+        *lock(&BREAK_AFTER) = "";
+        assert!(planned);
+        let error = opened.err().expect("a device without rays must be refused");
+        assert_eq!(error.code, "gpu.cannot");
+        assert!(error.next_step.contains("inline ray queries"));
+        assert!(!TAKEN.load(SeqCst));
+    }
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentProcess() -> isize;
@@ -773,6 +870,7 @@ mod tests {
 
     #[test]
     fn a_failed_opening_leaves_nothing_behind() {
+        let _device = lock(&TEST_DEVICE);
         let options = || DeviceOptions {
             validation: true,
             cache: None,
