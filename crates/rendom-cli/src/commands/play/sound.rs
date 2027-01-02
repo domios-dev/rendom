@@ -185,7 +185,7 @@ impl Sound {
     pub fn picture_time(&self, clock: &PlayClock, slot: Option<u64>, frame: u32) -> PictureTime {
         let generation = self
             .reading()
-            .filter(|reading| reading.epoch == clock.transport_epoch && reading.heard.ready)
+            .filter(|reading| reading.epoch == clock.transport_epoch && reading.heard.ready && !reading.heard.failed)
             .map(|reading| reading.heard.generation);
         let phase = slot.map_or(0.0, |slot| {
             slot as f64 + f64::from(frame) - f64::from(clock.frame_for_slot(slot))
@@ -313,7 +313,9 @@ fn stable_decode(
     (manifest_before == stamp(manifest) && before == stamp(&target)).then_some(decoded)
 }
 
-fn watch(path: PathBuf, decoded: mpsc::Sender<Result<Mix, String>>, stop: mpsc::Receiver<()>) {
+type Source = Box<dyn BlockSource + Send>;
+
+fn watch(path: PathBuf, decoded: mpsc::Sender<Result<Source, String>>, stop: mpsc::Receiver<()>) {
     let mut stamp_seen = None;
     loop {
         let current = (stamp(&path), media_path(&path).ok().and_then(|target| stamp(&target)));
@@ -327,7 +329,7 @@ fn watch(path: PathBuf, decoded: mpsc::Sender<Result<Mix, String>>, stop: mpsc::
                 break;
             }
             if let Some(result) = result {
-                if decoded.send(result).is_err() {
+                if decoded.send(result.map(|mix| Box::new(mix) as Source)).is_err() {
                     break;
                 }
                 stamp_seen = Some(current);
@@ -389,12 +391,30 @@ fn open_speaker() -> Result<Speaker, rendom_core::Error> {
 }
 
 fn output(path: PathBuf, commands: mpsc::Receiver<Playback>, position: Arc<Mutex<Status>>) -> Result<(), rendom_core::Error> {
-    let Ok(mut t) = commands.recv() else { return Ok(()) };
+    let Ok(t) = commands.recv() else { return Ok(()) };
     let (decoded, samples) = mpsc::channel();
     let (stop, watch_stop) = mpsc::channel();
     let watched = path.clone();
     let loader = thread::spawn(move || watch(watched, decoded, watch_stop));
-    let mut pcm: Option<Mix> = None;
+    play_blocks(&path, t, commands, samples, position, |speaker| {
+        match speaker {
+            Some(speaker) => speaker.reopen(),
+            None => open_speaker().map(|opened| { *speaker = Some(opened); }),
+        }
+    });
+    let _ = stop.send(());
+    loader.join().map_err(|_| super::player::shutdown_error("The mix loader panicked"))
+}
+
+fn play_blocks(
+    path: &Path,
+    mut t: Playback,
+    commands: mpsc::Receiver<Playback>,
+    samples: mpsc::Receiver<Result<Source, String>>,
+    position: Arc<Mutex<Status>>,
+    mut open: impl FnMut(&mut Option<Speaker>) -> Result<(), rendom_core::Error>,
+) {
+    let mut pcm: Option<Source> = None;
     let mut speaker: Option<Speaker> = None;
     let mut queue: Option<Queue> = None;
     let mut buffer = [[0.0; 2]; FEED];
@@ -403,7 +423,23 @@ fn output(path: PathBuf, commands: mpsc::Receiver<Playback>, position: Arc<Mutex
     let mut refresh_device = false;
     let mut device_notice = false;
     let mut finished = false;
+    let mut pending = None;
     loop {
+        if let Some(first) = pending.take() {
+            let next: Playback = commands.try_iter().last().unwrap_or(first);
+            if t.paused && !next.paused {
+                // A default endpoint can change while no paused stream is open.
+                refresh_device = true;
+                try_device = Instant::now();
+            }
+            if next.epoch != t.epoch {
+                if let Some(speaker) = &mut speaker { speaker.stop(); }
+                queue = None;
+                finished = false;
+                super::trace::event("sound-transport", format_args!("frame={}", next.frame));
+            }
+            t = next;
+        }
         let now = Instant::now();
         for result in samples.try_iter() {
             attempted = true;
@@ -436,13 +472,12 @@ fn output(path: PathBuf, commands: mpsc::Receiver<Playback>, position: Arc<Mutex
             queue = None;
             refresh_device = true;
         }
-        if pcm.is_some() && now >= try_device && !finished {
-            let opened = match speaker.as_mut() {
-                None => open_speaker().map(|opened| { speaker = Some(opened); }),
-                Some(speaker) if refresh_device => speaker.reopen(),
-                Some(_) => Ok(()),
-            };
-            try_device = now + Duration::from_millis(350);
+        if pcm.is_some() && (speaker.is_none() || refresh_device) && now >= try_device && !finished {
+            if let Some(speaker) = &mut speaker { speaker.stop(); }
+            queue = None;
+            *position.lock().expect("sound position") = Status::Unavailable;
+            let opened = open(&mut speaker);
+            try_device = Instant::now() + Duration::from_millis(350);
             refresh_device = opened.is_err();
             if let Err(error) = opened {
                 if !device_notice {
@@ -453,6 +488,15 @@ fn output(path: PathBuf, commands: mpsc::Receiver<Playback>, position: Arc<Mutex
                 device_notice = false;
             }
         }
+        match commands.try_recv() {
+            Ok(next) => {
+                pending = Some(next);
+                continue;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => break,
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        let now = Instant::now();
         let mut status = if attempted { Status::Unavailable } else { Status::Loading };
         if let Some((pcm, speaker)) = pcm.as_ref().zip(speaker.as_mut())
             && !refresh_device && !speaker.heard().failed
@@ -493,20 +537,7 @@ fn output(path: PathBuf, commands: mpsc::Receiver<Playback>, position: Arc<Mutex
         }
         *position.lock().expect("sound position") = status;
         match commands.recv_timeout(Duration::from_millis(3)) {
-            Ok(next) => {
-                let next = commands.try_iter().last().unwrap_or(next);
-                if t.paused && !next.paused {
-                    // A default endpoint can change while no paused stream is open.
-                    refresh_device = true;
-                    try_device = Instant::now();
-                }
-                if next.epoch != t.epoch {
-                    if let Some(speaker) = &mut speaker { speaker.stop(); }
-                    queue = None;
-                    finished = false;
-                }
-                t = next;
-            }
+            Ok(next) => pending = Some(next),
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -515,8 +546,6 @@ fn output(path: PathBuf, commands: mpsc::Receiver<Playback>, position: Arc<Mutex
         let heard = speaker.heard();
         log("sound", format!("{} gaps, longest device turn {:?}", heard.gaps, heard.longest_turn));
     }
-    let _ = stop.send(());
-    loader.join().map_err(|_| super::player::shutdown_error("The mix loader panicked"))
 }
 
 #[cfg(test)]
@@ -568,6 +597,75 @@ mod tests {
         speaker.feed(queue.generation, &[[0.0; 2]; 480]);
         let reading = queue.reading(playback, speaker.heard());
         assert!(matches_time(None, Some(reading), now, true, now, now));
+        let timed = PictureTime {
+            epoch: now, generation: Some(queue.generation), slot: Some(0), phase: 0.0,
+            fps: 24.0, speed: 1.0, loop_len: None,
+        };
+        assert!(matches_time(Some(timed), Some(reading), now, false, now, now));
+        assert!(!matches_time(Some(timed), None, now, false, now, now));
+        let wall = PictureTime { generation: None, ..timed };
+        assert!(matches_time(Some(wall), None, now, false, now, now));
+    }
+
+    #[test]
+    fn device_retry_uses_the_time_and_latest_transport_after_opening() {
+        struct Probe(mpsc::Sender<(i64, Instant)>);
+        impl BlockSource for Probe {
+            fn block(&self, out: &mut [Sample], block: Block) -> usize {
+                let _ = self.0.send((block.from, Instant::now()));
+                out.fill([0.0; 2]);
+                out.len()
+            }
+        }
+
+        for seek in [false, true] {
+            let original = playback(Instant::now());
+            let (send, commands) = mpsc::channel();
+            let (decoded, samples) = mpsc::channel::<Result<Source, String>>();
+            let (observe, blocks) = mpsc::channel();
+            decoded.send(Ok(Box::new(Probe(observe)))).unwrap();
+            let (opening, attempts) = mpsc::channel();
+            let (allow, wait) = mpsc::channel();
+            let (finished, opened) = mpsc::channel();
+            let status = Arc::new(Mutex::new(Status::Loading));
+            let position = Arc::clone(&status);
+            let worker = thread::spawn(move || {
+                let mut attempt = 0;
+                play_blocks(Path::new("probe"), original, commands, samples, position, |speaker| {
+                    attempt += 1;
+                    opening.send(attempt).unwrap();
+                    if attempt == 1 {
+                        return Err(super::super::player::shutdown_error("Planted device failure"));
+                    }
+                    wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                    thread::sleep(Duration::from_millis(180));
+                    *speaker = Some(Speaker::silent());
+                    finished.send(Instant::now()).unwrap();
+                    Ok(())
+                });
+            });
+            assert_eq!(attempts.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+            assert_eq!(attempts.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+            assert_eq!(status.lock().unwrap().label(), "unavailable");
+            assert!(blocks.try_recv().is_err());
+            let expected = if seek {
+                let epoch = Instant::now();
+                send.send(Playback { epoch, wall: epoch, slot: 10, frame: 10, ..original }).unwrap();
+                let latest = Playback { epoch, wall: epoch, slot: 20, frame: 20, gain: 0.0, ..original };
+                send.send(latest).unwrap();
+                latest
+            } else {
+                original
+            };
+            allow.send(()).unwrap();
+            let ready = opened.recv_timeout(Duration::from_secs(2)).unwrap();
+            let (from, at) = blocks.recv_timeout(Duration::from_secs(2)).unwrap();
+            let first = expected.tick_at_slot(expected.wall_position(ready)).floor() as i64;
+            let last = expected.tick_at_slot(expected.wall_position(at)).ceil() as i64;
+            drop(send);
+            worker.join().unwrap();
+            assert!((first..=last).contains(&from), "first block {from}, expected {first}..={last}");
+        }
     }
 
     #[test]

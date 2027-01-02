@@ -73,12 +73,12 @@ impl Presenter {
                     let job = inbox.next.take().expect("picture to present");
                     drop(inbox);
                     let start = Instant::now();
-                    let current = gate.lock().expect("play transport");
+                    let current = *gate.lock().expect("play transport");
                     let read = || monitor.as_ref().and_then(|monitor| {
                         monitor.lock().expect("sound position").reading()
                     });
                     let reading = read();
-                    if let Some((epoch, paused, revision)) = *current
+                    if let Some((epoch, paused, revision)) = current
                         && (job.picture.revision != revision || !matches_time(
                                 job.picture.timing,
                                 reading,
@@ -102,37 +102,31 @@ impl Presenter {
                             continue;
                     }
                     let mut checked_age = None;
-                    let presented = if monitor.is_some() {
-                        swapchain.present_if_current(
-                            &job.picture.image, job.size, job.viewport, job.bottom_space, BACKGROUND,
-                            || {
-                                if job.picture.timing.is_some_and(|timing| timing.slot.is_some())
-                                    && reading.is_some_and(|reading| reading.heard.ready)
-                                    && !present_plant.is_zero()
-                                {
-                                    trace::event("present-plant", format_args!("waiting before the last age check"));
-                                    std::thread::sleep(std::mem::take(&mut present_plant));
-                                }
-                                let reading = read();
-                                let at = Instant::now();
-                                if super::play_stop_requested() || current.is_some_and(|(epoch, paused, _)| {
-                                    !matches_time(job.picture.timing, reading, epoch, paused, at, at + SUBMISSION_ALLOWANCE)
-                                }) {
-                                    trace::event("present-refused", format_args!("picture was replaced or missed its time"));
-                                    return None;
-                                }
-                                checked_age = reading.zip(job.picture.timing)
-                                    .and_then(|(reading, timing)| age(timing, reading, at));
-                                Some(at)
-                            },
-                        )
-                    } else {
-                        swapchain.present_view_with_background(
-                            &job.picture.image, job.size, &[], job.viewport, job.bottom_space, BACKGROUND,
-                        ).map(|shown| if shown { PresentOutcome::Submitted(Instant::now()) } else { PresentOutcome::Hidden })
-                    };
-                    // A scene swap cannot pass a presentation already being handed to the card.
-                    drop(current);
+                    let timed = job.picture.timing.is_some_and(|timing| timing.slot.is_some() && timing.generation.is_some())
+                        && current.is_some_and(|(_, paused, _)| !paused);
+                    let presented = swapchain.present_if_current(
+                        &job.picture.image, job.size, job.viewport, job.bottom_space, BACKGROUND, timed,
+                        || {
+                            if timed && !present_plant.is_zero() {
+                                trace::event("present-plant", format_args!("waiting before the last age check"));
+                                std::thread::sleep(std::mem::take(&mut present_plant));
+                            }
+                            // Acquisition and fence waits must not delay publication of a seek or reload.
+                            let current = gate.lock().expect("play transport");
+                            let reading = read();
+                            let at = Instant::now();
+                            if super::play_stop_requested() || current.is_some_and(|(epoch, paused, revision)| {
+                                job.picture.revision != revision
+                                    || !matches_time(job.picture.timing, reading, epoch, paused, at, at + SUBMISSION_ALLOWANCE)
+                            }) {
+                                trace::event("present-refused", format_args!("picture was replaced or missed its time"));
+                                return None;
+                            }
+                            checked_age = reading.zip(job.picture.timing)
+                                .and_then(|(reading, timing)| age(timing, reading, at));
+                            Some((at, current))
+                        },
+                    );
                     match presented {
                         Ok(PresentOutcome::Hidden) => {}
                         Ok(PresentOutcome::Refused) => {
@@ -244,7 +238,13 @@ pub(super) fn matches_time(
     if timing.is_some_and(|timing| timing.epoch != epoch) {
         return false;
     }
-    let Some(reading) = reading.filter(|reading| reading.heard.ready && !reading.heard.failed) else {
+    let reading = reading.filter(|reading| reading.epoch == epoch && reading.heard.ready && !reading.heard.failed);
+    if let Some(generation) = timing.and_then(|timing| timing.generation)
+        && reading.is_none_or(|reading| reading.heard.generation != generation)
+    {
+        return false;
+    }
+    let Some(reading) = reading else {
         return true;
     };
     if paused {

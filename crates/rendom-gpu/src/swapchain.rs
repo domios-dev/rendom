@@ -431,25 +431,26 @@ impl Swapchain {
         bottom_space: u32,
         background: [u8; 3],
     ) -> Result<bool> {
-        self.present_inner(src, window_size, overlays, viewport, bottom_space, background, None::<fn() -> Option<Instant>>)
+        self.present_inner(src, window_size, overlays, viewport, bottom_space, background, false, None::<fn() -> Option<(Instant, ())>>)
             .map(|outcome| matches!(outcome, PresentOutcome::Submitted(_)))
     }
 
-    /// Hands a completed blit to the display only if the caller still accepts it
-    /// after acquisition, queue contention and blit completion.
-    pub fn present_if_current(
+    /// Ask the caller to accept the picture just before handing it to the display.
+    /// Keep the returned guard through the handoff so its state cannot change.
+    pub fn present_if_current<G>(
         &mut self,
         src: &Image,
         window_size: (u32, u32),
         viewport: Viewport,
         bottom_space: u32,
         background: [u8; 3],
-        accept: impl FnOnce() -> Option<Instant>,
+        wait_for_blit: bool,
+        accept: impl FnOnce() -> Option<(Instant, G)>,
     ) -> Result<PresentOutcome> {
-        self.present_inner(src, window_size, &[], viewport, bottom_space, background, Some(accept))
+        self.present_inner(src, window_size, &[], viewport, bottom_space, background, wait_for_blit, Some(accept))
     }
 
-    fn present_inner(
+    fn present_inner<G>(
         &mut self,
         src: &Image,
         window_size: (u32, u32),
@@ -457,7 +458,8 @@ impl Swapchain {
         viewport: Viewport,
         bottom_space: u32,
         background: [u8; 3],
-        accept: Option<impl FnOnce() -> Option<Instant>>,
+        wait_for_blit: bool,
+        accept: Option<impl FnOnce() -> Option<(Instant, G)>>,
     ) -> Result<PresentOutcome> {
         let core = self.core.clone();
         core.alive()?;
@@ -780,7 +782,7 @@ impl Swapchain {
 
         let checked = accept.is_some();
         let (submitted_at, present_res) = unsafe {
-            let queue = lock(&core.queue);
+            let mut queue = lock(&core.queue);
             let wait = [vk::SemaphoreSubmitInfo::default()
                 .semaphore(image_available)
                 .stage_mask(S::ALL_TRANSFER)];
@@ -795,19 +797,25 @@ impl Swapchain {
             core.dev
                 .queue_submit2(*queue, &submit, fence)
                 .map_err(|r| core.error("submit swapchain blit", r))?;
-            let submitted_at = if let Some(accept) = accept {
+            if wait_for_blit {
+                drop(queue);
                 core.dev.wait_for_fences(&[fence], true, 30_000_000_000)
                     .map_err(|r| core.error("wait for the timed swapchain blit", r))?;
-                let Some(at) = accept() else {
-                    // This image is acquired and its acquire semaphore has been consumed.
-                    // Retire the swapchain on the next call instead of presenting it late.
-                    self.abandoned_image = true;
-                    self.frame_slot = (self.frame_slot + 1) % MAX_FRAMES;
-                    return Ok(PresentOutcome::Refused);
-                };
-                at
+                queue = lock(&core.queue);
+            }
+            let (submitted_at, guard) = if let Some(accept) = accept {
+                match accept() {
+                    Some((at, guard)) => (at, Some(guard)),
+                    None => {
+                        // The acquire semaphore has been consumed. Retire this swapchain
+                        // on the next call instead of submitting its outdated image.
+                        self.abandoned_image = true;
+                        self.frame_slot = (self.frame_slot + 1) % MAX_FRAMES;
+                        return Ok(PresentOutcome::Refused);
+                    }
+                }
             } else {
-                Instant::now()
+                (Instant::now(), None)
             };
 
             let wait_present = [render_done];
@@ -817,7 +825,9 @@ impl Swapchain {
                 .wait_semaphores(&wait_present)
                 .swapchains(&swapchains)
                 .image_indices(&indices);
-            (submitted_at, self.swapchain_loader.queue_present(*queue, &present_info))
+            let result = self.swapchain_loader.queue_present(*queue, &present_info);
+            drop(guard);
+            (submitted_at, result)
         };
 
         self.frame_slot = (self.frame_slot + 1) % MAX_FRAMES;

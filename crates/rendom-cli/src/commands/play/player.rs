@@ -1873,6 +1873,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         keep_error(&mut drain_error, join_play_work(&mut draining, false));
         let loop_began = Instant::now();
         let previous_sound_status = clock.sound_status;
+        presenter.transport(clock.transport_epoch, clock.is_paused(), scene.revision);
         if stats.presented != 0
             && let Some(sound) = &mut sound
         {
@@ -2205,8 +2206,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 (client.1 as u32).saturating_sub(displayed.bottom_space).max(1),
             ],
         );
+        presenter.transport(clock.transport_epoch, clock.is_paused(), scene.revision);
         if let Some(sound) = &mut sound {
-            presenter.transport(clock.transport_epoch, clock.is_paused(), scene.revision);
             sound.sync(&mut clock);
         }
         if change.owner || change.seek {
@@ -3222,8 +3223,8 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         || view_changed
                     {
                         clock = new_clock;
+                        presenter.transport(clock.transport_epoch, clock.is_paused(), scene.revision);
                         if let Some(sound) = &mut sound {
-                            presenter.transport(clock.transport_epoch, clock.is_paused(), scene.revision);
                             sound.sync(&mut clock);
                         }
                         selection = selected;
@@ -3823,6 +3824,9 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                 clock.seek(frame, now);
                             }
                             presenter.transport(clock.transport_epoch, clock.is_paused(), scene.revision);
+                            if let Some(sound) = &mut sound {
+                                sound.sync(&mut clock);
+                            }
                             pick = None;
                             if opened.picture.job.frame == clock.current_frame() {
                                 opened.picture.timing = sound.as_ref().map(|sound| {
