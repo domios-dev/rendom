@@ -402,7 +402,7 @@ impl Skeleton {
     }
 
     /// Applies resolved IK constraints in-place to precomputed local and world transforms.
-    pub(crate) fn apply_ik_to_locals(
+    pub fn apply_ik_to_locals(
         &self,
         locals: &mut [Mat4d],
         worlds: &mut [Mat4d],
@@ -461,9 +461,21 @@ impl Skeleton {
         layers: &[(&crate::Clip, f32, f32)],
     ) -> (Vec<Mat4d>, Vec<Mat4d>) {
         let (mut locals, mut worlds) = self.mix(clips, looping);
+        self.apply_ik_with_layers(&mut locals, &mut worlds, constraints, layers);
+        (locals, worlds)
+    }
+
+    /// Applies the authored trunk, arm and wrist layers to a resolved base pose.
+    pub fn apply_ik_with_layers(
+        &self,
+        locals: &mut [Mat4d],
+        worlds: &mut [Mat4d],
+        constraints: &[ResolvedIk],
+        layers: &[(&crate::Clip, f32, f32)],
+    ) {
         if layers.is_empty() {
-            self.apply_ik_to_locals(&mut locals, &mut worlds, constraints);
-            return (locals, worlds);
+            self.apply_ik_to_locals(locals, worlds, constraints);
+            return;
         }
 
         // Identify nodes at or below any IK effector (hand + fingers), plus the forearm
@@ -493,17 +505,16 @@ impl Skeleton {
         }
 
         for &(layer_clip, layer_t, w) in layers {
-            self.apply_clip_layer_if(&mut locals, &mut worlds, layer_clip, layer_t, w, |n| {
+            self.apply_clip_layer_if(locals, worlds, layer_clip, layer_t, w, |n| {
                 !post_ik.get(n as usize).copied().unwrap_or(false)
             });
         }
-        self.apply_ik_to_locals(&mut locals, &mut worlds, constraints);
+        self.apply_ik_to_locals(locals, worlds, constraints);
         for &(layer_clip, layer_t, w) in layers {
-            self.apply_clip_layer_if(&mut locals, &mut worlds, layer_clip, layer_t, w, |n| {
+            self.apply_clip_layer_if(locals, worlds, layer_clip, layer_t, w, |n| {
                 post_ik.get(n as usize).copied().unwrap_or(false)
             });
         }
-        (locals, worlds)
     }
 
     /// Sets an effector orientation after positional IK, preserving the pivot of that joint.

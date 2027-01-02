@@ -80,26 +80,23 @@ impl Performed {
                             "add a row with this target and zero weight at birth and at end",
                         ));
                     }
-                    if goal.weight > 0.0 && !crate::is_foot(&goal.limb) {
+                    if goal.weight > 0.0
+                        && let Build::Mesh { ik, .. } = &object.build
+                        && let Some(control) = ik.iter().find(|ik| ik.name == goal.limb)
+                    {
                         for link in &scene.links {
-                            if link.weight == 0.0 || (link.a != *name && link.b != *name) {
-                                continue;
-                            }
-                            let start = link
-                                .from
-                                .as_ref()
-                                .map(|t| t.resolve(strikes))
-                                .transpose()?
-                                .unwrap_or(self.first);
-                            let end = link
-                                .to
-                                .as_ref()
-                                .map(|t| t.resolve(strikes))
-                                .transpose()?
-                                .unwrap_or(Tick(i64::MAX));
+                            let shared = (link.a == *name && link.bone_a.eq_ignore_ascii_case(&control.bone))
+                                || (link.b == *name && link.bone_b.eq_ignore_ascii_case(&control.bone));
+                            if link.weight == 0.0 || !shared { continue; }
+                            let start = link.from.as_ref().map(|t| t.resolve(strikes))
+                                .transpose()?.unwrap_or(self.first);
+                            let end = link.to.as_ref().map(|t| t.resolve(strikes))
+                                .transpose()?.unwrap_or(Tick(i64::MAX));
                             if start <= next_tick && tick < end {
-                                return Err(crate::check::not_yet(
-                                    "a hand link with a simultaneous arm or gaze goal",
+                                return Err(perform_error(
+                                    "perform.two_writers",
+                                    format!("{} and the performed goal {} both lead {}.{}", link.name, goal.limb, name, control.bone),
+                                    "use a different limb or end the link before the goal",
                                 ));
                             }
                         }
@@ -846,7 +843,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hand_link_refuses_a_goal_that_needs_the_split_solver() {
+    fn a_hand_link_allows_a_goal_on_a_different_bone() {
         let mut scene = Scene::read(
             "scene.json",
             include_str!("../../../tests/fixtures/first/scene.json"),
@@ -873,11 +870,15 @@ mod tests {
             .with("ik.gaze.target", Column::Vec3(vec![[1.0; 3]; 3]))
             .with("ik.gaze.weight", Column::F32(vec![0.0, 1.0, 0.0]));
         shot.bodies.insert(n("still_box"), BodyColumns::new(table));
+        shot.check_bodies(&scene, &Strikes::default()).unwrap();
+        let body = scene.object("still_box").unwrap();
+        let Build::Mesh { ik, .. } = &body.build else { unreachable!() };
+        scene.links[0].bone_a = ik[0].bone.clone();
         assert_eq!(
             shot.check_bodies(&scene, &Strikes::default())
                 .unwrap_err()
                 .code,
-            "scene.not_yet"
+            "perform.two_writers"
         );
     }
 }
