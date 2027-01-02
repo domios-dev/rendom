@@ -487,12 +487,6 @@ fn put(words: &Words) -> Answer {
         let long = f64::from(list.count) * f64::from(list.rate[1]) / f64::from(list.rate[0]) / speed;
         (list.count > 1 && speed > 0.0).then_some(long)
     };
-    let when = |text: &str| -> Result<When, Error> {
-        match text.parse::<f64>() {
-            Ok(seconds) => Ok(When::tick(rendom_core::Tick::from_seconds(seconds))),
-            Err(_) => When::parse(text),
-        }
-    };
     let mut pictures: Vec<Picture> = old.to_vec();
     let mut follow: Option<(When, f64)> = None;
     if words.has("--add") && let Some(last) = old.last() {
@@ -504,7 +498,7 @@ fn put(words: &Words) -> Answer {
         let mut one = keys.clone();
         one.insert("source".into(), json!(taken.source));
         let start = match (starts.get(n), &follow) {
-            (Some(text), _) => Some(when(text)?),
+            (Some(text), _) => Some(super::moment(text, time.as_ref())?),
             (None, Some((before, long))) => Some(When {
                 strike: before.strike.clone(),
                 plus: before.plus + rendom_core::Tick::from_seconds(*long),
