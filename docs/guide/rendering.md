@@ -23,9 +23,9 @@ rendom render draft --scene scene.json --range 0f..2f --out out/draft
 - `job status --out DIR` & `doctor`: `job status` reports progress and stale frames; `doctor` checks GPU, ffmpeg, disk, and `engine` version.
 - `export clip --scene scene.json --dir DIR --out clip.mp4`: encodes CFR BT.709 (`--codec` default `h264`, `--crf` default `18`), writes `clip.json`.
 
-The graphics card may be busy; a cold first render takes about 15 s (printing `compiling shaders done/total` on stderr every 3 s), any scene switch takes about a second, and per-card driver caches stay on disk. Watch the exported clip with its sound if you can, else read it as a series (`rendom guide sheets`). More: `rendom guide list qualities`, `rendom help render draft`, `rendom help export clip`.
+Preset sizes turn to the shape of `scene.frame`. The graphics card may be busy; a cold first render takes about 15 s (printing `compiling shaders done/total` on stderr every 3 s), any scene switch takes about a second, and per-card driver caches stay on disk. Watch the exported clip with its sound if you can, else read it as a series (`rendom guide sheets`). More: `rendom guide list qualities`, `rendom help render draft`, `rendom help export clip`.
 
-`render fast` and `render fast_half` share the raster renderer of `play` and `serve`; add `--video clip.mp4` to write the MP4 with any scene cues mixed in automatically. Fast draws lit points in fog and adds their light before bloom; camera and solids sample at shutter open while moving grains still streak. Fast caches prepared meshlets under `RENDOM_CACHE/meshlets` (2 GB limit; set `RENDOM_MESHLET_CACHE_BYTES=0` to disable disk caching).
+`render fast` and `render fast_half` share the raster renderer of `play` and `serve`; add `--video clip.mp4` to write the MP4 with any scene cues mixed in automatically. Fast draws lit points in fog and adds their light before bloom; camera and solids sample at shutter open while moving grains still streak. Fast caches prepared meshlets under `RENDOM_CACHE/meshlets` (2 GB limit; set `RENDOM_MESHLET_CACHE_BYTES=0` to disable disk caching). To keep scratch files on another drive set `RENDOM_CACHE`, `TEMP` and `TMP` before starting.
 
 Fast runs `film.picture` looks (including `gouache`) and volumetric air. Under `"film": {"rules": 2}`, its mirrors can see geometry beyond the camera and objects marked to appear only in reflections. New scenes started with `scene new --name` use rules 2. A scene without `film.rules` uses the original Fast shading. Use `final` for surface depth of field, multiple light bounces, and full distance-field rendering.
 
@@ -41,4 +41,4 @@ Run `rendom guide rendering --picture` to write `rendering.png` from the example
 
 ## Usual mistake
 
-- Passing an unknown quality (`quality.unknown`) or non-9:16 `scene.frame` (`quality.wrong_shape`), or deleting `out/draft` instead of resuming in place.
+- Passing an unknown quality (`quality.unknown`), forcing a size of another shape than `scene.frame` (`quality.wrong_shape`), or deleting `out/draft` instead of resuming in place.

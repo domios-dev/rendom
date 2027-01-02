@@ -17,6 +17,8 @@ pub(crate) struct Version {
     pub binary: String,
     pub layout: Layout,
     pub warnings: Vec<Diagnostic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflection: Option<String>,
 }
 
 impl Version {

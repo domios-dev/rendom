@@ -81,9 +81,9 @@ presentation, dropped loans and resize. Use the same sequence for the next backe
    program layout. Bind constants using the target's layout and lower each
    reflected resource according to its kind. Use `RENDOM_PUSH_CONSTANT` in
    engine Slang. Key caches on the compiler version, target, layouts, target
-   prelude, source dependencies and ordered pass versions. The current compiler
-   and binary cache implement only the Vulkan target. A new target needs a blob
-   format and reflection plus equivalents for the current infinity, unset-static
+   prelude, source dependencies and ordered pass versions. The compiler and
+   cache support Vulkan binaries and offline Metal text with reflection.
+   A drawing target needs a native program plus equivalents for the current infinity, unset-static
    and table passes, or evidence that its compiler already preserves their results.
 3. Encode in order. A dependent use waits for the last writer. A new writer also
    waits for intervening readers, including readers in earlier submissions.
@@ -167,3 +167,87 @@ body and a MASK leaf whose holes have a visible receiver behind them.
   seam check is zero changed pixels. Keep timings and memory separately
   from parity, and report the first named failing step with its smallest
   reproducible input.
+
+### What we know about Fast on Metal
+
+Only Slang has read these shaders. Apple’s Metal compiler and device were not used.
+
+In the initial Windows preflight, pinned Slang 2026.24.2 emitted MSL for 433 of 445
+requests in 130.6 seconds with an empty shader cache. The fixtures cover a
+skinned person, MASK leaves, copies, clustered geometry, mirrors, old water,
+volumetric air, a clear screen, a baked room, a film surface and dust. The pool
+shader was absent from the source revision. Run
+`cargo run -p rendom-render --example metal_list -- OUTPUT SCENE.json …`
+on the Vulkan reference to regenerate the inventory. It records the actual
+Fast requests for one small frame per fixture and compiles each Metal variant
+uncached. Save the inventory inside the parcel and run
+`cargo run -p rendom-render --example metal_list -- --rays PARCEL/rays`
+to record the Vulkan ray answers, geometry and shader text. Render the
+fixed Vulkan frame with `rendom frame --quality fast` and include the scene,
+clock, referenced assets and picture. Record the engine commit, Slang
+release, frame and settings, then hash the parcel files into one SHA-256 manifest.
+
+Two Slang faults accounted for the initial 12 refusals.
+
+- Cluster vertex entry `vs_mesh_lod` in `raster.slang`, MODE 4.
+  `SV_DrawIndex` gave E40006. Each single-instance command carries its
+  metadata index in `first_instance`. The vertex entry reads
+  `SV_StartInstanceLocation`, which Slang emits as Metal `[[base_instance]]`.
+- Dust’s geometry shadow compute entry in `geometry/shadow.slang`.
+  `CandidateInstanceContributionToHitGroupIndex` gave E36107. Metal looks
+  up the candidate or committed instance ordinal in the queried scene’s
+  object table. Bind the tables written by the placement pass as
+  `flying_instance_objects`, `landed_instance_objects` and
+  `unlit_instance_objects`. Vulkan reads its instance contribution field.
+
+The inventory counts distinct MSL argument indices and records the highest
+buffer index. A gap can put the highest index past 30 even when the count is
+31 or lower. The preflight found these overflowing signatures.
+
+| Entry and fixture | Buffers used | Highest index |
+|---|---:|---:|
+| `shade`, MASK leaves, primary and edge | 36 / 35 | 41 / 40 |
+| `shade`, copies, primary and edge | 38 / 37 | 43 / 42 |
+| `shade`, clusters, primary and edge | 30 / 29 | 35 / 34 |
+| `shade`, mirror fixture, primary and edge | 31 / 30 | 36 / 35 |
+| `mirror`, sharp mirror | 51 | 51 |
+| `shade`, old water, primary and edge | 43 / 42 | 48 / 47 |
+| `shade`, clear screen, primary and edge | 33 / 32 | 34 / 33 |
+| `bounce_columns`, baked room | 31 | 32 |
+| `shade`, film surface, primary and edge | 30 / 29 | 35 / 34 |
+
+Use Metal argument buffers to bring each function’s highest direct index
+within 0–30. Allocate and bind from the emitted layout, and declare the
+residency of the argument buffer’s resources for the pass. A six-buffer
+`ParameterBlock` reduces clear-screen primary shade from 33 buffers with
+highest index 34 to 28 with highest index 29. The edge variant drops from
+32 at index 33 to 27 at index 28. The same change leaves old-water primary
+shade at 38 buffers with highest index 43. The Mac must verify argument
+buffer encoding, resource residency and the larger bundles.
+
+Slang emits both signed infinities as divisions by zero. Request safe math
+and precise FP32 functions in the Apple compiler, then check the signed
+results in a readback. On an older SDK use `fastMathEnabled = false`.
+[Metal math mode](https://developer.apple.com/documentation/metal/mtlcompileoptions/mathmode).
+Metal enables Slang’s zero initialization for variables, including locals and
+arrays. A text test checks the assignment before an unset static can be read.
+An indexed 1 KiB table appears
+in global MSL `constant` storage, with no array materialized per thread in
+the emitted function.
+
+The Windows reflection exposes layout differences even where both targets
+emit code. For example, `LookFrame.eye` is a 12-byte vector in Vulkan’s scalar
+layout and a 16-byte vector in Metal constant storage, shifting `lens` from
+byte 12 to byte 16. The Rust instance witness asserts a stride of 68 and
+the six documented offsets at compile time. Slang reports those same
+offsets for the MSL storage buffer. The native SDK descriptor and the
+side-table bindings still need the Mac probes above.
+
+| Observable | Existing use | First Metal equivalent and scope |
+|---|---|---|
+| Draw number | `fast/raster.slang` indexes cluster metadata through the base instance of each command. Hidden culling changes only `instance_count`. | Preserve each indirect command’s `first_instance` in the Metal encoder. |
+| Multi-draw and card results | `fast/surfaces.rs:1530` submits a CPU-known cluster command count. Hidden culling edits individual indirect records on the card. | Keep command order and run the fixed range in a loop first. An ICB can use a GPU-written execution range for a later compacted batch. Backend encoder plus culling output if compacted. [Metal render ICB range](https://developer.apple.com/documentation/metal/mtlrendercommandencoder/executecommandsinbuffer%28_%3Aindirectbuffer%3Aoffset%3A%29) |
+| First group of a sliced dispatch | The graph runner chooses each slice. `commands.rs:1155` forwards `from` to `cmd_dispatch_base`. | Supply the group origin separately and add it to group IDs, and origin times group size to global IDs. Backend binding plus target shader lowering for sliced entries. |
+| Low queue priority | `device.rs:514` maps `Speed::Gentle` to Vulkan global priority LOW. | Meter submissions in the graph and use small command buffers. Backend queue and pacing work. [Metal command queue descriptor](https://developer.apple.com/documentation/metal/mtlcommandqueuedescriptor) |
+| Timestamps | `commands.rs:587` writes query stamps. The graph runner learns slice costs from them. | Probe counter sampling and use pass boundary samples where supported. Fall back to whole-command-buffer timings for pacing. Backend counters and graph capability selection. [Metal counter sampling](https://developer.apple.com/documentation/metal/mtlcomputecommandencoder/samplecounters%28samplebuffer%3Asampleindex%3Abarrier%3A%29) |
+| Memory budget | `Device::memory_use` uses Vulkan heap usage and budget. | Read `currentAllocatedSize` and `recommendedMaxWorkingSetSize`. Treat the latter as a soft device recommendation. Backend reporting and its residency thresholds. [Metal working set](https://developer.apple.com/documentation/metal/mtldevice/recommendedmaxworkingsetsize) |

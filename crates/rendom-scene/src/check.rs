@@ -282,8 +282,60 @@ pub(crate) fn check_located(
     };
 
     let mut errors = Vec::new();
-    if !scene.rooms.is_empty() {
-        errors.push(locate(not_yet("rooms"), "/rooms", ""));
+    if let Some(sound) = &scene.sound
+        && let Err(err) = sound.validate()
+    {
+        errors.push(locate(err, "/sound", "/sound"));
+    }
+    for (index, room) in scene.rooms.iter().enumerate() {
+        let path = format!("/rooms/{index}");
+        match scene.object(room.inside.as_str()) {
+            None => errors.push(locate(
+                Error::new(
+                    Failure::NotFound,
+                    "sound.no_place",
+                    format!("room {} references unknown object \"{}\"", room.name, room.inside),
+                    "rendom scene show",
+                ),
+                &format!("{path}/inside"),
+                &path,
+            )),
+            Some(object) if !matches!(object.build, Build::Solid { .. }) => errors.push(locate(
+                refused(
+                    "sound.room_open",
+                    format!(
+                        "room {} inside \"{}\" must be a solid box",
+                        room.name, room.inside
+                    ),
+                    "add a hidden box the size of the room",
+                ),
+                &format!("{path}/inside"),
+                &path,
+            )),
+            Some(_) => {}
+        }
+        if !room.decay.is_finite() || !(0.05..=20.0).contains(&room.decay) {
+            errors.push(locate(
+                refused(
+                    "sound.bad_room",
+                    format!("room {} decay {} must lie in 0.05..=20 s", room.name, room.decay),
+                    "give decay in seconds between 0.05 and 20",
+                ),
+                &format!("{path}/decay"),
+                &path,
+            ));
+        }
+        if !room.wet.is_finite() || !(0.0..=1.0).contains(&room.wet) {
+            errors.push(locate(
+                refused(
+                    "sound.bad_room",
+                    format!("room {} wet {} must lie in 0..=1", room.name, room.wet),
+                    "give wet between 0 and 1",
+                ),
+                &format!("{path}/wet"),
+                &path,
+            ));
+        }
     }
     let authored_buses: BTreeMap<_, _> = scene.buses.iter().enumerate()
         .map(|(index, bus)| (bus.name.as_str(), (index, bus))).collect();
@@ -325,8 +377,75 @@ pub(crate) fn check_located(
     }
     for (index, cue) in scene.sounds.iter().enumerate() {
         let path = format!("/sounds/{index}");
-        if cue.at.is_some() || cue.world.is_some() || cue.near.is_some() || cue.far.is_some() {
-            errors.push(locate(not_yet("sound from a place"), &path, "/sounds"));
+        if let Some(in_scene) = &cue.in_scene {
+            if cue.at.is_none() {
+                errors.push(locate(
+                    refused(
+                        "sound.no_place",
+                        format!("cue {} sets in_scene without at", cue.name),
+                        "give at=OBJECT or remove in_scene",
+                    ),
+                    &format!("{path}/in_scene"),
+                    &path,
+                ));
+            }
+            if in_scene
+                .keys
+                .iter()
+                .any(|key| !key.value.is_finite() || !(0.0..=1.0).contains(&key.value))
+            {
+                errors.push(locate(
+                    refused(
+                        "sound.bad_in_scene",
+                        format!("cue {} in_scene values must lie in 0..=1", cue.name),
+                        "set every in_scene key value between 0 (film) and 1 (in the scene)",
+                    ),
+                    &format!("{path}/in_scene"),
+                    &path,
+                ));
+            }
+        }
+        if let Some(at) = &cue.at {
+            if scene.object(at.as_str()).is_none() {
+                errors.push(locate(
+                    Error::new(
+                        Failure::NotFound,
+                        "sound.no_place",
+                        format!("cue {} references unknown object \"{at}\"", cue.name),
+                        "rendom scene show",
+                    ),
+                    &format!("{path}/at"),
+                    &path,
+                ));
+            }
+        } else if cue.near.is_some() || cue.far.is_some() {
+            errors.push(locate(
+                refused(
+                    "sound.no_place",
+                    format!("cue {} sets near or far without at", cue.name),
+                    "give at=OBJECT or remove near and far",
+                ),
+                &path,
+                "/sounds",
+            ));
+        }
+        if cue.near.is_some() || cue.far.is_some() {
+            let near = cue.near.unwrap_or(1.0);
+            let far = cue.far.unwrap_or(20.0);
+            if !near.is_finite() || !far.is_finite() || near <= 0.0 || far <= near {
+                errors.push(locate(
+                    refused(
+                        "sound.bad_range",
+                        format!(
+                            "cue {} has invalid listening range near={near}, far={far}",
+                            cue.name
+                        ),
+                        "give 0 < near < far in metres",
+                    ),
+                    &path,
+                    "/sounds",
+                ));
+            }
         }
         let bus = cue.routing().0;
         if !known_bus(bus) {

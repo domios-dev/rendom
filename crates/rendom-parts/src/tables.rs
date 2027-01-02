@@ -757,6 +757,7 @@ impl Plan {
             light_zones: Vec::new(),
             acts: Vec::new(),
             scripts: Vec::new(),
+            sound: None,
             sounds: Vec::new(),
             buses: Vec::new(),
             rooms: Vec::new(),

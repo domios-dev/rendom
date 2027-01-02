@@ -1,4 +1,9 @@
 //! A mixer for resolved film cues. Time is measured in 48 kHz sample frames.
+use crate::ear::{LowPass, Placement};
+use crate::place;
+use crate::room::{ReverbState, RoomSpec};
+use crate::settings::Settings;
+use crate::stage::{PlacedClipInfo, Stage};
 use crate::{Block, BlockSource, Sample};
 #[path = "film_dynamics.rs"]
 mod dynamics;
@@ -6,7 +11,9 @@ pub use dynamics::Loudness;
 use dynamics::{
     DUCK_AHEAD, HISTORY, LIMIT_AHEAD, Meter, Peaks, causal_target, duck, envelope, limit, peak,
 };
-use std::collections::{BTreeMap, HashMap};
+use rendom_scene::Snapshot;
+use rendom_solid::Solid;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, TryLockError};
 
 pub const RATE: usize = 48_000;
@@ -39,6 +46,8 @@ impl Gain {
 /// One occurrence of a cue, with the selected source and start already resolved.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Clip {
+    /// Optional authored cue name (used when reporting voices omitted beyond the cap).
+    pub name: String,
     pub samples: Arc<[Sample]>,
     pub from: i64,
     pub bus: String,
@@ -49,11 +58,16 @@ pub struct Clip {
     pub gain: f32,
     pub gain_keys: Gain,
     pub pan: f32,
+    /// Linear event impact strength (1.0 for normal clock-started cues).
+    pub strength: f32,
+    /// Spatial emitter in the world, or `None` for a cue that lies directly on the film.
+    pub place: Option<Placement>,
 }
 
 impl Clip {
     pub fn new(samples: Arc<[Sample]>, from: i64, bus: impl Into<String>) -> Self {
         Self {
+            name: String::new(),
             trim: 0..samples.len(),
             samples,
             from,
@@ -63,6 +77,8 @@ impl Clip {
             gain: 0.0,
             gain_keys: Gain::default(),
             pan: 0.0,
+            strength: 1.0,
+            place: None,
         }
     }
 
@@ -74,15 +90,36 @@ impl Clip {
         }
     }
 
-    fn at(&self, tick: i64, end: i64) -> Sample {
+    fn at(&self, tick: i64, end: i64, strength_scale: f32) -> Sample {
         let age = tick.saturating_sub(self.from) as usize;
         let remaining = end.saturating_sub(tick) as usize;
         let fade_in = edge(age, self.fades[0]);
         let fade_out = edge(remaining - 1, self.fades[1]);
-        let gain = amplitude(self.gain + self.gain_keys.at(tick)) * fade_in * fade_out;
+        let mut gain = amplitude(self.gain + self.gain_keys.at(tick)) * fade_in * fade_out;
+        if strength_scale != 1.0 {
+            gain *= strength_scale;
+        }
         let pan = [1.0 - self.pan.max(0.0), 1.0 + self.pan.min(0.0)];
         let value = self.samples[self.trim.start + age % self.trim.len()];
         std::array::from_fn(|channel| value[channel] * gain * pan[channel])
+    }
+
+    #[inline]
+    fn mono_at_base(&self, tick: i64, end: i64, base_gain: f32) -> f32 {
+        let age = tick.saturating_sub(self.from) as usize;
+        let remaining = end.saturating_sub(tick) as usize;
+        let fade_in = edge(age, self.fades[0]);
+        let fade_out = edge(remaining - 1, self.fades[1]);
+        let gain = if self.gain_keys.keys.is_empty() {
+            base_gain * fade_in * fade_out
+        } else {
+            amplitude(self.gain + self.gain_keys.at(tick))
+                * (base_gain / amplitude(self.gain).max(1.0e-30))
+                * fade_in
+                * fade_out
+        };
+        let value = self.samples[self.trim.start + age % self.trim.len()];
+        0.5 * (value[0] + value[1]) * gain
     }
 }
 
@@ -156,6 +193,11 @@ impl std::error::Error for Error {}
 #[derive(Clone, PartialEq)]
 struct State {
     duck: Vec<f32>,
+    filters: BTreeMap<usize, LowPass>,
+    room_sends: BTreeMap<(usize, usize), f32>,
+    room_out_gains: Vec<f32>,
+    rooms: BTreeMap<(usize, usize), ReverbState>,
+    kept_voices: Vec<usize>,
     limiter: f32,
     history: [Sample; HISTORY],
 }
@@ -172,6 +214,16 @@ impl MixedBlock {
         std::mem::size_of::<Self>()
             + std::mem::size_of_val(&*self.samples)
             + std::mem::size_of_val(&*self.after.duck)
+            + self.after.filters.len() * (std::mem::size_of::<usize>() + std::mem::size_of::<LowPass>())
+            + self.after.room_sends.len() * (std::mem::size_of::<(usize, usize)>() + std::mem::size_of::<f32>())
+            + std::mem::size_of_val(&*self.after.room_out_gains)
+            + std::mem::size_of_val(&*self.after.kept_voices)
+            + self
+                .after
+                .rooms
+                .values()
+                .map(|r| std::mem::size_of::<(usize, usize)>() + r.bytes())
+                .sum::<usize>()
     }
 }
 
@@ -185,10 +237,14 @@ impl Cache {
     fn keep(&mut self, index: i64, block: MixedBlock, limit: usize) {
         self.bytes += block.bytes();
         self.blocks.insert(index, block);
-        while self.bytes > limit {
+        self.trim(index, limit);
+    }
+
+    fn trim(&mut self, anchor: i64, limit: usize) {
+        while self.bytes > limit && !self.blocks.is_empty() {
             let first = *self.blocks.first_key_value().unwrap().0;
             let last = *self.blocks.last_key_value().unwrap().0;
-            let farthest = if index - first > last - index {
+            let farthest = if anchor - first > last - anchor {
                 first
             } else {
                 last
@@ -201,9 +257,14 @@ impl Cache {
 pub struct Mix {
     end: Option<i64>,
     clips: Vec<(Clip, usize)>,
+    clip_base_gains: Vec<f32>,
+    placed: Vec<PlacedClipInfo>,
+    stage: Option<Stage>,
+    settings: Settings,
     buses: Vec<(f32, Option<usize>)>,
     order: Vec<usize>,
     ducks: Vec<(usize, usize, f32)>,
+    active_ducks: bool,
     look_ahead: bool,
     cache: Mutex<Cache>,
     limit: usize,
@@ -221,7 +282,23 @@ impl Mix {
     /// assert_eq!(out, [[0.0; 2], [0.0; 2], [0.25, 0.125], [0.25, 0.125]]);
     /// # Ok::<(), rendom_sound::film::Error>(())
     /// ```
-    pub fn prepare(end: Option<i64>, clips: Vec<Clip>, mut buses: Vec<Bus>) -> Result<Self, Error> {
+    pub fn prepare(end: Option<i64>, clips: Vec<Clip>, buses: Vec<Bus>) -> Result<Self, Error> {
+        Self::prepare_in(end, clips, buses, None, None, Vec::new(), Settings::default())
+    }
+
+    /// Build a mix with optional scene placement, rigid wall geometry, rooms, and explicit settings.
+    pub fn prepare_in(
+        end: Option<i64>,
+        clips: Vec<Clip>,
+        mut buses: Vec<Bus>,
+        snapshot: Option<Snapshot>,
+        solid: Option<Arc<Solid>>,
+        rooms: Vec<RoomSpec>,
+        settings: Settings,
+    ) -> Result<Self, Error> {
+        settings
+            .validate()
+            .map_err(|why| Error::new("sound.bad_setting", why.message))?;
         if end.is_some_and(|end| end < 0) {
             return Err(Error::new("sound.bad_time", "Film end cannot precede zero"));
         }
@@ -290,9 +367,35 @@ impl Mix {
                 ducks.push((index, lookup(&under.bus)?, amplitude(under.gain)));
             }
         }
+        // Effective static gain of each bus through its parent chain (used for voice-cap ranking).
+        let bus_chain_gain = |mut bus: usize| -> f32 {
+            let mut g = 1.0_f32;
+            loop {
+                let (gain, parent) = routes[bus];
+                g *= gain;
+                match parent {
+                    Some(p) => bus = p,
+                    None => return g,
+                }
+            }
+        };
+        let has_placed = clips.iter().any(|clip| clip.place.is_some());
+        let stage = if has_placed {
+            let snapshot = snapshot.ok_or_else(|| {
+                Error::new("sound.no_place", "Placed sound requires a scene snapshot")
+            })?;
+            Some(
+                Stage::new(snapshot, solid, &rooms)
+                    .map_err(|(code, why)| Error::new(code, why))?,
+            )
+        } else {
+            None
+        };
+        let mut placed = Vec::new();
         let clips = clips
             .into_iter()
-            .map(|clip| {
+            .enumerate()
+            .map(|(index, clip)| {
                 let bus = lookup(&clip.bus)?;
                 if clip.trim.is_empty() || clip.trim.end > clip.samples.len() {
                     return Err(Error::new(
@@ -305,25 +408,126 @@ impl Mix {
                     || keys.iter().any(|&(_, db)| !valid_db(db))
                     || keys.windows(2).any(|pair| pair[0].0 >= pair[1].0)
                     || !(-1.0..=1.0).contains(&clip.pan)
+                    || !clip.strength.is_finite()
+                    || clip.strength < 0.0
                 {
                     return Err(Error::new(
                         "sound.bad_gain",
-                        "Invalid gain, key order or pan",
+                        "Invalid gain, key order, strength or pan",
                     ));
+                }
+                if let Some(placement) = &clip.place {
+                    if !placement.near.is_finite()
+                        || !placement.far.is_finite()
+                        || placement.near <= 0.0
+                        || placement.far <= placement.near
+                    {
+                        return Err(Error::new(
+                            "sound.bad_range",
+                            "Listening range requires 0 < near < far",
+                        ));
+                    }
+                    if placement
+                        .in_scene
+                        .keys
+                        .iter()
+                        .any(|&(_, v)| !v.is_finite() || !(0.0..=1.0).contains(&v))
+                        || placement
+                            .in_scene
+                            .keys
+                            .windows(2)
+                            .any(|pair| pair[0].0 >= pair[1].0)
+                    {
+                        return Err(Error::new(
+                            "sound.bad_in_scene",
+                            "in_scene track values must lie in 0..=1 with increasing ticks",
+                        ));
+                    }
+                    let resolved = stage
+                        .as_ref()
+                        .expect("stage prepared for placed clips")
+                        .resolve(placement)
+                        .map_err(|why| Error::new("sound.no_place", why))?;
+                    let placed_index = placed.len();
+                    placed.push(PlacedClipInfo {
+                        placed_index,
+                        clip_index: index,
+                        bus,
+                        bus_gain: bus_chain_gain(bus),
+                        from: clip.from,
+                        stop: clip.end(end),
+                        place: resolved,
+                        in_scene: placement.in_scene.clone(),
+                    });
                 }
                 Ok((clip, bus))
             })
-            .collect::<Result<_, Error>>()?;
+            .collect::<Result<Vec<_>, Error>>()?;
+        let power = settings.step_strength_power;
+        let clip_base_gains: Vec<f32> = clips
+            .iter()
+            .map(|(clip, _)| {
+                let s = place::strength_gain(clip.strength, power);
+                let mut g = amplitude(clip.gain);
+                if s != 1.0 {
+                    g *= s;
+                }
+                g
+            })
+            .collect();
+        // Detect whether any clip routes into a ducking key bus (directly or via parent bus).
+        let mut key_reachable = vec![false; routes.len()];
+        for &(_, clip_bus_idx) in &clips {
+            let mut cur = Some(clip_bus_idx);
+            while let Some(b) = cur {
+                key_reachable[b] = true;
+                cur = routes[b].1;
+            }
+        }
+        let active_ducks = ducks.iter().any(|&(_, key, _)| key_reachable[key]);
         Ok(Self {
             end,
             clips,
+            clip_base_gains,
+            placed,
+            stage,
+            settings,
             buses: routes,
             order,
             ducks,
+            active_ducks,
             look_ahead: true,
             cache: Mutex::default(),
             limit: CACHE_LIMIT,
         })
+    }
+
+    /// Acoustic placement settings active in this mix.
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// Names of placed cues omitted at any moment because more than `max_voices` played at once.
+    pub fn omitted(&self) -> Vec<String> {
+        let (Some(stage), Some(end)) = (&self.stage, self.end) else {
+            return Vec::new();
+        };
+        let power = self.settings.step_strength_power;
+        let dropped = stage.find_omitted(end, self.settings, &self.placed, |clip_index, tick| {
+            let (clip, _) = &self.clips[clip_index];
+            amplitude(clip.gain + clip.gain_keys.at(tick))
+                * place::strength_gain(clip.strength, power)
+        });
+        let mut names = BTreeSet::new();
+        for index in dropped {
+            let name = &self.clips[index].0.name;
+            if name.is_empty() {
+                names.insert(format!("clip_{index}"));
+            } else {
+                names.insert(name.clone());
+            }
+        }
+        names.into_iter().collect()
     }
 
     pub fn with_cache_limit(mut self, bytes: usize) -> Self {
@@ -467,9 +671,14 @@ impl Mix {
         let mut next = Self {
             end: previous.end,
             clips: previous.clips.clone(),
+            clip_base_gains: previous.clip_base_gains.clone(),
+            placed: previous.placed.clone(),
+            stage: previous.stage.clone(),
+            settings: previous.settings,
             buses: previous.buses.clone(),
             order: previous.order.clone(),
             ducks: previous.ducks.clone(),
+            active_ducks: previous.active_ducks,
             look_ahead: previous.look_ahead,
             cache: Mutex::new(previous.cache.lock().unwrap().clone()),
             limit: previous.limit,
@@ -484,11 +693,16 @@ impl Mix {
     pub fn replace(&mut self, mut replacement: Self) {
         replacement.limit = self.limit;
         let old_cache = self.cache.get_mut().unwrap();
+        let cap = self.settings.max_voices_count();
         if self.end != replacement.end
             || self.buses != replacement.buses
             || self.order != replacement.order
             || self.ducks != replacement.ducks
             || self.look_ahead != replacement.look_ahead
+            || self.settings != replacement.settings
+            || self.stage.as_ref().map(Stage::identity)
+                != replacement.stage.as_ref().map(Stage::identity)
+            || (self.placed.len() > cap) != (replacement.placed.len() > cap)
         {
             *self = replacement;
             return;
@@ -506,6 +720,8 @@ impl Mix {
                 && left.gain == right.gain
                 && left.gain_keys == right.gain_keys
                 && left.pan == right.pan
+                && left.strength == right.strength
+                && left.place == right.place
         };
         let prefix = self
             .clips
@@ -529,6 +745,66 @@ impl Mix {
             *self = replacement;
             return;
         };
+
+        // Map unchanged placed clips from `self` into `replacement`'s index space.
+        let old_len = self.clips.len();
+        let new_len = replacement.clips.len();
+        let mut old_placed_by_clip = vec![None; old_len];
+        for info in &self.placed {
+            old_placed_by_clip[info.clip_index] = Some(info.placed_index);
+        }
+        let mut old_to_new_placed = vec![None; self.placed.len()];
+        for info in &replacement.placed {
+            let old_idx = if info.clip_index < prefix {
+                old_placed_by_clip[info.clip_index]
+            } else if info.clip_index >= new_len - suffix {
+                let tail_offset = new_len - info.clip_index;
+                old_placed_by_clip[old_len - tail_offset]
+            } else {
+                None
+            };
+            if let Some(old_idx) = old_idx {
+                old_to_new_placed[old_idx] = Some(info.placed_index);
+            }
+        }
+        let needs_remap = old_to_new_placed
+            .iter()
+            .enumerate()
+            .any(|(i, &dst)| dst != Some(i));
+        let remap_state = |state: &State| -> State {
+            if !needs_remap {
+                return state.clone();
+            }
+            let filters = state
+                .filters
+                .iter()
+                .filter_map(|(&old_idx, &lp)| old_to_new_placed[old_idx].map(|new_idx| (new_idx, lp)))
+                .collect();
+            let room_sends = state
+                .room_sends
+                .iter()
+                .filter_map(|(&(old_idx, r), &send)| {
+                    old_to_new_placed[old_idx].map(|new_idx| ((new_idx, r), send))
+                })
+                .collect();
+            let mut kept_voices: Vec<usize> = state
+                .kept_voices
+                .iter()
+                .filter_map(|&old_idx| old_to_new_placed[old_idx])
+                .collect();
+            kept_voices.sort_unstable();
+            State {
+                duck: state.duck.clone(),
+                filters,
+                room_sends,
+                room_out_gains: state.room_out_gains.clone(),
+                rooms: state.rooms.clone(),
+                kept_voices,
+                limiter: state.limiter,
+                history: state.history,
+            }
+        };
+
         let last = changed.map(|(clip, _)| clip.end(self.end)).max().unwrap();
         let preview = if self.look_ahead {
             DUCK_AHEAD + LIMIT_AHEAD
@@ -538,10 +814,19 @@ impl Mix {
         let first = first.saturating_sub(preview as i64).max(0) / RATE as i64;
         let stale = old_cache.blocks.split_off(&first);
         old_cache.bytes -= stale.values().map(MixedBlock::bytes).sum::<usize>();
+        if needs_remap {
+            let mut new_bytes = 0;
+            for block in old_cache.blocks.values_mut() {
+                block.after = remap_state(&block.after);
+                new_bytes += block.bytes();
+            }
+            old_cache.bytes = new_bytes;
+        }
+        // Enforce the cache budget even when no dirty cached blocks need rebuilding.
+        old_cache.trim(first, self.limit);
 
         // If a dirty block has been evicted, rebuild from the nearest retained
-        // checkpoint before it. The state must agree exactly before we reuse
-        // any old suffix, and only after all changed inputs have passed.
+        // checkpoint before it. Reuse trailing cached blocks only on exact state equality.
         if let Some((&last_kept, _)) = stale.last_key_value() {
             let (start, mut state) = old_cache.blocks.last_key_value().map_or_else(
                 || (0, replacement.start_state()),
@@ -554,10 +839,13 @@ impl Mix {
                 state = block.after.clone();
                 let previous = stale.next_if(|(i, _)| *i == index);
                 let converged = (index + 1).saturating_mul(RATE as i64) >= last
-                    && previous.is_some_and(|(_, old)| old.after == state);
+                    && previous.is_some_and(|(_, old)| remap_state(&old.after) == state);
                 old_cache.keep(index, block, self.limit);
                 if converged {
-                    for (i, block) in stale {
+                    for (i, mut block) in stale {
+                        if needs_remap {
+                            block.after = remap_state(&block.after);
+                        }
                         old_cache.keep(i, block, self.limit);
                     }
                     break;
@@ -589,8 +877,17 @@ impl Mix {
     }
 
     fn start_state(&self) -> State {
+        let room_out_gains = self
+            .stage
+            .as_ref()
+            .map_or_else(Vec::new, |stage| stage.room_out_gains_at(0, self.settings));
         State {
             duck: vec![1.0; self.ducks.len()],
+            filters: BTreeMap::new(),
+            room_sends: BTreeMap::new(),
+            room_out_gains,
+            rooms: BTreeMap::new(),
+            kept_voices: Vec::new(),
             limiter: 1.0,
             history: [[0.0; 2]; HISTORY],
         }
@@ -615,21 +912,94 @@ impl Mix {
         cache.keep(index, block, self.limit);
     }
 
-    fn raw(&self, from: i64, count: usize) -> Vec<Sample> {
-        let mut rows = vec![[0.0; 2]; count * self.buses.len()];
+    fn raw(
+        &self,
+        from: i64,
+        count: usize,
+        checkpoint_tick: i64,
+        state: &mut State,
+    ) -> Vec<Sample> {
+        let width = self.buses.len();
+        let mut rows = vec![[0.0; 2]; count * width];
+        let power = self.settings.step_strength_power;
         for (clip, bus) in &self.clips {
+            if clip.place.is_some() {
+                continue;
+            }
             let stop = clip.end(self.end);
             let first = clip.from.max(from);
             let last = stop
                 .min(from.saturating_add(count as i64))
                 .min(self.end.unwrap_or(i64::MAX));
+            let strength_scale = place::strength_gain(clip.strength, power);
             for tick in first..last {
-                let sample = clip.at(tick, stop);
-                add(
-                    &mut rows[(tick - from) as usize * self.buses.len() + bus],
-                    sample,
-                );
+                let sample = clip.at(tick, stop, strength_scale);
+                add(&mut rows[(tick - from) as usize * width + bus], sample);
             }
+        }
+        if let Some(stage) = &self.stage {
+            let limit = self
+                .end
+                .unwrap_or(i64::MAX)
+                .saturating_sub(from)
+                .max(0) as usize;
+            let placed_count = count.min(limit);
+            let clip_base_gains = &self.clip_base_gains;
+            place::mix_into(
+                stage,
+                from,
+                placed_count,
+                checkpoint_tick,
+                self.settings,
+                &self.placed,
+                &mut state.filters,
+                &mut state.room_sends,
+                &mut state.room_out_gains,
+                &mut state.rooms,
+                &mut state.kept_voices,
+                |clip_index, tick| {
+                    let (clip, _) = &self.clips[clip_index];
+                    if clip.gain_keys.keys.is_empty() {
+                        clip_base_gains[clip_index]
+                    } else {
+                        amplitude(clip.gain + clip.gain_keys.at(tick))
+                            * place::strength_gain(clip.strength, power)
+                    }
+                },
+                |clip_index, tick, out_mono: &mut [f32]| {
+                    let (clip, _) = &self.clips[clip_index];
+                    let base_gain = clip_base_gains[clip_index];
+                    if clip.gain_keys.keys.is_empty() && clip.fades == [0, 0] {
+                        let trim_start = clip.trim.start;
+                        let trim_len = clip.trim.len();
+                        let samples = &clip.samples[trim_start..trim_start + trim_len];
+                        let mut idx = (tick.saturating_sub(clip.from) as usize) % trim_len;
+                        let scale = 0.5 * base_gain;
+                        for dst in out_mono.iter_mut() {
+                            let s = samples[idx];
+                            *dst = (s[0] + s[1]) * scale;
+                            idx += 1;
+                            if idx == trim_len {
+                                idx = 0;
+                            }
+                        }
+                    } else {
+                        let stop = clip.end(self.end);
+                        for (i, dst) in out_mono.iter_mut().enumerate() {
+                            *dst = clip.mono_at_base(tick + i as i64, stop, base_gain);
+                        }
+                    }
+                },
+                |clip_index, tick| {
+                    let (clip, _) = &self.clips[clip_index];
+                    let stop = clip.end(self.end);
+                    let strength_scale = place::strength_gain(clip.strength, power);
+                    clip.at(tick, stop, strength_scale)
+                },
+                |bus, tick, stereo| {
+                    add(&mut rows[(tick - from) as usize * width + bus], stereo);
+                },
+            );
         }
         rows
     }
@@ -637,7 +1007,7 @@ impl Mix {
     fn make_block(&self, index: i64, mut state: State) -> MixedBlock {
         let from = index * RATE as i64;
         let count = RATE.min(self.end.unwrap_or(i64::MAX).saturating_sub(from) as usize);
-        let duck_ahead = if self.look_ahead && !self.ducks.is_empty() {
+        let duck_ahead = if self.look_ahead && self.active_ducks {
             DUCK_AHEAD
         } else {
             0
@@ -645,14 +1015,22 @@ impl Mix {
         let limit_ahead = if self.look_ahead { LIMIT_AHEAD } else { 0 };
         let mixed_count = count + limit_ahead;
         let through = from.saturating_add((mixed_count + duck_ahead) as i64);
+        let checkpoint_tick = from.saturating_add(count as i64);
         if state.limiter == 1.0
             && state.duck.iter().all(|&gain| gain == 1.0)
             && state.history.iter().all(|&sample| sample == [0.0; 2])
+            && state.filters.is_empty()
+            && state.rooms.is_empty()
             && !self
                 .clips
                 .iter()
                 .any(|(clip, _)| clip.from < through && clip.end(self.end) > from)
         {
+            if let Some(stage) = &self.stage
+                && !state.room_out_gains.is_empty()
+            {
+                state.room_out_gains = stage.room_out_gains_at(checkpoint_tick, self.settings);
+            }
             return MixedBlock {
                 samples: vec![[0.0; 2]; count].into(),
                 after: state,
@@ -660,7 +1038,7 @@ impl Mix {
             };
         }
         let width = self.buses.len();
-        let rows = self.raw(from, mixed_count + duck_ahead);
+        let rows = self.raw(from, mixed_count + duck_ahead, checkpoint_tick, &mut state);
 
         // Detection uses the routed buses before attenuation. A bus's detector
         // does not change just because some other bus runs a ducking envelope.

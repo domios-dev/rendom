@@ -22,11 +22,6 @@ struct DrawPush
 };
 RENDOM_PUSH_CONSTANT ConstantBuffer<DrawPush> draw;
 #elif MODE == 4
-struct LodDrawPush
-{
-    uint base_draw;
-};
-RENDOM_PUSH_CONSTANT ConstantBuffer<LodDrawPush> lod_base;
 struct MeshletDrawMeta
 {
     uint row;
@@ -170,10 +165,10 @@ VSOut vs_mesh(uint vid : SV_VertexID)
 
 #if MODE == 4
 [shader("vertex")]
-VSOut vs_mesh_lod(uint vid : SV_VertexID, uint draw_id : SV_DrawIndex)
+VSOut vs_mesh_lod(uint vid : SV_VertexID, uint draw_id : SV_StartInstanceLocation)
 {
     VSOut o;
-    MeshletDrawMeta meta = lod_draws[lod_base.base_draw + draw_id];
+    MeshletDrawMeta meta = lod_draws[draw_id];
     uint row = meta.row;
     o.packed = (KIND_MESH_LOD << 28u) | row;
     o.first_tri = meta.first_prim;

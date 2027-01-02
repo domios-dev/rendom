@@ -6,11 +6,15 @@ use crate::commands::of_output;
 use crate::commands::probe::{SCENE, TIME};
 use crate::commands::words::{Words, of_store};
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
-use rendom_core::{Digest, Envelope, Error, Failure, Tick};
+use rendom_core::{Digest, Envelope, Error, Failure, Setting, Tick};
 use rendom_output::{OutputError, OutputErrorCode, write_atomically};
-use rendom_scene::{Bus, Ease, Snapshot, Sound, SoundStart, Track};
+use rendom_scene::{
+    Bus, Ease, Room, SOUND_KNOBS, Snapshot, Sound, SoundSettings, SoundStart, Track,
+};
 use rendom_sound::Sample;
 use rendom_sound::film::{self, Clip, Mix, RATE, Read};
+use rendom_sound::place::{FilePicker, InScene, Placement, Settings as PlaceSettings};
+use rendom_sound::room::RoomSpec;
 use rendom_store::{SceneOp, SceneStore};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -22,6 +26,18 @@ use std::sync::Arc;
 type Answer = Result<(Value, Vec<String>), Error>;
 const NEXT: &str = "rendom guide sound";
 const CHANGE: &[Arg] = &[BY, SCENE, TIME, DRY_RUN, BASE_REV, EXPECT_REV];
+const SETTINGS_ARGS: &[Arg] = &[
+    Arg {
+        required: false,
+        default: "required when changing values",
+        ..BY
+    },
+    SCENE,
+    TIME,
+    DRY_RUN,
+    BASE_REV,
+    EXPECT_REV,
+];
 const OUT: Arg = Arg {
     name: "--out",
     value: "WAV",
@@ -105,12 +121,21 @@ pub const COMMANDS: &[Command] = &[
     ),
     command!(
         &["scene", "sound", "list"],
-        "List authored cues and buses.",
+        "List authored cues, buses, rooms and settings.",
         "rendom scene sound list [--scene FILE]",
         &[SCENE],
         "rendom scene sound list",
-        "the authored cues",
+        "the authored cues and settings",
         list
+    ),
+    command!(
+        &["scene", "sound", "settings"],
+        "List or change acoustic placement settings.",
+        "rendom scene sound settings [KEY=VALUE...] [--by NAME] [--dry-run]",
+        SETTINGS_ARGS,
+        "rendom scene sound settings wall_gain_db=-14 wall_cutoff_hz=600 --by demo",
+        "one revision",
+        sound_settings
     ),
     command!(
         &["scene", "bus", "set"],
@@ -120,6 +145,24 @@ pub const COMMANDS: &[Command] = &[
         "rendom scene bus set music gain=-4 under=voice,-8 --by demo",
         "one revision",
         bus
+    ),
+    command!(
+        &["scene", "room", "set"],
+        "Add or change a reverberant room.",
+        "rendom scene room set NAME inside=BOX decay=S wet=SHARE --by NAME [--dry-run]",
+        CHANGE,
+        "rendom scene room set hall inside=still_box decay=1.2 wet=0.35 --by demo",
+        "one revision",
+        room_set
+    ),
+    command!(
+        &["scene", "room", "rm"],
+        "Remove a reverberant room.",
+        "rendom scene room rm NAME --by NAME [--dry-run]",
+        CHANGE,
+        "rendom scene room rm hall --by demo --dry-run",
+        "a proposed removal",
+        room_rm
     ),
     command!(
         &["sound", "check"],
@@ -160,17 +203,82 @@ fn rm(rest: &[String]) -> Envelope {
     run(&COMMANDS[2], rest, |words| change(words, "sound rm"))
 }
 
+fn sound_settings(rest: &[String]) -> Envelope {
+    run(&COMMANDS[4], rest, |words| {
+        if words.plain.is_empty() {
+            let (rev, scene) = SceneStore::open(words.scene()).load().map_err(of_store)?;
+            let current = read_sound_settings(words, &scene)?;
+            return Ok((
+                json!({
+                    "rev": rev,
+                    "sound": (!current.is_empty()).then_some(current),
+                    "settings": settings_rows(&current),
+                }),
+                vec![NEXT.into()],
+            ));
+        }
+        let changes = fields(words, &words.plain)?;
+        perform("sound settings", words, true, |scene| {
+            let mut item = scene["sound"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            for (key, value) in &changes {
+                if value.is_null() {
+                    item.remove(key);
+                } else {
+                    item.insert(key.clone(), value.clone());
+                }
+            }
+            let updated: SoundSettings = serde_json::from_value(Value::Object(item))
+                .map_err(|why| words.wrong(why.to_string()))?;
+            updated.validate()?;
+            let ops = if updated.is_empty() {
+                vec![SceneOp::Unset {
+                    path: "sound".into(),
+                }]
+            } else {
+                vec![SceneOp::Set {
+                    path: "sound".into(),
+                    value: json!(updated),
+                }]
+            };
+            Ok(Made {
+                ops,
+                of_present: true,
+                more: [("settings".into(), json!(settings_rows(&updated)))]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            })
+        })
+    })
+}
+
 fn bus(rest: &[String]) -> Envelope {
-    run(&COMMANDS[4], rest, |words| change(words, "bus set"))
+    run(&COMMANDS[5], rest, |words| change(words, "bus set"))
+}
+
+fn room_set(rest: &[String]) -> Envelope {
+    run(&COMMANDS[6], rest, |words| change(words, "room set"))
+}
+
+fn room_rm(rest: &[String]) -> Envelope {
+    run(&COMMANDS[7], rest, |words| change(words, "room rm"))
 }
 
 fn list(rest: &[String]) -> Envelope {
     run(&COMMANDS[3], rest, |words| {
         words.exactly::<0>("no positional words")?;
         let (rev, scene) = SceneStore::open(words.scene()).load().map_err(of_store)?;
+        let current = read_sound_settings(words, &scene)?;
         Ok((
             json!({
-                "rev": rev, "sounds": rows(&scene, "sounds"), "buses": rows(&scene, "buses")
+                "rev": rev,
+                "sounds": rows(&scene, "sounds"),
+                "buses": rows(&scene, "buses"),
+                "rooms": rows(&scene, "rooms"),
+                "settings": settings_rows(&current),
             }),
             vec![NEXT.into()],
         ))
@@ -178,19 +286,28 @@ fn list(rest: &[String]) -> Envelope {
 }
 
 fn check(rest: &[String]) -> Envelope {
-    run(&COMMANDS[5], rest, |words| {
+    run(&COMMANDS[8], rest, |words| {
         words.exactly::<0>("no positional words")?;
         let timed = words.get("--time").map(Path::new);
         let (snapshot, _, _) = crate::load::preview_file(&words.scene(), timed, words.usage)?;
         let prepared = prepare(&snapshot, &words.scene())?;
         let meter = prepared.mix.measure().map_err(mix_error)?;
+        let omitted = prepared.mix.omitted();
         let mut warnings = prepared.warnings;
+        if !omitted.is_empty() {
+            warnings.push(json!({
+                "code": "sound.too_many",
+                "omitted": omitted,
+                "message": format!("More than {} placed sounds played at once; omitted softest: {}", prepared.mix.settings().max_voices as usize, omitted.join(", ")),
+            }));
+        }
         if meter.limited {
             warnings.push(json!({"code": "sound.clips", "message": "The true-peak limiter reduced the mix; lower a cue or bus gain."}));
         }
         Ok((
             json!({
                 "starts": prepared.starts, "warnings": warnings,
+                "omitted": omitted,
                 "loudness_lufs": meter.whole.is_finite().then_some(meter.whole),
                 "true_peak_dbtp": meter.true_peak.is_finite().then_some(meter.true_peak),
             }),
@@ -200,7 +317,7 @@ fn check(rest: &[String]) -> Envelope {
 }
 
 fn mix(rest: &[String]) -> Envelope {
-    run(&COMMANDS[6], rest, |words| {
+    run(&COMMANDS[9], rest, |words| {
         words.exactly::<0>("no positional words")?;
         let out = Path::new(
             words
@@ -238,6 +355,38 @@ fn rows<'a>(scene: &'a Value, collection: &str) -> &'a [Value] {
     scene[collection].as_array().map_or(&[], Vec::as_slice)
 }
 
+fn read_sound_settings(words: &Words, scene: &Value) -> Result<SoundSettings, Error> {
+    if scene["sound"].is_null() {
+        return Ok(SoundSettings::default());
+    }
+    serde_json::from_value(scene["sound"].clone()).map_err(|why| words.wrong(why.to_string()))
+}
+
+fn settings_rows(settings: &SoundSettings) -> Vec<Value> {
+    SOUND_KNOBS
+        .iter()
+        .map(|knob| {
+            let name = knob.name.as_ref();
+            let default = match knob.default {
+                Some(Setting::Number(v)) => v,
+                _ => unreachable!("sound knobs are numeric"),
+            };
+            let range = match knob.range {
+                rendom_core::Range::Numbers([min, max]) => json!([min, max]),
+                _ => Value::Null,
+            };
+            json!({
+                "name": name,
+                "value": settings.value(name).unwrap_or(default),
+                "default": default,
+                "unit": knob.unit,
+                "range": range,
+                "about": knob.see,
+            })
+        })
+        .collect()
+}
+
 fn change(words: &Words, verb: &str) -> Answer {
     let (collection, name, changes, remove, adding) = match (verb, words.plain.as_slice()) {
         ("sound add", [name, files, pairs @ ..]) => {
@@ -254,6 +403,10 @@ fn change(words: &Words, verb: &str) -> Answer {
         ("bus set", [name, pairs @ ..]) if !pairs.is_empty() => {
             ("buses", name, fields(words, pairs)?, false, false)
         }
+        ("room set", [name, pairs @ ..]) if !pairs.is_empty() => {
+            ("rooms", name, fields(words, pairs)?, false, false)
+        }
+        ("room rm", [name]) => ("rooms", name, Map::new(), true, false),
         _ => return Err(words.wrong("give the name and fields as in the usage")),
     };
     perform(verb, words, true, |scene| {
@@ -261,10 +414,11 @@ fn change(words: &Words, verb: &str) -> Answer {
             .iter()
             .find(|row| row["name"].as_str() == Some(name));
         let missing = || {
+            let what = if collection == "rooms" { "room" } else { "cue" };
             Error::new(
                 Failure::NotFound,
                 "sound.unknown",
-                format!("no cue named {name}"),
+                format!("no {what} named {name}"),
                 NEXT,
             )
         };
@@ -306,6 +460,25 @@ fn change(words: &Words, verb: &str) -> Answer {
                 .map_err(|why| words.wrong(why.to_string()))?;
             buses.retain(|bus| bus.name.as_str() != name);
             buses.push(bus);
+        } else if collection == "rooms" {
+            let room = serde_json::from_value::<Room>(item.clone())
+                .map_err(|why| words.wrong(why.to_string()))?;
+            if !room.decay.is_finite() || !(0.05..=20.0).contains(&room.decay) {
+                return Err(Error::new(
+                    Failure::Refused,
+                    "sound.bad_room",
+                    format!("room {} decay {} must lie in 0.05..=20 s", room.name, room.decay),
+                    NEXT,
+                ));
+            }
+            if !room.wet.is_finite() || !(0.0..=1.0).contains(&room.wet) {
+                return Err(Error::new(
+                    Failure::Refused,
+                    "sound.bad_room",
+                    format!("room {} wet {} must lie in 0..=1", room.name, room.wet),
+                    NEXT,
+                ));
+            }
         } else {
             if !item["from"].is_null() && !item["on"].is_null() {
                 return Err(Error::new(
@@ -429,7 +602,7 @@ fn resolved_buses(buses: &[Bus]) -> Vec<film::Bus> {
 }
 
 fn mix_error(why: film::Error) -> Error {
-    let kind = if why.code == "sound.unknown_bus" {
+    let kind = if matches!(why.code, "sound.unknown_bus" | "sound.no_place") {
         Failure::NotFound
     } else {
         Failure::Refused
@@ -484,6 +657,39 @@ fn check_cue(cue: &Sound) -> Result<(), Error> {
             NEXT,
         ));
     }
+    if cue.at.is_none() && (cue.near.is_some() || cue.far.is_some() || cue.in_scene.is_some()) {
+        return Err(Error::new(
+            Failure::Refused,
+            "sound.no_place",
+            format!("{} sets near, far or in_scene without at", cue.name),
+            NEXT,
+        ));
+    }
+    if let Some(in_scene) = &cue.in_scene
+        && in_scene
+            .keys
+            .iter()
+            .any(|key| !key.value.is_finite() || !(0.0..=1.0).contains(&key.value))
+    {
+        return Err(Error::new(
+            Failure::Refused,
+            "sound.bad_in_scene",
+            format!("{} in_scene values must lie in 0..=1", cue.name),
+            NEXT,
+        ));
+    }
+    if cue.near.is_some() || cue.far.is_some() {
+        let near = cue.near.unwrap_or(1.0);
+        let far = cue.far.unwrap_or(20.0);
+        if !near.is_finite() || !far.is_finite() || near <= 0.0 || far <= near {
+            return Err(Error::new(
+                Failure::Refused,
+                "sound.bad_range",
+                format!("{} has invalid listening range near={near}, far={far}", cue.name),
+                NEXT,
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -493,6 +699,10 @@ struct Start<'a> {
     file: &'a str,
     tick: i64,
     seconds: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    place: Option<[f32; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strength: Option<f32>,
 }
 
 const SOURCE_LIMIT: u64 = 256_000_000;
@@ -687,28 +897,66 @@ pub(crate) fn prepare_with<'s>(
         return Err(error);
     }
 
+    struct Trigger {
+        tick: Tick,
+        strength: f32,
+        place: Option<Placement>,
+        report_place: Option<[f32; 3]>,
+        report_strength: Option<f32>,
+    }
+
     let mut clips = Vec::new();
     let mut starts = Vec::new();
     let mut warnings = Vec::new();
     for (cue_index, cue) in film.scene.sounds.iter().enumerate() {
         let settings = cue.filled()?;
-        let ticks = match settings.start {
-            SoundStart::From(when) => vec![when.resolve(&film.time.strikes)?],
-            SoundStart::On(event) => {
-                let ticks: Vec<_> = snapshot
-                    .events(event.as_str())?
-                    .into_iter()
-                    .map(|event| event.tick)
-                    .collect();
-                if ticks.is_empty() {
+        let in_scene = in_scene_keys(cue.in_scene.as_ref(), snapshot)?;
+        let triggers = match settings.start {
+            SoundStart::From(when) => vec![Trigger {
+                tick: when.resolve(&film.time.strikes)?,
+                strength: 1.0,
+                place: cue.at.as_ref().map(|at| {
+                    Placement::object(at.clone(), settings.near, settings.far)
+                        .with_in_scene(in_scene.clone())
+                }),
+                report_place: None,
+                report_strength: None,
+            }],
+            SoundStart::On(event_name) => {
+                let events = snapshot.events(event_name.as_str())?;
+                if events.is_empty() {
                     let place = position(cue_index, cue, &cue.files[0]);
                     warnings.push(json!({
-                        "code": "sound.no_event", "cue": cue.name, "event": event,
+                        "code": "sound.no_event", "cue": cue.name, "event": event_name,
                         "file": place.file, "line": place.line,
                         "message": "No occurrences of this event in the film",
                     }));
                 }
-                ticks
+                events
+                    .into_iter()
+                    .map(|event| {
+                        let is_step = event.what.as_str() == "step";
+                        let at_foot = is_step
+                            && cue.at.as_ref().is_some_and(|target| *target == event.who);
+                        let place = cue.at.as_ref().map(|target| {
+                            if at_foot {
+                                Placement::point(event.place, settings.near, settings.far)
+                                    .with_in_scene(in_scene.clone())
+                            } else {
+                                Placement::object(target.clone(), settings.near, settings.far)
+                                    .with_in_scene(in_scene.clone())
+                            }
+                        });
+                        Trigger {
+                            tick: event.tick,
+                            strength: event.strength,
+                            place,
+                            report_place: at_foot.then_some(event.place),
+                            report_strength: (is_step || event.strength != 1.0)
+                                .then_some(event.strength),
+                        }
+                    })
+                    .collect()
             }
         };
         let gain_keys = gain_keys(cue.gain_keys.as_ref(), snapshot)?;
@@ -731,28 +979,15 @@ pub(crate) fn prepare_with<'s>(
                 }
             }
         }
-        let mut seed = film.scene.seed ^ u64::from(cue.name.object_id().0);
-        let mut previous = None;
-        for tick in ticks {
-            // Previous choice is excluded before indexing the sorted-in-time events.
-            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut hash = seed;
-            hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            hash ^= hash >> 31;
-            let alternatives = previous.filter(|_| files.len() > 1);
-            let mut index =
-                (hash % (files.len() - usize::from(alternatives.is_some())) as u64) as usize;
-            if alternatives.is_some_and(|last| index >= last) {
-                index += 1;
-            }
-            previous = Some(index);
-            let file = files[index].as_str();
+        let mut picker = FilePicker::new(film.scene.seed, cue.name.object_id().0, files.len());
+        for trigger in triggers {
+            let file = files[picker.next_index()].as_str();
             let mut clip = Clip::new(
                 Arc::clone(&assets[&film.folder.join(file)].samples),
-                tick.0,
+                trigger.tick.0,
                 settings.bus,
             );
+            clip.name = cue.name.to_string();
             if let Some(trim) = &excerpt {
                 clip.trim = trim.clone();
             }
@@ -761,23 +996,58 @@ pub(crate) fn prepare_with<'s>(
             clip.gain_keys = gain_keys.clone();
             clip.pan = settings.pan;
             clip.looped = settings.looped;
-            if tick.0 >= end
-                || (!clip.looped && tick.0.saturating_add(clip.trim.len() as i64) > end)
+            clip.strength = trigger.strength;
+            clip.place = trigger.place;
+            if trigger.tick.0 >= end
+                || (!clip.looped && trigger.tick.0.saturating_add(clip.trim.len() as i64) > end)
             {
-                warnings.push(json!({"code":"sound.past_end", "cue": cue.name, "tick": tick.0}));
+                warnings.push(
+                    json!({"code":"sound.past_end", "cue": cue.name, "tick": trigger.tick.0}),
+                );
             }
             starts.push(Start {
                 cue: cue.name.as_str(),
                 file,
-                tick: tick.0,
-                seconds: tick.seconds(),
+                tick: trigger.tick.0,
+                seconds: trigger.tick.seconds(),
+                place: trigger.report_place,
+                strength: trigger.report_strength,
             });
             clips.push(clip);
         }
     }
     starts.sort_by_key(|start| start.tick);
-    let mix =
-        Mix::prepare(Some(end), clips, resolved_buses(&film.scene.buses)).map_err(mix_error)?;
+    let placed = clips.iter().any(|clip| clip.place.is_some());
+    let solid = if placed {
+        Some(Arc::new(rendom_solid::Solid::prepare(snapshot)?))
+    } else {
+        None
+    };
+    let rooms: Vec<RoomSpec> = if placed {
+        film.scene
+            .rooms
+            .iter()
+            .map(|room| RoomSpec {
+                name: room.name.to_string(),
+                inside: room.inside.clone(),
+                decay: room.decay,
+                wet: room.wet,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let place_settings = PlaceSettings::from_scene(film.scene.sound.as_ref())?;
+    let mix = Mix::prepare_in(
+        Some(end),
+        clips,
+        resolved_buses(&film.scene.buses),
+        placed.then(|| snapshot.clone()),
+        solid,
+        rooms,
+        place_settings,
+    )
+    .map_err(mix_error)?;
     Ok(Prepared {
         mix,
         starts,
@@ -818,6 +1088,34 @@ fn gain_keys(track: Option<&Track>, snapshot: &Snapshot) -> Result<film::Gain, E
         keys.push((key.at.resolve(&snapshot.film().time.strikes)?.0, key.value));
     }
     Ok(film::Gain { keys, steps })
+}
+
+fn in_scene_keys(track: Option<&Track>, snapshot: &Snapshot) -> Result<InScene, Error> {
+    let Some(track) = track else {
+        return Ok(InScene::default());
+    };
+    let mut keys = Vec::with_capacity(track.keys.len());
+    let steps = track.keys.first().is_some_and(|key| key.ease == Ease::Hold);
+    for (index, key) in track.keys.iter().enumerate() {
+        if index + 1 < track.keys.len() && key.ease != if steps { Ease::Hold } else { Ease::Line } {
+            return Err(Error::new(
+                Failure::Refused,
+                "sound.bad_in_scene",
+                "Use linear in_scene keys or hold on every segment",
+                NEXT,
+            ));
+        }
+        if !key.value.is_finite() || !(0.0..=1.0).contains(&key.value) {
+            return Err(Error::new(
+                Failure::Refused,
+                "sound.bad_in_scene",
+                "in_scene track values must lie in 0..=1",
+                NEXT,
+            ));
+        }
+        keys.push((key.at.resolve(&snapshot.film().time.strikes)?.0, key.value));
+    }
+    Ok(InScene { keys, steps })
 }
 
 /// A short-lived WAV for the video writer. It stays available until the mux

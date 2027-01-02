@@ -1791,11 +1791,32 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         // A film folder, as the reader of the help stands in one.
         let film = tempfile::tempdir().unwrap();
-        let fixture = repo_root().join("tests/fixtures/first");
-        for file in std::fs::read_dir(fixture).unwrap().map(|file| file.unwrap().path()) {
-            std::fs::copy(&file, film.path().join(file.file_name().unwrap())).unwrap();
+        if matches!(
+            name,
+            "scene act add" | "scene act set" | "scene act rm" | "scene act list" | "act show" | "act keep"
+        ) {
+            // Build the exact scene a reader creates from `docs/guide/acts.md`.
+            let mut setup = vec![
+                "rendom scene new --name arrival --by anna",
+                "rendom scene add box class=block size=[0.6,0.6,0.6] on=ground at=[0,0] --by anna",
+                "rendom scene add lamp class=block size=[0.24,0.24,0.9] on=ground at=[2.2,0] --by anna",
+            ];
+            if name != "scene act add" {
+                setup.push("rendom scene act add to_lamp box walk_to lamp from=0 stop=0.9 --by anna");
+            }
+            for step in setup {
+                let words = split_cmd(step);
+                let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+                let res = run_rendom(&refs, Some(film.path()));
+                assert_eq!(res.code, 0, "{name} setup `{step}` failed: {}", res.stdout);
+            }
+        } else {
+            let fixture = repo_root().join("tests/fixtures/first");
+            for file in std::fs::read_dir(fixture).unwrap().map(|file| file.unwrap().path()) {
+                std::fs::copy(&file, film.path().join(file.file_name().unwrap())).unwrap();
+            }
+            seed_voice_and_history(film.path(), name);
         }
-        seed_voice_and_history(film.path(), name);
         if matches!(name, "script run" | "script check") {
             let guide = include_str!("../../../docs/guide/script.md");
             let blocks = parse_code_blocks(guide);
@@ -1815,6 +1836,16 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
         if matches!(name, "scene sound set" | "scene sound rm") {
             let added = run_rendom(
                 &["scene", "sound", "add", "theme", "theme.flac", "bus=music", "--by", "demo"],
+                Some(film.path()),
+            );
+            assert_eq!(added.code, 0, "{}", added.stdout);
+        }
+        if name == "scene room rm" {
+            let added = run_rendom(
+                &[
+                    "scene", "room", "set", "hall", "inside=still_box", "decay=1.2", "wet=0.35",
+                    "--by", "demo",
+                ],
                 Some(film.path()),
             );
             assert_eq!(added.code, 0, "{}", added.stdout);
@@ -1958,8 +1989,38 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
                 let img = read_png(&rendered_file).expect("rendered PNG must be readable");
                 if actual["command"] == "frame" {
                     assert_eq!(actual["data"]["check"]["verdict"], "pass");
-                    // upright or lying, as the frame of the scene says
-                    assert_eq!([img.width().min(img.height()), img.width().max(img.height())], [540, 960]);
+                    let flag_value = |flag: &str| {
+                        args.windows(2)
+                            .find(|w| w[0] == flag)
+                            .map(|w| w[1].as_str())
+                            .or_else(|| {
+                                let prefix = format!("{flag}=");
+                                args.iter().find_map(|a| a.strip_prefix(&prefix))
+                            })
+                    };
+                    let quality_name = flag_value("--quality").unwrap_or(Quality::DEFAULT);
+                    let scene_arg = flag_value("--scene").unwrap_or("scene.json");
+                    let scene_json: Value = serde_json::from_str(
+                        &std::fs::read_to_string(temp.path().join(scene_arg)).unwrap(),
+                    )
+                    .unwrap();
+                    let frame = scene_json["frame"].as_array().expect("scene.frame must be an array");
+                    let frame = [
+                        frame[0].as_u64().unwrap() as u32,
+                        frame[1].as_u64().unwrap() as u32,
+                    ];
+                    let expected_size = Quality::named(quality_name).unwrap().for_frame(frame).size;
+                    assert_eq!(
+                        [img.width(), img.height()],
+                        expected_size,
+                        "{}: `{cmd_line}` rendered {}x{}, expected {}x{} for quality `{quality_name}` and frame {:?}",
+                        path.display(),
+                        img.width(),
+                        img.height(),
+                        expected_size[0],
+                        expected_size[1],
+                        frame
+                    );
                 } else {
                     assert!(img.width() > 0 && img.height() > 0);
                 }

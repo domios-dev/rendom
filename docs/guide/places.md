@@ -23,7 +23,7 @@ rendom frame --scene scene.json --at 0f
 - `<name>.align` & `inside`: `align.back=keep` matches faces; `inside.left=2` steps inward from the edge of what it stands on.
 - `<name>.at`, `hangs`, `into`: `[x,y,z]` box middle (`[x,y]` when `on` is given); add `hangs="reason"` when hovering off any surface and `into` for intentional cuts.
 
-`on=<mesh>` (or `on=<copies>`) places an object on the real surface height under `at=[x,y]`, with optional `sink=<metres>` so a wide foot sits flush on a slope (flat boxes stay unchanged). Ask the surface elevation at any point with `rendom probe <name> --xy X,Y` (or `rendom probe --xy X,Y` for the highest surface in the scene).
+`on=<mesh>` (or `on=<copies>`) places an object on the real surface height under `at=[x,y]`, with optional `sink=<metres>` so a wide foot sits flush on a slope (flat boxes stay unchanged). Ask the surface elevation at any point with `rendom probe <name> --xy X,Y` (or `rendom probe --xy X,Y` for the highest surface in the scene). The overlap check compares whole boxes, empty space of a mesh included: a lamp frame around its bulb needs `into=["bulb"]`.
 
 More: `rendom guide parts`, `rendom guide changing`, `rendom help scene move`.
 

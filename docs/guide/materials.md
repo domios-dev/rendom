@@ -23,9 +23,9 @@ rendom frame --scene scene.json --at 0f
 - `looks.<name>.values.warmth` / `glow` / `cast` (`pane`, defaults `2500` K, `1.9`, `1`): `pane` `glow` is one number; `material.plain` `glow` is three RGB numbers `[r,g,b]`.
 - `looks.<name>.values.roughness` (`plain` default `0.6`, `water` `0.035`, `metal` `0.3`): `0.03` crisp mirror, `0.3` satin sheen, `0.9` matte chalk.
 
-All surface kinds and presets: `rendom guide list materials` and `rendom guide list presets`.
+All surface kinds and presets: `rendom guide list materials` and `rendom guide list presets`. Look values belong to one material kind (`rock` takes `colour_light` and `colour_dark`, not `colour`); `rendom guide list materials rock` names the knobs of one kind.
 
-With `"film": {"rules": 2}`, Fast reflects nearby geometry on polished metal, wet stone, water and clear screens. Set `material.metal` roughness near `0.03` for a sharp mirror. The reflection blends into the room's baked diffuse light or visible sky between roughness `0.25` and `0.45`. Use `--view mirrors` with `--quality fast` to see the reflected contribution on its own.
+With `"film": {"rules": 2}`, Fast reflects nearby geometry on polished metal, wet stone, water and clear screens. For a sharp mirror give `material.metal` `"roughness":0.03,"roughness_spread":0,"scale":0,"hammer_depth":0`: its defaults are forged iron. To show something that stands outside the picture, reflect the camera's place across the mirror plane and put the object on a line from there through the mirror. The reflection blends into the room's baked diffuse light or visible sky between roughness `0.25` and `0.45`. Use `--view mirrors` with `--quality fast` to see the reflected contribution on its own.
 
 ## Picture
 
