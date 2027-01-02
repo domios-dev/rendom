@@ -3,7 +3,7 @@
 
 use rendom_core::math::{UPRIGHT, Vec3, dot, normalize, sub, turn_around};
 use rendom_mesh::{
-    BoneMatrix, BoneNode, Channel, Clip, IDENTITY_BONE, IkConstraint, Interpolation, Joint, Skeleton, Track,
+    BoneMatrix, BoneNode, Channel, Clip, ClipSample, IDENTITY_BONE, IkConstraint, Interpolation, Joint, Skeleton, Track,
     invert_rigid, mesh_to_world_point, world_to_mesh_point,
 };
 
@@ -141,6 +141,45 @@ fn four_bone_chain_skeleton() -> Skeleton {
         })
         .collect();
     skel
+}
+
+#[test]
+fn mixed_clips_blend_local_pose_before_composing_the_hierarchy() {
+    let mut skeleton = four_bone_chain_skeleton();
+    skeleton.nodes[4].matrix = Some([
+        [1.0, 0.0, 0.0, 0.0],
+        [0.25, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.5, 1.0],
+    ]);
+    for (i, end) in [2.0, 4.0, 6.0, 8.0].into_iter().enumerate() {
+        let duration = (i + 1) as f32;
+        skeleton.clips.push(Clip {
+            name: format!("clip_{i}"),
+            duration,
+            channels: vec![Channel {
+                node: 0,
+                interpolation: Interpolation::Linear,
+                times: vec![0.0, duration],
+                values: Track::Translation(vec![[0.0; 3], [end, 0.0, 0.0]]),
+            }],
+        });
+    }
+    let samples = [
+        ClipSample { clip: 0, time: 1.25, weight: 1.0 },
+        ClipSample { clip: 1, time: 2.5, weight: 2.0 },
+        ClipSample { clip: 2, time: 3.75, weight: 3.0 },
+        ClipSample { clip: 3, time: 5.0, weight: 4.0 },
+    ];
+    let (locals, worlds) = skeleton.mix(&samples, true);
+    assert!((worlds[4][3][0] - 1.5).abs() < 1e-6);
+    assert_eq!(worlds[4][3][2], 2.0);
+    assert_eq!(locals[4][1][0], 0.25);
+    let bones = skeleton.worlds_to_skin_bones(&worlds);
+    assert!((bones[4][0][3] - 1.5).abs() < 1e-6);
+
+    let (_, worlds) = skeleton.mix(&samples, false);
+    assert!((worlds[4][3][0] - 6.0).abs() < 1e-6);
 }
 
 #[test]
