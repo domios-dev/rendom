@@ -1365,12 +1365,16 @@ impl Surfaces {
 
         let mut copy_mesh_rows_all: Vec<u32> = Vec::new();
         let mut copy_mesh_batches: Vec<(u32, u32, u32, u32, u32, u32)> = Vec::new();
-        for batch in &raster.instanced_mesh_draws {
+        let mut copy_mesh_rows_count = 0u32;
+        for batch in raster.instanced_mesh_draws.iter() {
             if batch.rows.is_empty() {
                 continue;
             }
-            let base = copy_mesh_rows_all.len() as u32;
-            copy_mesh_rows_all.extend_from_slice(&batch.rows);
+            let base = copy_mesh_rows_count;
+            copy_mesh_rows_count += batch.rows.len() as u32;
+            if raster.instanced_mesh_rows.is_none() {
+                copy_mesh_rows_all.extend_from_slice(&batch.rows);
+            }
             copy_mesh_batches.push((
                 base,
                 batch.rows.len() as u32,
@@ -1380,8 +1384,10 @@ impl Surfaces {
                 batch.first_corner,
             ));
         }
-        let copy_mesh_rows_buf = (!copy_mesh_rows_all.is_empty())
-            .then(|| upload(passes, "copy mesh rows", &copy_mesh_rows_all));
+        let copy_mesh_rows_buf = raster.instanced_mesh_rows.or_else(|| {
+            (!copy_mesh_rows_all.is_empty())
+                .then(|| upload(passes, "copy mesh rows", &copy_mesh_rows_all))
+        });
 
         let lod_meshlets = raster.lod_meshlets;
         let forest_light = matches!(scene.film.forest, rendom_scene::Forest::Light);
