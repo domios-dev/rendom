@@ -1226,7 +1226,17 @@ pub(crate) fn check_located(
                 continue;
             }
             Build::Water { .. } => {
-                errors.push(locate(not_yet("water"), &format!("{obj_path}/build/kind"), obj_path));
+                if scene.film.rules != Some(2) {
+                    errors.push(locate(
+                        refused(
+                            "water.rules",
+                            format!("water object {} requires drawing rules 2", object.name),
+                            "set film.rules to 2",
+                        ),
+                        &format!("{obj_path}/build/kind"),
+                        obj_path,
+                    ));
+                }
                 continue;
             }
             Build::Plane | Build::Field { shape: None, .. } => continue,

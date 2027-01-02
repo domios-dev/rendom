@@ -430,7 +430,7 @@ pub enum Build {
         waves: f32,
         /// Wavelength in m.
         length: f32,
-        /// Wind speed in m/s.
+        /// World wind direction in degrees, counterclockwise from +X.
         wind: f32,
         /// Solver cell size in m.
         #[serde(default, skip_serializing_if = "Option::is_none")]

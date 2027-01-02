@@ -1,0 +1,13 @@
+[package]
+name = "rendom-water"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rendom-core = { path = "../rendom-core" }
+rendom-scene = { path = "../rendom-scene" }
+rendom-solid = { path = "../rendom-solid" }
