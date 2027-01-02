@@ -185,13 +185,22 @@ fn check(rest: &[String]) -> Envelope {
         let (snapshot, _, _) = crate::load::preview_file(&words.scene(), timed, words.usage)?;
         let prepared = prepare(&snapshot, &words.scene())?;
         let meter = prepared.mix.measure().map_err(mix_error)?;
+        let omitted = prepared.mix.omitted();
         let mut warnings = prepared.warnings;
+        if !omitted.is_empty() {
+            warnings.push(json!({
+                "code": "sound.too_many",
+                "omitted": omitted,
+                "message": format!("More than {} placed sounds played at once; omitted softest: {}", prepared.mix.settings().max_voices as usize, omitted.join(", ")),
+            }));
+        }
         if meter.limited {
             warnings.push(json!({"code": "sound.clips", "message": "The true-peak limiter reduced the mix; lower a cue or bus gain."}));
         }
         Ok((
             json!({
                 "starts": prepared.starts, "warnings": warnings,
+                "omitted": omitted,
                 "loudness_lufs": meter.whole.is_finite().then_some(meter.whole),
                 "true_peak_dbtp": meter.true_peak.is_finite().then_some(meter.true_peak),
             }),
@@ -799,6 +808,7 @@ pub(crate) fn prepare_with<'s>(
                 trigger.tick.0,
                 settings.bus,
             );
+            clip.name = cue.name.to_string();
             if let Some(trim) = &excerpt {
                 clip.trim = trim.clone();
             }
@@ -829,11 +839,17 @@ pub(crate) fn prepare_with<'s>(
     }
     starts.sort_by_key(|start| start.tick);
     let placed = clips.iter().any(|clip| clip.place.is_some());
+    let solid = if placed {
+        Some(Arc::new(rendom_solid::Solid::prepare(snapshot)?))
+    } else {
+        None
+    };
     let mix = Mix::prepare_in(
         Some(end),
         clips,
         resolved_buses(&film.scene.buses),
         placed.then(|| snapshot.clone()),
+        solid,
         PlaceSettings::default(),
     )
     .map_err(mix_error)?;

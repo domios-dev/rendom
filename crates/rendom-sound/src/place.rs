@@ -1,14 +1,17 @@
 //! Place-to-ear acoustics: distance attenuation, equal-power direction panning,
-//! cut smoothing, and named placement settings.
+//! wall occlusion rays, low-pass dullness, voice cap, cut smoothing, and named settings.
 
 use rendom_core::math::{Vec3, dot, sub};
-use rendom_core::{Camera, Error, Failure, Knob, Name, Setting, Tick};
+use rendom_core::{Camera, Error, Failure, Knob, Name, ObjectId, Setting, Tick};
 use rendom_scene::{Ease, Film, FrameState, Snapshot};
-use std::f32::consts::{FRAC_PI_4, PI};
+use rendom_solid::{Here, Solid, What};
+use std::collections::BTreeSet;
+use std::f32::consts::{FRAC_PI_4, PI, TAU};
+use std::sync::Arc;
 
 /// Sample rate shared with the film mixer.
 const RATE: i64 = 48_000;
-/// Substep size in samples for equal-power pan linearization (0.33 ms, divides 480, 960, 48_000).
+/// Substep size in samples for equal-power pan & filter linearization (0.33 ms, divides 480, 960, 2400, 48_000).
 const SUBSTEP: i64 = 16;
 
 /// Named knobs controlling spatial placement so tools and agents can list, set and read them back.
@@ -34,6 +37,41 @@ pub const KNOBS: &[Knob] = &[
         1.0,
         "how strongly an event's impact strength scales loudness; 1 is linear",
     ),
+    Knob::number(
+        "wall_step_ms",
+        "ms",
+        [10.0, 200.0],
+        50.0,
+        "how often wall blocking rays are cast for audible sounds",
+    ),
+    Knob::number(
+        "wall_gain_db",
+        "dB",
+        [-36.0, 0.0],
+        -10.0,
+        "loudness drop when a solid wall stands between sound and ear",
+    ),
+    Knob::number(
+        "wall_cutoff_hz",
+        "Hz",
+        [150.0, 6000.0],
+        750.0,
+        "low-pass cutoff when a solid wall blocks the sound",
+    ),
+    Knob::number(
+        "far_cutoff_hz",
+        "Hz",
+        [1000.0, 20000.0],
+        4500.0,
+        "gentle high-frequency air rolloff near far distance",
+    ),
+    Knob::number(
+        "max_voices",
+        "",
+        [1.0, 256.0],
+        64.0,
+        "maximum placed sounds mixed at once; softest beyond this are omitted",
+    ),
 ];
 
 /// Tunable acoustic placement settings, all backed by [`KNOBS`].
@@ -42,6 +80,11 @@ pub struct Settings {
     pub step_ms: f32,
     pub cut_smooth_ms: f32,
     pub step_strength_power: f32,
+    pub wall_step_ms: f32,
+    pub wall_gain_db: f32,
+    pub wall_cutoff_hz: f32,
+    pub far_cutoff_hz: f32,
+    pub max_voices: f32,
 }
 
 impl Default for Settings {
@@ -50,6 +93,11 @@ impl Default for Settings {
             step_ms: 10.0,
             cut_smooth_ms: 20.0,
             step_strength_power: 1.0,
+            wall_step_ms: 50.0,
+            wall_gain_db: -10.0,
+            wall_cutoff_hz: 750.0,
+            far_cutoff_hz: 4500.0,
+            max_voices: 64.0,
         }
     }
 }
@@ -66,6 +114,11 @@ impl Settings {
             ("step_ms", self.step_ms),
             ("cut_smooth_ms", self.cut_smooth_ms),
             ("step_strength_power", self.step_strength_power),
+            ("wall_step_ms", self.wall_step_ms),
+            ("wall_gain_db", self.wall_gain_db),
+            ("wall_cutoff_hz", self.wall_cutoff_hz),
+            ("far_cutoff_hz", self.far_cutoff_hz),
+            ("max_voices", self.max_voices),
         ]
     }
 
@@ -75,6 +128,11 @@ impl Settings {
             "step_ms" => Some(self.step_ms),
             "cut_smooth_ms" => Some(self.cut_smooth_ms),
             "step_strength_power" => Some(self.step_strength_power),
+            "wall_step_ms" => Some(self.wall_step_ms),
+            "wall_gain_db" => Some(self.wall_gain_db),
+            "wall_cutoff_hz" => Some(self.wall_cutoff_hz),
+            "far_cutoff_hz" => Some(self.far_cutoff_hz),
+            "max_voices" => Some(self.max_voices),
             _ => None,
         }
     }
@@ -100,6 +158,11 @@ impl Settings {
             "step_ms" => self.step_ms = checked,
             "cut_smooth_ms" => self.cut_smooth_ms = checked,
             "step_strength_power" => self.step_strength_power = checked,
+            "wall_step_ms" => self.wall_step_ms = checked,
+            "wall_gain_db" => self.wall_gain_db = checked,
+            "wall_cutoff_hz" => self.wall_cutoff_hz = checked,
+            "far_cutoff_hz" => self.far_cutoff_hz = checked,
+            "max_voices" => self.max_voices = checked,
             _ => unreachable!(),
         }
         Ok(())
@@ -120,6 +183,14 @@ impl Settings {
 
     pub(crate) fn cut_smooth_ticks(&self) -> i64 {
         ((f64::from(self.cut_smooth_ms) * RATE as f64 / 1000.0).round() as i64).max(1)
+    }
+
+    pub(crate) fn wall_step_ticks(&self) -> i64 {
+        ((f64::from(self.wall_step_ms) * RATE as f64 / 1000.0).round() as i64).max(1)
+    }
+
+    pub(crate) fn max_voices_count(&self) -> usize {
+        (self.max_voices.round() as usize).max(1)
     }
 }
 
@@ -209,6 +280,72 @@ pub fn smooth_step(u: f32) -> f32 {
     0.5 - 0.5 * (PI * u).cos()
 }
 
+/// Effective low-pass cutoff (Hz) from wall occlusion `occ` in `[0, 1]` and normalized distance `far_share`.
+pub fn dullness_cutoff(occ: f32, far_share: f32, settings: &Settings) -> f32 {
+    let occ = occ.clamp(0.0, 1.0);
+    let u = far_share.clamp(0.0, 1.0);
+    if occ <= 0.0 && u <= 0.0 {
+        return 20_000.0;
+    }
+    let air = 20_000.0 * (settings.far_cutoff_hz / 20_000.0).powf(u);
+    if occ <= 0.0 {
+        return air;
+    }
+    let target = settings.wall_cutoff_hz.min(air);
+    air * (target / air).powf(occ)
+}
+
+/// Linear loudness factor for wall occlusion `occ` in `[0, 1]`.
+pub fn wall_attenuation(occ: f32, wall_gain_db: f32) -> f32 {
+    if occ <= 0.0 {
+        return 1.0;
+    }
+    10.0_f32.powf((wall_gain_db * occ.clamp(0.0, 1.0)) / 20.0)
+}
+
+/// Unconditionally stable 2-stage 1-pole low-pass filter (12 dB/oct) for wall and air dullness.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct LowPass {
+    y1: f32,
+    y2: f32,
+}
+
+impl LowPass {
+    #[inline]
+    pub(crate) fn alpha(cutoff_hz: f32) -> f32 {
+        if cutoff_hz >= 19_500.0 {
+            1.0
+        } else {
+            let w = TAU * cutoff_hz.clamp(20.0, 19_500.0) / RATE as f32;
+            (1.0 - (-w).exp()).clamp(0.0, 1.0)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, x: f32, alpha: f32) -> f32 {
+        if alpha >= 1.0 {
+            self.y1 = x;
+            self.y2 = x;
+            return x;
+        }
+        let mut y1 = self.y1 + alpha * (x - self.y1);
+        let mut y2 = self.y2 + alpha * (y1 - self.y2);
+        if y1.abs() < 1.0e-20 {
+            y1 = 0.0;
+        }
+        if y2.abs() < 1.0e-20 {
+            y2 = 0.0;
+        }
+        self.y1 = y1;
+        self.y2 = y2;
+        y2
+    }
+
+    pub(crate) fn is_silent(&self) -> bool {
+        self.y1 == 0.0 && self.y2 == 0.0
+    }
+}
+
 /// Deterministic seeded file picker that never chooses the same index twice in a row
 /// when at least two files are available.
 #[derive(Clone, Debug)]
@@ -250,18 +387,21 @@ impl FilePicker {
 pub(crate) struct ControlPoint {
     pub gain: f32,
     pub pan: f32,
+    pub far_share: f32,
 }
 
 impl ControlPoint {
     const SILENT: Self = Self {
         gain: 0.0,
         pan: 0.0,
+        far_share: 0.0,
     };
 
     fn lerp(self, other: Self, share: f32) -> Self {
         Self {
             gain: self.gain + (other.gain - self.gain) * share,
             pan: self.pan + (other.pan - self.pan) * share,
+            far_share: self.far_share + (other.far_share - self.far_share) * share,
         }
     }
 }
@@ -291,7 +431,7 @@ impl Segment {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum ResolvedSource {
-    Object(usize),
+    Object(usize, ObjectId),
     Point(Vec3),
 }
 
@@ -302,15 +442,25 @@ pub(crate) struct ResolvedPlace {
     pub far: f32,
 }
 
-/// Scene snapshot and precomputed camera-cut segments for spatial evaluation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PlacedClipInfo {
+    pub placed_index: usize,
+    pub clip_index: usize,
+    pub from: i64,
+    pub stop: i64,
+    pub place: ResolvedPlace,
+}
+
+/// Scene snapshot, optional rigid solid world, and precomputed camera-cut segments.
 #[derive(Clone)]
 pub(crate) struct Stage {
     snapshot: Snapshot,
+    solid: Option<Arc<Solid>>,
     segments: Vec<Segment>,
 }
 
 impl Stage {
-    pub(crate) fn new(snapshot: Snapshot) -> Result<Self, String> {
+    pub(crate) fn new(snapshot: Snapshot, solid: Option<Arc<Solid>>) -> Result<Self, String> {
         let film = snapshot.film();
         let strikes = &film.time.strikes;
         let mut segments = Vec::<Segment>::new();
@@ -350,25 +500,30 @@ impl Stage {
                 start = cut;
             }
         }
-        Ok(Self { snapshot, segments })
+        Ok(Self {
+            snapshot,
+            solid,
+            segments,
+        })
     }
 
-    pub(crate) fn identity(&self) -> rendom_scene::SceneId {
-        self.snapshot.id()
+    pub(crate) fn identity(&self) -> (rendom_scene::SceneId, bool) {
+        (self.snapshot.id(), self.solid.is_some())
     }
 
     pub(crate) fn resolve(&self, placement: &Placement) -> Result<ResolvedPlace, String> {
         let source = match &placement.source {
             SourcePlace::Object(name) => {
-                let index = self
+                let (index, object) = self
                     .snapshot
                     .film()
                     .scene
                     .objects
                     .iter()
-                    .position(|object| object.name == *name)
+                    .enumerate()
+                    .find(|(_, object)| object.name == *name)
                     .ok_or_else(|| format!("no object named \"{name}\" in the scene"))?;
-                ResolvedSource::Object(index)
+                ResolvedSource::Object(index, object.id())
             }
             SourcePlace::Point(at) => ResolvedSource::Point(*at),
         };
@@ -379,17 +534,93 @@ impl Stage {
         })
     }
 
-    /// Mix all placed clips active in `[from, from + count)` into `rows`,
-    /// evaluating the scene at most once per 10 ms grid tick across all clips.
-    pub(crate) fn mix_into<F>(
+    /// Scan the control grid to find which clip indices are ever dropped beyond `max_voices`.
+    pub(crate) fn find_omitted<G>(
+        &self,
+        end: i64,
+        settings: Settings,
+        clips: &[PlacedClipInfo],
+        clip_level: G,
+    ) -> BTreeSet<usize>
+    where
+        G: Fn(usize, i64) -> f32,
+    {
+        let mut omitted = BTreeSet::new();
+        let cap = settings.max_voices_count();
+        if clips.len() <= cap {
+            return omitted;
+        }
+        let step = settings.step_ticks();
+        let film = self.snapshot.film();
+        let mut state: Option<FrameState> = None;
+        let mut active = Vec::new();
+        let mut ranked = Vec::new();
+
+        for &seg in &self.segments {
+            if seg.start >= end {
+                break;
+            }
+            let win_end = seg.end.min(end);
+            active.clear();
+            for &info in clips {
+                if info.from < win_end && info.stop > seg.start {
+                    active.push(info);
+                }
+            }
+            if active.len() <= cap {
+                continue;
+            }
+            let knot_total = seg.knot_count(step);
+            let k_last = (((win_end - 1 - seg.start) / step) + 1).min(knot_total - 1);
+            for k in 0..=k_last {
+                let tick = seg.knot_tick(k, step);
+                let Some(frame) = eval_state(film, &mut state, tick) else {
+                    continue;
+                };
+                ranked.clear();
+                for &info in &active {
+                    if tick < info.from || tick >= info.stop {
+                        continue;
+                    }
+                    let cp = eval_point(frame, info.place);
+                    if cp.gain > 0.0 {
+                        let score = cp.gain * clip_level(info.clip_index, tick);
+                        if score > 0.0 {
+                            ranked.push((score, info.clip_index));
+                        }
+                    }
+                }
+                if ranked.len() > cap {
+                    ranked.sort_unstable_by(|a, b| {
+                        b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+                    });
+                    for &(_, clip_index) in &ranked[cap..] {
+                        omitted.insert(clip_index);
+                    }
+                }
+            }
+        }
+        omitted
+    }
+
+    /// Mix all placed clips active in `[from, from + count)`, updating `filters`
+    /// to their exact state at `checkpoint_tick` (`from + block_count`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mix_into<G, S, E>(
         &self,
         from: i64,
         count: usize,
+        checkpoint_tick: i64,
         settings: Settings,
-        clips: &[(usize, i64, i64, ResolvedPlace)],
-        mut emit: F,
+        clips: &[PlacedClipInfo],
+        filters: &mut [LowPass],
+        clip_level: G,
+        mut sample_mono: S,
+        mut emit: E,
     ) where
-        F: FnMut(usize, i64, [f32; 2]),
+        G: Fn(usize, i64) -> f32,
+        S: FnMut(usize, i64) -> f32,
+        E: FnMut(usize, i64, [f32; 2]),
     {
         if count == 0 || clips.is_empty() {
             return;
@@ -397,12 +628,21 @@ impl Stage {
         let to = from.saturating_add(count as i64);
         let step = settings.step_ticks();
         let cut_smooth = settings.cut_smooth_ticks();
+        let wall_step = settings.wall_step_ticks();
+        let cap = settings.max_voices_count();
         let film = self.snapshot.film();
         let mut state: Option<FrameState> = None;
 
+        // Track working filter state across segments, and save exact checkpoint at `checkpoint_tick`.
+        let mut working_filters = filters.to_vec();
+        let mut saved_filters = filters.to_vec();
+
         let mut active = Vec::new();
         let mut pre_cut = Vec::new();
+        let mut pre_cut_occ = Vec::new();
         let mut grid = Vec::new();
+        let mut wall_grid = Vec::new();
+        let mut ranked = Vec::new();
 
         for &seg in &self.segments {
             if seg.end <= from || seg.start >= to {
@@ -411,9 +651,9 @@ impl Stage {
             let win_start = from.max(seg.start);
             let win_end = to.min(seg.end);
             active.clear();
-            for &(clip_index, clip_from, clip_stop, place) in clips {
-                if clip_from < win_end && clip_stop > win_start {
-                    active.push((clip_index, clip_from, clip_stop, place));
+            for &info in clips {
+                if info.from < win_end && info.stop > win_start {
+                    active.push(info);
                 }
             }
             if active.is_empty() {
@@ -427,49 +667,117 @@ impl Stage {
             };
             let need_pre_cut = ramp > 0
                 && win_start < seg.start + ramp
-                && active.iter().any(|&(_, clip_from, _, _)| clip_from < seg.start);
+                && active.iter().any(|info| info.from < seg.start);
 
+            let stride = active.len();
             pre_cut.clear();
+            pre_cut_occ.clear();
             if need_pre_cut {
                 if let Some(frame) = eval_state(film, &mut state, seg.start - 1) {
-                    pre_cut.extend(active.iter().map(|&(_, _, _, place)| eval_point(frame, place)));
+                    pre_cut.extend(active.iter().map(|info| eval_point(frame, info.place)));
+                    apply_voice_cap(&active, &mut pre_cut, seg.start - 1, cap, &clip_level, &mut ranked);
+                    if let Some(solid) = &self.solid {
+                        if pre_cut.iter().any(|cp| cp.gain > 0.0)
+                            && let Ok(here) = solid.at(film, frame)
+                        {
+                            pre_cut_occ.extend(active.iter().zip(&pre_cut).map(|(info, cp)| {
+                                if cp.gain > 0.0 {
+                                    eval_occlusion(&here, frame, info.place)
+                                } else {
+                                    0.0
+                                }
+                            }));
+                        } else {
+                            pre_cut_occ.resize(stride, 0.0);
+                        }
+                    } else {
+                        pre_cut_occ.resize(stride, 0.0);
+                    }
                 } else {
-                    pre_cut.resize(active.len(), ControlPoint::SILENT);
+                    pre_cut.resize(stride, ControlPoint::SILENT);
+                    pre_cut_occ.resize(stride, 0.0);
                 }
             }
 
-            let knot_total = seg.knot_count(step);
             let first_eval = (win_start - win_start.rem_euclid(SUBSTEP)).max(seg.start);
             let last_tick = win_end - 1;
-            let last_eval = ((last_tick - last_tick.rem_euclid(SUBSTEP)) + SUBSTEP).min(seg.end - 1);
+            let last_eval =
+                ((last_tick - last_tick.rem_euclid(SUBSTEP)) + SUBSTEP).min(seg.end - 1);
+
+            // 10 ms distance & pan control grid.
+            let knot_total = seg.knot_count(step);
             let k_first = ((first_eval - seg.start) / step).min(knot_total - 1);
             let k_last = (((last_eval - seg.start) / step) + 1).min(knot_total - 1);
             let knot_len = (k_last - k_first + 1) as usize;
-            let stride = active.len();
             grid.clear();
             grid.resize(knot_len * stride, ControlPoint::SILENT);
             for k in k_first..=k_last {
                 let tick = seg.knot_tick(k, step);
                 if let Some(frame) = eval_state(film, &mut state, tick) {
-                    let row = (k - k_first) as usize * stride;
-                    for (slot, &(_, _, _, place)) in active.iter().enumerate() {
-                        grid[row + slot] = eval_point(frame, place);
+                    let row_start = (k - k_first) as usize * stride;
+                    let row = &mut grid[row_start..row_start + stride];
+                    for (slot, info) in active.iter().enumerate() {
+                        row[slot] = eval_point(frame, info.place);
                     }
+                    apply_voice_cap(&active, row, tick, cap, &clip_level, &mut ranked);
                 }
             }
 
-            let ramp_end = seg.start + ramp;
-            for (slot, &(clip_index, clip_from, clip_stop, _)) in active.iter().enumerate() {
-                let clip_start = win_start.max(clip_from);
-                let clip_end = win_end.min(clip_stop);
-                let use_pre_cut = need_pre_cut && clip_from < seg.start;
+            // 50 ms wall occlusion ray grid (only when Solid is present).
+            let (w_first, w_last) = if let Some(solid) = &self.solid {
+                let w_total = seg.knot_count(wall_step);
+                let wf = ((first_eval - seg.start) / wall_step).min(w_total - 1);
+                let wl = (((last_eval - seg.start) / wall_step) + 1).min(w_total - 1);
+                let w_len = (wl - wf + 1) as usize;
+                wall_grid.clear();
+                wall_grid.resize(w_len * stride, 0.0_f32);
+                let mut temp_cps = vec![ControlPoint::SILENT; stride];
+                for w in wf..=wl {
+                    let wtick = seg.knot_tick(w, wall_step);
+                    let Some(frame) = eval_state(film, &mut state, wtick) else {
+                        continue;
+                    };
+                    let row_start = (w - wf) as usize * stride;
+                    for (slot, info) in active.iter().enumerate() {
+                        temp_cps[slot] = eval_point(frame, info.place);
+                    }
+                    apply_voice_cap(&active, &mut temp_cps, wtick, cap, &clip_level, &mut ranked);
+                    if !temp_cps.iter().any(|cp| cp.gain > 0.0) {
+                        continue;
+                    }
+                    let Ok(here) = solid.at(film, frame) else {
+                        continue;
+                    };
+                    for (slot, info) in active.iter().enumerate() {
+                        if temp_cps[slot].gain > 0.0 {
+                            wall_grid[row_start + slot] = eval_occlusion(&here, frame, info.place);
+                        }
+                    }
+                }
+                (wf, wl)
+            } else {
+                wall_grid.clear();
+                (0, 0)
+            };
 
-                let sample_cp = |tick: i64| -> ControlPoint {
+            let has_walls = self.solid.is_some();
+            let ramp_end = seg.start + ramp;
+            for (slot, info) in active.iter().enumerate() {
+                let clip_start = win_start.max(info.from);
+                let clip_end = win_end.min(info.stop);
+                let use_pre_cut = need_pre_cut && info.from < seg.start;
+                let mut filter = if clip_start == info.from {
+                    LowPass::default()
+                } else {
+                    working_filters[info.placed_index]
+                };
+
+                let sample_cp_occ = |tick: i64| -> (ControlPoint, f32) {
                     let tick = tick.clamp(seg.start, seg.end - 1);
                     let k = ((tick - seg.start) / step).clamp(k_first, k_last);
                     let t0 = seg.knot_tick(k, step);
                     let p0 = grid[(k - k_first) as usize * stride + slot];
-                    let post = if k < k_last {
+                    let post_cp = if k < k_last {
                         let t1 = seg.knot_tick(k + 1, step);
                         let p1 = grid[(k + 1 - k_first) as usize * stride + slot];
                         if t1 > t0 {
@@ -480,31 +788,49 @@ impl Stage {
                     } else {
                         p0
                     };
+                    let post_occ = if has_walls {
+                        let w = ((tick - seg.start) / wall_step).clamp(w_first, w_last);
+                        let wt0 = seg.knot_tick(w, wall_step);
+                        let o0 = wall_grid[(w - w_first) as usize * stride + slot];
+                        if w < w_last {
+                            let wt1 = seg.knot_tick(w + 1, wall_step);
+                            let o1 = wall_grid[(w + 1 - w_first) as usize * stride + slot];
+                            if wt1 > wt0 {
+                                o0 + (o1 - o0) * ((tick - wt0) as f32 / (wt1 - wt0) as f32)
+                            } else {
+                                o0
+                            }
+                        } else {
+                            o0
+                        }
+                    } else {
+                        0.0
+                    };
                     if use_pre_cut && tick < ramp_end {
                         let u = (tick - seg.start) as f32 / ramp as f32;
-                        pre_cut[slot].lerp(post, smooth_step(u))
+                        let s = smooth_step(u);
+                        let occ = pre_cut_occ[slot] + (post_occ - pre_cut_occ[slot]) * s;
+                        (pre_cut[slot].lerp(post_cp, s), occ)
                     } else {
-                        post
+                        (post_cp, post_occ)
                     }
                 };
 
-                // Walk global SUBSTEP-aligned buckets, splitting at ramp_end if needed,
-                // so every tick's gains are bit-identical regardless of block boundaries.
                 let mut cursor = clip_start;
                 while cursor < clip_end {
                     let base = cursor - cursor.rem_euclid(SUBSTEP);
                     let raw_start = base.max(seg.start);
                     let raw_end = (base + SUBSTEP).min(seg.end);
-                    let (b_start, b_end) = if use_pre_cut && raw_start < ramp_end && ramp_end < raw_end
-                    {
-                        if cursor < ramp_end {
-                            (raw_start, ramp_end)
+                    let (b_start, b_end) =
+                        if use_pre_cut && raw_start < ramp_end && ramp_end < raw_end {
+                            if cursor < ramp_end {
+                                (raw_start, ramp_end)
+                            } else {
+                                (ramp_end, raw_end)
+                            }
                         } else {
-                            (ramp_end, raw_end)
-                        }
-                    } else {
-                        (raw_start, raw_end)
-                    };
+                            (raw_start, raw_end)
+                        };
                     let sub_start = cursor;
                     let sub_end = clip_end.min(b_end);
                     let eval_end = if b_end == seg.end {
@@ -512,31 +838,86 @@ impl Stage {
                     } else {
                         b_end
                     };
-                    let cp0 = sample_cp(b_start);
-                    let cp1 = sample_cp(eval_end);
-                    if cp0.gain > 0.0 || cp1.gain > 0.0 {
-                        let [l0, r0] = equal_power(cp0.pan).map(|g| g * cp0.gain);
-                        let [l1, r1] = equal_power(cp1.pan).map(|g| g * cp1.gain);
-                        let span = (eval_end - b_start) as f32;
-                        if span > 0.0 {
-                            for tick in sub_start..sub_end {
-                                let frac = (tick - b_start) as f32 / span;
-                                emit(
-                                    clip_index,
-                                    tick,
-                                    [l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac],
-                                );
-                            }
+                    let (cp0, occ0) = sample_cp_occ(b_start);
+                    let (cp1, occ1) = sample_cp_occ(eval_end);
+
+                    let active_audio = cp0.gain > 0.0 || cp1.gain > 0.0 || !filter.is_silent();
+                    if active_audio {
+                        let wg0 = wall_attenuation(occ0, settings.wall_gain_db);
+                        let wg1 = wall_attenuation(occ1, settings.wall_gain_db);
+                        let [l0, r0] = equal_power(cp0.pan).map(|g| g * cp0.gain * wg0);
+                        let [l1, r1] = equal_power(cp1.pan).map(|g| g * cp1.gain * wg1);
+                        let alpha = if has_walls {
+                            let fc = dullness_cutoff(
+                                0.5 * (occ0 + occ1),
+                                0.5 * (cp0.far_share + cp1.far_share),
+                                &settings,
+                            );
+                            LowPass::alpha(fc)
                         } else {
-                            for tick in sub_start..sub_end {
-                                emit(clip_index, tick, [l0, r0]);
+                            1.0
+                        };
+                        let span = (eval_end - b_start) as f32;
+                        for tick in sub_start..sub_end {
+                            let mono = sample_mono(info.clip_index, tick);
+                            let filtered = filter.push(mono, alpha);
+                            let (l, r) = if span > 0.0 {
+                                let frac = (tick - b_start) as f32 / span;
+                                (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+                            } else {
+                                (l0, r0)
+                            };
+                            emit(info.clip_index, tick, [filtered * l, filtered * r]);
+                            if tick + 1 == checkpoint_tick {
+                                saved_filters[info.placed_index] = filter;
                             }
                         }
+                    } else if sub_start < checkpoint_tick && sub_end >= checkpoint_tick {
+                        saved_filters[info.placed_index] = filter;
                     }
                     cursor = sub_end;
                 }
+                working_filters[info.placed_index] = filter;
+                if clip_end < checkpoint_tick {
+                    saved_filters[info.placed_index] = filter;
+                }
             }
         }
+        filters.copy_from_slice(&saved_filters);
+    }
+}
+
+fn apply_voice_cap<G>(
+    active: &[PlacedClipInfo],
+    row: &mut [ControlPoint],
+    tick: i64,
+    cap: usize,
+    clip_level: &G,
+    ranked: &mut Vec<(f32, usize)>,
+) where
+    G: Fn(usize, i64) -> f32,
+{
+    if active.len() <= cap {
+        return;
+    }
+    ranked.clear();
+    for (slot, (info, cp)) in active.iter().zip(row.iter()).enumerate() {
+        if tick >= info.from && tick < info.stop && cp.gain > 0.0 {
+            let score = cp.gain * clip_level(info.clip_index, tick);
+            if score > 0.0 {
+                ranked.push((score, slot));
+            }
+        }
+    }
+    if ranked.len() <= cap {
+        return;
+    }
+    ranked.sort_unstable_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| active[a.1].clip_index.cmp(&active[b.1].clip_index))
+    });
+    for &(_, slot) in &ranked[cap..] {
+        row[slot].gain = 0.0;
     }
 }
 
@@ -555,24 +936,68 @@ fn eval_state<'a>(
     state.as_ref()
 }
 
-fn eval_point(frame: &FrameState, place: ResolvedPlace) -> ControlPoint {
-    let source = match place.source {
-        ResolvedSource::Point(at) => Some(at),
-        ResolvedSource::Object(index) => frame
+fn source_position(frame: &FrameState, place: ResolvedPlace) -> Option<(Vec3, Option<ObjectId>)> {
+    match place.source {
+        ResolvedSource::Point(at) => Some((at, None)),
+        ResolvedSource::Object(index, id) => frame
             .objects
             .get(index)
             .and_then(|object| object.space().ok())
             .filter(|space| !space.size.contains(&0.0))
-            .map(|space| space.middle),
-    };
-    let Some(pos) = source else {
+            .map(|space| (space.middle, Some(id))),
+    }
+}
+
+fn eval_point(frame: &FrameState, place: ResolvedPlace) -> ControlPoint {
+    let Some((pos, _)) = source_position(frame, place) else {
         return ControlPoint::SILENT;
     };
     let (distance, pan) = direction_pan(&frame.camera, pos);
+    let gain = distance_gain(distance, place.near, place.far);
+    let far_share = if distance <= place.near {
+        0.0
+    } else {
+        ((distance - place.near) / (place.far - place.near)).clamp(0.0, 1.0)
+    };
     ControlPoint {
-        gain: distance_gain(distance, place.near, place.far),
+        gain,
         pan,
+        far_share,
     }
+}
+
+fn eval_occlusion(here: &Here<'_>, frame: &FrameState, place: ResolvedPlace) -> f32 {
+    let Some((source, emitter_id)) = source_position(frame, place) else {
+        return 0.0;
+    };
+    let ear = frame.camera.pos;
+    let delta = sub(source, ear);
+    let dist = dot(delta, delta).sqrt();
+    if !dist.is_finite() || dist <= 0.04 {
+        return 0.0;
+    }
+    // For fixed ground points (footsteps), lift 2 cm and stop 2 cm short so the
+    // supporting floor does not falsely self-occlude the step.
+    let target = if emitter_id.is_none() {
+        let shrink = (dist - 0.02) / dist;
+        [
+            ear[0] + delta[0] * shrink,
+            ear[1] + delta[1] * shrink,
+            ear[2] + delta[2] * shrink + 0.02,
+        ]
+    } else {
+        source
+    };
+    let Ok(Some(touch)) = here.between(ear, target, What::Walls) else {
+        return 0.0;
+    };
+    if touch.distance_m <= 0.005 || touch.distance_m >= dist - 0.01 {
+        return 0.0;
+    }
+    if emitter_id.is_some_and(|id| touch.thing == id) {
+        return 0.0;
+    }
+    1.0
 }
 
 #[cfg(test)]
@@ -588,8 +1013,15 @@ mod tests {
         assert_eq!(settings.get("step_ms"), Some(10.0));
         assert_eq!(settings.get("cut_smooth_ms"), Some(20.0));
         assert_eq!(settings.get("step_strength_power"), Some(1.0));
+        assert_eq!(settings.get("wall_step_ms"), Some(50.0));
+        assert_eq!(settings.get("wall_gain_db"), Some(-10.0));
+        assert_eq!(settings.get("wall_cutoff_hz"), Some(750.0));
+        assert_eq!(settings.get("far_cutoff_hz"), Some(4500.0));
+        assert_eq!(settings.get("max_voices"), Some(64.0));
         settings.set("cut_smooth_ms", 15.0).unwrap();
+        settings.set("wall_step_ms", 100.0).unwrap();
         assert_eq!(settings.get("cut_smooth_ms"), Some(15.0));
+        assert_eq!(settings.get("wall_step_ms"), Some(100.0));
         assert!(settings.set("cut_smooth_ms", 0.0).is_err());
         assert_eq!(
             settings.set("unknown", 1.0).unwrap_err().code,
@@ -619,5 +1051,26 @@ mod tests {
         assert_eq!(equal_power(-1.0), [1.0, 0.0]);
         assert!((equal_power(1.0)[0]).abs() < 1e-6);
         assert!((equal_power(1.0)[1] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wall_low_pass_attenuates_highs_far_more_than_lows() {
+        let alpha = LowPass::alpha(750.0);
+        let measure = |hz: f32| {
+            let mut lp = LowPass::default();
+            let mut energy = 0.0_f64;
+            for i in 0..4800 {
+                let x = (i as f32 * hz * TAU / RATE as f32).sin();
+                let y = lp.push(x, alpha);
+                if i >= 1200 {
+                    energy += f64::from(y * y);
+                }
+            }
+            (energy / 3600.0).sqrt()
+        };
+        let low = measure(200.0);
+        let high = measure(4000.0);
+        assert!(low > 0.55, "200 Hz should pass well: {low}");
+        assert!(high < 0.06, "4000 Hz should be dull behind a wall: {high}");
     }
 }

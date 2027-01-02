@@ -93,6 +93,7 @@ fn tone_circles_ear_with_smooth_equal_power_curve() {
         vec![clip],
         vec![],
         Some(snapshot.clone()),
+        None,
         Settings::default(),
     )
     .unwrap();
@@ -143,6 +144,7 @@ fn tone_circles_ear_with_smooth_equal_power_curve() {
         vec![env_clip],
         vec![],
         Some(snapshot),
+        None,
         Settings::default(),
     )
     .unwrap();
@@ -186,6 +188,7 @@ fn hard_cut_near_to_far_and_left_to_right_settles_within_20ms_without_click() {
         vec![clip],
         vec![],
         Some(snapshot),
+        None,
         Settings::default(),
     )
     .unwrap();
@@ -254,6 +257,7 @@ fn placed_blocks_in_any_order_equal_the_whole_to_the_byte() {
             vec![hum, voice],
             vec![],
             Some(snapshot.clone()),
+            None,
             Settings::default(),
         )
         .unwrap()
@@ -307,6 +311,7 @@ fn placed_blocks_in_any_order_equal_the_whole_to_the_byte() {
             vec![hum],
             vec![],
             Some(snap2.clone()),
+            None,
             Settings::default(),
         )
         .unwrap()
@@ -337,6 +342,7 @@ fn unplaced_film_keeps_exact_samples_and_ignores_snapshot() {
         vec![clip],
         vec![],
         Some(snapshot),
+        None,
         Settings::default(),
     )
     .unwrap();
@@ -488,6 +494,7 @@ fn footsteps_land_within_one_tick_at_foot_place_with_no_consecutive_repeats() {
         clips.clone(),
         vec![],
         Some(snapshot.clone()),
+        None,
         Settings::default(),
     )
     .unwrap();
@@ -496,6 +503,7 @@ fn footsteps_land_within_one_tick_at_foot_place_with_no_consecutive_repeats() {
         clips,
         vec![],
         Some(snapshot.clone()),
+        None,
         Settings::default(),
     )
     .unwrap();
@@ -559,6 +567,7 @@ fn editing_the_walk_moves_all_steps_and_strength_scales_loudness() {
         clips_after,
         vec![],
         Some(after.clone()),
+        None,
         Settings::default(),
     )
     .unwrap();
@@ -584,6 +593,7 @@ fn editing_the_walk_moves_all_steps_and_strength_scales_loudness() {
         vec![soft, loud],
         vec![],
         Some(snap),
+        None,
         Settings::default(),
     )
     .unwrap();
@@ -603,6 +613,7 @@ fn silent_speaker_receives_the_exact_samples_of_the_placed_mix() {
         clips,
         vec![],
         Some(snapshot),
+        None,
         Settings::default(),
     )
     .unwrap();
@@ -640,4 +651,334 @@ fn silent_speaker_receives_the_exact_samples_of_the_placed_mix() {
     assert_eq!(speaker.feed(generation, window), window.len());
     assert_eq!(speaker.heard().generation, generation);
     assert_eq!(speaker.heard().gaps, 0);
+}
+
+/// Write a real triangulated glTF wall (in Y-up glTF axes -> engine Z-up) with an open doorway hole.
+fn write_doorway_wall_glb(path: &Path) -> rendom_core::Digest {
+    // Wall spans X in [-3, 3], Z (glTF Y) in [0, 3], Y (glTF -Z) = 0.
+    // Open doorway hole: X in [-0.6, 0.6], Z in [0, 2.2].
+    // Three rectangles (left pier, right pier, lintel above doorway) = 6 triangles.
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut quad = |x0: f32, x1: f32, z0: f32, z1: f32| {
+        let base = positions.len() as u32;
+        // glTF axes: (x, y_up=z, z_front=0)
+        positions.push([x0, z0, 0.0]);
+        positions.push([x1, z0, 0.0]);
+        positions.push([x1, z1, 0.0]);
+        positions.push([x0, z1, 0.0]);
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    };
+    quad(-3.0, -0.6, 0.0, 3.0); // left pier
+    quad(0.6, 3.0, 0.0, 3.0); // right pier
+    quad(-0.6, 0.6, 2.2, 3.0); // lintel
+
+    let mut bin = Vec::new();
+    for p in &positions {
+        for c in p {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let idx_offset = bin.len();
+    for i in &indices {
+        bin.extend_from_slice(&i.to_le_bytes());
+    }
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+
+    let gltf = json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+        "buffers": [{"byteLength": bin.len()}],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": idx_offset},
+            {"buffer": 0, "byteOffset": idx_offset, "byteLength": indices.len() * 4}
+        ],
+        "accessors": [
+            {
+                "bufferView": 0, "componentType": 5126, "count": positions.len(), "type": "VEC3",
+                "min": [-3.0, 0.0, 0.0], "max": [3.0, 3.0, 0.0]
+            },
+            {
+                "bufferView": 1, "componentType": 5125, "count": indices.len(), "type": "SCALAR"
+            }
+        ]
+    });
+    let mut json_bytes = serde_json::to_vec(&gltf).unwrap();
+    while json_bytes.len() % 4 != 0 {
+        json_bytes.push(b' ');
+    }
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total_len);
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2_u32.to_le_bytes());
+    glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+    glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    glb.extend_from_slice(b"JSON");
+    glb.extend_from_slice(&json_bytes);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(b"BIN\0");
+    glb.extend_from_slice(&bin);
+    std::fs::write(path, &glb).unwrap();
+    rendom_core::Digest::of(&glb)
+}
+
+fn band_rms(samples: &[Sample], hz: f32) -> f32 {
+    // Goertzel-like single-frequency DFT magnitude on mono sum.
+    let n = samples.len() as f64;
+    let w = std::f64::consts::TAU * f64::from(hz) / RATE as f64;
+    let mut re = 0.0_f64;
+    let mut im = 0.0_f64;
+    for (i, s) in samples.iter().enumerate() {
+        let x = 0.5 * f64::from(s[0] + s[1]);
+        let a = w * i as f64;
+        re += x * a.cos();
+        im += x * a.sin();
+    }
+    ((re * re + im * im).sqrt() * 2.0 / n) as f32
+}
+
+#[test]
+fn wall_makes_tone_dull_and_half_open_door_lets_it_through_by_real_triangles() {
+    let dir = std::env::temp_dir().join(format!("rendom-sound-wall-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let wall_path = dir.join("doorway_wall.glb");
+    let wall_digest = write_doorway_wall_glb(&wall_path);
+
+    let end = 1.0;
+    let end_ticks = RATE;
+    // Two-tone probe: 250 Hz low + 3500 Hz high.
+    let probe: Arc<[Sample]> = (0..end_ticks)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            let v = 0.25 * (std::f32::consts::TAU * 250.0 * t).sin()
+                + 0.25 * (std::f32::consts::TAU * 3500.0 * t).sin();
+            [v; 2]
+        })
+        .collect();
+
+    let run_case = |source_x: f32, door_yaw_deg: f32| -> (f32, f32) {
+        // Hinged door of width 1.2 m pivoting around (-0.6, 2.0):
+        // centre = (-0.6 + 0.6*cos(yaw), 2.0 + 0.6*sin(yaw)).
+        let rad = door_yaw_deg.to_radians();
+        let door_pos = [-0.6 + 0.6 * rad.cos(), 2.0 + 0.6 * rad.sin(), 1.1];
+        let raw = json!({
+            "schema": "rendom.scene/1",
+            "name": "wall_door",
+            "frame": [320, 180],
+            "seed": 1,
+            "looks": {"stone": {"kind": "material.plain", "values": {"colour": [0.5, 0.5, 0.5], "roughness": [0.6]}}},
+            "objects": [
+                {
+                    "name": "wall",
+                    "class": "wall",
+                    "at": [0.0, 2.0, 1.5],
+                    "size": [6.0, 0.1, 3.0],
+                    "look": "stone",
+                    "build": {"kind": "mesh", "file": "doorway_wall.glb", "digest": wall_digest}
+                },
+                {
+                    "name": "door",
+                    "class": "block",
+                    "at": door_pos,
+                    "yaw": door_yaw_deg,
+                    "size": [1.2, 0.08, 2.2],
+                    "look": "stone",
+                    "build": {"kind": "solid"}
+                },
+                {
+                    "name": "radio",
+                    "class": "block",
+                    "at": [source_x, 4.0, 1.2],
+                    "size": [0.25, 0.25, 0.25],
+                    "look": "stone",
+                    "build": {"kind": "solid"}
+                }
+            ],
+            "shots": [{
+                "name": "main",
+                "from": 0.0,
+                "to": end,
+                "camera": [{"at": 0.0, "pos": [0.4, 0.0, 1.2], "target": [0.4, 2.0, 1.2], "vfov": 50.0}]
+            }]
+        });
+        let scene = Scene::read("scene.json", &raw.to_string()).unwrap();
+        let time = FilmTime {
+            rate: FrameRate::new(24, 1).unwrap(),
+            end: Tick::from_seconds(end),
+            strikes: Strikes::default(),
+        };
+        let snapshot = Snapshot::unperformed(scene, time, &dir, 1).unwrap();
+        let solid = Arc::new(rendom_solid::Solid::prepare(&snapshot).unwrap());
+        let mut clip = Clip::new(Arc::clone(&probe), 0, "world");
+        clip.place = Some(Placement::object(Name::new("radio").unwrap(), 1.0, 20.0));
+        let mix = Mix::prepare_in(
+            Some(end_ticks as i64),
+            vec![clip],
+            vec![],
+            Some(snapshot),
+            Some(solid),
+            Settings::default(),
+        )
+        .unwrap();
+        let samples = read_all(&mix, 0, end_ticks);
+        let steady = &samples[RATE / 4..];
+        (band_rms(steady, 250.0), band_rms(steady, 3500.0))
+    };
+
+    // Doorway spans x in [-0.6, 0.6]; hinged at x=-0.6, a 45-degree half-open door leaves x=+0.4 open.
+    let (closed_lo, closed_hi) = run_case(0.4, 0.0);
+    let (half_lo, half_hi) = run_case(0.4, 45.0);
+    let (behind_wall_lo, behind_wall_hi) = run_case(1.8, 45.0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Closed door blocks the doorway -> softer AND dull (highs drop much more than lows).
+    assert!(
+        half_lo > closed_lo * 2.0,
+        "half-open door must be clearly louder than closed: half={half_lo}, closed={closed_lo}"
+    );
+    assert!(
+        half_hi > closed_hi * 10.0,
+        "closed door must dull 3500 Hz strongly: half={half_hi}, closed={closed_hi}"
+    );
+    assert!(
+        (closed_hi / closed_lo) < 0.25 * (half_hi / half_lo),
+        "closed door must tilt spectrum dull: closed ratio {}, half ratio {}",
+        closed_hi / closed_lo,
+        half_hi / half_lo
+    );
+    // Same half-open door, source behind solid wall pier -> dull and soft again.
+    assert!(
+        (behind_wall_hi / behind_wall_lo) < 0.25 * (half_hi / half_lo),
+        "solid wall triangles beside open door must still dull sound"
+    );
+}
+
+#[test]
+fn turning_door_is_click_free_and_blocks_in_any_order_match_to_the_byte() {
+    let end = 3.0;
+    let end_ticks = 3 * RATE;
+    // Door slides/turns smoothly out of the line of sight across block 0->1 boundary.
+    let raw = json!({
+        "schema": "rendom.scene/1",
+        "name": "turning_door",
+        "frame": [320, 180],
+        "seed": 1,
+        "looks": {"stone": {"kind": "material.plain", "values": {"colour": [0.5, 0.5, 0.5], "roughness": [0.6]}}},
+        "objects": [
+            {
+                "name": "door",
+                "class": "block",
+                "at": [0.0, 2.0, 1.2],
+                "size": [1.4, 0.1, 2.2],
+                "look": "stone",
+                "keys": [
+                    {"at": 0.0, "pos": [0.0, 2.0, 1.2], "yaw": 0.0, "ease": "line"},
+                    {"at": 1.0, "pos": [-0.5, 2.4, 1.2], "yaw": 45.0, "ease": "line"},
+                    {"at": 2.0, "pos": [-0.8, 2.8, 1.2], "yaw": 90.0, "ease": "line"}
+                ]
+            },
+            {
+                "name": "radio",
+                "class": "block",
+                "at": [0.0, 4.0, 1.2],
+                "size": [0.25, 0.25, 0.25],
+                "look": "stone"
+            }
+        ],
+        "shots": [{
+            "name": "main",
+            "from": 0.0,
+            "to": end,
+            "camera": [{"at": 0.0, "pos": [0.0, 0.0, 1.2], "target": [0.0, 2.0, 1.2], "vfov": 50.0}]
+        }]
+    });
+    let snapshot = build_snapshot(raw, end);
+    let solid = Arc::new(rendom_solid::Solid::prepare(&snapshot).unwrap());
+
+    // 1. Check click-free envelope on DC signal while door opens.
+    let mut env_clip = Clip::new(dc(end_ticks, 0.4), 0, "world");
+    env_clip.place = Some(Placement::object(Name::new("radio").unwrap(), 1.0, 20.0));
+    let env_mix = Mix::prepare_in(
+        Some(end_ticks as i64),
+        vec![env_clip],
+        vec![],
+        Some(snapshot.clone()),
+        Some(Arc::clone(&solid)),
+        Settings::default(),
+    )
+    .unwrap();
+    let env = read_all(&env_mix, 0, end_ticks);
+    assert!(env[end_ticks - 100][0] > env[1000][0] * 2.5, "door opening must raise level");
+    let max_step = env
+        .windows(2)
+        .map(|w| (w[1][0] - w[0][0]).abs().max((w[1][1] - w[0][1]).abs()))
+        .fold(0.0_f32, f32::max);
+    assert!(max_step < 0.001, "turning door clicked with step {max_step}");
+
+    // 2. Check block-order bit-identity on a broadband tone with active wall filter state.
+    let signal = tone(end_ticks, 1200.0, 0.35);
+    let make = || {
+        let mut clip = Clip::new(Arc::clone(&signal), 0, "world");
+        clip.place = Some(Placement::object(Name::new("radio").unwrap(), 1.0, 20.0));
+        Mix::prepare_in(
+            Some(end_ticks as i64),
+            vec![clip],
+            vec![],
+            Some(snapshot.clone()),
+            Some(Arc::clone(&solid)),
+            Settings::default(),
+        )
+        .unwrap()
+    };
+    let seq: Vec<[u32; 2]> = read_all(&make(), 0, end_ticks)
+        .into_iter()
+        .map(|s| s.map(f32::to_bits))
+        .collect();
+    let scrambled = make().with_cache_limit(RATE * 8 * 2);
+    for block in [2usize, 0, 1] {
+        let start = block * RATE;
+        let part: Vec<[u32; 2]> = read_all(&scrambled, start, RATE)
+            .into_iter()
+            .map(|s| s.map(f32::to_bits))
+            .collect();
+        assert_eq!(part, seq[start..start + RATE], "wall block {block} mismatch");
+    }
+}
+
+#[test]
+fn more_than_64_placed_sounds_omits_the_softest_and_names_them() {
+    let end = 1.0;
+    let end_ticks = RATE;
+    let snapshot = build_snapshot(base_scene(end), end);
+    let sig = tone(end_ticks, 440.0, 0.02);
+    let mut clips = Vec::new();
+    for i in 0..70usize {
+        let mut clip = Clip::new(Arc::clone(&sig), 0, "world");
+        clip.name = format!("cue_{i:02}");
+        // Monotonically quieter as i increases so cues 64..70 are strictly the softest.
+        clip.gain = -(i as f32) * 0.5;
+        clip.place = Some(Placement::point([0.0, 2.0, 1.6], 1.0, 20.0));
+        clips.push(clip);
+    }
+    let mix = Mix::prepare_in(
+        Some(end_ticks as i64),
+        clips,
+        vec![],
+        Some(snapshot),
+        None,
+        Settings::default(),
+    )
+    .unwrap();
+    let omitted = mix.omitted();
+    let expected: Vec<String> = (64..70).map(|i| format!("cue_{i:02}")).collect();
+    assert_eq!(omitted, expected);
+    // Mix still renders cleanly and stays within true peak.
+    let meter = mix.measure().unwrap();
+    assert!(meter.true_peak <= -1.0);
 }
