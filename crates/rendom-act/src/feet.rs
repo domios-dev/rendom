@@ -560,9 +560,15 @@ impl Walker {
                     continue;
                 };
                 let (mut same, mut matches, mut high) = (true, 0, centre.clone());
-                let outline = [heel, ball]
-                    .into_iter()
-                    .chain(self.shoes[foot].sole_outline.map(world_patch));
+                let quad = self.shoes[foot].sole_outline.map(world_patch);
+                let interior = (0..5).flat_map(|x| {
+                    (0..7).map(move |y| {
+                        let u = x as f32 / 4.0;
+                        let v = y as f32 / 6.0;
+                        mix(mix(quad[0], quad[2], u), mix(quad[1], quad[3], u), v)
+                    })
+                });
+                let outline = [heel, ball].into_iter().chain(interior);
                 for patch in outline {
                     if let Some(hit) = ground(position(patch), 0.30, 0.45)? {
                         same &= hit.thing == centre.thing;
@@ -852,12 +858,22 @@ impl Footwork {
                 }
                 _ => toe_off,
             };
+            let basis = next.map_or(landed.at.basis, |step| {
+                let (_, active, u) = swing(steps, at);
+                if active.is_some() {
+                    slerp(landed.at.basis, step.at.basis, u)
+                } else {
+                    landed.at.basis
+                }
+            });
+            let forward = rotate(basis, self.forward);
+            let knee = add(ankle, [0.8 * forward[0], 0.8 * forward[1], 0.36]);
             let fade = ease((at - self.starts - ROW_STEP).0 as f32 / ROW_STEP.0 as f32);
             LimbGoal {
                 limb: name.clone(),
                 target: ankle,
                 turn: Some(turn),
-                pole: None,
+                pole: Some(knee),
                 weight: fade,
             }
         })

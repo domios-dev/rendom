@@ -153,7 +153,8 @@ pub(crate) fn body_rows(
         table = table
             .with(&key("target"), Column::Vec3(goals.iter().map(|g| g.target).collect()))
             .with(&key("weight"), Column::F32(goals.iter().map(|g| g.weight).collect()))
-            .with(&key("turn"), Column::Turn(goals.iter().map(|g| g.turn.unwrap()).collect()));
+            .with(&key("turn"), Column::Turn(goals.iter().map(|g| g.turn.unwrap()).collect()))
+            .with(&key("pole"), Column::Vec3(goals.iter().map(|g| g.pole.unwrap()).collect()));
     }
 
     let gaze: Vec<_> = acts
