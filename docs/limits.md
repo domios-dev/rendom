@@ -90,14 +90,14 @@ Parked. Cutting about two-thirds of shader candidates saved about 10% at the med
 | 2 | Long hair and fur | **No** | No hair curves or Marschner BSDF; relies on flat cards. |
 | 3 | Water surface, wave, splash | **Passes at a distance** | Rippled water plane looks good; waves/splashes lack refraction and foam. |
 | 4 | Glass: refraction & caustics | **No** | No transmission/refraction or caustics; `BLEND` is binary cutout only. |
-| 5 | Brushed metal & car paint | **Passes at a distance** | Normal-mapped metal reads acceptably in `final`, lacks anisotropy & clearcoat; `fast` loses sharp reflections. |
+| 5 | Brushed metal & car paint | **Passes at a distance** | With `film.rules: 2`, `fast` traces what stands near polished metal and goes over to room or sky light between roughness 0.25 and 0.45. Anisotropy and clearcoat are missing in both. |
 | 6 | Thin fabric backlit | **No** | No thin-surface diffuse transmission; backlit cloth reads dark opaque grey. |
 | 7 | Dense foliage | **Passes at a distance** | Cutout cards and dappled shadows work (now in `fast` too via `7d148d1`); lacks leaf translucency. |
 | 8 | Fire and smoke | **No** | Dust points are additive-only (blow out to white); volumetric froxels/ribbons now handle fog/plumes, not blackbody fire. |
 | 9 | Snow and wet ground | **Good** | Built-in `wet_slate`, `snowy_slate`, and `falling_snow` hold up cleanly in `final` and `fast`. |
 | 10 | Dark room by one candle | **Good** | `final` (`speed:auto`, 32 spp) holds smooth indirect bounce with low grain; `fast` crushes deep indirect darks. |
 | 11 | Big city view at night | **Good** | Glowing panes, haze, bloom, and wet street reflections render cleanly in `final` (`457 ms`) and `fast` (`5.6 ms`). |
-| 12 | Sharp mirror | **Passes at a distance** | `final` reflects accurately (`roughness >= 0.03` slightly frosted); `fast` lacks planar/ray mirror reflections on general metals. |
+| 12 | Sharp mirror | **Passes** | With `film.rules: 2`, `fast` reflects things outside the picture, textures, lamps, leaves and bodies with the light of the direct view (2.3 ms p95 for a quarter of a 4K picture). One reflected segment: a mirror in a mirror or behind glass shows no scene; haze is even fog only. |
 | 13 | Text (3D & flat sign) | **Good** | `final` draws crisp SDF letters + shadows; `fast` draws only the bounding box unless baked to mesh. |
 | 14 | Motion blur & DoF (thin) | **Good** | `final` gives clean stochastic DoF and motion blur on thin rods; `fast` has neither. |
 | 15 | Fine lines (flicker clip) | **Passes at a distance** | `final` (32 spp) holds 1.2 px pickets steady; `fast` (4× MSAA, no temporal AA) crawls with moire in motion. |
@@ -120,7 +120,7 @@ From completed asset-workshop runs (chair, lantern, football, carved column, qua
 | 2 | **GPU Frustum/Cell Culling + Far Foliage LOD** | 10k × 4k trees = `10.4 ms` `raster vis` at 4K; 50k trees exceed 16.6 ms | GPU cell culler + indirect draw + far micro-voxels/impostors (in progress) | Unlocks **50k trees + 1M plants** at 60 fps 1080p / 30–60 fps 4K | Medium |
 | 3 | **Backlit Thin Fabric & Leaf Translucency** | Backlit cloth & foliage read dark opaque (`No` / `Passes`) | Two-sided wrapped diffuse transmission term (`translucency` scalar on `Surface`) | Huge realism jump for curtains, cloaks, and backlit forest canopies | Small |
 | 4 | **Subsurface Scattering (Skin Close-Up)** | Hard plastic terminator on close-up faces (`No`) | Screen-space separable SSS blur on skin-flagged pixels in `fast` + random-walk/Burley in `final` | Unlocks believable character close-ups | Medium |
-| 5 | **Single-Bounce Specular Reflections in `fast`** | Sharp mirrors & glossy metals draw black in `fast` (`Passes`) | Reuse `water_reflection` ray-query path for general low-roughness metals (`roughness < 0.15`) | Clean mirrors, wet metal, glass reflections in realtime `fast` | Small |
+| 5 | **Single-Bounce Specular Reflections in `fast`** | Done under `film.rules: 2` | One traced segment with the shared hit shading (`surroundings.slang`) | Clean mirrors and polished metal in realtime `fast` | Small |
 | 6 | **Cloth Triangle Limit (`cloth.rig` at 8,192 tris)** | Fails hard at `8,192` tris (`2,048` max) | Lift/streamline cloth constraint solver buffers & batching to `>= 16k` tris | Flowing coats, banners, and curtains without coarse faceting | Small |
 | 7 | **Glass Transmission & Simple Caustics** | Binary 0.5 cutout only; no refraction (`No`) | Thin-glass Fresnel alpha + screen-space refraction in `fast`; dielectric BSDF in `final` | Believable windows, bottles, lanterns, and water splashes | Medium |
 | 8 | **Baked `Build::Letters` Mesh Path in `fast`** | `fast` draws opaque box for unbaked SDF text | Auto-extrude glyph contours to cached mesh on load in `fast` | Sharp signs, titles, and inscriptions in realtime `fast` | Small |
