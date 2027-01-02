@@ -1,6 +1,7 @@
 //! Dust, lamp grids, shadow sampling and edge/primary lighting.
 
 use super::finish::RenderView;
+use super::foliage::FoliageDraw;
 use super::kernels::{NamedKernels, ShaderBatch};
 use super::light_grid::LightGridBinding;
 use super::mirrors::{ReflectionFeatures, ReflectionFrame};
@@ -22,6 +23,7 @@ use rendom_shader::ShaderSource;
 
 pub(super) const BOUNCE_COLUMNS_BINDING: &str = "bounce_columns";
 const SOFT_SHADOW_SAMPLE_BYTES: u64 = 40;
+const FOLIAGE_COVERAGE_FLAG: u32 = 1 << 4;
 
 pub(super) struct Light {
     shade: [Kernel; 2],
@@ -72,6 +74,7 @@ pub(super) struct ShadeInputs<'a> {
     pub(super) area_visibility: Option<BufferId>,
     pub(super) light_grid: Option<&'a LightGridBinding>,
     pub(super) froxels: &'a air::FroxelOutputs,
+    pub(super) foliage: Option<&'a FoliageDraw>,
     pub(super) reflections: ReflectionFrame,
     pub(super) mirror_air: Option<[BufferId; 2]>,
 }
@@ -94,6 +97,7 @@ pub(super) struct ShadeFeatures {
     pub(super) points: bool,
     pub(super) froxel_spot_beams: bool,
     pub(super) light_grid: bool,
+    pub(super) foliage: bool,
 }
 
 impl Light {
@@ -146,6 +150,7 @@ impl Light {
             points,
             froxel_spot_beams,
             light_grid,
+            foliage,
         } = features;
         let mut base = shaders
             .engine("fast/shade.slang")
@@ -161,6 +166,9 @@ impl Light {
             .define("USE_LIGHT_GRID", u32::from(light_grid));
         if reflections.sharp {
             base = base.define("SHARP_MIRRORS", 1);
+        }
+        if foliage {
+            base = base.define("FOLIAGE_COVERAGE", 1);
         }
         let mut primary = base.clone();
         if points {
@@ -422,6 +430,7 @@ impl Light {
             area_visibility,
             light_grid,
             froxels,
+            foliage,
             reflections,
             mirror_air,
         } = inputs;
@@ -466,7 +475,10 @@ impl Light {
         let cold_columns = columns.cold_fog.unwrap_or(hits);
         let bounce_columns = bounce_columns.unwrap_or(stage.named);
         let area_visibility = area_visibility.unwrap_or(hits);
-        let runtime_shade_flags = sparams_primary.edge_mode;
+        // Styles and layer readbacks can still use the covered receiver's shaded data.
+        let skip_covered = foliage.is_some() && view.kind == View::Film && !write_layers;
+        let runtime_shade_flags =
+            sparams_primary.edge_mode | (u32::from(skip_covered) * FOLIAGE_COVERAGE_FLAG);
         let film_shade_values = if moment.film.scene.film.light.is_some() {
             stage.film_light
         } else {
@@ -522,6 +534,9 @@ impl Light {
                 .read("shape_faces", stage.shape_faces)
                 .read_optional("film_values", film_shade_values)
                 .cut_rays(raster);
+            if let Some(foliage) = foliage {
+                shade = foliage.bind_shade_depth(shade);
+            }
             if i == 1 {
                 shade = shade
                     .read("edge_counter", edge_counter)

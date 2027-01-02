@@ -24,7 +24,7 @@ mod transport;
 mod trace;
 mod window;
 
-use crate::commands::draw::{resolve_frame, resolve_quality};
+use crate::commands::draw::{resolve_frame as resolve_moment, resolve_quality};
 use crate::commands::{load_time, log, shown, total_frames, usage_error};
 use crate::load;
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
@@ -581,10 +581,6 @@ impl ShotSpan {
     }
 }
 
-fn resolve_moment(at: &str, time: &FilmTime) -> Result<u32, Error> {
-    resolve_frame(at.strip_suffix('s').unwrap_or(at), time)
-}
-
 /// Fits the film and the transport row inside the initial window.
 fn initial_window_size([w, h]: [u32; 2]) -> (usize, usize) {
     let (screen_w, screen_h, dpi) = window::screen();
@@ -788,6 +784,26 @@ fn run(words: &[String]) -> Envelope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn performed_strikes_and_suffixed_seconds_resolve_as_playback_moments() {
+        let time = FilmTime::read(
+            "test",
+            r#"{"rate":[24,1],"end":240000,"strikes":{"walk.starts":48000,"walk.ends":96000}}"#,
+        )
+        .unwrap();
+        for (text, frame) in [
+            ("walk.starts", 24),
+            ("walk.ends", 48),
+            ("walk.ends+0.25", 54),
+            ("1.5s", 36),
+            ("+.5s", 12),
+            (".5s", 12),
+            ("20f", 20),
+        ] {
+            assert_eq!(resolve_moment(text, &time).unwrap(), frame, "{text}");
+        }
+    }
 
     #[test]
     fn strike_jump_wraps() {
