@@ -582,7 +582,11 @@ pub fn is_warm_render_slip(slip: &JobSlip, self_exe_sha: &str) -> bool {
         return false;
     }
     let cmd = slip.args.first().map(String::as_str).unwrap_or("");
-    matches!(cmd, "render" | "frame") && !slip.args.iter().any(|a| a == "--video" || a == "--linear" || a == "--dry-run")
+    matches!(cmd, "render" | "frame")
+        && !slip
+            .args
+            .iter()
+            .any(|a| matches!(a.as_str(), "--video" | "--linear" | "--dry-run" | "--live-light"))
 }
 
 pub fn format_ext_for_quality(quality_name: &str) -> &'static str {

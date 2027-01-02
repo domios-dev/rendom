@@ -890,12 +890,15 @@ pub fn cmd_start(store: &Arc<dyn FarmStore>, opts: &SingleJobOptions) -> Result<
     let (quality, samples, frames, memory) =
         extract_warm_hints(&opts.cmd_args, opts.scene.as_deref(), opts.time.as_deref());
     let cmd_word = opts.cmd_args.first().map(String::as_str).unwrap_or("");
-    if (cmd_word == "frame" || cmd_word == "render")
+    if matches!(cmd_word, "frame" | "render" | "sheet")
         && !remote_args.iter().any(|a| a == "--out")
     {
         if cmd_word == "render" {
             remote_args.push("--out".into());
             remote_args.push("__OUT_DIR__".into());
+        } else if cmd_word == "sheet" {
+            remote_args.push("--out".into());
+            remote_args.push("__OUT_FILE__/sheet.png".into());
         } else {
             let ext = quality.as_deref().map(format_ext_for_quality).unwrap_or("png");
             remote_args.push("--out".into());
@@ -987,14 +990,12 @@ pub fn cmd_watch(
     };
     let ok = manifest.status == "done" && manifest.exit_code == 0;
     if !ok {
+        let (msg, next) = format_remote_failure(&manifest);
         return Err(Error::new(
             Failure::Engine,
             "farm.remote_failed",
-            format!(
-                "job {job_id} on {} ended with {} ({})",
-                manifest.machine, manifest.status, manifest.reason
-            ),
-            "check remote status or stderr_tail",
+            msg,
+            next,
         ));
     }
     Ok(json!({
@@ -1010,6 +1011,72 @@ pub fn cmd_watch(
         "files": saved.iter().map(|p| shown(p)).collect::<Vec<_>>(),
         "stdout_tail": manifest.stdout_tail,
     }))
+}
+
+fn clip_tail(s: &str, max: usize) -> &str {
+    let t = s.trim();
+    if t.len() <= max {
+        return t;
+    }
+    let mut idx = t.len() - max;
+    while !t.is_char_boundary(idx) {
+        idx += 1;
+    }
+    t[idx..].trim()
+}
+
+fn parse_remote_json_error(stdout_tail: &str) -> Option<(String, String, String)> {
+    for line in stdout_tail.lines().rev() {
+        let t = line.trim();
+        if !t.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(t) else {
+            continue;
+        };
+        if let Some(err) = v.get("error").and_then(Value::as_object) {
+            let code = err.get("code").and_then(Value::as_str).unwrap_or("").to_owned();
+            let message = err.get("message").and_then(Value::as_str).unwrap_or("").to_owned();
+            let next = err.get("next").and_then(Value::as_str).unwrap_or("").to_owned();
+            if !code.is_empty() || !message.is_empty() {
+                return Some((code, message, next));
+            }
+        }
+    }
+    None
+}
+
+fn format_remote_failure(manifest: &DoneManifest) -> (String, String) {
+    let mut msg = format!(
+        "job {} on {} ended with {} ({})",
+        manifest.job_id, manifest.machine, manifest.status, manifest.reason
+    );
+    let mut next = String::new();
+    if let Some((code, rmsg, rnext)) = parse_remote_json_error(&manifest.stdout_tail) {
+        if !rmsg.is_empty() && !msg.contains(&rmsg) {
+            if code.is_empty() {
+                msg.push_str(&format!("; remote: {rmsg}"));
+            } else {
+                msg.push_str(&format!("; remote [{code}]: {rmsg}"));
+            }
+        }
+        if !rnext.is_empty() {
+            next = rnext;
+        }
+    } else {
+        let out_tail = clip_tail(&manifest.stdout_tail, 1000);
+        if !out_tail.is_empty() {
+            msg.push_str(&format!("; stdout: {out_tail}"));
+        }
+    }
+    let err_tail = clip_tail(&manifest.stderr_tail, 1200);
+    if !err_tail.is_empty() {
+        msg.push_str(&format!("; stderr: {err_tail}"));
+    }
+    if next.is_empty() {
+        next = "fix the remote failure reported above and retry".into();
+    }
+    (msg, next)
 }
 
 pub fn cmd_run(store: &Arc<dyn FarmStore>, opts: &SingleJobOptions) -> Result<Value, Error> {
@@ -2276,5 +2343,84 @@ mod tests {
         // Clean store
         let cleaned = cmd_clean(store.as_ref(), 0.0).unwrap();
         assert!(cleaned["removed"].as_u64().unwrap() >= 1);
+    }
+
+    #[test]
+    fn watch_remote_failure_carries_remote_error_and_stderr() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn FarmStore> = Arc::new(DirStore::open(tmp.path()).unwrap());
+        let manifest = DoneManifest {
+            job_id: "job_fail01".into(),
+            machine: "peer_a".into(),
+            status: "failed".into(),
+            reason: "exit_5".into(),
+            exit_code: 5,
+            wall_s: 2.5,
+            gpu_ms: 0.0,
+            upload_s: 0.0,
+            warm_reused: false,
+            new_files: 0,
+            files: Vec::new(),
+            stdout_tail: "{\"command\":\"render fast\",\"error\":{\"code\":\"tools.missing\",\"message\":\"The shader compiler slang-compiler.dll is missing\",\"next\":\"Put slang-2026.24.2 beside the program\"},\"ok\":false}\n".into(),
+            stderr_tail: "gpu test card, driver 610.88\n".into(),
+        };
+        store
+            .put_bytes("done/job_fail01.json", &serde_json::to_vec(&manifest).unwrap())
+            .unwrap();
+        let err = cmd_watch(&store, "job_fail01", None, 5).unwrap_err();
+        assert_eq!(err.code, "farm.remote_failed");
+        assert!(
+            err.message.contains("tools.missing") && err.message.contains("slang-compiler.dll is missing"),
+            "remote JSON error must appear in message: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("driver 610.88"),
+            "stderr_tail must appear in message: {}",
+            err.message
+        );
+        assert!(
+            err.next.contains("Put slang-2026.24.2 beside the program"),
+            "remote next step must propagate: {}",
+            err.next
+        );
+
+        // Unapproved exe refusal propagates both full digest and ready `farm allow add` command.
+        let digest = "b".repeat(64);
+        let refuse_env = serde_json::json!({
+            "command": "render fast",
+            "ok": false,
+            "error": {
+                "code": "farm.exe_not_allowed",
+                "message": format!("program digest {digest} is not in local allowlist on peer_a"),
+                "next": format!("ask peer_a's agent to run: rendom farm allow add --dir /farm --sha {digest} --label build-bbbbbbbbbbbb")
+            }
+        })
+        .to_string();
+        let manifest2 = DoneManifest {
+            job_id: "job_refuse".into(),
+            machine: "peer_a".into(),
+            status: "failed".into(),
+            reason: format!("program digest {digest} is not in local allowlist on peer_a"),
+            exit_code: -1,
+            wall_s: 0.1,
+            gpu_ms: 0.0,
+            upload_s: 0.0,
+            warm_reused: false,
+            new_files: 0,
+            files: Vec::new(),
+            stdout_tail: refuse_env,
+            stderr_tail: String::new(),
+        };
+        store
+            .put_bytes("done/job_refuse.json", &serde_json::to_vec(&manifest2).unwrap())
+            .unwrap();
+        let err2 = cmd_watch(&store, "job_refuse", None, 5).unwrap_err();
+        assert!(err2.message.contains(&digest), "full digest must appear: {}", err2.message);
+        assert!(
+            err2.next.contains(&format!("farm allow add --dir /farm --sha {digest} --label")),
+            "ready allow command must propagate: {}",
+            err2.next
+        );
     }
 }

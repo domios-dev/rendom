@@ -131,7 +131,10 @@ fn val_flags_for(cmd: &str) -> &'static [&'static str] {
         "render" => &["--scene", "--time", "--range", "--samples", "--out", "--video", "--mode", "--memory", "--order", "--max-attempts"],
         "check" => &["--scene", "--time"],
         "film" => &["--out", "--scene", "--time"],
-        "sheet" => &["--scene", "--time", "--at", "--quality", "--out", "--cols"],
+        "sheet" => &[
+            "--scene", "--time", "--at", "--every", "--shot", "--range", "--knob", "--low",
+            "--high", "--values", "--quality", "--samples", "--columns", "--max", "--out", "--cols",
+        ],
         "speed" => &["--scene", "--time", "--quality", "--samples"],
         "probe" => &["--scene", "--time", "--at", "--quality"],
         _ => &[],
@@ -140,7 +143,8 @@ fn val_flags_for(cmd: &str) -> &'static [&'static str] {
 
 fn switch_flags_for(cmd: &str) -> &'static [&'static str] {
     match cmd {
-        "render" => &["--dry-run", "--json"],
+        "render" => &["--live-light", "--dry-run", "--json"],
+        "sheet" => &["--strikes", "--json"],
         _ => &["--json"],
     }
 }
@@ -708,6 +712,85 @@ pub fn remove_allowed_digest(farm_root: &Path, kind: &str, sha256: &str) -> Resu
     Ok((reg, removed))
 }
 
+// ============================================================================
+// Node tools-directory auto-discovery & disk-cap protection
+// ============================================================================
+
+fn has_slang_compiler(dir: &Path) -> bool {
+    rendom_shader::slang_library(dir).is_file()
+}
+
+fn find_slang_in_dir_or_children(dir: &Path, root: &Path) -> Option<PathBuf> {
+    if !dir.is_dir() || !is_contained_in(dir, root) {
+        return None;
+    }
+    if has_slang_compiler(dir) {
+        return Some(dir.to_path_buf());
+    }
+    let mut children: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    children.sort();
+    for child in children {
+        if is_contained_in(&child, root) && has_slang_compiler(&child) {
+            return Some(child);
+        }
+    }
+    None
+}
+
+/// Resolves the directory containing the compiled Slang release (`<dir>/slang-.../bin/slang-compiler.dll`).
+/// Checks (contained in `root`): explicit `requested` dir and its immediate subdirectories
+/// (e.g. `tools/<sha>/`), `<root>/tools` and its subdirectories, `<root>` itself, and finally
+/// beside the running binary.
+pub fn resolve_node_tools_dir(
+    root: &Path,
+    requested: Option<&Path>,
+    self_exe: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(req) = requested
+        && let Some(found) = find_slang_in_dir_or_children(req, root)
+    {
+        return Some(found);
+    }
+    if let Some(found) = find_slang_in_dir_or_children(&root.join("tools"), root) {
+        return Some(found);
+    }
+    if has_slang_compiler(root) {
+        return Some(root.to_path_buf());
+    }
+    if let Some(exe_dir) = self_exe.and_then(Path::parent)
+        && has_slang_compiler(exe_dir)
+    {
+        return Some(exe_dir.to_path_buf());
+    }
+    None
+}
+
+/// Collects every file recursively under `dir` so `enforce_disk_cap` never evicts active tools.
+pub fn collect_dir_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if !dir.is_dir() {
+        return out;
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.is_file() {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -793,5 +876,74 @@ mod tests {
         let (reg2, removed) = remove_allowed_digest(td.path(), "exe", &sha[..12]).unwrap();
         assert!(removed);
         assert!(reg2.exes.is_empty());
+    }
+
+    #[test]
+    fn validates_sheet_and_live_light_flags() {
+        validate_job_slip(&sample_slip(&[
+            "sheet",
+            "--scene",
+            "scene.json",
+            "--time",
+            "time.json",
+            "--every",
+            "4f",
+            "--quality",
+            "fast",
+            "--columns",
+            "4",
+            "--out",
+            "__OUT_FILE__/sheet.png",
+        ]))
+        .unwrap();
+        validate_job_slip(&sample_slip(&[
+            "render",
+            "fast",
+            "--scene",
+            "scene.json",
+            "--time",
+            "time.json",
+            "--range",
+            "0f..4f",
+            "--live-light",
+            "--out",
+            "__OUT_DIR__",
+        ]))
+        .unwrap();
+    }
+
+    #[test]
+    fn resolve_tools_finds_nested_hash_dir_and_disk_cap_protects_it() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path().join("farm");
+        let hash_dir = root.join("tools").join("a".repeat(64));
+        let dll = rendom_shader::slang_library(&hash_dir);
+        fs::create_dir_all(dll.parent().unwrap()).unwrap();
+        fs::write(&dll, b"fake-slang-dll").unwrap();
+
+        // Passing parent `tools` dir resolves down into the hash subdir holding Slang.
+        let found_parent = resolve_node_tools_dir(&root, Some(&root.join("tools")), None).unwrap();
+        assert_eq!(found_parent, hash_dir);
+
+        // Omitting --tools-dir also auto-discovers it under <root>/tools/<hash>.
+        let found_auto = resolve_node_tools_dir(&root, None, None).unwrap();
+        assert_eq!(found_auto, hash_dir);
+
+        // Escaping requested dir outside root is ignored (falls back to root/tools/<hash>).
+        let outside = td.path().join("outside");
+        let outside_dll = rendom_shader::slang_library(&outside);
+        fs::create_dir_all(outside_dll.parent().unwrap()).unwrap();
+        fs::write(&outside_dll, b"outside").unwrap();
+        let found_safe = resolve_node_tools_dir(&root, Some(&outside), None).unwrap();
+        assert_eq!(found_safe, hash_dir);
+
+        // Protecting the resolved tools files prevents enforce_disk_cap from evicting them.
+        let cache = root.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let big_cache = cache.join("old_asset");
+        fs::write(&big_cache, vec![0u8; 64 * 1024]).unwrap();
+        let protected = collect_dir_files(&found_auto);
+        enforce_disk_cap(&root, 0.0001, &protected, 0).unwrap();
+        assert!(dll.is_file(), "protected slang dll must survive disk-cap eviction");
     }
 }
