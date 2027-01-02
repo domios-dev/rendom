@@ -556,21 +556,15 @@ mod tests {
             "looks":{"plain":{"kind":"material.plain"}},
             "shots":[{"name":"s1","from":0,"to":4,
                 "camera":[{"at":0,"pos":[1,-5,2],"target":[1,0,0.2],"vfov":40}]}],
-            "acts":[{"name":"glide","who":"box","do":"walk_to","from":0,"to":[2,0,0.2]}],
-            "scripts":["absent.luau"],
+            "scripts":["arrive.luau"],
         }).to_string();
         let clock = rendom_core::FilmTime::read("time.json", r#"{"rate":[24,1],"end":192000,"strikes":{}}"#).unwrap();
         fs::write(&path, text).unwrap();
         fs::write(local.path().join("time.json"), serde_json::to_vec(&clock).unwrap()).unwrap();
 
-        // Simulates a script runner that supplied the rows at the source. It is absent from both
-        // directories when the bundle and the ready film are opened.
-        let loaded = crate::load::scene(&path, || Ok(clock.strikes.clone())).unwrap();
-        let id = rendom_scene::SceneId::of(0, &loaded.scene, &clock);
-        let draft = rendom_scene::Draft::new(id, loaded.scene, clock.clone(), local.path()).unwrap();
-        let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
-        let source = rendom_act::Play::new(draft, &solid).unwrap().finish().unwrap();
-        rendom_act::freeze(&source, &clock, &rendom_act::home(&path).join("kept")).unwrap();
+        fs::write(local.path().join("arrive.luau"),
+            "actor('box'):walk_to({2,0,0.2}, {name = 'glide'})").unwrap();
+        let (source, _, _) = crate::load::snapshot_file(&path, None, "rendom farm").unwrap();
 
         let bundle = collect_scene_bundle(&path, None).unwrap();
         assert!(bundle.files.keys().all(|rel| !rel.ends_with(".luau") && !rel.ends_with(".wav")));
@@ -583,6 +577,11 @@ mod tests {
         let there = node.path().join(bundle.rel_scene);
         let loaded = crate::load::scene(&there, || Ok(clock.strikes.clone())).unwrap();
         let frozen = crate::load::frozen(&loaded.scene, &clock, &there).unwrap();
+        let directed = &frozen.performance_notes().directed_acts;
+        assert_eq!(directed.len(), 1);
+        assert_eq!(directed[0].name.as_str(), "glide");
+        assert_eq!(directed[0].source.file, "arrive.luau");
+        assert_eq!(directed[0].source.line, 1);
         let end = frozen.strike("glide.ends").unwrap();
         assert_eq!(frozen.film().state_at(end).unwrap(), source.film().state_at(end).unwrap());
         let manifest = rendom_act::home(&there).join("frozen/performance.json");

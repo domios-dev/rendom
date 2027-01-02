@@ -1802,6 +1802,16 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
             let source = blocks.iter().find(|block| block.tag == "text lamps.luau").unwrap();
             std::fs::write(film.path().join("lamps.luau"), &source.body).unwrap();
         }
+        if matches!(name, "scene script add" | "scene script rm") {
+            std::fs::write(film.path().join("arrival.luau"), "-- place for directions").unwrap();
+            if name == "scene script rm" {
+                let added = run_rendom(
+                    &["scene", "script", "add", "night", "arrival.luau", "--by", "anna"],
+                    Some(film.path()),
+                );
+                assert_eq!(added.code, 0, "{}", added.stdout);
+            }
+        }
         if name == "scene letters set" {
             // the film of the tests has no words yet
             let words = "scene letters add title text=AUTUMN height=0.8 at=[0,-9,20] hangs=air --by anna";

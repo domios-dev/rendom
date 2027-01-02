@@ -188,6 +188,17 @@ impl Order {
                         let Some(writer) =
                             when.strike.as_ref().and_then(|name| self.strikes.get(name))
                         else {
+                            let fault = if !draft.scene().scripts.is_empty()
+                                && rendom_scene::waits_for_script(when, &fault)
+                            {
+                                refused(
+                                    "act.script_order",
+                                    format!("{} needs {when}, but scene acts run before film scripts", self.nodes[index].label),
+                                    "move the act into a script, or give it an authored strike or a time in seconds",
+                                )
+                            } else {
+                                fault
+                            };
                             return Err(located(fault, draft.place(&self.nodes[node].path)));
                         };
                         if node == index
@@ -260,13 +271,7 @@ impl Order {
             return Ok(Some((act, place)));
         }
         if pending.is_empty() {
-            // Terminal consumers can now resolve against the same strike table.
-            for node in self.nodes.iter().skip(self.acts.len()) {
-                for when in &node.times {
-                    when.resolve(strikes)
-                        .map_err(|fault| located(fault, draft.place(&node.path)))?;
-                }
-            }
+            self.check_terminal(draft, strikes, !draft.scene().scripts.is_empty())?;
             return Ok(None);
         }
         // Every remaining node waits on another remaining act. Follow edges until one repeats,
@@ -308,6 +313,21 @@ impl Order {
         let mut fault = errors.next().unwrap();
         fault.more.extend(errors);
         Err(fault)
+    }
+
+    pub(crate) fn check_terminal(
+        &self, draft: &Draft, strikes: &Strikes, scripts_pending: bool,
+    ) -> Result<(), Error> {
+        for node in self.nodes.iter().skip(self.acts.len()) {
+            for when in &node.times {
+                if let Err(fault) = when.resolve(strikes)
+                    && !(scripts_pending && rendom_scene::waits_for_script(when, &fault))
+                {
+                    return Err(located(fault, draft.place(&node.path)));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn waits_until_end(&self, when: &When, act: &Name) -> bool {

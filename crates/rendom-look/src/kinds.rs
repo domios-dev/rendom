@@ -995,6 +995,34 @@ pub fn check(scene: &Scene) -> Vec<Error> {
     errors
 }
 
+/// Authored tracks with a qualified name outside the scene's known targets.
+pub fn authored_track_warnings(scene: &Scene) -> Vec<Error> {
+    let known: Vec<_> = scene.looks.keys().map(Name::as_str)
+        .chain(scene.objects.iter().chain(scene.model_objects()).map(|object| object.name.as_str()))
+        .collect();
+    scene.tracks.keys().filter_map(|track| {
+        let (owner, field) = track.as_str().split_once('.')?;
+        if matches!(owner, "picture" | "film" | "wind")
+            || known.iter().any(|name| track.as_str().strip_prefix(name).is_some_and(|rest| rest.starts_with('.')))
+        {
+            return None;
+        }
+        let mut near = known.clone();
+        near.sort_by_key(|name| (edit_distance(name, owner), *name));
+        let next = if near.is_empty() {
+            "name a look or thing in the scene".into()
+        } else {
+            format!("nearest names: {}", near.into_iter().take(4).collect::<Vec<_>>().join(", "))
+        };
+        Some(Error::new(
+            Failure::NotFound,
+            "look.unknown",
+            format!("track {track} names no look or thing {owner:?} for field {field:?}"),
+            next,
+        ))
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

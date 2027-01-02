@@ -1,5 +1,5 @@
 use crate::Source;
-use mlua::{ChunkMode, Compiler, Function, Lua, MultiValue, Table, Value, VmState};
+use mlua::{ChunkMode, Compiler, Function, Lua, MultiValue, Scope, Table, Value, VmState};
 use rendom_core::{Error, Failure};
 use std::cell::Cell;
 use std::rc::Rc;
@@ -140,86 +140,122 @@ pub(crate) fn current_line(lua: &Lua) -> Option<usize> {
         .find(|&line| line > 0)
 }
 
-/// VM interruptions occur at Luau checkpoints. GC never contributes to the count.
+/// A bounded Luau machine. Each source gets its own environment and budget.
+pub struct Vm {
+    lua: Lua,
+    limits: Limits,
+}
+
+impl Vm {
+    pub fn new(untrusted: bool) -> Result<Self, Error> {
+        Self::with_limits(Limits::for_run(untrusted))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn checkpoints(&self) -> u64 {
+        self.lua.app_data_ref::<Budget>().unwrap().steps.get()
+    }
+
+    fn with_limits(limits: Limits) -> Result<Self, Error> {
+        let lua = Lua::new();
+        let init = || -> mlua::Result<()> {
+            lua.set_memory_limit(limits.memory)?;
+            limit_libraries(&lua)?;
+            lua.sandbox(true)?;
+            Ok(())
+        };
+        init().map_err(|error| refused("script.run", error.to_string()))?;
+        Ok(Self { lua, limits })
+    }
+
+    pub(crate) fn run<'env>(
+        &self,
+        source: &Source<'_>,
+        install: impl for<'scope> FnOnce(&Lua, &Table, &'scope Scope<'scope, 'env>) -> mlua::Result<()>,
+    ) -> Result<u64, Error> {
+        if source.api != 1 {
+            return Err(refused(
+                "script.api",
+                format!("script API {} is unavailable; use API 1", source.api),
+            )
+            .at(source.file, 1));
+        }
+        Work::FileBytes
+            .check(source.text.len())
+            .map_err(|error| diagnose(source, &error, 1))?;
+        Work::Files
+            .check(1)
+            .map_err(|error| diagnose(source, &error, 1))?;
+
+        let lua = &self.lua;
+        let limits = self.limits;
+        let started = Instant::now();
+        let steps = Rc::new(Cell::new(0));
+        let line = Rc::new(Cell::new(1));
+        let result = lua.scope(|scope| {
+            lua.set_app_data(Budget {
+                steps: steps.clone(),
+                limits,
+                started,
+            });
+            let env = lua.create_table()?;
+            for name in BASE {
+                env.raw_set(*name, lua.globals().get::<Value>(*name)?)?;
+            }
+            env.raw_set("math", math(&lua)?)?;
+            install(lua, &env, scope)?;
+            strict(&lua, &env, "global name")?;
+            let globals = lua.create_table()?;
+            let meta = lua.create_table()?;
+            meta.raw_set("__index", env)?;
+            meta.raw_set(
+                "__newindex",
+                lua.create_function(|_, _: MultiValue| {
+                    Err::<(), _>(mlua::Error::external(refused(
+                        "script.run",
+                        "write local before assigning a new name or declaring a function",
+                    )))
+                })?,
+            )?;
+            globals.set_metatable(Some(meta))?;
+
+            lua.set_interrupt({
+                let line = line.clone();
+                move |lua| {
+                    if let Some(here) = current_line(lua) {
+                        line.set(here);
+                    }
+                    charge(lua, 1)?;
+                    Ok(VmState::Continue)
+                }
+            });
+            lua.load(source.text)
+                .set_name(format!("@{CHUNK}"))
+                .set_mode(ChunkMode::Text)
+                .set_environment(globals)
+                .set_compiler(Compiler::new().set_optimization_level(0))
+                .exec()?;
+            if limits.wall.is_some_and(|wall| started.elapsed() >= wall) {
+                return Err(mlua::Error::external(refused(
+                    "script.too_long",
+                    "the script reached its time limit",
+                )));
+            }
+            Ok(())
+        });
+        lua.remove_interrupt();
+        result.map_err(|error| diagnose(source, &error, line.get()))?;
+        Ok(steps.get())
+    }
+}
+
+#[cfg(any(feature = "edit", test))]
 pub(crate) fn run(
     source: &Source<'_>,
     limits: Limits,
     install: impl FnOnce(&Lua, &Table) -> mlua::Result<()>,
 ) -> Result<u64, Error> {
-    if source.api != 1 {
-        return Err(refused(
-            "script.api",
-            format!("script API {} is unavailable; use API 1", source.api),
-        )
-        .at(source.file, 1));
-    }
-    Work::FileBytes
-        .check(source.text.len())
-        .map_err(|error| diagnose(source, &error, 1))?;
-    Work::Files
-        .check(1)
-        .map_err(|error| diagnose(source, &error, 1))?;
-
-    let started = Instant::now();
-    let steps = Rc::new(Cell::new(0));
-    let line = Rc::new(Cell::new(1));
-    let execute = || -> mlua::Result<()> {
-        let lua = Lua::new();
-        lua.set_memory_limit(limits.memory)?;
-        lua.set_app_data(Budget {
-            steps: steps.clone(),
-            limits,
-            started,
-        });
-        limit_libraries(&lua)?;
-        lua.sandbox(true)?;
-        let env = lua.create_table()?;
-        for name in BASE {
-            env.raw_set(*name, lua.globals().get::<Value>(*name)?)?;
-        }
-        env.raw_set("math", math(&lua)?)?;
-        install(&lua, &env)?;
-        strict(&lua, &env, "global name")?;
-        let scope = lua.create_table()?;
-        let meta = lua.create_table()?;
-        meta.raw_set("__index", env)?;
-        meta.raw_set(
-            "__newindex",
-            lua.create_function(|_, _: MultiValue| {
-                Err::<(), _>(mlua::Error::external(refused(
-                    "script.run",
-                    "write local before assigning a new name or declaring a function",
-                )))
-            })?,
-        )?;
-        scope.set_metatable(Some(meta))?;
-
-        lua.set_interrupt({
-            let line = line.clone();
-            move |lua| {
-                if let Some(here) = current_line(lua) {
-                    line.set(here);
-                }
-                charge(lua, 1)?;
-                Ok(VmState::Continue)
-            }
-        });
-        lua.load(source.text)
-            .set_name(format!("@{CHUNK}"))
-            .set_mode(ChunkMode::Text)
-            .set_environment(scope)
-            .set_compiler(Compiler::new().set_optimization_level(0))
-            .exec()?;
-        if limits.wall.is_some_and(|wall| started.elapsed() >= wall) {
-            return Err(mlua::Error::external(refused(
-                "script.too_long",
-                "the script reached its time limit",
-            )));
-        }
-        Ok(())
-    };
-    execute().map_err(|error| diagnose(source, &error, line.get()))?;
-    Ok(steps.get())
+    Vm::with_limits(limits)?.run(source, |lua, env, _| install(lua, env))
 }
 
 fn limit_libraries(lua: &Lua) -> mlua::Result<()> {
@@ -345,7 +381,7 @@ fn script_lines(text: &str) -> impl Iterator<Item = u32> {
     })
 }
 
-fn diagnose(source: &Source<'_>, error: &mlua::Error, mut line: usize) -> Error {
+pub(crate) fn diagnose(source: &Source<'_>, error: &mlua::Error, mut line: usize) -> Error {
     let mut cause = error;
     let mut trace = Vec::new();
     while let mlua::Error::CallbackError {
@@ -381,7 +417,10 @@ fn diagnose(source: &Source<'_>, error: &mlua::Error, mut line: usize) -> Error 
     if let Some(&first) = trace.first() {
         line = first as usize;
     }
-    let mut failure = failure.at(source.file, line.max(1).try_into().unwrap_or(u32::MAX));
+    let mut failure = failure;
+    if failure.place.is_none() {
+        failure = failure.at(source.file, line.max(1).try_into().unwrap_or(u32::MAX));
+    }
     for call in trace.into_iter().skip(1) {
         if call as usize != line
             && !failure
