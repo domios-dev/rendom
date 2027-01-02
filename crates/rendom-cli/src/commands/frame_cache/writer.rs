@@ -2,9 +2,8 @@ use super::disk::{Disk, Inventory, Kind};
 use super::raster::{Pixels, Raster};
 use rendom_core::Digest;
 use rendom_image::{ColorSpace, Frame, PixelFormat};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 enum Job {
@@ -24,29 +23,80 @@ enum Job {
 
 struct Queued {
     bytes: u64,
+    preview: bool,
     job: Job,
+}
+
+#[derive(Default)]
+pub(crate) struct Pending {
+    bytes: u64,
+    picture: bool,
+    preview: bool,
+}
+
+impl Pending {
+    fn slot(&mut self, preview: bool) -> &mut bool {
+        if preview {
+            &mut self.preview
+        } else {
+            &mut self.picture
+        }
+    }
+
+    fn claim(&mut self, bytes: u64, limit: u64, interactive: bool, preview: bool) -> bool {
+        let Some(total) = self.bytes.checked_add(bytes).filter(|used| *used <= limit) else {
+            return false;
+        };
+        if interactive {
+            let slot = self.slot(preview);
+            if *slot {
+                return false;
+            }
+            *slot = true;
+        }
+        self.bytes = total;
+        true
+    }
+
+    fn release(&mut self, bytes: u64, interactive: bool, preview: bool) {
+        self.bytes -= bytes;
+        if interactive {
+            *self.slot(preview) = false;
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct Publisher {
     send: Sender<Queued>,
-    queued_bytes: Arc<AtomicU64>,
+    pending: Arc<Mutex<Pending>>,
     limit: u64,
+    interactive: bool,
 }
 
 impl Publisher {
-    fn push(&self, bytes: u64, job: impl FnOnce() -> Job) {
-        if self
-            .queued_bytes
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes).filter(|used| *used <= self.limit)
-            })
-            .is_err()
+    fn push(&self, bytes: u64, preview: bool, job: impl FnOnce() -> Job) {
+        if !self
+            .pending
+            .lock()
+            .unwrap()
+            .claim(bytes, self.limit, self.interactive, preview)
         {
             return;
         }
-        if self.send.send(Queued { bytes, job: job() }).is_err() {
-            self.queued_bytes.fetch_sub(bytes, Ordering::Release);
+        if self
+            .send
+            .send(Queued {
+                bytes,
+                preview,
+                job: job(),
+            })
+            .is_err()
+        {
+            self.pending
+                .lock()
+                .unwrap()
+                .release(bytes, self.interactive, preview);
         }
     }
 
@@ -69,7 +119,7 @@ impl Publisher {
         };
         let size = image.size();
         let key = Digest(key.try_into().expect("resume digest size"));
-        self.push((rgb.len() * 2) as u64, || {
+        self.push((rgb.len() * 2) as u64, false, || {
             Job::Film(key, [size.width, size.height], rgb.to_vec())
         });
     }
@@ -84,18 +134,49 @@ pub struct Writer {
 
 impl Writer {
     pub fn start(disk: Disk, scene: Digest, shot_buffer: u64) -> Option<Self> {
+        Self::with_budget(disk, scene, shot_buffer, None)
+    }
+
+    /// Bound the backlog across all scene revisions. A queued thumbnail
+    /// uses a separate slot so it cannot starve the frame being shown.
+    pub(crate) fn start_interactive(
+        disk: Disk,
+        scene: Digest,
+        shot_buffer: u64,
+        pending: Arc<Mutex<Pending>>,
+    ) -> Option<Self> {
+        Self::with_budget(disk, scene, shot_buffer, Some(pending))
+    }
+
+    fn with_budget(
+        disk: Disk,
+        scene: Digest,
+        shot_buffer: u64,
+        pending: Option<Arc<Mutex<Pending>>>,
+    ) -> Option<Self> {
         if disk.limit == 0 {
             return None;
         }
         let limit = shot_buffer.max(256 * 1024 * 1024).min(disk.limit);
         let (send, jobs) = mpsc::channel::<Queued>();
         let (report, inventory) = mpsc::sync_channel(1);
-        let queued_bytes = Arc::new(AtomicU64::new(0));
-        let queued = queued_bytes.clone();
+        let interactive = pending.is_some();
+        let pending = pending.unwrap_or_default();
+        let queued = Arc::clone(&pending);
         let thread = thread::Builder::new()
             .name("rendom frame cache disk".into())
             .spawn(move || {
-                while let Ok(Queued { bytes, job }) = jobs.recv() {
+                let write = if interactive {
+                    Disk::write_playback
+                } else {
+                    Disk::write
+                };
+                while let Ok(Queued {
+                    bytes,
+                    preview,
+                    job,
+                }) = jobs.recv()
+                {
                     match job {
                         Job::Close => break,
                         Job::Native {
@@ -109,15 +190,15 @@ impl Writer {
                             // Persist the compact showing form and tiny preview first so the
                             // whole shot stays fast after reopen, then keep full forms while
                             // the disk budget lasts.
-                            let _ = disk.write(scene, key, showing_kind, &showing);
-                            let _ = disk.write(scene, key, Kind::Preview, &preview);
-                            let _ = disk.write(scene, key, full_kind, &full);
+                            let _ = write(&disk, scene, key, showing_kind, &showing);
+                            let _ = write(&disk, scene, key, Kind::Preview, &preview);
+                            let _ = write(&disk, scene, key, full_kind, &full);
                         }
                         Job::Showing(key, showing_kind, showing) => {
-                            let _ = disk.write(scene, key, showing_kind, &showing);
+                            let _ = write(&disk, scene, key, showing_kind, &showing);
                         }
                         Job::Preview(key, preview) => {
-                            let _ = disk.write(scene, key, Kind::Preview, &preview);
+                            let _ = write(&disk, scene, key, Kind::Preview, &preview);
                         }
                         Job::Film(key, size, rgb) => {
                             if let Some(len) = Pixels::Rgba16.length(size) {
@@ -129,8 +210,9 @@ impl Writer {
                                     rgba.extend_from_slice(&[255, 255]);
                                 }
                                 if let Ok(picture) = Raster::new(size, Pixels::Rgba16, rgba) {
-                                    let _ = disk.write(scene, key, Kind::Final, &picture);
-                                    let _ = disk.write(
+                                    let _ = write(&disk, scene, key, Kind::Final, &picture);
+                                    let _ = write(
+                                        &disk,
                                         scene,
                                         key,
                                         Kind::Preview,
@@ -140,7 +222,7 @@ impl Writer {
                             }
                         }
                     }
-                    queued.fetch_sub(bytes, Ordering::Release);
+                    queued.lock().unwrap().release(bytes, interactive, preview);
                     if let Ok(kept) = disk.inventory(scene) {
                         let _ = report.try_send(kept);
                     }
@@ -149,8 +231,9 @@ impl Writer {
             .ok()?;
         let publisher = Publisher {
             send,
-            queued_bytes,
+            pending,
             limit,
+            interactive,
         };
         Some(Self {
             send: Some(publisher),
@@ -174,7 +257,7 @@ impl Writer {
     ) {
         if let Some(send) = &self.send {
             let bytes = (full.data.len() + showing.data.len() + preview.data.len()) as u64;
-            send.push(bytes, || Job::Native {
+            send.push(bytes, false, || Job::Native {
                 key,
                 full_kind,
                 full,
@@ -187,7 +270,7 @@ impl Writer {
 
     pub fn showing(&self, key: Digest, showing_kind: Kind, showing: Raster) {
         if let Some(send) = &self.send {
-            send.push(showing.data.len() as u64, || {
+            send.push(showing.data.len() as u64, false, || {
                 Job::Showing(key, showing_kind, showing)
             });
         }
@@ -195,7 +278,9 @@ impl Writer {
 
     pub fn preview(&self, key: Digest, preview: Raster) {
         if let Some(send) = &self.send {
-            send.push(preview.data.len() as u64, || Job::Preview(key, preview));
+            send.push(preview.data.len() as u64, true, || {
+                Job::Preview(key, preview)
+            });
         }
     }
 
@@ -207,11 +292,78 @@ impl Writer {
         if let Some(send) = self.send.take() {
             let _ = send.send.send(Queued {
                 bytes: 0,
+                preview: false,
                 job: Job::Close,
             });
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::OpenOptions;
+
+    #[test]
+    fn closing_after_reload_drains_only_one_interactive_capture() {
+        let folder = tempfile::tempdir().unwrap();
+        let disk = Disk {
+            root: folder.path().to_owned(),
+            limit: 1_000_000,
+        };
+        let scene = Digest::of(b"scene");
+        let revised = Digest::of(b"revised scene");
+        let before = Digest::of(b"before");
+        let after = Digest::of(b"after");
+        let pending = Arc::new(Mutex::new(Pending::default()));
+        let old = Writer::start_interactive(disk.clone(), scene, 0, Arc::clone(&pending)).unwrap();
+        let new =
+            Writer::start_interactive(disk.clone(), revised, 0, Arc::clone(&pending)).unwrap();
+
+        // Delay the first write without racing a sleep against the worker.
+        let cache_lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(folder.path().join("cache.lock"))
+            .unwrap();
+        cache_lock.lock().unwrap();
+        let raster = Raster::new([2, 1], Pixels::Rgba8, vec![1; 8]).unwrap();
+        let thumb = Digest::of(b"thumb");
+        old.preview(
+            thumb,
+            Raster::new([2, 1], Pixels::Rgb8, vec![1; 6]).unwrap(),
+        );
+        old.showing(before, Kind::ShowingQuick, raster.clone());
+        new.showing(after, Kind::ShowingQuick, raster);
+        let admitted = pending.lock().unwrap().bytes;
+        let (closed, done) = mpsc::channel();
+        let retiring = thread::spawn(move || {
+            new.finish();
+            let _ = closed.send(());
+        });
+        let closed_while_disk_busy = done.recv_timeout(std::time::Duration::from_secs(2)).is_ok();
+        drop(cache_lock);
+
+        old.finish();
+        retiring.join().unwrap();
+        assert!(
+            closed_while_disk_busy,
+            "the second writer waited for a capture it should not admit"
+        );
+        assert_eq!(
+            admitted, 14,
+            "a thumbnail and one capture may be pending across all scene revisions"
+        );
+        // The lock and admission checks also run when disk space is below the write floor.
+        if fs2::available_space(folder.path()).unwrap_or(0) >= super::super::disk::MIN_FREE + 1024 {
+            assert!(disk.read(scene, thumb, Kind::Preview).is_some());
+            assert!(disk.read(scene, before, Kind::ShowingQuick).is_some());
+        }
+        assert!(disk.read(revised, after, Kind::ShowingQuick).is_none());
+        assert_eq!(pending.lock().unwrap().bytes, 0);
     }
 }

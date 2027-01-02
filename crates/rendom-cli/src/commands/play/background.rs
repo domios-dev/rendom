@@ -2,7 +2,7 @@ use super::frame_store::{Location, Picture, THUMB_WIDTH, Thumbnail};
 use crate::commands::cache::disk::{Inventory, Kind as DiskKind};
 use crate::commands::cache::raster::{Form, Pixels, Raster, for_view, showing_size};
 use crate::commands::cache::settings::{Settings, disk_for_scene};
-use crate::commands::cache::writer::Writer;
+use crate::commands::cache::writer::{Pending, Writer};
 use rendom_core::{Digest, Error, Failure};
 use rendom_gpu::{Buffer, Device, Format, Image, ImageDesc, Memory};
 use rendom_render::{Cache, Film, PictureOut, Quality, Renderer, View, Way};
@@ -166,7 +166,12 @@ pub(super) struct Background {
 }
 
 impl Background {
-    pub fn new(gpu: Device, cache: Arc<Mutex<Cache>>, setup: Setup) -> Result<Self, Error> {
+    pub fn new(
+        gpu: Device,
+        cache: Arc<Mutex<Cache>>,
+        setup: Setup,
+        disk_pending: Arc<Mutex<Pending>>,
+    ) -> Result<Self, Error> {
         let (work, requests) = mpsc::sync_channel::<Request>(1);
         let (send, complete) = mpsc::channel();
         let (update, updates) = mpsc::channel();
@@ -226,9 +231,9 @@ impl Background {
                 let final_ready = setup.quality_name == Quality::FILM;
                 let full_disk_kind = DiskKind::full(final_ready);
                 let showing_disk_kind = DiskKind::showing(final_ready);
-                let writer = disk
-                    .as_ref()
-                    .and_then(|(disk, scene)| Writer::start(disk.clone(), *scene, memory_limit));
+                let writer = disk.as_ref().and_then(|(disk, scene)| {
+                    Writer::start_interactive(disk.clone(), *scene, memory_limit, disk_pending)
+                });
                 if update
                     .send(Update::Initialized {
                         keys: keys.clone(),
@@ -595,7 +600,7 @@ impl Background {
                 }
                 // Finish accepted cache writes even if the window or receiver has gone.
                 if let Some(writer) = writer {
-                    writer.finish();
+                    super::trace::close("frame-cache disk writer", || writer.finish());
                 }
                 if !super::play_exiting()
                     && let Some((disk, scene)) = disk
