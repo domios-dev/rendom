@@ -13,7 +13,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 #[test]
-#[ignore = "uses the card for pool vertex readback and ray masks"]
 fn pool_card_vertices_and_rays_match_the_query() {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rendom-solid/tests/fixtures");
     let mut scene = Scene::load_file(folder.join("scene.json")).unwrap();
@@ -25,7 +24,7 @@ fn pool_card_vertices_and_rays_match_the_query() {
     pool.size = [7.03, 4.12, 1.0];
     pool.build = Build::Water {
         waves: 0.17,
-        length: 1.0,
+        length: 1.2,
         wind: 19.0,
         cell: Some(0.13),
         bed: None,

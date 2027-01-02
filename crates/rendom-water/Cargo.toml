@@ -11,3 +11,4 @@ repository.workspace = true
 rendom-core = { path = "../rendom-core" }
 rendom-scene = { path = "../rendom-scene" }
 rendom-solid = { path = "../rendom-solid" }
+wide = "1.8"

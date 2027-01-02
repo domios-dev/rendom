@@ -657,7 +657,10 @@ fn probe_water(words: &Words, place: &str) -> Answer {
     let tick = moment(at, Some(film.time))?.resolve(&film.time.strikes)?;
     let water = Water::prepare(film, &pool)?;
     let surface = water.at(place, tick).map(|surface| {
-        json!({"height_m": surface.height, "normal": surface.up, "depth_m": surface.depth})
+        json!({
+            "height_m": surface.height, "normal": surface.up, "depth_m": surface.depth,
+            "velocity_m_s": surface.velocity,
+        })
     });
     Ok((json!({"pool": pool, "tick": tick.0, "place_m": place, "surface": surface}), Vec::new()))
 }

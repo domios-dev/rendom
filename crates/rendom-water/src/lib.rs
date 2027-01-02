@@ -5,6 +5,7 @@ use rendom_core::{Digest, Error, Failure, Name, Tick};
 use rendom_scene::{Build, Film, Object};
 use rendom_solid::NamedRest;
 use std::f64::consts::TAU;
+use wide::f32x4;
 
 const MAX_CELLS: u32 = 512;
 const DEFAULT_CELL: f32 = 0.1;
@@ -15,8 +16,10 @@ pub struct Surface {
     pub height: f32,
     /// Upward normal of the triangle under the query.
     pub up: Vec3,
-    /// Vertical water column in metres.
+    /// Vertical water column in metres. Zero means this triangle is dry here.
     pub depth: f32,
+    /// Vertical velocity of the rendered triangle at this XY, in metres per second.
+    pub velocity: f32,
 }
 
 /// One harmonic ready for evaluation in the local XY axes of the grid.
@@ -25,6 +28,30 @@ pub struct Wave {
     pub across: [f32; 2],
     pub amplitude: f32,
     pub phase: f32,
+    speed: f32,
+}
+
+struct WaveBatch {
+    x: f32x4,
+    y: f32x4,
+    phase: f32x4,
+    amplitude: f32x4,
+    speed: f32x4,
+}
+
+impl WaveBatch {
+    fn new(waves: &[Wave]) -> Self {
+        let pack = |component: fn(&Wave) -> f32| f32x4::from_array([
+            component(&waves[0]), component(&waves[1]), component(&waves[2]), component(&waves[3]),
+        ]);
+        Self {
+            x: pack(|wave| wave.across[0]),
+            y: pack(|wave| wave.across[1]),
+            phase: pack(|wave| wave.phase),
+            amplitude: pack(|wave| wave.amplitude),
+            speed: pack(|wave| wave.speed),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -119,20 +146,22 @@ impl Grid {
         })
     }
 
-    fn overlaps(&self, other: &Self) -> bool {
+    fn overlaps(&self, other: &Object) -> bool {
         let axes = |[x, y]: [f32; 2]| [[x, y], [-y, x]];
         let a = axes(self.turn);
-        let b = axes(other.turn);
+        let (sin, cos) = other.yaw.to_radians().sin_cos();
+        let b = axes([cos, sin]);
         let delta = [
-            other.centre[0] - self.centre[0],
-            other.centre[1] - self.centre[1],
+            other.at[0] - self.centre[0],
+            other.at[1] - self.centre[1],
         ];
+        let other_size = [other.size[0], other.size[1]];
         a.into_iter().chain(b).all(|axis| {
             let projected = |axes: [[f32; 2]; 2], size: [f32; 2]| {
                 0.5 * (size[0] * dot_xy(axes[0], axis).abs()
                     + size[1] * dot_xy(axes[1], axis).abs())
             };
-            dot_xy(delta, axis).abs() < projected(a, self.size) + projected(b, other.size)
+            dot_xy(delta, axis).abs() < projected(a, self.size) + projected(b, other_size)
         })
     }
 }
@@ -141,11 +170,29 @@ pub struct Water {
     grid: Grid,
     waves: [Harmonic; WAVE_COUNT],
     bed: Vec<f32>,
+    exact_bed: Option<NamedRest>,
+    fallback_bed: f32,
+    crest: f32,
     bed_digest: Digest,
 }
 
 impl Water {
     pub fn prepare(film: Film<'_>, pool: &Name) -> Result<Self, Error> {
+        let mut water = Self::validated(film, pool)?;
+        let [width, length] = water.grid.cells;
+        water.bed = (0..=length)
+            .flat_map(|y| (0..=width).map(move |x| (x, y)))
+            .map(|(x, y)| water.bed_at(water.grid.world_xy(water.grid.local_corner(x, y))))
+            .collect();
+        Ok(water)
+    }
+
+    /// Check the same authoring and bed constraints as preparation, without sampling the grid.
+    pub fn validate(film: Film<'_>, pool: &Name) -> Result<(), Error> {
+        Self::validated(film, pool).map(|_| ())
+    }
+
+    fn validated(film: Film<'_>, pool: &Name) -> Result<Self, Error> {
         let Some(object) = film.scene.object(pool.as_str()) else {
             return Err(Error::new(
                 Failure::Refused,
@@ -187,10 +234,10 @@ impl Water {
         }
         let grid = Grid::new(object, cell)?;
         for other in &film.scene.objects {
-            if let Build::Water { cell, .. } = other.build
+            if matches!(other.build, Build::Water { .. })
                 && other.name != object.name
                 && !other.hidden
-                && grid.overlaps(&Grid::new(other, cell)?)
+                && grid.overlaps(other)
             {
                 return Err(refuse(
                     "water.overlap",
@@ -200,15 +247,30 @@ impl Water {
                 ));
             }
         }
-        let wave_set = harmonics(object, waves, length, wind)?;
-        let bed = sample_bed(film, object, &grid, bed.as_ref())?;
-        let bytes: Vec<_> = bed.iter().flat_map(|z| z.to_le_bytes()).collect();
+        let wave_set = harmonics(object, &grid, waves, length, wind)?;
+        let exact_bed = prepare_bed(film, object, bed.as_ref())?;
+        let fallback_bed = object.at[2] - 0.5 * object.size[2];
+        let crest = (grid.centre[2] + waves * (1.0 + 8.0 * f32::EPSILON)).next_up();
+        let geometry = exact_bed.as_ref().map(NamedRest::digest);
+        let bed_digest = Digest::of_parts([
+            ("bed", geometry.as_ref().map_or(&[][..], |digest| &digest.0)),
+            ("bottom", fallback_bed.to_le_bytes().as_slice()),
+            ("crest", crest.to_le_bytes().as_slice()),
+        ]);
         Ok(Self {
             grid,
             waves: wave_set,
-            bed,
-            bed_digest: Digest::of(&bytes),
+            bed: Vec::new(),
+            exact_bed,
+            fallback_bed,
+            crest,
+            bed_digest,
         })
+    }
+
+    fn bed_at(&self, place: [f32; 2]) -> f32 {
+        self.exact_bed.as_ref().and_then(|bed| bed.height(place, self.crest))
+            .unwrap_or(self.fallback_bed)
     }
 
     pub fn grid(&self) -> &Grid {
@@ -226,14 +288,25 @@ impl Water {
 
     /// Reduce the temporal phase on the CPU before converting it to the card's precision.
     pub fn waves_at(&self, tick: Tick) -> [Wave; WAVE_COUNT] {
+        let seconds = tick.seconds();
         self.waves.map(|wave| Wave {
             across: wave.across,
             amplitude: wave.amplitude,
-            phase: (wave.offset - wave.speed * tick.seconds()).rem_euclid(TAU) as f32,
+            phase: (wave.offset - wave.speed * seconds).rem_euclid(TAU) as f32,
+            speed: wave.speed as f32,
         })
     }
 
     pub fn at(&self, place: [f32; 2], tick: Tick) -> Option<Surface> {
+        self.sample(place, || self.waves_at(tick))
+    }
+
+    /// Ask several places with the phases already reduced for this tick.
+    pub fn at_with_waves(&self, place: [f32; 2], waves: &[Wave; WAVE_COUNT]) -> Option<Surface> {
+        self.sample(place, || *waves)
+    }
+
+    fn sample(&self, place: [f32; 2], waves: impl FnOnce() -> [Wave; WAVE_COUNT]) -> Option<Surface> {
         let grid = self.grid;
         let [cosine, sine] = grid.turn;
         let [x, y] = std::array::from_fn(|axis| place[axis] - grid.centre[axis]);
@@ -242,13 +315,18 @@ impl Water {
             x * cosine + y * sine + width * 0.5,
             -x * sine + y * cosine + length * 0.5,
         ];
+        let coordinate = place.into_iter().chain(grid.centre[..2].iter().copied())
+            .map(f32::abs).fold(0.0, f32::max);
+        let rim = (coordinate - coordinate.next_down())
+            + 4.0 * f32::EPSILON * width.max(length);
         if !local
             .into_iter()
             .zip(grid.size)
-            .all(|(p, size)| (0.0..=size).contains(&p))
+            .all(|(p, size)| p.is_finite() && (-rim..=size + rim).contains(&p))
         {
             return None;
         }
+        let local = std::array::from_fn::<_, 2, _>(|axis| local[axis].clamp(0.0, grid.size[axis]));
         let across = grid.cells[0];
         let [x, y] = std::array::from_fn(|axis| {
             ((local[axis] / grid.cell) as u32).min(grid.cells[axis] - 1)
@@ -263,8 +341,12 @@ impl Water {
         } else {
             ([d, c, b], [u + v - 1.0, 1.0 - u, 1.0 - v])
         };
-        let waves = self.waves_at(tick);
-        let points = corners.map(|corner| self.vertex(corner, &waves));
+        let waves = waves();
+        let batches = std::array::from_fn::<_, { WAVE_COUNT / 4 }, _>(|i| {
+            WaveBatch::new(&waves[i * 4..i * 4 + 4])
+        });
+        let samples = corners.map(|corner| self.vertex_sample(corner, &batches));
+        let points = samples.map(|(point, _)| point);
         let interpolate = |values: [f32; 3]| {
             values
                 .into_iter()
@@ -273,9 +355,10 @@ impl Water {
                 .sum::<f32>()
         };
         let height = interpolate(points.map(|point| point[2]));
-        let depth = height - interpolate(corners.map(|corner| self.bed[corner as usize]));
+        let depth = (height - self.bed_at(place)).max(0.0);
         let up = normalize(cross(sub(points[1], points[0]), sub(points[2], points[0])));
-        (depth > 0.0).then_some(Surface { height, up, depth })
+        let velocity = interpolate(samples.map(|(_, velocity)| velocity));
+        Some(Surface { height, up, depth, velocity })
     }
 
     pub fn vertex(&self, corner: u32, waves: &[Wave]) -> Vec3 {
@@ -287,6 +370,26 @@ impl Water {
             .map(|wave| wave.amplitude * (dot_xy(wave.across, local) + wave.phase).sin())
             .sum::<f32>();
         [x, y, self.grid.centre[2] + offset]
+    }
+
+    fn vertex_sample(&self, corner: u32, waves: &[WaveBatch; WAVE_COUNT / 4]) -> (Vec3, f32) {
+        let stride = self.grid.cells[0] + 1;
+        let [u, v] = self.grid.local_corner(corner % stride, corner / stride);
+        let [x, y] = self.grid.world_xy([u, v]);
+        let mut offset = 0.0;
+        let mut velocity = 0.0;
+        for batch in waves {
+            let phase = batch.x * f32x4::splat(u) + batch.y * f32x4::splat(v) + batch.phase;
+            let (sin, cos) = phase.sin_cos();
+            let heights = (batch.amplitude * sin).to_array();
+            let speeds = (batch.amplitude * batch.speed * cos).to_array();
+            // Accumulate in the same order as the shader, including across batches.
+            for lane in 0..4 {
+                offset += heights[lane];
+                velocity -= speeds[lane];
+            }
+        }
+        ([x, y, self.grid.centre[2] + offset], velocity)
     }
 }
 
@@ -302,6 +405,7 @@ fn dot_xy(a: [f32; 2], b: [f32; 2]) -> f32 {
 
 fn harmonics(
     object: &Object,
+    grid: &Grid,
     height: f32,
     length: f32,
     wind: f32,
@@ -318,6 +422,16 @@ fn harmonics(
             object,
             "has invalid waves",
             "use a finite nonnegative height, positive wavelength and finite wind direction",
+        ));
+    }
+    // The harmonics range down to one quarter of the longest wavelength.
+    let largest_cell = length * 0.125;
+    if height > 0.0 && grid.cell > largest_cell {
+        return Err(refuse(
+            "water.short_wave",
+            object,
+            "has a wave shorter than two grid cells",
+            format!("set build.cell to at most {largest_cell} metres or increase build.length"),
         ));
     }
     let norm = (0..WAVE_COUNT)
@@ -345,23 +459,20 @@ fn externally_moved(film: Film<'_>, object: &Object) -> bool {
             .is_some_and(|rows| rows.shots.values().any(|shot| shot.has_body(&object.name)))
 }
 
-fn sample_bed(
+fn prepare_bed(
     film: Film<'_>,
     pool: &Object,
-    grid: &Grid,
     name: Option<&Name>,
-) -> Result<Vec<f32>, Error> {
-    let [width, length] = grid.cells;
-    let fallback = pool.at[2] - 0.5 * pool.size[2];
+) -> Result<Option<NamedRest>, Error> {
     let Some(name) = name else {
-        return Ok(vec![fallback; ((width + 1) * (length + 1)) as usize]);
+        return Ok(None);
     };
     let bed = NamedRest::prepare(film, name).map_err(|error| match error.code.as_str() {
         "solid.moves" => refuse(
             "water.bed_moves",
             pool,
-            format!("has a moving bed {name}"),
-            "name a stationary rigid bed",
+            format!("needs a fixed bed from tick zero, but {name} has motion or authored geometry changes"),
+            error.next,
         ),
         "solid.unknown" | "solid.cannot" => refuse(
             "water.bed",
@@ -371,14 +482,7 @@ fn sample_bed(
         ),
         _ => error,
     })?;
-    let mut depths = Vec::with_capacity(((width + 1) * (length + 1)) as usize);
-    for y in 0..=length {
-        for x in 0..=width {
-            let place = grid.world_xy(grid.local_corner(x, y));
-            depths.push(bed.height(place).unwrap_or(fallback));
-        }
-    }
-    Ok(depths)
+    Ok(Some(bed))
 }
 
 fn refuse(

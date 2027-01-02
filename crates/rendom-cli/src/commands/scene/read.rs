@@ -3,12 +3,12 @@
 use crate::commands::words::{Words, file, of_store, tidy};
 use crate::commands::{moment, read_scene_revision};
 use crate::load::Laid;
-use rendom_core::{Error, Failure, Name};
+use rendom_core::{Error, Failure, FilmTime, FrameRate, Name, Tick};
 use rendom_layout::{
     FindQuery, NearFilter, ObjectSummary, find_in_layout, nearest_names, object_world_box,
     project_boxes_camera, summarize, world_box_aabb,
 };
-use rendom_scene::{WorldBox, state_at};
+use rendom_scene::{Build, Film, WorldBox, state_at};
 use rendom_store::SceneStore;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -69,6 +69,20 @@ pub fn check(words: &Words) -> Answer {
     if let Some(time) = &time {
         errors.extend(laid.solved.scene.check_awaiting_acts(time));
     }
+    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let timeless = FilmTime { rate: FrameRate::new(24, 1)?, end: Tick(0), strikes: Default::default() };
+    let film = Film {
+        scene: &laid.solved.scene,
+        folder,
+        time: time.as_ref().unwrap_or(&timeless),
+        rows: None,
+    };
+    errors.extend(film.scene.objects.iter().filter_map(|object| {
+        if object.hidden || !matches!(object.build, Build::Water { .. }) {
+            return None;
+        }
+        rendom_water::Water::validate(film, &object.name).err()
+    }));
     let field_warning = crate::commands::speed::solid_field_warning(&laid.solved.scene, &path);
     if let Some(error) = Error::all(errors) {
         if let Some(warning) = field_warning {
@@ -76,7 +90,6 @@ pub fn check(words: &Words) -> Answer {
         }
         return Err(error);
     }
-    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
     let warnings: Vec<Value> = report
         .warnings
         .into_iter()

@@ -2103,6 +2103,7 @@ dependencies = [
  "rendom-core",
  "rendom-scene",
  "rendom-solid",
+ "wide",
 ]
 
 [[package]]

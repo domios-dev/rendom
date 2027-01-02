@@ -135,7 +135,8 @@ pub struct NamedRest {
     space: WorldBox,
     mesh: Option<Triangles>,
     top: f32,
-    span: f32,
+    bottom: f32,
+    digest: Digest,
 }
 
 impl NamedRest {
@@ -145,8 +146,8 @@ impl NamedRest {
             return Err(cannot(name));
         }
         let moves = || Error::new(
-            Failure::Refused, "solid.moves", format!("\"{name}\" moves during the film"),
-            "name a stationary rigid object",
+            Failure::Refused, "solid.moves", format!("\"{name}\" needs one fixed shape from tick zero"),
+            "name a stationary rigid object with no authored birth or motion",
         );
         if !object.keys.is_empty()
             || film.scene.acts.iter().any(|act| act.who == *name && !matches!(act.deed, rendom_scene::Deed::LookAt { .. }))
@@ -154,19 +155,19 @@ impl NamedRest {
         {
             return Err(moves());
         }
-        let mesh = match &object.build {
+        let (mesh, source) = match &object.build {
             Build::Solid { extra, operators } => {
                 if !extra.columns.is_empty() || !operators.nodes.is_empty() {
                     return Err(moves());
                 }
-                None
+                (None, None)
             }
             Build::Mesh { file, digest, extra, operators, ticks, hang, .. } => {
                 if !extra.columns.is_empty() || !operators.nodes.is_empty() || !ticks.is_empty() || hang.is_some() {
                     return Err(moves());
                 }
                 let bytes = checked_mesh(film.folder, file, *digest, name)?;
-                Some(Triangles::new(Mesh::of(&bytes)?).ok_or_else(moves)?)
+                (Some(Triangles::new(Mesh::of(&bytes)?).ok_or_else(moves)?), Some(*digest))
             }
             _ => return Err(cannot(name)),
         };
@@ -177,22 +178,35 @@ impl NamedRest {
         let heights = space.corners().map(|corner| corner[2]);
         let top = heights.into_iter().fold(f32::NEG_INFINITY, f32::max);
         let bottom = heights.into_iter().fold(f32::INFINITY, f32::min);
-        Ok(Self { space, mesh, top, span: top - bottom })
+        let pose: Vec<_> = space.middle.into_iter().chain(space.size).chain(space.turn)
+            .flat_map(f32::to_le_bytes).collect();
+        let digest = Digest::of_parts([
+            ("pose", pose.as_slice()),
+            ("mesh", source.as_ref().map_or(&[][..], |digest| &digest.0)),
+        ]);
+        Ok(Self { space, mesh, top, bottom, digest })
     }
 
-    /// Highest surface of this object along the vertical line through world XY.
-    pub fn height(&self, place: [f32; 2]) -> Option<f32> {
-        let base = [place[0], place[1], self.top];
-        let lift = precision(base).max(0.0001);
-        let top = self.top + lift;
-        let ray = Ray::new([place[0], place[1], top].into(), [0.0, 0.0, -1.0].into());
+    pub fn digest(&self) -> Digest {
+        self.digest
+    }
+
+    /// First bed below the query ceiling. An origin inside closed stone returns the ceiling itself.
+    pub fn height(&self, place: [f32; 2], ceiling: f32) -> Option<f32> {
+        let above = self.top + precision([place[0], place[1], self.top]);
+        let start = ceiling.min(above);
+        if start < self.bottom {
+            return None;
+        }
+        let ray = Ray::new([place[0], place[1], start].into(), [0.0, 0.0, -1.0].into());
         let ray = local_ray(&ray, self.space);
-        let most = self.span + 2.0 * lift;
+        let most = (start - self.bottom).next_up();
         let hit = match &self.mesh {
             Some(mesh) => mesh.ray(&ray, most, self.space, What::Walls),
             None => box_ray(&ray, most, self.space, What::Walls),
         }?;
-        Some(top - hit.share)
+        // A downward ray first leaving a closed surface began inside it.
+        Some(if hit.up[2] < 0.0 { start } else { start - hit.share })
     }
 }
 

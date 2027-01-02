@@ -16,15 +16,17 @@ rendom frame --at 1 --quality fast --out out/water.png
 {"ok": true, "command": "frame", "data": {"check": {"verdict": "pass"}}}
 ```
 
-Ask the same moment with `rendom probe pool --at 1 --place 0,0`. The answer gives the surface in metres and the upward normal in world space. Outside the pool or where the bed is dry, the surface is null.
+Ask the same moment with `rendom probe pool --at 1 --place 0,0`. The answer gives the height, upward normal, depth and vertical velocity of the triangle there. A dry triangle has zero depth. Outside the footprint the surface is null.
 
 ## Five values
 
 - `at.z` sets the still water level. The width, length and yaw of the pool box set its footprint.
 - `waves` is the maximum vertical offset in metres. `length` is the longest wavelength in metres.
 - `wind` is the direction in degrees, counterclockwise from world +X.
-- `cell` sets grid spacing in metres, 0.1 by default. Each axis allows up to 512 cells.
-- `bed` names a stationary solid or mesh. At a corner without a bed hit, depth is measured to the bottom of the pool box.
+- `cell` is grid spacing in metres. It defaults to 0.1, allows 512 cells per axis and must be at most one eighth of `length`.
+- `bed` names a stationary solid or mesh. The query looks down from the crest and uses the box bottom if it finds no bed.
+
+Pool footprints must be disjoint, including across different storeys.
 
 ## Picture
 

@@ -18,7 +18,7 @@ fn pool_scene(bed: Option<&str>) -> (Scene, PathBuf, Name) {
     pool.roll = 0.0;
     pool.build = Build::Water {
         waves: 0.19,
-        length: 1.8,
+        length: 2.4,
         wind: -15.0,
         cell: Some(0.27),
         bed: bed.map(|name| Name::new(name).unwrap()),
@@ -75,7 +75,50 @@ fn named_bed_is_sampled_in_world_space() {
     let bed = water.bed();
     assert!(bed.iter().any(|&z| z != bed[0]));
     let query = water.at([-2.2, -1.7], Tick(0)).unwrap();
-    assert!(query.depth < 2.0);
+    assert!(query.depth > 0.0 && query.depth < 2.0);
+}
+
+#[test]
+fn bed_discontinuity_does_not_change_the_surface_triangle() {
+    let (mut scene, folder, name) = pool_scene(Some("slope"));
+    let bed = scene.objects.iter_mut().find(|object| object.name.as_str() == "slope").unwrap();
+    bed.size = [1.0, 3.0, 2.0];
+    bed.at = [0.58, 0.0, 0.0];
+    bed.yaw = 0.0;
+    bed.pitch = 0.0;
+    bed.roll = 0.0;
+    let pool = scene.objects.last_mut().unwrap();
+    pool.at = [0.0; 3];
+    pool.size = [2.0, 2.0, 1.0];
+    pool.yaw = 0.0;
+    let Build::Water { waves, cell, .. } = &mut pool.build else { unreachable!() };
+    *waves = 0.0;
+    *cell = Some(0.1);
+    let snapshot = snapshot(scene, &folder);
+    let water = Water::prepare(snapshot.film(), &name).unwrap();
+    let wet = water.at([0.079, 0.05], Tick(0)).unwrap();
+    let dry = water.at([0.081, 0.05], Tick(0)).unwrap();
+    assert_eq!((wet.depth, dry.depth), (0.5, 0.0));
+    assert_eq!((wet.height, wet.up, wet.velocity), (dry.height, dry.up, dry.velocity));
+}
+
+#[test]
+fn rounded_rim_and_vertical_velocity_belong_to_the_triangle() {
+    let (mut scene, folder, name) = pool_scene(None);
+    scene.objects.last_mut().unwrap().at[..2].copy_from_slice(&[10_000.0, -10_000.0]);
+    let snapshot = snapshot(scene, &folder);
+    let water = Water::prepare(snapshot.film(), &name).unwrap();
+    let grid = water.grid();
+    for local in [[0.0, 0.0], [grid.size[0], 0.0], [0.0, grid.size[1]], grid.size] {
+        assert!(water.at(grid.world_xy(local), Tick(0)).is_some());
+    }
+    let place = grid.world_xy([1.13, 0.75]);
+    let tick = Tick(48_000);
+    let surface = water.at(place, tick).unwrap();
+    assert_eq!(surface, water.at_with_waves(place, &water.waves_at(tick)).unwrap());
+    let before = water.at(place, Tick(tick.0 - 24)).unwrap().height;
+    let after = water.at(place, Tick(tick.0 + 24)).unwrap().height;
+    assert!(((after - before) / 0.001 - surface.velocity).abs() < 0.001);
 }
 
 #[test]
@@ -102,6 +145,15 @@ fn rejects_moving_beds_overlapping_pools_and_oversized_grids() {
     let failure = error(fine);
     assert_eq!(failure.code, "water.too_fine");
     assert!(failure.next.contains("0.008261719"));
+
+    let (mut short, _, _) = pool_scene(None);
+    let Build::Water { length, .. } = &mut short.objects.last_mut().unwrap().build else {
+        unreachable!()
+    };
+    *length = 1.0;
+    let failure = error(short);
+    assert_eq!(failure.code, "water.short_wave");
+    assert!(failure.next.contains("0.125"));
 
     let mut old = scene;
     old.film.rules = None;
