@@ -494,7 +494,7 @@ pub const TOPICS: &[Topic] = &[
     Topic {
         name: "sound",
         section: "watching",
-        summary: "Play a soundtrack with the film and monitor its level",
+        summary: "Place cues, duck music under voice, and check the film mix",
         markdown: include_str!("../../../docs/guide/sound.md"),
         picture: include_bytes!("../../../docs/guide/pictures/sound.png"),
     },

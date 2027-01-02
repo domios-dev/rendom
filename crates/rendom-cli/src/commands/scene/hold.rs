@@ -230,22 +230,8 @@ fn eval_actor_clip_clock(
         let key = format!("{actor_name}.{suffix}");
         state.values.iter().find(|(k, _)| k.as_str() == key).map(|(_, v)| *v)
     };
-    if skeleton.clips.is_empty() {
-        return (None, 0.0, looping);
-    }
-    let clip = val("clip")
-        .map_or(0, |v| v.max(0.0).round() as usize)
-        .min(skeleton.clips.len() - 1);
-    let dur = skeleton.clips[clip].duration;
-    let anim_t = match val("time") {
-        Some(explicit) => explicit,
-        None => {
-            let pace = val("pace").unwrap_or(1.0);
-            let phase = val("phase").unwrap_or(0.0);
-            t_sec * pace + phase * dur
-        }
-    };
-    (Some(clip), anim_t, looping)
+    let (clip, anim_t, _) = skeleton.clip_clock(t_sec, val);
+    (clip, anim_t, looping)
 }
 
 fn write_track(tracks: &mut Map<String, Value>, key: String, keys: Vec<(f32, f32, &'static str)>) {

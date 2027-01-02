@@ -13,12 +13,19 @@ pub struct WalkState {
     at: Tick,
 }
 
+impl WalkState {
+    /// The latest step on the film clock. The immutable path supplies its pose.
+    pub fn tick(self) -> Tick { self.at }
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct Walk {
     starts: Tick,
     ends: Tick,
     path: Vec<Leg>,
     seconds: f64,
+    metres: f64,
+    peak: f32,
     acceleration: f64,
     final_place: Vec3,
 }
@@ -35,6 +42,15 @@ struct Leg {
     brake: f64,
     peak: f64,
     metres: f64,
+    before: f64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Motion {
+    pub place: Vec3,
+    pub direction: Vec3,
+    pub distance: f32,
+    pub speed: f32,
 }
 
 pub(crate) fn rounded(points: &[Vec3], trim_limit: f32) -> Vec<(Vec3, f64)> {
@@ -111,6 +127,7 @@ impl Walk {
 
         let mut path = Vec::new();
         let mut seconds = 0.0;
+        let mut total_metres = 0.0;
         for (i, metres) in distances.into_iter().enumerate() {
             if metres == 0.0 {
                 continue;
@@ -136,8 +153,10 @@ impl Walk {
                 brake,
                 peak,
                 metres,
+                before: total_metres,
             });
             seconds = end;
+            total_metres += metres;
         }
         let ticks = Tick::from_seconds(seconds)
             .0
@@ -154,8 +173,10 @@ impl Walk {
         Ok(Self {
             starts,
             ends,
+            peak: path.iter().map(|leg| leg.peak as f32).fold(0.0, f32::max),
             path,
             seconds,
+            metres: total_metres,
             acceleration,
             final_place: route.last().unwrap().0,
         })
@@ -198,32 +219,80 @@ impl Walk {
     }
 
     pub(crate) fn place(&self, tick: Tick) -> Vec3 {
+        self.motion(tick).place
+    }
+
+    pub(crate) fn motion(&self, tick: Tick) -> Motion {
+        let finish = || Motion {
+            place: self.final_place,
+            direction: self.path.last().map_or([0.0; 3], |leg| {
+                scale(sub(leg.to, leg.from), (1.0 / leg.metres) as f32)
+            }),
+            distance: self.metres as f32,
+            speed: 0.0,
+        };
         if tick >= self.ends {
-            return self.final_place;
+            return finish();
         }
         let time = ((tick - self.starts).0 as f64 / (self.ends - self.starts).0 as f64).max(0.0)
             * self.seconds;
         let index = self.path.partition_point(|leg| leg.end <= time);
         let Some(leg) = self.path.get(index) else {
-            return self.final_place;
+            return finish();
         };
         let within = time - leg.start;
         let left = leg.end - time;
-        let travelled = if within < leg.ramp {
-            leg.entry * within + 0.5 * self.acceleration * within.powi(2)
+        let (travelled, speed) = if within < leg.ramp {
+            (
+                leg.entry * within + 0.5 * self.acceleration * within.powi(2),
+                leg.entry + self.acceleration * within,
+            )
         } else if left < leg.brake {
-            leg.metres - leg.exit * left - 0.5 * self.acceleration * left.powi(2)
+            (
+                leg.metres - leg.exit * left - 0.5 * self.acceleration * left.powi(2),
+                leg.exit + self.acceleration * left,
+            )
         } else {
-            (leg.peak + leg.entry) * leg.ramp * 0.5 + leg.peak * (within - leg.ramp)
+            (
+                (leg.peak + leg.entry) * leg.ramp * 0.5 + leg.peak * (within - leg.ramp),
+                leg.peak,
+            )
         };
-        add(
-            leg.from,
-            scale(
-                sub(leg.to, leg.from),
-                (travelled / leg.metres).clamp(0.0, 1.0) as f32,
-            ),
-        )
+        let delta = sub(leg.to, leg.from);
+        Motion {
+            place: add(leg.from, scale(delta, (travelled / leg.metres).clamp(0.0, 1.0) as f32)),
+            direction: scale(delta, (1.0 / leg.metres) as f32),
+            distance: (leg.before + travelled) as f32,
+            speed: speed as f32,
+        }
     }
+
+    pub(crate) fn point_at_distance(&self, distance: f32) -> Vec3 {
+        let distance = f64::from(distance).max(0.0);
+        let index = self.path.partition_point(|leg| leg.before + leg.metres <= distance);
+        self.path.get(index).map_or(self.final_place, |leg| {
+            add(leg.from, scale(sub(leg.to, leg.from), ((distance - leg.before) / leg.metres).clamp(0.0, 1.0) as f32))
+        })
+    }
+
+    pub(crate) fn peak_speed(&self) -> f32 {
+        self.peak
+    }
+
+    /// The first film tick at or beyond a distance along this path.
+    pub(crate) fn at_distance(&self, distance: f32) -> Tick {
+        let (mut low, mut high) = (self.starts.0, self.ends.0);
+        while low < high {
+            let at = low + (high - low) / 2;
+            if self.motion(Tick(at)).distance < distance {
+                low = at + 1;
+            } else {
+                high = at;
+            }
+        }
+        Tick(low)
+    }
+
 }
 
 pub(crate) fn length(vector: Vec3) -> f32 {
