@@ -1,6 +1,6 @@
 // GPU frustum culling & screen-coverage LOD classification for up to 1,050,000+ plant instances
 // (50,000 trees + 1,000,000 grass/fern/understory plants).
-// Emits compact visible instance lists + atomic indirect draw counts with zero CPU loop!
+// Classify fixed source chunks. The indirect pass scans chunk counts before compact scatters rows.
 #include "foliage_common.slang"
 #ifdef HIDDEN_QUERY
 #include "hidden.slang"
@@ -8,7 +8,7 @@
 
 struct CullParams
 {
-    uint instance_count;
+    uint chunk_count;
     uint species_count;
     uint max_per_bucket; // stride in visible_lists per (species * 4 + bucket)
     uint force_lod;      // 0 = auto, 1 = force near, 2 = force middle, 3 = force far fine, 4 = force far coarse
@@ -23,16 +23,38 @@ struct CullParams
 };
 RENDOM_PUSH_CONSTANT ConstantBuffer<CullParams> cparams;
 
+static const uint CHUNK_SIZE = 256u;
+static const uint CHUNK_WORDS = CHUNK_SIZE / 32u;
+static const uint BUCKETS = 5u;
+static const uint MASK_WORDS = BUCKETS * CHUNK_WORDS;
+
+struct CullChunk { uint first; uint count; uint species; };
+
+struct Pick
+{
+    uint buckets;
+    float fade;
+    float boost;
+    uint mode;
+};
+
+StructuredBuffer<CullChunk> chunks;
+
+uint chunkIndex(uint3 group)
+{
+    return group.x + 32768u * group.y;
+}
+
+#ifndef FOLIAGE_COMPACT
 ConstantBuffer<FoliageCam> cam;
 ConstantBuffer<FoliageLight> light;
 StructuredBuffer<FoliageInstance> instances;
 StructuredBuffer<FoliageSpeciesInfo> species_info;
-
-// 4 buckets per species: [0]=near, [1]=middle, [2]=far_fine, [3]=far_coarse
-// Plus 1 shadow bucket per species at [species_count * 4 + species_id].
-RWStructuredBuffer<VisibleInstance> visible_lists;
-// Per-bucket atomic counters: count = species_count * 5.
-RWStructuredBuffer<uint> bucket_counts;
+RWStructuredBuffer<Pick> picks;
+RWStructuredBuffer<uint> chunk_counts;
+RWStructuredBuffer<uint> chunk_masks;
+groupshared uint membership[CHUNK_SIZE];
+groupshared uint word_counts[MASK_WORDS];
 
 bool inFrustum(float3 center, float radius)
 {
@@ -45,25 +67,8 @@ bool inFrustum(float3 center, float radius)
     return true;
 }
 
-void pushVisible(uint bucket_slot, VisibleInstance v)
+void classify(FoliageInstance inst, uint sp_id, inout Pick pick)
 {
-    uint dst;
-    InterlockedAdd(bucket_counts[bucket_slot], 1u, dst);
-    if (dst < cparams.max_per_bucket)
-    {
-        visible_lists[bucket_slot * cparams.max_per_bucket + dst] = v;
-    }
-}
-
-[shader("compute")] [numthreads(256, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID)
-{
-    uint idx = id.x;
-    if (idx >= cparams.instance_count) return;
-
-    FoliageInstance inst = instances[idx];
-    uint sp_id = inst.colour_meta.y;
-    if (sp_id >= cparams.species_count) return;
     FoliageSpeciesInfo sp = species_info[sp_id];
 
     float scale = inst.place_scale.w;
@@ -83,8 +88,7 @@ void main(uint3 id : SV_DispatchThreadID)
             float sy = abs(dot(srel, light.shadow_up)) * light.shadow_inv_half;
             if (sx <= 1.04 && sy <= 1.04)
             {
-                VisibleInstance sv = { idx, 1.0, 1.0, 0u };
-                pushVisible(cparams.species_count * 4u + sp_id, sv);
+                pick.buckets |= 1u << 4u;
             }
         }
     }
@@ -104,7 +108,6 @@ void main(uint3 id : SV_DispatchThreadID)
     float dist = max(length(world_mid - cam.eye), 0.1);
     float px_diam = (2.0 * radius) / max(dist * cam.pixel_per_m, 1e-6);
 
-    uint base_slot = sp_id * 4u;
     bool has_mid = sp.lod_counts.y > 0u;
     bool has_far = sp.lod_counts.z > 0u || sp.impostor_grid.x > 0u;
     bool has_coarse = sp.lod_counts.w > 0u;
@@ -116,8 +119,7 @@ void main(uint3 id : SV_DispatchThreadID)
         if (b == 1u && !has_mid) b = 0u;
         if (b == 2u && !has_far) b = has_mid ? 1u : 0u;
         if (b == 3u && !has_coarse) b = has_far ? 2u : 0u;
-        VisibleInstance v = { idx, 1.0, 1.0, 0u };
-        pushVisible(base_slot + b, v);
+        pick.buckets |= 1u << b;
         return;
     }
 
@@ -127,8 +129,7 @@ void main(uint3 id : SV_DispatchThreadID)
         if (px_diam < cparams.grass_min_px) return;
         if (px_diam >= cparams.grass_near_px)
         {
-            VisibleInstance v = { idx, 1.0, 1.0, 0u };
-            pushVisible(base_slot + 0u, v);
+            pick.buckets |= 1u << 0u;
         }
         else
         {
@@ -138,8 +139,10 @@ void main(uint3 id : SV_DispatchThreadID)
             if (h <= keep_prob)
             {
                 float boost = min(rsqrt(keep_prob), 2.8);
-                VisibleInstance v = { idx, saturate(t * 1.4), boost, t < 0.35 ? 1u : 0u };
-                pushVisible(base_slot + 0u, v);
+                pick.buckets |= 1u;
+                pick.fade = saturate(t * 1.4);
+                pick.boost = boost;
+                pick.mode = t < 0.35 ? 1u : 0u;
             }
         }
         return;
@@ -150,38 +153,119 @@ void main(uint3 id : SV_DispatchThreadID)
 
     if (px_diam >= cparams.near_hi_px || (!has_mid && !has_far))
     {
-        VisibleInstance v = { idx, 1.0, 1.0, 0u };
-        pushVisible(base_slot + 0u, v);
+        pick.buckets |= 1u << 0u;
     }
     else if (px_diam >= cparams.near_lo_px && has_mid)
     {
         float f = saturate((px_diam - cparams.near_lo_px) / max(cparams.near_hi_px - cparams.near_lo_px, 1.0));
-        VisibleInstance vn = { idx, f, 1.0, 1u };
-        VisibleInstance vm = { idx, 1.0 - f, 1.0, 2u };
-        pushVisible(base_slot + 0u, vn);
-        pushVisible(base_slot + 1u, vm);
+        pick.buckets |= 3u;
+        pick.fade = f;
+        pick.mode = 1u;
     }
     else if (px_diam >= cparams.far_hi_px || !has_far)
     {
-        VisibleInstance v = { idx, 1.0, 1.0, 0u };
-        pushVisible(base_slot + (has_mid ? 1u : 0u), v);
+        pick.buckets |= 1u << (has_mid ? 1u : 0u);
     }
     else if (px_diam >= cparams.far_lo_px)
     {
         float f = saturate((px_diam - cparams.far_lo_px) / max(cparams.far_hi_px - cparams.far_lo_px, 1.0));
-        VisibleInstance vm = { idx, f, 1.0, 1u };
-        VisibleInstance vf = { idx, 1.0 - f, 1.0, 2u };
-        pushVisible(base_slot + (has_mid ? 1u : 0u), vm);
-        pushVisible(base_slot + 2u, vf);
+        pick.buckets |= (1u << (has_mid ? 1u : 0u)) | (1u << 2u);
+        pick.fade = f;
+        pick.mode = 1u;
     }
     else if (px_diam >= cparams.horizon_px || !has_coarse)
     {
-        VisibleInstance v = { idx, 1.0, 1.0, 0u };
-        pushVisible(base_slot + 2u, v);
+        pick.buckets |= 1u << 2u;
     }
     else
     {
-        VisibleInstance v = { idx, 1.0, 1.0, 0u };
-        pushVisible(base_slot + 3u, v);
+        pick.buckets |= 1u << 3u;
     }
 }
+
+[shader("compute")] [numthreads(CHUNK_SIZE, 1, 1)]
+void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    uint chunk_id = chunkIndex(group);
+    if (chunk_id >= cparams.chunk_count) return;
+    CullChunk chunk = chunks[chunk_id];
+    Pick pick = { 0u, 1.0, 1.0, 0u };
+    if (lane < chunk.count)
+    {
+        uint idx = chunk.first + lane;
+        classify(instances[idx], chunk.species, pick);
+        picks[idx] = pick;
+    }
+
+    // One bit per source row and bucket. Transpose the shared inputs so parallel words
+    // read different banks without relying on the device's subgroup lane order.
+    membership[(lane & 31u) * CHUNK_WORDS + (lane >> 5u)] = pick.buckets;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane < MASK_WORDS)
+    {
+        uint word = lane % CHUNK_WORDS;
+        uint bucket = lane / CHUNK_WORDS;
+        uint mask = 0u;
+        [unroll]
+        for (uint bit = 0u; bit < 32u; ++bit)
+            mask |= ((membership[bit * CHUNK_WORDS + word] >> bucket) & 1u) << bit;
+        chunk_masks[chunk_id * MASK_WORDS + lane] = mask;
+        word_counts[lane] = countbits(mask);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane < BUCKETS)
+    {
+        uint count = 0u;
+        [unroll]
+        for (uint word = 0u; word < CHUNK_WORDS; ++word)
+            count += word_counts[lane * CHUNK_WORDS + word];
+        chunk_counts[chunk_id * BUCKETS + lane] = count;
+    }
+}
+#else
+StructuredBuffer<Pick> picks;
+StructuredBuffer<uint> chunk_masks;
+StructuredBuffer<uint> chunk_offsets;
+RWStructuredBuffer<VisibleInstance> visible_lists;
+groupshared uint masks[MASK_WORDS];
+
+[shader("compute")] [numthreads(CHUNK_SIZE, 1, 1)]
+void compact(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    uint chunk_id = chunkIndex(group);
+    if (chunk_id >= cparams.chunk_count) return;
+    CullChunk chunk = chunks[chunk_id];
+    if (lane < MASK_WORDS)
+        masks[lane] = chunk_masks[chunk_id * MASK_WORDS + lane];
+    GroupMemoryBarrierWithGroupSync();
+
+    if (lane >= chunk.count) return;
+    uint idx = chunk.first + lane;
+    Pick pick = picks[idx];
+    uint first_camera = uint(firstbitlow(pick.buckets & 15u));
+    uint word = lane >> 5u;
+    uint earlier = (1u << (lane & 31u)) - 1u;
+    for (uint pending = pick.buckets; pending != 0u; pending &= pending - 1u)
+    {
+        uint bucket = uint(firstbitlow(pending));
+        uint base = bucket * CHUNK_WORDS;
+        uint rank = chunk_offsets[chunk_id * BUCKETS + bucket] + countbits(masks[base + word] & earlier);
+        for (uint i = 0u; i < word; ++i)
+            rank += countbits(masks[base + i]);
+        if (rank >= cparams.max_per_bucket) continue;
+
+        // This is the output ordering boundary. Rank in source order decides which rows fit.
+        bool shadow = bucket == 4u;
+        uint slot = shadow ? cparams.species_count * 4u + chunk.species : chunk.species * 4u + bucket;
+        VisibleInstance visible = { idx, 1.0, 1.0, 0u };
+        if (!shadow)
+        {
+            bool second = bucket != first_camera;
+            visible.fade = second ? 1.0 - pick.fade : pick.fade;
+            visible.width_boost = pick.boost;
+            visible.mode = second ? 2u : pick.mode;
+        }
+        visible_lists[slot * cparams.max_per_bucket + rank] = visible;
+    }
+}
+#endif
