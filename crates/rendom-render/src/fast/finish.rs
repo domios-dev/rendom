@@ -58,6 +58,12 @@ pub(super) struct RenderView {
     pub(super) kind: View,
 }
 
+impl RenderView {
+    pub(super) fn can_skip_foliage_covered(&self) -> bool {
+        self.kind == View::Film && !self.write_layers
+    }
+}
+
 pub(super) enum Picture {
     View {
         picture: BufferId,
