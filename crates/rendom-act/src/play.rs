@@ -242,11 +242,18 @@ impl<'s> Play<'s> {
         }
         let [starts_name, ends_name] = act_strikes(&act.name);
         if self.strikes.0.contains_key(&starts_name) || self.strikes.0.contains_key(&ends_name) {
-            let fault = refused(
+            let next = "give the act a unique name";
+            let mut fault = refused(
                 "perform.two_writers",
                 format!("the strikes of {} already have a writer", act.name),
-                "give the act a unique name",
+                next,
             );
+            if let Some(first) = self.actions.values().flatten().find(|action| action.act.name == act.name) {
+                fault.more.push(located(
+                    refused("perform.two_writers", format!("first declaration of {}", act.name), next),
+                    first.place.clone(),
+                ));
+            }
             return Err(fault);
         }
         let starts = act.from.resolve(&self.strikes)?;

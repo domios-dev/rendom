@@ -181,6 +181,9 @@ fn channels_refuse_unknown_targets_values_ranges_and_memory() {
         let refusal = run(&vm, &format!("{prefix}{line}")).unwrap_err();
         assert_eq!(refusal.code, code, "{line}");
         assert_eq!(refusal.place.unwrap().line, 2, "{line}");
+        if line.contains("box.yaw") {
+            assert!(refusal.message.contains("box has no such channels"));
+        }
     }
 }
 
@@ -259,4 +262,90 @@ fn thing_keys_keep_the_same_order_in_independent_luau_processes() {
         })
         .collect();
     assert_eq!(digests.len(), 1, "{digests:?}");
+}
+
+#[test]
+fn film_channels_can_lead_a_named_mesh_layer() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/mesh");
+    let digest = Digest::of(&std::fs::read(folder.join("stone.glb")).unwrap());
+    let mut scene: Json = serde_json::from_str(example("json scene")).unwrap();
+    scene["objects"][1]["build"] = json!({
+        "kind": "mesh", "file": "stone.glb", "digest": digest,
+        "layers": [{"name": "reach"}, {"name": "hold"}],
+    });
+    scene["shots"][0]["camera"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    let scene = Scene::read("scene.json", &scene.to_string()).unwrap();
+    let time = FilmTime::read("time.json", example("json time")).unwrap();
+    let draft = Draft::new(SceneId::of(0, &scene, &time), scene, time, &folder).unwrap();
+    let solid = Solid::prepare_draft(&draft).unwrap();
+    let run = |text| {
+        let mut play = Play::new(draft.clone(), &solid)?;
+        film_script(
+            &Source {
+                api: 1,
+                file: "layers.luau",
+                text,
+            },
+            &mut play,
+        )?;
+        play.finish()
+    };
+
+    let snapshot = run("track('box.layer.reach.weight', function() return 0.75 end)").unwrap();
+    let state = snapshot.film().state_at(Tick(0)).unwrap();
+    assert_eq!(
+        state.values[&Name::new("box.layer.reach.weight").unwrap()],
+        0.75
+    );
+
+    let error = run("track('box.layer.rech.weight', function() return 0.75 end)").unwrap_err();
+    assert_eq!(error.code, "script.unknown_name");
+    assert!(error.message.contains("Nearby names are reach"));
+    assert_eq!(error.place.unwrap().line, 1);
+}
+
+#[test]
+fn duplicate_script_act_names_report_both_declarations() {
+    let draft = draft();
+    let solid = Solid::prepare_draft(&draft).unwrap();
+    let mut play = Play::new(draft, &solid).unwrap();
+    let vm = Vm::new(false).unwrap();
+    vm.film_script(
+        &Source {
+            api: 1,
+            file: "first.luau",
+            text: "\nactor('box'):stand { name = 'arrival' }",
+        },
+        &mut play,
+    )
+    .unwrap();
+
+    let error = vm
+        .film_script(
+            &Source {
+                api: 1,
+                file: "second.luau",
+                text: "\n\nactor('lamp'):stand { name = 'arrival' }",
+            },
+            &mut play,
+        )
+        .unwrap_err();
+    assert_eq!(error.code, "perform.two_writers");
+    assert_eq!(
+        error.place.as_deref(),
+        Some(&Place {
+            file: "second.luau".into(),
+            line: 3
+        })
+    );
+    assert_eq!(
+        error.more[0].place.as_deref(),
+        Some(&Place {
+            file: "first.luau".into(),
+            line: 2
+        })
+    );
 }

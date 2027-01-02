@@ -272,12 +272,14 @@ fn track_check(scene: &rendom_scene::Scene, channel: &Name) -> Result<TrackCheck
     };
     let unknown = |what: &str, name: &str, candidates: Vec<&str>| {
         let near = rendom_layout::nearest_names(name, candidates.into_iter(), 5);
+        let hint = if near.is_empty() {
+            "There are no such channels here.".into()
+        } else {
+            format!("Nearby names are {}.", near.join(", "))
+        };
         refused(
             "script.unknown_name",
-            format!(
-                "unknown {what} {name:?}. Nearby names are {}.",
-                near.join(", ")
-            ),
+            format!("unknown {what} {name:?}. {hint}"),
         )
     };
     if let Some((name, look, field)) = scene
@@ -312,11 +314,26 @@ fn track_check(scene: &rendom_scene::Scene, channel: &Name) -> Result<TrackCheck
                 .map(TrackCheck::Knob)
                 .ok_or_else(|| unknown("field value", field, names));
         }
-        if let rendom_scene::Build::Mesh { ik, .. } = &object.build {
+        if let rendom_scene::Build::Mesh { ik, layers, .. } = &object.build {
             const MOTION: &[&str] = &["clip", "time", "pace", "phase"];
             const GOAL: &[&str] = &["x", "y", "z", "weight", "pole.x", "pole.y", "pole.z"];
             if MOTION.contains(&field) {
                 return Ok(TrackCheck::Number);
+            }
+            if let Some(field) = field.strip_prefix("layer.") {
+                let (name, value) = field.rsplit_once('.').unwrap_or((field, ""));
+                if !layers.iter().any(|layer| layer.name.as_str() == name) {
+                    return Err(unknown(
+                        "layer",
+                        name,
+                        layers.iter().map(|layer| layer.name.as_str()).collect(),
+                    ));
+                }
+                return if value == "weight" {
+                    Ok(TrackCheck::Number)
+                } else {
+                    Err(unknown("layer value", value, vec!["weight"]))
+                };
             }
             if let Some(goal) = field.strip_prefix("ik.") {
                 for limb in ik {
@@ -339,7 +356,13 @@ fn track_check(scene: &rendom_scene::Scene, channel: &Name) -> Result<TrackCheck
             }
             return Err(unknown("thing value", field, MOTION.to_vec()));
         }
-        return Err(unknown("thing value", field, Vec::new()));
+        return Err(refused(
+            "script.unknown_name",
+            format!(
+                "unknown thing value {field:?}. {} has no such channels.",
+                object.name
+            ),
+        ));
     }
     if let Some(field) = channel.as_str().strip_prefix("picture.")
         && let Some(picture) = scene.film.picture.as_deref()

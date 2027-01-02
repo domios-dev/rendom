@@ -304,6 +304,7 @@ impl Laid {
             }
         }
         report.errors.extend(self.faults.iter().cloned());
+        report.warnings.extend(rendom_look::authored_track_warnings(&self.solved.scene));
         report.warnings.extend(self.undescribed_looks().into_iter().map(|(look, objects)| {
             let looks = self.written["looks"].as_object().into_iter().flatten();
             let known = looks.filter(|(_, form)| {
@@ -1067,6 +1068,29 @@ pub fn frame_tick_intervals(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_authored_tracks_with_unknown_owners_open_with_warnings() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/first");
+        let path = folder.join("scene.json");
+        let mut data: Value = serde_json::from_str(include_str!("../../../tests/fixtures/first/scene.json")).unwrap();
+        let time: FilmTime = serde_json::from_str(include_str!("../../../tests/fixtures/first/time.json")).unwrap();
+        let keys = ["team.sharp", "s1.fade", "music.volume", "glwo.strength"];
+        for key in keys {
+            data["tracks"][key] = json!([{"at": 0.0, "value": 0.5}]);
+        }
+        let laid = Laid::of(&data, &path, &time.strikes).unwrap();
+        let report = laid.check();
+        assert!(report.errors.iter().all(|error| error.code != "look.unknown"));
+        let warnings: Vec<_> = report.warnings.iter().filter(|warning| warning.code == "look.unknown").collect();
+        assert_eq!(warnings.len(), keys.len());
+        for key in keys {
+            assert!(warnings.iter().any(|warning| warning.message.contains(key)
+                && warning.next.starts_with("nearest names: ")), "{key}");
+        }
+        let snapshot = snapshot(&laid.solved.scene, &time, &folder, None).unwrap();
+        assert!(snapshot.film().state_at(Tick(0)).is_ok());
+    }
 
     #[test]
     fn frame_tick_intervals_match_closed_and_open_shutter_bounds() {

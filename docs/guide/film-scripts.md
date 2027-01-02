@@ -73,6 +73,9 @@ track("glow.strength", function(t)
 end)
 ```
 
+Track memory can escape detection when it changes only between the ticks checked again.
+The cost of thousands of `stand` calls grows quadratically.
+
 ## Five values
 
 - Run `rendom play`. Change `walk_to(lamp,` to `walk_to({1,-1,0.3},` and save. The box heads to the new point.
