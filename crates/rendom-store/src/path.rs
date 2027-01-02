@@ -520,6 +520,10 @@ pub fn unset_path(scene: &mut Value, path: &str) -> Result<bool, StoreError> {
     let last = *segs.last().unwrap();
     match cur {
         Value::Object(map) => Ok(map.remove(last).is_some()),
+        Value::Array(items) => {
+            let index = last.parse::<usize>().ok().filter(|&i| i < items.len());
+            Ok(index.map(|i| items.remove(i)).is_some())
+        }
         _ => Ok(false),
     }
 }

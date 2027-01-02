@@ -523,6 +523,21 @@ pub fn scene(
     })
 }
 
+/// Solve the current edits for script placement queries, including authored parts and surfaces.
+/// The edit is fully checked when the caller applies the batch.
+pub(crate) fn script_placement(
+    value: &Value,
+    path: &Path,
+    strikes: &Strikes,
+) -> Result<(SolvedLayout, BTreeMap<Name, rendom_layout::surface::PlacementTop>), Error> {
+    let mut expanded = value.clone();
+    unfold_presets(&mut expanded)?;
+    let folder = folder_of(path);
+    let unfolded = unfold_value(&expanded)?.in_folder(folder);
+    let surfaces = MeshSurfaceSampler::from_scene_value(folder, &unfolded.scene);
+    rendom_layout::solve_with_placement_tops(&unfolded.layout()?, strikes, Some(&surfaces))
+}
+
 /// Finishes already loaded scene data and its chosen clock before a command draws or asks it.
 /// A command can supply its edited or procedural scene and use the same path.
 pub fn snapshot(

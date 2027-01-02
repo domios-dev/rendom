@@ -984,3 +984,55 @@ fn read_prefixed_line(reader: &mut BufReader<impl std::io::Read>, prefix: &str) 
     }
     panic!("child exited before printing prefix '{prefix}'");
 }
+
+#[test]
+fn translated_lines_share_a_staged_scene_and_commit_one_revision() {
+    use rendom_store::parse_batch_line;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("castle.json");
+    let store = SceneStore::create(&path, castle_scene(), &NoopHook).unwrap().by("anna");
+    let before = fs::read(&path).unwrap();
+    let result = store.apply_translated(
+        "apply staged lines",
+        &MutateOptions::default(),
+        &NoopHook,
+        |batch| -> Result<(), rendom_store::StoreError> {
+            batch.push(1, parse_batch_line("add objects {\"name\":\"new_box\",\"yaw\":10}", 1));
+            assert_eq!(batch.scene()?["objects"].as_array().unwrap().last().unwrap()["yaw"], 10);
+            batch.push(2, parse_batch_line("set new_box.yaw 30", 2));
+            assert_eq!(batch.scene()?["objects"].as_array().unwrap().last().unwrap()["yaw"], 30);
+            assert_eq!(fs::read(&path).unwrap(), before);
+            Ok(())
+        },
+    ).unwrap().unwrap().0;
+    assert_eq!(result.rev, result.previous_rev + 1);
+    store.undo(None, &MutateOptions::default(), &NoopHook).unwrap();
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
+#[test]
+fn translated_lines_keep_parse_error_precedence_without_writing() {
+    use rendom_store::parse_batch_line;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("castle.json");
+    let store = SceneStore::create(&path, castle_scene(), &NoopHook).unwrap();
+    let before = snapshot_tree(dir.path());
+    let result = store.apply_translated(
+        "apply staged lines",
+        &MutateOptions::default(),
+        &NoopHook,
+        |batch| -> Result<(), rendom_store::StoreError> {
+            batch.push(1, parse_batch_line("set missing.yaw 40", 1));
+            let bad_target = batch.scene().unwrap_err();
+            assert_eq!(bad_target.code, "scene.unknown_name");
+            assert_eq!(bad_target.details.unwrap()["line"], 1);
+            batch.push(2, parse_batch_line("fly away", 2));
+            Ok(())
+        },
+    ).unwrap_err();
+    assert_eq!(result.code, "scene.apply_syntax");
+    assert_eq!(result.details.unwrap()["line"], 2);
+    assert_eq!(snapshot_tree(dir.path()), before);
+}

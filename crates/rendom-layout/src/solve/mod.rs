@@ -20,7 +20,8 @@ use crate::spec::{
     CameraSpec, LayoutGroup, LayoutObject, LayoutScene, ParsedCamera, ShotCamera, SizeValue,
 };
 use crate::surface::{
-    SurfaceSampler, entity_has_surface, entity_surface_height_at, resolve_entity_surface_z,
+    PlacementTop, SurfaceSampler, entity_has_surface, entity_surface_height_at, placement_tops,
+    resolve_entity_surface_z,
 };
 use rendom_core::math::{rotate, rotate_back};
 use rendom_core::{Column, Error, Failure, Name, Strikes, When};
@@ -208,6 +209,26 @@ pub fn solve_with_surfaces(
     strikes: &Strikes,
     surfaces: Option<&dyn SurfaceSampler>,
 ) -> Result<SolvedLayout, Error> {
+    solve_layout(layout, strikes, surfaces, None)
+}
+
+/// Solve with the box and sampled surface elevations used by placement.
+pub fn solve_with_placement_tops(
+    layout: &LayoutScene,
+    strikes: &Strikes,
+    surfaces: Option<&dyn SurfaceSampler>,
+) -> Result<(SolvedLayout, BTreeMap<Name, PlacementTop>), Error> {
+    let mut tops = BTreeMap::new();
+    let solved = solve_layout(layout, strikes, surfaces, Some(&mut tops))?;
+    Ok((solved, tops))
+}
+
+fn solve_layout(
+    layout: &LayoutScene,
+    strikes: &Strikes,
+    surfaces: Option<&dyn SurfaceSampler>,
+    tops: Option<&mut BTreeMap<Name, PlacementTop>>,
+) -> Result<SolvedLayout, Error> {
     let mut errors: Vec<Error> = Vec::new();
     if layout.schema != SCHEMA {
         errors.push(Error::new(
@@ -345,6 +366,10 @@ pub fn solve_with_surfaces(
             &mut stack,
             &mut centres,
         )?;
+    }
+
+    if let Some(tops) = tops {
+        *tops = placement_tops(&obj_map, &group_members, &sizes, &centres, surfaces);
     }
 
     // Assemble plain `rendom_scene::Scene`, synthesizing default looks where needed.

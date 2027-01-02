@@ -17,6 +17,7 @@ mod retarget;
 mod together;
 
 pub use change::{TRIES, let_others_pass, checked, checked_or_idle, keys_and_values, logged, made_already, refused, told_already};
+pub(crate) use hook::Check;
 pub use read::short;
 
 use crate::commands::probe::{SCENE, TIME};

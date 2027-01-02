@@ -223,6 +223,9 @@ struct FrameData<'a> {
     rest: BufferId,
 }
 
+// Visibility culling will record here before the main raster.
+fn record_hidden(_passes: &mut Passes, _data: &FrameData<'_>, _view: View) {}
+
 impl FrameData<'_> {
     fn has_shadow_geometry(&self) -> bool {
         self.raster.has_landed || self.raster.has_flying || self.raster.plane_count > 0
@@ -439,7 +442,7 @@ impl<'a> Fast<'a> {
     }
 
     pub(crate) fn set_view(&mut self, view: View) -> Result<(), Error> {
-        if view != View::Film {
+        if !matches!(view, View::Film | View::Hidden | View::Mirrors) {
             let objects = self
                 .film
                 .scene
@@ -467,7 +470,7 @@ impl<'a> Fast<'a> {
             }
         }
         match view {
-            View::Film => {}
+            View::Film | View::Hidden | View::Mirrors => {}
             View::Clay | View::Depth | View::Normals | View::Wire => {
                 self.finish.select_view(self.film, &self.world)?;
                 if view == View::Wire {
@@ -661,6 +664,7 @@ impl<'a> Fast<'a> {
             stage: &stage,
             rest,
         };
+        record_hidden(&mut passes, &data, self.view);
         let rasterized = self.surfaces.record_raster(&mut passes, &data);
         let view = self.finish.render_view(self.view, self.quality.file);
         let surfaces = self.surfaces.resolve_surfaces(
@@ -748,6 +752,8 @@ impl<'a> Fast<'a> {
             );
             self.surfaces
                 .record_foliage(&mut passes, &data, &surfaces, &lighting, &view);
+            self.mirrors
+                .record_mirrors(&mut passes, &data, &surfaces, &lighting, self.view);
             let bloom = self
                 .finish
                 .record_bloom(&mut passes, &data, &lighting, &self.look);

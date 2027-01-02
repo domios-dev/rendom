@@ -1932,6 +1932,8 @@ fn view_label(mode: rendom_render::View) -> &'static str {
         rendom_render::View::Depth => "Depth",
         rendom_render::View::Normals => "Normals",
         rendom_render::View::Light => "Light",
+        rendom_render::View::Hidden => "Hidden",
+        rendom_render::View::Mirrors => "Mirrors",
     }
 }
 

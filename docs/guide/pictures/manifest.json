@@ -251,6 +251,9 @@
     "height": 295,
     "width": 166
   },
+  "script": {
+    "example_sha256": "05a1d5de989d98e9bd80d6a2b6e3688f61c40f886a212575077887849416d332"
+  },
   "screens": {
     "bytes": 51077,
     "example_sha256": "3fa0fc9627affd143933ed17d186ab81d84e0f4841a4329bde5a851820b6fb3c",
