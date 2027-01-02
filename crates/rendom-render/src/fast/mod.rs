@@ -320,6 +320,7 @@ impl<'a> Fast<'a> {
             points: points.is_some(),
             froxel_spot_beams: has_spot_beams,
             light_grid: use_light_grid,
+            foliage: foliage.is_some(),
         };
         let air_features = air::AirFeatures {
             key_shafts: look.fast_key_shafts(),
@@ -737,6 +738,10 @@ impl<'a> Fast<'a> {
                     light_grid: grid.as_ref(),
                 },
             )?;
+            let foliage = {
+                let _phase = start_trace::scope(Phase::Foliage);
+                self.surfaces.record_foliage_draw(&mut passes, &data)
+            };
             self.light.record_shade(
                 &mut passes,
                 light::ShadeInputs {
@@ -750,13 +755,19 @@ impl<'a> Fast<'a> {
                     area_visibility,
                     light_grid: grid.as_ref(),
                     froxels: &froxels,
+                    foliage: foliage.as_ref(),
                     reflections,
                 },
             );
             {
                 let _phase = start_trace::scope(Phase::Foliage);
-                self.surfaces
-                    .record_foliage(&mut passes, &data, &surfaces, &lighting, &view);
+                self.surfaces.record_foliage_composite(
+                    &mut passes,
+                    foliage.as_ref(),
+                    &surfaces,
+                    &lighting,
+                    &view,
+                );
             }
             self.mirrors
                 .record_mirrors(&mut passes, &data, &surfaces, &lighting, self.view);

@@ -4,6 +4,12 @@
 #include "edges.slang"
 #include "screen_rim.slang"
 #include "fast_gbuf.slang"
+#if FOLIAGE_COVERAGE
+#include "foliage_coverage.slang"
+static const uint FOLIAGE_COVERAGE_FLAG = 16u;
+ConstantBuffer<FoliageCam> foliage_cam;
+Texture2D<float> foliage_depth;
+#endif
 #if MESHES
 StructuredBuffer<uint> face_normals;
 #if SKINS
@@ -861,6 +867,30 @@ void main(uint3 id : SV_DispatchThreadID)
     uint2 pixel = id.xy;
     uint meta = msaa_meta[at];
     Ray ray = fastPrimaryRay(pixel, meta);
+#endif
+#if FOLIAGE_COVERAGE
+    if ((sparams.edge_mode & FOLIAGE_COVERAGE_FLAG) != 0u)
+    {
+        float fol_d = foliageViewDepth(foliage_depth.Load(int3(pixel, 0)), foliage_cam.z_near);
+        if (fol_d < 1e30)
+        {
+#if EDGE_PASS
+            FastHit receiver = primary_hits[pixel.y * frame.size.x + pixel.x];
+#else
+            FastHit receiver = hits[at];
+#endif
+            if (fol_d < foliageSceneDepth(foliage_cam, receiver.place, receiver.distance))
+            {
+                // The foliage composite replaces the entire pixel after MSAA resolve.
+#if EDGE_PASS
+                out_light[at] = float3(0.0);
+#else
+                mean_image[pixel] = float4(0.0);
+#endif
+                return;
+            }
+        }
+    }
 #endif
     running = true;
     LookStage st = stage[0];
