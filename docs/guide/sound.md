@@ -1,44 +1,50 @@
 # Sound in the film
 
-Add WAV or FLAC recordings to the scene and mix them at 48 kHz stereo. The music bus drops by up to 8 dB when the voice bus is active.
+Place WAV or FLAC cues, duck music under voice, and write a deterministic 48 kHz stereo mix.
 
 ## Example
 
-From an empty folder, make three short signals to stand in for music, voice and an effect. FFmpeg must be on PATH.
+From an empty folder, make a scene and a short test tone. FFmpeg must be on PATH.
+
+```sh gpu
+rendom scene new --name sound_demo --by demo
+rendom scene add keep class=tower size=[8,8,18] on=ground --by demo
+ffmpeg -nostdin -loglevel error -f lavfi -i "sine=frequency=440:duration=2" -af "volume=0.15" tone.wav
+rendom play --scene scene.json --sound tone.wav --samples 1 --seconds 1 --port 49746
+```
+
+```json expect
+{"ok":true,"command":"play","data":{"quality":"fast","film_fps":24.0,"swapchain":true},"next":[]}
+```
+
+## Five values
+
+- `scene sound add NAME FILE from=STRIKE` starts once. `on=ACT.ends` follows a performed event. Give comma-separated files to vary repeated events.
+- Use `gain=-6`, `pan=-1`, `looped=true`, `trim=IN,OUT` and `fade=IN,OUT`. Gain keys follow the film clock. Use `scene sound set` or `rm` for revisioned edits.
+- The buses are voice, effects, world and music. Use `scene bus set` with `into=BUS` to route or `under=BUS,DB` to duck.
+- Use `rendom play --sound out/mix.wav`. Space pauses, arrows scrub, I and O loop, and M mutes.
+- Run `sound check` to see cue starts, integrated loudness, true peak, and any warnings.
+
+From an empty folder, use a test tone for three cues.
 
 ```sh
 rendom scene new --name sound_demo --by demo
 rendom clock set end 2 --by demo
 rendom clock set bell.hit --at 1.5 --by demo
-ffmpeg -nostdin -loglevel error -f lavfi -i "sine=frequency=220:duration=2" bed.wav
-ffmpeg -nostdin -loglevel error -f lavfi -i "sine=frequency=700:duration=0.4" voice.wav
-ffmpeg -nostdin -loglevel error -f lavfi -i "sine=frequency=1200:duration=0.08" bell.wav
-rendom scene sound add score bed.wav bus=music fade=0.1,0.2 --by demo
-rendom scene sound add line voice.wav bus=voice from=0.7 --by demo
-rendom scene sound add bell bell.wav from=bell.hit --by demo
-rendom scene bus set music under=voice,-8 --by demo
-rendom scene sound set score gain=-3 --by demo --dry-run
-rendom scene sound list
+ffmpeg -nostdin -loglevel error -f lavfi -i "sine=frequency=440:duration=2" tone.wav
+rendom scene sound add score tone.wav bus=music fade=0.1,0.2 --by demo
+rendom scene sound add line tone.wav bus=voice from=0.7 trim=0,0.4 --by demo
+rendom scene sound add bell tone.wav from=bell.hit trim=0,0.08 --by demo
 rendom sound mix --out out/mix.wav
 rendom sound check
 ```
 
-```json expect
-{"ok":true,"command":"sound check","data":{"warnings":[]}}
-```
-
-## Cue fields
-
-- Use `from=SECONDS` or `from=STRIKE` for one start. Use `on=ACT.starts` or `on=ACT.ends` to play at each occurrence. Give several files separated by commas to vary repeated events.
-- Use `gain=-6` for dB, `pan=-1` for left or `pan=1` for right, `looped=true` to repeat until the end, and `trim=IN,OUT` and `fade=IN,OUT` in seconds. Gain keys use `gain_keys=[{"at":0,"value":-6},{"at":1,"value":0}]` on the film clock.
-- The built-in buses are `voice`, `effects`, `world` and `music`. Film cues default to `effects`. Put `into=BUS` on a bus to route it into another bus, and `under=BUS,DB` to duck it.
-- `scene sound set NAME KEY=VALUE` changes the cue. `scene sound rm NAME --by NAME` removes it. Revisions and undo work like other scene edits.
-- `sound check` reports starts, sounds past the film end and limiter use. It prints integrated loudness in LUFS and true peak in dBTP. A null reading indicates no measurable value.
-
-## Listening to a finished mix
-
-Use `rendom play --sound out/mix.wav`. Press Space to pause, use the arrows to scrub, and use I and O to set loop points. M mutes the window. `rendom play state` reports picture age, drops and audio gaps.
-
 ## Picture
 
+Centred mono keeps its recorded level in both channels. Pan balances those channels. Each mix allows 512 MB of decoded samples and 256 MB per source file.
+
 Run `rendom guide sound --picture` to see the sound controls.
+
+## Usual mistake
+
+- Keep cue paths relative to the scene and pass a strike with `from=`. For repeated performed events use `on=`.

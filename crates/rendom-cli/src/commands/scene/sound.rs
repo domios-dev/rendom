@@ -6,7 +6,7 @@ use crate::commands::of_output;
 use crate::commands::probe::{SCENE, TIME};
 use crate::commands::words::{Words, of_store};
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
-use rendom_core::{Envelope, Error, Failure, Tick};
+use rendom_core::{Digest, Envelope, Error, Failure, Tick};
 use rendom_output::{OutputError, OutputErrorCode, write_atomically};
 use rendom_scene::{Bus, Ease, Snapshot, Sound, SoundStart, Track};
 use rendom_sound::Sample;
@@ -15,7 +15,7 @@ use rendom_store::{SceneOp, SceneStore};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::io::{Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -182,7 +182,7 @@ fn check(rest: &[String]) -> Envelope {
         words.exactly::<0>("no positional words")?;
         let timed = words.get("--time").map(Path::new);
         let (snapshot, _, _) = crate::load::preview_file(&words.scene(), timed, words.usage)?;
-        let prepared = prepare(&snapshot)?;
+        let prepared = prepare(&snapshot, &words.scene())?;
         let meter = prepared.mix.measure().map_err(mix_error)?;
         let mut warnings = prepared.warnings;
         if meter.limited {
@@ -216,11 +216,11 @@ fn mix(rest: &[String]) -> Envelope {
         }
         let timed = words.get("--time").map(Path::new);
         let (snapshot, _, _) = crate::load::preview_file(&words.scene(), timed, words.usage)?;
-        let prepared = prepare(&snapshot)?;
+        let prepared = prepare(&snapshot, &words.scene())?;
         if let Ok(target) = out.canonicalize()
             && prepared
-                .inputs
-                .iter()
+                .assets
+                .keys()
                 .any(|file| file.canonicalize().ok().as_ref() == Some(&target))
         {
             return Err(words.wrong("choose an output that is separate from the source recordings"));
@@ -272,6 +272,7 @@ fn change(words: &Words, verb: &str) -> Answer {
             existing.ok_or_else(missing)?;
             return Ok(Made {
                 ops: vec![SceneOp::Rm { name: name.clone() }],
+                of_present: true,
                 ..Default::default()
             });
         }
@@ -306,6 +307,14 @@ fn change(words: &Words, verb: &str) -> Answer {
             buses.retain(|bus| bus.name.as_str() != name);
             buses.push(bus);
         } else {
+            if !item["from"].is_null() && !item["on"].is_null() {
+                return Err(Error::new(
+                    Failure::Refused,
+                    "sound.two_starts",
+                    format!("sound {name} has both from and on"),
+                    "choose one start trigger",
+                ));
+            }
             let cue = serde_json::from_value::<Sound>(item.clone())
                 .map_err(|why| words.wrong(why.to_string()))?;
             check_cue(&cue)?;
@@ -345,6 +354,7 @@ fn change(words: &Words, verb: &str) -> Answer {
         };
         Ok(Made {
             ops,
+            of_present: true,
             ..Default::default()
         })
     })
@@ -485,48 +495,194 @@ struct Start<'a> {
     seconds: f64,
 }
 
+const SOURCE_LIMIT: u64 = 256_000_000;
+
+#[derive(Clone)]
+struct CuePlace {
+    cue: String,
+    file: String,
+    scene: String,
+    line: u32,
+}
+
+impl CuePlace {
+    fn error(&self, failure: Failure, code: &str, message: impl AsRef<str>) -> Error {
+        Error::new(
+            failure,
+            code,
+            format!("{} · {}: {}", self.cue, self.file, message.as_ref()),
+            NEXT,
+        )
+        .at(&self.scene, self.line)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Asset {
+    stamp: (std::time::SystemTime, u64),
+    key: (Digest, String),
+    place: CuePlace,
+    samples: Arc<[Sample]>,
+}
+
+fn stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let metadata = path.metadata().ok()?;
+    metadata
+        .is_file()
+        .then(|| Some((metadata.modified().ok()?, metadata.len())))?
+}
+
+pub(crate) type Assets = BTreeMap<PathBuf, Asset>;
+
 pub(crate) struct Prepared<'a> {
     pub mix: Mix,
-    pub inputs: Vec<PathBuf>,
+    pub assets: Assets,
     starts: Vec<Start<'a>>,
     warnings: Vec<Value>,
 }
 
-pub(crate) fn prepare(snapshot: &Snapshot) -> Result<Prepared<'_>, Error> {
+pub(crate) fn prepare<'s>(
+    snapshot: &'s Snapshot,
+    scene_path: &Path,
+) -> Result<Prepared<'s>, Error> {
+    prepare_with(snapshot, scene_path, None, || true)
+}
+
+pub(crate) fn prepare_with<'s>(
+    snapshot: &'s Snapshot,
+    scene_path: &Path,
+    previous: Option<&Assets>,
+    mut running: impl FnMut() -> bool,
+) -> Result<Prepared<'s>, Error> {
     let film = snapshot.film();
     let end = film.time.end.0;
-    let mut sources: BTreeMap<&str, Arc<[Sample]>> = BTreeMap::new();
+    let scene_name = scene_path
+        .file_name()
+        .unwrap_or(scene_path.as_os_str())
+        .to_string_lossy();
+    let lines = std::fs::read_to_string(scene_path)
+        .ok()
+        .map_or_else(Vec::new, |text| Sound::authored_lines(&text));
+    let position = |index: usize, cue: &Sound, file: &str| CuePlace {
+        cue: cue.name.to_string(),
+        file: file.into(),
+        scene: scene_name.to_string(),
+        line: lines.get(index).copied().unwrap_or(1),
+    };
+    let mut assets = BTreeMap::new();
     let mut inputs = BTreeSet::new();
+    let mut by_digest = BTreeMap::new();
+    if let Some(previous) = previous {
+        by_digest.extend(previous.values().map(|asset| (&asset.key, &asset.samples)));
+    }
+    let mut decoded: BTreeMap<(Digest, String), Arc<[Sample]>> = BTreeMap::new();
+    let mut remaining = rendom_sound::DECODED_LIMIT / std::mem::size_of::<Sample>();
     let mut errors = Vec::new();
-    for cue in &film.scene.sounds {
-        check_cue(cue)?;
+    for (index, cue) in film.scene.sounds.iter().enumerate() {
+        check_cue(cue)
+            .map_err(|why| why.at(scene_name.as_ref(), lines.get(index).copied().unwrap_or(1)))?;
         for file in &cue.files {
             let path = film.folder.join(file);
             if !inputs.insert(path.clone()) {
                 continue;
             }
-            if !path.is_file() {
-                errors.push(Error::new(
+            let place = position(index, cue, file);
+            let Some(before) = stamp(&path) else {
+                errors.push(place.error(
                     Failure::NotFound,
                     "sound.no_file",
-                    format!("{}: {file}", cue.name),
-                    NEXT,
+                    "recording was not found",
                 ));
                 continue;
+            };
+            let format = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if !matches!(format.as_str(), "wav" | "flac") {
+                errors.push(place.error(Failure::Refused, "sound.decode", "expected WAV or FLAC"));
+                continue;
             }
-            match rendom_sound::decode(&path) {
-                Ok(samples) => {
-                    sources.insert(file, samples.into());
+            let digest = {
+                if before.1 > SOURCE_LIMIT {
+                    return Err(place.error(
+                        Failure::Refused,
+                        "sound.source_limit",
+                        "source exceeds 256 MB",
+                    ));
                 }
-                Err(why) => errors.push(Error::new(
+                let mut bytes = Vec::new();
+                let input = std::fs::File::open(&path).map_err(|_| {
+                    place.error(
+                        Failure::Refused,
+                        "sound.decode",
+                        "recording could not be opened",
+                    )
+                })?;
+                input
+                    .take(SOURCE_LIMIT + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| {
+                        place.error(
+                            Failure::Refused,
+                            "sound.decode",
+                            "recording could not be read",
+                        )
+                    })?;
+                if bytes.len() as u64 > SOURCE_LIMIT {
+                    return Err(place.error(
+                        Failure::Refused,
+                        "sound.source_limit",
+                        "source exceeds 256 MB",
+                    ));
+                }
+                Digest::of(&bytes)
+            };
+            let key = (digest, format);
+            let samples = if let Some(samples) = decoded.get(&key) {
+                Arc::clone(samples)
+            } else {
+                let samples = if let Some(&samples) = by_digest.get(&key) {
+                    Arc::clone(samples)
+                } else {
+                    match rendom_sound::decode_bounded(&path, remaining, &mut running) {
+                        Ok(samples) => samples.into(),
+                        Err(why) => {
+                            errors.push(place.error(Failure::Refused, "sound.decode", why));
+                            continue;
+                        }
+                    }
+                };
+                remaining = remaining.checked_sub(samples.len()).ok_or_else(|| {
+                    place.error(
+                        Failure::Refused,
+                        "sound.decoded_limit",
+                        "decoded audio exceeds the 512 MB mix limit",
+                    )
+                })?;
+                decoded.insert(key.clone(), Arc::clone(&samples));
+                samples
+            };
+            if !running() {
+                return Err(place.error(
                     Failure::Refused,
-                    "sound.decode",
-                    format!("{}: {why}", cue.name),
-                    NEXT,
-                )),
+                    "sound.cancelled",
+                    "sound preparation stopped",
+                ));
             }
+            assets.insert(
+                path,
+                Asset {
+                    stamp: before,
+                    key,
+                    place,
+                    samples,
+                },
+            );
         }
     }
+    check_assets(&assets)?;
     if let Some(error) = Error::all(errors) {
         return Err(error);
     }
@@ -534,18 +690,47 @@ pub(crate) fn prepare(snapshot: &Snapshot) -> Result<Prepared<'_>, Error> {
     let mut clips = Vec::new();
     let mut starts = Vec::new();
     let mut warnings = Vec::new();
-    for cue in &film.scene.sounds {
+    for (cue_index, cue) in film.scene.sounds.iter().enumerate() {
         let settings = cue.filled()?;
         let ticks = match settings.start {
             SoundStart::From(when) => vec![when.resolve(&film.time.strikes)?],
-            SoundStart::On(event) => snapshot
-                .events(event.as_str())?
-                .into_iter()
-                .map(|event| event.tick)
-                .collect(),
+            SoundStart::On(event) => {
+                let ticks: Vec<_> = snapshot
+                    .events(event.as_str())?
+                    .into_iter()
+                    .map(|event| event.tick)
+                    .collect();
+                if ticks.is_empty() {
+                    let place = position(cue_index, cue, &cue.files[0]);
+                    warnings.push(json!({
+                        "code": "sound.no_event", "cue": cue.name, "event": event,
+                        "file": place.file, "line": place.line,
+                        "message": "No occurrences of this event in the film",
+                    }));
+                }
+                ticks
+            }
         };
         let gain_keys = gain_keys(cue.gain_keys.as_ref(), snapshot)?;
         let seconds = |value| Tick::from_seconds(f64::from(value)).0 as usize;
+        let mut seen = BTreeSet::new();
+        let files: Vec<_> = cue
+            .files
+            .iter()
+            .filter(|file| seen.insert(file.as_str()))
+            .collect();
+        let excerpt = settings.trim.map(|[a, b]| seconds(a)..seconds(b));
+        if let Some(trim) = &excerpt {
+            for file in &files {
+                if trim.is_empty() || trim.end > assets[&film.folder.join(file)].samples.len() {
+                    return Err(position(cue_index, cue, file).error(
+                        Failure::Refused,
+                        "sound.bad_trim",
+                        "trim is empty or outside the recording",
+                    ));
+                }
+            }
+        }
         let mut seed = film.scene.seed ^ u64::from(cue.name.object_id().0);
         let mut previous = None;
         for tick in ticks {
@@ -555,17 +740,21 @@ pub(crate) fn prepare(snapshot: &Snapshot) -> Result<Prepared<'_>, Error> {
             hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
             hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
             hash ^= hash >> 31;
-            let alternatives = previous.filter(|_| cue.files.len() > 1);
+            let alternatives = previous.filter(|_| files.len() > 1);
             let mut index =
-                (hash % (cue.files.len() - usize::from(alternatives.is_some())) as u64) as usize;
+                (hash % (files.len() - usize::from(alternatives.is_some())) as u64) as usize;
             if alternatives.is_some_and(|last| index >= last) {
                 index += 1;
             }
             previous = Some(index);
-            let file = cue.files[index].as_str();
-            let mut clip = Clip::new(Arc::clone(&sources[file]), tick.0, settings.bus);
-            if let Some([a, b]) = settings.trim {
-                clip.trim = seconds(a)..seconds(b);
+            let file = files[index].as_str();
+            let mut clip = Clip::new(
+                Arc::clone(&assets[&film.folder.join(file)].samples),
+                tick.0,
+                settings.bus,
+            );
+            if let Some(trim) = &excerpt {
+                clip.trim = trim.clone();
             }
             clip.fades = settings.fade.map(seconds);
             clip.gain = settings.gain;
@@ -592,9 +781,23 @@ pub(crate) fn prepare(snapshot: &Snapshot) -> Result<Prepared<'_>, Error> {
     Ok(Prepared {
         mix,
         starts,
-        inputs: inputs.into_iter().collect(),
+        assets,
         warnings,
     })
+}
+
+pub(crate) fn check_assets(assets: &Assets) -> Result<(), Error> {
+    if let Some((_, asset)) = assets
+        .iter()
+        .find(|(path, asset)| stamp(path) != Some(asset.stamp))
+    {
+        return Err(asset.place.error(
+            Failure::Refused,
+            "sound.changed_file",
+            "changed while preparing the scene",
+        ));
+    }
+    Ok(())
 }
 
 fn gain_keys(track: Option<&Track>, snapshot: &Snapshot) -> Result<film::Gain, Error> {
