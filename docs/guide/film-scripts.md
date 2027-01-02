@@ -73,8 +73,7 @@ track("glow.strength", function(t)
 end)
 ```
 
-Track memory can escape detection when it changes only between the ticks checked again.
-The cost of thousands of `stand` calls grows quadratically.
+Track memory can escape detection when it changes only between the ticks checked again. The cost of thousands of `stand` calls grows quadratically.
 
 ## Five values
 
