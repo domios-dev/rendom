@@ -100,6 +100,17 @@ impl VideoConfig {
         self
     }
 
+    /// Encode checked PNG frames and attach an exact-length PCM WAV.
+    pub fn encode_png_sequence_with_audio(
+        self,
+        input_pattern: &Path,
+        start_number: u32,
+        output_path: &Path,
+        audio: Option<&Path>,
+    ) -> Result<VideoEncodeSummary, OutputError> {
+        encode_png_sequence_with_audio(input_pattern, start_number, output_path, self, audio)
+    }
+
     fn frame_rate_arg(&self) -> String {
         let (num, den) = self.frame_rate;
         if den == 1 {
@@ -236,6 +247,7 @@ pub struct VideoEncoder {
     config: VideoConfig,
     final_path: PathBuf,
     tmp_path: PathBuf,
+    audio: Option<PathBuf>,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     frames_written: usize,
@@ -246,6 +258,16 @@ impl VideoEncoder {
     pub fn start(
         output_path: impl AsRef<Path>,
         config: VideoConfig,
+    ) -> Result<Self, OutputError> {
+        Self::start_with_audio(output_path, config, None)
+    }
+
+    /// Start a video whose finished picture will be muxed with a 48 kHz WAV.
+    /// The caller retains the WAV until finish.
+    pub fn start_with_audio(
+        output_path: impl AsRef<Path>,
+        config: VideoConfig,
+        audio: Option<&Path>,
     ) -> Result<Self, OutputError> {
         let final_path = output_path.as_ref().to_path_buf();
         config.validate(&final_path)?;
@@ -290,6 +312,7 @@ impl VideoEncoder {
             config,
             final_path,
             tmp_path,
+            audio: audio.map(Path::to_owned),
             child: Some(child),
             stdin,
             frames_written: 0,
@@ -416,7 +439,7 @@ impl VideoEncoder {
             ));
         }
 
-        replace_finished_video(&self.tmp_path, &self.final_path)?;
+        finish_video(&self.tmp_path, &self.final_path, &self.config.ffmpeg_bin, self.audio.as_deref())?;
 
         Ok(VideoEncodeSummary {
             output_path: self.final_path.clone(),
@@ -452,6 +475,16 @@ pub fn encode_png_sequence_to_video(
     start_number: u32,
     output_path: &Path,
     config: VideoConfig,
+) -> Result<VideoEncodeSummary, OutputError> {
+    encode_png_sequence_with_audio(input_pattern, start_number, output_path, config, None)
+}
+
+fn encode_png_sequence_with_audio(
+    input_pattern: &Path,
+    start_number: u32,
+    output_path: &Path,
+    config: VideoConfig,
+    audio: Option<&Path>,
 ) -> Result<VideoEncodeSummary, OutputError> {
     config.validate(output_path)?;
 
@@ -552,12 +585,59 @@ pub fn encode_png_sequence_to_video(
         ));
     }
 
-    replace_finished_video(&tmp_path, output_path)?;
+    finish_video(&tmp_path, output_path, &config.ffmpeg_bin, audio)?;
 
     Ok(VideoEncodeSummary {
         output_path: output_path.to_path_buf(),
         frames_written: probed.frame_count as usize,
     })
+}
+
+/// Attach an exact-length PCM WAV to an already encoded temporary video. Keep
+/// the picture bitstream and publish only once both streams are ready.
+fn finish_video(
+    tmp_path: &Path,
+    final_path: &Path,
+    ffmpeg_bin: &Path,
+    audio: Option<&Path>,
+) -> Result<(), OutputError> {
+    let Some(audio) = audio else {
+        return replace_finished_video(tmp_path, final_path);
+    };
+    let muxed = temp_path_for(final_path).inspect_err(|_| {
+        let _ = fs::remove_file(tmp_path);
+    })?;
+    let mut command = Command::new(ffmpeg_bin);
+    command.args(["-nostdin", "-v", "error", "-xerror", "-y", "-i"])
+        .arg(tmp_path)
+        .arg("-i")
+        .arg(audio)
+        .args(["-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac",
+            "-ar", "48000", "-ac", "2", "-b:a", "256k"]);
+    if is_quicktime(final_path) {
+        command.args(["-movie_timescale", "48000", "-movflags", "+faststart"]);
+    }
+    let output = command.arg(&muxed).output();
+    let _ = fs::remove_file(tmp_path);
+    let output = output.map_err(|error| {
+        let _ = fs::remove_file(&muxed);
+        map_spawn_error(error, ffmpeg_bin, final_path)
+    })?;
+    if !output.status.success() {
+        let _ = fs::remove_file(&muxed);
+        return Err(OutputError::new(
+            OutputErrorCode::OutputFfmpegFailed,
+            format!("AAC mux failed: {}", String::from_utf8_lossy(&output.stderr).trim()),
+            "Check the sound mix and FFmpeg installation, then retry.",
+            Some(final_path.to_owned()),
+        ));
+    }
+    replace_finished_video(&muxed, final_path)
+}
+
+fn is_quicktime(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("mov"))
 }
 
 /// Moves a finished temporary video into `final_path` using [`rendom_files::replace`].
@@ -1203,6 +1283,7 @@ pub struct VideoPipe {
     config: VideoPipeConfig,
     final_path: PathBuf,
     tmp_path: PathBuf,
+    audio: Option<PathBuf>,
     encoder_name: String,
     hardware_accelerated: bool,
     frame_bytes: usize,
@@ -1218,6 +1299,16 @@ impl VideoPipe {
     pub fn start(
         output_path: impl AsRef<Path>,
         config: VideoPipeConfig,
+    ) -> Result<Self, OutputError> {
+        Self::start_with_audio(output_path, config, None)
+    }
+
+    /// Start a video whose finished picture will be muxed with a 48 kHz WAV.
+    /// The caller retains the WAV until finish.
+    pub fn start_with_audio(
+        output_path: impl AsRef<Path>,
+        config: VideoPipeConfig,
+        audio: Option<&Path>,
     ) -> Result<Self, OutputError> {
         let final_path = output_path.as_ref().to_path_buf();
         config.validate(&final_path)?;
@@ -1414,6 +1505,7 @@ impl VideoPipe {
             config,
             final_path,
             tmp_path,
+            audio: audio.map(Path::to_owned),
             encoder_name: encoder_name.to_string(),
             hardware_accelerated,
             frame_bytes,
@@ -1568,7 +1660,7 @@ impl VideoPipe {
             )
         })??;
 
-        replace_finished_video(&self.tmp_path, &self.final_path)?;
+        finish_video(&self.tmp_path, &self.final_path, &self.config.ffmpeg_bin, self.audio.as_deref())?;
 
         Ok(VideoPipeSummary {
             output_path: self.final_path.clone(),
