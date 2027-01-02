@@ -30,6 +30,8 @@ mod costs;
 mod dependencies;
 mod graph;
 mod kernels;
+#[cfg(feature = "graph-proof")]
+pub mod proof;
 mod runner;
 pub mod start_trace;
 

@@ -17,7 +17,7 @@ use std::time::Duration;
 
 /// An opaque resource held by the commands that use it until their ticket completes.
 #[derive(Clone)]
-pub struct Raw(Resource);
+pub struct Raw(pub(super) Resource);
 
 impl From<&Buffer> for Raw {
     fn from(buffer: &Buffer) -> Self {
@@ -53,7 +53,7 @@ impl From<&GraphicsPipeline> for Raw {
 }
 
 #[derive(Clone)]
-enum Resource {
+pub(super) enum Resource {
     Buffer(Buffer),
     Instances(Buffer, u32),
     ShapeTable(Arc<InstanceShapes>),
@@ -541,6 +541,11 @@ impl Backend for Device {
                 if matches!(on.0, Resource::Kernel(_) | Resource::Pipeline(_)) {
                     return Err(Raw::wrong("a resource that can be read or written"));
                 }
+                if encoder.graph_dependencies {
+                    // Every graph use also goes through the native access tracker.
+                    // Its narrower stage masks and image layouts implement this dependency.
+                    return Ok(());
+                }
                 let (src_stage, src_access) = from.vk();
                 let (dst_stage, dst_access) = to.vk();
                 encoder.add_wait((src_stage, src_access, dst_stage, dst_access));
@@ -586,6 +591,12 @@ enum Life {
 
 impl GraphBackend for Device {
     type AllocationLife = AllocationLife;
+
+    fn begin_graph(&self) -> Result<Commands> {
+        let mut commands = self.begin()?;
+        commands.graph_dependencies = true;
+        Ok(commands)
+    }
 
     fn speed(&self) -> Speed { Device::speed(self) }
 

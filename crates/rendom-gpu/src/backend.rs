@@ -10,8 +10,10 @@ use std::ops::Deref;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "graph-proof"))]
 mod tests;
+#[cfg(feature = "graph-proof")]
+pub use tests::Fake;
 mod vulkan;
 
 pub use vulkan::Raw;
@@ -88,6 +90,10 @@ pub trait Backend: Send + Sync {
 /// Allocation and timing operations used by the pass scheduler.
 pub trait GraphBackend: Backend<Raw: Clone> + Clone {
     type AllocationLife;
+
+    fn begin_graph(&self) -> Result<Self::Encoder> {
+        self.begin()
+    }
 
     fn speed(&self) -> Speed;
     fn has_validation(&self) -> bool;

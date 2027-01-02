@@ -9,13 +9,17 @@ Scene preparation uses those public names without a backend type parameter.
 An implementation can use native representations behind them. Each command
 is dispatched statically.
 
-The production graph runner already records through `Backend`, with Vulkan's
-concrete device, command lists, submission and allocation. It imports concrete
-handles, resolves slots by reflection order and relies on Vulkan's resource
-tracking for waits. The fake currently runs the shared command sequence
-directly. The remaining runner work will make graph resources and resolved
-slots backend-independent, issue explicit waits from pass accesses and run
-the production Fast graph against the fake.
+The graph runner uses a statically selected `Backend` and its `GraphBackend`
+companion for allocation compatibility, query capacity, completion and timestamp
+units. Graphs carry imported handles and slots resolved when their passes are
+declared. The runner issues explicit waits from those declarations across
+command lists, frames and temporary-allocation reuse. Vulkan also tracks image
+layouts and resource uses shared with work outside the graph.
+
+Run `cargo test -p rendom-render --test backend_replay` on the reference card.
+It prepares a Fast frame through the normal renderer and runs the same pass
+list on the fake. A second submission overwrites an imported buffer. Removing
+its read declaration makes the fake reject the overwrite.
 
 ### Port order for Metal
 

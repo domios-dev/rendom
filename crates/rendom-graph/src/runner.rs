@@ -136,6 +136,15 @@ pub struct Experience(Costs);
 /// Draws graphs on the card, one after the other.
 pub type Runner = BackendRunner<Device>;
 
+impl Runner {
+    /// Hands a frame to the card without waiting for its completion.
+    pub fn start(&mut self, g: crate::Graph) -> Result<Frame> {
+        #[cfg(feature = "graph-proof")]
+        crate::proof::observe(&self.gpu, &g);
+        self.start_graph(g)
+    }
+}
+
 pub struct BackendRunner<B: GraphBackend> {
     gpu: B,
     pace: Pace,
@@ -208,13 +217,13 @@ impl<B: GraphBackend> BackendRunner<B> {
 
     /// Draws a frame and waits for it.
     pub fn run(&mut self, g: GraphData<B::Raw>) -> Result<FinishedFrame<B::Readback>> {
-        let f = self.start(g)?;
+        let f = self.start_graph(g)?;
         self.finish(f)
     }
 
     /// Hands a frame to the card. Returns when everything is handed over, not when it is drawn: prepare or start the
     /// next frame meanwhile, and [`Runner::finish`] this one when it is wanted.
-    pub fn start(&mut self, g: GraphData<B::Raw>) -> Result<PendingFrame<B::Raw>> {
+    fn start_graph(&mut self, g: GraphData<B::Raw>) -> Result<PendingFrame<B::Raw>> {
         Ok(self
             .start_with_checkpoints(g, |_| true)?
             .expect("no checkpoint cancelled"))
@@ -920,9 +929,9 @@ struct List<E> {
 }
 
 impl<E> List<E> {
-    fn open(&mut self, gpu: &impl Backend<Encoder = E>) -> Result<&mut E> {
+    fn open(&mut self, gpu: &impl GraphBackend<Encoder = E>) -> Result<&mut E> {
         if self.commands.is_none() {
-            let c = self.commands.insert(gpu.begin()?);
+            let c = self.commands.insert(gpu.begin_graph()?);
             gpu.record(c, Command::Stamp)?;
         }
         Ok(self.commands.as_mut().expect("just opened"))

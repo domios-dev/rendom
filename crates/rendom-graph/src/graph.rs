@@ -49,6 +49,7 @@ pub struct Readback {
 
 pub(crate) type NativeResource = <Device as Backend>::Raw;
 
+#[cfg_attr(feature = "graph-proof", derive(Clone))]
 pub(crate) enum Resource<R> {
     TempBuffer { name: String, size: BufferSize },
     TempImage { name: String, desc: ImageDesc },
@@ -91,18 +92,21 @@ pub(crate) enum Use {
 
 pub(crate) type Access = (Id, Use, GpuUse);
 
+#[cfg_attr(feature = "graph-proof", derive(Clone))]
 pub(crate) enum Input {
     Resource(Id),
     Constants(Arc<[u8]>),
     Sampler(Filter),
 }
 
+#[cfg_attr(feature = "graph-proof", derive(Clone))]
 pub(crate) struct RenderColor {
     pub image: Id,
     pub clear: Option<ClearColor>,
     pub store: bool,
 }
 
+#[cfg_attr(feature = "graph-proof", derive(Clone))]
 pub(crate) struct RenderDepth {
     pub image: Id,
     pub clear: Option<f32>,
@@ -111,12 +115,14 @@ pub(crate) struct RenderDepth {
 
 pub(crate) type RenderGeometry = DrawGeometry<Id>;
 
+#[cfg_attr(feature = "graph-proof", derive(Clone))]
 pub(crate) struct RenderDraw<R> {
     pub pipeline: R,
     pub inputs: Vec<(Slot, Input)>,
     pub geometry: RenderGeometry,
 }
 
+#[cfg_attr(feature = "graph-proof", derive(Clone))]
 pub(crate) enum Work<R> {
     Dispatch {
         kernel: R,
@@ -167,6 +173,7 @@ pub(crate) enum Work<R> {
     },
 }
 
+#[cfg_attr(feature = "graph-proof", derive(Clone))]
 pub(crate) struct Pass<R> {
     pub name: String,
     pub work: Work<R>,
@@ -179,6 +186,7 @@ pub(crate) struct Pass<R> {
 /// Mistakes in the declaration are kept and reported by [`crate::Runner::start`], with the line of Rust that made them.
 pub type Graph = GraphData<NativeResource>;
 
+#[cfg_attr(feature = "graph-proof", derive(Clone))]
 pub struct GraphData<R> {
     pub(crate) name: String,
     pub(crate) id: u32,

@@ -25,8 +25,10 @@ struct Times {
     phase: Phase,
     since: Instant,
     cpu_since: Option<Duration>,
+    cycle_since: Option<u64>,
     wall: [Duration; NAMES.len()],
     cpu: [Duration; NAMES.len()],
+    cycles: [u64; NAMES.len()],
 }
 
 thread_local! {
@@ -37,12 +39,17 @@ impl Times {
     fn change(&mut self, phase: Phase) -> Phase {
         let now = Instant::now();
         let cpu_now = thread_cpu();
+        let cycle_now = thread_cycles();
         self.wall[self.phase as usize] += now - self.since;
         if let Some((before, after)) = self.cpu_since.zip(cpu_now) {
             self.cpu[self.phase as usize] += after.saturating_sub(before);
         }
+        if let Some((before, after)) = self.cycle_since.zip(cycle_now) {
+            self.cycles[self.phase as usize] += after.saturating_sub(before);
+        }
         self.since = now;
         self.cpu_since = cpu_now;
+        self.cycle_since = cycle_now;
         std::mem::replace(&mut self.phase, phase)
     }
 }
@@ -56,8 +63,10 @@ pub fn start(frame: u32) -> Start {
             phase: Phase::Other,
             since: Instant::now(),
             cpu_since: thread_cpu(),
+            cycle_since: thread_cycles(),
             wall: [Duration::ZERO; NAMES.len()],
             cpu: [Duration::ZERO; NAMES.len()],
+            cycles: [0; NAMES.len()],
         });
     });
     Start
@@ -75,6 +84,9 @@ impl Drop for Start {
                 if trace.cpu_since.is_some() {
                     let cpu = trace.cpu[index].as_secs_f64() * 1000.0;
                     let _ = write!(line, " {name}_cpu_ms={cpu:.3}");
+                }
+                if trace.cycle_since.is_some() {
+                    let _ = write!(line, " {name}_cpu_cycles={}", trace.cycles[index]);
                 }
             }
             eprintln!("{line}");
@@ -129,5 +141,22 @@ fn thread_cpu() -> Option<Duration> {
 
 #[cfg(not(windows))]
 fn thread_cpu() -> Option<Duration> {
+    None
+}
+
+#[cfg(windows)]
+fn thread_cycles() -> Option<u64> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn QueryThreadCycleTime(thread: isize, cycles: *mut u64) -> i32;
+    }
+    let mut cycles = 0;
+    let ok = unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
+    (ok != 0).then_some(cycles)
+}
+
+#[cfg(not(windows))]
+fn thread_cycles() -> Option<u64> {
     None
 }

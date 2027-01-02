@@ -5,6 +5,12 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, Weak};
 
+#[cfg(feature = "graph-proof")]
+use crate::{BufferRequest, Device};
+#[cfg(feature = "graph-proof")]
+use std::collections::HashMap;
+
+#[cfg(test)]
 #[path = "../../examples/seam/frame.rs"]
 mod frame;
 
@@ -27,6 +33,7 @@ enum Kind {
 #[derive(Clone)]
 struct Resource {
     kind: Kind,
+    name: String,
     alive: bool,
     writer: Option<Use>,
     permit: Vec<Use>,
@@ -34,6 +41,8 @@ struct Resource {
     written_at: Option<Ticket>,
     last_use: Option<Ticket>,
     initialized: Vec<Range<u64>>,
+    filled: bool,
+    marks: Vec<(u64, u64)>,
 }
 
 impl Resource {
@@ -118,35 +127,162 @@ struct State {
     ready: BTreeSet<u64>,
 }
 
-struct Fake {
+#[derive(Clone)]
+pub struct Fake {
     queue: Arc<TicketQueue>,
     state: Arc<Mutex<State>>,
+    graph_replay: bool,
 }
 
-enum Action {
+pub enum Action {
     Live(usize),
     RequireBuilt(usize),
     PackedSize(usize),
     Read(usize, Use, Option<Range<u64>>),
     Write(usize, Use, Option<Range<u64>>),
     Wait(usize, Use, Use),
+    Mark(usize, u64, u64),
     Stamp,
 }
 
-struct FakeScreen {
+pub struct FakeScreen {
     queue: Arc<TicketQueue>,
     state: Arc<Mutex<State>>,
     loan: Option<Weak<()>>,
 }
 
-struct FakeLoan(Arc<()>);
+pub struct FakeLoan(Arc<()>);
 
 impl Default for Fake {
     fn default() -> Self {
         Self {
             queue: Arc::new(TicketQueue::new().expect("a fake queue number")),
             state: Arc::default(),
+            graph_replay: false,
         }
+    }
+}
+
+#[cfg(feature = "graph-proof")]
+impl Fake {
+    pub fn for_graph() -> Self {
+        Self { graph_replay: true, ..Self::default() }
+    }
+
+    /// Import the prepared resource's kind, layout and initialized extent.
+    /// GPU contents and the history of the preparation queue are outside the replay.
+    pub fn import(
+        &self,
+        gpu: &Device,
+        raw: &Raw,
+        imports: &mut HashMap<usize, usize>,
+    ) -> usize {
+        use super::vulkan::Resource as Native;
+        use crate::accel::Kind as Ray;
+        let key = Device::identity(raw);
+        if let Some(&known) = imports.get(&key) {
+            return known;
+        }
+        let kind = match &raw.0 {
+            Native::Buffer(b) => Kind::Buffer(b.memory(), b.size() as usize),
+            Native::Instances(_, count) => Kind::Instances(*count),
+            Native::Image(image) => Kind::Image(image.desc()),
+            Native::Kernel(kernel) => Kind::Kernel(kernel.layout().params.clone()),
+            Native::Pipeline(pipeline) => Kind::Pipeline(pipeline.layout().params.clone()),
+            Native::ShapeTable(table) => Kind::Buffer(Memory::Device, table.buffer().size() as usize),
+            Native::Accel(accel) => match &accel.0.kind {
+                Ray::Packed => Kind::PackedMesh(accel.bytes()),
+                Ray::Instances { most, shapes } => Kind::Scene(
+                    shapes.iter().map(|shape| self.import(gpu, &Raw::from(shape), imports)).collect(),
+                    *most,
+                ),
+                Ray::Mesh(mesh) | Ray::DynamicMesh(mesh) | Ray::Packing(mesh) => {
+                    let build = match &accel.0.kind {
+                        Ray::DynamicMesh(_) => MeshBuild::Refittable,
+                        Ray::Packing(_) => MeshBuild::Compactable,
+                        _ => MeshBuild::Static,
+                    };
+                    Kind::Mesh([
+                        (self.import(gpu, &Raw::from(&mesh.corners), imports), u64::from(mesh.corner_count) * 12),
+                        (self.import(gpu, &Raw::from(&mesh.indices), imports),
+                            (u64::from(mesh.triangles) + u64::from(mesh.asked)) * 12),
+                    ], build)
+                }
+            },
+        };
+        let id = self.make_resource(kind, None);
+        let mut state = lock(&self.state);
+        let resource = &mut state.resources[id];
+        resource.name = gpu.name(raw).to_owned();
+        if gpu.filled(raw) {
+            resource.filled = true;
+            if let Some(bytes) = resource.byte_len() {
+                resource.fill(0..bytes);
+            }
+        }
+        imports.insert(key, id);
+        id
+    }
+}
+
+#[cfg(feature = "graph-proof")]
+impl GraphBackend for Fake {
+    type AllocationLife = usize;
+
+    fn speed(&self) -> Speed { Speed::Full }
+
+    fn has_validation(&self) -> bool { false }
+
+    fn check(&self) -> Result<()> { Ok(()) }
+
+    fn tick_ms(&self) -> f64 { 0.001 }
+
+    fn has_stamps(&self, _: &Vec<Action>, _: u32) -> bool { true }
+
+    fn wait_answers<'a>(&self, submitted: &'a (Ticket, Answers), _: &str) -> Result<&'a Answers> {
+        self.complete(submitted.0);
+        Ok(&submitted.1)
+    }
+
+    fn name<'a>(&self, _: &'a usize) -> &'a str { "fake allocation" }
+
+    fn allocation(&self, raw: &usize) -> Allocation {
+        let state = lock(&self.state);
+        let Ok(resource) = resource(&state.resources, *raw) else { return Allocation::Other };
+        match resource.kind {
+            Kind::Image(desc) => Allocation::Image(desc),
+            Kind::Mesh(..) | Kind::PackedMesh(_) | Kind::Scene(..) => Allocation::Acceleration,
+            _ => resource.byte_len().map_or(Allocation::Other, Allocation::Buffer),
+        }
+    }
+
+    fn filled(&self, raw: &usize) -> bool {
+        resource(&lock(&self.state).resources, *raw).is_ok_and(|r| r.filled)
+    }
+
+    fn forget_content(&self, _: &usize) {
+        // The graph tracks initial contents per logical temporary. The fake
+        // applies physical writes at submit, including earlier uses in this list.
+    }
+
+    fn is_shared(&self, _: &usize) -> bool { false }
+
+    fn reuse_buffer(&self, raw: &usize, request: BufferRequest) -> bool {
+        let state = lock(&self.state);
+        let Ok(resource) = resource(&state.resources, *raw) else { return false };
+        match (&resource.kind, request) {
+            (Kind::Buffer(Memory::Device, n), BufferRequest::Bytes(bytes)) => *n as u64 == bytes,
+            (Kind::Instances(n), BufferRequest::Instances(count)) => *n == count,
+            _ => false,
+        }
+    }
+
+    fn identity(raw: &usize) -> usize { *raw }
+
+    fn allocation_life(&self, raw: &usize) -> usize { *raw }
+
+    fn allocation_alive(&self, raw: &usize) -> bool {
+        resource(&lock(&self.state).resources, *raw).is_ok()
     }
 }
 
@@ -155,6 +291,14 @@ fn fault(code: &'static str) -> Error {
         code,
         "The fake refused this resource operation",
         "Check the resources and their order.",
+    )
+}
+
+fn hazard(code: &'static str, resource: &Resource, detail: impl std::fmt::Display) -> Error {
+    Error::new(
+        code,
+        format!("'{}': {detail}", resource.name),
+        "Check the declared resource ranges, uses, and waits.",
     )
 }
 
@@ -229,6 +373,7 @@ impl Fake {
         let raw = state.resources.len();
         let mut resource = Resource {
             kind,
+            name: format!("allocation {raw}"),
             alive: true,
             writer,
             permit: vec![],
@@ -236,6 +381,8 @@ impl Fake {
             written_at: None,
             last_use: None,
             initialized: vec![],
+            filled: writer.is_some(),
+            marks: vec![],
         };
         if let Some(size) = resource.byte_len().filter(|_| writer.is_some()) {
             resource.fill(0..size);
@@ -566,7 +713,7 @@ impl Backend for Fake {
                 }
                 recorded.push(Action::Write(*to, Use::CopyTo, None));
             }
-            Command::Mark { to, offset, .. } => {
+            Command::Mark { to, offset, value } => {
                 let end = offset.checked_add(8).ok_or_else(|| fault("fake.range"))?;
                 let capacity = get(*to)?
                     .byte_len()
@@ -574,7 +721,7 @@ impl Backend for Fake {
                 if !offset.is_multiple_of(4) || end > capacity {
                     return Err(fault("fake.range"));
                 }
-                recorded.push(Action::Write(*to, Use::CopyTo, Some(offset..end)));
+                recorded.push(Action::Mark(*to, offset, value));
             }
             Command::Copy { from, to, region } => {
                 if from == to {
@@ -641,6 +788,7 @@ impl Backend for Fake {
         let mut resources = state.resources.clone();
         let mut answers = Answers::default();
         for action in actions {
+            let mut mark = None;
             let (id, usage, write, read_range, written_range) = match action {
                 Action::Live(id) => {
                     resource(&resources, id)?;
@@ -648,8 +796,9 @@ impl Backend for Fake {
                     continue;
                 }
                 Action::RequireBuilt(id) => {
-                    if resource(&resources, id)?.writer != Some(Use::BuildOutput) {
-                        return Err(fault("fake.unfilled"));
+                    let r = resource(&resources, id)?;
+                    if !r.filled || !matches!(r.writer, None | Some(Use::BuildOutput)) {
+                        return Err(hazard("fake.unfilled", r, "refit needs a built structure"));
                     }
                     continue;
                 }
@@ -660,10 +809,14 @@ impl Backend for Fake {
                 }
                 Action::Read(id, usage, bytes) => (id, usage, false, bytes, None),
                 Action::Write(id, usage, range) => (id, usage, true, None, range),
+                Action::Mark(id, offset, value) => {
+                    mark = Some((offset, value));
+                    (id, Use::CopyTo, true, None, Some(offset..offset + 8))
+                }
                 Action::Wait(id, from, to) => {
                     let r = resource(&resources, id)?;
-                    if r.writer.is_none() {
-                        return Err(fault("fake.unfilled"));
+                    if r.writer.is_none() && r.readers.is_empty() {
+                        return Err(hazard("fake.unfilled", r, format!("wait {from:?} to {to:?} has no prior access")));
                     }
                     if !r.supports(to)
                         || (r.writer != Some(from)
@@ -693,7 +846,13 @@ impl Backend for Fake {
                 return Err(fault("fake.wrong_use"));
             }
             if !write {
-                if let Some(bytes) = r.byte_len() {
+                if self.graph_replay && usage == Use::ShaderRead && read_range.is_none() {
+                    // This graph declares the resource but the shader selects its
+                    // actual elements. The allocated tail may be padding or spare capacity.
+                    if !r.filled {
+                        return Err(hazard("fake.unfilled", r, "shader read has no initialized input"));
+                    }
+                } else if let Some(bytes) = r.byte_len() {
                     let needed = read_range.unwrap_or(0..bytes);
                     if !needed.is_empty()
                         && !r
@@ -701,23 +860,26 @@ impl Backend for Fake {
                             .iter()
                             .any(|range| range.start <= needed.start && range.end >= needed.end)
                     {
-                        return Err(fault("fake.unfilled"));
+                        return Err(hazard("fake.unfilled", r, format!("{usage:?} reads {needed:?}, initialized {:?}", r.initialized)));
                     }
-                } else if r.writer.is_none() {
-                    return Err(fault("fake.unfilled"));
+                } else if !r.filled {
+                    return Err(hazard("fake.unfilled", r, format!("{usage:?} needs an initialized image or structure")));
                 }
             }
             if (r.writer.is_some() && !r.permit.contains(&usage))
                 || (write && r.readers.iter().any(|(_, permit)| !permit.contains(&usage)))
             {
-                return Err(fault("fake.missing_wait"));
+                return Err(hazard("fake.missing_wait", r, format!("{usage:?} is missing a wait from {:?} or one of {:?}", r.writer, r.readers)));
             }
             let r = &mut resources[id];
             r.last_use = Some(ticket);
             if write {
                 if let Some(range) = written_range.or_else(|| r.byte_len().map(|size| 0..size)) {
+                    r.marks.retain(|(offset, _)| range.end <= *offset || range.start >= *offset + 8);
                     r.fill(range);
                 }
+                r.marks.extend(mark);
+                r.filled = true;
                 r.writer = Some(usage);
                 r.permit.clear();
                 r.readers.clear();
@@ -760,18 +922,27 @@ impl Backend for Fake {
         let Kind::Buffer(Memory::Readback, bytes) = r.kind else {
             return Err(fault("fake.wrong_use"));
         };
-        let ticket = r.written_at.ok_or_else(|| fault("fake.unfilled"))?;
+        let ticket = r.written_at.ok_or_else(|| hazard("fake.unfilled", r, "readback was never written"))?;
         if !self.queue.at(state.done).includes(ticket) {
             return Err(fault("fake.in_flight"));
         }
-        if !r
-            .initialized
-            .iter()
-            .any(|range| range.start == 0 && range.end as usize >= bytes)
-        {
-            return Err(fault("fake.unfilled"));
+        let prefix = r.initialized.first().filter(|range| range.start == 0);
+        let complete = prefix.is_some_and(|range| range.end as usize >= bytes);
+        if !complete {
+            // A graph readback copies its payload and stamps a frame number.
+            // Alignment before that stamp and spare bytes after it are outside the payload.
+            let stamped_payload = self.graph_replay && prefix.is_some_and(|range| {
+                r.marks.iter().any(|&(offset, _)| range.end.next_multiple_of(16) >= offset)
+            });
+            if !stamped_payload {
+                return Err(hazard("fake.unfilled", r, format!("readback needs {bytes} bytes, initialized {:?}", r.initialized)));
+            }
         }
-        Ok(vec![0; bytes])
+        let mut contents = vec![0; bytes];
+        for &(offset, value) in &r.marks {
+            contents[offset as usize..][..8].copy_from_slice(&value.to_le_bytes());
+        }
+        Ok(contents)
     }
 
     fn screen(&self, _: &dyn HasWindowHandle, _: (u32, u32)) -> Result<FakeScreen> {
