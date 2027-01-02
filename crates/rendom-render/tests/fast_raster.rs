@@ -47,7 +47,12 @@ fn views_switch_on_one_open_fast_renderer() {
     let film = draw(View::Film);
     for view in View::ALL.into_iter().skip(1) {
         let pixels = draw(view);
-        assert!(pixels != film, "{view} used film pixels");
+        if matches!(view, View::Hidden | View::Mirrors) {
+            assert!(pixels == film, "{view} changed film pixels before the stage is active");
+            assert_eq!(view.name().parse::<View>().unwrap(), view);
+        } else {
+            assert!(pixels != film, "{view} used film pixels");
+        }
         assert!(pixels == draw(view), "{view} changed on the same frame");
     }
     assert!(film == draw(View::Film), "switching back changed the film picture");

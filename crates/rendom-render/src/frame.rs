@@ -288,6 +288,9 @@ impl<'a> Full<'a> {
     }
 
     pub(crate) fn set_view(&mut self, view: View) -> Result<(), Error> {
+        if matches!(view, View::Hidden | View::Mirrors) {
+            return Err(view.unavailable());
+        }
         if matches!(view, View::Clay | View::Depth | View::Normals | View::Wire)
             && self.views.is_none()
         {
