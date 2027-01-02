@@ -906,7 +906,7 @@ void nearestShapes(uint kind, Ray ray, bool any, inout Found best, inout Carving
             if (all(asked != row) && !(known && !comes_inside))
             {
                 asked = uint4(row, asked.xyz);
-                uint object = objectMet(row, candidateObject(q));
+                uint object = objectMet(row, candidateObjectInScene(q, kind));
                 Shaped s = shapedAt(ray, row, at_rest, object);
                 Meeting m = meetShape(s, ray, known);
                 if (m.met && !m.walks)
@@ -1004,7 +1004,7 @@ uint anyPiece(RaytracingAccelerationStructure pieces, bool at_rest, Ray ray)
         uint row = rowMet(q.CandidateInstanceID(), q.CandidatePrimitiveIndex());
         if (row == seen_row) continue;
         seen_row = row;
-        uint object = objectMet(row, candidateObject(q));
+        uint object = objectMet(row, candidateObjectInScene(q, at_rest ? 1u : (params.only_unlit != 0 ? 3u : 0u)));
 #if SHAPES
         // shapes are searched by nearestShapes, which ends as soon as one is surely met
         if (shape_of[storedRow(row)] != 0 && params.only_unlit == 0) continue;
@@ -1081,7 +1081,7 @@ Found nearestPieces(Ray ray, bool any, inout Carving carving)
             else
             {
 #endif
-            uint object = objectMet(row, committedObject(q));
+            uint object = objectMet(row, committedObjectInScene(q, at_rest ? 1u : (last ? 3u : 0u)));
             float depth = depths[object], way_there = ray.travelled + q.CommittedRayT();
             bool plain = carvedShare(depth, params.pixel * way_there) <= 0.0;
             if (plain && any)

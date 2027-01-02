@@ -1,7 +1,7 @@
 //! A private depth attachment for opaque occluders in the current picture.
 
 use super::Bind;
-use super::surfaces::{DrawPush, KIND_MESH, LodDrawPush, RasterCam};
+use super::surfaces::{DrawPush, KIND_MESH, RasterCam};
 use crate::{error::of_card, shaders::Shaders};
 use rendom_core::math::rotate;
 use rendom_core::{Error, PieceRest};
@@ -626,12 +626,8 @@ impl Hidden {
                         .expect("occluder uses selected LOD meshlets");
                     let (commands, metadata) =
                         indirect.expect("occluder uses recorded indirect draws");
-                    let push = LodDrawPush {
-                        base_draw: first_draw,
-                    };
                     let draw = DrawBuilder::new(&self.lod)
                         .constants("cam", cam)
-                        .constants("lod_base", &push)
                         .read("rest", raster.rest)
                         .read("now", raster.now)
                         .read("mesh_corners", meshes[3])

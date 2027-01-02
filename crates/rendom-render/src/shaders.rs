@@ -6,6 +6,7 @@ use crate::error::of_card;
 use rendom_core::{Digest, Error, Failure};
 use rendom_gpu::{Device, Kernel};
 use rendom_shader::{Compiler, Diagnostic, Shader, ShaderSource, engine_name, engine_path, read_file};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,6 +14,50 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const ENGINE: &str = "<rendom>/render";
+
+thread_local! {
+    static SOURCE_CAPTURE: RefCell<Option<Vec<ShaderRequest>>> = const { RefCell::new(None) };
+}
+
+/// A shader request as assembled by the renderer, with its original include paths.
+pub struct ShaderRequest {
+    pub compiler: Compiler,
+    pub source: ShaderSource,
+}
+
+/// Observe the shader sources requested on this thread while opening or drawing a film.
+pub fn capture_sources<T>(run: impl FnOnce() -> T) -> (T, Vec<ShaderRequest>) {
+    struct Capture;
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            SOURCE_CAPTURE.with(|capture| capture.replace(None));
+        }
+    }
+    SOURCE_CAPTURE.with(|capture| {
+        assert!(capture.borrow().is_none(), "shader source captures cannot be nested");
+        capture.replace(Some(Vec::new()));
+    });
+    let _capture = Capture;
+    let result = run();
+    let requests = SOURCE_CAPTURE.with(|capture| capture.take().unwrap());
+    (result, requests)
+}
+
+pub(crate) fn record_source(compiler: &Compiler, source: &ShaderSource) {
+    SOURCE_CAPTURE.with(|capture| {
+        if let Some(requests) = &mut *capture.borrow_mut()
+            && !requests.iter().any(|request| {
+                request.source == *source
+                    && request.compiler.request_key(source) == compiler.request_key(source)
+            })
+        {
+            requests.push(ShaderRequest {
+                compiler: compiler.clone(),
+                source: source.clone(),
+            });
+        }
+    });
+}
 
 /// Makes kernels and remembers every file they were made of.
 pub struct Shaders {
@@ -213,6 +258,7 @@ impl Shaders {
 
     /// Compiles a shader source (compute, vertex, or fragment) to SPIR-V and records its files.
     pub fn compile(&mut self, source: &ShaderSource) -> Result<Shader, Error> {
+        record_source(&self.compiler, source);
         let ready = self.ready.iter().position(|ready| ready.0 == *source);
         let shader = match ready {
             Some(i) => self.ready.swap_remove(i).1,
@@ -233,6 +279,7 @@ impl Shaders {
 
     /// Compiles and hands the shader to the driver.
     pub fn kernel(&mut self, source: &ShaderSource) -> Result<Kernel, Error> {
+        record_source(&self.compiler, source);
         if let Some(&i) = self.source_index.get(source) {
             return Ok(self.made[i].4.clone());
         }
@@ -323,6 +370,7 @@ impl Shaders {
     pub fn ahead(&mut self, sources: &[&ShaderSource]) {
         let mut asked: Vec<&ShaderSource> = Vec::new();
         for source in sources {
+            record_source(&self.compiler, source);
             let known = self.source_index.contains_key(*source)
                 || self.ready.iter().any(|ready| ready.0 == **source)
                 || self.is_fresh_in_cache(source);

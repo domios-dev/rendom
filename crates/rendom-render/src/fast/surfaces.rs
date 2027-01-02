@@ -100,12 +100,6 @@ pub(super) struct DrawPush {
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::NoUninit)]
-pub(super) struct LodDrawPush {
-    pub(super) base_draw: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::NoUninit)]
 pub(super) struct MeshletDrawMeta {
     row: u32,
     first_corner: u32,
@@ -1164,7 +1158,7 @@ impl Surfaces {
                                         instance_count: 1,
                                         first_index: cur_start * 3,
                                         vertex_offset: 0,
-                                        first_instance: 0,
+                                        first_instance: self.lod_cmds_scratch.len() as u32,
                                     });
                                     self.lod_meta_scratch.push(MeshletDrawMeta {
                                         row: d.row,
@@ -1183,7 +1177,7 @@ impl Surfaces {
                                 instance_count: 1,
                                 first_index: cur_start * 3,
                                 vertex_offset: 0,
-                                first_instance: 0,
+                                first_instance: self.lod_cmds_scratch.len() as u32,
                             });
                             self.lod_meta_scratch.push(MeshletDrawMeta {
                                 row: d.row,
@@ -1204,7 +1198,7 @@ impl Surfaces {
                                 instance_count: 1,
                                 first_index: lod_tri_offset * 3,
                                 vertex_offset: 0,
-                                first_instance: 0,
+                                first_instance: self.lod_cmds_scratch.len() as u32,
                             });
                             self.lod_meta_scratch.push(MeshletDrawMeta {
                                 row: d.row,
@@ -1525,12 +1519,8 @@ impl Surfaces {
                             .expect("GPU-resident lod_meshlets present for LodIndirect");
                         let (cmd_buf, meta_buf) =
                             lod_indirect_bufs.expect("indirect buffers present for LodIndirect");
-                        let push = LodDrawPush {
-                            base_draw: first_draw,
-                        };
                         let draw = DrawBuilder::new(&self.pipe_mesh_lod)
                             .constants("cam", &cam)
-                            .constants("lod_base", &push)
                             .read("rest", raster.rest)
                             .read("now", raster.now)
                             .read("mesh_corners", m[3])
