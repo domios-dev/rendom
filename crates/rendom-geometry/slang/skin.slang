@@ -27,7 +27,7 @@ struct SkinParams
     uint skin_mode;    // 0 = Linear (LBS), 1 = Dual (DQS with rigid fallback)
     uint _pad;
 };
-[[vk::push_constant]] ConstantBuffer<SkinParams> params;
+RENDOM_PUSH_CONSTANT ConstantBuffer<SkinParams> params;
 
 StructuredBuffer<float3> rest_places;
 StructuredBuffer<float3> rest_normals;

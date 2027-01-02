@@ -20,13 +20,13 @@ struct DrawPush
     uint kind;
     uint first_tri;
 };
-[[vk::push_constant]] ConstantBuffer<DrawPush> draw;
+RENDOM_PUSH_CONSTANT ConstantBuffer<DrawPush> draw;
 #elif MODE == 4
 struct LodDrawPush
 {
     uint base_draw;
 };
-[[vk::push_constant]] ConstantBuffer<LodDrawPush> lod_base;
+RENDOM_PUSH_CONSTANT ConstantBuffer<LodDrawPush> lod_base;
 struct MeshletDrawMeta
 {
     uint row;

@@ -5,19 +5,59 @@ use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use std::sync::{Arc, Mutex};
 
-/// One entry of a top level structure, as the hardware reads it. Shaders write the same with
-/// `#include "rendom/accel.slang"`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct Instance {
-    /// Object to world, three rows; the fourth column is the place.
-    pub rows: [[f32; 4]; 3],
-    /// 24 bits `InstanceID()`, 8 bits mask.
-    pub id_and_mask: u32,
-    /// 8 bits flags in the top byte.
-    pub offset_and_flags: u32,
-    /// [`Accel::address`] of the shape.
-    pub shape: u64,
+pub(crate) const INSTANCE_RECORD_SIZE: u64 = size_of::<vk::AccelerationStructureInstanceKHR>() as u64;
+
+/// An opaque reference in a shape table. The empty reference places no shape.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct ShapeRef(u64);
+
+impl ShapeRef {
+    /// The reference for the given position in a backend's ordered shape table.
+    pub fn in_table(index: usize) -> Self {
+        Self(index as u64 + 1)
+    }
+}
+
+/// The shapes a shader may place. Appending shapes keeps existing references valid.
+#[derive(Clone, Default)]
+pub struct ShapeTable(Vec<Accel>);
+
+/// One ordered shape table shared by instance placement and scene construction.
+pub struct InstanceShapes {
+    shapes: ShapeTable,
+    buffer: Buffer,
+}
+
+impl InstanceShapes {
+    pub fn buffer(&self) -> &Buffer {
+        &self.buffer
+    }
+}
+
+impl ShapeTable {
+    pub fn from_shapes(shapes: Vec<Accel>) -> Self {
+        Self(shapes)
+    }
+
+    pub fn shapes(&self) -> &[Accel] {
+        &self.0
+    }
+
+    pub fn reference(&self, index: usize) -> ShapeRef {
+        assert!(index < self.0.len());
+        ShapeRef::in_table(index)
+    }
+
+    pub fn push(&mut self, shape: Accel) -> ShapeRef {
+        let index = self.0.len();
+        self.0.push(shape);
+        self.reference(index)
+    }
+
+    pub fn get(&self, shape: ShapeRef) -> Option<&Accel> {
+        self.0.get(usize::try_from(shape.0.checked_sub(1)?).ok()?)
+    }
 }
 
 /// A mesh for a bottom level structure: `[f32; 3]` corners and `u32` indices, three for each triangle.
@@ -157,6 +197,30 @@ pub const UNIT_BOX_SIDES: [u32; 36] = [
 ];
 
 impl Device {
+    /// Bytes in one instance record for this device's shader target.
+    pub fn instance_record_size(&self) -> u64 {
+        INSTANCE_RECORD_SIZE
+    }
+
+    /// Storage for instances written by the target's `place_instance`.
+    pub fn instance_buffer(&self, name: &str, count: u32) -> Result<Buffer> {
+        self.buffer(name, (u64::from(count) * self.instance_record_size()).max(16), Memory::Device)
+    }
+
+    /// Uploads the ordered table that `place_instance` and the scene builder share.
+    pub fn upload_shapes(&self, shapes: ShapeTable) -> Result<InstanceShapes> {
+        if u32::try_from(shapes.shapes().len()).is_err() || shapes.shapes().iter()
+            .any(|shape| matches!(shape.0.kind, Kind::Instances { .. }))
+        {
+            return Err(Error::new("gpu.shape_table", "The shape table needs a supported number of bottom-level structures", "Give it shapes built from meshes."));
+        }
+        let addresses: Vec<_> = std::iter::once(0)
+            .chain(shapes.shapes().iter().map(|shape| shape.0.addr))
+            .collect();
+        let buffer = self.upload("instance shapes", &addresses)?;
+        Ok(InstanceShapes { shapes, buffer })
+    }
+
     /// Room for a structure over the triangles of a mesh. Build it with `Commands::build` or in a pass list.
     pub fn mesh_accel(&self, name: &str, mesh: Mesh) -> Result<Accel> {
         mesh.check(name)?;
@@ -197,13 +261,12 @@ impl Device {
         for accel in loose {
             commands.build(accel, None)?;
         }
-        let sizes = commands.packed_sizes(loose)?;
+        commands.packed_sizes(loose)?;
         let work = self.submit(commands)?;
-        self.wait(&work, "build meshes")?;
-        let sizes = sizes.read()?;
+        let sizes = &self.wait_answers(&work, "build meshes")?.packed_sizes;
         let mut packed = Vec::new();
         let mut commands = self.commands()?;
-        for (from, size) in loose.iter().zip(sizes) {
+        for (from, &size) in loose.iter().zip(sizes) {
             let store = core.buffer(from.name(), size, Memory::Device)?;
             let to = self.accel_in(from.name(), Kind::Packed, store, size, None)?;
             commands.pack(from, &to);
@@ -215,15 +278,26 @@ impl Device {
     }
 
     /// Room for a structure over at most `most` placed shapes. `shapes` are all shapes the instances may point to.
-    pub fn scene_accel(&self, name: &str, most: u32, shapes: &[Accel]) -> Result<Accel> {
+    pub fn scene_accel(&self, name: &str, most: u32, shapes: &InstanceShapes) -> Result<Accel> {
         self.accel(
             name,
             Kind::Instances {
                 most,
-                shapes: shapes.to_vec(),
+                shapes: shapes.shapes.shapes().to_vec(),
             },
             most,
         )
+    }
+
+    /// A built scene with no placed shapes.
+    pub fn empty_scene_accel(&self) -> Result<Accel> {
+        let empty = self.accel("no pieces", Kind::Instances { most: 1, shapes: vec![] }, 1)?;
+        let nothing = self.instance_buffer("no instance", 1)?;
+        let mut commands = self.commands()?;
+        commands.fill(&nothing, 0)?;
+        commands.build(&empty, Some((&nothing, 1)))?;
+        self.submit(commands)?;
+        Ok(empty)
     }
 
     /// The unit box, corners at -1 and 1, built and ready: the shape of all pieces.
@@ -312,12 +386,13 @@ impl Device {
 }
 
 impl Accel {
+    /// Whether both handles refer to the same structure.
+    pub fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn name(&self) -> &str {
         &self.0.name
-    }
-    /// What an [`Instance`] points to.
-    pub fn address(&self) -> u64 {
-        self.0.addr
     }
     /// Memory on the card, with the room needed while building.
     pub fn bytes(&self) -> u64 {

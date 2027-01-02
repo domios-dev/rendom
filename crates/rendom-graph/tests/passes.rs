@@ -33,13 +33,13 @@ const H: u32 = 120;
 
 const PLACE: &str = r#"
 #include "rendom/accel.slang"
-struct P { uint count; float time; uint64_t shape; };
+struct P { uint count; float time; ShapeRef shape; };
 [[vk::push_constant]] ConstantBuffer<P> p;
-RWStructuredBuffer<Instance> instances;
+RWStructuredBuffer<RayInstance> instances;
 [shader("compute")] [numthreads(16, 1, 1)] void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= p.count) return;
     float a = id.x * 2.399 + p.time, r = sqrt((float)id.x) * 0.06;
-    instances[id.x] = makeInstance(float3(0.03, 0.01, 0), float3(-0.01, 0.03, 0), float3(0, 0, 0.03), float3(cos(a) * r, sin(a) * r, 0.2 * sin(id.x)), id.x, p.shape);
+    place_instance(instances, id.x, float3(0.03, 0.01, 0), float3(-0.01, 0.03, 0), float3(0, 0, 0.03), float3(cos(a) * r, sin(a) * r, 0.2 * sin(id.x)), p.shape, id.x, 255, 0, InstanceOpacity::Opaque);
 }"#;
 
 // work differs from row to row, so that bands of a plan cost differently
@@ -67,33 +67,38 @@ RWTexture2D<float4> sum;
 struct Place {
     count: u32,
     time: f32,
-    shape: u64,
+    shape: ShapeRef,
 }
 
 struct Scene {
     place: Kernel,
     trace: Kernel,
-    shape: Accel,
+    shape: ShapeRef,
+    shape_table: InstanceShapes,
     scene: Accel,
 }
 
 impl Scene {
     fn new(gpu: &Device) -> Scene {
-        let shape = gpu.unit_box().unwrap();
+        let shapes = ShapeTable::from_shapes(vec![gpu.unit_box().unwrap()]);
+        let shape = shapes.reference(0);
+        let shape_table = gpu.upload_shapes(shapes).unwrap();
         Scene {
             place: kernel(PLACE),
             trace: kernel(TRACE),
             scene: gpu
-                .scene_accel("scene", 300, std::slice::from_ref(&shape))
+                .scene_accel("scene", 300, &shape_table)
                 .unwrap(),
             shape,
+            shape_table,
         }
     }
     fn frame(&self, time: f32, loops: u32) -> (Graph, Readback) {
         let mut g = Graph::new(format!("time {time}"));
-        let instances = g.temp_buffer("instances", 64 * 300);
+        let instances = g.temp_instances("instances", 300);
         let sum = g.temp_image("sum", ImageDesc::new(W, H, Format::Rgba32Float));
         let scene = g.accel(&self.scene);
+        let shape_table = g.buffer(self.shape_table.buffer());
         for s in 0..3 {
             g.pass("place", &self.place)
                 .constants(
@@ -101,9 +106,10 @@ impl Scene {
                     &Place {
                         count: 300,
                         time: time + 0.01 * s as f32,
-                        shape: self.shape.address(),
+                        shape: self.shape,
                     },
                 )
+                .read("shape_table", shape_table)
                 .write("instances", instances)
                 .threads([300, 1, 1]);
             g.build_scene("build", scene, instances, 300);

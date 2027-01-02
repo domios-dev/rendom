@@ -3,18 +3,16 @@
 import piece;
 import ranges;
 
-static const uint INSTANCE_NOT_OPAQUE = 8;
-
 struct InstanceParams
 {
-    uint64_t shape;
+    ShapeRef shape;
     uint count;
     uint range_count;
 };
-[[vk::push_constant]] ConstantBuffer<InstanceParams> params;
+RENDOM_PUSH_CONSTANT ConstantBuffer<InstanceParams> params;
 #include "rest.slang"
 #if COPY_BITS
-StructuredBuffer<uint64_t> copy_models;     // the ray structure of each model
+StructuredBuffer<ShapeRef> copy_models;     // the ray structure of each model
 #endif
 #if SHAPES
 StructuredBuffer<uint> shape_of;
@@ -29,7 +27,7 @@ StructuredBuffer<uint> shape_of;
 StructuredBuffer<PieceNow> now;
 #endif
 StructuredBuffer<RowRange> ranges;
-RWStructuredBuffer<Instance> instances;
+RWStructuredBuffer<RayInstance> instances;
 
 [shader("compute")] [numthreads(256, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -45,7 +43,12 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
     // a piece without size is not there: an entry without a shape is skipped by the build
     bool there = all(n.size > 0.0);
-    float3 half_size = there ? 0.5 * n.size : float3(1.0);
+    if (!there)
+    {
+        place_instance(instances, id.x, 0, 0, 0, 0, 0, 0, 0, 0, InstanceOpacity::Opaque);
+        return;
+    }
+    float3 half_size = 0.5 * n.size;
 #if SHAPES
     // The box of a shape is a little larger than the body, so that rounding loses no ray that grazes it. Its sides
     // are no hits: the body decides.
@@ -53,38 +56,43 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 middle = abs(pieceMiddle(r, n));
     if (shaped) half_size += 2e-5 + 1e-6 * max(middle.x, max(middle.y, middle.z));
 #endif
-    Instance i = makeInstance(rotate(n.turn, float3(half_size.x, 0, 0)), rotate(n.turn, float3(0, half_size.y, 0)),
-                              rotate(n.turn, float3(0, 0, half_size.z)), pieceMiddle(r, n), row,
-                              there ? params.shape : 0, there ? range.seen : 0);
-    i.offsetAndFlags |= range.object;
+    float3 x = rotate(n.turn, float3(half_size.x, 0, 0));
+    float3 y = rotate(n.turn, float3(0, half_size.y, 0));
+    float3 z = rotate(n.turn, float3(0, 0, half_size.z));
+    float3 place = pieceMiddle(r, n);
+    ShapeRef shape = params.shape;
+    uint mask = range.seen;
+    InstanceOpacity opacity = InstanceOpacity::Opaque;
 #if SHAPES
-    if (shaped) i.offsetAndFlags = range.object | (INSTANCE_NOT_OPAQUE << 24);
+    if (shaped) opacity = InstanceOpacity::NonOpaque;
 #endif
 #if MESHES
-    if (there && isMesh(row))
+    if (isMesh(row))
     {
         // the box from -1 to 1 again, and nobody asks a shader about its triangles
-        i.shape = meshOf(row).shape;
-        i.idAndMask = row & 0xffffffu | range.seen << 28;
+        shape = meshOf(row).shape_ref;
+        mask = range.seen << 4;
         // but about those that a picture cuts: they say so themselves
-        i.offsetAndFlags = range.object | (meshOf(row).asks != 0 ? 0 : INSTANCE_OPAQUE << 24);
+        opacity = meshOf(row).asks != 0 ? InstanceOpacity::FromShape : InstanceOpacity::Opaque;
     }
 #endif
-    // whatever does not exist yet must have no say in how the structure is built
-    if (!there) i = makeInstance(float3(0.0), float3(0.0), float3(0.0), float3(0.0), 0, 0, 0, 0);
 #if COPY_BITS
     CopyRest k = copy_rest[row];
-    if (k.first != NO_COPY && there)
+    if (k.first != NO_COPY)
     {
         // The zero of the model is that of the copy. Both turn, grow and lean about it.
         float3 g = k.scale * n.size / r.full_size;
-        i = makeInstance(leanBy(k.lean, rotate(n.turn, float3(g.x, 0, 0))), leanBy(k.lean, rotate(n.turn, float3(0, g.y, 0))),
-                         leanBy(k.lean, rotate(n.turn, float3(0, 0, g.z))), n.place, row, copy_models[k.model], range.seen);
+        x = leanBy(k.lean, rotate(n.turn, float3(g.x, 0, 0)));
+        y = leanBy(k.lean, rotate(n.turn, float3(0, g.y, 0)));
+        z = leanBy(k.lean, rotate(n.turn, float3(0, 0, g.z)));
+        place = n.place;
+        shape = copy_models[k.model];
+        mask = range.seen;
 #if SHAPES
         // the parts of the model say themselves which of their triangles are opaque
-        i.offsetAndFlags = range.object;
+        opacity = InstanceOpacity::FromShape;
 #else
-        i.offsetAndFlags |= range.object;
+        opacity = InstanceOpacity::Opaque;
 #endif
 #if MESHES
         if (mesh_of[k.first] != 0)
@@ -98,12 +106,17 @@ void main(uint3 id : SV_DispatchThreadID)
                 float3 own = rotate(body.rest_turn, ways[a]) + (a == 3 ? body.rest_place : float3(0.0));
                 ways[a] = leanBy(k.lean, rotate(n.turn, own * grown));
             }
-            i = makeInstance(ways[0], ways[1], ways[2], n.place + ways[3], row, meshes[mesh_of[k.first] - 1].shape, range.seen << 4,
-                             meshes[mesh_of[k.first] - 1].asks != 0 ? 0 : INSTANCE_OPAQUE);
-            i.offsetAndFlags |= range.object;
+            x = ways[0];
+            y = ways[1];
+            z = ways[2];
+            place = n.place + ways[3];
+            MeshRest mesh = meshes[mesh_of[k.first] - 1];
+            shape = mesh.shape_ref;
+            mask = range.seen << 4;
+            opacity = mesh.asks != 0 ? InstanceOpacity::FromShape : InstanceOpacity::Opaque;
         }
 #endif
     }
 #endif
-    instances[id.x] = i;
+    place_instance(instances, id.x, x, y, z, place, shape, row, mask, range.object, opacity);
 }
